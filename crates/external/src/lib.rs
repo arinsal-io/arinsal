@@ -11,6 +11,7 @@ use std::cmp::Ordering;
 use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
+use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_term::raw::{
     Cons, DEF_WSTACK_SIZE, PinnedBitstring, SavedWordStack, Tuple, WStackDefault, WordStack,
     erts_pin_bitstring, term_at_pointer, term_from_bits,
@@ -386,17 +387,7 @@ pub fn erts_encode_ext_size(args: &[Term]) -> Result<usize, EncodeError> {
         None => TERM_TO_BINARY_DFLAGS,
         Some(list) => parse_t2b_opts(*list)?.0,
     };
-    let mut default = WStackDefault::new();
-    let mut stack = WStack::declare(&mut default);
-    let pass = encode_size_struct_int(
-        None,
-        dflags,
-        Some(args[0]),
-        &mut stack,
-        None,
-        None,
-        i64::MAX,
-    )?;
+    let pass = encode_size_struct_int(None, dflags, Some(args[0]), None, None, i64::MAX)?;
     if pass.done {
         Ok(pass.result)
     } else {
@@ -1689,16 +1680,13 @@ impl TtbContext {
             }
             iov => iov,
         };
-        let mut default = WStackDefault::new();
-        let mut stack = WStack::declare(&mut default);
-        Self::size_walk(&mut self.size, self.dflags, &mut stack, acmp, iov, budget)
+        Self::size_walk(&mut self.size, self.dflags, acmp, iov, budget)
     }
 
     #[inline(always)]
     fn size_walk(
         size: &mut TtbSizeContext,
         dflags: u64,
-        stack: &mut WStack<'_>,
         acmp: Option<&dist::ErtsAtomCacheMap>,
         mut iov: Option<&mut dist::TtbIovSize>,
         budget: usize,
@@ -1707,7 +1695,6 @@ impl TtbContext {
             Some(&mut *size),
             dflags,
             None,
-            stack,
             acmp,
             iov.as_deref_mut(),
             sint_reds(budget),
@@ -2104,11 +2091,12 @@ fn encode_size_struct_int(
     mut ctx: Option<&mut TtbSizeContext>,
     dflags: u64,
     initial_term: Option<Term>,
-    stack: &mut WStack<'_>,
     acmp: Option<&dist::ErtsAtomCacheMap>,
     mut iov: Option<&mut dist::TtbIovSize>,
     mut r: i64,
 ) -> Result<SizePass, EncodeError> {
+    let mut default = WStackDefault::new();
+    let mut stack = WStack::declare(&mut default);
     let table = Atoms {
         table: global_atoms(),
         acmp,
@@ -2119,6 +2107,8 @@ fn encode_size_struct_int(
     let mut obj;
     match ctx.as_deref_mut() {
         Some(context) => {
+            // Port of erts/emulator/beam/external.c:5593 (encode_size_struct_int), OTP-29.1.1.
+            stack.change_allocator(ErtsAlcType::SAVED_ESTACK);
             stack.restore(&mut context.work);
             result = context.encoded;
             local_headers = context.output - context.encoded;
@@ -2172,7 +2162,7 @@ fn encode_size_struct_int(
                 result += if arity <= 0xff { 2 } else { 5 };
                 if arity > 1 {
                     let pointer = tuple.element_pointer(1).ok_or(EncodeError::BadArg)?;
-                    push_size_tuple_array(stack, pointer, arity - 1);
+                    push_size_tuple_array(&mut stack, pointer, arity - 1);
                 }
                 if let Some(first) = tuple.get(0) {
                     obj = first;
@@ -2217,7 +2207,7 @@ fn encode_size_struct_int(
                 }
             }
             kind => {
-                let (size, headers, next) = size_rare(kind, obj, dflags, stack, table)?;
+                let (size, headers, next) = size_rare(kind, obj, dflags, &mut stack, table)?;
                 result += size;
                 local_headers += headers;
                 if let Some(next) = next {
@@ -2226,7 +2216,7 @@ fn encode_size_struct_int(
                 }
             }
         }
-        match size_pop(stack)? {
+        match size_pop(&mut stack)? {
             Some(next) => obj = next,
             None => break,
         }
@@ -2278,6 +2268,8 @@ fn enc_term_int(
     let mut stack = WStack::declare(&mut default);
     let obj = match ctx.as_deref_mut() {
         Some(context) => {
+            // Port of erts/emulator/beam/external.c:3274 (enc_term_int), OTP-29.1.1.
+            stack.change_allocator(ErtsAlcType::SAVED_ESTACK);
             stack.restore(&mut context.work);
             context.current.take()
         }

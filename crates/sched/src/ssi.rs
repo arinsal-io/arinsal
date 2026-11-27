@@ -7,6 +7,7 @@
 // (erts_sched_finish_poke), OTP-29.1.1.
 
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::thr_progress::ThreadEvent;
@@ -51,6 +52,49 @@ impl ErtsSchedulerSleepInfo {
     /// `erts_check_io_interrupt(ssi->psi, 1)`.
     pub(crate) fn erts_check_io_interrupt(&self) {
         (self.psi)()
+    }
+}
+
+/// `aligned_sched_sleep_info`: the standard aux thread, normal schedulers, then extra aux
+/// threads. An aux-work TID is the array index (OTP uses `ERTS_SCHED_SLEEP_INFO_IX(tid - 1)`).
+static ALIGNED_SCHED_SLEEP_INFO: OnceLock<Box<[Arc<ErtsSchedulerSleepInfo>]>> = OnceLock::new();
+
+// Port of erts/emulator/beam/erl_process.c:6225 (erts_init_scheduling), OTP-29.1.1.
+pub(crate) fn init_sched_sleep_info(
+    schedulers: usize,
+    dirty_allocators: usize,
+) -> &'static [Arc<ErtsSchedulerSleepInfo>] {
+    let aux = Arc::new(ErtsSchedulerSleepInfo::new(0, crate::aux_poll_interrupt));
+    let normal = (0..schedulers)
+        .map(|_| Arc::new(ErtsSchedulerSleepInfo::new(0, crate::sched_poll_interrupt)));
+    let extra = (0..dirty_allocators).map(|_| Arc::new(ErtsSchedulerSleepInfo::new(0, || {})));
+    let entries = std::iter::once(aux).chain(normal).chain(extra).collect();
+    assert!(
+        ALIGNED_SCHED_SLEEP_INFO.set(entries).is_ok(),
+        "scheduler sleep info is initialized once per OS process, as in erts"
+    );
+    aligned_sched_sleep_info()
+}
+
+pub(crate) fn aligned_sched_sleep_info() -> &'static [Arc<ErtsSchedulerSleepInfo>] {
+    ALIGNED_SCHED_SLEEP_INFO.get().map_or(&[], Box::as_ref)
+}
+
+// Port of erts/emulator/beam/erl_process.c:1604 (set_aux_work_flags_wakeup_nob), OTP-29.1.1.
+#[inline]
+pub(crate) fn set_aux_work_flags_wakeup_nob(ssi: &ErtsSchedulerSleepInfo, flags: u32) {
+    if ssi.aux_work.load(Ordering::Relaxed) & flags != flags
+        && ssi.aux_work.fetch_or(flags, Ordering::Relaxed) & flags != flags
+    {
+        erts_sched_poke(ssi, || ssi.erts_check_io_interrupt());
+    }
+}
+
+// Port of erts/emulator/beam/erl_process.c:1623 (set_aux_work_flags_wakeup_relb), OTP-29.1.1.
+#[inline]
+pub(crate) fn set_aux_work_flags_wakeup_relb(ssi: &ErtsSchedulerSleepInfo, flags: u32) {
+    if ssi.aux_work.fetch_or(flags, Ordering::Release) & flags != flags {
+        erts_sched_poke(ssi, || ssi.erts_check_io_interrupt());
     }
 }
 

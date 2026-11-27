@@ -11,7 +11,7 @@ fn envelope() -> Message {
 
 #[test]
 fn off_heap_message_fragment_stays_outside_gc_roots_until_removed() {
-    let mut process = Process::new();
+    let mut process = Process::new(crate::boot::test_runtime());
     arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
     process.cold_mut().off_heap_msgq = true;
     let heap_words = process.heap.total_heap_size_words();
@@ -34,7 +34,7 @@ fn off_heap_message_fragment_stays_outside_gc_roots_until_removed() {
 
 #[test]
 fn on_heap_message_is_a_gc_root_in_the_process_heap() {
-    let mut process = Process::new();
+    let mut process = Process::new(crate::boot::test_runtime());
     arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
     process.inbox.push_message(envelope()).unwrap();
 
@@ -68,8 +68,7 @@ fn on_heap_message_is_a_gc_root_in_the_process_heap() {
 #[test]
 fn collection_publishes_the_new_heap_to_the_native_header() {
     let _node = crate::boot::test_node();
-    let mut process = Process::new();
-    process.runtime = crate::erl_init::erts_runtime();
+    let mut process = Process::new(crate::boot::test_runtime());
     arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
     let before = (process.heap.abi.heap, process.heap.abi.hend);
     // Force a collection that grows the young heap.
@@ -89,7 +88,7 @@ fn collection_publishes_the_new_heap_to_the_native_header() {
 
 #[test]
 fn partial_cursor_sync_also_publishes_heap_bounds() {
-    let mut process = Process::new();
+    let mut process = Process::new(crate::boot::test_runtime());
     arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
     let _ = process.heap.heap_bounds();
     process.heap.delay_collection(0);
@@ -101,7 +100,7 @@ fn partial_cursor_sync_also_publishes_heap_bounds() {
 
 #[test]
 fn post_bif_result_root_survives_collection_in_the_fast_arm() {
-    let mut process = Process::new();
+    let mut process = Process::new(crate::boot::test_runtime());
     arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
     let elements = [
         Term::small(1).unwrap(),
@@ -144,7 +143,7 @@ fn check_process_code_sees_the_function_of_a_return_trace_frame() {
     // A return trace frame names its traced function by a pc in it (erts `&mfa`); a purge of
     // that code has to find it.
     crate::beam_jit_main::beamasm_init();
-    let mut process = Process::new();
+    let mut process = Process::new(crate::boot::test_runtime());
     arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
     let range = (0x4000_usize, 0x5000_usize);
     let stub = crate::trace::TraceFrameKind::ReturnTrace.address();
@@ -187,7 +186,7 @@ fn check_process_code_clears_ftrace_that_names_the_module() {
         process.heap.abi.ftrace = ftrace.tagged_word();
     }
 
-    let mut process = Process::new();
+    let mut process = Process::new(crate::boot::test_runtime());
     arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
     install(&mut process, 0x4500, 0, &[]);
     assert!(!process.references_code(7, |address| address == 0x4500));
@@ -272,11 +271,12 @@ fn idle_process_layout_stays_compact() {
 #[test]
 fn monitor_data_is_one_small_block() {
     // Both halves of a monitor in one allocation (erts `ErtsMonitorData`); each half is
-    // queued as its own signal, so the signal nodes cost nothing. The inline ordinary
-    // reference thing keeps the block at 144 bytes; the rare tag and name are boxed separately.
+    // queued as its own signal, so the signal nodes cost nothing. The inline reference thing
+    // has room for a pid reference's creator (`ErtsPRefThing`, as `ref_heap` in erts), which
+    // keeps the block at 152 bytes; the rare tag and name are boxed separately.
     assert_eq!(
         std::mem::size_of::<crate::proc_create::ProcessMonitorData>(),
-        144
+        152
     );
 }
 

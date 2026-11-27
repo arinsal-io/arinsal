@@ -1207,21 +1207,22 @@ fn emit_call_light_bif_shared(
         encoder.ldr_uoff(Gpr::x(2), Gpr::x(21), process::I as u32)
     })?;
     code.b(context_switch)?;
+    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:583-592 (emit_call_light_bif_shared,
+    // `yield`), OTP-29.1.1: `c_p->arity` and `c_p->current` from the export; the simplified
+    // context switch finds the way back through ARG3 (the entry).
     code.bind(yield_bif)?;
     code.emit(|encoder| {
-        // c_p->i = entry, c_p->arity = the export's arity, then the yield bridge.
-        encoder.str_uoff(Gpr::x(2), Gpr::x(21), process::I as u32)?;
         encoder.ldrb_uoff(Gpr::w(8), Gpr::x(3), crate::bif::EXPORT_ARITY_OFFSET as u16)?;
+        encoder.add_imm(
+            Gpr::x(9),
+            Gpr::x(3),
+            crate::bif::EXPORT_MFA_OFFSET as u16,
+            false,
+        )?;
         encoder.strb_uoff(Gpr::w(8), Gpr::x(21), process::ARITY as u16)?;
-        Ok(())
+        encoder.str_uoff(Gpr::x(9), Gpr::x(21), process::CURRENT as u32)
     })?;
-    emit_enter_runtime(code, 6, RUNTIME_UPDATE)?;
-    code.emit(|encoder| {
-        encoder.mov_const(Gpr::x(0), 1)?;
-        encoder.str_uoff(Gpr::x(0), Gpr::x(19), crate::arm::beam_asm::tmp_mem_ref(3))?;
-        encoder.mov_const(Gpr::x(30), arinsal_enter_native_return as *const () as u64)?;
-        encoder.ret(Gpr::x(30))
-    })?;
+    code.b(context_switch)?;
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:578-581 and
     // beam_asm.hpp:388-403 (emit_setup_dispatchable_call), OTP-29.1.1.
     code.bind(trace)?;

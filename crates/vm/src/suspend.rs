@@ -78,12 +78,6 @@ fn mirror_bit(process: &Process, on: bool) {
     }
 }
 
-/// Whether the process running on `ctx` is suspended: one load of its own state word, as erts
-/// tests `ERTS_PSFLG_SUSPENDED` in `p->state` without a process table lookup.
-pub(crate) fn ctx_suspended(ctx: &arinsal_sched::RunCtx<'_, crate::Process>) -> bool {
-    ctx.proc_state().load(Ordering::Acquire) & psflg::SUSPENDED != 0
-}
-
 /// Whether `pid` is suspended, read from its state bit (cross-thread safe).
 pub(crate) fn suspended_bit(runtime: &Runtime, pid: Pid) -> bool {
     runtime
@@ -107,8 +101,6 @@ fn send_signal(
 ) -> Result<(), arinsal_sched::Error> {
     let scheduler = process
         .runtime
-        .as_ref()
-        .ok_or(arinsal_sched::Error::NoProcess)?
         .scheduler()
         .map_err(|_| arinsal_sched::Error::NoProcess)?;
     scheduler
@@ -163,15 +155,11 @@ pub(crate) fn suspend_remote(
         .cold_mut()
         .suspend_monitors
         .insert(target, Arc::clone(&monitor));
-    let direct = process
-        .runtime
-        .as_ref()
-        .and_then(|runtime| runtime.scheduler().ok())
-        .map(|scheduler| {
-            scheduler.modify_signal_free(target, |rp| {
-                activate(rp, target, origin, SharedPayload(Arc::clone(&monitor) as _));
-            })
-        });
+    let direct = process.runtime.scheduler().ok().map(|scheduler| {
+        scheduler.modify_signal_free(target, |rp| {
+            activate(rp, target, origin, SharedPayload(Arc::clone(&monitor) as _));
+        })
+    });
     let (signalled, noproc) = match direct {
         Some(Ok(())) => (false, false),
         Some(Err(arinsal_sched::SignalFreeError::NoProcess)) => (false, true),
@@ -225,8 +213,6 @@ pub(crate) fn send_sync_suspend(
         // behind a receive marker reserved before the call.
         process
             .runtime
-            .as_ref()
-            .ok_or_else(|| VmError::Unsupported("sync suspend reply: no runtime".into()))?
             .scheduler()?
             .send(me, me, Message::copy_from(message)?)
             .map_err(|error| VmError::Unsupported(format!("sync suspend reply: {error}")))?;
@@ -380,9 +366,8 @@ pub(crate) fn activate(process: &mut Process, pid: Pid, origin: Pid, shared: Sha
     if cold.suspend_count == 1 {
         mirror_bit(process, true);
     }
-    if let Some(runtime) = process.runtime {
-        runtime.erts_pause_proc_timer(process, pid);
-    }
+    let runtime = process.runtime;
+    runtime.erts_pause_proc_timer(process, pid);
 }
 
 /// Releases a suspend monitor on this process (erl_proc_sig_queue.c:6609): its ACTIVE bit clears and
@@ -404,9 +389,8 @@ pub(crate) fn release(process: &mut Process, pid: Pid, origin: Pid, shared: Shar
     if cold.suspend_count == 0 {
         mirror_bit(process, false);
     }
-    if let Some(runtime) = process.runtime {
-        runtime.erts_resume_proc_timer(process, pid);
-    }
+    let runtime = process.runtime;
+    runtime.erts_resume_proc_timer(process, pid);
 }
 
 /// Runtime-internal suspend of the calling process (erl_process.c:9369, erts_suspend): one suspend

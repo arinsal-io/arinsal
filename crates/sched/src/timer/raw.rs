@@ -959,7 +959,7 @@ impl<T: Task> TimerPtr<T> {
         self.with_receiver_proc(|process| {
             let exiting =
                 process.input.state().load(Ordering::Acquire) & crate::psflg::EXITING != 0;
-            let mut btm = process.btm.lock();
+            let mut btm = process.lock_btm();
             !exiting && btm.tree.delete_timer(self)
         })
         .unwrap_or(false)
@@ -1533,7 +1533,7 @@ impl BifTimerYieldState {
 // timer node that remains linked in the process tree.
 unsafe impl Send for BifTimerYieldState {}
 
-// SAFETY: the root and node links are only accessed under `Process.btm`'s mutex (proc_btm) or
+// SAFETY: the root and node links are only accessed under ERTS_PROC_LOCK_BTM (`Process.btm`) or
 // by the owning scheduler (btm).
 unsafe impl<T: Task, I: RbtInstance> Send for Rbt<T, I> {}
 

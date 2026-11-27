@@ -355,7 +355,7 @@ fn monitor(process: &mut Process, reg: *mut u64, args: &[Term]) -> Result<Term, 
             );
         }
         if let Some(name) = target.as_atom() {
-            let runtime = process.runtime.ok_or_else(badarg)?;
+            let runtime = process.runtime;
             let pid = runtime.reg.whereis_proc(name);
             let name = arinsal_term::global_atoms().text(name).map(str::to_owned);
             return monitor_process(
@@ -368,27 +368,24 @@ fn monitor(process: &mut Process, reg: *mut u64, args: &[Term]) -> Result<Term, 
             );
         }
         // `is_external_pid` or `{Name, Node}` of another node: the distribution.
-        if let Some(node) = crate::dist::remote_node(target)? {
-            return monitor_remote_native(process, reg, args, node);
+        if let Some(dep) = crate::dist::monitor_dist_entry(target) {
+            return monitor_remote_native(process, reg, args, dep);
         }
         // `{Name, Node}` of this node is a local name.
-        if let Some((name, _node)) = crate::dist::name_node_tuple(target)? {
-            let runtime = process.runtime.ok_or_else(badarg)?;
-            let pid = runtime.reg.whereis_proc_str(&name);
+        if let Some((name, _node)) = crate::dist::name_node_tuple(target) {
+            let runtime = process.runtime;
+            let pid = runtime.reg.whereis_proc(name);
             return monitor_process(
                 process,
                 me,
                 pid,
-                Some(&name),
+                arinsal_term::global_atoms().text(name),
                 target,
                 (tag, alias_mode, priority),
             );
         }
         // A pid of another incarnation of this node never matches a live process.
-        if matches!(
-            arinsal_term::to_owned(target),
-            Ok(arinsal_etf::OwnedTerm::Pid { .. })
-        ) {
+        if target.classify() == arinsal_term::TermKind::Pid {
             return monitor_process(process, me, None, None, target, (tag, alias_mode, priority));
         }
         return Err(badarg());
@@ -445,8 +442,8 @@ fn monitor_process(
                 crate::proc_create::monitor_reference(id, alias_mode, false),
                 priority,
             ),
-            me.data(),
-            pid.data(),
+            me.into(),
+            pid.into(),
             info,
             OriginMonitor::Process(crate::proc_create::OriginHalf),
         );
@@ -506,13 +503,13 @@ fn monitor_remote_native(
     process: &mut Process,
     reg: *mut u64,
     args: &[Term],
-    node: String,
+    dep: crate::node_tables::DistEntryRef,
 ) -> Result<Term, VmError> {
     // The call site a suspending BIF names (`c_p->i` at the call).
     crate::native_hooks::note_call_site(process, reg);
     let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
         arinsal_sched::RunCtx::with_current(esdp, |ctx| {
-            crate::dist::monitor_remote(process, ctx, args, node)
+            crate::dist::monitor_remote(process, ctx, args, dep)
         })
     })
     .flatten()
@@ -539,7 +536,7 @@ fn demonitor(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
         // ERTS_MON_TYPE_PROC: the origin half itself is the demonitor signal
         // (erts_proc_sig_send_demonitor).
         OriginDemonitor::Process(origin) => {
-            let target = Pid::from_data(origin.view().other());
+            let target = Pid::from_internal(origin.view().other());
             let node = crate::proc_create::ProcessMonitorData::half_signal(origin, me.into());
             let sent = arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
                 arinsal_sched::erts_proc_sig_send_signal_node(esdp, me, target, node)
@@ -736,11 +733,7 @@ fn process_flag(
         return Ok(Term::atom(if old { atoms::TRUE } else { atoms::FALSE }));
     }
     if flag == Term::atom(atoms::SCHEDULER) {
-        let scheduler_count = process
-            .runtime
-            .ok_or_else(badarg)?
-            .scheduler()?
-            .scheduler_count();
+        let scheduler_count = process.runtime.scheduler()?.scheduler_count();
         let sched = value
             .as_small()
             .filter(|&sched| sched >= 0 && sched as usize <= scheduler_count)
@@ -858,8 +851,9 @@ fn monitor_nodes(
     let mut nodes = crate::node_tables::lock();
     let previous = nodes.monitor_nodes(me, options, enabled);
     if enabled
-        && let Some(runtime) = process.runtime.as_ref()
-        && !runtime.publish_proc_flag(me, arinsal_sched::proc_flags::NODE_MON)
+        && !process
+            .runtime
+            .publish_proc_flag(me, arinsal_sched::proc_flags::NODE_MON)
     {
         nodes.monitor_nodes(me, options, false);
     }
@@ -1429,7 +1423,7 @@ pub(crate) fn erts_link_opts(opts: Term) -> Option<bool> {
 /// pid and port arms.
 enum External {
     /// `is_external_pid` (or ref) of another node: the distribution.
-    Remote(String),
+    Remote(crate::node_tables::DistEntryRef),
     /// An id of an old incarnation of this node (`dep == erts_this_dist_entry`).
     ThisNode,
     /// Not an id of this kind.
@@ -1439,20 +1433,20 @@ enum External {
 /// `is_external_pid(id)` (`ref` too when `refs`), or `is_external_port(id)` when `port`, with
 /// its dist entry.
 fn external(id: Term, refs: bool, port: bool) -> External {
-    if id.is_immed() {
-        return External::No;
-    }
-    let owned = arinsal_term::to_owned(id);
-    let node = match &owned {
-        Ok(arinsal_etf::OwnedTerm::Pid { node, .. }) => node.clone(),
-        Ok(arinsal_etf::OwnedTerm::Ref { node, .. }) if refs => node.clone(),
-        Ok(arinsal_etf::OwnedTerm::Port { node, .. }) if port => node.clone(),
+    use arinsal_term::TermKind;
+    match id.classify() {
+        TermKind::Pid => {}
+        TermKind::Ref if refs => {}
+        TermKind::Port if port => {}
         _ => return External::No,
+    }
+    let Some(dep) = crate::node_tables::external_dist_entry(id) else {
+        return External::No;
     };
-    if node == crate::node_tables::this_node().0 || node == "nonode@nohost" {
+    if dep.is_this() {
         External::ThisNode
     } else {
-        External::Remote(node)
+        External::Remote(dep)
     }
 }
 
@@ -1482,7 +1476,7 @@ fn link_opt(
         if pid == me {
             return ok;
         }
-        let scheduler = process.runtime.ok_or_else(badarg)?.scheduler()?;
+        let scheduler = process.runtime.scheduler()?;
         if !process.trap_exit() && !scheduler.lookup(pid) {
             return link_no_proc(process);
         }
@@ -1490,7 +1484,7 @@ fn link_opt(
         // nothing.
         if !link_node_create(
             process,
-            pid.data(),
+            pid.into(),
             || crate::proc_create::process_link(pid, priority),
             priority,
         ) {
@@ -1537,8 +1531,12 @@ fn link_opt(
         // priority flag) is in the caller's tree whatever the port answers. A link that exists
         // and is not unlinking sends nothing; an unlink in progress is cancelled
         // (`ilnk->unlinking = 0`), so its late acknowledgement leaves the link.
-        let key = crate::proc_create::port_link_key(id);
-        let send = link_node_create(process, key, || crate::proc_create::port_link(id), priority);
+        let send = link_node_create(
+            process,
+            other,
+            || crate::proc_create::port_link(other),
+            priority,
+        );
         if !send {
             return ok;
         }
@@ -1555,7 +1553,6 @@ fn link_opt(
             }));
             process
                 .runtime
-                .ok_or_else(badarg)?
                 .scheduler()?
                 .signal_null_sender(other, me, signal)
                 .map_err(|_| badarg())?;
@@ -1595,7 +1592,7 @@ fn link_no_proc(process: &mut Process) -> Result<Term, VmError> {
 // link_modify_flags), OTP-29.1.1.
 fn link_node_create(
     process: &mut Process,
-    key: u64,
+    key: Term,
     create: impl FnOnce() -> crate::monitor_link::Link,
     priority: bool,
 ) -> bool {
@@ -1637,7 +1634,7 @@ fn trace_procs(process: &mut Process, reg: *mut u64, me: Pid, event: &str, other
 #[cold]
 #[inline(never)]
 fn send_link_trace_changes(process: &mut Process, reg: *mut u64, me: Pid, pid: Pid) {
-    let Some(scheduler) = process.runtime.and_then(|runtime| runtime.scheduler().ok()) else {
+    let Some(scheduler) = process.runtime.scheduler().ok() else {
         return;
     };
     let Ok(changes) = with_sched(process, reg, |_, process, ctx| {
@@ -1689,7 +1686,7 @@ fn unlink_local_pid(
     // link node is held (erts keeps `ilnk` as a pointer across the send).
     let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
         // erts_link_tree_lookup; a link already unlinking sends nothing.
-        let Some(mut node) = process.links.get_mut(pid.data()) else {
+        let Some(mut node) = process.links.get_mut(pid.into()) else {
             return;
         };
         if node.view().unlinking() != 0 {
@@ -1710,7 +1707,7 @@ fn unlink_local_pid(
             node.set_unlinking(id);
             node.set_priority(false);
         } else {
-            process.links.remove(pid.data());
+            process.links.remove(pid.into());
         }
         if prio {
             process.prio_item_deleted(crate::receive::PrioItemType::Link);
@@ -1732,7 +1729,7 @@ fn unlink(process: &mut Process, reg: *mut u64, other: Term, me: Pid) -> Result<
         // A port that is gone has its link deleted.
         if crate::port::is_live(process, id) {
             crate::port::link(process, other, me, false)?;
-        } else if let Some(link) = process.links.remove(crate::proc_create::port_link_key(id))
+        } else if let Some(link) = process.links.remove(other)
             && link.view().is_priority()
         {
             // bif.c unlink_1: unlink_clear_prio before the link is deleted.
@@ -1853,7 +1850,7 @@ fn send_exit_signal_bif(
                 message = message.with_priority();
             }
         }
-        let scheduler = process.runtime.ok_or_else(badarg)?.scheduler()?;
+        let scheduler = process.runtime.scheduler()?;
         let _ = scheduler.signal_ordered(me, pid, arinsal_sched::Signal::Exit(Box::new(message)));
         if exit2_suicide {
             // Port of erts/emulator/beam/bif.c:1763-1771: fetch the self-signal before trapping
@@ -2114,8 +2111,8 @@ fn alias(process: &mut Process, opts: Term) -> Result<Term, VmError> {
         .monitors
         .insert(crate::proc_create::origin_monitor_with_reference(
             crate::proc_create::monitor_reference(id, Some(mode), priority),
-            me.data(),
-            0,
+            me.into(),
+            Term::NIL,
             OriginMonitor::Alias,
         ));
     if priority {
@@ -2867,7 +2864,7 @@ pub(crate) extern "C" fn function_exported_3(
         let Ok(arity) = u32::try_from(arity) else {
             return Ok(Term::atom(atoms::FALSE));
         };
-        let code = process.runtime.as_ref().ok_or_else(badarg)?.code_indexes();
+        let code = process.runtime.code_indexes();
         let code_ix = code.active();
         let exported = code.with_active_tables(|tables| {
             tables
@@ -3535,7 +3532,7 @@ mod process_bif_table_tests {
             ),
             CallResult::Ok(OwnedTerm::atom("foo"))
         );
-        let mut process = Process::new();
+        let mut process = Process::new(crate::boot::test_runtime());
         similar_asserts::assert_eq!(
             to_owned(table_ok(&mut process, dt_get_tag_0, &[])).unwrap(),
             OwnedTerm::atom("undefined")
@@ -3603,7 +3600,7 @@ mod process_bif_table_tests {
             eprintln!("erl unavailable; skipping list_to_pid table differential");
             return;
         };
-        let mut process = Process::new();
+        let mut process = Process::new(crate::boot::test_runtime());
         let nope = {
             let mut heap = crate::ProcessHeapHandle(&mut process.heap);
             TermBuilder::new(&mut heap)

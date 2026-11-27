@@ -1,10 +1,13 @@
 //! Stable external `phash2` hashing for implemented term kinds.
+// Port of erts/emulator/beam/erl_term_hashing.c, OTP-29.1.1.
 use crate::raw::Cons;
 use crate::raw::estack::{ErtsEStack, ErtsSavedEStack};
 use crate::{
     ARITY, BIN_REF, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, FLOAT, FUN, HEAP_BITS, MAP, NEG_BIG,
     POS_BIG, RECORD, REF, SUB_BITS, Term, TermKind, global_atoms,
 };
+use arinsal_alloc::typed::ErtsAlcType;
+
 const H: u32 = 0x9e37_79b9;
 
 // Port of erts/emulator/beam/erl_term_hashing.c:426 (MIX), OTP-29.1.1.
@@ -353,7 +356,9 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
     max_iterations: i64,
 ) -> Hash2Progress {
     let mut default = [const { std::mem::MaybeUninit::uninit() }; 16];
-    let mut s: ErtsEStack<'_, Term, 16>;
+    let mut s = ErtsEStack::new(&mut default);
+    // Port of erts/emulator/beam/erl_term_hashing.c:1004 (make_hash2_helper), OTP-29.1.1.
+    s.change_allocator(ErtsAlcType::SAVED_ESTACK);
     let mut left = max_iterations;
     let mut term = term_param;
     let mut hash = 0;
@@ -527,7 +532,7 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
     }
     // Each arm goes on behind the trap location it names, and leaves the next term in `term`.
     if let Some(context) = context {
-        s = ErtsEStack::restore(&mut default, &mut context.stack);
+        s.restore(&mut context.stack);
         hash = context.hash;
         hash_xor_pairs = context.hash_xor_pairs;
         term = context.term;
@@ -571,8 +576,6 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
             }
             trap_location!(TrapLocation::Common3);
         }
-    } else {
-        s = ErtsEStack::new(&mut default);
     }
     'walk: loop {
         'common: {

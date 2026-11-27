@@ -3,12 +3,14 @@
 //! Port of erts/emulator/beam/erl_process_lock.c (proc_safelock, erts_pid2proc_opt) and
 //! erl_process_lock.h (ERTS_PROC_LOCK_*), OTP-29.1.1.
 //!
-//! The lock bits and their order are erts'. Arinsal's process has a lock for MAIN (the task
-//! cell), MSGQ (the outer signal queue), BTM (the BIF timers) and STATUS (the STATUS slots of
-//! the process-specific data, erl_process.h `ERTS_PSD_*_GET_LOCKS`); LINK and TRACE have no
-//! lock of their own here (the data erts guards with them is under MAIN, ledger "Process
-//! locks"; the tracer references have their own mutex taken alone), so taking them is a no-op
-//! that keeps the erts lock order of the others.
+//! The lock bits and their order are erts', all in one word (`p->lock`, [`flags`]). MAIN guards
+//! the task cell, MSGQ the outer signal queue, BTM the BIF timers, STATUS the STATUS slots of
+//! the process-specific data (erl_process.h `ERTS_PSD_*_GET_LOCKS`) and TRACE the tracer
+//! references. LINK guards no data here (the data erts guards with it is under MAIN, ledger
+//! "Process locks"); TRACE is taken alone by the tracer reference readers and writers
+//! (`erts_change_tracee`), so `erts_pid2proc_opt` does not take those two bits.
+
+pub(crate) mod flags;
 
 use crate::mailbox::psflg;
 use crate::proc_ref::raw::ProcLockGuard;
@@ -33,7 +35,7 @@ pub const ERTS_PROC_LOCK_STATUS: ErtsProcLocks = 1 << 4;
 /// `ERTS_PROC_LOCK_TRACE`.
 pub const ERTS_PROC_LOCK_TRACE: ErtsProcLocks = 1 << 5;
 /// `ERTS_PROC_LOCK_MAX_BIT`.
-const ERTS_PROC_LOCK_MAX_BIT: u32 = 5;
+pub(crate) const ERTS_PROC_LOCK_MAX_BIT: u32 = 5;
 /// `ERTS_PROC_LOCKS_ALL`.
 pub const ERTS_PROC_LOCKS_ALL: ErtsProcLocks = ERTS_PROC_LOCK_MAIN
     | ERTS_PROC_LOCK_LINK
@@ -60,8 +62,8 @@ pub enum Pid2ProcError {
 pub(crate) struct ProcLocksHeld<'p, T: Task> {
     p: &'p Process<T>,
     main: Option<ProcLockGuard<'p, TaskCell<T>>>,
-    msgq: Option<parking_lot::MutexGuard<'p, SignalQueue<Event<T::Message>>>>,
-    btm: Option<parking_lot::MutexGuard<'p, ProcBtm<T>>>,
+    msgq: Option<ProcLockGuard<'p, SignalQueue<Event<T::Message>>>>,
+    btm: Option<ProcLockGuard<'p, ProcBtm<T>>>,
     status: Option<ProcLockGuard<'p, crate::ProcSysTaskQs<T::Message>>>,
 }
 
@@ -76,59 +78,71 @@ impl<'p, T: Task> ProcLocksHeld<'p, T> {
         }
     }
 
-    /// `erts_proc_lock(p, locks)`, in lock order.
-    fn lock(&mut self, locks: ErtsProcLocks) {
+    /// The locks among `locks` that guard data here: LINK and TRACE are not taken (module
+    /// doc).
+    const DATA_LOCKS: ErtsProcLocks =
+        ERTS_PROC_LOCK_MAIN | ERTS_PROC_LOCK_MSGQ | ERTS_PROC_LOCK_BTM | ERTS_PROC_LOCK_STATUS;
+
+    /// The guards of `locks`, just taken in one operation on the lock word.
+    fn guards_locked(&mut self, locks: ErtsProcLocks) {
+        let (p, lock) = (self.p, self.p.input.proc_lock());
         if locks & ERTS_PROC_LOCK_MAIN != 0 {
-            self.main = Some(crate::lock_cell(self.p));
+            self.main = Some(p.cell.guard_locked(lock, ERTS_PROC_LOCK_MAIN));
         }
         if locks & ERTS_PROC_LOCK_MSGQ != 0 {
-            self.msgq = Some(self.p.input.erts_proc_lock_msgq());
+            self.msgq = Some(p.input.msgq_guard_locked());
         }
         if locks & ERTS_PROC_LOCK_BTM != 0 {
-            self.btm = Some(self.p.btm.lock());
+            self.btm = Some(p.btm.guard_locked(lock, ERTS_PROC_LOCK_BTM));
         }
         if locks & ERTS_PROC_LOCK_STATUS != 0 {
-            self.status = Some(self.p.status.lock());
+            self.status = Some(p.status.guard_locked(lock, ERTS_PROC_LOCK_STATUS));
+        }
+    }
+
+    /// `erts_proc_lock(p, locks)`: every lock in one operation on the lock word.
+    // Port of erts/emulator/beam/erl_process_lock.h:663-726 (erts_proc_lock__), OTP-29.1.1.
+    fn lock(&mut self, locks: ErtsProcLocks) {
+        let locks = locks & Self::DATA_LOCKS;
+        if locks != 0 {
+            flags::erts_proc_lock(self.p.input.proc_lock(), locks);
+            self.guards_locked(locks);
         }
     }
 
     /// `erts_proc_raw_trylock__(p, locks)`: all of them or none.
+    // Port of erts/emulator/beam/erl_process_lock.h:595-620 (erts_proc_raw_trylock__),
+    // OTP-29.1.1.
     fn try_lock(&mut self, locks: ErtsProcLocks) -> bool {
-        let busy = (|| {
-            if locks & ERTS_PROC_LOCK_MAIN != 0 {
-                self.main = Some(self.p.cell.try_lock()?);
-            }
-            if locks & ERTS_PROC_LOCK_MSGQ != 0 {
-                self.msgq = Some(self.p.input.erts_proc_trylock_msgq()?);
-            }
-            if locks & ERTS_PROC_LOCK_BTM != 0 {
-                self.btm = Some(self.p.btm.try_lock()?);
-            }
-            if locks & ERTS_PROC_LOCK_STATUS != 0 {
-                self.status = Some(self.p.status.try_lock()?);
-            }
-            Some(())
-        })()
-        .is_none();
-        if busy {
-            self.unlock(locks);
+        let locks = locks & Self::DATA_LOCKS;
+        if locks != 0 && !flags::erts_proc_trylock(self.p.input.proc_lock(), locks) {
+            return false;
         }
-        !busy
+        self.guards_locked(locks);
+        true
     }
 
-    /// `erts_proc_unlock(p, locks)`, in reverse lock order.
+    /// `erts_proc_unlock(p, locks)`: every held lock in one operation on the lock word.
+    // Port of erts/emulator/beam/erl_process_lock.h:735-822 (erts_proc_unlock__), OTP-29.1.1.
     fn unlock(&mut self, locks: ErtsProcLocks) {
+        let mut held = 0;
         if locks & ERTS_PROC_LOCK_STATUS != 0 {
-            self.status = None;
+            held |= self
+                .status
+                .take()
+                .map_or(0, |g| g.into_unlocked_by_caller());
         }
         if locks & ERTS_PROC_LOCK_BTM != 0 {
-            self.btm = None;
+            held |= self.btm.take().map_or(0, |g| g.into_unlocked_by_caller());
         }
         if locks & ERTS_PROC_LOCK_MSGQ != 0 {
-            self.msgq = None;
+            held |= self.msgq.take().map_or(0, |g| g.into_unlocked_by_caller());
         }
         if locks & ERTS_PROC_LOCK_MAIN != 0 {
-            self.main = None;
+            held |= self.main.take().map_or(0, |g| g.into_unlocked_by_caller());
+        }
+        if held != 0 {
+            flags::erts_proc_unlock(self.p.input.proc_lock(), held);
         }
     }
 }
@@ -146,10 +160,12 @@ impl<T: Task> Side<'_, '_, T> {
             Side::CurrentProcess(p) => {
                 assert_eq!(locks & (ERTS_PROC_LOCK_MSGQ | ERTS_PROC_LOCK_BTM), 0);
                 if locks & ERTS_PROC_LOCK_MAIN != 0 {
-                    crate::progress_wait(|| p.cell.safelock_relock());
+                    p.cell
+                        .safelock_relock(p.input.proc_lock(), ERTS_PROC_LOCK_MAIN);
                 }
                 if locks & ERTS_PROC_LOCK_STATUS != 0 {
-                    p.status.safelock_relock();
+                    p.status
+                        .safelock_relock(p.input.proc_lock(), ERTS_PROC_LOCK_STATUS);
                 }
             }
             Side::Other(held) => held.lock(locks),
@@ -160,10 +176,12 @@ impl<T: Task> Side<'_, '_, T> {
         match self {
             Side::CurrentProcess(p) => {
                 if locks & ERTS_PROC_LOCK_STATUS != 0 {
-                    p.status.safelock_unlock();
+                    p.status
+                        .safelock_unlock(p.input.proc_lock(), ERTS_PROC_LOCK_STATUS);
                 }
                 if locks & ERTS_PROC_LOCK_MAIN != 0 {
-                    p.cell.safelock_unlock();
+                    p.cell
+                        .safelock_unlock(p.input.proc_lock(), ERTS_PROC_LOCK_MAIN);
                 }
             }
             Side::Other(held) => held.unlock(locks),
@@ -426,7 +444,7 @@ impl<T: Task> RunCtx<'_, T> {
     }
 
     /// See [`Process::erts_tracee`].
-    pub fn erts_tracee(&self) -> parking_lot::MutexGuard<'_, crate::ErtsTracerRefs<T::Message>> {
+    pub fn erts_tracee(&self) -> ProcLockGuard<'_, crate::ErtsTracerRefs<T::Message>> {
         self.proc.erts_tracee()
     }
 }
@@ -478,7 +496,7 @@ impl<T: Task> Process<T> {
     pub fn erts_set_sensitive(&self, on: bool, sensitive: u32) {
         #[cfg(debug_assertions)]
         assert!(self.cell.is_owned(), "written under the main lock");
-        let refs = self.tracee.lock();
+        let refs = self.lock_trace();
         let flags = if on {
             sensitive
         } else {
@@ -505,8 +523,8 @@ impl<T: Task> Process<T> {
 
     /// The tracer references of the process this context acts as (under ERTS_PROC_LOCK_TRACE).
     // Port of erts/emulator/beam/erl_trace.c:3637 (get_tracer_ref), OTP-29.1.1.
-    pub fn erts_tracee(&self) -> parking_lot::MutexGuard<'_, crate::ErtsTracerRefs<T::Message>> {
-        self.tracee.lock()
+    pub fn erts_tracee(&self) -> ProcLockGuard<'_, crate::ErtsTracerRefs<T::Message>> {
+        self.lock_trace()
     }
 }
 
@@ -517,7 +535,7 @@ pub(crate) fn change_tracee<M: crate::SignalMessage, R>(
     sensitive: u32,
     change: impl FnOnce(&mut crate::ErtsTracerRefs<M>) -> R,
 ) -> R {
-    let mut refs = p.tracee.lock();
+    let mut refs = p.lock_trace();
     let result = change(&mut refs);
     refs.retain(|r| r.flags != 0);
     let all = p.trace_flags.load(Ordering::Acquire);

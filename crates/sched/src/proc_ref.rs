@@ -387,19 +387,10 @@ impl<M: SignalMessage> SignalProbe<M> {
     // erts_set_runq_proc, `erts_proc_sched_data(BIF_P)->run_queue`), OTP-29.1.1.
     pub fn bind_scheduler(&self, scheduler_id: usize) -> (usize, bool) {
         let shared = self.field(self.shared);
-        let target = scheduler_id.checked_sub(1).unwrap_or(crate::UNBOUND_WORKER);
-        let previous = shared.bound_worker.swap(target, Ordering::AcqRel);
-        let previous_id = if previous == crate::UNBOUND_WORKER {
-            0
-        } else {
-            previous + 1
-        };
-        // `scheduler_id` stores worker + 1; `erts_set_runq_proc` compares run-queue indices.
-        let current = shared.scheduler_worker();
-        (
-            previous_id,
-            target != crate::UNBOUND_WORKER && current != target,
-        )
+        // `curr = erts_proc_sched_data(BIF_P)->run_queue`: the running process is on its own
+        // run queue (`p->run_queue`) until erts_set_runq_proc moves it.
+        let curr = shared.get_runq_proc().0;
+        shared.bind_scheduler(scheduler_id, Some(curr))
     }
 
     /// Flush and remove the parallel sender buffers of the process's message queue; the

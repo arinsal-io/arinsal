@@ -60,7 +60,7 @@ impl BeamGlobalAssembler {
         let loop_rec_label = self.label(GlobalLabels::ILoopRecShared);
         let wait_unlocked_label = self.label(GlobalLabels::WaitUnlockedShared);
         let wait_locked_label = self.label(GlobalLabels::WaitLockedShared);
-        let context_switch = self.label(GlobalLabels::ContextSwitchSimplified);
+        let do_schedule = self.label(GlobalLabels::DoSchedule);
         let offsets = self.offsets;
         let (receive_helper, decode_dist) = (self.receive_helper, self.decode_dist);
         let (wait_unlocked, wait_locked) = (self.wait_unlocked, self.wait_locked);
@@ -136,11 +136,10 @@ impl BeamGlobalAssembler {
         code.emit(|e| {
             e.mov_const(TMP2, 0)?;
             e.strb_uoff(TMP2, C_P, PROCESS_ARITY)?;
-            e.str_uoff(Gpr::xzr(), C_P, PROCESS_CURRENT)?;
-            e.ldr_uoff(ARG3, C_P, PROCESS_I)
+            e.str_uoff(Gpr::xzr(), C_P, PROCESS_CURRENT)
         })
         .map_err(fail)?;
-        code.b(context_switch).map_err(fail)?;
+        code.b(do_schedule).map_err(fail)?;
 
         // ARG1 holds the message node. "Check if message is distributed": its tag (`m[0]`) is
         // THE_NON_VALUE (0) until `beam_jit_decode_dist` decodes it; a corrupt one was removed
@@ -185,14 +184,16 @@ impl BeamGlobalAssembler {
             })
             .map_err(fail)?;
             emit_leave_runtime(code, 0, Update::NONE).map_err(fail)?;
+            // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:271-294 (emit_wait_unlocked,
+            // emit_wait_locked: `b do_schedule`), OTP-29.1.1: the wait helper set
+            // `c_p->i` (the wait target in XREG2 here) and nothing is live.
             code.emit(|e| {
                 e.str_uoff(XREG2, C_P, PROCESS_I)?;
-                e.mov_reg(ARG3, XREG2)?;
                 e.mov_const(TMP2, 0)?;
                 e.strb_uoff(TMP2, C_P, PROCESS_ARITY)
             })
             .map_err(fail)?;
-            code.b(context_switch).map_err(fail)?;
+            code.b(do_schedule).map_err(fail)?;
         }
 
         Ok(())

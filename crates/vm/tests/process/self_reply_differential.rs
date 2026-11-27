@@ -28,7 +28,9 @@ norm(T) -> T.
 all() -> [{S, run(S)} || S <- [port_monitor_order, port_monitor_marker, port_monitor_tag, port_monitor_demonitor, port_link_order, port_link_prio, gc_async_marker, gc_async_order, cpc_dead_order, suspend_dead_order, suspend_dead_marker, timer_async_order, group_leader_self]].
 
 dead_pid() -> P = spawn(fun() -> ok end), R = monitor(process, P), receive {'DOWN', R, _, _, _} -> P end.
-dead_port() -> P = open_port({spawn, "true"}, []), true = unlink(P), true = port_close(P), P.
+%% The child must outlive port_close: once it has exited the port may already be closed, and
+%% port_close raises badarg in erl too. `cat` runs until its stdin closes.
+dead_port() -> P = open_port({spawn, "cat"}, []), true = unlink(P), true = port_close(P), P.
 
 first(0) -> [];
 first(N) -> receive M -> [M | first(N - 1)] after 1000 -> [timeout] end.

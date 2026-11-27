@@ -292,7 +292,15 @@ impl Term {
     /// Local pid from its 60-bit process-table data.
     #[inline]
     pub fn pid_from_data(data: u64) -> Self {
-        let pixdata = ptab::process_table_layout().data2pixdata(data & ptab::PTAB_ID_DATA_MASK);
+        Self::pid_from_pixdata(
+            ptab::process_table_layout().data2pixdata(data & ptab::PTAB_ID_DATA_MASK),
+        )
+    }
+    /// Local pid word from its permuted table data (`pixdata`).
+    ///
+    /// Port of erts/emulator/beam/erl_term.h (make_internal_pid), OTP-29.1.1.
+    #[inline]
+    pub const fn pid_from_pixdata(pixdata: u64) -> Self {
         Self((pixdata << 4) | 3)
     }
     /// Local port from its 60-bit port number (port-table data).

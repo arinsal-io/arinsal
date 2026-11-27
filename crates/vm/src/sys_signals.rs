@@ -43,8 +43,7 @@ pub(crate) fn set_signal(
     if action != Term::atom(arinsal_term::atoms::DEFAULT)
         && action != Term::atom(arinsal_term::atoms::IGNORE)
     {
-        let runtime = process.runtime.as_ref().ok_or_else(badarg)?;
-        raw::init_dispatcher(runtime)?;
+        raw::init_dispatcher(process.runtime)?;
     }
     let handler = if action == Term::atom(arinsal_term::atoms::IGNORE) {
         libc::SIG_IGN

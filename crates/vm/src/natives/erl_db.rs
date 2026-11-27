@@ -527,7 +527,7 @@ pub(crate) extern "C" fn ets_lookup_binary_info_2(
         ets::help_busy_table(process, x[0], false)?;
         let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
         let super_user = ets::ets_super_user(process);
-        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let rt = process.runtime;
         let registry = rt.ets.read().unwrap();
         let mut heap = ProcessHeapHandle(&mut process.heap);
         let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
@@ -570,7 +570,7 @@ pub(crate) extern "C" fn ets_raw_first_1(c_p: *mut ProcessHeader, reg: *mut u64,
         ets::help_busy_table(process, x[0], false)?;
         let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
         let super_user = ets::ets_super_user(process);
-        let rt = process.runtime.ok_or_else(ets::badarg)?;
+        let rt = process.runtime;
         let registry = rt.ets.read().unwrap();
         let mut heap = ProcessHeapHandle(&mut process.heap);
         let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
@@ -611,7 +611,7 @@ pub(crate) extern "C" fn ets_raw_next_2(c_p: *mut ProcessHeader, reg: *mut u64, 
         ets::help_busy_table(process, x[0], false)?;
         let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
         let super_user = ets::ets_super_user(process);
-        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let rt = process.runtime;
         let registry = rt.ets.read().unwrap();
         let mut heap = ProcessHeapHandle(&mut process.heap);
         let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
@@ -652,7 +652,7 @@ pub(crate) extern "C" fn ets_whereis_1(c_p: *mut ProcessHeader, reg: *mut u64, i
         let Some(name) = x[0].as_atom() else {
             return Err(ets::badarg());
         };
-        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let rt = process.runtime;
         let registry = rt.ets.read().unwrap();
         let mut heap = ProcessHeapHandle(&mut process.heap);
         match registry.whereis(name) {
@@ -682,7 +682,7 @@ pub(crate) extern "C" fn ets_slot_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
         ets::help_busy_table(process, x[0], false)?;
         let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
         let super_user = ets::ets_super_user(process);
-        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let rt = process.runtime;
         let registry = rt.ets.read().unwrap();
         let mut heap = ProcessHeapHandle(&mut process.heap);
         let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
@@ -719,7 +719,7 @@ pub(crate) extern "C" fn ets_first_1(c_p: *mut ProcessHeader, reg: *mut u64, i: 
         ets::help_busy_table(process, x[0], false)?;
         let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
         let super_user = ets::ets_super_user(process);
-        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let rt = process.runtime;
         let registry = rt.ets.read().unwrap();
         let mut heap = ProcessHeapHandle(&mut process.heap);
         let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
@@ -754,7 +754,7 @@ pub(crate) extern "C" fn ets_last_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u
         ets::help_busy_table(process, x[0], false)?;
         let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
         let super_user = ets::ets_super_user(process);
-        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let rt = process.runtime;
         let registry = rt.ets.read().unwrap();
         let mut heap = ProcessHeapHandle(&mut process.heap);
         let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
@@ -789,7 +789,7 @@ pub(crate) extern "C" fn ets_next_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
         ets::help_busy_table(process, x[0], false)?;
         let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
         let super_user = ets::ets_super_user(process);
-        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let rt = process.runtime;
         let registry = rt.ets.read().unwrap();
         let mut heap = ProcessHeapHandle(&mut process.heap);
         let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
@@ -825,7 +825,7 @@ pub(crate) extern "C" fn ets_prev_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
         ets::help_busy_table(process, x[0], false)?;
         let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
         let super_user = ets::ets_super_user(process);
-        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let rt = process.runtime;
         let registry = rt.ets.read().unwrap();
         let mut heap = ProcessHeapHandle(&mut process.heap);
         let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
@@ -861,7 +861,7 @@ pub(crate) extern "C" fn ets_rename_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
         ets::help_busy_table(process, x[0], false)?;
         let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
         let super_user = ets::ets_super_user(process);
-        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let rt = process.runtime;
         let mut registry = rt.ets.write().unwrap();
         let heap = ProcessHeapHandle(&mut process.heap);
         let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
@@ -906,7 +906,7 @@ pub(crate) extern "C" fn ets_info_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u
             if let Some(value) = ets::info_counters(process, Some(ctx), caller, &args)? {
                 return Ok(value);
             }
-            let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+            let rt = process.runtime;
             let registry = rt.ets.read().unwrap();
             let tid = match ets::resolve(&registry, x[0]) {
                 Ok(tid) => tid,
@@ -965,7 +965,7 @@ pub(crate) extern "C" fn ets_info_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
             if let Some(value) = ets::info_counters(process, Some(ctx), caller, &args)? {
                 return Ok(value);
             }
-            let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+            let rt = process.runtime;
             let registry = rt.ets.read().unwrap();
             let tid = match ets::resolve(&registry, x[0]) {
                 Ok(tid) => tid,
@@ -1011,7 +1011,7 @@ pub(crate) extern "C" fn ets_setopts_2(c_p: *mut ProcessHeader, reg: *mut u64, i
         ets::help_busy_table(process, x[0], false)?;
         let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
         let super_user = ets::ets_super_user(process);
-        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let rt = process.runtime;
         let registry = rt.ets.read().unwrap();
         let mut heap = ProcessHeapHandle(&mut process.heap);
         let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
@@ -1138,7 +1138,7 @@ pub(crate) extern "C" fn ets_first_lookup_1(c_p: *mut ProcessHeader, reg: *mut u
         ets::help_busy_table(process, x[0], false)?;
         let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
         let super_user = ets::ets_super_user(process);
-        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let rt = process.runtime;
         let registry = rt.ets.read().unwrap();
         let mut heap = ProcessHeapHandle(&mut process.heap);
         let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
@@ -1174,7 +1174,7 @@ pub(crate) extern "C" fn ets_last_lookup_1(c_p: *mut ProcessHeader, reg: *mut u6
         ets::help_busy_table(process, x[0], false)?;
         let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
         let super_user = ets::ets_super_user(process);
-        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let rt = process.runtime;
         let registry = rt.ets.read().unwrap();
         let mut heap = ProcessHeapHandle(&mut process.heap);
         let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
@@ -1210,7 +1210,7 @@ pub(crate) extern "C" fn ets_next_lookup_2(c_p: *mut ProcessHeader, reg: *mut u6
         ets::help_busy_table(process, x[0], false)?;
         let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
         let super_user = ets::ets_super_user(process);
-        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let rt = process.runtime;
         let registry = rt.ets.read().unwrap();
         let mut heap = ProcessHeapHandle(&mut process.heap);
         let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
@@ -1249,7 +1249,7 @@ pub(crate) extern "C" fn ets_prev_lookup_2(c_p: *mut ProcessHeader, reg: *mut u6
         ets::help_busy_table(process, x[0], false)?;
         let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
         let super_user = ets::ets_super_user(process);
-        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let rt = process.runtime;
         let registry = rt.ets.read().unwrap();
         let mut heap = ProcessHeapHandle(&mut process.heap);
         let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
@@ -1293,7 +1293,7 @@ pub(crate) extern "C" fn ets_safe_fixtable_2(
         let caller_pid = process.self_pid().ok_or_else(ets::badarg)?;
         let caller = caller_pid.to_term().ok_or_else(ets::badarg)?;
         let super_user = ets::ets_super_user(process);
-        let rt = process.runtime.ok_or_else(ets::badarg)?;
+        let rt = process.runtime;
         let registry = rt.ets.read().unwrap();
         let tid = {
             let heap = ProcessHeapHandle(&mut process.heap);
@@ -1358,7 +1358,7 @@ pub(crate) extern "C" fn ets_delete_object_2(
         ets::help_busy_table(process, x[0], false)?;
         let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
         let super_user = ets::ets_super_user(process);
-        let rt = process.runtime.as_ref().ok_or_else(ets::badarg)?;
+        let rt = process.runtime;
         let registry = rt.ets.read().unwrap();
         let heap = ProcessHeapHandle(&mut process.heap);
         let tid = ets::handle(&mut *heap.0, &registry, x[0])?;

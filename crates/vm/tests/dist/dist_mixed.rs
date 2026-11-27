@@ -770,6 +770,82 @@ fn dist_mixed_spawn_and_monitor() {
     );
 }
 
+/// The remote parent is already in the child's link tree when its entry function runs.
+#[test]
+fn dist_mixed_spawn_request_child_links_match_otp() {
+    let _serial = serial_test();
+    let expression = r#"
+        process_flag(trap_exit, true),
+        Parent = self(),
+        Ref = spawn_request(N, erlang, apply, [fun() ->
+            {links, Links} = process_info(self(), links),
+            Parent ! {child_link, lists:member(Parent, Links)},
+            receive finish -> exit(child_finished) end
+        end, []], [link]),
+        Child = receive {spawn_reply, Ref, ok, Pid} -> Pid
+                after 10000 -> exit(no_spawn_reply) end,
+        Linked = receive {child_link, Present} -> Present
+                 after 10000 -> exit(no_child_link_report) end,
+        Child ! finish,
+        receive {'EXIT', Child, child_finished} -> ok
+        after 10000 -> exit(no_child_exit) end,
+        io:format("SPAWN_CHILD_LINK ~p~nDIST_MIXED_OK~n", [Linked])
+    "#;
+    let expected = emon_run(false, false, expression, "SPAWN_CHILD_LINK");
+    assert_eq!(expected, "SPAWN_CHILD_LINK true");
+    assert_eq!(
+        emon_run(false, true, expression, "SPAWN_CHILD_LINK"),
+        expected
+    );
+}
+
+/// Messages, spawn replies and DOWN signals from one remote child share a sender order.
+#[test]
+fn dist_mixed_spawn_request_message_and_down_order_match_otp() {
+    let _serial = serial_test();
+    let expression = r#"
+        process_flag(message_queue_data, off_heap),
+        erts_debug:set_internal_state(available_internal_state, true),
+        true = erts_debug:set_internal_state(proc_sig_buffers, true),
+        Parent = self(),
+        [begin
+            Ref = spawn_request(N, erlang, apply, [fun() ->
+                Parent ! {sequence, self(), I},
+                exit(sequence_done)
+            end, []], [monitor]),
+            {spawn_reply, Ref, ok, Child} = receive Reply -> Reply
+                                           after 10000 -> exit(no_spawn_reply) end,
+            {sequence, Child, I} = receive Msg -> Msg after 10000 -> exit(no_message) end,
+            {'DOWN', Ref, process, Child, sequence_done} =
+                receive Down -> Down after 10000 -> exit(no_down) end
+        end || I <- lists:seq(1, 16)],
+        io:format("DIST_SENDER_ORDER ok~nDIST_MIXED_OK~n")
+    "#;
+    let expected = emon_run(false, false, expression, "DIST_SENDER_ORDER");
+    assert_eq!(
+        emon_run(true, false, expression, "DIST_SENDER_ORDER"),
+        expected
+    );
+}
+
+/// A valid distribution message to an exited PID does not end its connection.
+#[test]
+fn dist_mixed_send_to_dead_external_pid_keeps_connection_match_otp() {
+    let _serial = serial_test();
+    let expression = r#"
+        true = monitor_node(N, true),
+        {Child, Ref} = spawn_monitor(N, erlang, exit, [finished]),
+        receive {'DOWN', Ref, process, Child, finished} -> ok
+        after 10000 -> exit(no_child_exit) end,
+        late_message = Child ! late_message,
+        N = erpc:call(N, erlang, node, []),
+        receive {nodedown, N} -> exit(connection_closed) after 0 -> ok end,
+        io:format("DIST_DEAD_PID ok~nDIST_MIXED_OK~n")
+    "#;
+    let expected = emon_run(false, false, expression, "DIST_DEAD_PID");
+    assert_eq!(emon_run(false, true, expression, "DIST_DEAD_PID"), expected);
+}
+
 /// A parent that exits while its remote `spawn_request(..., [link])` is pending waits for the
 /// reply and sends the child its exit reason (erl_process.c:13647
 /// proc_exit_handle_pend_spawn_monitors); the remote children do not leak.
@@ -876,10 +952,14 @@ fn dist_mixed_priority_link_and_spawn_request_match_erts() {
             "Classes=[case M of {{'EXIT',P2,normal}}->exit; {{'DOWN',R,process,P2,normal}}->down; ordinary->ordinary; _->other end || M <- Flush()], ",
             "PriorityFirst=case Classes of [exit,down,ordinary]->true; [down,exit,ordinary]->true; _->false end, ",
             "SpawnCleared=element(2,process_info(self(),priority_messages)), ",
+            // Hold the test-owned loopback peer so the request stays outstanding while checked.
+            "PeerPid=erpc:call(N,os,getpid,[]), []=os:cmd(\"kill -STOP \"++PeerPid), ",
+            "{{AbandonPending,Abandoned}}=try ",
             "R2=erlang:spawn_request(N,timer,sleep,[5000],[{{link,[priority]}},{{monitor,[priority]}}]), ",
-            "AbandonPending=element(2,process_info(self(),priority_messages)), ",
-            "true=erlang:spawn_request_abandon(R2), Abandoned=not element(2,process_info(self(),priority_messages)), ",
-            "false=erlang:spawn_request_abandon(R2), timer:sleep(100), ",
+            "Pending=element(2,process_info(self(),priority_messages)), ",
+            "true=erlang:spawn_request_abandon(R2), Cleared=not element(2,process_info(self(),priority_messages)), ",
+            "false=erlang:spawn_request_abandon(R2), {{Pending,Cleared}} ",
+            "after []=os:cmd(\"kill -CONT \"++PeerPid) end, timer:sleep(100), ",
             "io:format(\"PRIO_FOLLOWUPS ~p~n\",[[LinkPriority,LinkCleared,SpawnPending,PriorityFirst,SpawnCleared,AbandonPending,Abandoned]]), ",
             "io:format(\"DIST_MIXED_OK prio_followups~n\")"
         ),
@@ -1081,6 +1161,27 @@ fn local_eval(arinsal: bool, distributed: bool, expression: &str, marker: &str) 
 /// pending (ERTS_DSIG_PREP_PENDING queues, also with `noconnect`); otherwise the failed
 /// setup races the sends, which under qemu take as long as the epmd lookup on both runtimes.
 const NOCONN_CLIENT: &str = r#"process_flag(trap_exit,true), Far=list_to_atom("dm_absent_"++integer_to_list(erlang:unique_integer([positive]))++"@localhost"), FarB=atom_to_binary(Far), FarL=byte_size(FarB), Ext=binary_to_term(<<131,88,100,FarL:16,FarB/binary,7:32,0:32,1:32>>), Has=fun() -> {links,Ls}=process_info(self(),links), lists:member(Ext,Ls) end, L1=link(Ext), E1=receive {'EXIT',Ext,R1} -> R1 after 3000 -> timeout end, H1=Has(), L2=link(Ext), E2=receive {'EXIT',Ext,R2} -> R2 after 3000 -> timeout end, {NT,NTM}=spawn_monitor(fun() -> link(Ext), receive after 3000 -> survived end end), NTR=receive {'DOWN',NTM,process,NT,R3} -> R3 after 5000 -> timeout end, M1=monitor(process,Ext), D1=receive {'DOWN',M1,process,O1,R4} -> {O1=:=Ext,R4} after 3000 -> timeout end, D2=try monitor(process,{x,Far}) of M2 -> receive {'DOWN',M2,process,O2,R5} -> {O2=:={x,Far},R5} after 3000 -> timeout end catch error:Er -> {error,Er} end, M3=monitor(process,Ext), DI=demonitor(M3,[info]), DQ=receive {'DOWN',M3,_,_,_} -> got_down after 300 -> quiet end, DIQ=(DI andalso DQ=:=quiet) orelse (not DI andalso DQ=:=got_down), M4=monitor(process,Ext), receive {'DOWN',M4,_,_,_} -> ok after 3000 -> ok end, DF=demonitor(M4,[info]), DF2=demonitor(M4), M5=monitor(process,Ext,[{tag,mytag}]), D5=receive {mytag,M5,process,_,R6} -> R6 after 3000 -> timeout end, NK=whereis(net_kernel), NKS=is_pid(NK) andalso erlang:suspend_process(NK), S1=(Ext ! hi), S2=erlang:send({x,Far},hi), S3=erlang:send(Ext,hi,[noconnect]), S4=erlang:send({x,Far},hi,[noconnect]), NKS andalso erlang:resume_process(NK), SR1=erlang:spawn_request(Far,erlang,self,[],[]), SP1=receive {spawn_reply,SR1,A1,B1} -> {A1,B1} after 5000 -> timeout end, SR2=erlang:spawn_request(Far,erlang,self,[],[{reply_tag,tg},monitor,link]), SP2=receive {tg,SR2,A2,B2} -> {A2,B2} after 5000 -> timeout end, U=unlink(Ext), Mons=process_info(self(),monitors), Q=receive Any -> {unexpected,Any} after 300 -> quiet end, io:format("NOCONN_RESULT ~p~n",[[node()=/=nonode@nohost,L1,E1,H1,L2,E2,NTR,D1,D2,DIQ,DF,DF2,D5,S1,S2,S3,S4,SP1,SP2,U,Mons,Q]])"#;
+
+#[test]
+fn dist_mixed_external_pid_of_nonode_uses_its_dist_entry() {
+    let _serial = serial_test();
+    let expression = r#"
+        process_flag(trap_exit, true),
+        true = (node() =/= nonode@nohost),
+        Name = <<"nonode@nohost">>,
+        Len = byte_size(Name),
+        Pid = binary_to_term(<<131,88,100,Len:16,Name/binary,7:32,0:32,1:32>>),
+        Send = erlang:send(Pid, test, [noconnect]),
+        true = link(Pid),
+        Ref = monitor(process, Pid),
+        Link = receive {'EXIT', Pid, Reason1} -> Reason1 after 5000 -> timeout end,
+        Down = receive {'DOWN', Ref, process, Pid, Reason2} -> Reason2
+               after 5000 -> timeout end,
+        io:format("NONODE_ROUTE ~p~n", [{Send, Link, Down}])
+    "#;
+    let expected = local_eval(false, true, expression, "NONODE_ROUTE");
+    assert_eq!(local_eval(true, true, expression, "NONODE_ROUTE"), expected);
+}
 
 #[test]
 fn dist_mixed_unavailable_node_links_monitors_match_otp() {

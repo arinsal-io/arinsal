@@ -99,7 +99,7 @@ fn request_allocators(
         super::alloc_atoms::note_allocated_areas();
     }
     let sources = MemorySources::gather(process);
-    let runtime = process.runtime.ok_or_else(badarg)?;
+    let runtime = process.runtime;
     let target = process.self_pid().ok_or_else(badarg)?;
     let names = names
         .iter()

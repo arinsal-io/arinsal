@@ -12,6 +12,10 @@ use std::str::FromStr;
 
 use flate2::Compression;
 
+/// The most `ErtsDigit` words a bignum has.
+// Port of erts/emulator/beam/erl_term.h (BIG_ARITY_MAX, ARCH_64), OTP-29.1.1.
+pub const BIG_ARITY_MAX: usize = (1 << 16) - 1;
+
 /// The owner of a magic reference inside an [`OwnedTerm`]: an opaque counted owner (the
 /// magic binary) plus the reference identity.
 #[derive(Clone)]
@@ -1242,7 +1246,7 @@ fn scan_decoded_size_tag(
         }
         111 => {
             let n = r.u32()? as usize;
-            if n > 65_535 * 4 {
+            if n > BIG_ARITY_MAX * size_of::<u64>() {
                 return Err(invalid(at, "bignum too large"));
             }
             r.take(

@@ -111,9 +111,8 @@ mod boot_loop1_shared_tests {
     #[test]
     fn collection_roots_only_the_live_registers() {
         let _node = crate::boot::test_node();
-        let mut process = Process::new();
+        let mut process = Process::new(crate::boot::test_runtime());
         arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
-        process.runtime = crate::erl_init::erts_runtime();
         // `reg`, the register array the caller holds.
         let mut reg = [Term::NIL; 2];
         process.ensure_objv(2, &mut reg[..0]);
@@ -146,7 +145,7 @@ mod boot_loop1_shared_tests {
                 &[],
             )
             .unwrap();
-        let mut vm = Vm {};
+        let mut vm = crate::boot::test_node();
         let id = vm.load_bytes(&beam).unwrap();
         let code = crate::code_ix::code_tables(crate::code_ix::erts_active_code_ix());
         assert_eq!(code.modules[id].name, "boot_loop1_shared");
@@ -309,6 +308,12 @@ pub fn erts_exit(status: i32) -> ! {
 }
 
 impl Vm {
+    /// A process of this node's runtime, built as erl_create_process fills the struct
+    /// before it is published in the process table.
+    pub fn new_process(&self) -> Process {
+        Process::new(erl_init::erts_runtime().expect("a node handle exists after erl_init"))
+    }
+
     /// Parse and load every BEAM file beneath a directory, reporting errors.
     pub fn load_file(&mut self, path: &Path) -> Result<usize, VmError> {
         let bytes = std::fs::read(path).map_err(|e| VmError::Load(e.to_string()))?;

@@ -155,13 +155,13 @@ pub(crate) fn dirty_process_handle_signals(
     target: Term,
 ) -> Result<Term, VmError> {
     // erts compares BIF_P with the three dirty signal handler processes.
-    if !process.runtime.as_ref().is_some_and(|runtime| {
-        runtime
-            .dirty_signal_handlers
-            .lock()
-            .unwrap()
-            .contains(&ctx.pid())
-    }) {
+    if !process
+        .runtime
+        .dirty_signal_handlers
+        .lock()
+        .unwrap()
+        .contains(&ctx.pid())
+    {
         return Err(VmError::Trap(crate::exceptions::Trap::error(Term::atom(
             arinsal_term::atoms::NOTSUP,
         ))));
@@ -245,7 +245,7 @@ pub(crate) fn take_origin_monitor_down(
 
 /// The alias a monitor with `explicit_unalias` leaves behind once it is gone.
 fn insert_explicit_unalias(process: &mut Process, id: u64) {
-    let creator = process.self_pid().map_or(0, Pid::data);
+    let creator = process.self_pid().map_or(Term::NIL, Term::from);
     process
         .monitors
         .insert(crate::proc_create::origin_monitor_with_reference(
@@ -255,7 +255,7 @@ fn insert_explicit_unalias(process: &mut Process, id: u64) {
                 false,
             ),
             creator,
-            0,
+            Term::NIL,
             crate::proc_create::OriginMonitor::Alias,
         ));
 }
@@ -327,7 +327,7 @@ pub(crate) fn monitor_port(
     tag: Term,
     alias_mode: Option<crate::proc_create::AliasMode>,
 ) -> Result<Term, VmError> {
-    let runtime = process.runtime.ok_or_else(|| badarg("monitor/2"))?;
+    let runtime = process.runtime;
     let reference_id = process.next_ref();
     let reference_term = if alias_mode.is_some() {
         pid_reference(process, reference_id, me)?
@@ -353,8 +353,8 @@ pub(crate) fn monitor_port(
         let (origin, _target) = crate::proc_create::create_monitor_with_reference_at(
             process.heap.alloc_ix(),
             crate::proc_create::monitor_reference(reference_id, alias_mode, false),
-            me.data(),
-            0,
+            me.into(),
+            Term::NIL,
             monitor_info_for(tag, None)?,
             crate::proc_create::OriginMonitor::DistPort {
                 object: std::mem::ManuallyDrop::new(Box::new(object)),
@@ -371,8 +371,8 @@ pub(crate) fn monitor_port(
     let (origin, target_half) = crate::proc_create::create_monitor_with_reference_at(
         process.heap.alloc_ix(),
         crate::proc_create::monitor_reference(reference_id, alias_mode, false),
-        me.data(),
-        0,
+        me.into(),
+        Term::NIL,
         crate::proc_create::MonitorInfo::with_port_name(
             (tag != Term::atom(arinsal_term::atoms::DOWN)).then_some(tag),
             name,
@@ -703,7 +703,6 @@ fn dispatch_system_task(
     let message = Message::copy_from(msg)?;
     let scheduler = process
         .runtime
-        .expect("running process has its erts runtime")
         .scheduler()
         .expect("running process has its scheduler");
     match scheduler.send(Term::atom(arinsal_term::atoms::SYSTEM), handler, message) {
@@ -1076,7 +1075,6 @@ pub(crate) fn group_leader_reply(process: &mut Process, requester: Pid, id: u64,
     // Port of erl_proc_sig_queue.c (group_leader_reply): the result is queued from `am_system`.
     let scheduler = process
         .runtime
-        .expect("running process has its erts runtime")
         .scheduler()
         .expect("running process has its scheduler");
     match scheduler.send(Term::atom(arinsal_term::atoms::SYSTEM), requester, message) {
@@ -1314,9 +1312,8 @@ pub(crate) fn send_noproc_down(
 ) -> Result<(), VmError> {
     // A named target is reported by name; the signal sender is then irrelevant.
     let from = target_pid.or_else(|| name.map(|_| me));
-    if let Some(from) = from
-        && let Some(runtime) = process.runtime
-    {
+    if let Some(from) = from {
+        let runtime = process.runtime;
         let info = monitor_info_for(tag, name)?;
         let (origin, _target) = crate::proc_create::create_monitor_with_reference_at(
             process.heap.alloc_ix(),
@@ -1324,8 +1321,8 @@ pub(crate) fn send_noproc_down(
                 crate::proc_create::monitor_reference(id, alias_mode, false),
                 priority,
             ),
-            me.data(),
-            from.data(),
+            me.into(),
+            from.into(),
             info,
             crate::proc_create::OriginMonitor::Process(crate::proc_create::OriginHalf),
         );
@@ -1374,8 +1371,8 @@ pub(crate) fn send_noproc_down(
             crate::proc_create::monitor_reference(id, alias_mode, false),
             priority,
         ),
-        me.data(),
-        0,
+        me.into(),
+        Term::NIL,
         monitor_info_for(tag, name)?,
         crate::proc_create::OriginMonitor::Distributed,
     );
@@ -1386,7 +1383,6 @@ pub(crate) fn send_noproc_down(
     let message = Message::copy_from(down)?;
     process
         .runtime
-        .ok_or_else(|| badarg("monitor/2"))?
         .scheduler()?
         .signal(
             me,
@@ -1414,7 +1410,6 @@ pub(crate) fn send_noproc_down_half(
     }
     process
         .runtime
-        .ok_or_else(|| VmError::Unsupported("monitor: no runtime".into()))?
         .scheduler()?
         .signal(target, me, arinsal_sched::Signal::MonitorDownHalf { half })
         .map_err(|error| VmError::Unsupported(format!("monitor: {error}")))
@@ -1570,9 +1565,7 @@ pub(crate) fn trace_cleaner_send(
     ctx: &mut RunCtx<'_, crate::Process>,
     to: Term,
 ) -> Result<Term, VmError> {
-    let Some(runtime) = process.runtime else {
-        return Err(badarg("send_trace_clean_signal/1"));
-    };
+    let runtime = process.runtime;
     let is_cleaner = runtime.reg.whereis_proc_str("erts_trace_cleaner") == process.self_pid();
     if !is_cleaner {
         return Err(VmError::Trap(crate::exceptions::Trap::error(Term::atom(

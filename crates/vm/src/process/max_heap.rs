@@ -71,9 +71,7 @@ pub(super) fn reached_max_heap_size(
 // g_proc_sched. Port of erl_gc.c:3756 (error_logger report in `reached_max_heap_size`),
 // OTP-29.1.1.
 fn report_max_heap(process: &mut Process, limit: MaxHeap, used: u64, gc_info: Term) {
-    let Some(runtime) = process.runtime else {
-        return;
-    };
+    let runtime = process.runtime;
     let Some(self_pid) = process.self_pid() else {
         return;
     };

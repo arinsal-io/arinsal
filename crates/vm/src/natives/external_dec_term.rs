@@ -8,6 +8,8 @@ mod raw;
 
 use super::external_dec::{B2T_MEMCPY_FACTOR, B2tState};
 use super::external_dec_size::ValidatedBytes;
+use arinsal_alloc::typed::ErtsAlcType;
+use arinsal_term::raw::pstack::{PStack, SavedPStack};
 use arinsal_term::raw::{HeapSlotPtr, copy_to_binary_payload, term_from_bits};
 use arinsal_term::{
     Atom, AtomEncoding, FunEntry, HeapAlloc, HeapFactory, HeapReservation, HxNode, Node,
@@ -160,7 +162,7 @@ pub(crate) struct B2tDecodeContext {
     pub(crate) remaining_n: usize,
     pub(crate) remaining_bytes: usize,
     /// `map_array` saved across a yield (`PSTACK_SAVE`).
-    pub(crate) map_array: raw::SavedPStack<DecTermMap, 10>,
+    pub(crate) map_array: SavedPStack<DecTermMap>,
 }
 
 /// `flags` of `dec_term`: `ERTS_DIST_EXT_BTT_SAFE`, `ERTS_DIST_EXT_INTERNAL_NC`, and this node
@@ -471,8 +473,8 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
     let mut r = Reader::new(validated, ep);
     let mut next: Option<HeapSlotPtr>;
     let mut hp = HeapSlotPtr::from_ptr(fac.cursor()).ok_or(TermError::BadArg)?;
-    let mut map_default = raw::PStackDefault::<DecTermMap, 10>::new();
-    let mut map_array = raw::PStack::declare(&mut map_default);
+    let mut map_default = [const { std::mem::MaybeUninit::uninit() }; 10];
+    let mut map_array = PStack::declare(&mut map_default);
     if let Some(c) = ctx.as_deref_mut() {
         next = c.dc.next;
         r.set_at(c.dc.ep);
@@ -545,6 +547,8 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                 return Ok(None);
             }
         }
+        // Port of erts/emulator/beam/external.c:4408 (dec_term), OTP-29.1.1.
+        map_array.change_allocator(ErtsAlcType::SAVED_ESTACK);
         map_array.restore(&mut c.dc.map_array);
     } else {
         next = objp;
@@ -802,7 +806,8 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
     // Iterate through all the maps bottom-up: hash the keys and build the inner HAMT nodes of
     // hashmaps, check for duplicate keys and sort the keys of flatmaps. From here the factory
     // may produce heap fragments.
-    while let Some(map) = map_array.last().copied() {
+    let mut top = map_array.top_mut().copied();
+    while let Some(map) = top {
         match map.objp {
             Some(objp) => {
                 let mut hxns = Vec::with_capacity(map.size);
@@ -834,7 +839,7 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                 }
             }
         }
-        map_array.pop();
+        top = map_array.pop().copied();
     }
 
     if let Some(c) = ctx {

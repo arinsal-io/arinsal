@@ -54,7 +54,7 @@ fn child() -> bool {
     let mut vm = crate::common::node();
     vm.load_bytes(&std::fs::read(beam_path).unwrap()).unwrap();
     let actual = vm.eval_scheduled(MODULE, "run", &[], 2).unwrap();
-    println!("RESULT:{}", actual.text);
+    println!("RESULT:{}", actual.text());
     arinsal_vm::erts_exit(0)
 }
 

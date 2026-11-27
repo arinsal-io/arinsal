@@ -390,6 +390,18 @@ pub(crate) fn erts_tse_wait(event: &super::ThreadEvent) {
 /// event stays with the thread, as `ethr_leave_ts_event` of a fetch from `ethr_get_ts_event`.
 pub(crate) fn erts_tse_return(_event: &super::ThreadEvent) {}
 
+/// A process lock waiter link (`lck->queue[ix]`, `wtr->next`, `wtr->prev`): a possibly-null
+/// tse, read under the pix lock that guards every write of it.
+// Port of erts/emulator/beam/erl_process_lock.c:189-232 (enqueue_waiter, dequeue_waiter),
+// OTP-29.1.1.
+pub(crate) fn proc_lock_waiter_load(
+    slot: &AtomicPtr<super::ThreadEvent>,
+) -> Option<&'static super::ThreadEvent> {
+    // A linked tse belongs to a thread blocked in wait_for_locks until a transfer_locks
+    // unlinks and wakes it, so the thread (and its thread-local event) outlives the link.
+    tse_from_ptr(slot.load(Ordering::Relaxed))
+}
+
 /// `intrnl->misc.data.blocker_event` load of a possibly-null tse.
 pub(crate) fn blocker_event_load(
     slot: &AtomicPtr<super::ThreadEvent>,

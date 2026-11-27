@@ -69,10 +69,10 @@ pub(crate) extern "C" fn erts_internal_trace_session_destroy_1(
             ctx,
             bif,
             &[session_term],
-            |vm, process, ctx| {
+            |_, process, ctx| {
                 let session = crate::natives::proc::trace_session_object(process, session_term)
                     .ok_or_else(badarg)?;
-                crate::natives::proc::trace_session_destroy(vm, process, ctx, session)
+                crate::natives::proc::trace_session_destroy(process, ctx, session)
             },
         )
     })
@@ -174,8 +174,8 @@ pub(crate) extern "C" fn erts_internal_trace_pattern_3(
         reg,
         i,
         crate::bif_table::BIF_ERTS_INTERNAL_TRACE_PATTERN_3,
-        |vm, process, ctx, [spec, pattern, flags]| {
-            crate::natives::proc::trace_pattern(vm, process, ctx, 0, spec, pattern, flags)
+        |_, process, ctx, [spec, pattern, flags]| {
+            crate::natives::proc::trace_pattern(process, ctx, 0, spec, pattern, flags)
         },
     )
 }
@@ -192,10 +192,10 @@ pub(crate) extern "C" fn erts_internal_trace_pattern_4(
         reg,
         i,
         crate::bif_table::BIF_ERTS_INTERNAL_TRACE_PATTERN_4,
-        |vm, process, ctx, [session, spec, pattern, flags]| {
+        |_, process, ctx, [session, spec, pattern, flags]| {
             let session =
                 crate::natives::proc::trace_session_id(process, session).ok_or_else(badarg)?;
-            crate::natives::proc::trace_pattern(vm, process, ctx, session, spec, pattern, flags)
+            crate::natives::proc::trace_pattern(process, ctx, session, spec, pattern, flags)
         },
     )
 }

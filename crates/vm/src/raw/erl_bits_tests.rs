@@ -21,7 +21,11 @@ use arinsal_term::{
 use similar_asserts::assert_eq;
 
 fn process_with_heap(words: usize) -> Process {
-    Process::with_spawn_registers_heap(6, ProcessHeap::with_words(words))
+    Process::with_spawn_registers_heap(
+        crate::boot::test_runtime(),
+        6,
+        ProcessHeap::with_words(words),
+    )
 }
 
 /// Call the raw erts entry and tag its returned `ErlSubBits*` as an Erlang term.

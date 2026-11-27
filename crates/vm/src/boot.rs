@@ -159,10 +159,7 @@ fn load_preloaded(vm: &Vm, erts_ebin: &Path) -> Result<(), VmError> {
         let on_load = prepared.has_on_load();
         Vm::finish_loading(&staging, prepared, on_load);
     }
-    staging
-        .end()
-        .ok_or_else(|| VmError::Load("load_preloaded: staging area not open".into()))?
-        .commit();
+    staging.end().commit();
     Ok(())
 }
 
@@ -316,6 +313,17 @@ fn find_erl_child_setup() -> std::path::PathBuf {
     );
 }
 
+/// The runtime of this test process's node ([`test_node`]), booted on first use: every
+/// process belongs to a runtime, so a unit test that builds one needs the node first.
+#[cfg(test)]
+pub(crate) fn test_runtime() -> &'static crate::process::Runtime {
+    if let Some(runtime) = crate::erl_init::erts_runtime() {
+        return runtime;
+    }
+    drop(test_node());
+    crate::erl_init::erts_runtime().expect("test node runs erl_init")
+}
+
 /// The node of this test process, started as `arinsal -noshell -noinput` ([`erl_start`]) and
 /// returned once `init:get_status()` is `{started, started}`: erts has no bare VM to evaluate
 /// in. Each test runs in its own OS process (nextest), so every test gets a fresh node.
@@ -359,13 +367,13 @@ pub(crate) fn test_node() -> std::sync::MutexGuard<'static, Vm> {
             let registered = vm
                 .eval_scheduled("erlang", "whereis", &[init], 0)
                 .expect("erlang:whereis(init)")
-                .text
+                .text()
                 != "undefined";
             if registered
                 && vm
                     .eval_scheduled("init", "get_status", &[], 0)
                     .expect("init:get_status()")
-                    .text
+                    .text()
                     == "{started,started}"
             {
                 return std::sync::Mutex::new(vm);

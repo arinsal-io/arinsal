@@ -119,3 +119,16 @@ pub extern "C" fn check_monitor_long_schedule(
 #[allow(non_upper_case_globals)]
 #[unsafe(no_mangle)]
 pub static erts_system_monitor_long_schedule: AtomicU64 = AtomicU64::new(0);
+
+/// `Uint erts_system_monitor_long_msgq_on`: the lowest `long_message_queue` upper limit of
+/// the system monitor sessions, 0 when none monitors it.
+// Port of erts/emulator/beam/erl_process.c:435 (erts_system_monitor_long_msgq_on), OTP-29.1.1.
+#[allow(non_upper_case_globals)]
+pub static erts_system_monitor_long_msgq_on: AtomicU64 = AtomicU64::new(0);
+
+/// `Sint erts_system_monitor_long_msgq_off`: the highest `long_message_queue` lower limit of
+/// the system monitor sessions, -1 when none monitors it.
+// Port of erts/emulator/beam/erl_process.c:438 (erts_system_monitor_long_msgq_off), OTP-29.1.1.
+#[allow(non_upper_case_globals)]
+pub static erts_system_monitor_long_msgq_off: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(-1);

@@ -170,6 +170,7 @@ impl RunQueueBalance {
     /// (the lock orders the writers); the run queue's first entry marks it non-empty
     /// (`erts_non_empty_runq`), the first entry of a priority sets its `rq->flags` bit.
     // Port of erts/emulator/beam/erl_process.h:798-827 (erts_add_runq_len), OTP-29.1.1.
+    #[inline]
     pub(crate) fn add_len(&self, prio: usize, n: i32) {
         let mut len = self.total_len.load(Ordering::Relaxed);
         if len == 0 {
@@ -195,6 +196,7 @@ impl RunQueueBalance {
     /// `erts_sub_runq_len`, with `rq->mtx` held: plain loads and stores; the last entry of a
     /// priority clears its `rq->flags` bit.
     // Port of erts/emulator/beam/erl_process.h:836-858 (erts_sub_runq_len), OTP-29.1.1.
+    #[inline]
     pub(crate) fn sub_len(&self, prio: usize, n: i32) {
         let len = self.total_len.load(Ordering::Relaxed) - n;
         debug_assert!(len >= 0);
@@ -572,6 +574,19 @@ impl<T: Task> Balance<T> {
             .flatten()
     }
 
+    /// The run queue that run queue `ix` evacuates its entries of priority level `prio` to
+    /// (`mp->prio[prio].runq` of an evacuating path); `None` when it does not evacuate.
+    // Port of erts/emulator/beam/erl_process.c:4305-4460 (evacuate_run_queue), OTP-29.1.1.
+    pub(crate) fn evacuation_run_queue(&self, ix: usize, prio: usize) -> Option<usize> {
+        self.paths
+            .with_path(ix, |path| {
+                (path.flags & flg_evacuate(prio) != 0)
+                    .then_some(path.prio[prio].runq)
+                    .flatten()
+            })
+            .flatten()
+    }
+
     /// Port of erts/emulator/beam/erl_process.h:2486 (erts_check_emigration_need),
     /// OTP-29.1.1.
     #[inline]
@@ -579,11 +594,12 @@ impl<T: Task> Balance<T> {
         // Port of erl_process.h (erts_check_emigration_need): the flags and path fields are
         // read from the same ErtsMigrationPaths block, OTP-29.1.1.
         self.paths.with_path(c_rq, |path| {
+            // `flags = mp->flags` first; `mp->prio[prio]` is read only when emigrating.
             let flags = path.flags;
-            let migration = path.prio[prio];
             if flags & flg_emigrate(prio) == 0 {
                 return None;
             }
+            let migration = &path.prio[prio];
             if flags & flg_evacuate(prio) != 0 {
                 return migration.runq;
             }
@@ -605,10 +621,10 @@ impl<T: Task> Balance<T> {
     /// Port of erts/emulator/beam/erl_process.c:4071 (check_immigration_need), OTP-29.1.1.
     pub(crate) fn check_immigration_need(&self, c_rq: usize, prio: usize) -> Option<usize> {
         self.paths.with_path(c_rq, |path| {
-            let migration = path.prio[prio];
             if path.flags & flg_immigrate(prio) == 0 {
                 return None;
             }
+            let migration = &path.prio[prio];
             let f_rq = migration.runq?;
             if migration.flags & flg_evacuate(prio) != 0 {
                 return Some(f_rq);
@@ -632,7 +648,10 @@ impl<T: Task> Balance<T> {
         self.no_used_runqs.store(used, Ordering::Release);
         self.paths.publish_with(|paths, old| {
             for (qix, path) in paths.iter_mut().enumerate().take(used) {
-                path.flags = old[qix].flags & !MIGRATION_QMASKS;
+                *path = MigrationPath {
+                    flags: old[qix].flags & !MIGRATION_QMASKS,
+                    ..MigrationPath::NONE
+                };
             }
             for (qix, path) in paths.iter_mut().enumerate().skip(used) {
                 let to_rq = qix % used;

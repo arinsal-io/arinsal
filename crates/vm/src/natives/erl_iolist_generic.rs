@@ -10,6 +10,7 @@
 
 use crate::natives::erl_iolist::charge;
 mod raw;
+use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::raw::estack::{ErtsEStack, ErtsSavedEStack};
 use arinsal_term::raw::{BinRef, Cons, UninitBitstring};
@@ -171,7 +172,10 @@ pub(crate) fn generic_iolist_size<const UNIT: usize>(
     let mut obj = state.obj;
     let mut size = state.size;
     let mut default = [const { std::mem::MaybeUninit::uninit() }; 16];
-    let mut stack = ErtsEStack::restore(&mut default, &mut state.estack);
+    let mut stack = ErtsEStack::new(&mut default);
+    // Port of erts/emulator/beam/erl_iolist.c:138 (generic_iolist_size), OTP-29.1.1.
+    stack.change_allocator(ErtsAlcType::SAVED_ESTACK);
+    stack.restore(&mut state.estack);
     let run: Result<(), Stop> = 'pass: {
         let mut resume = true;
         loop {

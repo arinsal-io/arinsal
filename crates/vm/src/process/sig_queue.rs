@@ -404,7 +404,7 @@ impl Process {
                     // that arrived as the signal node.
                     let link =
                         crate::monitor_link::Link::from_signal_header(node.into_raw().cast());
-                    let from = Pid::from_data(link.view().other());
+                    let from = Pid::from_internal(link.view().other());
                     if let Err(duplicate) = self.links.lookup_insert(link) {
                         drop(duplicate);
                     } else {
@@ -488,11 +488,10 @@ impl Process {
                 cnt += cost + 1;
                 continue;
             }
-            let from = sender_pid(node.from());
             let Event { payload } = node.into_value();
             if let Payload::Signal(Signal::Rpc(rpc)) = payload {
                 // ERTS_SIG_Q_OP_RPC: `cnt += handle_rpc(c_p, sig, cnt, limit, &yield)`.
-                cnt += self.handle_rpc(ctx, from, *rpc, cnt, limit, &mut yield_) + 1;
+                cnt += self.handle_rpc(ctx, sender_pid(from), *rpc, cnt, limit, &mut yield_) + 1;
                 continue;
             }
             let mut exited = false;
@@ -534,13 +533,14 @@ impl Process {
     fn handle_signal(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
-        from: Pid,
+        from_term: Term,
         payload: Payload<Message>,
         exited: &mut bool,
     ) -> i32 {
         let Payload::Signal(signal) = payload else {
             unreachable!("message signals are moved to the message queue before this");
         };
+        let from = sender_pid(from_term);
         match signal {
             arinsal_sched::Signal::TraceChangeState(shared) => {
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c:8524-8565
@@ -555,11 +555,13 @@ impl Process {
             // Port of erts/emulator/beam/erl_proc_sig_queue.c:6636-6646 (ERTS_SIG_Q_OP_LINK) for a
             // link whose origin is a port.
             arinsal_sched::Signal::PortLink(id) => {
-                if let Err(duplicate) = self.links.lookup_insert(crate::proc_create::port_link(id))
+                let port = Term::port(id).expect("a port link signal carries a port number");
+                if let Err(duplicate) = self
+                    .links
+                    .lookup_insert(crate::proc_create::port_link(port))
                 {
                     drop(duplicate);
                 } else if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::PROCS)
-                    && let Some(port) = Term::port(id)
                 {
                     crate::trace::emit(
                         None,
@@ -575,11 +577,12 @@ impl Process {
             }
             // Port of erl_proc_sig_queue.c:6693-6713 (ERTS_SIG_Q_OP_UNLINK) for a port origin.
             arinsal_sched::Signal::PortUnlink(id) => {
-                self.links.remove(crate::proc_create::port_link_key(id));
+                self.links
+                    .remove(Term::port(id).expect("a port unlink signal carries a port number"));
                 0
             }
             arinsal_sched::Signal::PortUnlinkAck { port, unlink_id } => {
-                let key = crate::proc_create::port_link_key(port);
+                let key = Term::port(port).expect("a port unlink ack carries a port number");
                 if self
                     .links
                     .get(key)
@@ -668,7 +671,7 @@ impl Process {
                     };
                     priority = alias_priority && message.is_priority();
                 } else if linked_exit {
-                    let Some(link) = self.links.remove(from.data()) else {
+                    let Some(link) = self.links.remove(from.into()) else {
                         // A local EXIT_LINKED for a link that has already gone is ignored.
                         return 2;
                     };
@@ -688,7 +691,11 @@ impl Process {
                 // erl_proc_sig_queue.c:4724-4736 (handle_exit_signal): an exit reason received
                 // from another node is decoded now; one that does not decode removes the signal.
                 if message.is_external()
-                    && !super::message::erts_proc_sig_decode_dist(self.runtime, &mut message, true)
+                    && !super::message::erts_proc_sig_decode_dist(
+                        Some(self.runtime),
+                        &mut message,
+                        true,
+                    )
                 {
                     if prio_link_removed {
                         self.prio_item_deleted(crate::receive::PrioItemType::Link);
@@ -708,20 +715,7 @@ impl Process {
                         break 'exit 1;
                     }
                     if self.trap_exit() {
-                        // Port of erts/emulator/beam/external.c:3127-3141, OTP-29.1.1.
-                        // A scheduler proxy stands in for a remote PID internally, but
-                        // EXIT messages expose the peer's original PID to Erlang code.
-                        let sender = from;
-                        let tuple = self.trapped_exit_tuple(
-                            8,
-                            |heap| {
-                                crate::dist::remote_pid_term(heap, from).unwrap_or_else(|| {
-                                    from.to_term()
-                                        .expect("a signal sender is a representable pid")
-                                })
-                            },
-                            reason,
-                        );
+                        let tuple = self.trapped_exit_tuple(4, |_| from_term, reason);
                         if priority {
                             self.push_priority_message(tuple);
                         } else if let Some(token) = seq_token {
@@ -732,9 +726,9 @@ impl Process {
                         }
                         // erl_proc_sig_queue.c:4790 (handle_exit_signal).
                         Self::erts_proc_notify_new_message(ctx);
-                        self.trace_converted_signal(ctx, tuple, sender.into());
+                        self.trace_converted_signal(ctx, tuple, from_term);
                         if was_linked {
-                            self.trace_getting_unlinked(ctx, sender);
+                            self.trace_getting_unlinked(ctx, from);
                         }
                         // handle_exit_signal (erl_proc_sig_queue.c:4633-4800): converted, `cnt = 1`.
                         break 'exit 1;
@@ -769,8 +763,8 @@ impl Process {
                 // priority link (ERTS_ML_FLG_PRIO_ML) makes the `'EXIT'` a priority message.
                 let mut prio = false;
                 let mut prio_link_removed = false;
-                if let Some(id) = port.as_port() {
-                    let key = crate::proc_create::port_link_key(id);
+                if port.is_port() {
+                    let key = port;
                     let Some((unlinking, link_prio)) = self
                         .links
                         .get(key)
@@ -836,7 +830,11 @@ impl Process {
                 // a reason received from another node is decoded before the monitor lookup; a
                 // failed decode just removes the signal.
                 if reason.is_external()
-                    && !super::message::erts_proc_sig_decode_dist(self.runtime, &mut reason, true)
+                    && !super::message::erts_proc_sig_decode_dist(
+                        Some(self.runtime),
+                        &mut reason,
+                        true,
+                    )
                 {
                     return 8;
                 }
@@ -936,11 +934,12 @@ impl Process {
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_UNLINK,
                 // ERTS_SIG_Q_TYPE_DIST_LINK), OTP-29.1.1.
                 let mut cnt = 0;
+                let remote = op.remote.term();
                 let active = self
                     .links
-                    .get_external(&op.remote)
+                    .get_external(remote)
                     .is_some_and(|link| link.unlinking() == 0);
-                if active && let Some(link) = self.links.remove_external(&op.remote) {
+                if active && let Some(link) = self.links.remove_external(remote) {
                     // erl_proc_sig_queue.c:6680-6684: a priority link is a priority item.
                     if link.view().is_priority() {
                         self.prio_item_deleted(crate::receive::PrioItemType::Link);
@@ -948,21 +947,21 @@ impl Process {
                     let deleted = link.dist_delete_other();
                     link.release_external(deleted);
                     cnt += 8;
-                    self.trace_getting_unlinked_external(ctx, op.remote);
+                    self.trace_getting_unlinked_external(ctx, remote);
                 }
-                if let Some(runtime) = self.runtime {
-                    crate::dist::reply_dist_unlink_ack(runtime, &op);
-                }
+                let runtime = self.runtime;
+                crate::dist::reply_dist_unlink_ack(runtime, &op);
                 cnt + 1
             }
             arinsal_sched::Signal::DistUnlinkAck(op) => {
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_UNLINK_ACK,
                 // ERTS_SIG_Q_TYPE_DIST_LINK), OTP-29.1.1.
+                let remote = op.remote.term();
                 if self
                     .links
-                    .get_external(&op.remote)
+                    .get_external(remote)
                     .is_some_and(|link| link.unlinking() == op.id)
-                    && let Some(link) = self.links.remove_external(&op.remote)
+                    && let Some(link) = self.links.remove_external(remote)
                 {
                     let deleted = link.dist_delete_other();
                     link.release_external(deleted);
@@ -972,7 +971,7 @@ impl Process {
                 }
             }
             arinsal_sched::Signal::DistExit(exit) => {
-                self.handle_dist_exit_signal(ctx, from, *exit, exited)
+                self.handle_dist_exit_signal(ctx, from_term, *exit, exited)
             }
             arinsal_sched::Signal::UnlinkAckSignal(id) => self.handle_unlink_ack_signal(from, id),
             // Port of erl_proc_sig_queue.c:6879 (ERTS_SIG_Q_OP_DIST_SPAWN_REPLY): the handler
@@ -1116,7 +1115,7 @@ impl Process {
         // when no unlink is pending, then send the operation's acknowledgement.
         let removed = match self
             .links
-            .delete_if(from.data(), |node| node.unlinking() == 0)
+            .delete_if(from.into(), |node| node.unlinking() == 0)
         {
             Some(link) => {
                 // erl_proc_sig_queue.c:6700-6707: a priority link is a priority item.
@@ -1147,7 +1146,7 @@ impl Process {
         // Port of erl_proc_sig_queue.c (ERTS_SIG_Q_OP_UNLINK_ACK), OTP-29.1.1.
         if self
             .links
-            .delete_if(from.data(), |node| node.unlinking() == id)
+            .delete_if(from.into(), |node| node.unlinking() == id)
             .is_some()
         {
             4
@@ -1164,7 +1163,7 @@ impl Process {
     fn handle_dist_exit_signal(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
-        sender: Pid,
+        sender: Term,
         exit: arinsal_sched::DistExitSignal<Message>,
         exited: &mut bool,
     ) -> i32 {
@@ -1174,11 +1173,17 @@ impl Process {
             connection_lost,
             reason,
         } = exit;
+        let from_term = from.term();
         let mut prio = false;
         let mut was_linked = false;
         let mut prio_link_removed = false;
-        if linked {
-            let state = self.links.get_external(&from).map(|link| {
+        if reason.alias != 0 {
+            let Some(alias_priority) = self.alias_exit_accepted(reason.alias) else {
+                return 2;
+            };
+            prio = alias_priority && reason.is_priority();
+        } else if linked {
+            let state = self.links.get_external(from_term).map(|link| {
                 let lost_elsewhere = connection_lost.is_some_and(|id| {
                     link.external_dist()
                         .is_some_and(|dist| dist.connection_id != id)
@@ -1193,7 +1198,7 @@ impl Process {
                 // The link was made over a newer connection: drop the signal silently.
                 return 2;
             }
-            if let Some(link) = self.links.remove_external(&from) {
+            if let Some(link) = self.links.remove_external(from_term) {
                 prio_link_removed = link.view().is_priority();
                 let deleted = link.dist_delete_other();
                 link.release_external(deleted);
@@ -1207,8 +1212,9 @@ impl Process {
             was_linked = true;
             prio = link_prio;
         }
-        let result = self
-            .convert_dist_exit_signal(ctx, sender, from, linked, was_linked, prio, reason, exited);
+        let result = self.convert_dist_exit_signal(
+            ctx, sender, from_term, linked, was_linked, prio, reason, exited,
+        );
         // handle_exit_signal: deleted after the message is inserted, so the prio queue is
         // still installed for it.
         if prio_link_removed {
@@ -1223,8 +1229,8 @@ impl Process {
     fn convert_dist_exit_signal(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
-        sender: Pid,
-        from: crate::monitor_link::ExternalPid,
+        sender: Term,
+        from: Term,
         linked: bool,
         was_linked: bool,
         prio: bool,
@@ -1236,7 +1242,7 @@ impl Process {
         // from another node is decoded once the link checks passed; a bad one removes the
         // signal.
         if message.is_external()
-            && !super::message::erts_proc_sig_decode_dist(self.runtime, &mut message, true)
+            && !super::message::erts_proc_sig_decode_dist(Some(self.runtime), &mut message, true)
         {
             return 2;
         }
@@ -1245,10 +1251,7 @@ impl Process {
         if self.trap_exit() && (linked || reason != Term::atom(arinsal_term::atoms::KILL)) {
             let tuple = self.trapped_exit_tuple(
                 8,
-                |heap| {
-                    crate::dist::external_pid_term(heap, from)
-                        .expect("a live external process id has a valid term layout")
-                },
+                |heap| arinsal_term::copy_term_infallible(from, heap),
                 reason,
             );
             if prio {
@@ -1260,7 +1263,7 @@ impl Process {
             }
             // erl_proc_sig_queue.c:4790 (handle_exit_signal).
             Self::erts_proc_notify_new_message(ctx);
-            self.trace_converted_signal(ctx, tuple, sender.into());
+            self.trace_converted_signal(ctx, tuple, sender);
             if was_linked {
                 self.trace_getting_unlinked_external(ctx, from);
             }
@@ -1289,11 +1292,9 @@ impl Process {
     fn trace_getting_linked_external(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
-        linker: crate::monitor_link::ExternalPid,
+        linker: Term,
     ) {
-        if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::PROCS)
-            && let Ok(linker) = crate::dist::external_pid_term(&mut self.heap, linker)
-        {
+        if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::PROCS) {
             crate::trace::emit(
                 None,
                 self,
@@ -1310,11 +1311,9 @@ impl Process {
     fn trace_getting_unlinked_external(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
-        unlinker: crate::monitor_link::ExternalPid,
+        unlinker: Term,
     ) {
-        if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::PROCS)
-            && let Ok(unlinker) = crate::dist::external_pid_term(&mut self.heap, unlinker)
-        {
+        if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::PROCS) {
             crate::trace::emit(
                 None,
                 self,
@@ -1438,9 +1437,7 @@ impl Process {
             return;
         };
         if self.persistent_terms().unblock_release(block) {
-            let runtime = self
-                .runtime
-                .expect("a literal-release blocker belongs to a runtime process");
+            let runtime = self.runtime;
             crate::natives::code::wakeup_literal_area_collector(runtime);
         }
     }

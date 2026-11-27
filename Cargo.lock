@@ -238,6 +238,7 @@ dependencies = [
 name = "arinsal_maps"
 version = "0.0.1"
 dependencies = [
+ "arinsal_alloc",
  "arinsal_difftest",
  "arinsal_etf",
  "arinsal_sched",

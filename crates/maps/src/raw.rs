@@ -3,6 +3,7 @@
 use crate::{MAP_HEADER_FLATMAP, bits, boxed, key_cmp, term};
 use arinsal_term::{HeapAlloc, Term, TermError, exact_eq, internal_hash};
 use std::cmp::Ordering;
+use std::mem::MaybeUninit;
 
 /// Returns the address of a value in a live flatmap or HAMT.
 // Port of erts/emulator/beam/erl_map.c:186-217 (erts_maps_get), OTP-29.1.1: only the HAMT arm
@@ -156,37 +157,100 @@ impl HamtCursor {
     }
 }
 
-/// The fixed sixteen-child output array in one `hashmap_merge` frame.
+/// One level of the parallel HAMT walk, initialized in the order of the merge labels.
 // Port of erts/emulator/beam/erl_map.c:1467-1476 (HashmapMergePStackType), OTP-29.1.1.
 #[derive(Clone, Copy)]
-pub(crate) struct HamtChildren([std::mem::MaybeUninit<u64>; 16]);
+#[repr(C)]
+pub(crate) struct HashmapMergeFrame {
+    nodes: [MaybeUninit<Term>; 2],
+    pub(crate) src_a: HamtCursor,
+    pub(crate) src_b: HamtCursor,
+    pub(crate) abm: MaybeUninit<u32>,
+    pub(crate) bbm: MaybeUninit<u32>,
+    pub(crate) rbm: MaybeUninit<u32>,
+    /// `&1`: unique A content in this node, `&2`: unique B content.
+    pub(crate) mix: i32,
+    ix: MaybeUninit<i32>,
+    children: [MaybeUninit<u64>; 16],
+}
 
-impl HamtChildren {
-    pub(crate) const fn new() -> Self {
-        Self([const { std::mem::MaybeUninit::uninit() }; 16])
+impl HashmapMergeFrame {
+    /// Initialize the three fields set by `PSTACK_PUSH` at a bit clash.
+    #[inline(always)]
+    pub(crate) fn new(src_a: HamtCursor, src_b: HamtCursor) -> Self {
+        Self {
+            nodes: [MaybeUninit::uninit(); 2],
+            src_a,
+            src_b,
+            abm: MaybeUninit::uninit(),
+            bbm: MaybeUninit::uninit(),
+            rbm: MaybeUninit::uninit(),
+            mix: 0,
+            ix: MaybeUninit::uninit(),
+            children: [MaybeUninit::uninit(); 16],
+        }
+    }
+
+    /// Store the input nodes at the `recurse` label.
+    #[inline(always)]
+    pub(crate) fn set_nodes(&mut self, node_a: Term, node_b: Term) {
+        self.nodes = [MaybeUninit::new(node_a), MaybeUninit::new(node_b)];
+    }
+
+    /// Input nodes already read by `recurse`.
+    #[inline(always)]
+    pub(crate) fn nodes(&self) -> [Term; 2] {
+        // SAFETY: root setup or the recurse label initialized both nodes.
+        unsafe { self.nodes.map(|node| node.assume_init()) }
+    }
+
+    /// The input nodes' bitmaps.
+    #[inline(always)]
+    pub(crate) fn bitmaps(&self) -> (u32, u32) {
+        // SAFETY: recurse writes both bitmaps for a non-collision frame before merging children.
+        unsafe { (self.abm.assume_init(), self.bbm.assume_init()) }
+    }
+
+    /// Start building the output node from the union of its input bitmaps.
+    #[inline(always)]
+    pub(crate) fn start_children(&mut self) {
+        let (abm, bbm) = self.bitmaps();
+        self.ix.write(0);
+        self.rbm.write(abm | bbm);
+    }
+
+    /// Bitmap of children the merge has yet to visit.
+    #[inline(always)]
+    pub(crate) fn pending(&self) -> u32 {
+        // SAFETY: merge_nodes initialized rbm before this frame began accepting children.
+        unsafe { self.rbm.assume_init() }
     }
 
     /// Store one child selected by the frame's pending bitmap.
     #[inline(always)]
-    pub(crate) fn write(&mut self, index: &mut usize, value: u64) {
+    pub(crate) fn append_child(&mut self, value: u64) {
         // SAFETY: `hashmap_merge` consumes at most the sixteen bits in a HAMT bitmap, so
-        // every output index is within this frame's fixed child array. erts' `ix++` shares this
-        // operation with the child store.
+        // ix is initialized and within the output array when appending a child.
         unsafe {
-            self.0
+            let ix = self.ix.assume_init_mut();
+            self.children
                 .as_mut_ptr()
-                .add(*index)
+                .add(*ix as usize)
                 .write(std::mem::MaybeUninit::new(value));
+            *ix += 1;
         }
-        *index += 1;
     }
 
     /// Borrow the initialized prefix copied into a newly allocated HAMT node.
     #[inline(always)]
-    pub(crate) fn prefix(&self, len: usize) -> &[u64] {
-        // SAFETY: the merge loop writes every slot in the prefix before node allocation,
-        // and the bitmap bounds `len` to the sixteen-element array.
-        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast::<u64>(), len) }
+    pub(crate) fn children(&self) -> &[u64] {
+        // SAFETY: ix counts the slots written by append_child and is bounded by the bitmap.
+        unsafe {
+            std::slice::from_raw_parts(
+                self.children.as_ptr().cast::<u64>(),
+                self.ix.assume_init() as usize,
+            )
+        }
     }
 }
 

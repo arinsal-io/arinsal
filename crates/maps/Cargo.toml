@@ -10,6 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+arinsal_alloc = { path = "../alloc" }
 arinsal_term.workspace = true
 arinsal_sched.workspace = true
 smallvec = "1.15.1"

@@ -2,11 +2,11 @@
 //!
 //! Port of erts/emulator/beam/global.h (DECLARE_ESTACK / DECLARE_WSTACK, ESTACK_PUSH,
 //! ESTACK_POP, ESTACK_COUNT, DESTROY_ESTACK) and erts/emulator/beam/utils.c
-//! (erl_grow_estack, erl_grow_wstack), OTP-29.1.1. erts keeps `start/sp/end` pointers into a
-//! default array on the C stack; a Rust value moves, so the stack keeps `sp` and `end` as
-//! offsets from `start`, and `start` is the default array until the first growth
-//! (`start != edefault`), then an `ERTS_ALC_T_ESTACK` block that grows by `erts_realloc`.
+//! (erl_grow_estack, erl_grow_wstack), OTP-29.1.1. `ErtsEStack` borrows the caller's
+//! default array and keeps `start/sp/end` pointers. `WStack` owns a movable default
+//! array and keeps offsets. Both spill to a block of the stack's allocation type.
 
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_fnf, erts_free, erts_realloc};
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
@@ -15,18 +15,22 @@ use std::ptr::NonNull;
 // Port of erts/emulator/beam/global.h (ErtsEStack / ESTACK_SAVE), OTP-29.1.1.
 pub struct ErtsSavedEStack<T, const N: usize> {
     start: *mut T,
-    sp: *mut T,
-    end: *mut T,
+    sp: MaybeUninit<*mut T>,
+    end: MaybeUninit<*mut T>,
+    default: MaybeUninit<*mut T>,
+    alloc_type: MaybeUninit<ErtsAlcType>,
 }
 
 impl<T, const N: usize> ErtsSavedEStack<T, N> {
-    /// An empty saved stack (`ErtsIOListState` initializer).
+    /// `CLEAR_SAVED_ESTACK`: a null start marks the remaining fields unused.
     #[inline(always)]
     pub const fn new() -> Self {
         Self {
             start: std::ptr::null_mut(),
-            sp: std::ptr::null_mut(),
-            end: std::ptr::null_mut(),
+            sp: MaybeUninit::uninit(),
+            end: MaybeUninit::uninit(),
+            default: MaybeUninit::uninit(),
+            alloc_type: MaybeUninit::uninit(),
         }
     }
 
@@ -46,14 +50,14 @@ impl<T, const N: usize> Default for ErtsSavedEStack<T, N> {
 impl<T, const N: usize> Drop for ErtsSavedEStack<T, N> {
     fn drop(&mut self) {
         if let Some(start) = NonNull::new(self.start.cast::<u8>()) {
-            let words = (self.end as usize - self.start as usize) / std::mem::size_of::<T>();
-            arinsal_alloc::typed::saved_estack_free(start, words * std::mem::size_of::<T>());
+            // SAFETY: ESTACK_SAVE initialized the allocation type with this non-null start.
+            erts_free(unsafe { self.alloc_type.assume_init() }, start);
         }
     }
 }
 
-// SAFETY: saved stacks only own stable `SAVED_ESTACK` blocks; moving the pointer triple does not
-// move its entries, and the allocator supports cross-scheduler frees.
+// SAFETY: trapping callers select SAVED_ESTACK, which can be freed on another scheduler.
+// The saved block is exclusively owned and restore transfers that ownership.
 unsafe impl<T: Send, const N: usize> Send for ErtsSavedEStack<T, N> {}
 // SAFETY: shared access reads only the saved pointer triple; the block's entries are exposed
 // only through exclusive restore/save operations.
@@ -66,6 +70,7 @@ pub struct ErtsEStack<'a, T: Copy, const N: usize> {
     sp: *mut T,
     end: *mut T,
     default: *mut T,
+    alloc_type: ErtsAlcType,
     inline: PhantomData<&'a mut [MaybeUninit<T>; N]>,
 }
 
@@ -86,26 +91,37 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
             // SAFETY: the `N`-element array contains `N` aligned `MaybeUninit<T>` slots.
             end: unsafe { start.add(N) },
             default: start,
+            alloc_type: ErtsAlcType::ESTACK,
             inline: PhantomData,
         }
     }
 
-    /// `ESTACK_RESTORE`: take a saved heap array, or use the new inline array when empty.
+    /// Select the allocator while the stack still uses its declared default array.
+    // Port of erts/emulator/beam/global.h (ESTACK_CHANGE_ALLOCATOR), OTP-29.1.1.
     #[inline(always)]
-    pub fn restore(
-        default: &'a mut [MaybeUninit<T>; N],
-        saved: &mut ErtsSavedEStack<T, N>,
-    ) -> Self {
-        let mut stack = Self::new(default);
+    pub fn change_allocator(&mut self, alloc_type: ErtsAlcType) {
+        assert_eq!(
+            self.start, self.default,
+            "trying to change allocator type of active estack"
+        );
+        self.alloc_type = alloc_type;
+    }
+
+    /// `ESTACK_RESTORE`: take ownership of the saved heap array when present.
+    #[inline(always)]
+    pub fn restore(&mut self, saved: &mut ErtsSavedEStack<T, N>) {
         if !saved.start.is_null() {
-            stack.start = saved.start;
-            stack.sp = saved.sp;
-            stack.end = saved.end;
+            debug_assert_eq!(self.start, self.default);
+            self.start = saved.start;
+            // SAFETY: ESTACK_SAVE initialized the descriptor named by the non-null start.
+            unsafe {
+                self.sp = saved.sp.assume_init();
+                self.end = saved.end.assume_init();
+                self.default = saved.default.assume_init();
+                self.alloc_type = saved.alloc_type.assume_init();
+            }
             saved.start = std::ptr::null_mut();
-            saved.sp = std::ptr::null_mut();
-            saved.end = std::ptr::null_mut();
         }
-        stack
     }
 
     /// `ESTACK_ISEMPTY`.
@@ -137,12 +153,14 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
     }
 
     /// `ESTACK_SAVE`: make inline entries durable or transfer the grown block to the state.
+    /// A stack that crosses schedulers must select SAVED_ESTACK before any allocation.
     pub fn save(mut self, saved: &mut ErtsSavedEStack<T, N>) {
         debug_assert!(saved.start.is_null());
-        let used = (self.sp as usize - self.start as usize) / std::mem::size_of::<T>();
+        saved.alloc_type.write(self.alloc_type);
         if self.start == self.default {
+            let used = (self.sp as usize - self.start as usize) / std::mem::size_of::<T>();
             let bytes = N * std::mem::size_of::<T>();
-            let block = arinsal_alloc::typed::saved_estack_alloc(bytes).unwrap_or_else(|_| {
+            let block = erts_alloc_fnf(self.alloc_type, bytes).unwrap_or_else(|_| {
                 std::alloc::handle_alloc_error(
                     std::alloc::Layout::array::<T>(N).expect("estack size fits"),
                 )
@@ -153,13 +171,15 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
             unsafe { std::ptr::copy_nonoverlapping(self.start, start, used) };
             saved.start = start;
             // SAFETY: `used <= N`, so this pointer stays within the new allocation.
-            saved.sp = unsafe { start.add(used) };
+            saved.sp.write(unsafe { start.add(used) });
             // SAFETY: the allocation contains exactly `N` entries.
-            saved.end = unsafe { start.add(N) };
+            saved.end.write(unsafe { start.add(N) });
+            saved.default.write(std::ptr::null_mut());
         } else {
             saved.start = self.start;
-            saved.sp = self.sp;
-            saved.end = self.end;
+            saved.sp.write(self.sp);
+            saved.end.write(self.end);
+            saved.default.write(self.default);
             self.start = self.default;
         }
     }
@@ -178,7 +198,7 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
         let new_bytes = new_size * std::mem::size_of::<T>();
         let start = if self.start != self.default {
             let old = NonNull::new(self.start.cast::<u8>()).expect("grown estack pointer");
-            arinsal_alloc::typed::saved_estack_realloc(old, old_bytes, new_bytes)
+            erts_realloc(self.alloc_type, old, old_bytes, new_bytes)
                 .unwrap_or_else(|_| {
                     std::alloc::handle_alloc_error(
                         std::alloc::Layout::array::<T>(new_size).expect("estack size fits"),
@@ -187,7 +207,7 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
                 .as_ptr()
                 .cast::<T>()
         } else {
-            let block = arinsal_alloc::typed::saved_estack_alloc(new_bytes).unwrap_or_else(|_| {
+            let block = erts_alloc_fnf(self.alloc_type, new_bytes).unwrap_or_else(|_| {
                 std::alloc::handle_alloc_error(
                     std::alloc::Layout::array::<T>(new_size).expect("estack size fits"),
                 )
@@ -215,9 +235,8 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
 impl<T: Copy, const N: usize> Drop for ErtsEStack<'_, T, N> {
     fn drop(&mut self) {
         if self.start != self.default {
-            let bytes = self.end as usize - self.start as usize;
             let start = NonNull::new(self.start.cast::<u8>()).expect("grown estack pointer");
-            arinsal_alloc::typed::saved_estack_free(start, bytes);
+            erts_free(self.alloc_type, start);
         }
     }
 }
@@ -230,6 +249,7 @@ pub struct WStack<T, const N: usize> {
     end: usize,
     /// `start` once the stack left its default array; `None` while it uses `default`.
     grown: Option<NonNull<T>>,
+    alloc_type: ErtsAlcType,
     /// The default array (`ESTK_DEF_STACK`).
     default: [MaybeUninit<T>; N],
 }
@@ -258,6 +278,7 @@ impl<T, const N: usize> WStack<T, N> {
             sp: 0,
             end: N,
             grown: None,
+            alloc_type: ErtsAlcType::ESTACK,
             default: [const { MaybeUninit::uninit() }; N],
         }
     }
@@ -330,10 +351,8 @@ impl<T, const N: usize> WStack<T, N> {
         let entry = std::mem::size_of::<T>();
         let new_bytes = new_size.checked_mul(entry).expect("estack size fits");
         let block = match self.grown {
-            Some(start) => {
-                arinsal_alloc::typed::estack_realloc(start.cast(), self.end * entry, new_bytes)
-            }
-            None => arinsal_alloc::typed::estack_alloc(new_bytes).inspect(|block| {
+            Some(start) => erts_realloc(self.alloc_type, start.cast(), self.end * entry, new_bytes),
+            None => erts_alloc_fnf(self.alloc_type, new_bytes).inspect(|block| {
                 // SAFETY: the first `sp` default entries are initialized; the new block has
                 // room for `new_size >= sp` entries and does not overlap the default array.
                 unsafe {
@@ -465,7 +484,7 @@ impl<T, const N: usize> Drop for WStack<T, N> {
     fn drop(&mut self) {
         self.truncate(0);
         if let Some(start) = self.grown {
-            arinsal_alloc::typed::estack_free(start.cast(), self.end * std::mem::size_of::<T>());
+            erts_free(self.alloc_type, start.cast());
         }
     }
 }

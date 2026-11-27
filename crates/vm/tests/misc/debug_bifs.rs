@@ -17,6 +17,7 @@ const SOURCE: &str = r#"
          internal_state_inconsistent/0, internal_state_abort/0, internal_state_broken_halt/0,
          reader_group_maps/0,
          monitor_long_schedule/0, monitor_long_gc/0, monitor_long_message_queue/0,
+         monitor_long_message_queue_cycle/0,
          allocator_info/0]).
 
 map_layout() ->
@@ -360,6 +361,45 @@ monitor_long_message_queue() ->
     erlang:system_monitor(undefined),
     Result.
 
+%% Up past the upper limit, down to the lower one, twice; then no event while the monitor is
+%% off, and the cycle again once it is back. The monitor is system wide: only the events of
+%% `Target` are kept, the harness processes of the two nodes differ.
+monitor_long_message_queue_cycle() ->
+    Collector = spawn(fun() -> msgq_collect([]) end),
+    erlang:system_monitor(Collector, [{long_message_queue, {2, 5}}]),
+    Target = spawn(fun msgq_target/0),
+    Fill = fun() ->
+        [Target ! {data, N} || N <- lists:seq(1, 10)],
+        timer:sleep(50),
+        Target ! go,
+        Target ! {sync, self()},
+        receive synced -> ok end
+    end,
+    Fill(),
+    Fill(),
+    erlang:system_monitor(undefined),
+    Fill(),
+    erlang:system_monitor(Collector, [{long_message_queue, {2, 5}}]),
+    Fill(),
+    erlang:system_monitor(undefined),
+    timer:sleep(100),
+    Collector ! {get, self()},
+    receive {events, Events} -> [V || {P, V} <- Events, P =:= Target] end.
+
+msgq_collect(Acc) ->
+    receive
+        {get, From} -> From ! {events, lists:reverse(Acc)};
+        {monitor, P, long_message_queue, V} -> msgq_collect([{P, V} | Acc])
+    end.
+
+msgq_target() -> receive go -> msgq_drain() end.
+
+msgq_drain() ->
+    receive
+        {data, _} -> msgq_drain();
+        {sync, From} -> From ! synced, msgq_target()
+    end.
+
 monitor_view(undefined) -> undefined;
 monitor_view({Pid, Options}) -> {is_pid(Pid), Options}.
 
@@ -698,6 +738,8 @@ fn debug_bifs_system_monitor_matches_otp() {
     let (expected, actual) = run(&reference, "monitor_long_gc");
     assert_reference(expected, actual);
     let (expected, actual) = run(&reference, "monitor_long_message_queue");
+    assert_reference(expected, actual);
+    let (expected, actual) = run(&reference, "monitor_long_message_queue_cycle");
     assert_reference(expected, actual);
 }
 

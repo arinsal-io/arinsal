@@ -91,11 +91,12 @@ pub(crate) fn native_code_has_line(
 /// Whether the selected code instance's line site is enabled in its instructions.
 // Port of erts/emulator/beam/beam_bp.c (erts_is_line_breakpoint_code), OTP-29.1.1.
 pub(crate) fn native_line_breakpoint_enabled(
-    runtime: Option<&crate::process::Runtime>,
+    runtime: &crate::process::Runtime,
     module_id: usize,
     line: u32,
 ) -> bool {
-    native_version(runtime, module_id).is_some_and(|version| version.line_breakpoint_enabled(line))
+    native_version(Some(runtime), module_id)
+        .is_some_and(|version| version.line_breakpoint_enabled(line))
 }
 
 /// Patch every site for `line` in the selected code instance.

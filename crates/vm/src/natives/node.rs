@@ -66,7 +66,7 @@ fn setnode(
     if name == "nonode@nohost" || node_tables::is_alive() || !node_tables::is_node_name(name) {
         return Err(badarg());
     }
-    let runtime = process.runtime.ok_or_else(badarg)?;
+    let runtime = process.runtime;
     let net_kernel = runtime
         .reg
         .whereis_proc_str("net_kernel")
@@ -326,8 +326,9 @@ fn monitor_node(
     if enabled {
         // The process monitor tree is non-NULL; exit must walk the node table
         // (dist.c monitor_node, cleared from erts_continue_exit_process).
-        if let Some(runtime) = process.runtime.as_ref()
-            && !runtime.publish_proc_flag(ctx.pid(), arinsal_sched::proc_flags::NODE_MON)
+        if !process
+            .runtime
+            .publish_proc_flag(ctx.pid(), arinsal_sched::proc_flags::NODE_MON)
         {
             tables.monitor(ctx.pid(), name.clone(), false);
         }
@@ -469,7 +470,7 @@ fn halt(
         crate::erts_exit(status);
     }
 
-    let runtime = process.runtime.as_ref().cloned().ok_or_else(badarg)?;
+    let runtime = process.runtime;
     let timeout = combined_flush_timeout(flush_timeout);
     let timeout = timeout.map(|ms| {
         (
@@ -695,7 +696,7 @@ caught(F) -> try F() of V -> {ok, V} catch error:R -> {error, R} end.
             return;
         };
         let expected = reference.call("erlang", "nodes", &[]);
-        let mut process = crate::Process::new();
+        let mut process = crate::Process::new(crate::boot::test_runtime());
         let raw = super::nodes_0(
             std::ptr::from_mut(&mut process).cast(),
             std::ptr::null_mut(),

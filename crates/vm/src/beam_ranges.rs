@@ -280,14 +280,14 @@ mod tests {
         let start = 0x2000;
 
         // The initial code-index pair is equal during single-threaded startup.
-        drop(indexes.start_staging());
+        indexes.start_staging().end().commit();
         let staging = indexes.start_staging();
         indexes.add_staging_code_range(range(start, start + 16));
         indexes.with_active_code_ranges(|ranges, hint| {
             assert!(find_range_with(ranges, start, hint).is_none());
         });
 
-        drop(staging);
+        staging.end().commit();
         indexes.with_active_code_ranges(|ranges, hint| {
             similar_asserts::assert_eq!(
                 find_range_with(ranges, start, hint).map(Range::start),
@@ -312,7 +312,7 @@ mod tests {
             indexes.remove_code_range(start);
             // The allocator reuses that span for a reload before this staging commit.
             indexes.add_staging_code_range(range(start, end));
-            drop(staging);
+            staging.end().commit();
 
             indexes.with_active_code_ranges(|ranges, _hint| {
                 similar_asserts::assert_eq!(ranges.len(), 1);

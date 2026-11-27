@@ -569,20 +569,14 @@ fn breakpoint(
     let enable = enable == Term::atom(arinsal_term::atoms::TRUE);
     let pid = ctx.pid();
     let runtime = process.runtime;
-    if let Some(runtime) = runtime
-        && !crate::natives::code::try_seize_code_mod_permission(runtime, process, pid)
-    {
+    if !crate::natives::code::try_seize_code_mod_permission(runtime, process, pid) {
         return Err(crate::natives::bif::erts_bif_yield(
             process,
             crate::bif_table::bif_index("erl_debugger", "breakpoint", 3),
             &trap_args,
         ));
     }
-    let release_on_error = || {
-        if let Some(runtime) = runtime {
-            crate::natives::code::release_code_mod_permission(runtime);
-        }
-    };
+    let release_on_error = || crate::natives::code::release_code_mod_permission(runtime);
     let Some(&id) = code_tables(erts_active_code_ix()).loaded.get(&module) else {
         release_on_error();
         return result_error(
@@ -609,7 +603,8 @@ fn breakpoint(
         .iter()
         .any(|(_, candidate, _)| *candidate == line)
     {
-        let appears_in_source = crate::beamasm_integration::native_code_has_line(runtime, id, line);
+        let appears_in_source =
+            crate::beamasm_integration::native_code_has_line(Some(runtime), id, line);
         release_on_error();
         return result_error(
             process,
@@ -626,10 +621,6 @@ fn breakpoint(
             ]),
         );
     }
-    let Some(runtime) = runtime else {
-        crate::beamasm_integration::patch_native_line_breakpoint(None, id, line, enable);
-        return Ok(Term::atom(arinsal_term::atoms::OK));
-    };
     {
         let mut inner = lock_line_bp();
         inner.pid = Some(pid);
@@ -765,10 +756,9 @@ fn result_error(process: &mut Process, reason: O) -> Result<Term, VmError> {
 fn stack_frames(process: &mut Process, pid_term: Term, max_size: Term) -> Result<Term, VmError> {
     let pid = inspect_pid(process, pid_term)?;
     let max_size = nonnegative(max_size)?;
-    let runtime = process.runtime.ok_or_else(badarg)?;
-    let Some(frames) = runtime.inspect_suspended(pid, |target, _| {
-        inspect_frames(target, max_size, hibernation_arity(target))
-    }) else {
+    let runtime = process.runtime;
+    let Some(frames) = runtime.inspect_suspended(pid, |target, _| inspect_frames(target, max_size))
+    else {
         return Ok(Term::atom(arinsal_term::atoms::RUNNING));
     };
     from_owned_term(
@@ -792,9 +782,9 @@ fn peek_stack_frame_slot(
     let frame = nonnegative(frame_term)?;
     let slot = nonnegative(slot_term)?;
     let max_size = nonnegative(max_size_term)?;
-    let runtime = process.runtime.ok_or_else(badarg)?;
+    let runtime = process.runtime;
     let Some(value) = runtime.inspect_suspended(pid, |target, _| {
-        inspect_frames(target, max_size, hibernation_arity(target))
+        inspect_frames(target, max_size)
             .iter()
             .find(|frame_info| frame_number(frame_info) == Some(frame))
             .and_then(|frame| frame_slots(frame).get(slot).cloned())
@@ -810,7 +800,7 @@ fn peek_stack_frame_slot(
 // Port of erts/emulator/beam/erl_debugger.c:807-831, OTP-29.1.1.
 fn xregs_count(process: &Process, pid_term: Term) -> Result<Term, VmError> {
     let pid = inspect_pid(process, pid_term)?;
-    let runtime = process.runtime.as_ref().ok_or_else(badarg)?;
+    let runtime = process.runtime;
     let Some(count) =
         runtime.inspect_suspended(pid, |target, _| crate::process::switched_out_live(target))
     else {
@@ -829,7 +819,7 @@ fn peek_xreg(
     let pid = inspect_pid(process, pid_term)?;
     let register = nonnegative(register_term)?;
     let max_size = nonnegative(max_size_term)?;
-    let runtime = process.runtime.ok_or_else(badarg)?;
+    let runtime = process.runtime;
     let Some(value) = runtime.inspect_suspended(pid, |target, _| {
         (register < crate::process::switched_out_live(target))
             .then(|| target.arg_reg()[register])
@@ -857,62 +847,9 @@ fn nonnegative(term: Term) -> Result<usize, VmError> {
     usize::try_from(value).map_err(|_| badarg())
 }
 
-/// Arity of the `erlang:hibernate` call a hibernating process is parked in (read from the
-/// suspended target itself, as erl_debugger.c reads `p`).
-fn hibernation_arity(target: &Process) -> Option<u8> {
-    target
-        .cold
-        .as_ref()
-        .and_then(|cold| cold.hibernate.as_ref())
-        .map(|cont| if cont.resume_in_place { 0 } else { 3 })
-}
-
 // Port of erts/emulator/beam/erl_debugger.c:754-855 (erl_debugger_stack_frames_2), OTP-29.1.1.
-fn inspect_frames(process: &Process, max_size: usize, hibernation: Option<u8>) -> Vec<O> {
+fn inspect_frames(process: &Process, max_size: usize) -> Vec<O> {
     let mut frames = Vec::new();
-    if let Some(arity) = hibernation {
-        // erts: the process waits at beam_run_process, whose function is `rp->current`
-        // (erlang:hibernate) and whose stack has been discarded.
-        frames.push(O::Tuple(vec![
-            O::Int(1),
-            O::Map(vec![
-                (
-                    O::Atom("function".into()),
-                    O::Tuple(vec![
-                        O::Atom("erlang".into()),
-                        O::Atom("hibernate".into()),
-                        O::Int(i64::from(arity)),
-                    ]),
-                ),
-                (O::Atom("line".into()), O::Atom("undefined".into())),
-            ]),
-            O::Map(vec![
-                (O::Atom("code".into()), integer(1)),
-                (
-                    O::Atom("slots".into()),
-                    O::List {
-                        elems: Vec::new(),
-                        tail: Box::new(O::Nil),
-                    },
-                ),
-            ]),
-        ]));
-        frames.push(O::Tuple(vec![
-            O::Int(0),
-            O::Atom("<terminate process normally>".into()),
-            O::Map(vec![
-                (O::Atom("code".into()), integer(1)),
-                (
-                    O::Atom("slots".into()),
-                    O::List {
-                        elems: Vec::new(),
-                        tail: Box::new(O::Nil),
-                    },
-                ),
-            ]),
-        ]));
-        return frames;
-    }
     // erts `c_p->i`.
     let mut current = process
         .native_pc()
@@ -935,7 +872,7 @@ fn inspect_frames(process: &Process, max_size: usize, hibernation: Option<u8>) -
         // function (erts_internal_fun_description_from_pc); its data words are its slots.
         let trace_frame = crate::trace::TraceFrameKind::of(raw).is_some();
         if normal_exit || breakpoint_cleanup || trace_frame || arinsal_term::is_cp(raw as u64) {
-            push_frame(&mut frames, current, &slots, current_is_return);
+            push_frame(process, &mut frames, current, &slots, current_is_return);
             slots.clear();
             current = raw;
             current_is_return = true;
@@ -950,7 +887,7 @@ fn inspect_frames(process: &Process, max_size: usize, hibernation: Option<u8>) -
         }
         slots.push(limit_term(word, max_size));
     }
-    push_frame(&mut frames, current, &slots, current_is_return);
+    push_frame(process, &mut frames, current, &slots, current_is_return);
     if reached_exit {
         renumber_frames(&mut frames);
         return frames;
@@ -1001,7 +938,14 @@ fn function_info_native(address: usize, is_return_address: bool) -> O {
         address
     };
     let mut fi = std::mem::MaybeUninit::uninit();
-    let fi = crate::beam_ranges::erts_lookup_function_info(&mut fi, lookup, true);
+    fun_info(crate::beam_ranges::erts_lookup_function_info(
+        &mut fi, lookup, true,
+    ))
+}
+
+/// The `function`/`line` map of `fi`, or the description of a pc of no function.
+// Port of erts/emulator/beam/erl_debugger.c:697-716 (stack_frame_fun_info), OTP-29.1.1.
+fn fun_info(fi: &crate::beam_ranges::FunctionInfo) -> O {
     if !fi.present() {
         return O::Atom("unknown function".into());
     }
@@ -1026,10 +970,27 @@ fn function_info_native(address: usize, is_return_address: bool) -> O {
     ])
 }
 
-fn push_frame(frames: &mut Vec<O>, address: usize, slots: &[O], return_address: bool) {
+fn push_frame(
+    process: &Process,
+    frames: &mut Vec<O>,
+    address: usize,
+    slots: &[O],
+    return_address: bool,
+) {
+    // erl_debugger.c stack_frame_fun_info: the current pc `beam_run_process` (a process
+    // parked by `hibernate/3`) is the function in `rp->current`, without a location.
+    let info = if !return_address && address == crate::beam_jit_main::beam_run_process() {
+        let mut fi = std::mem::MaybeUninit::uninit();
+        let current = process.heap.abi.current.cast::<arinsal_term::ErtsCodeMfa>();
+        fun_info(crate::beam_ranges::erts_set_current_function(
+            &mut fi, current,
+        ))
+    } else {
+        function_info_native(address, return_address)
+    };
     frames.push(O::Tuple(vec![
         O::Int(-1),
-        function_info_native(address, return_address),
+        info,
         O::Map(vec![
             (O::Atom("code".into()), integer(address)),
             (
@@ -1176,9 +1137,7 @@ fn debug_breakpoint(
     }
     let pid = ctx.pid();
     let runtime = process.runtime;
-    if let Some(runtime) = runtime
-        && !crate::natives::code::try_seize_code_mod_permission(runtime, process, pid)
-    {
+    if !crate::natives::code::try_seize_code_mod_permission(runtime, process, pid) {
         return Err(crate::natives::bif::erts_bif_yield(
             process,
             crate::bif_table::bif_index("erts_debug", "breakpoint", 2),
@@ -1199,26 +1158,6 @@ fn debug_breakpoint(
     let enabled = enable == Term::atom(arinsal_term::atoms::TRUE);
     crate::trace_bp::stage_debug_breakpoints(process, &functions, enabled);
     let result = Term::small(matches as i64).ok_or_else(badarg)?;
-    let Some(runtime) = runtime else {
-        if enabled {
-            crate::Vm {}.refresh_trace_functions(
-                crate::trace_bp::node_of(process),
-                &functions,
-                true,
-            );
-            crate::trace_bp::commit_staged(process);
-        } else {
-            crate::trace_bp::commit_staged(process);
-            crate::Vm {}.refresh_trace_functions(
-                crate::trace_bp::node_of(process),
-                &functions,
-                false,
-            );
-        }
-        crate::trace_bp::consolidate_staged(process, &functions);
-        crate::trace_bp::free_breakpoints(process);
-        return Ok(result);
-    };
     {
         let mut inner = lock_debug_bp();
         inner.pid = Some(pid);

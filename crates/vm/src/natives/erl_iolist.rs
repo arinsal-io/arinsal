@@ -111,7 +111,7 @@ struct L2bState {
     unit: usize,
 }
 
-type L2bHolder = TrapContext<Option<L2bState>>;
+type L2bHolder = TrapContext<L2bState>;
 
 /// `ErtsIOList2VecState`.
 struct VecState {
@@ -454,7 +454,7 @@ fn list_to_bitstring_bif(
         unit,
     };
     state.copy.iolist.reds_left = reds_left;
-    list_to_bitstring_dispatch(c_p, reg, i, process, state, None)
+    list_to_bitstring_dispatch(c_p, reg, i, process, &mut state, None)
 }
 
 /// `erts_internal:list_to_bitstring_continue/1`.
@@ -468,16 +468,11 @@ pub(crate) extern "C" fn list_to_bitstring_continue_1(
         return 0;
     };
     let [mref] = crate::bif_table::bif_args::<1>(reg);
-    let state = mref
-        .with_magic_payload_mut::<L2bHolder, _>(|holder| holder.0.take())
-        .flatten();
-    match state {
-        Some(mut state) => {
-            state.copy.iolist.set_reds_left(process);
-            list_to_bitstring_dispatch(c_p, reg, i, process, state, Some(mref))
-        }
-        None => crate::natives::bif::bif_badarg(c_p),
-    }
+    mref.with_magic_payload_mut::<L2bHolder, _>(|holder| {
+        holder.copy.iolist.set_reds_left(process);
+        list_to_bitstring_dispatch(c_p, reg, i, process, &mut holder.0, Some(mref))
+    })
+    .unwrap_or_else(|| crate::natives::bif::bif_badarg(c_p))
 }
 
 /// `list_to_bitstring_engine`.
@@ -524,11 +519,11 @@ fn list_to_bitstring_dispatch(
     reg: *mut u64,
     i: u64,
     process: &mut crate::Process,
-    mut state: L2bState,
+    state: &mut L2bState,
     mref: Option<Term>,
 ) -> u64 {
     let gc_disabled = mref.is_some();
-    match list_to_bitstring_engine(&mut state, process) {
+    match list_to_bitstring_engine(state, process) {
         IolistAction::Ok => {
             if gc_disabled {
                 process.set_gc_enabled(true);
@@ -537,13 +532,18 @@ fn list_to_bitstring_dispatch(
         }
         IolistAction::Yield => {
             let mref = match mref {
-                Some(mref) => {
-                    let _ = mref.with_magic_payload_mut::<L2bHolder, _>(|holder| {
-                        holder.0 = Some(state);
-                    });
-                    mref
+                Some(mref) => mref,
+                None => {
+                    // Transfer the saved stack with the copy state into the magic binary.
+                    let parked = L2bState {
+                        copy: std::mem::replace(&mut state.copy, CopyState::new(state.arg)),
+                        result: state.result,
+                        arg: state.arg,
+                        bif: state.bif,
+                        unit: state.unit,
+                    };
+                    create_holder(process, L2bHolder::new(parked), ERTS_L2B_STATE_SIZE)
                 }
-                None => create_holder(process, L2bHolder::new(Some(state)), ERTS_L2B_STATE_SIZE),
             };
             trap_continue(c_p, i, list_to_bitstring_continue_export(), mref)
         }

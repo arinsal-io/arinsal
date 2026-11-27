@@ -87,7 +87,7 @@ ping() -> persistent_term:get(ol_sched, not_loaded).
     let from_file = loaded
         .eval_scheduled("ol_sched", "ping", &[], 1)
         .expect("load_abs on_load");
-    similar_asserts::assert_eq!(from_file.text, "ran", "code:load_abs then eval_scheduled");
+    similar_asserts::assert_eq!(from_file.text(), "ran", "code:load_abs then eval_scheduled");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

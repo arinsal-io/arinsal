@@ -23,8 +23,10 @@ pub(crate) fn shadow_next(p: &Process) -> Option<crate::raw::dirty_shadow::Proce
 /// Port of erts/emulator/beam/erl_process.c:6032-6040 (init_scheduler_data:
 /// `erts_init_empty_process(shadow_proc)`, `static_flags = ERTS_STC_FLG_SHADOW_PROC`),
 /// OTP-29.1.1.
-pub(crate) fn erts_init_dirty_shadow_proc() -> Box<Process> {
-    let mut sproc = Box::new(Process::default());
+pub(crate) fn erts_init_dirty_shadow_proc(
+    runtime: &'static crate::process::Runtime,
+) -> Box<Process> {
+    let mut sproc = Box::new(Process::new(runtime));
     sproc.heap = ProcessHeap::empty_dirty_shadow();
     sproc.heap.abi.static_flags = ERTS_STC_FLG_SHADOW_PROC;
     sproc.cold_mut().next = None;

@@ -7,7 +7,7 @@
 //! shared block that every entry referencing it retains.
 use crate::ErlNifEnv;
 use crate::binref::{alloc_block, handle_clone, handle_free, owner_from_handle};
-use crate::raw::{binary_view, cons, deref_mut};
+use crate::raw::{binary_view, cons, copy_iovec_binary, deref_mut};
 use arinsal_term::raw::bitstring_br_val;
 use arinsal_term::{Term, TermBuilder, writable_finalize};
 use std::ffi::{c_int, c_void};
@@ -211,27 +211,22 @@ fn fill(env: *mut ErlNifEnv, slice: &Slice, iovec: &mut ErlNifIOVec) -> Option<(
         let (binary, tail) = cell(cursor)?;
         // ERTS_PIN_BITSTRING: a writable binary is shrunk in place, never reallocated.
         writable_finalize(binary);
-        let (size, start, referenced) = describe(binary)?;
+        let view = binary_view(binary)?;
+        let size = view.bit_len() / 8;
+        let start = view.start_bit();
         // marshal_iovec_binary: an aligned off-heap binary is named by `br->val` and its
         // bytes in place; any other is copied into the common buffer.
-        let (mut base, ref_bin) = if referenced {
+        let (mut base, ref_bin) = if view.is_off_heap() && start % 8 == 0 {
             // The term keeps `br->val` alive; this function takes no count of its own.
             let ref_bin = bitstring_br_val(binary)?.as_ptr().cast::<c_void>();
-            // SAFETY: `binary` is an argument of the running NIF call.
-            let view = binary_view(binary)?;
             let base = view.bytes().as_ptr().wrapping_add(start / 8).cast_mut();
             (base, ref_bin)
         } else {
             // erts leaves `copy_buffer` zeroed when `copied_size == 0`; an empty heap binary
             // then names that NULL buffer with size 0 and adds no entries.
             let (copy_bin, block) = copy.unwrap_or((std::ptr::null_mut(), std::ptr::null_mut()));
-            let bytes = arinsal_term::erl_bits::binary_bytes(binary)?;
             let base = block.wrapping_add(copy_offset);
-            if size > 0 {
-                // SAFETY: `copy_offset + size <= copied_size`, the buffer's length, and
-                // `bytes` holds `size` bytes.
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), base, size) };
-            }
+            copy_iovec_binary(&view, base);
             copy_offset += size;
             (base, copy_bin)
         };

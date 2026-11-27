@@ -41,6 +41,8 @@ pub(crate) fn copy_out_registers(c_p: &mut Process, reg: &[Term]) {
 /// `F_HIBERNATE_SCHED`.
 // Port of erts/emulator/beam/beam_common.c:1568-1602 (`erts_hibernate`), OTP-29.1.1.
 pub(crate) fn erts_hibernate(c_p: &mut Process, regs: &mut [Term], arity: usize) {
+    // `if (arity <= max_default_arg_reg && c_p->arg_reg != c_p->def_arg_reg)` free it.
+    c_p.hibernate_shrink_arg_reg(arity);
     c_p.heap.abi.arity = arity as u8;
     c_p.gc_live = arity;
     c_p.copy_out_registers(regs);
@@ -267,9 +269,7 @@ pub(crate) fn call_error_handler_core(
     mfa_pointer: *const arinsal_term::ErtsCodeMfa,
     function: arinsal_term::Atom,
 ) -> usize {
-    let Some(runtime) = process.runtime.as_ref() else {
-        return 0;
-    };
+    let runtime = process.runtime;
     let handler = crate::proc_create::raw::erts_psd_get_term(
         &process.psd,
         crate::proc_create::raw::ERTS_PSD_ERROR_HANDLER,
@@ -600,7 +600,7 @@ mod tests {
         let four = Term::small(4).unwrap();
         let five = Term::small(5).unwrap();
         let six = Term::small(6).unwrap();
-        let mut process = crate::Process::new();
+        let mut process = crate::Process::new(crate::boot::test_runtime());
         let mut registers = arinsal_beamasm::SchedulerRegisters::default();
         let base_map = arinsal_maps::from_pairs(
             &[(key_a, one), (key_b, two)],

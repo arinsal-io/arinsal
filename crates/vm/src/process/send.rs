@@ -110,9 +110,7 @@ impl Process {
                 })
             }
             None => {
-                let Some(runtime) = self.runtime.as_ref() else {
-                    return Some(false);
-                };
+                let runtime = self.runtime;
                 let Ok(scheduler) = runtime.scheduler() else {
                     return Some(false);
                 };
@@ -206,7 +204,7 @@ impl Process {
         }
         // Port of erts/emulator/beam/bif.c:2469-2480,2511 (do_send), OTP-29.1.1: internal pids
         // and atoms are local destinations and never reach the distribution checks.
-        let local_destination = target.as_pid_data().is_some() || target.as_atom().is_some();
+        let local_destination = target.is_pid() || target.as_atom().is_some();
         // Port of erts/emulator/beam/erl_message.c (`erts_send` / remote_send), OTP-29.1.1.
         let remote = match ctx.as_deref_mut() {
             _ if local_destination => false,
@@ -250,10 +248,7 @@ impl Process {
                 arinsal_term::atoms::BADARG,
             ))));
         } else if let Some(name) = target.as_atom() {
-            let runtime = self
-                .runtime
-                .as_ref()
-                .ok_or_else(|| VmError::Unsupported("send requires a scheduler".into()))?;
+            let runtime = self.runtime;
             // Port of erts/emulator/beam/bif.c (`ebif_bang_2` -> `erts_whereis_name`), OTP-29.1.1:
             // one atom-index lookup yields the process or the port.
             let pid = match runtime.reg.whereis(name) {
@@ -323,8 +318,8 @@ impl Process {
             && crate::trace::is_self_traced_fl(self, crate::trace::SEND)
             && self
                 .runtime
-                .as_ref()
-                .and_then(|runtime| runtime.scheduler().ok())
+                .scheduler()
+                .ok()
                 .is_some_and(|scheduler| !scheduler.lookup(pid))
         {
             "send_to_non_existing_process"
@@ -593,8 +588,6 @@ impl Process {
                 } else {
                     let scheduler = self
                         .runtime
-                        .as_ref()
-                        .expect("a live process send has a runtime")
                         .scheduler()
                         .expect("a live process send has a scheduler");
                     scheduler.send_node(pid, node)

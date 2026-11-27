@@ -34,18 +34,15 @@ impl Process {
         // Going on heap: erts_proc_sig_queue_flush_and_deinstall_buffers (erl_message.c:1059).
         if was_off_heap
             && !off_heap
-            && let (Some(probe), Some(scheduler)) = (
-                self.signal_probe(),
-                self.runtime
-                    .as_ref()
-                    .and_then(|runtime| runtime.scheduler_if_started()),
-            )
+            && let (Some(probe), Some(scheduler)) =
+                (self.signal_probe(), self.runtime.scheduler_if_started())
         {
             probe.flush_and_deinstall_buffers(scheduler);
         }
-        let (Some(pid), Some(runtime)) = (self.self_pid(), self.runtime.as_ref()) else {
+        let Some(pid) = self.self_pid() else {
             return;
         };
+        let runtime = self.runtime;
         if let Ok(scheduler) = runtime.scheduler() {
             // erts_change_message_queue_management sets/clears ERTS_PSFLG_OFF_HEAP_MSGQ in
             // `c_p->state` with an atomic bor/band.
@@ -119,12 +116,8 @@ impl Process {
     /// makes the process exiting ends it with `Exiting`.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:7729-7860
     // (erts_proc_sig_receive_helper), OTP-29.1.1.
-    pub(crate) fn receive_helper(
-        &mut self,
-        esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
-        fcalls: i32,
-    ) -> (i32, ReceiveHelper) {
-        match self.receive_helper_signals(esdp, fcalls) {
+    pub(crate) fn receive_helper(&mut self, fcalls: i32) -> (i32, ReceiveHelper) {
+        match self.receive_helper_signals(fcalls) {
             Ok(result) => result,
             // erts' signal handling cannot fail; here a handler's failure (a heap term it
             // could not build) is the reason the process exits with, through the one exit
@@ -135,10 +128,9 @@ impl Process {
             Err(VmError::Dirty(_) | VmError::Yield) => (0, ReceiveHelper::Yield),
             Err(error) => {
                 let reason = super::exit::exit_reason_from(self, &error);
-                arinsal_sched::RunCtx::with_current(esdp, |ctx| {
-                    self.erts_set_self_exiting(ctx, reason);
-                })
-                .expect("the helper runs on the scheduler's current process");
+                Self::with_current_ctx(self, |process, ctx| {
+                    process.erts_set_self_exiting(ctx, reason);
+                });
                 self.heap.abi.flags &= !arinsal_term::pflags::F_DELAY_GC;
                 self.heap.abi.arity = 0;
                 self.heap.abi.current = std::ptr::null();
@@ -147,11 +139,21 @@ impl Process {
         }
     }
 
-    fn receive_helper_signals(
-        &mut self,
-        esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
-        fcalls: i32,
-    ) -> Result<(i32, ReceiveHelper), VmError> {
+    /// `f` on `c_p` and the run context of the scheduler it runs on (`erts_proc_sched_data`),
+    /// for the parts of the helper that handle signals.
+    #[inline(never)]
+    fn with_current_ctx<R>(
+        c_p: &mut Self,
+        f: impl FnOnce(&mut Self, &mut arinsal_sched::RunCtx<'_, crate::Process>) -> R,
+    ) -> R {
+        arinsal_sched::erts_proc_sched_data(c_p, |c_p, esdp| {
+            arinsal_sched::RunCtx::with_current(esdp, |ctx| f(c_p, ctx))
+        })
+        .flatten()
+        .expect("the helper runs on the scheduler's current process")
+    }
+
+    fn receive_helper_signals(&mut self, fcalls: i32) -> Result<(i32, ReceiveHelper), VmError> {
         // `neg_o_reds` is nonzero only while saving calls (`save_calls`).
         let mut left_reds = fcalls;
         let mut consumed_reds = 0;
@@ -161,11 +163,9 @@ impl Process {
                 left_reds -= 4;
                 // No signal was queued: the msgq lock stays held for the wait instruction
                 // the receive continues at (ERTS_PROC_LOCKS_MSG_RECEIVE).
-                let queued = self.inbox.len();
-                if self.probe_fetch_signals_receive(esdp) {
+                if self.probe_fetch_signals_receive() {
                     return Ok((consumed_reds, ReceiveHelper::Wait));
                 }
-                self.fetched(queued);
                 // Messages may have been moved directly to the message queue.
                 if self.inbox.peek().is_some() {
                     return Ok((consumed_reds, ReceiveHelper::Message));
@@ -184,11 +184,10 @@ impl Process {
             let max_reds = left_reds.max(reds);
             // The run context the signal handlers take is built only here, where signals are
             // handled (erts passes `c_p` and reads `esdp` through it).
-            let exiting = arinsal_sched::RunCtx::with_current(esdp, |ctx| {
-                self.handle_incoming(ctx, &mut reds, max_reds, true);
+            let exiting = Self::with_current_ctx(self, |process, ctx| {
+                process.handle_incoming(ctx, &mut reds, max_reds, true);
                 Self::erts_proc_is_exiting(ctx)
-            })
-            .expect("the helper runs on the scheduler's current process");
+            });
             consumed_reds += reds;
             left_reds -= reds;
             // erl_proc_sig_queue.c:7826-7846: exited by an incoming signal, the process must
@@ -239,7 +238,7 @@ impl Process {
             match state {
                 Some(crate::proc_create::OriginMonitor::Process(_)) => {
                     let origin = entry.expect("origin half of the entry");
-                    let target = Pid::from_data(origin.view().other());
+                    let target = Pid::from_internal(origin.view().other());
                     let _ = ctx.signal(target, arinsal_sched::Signal::DemonitorOrigin(origin));
                 }
                 Some(crate::proc_create::OriginMonitor::Port {
@@ -313,7 +312,7 @@ impl Process {
                 // a bad dist message is dropped.
                 if message.is_external()
                     && (priority || traced)
-                    && !erts_proc_sig_decode_dist(self.runtime, message, true)
+                    && !erts_proc_sig_decode_dist(Some(self.runtime), message, true)
                 {
                     if prio_alias_deactivated {
                         self.prio_item_deleted(crate::receive::PrioItemType::Alias);

@@ -128,7 +128,7 @@ fn make_big(heap: &mut ProcessHeap, value: i128) -> Term {
 
 #[test]
 fn arith_overflow_makes_bignum() {
-    let mut process = Process::new();
+    let mut process = crate::common::node().new_process();
     let lhs = make_big(&mut process.heap, (1_i128 << 59) - 1);
     let rhs = Term::small(1).unwrap();
     process.set_arity_arg_reg(2);
@@ -158,7 +158,7 @@ fn arith_overflow_makes_bignum() {
 // `c_p->freason` BADARITH and the code branches to the label, the destination untouched.
 #[test]
 fn guard_badarith_branches_to_the_fail_label() {
-    let mut process = Process::new();
+    let mut process = crate::common::node().new_process();
     let lhs = Term::atom(arinsal_term::atoms::TRUE);
     let rhs = Term::small(1).unwrap();
     process.set_arity_arg_reg(2);

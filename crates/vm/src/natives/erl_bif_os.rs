@@ -194,7 +194,7 @@ mod tests {
 
     #[test]
     fn getpid_0_returns_decimal_charlist() {
-        let mut process = Process::new();
+        let mut process = Process::new(crate::boot::test_runtime());
         let raw = getpid_0(
             std::ptr::from_mut(&mut process).cast(),
             std::ptr::null_mut(),

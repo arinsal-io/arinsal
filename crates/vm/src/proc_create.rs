@@ -94,6 +94,16 @@ impl Process {
         raw::arg_reg_mut(&mut self.heap.abi).copy_from_slice(&reg[..arity]);
     }
 
+    /// `erts_hibernate`'s memory saving: with `arity` registers fitting `def_arg_reg`, an
+    /// `arg_reg` grown past it is freed and `def_arg_reg` is used again.
+    // Port of erts/emulator/beam/beam_common.c:1572-1577 (erts_hibernate), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn hibernate_shrink_arg_reg(&mut self, arity: usize) {
+        if arity <= DEF_ARG_REG {
+            raw::arg_reg_free(&mut self.heap.abi);
+        }
+    }
+
     /// Load the `c_p->arity` saved registers into `reg`.
     // Port of erts/emulator/beam/beam_common.c:336-345 (copy_in_registers), OTP-29.1.1.
     #[inline]
@@ -189,11 +199,6 @@ pub struct Process {
     /// (`profile_runnable_proc` reads `p->i`).
     #[cfg(target_arch = "aarch64")]
     native_pc: std::sync::atomic::AtomicUsize,
-    /// The rare per-slice conditions, one bit each (`SLOW_*`): the slice fast path runs only
-    /// while this is zero. Every field behind a bit is private and has setters that keep it.
-    // Port of erts/emulator/beam/erl_process.h (`p->state` and `p->flags` as the one word
-    // erts_schedule reads), OTP-29.1.1.
-    slow: u32,
     // Last BEAM live operand or call arity for allocation instructions without one.
     pub(crate) gc_live: usize,
     /// `p->return_trace_frames`: live return and exception trace frames on the stack.
@@ -206,7 +211,9 @@ pub struct Process {
     /// Final reason remains on the task until the scheduler reaps late monitors.
     pub(crate) final_exit_reason: Option<Term>,
     // ---- processes and messages ----
-    pub(crate) runtime: Option<&'static process::Runtime>,
+    /// The runtime system the process belongs to; erts has one per node and no process
+    /// outside it.
+    pub(crate) runtime: &'static process::Runtime,
     /// `p->scheduler_data` (erl_process.h): the data of the normal scheduler running the
     /// process, set and cleared by `erts_schedule`; read through
     /// [`arinsal_sched::erts_proc_sched_data`].
@@ -220,11 +227,11 @@ pub struct Process {
     /// Native continuation to install after an interpreted external call returns.
     pub(crate) native_resume_after_call: Option<usize>,
     pub(crate) inbox: process::MessageQueue,
-    /// `sig_qs.cont`: signals fetched from the outer queue and not handled yet.
-    /// Port of erts/emulator/beam/erl_process.h (ErtsSignalInQueue `sig_qs`), OTP-29.1.1.
-    /// Reached through `sig_cont`/`sig_cont_mut`; the collector's root walk also borrows it
-    /// field-wise (updating message words never changes whether the queue is empty).
-    pub(crate) sig_cont: arinsal_sched::SignalQueue<arinsal_sched::Event<crate::process::Message>>,
+    /// The borrow of the middle queue `sig_qs.cont`/`cont_last` (signals fetched from the
+    /// outer queue and not handled yet), whose words are in the prefix's `sig_qs`. Reached
+    /// through `sig_cont`/`sig_cont_mut`; the collector's root walk borrows it apart from the
+    /// heap while it roots the queued messages.
+    pub(crate) sig_cont: arinsal_sched::SigContToken,
     /// Rust owner for `sig_qs.recv_mrk_blk`; its allocation is the block erts stores there.
     /// Declared after both queues so their marker nodes are unlinked before the block is freed.
     pub(crate) receive_marker_block: Option<Box<receive::ReceiveMarkers>>,
@@ -957,20 +964,20 @@ impl DistTarget {
 /// connection the origin half was inserted in (`dist`).
 #[derive(Debug)]
 pub(crate) struct DistOrigin {
-    pub(crate) watcher: crate::monitor_link::ExternalPid,
+    pub(crate) watcher: Term,
     reference: Term,
     _heap: HeapFrag,
     pub(crate) dist: std::sync::Arc<crate::monitor_link::MonLnkDist>,
 }
 
 impl DistOrigin {
-    /// Copy `reference` into the monitor's heap (erts_monitor_create).
+    /// Copy both external terms into the monitor's heap (erts_monitor_create).
     pub(crate) fn new(
-        watcher: crate::monitor_link::ExternalPid,
+        watcher: Term,
         reference: Term,
         dist: std::sync::Arc<crate::monitor_link::MonLnkDist>,
     ) -> Self {
-        let (heap, [reference]) = HeapFrag::copy([reference]);
+        let (heap, [watcher, reference]) = HeapFrag::copy([watcher, reference]);
         Self {
             watcher,
             reference,
@@ -1070,8 +1077,8 @@ pub(crate) type TargetMonitorList =
 /// origin half's `other` is the target, the target half's the origin.
 pub(crate) fn create_monitor(
     reference: u64,
-    origin: u64,
-    target: u64,
+    origin: arinsal_term::Term,
+    target: arinsal_term::Term,
     info: MonitorInfo,
     state: OriginMonitor,
 ) -> (ProcessMonitor, ProcessMonitor) {
@@ -1082,8 +1089,8 @@ pub(crate) fn create_monitor(
 pub(crate) fn create_monitor_at(
     ix: Option<usize>,
     reference: u64,
-    origin: u64,
-    target: u64,
+    origin: arinsal_term::Term,
+    target: arinsal_term::Term,
     info: MonitorInfo,
     state: OriginMonitor,
 ) -> (ProcessMonitor, ProcessMonitor) {
@@ -1100,8 +1107,8 @@ pub(crate) fn create_monitor_at(
 pub(crate) fn create_monitor_with_reference_at(
     ix: Option<usize>,
     reference: crate::monitor_link::MonitorReference,
-    origin: u64,
-    target: u64,
+    origin: arinsal_term::Term,
+    target: arinsal_term::Term,
     info: MonitorInfo,
     state: OriginMonitor,
 ) -> (ProcessMonitor, ProcessMonitor) {
@@ -1111,14 +1118,18 @@ pub(crate) fn create_monitor_with_reference_at(
 
 pub(crate) fn origin_monitor_with_reference(
     reference: crate::monitor_link::MonitorReference,
-    creator: u64,
-    target: u64,
+    creator: arinsal_term::Term,
+    target: arinsal_term::Term,
     state: OriginMonitor,
 ) -> ProcessMonitor {
     let (origin, _target) = crate::monitor_link::Monitor::create(
         state.kind(),
         reference,
-        if reference.is_pid_ref() { creator } else { 0 },
+        if reference.is_pid_ref() {
+            creator
+        } else {
+            arinsal_term::Term::NIL
+        },
         target,
         0,
         MonitorInfo::default(),
@@ -1217,35 +1228,18 @@ pub(crate) fn process_link(pid: arinsal_sched::Pid, priority: bool) -> crate::mo
     } else {
         0
     };
-    crate::monitor_link::Link::create(crate::monitor_link::node_type::LINK_PROC, pid.data(), flags)
+    crate::monitor_link::Link::create(crate::monitor_link::node_type::LINK_PROC, pid.into(), flags)
 }
 
 /// A port's link half to `pid` (`erts_link_internal_create(ERTS_LNK_TYPE_PORT, ...)`).
 pub(crate) fn port_peer_link(pid: arinsal_sched::Pid) -> crate::monitor_link::Link {
-    crate::monitor_link::Link::create(crate::monitor_link::node_type::LINK_PORT, pid.data(), 0)
+    crate::monitor_link::Link::create(crate::monitor_link::node_type::LINK_PORT, pid.into(), 0)
 }
 
-/// Bit that keeps the keys of port links apart from the pid data keys in one link tree: both are
-/// at most 60 bits, and erts keys the two kinds by differently tagged terms.
-const PORT_LINK_KEY_BIT: u64 = 1 << 63;
-
-/// Key of the link to port `id` in a process link tree.
-pub(crate) fn port_link_key(id: u64) -> u64 {
-    id | PORT_LINK_KEY_BIT
-}
-
-/// The port number a port link key stands for.
-pub(crate) fn port_of_link_key(key: u64) -> u64 {
-    key & !PORT_LINK_KEY_BIT
-}
-
-/// A new link to port `id` (`erts_link_internal_create(ERTS_LNK_TYPE_PORT, ...)`).
-pub(crate) fn port_link(id: u64) -> crate::monitor_link::Link {
-    crate::monitor_link::Link::create(
-        crate::monitor_link::node_type::LINK_PORT,
-        port_link_key(id),
-        0,
-    )
+/// A new link to the internal port `port` (`erts_link_internal_create(ERTS_LNK_TYPE_PORT, ...)`).
+pub(crate) fn port_link(port: arinsal_term::Term) -> crate::monitor_link::Link {
+    debug_assert!(port.is_port());
+    crate::monitor_link::Link::create(crate::monitor_link::node_type::LINK_PORT, port, 0)
 }
 
 /// Origin state of a local process monitor; the target is the half's `other` and the shared
@@ -1253,11 +1247,8 @@ pub(crate) fn port_link(id: u64) -> crate::monitor_link::Link {
 #[derive(Clone, Debug)]
 pub struct OriginHalf;
 
-/// The fields of the cold state that the scheduling-in half tests before it enters native
-/// code. They are written only through `Process::slice_mut`, whose guard keeps the process'
-/// `SLOW_COLD` bit equal to [`SliceWork::any`].
-// Port of erts/emulator/beam/erl_process.c (erts_schedule: rare per-slice work is announced by
-// bits in `p->state` and `p->flags`), OTP-29.1.1.
+/// Rare per-process work of the cold state: a dirty exit, the literal-area release hold of
+/// it, and the receive-timeout pause of a suspended process.
 #[derive(Default)]
 pub(crate) struct SliceWork {
     /// The process already exited while its dirty job keeps running.
@@ -1274,7 +1265,7 @@ pub(crate) struct SliceWork {
 }
 
 /// Read access to the slice work through the cold part; writes go through
-/// `Process::slice_mut`, which keeps the `SLOW_COLD` bit.
+/// `Process::slice_mut`.
 impl std::ops::Deref for ProcessCold {
     type Target = SliceWork;
     #[inline(always)]
@@ -1283,18 +1274,8 @@ impl std::ops::Deref for ProcessCold {
     }
 }
 
-impl SliceWork {
-    /// Whether any of the fields holds work for the next slice.
-    #[inline]
-    pub(crate) fn any(&self) -> bool {
-        self.timer_pause.is_some() || self.dirty_exited || self.rla_block.is_some()
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct ProcessCold {
-    /// The parked `erlang:hibernate` continuation (erts keeps it on the process; `F_HIBERNATE_SCHED`).
-    pub(crate) hibernate: Option<crate::process::HibernateCont>,
     /// `p->max_heap_size` (erts erl_process.h:1034): the limit and its flags.
     pub(crate) max_heap: crate::process::MaxHeap,
     /// `next` of a dirty shadow process (`None` on a real process).
@@ -1360,7 +1341,6 @@ impl Process {
             self.heap.abi.arg_reg = self.heap.abi.def_arg_reg.as_mut_ptr().cast();
         }
         self.inbox.entries.bind(&mut self.heap.abi.sig_qs);
-        self.sig_cont.bind(&mut self.heap.abi.sig_qs);
     }
 
     /// `p->common.id`, the one copy of the process's own pid: the word native code reads at
@@ -1369,11 +1349,7 @@ impl Process {
     // (erl_create_process: `p->common.id` from erts_ptab_new_element), OTP-29.1.1.
     pub(crate) fn self_pid(&self) -> Option<arinsal_sched::Pid> {
         let word = self.heap.abi.self_pid;
-        (word & 15 == 3).then(|| {
-            arinsal_sched::Pid::from_data(
-                arinsal_term::ptab::process_table_layout().pixdata2data(word >> 4),
-            )
-        })
+        (word & 15 == 3).then(|| arinsal_sched::Pid::from_pixdata(word >> 4))
     }
 
     /// Words of the Erlang stack as erts counts them, with the frames of a trapped call.
@@ -1450,37 +1426,9 @@ impl Process {
     }
 
     /// Runtime state owned by this process in erts.
+    #[inline(always)]
     pub(crate) fn runtime(&self) -> &'static crate::process::Runtime {
-        self.runtime.expect("process belongs to a runtime")
-    }
-
-    /// Attaches the process to its node and registers it with the node's persistent-term
-    /// store (its literal-area collector handshake).
-    pub(crate) fn set_runtime(&mut self, runtime: Option<&'static crate::process::Runtime>) {
-        let min_bin_vheap_size = runtime.map(|runtime| {
-            crate::natives::sys::gc_spawn_defaults(runtime).min_bin_vheap_size as u64
-        });
-        self.set_runtime_inner(runtime, min_bin_vheap_size);
-    }
-
-    /// Attach runtime state after the spawn path has already read the GC defaults once.
-    pub(crate) fn set_runtime_with_min_bin_vheap_size(
-        &mut self,
-        runtime: Option<&'static crate::process::Runtime>,
-        min_bin_vheap_size: u64,
-    ) {
-        self.set_runtime_inner(runtime, Some(min_bin_vheap_size));
-    }
-
-    fn set_runtime_inner(
-        &mut self,
-        runtime: Option<&'static crate::process::Runtime>,
-        min_bin_vheap_size: Option<u64>,
-    ) {
-        if let Some(min_bin_vheap_size) = min_bin_vheap_size {
-            self.heap.set_min_bin_vheap_size(min_bin_vheap_size);
-        }
-        self.runtime = runtime;
+        self.runtime
     }
 
     /// Read the node-wide persistent-term table, as persistent-term BIFs do in erts.
@@ -1546,67 +1494,9 @@ impl Process {
         adjustment + self.heap.words_since_high_water() as i64 + info.mbuf_size as i64
     }
 
-    /// Cold work pending (a [`SliceWork`] field is set).
-    pub(crate) const SLOW_COLD: u32 = 1 << 0;
-    /// `exit_cont` holds a suspended exit.
-    pub(crate) const SLOW_EXIT_CONT: u32 = 1 << 1;
-    /// The middle signal queue is not empty.
-    pub(crate) const SLOW_SIG_CONT: u32 = 1 << 5;
-    /// No native continuation: the process runs in the interpreter.
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) const SLOW_NO_NATIVE_PC: u32 = 1 << 6;
     /// Offset of the `native_pc` word from `c_p`, which `p->i` readers of another thread use.
     #[cfg(target_arch = "aarch64")]
     pub(crate) const NATIVE_PC_OFFSET: usize = std::mem::offset_of!(Process, native_pc);
-    /// The signal probe is not installed yet.
-    pub(crate) const SLOW_NO_PROBE: u32 = 1 << 8;
-    /// The `SLOW_*` word of a new process.
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) const SLOW_INIT: u32 = Self::SLOW_NO_NATIVE_PC | Self::SLOW_NO_PROBE;
-    /// The `SLOW_*` word of a new process (x86 tests `c_p->i` itself, see [`Self::slice_is_plain`]).
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) const SLOW_INIT: u32 = Self::SLOW_NO_PROBE;
-
-    /// The `SLOW_*` word derived from the fields; `slow` must always equal it.
-    pub(crate) fn recompute_slow(&self) -> u32 {
-        let mut slow = 0;
-        if self.cold.as_deref().is_some_and(|cold| cold.work.any()) {
-            slow |= Self::SLOW_COLD;
-        }
-        if self.exit_cont.is_some() {
-            slow |= Self::SLOW_EXIT_CONT;
-        }
-        if !self.sig_cont.is_empty() {
-            slow |= Self::SLOW_SIG_CONT;
-        }
-        #[cfg(target_arch = "aarch64")]
-        if self.native_pc.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-            slow |= Self::SLOW_NO_NATIVE_PC;
-        }
-        if self.signal_probe.is_none() {
-            slow |= Self::SLOW_NO_PROBE;
-        }
-        slow
-    }
-
-    /// Whether the slice has none of the rare work behind the `SLOW_*` bits.
-    #[inline(always)]
-    pub(crate) fn slice_is_plain(&self) -> bool {
-        debug_assert_eq!(self.slow, self.recompute_slow(), "stale SLOW word");
-        #[cfg(target_arch = "x86_64")]
-        return self.slow == 0 && !self.heap.abi.i.is_null();
-        #[cfg(target_arch = "aarch64")]
-        return self.slow == 0;
-    }
-
-    #[inline(always)]
-    fn set_slow(&mut self, bit: u32, on: bool) {
-        if on {
-            self.slow |= bit;
-        } else {
-            self.slow &= !bit;
-        }
-    }
 
     /// The process's code address, erts `c_p->i`: on x86 that word itself; on arm the Rust
     /// process_main's next entry, which stands in for it until arm's process_main is generated.
@@ -1632,7 +1522,6 @@ impl Process {
         {
             self.native_pc
                 .store(pc.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
-            self.set_slow(Self::SLOW_NO_NATIVE_PC, pc.is_none());
         }
     }
     /// Whether a yielded exit waits (ERTS_CONTINUE_EXIT_DIST_PEND_SPAWN_MONITORS suspends the
@@ -1643,12 +1532,10 @@ impl Process {
     }
     #[inline(always)]
     pub(crate) fn set_exit_cont(&mut self, state: Option<FixAllocBox<ExitCont>>) {
-        self.set_slow(Self::SLOW_EXIT_CONT, state.is_some());
         self.exit_cont = state;
     }
     #[inline(always)]
     pub(crate) fn take_exit_cont(&mut self) -> Option<FixAllocBox<ExitCont>> {
-        self.set_slow(Self::SLOW_EXIT_CONT, false);
         self.exit_cont.take()
     }
     #[inline(always)]
@@ -1662,36 +1549,29 @@ impl Process {
         &mut self,
         probe: Option<arinsal_sched::SignalProbe<crate::process::Message>>,
     ) {
-        self.set_slow(Self::SLOW_NO_PROBE, probe.is_none());
         self.signal_probe = probe;
     }
     /// The middle signal queue.
     #[inline(always)]
     pub(crate) fn sig_cont(
         &self,
-    ) -> &arinsal_sched::SignalQueue<arinsal_sched::Event<crate::process::Message>> {
-        &self.sig_cont
+    ) -> arinsal_sched::SigContRef<'_, arinsal_sched::Event<crate::process::Message>> {
+        arinsal_sched::SigContRef::new(&self.heap.abi.sig_qs)
     }
-    /// The middle signal queue for change; `SLOW_SIG_CONT` follows it when the guard drops.
+    /// The middle signal queue for change.
     #[inline(always)]
-    pub(crate) fn sig_cont_mut(&mut self) -> SigContMut<'_> {
-        SigContMut(self)
+    pub(crate) fn sig_cont_mut(
+        &mut self,
+    ) -> arinsal_sched::SigCont<'_, arinsal_sched::Event<crate::process::Message>> {
+        arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.sig_cont)
     }
-    /// Runs `f` on the slice work when a cold part exists; `SLOW_COLD` follows the result.
+    /// Runs `f` on the slice work when a cold part exists.
     #[inline(always)]
     pub(crate) fn take_work<R>(
         &mut self,
         f: impl FnOnce(&mut SliceWork) -> Option<R>,
     ) -> Option<R> {
-        // Nothing is pending (`SLOW_COLD` clear): every field is empty, nothing can be taken.
-        if self.slow & Self::SLOW_COLD == 0 {
-            return None;
-        }
-        let cold = self.cold.as_deref_mut()?;
-        let taken = f(&mut cold.work);
-        let busy = cold.work.any();
-        self.set_slow(Self::SLOW_COLD, busy);
-        taken
+        f(&mut self.cold.as_deref_mut()?.work)
     }
     /// The timer pause, for a change that leaves it in place.
     #[inline(always)]
@@ -1714,47 +1594,38 @@ impl Process {
         let Some(probe) = self.signal_probe.as_ref() else {
             return false;
         };
-        let Some(scheduler) = self
-            .runtime
-            .and_then(|runtime| runtime.scheduler_if_started())
-        else {
+        let Some(scheduler) = self.runtime.scheduler_if_started() else {
             return false;
         };
         probe.fetch_signals(
             scheduler,
-            &mut self.sig_cont,
+            &mut arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.sig_cont),
             &mut self.inbox.entries,
             recv_traced,
         );
-        let busy = !self.sig_cont.is_empty();
-        self.set_slow(Self::SLOW_SIG_CONT, busy);
         true
     }
     /// The receive helper's `erts_proc_sig_queue_lock` + `erts_proc_sig_fetch` into the empty
-    /// middle queue, with the scheduler data the helper was called with. `true` when nothing is
-    /// queued: the msgq lock stays held for the wait instruction.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:7767-7795 (erts_proc_sig_receive_helper),
-    // OTP-29.1.1.
+    /// middle queue. `true` when nothing is queued: the msgq lock stays held for the wait
+    /// instruction.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:7767-7795 (erts_proc_sig_receive_helper)
+    // and :1370-1379 (erts_proc_sig_fetch__: erts_chk_sys_mon_long_msgq_on after the splice
+    // onto the message queue), OTP-29.1.1.
     #[inline(always)]
-    pub(crate) fn probe_fetch_signals_receive(
-        &mut self,
-        esdp: &arinsal_sched::ErtsSchedulerData<Process>,
-    ) -> bool {
+    pub(crate) fn probe_fetch_signals_receive(&mut self) -> bool {
         let probe = self
             .signal_probe
             .as_ref()
             .expect("a running process has its signal probe from schedule-in");
         // `ERTS_MSG_RECV_TRACED(c_p)`, from `c_p->common.trace_flags`.
-        let recv_traced =
-            crate::trace::is_traced_word(probe.erts_trace_flags(), crate::trace::RECEIVE);
-        let locked = probe.fetch_signals_receive(
-            esdp,
-            &mut self.sig_cont,
+        let (locked, spliced) = probe.fetch_signals_receive::<Process>(
+            &mut arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.sig_cont),
             &mut self.inbox.entries,
-            recv_traced,
+            |flags| crate::trace::is_traced_word(flags, crate::trace::RECEIVE),
         );
-        let busy = !self.sig_cont.is_empty();
-        self.set_slow(Self::SLOW_SIG_CONT, busy);
+        if spliced {
+            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
+        }
         locked
     }
     /// `erts_proc_sig_fetch` on the running process: the outer queue goes onto the message queue
@@ -1766,22 +1637,21 @@ impl Process {
         ctx: &mut arinsal_sched::RunCtx<'_, Process>,
         recv_traced: bool,
     ) {
-        ctx.fetch_signals(&mut self.sig_cont, &mut self.inbox.entries, recv_traced);
-        let busy = !self.sig_cont.is_empty();
-        self.set_slow(Self::SLOW_SIG_CONT, busy);
+        ctx.fetch_signals(
+            &mut arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.sig_cont),
+            &mut self.inbox.entries,
+            recv_traced,
+        );
     }
     /// The slice work of the cold state, if a cold part exists.
     #[inline(always)]
     pub(crate) fn slice(&self) -> Option<&SliceWork> {
         self.cold.as_deref().map(|cold| &cold.work)
     }
-    /// The slice work for change; `SLOW_COLD` follows it when the guard drops.
+    /// The slice work for change.
     #[inline(always)]
-    pub(crate) fn slice_mut(&mut self) -> SliceWorkMut<'_> {
-        if self.cold.is_none() {
-            self.allocate_cold();
-        }
-        SliceWorkMut(self)
+    pub(crate) fn slice_mut(&mut self) -> &mut SliceWork {
+        &mut self.cold_mut().work
     }
 
     #[inline]
@@ -1811,42 +1681,54 @@ impl Process {
             .unwrap_or(fallback)
     }
 
-    /// Construct a process with the erts minimum heap size.
-    pub fn new() -> Self {
-        Self::with_min_heap(233)
+    /// Construct a process of `runtime` with the erts minimum heap size.
+    pub(crate) fn new(runtime: &'static crate::process::Runtime) -> Self {
+        Self::with_min_heap(runtime, 233)
     }
-    pub(crate) fn with_spawn_registers(x_registers: usize) -> Self {
-        Self::with_spawn_registers_heap(x_registers, Self::initial_heap(233))
+    pub(crate) fn with_spawn_registers(
+        runtime: &'static crate::process::Runtime,
+        x_registers: usize,
+    ) -> Self {
+        Self::with_spawn_registers_heap(runtime, x_registers, Self::initial_heap(233))
     }
     /// A spawned process whose initial heap of `heap_words` words holds its copied arguments,
     /// with `min_heap` as its minimum heap size (erl_create_process: `heap_sz` and
     /// `min_heap_size`).
     pub(crate) fn with_spawn_registers_sized(
+        runtime: &'static crate::process::Runtime,
         x_registers: usize,
         heap_words: usize,
         min_heap: usize,
     ) -> Self {
         let mut heap = Self::initial_heap(heap_words);
         heap.set_min_heap_size(min_heap);
-        Self::with_spawn_registers_heap(x_registers, heap)
+        Self::with_spawn_registers_heap(runtime, x_registers, heap)
     }
     /// [`Self::with_spawn_registers`] with the heap `erl_create_process` sized for the
     /// child: erts allocates the initial heap once, at its final size.
-    pub(crate) fn with_spawn_registers_heap(x_registers: usize, heap: ProcessHeap) -> Self {
-        Self::spawn_registers_and_heap(x_registers, heap)
+    pub(crate) fn with_spawn_registers_heap(
+        runtime: &'static crate::process::Runtime,
+        x_registers: usize,
+        heap: ProcessHeap,
+    ) -> Self {
+        Self::spawn_registers_and_heap(runtime, x_registers, heap)
     }
     /// Build a spawned process after its process slot has been allocated.
     #[inline(always)]
-    pub(crate) fn spawn_registers_and_heap(x_registers: usize, heap: ProcessHeap) -> Self {
-        let mut process = Self::write_heap(heap);
+    pub(crate) fn spawn_registers_and_heap(
+        runtime: &'static crate::process::Runtime,
+        x_registers: usize,
+        heap: ProcessHeap,
+    ) -> Self {
+        let mut process = Self::write_heap(runtime, heap);
         // Port of erts/emulator/beam/erl_process.c (erl_create_process: c_p->arity = arg
         // count): a collection before the first run must keep the initial arguments alive.
         process.gc_live = x_registers;
         process.set_arity_arg_reg(x_registers);
         process
     }
-    fn with_min_heap(min_heap: usize) -> Self {
-        Self::write_heap(Self::initial_heap(min_heap))
+    fn with_min_heap(runtime: &'static crate::process::Runtime, min_heap: usize) -> Self {
+        Self::write_heap(runtime, Self::initial_heap(min_heap))
     }
     /// A heap of `min_heap` words with the boot GC defaults; 64 builds the zero-word heap.
     fn initial_heap(min_heap: usize) -> ProcessHeap {
@@ -1860,13 +1742,18 @@ impl Process {
         heap.set_min_heap_size(min_heap);
         heap
     }
+    /// erl_create_process: the process is created for `runtime` and takes its
+    /// `min_vheap_size` from the node default (`BIN_VH_MIN_SIZE`) unless spawn options set it.
     #[inline(always)]
-    fn write_heap(heap: ProcessHeap) -> Self {
+    fn write_heap(runtime: &'static crate::process::Runtime, heap: ProcessHeap) -> Self {
         #[cfg(feature = "pf-mem-counters")]
         let started = std::time::Instant::now();
         #[cfg(feature = "pf-mem-counters")]
         let min_heap = heap.min_heap_size_words();
         let mut heap = heap;
+        heap.set_min_bin_vheap_size(
+            crate::natives::sys::gc_spawn_defaults(runtime).min_bin_vheap_size as u64,
+        );
         // `c_p->fcalls` starts at a full slice; there is no separate counter to refill it.
         heap.abi.fcalls = crate::process::CONTEXT_REDS;
         let mut process = Self {
@@ -1886,7 +1773,6 @@ impl Process {
             },
             #[cfg(target_arch = "aarch64")]
             native_pc: std::sync::atomic::AtomicUsize::new(0),
-            slow: Self::SLOW_INIT,
             gc_live: 0,
             return_trace_frames: 0,
             reductions_used: 0,
@@ -1894,14 +1780,14 @@ impl Process {
             uniq_counter: 0,
             stats: ProcessStats::default(),
             final_exit_reason: None,
-            runtime: None,
+            runtime,
             scheduler_data: arinsal_sched::ProcSchedData::default(),
             signal_probe: None,
             native_transfer: false,
             native_call_pc: 0,
             native_resume_after_call: None,
             inbox: process::MessageQueue::default(),
-            sig_cont: arinsal_sched::SignalQueue::default(),
+            sig_cont: arinsal_sched::SigContToken::default(),
             receive_marker_block: None,
             receive_timeout_pos: None,
             receive_timeout_next: 0,
@@ -2050,11 +1936,6 @@ pub(crate) fn native_continuation_term(address: usize) -> Term {
     // SAFETY: The native range registry establishes that this raw word is a code address.
     unsafe { Term::from_raw_bits(address as u64) }
 }
-impl Default for Process {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 /// Port of erts/emulator/beam/erl_db.c:2161-2330 (ets_insert_2_list_info), OTP-29.1.1: the state a
 /// list insert keeps across traps.
@@ -2068,59 +1949,6 @@ pub(crate) enum EtsInsert {
     },
     /// The remaining objects were handed to the busy table; the result lands in the slot.
     Global(arinsal_ets::InsertOutcome),
-}
-
-/// Mutable access to `Process::sig_cont`; keeps `SLOW_SIG_CONT` right on drop.
-pub(crate) struct SigContMut<'a>(&'a mut Process);
-
-impl std::ops::Deref for SigContMut<'_> {
-    type Target = arinsal_sched::SignalQueue<arinsal_sched::Event<crate::process::Message>>;
-    #[inline(always)]
-    fn deref(&self) -> &Self::Target {
-        &self.0.sig_cont
-    }
-}
-impl std::ops::DerefMut for SigContMut<'_> {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0.sig_cont
-    }
-}
-impl Drop for SigContMut<'_> {
-    #[inline(always)]
-    fn drop(&mut self) {
-        let busy = !self.0.sig_cont.is_empty();
-        self.0.set_slow(Process::SLOW_SIG_CONT, busy);
-    }
-}
-
-/// Mutable access to the [`SliceWork`] of the cold part; keeps `SLOW_COLD` right on drop.
-pub(crate) struct SliceWorkMut<'a>(&'a mut Process);
-
-impl std::ops::Deref for SliceWorkMut<'_> {
-    type Target = SliceWork;
-    #[inline(always)]
-    fn deref(&self) -> &SliceWork {
-        &self.0.cold.as_deref().expect("cold part allocated").work
-    }
-}
-impl std::ops::DerefMut for SliceWorkMut<'_> {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut SliceWork {
-        &mut self
-            .0
-            .cold
-            .as_deref_mut()
-            .expect("cold part allocated")
-            .work
-    }
-}
-impl Drop for SliceWorkMut<'_> {
-    #[inline(always)]
-    fn drop(&mut self) {
-        let busy = self.0.cold.as_deref().is_some_and(|cold| cold.work.any());
-        self.0.set_slow(Process::SLOW_COLD, busy);
-    }
 }
 
 /// Port of erts/emulator/beam/erl_process.c:14160 (erts_continue_exit_process trap state),
@@ -2255,7 +2083,7 @@ mod layout_report {
     #[test]
     #[ignore = "layout report"]
     fn print_process_layout() {
-        let process = Process::new();
+        let process = Process::new(crate::boot::test_runtime());
         eprintln!("Process {}", size_of::<Process>());
         eprintln!("  Process.heap.abi {}", size_of_val(&process.heap.abi));
         eprintln!("  Process.psd {}", size_of_val(&process.psd));
@@ -2310,7 +2138,7 @@ mod layout_report {
             "  Process.final_exit_reason {}",
             size_of_val(&process.final_exit_reason)
         );
-        eprintln!("  Process.runtime {}", size_of_val(&process.runtime));
+        eprintln!("  Process.runtime {}", size_of_val(process.runtime));
         eprintln!(
             "  Process.signal_probe {}",
             size_of_val(&process.signal_probe)
@@ -2328,7 +2156,6 @@ mod layout_report {
             size_of_val(&process.native_resume_after_call)
         );
         eprintln!("  Process.inbox {}", size_of_val(&process.inbox));
-        eprintln!("  Process.sig_cont {}", size_of_val(&process.sig_cont));
         eprintln!(
             "  Process.receive_timeout_pos {}",
             size_of_val(&process.receive_timeout_pos)
@@ -2365,10 +2192,6 @@ mod layout_report {
         eprintln!("Option<ProcDict> {}", size_of::<Option<ProcDict>>());
         eprintln!("ProcessStats {}", size_of::<ProcessStats>());
         eprintln!("MessageQueue {}", size_of::<crate::process::MessageQueue>());
-        eprintln!(
-            "sig_cont SignalQueue {}",
-            size_of::<arinsal_sched::SignalQueue<arinsal_sched::Event<crate::process::Message>>>()
-        );
         eprintln!("Message {}", size_of::<crate::process::Message>());
         eprintln!(
             "Payload<Message> {}",
@@ -2394,7 +2217,6 @@ mod layout_report {
                 eprintln!("  cold.{} {}", $name, size_of::<$ty>());
             };
         }
-        field!("hibernate", Option<crate::process::HibernateCont>);
         field!("max_heap", crate::process::MaxHeap);
         field!("timer_pause", Option<crate::process::TimerPause>);
         field!("flags", ProcFlags);

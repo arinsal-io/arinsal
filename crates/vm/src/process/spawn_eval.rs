@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// `+S` for the in-process test node, recorded before `erl_start`.
 static EVAL_PLUS_S: OnceLock<usize> = OnceLock::new();
@@ -7,29 +7,16 @@ static EVAL_PLUS_S: OnceLock<usize> = OnceLock::new();
 impl Runtime {
     /// Create a distributed child with its remote monitor (and optional link) installed before
     /// it can run.
-    // Port of erts/emulator/beam/erl_process.c:12940-13152 (erl_create_process, so->mref
-    // monitor insertion), OTP-29.1.1: a spawn_request monitor lives in the child from creation,
-    // so a child that exits at once still sends its own exit reason in the DOWN.
-    pub(crate) fn spawn_mfa_unscheduled_watched(
+    // Port of erts/emulator/beam/erl_process.c (erl_create_process, remote SPO_LINK and
+    // SPO_MONITOR), OTP-29.1.1.
+    pub(crate) fn spawn_mfa_unscheduled(
         &'static self,
         module: &str,
         function: &str,
         args: &[arinsal_etf::OwnedTerm],
-        linker: Option<Pid>,
+        link_dist: Option<&Arc<crate::monitor_link::MonLnkDist>>,
         monitor: Option<crate::proc_create::DistOrigin>,
-        parent: &arinsal_etf::OwnedTerm,
-    ) -> Result<arinsal_sched::SpawnedProcess<crate::process::Message>, VmError> {
-        self.spawn_mfa_unscheduled(module, function, args, linker, monitor, Some(parent))
-    }
-
-    fn spawn_mfa_unscheduled(
-        &'static self,
-        module: &str,
-        function: &str,
-        args: &[arinsal_etf::OwnedTerm],
-        linker: Option<Pid>,
-        monitor: Option<crate::proc_create::DistOrigin>,
-        parent: Option<&arinsal_etf::OwnedTerm>,
+        parent: Term,
     ) -> Result<arinsal_sched::SpawnedProcess<crate::process::Message>, VmError> {
         let arity = args.len();
         let (module_atom, function_atom, _) = mfa_atoms(module, function, arity)
@@ -62,19 +49,13 @@ impl Runtime {
             min_heap,
         );
         let mut child =
-            Process::with_spawn_registers_sized(args.len().max(3), heap_words, min_heap);
-        child.set_runtime(Some(self));
+            Process::with_spawn_registers_sized(self, args.len().max(3), heap_words, min_heap);
         child.cold_mut().group_leader = None;
         // Port of erts/emulator/beam/erl_process.c:12756-12767 (erl_create_process p->parent),
         // OTP-29.1.1: a remote parent is kept as its external pid.
-        if let Some(parent) = parent {
-            child.cold_mut().parent_external = Some(Box::new(parent.clone()));
-        }
-        if let Some(linker) = linker {
-            child
-                .links
-                .insert(crate::proc_create::process_link(linker, false));
-        }
+        let parent_external = arinsal_term::to_owned(parent)
+            .map_err(|error| VmError::Unsupported(format!("spawn parent: {error:?}")))?;
+        child.cold_mut().parent_external = Some(Box::new(parent_external));
         let copied_args = arinsal_term::copy_struct_litopt(
             decoded_args,
             &mut arinsal_term::ProcessHeapHandle(&mut child.heap),
@@ -87,31 +68,35 @@ impl Runtime {
         // applies X0..X2 through the export.
         child.start_at_run_process(module_atom, function_atom, copied_args, arity)?;
         let scheduler = self.scheduler()?;
-        let Some(monitor) = monitor else {
-            return scheduler
-                .spawn_unscheduled_handle(child, arinsal_sched::Priority::Normal)
-                .map_err(|error| VmError::Unsupported(format!("spawn: {error}")));
-        };
-        // Port of erts/emulator/beam/erl_process.c (erl_create_process, SPO_MONITOR with a
-        // remote parent), OTP-29.1.1: the origin half goes into the connection and the target
-        // half into the child's monitor tree, or both are released when the connection is
-        // gone.
-        scheduler
-            .spawn_unscheduled_init(
-                || child,
-                |pid, child: &mut Process| {
-                    crate::dist::insert_spawn_child_monitor(child, pid, monitor);
-                    Ok::<(), std::convert::Infallible>(())
-                },
-                arinsal_sched::Priority::Normal,
-                None,
-            )
-            .map_err(|error| match error {
-                arinsal_sched::SpawnInitError::Table(error) => {
-                    VmError::Unsupported(format!("spawn: {error}"))
+        let mut spawned = scheduler
+            .spawn_unscheduled_handle(child, arinsal_sched::Priority::Normal)
+            .map_err(|error| VmError::Unsupported(format!("spawn: {error}")))?;
+        let pid = spawned.pid();
+        // Port of erts/emulator/beam/erl_process.c (erl_create_process, remote SPO_LINK),
+        // OTP-29.1.1. The child is visible to link-exit delivery and still main-locked.
+        spawned
+            .with_task::<Process, _>(|child| {
+                if let Some(dist) = link_dist {
+                    let (proc_half, dist_half) = crate::monitor_link::Link::create_external(
+                        crate::monitor_link::node_type::LINK_DIST_PROC,
+                        pid.into(),
+                        parent,
+                    );
+                    child.links.insert(proc_half);
+                    if let Err(dist_half) = dist_half.dist_insert(dist) {
+                        crate::dist::send_link_exit_noconnection(self, dist_half);
+                    }
                 }
-                arinsal_sched::SpawnInitError::Init(never) => match never {},
+                // Port of erts/emulator/beam/erl_process.c (erl_create_process, SPO_MONITOR with a
+                // remote parent), OTP-29.1.1: the origin half goes into the connection and the target
+                // half into the child's monitor tree, or both are released when the connection is
+                // gone.
+                if let Some(monitor) = monitor {
+                    crate::dist::insert_spawn_child_monitor(child, pid, monitor);
+                }
             })
+            .expect("the spawned child is a VM process");
+        Ok(spawned)
     }
 
     /// Release the main lock of a distributed child after its spawn reply was sent and
@@ -142,7 +127,7 @@ impl Vm {
         args: &[Term],
         priority: arinsal_sched::Priority,
     ) -> Result<Pid, VmError> {
-        let mut process = Process::with_spawn_registers(args.len().max(3));
+        let mut process = Process::with_spawn_registers(runtime, args.len().max(3));
         // erl_create_process: copy_struct of the arguments into the new heap.
         let literals = arinsal_term::copy_literal_areas();
         let mut copied = Vec::with_capacity(args.len());
@@ -160,7 +145,6 @@ impl Vm {
         let args = arinsal_term::TermBuilder::new(&mut process.heap)
             .list_from_slice(&copied)
             .map_err(|error| VmError::Load(format!("system process {module}: {error:?}")))?;
-        process.set_runtime(Some(runtime));
         // erl_create_process starts every MFA at beam_run_process.
         process.start_at_run_process(module_atom, function_atom, args, arity)?;
         if priority != arinsal_sched::Priority::Normal {
@@ -241,7 +225,9 @@ impl Vm {
         args: &[Term],
     ) -> Result<crate::EvalResult, VmError> {
         let scheduled = self.eval_scheduled(module, function, args, 1)?;
-        let mut process = Process::new();
+        let mut process = Process::new(
+            crate::erl_init::erts_runtime().expect("erl_init built the runtime before eval"),
+        );
         let term = {
             let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
             arinsal_term::from_owned(&scheduled.term, &mut heap)
@@ -410,7 +396,6 @@ impl Runtime {
             system_monitor: Mutex::new(None),
             session_monitors: Mutex::new(Vec::new()),
             system_monitor_flags: AtomicU8::new(0),
-            long_message_queues: Mutex::new(Vec::new()),
             port_ids,
             ets: std::sync::RwLock::new(ets),
             code_mod_permission: Mutex::new(crate::natives::code::CodeModPermission::default()),
@@ -674,7 +659,6 @@ fn decode_carrier_reply(reply: arinsal_etf::OwnedTerm) -> Result<ScheduledResult
                 return Err(shape());
             };
             return Ok(ScheduledResult {
-                text: format!("{first}"),
                 term: first,
                 heap_words: *heap_words as usize,
                 minor_gcs: *minor_gcs as u64,

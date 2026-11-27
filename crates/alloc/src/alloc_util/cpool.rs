@@ -987,7 +987,7 @@ impl AllocUtil {
             self.check_pending_dealloc_carrier(None);
         }
         // erts_alloc_ensure_handle_delayed_dealloc_call(allctr->ix)
-        crate::instances::notify_owner(self.instance_index);
+        crate::instances::ensure_owner_work(self.instance_index);
     }
 
     /// Releases the carriers on `dc_list` that thread progress has passed, at most

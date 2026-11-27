@@ -1364,14 +1364,8 @@ impl ProcessHeap {
         GcInfoWords {
             old_heap_block_size: self.old_words.len(),
             heap_block_size: self.heap_size_words(),
-            // `MBUF_SIZE(p)`, not the sum of the fragments: erts_nif_call_function frees the
-            // fragments of a NIF call without giving back their words.
-            mbuf_size: self.abi.mbuf_sz
-                + self
-                    .msg_frag
-                    .iter()
-                    .map(crate::heap::MsgFrag::len)
-                    .sum::<usize>(),
+            // MBUF_SIZE(p) already includes the words of adopted message fragments.
+            mbuf_size: self.abi.mbuf_sz,
             recent_size: abandoned
                 .map_or(self.high_water_index(), |abandoned| abandoned.high_water),
             stack_size: self.words.len() - self.stop_index(),

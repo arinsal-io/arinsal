@@ -276,13 +276,13 @@ pub(crate) fn node() -> std::sync::MutexGuard<'static, arinsal_vm::Vm> {
             let registered = vm
                 .eval_scheduled("erlang", "whereis", &[init], 0)
                 .expect("erlang:whereis(init)")
-                .text
+                .text()
                 != "undefined";
             if registered
                 && vm
                     .eval_scheduled("init", "get_status", &[], 0)
                     .expect("init:get_status()")
-                    .text
+                    .text()
                     == "{started,started}"
             {
                 return std::sync::Mutex::new(vm);

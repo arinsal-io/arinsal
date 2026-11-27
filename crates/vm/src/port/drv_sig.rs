@@ -230,13 +230,12 @@ pub(crate) fn output(
     let Some(command) = command else {
         // io.c:2160 bad_value: bad_port_signal with ERTS_PORT_SIG_FLG_BAD_OUTPUT;
         // badsig_received logs the bad value and, for a bang operation, signals badsig.
-        if let Some(runtime) = process.runtime.as_ref() {
-            crate::utils::send_error_to_logger_nogl(
-                runtime,
-                process.self_pid(),
-                &format!("Bad value on output port '{}'\n", handle.port_name()),
-            );
-        }
+        let runtime = process.runtime;
+        crate::utils::send_error_to_logger_nogl(
+            runtime,
+            process.self_pid(),
+            &format!("Bad value on output port '{}'\n", handle.port_name()),
+        );
         if flags.bang {
             signal_badsig(handle, handle.id);
             return PortOp::Dropped;
@@ -298,12 +297,7 @@ pub(crate) fn output(
             task_flags = PT_FLG_NOSUSPEND;
         }
     }
-    let Ok(scheduler) = process
-        .runtime
-        .as_ref()
-        .ok_or(())
-        .and_then(|runtime| runtime.scheduler_arc().map_err(|_| ()))
-    else {
+    let Ok(scheduler) = process.runtime.scheduler_arc() else {
         return PortOp::Dropped;
     };
     let (reply, reference) = if want_ref {
@@ -403,7 +397,7 @@ pub(crate) fn control(
     op: u32,
     bytes: smallvec::SmallVec<[u8; 256]>,
 ) -> Result<Term, VmError> {
-    let runtime = process.runtime.ok_or_else(badarg)?;
+    let runtime = process.runtime;
     let sched_flags = drv.sched_flags();
     if sched_flags & PTS_FLGS_FORCE_SCHEDULE_OP == 0 {
         match drv.try_imm_call(0, false, "control", (CONTEXT_REDS / 10) as u32) {
@@ -525,7 +519,7 @@ fn deliver_exit(
         signal_badsig(handle, id);
         return true;
     }
-    if broken_link && handle.links.lock().remove(from.data()).is_none() {
+    if broken_link && handle.links.lock().remove(from.into()).is_none() {
         return false;
     }
     // io.c:3841 (erts_deliver_port_exit): links and monitors first, then
@@ -561,7 +555,7 @@ pub(crate) fn exit(
     reason: OwnedTerm,
     want_ref: bool,
 ) -> Result<Option<u64>, VmError> {
-    let runtime = process.runtime.ok_or_else(badarg)?;
+    let runtime = process.runtime;
     let closed_to = bang.then_some(from);
     // port_close/1 traces `receive {Caller, close}` when the signal executes
     // (io.c:2196 call_deliver_port_exit).
@@ -686,9 +680,7 @@ pub(crate) fn connect(
     from: Pid,
     pid: Pid,
 ) {
-    let Some(runtime) = process.runtime else {
-        return;
-    };
+    let runtime = process.runtime;
     let task_handle = Arc::clone(handle);
     let _ = imm_or_schedule(drv, caller, true, "connect", move |op| {
         // Port of erts/emulator/beam/io.c:2366 (port_sig_connect), OTP-29.1.1.
@@ -762,12 +754,12 @@ pub(crate) fn link(
                 if live {
                     let mut links = handle.links.lock();
                     let has_link = links
-                        .get(pid.data())
+                        .get(pid.into())
                         .is_some_and(|link| link.unlinking() == 0);
                     if has_link {
                         trace_link(task_runtime, handle.id, pid, "getting_unlinked");
                     }
-                    links.remove(pid.data());
+                    links.remove(pid.into());
                 }
                 // `port_sig_unlink` acknowledges both execution and abort; the caller's link
                 // remains pending until this id-matched process signal is handled.

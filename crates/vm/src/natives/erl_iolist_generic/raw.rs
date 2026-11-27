@@ -16,7 +16,10 @@ pub(super) fn generic_iolist_copy<const UNIT: usize>(
     let init = YIELDS_PER_RED * copy.iolist.reds_left;
     let start = copy.iolist.obj;
     let mut default = [const { std::mem::MaybeUninit::uninit() }; 16];
-    let mut estack = ErtsEStack::restore(&mut default, &mut copy.iolist.estack);
+    let mut estack = ErtsEStack::new(&mut default);
+    // Port of erts/emulator/beam/erl_iolist.c:454 (generic_iolist_copy), OTP-29.1.1.
+    estack.change_allocator(ErtsAlcType::SAVED_ESTACK);
+    estack.restore(&mut copy.iolist.estack);
     // erts passes `base` directly to generic_iolist_copy; retain that data flow rather than
     // calling through UninitBitstring's byte-slice callback for each copy pass.
     let output = copy.to_base.as_mut().map(|writer| {

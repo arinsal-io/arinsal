@@ -543,8 +543,8 @@ fn trace_flags_word(process: &Process, pid: Pid) -> u32 {
     }
     process
         .runtime
-        .as_ref()
-        .and_then(|runtime| runtime.scheduler().ok())
+        .scheduler()
+        .ok()
         .and_then(|scheduler| scheduler.erts_proc_trace_flags(pid))
         .unwrap_or(0)
 }
@@ -610,8 +610,8 @@ fn tracee_refs(process: &Process, pid: Pid) -> Vec<TracerRefSnapshot> {
     }
     process
         .runtime
-        .as_ref()
-        .and_then(|runtime| runtime.scheduler().ok())
+        .scheduler()
+        .ok()
         .and_then(|scheduler| scheduler.erts_proc_tracee(pid))
         .unwrap_or_default()
 }
@@ -633,13 +633,10 @@ fn tracer_exists(process: &Process, tracer: &Tracer) -> bool {
         Tracer::Default | Tracer::Module { .. } => true,
         Tracer::Pid(pid) => process
             .runtime
-            .as_ref()
-            .and_then(|runtime| runtime.scheduler().ok())
+            .scheduler()
+            .ok()
             .is_some_and(|scheduler| scheduler.lookup(*pid)),
-        Tracer::Port(id) => process
-            .runtime
-            .as_ref()
-            .is_some_and(|runtime| runtime.ports.contains(*id)),
+        Tracer::Port(id) => process.runtime.ports.contains(*id),
     }
 }
 
@@ -685,8 +682,8 @@ fn change_tracee<R>(
     } else {
         process
             .runtime
-            .as_ref()
-            .and_then(|runtime| runtime.scheduler().ok())
+            .scheduler()
+            .ok()
             .and_then(|scheduler| scheduler.erts_proc_change_tracee(pid, F_SENSITIVE, counted))
     }
 }
@@ -1136,9 +1133,7 @@ fn queue_trace_session_cleaner(runtime: &crate::process::Runtime, session: &raw:
 /// Release the previous cleaner round, then take the sessions that finished breakpoint clearing.
 // Port of erts/emulator/beam/erl_bif_trace.c:605-646 (erts_trace_cleaner_check_0), OTP-29.1.1.
 pub(crate) fn trace_cleaner_check(process: &Process) -> bool {
-    let Some(runtime) = process.runtime else {
-        return false;
-    };
+    let runtime = process.runtime;
     runtime
         .trace_cleaner_lists
         .advance_round(|session| session.state.store(TRACE_SESSION_DEAD, Ordering::Release))
@@ -1153,9 +1148,7 @@ pub(crate) fn handle_trace_clean_rpc(
     _reds: Option<&mut i32>,
     _heap: Option<&mut Option<arinsal_term::message::MessageHeapBlock>>,
 ) -> Term {
-    let Some(runtime) = process.runtime else {
-        return Term::NIL;
-    };
+    let runtime = process.runtime;
     runtime.trace_cleaner_lists.walk_do(|current| {
         ctx.erts_change_tracee(F_SENSITIVE, |refs| {
             refs.retain(|reference| !same_trace_session(reference, current));
@@ -1184,15 +1177,9 @@ pub(crate) fn session_object_for_process(
     session: u64,
 ) -> Option<raw::SessionRef> {
     if session == 0 {
-        return process
-            .runtime
-            .as_ref()
-            .map(|runtime| raw::reference(&runtime.erts_trace_session_0));
+        return Some(raw::reference(&process.runtime.erts_trace_session_0));
     }
-    process
-        .runtime
-        .as_ref()
-        .and_then(|runtime| session_object_for_runtime(runtime, session))
+    session_object_for_runtime(process.runtime, session)
 }
 
 /// The first session of the process's runtime that satisfies `test`.
@@ -1200,7 +1187,7 @@ fn find_session(
     process: &Process,
     test: impl Fn(&ErtsTraceSession) -> bool,
 ) -> Option<raw::SessionRef> {
-    let runtime = process.runtime.as_ref()?;
+    let runtime = process.runtime;
     runtime
         .trace_session_list
         .find(&runtime.erts_trace_session_0, test)
@@ -1213,7 +1200,7 @@ fn with_session<R>(
     f: impl FnOnce(&ErtsTraceSession) -> R,
 ) -> Option<R> {
     if session == 0 {
-        let legacy = raw::reference(&process.runtime.as_ref()?.erts_trace_session_0);
+        let legacy = raw::reference(&process.runtime.erts_trace_session_0);
         return Some(f(legacy.get()));
     }
     session_object_for_process(process, session).map(|session| f(session.get()))
@@ -1390,9 +1377,7 @@ pub(crate) fn configure_port(
     flags: u64,
     tracer: Tracer,
 ) -> u64 {
-    let Some(runtime) = process.runtime.as_ref() else {
-        return 0;
-    };
+    let runtime = process.runtime;
     let Some(session_ref) = session_object_for_process(process, session) else {
         return 0;
     };
@@ -1411,9 +1396,7 @@ pub(crate) fn configure_new_ports(
     flags: u64,
     tracer: Tracer,
 ) {
-    let Some(runtime) = process.runtime.as_ref() else {
-        return;
-    };
+    let runtime = process.runtime;
     with_session(process, session, |s| {
         change_new_p_tracing(
             &runtime.erts_new_ports_trace_cnt,
@@ -1464,7 +1447,7 @@ pub(crate) fn port_closed(handle: &crate::port::PortHandle) {
 // Port of erts/emulator/beam/erl_trace.c:3322-3376 (is_tracer_ref_enabled: an enabled-check
 // that finds the tracer dead deletes the tracer ref of a port), OTP-29.1.1.
 fn live_port_entry(process: &Process, session: u64, port: u64) -> Option<Entry> {
-    let runtime = process.runtime.as_ref()?;
+    let runtime = process.runtime;
     let found = port_tracee_refs(runtime, port)
         .into_iter()
         .find(|tracer_ref| trace_ref_session_key(tracer_ref) == session)?;
@@ -1704,11 +1687,7 @@ pub(crate) fn traced_port_by_other(
     port: u64,
     tracer: &Tracer,
 ) -> bool {
-    let current = process
-        .runtime
-        .as_ref()
-        .map(|runtime| port_tracee_refs(runtime, port))
-        .unwrap_or_default()
+    let current = port_tracee_refs(process.runtime, port)
         .into_iter()
         .find(|tracer_ref| trace_ref_session_key(tracer_ref) == session && tracer_ref.flags != 0)
         .map(|tracer_ref| tracer_ref.tracer);
@@ -1732,9 +1711,7 @@ pub(crate) fn traced_port_by_other(
     if same {
         return false;
     }
-    let Some(runtime) = process.runtime.as_ref() else {
-        return false;
-    };
+    let runtime = process.runtime;
     match current {
         Tracer::Default => false,
         Tracer::Pid(tracer) => runtime
@@ -1770,9 +1747,7 @@ fn new_session_refs(
     process: &Process,
     which: impl Fn(&ErtsTraceSession) -> &std::sync::RwLock<NewTracing>,
 ) -> Vec<(String, i64)> {
-    let Some(runtime) = process.runtime.as_ref() else {
-        return Vec::new();
-    };
+    let runtime = process.runtime;
     let mut refs = Vec::new();
     walk_sessions(runtime, |session| {
         if session.key() != 0 && which(session).read().unwrap().flags != 0 {
@@ -1785,11 +1760,7 @@ fn new_session_refs(
 }
 
 pub(crate) fn port_session_refs(process: &Process, port: u64) -> Vec<(String, i64)> {
-    let port_refs = process
-        .runtime
-        .as_ref()
-        .map(|runtime| port_tracee_refs(runtime, port))
-        .unwrap_or_default();
+    let port_refs = port_tracee_refs(process.runtime, port);
     let mut refs = port_refs
         .iter()
         .filter(|tracer_ref| tracer_ref.flags != 0 && trace_session_alive(tracer_ref))
@@ -1837,9 +1808,7 @@ pub(crate) fn traced_by_other(
     if same {
         return false;
     }
-    let Some(runtime) = process.runtime.as_ref() else {
-        return false;
-    };
+    let runtime = process.runtime;
     match current {
         Tracer::Default => false,
         Tracer::Pid(tracer) => runtime
@@ -2041,7 +2010,6 @@ fn trace_action_target(process: &Process, current: Pid, value: Term) -> Option<P
     };
     process
         .runtime
-        .as_ref()?
         .reg
         .whereis_proc_str(name)
         .or_else(|| (name == "self").then_some(current))
@@ -2096,15 +2064,11 @@ fn trace_action_flags(value: Term) -> Option<(u64, Option<Tracer>)> {
 fn match_trace_tracer_alive(process: &mut Process, tracee: Pid, tracer: &Tracer) -> bool {
     match tracer {
         Tracer::Default => true,
-        Tracer::Pid(pid) => process.runtime.as_ref().is_some_and(|runtime| {
-            runtime
-                .scheduler()
-                .is_ok_and(|scheduler| scheduler.lookup(*pid))
-        }),
-        Tracer::Port(port) => process
+        Tracer::Pid(pid) => process
             .runtime
-            .as_ref()
-            .is_some_and(|runtime| runtime.ports.contains(*port)),
+            .scheduler()
+            .is_ok_and(|scheduler| scheduler.lookup(*pid)),
+        Tracer::Port(port) => process.runtime.ports.contains(*port),
         Tracer::Module { module, state } => {
             module_tracer_alive(process, module, state, tracee.to_term())
         }
@@ -2235,9 +2199,7 @@ pub(crate) fn configure_new_processes(
     flags: u64,
     tracer: Tracer,
 ) {
-    let Some(runtime) = process.runtime.as_ref() else {
-        return;
-    };
+    let runtime = process.runtime;
     with_session(process, session, |s| {
         change_new_p_tracing(
             &runtime.erts_new_procs_trace_cnt,
@@ -2779,8 +2741,8 @@ fn emit_meta_tracer(
         Tracer::Pid(pid) => {
             let alive = process
                 .runtime
-                .as_ref()
-                .and_then(|runtime| runtime.scheduler().ok())
+                .scheduler()
+                .ok()
                 .is_some_and(|scheduler| scheduler.lookup(*pid));
             if !alive {
                 if remove_dead && let Some(meta) = meta {
@@ -2790,10 +2752,7 @@ fn emit_meta_tracer(
             }
         }
         Tracer::Port(id) => {
-            let alive = process
-                .runtime
-                .as_ref()
-                .is_some_and(|runtime| runtime.ports.contains(*id));
+            let alive = process.runtime.ports.contains(*id);
             if !alive {
                 if remove_dead && let Some(meta) = meta {
                     meta.clear();
@@ -3743,7 +3702,7 @@ pub(crate) fn erl_create_process_tracer_refs(
 ) {
     // erl_process.c:12669: the session list is walked only when some session has a tracer for
     // new processes (`erts_new_procs_trace_cnt`).
-    let runtime = process.runtime.expect("a spawning process has a runtime");
+    let runtime = process.runtime;
     let walk_new_procs = runtime.erts_new_procs_trace_cnt.load(Ordering::Relaxed) != 0;
     if !walk_new_procs && trace_flags_word(process, parent) == 0 {
         return;
@@ -4167,9 +4126,7 @@ fn emit_meta_return_without_ctx(
             let Ok(message) = Message::copy_from(event) else {
                 return;
             };
-            if let Some(runtime) = process.runtime
-                && let Ok(scheduler) = runtime.scheduler()
-            {
+            if let Ok(scheduler) = process.runtime.scheduler() {
                 let _ = scheduler.send(subject, pid, message);
             }
         }
@@ -4379,9 +4336,7 @@ fn emit_filtered_without_ctx(
                     let Ok(message) = Message::copy_from(event) else {
                         return;
                     };
-                    if let Some(runtime) = &process.runtime
-                        && let Ok(scheduler) = runtime.scheduler()
-                    {
+                    if let Ok(scheduler) = process.runtime.scheduler() {
                         let _ = scheduler.send(subject, pid, message);
                     }
                 });
@@ -4846,10 +4801,7 @@ pub(crate) fn create_session(
     name: String,
     tracer: Tracer,
 ) -> (raw::SessionRef, i64) {
-    let runtime = process
-        .runtime
-        .as_ref()
-        .expect("trace sessions belong to a runtime");
+    let runtime = process.runtime;
     let weak_id = runtime.next_trace_weak_id.fetch_add(1, Ordering::Relaxed) as i64;
     let session = ErtsTraceSession::create(runtime, tracer, name, weak_id);
     link_session(runtime, session.get());
@@ -4860,7 +4812,6 @@ pub(crate) fn session_handle(
     process: &Process,
     session: raw::SessionRef,
 ) -> arinsal_term::MagicBin {
-    process.runtime.expect("trace sessions belong to a runtime");
     // Port of erts/emulator/beam/erl_bif_trace.c (trace_session_create): ErtsTraceSession is
     // 248 bytes on macOS arm64 and is allocated in an aligned magic binary.
     arinsal_term::MagicBin::with_erts_payload_size_and_refn(
@@ -4919,14 +4870,13 @@ pub(crate) fn process_session_refs(process: &Process, pid: Pid) -> Vec<(String, 
 
 pub(crate) fn session_refs(process: &Process) -> Vec<(String, i64)> {
     let mut refs = Vec::new();
-    if let Some(runtime) = process.runtime.as_ref() {
-        walk_sessions(runtime, |session| {
-            if session.key() != 0 {
-                refs.push((session.name(), session.weak_id));
-            }
-            true
-        });
-    }
+    let runtime = process.runtime;
+    walk_sessions(runtime, |session| {
+        if session.key() != 0 {
+            refs.push((session.name(), session.weak_id));
+        }
+        true
+    });
     refs.sort_unstable_by_key(|(_, weak_id)| std::cmp::Reverse(*weak_id));
     refs.push(("legacy".to_owned(), -1));
     refs
@@ -5469,8 +5419,7 @@ mod tests {
     #[test]
     fn trace_session_destroy_is_idempotent() {
         let _node = crate::boot::test_node();
-        let mut process = Process::new();
-        process.runtime = crate::erl_init::erts_runtime();
+        let process = Process::new(crate::boot::test_runtime());
         let (session, weak_id) = create_session(
             &process,
             "trace_test".to_owned(),
@@ -5504,10 +5453,11 @@ mod tests {
         similar_asserts::assert_eq!(traced(&process), crate::trace_bp::GOT_GLOBAL);
         similar_asserts::assert_eq!(session.get().weak_id, weak_id);
         let session_ref = session_object_for_process(&process, session_id).unwrap();
-        let runtime = process.runtime.as_ref().unwrap();
+        let runtime = process.runtime;
         assert!(begin_destroy_session(runtime, session_ref.get()));
         let cleared = crate::trace_bp::stage_clear_session(&process, session_id, &functions);
         crate::trace_bp::commit_staged(&process);
+        crate::Vm {}.refresh_trace_functions(&process.runtime.breakpoints, &cleared, false);
         crate::trace_bp::consolidate_staged(&process, &cleared);
         crate::trace_bp::free_breakpoints(&process);
         finish_destroy_session(runtime, &session_ref);

@@ -695,9 +695,7 @@ fn persistent_update(
     // ERTS_BIF_YIELD_RETURN(BIF_P, Result): table_updater frees the old table, releases the
     // permission and resumes the updater once every scheduler has passed a progress point;
     // the updater then returns the result through bif_return_trap.
-    let runtime = process
-        .runtime
-        .expect("a persistent-term BIF runs inside its runtime");
+    let runtime = process.runtime;
     crate::suspend::suspend_self(process);
     runtime
         .persistent_term_resume_pid
@@ -972,11 +970,7 @@ pub(crate) fn wake_literal_collector(
     if !store.has_retired() {
         return;
     }
-    let Some(pid) = process
-        .runtime
-        .as_ref()
-        .and_then(|runtime| *runtime.literal_collector.lock().unwrap())
-    else {
+    let Some(pid) = *process.runtime.literal_collector.lock().unwrap() else {
         return;
     };
     if let (Some(from), Ok(message)) = (
@@ -1201,13 +1195,7 @@ pub(crate) fn system_info_process_item(
         // Port of erts/emulator/beam/erl_bif_info.c:2942, OTP-29.1.1.
         Some("process_count") => Some(non_neg(process, process_count(process) as u64)),
         // Port of erts/emulator/beam/erl_bif_info.c:2946, OTP-29.1.1.
-        Some("port_count") => Some(non_neg(
-            process,
-            process
-                .runtime
-                .as_ref()
-                .map_or(0, |runtime| runtime.ports.live_count()) as u64,
-        )),
+        Some("port_count") => Some(non_neg(process, process.runtime.ports.live_count() as u64)),
         // Port of erts/emulator/beam/erl_bif_info.c:3521, OTP-29.1.1.
         Some("atom_count") => Some(non_neg(process, global_atoms().len() as u64)),
         // Port of erts/emulator/beam/erl_gc.c:243-291 (erts_init_gc) and :353-381
@@ -1240,8 +1228,8 @@ pub(crate) fn system_info_process_item(
             process,
             process
                 .runtime
-                .as_ref()
-                .and_then(|runtime| runtime.scheduler().ok())
+                .scheduler()
+                .ok()
                 .map(|scheduler| scheduler.erts_ets_table_count())
                 .unwrap_or(0) as u64,
         )),
@@ -1359,7 +1347,6 @@ pub(crate) fn system_info_process_item(
         // erts/lib_src/common/ethr_aux.c (ethr_no_used_tse), OTP-29.1.1. Arinsal does not
         // allocate ETHR thread-specific event objects, so its used-event count is zero.
         Some("ethread_used_tse") => Some(non_neg(process, 0)),
-        // Port of erts/emulator/beam/erl_bif_info.c:3549 (max_integer), OTP-29.1.1.
         Some("max_integer") => Some(max_integer(process)),
         // Port of erts/emulator/beam/erl_bif_info.c:3179 (system_info_1), OTP-29.1.1.
         Some("creation") => Some(non_neg(
@@ -1488,8 +1475,8 @@ pub(crate) fn system_info_process_item(
         Some("scheduler_bindings") => Some(read_flags(process, |process, flags| {
             let bindings = process
                 .runtime
-                .as_ref()
-                .and_then(|runtime| runtime.scheduler().ok())
+                .scheduler()
+                .ok()
                 .map(|scheduler| scheduler.cpu_bindings())
                 .unwrap_or_else(|| vec![None; flags.schedulers_total]);
             let values = bindings
@@ -1587,8 +1574,7 @@ fn allocator_names(process: &mut Process) -> Result<Term, VmError> {
 fn process_count(process: &Process) -> usize {
     process
         .runtime
-        .as_ref()
-        .and_then(|runtime| runtime.scheduler_if_started())
+        .scheduler_if_started()
         .map_or(1, |scheduler| scheduler.process_count())
 }
 
@@ -1598,9 +1584,7 @@ pub(crate) fn system_info_dump(process: &mut Process, selector: &str) -> Result<
     let dump = match selector {
         "info" => format!("Arinsal emulator\nProcesses: {}\n", process_count(process)),
         "procs" => {
-            let Some(runtime) = process.runtime.as_ref() else {
-                return owned_system_info(process, O::Binary(Vec::new()));
-            };
+            let runtime = process.runtime;
             let pids = runtime.process_pids();
             let mut dump = String::new();
             for pid in pids {
@@ -1611,14 +1595,13 @@ pub(crate) fn system_info_dump(process: &mut Process, selector: &str) -> Result<
         }
         "loaded" => {
             let mut dump = String::new();
-            if let Some(runtime) = process.runtime {
-                runtime.with_active_code(|_, tables| {
-                    for module in tables.modules.iter() {
-                        use std::fmt::Write as _;
-                        let _ = writeln!(dump, "{}", module.name);
-                    }
-                });
-            }
+            let runtime = process.runtime;
+            runtime.with_active_code(|_, tables| {
+                for module in tables.modules.iter() {
+                    use std::fmt::Write as _;
+                    let _ = writeln!(dump, "{}", module.name);
+                }
+            });
             dump
         }
         "dist" => {
@@ -2738,12 +2721,11 @@ fn owned_system_info(
     .map_err(|_| badarg())
 }
 
+// Port of erts/emulator/beam/erl_bif_info.c (system_info_1, max_integer), OTP-29.1.1.
 fn max_integer(process: &mut Process) -> Result<Term, VmError> {
-    const MAX_BIG_BITS: usize = 65_535 * 64;
-    let digits = vec![u64::MAX; MAX_BIG_BITS / u64::BITS as usize];
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     TermBuilder::new(&mut heap)
-        .int_from_digits(&digits, false)
+        .pos_bignum_fill(arinsal_term::erl_term::BIG_ARITY_MAX, |_| u64::MAX)
         .map_err(|_| badarg())
 }
 
@@ -2972,18 +2954,21 @@ pub(crate) struct MemorySources {
 impl MemorySources {
     pub(crate) fn gather(process: &Process) -> Self {
         let (_, persistent) = process.persistent_terms().info();
-        let runtime = process.runtime.as_ref();
         Self {
             atom: global_atoms().memory(),
-            code: runtime.map_or_else(Default::default, |runtime| {
-                runtime.with_active_code(|_, tables| tables.table_bytes())
-            }),
+            code: process
+                .runtime
+                .with_active_code(|_, tables| tables.table_bytes()),
             ets: ets_structure_bytes(process),
             persistent: persistent as u64,
-            process_table: runtime
-                .and_then(|runtime| runtime.scheduler().ok())
+            process_table: process
+                .runtime
+                .scheduler()
                 .map_or(0, |scheduler| scheduler.process_table_bytes()),
-            port_table: runtime.map_or(0, |runtime| runtime.ports.memory_bytes(&runtime.port_ids)),
+            port_table: process
+                .runtime
+                .ports
+                .memory_bytes(&process.runtime.port_ids),
         }
     }
 
@@ -3087,7 +3072,7 @@ pub(crate) fn persistent_owner(pid: arinsal_sched::Pid) -> u64 {
 // and segment structures Arinsal keeps outside the `ets_alloc` allocator; the object blocks
 // (`DbTerm`s) are real `ets_alloc` blocks and counted by the allocator itself.
 fn ets_structure_bytes(process: &Process) -> u64 {
-    let Some(scheduler) = process.runtime.and_then(|runtime| runtime.scheduler().ok()) else {
+    let Some(scheduler) = process.runtime.scheduler().ok() else {
         return 0;
     };
     let mut words = 0;
@@ -3137,8 +3122,8 @@ pub(crate) fn statistics(
                 .or_else(|| {
                     process
                         .runtime
-                        .as_ref()
-                        .and_then(|runtime| runtime.scheduler().ok())
+                        .scheduler()
+                        .ok()
                         .map(|scheduler| scheduler.statistics_counters().2)
                 })
                 .unwrap_or(0);
@@ -3713,7 +3698,8 @@ pub(crate) fn reader_groups_map(process: &mut Process, groups: i64) -> Result<Te
 // Port of erts/emulator/beam/bif.c (system_flag_2: `erts_send_warning_to_logger_str` with
 // the caller's group leader), OTP-29.1.1.
 fn send_deprecation_warning(process: &mut Process, text: &str) {
-    let (Some(runtime), Some(pid)) = (process.runtime, process.self_pid()) else {
+    let runtime = process.runtime;
+    let Some(pid) = process.self_pid() else {
         return;
     };
     let group_leader = process
@@ -4195,10 +4181,7 @@ fn multi_scheduling_state(process: &Process) -> &'static str {
 }
 
 fn multi_scheduling_blockers(process: &mut Process, normal: bool) -> Result<Term, VmError> {
-    let scheduler = process
-        .runtime
-        .as_ref()
-        .and_then(|runtime| runtime.scheduler().ok().cloned());
+    let scheduler = process.runtime.scheduler().ok().cloned();
     let Some(scheduler) = scheduler else {
         return Ok(Term::NIL);
     };
@@ -4272,7 +4255,7 @@ impl SystemFlags {
 /// erts keeps these flags in the emulator's globals; every runtime is a separate emulator
 /// here, and several runtimes can share one OS process.
 fn with_flags<T>(process: &Process, body: impl FnOnce(&mut SystemFlags) -> T) -> T {
-    with_runtime_flags(process.runtime.expect("process belongs to a runtime"), body)
+    with_runtime_flags(process.runtime, body)
 }
 
 /// A snapshot of the flags for code that allocates on `process` while reading them.
@@ -4373,9 +4356,7 @@ fn multi_scheduling(process: &mut Process, value: Term) -> Result<Term, VmError>
         Some("unblock_normal") => (false, true),
         _ => return Err(badarg()),
     };
-    let Some(runtime) = process.runtime else {
-        return Ok(crate::atom_cache::put("enabled"));
-    };
+    let runtime = process.runtime;
     let scheduler = runtime
         .scheduler()
         .map_err(|_| VmError::Unsupported("system_flag(multi_scheduling): no scheduler".into()))?;
@@ -4492,9 +4473,7 @@ pub(crate) fn release_multi_scheduling_blocks(process: &mut Process) {
     let Some(pid) = process.self_pid() else {
         return;
     };
-    let Some(runtime) = process.runtime.as_ref() else {
-        return;
-    };
+    let runtime = process.runtime;
     let Ok(scheduler) = runtime.scheduler() else {
         return;
     };
@@ -4534,10 +4513,7 @@ fn schedulers_online(process: &Process, value: Term, dirty: bool) -> Result<Term
             // from a running worker waits on that same worker forever; the
             // scheduler setter validates its configured capacity directly.
             if requested as usize != previous
-                && let Some(scheduler) = process
-                    .runtime
-                    .as_ref()
-                    .and_then(|runtime| runtime.scheduler().ok())
+                && let Some(scheduler) = process.runtime.scheduler().ok()
                 && !scheduler
                     .set_online_schedulers((requested as usize).min(scheduler.worker_count()))
             {
@@ -4553,17 +4529,13 @@ fn schedulers_online(process: &Process, value: Term, dirty: bool) -> Result<Term
             previous
         };
         // Port of erts/emulator/beam/erl_process.c:7266 (dirty CPU schedulers online), OTP-29.1.1.
-        if let Some(scheduler) = process
-            .runtime
-            .as_ref()
-            .and_then(|runtime| runtime.scheduler().ok())
-        {
+        if let Ok(scheduler) = process.runtime.scheduler() {
             scheduler.set_dirty_cpu_online(flags.dirty_cpu_online);
             if !dirty && multi_scheduling_blocked(process) {
                 // Port of erts/emulator/beam/erl_process.c:8316-8321
                 // (`erts_set_schedulers_online`), OTP-29.1.1: scheduler 1 stays online and is
                 // the blocking scheduler.
-                scheduler.set_scheduling_blocked(true, Some(0));
+                scheduler.set_scheduling_blocked(true);
             }
         }
         Term::small(previous as i64).ok_or_else(badarg)
@@ -5115,14 +5087,10 @@ fn all_schedulers_state(process: &mut Process) -> Result<Term, VmError> {
 /// Port of erts/emulator/beam/erl_process.c:8147-8149, OTP-29.1.1: online system information
 /// reads `curr_online`, which changes when each dirty scheduler reaches its suspend boundary.
 fn dirty_cpu_schedulers_online(process: &Process) -> usize {
-    process
-        .runtime
-        .as_ref()
-        .and_then(|runtime| runtime.scheduler().ok())
-        .map_or_else(
-            || with_flags(process, |flags| flags.dirty_cpu_online),
-            |scheduler| scheduler.dirty_cpu_schedulers_online(),
-        )
+    process.runtime.scheduler().ok().map_or_else(
+        || with_flags(process, |flags| flags.dirty_cpu_online),
+        |scheduler| scheduler.dirty_cpu_schedulers_online(),
+    )
 }
 
 fn scheduler_state_owned(kind: &str, [total, online, active]: [u64; 3]) -> arinsal_etf::OwnedTerm {
@@ -5149,8 +5117,8 @@ fn queue_counts(
         .or_else(|| {
             process
                 .runtime
-                .as_ref()
-                .and_then(|runtime| runtime.scheduler().ok())
+                .scheduler()
+                .ok()
                 .map(|scheduler| scheduler.erts_run_queues_len(active, include_dirty_io))
         })
         .unwrap_or_else(|| vec![0; slots])
@@ -5393,8 +5361,6 @@ mod tests {
         process: &mut Process,
         selector: Term,
     ) -> Option<Result<Term, VmError>> {
-        let runtime = crate::erl_init::erts_runtime().expect("test runtime initialized");
-        process.set_runtime(Some(runtime));
         Some(crate::natives::erl_bif_info::system_info_body(
             process, selector,
         ))
@@ -5510,9 +5476,8 @@ mod tests {
         for mode in ["major", "minor"] {
             let expected =
                 reference.call("erts_internal", "garbage_collect", &[OwnedTerm::atom(mode)]);
-            let mut process = Process::new();
+            let mut process = Process::new(crate::boot::test_runtime());
             arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
-            process.set_runtime(Some(crate::erl_init::erts_runtime().unwrap()));
             let term = Term::atom(global_atoms().intern(mode).unwrap());
             let mut regs = [crate::native_hooks::raw(term)];
             let raw = crate::natives::bif::erts_internal_garbage_collect_1(
@@ -5523,8 +5488,7 @@ mod tests {
             let actual = crate::native_hooks::from_raw(raw);
             assert_eq!(expected, CallResult::Ok(to_owned(actual).unwrap()));
         }
-        let mut process = Process::new();
-        process.set_runtime(Some(crate::erl_init::erts_runtime().unwrap()));
+        let mut process = Process::new(crate::boot::test_runtime());
         let term = Term::atom(global_atoms().intern("other").unwrap());
         let mut regs = [crate::native_hooks::raw(term)];
         let raw = crate::natives::bif::erts_internal_garbage_collect_1(
@@ -5548,10 +5512,13 @@ mod tests {
             &[OwnedTerm::atom("debug_compiled")],
         );
         let selector = Term::atom(global_atoms().intern("debug_compiled").unwrap());
-        let actual =
-            system_info_test_item(&crate::boot::test_node(), &mut Process::new(), selector)
-                .unwrap()
-                .unwrap();
+        let actual = system_info_test_item(
+            &crate::boot::test_node(),
+            &mut Process::new(crate::boot::test_runtime()),
+            selector,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(expected, CallResult::Ok(to_owned(actual).unwrap()));
     }
 
@@ -5567,10 +5534,13 @@ mod tests {
             &[OwnedTerm::atom("ets_always_compress")],
         );
         let selector = Term::atom(global_atoms().intern("ets_always_compress").unwrap());
-        let actual =
-            system_info_test_item(&crate::boot::test_node(), &mut Process::new(), selector)
-                .unwrap()
-                .unwrap();
+        let actual = system_info_test_item(
+            &crate::boot::test_node(),
+            &mut Process::new(crate::boot::test_runtime()),
+            selector,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(expected, CallResult::Ok(to_owned(actual).unwrap()));
     }
 
@@ -5582,10 +5552,13 @@ mod tests {
         };
         let expected = reference.call("erlang", "system_info", &[OwnedTerm::atom("max_integer")]);
         let selector = Term::atom(global_atoms().intern("max_integer").unwrap());
-        let actual =
-            system_info_test_item(&crate::boot::test_node(), &mut Process::new(), selector)
-                .unwrap()
-                .unwrap();
+        let actual = system_info_test_item(
+            &crate::boot::test_node(),
+            &mut Process::new(crate::boot::test_runtime()),
+            selector,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(expected, CallResult::Ok(to_owned(actual).unwrap()));
     }
 
@@ -5600,7 +5573,7 @@ mod tests {
         // The node first: erts initializes the persistent-term store with erl_init, before any
         // process exists.
         let node = crate::boot::test_node();
-        let mut process = Process::new();
+        let mut process = Process::new(crate::boot::test_runtime());
         let actual = system_info_test_item(&node, &mut process, selector)
             .unwrap()
             .unwrap();
@@ -5623,10 +5596,13 @@ mod tests {
         };
         let expected = reference.call("erlang", "system_info", &[OwnedTerm::atom("cpu_quota")]);
         let selector = Term::atom(global_atoms().intern("cpu_quota").unwrap());
-        let actual =
-            system_info_test_item(&crate::boot::test_node(), &mut Process::new(), selector)
-                .unwrap()
-                .unwrap();
+        let actual = system_info_test_item(
+            &crate::boot::test_node(),
+            &mut Process::new(crate::boot::test_runtime()),
+            selector,
+        )
+        .unwrap()
+        .unwrap();
         similar_asserts::assert_eq!(expected, CallResult::Ok(to_owned(actual).unwrap()));
     }
 
@@ -5683,9 +5659,9 @@ mod tests {
             let mut heap = VecHeap::new();
             let selector_term = from_owned(&selector, &mut heap).unwrap();
             // erts initializes the persistent-term store with erl_init, before any process
-            // exists; the node is built first so Process::new() sees the scheduler-sized store.
+            // exists; the node is built first so Process::new(crate::boot::test_runtime()) sees the scheduler-sized store.
             let node = crate::boot::test_node();
-            let mut process = Process::new();
+            let mut process = Process::new(crate::boot::test_runtime());
             let actual = system_info_test_item(&node, &mut process, selector_term)
                 .unwrap()
                 .unwrap();
@@ -5708,7 +5684,7 @@ mod tests {
             return;
         };
         assert!(reference.status.success());
-        let mut process = Process::new();
+        let mut process = Process::new(crate::boot::test_runtime());
         let mut regs = [
             crate::native_hooks::raw(Term::atom(global_atoms().intern("stderr").unwrap())),
             crate::native_hooks::raw(Term::NIL),
@@ -5752,10 +5728,13 @@ mod tests {
         ] {
             let expected = reference.call("erlang", "system_info", &[OwnedTerm::atom(selector)]);
             let input = Term::atom(global_atoms().intern(selector).unwrap());
-            let actual =
-                system_info_test_item(&crate::boot::test_node(), &mut Process::new(), input)
-                    .unwrap()
-                    .unwrap();
+            let actual = system_info_test_item(
+                &crate::boot::test_node(),
+                &mut Process::new(crate::boot::test_runtime()),
+                input,
+            )
+            .unwrap()
+            .unwrap();
             assert_eq!(
                 CallResult::Ok(to_owned(actual).unwrap()),
                 expected,
@@ -5815,8 +5794,7 @@ mod tests {
         );
         let mut vm = crate::boot::test_node();
         fn query(vm: &mut crate::Vm, selector: &O) -> O {
-            let mut process = Process::new();
-            process.set_runtime(Some(crate::erl_init::erts_runtime().unwrap()));
+            let mut process = Process::new(crate::boot::test_runtime());
             let input = from_owned(
                 selector,
                 &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
@@ -6104,7 +6082,6 @@ mod tests {
             return;
         };
         let _vm = crate::boot::test_node();
-        let runtime = crate::erl_init::erts_runtime().expect("test runtime initialized");
         for selector in [
             "run_queue_lengths",
             "run_queue_lengths_all",
@@ -6114,8 +6091,7 @@ mod tests {
             let expected = reference.call("erlang", "statistics", &[OwnedTerm::atom(selector)]);
             let mut heap = VecHeap::new();
             let input = from_owned(&OwnedTerm::atom(selector), &mut heap).unwrap();
-            let mut process = Process::new();
-            process.set_runtime(Some(runtime));
+            let mut process = Process::new(crate::boot::test_runtime());
             let actual = statistics(&mut process, None, input)
                 .and_then(|term| to_owned(term).map_err(|_| badarg()))
                 .unwrap();
@@ -6134,8 +6110,7 @@ mod tests {
     #[test]
     fn sched_acct_run_queue_totals_equal_scheduler_slots() {
         let _node = crate::boot::test_node();
-        let mut process = Process::new();
-        process.set_runtime(Some(crate::erl_init::erts_runtime().unwrap()));
+        let process = Process::new(crate::boot::test_runtime());
         let lengths = queue_counts(&process, None, false, false);
         let all = queue_counts(&process, None, false, true);
         assert_eq!(lengths.iter().sum::<u64>(), 0);
@@ -6150,7 +6125,6 @@ mod tests {
             return;
         };
         let _vm = crate::boot::test_node();
-        let runtime = crate::erl_init::erts_runtime().expect("test runtime initialized");
         for key in [
             "runtime",
             "wall_clock",
@@ -6169,8 +6143,7 @@ mod tests {
             let expected = reference.call("erlang", "statistics", &[OwnedTerm::atom(key)]);
             let mut input_heap = VecHeap::new();
             let input = from_owned(&OwnedTerm::atom(key), &mut input_heap).unwrap();
-            let mut process = Process::new();
-            process.set_runtime(Some(runtime));
+            let mut process = Process::new(crate::boot::test_runtime());
             let actual = statistics(&mut process, None, input)
                 .and_then(|term| to_owned(term).map_err(|_| badarg()));
             match (actual, expected) {
@@ -6185,8 +6158,7 @@ mod tests {
         }
         let mut heap = VecHeap::new();
         let micro = from_owned(&OwnedTerm::atom("microstate_accounting"), &mut heap).unwrap();
-        let mut process = Process::new();
-        process.set_runtime(Some(runtime));
+        let mut process = Process::new(crate::boot::test_runtime());
         let actual = statistics(&mut process, None, micro)
             .and_then(|term| to_owned(term).map_err(|_| badarg()))
             .expect("microstate");
