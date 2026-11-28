@@ -2498,6 +2498,7 @@ mod tests {
         use crate::instances::{ThreadKind, register_thread};
 
         configure(2, 0).unwrap();
+        arinsal_erts_process::ssi::init_sched_sleep_info(2, 0);
         crate::test_progress::register_current();
         similar_asserts::assert_eq!(register_thread(ThreadKind::Scheduler(1)), Ok(1));
         let ty = ErtsAlcType::MINDIRECTION;

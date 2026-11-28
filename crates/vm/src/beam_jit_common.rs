@@ -93,7 +93,7 @@ pub extern "C" fn beam_jit_handle_unloaded_fun(
     reg: *mut u64,
     arity: i32,
     fun_thing: u64,
-    _code_ix: u32,
+    code_ix: u32,
 ) -> usize {
     let Some((process, registers)) = crate::native_hooks::enter_runtime_reg(c_p, reg) else {
         return 0;
@@ -109,9 +109,23 @@ pub extern "C" fn beam_jit_handle_unloaded_fun(
         .load(std::sync::atomic::Ordering::Acquire)
         != 0
     {
-        return pending_purge_lambda(process, registers, entry.module, fun, arity as u32);
+        return pending_purge_lambda(
+            process,
+            registers,
+            entry.module,
+            fun,
+            arity as u32,
+            code_ix as usize,
+        );
     }
-    unloaded_fun_error_handler(process, registers, entry.module, fun, arity as u32)
+    unloaded_fun_error_handler(
+        process,
+        registers,
+        entry.module,
+        fun,
+        arity as u32,
+        code_ix as usize,
+    )
 }
 
 /// A call of a local fun whose module has no current code: `error_handler:undefined_lambda/3`
@@ -125,22 +139,18 @@ fn unloaded_fun_error_handler(
     module: arinsal_term::Atom,
     fun: Term,
     arity: u32,
+    code_ix: usize,
 ) -> usize {
-    let code_ix = registers.active_code_ix as usize;
     let runtime = process.runtime;
-    if runtime.with_active_code(|_, tables| tables.loaded.get(&module).is_some()) {
-        // EXC_BADFUN with the fun as its value: the error term is {badfun, Fun}.
+    if crate::code_ix::code_tables(code_ix)
+        .loaded
+        .get(&module)
+        .is_some()
+    {
+        // The module is loaded without the fun: never the error handler (it would loop).
         process.heap.abi.current = std::ptr::null();
-        let reason =
-            arinsal_term::TermBuilder::new(&mut crate::ProcessHeapHandle(&mut process.heap))
-                .tuple(&[Term::atom(arinsal_term::atoms::BADFUN), fun]);
-        match reason {
-            Ok(reason) => {
-                process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_ERROR;
-                process.heap.abi.exc.fvalue = crate::native_hooks::raw(reason);
-            }
-            Err(_) => crate::native_hooks::set_error(process, "system_limit"),
-        }
+        process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_BADFUN;
+        process.heap.abi.exc.fvalue = crate::native_hooks::raw(fun);
         return 0;
     }
     let handler = crate::proc_create::raw::erts_psd_get_term(
@@ -178,8 +188,8 @@ fn pending_purge_lambda(
     module: arinsal_term::Atom,
     fun: Term,
     arity: u32,
+    code_ix: usize,
 ) -> usize {
-    let code_ix = registers.active_code_ix as usize;
     let runtime = process.runtime;
     if let (Some(pid), Some(name)) = (
         process.self_pid(),

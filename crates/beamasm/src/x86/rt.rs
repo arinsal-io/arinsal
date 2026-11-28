@@ -970,42 +970,6 @@ mod tests {
         unreachable!("byte-test fixture")
     }
 
-    extern "C" fn test_perf_counter() -> u64 {
-        0
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    extern "C" fn test_os_times(_: *mut u64, _: *mut u64) {}
-
-    #[cfg(all(not(target_os = "windows"), target_os = "linux"))]
-    const TEST_TIME_READ_ONLY: ErtsSysTimeReadOnlyData = ErtsSysTimeReadOnlyData {
-        os_monotonic_time: test_perf_counter,
-        os_times: test_os_times,
-        perf_counter: test_perf_counter,
-        perf_counter_unit: 1,
-        ticks_per_sec: 1,
-    };
-
-    #[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
-    const TEST_TIME_READ_ONLY: ErtsSysTimeReadOnlyData = ErtsSysTimeReadOnlyData {
-        perf_counter: test_perf_counter,
-        perf_counter_unit: 1,
-        ticks_per_sec: 1,
-    };
-
-    #[cfg(target_os = "windows")]
-    const TEST_TIME_READ_ONLY: ErtsSysTimeReadOnlyData = ErtsSysTimeReadOnlyData {
-        os_monotonic_time: test_perf_counter,
-        os_times: test_os_times,
-        sys_hrtime: test_perf_counter,
-    };
-
-    #[unsafe(no_mangle)]
-    static erts_sys_time_data__: ErtsSysTimeData = ErtsSysTimeData {
-        r: ErtsSysTimeDataReadOnly {
-            o: TEST_TIME_READ_ONLY,
-        },
-    };
     // Runtime symbols referenced by map fragment byte comparisons.
     #[unsafe(no_mangle)]
     extern "C" fn erts_gc_new_map(

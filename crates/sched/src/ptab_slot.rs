@@ -133,6 +133,20 @@ impl<T: Send + Sync + 'static> ProgressSlot<T> {
         Some(taken)
     }
 
+    /// Empty the slot and return a reference to the port; the slot's own reference is
+    /// released by an eager later op. In erts the port ptab has no `release_element`
+    /// (io.c `erts_ptab_init_table(&erts_port, ..., NULL, ...)`): `begin_port_cleanup` frees
+    /// the port with `erts_schedule_thr_prgr_later_op` because it "has to be more or less
+    /// immediate to release any driver".
+    // Port of erts/emulator/beam/erl_port_task.c (begin_port_cleanup:
+    // erts_schedule_thr_prgr_later_op(release_port, ...)) and io.c (erts_ptab_init_table of
+    // erts_port without release_element), OTP-29.1.1.
+    pub fn take_release_port<S: Task>(&self, scheduler: &Scheduler<S>) -> Option<Arc<T>> {
+        let (taken, args) = raw::take_deferred_eager(&self.0)?;
+        scheduler.schedule_later_op_args(args);
+        Some(taken)
+    }
+
     /// Empty the slot and return the table reference plus the call arguments for
     /// `erts_schedule_thr_prgr_later_cleanup_op` to its scheduler-owned caller.
     pub(crate) fn take_deferred(&self) -> Option<(Arc<T>, thr_progress::raw::LaterOpArgs)> {

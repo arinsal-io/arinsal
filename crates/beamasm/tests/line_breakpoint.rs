@@ -1,6 +1,9 @@
 #![cfg(target_arch = "aarch64")]
 use arinsal_term_test_symbols as _;
 
+// The byte-test collector (`erts_garbage_collect_nobump`) the fragments link.
+mod common;
+
 use arinsal_a64::enc::Gpr;
 use arinsal_beamasm::{
     ExitReason, ProcessHeader, SchedulerRegisters, enter_native, module::BeamModuleAssembler,
@@ -13,6 +16,9 @@ fn disabled_line_breakpoint_skips_trap_and_is_patchable() {
     asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_i_debug_line(7, 9).unwrap();
+    // The loader records each i_debug_line's location, duplicates included (asm_load.c
+    // op_i_debug_line_IIt, add_line_entry).
+    asm.record_line(1, None, 7, true);
     // 0x1000 is never called: the branch skips the trampoline body.
     asm.emit_i_line_breakpoint_trampoline(0x1000).unwrap();
     asm.emit_raw(|e| {

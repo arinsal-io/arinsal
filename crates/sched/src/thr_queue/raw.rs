@@ -26,13 +26,13 @@ unsafe extern "C" fn noop_notify(_: *mut ()) {}
 /// `notify_aux_work`: set MISC and poke its SSI only on the flag transition.
 // Port of erts/emulator/beam/erl_process.c:1817-1821 and erts_thr_queue.c:enqueue, OTP-29.1.1.
 pub(super) unsafe extern "C" fn notify_misc_aux_work(arg: *mut ()) {
-    // SAFETY: `ThrQueue` retains the scheduler's `Arc` until queue finalization completes.
+    // SAFETY: the queue was initialized with the scheduler's permanent SSI.
     let ssi = unsafe { &*arg.cast::<crate::ssi::ErtsSchedulerSleepInfo>() };
     let flag = super::super::ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MISC;
     if ssi.aux_work.load(Ordering::Relaxed) & flag != flag {
         let previous = ssi.aux_work.fetch_or(flag, Ordering::Release);
         if previous & flag != flag {
-            crate::ssi::erts_sched_poke(ssi, || ssi.erts_check_io_interrupt());
+            crate::ssi::erts_sched_poke(ssi);
         }
     }
 }

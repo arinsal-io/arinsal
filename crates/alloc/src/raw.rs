@@ -1,11 +1,112 @@
 //! Audited OS memory operations and bounded access to mapped memory.
 
+use crate::alloc_util::{AllctrState, CpoolStat};
+use crate::ddq::DdTail;
+use std::cell::{Cell, UnsafeCell};
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 const WORD_BYTES: usize = std::mem::size_of::<usize>();
 const BIN_FLAG_WRITABLE: u64 = 1 << 2;
+
+// Port of erl_thr_progress.c (erts_thr_progress_register_managed_thread), OTP-29.1.1.
+#[cfg(test)]
+pub(crate) fn register_test_progress(
+    progress: &std::sync::Arc<arinsal_thr_progress::ThrProgress>,
+    id: usize,
+) {
+    use arinsal_thr_progress::{ErtsThrPrgrCallbacks, ThreadEvent, register_managed_thread};
+    use std::ffi::c_void;
+
+    unsafe fn wakeup(arg: *mut c_void) {
+        // SAFETY: The callback points to this scheduler's permanent event.
+        unsafe { &*arg.cast::<ThreadEvent>() }.signal();
+    }
+
+    unsafe fn wait(arg: *mut c_void) {
+        // SAFETY: The callback points to this scheduler's permanent event.
+        unsafe { &*arg.cast::<ThreadEvent>() }.wait();
+    }
+
+    let event = Box::leak(Box::new(ThreadEvent::new()));
+    let callbacks = ErtsThrPrgrCallbacks {
+        arg: std::ptr::from_ref(event).cast_mut().cast(),
+        wakeup: Some(wakeup),
+        prepare_wait: Some(|_| {}),
+        wait: Some(wait),
+        finalize_wait: Some(|_| {}),
+    };
+    // SAFETY: Allocator tests assign one managed thread to each ID and start work
+    // only after the registration barrier. The event lives for the test process.
+    unsafe { register_managed_thread(progress, Some(id), callbacks, false, false) };
+}
+
+/// Stable storage for `Allctr_t`. Foreign frees share its enqueue side while the owner
+/// exclusively accesses the allocator state.
+// Port of erl_alloc_util.h (Allctr_t) and erl_alloc_util.c (get_used_allctr), OTP-29.1.1.
+#[repr(C, align(128))]
+pub(crate) struct Allctr {
+    pub(crate) ix: usize,
+    pub(crate) tail: DdTail,
+    pub(crate) cpool_stat: CpoolStat,
+    state: UnsafeCell<AllctrState>,
+}
+
+// SAFETY: AllocUtil is the only owner of state access. Foreign threads share only the
+// immutable instance index and the atomic enqueue state.
+unsafe impl Sync for Allctr {}
+
+impl Allctr {
+    pub(crate) fn new(ix: usize, state: AllctrState) -> Self {
+        Self {
+            ix,
+            tail: DdTail::new(),
+            cpool_stat: CpoolStat::default(),
+            state: UnsafeCell::new(state),
+        }
+    }
+
+    pub(crate) fn state(&self) -> &AllctrState {
+        // SAFETY: The owning AllocUtil provides the shared borrow. Carrier readers only
+        // access ix and tail, which are outside the cell.
+        unsafe { &*self.state.get() }
+    }
+
+    pub(crate) fn state_mut<'a>(
+        &'a self,
+        _owner: &'a mut crate::alloc_util::AllctrAccess,
+    ) -> &'a mut AllctrState {
+        // SAFETY: The owning AllocUtil provides its exclusive access token. Carrier
+        // readers only access ix and tail, which are outside the cell.
+        unsafe { &mut *self.state.get() }
+    }
+
+    #[inline(always)]
+    pub(crate) fn from_state(state: &AllctrState) -> usize {
+        std::ptr::from_ref(state).addr() - std::mem::offset_of!(Self, state)
+    }
+}
+
+/// Read the immutable delayed-deallocation fields through the decoded `Allctr_t *`.
+#[inline(always)]
+pub(crate) fn allctr_delayed(owner: usize) -> (usize, &'static DdTail) {
+    let owner = carrier_allctr(owner);
+    (owner.ix, &owner.tail)
+}
+
+/// Statistics held at `allctr->cpool.stat`.
+#[inline(always)]
+pub(crate) fn allctr_cpool_stat(owner: usize) -> &'static CpoolStat {
+    &carrier_allctr(owner).cpool_stat
+}
+
+#[inline(always)]
+fn carrier_allctr(owner: usize) -> &'static Allctr {
+    // SAFETY: The address comes from a live block of an allocator family whose instances
+    // remain allocated while callers access their carriers and enqueue delayed frees.
+    unsafe { &*std::ptr::with_exposed_provenance::<Allctr>(owner) }
+}
 
 /// Superaligned mapping bit shift (`ERTS_MMAP_SUPERALIGNED_BITS = 14` on 64-bit).
 /// Port of erts/emulator/sys/common/erl_mmap.h:30, OTP-29.1.1.
@@ -148,6 +249,15 @@ impl CarrierRef {
     #[inline(always)]
     pub(crate) fn start(self) -> usize {
         self.start
+    }
+
+    /// The owner-exclusive word at the root of a carrier's AOFF free-block tree.
+    #[inline(always)]
+    pub(crate) fn tree_root(&self, addr: usize) -> &Cell<usize> {
+        debug_assert!(self.contains(addr));
+        // SAFETY: The live carrier contains this word. The allocator reads or modifies its
+        // block tree only under ownership or a successful BUSY claim while pooled.
+        unsafe { &*(addr as *const Cell<usize>) }
     }
 
     /// Whether `addr` is a word aligned address inside the carrier, for debug checks. Word 0 of

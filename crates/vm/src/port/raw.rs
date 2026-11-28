@@ -61,15 +61,6 @@ pub(super) fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
-/// `pipe()` then `SET_CLOEXEC` on both ends.
-// Port of erts/emulator/sys/unix/erl_child_setup.c (`pipe` + `SET_CLOEXEC`), OTP-29.1.1.
-pub(super) fn pipe_cloexec() -> io::Result<(OwnedFd, OwnedFd)> {
-    let (read, write) = pipe()?;
-    set_cloexec(read.as_raw_fd())?;
-    set_cloexec(write.as_raw_fd())?;
-    Ok((read, write))
-}
-
 /// `socket()` then `SET_CLOEXEC`.
 // Port of erts/emulator/drivers/common/inet_drv.c (`sock_open`) and
 // erts/emulator/sys/unix/erl_child_setup.c (`SET_CLOEXEC`), OTP-29.1.1.

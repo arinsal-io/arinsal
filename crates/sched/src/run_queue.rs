@@ -287,6 +287,12 @@ impl<'a, T: Task> RqHold<'a, T> {
         Self { rq, guard: None }
     }
 
+    /// The run queue held (`rq`), locked or not.
+    #[inline(always)]
+    pub(crate) fn run_queue(&self) -> &'a ProcQueues<T> {
+        self.rq
+    }
+
     /// `erts_runq_lock`.
     pub(crate) fn lock(&mut self) {
         if self.guard.is_none() {

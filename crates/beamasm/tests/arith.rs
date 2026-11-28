@@ -83,13 +83,7 @@ type BinaryRun = dyn Fn(u64, u64) -> u64;
 fn new_asm() -> BeamModuleAssembler {
     use std::sync::OnceLock;
     static GLOBAL: OnceLock<BeamGlobalAssembler> = OnceLock::new();
-    extern "C" fn unused() {
-        unreachable!("byte tests run only fast paths")
-    }
-    let ga = GLOBAL.get_or_init(|| {
-        // No case collects: `garbage_collect` is never entered.
-        common::global_assembler(0, unused as *const () as usize, Default::default())
-    });
+    let ga = GLOBAL.get_or_init(|| common::global_assembler(0));
     let mut asm = BeamModuleAssembler::new();
     asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.set_bif_fragments(ga.bif_fragments());

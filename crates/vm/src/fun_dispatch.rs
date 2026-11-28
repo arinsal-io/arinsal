@@ -1,7 +1,5 @@
 //! Fun dispatch glue: the node export lookup behind `erts_export_get_or_make_stub` for terms
-//! built outside a process, and the runtime half of the `dispatch_save_calls_fun` fragment.
-#[cfg(target_arch = "aarch64")]
-use arinsal_beamasm::ProcessHeader;
+//! built outside a process.
 use arinsal_term::FunEntry;
 use std::sync::Arc;
 
@@ -18,24 +16,4 @@ pub extern "Rust" fn erts_fun_entry_get_or_make_stub(candidate: Arc<FunEntry>) -
 // beam_save_calls_fun from the global fragments), OTP-29.1.1.
 pub(crate) fn init(unloaded_fun: usize, save_calls_fun: usize) {
     arinsal_term::set_fun_dispatch_fragments(unloaded_fun, save_calls_fun);
-}
-
-/// The address a local fun call of a process saving calls continues with: the fun entry's
-/// address in its node's active code index.
-// Port of erts/emulator/beam/jit/arm/instr_fun.cpp:139-149 (emit_dispatch_save_calls_fun),
-// OTP-29.1.1: erts reads `the_active_code_index`, here each node has its own.
-#[cfg(target_arch = "aarch64")]
-pub(crate) extern "C" fn arinsal_beamasm_save_calls_fun(
-    header: *mut ProcessHeader,
-    fun_raw: u64,
-) -> usize {
-    let Some(_process) = crate::native_hooks::enter_runtime(header) else {
-        return arinsal_term::beam_unloaded_fun();
-    };
-    let active = crate::code_ix::global().active();
-    match crate::native_hooks::fun_view(crate::native_hooks::from_raw(fun_raw)) {
-        Some(arinsal_term::FunRef::Local { entry, .. }) => entry.dispatch_target.address(active),
-        Some(arinsal_term::FunRef::Export { entry }) => entry.address(active),
-        None => arinsal_term::beam_unloaded_fun(),
-    }
 }

@@ -1,6 +1,9 @@
 #![cfg(target_arch = "aarch64")]
 use arinsal_term_test_symbols as _;
 
+// The byte-test collector (`erts_garbage_collect_nobump`) the fragments link.
+mod common;
+
 use arinsal_a64::enc::Gpr;
 use arinsal_beamasm::{
     ExitReason, ProcessHeader, SchedulerRegisters, Update, emit_enter_runtime, emit_leave_runtime,

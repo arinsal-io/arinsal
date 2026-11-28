@@ -10,6 +10,7 @@ mod asm_corpus;
 mod beamasm_kernels;
 mod jit_apply;
 mod jit_bs_match_heap;
+mod jit_catch;
 mod jit_const_arith;
 mod jit_gc_header;
 mod jit_spawn;

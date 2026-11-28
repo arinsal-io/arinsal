@@ -161,18 +161,6 @@ pub fn has_function(module: &str, function: &str, arity: u8) -> bool {
         .is_some_and(|bif| BIF_TABLE[usize::from(bif.index)].is_some())
 }
 
-/// The `Export*` of the BIF being called (0 when `c_p->current` is null): the call fragment
-/// points `c_p->current` at the export's `info.mfa` before it calls `bif_table[].f`.
-// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:399-405 (call_light_bif_shared stores
-// `&exp->info.mfa` in `c_p->current`) and export.h (`ErtsContainerOf(mfa, Export, info.mfa)`),
-// OTP-29.1.1.
-pub(crate) fn current_export(header: *mut ProcessHeader) -> u64 {
-    match raw::header_current(header) {
-        0 => 0,
-        mfa => mfa - u64::from(arinsal_term::EXPORT_MFA_OFFSET),
-    }
-}
-
 /// Whether erts installed a BIF body at `f`.
 #[cfg(any(target_arch = "aarch64", test))]
 pub(crate) fn is_body(f: usize) -> bool {

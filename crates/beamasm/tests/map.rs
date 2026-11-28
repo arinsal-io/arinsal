@@ -8,14 +8,10 @@ use std::process::Command;
 use arinsal_a64::enc::Gpr;
 use arinsal_beamasm::{
     ExitReason, ProcessHeader, SchedulerRegisters, enter_native,
-    map::MapRuntime,
     module::{ArgVal, BeamModuleAssembler, FinalizedModule, ModuleError},
 };
 use arinsal_term::{ProcessHeap, Term, TermBuilder};
 
-fn runtime() -> MapRuntime {
-    Box::leak(Box::new(common::global_assembler(0, 0, Default::default()))).map_runtime()
-}
 fn bits(term: Term) -> u64 {
     arinsal_beamasm::rt::term_bits(term)
 }
@@ -90,16 +86,9 @@ fn flatmap() -> (ProcessHeap, Term, Term) {
 #[test]
 fn native_flatmap_get_inline() {
     let (_heap, map, key) = flatmap();
-    let runtime = runtime();
     let result = run(
         |m| {
-            m.emit_i_get_map_element(
-                90,
-                ArgVal::X(0),
-                ArgVal::Immediate(bits(key)),
-                ArgVal::X(2),
-                runtime,
-            )?;
+            m.emit_i_get_map_element(90, ArgVal::X(0), ArgVal::Immediate(bits(key)), ArgVal::X(2))?;
             Ok(())
         },
         bits(map),
@@ -111,17 +100,10 @@ fn native_flatmap_get_inline() {
 #[test]
 fn native_flatmap_miss() {
     let (_heap, map, _) = flatmap();
-    let runtime = runtime();
     let key = Term::small(99).unwrap();
     let result = run(
         |m| {
-            m.emit_i_get_map_element(
-                90,
-                ArgVal::X(0),
-                ArgVal::Immediate(bits(key)),
-                ArgVal::X(2),
-                runtime,
-            )?;
+            m.emit_i_get_map_element(90, ArgVal::X(0), ArgVal::Immediate(bits(key)), ArgVal::X(2))?;
             Ok(())
         },
         bits(map),
@@ -135,7 +117,7 @@ fn native_dynamic_key_uses_runtime_lookup() {
     let (_heap, map, key) = flatmap();
     let result = run(
         |m| {
-            m.emit_i_get_map_element(90, ArgVal::X(0), ArgVal::X(1), ArgVal::X(2), runtime())?;
+            m.emit_i_get_map_element(90, ArgVal::X(0), ArgVal::X(1), ArgVal::X(2))?;
             Ok(())
         },
         bits(map),
@@ -161,7 +143,6 @@ fn native_hashmap_get() {
                 ArgVal::X(0),
                 ArgVal::Immediate(bits(Term::small(39).unwrap())),
                 ArgVal::X(2),
-                runtime(),
             )?;
             Ok(())
         },

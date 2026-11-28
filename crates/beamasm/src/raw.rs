@@ -387,9 +387,404 @@ unsafe extern "C" {
     ) -> u64;
 }
 
+// Port of erts/emulator/beam/jit/arm/instr_msg.cpp (`runtime_call` of erl_proc_sig_queue.h
+// and beam_jit_common.hpp), OTP-29.1.1: the receive instructions call these runtime functions
+// by address. The VM defines them with these erts names, the symbols x86 (x86/rt.rs) links.
+unsafe extern "C" {
+    /// `Eterm erts_msgq_recv_marker_insert(Process *c_p)` (erl_proc_sig_queue.h).
+    pub fn erts_msgq_recv_marker_insert(c_p: *mut ProcessHeader) -> u64;
+    /// `void erts_msgq_recv_marker_bind(Process *c_p, Eterm insert_id, Eterm bind_id)`.
+    pub fn erts_msgq_recv_marker_bind(c_p: *mut ProcessHeader, insert_id: u64, bind_id: u64);
+    /// `void erts_msgq_recv_marker_clear(Process *c_p, Eterm id)`.
+    pub fn erts_msgq_recv_marker_clear(c_p: *mut ProcessHeader, id: u64);
+    /// `void erts_msgq_recv_marker_set_save(Process *c_p, Eterm id)`.
+    pub fn erts_msgq_recv_marker_set_save(c_p: *mut ProcessHeader, id: u64);
+    /// `void erts_msgq_set_save_next(Process *c_p)`.
+    pub fn erts_msgq_set_save_next(c_p: *mut ProcessHeader);
+    /// `Sint32 beam_jit_remove_message(Process *c_p, Sint32 FCALLS, Eterm *HTOP, Eterm *E,
+    /// Uint32 active_code_ix)` (beam_jit_common.hpp): the remaining reductions.
+    pub fn beam_jit_remove_message(
+        c_p: *mut ProcessHeader,
+        fcalls: i32,
+        htop: *mut u64,
+        e: *mut u64,
+        active_code_ix: u32,
+    ) -> i32;
+    /// `void beam_jit_take_receive_lock(Process *c_p)` (beam_jit_common.hpp).
+    pub fn beam_jit_take_receive_lock(c_p: *mut ProcessHeader);
+    /// `enum beam_jit_tmo_ret beam_jit_wait_timeout(Process *c_p, Eterm timeout_value,
+    /// ErtsCodePtr next)`: `RET_next` 0, `RET_wait` 1, `RET_badarg` 2.
+    pub fn beam_jit_wait_timeout(c_p: *mut ProcessHeader, timeout_value: u64, next: usize) -> i32;
+    /// `void beam_jit_timeout(Process *c_p)` (beam_jit_common.hpp).
+    pub fn beam_jit_timeout(c_p: *mut ProcessHeader);
+    /// `void beam_jit_timeout_locked(Process *c_p)` (beam_jit_common.hpp).
+    pub fn beam_jit_timeout_locked(c_p: *mut ProcessHeader);
+    /// `int erts_proc_sig_receive_helper(Process *c_p, int fcalls, int neg_o_reds,
+    /// ErtsMessage **msgpp, int *get_outp)` (erl_proc_sig_queue.h): the reductions consumed.
+    pub fn erts_proc_sig_receive_helper(
+        c_p: *mut ProcessHeader,
+        fcalls: i32,
+        neg_o_reds: i32,
+        msgpp: *mut u64,
+        get_outp: *mut i32,
+    ) -> i32;
+    /// `ErtsMessage *beam_jit_decode_dist(Process *c_p, ErtsMessage *msgp)`: the decoded
+    /// message, or null when it was corrupt and removed.
+    pub fn beam_jit_decode_dist(
+        c_p: *mut ProcessHeader,
+        msgp: *mut crate::ErtsMessage,
+    ) -> *mut crate::ErtsMessage;
+    /// `void beam_jit_wait_unlocked(Process *c_p, ErtsCodePtr cp)` (beam_jit_common.hpp).
+    pub fn beam_jit_wait_unlocked(c_p: *mut ProcessHeader, cp: usize);
+    /// `void beam_jit_wait_locked(Process *c_p, ErtsCodePtr cp)` (beam_jit_common.hpp).
+    pub fn beam_jit_wait_locked(c_p: *mut ProcessHeader, cp: usize);
+}
+
+// Port of erts/emulator/beam/jit/arm/instr_fun.cpp (`runtime_call` of beam_jit_common.hpp in
+// emit_unloaded_fun and emit_handle_call_fun_error), OTP-29.1.1. The VM defines them in
+// beam_jit_common.rs, the symbols x86 (x86/rt.rs) links.
+unsafe extern "C" {
+    /// `const Export *beam_jit_handle_unloaded_fun(Process *c_p, Eterm *reg, int arity,
+    /// Eterm fun_thing, ErtsCodeIndex code_ix)`. `Export` crosses as an address.
+    pub safe fn beam_jit_handle_unloaded_fun(
+        c_p: *mut ProcessHeader,
+        reg: *mut u64,
+        arity: i32,
+        fun_thing: u64,
+        code_ix: u32,
+    ) -> usize;
+    /// `Eterm beam_jit_build_argument_list(Process *c_p, const Eterm *regs, int arity)`.
+    pub safe fn beam_jit_build_argument_list(
+        c_p: *mut ProcessHeader,
+        regs: *const u64,
+        arity: i32,
+    ) -> u64;
+}
+
+// Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:28-32 (`extern "C" { #include
+// "bif.h" #include "beam_common.h" }`) and erl_gc.h, OTP-29.1.1: the runtime functions the
+// raise, garbage-collection and comparison fragments `runtime_call`. The VM defines them in
+// beam_common.rs, erl_gc.rs, utils.rs and native_hooks.rs, the symbols x86 (x86/rt.rs) links.
+unsafe extern "C" {
+    /// `ErtsCodePtr handle_error(Process *c_p, ErtsCodePtr pc, Eterm *reg,
+    /// const ErtsCodeMFA *bif_mfa)` (beam_common.h): the handler to continue at, or null.
+    pub fn handle_error(
+        c_p: *mut ProcessHeader,
+        pc: usize,
+        reg: *mut u64,
+        bif_mfa: *const arinsal_term::ErtsCodeMfa,
+    ) -> usize;
+    /// `void erts_sanitize_freason(Process *c_p, Eterm exc)` (beam_common.h).
+    pub fn erts_sanitize_freason(c_p: *mut ProcessHeader, exc: u64);
+    /// `void save_calls(Process *p, const Export *)` (erl_trace.h), called by
+    /// `dispatch_save_calls_export`. `Export` crosses as an address.
+    pub fn save_calls(c_p: *mut ProcessHeader, export: usize);
+    /// `int erts_garbage_collect_nobump(Process *p, Uint need, Eterm *objv, int nobj,
+    /// int fcalls)` (erl_gc.h): reductions spent. A byte-test binary defines its own
+    /// collector under this name.
+    pub fn erts_garbage_collect_nobump(
+        c_p: *mut ProcessHeader,
+        need: usize,
+        objv: *mut u64,
+        nobj: i32,
+        fcalls: i32,
+    ) -> i32;
+    /// `int eq(Eterm, Eterm)` (utils.c): non-zero when the terms are exactly equal, called by
+    /// `bif_is_eq_exact_shared`, `bif_is_ne_exact_shared` and the general path of
+    /// `is_eq_exact` / `is_ne_exact`. A byte-test binary defines its own under this name.
+    pub fn eq(a: u64, b: u64) -> i32;
+    /// `int erts_cmp_atoms(Eterm, Eterm)` (erl_utils.h), called by `arith_compare_shared`.
+    pub fn erts_cmp_atoms(a: u64, b: u64) -> i32;
+    /// `Sint erts_cmp_compound(Eterm, Eterm, int exact, int eq_only)` (utils.c), called by
+    /// `arith_compare_shared`.
+    pub fn erts_cmp_compound(a: u64, b: u64, exact: i32, eq_only: i32) -> isize;
+}
+
+// Port of erts/emulator/beam/jit/arm/instr_bif.cpp, instr_call.cpp, beam_asm_global.cpp and
+// beam_asm_module.cpp (the `runtime_call<..., fn>()` targets of the dispatch, breakpoint and
+// catch fragments), erl_gc.h, beam_common.h, beam_bp.h and erl_nfunc_sched.h, OTP-29.1.1. The
+// VM defines them in raw/gc_ffi.rs, beam_common.rs, beam_jit_common.rs, natives/nif.rs,
+// trace_bp.rs and raw/line_breakpoint.rs. `ErtsCodeInfo` and `Export` cross as addresses.
+unsafe extern "C" {
+    /// `Eterm erts_gc_after_bif_call_lhf(Process *p, ErlHeapFragment *live_hf_end,
+    /// Eterm result, Eterm *regs, Uint arity)`, called by `call_light_bif_shared` when the BIF
+    /// left a collection desired.
+    pub fn erts_gc_after_bif_call_lhf(
+        c_p: *mut ProcessHeader,
+        live_hf_end: usize,
+        result: u64,
+        regs: *mut u64,
+        arity: u64,
+    ) -> u64;
+    /// `const Export *call_error_handler(Process *p, const ErtsCodeMFA *mfa, Eterm *reg,
+    /// Eterm func)`, called by the export trampoline's `error_handler` path and `debug_bp`.
+    pub fn call_error_handler(
+        c_p: *mut ProcessHeader,
+        mfa: *const arinsal_term::ErtsCodeMfa,
+        reg: *mut u64,
+        func: u64,
+    ) -> usize;
+    /// `Eterm beam_jit_call_nif(Process *c_p, ErtsCodePtr I, Eterm *reg, BeamJitNifF *fp,
+    /// struct erl_module_nif *NifMod)`, called by `call_nif_shared`.
+    pub fn beam_jit_call_nif(
+        c_p: *mut ProcessHeader,
+        i: usize,
+        reg: *mut u64,
+        fp: usize,
+        nif_mod: usize,
+    ) -> u64;
+    /// `Eterm beam_jit_call_bif(Process *c_p, Eterm *reg, ErtsCodePtr I, ErtsBifFunc vbf,
+    /// Uint arity)`, called by `call_bif_shared`.
+    pub fn beam_jit_call_bif(
+        c_p: *mut ProcessHeader,
+        reg: *mut u64,
+        i: usize,
+        vbf: usize,
+        arity: usize,
+    ) -> u64;
+    /// `Eterm add_stacktrace(Process *c_p, Eterm Value, Eterm exc)`, called by
+    /// `catch_end_shared`. A byte-test binary defines its own under this name.
+    pub fn add_stacktrace(c_p: *mut ProcessHeader, value: u64, exception: u64) -> u64;
+    /// `ErtsCodePtr erts_call_nif_early(Process *c_p, const ErtsCodeInfo *ci)`, called by
+    /// `call_nif_early`.
+    pub fn erts_call_nif_early(c_p: *mut ProcessHeader, ci: usize) -> usize;
+    /// `BeamInstr erts_generic_breakpoint(Process *c_p, ErtsCodeInfo *ci, Eterm *reg)`,
+    /// called by `generic_bp_local` and the export trampoline.
+    pub fn erts_generic_breakpoint(c_p: *mut ProcessHeader, ci: usize, reg: *mut u64) -> usize;
+    /// `ErtsCodePtr erts_printable_return_address(Process *p, Eterm *E)`, called by the error
+    /// path of `emit_bif_nif_epilogue`.
+    pub fn erts_printable_return_address(c_p: *const ProcessHeader, e: *const u64) -> usize;
+    /// `const Export *erts_line_breakpoint_hit__prepare_call(Process *c_p, ErtsCodePtr pc,
+    /// Uint live, Eterm *regs, UWord *stk)` (beam_bp.h), called by
+    /// `i_line_breakpoint_trampoline_shared`.
+    pub fn erts_line_breakpoint_hit__prepare_call(
+        c_p: *mut ProcessHeader,
+        pc: u64,
+        live: u64,
+        regs: *mut u64,
+        stk: *mut u64,
+    ) -> u64;
+    /// `Uint erts_line_breakpoint_hit__cleanup(Eterm *regs, UWord *stk)` (beam_bp.h), called
+    /// by `i_line_breakpoint_cleanup`.
+    pub fn erts_line_breakpoint_hit__cleanup(regs: *mut u64, stk: *mut u64) -> u64;
+}
+
 #[cfg(any(test, feature = "test-runtime-stubs"))]
 mod test_stubs {
     use super::ProcessHeader;
+
+    /// The crate's own unit tests never compare compound terms; every byte-test binary
+    /// defines its own.
+    #[cfg(test)]
+    #[unsafe(no_mangle)]
+    extern "C" fn eq(_: u64, _: u64) -> i32 {
+        unreachable!("byte-test fixture")
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn erts_gc_after_bif_call_lhf(
+        _: *mut ProcessHeader,
+        _: usize,
+        _: u64,
+        _: *mut u64,
+        _: u64,
+    ) -> u64 {
+        unreachable!("byte-test fixture")
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn call_error_handler(
+        _: *mut ProcessHeader,
+        _: *const arinsal_term::ErtsCodeMfa,
+        _: *mut u64,
+        _: u64,
+    ) -> usize {
+        unreachable!("byte-test fixture")
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn beam_jit_call_nif(
+        _: *mut ProcessHeader,
+        _: usize,
+        _: *mut u64,
+        _: usize,
+        _: usize,
+    ) -> u64 {
+        unreachable!("byte-test fixture")
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn beam_jit_call_bif(
+        _: *mut ProcessHeader,
+        _: *mut u64,
+        _: usize,
+        _: usize,
+        _: usize,
+    ) -> u64 {
+        unreachable!("byte-test fixture")
+    }
+
+    /// The crate's own unit tests never end a catch; every byte-test binary defines its own.
+    #[cfg(test)]
+    #[unsafe(no_mangle)]
+    extern "C" fn add_stacktrace(_: *mut ProcessHeader, _: u64, _: u64) -> u64 {
+        unreachable!("byte-test fixture")
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn erts_call_nif_early(_: *mut ProcessHeader, _: usize) -> usize {
+        unreachable!("byte-test fixture")
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn erts_generic_breakpoint(_: *mut ProcessHeader, _: usize, _: *mut u64) -> usize {
+        unreachable!("byte-test fixture")
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn erts_printable_return_address(_: *const ProcessHeader, _: *const u64) -> usize {
+        unreachable!("byte-test fixture")
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn erts_line_breakpoint_hit__prepare_call(
+        _: *mut ProcessHeader,
+        _: u64,
+        _: u64,
+        _: *mut u64,
+        _: *mut u64,
+    ) -> u64 {
+        unreachable!("byte-test fixture")
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn erts_line_breakpoint_hit__cleanup(_: *mut u64, _: *mut u64) -> u64 {
+        unreachable!("byte-test fixture")
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn erts_cmp_atoms(_: u64, _: u64) -> i32 {
+        unreachable!("byte-test fixture")
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn erts_cmp_compound(_: u64, _: u64, _: i32, _: i32) -> isize {
+        unreachable!("byte-test fixture")
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn erts_sanitize_freason(_: *mut ProcessHeader, _: u64) {
+        unreachable!("byte-test fixture")
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn save_calls(_: *mut ProcessHeader, _: usize) {
+        unreachable!("byte-test fixture")
+    }
+
+    /// The crate's own unit tests never collect; every byte-test binary defines its own.
+    #[cfg(test)]
+    #[unsafe(no_mangle)]
+    extern "C" fn erts_garbage_collect_nobump(
+        _: *mut ProcessHeader,
+        _: usize,
+        _: *mut u64,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        unreachable!("byte-test fixture")
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn beam_jit_handle_unloaded_fun(
+        _: *mut ProcessHeader,
+        _: *mut u64,
+        _: i32,
+        _: u64,
+        _: u32,
+    ) -> usize {
+        unreachable!("byte-test fixture")
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn beam_jit_build_argument_list(
+        _: *mut ProcessHeader,
+        _: *const u64,
+        _: i32,
+    ) -> u64 {
+        unreachable!("byte-test fixture")
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn erts_msgq_recv_marker_insert(_: *mut ProcessHeader) -> u64 {
+        unreachable!("byte-test fixture")
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn erts_msgq_recv_marker_bind(_: *mut ProcessHeader, _: u64, _: u64) {
+        unreachable!("byte-test fixture")
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn erts_msgq_recv_marker_clear(_: *mut ProcessHeader, _: u64) {
+        unreachable!("byte-test fixture")
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn erts_msgq_recv_marker_set_save(_: *mut ProcessHeader, _: u64) {
+        unreachable!("byte-test fixture")
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn erts_msgq_set_save_next(_: *mut ProcessHeader) {
+        unreachable!("byte-test fixture")
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn beam_jit_remove_message(
+        _: *mut ProcessHeader,
+        _: i32,
+        _: *mut u64,
+        _: *mut u64,
+        _: u32,
+    ) -> i32 {
+        unreachable!("byte-test fixture")
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn beam_jit_take_receive_lock(_: *mut ProcessHeader) {
+        unreachable!("byte-test fixture")
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn beam_jit_wait_timeout(_: *mut ProcessHeader, _: u64, _: usize) -> i32 {
+        unreachable!("byte-test fixture")
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn beam_jit_timeout(_: *mut ProcessHeader) {
+        unreachable!("byte-test fixture")
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn beam_jit_timeout_locked(_: *mut ProcessHeader) {
+        unreachable!("byte-test fixture")
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn erts_proc_sig_receive_helper(
+        _: *mut ProcessHeader,
+        _: i32,
+        _: i32,
+        _: *mut u64,
+        _: *mut i32,
+    ) -> i32 {
+        unreachable!("byte-test fixture")
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn beam_jit_decode_dist(
+        _: *mut ProcessHeader,
+        _: *mut crate::ErtsMessage,
+    ) -> *mut crate::ErtsMessage {
+        unreachable!("byte-test fixture")
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn beam_jit_wait_unlocked(_: *mut ProcessHeader, _: usize) {
+        unreachable!("byte-test fixture")
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn beam_jit_wait_locked(_: *mut ProcessHeader, _: usize) {
+        unreachable!("byte-test fixture")
+    }
 
     #[unsafe(no_mangle)]
     extern "C" fn beam_jit_load_nif(_: *mut ProcessHeader, _: usize, _: *mut u64) -> i32 {

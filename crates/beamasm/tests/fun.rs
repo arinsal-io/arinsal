@@ -1,62 +1,17 @@
 #![cfg(target_arch = "aarch64")]
 use arinsal_term_test_symbols as _;
 
+// The byte-test collector (`erts_garbage_collect_nobump`) the fragments link.
+mod common;
+
 use arinsal_a64::enc::Gpr;
 use arinsal_beamasm::{
     ExitReason, ProcessHeader, SchedulerRegisters, enter_native,
-    fun::{FunCallTag, FunResolver},
+    fun::FunCallTag,
     module::{ArgVal, BeamModuleAssembler, FinalizedModule},
 };
 use arinsal_term::{ERTS_ADDRESSV_SIZE, export_get_or_make_stub, export_lambda, global_atoms};
 use similar_asserts::assert_eq;
-
-extern "C" fn resolve_normal(
-    process: *mut ProcessHeader,
-    fun: u64,
-    arity: u32,
-    _: *mut u64,
-) -> usize {
-    let target =
-        arinsal_beamasm::rt::process_header_mut(process, |header| header.self_pid as usize);
-    resolve(fun, arity, target)
-}
-
-extern "C" fn resolve_tail(
-    process: *mut ProcessHeader,
-    fun: u64,
-    arity: u32,
-    _: *mut u64,
-) -> usize {
-    let target =
-        arinsal_beamasm::rt::process_header_mut(process, |header| header.self_pid as usize);
-    resolve(fun, arity, target)
-}
-
-extern "C" fn resolve_export(
-    process: *mut ProcessHeader,
-    fun: u64,
-    arity: u32,
-    _: *mut u64,
-) -> usize {
-    let (expected, target) = arinsal_beamasm::rt::process_header_mut(process, |header| {
-        (header.exc.fvalue, header.self_pid as usize)
-    });
-    if arity == 1 && fun == expected {
-        target
-    } else {
-        0
-    }
-}
-
-fn resolve(fun: u64, arity: u32, target: usize) -> usize {
-    if fun & 7 != 2 {
-        return 0;
-    }
-    if arity != 1 {
-        return 0;
-    }
-    target
-}
 
 fn target_code(asm: &mut BeamModuleAssembler, label: u32, pop_frame: bool, sum_captures: bool) {
     asm.emit_i_func_label(label).unwrap();
@@ -223,7 +178,7 @@ fn native_i_lambda_trampoline() {
         &[ArgVal::Immediate(79), ArgVal::Immediate(111)],
     )
     .unwrap();
-    asm.emit_i_call_fun2(FunCallTag::Lambda(2), 1, ArgVal::X(1), unused_resolver)
+    asm.emit_i_call_fun2(FunCallTag::Lambda(2), 1, ArgVal::X(1))
         .unwrap();
     asm.emit_leave_frame().unwrap();
     asm.emit_raw(|e| {
@@ -248,10 +203,6 @@ fn native_i_lambda_trampoline() {
     assert_eq!(regs.x_reg_array[0], arinsal_beamasm::rt::fixture_term(191));
 }
 
-extern "C" fn unused_resolver(_: *mut ProcessHeader, _: u64, _: u32, _: *mut u64) -> usize {
-    0
-}
-
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn native_i_call_fun() {
@@ -259,7 +210,7 @@ fn native_i_call_fun() {
     asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
-    asm.emit_i_call_fun(1, resolve_normal).unwrap();
+    asm.emit_i_call_fun(1).unwrap();
     asm.emit_leave_frame().unwrap();
     asm.emit_raw(|e| {
         e.mov_reg(Gpr::x(0), Gpr::xzr())?;
@@ -268,10 +219,7 @@ fn native_i_call_fun() {
     .unwrap();
     target_code(&mut asm, 2, true, false);
     let module = asm.finalize().unwrap();
-    let mut header = ProcessHeader {
-        self_pid: module.entries[&2] as usize as u64,
-        ..ProcessHeader::default()
-    };
+    let mut header = ProcessHeader::default();
     let mut thing = [0u64; 2];
     let mut dispatch = [0u64; 1];
     let fun = local_fun_words(&mut thing, &mut dispatch, module.entries[&2] as usize, 1);
@@ -290,13 +238,10 @@ fn native_i_call_fun_last() {
     asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
-    asm.emit_i_call_fun_last(1, 0, resolve_tail).unwrap();
+    asm.emit_i_call_fun_last(1, 0).unwrap();
     target_code(&mut asm, 2, false, false);
     let module = asm.finalize().unwrap();
-    let mut header = ProcessHeader {
-        self_pid: module.entries[&2] as usize as u64,
-        ..ProcessHeader::default()
-    };
+    let mut header = ProcessHeader::default();
     let mut thing = [0u64; 2];
     let mut dispatch = [0u64; 1];
     let fun = local_fun_words(&mut thing, &mut dispatch, module.entries[&2] as usize, 1);
@@ -315,7 +260,7 @@ fn native_i_call_fun2() {
     asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
-    asm.emit_i_call_fun2(FunCallTag::Dynamic, 1, ArgVal::X(1), resolve_normal)
+    asm.emit_i_call_fun2(FunCallTag::Dynamic, 1, ArgVal::X(1))
         .unwrap();
     asm.emit_leave_frame().unwrap();
     asm.emit_raw(|e| {
@@ -325,10 +270,7 @@ fn native_i_call_fun2() {
     .unwrap();
     target_code(&mut asm, 2, true, false);
     let module = asm.finalize().unwrap();
-    let mut header = ProcessHeader {
-        self_pid: module.entries[&2] as usize as u64,
-        ..ProcessHeader::default()
-    };
+    let mut header = ProcessHeader::default();
     let mut thing = [0u64; 2];
     let mut dispatch = [0u64; 1];
     let fun = local_fun_words(&mut thing, &mut dispatch, module.entries[&2] as usize, 1);
@@ -347,7 +289,7 @@ fn native_i_call_fun2_exported_fun_m_f_1() {
     asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
-    asm.emit_i_call_fun2(FunCallTag::Dynamic, 1, ArgVal::X(1), resolve_export)
+    asm.emit_i_call_fun2(FunCallTag::Dynamic, 1, ArgVal::X(1))
         .unwrap();
     asm.emit_leave_frame().unwrap();
     asm.emit_raw(|e| {
@@ -370,14 +312,7 @@ fn native_i_call_fun2_exported_fun_m_f_1() {
     let export_term = export_lambda(module_atom, function_atom, 1);
     let export_bits = arinsal_beamasm::rt::term_bits(export_term);
 
-    let mut header = ProcessHeader {
-        self_pid: module.entries[&2] as usize as u64,
-        exc: arinsal_beamasm::ExcFields {
-            fvalue: export_bits,
-            ..Default::default()
-        },
-        ..ProcessHeader::default()
-    };
+    let mut header = ProcessHeader::default();
     let mut regs = SchedulerRegisters::default();
     regs.x_reg_array[0] = arinsal_beamasm::rt::fixture_term(31);
     regs.x_reg_array[1] = arinsal_beamasm::rt::fixture_term(export_bits);
@@ -393,14 +328,11 @@ fn native_i_call_fun2_last() {
     asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
-    asm.emit_i_call_fun2_last(FunCallTag::Dynamic, 1, ArgVal::X(1), 0, resolve_tail)
+    asm.emit_i_call_fun2_last(FunCallTag::Dynamic, 1, ArgVal::X(1), 0)
         .unwrap();
     target_code(&mut asm, 2, false, false);
     let module = asm.finalize().unwrap();
-    let mut header = ProcessHeader {
-        self_pid: module.entries[&2] as usize as u64,
-        ..ProcessHeader::default()
-    };
+    let mut header = ProcessHeader::default();
     let mut thing = [0u64; 2];
     let mut dispatch = [0u64; 1];
     let fun = local_fun_words(&mut thing, &mut dispatch, module.entries[&2] as usize, 1);
@@ -414,11 +346,14 @@ fn native_i_call_fun2_last() {
 
 #[cfg(target_arch = "aarch64")]
 #[test]
-fn native_call_fun_errors_badfun_and_badarity() {
+fn native_call_fun_error_badfun() {
+    // A non-boxed operand lands in `handle_call_fun_error`, which sets EXC_BADFUN with the
+    // operand in `fvalue` and raises from the call site (instr_fun.cpp:79-90). badarity calls
+    // beam_jit_build_argument_list and is covered by the VM fun tests.
     let mut asm = BeamModuleAssembler::new();
     asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
-    asm.emit_i_call_fun(1, resolve_badfun).unwrap();
+    asm.emit_i_call_fun(1).unwrap();
     let module = asm.finalize().unwrap();
     let mut header = ProcessHeader::default();
     let mut regs = SchedulerRegisters::default();
@@ -431,67 +366,8 @@ fn native_call_fun_errors_badfun_and_badarity() {
         &mut stack,
         ExitReason::Yield,
     );
-    assert_eq!(
-        header.exc.freason,
-        arinsal_beamasm::exc::EXC_ERROR,
-        "badfun"
-    );
-
-    let mut asm = BeamModuleAssembler::new();
-    asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
-    asm.emit_i_func_label(1).unwrap();
-    asm.emit_i_call_fun(2, resolve_badfun).unwrap();
-    let module = asm.finalize().unwrap();
-    header = ProcessHeader {
-        exc: arinsal_beamasm::ExcFields {
-            fvalue: 2,
-            ..Default::default()
-        },
-        ..ProcessHeader::default()
-    };
-    regs = SchedulerRegisters::default();
-    let mut thing = [0u64; 2];
-    let mut dispatch = [0u64; 1];
-    regs.x_reg_array[2] =
-        arinsal_beamasm::rt::fixture_term(local_fun_words(&mut thing, &mut dispatch, 0, 1));
-    stack = [0u64; 64];
-    execute_to(
-        &module,
-        &mut header,
-        &mut regs,
-        &mut stack,
-        ExitReason::Yield,
-    );
-    assert_eq!(
-        header.exc.freason,
-        arinsal_beamasm::exc::EXC_EXIT,
-        "badarity"
-    );
-}
-
-extern "C" fn resolve_badfun(
-    process: *mut ProcessHeader,
-    fun: u64,
-    arity: u32,
-    _: *mut u64,
-) -> usize {
-    if fun & 7 != 2 {
-        arinsal_beamasm::rt::process_header_mut(process, |header| {
-            header.exc.freason = arinsal_beamasm::exc::EXC_ERROR;
-            header.exc.fvalue = fun;
-        });
-        return 0;
-    }
-    let badarity =
-        arinsal_beamasm::rt::process_header_mut(process, |header| header.exc.fvalue == 2);
-    if arity != 1 || badarity {
-        arinsal_beamasm::rt::process_header_mut(process, |header| {
-            header.exc.freason = arinsal_beamasm::exc::EXC_EXIT;
-            header.exc.fvalue = fun;
-        });
-        return 0;
-    }
-    0
+    assert_eq!(header.exc.freason, arinsal_beamasm::exc::EXC_BADFUN);
+    assert_eq!(header.exc.fvalue, 15);
 }
 
 fn local_fun_words(thing: &mut [u64; 2], dispatch: &mut [u64; 1], target: usize, arity: u8) -> u64 {
@@ -500,6 +376,3 @@ fn local_fun_words(thing: &mut [u64; 2], dispatch: &mut [u64; 1], target: usize,
     thing[1] = dispatch.as_ptr() as u64;
     thing.as_ptr() as u64 | 2
 }
-
-#[allow(dead_code)]
-fn _resolver_contract(_: FunResolver) {}

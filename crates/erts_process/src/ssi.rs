@@ -6,19 +6,27 @@
 // ssi_flags_set_wake, ssi_wake), erl_process.h:3020 (erts_sched_poke) and erl_process.c
 // (erts_sched_finish_poke), OTP-29.1.1.
 
+use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::thr_progress::ThreadEvent;
-use arinsal_thr_progress::ManagedThreadCallbacks;
+use crate::erl_poll::ErtsPollThread;
+use arinsal_thr_progress::ThreadEvent;
 
-pub(crate) const ERTS_SSI_FLG_SLEEPING: u32 = 1 << 0;
-pub(crate) const ERTS_SSI_FLG_POLL_SLEEPING: u32 = 1 << 1;
-pub(crate) const ERTS_SSI_FLG_TSE_SLEEPING: u32 = 1 << 2;
-pub(crate) const ERTS_SSI_FLG_WAITING: u32 = 1 << 3;
-pub(crate) const ERTS_SSI_FLG_SUSPENDED: u32 = 1 << 4;
-pub(crate) const ERTS_SSI_FLG_MSB_EXEC: u32 = 1 << 5;
+pub mod raw;
+
+/// Scheduler has published that it may sleep.
+pub const ERTS_SSI_FLG_SLEEPING: u32 = 1 << 0;
+/// Scheduler is sleeping in the pollset.
+pub const ERTS_SSI_FLG_POLL_SLEEPING: u32 = 1 << 1;
+/// Scheduler is sleeping on its thread event.
+pub const ERTS_SSI_FLG_TSE_SLEEPING: u32 = 1 << 2;
+/// Scheduler is idle and waiting for work.
+pub const ERTS_SSI_FLG_WAITING: u32 = 1 << 3;
+/// Scheduler is suspended.
+pub const ERTS_SSI_FLG_SUSPENDED: u32 = 1 << 4;
+/// Scheduler executes while a multi-scheduling block is active.
+pub const ERTS_SSI_FLG_MSB_EXEC: u32 = 1 << 5;
 const ERTS_SSI_FLGS_SLEEP_TYPE: u32 = ERTS_SSI_FLG_TSE_SLEEPING | ERTS_SSI_FLG_POLL_SLEEPING;
 const ERTS_SSI_FLGS_SLEEP: u32 = ERTS_SSI_FLG_SLEEPING | ERTS_SSI_FLGS_SLEEP_TYPE;
 
@@ -28,94 +36,64 @@ const ERTS_SCHED_SPIN_UNTIL_YIELD: i32 = 100;
 /// The per-scheduler sleep state that also owns the ERTS aux-work word.
 // Port of erts/emulator/beam/erl_process.h:362 (ErtsSchedulerSleepInfo), OTP-29.1.1.
 #[repr(align(64))]
-pub(crate) struct ErtsSchedulerSleepInfo {
-    pub(crate) flags: AtomicU32,
+pub struct ErtsSchedulerSleepInfo {
+    /// The scheduling and sleep state.
+    pub flags: AtomicU32,
     /// `ssi->event`: the erts_tse the scheduler sleeps on.
-    pub(crate) event: ThreadEvent,
-    pub(crate) aux_work: AtomicU32,
+    pub event: ThreadEvent,
+    /// Pending auxiliary work bits.
+    pub aux_work: AtomicU32,
     /// `erts_check_io_interrupt(ssi->psi, 1)`: interrupt the pollset this thread poll-sleeps
     /// in (the scheduler pollset for a normal scheduler, the fallback pollset for the standard
     /// aux thread; never called for a thread that only TSE-sleeps).
-    psi: fn(),
+    psi: AtomicPtr<ErtsPollThread>,
 }
 
 impl ErtsSchedulerSleepInfo {
-    pub(crate) fn new(flags: u32, psi: fn()) -> Self {
+    /// Initialize the sleep state before the owning thread starts.
+    pub fn new(flags: u32) -> Self {
         Self {
             flags: AtomicU32::new(flags),
             // Port of `ethr_event_init` in erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
             event: ThreadEvent::new(),
             aux_work: AtomicU32::new(0),
-            psi,
+            psi: AtomicPtr::new(std::ptr::null_mut()),
         }
     }
 
     /// `erts_check_io_interrupt(ssi->psi, 1)`.
-    pub(crate) fn erts_check_io_interrupt(&self) {
-        (self.psi)()
+    fn erts_check_io_interrupt(&self, set: bool) {
+        if let Some(psi) = raw::poll_thread(self) {
+            psi.erts_check_io_interrupt(set);
+        }
+    }
+
+    /// Associate the concrete poll thread before this scheduler publishes poll-sleep flags.
+    pub fn set_poll_thread(&self, psi: &'static ErtsPollThread) {
+        self.psi
+            .store(std::ptr::from_ref(psi).cast_mut(), Ordering::Release);
     }
 }
 
-// Port of erl_process.c:3121-3160 (thr_prgr_wakeup, thr_prgr_prep_wait,
-// thr_prgr_wait, thr_prgr_fin_wait), OTP-29.1.1.
-impl ManagedThreadCallbacks for ErtsSchedulerSleepInfo {
-    fn wakeup(&self) {
-        erts_sched_poke(self, || self.erts_check_io_interrupt());
-    }
+pub use raw::{aligned_sched_sleep_info, init_sched_sleep_info};
 
-    fn prepare_wait(&self) {
-        thr_prgr_prep_wait(self);
-    }
-
-    fn wait(&self) {
-        thr_prgr_wait(self);
-    }
-
-    fn finalize_wait(&self) {
-        thr_prgr_fin_wait(self);
-    }
-}
-
-/// `aligned_sched_sleep_info`: the standard aux thread, normal schedulers, then extra aux
-/// threads. An aux-work TID is the array index (OTP uses `ERTS_SCHED_SLEEP_INFO_IX(tid - 1)`).
-static ALIGNED_SCHED_SLEEP_INFO: OnceLock<Box<[Arc<ErtsSchedulerSleepInfo>]>> = OnceLock::new();
-
-// Port of erts/emulator/beam/erl_process.c:6225 (erts_init_scheduling), OTP-29.1.1.
-pub(crate) fn init_sched_sleep_info(
-    schedulers: usize,
-    dirty_allocators: usize,
-) -> &'static [Arc<ErtsSchedulerSleepInfo>] {
-    let aux = Arc::new(ErtsSchedulerSleepInfo::new(0, crate::aux_poll_interrupt));
-    let normal = (0..schedulers)
-        .map(|_| Arc::new(ErtsSchedulerSleepInfo::new(0, crate::sched_poll_interrupt)));
-    let extra = (0..dirty_allocators).map(|_| Arc::new(ErtsSchedulerSleepInfo::new(0, || {})));
-    let entries = std::iter::once(aux).chain(normal).chain(extra).collect();
-    assert!(
-        ALIGNED_SCHED_SLEEP_INFO.set(entries).is_ok(),
-        "scheduler sleep info is initialized once per OS process, as in erts"
-    );
-    aligned_sched_sleep_info()
-}
-
-pub(crate) fn aligned_sched_sleep_info() -> &'static [Arc<ErtsSchedulerSleepInfo>] {
-    ALIGNED_SCHED_SLEEP_INFO.get().map_or(&[], Box::as_ref)
-}
-
+/// Set work and poke the scheduler, using relaxed ordering.
 // Port of erts/emulator/beam/erl_process.c:1604 (set_aux_work_flags_wakeup_nob), OTP-29.1.1.
 #[inline]
-pub(crate) fn set_aux_work_flags_wakeup_nob(ssi: &ErtsSchedulerSleepInfo, flags: u32) {
+pub fn set_aux_work_flags_wakeup_nob(ssi: &ErtsSchedulerSleepInfo, flags: u32) {
     if ssi.aux_work.load(Ordering::Relaxed) & flags != flags
         && ssi.aux_work.fetch_or(flags, Ordering::Relaxed) & flags != flags
     {
-        erts_sched_poke(ssi, || ssi.erts_check_io_interrupt());
+        erts_sched_poke(ssi);
     }
 }
 
+/// Publish work and poke the scheduler, using release ordering.
 // Port of erts/emulator/beam/erl_process.c:1623 (set_aux_work_flags_wakeup_relb), OTP-29.1.1.
 #[inline]
-pub(crate) fn set_aux_work_flags_wakeup_relb(ssi: &ErtsSchedulerSleepInfo, flags: u32) {
+pub fn set_aux_work_flags_wakeup_relb(ssi: &ErtsSchedulerSleepInfo, flags: u32) {
     if ssi.aux_work.fetch_or(flags, Ordering::Release) & flags != flags {
-        erts_sched_poke(ssi, || ssi.erts_check_io_interrupt());
+        erts_sched_poke(ssi);
     }
 }
 
@@ -130,7 +108,7 @@ fn ethr_spin_body() {
 }
 
 /// `sched_prep_spin_wait`: publish SLEEPING|WAITING unless the scheduler is suspended.
-pub(crate) fn sched_prep_spin_wait(ssi: &ErtsSchedulerSleepInfo) -> u32 {
+pub fn sched_prep_spin_wait(ssi: &ErtsSchedulerSleepInfo) -> u32 {
     let mut xflgs = 0;
     loop {
         let nflgs = (xflgs & ERTS_SSI_FLG_MSB_EXEC) | ERTS_SSI_FLG_SLEEPING | ERTS_SSI_FLG_WAITING;
@@ -150,7 +128,7 @@ pub(crate) fn sched_prep_spin_wait(ssi: &ErtsSchedulerSleepInfo) -> u32 {
 }
 
 /// `sched_prep_cont_spin_wait`: re-publish SLEEPING after a wait that left WAITING set.
-pub(crate) fn sched_prep_cont_spin_wait(ssi: &ErtsSchedulerSleepInfo) -> u32 {
+pub fn sched_prep_cont_spin_wait(ssi: &ErtsSchedulerSleepInfo) -> u32 {
     let mut nflgs = ERTS_SSI_FLG_SLEEPING | ERTS_SSI_FLG_WAITING;
     let mut xflgs = ERTS_SSI_FLG_WAITING;
     loop {
@@ -171,7 +149,7 @@ pub(crate) fn sched_prep_cont_spin_wait(ssi: &ErtsSchedulerSleepInfo) -> u32 {
 }
 
 /// `sched_spin_wait`: spin while SLEEPING|WAITING stays set, `spincount` rounds at most.
-pub(crate) fn sched_spin_wait(ssi: &ErtsSchedulerSleepInfo, spincount: u32) -> u32 {
+pub fn sched_spin_wait(ssi: &ErtsSchedulerSleepInfo, spincount: u32) -> u32 {
     let mut until_yield = ERTS_SCHED_SPIN_UNTIL_YIELD;
     let mut sc = spincount;
     loop {
@@ -196,20 +174,16 @@ pub(crate) fn sched_spin_wait(ssi: &ErtsSchedulerSleepInfo, spincount: u32) -> u
 }
 
 /// `sched_set_sleeptype`: commit to `sleep_type` (TSE or poll) unless woken meanwhile.
-/// For a TSE sleep the event is reset first; for a poll sleep `reset_poll` clears a stale
+/// For a TSE sleep the event is reset first. For a poll sleep the pollset clears a stale
 /// pollset interrupt (`erts_check_io_interrupt(ssi->psi, 0)`).
-pub(crate) fn sched_set_sleeptype(
-    ssi: &ErtsSchedulerSleepInfo,
-    sleep_type: u32,
-    reset_poll: impl FnOnce(),
-) -> u32 {
+pub fn sched_set_sleeptype(ssi: &ErtsSchedulerSleepInfo, sleep_type: u32) -> u32 {
     let mut nflgs = ERTS_SSI_FLG_SLEEPING | ERTS_SSI_FLG_WAITING | sleep_type;
     let mut xflgs = ERTS_SSI_FLG_SLEEPING | ERTS_SSI_FLG_WAITING;
     if sleep_type == ERTS_SSI_FLG_TSE_SLEEPING {
         ssi.event.reset();
     } else {
         debug_assert_eq!(sleep_type, ERTS_SSI_FLG_POLL_SLEEPING);
-        reset_poll();
+        ssi.erts_check_io_interrupt(false);
     }
     loop {
         match ssi
@@ -231,7 +205,7 @@ pub(crate) fn sched_set_sleeptype(
 }
 
 /// The end of `scheduler_wait`: clear every flag but SUSPENDED and MSB_EXEC.
-pub(crate) fn sched_wait_clear(ssi: &ErtsSchedulerSleepInfo, flgs: u32) {
+pub fn sched_wait_clear(ssi: &ErtsSchedulerSleepInfo, flgs: u32) {
     if flgs & !(ERTS_SSI_FLG_SUSPENDED | ERTS_SSI_FLG_MSB_EXEC) != 0 {
         ssi.flags.fetch_and(
             ERTS_SSI_FLG_SUSPENDED | ERTS_SSI_FLG_MSB_EXEC,
@@ -245,7 +219,7 @@ pub(crate) fn sched_wait_clear(ssi: &ErtsSchedulerSleepInfo, flgs: u32) {
 /// before treating a zero timeout as expired, as `wait__` does.
 // Port of erts/emulator/beam/erl_process.c (scheduler_wait) and
 // erts/lib_src/pthread/ethr_event.c (wait__), OTP-29.1.1.
-pub(crate) fn tse_twait_until(ssi: &ErtsSchedulerSleepInfo, deadline: Instant) {
+pub fn tse_twait_until(ssi: &ErtsSchedulerSleepInfo, deadline: Instant) {
     #[cfg(target_os = "macos")]
     {
         loop {
@@ -284,7 +258,7 @@ const ERTS_SCHED_SUSPEND_SLEEP_SPINCOUNT: u32 = 0;
 /// `sched_prep_spin_suspended`: publish SLEEPING|WAITING|SUSPENDED while SUSPENDED stays set;
 /// returns the flags seen when the scheduler is no longer suspended.
 // Port of erts/emulator/beam/erl_process.c:7366 (sched_prep_spin_suspended), OTP-29.1.1.
-pub(crate) fn sched_prep_spin_suspended(ssi: &ErtsSchedulerSleepInfo, xpct: u32) -> u32 {
+pub fn sched_prep_spin_suspended(ssi: &ErtsSchedulerSleepInfo, xpct: u32) -> u32 {
     let nflgs = ERTS_SSI_FLGS_SUSPENDED_WAIT;
     let mut xflgs = xpct;
     loop {
@@ -352,7 +326,7 @@ fn sched_set_suspended_sleeptype(ssi: &ErtsSchedulerSleepInfo) -> u32 {
 /// flags. A dirty scheduler (`normal_sched == 0`) passes no deadline and waits without a
 /// timeout; a normal one waits until its next timer at most.
 // Port of erts/emulator/beam/erl_process.c:7742 (suspend_scheduler_sleep), OTP-29.1.1.
-pub(crate) fn suspend_scheduler_sleep(ssi: &ErtsSchedulerSleepInfo, timeout_time: Option<Instant>) {
+pub fn suspend_scheduler_sleep(ssi: &ErtsSchedulerSleepInfo, timeout_time: Option<Instant>) {
     let flgs = sched_spin_suspended(ssi, ERTS_SCHED_SUSPEND_SLEEP_SPINCOUNT);
     if flgs == ERTS_SSI_FLGS_SUSPENDED_WAIT {
         let flgs = sched_set_suspended_sleeptype(ssi);
@@ -368,7 +342,7 @@ pub(crate) fn suspend_scheduler_sleep(ssi: &ErtsSchedulerSleepInfo, timeout_time
 /// `sched_resume_wake__`: clear SUSPENDED (and the sleep flags) and wake the scheduler if it
 /// slept.
 // Port of erts/emulator/beam/erl_process.c:7330 (sched_resume_wake__), OTP-29.1.1.
-pub(crate) fn sched_resume_wake(ssi: &ErtsSchedulerSleepInfo) {
+pub fn sched_resume_wake(ssi: &ErtsSchedulerSleepInfo) {
     let mut xflgs = ERTS_SSI_FLG_SLEEPING
         | ERTS_SSI_FLG_TSE_SLEEPING
         | ERTS_SSI_FLG_WAITING
@@ -379,7 +353,7 @@ pub(crate) fn sched_resume_wake(ssi: &ErtsSchedulerSleepInfo) {
             .compare_exchange(xflgs, 0, Ordering::SeqCst, Ordering::SeqCst)
         {
             Ok(oflgs) => {
-                erts_sched_finish_poke(ssi, oflgs, || {});
+                erts_sched_finish_poke(ssi, oflgs);
                 return;
             }
             Err(oflgs) => {
@@ -395,7 +369,7 @@ pub(crate) fn sched_resume_wake(ssi: &ErtsSchedulerSleepInfo) {
 /// `erts_atomic32_read_bset_mb(&ssi->flags, mask, set)`: replace the `mask` bits of the flags
 /// with `set` in one atomic step, returning the old flags.
 // Port of erts/include/internal/ethr_atomics.h (ethr_atomic32_read_bset_mb), OTP-29.1.1.
-pub(crate) fn ssi_flags_read_bset(ssi: &ErtsSchedulerSleepInfo, mask: u32, set: u32) -> u32 {
+pub fn ssi_flags_read_bset(ssi: &ErtsSchedulerSleepInfo, mask: u32, set: u32) -> u32 {
     let mut oflgs = ssi.flags.load(Ordering::Relaxed);
     loop {
         match ssi.flags.compare_exchange_weak(
@@ -430,16 +404,12 @@ fn ssi_flags_set_wake(ssi: &ErtsSchedulerSleepInfo) -> u32 {
 
 /// `erts_sched_finish_poke`: signal the primitive the scheduler sleeps on. `interrupt_poll`
 /// is `erts_check_io_interrupt(ssi->psi, 1)`.
-pub(crate) fn erts_sched_finish_poke(
-    ssi: &ErtsSchedulerSleepInfo,
-    flags: u32,
-    interrupt_poll: impl FnOnce(),
-) {
+fn erts_sched_finish_poke(ssi: &ErtsSchedulerSleepInfo, flags: u32) {
     match flags & ERTS_SSI_FLGS_SLEEP_TYPE {
-        ERTS_SSI_FLG_POLL_SLEEPING => interrupt_poll(),
+        ERTS_SSI_FLG_POLL_SLEEPING => ssi.erts_check_io_interrupt(true),
         // Thread progress blocking while poll sleeping: signal both.
         ERTS_SSI_FLGS_SLEEP_TYPE => {
-            interrupt_poll();
+            ssi.erts_check_io_interrupt(true);
             ssi.event.signal();
         }
         ERTS_SSI_FLG_TSE_SLEEPING => ssi.event.signal(),
@@ -448,16 +418,18 @@ pub(crate) fn erts_sched_finish_poke(
 }
 
 /// `ssi_wake`.
-pub(crate) fn ssi_wake(ssi: &ErtsSchedulerSleepInfo, interrupt_poll: impl FnOnce()) {
-    erts_sched_finish_poke(ssi, ssi_flags_set_wake(ssi), interrupt_poll);
+#[inline]
+pub fn ssi_wake(ssi: &ErtsSchedulerSleepInfo) {
+    erts_sched_finish_poke(ssi, ssi_flags_set_wake(ssi));
 }
 
 /// `erts_sched_poke`: wake the thread only if it sleeps, leaving WAITING as it is.
-pub(crate) fn erts_sched_poke(ssi: &ErtsSchedulerSleepInfo, interrupt_poll: impl FnOnce()) {
+#[inline]
+pub fn erts_sched_poke(ssi: &ErtsSchedulerSleepInfo) {
     std::sync::atomic::fence(Ordering::SeqCst);
     if ssi.flags.load(Ordering::Relaxed) & ERTS_SSI_FLG_SLEEPING != 0 {
         let flags = ssi.flags.fetch_and(!ERTS_SSI_FLGS_SLEEP, Ordering::SeqCst);
-        erts_sched_finish_poke(ssi, flags, interrupt_poll);
+        erts_sched_finish_poke(ssi, flags);
     }
 }
 

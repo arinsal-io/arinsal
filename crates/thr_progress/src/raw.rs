@@ -6,9 +6,578 @@
 //! `setup_nonblocking_pipe`) and `erts/include/internal/pthread/ethr_event.h` (`ethr_event_set__`).
 //! Every `unsafe` of the later-op links and Darwin event lives here.
 
-use std::cell::UnsafeCell;
-use std::ptr;
-use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
+use std::cell::{RefCell, UnsafeCell};
+use std::ffi::c_void;
+use std::ptr::{self, NonNull};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+use super::{
+    BC_FLG_NOT_BLOCKING, INTRNL, LFLG_NO_LEADER, MANAGED_OF, ManagedThread, Misc, Slot, TPD,
+    ThrPrgrData, ThrProgress, UNMANAGED_BLOCKING, UNMANAGED_TPD, UNMANAGED_WAKEUP_BM_BITS,
+    UnmanagedRefc, UnmanagedRegistration, UnmanagedTpd, UnmanagedWakeupData, VAL_WAITING,
+    WAKEUP_DATA_SIZE, WakeupData,
+};
+
+type Callback = unsafe fn(*mut c_void);
+
+/// The callback argument and function pointers copied into a thread-progress slot.
+// Port of erts/emulator/beam/erl_thr_progress.h (ErtsThrPrgrCallbacks), OTP-29.1.1.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct ErtsThrPrgrCallbacks {
+    /// The callback's thread-owned state.
+    pub arg: *mut c_void,
+    /// Wake the thread.
+    pub wakeup: Option<Callback>,
+    /// Publish that a managed thread is about to wait.
+    pub prepare_wait: Option<Callback>,
+    /// Wait until a managed thread is woken.
+    pub wait: Option<Callback>,
+    /// Finish a managed thread's wait.
+    pub finalize_wait: Option<Callback>,
+}
+
+impl ErtsThrPrgrCallbacks {
+    const EMPTY: Self = Self {
+        arg: ptr::null_mut(),
+        wakeup: None,
+        prepare_wait: None,
+        wait: None,
+        finalize_wait: None,
+    };
+
+    /// Build an unmanaged thread's wakeup record.
+    pub const fn unmanaged(arg: *mut c_void, wakeup: Callback) -> Self {
+        Self {
+            arg,
+            wakeup: Some(wakeup),
+            ..Self::EMPTY
+        }
+    }
+
+    fn wakeup(&self) {
+        // SAFETY: Registration establishes the callback and its argument's lifetime.
+        unsafe { self.wakeup.expect("registered wakeup")(self.arg) }
+    }
+
+    pub(super) fn prepare_wait(&self) {
+        // SAFETY: The registering thread supplied this callback for its own wait.
+        unsafe { self.prepare_wait.expect("registered prepare_wait")(self.arg) }
+    }
+
+    pub(super) fn wait(&self) {
+        // SAFETY: The registering thread supplied this callback for its own wait.
+        unsafe { self.wait.expect("registered wait")(self.arg) }
+    }
+
+    pub(super) fn finalize_wait(&self) {
+        // SAFETY: The registering thread supplied this callback for its own wait.
+        unsafe { self.finalize_wait.expect("registered finalize_wait")(self.arg) }
+    }
+}
+
+type CallbackSlot = UnsafeCell<ErtsThrPrgrCallbacks>;
+
+#[repr(C)]
+struct InternalHeader {
+    misc: Misc,
+    umrefc: [UnmanagedRefc; 2],
+    thr: *const Slot,
+    managed: WakeupTable<AtomicU32>,
+    unmanaged: WakeupTable<UnmanagedWakeupHeader>,
+}
+
+#[repr(C)]
+struct WakeupTable<Data> {
+    no: u32,
+    callbacks: *const CallbackSlot,
+    data: [*mut Data; WAKEUP_DATA_SIZE],
+}
+
+impl<Data> WakeupTable<Data> {
+    fn callback(&self, id: usize) -> *mut ErtsThrPrgrCallbacks {
+        assert!(id < self.no as usize);
+        // SAFETY: The callback region has exactly `no` initialized cells.
+        unsafe { (*self.callbacks.add(id)).get() }
+    }
+}
+
+#[repr(C)]
+struct UnmanagedWakeupHeader {
+    len: AtomicU32,
+    high_size: u32,
+    low_size: u32,
+    high: *const AtomicU32,
+    low: *const AtomicU32,
+}
+
+/// The cache-aligned allocation of `erts_thr_progress_init`, erl_thr_progress.c, OTP-29.1.1.
+pub(super) struct Internal {
+    base: NonNull<u8>,
+    layout: Layout,
+}
+
+// SAFETY: The allocation remains stable when its owner moves, and Drop owns every entry.
+unsafe impl Send for Internal {}
+// SAFETY: Each registrant writes its own callback record before publication. The unmanaged
+// argument is atomic once published. Other shared writes use atomics.
+unsafe impl Sync for Internal {}
+
+impl Internal {
+    pub(super) fn new(schedulers: usize, managed: usize, unmanaged: usize) -> Self {
+        let managed_count = u32::try_from(managed).expect("managed thread count fits in u32");
+        let unmanaged_count = u32::try_from(unmanaged).expect("unmanaged thread count fits in u32");
+        let schedulers = u32::try_from(schedulers).expect("scheduler count fits in u32");
+        let cache_aligned = |size| Layout::from_size_align(size, 64).unwrap().pad_to_align();
+        let callbacks_layout = Layout::array::<CallbackSlot>(managed + unmanaged).unwrap();
+        let managed_wakeup_stride =
+            cache_aligned(Layout::array::<AtomicU32>(managed + 1).unwrap().size()).size();
+        let low = unmanaged.div_ceil(UNMANAGED_WAKEUP_BM_BITS).max(1);
+        let high = low.div_ceil(UNMANAGED_WAKEUP_BM_BITS);
+        let unmanaged_wakeup_stride = cache_aligned(
+            Layout::new::<UnmanagedWakeupHeader>()
+                .extend(Layout::array::<AtomicU32>(high + low).unwrap())
+                .unwrap()
+                .0
+                .size(),
+        )
+        .size();
+
+        let (layout, thr) = Layout::new::<InternalHeader>()
+            .extend(Layout::array::<Slot>(managed).unwrap())
+            .unwrap();
+        let (layout, callbacks) = layout
+            .extend(cache_aligned(callbacks_layout.size()))
+            .unwrap();
+        let (layout, managed_wakeup) = layout
+            .extend(cache_aligned(managed_wakeup_stride * WAKEUP_DATA_SIZE))
+            .unwrap();
+        let (layout, unmanaged_wakeup) = layout
+            .extend(cache_aligned(unmanaged_wakeup_stride * WAKEUP_DATA_SIZE))
+            .unwrap();
+        let layout = layout.pad_to_align();
+
+        // SAFETY: The nonempty layout includes an aligned header even with no threads.
+        let base =
+            NonNull::new(unsafe { alloc(layout) }).unwrap_or_else(|| handle_alloc_error(layout));
+        let internal = Self { base, layout };
+        let thr = internal.at::<Slot>(thr);
+        let callbacks_ptr = internal.at::<CallbackSlot>(callbacks);
+        let managed_data = std::array::from_fn(|ix| {
+            internal.at::<AtomicU32>(managed_wakeup + ix * managed_wakeup_stride)
+        });
+        let unmanaged_data = std::array::from_fn(|ix| {
+            internal.at::<UnmanagedWakeupHeader>(unmanaged_wakeup + ix * unmanaged_wakeup_stride)
+        });
+        // SAFETY: The regions were laid out for these exact types and counts. No view has
+        // escaped. Each pointer is initialized before it can be read or dropped.
+        unsafe {
+            internal.at::<InternalHeader>(0).write(InternalHeader {
+                misc: Misc {
+                    lflgs: AtomicU32::new(LFLG_NO_LEADER),
+                    block_count: AtomicU32::new(BC_FLG_NOT_BLOCKING | managed_count),
+                    blocker_event: AtomicPtr::new(ptr::null_mut()),
+                    pref_wakeup_used: AtomicU32::new(0),
+                    managed_count: AtomicU32::new(0),
+                    managed_id: AtomicU32::new(schedulers),
+                    unmanaged_next: AtomicU32::new(0),
+                    chk_next_ix: 0,
+                    umrefc_waiting: std::sync::atomic::AtomicI32::new(-1),
+                    umrefc_current: AtomicU32::new(0),
+                },
+                umrefc: std::array::from_fn(|_| UnmanagedRefc(AtomicUsize::new(0))),
+                thr,
+                managed: WakeupTable {
+                    no: managed_count,
+                    callbacks: callbacks_ptr,
+                    data: managed_data,
+                },
+                unmanaged: WakeupTable {
+                    no: unmanaged_count,
+                    callbacks: callbacks_ptr.add(managed),
+                    data: unmanaged_data,
+                },
+            });
+            for id in 0..managed {
+                thr.add(id).write(Slot(AtomicU64::new(0)));
+            }
+            for id in 0..managed + unmanaged {
+                callbacks_ptr
+                    .add(id)
+                    .write(UnsafeCell::new(ErtsThrPrgrCallbacks::EMPTY));
+            }
+            for data in managed_data {
+                for index in 0..=managed {
+                    data.add(index).write(AtomicU32::new(0));
+                }
+            }
+            for header in unmanaged_data {
+                let bitmap = header.add(1).cast::<AtomicU32>();
+                header.write(UnmanagedWakeupHeader {
+                    len: AtomicU32::new(0),
+                    high_size: high as u32,
+                    low_size: low as u32,
+                    high: bitmap,
+                    low: bitmap.add(high),
+                });
+                for index in 0..high + low {
+                    bitmap.add(index).write(AtomicU32::new(0));
+                }
+            }
+        }
+        internal
+    }
+
+    fn at<T>(&self, offset: usize) -> *mut T {
+        self.base.as_ptr().wrapping_add(offset).cast()
+    }
+
+    fn header(&self) -> &InternalHeader {
+        // SAFETY: Offset zero is occupied by the initialized header for the allocation's life.
+        unsafe { &*self.at(0) }
+    }
+
+    pub(super) fn misc(&self) -> &Misc {
+        &self.header().misc
+    }
+
+    pub(super) fn umrefc(&self, ix: usize) -> &AtomicUsize {
+        &self.header().umrefc[ix].0
+    }
+
+    pub(super) fn confirmations(&self) -> &[Slot] {
+        let header = self.header();
+        // SAFETY: This region has one initialized Slot per managed thread.
+        unsafe { std::slice::from_raw_parts(header.thr, header.managed.no as usize) }
+    }
+
+    pub(super) fn managed_callbacks(&self, id: usize) -> &ErtsThrPrgrCallbacks {
+        let slot = self.header().managed.callback(id);
+        // SAFETY: The owner has copied its record, or the managed registration barrier
+        // has published it to the calling thread. The record is immutable from then on.
+        unsafe { &*slot }
+    }
+
+    // Port of erts/emulator/beam/erl_thr_progress.c (wakeup_managed), OTP-29.1.1.
+    pub(super) fn wakeup_managed(&self, id: usize) {
+        self.managed_callbacks(id).wakeup();
+    }
+
+    // Port of erts/emulator/beam/erl_thr_progress.c (wakeup_unmanaged), OTP-29.1.1.
+    pub(super) fn wakeup_unmanaged(&self, id: usize) {
+        let slot = self.header().unmanaged.callback(id);
+        // SAFETY: The registrant uses its initialized slot or has published it via the
+        // wakeup request bitmap. Only arg can change after that. Registration guarantees
+        // the callback can run with the loaded argument, including NULL after unregister.
+        unsafe {
+            let arg = AtomicPtr::from_ptr(&raw mut (*slot).arg).load(Ordering::Relaxed);
+            (*slot).wakeup.expect("registered wakeup")(arg);
+        }
+    }
+
+    pub(super) fn clear_unmanaged_callback_arg(&self, id: usize) {
+        let slot = self.header().unmanaged.callback(id);
+        // SAFETY: The pointer field is aligned for atomic pointer accesses and all accesses
+        // after the initial copy use that atomic representation.
+        unsafe {
+            AtomicPtr::from_ptr(&raw mut (*slot).arg).store(ptr::null_mut(), Ordering::Relaxed)
+        }
+    }
+
+    pub(super) fn managed_wakeup(&self, ix: usize) -> WakeupData<'_> {
+        let table = &self.header().managed;
+        let data = table.data[ix];
+        // SAFETY: The indexed region holds its atomic length followed by managed thread IDs.
+        unsafe {
+            WakeupData {
+                len: &*data,
+                id: std::slice::from_raw_parts(data.add(1), table.no as usize),
+            }
+        }
+    }
+
+    pub(super) fn unmanaged_wakeup(&self, ix: usize) -> UnmanagedWakeupData<'_> {
+        let data = self.header().unmanaged.data[ix];
+        // SAFETY: The indexed region holds an initialized header and both bitmap slices,
+        // and the header's pointers and lengths were set to those slices at initialization.
+        unsafe {
+            let header = &*data;
+            UnmanagedWakeupData {
+                len: &header.len,
+                high: std::slice::from_raw_parts(header.high, header.high_size as usize),
+                low: std::slice::from_raw_parts(header.low, header.low_size as usize),
+            }
+        }
+    }
+}
+
+impl Drop for Internal {
+    fn drop(&mut self) {
+        // SAFETY: We own the allocation and its fields have no drop glue.
+        unsafe { dealloc(self.base.as_ptr(), self.layout) }
+    }
+}
+
+/// Register a managed thread and wait for every managed callback record to be published.
+///
+/// # Safety
+/// The scheduler ID, when supplied, must uniquely belong to this thread in this domain.
+/// Cross-thread users of the callbacks must wait for managed registration to complete.
+/// The callbacks must accept their argument for as long as the domain can wake the thread.
+// Port of erts/emulator/beam/erl_thr_progress.c (erts_thr_progress_register_managed_thread),
+// OTP-29.1.1.
+pub unsafe fn register_managed_thread(
+    progress: &Arc<ThrProgress>,
+    scheduler_id: Option<usize>,
+    callbacks: ErtsThrPrgrCallbacks,
+    pref_wakeup: bool,
+    deep_sleeper: bool,
+) -> ManagedThread {
+    let misc = progress.intrnl.misc();
+    let id = if pref_wakeup && misc.pref_wakeup_used.swap(1, Ordering::Relaxed) == 0 {
+        0
+    } else if let Some(id) = scheduler_id {
+        id
+    } else {
+        misc.managed_id.fetch_add(1, Ordering::Relaxed) as usize + 1
+    };
+    assert!(id < progress.managed_no(), "too many managed threads");
+    let managed = ManagedThread(Rc::new(RefCell::new(ThrPrgrData {
+        progress: Arc::clone(progress),
+        id,
+        deep_sleeper,
+        is_blocking: UNMANAGED_BLOCKING.replace(0),
+        leader: false,
+        active: true,
+        confirmed: 0,
+        leader_current: VAL_WAITING,
+        leader_next: 0,
+        chk_next_ix: 0,
+        // erl_thr_progress.c (init_wakeup_request_array): no slot matches its index.
+        wakeup_request: std::array::from_fn(|ix| (ix as u64).wrapping_sub(1)),
+        leader_umrefc_waiting: -1,
+        leader_umrefc_current: 0,
+    })));
+    TPD.with(|tpd| {
+        assert!(
+            tpd.borrow_mut().replace(managed.clone()).is_none(),
+            "managed thread registered twice"
+        );
+    });
+    MANAGED_OF.with(|of| of.set(Arc::as_ptr(progress) as usize));
+    misc.lflgs.fetch_add(1, Ordering::Relaxed);
+
+    debug_assert!(callbacks.wakeup.is_some());
+    debug_assert!(callbacks.prepare_wait.is_some());
+    debug_assert!(callbacks.wait.is_some());
+    debug_assert!(callbacks.finalize_wait.is_some());
+    let slot = progress.intrnl.header().managed.callback(id);
+    // SAFETY: This thread owns its slot until it publishes the record via managed_count.
+    unsafe { slot.write(callbacks) };
+
+    callbacks.prepare_wait();
+    let count = misc.managed_count.fetch_add(1, Ordering::AcqRel) as usize + 1;
+    if count != progress.managed_no() {
+        loop {
+            callbacks.wait();
+            callbacks.prepare_wait();
+            if misc.managed_count.load(Ordering::Acquire) as usize == progress.managed_no() {
+                break;
+            }
+        }
+    } else {
+        for registered_id in 0..count {
+            if registered_id != id {
+                progress.wakeup_managed(registered_id);
+            }
+        }
+    }
+    callbacks.finalize_wait();
+    managed
+}
+
+/// Register a managed thread without scheduler data in the process thread-progress domain.
+///
+/// # Safety
+/// The callback lifetime and publication requirements of [`register_managed_thread`] apply.
+pub unsafe fn erts_thr_progress_register_managed_thread(
+    callbacks: ErtsThrPrgrCallbacks,
+    pref_wakeup: bool,
+    deep_sleeper: bool,
+) {
+    let progress = INTRNL.get().expect("thread progress initialized");
+    // SAFETY: There is no scheduler ID. The caller supplies valid callbacks and argument.
+    unsafe { register_managed_thread(progress, None, callbacks, pref_wakeup, deep_sleeper) };
+}
+
+/// Register an unmanaged thread in a thread-progress domain.
+///
+/// # Safety
+/// The wakeup function must accept its argument concurrently, and must accept null after
+/// unregistration. The argument must stay valid for any wakeup already in flight.
+// Port of erts/emulator/beam/erl_thr_progress.c (erts_thr_progress_register_unmanaged_thread),
+// OTP-29.1.1.
+pub unsafe fn register_unmanaged_thread(
+    progress: &Arc<ThrProgress>,
+    callbacks: ErtsThrPrgrCallbacks,
+) -> UnmanagedRegistration {
+    assert!(TPD.with(|tpd| tpd.borrow().is_none()));
+    assert!(UNMANAGED_TPD.with(|tpd| tpd.borrow().is_none()));
+    let id = progress
+        .intrnl
+        .misc()
+        .unmanaged_next
+        .fetch_add(1, Ordering::Relaxed) as usize;
+    let slot = progress.intrnl.header().unmanaged.callback(id);
+    UNMANAGED_TPD.with(|tpd| {
+        *tpd.borrow_mut() = Some(UnmanagedTpd {
+            progress: Arc::clone(progress),
+            id,
+            wakeup_request: std::array::from_fn(|ix| (ix as u64).wrapping_sub(1)),
+        });
+    });
+    debug_assert!(callbacks.wakeup.is_some());
+    // SAFETY: Unmanaged IDs are assigned once. Only the owning thread can publish a
+    // request for this slot, after the copy.
+    unsafe { slot.write(callbacks) };
+    UnmanagedRegistration {
+        progress: Arc::clone(progress),
+        id,
+        _same_thread: std::marker::PhantomData,
+    }
+}
+
+/// Register an unmanaged thread in the process thread-progress domain.
+///
+/// # Safety
+/// The callback lifetime requirements of [`register_unmanaged_thread`] apply.
+pub unsafe fn erts_thr_progress_register_unmanaged_thread(
+    callbacks: ErtsThrPrgrCallbacks,
+) -> UnmanagedRegistration {
+    let progress = INTRNL.get().expect("thread progress initialized");
+    // SAFETY: The caller supplies a valid wakeup function and argument for this registration.
+    unsafe { register_unmanaged_thread(progress, callbacks) }
+}
+
+#[cfg(test)]
+pub(super) mod test_registrations {
+    use super::*;
+    use crate::ThreadEvent;
+    use crate::tests::{Probe, UNREGISTERED_WAKEUP};
+    use std::sync::atomic::AtomicBool;
+
+    pub(crate) fn register_event(
+        progress: &Arc<ThrProgress>,
+        id: Option<usize>,
+        pref_wakeup: bool,
+    ) -> ManagedThread {
+        unsafe fn wakeup(arg: *mut c_void) {
+            // SAFETY: The argument is the registered thread's permanent event.
+            unsafe { &*arg.cast::<ThreadEvent>() }.signal();
+        }
+        unsafe fn wait(arg: *mut c_void) {
+            // SAFETY: The argument is the registered thread's permanent event.
+            unsafe { &*arg.cast::<ThreadEvent>() }.wait();
+        }
+        let event = Box::leak(Box::new(ThreadEvent::new()));
+        let callbacks = ErtsThrPrgrCallbacks {
+            arg: ptr::from_ref(event).cast_mut().cast(),
+            wakeup: Some(wakeup),
+            prepare_wait: Some(|_| {}),
+            wait: Some(wait),
+            finalize_wait: Some(|_| {}),
+        };
+        // SAFETY: Tests give every thread its own slot, and the event outlives the domain.
+        unsafe { register_managed_thread(progress, id, callbacks, pref_wakeup, false) }
+    }
+
+    pub(crate) fn register_probe(
+        progress: &Arc<ThrProgress>,
+        probe: &'static Probe,
+        id: Option<usize>,
+        pref_wakeup: bool,
+    ) -> ManagedThread {
+        unsafe fn wakeup(arg: *mut c_void) {
+            // SAFETY: The argument is the permanent probe supplied at registration.
+            unsafe { &*arg.cast::<Probe>() }.event.signal();
+        }
+        unsafe fn wait(arg: *mut c_void) {
+            // SAFETY: The argument is the permanent probe supplied at registration.
+            let probe = unsafe { &*arg.cast::<Probe>() };
+            probe.waiting.send(()).unwrap();
+            probe.event.wait();
+        }
+        let callbacks = ErtsThrPrgrCallbacks {
+            arg: ptr::from_ref(probe).cast_mut().cast(),
+            wakeup: Some(wakeup),
+            prepare_wait: Some(|_| {}),
+            wait: Some(wait),
+            finalize_wait: Some(|_| {}),
+        };
+        // SAFETY: Tests give every thread its own slot, and the probe outlives the domain.
+        unsafe { register_managed_thread(progress, id, callbacks, pref_wakeup, true) }
+    }
+
+    pub(crate) fn register_unmanaged_probe(
+        progress: &Arc<ThrProgress>,
+        woke: &'static AtomicBool,
+    ) -> UnmanagedRegistration {
+        unsafe fn wakeup(arg: *mut c_void) {
+            // SAFETY: The argument is null or the permanent test flag.
+            if let Some(woke) = unsafe { arg.cast::<AtomicBool>().as_ref() } {
+                woke.store(true, Ordering::SeqCst);
+            } else {
+                UNREGISTERED_WAKEUP.store(true, Ordering::Relaxed);
+            }
+        }
+        let callbacks =
+            ErtsThrPrgrCallbacks::unmanaged(ptr::from_ref(woke).cast_mut().cast(), wakeup);
+        // SAFETY: The flag outlives outstanding wakeups and wakeup handles null.
+        unsafe { register_unmanaged_thread(progress, callbacks) }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn internal_regions_use_erts_cache_line_boundaries() {
+    let internal = Internal::new(16, 31, 1025);
+    let header = internal.header();
+    let base = internal.base.as_ptr().addr();
+    let end = base + internal.layout.size();
+    let regions = [
+        std::ptr::from_ref(&header.misc).addr(),
+        std::ptr::from_ref(&header.umrefc[0]).addr(),
+        std::ptr::from_ref(&header.umrefc[1]).addr(),
+        header.thr.addr(),
+        header.managed.callbacks.addr(),
+        header.managed.data[0].addr(),
+        header.managed.data[1].addr(),
+        header.managed.data[2].addr(),
+        header.managed.data[3].addr(),
+        header.unmanaged.data[0].addr(),
+        header.unmanaged.data[1].addr(),
+        header.unmanaged.data[2].addr(),
+        header.unmanaged.data[3].addr(),
+    ];
+    assert!(
+        regions
+            .iter()
+            .all(|addr| (*addr % 64 == 0) && (base..end).contains(addr))
+    );
+    assert!(regions.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(
+        internal
+            .confirmations()
+            .iter()
+            .all(|slot| std::ptr::from_ref(slot).addr() % 64 == 0)
+    );
+    similar_asserts::assert_eq!(internal.managed_wakeup(0).id.len(), 31);
+    similar_asserts::assert_eq!(internal.unmanaged_wakeup(0).high.len(), 2);
+    similar_asserts::assert_eq!(internal.unmanaged_wakeup(0).low.len(), 33);
+}
 
 #[cfg(target_os = "macos")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
