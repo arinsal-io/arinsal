@@ -5,9 +5,7 @@
 
 use super::*;
 use arinsal_beam::BeamFile;
-use arinsal_beamasm::{
-    beam_asm_global::BeamGlobalAssembler, dispatch::CompareHelpers, guard::CompareShared,
-};
+use arinsal_beamasm::{beam_asm_global::BeamGlobalAssembler, guard::CompareShared};
 use arinsal_beamjit::{ModuleEnv, compile_parsed_module_with_options};
 use arinsal_etf::BigInt;
 use arinsal_term::{Term, TermBuilder, VecHeap, from_owned, global_atoms};
@@ -167,66 +165,6 @@ fn global_assembler() -> Option<&'static arinsal_beamasm::beam_asm_global::BeamG
                     sig_qs_save: crate::PROCESS_SIGQ_SAVE_OFFSET as u32,
                     message_term: crate::ERTS_MESSAGE_TERM_OFFSET as u32,
                     def_arg_reg5: crate::PROCESS_DEF_ARG_REG5_OFFSET as u32,
-                },
-                crate::erl_gc::erts_garbage_collect_nobump as *const () as usize,
-                crate::beam_common::handle_error as *const () as usize,
-                crate::beam_common::erts_sanitize_freason as *const () as usize,
-                crate::receive::erts_proc_sig_receive_helper,
-                crate::beam_jit_common::beam_jit_decode_dist,
-                crate::beam_jit_common::beam_jit_wait_unlocked,
-                crate::beam_jit_common::beam_jit_wait_locked,
-                arinsal_beamasm::dispatch::DispatchRuntimeHelpers {
-                    light_bif_gc: crate::raw::gc_ffi::erts_gc_after_bif_call_lhf as *const ()
-                        as usize,
-                    save_calls_export: crate::native_helpers::arinsal_beamasm_save_calls_export
-                        as *const () as usize,
-                    unloaded_fun: crate::native_helpers::arinsal_beamasm_fun_resolver as *const ()
-                        as usize,
-                    save_calls_fun: crate::fun_dispatch::arinsal_beamasm_save_calls_fun as *const ()
-                        as usize,
-                    compare: CompareHelpers {
-                        eq: crate::utils::eq as *const () as usize,
-                        cmp_atoms: crate::native_hooks::erts_cmp_atoms as *const () as usize,
-                        cmp_compound: crate::native_hooks::erts_cmp_compound as *const () as usize,
-                    },
-                    line_breakpoint: arinsal_beamasm::dispatch::LineBreakpointHelpers {
-                        prepare_call:
-                            crate::raw::line_breakpoint::arinsal_beamasm_line_breakpoint_prepare
-                                as *const () as usize,
-                        cleanup:
-                            crate::raw::line_breakpoint::arinsal_beamasm_line_breakpoint_cleanup
-                                as *const () as usize,
-                    },
-                    call_error_handler: crate::beam_common::call_error_handler_abi as *const ()
-                        as usize,
-                    beam_jit_call_nif: crate::beam_jit_common::beam_jit_call_nif as *const ()
-                        as usize,
-                    beam_jit_call_bif: crate::beam_jit_common::beam_jit_call_bif as *const ()
-                        as usize,
-                    add_stacktrace: crate::beam_common::add_stacktrace as *const () as usize,
-                    erts_call_nif_early: crate::natives::nif::erts_call_nif_early as *const ()
-                        as usize,
-                    erts_generic_breakpoint: crate::trace_bp::erts_generic_breakpoint as *const ()
-                        as usize,
-                    erts_printable_return_address:
-                        crate::beam_jit_common::erts_printable_return_address as *const () as usize,
-                },
-                arinsal_beamasm::beam_asm_global::ProcessMainRuntime {
-                    schedule: arinsal_beamasm::rt::erts_schedule as *const () as usize,
-                    copy_in_registers: arinsal_beamasm::rt::copy_in_registers as *const () as usize,
-                    copy_out_registers: arinsal_beamasm::rt::copy_out_registers as *const ()
-                        as usize,
-                    psd_get: arinsal_beamasm::rt::erts_psd_get as *const () as usize,
-                    check_monitor_long_schedule: arinsal_beamasm::rt::check_monitor_long_schedule
-                        as *const () as usize,
-                    timestamp_millis: arinsal_beamasm::rt::erts_timestamp_millis as *const ()
-                        as usize,
-                    system_monitor_long_schedule: std::ptr::from_ref(
-                        &arinsal_beamasm::rt::erts_system_monitor_long_schedule,
-                    ) as usize,
-                    active_code_index: std::ptr::from_ref(
-                        &arinsal_beamasm::rt::the_active_code_index,
-                    ) as usize,
                 },
             )
             .ok()
@@ -1052,18 +990,13 @@ impl ModuleEnv for VmModuleEnv<'_> {
             .bif_fragments()
     }
     fn compare_shared(&self) -> CompareShared {
-        let mut shared =
-            global_assembler().map_or(CompareShared::default(), |fragments| CompareShared {
-                eq_exact: fragments.bif_is_eq_exact_shared(),
-                ne_exact: fragments.bif_is_ne_exact_shared(),
-                arith: fragments.arith_compare_shared(),
-                element_guard: fragments.bif_element_guard_shared(),
-                eq_exact_list: fragments.is_eq_exact_list_shared(),
-                eq: 0,
-            });
-        // The general path of `=:=` / `=/=` calls `eq` directly, with or without fragments.
-        shared.eq = crate::utils::eq as *const () as usize;
-        shared
+        global_assembler().map_or(CompareShared::default(), |fragments| CompareShared {
+            eq_exact: fragments.bif_is_eq_exact_shared(),
+            ne_exact: fragments.bif_is_ne_exact_shared(),
+            arith: fragments.arith_compare_shared(),
+            element_guard: fragments.bif_element_guard_shared(),
+            eq_exact_list: fragments.is_eq_exact_list_shared(),
+        })
     }
     fn call_bif_shared_fragment(&self) -> usize {
         global_assembler().map_or(0, BeamGlobalAssembler::call_bif_shared)
@@ -1074,11 +1007,6 @@ impl ModuleEnv for VmModuleEnv<'_> {
     }
     fn bif_export_number(&self, module: u32, function: u32, arity: u32) -> Result<i32, String> {
         super::bif_export_number(module, function, arity)
-    }
-    fn map_runtime(&self) -> arinsal_beamasm::map::MapRuntime {
-        global_assembler()
-            .map(BeamGlobalAssembler::map_runtime)
-            .unwrap_or_default()
     }
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:110-151 (i_bif*: `mov ARG, bif->f`) and
     // jit/asm_load.c:532-547 (`stp->bif_imports[i]->f`), OTP-29.1.1: the BIF function is bound
@@ -1101,9 +1029,6 @@ impl ModuleEnv for VmModuleEnv<'_> {
             .map(raw_word)
             .map_err(|error| format!("binary literal: {error:?}"))
     }
-    fn fun_resolver(&self) -> arinsal_beamasm::fun::FunResolver {
-        crate::native_helpers::arinsal_beamasm_fun_resolver
-    }
     fn catch_end_shared(&self) -> usize {
         global_assembler()
             .expect("global fragments are initialized")
@@ -1111,39 +1036,6 @@ impl ModuleEnv for VmModuleEnv<'_> {
     }
     fn big_to_float_helper(&self) -> arinsal_beamasm::float::BigToFloat {
         crate::big::big_to_double
-    }
-    fn receive_hooks(&self) -> arinsal_beamasm::receive::ReceiveHooks {
-        arinsal_beamasm::receive::ReceiveHooks {
-            recv_marker_reserve: crate::receive::erts_msgq_recv_marker_insert,
-            recv_marker_bind: crate::receive::erts_msgq_recv_marker_bind,
-            recv_marker_clear: crate::receive::erts_msgq_recv_marker_clear,
-            recv_marker_use: crate::receive::erts_msgq_recv_marker_set_save,
-            loop_rec_shared: global_assembler().map_or(
-                0,
-                arinsal_beamasm::beam_asm_global::BeamGlobalAssembler::loop_rec_shared,
-            ),
-            remove_message: crate::beam_jit_common::beam_jit_remove_message,
-            set_save_next: crate::receive::erts_msgq_set_save_next,
-            wait_unlocked_shared: global_assembler().map_or(
-                0,
-                arinsal_beamasm::beam_asm_global::BeamGlobalAssembler::wait_unlocked_shared,
-            ),
-            wait_locked_shared: global_assembler().map_or(
-                0,
-                arinsal_beamasm::beam_asm_global::BeamGlobalAssembler::wait_locked_shared,
-            ),
-            take_receive_lock: crate::beam_jit_common::beam_jit_take_receive_lock,
-            wait_timeout: crate::beam_jit_common::beam_jit_wait_timeout,
-            timeout_locked: crate::beam_jit_common::beam_jit_timeout_locked,
-            timeout: crate::beam_jit_common::beam_jit_timeout,
-        }
-    }
-    fn apply_runtime(&self) -> arinsal_beamasm::misc::ApplyRuntime {
-        let fragments = global_assembler();
-        arinsal_beamasm::misc::ApplyRuntime {
-            apply_fun_shared: fragments.map_or(0, BeamGlobalAssembler::apply_fun_shared),
-            fun_resolver: crate::native_helpers::arinsal_beamasm_fun_resolver,
-        }
     }
 }
 

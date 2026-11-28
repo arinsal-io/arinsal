@@ -18,6 +18,7 @@ bench-alloc-count = []
 
 [dependencies]
 arinsal_alloc = { path = "../alloc" }
+arinsal_erts_process = { path = "../erts_process" }
 arinsal_spec.workspace = true
 arinsal_beam.workspace = true
 arinsal_etf.workspace = true

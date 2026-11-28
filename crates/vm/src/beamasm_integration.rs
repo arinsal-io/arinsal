@@ -315,16 +315,6 @@ fn lambda_literal<'a>(
     Ok((&mut literals[index], arity))
 }
 
-/// The address a process saving calls continues with after recording the call of the export
-/// with `identity`: the export's address in its node's active code index.
-// Port of erts/emulator/beam/jit/arm/instr_call.cpp:141-147 (emit_dispatch_save_calls_export:
-// "Keep going with the actual code index"), OTP-29.1.1.
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn save_calls_continuation(export: &'static arinsal_term::ExportEntry) -> usize {
-    let active = crate::code_ix::global().active();
-    export.address(active)
-}
-
 /// Publishes `Export.is_bif_traced` on every slot of `module:function/arity`.
 // Port of erts/emulator/beam/beam_bp.c:360-375 (consolidate_export_bp_data), OTP-29.1.1.
 pub(crate) fn set_bif_traced(module: &str, function: &str, arity: u32, traced: bool) {

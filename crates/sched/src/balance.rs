@@ -96,6 +96,11 @@ pub(crate) struct RunQueueBalance {
     /// Migration info flags (`ERTS_RUNQ_FLGS_MIGRATION_INFO` part of `rq->flags`).
     pub(crate) flags: AtomicU32,
     pub(crate) check_balance_reds: AtomicI64,
+    /// `rq->procs.reductions`: the actual reductions of the process slices this run queue's
+    /// scheduler ran (port tasks excluded, as erts_get_total_reductions reads it).
+    procs_reductions: AtomicU64,
+    /// `rq->procs.context_switches`.
+    context_switches: AtomicU64,
     /// The scheduler of this run queue sleeps waiting for work (`rq->waiting`).
     pub(crate) waiting: AtomicBool,
     /// The global `no_empty_run_queues` of a normal run queue; `None` for a dirty one, which
@@ -161,6 +166,8 @@ impl RunQueueBalance {
             total_max_len: AtomicI32::new(0),
             flags: AtomicU32::new(FLG_NONEMPTY),
             check_balance_reds: AtomicI64::new(CALL_CHECK_BALANCE_REDS),
+            procs_reductions: AtomicU64::new(0),
+            context_switches: AtomicU64::new(0),
             waiting: AtomicBool::new(false),
             no_empty_run_queues,
         }
@@ -308,6 +315,39 @@ impl RunQueueBalance {
             c.load(Ordering::Relaxed).wrapping_sub(reds),
             Ordering::Relaxed,
         );
+    }
+
+    /// The run-queue part of ERTS_PROC_REDUCTIONS_EXECUTED: `rq->procs.reductions += areds`,
+    /// `rq->procs.prio_info[prio].reds += reds`, `rq->check_balance_reds -= reds`; plain
+    /// stores of the owning scheduler, as [`Self::reductions_executed`].
+    // Port of erts/emulator/beam/erl_process.h:529-534 (ERTS_PROC_REDUCTIONS_EXECUTED),
+    // OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn proc_reductions_executed(&self, prio: usize, reds: u32, areds: u32) {
+        let r = &self.procs_reductions;
+        r.store(
+            r.load(Ordering::Relaxed).wrapping_add(u64::from(areds)),
+            Ordering::Relaxed,
+        );
+        self.reductions_executed(prio, i64::from(reds));
+    }
+
+    /// `rq->procs.context_switches++` by the owning scheduler.
+    // Port of erts/emulator/beam/erl_process.c:10176 (erts_schedule), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn inc_context_switches(&self) {
+        let c = &self.context_switches;
+        c.store(c.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
+    }
+
+    /// `rq->procs.reductions`, read by erts_get_total_reductions.
+    pub(crate) fn procs_reductions(&self) -> u64 {
+        self.procs_reductions.load(Ordering::Relaxed)
+    }
+
+    /// `rq->procs.context_switches`, read by erts_get_total_context_switches.
+    pub(crate) fn context_switches(&self) -> u64 {
+        self.context_switches.load(Ordering::Relaxed)
     }
 
     /// Port of erts/emulator/beam/erl_process.c:4226 (resume_run_queue statistics reset),
@@ -671,6 +711,8 @@ impl<T: Task> Balance<T> {
     /// Port of erts/emulator/beam/erl_process.c:4894 (check_balance), OTP-29.1.1.
     ///
     /// `c_rq` is the run queue whose scheduler ran out of balance reductions.
+    // Out of line, as check_balance is in erts: erts_schedule's loop keeps only its own state live.
+    #[inline(never)]
     pub(crate) fn check_balance(&self, c_rq: usize) {
         if self.checking_balance.swap(true, Ordering::AcqRel) {
             self.rqs[c_rq]

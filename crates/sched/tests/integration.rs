@@ -1074,6 +1074,35 @@ fn progress_slot_releases_after_thread_progress() {
     assert_eq!(Arc::strong_count(&value), 1);
 }
 
+/// A port's table reference goes through the eager later op of `begin_port_cleanup`
+/// (erl_port_task.c `erts_schedule_thr_prgr_later_op(release_port, ...)`): it is released
+/// after thread progress like any slot reference, without a cleanup-op size.
+#[test]
+fn progress_slot_release_port_after_thread_progress() {
+    use arinsal_sched::ProgressSlot;
+    let sched = start_scheduler::<Idle>(Config {
+        workers: 2,
+        max_processes: 16,
+        ..Config::default()
+    });
+    let progress = sched.progress();
+    let slot = ProgressSlot::<u32>::new();
+    let value = Arc::new(9u32);
+    slot.store(Arc::clone(&value));
+    let taken = slot.take_release_port(&sched).unwrap();
+    assert_eq!(*taken, 9);
+    assert!(!slot.is_occupied());
+    assert!(slot.with(&progress, false, |value| *value).is_none());
+    drop(taken);
+    let pid = sched.spawn(Idle { id: 0 }).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Arc::strong_count(&value) != 1 && Instant::now() < deadline {
+        sched.send(pid, pid, ()).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(Arc::strong_count(&value), 1);
+}
+
 #[test]
 fn wait_timer_keeps_its_position_across_reentry() {
     // A receive timer set once (erts' F_INSLPQUEUE) keeps its wheel position when a

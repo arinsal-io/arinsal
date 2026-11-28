@@ -1,7 +1,7 @@
 //! Intrusive per-priority lists and the published migration path block.
 //!
 //! Port of erts/emulator/beam/erl_process.h (`ErtsRunPrioQueue` { first, last } and
-//! `Process.next/prev`) and erl_process.c (`enqueue_process_internal`, `dequeue_process`,
+//! `Process.next`, a singly linked list) and erl_process.c (`enqueue_process_internal`, `dequeue_process`,
 //! `unqueue_process`, the `ERTS_PSFLG_PROXY` entries made by `active_sys_enqueue`), OTP-29.1.1.
 //!
 //! A node is either a process (links in `Process.rq_link`; `IN_RUNQ` lives in the process state word) or a
@@ -325,12 +325,11 @@ impl Drop for MigrationPaths {
 /// Tag bit of a node address that names a [`Proxy`].
 const PROXY: usize = 1;
 
-/// The `next`/`prev` links and queue state in a process (or proxy). Relaxed atomics: all
-/// accesses are under the run queue lock, which orders them.
+/// The `next` link (`Process.next`, erl_process.h:1104) and queue state in a process (or
+/// proxy). Relaxed atomics: all accesses are under the run queue lock, which orders them.
 #[derive(Default)]
 pub(crate) struct RqLink {
     next: AtomicUsize,
-    prev: AtomicUsize,
     /// `Process.schedule_count`.
     schedule_count: AtomicU8,
     /// `ERTS_PSFLGS_GET_PRQ_PRIO` of the entry: the priority its run queue length counts.
@@ -575,9 +574,6 @@ impl<T: Task> ProcessChain<T> {
         self.first = next;
         if next == 0 {
             self.last = 0;
-        } else {
-            // SAFETY: next is the new head of this exclusively owned chain.
-            unsafe { with_node::<T, _>(next, |link, _| link.prev.store(0, Ordering::Relaxed)) };
         }
         self.counts[usize::from(prio)] -= 1;
         Some(node_into_scheduled::<T>(
@@ -729,7 +725,6 @@ impl<T: Task> Lists<T> {
         unsafe {
             with_node::<T, _>(node, |link, _| {
                 link.next.store(0, Ordering::Relaxed);
-                link.prev.store(prev, Ordering::Relaxed);
                 link.schedule_count.store(schedule_count, Ordering::Relaxed);
                 link.prio.store(prio, Ordering::Relaxed);
             });
@@ -764,8 +759,6 @@ impl<T: Task> Lists<T> {
             }
             if next == 0 {
                 self.last[queue] = prev;
-            } else {
-                with_node::<T, _>(next, |link, _| link.prev.store(prev, Ordering::Relaxed));
             }
         }
         node_into_scheduled::<T>(node, queue, schedule_count, prio, self.counted)
@@ -799,14 +792,10 @@ impl<T: Task> Lists<T> {
             return false;
         }
         let last = self.last[queue];
-        // SAFETY: `node`, `next`, `last` are nodes of this list; the caller holds the lock.
+        // SAFETY: `node` and `last` are nodes of this list; the caller holds the lock.
         unsafe {
-            with_node::<T, _>(next, |link, _| link.prev.store(0, Ordering::Relaxed));
             with_node::<T, _>(last, |link, _| link.next.store(node, Ordering::Relaxed));
-            with_node::<T, _>(node, |link, _| {
-                link.next.store(0, Ordering::Relaxed);
-                link.prev.store(last, Ordering::Relaxed);
-            });
+            with_node::<T, _>(node, |link, _| link.next.store(0, Ordering::Relaxed));
         }
         self.first[queue] = next;
         self.last[queue] = node;
@@ -877,13 +866,8 @@ impl<T: Task> Lists<T> {
                     }
                     if next == 0 {
                         self.last[queue] = prev;
-                    } else {
-                        with_node::<T, _>(next, |link, _| link.prev.store(prev, Ordering::Relaxed));
                     }
-                    with_node::<T, _>(node, |link, _| {
-                        link.prev.store(chain.last, Ordering::Relaxed);
-                        link.next.store(0, Ordering::Relaxed);
-                    });
+                    with_node::<T, _>(node, |link, _| link.next.store(0, Ordering::Relaxed));
                     if chain.last == 0 {
                         chain.first = node;
                     } else {
@@ -919,7 +903,6 @@ impl<T: Task> Lists<T> {
         // SAFETY: chain exclusively owns its detached nodes, this list is protected by the
         // thief's run-queue mutex, and neither chain nor list has another writer.
         unsafe {
-            with_node::<T, _>(first, |link, _| link.prev.store(prev, Ordering::Relaxed));
             if prev == 0 {
                 self.first[queue] = first;
             } else {

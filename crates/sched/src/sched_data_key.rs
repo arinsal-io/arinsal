@@ -9,7 +9,8 @@
 
 mod raw;
 
-pub(crate) use raw::with_head;
+pub(crate) use arinsal_erts_process::with_head;
+pub(crate) use raw::SchedulerSlot;
 pub use raw::{ProcSchedData, SchedDataAddr};
 
 use crate::{ErtsSchedulerData, SchedulerType, Task};
@@ -47,7 +48,7 @@ pub fn erts_get_scheduler_data<T: Task, R>(
 // Port of erts/emulator/beam/erl_process.h:2649-2657, OTP-29.1.1.
 #[inline]
 pub fn erts_get_scheduler_id() -> usize {
-    raw::with_head(|esdp| {
+    with_head(|esdp| {
         if esdp.sched_type == SchedulerType::Normal {
             esdp.worker.map_or(0, |worker| worker + 1)
         } else {

@@ -10,6 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+arinsal_erts_process = { path = "../erts_process" }
 arinsal_thr_progress.workspace = true
 libc = "0.2"
 parking_lot = "0.12.5"

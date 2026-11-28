@@ -20,7 +20,7 @@ use arinsal_term::Atom;
 
 use crate::thr_progress::ErtsThrPrgrLaterOp;
 use crate::{
-    ErtsSchedulerData, ProcRef, Scheduler, Task, TimerCallback,
+    ProcRef, Scheduler, Task, TimerCallback,
     thr_progress::{ManagedThread, ThrProgress},
     twheel::TWheelTimer,
 };
@@ -256,8 +256,8 @@ impl<T: Task> Scheduler<T> {
     pub fn erts_debug_bif_timer_foreach<R>(&self, f: impl Fn(&T::Message) -> R) -> Vec<R> {
         let mut results = Vec::new();
         self.with_thread_progress_blocked(|| {
-            for slot in &self.inner.scheduler_data {
-                let esdp = slot.load(Ordering::Acquire);
+            for slot in self.inner.scheduler_data {
+                let esdp = slot.get();
                 // SAFETY: the scheduler keeps its published data alive and has stopped
                 // mutating its service for the duration of the thread progress block.
                 let esdp = unsafe { esdp.as_ref() };
@@ -1319,12 +1319,12 @@ pub(crate) fn handle_canceled_queue<T: Task>(
 
 // Port of erts/emulator/beam/erl_hl_timer.c:1769-1775 (queue_canceled_timer), OTP-29.1.1.
 pub(crate) fn queue_canceled_timer<T: Task>(
-    scheduler_data: &AtomicPtr<ErtsSchedulerData<T>>,
+    scheduler_data: &crate::SchedulerSlot<T>,
     source_scheduler_no: usize,
     rsched_id: usize,
     timer: TimerPtr<T>,
 ) -> bool {
-    let target = scheduler_data.load(Ordering::Acquire);
+    let target = scheduler_data.get();
     assert!(
         !target.is_null(),
         "the timer's scheduler data is initialized"

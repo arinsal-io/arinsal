@@ -298,8 +298,6 @@ pub struct BeamModuleAssembler {
     /// Whether this host can execute AArch64 Large System Extension atomics.
     coverage_lse: bool,
     catch_patches: Vec<(usize, Label)>,
-    /// Shared `call_fun` error handler and its resolver, bound in `finalize` when used.
-    call_fun_error_stub: Option<(Label, usize)>,
     /// Module-local dispatch stubs for process-wide executable fragments.
     /// Shared fragment call targets in first-use order: the stubs are emitted in that order, so
     /// the layout does not depend on hash order.
@@ -605,7 +603,6 @@ impl BeamModuleAssembler {
             function_arity: 0,
             coverage_lse: has_lse_at_runtime(),
             catch_patches: Vec::new(),
-            call_fun_error_stub: None,
             dispatch_fragments: Vec::new(),
             yield_stubs: Vec::new(),
             yield_fragments: crate::beam_asm_global::YieldEntries::default(),
@@ -950,7 +947,7 @@ impl BeamModuleAssembler {
     }
 
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:724, OTP-29.1.1.
-    fn fragment_label(&mut self, target: usize) -> Label {
+    pub(super) fn fragment_label(&mut self, target: usize) -> Label {
         match self
             .dispatch_fragments
             .iter()
@@ -2315,29 +2312,11 @@ impl BeamModuleAssembler {
         Ok(())
     }
 
-    /// `b raise_exception_null_exp` with x30 already holding the error address (a shared
-    /// fragment that was `bl`-called from the raising instruction).
-    // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:288-292
-    // (emit_raise_exception_null_exp), OTP-29.1.1.
-    pub(super) fn branch_error_from_lr(&mut self) -> Result<(), ModuleError> {
-        self.fragment_branch(self.yield_fragments.raise_exception_null_exp)
-    }
-
     /// `b raise_exception` with x30 holding the error address and ARG4 the BIF MFA.
     // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:294-298 (emit_raise_exception),
     // OTP-29.1.1.
     pub(super) fn branch_error_from_lr_preserving_bif(&mut self) -> Result<(), ModuleError> {
         self.fragment_branch(self.yield_fragments.raise_exception)
-    }
-
-    /// The module's shared `call_fun` error handler (`handle_call_fun_error`).
-    pub(super) fn call_fun_error_label(&mut self, helper: usize) -> Label {
-        if let Some((label, _)) = self.call_fun_error_stub {
-            return label;
-        }
-        let label = self.code.new_label();
-        self.call_fun_error_stub = Some((label, helper));
-        label
     }
 
     /// `emit_enter_runtime; runtime_call(helper, c_p, args...); emit_leave_runtime`: the
@@ -2526,10 +2505,6 @@ impl BeamModuleAssembler {
         self.flush_yield_stubs()?;
         if let Some((from_guard, direct)) = self.element_error.take() {
             self.emit_element_error_stubs(from_guard, direct)?;
-        }
-        if let Some((label, helper)) = self.call_fun_error_stub.take() {
-            self.code.bind(label)?;
-            crate::fun::emit_call_fun_error(&mut self, helper)?;
         }
         let entry_label = self.yield_label;
         self.code.bind(entry_label)?;
@@ -2732,14 +2707,15 @@ mod runtime_sync_tests {
         assembler.emit_i_func_label(1).unwrap();
         assembler.emit_i_func_info(1, 0, 0, 0).unwrap();
         assembler.emit_i_entry_label(2).unwrap();
+        let entry_in_text = assembler.code.offset();
         assembler.emit_i_breakpoint_trampoline(0).unwrap();
         assembler.emit_i_debug_line(7, 0).unwrap();
         assembler.record_line(1, None, 7, true);
         let line_in_text = assembler.code.offset();
         assembler.emit_i_line_breakpoint_trampoline(0).unwrap();
         let module = assembler.finalize().unwrap();
-        let entry_offset = module.entry_offsets.get(&2).unwrap();
-        similar_asserts::assert_eq!(module.line_table[0].offset, entry_offset + line_in_text);
+        let text_offset = module.entry_offsets.get(&2).unwrap() - entry_in_text;
+        similar_asserts::assert_eq!(module.line_table[0].offset, text_offset + line_in_text);
         similar_asserts::assert_eq!(module.line_table[0].line, 7);
     }
 

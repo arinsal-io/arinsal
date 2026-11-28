@@ -83,10 +83,32 @@ pub(crate) fn with_held<T: Send + Sync + 'static, R>(
     Some(f(unsafe { &*held }))
 }
 
-/// Empty the slot and hand the table's reference to a later cleanup op.
+/// Empty the slot and hand the table's reference to a later cleanup op
+/// (`erts_ptab_delete_element` -> `erts_schedule_thr_prgr_later_cleanup_op`).
 pub(crate) fn take_deferred<T: Send + Sync + 'static>(
     slot: &AtomicPtr<ProgressHeld<T>>,
 ) -> Option<(Arc<T>, LaterOpArgs)> {
+    let (taken, held) = take_held(slot)?;
+    Some((
+        taken,
+        release_args(held, Some(std::mem::size_of::<ProgressHeld<T>>())),
+    ))
+}
+
+/// Empty the slot and hand the table's reference to an eager later op.
+///
+/// Port of erts/emulator/beam/erl_port_task.c (begin_port_cleanup:
+/// `erts_schedule_thr_prgr_later_op(release_port, ...)`), OTP-29.1.1.
+pub(crate) fn take_deferred_eager<T: Send + Sync + 'static>(
+    slot: &AtomicPtr<ProgressHeld<T>>,
+) -> Option<(Arc<T>, LaterOpArgs)> {
+    let (taken, held) = take_held(slot)?;
+    Some((taken, release_args(held, None)))
+}
+
+fn take_held<T: Send + Sync + 'static>(
+    slot: &AtomicPtr<ProgressHeld<T>>,
+) -> Option<(Arc<T>, *mut ProgressHeld<T>)> {
     let held = slot.swap(std::ptr::null_mut(), Ordering::AcqRel);
     if held.is_null() {
         return None;
@@ -94,7 +116,7 @@ pub(crate) fn take_deferred<T: Send + Sync + 'static>(
     // SAFETY: the swapped-out pointer is the unpublished `Box` we still own until the later
     // op runs `release_progress_held`.
     let taken = unsafe { (*held).clone_arc() };
-    Some((taken, release_args(held)))
+    Some((taken, held))
 }
 
 /// Drop a still-occupied slot (`ProgressSlot` Drop; no reader can exist).
@@ -107,19 +129,24 @@ pub(crate) fn drop_occupied<T: Send + Sync + 'static>(slot: &mut AtomicPtr<Progr
     }
 }
 
-fn release_args<T: Send + Sync + 'static>(held: *mut ProgressHeld<T>) -> LaterOpArgs {
+/// `size` is the cleanup op's size (`erts_schedule_thr_prgr_later_cleanup_op`), or `None`
+/// for an eager op (`erts_schedule_thr_prgr_later_op`).
+fn release_args<T: Send + Sync + 'static>(
+    held: *mut ProgressHeld<T>,
+    size: Option<usize>,
+) -> LaterOpArgs {
     LaterOpArgs {
         func: release_progress_held::<T>,
         data: held.cast(),
-        // SAFETY: `held` is the live header `take_deferred` swapped out; the node lives until
+        // SAFETY: `held` is the live header `take_held` swapped out; the node lives until
         // `release_progress_held` drops the Box.
         lop: unsafe { &raw mut (*held).later_op },
-        size: Some(std::mem::size_of::<ProgressHeld<T>>()),
+        size,
     }
 }
 
 fn release_progress_held<T: Send + Sync + 'static>(data: *mut ()) {
-    // SAFETY: `data` is the `ProgressHeld<T>` `take_deferred` swapped out; this later op
+    // SAFETY: `data` is the `ProgressHeld<T>` `take_held` swapped out; this later op
     // runs once after unlink. Drop of the Box drops the slot's Arc.
     drop(unsafe { Box::from_raw(data.cast::<ProgressHeld<T>>()) });
 }

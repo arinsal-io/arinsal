@@ -11,6 +11,7 @@ use arinsal_a64::{
 use crate::{
     Update,
     arm::beam_asm::tmp_mem_ref,
+    arm::rt::{self, addr},
     beam_asm_global::{BeamGlobalAssembler, GlobalLabels, fail},
     emit_enter_runtime, emit_leave_runtime,
 };
@@ -62,8 +63,10 @@ impl BeamGlobalAssembler {
         let wait_locked_label = self.label(GlobalLabels::WaitLockedShared);
         let do_schedule = self.label(GlobalLabels::DoSchedule);
         let offsets = self.offsets;
-        let (receive_helper, decode_dist) = (self.receive_helper, self.decode_dist);
-        let (wait_unlocked, wait_locked) = (self.wait_unlocked, self.wait_locked);
+        let receive_helper = addr(rt::erts_proc_sig_receive_helper as *const ());
+        let decode_dist = addr(rt::beam_jit_decode_dist as *const ());
+        let wait_unlocked = addr(rt::beam_jit_wait_unlocked as *const ());
+        let wait_locked = addr(rt::beam_jit_wait_locked as *const ());
         let code = &mut self.code;
         let schedule_out = code.new_label();
         let restart = code.new_label();
@@ -108,7 +111,7 @@ impl BeamGlobalAssembler {
             // `lea(ARG4, TMP_MEM2q); lea(ARG5, TMP_MEM3q)`
             e.add_imm(ARG4, SCHEDULER_REGS, MESSAGE_PTR as u16, false)?;
             e.add_imm(Gpr::x(4), SCHEDULER_REGS, GET_OUT as u16, false)?;
-            e.mov_const(SUPER_TMP, receive_helper as *const () as u64)?;
+            e.mov_const(SUPER_TMP, receive_helper as u64)?;
             e.blr(SUPER_TMP)
         })
         .map_err(fail)?;
@@ -154,7 +157,7 @@ impl BeamGlobalAssembler {
         code.emit(|e| {
             e.mov_reg(ARG2, ARG1)?;
             e.mov_reg(ARG1, C_P)?;
-            e.mov_const(SUPER_TMP, decode_dist as *const () as u64)?;
+            e.mov_const(SUPER_TMP, decode_dist as u64)?;
             e.blr(SUPER_TMP)
         })
         .map_err(fail)?;
@@ -179,7 +182,7 @@ impl BeamGlobalAssembler {
                 e.mov_reg(XREG2, ARG1)?;
                 e.mov_reg(ARG2, ARG1)?;
                 e.mov_reg(ARG1, C_P)?;
-                e.mov_const(SUPER_TMP, hook as *const () as u64)?;
+                e.mov_const(SUPER_TMP, hook as u64)?;
                 e.blr(SUPER_TMP)
             })
             .map_err(fail)?;

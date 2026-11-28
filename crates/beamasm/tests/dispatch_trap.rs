@@ -74,11 +74,7 @@ fn run(
     Box<[u64; 64]>,
 ) {
     TARGET.store(target, Ordering::Release);
-    extern "C" fn unused_gc() -> i32 {
-        0
-    }
-    let fragments =
-        common::global_assembler(0, unused_gc as *const () as usize, Default::default());
+    let fragments = common::global_assembler(0);
     let export = Box::leak(Box::new(arinsal_beamasm::bif::ExportEntry::with_addresses(
         arinsal_term::atoms::ERLANG,
         arinsal_term::atoms::ERLANG,

@@ -6,9 +6,9 @@
 
 use crate::erl_poll::{
     ERTS_POLL_EV_ERR, ERTS_POLL_EV_IN, ERTS_POLL_EV_NONE, ERTS_POLL_EV_NVAL, ERTS_POLL_EV_OUT,
-    ErtsPollEvent, ErtsPollOp, ErtsPollSet, PollWaitBuffer, erts_poll_control,
-    erts_poll_control_flbk, erts_poll_init, erts_poll_init_flbk, erts_poll_interrupt,
-    erts_poll_max_fds, erts_poll_wait,
+    ErtsPollEvent, ErtsPollOp, ErtsPollSet, ErtsPollThread, PollThreadBuffers,
+    erts_create_pollset_thread, erts_poll_control, erts_poll_control_flbk, erts_poll_init,
+    erts_poll_init_flbk, erts_poll_max_fds, erts_poll_wait,
 };
 use std::io;
 use std::os::fd::RawFd;
@@ -19,8 +19,6 @@ use std::thread;
 use std::time::Duration;
 
 mod raw;
-
-const EVENT_CAPACITY: usize = 512;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[cfg(test)]
@@ -92,8 +90,6 @@ struct CheckIoState {
     states: Arc<FdStateTable>,
     /// `pollsetv`, selected by hashing the descriptor.
     pollsetv: Vec<Arc<ErtsPollSet>>,
-    /// `psiv`, the poll-thread records holding sets and result buffers.
-    psiv: Vec<Arc<ErtsPollThread>>,
     /// `sched_pollset`, present only when scheduler polling is enabled.
     sched_pollset: Option<Arc<ErtsPollSet>>,
     /// Parsed from `+IOs` during initialization.
@@ -109,54 +105,11 @@ enum PollSetKind {
     Fallback,
 }
 
-/// Per-thread wait state corresponding to `ErtsPollThread`.
-// Port of `ErtsPollThread` in erts/emulator/sys/common/erl_check_io.c, OTP-29.1.1.
-struct ErtsPollThread {
-    pollset: Arc<ErtsPollSet>,
-    buffers: Mutex<Option<PollThreadBuffers>>,
-}
-
-impl ErtsPollThread {
-    /// Interrupt or reset the pollset's wake state.
-    // Port of erts/emulator/sys/common/erl_check_io.c (erts_check_io_interrupt), OTP-29.1.1.
-    fn erts_check_io_interrupt(&self, set: bool) {
-        let _ = erts_poll_interrupt(&self.pollset, set);
-    }
-}
-
 // Port of erl_process.c (ErtsBlockPollThreadData), OTP-29.1.1.
 struct PollThread {
     id: usize,
     blocked: Mutex<bool>,
     blocked_event: Condvar,
-}
-
-// Port of erl_process.c:3304-3335 (pt_wake, pt_prep_wait, pt_wait, pt_fin_wait), OTP-29.1.1.
-impl arinsal_sched::ManagedThreadCallbacks for PollThread {
-    fn wakeup(&self) {
-        let mut blocked = self.blocked.lock().unwrap();
-        *blocked = false;
-        self.blocked_event.notify_one();
-    }
-
-    fn prepare_wait(&self) {
-        *self.blocked.lock().unwrap() = true;
-    }
-
-    fn wait(&self) {
-        let mut blocked = self.blocked.lock().unwrap();
-        while *blocked {
-            blocked = self.blocked_event.wait(blocked).unwrap();
-        }
-    }
-
-    fn finalize_wait(&self) {}
-}
-
-// Port of `ErtsPollThread.pollres` in erts/emulator/sys/common/erl_check_io.c (erts_init_check_io).
-struct PollThreadBuffers {
-    wait: PollWaitBuffer,
-    events: Vec<ErtsPollEvent>,
 }
 
 impl CheckIoState {
@@ -197,18 +150,11 @@ impl arinsal_sched::SchedPoll for FlbkPollHook {
             let event = ErtsPollEvent {
                 fd: Some(fd),
                 events,
-                #[cfg(test)]
                 closed: false,
-                #[cfg(test)]
                 error: false,
             };
             check_event(&poller.states, fd, event, PollSetKind::Fallback);
         }
-    }
-
-    // Port of erts/emulator/sys/common/erl_check_io.c (erts_check_io_interrupt), OTP-29.1.1.
-    fn interrupt(&self, set: bool) {
-        crate::erl_poll::erts_poll_interrupt_flbk(set);
     }
 }
 
@@ -235,27 +181,15 @@ pub(crate) fn erts_init_check_io() {
     let (main, main_wait) = erts_poll_init(0).expect("create ERTS poll set");
     let main = Arc::new(main);
     let pollsetv = vec![Arc::clone(&main)];
-    let mut psiv = vec![Arc::new(ErtsPollThread {
-        pollset: Arc::clone(&main),
-        buffers: Mutex::new(Some(PollThreadBuffers {
-            wait: main_wait,
-            events: Vec::with_capacity(EVENT_CAPACITY),
-        })),
-    })];
-    let sched_pollset = if scheduler_polling {
+    let (sched_pollset, scheduler_thread) = if scheduler_polling {
         let (sched, wait) = erts_poll_init(-1).expect("create scheduler poll set");
         let sched = Arc::new(sched);
-        psiv.push(Arc::new(ErtsPollThread {
-            pollset: Arc::clone(&sched),
-            buffers: Mutex::new(Some(PollThreadBuffers {
-                wait,
-                events: Vec::with_capacity(EVENT_CAPACITY),
-            })),
-        }));
-        Some(sched)
+        let psi = ErtsPollThread::new(Arc::clone(&sched), wait);
+        (Some(sched), Some(psi))
     } else {
-        None
+        (None, None)
     };
+    crate::erl_poll::init_poll_threads(scheduler_thread, [ErtsPollThread::new(main, main_wait)]);
     assert!(
         CHECK_IO
             .set(CheckIoState {
@@ -263,7 +197,6 @@ pub(crate) fn erts_init_check_io() {
                 next_registration: AtomicUsize::new(1),
                 states: Arc::new(FdStateTable::default()),
                 pollsetv,
-                psiv,
                 sched_pollset,
                 scheduler_polling,
             })
@@ -273,10 +206,10 @@ pub(crate) fn erts_init_check_io() {
 
     let poller = check_io();
     arinsal_sched::set_aux_poll(Box::new(FlbkPollHook));
-    if let Some(sched_psi) = poller.psiv.get(1) {
+    if scheduler_polling {
         arinsal_sched::set_sched_poll(
             Box::new(SchedPollHook {
-                psi: Arc::clone(sched_psi),
+                psi: erts_create_pollset_thread(-1, true).expect("scheduler poll thread"),
                 states: Arc::clone(&poller.states),
             }),
             arinsal_drv::port_task::erts_port_task_outstanding_io_tasks(),
@@ -286,12 +219,18 @@ pub(crate) fn erts_init_check_io() {
 
 // Port of erts/emulator/beam/erl_process.c (erts_start_schedulers), OTP-29.1.1.
 pub(crate) fn erts_start_poll_threads() {
-    for id in 0..erts_no_poll_threads() {
-        let thread_data = Arc::new(PollThread {
-            id,
-            blocked: Mutex::new(false),
-            blocked_event: Condvar::new(),
-        });
+    // erl_process.c (erts_start_schedulers): permanent block_poll_thread_data array.
+    let block_poll_thread_data: &'static [_] = Box::leak(
+        (0..erts_no_poll_threads())
+            .map(|id| PollThread {
+                id,
+                blocked: Mutex::new(false),
+                blocked_event: Condvar::new(),
+            })
+            .collect(),
+    );
+    for thread_data in block_poll_thread_data {
+        let id = thread_data.id;
         thread::Builder::new()
             .name(format!("erts_poll_{id}"))
             .spawn(move || poll_thread(thread_data))
@@ -300,7 +239,7 @@ pub(crate) fn erts_start_poll_threads() {
 }
 
 struct SchedPollHook {
-    psi: Arc<ErtsPollThread>,
+    psi: &'static ErtsPollThread,
     states: Arc<FdStateTable>,
 }
 
@@ -310,18 +249,13 @@ impl arinsal_sched::SchedPoll for SchedPollHook {
     fn poll(&self, timeout: Option<Duration>) {
         let mut buffers = self.psi.buffers.lock().unwrap();
         erts_check_io(
-            &self.psi.pollset,
+            self.psi.kernel_pollset(),
             &self.states,
             buffers.as_mut().expect("scheduler poll buffers"),
             timeout,
             false,
             PollSetKind::Scheduler,
         );
-    }
-
-    // Port of erts/emulator/sys/common/erl_check_io.c (erts_check_io_interrupt), OTP-29.1.1.
-    fn interrupt(&self, set: bool) {
-        self.psi.erts_check_io_interrupt(set);
     }
 }
 
@@ -462,13 +396,14 @@ pub(crate) fn deregister(registration: Registration) {
 }
 
 // Port of erl_process.c (poll_thread), OTP-29.1.1.
-fn poll_thread(thread_data: Arc<PollThread>) {
+fn poll_thread(thread_data: &'static PollThread) {
     let id = thread_data.id;
     arinsal_sched::erts_msacc_init_thread("poll", id, false);
-    arinsal_sched::erts_thr_progress_register_managed_thread(true, thread_data);
+    raw::register_poll_thread(thread_data);
     // erl_check_io.c:erts_create_pollset_thread. Each dedicated thread owns its result array.
     let poller = check_io();
-    let psi = &poller.psiv[id];
+    let psi = erts_create_pollset_thread(id as i32, poller.scheduler_polling)
+        .expect("dedicated poll thread");
     let mut buffers = psi
         .buffers
         .lock()
@@ -479,7 +414,7 @@ fn poll_thread(thread_data: Arc<PollThread>) {
     loop {
         psi.erts_check_io_interrupt(false);
         erts_check_io(
-            &psi.pollset,
+            psi.kernel_pollset(),
             &poller.states,
             &mut buffers,
             None,

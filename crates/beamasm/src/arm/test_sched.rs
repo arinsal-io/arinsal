@@ -18,7 +18,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 use arinsal_a64::{buf::CodeBuffer, enc::Gpr, exec::CodeMemory};
 
-use super::beam_asm_global::{BeamGlobalAssembler, ProcessMainRuntime};
+use super::beam_asm_global::BeamGlobalAssembler;
 use crate::{ExitReason, ProcessHeader, SchedulerRegisters};
 
 /// `offsetof(Process, def_arg_reg[5])` of the byte-test process (its header).
@@ -55,66 +55,44 @@ static RETURNED: AtomicBool = AtomicBool::new(false);
 #[unsafe(no_mangle)]
 static the_active_code_index: AtomicU32 = AtomicU32::new(0);
 /// `erts_system_monitor_long_schedule`: never monitored.
-static LONG_SCHEDULE: u64 = 0;
+#[allow(non_upper_case_globals)]
+#[unsafe(no_mangle)]
+static erts_system_monitor_long_schedule: u64 = 0;
 
-extern "C" fn copy_registers(_: *mut ProcessHeader, _: *mut u64) {}
+/// `copy_in_registers`: the job's registers are copied in by [`erts_schedule`].
+#[unsafe(no_mangle)]
+extern "C" fn copy_in_registers(_: *mut ProcessHeader, _: *mut u64) {}
 
-extern "C" fn psd_get(_: *mut ProcessHeader, _: i32) -> *mut core::ffi::c_void {
+/// `copy_out_registers`: the job's registers are copied out by [`erts_schedule`].
+#[unsafe(no_mangle)]
+extern "C" fn copy_out_registers(_: *mut ProcessHeader, _: *mut u64) {}
+
+/// `erts_psd_get`: byte-test processes have no process-specific data.
+#[unsafe(no_mangle)]
+extern "C" fn erts_psd_get(_: *mut ProcessHeader, _: i32) -> *mut core::ffi::c_void {
     core::ptr::null_mut()
 }
 
+#[unsafe(no_mangle)]
 extern "C" fn check_monitor_long_schedule(_: *mut ProcessHeader, _: u64, _: usize) {
     unreachable!("byte tests do not monitor long_schedule")
 }
 
-extern "C" fn timestamp_millis() -> u64 {
+#[unsafe(no_mangle)]
+extern "C" fn erts_timestamp_millis() -> u64 {
     0
 }
 
-/// `handle_error` of the scheduler's own fragments: no catch.
-extern "C" fn no_catch(
+/// `handle_error` of the byte tests: no catch frame, so an exception leaves native code
+/// through `do_schedule`.
+#[unsafe(no_mangle)]
+extern "C" fn handle_error(
     _: *mut ProcessHeader,
     _: usize,
     _: *mut u64,
     _: *const arinsal_term::ErtsCodeMfa,
 ) -> usize {
     0
-}
-
-extern "C" fn receive_helper(
-    _: *mut ProcessHeader,
-    _: i32,
-    _: i32,
-    _: *mut u64,
-    _: *mut i32,
-) -> i32 {
-    unreachable!("the scheduler's fragments loop no mailbox")
-}
-
-extern "C" fn decode_dist(
-    _: *mut ProcessHeader,
-    _: *mut crate::ErtsMessage,
-) -> *mut crate::ErtsMessage {
-    unreachable!("the scheduler's fragments loop no mailbox")
-}
-
-extern "C" fn wait(_: *mut ProcessHeader, _: usize) {
-    unreachable!("the scheduler's fragments wait for nothing")
-}
-
-/// The scheduler entry points the global code of a byte test calls: every
-/// `BeamGlobalAssembler` of a byte test schedules out through this scheduler.
-pub fn process_main_runtime() -> ProcessMainRuntime {
-    ProcessMainRuntime {
-        schedule: erts_schedule as *const () as usize,
-        copy_in_registers: copy_registers as *const () as usize,
-        copy_out_registers: copy_registers as *const () as usize,
-        psd_get: psd_get as *const () as usize,
-        check_monitor_long_schedule: check_monitor_long_schedule as *const () as usize,
-        timestamp_millis: timestamp_millis as *const () as usize,
-        system_monitor_long_schedule: std::ptr::from_ref(&LONG_SCHEDULE) as usize,
-        active_code_index: the_active_code_index.as_ptr() as usize,
-    }
 }
 
 /// `c_p->i` of every job: enters [`ENTRY`] with the return stub in LR, as `i_apply_only` of
@@ -184,23 +162,12 @@ fn scheduler() -> &'static (
         super::beam_asm_global::YieldEntries,
     )> = OnceLock::new();
     SCHEDULER.get_or_init(|| {
-        let ga = BeamGlobalAssembler::new(
-            super::beam_asm_global::ProcessOffsets {
-                state: 0,
-                sig_qs_save: 0,
-                message_term: 0,
-                def_arg_reg5: DEF_ARG_REG5_OFFSET,
-            },
-            0,
-            no_catch as *const () as usize,
-            0,
-            receive_helper,
-            decode_dist,
-            wait,
-            wait,
-            Default::default(),
-            process_main_runtime(),
-        )
+        let ga = BeamGlobalAssembler::new(super::beam_asm_global::ProcessOffsets {
+            state: 0,
+            sig_qs_save: 0,
+            message_term: 0,
+            def_arg_reg5: DEF_ARG_REG5_OFFSET,
+        })
         .unwrap();
         let process_main = ga.get_process_main();
         let trampoline = entry_trampoline(ga.do_schedule());
@@ -283,6 +250,7 @@ fn job_parts<'a>(
 /// The fixture `erts_schedule(NULL, p, calls)`: schedules out `p` (the running job: its
 /// registers go back to the job and its exit is reported), then waits for the next job and
 /// returns its process.
+#[unsafe(no_mangle)]
 extern "C" fn erts_schedule(
     _: *mut core::ffi::c_void,
     p: *mut ProcessHeader,

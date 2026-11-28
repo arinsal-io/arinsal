@@ -32,7 +32,7 @@ mod erl_init;
 mod erl_map;
 mod erl_nfunc_sched;
 mod erl_osenv;
-mod erl_poll;
+use arinsal_erts_process::erl_poll;
 mod erl_process_dump;
 mod erl_trace;
 mod exceptions;

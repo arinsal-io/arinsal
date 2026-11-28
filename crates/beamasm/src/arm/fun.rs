@@ -3,6 +3,11 @@
 
 use arinsal_a64::enc::{Cond, Gpr};
 
+use arinsal_a64::exec::ExecError;
+
+use crate::arm::raise_frag::{enter_runtime_frame, leave_runtime_frame};
+use crate::arm::rt::{self, addr};
+use crate::beam_asm_global::{BeamGlobalAssembler, GlobalLabels, fail};
 use crate::common::process;
 use crate::module::{ArgVal, BeamModuleAssembler, ModuleError};
 use crate::{Update, emit_enter_runtime, emit_leave_runtime};
@@ -22,9 +27,6 @@ const ACTIVE_CODE_IX: Gpr = Gpr::x(24);
 const fn logical_xreg(index: u8) -> Gpr {
     Gpr::x(index)
 }
-
-/// Resolves a fun term to a native entry, setting `freason` and `fvalue` on failure.
-pub type FunResolver = extern "C" fn(*mut crate::ProcessHeader, u64, u32, *mut u64) -> usize;
 
 /// Identifies a statically known lambda trampoline or a dynamically resolved fun.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -150,25 +152,14 @@ impl BeamModuleAssembler {
 
     /// Calls a fun with arity taken from the `i_call_fun` operand.
     // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:457-462, OTP-29.1.1
-    pub fn emit_i_call_fun(&mut self, arity: u8, resolver: FunResolver) -> Result<(), ModuleError> {
-        self.emit_i_call_fun2(FunCallTag::Dynamic, arity, fun_register(arity), resolver)
+    pub fn emit_i_call_fun(&mut self, arity: u8) -> Result<(), ModuleError> {
+        self.emit_i_call_fun2(FunCallTag::Dynamic, arity, fun_register(arity))
     }
 
     /// Tail-calls a fun with arity taken from the `i_call_fun` operand.
     // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:464-470, OTP-29.1.1
-    pub fn emit_i_call_fun_last(
-        &mut self,
-        arity: u8,
-        deallocate: u32,
-        resolver: FunResolver,
-    ) -> Result<(), ModuleError> {
-        self.emit_i_call_fun2_last(
-            FunCallTag::Dynamic,
-            arity,
-            fun_register(arity),
-            deallocate,
-            resolver,
-        )
+    pub fn emit_i_call_fun_last(&mut self, arity: u8, deallocate: u32) -> Result<(), ModuleError> {
+        self.emit_i_call_fun2_last(FunCallTag::Dynamic, arity, fun_register(arity), deallocate)
     }
 
     /// Calls a statically tagged lambda or dynamically resolved fun.
@@ -178,9 +169,8 @@ impl BeamModuleAssembler {
         tag: FunCallTag,
         arity: u8,
         func: ArgVal,
-        resolver: FunResolver,
     ) -> Result<(), ModuleError> {
-        self.emit_fun_call(tag, arity, func, resolver, false, 0)
+        self.emit_fun_call(tag, arity, func, false, 0)
     }
 
     /// Deallocates the frame and tail-calls a statically tagged or dynamic fun.
@@ -191,9 +181,8 @@ impl BeamModuleAssembler {
         arity: u8,
         func: ArgVal,
         deallocate: u32,
-        resolver: FunResolver,
     ) -> Result<(), ModuleError> {
-        self.emit_fun_call(tag, arity, func, resolver, true, deallocate)
+        self.emit_fun_call(tag, arity, func, true, deallocate)
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:402-455 (emit_i_call_fun2,
@@ -203,7 +192,6 @@ impl BeamModuleAssembler {
         tag: FunCallTag,
         arity: u8,
         func: ArgVal,
-        resolver: FunResolver,
         tail: bool,
         deallocate: u32,
     ) -> Result<(), ModuleError> {
@@ -228,7 +216,7 @@ impl BeamModuleAssembler {
                 // with this arity (erts ARG3).
                 self.code
                     .emit(|e| e.mov_const(Gpr::x(2), FUN_SUBTAG | (u64::from(arity) << 8)))?;
-                self.emit_call_fun(tag == FunCallTag::DynamicSafe, resolver, tail, deallocate)
+                self.emit_call_fun(tag == FunCallTag::DynamicSafe, tail, deallocate)
             }
         }
     }
@@ -243,7 +231,6 @@ impl BeamModuleAssembler {
     pub(crate) fn emit_call_fun(
         &mut self,
         skip_header_test: bool,
-        resolver: FunResolver,
         tail: bool,
         deallocate: u32,
     ) -> Result<(), ModuleError> {
@@ -251,8 +238,8 @@ impl BeamModuleAssembler {
         // Speculatively untag the ErlFunThing.
         self.code.emit(|e| e.and_imm(Gpr::x(9), Gpr::x(3), !7))?;
         if !skip_header_test {
-            // Load the error handler into TMP1 so that any failed test lands there.
-            let error = self.call_fun_error_label(resolver as usize);
+            // Load the error fragment into TMP1 so that any failed test lands there.
+            let error = self.fragment_label(self.yield_fragments.handle_call_fun_error);
             self.code.adr(Gpr::x(8), error)?;
         }
         // The `handle_call_fun_error` and `unloaded_fun` fragments expect the current pc in
@@ -312,7 +299,6 @@ impl BeamModuleAssembler {
     // ARG3 to the fun header of that arity, then emit_i_apply_fun), OTP-29.1.1.
     pub(crate) fn emit_dynamic_fun_call(
         &mut self,
-        resolver: FunResolver,
         tail: bool,
         deallocate: u32,
     ) -> Result<(), ModuleError> {
@@ -320,35 +306,158 @@ impl BeamModuleAssembler {
             e.lsl_imm(Gpr::x(2), Gpr::x(2), 8)?;
             e.add_imm(Gpr::x(2), Gpr::x(2), FUN_SUBTAG as u16, false)
         })?;
-        self.emit_call_fun(false, resolver, tail, deallocate)
+        self.emit_call_fun(false, tail, deallocate)
     }
 }
 
-/// Raises `badfun` or `badarity` for a failed `call_fun` test. Entered through the call
-/// instruction with x2 = expected header bits, x3 = fun and x4 = the call site.
-// Port of erts/emulator/beam/jit/arm/instr_fun.cpp:64-131 (emit_handle_call_fun_error),
-// OTP-29.1.1: the resolver builds the exception like beam_jit_handle_call_fun_error's paths.
-pub(crate) fn emit_call_fun_error(
-    asm: &mut BeamModuleAssembler,
-    helper: usize,
-) -> Result<(), ModuleError> {
-    let update = Update::HEAP_ALLOC
-        .union(Update::X_REGS)
-        .union(Update::REDUCTIONS);
-    asm.code
-        .emit(|e| e.str_uoff(Gpr::x(4), Gpr::x(21), process::I as u32))?;
-    emit_enter_runtime(&mut asm.code, 6, update)?;
-    asm.code.emit(|e| {
-        e.mov_reg(Gpr::x(0), Gpr::x(21))?;
-        e.mov_reg(Gpr::x(1), Gpr::x(3))?;
-        e.lsr_imm(Gpr::x(2), Gpr::x(2), 8)?;
-        // `reg`, as erts passes the X register array to beam_jit_handle_call_fun_error.
-        crate::arm::beam_asm::load_x_reg_array(e, Gpr::x(3))
-    })?;
-    asm.fragment_call(helper)?;
-    emit_leave_runtime(&mut asm.code, 6, update)?;
-    asm.code
-        .emit(|e| e.ldr_uoff(Gpr::x(30), Gpr::x(21), process::I as u32))?;
-    asm.branch_error_from_lr()?;
-    Ok(())
+const C_P: Gpr = Gpr::x(21);
+const E: Gpr = Gpr::x(20);
+const HTOP: Gpr = Gpr::x(23);
+const SCHEDULER_REGS: Gpr = Gpr::x(19);
+const ARG1: Gpr = Gpr::x(0);
+const ARG2: Gpr = Gpr::x(1);
+const ARG3: Gpr = Gpr::x(2);
+const ARG4: Gpr = Gpr::x(3);
+const ARG5: Gpr = Gpr::x(4);
+const TMP1: Gpr = Gpr::x(8);
+const SUPER_TMP: Gpr = Gpr::x(17);
+const XREG0: Gpr = Gpr::x(25);
+const XREG1: Gpr = Gpr::x(26);
+const TMP_MEM1: u32 = crate::arm::beam_asm::tmp_mem_ref(0);
+const TMP_MEM2: u32 = crate::arm::beam_asm::tmp_mem_ref(1);
+const PROCESS_FREASON: u32 = process::FREASON as u32;
+const _: () = assert!(process::FVALUE == process::FREASON + 8);
+/// `FUN_HEADER_ARITY_OFFS`.
+const FUN_HEADER_ARITY_OFFS: u8 = 8;
+
+impl BeamGlobalAssembler {
+    /// `unloaded_fun`: the address of every code index of a fun entry without code. Entered
+    /// from a `call_fun` site: ARG3 = expected header bits, ARG4 = fun, ARG5 = the call site
+    /// (LR points elsewhere for tail calls).
+    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:34-62 (emit_unloaded_fun), OTP-29.1.1.
+    pub(super) fn emit_unloaded_fun(&mut self) -> Result<(), ExecError> {
+        let raise_exception_shared = self.label(GlobalLabels::RaiseExceptionShared);
+        let update = Update::HEAP_ALLOC
+            .union(Update::X_REGS)
+            .union(Update::REDUCTIONS);
+        let code = &mut self.code;
+        let error = code.new_label();
+        code.emit(|e| e.str_uoff(ARG5, SCHEDULER_REGS, TMP_MEM1))
+            .map_err(fail)?;
+        enter_runtime_frame(code).map_err(fail)?;
+        emit_enter_runtime(code, 6, update).map_err(fail)?;
+        code.emit(|e| {
+            e.mov_reg(ARG1, C_P)?;
+            crate::arm::beam_asm::load_x_reg_array(e, ARG2)?;
+            e.lsr_imm(ARG3, ARG3, FUN_HEADER_ARITY_OFFS)?;
+            // ARG4 has already been set.
+            e.mov_reg(ARG5, ACTIVE_CODE_IX)?;
+            e.mov_const(
+                SUPER_TMP,
+                addr(rt::beam_jit_handle_unloaded_fun as *const ()) as u64,
+            )?;
+            e.blr(SUPER_TMP)
+        })
+        .map_err(fail)?;
+        emit_leave_runtime(code, 6, update.union(Update::CODE_INDEX)).map_err(fail)?;
+        leave_runtime_frame(code).map_err(fail)?;
+        code.cbz(ARG1, error).map_err(fail)?;
+        code.emit(|e| {
+            // emit_setup_dispatchable_call(ARG1).
+            e.ldr_regoff(TMP1, ARG1, ACTIVE_CODE_IX, 3)?;
+            e.br(TMP1)
+        })
+        .map_err(fail)?;
+        code.bind(error).map_err(fail)?;
+        code.emit(|e| {
+            e.ldr_uoff(ARG2, SCHEDULER_REGS, TMP_MEM1)?;
+            e.mov_reg(ARG4, Gpr::xzr())
+        })
+        .map_err(fail)?;
+        code.b(raise_exception_shared).map_err(fail)
+    }
+
+    /// `handle_call_fun_error`: raises `badfun` or `badarity` for a failed `call_fun` test.
+    /// Runs on the Erlang stack with ARG3 = expected header bits, ARG4 = fun and ARG5 = the
+    /// call site.
+    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:64-131 (emit_handle_call_fun_error),
+    // OTP-29.1.1.
+    pub(super) fn emit_handle_call_fun_error(&mut self) -> Result<(), ExecError> {
+        let raise_exception_shared = self.label(GlobalLabels::RaiseExceptionShared);
+        let garbage_collect = self.label(GlobalLabels::GarbageCollect);
+        let code = &mut self.code;
+        let bad_arity = code.new_label();
+        let bad_fun = code.new_label();
+        // emit_is_boxed(bad_fun, ARG4).
+        code.emit(|e| e.tst_imm(ARG4, 1)).map_err(fail)?;
+        code.b_cond(Cond::Ne, bad_fun).map_err(fail)?;
+        code.emit(|e| {
+            // emit_boxed_val(emit_ptr_val(ARG4)): the low header byte.
+            e.ldurb(Gpr::w(8), ARG4, -2)?;
+            e.cmp_imm(TMP1, FUN_SUBTAG as u16, false)
+        })
+        .map_err(fail)?;
+        code.b_cond(Cond::Eq, bad_arity).map_err(fail)?;
+
+        code.bind(bad_fun).map_err(fail)?;
+        code.emit(|e| {
+            e.mov_const(TMP1, arinsal_term::exc::EXC_BADFUN)?;
+            e.stp(TMP1, ARG4, C_P, PROCESS_FREASON as i16)?;
+            e.mov_reg(ARG2, ARG5)?;
+            e.mov_reg(ARG4, Gpr::xzr())
+        })
+        .map_err(fail)?;
+        code.b(raise_exception_shared).map_err(fail)?;
+
+        code.bind(bad_arity).map_err(fail)?;
+        code.emit(|e| e.stp(ARG4, ARG5, SCHEDULER_REGS, TMP_MEM1 as i16))
+            .map_err(fail)?;
+        emit_enter_runtime(code, 6, Update::HEAP_ALLOC.union(Update::X_REGS)).map_err(fail)?;
+        code.emit(|e| {
+            e.mov_reg(ARG1, C_P)?;
+            crate::arm::beam_asm::load_x_reg_array(e, ARG2)?;
+            e.lsr_imm(ARG3, ARG3, FUN_HEADER_ARITY_OFFS)?;
+            e.mov_const(
+                SUPER_TMP,
+                addr(rt::beam_jit_build_argument_list as *const ()) as u64,
+            )?;
+            e.blr(SUPER_TMP)
+        })
+        .map_err(fail)?;
+        emit_leave_runtime(code, 6, Update::HEAP_ALLOC.union(Update::X_REGS)).map_err(fail)?;
+        code.emit(|e| {
+            e.ldr_uoff(XREG0, SCHEDULER_REGS, TMP_MEM1)?;
+            e.mov_reg(XREG1, ARG1)
+        })
+        .map_err(fail)?;
+        // Create the {Fun, Args} tuple.
+        let after_gc = code.new_label();
+        code.emit(|e| {
+            e.add_imm(
+                ARG3,
+                HTOP,
+                ((3 + arinsal_term::S_RESERVED) * 8) as u16,
+                false,
+            )?;
+            e.cmp_reg(ARG3, E, arinsal_a64::enc::Shift::Lsl, 0)
+        })
+        .map_err(fail)?;
+        code.b_cond(Cond::Ls, after_gc).map_err(fail)?;
+        code.emit(|e| e.mov_const(ARG4, 2)).map_err(fail)?;
+        code.bl(garbage_collect).map_err(fail)?;
+        code.bind(after_gc).map_err(fail)?;
+        code.emit(|e| {
+            e.add_imm(ARG1, HTOP, 2, false)?;
+            // make_arityval(2).
+            e.mov_const(TMP1, 2 << 6)?;
+            e.str_post(TMP1, HTOP, 8)?;
+            e.stp_post(XREG0, XREG1, HTOP, 16)?;
+            e.mov_const(TMP1, arinsal_term::exc::EXC_BADARITY)?;
+            e.stp(TMP1, ARG1, C_P, PROCESS_FREASON as i16)?;
+            e.ldr_uoff(ARG2, SCHEDULER_REGS, TMP_MEM2)?;
+            e.mov_reg(ARG4, Gpr::xzr())
+        })
+        .map_err(fail)?;
+        code.b(raise_exception_shared).map_err(fail)
+    }
 }

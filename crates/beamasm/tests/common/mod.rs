@@ -1,88 +1,42 @@
-//! The process-wide fragments (`ga`) of the byte tests, built once as the VM builds them. The
-//! receive hooks are never entered: no byte test other than `receive.rs` loops a mailbox.
+//! Byte-test support: the process-wide fragments ([`ga`]), the collector of a byte-test
+//! binary whose heaps always have room, its `eq` and `add_stacktrace`. A binary that collects for real
+//! (`construct.rs`) includes `ga.rs` alone and defines its own runtime symbols.
 // Each byte-test binary compiles this module and uses only some of its helpers.
 #![allow(dead_code)]
 
-use arinsal_beamasm::{
-    ErtsMessage, ProcessHeader,
-    beam_asm_global::{BeamGlobalAssembler, ProcessOffsets},
-    dispatch::DispatchRuntimeHelpers,
-};
+mod ga;
+#[allow(unused_imports)]
+pub use ga::*;
 
-extern "C" fn unused_receive_helper(
-    _: *mut ProcessHeader,
-    _: i32,
-    _: i32,
-    _: *mut u64,
-    _: *mut i32,
-) -> i32 {
-    unreachable!("no byte test loops a mailbox")
-}
-
-extern "C" fn unused_decode_dist(_: *mut ProcessHeader, _: *mut ErtsMessage) -> *mut ErtsMessage {
-    unreachable!("no byte test loops a mailbox")
-}
-
-extern "C" fn unused_wait(_: *mut ProcessHeader, _: usize) {
-    unreachable!("no byte test waits")
-}
-
-extern "C" fn unused_runtime() {
-    unreachable!("no byte test raises")
-}
-
-/// `handle_error`: no catch frame, so the exception leaves native code (a zero return).
-extern "C" fn no_handler(
-    _: *mut ProcessHeader,
+/// `erts_garbage_collect_nobump` (erl_gc.h) of a byte test: its heaps always have room, so no
+/// fragment collects.
+#[unsafe(no_mangle)]
+extern "C" fn erts_garbage_collect_nobump(
+    _: *mut arinsal_beamasm::ProcessHeader,
     _: usize,
     _: *mut u64,
-    _: *const arinsal_term::ErtsCodeMfa,
-) -> usize {
-    0
+    _: i32,
+    _: i32,
+) -> i32 {
+    unreachable!("byte-test heaps always have room")
 }
 
-/// `BeamGlobalAssembler` with `state` at `offsetof(Process, state)` and the given
-/// `erts_garbage_collect_nobump` and the dispatch runtime functions; the byte tests never raise.
-pub fn global_assembler(
-    state: u32,
-    garbage_collect_nobump: usize,
-    dispatch: DispatchRuntimeHelpers,
-) -> BeamGlobalAssembler {
-    let unused_runtime = unused_runtime as *const () as usize;
-    global_assembler_with_handler(
-        state,
-        garbage_collect_nobump,
-        dispatch,
-        no_handler as *const () as usize,
-        unused_runtime,
-    )
+/// Calls of [`eq`] so far: a test checks that an inline comparison never reaches the runtime.
+pub static EQ_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `int eq(Eterm, Eterm)` (utils.c) of a byte test: exact equality of two terms.
+#[unsafe(no_mangle)]
+extern "C" fn eq(a: u64, b: u64) -> i32 {
+    EQ_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    i32::from(arinsal_term::exact_eq(
+        arinsal_beamasm::rt::fixture_term(a),
+        arinsal_beamasm::rt::fixture_term(b),
+    ))
 }
 
-/// [`global_assembler`] whose `raise_exception_shared` calls `handle_error` and whose
-/// `raise_shared` calls `sanitize_freason`: the fixtures of the raising byte tests.
-pub fn global_assembler_with_handler(
-    state: u32,
-    garbage_collect_nobump: usize,
-    dispatch: DispatchRuntimeHelpers,
-    handle_error: usize,
-    sanitize_freason: usize,
-) -> BeamGlobalAssembler {
-    BeamGlobalAssembler::new(
-        ProcessOffsets {
-            state,
-            sig_qs_save: 0,
-            message_term: 0,
-            def_arg_reg5: arinsal_beamasm::test_sched::DEF_ARG_REG5_OFFSET,
-        },
-        garbage_collect_nobump,
-        handle_error,
-        sanitize_freason,
-        unused_receive_helper,
-        unused_decode_dist,
-        unused_wait,
-        unused_wait,
-        dispatch,
-        arinsal_beamasm::test_sched::process_main_runtime(),
-    )
-    .unwrap()
+/// `Eterm add_stacktrace(Process *c_p, Eterm Value, Eterm exc)` (beam_common.c) of a byte
+/// test: no stack trace is built, the value is returned as is.
+#[unsafe(no_mangle)]
+extern "C" fn add_stacktrace(_: *mut arinsal_beamasm::ProcessHeader, value: u64, _: u64) -> u64 {
+    value
 }

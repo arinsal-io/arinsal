@@ -2,7 +2,7 @@
 //!
 //! Port of erts/emulator/beam/erl_msacc.h and erl_msacc.c (OTP-29.1.1).
 
-mod raw;
+pub mod raw;
 
 use crate::MsaccState;
 
@@ -28,12 +28,6 @@ pub struct MsAccSnapshot {
     pub counters: [u64; crate::MSACC_STATE_COUNT],
 }
 
-/// erts_msacc_init_thread(type, id, liberty) for a newly started thread.
-// Port of erts/emulator/beam/erl_msacc.c (erts_msacc_init_thread), OTP-29.1.1.
-pub fn erts_msacc_init_thread(thread_type: &'static str, id: usize, managed: bool) {
-    let _ = raw::init_thread(thread_type, id as i64, managed);
-}
-
 /// Whether the VM-wide microstate accounting switch is on.
 pub fn erts_msacc_enabled() -> bool {
     raw::enabled()
@@ -41,7 +35,7 @@ pub fn erts_msacc_enabled() -> bool {
 
 /// Whether this thread's `erts_msacc_key` currently holds an `ErtsMsAcc`.
 // Port of erts/emulator/beam/erl_msacc.h (`ERTS_MSACC_TSD_GET`), OTP-29.1.1.
-pub(crate) fn erts_msacc_tsd() -> bool {
+pub fn erts_msacc_tsd() -> bool {
     raw::tsd_is_set()
 }
 
@@ -67,22 +61,27 @@ impl Drop for MsAccStateGuard {
     }
 }
 
-pub(crate) fn erts_msacc_request_unmanaged(action: MsAccAction) {
+/// Apply a request to all unmanaged threads.
+pub fn erts_msacc_request_unmanaged(action: MsAccAction) {
     raw::request_unmanaged(action);
 }
 
-pub(crate) fn erts_msacc_set_enabled(enabled: bool) {
+/// Set the global accounting switch.
+pub fn erts_msacc_set_enabled(enabled: bool) {
     raw::set_enabled(enabled);
 }
 
-pub(crate) fn erts_msacc_gather_current_managed() -> MsAccSnapshot {
+/// Read counters on the calling managed thread.
+pub fn erts_msacc_gather_current_managed() -> MsAccSnapshot {
     raw::gather_current_managed()
 }
 
-pub(crate) fn erts_msacc_gather_unmanaged() -> Vec<MsAccSnapshot> {
+/// Read counters from all unmanaged threads.
+pub fn erts_msacc_gather_unmanaged() -> Vec<MsAccSnapshot> {
     raw::gather_unmanaged()
 }
 
-pub(crate) fn erts_msacc_apply_current_managed(action: MsAccAction) {
+/// Apply a request to the calling managed thread.
+pub fn erts_msacc_apply_current_managed(action: MsAccAction) {
     raw::apply_current_managed(action);
 }

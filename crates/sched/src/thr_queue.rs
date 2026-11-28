@@ -3,7 +3,6 @@
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::ptr;
-use std::sync::Arc;
 
 use crate::ErtsSchedulerSleepInfo;
 
@@ -29,7 +28,6 @@ pub(crate) fn erts_thr_q_init(schedulers: usize) {
 /// A many-producer queue drained by its designated consumer.
 pub struct ThrQueue<T> {
     raw: Pin<Box<raw::ErtsThrQ>>,
-    notify_arg: Option<Arc<ErtsSchedulerSleepInfo>>,
     item: PhantomData<T>,
 }
 
@@ -45,17 +43,15 @@ impl<T> ThrQueue<T> {
     pub fn new() -> Self {
         Self {
             raw: raw::ErtsThrQ::new(raw::noop_callback(), ptr::null_mut()),
-            notify_arg: None,
             item: PhantomData,
         }
     }
 
     /// Initializes a misc aux queue with `notify_aux_work` and its scheduler sleep info.
-    pub(crate) fn with_notify(ssi: Arc<ErtsSchedulerSleepInfo>) -> Self {
-        let arg = Arc::as_ptr(&ssi).cast_mut().cast::<()>();
+    pub(crate) fn with_notify(ssi: &'static ErtsSchedulerSleepInfo) -> Self {
+        let arg = ptr::from_ref(ssi).cast_mut().cast::<()>();
         Self {
             raw: raw::ErtsThrQ::new(raw::notify_misc_aux_work, arg),
-            notify_arg: Some(ssi),
             item: PhantomData,
         }
     }
@@ -99,7 +95,6 @@ impl<T> Drop for ThrQueue<T> {
         let _ = queue.finalize::<T>();
         queue.reclaim_finalized_tail();
         // `qinit.arg` stays alive until finalization can no longer notify.
-        let _ = self.notify_arg.take();
     }
 }
 

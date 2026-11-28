@@ -2267,6 +2267,7 @@ mod word_stack_tests {
     #[test]
     fn saved_word_stack_can_grow_and_be_destroyed_on_another_scheduler() {
         arinsal_alloc::typed::configure(2, 0).unwrap();
+        arinsal_erts_process::ssi::init_sched_sleep_info(2, 0);
         register_thread(ThreadKind::Scheduler(1)).unwrap();
         let mut default = WStackDefault::<2>::new();
         let mut stack = WordStack::declare(&mut default);
@@ -2289,10 +2290,10 @@ mod word_stack_tests {
             let mut default = WStackDefault::<2>::new();
             let mut stack = WordStack::declare(&mut default);
             stack.restore(&mut saved);
-            assert_eq!(stack.alloc_type, ErtsAlcType::SAVED_ESTACK);
+            similar_asserts::assert_eq!(stack.alloc_type, ErtsAlcType::SAVED_ESTACK);
             stack.push4(50, 60, 70, 80);
             for expected in [80, 70, 60, 50, 40, 30, 20, 10] {
-                assert_eq!(stack.pop_word(), expected);
+                similar_asserts::assert_eq!(stack.pop_word(), expected);
             }
         })
         .join()

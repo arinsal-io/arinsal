@@ -23,29 +23,12 @@ struct TestProcess {
 
 const STATE_OFFSET: u32 = std::mem::offset_of!(TestProcess, state) as u32;
 
-/// `erts_garbage_collect_nobump` of these cases: the heap always has room.
-extern "C" fn gc_helper(
-    _c_p: *mut ProcessHeader,
-    _need: usize,
-    _objv: *mut u64,
-    _nobj: i32,
-    _fcalls: i32,
-) -> i32 {
-    0
-}
-
 /// The process-wide fragments (`ga`), built once as the VM builds them.
 fn yield_entries() -> arinsal_beamasm::beam_asm_global::YieldEntries {
     use arinsal_beamasm::beam_asm_global::BeamGlobalAssembler;
     static GLOBAL: std::sync::OnceLock<BeamGlobalAssembler> = std::sync::OnceLock::new();
     GLOBAL
-        .get_or_init(|| {
-            common::global_assembler(
-                STATE_OFFSET,
-                gc_helper as *const () as usize,
-                Default::default(),
-            )
-        })
+        .get_or_init(|| common::global_assembler(STATE_OFFSET))
         .yield_entries()
 }
 

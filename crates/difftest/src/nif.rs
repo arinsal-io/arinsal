@@ -5,6 +5,9 @@ use arinsal_sched::{CP, Config, ErtsSchedulerData, Scheduler, Task, UnmanagedReg
 use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 
+#[allow(unsafe_code)]
+mod raw;
+
 struct TestProcess(u64);
 
 impl Task for TestProcess {
@@ -44,7 +47,7 @@ pub fn start_nif_test_scheduler() {
 /// Register an external ETS caller with the real test scheduler's thread progress.
 pub fn register_ets_test_thread() -> UnmanagedRegistration {
     start_nif_test_scheduler();
-    arinsal_sched::erts_thr_progress_register_unmanaged_thread(|| {})
+    raw::register_ets_test_thread()
 }
 
 /// Wait until scheduler 1 processes the aux work already queued by the test thread.

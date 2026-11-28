@@ -16,27 +16,6 @@ use std::{fs, process::Command, sync::OnceLock, time::Instant};
 
 static GLOBAL_ASSEMBLER: OnceLock<BeamGlobalAssembler> = OnceLock::new();
 
-extern "C" fn unused_receive_helper(
-    _: *mut ProcessHeader,
-    _: i32,
-    _: i32,
-    _: *mut u64,
-    _: *mut i32,
-) -> i32 {
-    unreachable!("no case loops a mailbox")
-}
-
-extern "C" fn unused_decode_dist(
-    _: *mut ProcessHeader,
-    _: *mut arinsal_beamasm::ErtsMessage,
-) -> *mut arinsal_beamasm::ErtsMessage {
-    unreachable!("no case loops a mailbox")
-}
-
-extern "C" fn unused_wait(_: *mut ProcessHeader, _: usize) {
-    unreachable!("no case waits")
-}
-
 extern "C" fn build_stacktrace_for_compile(_header: *mut ProcessHeader, _trace: u64) -> u64 {
     0
 }
@@ -49,8 +28,6 @@ extern "C" fn raw_raise_for_compile(
 ) -> u64 {
     1
 }
-
-extern "C" fn raise_class_for_compile(_header: *mut ProcessHeader, _trace: u64) {}
 
 struct TestEnv;
 
@@ -68,27 +45,16 @@ impl TestProcess {
     }
 }
 
-/// The process-wide fragments (`ga`), built once as the VM builds them, with [`gc_hook`] as
-/// `erts_garbage_collect_nobump` and the `state` word of [`TestProcess`].
+/// The process-wide fragments (`ga`), built once as the VM builds them, with the `state` word
+/// of [`TestProcess`].
 fn global_assembler() -> &'static BeamGlobalAssembler {
     GLOBAL_ASSEMBLER.get_or_init(|| {
-        BeamGlobalAssembler::new(
-            ProcessOffsets {
-                state: std::mem::offset_of!(TestProcess, state) as u32,
-                sig_qs_save: 0,
-                message_term: 0,
-                def_arg_reg5: arinsal_beamasm::test_sched::DEF_ARG_REG5_OFFSET,
-            },
-            gc_hook as *const () as usize,
-            exception_resolver as *const () as usize,
-            raise_class_for_compile as *const () as usize,
-            unused_receive_helper,
-            unused_decode_dist,
-            unused_wait,
-            unused_wait,
-            Default::default(),
-            arinsal_beamasm::test_sched::process_main_runtime(),
-        )
+        BeamGlobalAssembler::new(ProcessOffsets {
+            state: std::mem::offset_of!(TestProcess, state) as u32,
+            sig_qs_save: 0,
+            message_term: 0,
+            def_arg_reg5: arinsal_beamasm::test_sched::DEF_ARG_REG5_OFFSET,
+        })
         .unwrap()
     })
 }
@@ -179,36 +145,11 @@ impl ModuleEnv for TestEnv {
     fn bif_export_number(&self, _module: u32, _function: u32, _arity: u32) -> Result<i32, String> {
         Ok(0)
     }
-
-    fn map_runtime(&self) -> arinsal_beamasm::map::MapRuntime {
-        global_assembler().map_runtime()
-    }
-
-    fn fun_resolver(&self) -> arinsal_beamasm::fun::FunResolver {
-        fun_resolver
-    }
-}
-
-extern "C" fn exception_resolver(
-    _process: *mut ProcessHeader,
-    _pc: usize,
-    _registers: *mut u64,
-    _bif_mfa: *const arinsal_term::ErtsCodeMfa,
-) -> usize {
-    0
-}
-
-extern "C" fn fun_resolver(
-    _process: *mut ProcessHeader,
-    _fun: u64,
-    _arity: u32,
-    _reg: *mut u64,
-) -> usize {
-    0
 }
 
 /// `erts_garbage_collect_nobump` of these cases: the heap always has room.
-extern "C" fn gc_hook(
+#[unsafe(no_mangle)]
+extern "C" fn erts_garbage_collect_nobump(
     _c_p: *mut ProcessHeader,
     _need: usize,
     _objv: *mut u64,
@@ -216,6 +157,22 @@ extern "C" fn gc_hook(
     _fcalls: i32,
 ) -> i32 {
     0
+}
+
+/// `Eterm add_stacktrace(Process *c_p, Eterm Value, Eterm exc)` (beam_common.c) of a byte
+/// test: no stack trace is built, the value is returned as is.
+#[unsafe(no_mangle)]
+extern "C" fn add_stacktrace(_: *mut arinsal_beamasm::ProcessHeader, value: u64, _: u64) -> u64 {
+    value
+}
+
+/// `eq` (utils.c) of these cases: exact equality of two terms.
+#[unsafe(no_mangle)]
+extern "C" fn eq(a: u64, b: u64) -> i32 {
+    i32::from(arinsal_term::exact_eq(
+        arinsal_beamasm::rt::fixture_term(a),
+        arinsal_beamasm::rt::fixture_term(b),
+    ))
 }
 
 #[test]

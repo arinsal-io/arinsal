@@ -1,6 +1,9 @@
 #![cfg(target_arch = "aarch64")]
 use arinsal_term_test_symbols as _;
 
+// The byte-test collector (`erts_garbage_collect_nobump`) the fragments link.
+mod common;
+
 use std::{cell::RefCell, collections::HashMap, process::Command, sync::Arc};
 
 use arinsal_a64::enc::Gpr;
@@ -11,7 +14,7 @@ use arinsal_beamasm::{
     types::{ArgType, TypedArg, type_id},
 };
 use arinsal_term::{
-    ExportEntry, FunEntry, ProcessHeap, Term, TermBuilder, TermKind, atoms, exact_eq, global_atoms,
+    ExportEntry, FunEntry, ProcessHeap, Term, TermBuilder, TermKind, atoms, global_atoms,
 };
 use similar_asserts::assert_eq;
 
@@ -179,7 +182,7 @@ fn run(
     module: &arinsal_beamasm::module::FinalizedModule,
     first: Term,
     second: Term,
-) -> [u64; 1024] {
+) -> [u64; arinsal_beamasm::ERTS_X_REGS_ALLOCATED] {
     let mut regs = SchedulerRegisters::default();
     regs.x_reg_array[0] = arinsal_beamasm::rt::fixture_term(bits(first));
     regs.x_reg_array[1] = arinsal_beamasm::rt::fixture_term(bits(second));
@@ -598,14 +601,7 @@ fn native_is_function2() {
 fn native_is_eq_exact() {
     let f = terms();
     native_guard(
-        |a| {
-            a.emit_is_eq_exact(
-                ArgVal::X(0),
-                ArgVal::X(1),
-                2,
-                (eq_helper as extern "C" fn(u64, u64) -> i32) as usize,
-            )
-        },
+        |a| a.emit_is_eq_exact(ArgVal::X(0), ArgVal::X(1), 2),
         f.one,
         f.one_float,
         false,
@@ -630,82 +626,44 @@ fn typed_atom_exact_compare_does_not_call_the_runtime() {
             unit: 1,
         },
     );
+    let calls = common::EQ_CALLS.load(std::sync::atomic::Ordering::Relaxed);
     native_guard(
-        |a| {
-            a.emit_is_eq_exact(
-                typed,
-                ArgVal::X(1),
-                2,
-                (exploding_eq as extern "C" fn(u64, u64) -> i32) as usize,
-            )
-        },
+        |a| a.emit_is_eq_exact(typed, ArgVal::X(1), 2),
         atom,
         atom,
         true,
     );
     native_guard(
-        |a| {
-            a.emit_is_ne_exact(
-                typed,
-                ArgVal::X(1),
-                2,
-                (exploding_eq as extern "C" fn(u64, u64) -> i32) as usize,
-            )
-        },
+        |a| a.emit_is_ne_exact(typed, ArgVal::X(1), 2),
         atom,
         fixture.tuple,
         true,
     );
-}
-
-/// The C `eq` the general path calls: exact equality of two terms.
-extern "C" fn eq_helper(a: u64, b: u64) -> i32 {
-    i32::from(exact_eq(rt::fixture_term(a), rt::fixture_term(b)))
-}
-
-extern "C" fn exploding_eq(_: u64, _: u64) -> i32 {
-    panic!("always-immediate comparison must not call the runtime");
+    assert_eq!(
+        common::EQ_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+        calls,
+        "an always-immediate comparison must not call the runtime"
+    );
 }
 
 #[test]
 fn exact_comparisons_against_small_and_atom_immediates_are_inline() {
     let fixture = terms();
     native_guard(
-        |a| {
-            a.emit_is_eq_exact(
-                ArgVal::X(0),
-                ArgVal::Immediate(bits(fixture.one)),
-                2,
-                (eq_helper as extern "C" fn(u64, u64) -> i32) as usize,
-            )
-        },
+        |a| a.emit_is_eq_exact(ArgVal::X(0), ArgVal::Immediate(bits(fixture.one)), 2),
         fixture.one,
         fixture.one,
         true,
     );
     native_guard(
-        |a| {
-            a.emit_is_ne_exact(
-                ArgVal::X(0),
-                ArgVal::Immediate(bits(fixture.one)),
-                2,
-                (eq_helper as extern "C" fn(u64, u64) -> i32) as usize,
-            )
-        },
+        |a| a.emit_is_ne_exact(ArgVal::X(0), ArgVal::Immediate(bits(fixture.one)), 2),
         fixture.one_float,
         fixture.one,
         true,
     );
     let atom = Term::atom(global_atoms().intern("guard_alpha").unwrap());
     native_guard(
-        |a| {
-            a.emit_is_eq_exact(
-                ArgVal::X(0),
-                ArgVal::Immediate(bits(atom)),
-                2,
-                (eq_helper as extern "C" fn(u64, u64) -> i32) as usize,
-            )
-        },
+        |a| a.emit_is_eq_exact(ArgVal::X(0), ArgVal::Immediate(bits(atom)), 2),
         atom,
         atom,
         true,
@@ -715,14 +673,7 @@ fn exact_comparisons_against_small_and_atom_immediates_are_inline() {
 fn native_is_ne_exact() {
     let f = terms();
     native_guard(
-        |a| {
-            a.emit_is_ne_exact(
-                ArgVal::X(0),
-                ArgVal::X(1),
-                2,
-                (eq_helper as extern "C" fn(u64, u64) -> i32) as usize,
-            )
-        },
+        |a| a.emit_is_ne_exact(ArgVal::X(0), ArgVal::X(1), 2),
         f.one,
         f.one_float,
         true,
@@ -1089,28 +1040,14 @@ fn shape_fixture() -> ShapeFixture {
 fn check_shape(literal: Term, cases: &[(Term, bool)]) {
     for &(value, equal) in cases {
         native_guard_literal(
-            |a| {
-                a.emit_is_eq_exact(
-                    ArgVal::X(0),
-                    ArgVal::Literal(0),
-                    2,
-                    (eq_helper as extern "C" fn(u64, u64) -> i32) as usize,
-                )
-            },
+            |a| a.emit_is_eq_exact(ArgVal::X(0), ArgVal::Literal(0), 2),
             literal,
             value,
             literal,
             equal,
         );
         native_guard_literal(
-            |a| {
-                a.emit_is_ne_exact(
-                    ArgVal::X(0),
-                    ArgVal::Literal(0),
-                    2,
-                    (eq_helper as extern "C" fn(u64, u64) -> i32) as usize,
-                )
-            },
+            |a| a.emit_is_ne_exact(ArgVal::X(0), ArgVal::Literal(0), 2),
             literal,
             value,
             literal,
@@ -1197,28 +1134,14 @@ fn generic_literal_takes_the_eq_call() {
     let f = shape_fixture();
     // `1 =:= 1.0` is false: the float is boxed and only the general path can tell.
     native_guard_literal(
-        |a| {
-            a.emit_is_eq_exact(
-                ArgVal::X(0),
-                ArgVal::Literal(0),
-                2,
-                (eq_helper as extern "C" fn(u64, u64) -> i32) as usize,
-            )
-        },
+        |a| a.emit_is_eq_exact(ArgVal::X(0), ArgVal::Literal(0), 2),
         f.one_float,
         f.one,
         f.one_float,
         false,
     );
     native_guard_literal(
-        |a| {
-            a.emit_is_eq_exact(
-                ArgVal::X(0),
-                ArgVal::Literal(0),
-                2,
-                (eq_helper as extern "C" fn(u64, u64) -> i32) as usize,
-            )
-        },
+        |a| a.emit_is_eq_exact(ArgVal::X(0), ArgVal::Literal(0), 2),
         f.one_float,
         f.one_float,
         f.one_float,
@@ -1232,20 +1155,8 @@ fn generic_literal_takes_the_eq_call() {
 #[test]
 fn exact_comparison_runtime_call_keeps_x4_and_x5() {
     let fixture = terms();
-    let mut clobber = BeamModuleAssembler::new();
-    clobber.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
-    clobber
-        .emit_raw(|e| {
-            e.mov_const(Gpr::x(15), 0xdead_0015)?;
-            e.mov_const(Gpr::x(16), 0xdead_0016)?;
-            e.mov_const(Gpr::x(0), 1)?;
-            e.ret(Gpr::x(30))
-        })
-        .unwrap();
-    let clobber = clobber.finalize().unwrap();
-    let eq = clobber.memory.ptr_at(0) as usize;
     let finalized = module(|asm| {
-        asm.emit_is_eq_exact(ArgVal::X(0), ArgVal::X(1), 2, eq)?;
+        asm.emit_is_eq_exact(ArgVal::X(0), ArgVal::X(1), 2)?;
         asm.emit_raw(|e| {
             e.mov_reg(Gpr::x(0), Gpr::xzr())?;
             e.ret(Gpr::x(30))

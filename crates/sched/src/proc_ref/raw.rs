@@ -413,7 +413,7 @@ pub(crate) fn current_process_held<T: Task>(
     debug_assert!(esdp.worker.is_some(), "erts_schedule: a normal scheduler");
     let current = esdp
         .current_process
-        .borrow()
+        .get()
         .expect("erts_schedule: p is esdp->current_process");
     let cell = current.cell.data_ptr();
     // SAFETY: `cell` addresses the live task cell of `current` (the reference above keeps the

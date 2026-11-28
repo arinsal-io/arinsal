@@ -4,11 +4,11 @@
 
 use super::{MsAccAction, MsAccSnapshot};
 use crate::{MSACC_STATE_COUNT, MsaccState};
-use arinsal_term::Term;
 use std::cell::Cell;
 use std::ffi::{CStr, CString};
 use std::mem::MaybeUninit;
 use std::os::raw::c_char;
+use std::ptr::NonNull;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -30,7 +30,7 @@ struct ErtsMsAcc {
     mtx: MaybeUninit<libc::pthread_mutex_t>,
     next: ErtsMsAccPtr,
     tid: libc::pthread_t,
-    id: Term,
+    id: u64,
     thread_type: *mut c_char,
     perf_counter: u64,
     state: usize,
@@ -94,9 +94,22 @@ pub(super) fn tsd_is_set() -> bool {
     !tsd().is_null()
 }
 
-/// Allocate one counter record and link it to the managed or unmanaged thread list.
+/// Words of permanent allocator storage required for one accounting record.
+pub const ALLOCATION_WORDS: usize =
+    core::mem::size_of::<ErtsMsAcc>().div_ceil(core::mem::size_of::<u64>());
+
+/// Initialize the allocated counter record and link it to the thread list.
+///
+/// # Safety
+/// Storage must be aligned and have room for `ALLOCATION_WORDS` words, and last
+/// until runtime exit. The supplied ID is an Erlang small-integer word.
 // Port of erts/emulator/beam/erl_msacc.c (erts_msacc_init_thread), OTP-29.1.1.
-pub(super) fn init_thread(thread_type: &'static str, id: i64, managed: bool) -> ErtsMsAccPtr {
+pub unsafe fn init_thread(
+    allocation: NonNull<u64>,
+    thread_type: &'static str,
+    id: u64,
+    managed: bool,
+) {
     let mut mtx = MaybeUninit::<libc::pthread_mutex_t>::uninit();
     if !managed {
         // SAFETY: mtx points to suitably aligned storage and is initialized once before publication.
@@ -104,13 +117,6 @@ pub(super) fn init_thread(thread_type: &'static str, id: i64, managed: bool) -> 
             std::process::abort();
         }
     }
-    let id = Term::small(id).expect("msacc thread id fits an Erlang small integer");
-    let allocation_words = core::mem::size_of::<ErtsMsAcc>().div_ceil(core::mem::size_of::<u64>());
-    let allocation = arinsal_alloc::typed::AllocBlock::new(
-        arinsal_alloc::typed::ErtsAlcType::MSACC,
-        allocation_words,
-    )
-    .unwrap_or_else(|_| std::process::abort());
     let msacc_node = ErtsMsAcc {
         unmanaged: i32::from(!managed),
         mtx,
@@ -124,7 +130,7 @@ pub(super) fn init_thread(thread_type: &'static str, id: i64, managed: bool) -> 
         state: MsaccState::Other as usize,
         counters: [0; MSACC_STATE_COUNT],
     };
-    let msacc = allocation.into_raw().cast::<ErtsMsAcc>().as_ptr();
+    let msacc = allocation.cast::<ErtsMsAcc>().as_ptr();
     // SAFETY: `AllocBlock` returned aligned storage for at least one ErtsMsAcc, which is written
     // exactly once and retained for the runtime lifetime like `erts_alloc(ERTS_ALC_T_MSACC)`.
     unsafe { msacc.write(msacc_node) };
@@ -142,7 +148,6 @@ pub(super) fn init_thread(thread_type: &'static str, id: i64, managed: bool) -> 
             set_tsd(msacc);
         }
     }
-    ErtsMsAccPtr(msacc)
 }
 
 pub(super) fn enabled() -> bool {
@@ -303,10 +308,8 @@ fn snapshot(msacc: &ErtsMsAcc) -> MsAccSnapshot {
         .into_owned();
     MsAccSnapshot {
         thread_type,
-        id: msacc
-            .id
-            .as_small()
-            .expect("msacc id is a tagged small integer"),
+        // signed_val(id), erl_term.h, OTP-29.1.1.
+        id: (msacc.id as i64) >> 4,
         counters: msacc.counters,
     }
 }

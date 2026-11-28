@@ -661,17 +661,18 @@ impl CodeIndexes {
         the_active_code_index.store(ix as u32, Ordering::Release);
         the_staging_code_index.store(((ix + 1) % ERTS_NUM_CODE_IX) as u32, Ordering::Release);
     }
+}
 
-    /// The code index a process runs native code with: `ERTS_SAVE_CALLS_CODE_IX` while it
-    /// saves calls, otherwise the active one.
-    // Port of erts/emulator/beam/jit/arm/process_main.cpp:236-247 and
-    // jit/x86/process_main.cpp:289-300, OTP-29.1.1.
-    pub(crate) fn process_code_ix(&self, saves_calls: bool) -> usize {
-        if saves_calls {
-            ERTS_SAVE_CALLS_CODE_IX
-        } else {
-            self.active()
-        }
+/// The code index a process runs native code with: `ERTS_SAVE_CALLS_CODE_IX` while it saves
+/// calls, otherwise a plain read of `the_active_code_index`.
+// Port of erts/emulator/beam/jit/arm/process_main.cpp:236-247 and
+// jit/x86/process_main.cpp:289-300, OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn process_code_ix(saves_calls: bool) -> usize {
+    if saves_calls {
+        ERTS_SAVE_CALLS_CODE_IX
+    } else {
+        the_active_code_index.load(Ordering::Acquire) as usize
     }
 }
 
@@ -811,16 +812,16 @@ mod tests {
         assert_eq!((indexes.active(), indexes.staging()), (1, 2));
         indexes.commit_indexes();
         assert_eq!((indexes.active(), indexes.staging()), (2, 0));
-        assert_eq!(indexes.process_code_ix(false), 2);
-        assert_eq!(indexes.process_code_ix(true), ERTS_SAVE_CALLS_CODE_IX);
+        assert_eq!(process_code_ix(false), 2);
+        assert_eq!(process_code_ix(true), ERTS_SAVE_CALLS_CODE_IX);
     }
 
     #[test]
     fn save_calls_overrides_the_active_index_the_way_process_main_does() {
         let indexes = CodeIndexes::new();
         indexes.commit_indexes();
-        similar_asserts::assert_eq!(indexes.process_code_ix(false), indexes.active());
-        similar_asserts::assert_eq!(indexes.process_code_ix(true), ERTS_SAVE_CALLS_CODE_IX);
+        similar_asserts::assert_eq!(process_code_ix(false), indexes.active());
+        similar_asserts::assert_eq!(process_code_ix(true), ERTS_SAVE_CALLS_CODE_IX);
     }
 
     /// A fresh index set: these tests assert exact index and table state, which the process's

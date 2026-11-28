@@ -869,6 +869,11 @@ fn dist_mixed_pending_spawn_link_parent_exit_waits_for_reply() {
 /// the parent's actual exit reason, whether the reply was queued before the exit
 /// (erl_proc_sig_queue.c:5927 handle_dist_spawn_reply_exiting) or saved after it
 /// (dist.c:552 dist_pend_spawn_exit_save_child_result).
+///
+/// Each child's own exit reason is read from a `procs` trace on the remote node: erts gives
+/// no order between the child's first instruction and the incoming link exit
+/// (erl_process.c erl_create_process sends the spawn reply before the child runs), so a
+/// child that would trap exits can be killed before it does.
 #[test]
 fn dist_mixed_spawn_reply_exiting_parent_sends_real_reason() {
     let _serial = serial_test();
@@ -879,11 +884,12 @@ fn dist_mixed_spawn_reply_exiting_parent_sends_real_reason() {
         &host,
         &format!(
             concat!(
-                "N={n}, pong=net_adm:ping(N), Self=self(), ",
-                "F=fun() -> process_flag(trap_exit,true), receive {{'EXIT',_,Why}} -> Self ! {{why,Why}} after 20000 -> Self ! {{why,timeout}} end end, ",
+                "N={n}, pong=net_adm:ping(N), Self=self(), Here=node(), ",
+                "_=erpc:call(N,fun() -> T=spawn(fun() -> Loop=fun Loop(Kids,Reasons) when length(Reasons) =:= 24 -> Self ! {{child_reasons,Reasons}}, Loop(Kids,[]); Loop(Kids,Reasons) -> receive {{trace,C,spawned,P,_}} when node(P) =:= Here -> Loop([C|Kids],Reasons); {{trace,C,exit,R}} -> case lists:member(C,Kids) of true -> Loop(Kids,[R|Reasons]); false -> Loop(Kids,Reasons) end; _ -> Loop(Kids,Reasons) end end, Loop([],[]) end), erlang:trace(new_processes,true,[procs,{{tracer,T}}]) end), ",
+                "F=fun() -> receive after 20000 -> exit(no_parent_exit) end end, ",
                 "Spin=fun Spin(0) -> ok; Spin(K) -> erlang:yield(), Spin(K-1) end, ",
                 "[spawn(fun() -> erlang:spawn_request(N,erlang,apply,[F,[]],[link]), case K rem 3 of 0 -> ok; 1 -> Spin(K); 2 -> receive {{spawn_reply,_,ok,_}} -> ok after 10000 -> ok end end, exit({{real_reason,K}}) end) || K <- lists:seq(1,24)], ",
-                "Got=lists:sort([receive {{why,W}} -> W after 20000 -> exit(no_child_exit) end || _ <- lists:seq(1,24)]), ",
+                "Got=receive {{child_reasons,Rs}} -> lists:sort(Rs) after 30000 -> exit(no_child_exit) end, ",
                 "Expected=lists:sort([{{real_reason,K}} || K <- lists:seq(1,24)]), ",
                 "case Got of Expected -> ok; _ -> exit({{wrong_reasons,Got}}) end, ",
                 "io:format(\"DIST_MIXED_OK spawn_reply_exiting~n\")"

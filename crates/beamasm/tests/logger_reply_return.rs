@@ -1,6 +1,7 @@
 #![cfg(target_arch = "aarch64")]
 use arinsal_term_test_symbols as _;
 
+// The byte-test collector (`erts_garbage_collect_nobump`) the fragments link.
 mod common;
 
 use arinsal_beamasm::{
@@ -37,7 +38,6 @@ fn reply_return(idle: bool) -> (u64, u64, u64) {
         ArgVal::Immediate(atom("idle")),
         ArgVal::Immediate(0),
         ArgVal::X(2),
-        map_fragments().map_runtime(),
     )
     .unwrap();
     let mut alternatives = [
@@ -113,8 +113,4 @@ fn reply_return_preserves_reply_and_state_for_both_idle_states() {
     assert_ne!(state, 0);
     let (_, state, _) = reply_return(false);
     assert_ne!(state, 0);
-}
-
-fn map_fragments() -> &'static arinsal_beamasm::beam_asm_global::BeamGlobalAssembler {
-    Box::leak(Box::new(common::global_assembler(0, 0, Default::default())))
 }
