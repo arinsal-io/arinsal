@@ -36,28 +36,6 @@ const fn logical_xreg(index: u8) -> Gpr {
     Gpr::x(index)
 }
 
-/// The process-wide map fragments a module calls (the map fragments of the `BeamGlobalAssembler`).
-#[derive(Clone, Copy, Default)]
-pub struct MapRuntime {
-    /// Shared map construction fragment (`new_map_shared`).
-    pub new_map_shared: usize,
-    /// Shared single-pair exact update fragment (`erts_maps_update`).
-    pub update_single_exact_shared: usize,
-    /// Shared single-pair associative update fragment (`update_map_single_assoc_shared`).
-    pub update_single_assoc_shared: usize,
-    /// Shared multi-pair associative update fragment (`update_map_assoc_shared`).
-    pub update_assoc_shared: usize,
-    /// Shared multi-pair exact update fragment of an instruction with a failure label
-    /// (`update_map_exact_guard_shared`).
-    pub update_exact_guard_shared: usize,
-    /// Shared multi-pair exact update fragment of a body (`update_map_exact_body_shared`).
-    pub update_exact_shared: usize,
-    /// `i_get_map_element_shared` fragment (`BeamGlobalAssembler::get_element_shared`).
-    pub get_element_shared: usize,
-    /// `i_get_map_element_hash_shared` fragment (`BeamGlobalAssembler::get_element_hash_shared`).
-    pub get_element_hash_shared: usize,
-}
-
 /// The `hashmap_make_hash` the loader passes to `i_get_map_element_hash` for an
 /// immediate key; other literal keys are hashed by the runtime lookup.
 // Port of erts/emulator/beam/generators.tab (gen.get_map_element) and erl_map.h:216
@@ -122,20 +100,6 @@ impl BeamGlobalAssembler {
             Some(raise_exception),
         )
         .map_err(fail)
-    }
-
-    /// The [`MapRuntime`] a module uses: every fragment entry.
-    pub fn map_runtime(&self) -> MapRuntime {
-        MapRuntime {
-            new_map_shared: self.new_map_shared(),
-            update_single_exact_shared: self.update_single_exact_shared(),
-            update_single_assoc_shared: self.update_single_assoc_shared(),
-            update_assoc_shared: self.update_assoc_shared(),
-            update_exact_guard_shared: self.update_exact_guard_shared(),
-            update_exact_shared: self.update_exact_shared(),
-            get_element_shared: self.get_element_shared(),
-            get_element_hash_shared: self.get_element_hash_shared(),
-        }
     }
 
     /// Entry of `new_map_shared`: live X count in X2, number of key/value terms in X3, the
@@ -410,7 +374,6 @@ impl BeamModuleAssembler {
         src: ArgVal,
         key: ArgVal,
         dst: ArgVal,
-        runtime: MapRuntime,
     ) -> Result<(), ModuleError> {
         // erts' `maybe_one_of<BeamTypeId::MaybeImmediate>(Key)`: only a boxed literal is
         // known not to be an immediate. Any other key goes through the shared fragment.
@@ -421,7 +384,11 @@ impl BeamModuleAssembler {
         self.code.emit(|e| e.mov_reg(Gpr::x(1), key))?;
         let fail = self.label(fail);
         if key_is_immediate {
-            return self.emit_get_element_fragment_call(runtime.get_element_shared, fail, dst);
+            return self.emit_get_element_fragment_call(
+                self.yield_fragments.i_get_map_element_shared,
+                fail,
+                dst,
+            );
         }
         self.emit_get_map_element_call(addr(crate::rt::get_map_element as *const ()))?;
         self.code.cbz(Gpr::x(0), fail)?;
@@ -437,7 +404,6 @@ impl BeamModuleAssembler {
         key: ArgVal,
         hash: ArgVal,
         dst: ArgVal,
-        runtime: MapRuntime,
     ) -> Result<(), ModuleError> {
         let fail = self.label(fail);
         // erts calls the shared fragment only for an immediate key (`Key.isImmed()`); any
@@ -460,7 +426,11 @@ impl BeamModuleAssembler {
                     self.code.emit(|e| e.mov_reg(Gpr::x(2), reg))?;
                 }
             }
-            return self.emit_get_element_fragment_call(runtime.get_element_hash_shared, fail, dst);
+            return self.emit_get_element_fragment_call(
+                self.yield_fragments.i_get_map_element_hash_shared,
+                fail,
+                dst,
+            );
         }
         for (arg, value) in [(Gpr::x(0), src), (Gpr::x(1), key), (Gpr::x(2), hash)] {
             let reg = self.source_reg(value)?;
@@ -494,12 +464,7 @@ impl BeamModuleAssembler {
     /// Emits the generic runtime lookup for a boxed-only key.
     // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:813-822,891-913,
     // OTP-29.1.1 (`runtime_call<get_map_element>`).
-    pub(crate) fn emit_map_get_runtime(
-        &mut self,
-        key: Gpr,
-        map: Gpr,
-        _runtime: MapRuntime,
-    ) -> Result<(), ModuleError> {
+    pub(crate) fn emit_map_get_runtime(&mut self, key: Gpr, map: Gpr) -> Result<(), ModuleError> {
         self.code.emit(|e| {
             e.mov_reg(Gpr::x(17), key)?;
             e.mov_reg(Gpr::x(0), map)?;
@@ -647,7 +612,6 @@ impl BeamModuleAssembler {
         dst: ArgVal,
         live: u32,
         args: &[ArgVal],
-        runtime: MapRuntime,
     ) -> Result<(), ModuleError> {
         if !args.len().is_multiple_of(2) {
             return Err(ModuleError::InvalidOperand(
@@ -659,7 +623,7 @@ impl BeamModuleAssembler {
             e.mov_const(ARG3, u64::from(live))?;
             e.mov_const(ARG4, args.len() as u64)
         })?;
-        self.fragment_call(runtime.new_map_shared)?;
+        self.fragment_call(self.yield_fragments.new_map_shared)?;
         self.store_map_result(dst, ARG1)
     }
 
@@ -671,7 +635,6 @@ impl BeamModuleAssembler {
         dst: ArgVal,
         live: u32,
         updates: &[ArgVal],
-        runtime: MapRuntime,
     ) -> Result<(), ModuleError> {
         if !updates.len().is_multiple_of(2) {
             return Err(ModuleError::InvalidOperand(
@@ -687,7 +650,7 @@ impl BeamModuleAssembler {
                 let reg = self.source_reg(value)?;
                 self.code.emit(|e| e.mov_reg(target, reg))?;
             }
-            self.fragment_call(runtime.update_single_assoc_shared)?;
+            self.fragment_call(self.yield_fragments.update_map_single_assoc_shared)?;
             return self.store_map_result(dst, Gpr::x(0));
         }
         let source = self.source_reg_into(src, TMP1)?;
@@ -697,7 +660,7 @@ impl BeamModuleAssembler {
             e.mov_const(ARG3, u64::from(live))?;
             e.mov_const(ARG4, updates.len() as u64)
         })?;
-        self.fragment_call(runtime.update_assoc_shared)?;
+        self.fragment_call(self.yield_fragments.update_map_assoc_shared)?;
         self.store_map_result(dst, ARG1)
     }
 
@@ -710,7 +673,6 @@ impl BeamModuleAssembler {
         dst: ArgVal,
         live: u32,
         updates: &[ArgVal],
-        runtime: MapRuntime,
     ) -> Result<(), ModuleError> {
         if !updates.len().is_multiple_of(2) {
             return Err(ModuleError::InvalidOperand(
@@ -726,7 +688,7 @@ impl BeamModuleAssembler {
                 let reg = self.source_reg(value)?;
                 self.code.emit(|e| e.mov_reg(target, reg))?;
             }
-            self.fragment_call(runtime.update_single_exact_shared)?;
+            self.fragment_call(self.yield_fragments.update_map_single_exact_body_shared)?;
             return self.store_map_result(dst, Gpr::x(0));
         }
         let source = self.source_reg_into(src, ARG4)?;
@@ -737,11 +699,11 @@ impl BeamModuleAssembler {
             e.mov_const(ARG4, updates.len() as u64)
         })?;
         if fail != 0 {
-            self.fragment_call(runtime.update_exact_guard_shared)?;
+            self.fragment_call(self.yield_fragments.update_map_exact_guard_shared)?;
             let fail_label = self.label(fail);
             self.code.cbz(ARG1, fail_label)?;
         } else {
-            self.fragment_call(runtime.update_exact_shared)?;
+            self.fragment_call(self.yield_fragments.update_map_exact_body_shared)?;
         }
         self.store_map_result(dst, ARG1)
     }

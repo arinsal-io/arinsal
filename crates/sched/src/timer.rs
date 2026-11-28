@@ -1437,13 +1437,11 @@ mod tests {
             let freed_ref = &freed;
             let target_ref = &target;
             scope.spawn(move || {
-                let managed = crate::thr_progress::register_managed_thread(
+                let managed = crate::ssi::raw::register_managed(
                     &progress_ref,
-                    1,
-                    Arc::new(crate::ssi::ErtsSchedulerSleepInfo::new(
-                        0,
-                        crate::sched_poll_interrupt,
-                    )),
+                    Box::leak(Box::new(crate::ssi::ErtsSchedulerSleepInfo::new(0))),
+                    Some(1),
+                    false,
                 );
                 let timer = TimerPtr::<TestTask<DropMessage>>::from_word(timer_word);
                 similar_asserts::assert_eq!(timer.access_btm(true, || 0), Some((100, false)));
@@ -1461,13 +1459,11 @@ mod tests {
                 }
             });
 
-            let managed = crate::thr_progress::register_managed_thread(
+            let managed = crate::ssi::raw::register_managed(
                 &progress,
-                0,
-                Arc::new(crate::ssi::ErtsSchedulerSleepInfo::new(
-                    0,
-                    crate::sched_poll_interrupt,
-                )),
+                Box::leak(Box::new(crate::ssi::ErtsSchedulerSleepInfo::new(0))),
+                Some(0),
+                false,
             );
             ready_rx.recv().unwrap();
             let handle = || {

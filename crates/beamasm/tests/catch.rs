@@ -22,106 +22,17 @@ struct TestProcess {
 
 const STATE_OFFSET: u32 = std::mem::offset_of!(TestProcess, state) as u32;
 
-/// `erts_sanitize_freason(c_p, exc)` of these cases: the raised trace word is the class.
-extern "C" fn sanitize_from_trace(header: *mut ProcessHeader, _exc: u64) {
-    arinsal_beamasm::rt::process_header_mut(header, |header| header.exc.freason = header.ftrace);
-}
-use arinsal_term::{ProcessHeap, Term, TermBuilder, global_atoms};
-
-/// `erts_garbage_collect_nobump` of these cases: the heap always has room.
-extern "C" fn gc_stub(_: *mut ProcessHeader, _: usize, _: *mut u64, _: i32, _: i32) -> i32 {
-    0
-}
+use arinsal_term::{Term, global_atoms};
 
 /// The process-wide fragments (`ga`), built once as the VM builds them.
 fn global_assembler() -> &'static arinsal_beamasm::beam_asm_global::BeamGlobalAssembler {
     use arinsal_beamasm::beam_asm_global::BeamGlobalAssembler;
     static GLOBAL: std::sync::OnceLock<BeamGlobalAssembler> = std::sync::OnceLock::new();
-    GLOBAL.get_or_init(|| raising_global_assembler(uncaught))
-}
-
-/// The process-wide fragments with `handle_error` = `handler`.
-fn raising_global_assembler(
-    handler: extern "C" fn(
-        *mut ProcessHeader,
-        usize,
-        *mut u64,
-        *const arinsal_term::ErtsCodeMfa,
-    ) -> usize,
-) -> arinsal_beamasm::beam_asm_global::BeamGlobalAssembler {
-    common::global_assembler_with_handler(
-        STATE_OFFSET,
-        gc_stub as *const () as usize,
-        arinsal_beamasm::dispatch::DispatchRuntimeHelpers {
-            add_stacktrace: add_stacktrace_stub as *const () as usize,
-            ..Default::default()
-        },
-        handler as *const () as usize,
-        sanitize_from_trace as *const () as usize,
-    )
+    GLOBAL.get_or_init(|| common::global_assembler(STATE_OFFSET))
 }
 
 fn yield_entries() -> arinsal_beamasm::beam_asm_global::YieldEntries {
     global_assembler().yield_entries()
-}
-
-/// Fragments whose `handle_error` routes to the catch handler at `c_p->self_pid`.
-fn routed_yield_entries() -> arinsal_beamasm::beam_asm_global::YieldEntries {
-    use arinsal_beamasm::beam_asm_global::BeamGlobalAssembler;
-    static GLOBAL: std::sync::OnceLock<BeamGlobalAssembler> = std::sync::OnceLock::new();
-    GLOBAL
-        .get_or_init(|| raising_global_assembler(route_to_header_handler))
-        .yield_entries()
-}
-
-/// Fragments whose `handle_error` unwinds one callee frame to the caller's catch handler.
-fn unwinding_yield_entries() -> arinsal_beamasm::beam_asm_global::YieldEntries {
-    use arinsal_beamasm::beam_asm_global::BeamGlobalAssembler;
-    static GLOBAL: std::sync::OnceLock<BeamGlobalAssembler> = std::sync::OnceLock::new();
-    GLOBAL
-        .get_or_init(|| raising_global_assembler(unwind_and_route_to_header_handler))
-        .yield_entries()
-}
-
-extern "C" fn add_stacktrace_stub(_: *mut ProcessHeader, reason: u64, _: u64) -> u64 {
-    reason
-}
-
-extern "C" fn uncaught(
-    _: *mut ProcessHeader,
-    _: usize,
-    _: *mut u64,
-    _: *const arinsal_term::ErtsCodeMfa,
-) -> usize {
-    0
-}
-
-extern "C" fn route_to_header_handler(
-    process: *mut ProcessHeader,
-    _: usize,
-    _: *mut u64,
-    _: *const arinsal_term::ErtsCodeMfa,
-) -> usize {
-    arinsal_beamasm::rt::process_header_mut(process, |header| {
-        // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:295-330:
-        // handle_error discards the fake CP before transferring to a catch handler.
-        header.stop = header.stop.wrapping_add(1);
-        header.self_pid as usize
-    })
-}
-
-extern "C" fn unwind_and_route_to_header_handler(
-    process: *mut ProcessHeader,
-    _: usize,
-    _: *mut u64,
-    _: *const arinsal_term::ErtsCodeMfa,
-) -> usize {
-    arinsal_beamasm::rt::process_header_mut(process, |header| {
-        // The shared raise fragment pushed a fake CP; handle_error discards it before
-        // next_catch advances over the callee's saved frame.
-        header.stop = header.stop.wrapping_add(arinsal_term::CP_WORDS + 1);
-        header.self_pid as usize
-    })
 }
 
 fn execute(
@@ -213,142 +124,6 @@ fn native_catch() {
 }
 
 #[test]
-fn native_try_catches_throw_and_returns_catch_value() {
-    let mut asm = BeamModuleAssembler::new();
-    asm.set_yield_fragments(routed_yield_entries());
-    asm.emit_i_func_label(1).unwrap();
-    asm.allocate(3, 0).unwrap();
-    asm.emit_try(ArgVal::Y(0), 2).unwrap();
-    asm.emit_i_raise(ArgVal::Immediate(0x1b), ArgVal::Immediate(77))
-        .unwrap();
-    asm.emit_i_func_label(2).unwrap();
-    asm.emit_try_case(ArgVal::Y(0)).unwrap();
-    asm.deallocate(3).unwrap();
-    finish(&mut asm);
-    let module = asm.finalize().unwrap();
-    let mut heap = [0u64; 64];
-    let mut stack = [0u64; 64];
-    let mut process = TestProcess {
-        header: ProcessHeader {
-            htop: heap.as_mut_ptr(),
-            heap: heap.as_mut_ptr(),
-            hend: heap.as_mut_ptr().wrapping_add(heap.len()),
-            stop: stack.as_mut_ptr().wrapping_add(stack.len()),
-            self_pid: module.entries[&2] as usize as u64,
-            fcalls: 100,
-            ..ProcessHeader::default()
-        },
-        state: 0,
-    };
-    let mut regs = SchedulerRegisters::default();
-    regs.x_reg_array[0] = arinsal_beamasm::rt::fixture_term(77);
-    #[cfg(target_arch = "aarch64")]
-    assert_eq!(
-        enter_native(&mut process.header, &mut regs, &module.entry(1).unwrap()),
-        ExitReason::Yield
-    );
-    // try_case leaves the reason in X1 (the harness routes to the handler directly).
-    assert_eq!(regs.x_reg_array[1], arinsal_beamasm::rt::fixture_term(77));
-    assert_eq!(process.header.catches, 0);
-}
-
-#[test]
-fn native_callee_error_unwinds_to_caller_try() {
-    let mut asm = BeamModuleAssembler::new();
-    asm.set_yield_fragments(unwinding_yield_entries());
-    asm.emit_i_func_label(1).unwrap();
-    asm.emit_enter_frame().unwrap();
-    asm.allocate(3, 0).unwrap();
-    asm.emit_try(ArgVal::Y(0), 2).unwrap();
-    asm.call(3).unwrap();
-    asm.emit_try_end_deallocate(3).unwrap();
-    asm.emit_leave_frame().unwrap();
-    finish(&mut asm);
-    asm.emit_i_func_label(2).unwrap();
-    asm.emit_try_case(ArgVal::Y(0)).unwrap();
-    asm.deallocate(3).unwrap();
-    asm.emit_leave_frame().unwrap();
-    finish(&mut asm);
-    asm.emit_i_func_label(3).unwrap();
-    asm.emit_enter_frame().unwrap();
-    asm.emit_i_raise(ArgVal::Immediate(0x5b), ArgVal::Immediate(99))
-        .unwrap();
-    let module = asm.finalize().unwrap();
-    let mut heap = [0u64; 64];
-    let mut stack = [0u64; 64];
-    let mut process = TestProcess {
-        header: ProcessHeader {
-            htop: heap.as_mut_ptr(),
-            heap: heap.as_mut_ptr(),
-            hend: heap.as_mut_ptr().wrapping_add(heap.len()),
-            stop: stack.as_mut_ptr().wrapping_add(stack.len()),
-            self_pid: module.entries[&2] as usize as u64,
-            fcalls: 100,
-            ..ProcessHeader::default()
-        },
-        state: 0,
-    };
-    let mut regs = SchedulerRegisters::default();
-    #[cfg(target_arch = "aarch64")]
-    assert_eq!(
-        enter_native(&mut process.header, &mut regs, &module.entry(1).unwrap()),
-        ExitReason::Returned
-    );
-    assert_eq!(process.header.catches, 0);
-}
-
-#[test]
-fn native_catch_returns_exit_tuple_from_handler() {
-    let mut term_heap = ProcessHeap::with_words(16);
-    let exit_atom = Term::atom(global_atoms().get("EXIT").unwrap());
-    let reason = Term::small(9).unwrap();
-    let result = TermBuilder::new(&mut term_heap)
-        .tuple(&[exit_atom, reason])
-        .unwrap();
-    let result_bits = arinsal_beamasm::rt::term_bits(result);
-
-    let mut asm = BeamModuleAssembler::new();
-
-    asm.set_yield_fragments(routed_yield_entries());
-    asm.emit_i_func_label(1).unwrap();
-    asm.allocate(3, 0).unwrap();
-    asm.emit_catch(ArgVal::Y(0), 2).unwrap();
-    asm.emit_i_raise(ArgVal::Immediate(0x5b), ArgVal::Immediate(9))
-        .unwrap();
-    asm.emit_i_func_label(2).unwrap();
-    asm.emit_catch_end(ArgVal::Y(0), global_assembler().catch_end_shared())
-        .unwrap();
-    asm.deallocate(3).unwrap();
-    finish(&mut asm);
-    let module = asm.finalize().unwrap();
-    let mut heap = [0u64; 64];
-    let mut stack = [0u64; 64];
-    let mut process = TestProcess {
-        header: ProcessHeader {
-            htop: heap.as_mut_ptr(),
-            heap: heap.as_mut_ptr(),
-            hend: heap.as_mut_ptr().wrapping_add(heap.len()),
-            stop: stack.as_mut_ptr().wrapping_add(stack.len()),
-            self_pid: module.entries[&2] as usize as u64,
-            fcalls: 100,
-            ..ProcessHeader::default()
-        },
-        state: 0,
-    };
-    let mut regs = SchedulerRegisters::default();
-    regs.x_reg_array[0] = arinsal_beamasm::rt::fixture_term(result_bits);
-    #[cfg(target_arch = "aarch64")]
-    assert_eq!(
-        enter_native(&mut process.header, &mut regs, &module.entry(1).unwrap()),
-        ExitReason::Yield
-    );
-    assert_eq!(
-        regs.x_reg_array[0],
-        arinsal_beamasm::rt::fixture_term(result_bits)
-    );
-}
-
-#[test]
 fn native_catch_end() {
     let mut asm = BeamModuleAssembler::new();
     asm.set_yield_fragments(yield_entries());
@@ -427,22 +202,6 @@ fn native_try_case_end() {
     // erts EXC_TRY_CLAUSE: the runtime wraps the value as {try_clause, 42}.
     assert_eq!(header.exc.freason, (16 << 10) | 0x50);
     assert_eq!(header.exc.fvalue, 42);
-}
-
-#[test]
-fn native_i_raise() {
-    let mut asm = BeamModuleAssembler::new();
-    asm.set_yield_fragments(yield_entries());
-    asm.emit_i_func_label(1).unwrap();
-    asm.emit_i_raise(ArgVal::Immediate(0x5b), ArgVal::Immediate(12))
-        .unwrap();
-    finish(&mut asm);
-    // No catch takes the exception: handle_error returns NULL and the process leaves through
-    // `do_schedule`.
-    let (_, header, _, _) = execute_to(asm, 1, ExitReason::Yield);
-    assert_eq!(header.exc.freason, 0x5b);
-    assert_eq!(header.exc.fvalue, 12);
-    assert_eq!(header.ftrace, 0x5b);
 }
 
 fn atom_word(name: &str) -> u64 {

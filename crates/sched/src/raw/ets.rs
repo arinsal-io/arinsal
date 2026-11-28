@@ -1,7 +1,6 @@
 //! Port of erts/emulator/beam/erl_db.c (scheduler ETS accounting), OTP-29.1.1.
 
 use crate::{Inner, Scheduler, Task};
-use std::sync::atomic::Ordering;
 
 impl<T: Task> Scheduler<T> {
     /// Sum the atomic `ets_tables.count` fields of all normal schedulers.
@@ -11,7 +10,7 @@ impl<T: Task> Scheduler<T> {
             .scheduler_data
             .iter()
             .map(|slot| {
-                let esdp = slot.load(Ordering::Acquire);
+                let esdp = slot.get();
                 // SAFETY: a published esdp remains allocated even when suspended, and
                 // the task accesses only the atomic table count from a foreign scheduler.
                 unsafe { esdp.as_ref() }.map_or(0, |esdp| T::erts_ets_table_count(&esdp.registers))
@@ -23,8 +22,8 @@ impl<T: Task> Scheduler<T> {
     // Port of erts/emulator/beam/erl_db.c (erts_db_foreach_table), OTP-29.1.1.
     pub fn erts_db_foreach_scheduler(&self, mut f: impl FnMut(&T::SchedulerData)) {
         self.with_thread_progress_blocked(|| {
-            for slot in &self.inner.scheduler_data {
-                let esdp = slot.load(Ordering::Acquire);
+            for slot in self.inner.scheduler_data {
+                let esdp = slot.get();
                 // SAFETY: the scheduler data stays allocated and its owner is stopped
                 // for the duration of the thread-progress block.
                 if let Some(esdp) = unsafe { esdp.as_ref() } {
@@ -37,8 +36,8 @@ impl<T: Task> Scheduler<T> {
 
 impl<T: Task> Inner<T> {
     pub(crate) fn erts_db_shutdown(&self) {
-        for slot in &self.scheduler_data {
-            let esdp = slot.load(Ordering::Acquire);
+        for slot in self.scheduler_data {
+            let esdp = slot.get();
             // SAFETY: the shutdown path has waited for all started schedulers to suspend.
             if let Some(esdp) = unsafe { esdp.as_ref() } {
                 T::erts_db_shutdown(esdp);

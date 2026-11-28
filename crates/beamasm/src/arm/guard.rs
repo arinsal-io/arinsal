@@ -11,7 +11,7 @@ use arinsal_term::{
 
 use crate::common::process;
 use crate::module::{ArgVal, BeamModuleAssembler, ModuleError};
-use crate::rt::addr;
+use crate::rt::{self, addr};
 use crate::types::{ArgType, TypedArg, type_id};
 use crate::{Update, emit_enter_runtime, emit_leave_runtime};
 
@@ -29,9 +29,6 @@ pub struct CompareShared {
     pub element_guard: usize,
     /// `is_eq_exact_list_shared`: terms in x0/x1, equality in the Z flag.
     pub eq_exact_list: usize,
-    /// C `eq(Eterm, Eterm) -> int` (erts `eq`, utils.c:1125). Non-zero means equal; the general
-    /// path of `=:=` / `=/=` calls it directly, so it must be set before emitting those ops.
-    pub eq: usize,
 }
 
 /// Compile-time shape erts reads from the module's literal word for exact comparisons.
@@ -791,7 +788,7 @@ impl BeamModuleAssembler {
         Ok(())
     }
 
-    /// Emits an exact equality guard; `eq` is the C `eq` helper (`CompareShared::eq`).
+    /// Emits an exact equality guard.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1751-1898 (emit_is_eq_exact),
     // OTP-29.1.1.
     pub fn emit_is_eq_exact(
@@ -799,9 +796,8 @@ impl BeamModuleAssembler {
         lhs: impl Into<TypedArg>,
         rhs: impl Into<TypedArg>,
         fail: u32,
-        eq: usize,
     ) -> Result<(), ModuleError> {
-        self.emit_exact_eq(lhs.into(), rhs.into(), fail, eq, false)
+        self.emit_exact_eq(lhs.into(), rhs.into(), fail, false)
     }
 
     /// Emits an exact inequality guard; see [`Self::emit_is_eq_exact`].
@@ -812,9 +808,8 @@ impl BeamModuleAssembler {
         lhs: impl Into<TypedArg>,
         rhs: impl Into<TypedArg>,
         fail: u32,
-        eq: usize,
     ) -> Result<(), ModuleError> {
-        self.emit_exact_eq(lhs.into(), rhs.into(), fail, eq, true)
+        self.emit_exact_eq(lhs.into(), rhs.into(), fail, true)
     }
 
     /// Shared body of `=:=` (`fail_on_equal == false`) and `=/=`.
@@ -823,7 +818,6 @@ impl BeamModuleAssembler {
         lhs: TypedArg,
         rhs: TypedArg,
         fail: u32,
-        eq: usize,
         fail_on_equal: bool,
     ) -> Result<(), ModuleError> {
         // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1844-1856 and 2001-2013
@@ -872,7 +866,7 @@ impl BeamModuleAssembler {
         })?;
         self.code
             .b_cond(Cond::Eq, if fail_on_equal { done } else { fail_label })?;
-        self.emit_exact_eq_call(eq)?;
+        self.emit_exact_eq_call()?;
         // `eq` returns non-zero when the terms are equal.
         if fail_on_equal {
             self.code.cbnz(Gpr::x(0), fail_label)?;
@@ -888,18 +882,13 @@ impl BeamModuleAssembler {
     // runtime_call<eq>, emit_leave_runtime), OTP-29.1.1. No process state is published, as in
     // erts, but the caller's live X registers are not known here, so X4 and X5 are kept like
     // erts does with its default live count of six.
-    fn emit_exact_eq_call(&mut self, eq: usize) -> Result<(), ModuleError> {
-        if eq == 0 {
-            return Err(ModuleError::InvalidOperand(
-                "the eq helper is not installed for exact comparisons",
-            ));
-        }
+    fn emit_exact_eq_call(&mut self) -> Result<(), ModuleError> {
         emit_enter_runtime(&mut self.code, 6, Update::NONE)?;
         self.code.emit(|e| {
             e.mov_reg(Gpr::x(0), Gpr::x(11))?;
             e.mov_reg(Gpr::x(1), Gpr::x(12))?;
             e.str_uoff(Gpr::x(30), Gpr::x(21), process::I as u32)?;
-            e.mov_const(Gpr::x(17), eq as u64)?;
+            e.mov_const(Gpr::x(17), addr(rt::eq as *const ()) as u64)?;
             e.blr(Gpr::x(17))
         })?;
         emit_leave_runtime(&mut self.code, 6, Update::NONE)?;
@@ -1629,7 +1618,6 @@ impl BeamModuleAssembler {
         key: TypedArg,
         map: TypedArg,
         destination: ArgVal,
-        map_runtime: crate::map::MapRuntime,
     ) -> Result<(), ModuleError> {
         if !map.exact_type(type_id::MAP) {
             return Err(ModuleError::InvalidOperand(
@@ -1642,7 +1630,7 @@ impl BeamModuleAssembler {
         let key_reg = self.source_reg_into(key.val, Gpr::x(17))?;
         self.code.emit(|e| e.mov_reg(Gpr::x(1), key_reg))?;
         if key.maybe_one_of(type_id::MAYBE_IMMEDIATE) {
-            self.fragment_call(map_runtime.get_element_shared)?;
+            self.fragment_call(self.yield_fragments.i_get_map_element_shared)?;
             self.code.emit(|e| {
                 e.mov_const(Gpr::x(10), 0x4b)?;
                 e.mov_const(Gpr::x(11), 0x0b)?;
@@ -1673,7 +1661,6 @@ impl BeamModuleAssembler {
         destination: ArgVal,
         exact_map: bool,
         key_maybe_immediate: bool,
-        map_runtime: crate::map::MapRuntime,
     ) -> Result<(), ModuleError> {
         let (badmap, badkey, _) = self.map_error_fragments.ok_or(ModuleError::InvalidOperand(
             "map_get/2 needs the map error fragments",
@@ -1682,7 +1669,6 @@ impl BeamModuleAssembler {
             fail,
             (key, map, destination),
             (exact_map, key_maybe_immediate),
-            map_runtime,
             (badmap, badkey),
         )
     }
@@ -1696,7 +1682,6 @@ impl BeamModuleAssembler {
         fail: u32,
         (key, map, destination): (ArgVal, ArgVal, ArgVal),
         (exact_map, key_maybe_immediate): (bool, bool),
-        runtime: crate::map::MapRuntime,
         (badmap, badkey): (usize, usize),
     ) -> Result<(), ModuleError> {
         let map_reg = self.source_reg_into(map, Gpr::x(0))?;
@@ -1729,13 +1714,13 @@ impl BeamModuleAssembler {
             self.code.bind(good_map)?;
         }
         if key_maybe_immediate {
-            self.fragment_call(runtime.get_element_shared)?;
+            self.fragment_call(self.yield_fragments.i_get_map_element_shared)?;
             match fail_label {
                 Some(label) => self.code.b_cond(Cond::Ne, label)?,
                 None => self.code.b_cond(Cond::Eq, good_key)?,
             }
         } else {
-            self.emit_map_get_runtime(Gpr::x(1), Gpr::x(0), runtime)?;
+            self.emit_map_get_runtime(Gpr::x(1), Gpr::x(0))?;
             match fail_label {
                 Some(label) => self.code.cbz(Gpr::x(0), label)?,
                 None => self.code.cbnz(Gpr::x(0), good_key)?,

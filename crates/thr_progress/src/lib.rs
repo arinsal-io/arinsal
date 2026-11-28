@@ -21,8 +21,11 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// Thread-event and later-operation pointer primitives.
 pub mod raw;
-pub use raw::ErtsThrPrgrLaterOp;
-pub use raw::LaterOpHandle;
+pub use raw::{
+    ErtsThrPrgrCallbacks, ErtsThrPrgrLaterOp, LaterOpHandle,
+    erts_thr_progress_register_managed_thread, erts_thr_progress_register_unmanaged_thread,
+    register_managed_thread, register_unmanaged_thread,
+};
 
 /// A delay of thread progress by an unmanaged thread (erts `ErtsThrPrgrDelayHandle`).
 #[must_use]
@@ -119,21 +122,21 @@ pub fn erts_thr_progress_cmp(val1: u64, val2: u64) -> std::cmp::Ordering {
 }
 
 /// One managed thread's confirmed value on its own cache line (erts `ErtsThrPrgrArray`).
-#[repr(align(128))]
+#[repr(C, align(64))]
 struct Slot(AtomicU64);
 
 /// Managed threads to wake when the global value reaches an index (erts
 /// `ErtsThrPrgrManagedWakeupData`).
-struct WakeupData {
-    len: AtomicU32,
-    id: Box<[AtomicUsize]>,
+struct WakeupData<'a> {
+    len: &'a AtomicU32,
+    id: &'a [AtomicU32],
 }
 
 /// Two-level unmanaged wakeup bitmap from `ErtsThrPrgrUnmanagedWakeupData`.
-struct UnmanagedWakeupData {
-    len: AtomicU32,
-    high: Box<[AtomicU32]>,
-    low: Box<[AtomicU32]>,
+struct UnmanagedWakeupData<'a> {
+    len: &'a AtomicU32,
+    high: &'a [AtomicU32],
+    low: &'a [AtomicU32],
 }
 
 struct UnmanagedTpd {
@@ -144,9 +147,6 @@ struct UnmanagedTpd {
     #[allow(dead_code)]
     wakeup_request: [u64; WAKEUP_DATA_SIZE],
 }
-
-type UnmanagedWakeupCallback = Arc<dyn Fn() + Send + Sync>;
-type UnmanagedWakeupCallbackSlot = Mutex<Option<UnmanagedWakeupCallback>>;
 
 /// The process lock waiter fields of `erts_tse_t` (`uflgs`, `uaflgs`, `next`, `prev`).
 /// Every field but `uaflgs` is written under the pix lock of the process waited on.
@@ -330,55 +330,36 @@ impl ThreadEvent {
 
 /// The confirmation, callback, and wakeup tables in `ErtsThrPrgrInternalData`.
 pub struct ThrProgress {
-    thr: Box<[Slot]>,
-    lflgs: AtomicU32,
-    block_count: AtomicU32,
+    intrnl: raw::Internal,
     /// The blocker's event (`blocker_event`) and the wait of unmanaged threads for an
     /// unblock.
     event: (Mutex<()>, Condvar),
-    /// `intrnl->misc.data.blocker_event`: the erts_tse the blocker waits on.
+}
+
+/// The fields of `ErtsThrPrgrMiscData` share one cache line.
+#[repr(C, align(64))]
+struct Misc {
+    lflgs: AtomicU32,
+    block_count: AtomicU32,
     blocker_event: AtomicPtr<ThreadEvent>,
-    wakeup: [WakeupData; WAKEUP_DATA_SIZE],
-    unmanaged_wakeup: [UnmanagedWakeupData; WAKEUP_DATA_SIZE],
-    unmanaged_callbacks: Box<[UnmanagedWakeupCallbackSlot]>,
-    unmanaged_next: AtomicUsize,
-    /// `intrnl->managed.callbacks[id]`: each managed thread's own wake and wait callbacks.
-    callbacks: Box<[OnceLock<Arc<dyn ManagedThreadCallbacks>>]>,
-    /// `intrnl->misc.data.managed_count`: the registration rendezvous.
-    managed_count: AtomicUsize,
-    /// `intrnl->misc.data.managed_id`, for managed threads without scheduler data.
-    managed_id: AtomicUsize,
-    /// `intrnl->umrefc`: unmanaged threads delaying progress, counted in one of two slots.
-    umrefc: [AtomicUsize; 2],
-    /// `intrnl->misc.data.umrefc_ix.current`: the slot new delays count in.
-    umrefc_current: AtomicUsize,
-    /// `intrnl->misc.data.umrefc_ix.waiting`: the slot a leader that gave up leadership was
-    /// waiting to drain, `-1` for none.
-    umrefc_waiting: std::sync::atomic::AtomicI32,
+    pref_wakeup_used: AtomicU32,
+    managed_count: AtomicU32,
+    managed_id: AtomicU32,
+    unmanaged_next: AtomicU32,
+    chk_next_ix: i32,
+    umrefc_waiting: AtomicI32,
+    umrefc_current: AtomicU32,
 }
 
-/// The four callbacks stored in `ErtsThrPrgrCallbacks` for one managed thread.
-///
-/// Port of `erts/emulator/beam/erl_thr_progress.h` (`ErtsThrPrgrCallbacks`), OTP-29.1.1.
-pub trait ManagedThreadCallbacks: Send + Sync {
-    /// Wake the thread's blocking primitive.
-    fn wakeup(&self);
-
-    /// Publish that the thread is about to wait.
-    fn prepare_wait(&self);
-
-    /// Wait until the thread is woken.
-    fn wait(&self);
-
-    /// Finish the thread's wait.
-    fn finalize_wait(&self);
-}
+/// `ErtsThrPrgrUnmanagedRefc` isolates the two delay counters from each other.
+#[repr(C, align(64))]
+struct UnmanagedRefc(AtomicUsize);
 
 /// The thread progress of the OS process (erts `intrnl`, erl_thr_progress.c): one set of managed
 /// threads for the whole process, created once by [`init`].
 static INTRNL: OnceLock<Arc<ThrProgress>> = OnceLock::new();
 
-/// `erts_thr_prgr__.current`, initialized before allocators start.
+/// `ErtsThrPrgr.current` has the atomic's natural alignment in OTP-29.1.1.
 static CURRENT: AtomicU64 = AtomicU64::new(0);
 
 /// Initialize the shared progress word and the main thread's progress-data slot.
@@ -414,7 +395,7 @@ pub fn debug_print_state() {
         return;
     };
     println!("--- thread progress ---\ncurrent={}", std::process::id());
-    for (id, slot) in progress.thr.iter().enumerate() {
+    for (id, slot) in progress.intrnl.confirmations().iter().enumerate() {
         let value = slot.0.load(Ordering::Acquire);
         if value == VAL_WAITING {
             println!("  id={id}, current=WAITING");
@@ -591,61 +572,24 @@ impl ThrProgress {
 
     // Port of erl_thr_progress.c (erts_thr_progress_init), OTP-29.1.1.
     fn new_with_counts(schedulers: usize, managed: usize, unmanaged: usize) -> Self {
-        let wakeup = std::array::from_fn(|_| WakeupData {
-            len: AtomicU32::new(0),
-            id: (0..managed).map(|_| AtomicUsize::new(0)).collect(),
-        });
-        let low = unmanaged.div_ceil(UNMANAGED_WAKEUP_BM_BITS);
-        let high = low.div_ceil(UNMANAGED_WAKEUP_BM_BITS);
-        let unmanaged_wakeup = std::array::from_fn(|_| UnmanagedWakeupData {
-            len: AtomicU32::new(0),
-            high: (0..high).map(|_| AtomicU32::new(0)).collect(),
-            low: (0..low).map(|_| AtomicU32::new(0)).collect(),
-        });
         Self {
-            thr: (0..managed).map(|_| Slot(AtomicU64::new(0))).collect(),
-            lflgs: AtomicU32::new(LFLG_NO_LEADER),
-            block_count: AtomicU32::new(BC_FLG_NOT_BLOCKING | managed as u32),
+            intrnl: raw::Internal::new(schedulers, managed, unmanaged),
             event: (Mutex::new(()), Condvar::new()),
-            blocker_event: AtomicPtr::new(std::ptr::null_mut()),
-            wakeup,
-            unmanaged_wakeup,
-            unmanaged_callbacks: (0..unmanaged).map(|_| Mutex::new(None)).collect(),
-            unmanaged_next: AtomicUsize::new(0),
-            callbacks: std::iter::repeat_with(OnceLock::new)
-                .take(managed)
-                .collect(),
-            managed_count: AtomicUsize::new(0),
-            managed_id: AtomicUsize::new(schedulers + 1),
-            umrefc: [AtomicUsize::new(0), AtomicUsize::new(0)],
-            umrefc_current: AtomicUsize::new(0),
-            umrefc_waiting: std::sync::atomic::AtomicI32::new(-1),
         }
     }
 
     fn managed_no(&self) -> usize {
-        self.thr.len()
+        self.intrnl.confirmations().len()
     }
 
-    /// The managed `wakeup` callback (erts wakeup_managed).
-    // Port of erts/emulator/beam/erl_process.c:3121 (thr_prgr_wakeup: erts_sched_poke),
-    // OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_thr_progress.c (wakeup_managed), OTP-29.1.1.
     fn wakeup_managed(&self, id: usize) {
-        self.callbacks[id]
-            .get()
-            .expect("managed thread registered its callbacks")
-            .wakeup();
+        self.intrnl.wakeup_managed(id);
     }
 
     // Port of erl_thr_progress.c:276 (wakeup_unmanaged), OTP-29.1.1.
     fn wakeup_unmanaged(&self, id: usize) {
-        let callback = self.unmanaged_callbacks[id]
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        if let Some(callback) = callback {
-            callback();
-        }
+        self.intrnl.wakeup_unmanaged(id);
     }
 
     fn notify_event(&self) {
@@ -655,9 +599,10 @@ impl ThrProgress {
 
     // Port of erl_thr_progress.c:361 (block_count_dec), OTP-29.1.1.
     fn block_count_dec(&self) -> bool {
-        let block_count = self.block_count.fetch_sub(1, Ordering::SeqCst) - 1;
+        let misc = self.intrnl.misc();
+        let block_count = misc.block_count.fetch_sub(1, Ordering::SeqCst) - 1;
         if block_count == 0 {
-            if let Some(event) = raw::blocker_event_load(&self.blocker_event) {
+            if let Some(event) = raw::blocker_event_load(&misc.blocker_event) {
                 raw::erts_tse_set(event);
             }
             return true;
@@ -667,7 +612,12 @@ impl ThrProgress {
 
     // Port of erl_thr_progress.c:378 (block_count_inc), OTP-29.1.1.
     fn block_count_inc(&self) -> bool {
-        let block_count = self.block_count.fetch_add(1, Ordering::SeqCst) + 1;
+        let block_count = self
+            .intrnl
+            .misc()
+            .block_count
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
         block_count & BC_FLG_NOT_BLOCKING == 0
     }
 
@@ -679,15 +629,15 @@ impl ThrProgress {
     // Port of erl_thr_progress.c:1268 (handle_wakeup_requests), OTP-29.1.1.
     fn handle_wakeup_requests(&self, current: u64) {
         let wix = (current as usize) & (WAKEUP_DATA_SIZE - 1);
-        let data = &self.wakeup[wix];
+        let data = self.intrnl.managed_wakeup(wix);
         let len = data.len.load(Ordering::Acquire) as usize;
         if len != 0 {
             for id in &data.id[..len] {
-                self.wakeup_managed(id.load(Ordering::Acquire));
+                self.wakeup_managed(id.load(Ordering::Acquire) as usize);
             }
             data.len.store(0, Ordering::Relaxed);
         }
-        let data = &self.unmanaged_wakeup[wix];
+        let data = self.intrnl.unmanaged_wakeup(wix);
         if data.len.load(Ordering::Acquire) != 0 {
             for (hix, high) in data.high.iter().enumerate() {
                 let mut hmask = high.load(Ordering::Relaxed);
@@ -696,7 +646,9 @@ impl ThrProgress {
                     hmask &= hmask - 1;
                     let lix = hix * UNMANAGED_WAKEUP_BM_BITS + hbit;
                     if let Some(low) = data.low.get(lix) {
-                        let mut lmask = low.load(Ordering::Relaxed);
+                        // A new ID may be visible before its increment of len. Acquire
+                        // the release that published this ID's callback record.
+                        let mut lmask = low.load(Ordering::Acquire);
                         while lmask != 0 {
                             let lbit = lmask.trailing_zeros() as usize;
                             lmask &= lmask - 1;
@@ -714,13 +666,10 @@ impl ThrProgress {
     // Port of erl_thr_progress.c:1288 (got_sched_wakeups), OTP-29.1.1.
     fn got_sched_wakeups(&self) -> bool {
         fence(Ordering::SeqCst);
-        self.wakeup
-            .iter()
-            .any(|data| data.len.load(Ordering::Relaxed) != 0)
-            || self
-                .unmanaged_wakeup
-                .iter()
-                .any(|data| data.len.load(Ordering::Relaxed) != 0)
+        (0..WAKEUP_DATA_SIZE)
+            .any(|ix| self.intrnl.managed_wakeup(ix).len.load(Ordering::Relaxed) != 0)
+            || (0..WAKEUP_DATA_SIZE)
+                .any(|ix| self.intrnl.unmanaged_wakeup(ix).len.load(Ordering::Relaxed) != 0)
     }
 
     /// Whether the global value has reached `val` (erts erts_thr_progress_has_reached).
@@ -749,15 +698,13 @@ impl ThrProgress {
 // (`cbp = &intrnl->managed.callbacks[tpd->id]`).
 fn block_thread(tpd: &mut ThrPrgrData) -> u32 {
     let progress = Arc::clone(&tpd.progress);
-    let cbp = progress.callbacks[tpd.id]
-        .get()
-        .expect("managed thread registered its callbacks");
+    let cbp = progress.intrnl.managed_callbacks(tpd.id);
     let mut lflgs;
     loop {
         progress.block_count_dec();
         loop {
             cbp.prepare_wait();
-            lflgs = progress.lflgs.load(Ordering::Acquire);
+            lflgs = progress.intrnl.misc().lflgs.load(Ordering::Acquire);
             if lflgs & LFLG_BLOCK != 0 {
                 cbp.wait();
             } else {
@@ -802,28 +749,30 @@ fn leader_update(tpd: &mut ThrPrgrData) -> bool {
         return tpd.leader;
     }
     let progress = &*tpd.progress;
+    let misc = progress.intrnl.misc();
+    let thr = progress.intrnl.confirmations();
     let my_ix = tpd.id;
     if tpd.leader_current == VAL_WAITING {
         // Took over as leader from another thread.
         tpd.leader_current = CURRENT.load(Ordering::Relaxed);
         tpd.leader_next = next_val(tpd.leader_current);
-        tpd.chk_next_ix = 0;
-        tpd.leader_umrefc_waiting = progress.umrefc_waiting.load(Ordering::Relaxed);
-        tpd.leader_umrefc_current = progress.umrefc_current.load(Ordering::Relaxed);
+        tpd.chk_next_ix = misc.chk_next_ix as usize;
+        tpd.leader_umrefc_waiting = misc.umrefc_waiting.load(Ordering::Relaxed);
+        tpd.leader_umrefc_current = misc.umrefc_current.load(Ordering::Relaxed) as usize;
         if tpd.confirmed == tpd.leader_current {
             let val = next_val(tpd.leader_current);
             tpd.confirmed = val;
-            progress.thr[my_ix].0.store(val, Ordering::SeqCst);
+            thr[my_ix].0.store(val, Ordering::SeqCst);
         }
     }
     let next = tpd.leader_next;
-    let no_managed = progress.managed_no();
+    let no_managed = thr.len();
     let mut caught_up = true;
-    for ix in tpd.chk_next_ix..no_managed {
+    for (ix, slot) in thr.iter().enumerate().skip(tpd.chk_next_ix) {
         if ix == my_ix {
             continue;
         }
-        let tmp = progress.thr[ix].0.load(Ordering::Relaxed);
+        let tmp = slot.0.load(Ordering::Relaxed);
         if tmp != next && tmp != VAL_WAITING {
             tpd.chk_next_ix = ix;
             caught_up = false;
@@ -837,20 +786,19 @@ fn leader_update(tpd: &mut ThrPrgrData) -> bool {
     } else {
         tpd.leader_umrefc_current
     };
-    if caught_up && progress.umrefc[umrefc_ix].load(Ordering::Relaxed) != 0 {
+    if caught_up && progress.intrnl.umrefc(umrefc_ix).load(Ordering::Relaxed) != 0 {
         if waiting_unmanaged {
             caught_up = false;
         } else {
             let new_umrefc_ix = (umrefc_ix + 1) & 1;
             tpd.leader_umrefc_waiting = umrefc_ix as i32;
             tpd.chk_next_ix = no_managed;
-            progress
-                .umrefc_current
-                .store(new_umrefc_ix, Ordering::Relaxed);
+            misc.umrefc_current
+                .store(new_umrefc_ix as u32, Ordering::Relaxed);
             tpd.leader_umrefc_current = new_umrefc_ix;
             fence(Ordering::SeqCst);
             waiting_unmanaged = true;
-            if progress.umrefc[umrefc_ix].load(Ordering::Relaxed) != 0 {
+            if progress.intrnl.umrefc(umrefc_ix).load(Ordering::Relaxed) != 0 {
                 caught_up = false;
             }
         }
@@ -859,7 +807,7 @@ fn leader_update(tpd: &mut ThrPrgrData) -> bool {
         // Make progress.
         let current = next;
         let next = next_val(next);
-        progress.thr[my_ix].0.store(next, Ordering::Relaxed);
+        thr[my_ix].0.store(next, Ordering::Relaxed);
         CURRENT.store(current, Ordering::SeqCst);
         tpd.confirmed = next;
         tpd.leader_next = next;
@@ -868,27 +816,24 @@ fn leader_update(tpd: &mut ThrPrgrData) -> bool {
         if waiting_unmanaged {
             waiting_unmanaged = false;
             tpd.leader_umrefc_waiting = -1;
-            progress
-                .lflgs
-                .fetch_and(!LFLG_WAITING_UM, Ordering::Relaxed);
+            misc.lflgs.fetch_and(!LFLG_WAITING_UM, Ordering::Relaxed);
         }
         tpd.chk_next_ix = 0;
     }
     if tpd.active {
-        if progress.lflgs.load(Ordering::Relaxed) & LFLG_BLOCK != 0 {
+        if misc.lflgs.load(Ordering::Relaxed) & LFLG_BLOCK != 0 {
             block_thread(tpd);
         }
     } else {
         tpd.leader = false;
         tpd.leader_current = VAL_WAITING;
-        progress
-            .umrefc_waiting
+        misc.umrefc_waiting
             .store(tpd.leader_umrefc_waiting, Ordering::Relaxed);
         let mut set_flags = LFLG_NO_LEADER;
         if waiting_unmanaged {
             set_flags |= LFLG_WAITING_UM;
         }
-        let lflgs = progress.lflgs.fetch_or(set_flags, Ordering::Release) | set_flags;
+        let lflgs = misc.lflgs.fetch_or(set_flags, Ordering::Release) | set_flags;
         if lflgs & LFLG_BLOCK != 0 {
             block_thread(tpd);
         }
@@ -896,7 +841,7 @@ fn leader_update(tpd: &mut ThrPrgrData) -> bool {
             // Need to check umrefc again.
             fence(Ordering::SeqCst);
             let progress = &*tpd.progress;
-            if progress.umrefc[umrefc_ix].load(Ordering::Relaxed) == 0
+            if progress.intrnl.umrefc(umrefc_ix).load(Ordering::Relaxed) == 0
                 && progress.got_sched_wakeups()
             {
                 // Someone needs to make progress.
@@ -917,14 +862,17 @@ fn update(tpd: &mut ThrPrgrData) -> bool {
     if tpd.confirmed == val {
         let val = next_val(val);
         tpd.confirmed = val;
-        progress.thr[tpd.id].0.store(val, Ordering::SeqCst);
+        progress.intrnl.confirmations()[tpd.id]
+            .0
+            .store(val, Ordering::SeqCst);
     }
-    let lflgs = progress.lflgs.load(Ordering::Relaxed);
+    let misc = progress.intrnl.misc();
+    let lflgs = misc.lflgs.load(Ordering::Relaxed);
     // Need to block in leader_update().
     let mut res = lflgs & LFLG_BLOCK != 0;
     if lflgs & LFLG_NO_LEADER != 0 && (tpd.active || lflgs & LFLG_ACTIVE_MASK == 0) {
         // Try to take over leadership.
-        let old = progress.lflgs.fetch_and(!LFLG_NO_LEADER, Ordering::Acquire);
+        let old = misc.lflgs.fetch_and(!LFLG_NO_LEADER, Ordering::Acquire);
         if old & LFLG_NO_LEADER != 0 {
             tpd.leader = true;
         }
@@ -938,8 +886,10 @@ fn prepare_wait(tpd: &mut ThrPrgrData) {
     let progress = Arc::clone(&tpd.progress);
     progress.block_count_dec();
     tpd.confirmed = VAL_WAITING;
-    progress.thr[tpd.id].0.store(VAL_WAITING, Ordering::SeqCst);
-    let lflgs = progress.lflgs.load(Ordering::Relaxed);
+    progress.intrnl.confirmations()[tpd.id]
+        .0
+        .store(VAL_WAITING, Ordering::SeqCst);
+    let lflgs = progress.intrnl.misc().lflgs.load(Ordering::Relaxed);
     if lflgs & (LFLG_NO_LEADER | LFLG_WAITING_UM | LFLG_ACTIVE_MASK) == LFLG_NO_LEADER
         && progress.got_sched_wakeups()
     {
@@ -957,7 +907,9 @@ fn finalize_wait(tpd: &mut ThrPrgrData) {
     loop {
         val = next_val(val);
         tpd.confirmed = val;
-        progress.thr[tpd.id].0.store(val, Ordering::SeqCst);
+        progress.intrnl.confirmations()[tpd.id]
+            .0
+            .store(val, Ordering::SeqCst);
         val = CURRENT.load(Ordering::Acquire);
         if current == val {
             break;
@@ -978,10 +930,18 @@ fn finalize_wait(tpd: &mut ThrPrgrData) {
 fn set_active(tpd: &mut ThrPrgrData, on: bool) {
     if on {
         tpd.active = true;
-        tpd.progress.lflgs.fetch_add(1, Ordering::Relaxed);
+        tpd.progress
+            .intrnl
+            .misc()
+            .lflgs
+            .fetch_add(1, Ordering::Relaxed);
     } else {
         tpd.active = false;
-        tpd.progress.lflgs.fetch_sub(1, Ordering::Relaxed);
+        tpd.progress
+            .intrnl
+            .misc()
+            .lflgs
+            .fetch_sub(1, Ordering::Relaxed);
         if update(tpd) {
             leader_update(tpd);
         }
@@ -1010,13 +970,13 @@ fn request_wakeup_managed(tpd: &mut ThrPrgrData, mut value: u64) {
         }
     }
     tpd.wakeup_request[wix] = value;
-    let data = &progress.wakeup[wix];
+    let data = progress.intrnl.managed_wakeup(wix);
     let ix = data.len.fetch_add(1, Ordering::AcqRel) as usize;
     assert!(
         ix < progress.managed_no(),
         "too many thread progress wakeup requests"
     );
-    data.id[ix].store(tpd.id, Ordering::Release);
+    data.id[ix].store(tpd.id as u32, Ordering::Release);
 }
 
 // Port of erl_thr_progress.c:1172 (request_wakeup_unmanaged), OTP-29.1.1.
@@ -1031,12 +991,12 @@ fn request_wakeup_unmanaged(tpd: &mut UnmanagedTpd, value: u64) {
     if tpd.wakeup_request[wix] == value {
         return;
     }
-    let data = &progress.unmanaged_wakeup[wix];
+    let data = progress.intrnl.unmanaged_wakeup(wix);
     let low_ix = tpd.id >> 5;
     let low_bit = tpd.id & 0x1f;
     let high_ix = low_ix >> 5;
     let high_bit = low_ix & 0x1f;
-    data.low[low_ix].fetch_or(1 << low_bit, Ordering::Relaxed);
+    data.low[low_ix].fetch_or(1 << low_bit, Ordering::Release);
     data.high[high_ix].fetch_or(1 << high_bit, Ordering::Relaxed);
     data.len.fetch_add(1, Ordering::SeqCst);
     if progress.has_reached_wakeup(value) {
@@ -1048,6 +1008,7 @@ fn request_wakeup_unmanaged(tpd: &mut UnmanagedTpd, value: u64) {
 
 // Port of erl_thr_progress.c:1337 (thr_progress_block), OTP-29.1.1.
 fn thr_progress_block(progress: &ThrProgress, tpd: Option<&mut ThrPrgrData>) {
+    let misc = progress.intrnl.misc();
     let managed = tpd.is_some();
     match tpd {
         Some(tpd) => {
@@ -1055,7 +1016,7 @@ fn thr_progress_block(progress: &ThrProgress, tpd: Option<&mut ThrPrgrData>) {
             if tpd.is_blocking > 1 {
                 return;
             }
-            while progress.lflgs.fetch_or(LFLG_BLOCK, Ordering::Relaxed) & LFLG_BLOCK != 0 {
+            while misc.lflgs.fetch_or(LFLG_BLOCK, Ordering::Relaxed) & LFLG_BLOCK != 0 {
                 block_thread(tpd);
             }
         }
@@ -1065,10 +1026,10 @@ fn thr_progress_block(progress: &ThrProgress, tpd: Option<&mut ThrPrgrData>) {
             if nested != 0 {
                 return;
             }
-            while progress.lflgs.fetch_or(LFLG_BLOCK, Ordering::Relaxed) & LFLG_BLOCK != 0 {
+            while misc.lflgs.fetch_or(LFLG_BLOCK, Ordering::Relaxed) & LFLG_BLOCK != 0 {
                 // Another thread blocks: wait for its unblock like a blocked thread.
                 let mut guard = progress.event.0.lock().unwrap();
-                while progress.lflgs.load(Ordering::Acquire) & LFLG_BLOCK != 0 {
+                while misc.lflgs.load(Ordering::Acquire) & LFLG_BLOCK != 0 {
                     guard = progress.event.1.wait(guard).unwrap();
                 }
             }
@@ -1077,23 +1038,24 @@ fn thr_progress_block(progress: &ThrProgress, tpd: Option<&mut ThrPrgrData>) {
     // Port of erl_thr_progress.c:1361-1377: `erts_tse_fetch`, publish `blocker_event`, wait.
     let event = raw::erts_tse_fetch();
     raw::erts_tse_reset(event);
-    raw::blocker_event_store(&progress.blocker_event, event);
+    raw::blocker_event_store(&misc.blocker_event, event);
     if managed {
-        progress.block_count.fetch_sub(1, Ordering::Relaxed);
+        misc.block_count.fetch_sub(1, Ordering::Relaxed);
     }
-    let mut bc = progress
+    let mut bc = misc
         .block_count
         .fetch_and(!BC_FLG_NOT_BLOCKING, Ordering::SeqCst)
         & !BC_FLG_NOT_BLOCKING;
     while bc != 0 {
         raw::erts_tse_wait(event);
         raw::erts_tse_reset(event);
-        bc = progress.block_count.load(Ordering::Acquire);
+        bc = misc.block_count.load(Ordering::Acquire);
     }
 }
 
 // Port of erl_thr_progress.c:1441 (erts_thr_progress_unblock), OTP-29.1.1.
 fn thr_progress_unblock(progress: &ThrProgress, tpd: Option<&mut ThrPrgrData>) {
+    let misc = progress.intrnl.misc();
     let size = progress.managed_no();
     let (mut id, break_id, wakeup) = match tpd {
         Some(tpd) => {
@@ -1107,7 +1069,7 @@ fn thr_progress_unblock(progress: &ThrProgress, tpd: Option<&mut ThrPrgrData>) {
             } else {
                 break_id + 1
             };
-            progress.block_count.fetch_add(1, Ordering::Relaxed);
+            misc.block_count.fetch_add(1, Ordering::Relaxed);
             (id, break_id, id != break_id)
         }
         None => {
@@ -1119,11 +1081,10 @@ fn thr_progress_unblock(progress: &ThrProgress, tpd: Option<&mut ThrPrgrData>) {
             (0, 0, size != 0)
         }
     };
-    let event = raw::blocker_event_take(&progress.blocker_event);
-    progress
-        .block_count
+    let event = raw::blocker_event_take(&misc.blocker_event);
+    misc.block_count
         .fetch_or(BC_FLG_NOT_BLOCKING, Ordering::Release);
-    progress.lflgs.fetch_and(!LFLG_BLOCK, Ordering::SeqCst);
+    misc.lflgs.fetch_and(!LFLG_BLOCK, Ordering::SeqCst);
     // Unmanaged threads waiting to take `LFLG_BLOCK` wait on this event.
     progress.notify_event();
     if let Some(event) = event {
@@ -1131,7 +1092,11 @@ fn thr_progress_unblock(progress: &ThrProgress, tpd: Option<&mut ThrPrgrData>) {
     }
     if wakeup {
         loop {
-            if progress.thr[id].0.load(Ordering::Relaxed) != VAL_WAITING {
+            if progress.intrnl.confirmations()[id]
+                .0
+                .load(Ordering::Relaxed)
+                != VAL_WAITING
+            {
                 progress.wakeup_managed(id);
             }
             id += 1;
@@ -1159,100 +1124,6 @@ fn with_tpd<R>(body: impl FnOnce(Option<&mut ThrPrgrData>) -> R) -> R {
 /// reads `esdp->thr_progress_data`, other code the thread-specific key), OTP-29.1.1.
 #[derive(Clone)]
 pub struct ManagedThread(std::rc::Rc<RefCell<ThrPrgrData>>);
-
-/// Register the calling thread as managed thread `id` of `progress`.
-// Port of erl_thr_progress.c:576 (erts_thr_progress_register_managed_thread), OTP-29.1.1.
-pub fn register_managed_thread(
-    progress: &Arc<ThrProgress>,
-    id: usize,
-    callbacks: Arc<dyn ManagedThreadCallbacks>,
-) -> ManagedThread {
-    register_managed_thread_with_callbacks(progress, id, false, callbacks)
-}
-
-fn register_managed_thread_with_callbacks(
-    progress: &Arc<ThrProgress>,
-    id: usize,
-    deep_sleeper: bool,
-    callbacks: Arc<dyn ManagedThreadCallbacks>,
-) -> ManagedThread {
-    assert!(id < progress.managed_no(), "too many managed threads");
-    let managed = ManagedThread(std::rc::Rc::new(RefCell::new(ThrPrgrData {
-        progress: Arc::clone(progress),
-        id,
-        deep_sleeper,
-        is_blocking: UNMANAGED_BLOCKING.replace(0),
-        leader: false,
-        active: true,
-        confirmed: 0,
-        leader_current: VAL_WAITING,
-        leader_next: 0,
-        chk_next_ix: 0,
-        // erl_thr_progress.c:499 (init_wakeup_request_array): no slot matches its index.
-        wakeup_request: std::array::from_fn(|ix| (ix as u64).wrapping_sub(1)),
-        leader_umrefc_waiting: -1,
-        leader_umrefc_current: 0,
-    })));
-    TPD.with(|tpd| {
-        assert!(
-            tpd.borrow_mut().replace(managed.clone()).is_none(),
-            "managed thread registered twice"
-        );
-    });
-    MANAGED_OF.with(|of| of.set(Arc::as_ptr(progress) as usize));
-    progress.lflgs.fetch_add(1, Ordering::Relaxed);
-    let slot = &progress.callbacks[id];
-    assert!(slot.set(callbacks).is_ok(), "managed id registered twice");
-    let callbacks = slot.get().expect("managed thread registered its callbacks");
-
-    callbacks.prepare_wait();
-    let mut count = progress.managed_count.fetch_add(1, Ordering::AcqRel) + 1;
-    if count == progress.managed_no() {
-        for registered_id in 0..count {
-            if registered_id != id {
-                progress.wakeup_managed(registered_id);
-            }
-        }
-    } else {
-        loop {
-            callbacks.wait();
-            callbacks.prepare_wait();
-            count = progress.managed_count.load(Ordering::Acquire);
-            if count == progress.managed_no() {
-                break;
-            }
-        }
-    }
-    callbacks.finalize_wait();
-    managed
-}
-
-/// Register a managed thread without scheduler data in the process thread-progress table.
-///
-/// Port of `erts_thr_progress_register_managed_thread(NULL, callbacks, 0, deep_sleeper)` in
-/// `erts/emulator/beam/erl_thr_progress.c`, OTP-29.1.1. The managed id is allocated after the
-/// scheduler and auxiliary thread slots, as `intrnl->misc.data.managed_id` does.
-pub fn erts_thr_progress_register_managed_thread(
-    deep_sleeper: bool,
-    callbacks: Arc<dyn ManagedThreadCallbacks>,
-) {
-    register_managed_thread_without_esdp(
-        INTRNL.get().expect("thread progress initialized"),
-        deep_sleeper,
-        callbacks,
-    );
-}
-
-/// Register a managed thread using an ID after the fixed scheduler slots.
-// Port of erts/emulator/beam/erl_thr_progress.c:600 (managed_id with a null esdp), OTP-29.1.1.
-pub fn register_managed_thread_without_esdp(
-    progress: &Arc<ThrProgress>,
-    deep_sleeper: bool,
-    callbacks: Arc<dyn ManagedThreadCallbacks>,
-) -> ManagedThread {
-    let id = progress.managed_id.fetch_add(1, Ordering::Relaxed);
-    register_managed_thread_with_callbacks(progress, id, deep_sleeper, callbacks)
-}
 
 /// Update progress from a managed thread without a scheduler run queue.
 // Port of erl_trace.c (sys_msg_dispatcher_func -> erts_thr_progress_update,
@@ -1288,48 +1159,11 @@ pub fn erts_thr_progress_finalize_wait() {
     with_tpd(|tpd| finalize_wait(tpd.expect("registered managed thread")));
 }
 
-/// Register a dirty scheduler as an unmanaged thread with its SSI poke callback.
-// Port of erl_thr_progress.c:517 (erts_thr_progress_register_unmanaged_thread), OTP-29.1.1.
-pub fn register_unmanaged_thread(
-    progress: &Arc<ThrProgress>,
-    wakeup: impl Fn() + Send + Sync + 'static,
-) -> UnmanagedRegistration {
-    assert!(TPD.with(|tpd| tpd.borrow().is_none()));
-    assert!(UNMANAGED_TPD.with(|tpd| tpd.borrow().is_none()));
-    let id = progress.unmanaged_next.fetch_add(1, Ordering::Relaxed);
-    let callback = progress
-        .unmanaged_callbacks
-        .get(id)
-        .expect("unmanaged thread count matches scheduler configuration");
-    *callback.lock().unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(wakeup));
-    UNMANAGED_TPD.with(|tpd| {
-        *tpd.borrow_mut() = Some(UnmanagedTpd {
-            progress: Arc::clone(progress),
-            id,
-            wakeup_request: std::array::from_fn(|ix| (ix as u64).wrapping_sub(1)),
-        });
-    });
-    UnmanagedRegistration {
-        progress: Arc::clone(progress),
-        id,
-        _same_thread: std::marker::PhantomData,
-    }
-}
-
 /// The calling thread's registration with the runtime's thread-progress domain.
 pub struct UnmanagedRegistration {
     progress: Arc<ThrProgress>,
     id: usize,
     _same_thread: std::marker::PhantomData<std::rc::Rc<()>>,
-}
-
-/// Register an unmanaged thread for the lifetime of the returned registration.
-// Port of erts/emulator/beam/erl_thr_progress.c (erts_thr_progress_register_unmanaged_thread),
-// OTP-29.1.1.
-pub fn erts_thr_progress_register_unmanaged_thread(
-    wakeup: impl Fn() + Send + Sync + 'static,
-) -> UnmanagedRegistration {
-    register_unmanaged_thread(INTRNL.get().expect("thread progress initialized"), wakeup)
 }
 
 /// Hold the current progress point while looking up unreferenced data, as
@@ -1346,15 +1180,13 @@ pub fn erts_thr_progress_unmanaged_delay() -> UnmanagedDelay<'static> {
 
 impl Drop for UnmanagedRegistration {
     fn drop(&mut self) {
+        self.progress.intrnl.clear_unmanaged_callback_arg(self.id);
         UNMANAGED_TPD.with(|tpd| {
             let mut tpd = tpd.borrow_mut();
             if tpd.as_ref().is_some_and(|tpd| tpd.id == self.id) {
                 tpd.take();
             }
         });
-        *self.progress.unmanaged_callbacks[self.id]
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = None;
     }
 }
 
@@ -1380,10 +1212,14 @@ pub fn unmanaged_delay(progress: &ThrProgress) -> DelayHandle {
     if is_managed_thread_of(progress) {
         return DelayHandle::Managed;
     }
-    let mut umrefc_ix = progress.umrefc_current.load(Ordering::Acquire);
+    let misc = progress.intrnl.misc();
+    let mut umrefc_ix = misc.umrefc_current.load(Ordering::Acquire) as usize;
     loop {
-        progress.umrefc[umrefc_ix].fetch_add(1, Ordering::Acquire);
-        let tmp_ix = progress.umrefc_current.load(Ordering::Acquire);
+        progress
+            .intrnl
+            .umrefc(umrefc_ix)
+            .fetch_add(1, Ordering::Acquire);
+        let tmp_ix = misc.umrefc_current.load(Ordering::Acquire) as usize;
         if tmp_ix == umrefc_ix {
             break;
         }
@@ -1403,10 +1239,14 @@ pub fn unmanaged_continue(progress: &ThrProgress, handle: DelayHandle) {
 }
 
 fn unmanaged_continue_ix(progress: &ThrProgress, umrefc_ix: usize) {
-    let refc = progress.umrefc[umrefc_ix].fetch_sub(1, Ordering::Release) - 1;
+    let refc = progress
+        .intrnl
+        .umrefc(umrefc_ix)
+        .fetch_sub(1, Ordering::Release)
+        - 1;
     if refc == 0 {
         fence(Ordering::Acquire);
-        let lflgs = progress.lflgs.load(Ordering::Relaxed);
+        let lflgs = progress.intrnl.misc().lflgs.load(Ordering::Relaxed);
         if lflgs & (LFLG_NO_LEADER | LFLG_WAITING_UM | LFLG_ACTIVE_MASK)
             == (LFLG_NO_LEADER | LFLG_WAITING_UM)
             && progress.got_sched_wakeups()
@@ -1785,54 +1625,32 @@ pub fn thread_progress_wait<R>(wait: impl FnOnce() -> R) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use raw::test_registrations::{register_event, register_probe, register_unmanaged_probe};
     use std::sync::atomic::AtomicBool;
 
-    impl ManagedThreadCallbacks for ThreadEvent {
-        fn wakeup(&self) {
-            self.signal();
-        }
-
-        fn prepare_wait(&self) {}
-
-        fn wait(&self) {
-            ThreadEvent::wait(self);
-        }
-
-        fn finalize_wait(&self) {}
-    }
-
     fn register_managed_thread(progress: &Arc<ThrProgress>, id: usize) -> ManagedThread {
-        super::register_managed_thread(progress, id, Arc::new(ThreadEvent::new()))
+        register_event(progress, Some(id), false)
     }
+
+    pub(super) struct Probe {
+        pub(super) event: ThreadEvent,
+        pub(super) waiting: std::sync::mpsc::Sender<()>,
+    }
+
+    pub(super) static UNREGISTERED_WAKEUP: AtomicBool = AtomicBool::new(false);
 
     #[test]
     fn managed_thread_registration_waits_for_all_callbacks() {
-        struct Probe {
-            event: ThreadEvent,
-            waiting: std::sync::mpsc::Sender<()>,
-        }
-        impl ManagedThreadCallbacks for Probe {
-            fn wakeup(&self) {
-                self.event.signal();
-            }
-            fn prepare_wait(&self) {}
-            fn wait(&self) {
-                self.waiting.send(()).unwrap();
-                self.event.wait();
-            }
-            fn finalize_wait(&self) {}
-        }
-
         let progress = progress(2);
         let (waiting, wait) = std::sync::mpsc::channel();
-        let probe = Arc::new(Probe {
+        let probe = Box::leak(Box::new(Probe {
             event: ThreadEvent::new(),
             waiting,
-        });
+        }));
         std::thread::scope(|scope| {
             let progress_ref = &progress;
             let first = scope.spawn(move || {
-                let managed = register_managed_thread_with_callbacks(progress_ref, 1, true, probe);
+                let managed = register_probe(progress_ref, probe, Some(1), false);
                 assert!(managed.0.borrow().deep_sleeper);
                 unregister_managed_thread();
             });
@@ -1842,6 +1660,34 @@ mod tests {
             unregister_managed_thread();
             assert!(!early_registration);
             first.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn thr_progress_preferred_wakeup_is_assigned_once() {
+        let progress = Arc::new(ThrProgress::new_with_counts(1, 3, 0));
+        erts_thr_progress_pre_init();
+        let (waiting, wait) = std::sync::mpsc::channel();
+        let probe = Box::leak(Box::new(Probe {
+            event: ThreadEvent::new(),
+            waiting,
+        }));
+        std::thread::scope(|scope| {
+            let progress = &progress;
+            let preferred = scope.spawn(move || {
+                let managed = register_probe(progress, probe, None, true);
+                similar_asserts::assert_eq!(managed.0.borrow().id, 0);
+                unregister_managed_thread();
+            });
+            wait.recv().unwrap();
+            scope.spawn(move || {
+                let managed = register_event(progress, None, true);
+                similar_asserts::assert_eq!(managed.0.borrow().id, 2);
+                unregister_managed_thread();
+            });
+            register_managed_thread(progress, 1);
+            unregister_managed_thread();
+            preferred.join().unwrap();
         });
     }
 
@@ -2303,11 +2149,8 @@ mod tests {
     #[test]
     fn unmanaged_registration_uses_erts_wakeup_bitmap() {
         let progress = Arc::new(ThrProgress::new_with_counts(1, 1, 1));
-        let woke = Arc::new(AtomicBool::new(false));
-        let callback_woke = Arc::clone(&woke);
-        let registration = register_unmanaged_thread(&progress, move || {
-            callback_woke.store(true, Ordering::SeqCst)
-        });
+        let woke = Box::leak(Box::new(AtomicBool::new(false)));
+        let registration = register_unmanaged_probe(&progress, woke);
         UNMANAGED_TPD.with(|tpd| {
             request_wakeup_unmanaged(tpd.borrow_mut().as_mut().unwrap(), 2);
         });
@@ -2322,6 +2165,27 @@ mod tests {
         });
         assert!(woke.load(Ordering::SeqCst));
         drop(registration);
+    }
+
+    #[test]
+    fn thr_progress_queued_wakeup_calls_unregistered_callback_with_null() {
+        erts_thr_progress_pre_init();
+        let progress = Arc::new(ThrProgress::new_with_counts(1, 1, 1));
+        let woke = Box::leak(Box::new(AtomicBool::new(false)));
+        let registration = register_unmanaged_probe(&progress, woke);
+        UNMANAGED_TPD.with(|tpd| {
+            request_wakeup_unmanaged(tpd.borrow_mut().as_mut().unwrap(), 2);
+        });
+        UNREGISTERED_WAKEUP.store(false, Ordering::Relaxed);
+        drop(registration);
+
+        let managed = register_managed_thread(&progress, 0);
+        for _ in 0..8 {
+            scheduler_progress(&managed, &mut ());
+        }
+        unregister_managed_thread();
+        assert!(UNREGISTERED_WAKEUP.load(Ordering::Relaxed));
+        assert!(!woke.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -2393,11 +2257,12 @@ mod tests {
             stop.store(true, Ordering::SeqCst);
             if !woke {
                 // Release the lost waiter so the scope can join and the test report.
-                progress.lflgs.fetch_and(!LFLG_BLOCK, Ordering::SeqCst);
-                progress.callbacks[0]
-                    .get()
-                    .expect("scheduler callback installed")
-                    .wakeup();
+                progress
+                    .intrnl
+                    .misc()
+                    .lflgs
+                    .fetch_and(!LFLG_BLOCK, Ordering::SeqCst);
+                progress.wakeup_managed(0);
             }
             woke
         });

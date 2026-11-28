@@ -60,13 +60,14 @@ impl SchedRefUnique {
     /// Next ordinary-reference words from this scheduler's `esdp->ref` counter.
     // Port of erts/emulator/beam/erl_bif_unique.h (`erts_sched_make_ref_in_array`), OTP-29.1.1.
     #[inline]
-    pub(crate) fn erts_sched_make_ref_in_array(&self) -> [u32; 3] {
+    pub fn erts_sched_make_ref_in_array(&self) -> [u32; 3] {
         let value = self.ref_n.get();
         self.ref_n.set(value.wrapping_add(1));
         set_ref_numbers(self.thr_id.get(), value)
     }
 
-    pub(super) fn bump_unique(&self, positive: bool) -> i128 {
+    /// Advance this scheduler's unique-integer counter.
+    pub fn bump_unique(&self, positive: bool) -> i128 {
         let value = self.unique_n.get();
         self.unique_n.set(value.wrapping_add(1));
         combine_unique(

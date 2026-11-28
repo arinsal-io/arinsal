@@ -1,6 +1,9 @@
 #![cfg(target_arch = "aarch64")]
 use arinsal_term_test_symbols as _;
 
+// The byte-test collector (`erts_garbage_collect_nobump`) the fragments link.
+mod common;
+
 use arinsal_a64::enc::Gpr;
 use arinsal_beamasm::{
     ExitReason, ProcessHeader, SchedulerRegisters, enter_native,
@@ -16,7 +19,11 @@ fn fixture(value: u64) -> u64 {
 fn run(
     emit: impl FnOnce(&mut BeamModuleAssembler),
     setup: impl FnOnce(&mut [u64; 64], &mut SchedulerRegisters),
-) -> ([u64; 1024], [u64; 64], *const u64) {
+) -> (
+    [u64; arinsal_beamasm::ERTS_X_REGS_ALLOCATED],
+    [u64; 64],
+    *const u64,
+) {
     let mut asm = BeamModuleAssembler::new();
     asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();

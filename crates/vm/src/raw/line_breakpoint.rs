@@ -32,8 +32,8 @@ impl StackWords {
 /// # Safety
 /// `header` and `registers` must be the active process and scheduler register array. `stack`
 /// must point to the `live` writable words reserved by `i_line_breakpoint_trampoline_shared`.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn arinsal_beamasm_line_breakpoint_prepare(
+#[unsafe(export_name = "erts_line_breakpoint_hit__prepare_call")]
+pub(crate) unsafe extern "C" fn line_breakpoint_hit_prepare_call(
     header: *mut ProcessHeader,
     pc: u64,
     live: u64,
@@ -69,8 +69,8 @@ pub(crate) unsafe extern "C" fn arinsal_beamasm_line_breakpoint_prepare(
 /// # Safety
 /// `registers` must be the active scheduler X-register array. `stack` must point to its saved
 /// live-register prefix followed by the aligned continuation word in the active process stack.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn arinsal_beamasm_line_breakpoint_cleanup(
+#[unsafe(export_name = "erts_line_breakpoint_hit__cleanup")]
+pub(crate) unsafe extern "C" fn line_breakpoint_hit_cleanup(
     registers: *mut u64,
     stack: *mut u64,
 ) -> u64 {

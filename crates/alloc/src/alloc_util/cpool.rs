@@ -74,29 +74,25 @@ pub(crate) struct CpoolStat {
     no_carriers: AtomicUsize,
 }
 
-/// A carrier pool: the sentinel of its lock-free carrier list and the pool statistics of each
-/// instance that uses it (`orig_allctr` is an instance number, so erts' `orig_allctr->cpool.stat`
-/// is `stat[orig_allctr]`).
+/// The carrier pool sentinel of the lock-free carrier list.
 ///
 /// Port of `ErtsAlcCrrPool_t` (`firstfit_carrier_pools[cp]`) and the `stat` atomics of
 /// `Allctr_t.cpool`, erl_alloc_util.c, OTP-29.1.1.
 #[repr(C, align(64))]
 pub(crate) struct CarrierPool {
     sentinel: Sentinel,
-    stat: Box<[CpoolStat]>,
 }
 
 impl CarrierPool {
-    /// An empty pool for `instances` instances: the sentinel links to itself (`cpool_init` of
+    /// An empty pool: the sentinel links to itself (`cpool_init` of
     /// `erts_alcu_init`).
-    pub(crate) fn new(instances: usize) -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         let pool = Arc::new(Self {
             sentinel: Sentinel {
                 homecoming: [0; 2],
                 next: AtomicUsize::new(0),
                 prev: AtomicUsize::new(0),
             },
-            stat: (0..instances).map(|_| CpoolStat::default()).collect(),
         });
         let me = pool.sentinel_ref().addr();
         pool.sentinel.next.store(me, Ordering::Relaxed);
@@ -131,18 +127,19 @@ impl CarrierPool {
             n += 1;
         }
     }
+}
 
-    /// `cpool_read_stat` of instance `ix`: `(no_carriers, carriers_size, no_blocks,
+impl CpoolStat {
+    /// `cpool_read_stat` of this instance: `(no_carriers, carriers_size, no_blocks,
     /// blocks_size)`.
-    pub(crate) fn read_stat(&self, ix: usize) -> (usize, usize, usize, usize) {
-        let stat = &self.stat[ix];
+    pub(crate) fn read_stat(&self) -> (usize, usize, usize, usize) {
         let mut previous = (0, 0, 0, 0);
         for _ in 0..=3 {
             let current = (
-                stat.no_carriers.load(Ordering::Relaxed),
-                stat.carriers_size.load(Ordering::Relaxed),
-                stat.no_blocks.load(Ordering::Relaxed),
-                stat.blocks_size.load(Ordering::Relaxed),
+                self.no_carriers.load(Ordering::Relaxed),
+                self.carriers_size.load(Ordering::Relaxed),
+                self.no_blocks.load(Ordering::Relaxed),
+                self.blocks_size.load(Ordering::Relaxed),
             );
             if current == previous {
                 break;
@@ -152,7 +149,9 @@ impl CarrierPool {
         }
         previous
     }
+}
 
+impl CarrierPool {
     /// A carrier containing `address`, when reached by following the live pool list from its
     /// sentinel. Port of `cpool_dbg_is_in_pool`, erl_alloc_util.c, OTP-29.1.1.
     pub(super) fn carrier_containing(&self, address: usize) -> Option<CarrierRef> {
@@ -448,24 +447,24 @@ pub(crate) fn homecoming_carrier(node: usize) -> Option<usize> {
     (bhdr == HOMECOMING_MBC_BLK_HDR).then(|| node - BLOCK_HEADER - CPD_HOMECOMING - CPOOL_BYTE)
 }
 
-/// Reads the owner of a live block from its carrier header; an instance `pref` with the carrier
-/// pool enabled claims its own pooled carrier with the BUSY flag, so it can free into it in
-/// place. Returns the block and the claimed carrier.
+/// Reads the owner of a live block from its carrier header. When the published owner matches
+/// `pref`, the preferred allocator can claim its pooled carrier with BUSY and free in place.
 ///
 /// Port of get_used_allctr, erl_alloc_util.c, OTP-29.1.1, for the thread-specific instances
 /// (`ERTS_ALC_TS_PREF_LOCK_NO`; instance 0 and the dirty instances have the pool disabled).
-#[inline]
-pub(crate) fn get_used_allctr_cpool(pref: usize, user: usize) -> (UsedBlock, Option<CarrierRef>) {
+#[inline(always)]
+pub(crate) fn get_used_allctr_cpool(
+    pref: usize,
+    user: usize,
+    busy: &mut Option<CarrierRef>,
+) -> usize {
+    *busy = None;
     let used = get_used_allctr(user);
-    if used.flags & CRR_ALCTR_FLG_IN_POOL == 0 || used.instance != pref {
-        return (used, None);
-    }
-    // A single-block carrier is never pooled, so this is a multiblock carrier.
-    let crr = AllocUtil::crr_unlinked(used.carrier);
     let pref_word = crr_allctr_word(pref, CRR_ALCTR_FLG_IN_POOL) as usize;
-    let mut iallctr = crr.allctr().load(Ordering::Acquire);
-    let mut busy = None;
+    let mut iallctr = used.allctr;
     while iallctr & (!CRR_ALCTR_FLG_MASK | CRR_ALCTR_FLG_IN_POOL) == pref_word {
+        // A single-block carrier never has IN_POOL set.
+        let crr = AllctrState::crr_unlinked(used.carrier);
         debug_assert_eq!(iallctr & CRR_ALCTR_FLG_BUSY, 0);
         // A carrier just given back to us (HOMECOMING) needs the matching read barrier of the
         // write barrier in abandon_carrier; acquire covers both cases.
@@ -476,20 +475,15 @@ pub(crate) fn get_used_allctr_cpool(pref: usize, user: usize) -> (UsedBlock, Opt
             Ordering::Acquire,
         );
         if act == iallctr {
-            busy = Some(crr);
+            *busy = Some(crr);
             break;
         }
         iallctr = act;
     }
-    let used = UsedBlock {
-        instance: iallctr >> CRR_ALCTR_SHIFT,
-        flags: iallctr & CRR_ALCTR_FLG_MASK,
-        ..used
-    };
-    (used, busy)
+    iallctr & !CRR_ALCTR_FLG_MASK
 }
 
-impl AllocUtil {
+impl AllctrState {
     /// `ERTS_ALC_IS_CPOOL_ENABLED(allctr)`.
     #[inline(always)]
     pub(crate) fn cpool_enabled(&self) -> bool {
@@ -504,13 +498,13 @@ impl AllocUtil {
     /// The owner word of this instance with `flags`.
     #[inline(always)]
     fn allctr_word(&self, flags: usize) -> usize {
-        crr_allctr_word(self.instance_index, flags) as usize
+        crr_allctr_word(self.owner_address(), flags) as usize
     }
 
     /// Port of cpool_insert, erl_alloc_util.c, OTP-29.1.1.
     fn cpool_insert(&mut self, crr: CarrierRef) {
         let pool = self.pool();
-        let stat = &pool.stat[crr.orig_allctr()];
+        let stat = crate::raw::allctr_cpool_stat(crr.orig_allctr());
         let (blocks, blocks_size) = crr.blocks_stat();
         stat.blocks_size.fetch_add(blocks_size, Ordering::Relaxed);
         stat.no_blocks.fetch_add(blocks, Ordering::Relaxed);
@@ -530,7 +524,7 @@ impl AllocUtil {
     fn cpool_delete(&mut self, prev_allctr: usize, crr: CarrierRef) {
         debug_assert_eq!(crr.orig_allctr(), prev_allctr);
         cpool_unlink(crr.cpd());
-        let stat = &self.pool().stat[crr.orig_allctr()];
+        let stat = crate::raw::allctr_cpool_stat(prev_allctr);
         let (blocks, blocks_size) = crr.blocks_stat();
         stat.blocks_size.fetch_sub(blocks_size, Ordering::Relaxed);
         stat.no_blocks.fetch_sub(blocks, Ordering::Relaxed);
@@ -540,13 +534,13 @@ impl AllocUtil {
 
     /// `cpool_delete(allctr, allctr, crr)` of destroy_carrier for a BUSY pooled carrier.
     pub(super) fn cpool_delete_own(&mut self, crr: CarrierRef) {
-        self.cpool_delete(self.instance_index, crr);
+        self.cpool_delete(self.owner_address(), crr);
     }
 
     /// The pool half of stat_cpool_mbc_blk_free: a block freed into a BUSY pooled carrier
     /// leaves its origin's pool statistics.
     pub(super) fn cpool_blk_free(&mut self, crr: CarrierRef, size: usize) {
-        let stat = &self.pool().stat[crr.orig_allctr()];
+        let stat = crate::raw::allctr_cpool_stat(crr.orig_allctr());
         stat.no_blocks.fetch_sub(1, Ordering::Relaxed);
         stat.blocks_size.fetch_sub(size, Ordering::Relaxed);
     }
@@ -554,7 +548,7 @@ impl AllocUtil {
     /// `erts_atomic_read_nob(&allctr->cpool.stat.no_carriers)`.
     #[inline(always)]
     pub(super) fn cpool_no_carriers(&self) -> usize {
-        self.pool().stat[self.instance_index]
+        crate::raw::allctr_cpool_stat(self.owner_address())
             .no_carriers
             .load(Ordering::Relaxed)
     }
@@ -567,24 +561,24 @@ impl AllocUtil {
 
     /// Port of aoff_lookup_pooled_mbc, erl_ao_firstfit_alloc.c, OTP-29.1.1.
     fn aoff_lookup_pooled_mbc(&self, size: usize) -> Option<CarrierRef> {
-        self.aoff_search(self.pooled_tree, size)
+        self.aoff_search(self.pooled_tree.get(), size)
             .map(Self::pooled_node_carrier)
     }
 
     /// Port of aoff_add_pooled_mbc, erl_ao_firstfit_alloc.c, OTP-29.1.1: the node is keyed by
     /// the carrier's `max_size` stored in its header word and ordered by address.
     fn aoff_add_pooled_mbc(&mut self, crr: CarrierRef) {
-        debug_assert_eq!(crr.orig_allctr(), self.instance_index);
+        debug_assert_eq!(crr.orig_allctr(), self.owner_address());
         let node = crr.pooled_node();
         let size = self.tn::<true>(node).size();
-        self.insert_tree_node::<true>(node, size, crr);
+        self.insert_tree_node::<true>(&self.pooled_tree, node, size, true, false);
     }
 
     /// Port of aoff_remove_pooled_mbc, erl_ao_firstfit_alloc.c, OTP-29.1.1.
     fn aoff_remove_pooled_mbc(&mut self, crr: CarrierRef) {
-        debug_assert_eq!(crr.orig_allctr(), self.instance_index);
+        debug_assert_eq!(crr.orig_allctr(), self.owner_address());
         let node = self.tn_in_carrier::<true>(crr.pooled_node(), crr);
-        self.delete_tree_node::<true>(TreeId::Pooled, node);
+        self.delete_tree_node(&self.pooled_tree, node);
     }
 
     /// Port of unlink_abandoned_carrier, erl_alloc_util.c, OTP-29.1.1.
@@ -596,7 +590,7 @@ impl AllocUtil {
 
     /// Port of poolify_my_carrier, erl_alloc_util.c, OTP-29.1.1.
     fn poolify_my_carrier(&mut self, crr: CarrierRef) {
-        debug_assert_eq!(crr.orig_allctr(), self.instance_index);
+        debug_assert_eq!(crr.orig_allctr(), self.owner_address());
         let node = crr.pooled_node();
         crr.store(node, crr.max_size().load(Ordering::Relaxed));
         self.aoff_add_pooled_mbc(crr);
@@ -606,7 +600,7 @@ impl AllocUtil {
     /// Port of update_pooled_tree, erl_alloc_util.c, OTP-29.1.1: a free into the origin's own
     /// pooled carrier may have made its largest free block larger.
     pub(super) fn update_pooled_tree(&mut self, crr: CarrierRef, blk_sz: usize) {
-        if crr.orig_allctr() == self.instance_index && crr.state() == MBC_WAS_POOLED {
+        if crr.orig_allctr() == self.owner_address() && crr.state() == MBC_WAS_POOLED {
             let node = self.tn::<true>(crr.pooled_node());
             if blk_sz > node.size() {
                 node.raw.set_word(0, blk_sz);
@@ -690,7 +684,7 @@ impl AllocUtil {
         self.cpool_insert(crr);
         let iallctr = crr.allctr().load(Ordering::Relaxed);
         let orig = crr.orig_allctr();
-        if orig == self.instance_index {
+        if orig == self.owner_address() {
             // Preserve the HOMECOMING flag.
             debug_assert_eq!(iallctr & !CRR_ALCTR_FLG_HOMECOMING, self.allctr_word(0));
             crr.allctr()
@@ -710,15 +704,14 @@ impl AllocUtil {
     /// Port of enqueue_homecoming, erl_alloc_util.c, OTP-29.1.1: the carrier's
     /// `homecoming_dd` block goes on the origin's delayed-dealloc queue.
     fn enqueue_homecoming(&self, crr: CarrierRef) {
-        let orig = crr.orig_allctr();
-        let cinit = orig.wrapping_sub(self.instance_index);
+        let (orig, tail) = crate::raw::allctr_delayed(crr.orig_allctr());
+        let cinit = orig.wrapping_sub(self.instance_index());
         debug_assert_eq!(
             crr.load(crr.homecoming_node() - BLOCK_HEADER),
             HOMECOMING_MBC_BLK_HDR
         );
-        let queues = self.dd_queues.as_deref().expect("carrier pool enabled");
-        if queues[orig].enqueue(crr.homecoming_node(), None, cinit) {
-            crate::instances::notify_owner(orig);
+        if tail.enqueue(crr.homecoming_node(), None, cinit) {
+            arinsal_erts_process::erts_alloc_notify_delayed_dealloc(orig);
         }
     }
 
@@ -738,7 +731,7 @@ impl AllocUtil {
                     break 'pooled;
                 };
                 debug_assert_eq!(crr.state(), MBC_WAS_POOLED);
-                debug_assert_eq!(crr.orig_allctr(), self.instance_index);
+                debug_assert_eq!(crr.orig_allctr(), self.owner_address());
                 self.aoff_remove_pooled_mbc(crr);
                 let mut exp = crr.allctr().load(Ordering::Relaxed);
                 if exp & CRR_ALCTR_FLG_IN_POOL != 0 {
@@ -768,7 +761,7 @@ impl AllocUtil {
                         Ordering::SeqCst,
                     );
                     if act == exp {
-                        self.cpool_delete(self.instance_index, crr);
+                        self.cpool_delete(self.owner_address(), crr);
                         crr.set_state(MBC_IS_HOME);
                         if let Some(reinsert) = reinsert_crr {
                             self.aoff_add_pooled_mbc(reinsert);
@@ -795,8 +788,8 @@ impl AllocUtil {
 
         // Try find a nice cpool_entrance.
         let mut cpool_entrance = None;
-        while self.pooled_tree != 0 {
-            let crr = Self::pooled_node_carrier(self.pooled_tree);
+        while self.pooled_tree.get() != 0 {
+            let crr = Self::pooled_node_carrier(self.pooled_tree.get());
             let iallctr = crr.allctr().load(Ordering::Relaxed);
             if iallctr & CRR_ALCTR_FLG_IN_POOL != 0 {
                 cpool_entrance = Some(crr.cpd());
@@ -849,8 +842,8 @@ impl AllocUtil {
                     // Try to fetch it...
                     let act = cmpxchg(crr.allctr(), want, exp, Ordering::SeqCst);
                     if act == exp {
-                        self.cpool_delete(act >> CRR_ALCTR_SHIFT, crr);
-                        if crr.orig_allctr() == self.instance_index {
+                        self.cpool_delete(act & !CRR_ALCTR_FLG_MASK, crr);
+                        if crr.orig_allctr() == self.owner_address() {
                             self.unlink_abandoned_carrier(crr);
                             crr.set_state(MBC_IS_HOME);
                         }
@@ -878,14 +871,11 @@ impl AllocUtil {
         while next != 0 {
             let crr = Self::crr_unlinked(next);
             if crr.max_size().load(Ordering::Relaxed) >= size {
+                carrier_list_unlink(&mut self.dc_list, crr);
                 debug_assert_eq!(crr.allctr().load(Ordering::Relaxed), self.allctr_word(0));
                 let blk = crr.first_blk(self.mbc_header_size());
                 let blk_sz = crr.load(blk) & MBC_FBLK_SZ_MASK;
-                // Linked before the carrier leaves `dc_list` (erts: after): the debug link
-                // checks find the carrier there.
-                self.link_free_in(crr, blk, blk_sz)
-                    .expect("empty carrier links its one free block");
-                carrier_list_unlink(&mut self.dc_list, crr);
+                self.link_free_in(crr, blk, blk_sz);
                 return Some(crr);
             }
             next = crr.prev();
@@ -914,22 +904,26 @@ impl AllocUtil {
         if !self.cpool_enabled() {
             return self.free(allocation);
         }
-        let (used, mut busy) =
-            get_used_allctr_cpool(self.instance_index, allocation.payload_address());
-        if used.instance == self.instance_index {
+        let mut busy = None;
+        let used = get_used_allctr_cpool(
+            self.owner_address(),
+            allocation.payload_address(),
+            &mut busy,
+        );
+        if used == self.owner_address() {
             self.free_busy(allocation, &mut busy)?;
             self.clear_busy_pool_carrier(busy);
             return Ok(());
         }
         // Carrier migrated; need to redirect block to new owner...
         debug_assert!(busy.is_none());
-        let queues = self.dd_queues.as_deref().expect("carrier pool enabled");
-        if queues[used.instance].enqueue(
+        let (owner, tail) = crate::raw::allctr_delayed(used);
+        if tail.enqueue(
             allocation.payload_address(),
             Some(info),
-            used.instance.wrapping_sub(self.instance_index),
+            owner.wrapping_sub(self.instance_index()),
         ) {
-            crate::instances::notify_owner(used.instance);
+            arinsal_erts_process::erts_alloc_notify_delayed_dealloc(owner);
         }
         Ok(())
     }
@@ -944,7 +938,7 @@ impl AllocUtil {
             return;
         }
         let orig = crr.orig_allctr();
-        if orig == self.instance_index {
+        if orig == self.owner_address() {
             if crr.allctr().load(Ordering::Relaxed) & CRR_ALCTR_FLG_HOMECOMING == 0 {
                 self.dealloc_my_carrier(crr);
             }
@@ -962,7 +956,7 @@ impl AllocUtil {
     /// Port of dealloc_my_carrier, erl_alloc_util.c, OTP-29.1.1: a carrier another thread may
     /// still see in the pool waits on `dc_list` until thread progress passes its `thr_prgr`.
     fn dealloc_my_carrier(&mut self, crr: CarrierRef) {
-        debug_assert_eq!(crr.orig_allctr(), self.instance_index);
+        debug_assert_eq!(crr.orig_allctr(), self.owner_address());
         if crr.is_abandoned() {
             self.unlink_abandoned_carrier(crr);
             crr.set_state(MBC_IS_HOME);
@@ -981,7 +975,7 @@ impl AllocUtil {
             self.check_pending_dealloc_carrier(None);
         }
         // erts_alloc_ensure_handle_delayed_dealloc_call(allctr->ix)
-        crate::instances::ensure_owner_work(self.instance_index);
+        arinsal_erts_process::erts_alloc_ensure_handle_delayed_dealloc_call(self.instance_index());
     }
 
     /// Releases the carriers on `dc_list` that thread progress has passed, at most
@@ -1036,7 +1030,7 @@ impl AllocUtil {
     pub(crate) fn handle_homecoming(&mut self, carrier: usize) {
         let crr = Self::crr_unlinked(carrier);
         debug_assert!(self.cpool_enabled());
-        debug_assert_eq!(crr.orig_allctr(), self.instance_index);
+        debug_assert_eq!(crr.orig_allctr(), self.owner_address());
         let mut iallctr = crr.allctr().load(Ordering::Relaxed);
         debug_assert_ne!(iallctr & CRR_ALCTR_FLG_HOMECOMING, 0);
         loop {
@@ -1087,7 +1081,7 @@ impl AllocUtil {
             && start.is_multiple_of(SACRR_UNIT_SZ)
             && self.pool_side_carrier(start).is_some_and(|crr| {
                 crr.start() == start
-                    && crr.orig_allctr() == self.instance_index
+                    && crr.orig_allctr() == self.owner_address()
                     && crr.allctr().load(Ordering::Relaxed) & !CRR_ALCTR_FLG_HOMECOMING
                         == self.allctr_word(CRR_ALCTR_FLG_IN_POOL | CRR_ALCTR_FLG_BUSY)
             })
@@ -1127,7 +1121,7 @@ pub(super) fn carrier_list_link(list: &mut CarrierList, crr: CarrierRef) {
         list.last = crr.start();
         crr.set_prev(0);
     } else {
-        let last = AllocUtil::crr_unlinked(list.last);
+        let last = AllctrState::crr_unlinked(list.last);
         debug_assert_eq!(last.next(), 0);
         crr.set_prev(list.last);
         last.set_next(crr.start());
@@ -1141,12 +1135,12 @@ pub(super) fn carrier_list_unlink(list: &mut CarrierList, crr: CarrierRef) {
         debug_assert_eq!(crr.prev(), 0);
         list.first = crr.next();
     } else {
-        AllocUtil::crr_unlinked(crr.prev()).set_next(crr.next());
+        AllctrState::crr_unlinked(crr.prev()).set_next(crr.next());
     }
     if list.last == crr.start() {
         debug_assert_eq!(crr.next(), 0);
         list.last = crr.prev();
     } else {
-        AllocUtil::crr_unlinked(crr.next()).set_prev(crr.prev());
+        AllctrState::crr_unlinked(crr.next()).set_prev(crr.prev());
     }
 }

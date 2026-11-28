@@ -11,18 +11,11 @@ use arinsal_beamasm::{
 };
 use similar_asserts::assert_eq;
 
-/// `erts_garbage_collect_nobump` of these cases: their heaps always have room.
-extern "C" fn unreachable_gc() {
-    unreachable!("no regs_bits case collects")
-}
-
 /// An assembler with the process-wide fragments (`ga`), built once as the VM builds them.
 fn new_asm() -> BeamModuleAssembler {
     use arinsal_beamasm::beam_asm_global::BeamGlobalAssembler;
     static GLOBAL: std::sync::OnceLock<BeamGlobalAssembler> = std::sync::OnceLock::new();
-    let ga = GLOBAL.get_or_init(|| {
-        common::global_assembler(0, unreachable_gc as *const () as usize, Default::default())
-    });
+    let ga = GLOBAL.get_or_init(|| common::global_assembler(0));
     let mut asm = BeamModuleAssembler::new();
     asm.set_yield_fragments(ga.yield_entries());
     asm

@@ -725,6 +725,9 @@ const SFLG_INVALID: u32 = 64;
 /// `ERTS_PORT_SFLG_CLOSING`: the exit was delivered but the driver queue still holds data;
 /// the port stays in limbo until the queue is flushed (io.c:3955).
 const SFLG_CLOSING: u32 = 128;
+/// `ERTS_PORT_SFLG_HALT`: an orderly halt waits for this port's terminate_port (erl_process.c
+/// handle_reap_ports); the halt progress it decrements is kept in [`DrvCold::halt`].
+const SFLG_HALT: u32 = 256;
 
 /// The driver side of one port (`Port` fields used by drivers in erts).
 pub struct DriverPort {
@@ -885,6 +888,8 @@ impl WeakPortRef {
 struct DrvCold {
     monitors: ext::PidMonitors,
     linebuf: Option<Box<LineBuf>>,
+    /// `erts_halt_progress` of the halt that set [`SFLG_HALT`] on this port.
+    halt: Option<arinsal_sched::HaltProgress>,
 }
 
 impl DriverPort {
@@ -1486,8 +1491,32 @@ impl DriverPort {
         self.release_resources();
         self.sched_free();
         // The table index stays taken until the record is dropped (see `Drop`).
-        self.state.fetch_or(SFLG_INVALID, Ordering::AcqRel);
+        let state = self.state.fetch_or(SFLG_INVALID, Ordering::AcqRel);
+        // io.c:3782: `if ((state & ERTS_PORT_SFLG_HALT) && dec(erts_halt_progress) == 0)
+        // erts_flush_exit(erts_halt_code, "")`, after `stop` and kill_port.
+        if state & SFLG_HALT != 0
+            && let Some(halt) = self.cold.lock().as_mut().and_then(|cold| cold.halt.take())
+        {
+            halt.port_finished();
+        }
         true
+    }
+
+    /// The per-port step of an orderly halt: set `ERTS_PORT_SFLG_HALT` and count the port in
+    /// `progress`, which its terminate_port decrements. `true` when the caller delivers the
+    /// `killed` exit; a port already exiting or closing (flushing) is only counted.
+    // Port of erts/emulator/beam/erl_process.c:2537 (handle_reap_ports, the port loop body),
+    // OTP-29.1.1.
+    pub fn set_halt(&self, progress: &arinsal_sched::HaltProgress) -> bool {
+        let _guard = self.guard();
+        let state = self.state.load(Ordering::Acquire);
+        if state & (SFLG_INVALID | SFLG_TERMINATING | SFLG_HALT) != 0 {
+            return false;
+        }
+        self.with_cold(|cold| cold.halt = Some(progress.clone()));
+        self.state.fetch_or(SFLG_HALT, Ordering::AcqRel);
+        progress.port_started();
+        state & SFLG_CLOSING == 0
     }
 
     /// Port of io.c:3940-3950 (erts_deliver_port_exit: a port whose driver queue still holds

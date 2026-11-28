@@ -1,7 +1,8 @@
-//! Safe syscall adapter for the ERTS poll API.
+//! ERTS kernel and fallback pollsets.
 //!
 //! The event state and one-shot policy live in `check_io`; Linux poll uses epoll,
 //! macOS poll uses kqueue, and the fallback set is the nkp `ErtsPollSet` from `erl_poll.c`.
+// Port of erts/emulator/sys/common/erl_poll.c, OTP-29.1.1.
 
 mod raw;
 
@@ -24,22 +25,23 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// No poll events are enabled.
-pub(crate) const ERTS_POLL_EV_NONE: u32 = 0;
+pub const ERTS_POLL_EV_NONE: u32 = 0;
 /// Read readiness.
-pub(crate) const ERTS_POLL_EV_IN: u32 = 1;
+pub const ERTS_POLL_EV_IN: u32 = 1;
 /// Write readiness.
-pub(crate) const ERTS_POLL_EV_OUT: u32 = 2;
+pub const ERTS_POLL_EV_OUT: u32 = 2;
 /// Poller error or hangup.
-pub(crate) const ERTS_POLL_EV_ERR: u32 = 4;
+pub const ERTS_POLL_EV_ERR: u32 = 4;
 /// Invalid descriptor, returned for failed control operations.
-pub(crate) const ERTS_POLL_EV_NVAL: u32 = 8;
+pub const ERTS_POLL_EV_NVAL: u32 = 8;
 
 /// The operation used to modify a poll set.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ErtsPollOp {
+pub enum ErtsPollOp {
     /// Add a descriptor and its requested interests.
     Add,
     /// Change interests or re-enable a disabled descriptor.
@@ -50,37 +52,129 @@ pub(crate) enum ErtsPollOp {
 
 /// One result from the poller. `fd` is `None` for the internal wake event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ErtsPollEvent {
+pub struct ErtsPollEvent {
+    /// Descriptor for this result.
     pub fd: Option<RawFd>,
+    /// ERTS poll event mask.
     pub events: u32,
-    #[cfg(test)]
+    /// The descriptor has hung up.
     pub closed: bool,
-    #[cfg(test)]
+    /// The native poller reported an error.
     pub error: bool,
 }
 
 /// Poll state owned by the single ERTS-style poll thread.
-pub(crate) struct ErtsPollSet {
+pub struct ErtsPollSet {
     control: PollControl,
 }
 
 /// Reusable event storage owned by the thread that calls `erts_poll_wait`.
-pub(crate) struct PollWaitBuffer {
+pub struct PollWaitBuffer {
     #[cfg(target_os = "linux")]
     events: Vec<epoll::Event>,
     #[cfg(target_os = "macos")]
     events: Vec<kqueue::Event>,
 }
 
+/// The poll thread record addressed by `ssi->psi`.
+// Port of erts/emulator/sys/common/erl_check_io.c (ErtsPollThread), OTP-29.1.1.
+pub struct ErtsPollThread {
+    ps: PollSet,
+    /// The native poll results and reusable wait storage owned by this poll thread.
+    pub buffers: Mutex<Option<PollThreadBuffers>>,
+}
+
+enum PollSet {
+    Kernel(Arc<ErtsPollSet>),
+    Fallback(&'static raw::FallbackSet),
+}
+
+/// Result storage for a native poll thread.
+pub struct PollThreadBuffers {
+    /// Native event storage.
+    pub wait: PollWaitBuffer,
+    /// Translated poll events.
+    pub events: Vec<ErtsPollEvent>,
+}
+
+impl ErtsPollThread {
+    /// Create the poll thread record for a kernel pollset.
+    pub fn new(pollset: Arc<ErtsPollSet>, wait: PollWaitBuffer) -> Self {
+        Self {
+            ps: PollSet::Kernel(pollset),
+            buffers: Mutex::new(Some(PollThreadBuffers {
+                wait,
+                events: Vec::with_capacity(EVENT_CAPACITY),
+            })),
+        }
+    }
+
+    /// Create the standard auxiliary thread's record for the fallback pollset.
+    pub fn fallback() -> Self {
+        Self {
+            ps: PollSet::Fallback(fallback::set()),
+            buffers: Mutex::new(None),
+        }
+    }
+
+    /// The native pollset used by the kernel poll loop.
+    pub fn kernel_pollset(&self) -> &ErtsPollSet {
+        let PollSet::Kernel(pollset) = &self.ps else {
+            unreachable!("native poll loop requires a kernel pollset")
+        };
+        pollset
+    }
+
+    /// Set or reset the interrupt on this poll thread's pollset.
+    // Port of erts/emulator/sys/common/erl_check_io.c (erts_check_io_interrupt), OTP-29.1.1.
+    pub fn erts_check_io_interrupt(&self, set: bool) {
+        match &self.ps {
+            PollSet::Kernel(pollset) => {
+                let _ = erts_poll_interrupt(pollset, set);
+            }
+            PollSet::Fallback(pollset) => fallback::interrupt(pollset, set),
+        }
+    }
+}
+
+// Port of erts/emulator/sys/common/erl_check_io.c (psiv), OTP-29.1.1.
+static PSIV: OnceLock<Box<[ErtsPollThread]>> = OnceLock::new();
+
+/// Install the permanent poll records in fallback, scheduler, and dedicated-thread order.
+// Port of erts/emulator/sys/common/erl_check_io.c (erts_init_check_io), OTP-29.1.1.
+pub fn init_poll_threads(
+    scheduler: Option<ErtsPollThread>,
+    dedicated: impl IntoIterator<Item = ErtsPollThread>,
+) {
+    let poll_threads = std::iter::once(ErtsPollThread::fallback())
+        .chain(scheduler)
+        .chain(dedicated)
+        .collect();
+    assert!(
+        PSIV.set(poll_threads).is_ok(),
+        "poll thread records are initialized once"
+    );
+}
+
+/// Get the poll thread record at its OTP index. A runtime without I/O has no poll threads.
+// Port of erts/emulator/sys/common/erl_check_io.c (erts_create_pollset_thread), OTP-29.1.1.
+pub fn erts_create_pollset_thread(
+    id: i32,
+    scheduler_polling: bool,
+) -> Option<&'static ErtsPollThread> {
+    let offset = 1 + i32::from(scheduler_polling);
+    PSIV.get().map(|threads| &threads[(id + offset) as usize])
+}
+
 /// Initialize the `select(2)` fallback pollset before the I/O threads start.
 // Port of erts/emulator/sys/common/erl_check_io.c (erts_init_check_io), OTP-29.1.1.
-pub(crate) fn erts_poll_init_flbk() {
+pub fn erts_poll_init_flbk() {
     fallback::init();
 }
 
 /// Apply a control operation to the `select(2)` fallback pollset.
 // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_control_flbk), OTP-29.1.1.
-pub(crate) fn erts_poll_control_flbk(fd: RawFd, op: ErtsPollOp, events: u32) -> u32 {
+pub fn erts_poll_control_flbk(fd: RawFd, op: ErtsPollOp, events: u32) -> u32 {
     match fallback::control(fd, op, events) {
         Ok(()) => ERTS_POLL_EV_NONE,
         Err(_) => ERTS_POLL_EV_NVAL,
@@ -134,7 +228,7 @@ fn woke_up(wakeup_state: &AtomicI32) {
 
 /// Return the descriptor limit used to size `drv_ev_state`.
 // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_init), OTP-29.1.1.
-pub(crate) fn erts_poll_max_fds() -> usize {
+pub fn erts_poll_max_fds() -> usize {
     // sysconf(_SC_OPEN_MAX) reports the soft limit on Unix. ERTS uses 24576
     // when macOS reports an unlimited descriptor count.
     rustix::process::getrlimit(rustix::process::Resource::Nofile)
@@ -146,7 +240,7 @@ pub(crate) fn erts_poll_max_fds() -> usize {
 
 /// Initialize a poll set and its thread-owned result buffer.
 // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_init), OTP-29.1.1.
-pub(crate) fn erts_poll_init(id: i32) -> io::Result<(ErtsPollSet, PollWaitBuffer)> {
+pub fn erts_poll_init(id: i32) -> io::Result<(ErtsPollSet, PollWaitBuffer)> {
     // erts_poll_create_pollset / create_wakeup_pipe: concurrent kernel pollsets
     // use a wakeup pipe only on the scheduler set.
     #[cfg(target_os = "linux")]
@@ -192,7 +286,7 @@ pub(crate) fn erts_poll_init(id: i32) -> io::Result<(ErtsPollSet, PollWaitBuffer
 /// Linux uses the same level-triggered `EPOLLONESHOT` operations as OTP. macOS uses paired
 /// kqueue read/write filters and `EV_DISPATCH` for normal pollsets.
 // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_control), OTP-29.1.1.
-pub(crate) fn erts_poll_control(
+pub fn erts_poll_control(
     pollset: &ErtsPollSet,
     fd: RawFd,
     op: ErtsPollOp,
@@ -261,7 +355,7 @@ fn erts_poll_control_inner(
 
 /// Wait for native readiness and copy the batch into a reusable result buffer.
 // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_wait), OTP-29.1.1.
-pub(crate) fn erts_poll_wait(
+pub fn erts_poll_wait(
     pollset: &ErtsPollSet,
     wait_buffer: &mut PollWaitBuffer,
     timeout: Option<Duration>,
@@ -285,8 +379,8 @@ pub(crate) fn erts_poll_wait(
         .filter(|_| do_wait)
         .and_then(|duration| Instant::now().checked_add(duration));
     if do_wait {
-        arinsal_sched::erts_thr_progress_prepare_wait();
-        arinsal_sched::erts_msacc_set_state(arinsal_sched::MsaccState::Sleep);
+        arinsal_thr_progress::erts_thr_progress_prepare_wait();
+        crate::msacc::erts_msacc_set_state(crate::MsaccState::Sleep);
     }
     let polled = loop {
         #[cfg(target_os = "linux")]
@@ -313,8 +407,8 @@ pub(crate) fn erts_poll_wait(
         }
     };
     if do_wait {
-        arinsal_sched::erts_thr_progress_finalize_wait();
-        arinsal_sched::erts_msacc_set_state(arinsal_sched::MsaccState::CheckIo);
+        arinsal_thr_progress::erts_thr_progress_finalize_wait();
+        crate::msacc::erts_msacc_set_state(crate::MsaccState::CheckIo);
     }
     if control.wake_read.is_some() {
         woke_up(&control.wakeup_state);
@@ -352,9 +446,7 @@ pub(crate) fn erts_poll_wait(
             results.push(ErtsPollEvent {
                 fd: Some(fd),
                 events: flags,
-                #[cfg(test)]
                 closed,
-                #[cfg(test)]
                 error,
             });
         }
@@ -373,14 +465,11 @@ pub(crate) fn erts_poll_wait(
                 cleanup_wakeup_pipe(wake_read, &control.wakeup_state)?;
                 continue;
             }
-            #[cfg(test)]
             let event_flags = event.flags();
             results.push(ErtsPollEvent {
                 fd: Some(fd),
                 events: event.udata() as usize as u32,
-                #[cfg(test)]
                 closed: event_flags.contains(kqueue::EventFlags::EOF),
-                #[cfg(test)]
                 error: event_flags.contains(kqueue::EventFlags::ERROR),
             });
         }
@@ -402,7 +491,7 @@ pub(crate) fn erts_poll_wait(
 
 /// Set or reset the interrupt for a wake-enabled pollset.
 // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_interrupt), OTP-29.1.1.
-pub(crate) fn erts_poll_interrupt(pollset: &ErtsPollSet, set: bool) -> io::Result<()> {
+fn erts_poll_interrupt(pollset: &ErtsPollSet, set: bool) -> io::Result<()> {
     let control = &pollset.control;
     if set {
         control.wake_poller(true)?;
@@ -499,19 +588,13 @@ mod wakeup_tests {
 /// or an interrupt) and return the ready descriptors with their events. Called by the
 /// standard aux thread, which sleeps in it.
 // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_wait_flbk), OTP-29.1.1.
-pub(crate) fn erts_poll_wait_flbk(timeout: Option<Duration>) -> Vec<(RawFd, u32)> {
+pub fn erts_poll_wait_flbk(timeout: Option<Duration>) -> Vec<(RawFd, u32)> {
     fallback::wait(timeout)
-}
-
-/// Set or reset the fallback pollset interrupt.
-// Port of erts/emulator/sys/common/erl_poll.c (erts_poll_interrupt_flbk), OTP-29.1.1.
-pub(crate) fn erts_poll_interrupt_flbk(set: bool) {
-    fallback::interrupt(set);
 }
 
 /// `erts_poll_info` `memory_size` of the nkp/poll fallback set.
 // Port of erts/emulator/sys/common/erl_poll.c (`erts_poll_info` / `erts_poll_info_flbk`), OTP-29.1.1.
-pub(crate) fn fallback_poll_memory_size() -> u64 {
+pub fn fallback_poll_memory_size() -> u64 {
     fallback::memory_size()
 }
 
@@ -541,7 +624,7 @@ mod fallback {
     const ERTS_FD_TABLE_MIN_LENGTH: i32 = 1024;
     const ERTS_FD_TABLE_EXP_THRESHOLD: i32 = 2048 * 1024;
 
-    fn set() -> &'static FallbackSet {
+    pub(super) fn set() -> &'static FallbackSet {
         FLBK_POLLSET
             .get()
             .expect("erts_init_check_io has not initialized flbk_pollset")
@@ -559,7 +642,8 @@ mod fallback {
         // before publishing `wake_fds` / `internal_fd_limit`, otherwise poll_control
         // treats the pipe as an internal fd and returns NVAL.
         let mut set = FallbackSet::new();
-        let (read, write) = crate::port::pipe_cloexec().expect("fallback wakeup pipe");
+        let (read, write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
+            .expect("fallback wakeup pipe");
         let read = read.into_raw_fd();
         let write = write.into_raw_fd();
         raw::set_nonblocking(read).expect("wakeup pipe nonblocking");
@@ -951,12 +1035,16 @@ mod fallback {
         } else {
             0
         };
+        // erl_poll.c:1955,2001: only the blocking poll counts as a thread progress wait; the
+        // aux thread handles the returned events with a confirmed progress value.
         if do_wait {
-            arinsal_sched::erts_msacc_set_state(arinsal_sched::MsaccState::Sleep);
+            arinsal_thr_progress::erts_thr_progress_prepare_wait();
+            crate::msacc::erts_msacc_set_state(crate::MsaccState::Sleep);
         }
         let polled = raw::poll(fds, nfds, timeout);
         if do_wait {
-            arinsal_sched::erts_msacc_set_state(arinsal_sched::MsaccState::CheckIo);
+            arinsal_thr_progress::erts_thr_progress_finalize_wait();
+            crate::msacc::erts_msacc_set_state(crate::MsaccState::CheckIo);
         }
         woke_up(&set.ps.wakeup_state);
         if polled > 0 {
@@ -973,8 +1061,7 @@ mod fallback {
     }
 
     // Port of erts_poll_interrupt (poll) in erts/emulator/sys/common/erl_poll.c, OTP-29.1.1.
-    pub(super) fn interrupt(interrupt: bool) {
-        let set = set();
+    pub(super) fn interrupt(set: &FallbackSet, interrupt: bool) {
         if interrupt {
             if wake_poller(&set.ps.wakeup_state, true) {
                 raw::wake_write(set.ps.wake_fds[1]);

@@ -1,49 +1,7 @@
 //! Local closures, export funs, and dynamic calls.
 
-#[cfg(target_arch = "aarch64")]
-use crate::Process;
 use crate::{EvalResult, Vm, VmError};
 use arinsal_term::Term;
-#[cfg(target_arch = "aarch64")]
-use arinsal_term::{TermBuilder, TermKind, global_atoms};
-
-/// Build the Erlang exception reason before the exception handler formats it.
-#[cfg(target_arch = "aarch64")]
-pub(super) fn call_error_reason(
-    p: &mut Process,
-    reg: &mut [Term],
-    fun: Term,
-    arity: usize,
-    args: Term,
-) -> Result<Term, VmError> {
-    let is_fun = fun.classify() == TermKind::Fun;
-    p.ensure_objv(6 + arity * 2, &mut reg[..arity + 1]);
-    let fun = reg[arity];
-    let mut builder = TermBuilder::new(&mut p.heap);
-    let kind = global_atoms()
-        .intern(if is_fun { "badarity" } else { "badfun" })
-        .map_err(|_| VmError::Unsupported("exception atom".into()))?;
-    if !is_fun {
-        return builder
-            .tuple(&[Term::atom(kind), fun])
-            .map_err(|e| VmError::Unsupported(format!("exception allocation {e:?}")));
-    }
-    let args = if args == Term::NON_VALUE {
-        let mut list = Term::NIL;
-        for value in reg[..arity].iter().rev().copied() {
-            list = builder.cons(value, list);
-        }
-        list
-    } else {
-        args
-    };
-    let detail = builder
-        .tuple(&[fun, args])
-        .map_err(|e| VmError::Unsupported(format!("exception allocation {e:?}")))?;
-    builder
-        .tuple(&[Term::atom(kind), detail])
-        .map_err(|e| VmError::Unsupported(format!("exception allocation {e:?}")))
-}
 
 impl Vm {
     /// `reg[..live]` of `esdp->registers`, the roots of a collection the scheduler does for the

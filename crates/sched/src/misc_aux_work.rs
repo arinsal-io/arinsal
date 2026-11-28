@@ -32,9 +32,9 @@ pub(crate) struct ErtsMiscAuxWorkQueues {
 
 impl ErtsMiscAuxWorkQueues {
     /// Build tids in OTP order: standard aux thread 0, then normal schedulers 1..N.
-    pub(crate) fn new(ssi: Vec<Arc<ErtsSchedulerSleepInfo>>) -> Self {
+    pub(crate) fn new(ssi: &'static [ErtsSchedulerSleepInfo]) -> Self {
         Self {
-            queues: ssi.into_iter().map(ThrQueue::with_notify).collect(),
+            queues: ssi.iter().map(ThrQueue::with_notify).collect(),
         }
     }
 
@@ -141,13 +141,12 @@ where
 mod tests {
     use super::*;
     use crate::{ssi, thr_progress};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static POLL_INTERRUPTS: AtomicUsize = AtomicUsize::new(0);
-
-    fn count_poll_interrupt() {
-        POLL_INTERRUPTS.fetch_add(1, Ordering::Relaxed);
-    }
+    use arinsal_erts_process::erl_poll::{
+        ErtsPollThread, PollThreadBuffers, erts_poll_init, erts_poll_wait,
+    };
+    use std::io::ErrorKind;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     fn discard(_: Argument) {}
 
@@ -162,24 +161,38 @@ mod tests {
     #[test]
     fn notification_pokes_once_for_each_misc_flag_transition() {
         init_progress();
-        POLL_INTERRUPTS.store(0, Ordering::Relaxed);
-        let ssi = Arc::new(ErtsSchedulerSleepInfo::new(0, count_poll_interrupt));
-        let queues = ErtsMiscAuxWorkQueues::new(vec![Arc::clone(&ssi)]);
-        let sleeping = ssi::ERTS_SSI_FLG_SLEEPING | ssi::ERTS_SSI_FLG_POLL_SLEEPING;
+        let (pollset, wait) = erts_poll_init(-1).unwrap();
+        let psi = Box::leak(Box::new(ErtsPollThread::new(Arc::new(pollset), wait)));
+        let ssi = Box::leak(Box::new(ErtsSchedulerSleepInfo::new(0)));
+        ssi.set_poll_thread(psi);
+        let queues = ErtsMiscAuxWorkQueues::new(std::slice::from_ref(ssi));
+        let sleep = || {
+            ssi::sched_prep_spin_wait(ssi);
+            ssi::sched_set_sleeptype(ssi, ssi::ERTS_SSI_FLG_POLL_SLEEPING);
+        };
+        let mut buffers = psi.buffers.lock().unwrap();
+        let PollThreadBuffers { wait, events } = buffers.as_mut().unwrap();
+        let mut poll = || {
+            erts_poll_wait(psi.kernel_pollset(), wait, Some(Duration::ZERO), events)
+                .unwrap_err()
+                .kind()
+        };
 
-        ssi.flags.store(sleeping, Ordering::SeqCst);
+        sleep();
         queues.push(0, discard, Box::new(()));
+        similar_asserts::assert_eq!(poll(), ErrorKind::Interrupted);
+        sleep();
         queues.push(0, discard, Box::new(()));
-        similar_asserts::assert_eq!(POLL_INTERRUPTS.load(Ordering::Relaxed), 1);
+        similar_asserts::assert_eq!(poll(), ErrorKind::TimedOut);
 
         drop(queues.pop(0).unwrap());
         drop(queues.pop(0).unwrap());
         let misc = crate::ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MISC;
         ssi.aux_work.fetch_and(!misc, Ordering::AcqRel);
 
-        ssi.flags.store(sleeping, Ordering::SeqCst);
+        sleep();
         queues.push(0, discard, Box::new(()));
-        similar_asserts::assert_eq!(POLL_INTERRUPTS.load(Ordering::Relaxed), 2);
+        similar_asserts::assert_eq!(poll(), ErrorKind::Interrupted);
         drop(queues.pop(0).unwrap());
     }
 }

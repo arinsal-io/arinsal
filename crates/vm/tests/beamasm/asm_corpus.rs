@@ -11,27 +11,6 @@ use std::sync::OnceLock;
 
 static GLOBAL_ASSEMBLER: OnceLock<BeamGlobalAssembler> = OnceLock::new();
 
-extern "C" fn unused_receive_helper(
-    _: *mut ProcessHeader,
-    _: i32,
-    _: i32,
-    _: *mut u64,
-    _: *mut i32,
-) -> i32 {
-    unreachable!("no case loops a mailbox")
-}
-
-extern "C" fn unused_decode_dist(
-    _: *mut ProcessHeader,
-    _: *mut arinsal_beamasm::ErtsMessage,
-) -> *mut arinsal_beamasm::ErtsMessage {
-    unreachable!("no case loops a mailbox")
-}
-
-extern "C" fn unused_wait(_: *mut ProcessHeader, _: usize) {
-    unreachable!("no case waits")
-}
-
 #[cfg(feature = "bench-alloc-count")]
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 #[cfg(feature = "bench-alloc-count")]
@@ -70,10 +49,6 @@ impl CorpusEnv {
     }
 }
 
-extern "C" fn eq(_: u64, _: u64) -> i32 {
-    0
-}
-
 extern "C" fn raw_raise_for_compile(
     _header: *mut ProcessHeader,
     _trace: u64,
@@ -82,8 +57,6 @@ extern "C" fn raw_raise_for_compile(
 ) -> u64 {
     1
 }
-
-extern "C" fn raise_class_for_compile(_: *mut ProcessHeader, _: u64) {}
 
 impl ModuleEnv for CorpusEnv {
     fn catch_end_shared(&self) -> usize {
@@ -200,16 +173,6 @@ impl ModuleEnv for CorpusEnv {
         1
     }
 
-    fn apply_runtime(&self) -> arinsal_beamasm::misc::ApplyRuntime {
-        extern "C" fn fun(_: *mut ProcessHeader, _: u64, _: u32, _: *mut u64) -> usize {
-            0
-        }
-        arinsal_beamasm::misc::ApplyRuntime {
-            apply_fun_shared: 1,
-            fun_resolver: fun,
-        }
-    }
-
     fn build_stacktrace_helper(&self) -> Option<arinsal_beamasm::catch::BuildStacktraceHook> {
         Some(build_stacktrace_for_compile)
     }
@@ -221,12 +184,6 @@ impl ModuleEnv for CorpusEnv {
         1
     }
 
-    fn compare_shared(&self) -> arinsal_beamasm::guard::CompareShared {
-        arinsal_beamasm::guard::CompareShared {
-            eq: (eq as extern "C" fn(u64, u64) -> i32) as usize,
-            ..Default::default()
-        }
-    }
     fn call_bif_shared_fragment(&self) -> usize {
         // Compiled, never run.
         0x0E00
@@ -237,9 +194,6 @@ impl ModuleEnv for CorpusEnv {
     fn bif_export_number(&self, _module: u32, _function: u32, _arity: u32) -> Result<i32, String> {
         Ok(0)
     }
-    fn map_runtime(&self) -> arinsal_beamasm::map::MapRuntime {
-        global_assembler().map_runtime()
-    }
 
     fn binary_literal(&self, bytes: &[u8]) -> Result<u64, String> {
         let mut heap = self.literal_heap.borrow_mut();
@@ -248,26 +202,6 @@ impl ModuleEnv for CorpusEnv {
             .map(Term::tagged_word)
             .map_err(|error| format!("binary literal: {error:?}"))
     }
-
-    fn fun_resolver(&self) -> arinsal_beamasm::fun::FunResolver {
-        fun
-    }
-}
-
-/// `erts_garbage_collect_nobump` of the corpus: the modules are compiled, never run.
-extern "C" fn gc(_: *mut ProcessHeader, _: usize, _: *mut u64, _: i32, _: i32) -> i32 {
-    0
-}
-extern "C" fn exception(
-    _: *mut ProcessHeader,
-    _: usize,
-    _: *mut u64,
-    _: *const arinsal_term::ErtsCodeMfa,
-) -> usize {
-    0
-}
-extern "C" fn fun(_: *mut ProcessHeader, _: u64, _: u32, _: *mut u64) -> usize {
-    0
 }
 
 fn collect_beams(root: &Path, output: &mut Vec<PathBuf>) {
@@ -543,23 +477,12 @@ fn beamasm_compile_time_per_module() {
 /// The process-wide fragments (`ga`), built once as the VM builds them.
 fn global_assembler() -> &'static BeamGlobalAssembler {
     GLOBAL_ASSEMBLER.get_or_init(|| {
-        BeamGlobalAssembler::new(
-            ProcessOffsets {
-                state: arinsal_vm::PROCESS_STATE_OFFSET as u32,
-                sig_qs_save: arinsal_vm::PROCESS_SIGQ_SAVE_OFFSET as u32,
-                message_term: arinsal_vm::ERTS_MESSAGE_TERM_OFFSET as u32,
-                def_arg_reg5: arinsal_vm::PROCESS_DEF_ARG_REG5_OFFSET as u32,
-            },
-            gc as *const () as usize,
-            exception as *const () as usize,
-            raise_class_for_compile as *const () as usize,
-            unused_receive_helper,
-            unused_decode_dist,
-            unused_wait,
-            unused_wait,
-            Default::default(),
-            Default::default(),
-        )
+        BeamGlobalAssembler::new(ProcessOffsets {
+            state: arinsal_vm::PROCESS_STATE_OFFSET as u32,
+            sig_qs_save: arinsal_vm::PROCESS_SIGQ_SAVE_OFFSET as u32,
+            message_term: arinsal_vm::ERTS_MESSAGE_TERM_OFFSET as u32,
+            def_arg_reg5: arinsal_vm::PROCESS_DEF_ARG_REG5_OFFSET as u32,
+        })
         .unwrap()
     })
 }

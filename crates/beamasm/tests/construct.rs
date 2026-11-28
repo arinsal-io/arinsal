@@ -1,6 +1,9 @@
 #![cfg(target_arch = "aarch64")]
 use arinsal_term_test_symbols as _;
 
+// This binary collects for real ([`erts_garbage_collect_nobump`] below), so it takes only the
+// fragments of the shared support.
+#[path = "common/ga.rs"]
 mod common;
 
 use std::sync::{
@@ -38,13 +41,7 @@ static STACK_END: AtomicUsize = AtomicUsize::new(0);
 fn global_assembler() -> &'static arinsal_beamasm::beam_asm_global::BeamGlobalAssembler {
     static GLOBAL: OnceLock<arinsal_beamasm::beam_asm_global::BeamGlobalAssembler> =
         OnceLock::new();
-    GLOBAL.get_or_init(|| {
-        common::global_assembler(
-            STATE_OFFSET,
-            moving_gc as *const () as usize,
-            Default::default(),
-        )
-    })
+    GLOBAL.get_or_init(|| common::global_assembler(STATE_OFFSET))
 }
 
 fn yield_entries() -> arinsal_beamasm::beam_asm_global::YieldEntries {
@@ -57,9 +54,26 @@ fn bif_fragments() -> arinsal_beamasm::raise_frag::BifFragments {
     global_assembler().bif_fragments()
 }
 
+/// `int eq(Eterm, Eterm)` (utils.c) of these cases: exact equality of two terms.
+#[unsafe(no_mangle)]
+extern "C" fn eq(a: u64, b: u64) -> i32 {
+    i32::from(arinsal_term::exact_eq(
+        rt::fixture_term(a),
+        rt::fixture_term(b),
+    ))
+}
+
+/// `Eterm add_stacktrace(Process *c_p, Eterm Value, Eterm exc)` (beam_common.c) of a byte
+/// test: no stack trace is built, the value is returned as is.
+#[unsafe(no_mangle)]
+extern "C" fn add_stacktrace(_: *mut arinsal_beamasm::ProcessHeader, value: u64, _: u64) -> u64 {
+    value
+}
+
 /// `erts_garbage_collect_nobump` of these cases: moves the heap to a new area and relocates
 /// the `nobj` X roots in `objv` and the stack words.
-extern "C" fn moving_gc(
+#[unsafe(no_mangle)]
+extern "C" fn erts_garbage_collect_nobump(
     header_pointer: *mut ProcessHeader,
     need_words: usize,
     objv: *mut u64,
@@ -121,7 +135,12 @@ fn relocate_test_root(root: &mut u64, old_start: usize, old_end: usize, new_heap
 fn run_native(
     emit: impl FnOnce(&mut BeamModuleAssembler) -> Result<(), arinsal_beamasm::module::ModuleError>,
     setup: impl FnOnce(&mut [u64; 128], &mut ProcessHeader, &mut SchedulerRegisters),
-) -> (ProcessHeader, [u64; 1024], [u64; 128], usize) {
+) -> (
+    ProcessHeader,
+    [u64; arinsal_beamasm::ERTS_X_REGS_ALLOCATED],
+    [u64; 128],
+    usize,
+) {
     let mut asm = BeamModuleAssembler::new();
     asm.set_yield_fragments(yield_entries());
     asm.set_bif_fragments(bif_fragments());
@@ -205,6 +224,10 @@ fn native_get_list() {
 fn native_get_list_alias_survives_y_frame_return() {
     let (header, regs, _, base) = run_native(
         |m| {
+            // The function's own Erlang frame, which `return` pops: erts pushes it in the
+            // entry prologue (beam_asm_module.cpp emit_i_breakpoint_trampoline,
+            // `emit_enter_erlang_frame`).
+            m.emit_enter_frame()?;
             m.emit_is_tuple(ArgVal::X(0), 100)?;
             m.emit_test_arity(ArgVal::X(0), ArgVal::Immediate(2 << 6), 101)?;
             m.emit_get_tuple_element(ArgVal::X(0), 8, ArgVal::X(1))?;
@@ -262,7 +285,8 @@ fn native_get_list_alias_survives_y_frame_return() {
             ]);
             header.htop = word_ptr(heap, 7);
             header.stop = word_ptr(heap, 126);
-            // The stack bottom's CP (erts `beam_normal_exit`); the test never returns to it.
+            // The stack bottom's CP (erts `beam_normal_exit`): the function returns through its
+            // own frame, so it never returns there.
             heap[126] = 0x1_0000;
             regs.x_reg_array[0] = arinsal_beamasm::rt::fixture_term(base as u64 | 2);
         },
@@ -280,7 +304,8 @@ fn native_get_list_alias_survives_y_frame_return() {
         (base + 3 * 8) as u64 | 1
     );
     assert_eq!(header.htop as usize, base + 16 * 8);
-    assert_eq!(header.stop as usize, base + 127 * 8);
+    // `return` popped the function's own frame; the bottom CP stays.
+    assert_eq!(header.stop as usize, base + 126 * 8);
 }
 
 fn native_list_tail_survives_tuple_field_loads() {

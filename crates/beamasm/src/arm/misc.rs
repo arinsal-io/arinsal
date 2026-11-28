@@ -46,24 +46,10 @@ pub enum ApplyKind {
     Apply2,
 }
 
-/// Runtime entry points used by `apply/2`. `apply` / `fixed_apply` are the erts C
-/// symbols the emitters `runtime_call`, as x86 does.
-#[derive(Clone, Copy, Debug)]
-pub struct ApplyRuntime {
-    /// Shared fragment unpacking the `apply/2` argument list (`apply_fun_shared`).
-    pub apply_fun_shared: usize,
-    /// Resolves the fun of an `apply/2` that misses the local fun fast path.
-    pub fun_resolver: crate::fun::FunResolver,
-}
-
 /// Calls the target of an apply form.
 // Port of erts/emulator/beam/jit/arm/instr_call.cpp:246-249,263-266, OTP-29.1.1
-pub fn emit_apply_call(
-    asm: &mut BeamModuleAssembler,
-    kind: ApplyKind,
-    runtime: ApplyRuntime,
-) -> Result<(), ModuleError> {
-    emit_apply_common(asm, kind, runtime, false)
+pub fn emit_apply_call(asm: &mut BeamModuleAssembler, kind: ApplyKind) -> Result<(), ModuleError> {
+    emit_apply_common(asm, kind, false)
 }
 
 /// Tail-calls the target of an apply form after releasing `deallocate` Y slots.
@@ -71,21 +57,19 @@ pub fn emit_apply_call(
 pub fn emit_apply_tail(
     asm: &mut BeamModuleAssembler,
     kind: ApplyKind,
-    runtime: ApplyRuntime,
     deallocate: u32,
 ) -> Result<(), ModuleError> {
     asm.deallocate(deallocate)?;
-    emit_apply_common(asm, kind, runtime, true)
+    emit_apply_common(asm, kind, true)
 }
 
 fn emit_apply_common(
     asm: &mut BeamModuleAssembler,
     kind: ApplyKind,
-    runtime: ApplyRuntime,
     tail: bool,
 ) -> Result<(), ModuleError> {
     match kind {
-        ApplyKind::Apply2 => emit_apply_fun(asm, runtime, tail),
+        ApplyKind::Apply2 => emit_apply_fun(asm, tail),
         // Port of erts/emulator/beam/jit/arm/instr_call.cpp:246-260 (emit_i_apply,
         // emit_i_apply_last), OTP-29.1.1.
         ApplyKind::Apply3 if tail => asm.emit_i_apply_only(),
@@ -222,16 +206,13 @@ impl BeamModuleAssembler {
 // emit_i_apply_fun_only), OTP-29.1.1: the shared fragment unpacks the argument list into the
 // X registers and leaves the arity in x2 and the fun in x4 for `call_fun`. A malformed or too
 // long list raises with erlang:apply/2 as the current MFA.
-fn emit_apply_fun(
-    asm: &mut BeamModuleAssembler,
-    runtime: ApplyRuntime,
-    tail: bool,
-) -> Result<(), ModuleError> {
-    if runtime.apply_fun_shared == 0 {
+fn emit_apply_fun(asm: &mut BeamModuleAssembler, tail: bool) -> Result<(), ModuleError> {
+    let apply_fun_shared = asm.yield_fragments.apply_fun_shared;
+    if apply_fun_shared == 0 {
         return Err(ModuleError::InvalidOperand("apply/2 fragment is missing"));
     }
     let unpacked = asm.code.new_label();
-    asm.fragment_call(runtime.apply_fun_shared)?;
+    asm.fragment_call(apply_fun_shared)?;
     asm.code.cbz(Gpr::x(0), unpacked)?;
     // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:300-316 (emit_apply_fun_shared,
     // `raise_error`: `ARG4 = &apply_mfa`), OTP-29.1.1.
@@ -243,6 +224,6 @@ fn emit_apply_fun(
     });
     asm.branch_error_with_mfa(std::ptr::from_ref(mfa) as usize)?;
     asm.code.bind(unpacked)?;
-    asm.emit_dynamic_fun_call(runtime.fun_resolver, tail, 0)?;
+    asm.emit_dynamic_fun_call(tail, 0)?;
     Ok(())
 }

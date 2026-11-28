@@ -10,9 +10,10 @@ use arinsal_a64::{
 
 use crate::{
     Update,
-    beam_asm_global::{ARITH_LABELS, BeamGlobalAssembler, GlobalLabels, fail},
+    beam_asm_global::{ARITH_LABELS, BeamGlobalAssembler, GlobalLabels, fail, runtime_call},
     emit_enter_runtime, emit_leave_runtime,
     guard::{EXC_BADKEY, EXC_BADMAP, LENGTH_MFA_INDEX, MAP_GET_MFA_INDEX, MAP_SIZE_MFA_INDEX},
+    rt::{self, addr},
 };
 
 const E: Gpr = Gpr::x(20);
@@ -108,7 +109,6 @@ impl BeamGlobalAssembler {
         let context_switch = self.label(GlobalLabels::ContextSwitchSimplified);
         let do_schedule = self.label(GlobalLabels::DoSchedule);
         let arith_labels = ARITH_LABELS.map(|label| self.label(label));
-        let (resolver, sanitize_freason) = (self.handle_error, self.sanitize_freason);
         let code = &mut self.code;
 
         code.bind(raise).map_err(fail)?;
@@ -122,8 +122,7 @@ impl BeamGlobalAssembler {
         emit_enter_runtime(code, 0, Update::NONE).map_err(fail)?;
         code.emit(|e| {
             e.mov_reg(ARG1, C_P)?;
-            e.mov_const(SUPER_TMP, sanitize_freason as u64)?;
-            e.blr(SUPER_TMP)
+            runtime_call(e, addr(rt::erts_sanitize_freason as *const ()))
         })
         .map_err(fail)?;
         emit_leave_runtime(code, 0, Update::NONE).map_err(fail)?;
@@ -182,8 +181,7 @@ impl BeamGlobalAssembler {
         code.emit(|e| {
             e.mov_reg(ARG1, C_P)?;
             crate::arm::beam_asm::load_x_reg_array(e, ARG3)?;
-            e.mov_const(SUPER_TMP, resolver as u64)?;
-            e.blr(SUPER_TMP)
+            runtime_call(e, addr(rt::handle_error as *const ()))
         })
         .map_err(fail)?;
         emit_leave_runtime(code, 6, update).map_err(fail)?;
@@ -255,7 +253,7 @@ impl BeamGlobalAssembler {
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2864-2935, OTP-29.1.1.
-    pub(super) fn emit_catch_end_shared(&mut self, add_stacktrace: usize) -> Result<(), ExecError> {
+    pub(super) fn emit_catch_end_shared(&mut self) -> Result<(), ExecError> {
         use arinsal_term::{Term, atoms};
 
         self.bind(GlobalLabels::CatchEndShared)?;
@@ -292,7 +290,7 @@ impl BeamGlobalAssembler {
         emit_enter_runtime(code, 2, Update::HEAP_ALLOC).map_err(fail)?;
         code.emit(|e| {
             e.mov_reg(ARG1, C_P)?;
-            e.mov_const(SUPER_TMP, add_stacktrace as u64)?;
+            e.mov_const(SUPER_TMP, addr(rt::add_stacktrace as *const ()) as u64)?;
             e.blr(SUPER_TMP)
         })
         .map_err(fail)?;

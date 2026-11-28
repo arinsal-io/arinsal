@@ -2,28 +2,11 @@
 //! erts/emulator/beam/erl_thr_progress.c, OTP-29.1.1.
 
 use arinsal_thr_progress::{
-    ManagedThreadCallbacks, ThrProgress, ThreadEvent, current_value, erts_thr_progress_pre_init,
-    erts_thr_progress_update, has_reached_value, register_managed_thread, thread_progress_wait,
+    ThrProgress, current_value, erts_thr_progress_pre_init, erts_thr_progress_update,
+    has_reached_value, thread_progress_wait,
 };
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
-
-#[derive(Default)]
-struct Callbacks(ThreadEvent);
-
-impl ManagedThreadCallbacks for Callbacks {
-    fn wakeup(&self) {
-        self.0.signal();
-    }
-
-    fn prepare_wait(&self) {}
-
-    fn wait(&self) {
-        self.0.wait();
-    }
-
-    fn finalize_wait(&self) {}
-}
 
 /// Register the test thread as the only managed thread in its OS process.
 pub(crate) fn register_current() {
@@ -33,7 +16,7 @@ pub(crate) fn register_current() {
 }
 
 pub(crate) fn register(progress: &Arc<ThrProgress>, id: usize) {
-    register_managed_thread(progress, id, Arc::new(Callbacks::default()));
+    crate::raw::register_test_progress(progress, id);
 }
 
 pub(crate) fn advance_to(target: u64) {

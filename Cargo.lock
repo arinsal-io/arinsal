@@ -14,6 +14,7 @@ dependencies = [
 name = "arinsal_alloc"
 version = "0.0.1"
 dependencies = [
+ "arinsal_erts_process",
  "arinsal_thr_progress",
  "libc",
  "parking_lot",
@@ -170,6 +171,16 @@ version = "0.0.1"
 dependencies = [
  "arinsal_difftest",
  "cc",
+ "libc",
+ "rustix",
+ "similar-asserts",
+]
+
+[[package]]
+name = "arinsal_erts_process"
+version = "0.0.1"
+dependencies = [
+ "arinsal_thr_progress",
  "libc",
  "rustix",
  "similar-asserts",
@@ -400,6 +411,7 @@ name = "arinsal_sched"
 version = "0.0.1"
 dependencies = [
  "arinsal_alloc",
+ "arinsal_erts_process",
  "arinsal_term",
  "arinsal_term_test_symbols",
  "arinsal_thr_progress",
@@ -418,6 +430,7 @@ name = "arinsal_term"
 version = "0.0.1"
 dependencies = [
  "arinsal_alloc",
+ "arinsal_erts_process",
  "arinsal_etf",
  "arrayvec",
  "num-bigint",
@@ -455,6 +468,7 @@ dependencies = [
  "arinsal_bits",
  "arinsal_difftest",
  "arinsal_drv",
+ "arinsal_erts_process",
  "arinsal_etf",
  "arinsal_ets",
  "arinsal_external",

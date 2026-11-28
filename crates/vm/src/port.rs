@@ -282,7 +282,9 @@ pub(crate) struct PortTable {
     /// `ptab->r.o.pix_mask`.
     pix_mask: usize,
     /// The thread progress domain that frees removed elements, attached when the scheduler
-    /// exists (`erts_schedule_thr_prgr_later_cleanup_op` in `erts_ptab_delete_element`).
+    /// exists. The table's reference goes through the eager later op of
+    /// `begin_port_cleanup` (erl_port_task.c `erts_schedule_thr_prgr_later_op(release_port)`);
+    /// the port ptab has no `release_element` (io.c `erts_ptab_init_table`).
     progress: OnceLock<arinsal_sched::Progress>,
     interval: std::sync::atomic::AtomicU64,
     list_deleted: Mutex<arinsal_sched::PtabListLog<Term>>,
@@ -409,7 +411,9 @@ impl PortTable {
             .with(progress, false, |handle| handle.id == id)
             .unwrap_or(false)
         {
-            let removed = slot.take(scheduler)?;
+            // erl_port_task.c begin_port_cleanup: the release "has to be more or less
+            // immediate to release any driver", so it is an eager later op.
+            let removed = slot.take_release_port(scheduler)?;
             raw::retire_data(removed.data.swap(0), &removed.scheduler);
             self.count.fetch_sub(1, Ordering::Relaxed);
             let started_interval = removed.started_interval.load(Ordering::Acquire);
@@ -662,9 +666,9 @@ fn release_port_name(runtime: &crate::process::Runtime, handle: &PortHandle) {
 }
 
 // Port of erts/emulator/beam/io.c:458 (erts_port_free): the port is freed when its last
-// reference drops, after the port table's reference was released by a thread progress later
-// operation (erl_ptab.c erts_ptab_delete_element); only then is the driver handle
-// dereferenced, which may complete a pending unload.
+// reference drops, after the port table's reference was released by the eager thread
+// progress later op of erl_port_task.c begin_port_cleanup (release_port); only then is the
+// driver handle dereferenced, which may complete a pending unload.
 impl Drop for PortHandle {
     fn drop(&mut self) {
         if let Some(drv_port) = &self.driver
@@ -2740,12 +2744,6 @@ pub(crate) fn pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     raw::pipe()
 }
 
-/// `pipe()` then `SET_CLOEXEC` on both ends.
-// Port of erts/emulator/sys/unix/erl_child_setup.c (`pipe` + `SET_CLOEXEC`), OTP-29.1.1.
-pub(crate) fn pipe_cloexec() -> std::io::Result<(OwnedFd, OwnedFd)> {
-    raw::pipe_cloexec()
-}
-
 /// `socket()` then `SET_CLOEXEC`.
 // Port of erts/emulator/drivers/common/inet_drv.c (`sock_open`) and
 // erts/emulator/sys/unix/erl_child_setup.c (`SET_CLOEXEC`), OTP-29.1.1.
@@ -3700,8 +3698,12 @@ pub(crate) fn halt_reap_ports(runtime: &'static crate::process::Runtime, progres
         if heart.is_some() && handle.registered_atom() == heart {
             continue;
         }
-        handle.track_halt(progress.clone());
-        if handle.driver.as_ref().is_some() {
+        // A driver port's halt flag and count live on the port; its terminate_port ends them
+        // (io.c:3782), so a port left flushing keeps the halt waiting.
+        if let Some(drv_port) = handle.driver.as_ref() {
+            if !drv_port.set_halt(&progress) {
+                continue;
+            }
             drv_sig::exit_for_halt(
                 runtime,
                 Arc::clone(&handle),
@@ -3710,6 +3712,7 @@ pub(crate) fn halt_reap_ports(runtime: &'static crate::process::Runtime, progres
             );
             continue;
         }
+        handle.track_halt(progress.clone());
         erts_deliver_port_exit(
             runtime,
             handle.id,

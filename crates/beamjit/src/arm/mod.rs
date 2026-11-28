@@ -10,7 +10,7 @@
 use crate::beam_asm::{CompileError, CoverageProbe, resolve_new_literal, with_transform_arena};
 use arinsal_beam::{self as beam, BeamFile};
 use arinsal_beamasm::{
-    NativeEntry, ProcessHeader,
+    NativeEntry,
     fun::FunCallTag,
     guard::CompareShared,
     module::{ArgVal, BeamModuleAssembler, FinalizedModule},
@@ -169,8 +169,6 @@ pub trait ModuleEnv {
             "module environment has no BIF function at index {bif_number}"
         ))
     }
-    /// Runtime callbacks for map creation and updates.
-    fn map_runtime(&self) -> arinsal_beamasm::map::MapRuntime;
     /// `stp->bif_imports[index]->f`: `bif_table[ep->bif_number].f` of the BIF the import names,
     /// which `i_bif*` and `call_light_bif` call as `(c_p, reg, I)`; zero when the import is
     /// no BIF with a body.
@@ -185,41 +183,12 @@ pub trait ModuleEnv {
     fn binary_literal(&self, _bytes: &[u8]) -> Result<u64, String> {
         Err("module environment cannot build binary literals".into())
     }
-    /// Runtime callbacks of the receive instructions.
-    fn receive_hooks(&self) -> arinsal_beamasm::receive::ReceiveHooks {
-        arinsal_beamasm::receive::ReceiveHooks {
-            recv_marker_reserve: unused_recv_reserve,
-            recv_marker_bind: unused_recv_bind,
-            recv_marker_clear: unused_recv_one,
-            recv_marker_use: unused_recv_one,
-            loop_rec_shared: 0,
-            remove_message: unused_remove_message,
-            set_save_next: unused_recv_header,
-            wait_unlocked_shared: 0,
-            wait_locked_shared: 0,
-            take_receive_lock: unused_recv_header,
-            wait_timeout: unused_wait_timeout,
-            timeout_locked: unused_recv_header,
-            timeout: unused_recv_header,
-        }
-    }
     /// Runtime hook converting a bignum to IEEE-754 bits for `fconv`.
     fn big_to_float_helper(&self) -> arinsal_beamasm::float::BigToFloat {
         unused_big_to_float
     }
     /// Process-wide `catch_end_shared` fragment.
     fn catch_end_shared(&self) -> usize;
-    /// Runtime entry points for `apply/2`. `apply` / `fixed_apply` are the erts C symbols.
-    fn apply_runtime(&self) -> arinsal_beamasm::misc::ApplyRuntime {
-        arinsal_beamasm::misc::ApplyRuntime {
-            apply_fun_shared: 0,
-            fun_resolver: unused_fun_resolver,
-        }
-    }
-    /// Resolves a fun term to a native entry for `i_call_fun` / `i_call_fun2`.
-    fn fun_resolver(&self) -> arinsal_beamasm::fun::FunResolver {
-        unused_fun_resolver
-    }
 }
 
 /// The loader queries of an arm [`ModuleEnv`]: what erts' `BeamFile` and loader state hold
@@ -275,44 +244,7 @@ impl<E: ModuleEnv + ?Sized> crate::beam_asm::LoaderEnv for E {
     }
 }
 
-extern "C" fn unused_recv_reserve(_process: *mut ProcessHeader) -> u64 {
-    0
-}
-
-extern "C" fn unused_recv_bind(_process: *mut ProcessHeader, _marker: u64, _reference: u64) {}
-
-extern "C" fn unused_recv_one(_process: *mut ProcessHeader, _reference: u64) {}
-
-extern "C" fn unused_remove_message(
-    _process: *mut ProcessHeader,
-    fcalls: i32,
-    _htop: *mut u64,
-    _e: *mut u64,
-    _active_code_ix: u32,
-) -> i32 {
-    fcalls
-}
-
-extern "C" fn unused_recv_header(_process: *mut ProcessHeader) {}
-
-extern "C" fn unused_wait_timeout(
-    _process: *mut ProcessHeader,
-    _timeout: u64,
-    _next: usize,
-) -> i32 {
-    0
-}
-
 extern "C" fn unused_big_to_float(_term: u64, _resp: *mut f64) -> i32 {
-    0
-}
-
-extern "C" fn unused_fun_resolver(
-    _process: *mut ProcessHeader,
-    _fun: u64,
-    _arity: u32,
-    _reg: *mut u64,
-) -> usize {
     0
 }
 
@@ -2782,13 +2714,11 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                                 typed_arg(args.get(1), beam, env)?,
                                 typed_arg(args.get(2), beam, env)?,
                                 fail,
-                                env.compare_shared().eq,
                             )?,
                             erts_tables::GENOP_IS_NE_EXACT_3 => assembler.emit_is_ne_exact(
                                 typed_arg(args.get(1), beam, env)?,
                                 typed_arg(args.get(2), beam, env)?,
                                 fail,
-                                env.compare_shared().eq,
                             )?,
                             erts_tables::GENOP_IS_EQ_3 => assembler.emit_is_eq(
                                 typed_arg(args.get(1), beam, env)?,
@@ -2851,7 +2781,6 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
         EmitterKind::MapLookup => {
             // Port of erts/emulator/beam/jit/arm/instr_map.cpp:362-390 and 511-542,
             // OTP-29.1.1: immediate keys are looked up inline, others in the runtime.
-            let runtime = env.map_runtime();
             if GENERIC == erts_tables::GENOP_I_GET_MAP_ELEMENT_HASH_5 {
                 count(5)?;
                 // The hash is the loader's `hashmap_make_hash` of the key (gen.get_map_element).
@@ -2861,23 +2790,15 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                     value(2)?,
                     value(3)?,
                     value(4)?,
-                    runtime,
                 )?;
             } else {
                 count(4)?;
-                assembler.emit_i_get_map_element(
-                    n(0)?,
-                    value(1)?,
-                    value(2)?,
-                    value(3)?,
-                    runtime,
-                )?;
+                assembler.emit_i_get_map_element(n(0)?, value(1)?, value(2)?, value(3)?)?;
             }
             Ok(())
         }
         EmitterKind::MapElements => unreachable!("map elements were emitted before dispatch"),
         EmitterKind::MapUpdate => {
-            let runtime = env.map_runtime();
             if GENERIC == erts_tables::GENOP_UPDATE_MAP_ASSOC_4 {
                 count_at_least(args, 4, op.name())?;
                 let size = usize::try_from(n(3)?)
@@ -2889,7 +2810,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                     .iter()
                     .map(|item| arg(Some(item), beam, env).map_err(EmitError::Operand))
                     .collect::<Result<Vec<_>, _>>()?;
-                assembler.emit_update_map_assoc(value(0)?, value(1)?, n(2)?, &updates, runtime)
+                assembler.emit_update_map_assoc(value(0)?, value(1)?, n(2)?, &updates)
             } else {
                 count_at_least(args, 5, op.name())?;
                 let size = usize::try_from(n(4)?)
@@ -2901,14 +2822,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                     .iter()
                     .map(|item| arg(Some(item), beam, env).map_err(EmitError::Operand))
                     .collect::<Result<Vec<_>, _>>()?;
-                assembler.emit_update_map_exact(
-                    value(0)?,
-                    n(1)?,
-                    value(2)?,
-                    n(3)?,
-                    &updates,
-                    runtime,
-                )
+                assembler.emit_update_map_exact(value(0)?, n(1)?, value(2)?, n(3)?, &updates)
             }
         }
         EmitterKind::MapCreate if GENERIC == erts_tables::GENOP_NEW_MAP_3 => {
@@ -2923,7 +2837,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 .iter()
                 .map(|item| arg(Some(item), beam, env).map_err(EmitError::Operand))
                 .collect::<Result<Vec<_>, _>>()?;
-            assembler.emit_new_map(value(0)?, n(1)?, &pairs, env.map_runtime())
+            assembler.emit_new_map(value(0)?, n(1)?, &pairs)
         }
         EmitterKind::MapCreate => {
             // Port of erts/emulator/beam/jit/arm/generators.tab:250-300 (gen.new_small_map_lit)
@@ -3152,59 +3066,58 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
         }
         EmitterKind::Receive => {
             // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:25-295, OTP-29.1.1.
-            let hooks = env.receive_hooks();
             match GENERIC {
                 erts_tables::GENOP_RECV_MARKER_RESERVE_1 => {
                     count(1)?;
-                    assembler.emit_recv_marker_reserve(value(0)?, hooks)
+                    assembler.emit_recv_marker_reserve(value(0)?)
                 }
                 erts_tables::GENOP_RECV_MARKER_BIND_2 => {
                     count(2)?;
-                    assembler.emit_recv_marker_bind(value(0)?, value(1)?, hooks)
+                    assembler.emit_recv_marker_bind(value(0)?, value(1)?)
                 }
                 erts_tables::GENOP_RECV_MARKER_CLEAR_1 => {
                     count(1)?;
-                    assembler.emit_recv_marker_clear(value(0)?, hooks)
+                    assembler.emit_recv_marker_clear(value(0)?)
                 }
                 erts_tables::GENOP_RECV_MARKER_USE_1 => {
                     count(1)?;
-                    assembler.emit_recv_marker_use(value(0)?, hooks)
+                    assembler.emit_recv_marker_use(value(0)?)
                 }
                 erts_tables::GENOP_I_LOOP_REC_1 => {
                     count(1)?;
-                    assembler.emit_i_loop_rec(n(0)?, hooks)
+                    assembler.emit_i_loop_rec(n(0)?)
                 }
                 erts_tables::GENOP_REMOVE_MESSAGE_0 => {
                     count(0)?;
-                    assembler.emit_remove_message(hooks)
+                    assembler.emit_remove_message()
                 }
                 erts_tables::GENOP_LOOP_REC_END_1 => {
                     count(1)?;
-                    assembler.emit_loop_rec_end(n(0)?, hooks)
+                    assembler.emit_loop_rec_end(n(0)?)
                 }
                 erts_tables::GENOP_WAIT_UNLOCKED_1 => {
                     count(1)?;
-                    assembler.emit_wait_unlocked(n(0)?, hooks)
+                    assembler.emit_wait_unlocked(n(0)?)
                 }
                 erts_tables::GENOP_WAIT_LOCKED_1 => {
                     count(1)?;
-                    assembler.emit_wait_locked(n(0)?, hooks)
+                    assembler.emit_wait_locked(n(0)?)
                 }
                 erts_tables::GENOP_WAIT_TIMEOUT_UNLOCKED_2 => {
                     count(2)?;
-                    assembler.emit_wait_timeout_unlocked(value(0)?, n(1)?, hooks)
+                    assembler.emit_wait_timeout_unlocked(value(0)?, n(1)?)
                 }
                 erts_tables::GENOP_WAIT_TIMEOUT_LOCKED_2 => {
                     count(2)?;
-                    assembler.emit_wait_timeout_locked(value(0)?, n(1)?, hooks)
+                    assembler.emit_wait_timeout_locked(value(0)?, n(1)?)
                 }
                 erts_tables::GENOP_TIMEOUT_0 => {
                     count(0)?;
-                    assembler.emit_timeout(hooks)
+                    assembler.emit_timeout()
                 }
                 _ => {
                     count(0)?;
-                    assembler.emit_timeout_locked(hooks)
+                    assembler.emit_timeout_locked()
                 }
             }
         }
@@ -3249,7 +3162,6 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
         }
         EmitterKind::Apply => {
             use arinsal_beamasm::misc::{ApplyKind, emit_apply_call, emit_apply_tail};
-            let runtime = env.apply_runtime();
             // Port of erts/emulator/beam/jit/arm/instr_call.cpp:205-320, OTP-29.1.1.
             let (kind, tail, dealloc) = match GENERIC {
                 erts_tables::GENOP_APPLY_1 => (ApplyKind::Fixed(n(0)?), false, None),
@@ -3273,9 +3185,9 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                     Some(index) => n(index)?,
                     None => 0,
                 };
-                emit_apply_tail(assembler, kind, runtime, deallocate)
+                emit_apply_tail(assembler, kind, deallocate)
             } else {
-                emit_apply_call(assembler, kind, runtime)
+                emit_apply_call(assembler, kind)
             }
             .map_err(EmitError::from)?;
             Ok(())
@@ -3377,13 +3289,13 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 count(1)?;
                 // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:457-462, OTP-29.1.1.
                 let arity = n(0)?.min(u8::MAX as u32) as u8;
-                assembler.emit_i_call_fun(arity, env.fun_resolver())
+                assembler.emit_i_call_fun(arity)
             }
             erts_tables::GENOP_I_CALL_FUN_LAST_2 => {
                 count(2)?;
                 // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:464-470, OTP-29.1.1.
                 let arity = n(0)?.min(u8::MAX as u32) as u8;
-                assembler.emit_i_call_fun_last(arity, n(1)?, env.fun_resolver())
+                assembler.emit_i_call_fun_last(arity, n(1)?)
             }
             erts_tables::GENOP_I_CALL_FUN2_3 => {
                 count(3)?;
@@ -3391,7 +3303,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 let tag = fun_call_tag(args.first())?;
                 let arity = n(1)?.min(u8::MAX as u32) as u8;
                 let func = arg(args.get(2), beam, env).map_err(EmitError::Operand)?;
-                assembler.emit_i_call_fun2(tag, arity, func, env.fun_resolver())
+                assembler.emit_i_call_fun2(tag, arity, func)
             }
             erts_tables::GENOP_I_CALL_FUN2_LAST_4 => {
                 count(4)?;
@@ -3399,7 +3311,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 let tag = fun_call_tag(args.first())?;
                 let arity = n(1)?.min(u8::MAX as u32) as u8;
                 let func = arg(args.get(2), beam, env).map_err(EmitError::Operand)?;
-                assembler.emit_i_call_fun2_last(tag, arity, func, n(3)?, env.fun_resolver())
+                assembler.emit_i_call_fun2_last(tag, arity, func, n(3)?)
             }
             erts_tables::GENOP_SEND_0 => {
                 count(0)?;
@@ -3724,7 +3636,6 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                                 beam,
                                 arinsal_beamasm::types::type_id::MAYBE_IMMEDIATE,
                             ),
-                            env.map_runtime(),
                         )
                     } else if !operand_is_exact_map(args.get(map_at), beam) {
                         // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:799-807
@@ -3753,7 +3664,6 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                             typed_arg(args.get(key_at), beam, env)?,
                             typed_arg(args.get(map_at), beam, env)?,
                             value(dest_at)?,
-                            env.map_runtime(),
                         )
                     }
                 }

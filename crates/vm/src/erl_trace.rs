@@ -16,6 +16,8 @@ use std::collections::VecDeque;
 use std::io::Write as _;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
+mod raw;
+
 /// `SYS_MSG_TYPE_*`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SysMsgType {
@@ -99,7 +101,7 @@ pub(crate) fn init_sys_msg_dispatcher(runtime: &'static Runtime) -> Result<(), c
         scheduler: runtime.scheduler()?.clone(),
         runtime,
     };
-    let smq = sys_message_queue().clone();
+    let smq = sys_message_queue();
     std::thread::Builder::new()
         .name("erts_smsg_disp".into())
         .spawn(move || sys_msg_dispatcher_func(smq, node))
@@ -107,13 +109,11 @@ pub(crate) fn init_sys_msg_dispatcher(runtime: &'static Runtime) -> Result<(), c
     Ok(())
 }
 
-fn sys_message_queue() -> &'static Arc<SysMessageQueue> {
-    static SMQ: OnceLock<Arc<SysMessageQueue>> = OnceLock::new();
-    SMQ.get_or_init(|| {
-        Arc::new(SysMessageQueue {
-            state: Mutex::default(),
-            cnd: Condvar::new(),
-        })
+fn sys_message_queue() -> &'static SysMessageQueue {
+    static SMQ: OnceLock<SysMessageQueue> = OnceLock::new();
+    SMQ.get_or_init(|| SysMessageQueue {
+        state: Mutex::default(),
+        cnd: Condvar::new(),
     })
 }
 
@@ -152,39 +152,14 @@ pub(crate) fn queue_error_logger_message(
     );
 }
 
-// Port of erl_trace.c (sys_msg_dispatcher_wakeup, sys_msg_dispatcher_prep_wait,
-// sys_msg_dispatcher_wait, sys_msg_dispatcher_fin_wait), OTP-29.1.1.
-impl arinsal_sched::ManagedThreadCallbacks for SysMessageQueue {
-    fn wakeup(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.wait = false;
-        self.cnd.notify_one();
-    }
-
-    fn prepare_wait(&self) {
-        self.state.lock().unwrap().wait = true;
-    }
-
-    fn wait(&self) {
-        let mut state = self.state.lock().unwrap();
-        while state.wait {
-            state = self.cnd.wait(state).unwrap();
-        }
-    }
-
-    fn finalize_wait(&self) {
-        self.state.lock().unwrap().wait = false;
-    }
-}
-
 // Port of erl_trace.c (sys_msg_dispatcher_func), OTP-29.1.1.
-fn sys_msg_dispatcher_func(smq: Arc<SysMessageQueue>, node: NodeHandle) {
+fn sys_msg_dispatcher_func(smq: &'static SysMessageQueue, node: NodeHandle) {
     use arinsal_sched::{
         erts_thr_progress_active, erts_thr_progress_finalize_wait, erts_thr_progress_prepare_wait,
-        erts_thr_progress_register_managed_thread, erts_thr_progress_update,
+        erts_thr_progress_update,
     };
 
-    erts_thr_progress_register_managed_thread(false, smq.clone());
+    raw::register_dispatcher(smq);
     loop {
         let mut state = smq.state.lock().unwrap();
         let end_wait = state.queue.is_empty();

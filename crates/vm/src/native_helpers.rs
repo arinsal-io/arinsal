@@ -32,21 +32,6 @@ pub extern "C" fn get_on_load_address(header: *mut ProcessHeader, module_raw: u6
     }
 }
 
-/// Records the remote call of a process saving calls (the export entry is `identity`) and
-/// returns the address the call continues with.
-// Port of erts/emulator/beam/jit/arm/instr_call.cpp:123-148 (emit_dispatch_save_calls_export),
-// OTP-29.1.1.
-#[cfg(target_arch = "aarch64")]
-pub(crate) extern "C" fn arinsal_beamasm_save_calls_export(
-    header: *mut ProcessHeader,
-    _identity: u64,
-    ep: u64,
-) -> u64 {
-    let export = crate::raw::jit_ffi::export_entry(ep as usize);
-    crate::trace::save_calls(header, export as *const arinsal_term::ExportEntry as usize);
-    crate::beamasm_integration::save_calls_continuation(export) as u64
-}
-
 /// `ERTS_VBUMP_REDS`: take `reds` from the slice without counting them in the process's own
 /// reductions; the part beyond what is left ends the slice.
 // Port of erts/emulator/beam/bif.h:85 (ERTS_VBUMP_REDS), OTP-29.1.1.
@@ -63,86 +48,6 @@ pub(crate) fn vbump_reds(process: &mut crate::Process, reds: i32) {
     }
 }
 
-/// A process BIF's exception, or a value after which a collection is desired.
-// Port of erts/emulator/beam/erl_gc.c:418-478 (erts_gc_after_bif_call_lhf), OTP-29.1.1: the
-// argument registers stay live across the collection.
-#[cold]
-#[inline(never)]
-fn process_bif_result(
-    process: &mut crate::Process,
-    export: &'static arinsal_term::ExportEntry,
-    result: Result<Term, crate::exceptions::Trap>,
-) -> u64 {
-    // The collection after the BIF is the caller's (erts_gc_after_bif_call_lhf in the call
-    // fragment, beam_jit_call_bif, or the executor's call site), not this epilogue's.
-    match result {
-        // The call fragment stores the value in x0.
-        Ok(value) => crate::native_hooks::raw(value),
-        Err(trap) => process_bif_error(process, export, trap),
-    }
-}
-
-/// The shared BIF epilogue for a BIF body that reports its result as `Result<Term, VmError>`:
-/// a value, `BIF_ERROR`, or `BIF_TRAP*` complete here, in native code, as erts'
-/// `call_light_bif_shared` / `call_bif_shared` complete them; GC after the BIF is the call
-/// site's (`erts_gc_after_bif_call_lhf` with `reg`). A body that yields is `ERTS_BIF_YIELD`:
-/// a trap to its own export.
-// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:378-536 (call_light_bif_shared,
-// emit_bif_nif_epilogue) and bif.h (BIF_ERROR, BIF_TRAP*, ERTS_BIF_YIELD*), OTP-29.1.1.
-pub(crate) fn bif_return(
-    process: &mut crate::Process,
-    export: &'static arinsal_term::ExportEntry,
-    result: Result<Term, crate::VmError>,
-) -> u64 {
-    let result = match result {
-        Ok(value) => Ok(value),
-        Err(crate::VmError::Trap(trap)) => Err(trap),
-        Err(crate::VmError::Freason(freason)) => {
-            // `call_bif_shared` stores the BIF's MFA in `c_p->current`; `BIF_ERROR` only
-            // `freason`.
-            process.heap.abi.current = std::ptr::from_ref(export.mfa()).cast();
-            process.heap.abi.exc.freason = freason;
-            return arinsal_term::THE_NON_VALUE;
-        }
-        // Port of erts/emulator/beam/bif.h:316-388 (ERTS_BIF_PREP_TRAP) and
-        // jit/{x86,arm}/instr_bif.cpp (emit_bif_nif_epilogue: THE_NON_VALUE with TRAP goes to
-        // context_switch_simplified at `c_p->i`), OTP-29.1.1.
-        Err(crate::VmError::TrapExport(trap)) => {
-            let reg = crate::beam_common::erts_proc_sched_x_reg_array(process);
-            crate::natives::bif::erts_bif_prep_trap(process, reg, &trap);
-            return arinsal_term::THE_NON_VALUE;
-        }
-        Err(crate::VmError::Exception { reason, frame }) => {
-            let reg: &[Term] = (crate::Vm {}).x_regs().ok().map_or(&[], |reg| &*reg);
-            match crate::process::legacy_exception_trap(process, reg, &reason, &frame) {
-                Ok(trap) => Err(trap),
-                Err(error) => return bif_scheduler_outcome(process, export, error),
-            }
-        }
-        Err(error) => return bif_scheduler_outcome(process, export, error),
-    };
-    process_bif_result(process, export, result)
-}
-
-/// [`bif_return`] of a `bif_table[].f` body's `BIF_TRAP*` or of an outcome the scheduler
-/// completes. The export is the one the call fragment named in `c_p->current`. `BIF_ERROR`
-/// does not come here: it is [`bif_error_trap`], which needs no export.
-// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:378-536 (call_light_bif_shared: the
-// THE_NON_VALUE arm with TRAP, `c_p->current` = `&exp->info.mfa`), OTP-29.1.1.
-#[cold]
-#[inline(never)]
-pub(crate) fn bif_return_current(header: *mut ProcessHeader, error: crate::VmError) -> u64 {
-    let identity = crate::bif_table::current_export(header);
-    let Some(process) = crate::native_hooks::process_from_header(header) else {
-        return 0;
-    };
-    if identity == 0 {
-        return 0;
-    }
-    let export = crate::raw::jit_ffi::export_entry(identity as usize);
-    bif_return(process, export, Err(error))
-}
-
 /// `BIF_ERROR` of a `bif_table[].f` body: writes `freason` / `fvalue` / `ftrace` and returns
 /// THE_NON_VALUE. The raise path names the BIF: the call fragment's export MFA
 /// (`raise_exception_shared`), `ubif2mfa` for a guard BIF, or `c_p->current` for
@@ -156,70 +61,17 @@ pub(crate) fn bif_error_trap(header: *mut ProcessHeader, trap: crate::exceptions
     let Some(process) = crate::native_hooks::process_from_header(header) else {
         return 0;
     };
-    let current = crate::raw::beam_common_ffi::code_mfa(process.heap.abi.current as usize as u64)
-        .map(|(module, function, arity)| (module, function, arity as usize));
-    if let Some(bif) = error_trapped_bif(&trap, current) {
+    if let Some(bif) = error_trapped_bif(&trap) {
         process.heap.abi.current = std::ptr::from_ref(bif.mfa()).cast();
     }
     bif_error(process, trap)
 }
 
-/// An outcome of a BIF body that is neither a value, `BIF_ERROR` nor `BIF_TRAP*`. A body that
-/// yields (`VmError::Yield`) is `ERTS_BIF_YIELDn(BIF_TRAP_EXPORT(bif), p, args..)`:
-/// `ERTS_VBUMP_ALL_REDS`, then a trap to the BIF's own export with the argument registers, so
-/// the next slice calls it again. The other variants belong to the scheduler and the loader,
-/// layers a BIF body of erts never reports through.
-// Port of erts/emulator/beam/bif.h (ERTS_BIF_YIELD1..4), OTP-29.1.1.
-#[cold]
-#[inline(never)]
-fn bif_scheduler_outcome(
-    process: &mut crate::Process,
-    export: &'static arinsal_term::ExportEntry,
-    error: crate::VmError,
-) -> u64 {
-    let crate::VmError::Yield = error else {
-        let atoms = arinsal_term::global_atoms();
-        panic!(
-            "{}:{}/{} reported {error:?}, which a BIF body has no erts outcome for",
-            atoms.text(export.module()).unwrap_or("?"),
-            atoms.text(export.function()).unwrap_or("?"),
-            export.arity()
-        );
-    };
-    // A trap export (`bif_number` -1) is its own `BIF_TRAP_EXPORT`.
-    let target = usize::try_from(export.bif_number()).map_or(export, crate::bif_table::trap_export);
-    crate::bif_traps::vbump_all_reds(process);
-    let reg = crate::beam_common::erts_proc_sched_x_reg_array(process);
-    let args = reg[..export.arity() as usize].to_vec();
-    crate::natives::bif::erts_bif_prep_trap(process, reg, &crate::ExportTrap::new(target, args));
-    arinsal_term::THE_NON_VALUE
-}
-
-/// `BIF_ERROR` of a process BIF: `bif_mfa` is the BIF; its arguments stay in the X registers.
-// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:729-745 (call_bif_shared stores the MFA in
-// `c_p->current`), OTP-29.1.1.
-fn process_bif_error(
-    process: &mut crate::Process,
-    export: &'static arinsal_term::ExportEntry,
-    trap: crate::exceptions::Trap,
-) -> u64 {
-    let export = error_trapped_bif(
-        &trap,
-        Some((export.module(), export.function(), export.arity() as usize)),
-    )
-    .unwrap_or(export);
-    process.heap.abi.current = std::ptr::from_ref(export.mfa()).cast();
-    bif_error(process, trap)
-}
-
 /// `ERTS_BIF_PREP_ERROR_TRAPPED1/2/3(p, reason, bif, args...)`: a continuation's error names
 /// the original BIF, whose arguments go back to X0... The export of that BIF when the error's
-/// frame names a BIF other than `current`.
+/// frame names one; the caller points `c_p->current` at it, as the macro does.
 // Port of erts/emulator/beam/bif.h (ERTS_BIF_PREP_ERROR_TRAPPED1/2/3), OTP-29.1.1.
-fn error_trapped_bif(
-    trap: &crate::exceptions::Trap,
-    current: Option<(arinsal_term::Atom, arinsal_term::Atom, usize)>,
-) -> Option<&'static arinsal_term::ExportEntry> {
+fn error_trapped_bif(trap: &crate::exceptions::Trap) -> Option<&'static arinsal_term::ExportEntry> {
     let Some(crate::stacktrace::TopFrame::Bif {
         module,
         function,
@@ -230,9 +82,6 @@ fn error_trapped_bif(
         return None;
     };
     let terms = args.inline_terms()?;
-    if current == Some((*module, *function, terms.len())) {
-        return None;
-    }
     let atoms = arinsal_term::global_atoms();
     let bif = arinsal_spec::bif_lookup(
         atoms.text(*module)?,
@@ -318,39 +167,6 @@ pub(crate) fn set_native_error_info(
     };
     process.heap.abi.exc.freason |= arinsal_beamasm::exc::EXF_HAS_EXT_INFO;
     process.heap.abi.exc.fvalue = crate::native_hooks::raw(info);
-}
-
-/// Raises `{badfun,Fun}` or `{badarity,{Fun,Args}}` for a native fun call.
-// Port of erts/emulator/beam/beam_common.c:750-770 (expand_error_value) and
-// erts/emulator/beam/jit/arm/instr_fun.cpp:84-100, OTP-29.1.1.
-#[cfg(target_arch = "aarch64")]
-fn set_call_fun_error(
-    process: &mut crate::Process,
-    registers: &mut arinsal_beamasm::SchedulerRegisters,
-    fun: Term,
-    arity: u32,
-) {
-    let arity = arity as usize;
-    if arity >= crate::proc_create::MAX_REG {
-        crate::native_hooks::set_error(process, "system_limit");
-        return;
-    }
-    // `apply/2` may pass more arguments than the module's registers (erts raises badarity with
-    // all of them): the scheduler array holds them.
-    registers.x_reg_array[arity] = fun;
-    match crate::funs::call_error_reason(
-        process,
-        &mut registers.x_reg_array,
-        fun,
-        arity,
-        Term::NON_VALUE,
-    ) {
-        Ok(reason) => {
-            process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_ERROR;
-            process.heap.abi.exc.fvalue = crate::native_hooks::raw(reason);
-        }
-        Err(_) => crate::native_hooks::set_error(process, "system_limit"),
-    }
 }
 
 /// `exception_tag[GET_EXC_CLASS(freason)]`: the class of any raised `freason`.
@@ -440,90 +256,6 @@ pub(crate) fn expand_error_value(process: &mut crate::Process, freason: u64, val
         }
         // Other exceptions just use an atom as descriptor.
         _ => Term::atom(ERROR_ATOM[r]),
-    }
-}
-
-/// Resolves a fun call that missed the local-dispatch fast path.
-// Port of erts/emulator/beam/jit/beam_jit_common.cpp:1307-1365
-// (beam_jit_handle_unloaded_fun) and instr_fun.cpp:77-140, OTP-29.1.1.
-#[cfg(target_arch = "aarch64")]
-pub extern "C" fn arinsal_beamasm_fun_resolver(
-    header: *mut ProcessHeader,
-    fun_raw: u64,
-    arity: u32,
-    reg: *mut u64,
-) -> usize {
-    let Some((process, registers)) = crate::native_hooks::enter_runtime_reg(header, reg) else {
-        return 0;
-    };
-    let fun = crate::native_hooks::from_raw(fun_raw);
-    let view = crate::native_hooks::fun_view(fun);
-    match view {
-        Some(arinsal_term::FunRef::Local { entry, .. }) => {
-            if u32::from(entry.arity) != arity {
-                set_call_fun_error(process, registers, fun, arity);
-                return 0;
-            }
-            let code_ix =
-                (registers.active_code_ix as usize).min(arinsal_term::ERTS_NUM_CODE_IX - 1);
-            // erts tests `fe->pend_purge_address` first: during a purge the entry's address is
-            // `beam_unloaded_fun` even though the old code still exists.
-            if entry
-                .pend_purge_address
-                .load(std::sync::atomic::Ordering::Acquire)
-                == 0
-                && let Some(target) = entry.fun_code(code_ix)
-            {
-                return target;
-            }
-            let export = crate::beam_jit_common::beam_jit_handle_unloaded_fun(
-                header,
-                reg,
-                arity as i32,
-                fun_raw,
-                code_ix as u32,
-            );
-            if export == 0 {
-                return 0;
-            }
-            crate::raw::jit_ffi::export_entry(export).address(code_ix)
-        }
-        Some(arinsal_term::FunRef::Export { entry }) => {
-            if fun.fun_arity().map(u32::from) != Some(arity) {
-                set_call_fun_error(process, registers, fun, arity);
-                return 0;
-            }
-            // Port of erts/emulator/beam/jit/arm/instr_fun.cpp (emit_i_call_fun: the export's
-            // `addresses[code_ix]`), OTP-29.1.1: a stub's address is the export trampoline,
-            // which calls the error handler; a process saving calls enters
-            // `beam_save_calls_export`. The fragment passes the Export* in ARG1.
-            let code_ix = registers.active_code_ix as usize;
-            let export = {
-                let runtime = process.runtime;
-                runtime
-                    .export_entry((entry.module(), entry.function(), entry.arity()), code_ix)
-                    .or_else(|| {
-                        Some(&**crate::export::export_entry_or_stub((
-                            entry.module(),
-                            entry.function(),
-                            entry.arity(),
-                        )))
-                    })
-            };
-            match export {
-                Some(export) if std::ptr::eq(export, entry) => export.address(code_ix),
-                _ => {
-                    // A fun of another node's (or no node's) export entry: the fragment's ARG1
-                    // is that entry, not this node's, so it cannot be dispatched through.
-                    crate::native_hooks::set_error(process, "undef");
-                    0
-                }
-            }
-        }
-        None => {
-            set_call_fun_error(process, registers, fun, arity);
-            0
-        }
     }
 }
 

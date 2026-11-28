@@ -8,7 +8,9 @@ use super::*;
 /// (jit/arm/process_main.cpp, copy_in_registers) and leaves the rest of the array dirty.
 #[inline]
 pub(crate) fn xreg_poison_enabled() -> bool {
-    crate::debug_env::slice::get() & crate::debug_env::slice::XREG_POISON != 0
+    // debug_env sets the switch only under `debug_assertions`; a release build has no check.
+    cfg!(debug_assertions)
+        && crate::debug_env::slice::get() & crate::debug_env::slice::XREG_POISON != 0
 }
 
 /// A catch-tagged immediate with the largest index: no valid register value looks like it, a
@@ -69,8 +71,7 @@ fn schedule_next(
     // Port of jit/arm/process_main.cpp:236-247 and jit/x86/process_main.cpp:289-300,
     // OTP-29.1.1: resolve once per schedule_next. x86 generated process_main then loads the
     // same value into `active_code_ix` (r12) from `erts_psd_get` / `the_active_code_index`.
-    reg.active_code_ix =
-        crate::code_ix::global().process_code_ix(crate::trace::saves_calls(process)) as u64;
+    reg.active_code_ix = crate::code_ix::process_code_ix(crate::trace::saves_calls(process)) as u64;
 }
 
 /// The end of erts_schedule's schedule-in of a process that runs Erlang code: the

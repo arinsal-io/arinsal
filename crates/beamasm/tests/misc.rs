@@ -4,7 +4,7 @@ use arinsal_term_test_symbols as _;
 use arinsal_a64::enc::Gpr;
 use arinsal_beamasm::{
     ExitReason, ProcessHeader, SchedulerRegisters, enter_native,
-    misc::{self, ApplyKind, ApplyRuntime},
+    misc::{self, ApplyKind},
     module::{ArgVal, BeamModuleAssembler, FinalizedModule},
 };
 use similar_asserts::assert_eq;
@@ -15,26 +15,7 @@ mod common;
 fn fragments() -> &'static arinsal_beamasm::beam_asm_global::BeamGlobalAssembler {
     static GLOBAL: std::sync::OnceLock<arinsal_beamasm::beam_asm_global::BeamGlobalAssembler> =
         std::sync::OnceLock::new();
-    GLOBAL.get_or_init(|| {
-        common::global_assembler_with_handler(
-            0,
-            0,
-            Default::default(),
-            capture_bif_mfa as *const () as usize,
-            0,
-        )
-    })
-}
-
-extern "C" fn fun_hook(_: *mut ProcessHeader, _: u64, _: u32, _: *mut u64) -> usize {
-    0
-}
-
-fn runtime() -> ApplyRuntime {
-    ApplyRuntime {
-        apply_fun_shared: 0,
-        fun_resolver: fun_hook,
-    }
+    GLOBAL.get_or_init(|| common::global_assembler(0))
 }
 
 /// Export whose `addresses[*]` is `target`, returned by the test `fixed_apply` stub via `c_p->id`.
@@ -127,7 +108,7 @@ fn native_apply() {
     asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
-    misc::emit_apply_call(&mut asm, ApplyKind::Fixed(1), runtime()).unwrap();
+    misc::emit_apply_call(&mut asm, ApplyKind::Fixed(1)).unwrap();
     asm.emit_leave_frame().unwrap();
     asm.emit_raw(|e| e.ret(Gpr::x(30))).unwrap();
     target(&mut asm);
@@ -153,7 +134,7 @@ fn native_apply_last() {
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     asm.allocate(2, 0).unwrap();
-    misc::emit_apply_tail(&mut asm, ApplyKind::Fixed(1), runtime(), 2).unwrap();
+    misc::emit_apply_tail(&mut asm, ApplyKind::Fixed(1), 2).unwrap();
     target(&mut asm);
     let module = asm.finalize().unwrap();
     let header = ProcessHeader {
@@ -190,37 +171,14 @@ fn native_bs_set_position() {
     assert_eq!(context[2], 7);
 }
 
-extern "C" fn apply_fun_hook(
-    process: *mut ProcessHeader,
-    _fun: u64,
-    arity: u32,
-    _reg: *mut u64,
-) -> usize {
-    arinsal_beamasm::rt::process_header_mut(process, |header| header.exc.fvalue = u64::from(arity));
-    arinsal_beamasm::rt::process_header_mut(process, |header| header.self_pid as usize)
-}
-
-/// The `bif_mfa` (ARG4) the last raise handed to `handle_error`.
-static RAISED_BIF_MFA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// `handle_error(c_p, pc, reg, bif_mfa)` stand-in: records ARG4 and finds no catch.
-extern "C" fn capture_bif_mfa(_: *mut ProcessHeader, _: u64, _: *mut u64, bif_mfa: u64) -> u64 {
-    RAISED_BIF_MFA.store(bif_mfa, std::sync::atomic::Ordering::Relaxed);
-    0
-}
-
 fn apply_fun_module(
     fragments: &arinsal_beamasm::beam_asm_global::BeamGlobalAssembler,
 ) -> FinalizedModule {
-    let runtime = ApplyRuntime {
-        apply_fun_shared: fragments.apply_fun_shared(),
-        fun_resolver: apply_fun_hook,
-    };
     let mut asm = BeamModuleAssembler::new();
     asm.set_yield_fragments(fragments.yield_entries());
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
-    misc::emit_apply_call(&mut asm, ApplyKind::Apply2, runtime).unwrap();
+    misc::emit_apply_call(&mut asm, ApplyKind::Apply2).unwrap();
     asm.emit_leave_frame().unwrap();
     asm.emit_raw(|e| {
         e.mov_reg(Gpr::x(0), Gpr::xzr())?;
@@ -243,10 +201,7 @@ fn apply_fun_module(
 fn native_apply_fun_unpacks_arguments() {
     let fragments = fragments();
     let module = apply_fun_module(fragments);
-    let header = ProcessHeader {
-        self_pid: module.entries[&2] as usize as u64,
-        ..ProcessHeader::default()
-    };
+    let header = ProcessHeader::default();
     // [7, 8, 9] as three cons cells.
     let mut cells = [0_u64; 6];
     let base = cells.as_mut_ptr() as u64;
@@ -259,10 +214,11 @@ fn native_apply_fun_unpacks_arguments() {
     // Native code reads the cells through `base`.
     std::hint::black_box(&cells);
     let (header, regs, outcome) = execute(&module, header, [tagged(1), base | 1, 0]);
-    // The fun resolver fixture finds no code: no catch takes the exception, so the process
-    // leaves through `do_schedule`.
+    // X0 is no fun: `handle_call_fun_error` raises badfun (instr_fun.cpp:79-90); no catch
+    // takes it, so the process leaves through `do_schedule`.
     assert_eq!(outcome, ExitReason::Yield);
-    assert_eq!(header.exc.fvalue, 3);
+    assert_eq!(header.exc.freason, arinsal_beamasm::exc::EXC_BADFUN);
+    assert_eq!(header.exc.fvalue, tagged(1));
     for (index, value) in [7, 8, 9].into_iter().enumerate() {
         assert_eq!(
             regs.x_reg_array[index],
@@ -271,9 +227,10 @@ fn native_apply_fun_unpacks_arguments() {
     }
 }
 
-// An improper argument list raises badarg with erlang:apply/2 in ARG4 and X0/X1 intact
-// (erts emit_apply_fun_shared, `raise_error`: `ARG4 = &apply_mfa`); `c_p->current` is not
-// touched.
+// An improper argument list raises badarg with X0/X1 intact (erts emit_apply_fun_shared,
+// `raise_error`); `c_p->current` is not touched. The `ARG4 = &apply_mfa` that
+// `handle_error` turns into the `{erlang,apply,2}` frame is checked against erts by the VM's
+// `jit_apply` differential (`a2(Clo, [1 | 2])`), which runs the real `handle_error`.
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn native_apply_fun_improper_list_raises_badarg() {
@@ -284,13 +241,6 @@ fn native_apply_fun_improper_list_raises_badarg() {
     let (header, regs, _) = execute(&module, ProcessHeader::default(), [tagged(1), list, 0]);
     assert_eq!(header.exc.freason, arinsal_beamasm::exc::EXC_BADARG);
     assert!(header.current.is_null());
-    let mfa = arinsal_beamasm::bif::static_bif_mfa(
-        RAISED_BIF_MFA.load(std::sync::atomic::Ordering::Relaxed),
-    );
-    assert_eq!(
-        mfa,
-        Some((arinsal_term::atoms::ERLANG, arinsal_term::atoms::APPLY, 2))
-    );
     assert_eq!(
         regs.x_reg_array[0],
         arinsal_beamasm::rt::fixture_term(tagged(1))

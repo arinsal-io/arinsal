@@ -10,43 +10,16 @@
 
 use arinsal_a64::{
     buf::{BufferError, CodeBuffer, Label},
-    enc::{Cond, Gpr, Shift},
+    enc::{Cond, Emitter, EncodeError, Gpr, Shift},
     exec::{CodeMemory, ExecError},
 };
 
 use crate::{
-    Update,
-    dispatch::DispatchRuntimeHelpers,
-    emit_enter_runtime, emit_leave_runtime,
-    receive::{DecodeDistHook, ReceiveHelperHook, WaitHook},
+    Update, emit_enter_runtime, emit_leave_runtime,
+    rt::{self, addr},
 };
 
 pub use crate::common::process_offsets::ProcessOffsets;
-
-/// Runtime symbols embedded by the generated scheduler loop.
-///
-/// These are emission inputs, matching the direct `runtime_call` relocations in erts' global
-/// assembler. The VM supplies the addresses of its C ABI functions; standalone assembler tests
-/// use fixed addresses so their instruction fixture is deterministic.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ProcessMainRuntime {
-    /// `erts_schedule`.
-    pub schedule: usize,
-    /// `copy_in_registers`.
-    pub copy_in_registers: usize,
-    /// `copy_out_registers`.
-    pub copy_out_registers: usize,
-    /// `erts_psd_get`.
-    pub psd_get: usize,
-    /// `check_monitor_long_schedule`.
-    pub check_monitor_long_schedule: usize,
-    /// `erts_timestamp_millis`.
-    pub timestamp_millis: usize,
-    /// `erts_system_monitor_long_schedule`.
-    pub system_monitor_long_schedule: usize,
-    /// `the_active_code_index`.
-    pub active_code_index: usize,
-}
 
 const C_P: Gpr = Gpr::x(21);
 const HTOP: Gpr = Gpr::x(23);
@@ -64,6 +37,15 @@ const PROCESS_ARITY: u16 = crate::common::process::ARITY as u16;
 const PROCESS_CURRENT: u32 = crate::common::process::CURRENT as u32;
 const CODE_MFA_BYTES: u16 = 24;
 const CODE_MFA_ARITY: u32 = 16;
+
+/// `BeamGlobalAssembler::runtime_call<..., Func>()`: `mov TMP1, Func; blr TMP1`, the
+/// link-time address of the erts symbol `func` in a move sequence.
+// Port of erts/emulator/beam/jit/arm/beam_asm.hpp:352-356 (BeamGlobalAssembler::
+// runtime_call), OTP-29.1.1.
+pub(super) fn runtime_call(e: &mut Emitter, func: usize) -> Result<(), EncodeError> {
+    e.mov_const(Gpr::x(8), func as u64)?;
+    e.blr(Gpr::x(8))
+}
 
 /// Bytes between a function's entry and the instruction after its `i_test_yield`: the
 /// breakpoint trampoline (`str`, `b`, `bl`) and the `adr`, `subs`, `b.le` of the test itself.
@@ -153,6 +135,7 @@ global_labels! {
     SaveCallsExport = "save_calls_export",
     ApplyFunShared = "apply_fun_shared",
     UnloadedFun = "unloaded_fun",
+    HandleCallFunError = "handle_call_fun_error",
     SaveCallsFun = "save_calls_fun",
     CallNifEarly = "call_nif_early",
     CallNifShared = "call_nif_shared",
@@ -231,6 +214,32 @@ pub struct YieldEntries {
     pub raise_exception_shared: usize,
     /// `i_func_info_shared`: x30 points four bytes into `ErtsCodeInfo`.
     pub i_func_info_shared: usize,
+    /// `i_loop_rec_shared`: x0 the restart address, x1 the wait label.
+    pub i_loop_rec_shared: usize,
+    /// `wait_unlocked_shared`: x0 the resume address.
+    pub wait_unlocked_shared: usize,
+    /// `wait_locked_shared`: x0 the resume address.
+    pub wait_locked_shared: usize,
+    /// `new_map_shared`.
+    pub new_map_shared: usize,
+    /// `update_map_single_exact_body_shared`.
+    pub update_map_single_exact_body_shared: usize,
+    /// `update_map_single_assoc_shared`.
+    pub update_map_single_assoc_shared: usize,
+    /// `update_map_assoc_shared`.
+    pub update_map_assoc_shared: usize,
+    /// `update_map_exact_guard_shared`.
+    pub update_map_exact_guard_shared: usize,
+    /// `update_map_exact_body_shared`.
+    pub update_map_exact_body_shared: usize,
+    /// `i_get_map_element_shared`.
+    pub i_get_map_element_shared: usize,
+    /// `i_get_map_element_hash_shared`.
+    pub i_get_map_element_hash_shared: usize,
+    /// `apply_fun_shared`: unpacks the `apply/2` argument list.
+    pub apply_fun_shared: usize,
+    /// `handle_call_fun_error`: raises `badfun` / `badarity` for a failed `call_fun` test.
+    pub handle_call_fun_error: usize,
 }
 
 /// erts `class BeamGlobalAssembler`: the one assembler of every global fragment.
@@ -242,25 +251,6 @@ pub struct BeamGlobalAssembler {
     labels: Vec<Label>,
     /// The `offsetof` values of the VM's `Process` the fragments compile in.
     pub(super) offsets: ProcessOffsets,
-    /// `erts_garbage_collect_nobump` (erl_gc.c): `int (Process *p, Uint need, Eterm *objv,
-    /// int nobj, int fcalls)`, the reductions spent.
-    garbage_collect_nobump: usize,
-    /// `handle_error` (beam_common.c).
-    pub(super) handle_error: usize,
-    /// `erts_sanitize_freason` (beam_common.c).
-    pub(super) sanitize_freason: usize,
-    /// `erts_proc_sig_receive_helper` (erl_proc_sig_queue.c).
-    pub(super) receive_helper: ReceiveHelperHook,
-    /// `beam_jit_decode_dist` (beam_jit_common.cpp).
-    pub(super) decode_dist: DecodeDistHook,
-    /// `beam_jit_wait_unlocked` (beam_jit_common.cpp).
-    pub(super) wait_unlocked: WaitHook,
-    /// `beam_jit_wait_locked` (beam_jit_common.cpp).
-    pub(super) wait_locked: WaitHook,
-    /// The runtime functions the dispatch fragments call by address.
-    pub(super) dispatch: DispatchRuntimeHelpers,
-    /// Runtime addresses embedded by `emit_process_main`.
-    process_main_runtime: ProcessMainRuntime,
     memory: Option<CodeMemory>,
     /// The offset of every bound label in `memory`, indexed by [`GlobalLabels`].
     ptrs: Vec<Option<usize>>,
@@ -272,37 +262,13 @@ impl BeamGlobalAssembler {
     /// `runtime_call`.
     // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp (BeamGlobalAssembler::
     // BeamGlobalAssembler, the emit_* list and the codegen that follows), OTP-29.1.1.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the runtime symbols erts reaches through its C headers"
-    )]
-    pub fn new(
-        offsets: ProcessOffsets,
-        garbage_collect_nobump: usize,
-        handle_error: usize,
-        sanitize_freason: usize,
-        receive_helper: ReceiveHelperHook,
-        decode_dist: DecodeDistHook,
-        wait_unlocked: WaitHook,
-        wait_locked: WaitHook,
-        dispatch: DispatchRuntimeHelpers,
-        process_main_runtime: ProcessMainRuntime,
-    ) -> Result<Self, ExecError> {
+    pub fn new(offsets: ProcessOffsets) -> Result<Self, ExecError> {
         let mut code = CodeBuffer::new();
         let labels = GLOBAL_LABELS.iter().map(|_| code.new_label()).collect();
         let mut ga = Self {
             code,
             labels,
             offsets,
-            garbage_collect_nobump,
-            handle_error,
-            sanitize_freason,
-            receive_helper,
-            decode_dist,
-            wait_unlocked,
-            wait_locked,
-            dispatch,
-            process_main_runtime,
             memory: None,
             ptrs: Vec::new(),
         };
@@ -311,7 +277,7 @@ impl BeamGlobalAssembler {
         ga.emit_dispatch_return()?;
         ga.emit_i_test_yield_shared()?;
         ga.emit_raise_fragments()?;
-        ga.emit_catch_end_shared(dispatch.add_stacktrace)?;
+        ga.emit_catch_end_shared()?;
         ga.emit_receive_fragments()?;
         ga.emit_dispatch_fragments()?;
         ga.emit_map_fragments()?;
@@ -419,6 +385,20 @@ impl BeamGlobalAssembler {
             raise_exception_null_exp: self.get(GlobalLabels::RaiseExceptionNullExp),
             raise_exception_shared: self.get(GlobalLabels::RaiseExceptionShared),
             i_func_info_shared: self.get(GlobalLabels::FuncInfoShared),
+            i_loop_rec_shared: self.get(GlobalLabels::ILoopRecShared),
+            wait_unlocked_shared: self.get(GlobalLabels::WaitUnlockedShared),
+            wait_locked_shared: self.get(GlobalLabels::WaitLockedShared),
+            new_map_shared: self.get(GlobalLabels::NewMapShared),
+            update_map_single_exact_body_shared: self
+                .get(GlobalLabels::UpdateMapSingleExactBodyShared),
+            update_map_single_assoc_shared: self.get(GlobalLabels::UpdateMapSingleAssocShared),
+            update_map_assoc_shared: self.get(GlobalLabels::UpdateMapAssocShared),
+            update_map_exact_guard_shared: self.get(GlobalLabels::UpdateMapExactGuardShared),
+            update_map_exact_body_shared: self.get(GlobalLabels::UpdateMapExactBodyShared),
+            i_get_map_element_shared: self.get(GlobalLabels::IGetMapElementShared),
+            i_get_map_element_hash_shared: self.get(GlobalLabels::IGetMapElementHashShared),
+            apply_fun_shared: self.apply_fun_shared(),
+            handle_call_fun_error: self.get(GlobalLabels::HandleCallFunError),
         }
     }
 
@@ -510,7 +490,6 @@ impl BeamGlobalAssembler {
         let registers_size = std::mem::size_of::<crate::SchedulerRegisters>();
         let mask = !(CACHE_LINE_SIZE - 1) as u64;
         let tmp1_x = Gpr::x(8);
-        let runtime = self.process_main_runtime;
         let offsets = self.offsets;
         let code = &mut self.code;
 
@@ -577,8 +556,7 @@ impl BeamGlobalAssembler {
             e.sub_reg(FCALLS, TMP1, FCALLS, Shift::Lsl, 0)?;
             e.mov_reg(ARG1, C_P)?;
             crate::arm::beam_asm::load_x_reg_array(e, ARG2)?;
-            e.mov_const(SUPER_TMP, runtime.copy_out_registers as u64)?;
-            e.blr(SUPER_TMP)?;
+            runtime_call(e, addr(rt::copy_out_registers as *const ()))?;
             e.mov_reg(Gpr::w(2), FCALLS)
         })
         .map_err(fail)?;
@@ -592,8 +570,7 @@ impl BeamGlobalAssembler {
             e.ldr_uoff(ARG2, SCHEDULER_REGS, start_time)?;
             e.str_uoff(ARG3, SCHEDULER_REGS, start_time)?;
             e.ldr_uoff(ARG3, SCHEDULER_REGS, start_time_i)?;
-            e.mov_const(SUPER_TMP, runtime.check_monitor_long_schedule as u64)?;
-            e.blr(SUPER_TMP)?;
+            runtime_call(e, addr(rt::check_monitor_long_schedule as *const ()))?;
             e.ldr_uoff(ARG3, SCHEDULER_REGS, start_time)
         })
         .map_err(fail)?;
@@ -601,18 +578,19 @@ impl BeamGlobalAssembler {
         code.emit(|e| {
             e.mov_const(ARG1, 0)?;
             e.mov_reg(ARG2, C_P)?;
-            e.mov_const(SUPER_TMP, runtime.schedule as u64)?;
-            e.blr(SUPER_TMP)?;
+            runtime_call(e, addr(rt::erts_schedule as *const ()))?;
             e.mov_reg(C_P, ARG1)?;
-            e.mov_const(ARG1, runtime.system_monitor_long_schedule as u64)?;
+            e.mov_const(
+                ARG1,
+                std::ptr::from_ref(&rt::erts_system_monitor_long_schedule) as u64,
+            )?;
             e.ldr_uoff(tmp1_x, ARG1, 0)?;
             e.str_uoff(Gpr::xzr(), SCHEDULER_REGS, start_time)
         })
         .map_err(fail)?;
         code.cbz(tmp1_x, no_long_schedule).map_err(fail)?;
         code.emit(|e| {
-            e.mov_const(SUPER_TMP, runtime.timestamp_millis as u64)?;
-            e.blr(SUPER_TMP)?;
+            runtime_call(e, addr(rt::erts_timestamp_millis as *const ()))?;
             e.str_uoff(ARG1, SCHEDULER_REGS, start_time)?;
             e.ldr_uoff(tmp1_x, C_P, PROCESS_I)?;
             e.str_uoff(tmp1_x, SCHEDULER_REGS, start_time_i)
@@ -623,15 +601,16 @@ impl BeamGlobalAssembler {
         code.emit(|e| {
             e.mov_reg(ARG1, C_P)?;
             crate::arm::beam_asm::load_x_reg_array(e, ARG2)?;
-            e.mov_const(SUPER_TMP, runtime.copy_in_registers as u64)?;
-            e.blr(SUPER_TMP)?;
+            runtime_call(e, addr(rt::copy_in_registers as *const ()))?;
             e.ldr_uoff(FCALLS, C_P, crate::common::process::FCALLS as u32)?;
             e.str_uoff(Gpr::x(22), C_P, offsets.def_arg_reg5)?;
             e.mov_reg(ARG1, C_P)?;
             e.mov_const(ARG2, u64::from(ERTS_PSD_SAVED_CALLS_BUF))?;
-            e.mov_const(SUPER_TMP, runtime.psd_get as u64)?;
-            e.blr(SUPER_TMP)?;
-            e.mov_const(tmp1_x, runtime.active_code_index as u64)?;
+            runtime_call(e, addr(rt::erts_psd_get as *const ()))?;
+            e.mov_const(
+                tmp1_x,
+                std::ptr::from_ref(&rt::the_active_code_index) as u64,
+            )?;
             e.ldr_uoff(TMP1, tmp1_x, 0)?;
             e.mov_const(TMP2, arinsal_term::ERTS_SAVE_CALLS_CODE_IX as u64)?;
             e.cmp_reg(ARG1, Gpr::xzr(), Shift::Lsl, 0)?;
@@ -690,8 +669,7 @@ impl BeamGlobalAssembler {
                 e.mov_const(ARG2, 0)?;
                 e.mov_const(Gpr::x(3), 0)?;
                 crate::arm::beam_asm::load_x_reg_array(e, ARG3)?;
-                e.mov_const(SUPER_TMP, self.handle_error as u64)?;
-                e.blr(SUPER_TMP)
+                runtime_call(e, addr(rt::handle_error as *const ()))
             })
             .map_err(fail)?;
         emit_leave_runtime(&mut self.code, 6, update).map_err(fail)?;
@@ -710,7 +688,7 @@ impl BeamGlobalAssembler {
     // OTP-29.1.1.
     fn emit_garbage_collect(&mut self) -> Result<(), ExecError> {
         let do_schedule = self.label(GlobalLabels::DoSchedule);
-        let (state, gc) = (self.offsets.state, self.garbage_collect_nobump);
+        let state = self.offsets.state;
         self.bind(GlobalLabels::GarbageCollect)?;
         let code = &mut self.code;
         code.emit(|e| {
@@ -732,8 +710,7 @@ impl BeamGlobalAssembler {
             crate::arm::beam_asm::load_x_reg_array(e, ARG3)?;
             // ARG4 (live) is already loaded.
             e.mov_reg(ARG5, FCALLS)?;
-            e.mov_const(SUPER_TMP, gc as u64)?;
-            e.blr(SUPER_TMP)?;
+            runtime_call(e, addr(rt::erts_garbage_collect_nobump as *const ()))?;
             e.sub_reg(FCALLS, FCALLS, Gpr::w(0), Shift::Lsl, 0)
         })
         .map_err(fail)?;
@@ -841,25 +818,6 @@ impl BeamGlobalAssembler {
 mod tests {
     use super::*;
 
-    extern "C" fn receive_helper(
-        _: *mut crate::ProcessHeader,
-        _: i32,
-        _: i32,
-        _: *mut u64,
-        _: *mut i32,
-    ) -> i32 {
-        0
-    }
-
-    extern "C" fn decode_dist(
-        _: *mut crate::ProcessHeader,
-        _: *mut crate::ErtsMessage,
-    ) -> *mut crate::ErtsMessage {
-        core::ptr::null_mut()
-    }
-
-    extern "C" fn wait(_: *mut crate::ProcessHeader, _: usize) {}
-
     #[test]
     fn process_main_matches_reviewed_erts_shape() {
         let mut code = CodeBuffer::new();
@@ -875,24 +833,6 @@ mod tests {
                 sig_qs_save: 0,
                 message_term: 0,
                 def_arg_reg5: 184,
-            },
-            garbage_collect_nobump: 0,
-            handle_error: 0x9000,
-            sanitize_freason: 0,
-            receive_helper,
-            decode_dist,
-            wait_unlocked: wait,
-            wait_locked: wait,
-            dispatch: DispatchRuntimeHelpers::default(),
-            process_main_runtime: ProcessMainRuntime {
-                schedule: 0x1000,
-                copy_in_registers: 0x2000,
-                copy_out_registers: 0x3000,
-                psd_get: 0x4000,
-                check_monitor_long_schedule: 0x5000,
-                timestamp_millis: 0x6000,
-                system_monitor_long_schedule: 0x7000,
-                active_code_index: 0x8000,
             },
             memory: None,
             ptrs: Vec::new(),
@@ -923,12 +863,96 @@ mod tests {
             .iter()
             .flat_map(|word| word.to_le_bytes())
             .collect::<Vec<_>>();
-        for (offset, (word, mnemonic)) in crate::arm::dump::disassemble(&bytes).unwrap() {
+        let symbols = [
+            ("erts_schedule", addr(rt::erts_schedule as *const ())),
+            (
+                "copy_in_registers",
+                addr(rt::copy_in_registers as *const ()),
+            ),
+            (
+                "copy_out_registers",
+                addr(rt::copy_out_registers as *const ()),
+            ),
+            ("erts_psd_get", addr(rt::erts_psd_get as *const ())),
+            (
+                "check_monitor_long_schedule",
+                addr(rt::check_monitor_long_schedule as *const ()),
+            ),
+            (
+                "erts_timestamp_millis",
+                addr(rt::erts_timestamp_millis as *const ()),
+            ),
+            (
+                "erts_system_monitor_long_schedule",
+                std::ptr::from_ref(&rt::erts_system_monitor_long_schedule) as usize,
+            ),
+            (
+                "the_active_code_index",
+                std::ptr::from_ref(&rt::the_active_code_index) as usize,
+            ),
+            ("handle_error", addr(rt::handle_error as *const ())),
+        ];
+        let lines = crate::arm::dump::disassemble(&bytes)
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>();
+        for (offset, word, mnemonic) in symbolize(&lines, &symbols) {
             actual.push_str(&format!("{offset:04x}: {word} {mnemonic}\n"));
         }
         similar_asserts::assert_eq!(
             actual,
             include_str!("../../tests/fixtures/process_main_arm64.asm")
         );
+    }
+
+    /// The listing with each `mov`/`movk` sequence that builds a symbol's link-time address
+    /// shown as that symbol: the words and immediates change with every link, the sequence
+    /// and its length (three moves for a 48-bit user address) do not.
+    fn symbolize(
+        lines: &[(usize, (String, String))],
+        symbols: &[(&str, usize)],
+    ) -> Vec<(usize, String, String)> {
+        fn imm(text: &str) -> Option<u64> {
+            let hex = text.trim().trim_start_matches('#').trim_start_matches("0x");
+            u64::from_str_radix(hex, 16).ok()
+        }
+        let mut out = Vec::new();
+        let mut index = 0;
+        while index < lines.len() {
+            let (offset, (word, mnemonic)) = &lines[index];
+            let start = mnemonic
+                .strip_prefix("mov ")
+                .and_then(|rest| rest.split_once(", #"))
+                .and_then(|(reg, rest)| Some((reg.to_string(), imm(rest.split(' ').next()?)?)));
+            if let Some((reg, mut value)) = start {
+                let mut end = index + 1;
+                let prefix = format!("movk {reg}, #");
+                while let Some(rest) = lines.get(end).and_then(|l| l.1.1.strip_prefix(&prefix)) {
+                    let (chunk, shift) = rest.split_once(", lsl #").unwrap();
+                    let shift: u32 = shift.trim().parse().unwrap();
+                    value = (value & !(0xffff << shift)) | (imm(chunk).unwrap() << shift);
+                    end += 1;
+                }
+                // Stubs with the same body may share one address (merged functions).
+                let names = symbols
+                    .iter()
+                    .filter(|(_, a)| *a as u64 == value)
+                    .map(|(name, _)| *name)
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if !names.is_empty() {
+                    let name = &names;
+                    for (i, (offset, _)) in lines[index..end].iter().enumerate() {
+                        let op = if i == 0 { "mov" } else { "movk" };
+                        out.push((*offset, "--------".into(), format!("{op} {reg}, ={name}")));
+                    }
+                    index = end;
+                    continue;
+                }
+            }
+            out.push((*offset, word.clone(), mnemonic.clone()));
+            index += 1;
+        }
+        out
     }
 }

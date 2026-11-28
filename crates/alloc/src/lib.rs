@@ -19,9 +19,10 @@ mod test_progress;
 pub mod typed;
 pub mod types;
 
+pub use arinsal_erts_process::erts_alloc_notify_delayed_dealloc as notify_owner;
 pub use ddq::DdStatus;
 pub use instances::{
-    RegisterError, ThreadKind, notify_owner, register_delayed_dealloc_handler_thread,
-    register_thread, set_aux_work_timeout_fn, set_owner_notifier, thread_alloc_ix,
+    RegisterError, ThreadKind, register_delayed_dealloc_handler_thread, register_thread,
+    set_aux_work_timeout_fn, thread_alloc_ix,
 };
 pub use raw::{SysAllocStat, apply_default_sys_alloc_opts, sys_alloc_stat};

@@ -1,13 +1,61 @@
-use super::erts_poll_max_fds;
+//! Port of erts/emulator/sys/common/erl_check_io.c and erl_process.c, OTP-29.1.1.
+
+use super::{PollThread, erts_poll_max_fds};
+use arinsal_sched::{ErtsThrPrgrCallbacks, erts_thr_progress_register_managed_thread};
 use parking_lot::{Mutex, MutexGuard};
 use std::cell::UnsafeCell;
+use std::ffi::c_void;
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::os::fd::RawFd;
+use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const FD_LOCK_COUNT: usize = 128;
 const FD_TABLE_MIN_LENGTH: usize = 1024;
+
+// Port of erl_process.c (poll_thread), OTP-29.1.1.
+pub(super) fn register_poll_thread(thread_data: &'static PollThread) {
+    let callbacks = ErtsThrPrgrCallbacks {
+        arg: ptr::from_ref(thread_data).cast_mut().cast(),
+        wakeup: Some(pt_wake),
+        prepare_wait: Some(pt_prep_wait),
+        wait: Some(pt_wait),
+        finalize_wait: Some(pt_fin_wait),
+    };
+    // SAFETY: Block-poll state is permanent. Poll startup completes registration before
+    // scheduling either poll work or other managed work that can wake this thread.
+    unsafe { erts_thr_progress_register_managed_thread(callbacks, false, true) };
+}
+
+// Port of erl_process.c (pt_wake), OTP-29.1.1.
+unsafe fn pt_wake(arg: *mut c_void) {
+    // SAFETY: The callback argument points to the permanent PollThread.
+    let thread = unsafe { &*arg.cast::<PollThread>() };
+    let mut blocked = thread.blocked.lock().unwrap();
+    *blocked = false;
+    thread.blocked_event.notify_one();
+}
+
+// Port of erl_process.c (pt_prep_wait), OTP-29.1.1.
+unsafe fn pt_prep_wait(arg: *mut c_void) {
+    // SAFETY: The callback argument points to the permanent PollThread.
+    let thread = unsafe { &*arg.cast::<PollThread>() };
+    *thread.blocked.lock().unwrap() = true;
+}
+
+// Port of erl_process.c (pt_wait), OTP-29.1.1.
+unsafe fn pt_wait(arg: *mut c_void) {
+    // SAFETY: The callback argument points to the permanent PollThread.
+    let thread = unsafe { &*arg.cast::<PollThread>() };
+    let mut blocked = thread.blocked.lock().unwrap();
+    while *blocked {
+        blocked = thread.blocked_event.wait(blocked).unwrap();
+    }
+}
+
+// Port of erl_process.c (pt_fin_wait), OTP-29.1.1.
+fn pt_fin_wait(_: *mut c_void) {}
 const FD_TABLE_EXP_THRESHOLD: usize = 2048 * 1024;
 
 /// Dense descriptor state with the fd-hashed locking used by Unix erts.

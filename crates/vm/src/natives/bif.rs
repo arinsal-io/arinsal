@@ -44,17 +44,38 @@ fn badarg_cause(cause: arinsal_term::Atom) -> VmError {
 /// [`erts_bif_prep_trap`] of the trap export the body named.
 // Port of erts/emulator/beam/bif.h (BIF_RET, BIF_ERROR, BIF_TRAP*), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn bif_ret(c_p: *mut ProcessHeader, _i: u64, result: Result<Term, VmError>) -> u64 {
+pub(crate) fn bif_ret(c_p: *mut ProcessHeader, i: u64, result: Result<Term, VmError>) -> u64 {
     match result {
         Ok(value) => crate::native_hooks::raw(value),
         Err(VmError::Freason(freason)) => bif_error(c_p, freason),
         Err(VmError::Trap(trap)) => crate::native_helpers::bif_error_trap(c_p, trap),
         Err(VmError::TrapExport(trap)) => bif_trap(c_p, trap),
-        Err(VmError::Exception { reason, frame }) => bif_error_legacy(c_p, reason, frame),
+        Err(VmError::Exception { reason, frame }) => bif_error_legacy(c_p, i, reason, frame),
         // erts has no "not implemented" outcome; an unresolved native export is EXC_UNDEF.
         Err(VmError::Unsupported(_)) => bif_error(c_p, arinsal_term::exc::EXC_UNDEF),
-        Err(error) => crate::native_helpers::bif_return_current(c_p, error),
+        Err(error) => bif_no_outcome(i, error),
     }
+}
+
+/// An outcome of a `bif_table[].f` body that erts has no `BIF_*` macro for. A body that
+/// yields is `ERTS_BIF_YIELDn(BIF_TRAP_EXPORT(BIF_x), ..)` ([`erts_bif_yield`]): it names
+/// its own export, so the call fragment never tells the body which BIF it is
+/// (`call_light_bif_shared` does not set `c_p->current`).
+// Port of erts/emulator/beam/bif.h (BIF_RET, BIF_ERROR, BIF_TRAP*, ERTS_BIF_YIELD*) and
+// jit/arm/instr_bif.cpp:378-445 (call_light_bif_shared), OTP-29.1.1.
+#[cold]
+#[inline(never)]
+fn bif_no_outcome(i: u64, error: VmError) -> ! {
+    let caller = crate::beam_ranges::erts_find_function_from_pc(i as usize).map(|mfa| {
+        let atom = |word| crate::native_hooks::from_raw(word).as_atom();
+        let atoms = global_atoms();
+        let text = |word| atom(word).and_then(|name| atoms.text(name)).unwrap_or("?");
+        format!("{}:{}/{}", text(mfa.module), text(mfa.function), mfa.arity)
+    });
+    let caller = caller.unwrap_or_else(|| format!("{i:#x}"));
+    panic!(
+        "a BIF called from {caller} reported {error:?}, which a BIF body has no erts outcome for"
+    );
 }
 
 /// Trap a successful spawn-family result to the preloaded `erlang:delay_trap/2` export.
@@ -83,14 +104,14 @@ fn modified_timing_result(result: Result<Term, VmError>) -> Result<Term, VmError
 // Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
 #[cold]
 #[inline(never)]
-fn bif_error_legacy(c_p: *mut ProcessHeader, reason: String, frame: String) -> u64 {
+fn bif_error_legacy(c_p: *mut ProcessHeader, i: u64, reason: String, frame: String) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
     let reg: &[Term] = (crate::Vm {}).x_regs().ok().map_or(&[], |reg| &*reg);
     match crate::process::legacy_exception_trap(process, reg, &reason, &frame) {
         Ok(trap) => crate::native_helpers::bif_error_trap(c_p, trap),
-        Err(error) => crate::native_helpers::bif_return_current(c_p, error),
+        Err(error) => bif_no_outcome(i, error),
     }
 }
 
