@@ -431,6 +431,7 @@ mod tests {
 
     #[test]
     fn immediates_and_heap_pointers_pass() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = ProcessHeap::with_words(64);
         let list = TermBuilder::new(&mut heap).cons(Term::small(1).unwrap(), Term::NIL);
         let empty = TermBuilder::new(&mut heap).tuple(&[]).unwrap();
@@ -442,6 +443,7 @@ mod tests {
 
     #[test]
     fn literal_and_fragment_pointers_pass() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut literals = VecHeap::new();
         let literal = TermBuilder::new(&mut literals)
             .tuple(&[Term::small(7).unwrap()])
@@ -462,6 +464,7 @@ mod tests {
 
     #[test]
     fn roots_after_collection_stay_in_the_new_heap() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = ProcessHeap::with_words(128);
         let term = TermBuilder::new(&mut heap).cons(Term::small(1).unwrap(), Term::NIL);
         let mut roots = [term];
@@ -471,6 +474,7 @@ mod tests {
 
     #[test]
     fn dangling_pointer_reports_word_context_and_ranges() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let heap = ProcessHeap::new();
         let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             check_term(&heap, Term(0x1002), "demo:run/0 move");
@@ -490,6 +494,7 @@ mod tests {
 
     #[test]
     fn inactive_checker_ignores_dangling_pointers() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         if super::active() {
             return;
         }

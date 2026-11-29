@@ -16,4 +16,6 @@ arinsal_term.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+arinsal_difftest.workspace = true
+similar-asserts = "2"
 arinsal_term_test_symbols = { path = "../term_test_symbols" }

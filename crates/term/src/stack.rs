@@ -94,6 +94,7 @@ mod tests {
 
     #[test]
     fn spills_and_unwinds_in_order() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut stack = WStack::<u64, 4>::new();
         for value in 0..20 {
             stack.push(value);
@@ -114,6 +115,7 @@ mod tests {
 
     #[test]
     fn heap_storage_remains_active_after_it_drains() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut stack = WStack::<u8, 2>::new();
         for value in 0..5 {
             stack.push(value);
@@ -130,6 +132,7 @@ mod tests {
 
     #[test]
     fn grows_past_sixteen_and_thirty_two_entries() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut stack = WStack::<usize, 16>::new();
         stack.extend(0..33);
         assert_eq!(stack.len(), 33);
@@ -143,6 +146,7 @@ mod tests {
 
     #[test]
     fn truncate_crosses_inline_boundary_and_retains_active_buffer() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut stack = WStack::<usize, 16>::new();
         stack.extend(0..40);
         stack.truncate(12);

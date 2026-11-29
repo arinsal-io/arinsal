@@ -3007,6 +3007,7 @@ mod tests {
 
     #[test]
     fn remaining_misc_emitters_match_erts_dumps() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         if erts_dump("lists").is_none() {
             eprintln!("skipping: `erl +JDdump true` unavailable");
             return;

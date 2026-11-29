@@ -175,6 +175,7 @@ fn entry_matches_the_otp_static_nif_table() {
 
 #[test]
 fn randomized_sequences_match_otp() {
+    library();
     let reference = RefErl::shared().expect("OTP 29.1.1 reference");
     let mut heap = ProcessHeap::with_words(1 << 20);
     let buffer = call_terms(&mut heap, "new", &[]).unwrap();

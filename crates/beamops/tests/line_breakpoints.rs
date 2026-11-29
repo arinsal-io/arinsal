@@ -5,6 +5,7 @@ use std::{fs, process::Command};
 
 #[test]
 fn debugger_line_breakpoint_rewrite_obeys_load_flag() {
+    arinsal_difftest::start_test_allocators();
     let dir = std::env::temp_dir().join(format!(
         "arinsal-beamops-line-breakpoints-{}",
         std::process::id()

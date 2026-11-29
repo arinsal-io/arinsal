@@ -366,10 +366,9 @@ pub(crate) fn activate(process: &mut Process, pid: Pid, origin: Pid, shared: Sha
         return;
     };
     monitor.set_active(true);
-    let cold = process.cold_mut();
-    cold.suspended_by.insert(origin, monitor);
-    cold.suspend_count += 1;
-    if cold.suspend_count == 1 {
+    process.cold_mut().suspended_by.insert(origin, monitor);
+    process.heap.abi.rcount += 1;
+    if process.heap.abi.rcount == 1 {
         mirror_bit(process, true);
     }
     let runtime = process.runtime;
@@ -391,8 +390,8 @@ pub(crate) fn release(process: &mut Process, pid: Pid, origin: Pid, shared: Shar
     }
     cold.suspended_by.remove(&origin);
     monitor.set_active(false);
-    cold.suspend_count = cold.suspend_count.saturating_sub(1);
-    if cold.suspend_count == 0 {
+    process.heap.abi.rcount -= 1;
+    if process.heap.abi.rcount == 0 {
         mirror_bit(process, false);
     }
     let runtime = process.runtime;
@@ -402,9 +401,8 @@ pub(crate) fn release(process: &mut Process, pid: Pid, origin: Pid, shared: Shar
 /// Runtime-internal suspend of the calling process (erl_process.c:9369, erts_suspend): one suspend
 /// it takes on itself, undone by [`resume_self`] or by [`Runtime::resume_internal`].
 pub(crate) fn suspend_self(process: &mut Process) {
-    let cold = process.cold_mut();
-    cold.suspend_count += 1;
-    if cold.suspend_count == 1 {
+    process.heap.abi.rcount += 1;
+    if process.heap.abi.rcount == 1 {
         mirror_bit(process, true);
     }
 }
@@ -417,14 +415,11 @@ pub(crate) fn suspend_self_true(process: &mut Process) -> bool {
 
 /// Undoes one [`suspend_self`] of the calling process (erl_process.c:9402, erts_resume).
 pub(crate) fn resume_self(process: &mut Process) -> bool {
-    let Some(cold) = process.cold.as_mut() else {
-        return false;
-    };
-    if cold.suspend_count == 0 {
+    if process.heap.abi.rcount == 0 {
         return false;
     }
-    cold.suspend_count -= 1;
-    let resumed = cold.suspend_count == 0;
+    process.heap.abi.rcount -= 1;
+    let resumed = process.heap.abi.rcount == 0;
     if resumed {
         mirror_bit(process, false);
     }

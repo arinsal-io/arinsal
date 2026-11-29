@@ -1,10 +1,12 @@
 use arinsal_beam::{BeamFile, parse};
 use arinsal_beamops::transform_module;
 use arinsal_term_test_symbols as _;
+use similar_asserts::assert_eq;
 use std::{fs, process::Command};
 
 #[test]
 fn loaded_stdlib_map_patterns_have_no_has_map_fields_specific_op() {
+    arinsal_difftest::start_test_allocators();
     let modules = ["maps", "gen_server", "ets", "dict", "sets"];
     let list = modules.join(",");
     let eval = format!(

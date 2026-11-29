@@ -1,7 +1,7 @@
 //! Typed ERTS allocations with pointer-stable ownership.
 // Port of erts/emulator/beam/erl_alloc.c and erl_alloc.h, OTP-29.1.1.
 
-use crate::alloc_util::AllocError;
+use crate::alloc_util::{AllocError, CarrierPool, Strategy};
 use crate::instances::{InstanceAllocation, NOT_FIX, ThreadSpecificAllocators};
 use crate::raw::WordView;
 use std::io::Write;
@@ -1499,7 +1499,7 @@ impl Drop for AllocBlock {
 }
 
 /// Allocators indexed by `ErtsAlcType::allocator`.
-const ALLOCATOR_NAMES: [&str; 10] = [
+const ALLOCATOR_NAMES: [&str; 11] = [
     "temp_alloc",
     "sl_alloc",
     "std_alloc",
@@ -1510,6 +1510,7 @@ const ALLOCATOR_NAMES: [&str; 10] = [
     "literal_alloc",
     "binary_alloc",
     "driver_alloc",
+    "test_alloc",
 ];
 
 /// `ERTS_ALC_O_ALLOC` / `ERTS_ALC_O_REALLOC`.
@@ -1567,39 +1568,27 @@ struct InstanceConfig {
 static CONFIG: OnceLock<InstanceConfig> = OnceLock::new();
 static ALLOCATORS: OnceLock<Vec<Option<ThreadSpecificAllocators>>> = OnceLock::new();
 
-/// The instance configuration was already fixed, by `configure` or by the first allocation.
+/// The emulator allocators have already been configured.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AlreadyConfigured;
 
-/// Fixes how many scheduler and dirty allocator instances every thread specific allocator has.
+/// Starts the emulator allocators with default allocator options.
 ///
-/// Port of the instance sizing in `erts_alloc_init` (erl_alloc.c), OTP-29.1.1: `schedulers` is the
-/// configured `+S` total and `dirty_instances` the `+Mdai` count. Must run before the first
-/// allocation; afterwards the counts are fixed and the call fails. Without a call the first
-/// allocation sizes the instances from the available parallelism and no dirty instances.
+/// `schedulers` is the configured `+S` total and `dirty_instances` the `+Mdai` count.
 pub fn configure(schedulers: usize, dirty_instances: usize) -> Result<(), AlreadyConfigured> {
-    crate::raw::apply_default_sys_alloc_opts();
-    CONFIG
-        .set(InstanceConfig {
-            schedulers: schedulers.max(1),
-            dirty_instances,
-        })
-        .map_err(|_| AlreadyConfigured)?;
-    // Port of erts/emulator/beam/erl_init.c (early_init), OTP-29.1.1.
-    arinsal_thr_progress::erts_thr_progress_pre_init();
-    Ok(())
+    erts_alloc_init(schedulers, dirty_instances, dirty_instances, &[])
 }
 
-/// Initializes alloc_util instances with startup `+M...sbct` values.
+/// Initializes alloc_util instances with startup allocator switches.
 ///
 /// Port of `erts_alloc_init` in `erl_alloc.c`, OTP-29.1.1: `+M` values are applied to each
 /// allocator's init options before its instances are started by `erts_alcu_start`.
-pub fn configure_with_sbct(
+pub fn erts_alloc_init(
     schedulers: usize,
+    dirty_cpu_schedulers: usize,
     dirty_instances: usize,
     flags: &[(&str, Option<&str>)],
 ) -> Result<(), AlreadyConfigured> {
-    crate::raw::apply_default_sys_alloc_opts();
     let config = InstanceConfig {
         schedulers: schedulers.max(1),
         dirty_instances,
@@ -1607,6 +1596,9 @@ pub fn configure_with_sbct(
     CONFIG.set(config).map_err(|_| AlreadyConfigured)?;
     // Port of erts/emulator/beam/erl_init.c (early_init), OTP-29.1.1.
     arinsal_thr_progress::erts_thr_progress_pre_init();
+    arinsal_erts_process::aux_work_tmo::erts_early_init_scheduling(
+        config.schedulers + 1 + dirty_cpu_schedulers,
+    );
     // erts_alloc_init has installed `erts_no_schedulers` and
     // `erts_no_dirty_alloc_instances` before `set_au_allocator` starts instances.
     // Publish both counts first so each allocator marks only normal scheduler instances as
@@ -1615,7 +1607,7 @@ pub fn configure_with_sbct(
     ALLOCATORS.set(allocators).map_err(|_| AlreadyConfigured)
 }
 
-/// Scheduler and dirty instance counts, if `configure` ran or the allocators exist.
+/// Scheduler and dirty instance counts published at allocator startup.
 pub(crate) fn configured() -> Option<(usize, usize)> {
     CONFIG
         .get()
@@ -1631,87 +1623,112 @@ pub fn dirty_alloc_instances() -> usize {
         .unwrap_or(0)
 }
 
-/// Applies startup `+M...sbct` values to already-created allocator instances.
-///
-/// `erts_alloc_init` passes startup values to `erts_alcu_start`; this function uses the same
-/// `erts_alcu_try_set_dyn_param` operation only when the allocator has already started.
-pub fn configure_sbct_options(schedulers: Option<usize>, flags: &[(&str, Option<&str>)]) {
-    let Some(allocators) = ALLOCATORS.get() else {
-        return;
-    };
-    let schedulers = schedulers
-        .filter(|count| *count > 0)
-        .or_else(|| configured().map(|(count, _)| count))
-        .unwrap_or_else(|| crate::cpuinfo::default_schedulers().0);
-    let specs = allocator_specs(schedulers, flags);
-    for spec in specs {
-        let Some(index) = ALLOCATOR_NAMES.iter().position(|known| *known == spec.name) else {
-            continue;
-        };
-        if let Some(allocator) = allocators.get(index).and_then(Option::as_ref) {
-            allocator.try_set_dyn_sbct(spec.options.sbct);
-        }
-    }
-}
-
 fn allocator_specs(
     schedulers: usize,
     flags: &[(&str, Option<&str>)],
-) -> Vec<crate::allocator::AllocatorSpec> {
-    let mut specs = crate::allocator::defaults(schedulers);
-    for (name, value) in flags {
-        let Some(value) = value else {
+) -> [crate::allocator::AllocatorSpec; ALLOCATOR_NAMES.len()] {
+    let mut specs = crate::allocator::initial_specs();
+    let abandon_defaults = specs.map(|spec| spec.options.acul);
+    for &(name, value) in flags {
+        let (Some(value), Some(rest)) = (value, name.strip_prefix("+M")) else {
             continue;
         };
-        let Some(rest) = name.strip_prefix("+M") else {
+        let Some((prefix, switch)) = rest.split_at_checked(1) else {
             continue;
         };
-        let Some(prefix) = rest.chars().next() else {
-            continue;
-        };
-        let (prefix, switch) = if prefix == 'u' {
-            (None, &rest[prefix.len_utf8()..])
-        } else {
-            (Some(prefix), &rest[prefix.len_utf8()..])
-        };
-        if switch != "sbct" {
-            continue;
-        }
-        let Some(sbct) = parse_sbct_kilobytes(value) else {
-            continue;
-        };
-        for spec in &mut specs {
-            let allocator = spec.name;
-            let applies = match prefix {
-                None => matches!(
-                    allocator,
-                    "binary_alloc"
-                        | "std_alloc"
-                        | "ets_alloc"
-                        | "eheap_alloc"
-                        | "ll_alloc"
-                        | "driver_alloc"
-                        | "fix_alloc"
-                        | "sl_alloc"
-                ),
-                Some('T') => allocator == "temp_alloc",
-                Some('S') => allocator == "sl_alloc",
-                Some('D') => allocator == "std_alloc",
-                Some('L') => allocator == "ll_alloc",
-                Some('H') => allocator == "eheap_alloc",
-                Some('E') => allocator == "ets_alloc",
-                Some('F') => allocator == "fix_alloc",
-                Some('I') => allocator == "literal_alloc",
-                Some('B') => allocator == "binary_alloc",
-                Some('R') => allocator == "driver_alloc",
-                _ => false,
-            };
-            if applies {
-                spec.options.sbct = sbct;
+        for (index, spec) in specs.iter_mut().enumerate() {
+            let alloc_char = ALLOCATOR_CHARS[index];
+            if prefix.starts_with(alloc_char)
+                || (prefix == "u" && !matches!(alloc_char, 'T' | 'I' | 'Z'))
+            {
+                apply_allocator_start_option(
+                    spec,
+                    switch,
+                    value,
+                    alloc_char,
+                    abandon_defaults[index],
+                );
             }
         }
     }
+    for spec in &mut specs {
+        spec.adjust(schedulers);
+    }
     specs
+}
+
+const ALLOCATOR_CHARS: [char; ALLOCATOR_NAMES.len()] =
+    ['T', 'S', 'D', 'L', 'H', 'E', 'F', 'I', 'B', 'R', 'Z'];
+
+// Port of erl_alloc.c (handle_au_arg), OTP-29.1.1.
+fn apply_allocator_start_option(
+    spec: &mut crate::allocator::AllocatorSpec,
+    switch: &str,
+    value: &str,
+    alloc_char: char,
+    default_acul: usize,
+) {
+    let util = &mut spec.options;
+    let amount = || {
+        value
+            .trim_start()
+            .trim_start_matches('+')
+            .split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()
+    };
+    match switch {
+        "sbct" => {
+            if let Some(sbct) = parse_sbct_kilobytes(value) {
+                util.sbct = sbct;
+            }
+        }
+        "e" if alloc_char == 'Z' => spec.enabled = value == "true",
+        "t" if alloc_char != 'I' => {
+            spec.thread_specific = value == "true";
+            if !spec.thread_specific {
+                util.acul = 0;
+                util.acful = 0;
+            }
+        }
+        "acul" if util.cpool.is_some() => {
+            util.acul = if value == "de" {
+                default_acul
+            } else {
+                amount().unwrap_or(util.acul)
+            };
+        }
+        "acful" if util.cpool.is_some() => {
+            util.acful = if value == "de" {
+                default_acul - 20
+            } else {
+                amount().unwrap_or(util.acful)
+            };
+        }
+        "acnl" if util.cpool.is_some() => util.acnl = amount().unwrap_or(util.acnl),
+        "acfml" if util.cpool.is_some() => util.acfml = amount().unwrap_or(util.acfml),
+        "as" if util.cpool.is_some() => {
+            let strategy = match value {
+                "bf" => Strategy::BestFit,
+                "aobf" => Strategy::AddressOrderBestFit,
+                "gf" | "af" => Strategy::GoodFit,
+                "aoff" => Strategy::Aoff,
+                "aoffcbf" => Strategy::AoffCbf,
+                "aoffcaobf" => Strategy::AoffCaobf,
+                _ => return,
+            };
+            spec.strategy = strategy;
+            if !matches!(
+                strategy,
+                Strategy::Aoff | Strategy::AoffCbf | Strategy::AoffCaobf
+            ) {
+                util.acul = 0;
+                util.acful = 0;
+            }
+        }
+        _ => {}
+    }
 }
 
 // Port of `get_kb_value` and `kb_to_bytes`, erl_alloc.c, OTP-29.1.1.
@@ -1757,37 +1774,56 @@ pub fn instance_count(name: &str) -> Option<usize> {
 }
 
 fn registry() -> &'static Vec<Option<ThreadSpecificAllocators>> {
-    ALLOCATORS.get_or_init(|| {
-        let config = *CONFIG.get_or_init(|| {
-            arinsal_thr_progress::erts_thr_progress_pre_init();
-            InstanceConfig {
-                schedulers: crate::cpuinfo::default_schedulers().0,
-                dirty_instances: 0,
-            }
-        });
-        allocator_registry(config, &[])
-    })
+    ALLOCATORS.get().expect("erts_alloc_init ran")
+}
+
+// Port of erl_alloc.c (erts_alloc_init), OTP-29.1.1.
+fn init_mseg(config: InstanceConfig, flags: &[(&str, Option<&str>)]) {
+    let mut cache = crate::mseg::CacheConfig::default();
+    for &(flag, value) in flags {
+        let Some(value) = value.and_then(|value| value.parse::<usize>().ok()) else {
+            continue;
+        };
+        match flag {
+            "+MMamcbf" => cache.absolute_bad_fit = value.saturating_mul(1024),
+            "+MMrmcbf" => cache.relative_bad_fit = value,
+            "+MMmcs" => cache.max_cache_size = value,
+            _ => {}
+        }
+    }
+    crate::mseg::erts_mseg_init(config.schedulers, config.dirty_instances, cache);
 }
 
 fn allocator_registry(
     config: InstanceConfig,
     flags: &[(&str, Option<&str>)],
 ) -> Vec<Option<ThreadSpecificAllocators>> {
+    let specs = allocator_specs(config.schedulers, flags);
+    init_mseg(config, flags);
+    crate::raw::apply_default_sys_alloc_opts();
     let mut registry: Vec<Option<ThreadSpecificAllocators>> =
         ALLOCATOR_NAMES.iter().map(|_| None).collect();
-    for spec in allocator_specs(config.schedulers, flags) {
-        let Some(index) = ALLOCATOR_NAMES.iter().position(|name| *name == spec.name) else {
+    // Port of erl_alloc_util.c (erts_alcu_init, erts_alcu_start), OTP-29.1.1.
+    // Each default pool index names one sentinel shared by its scheduler-local instances.
+    let pools = ALLOCATOR_CHARS.map(|_| CarrierPool::new());
+    for spec in specs {
+        if !spec.enabled {
             continue;
-        };
+        }
+        let index = spec.alloc_no - crate::allocator::ERTS_ALC_A_TEMPORARY;
         let count =
             crate::allocator::instance_count(&spec, config.schedulers, config.dirty_instances);
-        registry[index] = Some(ThreadSpecificAllocators::new_with_global(
+        let pool_index = spec.options.cpool.map_or(index, |cp| {
+            ALLOCATOR_CHARS.iter().position(|&name| name == cp).unwrap()
+        });
+        registry[index] = Some(ThreadSpecificAllocators::new_with_pool(
             count,
             spec.thread_specific,
             spec.strategy,
             spec.global_strategy,
             spec.options,
             spec.name,
+            std::sync::Arc::clone(&pools[pool_index]),
         ));
     }
     registry
@@ -1897,7 +1933,7 @@ pub fn fix_bytes(allocation_type: ErtsAlcType, instance: usize) -> Option<(usize
 
 /// Names of the alloc_util allocators in `ALC_A` order.
 pub fn allocator_names() -> &'static [&'static str] {
-    &ALLOCATOR_NAMES
+    crate::allocator::ALLOC_UTIL_ALLOCATORS
 }
 
 /// Instances `1..=n` that belong to scheduler threads of the allocator `name`; the instances above
@@ -2372,8 +2408,8 @@ pub fn ets_allocation_bytes() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        AllocBlock, BinaryBlock, ErtsAlcType, FixAllocArc, FixAllocRefCount, is_binary_size_ok,
-        nomem_slogan,
+        AllocBlock, BinaryBlock, ErtsAlcType, FixAllocArc, FixAllocRefCount, configure,
+        is_binary_size_ok, nomem_slogan,
     };
     use std::sync::atomic::Ordering;
 
@@ -2398,6 +2434,7 @@ mod tests {
 
     #[test]
     fn new_with_builds_the_value_in_the_block_and_drops_it_once() {
+        configure(1, 0).unwrap();
         let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = drops.clone();
         struct Counted([u64; 64], std::sync::Arc<std::sync::atomic::AtomicUsize>);
@@ -2415,6 +2452,7 @@ mod tests {
 
     #[test]
     fn monitor_pair_uses_one_fixed_allocation_and_releases_after_last_owner() {
+        configure(1, 0).unwrap();
         let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (origin, target) = FixAllocArc::new_pair_with(|| MonitorPayload {
             references: std::sync::atomic::AtomicU32::new(0),
@@ -2444,6 +2482,7 @@ mod tests {
 
     #[test]
     fn typed_block_views_survive_reallocation() {
+        configure(1, 0).unwrap();
         let mut block = AllocBlock::new(ErtsAlcType::HEAP, 8).unwrap();
         assert_eq!(block.as_mut_ptr() as usize % std::mem::align_of::<u64>(), 0);
         block
@@ -2457,12 +2496,14 @@ mod tests {
 
     #[test]
     fn typed_block_can_be_dropped_on_another_thread() {
+        configure(1, 0).unwrap();
         let block = AllocBlock::new(ErtsAlcType::HEAP_FRAG, 8).unwrap();
         std::thread::spawn(move || drop(block)).join().unwrap();
     }
 
     #[test]
     fn fixed_size_blocks_come_back_from_the_free_list() {
+        configure(1, 0).unwrap();
         use super::{ErtsAlcType, fix_alloc_at, fix_free_at};
         let ix = crate::instances::thread_alloc_ix();
         let (first, first_ptr) = fix_alloc_at(ix, ErtsAlcType::PROC, 1200).unwrap();
@@ -2482,6 +2523,7 @@ mod tests {
 
     #[test]
     fn thread_queue_element_type_uses_fix_alloc() {
+        configure(1, 0).unwrap();
         use super::ErtsAlcType;
 
         let ty = ErtsAlcType::THR_Q_EL_SL;
@@ -2493,7 +2535,7 @@ mod tests {
 
     #[test]
     fn erts_free_returns_tmp_blocks_to_the_current_instance() {
-        use super::{ErtsAlcType, allocator_for, configure, erts_alloc_fnf, erts_free};
+        use super::{ErtsAlcType, allocator_for, erts_alloc_fnf, erts_free};
         use crate::instances::{ThreadKind, register_thread};
 
         configure(2, 1).unwrap();
@@ -2523,8 +2565,7 @@ mod tests {
     #[test]
     fn erts_free_of_a_fixed_size_type_returns_the_block_to_its_list() {
         use super::{
-            ErtsAlcType, MAGIC_INDIRECTION_SIZE, allocator_for, configure, erts_alloc_fnf,
-            erts_free,
+            ErtsAlcType, MAGIC_INDIRECTION_SIZE, allocator_for, erts_alloc_fnf, erts_free,
         };
         use crate::instances::{ThreadKind, register_thread};
 
@@ -2561,6 +2602,7 @@ mod tests {
 
     #[test]
     fn periodic_shrink_gives_back_blocks_the_list_did_not_need() {
+        configure(1, 0).unwrap();
         use super::{ErtsAlcType, erts_alloc_fix_alloc_shrink, fix_alloc_at, fix_free_at};
         use crate::instances::{
             ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC, ERTS_SSI_AUX_WORK_FIX_ALLOC_LOWER_LIM,
@@ -2585,6 +2627,7 @@ mod tests {
 
     #[test]
     fn ets_and_driver_blocks_round_trip_without_prefix() {
+        configure(1, 0).unwrap();
         use super::{
             driver_alloc, driver_free, driver_realloc, ets_alloc_words, ets_free_words,
             ets_realloc_words,
@@ -2657,6 +2700,7 @@ mod tests {
 
     #[test]
     fn binary_block_alloc_and_realloc_succeed_for_a_live_size() {
+        configure(1, 0).unwrap();
         let mut block = BinaryBlock::new(16, 0, 16);
         assert_eq!(block.size(), 16);
         block.realloc(64);
@@ -2671,6 +2715,7 @@ mod tests {
     /// every Binary variant, the bytes right after them (`offsetof(Binary, orig_bytes)`).
     #[test]
     fn binary_header_is_the_allocator_payload() {
+        configure(1, 0).unwrap();
         for (flags, size) in [(0, 40), (super::BIN_FLAG_DRV, 40)] {
             let block = BinaryBlock::new(size, flags, size);
             let header = block.header_ptr();
@@ -2691,6 +2736,7 @@ mod tests {
     #[test]
     #[allow(unsafe_code)]
     fn driver_binary_overlaps_orig_size() {
+        configure(1, 0).unwrap();
         let block = BinaryBlock::drv_alloc(24);
         let view = block.view();
         let driver = view.driver_binary_ptr();
@@ -2707,6 +2753,7 @@ mod tests {
     /// `erts_bin_realloc_fnf` runs only at count one and moves `orig_size` alone.
     #[test]
     fn binary_realloc_needs_count_one_and_keeps_apparent_size() {
+        configure(1, 0).unwrap();
         let mut block = BinaryBlock::new(8, 0, 8);
         let other = block.clone();
         assert_eq!(block.reference_count(), 2);

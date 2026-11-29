@@ -2752,6 +2752,7 @@ impl MonLnkTree<Link> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use similar_asserts::assert_eq;
     use std::collections::BTreeMap;
 
     /// The signal value of the monitor tests: a half in transit becomes a handle again.
@@ -2839,6 +2840,7 @@ mod tests {
 
     #[test]
     fn external_links_share_the_link_tree_with_internal_ones() {
+        arinsal_difftest::start_test_allocators();
         let mut heap = arinsal_term::VecHeap::default();
         let mut tree = MonLnkTree::<Link>::default();
         for other in [5_u64, 1, 9] {
@@ -2894,6 +2896,7 @@ mod tests {
 
     #[test]
     fn dist_halves_enter_and_leave_the_connection_list() {
+        arinsal_difftest::start_test_allocators();
         let mut heap = arinsal_term::VecHeap::default();
         let mld = std::sync::Arc::new(MonLnkDist::with_connection(42, 7));
         let mut tree = MonLnkTree::<Link>::default();
@@ -2946,6 +2949,7 @@ mod tests {
     /// list, and a replacement on a dead connection gets a dead dist of its own.
     #[test]
     fn unlinking_link_of_an_old_connection_is_replaced() {
+        arinsal_difftest::start_test_allocators();
         let mut heap = arinsal_term::VecHeap::default();
         let remote = external(&mut heap, 5);
         let old = std::sync::Arc::new(MonLnkDist::with_connection(42, 1));
@@ -2986,6 +2990,7 @@ mod tests {
 
     #[test]
     fn dead_dist_and_unlinking_live_in_the_external_link() {
+        arinsal_difftest::start_test_allocators();
         let mut heap = arinsal_term::VecHeap::default();
         let remote = external(&mut heap, 1);
         let mut tree = MonLnkTree::<Link>::default();
@@ -3006,7 +3011,7 @@ mod tests {
 
     #[test]
     fn link_tree_matches_a_btree_map_under_random_inserts_and_removes() {
-        use similar_asserts::assert_eq;
+        arinsal_difftest::start_test_allocators();
 
         let mut tree = MonLnkTree::<Link>::default();
         let mut model = BTreeMap::new();
@@ -3046,6 +3051,7 @@ mod tests {
 
     #[test]
     fn foreach_visits_both_subtrees_before_the_node() {
+        arinsal_difftest::start_test_allocators();
         let mut tree = MonLnkTree::<Link>::default();
         for key in 1..=7 {
             tree.insert(Link::create(node_type::LINK_PROC, pid(key), 0));
@@ -3057,6 +3063,7 @@ mod tests {
 
     #[test]
     fn lookup_insert_returns_the_duplicate() {
+        arinsal_difftest::start_test_allocators();
         let mut tree = MonLnkTree::<Link>::default();
         tree.insert(Link::create(node_type::LINK_PROC, pid(5), 0));
         let duplicate = tree
@@ -3076,6 +3083,7 @@ mod tests {
     /// connection keeps nothing.
     #[test]
     fn monitor_origin_halves_enter_and_leave_the_connection() {
+        arinsal_difftest::start_test_allocators();
         let mld = MonLnkDist::with_connection(42, 7);
         let mut targets = Vec::new();
         for (reference, flags) in [
@@ -3130,6 +3138,7 @@ mod tests {
 
     #[test]
     fn monitor_halves_share_one_allocation_and_free_with_the_last() {
+        arinsal_difftest::start_test_allocators();
         let (origin, target) = TestMonitor::create(
             node_type::MONITOR_PROC,
             MonitorReference::ordinary(77),
@@ -3154,6 +3163,7 @@ mod tests {
 
     #[test]
     fn monitor_tree_and_list_hold_the_two_halves() {
+        arinsal_difftest::start_test_allocators();
         let mut origins = MonLnkTree::<TestMonitor>::default();
         let mut targets = MonitorList::<u32, u32>::default();
         let mut sent = Vec::new();
@@ -3202,6 +3212,7 @@ mod tests {
 
     #[test]
     fn a_half_in_transit_becomes_a_handle_once() {
+        arinsal_difftest::start_test_allocators();
         let (origin, target) = Monitor::<u32, u32, Half>::create(
             node_type::MONITOR_DIST_PROC,
             MonitorReference::ordinary(5),
@@ -3225,6 +3236,7 @@ mod tests {
 
     #[test]
     fn a_target_is_removed_from_its_process_list() {
+        arinsal_difftest::start_test_allocators();
         let mut first = MonitorList::<u32, u32>::default();
         let second = MonitorList::<u32, u32>::default();
         let (origin, target) = TestMonitor::create(

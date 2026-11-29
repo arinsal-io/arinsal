@@ -897,6 +897,7 @@ mod tests {
     // install_bifs fills `bif_table[ep->bif_number]`; the export itself carries no function.
     #[test]
     fn a_bif_export_reaches_its_function_through_bif_number() {
+        let _node = crate::boot::test_node();
         let atoms = arinsal_term::global_atoms();
         let mfa = (
             atoms.intern("erlang").expect("atom"),
@@ -916,6 +917,7 @@ mod tests {
 
     #[test]
     fn monitor_bifs_are_installed_on_their_export_entries() {
+        let _node = crate::boot::test_node();
         let entries: [(&str, u8, usize); 4] = [
             ("monitor", 2, bif!(crate::natives::bif::monitor_2)),
             ("monitor", 3, bif!(crate::natives::bif::monitor_3)),

@@ -21,8 +21,9 @@ pub struct SavedKey {
 impl SavedKey {
     /// Copy `key` out of its heap.
     pub fn new(key: Term) -> Result<Self, EtsError> {
-        let mut heap = VecHeap::new();
-        let term = copy_term(key, &mut heap)?;
+        let size = arinsal_term::size_object(key);
+        let mut heap = VecHeap::with_initial_chunk_words(size);
+        let term = arinsal_term::copy_struct(key, &mut heap, size)?;
         Ok(Self { heap, term })
     }
 
@@ -30,6 +31,22 @@ impl SavedKey {
     pub fn term(&self) -> Term {
         let _keep_live = &self.heap;
         self.term
+    }
+
+    // Port of erts/emulator/beam/erl_db_catree.c (save_iter_search_key), OTP-29.1.1.
+    pub(crate) fn save_search_key(slot: &mut Option<Self>, key: Term) -> Result<(), EtsError> {
+        if let Some(saved) = slot {
+            if key.is_pointer() && key != saved.term {
+                let size = arinsal_term::size_object(key);
+                saved.heap.reset(size);
+                saved.term = arinsal_term::copy_struct(key, &mut saved.heap, size)?;
+            } else {
+                saved.term = key;
+            }
+        } else {
+            *slot = Some(Self::new(key)?);
+        }
+        Ok(())
     }
 }
 
@@ -93,6 +110,27 @@ pub struct TreeModifyEnd {
     pub changed: usize,
     /// The one-record bound-key path returns without charging reductions.
     pub key_bound: bool,
+    pub(crate) last_erased: Option<TreeDbTerm>,
+}
+
+impl TreeModifyEnd {
+    pub(crate) fn new(key_bound: bool) -> Self {
+        Self {
+            iterations_left: TREE_SELECT_ITERATIONS,
+            resume_key: None,
+            changed: 0,
+            key_bound,
+            last_erased: None,
+        }
+    }
+
+    // Port of erts/emulator/beam/erl_db_tree.c (doit_select_delete), OTP-29.1.1.
+    pub(crate) fn free_last_erased(&mut self, counters: &flxctr::FlxCtr) {
+        if let Some(row) = self.last_erased.take() {
+            counters.add(MEM_COUNTER_ID, -(row.db_size_words() as isize));
+            drop(row);
+        }
+    }
 }
 
 impl Table {
@@ -110,14 +148,52 @@ impl Table {
         operation: SelectModify,
         continuation: Option<(Term, Term)>,
     ) -> Result<(TreeModifyEnd, Term), EtsError> {
+        let roots = match &mut self.storage {
+            Storage::Ordered(root) => (Some(root), None),
+            Storage::CATree(tree) => (None, Some(&*tree)),
+            Storage::Hash(_) => return Err(EtsError::BadArg),
+        };
+        Self::db_select_modify_tree_common(roots, self.options, program, operation, continuation)
+    }
+
+    /// Run one ordered mutation cycle using CA-tree base write locks under LCK_WRITE_REC.
+    // Port of erts/emulator/beam/erl_db_catree.c (db_select_delete_catree,
+    // db_select_replace_catree), OTP-29.1.1.
+    pub fn tree_modify_cycle_shared(
+        &self,
+        program: &MatchProgram,
+        operation: SelectModify,
+        continuation: Option<(Term, Term)>,
+    ) -> Result<(TreeModifyEnd, Term), EtsError> {
+        let Storage::CATree(tree) = &self.storage else {
+            return Err(EtsError::BadArg);
+        };
+        Self::db_select_modify_tree_common(
+            (None, Some(tree)),
+            self.options,
+            program,
+            operation,
+            continuation,
+        )
+    }
+
+    // Port of erts/emulator/beam/erl_db_tree.c (db_select_delete_tree_common,
+    // db_select_replace_tree_common), OTP-29.1.1.
+    fn db_select_modify_tree_common(
+        (root, catree): (Option<&mut TreeRoot>, Option<&CATree>),
+        options: TableOptions,
+        program: &MatchProgram,
+        operation: SelectModify,
+        continuation: Option<(Term, Term)>,
+    ) -> Result<(TreeModifyEnd, Term), EtsError> {
         if continuation.is_none()
             && operation == SelectModify::Replace
-            && !program.keeps_key(self.options.keypos)
+            && !program.keeps_key(options.keypos)
         {
             return Err(EtsError::BadArg);
         }
-        let keypos = self.options.keypos;
-        let compressed = self.options.compressed;
+        let keypos = options.keypos;
+        let compressed = options.compressed;
         let keys = if continuation.is_some() {
             TreeKeys::Unbound
         } else {
@@ -128,15 +204,7 @@ impl Table {
             None => (None, keys.end_condition(true)),
         };
         if matches!(keys, TreeKeys::Impossible) {
-            return Ok((
-                TreeModifyEnd {
-                    iterations_left: TREE_SELECT_ITERATIONS,
-                    resume_key: None,
-                    changed: 0,
-                    key_bound: false,
-                },
-                end_condition,
-            ));
+            return Ok((TreeModifyEnd::new(false), end_condition));
         }
         let bound_key = match keys {
             TreeKeys::Bound(key) => Some(key),
@@ -171,18 +239,15 @@ impl Table {
             }
             evaluate(object).map(Some)
         };
-        let mut end = match &mut self.storage {
-            Storage::Ordered(root) => root.traverse_modify(
+        let mut end = if let Some(tree) = catree {
+            tree.traverse_modify(operation, (bound_key, after, upper), visit)?
+        } else {
+            root.expect("plain ordered table root").traverse_modify(
                 keypos,
                 operation,
-                (bound_key, after),
-                |key| upper.is_none_or(|upper| cmp_partly_bound(upper, key) >= 0),
+                (bound_key, after, upper),
                 visit,
-            )?,
-            Storage::CATree(tree) => {
-                tree.traverse_modify(operation, (bound_key, after, upper), visit)?
-            }
-            Storage::Hash(_) => return Err(EtsError::BadArg),
+            )?
         };
         if after.is_some()
             && end
@@ -234,26 +299,6 @@ impl Table {
             TreeKeys::Partial { least, most } => Some(if backwards { most } else { least }),
             _ => None,
         };
-        let eligible = |key: Term| -> bool {
-            match (after, start) {
-                (Some(cursor), _) => {
-                    let order = cmp(key, cursor);
-                    if backwards {
-                        order == Ordering::Less
-                    } else {
-                        order == Ordering::Greater
-                    }
-                }
-                (None, Some(bound)) => {
-                    if backwards {
-                        cmp_partly_bound(bound, key) >= 0
-                    } else {
-                        cmp_partly_bound(bound, key) <= 0
-                    }
-                }
-                (None, None) => true,
-            }
-        };
         let mut step = |object: &StoredTerm| -> Result<bool, EtsError> {
             let key = object.key(keypos);
             if past_end_condition(end_condition, backwards, key) {
@@ -269,10 +314,10 @@ impl Table {
         };
         match &self.storage {
             Storage::Ordered(root) => {
-                Node::scan_with_stack(root, backwards, &eligible, keypos, &mut step)?;
+                Node::scan_with_stack(root, backwards, (after, start), keypos, &mut step)?;
             }
             Storage::CATree(tree) => {
-                tree.scan_where(backwards, (after, start), &eligible, &mut step)?;
+                tree.scan(backwards, (after, start), &mut step)?;
             }
             Storage::Hash(_) => return Err(EtsError::BadArg),
         }

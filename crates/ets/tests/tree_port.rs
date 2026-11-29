@@ -9,6 +9,7 @@ use arinsal_term_test_symbols as _;
 use similar_asserts::assert_eq;
 
 fn options() -> TableOptions {
+    arinsal_difftest::start_nif_test_scheduler();
     options_with(WriteConcurrency::Disabled)
 }
 
@@ -45,6 +46,7 @@ fn list(values: Vec<OwnedTerm>) -> OwnedTerm {
 }
 
 fn reference() -> Option<RefErl> {
+    arinsal_difftest::start_nif_test_scheduler();
     let erl = match RefErl::start() {
         Ok(erl) => erl,
         Err(error) => {
@@ -178,6 +180,7 @@ fn assert_reference_with_concurrency(ops: Vec<OwnedTerm>, write_concurrency: Wri
 
 #[test]
 fn avl_balance_invariant() {
+    arinsal_difftest::start_nif_test_scheduler();
     let mut registry = Registry::new();
     let tid = registry.create(options()).unwrap();
     let mut table = registry.get_mut(&tid).unwrap();
@@ -297,6 +300,7 @@ fn select_partly_bound_vs_erl() {
 
 #[test]
 fn slot_vs_erl() {
+    arinsal_difftest::start_nif_test_scheduler();
     let mut registry = Registry::new();
     let tid = registry.create(options()).unwrap();
     let mut table = registry.get_mut(&tid).unwrap();
@@ -372,6 +376,7 @@ fn slot_stack_history_and_size_vs_erl() {
 
 #[test]
 fn delete_rebalance() {
+    arinsal_difftest::start_nif_test_scheduler();
     let mut registry = Registry::new();
     let tid = registry.create(options()).unwrap();
     let mut table = registry.get_mut(&tid).unwrap();

@@ -1,8 +1,8 @@
 //! Raw ETS table-pointer access, kept at the boundary where erts stores `DbTable *` values.
 
 use crate::{OwnedTable, StoredTerm, TableLock};
-use arinsal_sched::ErtsThrPrgrLaterOp;
 use arinsal_term::Term;
+use arinsal_thr_progress::ErtsThrPrgrLaterOp;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 

@@ -134,7 +134,7 @@ fn run_deflate(
     strategy: i64,
     dict: &[u8],
 ) -> (O, Vec<u8>) {
-    let mut heap = ProcessHeap::with_words(1 << 20);
+    let mut heap = common::process_heap(1 << 20);
     let h = call_on(&mut heap, "open_nif", &[]);
     assert_eq!(
         call_on(
@@ -192,7 +192,7 @@ fn run_deflate(
 }
 
 fn run_inflate(compressed: &[u8], window: i64, dict: &[u8]) -> Vec<u8> {
-    let mut heap = ProcessHeap::with_words(1 << 20);
+    let mut heap = common::process_heap(1 << 20);
     let h = call_on(&mut heap, "open_nif", &[]);
     assert_eq!(
         call_on(
@@ -364,7 +364,7 @@ fn otp_zlib_deflate_differential() {
 
 #[test]
 fn state_and_error_behavior() {
-    let mut heap = ProcessHeap::with_words(1 << 16);
+    let mut heap = common::process_heap(1 << 16);
     let h = call_on(&mut heap, "open_nif", &[]);
     assert_eq!(
         error_reason(common::call_owned_as(
@@ -472,7 +472,7 @@ fn otp_error_reasons() {
     let O::List { elems, .. } = &expected else {
         panic!("not list")
     };
-    let mut heap = ProcessHeap::with_words(1 << 16);
+    let mut heap = common::process_heap(1 << 16);
     let h = call_on(&mut heap, "open_nif", &[]);
     assert_eq!(
         error_reason(common::call_owned_as(
@@ -552,7 +552,7 @@ fn caller_pid_controls_resources() {
         serial: 0,
         creation: 0,
     };
-    let mut heap = ProcessHeap::with_words(1 << 16);
+    let mut heap = common::process_heap(1 << 16);
     let h = common::call_owned_as(&mut heap, "open_nif", &[], Some(p1.clone())).unwrap();
     assert_eq!(
         error_reason(common::call_owned_as(
@@ -613,7 +613,7 @@ fn otp_inflate_chunk_protocol() {
             O::Nil => &[],
             _ => panic!("not trace list"),
         };
-        let mut heap = ProcessHeap::with_words(1 << 20);
+        let mut heap = common::process_heap(1 << 20);
         let h = call_on(&mut heap, "open_nif", &[]);
         assert_eq!(
             call_on(
@@ -658,7 +658,7 @@ fn otp_inflate_chunk_protocol() {
 
 #[test]
 fn direct_nif_chunk_size_edges() {
-    let mut heap = ProcessHeap::with_words(1 << 16);
+    let mut heap = common::process_heap(1 << 16);
     let h = call_on(&mut heap, "open_nif", &[]);
     assert_eq!(
         call_on(
@@ -722,7 +722,7 @@ fn direct_nif_chunk_size_edges() {
 
 #[test]
 fn stash_and_enqueue_continue() {
-    let mut heap = ProcessHeap::with_words(1 << 16);
+    let mut heap = common::process_heap(1 << 16);
     let h = call_on(&mut heap, "open_nif", &[]);
     assert_eq!(
         call_on(

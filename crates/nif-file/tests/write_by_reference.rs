@@ -13,6 +13,7 @@ mod common;
 use arinsal_etf::OwnedTerm as O;
 use arinsal_term::{MagicBin, ProcessHeap, Term, TermBuilder, from_owned, to_owned};
 use common::call_owned;
+use similar_asserts::assert_eq;
 
 const MIB: usize = 1024 * 1024;
 
@@ -56,7 +57,7 @@ fn close(heap: &mut ProcessHeap, handle: &O) {
 fn write_of_256_mib_refc_binary() {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("big");
-    let mut heap = ProcessHeap::with_words(4096);
+    let mut heap = common::process_heap(4096);
     let handle = open(&mut heap, &file);
     let data = pattern(256 * MIB);
     let (handle_term, list, offset) = {
@@ -86,7 +87,7 @@ fn write_of_256_mib_refc_binary() {
 fn write_of_resource_binary_references_its_bytes() {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("resource");
-    let mut heap = ProcessHeap::with_words(4096);
+    let mut heap = common::process_heap(4096);
     let handle = open(&mut heap, &file);
     let bytes: Arc<Vec<u8>> = Arc::new(pattern(64 * MIB + 3));
     let owner = MagicBin::new(ResourceBytes(Arc::clone(&bytes)));
@@ -135,7 +136,7 @@ fn partial_writes_continue_with_the_unwritten_remainder() {
         reader.read_to_end(&mut got).unwrap();
         got
     });
-    let mut heap = ProcessHeap::with_words(4096);
+    let mut heap = common::process_heap(4096);
     let opened = call_owned(
         &mut heap,
         "file_desc_to_ref_nif",

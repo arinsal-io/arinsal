@@ -3,8 +3,8 @@
 use super::{EtsError, StoredTerm, Term, TreeDbTerm, cmp};
 pub(super) use crate::dbterm::InsertResult;
 use crate::dbterm::{
-    DbTreeStack, Link, SlotSearch, StackStorage, join_trees, slot_search, split_tree, tree_insert,
-    tree_linkout, tree_put,
+    DbTreeStack, Link, SlotSearch, StackStorage, TreeDbHandle, join_trees, slot_search, split_tree,
+    tree_insert, tree_linkout, tree_put,
 };
 use crate::flxctr::FlxCtr;
 use crate::{MEM_COUNTER_ID, NITEMS_COUNTER_ID};
@@ -114,8 +114,7 @@ impl TreeRoot {
         &mut self,
         keypos: usize,
         operation: super::SelectModify,
-        (bound, after): (Option<Term>, Option<Term>),
-        eligible: impl Fn(Term) -> bool,
+        (bound, after, upper): (Option<Term>, Option<Term>, Option<Term>),
         evaluate: impl FnMut(&StoredTerm) -> Result<Option<crate::catree::SelectModifyAction>, EtsError>,
     ) -> Result<super::TreeModifyEnd, EtsError> {
         let counters = self
@@ -125,21 +124,18 @@ impl TreeRoot {
         let stack = self.stack.get_mut();
         self.version += 1;
         stack.reset(self.version);
-        let mut end = super::TreeModifyEnd {
-            iterations_left: super::TREE_SELECT_ITERATIONS,
-            resume_key: None,
-            changed: 0,
-            key_bound: bound.is_some(),
-        };
-        crate::dbterm::raw_select::traverse_modify(
+        let mut end = super::TreeModifyEnd::new(bound.is_some());
+        let result = crate::dbterm::raw_select::traverse_modify(
             (&mut self.root, stack),
             counters,
             (keypos, operation),
-            (bound, after, None),
-            eligible,
+            (bound, after, upper),
+            None,
             evaluate,
             &mut end,
-        )?;
+        );
+        end.free_last_erased(counters);
+        result?;
         Ok(end)
     }
 
@@ -253,54 +249,29 @@ impl TreeRoot {
         Ok((result, new_words))
     }
 
-    /// Hold the located record through the update, including default insertion and rollback.
-    // Port of erts/emulator/beam/erl_db_tree.c (db_lookup_dbterm_tree_common,
-    // db_finalize_dbterm_tree_common), OTP-29.1.1.
-    pub(super) fn update_dbterm<T, H: arinsal_term::HeapAlloc>(
-        &mut self,
+    /// Locate the update slot in the root protected by the table or base write lock.
+    // Port of erts/emulator/beam/erl_db_tree.c (db_lookup_dbterm_tree), OTP-29.1.1.
+    pub(super) fn db_lookup_dbterm<'a, H: arinsal_term::HeapAlloc>(
+        &'a mut self,
         key: Term,
         default: Option<Term>,
         options: &super::TableOptions,
-        base_counters: Option<&FlxCtr>,
+        base_counters: Option<&'a FlxCtr>,
         heap: &mut H,
-        update: impl FnOnce(&mut TreeDbTerm, &mut H) -> Result<(T, Option<isize>), EtsError>,
-    ) -> Result<Option<T>, EtsError> {
-        let keypos = options.keypos;
+    ) -> Result<Option<TreeDbHandle<'a>>, EtsError> {
         let counters = base_counters
             .or(self.counters.as_ref())
             .expect("the enclosing ETS table owns the counters");
-        let mut inserted = false;
-        let object = match find_node2(&mut self.root, key, keypos) {
-            Some(object) => object,
-            None => {
-                let Some(default) = default else {
-                    return Ok(None);
-                };
-                super::with_update_default(heap, keypos, key, default, |tuple| {
-                    let object = StoredTerm::copy_for_table(tuple, options.compressed, keypos, 3)?;
-                    counters.add(MEM_COUNTER_ID, object.db_size_words() as isize);
-                    tree_insert(&mut self.root, object, key, keypos, true);
-                    counters.add(NITEMS_COUNTER_ID, 1);
-                    inserted = true;
-                    self.version += 1;
-                    Ok(find_node2(&mut self.root, key, keypos)
-                        .expect("the default was just inserted"))
-                })?
-            }
-        };
-        let result = update(object, heap);
-        if inserted && result.is_err() {
-            let removed = tree_linkout(&mut self.root, key, keypos, &mut |_| true)
-                .expect("the update still holds the inserted record's lock");
-            counters.add(MEM_COUNTER_ID, -(removed.db_size_words() as isize));
-            counters.add(NITEMS_COUNTER_ID, -1);
-            self.version += 1;
-        } else if let Ok((_, Some(resized))) = &result {
-            // DB_MUST_RESIZE invalidates the static stack even when the byte size is unchanged.
-            counters.add(MEM_COUNTER_ID, *resized);
-            self.version += 1;
-        }
-        result.map(|(value, _)| Some(value))
+        let stack = self.counters.is_some().then(|| self.stack.get_mut());
+        TreeDbHandle::lookup(
+            &mut self.root,
+            key,
+            default,
+            options,
+            counters,
+            (&mut self.version, stack),
+            heap,
+        )
     }
 
     /// Unlink the object with `key` and return it.
@@ -428,18 +399,6 @@ impl TreeRoot {
     }
 }
 
-// Port of erts/emulator/beam/erl_db_tree.c (find_node2), OTP-29.1.1.
-fn find_node2(mut slot: &mut Link, key: Term, keypos: usize) -> Option<&mut TreeDbTerm> {
-    while let Some(node) = slot {
-        match cmp(key, node.key(keypos)) {
-            Ordering::Equal => return Some(node),
-            Ordering::Less => slot = &mut node.prefix.left,
-            Ordering::Greater => slot = &mut node.prefix.right,
-        }
-    }
-    None
-}
-
 /// Read access to an AVL tree of `TreeDbTerm` blocks.
 pub(super) struct Node;
 
@@ -501,20 +460,35 @@ impl Node {
     pub(super) fn scan_with_stack<F>(
         root: &TreeRoot,
         reverse: bool,
-        eligible: &dyn Fn(Term) -> bool,
+        (after, partial): (Option<Term>, Option<Term>),
         keypos: usize,
         visit: &mut F,
     ) -> Result<bool, EtsError>
     where
         F: FnMut(&StoredTerm) -> Result<bool, EtsError>,
     {
+        let mut last_key = after;
         if let Some(mut stack) = root.stack.try_lock() {
             stack.reset(root.version);
-            Self::scan_with_stack_using(root, &mut stack, reverse, eligible, keypos, visit)
+            Self::scan_with_stack_using(
+                root,
+                &mut stack,
+                reverse,
+                (&mut last_key, partial),
+                keypos,
+                visit,
+            )
         } else {
             let mut stack = DbTreeStack::new();
             stack.reset(root.version);
-            Self::scan_with_stack_using(root, &mut stack, reverse, eligible, keypos, visit)
+            Self::scan_with_stack_using(
+                root,
+                &mut stack,
+                reverse,
+                (&mut last_key, partial),
+                keypos,
+                visit,
+            )
         }
     }
 
@@ -522,32 +496,41 @@ impl Node {
         root: &TreeRoot,
         stack: &mut DbTreeStack<S>,
         reverse: bool,
-        eligible: &dyn Fn(Term) -> bool,
+        (last_key, partial): (&mut Option<Term>, Option<Term>),
         keypos: usize,
         visit: &mut F,
     ) -> Result<bool, EtsError>
     where
         F: FnMut(&StoredTerm) -> Result<bool, EtsError>,
     {
-        let Some(mut current) = stack.find_first_eligible(root.link(), reverse, keypos, eligible)
-        else {
-            return Ok(false);
+        let root = root.link();
+        let step = if reverse {
+            DbTreeStack::find_prev
+        } else {
+            DbTreeStack::find_next
         };
-        loop {
+        if let Some(bound) = partial {
+            *last_key = stack.find_from_partly_bound(root, bound, !reverse, keypos);
+        }
+        let mut next = if let Some(key) = *last_key {
+            step(stack, root, key, keypos)
+        } else {
+            if reverse {
+                stack.push_right_spine(root);
+            } else {
+                stack.push_left_spine(root);
+            }
+            stack.top(root)
+        };
+        while let Some(current) = next {
+            let key = current.key(keypos);
+            *last_key = Some(key);
+            next = step(stack, root, key, keypos);
             if visit(&current.data)? {
                 return Ok(true);
             }
-            let key = current.key(keypos);
-            let next = if reverse {
-                stack.find_prev(root.link(), key, keypos)
-            } else {
-                stack.find_next(root.link(), key, keypos)
-            };
-            let Some(next) = next else {
-                return Ok(false);
-            };
-            current = next;
         }
+        Ok(false)
     }
 
     /// Check the balance factors against the subtree heights, and the number of objects.
@@ -609,6 +592,7 @@ mod tests {
     /// the in-order sequence, and `slot_search` agrees with the sequence from any stack state.
     #[test]
     fn avl_operations_match_a_sorted_set() {
+        let _registration = arinsal_difftest::register_ets_test_thread();
         let mut heap = VecHeap::new();
         let mut rng = Lcg(7);
         let mut tree = TreeRoot::new();
@@ -652,6 +636,7 @@ mod tests {
     /// Splitting a tree and joining the halves again gives back the same sequence in a valid tree.
     #[test]
     fn split_and_join_round_trip() {
+        let _registration = arinsal_difftest::register_ets_test_thread();
         let mut heap = VecHeap::new();
         for size in [2_i64, 3, 10, 100, 777] {
             let mut tree = TreeRoot::new();

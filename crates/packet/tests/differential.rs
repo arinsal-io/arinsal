@@ -189,6 +189,7 @@ fn data(kind: usize, i: usize, seed: &mut u64) -> Vec<u8> {
 
 #[test]
 fn differential_otp_29_generated() {
+    arinsal_difftest::start_test_allocators();
     let reference = match RefErl::shared() {
         Ok(value) => value,
         Err(RefError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -246,6 +247,7 @@ fn differential_otp_29_generated() {
 
 #[test]
 fn registry_and_option_validation() {
+    arinsal_difftest::start_test_allocators();
     for args in [
         [
             atom("raw"),
@@ -302,6 +304,7 @@ fn http_stream_state() {
 
 #[test]
 fn differential_random_frames() {
+    arinsal_difftest::start_test_allocators();
     let reference = match RefErl::shared() {
         Ok(value) => value,
         Err(RefError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {

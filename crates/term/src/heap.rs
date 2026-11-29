@@ -1843,8 +1843,10 @@ pub struct NativeAbi {
     /// `c_p->flags`: the [`pflags`] `F_*` bits. Written only by the thread that holds the
     /// process (erts changes `p->flags` with the main lock held).
     pub flags: u32,
-    /// `rcount` and `schedule_count` (erts 128..133).
-    pub _pad_128_133: [u8; 5],
+    /// Active suspends of the process (`Process.rcount`).
+    pub rcount: u32,
+    /// `schedule_count`.
+    pub _pad_132_133: u8,
     /// Current function arity.
     pub arity: u8,
     /// `p->max_arg_reg`: length of `arg_reg` (6 while it is `def_arg_reg`).
@@ -1859,18 +1861,33 @@ pub struct NativeAbi {
     pub heap: *mut u64,
     /// Young heap end.
     pub hend: *mut u64,
-    /// `abandoned_heap`, `heap_sz`, `min_heap_size`, `min_vheap_size`, `max_heap_size`.
-    pub _pad_208_248: [u8; 40],
+    /// `abandoned_heap` and `heap_sz`.
+    pub _pad_208_224: [u8; 16],
+    /// Minimum young heap size in words.
+    pub min_heap_size: usize,
+    /// `min_vheap_size`.
+    pub _pad_232_240: [u8; 8],
+    /// Maximum heap size in machine words with the three `MAX_HEAP_SIZE_*` flags.
+    // Port of erts/emulator/beam/erl_process.h (`Process.max_heap_size`), OTP-29.1.1.
+    pub max_heap_size: u64,
     /// Next instruction or native code pointer.
     pub i: *const core::ffi::c_void,
     /// Number of active catch tags in the process stack.
     pub catches: usize,
-    /// `return_trace_frames`, `reds`, `group_leader`.
-    pub _pad_264_288: [u8; 24],
+    /// Active return and exception trace frames on the process stack.
+    // Port of erts/emulator/beam/erl_process.h (`Process.return_trace_frames`), OTP-29.1.1.
+    pub return_trace_frames: isize,
+    /// Reductions executed by this process across scheduler slices.
+    // Port of erts/emulator/beam/erl_process.h (`Process.reds`), OTP-29.1.1.
+    pub reds: u64,
+    /// `group_leader`.
+    pub _pad_280_288: [u8; 8],
     /// Saved stacktrace term word (`c_p->ftrace`).
     pub ftrace: u64,
-    /// `next`, `uniq`.
-    pub _pad_296_312: [u8; 16],
+    /// `next`.
+    pub _pad_296_304: [u8; 8],
+    /// Process-local counter shared by unlink IDs and priority-message markers.
+    pub uniq: i64,
     /// `p->sig_qs`: inner and middle queues. `save` is at offset 328.
     pub sig_qs: ErtsSignalPrivQueues,
     /// `bif_timers`, `dictionary`, `seq_trace_*`, `u`.
@@ -1881,8 +1898,12 @@ pub struct NativeAbi {
     pub _pad_472_480: [u8; 8],
     /// `p->static_flags`.
     pub static_flags: u8,
-    /// `gen_gcs`, `max_gen_gcs` and alignment padding.
-    pub _pad_481_488: [u8; 7],
+    /// The rest of `static_flags`.
+    pub _pad_481_484: [u8; 3],
+    /// Generational collections since the most recent full sweep.
+    pub gen_gcs: u16,
+    /// Generational collections allowed between full sweeps.
+    pub max_gen_gcs: u16,
     /// First heap address safe for destructive tuple updates.
     pub high_water: *mut u64,
     /// `old_hend`/`old_htop`/`old_heap`.
@@ -1929,7 +1950,8 @@ impl Default for NativeAbi {
             exc: crate::exc::ExcFields::default(),
             fcalls: 0,
             flags: 0,
-            _pad_128_133: [0; 5],
+            rcount: 0,
+            _pad_132_133: 0,
             arity: 0,
             max_arg_reg: 6,
             _pad_135: 0,
@@ -1937,18 +1959,26 @@ impl Default for NativeAbi {
             def_arg_reg: [Term::NIL; 6],
             heap: std::ptr::null_mut(),
             hend: std::ptr::null_mut(),
-            _pad_208_248: [0; 40],
+            _pad_208_224: [0; 16],
+            min_heap_size: 233,
+            _pad_232_240: [0; 8],
+            max_heap_size: 0,
             i: std::ptr::null(),
             catches: 0,
-            _pad_264_288: [0; 24],
+            return_trace_frames: 0,
+            reds: 0,
+            _pad_280_288: [0; 8],
             ftrace: 0,
-            _pad_296_312: [0; 16],
+            _pad_296_304: [0; 8],
+            uniq: 0,
             sig_qs: ErtsSignalPrivQueues::default(),
             _pad_400_464: [0; 64],
             current: std::ptr::null(),
             _pad_472_480: [0; 8],
             static_flags: 0,
-            _pad_481_488: [0; 7],
+            _pad_481_484: [0; 3],
+            gen_gcs: 0,
+            max_gen_gcs: u16::MAX,
             high_water: std::ptr::null_mut(),
             _pad_496_520: [0; 24],
             off_heap: ErlOffHeap::default(),
@@ -1967,6 +1997,9 @@ impl Default for NativeAbi {
 
 // erts 29.1.1 x86_64 `struct process` (gdb `ptype /o`, `erl +JDdump true` `[r13+N]`).
 const _: () = assert!(std::mem::size_of::<NativeAbi>() == 768);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, min_heap_size) == 224);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, gen_gcs) == 484);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, max_gen_gcs) == 486);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, self_pid) == 0);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, htop) == 80);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, stop) == 88);
@@ -1974,18 +2007,23 @@ const _: () = assert!(std::mem::offset_of!(NativeAbi, frame_pointer) == 96);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, exc) == 104);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, fcalls) == 120);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, flags) == 124);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, rcount) == 128);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, arity) == 133);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, heap) == 192);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, hend) == 200);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, i) == 248);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, catches) == 256);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, return_trace_frames) == 264);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, reds) == 272);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, ftrace) == 288);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, uniq) == 304);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, current) == 464);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, static_flags) == 480);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, high_water) == 488);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, max_arg_reg) == 134);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, arg_reg) == 136);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, def_arg_reg) == 144);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, max_heap_size) == 240);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, sig_qs) == 312);
 const _: () = assert!(std::mem::offset_of!(ErtsSignalPrivQueues, save) == 16);
 const _: () = assert!(std::mem::size_of::<ErtsSignalPrivQueues>() == 88);
@@ -2008,9 +2046,6 @@ pub struct ProcessHeap {
     pub(crate) words: WordBlock,
     pub(crate) old_words: WordBlock,
     pub(crate) old_htop: usize,
-    pub(crate) min_heap_size: u32,
-    pub(crate) fullsweep_after: u16,
-    pub(crate) minor_since_major: u16,
     /// Allocator index of the scheduler thread running this process, set for the span of one
     /// run; [`NO_ALLOC_IX`] otherwise, when allocations read it from thread-local storage.
     pub(crate) alloc_ix: u16,
@@ -2355,6 +2390,8 @@ impl ProcessHeap {
                 high_water: base,
                 fcalls,
                 arity,
+                // erl_process.c:12562 (erl_create_process), OTP-29.1.1.
+                min_heap_size,
                 // erl_process.c:12606 (`p->bin_vheap_sz = p->min_vheap_size`).
                 bin_vheap_sz: min_vheap_size,
                 ..NativeAbi::default()
@@ -2362,9 +2399,6 @@ impl ProcessHeap {
             words: block,
             old_words: WordBlock::default(),
             old_htop: 0,
-            min_heap_size: u32::try_from(min_heap_size).unwrap_or(u32::MAX),
-            fullsweep_after: u16::MAX,
-            minor_since_major: 0,
             alloc_ix: NO_ALLOC_IX,
             bin_vheap: 0,
             bif_hidden_words: 0,
@@ -2396,9 +2430,6 @@ impl ProcessHeap {
             words: WordBlock::default(),
             old_words: WordBlock::default(),
             old_htop: 0,
-            min_heap_size: 233,
-            fullsweep_after: u16::MAX,
-            minor_since_major: 0,
             alloc_ix: NO_ALLOC_IX,
             bin_vheap: 0,
             bif_hidden_words: 0,
@@ -7245,6 +7276,7 @@ mod heap_block_tests {
 
     #[test]
     fn clear_for_exit_releases_heap_storage_and_preserves_the_process_prefix() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         // Port of erts/emulator/beam/erl_process.c:13394 (delete_process) and
         // erl_gc.c:2101 (erts_deallocate_young_generation): heap ownership ends, while the
         // process prefix remains available to the post-exit scheduler path.
@@ -7278,6 +7310,7 @@ mod heap_block_tests {
 
     #[test]
     fn clear_for_exit_frees_the_temporary_heap_fragment_of_an_abandoned_generation() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = ProcessHeap::with_words(64);
         heap.delay_collection(1);
         assert!(!heap.abandoned_heap.is_empty());
@@ -7305,6 +7338,7 @@ mod heap_block_tests {
 
     #[test]
     fn temporary_factory_grows_and_keeps_prior_terms_stable() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = TemporaryHeapFactory::new();
         let first = TermBuilder::new(&mut heap)
             .tuple(&[Term::small(17).unwrap()])
@@ -7375,6 +7409,7 @@ mod heap_block_tests {
 
     #[test]
     fn realloc_preserves_the_user_prefix_and_can_shrink() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = ProcessHeap::with_words(64);
         assert!(heap.old_words.is_empty());
         heap.words.words_mut()[0] = 0x1111;
@@ -7393,6 +7428,7 @@ mod heap_block_tests {
 
     #[test]
     fn heap_fragment_reuses_hallocx_extra_words() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = ProcessHeap::with_words(1);
         let first = heap.heap_fragment_with_extra(2, 200);
         let second = heap.heap_fragment_with_extra(3, 200);

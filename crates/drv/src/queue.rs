@@ -264,6 +264,7 @@ impl IoQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use similar_asserts::assert_eq;
 
     /// A one-segment vector over `bin`.
     fn vector(
@@ -295,6 +296,7 @@ mod tests {
 
     #[test]
     fn enq_push_and_deq_follow_erts() {
+        crate::start_test_allocators();
         let bin = binary::from_bytes(b"abcdef");
         let (mut iov, mut binv) = (
             SysIOVec {
@@ -326,6 +328,7 @@ mod tests {
 
     #[test]
     fn missing_binary_is_copied() {
+        crate::start_test_allocators();
         let mut data = *b"xyz";
         let mut iov = SysIOVec {
             iov_base: data.as_mut_ptr().cast(),

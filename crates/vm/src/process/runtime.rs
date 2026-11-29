@@ -223,11 +223,13 @@ impl Runtime {
             // erts_resume_paused_proc_timer clears common.timer and immediately sets it again;
             // the receive timeout position tracks that new timer for later waits.
             let timeout_pos = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-                let timer = process
+                let probe = process
                     .signal_probe()
-                    .expect("a live suspended process has its signal probe")
-                    .receive_timer();
-                arinsal_sched::erts_set_proc_timer_uword(timer, pid, esdp, left)
+                    .copied()
+                    .expect("a live suspended process has its signal probe");
+                esdp.with_c_p(&probe, process, |_, ctx| {
+                    ctx.erts_set_proc_timer_uword(left)
+                })
             })
             .expect("a suspended process resumes on a scheduler thread");
             if let Some(timeout_pos) = timeout_pos {

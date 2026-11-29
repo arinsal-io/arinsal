@@ -12,24 +12,13 @@
 
 mod raw;
 
-use std::pin::Pin;
+use std::{cell::Cell, pin::Pin};
 
 pub use raw::TWheelTimer;
 use raw::{Sentinel, TimerPtr};
 
-/// Scheduler data passed to each timeout callback while `erts_bump_timers` walks the wheel.
-// Port of erts/emulator/beam/time.c (`timeout_timer`), OTP-29.1.1.
-pub trait TimeoutContext {
-    /// Runs the service timeout while the wheel is walking the timer's slot.
-    fn timeout(&mut self, wheel: &mut TimerWheel, arg: *mut ());
-}
-
-#[cfg(test)]
-impl TimeoutContext for () {
-    fn timeout(&mut self, _wheel: &mut TimerWheel, _arg: *mut ()) {}
-}
-
-pub type TimeoutProc = fn(&mut TimerWheel, &mut dyn TimeoutContext, *mut ());
+/// `ErlTimeoutProc`: a timer callback receives the argument stored in its node.
+pub type TimeoutProc = fn(*mut ());
 
 const SOON_WHEEL_BITS: u32 = 14;
 const LATER_WHEEL_BITS: u32 = 14;
@@ -65,37 +54,36 @@ const CLKTCKS_WEEK: i64 = 7 * 60 * 60 * 24 * 1000;
 /// (`ERTS_TIMER_WHEEL_MSEC`); erl_hl_timer.c keeps longer timers in its own tree.
 pub const TIMER_WHEEL_MSEC: i64 = (LATER_WHEEL_SIZE as i64) * (SOON_WHEEL_SIZE as i64) / 2;
 
-#[derive(Clone, Copy)]
 struct SoonState {
-    min_tpos: i64,
-    nto: usize,
+    min_tpos: Cell<i64>,
+    nto: Cell<usize>,
 }
 
-#[derive(Clone, Copy)]
 struct LaterState {
-    min_tpos: i64,
-    min_tpos_slot: i32,
-    pos: i64,
-    nto: usize,
+    min_tpos: Cell<i64>,
+    min_tpos_slot: Cell<i32>,
+    pos: Cell<i64>,
+    nto: Cell<usize>,
 }
 
 /// One scheduler's timer wheel (`ErtsTimerWheel`).
+/// Timer callbacks may set timers on this wheel through the owning scheduler data.
 pub struct TimerWheel {
     /// `slots`: the at-once slot, then the soon wheel, then the later wheel; `w(slot)` indexes
     /// it from `ERTS_TW_SLOT_AT_ONCE` as `tiw->w` does.
-    slots: Box<[Option<TimerPtr>]>,
-    scnt: [isize; SCNT_SIZE],
-    bump_scnt: [isize; SCNT_SIZE],
-    pos: i64,
-    nto: usize,
-    at_once_nto: usize,
+    slots: Box<[Cell<Option<TimerPtr>>]>,
+    scnt: [Cell<isize>; SCNT_SIZE],
+    bump_scnt: [Cell<isize>; SCNT_SIZE],
+    pos: Cell<i64>,
+    nto: Cell<usize>,
+    at_once_nto: Cell<usize>,
     soon: SoonState,
     later: LaterState,
-    yield_slot: i32,
-    yield_slots_left: i32,
+    yield_slot: Cell<i32>,
+    yield_slots_left: Cell<i32>,
     sentinel: Sentinel,
-    true_next_timeout_time: bool,
-    next_timeout_pos: i64,
+    true_next_timeout_time: Cell<bool>,
+    next_timeout_pos: Cell<i64>,
 }
 
 /// Where a bump enters its loop: from the top, or at the point a yield left it.
@@ -123,7 +111,7 @@ fn scnt_wheel_next(
     leftp: &mut i32,
     posp: Option<&mut i64>,
     sixp: Option<&mut usize>,
-    scnt: &[isize; SCNT_SIZE],
+    scnt: &[Cell<isize>; SCNT_SIZE],
     first_slot: i32,
     end_slot: i32,
     slot_sz: i64,
@@ -137,7 +125,7 @@ fn scnt_wheel_next(
         slot = first_slot;
     }
     let mut ix = slot >> SCNT_BITS;
-    while scnt[ix as usize] == 0 && left > 0 {
+    while scnt[ix as usize].get() == 0 && left > 0 {
         let old_slot = slot;
         ix += 1;
         slot = ix << SCNT_BITS;
@@ -170,7 +158,7 @@ fn scnt_soon_wheel_next(
     left: &mut i32,
     pos: Option<&mut i64>,
     six: Option<&mut usize>,
-    scnt: &[isize; SCNT_SIZE],
+    scnt: &[Cell<isize>; SCNT_SIZE],
 ) {
     scnt_wheel_next(
         slot,
@@ -189,7 +177,7 @@ fn scnt_later_wheel_next(
     left: &mut i32,
     pos: Option<&mut i64>,
     six: Option<&mut usize>,
-    scnt: &[isize; SCNT_SIZE],
+    scnt: &[Cell<isize>; SCNT_SIZE],
 ) {
     scnt_wheel_next(
         slot,
@@ -218,85 +206,88 @@ impl TimerWheel {
     /// current monotonic time in clock ticks.
     pub fn new(pos: i64) -> Self {
         Self {
-            slots: vec![None; (1 + SOON_WHEEL_SIZE + LATER_WHEEL_SIZE) as usize].into_boxed_slice(),
-            scnt: [0; SCNT_SIZE],
-            bump_scnt: [0; SCNT_SIZE],
-            pos,
-            nto: 0,
-            at_once_nto: 0,
+            slots: vec![Cell::new(None); (1 + SOON_WHEEL_SIZE + LATER_WHEEL_SIZE) as usize]
+                .into_boxed_slice(),
+            scnt: [const { Cell::new(0) }; SCNT_SIZE],
+            bump_scnt: [const { Cell::new(0) }; SCNT_SIZE],
+            pos: Cell::new(pos),
+            nto: Cell::new(0),
+            at_once_nto: Cell::new(0),
             soon: SoonState {
-                min_tpos: MAX_CLKTCKS,
-                nto: 0,
+                min_tpos: Cell::new(MAX_CLKTCKS),
+                nto: Cell::new(0),
             },
             later: LaterState {
-                min_tpos: MAX_CLKTCKS,
-                min_tpos_slot: LATER_WHEEL_END_SLOT,
-                pos: (pos + i64::from(SOON_WHEEL_SIZE)) & LATER_WHEEL_POS_MASK,
-                nto: 0,
+                min_tpos: Cell::new(MAX_CLKTCKS),
+                min_tpos_slot: Cell::new(LATER_WHEEL_END_SLOT),
+                pos: Cell::new((pos + i64::from(SOON_WHEEL_SIZE)) & LATER_WHEEL_POS_MASK),
+                nto: Cell::new(0),
             },
-            yield_slot: SLOT_INACTIVE,
-            yield_slots_left: 0,
+            yield_slot: Cell::new(SLOT_INACTIVE),
+            yield_slots_left: Cell::new(0),
             sentinel: Sentinel::new(),
-            true_next_timeout_time: false,
-            next_timeout_pos: pos + CLKTCKS_WEEK,
+            true_next_timeout_time: Cell::new(false),
+            next_timeout_pos: Cell::new(pos + CLKTCKS_WEEK),
         }
     }
 
     fn w(&self, slot: i32) -> Option<TimerPtr> {
-        self.slots[(slot + 1) as usize]
+        self.slots[(slot + 1) as usize].get()
     }
 
-    fn set_w(&mut self, slot: i32, timer: Option<TimerPtr>) {
-        self.slots[(slot + 1) as usize] = timer;
+    fn set_w(&self, slot: i32, timer: Option<TimerPtr>) {
+        self.slots[(slot + 1) as usize].set(timer);
     }
 
     /// The cached next timeout time (`erts_next_timeout_time` on the reference from
     /// `erts_get_next_timeout_reference`).
     pub fn next_timeout_time(&self) -> i64 {
-        self.next_timeout_pos
+        self.next_timeout_pos.get()
     }
 
     /// Port of erts/emulator/beam/time.c (erts_check_next_timeout_time), OTP-29.1.1. `clock`
     /// reads the monotonic time in clock ticks; it is read only when the wheel is empty.
-    pub fn check_next_timeout_time(&mut self, clock: impl FnOnce() -> i64) -> i64 {
-        if self.true_next_timeout_time {
-            return self.next_timeout_pos;
+    pub fn check_next_timeout_time(&self, clock: impl FnOnce() -> i64) -> i64 {
+        if self.true_next_timeout_time.get() {
+            return self.next_timeout_pos.get();
         }
-        if self.next_timeout_pos > self.pos + i64::from(SOON_WHEEL_SIZE) {
-            return self.next_timeout_pos;
+        if self.next_timeout_pos.get() > self.pos.get() + i64::from(SOON_WHEEL_SIZE) {
+            return self.next_timeout_pos.get();
         }
         self.find_next_timeout(clock)
     }
 
     // Port of erts/emulator/beam/time.c (find_next_timeout), OTP-29.1.1: an empty wheel moves
     // to the current time, read from `clock`.
-    fn find_next_timeout(&mut self, clock: impl FnOnce() -> i64) -> i64 {
+    fn find_next_timeout(&self, clock: impl FnOnce() -> i64) -> i64 {
         let mut true_min_timeout = false;
         let mut min_timeout_pos;
-        debug_assert_eq!(self.at_once_nto, 0);
-        debug_assert_eq!(self.nto, self.soon.nto + self.later.nto);
-        debug_assert_eq!(self.yield_slot, SLOT_INACTIVE);
+        debug_assert_eq!(self.at_once_nto.get(), 0);
+        debug_assert_eq!(self.nto.get(), self.soon.nto.get() + self.later.nto.get());
+        debug_assert_eq!(self.yield_slot.get(), SLOT_INACTIVE);
 
         'done: {
-            if self.nto == 0 {
+            if self.nto.get() == 0 {
                 let curr = clock();
-                self.pos = curr;
+                self.pos.set(curr);
                 min_timeout_pos = curr;
-                self.later.pos = (curr + i64::from(SOON_WHEEL_SIZE)) & LATER_WHEEL_POS_MASK;
+                self.later
+                    .pos
+                    .set((curr + i64::from(SOON_WHEEL_SIZE)) & LATER_WHEEL_POS_MASK);
                 min_timeout_pos += CLKTCKS_WEEK;
                 break 'done;
             }
 
-            if self.soon.nto == 0 {
+            if self.soon.nto.get() == 0 {
                 // Search the later wheel.
-                let min_tpos = self.later.min_tpos & LATER_WHEEL_POS_MASK;
+                let min_tpos = self.later.min_tpos.get() & LATER_WHEEL_POS_MASK;
                 let mut tpos;
                 let mut slots;
-                if min_tpos <= self.later.pos {
-                    tpos = self.later.pos;
+                if min_tpos <= self.later.pos.get() {
+                    tpos = self.later.pos.get();
                     slots = LATER_WHEEL_SIZE;
                 } else {
-                    let tmp = (min_tpos - self.later.pos) / LATER_WHEEL_SLOT_SIZE;
+                    let tmp = (min_tpos - self.later.pos.get()) / LATER_WHEEL_SLOT_SIZE;
                     if tmp >= i64::from(LATER_WHEEL_SIZE) {
                         // Pre-timeout for the move from the later to the soon wheel.
                         min_timeout_pos = min_tpos - LATER_WHEEL_SLOT_SIZE;
@@ -313,18 +304,18 @@ impl TimerWheel {
                 } else {
                     scnt_later_wheel_next(&mut slot, &mut slots, Some(&mut tpos), None, &self.scnt);
                 }
-                self.later.min_tpos = tpos;
-                self.later.min_tpos_slot = slot;
+                self.later.min_tpos.set(tpos);
+                self.later.min_tpos_slot.set(slot);
                 debug_assert_eq!(slot, later_slot(tpos));
                 min_timeout_pos = tpos - LATER_WHEEL_SLOT_SIZE;
             } else {
                 // Search the soon wheel.
-                min_timeout_pos = self.pos + i64::from(SOON_WHEEL_SIZE);
+                min_timeout_pos = self.pos.get() + i64::from(SOON_WHEEL_SIZE);
 
                 // Two later wheel slots can trigger timeouts before the soon wheel does.
-                if self.later.min_tpos <= self.later.pos + 2 * LATER_WHEEL_SLOT_SIZE {
-                    let mut tpos = self.later.pos - LATER_WHEEL_SLOT_SIZE;
-                    let mut fslot = later_slot(self.later.pos);
+                if self.later.min_tpos.get() <= self.later.pos.get() + 2 * LATER_WHEEL_SLOT_SIZE {
+                    let mut tpos = self.later.pos.get() - LATER_WHEEL_SLOT_SIZE;
+                    let mut fslot = later_slot(self.later.pos.get());
                     if self.w(fslot).is_some() {
                         min_timeout_pos = tpos;
                     } else {
@@ -343,14 +334,14 @@ impl TimerWheel {
 
                 let mut tpos;
                 let mut slots;
-                if self.soon.min_tpos <= self.pos {
-                    tpos = self.pos;
+                if self.soon.min_tpos.get() <= self.pos.get() {
+                    tpos = self.pos.get();
                     slots = SOON_WHEEL_SIZE;
                 } else {
-                    let tmp = self.soon.min_tpos - self.pos;
+                    let tmp = self.soon.min_tpos.get() - self.pos.get();
                     debug_assert!(tmp < i64::from(SOON_WHEEL_SIZE));
                     slots = SOON_WHEEL_SIZE - tmp as i32;
-                    tpos = self.soon.min_tpos;
+                    tpos = self.soon.min_tpos.get();
                 }
                 let mut slot = soon_slot(tpos);
                 // Find the next non-empty slot.
@@ -362,25 +353,25 @@ impl TimerWheel {
                     }
                     scnt_soon_wheel_next(&mut slot, &mut slots, Some(&mut tpos), None, &self.scnt);
                 }
-                self.soon.min_tpos = min_timeout_pos;
+                self.soon.min_tpos.set(min_timeout_pos);
                 true_min_timeout = true;
             }
         }
 
         // A timeout further away than a week is never exposed (poll() and friends take a
         // limited timeout); the scheduler then rechecks once a week.
-        let timeout_pos_limit = self.pos + CLKTCKS_WEEK;
+        let timeout_pos_limit = self.pos.get() + CLKTCKS_WEEK;
         if min_timeout_pos > timeout_pos_limit {
             min_timeout_pos = timeout_pos_limit;
             true_min_timeout = false;
         }
-        self.next_timeout_pos = min_timeout_pos;
-        self.true_next_timeout_time = true_min_timeout;
+        self.next_timeout_pos.set(min_timeout_pos);
+        self.true_next_timeout_time.set(true_min_timeout);
         min_timeout_pos
     }
 
     // Port of erts/emulator/beam/time.c (insert_timer_into_slot), OTP-29.1.1.
-    fn insert_timer_into_slot(&mut self, slot: i32, p: TimerPtr) {
+    fn insert_timer_into_slot(&self, slot: i32, p: TimerPtr) {
         debug_assert!((SLOT_AT_ONCE..LATER_WHEEL_END_SLOT).contains(&slot));
         p.set_slot(slot);
         match self.w(slot) {
@@ -398,30 +389,30 @@ impl TimerWheel {
             }
         }
         if slot == SLOT_AT_ONCE {
-            self.at_once_nto += 1;
+            self.at_once_nto.update(|n| n + 1);
         } else {
             let tpos = p.timeout_pos();
             if slot < SOON_WHEEL_END_SLOT {
-                debug_assert!(tpos < self.pos + i64::from(SOON_WHEEL_SIZE));
-                self.soon.nto += 1;
-                if self.soon.min_tpos > tpos {
-                    self.soon.min_tpos = tpos;
+                debug_assert!(tpos < self.pos.get() + i64::from(SOON_WHEEL_SIZE));
+                self.soon.nto.update(|n| n + 1);
+                if self.soon.min_tpos.get() > tpos {
+                    self.soon.min_tpos.set(tpos);
                 }
             } else {
-                debug_assert!(tpos >= self.pos + i64::from(SOON_WHEEL_SIZE));
-                self.later.nto += 1;
-                if self.later.min_tpos > tpos {
-                    self.later.min_tpos = tpos;
-                    self.later.min_tpos_slot = slot;
+                debug_assert!(tpos >= self.pos.get() + i64::from(SOON_WHEEL_SIZE));
+                self.later.nto.update(|n| n + 1);
+                if self.later.min_tpos.get() > tpos {
+                    self.later.min_tpos.set(tpos);
+                    self.later.min_tpos_slot.set(slot);
                 }
             }
-            self.scnt[scnt_get_ix(slot)] += 1;
+            self.scnt[scnt_get_ix(slot)].update(|n| n + 1);
         }
     }
 
     // Port of erts/emulator/beam/time.c (remove_timer), OTP-29.1.1. The timer is in the
     // circular list of its slot, or of the sentinel while its slot is being triggered.
-    fn remove_timer(&mut self, p: TimerPtr) {
+    fn remove_timer(&self, p: TimerPtr) {
         let slot = p.slot();
         debug_assert!((SLOT_AT_ONCE..LATER_WHEEL_END_SLOT).contains(&slot));
         let empty_slot = if p.next() == p {
@@ -438,34 +429,39 @@ impl TimerWheel {
             false
         };
         if slot == SLOT_AT_ONCE {
-            debug_assert!(self.at_once_nto > 0);
-            self.at_once_nto -= 1;
+            debug_assert!(self.at_once_nto.get() > 0);
+            self.at_once_nto.update(|n| n - 1);
         } else {
-            self.scnt[scnt_get_ix(slot)] -= 1;
-            debug_assert!(self.scnt[scnt_get_ix(slot)] >= 0);
+            self.scnt[scnt_get_ix(slot)].update(|n| n - 1);
+            debug_assert!(self.scnt[scnt_get_ix(slot)].get() >= 0);
             if slot < SOON_WHEEL_END_SLOT {
                 if empty_slot
-                    && self.true_next_timeout_time
-                    && p.timeout_pos() == self.next_timeout_pos
-                    && self.yield_slot == SLOT_INACTIVE
+                    && self.true_next_timeout_time.get()
+                    && p.timeout_pos() == self.next_timeout_pos.get()
+                    && self.yield_slot.get() == SLOT_INACTIVE
                 {
-                    self.true_next_timeout_time = false;
+                    self.true_next_timeout_time.set(false);
                 }
-                self.soon.nto -= 1;
-                if self.soon.nto == 0 {
-                    self.soon.min_tpos = MAX_CLKTCKS;
+                self.soon.nto.update(|n| n - 1);
+                if self.soon.nto.get() == 0 {
+                    self.soon.min_tpos.set(MAX_CLKTCKS);
                 }
             } else {
-                if empty_slot && self.true_next_timeout_time && self.later.min_tpos_slot == slot {
-                    let tpos = (self.later.min_tpos & LATER_WHEEL_POS_MASK) - LATER_WHEEL_SLOT_SIZE;
-                    if tpos == self.next_timeout_pos && self.yield_slot == SLOT_INACTIVE {
-                        self.true_next_timeout_time = false;
+                if empty_slot
+                    && self.true_next_timeout_time.get()
+                    && self.later.min_tpos_slot.get() == slot
+                {
+                    let tpos =
+                        (self.later.min_tpos.get() & LATER_WHEEL_POS_MASK) - LATER_WHEEL_SLOT_SIZE;
+                    if tpos == self.next_timeout_pos.get() && self.yield_slot.get() == SLOT_INACTIVE
+                    {
+                        self.true_next_timeout_time.set(false);
                     }
                 }
-                self.later.nto -= 1;
-                if self.later.nto == 0 {
-                    self.later.min_tpos = MAX_CLKTCKS;
-                    self.later.min_tpos_slot = LATER_WHEEL_END_SLOT;
+                self.later.nto.update(|n| n - 1);
+                if self.later.nto.get() == 0 {
+                    self.later.min_tpos.set(MAX_CLKTCKS);
+                    self.later.min_tpos_slot.set(LATER_WHEEL_END_SLOT);
                 }
             }
         }
@@ -473,14 +469,14 @@ impl TimerWheel {
     }
 
     // Port of erts/emulator/beam/time.c (timeout_timer), OTP-29.1.1.
-    fn timeout_timer(&mut self, p: TimerPtr, esdp: &mut dyn TimeoutContext) {
+    fn timeout_timer(p: TimerPtr) {
         let (timeout, arg) = p.deactivate();
-        timeout(self, esdp, arg);
+        timeout(arg);
     }
 
     /// Moves the circular list of `slot`, minus its head `p`, onto the sentinel; `p` is then
     /// processed first (erts_bump_timers / bump_later_wheel).
-    fn slot_to_sentinel(&mut self, slot: i32, p: TimerPtr) {
+    fn slot_to_sentinel(&self, slot: i32, p: TimerPtr) {
         let sentinel = self.sentinel.ptr();
         if p.next() == p {
             debug_assert!(sentinel.next() == sentinel && sentinel.prev() == sentinel);
@@ -495,7 +491,7 @@ impl TimerWheel {
 
     /// The next timer on the sentinel, or `None` when the triggered slot is done. `Err(())`
     /// when the yield limit is reached first (`yield_now`).
-    fn sentinel_next(&mut self, yield_now: bool) -> Result<Option<TimerPtr>, ()> {
+    fn sentinel_next(&self, yield_now: bool) -> Result<Option<TimerPtr>, ()> {
         let sentinel = self.sentinel.ptr();
         let p = sentinel.next();
         if p == sentinel {
@@ -512,23 +508,23 @@ impl TimerWheel {
 
     /// Port of erts/emulator/beam/time.c (erts_bump_timers), OTP-29.1.1: triggers every timer
     /// due at `curr_time`, yielding after `ERTS_TWHEEL_BUMP_YIELD_LIMIT` work; the next call
-    /// continues where this one stopped. `esdp` is handed to every callback.
-    pub fn bump_timers(&mut self, curr_time: i64, esdp: &mut dyn TimeoutContext) {
+    /// continues where this one stopped.
+    pub fn bump_timers(&self, curr_time: i64) {
         let mut yield_count = BUMP_YIELD_LIMIT;
-        let slot = self.yield_slot;
+        let slot = self.yield_slot.get();
         let mut restarted = slot != SLOT_INACTIVE;
         let mut bump_to = 0;
         let mut entry = BumpEntry::Start;
         if restarted {
-            bump_to = self.pos;
+            bump_to = self.pos.get();
             if slot >= LATER_WHEEL_FIRST_SLOT {
                 entry = BumpEntry::Later;
             } else {
-                self.yield_slot = SLOT_INACTIVE;
+                self.yield_slot.set(SLOT_INACTIVE);
                 entry = if slot == SLOT_AT_ONCE {
                     BumpEntry::AtOnce
                 } else {
-                    let slots = self.yield_slots_left;
+                    let slots = self.yield_slots_left.get();
                     debug_assert!((0..=SOON_WHEEL_SIZE).contains(&slots));
                     BumpEntry::Soon {
                         slot,
@@ -543,27 +539,27 @@ impl TimerWheel {
             if matches!(entry, BumpEntry::Start) {
                 restarted = false;
                 bump_to = curr_time;
-                self.true_next_timeout_time = true;
-                self.next_timeout_pos = bump_to;
+                self.true_next_timeout_time.set(true);
+                self.next_timeout_pos.set(bump_to);
             }
 
             loop {
                 // At-once slot.
                 match entry {
                     BumpEntry::Start => {
-                        if self.nto == 0 {
+                        if self.nto.get() == 0 {
                             self.empty_wheel(bump_to);
                             return;
                         }
                         if let Some(p) = self.w(SLOT_AT_ONCE) {
                             self.slot_to_sentinel(SLOT_AT_ONCE, p);
-                            if self.trigger_at_once(Some(p), &mut yield_count, esdp) {
+                            if self.trigger_at_once(Some(p), &mut yield_count) {
                                 return;
                             }
                         }
                     }
                     BumpEntry::AtOnce => {
-                        if self.trigger_at_once(None, &mut yield_count, esdp) {
+                        if self.trigger_at_once(None, &mut yield_count) {
                             return;
                         }
                     }
@@ -583,37 +579,39 @@ impl TimerWheel {
                     let (mut slot, mut slots, mut scnt_ix, mut first) = match resume_soon {
                         Some((slot, slots, scnt_ix)) => (slot, slots, scnt_ix, false),
                         None => {
-                            if self.pos >= bump_to {
-                                if self.at_once_nto != 0 {
+                            if self.pos.get() >= bump_to {
+                                if self.at_once_nto.get() != 0 {
                                     entry = BumpEntry::Start;
                                     continue;
                                 }
                                 break;
                             }
-                            if self.nto == 0 {
+                            if self.nto.get() == 0 {
                                 self.empty_wheel(bump_to);
                                 return;
                             }
                             // The number of timers to trigger or move only decreases during
                             // this bump, even across yields; callbacks may add timers.
-                            self.bump_scnt = self.scnt;
+                            for (bump, count) in self.bump_scnt.iter().zip(&self.scnt) {
+                                bump.set(count.get());
+                            }
 
-                            if self.soon.min_tpos > self.pos {
+                            if self.soon.min_tpos.get() > self.pos.get() {
                                 // Skip slots known to hold no timers to trigger.
-                                let skip_until_pos = self.soon.min_tpos.min(bump_to) - 1;
-                                if skip_until_pos > self.pos {
-                                    self.pos = skip_until_pos;
+                                let skip_until_pos = self.soon.min_tpos.get().min(bump_to) - 1;
+                                if skip_until_pos > self.pos.get() {
+                                    self.pos.set(skip_until_pos);
                                 }
                             }
-                            let tmp_slots = bump_to - self.pos;
+                            let tmp_slots = bump_to - self.pos.get();
                             let slots = if tmp_slots < i64::from(SOON_WHEEL_SIZE) {
                                 tmp_slots as i32
                             } else {
                                 SOON_WHEEL_SIZE
                             };
-                            let slot = soon_slot(self.pos + 1);
-                            self.pos = bump_to;
-                            self.next_timeout_pos = bump_to;
+                            let slot = soon_slot(self.pos.get() + 1);
+                            self.pos.set(bump_to);
+                            self.next_timeout_pos.set(bump_to);
                             (slot, slots, scnt_get_ix(slot), true)
                         }
                     };
@@ -638,7 +636,6 @@ impl TimerWheel {
                                 scnt_ix,
                                 bump_to,
                                 &mut yield_count,
-                                esdp,
                             ) {
                                 return;
                             }
@@ -656,8 +653,8 @@ impl TimerWheel {
 
                 // Later wheel.
                 if (matches!(entry, BumpEntry::Later)
-                    || self.pos + LATER_WHEEL_SLOT_SIZE >= self.later.pos)
-                    && self.bump_later_wheel(&mut yield_count, esdp)
+                    || self.pos.get() + LATER_WHEEL_SLOT_SIZE >= self.later.pos.get())
+                    && self.bump_later_wheel(&mut yield_count)
                 {
                     return;
                 }
@@ -670,42 +667,39 @@ impl TimerWheel {
             entry = BumpEntry::Start;
         }
 
-        self.true_next_timeout_time = false;
-        debug_assert_eq!(self.next_timeout_pos, bump_to);
-        let pos = self.pos;
+        self.true_next_timeout_time.set(false);
+        debug_assert_eq!(self.next_timeout_pos.get(), bump_to);
+        let pos = self.pos.get();
         self.find_next_timeout(|| pos);
     }
 
     // The `empty_wheel` exit of erts_bump_timers.
-    fn empty_wheel(&mut self, bump_to: i64) {
-        self.true_next_timeout_time = false;
-        self.next_timeout_pos = bump_to + CLKTCKS_WEEK;
-        self.pos = bump_to;
-        self.later.pos = (bump_to + i64::from(SOON_WHEEL_SIZE)) & LATER_WHEEL_POS_MASK;
-        self.yield_slot = SLOT_INACTIVE;
+    fn empty_wheel(&self, bump_to: i64) {
+        self.true_next_timeout_time.set(false);
+        self.next_timeout_pos.set(bump_to + CLKTCKS_WEEK);
+        self.pos.set(bump_to);
+        self.later
+            .pos
+            .set((bump_to + i64::from(SOON_WHEEL_SIZE)) & LATER_WHEEL_POS_MASK);
+        self.yield_slot.set(SLOT_INACTIVE);
     }
 
     /// The at-once loop of erts_bump_timers; `true` when it yielded.
-    fn trigger_at_once(
-        &mut self,
-        mut p: Option<TimerPtr>,
-        yield_count: &mut i32,
-        esdp: &mut dyn TimeoutContext,
-    ) -> bool {
+    fn trigger_at_once(&self, mut p: Option<TimerPtr>, yield_count: &mut i32) -> bool {
         loop {
             if let Some(timer) = p {
-                debug_assert!(self.nto > 0 && self.at_once_nto > 0);
-                self.nto -= 1;
-                self.at_once_nto -= 1;
-                self.timeout_timer(timer, esdp);
+                debug_assert!(self.nto.get() > 0 && self.at_once_nto.get() > 0);
+                self.nto.update(|n| n - 1);
+                self.at_once_nto.update(|n| n - 1);
+                Self::timeout_timer(timer);
                 *yield_count -= COST_TIMEOUT;
             }
             match self.sentinel_next(*yield_count <= 0) {
                 Ok(None) => return false,
                 Ok(next) => p = next,
                 Err(()) => {
-                    debug_assert!(self.nto > 0 && self.at_once_nto > 0);
-                    self.yield_slot = SLOT_AT_ONCE;
+                    debug_assert!(self.nto.get() > 0 && self.at_once_nto.get() > 0);
+                    self.yield_slot.set(SLOT_AT_ONCE);
                     return true;
                 }
             }
@@ -713,29 +707,27 @@ impl TimerWheel {
     }
 
     /// The soon-slot loop of erts_bump_timers; `true` when it yielded.
-    #[allow(clippy::too_many_arguments)]
     fn trigger_soon_slot(
-        &mut self,
+        &self,
         mut p: Option<TimerPtr>,
         slot: i32,
         slots: i32,
         scnt_ix: usize,
         bump_to: i64,
         yield_count: &mut i32,
-        esdp: &mut dyn TimeoutContext,
     ) -> bool {
         loop {
             if let Some(timer) = p {
                 debug_assert!((SOON_WHEEL_FIRST_SLOT..SOON_WHEEL_END_SLOT).contains(&timer.slot()));
-                self.soon.nto -= 1;
-                if self.soon.nto == 0 {
-                    self.soon.min_tpos = MAX_CLKTCKS;
+                self.soon.nto.update(|n| n - 1);
+                if self.soon.nto.get() == 0 {
+                    self.soon.min_tpos.set(MAX_CLKTCKS);
                 }
-                self.scnt[scnt_ix] -= 1;
+                self.scnt[scnt_ix].update(|n| n - 1);
                 if timer.timeout_pos() <= bump_to {
-                    self.timeout_timer(timer, esdp);
-                    self.nto -= 1;
-                    self.bump_scnt[scnt_ix] -= 1;
+                    Self::timeout_timer(timer);
+                    self.nto.update(|n| n - 1);
+                    self.bump_scnt[scnt_ix].update(|n| n - 1);
                     *yield_count -= COST_TIMEOUT;
                 } else {
                     // Uncommon: a timer a revolution ahead.
@@ -747,8 +739,8 @@ impl TimerWheel {
                 Ok(None) => return false,
                 Ok(next) => p = next,
                 Err(()) => {
-                    self.yield_slot = slot;
-                    self.yield_slots_left = slots;
+                    self.yield_slot.set(slot);
+                    self.yield_slots_left.set(slots);
                     return true;
                 }
             }
@@ -756,29 +748,29 @@ impl TimerWheel {
     }
 
     // Port of erts/emulator/beam/time.c (bump_later_wheel), OTP-29.1.1. `true` when it yielded.
-    fn bump_later_wheel(&mut self, ycount_p: &mut i32, esdp: &mut dyn TimeoutContext) -> bool {
-        let cpos = self.pos;
-        let mut later_pos = self.later.pos;
+    fn bump_later_wheel(&self, ycount_p: &mut i32) -> bool {
+        let cpos = self.pos.get();
+        let mut later_pos = self.later.pos.get();
         let mut ycount = *ycount_p;
         let mut fslot;
         let mut slots;
         let mut scnt_ix;
         let mut resume = false;
 
-        if self.yield_slot >= LATER_WHEEL_FIRST_SLOT {
-            fslot = self.yield_slot;
+        if self.yield_slot.get() >= LATER_WHEEL_FIRST_SLOT {
+            fslot = self.yield_slot.get();
             scnt_ix = scnt_get_ix(fslot);
-            slots = self.yield_slots_left;
+            slots = self.yield_slots_left.get();
             debug_assert!((0..=LATER_WHEEL_SIZE).contains(&slots));
-            self.yield_slot = SLOT_INACTIVE;
+            self.yield_slot.set(SLOT_INACTIVE);
             resume = true;
         } else {
-            let min_tpos = self.later.min_tpos & LATER_WHEEL_POS_MASK;
+            let min_tpos = self.later.min_tpos.get() & LATER_WHEEL_POS_MASK;
             let end_later_pos = (cpos + i64::from(SOON_WHEEL_SIZE)) & LATER_WHEEL_POS_MASK;
             // Skip known empty slots.
             if min_tpos > later_pos {
                 if min_tpos > end_later_pos {
-                    self.later.pos = end_later_pos;
+                    self.later.pos.set(end_later_pos);
                     *ycount_p = ycount;
                     return false;
                 }
@@ -792,7 +784,7 @@ impl TimerWheel {
             };
             fslot = later_slot(later_pos);
             scnt_ix = scnt_get_ix(fslot);
-            self.later.pos = end_later_pos;
+            self.later.pos.set(end_later_pos);
         }
 
         while slots > 0 {
@@ -810,18 +802,18 @@ impl TimerWheel {
                     if let Some(timer) = p {
                         let tpos = timer.timeout_pos();
                         debug_assert_eq!(timer.slot(), fslot);
-                        self.later.nto -= 1;
-                        if self.later.nto == 0 {
-                            self.later.min_tpos = MAX_CLKTCKS;
-                            self.later.min_tpos_slot = LATER_WHEEL_END_SLOT;
+                        self.later.nto.update(|n| n - 1);
+                        if self.later.nto.get() == 0 {
+                            self.later.min_tpos.set(MAX_CLKTCKS);
+                            self.later.min_tpos_slot.set(LATER_WHEEL_END_SLOT);
                         }
-                        self.scnt[scnt_ix] -= 1;
-                        if tpos >= self.later.pos + LATER_WHEEL_SLOT_SIZE {
+                        self.scnt[scnt_ix].update(|n| n - 1);
+                        if tpos >= self.later.pos.get() + LATER_WHEEL_SLOT_SIZE {
                             // Keep in the later slot; very uncommon.
                             self.insert_timer_into_slot(fslot, timer);
                             ycount -= COST_SLOT_MOVE;
                         } else {
-                            self.bump_scnt[scnt_ix] -= 1;
+                            self.bump_scnt[scnt_ix].update(|n| n - 1);
                             debug_assert!(tpos < cpos + i64::from(SOON_WHEEL_SIZE));
                             if tpos > cpos {
                                 // Move into the soon wheel.
@@ -829,8 +821,8 @@ impl TimerWheel {
                                 ycount -= COST_SLOT_MOVE;
                             } else {
                                 // Trigger at once.
-                                self.timeout_timer(timer, esdp);
-                                self.nto -= 1;
+                                Self::timeout_timer(timer);
+                                self.nto.update(|n| n - 1);
                                 ycount -= COST_TIMEOUT;
                             }
                         }
@@ -839,8 +831,8 @@ impl TimerWheel {
                         Ok(None) => break,
                         Ok(next) => p = next,
                         Err(()) => {
-                            self.yield_slot = fslot;
-                            self.yield_slots_left = slots;
+                            self.yield_slot.set(fslot);
+                            self.yield_slots_left.set(slots);
                             *ycount_p = 0;
                             return true;
                         }
@@ -863,7 +855,7 @@ impl TimerWheel {
     /// Port of erts/emulator/beam/time.c (erts_twheel_set_timer), OTP-29.1.1: links `timer`,
     /// which must be inactive, to call `timeout(wheel, arg)` at `timeout_pos`.
     pub fn set_timer(
-        &mut self,
+        &self,
         timer: Pin<&TWheelTimer>,
         timeout: TimeoutProc,
         arg: *mut (),
@@ -872,21 +864,21 @@ impl TimerWheel {
         assert!(!timer.is_active(), "timer-wheel timer set twice");
         let p = TimerPtr::from_pin(timer);
         p.set_callback(timeout, arg);
-        self.nto += 1;
+        self.nto.update(|n| n + 1);
 
         let slot;
         let mut timeout_pos = timeout_pos;
-        if timeout_pos <= self.pos {
+        if timeout_pos <= self.pos.get() {
             // At once.
-            timeout_pos = self.pos;
+            timeout_pos = self.pos.get();
             p.set_timeout_pos(timeout_pos);
             slot = SLOT_AT_ONCE;
-        } else if timeout_pos < self.pos + i64::from(SOON_WHEEL_SIZE) {
+        } else if timeout_pos < self.pos.get() + i64::from(SOON_WHEEL_SIZE) {
             // Soon wheel.
             p.set_timeout_pos(timeout_pos);
             slot = soon_slot(timeout_pos);
-            if self.soon.min_tpos > timeout_pos {
-                self.soon.min_tpos = timeout_pos;
+            if self.soon.min_tpos.get() > timeout_pos {
+                self.soon.min_tpos.set(timeout_pos);
             }
         } else {
             // Later wheel. The next timeout it causes is one later slot early, in time to
@@ -899,10 +891,10 @@ impl TimerWheel {
 
         self.insert_timer_into_slot(slot, p);
 
-        if timeout_pos <= self.next_timeout_pos {
-            self.true_next_timeout_time = true;
-            if timeout_pos < self.next_timeout_pos {
-                self.next_timeout_pos = timeout_pos;
+        if timeout_pos <= self.next_timeout_pos.get() {
+            self.true_next_timeout_time.set(true);
+            if timeout_pos < self.next_timeout_pos.get() {
+                self.next_timeout_pos.set(timeout_pos);
             }
         }
     }
@@ -910,11 +902,11 @@ impl TimerWheel {
     /// Port of erts/emulator/beam/time.c (erts_twheel_cancel_timer), OTP-29.1.1: unlinks
     /// `timer` if it is set; an inactive timer is left alone. The owning scheduler supplies the
     /// wheel explicitly, as erts does; callers must pass the wheel that linked `timer`.
-    pub(crate) fn cancel_timer(&mut self, timer: Pin<&TWheelTimer>) {
+    pub fn cancel_timer(&self, timer: Pin<&TWheelTimer>) {
         if timer.is_active() {
             let p = TimerPtr::from_pin(timer);
             self.remove_timer(p);
-            self.nto -= 1;
+            self.nto.update(|n| n - 1);
         }
     }
 }
@@ -923,7 +915,7 @@ impl TimerWheel {
     /// Calls `func(timeout_pos, arg)` for every timer set with callback `tclbk`, in the
     /// sentinel list and in every slot.
     // Port of erts/emulator/beam/time.c (erts_twheel_debug_foreach), OTP-29.1.1.
-    pub(crate) fn debug_foreach(&self, tclbk: TimeoutProc, mut func: impl FnMut(i64, *mut ())) {
+    pub fn debug_foreach(&self, tclbk: TimeoutProc, mut func: impl FnMut(i64, *mut ())) {
         let mut visit = |tmr: TimerPtr| {
             let (timeout, arg) = tmr.callback();
             if timeout.is_some_and(|timeout| std::ptr::fn_addr_eq(timeout, tclbk)) {

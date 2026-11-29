@@ -231,13 +231,13 @@ pub(crate) fn erts_statistics_origins() -> StatisticsOrigins {
 /// erl_start does (erts_init_time_sup, erts_late_init_external).
 pub(crate) fn initialize_statistics_origins() {
     ERTS_STATISTICS_ORIGINS.get_or_init(|| {
-        arinsal_sched::erl_time_sup::initialize_time_origin();
+        arinsal_erts_process::erl_time_sup::initialize_time_origin();
         // erts_late_init_external: the node hash of LOCAL_EXT reads the time offset and clock
         // here.
         arinsal_external::erts_late_init_external(
-            arinsal_sched::erl_time_sup::time_offset_nanos_value()
+            arinsal_erts_process::erl_time_sup::time_offset_nanos_value()
                 .expect("the system time offset is available") as i64,
-            arinsal_sched::erl_time_sup::monotonic_time_raw_nanos() as u32,
+            arinsal_erts_process::erl_time_sup::monotonic_time_raw_nanos() as u32,
         );
         StatisticsOrigins::now()
     });
@@ -1847,157 +1847,19 @@ fn allocator_global_settings(
     (amcbf, rmcbf, mcs, mmap_scs, lock_memory, ycs, mmc, sac)
 }
 
-pub(crate) fn allocator_system_info(process: &mut Process, name: &str) -> Result<Term, VmError> {
-    use arinsal_etf::OwnedTerm as O;
-    let configured = arinsal_args::active_allocator_options();
-    if name == "sys_alloc" {
-        alloc_atoms::note_sys_alloc_options();
-        return owned_system_info(
-            process,
-            O::List {
-                elems: vec![O::Tuple(vec![
-                    O::Atom("instance".into()),
-                    O::Int(0),
-                    O::List {
-                        elems: vec![O::Tuple(vec![
-                            O::Atom("options".into()),
-                            O::List {
-                                elems: sys_alloc_option_terms(),
-                                tail: Box::new(O::Nil),
-                            },
-                        ])],
-                        tail: Box::new(O::Nil),
-                    },
-                ])],
-                tail: Box::new(O::Nil),
-            },
-        );
-    }
-    if name == "mseg_alloc" {
-        alloc_atoms::note_mseg();
-        let schedulers = configured
-            .schedulers
-            .and_then(|count| usize::try_from(count).ok())
-            .filter(|count| *count > 0)
-            .unwrap_or_else(|| arinsal_alloc::cpuinfo::default_schedulers().0);
-        let (amcbf, rmcbf, mcs, _, _, _, _, _) = allocator_global_settings(&configured.flags);
-        let count = schedulers + 1;
-        let instances = (0..count)
-            .map(|index| {
-                O::Tuple(vec![
-                    O::Atom("instance".into()),
-                    O::Int(index as i64),
-                    O::List {
-                        elems: vec![
-                            O::Tuple(vec![
-                                O::Atom("version".into()),
-                                O::List {
-                                    elems: "0.9"
-                                        .bytes()
-                                        .map(|byte| O::Int(i64::from(byte)))
-                                        .collect(),
-                                    tail: Box::new(O::Nil),
-                                },
-                            ]),
-                            option(
-                                "options",
-                                O::List {
-                                    elems: vec![
-                                        option("amcbf", O::Int(amcbf)),
-                                        option("rmcbf", O::Int(rmcbf)),
-                                        option("mcs", O::Int(mcs)),
-                                    ],
-                                    tail: Box::new(O::Nil),
-                                },
-                            ),
-                        ],
-                        tail: Box::new(O::Nil),
-                    },
-                ])
-            })
-            .collect();
-        return owned_system_info(
-            process,
-            O::List {
-                elems: instances,
-                tail: Box::new(O::Nil),
-            },
-        );
-    }
-
+// Port of erts/emulator/beam/erl_alloc.c (erts_alloc_init, handle_au_arg), OTP-29.1.1.
+fn allocator_reply_spec(
+    name: &str,
+    configured: &arinsal_args::ActiveAllocatorOptions,
+) -> Option<AllocatorSystemInfo> {
     let schedulers = configured
         .schedulers
         .and_then(|count| usize::try_from(count).ok())
         .filter(|count| *count > 0)
         .unwrap_or_else(|| arinsal_alloc::cpuinfo::default_schedulers().0);
-    let dirty = configured.dirty_instances.unwrap_or(0);
-    let Some(mut spec) = default_allocator(name, schedulers) else {
-        return Err(badarg());
-    };
+    let mut spec = default_allocator(name, schedulers)?;
     apply_allocator_overrides(&mut spec, name, &configured.flags, schedulers);
-    if !spec.enabled {
-        alloc_atoms::note_disabled_allocator(name);
-        return owned_system_info(process, O::Atom("false".into()));
-    }
-    alloc_atoms::note_one_allocator(name);
-    let count = if spec.thread_specific {
-        schedulers + dirty + 1
-    } else {
-        1
-    };
-    let instances = (0..count)
-        .map(|index| {
-            let global = index == 0;
-            let mut entries = Vec::new();
-            entries.push(O::Tuple(vec![
-                O::Atom("versions".into()),
-                O::List {
-                    elems: (if (name == "temp_alloc" && global) || spec.shared_profile {
-                        "2.1"
-                    } else {
-                        "0.9"
-                    })
-                    .bytes()
-                    .map(|byte| O::Int(i64::from(byte)))
-                    .collect(),
-                    tail: Box::new(O::Nil),
-                },
-                O::List {
-                    elems: "3.0".bytes().map(|byte| O::Int(i64::from(byte))).collect(),
-                    tail: Box::new(O::Nil),
-                },
-            ]));
-            let info = arinsal_alloc::typed::allocator_info(name, index);
-            let mut instance_spec = spec;
-            if let Some(info) = &info {
-                instance_spec.sbct = info.options.sbct as u64;
-            }
-            entries.push(option("options", allocator_options(&instance_spec, global)));
-            if let Some(info) = info {
-                entries.push(option("mbcs", allocator_class_info(name, &info.mbcs)));
-                entries.push(option("sbcs", allocator_class_info(name, &info.sbcs)));
-                entries.push(option(
-                    "calls",
-                    allocator_calls_info(name, &info.call_counts),
-                ));
-            }
-            O::Tuple(vec![
-                O::Atom("instance".into()),
-                O::Int(index as i64),
-                O::List {
-                    elems: entries,
-                    tail: Box::new(O::Nil),
-                },
-            ])
-        })
-        .collect();
-    owned_system_info(
-        process,
-        O::List {
-            elems: instances,
-            tail: Box::new(O::Nil),
-        },
-    )
+    Some(spec)
 }
 
 /// Builds one carrier-class section returned by `erts_alcu_info`.
@@ -2127,7 +1989,7 @@ fn all_allocator_options(process: &mut Process) -> Result<Term, VmError> {
         .and_then(|count| usize::try_from(count).ok())
         .filter(|count| *count > 0)
         .unwrap_or_else(|| arinsal_alloc::cpuinfo::default_schedulers().0);
-    let names = [
+    let mut names = vec![
         "sys_alloc",
         "temp_alloc",
         "sl_alloc",
@@ -2143,6 +2005,9 @@ fn all_allocator_options(process: &mut Process) -> Result<Term, VmError> {
         "sys_aligned_alloc",
         "literal_mmap",
     ];
+    if arinsal_alloc::typed::instance_count("test_alloc").is_some() {
+        names.insert(11, "test_alloc");
+    }
     let allocators = O::List {
         elems: names.into_iter().map(|name| O::Atom(name.into())).collect(),
         tail: Box::new(O::Nil),
@@ -2172,7 +2037,7 @@ fn all_allocator_options(process: &mut Process) -> Result<Term, VmError> {
         apply_allocator_overrides(&mut spec, name, &active.flags, schedulers);
         configured.push(O::Tuple(vec![
             O::Atom(name.into()),
-            allocator_options(&spec, true),
+            allocator_options(&spec, true, None),
         ]));
     }
     let mut test = default_allocator("test_alloc", schedulers).unwrap();
@@ -2180,7 +2045,7 @@ fn all_allocator_options(process: &mut Process) -> Result<Term, VmError> {
     configured.push(O::Tuple(vec![
         O::Atom("test_alloc".into()),
         if test.enabled {
-            allocator_options(&test, true)
+            allocator_options(&test, true, None)
         } else {
             O::List {
                 elems: vec![option("e", O::Atom("false".into()))],
@@ -2201,21 +2066,7 @@ fn all_allocator_options(process: &mut Process) -> Result<Term, VmError> {
     ]));
     configured.push(O::Tuple(vec![
         O::Atom("alloc_util".into()),
-        O::List {
-            elems: vec![
-                option(
-                    "mmc",
-                    if mmc <= i64::MAX as u64 {
-                        O::Int(mmc as i64)
-                    } else {
-                        O::BigInt(arinsal_etf::BigInt::from(mmc))
-                    },
-                ),
-                option("ycs", O::Int(ycs)),
-                option("sac", O::Atom(if sac { "true" } else { "false" }.into())),
-            ],
-            tail: Box::new(O::Nil),
-        },
+        alloc_util_option_terms(ycs, mmc, sac),
     ]));
     configured.push(O::Tuple(vec![
         O::Atom("erts_mmap".into()),
@@ -2259,6 +2110,19 @@ fn sys_alloc_option_terms() -> Vec<arinsal_etf::OwnedTerm> {
         elems.push(option("tp", O::Int(i64::from(stat.top_pad))));
     }
     elems
+}
+
+// Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_au_info_options), OTP-29.1.1.
+fn alloc_util_option_terms(ycs: i64, mmc: u64, sac: bool) -> arinsal_etf::OwnedTerm {
+    use arinsal_etf::OwnedTerm as O;
+    owned_list(vec![
+        option(
+            "mmc",
+            i64::try_from(mmc).map_or_else(|_| O::BigInt(arinsal_etf::BigInt::from(mmc)), O::Int),
+        ),
+        option("ycs", O::Int(ycs)),
+        option("sac", O::Atom(if sac { "true" } else { "false" }.into())),
+    ])
 }
 
 /// First two elements of `erts_allocator_options`: `{glibc, [major, minor]}` when the C
@@ -2310,19 +2174,14 @@ struct AllocatorSystemInfo {
     mmsbc: u64,
     lmbcs: u64,
     smbcs: u64,
-    acul: u64,
-    acful: u64,
-    acnl: u64,
-    acfml: u64,
     mbcgs: u64,
     mbsd: Option<u64>,
-    cp: &'static str,
 }
 
 // Port of erts/emulator/beam/erl_alloc.c:221-425 (default allocator initializers), OTP-29.1.1.
 fn default_allocator(name: &str, schedulers: usize) -> Option<AllocatorSystemInfo> {
     let mbc = (128 * 1024 / schedulers.clamp(1, 4)) as u64;
-    let lbc = 5 * 1024 * 1024;
+    let lbc = 10 * 1024 * 1024 / schedulers.clamp(1, 2) as u64;
     let sbc = (1024 * 1024 / schedulers.clamp(1, 4)) as u64;
     let mut value = AllocatorSystemInfo {
         enabled: true,
@@ -2349,13 +2208,8 @@ fn default_allocator(name: &str, schedulers: usize) -> Option<AllocatorSystemInf
         mmsbc: 256,
         lmbcs: lbc,
         smbcs: sbc,
-        acul: 60,
-        acful: 0,
-        acnl: 1000,
-        acfml: 0,
         mbcgs: 10,
         mbsd: None,
-        cp: "undefined",
     };
     match name {
         "temp_alloc" => {
@@ -2366,27 +2220,13 @@ fn default_allocator(name: &str, schedulers: usize) -> Option<AllocatorSystemInf
             value.mmbcs = 128 * 1024;
             value.lmbcs = 10 * 1024 * 1024;
             value.smbcs = 1024 * 1024;
-            value.acul = 0;
-            value.acnl = 0;
             value.mbsd = Some(3);
         }
         "sl_alloc" => {
             value.rsbcst = 80;
             value.rmbcmt = 50;
-            value.cp = "S";
         }
-        "std_alloc" => {
-            value.rsbcst = 20;
-            value.cp = "D";
-        }
-        "ets_alloc" => {
-            value.rsbcst = 20;
-            value.cp = "E";
-        }
-        "fix_alloc" => {
-            value.rsbcst = 20;
-            value.cp = "F";
-        }
+        "std_alloc" | "ets_alloc" | "fix_alloc" => {}
         "ll_alloc" => {
             value.sbct = u64::MAX;
             value.asbcst = 0;
@@ -2395,14 +2235,10 @@ fn default_allocator(name: &str, schedulers: usize) -> Option<AllocatorSystemInf
             value.rmbcmt = 0;
             value.mmbcs = 2 * 1024 * 1024 / schedulers.clamp(1, 4) as u64;
             value.mmsbc = 0;
-            value.acul = 85;
-            value.cp = "L";
         }
         "eheap_alloc" => {
             value.rsbcst = 50;
             value.mmbcs = 512 * 1024 / schedulers.clamp(1, 4) as u64;
-            value.acul = 45;
-            value.cp = "H";
         }
         "literal_alloc" => {
             value.thread_specific = false;
@@ -2417,14 +2253,11 @@ fn default_allocator(name: &str, schedulers: usize) -> Option<AllocatorSystemInf
             value.mmsbc = 0;
             value.lmbcs = 10 * 1024 * 1024;
             value.smbcs = 1024 * 1024;
-            value.acul = 0;
-            value.acnl = 0;
         }
         "binary_alloc" | "driver_alloc" => {
             value.atags = 1;
             value.rsbcst = 20;
             value.rmbcmt = 50;
-            value.cp = if name == "binary_alloc" { "B" } else { "R" };
         }
         "test_alloc" => {
             value.enabled = false;
@@ -2433,14 +2266,11 @@ fn default_allocator(name: &str, schedulers: usize) -> Option<AllocatorSystemInf
             value.global_strategy = "aoffcbf";
             value.sbct = 16 * 1024;
             value.mmbcs = 0;
-            value.lmbcs = 8 * 1024;
-            value.smbcs = 4 * 1024;
+            value.lmbcs = value.sbct / schedulers.clamp(1, 2) as u64;
+            value.smbcs = value.sbct / schedulers.clamp(1, 4) as u64;
             value.rsbcst = 20;
             value.rsbcmt = 80;
             value.rmbcmt = 50;
-            value.acul = 60;
-            value.acnl = 1000;
-            value.cp = "Z";
         }
         _ => return None,
     }
@@ -2524,9 +2354,6 @@ fn apply_allocator_overrides(
                 let was_thread_specific = spec.thread_specific;
                 spec.thread_specific = value == "true";
                 if value == "false" && was_thread_specific {
-                    spec.acul = 0;
-                    spec.acful = 0;
-                    spec.acnl = 0;
                     if matches!(
                         name,
                         "sl_alloc"
@@ -2624,32 +2451,6 @@ fn apply_allocator_overrides(
                     spec.smbcs_explicit = true;
                 }
             }
-            "acul" => {
-                if let Some(number) = parse_flag_integer(value) {
-                    spec.acul = number.min(100)
-                } else if value == "de" {
-                    spec.acul = match name {
-                        "ll_alloc" => 85,
-                        "eheap_alloc" => 45,
-                        _ => 60,
-                    }
-                }
-            }
-            "acful" => {
-                if let Some(number) = parse_flag_integer(value) {
-                    spec.acful = number.min(100)
-                }
-            }
-            "acnl" => {
-                if let Some(number) = parse_flag_integer(value) {
-                    spec.acnl = number
-                }
-            }
-            "acfml" => {
-                if let Some(number) = parse_flag_integer(value) {
-                    spec.acfml = number
-                }
-            }
             "mbcgs" => {
                 if let Some(number) = parse_flag_integer(value) {
                     spec.mbcgs = number
@@ -2658,21 +2459,6 @@ fn apply_allocator_overrides(
             "mbsd" => {
                 if let Some(number) = parse_flag_integer(value) {
                     spec.mbsd = Some(number.max(1))
-                }
-            }
-            "cp" => {
-                spec.cp = match value {
-                    "B" => "B",
-                    "D" => "D",
-                    "E" => "E",
-                    "F" => "F",
-                    "H" => "H",
-                    "L" => "L",
-                    "R" => "R",
-                    "S" => "S",
-                    "@" => "@",
-                    ":" => ":",
-                    _ => spec.cp,
                 }
             }
             "as" => {
@@ -2729,8 +2515,6 @@ fn apply_allocator_preset(
     }
     if name != "temp_alloc" {
         spec.thread_specific = false;
-        spec.acul = 0;
-        spec.acful = 0;
         spec.ramv = false;
         spec.mmbcs = spec.mmbcs.saturating_mul(spec.scheduler_divisor);
         spec.lmbcs = 5 * 1024 * 1024;
@@ -2762,7 +2546,11 @@ fn parse_flag_integer(value: &str) -> Option<u64> {
     })
 }
 
-fn allocator_options(spec: &AllocatorSystemInfo, global: bool) -> arinsal_etf::OwnedTerm {
+fn allocator_options(
+    spec: &AllocatorSystemInfo,
+    global: bool,
+    pool_options: Option<&arinsal_alloc::alloc_util::AllocUtilOptions>,
+) -> arinsal_etf::OwnedTerm {
     use arinsal_etf::OwnedTerm as O;
     let number = |value: u64| {
         if value <= i64::MAX as u64 {
@@ -2772,11 +2560,7 @@ fn allocator_options(spec: &AllocatorSystemInfo, global: bool) -> arinsal_etf::O
         }
     };
     let bool_atom = |value| O::Atom(if value { "true" } else { "false" }.into());
-    let cp = if global || !spec.thread_specific || spec.shared_profile || spec.cp == "undefined" {
-        "undefined"
-    } else {
-        spec.cp
-    };
+    let cp = pool_options.and_then(|options| options.cpool);
     let mut values = vec![
         option("e", bool_atom(spec.enabled)),
         option("t", bool_atom(spec.thread_specific)),
@@ -2800,11 +2584,26 @@ fn allocator_options(spec: &AllocatorSystemInfo, global: bool) -> arinsal_etf::O
         option("lmbcs", number(spec.lmbcs)),
         option("smbcs", number(spec.smbcs)),
         option("mbcgs", O::Int(10)),
-        option("acful", O::Int(0)),
-        option("acul", number(if global { 0 } else { spec.acul })),
-        option("acnl", number(if global { 0 } else { spec.acnl })),
-        option("acfml", O::Int(0)),
-        option("cp", O::Atom(cp.into())),
+        option(
+            "acful",
+            number(pool_options.map_or(0, |opts| opts.acful as u64)),
+        ),
+        option(
+            "acul",
+            number(pool_options.map_or(0, |opts| opts.acul as u64)),
+        ),
+        option(
+            "acnl",
+            number(pool_options.map_or(0, |opts| opts.acnl as u64)),
+        ),
+        option(
+            "acfml",
+            number(pool_options.map_or(0, |opts| opts.acfml as u64)),
+        ),
+        option(
+            "cp",
+            O::Atom(cp.map_or_else(|| "undefined".into(), |cp| cp.to_string())),
+        ),
     ];
     if let Some(mbsd) = spec.mbsd
         && (global || spec.shared_profile)
@@ -3231,8 +3030,11 @@ pub(crate) fn fix_process_bytes() -> (u64, u64) {
         (0..instances)
             .filter_map(move |instance| arinsal_alloc::typed::fix_bytes(allocation_type, instance))
     })
-    .fold((0, 0), |(allocated, used), (a, u)| {
-        (allocated + a as u64, used + u as u64)
+    .fold((0u64, 0u64), |(allocated, used), (a, u)| {
+        (
+            allocated.wrapping_add(a as u64),
+            used.wrapping_add(u as u64),
+        )
     })
 }
 
@@ -4227,11 +4029,6 @@ pub(crate) struct GcDefaults {
     async_dist: bool,
 }
 
-const MAX_HEAP_KILL: u64 = 1;
-const MAX_HEAP_LOG: u64 = 1 << 1;
-const MAX_HEAP_INCLUDE_SHARED_BINARIES: u64 = 1 << 2;
-const MAX_HEAP_FLAG_BITS: u32 = 3;
-
 impl GcDefaults {
     /// Values a runtime boots with, from the command line and the environment.
     pub(crate) fn boot() -> Self {
@@ -4288,26 +4085,11 @@ impl GcDefaults {
     }
 
     pub(crate) fn max_heap(&self) -> crate::process::MaxHeap {
-        let word = self.max_heap.load(Ordering::Relaxed);
-        crate::process::MaxHeap {
-            size: word >> MAX_HEAP_FLAG_BITS,
-            kill: word & MAX_HEAP_KILL != 0,
-            log: word & MAX_HEAP_LOG != 0,
-            include_shared_binaries: word & MAX_HEAP_INCLUDE_SHARED_BINARIES != 0,
-        }
+        crate::process::MaxHeap::from_word(self.max_heap.load(Ordering::Relaxed))
     }
 
     fn set_max_heap(&self, limit: crate::process::MaxHeap) {
-        let size = limit.size.min(u64::MAX >> MAX_HEAP_FLAG_BITS);
-        let word = (size << MAX_HEAP_FLAG_BITS)
-            | if limit.kill { MAX_HEAP_KILL } else { 0 }
-            | if limit.log { MAX_HEAP_LOG } else { 0 }
-            | if limit.include_shared_binaries {
-                MAX_HEAP_INCLUDE_SHARED_BINARIES
-            } else {
-                0
-            };
-        self.max_heap.store(word, Ordering::Relaxed);
+        self.max_heap.store(limit.word(), Ordering::Relaxed);
     }
 }
 
@@ -5490,6 +5272,7 @@ pub(crate) fn badarg() -> VmError {
 mod tests {
     use super::*;
     use arinsal_difftest::{CallResult, RefErl};
+    use similar_asserts::assert_eq;
     use std::sync::Mutex;
 
     /// Tests that change or read the process-global scheduler flags run one
@@ -5646,6 +5429,7 @@ mod tests {
             eprintln!("erl unavailable; skipping system_info differential test");
             return;
         };
+        let vm = crate::boot::test_node();
         let expected = reference.call(
             "erlang",
             "system_info",
@@ -5653,7 +5437,7 @@ mod tests {
         );
         let selector = Term::atom(global_atoms().intern("debug_compiled").unwrap());
         let actual = system_info_test_item(
-            &crate::boot::test_node(),
+            &vm,
             &mut Process::new(crate::boot::test_runtime()),
             selector,
         )
@@ -5668,6 +5452,7 @@ mod tests {
             eprintln!("erl unavailable; skipping ETS compression system_info differential test");
             return;
         };
+        let vm = crate::boot::test_node();
         let expected = reference.call(
             "erlang",
             "system_info",
@@ -5675,7 +5460,7 @@ mod tests {
         );
         let selector = Term::atom(global_atoms().intern("ets_always_compress").unwrap());
         let actual = system_info_test_item(
-            &crate::boot::test_node(),
+            &vm,
             &mut Process::new(crate::boot::test_runtime()),
             selector,
         )
@@ -5690,10 +5475,11 @@ mod tests {
             eprintln!("erl unavailable; skipping max_integer differential test");
             return;
         };
+        let vm = crate::boot::test_node();
         let expected = reference.call("erlang", "system_info", &[OwnedTerm::atom("max_integer")]);
         let selector = Term::atom(global_atoms().intern("max_integer").unwrap());
         let actual = system_info_test_item(
-            &crate::boot::test_node(),
+            &vm,
             &mut Process::new(crate::boot::test_runtime()),
             selector,
         )
@@ -5709,10 +5495,8 @@ mod tests {
             return;
         };
         let expected = reference.call("erlang", "system_info", &[OwnedTerm::atom("check_io")]);
-        let selector = Term::atom(global_atoms().intern("check_io").unwrap());
-        // The node first: erts initializes the persistent-term store with erl_init, before any
-        // process exists.
         let node = crate::boot::test_node();
+        let selector = Term::atom(global_atoms().intern("check_io").unwrap());
         let mut process = Process::new(crate::boot::test_runtime());
         let actual = system_info_test_item(&node, &mut process, selector)
             .unwrap()
@@ -5734,10 +5518,11 @@ mod tests {
             eprintln!("erl unavailable; skipping CPU quota system_info differential test");
             return;
         };
+        let vm = crate::boot::test_node();
         let expected = reference.call("erlang", "system_info", &[OwnedTerm::atom("cpu_quota")]);
         let selector = Term::atom(global_atoms().intern("cpu_quota").unwrap());
         let actual = system_info_test_item(
-            &crate::boot::test_node(),
+            &vm,
             &mut Process::new(crate::boot::test_runtime()),
             selector,
         )
@@ -5796,11 +5581,9 @@ mod tests {
             OwnedTerm::atom("ethread_info"),
         ] {
             let expected = reference.call("erlang", "system_info", std::slice::from_ref(&selector));
+            let node = crate::boot::test_node();
             let mut heap = VecHeap::new();
             let selector_term = from_owned(&selector, &mut heap).unwrap();
-            // erts initializes the persistent-term store with erl_init, before any process
-            // exists; the node is built first so Process::new(crate::boot::test_runtime()) sees the scheduler-sized store.
-            let node = crate::boot::test_node();
             let mut process = Process::new(crate::boot::test_runtime());
             let actual = system_info_test_item(&node, &mut process, selector_term)
                 .unwrap()
@@ -5859,6 +5642,7 @@ mod tests {
             eprintln!("erl unavailable; skipping scheduler facts differential test");
             return;
         };
+        let vm = crate::boot::test_node();
         for selector in [
             "schedulers",
             "schedulers_online",
@@ -5868,13 +5652,10 @@ mod tests {
         ] {
             let expected = reference.call("erlang", "system_info", &[OwnedTerm::atom(selector)]);
             let input = Term::atom(global_atoms().intern(selector).unwrap());
-            let actual = system_info_test_item(
-                &crate::boot::test_node(),
-                &mut Process::new(crate::boot::test_runtime()),
-                input,
-            )
-            .unwrap()
-            .unwrap();
+            let actual =
+                system_info_test_item(&vm, &mut Process::new(crate::boot::test_runtime()), input)
+                    .unwrap()
+                    .unwrap();
             assert_eq!(
                 CallResult::Ok(to_owned(actual).unwrap()),
                 expected,
@@ -5887,21 +5668,25 @@ mod tests {
     fn alloc_a4_allocator_options_match_otp() {
         use OwnedTerm as O;
 
-        fn reference_term(arguments: &[&str], eval: &str) -> O {
-            let output = std::process::Command::new("erl")
+        fn startup_term(program: &std::path::Path, arguments: &[&str], eval: &str) -> O {
+            let output = std::process::Command::new("timeout")
+                .args(["-s", "KILL", "120"])
+                .arg(program)
                 .args(arguments)
                 .args([
                     "-noshell",
+                    "-noinput",
                     "-eval",
                     &format!(
-                        "io:put_chars(standard_io,binary:encode_hex(term_to_binary({eval}))),halt()."
+                        "io:put_chars(standard_io,binary:encode_hex(term_to_binary(begin {eval} end))),halt()."
                     ),
                 ])
                 .output()
-                .expect("reference erl process");
+                .expect("allocator options node");
             assert!(
                 output.status.success(),
-                "reference erl failed: {}",
+                "{} {arguments:?} failed: {}",
+                program.display(),
                 String::from_utf8_lossy(&output.stderr)
             );
             let encoded = std::str::from_utf8(&output.stdout).unwrap();
@@ -5915,35 +5700,18 @@ mod tests {
             arinsal_etf::decode(&bytes).unwrap()
         }
 
-        let default_output = reference_term(
-            &[],
-            "{[erlang:system_info({allocator,A}) || A <- [temp_alloc,sl_alloc,std_alloc,ll_alloc,eheap_alloc,ets_alloc,fix_alloc,literal_alloc,binary_alloc,driver_alloc]],erlang:system_info(allocator),erlang:system_info(alloc_util_allocators)}",
-        );
-        // All reference runs come before the node boots: the runtime ignores SIGCHLD as erts
-        // does (sys.c erts_sys_unix_later_init), so a child spawned afterwards cannot be waited.
-        let flagged_output = reference_term(
-            &[
-                "+S", "2:2", "+MHsbct", "100", "+MSas", "ageffcbf", "+MEacul", "75", "+MBatags",
-                "true", "+MHt", "false", "+MHt", "true", "+MMmcs", "5",
-            ],
-            "{[erlang:system_info({allocator,A}) || A <- [eheap_alloc,sl_alloc,ets_alloc,binary_alloc]],erlang:system_info({allocator,mseg_alloc}),erlang:system_info(allocator)}",
-        );
-        let test_expected = reference_term(
-            &["+MZe", "true"],
-            "erlang:system_info({allocator,test_alloc})",
-        );
-        let mut vm = crate::boot::test_node();
-        fn query(vm: &mut crate::Vm, selector: &O) -> O {
-            let mut process = Process::new(crate::boot::test_runtime());
-            let input = from_owned(
-                selector,
-                &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
-            )
-            .unwrap();
-            vm.eval_scheduled("erlang", "system_info", &[input], 0)
-                .unwrap_or_else(|error| panic!("system_info({selector:?}): {error:?}"))
-                .term
-        }
+        // Each case starts a peer OS process, so erl_init.c (early_init) sees +S and +M.
+        let executable = std::env::current_exe().unwrap();
+        let arinsal = executable
+            .ancestors()
+            .skip(1)
+            .map(|dir| dir.join("arinsal"))
+            .find(|path| path.is_file())
+            .expect("build the arinsal CLI before running allocator startup differentials");
+        let erl = std::path::Path::new("erl");
+        let default_eval = "{[erlang:system_info({allocator,A}) || A <- [temp_alloc,sl_alloc,std_alloc,ll_alloc,eheap_alloc,ets_alloc,fix_alloc,literal_alloc,binary_alloc,driver_alloc]],erlang:system_info(allocator),erlang:system_info(alloc_util_allocators)}";
+        let default_output = startup_term(erl, &[], default_eval);
+        let default_actual = startup_term(&arinsal, &[], default_eval);
         let O::Tuple(default_values) = &default_output else {
             panic!("OTP default allocator query was not a tuple");
         };
@@ -5954,7 +5722,16 @@ mod tests {
         else {
             panic!("OTP default allocator options were not a list");
         };
-        arinsal_args::configure_allocator_options(arinsal_args::ActiveAllocatorOptions::default());
+        let O::Tuple(actual_values) = &default_actual else {
+            panic!("Arinsal default allocator query was not a tuple");
+        };
+        let O::List {
+            elems: actual_infos,
+            ..
+        } = &actual_values[0]
+        else {
+            panic!("Arinsal default allocator options were not a list");
+        };
 
         fn project(value: &O) -> O {
             let O::List { elems, .. } = value else {
@@ -6094,71 +5871,31 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let selector = O::Tuple(vec![O::Atom("allocator".into()), O::Atom(name.into())]);
-            let actual = query(&mut vm, &selector);
-            let projected_actual = project(&actual);
+            let actual = &actual_infos[index];
+            let projected_actual = project(actual);
             let expected = project(&default_infos[index]);
             similar_asserts::assert_eq!(projected_actual, expected, "{name}");
-            assert_eq!(
-                project_allocator_options(&actual),
+            similar_asserts::assert_eq!(
+                project_allocator_options(actual),
                 project_allocator_options(&default_infos[index]),
                 "{name} allocator options"
             );
         }
 
-        for (selector, expected) in [
-            (O::Atom("allocator".into()), &default_values[1]),
-            (O::Atom("alloc_util_allocators".into()), &default_values[2]),
-        ] {
-            assert_eq!(query(&mut vm, &selector), *expected, "{selector}");
+        for (index, selector) in [(1, "allocator"), (2, "alloc_util_allocators")] {
+            similar_asserts::assert_eq!(actual_values[index], default_values[index], "{selector}");
         }
 
-        let names = ["eheap_alloc", "sl_alloc", "ets_alloc", "binary_alloc"];
-        let expected = flagged_output;
-        let mut actual_infos = Vec::new();
-        let active = arinsal_args::ActiveAllocatorOptions {
-            schedulers: Some(2),
-            flags: vec![
-                arinsal_args::IgnoredFlag {
-                    name: "+MHsbct".into(),
-                    value: Some("100".into()),
-                },
-                arinsal_args::IgnoredFlag {
-                    name: "+MHt".into(),
-                    value: Some("false".into()),
-                },
-                arinsal_args::IgnoredFlag {
-                    name: "+MHt".into(),
-                    value: Some("true".into()),
-                },
-                arinsal_args::IgnoredFlag {
-                    name: "+MSas".into(),
-                    value: Some("ageffcbf".into()),
-                },
-                arinsal_args::IgnoredFlag {
-                    name: "+MEacul".into(),
-                    value: Some("75".into()),
-                },
-                arinsal_args::IgnoredFlag {
-                    name: "+MBatags".into(),
-                    value: Some("true".into()),
-                },
-                arinsal_args::IgnoredFlag {
-                    name: "+MMmcs".into(),
-                    value: Some("5".into()),
-                },
-            ],
-            ..Default::default()
-        };
-        arinsal_args::configure_allocator_options(active);
-        for name in names {
-            actual_infos.push(query(
-                &mut vm,
-                &O::Tuple(vec![O::Atom("allocator".into()), O::Atom(name.into())]),
-            ));
-        }
-        let O::Tuple(flagged_expected) = &expected else {
+        let flags = [
+            "+S", "2:2", "+MHsbct", "100", "+MSas", "ageffcbf", "+MEacul", "75", "+MBatags",
+            "true", "+MHt", "false", "+MHt", "true", "+MMmcs", "5",
+        ];
+        let eval = "{[erlang:system_info({allocator,A}) || A <- [eheap_alloc,sl_alloc,ets_alloc,binary_alloc]],erlang:system_info(allocator)}";
+        let O::Tuple(ref flagged_expected) = startup_term(erl, &flags, eval) else {
             panic!("OTP flagged allocator result was not a tuple");
+        };
+        let O::Tuple(ref flagged_actual) = startup_term(&arinsal, &flags, eval) else {
+            panic!("Arinsal flagged allocator result was not a tuple");
         };
         let O::List {
             elems: expected_infos,
@@ -6167,52 +5904,49 @@ mod tests {
         else {
             panic!("OTP flagged allocator options were not a list");
         };
-        assert_eq!(actual_infos.len(), expected_infos.len());
+        let O::List {
+            elems: actual_infos,
+            ..
+        } = &flagged_actual[0]
+        else {
+            panic!("Arinsal flagged allocator options were not a list");
+        };
+        similar_asserts::assert_eq!(actual_infos.len(), expected_infos.len());
         for (actual, expected) in actual_infos.iter().zip(expected_infos) {
-            assert_eq!(
+            similar_asserts::assert_eq!(
                 project_allocator_options(actual),
                 project_allocator_options(expected),
                 "allocator options with +M switches"
             );
         }
-        assert_eq!(
-            query(&mut vm, &O::Atom("allocator".into())),
-            flagged_expected[2],
+        similar_asserts::assert_eq!(
+            flagged_actual[1],
+            flagged_expected[1],
             "global allocator configuration with +M switches"
         );
-        let actual = query(
-            &mut vm,
-            &O::Tuple(vec![
-                O::Atom("allocator".into()),
-                O::Atom("mseg_alloc".into()),
-            ]),
-        );
-        assert_eq!(
-            project_allocator_options(&actual),
-            project_allocator_options(&flagged_expected[1]),
-            "mseg allocator options with +MM switches"
-        );
-
-        arinsal_args::configure_allocator_options(arinsal_args::ActiveAllocatorOptions {
-            flags: vec![arinsal_args::IgnoredFlag {
-                name: "+MZe".into(),
-                value: Some("true".into()),
-            }],
-            ..Default::default()
-        });
-        let actual = query(
-            &mut vm,
-            &O::Tuple(vec![
-                O::Atom("allocator".into()),
-                O::Atom("test_alloc".into()),
-            ]),
-        );
-        assert_eq!(
-            project_allocator_options(&actual),
-            project_allocator_options(&test_expected),
+        let flags = ["+MZe", "true"];
+        let eval = "I = erlang:system_info({allocator,test_alloc}), {I, [{N,proplists:is_defined(mbcs_pool,P)} || {instance,N,P} <- I], erlang:system_info(allocator), erlang:system_info(alloc_util_allocators)}";
+        let O::Tuple(ref test_expected) = startup_term(erl, &flags, eval) else {
+            panic!("OTP test allocator query was not a tuple");
+        };
+        let O::Tuple(ref test_actual) = startup_term(&arinsal, &flags, eval) else {
+            panic!("Arinsal test allocator query was not a tuple");
+        };
+        similar_asserts::assert_eq!(
+            project_allocator_options(&test_actual[0]),
+            project_allocator_options(&test_expected[0]),
             "enabled test allocator options"
         );
-        arinsal_args::configure_allocator_options(arinsal_args::ActiveAllocatorOptions::default());
+        similar_asserts::assert_eq!(test_actual[1..], test_expected[1..]);
+
+        let flags = [
+            "+S", "1:1", "+MFacnl", "0", "+MDacul", "30", "+MDacful", "50",
+        ];
+        let eval = "[{A,[{N,proplists:get_value(options,P),proplists:is_defined(mbcs_pool,P),proplists:is_defined(fix_types,P)} || {instance,N,P} <- erlang:system_info({allocator,A})]} || A <- [std_alloc,fix_alloc]]";
+        similar_asserts::assert_eq!(
+            startup_term(&arinsal, &flags, eval),
+            startup_term(erl, &flags, eval)
+        );
     }
 
     #[test]

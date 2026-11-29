@@ -373,7 +373,8 @@ pub(super) fn db_prog_match<C: MatchContext>(
                         .map(|[key, value]| (*key, *value))
                         .collect();
                     esp = base_esp;
-                    let mut random = || arinsal_sched::erts_sched_local_random(0);
+                    let mut random =
+                        || arinsal_erts_process::sched_random::erts_sched_local_random(0);
                     push_esp!(
                         TermBuilder::new(heap)
                             .flatmap_from_pairs_with_random(&pairs, &mut random)?

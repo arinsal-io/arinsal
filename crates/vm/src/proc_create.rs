@@ -205,12 +205,7 @@ pub struct Process {
     /// (`profile_runnable_proc` reads `p->i`).
     // Last BEAM live operand or call arity for allocation instructions without one.
     pub(crate) gc_live: usize,
-    /// `p->return_trace_frames`: live return and exception trace frames on the stack.
-    // Port of erts/emulator/beam/erl_process.h:1099, OTP-29.1.1.
-    pub(crate) return_trace_frames: isize,
-    pub(crate) reductions_used: u64,
     pub(crate) gc_deferred: bool,
-    pub(crate) uniq_counter: i64,
     pub(crate) stats: ProcessStats,
     // ---- processes and messages ----
     /// The runtime system the process belongs to; erts has one per node and no process
@@ -1288,8 +1283,6 @@ impl std::ops::Deref for ProcessCold {
 
 #[derive(Default)]
 pub(crate) struct ProcessCold {
-    /// `p->max_heap_size` (erts erl_process.h:1034): the limit and its flags.
-    pub(crate) max_heap: crate::process::MaxHeap,
     /// `next` of a dirty shadow process (`None` on a real process).
     pub(crate) next: Option<crate::raw::dirty_shadow::ProcessLink>,
     /// Stable snapshot and cursor for a trapped `persistent_term:get/0` call.
@@ -1321,8 +1314,6 @@ pub(crate) struct ProcessCold {
         arinsal_sched::Pid,
         std::sync::Arc<crate::suspend::SuspendMonitor>,
     >,
-    /// Active suspends of this process (erts `p->rcount`); nonzero exactly when `SUSPENDED` is set.
-    pub(crate) suspend_count: u32,
     /// Rare per-slice work (see [`SliceWork`]); reached through `Process::slice`/`slice_mut`.
     /// Only the collector's root walk borrows it field-wise next to its sibling fields, for
     /// roots whose update keeps the work pending.
@@ -1735,9 +1726,10 @@ impl Process {
         #[cfg(feature = "pf-mem-counters")]
         let min_heap = heap.min_heap_size_words();
         let mut heap = heap;
-        heap.set_min_bin_vheap_size(
-            crate::natives::sys::gc_spawn_defaults(runtime).min_bin_vheap_size as u64,
-        );
+        let defaults = crate::natives::sys::gc_spawn_defaults(runtime);
+        heap.set_min_bin_vheap_size(defaults.min_bin_vheap_size as u64);
+        // Port of erts/emulator/beam/erl_process.c (erl_create_process), OTP-29.1.1.
+        heap.abi.max_heap_size = defaults.max_heap_size.word();
         // `c_p->fcalls` starts at a full slice; there is no separate counter to refill it.
         heap.abi.fcalls = crate::process::CONTEXT_REDS;
         heap.abi.sig_qs.flags = arinsal_term::ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ;
@@ -1757,10 +1749,7 @@ impl Process {
                 arity: 0,
             },
             gc_live: 0,
-            return_trace_frames: 0,
-            reductions_used: 0,
             gc_deferred: false,
-            uniq_counter: 0,
             stats: ProcessStats::default(),
             runtime,
             scheduler_data: arinsal_sched::ProcSchedData::default(),
@@ -2084,18 +2073,12 @@ mod layout_report {
             "  Process.reductions {}",
             size_of_val(&process.heap.abi.fcalls)
         );
-        eprintln!(
-            "  Process.reductions_used {}",
-            size_of_val(&process.reductions_used)
-        );
+        eprintln!("  Process.reds {}", size_of_val(&process.heap.abi.reds));
         eprintln!(
             "  Process.gc_deferred {}",
             size_of_val(&process.gc_deferred)
         );
-        eprintln!(
-            "  Process.uniq_counter {}",
-            size_of_val(&process.uniq_counter)
-        );
+        eprintln!("  Process.uniq {}", size_of_val(&process.heap.abi.uniq));
         eprintln!("  Process.stats {}", size_of_val(&process.stats));
         eprintln!("  Process.runtime {}", size_of_val(process.runtime));
         eprintln!(
@@ -2176,7 +2159,6 @@ mod layout_report {
                 eprintln!("  cold.{} {}", $name, size_of::<$ty>());
             };
         }
-        field!("max_heap", crate::process::MaxHeap);
         field!("timer_pause", Option<crate::process::TimerPause>);
         field!("flags", ProcFlags);
         field!("btreeset", std::collections::BTreeSet<u64>);

@@ -9,6 +9,7 @@ use similar_asserts::assert_eq;
 
 #[test]
 fn private_append_preserves_unaligned_prefix_before_binary_suffix() {
+    arinsal_difftest::start_test_allocators();
     let reference = match RefErl::shared() {
         Ok(reference) => reference,
         Err(_) => {
@@ -79,6 +80,7 @@ fn private_append_preserves_unaligned_prefix_before_binary_suffix() {
 
 #[test]
 fn private_append_clears_zero_bits_in_a_dirty_destination_byte() {
+    arinsal_difftest::start_test_allocators();
     let reference = match RefErl::shared() {
         Ok(reference) => reference,
         Err(_) => {
@@ -102,6 +104,7 @@ fn private_append_clears_zero_bits_in_a_dirty_destination_byte() {
 /// write more than that (a 57..64 byte result is a 9..10 word heap bitstring).
 #[test]
 fn concat_byte_binary_writes_no_more_than_it_reserves() {
+    arinsal_difftest::start_test_allocators();
     for total in 0..=130usize {
         for split in [0, total / 2, total] {
             let mut heap = ProcessHeap::with_words(512);

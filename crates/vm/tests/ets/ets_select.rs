@@ -5,7 +5,7 @@ const SOURCE: &str = r#"
 -module(ets_select_diff).
 -export([selections/0, compressed_selects/0, mutations/0, compiled/0, errors/0, info/0,
          bound_key_reads/0, bound_key_mutations/0, fixation_select_delete/0, fixation_delete_all/0,
-         trapped_mutations/0, ordered_bound_mutations/0]).
+         trapped_mutations/0, ordered_bound_mutations/0, catree_routed_range/0]).
 
 collect_select(T, Spec, Limit) ->
   case ets:select(T, Spec, Limit) of
@@ -158,12 +158,32 @@ trapped_mutations() ->
           Options <- [[],[named_table,{write_concurrency,true}],
                       [{write_concurrency,true},{decentralized_counters,true}]]].
 ordered_bound_mutations() ->
-  T=ets:new(ordered_bound,[ordered_set,compressed]),
-  true=ets:insert(T,[{{Group,K},K} || Group <- [a,b,c], K <- lists:seq(1,1200)]),
+  [begin
+     T=ets:new(ordered_bound,[ordered_set,compressed,public,{write_concurrency,Concurrent}]),
+     true=ets:insert(T,[{{Group,K},K} || Group <- [a,b,c], K <- lists:seq(1,1200)]),
+     Replaced=ets:select_replace(T,[{{{b,'$1'},'$2'},[],[{{{{b,'$1'}},{'+','$2',1}}}]}]),
+     Before=ets:lookup(T,{b,1200}),
+     Deleted=ets:select_delete(T,[{{{b,'$1'},'_'},[{'<','$1',1200}],[true]}]),
+     {Replaced,Before,Deleted,ets:info(T,size),ets:lookup(T,{a,1200}),
+      ets:lookup(T,{b,1}),ets:lookup(T,{b,1200}),ets:lookup(T,{c,1})}
+   end || Concurrent <- [false,true]].
+catree_routed_range() ->
+  erts_debug:set_internal_state(available_internal_state, true),
+  T=ets:new(catree_routed_range,[ordered_set,public,{write_concurrency,true}]),
+  true=ets:insert(T,[{{Group,K},K} || Group <- [a,b,c], K <- lists:seq(1,1300)]),
+  erts_debug:set_internal_state(ets_force_split,{T,true}),
+  [true=ets:insert(T,{{Group,K},K}) || Group <- [a,b,c], K <- [100,400,800,1200]],
+  erts_debug:set_internal_state(ets_force_split,{T,false}),
+  Spec=[{{{b,'_'},'$1'},[],['$1']}],
+  Guarded=[{{{b,'$1'},'_'},[{'>=','$1',100}],[true]}],
+  Forward=collect_select(T,Spec,99),
+  Reverse=collect_reverse(T,Spec,99),
+  Count=ets:select_count(T,Guarded),
+  Empty=ets:select(T,[{{{bb,'_'},'$1'},[],['$1']}]),
   Replaced=ets:select_replace(T,[{{{b,'$1'},'$2'},[],[{{{{b,'$1'}},{'+','$2',1}}}]}]),
-  Before=ets:lookup(T,{b,1200}),
-  Deleted=ets:select_delete(T,[{{{b,'$1'},'_'},[{'<','$1',1200}],[true]}]),
-  {Replaced,Before,Deleted,ets:info(T,size),ets:lookup(T,{b,1}),ets:lookup(T,{b,1200})}.
+  Deleted=ets:select_delete(T,Guarded),
+  {Forward,Reverse,Count,Empty,Replaced,Deleted,ets:select(T,Spec),
+   ets:lookup(T,{a,1300}),ets:lookup(T,{c,1})}.
 fixation_select_delete() ->
   [begin
     T=ets:new(fixed_delete,[set,public|Options]),
@@ -242,6 +262,11 @@ fn ets_select_mutation_traps_match_otp_29() {
 #[test]
 fn ets_select_ordered_bound_mutations_match_otp_29() {
     assert_case("ordered_bound_mutations");
+}
+
+#[test]
+fn ets_catree_select_crosses_only_the_routed_key_range() {
+    assert_case("catree_routed_range");
 }
 
 #[test]

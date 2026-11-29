@@ -1,6 +1,5 @@
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::{EncodeOptions, decode, encode};
-use arinsal_term::global_atoms;
 use similar_asserts::assert_eq;
 use std::sync::Mutex;
 
@@ -298,7 +297,6 @@ fn misc_bifs_dirty_process_handle_signals_matches_erts() {
 
 #[test]
 fn misc_bifs_decode_packet_and_dflag_match_erts() {
-    let _ = global_atoms();
     compare(
         r#"-module(misc_bifs_packet). -export([run/0]).
         run() -> {erlang:decode_packet(raw, <<1,2>>, []),
@@ -319,7 +317,6 @@ fn misc_bifs_decode_packet_and_dflag_match_erts() {
 /// are `HAlloc`ed into heap fragments: `mbuf_size` grows by the words erts reports.
 #[test]
 fn misc_bifs_decode_packet_sub_binaries_go_to_heap_fragments_like_erts() {
-    let _ = global_atoms();
     compare(
         r#"-module(misc_bifs_packet_mbuf). -export([run/0]).
         run() ->
@@ -350,7 +347,6 @@ fn misc_bifs_decode_packet_sub_binaries_go_to_heap_fragments_like_erts() {
 /// `term_to_binary` saved it in erts' magic reference table, so the copy stays usable.
 #[test]
 fn misc_bifs_magic_reference_roundtrip_through_the_external_format_matches_erts() {
-    let _ = global_atoms();
     compare(
         r#"-module(misc_bifs_magic_ref).
 -export([run/0]).
@@ -381,7 +377,6 @@ run() ->
 
 #[test]
 fn misc_bifs_decode_packet_errors_options_and_more_match_erts() {
-    let _ = global_atoms();
     compare(
         r#"-module(misc_bifs_packet_err). -export([run/0]).
         run() ->
@@ -415,7 +410,6 @@ fn misc_bifs_decode_packet_errors_options_and_more_match_erts() {
 
 #[test]
 fn misc_bifs_decode_packet_reads_and_returns_sub_binaries_in_place() {
-    let _ = global_atoms();
     compare(
         r#"-module(misc_bifs_packet_ref). -export([run/0]).
         run() ->

@@ -23,6 +23,6 @@ pub use arinsal_erts_process::erts_alloc_notify_delayed_dealloc as notify_owner;
 pub use ddq::DdStatus;
 pub use instances::{
     RegisterError, ThreadKind, register_delayed_dealloc_handler_thread, register_thread,
-    set_aux_work_timeout_fn, thread_alloc_ix,
+    thread_alloc_ix,
 };
 pub use raw::{SysAllocStat, apply_default_sys_alloc_opts, sys_alloc_stat};

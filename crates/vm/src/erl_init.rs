@@ -173,6 +173,8 @@ pub(crate) fn erl_init(
     runtime
         .cpu_topology
         .erts_init_cpu_topology(runtime.scheduler()?);
+    // Port of erts/emulator/beam/erl_init.c (erl_init), OTP-29.1.1.
+    arinsal_alloc::mseg::erts_mseg_late_init();
     // Port of erts/emulator/sys/unix/sys_drivers.c:170 (erl_sys_late_init): the forker is the
     // node's first port.
     crate::spawn_drv::open_forker(runtime)?;

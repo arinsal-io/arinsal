@@ -84,8 +84,12 @@ thread_local! {
 
 impl Drop for MatchRunner<'_> {
     fn drop(&mut self) {
-        let state = self.state.take().expect("live match pseudo process");
-        if let Err(state) = arinsal_sched::erts_put_match_pseudo_process(state) {
+        let mut state = Some(self.state.take().expect("live match pseudo process"));
+        arinsal_erts_process::with_head(|esdp| {
+            esdp.match_pseudo_process
+                .set(state.take().map(|state| state as Box<dyn std::any::Any>));
+        });
+        if let Some(state) = state {
             MATCH_PSEUDO_PROCESS_KEY.set(Some(state));
         }
     }
@@ -638,13 +642,16 @@ impl MatchProgram {
             .expect("match program binary")
     }
 
+    // Port of erts/emulator/beam/erl_db_util.c (get_match_pseudo_process), OTP-29.1.1.
     pub(crate) fn runner(&self) -> MatchRunner<'_> {
         let program = self.data();
-        let mut state = arinsal_sched::erts_take_match_pseudo_process::<pam::PamState>()
-            .unwrap_or_else(|| MATCH_PSEUDO_PROCESS_KEY.take())
-            .unwrap_or_else(|| {
-                Box::new(pam::PamState::new(program.stack_need, program.num_bindings))
-            });
+        let mut state = arinsal_erts_process::with_head(|esdp| {
+            esdp.match_pseudo_process
+                .take()
+                .and_then(|state| state.downcast::<pam::PamState>().ok())
+        })
+        .unwrap_or_else(|| MATCH_PSEUDO_PROCESS_KEY.take())
+        .unwrap_or_else(|| Box::new(pam::PamState::new(program.stack_need, program.num_bindings)));
         state.prepare(program.stack_need, program.num_bindings);
         let text = self
             .0

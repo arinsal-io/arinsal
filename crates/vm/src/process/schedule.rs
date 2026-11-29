@@ -167,7 +167,7 @@ impl Task for Process {
     // actual_reds`), OTP-29.1.1.
     #[inline]
     fn add_reds(&mut self, actual_reds: u64) {
-        self.reductions_used = self.reductions_used.saturating_add(actual_reds);
+        self.heap.abi.reds = self.heap.abi.reds.wrapping_add(actual_reds);
     }
 
     // Port of erts/emulator/beam/erl_process.c:9715-9718 (erts_schedule: `if
@@ -444,8 +444,9 @@ impl Process {
             }
             arinsal_sched::SchedulerType::DirtyIo => virtual_reds.saturating_add(1),
             arinsal_sched::SchedulerType::DirtyCpu => {
-                let treds =
-                    dirty_start.map_or(0, |start| arinsal_sched::erts_time2reds(start.elapsed()));
+                let treds = dirty_start.map_or(0, |start| {
+                    arinsal_erts_process::erts_time2reds(start.elapsed())
+                });
                 u32::try_from(treds.saturating_add(u64::from(virtual_reds)))
                     .unwrap_or(i32::MAX as u32)
                     .min(i32::MAX as u32)

@@ -654,6 +654,7 @@ caught(F) -> try F() of V -> {ok, V} catch error:R -> {error, R} end.
 
     #[test]
     fn node_of_a_local_pid_does_not_wait_for_the_node_table_lock() {
+        let _node = crate::boot::test_node();
         let pid = arinsal_term::Term::pid(1, 0).expect("pid in range");
         let _ = arinsal_term::this_node();
         let held = crate::node_tables::lock();

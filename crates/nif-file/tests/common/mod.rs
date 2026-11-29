@@ -34,6 +34,11 @@ pub fn has(name: &str, arity: u32) -> bool {
         .any(|function| function.name == name && function.arity == arity)
 }
 
+pub fn process_heap(words: usize) -> ProcessHeap {
+    library();
+    ProcessHeap::with_words(words)
+}
+
 /// `name(terms...)` on the heap of `heap`.
 pub fn call_terms(heap: &mut ProcessHeap, name: &str, terms: &[Term]) -> Result<Term, Badarg> {
     let function = (0..)
@@ -59,6 +64,6 @@ pub fn call_owned(heap: &mut ProcessHeap, name: &str, args: &[O]) -> Result<O, B
 
 /// `name(args...)` on a fresh heap.
 pub fn call(name: &str, args: &[O]) -> Result<O, Badarg> {
-    let mut heap = ProcessHeap::with_words(2048);
+    let mut heap = process_heap(2048);
     call_owned(&mut heap, name, args)
 }

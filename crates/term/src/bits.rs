@@ -1152,6 +1152,7 @@ mod private_append_checked {
 
     #[test]
     fn allocate_bits_keeps_the_returned_payload_address() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = VecHeap::new();
         let expected = [0xa5; 8];
         let term = {
@@ -1177,6 +1178,7 @@ mod private_append_checked {
 
     #[test]
     fn extend_keeps_the_writer_and_grows_the_visible_length() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = VecHeap::new();
         let bin = TermBuilder::new(&mut heap)
             .writable_binary(b"ab", 16, 64)
@@ -1187,6 +1189,7 @@ mod private_append_checked {
 
     #[test]
     fn extend_from_a_non_byte_cursor() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = VecHeap::new();
         let bin = TermBuilder::new(&mut heap)
             .writable_binary(&[0xf0], 4, 64)
@@ -1197,6 +1200,7 @@ mod private_append_checked {
 
     #[test]
     fn extend_grows_a_tight_buffer() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = VecHeap::new();
         let bin = TermBuilder::new(&mut heap)
             .writable_binary(b"ab", 16, 2)
@@ -1207,6 +1211,7 @@ mod private_append_checked {
 
     #[test]
     fn refc_binary_payload_alloc_is_infallible_for_a_live_size() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut binary = super::RefcBinary::new_uninit(24);
         similar_asserts::assert_eq!(binary.len(), 24);
         binary.bytes_mut_unique().unwrap().fill(7);
@@ -1217,6 +1222,7 @@ mod private_append_checked {
 
     #[test]
     fn empty_prefix_can_reserve_a_private_append_byte() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = VecHeap::new();
         let result = TermBuilder::new(&mut heap).writable_binary_with_prefix(&[], 8, 8);
         assert!(result.is_ok());

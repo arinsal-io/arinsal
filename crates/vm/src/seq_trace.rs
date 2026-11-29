@@ -713,7 +713,7 @@ fn emit(
 // Port of erts/emulator/beam/erl_trace.c (`take_timestamp`, `write_timestamp`), OTP-29.1.1.
 fn trace_timestamp(heap: &mut arinsal_term::VecHeap, flags: u64) -> Option<Term> {
     if flags & TIMESTAMP != 0 {
-        let micros = arinsal_sched::erl_time_sup::next_now_micros()?;
+        let micros = arinsal_erts_process::erl_time_sup::next_now_micros()?;
         let seconds = micros.div_euclid(1_000_000);
         let stamp = [
             seconds.div_euclid(1_000_000),
@@ -725,8 +725,8 @@ fn trace_timestamp(heap: &mut arinsal_term::VecHeap, flags: u64) -> Option<Term>
         return TermBuilder::new(heap).tuple(&stamp).ok();
     }
 
-    let monotonic =
-        TermBuilder::new(heap).int_from_i128(arinsal_sched::erl_time_sup::monotonic_time_nanos());
+    let monotonic = TermBuilder::new(heap)
+        .int_from_i128(arinsal_erts_process::erl_time_sup::monotonic_time_nanos());
     if flags & STRICT_MONOTONIC != 0 {
         let unique =
             TermBuilder::new(heap).int_from_i128(arinsal_sched::unique::next_unique_monotonic());

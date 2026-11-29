@@ -2,6 +2,7 @@ use arinsal_arith as arith;
 use arinsal_etf::{OwnedTerm, decode};
 use arinsal_term::{Term, VecHeap, from_owned, to_owned};
 use arinsal_term_test_symbols as _;
+use similar_asserts::assert_eq;
 mod common;
 use common::{
     add_shifted, from_signed_i128, int_string, owned_integer, radix_string, words_add, words_pow2,
@@ -227,6 +228,7 @@ fn normalized(v: OwnedTerm) -> String {
 }
 #[test]
 fn differential_200_000() {
+    arinsal_difftest::start_test_allocators();
     if Command::new("escript").arg("-v").output().is_err() {
         eprintln!("skipping differential_200_000: escript missing");
         return;

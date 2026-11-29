@@ -1391,25 +1391,24 @@ impl ProcessHeap {
 
     /// Minimum young heap size configured for this process.
     pub fn min_heap_size_words(&self) -> usize {
-        self.min_heap_size as usize
+        self.abi.min_heap_size
     }
 
     /// Number of minor collections since the latest full sweep.
     pub fn minor_gcs(&self) -> u16 {
-        self.minor_since_major
+        self.abi.gen_gcs
     }
 
     /// Minor collections allowed before a full sweep.
     pub fn fullsweep_after(&self) -> u16 {
-        self.fullsweep_after
+        self.abi.max_gen_gcs
     }
 
     /// Whether the next collection is a full sweep.
     // Port of erts/emulator/beam/erl_gc.c:694 and 831 (`F_NEED_FULLSWEEP ||
     // GEN_GCS >= MAX_GEN_GCS`), OTP-29.1.1.
     pub fn collection_is_major(&self) -> bool {
-        self.has_flag(crate::pflags::F_NEED_FULLSWEEP)
-            || self.minor_since_major >= self.fullsweep_after
+        self.has_flag(crate::pflags::F_NEED_FULLSWEEP) || self.abi.gen_gcs >= self.abi.max_gen_gcs
     }
 
     /// Whether a collection that starts as minor cannot be one and continues as a full sweep.
@@ -1492,14 +1491,14 @@ impl ProcessHeap {
 
     /// Set the number of minor collections permitted before a full sweep.
     pub fn set_fullsweep_after(&mut self, count: u16) {
-        self.fullsweep_after = count;
+        self.abi.max_gen_gcs = count;
     }
 
     /// Set the minimum young heap capacity in words.
     pub fn set_min_heap_size(&mut self, words: usize) {
         // Port of erl_gc.c:345-349 (`next_heap_size`) and bif.c:2120-2129
         // (`min_heap_size`), OTP-29.1.1.
-        self.min_heap_size = u32::try_from(erts_next_heap_size(words, 0)).unwrap_or(u32::MAX);
+        self.abi.min_heap_size = erts_next_heap_size(words, 0);
     }
 
     /// Number of live stack words.
@@ -1688,10 +1687,10 @@ impl ProcessHeap {
         } else {
             size_before.max(min_free.saturating_add(S_RESERVED))
         });
-        let mut capacity = next_heap_size(new_sz, 0, self.min_heap_size as usize);
+        let mut capacity = next_heap_size(new_sz, 0, self.abi.min_heap_size);
         if major && self.has_flag(crate::pflags::F_HEAP_GROW) && capacity == self.heap_size_words()
         {
-            capacity = next_heap_size(capacity, 1, self.min_heap_size as usize);
+            capacity = next_heap_size(capacity, 1, self.abi.min_heap_size);
         }
         // Match the embedded ERTS vheap state without materializing an empty owner
         // box when a previous collection left only default values behind.
@@ -1743,11 +1742,7 @@ impl ProcessHeap {
                 false,
             );
         }
-        self.minor_since_major = if major {
-            0
-        } else {
-            self.minor_since_major.saturating_add(1)
-        };
+        self.abi.gen_gcs = if major { 0 } else { self.abi.gen_gcs + 1 };
         self.bin_vheap = 0;
         self.abi.mbuf_sz = 0;
         self.abandoned_used = 0;
@@ -1979,7 +1974,7 @@ impl ProcessHeap {
         let young_capacity = next_heap_size(
             young_free + source_words.max(need),
             0,
-            self.min_heap_size as usize,
+            self.abi.min_heap_size,
         );
         let minor = MaxHeapCollectionCheck {
             total_heap_size: source_words + young_free + old_heap_capacity + young_capacity,
@@ -1997,11 +1992,11 @@ impl ProcessHeap {
         let capacity = next_heap_size(
             self.stack_words() + size_before + S_RESERVED,
             0,
-            self.min_heap_size as usize,
+            self.abi.min_heap_size,
         );
         let capacity =
             if capacity == self.heap_size_words() && self.has_flag(crate::pflags::F_HEAP_GROW) {
-                next_heap_size(capacity, 1, self.min_heap_size as usize)
+                next_heap_size(capacity, 1, self.abi.min_heap_size)
             } else {
                 capacity
             };
@@ -2076,26 +2071,26 @@ impl ProcessHeap {
             self.set_flag(crate::pflags::F_HEAP_GROW, false);
             if need_after > capacity {
                 // Port of erl_gc.c:2073 (`adjust_after_fullsweep`).
-                Some(next_heap_size(need_after, 0, self.min_heap_size as usize))
+                Some(next_heap_size(need_after, 0, self.abi.min_heap_size))
             } else if need_after.saturating_mul(4) > capacity.saturating_mul(3) {
                 // Port of erl_gc.c:2076 (`adjust_after_fullsweep`): defer growth.
                 self.set_flag(crate::pflags::F_HEAP_GROW, true);
                 None
             } else if need_after.saturating_mul(4) < capacity
-                && capacity > (self.min_heap_size as usize).max(233)
+                && capacity > self.abi.min_heap_size.max(233)
             {
                 // Port of erl_gc.c:2081 (`adjust_after_fullsweep`).
                 Some(next_heap_size(
                     need_after.saturating_mul(2),
                     0,
-                    self.min_heap_size as usize,
+                    self.abi.min_heap_size,
                 ))
             } else {
                 None
             }
         } else if need_after > capacity {
             // Port of erl_gc.c:1552 (`grow_new_heap`).
-            Some(next_heap_size(need_after, 0, self.min_heap_size as usize))
+            Some(next_heap_size(need_after, 0, self.abi.min_heap_size))
         } else if capacity > 3000
             && need_after.saturating_mul(4) < capacity
             && (capacity > 8000 || capacity > old_len)
@@ -2106,8 +2101,8 @@ impl ProcessHeap {
             if wanted.saturating_mul(9) < old_len {
                 wanted = wanted.max(old_len / 8);
             }
-            let minimum = wanted.max(self.min_heap_size as usize);
-            let minimum = next_heap_size(minimum, 0, self.min_heap_size as usize);
+            let minimum = wanted.max(self.abi.min_heap_size);
+            let minimum = next_heap_size(minimum, 0, self.abi.min_heap_size);
             (minimum < capacity).then_some(minimum)
         } else {
             None
@@ -2786,6 +2781,7 @@ mod tests {
 
     #[test]
     fn literal_area_scan_finds_raw_heap_references() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = ProcessHeap::with_words(16);
         let mut literals = ProcessHeap::with_words(16);
         assert!(heap.alloc(1).is_some());
@@ -2800,6 +2796,7 @@ mod tests {
 
     #[test]
     fn moving_a_message_fragment_chain_rebases_cross_fragment_terms() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut older = crate::message::NodeFragment::new_message_buffer(8);
         let inner = {
             let mut fragment = older.fragment_mut();
@@ -2831,6 +2828,7 @@ mod tests {
 
     #[test]
     fn fragment_pressure_tracks_allocated_and_adopted_fragment_words() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = ProcessHeap::with_words(128);
         heap.gc_fragment(64);
         assert_eq!(heap.fragment_words(), 64);
@@ -2853,6 +2851,7 @@ mod tests {
 
     #[test]
     fn list_that_fits_the_heap_lands_entirely_on_it() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = ProcessHeap::with_words(64);
         crate::TermBuilder::new(&mut heap)
             .string_to_list("12345")
@@ -2863,6 +2862,7 @@ mod tests {
 
     #[test]
     fn adopted_message_fragment_exposes_only_the_words_below_its_heap_top() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         // The message heap block is not cleared; words above its heap top are not objects, so a
         // literal-area scan must not walk them (heap fragment `used_size`).
         let mut message_heap = ProcessHeap::with_words(256);
@@ -2876,6 +2876,7 @@ mod tests {
 
     #[test]
     fn minor_collection_preserves_empty_inline_owner_state() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = ProcessHeap::with_words(128);
         heap.old_words = std::mem::take(&mut ProcessHeap::with_words(128).words);
         heap.owners.vheap.old = 0;
@@ -2889,6 +2890,7 @@ mod tests {
 
     #[test]
     fn old_heap_capacity_failure_stays_a_minor_attempt_until_minor_collection() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = ProcessHeap::with_words(512);
         heap.old_words = std::mem::take(&mut ProcessHeap::with_words(100).words);
         heap.old_htop = 25;

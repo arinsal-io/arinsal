@@ -901,7 +901,7 @@ fn compiled_magic_term(
     let owner = MagicBin::with_erts_payload_size_and_refn(
         RegexHandle(code.into_raw()),
         8,
-        arinsal_sched::unique::next_ref_words(),
+        arinsal_erts_process::unique::next_ref_words(),
     );
     let fields = [
         atom_term("re_pattern")?,
@@ -969,7 +969,7 @@ fn magic_compile_result(heap: &mut ProcessHeapHandle<'_>, result: Term) -> Resul
     let reference = TermBuilder::new(heap).magic_ref(MagicBin::with_erts_payload_size_and_refn(
         RegexHandle(code.into_raw()),
         8,
-        arinsal_sched::unique::next_ref_words(),
+        arinsal_erts_process::unique::next_ref_words(),
     ));
     terms.push(reference);
     let compiled = TermBuilder::new(heap)

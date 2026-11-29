@@ -11,6 +11,14 @@
 #[cfg(test)]
 use arinsal_term_test_symbols as _;
 
+#[cfg(test)]
+fn start_test_allocators() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        arinsal_alloc::typed::configure(1, 0).expect("start emulator allocators");
+    });
+}
+
 #[macro_use]
 mod export_macro;
 pub mod api;
@@ -43,6 +51,7 @@ pub fn flush_async_exit() {
     asyncq::flush_exit();
 }
 mod mem;
+pub mod misc_aux_work;
 mod queue;
 pub mod termspec;
 pub mod thr_queue;

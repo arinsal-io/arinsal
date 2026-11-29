@@ -16,7 +16,7 @@ pub fn initialize_time_origin() {
 }
 
 /// Origin shared by the scheduler's timer positions and the external monotonic clock.
-pub(crate) fn monotonic_origin() -> Instant {
+pub fn monotonic_origin() -> Instant {
     *START.get_or_init(Instant::now)
 }
 

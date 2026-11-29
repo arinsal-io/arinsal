@@ -1129,7 +1129,9 @@ fn process_info_aux(
                 0
             };
             Term::small(
-                rp.reductions_used
+                rp.heap
+                    .abi
+                    .reds
                     .saturating_add(inflight)
                     .min(i64::MAX as u64) as i64,
             )
@@ -1269,7 +1271,7 @@ fn process_info_aux(
         }
         28 => Term::small(src.read(process).heap.min_bin_vheap_size() as i64).ok_or_else(badarg)?,
         29 => {
-            let limit = stored_max_heap(src.read(process));
+            let limit = src.read(process).max_heap();
             max_heap_map_factory(factory, process, limit)?
         }
         // Port of erts/emulator/beam/erl_bif_info.c:2256 (ERTS_PI_IX_PARENT), OTP-29.1.1.
@@ -1784,7 +1786,7 @@ fn process_info_item_garbage_collection(
     reserve: usize,
 ) -> Result<Term, VmError> {
     let rp = src.read(process);
-    let stored = stored_max_heap(rp);
+    let stored = rp.max_heap();
     let min_bin_vheap_size = rp.heap.min_bin_vheap_size();
     let min_heap_size = rp.heap.min_heap_size_words();
     let fullsweep_after = rp.heap.fullsweep_after();
@@ -2357,7 +2359,8 @@ pub(crate) fn process_info_call(
     )?;
     // Port of erts/emulator/beam/erl_bif_info.c:1355 (`c_p->common.id == pid`), OTP-29.1.1.
     // The BIF process is `c_p`, not `esdp->current_process`.
-    if target.tagged_word() == process.heap.abi.self_pid {
+    let caller_is_target = target.tagged_word() == process.heap.abi.self_pid;
+    if caller_is_target {
         locks |= ERTS_PROC_LOCK_MAIN;
         let pid = process.self_pid().ok_or_else(badarg)?;
         match Process::pi_maybe_flush_signals(process)? {
@@ -2393,11 +2396,22 @@ pub(crate) fn process_info_call(
             reserve_size,
             true,
         )?;
-        // process_info_bif reads c_p->state after factory close and reduction charging.
-        Process::erts_bif_chk_exited(process)?;
-        return Ok(result);
+        // Port of erl_bif_info.c:1426-1437 (process_info_bif): read the process word after
+        // closing the factory and charging reductions. Wait for an exiting process through
+        // the signal path below.
+        let state = process
+            .heap
+            .abi
+            .state
+            .load(std::sync::atomic::Ordering::Acquire);
+        if state & (arinsal_sched::psflg::EXITING | arinsal_sched::psflg::FREE) == 0 {
+            return Ok(result);
+        }
+        if state & arinsal_sched::psflg::FREE != 0 {
+            return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
+        }
     }
-    let readable = flags & ERTS_PI_FLAG_FORCE_SIG_SEND == 0;
+    let readable = !caller_is_target && flags & ERTS_PI_FLAG_FORCE_SIG_SEND == 0;
     let pid = Pid::from_term(target).ok_or_else(badarg)?;
     // erts publishes no pending signal before the sig-free try-lock
     // (erl_bif_info.c:1381-1417); a held monitor goes out with the next signal to its target.
@@ -3158,11 +3172,6 @@ pub(crate) fn trace_session_object(
     crate::trace::session_object_from_term(process, session)
 }
 
-/// Whether `limit` is the default `max_heap_size` (the process keeps no field for it).
-pub(crate) fn is_default_max_heap(limit: crate::process::MaxHeap) -> bool {
-    limit.size == 0 && limit.kill && limit.log && !limit.include_shared_binaries
-}
-
 pub(crate) fn tuple2(term: Term) -> Option<(Term, Term)> {
     if term.classify() != TermKind::Tuple {
         return None;
@@ -3178,23 +3187,17 @@ pub(crate) fn tuple2(term: Term) -> Option<(Term, Term)> {
 // Port of erts/emulator/beam/erl_gc.c:3824 (`erts_max_heap_size`) and
 // erl_gc.c:3807 (`erts_max_heap_size_map`), OTP-29.1.1.
 pub(crate) fn max_heap_flag(process: &mut Process, value: Term) -> Result<Term, VmError> {
-    let limit = parse_max_heap(value).map_err(|()| badarg())?;
+    let defaults = crate::natives::sys::system_max_heap(process.runtime());
+    let limit = parse_max_heap_from(value, defaults).map_err(|()| badarg())?;
     // The floor is the process's own min_heap_size (erts p->min_heap_size).
     let floor = process.heap.min_heap_size_words() as u64;
     if limit.size != 0 && limit.size < floor {
         return Err(badarg());
     }
-    let previous = stored_max_heap(process);
-    process.cold_mut().max_heap = limit;
-    max_heap_map(process, previous)
-}
-
-fn stored_max_heap(process: &Process) -> crate::process::MaxHeap {
-    process
-        .cold
-        .as_ref()
-        .map(|cold| cold.max_heap)
-        .unwrap_or_default()
+    let previous = process.max_heap();
+    let previous = max_heap_map(process, previous)?;
+    process.set_max_heap(limit);
+    Ok(previous)
 }
 
 fn max_heap_map(process: &mut Process, limit: crate::process::MaxHeap) -> Result<Term, VmError> {
@@ -3256,11 +3259,8 @@ fn max_heap_map_terms(limit: crate::process::MaxHeap) -> Result<([Term; 4], [Ter
     Ok((keys, values))
 }
 
-pub(crate) fn parse_max_heap(value: Term) -> Result<crate::process::MaxHeap, ()> {
-    parse_max_heap_from(value, crate::process::MaxHeap::default())
-}
-
 /// Parse a `max_heap_size` value; keys absent from a map keep `base`'s settings.
+// Port of erts/emulator/beam/erl_gc.c (`erts_max_heap_size`), OTP-29.1.1.
 pub(crate) fn parse_max_heap_from(
     value: Term,
     base: crate::process::MaxHeap,
@@ -3276,13 +3276,13 @@ pub(crate) fn parse_max_heap_from(
     if value.classify() != TermKind::Map {
         return Err(());
     }
-    // SAFETY: The flag map stays rooted in the caller's registers.
-    let map = unsafe { value.flatmap_ref() }.ok_or(())?;
-    let size = map.get(Term::atom(arinsal_term::atoms::SIZE)).ok_or(())?;
+    let size = arinsal_maps::get(value, Term::atom(arinsal_term::atoms::SIZE))
+        .map_err(|_| ())?
+        .ok_or(())?;
     let size = size.as_small().filter(|size| *size >= 0).ok_or(())?;
     limit.size = size as u64;
     let boolean = |key: &str| -> Result<Option<bool>, ()> {
-        match map.get(crate::atom_cache::put(key)) {
+        match arinsal_maps::get(value, crate::atom_cache::put(key)).map_err(|_| ())? {
             None => Ok(None),
             Some(term) if term == Term::atom(arinsal_term::atoms::TRUE) => Ok(Some(true)),
             Some(term) if term == Term::atom(arinsal_term::atoms::FALSE) => Ok(Some(false)),

@@ -66,6 +66,7 @@ fn bounded_byte_read_preserves_unaligned_and_failed_match_positions() {
 
 #[test]
 fn private_byte_append_reuses_writer_without_heap_words() {
+    arinsal_difftest::start_test_allocators();
     let mut heap = VecHeap::new();
     let mut writer = init_writable(&mut heap).unwrap();
     let allocated = heap.used_words();
@@ -82,6 +83,7 @@ fn private_byte_append_reuses_writer_without_heap_words() {
 
 #[test]
 fn private_append_fallback_uses_a_fragment_and_apparent_vheap_size() {
+    arinsal_difftest::start_test_allocators();
     let mut heap = ProcessHeap::with_words(128);
     let empty = TermBuilder::new(&mut heap).bitstring(&[], 0).unwrap();
     let mut binary = private_append(empty, &[1], 8, &mut heap).unwrap();
@@ -134,6 +136,7 @@ fn raw_match_start_recreates_context_and_round_trips_absolute_positions() {
 
 #[test]
 fn writable_slices_survive_growth_and_force_copy_on_write() {
+    arinsal_difftest::start_test_allocators();
     let mut heap = VecHeap::new();
     let writer = init_writable(&mut heap).unwrap();
     assert!(is_writable_binary(writer));
@@ -158,6 +161,7 @@ fn writable_slices_survive_growth_and_force_copy_on_write() {
 
 #[test]
 fn gc_visits_preserve_active_writer_and_shrink_inactive_capacity() {
+    arinsal_difftest::start_test_allocators();
     let mut heap = VecHeap::new();
     let initial = init_writable(&mut heap).unwrap();
     let writer = private_append(initial, b"x", 8, &mut heap).unwrap();
@@ -176,6 +180,7 @@ fn gc_visits_preserve_active_writer_and_shrink_inactive_capacity() {
 
 #[test]
 fn create_bin_append_segments_share_the_writable_path() {
+    arinsal_difftest::start_test_allocators();
     let mut heap = VecHeap::new();
     let initial_source = init_writable(&mut heap).unwrap();
     let initial = [
@@ -224,6 +229,7 @@ fn create_bin_append_segments_share_the_writable_path() {
 
 #[test]
 fn ten_megabyte_private_append_is_linear_and_matches_erl() {
+    arinsal_difftest::start_test_allocators();
     fn build(bytes: usize) -> (std::time::Duration, VecHeap, arinsal_term::Term) {
         let mut heap = VecHeap::new();
         let mut binary = init_writable(&mut heap).unwrap();

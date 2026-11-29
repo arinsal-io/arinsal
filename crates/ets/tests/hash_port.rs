@@ -8,6 +8,7 @@ use similar_asserts::assert_eq;
 use std::thread;
 
 fn options(table_type: TableType, write_concurrency: WriteConcurrency) -> TableOptions {
+    arinsal_difftest::start_nif_test_scheduler();
     TableOptions {
         name: global_atoms().intern("ets_hash_port").unwrap(),
         named_table: false,
@@ -43,6 +44,7 @@ fn lookup_values(registry: &Registry, tid: arinsal_ets::Tid, key: i64) -> Vec<Ow
 
 #[test]
 fn grow_and_shrink() {
+    arinsal_difftest::start_nif_test_scheduler();
     let mut registry = Registry::new();
     let tid = registry
         .create(options(TableType::Set, WriteConcurrency::Disabled))
@@ -245,6 +247,7 @@ fn iteration_order_vs_erl() {
 
 #[test]
 fn safe_fixtable_iteration() {
+    arinsal_difftest::start_nif_test_scheduler();
     let mut registry = Registry::new();
     let tid = registry
         .create(options(TableType::Set, WriteConcurrency::Disabled))
@@ -273,6 +276,7 @@ fn safe_fixtable_iteration() {
 
 #[test]
 fn concurrent_insert_lookup() {
+    arinsal_difftest::start_nif_test_scheduler();
     let mut registry = Registry::new();
     let tid = registry
         .create(options(TableType::Set, WriteConcurrency::Enabled))
@@ -304,6 +308,7 @@ fn concurrent_insert_lookup() {
 
 #[cfg(not(miri))]
 fn reference() -> Option<&'static RefErl> {
+    arinsal_difftest::start_nif_test_scheduler();
     let erl = RefErl::shared().ok()?;
     let beam = erl
         .compile_named(
@@ -323,6 +328,7 @@ fn reference() -> Option<RefErl> {
 
 #[test]
 fn lookup_list_matches_lookup_order() {
+    arinsal_difftest::start_nif_test_scheduler();
     for table_type in [
         TableType::Set,
         TableType::Bag,
@@ -362,6 +368,7 @@ fn lookup_list_matches_lookup_order() {
 
 #[test]
 fn lookup_element_list_matches_lookup_element_order() {
+    arinsal_difftest::start_nif_test_scheduler();
     for table_type in [TableType::Bag, TableType::DuplicateBag] {
         let mut registry = Registry::new();
         let tid = registry
@@ -401,6 +408,7 @@ fn lookup_element_list_matches_lookup_element_order() {
 
 #[test]
 fn tid_term_is_the_tables_magic_reference() {
+    arinsal_difftest::start_nif_test_scheduler();
     let mut registry = Registry::new();
     let tid = registry
         .create(options(TableType::Set, WriteConcurrency::Disabled))

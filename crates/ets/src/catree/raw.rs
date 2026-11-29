@@ -4,10 +4,9 @@
 use super::{BaseNode, RouteKey, RouteNode, TreeDbTerm};
 use crate::dbterm::BlockHeap;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
-use arinsal_sched::{
-    ErtsThrPrgrLaterOp, UnmanagedDelay, erts_schedule_thr_prgr_later_cleanup_op_from_thread,
-};
+use arinsal_drv::misc_aux_work::erts_schedule_thr_prgr_later_cleanup_op_from_thread;
 use arinsal_term::Term;
+use arinsal_thr_progress::{ErtsThrPrgrLaterOp, UnmanagedDelay};
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::Mutex;

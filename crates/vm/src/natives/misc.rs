@@ -307,7 +307,7 @@ fn profile_timestamp_mode() -> Timestamp {
 fn profile_timestamp(timestamp: Timestamp) -> Option<O> {
     match timestamp {
         Timestamp::Now => {
-            let micros = arinsal_sched::erl_time_sup::next_now_micros()?;
+            let micros = arinsal_erts_process::erl_time_sup::next_now_micros()?;
             let seconds = micros.div_euclid(1_000_000);
             Some(O::Tuple(vec![
                 O::Int(seconds.div_euclid(1_000_000)),
@@ -316,10 +316,10 @@ fn profile_timestamp(timestamp: Timestamp) -> Option<O> {
             ]))
         }
         Timestamp::Monotonic => Some(owned_integer(
-            arinsal_sched::erl_time_sup::monotonic_time_nanos(),
+            arinsal_erts_process::erl_time_sup::monotonic_time_nanos(),
         )),
         Timestamp::StrictMonotonic => Some(O::Tuple(vec![
-            owned_integer(arinsal_sched::erl_time_sup::monotonic_time_nanos()),
+            owned_integer(arinsal_erts_process::erl_time_sup::monotonic_time_nanos()),
             owned_integer(arinsal_sched::unique::next_unique_monotonic()),
         ])),
     }

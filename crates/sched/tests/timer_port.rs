@@ -3,6 +3,7 @@ pub mod common;
 
 use common::on_scheduler;
 
+use arinsal_sched::unique::ordinary_ref_words;
 use arinsal_sched::{Config, Payload, Priority, Scheduler, Task};
 use similar_asserts::assert_eq;
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
@@ -107,7 +108,7 @@ fn one_million_timers_insert_cancel() {
         for _ in 0..1_000_000 {
             let timer = scheduler.start_timer(pid, 60_000, 1).unwrap();
             let left = arinsal_sched::erts_get_scheduler_data::<Sink, _>(|esdp| {
-                arinsal_sched::erts_access_sched_local_btm(esdp, timer, true)
+                arinsal_sched::erts_access_sched_local_btm(esdp, ordinary_ref_words(timer), true)
             })
             .unwrap();
             assert!(matches!(left, Some(ms) if ms <= 60_000));
@@ -177,9 +178,10 @@ impl Task for ReentrantTimerTask {
             };
             // The owner accesses its own wheel at once (access_sched_local_btm).
             let _ = &scheduler;
-            let remaining = arinsal_sched::erts_access_sched_local_btm(esdp, timer, false);
-            let canceled = arinsal_sched::erts_access_sched_local_btm(esdp, timer, true);
-            let after_cancel = arinsal_sched::erts_access_sched_local_btm(esdp, timer, false);
+            let refn = ordinary_ref_words(timer);
+            let remaining = arinsal_sched::erts_access_sched_local_btm(esdp, refn, false);
+            let canceled = arinsal_sched::erts_access_sched_local_btm(esdp, refn, true);
+            let after_cancel = arinsal_sched::erts_access_sched_local_btm(esdp, refn, false);
             let _ = this.result.send((remaining, canceled, after_cancel));
             {
                 ctx.erts_proc_exit_free(this);
@@ -432,7 +434,9 @@ fn request_timer_access<T: Task>(timer: u64, cancel: bool, reply: mpsc::Sender<O
             .unwrap();
         arinsal_sched::erts_get_scheduler_data::<T, _>(|esdp| {
             let _ = reply.send(arinsal_sched::erts_access_sched_local_btm(
-                esdp, timer, cancel,
+                esdp,
+                ordinary_ref_words(timer),
+                cancel,
             ));
         })
         .unwrap();
@@ -450,6 +454,7 @@ fn start_scheduler<T: arinsal_sched::Task>(
     config: arinsal_sched::Config,
 ) -> arinsal_sched::Scheduler<T> {
     let dirty_cpu_online = config.dirty_cpu_schedulers.max(1);
+    arinsal_alloc::typed::configure(config.workers, 0).expect("start emulator allocators");
     let scheduler = arinsal_sched::Scheduler::erts_init_scheduling(config, dirty_cpu_online);
     scheduler.erts_start_schedulers();
     scheduler

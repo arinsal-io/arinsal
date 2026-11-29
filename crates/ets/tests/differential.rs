@@ -47,6 +47,7 @@ fn list(values: Vec<OwnedTerm>) -> OwnedTerm {
 }
 
 fn options(kind: TableType) -> TableOptions {
+    arinsal_difftest::start_nif_test_scheduler();
     TableOptions {
         name: global_atoms().intern("ets_ops").unwrap(),
         named_table: false,
@@ -455,6 +456,7 @@ fn reference() -> Option<&'static RefErl> {
 
 #[cfg(not(miri))]
 fn reference() -> Option<&'static RefErl> {
+    arinsal_difftest::start_nif_test_scheduler();
     let erl = match RefErl::shared() {
         Ok(erl) => erl,
         Err(error) => {
@@ -917,6 +919,7 @@ fn table_memory_counter_tracks_concurrent_writes_like_otp() {
 
 #[test]
 fn set_overwrite_owns_its_storage() {
+    arinsal_difftest::start_nif_test_scheduler();
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::Set)).unwrap();
     let mut table = registry.get_mut(&tid).unwrap();
@@ -999,6 +1002,7 @@ fn set_transitions_against_otp_29() {
 
 #[test]
 fn set_key_roundtrip_after_delete_and_reinsert() {
+    arinsal_difftest::start_nif_test_scheduler();
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::Set)).unwrap();
     let mut table = registry.get_mut(&tid).unwrap();
@@ -1043,6 +1047,7 @@ fn set_key_roundtrip_after_delete_and_reinsert() {
 
 #[test]
 fn concurrent_hash_readers_observe_whole_objects() {
+    arinsal_difftest::start_nif_test_scheduler();
     let mut settings = options(TableType::Set);
     settings.write_concurrency = WriteConcurrency::Enabled;
     let mut registry = Registry::new();
@@ -1108,6 +1113,7 @@ fn set_respects_second_key_position() {
 
 #[test]
 fn match_context_supplies_self() {
+    arinsal_difftest::start_nif_test_scheduler();
     struct Context;
     impl MatchContext for Context {
         fn self_pid(&self) -> Option<Term> {
@@ -2318,6 +2324,7 @@ fn deterministic_info_keys_against_otp_29() {
 
 #[test]
 fn fixed_info_uses_vm_time_and_per_process_counts() {
+    arinsal_difftest::start_nif_test_scheduler();
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::Set)).unwrap();
     let mut table = registry.get_mut(&tid).unwrap();
@@ -2662,6 +2669,7 @@ fn randomized_guard_expressions_against_otp_29() {
 
 #[test]
 fn trace_operations_are_validated_and_dispatched() {
+    arinsal_difftest::start_nif_test_scheduler();
     struct Tracer(std::sync::Mutex<Vec<String>>);
     impl MatchContext for Tracer {
         fn trace_operation(
@@ -2729,6 +2737,7 @@ fn trace_operations_are_validated_and_dispatched() {
 
 #[test]
 fn miri_heap_paths() {
+    arinsal_difftest::start_nif_test_scheduler();
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::Set)).unwrap();
     let mut table = registry.get_mut(&tid).unwrap();
@@ -3130,6 +3139,7 @@ fn empty_trace_body_against_otp_29() {
 
 #[test]
 fn counter_record_updates_and_errors_match_otp_29() {
+    arinsal_difftest::start_nif_test_scheduler();
     let reference = RefErl::start().expect("OTP 29 reference runtime");
     let beam = reference
         .compile_named(
@@ -3247,6 +3257,7 @@ run(Type, Rows, Ops) ->
 /// an error (checked against OTP 29.1.1: `ets_raw_next(Tree, 2)` on {1,3} gives 3).
 #[test]
 fn raw_next_on_a_missing_tree_key_returns_the_successor() {
+    arinsal_difftest::start_nif_test_scheduler();
     let mut registry = Registry::new();
     let tid = registry.create(options(TableType::OrderedSet)).unwrap();
     let mut table = registry.get_mut(&tid).unwrap();

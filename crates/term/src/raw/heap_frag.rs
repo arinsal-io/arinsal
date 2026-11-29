@@ -540,6 +540,7 @@ mod tests {
 
     #[test]
     fn new_message_buffer_initializes_the_header() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let bp = HeapFrag::new_message_buffer(10, 4);
         assert_eq!(bp.alloc_size(), 10);
         assert_eq!(bp.used_size(), 4);
@@ -555,6 +556,7 @@ mod tests {
 
     #[test]
     fn list_links_newest_first_and_frees_up_to_a_kept_fragment() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut list = MbufList::EMPTY;
         let a = HeapFrag::new_message_buffer(4, 1);
         let b = HeapFrag::new_message_buffer(4, 2);

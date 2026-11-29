@@ -1,21 +1,24 @@
 //! The reply protocol used by `erlang:alloc_info/1` and `erlang:memory/0,1`.
 //!
 //! Port of erts/emulator/beam/erl_bif_info.c:2499 and
-//! erts/emulator/beam/erl_alloc.c:3102, OTP-29.1.1. Rust allocator counters
-//! are exposed through `allocated_areas`; per-allocator carrier statistics
-//! are empty because Arinsal does not use erts_alloc.
+//! erts/emulator/beam/erl_alloc.c (erts_request_alloc_info, reply_alloc_info), OTP-29.1.1.
 
 use super::{MemorySources, Process, VmError, badarg};
+use arinsal_alloc::alloc_util::{AllocatorInfo, CarrierPoolStats};
 use arinsal_etf::OwnedTerm;
-use arinsal_term::Term;
+use arinsal_term::erl_term::{TagValDef, tag_val_def, tuple_arity, tuple_element};
+use arinsal_term::{Term, global_atoms};
 
 static ALLOC_SIZES_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
+static ALLOC_INFO_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
 
-/// Initialize the allocation-size result continuation.
-// Port of erts/emulator/beam/erl_bif_info.c:6463 (`alloc_sizes_trap`), OTP-29.1.1.
+/// Initialize the allocator-info result continuations.
+// Port of erts/emulator/beam/erl_bif_info.c (erts_bif_info_init), OTP-29.1.1.
 pub(crate) fn init_trap_exports() {
     crate::bif_traps::init_export_ref(&ALLOC_SIZES_EXPORT, "erlang", "alloc_sizes", 1);
+    crate::bif_traps::init_export_ref(&ALLOC_INFO_EXPORT, "erlang", "alloc_info", 1);
 }
 
 fn alloc_sizes_export() -> &'static arinsal_term::ExportEntry {
@@ -25,178 +28,340 @@ fn alloc_sizes_export() -> &'static arinsal_term::ExportEntry {
         .expect("alloc_sizes export initialized by erl_init")
 }
 
-const ALLOCATORS: &[&str] = &[
-    "temp_alloc",
-    "sl_alloc",
-    "std_alloc",
-    "ll_alloc",
-    "eheap_alloc",
-    "ets_alloc",
-    "fix_alloc",
-    "literal_alloc",
-    "binary_alloc",
-    "driver_alloc",
-    "alloc_util",
-    "mseg_alloc",
-    "erts_mmap",
-];
-
 /// Handle allocator and internal memory requests made by preloaded `erlang.erl`.
+// Port of erts/emulator/beam/erl_bif_info.c (info_1_tuple), OTP-29.1.1.
 pub(crate) fn system_info(process: &mut Process, selector: Term) -> Option<Result<Term, VmError>> {
-    let owned = arinsal_term::to_owned(selector).ok()?;
-    let OwnedTerm::Tuple(parts) = &owned else {
-        return None;
-    };
-    if let [OwnedTerm::Atom(operation), allocators] = parts.as_slice()
-        && operation == "allocator_sizes"
-    {
-        // Port of erts/emulator/beam/erl_bif_info.c:2508-2513 (info_1_tuple), OTP-29.1.1:
-        // the two-element form traps to `erlang:alloc_sizes/1`, which asks every scheduler.
-        let argument = arinsal_term::from_owned(
-            allocators,
-            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
-        )
-        .map_err(|_| badarg());
-        return Some(argument.and_then(|argument| {
+    let operation = global_atoms().text(tuple_element(selector, 0)?.as_atom()?)?;
+    let arity = tuple_arity(selector)?;
+    Some(match (operation, arity) {
+        ("allocator" | "allocator_sizes", 2) => {
+            let export = if operation == "allocator" {
+                ALLOC_INFO_EXPORT
+                    .get()
+                    .expect("alloc_info export initialized by erl_init")
+            } else {
+                alloc_sizes_export()
+            };
             Err(VmError::TrapExport(crate::ExportTrap::new(
-                alloc_sizes_export(),
-                vec![argument],
+                export,
+                vec![tuple_element(selector, 1).expect("two-element allocator selector")],
             )))
-        }));
-    }
-    if parts.len() != 3 {
-        return None;
-    }
-    let OwnedTerm::Atom(operation) = &parts[0] else {
-        return None;
-    };
-    let supported = match operation.as_str() {
-        "memory_internal" | "allocator" | "allocator_sizes" => request_allocators(
+        }
+        ("memory_internal" | "allocator" | "allocator_sizes", 3) => erts_request_alloc_info(
             process,
-            &parts[1],
-            &parts[2],
+            tuple_element(selector, 1).expect("allocator request reference"),
+            tuple_element(selector, 2).expect("allocator request list"),
+            operation != "allocator",
             operation == "memory_internal",
         ),
+        ("memory_internal" | "allocator" | "allocator_sizes", _) => Err(badarg()),
         _ => return None,
-    };
-    Some(supported)
+    })
 }
 
-fn request_allocators(
+// Port of erts/emulator/beam/erl_alloc.c (erts_request_alloc_info), OTP-29.1.1.
+fn erts_request_alloc_info(
     process: &mut Process,
-    reference: &OwnedTerm,
-    allocators: &OwnedTerm,
-    memory_internal: bool,
+    reference: Term,
+    allocators: Term,
+    only_sizes: bool,
+    internal: bool,
 ) -> Result<Term, VmError> {
     let names = validate_request(reference, allocators)?;
+    let reference = arinsal_term::to_owned(reference).map_err(|_| badarg())?;
     // Port of erl_alloc.c:3102 (reply_alloc_info) atom initialization. Done on
     // the caller before aux workers build replies, so the intern order matches
     // the aux-thread-then-requester order and does not race.
     super::alloc_atoms::note_memory_internal(&names);
     // `allocated_areas` runs after this reply is built and interns its labels then.
     // Intern them first so `atom_space` matches the bytes added to `std_alloc`.
-    if memory_internal {
+    if internal {
         super::alloc_atoms::note_allocated_areas();
     }
-    let sources = MemorySources::gather(process);
-    let runtime = process.runtime;
-    let target = process.self_pid().ok_or_else(badarg)?;
-    let names = names
-        .iter()
-        .map(|name| (*name).to_owned())
+    let sources = (only_sizes
+        && names.iter().any(|name| {
+            *name == "test_alloc" || arinsal_alloc::typed::allocator_names().contains(name)
+        }))
+    .then(|| MemorySources::gather(process));
+    let configured = arinsal_args::active_allocator_options();
+    let allocators = names
+        .into_iter()
+        .map(|name| (name, super::allocator_reply_spec(name, &configured)))
         .collect::<Vec<_>>();
-    let reference = reference.clone();
-    runtime
-        .scheduler()?
-        .erts_schedule_multi_misc_aux_work(move |worker| {
-            // Port of erts/emulator/beam/erl_alloc.c (reply_alloc_info), OTP-29.1.1: the counts
-            // are read when this scheduler executes the request, not when it was issued.
-            let data = allocator_data_owned(&names, &sources, worker);
-            let reply = OwnedTerm::Tuple(vec![
-                reference.clone(),
-                OwnedTerm::Int(worker as i64 + 1),
-                data,
-            ]);
-            let Ok(message) = super::Message::from_owned(&reply) else {
-                return;
-            };
-            if let Ok(scheduler) = runtime.scheduler() {
-                let _ = scheduler.send(target, target, message);
-            }
-        });
+    let runtime = process.runtime;
+    let requester = arinsal_alloc::thread_alloc_ix();
+    let target = process.self_pid().ok_or_else(badarg)?;
+    let reply = move || {
+        // Port of erl_alloc.c (reply_alloc_info), OTP-29.1.1.
+        let ix = arinsal_alloc::thread_alloc_ix();
+        let data = allocator_data_owned(
+            &allocators,
+            sources.as_ref(),
+            ix,
+            requester,
+            only_sizes,
+            internal,
+        );
+        let reply = OwnedTerm::Tuple(vec![reference.clone(), OwnedTerm::Int(ix as i64), data]);
+        let Ok(message) = super::Message::from_owned(&reply) else {
+            return;
+        };
+        if let Ok(scheduler) = runtime.scheduler() {
+            let _ = scheduler.send(target, target, message);
+        }
+    };
+    // Port of erl_alloc.c (erts_request_alloc_info), OTP-29.1.1.
+    runtime.scheduler()?.erts_schedule_multi_misc_aux_work_tids(
+        true,
+        1,
+        arinsal_erts_process::ssi::erts_no_aux_work_threads() as usize - 1,
+        reply.clone(),
+    );
+    reply();
     Ok(Term::atom(arinsal_term::atoms::TRUE))
 }
 
-fn validate_request<'a>(
-    reference: &OwnedTerm,
-    allocators: &'a OwnedTerm,
-) -> Result<Vec<&'a str>, VmError> {
-    if !matches!(reference, OwnedTerm::Ref { .. }) {
+// Port of erts/emulator/beam/erl_alloc.c (erts_request_alloc_info), OTP-29.1.1.
+fn validate_request(reference: Term, allocators: Term) -> Result<Vec<&'static str>, VmError> {
+    if tag_val_def(reference) != TagValDef::Ref || tag_val_def(allocators) != TagValDef::List {
         return Err(badarg());
     }
-    let OwnedTerm::List { elems, tail } = allocators else {
-        return Err(badarg());
-    };
-    if **tail != OwnedTerm::Nil {
-        return Err(badarg());
-    }
-    let mut names = Vec::with_capacity(elems.len());
-    for item in elems {
-        let OwnedTerm::Atom(name) = item else {
-            return Err(badarg());
-        };
-        if !ALLOCATORS.contains(&name.as_str()) || names.contains(&name.as_str()) {
+    let mut names = Vec::new();
+    arinsal_term::erl_term::for_each_list_term(allocators, |item| {
+        let name = item.as_atom().and_then(|atom| global_atoms().text(atom));
+        let name = arinsal_alloc::typed::allocator_names()
+            .iter()
+            .copied()
+            .chain([
+                "sys_alloc",
+                "test_alloc",
+                "alloc_util",
+                "mseg_alloc",
+                "erts_mmap",
+            ])
+            .find(|known| Some(*known) == name)
+            .ok_or_else(badarg)?;
+        if names.contains(&name) {
             return Err(badarg());
         }
-        names.push(name.as_str());
-    }
+        names.push(name);
+        Ok(())
+    })
+    .map_err(|_| badarg())?;
     Ok(names)
 }
 
-/// The reply of scheduler `worker` for the requested allocators: the instances that thread
-/// reports, as `{Allocator, Instance, SizeInfo}`. The first scheduler also reports the global
-/// instance 0 and the dirty instances, which no scheduler owns.
+/// The replying thread reports its own instances. The requester also reports index zero.
 // Port of erts/emulator/beam/erl_alloc.c:3102 (reply_alloc_info with `air->only_sz`), OTP-29.1.1.
-fn allocator_data_owned(names: &[String], sources: &MemorySources, worker: usize) -> OwnedTerm {
+fn allocator_data_owned(
+    allocators: &[(&str, Option<super::AllocatorSystemInfo>)],
+    sources: Option<&MemorySources>,
+    ix: usize,
+    requester: usize,
+    only_sizes: bool,
+    internal: bool,
+) -> OwnedTerm {
+    use OwnedTerm as O;
     let mut entries = Vec::new();
-    for name in names {
-        let Some(count) = arinsal_alloc::typed::instance_count(name) else {
-            // alloc_util, mseg_alloc, erts_mmap: no alloc_util instances to report.
-            if worker == 0 {
-                entries.push(OwnedTerm::Tuple(vec![
-                    OwnedTerm::Atom(name.clone()),
-                    OwnedTerm::Int(0),
-                    OwnedTerm::Nil,
-                ]));
+    let global_instances = ix == requester;
+    for &(name, spec) in allocators {
+        match name {
+            "mseg_alloc" => {
+                entries.push(mseg_instance_owned(ix, only_sizes));
+                if global_instances {
+                    entries.push(mseg_instance_owned(0, only_sizes));
+                }
             }
-            continue;
-        };
-        let schedulers = arinsal_alloc::typed::scheduler_instances(name).unwrap_or(0);
-        let mut instances = Vec::new();
-        if worker == 0 {
-            instances.push(0);
-        }
-        if worker < schedulers {
-            instances.push(worker + 1);
-        }
-        if worker == 0 {
-            instances.extend(schedulers + 1..count);
-        }
-        instances.sort_unstable();
-        for instance in instances {
-            let external = if instance == 0 {
-                sources.blocks_in(name)
-            } else {
-                0
-            };
-            entries.push(OwnedTerm::Tuple(vec![
-                OwnedTerm::Atom(name.clone()),
-                OwnedTerm::Int(instance as i64),
-                instance_sizes_owned(name, instance, external),
-            ]));
+            "sys_alloc" | "alloc_util" | "erts_mmap" => {
+                if global_instances {
+                    let info = match (name, only_sizes) {
+                        ("sys_alloc", false) => owned_list(vec![super::option(
+                            "options",
+                            owned_list(super::sys_alloc_option_terms()),
+                        )]),
+                        ("alloc_util", false) => {
+                            let configured = arinsal_args::active_allocator_options();
+                            let (_, _, _, _, _, ycs, mmc, sac) =
+                                super::allocator_global_settings(&configured.flags);
+                            super::alloc_util_option_terms(ycs, mmc, sac)
+                        }
+                        _ => O::Nil,
+                    };
+                    entries.push(O::Tuple(vec![O::Atom(name.into()), O::Int(0), info]));
+                }
+            }
+            _ => {
+                let Some(spec) = spec.filter(|spec| {
+                    spec.enabled && arinsal_alloc::typed::instance_count(name).is_some()
+                }) else {
+                    if global_instances {
+                        entries.push(super::option(name, O::Atom("false".into())));
+                    }
+                    continue;
+                };
+                // erts conses the local instance in front of the global instance.
+                let local = (spec.thread_specific && ix != 0).then_some(ix);
+                let global = global_instances.then_some(0);
+                for instance in local.into_iter().chain(global) {
+                    let info = arinsal_alloc::typed::allocator_info(name, instance)
+                        .expect("allocator instance for replying thread");
+                    let details = if only_sizes {
+                        let external = if instance == 0 {
+                            sources
+                                .expect("memory sources for requested allocator")
+                                .blocks_in(name)
+                        } else {
+                            0
+                        };
+                        instance_sizes_owned(name, &info, external, internal)
+                    } else {
+                        instance_info_owned(name, &info, spec)
+                    };
+                    entries.push(O::Tuple(vec![
+                        O::Atom(name.into()),
+                        O::Int(instance as i64),
+                        details,
+                    ]));
+                }
+            }
         }
     }
     owned_list(entries)
+}
+
+// Port of erts/emulator/sys/common/erl_mseg.c
+// (erts_mseg_info, info_memkind, info_options, info_status, info_calls), OTP-29.1.1.
+fn mseg_instance_owned(index: usize, only_sizes: bool) -> OwnedTerm {
+    use OwnedTerm as O;
+    let info = arinsal_alloc::mseg::erts_mseg_info(index);
+    let status = info.status;
+    let uint = |value: u64| {
+        i64::try_from(value).map_or_else(
+            |_| O::BigInt(arinsal_etf::BigInt::from_digits(vec![value], false)),
+            O::Int,
+        )
+    };
+    let int = |value: usize| uint(value as u64);
+    let series = |name: &str, current, max, ever| {
+        O::Tuple(vec![
+            O::Atom(name.into()),
+            int(current),
+            int(max),
+            int(ever),
+        ])
+    };
+    let pair = |name: &str, value| O::Tuple(vec![O::Atom(name.into()), value]);
+    let chars =
+        |value: &str| owned_list(value.bytes().map(|byte| O::Int(i64::from(byte))).collect());
+    let sizes = series(
+        "segments_size",
+        status.size_current,
+        status.size_max,
+        status.size_max_ever,
+    );
+    let details = if only_sizes {
+        owned_list(vec![sizes])
+    } else {
+        let status = owned_list(vec![
+            pair("cached_segments", int(status.cached_segments)),
+            pair("cache_hits", uint(status.cache_hits)),
+            series(
+                "segments",
+                status.segments_current,
+                status.segments_max,
+                status.segments_max_ever,
+            ),
+            pair("segments_watermark", int(status.segments_watermark)),
+            sizes,
+        ]);
+        let calls = info.calls;
+        let calls = [
+            ("mseg_alloc", calls.alloc),
+            ("mseg_dealloc", calls.dealloc),
+            ("mseg_realloc", calls.realloc),
+            ("mseg_create_resize", calls.create_resize),
+            ("mseg_create", calls.create),
+            ("mseg_destroy", calls.destroy),
+            ("mseg_recreate", calls.recreate),
+            ("mseg_clear_cache", calls.clear_cache),
+            ("mseg_check_cache", calls.check_cache),
+        ];
+        let calls = owned_list(
+            calls
+                .into_iter()
+                .map(|(name, count)| {
+                    O::Tuple(vec![
+                        O::Atom(name.into()),
+                        uint(count.giga),
+                        O::Int(i64::from(count.count)),
+                    ])
+                })
+                .collect(),
+        );
+        let config = info.config;
+        owned_list(vec![
+            pair("version", chars(info.version)),
+            pair(
+                "options",
+                owned_list(vec![
+                    pair("amcbf", int(config.absolute_bad_fit)),
+                    pair("rmcbf", int(config.relative_bad_fit)),
+                    pair("mcs", int(config.max_cache_size)),
+                ]),
+            ),
+            pair(
+                "memkind",
+                owned_list(vec![
+                    pair("name", chars("all memory")),
+                    pair("status", status),
+                    pair("calls", calls),
+                ]),
+            ),
+        ])
+    };
+    O::Tuple(vec![O::Atom("mseg_alloc".into()), int(index), details])
+}
+
+/// Full allocator information uses one snapshot of the owner's class and call counters.
+// Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_info), OTP-29.1.1.
+fn instance_info_owned(
+    allocator: &str,
+    info: &AllocatorInfo,
+    mut spec: super::AllocatorSystemInfo,
+) -> OwnedTerm {
+    let global = info.instance == 0;
+    let (strategy_version, util_version) = info.version;
+    spec.sbct = info.options.sbct as u64;
+    let mut sections = vec![
+        owned_tuple(vec![
+            OwnedTerm::Atom("versions".into()),
+            super::owned_text(strategy_version),
+            super::owned_text(util_version),
+        ]),
+        super::option(
+            "options",
+            super::allocator_options(&spec, global, Some(&info.options)),
+        ),
+    ];
+    if allocator == "fix_alloc" && info.mbcs_pool.is_none() {
+        sections.push(fix_types_owned(info.instance, false));
+    }
+    sections.push(super::option(
+        "mbcs",
+        super::allocator_class_info(allocator, &info.mbcs),
+    ));
+    if let Some(pool) = &info.mbcs_pool {
+        sections.push(pool_info_owned(allocator, pool, false));
+    }
+    sections.push(super::option(
+        "sbcs",
+        super::allocator_class_info(allocator, &info.sbcs),
+    ));
+    sections.push(super::option(
+        "calls",
+        super::allocator_calls_info(allocator, &info.call_counts),
+    ));
+    owned_list(sections)
 }
 
 /// `erts_alcu_sz_info` of one instance: fixed-size types, then the `mbcs`, `mbcs_pool` and
@@ -204,11 +369,13 @@ fn allocator_data_owned(names: &[String], sources: &MemorySources, worker: usize
 // Port of erts/emulator/beam/erl_alloc_util.c:5765 (erts_alcu_sz_info), :4897 (sz_info_fix) and
 // :4969 (sz_info_carriers), OTP-29.1.1. `external` are the bytes Arinsal keeps outside this
 // allocator that erts allocates from it.
-fn instance_sizes_owned(allocator: &str, instance: usize, external: u64) -> OwnedTerm {
+fn instance_sizes_owned(
+    allocator: &str,
+    info: &AllocatorInfo,
+    external: u64,
+    internal: bool,
+) -> OwnedTerm {
     use arinsal_alloc::alloc_util::AllocatorClassInfo;
-    let Some(info) = arinsal_alloc::typed::allocator_info(allocator, instance) else {
-        return OwnedTerm::Nil;
-    };
     let class = |name: &str, class: &AllocatorClassInfo, external: u64| {
         let size = |current: usize, max: usize, max_ever: usize| {
             owned_tuple(vec![
@@ -249,76 +416,103 @@ fn instance_sizes_owned(allocator: &str, instance: usize, external: u64) -> Owne
         ])
     };
     let mut sections = Vec::new();
-    if allocator == "fix_alloc" {
-        sections.push(fix_types_owned(instance));
+    if allocator == "fix_alloc" && (internal || info.mbcs_pool.is_none()) {
+        sections.push(fix_types_owned(info.instance, info.mbcs_pool.is_some()));
     }
     sections.push(class("mbcs", &info.mbcs, external));
-    if let Some(pool) = info.mbcs_pool {
-        sections.push(owned_tuple(vec![
-            OwnedTerm::Atom("mbcs_pool".into()),
-            owned_list(vec![
-                owned_tuple(vec![
-                    OwnedTerm::Atom("blocks".into()),
-                    owned_list(Vec::new()),
-                ]),
-                owned_tuple(vec![
-                    OwnedTerm::Atom("carriers_size".into()),
-                    OwnedTerm::Int(pool.carriers_size as i64),
-                ]),
-            ]),
-        ]));
+    if let Some(pool) = &info.mbcs_pool {
+        sections.push(pool_info_owned(allocator, pool, true));
     }
     sections.push(class("sbcs", &info.sbcs, 0));
     owned_list(sections)
 }
 
+// Port of erts/emulator/beam/erl_alloc_util.c (info_cpool), OTP-29.1.1.
+fn pool_info_owned(allocator: &str, pool: &CarrierPoolStats, only_sizes: bool) -> OwnedTerm {
+    use OwnedTerm as O;
+    let mut blocks = Vec::new();
+    if pool.blocks_size != 0 || (!only_sizes && pool.blocks != 0) {
+        let mut stats = Vec::new();
+        if !only_sizes {
+            stats.push(super::option("count", O::Int(pool.blocks as i64)));
+        }
+        stats.push(super::option("size", O::Int(pool.blocks_size as i64)));
+        blocks.push(super::option(allocator, owned_list(stats)));
+    }
+    let mut sections = vec![super::option("blocks", owned_list(blocks))];
+    if !only_sizes {
+        sections.push(super::option("carriers", O::Int(pool.carriers as i64)));
+    }
+    sections.push(super::option(
+        "carriers_size",
+        O::Int(pool.carriers_size as i64),
+    ));
+    if !only_sizes {
+        let calls = [
+            ("entrance_removed", pool.entrance_removed),
+            ("skip_race", pool.skip_race),
+            ("skip_homecoming", pool.skip_homecoming),
+            ("skip_not_pooled", pool.skip_not_pooled),
+            ("skip_busy", pool.skip_busy),
+            ("skip_size", pool.skip_size),
+            ("fetch", pool.fetch),
+            ("fail", pool.fail),
+            ("fail_pend_dealloc", pool.fail_pend_dealloc),
+            ("fail_shared", pool.fail_shared),
+            ("fail_pooled", pool.fail_pooled),
+        ];
+        sections.extend(calls.into_iter().map(|(name, count)| {
+            owned_tuple(vec![
+                O::Atom(name.into()),
+                O::Int(count.giga as i64),
+                O::Int(i64::from(count.count)),
+            ])
+        }));
+    }
+    super::option("mbcs_pool", owned_list(sections))
+}
+
 /// The `fix_types` entry from fix_alloc's per-type counters.
-// Port of erts/emulator/beam/erl_alloc_util.c:4897 (`sz_info_fix`) and erl_alloc.c:2464
-// (`add_fix_values` for MSG_REF), OTP-29.1.1.
-fn fix_types_owned(instance: usize) -> OwnedTerm {
-    let (timer_allocated, timer_used) =
-        arinsal_alloc::typed::fix_bytes(arinsal_alloc::typed::ErtsAlcType::BIF_TIMER, instance)
-            .unwrap_or((0, 0));
-    let (allocated, used) =
-        arinsal_alloc::typed::fix_bytes(arinsal_alloc::typed::ErtsAlcType::PROC, instance)
-            .unwrap_or((0, 0));
-    let (monitor_allocated, monitor_used) =
-        arinsal_alloc::typed::fix_bytes(arinsal_alloc::typed::ErtsAlcType::MONITOR, instance)
-            .unwrap_or((0, 0));
-    let (msg_ref_allocated, msg_ref_used) =
-        arinsal_alloc::typed::fix_bytes(arinsal_alloc::typed::ErtsAlcType::MSG_REF, instance)
-            .unwrap_or((0, 0));
-    let (mindirection_allocated, mindirection_used) =
-        arinsal_alloc::typed::fix_bytes(arinsal_alloc::typed::ErtsAlcType::MINDIRECTION, instance)
-            .unwrap_or((0, 0));
-    let types = owned_list(vec![
+// Port of erts/emulator/beam/erl_alloc_util.c (sz_info_fix, add_fix_types), OTP-29.1.1.
+fn fix_types_owned(instance: usize, pooled: bool) -> OwnedTerm {
+    use OwnedTerm as O;
+    use arinsal_alloc::typed::{ErtsAlcType, fix_bytes};
+    // Follow erl_alloc.types declaration order. ALLOC-FIX-TYPES-1 tracks the missing owners.
+    let types = [
+        ("proc", ErtsAlcType::PROC),
+        ("msg_ref", ErtsAlcType::MSG_REF),
+        ("ll_ptimer", ErtsAlcType::LL_PTIMER),
+        ("hl_ptimer", ErtsAlcType::HL_PTIMER),
+        ("bif_timer", ErtsAlcType::BIF_TIMER),
+        ("magic_indirection", ErtsAlcType::MINDIRECTION),
+        ("sl_thr_q_element", ErtsAlcType::THR_Q_EL_SL),
+        ("monitor", ErtsAlcType::MONITOR),
+        ("link", ErtsAlcType::LINK),
+    ];
+    let types = owned_list(
+        types
+            .into_iter()
+            .map(|(name, allocation_type)| {
+                let (allocated, used) =
+                    fix_bytes(allocation_type, instance).expect("registered fixed-size type");
+                let uint = |bytes: usize| {
+                    i64::try_from(bytes)
+                        .map(O::Int)
+                        .unwrap_or_else(|_| O::BigInt(arinsal_etf::BigInt::from(bytes as u64)))
+                };
+                owned_tuple(vec![O::Atom(name.into()), uint(allocated), uint(used)])
+            })
+            .collect(),
+    );
+    if pooled {
         owned_tuple(vec![
-            OwnedTerm::Atom("proc".into()),
-            OwnedTerm::Int(allocated as i64),
-            OwnedTerm::Int(used as i64),
-        ]),
-        owned_tuple(vec![
-            OwnedTerm::Atom("monitor".into()),
-            OwnedTerm::Int(monitor_allocated as i64),
-            OwnedTerm::Int(monitor_used as i64),
-        ]),
-        owned_tuple(vec![
-            OwnedTerm::Atom("msg_ref".into()),
-            OwnedTerm::Int(msg_ref_allocated as i64),
-            OwnedTerm::Int(msg_ref_used as i64),
-        ]),
-        owned_tuple(vec![
-            OwnedTerm::Atom("bif_timer".into()),
-            OwnedTerm::Int(timer_allocated as i64),
-            OwnedTerm::Int(timer_used as i64),
-        ]),
-        owned_tuple(vec![
-            OwnedTerm::Atom("magic_indirection".into()),
-            OwnedTerm::Int(mindirection_allocated as i64),
-            OwnedTerm::Int(mindirection_used as i64),
-        ]),
-    ]);
-    owned_tuple(vec![OwnedTerm::Atom("fix_types".into()), types])
+            O::Atom("fix_types".into()),
+            O::BigInt(arinsal_etf::BigInt::from(u64::MAX)),
+            types,
+        ])
+    } else {
+        super::option("fix_types", types)
+    }
 }
 
 fn owned_tuple(fields: Vec<OwnedTerm>) -> OwnedTerm {
