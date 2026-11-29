@@ -29,7 +29,7 @@ impl std::fmt::Debug for ErtsAlcType {
 
 /// Name and serving allocator (index in `ALLOCATOR_NAMES`, mapped like erl_alloc.types) of each
 /// type, indexed by the type number.
-const ALC_TYPES: [(&str, u8); 42] = [
+const ALC_TYPES: [(&str, u8); 43] = [
     ("HEAP", 4),
     ("OLD_HEAP", 4),
     ("HEAP_FRAG", 4),
@@ -72,6 +72,7 @@ const ALC_TYPES: [(&str, u8); 42] = [
     ("HL_PTIMER", 6),
     ("LINK_EXT", 2),
     ("ESTACK", 0),
+    ("CATCHES", 3),
 ];
 
 // Fixed-size type indices encoded in the generated allocation types in erl_alloc.h.
@@ -178,6 +179,8 @@ impl ErtsAlcType {
     pub const LINK_EXT: Self = Self(40);
     /// Scheduler-local work stacks (`ERTS_ALC_T_ESTACK`), served by temp_alloc.
     pub const ESTACK: Self = Self(41);
+    /// Catch handler arrays (`ERTS_ALC_T_CATCHES`, erl_alloc.types), served by ll_alloc.
+    pub const CATCHES: Self = Self(42);
 
     /// Name generated from `erl_alloc.types`.
     pub const fn name(self) -> &'static str {
@@ -2085,17 +2088,25 @@ pub fn msg_alloc(bytes: usize) -> Result<std::ptr::NonNull<u8>, AllocError> {
     std::ptr::NonNull::new(base.cast::<u8>()).ok_or(AllocError::InvalidAllocation)
 }
 
-/// Allocate an empty message node from the scheduler pool, falling back to `MSG_REF` fix_alloc.
-// Port of `ERTS_SCHED_PREF_QUICK_ALLOC_IMPL(message_ref, ...)`, erl_message.c, OTP-29.1.1.
+/// Allocate an empty message node (`ErtsMessageRef`) of `bytes`, the size given to
+/// [`init_message_ref_alloc`], from the scheduler pool, falling back to `MSG_REF` fix_alloc.
+// Port of `ERTS_SCHED_PREF_QUICK_ALLOC_IMPL(message_ref, ...)` (message_ref_alloc),
+// erl_message.c, OTP-29.1.1.
+#[inline]
 pub fn msg_ref_alloc(bytes: usize) -> Result<MessageRefBlock, AllocError> {
     let (ix, scheduler) = crate::instances::thread_alloc_ix_and_scheduler();
-    if ix != 0
-        && scheduler
-        && let Some(pool) = msg_ref_pool(bytes)
+    if scheduler
+        && let Some(pool) = MSG_REF_POOL.get()
         && let Some(block) = pool.alloc(ix - 1)
     {
         return Ok(MessageRefBlock(block));
     }
+    msg_ref_fix_alloc(ix, bytes)
+}
+
+/// The `erts_alloc(ERTS_ALC_T_MSG_REF, ...)` fallback of [`msg_ref_alloc`].
+#[inline(never)]
+fn msg_ref_fix_alloc(ix: usize, bytes: usize) -> Result<MessageRefBlock, AllocError> {
     let (_, payload) = fix_alloc_at(ix, ErtsAlcType::MSG_REF, bytes)?;
     std::ptr::NonNull::new(payload.cast::<u8>())
         .map(MessageRefBlock)
@@ -2104,6 +2115,7 @@ pub fn msg_ref_alloc(bytes: usize) -> Result<MessageRefBlock, AllocError> {
 
 /// Free an empty message node to its SSPA chunk or to MSG_REF fix_alloc.
 // Port of `message_ref_free`, erl_message.c, OTP-29.1.1.
+#[inline]
 pub fn msg_ref_free(block: MessageRefBlock) {
     let (ix, scheduler) = crate::instances::thread_alloc_ix_and_scheduler();
     let cix = if scheduler { (ix - 1) as isize } else { -1 };
@@ -2112,6 +2124,12 @@ pub fn msg_ref_free(block: MessageRefBlock) {
     {
         return;
     }
+    msg_ref_fix_free(ix, block);
+}
+
+/// The `erts_free(ERTS_ALC_T_MSG_REF, ...)` fallback of [`msg_ref_free`].
+#[inline(never)]
+fn msg_ref_fix_free(ix: usize, block: MessageRefBlock) {
     let handle = driver_handle(block.0.as_ptr());
     let _ = fix_free_at(ix, ErtsAlcType::MSG_REF, handle);
 }
@@ -2161,21 +2179,21 @@ pub(crate) fn pre_alloc_data_free(handle: InstanceAllocation) {
 static MSG_REF_POOL: OnceLock<crate::sspa::SspaPool> = OnceLock::new();
 static THR_Q_ELEMENT_POOL: OnceLock<crate::sspa::SspaPool> = OnceLock::new();
 
-fn msg_ref_pool(bytes: usize) -> Option<&'static crate::sspa::SspaPool> {
-    if let Some(pool) = MSG_REF_POOL.get() {
-        return (pool.block_size() == bytes).then_some(pool);
-    }
-    let schedulers = configured()
-        .map(|(schedulers, _)| schedulers)
-        .unwrap_or_else(|| crate::cpuinfo::default_schedulers().0);
+/// Create the scheduler-preferred pool of message references of `bytes`, once; false if
+/// already created or the pool cannot be created.
+// Port of `init_message_ref_alloc` (ERTS_SCHED_PREF_QUICK_ALLOC_IMPL(message_ref, ...,
+// ERL_MESSAGE_BUF_SZ, ...)), run by `init_message`, erl_message.c, OTP-29.1.1.
+pub fn init_message_ref_alloc(bytes: usize, schedulers: usize) -> bool {
+    // erl_message.h ERL_MESSAGE_BUF_SZ is 500; erl_alloc.h ERTS_PRE_ALLOC_SIZE under DEBUG.
     let prealloc_size = if cfg!(debug_assertions) {
         500 / 10 + 10
     } else {
         500
     };
-    let pool = crate::sspa::SspaPool::new(bytes, prealloc_size, schedulers)?;
-    let _ = MSG_REF_POOL.set(pool);
-    MSG_REF_POOL.get().filter(|pool| pool.block_size() == bytes)
+    match crate::sspa::SspaPool::new(bytes, prealloc_size, schedulers) {
+        Some(pool) => MSG_REF_POOL.set(pool).is_ok(),
+        None => false,
+    }
 }
 
 /// Create the scheduler-preferred pool of `ErtsThrQElement_t`, once; false if already created

@@ -45,6 +45,8 @@ mod nif_binding;
 mod nif_crypto;
 mod nif_dynamic;
 mod nif_nb;
+#[cfg(target_os = "linux")]
+mod nif_select_differential;
 mod nif_thread_send_env;
 mod otp_triage_d_differential;
 mod pid_layout_differential;

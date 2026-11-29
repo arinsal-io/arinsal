@@ -2,7 +2,7 @@
 // Port of erts/emulator/beam/error.h:222-230 and beam_common.c:880-1055, OTP-29.1.1.
 
 use arinsal_term::{
-    ErtsCodeMfa, ProcessHeap, Term, atoms, neg_bignum_prefix_at, release_halloc_tail, tuple2_at,
+    ErtsCodeMfa, HeapAlloc, ProcessHeap, Term, atoms, neg_bignum_prefix_at, tuple2_at,
 };
 use std::ffi::c_void;
 
@@ -26,6 +26,37 @@ const _: () = assert!(STACKTRACE_TRACE_OFFSET_WORDS == 5);
 pub(crate) struct StackTrace(*mut StackTraceLayout);
 
 impl StackTrace {
+    /// Read the StackTrace embedded in the runtime-owned ftrace tuple.
+    // Port of erts/emulator/beam/beam_common.c:1079-1087 (get_trace_from_exc), OTP-29.1.1.
+    pub(crate) fn from_exception(exc: Term) -> Option<Self> {
+        if exc == Term::NIL {
+            return None;
+        }
+        let big = exception_word(exc, 1);
+        debug_assert_eq!(big & 3, 2);
+        let ptr = big.wrapping_sub(2) as *mut StackTraceLayout;
+        debug_assert!(matches!(load_word(ptr.cast(), 0) & 63, 0x08 | 0x0c));
+        Some(Self(ptr))
+    }
+
+    /// A negative header means raise/3 supplied the complete symbolic trace.
+    // Port of erts/emulator/beam/beam_common.c:1117-1125 (is_raised_exc), OTP-29.1.1.
+    pub(crate) fn is_raised(self) -> bool {
+        load_word(self.0.cast(), 0) & 63 == 0x0c
+    }
+
+    /// The original exception flags in a saved stacktrace.
+    pub(crate) fn freason(self) -> u64 {
+        // SAFETY: Both save_stacktrace and raise_3 initialize freason before publishing ftrace.
+        unsafe { ptr::addr_of!((*self.0).freason).read() }
+    }
+
+    /// The function saved at the point of failure.
+    pub(crate) fn current(self) -> *const ErtsCodeMfa {
+        // SAFETY: save_stacktrace and raise_3 initialize current before publishing ftrace.
+        unsafe { ptr::addr_of!((*self.0).current).read() }
+    }
+
     /// Initialize the bignum header, exception word and depth in the HAlloc block.
     // Port of erts/emulator/beam/beam_common.c:880-893 (save_stacktrace), OTP-29.1.1.
     pub(crate) fn initialize(start: *mut u64, freason: u64, max_depth: usize) -> Self {
@@ -126,6 +157,25 @@ impl StackTrace {
             ptr::addr_of_mut!((*self.0).depth).write((depth + 1) as i32);
         }
     }
+}
+
+/// Reads the argument term (or explicit trace list) from a saved exception.
+// Port of erts/emulator/beam/beam_common.c:1099-1106 (get_args_from_exc), OTP-29.1.1.
+pub(crate) fn get_args_from_exc(exc: Term) -> Term {
+    crate::native_hooks::from_raw(exception_word(exc, 2))
+}
+
+/// Reads error metadata from a saved exception.
+// Port of erts/emulator/beam/beam_common.c:1108-1115 (get_error_info_from_exc), OTP-29.1.1.
+pub(crate) fn get_error_info_from_exc(exc: Term) -> Term {
+    crate::native_hooks::from_raw(exception_word(exc, 3))
+}
+
+fn exception_word(exc: Term, index: usize) -> u64 {
+    debug_assert_eq!(exc.word() & 3, 2);
+    let tuple = exc.word().wrapping_sub(2) as *const u64;
+    debug_assert_eq!(load_word(tuple, 0), 3 << 6);
+    load_word(tuple, index)
 }
 
 /// Allocate a BIF error-info flatmap and its trailing key tuple in one HAlloc.
@@ -325,14 +375,14 @@ pub(crate) fn raise_3_store(heap: &mut ProcessHeap, reason: u64, stacktrace: Ter
     let ftrace = boxed_term(hp);
     hp = hp.wrapping_add(4);
     heap.abi.ftrace = ftrace.word();
-    release_halloc_tail(heap, hp_end, hp);
+    heap.release(hp_end, hp);
     Some(ftrace)
 }
 
 #[inline(always)]
 fn load_word(base: *const u64, index: usize) -> u64 {
-    // SAFETY: the validation pass proved these source cons and tuple words initialized, and
-    // HAlloc does not move the process heap while this BIF copies them.
+    // SAFETY: callers read initialized words of a live internal ftrace, or cons and tuple
+    // words proved initialized by raise_3's validation. HAlloc does not move the heap.
     unsafe { base.add(index).read() }
 }
 

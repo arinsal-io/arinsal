@@ -1,4 +1,5 @@
 //! OTP startup through the first process used by ERTS.
+//! Port of erts/emulator/beam/erl_init.c, OTP-29.1.1.
 
 use crate::{Vm, VmError};
 use arinsal_term::{Term, TermBuilder, VecHeap, global_atoms};
@@ -154,7 +155,7 @@ fn load_preloaded(vm: &Vm, erts_ebin: &Path) -> Result<(), VmError> {
         // Port of erts/emulator/beam/beam_load.c:103-122 (erts_preload_module), OTP-29.1.1.
         let beam = arinsal_beam::read(&bytes).map_err(|error| VmError::Load(error.to_string()))?;
         let prepared = vm
-            .prepare_loading(beam, &bytes)
+            .prepare_loading(beam)
             .map_err(crate::load::PrepareLoadingError::into_vm_error)?;
         let on_load = prepared.has_on_load();
         Vm::finish_loading(&staging, prepared, on_load);

@@ -99,19 +99,10 @@ pub fn d2d_small_int(ieee_mantissa: u64, ieee_exponent: u32) -> Option<FloatingD
     if m2 & mask != 0 {
         return None;
     }
-    let mut decimal = FloatingDecimal64 {
+    Some(FloatingDecimal64 {
         mantissa: m2 >> -e2,
         exponent: 0,
-    };
-    loop {
-        let quotient = decimal.mantissa / 10;
-        if decimal.mantissa - 10 * quotient != 0 {
-            break;
-        }
-        decimal.mantissa = quotient;
-        decimal.exponent += 1;
-    }
-    Some(decimal)
+    })
 }
 
 #[inline]

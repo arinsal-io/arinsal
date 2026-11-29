@@ -81,7 +81,20 @@ fn os_version_number(rest: &mut &str) -> i64 {
 // Port of erts/emulator/beam/erl_bif_info.c:4160 (statistics_1), OTP-29.1.1.
 pub(crate) extern "C" fn statistics_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     crate::natives::bif::bif_sched(c_p, reg, i, |_vm, process, ctx, [selector]| {
-        crate::natives::sys::statistics(process, Some(ctx.esdp()), selector)
+        if selector == Term::atom(atoms::GARBAGE_COLLECTION) {
+            // Port of erl_bif_info.c:4235-4239 (statistics_1), OTP-29.1.1.
+            let reference = crate::erl_gc::erts_gc_info_request(process, ctx.esdp());
+            let export = GATHER_GC_INFO_RESULT_TRAP
+                .get()
+                .copied()
+                .expect("gather_gc_info_result export initialized by erl_init");
+            Err(VmError::TrapExport(crate::ExportTrap::new(
+                export,
+                vec![reference],
+            )))
+        } else {
+            crate::natives::sys::statistics(process, Some(ctx.esdp()), selector)
+        }
     })
 }
 
@@ -118,10 +131,19 @@ static IS_PROCESS_ALIVE_TRAP: std::sync::OnceLock<&'static arinsal_term::ExportE
     std::sync::OnceLock::new();
 static GATHER_SYSTEM_CHECK_RESULT_TRAP: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
+static GATHER_GC_INFO_RESULT_TRAP: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
 
 /// Initialize the exported continuations owned by `erts_bif_info_init`.
 // Port of erts/emulator/beam/erl_bif_info.c:6462-6465, OTP-29.1.1.
 pub(crate) fn init_trap_exports() {
+    // Port of erl_bif_info.c:6456-6457 (erts_bif_info_init), OTP-29.1.1.
+    crate::bif_traps::init_export_ref(
+        &GATHER_GC_INFO_RESULT_TRAP,
+        "erlang",
+        "gather_gc_info_result",
+        1,
+    );
     crate::bif_traps::init_export_ref(
         &IS_PROCESS_ALIVE_TRAP,
         "erts_internal",

@@ -446,54 +446,40 @@ pub(super) fn erts_build_mfa_item(
 /// Materialize a saved exception trace on the process heap.
 // Port of erts/emulator/beam/beam_common.c:1205 (`build_stacktrace`), OTP-29.1.1.
 pub(super) fn build_stacktrace(p: &mut Process, exc: Term) -> Term {
-    let Some((stack, args_term, error_info)) = ftrace_parts(exc) else {
+    use crate::raw::stacktrace::{StackTrace, get_args_from_exc, get_error_info_from_exc};
+
+    let Some(trace) = StackTrace::from_exception(exc) else {
         return Term::NIL;
     };
-    if stack.is_negative_bignum() {
-        return args_term;
+    if trace.is_raised() {
+        return get_args_from_exc(exc);
     }
-    let Some((freason, pc, current, trace)) = stack
-        .with_bignum_digits_mut(|digits| {
-            if digits.len() < STACKTRACE_HEADER_WORDS {
-                return None;
-            }
-            let (depth, max_depth) = stacktrace_depths(digits[3]);
-            if depth > max_depth || digits.len() < STACKTRACE_HEADER_WORDS + depth {
-                return None;
-            }
-            Some((
-                digits[0],
-                digits[1] as usize,
-                digits[2] as *const ErtsCodeMfa,
-                crate::raw::tmp::BorrowedWords::from_slice(
-                    &digits[STACKTRACE_HEADER_WORDS..STACKTRACE_HEADER_WORDS + depth],
-                ),
-            ))
-        })
-        .flatten()
-    else {
-        return Term::NIL;
-    };
+    let pc = trace.pc();
     let mut current_info = std::mem::MaybeUninit::uninit();
     let mut fi = if pc != 0 {
         erts_lookup_function_info(&mut current_info, pc, true)
-    } else if is_function_clause(freason) {
-        erts_lookup_function_info(&mut current_info, erts_codemfa_to_code(current), true)
+    } else if is_function_clause(trace.freason()) {
+        erts_lookup_function_info(
+            &mut current_info,
+            erts_codemfa_to_code(trace.current()),
+            true,
+        )
     } else {
-        erts_set_current_function(&mut current_info, current)
+        erts_set_current_function(&mut current_info, trace.current())
     };
-    let depth = trace.len();
+    let depth = trace.depth();
     let args = if fi.present() {
-        args_term
+        get_args_from_exc(exc)
     } else {
         if depth == 0 {
             fi = erts_set_current_function(&mut current_info, &p.initial);
         }
         Term::atom(arinsal_term::atoms::TRUE)
     };
+    let error_info = get_error_info_from_exc(exc);
     let mut stk = crate::raw::tmp::TmpBuf::with_capacity(depth);
     let mut heap_size = if fi.present() { fi.needed + 2 } else { 0 };
-    let frames = stk.lookup_stacktrace_functions(|index| trace.get(index) as usize, &mut heap_size);
+    let frames = stk.lookup_stacktrace_functions(|index| trace.trace(index), &mut heap_size);
     let mut hp = p.heap.alloc_halloc(heap_size);
     let mut res = build_stacktrace_frames(&mut hp, frames);
     if fi.present() {

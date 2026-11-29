@@ -557,7 +557,6 @@ fn create_child(
     // in place.
     let system_proc = so.system_proc;
     let init_child = |child_pid: Pid, child: &mut Process| -> Result<(), VmError> {
-        child.heap.set_min_bin_vheap_size(min_bin_vheap as u64);
         // Both active and user priority come from so->priority; a normal priority is the
         // absent flag (process_info reports `normal` for it).
         if priority != Priority::Normal {
@@ -654,6 +653,7 @@ fn create_child(
                 heap_words,
                 parent_alloc_ix,
                 min_heap,
+                min_bin_vheap as u64,
             )
         },
         init_child,

@@ -158,14 +158,6 @@ impl<T> RawSlot<T> {
         unsafe { Arc::from_raw(ptr) }
     }
 
-    /// Publish `value` in a slot no thread reads (a staging code index) and release the former
-    /// slot ownership now, as erts frees the old `beam_catches` area (`gc_old_vec`).
-    pub(crate) fn store_unread(&self, value: Arc<T>) {
-        if let Some(former) = self.store(value) {
-            former.release();
-        }
-    }
-
     /// Publish `value` and transfer the former slot ownership to a later operation.
     pub(crate) fn store(&self, value: Arc<T>) -> Option<RetireOp> {
         let next = Arc::into_raw(value).cast_mut();

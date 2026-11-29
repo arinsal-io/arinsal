@@ -22,7 +22,7 @@ static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 const SOURCE: &str = r#"
 -module(halt_fixture).
 -export([status0/0, status1/0, status255/0, flush_output/0, no_flush/0,
-         busy_timeout/0, string/0, non_main/0, abort/0]).
+         busy_timeout/0, closing_port_timeout/0, string/0, non_main/0, abort/0]).
 status0() -> erlang:halt(0).
 status1() -> erlang:halt(1).
 status255() -> erlang:halt(255).
@@ -32,6 +32,18 @@ busy_timeout() ->
     Port = open_port({spawn, "cat"}, [binary]),
     true = port_command(Port, binary:copy(<<$x>>, 16 * 1024 * 1024)),
     erlang:halt(0, [{flush_timeout, 0}]).
+closing_port_timeout() ->
+    process_flag(trap_exit, true),
+    Port = open_port({spawn_executable, "/bin/sleep"}, [binary, {args, ["5"]}]),
+    true = port_command(Port, binary:copy(<<0>>, 2*1024*1024)),
+    {queue_size, Queued} = erlang:port_info(Port, queue_size),
+    true = Queued > 0,
+    Ref = monitor(port, Port),
+    true = exit(Port, shutdown),
+    receive {'DOWN', Ref, port, Port, shutdown} -> ok
+    after 5000 -> error(exit_not_delivered)
+    end,
+    erlang:halt(0, [{flush_timeout, 500}]).
 string() -> io:format("before"), erlang:halt("msg", [{flush, false}]).
 non_main() -> spawn(fun() -> erlang:halt(7) end), receive after 10000 -> ok end.
 abort() -> erlang:halt(abort).
@@ -139,6 +151,16 @@ fn halt_exit_status_output_and_port_timeout_match_otp_29() {
         assert_output_matches(&expected, &actual, function);
         let _ = fs::remove_dir_all(dir);
     }
+}
+
+#[test]
+fn halt_counts_ports_already_flushing_like_otp_29() {
+    let dir = fixture();
+    let expected = reference_eval(&dir, "closing_port_timeout");
+    let actual = arinsal_boot(&dir, "closing_port_timeout", None);
+    let _ = fs::remove_dir_all(dir);
+    assert_eq!(expected.status.code(), Some(255), "OTP flush timeout");
+    assert_output_matches(&expected, &actual, "closing_port_timeout");
 }
 
 #[test]

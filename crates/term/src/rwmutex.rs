@@ -11,7 +11,7 @@
 
 use std::cell::Cell;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
 /// Reader indicator slots a lock allocates. erts sizes its array from the scheduler count, so
@@ -91,6 +91,10 @@ struct ReaderSlot {
 /// `erts_rwmtx` created with `ERTS_RWMTX_TYPE_FREQUENT_READ`.
 pub struct FrequentReadRwLock<T> {
     writing: AtomicBool,
+    /// Threads blocked on `cv`: the `ETHR_RWMTX_WAIT_FLGS__` bits of `mtxb.flgs`. An unlock
+    /// takes the gate and wakes only when this is nonzero, as `ethr_rwmutex_rwunlock` calls
+    /// `rwmutex_unlock_wake` only when the cmpxchg finds wait flags.
+    waiters: AtomicU32,
     readers: Box<[ReaderSlot]>,
     gate: Mutex<()>,
     cv: Condvar,
@@ -113,6 +117,7 @@ impl<T> FrequentReadRwLock<T> {
             .collect();
         Self {
             writing: AtomicBool::new(false),
+            waiters: AtomicU32::new(0),
             readers,
             gate: Mutex::new(()),
             cv: Condvar::new(),
@@ -125,41 +130,54 @@ impl<T> FrequentReadRwLock<T> {
         self.data.get_mut()
     }
 
-    /// Shared lock. Port of `rwmutex_freqread_rlock` (try path, then wait).
+    /// Shared lock. Port of `rwmutex_freqread_rlock`: increment this group's indicator, then
+    /// check the writer flag; on a writer, restore the indicator
+    /// (`rwmutex_freqread_restore_failed_tryrlock`) and wait (`rwmutex_freqread_rlock_wait`).
     pub fn read(&self) -> FrequentReadGuard<'_, T> {
         let index = reader_index();
         loop {
-            self.readers[index].readers.fetch_add(1, Ordering::AcqRel);
-            std::sync::atomic::fence(Ordering::SeqCst);
-            if !self.writing.load(Ordering::Acquire) {
+            self.readers[index].readers.fetch_add(1, Ordering::SeqCst);
+            if !self.writing.load(Ordering::SeqCst) {
                 return FrequentReadGuard { lock: self, index };
             }
-            self.readers[index].readers.fetch_sub(1, Ordering::AcqRel);
+            self.dec_reader(index);
             let mut gate = self.gate();
-            self.cv.notify_all();
-            while self.writing.load(Ordering::Acquire) {
+            self.waiters.fetch_add(1, Ordering::SeqCst);
+            while self.writing.load(Ordering::SeqCst) {
                 gate = self.cv.wait(gate).expect("frequent-read rwmutex");
             }
+            self.waiters.fetch_sub(1, Ordering::SeqCst);
             drop(gate);
         }
     }
 
-    /// Exclusive lock. Port of `rwmutex_freqread_rwlock_wait`: set the writer
-    /// flag, then wait until every reader indicator is zero.
+    /// Exclusive lock. Port of `ethr_rwmutex_rwlock` (`ETHR_RWMUTEX_TYPE_FREQUENT_READ`): one
+    /// cmpxchg sets the writer flag; only a held lock or remaining readers enter
+    /// `rwmutex_freqread_rwlock_wait`.
     pub fn write(&self) -> FrequentWriteGuard<'_, T> {
-        let mut gate = self.gate();
-        while self.writing.load(Ordering::Acquire) {
-            gate = self.cv.wait(gate).expect("frequent-read rwmutex");
-        }
-        self.writing.store(true, Ordering::Release);
-        drop(gate);
-        loop {
-            let gate = self.gate();
-            if self.readers_are_zero() {
-                drop(gate);
-                break;
+        if self
+            .writing
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            let mut gate = self.gate();
+            self.waiters.fetch_add(1, Ordering::SeqCst);
+            while self
+                .writing
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                gate = self.cv.wait(gate).expect("frequent-read rwmutex");
             }
-            let _gate = self.cv.wait(gate).expect("frequent-read rwmutex");
+            self.waiters.fetch_sub(1, Ordering::SeqCst);
+        }
+        if !self.readers_are_zero() {
+            let mut gate = self.gate();
+            self.waiters.fetch_add(1, Ordering::SeqCst);
+            while !self.readers_are_zero() {
+                gate = self.cv.wait(gate).expect("frequent-read rwmutex");
+            }
+            self.waiters.fetch_sub(1, Ordering::SeqCst);
         }
         FrequentWriteGuard { lock: self }
     }
@@ -173,21 +191,36 @@ impl<T> FrequentReadRwLock<T> {
     fn readers_are_zero(&self) -> bool {
         self.readers[..reader_groups_array_size()]
             .iter()
-            .all(|slot| slot.readers.load(Ordering::Acquire) == 0)
+            .all(|slot| slot.readers.load(Ordering::SeqCst) == 0)
     }
 
-    fn unlock_read(&self, index: usize) {
-        let left = self.readers[index].readers.fetch_sub(1, Ordering::AcqRel) - 1;
-        if left == 0 && self.writing.load(Ordering::Acquire) {
-            let _gate = self.gate();
-            self.cv.notify_all();
+    /// `rwmutex_freqread_rdrs_dec_read` + the wake check of `ethr_rwmutex_runlock`: the last
+    /// reader of a group wakes a writer only when one waits.
+    fn dec_reader(&self, index: usize) {
+        let left = self.readers[index].readers.fetch_sub(1, Ordering::SeqCst) - 1;
+        if left == 0 && self.writing.load(Ordering::SeqCst) {
+            self.unlock_wake();
         }
     }
 
+    fn unlock_read(&self, index: usize) {
+        self.dec_reader(index);
+    }
+
+    /// `ethr_rwmutex_rwunlock`: clear the writer flag; wake only when waiters are recorded.
     fn unlock_write(&self) {
-        let _gate = self.gate();
-        self.writing.store(false, Ordering::Release);
-        self.cv.notify_all();
+        self.writing.store(false, Ordering::SeqCst);
+        self.unlock_wake();
+    }
+
+    /// `rwmutex_unlock_wake`, entered only when the wait flags are set. The waiter counts
+    /// itself under `gate` before re-checking the state, and both sides are SeqCst, so either
+    /// the waiter sees the new state or this sees the waiter and notifies under `gate`.
+    fn unlock_wake(&self) {
+        if self.waiters.load(Ordering::SeqCst) != 0 {
+            let _gate = self.gate();
+            self.cv.notify_all();
+        }
     }
 }
 
@@ -270,5 +303,34 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[test]
+    fn blocked_writer_and_reader_are_woken() {
+        let lock = FrequentReadRwLock::new(Pair { a: 0, b: 0 });
+        let reader = lock.read();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let mut guard = lock.write();
+                guard.a = 1;
+                guard.b = 1;
+            });
+            while lock.waiters.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            // The last reader leaving with a writer counted in `waiters` wakes it.
+            drop(reader);
+            writer.join().expect("writer");
+        });
+        let guard = lock.write();
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| lock.read().a);
+            while lock.waiters.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            drop(guard);
+            assert_eq!(reader.join().expect("reader"), 1);
+        });
+        assert_eq!(lock.waiters.load(Ordering::SeqCst), 0);
     }
 }

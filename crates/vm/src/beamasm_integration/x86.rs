@@ -402,7 +402,6 @@ impl CompiledVersion {
         staging: &crate::code_ix::Staging,
         module: &arinsal_loader::Module,
         beam: &BeamFile,
-        uniq: [u8; 16],
         deferred: bool,
     ) {
         let ba = self.ba.take().expect("prepared module assembler");
@@ -433,7 +432,7 @@ impl CompiledVersion {
             self.with_memory(|rw| {
                 for (index, (lambda, literal)) in beam.lambdas.iter().zip(literals).enumerate() {
                     let index = index as u32;
-                    let entry = put_lambda(tables, module.name_atom, uniq, index, lambda);
+                    let entry = put_lambda(tables, module.name_atom, beam.checksum, index, lambda);
                     if let Some(literal) = literal {
                         raw::bind_lambda_literal(literal, &entry);
                     }
@@ -456,14 +455,12 @@ impl CompiledVersion {
     // Port of erts/emulator/beam/beam_bif_load.c:2269-2341 (purge complete:
     // beam_catches_delmod, erts_queue_release_literals), OTP-29.1.1.
     pub(crate) fn unpublish(&self) {
-        let code = crate::code_ix::global();
         crate::beam_catches::beam_catches_delmod(
-            code,
             self.catch_head
                 .swap(crate::beam_catches::BEAM_CATCHES_NIL, Ordering::Relaxed),
             self.code_start,
             self.code_end - self.code_start,
-            code.active(),
+            crate::code_ix::erts_active_code_ix(),
         );
         crate::native_bridge::unregister_native_module(self.code_hdr);
         if let Some(area) = self.literal_area.take() {
@@ -804,7 +801,6 @@ fn finish_line_table(
 pub(crate) fn compile(
     beam: &BeamFile,
     module: &mut arinsal_loader::Module,
-    md5: Option<[u8; 16]>,
     line_breakpoints: bool,
     code_ix: &crate::code_ix::CodeIndexes,
     failure: &mut Option<arinsal_beamjit::CompileError>,
@@ -851,10 +847,6 @@ pub(crate) fn compile(
         *failure = Some(error);
         return None;
     }
-    let Some(md5) = md5 else {
-        fail(failure, "module checksum is missing".to_owned());
-        return None;
-    };
     // Port of erts/emulator/beam/jit/asm_load.c:947-973 (beamasm_embed_bss "line"): before the
     // string table and chunks, so the table of pointers starts on a word boundary.
     let has_line_table = stp.line_instr.is_some();
@@ -879,7 +871,7 @@ pub(crate) fn compile(
         ("str", beam.strings.as_slice()),
         ("attr", beam.attributes.as_deref().unwrap_or_default()),
         ("compile", beam.compile_info.as_deref().unwrap_or_default()),
-        ("md5", md5.as_slice()),
+        ("md5", beam.checksum.as_slice()),
     ] {
         if let Err(error) = stp.ba.embed_rodata(label, bytes) {
             fail(failure, error.to_string());

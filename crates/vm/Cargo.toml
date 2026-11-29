@@ -65,6 +65,7 @@ test = false
 bench = false
 
 [dev-dependencies]
+arinsal_drv = { workspace = true, features = ["check-io-tests"] }
 num-bigint.workspace = true
 arinsal_beamjit = { path = "../beamjit" }
 stats_alloc = "0.1.10"

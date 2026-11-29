@@ -257,8 +257,7 @@ impl super::beam_asm_global::BeamGlobalAssembler {
             return Err(AsmError::Operand("NIF call stub buffer too small"));
         }
         code.relocate(buf.as_mut_ptr() as u64)?;
-        let image = code.image()?;
-        buf[..image.len()].copy_from_slice(&image);
+        code.copy_flattened_data(&mut buf[..size])?;
         Ok(size)
     }
 }
@@ -907,10 +906,10 @@ impl BeamModuleAssembler {
                         )?;
                     }
                     ArgVal::Literal(index) => {
-                        let mut patches = self.literals.remove(&index).unwrap_or_default();
-                        let result = Self::make_word_patch(&mut self.asm, &mut patches);
-                        self.literals.insert(index, patches);
-                        result?;
+                        // Port of erts/emulator/beam/jit/x86/beam_asm_module.cpp:124
+                        // (embed_vararg_rodata), OTP-29.1.1.
+                        let patches = self.literals.entry(index).or_default();
+                        Self::make_word_patch(&mut self.asm, patches)?;
                     }
                     ArgVal::Label(beam_label) => {
                         let target = self
@@ -977,10 +976,8 @@ impl BeamModuleAssembler {
                 Self::make_move_patch(&mut self.asm, to, &mut self.strings, offset as usize)
             }
             ArgVal::Export(index) => {
-                let mut patches = self.imports.remove(&index).unwrap_or_default();
-                let result = Self::make_move_patch(&mut self.asm, to, &mut patches, 0);
-                self.imports.insert(index, patches);
-                result
+                let patches = self.imports.entry(index).or_default();
+                Self::make_move_patch(&mut self.asm, to, patches, 0)
             }
             ArgVal::Immediate(value) => {
                 self.preserve_cache(&[to], &[], |m| m.asm.mov_imm(to, value))
@@ -993,10 +990,8 @@ impl BeamModuleAssembler {
                 Self::make_move_patch(&mut m.asm, to, &mut lambda.patches, 0)
             }),
             ArgVal::Literal(index) => self.preserve_cache(&[to], &[], |m| {
-                let mut patches = m.literals.remove(&index).unwrap_or_default();
-                let result = Self::make_move_patch(&mut m.asm, to, &mut patches, 0);
-                m.literals.insert(index, patches);
-                result
+                let patches = m.literals.entry(index).or_default();
+                Self::make_move_patch(&mut m.asm, to, patches, 0)
             }),
             ArgVal::X(_) | ArgVal::Y(_) => {
                 let mem = Self::arg_ref(from)?;

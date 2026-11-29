@@ -6,6 +6,8 @@
 // beam_asm_global.cpp (emit_raise_exception_shared, emit_raise_shared), OTP-29.1.1.
 
 use arinsal_difftest::{CallResult, RefErl};
+use similar_asserts::assert_eq;
+use std::fmt::Write;
 
 const SOURCE: &str = r#"-module(jit_catch).
 -export([run/0, thrower/1, erroring/1]).
@@ -56,4 +58,50 @@ fn catch_try_and_raise_instructions_match_erts() {
     vm.load_bytes(&beam).unwrap();
     let actual = vm.eval_scheduled("jit_catch", "run", &[], 1).unwrap();
     assert_eq!(actual.term, expected);
+}
+
+#[test]
+fn catches_survive_table_growth_and_code_index_rotation() {
+    let reference = RefErl::start().expect("OTP 29.1.1 is required for this test");
+    let small = reference.compile_named("jit_catch", SOURCE, &[]).unwrap();
+    reference.load("jit_catch", &small).unwrap();
+    let mut vm = crate::common::node();
+    vm.load_bytes(&small).unwrap();
+
+    let mut source =
+        String::from("-module(jit_catch_growth).\n-compile(nowarn_deprecated_catch).\n");
+    let exports = (0..1100)
+        .map(|i| format!("f{i}/0"))
+        .collect::<Vec<_>>()
+        .join(",");
+    writeln!(source, "-export([{exports}]).").unwrap();
+    for i in 0..1100 {
+        writeln!(source, "f{i}() -> catch throw({i}).").unwrap();
+    }
+    let large = reference
+        .compile_named("jit_catch_growth", &source, &[])
+        .unwrap();
+    reference.load("jit_catch_growth", &large).unwrap();
+    vm.load_bytes(&large).unwrap();
+
+    // Publish more generations so the indexes that still hold the earlier table are reused.
+    for module in ["jit_catch_index_one", "jit_catch_index_two"] {
+        let source = format!("-module({module}).\n-export([ready/0]).\nready() -> ok.\n");
+        let beam = reference.compile_named(module, &source, &[]).unwrap();
+        reference.load(module, &beam).unwrap();
+        vm.load_bytes(&beam).unwrap();
+    }
+
+    for (module, function) in [
+        ("jit_catch", "run"),
+        ("jit_catch_growth", "f0"),
+        ("jit_catch_growth", "f1024"),
+        ("jit_catch_growth", "f1099"),
+    ] {
+        let CallResult::Ok(expected) = reference.call(module, function, &[]) else {
+            panic!("reference run failed for {module}:{function}/0");
+        };
+        let actual = vm.eval_scheduled(module, function, &[], 1).unwrap();
+        assert_eq!(actual.term, expected);
+    }
 }

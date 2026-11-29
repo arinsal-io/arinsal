@@ -43,6 +43,8 @@ pub struct ErtsSchedulerData {
     pub virtual_reds: Cell<u32>,
     /// Scheduler's local random state.
     pub rand_state: Cell<u64>,
+    /// Descriptors whose NIF read signals this scheduler has converted to messages.
+    pub nif_select_fds: [Cell<std::os::fd::RawFd>; 5],
     /// Cumulative reductions charged to the scheduler.
     pub reductions: AtomicU64,
     /// Scheduler sleep info, shared with threads that wake this scheduler.

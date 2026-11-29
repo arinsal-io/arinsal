@@ -13,6 +13,8 @@ use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
+mod raw;
+
 use crate::bits::{RefcBinary, WritableBinary};
 use crate::heap::{HeapAlloc, OffHeapLists, link_magic_thing, link_node_thing, store};
 use crate::{Node, Term};
@@ -161,6 +163,11 @@ pub trait SignalHost: Sized {
     /// state)`); `None` when the in-queue holds the word itself. An in-queue of a host type with
     /// an offset exists only inside the process struct the offset was computed for.
     const STATE_WORD_DELTA: Option<isize> = None;
+    /// Whether a node of this type without a heap fragment is an `ErtsMessageRef`, allocated by
+    /// `message_ref_alloc` from the pool [`erts_init_message`] created for its size. Nodes of any
+    /// other type come from the `ERTS_ALC_T_MSG` allocator, as erts allocates every other
+    /// signal structure with its own type.
+    const MESSAGE_REF: bool = false;
     /// Make the value of a host-overlaid node of `tag` sent by `from` and give the host
     /// structure to it.
     ///
@@ -525,7 +532,7 @@ impl<T: SignalHost> OwnedSignal<T> {
             layout.align() <= std::mem::align_of::<u64>(),
             "allocator blocks are word aligned"
         );
-        let block = if words == 0 {
+        let block = if words == 0 && T::MESSAGE_REF {
             arinsal_alloc::typed::msg_ref_alloc(layout.size()).map(|block| block.as_non_null())
         } else {
             arinsal_alloc::typed::msg_alloc(layout.size())
@@ -775,13 +782,32 @@ impl<T: SignalHost> OwnedSignal<T> {
                     }
                 }
                 None => {
-                    // SAFETY: this node was allocated by `msg_ref_alloc` in `OwnedSignal::new`.
-                    arinsal_alloc::typed::msg_ref_free(
-                        arinsal_alloc::typed::MessageRefBlock::from_node(node.cast()),
-                    );
+                    Self::free_ref_node(node);
                     (value, None)
                 }
             }
+        }
+    }
+
+    /// Free a node without an inline fragment, allocated by [`OwnedSignal::with_heap_fragment`]
+    /// with no words.
+    #[inline]
+    fn free_ref_node(node: NonNull<SignalNode<T>>) {
+        crate::raw::free_ref_node(node.cast(), T::MESSAGE_REF);
+    }
+
+    /// `erts_free_message` of a node whose value owns nothing any more (its data was adopted
+    /// by the receiver, `erts_save_message_in_proc`): the node is freed and its value is not
+    /// dropped. A value that still owned something would leak it.
+    #[inline]
+    pub fn free_message(self) {
+        let node = self.into_raw();
+        let tag = Self::tag_word(node);
+        debug_assert!(!sigtag::is_host(tag), "a message node is not host-overlaid");
+        if sigtag::has_hfrag(tag) {
+            arinsal_alloc::typed::msg_free(node.cast());
+        } else {
+            Self::free_ref_node(node);
         }
     }
 
@@ -847,13 +873,20 @@ impl<T: SignalHost> Drop for OwnedSignal<T> {
                     header,
                 });
             } else {
-                // SAFETY: this node was allocated by `msg_ref_alloc` in `OwnedSignal::new`.
-                arinsal_alloc::typed::msg_ref_free(
-                    arinsal_alloc::typed::MessageRefBlock::from_node(self.node.get().cast()),
-                );
+                Self::free_ref_node(self.node.get());
             }
         }
     }
+}
+
+/// Create the message reference pool for nodes of `T` on `schedulers` normal schedulers.
+// Port of erts/emulator/beam/erl_message.c (init_message -> init_message_ref_alloc), OTP-29.1.1.
+pub fn erts_init_message<T: SignalHost>(schedulers: usize) {
+    debug_assert!(T::MESSAGE_REF);
+    assert!(
+        arinsal_alloc::typed::init_message_ref_alloc(node_layout::<T>(0).0.size(), schedulers),
+        "init_message runs once, after erts_thr_progress_init"
+    );
 }
 
 /// erts `ErtsMessage.data` (erl_message.h, the `ErtsMessageData` union): one word holding

@@ -1929,6 +1929,21 @@ pub(crate) fn schedule_time_break(process: &mut Process, pid: Pid, out: bool) {
     }
 }
 
+/// `erts_adjust_message_break(p, message)`: a received message whose term is on the heap
+/// already counts its size toward each call_memory session of the process.
+// Port of erts/emulator/beam/beam_bp.h:249 (erts_adjust_message_break), OTP-29.1.1.
+#[inline]
+pub(crate) fn erts_adjust_message_break(process: &mut Process, message: arinsal_term::Term) {
+    if let Some(entries) = pbt_list(process, true)
+        && !entries.is_empty()
+    {
+        let words = arinsal_term::size_object(message) as i64;
+        for pbt in entries {
+            pbt.allocated += words;
+        }
+    }
+}
+
 /// Adjust the memory accounting of a process (heap words freed by GC or received).
 // Port of erts/emulator/beam/beam_bp.h:240-254 (erts_adjust_memory_break), OTP-29.1.1.
 pub(crate) fn adjust_memory_break(process: &mut Process, adjustment: i64) {

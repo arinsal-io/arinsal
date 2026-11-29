@@ -127,15 +127,18 @@ fn entry_trampoline(do_schedule: usize) -> usize {
         e.br(Gpr::x(17))
     })
     .unwrap();
-    let (words, table) = code.finish_with_labels().unwrap();
-    let mut bytes = words
-        .iter()
-        .flat_map(|word| word.to_le_bytes())
-        .collect::<Vec<_>>();
-    let mut memory = CodeMemory::new(bytes.len()).unwrap();
-    let offset = memory.alloc(bytes.len()).unwrap();
-    table.relocate(&mut bytes, memory.ptr_at(offset) as usize);
-    memory.write_bytes(offset, &bytes).unwrap();
+    let (mut words, table) = code.finish_with_labels().unwrap();
+    let size = words.len() * 4;
+    let mut memory = CodeMemory::new(size).unwrap();
+    let offset = memory.alloc(size).unwrap();
+    table.relocate(&mut words, memory.ptr_at(offset) as usize);
+    memory
+        .write(offset, size, |dst| {
+            for (chunk, word) in dst.as_chunks_mut::<4>().0.iter_mut().zip(&words) {
+                *chunk = word.to_le_bytes();
+            }
+        })
+        .unwrap();
     let address = memory.ptr_at(offset) as usize;
     // erts never releases the global code.
     Box::leak(Box::new(memory));

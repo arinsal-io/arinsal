@@ -118,7 +118,6 @@ pub(crate) struct CodeTables {
 #[derive(Clone)]
 pub(crate) struct CodeMeta {
     pub(crate) beam: BeamFile,
-    pub(crate) md5: Option<[u8; 16]>,
     pub(crate) beamasm: Option<Arc<beamasm_integration::CompiledVersion>>,
     /// The `DbgB` chunk decoded at load, one `#{frame_size, vars, calls}` map per item.
     // erts keeps it in the code header (`BeamCodeHeader::debug`) after the file is freed.
@@ -157,9 +156,8 @@ pub(crate) fn native_code_contains(
 impl CodeMeta {
     /// The metadata of a module that takes over its parsed file.
     /// The bytes themselves are not kept: erts discards the file after `beam_load`.
-    fn from_beam_owned(beam: BeamFile, md5: [u8; 16]) -> Self {
+    fn from_beam_owned(beam: BeamFile) -> Self {
         Self {
-            md5: Some(md5),
             beamasm: None,
             debug_table: beam.debug_table(),
             beam,
@@ -699,11 +697,8 @@ impl Vm {
     pub(crate) fn prepare_loading(
         &self,
         beam: BeamFile,
-        bytes: &[u8],
     ) -> Result<PreparedLoading, PrepareLoadingError> {
-        let checksum = arinsal_loader::module_uniq(bytes)
-            .map_err(|error| PrepareLoadingError::Module(VmError::Load(error.to_string())))?;
-        let mut meta = CodeMeta::from_beam_owned(beam, checksum);
+        let mut meta = CodeMeta::from_beam_owned(beam);
         self.decode_for_native_tables(&mut meta.beam)
             .map_err(PrepareLoadingError::Decode)?;
         let beam = &meta.beam;
@@ -771,13 +766,7 @@ impl Vm {
         });
         let native = Arc::get_mut(meta.beamasm.as_mut().expect("prepared native code"))
             .expect("loader owns uncommitted code");
-        native.install(
-            staging,
-            &module,
-            &meta.beam,
-            meta.md5.expect("prepared checksum"),
-            on_load,
-        );
+        native.install(staging, &module, &meta.beam, on_load);
         meta.beam.release_decoded();
         staging.with(|tables| {
             let id = tables.alloc(Arc::new(module), Some(meta));

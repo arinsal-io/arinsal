@@ -190,8 +190,7 @@ pub struct ThreadEvent {
 #[derive(Debug)]
 #[cfg(not(target_os = "macos"))]
 pub struct ThreadEvent {
-    signaled: Mutex<bool>,
-    event: Condvar,
+    event: raw::FutexEvent,
     /// The process lock waiter fields of `erts_tse_t`.
     pub waiter: ErtsProcLockWaiter,
     /// `mtix`, the main thread number, with `iflgs & ETHR_TS_EV_MAIN_THR` as `mtix != 0`:
@@ -243,8 +242,7 @@ impl ThreadEvent {
         #[cfg(not(target_os = "macos"))]
         {
             Self {
-                signaled: Mutex::new(false),
-                event: Condvar::new(),
+                event: raw::FutexEvent::new(),
                 waiter: ErtsProcLockWaiter::new(),
                 mtix: AtomicU16::new(0),
             }
@@ -260,71 +258,24 @@ impl ThreadEvent {
 
     /// Port of `ethr_event_reset__` in erts/include/internal/pthread/ethr_event.h, OTP-29.1.1.
     pub fn reset(&self) {
-        #[cfg(target_os = "macos")]
         self.event.reset();
-        #[cfg(not(target_os = "macos"))]
-        {
-            *self
-                .signaled
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = false;
-        }
     }
 
     /// Port of `ethr_event_set__` in erts/include/internal/pthread/ethr_event.h, OTP-29.1.1.
     pub fn signal(&self) {
-        #[cfg(target_os = "macos")]
         self.event.signal();
-        #[cfg(not(target_os = "macos"))]
-        {
-            let mut signaled = self
-                .signaled
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            *signaled = true;
-            self.event.notify_one();
-        }
     }
 
-    /// Port of `ethr_event_wait` in erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
+    /// Port of `ethr_event_wait` in erts/lib_src/pthread/ethr_event.c, OTP-29.1.1. As in
+    /// erts the event stays set: a waiter resets it before it publishes its next wait.
     pub fn wait(&self) {
-        #[cfg(target_os = "macos")]
         self.event.wait();
-        #[cfg(not(target_os = "macos"))]
-        {
-            let mut signaled = self
-                .signaled
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            while !*signaled {
-                signaled = self
-                    .event
-                    .wait(signaled)
-                    .unwrap_or_else(|error| error.into_inner());
-            }
-            *signaled = false;
-        }
     }
 
     /// Port of `ethr_event_twait` in erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
-    /// Returns true when set; callers reset the event before publishing the next wait.
+    /// Returns true when set (0), false on `ETIMEDOUT`/`EINTR`; the event stays set.
     pub fn twait(&self, timeout: std::time::Duration) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            self.event.twait(timeout)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let signaled = self
-                .signaled
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let (mut signaled, _) = self
-                .event
-                .wait_timeout_while(signaled, timeout, |signaled| !*signaled)
-                .unwrap_or_else(|error| error.into_inner());
-            std::mem::replace(&mut *signaled, false)
-        }
+        self.event.twait(timeout)
     }
 }
 

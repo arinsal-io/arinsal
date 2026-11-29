@@ -21,6 +21,8 @@ use rustix::{shm, system};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+mod raw;
+
 const GRANULARITY: usize = 64;
 const CONFIGURED_BLOCK_SIZE: usize = 32 * 1024 * 1024;
 const MAX_BLOCK_SIZE: usize = 64 * 1024 * 1024;
@@ -466,27 +468,7 @@ impl CodeMemory {
 
     /// Copies bytes through the RW alias; the RX alias remains executable throughout.
     pub fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), ExecError> {
-        let end = offset
-            .checked_add(bytes.len())
-            .ok_or(ExecError::InvalidSize)?;
-        if end > self.capacity {
-            return Err(ExecError::OutOfBounds {
-                offset,
-                len: bytes.len(),
-                capacity: self.capacity,
-            });
-        }
-        if !bytes.is_empty() {
-            // SAFETY: the requested range was checked against this live span and the RW alias is
-            // writable by the dual-mapping allocator.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    self.rw.wrapping_add(offset),
-                    bytes.len(),
-                );
-            }
-        }
+        self.writable(offset, bytes.len())?.copy_from_slice(bytes);
         Ok(())
     }
 

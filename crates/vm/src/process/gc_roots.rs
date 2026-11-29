@@ -1,5 +1,9 @@
+//! Port of erts/emulator/beam/erl_gc.c (garbage_collect and setup_rootset), OTP-29.1.1.
+
 use super::*;
-use arinsal_term::pflags::{F_DIRTY_GC_HIBERNATE, F_DIRTY_MAJOR_GC, F_DIRTY_MINOR_GC};
+use arinsal_term::pflags::{
+    F_DELAY_GC, F_DIRTY_GC_HIBERNATE, F_DIRTY_MAJOR_GC, F_DIRTY_MINOR_GC, F_DISABLE_GC,
+};
 
 impl Process {
     /// `garbage_collect(p, live_hf_end, need, objv, nobj)`: `objv` is the root array the caller
@@ -56,10 +60,11 @@ impl Process {
                 objv.len()
             );
         }
-        // Port of erts/emulator/beam/erl_gc.c:780-785 (garbage_collect: F_DELAY_GC, and
-        // `state & ERTS_PSFLG_EXITING`: a process killed by an earlier collection is not
-        // collected again), OTP-29.1.1.
-        if !hibernate && (self.delay_gc() || self.erts_c_p_state_exiting()) {
+        // Port of erts/emulator/beam/erl_gc.c:780-785 (garbage_collect delays when disabled,
+        // delayed or exiting), OTP-29.1.1.
+        if !hibernate
+            && (self.heap.has_flag(F_DISABLE_GC | F_DELAY_GC) || self.erts_c_p_state_exiting())
+        {
             self.heap.delay_collection(min_free);
             return arinsal_term::GcStats::default();
         }
@@ -404,9 +409,8 @@ impl Process {
         }
         let live = switched_out_live(self);
         self.verify_dirty_gc_roots(live, "before dirty GC");
-        let stats = self.collect_arg_reg(live, &mut [], 0);
+        self.collect_arg_reg(live, &mut [], 0);
         self.verify_dirty_gc_roots(live, "after dirty GC");
-        crate::natives::sys::after_collection(self, stats.collections, stats.words_reclaimed);
     }
 
     /// Check the roots presented to a dirty system task when validation is enabled.

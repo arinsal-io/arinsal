@@ -667,11 +667,17 @@ impl Emitter {
     /// Port of asmjit `EmitJmpCall` / `EmitRel` in
     /// `erts/emulator/asmjit/x86/x86assembler.cpp`, OTP-29.1.1.
     pub(crate) fn emit_relative_placeholder(&mut self, opcode: &[u8], width: u8) -> (usize, usize) {
+        let displacement = self.bytes.len() + opcode.len();
+        self.emit_relative(opcode, &[0; 4][..usize::from(width)]);
+        (displacement, self.bytes.len())
+    }
+
+    /// Writes a branch opcode and its displacement, as `EmitJmpCallRel` does.
+    // Port of erts/emulator/asmjit/x86/x86assembler.cpp:4918-4939, OTP-29.1.1.
+    pub(crate) fn emit_relative(&mut self, opcode: &[u8], displacement: &[u8]) {
         self.last_rip = None;
         self.bytes.extend_from_slice(opcode);
-        let displacement = self.bytes.len();
-        self.bytes.resize(displacement + usize::from(width), 0);
-        (displacement, self.bytes.len())
+        self.bytes.extend_from_slice(displacement);
     }
 
     /// Patches a previously emitted relative displacement.

@@ -16,20 +16,27 @@ mod export_macro;
 pub mod api;
 mod asyncq;
 mod binary;
+pub mod check_io;
+pub mod erl_trace;
 mod exports;
 mod exports_lib;
 mod ext;
+mod halt;
 mod hooks;
 mod linebuf;
 mod lock;
 mod native;
 pub mod port_task;
+pub mod ports;
+pub mod sched_stat;
 mod select;
 mod task;
 mod timer;
+pub mod utils;
 
 pub use asyncq::{
-    erts_async_ready_clean, erts_check_async_ready, erts_init_async, set_async_threads,
+    AsyncReadyClean, erts_async_ready_clean, erts_check_async_ready, erts_init_async,
+    set_async_threads,
 };
 /// Drain queued async driver calls and join the async workers during runtime exit.
 pub fn flush_async_exit() {
@@ -38,7 +45,16 @@ pub fn flush_async_exit() {
 mod mem;
 mod queue;
 pub mod termspec;
+pub mod thr_queue;
 mod threads;
+
+use arinsal_erts_process::ssi;
+use arinsal_thr_progress as thr_progress;
+pub use halt::HaltProgress;
+pub use msacc::raw::erts_msacc_init_thread;
+mod msacc {
+    pub(super) mod raw;
+}
 
 /// Initialize OTP's Darwin main-thread callback pipes before starting the VM worker.
 #[cfg(target_os = "macos")]
@@ -73,11 +89,7 @@ pub use hooks::{SystemHooks, set_system_hooks};
 use linebuf::LineBuf;
 use lock::{ReentrantGuard, ReentrantLock};
 pub use native::{NativeDriver, SELECT_READ, SELECT_USE, SELECT_USE_NO_CALLBACK, SELECT_WRITE};
-pub use select::{
-    Action, FdSel, FdTable, NifSelectMessage, NifSelectResource, SelSlot, bad_fd_in_pollset,
-    finish_nif_stop, has_nif_selection, is_driver_selection, nif_select, nif_stop_pending,
-    poll_event, rejected, selection_counts, set_fd_table, wanted,
-};
+pub use select::{NifSelectMessage, NifSelectResource, nif_select};
 
 // Port of erts/emulator/beam/global.h:172-181 (ERL_DE_* load error codes), OTP-29.1.1.
 /// No error.
@@ -638,9 +650,11 @@ pub trait PortHost: Send + Sync {
     );
     /// `{Port, eof}` to the connected process (soft EOF).
     fn deliver_eof(&self, port: &DriverPort);
-    /// `erts_deliver_port_exit(prt, prt->id, reason, 0, 0)`: the VM removes the
-    /// port, signals links and monitors, and calls [`DriverPort::terminate`].
+    /// `erts_deliver_port_exit(prt, prt->id, reason, 0, 0)`: signal links and monitors
+    /// before flushing or terminating the port.
     fn exit(&self, port: &DriverPort, reason: ExitReason);
+    /// `erts_terminate_port`: finish a closing port under its lock.
+    fn terminate_port(&self, port: &DriverPort);
     /// Unlink the connected process (`driver_exit`).
     fn unlink_connected(&self, port: &DriverPort);
     /// `erts_send_error_to_logger_nogl`: an error report from the runtime itself.
@@ -715,13 +729,13 @@ pub trait PortHost: Send + Sync {
 const SFLG_BINARY_IO: u32 = 1;
 const SFLG_SOFT_EOF: u32 = 2;
 const SFLG_LINEBUF_IO: u32 = 4;
-const SFLG_TERMINATING: u32 = 8;
+const SFLG_EXITING: u32 = 8;
 const SFLG_STARTED: u32 = 16;
 /// `stop` is running: unlike a closing port, it may still output (io.c:3698).
 const SFLG_STOPPING: u32 = 32;
-/// `ERTS_PORT_SFLG_INVALID`: the port is terminated; driver lookups of its handle fail while
+/// `ERTS_PORT_SFLG_FREE`: the port is terminated; driver lookups of its handle fail while
 /// the record lives on (async jobs and the port data lock keep it, as `erts_port_inc_refc`).
-const SFLG_INVALID: u32 = 64;
+const SFLG_FREE: u32 = 64;
 /// `ERTS_PORT_SFLG_CLOSING`: the exit was delivered but the driver queue still holds data;
 /// the port stays in limbo until the queue is flushed (io.c:3955).
 const SFLG_CLOSING: u32 = 128;
@@ -769,7 +783,7 @@ pub struct DriverPort {
     /// The busy message queue is disabled (`prt->bpq` is NULL).
     bpq_off: std::sync::atomic::AtomicBool,
     /// `prt->run_queue`; the VM sets it at creation ([`DriverPort::init_run_queue`]).
-    run_queue: arinsal_sched::PortRunQueue,
+    run_queue: ports::PortRunQueue,
     /// The port record this state is embedded in.
     me: WeakPortRef,
     /// Registry slot plus one ([`DriverPort::handle`]).
@@ -798,7 +812,7 @@ impl PortSpecificData {
 /// The allocation a [`DriverPort`] lives in. erts embeds the driver state in the one `Port`
 /// struct; here the VM's port record owns the `DriverPort` by value and implements this so
 /// the driver side can hold the whole port as a counted reference ([`PortRef`]).
-pub trait PortOwner: arinsal_sched::RunPort {
+pub trait PortOwner: ports::RunPort {
     /// The driver state embedded in this port.
     fn driver_port(&self) -> &DriverPort;
     /// The concrete port record, for the VM to get back to its own state.
@@ -821,7 +835,7 @@ impl PortRef {
     }
 
     /// The reference as a run-queue entry (`erts_port_task_schedule`).
-    pub fn into_run(self) -> Arc<dyn arinsal_sched::RunPort> {
+    pub fn into_run(self) -> Arc<dyn ports::RunPort> {
         self.0
     }
 
@@ -889,7 +903,7 @@ struct DrvCold {
     monitors: ext::PidMonitors,
     linebuf: Option<Box<LineBuf>>,
     /// `erts_halt_progress` of the halt that set [`SFLG_HALT`] on this port.
-    halt: Option<arinsal_sched::HaltProgress>,
+    halt: Option<HaltProgress>,
 }
 
 impl DriverPort {
@@ -1010,7 +1024,7 @@ impl DriverPort {
             bpq_off: std::sync::atomic::AtomicBool::new(false),
             sched: port_task::PortSched::default(),
             psd: OnceLock::new(),
-            run_queue: arinsal_sched::PortRunQueue::default(),
+            run_queue: ports::PortRunQueue::default(),
             me,
             slot: AtomicUsize::new(slot + 1),
         }
@@ -1069,8 +1083,8 @@ impl DriverPort {
     }
 
     /// Whether the port is closing (`ERTS_PORT_SFLG_CLOSING`).
-    pub(crate) fn terminating(&self) -> bool {
-        self.state.load(Ordering::Acquire) & SFLG_TERMINATING != 0
+    pub(crate) fn closing(&self) -> bool {
+        self.state.load(Ordering::Acquire) & SFLG_CLOSING != 0
     }
 
     /// `prt->control_flags`.
@@ -1085,7 +1099,7 @@ impl DriverPort {
 
     /// Not yet terminated (`!ERTS_PORT_SFLGS_INVALID_DRIVER_LOOKUP`).
     fn is_valid(&self) -> bool {
-        self.state.load(Ordering::Acquire) & SFLG_INVALID == 0
+        self.state.load(Ordering::Acquire) & SFLG_FREE == 0
     }
 
     fn slot(&self) -> usize {
@@ -1137,7 +1151,13 @@ impl DriverPort {
 
     fn live(&self) -> bool {
         let state = self.state.load(Ordering::Acquire);
-        state & SFLG_STARTED != 0 && state & SFLG_TERMINATING == 0
+        state & (SFLG_STARTED | SFLG_FREE) == SFLG_STARTED
+    }
+
+    /// `!ERTS_PORT_SFLGS_INVALID_LOOKUP`, for operations from Erlang processes.
+    pub fn accepts_signals(&self) -> bool {
+        let state = self.state.load(Ordering::Acquire);
+        state & (SFLG_STARTED | SFLG_FREE | SFLG_EXITING | SFLG_CLOSING) == SFLG_STARTED
     }
 
     /// Port of io.c:542 (erts_open_driver, the `start` call). `command` is the
@@ -1170,11 +1190,10 @@ impl DriverPort {
         }
     }
 
-    /// Drop a port whose `start` failed (io.c:747 error cleanup, no `stop`).
-    pub fn abandon(&self) {
-        self.state.fetch_or(SFLG_TERMINATING, Ordering::AcqRel);
-        self.release_resources();
-        self.state.fetch_or(SFLG_INVALID, Ordering::AcqRel);
+    /// Clean up a port whose `start` failed before `kill_port` (io.c:747).
+    pub fn cleanup_failed_start(&self) {
+        self.cancel_timer();
+        self.cleanup_io();
     }
 
     /// Port state flags set by `open_port` after `start` (erl_bif_port.c:1140).
@@ -1197,7 +1216,7 @@ impl DriverPort {
     /// else `output` with the flattened data. `false` when the port is gone.
     pub fn output(&self, pieces: &[IoPiece<'_>], caller: u64) -> bool {
         let _guard = self.guard();
-        if !self.live() {
+        if !self.accepts_signals() {
             return false;
         }
         self.set_caller(caller);
@@ -1233,7 +1252,7 @@ impl DriverPort {
     /// Port of erts/emulator/beam/io.c:1468 (call_driver_output), OTP-29.1.1.
     pub fn output_owned(&self, data: Vec<u8>, caller: u64) -> bool {
         let _guard = self.guard();
-        if !self.live() {
+        if !self.accepts_signals() {
             return false;
         }
         self.set_caller(caller);
@@ -1255,7 +1274,7 @@ impl DriverPort {
     /// Port of erts/emulator/beam/io.c:1354 (call_driver_outputv), OTP-29.1.1.
     pub fn outputv_owned(&self, pieces: CommandVector, caller: u64) -> bool {
         let _guard = self.guard();
-        if !self.live() {
+        if !self.accepts_signals() {
             return false;
         }
         self.set_caller(caller);
@@ -1363,7 +1382,7 @@ impl DriverPort {
     /// `None` is `badarg`.
     pub fn control(&self, command: u32, data: &[u8], caller: u64) -> Option<ControlReply> {
         let _guard = self.guard();
-        if !self.live() {
+        if !self.accepts_signals() {
             return None;
         }
         if let Some(native) = &self.driver.native {
@@ -1427,7 +1446,7 @@ impl DriverPort {
     /// format. `None` is `badarg`.
     pub fn call(&self, command: u32, data: &[u8], caller: u64) -> Option<Vec<u8>> {
         let _guard = self.guard();
-        if !self.live() {
+        if !self.accepts_signals() {
             return None;
         }
         let call = self.driver.callbacks.call?;
@@ -1464,42 +1483,27 @@ impl DriverPort {
         reply.filter(|bytes| bytes.first() == Some(&131))
     }
 
-    /// Port of io.c:3698 (terminate_port): run `stop` once and invalidate the handle.
-    /// `true` when this call terminated the port.
-    pub fn terminate(&self) -> bool {
-        let _guard = self.guard();
-        let previous = self.state.fetch_or(SFLG_TERMINATING, Ordering::AcqRel);
-        if previous & SFLG_TERMINATING != 0 {
-            return false;
-        }
-        // io.c:3725: the timer is cancelled before `stop`.
+    /// Port of io.c:3725 (terminate_port): cancel the timer before the driver's stop callback.
+    pub fn stop(&self) {
         self.cancel_timer();
-        if previous & SFLG_STARTED != 0
-            && let Some(native) = &self.driver.native
-        {
-            self.state.fetch_or(SFLG_STOPPING, Ordering::AcqRel);
+        debug_assert!(self.live());
+        self.state.fetch_or(SFLG_STOPPING, Ordering::AcqRel);
+        if let Some(native) = &self.driver.native {
             native.stop(self);
-            self.state.fetch_and(!SFLG_STOPPING, Ordering::AcqRel);
-        } else if previous & SFLG_STARTED != 0
-            && let Some(stop) = self.driver.callbacks.stop
-        {
-            self.state.fetch_or(SFLG_STOPPING, Ordering::AcqRel);
+        } else if let Some(stop) = self.driver.callbacks.stop {
             // SAFETY: drv_data came from start and stop runs once.
             unsafe { stop(self.data()) };
-            self.state.fetch_and(!SFLG_STOPPING, Ordering::AcqRel);
         }
-        self.release_resources();
-        self.sched_free();
-        // The table index stays taken until the record is dropped (see `Drop`).
-        let state = self.state.fetch_or(SFLG_INVALID, Ordering::AcqRel);
-        // io.c:3782: `if ((state & ERTS_PORT_SFLG_HALT) && dec(erts_halt_progress) == 0)
-        // erts_flush_exit(erts_halt_code, "")`, after `stop` and kill_port.
-        if state & SFLG_HALT != 0
+        self.state.fetch_and(!SFLG_STOPPING, Ordering::AcqRel);
+    }
+
+    /// Port of io.c:3782 (terminate_port): finish this port's contribution to orderly halt.
+    pub fn finish_halt(&self) {
+        if self.state.load(Ordering::Acquire) & SFLG_HALT != 0
             && let Some(halt) = self.cold.lock().as_mut().and_then(|cold| cold.halt.take())
         {
             halt.port_finished();
         }
-        true
     }
 
     /// The per-port step of an orderly halt: set `ERTS_PORT_SFLG_HALT` and count the port in
@@ -1507,38 +1511,43 @@ impl DriverPort {
     /// `killed` exit; a port already exiting or closing (flushing) is only counted.
     // Port of erts/emulator/beam/erl_process.c:2537 (handle_reap_ports, the port loop body),
     // OTP-29.1.1.
-    pub fn set_halt(&self, progress: &arinsal_sched::HaltProgress) -> bool {
+    pub fn set_halt(&self, progress: &HaltProgress) -> bool {
         let _guard = self.guard();
         let state = self.state.load(Ordering::Acquire);
-        if state & (SFLG_INVALID | SFLG_TERMINATING | SFLG_HALT) != 0 {
+        if state & (SFLG_FREE | SFLG_HALT) != 0 {
             return false;
         }
         self.with_cold(|cold| cold.halt = Some(progress.clone()));
         self.state.fetch_or(SFLG_HALT, Ordering::AcqRel);
         progress.port_started();
-        state & SFLG_CLOSING == 0
+        state & (SFLG_EXITING | SFLG_CLOSING) == 0
     }
 
-    /// Port of io.c:3940-3950 (erts_deliver_port_exit: a port whose driver queue still holds
-    /// data turns CLOSING and is flushed, flush_port, instead of terminating) for a reason
-    /// other than `kill`. `true` when the port was terminated now; `false` when it stays in
-    /// limbo until the driver empties its queue and fails.
-    pub fn close_or_flush(&self) -> bool {
-        let _guard = self.guard();
-        let state = self.state.load(Ordering::Acquire);
-        if state & (SFLG_TERMINATING | SFLG_CLOSING) == 0 && self.queue_len() > 0 {
-            self.state.fetch_or(SFLG_CLOSING, Ordering::AcqRel);
-            // Port of io.c:3653 (flush_port).
-            if let Some(native) = &self.driver.native {
-                native.flush(self);
-            } else if let Some(flush) = self.driver.callbacks.flush {
-                crate::task::call1(flush, self.data());
-            }
-            if self.state.load(Ordering::Acquire) & SFLG_TERMINATING != 0 || self.queue_len() > 0 {
-                return false;
-            }
+    /// Port of io.c:3940 (erts_deliver_port_exit) and io.c:3653 (flush_port).
+    /// The driver can terminate the port recursively during the flush callback.
+    pub fn flush_port(&self) {
+        // Keep process lookups invalid across the EXITING to CLOSING transition.
+        let _ = self
+            .state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                Some((state & !SFLG_EXITING) | SFLG_CLOSING)
+            });
+        if let Some(native) = &self.driver.native {
+            native.flush(self);
+        } else if let Some(flush) = self.driver.callbacks.flush {
+            crate::task::call1(flush, self.data());
         }
-        self.terminate()
+        self.driver_callback_epilogue();
+    }
+
+    // Port of erts/emulator/beam/erl_port.h (erts_port_driver_callback_epilogue), OTP-29.1.1.
+    fn driver_callback_epilogue(&self) -> i32 {
+        if self.closing() && self.queue_len() == 0 {
+            self.host.terminate_port(self);
+            CONTEXT_REDS / 50
+        } else {
+            0
+        }
     }
 
     /// `driver_failure_atom` from outside a callback (erl_bif_ddll.c:123
@@ -1555,9 +1564,6 @@ impl DriverPort {
         let state = self.state.load(Ordering::Acquire);
         if state & SFLG_CLOSING != 0 {
             // io.c:6394: a closing port delivers nothing.
-            return 0;
-        }
-        if state & (SFLG_TERMINATING | SFLG_STOPPING) == SFLG_TERMINATING {
             return 0;
         }
         let binary = state & SFLG_BINARY_IO != 0;
@@ -1602,12 +1608,12 @@ impl DriverPort {
                     .deliver_data(self, &[], Some(&line), binary, Some(eol));
             }
         }
-        if state & SFLG_TERMINATING != 0 {
+        if state & SFLG_STOPPING != 0 {
             return 0;
         }
         if state & SFLG_CLOSING != 0 {
             // Port of io.c:7206: a closing port's failure ends its limbo.
-            self.terminate();
+            self.host.terminate_port(self);
             return 0;
         }
         if eof && state & SFLG_SOFT_EOF != 0 {

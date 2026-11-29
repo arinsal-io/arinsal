@@ -16,11 +16,25 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::thread::JoinHandle;
 
-use arinsal_sched::{AsyncReadyClean, CleanState, ThrQueue};
+use arinsal_erts_process::MsaccState;
+use arinsal_erts_process::msacc::{erts_msacc_push_and_set_state, erts_msacc_set_state};
 
+use crate::erts_msacc_init_thread;
 use crate::task::{call1, call2};
+use crate::thr_queue::{CleanState, ThrQueue};
 use crate::threads;
 use crate::{DrvFn1, PortRef, REDS_INPUT};
+
+/// Result of cleaning a scheduler's async ready queue (`ERTS_ASYNC_READY_*`, erl_async.h).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsyncReadyClean {
+    /// The ready queue and its retired nodes are clean.
+    Clean,
+    /// The queue has work that can be drained immediately.
+    Dirty,
+    /// Queue node reclamation waits for the saved thread-progress value.
+    NeedThrProgress(u64),
+}
 
 /// Default `+A` of OTP 29: one async thread.
 const DEFAULT_ASYNC_THREADS: usize = 1;
@@ -92,15 +106,15 @@ pub fn erts_init_async(no_schedulers: usize) {
             let handle = thread::Builder::new()
                 .name(format!("erts_async_{}", index + 1))
                 .spawn(move || {
-                    arinsal_sched::erts_msacc_init_thread("async", index + 1, false);
+                    erts_msacc_init_thread("async", index + 1, false);
                     let _ = started.send(());
                     while let Ok(message) = rx.recv() {
                         let AsyncMessage::Job(job) = message else {
                             break;
                         };
-                        arinsal_sched::erts_msacc_set_state(arinsal_sched::MsaccState::Port);
+                        erts_msacc_set_state(MsaccState::Port);
                         job.invoke.run();
-                        arinsal_sched::erts_msacc_set_state(arinsal_sched::MsaccState::Other);
+                        erts_msacc_set_state(MsaccState::Other);
                         async_reply(job);
                     }
                 })
@@ -132,7 +146,7 @@ fn async_reply(job: Job) {
         .expect("a job is queued only on an initialized pool");
     let sched_id = job.sched_id;
     pool.ready_queues[sched_id].push(job);
-    arinsal_sched::erts_notify_check_async_ready_queue(sched_id + 1);
+    crate::ssi::erts_notify_check_async_ready_queue(sched_id + 1);
 }
 
 /// Run up to `ERTS_MAX_ASYNC_READY_CALLS_IN_SEQ` finished jobs of normal scheduler
@@ -225,31 +239,30 @@ impl Job {
             return true;
         }
         port.start_task();
-        if let Some(native) = &port.driver.native {
+        let need_free = if let Some(native) = &port.driver.native {
             {
-                let _msacc =
-                    arinsal_sched::erts_msacc_push_and_set_state(arinsal_sched::MsaccState::Port);
+                let _msacc = erts_msacc_push_and_set_state(MsaccState::Port);
                 native.ready_async(port, self.invoke.data as *mut c_void);
             }
             port.add_reds(REDS_INPUT);
             false
         } else if let Some(callback) = port.driver.callbacks.ready_async {
             {
-                let _msacc =
-                    arinsal_sched::erts_msacc_push_and_set_state(arinsal_sched::MsaccState::Port);
+                let _msacc = erts_msacc_push_and_set_state(MsaccState::Port);
                 call2(callback, port.data(), self.invoke.data as *mut c_void);
             }
             port.add_reds(REDS_INPUT);
             false
         } else {
             true
-        }
+        };
+        port.driver_callback_epilogue();
+        need_free
     }
 
     fn free(&self) {
         if let Some(free) = self.invoke.free {
-            let _msacc =
-                arinsal_sched::erts_msacc_push_and_set_state(arinsal_sched::MsaccState::Port);
+            let _msacc = erts_msacc_push_and_set_state(MsaccState::Port);
             call1(free, self.invoke.data as *mut c_void);
         }
     }
@@ -289,11 +302,13 @@ fn submit(port: PortRef, key: Option<&mut c_uint>, invoke: Invoke) -> c_long {
         invoke,
         pdl: 0,
         // Port of erl_async.c:552-554, OTP-29.1.1: scheduler 1 when not on a scheduler.
-        sched_id: arinsal_sched::current_normal_scheduler().unwrap_or(0),
+        sched_id: arinsal_erts_process::with_head(|esdp| esdp.worker)
+            .flatten()
+            .unwrap_or(0),
     };
     // Port of erl_async.c:571 (`if (!async)`): without async threads the job runs here.
     let Some(pool) = POOL.get() else {
-        let _msacc = arinsal_sched::erts_msacc_push_and_set_state(arinsal_sched::MsaccState::Port);
+        let _msacc = erts_msacc_push_and_set_state(MsaccState::Port);
         job.invoke.run();
         drop(_msacc);
         if job.deliver() {
@@ -325,7 +340,7 @@ fn submit(port: PortRef, key: Option<&mut c_uint>, invoke: Invoke) -> c_long {
     }
     port.host.ddll_reference(&port);
     if let Err(job) = pool.enqueue(queue, job) {
-        let _msacc = arinsal_sched::erts_msacc_push_and_set_state(arinsal_sched::MsaccState::Port);
+        let _msacc = erts_msacc_push_and_set_state(MsaccState::Port);
         job.invoke.run();
         drop(_msacc);
         job.ready();

@@ -752,7 +752,7 @@ export! {
         let Some(port) = port_of(port) else {
             return -1;
         };
-        if port.terminating() {
+        if port.closing() {
             return 0;
         }
         port.send_spec(None, mem::slice(data.cast_const(), usize::try_from(len).unwrap_or(0)))
@@ -763,7 +763,7 @@ export! {
         let Some(port) = port_of(port) else {
             return -1;
         };
-        if port.terminating() {
+        if port.closing() {
             return 0;
         }
         port.send_spec(Some(to), mem::slice(data.cast_const(), usize::try_from(len).unwrap_or(0)))
@@ -774,7 +774,7 @@ export! {
         let Some(port) = port_id_of(port_id) else {
             return -1;
         };
-        if port.terminating() {
+        if port.closing() {
             return 0;
         }
         port.send_spec(None, mem::slice(data.cast_const(), usize::try_from(len).unwrap_or(0)))
@@ -785,7 +785,7 @@ export! {
         let Some(port) = port_id_of(port_id) else {
             return -1;
         };
-        if port.terminating() {
+        if port.closing() {
             return 0;
         }
         port.send_spec(Some(to), mem::slice(data.cast_const(), usize::try_from(len).unwrap_or(0)))

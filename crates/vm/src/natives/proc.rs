@@ -2528,11 +2528,7 @@ pub(crate) fn collect_heap(
     let live = crate::process::switched_out_live(process);
     let collected = process.collect_arg_reg(live, keep, 0);
     process.heap.set_fullsweep_after(fullsweep_after);
-    let stats = collected;
-    // Port of erts/emulator/beam/erl_gc.c:922-932 (`garbage_collect` updates
-    // `esdp->gc_info`), OTP-29.1.1: a `garbage_collect` system task is a collection.
-    crate::natives::sys::after_collection(process, stats.collections, stats.words_reclaimed);
-    stats
+    collected
 }
 
 fn gc_message(process: &mut Process, request_id: Term, ok: bool) -> Result<Term, VmError> {

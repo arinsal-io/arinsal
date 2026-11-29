@@ -14,7 +14,6 @@ pub(crate) fn load_code(
     if let Some(native) = crate::beamasm_integration::compile(
         &meta.beam,
         module,
-        meta.md5,
         crate::trace_bp::line_breakpoints_instrumented(),
         crate::code_ix::global(),
         &mut failure,

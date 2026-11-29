@@ -8,50 +8,21 @@
 use crate::Process;
 use crate::natives::sys::{printf_t, reset_system_logger};
 use crate::process::{Message, Runtime};
+use arinsal_drv::erl_trace::{SYS_MESSAGE_QUEUE, SysMessageQueue, SysMsgQ};
 use arinsal_etf::OwnedTerm;
 use arinsal_sched::{Pid, Scheduler};
 use arinsal_term::raw::{Cons, Tuple};
 use arinsal_term::{Term, atoms};
-use std::collections::VecDeque;
 use std::io::Write as _;
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 
 mod raw;
 
-/// `SYS_MSG_TYPE_*`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SysMsgType {
-    ProcMsg,
-    Sysmon,
-    Sysprof,
-    Errlgr,
-}
-
-/// `ErtsSysMsgQ`: `to` is the receiver chosen at enqueue time (a pid, or for logger events the
-/// system logger destination), `msg` the term in its own heap fragment.
-struct SysMsgQ {
-    ty: SysMsgType,
-    from: Option<Pid>,
-    to: Term,
-    msg: Message,
-}
+pub(crate) use arinsal_drv::erl_trace::SysMsgType;
 
 struct NodeHandle {
     scheduler: Arc<Scheduler<Process>>,
     runtime: &'static Runtime,
-}
-
-// `smq_mtx`, `smq_cnd` and `sys_message_queue`.
-struct SysMessageQueue {
-    state: Mutex<SysMessageQueueState>,
-    cnd: Condvar,
-}
-
-// The dispatcher's `wait` is read and written under `smq_mtx`.
-#[derive(Default)]
-struct SysMessageQueueState {
-    queue: VecDeque<SysMsgQ>,
-    wait: bool,
 }
 
 /// `system_seq_tracer` and `system_profile`, protected by `sys_trace_rwmtx`.
@@ -101,31 +72,23 @@ pub(crate) fn init_sys_msg_dispatcher(runtime: &'static Runtime) -> Result<(), c
         scheduler: runtime.scheduler()?.clone(),
         runtime,
     };
-    let smq = sys_message_queue();
     std::thread::Builder::new()
         .name("erts_smsg_disp".into())
-        .spawn(move || sys_msg_dispatcher_func(smq, node))
+        .spawn(move || sys_msg_dispatcher_func(&SYS_MESSAGE_QUEUE, node))
         .expect("system message dispatcher thread");
     Ok(())
 }
 
-fn sys_message_queue() -> &'static SysMessageQueue {
-    static SMQ: OnceLock<SysMessageQueue> = OnceLock::new();
-    SMQ.get_or_init(|| SysMessageQueue {
-        state: Mutex::default(),
-        cnd: Condvar::new(),
-    })
-}
-
 /// Port of erl_trace.c `enqueue_sys_msg`: append to the queue and wake the dispatcher.
 pub(crate) fn enqueue_sys_msg(ty: SysMsgType, from: Option<Pid>, to: Term, msg: Message) {
-    let smq = sys_message_queue();
-    smq.state
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .queue
-        .push_back(SysMsgQ { ty, from, to, msg });
-    smq.cnd.notify_one();
+    let (term, heap) = msg.into_system_message();
+    arinsal_drv::erl_trace::enqueue_sys_msg(SysMsgQ {
+        ty,
+        from: from.and_then(Pid::to_term).unwrap_or(Term::NIL),
+        to,
+        term,
+        heap,
+    });
 }
 
 /// Port of erl_trace.c `erts_send_sys_msg_proc`: `SYS_MSG_TYPE_PROC_MSG` to a pid, delivered by
@@ -135,21 +98,6 @@ pub(crate) fn send_sys_msg_proc(from: Pid, to: Pid, msg: Message) {
         return;
     };
     enqueue_sys_msg(SysMsgType::ProcMsg, Some(from), to, msg);
-}
-
-/// Port of erl_trace.c `erts_queue_error_logger_message`: queued to the system logger
-/// destination read now.
-pub(crate) fn queue_error_logger_message(
-    runtime: &'static Runtime,
-    from: Option<Pid>,
-    msg: Message,
-) {
-    enqueue_sys_msg(
-        SysMsgType::Errlgr,
-        from,
-        crate::natives::sys::runtime_system_logger(runtime),
-        msg,
-    );
 }
 
 // Port of erl_trace.c (sys_msg_dispatcher_func), OTP-29.1.1.
@@ -199,35 +147,36 @@ fn sys_msg_dispatcher_func(smq: &'static SysMessageQueue, node: NodeHandle) {
 // The per-message body of `sys_msg_dispatcher_func`.
 fn dispatch(smqp: SysMsgQ, node: &NodeHandle) {
     let mut receiver = smqp.to;
+    let from = Pid::from_term(smqp.from);
     // SYSMON and SYSPROF: `smqp->from == receiver` drops the message.
     if matches!(smqp.ty, SysMsgType::Sysmon | SysMsgType::Sysprof)
-        && smqp.from.is_some()
-        && smqp.from == Pid::from_term(receiver)
+        && from.is_some()
+        && from == Pid::from_term(receiver)
     {
         return;
     }
     if let Some(pid) = Pid::from_term(receiver) {
         if node.scheduler.lookup(pid) {
-            let _ = node.scheduler.send(smqp.from.unwrap_or(pid), pid, smqp.msg);
+            let msg = Message::from_system_message(smqp.term, smqp.heap);
+            let _ = node.scheduler.send(from.unwrap_or(pid), pid, msg);
             return;
         }
         if smqp.ty != SysMsgType::Errlgr {
             return disp_failure(&smqp, receiver, node);
         }
         // Bad logger process: reset to the kernel `logger` process and retry.
-        reset_system_logger(node.runtime);
+        reset_system_logger();
         receiver = Term::atom(atoms::LOGGER);
     }
     if receiver == Term::atom(atoms::LOGGER) {
         let Some(logger) = node.runtime.reg.whereis_proc_str("logger") else {
             return disp_failure(&smqp, receiver, node);
         };
-        if smqp.from == Some(logger) {
+        if from == Some(logger) {
             return;
         }
-        let _ = node
-            .scheduler
-            .send(smqp.from.unwrap_or(logger), logger, smqp.msg);
+        let msg = Message::from_system_message(smqp.term, smqp.heap);
+        let _ = node.scheduler.send(from.unwrap_or(logger), logger, msg);
     } else if receiver == Term::atom(atoms::UNDEFINED) {
         // dropped
     } else {
@@ -249,7 +198,7 @@ fn disp_failure(smqp: &SysMsgQ, receiver: Term, node: &NodeHandle) {
         SysMsgType::Errlgr => {
             // erts_fprintf(stderr, ...) of an erl node ends the line with CR LF.
             const NO_LOGGER: &str = "(no logger present)";
-            let msg = smqp.msg.term();
+            let msg = smqp.term;
             let tag_and_args = (|| {
                 let outer = Tuple::try_from(msg).ok().filter(|t| t.arity() == 2)?;
                 let inner = Tuple::try_from(outer.get(1)?)

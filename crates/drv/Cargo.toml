@@ -9,18 +9,23 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+check-io-tests = []
+
 [dependencies]
 libloading = "0.8.9"
 libc = "0.2"
 arinsal_alloc = { path = "../alloc" }
+arinsal_erts_process = { path = "../erts_process" }
 smallvec = "1.15.1"
 parking_lot = "0.12.5"
 arinsal_etf.workspace = true
-arinsal_sched.workspace = true
 arinsal_term.workspace = true
+arinsal_thr_progress.workspace = true
 
 [build-dependencies]
 cc = "1.4.7"
 
 [dev-dependencies]
 arinsal_term_test_symbols = { path = "../term_test_symbols" }
+similar-asserts = "2"

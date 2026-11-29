@@ -193,39 +193,30 @@ pub extern "C" fn enif_port_command(
     ))
 }
 
-/// The message and its private heap prepared for a read or write selection.
-struct PreparedSelectMessage {
-    recipient: Term,
-    message: Term,
-    _heap: VecHeap,
-}
-
 /// Build the event message owned by one check-io selection.
 // Port of erts/emulator/sys/common/erl_check_io.c (prepare_select_msg), OTP-29.1.1.
 fn prepare_select_msg(
-    recipient: Term,
+    fd: c_int,
     flags: c_int,
     resource: *mut c_void,
     msg: Term,
     event: &str,
-) -> Option<PreparedSelectMessage> {
-    let mut heap = VecHeap::new();
-    let message = if flags & SELECT_CUSTOM_MSG != 0 {
-        copy_term(msg, &mut heap).ok()?
-    } else {
-        let resource = arinsal_nif::resource_term(resource, &mut heap)?;
-        let reference = copy_term(msg, &mut heap).ok()?;
+) -> Option<crate::process::MessageNode> {
+    let custom = flags & SELECT_CUSTOM_MSG != 0;
+    let words = size_object(msg) + if custom { 0 } else { 3 + 5 };
+    let select_fd = (flags & SELECT_READ != 0).then_some(fd);
+    crate::process::Message::nif_select_node(select_fd, words, |heap| {
+        if custom {
+            return copy_term(msg, heap).ok();
+        }
+        let resource = arinsal_nif::resource_term(resource, heap)?;
+        let reference = copy_term(msg, heap).ok()?;
         let atoms = arinsal_term::global_atoms();
         let tag = Term::atom(atoms.intern("select").ok()?);
         let event = Term::atom(atoms.intern(event).ok()?);
-        TermBuilder::new(&mut heap)
+        TermBuilder::new(heap)
             .tuple(&[tag, resource, reference, event])
-            .ok()?
-    };
-    Some(PreparedSelectMessage {
-        recipient,
-        message,
-        _heap: heap,
+            .ok()
     })
 }
 
@@ -264,25 +255,32 @@ impl arinsal_drv::NifSelectResource for SelectedResource {
 /// Deliver a selected event through the target process's message queue.
 struct SelectEvent {
     recipient: arinsal_sched::Pid,
-    message: PreparedSelectMessage,
+    message: crate::process::MessageNode,
 }
 
+// Port of erts/emulator/sys/common/erl_check_io.c:835 (send_select_msg), OTP-29.1.1.
 impl arinsal_drv::NifSelectMessage for SelectEvent {
     fn deliver(self: Box<Self>) {
-        let Some(runtime) = crate::erl_init::erts_runtime() else {
-            return;
-        };
-        let Some(scheduler) = runtime.scheduler_if_started() else {
-            return;
-        };
-        let Ok(message) = crate::process::Message::copy_from(self.message.message) else {
-            return;
-        };
-        let _ = scheduler.send(
-            Term::atom(arinsal_term::atoms::SYSTEM),
-            self.recipient,
-            message,
-        );
+        let scheduler = crate::erl_init::erts_runtime()
+            .and_then(crate::process::Runtime::scheduler_if_started)
+            .expect("readiness delivery follows scheduler initialization");
+        let SelectEvent { recipient, message } = *self;
+        if matches!(
+            message.payload,
+            arinsal_sched::Payload::Signal(arinsal_sched::Signal::NifSelect)
+        ) {
+            if let Err(undelivered) = scheduler.erts_proc_sig_send_nif_select(recipient, message) {
+                let (_, fd) = crate::process::nif_select_signal_data(&undelivered);
+                crate::check_io::erts_io_clear_nif_select(fd);
+                drop(undelivered);
+            }
+        } else {
+            let _ = scheduler.send_node(recipient, message);
+        }
+    }
+
+    fn pid(&self) -> Term {
+        self.recipient.into()
     }
 
     fn recipient(&self) -> String {
@@ -312,7 +310,7 @@ pub extern "C" fn enif_select_x(
         } else {
             crate::natives::raw::nif_term(pid)
         };
-        let Some(recipient) = recipient else {
+        let Some(recipient) = recipient.and_then(arinsal_sched::Pid::from_term) else {
             return i32::MIN | SELECT_FAILED;
         };
         for (slot, (bit, name)) in messages
@@ -320,10 +318,7 @@ pub extern "C" fn enif_select_x(
             .zip([(SELECT_READ, "ready_input"), (SELECT_WRITE, "ready_output")])
         {
             if flags & bit != 0 {
-                let Some(message) = prepare_select_msg(recipient, flags, obj, msg, name) else {
-                    return i32::MIN | SELECT_FAILED;
-                };
-                let Some(recipient) = arinsal_sched::Pid::from_term(message.recipient) else {
+                let Some(message) = prepare_select_msg(event, flags, obj, msg, name) else {
                     return i32::MIN | SELECT_FAILED;
                 };
                 *slot = Some(Box::new(SelectEvent { recipient, message }));

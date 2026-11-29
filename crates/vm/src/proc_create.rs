@@ -1,4 +1,5 @@
 //! Process storage and construction.
+//! Port of erts/emulator/beam/erl_process.c and erl_gc.c, OTP-29.1.1.
 
 use super::*;
 use arinsal_alloc::typed::FixAllocBox;
@@ -1900,9 +1901,6 @@ impl Process {
         if words == 0 && gc.collections == 0 {
             return 0;
         }
-        // Port of erts/emulator/beam/erl_gc.c (setup_rootset nobj), OTP-29.1.1: the collector
-        // rewrites only the live prefix and leaves the other X words as they are.
-        natives::sys::after_collection(self, gc.collections, gc.words_reclaimed);
         // erl_gc.c:961 (garbage_collect): `ASSERT(need <= HEAP_LIMIT(p) - HEAP_TOP(p))`; the
         // collection (or the delayed collection's fresh heap) always leaves room for `need`.
         debug_assert!(

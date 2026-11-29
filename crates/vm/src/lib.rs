@@ -15,7 +15,9 @@ mod bif_dispatch;
 mod bif_table;
 pub mod boot;
 mod calls;
-mod check_io;
+use arinsal_drv::check_io;
+#[cfg(test)]
+mod check_io_tests;
 mod child_setup;
 mod code_ix;
 mod ddll;

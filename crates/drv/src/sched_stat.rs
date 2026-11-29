@@ -64,7 +64,7 @@ pub fn enabled() -> bool {
 
 /// Record one process selection after `schedule()` observes enabled statistics.
 // Port of erts/emulator/beam/erl_process.c:10208-10224 (schedule), OTP-29.1.1.
-pub(crate) fn record_execution(priority: usize, migrated: bool) {
+pub fn record_execution(priority: usize, migrated: bool) {
     let mut stats = SCHED_STAT.lock.lock();
     let stat = &mut stats[priority];
     stat.total_executed = stat.total_executed.wrapping_add(1);

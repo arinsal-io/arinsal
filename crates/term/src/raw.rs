@@ -5,6 +5,7 @@
 //! The second half of the file is the typed accessor set for validated terms ([`Cons`],
 //! [`Tuple`], [`boxed_header`]); it is public so that BIF loops outside this crate can walk
 //! lists and tuples with erts-shaped code while staying in safe Rust.
+//! Ports of erts/emulator/beam/erl_term.h and binary.c, OTP-29.1.1.
 
 use crate::{
     ARITY, BIN_REF, HAllocReservation, HEAP_BITS, HeapAlloc, ProcessHeap, SUB_BITS, Term, TermError,
@@ -527,6 +528,21 @@ pub(crate) fn free_message_fragment(
         arinsal_alloc::typed::heap_frag_free(memory);
     } else {
         arinsal_alloc::typed::msg_free(memory);
+    }
+}
+
+/// Free a message node allocated without an inline fragment (`message_ref_free` of an
+/// `ErtsMessageRef` when `message_ref` is set, else `erts_free(ERTS_ALC_T_MSG, ...)`).
+///
+/// Contract: `node` is the live node of such an allocation, released exactly once.
+#[inline]
+pub(crate) fn free_ref_node(node: NonNull<u8>, message_ref: bool) {
+    if message_ref {
+        // SAFETY: the caller passes the payload `msg_ref_alloc` returned for this node.
+        let block = unsafe { arinsal_alloc::typed::MessageRefBlock::from_node(node) };
+        arinsal_alloc::typed::msg_ref_free(block);
+    } else {
+        arinsal_alloc::typed::msg_free(node);
     }
 }
 
@@ -1154,10 +1170,11 @@ pub fn erts_bin_bytes_to_list(
         if bitoffs == 0 {
             while size != 0 {
                 size -= 1;
-                let car = (u64::from(*bytes.add(size)) << 4) | 0x0f;
-                crate::heap::store(hp, car);
-                crate::heap::store(hp.wrapping_add(1), previous.bits());
-                previous = Term::from_ptr(hp, 1);
+                previous = crate::heap::cons_at(
+                    hp,
+                    Term::make_small(i64::from(*bytes.add(size))),
+                    previous,
+                );
                 hp = hp.wrapping_add(2);
             }
         } else {
@@ -1168,10 +1185,7 @@ pub fn erts_bin_bytes_to_list(
                 next = *bytes.add(size);
                 let byte =
                     ((u32::from(present) >> (8 - bitoffs)) | (u32::from(next) << bitoffs)) & 255;
-                let car = (u64::from(byte) << 4) | 0x0f;
-                crate::heap::store(hp, car);
-                crate::heap::store(hp.wrapping_add(1), previous.bits());
-                previous = Term::from_ptr(hp, 1);
+                previous = crate::heap::cons_at(hp, Term::make_small(i64::from(byte)), previous);
                 hp = hp.wrapping_add(2);
             }
         }

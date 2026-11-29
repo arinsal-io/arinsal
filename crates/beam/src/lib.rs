@@ -1,4 +1,5 @@
 //! Strict, owning reader for Erlang/OTP 29 BEAM files.
+//! Port of erts/emulator/beam/beam_file.c, OTP-29.1.1.
 
 #![forbid(unsafe_code)]
 
@@ -7,11 +8,41 @@ use arinsal_spec::{BEAM_FORMAT_NUMBER, Opcode};
 
 mod scan;
 use flate2::read::{GzDecoder, ZlibDecoder};
+use md5::{Digest, Md5};
 pub use scan::{CodeScan, scan};
-use std::{collections::HashMap, io::Read};
+use std::io::Read;
 
 /// A four-byte IFF chunk identifier.
 pub type ChunkId = [u8; 4];
+
+// Port of erts/emulator/beam/beam_file.c:1587 (beamfile_read's chunk_iffs), OTP-29.1.1.
+#[repr(usize)]
+#[derive(Clone, Copy)]
+enum Chunk {
+    AtU8,
+    Code,
+    StrT,
+    ImpT,
+    ExpT,
+    FunT,
+    LitT,
+    Attr,
+    CInf,
+    Line,
+    LocT,
+    Atom,
+    Type,
+    Meta,
+    DbgB,
+    Recs,
+}
+
+const CHUNK_IDS: [ChunkId; 16] = [
+    *b"AtU8", *b"Code", *b"StrT", *b"ImpT", *b"ExpT", *b"FunT", *b"LitT", *b"Attr", *b"CInf",
+    *b"Line", *b"LocT", *b"Atom", *b"Type", *b"Meta", *b"DbgB", *b"Recs",
+];
+
+type ChunkTable<'a> = [Option<&'a [u8]>; CHUNK_IDS.len()];
 
 /// Parse failure with a byte offset into the affected chunk when available.
 #[derive(Debug, thiserror::Error)]
@@ -371,6 +402,8 @@ pub struct BeamFile {
     /// The payloads of the unknown chunks a loaded module still needs (`DbgB`). The other
     /// unknown chunks (`Dbgi`, `Docs`) stay in the file bytes, as erts leaves them there.
     pub other_chunks: Vec<(ChunkId, Vec<u8>)>,
+    /// The module checksum computed from the loaded chunks, including the local fun identities.
+    pub checksum: [u8; 16],
     /// The global atom of each atom table entry, put once by the loader that first needs them
     /// (`beamfile_read` of erts puts every atom while it reads the table).
     resolved_atoms: std::sync::OnceLock<Vec<u32>>,
@@ -542,78 +575,73 @@ pub fn read(bytes: &[u8]) -> Result<BeamFile, BeamError> {
         return Err(bad("IFF", 8, "expected BEAM"));
     }
     let mut chunks = Vec::new();
-    let mut map: HashMap<ChunkId, &[u8]> = HashMap::with_capacity(16);
+    // Port of erts/emulator/beam/beam_file.c:1536 (read_beam_chunks), OTP-29.1.1.
+    let mut table: ChunkTable<'_> = [None; CHUNK_IDS.len()];
     while r.pos < bytes.len() {
         let id: ChunkId = r.take(4)?.try_into().unwrap();
         let size = r.u32()? as usize;
-        let chunk_context = String::from_utf8_lossy(&id).into_owned();
         // Port of erts/emulator/beam/beam_file.c:1587 (beamfile_read), OTP-29.1.1:
         // preserve the failing chunk identity for beam_load.c's error category.
         if size > r.data.len().saturating_sub(r.pos) {
-            return Err(bad(&chunk_context, r.pos, "truncated chunk data"));
+            return Err(bad(
+                &String::from_utf8_lossy(&id),
+                r.pos,
+                "truncated chunk data",
+            ));
         }
         let data = r.take(size)?;
         let padding = (4 - size % 4) % 4;
         if padding > r.data.len().saturating_sub(r.pos) {
-            return Err(bad(&chunk_context, r.pos, "truncated chunk padding"));
+            return Err(bad(
+                &String::from_utf8_lossy(&id),
+                r.pos,
+                "truncated chunk padding",
+            ));
         }
         r.take(padding)?;
         chunks.push((id, size));
-        if map.insert(id, data).is_some() {
-            return Err(bad(
-                "IFF",
-                r.pos,
-                format!("duplicate chunk {}", String::from_utf8_lossy(&id)),
-            ));
+        if let Some(index) = CHUNK_IDS.iter().position(|&known| known == id) {
+            table[index] = Some(data);
         }
     }
+    let code = parse_code_header(required(&table, Chunk::Code)?)?;
     let atoms = parse_atoms(
-        required(&map, *b"AtU8").or_else(|_| required(&map, *b"Atom"))?,
-        map.contains_key(b"AtU8"),
+        required(&table, Chunk::AtU8).or_else(|_| required(&table, Chunk::Atom))?,
+        table[Chunk::AtU8 as usize].is_some(),
     )?;
     let module = atoms
         .first()
         .ok_or_else(|| bad("AtU8", 0, "empty atom table"))?
         .to_owned();
-    let imports = parse_imports(required(&map, *b"ImpT")?, atoms.len())?;
-    let exports = parse_exports(required(&map, *b"ExpT")?, atoms.len(), "ExpT")?;
-    let locals = map
-        .get(b"LocT")
+    let imports = parse_imports(required(&table, Chunk::ImpT)?, atoms.len())?;
+    let exports = parse_exports(required(&table, Chunk::ExpT)?, atoms.len(), "ExpT")?;
+    let locals = table[Chunk::LocT as usize]
         .map(|v| parse_exports(v, atoms.len(), "LocT"))
         .transpose()?
         .unwrap_or_default();
-    let lambdas = map
-        .get(b"FunT")
+    let lambdas = table[Chunk::FunT as usize]
         .map(|v| parse_lambdas(v, atoms.len()))
         .transpose()?
         .unwrap_or_default();
-    let literals = map
-        .get(b"LitT")
-        .map(|v| parse_literals(v))
+    let literals = table[Chunk::LitT as usize]
+        .map(parse_literals)
         .transpose()?
         .unwrap_or_default();
-    let records = map
-        .get(b"Recs")
+    let records = table[Chunk::Recs as usize]
         .map(|chunk| parse_records(chunk, &atoms, &literals))
         .transpose()?
         .unwrap_or_default();
-    let lines = map.get(b"Line").map(|v| parse_lines(v)).transpose()?;
-    let types = map.get(b"Type").map(|v| parse_types(v)).transpose()?;
-    let code = parse_code_header(required(&map, *b"Code")?)?;
+    let lines = table[Chunk::Line as usize].map(parse_lines).transpose()?;
+    let types = table[Chunk::Type as usize].map(parse_types).transpose()?;
     for lambda in &lambdas {
         if lambda.label == 0 || lambda.label >= code.label_count {
             return Err(bad("FunT", 0, "lambda label out of range"));
         }
     }
-    let strings = required(&map, *b"StrT")?.to_vec();
-    let known: &[ChunkId] = &[
-        *b"AtU8", *b"Atom", *b"Code", *b"StrT", *b"ImpT", *b"ExpT", *b"LocT", *b"FunT", *b"LitT",
-        *b"Line", *b"Type", *b"Attr", *b"CInf", *b"Meta", *b"Recs",
-    ];
-    let other_chunks = chunks
-        .iter()
-        .filter(|(id, _)| !known.contains(id) && id == b"DbgB")
-        .map(|(id, _)| (*id, map[id].to_vec()))
+    let strings = required(&table, Chunk::StrT)?.to_vec();
+    let other_chunks = table[Chunk::DbgB as usize]
+        .into_iter()
+        .map(|data| (*b"DbgB", data.to_vec()))
         .collect();
     Ok(BeamFile {
         module,
@@ -627,24 +655,50 @@ pub fn read(bytes: &[u8]) -> Result<BeamFile, BeamError> {
         strings,
         lines,
         types,
-        attributes: map.get(b"Attr").map(|chunk| chunk.to_vec()),
-        compile_info: map.get(b"CInf").map(|chunk| chunk.to_vec()),
-        meta: map.get(b"Meta").map(|chunk| chunk.to_vec()),
+        attributes: table[Chunk::Attr as usize].map(<[u8]>::to_vec),
+        compile_info: table[Chunk::CInf as usize].map(<[u8]>::to_vec),
+        meta: table[Chunk::Meta as usize].map(<[u8]>::to_vec),
         records,
         chunks,
         other_chunks,
+        checksum: module_checksum(&table),
         resolved_atoms: std::sync::OnceLock::new(),
     })
 }
 
-fn required<'a>(map: &HashMap<ChunkId, &'a [u8]>, id: ChunkId) -> Result<&'a [u8], BeamError> {
-    map.get(&id).copied().ok_or_else(|| {
+fn required<'a>(table: &ChunkTable<'a>, chunk: Chunk) -> Result<&'a [u8], BeamError> {
+    let index = chunk as usize;
+    table[index].ok_or_else(|| {
         bad(
             "IFF",
             0,
-            format!("missing {} chunk", String::from_utf8_lossy(&id)),
+            format!(
+                "missing {} chunk",
+                String::from_utf8_lossy(&CHUNK_IDS[index])
+            ),
         )
     })
+}
+
+// Port of erts/emulator/beam/beam_file.c:1753 (beamfile_read's module checksum), OTP-29.1.1.
+fn module_checksum(table: &ChunkTable<'_>) -> [u8; 16] {
+    let mut digest = Md5::new();
+    for data in table[..Chunk::FunT as usize].iter().flatten() {
+        digest.update(data);
+    }
+    if let Some(fun_t) = table[Chunk::FunT as usize] {
+        digest.update(&fun_t[..4]);
+        for entry in fun_t[4..].as_chunks::<24>().0 {
+            digest.update(&entry[..20]);
+            digest.update([0; 4]);
+        }
+    }
+    for chunk in [Chunk::LitT, Chunk::Meta, Chunk::Recs, Chunk::DbgB] {
+        if let Some(data) = table[chunk as usize] {
+            digest.update(data);
+        }
+    }
+    digest.finalize().into()
 }
 fn read_limited<R: Read>(
     reader: &mut R,

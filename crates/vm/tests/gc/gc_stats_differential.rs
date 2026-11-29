@@ -9,7 +9,45 @@ use arinsal_etf::OwnedTerm;
 const MODULE: &str = "gc_stats_differential";
 const SOURCE: &str = r#"
 -module(gc_stats_differential).
--export([shape/0, explicit/0, minors/0, take/0, wide/0, bif/0, alloc/0]).
+-export([shape/0, explicit/0, minors/0, take/0, wide/0, bif/0, alloc/0,
+         controlled/0, hibernated/0]).
+
+controlled() ->
+    process_flag(min_heap_size, 10958),
+    true = erlang:garbage_collect(),
+    Parent = self(),
+    Worker = spawn_opt(fun() ->
+                               Parent ! ready,
+                               receive go -> ok end,
+                               collect_rounds(16),
+                               Parent ! done,
+                               erlang:hibernate(gc_stats_differential, hibernated, [])
+                       end, [{min_heap_size, 10958}, {scheduler, 2}]),
+    receive ready -> ok end,
+    {C0, W0, 0} = erlang:statistics(garbage_collection),
+    Worker ! go,
+    receive done -> ok end,
+    wait_for_hibernate(Worker),
+    {C1, W1, 0} = erlang:statistics(garbage_collection),
+    Worker ! stop,
+    {C1 - C0, W1 - W0, 0}.
+
+wait_for_hibernate(Worker) ->
+    case process_info(Worker, status) of
+        {status, waiting} -> ok;
+        {status, _} -> wait_for_hibernate(Worker)
+    end.
+
+hibernated() ->
+    receive stop -> ok end.
+
+collect_rounds(0) -> ok;
+collect_rounds(N) ->
+    528 = lists:sum(grow(32, [])),
+    true = erlang:garbage_collect(self(), [{type, minor}]),
+    528 = lists:sum(grow(32, [])),
+    true = erlang:garbage_collect(),
+    collect_rounds(N - 1).
 
 shape() ->
     process_flag(min_heap_size, 233),
@@ -151,8 +189,31 @@ fn same_order(actual: i64, expected: i64) -> bool {
 }
 
 #[test]
+fn garbage_collection_statistics_count_and_reclaimed_words_match_otp() {
+    arinsal_vm::Vm::request_eval_plus_s(2);
+    let Ok(reference) = RefErl::start_with_erl_args(&["+S", "2"]) else {
+        eprintln!("erl unavailable; skipping GC statistics differential test");
+        return;
+    };
+    let beam = reference
+        .compile_named(MODULE, SOURCE, &[])
+        .expect("compile GC stats probe");
+    reference.load(MODULE, &beam).expect("load GC stats probe");
+    crate::common::load_fresh(&mut crate::common::node(), &beam);
+
+    // The observer has room for the scheduler replies. The worker repeats ordinary
+    // collections and then hibernates, which must leave the ordinary totals alone.
+    let (expected, actual) = call_both(&reference, "controlled");
+    similar_asserts::assert_eq!(expected[0], 32);
+    assert!(expected[1] >= 2048, "OTP reclaimed {expected:?}");
+    similar_asserts::assert_eq!(expected[2], 0);
+    similar_asserts::assert_eq!(actual, expected);
+}
+
+#[test]
 fn garbage_collection_statistics_match_otp() {
     // `statistics(garbage_collection)` is VM-wide; match the single Arinsal worker below.
+    arinsal_vm::Vm::request_eval_plus_s(1);
     let Ok(reference) = RefErl::start_with_erl_args(&["+S", "1"]) else {
         eprintln!("erl unavailable; skipping GC statistics differential test");
         return;
