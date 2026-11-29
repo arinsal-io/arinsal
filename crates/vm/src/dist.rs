@@ -1016,7 +1016,7 @@ fn net_message_dispatch(
             let message = Message::dist_external(edep, token);
             if flags & FLG_EXIT != 0 {
                 // erts_proc_sig_send_dist_exit with the reason still encoded.
-                erts_proc_sig_send_dist_altact_exit(sched, node, from, to, message, prio)?;
+                erts_proc_sig_send_dist_altact_exit(sched, from, to, message, prio)?;
             } else {
                 erts_proc_sig_send_dist_altact_msg(sched, node, from, to, message, prio)?;
             }
@@ -1054,13 +1054,14 @@ fn net_message_dispatch(
             };
             // A dead watcher drops it ("Process not alive").
             let signal = Signal::MonitorDown {
+                from: node,
                 reference: id,
                 reason: Box::new(reason),
             };
             let _ = sched.signal_ordered_node(
                 watched,
                 watcher,
-                plain_event_node(node, Payload::Signal(signal)),
+                plain_event_node(Payload::Signal(signal)),
             );
         }
         // DOP_EXIT {3, From, To, Reason}, DOP_EXIT_TT {13, From, To, Token, Reason},
@@ -1079,9 +1080,8 @@ fn net_message_dispatch(
             let token = dist_token(matches!(op, 13 | 25).then(|| parts[3]))?;
             dep_pid(parts[1]).ok_or_else(badarg)?;
             let to = ctl_internal_pid(parts[2]).ok_or_else(badarg)?;
-            let node = Term::atom(edep.dep);
             let reason = dist_exit_reason(op < 24, parts, edep, token)?;
-            elink::send_dist_exit(sched, node, parts[1], to, true, None, reason);
+            elink::send_dist_exit(sched, parts[1], to, true, None, reason);
         }
         // DOP_EXIT2 {8, ..}, DOP_EXIT2_TT {18, ..}, DOP_PAYLOAD_EXIT2 {26, ..},
         // DOP_PAYLOAD_EXIT2_TT {27, ..}: erts_proc_sig_send_dist_exit.
@@ -1106,9 +1106,8 @@ fn net_message_dispatch(
                 }
                 return Err(badarg());
             };
-            let node = Term::atom(edep.dep);
             let reason = dist_exit_reason(op < 24, parts, edep, token)?;
-            elink::send_dist_exit(sched, node, from, to, false, None, reason);
+            elink::send_dist_exit(sched, from, to, false, None, reason);
         }
         // DOP_SPAWN_REQUEST {29, ReqId, From, GroupLeader, {M,F,Arity}, Opts},
         // DOP_SPAWN_REQUEST_TT {30, .., Token} (token dropped, DIST-TOKEN-1); the argument
@@ -1176,7 +1175,7 @@ fn erts_proc_sig_send_dist_altact_msg(
     if prio {
         message = message.with_priority();
     }
-    let mut signal = plain_event_node(node, Payload::Message(message));
+    let mut signal = arinsal_sched::plain_message_node(node, message);
     use arinsal_term::message::sigtag;
     signal.set_tag(sigtag::make_tag(
         sigtag::OP_ALTACT_MSG,
@@ -1192,7 +1191,6 @@ fn erts_proc_sig_send_dist_altact_msg(
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_exit), OTP-29.1.1.
 fn erts_proc_sig_send_dist_altact_exit(
     sched: &arinsal_sched::Scheduler<Process>,
-    node: Term,
     from: Term,
     to: Term,
     mut message: Message,
@@ -1211,9 +1209,16 @@ fn erts_proc_sig_send_dist_altact_exit(
         message = message.with_priority();
     }
     if from.is_pid() {
-        let _ = sched.signal_null_sender(from, target, Signal::Exit(Box::new(message)));
+        let _ = sched.signal_null_sender(
+            from,
+            target,
+            Signal::Exit {
+                from,
+                reason: Box::new(message),
+            },
+        );
     } else {
-        elink::send_dist_exit(sched, node, from, target, false, None, message);
+        elink::send_dist_exit(sched, from, target, false, None, message);
     }
     Ok(())
 }
@@ -1792,7 +1797,14 @@ pub(crate) fn kill_connection(
 // Port of erts/emulator/beam/dist.c:897-903 (kill_dist_ctrl_proc), OTP-29.1.1.
 fn kill_dist_ctrl_proc(scheduler: &arinsal_sched::Scheduler<crate::Process>, init: Pid, pid: Pid) {
     if let Ok(message) = Message::copy_from(Term::atom(arinsal_term::atoms::KILL)) {
-        let _ = scheduler.signal(init, pid, Signal::Exit(Box::new(message)));
+        let _ = scheduler.signal(
+            init,
+            pid,
+            Signal::Exit {
+                from: init.into(),
+                reason: Box::new(message),
+            },
+        );
     }
 }
 
@@ -1918,10 +1930,10 @@ fn dist_spawn_reply(
     handle: u64,
     parts: &[Term],
 ) -> Result<(), VmError> {
-    let Some(dep) = node_tables::lock().dep_by_handle(handle) else {
+    if node_tables::lock().dep_by_handle(handle).is_none() {
         // The connection went down while the reply was routed.
         return Ok(());
-    };
+    }
     let (reference, parent, flags_term, result) = (parts[1], parts[2], parts[3], parts[4]);
     let Some(parent_pid) = ctl_internal_pid(parent) else {
         if ctl_external_pid(parent).is_some() && ctl_is_this_node(parent) {
@@ -1984,12 +1996,9 @@ fn dist_spawn_reply(
         .signal_ordered_node(
             ordered_from,
             parent,
-            plain_event_node(
-                Term::atom(dep.sysname),
-                Payload::Signal(Signal::DistSpawnReply(arinsal_sched::SharedPayload(
-                    payload,
-                ))),
-            ),
+            plain_event_node(Payload::Signal(Signal::DistSpawnReply(
+                arinsal_sched::SharedPayload(payload),
+            ))),
         )
         .is_ok();
     if !sent {
@@ -2294,21 +2303,24 @@ pub(crate) fn handle_dist_spawn_reply_exiting(
     reason: Term,
     shared: &arinsal_sched::SharedPayload,
     pend_spawn_monitors: &mut crate::proc_create::MonitorTree,
-) {
+) -> i32 {
     use crate::monitor_link::node_flag;
-    let Some(data) = shared.0.downcast_ref::<DistSpawnReplyData>() else {
-        return;
-    };
+    let data = shared
+        .0
+        .downcast_ref::<DistSpawnReplyData>()
+        .expect("the signal contains the distributed spawn reply");
     let Some(omon) = pend_spawn_monitors.remove(data.id) else {
         // May happen when the connection concurrently closed; the link is released with the
         // reply data.
-        return;
+        return 3;
     };
+    let mut cnt = 4;
     let flags = omon.view().flags();
     // `None`: the connection closed or is closing.
     let target = dist_pend_spawn_exit_delete(&omon);
     if data.is_success() {
         if flags & node_flag::SPAWN_MONITOR != 0 && target.is_some() {
+            cnt += 1;
             // erts_proc_exit_dist_demonitor on the connection the monitor was made on.
             let dist = spawn_target(omon.view()).dist.clone();
             let mut ctl = CtlHeap::new();
@@ -2325,6 +2337,7 @@ pub(crate) fn handle_dist_spawn_reply_exiting(
             }
         }
         if let Some(link) = data.link() {
+            cnt += 1;
             // erts_proc_exit_handle_link: the link exit carries the actual reason, unless the
             // operation was abandoned.
             let reason = if flags & node_flag::SPAWN_ABANDONED != 0 {
@@ -2339,6 +2352,7 @@ pub(crate) fn handle_dist_spawn_reply_exiting(
         Some(target) => crate::proc_create::ProcessMonitor::release_both(omon, target),
         None => drop(omon),
     }
+    cnt
 }
 
 /// DOP_DEMONITOR of a child spawned for a parent that no longer takes the reply.

@@ -24,7 +24,7 @@ type NextPtr<T> = *mut Option<NonNull<SignalNode<T>>>;
 
 /// A `next` field of a message queue (`ErtsMessage **`), as callers hold it: the save pointer,
 /// `last`, or the `prev_next` of a marker. Only this module reads through it.
-pub struct NextField<T: SignalHost>(NextPtr<T>);
+pub struct NextField<T: SignalHost>(pub(super) NextPtr<T>);
 
 impl<T: SignalHost> Clone for NextField<T> {
     fn clone(&self) -> Self {
@@ -77,7 +77,7 @@ pub struct RecvMarker<T: SignalHost> {
     /// `sig`: the queue header, written when the marker is inserted.
     header: [usize; NODE_HEADER_WORDS],
     /// `prev_next`: the `next` field that points at this marker in the message queue.
-    prev_next: NextPtr<T>,
+    pub(super) prev_next: NextPtr<T>,
     pub mark_type: i8,
     pub pass: i8,
     pub set_save: i8,
@@ -128,11 +128,7 @@ impl<T: SignalHost> RecvMarker<T> {
     /// ERTS_RECV_MARKER_TAG`). `take_host` is never called for a marker: the queues hand
     /// marker nodes back to the block.
     pub fn signal(&mut self) -> OwnedSignal<T> {
-        OwnedSignal::host_node(
-            NonNull::from(&mut self.header).cast(),
-            RECV_MARKER_TAG,
-            arinsal_term::Term::NIL,
-        )
+        OwnedSignal::host_node(NonNull::from(&mut self.header).cast(), RECV_MARKER_TAG)
     }
 
     /// `prev_next`.
@@ -150,7 +146,7 @@ impl<T: SignalHost> RecvMarker<T> {
     }
 
     /// The marker whose header is `node`, when `node` is a marker node.
-    fn of(node: NonNull<SignalNode<T>>) -> Option<NonNull<RecvMarker<T>>> {
+    pub(super) fn of(node: NonNull<SignalNode<T>>) -> Option<NonNull<RecvMarker<T>>> {
         Self::is_marker_node(node).then(|| node.cast())
     }
 
@@ -183,19 +179,13 @@ pub struct YieldAdjMsgQ<T: SignalHost> {
     pub last: RecvMarker<T>,
 }
 
-impl<T: SignalHost> Default for YieldAdjMsgQ<T> {
-    fn default() -> Self {
+impl<T: SignalHost> YieldAdjMsgQ<T> {
+    pub(super) fn new() -> Self {
         let mut next = RecvMarker::default();
         let mut last = RecvMarker::default();
         next.init_yield();
         last.init_yield();
         Self { next, last }
-    }
-}
-
-impl<T: SignalHost> Clone for YieldAdjMsgQ<T> {
-    fn clone(&self) -> Self {
-        Self::default()
     }
 }
 
@@ -243,10 +233,23 @@ impl<T: SignalHost> Default for MessageQueueList<T> {
 
 impl<T: SignalHost> Drop for MessageQueueList<T> {
     fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl<T: SignalHost> MessageQueueList<T> {
+    /// Unlink the inner queue before freeing the blocks that own its marker nodes.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_cleanup_queues),
+    // OTP-29.1.1.
+    pub fn clear(&mut self) {
         if self.bound.is_null() {
             return;
         }
-        let mut node = self.q_mut().first.take();
+        let q = self.q_mut();
+        let mut node = q.first.take();
+        q.last = &raw mut q.first;
+        q.save = q.last;
+        q.len = 0;
         while let Some(current) = node {
             // SAFETY: the list owned the node, which came from `OwnedSignal::into_raw`; a marker
             // node is the block's and is only unlinked.
@@ -258,9 +261,7 @@ impl<T: SignalHost> Drop for MessageQueueList<T> {
             }
         }
     }
-}
 
-impl<T: SignalHost> MessageQueueList<T> {
     fn q(&self) -> &PrivQInner<T> {
         raw::privq_inner(self.qs())
     }
@@ -487,21 +488,24 @@ impl<T: SignalHost> MessageQueueList<T> {
 
     /// Splice `other` onto the end, leaving it empty (erts_proc_sig_fetch__:
     /// `*sig_qs.last = sig_inq.first; sig_qs.last = sig_inq.last`).
+    #[inline]
     pub fn append(&mut self, other: &mut SignalQueue<T>) {
         self.debug_check_anchor();
-        debug_assert_eq!(other.non_messages, 0, "the message queue holds messages");
-        let len = other.len();
-        let Some((other_first, other_last)) = other.take_chain() else {
+        debug_assert!(
+            !other.has_non_messages(),
+            "the message queue holds messages"
+        );
+        let Some(first) = other.first_node() else {
             return;
         };
-        // SAFETY: `last` names a `next` field of this list; `other_last` is the last node of
-        // the spliced chain.
-        unsafe {
-            let q = self.q_mut();
-            *q.last = Some(other_first);
-            q.last = &raw mut (*other_last.as_ptr()).next;
-            q.len += len;
-        }
+        // `sig_qs.mq_len += sig_inq.mlenoffs`.
+        let len = other.mlenoffs;
+        debug_assert!(len > 0);
+        let q = self.q_mut();
+        super::raw::store_next(q.last, Some(first));
+        q.last = other.last;
+        q.len += len as usize;
+        other.reset();
     }
 
     /// Unlink the node `field` points at; `last` follows. The save pointer is the caller's.
@@ -553,11 +557,9 @@ impl<T: SignalHost> MessageQueueList<T> {
         unsafe { (*field.0).is_some().then(|| self.unlink_at(field.0)) }
     }
 
-    /// The address of the marker `field` names, when it names a marker node: its block finds
-    /// the marker by it.
-    pub fn marker_at(&self, field: NextField<T>) -> Option<usize> {
-        // SAFETY: as in `at`.
-        unsafe { RecvMarker::of((*field.0)?).map(|marker| marker.as_ptr() as usize) }
+    /// The marker `field` names, when the linked node is a receive marker.
+    pub fn marker_at(&self, field: NextField<T>) -> Option<&RecvMarker<T>> {
+        raw::marker_at(field.0)
     }
 
     /// The `next` field after the node `field` names.
@@ -567,6 +569,36 @@ impl<T: SignalHost> MessageQueueList<T> {
             let node = (*field.0)?;
             Some(NextField(&raw mut (*node.as_ptr()).next))
         }
+    }
+
+    /// The tag of the node reached by the private-queue cursor.
+    pub fn tag_at(&self, field: NextField<T>) -> Option<usize> {
+        raw::load_next(field.0).map(OwnedSignal::tag_of)
+    }
+
+    /// Borrow the ordinary node reached by the private-queue cursor in place.
+    pub fn with_signal_at<R>(
+        &mut self,
+        field: NextField<T>,
+        f: impl FnOnce(&mut T, Option<arinsal_term::message::FragmentMut<'_>>) -> R,
+    ) -> R {
+        let node = raw::load_next(field.0).expect("the private-queue cursor names a signal");
+        raw::with_signal_mut(node, f)
+    }
+
+    /// Link the next yield marker into the logical inner queue.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (insert_adj_msgq_yield_markers),
+    // OTP-29.1.1.
+    pub fn insert_yield_marker_at(&mut self, field: NextField<T>, marker: &mut RecvMarker<T>) {
+        let node = marker.signal().into_raw();
+        let following = raw::load_next(field.0);
+        let next = raw::next_field(node);
+        marker.prev_next = field.0;
+        marker.in_msgq = 1;
+        marker.in_sigq = 1;
+        raw::store_next(next, following);
+        raw::store_next(field.0, Some(node));
+        raw::set_marker_prev_next(following, next);
     }
 
     /// `sig_qs.save`.
@@ -594,9 +626,10 @@ impl<T: SignalHost> MessageQueueList<T> {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:8970 (insert_prio_q_marker), OTP-29.1.1.
     pub fn insert_marker_at(&mut self, field: NextField<T>, marker: &mut RecvMarker<T>) {
         let node = marker.signal().into_raw();
+        let mark_next = raw::next_field(node);
+        self.move_middleq_fields(field.0, mark_next);
         // SAFETY: `field` is a `next` field of this list; `node` is the marker's unlinked node.
         unsafe {
-            let mark_next: NextPtr<T> = &raw mut (*node.as_ptr()).next;
             let q = self.q_mut();
             if std::ptr::eq(q.last, field.0) {
                 q.last = mark_next;
@@ -638,6 +671,8 @@ impl<T: SignalHost> MessageQueueList<T> {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (remove_innerq_sig), OTP-29.1.1.
     pub fn remove_marker(&mut self, marker: &mut RecvMarker<T>) {
         let field = marker.prev_next;
+        let next = marker.next_field();
+        self.move_middleq_fields(next.0, field);
         // SAFETY: a marker in the message queue is named by its `prev_next`.
         let signal = unsafe {
             debug_assert!(RecvMarker::of((*field).expect("a queued marker")).is_some());
@@ -645,6 +680,31 @@ impl<T: SignalHost> MessageQueueList<T> {
         };
         RecvMarker::from_signal(signal);
         marker.prev_next = std::ptr::null_mut();
+    }
+
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (insert_prio_q_marker,
+    // remove_prio_q_marker), OTP-29.1.1: save may be in the handled part of cont.
+    fn move_middleq_fields(&mut self, from: NextPtr<T>, to: NextPtr<T>) {
+        let qs = NonNull::new(self.qs_mut()).expect("bound private queues");
+        let cont = raw::privq_cont_mut::<T>(qs);
+        if cont.nmsigs_next == from {
+            cont.nmsigs_next = to;
+        }
+        if cont.nmsigs_last == from {
+            cont.nmsigs_last = to;
+        }
+        if cont.cont_last == from {
+            cont.cont_last = to;
+        }
+    }
+
+    /// Unlink a yield marker from the inner queue and reset its membership.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (remove_yield_marker), OTP-29.1.1.
+    pub fn remove_yield_marker(&mut self, marker: &mut RecvMarker<T>) {
+        self.remove_marker(marker);
+        marker.in_msgq = 0;
+        marker.in_sigq = 0;
+        marker.in_prioq = 0;
     }
 
     /// `erts_msgq_unlink_msg`: unlink the message at the save pointer, which stays at the
@@ -668,11 +728,7 @@ mod tests {
     type V = Val<u32>;
 
     fn node(value: u32) -> OwnedSignal<V> {
-        OwnedSignal::new(
-            InSignal::tag(&Val(value)),
-            arinsal_term::Term::NIL,
-            Val(value),
-        )
+        OwnedSignal::new(InSignal::tag(&Val(value)), Val(value))
     }
 
     fn values(list: &MessageQueueList<V>) -> Vec<u32> {
@@ -696,7 +752,8 @@ mod tests {
         // A message linked at the end arrives at a save pointer at the end.
         list.push_back(node(3));
         assert_eq!(list.peek(), Some(&Val(3)));
-        let mut other = SignalQueue::default();
+        let mut other = SignalQueue::new_unbound();
+        other.init();
         other.push_back(Val(4));
         other.push_back(Val(5));
         list.append(&mut other);
@@ -752,8 +809,8 @@ mod tests {
         let save = list.save_field();
         assert_eq!(first_marker.prev_next(), save);
         assert_eq!(
-            list.marker_at(save),
-            Some(std::ptr::from_ref(&*first_marker) as usize)
+            list.marker_at(save).map(std::ptr::from_ref),
+            Some(std::ptr::from_ref(&*first_marker))
         );
         // Pass both markers by their `next` fields.
         let after_first = first_marker.next_field();

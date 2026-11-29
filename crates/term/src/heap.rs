@@ -1799,10 +1799,19 @@ pub struct ErtsSignalPrivQueues {
     /// `sig_qs.mlenoffs`.
     pub mlenoffs: isize,
     /// `sig_qs.recv_mrk_blk`.
-    pub recv_mrk_blk: usize,
+    pub recv_mrk_blk: *mut core::ffi::c_void,
     /// `sig_qs.flags`.
     pub flags: u32,
     _pad_flags: u32,
+}
+
+impl ErtsSignalPrivQueues {
+    /// `FS_OFF_HEAP_MSGQ`: the requested queue mode is off-heap.
+    pub const FS_OFF_HEAP_MSGQ: u32 = 1 << 0;
+    /// `FS_ON_HEAP_MSGQ`: the requested queue mode is on-heap.
+    pub const FS_ON_HEAP_MSGQ: u32 = 1 << 1;
+    /// `FS_OFF_HEAP_MSGQ_CHNG`: a thread-progress operation or its signal is pending.
+    pub const FS_OFF_HEAP_MSGQ_CHNG: u32 = 1 << 2;
 }
 
 /// The erts `struct process` prefix native code addresses through `c_p`.
@@ -3202,14 +3211,7 @@ impl ProcessHeap {
     /// joins `msg_frag` and its used words count in `mbuf_sz`.
     // Port of erts/emulator/beam/erl_message.c:965-1000 (erts_save_message_in_proc), OTP-29.1.1.
     pub fn adopt_message_heap_block(&mut self, source: crate::message::MessageHeapBlock) {
-        let (block, used, off_heap, bin_vheap) = source.into_parts();
-        self.absorb_off_heap(off_heap, bin_vheap);
-        self.abi.mbuf_sz += used;
-        let used = used.min(block.len());
-        self.msg_frag.push(MsgFrag::Block {
-            memory: block,
-            used,
-        });
+        self.adopt_message_node(source.into_fragment());
     }
 
     /// Keep the inline heap fragment of a received message as a fragment of this process,

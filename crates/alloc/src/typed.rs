@@ -29,7 +29,7 @@ impl std::fmt::Debug for ErtsAlcType {
 
 /// Name and serving allocator (index in `ALLOCATOR_NAMES`, mapped like erl_alloc.types) of each
 /// type, indexed by the type number.
-const ALC_TYPES: [(&str, u8); 44] = [
+const ALC_TYPES: [(&str, u8); 47] = [
     ("HEAP", 4),
     ("OLD_HEAP", 4),
     ("HEAP_FRAG", 4),
@@ -74,6 +74,9 @@ const ALC_TYPES: [(&str, u8); 44] = [
     ("ESTACK", 0),
     ("CATCHES", 3),
     ("TRACE_MSG_QUEUE", 1),
+    ("SIG_YIELD_DATA", 1),
+    ("RECV_MARK_BLK", 6),
+    ("MSGQ_CHNG", 1),
 ];
 
 // Fixed-size type indices encoded in the generated allocation types in erl_alloc.h.
@@ -88,6 +91,7 @@ const ALC_FIX_INDICES: [usize; ALC_TYPES.len()] = {
     indices[ErtsAlcType::THR_Q_EL_SL.0 as usize] = 6;
     indices[ErtsAlcType::LL_PTIMER.0 as usize] = 7;
     indices[ErtsAlcType::HL_PTIMER.0 as usize] = 8;
+    indices[ErtsAlcType::RECV_MARK_BLK.0 as usize] = 9;
     indices
 };
 
@@ -184,6 +188,12 @@ impl ErtsAlcType {
     pub const CATCHES: Self = Self(42);
     /// Deferred trace messages (`ERTS_ALC_T_TRACE_MSG_QUEUE`), served by sl_alloc.
     pub const TRACE_MSG_QUEUE: Self = Self(43);
+    /// Yield markers of an adjust-message-queue signal (`ERTS_ALC_T_SIG_YIELD_DATA`).
+    pub const SIG_YIELD_DATA: Self = Self(44);
+    /// Receive marker block (`ERTS_ALC_T_RECV_MARK_BLK`), served by fix_alloc.
+    pub const RECV_MARK_BLK: Self = Self(45);
+    /// Message queue mode change (`ERTS_ALC_T_MSGQ_CHNG`), served by sl_alloc.
+    pub const MSGQ_CHNG: Self = Self(46);
 
     /// Name generated from `erl_alloc.types`.
     pub const fn name(self) -> &'static str {

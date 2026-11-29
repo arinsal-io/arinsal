@@ -169,7 +169,7 @@ const PROCESS_INFO_INLINE: usize = PROCESS_INFO_ARG_COUNT;
 const ERTS_PI_FLAG_SINGELTON: i32 = 1 << 0;
 const ERTS_PI_FLAG_ALWAYS_WRAP: i32 = 1 << 1;
 const ERTS_PI_FLAG_WANT_MSGS: i32 = 1 << 2;
-const ERTS_PI_FLAG_NEED_MSGQ: i32 = 1 << 3;
+pub(crate) const ERTS_PI_FLAG_NEED_MSGQ: i32 = 1 << 3;
 const ERTS_PI_FLAG_FORCE_SIG_SEND: i32 = 1 << 4;
 const ERTS_PI_FLAG_KEY_TUPLE2: i32 = 1 << 6;
 
@@ -769,19 +769,6 @@ pub(crate) fn flag(process: &mut Process, name: Atom, value: Term) -> Result<Ter
             set_flag(process, "priority", value)
                 .unwrap_or_else(|| Term::atom(arinsal_term::atoms::NORMAL))
         }
-        arinsal_term::atoms::MESSAGE_QUEUE_DATA => {
-            if value != Term::atom(arinsal_term::atoms::ON_HEAP)
-                && value != Term::atom(arinsal_term::atoms::OFF_HEAP)
-            {
-                return Err(badarg());
-            }
-            // Port of erts/emulator/beam/erl_message.c:1054 (message queue data flag), OTP-29.1.1.
-            let previous = flag_value(process, "message_queue_data")
-                .unwrap_or_else(|| Term::atom(arinsal_term::atoms::ON_HEAP));
-            set_flag(process, "message_queue_data", value);
-            process.set_off_heap_msgq(value == Term::atom(arinsal_term::atoms::OFF_HEAP));
-            previous
-        }
         // Port of erts/emulator/beam/bif.c:2031-2041 (process_flag_2, am_async_dist), OTP-29.1.1.
         arinsal_term::atoms::ASYNC_DIST => {
             let on = if value == Term::atom(arinsal_term::atoms::TRUE) {
@@ -868,7 +855,6 @@ fn process_info(
     flags: i32,
     locks: u8,
     reserve_size: usize,
-    status: Term,
     charge: bool,
 ) -> Result<Term, VmError> {
     let mut factory = HeapFactory::proc_init(&mut process.heap);
@@ -883,7 +869,6 @@ fn process_info(
         flags,
         locks,
         reserve_size,
-        status,
         charge,
     );
     factory.close(&mut process.heap);
@@ -907,7 +892,6 @@ fn process_info_with_factory(
     flags: i32,
     locks: u8,
     reserve_size: usize,
-    status: Term,
     charge: bool,
 ) -> Result<(Term, i32), VmError> {
     // `process_info_bif` snapshots these only when the matching indexed item is read.
@@ -923,7 +907,6 @@ fn process_info_with_factory(
             process_info_raw::pi_extra(item_extra, 0),
             locks,
             flags & ERTS_PI_FLAG_ALWAYS_WRAP != 0,
-            status,
             &mut reserve,
             &mut info_reds,
         );
@@ -945,7 +928,6 @@ fn process_info_with_factory(
             Term::NON_VALUE,
             locks,
             flags & ERTS_PI_FLAG_ALWAYS_WRAP != 0,
-            status,
             &mut reserve,
             &mut info_reds,
         )?;
@@ -965,7 +947,6 @@ fn process_info_with_factory(
             Term::NON_VALUE,
             locks,
             flags & ERTS_PI_FLAG_ALWAYS_WRAP != 0,
-            status,
             &mut reserve,
             &mut info_reds,
         )?;
@@ -984,7 +965,6 @@ fn process_info_with_factory(
                 process_info_raw::pi_extra(item_extra, item),
                 locks,
                 flags & ERTS_PI_FLAG_ALWAYS_WRAP != 0,
-                status,
                 &mut reserve,
                 &mut info_reds,
             )?
@@ -1013,7 +993,7 @@ fn process_info_with_factory(
 #[derive(Clone, Copy)]
 enum InfoSource<'a> {
     Caller,
-    CallerForOther,
+    CallerForOther(&'a RunCtx<'a, Process>),
     Other(&'a Process),
 }
 
@@ -1024,7 +1004,7 @@ impl<'a> InfoSource<'a> {
         'a: 'b,
     {
         match self {
-            InfoSource::Caller | InfoSource::CallerForOther => caller,
+            InfoSource::Caller | InfoSource::CallerForOther(_) => caller,
             InfoSource::Other(rp) => rp,
         }
     }
@@ -1052,7 +1032,6 @@ fn process_info_aux(
     extra: Term,
     locks: u8,
     always_wrap: bool,
-    status: Term,
     reserve: &mut usize,
     info_reds: &mut i32,
 ) -> Result<Term, VmError> {
@@ -1096,8 +1075,12 @@ fn process_info_aux(
     }
     // Port of erts/emulator/beam/erl_bif_info.c:1622 (`switch (item_ix)`), OTP-29.1.1.
     let value = match item_ix {
-        // Port of erts/emulator/beam/erl_proc_sig_queue.c:6768 (message queue info), OTP-29.1.1.
-        5 => Term::small(src.read(process).inbox.len() as i64).ok_or_else(badarg)?,
+        // Port of erts/emulator/beam/erl_bif_info.c:1742 (process_info_aux), OTP-29.1.1.
+        5 => {
+            let len = src.read(process).heap.abi.sig_qs.mq_len;
+            debug_assert!(len >= 0);
+            info_uint(factory, process, *reserve, len as usize)
+        }
         // Port of erts/emulator/beam/erl_proc_sig_queue.c:6794 (messages process info), OTP-29.1.1.
         // Port of erts/emulator/beam/erl_bif_info.c:1692 (ERTS_PI_IX_MESSAGES), OTP-29.1.1.
         4 => process_info_item_messages(factory, process, reserve)?,
@@ -1118,7 +1101,7 @@ fn process_info_aux(
             let rp = src.read(process);
             let mut value = rp.heap.total_heap_size_words();
             // Port of erts/emulator/beam/erl_bif_info.c:2021-2044, OTP-29.1.1.
-            if rp.cold.as_ref().is_some_and(|cold| !cold.off_heap_msgq) {
+            if rp.message_queue_data() == crate::process::MessageQueueData::OnHeap {
                 value = value.saturating_add(rp.inbox.attached_message_words());
             }
             info_uint(factory, process, *reserve, value)
@@ -1134,7 +1117,7 @@ fn process_info_aux(
             // and erl_bif_info.c:2115, OTP-29.1.1: the caller itself adds `REDS_IN - FCALLS`
             // of the running slice, which the context switch has not folded into `reds` yet.
             let rp = src.read(process);
-            let inflight = if matches!(src, InfoSource::Caller | InfoSource::CallerForOther) {
+            let inflight = if matches!(src, InfoSource::Caller | InfoSource::CallerForOther(_)) {
                 // `- virtual_reds`: what ERTS_VBUMP_REDS took is not the process's own work.
                 u64::try_from(
                     rp.reds_in()
@@ -1153,18 +1136,19 @@ fn process_info_aux(
             .ok_or_else(badarg)?
         }
         3 => {
-            // Suspend count wins over the waiting/runnable/running atom the
-            // caller (local BIF or remote request) passed in.
             let rp = src.read(process);
             let runtime = rp.runtime;
             match src {
                 // Port of erts/emulator/beam/erl_process.c:9304 (erts_process_state2status),
                 // OTP-29.1.1: another process is classified from its state word.
                 InfoSource::Other(_) => crate::atom_cache::put(runtime.remote_status(pid)),
-                InfoSource::Caller | InfoSource::CallerForOther if runtime.suspend_active(pid) => {
+                InfoSource::Caller | InfoSource::CallerForOther(_)
+                    if runtime.suspend_active(pid) =>
+                {
                     crate::atom_cache::put(runtime.remote_status(pid))
                 }
-                _ => status,
+                InfoSource::CallerForOther(ctx) => request_status(ctx),
+                InfoSource::Caller => Term::atom(arinsal_term::atoms::RUNNING),
             }
         }
         16 => src
@@ -1176,18 +1160,7 @@ fn process_info_aux(
         7 => process_info_item_monitors(factory, process, reserve, pid, info_reds)?,
         8 => process_info_item_monitored_by(factory, process, reserve, pid, info_reds)?,
         // The queue mode is the process's own (erts p->sig_qs.flags FS_OFF_HEAP_MSGQ).
-        32 => Term::atom(
-            if src
-                .read(process)
-                .cold
-                .as_ref()
-                .is_some_and(|cold| cold.off_heap_msgq)
-            {
-                arinsal_term::atoms::OFF_HEAP
-            } else {
-                arinsal_term::atoms::ON_HEAP
-            },
-        ),
+        32 => src.read(process).message_queue_data().to_term(),
         // Port of erts/emulator/beam/erl_bif_info.c:2271 (`rp->flags & F_ASYNC_DIST`),
         // OTP-29.1.1.
         37 => Term::atom(
@@ -1939,7 +1912,7 @@ fn process_info_item_garbage_collection_info(
     info_produce(factory, process, reserve, words, |block| {
         // On a self query, producing the block can change both HEAP_TOP and MBUF_SIZE.
         let heap = match src {
-            InfoSource::Caller | InfoSource::CallerForOther => block.heap_alloc().process_heap(),
+            InfoSource::Caller | InfoSource::CallerForOther(_) => block.heap_alloc().process_heap(),
             InfoSource::Other(rp) => &rp.heap,
         };
         let entries = gc_info_entries(heap, 0, 0);
@@ -2418,7 +2391,6 @@ pub(crate) fn process_info_call(
             flags,
             locks,
             reserve_size,
-            Term::atom(arinsal_term::atoms::RUNNING),
             true,
         )?;
         // process_info_bif reads c_p->state after factory close and reduction charging.
@@ -2443,7 +2415,6 @@ pub(crate) fn process_info_call(
                 flags,
                 locks,
                 reserve_size,
-                Term::atom(arinsal_term::atoms::RUNNING),
                 true,
             ))
         });
@@ -2476,8 +2447,10 @@ pub(crate) fn process_info_call(
     // then ERTS_BIF_PREP_TRAP1(erts_await_result, ref)), OTP-29.1.1.
     let id = process.next_ref();
     let signal = arinsal_sched::Signal::ProcessInfo(Box::new(arinsal_sched::ProcessInfoRequest {
+        requester: process.self_pid().expect("running process"),
         id,
         items,
+        flags,
     }));
     arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
         let probe = process
@@ -2608,33 +2581,6 @@ fn handle_process_info(
         &mut extra_block,
     )?;
     locks |= ERTS_PROC_LOCK_MAIN;
-    // Port of erts/emulator/beam/erl_bif_info.c:1658-1686 (ERTS_PI_IX_STATUS) with
-    // erl_process.c:9305 (erts_process_state2status), OTP-29.1.1. The handler is the
-    // target itself, executing: RUNNING, RUNNING_SYS, DIRTY_RUNNING and
-    // DIRTY_RUNNING_SYS are all `running`. A process queued on a dirty run queue but
-    // not executing is `runnable` (ERTS_PSFLG_DIRTY_ACTIVE_SYS). A process scheduled
-    // only to serve signals (ERTS_PSFLG_RUNNING_SYS) with no Erlang work
-    // (ERTS_PSFLG_ACTIVE), no further signals and no system task is `waiting`: the
-    // requester would have seen it waiting had it looked itself. erts clears
-    // ERTS_PSFLG_SIG_Q when it takes the last signal of the middle queue
-    // (erl_proc_sig_queue.c:7017); an empty middle queue is that state here.
-    let state = ctx.proc_state().load(std::sync::atomic::Ordering::Acquire);
-    let status = Term::atom(if ctx.dirty_running() {
-        arinsal_term::atoms::RUNNING
-    } else if ctx.dirty_queued() {
-        arinsal_term::atoms::RUNNABLE
-    } else if state & arinsal_sched::psflg::RUNNING_SYS != 0
-        && state
-            & (arinsal_sched::psflg::ACTIVE
-                | arinsal_sched::psflg::NMSG_SIG_IN_Q
-                | arinsal_sched::psflg::SYS_TASKS)
-            == 0
-        && process.sig_cont_empty()
-    {
-        arinsal_term::atoms::WAITING
-    } else {
-        arinsal_term::atoms::RUNNING
-    });
     let pid = ctx.pid();
     // Port of erl_proc_sig_queue.c (handle_process_info): `reserve_size = 3 +
     // sizeof(oref_thing)/sizeof(Eterm) + pisig->reserve_size`, a message buffer under a
@@ -2644,7 +2590,7 @@ fn handle_process_info(
     let mut factory = HeapFactory::selfcontained_message_init(&mut process.heap, reserve_size);
     let reply = process_info_with_factory(
         &mut factory,
-        InfoSource::CallerForOther,
+        InfoSource::CallerForOther(ctx),
         process,
         pid,
         item_ix,
@@ -2653,7 +2599,6 @@ fn handle_process_info(
         flags,
         locks,
         reserve_size,
-        status,
         false,
     )
     .map(|(info, info_reds)| {
@@ -2665,6 +2610,48 @@ fn handle_process_info(
     });
     factory.close(&mut process.heap);
     reply
+}
+
+// Port of erts/emulator/beam/erl_bif_info.c:1658-1686 (ERTS_PI_IX_STATUS), OTP-29.1.1.
+fn request_status(ctx: &RunCtx<'_, Process>) -> Term {
+    use arinsal_sched::psflg;
+    use arinsal_term::atoms;
+
+    let state = ctx.proc_state().load(std::sync::atomic::Ordering::Relaxed);
+    let status = if ctx.dirty_running() {
+        atoms::RUNNING
+    } else if ctx.dirty_queued() {
+        atoms::RUNNABLE
+    } else if state & psflg::RUNNING_SYS != 0
+        && state & (psflg::ACTIVE | psflg::SIG_Q | psflg::NMSG_SIG_IN_Q) == 0
+        && (state & psflg::SYS_TASKS == 0 || !erts_have_non_prio_elev_sys_tasks(ctx))
+    {
+        // The final process-info request clears SIG_Q before this read. Plain
+        // messages still in the middle queue do not make this process runnable.
+        atoms::WAITING
+    } else {
+        atoms::RUNNING
+    };
+    Term::atom(status)
+}
+
+// Port of erts/emulator/beam/erl_process.c:7169 (erts_have_non_prio_elev_sys_tasks), OTP-29.1.1.
+fn erts_have_non_prio_elev_sys_tasks(ctx: &RunCtx<'_, Process>) -> bool {
+    let tasks = ctx.lock_sys_task_qs();
+    tasks.as_ref().is_some_and(|queues| {
+        let mut qmask = queues.qmask();
+        while qmask != 0 {
+            let prio = qmask.trailing_zeros() as usize;
+            if queues
+                .queue(prio)
+                .any(|task| !matches!(task.op, crate::signals::RemoteOp::PrioSig { .. }))
+            {
+                return true;
+            }
+            qmask &= !(1 << prio);
+        }
+        false
+    })
 }
 
 /// Answer a request signal on the target process.
@@ -2726,8 +2713,14 @@ pub(crate) fn fulfill_request(
             let (references, reds) = crate::natives::code::check_process_code(process, &module);
             if kill && references {
                 let reason = Message::copy_from(Term::atom(arinsal_term::atoms::KILL))?;
-                ctx.signal(ctx.pid(), Signal::Exit(Box::new(reason)))
-                    .map_err(|error| VmError::Unsupported(format!("CPC kill signal: {error}")))?;
+                ctx.signal(
+                    ctx.pid(),
+                    Signal::Exit {
+                        from: ctx.pid().into(),
+                        reason: Box::new(reason),
+                    },
+                )
+                .map_err(|error| VmError::Unsupported(format!("CPC kill signal: {error}")))?;
             }
             let result = Term::atom(if references {
                 arinsal_term::atoms::TRUE
@@ -2877,6 +2870,7 @@ pub(crate) fn group_leader_3(
     // erl_proc_sig_queue.c (erts_proc_sig_send_group_leader), OTP-29.1.1.
     let id = crate::signals::ref_id(reference).ok_or_else(badarg)?;
     let signal = arinsal_sched::Signal::GroupLeader(Box::new(arinsal_sched::GroupLeaderRequest {
+        requester: ctx.pid(),
         id,
         leader,
     }));
@@ -5248,7 +5242,6 @@ pub(crate) fn process_dump(
         flags,
         locks,
         reserve_size,
-        Term::atom(arinsal_term::atoms::RUNNING),
         false,
     )?;
     // The values of `process_info` stay on the process heap, like the terms break.c prints.

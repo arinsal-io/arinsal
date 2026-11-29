@@ -338,12 +338,12 @@ fn erts_proc_is_exiting<T: Task>(p: &Process<T>) -> bool {
 // Port of erts/emulator/beam/erl_process_lock.c:824-971 (erts_pid2proc_opt), OTP-29.1.1.
 pub fn erts_pid2proc_opt<T: Task, R>(
     esdp: &ErtsSchedulerData<T>,
-    c_p: &Process<T>,
+    c_p: &ProcRef<T>,
     c_p_have_locks: ErtsProcLocks,
     pid: Pid,
     pid_need_locks: ErtsProcLocks,
     flags: u32,
-    body: impl FnOnce(Option<&mut T>, &Process<T>, ErtsProcLocks) -> R,
+    body: impl FnOnce(Option<&mut T>, &ProcRef<T>, ErtsProcLocks) -> R,
 ) -> Result<R, Pid2ProcError> {
     // `erts_proc_lc_might_unlock`: the caller must hold the locks safelock can release.
     #[cfg(debug_assertions)]
@@ -384,7 +384,7 @@ pub fn erts_pid2proc_opt<T: Task, R>(
         if flags & ERTS_P2P_FLG_TRY_LOCK != 0 {
             return Err(Pid2ProcError::Busy);
         }
-        let have = (c_p_have_locks != 0).then_some(c_p);
+        let have = (c_p_have_locks != 0).then_some(&**c_p);
         proc_safelock(have, c_p_have_locks, &mut held, need_locks);
     }
     let gone = if flags & ERTS_P2P_FLG_ALLOW_OTHER_X == 0 {
@@ -418,7 +418,7 @@ impl<T: Task> RunCtx<'_, T> {
     ) -> Result<R, Pid2ProcError> {
         erts_pid2proc_opt(
             self.esdp,
-            self.proc,
+            &self.proc,
             c_p_have_locks,
             pid,
             pid_need_locks,
@@ -427,7 +427,7 @@ impl<T: Task> RunCtx<'_, T> {
                 body(
                     task,
                     &mut RunCtx {
-                        proc,
+                        proc: crate::ProcPtr::of(proc),
                         esdp: self.esdp,
                     },
                 )
@@ -446,6 +446,21 @@ impl<T: Task> RunCtx<'_, T> {
     /// See [`Process::erts_trace_flags`].
     pub fn erts_trace_flags(&self) -> u32 {
         self.proc.erts_trace_flags()
+    }
+
+    /// Publish FREE after deleting the running process's table element, with MAIN held.
+    // Port of erts/emulator/beam/erl_process.c:14430 (ERTS_CONTINUE_EXIT_FREE), OTP-29.1.1.
+    pub fn begin_exit(
+        &self,
+        sensitive: u32,
+        delete_unalive_refs: impl FnOnce(&mut crate::ErtsTracerRefs<T::Message>),
+    ) {
+        self.proc.begin_exit(self.esdp, || {
+            if self.erts_trace_flags() != 0 {
+                self.proc
+                    .change_tracee_locked(sensitive, delete_unalive_refs);
+            }
+        });
     }
 
     /// See [`Process::erts_set_sensitive`].
@@ -472,7 +487,7 @@ impl<T: Task> RunCtx<'_, T> {
     ) -> Result<R, Pid2ProcError> {
         erts_pid2proc_opt(
             self.esdp,
-            self.proc,
+            &self.proc,
             ERTS_PROC_LOCK_MAIN,
             pid,
             ERTS_PROC_LOCKS_ALL,
@@ -483,6 +498,27 @@ impl<T: Task> RunCtx<'_, T> {
 }
 
 impl<T: Task> Process<T> {
+    // Port of erts/emulator/beam/erl_process.c:14430 (ERTS_CONTINUE_EXIT_FREE), OTP-29.1.1.
+    pub(crate) fn begin_exit(
+        &self,
+        esdp: &ErtsSchedulerData<T>,
+        delete_unalive_refs: impl FnOnce(),
+    ) {
+        let mut held = ProcLocksHeld::new(self);
+        held.lock(ERTS_PROC_LOCKS_ALL_MINOR);
+        delete_unalive_refs();
+        if !self.ptab_deleted.load(Ordering::Relaxed) {
+            self.ptab_deleted.store(true, Ordering::Relaxed);
+            let worker = esdp
+                .worker
+                .expect("process exit runs on a normal scheduler");
+            let _rq = esdp.run_queue.run_queues[worker].lock();
+            crate::erts_ptab_delete_element(esdp, self.pid());
+        }
+        self.proc_state().fetch_or(psflg::FREE, Ordering::Release);
+        held.unlock(ERTS_PROC_LOCKS_ALL_MINOR);
+    }
+
     /// `p->psd` of the process this context acts as, for slot `ix`: the slot's readers hold
     /// the locks `erts_psd_required_locks[ix].get_locks` names (checked here as erts' lock
     /// checker does; for the STATUS slots the set locks are the same). Main-lock slots are reached by the process's own code through its task;
@@ -604,7 +640,7 @@ mod tests {
         type SchedulerData = ();
 
         fn run(c_p: &mut CP<'_, Self>, esdp: &ErtsSchedulerData<Self>, _: u32, _: &mut u32) {
-            let process = c_p.process();
+            let process = c_p.process_ref();
             {
                 let this = c_p.task();
                 match &this.role {
@@ -781,9 +817,12 @@ mod tests {
 
         assert_eq!(scheduler.inner.flush_trace_messages(&tracee_proc, None), 3);
         let mut msgq = receiver_proc.input.erts_proc_lock_msgq();
-        assert_eq!(msgq.pop_front_signal().unwrap().from(), tracee.pid().into());
         assert_eq!(
-            msgq.pop_front_signal().unwrap().from(),
+            msgq.pop_front_signal().unwrap().message_from(),
+            tracee.pid().into()
+        );
+        assert_eq!(
+            msgq.pop_front_signal().unwrap().message_from(),
             arinsal_term::Term::atom(arinsal_term::atoms::UNDEFINED)
         );
         assert!(msgq.is_empty());
@@ -798,15 +837,11 @@ mod tests {
             let inner = &sending_scheduler.inner;
             let tracee = inner.table.lookup(tracee_pid).unwrap();
             let receiver = inner.table.lookup(receiver_pid).unwrap();
-            crate::hold_pending_signal(
-                inner,
-                None,
-                receiver_pid,
-                crate::plain_event_node(
-                    tracee_pid.into(),
-                    crate::Payload::Signal(crate::Signal::Monitor { half: () }),
-                ),
-            );
+            let monitor = crate::plain_event_node(crate::Payload::Signal(crate::Signal::Monitor {
+                half: (),
+            }));
+            let monitor_node = monitor.raw_header();
+            crate::hold_pending_signal(inner, None, receiver_pid, monitor);
             assert!(sending_scheduler.enif_send_trace(
                 &tracee,
                 Some(tracee_pid),
@@ -824,11 +859,9 @@ mod tests {
                 slot.take_for(receiver_pid.word())
             })
             .flatten();
-            result.send(pending.unwrap().from()).unwrap();
+            assert_eq!(pending.unwrap().raw_header(), monitor_node);
+            result.send(()).unwrap();
         });
-        assert_eq!(
-            received.recv_timeout(Duration::from_secs(30)).unwrap(),
-            arinsal_term::Term::from(tracee_pid)
-        );
+        received.recv_timeout(Duration::from_secs(30)).unwrap();
     }
 }

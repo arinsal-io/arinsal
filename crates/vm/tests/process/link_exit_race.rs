@@ -7,7 +7,7 @@ use arinsal_difftest::{CallResult, RefErl};
 
 const SOURCE: &str = r#"
 -module(link_exit_race).
--export([reply_then_exit/0, dead_link/0, behind_kill/0]).
+-export([reply_then_exit/0, dead_link/0, behind_kill/0, monitors_at_exit/0]).
 
 %% Link right after the target replied and started to exit (the wait_finish pattern).
 reply_then_exit() ->
@@ -53,6 +53,16 @@ behind_kill() ->
                end || _ <- lists:seq(1, 2000)],
     {lists:usort(Reasons), links() -- Before}.
 
+monitors_at_exit() ->
+    P = spawn(fun() -> receive after infinity -> ok end end),
+    Before = monitor(process, P),
+    true = is_process_alive(P),
+    true = exit(P, kill),
+    After = monitor(process, P),
+    BeforeReason = receive {'DOWN', Before, process, P, R1} -> R1 end,
+    AfterReason = receive {'DOWN', After, process, P, R2} -> R2 end,
+    {BeforeReason, AfterReason, process_info(P)}.
+
 links() -> element(2, process_info(self(), links)).
 
 flush_exits() ->
@@ -71,7 +81,12 @@ fn link_to_exiting_process_matches_otp_29() {
     reference
         .load("link_exit_race", &beam)
         .expect("load link_exit_race");
-    for function in ["reply_then_exit", "dead_link", "behind_kill"] {
+    for function in [
+        "reply_then_exit",
+        "dead_link",
+        "behind_kill",
+        "monitors_at_exit",
+    ] {
         let expected = reference.call("link_exit_race", function, &[]);
         let mut vm = crate::common::node();
         vm.load_bytes(&beam).expect("load");

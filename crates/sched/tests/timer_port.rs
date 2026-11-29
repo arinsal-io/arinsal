@@ -28,7 +28,7 @@ impl Task for Sink {
         esdp.with_ctx(c_p, |this, ctx| {
             while let Some(event) = ctx.receive() {
                 match event.into_value().payload {
-                    Payload::Message(message) => this.0.lock().unwrap().push(message),
+                    Payload::Message(message, _) => this.0.lock().unwrap().push(message),
                     _ => unreachable!(),
                 }
             }

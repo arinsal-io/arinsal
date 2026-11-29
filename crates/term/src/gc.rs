@@ -2126,23 +2126,16 @@ impl ProcessHeap {
     /// freed. The collection sized the heap to hold it.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:8851-8880 (move_msg_to_heap) and
     // erl_gc.c:2514-2611 (erts_copy_one_frag), OTP-29.1.1.
-    pub fn move_message_heap(&mut self, mut data: crate::message::MessageHeap, refs: &mut [Term]) {
-        match &mut data {
-            crate::message::MessageHeap::Heap(fragment) => {
-                let range = self.copy_one_frag(fragment.words(), refs);
-                rebase_binref_chains_to_range(&mut fragment.off_heap, range);
-                self.absorb_off_heap(std::mem::take(&mut fragment.off_heap), fragment.bin_vheap);
-            }
-            crate::message::MessageHeap::Node(fragment) => {
-                if fragment.has_next() {
-                    self.move_multi_message_fragments(fragment, refs);
-                } else {
-                    self.move_node_fragment(fragment.fragment_mut(), refs);
-                }
-            }
+    pub fn move_message_heap(&mut self, data: crate::message::MessageHeap, refs: &mut [Term]) {
+        let mut fragment = match data {
+            crate::message::MessageHeap::Heap(fragment) => fragment.into_fragment(),
+            crate::message::MessageHeap::Node(fragment) => fragment,
+        };
+        if fragment.has_next() {
+            self.move_multi_message_fragments(&mut fragment, refs);
+        } else {
+            self.move_node_fragment(fragment.fragment_mut(), refs);
         }
-        // free_message_buffer
-        drop(data);
     }
 
     /// [`ProcessHeap::move_message_heap`] for data in the inline fragment of a queued node:

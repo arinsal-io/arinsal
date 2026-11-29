@@ -18,7 +18,7 @@ mod raw;
 use crate::bits::{RefcBinary, WritableBinary};
 use crate::heap::{HeapAlloc, OffHeapLists, link_magic_thing, link_node_thing, store};
 use crate::{Node, Term};
-use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, FixOrBox};
+use arinsal_alloc::typed::{ErtsAlcType, FixOrBox};
 use std::num::NonZeroUsize;
 
 /// The tag word of a signal node (`ErtsSignalCommon.tag`) and its parts.
@@ -69,6 +69,8 @@ pub mod sigtag {
     pub const TYPE_DIST_LINK: u32 = 15;
     /// `ERTS_SIG_Q_TYPE_DIST_PROC_DEMONITOR`.
     pub const TYPE_DIST_PROC_DEMONITOR: u32 = 17;
+    /// `ERTS_SIG_Q_TYPE_OFF_HEAP` (`ERTS_MON_LNK_TYPE_MAX + 9`).
+    pub const TYPE_OFF_HEAP: u32 = 22;
     /// `ERTS_SIG_Q_TYPE_CLA`.
     pub const TYPE_CLA: u32 = 24;
 
@@ -168,27 +170,32 @@ pub trait SignalHost: Sized {
     /// other type come from the `ERTS_ALC_T_MSG` allocator, as erts allocates every other
     /// signal structure with its own type.
     const MESSAGE_REF: bool = false;
-    /// Make the value of a host-overlaid node of `tag` sent by `from` and give the host
+    /// Make the value of a host-overlaid node of `tag` and give the host
     /// structure to it.
     ///
     /// # Safety
     ///
-    /// `header` is a node written by [`OwnedSignal::host_node`] with this `tag` and `from`, not taken
+    /// `header` is a node written by [`OwnedSignal::host_node`] with this `tag`, not taken
     /// out before.
-    unsafe fn take_host(tag: usize, from: Term, header: NonNull<u8>) -> Self;
+    unsafe fn take_host(tag: usize, header: NonNull<u8>) -> Self;
 }
 
-/// One signal or message (`ErtsSignalCommon` plus the sender): the queue link, the tag word
-/// ([`sigtag`]), the sender (`Eterm from`), then the value. A message node may be followed in
+/// One signal or message (`ErtsNonMsgSignal`): the queue link, the link to the
+/// next non-message signal (`specific.next`), the tag word ([`sigtag`]), the count of messages
+/// before it (`mlenoffs`), then the value. A message node may be followed in
 /// the same allocation by a heap fragment (`ERTS_MSG_COMBINED_HFRAG`).
 #[repr(C)]
 pub struct SignalNode<T> {
     /// The next node of the queue holding this one (`next`).
     pub next: Option<NonNull<SignalNode<T>>>,
+    /// `ErtsSignalCommon.specific.next` of a queued non-message signal: the `next` field that
+    /// points at the next non-message signal of its queue, null for the last one.
+    pub(crate) specific: *mut Option<NonNull<SignalNode<T>>>,
     /// `ErtsSignalCommon.tag`, see [`sigtag`].
     pub(crate) tag: usize,
-    /// The sender (`Eterm from`): a pid, a port id, `am_system` or `am_undefined`.
-    pub(crate) from: Term,
+    /// `ErtsNonMsgSignal.mlenoffs` of a queued non-message signal: the messages between it and
+    /// the non-message signal before it.
+    pub(crate) mlenoffs: isize,
     /// The signal. Absent while the node is the header of its host structure.
     pub value: T,
 }
@@ -208,108 +215,88 @@ pub(crate) struct HeapFragment {
 /// A standalone message heap fragment with its terms and linked off-heap owners.
 /// Port of `ErlHeapFragment` in erts/emulator/beam/erl_message.h, OTP-29.1.1.
 pub struct MessageHeapBlock {
-    pub(crate) off_heap: OffHeapLists,
-    pub(crate) bin_vheap: u64,
-    memory: AllocBlock,
-    used: usize,
+    fragment: NodeFragment,
 }
 
 impl MessageHeapBlock {
     /// Allocate one message fragment with room for `words` terms.
     pub fn with_words(words: usize) -> Self {
-        let memory = AllocBlock::new(ErtsAlcType::HEAP_FRAG, words)
-            .expect("message heap fragment allocation size is valid");
         Self {
-            off_heap: OffHeapLists::default(),
-            bin_vheap: 0,
-            memory,
-            used: 0,
+            fragment: NodeFragment::new_message_buffer(words),
         }
     }
 
     /// Number of initialized message words.
     pub fn len(&self) -> usize {
-        self.used
+        self.fragment.len()
     }
 
     /// Whether the fragment contains no message words.
     pub fn is_empty(&self) -> bool {
-        self.used == 0
+        self.fragment.is_empty()
     }
 
     /// The initialized message words.
     pub fn words(&self) -> &[u64] {
-        &self.memory.as_slice()[..self.used]
+        self.fragment.words()
     }
 
     /// Preserve the partial reply at the next allocation word while auxiliary work yields.
     // Port of erts/emulator/beam/erl_db.c (ets_all_reply), OTP-29.1.1.
     pub fn store_yielded_term(&mut self, term: Term) {
-        self.memory.as_mut_slice()[self.used] = term.0;
+        let (mem, allocated) = self.fragment.head_bounds();
+        let used = self.len();
+        assert!(used < allocated);
+        store(mem.wrapping_add(used), term.0);
     }
 
     /// Read the partial reply before the next allocation overwrites its saved word.
     pub fn yielded_term(&self) -> Term {
-        Term(self.memory.as_slice()[self.used])
+        let (mem, allocated) = self.fragment.head_bounds();
+        let used = self.len();
+        assert!(used < allocated);
+        Term(crate::raw::load(mem.wrapping_add(used) as usize))
     }
 
     /// Shrink a completed message buffer, updating pointers if the fragment moves.
     // Port of erts/emulator/beam/erl_message.c (erts_resize_message_buffer), OTP-29.1.1.
     pub fn resize_to_used(&mut self, root: &mut Term) {
-        let allocated = self.memory.len();
-        if self.used < allocated - allocated / 16 {
-            let old_start = self.memory.as_ptr() as usize;
-            self.memory
-                .realloc(self.used)
-                .expect("message fragment resize");
-            crate::gc::offset_message_fragment(
-                self.memory.as_mut_slice().as_mut_ptr(),
-                self.used,
-                old_start,
-                &mut self.off_heap,
-                root,
-            );
-        }
+        raw::resize_message_buffer(&mut self.fragment, root);
     }
 
-    pub(crate) fn into_parts(self) -> (AllocBlock, usize, OffHeapLists, u64) {
-        (self.memory, self.used, self.off_heap, self.bin_vheap)
+    pub(crate) fn into_fragment(self) -> NodeFragment {
+        self.fragment
     }
 }
 
 impl HeapAlloc for MessageHeapBlock {
     fn allocator_identity(&self) -> usize {
-        self.memory.as_ptr() as usize
+        self.fragment.as_ptr() as usize
     }
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
-        let end = self.used.checked_add(words)?;
-        if end > self.memory.len() {
-            return None;
-        }
-        let ptr = self.memory.as_mut_slice()[self.used..].as_mut_ptr();
-        self.used = end;
-        Some(ptr)
+        self.fragment.fragment_mut().alloc(words)
     }
     fn alloc_with_extra(&mut self, words: usize, extra: usize) -> Option<*mut u64> {
-        if self.used.checked_add(words)?.checked_add(extra)? > self.memory.len() {
+        let (_, allocated) = self.fragment.head_bounds();
+        if self.len().checked_add(words)?.checked_add(extra)? > allocated {
             return None;
         }
         self.alloc(words)
     }
     fn release(&mut self, end: *mut u64, start: *mut u64) {
-        let base = self.memory.as_ptr() as usize;
-        let used_end = base.saturating_add(self.used.saturating_mul(8));
+        let base = self.fragment.as_ptr() as usize;
+        let used_end = base.saturating_add(self.len().saturating_mul(8));
         let start = start as usize;
         if start >= base
             && start <= used_end
             && end as usize == used_end
             && (start - base).is_multiple_of(8)
         {
-            self.used = (start - base) / 8;
+            self.fragment.set_head_used((start - base) / 8);
         }
     }
     fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
-        self.bin_vheap = self.bin_vheap.saturating_add((binary.len() / 8) as u64);
+        self.fragment.fragment_mut().retain_binary(binary);
     }
     fn link_bin_ref(
         &mut self,
@@ -318,46 +305,33 @@ impl HeapAlloc for MessageHeapBlock {
         overhead_words: u64,
         owner: Option<arinsal_alloc::raw::OwnedBinaryRef>,
     ) {
-        let head = if writable {
-            &mut self.off_heap.wrt_bins
-        } else {
-            &mut self.off_heap.off_heap_first
-        };
-        store(bin_ref.wrapping_add(2), *head as u64);
-        *head = bin_ref as usize;
-        if let Some(owner) = owner {
-            owner.transfer_to_bin_ref(bin_ref);
-        }
-        self.off_heap.overhead = self.off_heap.overhead.saturating_add(overhead_words);
+        self.fragment
+            .fragment_mut()
+            .link_bin_ref(bin_ref, writable, overhead_words, owner);
     }
     fn add_bin_vheap(&mut self, words: u64) {
-        self.bin_vheap = self.bin_vheap.saturating_add(words);
+        self.fragment.fragment_mut().add_bin_vheap(words);
     }
     fn retain_writable_binary(&mut self, binary: Arc<WritableBinary>) {
-        self.bin_vheap = self
-            .bin_vheap
-            .saturating_add((binary.capacity() / 8) as u64);
+        self.fragment.fragment_mut().retain_writable_binary(binary);
     }
     fn retain_writable_binary_with_apparent_size(
         &mut self,
-        _binary: Arc<WritableBinary>,
+        binary: Arc<WritableBinary>,
         bits: usize,
     ) {
-        self.bin_vheap = self.bin_vheap.saturating_add((bits.div_ceil(8) / 8) as u64);
+        self.fragment
+            .fragment_mut()
+            .retain_writable_binary_with_apparent_size(binary, bits);
     }
     fn supports_writable_binary(&self) -> bool {
         true
     }
     fn link_node(&mut self, thing: *mut u64, node: Node) {
-        link_node_thing(&mut self.off_heap.off_heap_first, thing, node);
+        self.fragment.fragment_mut().link_node(thing, node);
     }
     fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
-        link_magic_thing(
-            &mut self.off_heap.off_heap_first,
-            &mut self.off_heap.overhead,
-            thing,
-            owner,
-        );
+        self.fragment.fragment_mut().link_magic_ref(thing, owner);
     }
     fn supports_magic(&self) -> bool {
         true
@@ -518,15 +492,15 @@ unsafe impl<T: SignalHost + Send> Send for OwnedSignal<T> {}
 
 impl<T: SignalHost> OwnedSignal<T> {
     /// A node for `value` without a heap fragment (`erts_alloc_message(0, NULL)`), with the tag
-    /// word `tag` ([`sigtag`]) and the sender `from`.
-    pub fn new(tag: usize, from: Term, value: T) -> Self {
-        Self::with_heap_fragment(tag, from, value, 0)
+    /// word `tag` ([`sigtag`]).
+    pub fn new(tag: usize, value: T) -> Self {
+        Self::with_heap_fragment(tag, value, 0)
     }
 
     /// A node for `value` with an inline heap fragment of `words` (`erts_alloc_message(sz,
     /// &hp)`), empty until [`OwnedSignal::heap_fragment`] allocates in it. The tag gets the
     /// inline-fragment bit when `words` is not 0.
-    pub fn with_heap_fragment(tag: usize, from: Term, value: T, words: usize) -> Self {
+    pub fn with_heap_fragment(tag: usize, value: T, words: usize) -> Self {
         let (layout, header_offset) = node_layout::<T>(words);
         assert!(
             layout.align() <= std::mem::align_of::<u64>(),
@@ -551,8 +525,9 @@ impl<T: SignalHost> OwnedSignal<T> {
         unsafe {
             node.as_ptr().write(SignalNode {
                 next: None,
+                specific: std::ptr::null_mut(),
                 tag,
-                from,
+                mlenoffs: 0,
                 value,
             });
             if words != 0 {
@@ -576,15 +551,15 @@ impl<T: SignalHost> OwnedSignal<T> {
     }
 
     /// A node that is the header of another structure, queued as the signal itself, with the
-    /// tag `tag` (which gets the host bit) and the sender `from`. [`SignalHost::take_host`]
+    /// tag `tag` (which gets the host bit). [`SignalHost::take_host`]
     /// makes the signal value from the structure when the node is taken out of its queue, and
     /// gives up the structure to the value; until then no value exists.
     ///
     /// Contract: `header` points to [`NODE_HEADER_BYTES`] bytes, word aligned, that nothing else
     /// uses until the node is taken out; `take_host` is valid once, for that node.
-    pub fn host_node(header: NonNull<u8>, tag: usize, from: Term) -> Self {
+    pub fn host_node(header: NonNull<u8>, tag: usize) -> Self {
         debug_assert!(sigtag::is_signal(tag));
-        crate::raw::node_header_write::<T>(header, sigtag::with_host(tag, true), from);
+        crate::raw::node_header_write::<T>(header, sigtag::with_host(tag, true));
         Self {
             node: Cell::new(header.cast()),
             _value: PhantomData,
@@ -607,34 +582,71 @@ impl<T: SignalHost> OwnedSignal<T> {
         Self::tag_word(node)
     }
 
-    /// The sender of the node, readable before the value exists.
-    pub fn from(&self) -> Term {
-        crate::raw::node_from(self.node.get().cast())
+    /// Read the node's header, including when it is the start of a host structure.
+    pub fn raw_header(&self) -> NonNull<u8> {
+        self.node.get().cast()
+    }
+
+    /// Terminate a detached node's link before reusing it as a one-node message.
+    #[inline]
+    pub fn clear_next(&mut self) {
+        store(self.node.get().as_ptr().cast::<u64>(), 0);
     }
 
     /// Set the tag word of a node not yet queued, keeping its inline-fragment bit: the kind of
     /// a message is known only after its node is allocated (`erts_send_message` makes it an
     /// `ERTS_SIG_Q_OP_ALTACT_MSG` signal once the alias and priority are known).
     pub fn set_tag(&mut self, tag: usize) {
-        debug_assert!(!sigtag::is_host(self.tag()), "a host node keeps its tag");
-        let tag = if sigtag::has_hfrag(self.tag()) {
+        Self::set_tag_of(self.node.get(), tag);
+    }
+
+    /// Set the tag without changing the inline-fragment bit.
+    ///
+    /// Contract: the caller owns the live value-carrying node, which may still be linked.
+    pub fn set_tag_of(node: NonNull<SignalNode<T>>, tag: usize) {
+        let previous = Self::tag_word(node);
+        debug_assert!(!sigtag::is_host(previous), "a host node keeps its tag");
+        let tag = if sigtag::has_hfrag(previous) {
             sigtag::with_hfrag(tag)
         } else {
             tag
         };
-        crate::raw::node_set_tag(self.node.get().cast(), tag);
+        crate::raw::node_set_tag(node.cast(), tag);
     }
 
-    /// Set the sender of a node not yet queued (`ERL_MESSAGE_FROM(mp) = from`).
-    pub fn set_from(&mut self, from: Term) {
-        crate::raw::node_set_from(self.node.get().cast(), from);
-    }
-
-    /// [`OwnedSignal::from`] of a node a queue holds.
+    /// `specific.next` of a node a queue holds (`ErtsSignalCommon.specific.next`).
     ///
     /// Contract: `node` is a live node of this type.
-    pub fn from_of(node: NonNull<SignalNode<T>>) -> Term {
-        crate::raw::node_from(node.cast())
+    #[inline(always)]
+    pub fn specific_of(node: NonNull<SignalNode<T>>) -> *mut Option<NonNull<SignalNode<T>>> {
+        crate::raw::node_specific(node)
+    }
+
+    /// Set `specific.next` of a node the caller's queue holds.
+    ///
+    /// Contract: `node` is a live node of this type that the caller's queue owns.
+    #[inline(always)]
+    pub fn set_specific_of(
+        node: NonNull<SignalNode<T>>,
+        specific: *mut Option<NonNull<SignalNode<T>>>,
+    ) {
+        crate::raw::node_set_specific(node, specific);
+    }
+
+    /// `mlenoffs` of a node a queue holds (`ErtsNonMsgSignal.mlenoffs`).
+    ///
+    /// Contract: as [`OwnedSignal::specific_of`].
+    #[inline(always)]
+    pub fn mlenoffs_of(node: NonNull<SignalNode<T>>) -> isize {
+        crate::raw::node_mlenoffs(node)
+    }
+
+    /// Set `mlenoffs` of a node the caller's queue holds.
+    ///
+    /// Contract: as [`OwnedSignal::set_specific_of`].
+    #[inline(always)]
+    pub fn set_mlenoffs_of(node: NonNull<SignalNode<T>>, mlenoffs: isize) {
+        crate::raw::node_set_mlenoffs(node, mlenoffs);
     }
 
     /// Whether the node is still the header of its structure, with no value yet: always a
@@ -662,9 +674,8 @@ impl<T: SignalHost> OwnedSignal<T> {
     /// afterwards.
     fn take_host(node: NonNull<SignalNode<T>>) -> T {
         let tag = Self::tag_word(node);
-        let from = crate::raw::node_from(node.cast());
-        // SAFETY: the node was written by `host_node` with this tag and sender and is taken once.
-        unsafe { T::take_host(tag, from, node.cast()) }
+        // SAFETY: the node was written by `host_node` with this tag and is taken once.
+        unsafe { T::take_host(tag, node.cast()) }
     }
 
     /// Give a host-overlaid node the allocated storage of an ordinary one, for a reader that
@@ -674,9 +685,8 @@ impl<T: SignalHost> OwnedSignal<T> {
             return;
         }
         let tag = sigtag::with_host(self.tag(), false);
-        let from = self.from();
         let value = Self::take_host(self.node.get());
-        let block = Self::new(tag, from, value);
+        let block = Self::new(tag, value);
         self.node.set(block.into_raw());
     }
 
@@ -765,7 +775,7 @@ impl<T: SignalHost> OwnedSignal<T> {
             let value = std::ptr::addr_of!((*node.as_ptr()).value).read();
             match header {
                 Some(header) => {
-                    if (*header.as_ptr()).used_size == 0 {
+                    if (*header.as_ptr()).used_size == 0 && (*header.as_ptr()).next.is_null() {
                         // `erts_shrink_message(..., 0, ...)` frees the combined MSG block; the
                         // caller that retains a queue node replaces it with a MSG_REF node.
                         std::ptr::drop_in_place(header.as_ptr());
@@ -1185,14 +1195,10 @@ impl NodeFragment {
 
 impl Drop for NodeFragment {
     fn drop(&mut self) {
-        let standalone = self.is_message_buffer();
+        let mut standalone = self.is_message_buffer();
         let mut header = self.header.as_ptr();
         while !header.is_null() {
             let next = crate::raw::message_fragment_next(header);
-            debug_assert!(
-                standalone || next.is_null(),
-                "inline message fragments are not chained"
-            );
             crate::raw::free_message_fragment(
                 NonNull::new(header).expect("message fragment chain has a head"),
                 if standalone {
@@ -1203,6 +1209,7 @@ impl Drop for NodeFragment {
                 standalone,
             );
             header = next;
+            standalone = true;
         }
     }
 }
@@ -1598,6 +1605,14 @@ pub fn words_have_heap_reference(words: &[u64], is_area_pointer: impl FnMut(Term
 }
 
 impl MessageHeap {
+    /// The first fragment of the message's data.
+    pub fn fragment_mut(&mut self) -> FragmentMut<'_> {
+        match self {
+            Self::Heap(heap) => heap.fragment.fragment_mut(),
+            Self::Node(fragment) => fragment.fragment_mut(),
+        }
+    }
+
     /// Words of the message data (`erts_msg_attached_data_size`).
     pub fn message_data_size(&self) -> usize {
         match self {
@@ -1632,6 +1647,52 @@ impl MessageHeap {
     }
 }
 
+/// Copy references to one retiring literal area, keeping the existing fragment addresses.
+/// With no fragment already attached, the caller installs the returned buffer in the message.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_cla), OTP-29.1.1.
+pub fn copy_message_literals(
+    term: &mut Term,
+    first: Option<FragmentMut<'_>>,
+    in_area: impl Fn(Term) -> bool,
+) -> (usize, usize, Option<NodeFragment>) {
+    let first = first.map_or(std::ptr::null_mut(), |fragment| fragment.header.as_ptr());
+    let mut scanned = 0;
+    let mut size = if in_area(*term) {
+        crate::size_object(*term)
+    } else {
+        0
+    };
+    let mut last = std::ptr::null_mut();
+    let mut current = first;
+    while !current.is_null() {
+        scanned += crate::raw::message_fragment_used_size(current);
+        size += raw::area_literal_size(current, &in_area);
+        last = current;
+        current = crate::raw::message_fragment_next(current);
+    }
+    if size == 0 {
+        return (scanned, 0, None);
+    }
+    let mut buffer = NodeFragment::new_message_buffer(size);
+    let mut dest = buffer.fragment_mut();
+    if in_area(*term) {
+        *term = crate::copy_term_infallible(*term, &mut dest);
+    }
+    current = first;
+    while !current.is_null() {
+        raw::area_literal_copy(current, &in_area, &mut dest);
+        current = crate::raw::message_fragment_next(current);
+    }
+    debug_assert_eq!(dest.used(), size);
+    if last.is_null() {
+        (scanned, size, Some(buffer))
+    } else {
+        crate::raw::message_fragment_set_next(last, buffer.header.as_ptr());
+        std::mem::forget(buffer);
+        (scanned, size, None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1643,14 +1704,14 @@ mod tests {
     struct V(String);
 
     impl SignalHost for V {
-        unsafe fn take_host(tag: usize, from: Term, header: NonNull<u8>) -> Self {
+        unsafe fn take_host(tag: usize, header: NonNull<u8>) -> Self {
             // SAFETY: the test passes the start of a live `Host`.
             let host = unsafe { header.cast::<Host>().as_ref() };
             V(format!(
                 "host {} op {} from {}",
                 host.payload,
                 sigtag::op(tag),
-                from.word()
+                host.from.word()
             ))
         }
     }
@@ -1672,7 +1733,7 @@ mod tests {
 
     #[test]
     fn a_message_is_built_in_its_node_and_kept_as_a_fragment() {
-        let mut node = OwnedSignal::with_heap_fragment(MSG, Term::NIL, V(String::from("value")), 8);
+        let mut node = OwnedSignal::with_heap_fragment(MSG, V(String::from("value")), 8);
         let term = {
             let mut fragment = node.heap_fragment().expect("inline fragment");
             TermBuilder::new(&mut fragment)
@@ -1691,7 +1752,7 @@ mod tests {
             ])
         );
         drop(fragment);
-        let empty = OwnedSignal::new(MSG, Term::NIL, V(String::from("abc")));
+        let empty = OwnedSignal::new(MSG, V(String::from("abc")));
         assert_eq!(empty.0, "abc");
         assert!(empty.fragment_words().is_none());
         assert_eq!(empty.into_value(), V(String::from("abc")));
@@ -1700,24 +1761,25 @@ mod tests {
     /// A host structure whose first words are a host node header, with a payload word after.
     #[repr(C)]
     struct Host {
-        header: [u64; 3],
+        header: [u64; NODE_HEADER_BYTES / 8],
+        from: Term,
         payload: u64,
     }
 
     #[test]
     fn a_host_node_makes_its_value_when_taken_out() {
         let mut host = Host {
-            header: [0; 3],
+            header: [0; NODE_HEADER_BYTES / 8],
+            from: Term::small(5).unwrap(),
             payload: 7,
         };
         let header = NonNull::from(&mut host).cast::<u8>();
         let node = OwnedSignal::<V>::host_node(
             header,
             sigtag::make_tag(sigtag::OP_MONITOR, sigtag::TYPE_MON_PROC, 0),
-            Term::small(5).unwrap(),
         );
         assert!(node.is_host());
-        assert_eq!(node.from(), Term::small(5).unwrap());
+        assert_eq!(NODE_HEADER_BYTES, 4 * std::mem::size_of::<usize>());
         assert_eq!(sigtag::op(node.tag()), sigtag::OP_MONITOR);
         assert_eq!(
             node.into_value().0,
@@ -1728,14 +1790,14 @@ mod tests {
     #[test]
     fn a_host_node_read_in_place_is_replaced_by_an_allocated_one() {
         let mut host = Host {
-            header: [0; 3],
+            header: [0; NODE_HEADER_BYTES / 8],
+            from: Term::small(5).unwrap(),
             payload: 9,
         };
         let header = NonNull::from(&mut host).cast::<u8>();
         let mut node = OwnedSignal::<V>::host_node(
             header,
             sigtag::make_tag(sigtag::OP_MONITOR, sigtag::TYPE_MON_PROC, 0),
-            Term::small(5).unwrap(),
         );
         assert_eq!(
             node.as_str(),
@@ -1750,14 +1812,13 @@ mod tests {
         let dropped = OwnedSignal::<V>::host_node(
             header,
             sigtag::make_tag(sigtag::OP_MONITOR, sigtag::TYPE_MON_PROC, 0),
-            Term::small(5).unwrap(),
         );
         drop(dropped);
     }
 
     #[test]
     fn a_fragment_that_is_full_refuses_more_words() {
-        let mut node = OwnedSignal::with_heap_fragment(MSG, Term::NIL, V(String::new()), 2);
+        let mut node = OwnedSignal::with_heap_fragment(MSG, V(String::new()), 2);
         let mut fragment = node.heap_fragment().expect("inline fragment");
         assert!(fragment.alloc(2).is_some());
         assert!(fragment.alloc(1).is_none());
@@ -1766,11 +1827,11 @@ mod tests {
 
     #[test]
     fn an_unused_combined_fragment_releases_its_msg_block() {
-        let node = OwnedSignal::with_heap_fragment(MSG, Term::NIL, V(String::new()), 3);
+        let node = OwnedSignal::with_heap_fragment(MSG, V(String::new()), 3);
         let (value, fragment) = node.split_fragment();
         assert_eq!(value, V(String::new()));
         assert!(fragment.is_none());
-        let replacement = OwnedSignal::new(MSG, Term::NIL, value);
+        let replacement = OwnedSignal::new(MSG, value);
         assert!(replacement.fragment_words().is_none());
     }
 }

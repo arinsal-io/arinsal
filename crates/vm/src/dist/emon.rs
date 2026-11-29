@@ -72,11 +72,10 @@ pub(super) fn incoming_monitor(
             return Ok(());
         }
         let signal = Signal::Monitor { half: target };
-        let node = Term::atom(arinsal_term::Atom(mld.nodename));
         let target = match runtime.scheduler()?.signal_ordered_node(
             remote,
             pid,
-            plain_event_node(node, Payload::Signal(signal)),
+            plain_event_node(Payload::Signal(signal)),
         ) {
             Ok(()) => return Ok(()),
             Err(error) => match error.into_parts().1 {
@@ -114,13 +113,12 @@ pub(super) fn incoming_demonitor(
 ) -> Result<(), crate::VmError> {
     let id = super::ctl_ref_id(reference).ok_or_else(badarg)?;
     let (_node, _connection_id, mld) = connection_of_handle(handle).ok_or_else(badarg)?;
-    let node = Term::atom(arinsal_term::Atom(mld.nodename));
     if let Some(pid) = watched.as_pid_data() {
         let payload = Payload::Signal(Signal::DistDemonitor(id));
         let _ = runtime.scheduler()?.signal_ordered_node(
             remote,
             Pid::from_data(pid),
-            plain_event_node(node, payload),
+            plain_event_node(payload),
         );
     } else if super::ctl_external_pid(watched).is_some() && super::ctl_is_this_node(watched) {
         // Old incarnation; ignore it.
@@ -129,11 +127,9 @@ pub(super) fn incoming_demonitor(
             let origin: ProcessMonitor = origin;
             let to = Pid::from_internal(origin.view().other());
             let payload = Payload::Signal(Signal::DemonitorOrigin(origin));
-            let _ = runtime.scheduler()?.signal_ordered_node(
-                remote,
-                to,
-                plain_event_node(node, payload),
-            );
+            let _ = runtime
+                .scheduler()?
+                .signal_ordered_node(remote, to, plain_event_node(payload));
         }
     } else {
         return Err(badarg());
@@ -280,6 +276,7 @@ pub(crate) fn send_monitor_down_noconnection(
         watcher,
         watcher,
         Signal::MonitorDownImmediate {
+            from: watcher.into(),
             reference,
             reason: Term::atom(arinsal_term::atoms::NOCONNECTION).word(),
         },

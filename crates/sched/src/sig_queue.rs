@@ -5,14 +5,13 @@
 //! (`ErtsSignalCommon.next`, `ErtsSignalInQueue`/`ErtsSignalPrivQueues` `first`/`last`,
 //! `enqueue_signals`, the splice of `erts_proc_sig_fetch__`), OTP-29.1.1.
 //!
-//! The queue links of nodes are only touched in this module; node allocation is in
-//! `arinsal_term::message`. Deviation from erts, for a
-//! queue that may move in memory: `last` points to the last node rather than to the last `next`
-//! field (`ErtsMessage **last`); an empty queue has no `last`.
+//! The in-queue is initialized at its final address, where its link fields can name its head
+//! slot or a signal's `next` slot. Node allocation is in `arinsal_term::message`.
 
 use crate::mailbox::non_message_signal;
+use std::cell::UnsafeCell;
 use std::marker::PhantomData;
-use std::ptr::NonNull;
+use std::ptr::{NonNull, null_mut};
 
 pub use arinsal_term::message::{OwnedSignal, SignalHost, SignalNode};
 
@@ -28,7 +27,7 @@ pub(crate) mod test_value {
     pub(crate) struct Val<T>(pub T);
 
     impl<T> SignalHost for Val<T> {
-        unsafe fn take_host(_: usize, _: arinsal_term::Term, _: NonNull<u8>) -> Self {
+        unsafe fn take_host(_: usize, _: NonNull<u8>) -> Self {
             unreachable!("test values are never host-overlaid")
         }
     }
@@ -68,51 +67,62 @@ pub(crate) mod test_value {
 mod cont;
 mod msgq;
 mod raw;
-pub use cont::{SigCont, SigContRef, SigContToken};
+pub use cont::{SavedNMSignals, SigCont, SigContRef, SigContToken};
 pub use msgq::{
     MessageQueueList, NextField, RECV_MARKER_TYPE_PRIO_Q_CONT, RECV_MARKER_TYPE_PRIO_Q_END,
     RECV_MARKER_TYPE_RECV, RECV_MARKER_TYPE_YIELD, RecvMarker, YieldAdjMsgQ,
 };
+pub use raw::YieldAdjMsgQOwner;
 
 /// A link to a node of a queue (`ErtsMessage *`).
 pub(crate) type NodePtr<T> = NonNull<SignalNode<T>>;
 
-/// A queue of signal nodes (`first`/`last` of `ErtsSignalInQueue` and of the private queues),
-/// with the count of its signals and of its non-message signals (erts tracks the latter with
-/// `nmsigs`).
+/// An `ErtsMessage **`: the slot that links to a signal.
+pub(crate) type InqField<T> = *mut Option<NodePtr<T>>;
+
+/// An in-queue (`ErtsSignalInQueue`, also the queue of a sender buffer): `first`, `last`, the
+/// messages after the last non-message signal (`mlenoffs`) and the links to the first and the
+/// last non-message signal (`nmsigs`). The non-message signals are chained through their
+/// `specific.next`; each carries the messages between it and the one before (`mlenoffs`).
+// Port of erts/emulator/beam/erl_message.h (ErtsSignalInQueue, ErtsMsgQNMSigs), OTP-29.1.1.
 #[repr(C)]
 pub struct SignalQueue<T: SignalHost> {
-    first: Option<NonNull<SignalNode<T>>>,
-    last: Option<NonNull<SignalNode<T>>>,
-    len: usize,
-    non_messages: usize,
-    _values: PhantomData<T>,
+    first: UnsafeCell<Option<NodePtr<T>>>,
+    last: InqField<T>,
+    /// `mlenoffs`: messages after the last non-message signal.
+    mlenoffs: isize,
+    /// `nmsigs.next`: the field that points at the first non-message signal.
+    nmsigs_next: InqField<T>,
+    /// `nmsigs.last`: the field that points at the last non-message signal.
+    nmsigs_last: InqField<T>,
 }
 
 // SAFETY: the queue owns its nodes like a `Vec` owns its values.
 unsafe impl<T: SignalHost + Send> Send for SignalQueue<T> {}
 
-impl<T: SignalHost> Default for SignalQueue<T> {
-    fn default() -> Self {
+impl<T: SignalHost> SignalQueue<T> {
+    pub(crate) const fn new_unbound() -> Self {
         Self {
-            first: None,
-            last: None,
-            len: 0,
-            non_messages: 0,
-            _values: PhantomData,
+            first: UnsafeCell::new(None),
+            last: null_mut(),
+            mlenoffs: 0,
+            nmsigs_next: null_mut(),
+            nmsigs_last: null_mut(),
         }
     }
 }
 
 impl<T: SignalHost> Drop for SignalQueue<T> {
     fn drop(&mut self) {
-        while let Some(node) = self.pop_front_node() {
+        let mut node = self.first.get_mut().take();
+        while let Some(current) = node {
+            node = raw::take_next(current);
             // A receive marker belongs to its block (erts_proc_sig_cleanup_queues).
-            if RecvMarker::is_marker_node(node) {
+            if RecvMarker::is_marker_node(current) {
                 continue;
             }
             // SAFETY: the queue owned the node, which came from `OwnedSignal::into_raw`.
-            drop(unsafe { OwnedSignal::from_raw(node) });
+            drop(unsafe { OwnedSignal::from_raw(current) });
         }
     }
 }
@@ -124,81 +134,254 @@ impl<T: SignalHost + std::fmt::Debug> std::fmt::Debug for SignalQueue<T> {
 }
 
 impl<T: SignalHost> SignalQueue<T> {
-    pub fn len(&self) -> usize {
-        self.len
+    /// Initialize the links in the process, sender slot, or stack-allocated queue.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (proc_sig_queue_install_buffers)
+    // and erl_process.c (alloc_process), OTP-29.1.1.
+    pub(crate) fn init(&mut self) {
+        debug_assert!(self.last.is_null());
+        self.last = self.first_field();
+    }
+
+    fn first_field(&self) -> InqField<T> {
+        self.first.get()
+    }
+
+    fn first_node(&self) -> Option<NodePtr<T>> {
+        raw::load_next(self.first_field())
+    }
+
+    fn reset(&mut self) {
+        let first = self.first_field();
+        raw::store_next(first, None);
+        self.last = first;
+        self.mlenoffs = 0;
+        self.nmsigs_next = null_mut();
+        self.nmsigs_last = null_mut();
     }
 
     pub fn is_empty(&self) -> bool {
-        self.first.is_none()
+        self.first_node().is_none()
     }
 
-    /// Non-message signals in the queue.
-    pub fn non_messages(&self) -> usize {
-        self.non_messages
+    /// `mlenoffs`: the messages after the last non-message signal.
+    pub fn mlenoffs(&self) -> isize {
+        self.mlenoffs
+    }
+
+    /// Whether a non-message signal is queued (`nmsigs.next != NULL`).
+    pub fn has_non_messages(&self) -> bool {
+        !self.nmsigs_next.is_null()
+    }
+
+    /// Whether a message is queued: `mlenoffs` of the queue or of a non-message signal.
+    pub fn has_messages(&self) -> bool {
+        if self.mlenoffs != 0 {
+            return true;
+        }
+        let mut next = self.nmsigs_next;
+        while !next.is_null() {
+            let nmsig = raw::load_next(next).expect("nmsigs.next names a signal");
+            if OwnedSignal::mlenoffs_of(nmsig) != 0 {
+                return true;
+            }
+            next = OwnedSignal::specific_of(nmsig);
+        }
+        false
     }
 
     /// The first signal. `None` when the queue is empty or its first node is host-overlaid (a monitor
     /// half queued as the signal itself, which has no value to lend before it is taken out).
     pub fn front(&self) -> Option<&T> {
         // The queue owns its nodes; the borrow of the queue covers the node.
-        OwnedSignal::value_of(self.first?)
+        OwnedSignal::value_of(self.first_node()?)
     }
 
     /// [`SignalQueue::front`], mutably.
     pub fn front_mut(&mut self) -> Option<&mut T> {
         // As in `front`, with the queue borrowed exclusively.
-        OwnedSignal::value_mut_of(self.first?)
+        OwnedSignal::value_mut_of(self.first_node()?)
     }
 
-    /// Unlink the first node.
-    fn pop_front_node(&mut self) -> Option<NonNull<SignalNode<T>>> {
-        let first = self.first.take()?;
-        // SAFETY: `first` is a node this queue owns.
-        let next = unsafe { (*first.as_ptr()).next.take() };
-        self.first = next;
-        if next.is_none() {
-            self.last = None;
+    /// `*last = first; last = &last_node->next` in `enqueue_signals` and `LINK_MESSAGE`.
+    #[inline]
+    fn link_tail(&mut self, first: NodePtr<T>, last: NodePtr<T>) {
+        raw::store_next(self.last, Some(first));
+        self.last = raw::next_field(last);
+    }
+
+    /// Link one ordinary message directly to the in-queue.
+    // Port of erts/emulator/beam/erl_message.h (LINK_MESSAGE), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn link_message(&mut self, message: OwnedSignal<T>) {
+        let node = message.into_raw();
+        self.link_tail(node, node);
+        self.mlenoffs += 1;
+    }
+
+    /// Attach a detached message-only run. `first` owns the head and `last` is the final node's
+    /// null `next` field. Ownership of all nodes in the run passes to the queue.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:898 (enqueue_signals), OTP-29.1.1.
+    pub(crate) fn link_message_run(
+        &mut self,
+        first: OwnedSignal<T>,
+        last: InqField<T>,
+        len: usize,
+    ) {
+        raw::store_next(self.last, Some(first.into_raw()));
+        self.last = last;
+        self.mlenoffs += len as isize;
+    }
+
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:1141-1205 (proc_queue_signal)
+    // and erl_message.c:463-480 (prepend_pending_sig_maybe), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn prepare_signal_run(
+        first: &mut OwnedSignal<T>,
+        last: Option<&mut OwnedSignal<T>>,
+        num_msgs: usize,
+    ) -> InqField<T> {
+        let Some(last) = last else {
+            if num_msgs == 0 {
+                first.clear_next();
+                OwnedSignal::<T>::set_specific_of(first.raw_header().cast(), std::ptr::null_mut());
+            }
+            return null_mut();
+        };
+        debug_assert!(non_message_signal(first));
+        last.clear_next();
+        let first = first.raw_header().cast();
+        let last = last.raw_header().cast();
+        let next = raw::next_field(first);
+        raw::store_next(next, Some(last));
+        if num_msgs == 0 {
+            OwnedSignal::set_mlenoffs_of(last, 0);
+            OwnedSignal::set_specific_of(last, std::ptr::null_mut());
+            OwnedSignal::set_specific_of(first, next);
+            next
+        } else {
+            OwnedSignal::set_specific_of(first, std::ptr::null_mut());
+            null_mut()
         }
-        self.len -= 1;
+    }
+
+    /// Append a prepared sender run and return its in-queue state flags.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:826-975 (enqueue_signals), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn enqueue_signals(
+        &mut self,
+        first: OwnedSignal<T>,
+        last: Option<OwnedSignal<T>>,
+        last_next: InqField<T>,
+        num_msgs: usize,
+    ) -> u32 {
+        use crate::mailbox::psflg;
+
+        let nmsig = non_message_signal(&first);
+        let first = first.into_raw();
+        let this = self.last;
+        let last = last.map_or(first, OwnedSignal::into_raw);
+        self.link_tail(first, last);
+
+        let mut set = if num_msgs != 0 {
+            psflg::MSG_SIG_IN_Q
+        } else {
+            0
+        };
+        if nmsig {
+            if !self.nmsigs_next.is_null() {
+                let sig = raw::load_next(self.nmsigs_last).expect("nmsigs.last names a signal");
+                debug_assert!(OwnedSignal::specific_of(sig).is_null());
+                OwnedSignal::set_specific_of(sig, this);
+            } else {
+                self.nmsigs_next = this;
+                set |= psflg::NMSG_SIG_IN_Q;
+            }
+            OwnedSignal::set_mlenoffs_of(first, self.mlenoffs);
+            self.mlenoffs = 0;
+            self.nmsigs_last = if last_next.is_null() { this } else { last_next };
+        }
+        self.mlenoffs += num_msgs as isize;
+        set
+    }
+
+    /// Unlink the first node, keeping `nmsigs` and the message offsets.
+    fn pop_front_node(&mut self) -> Option<NonNull<SignalNode<T>>> {
+        let first = self.first_node()?;
+        let head = self.first_field();
+        let next_field = raw::next_field(first);
+        if arinsal_term::message::sigtag::is_signal(OwnedSignal::tag_of(first)) {
+            debug_assert_eq!(self.nmsigs_next, head);
+            debug_assert_eq!(OwnedSignal::mlenoffs_of(first), 0);
+            self.nmsigs_next = OwnedSignal::specific_of(first);
+            if self.nmsigs_next.is_null() {
+                self.nmsigs_last = null_mut();
+            }
+        } else if self.nmsigs_next.is_null() {
+            self.mlenoffs -= 1;
+        } else {
+            let nmsig = raw::load_next(self.nmsigs_next).expect("nmsigs.next names a signal");
+            OwnedSignal::set_mlenoffs_of(nmsig, OwnedSignal::mlenoffs_of(nmsig) - 1);
+        }
+        if self.nmsigs_next == next_field {
+            self.nmsigs_next = head;
+        }
+        if self.nmsigs_last == next_field {
+            self.nmsigs_last = head;
+        }
+        if self.last == next_field {
+            self.last = head;
+        }
+        raw::store_next(head, raw::take_next(first));
         Some(first)
     }
 
-    /// Append the whole of `other`, leaving it empty (the splice of erts_proc_sig_fetch__ and
-    /// enqueue_signals: `*last = first; last = other_last`).
+    /// Append the whole of `other`, leaving it empty.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:10424-10492 (sig_inq_concat), OTP-29.1.1.
     pub fn append(&mut self, other: &mut Self) {
-        let Some(other_first) = other.first.take() else {
+        let Some(first) = other.first_node() else {
             return;
         };
-        match self.last {
-            // SAFETY: `last` is a node this queue owns, and has no successor.
-            Some(last) => unsafe { (*last.as_ptr()).next = Some(other_first) },
-            None => self.first = Some(other_first),
+        let first_queue_last = self.last;
+        if other.nmsigs_next.is_null() {
+            self.mlenoffs += other.mlenoffs;
+        } else {
+            let nmsig = raw::load_next(other.nmsigs_next).expect("nmsigs.next names a signal");
+            let next = other.relink_head(other.nmsigs_next, first_queue_last);
+            if self.nmsigs_next.is_null() {
+                self.nmsigs_next = next;
+            } else {
+                let sig = raw::load_next(self.nmsigs_last).expect("nmsigs.last names a signal");
+                debug_assert!(OwnedSignal::specific_of(sig).is_null());
+                OwnedSignal::set_specific_of(sig, next);
+            }
+            self.nmsigs_last = other.relink_head(other.nmsigs_last, first_queue_last);
+            OwnedSignal::set_mlenoffs_of(nmsig, OwnedSignal::mlenoffs_of(nmsig) + self.mlenoffs);
+            self.mlenoffs = other.mlenoffs;
         }
-        self.last = other.last.take();
-        self.len += std::mem::take(&mut other.len);
-        self.non_messages += std::mem::take(&mut other.non_messages);
+        raw::store_next(first_queue_last, Some(first));
+        self.last = other.last;
+        other.reset();
     }
 
-    /// Take the whole chain out as its first and last node, leaving the queue empty (the
-    /// `sig_inq.first`/`sig_inq.last` pair erts_proc_sig_fetch__ splices).
-    pub(crate) fn take_chain(&mut self) -> Option<(NodePtr<T>, NodePtr<T>)> {
-        let first = self.first.take()?;
-        let last = self.last.take().expect("a nonempty queue has a last node");
-        self.len = 0;
-        self.non_messages = 0;
-        Some((first, last))
+    /// Translate a link into this queue's head to the slot at the splice point.
+    fn relink_head(&self, field: InqField<T>, splice: InqField<T>) -> InqField<T> {
+        if field == self.first_field() {
+            splice
+        } else {
+            field
+        }
     }
 
     pub fn iter(&self) -> Iter<'_, T> {
         Iter {
-            node: self.first,
+            node: self.first_node(),
             _queue: PhantomData,
         }
     }
 
     pub fn iter_mut(&mut self) -> IterMut<'_, T> {
         IterMut {
-            node: self.first,
+            node: self.first_node(),
             _queue: PhantomData,
         }
     }
@@ -206,35 +389,22 @@ impl<T: SignalHost> SignalQueue<T> {
 
 impl<T: InSignal> SignalQueue<T> {
     /// Link an allocated node at the end.
-    pub fn push_back_node(&mut self, signal: OwnedSignal<T>) {
-        let non_message = non_message_signal(&signal);
-        let node = signal.into_raw();
-        match self.last {
-            // SAFETY: `last` is a node this queue owns, and has no successor.
-            Some(last) => unsafe { (*last.as_ptr()).next = Some(node) },
-            None => self.first = Some(node),
-        }
-        self.last = Some(node);
-        self.len += 1;
-        self.non_messages += usize::from(non_message);
+    pub fn push_back_node(&mut self, mut signal: OwnedSignal<T>) {
+        let num_msgs = usize::from(!non_message_signal(&signal));
+        Self::prepare_signal_run(&mut signal, None, num_msgs);
+        self.enqueue_signals(signal, None, null_mut(), num_msgs);
     }
 
     /// Allocate a node for `value` and link it at the end.
     pub fn push_back(&mut self, value: T) {
-        self.push_back_node(OwnedSignal::new(
-            value.tag(),
-            arinsal_term::Term::NIL,
-            value,
-        ));
+        self.push_back_node(OwnedSignal::new(value.tag(), value));
     }
 
     /// Take the first node out.
     pub fn pop_front_signal(&mut self) -> Option<OwnedSignal<T>> {
         let node = self.pop_front_node()?;
         // SAFETY: the queue owned the node, which came from `OwnedSignal::into_raw`.
-        let signal = unsafe { OwnedSignal::from_raw(node) };
-        self.non_messages -= usize::from(non_message_signal(&signal));
-        Some(signal)
+        Some(unsafe { OwnedSignal::from_raw(node) })
     }
 
     /// Take the first signal out and free its node.
@@ -310,43 +480,87 @@ impl<'a, T: SignalHost> IntoIterator for &'a mut SignalQueue<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use similar_asserts::assert_eq;
 
     use super::test_value::Val;
 
+    /// The non-message chain from `nmsigs.next` through `specific.next`: each signal's value and
+    /// `mlenoffs`, then the queue's trailing `mlenoffs`. Checks that `nmsigs.last` names the
+    /// last signal of the chain.
+    fn chain(queue: &SignalQueue<Val<i64>>) -> (Vec<(i64, isize)>, isize) {
+        let mut out = Vec::new();
+        let mut field = queue.nmsigs_next;
+        let mut last = None;
+        while !field.is_null() {
+            let node = raw::load_next(field).expect("non-message signal");
+            out.push((
+                OwnedSignal::value_of(node).unwrap().0,
+                OwnedSignal::mlenoffs_of(node),
+            ));
+            last = Some(field);
+            field = OwnedSignal::specific_of(node);
+        }
+        assert_eq!(NonNull::new(queue.nmsigs_last).map(NonNull::as_ptr), last);
+        assert_eq!(raw::load_next(queue.last), None);
+        if queue.is_empty() {
+            assert_eq!(queue.last, queue.first_field());
+        }
+        (out, queue.mlenoffs)
+    }
+
     #[test]
-    fn push_pop_and_append_keep_order_and_counts() {
-        let mut first = SignalQueue::default();
-        let mut second = SignalQueue::default();
+    fn push_pop_and_append_keep_order_and_offsets() {
+        let mut first = SignalQueue::new_unbound();
+        first.init();
+        let mut second = SignalQueue::new_unbound();
+        second.init();
         for value in [1_i64, -2, 3] {
             first.push_back(Val(value));
         }
-        for value in [4_i64, -5] {
+        for value in [4_i64, -5, -6, 7] {
             second.push_back(Val(value));
         }
-        assert_eq!((first.len(), first.non_messages()), (3, 1));
+        assert_eq!(chain(&first), (vec![(-2, 1)], 1));
+        assert_eq!(chain(&second), (vec![(-5, 1), (-6, 0)], 1));
         first.append(&mut second);
         assert!(second.is_empty());
-        assert_eq!((first.len(), first.non_messages()), (5, 2));
+        assert_eq!(chain(&first), (vec![(-2, 1), (-5, 2), (-6, 0)], 1));
         assert_eq!(
             first.iter().map(|v| v.0).collect::<Vec<_>>(),
-            [1, -2, 3, 4, -5]
+            [1, -2, 3, 4, -5, -6, 7]
         );
         for value in first.iter_mut() {
             value.0 *= 10;
         }
         assert_eq!(first.pop_front(), Some(Val(10)));
+        assert_eq!(chain(&first), (vec![(-20, 0), (-50, 2), (-60, 0)], 1));
         assert_eq!(first.pop_front(), Some(Val(-20)));
-        assert_eq!(first.non_messages(), 1);
-        second.push_back(Val(6));
-        first.append(&mut second);
+        assert_eq!(chain(&first), (vec![(-50, 2), (-60, 0)], 1));
+        assert_eq!(first.pop_front(), Some(Val(30)));
+        assert_eq!(first.pop_front(), Some(Val(40)));
+        assert_eq!(first.pop_front(), Some(Val(-50)));
+        assert_eq!(chain(&first), (vec![(-60, 0)], 1));
+        // A queue starting with a non-message signal appended to one without any.
+        second.push_back(Val(-8));
+        second.push_back(Val(9));
+        let mut third = SignalQueue::new_unbound();
+        third.init();
+        third.push_back(Val(11));
+        third.append(&mut second);
+        assert_eq!(chain(&third), (vec![(-8, 1)], 1));
+        first.append(&mut third);
+        assert_eq!(chain(&first), (vec![(-60, 0), (-8, 2)], 1));
         assert_eq!(
             first.iter().map(|v| v.0).collect::<Vec<_>>(),
-            [30, 40, -50, 6]
+            [-60, 70, 11, -8, 9]
         );
+        assert!(first.has_messages() && first.has_non_messages());
         while first.pop_front().is_some() {}
         assert!(first.is_empty());
+        assert_eq!(chain(&first), (vec![], 0));
         first.push_back(Val(7));
         assert_eq!(first.front(), Some(&Val(7)));
+        assert!(first.has_messages() && !first.has_non_messages());
     }
 
     #[test]
@@ -354,7 +568,7 @@ mod tests {
         let counter = std::sync::Arc::new(());
         struct Counted(#[allow(dead_code)] std::sync::Arc<()>);
         impl SignalHost for Counted {
-            unsafe fn take_host(_: usize, _: arinsal_term::Term, _: NonNull<u8>) -> Self {
+            unsafe fn take_host(_: usize, _: NonNull<u8>) -> Self {
                 unreachable!("counted values are never host-overlaid")
             }
         }
@@ -363,7 +577,8 @@ mod tests {
                 arinsal_term::message::sigtag::msg_tag(false)
             }
         }
-        let mut queue = SignalQueue::default();
+        let mut queue = SignalQueue::new_unbound();
+        queue.init();
         for _ in 0..10 {
             queue.push_back(Counted(counter.clone()));
         }

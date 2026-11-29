@@ -1,4 +1,8 @@
+//! Port of erts/emulator/beam/erl_proc_sig_queue.c and erl_message.c, OTP-29.1.1.
+
 use super::*;
+use arinsal_sched::psflg;
+use arinsal_term::ErtsSignalPrivQueues as SigQs;
 
 /// Allocation policy for messages currently entering a process mailbox.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -8,72 +12,106 @@ pub(crate) enum MessageQueueData {
     OffHeap,
 }
 
-impl Process {
-    /// A priority message the process built itself enters the prio queue.
-    pub(crate) fn push_priority_message(&mut self, term: Term) {
-        self.insert_prio_message(MessageQueue::node_for(term));
+impl MessageQueueData {
+    pub(crate) fn to_term(self) -> Term {
+        Term::atom(match self {
+            Self::OnHeap => arinsal_term::atoms::ON_HEAP,
+            Self::OffHeap => arinsal_term::atoms::OFF_HEAP,
+        })
     }
+}
 
-    /// A signal converted into `message` enters the prio queue or the message queue.
+impl Process {
+    /// Build the message of a converted signal and link it at the signal position.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:3804 (convert_to_msg) and
     // insert_prepared_prio_msg_attached, OTP-29.1.1.
-    pub(crate) fn push_converted_message(&mut self, message: Message, priority: bool) {
-        let node = MessageQueue::node_of(message);
-        if priority {
-            self.insert_prio_message(node);
-        } else {
-            self.inbox.push_message_node(node);
-        }
+    pub(super) fn push_converted_message(
+        &mut self,
+        ctx: &mut RunCtx<'_, crate::Process>,
+        next: SaveField,
+        from: Term,
+        message: Message,
+        priority: bool,
+        traced: bool,
+    ) {
+        let node = arinsal_sched::plain_message_node(from, message);
+        self.convert_prepared_signal(ctx, next, node, priority, traced);
+        Self::erts_proc_notify_new_message(ctx);
     }
 
     // Port of erts/emulator/beam/erl_proc_sig_queue.h (FS_OFF_HEAP_MSGQ in sig_qs.flags),
     // OTP-29.1.1: the queue mode is a process flag bit.
     pub(crate) fn message_queue_data(&self) -> MessageQueueData {
-        if self.cold.as_ref().is_some_and(|cold| cold.off_heap_msgq) {
+        if self.heap.abi.sig_qs.flags & SigQs::FS_OFF_HEAP_MSGQ != 0 {
             MessageQueueData::OffHeap
         } else {
             MessageQueueData::OnHeap
         }
     }
 
-    /// Set the queue mode: `FS_OFF_HEAP_MSGQ` in the process's own flags and
-    /// `ERTS_PSFLG_OFF_HEAP_MSGQ` in its state word, which senders read without its lock.
-    // Port of erts/emulator/beam/erl_message.c (erts_change_message_queue_management) and
-    // erl_process.c (erl_create_process: state flag from the spawn options), OTP-29.1.1.
-    pub(crate) fn set_off_heap_msgq(&mut self, off_heap: bool) {
-        let was_off_heap = self.cold.as_ref().is_some_and(|cold| cold.off_heap_msgq);
-        self.cold_mut().off_heap_msgq = off_heap;
-        // Going on heap: erts_proc_sig_queue_flush_and_deinstall_buffers (erl_message.c:1059).
-        if was_off_heap
-            && !off_heap
-            && let (Some(probe), Some(scheduler)) =
-                (self.signal_probe(), self.runtime.scheduler_if_started())
-        {
-            probe.flush_and_deinstall_buffers(scheduler);
+    // Port of erts/emulator/beam/erl_process.c (erl_create_process), OTP-29.1.1.
+    pub(crate) fn init_off_heap_msgq(&mut self) {
+        self.heap.abi.sig_qs.flags = SigQs::FS_OFF_HEAP_MSGQ;
+        self.heap
+            .abi
+            .state
+            .store(psflg::OFF_HEAP_MSGQ, Ordering::Relaxed);
+    }
+
+    // Port of erts/emulator/beam/erl_message.c (erts_change_message_queue_management),
+    // OTP-29.1.1.
+    pub(crate) fn erts_change_message_queue_management(
+        &mut self,
+        new_state: Term,
+    ) -> Result<Term, VmError> {
+        let old = self.message_queue_data().to_term();
+        if old == new_state {
+            return Ok(old);
         }
-        let Some(pid) = self.self_pid() else {
-            return;
-        };
-        let runtime = self.runtime;
-        if let Ok(scheduler) = runtime.scheduler() {
-            // erts_change_message_queue_management sets/clears ERTS_PSFLG_OFF_HEAP_MSGQ in
-            // `c_p->state` with an atomic bor/band.
-            scheduler.with_proc_state(pid, |state| {
-                if off_heap {
-                    state.fetch_or(arinsal_sched::psflg::OFF_HEAP_MSGQ, Ordering::AcqRel);
-                } else {
-                    state.fetch_and(!arinsal_sched::psflg::OFF_HEAP_MSGQ, Ordering::AcqRel);
+        match new_state.as_atom() {
+            Some(arinsal_term::atoms::OFF_HEAP) => {
+                let scheduler = self.runtime.scheduler()?;
+                let flags = &mut self.heap.abi.sig_qs.flags;
+                *flags = (*flags & !SigQs::FS_ON_HEAP_MSGQ) | SigQs::FS_OFF_HEAP_MSGQ;
+                if *flags & SigQs::FS_OFF_HEAP_MSGQ_CHNG == 0 {
+                    self.heap
+                        .abi
+                        .state
+                        .fetch_or(psflg::OFF_HEAP_MSGQ, Ordering::Relaxed);
+                    *flags |= SigQs::FS_OFF_HEAP_MSGQ_CHNG;
+                    super::message::schedule_msgq_off_heap(
+                        scheduler,
+                        self.self_pid().expect("process changing its message queue"),
+                    );
                 }
-            });
+            }
+            Some(arinsal_term::atoms::ON_HEAP) => {
+                let scheduler = self.runtime.scheduler()?;
+                let probe = *self
+                    .signal_probe()
+                    .expect("process changing its message queue");
+                let flags = &mut self.heap.abi.sig_qs.flags;
+                probe.set_on_heap_msgq(scheduler, flags);
+                if *flags & SigQs::FS_OFF_HEAP_MSGQ_CHNG == 0 {
+                    self.heap
+                        .abi
+                        .state
+                        .fetch_and(!psflg::OFF_HEAP_MSGQ, Ordering::Relaxed);
+                }
+            }
+            _ => return Err(crate::natives::sys::badarg()),
         }
+        Ok(old)
+    }
+
+    pub(super) fn sender_off_heap_msgq(&self) -> bool {
+        self.heap.abi.state.load(Ordering::Relaxed) & psflg::OFF_HEAP_MSGQ != 0
     }
 
     /// Whether the process queue flags require signal fetching before GC.
-    // Port of erts/emulator/beam/erl_gc.c:967-976, OTP-29.1.1: `FS_ON_HEAP_MSGQ` requires a
-    // fetch before the collector moves message terms. Queue mode changes are synchronous here,
-    // so Arinsal has no in-flight `FS_OFF_HEAP_MSGQ_CHNG` state.
+    // Port of erts/emulator/beam/erl_gc.c:967-976, OTP-29.1.1.
     pub(crate) fn gc_must_fetch_signals(&self) -> bool {
-        self.message_queue_data() == MessageQueueData::OnHeap
+        self.heap.abi.sig_qs.flags & (SigQs::FS_ON_HEAP_MSGQ | SigQs::FS_OFF_HEAP_MSGQ_CHNG) != 0
     }
 }
 
@@ -99,27 +137,35 @@ impl Process {
         &self,
         abs_lim: i32,
         limit: &mut i32,
-        msgq_end: crate::process::SaveField,
+        cont: SaveField,
+        tracing: Option<SaveField>,
+        mut in_msgq: bool,
     ) -> bool {
         if abs_lim == *limit {
             return false;
         }
-        // From the save pointer, pass receive markers without punishing them; a message
-        // before the part handled during this call is there to inspect.
         let entries = &self.inbox.entries;
         let mut field = entries.save_field();
-        while field != msgq_end {
-            match entries.at(field) {
-                None => break,
-                Some(Some(_)) => return false,
-                Some(None) => field = entries.next_of(field).expect("a marker node"),
+        let last = entries.last_field();
+        if field == last {
+            field = cont;
+            in_msgq = false;
+        }
+        while let Some(tag) = entries.tag_at(field) {
+            if !in_msgq || tracing == Some(field) {
+                *limit = (*limit + SIG_REDS_CNT_FACTOR * 100).min(abs_lim);
+                return true;
+            }
+            if !arinsal_term::message::sigtag::is_signal(tag) {
+                return false;
+            }
+            field = entries.next_of(field).expect("a marker node");
+            if field == last {
+                field = cont;
+                in_msgq = false;
             }
         }
-        if entries.at(field).is_none() && self.sig_cont().is_empty() {
-            return false;
-        }
-        *limit = (*limit + SIG_REDS_CNT_FACTOR * 100).min(abs_lim);
-        true
+        false
     }
 
     /// The receive helper `loop_rec` runs at the end of the message queue: fetch the outer
@@ -197,8 +243,9 @@ impl Process {
             // The run context the signal handlers take is built only here, where signals are
             // handled (erts passes `c_p` and reads `esdp` through it).
             let exiting = Self::with_current_ctx(self, |process, ctx| {
-                process.handle_incoming(ctx, &mut reds, max_reds, true);
-                Self::erts_proc_is_exiting(ctx)
+                let mut state = ctx.proc_state().load(Ordering::Relaxed);
+                process.handle_incoming(ctx, &mut state, &mut reds, max_reds, true);
+                state & arinsal_sched::psflg::EXITING != 0
             });
             consumed_reds += reds;
             left_reds -= reds;
@@ -231,55 +278,52 @@ impl Process {
         ctx: &mut RunCtx<'_, crate::Process>,
         alias: u64,
     ) -> Option<(bool, bool)> {
+        use crate::monitor_link::{node_flag, node_type};
+
         if alias == 0 {
             return Some((false, false));
         }
-        self.monitors.get_state(alias)?;
-        let monitor = self.monitors.get(alias).expect("monitor state has a node");
-        let priority = monitor.alias_priority();
-        let mut prio_alias_deactivated = false;
-        if monitor.alias_mode() == Some(crate::proc_create::AliasMode::ReplyDemonitor) {
-            let prio_ml = monitor.prio_ml();
-            let entry = self.monitors.remove(alias);
-            prio_alias_deactivated = priority;
-            // erl_proc_sig_queue.c:6058-6062: a priority monitor is deleted at once.
-            if prio_ml {
-                self.prio_item_deleted(crate::receive::PrioItemType::Monitor);
+        let mut origin = match self.monitors.remove_if(alias, |flags| {
+            flags & (node_flag::STATE_ALIAS_MASK | node_flag::SPAWN_PENDING)
+                == node_flag::STATE_ALIAS_ONCE
+        }) {
+            Ok(Some(origin)) => origin,
+            Ok(None) => return None,
+            Err(flags) => {
+                if flags & node_flag::STATE_ALIAS_MASK == 0 || flags & node_flag::SPAWN_PENDING != 0
+                {
+                    return None;
+                }
+                return Some((flags & node_flag::PRIO_ALIAS != 0, false));
             }
-            let state = entry.as_ref().and_then(|entry| entry.state()).cloned();
-            match state {
-                Some(crate::proc_create::OriginMonitor::Process(_)) => {
-                    let origin = entry.expect("origin half of the entry");
-                    let target = Pid::from_internal(origin.view().other());
-                    let _ = ctx.signal(target, arinsal_sched::Signal::DemonitorOrigin(origin));
-                }
-                Some(crate::proc_create::OriginMonitor::Port {
-                    port_id: Some(port_id),
-                    ..
-                }) => {
-                    if let Some(origin) = entry {
-                        crate::port::demonitor_port(self, ctx.pid(), port_id, origin);
-                    }
-                }
-                Some(crate::proc_create::OriginMonitor::Alias) => {}
-                Some(crate::proc_create::OriginMonitor::Distributed) => {
-                    // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_alias_message,
-                    // ERTS_MON_TYPE_DIST_PROC): demonitor of the remote process.
-                    if let Some(cold) = self.cold.as_mut() {
-                        cold.dist_monitors.remove(&alias);
-                    }
-                    let origin = entry.expect("origin half of the entry");
-                    crate::dist::demonitor_remote(self.runtime, ctx.pid(), origin);
-                }
-                Some(
-                    crate::proc_create::OriginMonitor::Port { .. }
-                    | crate::proc_create::OriginMonitor::PortOrigin
-                    | crate::proc_create::OriginMonitor::DistPort { .. },
-                )
-                | None => {}
-            }
+        };
+        let flags = origin.view().flags();
+        let priority = flags & node_flag::PRIO_ALIAS != 0;
+        origin.view_mut().update_flags(
+            0,
+            node_flag::STATE_ALIAS_MASK | node_flag::PRIO_ALIAS | node_flag::PRIO_ML,
+        );
+        if flags & node_flag::PRIO_ML != 0 {
+            self.prio_item_deleted(crate::receive::PrioItemType::Monitor);
         }
-        Some((priority, prio_alias_deactivated))
+        match flags & node_flag::TYPE_MASK {
+            node_type::MONITOR_PROC => {
+                let target = Pid::from_internal(origin.view().other());
+                let _ = ctx.signal(target, arinsal_sched::Signal::DemonitorOrigin(origin));
+            }
+            node_type::MONITOR_PORT => {
+                let port = origin.view().other();
+                crate::port::demonitor_port(self, ctx.pid(), port, origin);
+            }
+            node_type::MONITOR_DIST_PROC => {
+                if let Some(cold) = self.cold.as_mut() {
+                    cold.dist_monitors.remove(&alias);
+                }
+                crate::dist::demonitor_remote(self.runtime, ctx.pid(), origin);
+            }
+            _ => {}
+        }
+        Some((priority, priority))
     }
 
     /// Check alias state for an exit signal without applying `handle_alias_message`'s
@@ -287,73 +331,69 @@ impl Process {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:4632-4660 (handle_exit_signal),
     // OTP-29.1.1.
     pub(super) fn alias_exit_accepted(&self, alias: u64) -> Option<bool> {
-        let monitor = self.monitors.get(alias)?;
-        if self.monitors.get_state(alias).is_none() || monitor.spawn_pending() {
+        use crate::monitor_link::node_flag;
+
+        let flags = self.monitors.get(alias)?.flags();
+        if flags & node_flag::STATE_ALIAS_MASK == 0 || flags & node_flag::SPAWN_PENDING != 0 {
             return None;
         }
-        monitor.alias_mode()?;
-        Some(monitor.alias_priority())
+        Some(flags & node_flag::PRIO_ALIAS != 0)
     }
 
-    /// Move a message signal into the message queue; `false` when it was dropped (an
-    /// inactive alias, an undecodable dist message).
-    pub(super) fn move_message(
+    /// Resolve the alias and turn the queued alternative-action signal into a message.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:6020-6220 (handle_altact_msg), OTP-29.1.1.
+    pub(super) fn handle_altact_msg(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
-        mut node: MessageNode,
-    ) -> bool {
-        let from = node.from();
-        if let Payload::Message(message) = &mut node.payload {
-            let (alias, mut priority) = (message.alias, message.is_priority());
-            {
-                let Some((alias_priority, prio_alias_deactivated)) =
-                    self.alias_message_accepted(ctx, alias)
-                else {
-                    return false;
-                };
-                // erl_proc_sig_queue.c:6021-6045: only a priority alias delivers a priority
-                // message.
-                if alias == 0 || !alias_priority {
-                    message.priority = false;
-                    priority = false;
-                }
-                let traced =
-                    crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::RECEIVE);
-                // erl_proc_sig_queue.c:6191-6196 (a priority message) and 9464-9474 (receive
-                // tracing): the payload is decoded before the message is inserted or traced;
-                // a bad dist message is dropped.
-                if message.is_external()
-                    && (priority || traced)
-                    && !erts_proc_sig_decode_dist(Some(self.runtime), message, true)
-                {
+        signal: MessageNodePtr,
+        next: SaveField,
+        traced: bool,
+    ) -> i32 {
+        let event = MessageNode::value_of(signal).expect("queued alternative-action message");
+        let Payload::Message(message, _) = &event.payload else {
+            unreachable!("the alternative-action signal holds a message");
+        };
+        let alias = message.alias;
+        let priority = message.is_priority();
+        let Some((alias_priority, prio_alias_deactivated)) =
+            self.alias_message_accepted(ctx, alias)
+        else {
+            drop(self.sig_cont_mut().remove_nm_sig(signal, None));
+            return 2;
+        };
+
+        let mut cnt = 1;
+        if priority && alias_priority {
+            let mut node = self.sig_cont_mut().remove_nm_sig(signal, None);
+            let message = queued_mut(&mut node);
+            // erl_proc_sig_queue.c:6191-6196: decode a priority message before insertion.
+            if message.is_external() {
+                cnt = 50;
+                if !erts_proc_sig_decode_dist(Some(self.runtime), message, true) {
                     if prio_alias_deactivated {
                         self.prio_item_deleted(crate::receive::PrioItemType::Alias);
                     }
-                    return false;
-                }
-                let before = self.message_words_before();
-                // ERTS_SIG_Q_OP_ALTACT_MSG with a priority: insert_prepared_prio_msg.
-                let term = if priority {
-                    let term = self.insert_prio_message(node);
-                    self.uncount_message_words(before);
-                    term
-                } else {
-                    let term = queued_term(&node);
-                    self.inbox.push_message_node(node);
-                    self.uncount_message_words(before);
-                    term
-                };
-                if traced {
-                    crate::trace::receive_event(None, self, ctx, term, from);
-                }
-                // erl_proc_sig_queue.c:6209-6217: after the message is inserted, so the prio
-                // queue is still installed for it.
-                if prio_alias_deactivated {
-                    self.prio_item_deleted(crate::receive::PrioItemType::Alias);
+                    return cnt;
                 }
             }
-            return true;
+            cnt += self.convert_prepared_signal(ctx, next, node, true, traced);
+        } else {
+            if priority {
+                let event =
+                    MessageNode::value_mut_of(signal).expect("queued alternative-action message");
+                queued_mut(event).priority = false;
+            }
+            self.sig_cont_mut()
+                .convert_prepared_sig_to_msg(signal, traced);
+            if !traced {
+                crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
+            }
         }
-        unreachable!("move_message takes message signals")
+        // The queue stays installed until the message has been inserted.
+        if prio_alias_deactivated {
+            self.prio_item_deleted(crate::receive::PrioItemType::Alias);
+        }
+        Self::erts_proc_notify_new_message(ctx);
+        cnt
     }
 }

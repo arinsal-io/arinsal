@@ -1,7 +1,8 @@
 //! Process-aware BIFs. These use the running process and scheduler context.
+//! Port of erts/emulator/beam/erl_process.c and erl_proc_sig_queue.c, OTP-29.1.1.
 
 use crate::process::Message;
-use crate::{Process, Vm, VmError};
+use crate::{Process, VmError};
 use arinsal_sched::{Pid, Priority, RunCtx, Signal};
 use arinsal_term::{Atom, Term, TermBuilder, TermKind, global_atoms, to_owned};
 use std::sync::OnceLock;
@@ -165,8 +166,7 @@ pub(crate) fn ref_id(term: Term) -> Option<u64> {
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:8893
 // (erts_internal_dirty_process_handle_signals_1), OTP-29.1.1.
 pub(crate) fn dirty_process_handle_signals(
-    vm: &mut Vm,
-    process: &Process,
+    process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     target: Term,
 ) -> Result<Term, VmError> {
@@ -187,9 +187,14 @@ pub(crate) fn dirty_process_handle_signals(
     };
     // `ERTS_BIF_REDS_LEFT(BIF_P)`: the caller's reductions bound the target's signal handling.
     let reds = process.heap.abi.fcalls.max(1);
+    let mut used = 0;
     let result = ctx.handle_dirty_signals(pid, &mut |target, target_ctx| {
-        target.handle_dirty_signals(vm, target_ctx, reds)
+        used = reds;
+        target.handle_dirty_signals(target_ctx, &mut used)
     });
+    if used != 0 {
+        crate::process::bump_fcalls(process, used);
+    }
     Ok(Term::atom(match result {
         arinsal_sched::DirtySignals::NoProc => arinsal_term::atoms::NOPROC,
         arinsal_sched::DirtySignals::Normal => arinsal_term::atoms::NORMAL,
@@ -428,6 +433,7 @@ fn send_port_noproc_down(
             me,
             me,
             Signal::MonitorDownImmediate {
+                from: me.into(),
                 reference: reference_id,
                 reason: Term::atom(arinsal_term::atoms::NOPROC).word(),
             },
@@ -829,8 +835,8 @@ fn run_request(
             *fetched = true;
         }
         let mut sig_reds = in_reds;
-        let done = process.handle_incoming(ctx, &mut sig_reds, in_reds, true);
-        let state = ctx.proc_state().load(std::sync::atomic::Ordering::Acquire);
+        let mut state = ctx.proc_state().load(std::sync::atomic::Ordering::Acquire);
+        let done = process.handle_incoming(ctx, &mut state, &mut sig_reds, in_reds, true);
         if state & arinsal_sched::psflg::EXITING != 0 {
             ctx.exit_permanent_sys_task_priority(SYS_PRIORITIES[index]);
         } else if !done {
@@ -1176,58 +1182,52 @@ fn fail_sys_task(process: &mut Process, ctx: &mut RunCtx<'_, crate::Process>, ta
 }
 
 /// The exit-time state of a process that begins to exit.
-pub(crate) fn process_exiting(process: &mut Process, ctx: &mut RunCtx<'_, crate::Process>) {
+pub(crate) fn process_exiting(process: &mut Process) {
     // OTP destroys the trapped BIF state together with the exiting process.
     // Persistent get/0's snapshot retains a table generation and its literals.
     if let Some(cold) = process.cold.as_mut() {
         cold.persistent_get_all = None;
     }
-    // Port of erts/emulator/beam/erl_process.c:13485 (set_self_exiting: ERTS_PSFLG_EXITING
-    // and ERTS_PSFLG_ACTIVE set in `c_p->state` by change_proc_schedule_state), OTP-29.1.1:
-    // a receive's wait in this slice may have cleared ACTIVE already.
-    ctx.proc_state().fetch_or(
-        arinsal_sched::psflg::EXITING | arinsal_sched::psflg::ACTIVE,
-        std::sync::atomic::Ordering::AcqRel,
-    );
 }
 
-/// `cleanup_sys_tasks`: every task still queued on an exiting process gets its failure reply, the
-/// tasks saved for a dirty scheduler first. A sender that won the `EXITING` race linked its task
-/// under `ERTS_PROC_LOCK_STATUS`, which `fetch_sys_task` waits for, so no task is missed.
-// Port of erts/emulator/beam/erl_process.c:11039 (cleanup_sys_tasks, run by the
-// ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS stage of erts_continue_exit_process), OTP-29.1.1.
+/// Enter `cleanup_sys_tasks` if the exit phase finds queued or dirty system tasks.
+// Port of erts/emulator/beam/erl_process.c:11000, 14398, 14487 (cleanup_sys_tasks and its
+// callers in erts_continue_exit_process), OTP-29.1.1.
 pub(crate) fn cleanup_sys_tasks(process: &mut Process, ctx: &mut RunCtx<'_, crate::Process>) {
-    let dirty = process
-        .cold
-        .as_mut()
-        .map(|cold| std::mem::take(&mut cold.dirty_sys_tasks))
-        .unwrap_or_default();
-    for pending in dirty {
-        fail_sys_task(process, ctx, pending);
+    use arinsal_sched::psflg;
+    use std::sync::atomic::Ordering;
+
+    let mut state = ctx.proc_state().load(Ordering::Acquire);
+    if state & psflg::SYS_TASKS == 0
+        && process
+            .cold
+            .as_ref()
+            .is_none_or(|cold| cold.dirty_sys_tasks.is_empty())
+    {
+        return;
     }
-    loop {
-        let state = ctx.proc_state().load(std::sync::atomic::Ordering::Acquire);
-        let (task, qmask) = ctx.fetch_sys_task(state, delayed_gc_qmask(process));
-        let Some((priority, pending)) = task else {
-            break;
+    let mut qmask = 1;
+    while qmask != 0 {
+        let pending = match process
+            .cold
+            .as_mut()
+            .and_then(|cold| cold.dirty_sys_tasks.pop())
+        {
+            Some(dirty) => dirty,
+            None => {
+                let (task, remaining) = ctx.fetch_sys_task(state, delayed_gc_qmask(process));
+                qmask = remaining;
+                let Some((priority, pending)) = task else {
+                    break;
+                };
+                if matches!(pending.op, RemoteOp::PrioSig { .. }) {
+                    ctx.exit_permanent_sys_task_priority(priority);
+                }
+                pending
+            }
         };
-        if matches!(pending.op, RemoteOp::PrioSig { .. }) {
-            ctx.exit_permanent_sys_task_priority(priority);
-        }
         fail_sys_task(process, ctx, pending);
-        if qmask == 0 {
-            break;
-        }
-    }
-    if let Some(mut delayed) = crate::proc_create::raw::erts_psd_set::<SysTaskQueues>(
-        &mut process.psd,
-        crate::proc_create::raw::ERTS_PSD_DELAYED_GC_TASK_QS,
-        None,
-    ) {
-        let pending: Vec<_> = delayed.drain().map(|(_, pending)| pending).collect();
-        for pending in pending {
-            fail_sys_task(process, ctx, pending);
-        }
+        state = ctx.proc_state().load(Ordering::Acquire);
     }
 }
 
@@ -1374,6 +1374,7 @@ pub(crate) fn send_noproc_down(
                 from,
                 me,
                 Signal::MonitorDown {
+                    from: from.into(),
                     reference: id,
                     reason: Box::new(reason),
                 },
@@ -1428,6 +1429,7 @@ pub(crate) fn send_noproc_down(
             me,
             me,
             Signal::MonitorDownMsg {
+                from: me.into(),
                 reference: id,
                 message: Box::new(message),
             },
@@ -1525,7 +1527,13 @@ pub(crate) fn is_process_alive_2(
     let id = ref_id(reference).ok_or_else(|| badarg("is_process_alive/2"))?;
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:3027 (erts_proc_sig_send_is_alive_request):
     // queue the signal; a target that is gone is answered here, on the requester itself.
-    match ctx.signal(pid, Signal::IsAlive(id)) {
+    match ctx.signal(
+        pid,
+        Signal::IsAlive {
+            requester: ctx.pid(),
+            id,
+        },
+    ) {
         Ok(()) => {
             elevate_sig_handling_prio(process, ctx, pid, None)?;
             Ok(Term::atom(arinsal_term::atoms::OK))

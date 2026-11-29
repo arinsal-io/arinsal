@@ -1,3 +1,5 @@
+//! Port of erts/emulator/beam/erl_process.c and erl_proc_sig_queue.c, OTP-29.1.1.
+
 use super::*;
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
@@ -224,9 +226,11 @@ pub(crate) fn destroy_psd(process_psd: &mut AtomicPtr<ErtsPSD>) {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        // erts_proc_sig_cleanup_queues: the middle queue's signals are freed with the process;
-        // its receive markers stay for their block, freed with `receive_marker_block`.
+        // erts_proc_sig_cleanup_queues: both lists must be unlinked before freeing their
+        // receive marker block or the priority queue's marker owner.
+        self.inbox.entries.clear();
         self.sig_cont_mut().clear();
+        crate::receive::raw::recv_marker_free_block(&mut self.heap.abi.sig_qs.recv_mrk_blk);
         arg_reg_free(&mut self.heap.abi);
         destroy_psd(&mut self.psd);
     }
@@ -252,7 +256,6 @@ pub(crate) fn initialize_spawned<'a>(
     let stats = ProcessStats::default();
     let inbox = process::MessageQueue::default();
     let sig_cont = arinsal_sched::SigContToken::default();
-    let receive_marker_block: Option<Box<crate::receive::ReceiveMarkers>> = None;
     let links = LinkTree::default();
     let monitors = MonitorTree::default();
     let lt_monitors = TargetMonitorList::default();
@@ -274,6 +277,7 @@ pub(crate) fn initialize_spawned<'a>(
             crate::process::CONTEXT_REDS,
             x_registers.min(usize::from(u8::MAX)) as u8,
         ));
+        (*process).heap.abi.sig_qs.flags = arinsal_term::ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ;
         // Port of erts/emulator/beam/erl_process.c:12630 (`p->arg_reg = p->def_arg_reg`).
         (*process).heap.abi.arg_reg = (*process).heap.abi.def_arg_reg.as_mut_ptr().cast();
         std::ptr::addr_of_mut!((*process).psd).write(AtomicPtr::new(std::ptr::null_mut()));
@@ -294,7 +298,6 @@ pub(crate) fn initialize_spawned<'a>(
         std::ptr::addr_of_mut!((*process).gc_deferred).write(false);
         std::ptr::addr_of_mut!((*process).uniq_counter).write(0);
         std::ptr::addr_of_mut!((*process).stats).write(stats);
-        std::ptr::addr_of_mut!((*process).final_exit_reason).write(None);
         std::ptr::addr_of_mut!((*process).runtime).write(runtime);
         std::ptr::addr_of_mut!((*process).scheduler_data)
             .write(arinsal_sched::ProcSchedData::default());
@@ -304,7 +307,6 @@ pub(crate) fn initialize_spawned<'a>(
         std::ptr::addr_of_mut!((*process).native_resume_after_call).write(None);
         std::ptr::addr_of_mut!((*process).inbox).write(inbox);
         std::ptr::addr_of_mut!((*process).sig_cont).write(sig_cont);
-        std::ptr::addr_of_mut!((*process).receive_marker_block).write(receive_marker_block);
         std::ptr::addr_of_mut!((*process).receive_timeout_pos).write(None);
         std::ptr::addr_of_mut!((*process).receive_timeout_next).write(0);
         std::ptr::addr_of_mut!((*process).receive_infinity).write(false);

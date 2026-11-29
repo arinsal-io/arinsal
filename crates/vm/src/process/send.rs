@@ -1,3 +1,5 @@
+//! Port of erts/emulator/beam/erl_message.c and erl_proc_sig_queue.c, OTP-29.1.1.
+
 use super::*;
 use crate::port::PortSend;
 
@@ -36,7 +38,7 @@ fn message_on_receiver_heap(
     } = counted;
     let total_words = words + token_words;
     if total_words == 0
-        || receiver.message_queue_data() != MessageQueueData::OnHeap
+        || receiver.sender_off_heap_msgq()
         || !receiver.heap.gc_enabled()
         || receiver.heap.is_detached()
     {
@@ -376,7 +378,7 @@ impl Process {
     // OTP-29.1.1.
     /// A message envelope in a node of its own.
     fn message_node(from: Pid, envelope: Message) -> MessageNode {
-        arinsal_sched::plain_event_node(from.into(), Payload::Message(envelope))
+        arinsal_sched::plain_message_node(from.into(), envelope)
     }
 
     /// `esdp` is the sender's `c_p->scheduler_data` when the caller holds it; otherwise it is
@@ -465,7 +467,7 @@ impl Process {
         // for its size.
         let shares_own_term = pid == sender
             && matches!(seq_token.seq, crate::seq_trace::SeqState::Nil)
-            && self.message_queue_data() == MessageQueueData::OnHeap;
+            && !self.sender_off_heap_msgq();
         let mut on_own_heap = shares_own_term;
         let (envelope, words) = if shares_own_term {
             let mut envelope = Message::immediate(value);
@@ -499,7 +501,7 @@ impl Process {
             // erts_send_message reads `receiver->state` (ERTS_PSFLG_OFF_HEAP_MSGQ) from the
             // receiver it found; the heap attempt below reports it from the same lookup.
             let receiver_off_heap = if pid == sender {
-                let off_heap = self.message_queue_data() == MessageQueueData::OffHeap;
+                let off_heap = self.sender_off_heap_msgq();
                 if !off_heap {
                     // Port of erts/emulator/beam/erl_message.c (erts_try_alloc_message_on_heap),
                     // OTP-29.1.1: a process that sends to itself holds its own main lock, so
@@ -547,7 +549,7 @@ impl Process {
                 } else {
                     Message::node_heap_frag(sender, value, words, &literals)
                 };
-                if let Payload::Message(envelope) = &mut node.payload {
+                if let Payload::Message(envelope, _) = &mut node.payload {
                     envelope.priority = via_prio_alias;
                     envelope.apply_seq_state(std::mem::take(&mut seq_token.seq));
                     envelope.alias = seq_token.alias;
@@ -563,7 +565,7 @@ impl Process {
                 let shared = on_own_heap && value.is_pointer();
                 // erts_send_message -> erts_queue_proc_message, a process sending to itself
                 // included: its notify finds it active and schedules nothing.
-                let delivered = arinsal_sched::erts_queue_message(esdp, rp, node);
+                let delivered = arinsal_sched::erts_queue_message(esdp, rp, sender, node);
                 // A buffered message names a term on this heap. Publish it before anything
                 // can collect, so the signal queue holds it as a root.
                 if shared {
@@ -609,10 +611,7 @@ impl Process {
     }
 
     fn bump_send_reds(&mut self, to_self: bool, words: usize) {
-        if to_self
-            && self.message_queue_data() != MessageQueueData::OffHeap
-            && !crate::seq_trace::has_token(self)
-        {
+        if to_self && !self.sender_off_heap_msgq() && !crate::seq_trace::has_token(self) {
             return;
         }
         if words <= ERTS_MSG_COPY_WORDS_PER_REDUCTION {
