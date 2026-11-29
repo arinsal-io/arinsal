@@ -102,7 +102,7 @@ pub extern "C" fn apply(
         return_ip as usize as u64,
         stack_offset,
     )
-    .map_or(core::ptr::null(), |target| target.export)
+    .map_or(core::ptr::null(), core::ptr::from_ref)
 }
 
 /// Implements the x86 BeamAsm fixed-arity apply C ABI through the shared resolver.
@@ -128,7 +128,7 @@ pub extern "C" fn fixed_apply(
         return_ip as usize as u64,
         stack_offset,
     )
-    .map_or(core::ptr::null(), |target| target.export)
+    .map_or(core::ptr::null(), core::ptr::from_ref)
 }
 
 /// Reads a caller-owned word at `index`.
@@ -164,15 +164,25 @@ pub(crate) fn copy_terms_to_registers(registers: *mut u64, values: &[Term]) {
 }
 
 /// Installs the exception result expected by the generated catch handler.
-// Port of erts/emulator/beam/beam_common.c:541-544 (`handle_error`), OTP-29.1.1.
-pub(crate) fn write_error_registers(registers: *mut u64, reason: Term, trace: Term, class: Term) {
+// Port of erts/emulator/beam/beam_common.c:373 (`exception_tag`) and :541-544
+// (`handle_error`), OTP-29.1.1.
+pub(crate) fn write_error_registers(registers: *mut u64, reason: Term, trace: Term, freason: u64) {
+    use arinsal_term::{atoms, exc};
+    static EXCEPTION_TAG: [Term; 3] = [
+        Term::atom(atoms::ERROR),
+        Term::atom(atoms::EXIT),
+        Term::atom(atoms::THROW),
+    ];
     // SAFETY: the native exception ABI passes a live X-register array with at least X0..X3.
+    // The primary exception encodes one of EXTAG_ERROR, EXTAG_EXIT, or EXTAG_THROWN.
     unsafe {
         let registers = registers.cast::<Term>();
         registers.write(Term::NON_VALUE);
         registers.add(1).write(reason);
         registers.add(2).write(trace);
-        registers.add(3).write(class);
+        registers
+            .add(3)
+            .write(*EXCEPTION_TAG.get_unchecked(exc::exc_class(freason) as usize));
     }
 }
 

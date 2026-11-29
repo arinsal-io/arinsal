@@ -8,6 +8,17 @@ use super::erl_bif_lists::{AppendContext, SubtractContext};
 use arinsal_etf::BigInt;
 use arinsal_term::Term;
 
+// Port of erts/emulator/beam/erl_nif.c:1023 (enif_send, env->tracee), OTP-29.1.1.
+pub(super) fn with_nif_tracee<R>(
+    tracee: *const std::ffi::c_void,
+    f: impl FnOnce(&arinsal_sched::Process<crate::Process>) -> R,
+) -> R {
+    assert!(!tracee.is_null());
+    // SAFETY: only the synchronous tracer call initializes env->tracee, from a live process
+    // borrowed until the NIF returns. enif_send does not let the reference escape the call.
+    f(unsafe { &*tracee.cast::<arinsal_sched::Process<crate::Process>>() })
+}
+
 // SAFETY: a context lives on the BIF's stack or in the magic binary of its trap state, which only
 // the owning process reaches, on one scheduler thread at a time (see `TrapContext`).
 unsafe impl Sync for AppendContext {}
@@ -246,14 +257,6 @@ pub(crate) fn bset_proc_dirty_psflg(c_p: &mut crate::Process, flag: u32) {
         std::sync::atomic::Ordering::Acquire,
         |word| Some((word & !(psflg::DIRTY_CPU_PROC | psflg::DIRTY_IO_PROC)) | flag),
     );
-}
-
-/// The process whose heap is `heap`: `Process` is `repr(C)` with `heap` first, as erts'
-/// `Process` starts at the same address as the native prefix `call_nif` receives.
-pub(crate) fn process_from_heap(
-    heap: &mut arinsal_term::ProcessHeap,
-) -> Option<&mut crate::Process> {
-    crate::native_hooks::process_from_header(std::ptr::from_mut(heap).cast())
 }
 
 /// `c_p` of `esdp->current_nif` on a normal scheduler.

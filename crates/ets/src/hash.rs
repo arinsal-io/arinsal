@@ -2,18 +2,20 @@
 //! Port of erts/emulator/beam/erl_db_hash.c, OTP-29.1.1.
 
 use crate::flxctr::FlxCtr;
+use crate::raw::hash_table::{
+    EXT_SEGSZ as EXT_SEGMENT, FIRST_SEGSZ as FIRST_SEGMENT, HashLocks, HashReadLock, HashWriteLock,
+    LCK_AUTO_MAX_LOCKS, NLOCKS_WITH_ITEM_COUNTERS, RESIZE_GROW, RESIZE_NORMAL, RESIZE_SHRINK,
+    Segtab,
+};
 use crate::raw::{FixedDeletionState, FixedDeletions};
-use crate::rwmtx::{RwMtxLock, RwMtxReadGuard, RwMtxWriteGuard};
 use crate::{
     EtsError, HashDbTerm, HashScanEnd, MEM_COUNTER_ID, NITEMS_COUNTER_ID, StoredTerm, TableOptions,
-    TableType, WriteConcurrency, default_object_fields,
+    TableType, WriteConcurrency, with_update_default,
 };
-use arinsal_term::{HeapAlloc, Term, TermBuilder, VecHeap, global_atoms, internal_hash};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use arinsal_term::{HeapAlloc, Term, global_atoms, internal_hash};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
-const FIRST_SEGMENT: usize = 256;
-const EXT_SEGMENT: usize = 2048;
-const NLOCKS_WITH_ITEM_COUNTERS: usize = 64;
 // `sizeof(FixedDeletion)` in erl_db_hash.h is two machine words on supported 64-bit targets.
 const FIXDEL_SIZE_WORDS: isize = 2;
 
@@ -109,13 +111,13 @@ fn match_traverse(
 pub(super) fn ets_hash(term: Term) -> u64 {
     if let Some(atom) = term.as_atom() {
         // Port of erl_db_hash.c (MAKE_HASH atom fast path), OTP-29.1.1.
-        return global_atoms().hvalue(atom).unwrap();
+        return global_atoms().hvalue(atom).unwrap() >> 1;
     }
     if term.as_small().is_some() {
         // Port of crates/term/src/internal_hash.rs:74-75 fast path, OTP-29.1.1.
-        return mix64(term.tagged_word());
+        return mix64(term.tagged_word()) >> 1;
     }
-    internal_hash(term)
+    internal_hash(term) >> 1
 }
 
 #[inline]
@@ -190,126 +192,6 @@ impl<'a> Iterator for HashIter<'a> {
     }
 }
 
-fn alloc_bucket_slice(len: usize) -> Box<[HashBucket]> {
-    std::iter::repeat_with(HashBucket::default)
-        .take(len)
-        .collect::<Vec<_>>()
-        .into_boxed_slice()
-}
-
-/// Segmented bucket directory for one lock stripe, porting `DbTableHash.first_segtab[1]` and
-/// `segtab` (`erl_db_hash.h:78-79`, `erl_db_hash.c:163-191, 3409-3448`), OTP-29.1.1:
-/// the initial segment is allocated at exact `FIRST_SEGSZ` size without an `ext_segtab`, and
-/// extended segments grow and shrink in exact `EXT_SEGSZ` (`2048`-bucket) units without doubling
-/// capacity or copying existing buckets.
-pub(super) struct SegmentedBuckets {
-    first: Box<[HashBucket]>,
-    ext: Vec<Box<[HashBucket]>>,
-    chunk_shift: u32,
-    chunk_mask: usize,
-}
-
-impl SegmentedBuckets {
-    fn new(first_len: usize, nlocks: usize) -> Self {
-        let chunk_len = (EXT_SEGMENT / nlocks).max(1);
-        debug_assert!(chunk_len.is_power_of_two());
-        Self {
-            first: alloc_bucket_slice(first_len),
-            ext: Vec::new(),
-            chunk_shift: chunk_len.trailing_zeros(),
-            chunk_mask: chunk_len - 1,
-        }
-    }
-
-    // Port of erts/emulator/beam/erl_db_hash.c:3409 (alloc_seg), OTP-29.1.1.
-    fn extend_range(&mut self, start: usize, end: usize, stripe: usize, nlocks: usize) {
-        let added = stripe_bucket_count_in(start, end, stripe, nlocks);
-        if added > 0 {
-            let chunk_len = 1usize << self.chunk_shift;
-            debug_assert_eq!(added, chunk_len);
-            self.ext.push(alloc_bucket_slice(chunk_len));
-        }
-    }
-
-    // Port of erts/emulator/beam/erl_db_hash.c:3466 (free_seg), OTP-29.1.1.
-    fn shrink_to(&mut self, total_buckets: usize) {
-        let ext_buckets = total_buckets.saturating_sub(self.first.len());
-        debug_assert_eq!(ext_buckets & self.chunk_mask, 0);
-        self.ext.truncate(ext_buckets >> self.chunk_shift);
-    }
-
-    fn reset(&mut self) {
-        self.ext.clear();
-        self.ext.shrink_to_fit();
-        for bucket in &mut self.first {
-            bucket.head = None;
-        }
-    }
-}
-
-impl std::ops::Index<usize> for SegmentedBuckets {
-    type Output = HashBucket;
-
-    // BUCKET is a macro in erl_db_hash.c.
-    #[inline(always)]
-    fn index(&self, index: usize) -> &Self::Output {
-        let first_len = self.first.len();
-        if index < first_len {
-            &self.first[index]
-        } else {
-            let rem = index - first_len;
-            &self.ext[rem >> self.chunk_shift][rem & self.chunk_mask]
-        }
-    }
-}
-
-impl std::ops::IndexMut<usize> for SegmentedBuckets {
-    // BUCKET is a macro in erl_db_hash.c.
-    #[inline(always)]
-    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
-        let first_len = self.first.len();
-        if index < first_len {
-            &mut self.first[index]
-        } else {
-            let rem = index - first_len;
-            &mut self.ext[rem >> self.chunk_shift][rem & self.chunk_mask]
-        }
-    }
-}
-
-struct Stripe {
-    buckets: StripeBuckets,
-    /// `DbTableHashLockAndCounter.u.lck_ctr.nitems`, kept by the first `NLOCKS_WITH_ITEM_COUNTERS`
-    /// locks of a table with decentralized counters.
-    nitems: AtomicIsize,
-}
-
-enum StripeBuckets {
-    Plain(SegmentedBuckets),
-    /// erts `db_hash_slot` lock: a frequent-read rwmutex when the table has `DB_FREQ_READ`,
-    /// otherwise a normal one.
-    Locked(RwMtxLock<SegmentedBuckets>),
-}
-
-enum StripeReadGuard<'a> {
-    Plain(&'a SegmentedBuckets),
-    Locked(RwMtxReadGuard<'a, SegmentedBuckets>),
-}
-
-impl std::ops::Deref for StripeReadGuard<'_> {
-    type Target = SegmentedBuckets;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Plain(buckets) => buckets,
-            Self::Locked(guard) => guard,
-        }
-    }
-}
-
-type StripeWriteGuard<'a> = RwMtxWriteGuard<'a, SegmentedBuckets>;
-
 // WLOCK_HASH borrows a stripe under LCK_WRITE_REC, or uses the table write lock already held.
 pub(super) enum HashTableWrite<'a> {
     FineLocked(&'a HashStorage),
@@ -333,18 +215,17 @@ pub(super) struct HashDbHandle<'b> {
     /// erts `handle->bp`: the bucket link of the record.
     link: &'b mut Option<HashDbTerm>,
     new: HashNewObject,
-    hash: u64,
     slot: usize,
     fixed: &'b AtomicUsize,
     fixdel: &'b FixedDeletions,
     counters: &'b FlxCtr,
+    locks: &'b HashLocks,
 }
 
 /// The table work `db_finalize_dbterm_hash` leaves for after the stripe unlock.
 #[must_use]
 pub(super) struct HashDbFinalized {
-    hash: u64,
-    items: isize,
+    nitems: isize,
     grow: bool,
     shrink: bool,
     free: Option<HashDbTerm>,
@@ -353,7 +234,7 @@ pub(super) struct HashDbFinalized {
 // Port of erts/emulator/beam/erl_db_hash.c (db_lookup_dbterm_hash), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn db_lookup_dbterm_hash<'b>(
+fn db_lookup_dbterm_hash<'b, H: HeapAlloc>(
     bucket: &'b mut HashBucket,
     key: Term,
     hash: u64,
@@ -363,53 +244,60 @@ fn db_lookup_dbterm_hash<'b>(
     fixed: &'b AtomicUsize,
     fixdel: &'b FixedDeletions,
     counters: &'b FlxCtr,
+    locks: &'b HashLocks,
+    heap: &mut H,
 ) -> Result<Option<HashDbHandle<'b>>, EtsError> {
-    let hvalue = hash >> 1;
     let keypos = options.keypos;
     let mut link = &mut bucket.head;
     while link
         .as_ref()
-        .is_some_and(|node| node.prefix.hvalue() != hvalue || !exact_key(node.key(keypos), key))
+        .is_some_and(|node| node.prefix.hvalue() != hash || !exact_key(node.key(keypos), key))
     {
         link = &mut link.as_mut().expect("the current hash link").prefix.next;
     }
-    let handle = |link, new| HashDbHandle {
+    let new = if link
+        .as_ref()
+        .is_some_and(|node| !node.prefix.pseudo_deleted())
+    {
+        HashNewObject::No
+    } else {
+        let Some(default) = default else {
+            return Ok(None);
+        };
+        with_update_default(heap, keypos, key, default, |object| {
+            if let Some(node) = link.as_mut() {
+                let old_words = node.db_size_words();
+                StoredTerm::replace_from_input(node, object, options.compressed, keypos, 2)?;
+                counters.add(
+                    MEM_COUNTER_ID,
+                    node.db_size_words() as isize - old_words as isize,
+                );
+                node.prefix.set_pseudo_deleted(false);
+                add_nitems(counters, locks, hash, 1);
+                return Ok(HashNewObject::Revived);
+            }
+            let mut node = StoredTerm::copy_for_table::<crate::HashPrefix>(
+                object,
+                options.compressed,
+                keypos,
+                2,
+            )?;
+            node.prefix.set_hvalue(hash);
+            counters.add(MEM_COUNTER_ID, node.db_size_words() as isize);
+            *link = Some(node);
+            Ok(HashNewObject::Appended)
+        })?
+    };
+    // Both the existing and new records reach Ldone in db_lookup_dbterm_hash.
+    Ok(Some(HashDbHandle {
         link,
         new,
-        hash,
         slot,
         fixed,
         fixdel,
         counters,
-    };
-    if link
-        .as_ref()
-        .is_some_and(|node| !node.prefix.pseudo_deleted())
-    {
-        return Ok(Some(handle(link, HashNewObject::No)));
-    }
-    let Some(default) = default else {
-        return Ok(None);
-    };
-    let fields = default_object_fields(keypos, key, default)?;
-    let mut temp = VecHeap::new();
-    let object = TermBuilder::new(&mut temp).tuple(&fields)?;
-    if let Some(node) = link.as_mut() {
-        let old_words = node.db_size_words();
-        StoredTerm::replace_from_input(node, object, options.compressed, keypos, 2)?;
-        counters.add(
-            MEM_COUNTER_ID,
-            node.db_size_words() as isize - old_words as isize,
-        );
-        node.prefix.set_pseudo_deleted(false);
-        return Ok(Some(handle(link, HashNewObject::Revived)));
-    }
-    let mut node =
-        StoredTerm::copy_for_table::<crate::HashPrefix>(object, options.compressed, keypos, 2)?;
-    node.prefix.set_hvalue(hvalue);
-    counters.add(MEM_COUNTER_ID, node.db_size_words() as isize);
-    *link = Some(node);
-    Ok(Some(handle(link, HashNewObject::Appended)))
+        locks,
+    }))
 }
 
 impl HashDbHandle<'_> {
@@ -424,8 +312,7 @@ impl HashDbHandle<'_> {
     #[inline(always)]
     pub(super) fn finalize(mut self, ok: bool, resized: isize) -> HashDbFinalized {
         let mut finalized = HashDbFinalized {
-            hash: self.hash,
-            items: 0,
+            nitems: 0,
             grow: false,
             shrink: false,
             free: None,
@@ -434,12 +321,15 @@ impl HashDbHandle<'_> {
             if resized != 0 {
                 self.counters.add(MEM_COUNTER_ID, resized);
             }
-            if ok && self.new != HashNewObject::No {
-                finalized.items = 1;
-                finalized.grow = self.new == HashNewObject::Appended;
+            if self.new == HashNewObject::Appended {
+                let hash = self.dbterm().prefix.hvalue();
+                add_nitems(self.counters, self.locks, hash, 1);
+                finalized.nitems = nitems_estimate(self.counters, self.locks, hash);
+                finalized.grow = true;
             }
             return finalized;
         }
+        let hash = self.dbterm().prefix.hvalue();
         let fixed_count = || self.fixed.load(Ordering::Acquire);
         if fixed_count() != 0
             && add_fixed_deletion(self.fixdel, self.counters, self.slot, fixed_count, 0)
@@ -453,21 +343,74 @@ impl HashDbHandle<'_> {
             *self.link = node.prefix.next.take();
             finalized.free = Some(node);
         }
+        if self.new == HashNewObject::Revived {
+            add_nitems(self.counters, self.locks, hash, -1);
+        }
+        finalized.nitems = nitems_estimate(self.counters, self.locks, hash);
         finalized.shrink = true;
         finalized
     }
 }
 
-enum WriteStripes<'a> {
-    FineLocked(&'a [Stripe]),
-    Exclusive(&'a mut [Stripe]),
+// Port of erts/emulator/beam/erl_db_hash.c (ADD_NITEMS), OTP-29.1.1.
+#[inline(always)]
+fn add_nitems(counters: &FlxCtr, locks: &HashLocks, hash: u64, delta: isize) {
+    if counters.is_decentralized() {
+        locks
+            .nitems(hash as usize)
+            .expect("decentralized hash counters")
+            .fetch_add(delta, Ordering::Relaxed);
+    }
+    counters.add(NITEMS_COUNTER_ID, delta);
 }
 
-impl WriteStripes<'_> {
-    fn with<R>(&mut self, index: usize, f: impl FnOnce(&mut SegmentedBuckets) -> R) -> R {
+// Port of erts/emulator/beam/erl_db_hash.c (NITEMS_ESTIMATE), OTP-29.1.1.
+#[inline]
+fn nitems_estimate(counters: &FlxCtr, locks: &HashLocks, hash: u64) -> isize {
+    if counters.is_decentralized() {
+        locks
+            .nitems(hash as usize)
+            .expect("decentralized hash counters")
+            .load(Ordering::Relaxed)
+            * NLOCKS_WITH_ITEM_COUNTERS as isize
+    } else {
+        counters.read_centralized(NITEMS_COUNTER_ID)
+    }
+}
+
+enum WriteSlots<'a> {
+    FineLocked(&'a Segtab, Option<&'a AtomicU8>),
+    Exclusive(&'a mut Segtab),
+}
+
+enum LockedSlots<'a> {
+    FineLocked(&'a Segtab, HashWriteLock<'a>),
+    Exclusive(&'a mut Segtab),
+}
+
+impl WriteSlots<'_> {
+    #[inline(always)]
+    fn lock<'a>(
+        &'a mut self,
+        locks: &'a HashLocks,
+        slot: usize,
+        fixed: impl FnOnce() -> bool,
+    ) -> LockedSlots<'a> {
         match self {
-            Self::FineLocked(stripes) => f(&mut stripes[index].buckets.write()),
-            Self::Exclusive(stripes) => f(stripes[index].buckets.get_mut()),
+            Self::FineLocked(dir, state) => {
+                LockedSlots::FineLocked(dir, locks.write(slot, *state, fixed))
+            }
+            Self::Exclusive(dir) => LockedSlots::Exclusive(dir),
+        }
+    }
+}
+
+impl LockedSlots<'_> {
+    #[inline(always)]
+    fn bucket(&mut self, slot: usize) -> &mut HashBucket {
+        match self {
+            Self::FineLocked(dir, lock) => dir.bucket_mut(slot, lock),
+            Self::Exclusive(dir) => dir.bucket_exclusive(slot),
         }
     }
 }
@@ -480,83 +423,63 @@ impl HashTableWrite<'_> {
         }
     }
 
-    fn with_stripes<R>(
+    fn with_slots<R>(
         &mut self,
-        f: impl FnOnce(WriteStripes<'_>, &AtomicUsize, usize, u32, &FixedDeletions, &FlxCtr) -> R,
+        f: impl FnOnce(WriteSlots<'_>, &AtomicUsize, &HashLocks, &FixedDeletions, &FlxCtr) -> R,
     ) -> R {
         match self {
             Self::FineLocked(table) => f(
-                WriteStripes::FineLocked(&table.stripes),
+                WriteSlots::FineLocked(&table.segtab, table.lock_array_resize_state.as_deref()),
                 &table.nactive,
-                table.nlocks,
-                table.lock_shift,
+                &table.locks,
                 &table.fixdel,
                 &table.counters,
             ),
             Self::Exclusive(table) => f(
-                WriteStripes::Exclusive(&mut table.stripes),
+                WriteSlots::Exclusive(&mut table.segtab),
                 &table.nactive,
-                table.nlocks,
-                table.lock_shift,
+                &table.locks,
                 &table.fixdel,
                 &table.counters,
             ),
-        }
-    }
-
-    fn table(&self) -> &HashStorage {
-        match self {
-            Self::FineLocked(table) => table,
-            Self::Exclusive(table) => table,
         }
     }
 
     /// Remove pseudo-deleted objects while keeping the appropriate write lock for each bucket.
     // Port of erts/emulator/beam/erl_db_hash.c (db_unfix_table_hash), OTP-29.1.1.
     pub(super) fn unfix(&mut self, mut is_fixed: impl FnMut() -> bool) {
-        self.with_stripes(|mut stripes, nactive, nlocks, shift, fixdel, counters| {
+        self.with_slots(|mut slots, nactive, locks, fixdel, counters| {
             'restart: loop {
                 let mut detached = fixdel.detach();
                 while let Some(mut entry) = detached.head() {
                     loop {
-                        let purge = stripes.with(entry.slot & (nlocks - 1), |buckets| {
-                            if is_fixed() {
-                                return None;
-                            }
-                            let mut free_us = None;
-                            let mut memory_delta = 0;
-                            if entry.slot < nactive.load(Ordering::Acquire) {
-                                let mut link = &mut buckets[entry.slot >> shift].head;
-                                while let Some(node) = link.as_mut() {
-                                    if node.prefix.pseudo_deleted() {
-                                        let mut node = link.take().expect("current hash link");
-                                        *link = node.prefix.next.take();
-                                        memory_delta -= node.db_size_words() as isize;
-                                        node.prefix.next = free_us;
-                                        free_us = Some(node);
-                                    } else {
-                                        link = &mut link
-                                            .as_mut()
-                                            .expect("current hash link")
-                                            .prefix
-                                            .next;
-                                    }
-                                }
-                            }
-                            Some((free_us, memory_delta))
-                        });
-                        let Some((free_us, memory_delta)) = purge else {
+                        let mut buckets = slots.lock(locks, entry.slot, &mut is_fixed);
+                        if is_fixed() {
+                            drop(buckets);
                             detached.set_head_state(entry);
                             fixdel.restore(detached);
                             if !is_fixed() {
                                 continue 'restart;
                             }
                             return;
-                        };
-                        free_term_list(free_us);
-                        if memory_delta != 0 {
-                            counters.add(MEM_COUNTER_ID, memory_delta);
                         }
+                        let mut free_us = None;
+                        if entry.slot < nactive.load(Ordering::Acquire) {
+                            let mut link = &mut buckets.bucket(entry.slot).head;
+                            while let Some(node) = link.as_mut() {
+                                if node.prefix.pseudo_deleted() {
+                                    let mut node = link.take().expect("current hash link");
+                                    *link = node.prefix.next.take();
+                                    node.prefix.next = free_us;
+                                    free_us = Some(node);
+                                } else {
+                                    link =
+                                        &mut link.as_mut().expect("current hash link").prefix.next;
+                                }
+                            }
+                        }
+                        drop(buckets);
+                        free_term_list(counters, free_us);
                         if !entry.all || entry.slot == 0 {
                             break;
                         }
@@ -571,121 +494,49 @@ impl HashTableWrite<'_> {
     }
 }
 
-impl StripeBuckets {
-    // Port of erl_db_hash.c (RLOCK_HASH is NULL for non-fine tables) and
-    // :1035-1041 (DB_FREQ_READ selects frequent-read stripe locks), OTP-29.1.1.
-    fn new(bucket_count: usize, nlocks: usize, fine_grained: bool, frequent_read: bool) -> Self {
-        let buckets = SegmentedBuckets::new(bucket_count, nlocks);
-        if !fine_grained {
-            Self::Plain(buckets)
-        } else if frequent_read {
-            Self::Locked(RwMtxLock::new_freq_read(buckets))
-        } else {
-            Self::Locked(RwMtxLock::new(buckets))
-        }
-    }
-
-    #[inline]
-    fn read(&self) -> StripeReadGuard<'_> {
-        self.read_at(arinsal_term::current_reader_group())
-    }
-
-    /// Read lock in reader group `group`, the scheduler id of the caller.
-    #[inline]
-    fn read_at(&self, group: usize) -> StripeReadGuard<'_> {
-        match self {
-            Self::Plain(buckets) => StripeReadGuard::Plain(buckets),
-            Self::Locked(lock) => StripeReadGuard::Locked(lock.read_at(group)),
-        }
-    }
-
-    #[inline]
-    fn write(&self) -> StripeWriteGuard<'_> {
-        match self {
-            Self::Plain(_) => panic!("non-fine hash stripe cannot be write-locked"),
-            Self::Locked(lock) => lock.write(),
-        }
-    }
-
-    fn get_mut(&mut self) -> &mut SegmentedBuckets {
-        match self {
-            Self::Plain(buckets) => buckets,
-            Self::Locked(lock) => lock.get_mut(),
-        }
-    }
-}
-
-impl Stripe {
-    fn new(bucket_count: usize, nlocks: usize, fine_grained: bool, frequent_read: bool) -> Self {
-        Self {
-            buckets: StripeBuckets::new(bucket_count, nlocks, fine_grained, frequent_read),
-            nitems: AtomicIsize::new(0),
-        }
-    }
-}
-
-fn stripe_bucket_count_before(end: usize, stripe: usize, nlocks: usize) -> usize {
-    if end <= stripe {
-        0
-    } else {
-        1 + (end - 1 - stripe) / nlocks
-    }
-}
-
-fn stripe_bucket_count_in(start: usize, end: usize, stripe: usize, nlocks: usize) -> usize {
-    stripe_bucket_count_before(end, stripe, nlocks)
-        - stripe_bucket_count_before(start, stripe, nlocks)
-}
-
-fn split_bucket_chain(
-    mut current: Option<HashDbTerm>,
-    new_slot: usize,
-    mask: usize,
-) -> (Option<HashDbTerm>, Option<HashDbTerm>) {
-    let (mut keep, mut moved) = (None, None);
-    let (mut keep_tail, mut moved_tail) = (&mut keep, &mut moved);
-    while let Some(mut node) = current {
-        current = node.prefix.next.take();
-        if node.prefix.pseudo_deleted() {
-            continue;
-        }
-        if node.prefix.hvalue() as usize & mask == new_slot {
-            *moved_tail = Some(node);
-            moved_tail = &mut moved_tail.as_mut().unwrap().prefix.next;
-        } else {
-            *keep_tail = Some(node);
-            keep_tail = &mut keep_tail.as_mut().unwrap().prefix.next;
-        }
-    }
-    (keep, moved)
-}
-
+// Port of erts/emulator/beam/erl_db_hash.c (grow), OTP-29.1.1.
 fn split_bucket(
+    counters: &FlxCtr,
     source: &mut HashBucket,
     destination: &mut HashBucket,
     new_slot: usize,
     mask: usize,
 ) {
-    let (keep, moved) = split_bucket_chain(source.head.take(), new_slot, mask);
-    source.head = keep;
-    destination.head = moved;
-}
-
-// Port of erts/emulator/beam/erl_db_hash.c (shrink, db_unfix_table_hash), OTP-29.1.1.
-fn purge_pseudo_deleted(mut current: Option<HashDbTerm>) -> (Option<HashDbTerm>, isize) {
-    let mut live = None;
-    let mut tail = &mut live;
-    let mut memory_delta = 0;
-    while let Some(mut node) = current {
-        current = node.prefix.next.take();
-        if !node.prefix.pseudo_deleted() {
-            *tail = Some(node);
-            tail = &mut tail.as_mut().unwrap().prefix.next;
+    debug_assert!(destination.head.is_none());
+    let mut link = &mut source.head;
+    let mut moved = &mut destination.head;
+    while let Some(node) = link.as_mut() {
+        if node.prefix.pseudo_deleted() {
+            let mut node = link.take().expect("current bucket link");
+            *link = node.prefix.next.take();
+            free_term(counters, node);
+        } else if node.prefix.hvalue() as usize & mask == new_slot {
+            let mut node = link.take().expect("current bucket link");
+            *link = node.prefix.next.take();
+            moved = &mut moved.insert(node).prefix.next;
         } else {
-            memory_delta -= node.db_size_words() as isize;
+            link = &mut link.as_mut().expect("current bucket link").prefix.next;
         }
     }
-    (live, memory_delta)
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (shrink), OTP-29.1.1.
+fn join_bucket(counters: &FlxCtr, source: Option<HashDbTerm>, destination: &mut HashBucket) {
+    if source.is_none() {
+        return;
+    }
+    let tail = std::mem::replace(&mut destination.head, source);
+    let mut link = &mut destination.head;
+    while let Some(node) = link.as_mut() {
+        if node.prefix.pseudo_deleted() {
+            let mut node = link.take().expect("current bucket link");
+            *link = node.prefix.next.take();
+            free_term(counters, node);
+        } else {
+            link = &mut link.as_mut().expect("current bucket link").prefix.next;
+        }
+    }
+    *link = tail;
 }
 
 // Port of erts/emulator/beam/erl_db_hash.c (add_fixed_deletion, alloc_fixdel, link_fixdel), OTP-29.1.1.
@@ -714,18 +565,16 @@ fn add_fixed_deletion(
 
 /// Port of erts/emulator/beam/erl_db_hash.c, OTP-29.1.1.
 pub(super) struct HashStorage {
-    stripes: Box<[Stripe]>,
-    nlocks: usize,
-    /// `log2(nlocks)`: the lock count is a power of two, so stripe and bucket indexes are a mask
-    /// and a shift, as erts' `GET_LOCK_MASK`/`DB_HASH_LOCK_MASK` do.
-    lock_shift: u32,
+    segtab: Segtab,
+    locks: HashLocks,
     /// `tb->common.counters`: the item count and the object memory of the table.
     counters: FlxCtr,
     pub(super) nactive: AtomicUsize,
     szm: AtomicUsize,
-    pub(super) nslots: AtomicUsize,
+    nslots: AtomicUsize,
     initial_slots: usize,
-    auto_lock_count: AtomicUsize,
+    lock_array_resize_state: Option<Arc<AtomicU8>>,
+    shrink_limit: AtomicUsize,
     /// erts `tb->is_resizing`: at most one thread grows or shrinks the table at a time, and a
     /// thread that finds it set does not wait.
     is_resizing: AtomicBool,
@@ -735,7 +584,7 @@ pub(super) struct HashStorage {
 }
 
 /// Holds `is_resizing` until dropped (erts `done_resizing`).
-struct ResizeGuard<'a>(&'a AtomicBool);
+pub(crate) struct ResizeGuard<'a>(&'a AtomicBool);
 
 impl Drop for ResizeGuard<'_> {
     fn drop(&mut self) {
@@ -758,45 +607,36 @@ impl HashStorage {
         decentralized_counters: bool,
         read_concurrency: bool,
     ) -> Self {
-        let locks = match write_concurrency {
-            WriteConcurrency::Disabled if decentralized_counters => NLOCKS_WITH_ITEM_COUNTERS,
+        let nlocks = match write_concurrency {
             WriteConcurrency::Disabled => 1,
             WriteConcurrency::Enabled | WriteConcurrency::Auto => 64,
             WriteConcurrency::Fixed(count) => {
-                let count = count.max(if decentralized_counters {
-                    NLOCKS_WITH_ITEM_COUNTERS
-                } else {
-                    64
-                });
+                let count = count.max(NLOCKS_WITH_ITEM_COUNTERS);
                 1 << (usize::BITS - count.leading_zeros() - 1)
             }
         };
+        let mut segtab = Segtab::new();
         let mut initial_slots = FIRST_SEGMENT;
-        while locks > initial_slots {
+        while nlocks > initial_slots {
+            segtab.alloc_seg(initial_slots);
             initial_slots += EXT_SEGMENT;
         }
-        Self {
-            stripes: (0..locks)
-                .map(|stripe| {
-                    Stripe::new(
-                        stripe_bucket_count_in(0, initial_slots, stripe, locks),
-                        locks,
-                        write_concurrency != WriteConcurrency::Disabled,
-                        read_concurrency,
-                    )
-                })
-                .collect(),
-            nlocks: locks,
-            lock_shift: locks.trailing_zeros(),
+        let table = Self {
+            segtab,
+            locks: HashLocks::new(nlocks, read_concurrency),
             counters: FlxCtr::new(decentralized_counters, 2),
-            nactive: AtomicUsize::new(FIRST_SEGMENT),
-            szm: AtomicUsize::new(FIRST_SEGMENT - 1),
+            nactive: AtomicUsize::new(initial_slots),
+            szm: AtomicUsize::new(initial_slots.next_power_of_two() - 1),
             nslots: AtomicUsize::new(initial_slots),
             initial_slots,
-            auto_lock_count: AtomicUsize::new(locks),
+            lock_array_resize_state: (write_concurrency == WriteConcurrency::Auto)
+                .then(|| Arc::new(AtomicU8::new(RESIZE_NORMAL))),
+            shrink_limit: AtomicUsize::new(0),
             is_resizing: AtomicBool::new(false),
             fixdel: FixedDeletions::new(),
-        }
+        };
+        table.calc_shrink_limit(initial_slots);
+        table
     }
 
     /// Port of erts/emulator/beam/erl_db_hash.c (hash_to_ix), OTP-29.1.1.
@@ -814,12 +654,57 @@ impl HashStorage {
     /// Port of erts/emulator/beam/erl_db_hash.c, OTP-29.1.1.
     #[inline]
     fn make_hash(term: Term) -> u64 {
-        ets_hash(term) >> 1
+        ets_hash(term)
     }
 
     /// Port of erts/emulator/beam/erl_db_hash.c, OTP-29.1.1.
     pub(super) fn lock_count(&self) -> usize {
-        self.auto_lock_count.load(Ordering::Relaxed)
+        self.locks.count()
+    }
+
+    pub(super) fn lock_array_is_frequent_read(&self) -> bool {
+        self.locks.is_frequent_read()
+    }
+
+    pub(super) fn extended_segment_words(&self) -> usize {
+        self.nslots.load(Ordering::Relaxed) - FIRST_SEGMENT + self.segtab.ext_segtab_words()
+    }
+
+    pub(super) fn lock_array_resize_state(&self) -> Option<Arc<AtomicU8>> {
+        self.lock_array_resize_state.clone()
+    }
+
+    // Port of erts/emulator/beam/erl_db_hash.c (db_hash_adapt_number_of_locks), OTP-29.1.1.
+    pub(super) fn adapt_number_of_locks(
+        &mut self,
+        fixed: bool,
+        read_concurrency: bool,
+    ) -> Option<HashLocks> {
+        let state = self
+            .lock_array_resize_state
+            .as_ref()
+            .expect("auto hash table");
+        let nlocks = self.locks.count();
+        let count = match state.load(Ordering::Relaxed) {
+            RESIZE_NORMAL => return None,
+            _ if fixed => None,
+            RESIZE_GROW if self.nactive() >= 2 * nlocks => Some(2 * nlocks),
+            RESIZE_SHRINK => Some(nlocks / 2),
+            RESIZE_GROW => {
+                self.locks.reset_stats();
+                None
+            }
+            _ => unreachable!("invalid ETS hash lock resize state"),
+        };
+        let old = count.map(|count| {
+            debug_assert!((NLOCKS_WITH_ITEM_COUNTERS..=LCK_AUTO_MAX_LOCKS).contains(&count));
+            self.locks.replace(count, read_concurrency)
+        });
+        if old.is_some() {
+            self.calc_shrink_limit(self.nslots.load(Ordering::Relaxed));
+        }
+        state.store(RESIZE_NORMAL, Ordering::Relaxed);
+        old
     }
 
     #[inline]
@@ -864,25 +749,14 @@ impl HashStorage {
     // Port of erts/emulator/beam/erl_db_hash.c (ADD_NITEMS), OTP-29.1.1.
     #[inline(always)]
     pub(super) fn add_items(&self, hval: u64, delta: isize) {
-        if self.is_decentralized_ctrs() {
-            let counter = &self.stripes[hval as usize % NLOCKS_WITH_ITEM_COUNTERS].nitems;
-            counter.fetch_add(delta, Ordering::Relaxed);
-        }
-        self.counters.add(NITEMS_COUNTER_ID, delta);
+        add_nitems(&self.counters, &self.locks, hval, delta);
     }
 
     /// `NITEMS_ESTIMATE`.
     // Port of erts/emulator/beam/erl_db_hash.c (NITEMS_ESTIMATE), OTP-29.1.1.
     #[inline]
     fn estimated_items(&self, hval: u64) -> isize {
-        if self.is_decentralized_ctrs() {
-            self.stripes[hval as usize % NLOCKS_WITH_ITEM_COUNTERS]
-                .nitems
-                .load(Ordering::Relaxed)
-                * NLOCKS_WITH_ITEM_COUNTERS as isize
-        } else {
-            self.counters.read_centralized(NITEMS_COUNTER_ID)
-        }
+        nitems_estimate(&self.counters, &self.locks, hval)
     }
 
     #[inline]
@@ -890,75 +764,40 @@ impl HashStorage {
         self.nactive.load(Ordering::Acquire)
     }
 
-    /// Port of erts/emulator/beam/erl_db_hash.c, OTP-29.1.1.
-    #[inline]
-    fn stripe_index(&self, slot: usize) -> usize {
-        slot & (self.nlocks - 1)
-    }
-
     #[inline]
     fn segment_bucket_mut(&mut self, slot: usize) -> &mut HashBucket {
-        &mut self.stripes[self.stripe_index(slot)].buckets.get_mut()[slot >> self.lock_shift]
+        self.segtab.bucket_exclusive(slot)
     }
 
     /// Hold the bucket's hash stripe while its borrowed terms are consumed.
     // Port of erts/emulator/beam/erl_db_hash.c (RLOCK_HASH), OTP-29.1.1.
     fn with_bucket<R>(&self, slot: usize, visit: impl FnOnce(&HashBucket) -> R) -> Option<R> {
-        let stripe = &self.stripes[self.stripe_index(slot)];
-        let buckets = stripe.buckets.read();
-        (slot < self.nactive()).then(|| visit(&buckets[slot >> self.lock_shift]))
+        let lock = self.locks.read(slot);
+        (slot < self.nactive()).then(|| visit(self.segtab.bucket(slot, &lock)))
     }
 
     /// `WLOCK_HASH` then `db_lookup_dbterm_hash` on a fine-locked table. The stripe stays
     /// locked in `lck` until the caller drops it after [`HashDbHandle::finalize`].
     // Port of erts/emulator/beam/erl_db_hash.c (db_lookup_dbterm_hash), OTP-29.1.1.
     #[inline(always)]
-    pub(super) fn db_lookup_dbterm_shared<'s: 'l, 'l>(
+    pub(super) fn db_lookup_dbterm_shared<'s: 'l, 'l, H: HeapAlloc>(
         &'s self,
-        lck: &'l mut Option<StripeWriteGuard<'s>>,
+        lck: &'l mut Option<HashWriteLock<'s>>,
         key: Term,
         default: Option<Term>,
         options: &TableOptions,
         fixed: &'l AtomicUsize,
+        heap: &mut H,
     ) -> Result<Option<HashDbHandle<'l>>, EtsError> {
         let hash = ets_hash(key);
-        let hvalue = hash >> 1;
-        loop {
-            let slot = self.slot_index(hvalue);
-            let guard = self.stripes[self.stripe_index(slot)].buckets.write();
-            if self.slot_index(hvalue) == slot {
-                let buckets = lck.insert(guard);
-                return db_lookup_dbterm_hash(
-                    &mut buckets[slot >> self.lock_shift],
-                    key,
-                    hash,
-                    slot,
-                    options,
-                    default,
-                    fixed,
-                    &self.fixdel,
-                    &self.counters,
-                );
-            }
-        }
-    }
-
-    /// `db_lookup_dbterm_hash` under the table write lock.
-    // Port of erts/emulator/beam/erl_db_hash.c (db_lookup_dbterm_hash), OTP-29.1.1.
-    #[inline(always)]
-    pub(super) fn db_lookup_dbterm<'l>(
-        &'l mut self,
-        key: Term,
-        default: Option<Term>,
-        options: &TableOptions,
-        fixed: &'l AtomicUsize,
-    ) -> Result<Option<HashDbHandle<'l>>, EtsError> {
-        let hash = ets_hash(key);
-        let slot = self.slot_index(hash >> 1);
-        let stripe = self.stripe_index(slot);
-        let bucket = &mut self.stripes[stripe].buckets.get_mut()[slot >> self.lock_shift];
+        let guard = lck.insert(self.locks.write(
+            hash as usize,
+            self.lock_array_resize_state.as_deref(),
+            || fixed.load(Ordering::Acquire) != 0,
+        ));
+        let slot = self.slot_index(hash);
         db_lookup_dbterm_hash(
-            bucket,
+            self.segtab.bucket_mut(slot, guard),
             key,
             hash,
             slot,
@@ -967,23 +806,54 @@ impl HashStorage {
             fixed,
             &self.fixdel,
             &self.counters,
+            &self.locks,
+            heap,
+        )
+    }
+
+    /// `db_lookup_dbterm_hash` under the table write lock.
+    // Port of erts/emulator/beam/erl_db_hash.c (db_lookup_dbterm_hash), OTP-29.1.1.
+    #[inline(always)]
+    pub(super) fn db_lookup_dbterm<'l, H: HeapAlloc>(
+        &'l mut self,
+        key: Term,
+        default: Option<Term>,
+        options: &TableOptions,
+        fixed: &'l AtomicUsize,
+        heap: &mut H,
+    ) -> Result<Option<HashDbHandle<'l>>, EtsError> {
+        let hash = ets_hash(key);
+        let slot = self.slot_index(hash);
+        db_lookup_dbterm_hash(
+            self.segtab.bucket_exclusive(slot),
+            key,
+            hash,
+            slot,
+            options,
+            default,
+            fixed,
+            &self.fixdel,
+            &self.counters,
+            &self.locks,
+            heap,
         )
     }
 
     /// The tail of `db_finalize_dbterm_hash` after `WUNLOCK_HASH` on a fine-locked table.
     // Port of erts/emulator/beam/erl_db_hash.c (db_finalize_dbterm_hash), OTP-29.1.1.
     #[inline(always)]
-    pub(super) fn db_finalize_dbterm_shared(&self, finalized: HashDbFinalized, fixed: bool) {
-        if finalized.items != 0 {
-            self.add_items(finalized.hash, finalized.items);
-        }
+    pub(super) fn db_finalize_dbterm_shared(
+        &self,
+        finalized: HashDbFinalized,
+        fixed: &AtomicUsize,
+    ) {
         if finalized.grow {
-            self.grow_after_insert(finalized.hash, fixed);
+            self.grow_after_insert(finalized.nitems, fixed);
         } else if finalized.shrink {
-            self.shrink_after_delete_shared(self.estimated_items(finalized.hash), fixed);
+            self.shrink_after_delete_shared(finalized.nitems, fixed);
         }
         if let Some(node) = finalized.free {
-            self.add_object_memory(-(node.db_size_words() as isize));
+            free_term(&self.counters, node);
         }
     }
 
@@ -993,19 +863,16 @@ impl HashStorage {
     pub(super) fn db_finalize_dbterm(
         &mut self,
         finalized: HashDbFinalized,
-        fixed: bool,
+        fixed: &AtomicUsize,
         keypos: usize,
     ) {
-        if finalized.items != 0 {
-            self.add_items(finalized.hash, finalized.items);
-        }
         if finalized.grow {
-            self.maybe_grow(fixed, keypos);
+            self.maybe_grow(fixed.load(Ordering::Acquire) != 0, keypos);
         } else if finalized.shrink {
-            self.shrink_after_delete(keypos, fixed);
+            self.shrink_after_delete(keypos, fixed.load(Ordering::Acquire) != 0);
         }
         if let Some(node) = finalized.free {
-            self.add_object_memory(-(node.db_size_words() as isize));
+            free_term(&self.counters, node);
         }
     }
 
@@ -1014,17 +881,16 @@ impl HashStorage {
     fn with_hash_bucket_mut<R>(
         &self,
         hvalue: u64,
+        fixed: &AtomicUsize,
         visit: impl FnOnce(usize, &mut HashBucket) -> R,
     ) -> R {
-        let mut visit = Some(visit);
-        loop {
-            let slot = self.slot_index(hvalue);
-            let stripe = &self.stripes[self.stripe_index(slot)];
-            let mut buckets = stripe.buckets.write();
-            if self.slot_index(hvalue) == slot {
-                return visit.take().unwrap()(slot, &mut buckets[slot >> self.lock_shift]);
-            }
-        }
+        let mut lock = self.locks.write(
+            hvalue as usize,
+            self.lock_array_resize_state.as_deref(),
+            || fixed.load(Ordering::Acquire) != 0,
+        );
+        let slot = self.slot_index(hvalue);
+        visit(slot, self.segtab.bucket_mut(slot, &mut lock))
     }
 
     /// Insert a prepared object under its hash stripe.
@@ -1034,19 +900,22 @@ impl HashStorage {
         hash: u64,
         table_type: TableType,
         keypos: usize,
-        fixed: bool,
+        fixed: &AtomicUsize,
         new_only: bool,
     ) -> bool {
-        let hvalue = hash >> 1;
-        object.prefix.set_hvalue(hvalue);
-        let (accepted, added, memory_delta, _) = self
-            .with_hash_bucket_mut(hvalue, |_slot, bucket| {
-                put_in_bucket(bucket, object, table_type, keypos, new_only)
+        object.prefix.set_hvalue(hash);
+        let (accepted, nitems) = self.with_hash_bucket_mut(hash, fixed, |_slot, bucket| {
+            let (accepted, added, memory_delta, _) =
+                put_in_bucket(bucket, object, table_type, keypos, new_only);
+            self.add_object_memory(memory_delta);
+            let nitems = added.then(|| {
+                self.add_items(hash, 1);
+                self.estimated_items(hash)
             });
-        self.add_object_memory(memory_delta);
-        if added {
-            self.add_items(hash, 1);
-            self.grow_after_insert(hash, fixed);
+            (accepted, nitems)
+        });
+        if let Some(nitems) = nitems {
+            self.grow_after_insert(nitems, fixed);
         }
         accepted
     }
@@ -1060,16 +929,20 @@ impl HashStorage {
         key: Term,
         hash: u64,
         options: SourceInsertOptions,
+        fixed: &AtomicUsize,
     ) -> Result<bool, EtsError> {
-        let hvalue = hash >> 1;
-        let (accepted, added, memory_delta, _) = self
-            .with_hash_bucket_mut(hvalue, |_slot, bucket| {
-                put_term_in_bucket(bucket, term, key, hvalue, options)
-            })?;
-        self.add_object_memory(memory_delta);
-        if added {
-            self.add_items(hash, 1);
-            self.grow_after_insert(hash, options.fixed);
+        let (accepted, nitems) = self.with_hash_bucket_mut(hash, fixed, |_slot, bucket| {
+            let (accepted, added, memory_delta, _) =
+                put_term_in_bucket(bucket, term, key, hash, options)?;
+            self.add_object_memory(memory_delta);
+            let nitems = added.then(|| {
+                self.add_items(hash, 1);
+                self.estimated_items(hash)
+            });
+            Ok::<_, EtsError>((accepted, nitems))
+        })?;
+        if let Some(nitems) = nitems {
+            self.grow_after_insert(nitems, fixed);
         }
         Ok(accepted)
     }
@@ -1083,12 +956,10 @@ impl HashStorage {
         hash: u64,
         options: SourceInsertOptions,
     ) -> Result<bool, EtsError> {
-        let hvalue = hash >> 1;
-        let slot = self.slot_index(hvalue);
-        let stripe = self.stripe_index(slot);
-        let bucket = &mut self.stripes[stripe].buckets.get_mut()[slot >> self.lock_shift];
+        let slot = self.slot_index(hash);
+        let bucket = self.segtab.bucket_exclusive(slot);
         let (accepted, added, memory_delta, _) =
-            put_term_in_bucket(bucket, term, key, hvalue, options)?;
+            put_term_in_bucket(bucket, term, key, hash, options)?;
         self.add_object_memory(memory_delta);
         if added {
             self.add_items(hash, 1);
@@ -1108,9 +979,8 @@ impl HashStorage {
         fixed: bool,
         new_only: bool,
     ) -> bool {
-        let hvalue = hash >> 1;
-        object.prefix.set_hvalue(hvalue);
-        let slot = self.slot_index(hvalue);
+        object.prefix.set_hvalue(hash);
+        let slot = self.slot_index(hash);
         let (accepted, added, memory_delta, _) = put_in_bucket(
             self.segment_bucket_mut(slot),
             object,
@@ -1136,9 +1006,8 @@ impl HashStorage {
         fixed: bool,
         new_only: bool,
     ) -> (bool, usize) {
-        let hvalue = hash >> 1;
-        object.prefix.set_hvalue(hvalue);
-        let slot = self.slot_index(hvalue);
+        object.prefix.set_hvalue(hash);
+        let slot = self.slot_index(hash);
         let (accepted, added, memory_delta, extra_reds) = put_in_bucket(
             self.segment_bucket_mut(slot),
             object,
@@ -1155,26 +1024,34 @@ impl HashStorage {
     }
 
     /// Delete all objects at a key while holding its write stripe.
-    pub(super) fn delete_key_shared(&self, key: Term, hash: u64, keypos: usize, fixed: bool) {
-        let (count, memory_delta, free_us) =
-            self.with_hash_bucket_mut(hash >> 1, |slot, bucket| {
-                erase_in_bucket(bucket, hash >> 1, keypos, key, || {
-                    fixed
-                        && add_fixed_deletion(
-                            &self.fixdel,
-                            &self.counters,
-                            slot,
-                            || usize::from(fixed),
-                            0,
-                        )
-                })
+    pub(super) fn delete_key_shared(
+        &self,
+        key: Term,
+        hash: u64,
+        keypos: usize,
+        fixed: &AtomicUsize,
+    ) {
+        let (nitems, free_us) = self.with_hash_bucket_mut(hash, fixed, |slot, bucket| {
+            let (count, free_us) = erase_in_bucket(bucket, hash, keypos, key, || {
+                fixed.load(Ordering::Acquire) != 0
+                    && add_fixed_deletion(
+                        &self.fixdel,
+                        &self.counters,
+                        slot,
+                        || fixed.load(Ordering::Acquire),
+                        0,
+                    )
             });
-        self.add_object_memory(memory_delta);
-        if count != 0 {
-            self.add_items(hash, -count);
-            self.shrink_after_delete_shared(self.estimated_items(hash), fixed);
+            let nitems = (count != 0).then(|| {
+                self.add_items(hash, -count);
+                self.estimated_items(hash)
+            });
+            (nitems, free_us)
+        });
+        if let Some(nitems) = nitems {
+            self.shrink_after_delete_shared(nitems, fixed);
         }
-        free_term_list(free_us);
+        free_term_list(&self.counters, free_us);
     }
 
     /// `delete_key_shared` for a table without fine-grained locks, which the caller owns.
@@ -1186,17 +1063,13 @@ impl HashStorage {
         keypos: usize,
         fixed: bool,
     ) {
-        let slot = self.slot_index(hash >> 1);
+        let slot = self.slot_index(hash);
         let fixdel = &self.fixdel;
         let counters = &self.counters;
-        let nlocks = self.nlocks;
-        let lock_shift = self.lock_shift;
-        let bucket = &mut self.stripes[slot & (nlocks - 1)].buckets.get_mut()[slot >> lock_shift];
-        let (count, memory_delta, free_us) =
-            erase_in_bucket(bucket, hash >> 1, keypos, key, || {
-                fixed && add_fixed_deletion(fixdel, counters, slot, || usize::from(fixed), 0)
-            });
-        self.add_object_memory(memory_delta);
+        let bucket = self.segtab.bucket_exclusive(slot);
+        let (count, free_us) = erase_in_bucket(bucket, hash, keypos, key, || {
+            fixed && add_fixed_deletion(fixdel, counters, slot, || usize::from(fixed), 0)
+        });
         if count != 0 {
             self.add_items(hash, -count);
             // Port of erts/emulator/beam/erl_db_hash.c (try_shrink/shrink), OTP-29.1.1.
@@ -1210,7 +1083,7 @@ impl HashStorage {
                 }
             }
         }
-        free_term_list(free_us);
+        free_term_list(&self.counters, free_us);
     }
 
     pub(super) fn delete_object_shared(
@@ -1220,24 +1093,29 @@ impl HashStorage {
         keypos: usize,
         object: Term,
         table_type: TableType,
-        fixed: bool,
+        fixed: &AtomicUsize,
     ) {
-        let (count, memory_delta) = self.with_hash_bucket_mut(hash >> 1, |slot, bucket| {
-            erase_object_in_bucket(bucket, hash >> 1, keypos, key, object, table_type, || {
-                fixed
-                    && add_fixed_deletion(
-                        &self.fixdel,
-                        &self.counters,
-                        slot,
-                        || usize::from(fixed),
-                        0,
-                    )
-            })
+        let (nitems, memory_delta) = self.with_hash_bucket_mut(hash, fixed, |slot, bucket| {
+            let (count, memory_delta) =
+                erase_object_in_bucket(bucket, hash, keypos, key, object, table_type, || {
+                    fixed.load(Ordering::Acquire) != 0
+                        && add_fixed_deletion(
+                            &self.fixdel,
+                            &self.counters,
+                            slot,
+                            || fixed.load(Ordering::Acquire),
+                            0,
+                        )
+                });
+            let nitems = (count != 0).then(|| {
+                self.add_items(hash, -count);
+                self.estimated_items(hash)
+            });
+            (nitems, memory_delta)
         });
         self.add_object_memory(memory_delta);
-        if count != 0 {
-            self.add_items(hash, -count);
-            self.shrink_after_delete_shared(self.estimated_items(hash), fixed);
+        if let Some(nitems) = nitems {
+            self.shrink_after_delete_shared(nitems, fixed);
         }
     }
 
@@ -1251,14 +1129,12 @@ impl HashStorage {
         table_type: TableType,
         fixed: bool,
     ) {
-        let slot = self.slot_index(hash >> 1);
+        let slot = self.slot_index(hash);
         let fixdel = &self.fixdel;
         let counters = &self.counters;
-        let nlocks = self.nlocks;
-        let lock_shift = self.lock_shift;
-        let bucket = &mut self.stripes[slot & (nlocks - 1)].buckets.get_mut()[slot >> lock_shift];
+        let bucket = self.segtab.bucket_exclusive(slot);
         let (count, memory_delta) =
-            erase_object_in_bucket(bucket, hash >> 1, keypos, key, object, table_type, || {
+            erase_object_in_bucket(bucket, hash, keypos, key, object, table_type, || {
                 fixed && add_fixed_deletion(fixdel, counters, slot, || usize::from(fixed), 0)
             });
         self.add_object_memory(memory_delta);
@@ -1274,26 +1150,31 @@ impl HashStorage {
         hash: u64,
         keypos: usize,
         table_type: TableType,
-        fixed: bool,
+        fixed: &AtomicUsize,
         dst: &mut H,
     ) -> Result<Vec<Term>, EtsError> {
-        let (values, count, memory_delta) =
-            self.with_hash_bucket_mut(hash >> 1, |slot, bucket| {
-                take_in_bucket(bucket, hash >> 1, keypos, key, table_type, dst, || {
-                    fixed
-                        && add_fixed_deletion(
-                            &self.fixdel,
-                            &self.counters,
-                            slot,
-                            || usize::from(fixed),
-                            0,
-                        )
-                })
+        let (values, nitems, memory_delta) =
+            self.with_hash_bucket_mut(hash, fixed, |slot, bucket| {
+                let (values, count, memory_delta) =
+                    take_in_bucket(bucket, hash, keypos, key, table_type, dst, || {
+                        fixed.load(Ordering::Acquire) != 0
+                            && add_fixed_deletion(
+                                &self.fixdel,
+                                &self.counters,
+                                slot,
+                                || fixed.load(Ordering::Acquire),
+                                0,
+                            )
+                    })?;
+                let nitems = (count != 0).then(|| {
+                    self.add_items(hash, -count);
+                    self.estimated_items(hash)
+                });
+                Ok::<_, EtsError>((values, nitems, memory_delta))
             })?;
         self.add_object_memory(memory_delta);
-        if count != 0 {
-            self.add_items(hash, -count);
-            self.shrink_after_delete_shared(self.estimated_items(hash), fixed);
+        if let Some(nitems) = nitems {
+            self.shrink_after_delete_shared(nitems, fixed);
         }
         Ok(values)
     }
@@ -1308,14 +1189,12 @@ impl HashStorage {
         fixed: bool,
         dst: &mut H,
     ) -> Result<Vec<Term>, EtsError> {
-        let slot = self.slot_index(hash >> 1);
+        let slot = self.slot_index(hash);
         let fixdel = &self.fixdel;
         let counters = &self.counters;
-        let nlocks = self.nlocks;
-        let lock_shift = self.lock_shift;
-        let bucket = &mut self.stripes[slot & (nlocks - 1)].buckets.get_mut()[slot >> lock_shift];
+        let bucket = self.segtab.bucket_exclusive(slot);
         let (values, count, memory_delta) =
-            take_in_bucket(bucket, hash >> 1, keypos, key, table_type, dst, || {
+            take_in_bucket(bucket, hash, keypos, key, table_type, dst, || {
                 fixed && add_fixed_deletion(fixdel, counters, slot, || usize::from(fixed), 0)
             })?;
         self.add_object_memory(memory_delta);
@@ -1326,77 +1205,63 @@ impl HashStorage {
         Ok(values)
     }
 
-    fn shrink_after_delete_shared(&self, nitems: isize, fixed: bool) {
+    fn shrink_after_delete_shared(&self, nitems: isize, fixed: &AtomicUsize) {
         // Port of erts/emulator/beam/erl_db_hash.c (try_shrink), OTP-29.1.1.
-        if nitems >= self.shrink_limit() as isize {
+        if nitems >= self.shrink_limit() as isize || fixed.load(Ordering::Acquire) != 0 {
             return;
         }
-        let Some(_resize) = self.begin_resizing() else {
-            return;
-        };
         for _ in 0..5 {
-            let nslots = self.nslots.load(Ordering::Relaxed);
-            if nitems >= ((nslots.saturating_sub(EXT_SEGMENT)) / 2) as isize {
+            let Some(resize) = self.begin_resizing() else {
                 break;
-            }
+            };
             let old_active = self.nactive();
-            if old_active <= FIRST_SEGMENT {
+            if nitems >= self.shrink_limit() as isize {
                 break;
             }
             let source = old_active - 1;
             let low_mask = self.szm.load(Ordering::Relaxed) >> 1;
             let destination = source & low_mask;
-            let stripe_index = self.stripe_index(source);
-            debug_assert_eq!(stripe_index, self.stripe_index(destination));
-            let mut buckets = self.stripes[stripe_index].buckets.write();
-            if self.nactive() != old_active {
-                drop(buckets);
+            let mut lock =
+                self.locks
+                    .write(destination, self.lock_array_resize_state.as_deref(), || {
+                        fixed.load(Ordering::Acquire) != 0
+                    });
+            if fixed.load(Ordering::Acquire) != 0 {
                 break;
             }
-            if fixed {
-                drop(buckets);
-                break;
-            }
+            let source_head = self.segtab.bucket_mut(source, &mut lock).head.take();
             self.nactive.store(source, Ordering::Release);
             if destination == 0 {
                 self.szm.store(low_mask, Ordering::Release);
             }
-            let source_index = source >> self.lock_shift;
-            let destination_index = destination >> self.lock_shift;
-            let mut source_head = buckets[source_index].head.take();
-            let mut memory_delta = 0;
-            if let Some(mut head) = source_head.take() {
-                let mut tail = &mut head;
-                while tail.prefix.next.is_some() {
-                    tail = tail.prefix.next.as_mut().unwrap();
-                }
-                tail.prefix.next = buckets[destination_index].head.take();
-                (buckets[destination_index].head, memory_delta) = purge_pseudo_deleted(Some(head));
-            }
-            drop(buckets);
-            self.add_object_memory(memory_delta);
-            if nslots - source >= EXT_SEGMENT {
-                let new_slots = self.nslots.fetch_sub(EXT_SEGMENT, Ordering::Relaxed) - EXT_SEGMENT;
-                for (index, stripe) in self.stripes.iter().enumerate() {
-                    stripe.buckets.write().shrink_to(stripe_bucket_count_before(
-                        new_slots,
-                        index,
-                        self.nlocks,
-                    ));
-                }
+            let nslots = self.nslots.load(Ordering::Relaxed);
+            let removed = (nslots - source >= EXT_SEGMENT).then(|| {
+                let removed = self.segtab.remove_seg_resizing(nslots, &resize);
+                self.set_nslots(nslots - EXT_SEGMENT);
+                removed
+            });
+            drop(resize);
+            join_bucket(
+                &self.counters,
+                source_head,
+                self.segtab.bucket_mut(destination, &mut lock),
+            );
+            drop(lock);
+            if let Some(removed) = removed {
+                removed.dealloc(true);
             }
         }
     }
 
     // Port of erts/emulator/beam/erl_db_hash.c (grow), OTP-29.1.1.
-    fn grow_after_insert(&self, hash: u64, fixed: bool) {
-        if fixed {
+    fn grow_after_insert(&self, nitems: isize, fixed: &AtomicUsize) {
+        if fixed.load(Ordering::Acquire) != 0 {
             return;
         }
         // Port of erts/emulator/beam/erl_db_hash.c (db_finalize_dbterm_hash and the
         // `loop_limit` of grow), OTP-29.1.1.
         for _ in 0..5 {
-            if self.estimated_items(hash) <= self.nactive() as isize || !self.grow_one(hash) {
+            if nitems <= self.nactive() as isize || !self.grow_one(nitems, fixed) {
                 break;
             }
         }
@@ -1404,25 +1269,18 @@ impl HashStorage {
 
     /// One bucket split; false when another thread is resizing or nothing is left to do.
     // Port of erts/emulator/beam/erl_db_hash.c (grow), OTP-29.1.1.
-    fn grow_one(&self, hash: u64) -> bool {
+    fn grow_one(&self, nitems: isize, fixed: &AtomicUsize) -> bool {
         let Some(resize) = self.begin_resizing() else {
             return false;
         };
-        let nitems = self.estimated_items(hash);
         let old_active = self.nactive();
         if nitems <= old_active as isize {
             return false;
         }
         let old_slots = self.nslots.load(Ordering::Relaxed);
         if old_active == old_slots {
-            let end = old_slots + EXT_SEGMENT;
-            for (index, stripe) in self.stripes.iter().enumerate() {
-                stripe
-                    .buckets
-                    .write()
-                    .extend_range(old_slots, end, index, self.nlocks);
-            }
-            self.nslots.store(end, Ordering::Relaxed);
+            self.segtab.alloc_seg_resizing(old_slots, &resize);
+            self.set_nslots(old_slots + EXT_SEGMENT);
         }
         let old_mask = self.szm.load(Ordering::Relaxed);
         let (source, new_mask) = if old_active <= old_mask {
@@ -1431,19 +1289,15 @@ impl HashStorage {
             (0, (old_mask << 1) | 1)
         };
         let destination = old_active;
-        let source_lock = self.stripe_index(source);
-        let destination_lock = self.stripe_index(destination);
-        let (mut source_buckets, destination_buckets) = if source_lock <= destination_lock {
-            let source_buckets = self.stripes[source_lock].buckets.write();
-            let destination_buckets = (source_lock != destination_lock)
-                .then(|| self.stripes[destination_lock].buckets.write());
-            (source_buckets, destination_buckets)
-        } else {
-            let destination_buckets = self.stripes[destination_lock].buckets.write();
-            let source_buckets = self.stripes[source_lock].buckets.write();
-            (source_buckets, Some(destination_buckets))
-        };
+        let mut lock = self
+            .locks
+            .write(source, self.lock_array_resize_state.as_deref(), || {
+                fixed.load(Ordering::Acquire) != 0
+            });
 
+        if fixed.load(Ordering::Acquire) != 0 {
+            return false;
+        }
         // The routing change and the split share the same write-lock scope.
         self.nactive.store(old_active + 1, Ordering::Relaxed);
         if source == 0 {
@@ -1451,24 +1305,8 @@ impl HashStorage {
         }
         drop(resize);
 
-        let source_index = source >> self.lock_shift;
-        let destination_index = destination >> self.lock_shift;
-        if let Some(mut destination_buckets) = destination_buckets {
-            split_bucket(
-                &mut source_buckets[source_index],
-                &mut destination_buckets[destination_index],
-                destination,
-                new_mask,
-            );
-        } else {
-            let (keep, moved) = split_bucket_chain(
-                source_buckets[source_index].head.take(),
-                destination,
-                new_mask,
-            );
-            source_buckets[source_index].head = keep;
-            source_buckets[destination_index].head = moved;
-        }
+        let (from, to) = self.segtab.bucket_pair_mut(source, destination, &mut lock);
+        split_bucket(&self.counters, from, to, destination, new_mask);
         true
     }
 
@@ -1477,76 +1315,62 @@ impl HashStorage {
         hval: u64,
         visit: impl FnOnce(HashIter<'_>) -> R,
     ) -> R {
-        self.with_objects_hash_at(hval, arinsal_term::current_reader_group(), visit)
+        let lock = self.locks.read(hval as usize);
+        self.with_objects_locked(hval, &lock, visit)
     }
 
     // Port of erts/emulator/beam/erl_db_hash.c (analyze_pattern, RLOCK_HASH), OTP-29.1.1.
     pub(super) fn prefound_slot(&self, keypos: usize, key: Term) -> Option<usize> {
         let hash = Self::make_hash(key);
-        let stripe = &self.stripes[self.stripe_index(hash as usize)];
-        if let StripeBuckets::Plain(buckets) = &stripe.buckets {
-            let slot = self.slot_index(hash);
+        let lock = self.locks.read(hash as usize);
+        let slot = self.slot_index(hash);
+        if self.locks.count() == 1 {
             let mut objects = HashIter {
-                next: buckets[slot >> self.lock_shift].head.as_deref(),
+                next: self.segtab.bucket(slot, &lock).head.as_deref(),
             };
             return objects
                 .any(|node| node.prefix.hvalue() == hash && exact_key(node.key(keypos), key))
                 .then_some(slot);
         }
-        let _guard = stripe.buckets.read();
-        Some(self.slot_index(hash))
+        Some(slot)
     }
 
     /// `with_objects_hash` in reader group `group`.
     #[inline]
     pub(super) fn with_objects_hash_at<R>(
         &self,
-        hval: u64,
+        hvalue: u64,
         group: usize,
         visit: impl FnOnce(HashIter<'_>) -> R,
     ) -> R {
-        let hvalue = hval >> 1;
-        // Port of erts/emulator/beam/erl_db_hash.c (db_get_hash, RLOCK_HASH), OTP-29.1.1:
-        // without fine-grained locking, the caller's table lock keeps the hash directory
-        // stable, so lookup computes its slot once and reads the bucket without a stripe lock.
-        if matches!(self.stripes[0].buckets, StripeBuckets::Plain(_)) {
-            let slot = self.slot_index(hvalue);
-            let stripe = &self.stripes[self.stripe_index(slot)];
-            let StripeBuckets::Plain(buckets) = &stripe.buckets else {
-                unreachable!("all hash stripes use the same lock mode");
-            };
-            return visit(HashIter {
-                next: buckets[slot >> self.lock_shift].head.as_deref(),
-            });
-        }
-        loop {
-            let slot = self.slot_index(hvalue);
-            let stripe = &self.stripes[self.stripe_index(slot)];
-            let buckets = stripe.buckets.read_at(group);
-            if self.slot_index(hvalue) == slot {
-                return visit(HashIter {
-                    next: buckets[slot >> self.lock_shift].head.as_deref(),
-                });
-            }
-        }
+        let lock = self.locks.read_at(hvalue as usize, group);
+        self.with_objects_locked(hvalue, &lock, visit)
+    }
+
+    // Port of erts/emulator/beam/erl_db_hash.c (db_get_hash, RLOCK_HASH), OTP-29.1.1.
+    #[inline(always)]
+    fn with_objects_locked<R>(
+        &self,
+        hvalue: u64,
+        lock: &HashReadLock<'_>,
+        visit: impl FnOnce(HashIter<'_>) -> R,
+    ) -> R {
+        let slot = self.slot_index(hvalue);
+        visit(HashIter {
+            next: self.segtab.bucket(slot, lock).head.as_deref(),
+        })
     }
 
     pub(super) fn with_raw_objects_hash<R>(
         &self,
-        hval: u64,
+        hvalue: u64,
         visit: impl FnOnce(RawHashIter<'_>) -> R,
     ) -> R {
-        let hvalue = hval >> 1;
-        loop {
-            let slot = self.slot_index(hvalue);
-            let stripe = &self.stripes[self.stripe_index(slot)];
-            let buckets = stripe.buckets.read();
-            if self.slot_index(hvalue) == slot {
-                return visit(RawHashIter {
-                    next: buckets[slot >> self.lock_shift].head.as_deref(),
-                });
-            }
-        }
+        let lock = self.locks.read(hvalue as usize);
+        let slot = self.slot_index(hvalue);
+        visit(RawHashIter {
+            next: self.segtab.bucket(slot, &lock).head.as_deref(),
+        })
     }
 
     pub(super) fn try_for_each_value<E>(
@@ -1628,7 +1452,7 @@ impl HashStorage {
     ///
     /// Port of erts/emulator/beam/erl_db_hash.c, OTP-29.1.1.
     pub(super) fn raw_next(&self, key: Term, keypos: usize) -> Result<Option<Term>, EtsError> {
-        let hash = ets_hash(key) >> 1;
+        let hash = ets_hash(key);
         loop {
             let slot = self.slot_index(hash);
             let Some((found, in_slot)) = self.with_bucket(slot, |bucket| {
@@ -1744,16 +1568,42 @@ impl HashStorage {
     /// Free every object and return to the initial single-segment layout.
     // Port of erts/emulator/beam/erl_db_hash.c (db_delete_all_objects_hash:
     // db_free_table_continue_hash + db_create_hash), OTP-29.1.1.
-    pub(super) fn clear_buckets(&mut self) {
+    pub(super) fn clear_buckets(&mut self, read_concurrency: bool) {
         let fixdel_count = self.fixdel.clear();
         self.add_object_memory(-(fixdel_count as isize) * FIXDEL_SIZE_WORDS);
-        for stripe in self.stripes.iter_mut() {
-            stripe.buckets.get_mut().reset();
-            stripe.nitems.store(0, Ordering::Relaxed);
+        let mut nslots = self.nslots.load(Ordering::Relaxed);
+        while nslots > self.initial_slots {
+            self.segtab.remove_seg(nslots).dealloc(false);
+            nslots -= EXT_SEGMENT;
         }
-        self.nactive.store(FIRST_SEGMENT, Ordering::Release);
-        self.szm.store(FIRST_SEGMENT - 1, Ordering::Release);
-        self.nslots.store(self.initial_slots, Ordering::Release);
+        for slot in 0..self.initial_slots {
+            self.segtab.bucket_exclusive(slot).head = None;
+        }
+        if self.locks.count() != 1 {
+            for index in 0..NLOCKS_WITH_ITEM_COUNTERS {
+                self.locks
+                    .nitems(index)
+                    .expect("fine locks")
+                    .store(0, Ordering::Relaxed);
+            }
+        }
+        if let Some(state) = &self.lock_array_resize_state {
+            if self.locks.count() > NLOCKS_WITH_ITEM_COUNTERS {
+                drop(
+                    self.locks
+                        .replace(NLOCKS_WITH_ITEM_COUNTERS, read_concurrency),
+                );
+            } else {
+                self.locks.reset_stats();
+            }
+            state.store(RESIZE_NORMAL, Ordering::Relaxed);
+        }
+        self.nactive.store(self.initial_slots, Ordering::Release);
+        self.szm.store(
+            self.initial_slots.next_power_of_two() - 1,
+            Ordering::Release,
+        );
+        self.set_nslots(self.initial_slots);
     }
 
     /// Remove pseudo-deleted nodes once the last table fixation ends.
@@ -1762,10 +1612,15 @@ impl HashStorage {
         HashTableWrite::Exclusive(self).unfix(is_fixed);
     }
 
+    /// Whether the hash table has a pending fixed-deletion chain.
+    pub(super) fn has_fixed_deletions(&self) -> bool {
+        !self.fixdel.is_empty()
+    }
+
     /// Detach all buckets (and, for a table being deleted, the pseudo-deleted list) so they can
     /// be released a few segments at a time, leaving the initial single-segment layout.
     // Port of erts/emulator/beam/erl_db_hash.c (db_free_table_continue_hash), OTP-29.1.1.
-    pub(super) fn take_garbage(&mut self) -> HashGarbage {
+    pub(super) fn take_garbage(&mut self, read_concurrency: bool) -> HashGarbage {
         let nslots = self.nslots.load(Ordering::Relaxed);
         let mut segments = Vec::new();
         let mut start = 0;
@@ -1773,16 +1628,13 @@ impl HashStorage {
         while start < nslots {
             let mut segment = Vec::with_capacity(end - start);
             for slot in start..end.min(nslots) {
-                let stripe = &mut self.stripes[slot & (self.nlocks - 1)];
-                segment.push(std::mem::take(
-                    &mut stripe.buckets.get_mut()[slot >> self.lock_shift],
-                ));
+                segment.push(std::mem::take(self.segtab.bucket_exclusive(slot)));
             }
             segments.push(segment);
             start = end;
             end += EXT_SEGMENT;
         }
-        self.clear_buckets();
+        self.clear_buckets(read_concurrency);
         HashGarbage { segments }
     }
 
@@ -1820,111 +1672,101 @@ impl HashTableWrite<'_> {
         mut action: impl FnMut(&StoredTerm) -> Result<HashModifyAction, EtsError>,
     ) -> Result<(HashScanEnd, usize), EtsError> {
         let mut changed = 0;
-        let mut removed = 0;
-        let mut memory_delta = 0;
         let mut free_us = None;
-        let mut per_lock = [0isize; NLOCKS_WITH_ITEM_COUNTERS];
         let mut last_pseudo_delete = usize::MAX;
-        let end = self.with_stripes(
-            |mut stripes, nactive, nlocks, lock_shift, fixdel, counters| {
-                match_traverse(from, key_slots, iterations, |traversal| {
-                    stripes.with(traversal.slot & (nlocks - 1), |buckets| {
-                        traversal.stripe(nactive, nlocks, |slot| {
-                            let bucket = &mut buckets[slot >> lock_shift];
-                            let mut visited = 0;
-                            let mut link = &mut bucket.head;
-                            while let Some(node) = link.as_ref() {
-                                if node.prefix.pseudo_deleted() {
-                                    link = &mut link.as_mut().unwrap().prefix.next;
-                                    continue;
-                                }
-                                let callback = action(node)?;
-                                match callback {
-                                    HashModifyAction::Keep => {
-                                        link = &mut link.as_mut().unwrap().prefix.next;
-                                    }
-                                    HashModifyAction::Delete => {
-                                        let mut node =
-                                            link.take().expect("match callback kept current link");
-                                        let hash_value = node.prefix.hvalue();
-                                        let pseudo_delete = fixed_count() > fixated_by_me
-                                            && (slot == last_pseudo_delete
-                                                || add_fixed_deletion(
-                                                    fixdel,
-                                                    counters,
-                                                    slot,
-                                                    &fixed_count,
-                                                    fixated_by_me,
-                                                ));
-                                        if pseudo_delete {
-                                            last_pseudo_delete = slot;
-                                            node.prefix.set_pseudo_deleted(true);
-                                            *link = Some(node);
-                                            link = &mut link.as_mut().unwrap().prefix.next;
-                                        } else {
-                                            memory_delta -= node.db_size_words() as isize;
-                                            *link = node.prefix.next.take();
-                                            node.prefix.next = free_us.take();
-                                            free_us = Some(node);
-                                        }
-                                        per_lock
-                                            [hash_value as usize % NLOCKS_WITH_ITEM_COUNTERS] -= 1;
-                                        removed += 1;
-                                        changed += 1;
-                                    }
-                                    HashModifyAction::Replace(mut replacement) => {
-                                        let mut node =
-                                            link.take().expect("match callback kept current link");
-                                        let old_words = node.db_size_words() as isize;
-                                        let hash_value = node.prefix.hvalue();
-                                        replacement.prefix.set_hvalue(hash_value);
-                                        replacement.prefix.next = node.prefix.next.take();
-                                        memory_delta +=
-                                            replacement.db_size_words() as isize - old_words;
-                                        *link = Some(replacement);
-                                        link = &mut link.as_mut().unwrap().prefix.next;
-                                        changed += 1;
-                                    }
-                                }
-                                visited += 1;
+        let end = self.with_slots(|mut slots, nactive, locks, fixdel, counters| {
+            let nlocks = locks.count();
+            match_traverse(from, key_slots, iterations, |traversal| {
+                let mut buckets = slots.lock(locks, traversal.slot, || fixed_count() != 0);
+                traversal.stripe(nactive, nlocks, |slot| {
+                    let bucket = buckets.bucket(slot);
+                    let mut visited = 0;
+                    let mut link = &mut bucket.head;
+                    while let Some(node) = link.as_ref() {
+                        if node.prefix.pseudo_deleted() {
+                            link = &mut link.as_mut().unwrap().prefix.next;
+                            continue;
+                        }
+                        let callback = action(node)?;
+                        match callback {
+                            HashModifyAction::Keep => {
+                                link = &mut link.as_mut().unwrap().prefix.next;
                             }
-                            Ok((visited, false))
-                        })
-                    })
+                            HashModifyAction::Delete => {
+                                let mut node =
+                                    link.take().expect("match callback kept current link");
+                                let pseudo_delete = fixed_count() > fixated_by_me
+                                    && (slot == last_pseudo_delete
+                                        || add_fixed_deletion(
+                                            fixdel,
+                                            counters,
+                                            slot,
+                                            &fixed_count,
+                                            fixated_by_me,
+                                        ));
+                                if pseudo_delete {
+                                    last_pseudo_delete = slot;
+                                    node.prefix.set_pseudo_deleted(true);
+                                    *link = Some(node);
+                                    link = &mut link.as_mut().unwrap().prefix.next;
+                                } else {
+                                    *link = node.prefix.next.take();
+                                    node.prefix.next = free_us.take();
+                                    free_us = Some(node);
+                                }
+                                if counters.is_decentralized() {
+                                    locks
+                                        .nitems(slot)
+                                        .expect("decentralized hash counters")
+                                        .fetch_sub(1, Ordering::Relaxed);
+                                }
+                                counters.add(NITEMS_COUNTER_ID, -1);
+                                changed += 1;
+                            }
+                            HashModifyAction::Replace(mut replacement) => {
+                                let mut node =
+                                    link.take().expect("match callback kept current link");
+                                let hash_value = node.prefix.hvalue();
+                                replacement.prefix.set_hvalue(hash_value);
+                                replacement.prefix.next = node.prefix.next.take();
+                                counters.add(MEM_COUNTER_ID, replacement.db_size_words() as isize);
+                                free_term(counters, node);
+                                *link = Some(replacement);
+                                link = &mut link.as_mut().unwrap().prefix.next;
+                                changed += 1;
+                            }
+                        }
+                        visited += 1;
+                    }
+                    Ok((visited, false))
                 })
-            },
-        );
-        free_term_list(free_us);
-        let table = self.table();
-        if removed != 0 {
-            table.counters.add(NITEMS_COUNTER_ID, -(removed as isize));
-            if table.is_decentralized_ctrs() {
-                for (index, count) in per_lock.into_iter().enumerate() {
-                    table.stripes[index]
-                        .nitems
-                        .fetch_add(count, Ordering::Relaxed);
-                }
-            }
-        }
-        table.add_object_memory(memory_delta);
+            })
+        });
+        free_term_list(self.as_ref().counters(), free_us);
         Ok((end?, changed))
     }
 
     /// Attempt to shrink after a completed `select_delete` traversal.
     // Port of erts/emulator/beam/erl_db_hash.c (select_delete_on_loop_ended), OTP-29.1.1.
-    pub(super) fn shrink_after_select_delete(&mut self, keypos: usize, fixed: bool, hash: u64) {
+    pub(super) fn shrink_after_select_delete(
+        &mut self,
+        keypos: usize,
+        fixed: &AtomicUsize,
+        hash: u64,
+    ) {
         match self {
             Self::FineLocked(table) => {
                 let nitems = if table.is_decentralized_ctrs() {
-                    let stripe = table.stripe_index(hash as usize);
-                    let _guard = table.stripes[stripe].buckets.read();
+                    let _guard = table.locks.read(hash as usize);
                     table.estimated_items(hash)
                 } else {
                     table.estimated_items(hash)
                 };
                 table.shrink_after_delete_shared(nitems, fixed);
             }
-            Self::Exclusive(table) => table.shrink_after_delete(keypos, fixed),
+            Self::Exclusive(table) => {
+                table.shrink_after_delete(keypos, fixed.load(Ordering::Acquire) != 0)
+            }
         }
     }
 }
@@ -1967,7 +1809,8 @@ impl HashStorage {
 
     /// Visit consecutive buckets assigned to one lock, keeping its read guard until the
     /// traversal leaves that stripe or stops at a bucket boundary.
-    // Port of erts/emulator/beam/erl_db_hash.c (match_traverse, next_slot), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_db_hash.c:1835 (match_traverse), :1973
+    // (match_traverse_continue) and :539 (next_slot), OTP-29.1.1.
     #[inline(always)]
     pub(super) fn match_traverse_read(
         &self,
@@ -1975,23 +1818,70 @@ impl HashStorage {
         key_slots: Option<&[usize]>,
         iterations: isize,
         full: impl Fn() -> bool,
-        mut visit: impl FnMut(&StoredTerm) -> Result<(), EtsError>,
+        mut visit: impl FnMut(&HashNode) -> Result<(), EtsError>,
     ) -> Result<HashScanEnd, EtsError> {
-        match_traverse(from, key_slots, iterations, |traversal| {
-            let buckets = self.stripes[self.stripe_index(traversal.slot)]
-                .buckets
-                .read();
-            traversal.stripe(&self.nactive, self.nlocks, |slot| {
-                let mut visited = 0;
-                for node in (HashIter {
-                    next: buckets[slot >> self.lock_shift].head.as_deref(),
-                }) {
+        let mut end = HashScanEnd {
+            iterations_left: iterations,
+            trap_slot: None,
+            chunk_slot: None,
+        };
+        let mut bound_slots = key_slots.map(<[usize]>::iter);
+        let mut slot = from;
+        if let Some(slots) = &mut bound_slots {
+            let Some(&first) = slots.next() else {
+                return Ok(end);
+            };
+            slot = first;
+        }
+        let nlocks = self.locks.count();
+        let mut lock = self.locks.read(slot);
+        if slot >= self.nactive() {
+            return Err(EtsError::BadArg);
+        }
+
+        loop {
+            let mut current = self.segtab.bucket(slot, &lock).head.as_deref();
+            while let Some(node) = current {
+                if !node.prefix.pseudo_deleted() {
                     visit(node)?;
-                    visited += 1;
+                    end.iterations_left -= 1;
                 }
-                Ok((visited, full()))
-            })
-        })
+                current = node.prefix.next.as_deref();
+            }
+
+            if let Some(slots) = &mut bound_slots {
+                drop(lock);
+                let Some(&next) = slots.next() else {
+                    break;
+                };
+                slot = next;
+                lock = self.locks.read(slot);
+                if slot >= self.nactive() {
+                    return Err(EtsError::BadArg);
+                }
+                continue;
+            }
+
+            // next_slot changes read locks before evaluating the result or reduction limit.
+            slot += nlocks;
+            if slot >= self.nactive() {
+                drop(lock);
+                slot = (slot + 1) & (nlocks - 1);
+                if slot == 0 {
+                    break;
+                }
+                lock = self.locks.read(slot);
+            }
+            if full() {
+                end.chunk_slot = Some(slot);
+                break;
+            }
+            if end.iterations_left <= 0 {
+                end.trap_slot = Some(slot);
+                break;
+            }
+        }
+        Ok(end)
     }
 
     /// First live object of the first non-empty slot at or after `slot`, in traversal order.
@@ -2019,66 +1909,59 @@ impl HashStorage {
         let nactive = self.nactive();
         let nslots = self.nslots.load(Ordering::Relaxed);
         if nactive == nslots {
-            let start = nslots;
-            let end = start + EXT_SEGMENT;
-            for (index, stripe) in self.stripes.iter_mut().enumerate() {
-                stripe
-                    .buckets
-                    .get_mut()
-                    .extend_range(start, end, index, self.nlocks);
-            }
-            self.nslots.fetch_add(EXT_SEGMENT, Ordering::Relaxed);
+            self.segtab.alloc_seg(nslots);
+            self.set_nslots(nslots + EXT_SEGMENT);
         }
     }
 
     /// Port of erts/emulator/beam/erl_db_hash.c (grow), OTP-29.1.1.
     #[inline]
     pub(super) fn maybe_grow(&mut self, fixed: bool, _keypos: usize) {
-        if fixed || self.size() <= self.nactive() {
+        if fixed {
             return;
         }
-        self.ensure_slot();
-        let old_active = self.nactive();
-        let old_mask = self.szm.load(Ordering::Relaxed);
-        let source = if old_active <= old_mask {
-            old_active & (old_mask >> 1)
-        } else {
-            self.szm.store((old_mask << 1) | 1, Ordering::Relaxed);
-            0
-        };
-        let new_slot = old_active;
-        self.nactive.store(old_active + 1, Ordering::Release);
-        let mask = self.szm.load(Ordering::Relaxed);
-        let mut current = self.segment_bucket_mut(source).head.take();
-        if current.is_none() {
-            return;
-        }
-        let mut keep_head = None;
-        let mut moved_head = None;
-        let mut keep_tail = &mut keep_head;
-        let mut moved_tail = &mut moved_head;
-        while let Some(mut node) = current {
-            current = node.prefix.next.take();
-            if node.prefix.hvalue() as usize & mask == new_slot {
-                *moved_tail = Some(node);
-                moved_tail = &mut moved_tail.as_mut().unwrap().prefix.next;
-            } else {
-                *keep_tail = Some(node);
-                keep_tail = &mut keep_tail.as_mut().unwrap().prefix.next;
+        let nitems = self.size();
+        for _ in 0..5 {
+            let old_active = self.nactive();
+            if nitems <= old_active {
+                break;
             }
+            self.ensure_slot();
+            let old_mask = self.szm.load(Ordering::Relaxed);
+            let (source, mask) = if old_active <= old_mask {
+                (old_active & (old_mask >> 1), old_mask)
+            } else {
+                (0, (old_mask << 1) | 1)
+            };
+            self.nactive.store(old_active + 1, Ordering::Release);
+            if source == 0 {
+                self.szm.store(mask, Ordering::Release);
+            }
+            let (from, to) = self.segtab.bucket_pair_exclusive(source, old_active);
+            split_bucket(&self.counters, from, to, old_active, mask);
         }
-        self.segment_bucket_mut(source).head = keep_head;
-        self.segment_bucket_mut(new_slot).head = moved_head;
     }
 
-    /// Port of erts/emulator/beam/erl_db_hash.c, OTP-29.1.1.
-    fn shrink_limit(&self) -> usize {
-        let nslots = self.nslots.load(Ordering::Relaxed);
-        if nslots < 4352 {
-            0
-        } else {
+    // Port of erts/emulator/beam/erl_db_hash.c (calc_shrink_limit), OTP-29.1.1.
+    fn calc_shrink_limit(&self, nslots: usize) {
+        let sample_size_is_enough =
+            !self.is_decentralized_ctrs() || nslots >= 100 * NLOCKS_WITH_ITEM_COUNTERS;
+        let minimum = (self.locks.count() + EXT_SEGMENT).max(FIRST_SEGMENT + 2 * EXT_SEGMENT);
+        let limit = if sample_size_is_enough && nslots >= minimum {
             (nslots - EXT_SEGMENT) / 2
-        }
+        } else {
+            0
+        };
+        self.shrink_limit.store(limit, Ordering::Relaxed);
+    }
+
+    fn set_nslots(&self, nslots: usize) {
+        self.nslots.store(nslots, Ordering::Relaxed);
+        self.calc_shrink_limit(nslots);
+    }
+
+    fn shrink_limit(&self) -> usize {
+        self.shrink_limit.load(Ordering::Relaxed)
     }
 
     /// Port of erts/emulator/beam/erl_db_hash.c (shrink), OTP-29.1.1.
@@ -2098,26 +1981,20 @@ impl HashStorage {
         if destination == 0 {
             self.szm.store(mask, Ordering::Relaxed);
         }
-        let mut source_head = self.segment_bucket_mut(source).head.take();
-        if let Some(mut head) = source_head.take() {
-            let mut tail = &mut head;
-            while tail.prefix.next.is_some() {
-                tail = tail.prefix.next.as_mut().unwrap();
-            }
-            tail.prefix.next = self.segment_bucket_mut(destination).head.take();
-            let (joined, memory_delta) = purge_pseudo_deleted(Some(head));
-            self.segment_bucket_mut(destination).head = joined;
-            self.add_object_memory(memory_delta);
-        }
+        let source_head = self.segtab.bucket_exclusive(source).head.take();
         let nslots = self.nslots.load(Ordering::Relaxed);
-        if nslots - source >= EXT_SEGMENT {
-            let nslots = self.nslots.fetch_sub(EXT_SEGMENT, Ordering::Relaxed) - EXT_SEGMENT;
-            for (index, stripe) in self.stripes.iter_mut().enumerate() {
-                stripe
-                    .buckets
-                    .get_mut()
-                    .shrink_to(stripe_bucket_count_before(nslots, index, self.nlocks));
-            }
+        let removed = (nslots - source >= EXT_SEGMENT).then(|| {
+            let removed = self.segtab.remove_seg(nslots);
+            self.set_nslots(nslots - EXT_SEGMENT);
+            removed
+        });
+        join_bucket(
+            &self.counters,
+            source_head,
+            self.segtab.bucket_exclusive(destination),
+        );
+        if let Some(removed) = removed {
+            removed.dealloc(false);
         }
     }
 
@@ -2131,6 +2008,16 @@ impl HashStorage {
             if fixed {
                 break;
             }
+        }
+    }
+}
+
+impl Drop for HashStorage {
+    fn drop(&mut self) {
+        let mut nslots = *self.nslots.get_mut();
+        while nslots > FIRST_SEGMENT {
+            self.segtab.remove_seg(nslots).dealloc(false);
+            nslots -= EXT_SEGMENT;
         }
     }
 }
@@ -2318,20 +2205,14 @@ fn erase_in_bucket(
     keypos: usize,
     key: Term,
     mut add_fixed_deletion: impl FnMut() -> bool,
-) -> (isize, isize, Option<HashDbTerm>) {
+) -> (isize, Option<HashDbTerm>) {
     let mut link = &mut bucket.head;
     let mut count = 0;
-    let mut memory_delta = 0;
     let mut free_us = None;
     while let Some(node) = link.as_ref() {
         let pseudo_deleted = node.prefix.pseudo_deleted();
         let same_live_key =
             !pseudo_deleted && node.prefix.hvalue() == hvalue && exact_key(node.key(keypos), key);
-        let db_size_words = if same_live_key {
-            node.db_size_words() as isize
-        } else {
-            0
-        };
         if same_live_key {
             count += 1;
             if count == 1 && add_fixed_deletion() {
@@ -2340,7 +2221,6 @@ fn erase_in_bucket(
                 node.prefix.set_pseudo_deleted(true);
                 link = &mut node.prefix.next;
             } else {
-                memory_delta -= db_size_words;
                 let mut node = link.take().unwrap();
                 *link = node.prefix.next.take();
                 node.prefix.next = free_us.take();
@@ -2353,15 +2233,21 @@ fn erase_in_bucket(
         }
         link = &mut link.as_mut().unwrap().prefix.next;
     }
-    (count, memory_delta, free_us)
+    (count, free_us)
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (free_term) and erl_db.c (erts_db_free).
+fn free_term(counters: &FlxCtr, term: HashDbTerm) {
+    counters.add(MEM_COUNTER_ID, -(term.db_size_words() as isize));
+    drop(term);
 }
 
 /// Release the unlinked terms after the bucket lock is released.
 // Port of erts/emulator/beam/erl_db_hash.c (free_term_list), OTP-29.1.1.
-fn free_term_list(mut free_us: Option<HashDbTerm>) {
+fn free_term_list(counters: &FlxCtr, mut free_us: Option<HashDbTerm>) {
     while let Some(mut node) = free_us {
         free_us = node.prefix.next.take();
-        drop(node);
+        free_term(counters, node);
     }
 }
 
@@ -2495,6 +2381,38 @@ impl HashGarbage {
 #[cfg(test)]
 mod concurrent_tests {
     use super::*;
+    use similar_asserts::assert_eq;
+
+    #[test]
+    fn adaptive_hash_locks_keep_bucket_addresses_and_item_counters() {
+        let mut storage = HashStorage::new(WriteConcurrency::Auto, true, true);
+        let bucket = std::ptr::from_mut(storage.segtab.bucket_exclusive(11));
+        storage.add_items(11, 3);
+        let request = storage.lock_array_resize_state().unwrap();
+
+        request.store(RESIZE_GROW, Ordering::Relaxed);
+        assert!(storage.adapt_number_of_locks(true, true).is_none());
+        assert_eq!(storage.lock_count(), 64);
+        assert_eq!(request.load(Ordering::Relaxed), RESIZE_NORMAL);
+
+        request.store(RESIZE_GROW, Ordering::Relaxed);
+        assert!(storage.adapt_number_of_locks(false, true).is_some());
+        assert_eq!(storage.lock_count(), 128);
+        assert_eq!(
+            std::ptr::from_mut(storage.segtab.bucket_exclusive(11)),
+            bucket
+        );
+        assert_eq!(storage.estimated_items(11), 192);
+
+        request.store(RESIZE_SHRINK, Ordering::Relaxed);
+        assert!(storage.adapt_number_of_locks(false, true).is_some());
+        assert_eq!(storage.lock_count(), 64);
+        assert_eq!(
+            std::ptr::from_mut(storage.segtab.bucket_exclusive(11)),
+            bucket
+        );
+        assert_eq!(storage.estimated_items(11), 192);
+    }
 
     #[test]
     fn unfix_restores_and_restarts_a_fixdel_tail() {

@@ -282,23 +282,17 @@ impl CATree {
     }
 
     // Port of erl_db_catree.c (db_lookup_dbterm_catree and db_finalize_dbterm_catree), OTP-29.1.1.
-    pub(crate) fn update_dbterm<T>(
+    pub(crate) fn update_dbterm<T, H: HeapAlloc>(
         &self,
         key: Term,
         default: Option<Term>,
-        compressed: bool,
-        update: impl FnOnce(&mut TreeDbTerm) -> Result<T, EtsError>,
+        options: &super::TableOptions,
+        heap: &mut H,
+        update: impl FnOnce(&mut TreeDbTerm, &mut H) -> Result<(T, Option<isize>), EtsError>,
     ) -> Result<Option<T>, EtsError> {
         let progress = erts_thr_progress_unmanaged_delay();
         let (found, mut root) = self.find_wlock_valid_base_node(key, &progress);
-        let result = root.update_dbterm(
-            key,
-            self.keypos,
-            default,
-            compressed,
-            Some(&self.counters),
-            update,
-        );
+        let result = root.update_dbterm(key, default, options, Some(&self.counters), heap, update);
         self.adapt(found, root, &progress);
         result
     }

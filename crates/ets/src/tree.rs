@@ -40,7 +40,7 @@ pub(super) struct TreeRoot {
     root: Link,
     /// `DbTableTree.common.counters`. CA-tree base nodes keep none: the CA-tree table counts.
     counters: Option<FlxCtr>,
-    /// Bumped by every change of the tree; the stack is only valid for the version it was made at.
+    /// Bumped when the tree's nodes move; the static stack keeps pointers to the nodes.
     version: u64,
     stack: parking_lot::Mutex<DbTreeStack>,
 }
@@ -256,15 +256,16 @@ impl TreeRoot {
     /// Hold the located record through the update, including default insertion and rollback.
     // Port of erts/emulator/beam/erl_db_tree.c (db_lookup_dbterm_tree_common,
     // db_finalize_dbterm_tree_common), OTP-29.1.1.
-    pub(super) fn update_dbterm<T>(
+    pub(super) fn update_dbterm<T, H: arinsal_term::HeapAlloc>(
         &mut self,
         key: Term,
-        keypos: usize,
         default: Option<Term>,
-        compressed: bool,
+        options: &super::TableOptions,
         base_counters: Option<&FlxCtr>,
-        update: impl FnOnce(&mut TreeDbTerm) -> Result<T, EtsError>,
+        heap: &mut H,
+        update: impl FnOnce(&mut TreeDbTerm, &mut H) -> Result<(T, Option<isize>), EtsError>,
     ) -> Result<Option<T>, EtsError> {
+        let keypos = options.keypos;
         let counters = base_counters
             .or(self.counters.as_ref())
             .expect("the enclosing ETS table owns the counters");
@@ -275,32 +276,31 @@ impl TreeRoot {
                 let Some(default) = default else {
                     return Ok(None);
                 };
-                let fields = super::default_object_fields(keypos, key, default)?;
-                let mut heap = arinsal_term::VecHeap::new();
-                let tuple = arinsal_term::TermBuilder::new(&mut heap).tuple(&fields)?;
-                let object = StoredTerm::copy_for_table(tuple, compressed, keypos, 3)?;
-                counters.add(MEM_COUNTER_ID, object.db_size_words() as isize);
-                tree_insert(&mut self.root, object, key, keypos, true);
-                counters.add(NITEMS_COUNTER_ID, 1);
-                inserted = true;
-                self.version += 1;
-                find_node2(&mut self.root, key, keypos).expect("the default was just inserted")
+                super::with_update_default(heap, keypos, key, default, |tuple| {
+                    let object = StoredTerm::copy_for_table(tuple, options.compressed, keypos, 3)?;
+                    counters.add(MEM_COUNTER_ID, object.db_size_words() as isize);
+                    tree_insert(&mut self.root, object, key, keypos, true);
+                    counters.add(NITEMS_COUNTER_ID, 1);
+                    inserted = true;
+                    self.version += 1;
+                    Ok(find_node2(&mut self.root, key, keypos)
+                        .expect("the default was just inserted"))
+                })?
             }
         };
-        let original_words = object.db_size_words();
-        let result = update(object);
+        let result = update(object, heap);
         if inserted && result.is_err() {
             let removed = tree_linkout(&mut self.root, key, keypos, &mut |_| true)
                 .expect("the update still holds the inserted record's lock");
             counters.add(MEM_COUNTER_ID, -(removed.db_size_words() as isize));
             counters.add(NITEMS_COUNTER_ID, -1);
             self.version += 1;
-        } else {
-            let words = object.db_size_words();
-            counters.add(MEM_COUNTER_ID, words as isize - original_words as isize);
+        } else if let Ok((_, Some(resized))) = &result {
+            // DB_MUST_RESIZE invalidates the static stack even when the byte size is unchanged.
+            counters.add(MEM_COUNTER_ID, *resized);
             self.version += 1;
         }
-        result.map(Some)
+        result.map(|(value, _)| Some(value))
     }
 
     /// Unlink the object with `key` and return it.

@@ -6,7 +6,8 @@ use arinsal_etf::OwnedTerm;
 
 const SOURCE: &str = r#"
 -module(call_trace_exc_diff).
--export([c/1, all/0, exc_top/3, slave/2]).
+-export([c/1, all/0, exc_top/3, slave/2, silent_unwind/0, meta_match_result/0]).
+-export([local_call_options/0]).
 -export([match/2, clause/2, id/1, undef/1, lists_reverse/2]).
 
 exc_top(Func, Args, Catch) ->
@@ -38,6 +39,50 @@ clause(A, B) when A == B -> A.
 id(X) -> X.
 undef(X) -> call_trace_exc_diff:undefined_fun(X).
 lists_reverse(A, B) -> lists:reverse(A, B).
+
+silent_unwind() ->
+    Session = trace:session_create(silent_unwind, self(), []),
+    1 = trace:function(Session, {call_trace_exc_diff, fail, 0}, [{'_', [], [{exception_trace}]}], [local]),
+    1 = trace:function(Session, {call_trace_exc_diff, silence, 1}, [{'_', [], [{silent, true}]}], [local]),
+    Parent = self(),
+    Pid = spawn(fun() ->
+        receive go ->
+            try fail() catch error:oops -> Parent ! caught end
+        end
+    end),
+    1 = trace:process(Session, Pid, true, [call, return_to]),
+    Pid ! go,
+    receive caught -> ok after 2000 -> exit(no_catch) end,
+    Events = collect(Pid),
+    true = trace:session_destroy(Session),
+    Events.
+
+fail() -> erlang:error(silence(oops)).
+
+silence(X) -> X.
+
+meta_match_result() ->
+    Parent = self(),
+    Pid = spawn(fun() -> receive go -> Parent ! {done, id(ok)} end end),
+    1 = erlang:trace_pattern({call_trace_exc_diff, id, 1}, [{'_', [], [{message, marker}]}], [{meta, Parent}]),
+    Pid ! go,
+    receive {done, ok} -> ok after 2000 -> exit(no_result) end,
+    receive {trace_ts, Pid, call, MFA, Result, _} -> {MFA, Result}
+    after 2000 -> exit(no_trace_call)
+    end.
+
+local_call_options() ->
+    Parent = self(),
+    Pid = spawn(fun() -> receive go -> Parent ! {done, id(ok)} end end),
+    1 = erlang:trace(Pid, true, [call, scheduler_id, monotonic_timestamp]),
+    1 = erlang:trace_pattern({call_trace_exc_diff, id, 1}, [{'_', [], [{message, marker}]}], [local]),
+    Pid ! go,
+    receive {done, ok} -> ok after 2000 -> exit(no_result) end,
+    receive
+        {trace_ts, Pid, call, MFA, Result, Scheduler, Timestamp} ->
+            {MFA, Result, is_integer(Scheduler) andalso Scheduler > 0, is_integer(Timestamp)}
+    after 2000 -> exit(no_trace_call)
+    end.
 
 slave(Dest, Sync) ->
     Dest ! Sync,
@@ -132,4 +177,48 @@ fn exception_and_return_to_events_match_erts() {
         let (expected, actual) = run(&reference, case);
         similar_asserts::assert_eq!(expected, CallResult::Ok(actual), "case {case}");
     }
+}
+
+#[test]
+fn already_installed_exception_trace_survives_silent_match_action() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping silent exception trace differential");
+        return;
+    };
+    let beam = reference
+        .compile_named("call_trace_exc_diff", SOURCE, &[])
+        .unwrap();
+    reference.load("call_trace_exc_diff", &beam).unwrap();
+    let expected = reference.call("call_trace_exc_diff", "silent_unwind", &[]);
+    assert!(matches!(&expected, CallResult::Ok(OwnedTerm::List { elems, .. }) if elems.len() == 3));
+    let actual = crate::common::peer_eval(&[], &[&beam], "call_trace_exc_diff:silent_unwind()");
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
+}
+
+#[test]
+fn meta_call_preserves_match_spec_result() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping meta call trace differential");
+        return;
+    };
+    let beam = reference
+        .compile_named("call_trace_exc_diff", SOURCE, &[])
+        .unwrap();
+    reference.load("call_trace_exc_diff", &beam).unwrap();
+    let expected = reference.call("call_trace_exc_diff", "meta_match_result", &[]);
+    let actual = crate::common::peer_eval(&[], &[&beam], "call_trace_exc_diff:meta_match_result()");
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
+}
+
+#[test]
+fn local_call_preserves_tracer_options() {
+    let reference = RefErl::start().expect("start OTP 29.1.1");
+    let beam = reference
+        .compile_named("call_trace_exc_diff", SOURCE, &[])
+        .unwrap();
+    reference.load("call_trace_exc_diff", &beam).unwrap();
+    let expected = reference.call("call_trace_exc_diff", "local_call_options", &[]);
+    let actual =
+        crate::common::peer_eval(&[], &[&beam], "call_trace_exc_diff:local_call_options()");
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
 }

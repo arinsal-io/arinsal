@@ -317,7 +317,7 @@ impl Table {
             |object| {
                 object.with_term_for_filter(self.options.keypos, |term, stored| {
                     if let Some(result) =
-                        runner.run_with_context_sized(term, dst, context, stored)?
+                        runner.run_with_context_sized(term, dst, context, stored, None)?
                     {
                         accum = TermBuilder::new(dst).cons(result, accum);
                         if chunk_size != 0 {

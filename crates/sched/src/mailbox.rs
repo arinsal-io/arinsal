@@ -461,6 +461,11 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         self.msgq.lock(&self.lock, ERTS_PROC_LOCK_MSGQ)
     }
 
+    /// `erts_proc_trylock(p, ERTS_PROC_LOCK_MSGQ)` in `enif_send`.
+    pub(crate) fn try_lock_msgq(&self) -> Option<ProcLockGuard<'_, SignalQueue<T>>> {
+        self.msgq.try_lock(&self.lock, ERTS_PROC_LOCK_MSGQ)
+    }
+
     /// The guard of ERTS_PROC_LOCK_MSGQ, which the caller took with other locks of the
     /// process in one `erts_proc_lock(p, locks)`.
     pub(crate) fn msgq_guard_locked(&self) -> ProcLockGuard<'_, SignalQueue<T>> {
@@ -635,19 +640,35 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         if !self.buffers.is_occupied() {
             return Err((first, last));
         }
+        let count = 1 + usize::from(last.is_some());
+        let nmsgs = usize::from(non_message_signal(&first))
+            + usize::from(last.as_ref().is_some_and(non_message_signal));
         let mut chain = Some((first, last));
+        self.try_enqueue_buffer(progress, slot, count, nmsgs, false, |queue| {
+            let (first, last) = chain.take().expect("chain is published once");
+            queue.push_back_node(first);
+            if let Some(last) = last {
+                queue.push_back_node(last);
+            }
+        })
+        .ok_or_else(|| chain.expect("an unqueued chain is still owned"))
+    }
+
+    #[allow(clippy::too_many_arguments)] // The queue inputs are the held lock and the signal chain.
+    fn try_enqueue_buffer(
+        &self,
+        progress: &Progress,
+        slot: impl FnOnce() -> usize,
+        count: usize,
+        nmsgs: usize,
+        msgq_held: bool,
+        append: impl FnOnce(&mut SignalQueue<T>),
+    ) -> Option<u32> {
         let enqueued = self.with_buffers(progress, |buffers| {
             let slot = slot() % SIGNAL_BUFFER_COUNT;
             let mut buffer = buffers.slots[slot].0.lock();
             if !buffer.alive {
                 return None;
-            }
-            let (first, last) = chain.take()?;
-            let mut count = 1;
-            let mut nmsgs = usize::from(non_message_signal(&first));
-            if let Some(last) = &last {
-                count += 1;
-                nmsgs += usize::from(non_message_signal(last));
             }
             let (msgs, nonmsg) = (count > nmsgs, nmsgs != 0);
             let bit = 1u64 << slot;
@@ -685,31 +706,61 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
                 }
                 break;
             }
-            buffer.queue.push_back_node(first);
-            if let Some(last) = last {
-                buffer.queue.push_back_node(last);
-            }
+            append(&mut buffer.queue);
             let state = self.enqueued_buffered(count, nmsgs);
             self.buffer_enqueues.fetch_add(1, Ordering::Relaxed);
             // proc_sig_queue_unlock_buffer.
             drop(buffer);
             Some((state, nonempty_slots_before == 0))
         });
-        let Some((state, first_nonempty)) = enqueued.flatten() else {
-            return Err(chain.expect("a chain not buffered is still held"));
-        };
+        let (state, first_nonempty) = enqueued.flatten()?;
         // Port of erts/emulator/beam/erl_proc_sig_queue.c:10379-10409, OTP-29.1.1: the slot was
         // empty and no other slot was marked nonempty, so the receiver may hold
         // ERTS_PROC_LOCK_MSGQ after a fetch that found nothing, about to clear
         // ERTS_PSFLG_ACTIVE and sleep under it. Waiting until it releases the lock keeps the
         // notification that follows from being overwritten by that sleep request.
-        if first_nonempty {
+        if first_nonempty && !msgq_held {
             crate::process_lock::flags::erts_proc_lock_wait_until_released(
                 &self.lock,
                 ERTS_PROC_LOCK_MSGQ,
             );
         }
-        Ok(state)
+        Some(state)
+    }
+
+    /// Publish an already linked message chain, with MSGQ optionally held by `enif_send`.
+    // Port of erts/emulator/beam/erl_message.c:372 (queue_messages), OTP-29.1.1.
+    pub(crate) fn queue_messages(
+        &self,
+        progress: &Progress,
+        from: arinsal_term::Term,
+        mut messages: SignalQueue<T>,
+        msgq: Option<ProcLockGuard<'_, SignalQueue<T>>>,
+    ) -> Result<u32, SignalQueue<T>> {
+        let (count, nmsgs) = (messages.len(), messages.non_messages());
+        if self.buffers.is_occupied()
+            && let Some(state) = self.try_enqueue_buffer(
+                progress,
+                || crate::signal_buffer_slot(from),
+                count,
+                nmsgs,
+                msgq.is_some(),
+                |queue| queue.append(&mut messages),
+            )
+        {
+            return Ok(state);
+        }
+        let mut queue = msgq.unwrap_or_else(|| self.lock_msgq());
+        let state = self.state().load(Ordering::Relaxed);
+        if state & (psflg::EXITING | psflg::FREE) != 0 {
+            return Err(messages);
+        }
+        self.maybe_install_buffers_locked();
+        if count == 1 && state & psflg::OFF_HEAP_MSGQ != 0 && self.buffers.is_occupied() {
+            self.flush_buffers_locked(&mut queue, false);
+        }
+        queue.append(&mut messages);
+        Ok(self.enqueued_locked(count, nmsgs))
     }
 
     /// Flush the per sender buffers into the queue and remove them, as a process whose message

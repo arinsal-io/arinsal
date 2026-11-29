@@ -90,6 +90,7 @@ pub extern "C" fn enif_send(
         return 0;
     };
     let caller = arinsal_nif::env_pid(env);
+    let tracee = arinsal_nif::env_tracee(env);
     let scheduler = enif_thread_type();
     if caller.is_some()
         && scheduler != ERL_NIF_THR_NORMAL_SCHEDULER
@@ -97,15 +98,61 @@ pub extern "C" fn enif_send(
     {
         return 0;
     }
-    if !super::nif::send_message(caller, target, msg, msg_env) {
+    let sent = if tracee.is_null() {
+        super::nif::send_message(caller, target, msg, msg_env)
+    } else {
+        let Some(target) = arinsal_sched::Pid::from_term(target) else {
+            return 0;
+        };
+        crate::natives::raw::with_nif_tracee(tracee, |tracee| {
+            send_trace_message(
+                tracee,
+                caller.and_then(arinsal_sched::Pid::from_term),
+                target,
+                msg,
+                msg_env,
+            )
+        })
+    };
+    if !sent {
         return 0;
     }
     if !msg_env.is_null() {
         arinsal_nif::enif_clear_env(msg_env);
-    } else if caller.is_some() && !env.is_null() && scheduler > 0 {
+    } else if tracee.is_null() && caller.is_some() && !env.is_null() && scheduler > 0 {
         super::nif::charge_send_copy(size_object(msg));
     }
     1
+}
+
+/// The tracee path of `enif_send`, also used by the built-in tracer.
+// Port of erts/emulator/beam/erl_nif.c:969-1080 (enif_send), OTP-29.1.1.
+pub(crate) fn send_trace_message(
+    tracee: &arinsal_sched::Process<crate::Process>,
+    caller: Option<arinsal_sched::Pid>,
+    target: arinsal_sched::Pid,
+    msg: Term,
+    msg_env: *mut arinsal_nif::ErlNifEnv,
+) -> bool {
+    let Some(runtime) = crate::erl_init::erts_runtime() else {
+        return false;
+    };
+    let Ok(scheduler) = runtime.scheduler() else {
+        return false;
+    };
+    scheduler.enif_send_trace(tracee, caller, target, || {
+        if msg_env.is_null() {
+            crate::process::Message::copy_from(msg).ok()
+        } else {
+            let token = caller.map(|sender| super::nif::message_env_seq_token(sender, target, msg));
+            let mut message =
+                crate::process::Message::from_nif_env(msg, arinsal_nif::take_message_heap(msg_env));
+            if let Some(token) = token {
+                message.apply_seq_state(token);
+            }
+            Some(message)
+        }
+    })
 }
 
 /// Resolve a registered process name in the calling runtime.

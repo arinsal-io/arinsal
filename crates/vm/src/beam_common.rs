@@ -179,23 +179,21 @@ pub extern "C" fn handle_error(
     // stabilize the flags with PRIMARY_EXCEPTION, clear fvalue), OTP-29.1.1.
     let reason =
         crate::native_helpers::expand_error_value(process, process.heap.abi.exc.freason, value);
-    process.heap.abi.exc.freason = exc::primary_exception(process.heap.abi.exc.freason);
+    let freason = exc::primary_exception(process.heap.abi.exc.freason);
+    process.heap.abi.exc.freason = freason;
     process.heap.abi.exc.fvalue = Term::NIL.tagged_word();
-    let class = crate::native_helpers::get_exc_class(process.heap.abi.exc.freason);
-    let trace = crate::native_hooks::from_raw(process.heap.abi.ftrace);
     if (process.heap.abi.catches != 0 || process.return_trace_frames != 0)
-        && process.heap.abi.exc.freason & exc::EXF_PANIC == 0
+        && freason & exc::EXF_PANIC == 0
     {
         // `handle_error` publishes the exception registers before `next_catch` can trace a
         // frame, so every exception event reads the same class and reason as the handler.
         crate::raw::beam_common_ffi::write_error_registers(
             reg,
             reason,
-            trace,
-            crate::native_helpers::exception_tag(class),
+            crate::native_hooks::from_raw(process.heap.abi.ftrace),
+            freason,
         );
-        let handler =
-            crate::native_bridge::next_catch(process, reg).expect("next_catch: trace event");
+        let handler = crate::native_bridge::next_catch(process, reg);
         if handler != 0 {
             process.heap.abi.stop = process.heap.abi.stop.wrapping_add(arinsal_term::CP_WORDS);
             process.heap.abi.ftrace = Term::NIL.word();
@@ -203,7 +201,7 @@ pub extern "C" fn handle_error(
         }
         assert_eq!(process.heap.abi.catches, 0, "Catch not found");
     }
-    terminate_proc(process, class, reason);
+    terminate_proc(process, reason);
     0
 }
 
@@ -212,7 +210,8 @@ pub extern "C" fn handle_error(
 /// generated code goes to `do_schedule` once `handle_error` returns NULL.
 // Port of erts/emulator/beam/beam_common.c:685-725 (terminate_proc), OTP-29.1.1.
 #[inline(never)]
-fn terminate_proc(process: &mut Process, class: arinsal_term::exc::Class, value: Term) {
+fn terminate_proc(process: &mut Process, value: Term) {
+    let class = crate::native_helpers::get_exc_class(process.heap.abi.exc.freason);
     process.heap.abi.exc.fvalue = raw(value);
     let stack = if class == arinsal_term::exc::Class::Error {
         let trace = crate::stacktrace::build_stacktrace(

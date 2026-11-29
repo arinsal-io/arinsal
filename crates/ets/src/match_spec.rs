@@ -56,7 +56,7 @@ pub struct MatchProgram(MagicBin);
 #[repr(C)]
 struct MatchProg {
     // Clauses point into this stable, private heap.
-    heap: Box<VecHeap>,
+    _heap: Box<VecHeap>,
     clauses: Vec<Clause>,
     num_bindings: usize,
     stack_need: usize,
@@ -72,7 +72,7 @@ arinsal_term::magic_payload!(MatchProg => erts_db_match_prog_destructor);
 // Port of erts/emulator/beam/erl_db_hash.c (match_traverse reuses the process
 // match state for each DbTerm), OTP-29.1.1.
 pub(crate) struct MatchRunner<'a> {
-    program: &'a MatchProg,
+    _program: &'a MatchProg,
     text: *const u64,
     state: Option<Box<pam::PamState>>,
 }
@@ -652,7 +652,7 @@ impl MatchProgram {
             .expect("match program words")
             .cast::<u64>();
         MatchRunner {
-            program,
+            _program: program,
             text,
             state: Some(state),
         }
@@ -776,7 +776,7 @@ impl MatchProgram {
             });
         }
         let payload = MatchProg {
-            heap: Box::new(heap),
+            _heap: Box::new(heap),
             clauses,
             num_bindings: compiled.num_bindings,
             stack_need: compiled.stack_need,
@@ -831,8 +831,16 @@ impl MatchProgram {
         dst: &mut H,
         context: &C,
     ) -> Result<Option<Term>, EtsError> {
+        // Trace callers supply the trace argument array. Table callers supply a term subject.
+        // Port of erts/emulator/beam/erl_db_util.c (erts_call_trace), OTP-29.1.1.
+        let trace_args = self.data().trace.then(|| proper_list(object)).transpose()?;
+        let subject = if trace_args.is_some() {
+            Term::NIL
+        } else {
+            object
+        };
         self.runner()
-            .run_with_context_sized(object, dst, context, None)
+            .run_with_context_sized(subject, dst, context, None, trace_args.as_deref())
     }
 
     /// How the clause heads bound the key of an ordered table.
@@ -954,8 +962,9 @@ impl MatchRunner<'_> {
         dst: &mut H,
         context: &C,
         stored: Option<&StoredTerm>,
+        trace_args: Option<&[Term]>,
     ) -> Result<Option<Term>, EtsError> {
-        let (outcome, state) = self.run_program(object, context);
+        let (outcome, state) = self.run_program(object, trace_args, context);
         let result = match outcome {
             Ok(Some(result)) => {
                 let copy = if result == object
@@ -980,7 +989,7 @@ impl MatchRunner<'_> {
         object: Term,
         consume: impl FnOnce(Option<Term>) -> Result<R, EtsError>,
     ) -> Result<R, EtsError> {
-        let (outcome, state) = self.run_program(object, &EmptyContext);
+        let (outcome, state) = self.run_program(object, None, &EmptyContext);
         let result = outcome.and_then(consume);
         state.cleanup_match_pseudo_process();
         result
@@ -990,24 +999,23 @@ impl MatchRunner<'_> {
     fn run_program<C: MatchContext>(
         &mut self,
         object: Term,
+        trace_args: Option<&[Term]>,
         context: &C,
     ) -> (Result<Option<Term>, EtsError>, &mut pam::PamState) {
         let state = self
             .state
             .as_deref_mut()
             .expect("live match pseudo process");
-        let program = self.program;
-        let _keep_live = &program.heap;
-        let outcome = if program.trace {
-            // The trace argument list is the array the program matches.
-            proper_list(object)
-                .and_then(|array| pam::db_prog_match(self.text, state, Term::NIL, &array, context))
-        } else {
-            pam::db_prog_match(self.text, state, object, &[], context)
-        };
+        let outcome = pam::db_prog_match(
+            self.text,
+            state,
+            object,
+            trace_args.unwrap_or_default(),
+            context,
+        );
         let result = outcome.map(|outcome| {
             let outcome = outcome?;
-            if program.trace && outcome.returned {
+            if trace_args.is_some() && outcome.returned {
                 // erts_call_trace uses the program's return value as the message payload.
                 let _ = context.trace_operation("message", &[outcome.value]);
             }
