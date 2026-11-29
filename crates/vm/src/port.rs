@@ -230,7 +230,7 @@ pub(crate) struct PortHandle {
     runtime: &'static crate::process::Runtime,
     /// `prt->common.tracee.first_ref`: the tracer references of the port.
     // Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon.tracee), OTP-29.1.1.
-    pub(crate) tracee: Mutex<Vec<crate::trace::TracerRef>>,
+    pub(crate) tracee: Mutex<crate::trace::TracerRefs>,
     /// `ERTS_P_ALL_TRACE_FLAGS(prt)`: the sum of the references' flags, read without a lock.
     pub(crate) trace_flags: std::sync::atomic::AtomicU32,
     /// `port_set_data/2` term. `undefined` until the first store.
@@ -2826,7 +2826,7 @@ fn make_driver_handle(
         }),
         scheduler,
         runtime,
-        tracee: Mutex::new(Vec::new()),
+        tracee: Mutex::new(crate::trace::TracerRefs::default()),
         trace_flags: std::sync::atomic::AtomicU32::new(0),
         data: raw::PortDataCell::new(PORT_DATA_UNDEFINED),
         driver: driver.map(|(driver, runtime)| {

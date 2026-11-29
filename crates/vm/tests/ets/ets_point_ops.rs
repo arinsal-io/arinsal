@@ -4,7 +4,8 @@ use similar_asserts::assert_eq;
 const SOURCE: &str = r#"
 -module(ets_point_ops_diff).
 -export([set_ops/0, ordered_ops/0, shared_ordered_ops/0, shared_set_ops/0, overflow/0, errors/0,
-         resize_list/0, compressed_key/0, fixed_default_rollback/0]).
+         resize_list/0, compressed_key/0, fixed_default_rollback/0, default_tuple/0,
+         large_hash_directory/0]).
 
 set_ops() ->
     T = ets:new(point_set, [set, public]),
@@ -112,6 +113,37 @@ fixed_default_rollback() ->
          {Counter, NextCounter, Element, NextElement, State, Row, Gone}
      end || Concurrent <- [false, true]].
 
+large_hash_directory() ->
+    T = ets:new(point_directory, [set, public, {decentralized_counters, false},
+                {write_concurrency, {debug_hash_fixed_number_of_locks, 4096}}]),
+    Layout = fun() ->
+        Stats = ets:info(T, stats),
+        {element(1, Stats), element(8, Stats), ets:info(T, size)}
+    end,
+    Empty = Layout(),
+    true = ets:insert(T, [{I, I} || I <- lists:seq(1, 6500)]),
+    Grown = Layout(),
+    [true = ets:delete(T, I) || I <- lists:seq(1, 6000)],
+    Rows = lists:sort(ets:select(T, [{{'$1', '$2'}, [], ['$_']}])),
+    {Empty, Grown, Layout(), [{1, ets:lookup(T, 1)}, {6500, ets:lookup(T, 6500)}], Rows}.
+
+default_tuple() ->
+    Payload = {binary:copy(<<1, 2, 3, 4>>, 96), #{value => [a, b, c]}},
+    Key = {wanted, [1, 2, 3]},
+    CounterKey = {counter, Key},
+    Default = {Payload, other, 7, keep, 9},
+    [begin
+         T = ets:new(point_default, [Type, public, compressed, {keypos, 2},
+                                      {write_concurrency, Concurrent}]),
+         Rejected = badarg(fun() -> ets:update_counter(T, Key, {6, 1}, Default) end),
+         Absent = ets:lookup(T, Key),
+         Changed = ets:update_element(T, Key, {4, changed}, Default),
+         Counts = ets:update_counter(T, CounterKey, [{3, 2}, {5, -3}], Default),
+         erlang:garbage_collect(),
+         {Rejected, Absent, Changed, Counts, ets:lookup(T, Key),
+          ets:lookup(T, CounterKey), ets:lookup(T, other), Default}
+     end || Type <- [set, ordered_set], Concurrent <- [false, true]].
+
 badarg(Fun) ->
     try Fun() catch error:badarg -> badarg end.
 "#;
@@ -214,4 +246,24 @@ fn rejected_defaults_preserve_fixed_hash_traversal_like_otp() {
         .unwrap();
     reference.load("ets_point_ops_diff", &beam).unwrap();
     run("fixed_default_rollback", &reference, &beam);
+}
+
+#[test]
+fn default_tuples_copy_to_hash_and_tree_storage_like_otp() {
+    let reference = RefErl::start().expect("OTP 29.1.1 reference runtime");
+    let beam = reference
+        .compile_named("ets_point_ops_diff", SOURCE, &[])
+        .unwrap();
+    reference.load("ets_point_ops_diff", &beam).unwrap();
+    run("default_tuple", &reference, &beam);
+}
+
+#[test]
+fn ets_fixed_lock_array_segment_growth_and_shrink_match_otp() {
+    let reference = RefErl::start().expect("OTP 29.1.1 reference runtime");
+    let beam = reference
+        .compile_named("ets_point_ops_diff", SOURCE, &[])
+        .unwrap();
+    reference.load("ets_point_ops_diff", &beam).unwrap();
+    run("large_hash_directory", &reference, &beam);
 }

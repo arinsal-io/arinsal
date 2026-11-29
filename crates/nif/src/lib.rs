@@ -584,6 +584,8 @@ pub struct ErlNifEnv {
     module: Option<String>,
     library: Option<Arc<Library>>,
     pid: Option<Term>,
+    /// `env->tracee`, a borrowed Process pointer for the duration of a tracer callback.
+    tracee: *const c_void,
     /// `exception_thrown`: `enif_raise_exception` left the reason in `env->proc->fvalue`.
     exception_thrown: bool,
     independent: bool,
@@ -615,6 +617,7 @@ impl ErlNifEnv {
             module: None,
             library: None,
             pid,
+            tracee: ptr::null(),
             exception_thrown: false,
             independent,
             scratch: Vec::new(),
@@ -677,6 +680,15 @@ impl ErlNifEnv {
 /// Return the process identifier associated with a live NIF environment.
 pub fn env_pid(env: *mut ErlNifEnv) -> Option<Term> {
     raw::environment_pid(env)
+}
+
+/// `ErlNifEnv.tracee`, or NULL when this is an ordinary NIF environment.
+pub fn env_tracee(env: *mut ErlNifEnv) -> *const c_void {
+    if env.is_null() {
+        ptr::null()
+    } else {
+        raw::deref(env).tracee
+    }
 }
 
 /// Whether a live NIF environment is bound to an active process heap.
@@ -752,6 +764,7 @@ impl NifFunction {
         step(
             (&self.priv_data, &self.halt_calls, self.flags != 0),
             p,
+            ptr::null(),
             fptr,
             (args.as_ptr(), args.len()),
         )
@@ -765,11 +778,13 @@ impl NifFunction {
 fn step(
     (priv_data, halt_calls, dirty): (&AtomicPtr<c_void>, &HaltCalls, bool),
     p: &mut ProcessHeap,
+    tracee: *const c_void,
     fptr: NifFn,
     (argv, argc): (*const Term, usize),
 ) -> Term {
     let _call = dirty.then(|| halt_calls.enter()).flatten();
     let mut env = ErlNifEnv::pre_nif(p);
+    env.tracee = tracee;
     env.priv_data = priv_data.load(Ordering::Acquire);
     let result = call_fptr(&mut env, fptr, (argv, argc));
     if env.post_nif() {
@@ -957,10 +972,12 @@ impl NifLibrary {
         p: &mut ProcessHeap,
         (fptr, argv, argc): (NifFn, *const Term, usize),
         dirty: bool,
+        tracee: *const c_void,
     ) -> Term {
         step(
             (&self.priv_data, &self.halt_calls, dirty),
             p,
+            tracee,
             fptr,
             (argv, argc),
         )
@@ -970,8 +987,13 @@ impl NifLibrary {
     /// immediate result outlives it. An exception returns `THE_NON_VALUE`.
     // Port of erts/emulator/beam/erl_nif.c:5469-5482 (erts_nif_call_function, `p == NULL`:
     // pre_nif_noproc, `fptr(&msg_env.env, argc, argv)`, post_nif_noproc), OTP-29.1.1.
-    pub fn call_noproc(&self, (fptr, argv, argc): (NifFn, *const Term, usize)) -> Term {
+    pub fn call_noproc(
+        &self,
+        (fptr, argv, argc): (NifFn, *const Term, usize),
+        tracee: *const c_void,
+    ) -> Term {
         let mut env = ErlNifEnv::independent();
+        env.tracee = tracee;
         env.priv_data = self.priv_data.load(Ordering::Acquire);
         let result = call_fptr(&mut env, fptr, (argv, argc));
         if env.exception_thrown {

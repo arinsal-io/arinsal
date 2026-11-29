@@ -482,6 +482,8 @@ pub(crate) enum RemoteOp {
     PrioSig { fetched: bool },
     /// `ERTS_PSTT_ETS_FREE_FIXATION`: remove a detached `DbFixation` from the target PSD list.
     FreeEtsFixation { address: usize },
+    /// `ERTS_PSTT_FTMQ`: deliver pending tracer NIF messages without a reply.
+    FlushTraceMessages,
 }
 
 pub(crate) enum Submit {
@@ -499,6 +501,18 @@ pub struct Pending {
     pub(crate) id: u64,
     pub(crate) from: Pid,
     pub(crate) op: RemoteOp,
+}
+
+impl Pending {
+    /// `schedule_generic_sys_task(..., ERTS_PSTT_FTMQ, -1, NIL, NIL)`.
+    // Port of erts/emulator/beam/erl_process.c:11634 (schedule_generic_sys_task), OTP-29.1.1.
+    pub(crate) fn flush_trace_messages(pid: Pid) -> Self {
+        Self {
+            id: 0,
+            from: pid,
+            op: RemoteOp::FlushTraceMessages,
+        }
+    }
 }
 
 /// The system tasks of one process, per priority: erts' `ErtsProcSysTaskQs`. `p->sys_task_qs`
@@ -806,6 +820,9 @@ fn run_request(
     minor_gc: &mut bool,
     major_gc: &mut bool,
 ) -> i32 {
+    if matches!(pending.op, RemoteOp::FlushTraceMessages) {
+        return ctx.flush_trace_messages();
+    }
     if let RemoteOp::PrioSig { fetched } = &mut pending.op {
         if !*fetched {
             process.fetch_signals(ctx);
@@ -1134,6 +1151,9 @@ pub(crate) fn reply_failure(
 /// reply of a system task the process will never run.
 fn fail_sys_task(process: &mut Process, ctx: &mut RunCtx<'_, crate::Process>, task: Pending) {
     match task.op {
+        RemoteOp::FlushTraceMessages => {
+            crate::process::bump_fcalls(process, ctx.flush_trace_messages());
+        }
         RemoteOp::PrioSig { .. } => {}
         RemoteOp::FreeEtsFixation { .. } => {}
         // ERTS_PSTT_CLA of an exiting process answers `ok`.

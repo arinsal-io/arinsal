@@ -145,33 +145,10 @@ fn atom(name: &str) -> Result<Term, VmError> {
         .map_or_else(|| stacktrace::atom_term(name), Ok)
 }
 
-/// `{Class, Reason}` as reported by exception trace events.
-// Port of erts/emulator/beam/beam_common.c:510-516 (handle_error): a throw with no catch
-// active is reported as `{error,{nocatch,Reason}}` from the first event on.
-pub(crate) fn trace_class_reason(
-    p: &mut Process,
-    class: Class,
-    reason: Term,
-) -> Result<Term, VmError> {
-    if class == Class::Throw && p.heap.abi.catches == 0 {
-        let nocatch = tuple(p, &[atom("nocatch")?, reason])?;
-        return tuple(p, &[class_term(Class::Error)?, nocatch]);
-    }
-    tuple(p, &[class_term(class)?, reason])
-}
-
 pub(super) fn tuple(p: &mut Process, values: &[Term]) -> Result<Term, VmError> {
     TermBuilder::new(&mut ProcessHeapHandle(&mut p.heap))
         .tuple(values)
         .map_err(|e| VmError::Unsupported(format!("exception tuple {e:?}")))
-}
-
-pub(super) fn class_term(class: Class) -> Result<Term, VmError> {
-    atom(match class {
-        Class::Error => "error",
-        Class::Exit => "exit",
-        Class::Throw => "throw",
-    })
 }
 
 /// The last `{error_info, Map}` map of a proper, non-empty option list, kept as a heap term.

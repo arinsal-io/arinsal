@@ -3,11 +3,61 @@
 //! Port of `erts/emulator/beam/erl_trace.c` and `erl_bif_trace.c` (OTP-29.1.1).
 
 use super::ErtsTraceSession;
+use arinsal_term::{Term, atoms};
 use std::cell::UnsafeCell;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::RwLock;
 use std::sync::atomic::Ordering;
+
+// Port of erts/emulator/beam/beam_common.c (next_catch) and erl_trace.c
+// (get_tracer_ref_from_weak_id), OTP-29.1.1.
+pub(super) fn with_tracee_refs<R>(
+    probe: arinsal_sched::SignalProbe<crate::process::Message>,
+    read: impl FnOnce(&super::TracerRefs) -> R,
+) -> R {
+    // SAFETY: return tracing and next_catch run under the tracee's MAIN lock. The callbacks
+    // may mark a ref or invoke a tracer, but cannot structurally edit the refs or release MAIN.
+    unsafe { probe.erts_read_tracee(read) }
+}
+
+// Port of erts/emulator/beam/erl_trace.c:3181-3245 (send_to_tracer_nif_raw), OTP-29.1.1.
+pub(super) fn with_tracer_options(
+    extra: Option<Term>,
+    pam_result: Option<Term>,
+    scheduler_id: Option<Term>,
+    timestamp: Option<Term>,
+    send: impl FnOnce(Term),
+) {
+    const MAP_SIZE: usize = 4;
+    const MAP_HEADER_FLATMAP: u64 = 0x12c;
+    let mut local_heap = [0; (1 + MAP_SIZE) + (3 + MAP_SIZE)];
+    let (keys, map) = local_heap.split_at_mut(1 + MAP_SIZE);
+    let mut len = 0;
+    for (key, value) in [
+        (atoms::EXTRA, extra),
+        (atoms::MATCH_SPEC_RESULT, pam_result),
+        (atoms::SCHEDULER_ID, scheduler_id),
+        (atoms::TIMESTAMP, timestamp),
+    ] {
+        if let Some(value) = value {
+            keys[1 + len] = Term::atom(key).word();
+            map[3 + len] = value.word();
+            len += 1;
+        }
+    }
+    let key_tuple = if len == 0 {
+        arinsal_term::global_empty_tuple()
+    } else {
+        keys[0] = (len as u64) << 6;
+        crate::native_hooks::from_raw(keys.as_ptr() as u64 | 2)
+    };
+    map[0] = MAP_HEADER_FLATMAP;
+    map[1] = len as u64;
+    map[2] = key_tuple.word();
+    // The callback runs synchronously while the stack terms are live.
+    send(crate::native_hooks::from_raw(map.as_ptr() as u64 | 2));
+}
 
 #[derive(Default)]
 struct Links {

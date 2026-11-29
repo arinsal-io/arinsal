@@ -974,6 +974,26 @@ impl Tuple<'_> {
         Term(self.word)
     }
 
+    /// Copy a temporary tuple to `heap`, replace one element, and release it after the callback.
+    // Port of erts/emulator/beam/erl_db_hash.c (db_lookup_dbterm_hash) and
+    // erl_db_tree.c (db_lookup_dbterm_tree_common), OTP-29.1.1.
+    pub fn with_element_on_heap<H: crate::HeapAlloc, R>(
+        self,
+        heap: &mut H,
+        index: usize,
+        value: Term,
+        use_tuple: impl FnOnce(Term) -> R,
+    ) -> R {
+        assert!(index < self.arity);
+        let words = self.arity + 1;
+        let start = heap.alloc_halloc(words);
+        copy_words((self.word & !7) as usize, start as usize, words);
+        store(start.wrapping_add(index + 1) as usize, value.tagged_word());
+        let result = use_tuple(Term::from_ptr(start, 2));
+        heap.release_halloc_tail(start.wrapping_add(words), start);
+        result
+    }
+
     /// Element `index` (zero based), `None` past the arity.
     #[inline(always)]
     pub fn get(self, index: usize) -> Option<Term> {

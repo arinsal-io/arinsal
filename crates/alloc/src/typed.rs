@@ -29,7 +29,7 @@ impl std::fmt::Debug for ErtsAlcType {
 
 /// Name and serving allocator (index in `ALLOCATOR_NAMES`, mapped like erl_alloc.types) of each
 /// type, indexed by the type number.
-const ALC_TYPES: [(&str, u8); 43] = [
+const ALC_TYPES: [(&str, u8); 44] = [
     ("HEAP", 4),
     ("OLD_HEAP", 4),
     ("HEAP_FRAG", 4),
@@ -73,6 +73,7 @@ const ALC_TYPES: [(&str, u8); 43] = [
     ("LINK_EXT", 2),
     ("ESTACK", 0),
     ("CATCHES", 3),
+    ("TRACE_MSG_QUEUE", 1),
 ];
 
 // Fixed-size type indices encoded in the generated allocation types in erl_alloc.h.
@@ -181,6 +182,8 @@ impl ErtsAlcType {
     pub const ESTACK: Self = Self(41);
     /// Catch handler arrays (`ERTS_ALC_T_CATCHES`, erl_alloc.types), served by ll_alloc.
     pub const CATCHES: Self = Self(42);
+    /// Deferred trace messages (`ERTS_ALC_T_TRACE_MSG_QUEUE`), served by sl_alloc.
+    pub const TRACE_MSG_QUEUE: Self = Self(43);
 
     /// Name generated from `erl_alloc.types`.
     pub const fn name(self) -> &'static str {

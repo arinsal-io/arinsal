@@ -1,10 +1,12 @@
 //! Budgeted traversal of hash tables for `select`, `match`, `match_object` and `select_count`.
+//! Port of erts/emulator/beam/erl_db_hash.c, OTP-29.1.1.
 //!
 //! The VM drives one cycle per call of [`Table::hash_scan`] and keeps what a trapped call
 //! resumes from: the slot, the count and the results so far.
 
 use super::*;
-use crate::hash::HashTableWrite;
+use crate::hash::{HashNode, HashTableWrite};
+use crate::raw::hash_table::uncompressed_dbterm_tuple;
 use match_spec::{HeadKey, MatchProgram};
 use smallvec::SmallVec;
 
@@ -12,6 +14,20 @@ use smallvec::SmallVec;
 // Port of MAX_SELECT_CHUNK_ITERATIONS and MAX_SELECT_COUNT_ITERATIONS in
 // erts/emulator/beam/erl_db_hash.c, OTP-29.1.1.
 pub const HASH_SELECT_ITERATIONS: isize = 1000;
+
+// Port of erts/emulator/beam/erl_db_hash.c:2176 (select_chunk_on_match_res), OTP-29.1.1.
+#[inline(always)]
+fn select_chunk_on_match_res<H: HeapAlloc>(
+    result: Option<Term>,
+    dst: &mut H,
+    matches: &std::cell::Cell<Term>,
+    held: &std::cell::Cell<usize>,
+) {
+    if let Some(result) = result {
+        matches.set(TermBuilder::new(dst).cons(result, matches.get()));
+        held.set(held.get() + 1);
+    }
+}
 
 /// The chunk of a chunked `select`: its size and how many results the call holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,7 +284,7 @@ impl Table {
             let hash = (std::ptr::from_ref(&storage) as u64)
                 .wrapping_add(end.iterations_left as u64)
                 .wrapping_add(scheduler_reductions);
-            storage.shrink_after_select_delete(keypos, fixed_count() != 0, hash);
+            storage.shrink_after_select_delete(keypos, fixed, hash);
         }
         Ok((end, changed))
     }
@@ -284,7 +300,7 @@ impl Table {
         from: Option<usize>,
         iterations: isize,
         full: impl Fn() -> bool,
-        visit: impl FnMut(&StoredTerm) -> Result<(), EtsError>,
+        visit: impl FnMut(&HashNode) -> Result<(), EtsError>,
     ) -> Result<HashScanEnd, EtsError> {
         let Storage::Hash(storage) = &self.storage else {
             return Err(EtsError::BadArg);
@@ -340,8 +356,8 @@ impl Table {
             return Ok((end, match_list, got));
         }
         let mut runner = program.runner();
-        // `tb->common.compress` is tested once per table, not per object.
         let compressed = self.options.compressed;
+        let keypos = self.options.keypos;
         let held = std::cell::Cell::new(got);
         let matches = std::cell::Cell::new(match_list);
         let end = self.hash_scan(
@@ -351,24 +367,22 @@ impl Table {
             || chunk > 0 && held.get() >= chunk,
             |object| {
                 if compressed {
-                    object.with_term_for_filter(self.options.keypos, |term, stored| {
-                        if let Some(result) =
-                            runner.run_with_context_sized(term, dst, context, stored)?
-                        {
-                            matches.set(TermBuilder::new(dst).cons(result, matches.get()));
-                            held.set(held.get() + 1);
-                        }
+                    return object.with_term_for_filter(keypos, |term, stored| {
+                        let result =
+                            runner.run_with_context_sized(term, dst, context, stored, None)?;
+                        select_chunk_on_match_res(result, dst, &matches, &held);
                         Ok(())
-                    })
-                } else {
-                    if let Some(result) =
-                        runner.run_with_context_sized(object.term(), dst, context, Some(object))?
-                    {
-                        matches.set(TermBuilder::new(dst).cons(result, matches.get()));
-                        held.set(held.get() + 1);
-                    }
-                    Ok(())
+                    });
                 }
+                let result = runner.run_with_context_sized(
+                    uncompressed_dbterm_tuple(object),
+                    dst,
+                    context,
+                    Some(&object.data),
+                    None,
+                )?;
+                select_chunk_on_match_res(result, dst, &matches, &held);
+                Ok(())
             },
         )?;
         Ok((end, matches.get(), held.get()))
@@ -400,12 +414,17 @@ impl Table {
             budget,
             || false,
             |object| {
-                object.with_term_for_filter(self.options.keypos, |term, _| {
-                    runner.run_temporary(term, |result| {
-                        count += usize::from(result == Some(true_atom));
-                        Ok(())
+                let on_match = |result| {
+                    count += usize::from(result == Some(true_atom));
+                    Ok(())
+                };
+                if self.options.compressed {
+                    object.with_term_for_filter(self.options.keypos, |term, _| {
+                        runner.run_temporary(term, on_match)
                     })
-                })
+                } else {
+                    runner.run_temporary(uncompressed_dbterm_tuple(object), on_match)
+                }
             },
         )?;
         Ok((end, count))

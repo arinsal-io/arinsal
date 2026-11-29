@@ -477,7 +477,10 @@ fn trapped_calls_return_what_otp_returns() {
 
 #[test]
 fn size_proportional_bifs_charge_and_yield_like_otp() {
-    let reference = RefErl::start().expect("OTP 29.1.1 is required for this test");
+    // Count schedule-ins on one worker on both nodes. The in-process node takes +S at boot.
+    arinsal_vm::Vm::request_eval_plus_s(1);
+    let reference =
+        RefErl::start_with_erl_args(&["+S", "1"]).expect("OTP 29.1.1 is required for this test");
     let source = source();
     let beam = reference.compile_named(MODULE, &source, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();

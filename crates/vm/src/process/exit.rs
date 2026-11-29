@@ -145,10 +145,6 @@ impl Process {
         if resources & proc_flags::SYS_MON != 0 {
             crate::natives::erts_debug::monitor_process_exited(self, ctx.pid());
         }
-        // delete_all_trace_refs walks p->common.tracee.first_ref, which is NULL when untraced.
-        if ctx.erts_trace_flags() != 0 {
-            crate::trace::retain_exiting(ctx);
-        }
         // Port of erts/emulator/beam/erl_process.c:14318-14353
         // (ERTS_CONTINUE_EXIT_BLCKD_MSHED / ERTS_CONTINUE_EXIT_BLCKD_NMSHED), OTP-29.1.1.
         crate::natives::sys::release_multi_scheduling_blocks(self);
@@ -210,125 +206,22 @@ impl Process {
             .expect("an exiting process is in the process table until its ptab delete") else {
                 break;
             };
-            let tid = owned_table.tid();
-            let info = {
-                let registry = runtime.ets.read().unwrap();
-                registry.get(&tid).ok().map(|table| {
-                    (
-                        table.options.named_table.then(|| table.name()),
-                        table.options.heir,
-                    )
-                })
-            };
-            // The direct owner-list table identity remains linked through FREE_OWNED_TABLE.
-            let (name, heir) = info.expect("an owned table is in the ETS registry");
-            let transfer_changed = |expected: arinsal_ets::Heir| {
-                runtime
-                    .ets
-                    .read()
-                    .unwrap()
-                    .get(&tid)
-                    .ok()
-                    .is_none_or(|table| {
-                        let same_heir = table.options.heir.is_some_and(|current| {
-                            current.pid == expected.pid
-                                && current.started_interval == expected.started_interval
-                                && current.transfer == expected.transfer
-                                && current.data == expected.data
-                        });
-                        table.options.owner != owner || !same_heir
-                    })
-            };
-            {
-                // Port of erts/emulator/beam/erl_db.c:4898-4900 (give_table_to_heir),
-                // OTP-29.1.1: an owner that is its own heir keeps, and so deletes, the table.
-                let heir = heir.filter(|heir| heir.pid != owner);
-                if let Some(heir) = heir
-                    && let Some(pid) = Pid::from_term(heir.pid)
-                    && !heir.transfer
-                {
-                    // Port of erts/emulator/beam/erl_db.c:4910-4930 (give_table_to_heir),
-                    // OTP-29.1.1: `{heir, Pid}` hands the table over without a message.
-                    let alive = runtime.scheduler().is_ok_and(|scheduler| {
-                        scheduler.started_interval(pid) == Some(heir.started_interval)
-                    });
-                    if alive {
-                        let moved = crate::natives::ets::move_owned_table(
-                            runtime,
-                            ctx,
-                            arinsal_sched::ERTS_PROC_LOCK_MAIN,
-                            &tid,
-                            (me, arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X),
-                            (pid, None),
-                            Some(heir),
-                        )
-                        .is_ok();
-                        if moved {
-                            continue;
-                        }
-                        // give_away_to_heir drops db_lock while waiting for recipient MAIN, then
-                        // rechecks both owner and heir after db_lock is reacquired.
-                        if transfer_changed(heir) {
-                            continue;
-                        }
-                    }
-                } else if let Some(heir) = heir
-                && let Some(pid) = Pid::from_term(heir.pid)
-                // erl_db.c:4908: a heir that died and whose pid was reused keeps nothing.
-                && runtime.scheduler().is_ok_and(|scheduler| {
-                    scheduler.started_interval(pid) == Some(heir.started_interval)
-                }) {
-                    let mut heap = arinsal_term::VecHeap::new();
-                    // Port of erts/emulator/beam/erl_db.c:4959-4962
-                    // (send_ets_transfer_message), OTP-29.1.1.
-                    let tab = match name {
-                        Some(name) => Ok(Term::atom(name)),
-                        None => runtime
-                            .ets
-                            .read()
-                            .unwrap()
-                            .tid_term(&tid, &mut heap)
-                            .map_err(|_| arinsal_term::TermError::BadArg),
-                    };
-                    let message_term = tab.and_then(|tab| {
-                        let from = ctx.pid().to_term().ok_or(arinsal_term::TermError::BadArg)?;
-                        arinsal_term::TermBuilder::new(&mut heap).tuple(&[
-                            Term::atom(arinsal_term::atoms::ETS_TRANSFER),
-                            tab,
-                            from,
-                            heir.data,
-                        ])
-                    });
-                    if let Ok(message_term) = message_term {
-                        // erl_db.c:4914: the heir's F_USING_DB bit, so its exit releases the table.
-                        let moved = crate::natives::ets::move_owned_table(
-                            runtime,
-                            ctx,
-                            arinsal_sched::ERTS_PROC_LOCK_MAIN,
-                            &tid,
-                            (me, arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X),
-                            (pid, Some(message_term)),
-                            Some(heir),
-                        )
-                        .is_ok();
-                        if moved {
-                            continue;
-                        }
-                        if transfer_changed(heir) {
-                            continue;
-                        }
-                    }
-                }
+            let shared = owned_table.table();
+            let table = shared.write();
+            if table.options.owner != owner {
+                continue;
             }
-            // FREE_OWNED_TABLE: release storage, then delete_owned_table under STATUS.
-            let (mut garbage, fixations, fixation_nodes, deleting) = {
-                let mut registry = runtime.ets.write().unwrap();
-                registry
-                    .detach(&tid, |deleting| {
-                        crate::natives::erl_db::delete_sched_table(ctx.esdp(), deleting);
-                    })
-                    .expect("an owned table is in the ETS registry")
+            let Some(mut table) =
+                crate::natives::ets::give_away_to_heir(runtime, ctx, shared, table)
+            else {
+                continue;
             };
+            table.mark_deleted();
+            // FREE_OWNED_TABLE: release storage, then delete_owned_table under STATUS.
+            let (mut garbage, fixations, fixation_nodes, deleting) =
+                runtime.ets.detach_locked(shared, table, |deleting| {
+                    crate::natives::erl_db::delete_sched_table(ctx.esdp(), deleting);
+                });
             let fixation_work =
                 crate::natives::ets::free_table_fixations(self, ctx, me, fixation_nodes)
                     .expect("ETS fixation system task scheduling");
@@ -349,7 +242,7 @@ impl Process {
         }
         // UNFIX_TABLES
         let fixation_work = crate::natives::ets::with_current_fixed_tables(self, |fixations, _| {
-            runtime.ets.write().unwrap().release_fixations(fixations)
+            runtime.ets.release_fixations(fixations)
         });
         *reds -= fixation_work as isize;
         true
@@ -379,10 +272,8 @@ impl Process {
             self.slice_mut().rla_block = Some(block);
         }
         crate::signals::cleanup_sys_tasks(self, ctx);
-        // delete_all_trace_refs (erl_trace.c:3774) is a no-op when first_ref is NULL.
         if ctx.erts_trace_flags() != 0 {
             crate::trace::delete_unalive_refs(ctx, self);
-            crate::trace::clear(ctx);
         }
         let resources = proc_flags::resources_to_clean(ctx.exit_flags());
         if resources & proc_flags::DDLL != 0
@@ -856,15 +747,6 @@ impl Process {
                 self.heap.abi.i = crate::beam_jit_main::beam_continue_exit() as *const _;
                 return;
             }
-            crate::trace::emit(
-                Some(vm),
-                self,
-                ctx,
-                ctx.pid(),
-                crate::trace::EXITING,
-                "out_exited",
-                &zero,
-            );
             state.pend_spawn_monitors = self.exit_stage3(ctx, state.reason);
             state.pend_spawn = true;
         }
@@ -913,6 +795,21 @@ impl Process {
         // which releases the permission; the update is already published here.
         self.persistent_terms()
             .release_update_permission(crate::natives::sys::persistent_owner(ctx.pid()));
+        // Port of erts/emulator/beam/erl_process.c:14783-14788 (erts_continue_exit_process),
+        // OTP-29.1.1. The final scheduling event is queued before flushing and deleting refs.
+        crate::trace::emit(
+            Some(vm),
+            self,
+            ctx,
+            ctx.pid(),
+            crate::trace::EXITING,
+            "out_exited",
+            &zero,
+        );
+        ctx.flush_trace_messages();
+        if ctx.erts_trace_flags() != 0 {
+            crate::trace::clear(ctx);
+        }
         // ERTS_CONTINUE_EXIT_FREE / ERTS_CONTINUE_EXIT_DONE: FREE in `p->state`, then
         // delete_process.
         ctx.erts_proc_exit_free(self);

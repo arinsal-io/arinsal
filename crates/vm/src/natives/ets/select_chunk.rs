@@ -7,11 +7,11 @@
 //! (db_select_continue_tree_common, db_select_chunk_tree_common, ets_select_reverse),
 //! OTP-29.1.1.
 
-use super::{badarg, tuple_items};
+use super::badarg;
 use crate::VmError;
 use arinsal_ets::match_spec::MatchProgram;
 use arinsal_ets::{IterSafety, SavedKey};
-use arinsal_term::raw::Cons;
+use arinsal_term::raw::{Cons, Tuple};
 use arinsal_term::{HeapAlloc, Term, TermBuilder, copy_term};
 
 // Port of erts/emulator/beam/erl_db_hash.c (select_chunk_context_t), OTP-29.1.1.
@@ -43,23 +43,20 @@ fn small(term: Term) -> Option<i64> {
 
 /// Decode the continuation of a hash table: a 6-tuple, or a 7-tuple trap continuation.
 // Port of erts/emulator/beam/erl_db_hash.c, db_select_continue_hash, OTP-29.1.1.
-pub(super) fn decode_hash(items: &[Term]) -> Result<HashSelectContext, VmError> {
-    let arity = items.len();
-    if !(arity == 6 || (arity == 7 && small(items[6]).is_some())) {
-        return Err(badarg());
-    }
-    let slot = small(items[1]).ok_or_else(badarg)?;
-    let chunk = small(items[2]).ok_or_else(badarg)?;
-    let got = small(items[5]).ok_or_else(badarg)?;
+pub(super) fn decode_hash(tuple: Tuple<'_>) -> Result<HashSelectContext, VmError> {
+    let safety = match tuple.arity() {
+        6 => None,
+        7 => Some(decode_safety(tuple.get(6).unwrap())?),
+        _ => return Err(badarg()),
+    };
+    let slot = small(tuple.get(1).unwrap()).ok_or_else(badarg)?;
+    let chunk = small(tuple.get(2).unwrap()).ok_or_else(badarg)?;
+    let got = small(tuple.get(5).unwrap()).ok_or_else(badarg)?;
     if chunk < 0 || got < 0 {
         return Err(badarg());
     }
-    let reference = items[3];
+    let reference = tuple.get(3).unwrap();
     let program = MatchProgram::from_reference(reference).ok_or_else(badarg)?;
-    let safety = match items.get(6) {
-        Some(&safety) => Some(decode_safety(safety)?),
-        None => None,
-    };
     Ok(HashSelectContext {
         got: got as usize,
         safety,
@@ -67,7 +64,7 @@ pub(super) fn decode_hash(items: &[Term]) -> Result<HashSelectContext, VmError> 
         program,
         chunk: chunk as usize,
         slot: Some(if slot < 0 { usize::MAX } else { slot as usize }),
-        matches: accumulator(items[4])?,
+        matches: accumulator(tuple.get(4).unwrap())?,
     })
 }
 
@@ -98,15 +95,16 @@ fn encode_safety(safety: IterSafety) -> i64 {
 
 /// Decode a simple hash trap continuation: `{Tid, Slot, MatchProgram, Got, Safety}`.
 // Port of erts/emulator/beam/erl_db_hash.c (unpack_simple_continuation), OTP-29.1.1.
-pub(super) fn decode_count(items: &[Term]) -> Result<HashSelectContext, VmError> {
-    let [_, slot, reference, got, safety] = *items else {
+pub(super) fn decode_count(tuple: Tuple<'_>) -> Result<HashSelectContext, VmError> {
+    if tuple.arity() != 5 {
         return Err(badarg());
-    };
-    let got = count(got)?;
-    let slot = small(slot).ok_or_else(badarg)?;
+    }
+    let got = count(tuple.get(3).unwrap())?;
+    let slot = small(tuple.get(1).unwrap()).ok_or_else(badarg)?;
+    let reference = tuple.get(2).unwrap();
     Ok(HashSelectContext {
         got,
-        safety: Some(decode_safety(safety)?),
+        safety: Some(decode_safety(tuple.get(4).unwrap())?),
         reference: Some(reference),
         program: MatchProgram::from_reference(reference).ok_or_else(badarg)?,
         chunk: 0,
@@ -117,18 +115,19 @@ pub(super) fn decode_count(items: &[Term]) -> Result<HashSelectContext, VmError>
 
 /// Decode a tree count trap: `{Tid, LastKey, EndCondition, MatchProgram, Got}`.
 // Port of erts/emulator/beam/erl_db_tree.c (db_select_count_continue_tree_common), OTP-29.1.1.
-pub(super) fn decode_tree_count(items: &[Term]) -> Result<TreeSelectContext, VmError> {
-    let [_, key, end_condition, reference, got] = *items else {
+pub(super) fn decode_tree_count(tuple: Tuple<'_>) -> Result<TreeSelectContext, VmError> {
+    if tuple.arity() != 5 {
         return Err(badarg());
-    };
+    }
+    let reference = tuple.get(3).unwrap();
     Ok(TreeSelectContext {
-        got: count(got)?,
+        got: count(tuple.get(4).unwrap())?,
         reference: Some(reference),
         program: MatchProgram::from_reference(reference).ok_or_else(badarg)?,
         chunk: 0,
         reverse: false,
-        end_condition,
-        last_key: Some(key),
+        end_condition: tuple.get(2).unwrap(),
+        last_key: tuple.get(1),
         accum: Term::NIL,
     })
 }
@@ -143,13 +142,14 @@ fn count(got: Term) -> Result<usize, VmError> {
 
 /// Decode the continuation of an ordered table: an 8-tuple.
 // Port of erts/emulator/beam/erl_db_tree.c, db_select_continue_tree_common, OTP-29.1.1.
-pub(super) fn decode_tree(items: &[Term]) -> Result<TreeSelectContext, VmError> {
-    let [_, key, end_condition, chunk, reference, accum, reverse, got] = *items else {
+pub(super) fn decode_tree(tuple: Tuple<'_>) -> Result<TreeSelectContext, VmError> {
+    if tuple.arity() != 8 {
         return Err(badarg());
-    };
-    let chunk = small(chunk).ok_or_else(badarg)?;
-    let reverse = small(reverse).ok_or_else(badarg)?;
-    let got = small(got).ok_or_else(badarg)?;
+    }
+    let chunk = small(tuple.get(3).unwrap()).ok_or_else(badarg)?;
+    let reverse = small(tuple.get(6).unwrap()).ok_or_else(badarg)?;
+    let got = small(tuple.get(7).unwrap()).ok_or_else(badarg)?;
+    let reference = tuple.get(4).unwrap();
     let program = MatchProgram::from_reference(reference).ok_or_else(badarg)?;
     if chunk < 0 || got < 0 {
         return Err(badarg());
@@ -160,19 +160,20 @@ pub(super) fn decode_tree(items: &[Term]) -> Result<TreeSelectContext, VmError> 
         program,
         chunk: chunk as usize,
         reverse: reverse != 0,
-        end_condition,
-        last_key: Some(key),
-        accum: accumulator(accum)?,
+        end_condition: tuple.get(2).unwrap(),
+        last_key: tuple.get(1),
+        accum: accumulator(tuple.get(5).unwrap())?,
     })
 }
 
-/// The elements of the continuation argument of `select/1`.
-pub(super) fn continuation_items(term: Term) -> Result<Vec<Term>, VmError> {
-    let items = tuple_items(term).ok_or_else(badarg)?;
-    if items.is_empty() {
+/// Read the continuation directly from the BIF argument for the duration of the call.
+// Port of erts/emulator/beam/erl_db.c (ets_select_trap_1, ets_select1), OTP-29.1.1.
+pub(super) fn continuation_tuple<'h>(term: Term) -> Result<Tuple<'h>, VmError> {
+    let tuple = Tuple::try_from(term).map_err(|_| badarg())?;
+    if tuple.arity() == 0 {
         return Err(badarg());
     }
-    Ok(items.into_vec())
+    Ok(tuple)
 }
 
 /// The result of a hash traversal whose buckets are exhausted or whose chunk filled.

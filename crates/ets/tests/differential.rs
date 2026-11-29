@@ -415,7 +415,12 @@ fn run_local(kind: TableType, operations: &[OwnedTerm]) -> Vec<OwnedTerm> {
                 }
             }
             "update_element" => {
-                match table.update_element(argument, &[Some((2, Term::small(7).unwrap()))], None) {
+                match table.update_element(
+                    argument,
+                    &[Some((2, Term::small(7).unwrap()))],
+                    None,
+                    &mut VecHeap::new(),
+                ) {
                     Ok(changed) => atom(if changed { "true" } else { "false" }),
                     Err(arinsal_ets::EtsError::BadArg | arinsal_ets::EtsError::BadArgCause(_)) => {
                         atom("badarg")
@@ -2472,13 +2477,23 @@ fn update_element_default_against_otp_29() {
     let default = arinsal_term::TermBuilder::new(&mut input)
         .tuple(&[other, Term::small(0).unwrap()])
         .unwrap();
+    let mut output = VecHeap::new();
     let first = table
-        .update_element(key, &[Some((2, Term::small(9).unwrap()))], Some(default))
+        .update_element(
+            key,
+            &[Some((2, Term::small(9).unwrap()))],
+            Some(default),
+            &mut output,
+        )
         .unwrap();
     let second = table
-        .update_element(key, &[Some((2, Term::small(11).unwrap()))], Some(default))
+        .update_element(
+            key,
+            &[Some((2, Term::small(11).unwrap()))],
+            Some(default),
+            &mut output,
+        )
         .unwrap();
-    let mut output = VecHeap::new();
     let wanted = table
         .lookup(key, &mut output)
         .unwrap()

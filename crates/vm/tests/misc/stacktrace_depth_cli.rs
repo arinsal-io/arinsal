@@ -4,9 +4,9 @@
 //! (beam_common.c:883, OTP-29.1.1).
 
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 use arinsal_difftest::RefErl;
+use similar_asserts::assert_eq;
 
 const MODULE: &str = r#"
 -module(bt_depth_cli).
@@ -64,25 +64,16 @@ b(X) -> error({b, X}).
 const EVAL: &str = "bt_depth_cli:run(), halt().";
 
 fn run(program: &std::path::Path, dir: &std::path::Path) -> String {
-    let mut child = Command::new(program)
+    // Drain both pipes while the runtime is running: its trace can exceed the pipe capacity.
+    let output = Command::new("timeout")
+        .arg("120")
+        .arg(program)
         .args(["-noshell", "-pa"])
         .arg(dir)
         .args(["-eval", EVAL])
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|e| panic!("spawn {}: {e}", program.display()));
-    let started = Instant::now();
-    while child.try_wait().expect("wait").is_none() {
-        if started.elapsed() > Duration::from_secs(120) {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("{} did not finish", program.display());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let output = child.wait_with_output().expect("output");
+        .output()
+        .unwrap_or_else(|e| panic!("run {}: {e}", program.display()));
     assert!(
         output.status.success(),
         "{} failed ({:?}): {}",

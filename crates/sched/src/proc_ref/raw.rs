@@ -193,6 +193,150 @@ pub struct ProcLockGuard<'a, C> {
     _thread: PhantomData<*mut ()>,
 }
 
+/// `Process.common.tracee.first_ref`. Any process lock protects a read, and all protect a write.
+pub(crate) struct TraceeCell<C>(std::cell::UnsafeCell<C>);
+
+// SAFETY: readers hold a process lock; structural writers hold them all. Concurrent writes to
+// the return-to mark use the atomic flag word of the reference.
+unsafe impl<C: Send + Sync> Sync for TraceeCell<C> {}
+
+impl<C> TraceeCell<C> {
+    pub(crate) fn new(data: C) -> Self {
+        Self(std::cell::UnsafeCell::new(data))
+    }
+
+    /// The caller must hold a process lock and prevent structural writes until `read` returns.
+    pub(crate) unsafe fn read<R>(&self, read: impl FnOnce(&C) -> R) -> R {
+        // SAFETY: the caller holds a lock that excludes writers for the duration of the read.
+        read(unsafe { &*self.0.get() })
+    }
+
+    /// The caller must hold all process locks and prevent other borrows until `write` returns.
+    pub(crate) unsafe fn write<R>(&self, write: impl FnOnce(&mut C) -> R) -> R {
+        // SAFETY: the caller holds all locks and does not expose a competing borrow.
+        write(unsafe { &mut *self.0.get() })
+    }
+}
+
+impl<M: crate::SignalMessage> crate::ProcShared<M> {
+    pub(crate) fn snapshot_tracee(&self) -> crate::ErtsTracerRefOwners<M> {
+        let _trace = self.lock_trace();
+        // SAFETY: TRACE excludes structural writers and snapshots own what they return.
+        unsafe {
+            self.tracee.read(|refs| {
+                refs.iter()
+                    .filter_map(|reference| {
+                        Some(reference.snapshot(M::trace_session_owner(&reference.session)?))
+                    })
+                    .collect()
+            })
+        }
+    }
+}
+
+impl<M: crate::SignalMessage> crate::SignalProbe<M> {
+    /// Copy the process's refs while holding TRACE, for a reader without MAIN.
+    pub fn erts_tracee(&self) -> crate::ErtsTracerRefOwners<M> {
+        self.shared().snapshot_tracee()
+    }
+
+    /// Read the process's live tracer refs under MAIN.
+    ///
+    /// # Safety
+    /// The probe's process must hold MAIN on this thread. `read` must keep it held and
+    /// must not change the tracee list or take a mutable reference to any of its refs.
+    pub unsafe fn erts_read_tracee<R>(
+        &self,
+        read: impl FnOnce(&crate::ErtsTracerRefs<M>) -> R,
+    ) -> R {
+        // SAFETY: MAIN remains held and the callback only reads the list.
+        unsafe { self.shared().tracee.read(read) }
+    }
+}
+
+impl<T: Task> crate::Process<T> {
+    // Port of erts/emulator/beam/erl_process.c:9726-9735 (erts_schedule), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn schedule_out_locks(&self, esdp: &crate::ErtsSchedulerData<T>) {
+        use crate::process_lock::ERTS_PROC_LOCKS_SCHEDULE_OUT;
+        let lck = self.input.proc_lock();
+        flags::erts_proc_lock(lck, ERTS_PROC_LOCKS_SCHEDULE_OUT);
+        // SAFETY: TRACE protects the queue and this borrow ends before any lock release.
+        if !unsafe { &*self.trace_msg_q.data.get() }.is_empty() {
+            flags::erts_proc_unlock(lck, ERTS_PROC_LOCKS_SCHEDULE_OUT);
+            esdp.run_queue.schedule_flush_trace_messages(self, true);
+            flags::erts_proc_lock(lck, ERTS_PROC_LOCKS_SCHEDULE_OUT);
+        }
+        #[cfg(debug_assertions)]
+        {
+            self.status.record_lock();
+            self.trace_msg_q.record_lock();
+        }
+    }
+
+    // Port of erts/emulator/beam/erl_process.c:9756 (erts_schedule), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn unlock_schedule_out(&self, main: ProcLockGuard<'_, super::TaskCell<T>>) {
+        use crate::process_lock::ERTS_PROC_LOCKS_SCHEDULE_OUT;
+        #[cfg(debug_assertions)]
+        {
+            self.trace_msg_q.record_unlock();
+            self.status.record_unlock();
+        }
+        let locks = main.into_unlocked_by_caller() | ERTS_PROC_LOCKS_SCHEDULE_OUT;
+        flags::erts_proc_unlock(self.input.proc_lock(), locks);
+    }
+
+    // Port of erts/emulator/beam/erl_trace.c:3792 (erts_sum_all_trace_flags), OTP-29.1.1.
+    pub(crate) fn change_tracee_locked<R>(
+        &self,
+        sensitive: u32,
+        change: impl FnOnce(&mut crate::ErtsTracerRefs<T::Message>) -> R,
+    ) -> R {
+        #[cfg(debug_assertions)]
+        assert!(self.cell.is_owned() && self.trace_msg_q.is_owned());
+        // SAFETY: the caller holds ALL, including TRACE. Reentering a tracee writer would
+        // have to take those locks again. The callback has exclusive access to the list.
+        unsafe {
+            self.tracee.write(|refs| {
+                let result = change(refs);
+                let sensitive = self.trace_flags.load(Ordering::Relaxed) & sensitive;
+                refs.retain(|reference| reference.flags() != u64::from(sensitive));
+                let flags = refs
+                    .iter()
+                    .fold(0, |all, reference| all | reference.flags());
+                self.trace_flags.store(
+                    if sensitive != 0 {
+                        sensitive
+                    } else {
+                        flags as u32
+                    },
+                    Ordering::Release,
+                );
+                result
+            })
+        }
+    }
+
+    // Port of erts/emulator/beam/bif.c:2173 (process_flag_2, sensitive), OTP-29.1.1.
+    pub(crate) fn set_tracee_sensitive_locked(&self, on: bool, sensitive: u32) {
+        #[cfg(debug_assertions)]
+        assert!(self.cell.is_owned() && self.trace_msg_q.is_owned());
+        // SAFETY: the caller holds ALL and the callback does not reenter tracee access.
+        unsafe {
+            self.tracee.write(|refs| {
+                let mut flags = 0;
+                for reference in refs.iter() {
+                    reference.set_mark(sensitive, on);
+                    flags |= reference.flags() as u32;
+                }
+                self.trace_flags
+                    .store(if on { sensitive } else { flags }, Ordering::Release);
+            });
+        }
+    }
+}
+
 // Port of erts/emulator/beam/erl_lock_check.c (get_my_locked_locks, erts_lc_have_locks),
 // OTP-29.1.1. The records belong to the locking thread, including across a kept guard.
 #[cfg(debug_assertions)]
