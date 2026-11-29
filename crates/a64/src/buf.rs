@@ -60,13 +60,21 @@ pub struct LabelTable {
 const UNBOUND: usize = usize::MAX;
 
 impl LabelTable {
-    /// Writes the absolute addresses emitted by `embed_label` into the allocated code image.
-    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:932, OTP-29.1.1.
-    pub fn relocate(&self, image: &mut [u8], base: usize) {
+    /// Relocates the text section's embedded addresses against the executable base.
+    // Port of erts/emulator/asmjit/core/codeholder.cpp (relocate_to_base), OTP-29.1.1.
+    pub fn relocate(&self, text: &mut [u32], base: usize) {
         for &(site, label) in &self.relocations {
             let address = base + self[&label];
-            image[site..site + 8].copy_from_slice(&(address as u64).to_le_bytes());
+            Self::write_address(text, site, address);
         }
+    }
+
+    /// Writes an absolute address at an embedded word's byte offset in the text section.
+    // Port of erts/emulator/asmjit/core/codeholder.cpp (relocate_to_base), OTP-29.1.1.
+    pub fn write_address(text: &mut [u32], site: usize, address: usize) {
+        let word = site / 4;
+        text[word] = address as u32;
+        text[word + 1] = ((address as u64) >> 32) as u32;
     }
 
     /// The offset `label` is bound at.

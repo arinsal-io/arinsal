@@ -395,8 +395,10 @@ impl BeamAssembler {
         let base = memory.as_ptr() as usize;
         // `code.relocate_to_base(executable)`, `code.copy_flattened_data(writable, ...)`.
         code.relocate(base as u64)?;
-        let image = code.image()?;
-        memory.write(0, &image).map_err(|_| AsmError::AllocCode)?;
+        let writable = memory
+            .writable(0, code.code_size())
+            .map_err(|_| AsmError::AllocCode)?;
+        code.copy_flattened_data(writable)?;
         self.code = Some(code);
         self.base_address = Some(base);
         Ok(memory)

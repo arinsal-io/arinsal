@@ -391,8 +391,11 @@ impl Process {
                         crate::monitor_link::UnlinkOp::take_signal(node)
                             .expect("host unlink node has an unlink operation");
                     let cost = if ack {
+                        // erl_proc_sig_queue.c:6733 (ERTS_SIG_Q_OP_UNLINK_ACK): release the
+                        // matching link before destroying the unlink operation.
+                        let cost = self.handle_unlink_ack_signal(from, id);
                         drop(unlink_op);
-                        self.handle_unlink_ack_signal(from, id)
+                        cost
                     } else {
                         self.handle_unlink_signal(ctx, from, id, Some(unlink_op))
                     };
@@ -479,6 +482,17 @@ impl Process {
                     Self::erts_proc_notify_new_message(ctx);
                 }
                 cnt += 1;
+                continue;
+            }
+            // Port of erl_proc_sig_queue.c:6949-6968 (OP_NIF_SELECT), OTP-29.1.1.
+            if sigtag::op(tag) == sigtag::OP_NIF_SELECT {
+                let (term, fd) = nif_select_signal_data(&node);
+                crate::check_io::erts_io_handle_nif_select(fd);
+                node.payload = Payload::Message(Message::combined_message(term));
+                arinsal_sched::event_node_set_tag(&mut node);
+                self.move_message(ctx, node);
+                Self::erts_proc_notify_new_message(ctx);
+                cnt += 5;
                 continue;
             }
             let from = node.from();
@@ -999,6 +1013,9 @@ impl Process {
             }
             arinsal_sched::Signal::LiteralAreaCopy(_) => {
                 unreachable!("handle_cla preserves the literal-copy signal while it yields")
+            }
+            arinsal_sched::Signal::NifSelect => {
+                unreachable!("NIF select signals are converted with their inline fragment")
             }
             arinsal_sched::Signal::Flush => {
                 unreachable!("FLUSH is handled in handle_incoming before handle_signal")

@@ -436,7 +436,6 @@ impl CompiledVersion {
         staging: &crate::code_ix::Staging,
         module: &arinsal_loader::Module,
         beam: &BeamFile,
-        uniq: [u8; 16],
         deferred: bool,
     ) {
         crate::native_bridge::register_native_module(self.code_hdr, self.code_end);
@@ -462,7 +461,7 @@ impl CompiledVersion {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (index, (lambda, literal)) in beam.lambdas.iter().zip(literals).enumerate() {
                 let index = index as u32;
-                let entry = put_lambda(tables, module.name_atom, uniq, index, lambda);
+                let entry = put_lambda(tables, module.name_atom, beam.checksum, index, lambda);
                 if let Some(literal) = literal {
                     raw::bind_lambda_literal(literal, &entry);
                 }
@@ -486,14 +485,12 @@ impl CompiledVersion {
     pub(crate) fn unpublish(&self) {
         // Port of erts/emulator/beam/beam_bif_load.c:2269 (beam_catches_delmod in purge
         // complete), OTP-29.1.1.
-        let code = crate::code_ix::global();
         crate::beam_catches::beam_catches_delmod(
-            code,
             self.catch_head
                 .swap(crate::beam_catches::BEAM_CATCHES_NIL, Ordering::Relaxed),
             self.code_start,
             self.code_end - self.code_start,
-            code.active(),
+            crate::code_ix::erts_active_code_ix(),
         );
         crate::native_bridge::unregister_native_module(self.code_hdr);
         if let Some(area) = self.literal_area.take() {
@@ -1044,7 +1041,6 @@ impl ModuleEnv for VmModuleEnv<'_> {
 pub(crate) fn compile(
     beam: &arinsal_beam::BeamFile,
     module: &mut arinsal_loader::Module,
-    _md5: Option<[u8; 16]>,
     line_breakpoints: bool,
     _code_ix: &crate::code_ix::CodeIndexes,
     failure: &mut Option<arinsal_beamjit::CompileError>,

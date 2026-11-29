@@ -13,8 +13,8 @@ pub(crate) mod raw;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use crate::{RunPort, Scheduled, Task, first_process_queue};
-pub(crate) use raw::RqLink;
+use crate::{RunPort, Task, first_process_queue};
+pub(crate) use raw::{RqLink, RunqProc};
 
 /// Four callbacks are detached by one exec_misc_ops pass (ERTS_MAX_MISC_OPS - 1).
 // Port of erts/emulator/beam/erl_process.h:375, OTP-29.1.1.
@@ -103,17 +103,17 @@ impl<T: Task> ProcQueues<T> {
             .map(|lists| LockedRunQueue { owner: self, lists })
     }
 
-    /// Lock, enqueue, unlock (`add2runq`). An entry of kind `Not` is not queued.
+    /// Lock, `enqueue_process(runq, prio, p)`, unlock.
+    // Port of erts/emulator/beam/erl_process.c:6868 (add2runq: erts_runq_lock,
+    // enqueue_process, erts_runq_unlock), OTP-29.1.1.
     #[inline]
-    pub(crate) fn push(&self, item: Scheduled<T>) {
-        if item.kind != crate::Enqueue::Not {
-            self.lock().push(item);
-        }
+    pub(crate) fn enqueue_process(&self, prio: usize, p: RunqProc<T>) {
+        self.lock().enqueue_process(prio, p);
     }
 
     /// Lock, take the next entry, unlock.
-    pub(crate) fn pop_next(&self) -> Option<Scheduled<T>> {
-        self.lock().pop_next()
+    pub(crate) fn pick_next_process(&self) -> Option<(RunqProc<T>, usize)> {
+        self.lock().pick_next_process()
     }
 
     /// Lock, unqueue up to `max` accepted entries, unlock.
@@ -122,12 +122,12 @@ impl<T: Task> ProcQueues<T> {
         queue: usize,
         max: usize,
         accept: impl FnMut(&crate::proc_ref::ProcRef<T>) -> bool,
-    ) -> Vec<Scheduled<T>> {
+    ) -> Vec<(RunqProc<T>, usize)> {
         self.lock().take(queue, max, accept)
     }
 
     /// Lock, unqueue every entry, unlock.
-    pub(crate) fn drain(&self) -> Vec<Scheduled<T>> {
+    pub(crate) fn drain(&self) -> Vec<(RunqProc<T>, usize)> {
         self.lock().drain()
     }
 }
@@ -156,44 +156,32 @@ impl<T: Task> LockedRunQueue<'_, T> {
         self.lists.full_reds_history[index] = change;
     }
 
-    /// Append to the tail of the entry's priority queue (`enqueue_process`); a `Proxy` entry
-    /// is the second entry of an already queued process (`ERTS_PSFLG_PROXY`).
+    /// `enqueue_process(rq, prio, p)`: count the entry at `prio` (`erts_inc_runq_len`) and link
+    /// `p`, the process or a proxy of it, at the tail of its priority queue.
+    // Port of erts/emulator/beam/erl_process.c:3957 (enqueue_process), OTP-29.1.1.
     #[inline]
-    pub(crate) fn push(&mut self, item: Scheduled<T>) {
-        // `ERTS_ENQUEUE_NOT`: the process already has an entry at this priority or higher.
-        if item.kind == crate::Enqueue::Not {
-            return;
-        }
-        let queue = item.queue();
-        let proxy = item.kind == crate::Enqueue::Proxy;
-        // Port of erts/emulator/beam/erl_process.c:3959 (enqueue_process:
-        // erts_inc_runq_len), OTP-29.1.1: every entry, a proxy too, counts at its priority.
-        let prio = item.prio;
-        self.owner.info.add_len(usize::from(prio), 1);
-        self.lists.push_back(queue, item, proxy);
+    pub(crate) fn enqueue_process(&mut self, prio: usize, p: RunqProc<T>) {
+        self.owner.info.add_len(prio, 1);
+        self.lists.enqueue_process(prio, p);
     }
 
-    /// `unqueue_process`: the entry leaves the lengths at the priority it was counted at
-    /// (erl_process.c:3990 erts_dec_runq_len with `ERTS_PSFLGS_GET_PRQ_PRIO`).
+    /// `pick_next_process` in `erts_schedule` up to `dequeue_process`: the first entry of the
+    /// highest non-empty queue, a low priority entry requeued until it has been at the head
+    /// `RESCHEDULE_LOW` times (`check_requeue_process`); `dequeue_process` decrements the
+    /// length at the priority the entry was counted at (`erts_dec_runq_len`), which it returns
+    /// with the entry (`*statep`).
+    // Port of erts/emulator/beam/erl_process.c:9993-10024 (pick_next_process) and :4004
+    // (dequeue_process, unqueue_process), OTP-29.1.1.
     #[inline]
-    fn uncount(&self, item: &Scheduled<T>) {
-        let prio = usize::from(item.prio);
-        self.owner.info.sub_len(prio, 1);
-    }
-
-    /// The next entry of `pick_next_process` in `erts_schedule`: the first entry of the highest
-    /// non-empty queue, a low priority entry requeued until it has been at the head
-    /// `RESCHEDULE_LOW` times (`check_requeue_process`).
-    pub(crate) fn pop_next(&mut self) -> Option<Scheduled<T>> {
+    pub(crate) fn pick_next_process(&mut self) -> Option<(RunqProc<T>, usize)> {
         loop {
-            let (priority, _) = first_process_queue(self.owner.qmask())?;
-            if self.lists.requeue_head(priority) {
+            let (prio_q, _) = first_process_queue(self.owner.qmask())?;
+            if self.lists.check_requeue_process(prio_q) {
                 continue;
             }
-            let item = self.lists.pop_front(priority);
-            if let Some(item) = item {
-                self.uncount(&item);
-                return Some(item);
+            if let Some((p, prio)) = self.lists.dequeue_process(prio_q) {
+                self.owner.info.sub_len(prio, 1);
+                return Some((p, prio));
             }
         }
     }
@@ -206,19 +194,19 @@ impl<T: Task> LockedRunQueue<'_, T> {
         queue: usize,
         max: usize,
         accept: impl FnMut(&crate::proc_ref::ProcRef<T>) -> bool,
-    ) -> Vec<Scheduled<T>> {
+    ) -> Vec<(RunqProc<T>, usize)> {
         let taken = self.lists.take(queue, max, accept);
-        for item in &taken {
-            self.uncount(item);
+        for &(_, prio) in &taken {
+            self.owner.info.sub_len(prio, 1);
         }
         taken
     }
 
     /// Unqueue every entry (`evacuate_run_queue`).
-    pub(crate) fn drain(&mut self) -> Vec<Scheduled<T>> {
+    pub(crate) fn drain(&mut self) -> Vec<(RunqProc<T>, usize)> {
         let all = self.lists.drain();
-        for item in &all {
-            self.uncount(item);
+        for &(_, prio) in &all {
+            self.owner.info.sub_len(prio, 1);
         }
         all
     }

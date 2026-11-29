@@ -76,7 +76,7 @@ fn erts_register_name(
     let handle = {
         let _ports = rt.ports.lock().unwrap();
         let handle = rt.ports.get(id).ok_or(none)?;
-        if handle.exit_complete() {
+        if !handle.is_alive() {
             return Err(none);
         }
         handle

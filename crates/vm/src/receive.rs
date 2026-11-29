@@ -460,6 +460,7 @@ impl Process {
     // Port of erts/emulator/beam/erl_proc_sig_queue.h:2331 (erts_msgq_set_save_first) and
     // erl_proc_sig_queue.c:4591 (erts_msgq_remove_leading_recv_markers_set_save_first),
     // OTP-29.1.1.
+    #[inline]
     pub(crate) fn msgq_set_save_first(&mut self) {
         if let Some(blk) = self.receive_marker_block.as_mut() {
             blk.clear_pending_set_save();
@@ -938,91 +939,34 @@ impl Process {
         self.pass_markers_at_save();
     }
 
-    /// Removes the first message of a plain receive: no queued priority range, receive marker,
-    /// memory breakpoint or seq_trace token. Priority items alone do not exclude this path.
-    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1167 (beam_jit_remove_message:
-    // erts_msgq_unlink_msg_set_save_first) and erl_proc_sig_queue.h:2366, OTP-29.1.1.
+    /// `beam_jit_remove_message` after `save_calls`: the matched message at the save pointer
+    /// leaves the queue. Its seq_trace token (`ERL_MESSAGE_TOKEN(msgp)`) becomes the
+    /// receiver's (`NIL` clears it, `am_undefined`, a port's message, leaves it), then
+    /// `erts_msgq_unlink_msg_set_save_first`, `CANCEL_TIMER`, `erts_save_message_in_proc`, and
+    /// `F_DELAY_GC` is cleared.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1077-1171 (beam_jit_remove_message)
+    // and erl_proc_sig_queue.h:2366 (erts_msgq_unlink_msg_set_save_first), OTP-29.1.1.
     #[inline]
-    pub(crate) fn remove_first_message(&mut self) -> Result<bool, VmError> {
-        if !self.inbox.entries.save_is_first()
-            || *self.inbox.flags_mut() & FS_PRIO_MQ_END_MARK != 0
-            || self.receive_marker_block.is_some()
-            || crate::proc_create::raw::erts_psd_get::<Vec<crate::trace_bp::ProcBpTrace>>(
-                &self.psd,
-                crate::proc_create::raw::ERTS_PSD_CALL_MEMORY_BP,
-            )
-            .is_some_and(|entries| !entries.is_empty())
-            || !self
-                .inbox
-                .pop_front_untokened(&mut self.heap, self.seq_trace_token.is_some())?
-        {
-            return Ok(false);
+    pub(crate) fn remove_message(&mut self) {
+        let state = self.inbox.take_token_at_save();
+        if crate::seq_trace::needs_receive(&state, self) {
+            let term = *self.inbox.peek().expect("the matched message is at save");
+            if let Some(pid) = self.self_pid() {
+                let message = arinsal_term::to_owned(term)
+                    .unwrap_or(arinsal_etf::OwnedTerm::atom("undefined"));
+                crate::seq_trace::on_receive(self, None, pid, state, message);
+            }
         }
-        self.set_delay_gc(false);
-        crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_off(self);
-        // erts_msgq_unlink_msg_set_save_first: SAVE_INFO_FIRST so a later
-        // insert_prepared_prio_msg retargets save. A scheduled port-op reply
-        // (erts_msgq_set_save_end) leaves LAST until this receive.
-        self.msgq_set_save_first();
-        self.cancel_receive_timer();
-        Ok(true)
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn remove_message(
-        &mut self,
-        ctx: Option<&mut arinsal_sched::RunCtx<'_, crate::Process>>,
-    ) -> Result<(), VmError> {
-        self.remove_message_inner(ctx)
-    }
-
-    fn remove_message_inner(
-        &mut self,
-        ctx: Option<&mut arinsal_sched::RunCtx<'_, crate::Process>>,
-    ) -> Result<(), VmError> {
-        // Port of erts/emulator/beam/erl_message.c:975 (erts_save_message_in_proc,
-        // erts_adjust_message_break), OTP-29.1.1: a message that was copied onto the heap is
-        // counted by call_memory when it is received.
-        let call_memory_active = crate::proc_create::raw::erts_psd_get::<
-            Vec<crate::trace_bp::ProcBpTrace>,
-        >(
-            &self.psd, crate::proc_create::raw::ERTS_PSD_CALL_MEMORY_BP
-        )
-        .is_some_and(|entries| !entries.is_empty());
-        let on_heap_words = if call_memory_active && self.inbox.is_on_heap_at_save() {
-            self.inbox
-                .peek()
-                .map_or(0, |term| arinsal_term::size_object(*term))
-        } else {
-            0
-        };
-        let removed_message = self.inbox.remove_to_heap_with_token(&mut self.heap)?;
-        // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1168-1171 (beam_jit_remove_message:
-        // erts_save_message_in_proc, then F_DELAY_GC cleared), OTP-29.1.1.
-        self.set_delay_gc(false);
-        if on_heap_words != 0 {
-            crate::trace_bp::adjust_memory_break(self, on_heap_words as i64);
-        }
-        let (term, state) = removed_message
-            .ok_or_else(|| VmError::Unsupported("remove_message without current message".into()))?;
-
-        // Native code removes messages without the run context; the process knows its pid.
-        if crate::seq_trace::needs_receive(&state, self)
-            && let Some(pid) = ctx
-                .as_deref()
-                .map(|run_ctx| run_ctx.pid())
-                .or(self.self_pid())
-        {
-            let message =
-                arinsal_term::to_owned(term).unwrap_or(arinsal_etf::OwnedTerm::atom("undefined"));
-            crate::seq_trace::on_receive(self, ctx, pid, state, message);
-        }
-        // Port of erts/emulator/beam/erl_proc_sig_queue.h:2367
-        // (erts_msgq_unlink_msg_set_save_first), OTP-29.1.1.
+        let node = self
+            .inbox
+            .entries
+            .unlink_at_save()
+            .expect("the matched message is at save");
         crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_off(self);
         self.msgq_set_save_first();
         self.cancel_receive_timer();
-        Ok(())
+        self.erts_save_message_in_proc(node);
+        self.set_delay_gc(false);
     }
 
     #[inline(always)]
@@ -1257,7 +1201,7 @@ mod tests {
             process.heap.abi.sig_qs.recv_mrk_blk,
             std::ptr::from_ref(block) as usize
         );
-        process.remove_message(None).unwrap();
+        process.remove_message();
         assert!(process.receive_marker_block.is_none());
         similar_asserts::assert_eq!(process.heap.abi.sig_qs.recv_mrk_blk, 0);
         process.inbox.push_back(Term::small(8).unwrap());
@@ -1296,7 +1240,7 @@ mod tests {
                 .as_ref()
                 .map_or(0, |markers| markers.len());
             assert!(live <= MARKER_SLOTS);
-            process.remove_message(None).unwrap();
+            process.remove_message();
         }
         // The leading markers went with the last message.
         assert!(process.receive_marker_block.is_none());
@@ -1319,9 +1263,9 @@ mod tests {
         process.push_priority_message(exit);
         process.prio_item_deleted(super::PrioItemType::Link);
         similar_asserts::assert_eq!(process.inbox.peek().copied(), Some(exit));
-        process.remove_message(None).unwrap();
+        process.remove_message();
         similar_asserts::assert_eq!(process.inbox.peek().copied(), Some(first));
-        process.remove_message(None).unwrap();
+        process.remove_message();
         assert!(process.inbox.peek().is_none());
     }
 
@@ -1338,15 +1282,15 @@ mod tests {
         let exit = Term::small(2).unwrap();
         process.msgq_set_save_end();
         process.inbox.push_back(reply);
-        assert!(process.remove_first_message().unwrap());
+        process.remove_message();
         process.inbox.push_back(first);
         process.prio_item_added(super::PrioItemType::Link);
         process.push_priority_message(exit);
         process.prio_item_deleted(super::PrioItemType::Link);
         similar_asserts::assert_eq!(process.inbox.peek().copied(), Some(exit));
-        process.remove_message(None).unwrap();
+        process.remove_message();
         similar_asserts::assert_eq!(process.inbox.peek().copied(), Some(first));
-        process.remove_message(None).unwrap();
+        process.remove_message();
         assert!(process.inbox.peek().is_none());
     }
 }

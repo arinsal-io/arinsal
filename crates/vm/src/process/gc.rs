@@ -1,3 +1,5 @@
+//! Port of erts/emulator/beam/erl_gc.c and erl_process.c, OTP-29.1.1.
+
 use super::*;
 
 /// Collect when a slice starts and the heap wants it.
@@ -19,7 +21,6 @@ pub(super) fn collect_on_schedule_in(process: &mut Process) -> bool {
     }
     let live = switched_out_live(process);
     let stats = process.collect_arg_reg(live, &mut [], 0);
-    crate::natives::sys::after_collection(process, stats.collections, stats.words_reclaimed);
     // erl_process.c:10415 (`reds -= erts_garbage_collect_nobump(...)`): the cost, clamped to
     // the reductions left.
     process.bump_gc_reds(stats.reductions);
@@ -73,8 +74,7 @@ impl Process {
             return;
         }
         let live = live.min(self.arg_reg().len());
-        let gc = self.collect_arg_reg(live, &mut [], 0);
-        crate::natives::sys::after_collection(self, gc.collections, gc.words_reclaimed);
+        self.collect_arg_reg(live, &mut [], 0);
     }
 
     /// Emit a `garbage_collection` trace event with the GC info list and `{wordsize, Size}`.
@@ -121,9 +121,8 @@ impl Process {
         })
     }
 
-    /// `erts_garbage_collect(p, need, objv, nobj)` with the root array the caller holds.
-    // Port of erts/emulator/beam/erl_gc.c:934 (garbage_collect clears F_HIBERNATED),
-    // OTP-29.1.1.
+    /// `garbage_collect` with the root array the caller holds.
+    // Port of erts/emulator/beam/erl_gc.c:870-937 (garbage_collect), OTP-29.1.1.
     pub(crate) fn collect_heap_roots_objv(
         &mut self,
         live_hf_end: usize,
@@ -131,8 +130,14 @@ impl Process {
         extra: &mut [Term],
         min_free: usize,
     ) -> arinsal_term::GcStats {
-        self.set_hibernated(false);
-        self.collect_roots(live_hf_end, objv, extra, min_free, false)
+        let stats = self.collect_roots(live_hf_end, objv, extra, min_free, false);
+        if stats.collections != 0 {
+            arinsal_sched::erts_proc_sched_data_ref(self, |esdp| {
+                esdp.record_garbage_collection(stats.words_reclaimed);
+            });
+            self.set_hibernated(false);
+        }
+        stats
     }
 
     /// Shrink the heap to the live data of `x[..live_x]` and the mailbox.

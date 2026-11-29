@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::PortRef;
 use crate::queue::IoQueue;
 use crate::{
-    DriverPort, ExitReason, SFLG_BINARY_IO, SFLG_LINEBUF_IO, SFLG_STARTED, SFLG_TERMINATING,
+    DriverPort, ExitReason, SFLG_BINARY_IO, SFLG_CLOSING, SFLG_LINEBUF_IO, SFLG_STARTED,
     StartError, layout, threads,
 };
 use crate::{lock, termspec};
@@ -158,7 +158,7 @@ impl DriverPort {
     /// the segments as one message; `0` when the port is closing.
     pub(crate) fn output_vec(&self, header: &[u8], parts: &[crate::VecPart<'_>]) -> c_int {
         let state = self.state.load(Ordering::Acquire);
-        if state & SFLG_TERMINATING != 0 {
+        if state & SFLG_CLOSING != 0 {
             return 0;
         }
         self.host
@@ -408,9 +408,9 @@ impl DriverPort {
         self.drv_data.store(drv_data, Ordering::Release);
     }
 
-    /// Release the queue and the port data lock when the port goes away
-    /// (io.c:489 port free, stopq).
-    pub(crate) fn release_resources(&self) {
+    /// Release the port's I/O queue, line buffer and driver data lock.
+    // Port of erts/emulator/beam/io.c (terminate_port, stopq, erts_port_free), OTP-29.1.1.
+    pub fn cleanup_io(&self) {
         if let Some(queue) = self.queue.lock().as_mut() {
             queue.clear();
         }
@@ -422,6 +422,7 @@ impl DriverPort {
             threads::pdl_dec(pdl);
         }
         if let Some(cold) = self.cold.lock().as_mut() {
+            cold.linebuf = None;
             cold.monitors.clear();
         }
     }

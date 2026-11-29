@@ -261,23 +261,8 @@ pub extern "C" fn beam_jit_remove_message(
     // OTP-29.1.1.
     if active_code_ix as usize == crate::code_ix::ERTS_SAVE_CALLS_CODE_IX {
         crate::trace::save_call(process, crate::trace::SavedCall::Receive);
-    } else {
-        match process.remove_first_message() {
-            Ok(true) => return remove_message_leave_reds(process, fcalls, htop, e),
-            Ok(false) => {}
-            Err(_) => {
-                crate::native_hooks::set_error(process, "system_limit");
-                return fcalls;
-            }
-        }
     }
-    // A message carrying a seq_trace token emits its `receive` event on the receiver's own
-    // heap here (the tracer may be the receiver itself), so the native HTOP and stack
-    // pointer must round-trip like in every other allocating helper.
-    let result = process.remove_message(None);
-    if result.is_err() {
-        crate::native_hooks::set_error(process, "system_limit");
-    }
+    process.remove_message();
     remove_message_leave_reds(process, fcalls, htop, e)
 }
 

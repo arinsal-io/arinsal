@@ -5,7 +5,10 @@
 //! non-empty is put at the end of the port queue of its run queue; the scheduler of that
 //! run queue executes it between processes (erl_process.c:9977, schedule).
 
-use crate::run_queue::raw::PortLink;
+/// Intrusive port-list operations under the scheduler's run-queue lock.
+pub mod raw;
+
+use raw::PortLink;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A port as the run queues see it.
@@ -34,7 +37,7 @@ pub struct PortExecution {
 #[derive(Default)]
 pub struct PortRunQueue {
     index: AtomicUsize,
-    pub(crate) next: PortLink,
+    next: PortLink,
 }
 
 impl PortRunQueue {

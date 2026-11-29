@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 // ---- vm_funs ----
 mod funs;
-pub use funs::{beamfile_chunk, module_uniq};
+pub use funs::beamfile_chunk;
 
 fn is_line_debug_instruction(file: &BeamFile, instruction: &BeamInstr) -> bool {
     instruction.op == Opcode::DebugLine

@@ -241,6 +241,7 @@ pub(crate) fn initialize_spawned<'a>(
     heap_words: usize,
     alloc_ix: Option<usize>,
     min_heap: usize,
+    min_vheap: u64,
 ) -> &'a mut Process {
     #[cfg(feature = "pf-mem-counters")]
     let started = std::time::Instant::now();
@@ -269,6 +270,7 @@ pub(crate) fn initialize_spawned<'a>(
             heap_words,
             alloc_ix,
             min_heap,
+            min_vheap,
             crate::process::CONTEXT_REDS,
             x_registers.min(usize::from(u8::MAX)) as u8,
         ));

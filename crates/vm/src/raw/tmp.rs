@@ -10,35 +10,6 @@ use std::ptr::NonNull;
 
 use crate::beam_ranges::{FunctionInfo, erts_lookup_function_info};
 
-/// Words of a live heap object borrowed as a C array, without holding a Rust
-/// reference (so the rest of `Process` can be used until the next heap mutation).
-pub(crate) struct BorrowedWords {
-    ptr: *const u64,
-    len: usize,
-}
-
-impl BorrowedWords {
-    /// Pointer and length of `slice`, valid until the owning heap moves.
-    pub(crate) fn from_slice(slice: &[u64]) -> Self {
-        Self {
-            ptr: slice.as_ptr(),
-            len: slice.len(),
-        }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.len
-    }
-
-    pub(crate) fn get(&self, index: usize) -> u64 {
-        debug_assert!(index < self.len);
-        // SAFETY: `from_slice` took this address from a live bignum's digits; the caller
-        // does not allocate on that heap until every `get` has finished, matching erts
-        // reading `s->trace[i]` before `HAlloc` in `build_stacktrace`.
-        unsafe { *self.ptr.add(index) }
-    }
-}
-
 /// `erts_alloc(ERTS_ALC_T_TMP, cap * sizeof(T))`, freed on drop.
 pub(crate) struct TmpBuf<T> {
     base: NonNull<T>,

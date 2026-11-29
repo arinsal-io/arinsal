@@ -4,14 +4,14 @@
 //! Port of erts/emulator/beam/erl_port_task.c and erl_port_task.h, OTP-29.1.1. Process to
 //! port signals that cannot run immediately on the caller's thread are queued as tasks of
 //! the port; the port is put on its run queue and a normal scheduler runs its tasks with
-//! the port lock held (arinsal_sched executes [`RunPort`] entries between processes).
+//! the port lock held (the scheduler executes [`RunPort`] entries between processes).
 
 use parking_lot::{Mutex, MutexGuard};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use arinsal_sched::{PortExecution, PortRunQueue, RunPort};
+use crate::ports::{PortExecution, PortRunQueue, RunPort};
 
 use crate::{CALLBACK_VREDS, CONTEXT_REDS, DriverPort, REDS_EXECUTE};
 
@@ -141,14 +141,27 @@ static OUTSTANDING_IO_TASKS: AtomicUsize = AtomicUsize::new(0);
 /// prepare_for_sys_schedule (erts_port_task_have_outstanding_io_tasks).
 // Port of erts/emulator/beam/erl_port_task.h (erts_port_task_have_outstanding_io_tasks),
 // OTP-29.1.1.
+#[inline]
 pub fn erts_port_task_outstanding_io_tasks() -> &'static AtomicUsize {
     &OUTSTANDING_IO_TASKS
+}
+
+// Port of erts/emulator/beam/erl_port_task.h (erts_port_task_inc_outstanding_io_tasks),
+// OTP-29.1.1.
+pub(crate) fn erts_port_task_inc_outstanding_io_tasks() {
+    OUTSTANDING_IO_TASKS.fetch_add(1, Ordering::AcqRel);
+}
+
+// Port of erts/emulator/beam/erl_port_task.h (erts_port_task_dec_outstanding_io_tasks),
+// OTP-29.1.1.
+pub(crate) fn erts_port_task_dec_outstanding_io_tasks() {
+    OUTSTANDING_IO_TASKS.fetch_sub(1, Ordering::AcqRel);
 }
 
 impl Drop for PortTask {
     fn drop(&mut self) {
         if matches!(self.kind, TaskKind::Io { .. }) {
-            OUTSTANDING_IO_TASKS.fetch_sub(1, Ordering::AcqRel);
+            erts_port_task_dec_outstanding_io_tasks();
         }
     }
 }
@@ -208,7 +221,7 @@ impl TaskHandle {
     }
 
     pub(crate) fn new_io(fd: i32, dir: usize, reg: u64) -> Self {
-        OUTSTANDING_IO_TASKS.fetch_add(1, Ordering::AcqRel);
+        erts_port_task_inc_outstanding_io_tasks();
         Self(Arc::new(PortTask {
             state: AtomicU32::new(STATE_SCHEDULED),
             flags: 0,
@@ -255,6 +268,10 @@ pub struct ImmCall<'a> {
 impl Drop for ImmCall<'_> {
     fn drop(&mut self) {
         // Port of erts/emulator/beam/io.c:1022 (finalize_imm_drv_call), OTP-29.1.1.
+        let reds = self.port.driver_callback_epilogue();
+        if reds != 0 {
+            self.port.reds.fetch_add(reds, Ordering::Relaxed);
+        }
         let act = self
             .port
             .sched
@@ -787,6 +804,10 @@ impl DriverPort {
         if asynchronous {
             invalid |= PTS_FLG_PARALLELISM;
         }
+        let flags = self.sched.flags();
+        if flags & invalid != 0 {
+            return Err(ImmFail::InvalidSchedFlags(flags));
+        }
         let lock = self
             .lock
             .as_deref()
@@ -795,7 +816,7 @@ impl DriverPort {
         let Some(guard) = lock.try_lock() else {
             return Err(ImmFail::BusyLock);
         };
-        if !self.live() {
+        if !self.accepts_signals() {
             return Err(ImmFail::InvalidPort);
         }
         let mut act = self.sched.flags();
@@ -828,19 +849,24 @@ impl DriverPort {
         })
     }
 
-    /// Port of erts/emulator/beam/erl_port_task.h:223 (erts_port_task_sched_enter_exiting_state):
-    /// an exit is being delivered; operations on the port are scheduled from now on.
-    pub fn sched_enter_exiting_state(&self) {
+    /// Port of io.c:3885 (erts_deliver_port_exit), under the port lock.
+    pub fn enter_exiting_state(&self) {
         self.sched.or(PTS_FLG_EXITING);
+        self.state.fetch_or(crate::SFLG_EXITING, Ordering::AcqRel);
     }
 
     /// Port of erts/emulator/beam/erl_port_task.c:1643 (erts_port_task_free_port): the
     /// port terminated; abort its tasks unless a scheduler executing the port does that.
-    pub(crate) fn sched_free(&self) {
+    pub fn sched_free(&self) {
         let flags = {
             let _inq = self.sched.queues();
             self.sched.or(PTS_FLG_EXIT)
         };
+        let _ = self
+            .state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                Some((state & !(crate::SFLG_EXITING | crate::SFLG_CLOSING)) | crate::SFLG_FREE)
+            });
         if flags & (PTS_FLG_IN_RUNQ | PTS_FLG_EXEC) == 0 {
             self.begin_port_cleanup();
         }
@@ -1118,14 +1144,14 @@ impl RunPort for DriverPort {
 /// port when it is still active and accounts the returned reductions.
 fn execute(port: &DriverPort, scheduler_id: usize) -> PortExecution {
     // erts_port_task_execute reads and writes ERTS_PRTSD_SCHED_ID before preparing tasks.
-    if arinsal_sched::sched_stat::enabled() {
+    if crate::sched_stat::enabled() {
         let psd = port
             .psd
             .get_or_init(|| Box::new(super::PortSpecificData::new()));
         let current_scheduler = scheduler_id + 1;
         let previous_scheduler =
             psd.data[super::PRTSD_SCHED_ID].swap(current_scheduler, Ordering::AcqRel);
-        arinsal_sched::sched_stat::record_port_execution(
+        crate::sched_stat::record_port_execution(
             previous_scheduler != 0 && previous_scheduler != current_scheduler,
         );
     }
@@ -1169,6 +1195,7 @@ fn execute(port: &DriverPort, scheduler_id: usize) -> PortExecution {
                 (reds, Some("proc_sig"))
             }
         };
+        let reds = reds + port.driver_callback_epilogue();
         if let Some(op) = op {
             port.host
                 .task_done(port, op, started.elapsed().as_nanos() as u64);

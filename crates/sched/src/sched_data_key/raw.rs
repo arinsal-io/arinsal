@@ -44,8 +44,7 @@ impl<T: Task> SchedulerSlot<T> {
             &*ptr
         };
         // init_canceled_queue links its embedded marker at its final address.
-        esdp.timer_wheel
-            .as_ref()
+        esdp.timer_wheel()
             .expect("normal scheduler timer service")
             .canceled_queue
             .init(esdp.run_queue.progress.current_value());

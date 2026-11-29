@@ -2514,7 +2514,7 @@ impl BeamModuleAssembler {
             e.br(Gpr::x(17))
         })?;
         self.flush_dispatch_fragments()?;
-        let (words, labels, literal_relocations) =
+        let (mut words, labels, literal_relocations) =
             self.code.finish_with_labels_and_relocations()?;
         let code_bytes_len = words.len() * 4;
         let rodata_offset = (code_bytes_len + 7) & !7;
@@ -2541,46 +2541,49 @@ impl BeamModuleAssembler {
                 (*offset, handler_offset)
             })
             .collect::<Vec<_>>();
-        let mut bytes = vec![0u8; total_bytes];
-        for (chunk, word) in bytes[..code_bytes_len]
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(&words)
-        {
-            chunk.copy_from_slice(&word.to_le_bytes());
-        }
-        for (chunk, word) in bytes[rodata_offset..]
-            .as_chunks_mut::<8>()
-            .0
-            .iter_mut()
-            .zip(&self.rodata_words)
-        {
-            chunk.copy_from_slice(&word.to_le_bytes());
-        }
+        // Port of erts/emulator/beam/jit/beam_jit_common.cpp:130-133 (codegen), OTP-29.1.1.
         let code_base = memory.ptr_at(offset) as usize;
-        labels.relocate(&mut bytes, code_base);
+        labels.relocate(&mut words, code_base);
         for (site, label) in self.code_label_patches {
             let address = code_base + *labels.get(&label).expect("select label is bound");
-            bytes[site..site + 8].copy_from_slice(&(address as u64).to_le_bytes());
+            arinsal_a64::buf::LabelTable::write_address(&mut words, site, address);
         }
         for (word, label) in self.rodata_label_patches {
-            let site = rodata_offset + word * 8;
-            let address = code_base + *labels.get(&label).expect("select label is bound");
-            bytes[site..site + 8].copy_from_slice(&(address as u64).to_le_bytes());
+            self.rodata_words[word] =
+                (code_base + *labels.get(&label).expect("select label is bound")) as u64;
         }
         for (literal_id, word) in self.rodata_pointer_patches {
             let site = literal_relocations[literal_id];
             let address = code_base + rodata_offset + word * 8;
-            bytes[site..site + 8].copy_from_slice(&(address as u64).to_le_bytes());
+            arinsal_a64::buf::LabelTable::write_address(&mut words, site, address);
         }
-        if let Some(module) = &self.dump_module {
-            let directory = crate::dump::dump_directory()
-                .expect("dump output directory was checked when enabled");
-            crate::dump::write_module(Path::new(directory), module, &self.dump_functions, &bytes)
-                .map_err(ModuleError::Dump)?;
-        }
-        memory.write_bytes(offset, &bytes)?;
+        memory.write(offset, total_bytes, |dst| {
+            let (text, data) = dst.split_at_mut(rodata_offset);
+            for (chunk, word) in text[..code_bytes_len]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(&words)
+            {
+                *chunk = word.to_le_bytes();
+            }
+            text[code_bytes_len..].fill(0);
+            for (chunk, word) in data
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(&self.rodata_words)
+            {
+                *chunk = word.to_le_bytes();
+            }
+            if let Some(module) = &self.dump_module {
+                let directory = crate::dump::dump_directory()
+                    .expect("dump output directory was checked when enabled");
+                crate::dump::write_module(Path::new(directory), module, &self.dump_functions, dst)
+                    .map_err(ModuleError::Dump)?;
+            }
+            Ok::<(), ModuleError>(())
+        })??;
         if let Some(module) = &self.dump_module
             && let Some(directory) = crate::dump::dump_directory()
         {

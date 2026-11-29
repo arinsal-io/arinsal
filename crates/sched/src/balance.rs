@@ -609,21 +609,16 @@ impl<T: Task> Balance<T> {
     /// Read misc-op evacuation from the active migration path.
     /// Port of erts/emulator/beam/erl_process.c (erts_schedule_misc_op), OTP-29.1.1.
     pub(crate) fn misc_evac_run_queue(&self, ix: usize) -> Option<usize> {
-        self.paths
-            .with_path(ix, |path| path.misc_evac_runq)
-            .flatten()
+        self.paths.erts_get_migration_paths()?[ix].misc_evac_runq
     }
 
     /// The run queue that run queue `ix` evacuates its entries of priority level `prio` to
     /// (`mp->prio[prio].runq` of an evacuating path); `None` when it does not evacuate.
     // Port of erts/emulator/beam/erl_process.c:4305-4460 (evacuate_run_queue), OTP-29.1.1.
     pub(crate) fn evacuation_run_queue(&self, ix: usize, prio: usize) -> Option<usize> {
-        self.paths
-            .with_path(ix, |path| {
-                (path.flags & flg_evacuate(prio) != 0)
-                    .then_some(path.prio[prio].runq)
-                    .flatten()
-            })
+        let path = &self.paths.erts_get_migration_paths()?[ix];
+        (path.flags & flg_evacuate(prio) != 0)
+            .then_some(path.prio[prio].runq)
             .flatten()
     }
 
@@ -633,52 +628,50 @@ impl<T: Task> Balance<T> {
     pub(crate) fn check_emigration_need(&self, c_rq: usize, prio: usize) -> Option<usize> {
         // Port of erl_process.h (erts_check_emigration_need): the flags and path fields are
         // read from the same ErtsMigrationPaths block, OTP-29.1.1.
-        self.paths.with_path(c_rq, |path| {
-            // `flags = mp->flags` first; `mp->prio[prio]` is read only when emigrating.
-            let flags = path.flags;
-            if flags & flg_emigrate(prio) == 0 {
-                return None;
-            }
-            let migration = &path.prio[prio];
-            if flags & flg_evacuate(prio) != 0 {
-                return migration.runq;
-            }
-            if flags & FLG_INACTIVE != 0
-                && self.rqs[c_rq].flags.load(Ordering::Acquire) & FLG_INACTIVE != 0
-            {
-                return migration.runq;
-            }
-            if self.rqs[c_rq].len(prio) > migration.limit_here
-                && let Some(n_rq) = migration.runq
-                && self.rqs[n_rq].len(prio) < migration.limit_other
-            {
-                return Some(n_rq);
-            }
-            None
-        })?
+        let path = &self.paths.erts_get_migration_paths()?[c_rq];
+        // `flags = mp->flags` first; `mp->prio[prio]` is read only when emigrating.
+        let flags = path.flags;
+        if flags & flg_emigrate(prio) == 0 {
+            return None;
+        }
+        let migration = &path.prio[prio];
+        if flags & flg_evacuate(prio) != 0 {
+            return migration.runq;
+        }
+        if flags & FLG_INACTIVE != 0
+            && self.rqs[c_rq].flags.load(Ordering::Acquire) & FLG_INACTIVE != 0
+        {
+            return migration.runq;
+        }
+        if self.rqs[c_rq].len(prio) > migration.limit_here
+            && let Some(n_rq) = migration.runq
+            && self.rqs[n_rq].len(prio) < migration.limit_other
+        {
+            return Some(n_rq);
+        }
+        None
     }
 
     /// Port of erts/emulator/beam/erl_process.c:4071 (check_immigration_need), OTP-29.1.1.
     pub(crate) fn check_immigration_need(&self, c_rq: usize, prio: usize) -> Option<usize> {
-        self.paths.with_path(c_rq, |path| {
-            if path.flags & flg_immigrate(prio) == 0 {
-                return None;
-            }
-            let migration = &path.prio[prio];
-            let f_rq = migration.runq?;
-            if migration.flags & flg_evacuate(prio) != 0 {
-                return Some(f_rq);
-            }
-            if self.rqs[f_rq].flags.load(Ordering::Acquire) & FLG_INACTIVE != 0 {
-                return Some(f_rq);
-            }
-            if self.rqs[c_rq].len(prio) < migration.limit_here
-                && self.rqs[f_rq].len(prio) > migration.limit_other
-            {
-                return Some(f_rq);
-            }
-            None
-        })?
+        let path = &self.paths.erts_get_migration_paths()?[c_rq];
+        if path.flags & flg_immigrate(prio) == 0 {
+            return None;
+        }
+        let migration = &path.prio[prio];
+        let f_rq = migration.runq?;
+        if migration.flags & flg_evacuate(prio) != 0 {
+            return Some(f_rq);
+        }
+        if self.rqs[f_rq].flags.load(Ordering::Acquire) & FLG_INACTIVE != 0 {
+            return Some(f_rq);
+        }
+        if self.rqs[c_rq].len(prio) < migration.limit_here
+            && self.rqs[f_rq].len(prio) > migration.limit_other
+        {
+            return Some(f_rq);
+        }
+        None
     }
 
     /// Port of erts/emulator/beam/erl_process.c:5476 (change_no_used_runqs), OTP-29.1.1.
@@ -799,7 +792,7 @@ impl<T: Task> Balance<T> {
                 info.full_reds_history_sum,
                 info.full_reds_history_change,
             );
-            let mut flags = self.paths.with_path(qix, |path| path.flags).unwrap_or(0);
+            let mut flags = self.paths.flags(qix);
             if rq.waiting.load(Ordering::Acquire) {
                 flags |= FLG_OUT_OF_WORK;
             }
