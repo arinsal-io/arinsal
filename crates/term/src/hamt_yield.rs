@@ -12,9 +12,9 @@ use crate::hamt::{
     head_bitmap_header, leaf_key, maskval, node_bitmap_header, produce_words,
 };
 use crate::{HeapAlloc, HeapBlockBuilder, Term, TermBuilder, TermError, TermKind};
+use arinsal_erts_process::sched_random::erts_sched_local_random_hash_64_to_32_shift as random_hash_64_to_32;
 use smallvec::{SmallVec, smallvec};
 use std::cmp::Ordering;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 /// Reductions YCF charges per iteration of a loop nested `depth` loops deep in its function: the
 /// transform wraps every enclosing loop body once more (ycf_yield_fun.c, loop consume
@@ -41,28 +41,6 @@ fn consume(reds: &mut i64, debt: &mut i64, weight: i64) -> bool {
 fn pay_debt(reds: &mut i64, debt: &mut i64) -> bool {
     let owed = std::mem::take(debt);
     owed > 0 && consume(reds, debt, owed)
-}
-
-static NOSCHED_RANDOM_STATE: AtomicU64 = AtomicU64::new(0);
-
-/// The no-scheduler branch of `erts_sched_local_random`.
-// Port of erts/emulator/beam/erl_process.c (erts_sched_local_random_nosched_state) and
-// erl_process.h:3054 (erts_sched_local_random), OTP-29.1.1.
-pub fn erts_sched_local_random_no_scheduler(additional_seed: u64) -> u32 {
-    let state = NOSCHED_RANDOM_STATE.fetch_add(1, AtomicOrdering::Relaxed);
-    random_hash_64_to_32(state.wrapping_add(additional_seed))
-}
-
-// Port of erts/emulator/beam/erl_process.h:3038 (erts_sched_local_random_hash_64_to_32_shift),
-// OTP-29.1.1.
-fn random_hash_64_to_32(mut key: u64) -> u32 {
-    key = (!key).wrapping_add(key << 18);
-    key ^= key >> 31;
-    key = key.wrapping_add(key << 2).wrapping_add(key << 4);
-    key ^= key >> 11;
-    key = key.wrapping_add(key << 6);
-    key ^= key >> 22;
-    key as u32
 }
 
 // Port of HALLOC_EXTRA in erts/emulator/beam/erl_map.c:112, OTP-29.1.1.

@@ -1,5 +1,7 @@
 //! Audited OS memory operations and bounded access to mapped memory.
 
+pub(crate) mod mseg;
+
 use crate::alloc_util::{AllctrState, CpoolStat};
 use crate::ddq::DdTail;
 use std::cell::{Cell, UnsafeCell};

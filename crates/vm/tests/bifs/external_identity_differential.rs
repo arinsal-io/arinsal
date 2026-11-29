@@ -62,6 +62,7 @@ fn external_identities_match_otp() {
 
 #[test]
 fn node_table_keeps_one_entry_while_identities_live() {
+    let _vm = crate::common::node();
     arinsal_term::set_node_tab_delete_delay(0);
     let name = arinsal_term::global_atoms()
         .intern("ext_table@127.0.0.1")

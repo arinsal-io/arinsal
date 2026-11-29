@@ -211,7 +211,7 @@ pub extern "C" fn enif_monitor_process(
         if crate::raw::resource_monitors(resource).is_none() {
             return -1;
         }
-        let id = arinsal_sched::unique::next_ref_id();
+        let id = arinsal_erts_process::unique::next_ref_id();
         let target_half = resource_monitor(bin, target, id);
         if let Err(target_half) = crate::raw::send_resource_monitor(target, target_half) {
             target_half.not_sent();

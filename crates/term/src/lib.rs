@@ -46,6 +46,7 @@ pub mod validate;
 mod views;
 
 pub use arinsal_alloc::raw::OwnedBinaryRef;
+pub use arinsal_erts_process::sched_random::erts_sched_local_random_no_scheduler;
 pub use atom::{
     Atom, AtomEncoding, AtomEntryRef, AtomError, AtomMemory, AtomTable, DEFAULT_ATOM_TABLE_LIMIT,
     HashInfo, IndexInfo, atoms, global_atoms, set_atom_table_limit,
@@ -90,10 +91,7 @@ pub use hamt::{
     hashmap_from_unsorted_array_with_random, hashmap_key_hash, hashmap_leaves,
     hashmap_leaves_hashed, hashmap_node_children, hashmap_pairs, swizzle_map_hash,
 };
-pub use hamt_yield::{
-    HashmapBuild, MapNodeChildren, MapReverseIter, erts_sched_local_random_no_scheduler,
-    hashmap_leaf_pair,
-};
+pub use hamt_yield::{HashmapBuild, MapNodeChildren, MapReverseIter, hashmap_leaf_pair};
 pub use hash::{
     ErtsMakeHash2Context, HASH2_ITERATIONS_PER_RED, Hash2Progress, hash2_immediate, make_hash,
     make_hash2, phash, phash2, phash2_range, resume_make_hash2, trapping_make_hash2,

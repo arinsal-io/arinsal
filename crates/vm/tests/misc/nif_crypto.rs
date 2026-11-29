@@ -1,6 +1,7 @@
 use arinsal_etf::OwnedTerm;
 use arinsal_nif::{LoadInfo, load_nif};
 use arinsal_term::{ProcessHeap, Term, TermBuilder, VecHeap, global_atoms, to_owned};
+use similar_asserts::assert_eq;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -39,6 +40,7 @@ fn otp_crypto_callbacks_match_erl() {
         String::from_utf8_lossy(&result.stderr)
     );
     let expected = arinsal_etf::decode(&std::fs::read(expected_path).unwrap()).unwrap();
+    arinsal_difftest::start_nif_test_scheduler();
     let mut heap = VecHeap::new();
     let mut builder = TermBuilder::new(&mut heap);
     let path_bin = builder.binary(path_text.as_bytes()).unwrap();

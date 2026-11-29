@@ -1136,7 +1136,8 @@ mod tests {
     };
     use similar_asserts::assert_eq;
 
-    fn test_delay(milliseconds: i64) {
+    fn setup(milliseconds: i64) {
+        arinsal_difftest::start_test_allocators();
         test_node_tab_delayed_delete(milliseconds);
     }
 
@@ -1146,7 +1147,7 @@ mod tests {
 
     #[test]
     fn node_table_entries_share_the_atom_keyed_dist_entry() {
-        test_delay(0);
+        setup(0);
         let sysname = arinsal_term::global_atoms()
             .intern("dist_entry_node_table@localhost")
             .unwrap();
@@ -1162,7 +1163,7 @@ mod tests {
 
     #[test]
     fn set_local_node_replaces_the_local_entry() {
-        test_delay(0);
+        setup(0);
         let mut tables = NodeTables::default();
         assert!(tables.set_local_node("test@localhost".into(), 4));
         assert_eq!(super::this_node(), ("test@localhost", 4));
@@ -1174,14 +1175,14 @@ mod tests {
 
     #[test]
     fn set_local_node_rejects_invalid_names() {
-        test_delay(-1);
+        setup(-1);
         let mut tables = NodeTables::default();
         assert!(!tables.set_local_node("missing-host".into(), 4));
     }
 
     #[test]
     fn monitor_node_creates_known_entry_and_disconnect_reports_watchers() {
-        test_delay(-1);
+        setup(-1);
         let mut tables = NodeTables::default();
         assert!(tables.set_local_node("test@localhost".into(), 4));
         let pid = arinsal_sched::Pid::new(1, 0);
@@ -1194,7 +1195,7 @@ mod tests {
 
     #[test]
     fn connected_node_is_reported_with_connection_metadata() {
-        test_delay(-1);
+        setup(-1);
         let mut tables = NodeTables::default();
         tables.connect("peer@localhost".into(), 9, 12, true);
         let dep = entry("peer@localhost");
@@ -1208,7 +1209,7 @@ mod tests {
 
     #[test]
     fn new_connection_moves_idle_to_pending_and_reuses_id() {
-        test_delay(-1);
+        setup(-1);
         let mut tables = NodeTables::default();
         assert!(tables.set_local_node("a@host".into(), 4));
         let (id1, ref1) = tables.new_connection("b@host").unwrap();
@@ -1226,7 +1227,7 @@ mod tests {
 
     #[test]
     fn new_connection_accepts_unqualified_node_atoms() {
-        test_delay(-1);
+        setup(-1);
         let mut tables = NodeTables::default();
         assert!(tables.set_local_node("a@host".into(), 4));
         let (id, entry_ref) = tables.new_connection("gurka").unwrap();
@@ -1239,7 +1240,7 @@ mod tests {
 
     #[test]
     fn abort_pending_clears_pending_and_rejects_local() {
-        test_delay(-1);
+        setup(-1);
         let mut tables = NodeTables::default();
         assert!(tables.set_local_node("a@host".into(), 4));
         let (id, eref) = tables.new_connection("b@host").unwrap();

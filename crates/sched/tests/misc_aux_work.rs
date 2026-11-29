@@ -241,6 +241,7 @@ fn queue_is_process_wide_and_reports_erts_scheduler_ids() {
 
 fn start_scheduler<T: Task>(config: Config) -> Scheduler<T> {
     let dirty_cpu_online = config.dirty_cpu_schedulers.max(1);
+    arinsal_alloc::typed::configure(config.workers, 0).expect("start emulator allocators");
     let scheduler = Scheduler::erts_init_scheduling(config, dirty_cpu_online);
     scheduler.erts_start_schedulers();
     scheduler

@@ -2288,6 +2288,7 @@ mod word_stack_tests {
 
     #[test]
     fn grow_leaves_default_array_and_preserves_words() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut default = WStackDefault::<2>::new();
         let mut stack = WordStack::declare(&mut default);
         stack.push4(10, 20, 30, 40);
@@ -2301,6 +2302,7 @@ mod word_stack_tests {
 
     #[test]
     fn save_restore_transfers_the_saved_stack() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut default = WStackDefault::<4>::new();
         let mut stack = WordStack::declare(&mut default);
         stack.push2(7, 8);
@@ -2315,6 +2317,7 @@ mod word_stack_tests {
 
     #[test]
     fn save_restore_transfers_a_grown_stack_block() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut default = WStackDefault::<2>::new();
         let mut stack = WordStack::declare(&mut default);
         stack.push4(10, 20, 30, 40);

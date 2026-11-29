@@ -495,6 +495,7 @@ mod tests {
 
     #[test]
     fn cursor_tracks_frames_across_growth_and_parent_steps() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut stack = WStack::<usize, 1>::new();
         stack.push(10);
         let mut cursor = stack.cursor_at(0);

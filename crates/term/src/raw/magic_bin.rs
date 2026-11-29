@@ -798,6 +798,7 @@ mod tests {
     /// `ErtsMagicBinary` words (erl_binary.h), and the payload at `ERTS_MAGIC_BIN_DATA`.
     #[test]
     fn header_words_follow_erts_magic_binary() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let drops = Arc::new(AtomicUsize::new(0));
         let bin = MagicBin::with_erts_payload_size_and_refn(
             Counted(drops.clone(), 0x5a5a),
@@ -831,6 +832,7 @@ mod tests {
     /// The destructor runs once, at the last release, and the block is gone with it.
     #[test]
     fn destructor_runs_once_at_the_last_release() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let drops = Arc::new(AtomicUsize::new(0));
         let bin = MagicBin::new(Counted(drops.clone(), 0));
         let copy = bin.clone();
@@ -846,6 +848,7 @@ mod tests {
     /// offset after the payload, which stays inside the allocation.
     #[test]
     fn trailing_data_follows_the_payload_at_a_fixed_offset() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let drops = Arc::new(AtomicUsize::new(0));
         let bin = MagicBin::with_trailing_and_refn(Counted(drops, 0), 24, 8, 0, [0; 3]);
         let base = std::ptr::from_ref::<MagicRef>(&bin) as usize;

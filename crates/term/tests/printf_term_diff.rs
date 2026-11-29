@@ -145,6 +145,7 @@ const CASES: &[(&str, &str)] = &[
 
 #[test]
 fn printer_matches_erts_term_to_string() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let cases = CASES
         .iter()

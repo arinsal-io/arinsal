@@ -7,12 +7,14 @@ use crate::loader_state::{LoaderState, RestArgs, am, bif_id};
 use crate::transform_helpers::{generators, predicates};
 use arinsal_beam::{BeamFile, parse};
 use arinsal_term::{atoms, global_atoms};
+use similar_asserts::assert_eq;
 
 fn arg(ty: u8, val: u64) -> BeamOpArg {
     BeamOpArg::new(ty, val)
 }
 
 fn lists_beam() -> Option<BeamFile> {
+    arinsal_difftest::start_test_allocators();
     let output = std::process::Command::new("erl")
         .args([
             "-noshell",
@@ -48,6 +50,7 @@ fn pairs(values: &[(u64, u64)]) -> Vec<BeamOpArg> {
 
 #[test]
 fn am_constants_are_the_atom_table_indexes() {
+    arinsal_difftest::start_test_allocators();
     assert_eq!(am("all"), u64::from(atoms::ALL.0));
     assert_eq!(am("erlang"), u64::from(atoms::ERLANG.0));
     assert_eq!(am("no_fail"), u64::from(atoms::NO_FAIL.0));

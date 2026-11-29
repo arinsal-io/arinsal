@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::thread;
 
 fn options(write_concurrency: WriteConcurrency) -> TableOptions {
+    arinsal_difftest::start_nif_test_scheduler();
     TableOptions {
         name: global_atoms().intern("ets_catree_port").unwrap(),
         named_table: false,

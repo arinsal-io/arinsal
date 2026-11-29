@@ -120,6 +120,8 @@ struct Readers {
 }
 
 /// The lock proper: `ethr_rwmutex` of the normal or the frequent-read type.
+// Port of erts/include/internal/ethr_mutex.h (ethr_rwmutex_, ethr_mutex_base_), OTP-29.1.1.
+#[repr(C)]
 pub struct RwMtx {
     flgs: AtomicU32,
     aux_scnt: i32,
@@ -995,42 +997,57 @@ impl RwMtx {
 }
 
 /// A value protected by a [`RwMtx`].
-pub struct RwMtxLock<T> {
+// Keep common.rwlock in front of the table payload, as in erl_db_util.h (DbTableCommon).
+#[repr(C)]
+pub struct RwMtxLock<T, H = ()> {
     mtx: RwMtx,
+    header: H,
     data: UnsafeCell<T>,
 }
 
 // SAFETY: the value is reached only through a read guard (shared access while no writer holds
 // the mutex) or the write guard (exclusive access), which the mutex hands out as an
 // `std::sync::RwLock` would.
-unsafe impl<T: Send + Sync> Sync for RwMtxLock<T> {}
+unsafe impl<T: Send + Sync, H: Sync> Sync for RwMtxLock<T, H> {}
 
 /// Shared access.
-pub struct RwMtxReadGuard<'a, T> {
-    lock: &'a RwMtxLock<T>,
+pub struct RwMtxReadGuard<'a, T, H = ()> {
+    lock: &'a RwMtxLock<T, H>,
     group: usize,
 }
 
 /// Exclusive access.
-pub struct RwMtxWriteGuard<'a, T> {
-    lock: &'a RwMtxLock<T>,
+pub struct RwMtxWriteGuard<'a, T, H = ()> {
+    lock: &'a RwMtxLock<T, H>,
 }
 
 impl<T> RwMtxLock<T> {
     /// Create an unlocked lock of the normal type around `value`.
     pub fn new(value: T) -> Self {
-        Self {
-            mtx: RwMtx::new(),
-            data: UnsafeCell::new(value),
-        }
+        Self::with_header(value, (), false)
     }
 
     /// Create an unlocked frequent-read lock around `value`.
     pub fn new_freq_read(value: T) -> Self {
+        Self::with_header(value, (), true)
+    }
+}
+
+impl<T, H> RwMtxLock<T, H> {
+    pub(crate) fn with_header(value: T, header: H, frequent_read: bool) -> Self {
         Self {
-            mtx: RwMtx::new_freq_read(),
+            mtx: if frequent_read {
+                RwMtx::new_freq_read()
+            } else {
+                RwMtx::new()
+            },
+            header,
             data: UnsafeCell::new(value),
         }
+    }
+
+    pub(crate) fn header(&self) -> &H {
+        &self.header
     }
 
     /// Access the value of a lock nobody else holds.
@@ -1039,19 +1056,19 @@ impl<T> RwMtxLock<T> {
     }
 
     /// Lock for reading (`ethr_rwmutex_rlock`) as the calling thread's reader group.
-    pub fn read(&self) -> RwMtxReadGuard<'_, T> {
+    pub fn read(&self) -> RwMtxReadGuard<'_, T, H> {
         self.read_at(self.mtx.calling_reader_group())
     }
 
     /// Lock for reading in reader group `group`, the scheduler id of the caller.
     #[inline]
-    pub fn read_at(&self, group: usize) -> RwMtxReadGuard<'_, T> {
+    pub fn read_at(&self, group: usize) -> RwMtxReadGuard<'_, T, H> {
         self.mtx.read_lock(group);
         RwMtxReadGuard { lock: self, group }
     }
 
     /// Try to lock for reading in reader group `group` (`ethr_rwmutex_tryrlock`).
-    pub fn try_read_at(&self, group: usize) -> Option<RwMtxReadGuard<'_, T>> {
+    pub fn try_read_at(&self, group: usize) -> Option<RwMtxReadGuard<'_, T, H>> {
         self.mtx
             .try_read_lock(group)
             .then(|| RwMtxReadGuard { lock: self, group })
@@ -1059,20 +1076,20 @@ impl<T> RwMtxLock<T> {
 
     /// Lock for writing (`ethr_rwmutex_rwlock`).
     #[inline]
-    pub fn write(&self) -> RwMtxWriteGuard<'_, T> {
+    pub fn write(&self) -> RwMtxWriteGuard<'_, T, H> {
         self.mtx.write_lock();
         RwMtxWriteGuard { lock: self }
     }
 
     /// Try to lock for writing (`ethr_rwmutex_tryrwlock`).
-    pub fn try_write(&self) -> Option<RwMtxWriteGuard<'_, T>> {
+    pub fn try_write(&self) -> Option<RwMtxWriteGuard<'_, T, H>> {
         self.mtx
             .try_write_lock()
             .then(|| RwMtxWriteGuard { lock: self })
     }
 }
 
-impl<T> std::ops::Deref for RwMtxReadGuard<'_, T> {
+impl<T, H> std::ops::Deref for RwMtxReadGuard<'_, T, H> {
     type Target = T;
 
     #[inline]
@@ -1082,23 +1099,33 @@ impl<T> std::ops::Deref for RwMtxReadGuard<'_, T> {
     }
 }
 
-impl<T> Drop for RwMtxReadGuard<'_, T> {
+impl<T, H> Drop for RwMtxReadGuard<'_, T, H> {
     #[inline]
     fn drop(&mut self) {
         self.lock.mtx.read_unlock(self.group);
     }
 }
 
-impl<'a, T> RwMtxReadGuard<'a, T> {
+impl<'a, T, H> RwMtxReadGuard<'a, T, H> {
+    pub(crate) fn header(&self) -> &'a H {
+        self.lock.header()
+    }
+
     // Port of erts/emulator/beam/erl_db.c:5231 (unfix_table_locked), OTP-29.1.1.
-    pub(crate) fn unlock_and_write(self) -> RwMtxWriteGuard<'a, T> {
+    pub(crate) fn unlock_and_write(self) -> RwMtxWriteGuard<'a, T, H> {
         let lock = self.lock;
         drop(self);
         lock.write()
     }
 }
 
-impl<T> std::ops::Deref for RwMtxWriteGuard<'_, T> {
+impl<'a, T, H> RwMtxWriteGuard<'a, T, H> {
+    pub(crate) fn header(&self) -> &'a H {
+        self.lock.header()
+    }
+}
+
+impl<T, H> std::ops::Deref for RwMtxWriteGuard<'_, T, H> {
     type Target = T;
 
     #[inline]
@@ -1108,7 +1135,7 @@ impl<T> std::ops::Deref for RwMtxWriteGuard<'_, T> {
     }
 }
 
-impl<T> std::ops::DerefMut for RwMtxWriteGuard<'_, T> {
+impl<T, H> std::ops::DerefMut for RwMtxWriteGuard<'_, T, H> {
     #[inline]
     fn deref_mut(&mut self) -> &mut T {
         // SAFETY: this guard holds the write lock, so it is the only access to the value.
@@ -1116,7 +1143,7 @@ impl<T> std::ops::DerefMut for RwMtxWriteGuard<'_, T> {
     }
 }
 
-impl<T> Drop for RwMtxWriteGuard<'_, T> {
+impl<T, H> Drop for RwMtxWriteGuard<'_, T, H> {
     #[inline]
     fn drop(&mut self) {
         self.lock.mtx.write_unlock();

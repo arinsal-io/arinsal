@@ -3,7 +3,9 @@
 use std::any::Any;
 use std::sync::{Arc, OnceLock};
 
-use crate::{ErtsSchedulerSleepInfo, thr_queue::ThrQueue};
+use crate::thr_queue::ThrQueue;
+use arinsal_erts_process::{SchedulerType, ssi::ErtsSchedulerSleepInfo, with_head};
+use arinsal_thr_progress::{ErtsThrPrgrLaterOp, raw::LaterOpArgs};
 
 /// An owned, type-erased aux-work argument. The queue entry consumes it exactly once.
 pub type Argument = Box<dyn Any + Send + 'static>;
@@ -19,20 +21,22 @@ pub type ErtsMiscAuxWorkFunction = Function;
 
 /// The work item shared by the queue's producers and its selected consumer.
 // Port of erts/emulator/beam/erl_process.c:1799-1803, OTP-29.1.1.
-pub(crate) struct ErtsMiscAuxWorkInfo {
-    pub(crate) func: Function,
-    pub(crate) arg: Argument,
+pub struct ErtsMiscAuxWorkInfo {
+    /// Work function run by the selected consumer.
+    pub func: Function,
+    /// Argument owned by this queue entry.
+    pub arg: Argument,
 }
 
 /// The process-wide `misc_aux_work_queues` and their `qinit.arg` SSI pointers.
 // Port of erts/emulator/beam/erl_process.c:1815-1842 (init_misc_aux_work), OTP-29.1.1.
-pub(crate) struct ErtsMiscAuxWorkQueues {
+pub struct ErtsMiscAuxWorkQueues {
     queues: Vec<ThrQueue<ErtsMiscAuxWorkInfo>>,
 }
 
 impl ErtsMiscAuxWorkQueues {
     /// Build tids in OTP order: standard aux thread 0, then normal schedulers 1..N.
-    pub(crate) fn new(ssi: &'static [ErtsSchedulerSleepInfo]) -> Self {
+    pub fn new(ssi: &'static [ErtsSchedulerSleepInfo]) -> Self {
         Self {
             queues: ssi.iter().map(ThrQueue::with_notify).collect(),
         }
@@ -49,7 +53,7 @@ impl ErtsMiscAuxWorkQueues {
     }
 
     /// Dequeue one entry from the selected queue.
-    pub(crate) fn pop(&self, tid: usize) -> Option<ErtsMiscAuxWorkInfo> {
+    pub fn pop(&self, tid: usize) -> Option<ErtsMiscAuxWorkInfo> {
         self.queues
             .get(tid)
             .expect("misc aux work tid is in the initialized queue array")
@@ -58,7 +62,7 @@ impl ErtsMiscAuxWorkQueues {
 
     /// Run `misc_aux_work_clean` after a consumer drains its selected queue.
     // Port of erts/emulator/beam/erl_process.c:1845-1861 (misc_aux_work_clean), OTP-29.1.1.
-    pub(crate) fn clean(&self, tid: usize) -> crate::thr_queue::CleanState {
+    pub fn clean(&self, tid: usize) -> crate::thr_queue::CleanState {
         self.queues
             .get(tid)
             .expect("misc aux work tid is in the initialized queue array")
@@ -66,7 +70,7 @@ impl ErtsMiscAuxWorkQueues {
     }
 
     /// The cleanup epoch reported by the selected queue.
-    pub(crate) fn need_thr_progress(&self, tid: usize) -> u64 {
+    pub fn need_thr_progress(&self, tid: usize) -> u64 {
         self.queues
             .get(tid)
             .expect("misc aux work tid is in the initialized queue array")
@@ -79,7 +83,7 @@ static MISC_AUX_WORK_QUEUES: OnceLock<ErtsMiscAuxWorkQueues> = OnceLock::new();
 
 /// Initialize the queue array alongside SSI, before any scheduler thread starts.
 // Port of erts/emulator/beam/erl_process.c:1815-1842 (init_misc_aux_work), OTP-29.1.1.
-pub(crate) fn init(queues: ErtsMiscAuxWorkQueues) {
+pub fn init(queues: ErtsMiscAuxWorkQueues) {
     assert!(
         MISC_AUX_WORK_QUEUES.set(queues).is_ok(),
         "misc aux work queues are initialized once per OS process, as in erts"
@@ -99,18 +103,49 @@ pub fn erts_schedule_misc_aux_work(tid: usize, func: Function, arg: Argument) {
     queues().push(tid, func, arg);
 }
 
+/// Queue sized reclamation from a registered runtime thread. Unmanaged threads forward
+/// the operation to a normal scheduler through misc auxiliary work.
+// Port of erts/emulator/beam/erl_process.c (erts_schedule_thr_prgr_later_cleanup_op)
+// and erl_node_tables.c (schedule_delayed_delete), OTP-29.1.1.
+pub fn erts_schedule_thr_prgr_later_cleanup_op_from_thread(
+    func: fn(*mut ()),
+    data: *mut (),
+    lop: *mut ErtsThrPrgrLaterOp,
+    size: usize,
+) {
+    let mut args = Some(LaterOpArgs {
+        func,
+        data,
+        lop,
+        size: Some(size),
+    });
+    with_head(|esdp| {
+        if esdp.sched_type == SchedulerType::Normal {
+            esdp.aux_work_data
+                .enqueue_later_op(args.take().expect("later op args"));
+        }
+    });
+    if let Some(args) = args {
+        let (func, arg) = callback(move || {
+            with_head(|esdp| esdp.aux_work_data.enqueue_later_op(args))
+                .expect("later op runs on a normal scheduler");
+        });
+        erts_schedule_misc_aux_work(1, func, arg);
+    }
+}
+
 /// Run one selected queue operation while holding the process-wide owner reference.
-pub(crate) fn with_queues<R>(f: impl FnOnce(&ErtsMiscAuxWorkQueues) -> R) -> R {
+pub fn with_queues<R>(f: impl FnOnce(&ErtsMiscAuxWorkQueues) -> R) -> R {
     f(queues())
 }
 
 /// Box an argument before publishing its matching aux-work function pointer.
-pub(crate) fn boxed_arg<T: Any + Send + 'static>(value: T) -> Argument {
+pub fn boxed_arg<T: Any + Send + 'static>(value: T) -> Argument {
     Box::new(value)
 }
 
 /// Recover the concrete argument paired with this queue entry's function pointer.
-pub(crate) fn take_boxed_arg<T: Any + Send + 'static>(arg: Argument) -> Box<T> {
+pub fn take_boxed_arg<T: Any + Send + 'static>(arg: Argument) -> Box<T> {
     match arg.downcast::<T>() {
         Ok(value) => value,
         Err(_) => unreachable!("misc aux work function and owned argument must match"),
@@ -118,7 +153,7 @@ pub(crate) fn take_boxed_arg<T: Any + Send + 'static>(arg: Argument) -> Box<T> {
 }
 
 /// Type-erase an owned Rust callback into the same function/argument pair used by misc aux work.
-pub(crate) fn callback<F>(callback: F) -> (Function, Argument)
+pub fn callback<F>(callback: F) -> (Function, Argument)
 where
     F: FnOnce() + Send + 'static,
 {
@@ -126,7 +161,7 @@ where
 }
 
 /// The `func` of a shared callback: every queue entry holds one `Arc` clone of the callback.
-pub(crate) fn run_shared_callback(arg: Argument) {
+pub fn run_shared_callback(arg: Argument) {
     (*take_boxed_arg::<Arc<dyn Fn() + Send + Sync + 'static>>(arg))();
 }
 
@@ -160,6 +195,7 @@ mod tests {
 
     #[test]
     fn notification_pokes_once_for_each_misc_flag_transition() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         init_progress();
         let (pollset, wait) = erts_poll_init(-1).unwrap();
         let psi = Box::leak(Box::new(ErtsPollThread::new(Arc::new(pollset), wait)));
@@ -187,7 +223,7 @@ mod tests {
 
         drop(queues.pop(0).unwrap());
         drop(queues.pop(0).unwrap());
-        let misc = crate::ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MISC;
+        let misc = ssi::ERTS_SSI_AUX_WORK_MISC;
         ssi.aux_work.fetch_and(!misc, Ordering::AcqRel);
 
         sleep();

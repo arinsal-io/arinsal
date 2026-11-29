@@ -1,19 +1,24 @@
 //! Port of erts/emulator/beam/erl_alloc_util.c (allocator instances and delayed frees).
 
+#[cfg(test)]
+use crate::alloc_util::CRR_ALCTR_FLG_IN_POOL;
 use crate::alloc_util::{
-    AllocError, AllocUtil, AllocUtilOptions, Allocation, AllocatorInfo, BLOCK_HEADER,
-    CRR_ALCTR_FLG_IN_POOL, CarrierPool, Strategy, get_used_allctr, get_used_allctr_cpool,
-    homecoming_carrier, is_sbc_blk_hdr,
+    AllocError, AllocUtil, AllocUtilOptions, Allocation, AllocatorInfo, BLOCK_HEADER, CarrierPool,
+    Strategy, get_used_allctr, get_used_allctr_cpool, homecoming_carrier, is_sbc_blk_hdr,
 };
 use crate::ddq::{DdHead, DdStatus, DdTail, node_info};
 use crate::raw::WordView;
+use arinsal_erts_process::aux_work_tmo::erts_set_aux_work_timeout;
 use arinsal_erts_process::{ERTS_SSI_AUX_WORK_DD, erts_alloc_notify_delayed_dealloc, ssi};
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+#[path = "raw/instances.rs"]
+mod raw;
 
 thread_local! {
     /// The allocator instance of this thread, shared by every allocator family.
@@ -26,9 +31,6 @@ thread_local! {
 
 /// Scheduler numbers whose thread currently owns the instance of that number.
 static CLAIMED: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
-
-/// `erts_set_aux_work_timeout` of erl_process.c, bound once by the scheduler crate.
-static AUX_WORK_TIMEOUT: OnceLock<fn(usize, u32, bool) -> u32> = OnceLock::new();
 
 /// `ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC`: the fix lists still hold blocks to give back.
 // Port of erts/emulator/beam/erl_process.h (ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC_IX), OTP-29.1.1.
@@ -161,12 +163,6 @@ pub fn thread_alloc_ix_and_scheduler() -> (usize, bool) {
 /// Set in a normal scheduler's thread word, above any allocator index.
 const NORMAL_SCHEDULER_BIT: usize = 1 << 32;
 
-/// Binds `erts_set_aux_work_timeout(ix, type, enable)` (erl_process.c), which the allocator
-/// calls from `sched_fix_shrink`; returns false when one is already bound.
-pub fn set_aux_work_timeout_fn(set_timeout: fn(usize, u32, bool) -> u32) -> bool {
-    AUX_WORK_TIMEOUT.set(set_timeout).is_ok()
-}
-
 struct Instance {
     /// `allctr->ix`: the instance number, which is also the aux work thread id of its owner.
     ix: usize,
@@ -222,12 +218,14 @@ const OWNER_WORK_DD_LIMIT: usize = 20;
 const DD_OPS_LIM_LOW: usize = 2;
 
 /// Bit of a queued block's info word where its size starts; below it is its fixed-size type.
-const FIX_INFO_SHIFT: usize = 8;
+const FIX_TYPE_MASK: usize = (1 << 8) - 1;
+const FIX_SHRINK: usize = 1 << 8;
+const FIX_INFO_SHIFT: usize = 9;
 
 /// The type field of a queued block that is not of a fixed-size type: it goes back to its
 /// carrier, not to a fix list (erts `handle_delayed_dealloc` tells the two apart by the
 /// `ERTS_ALC_FIX_TYPE` flag of the block's `type` word).
-pub(crate) const NOT_FIX: usize = (1 << FIX_INFO_SHIFT) - 1;
+pub(crate) const NOT_FIX: usize = FIX_TYPE_MASK;
 
 /// How long a requester waits for its owner before it asks the owner again.
 const OWNER_WAIT_SLICE: Duration = Duration::from_micros(200);
@@ -249,9 +247,8 @@ struct Shared {
 ///
 /// * instance 0, the dirty instances and every instance of a non thread specific allocator: under
 ///   [`Slot::lock`];
-/// * a scheduler instance: by its owner thread alone, with no lock. A thread that is not the owner
-///   touches it only while it holds the [`CLAIMED`] set and the number is not in it, which keeps
-///   any thread from becoming the owner meanwhile.
+/// * a scheduler instance: by its owner thread alone, with no lock. The size query can also
+///   read a quiescent instance while it holds the [`CLAIMED`] set and the number is absent.
 struct OwnerCell(UnsafeCell<Instance>);
 
 // SAFETY: the cell is only dereferenced under one of the two exclusion rules documented on
@@ -359,6 +356,7 @@ pub struct ThreadSpecificAllocators {
 
 impl ThreadSpecificAllocators {
     /// Creates `instance_count` scheduler-local instances.
+    /// Call after emulator allocator startup.
     pub fn new(
         instance_count: usize,
         thread_specific: bool,
@@ -375,6 +373,7 @@ impl ThreadSpecificAllocators {
     }
 
     /// Creates instances tagged with the selected ERTS allocator name.
+    /// Call after emulator allocator startup.
     pub fn new_for_type(
         instance_count: usize,
         thread_specific: bool,
@@ -402,18 +401,39 @@ impl ThreadSpecificAllocators {
         options: AllocUtilOptions,
         allocation_type: &'static str,
     ) -> Self {
+        Self::new_with_pool(
+            instance_count,
+            thread_specific,
+            strategy,
+            global_strategy,
+            options,
+            allocation_type,
+            CarrierPool::new(),
+        )
+    }
+
+    // Port of erl_alloc.c (start_au_allocator), OTP-29.1.1.
+    pub(crate) fn new_with_pool(
+        instance_count: usize,
+        thread_specific: bool,
+        strategy: Strategy,
+        global_strategy: Strategy,
+        options: AllocUtilOptions,
+        allocation_type: &'static str,
+        cpool: Arc<CarrierPool>,
+    ) -> Self {
         let count = instance_count.max(1);
         // Port of erl_alloc.c (set_default_temp_alloc_opts, set_au_allocator), OTP-29.1.1.
         // temp_alloc has positive thr_spec and does not migrate carriers.
         let thread_specific_free = allocation_type == "temp_alloc";
         let scheduler_instances = if thread_specific {
             crate::typed::configured()
-                .map_or(count - 1, |(schedulers, _)| schedulers)
+                .expect("erts_alloc_init published scheduler counts")
+                .0
                 .min(count - 1)
         } else {
             0
         };
-        let cpool = CarrierPool::new();
         let allocators: Vec<AllocUtil> = (0..count)
             .map(|instance| {
                 // Port of erts_alcu_start / erts_alloc_init, erl_alloc.c and erl_alloc_util.c,
@@ -431,6 +451,7 @@ impl ThreadSpecificAllocators {
                     instance,
                     (pooled && !thread_specific_free).then(|| Arc::clone(&cpool)),
                 );
+                allocator.set_mseg_scheduler_specific(thread_specific);
                 // Port of the `ix != 0 || init->mmbc0` condition in `erts_alcu_start`,
                 // erl_alloc_util.c:6927-6944, OTP-29.1.1. `mmbc0` defaults on in
                 // `ERTS_AU_INIT__`; `set_default_ets_alloc_opts` alone clears it (erl_alloc.c:402-412).
@@ -589,21 +610,35 @@ impl ThreadSpecificAllocators {
         allocation: Allocation,
         size: usize,
     ) -> Result<(InstanceAllocation, *mut u64), AllocError> {
-        let current = self.current_instance();
-        let used = get_used_allctr(allocation.payload_address());
-        // A block of this instance's own pooled carrier moves (see Known gaps of
-        // alloc_cpool_list: erts reallocs inside the BUSY carrier).
-        if used.owner() != self.instances[current].allctr
-            || used.flags() & CRR_ALCTR_FLG_IN_POOL != 0
-        {
-            return self.realloc_foreign(allocation, size);
-        }
+        let (current, pref) = self.get_pref_allctr(thread_alloc_ix());
         let mut state = self.lock_instance(current);
         if self.has_delayed(current, &state) {
             self.drain_delayed(current, &mut state)?;
         }
-        let resized = state.allocator.realloc(allocation, size)?;
-        let ptr = state.allocator.payload_address(resized);
+        // erl_alloc_util.c (realloc_thr_pref): delayed frees can abandon the carrier.
+        // Read its owner and claim BUSY only after processing those frees.
+        let mut busy = None;
+        let used = get_used_allctr_cpool(pref.allctr, allocation.payload_address(), &mut busy);
+        let resized = if used == pref.allctr {
+            let result = state.allocator.realloc_busy(allocation, size, &mut busy);
+            state.allocator.clear_busy_pool_carrier(busy);
+            result?
+        } else {
+            let resized = state.allocator.alloc(size)?;
+            drop(state);
+            let copy = size.min(allocation.size());
+            let source = WordView::new(allocation.payload_address() as *mut u64, copy.div_ceil(8));
+            let mut target = WordView::new(resized.payload_address() as *mut u64, copy.div_ceil(8));
+            target.bytes_mut()[..copy].copy_from_slice(&source.bytes()[..copy]);
+            Self::enqueue_dealloc(
+                used,
+                current,
+                dd_info(NOT_FIX, allocation.size()),
+                allocation,
+            );
+            resized
+        };
+        let ptr = resized.payload_address() as *mut u64;
         Ok((
             InstanceAllocation {
                 instance: current,
@@ -611,26 +646,6 @@ impl ThreadSpecificAllocators {
             },
             ptr,
         ))
-    }
-
-    /// Moves a block owned by another instance to the calling thread's instance.
-    ///
-    /// Port of the `used_allctr != pref_allctr` branch of `erts_alcu_realloc_thr_pref`
-    /// (erl_alloc_util.c), OTP-29.1.1: allocate in the caller's instance, copy the smaller of
-    /// the two sizes, then free the old block, which queues it on its owner.
-    fn realloc_foreign(
-        &self,
-        old: Allocation,
-        size: usize,
-    ) -> Result<(InstanceAllocation, *mut u64), AllocError> {
-        let (new_handle, new_ptr) = self.alloc_with_ptr(size)?;
-        let copy = size.min(old.size());
-        // The caller owns the live old block and the new block is exclusive to this thread.
-        let source = WordView::new(old.payload_address() as *mut u64, copy.div_ceil(8));
-        let mut target = WordView::new(new_ptr, copy.div_ceil(8));
-        target.bytes_mut()[..copy].copy_from_slice(&source.bytes()[..copy]);
-        self.free_thr_pref(thread_alloc_ix(), NOT_FIX, old)?;
-        Ok((new_handle, new_ptr))
     }
 
     /// Frees a block. Temporary allocations must be freed on their allocating instance.
@@ -698,7 +713,12 @@ impl ThreadSpecificAllocators {
         let mut busy = None;
         let used = get_used_allctr_cpool(pref.allctr, allocation.payload_address(), &mut busy);
         if used != pref.allctr {
-            Self::enqueue_fix(used, current, fix_ix, allocation);
+            Self::enqueue_dealloc(
+                used,
+                current,
+                dd_info(fix_ix, allocation.size()),
+                allocation,
+            );
             return Ok(());
         }
         // ERTS_ALC_TS_PREF_LOCK_IF_USED: only the preferred allocator can need a mutex.
@@ -707,7 +727,7 @@ impl ThreadSpecificAllocators {
         if fix_ix == NOT_FIX {
             state.allocator.free_busy(allocation, &mut busy)?;
         } else {
-            fix_free_owned(&mut state, fix_ix, allocation, &mut busy)?;
+            fix_free_owned(&mut state, fix_ix, 0, allocation, &mut busy)?;
         }
         state.allocator.clear_busy_pool_carrier(busy);
         Ok(())
@@ -768,10 +788,9 @@ impl ThreadSpecificAllocators {
     /// [`ThreadSpecificAllocators::drain_deallocations`] and
     /// [`ThreadSpecificAllocators::handle_owner_work`].
     pub fn drain_shared_deallocations(&self) -> Result<usize, AllocError> {
-        let schedulers = crate::typed::configured().map_or(0, |(schedulers, _)| schedulers);
         let mut total = 0;
         for instance in 0..self.instances.len() {
-            if instance == 0 || instance > schedulers {
+            if !self.lock_free(instance) {
                 total += self.drain_deallocations(instance)?;
             }
         }
@@ -780,9 +799,7 @@ impl ThreadSpecificAllocators {
 
     /// Processes the delayed-free queue for one instance, on its owner.
     ///
-    /// Port of `erts_alcu_check_delayed_dealloc` run by the owning scheduler, OTP-29.1.1. A call
-    /// from the owner, or for an instance with no live owner, drains in place; any other thread
-    /// queues the drain on the owner and waits for it.
+    /// Port of `erts_alcu_check_delayed_dealloc` run by the owning scheduler, OTP-29.1.1.
     pub fn drain_deallocations(&self, instance: usize) -> Result<usize, AllocError> {
         self.on_owner(instance, move |this, state| {
             let mut count = 0;
@@ -860,8 +877,7 @@ impl ThreadSpecificAllocators {
         }
     }
 
-    /// Runs `work` on `instance` the way erts does: in place when the caller owns it or nobody
-    /// does, else by the owner, which the caller waits for.
+    /// Runs a request on the live owner or takes the mutex of a shared instance.
     ///
     /// Port of `request_alloc_info` / `erts_alloc_info` scheduling in erl_alloc.c, OTP-29.1.1.
     fn on_owner<R, F>(&self, instance: usize, work: F) -> R
@@ -873,18 +889,15 @@ impl ThreadSpecificAllocators {
             let mut state = self.lock_instance(instance);
             return work(self, &mut state);
         }
-        let mut work = Some(work);
         let (reply, answer) = mpsc::channel();
         {
             let claims = CLAIMED
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !claims.contains(&instance) {
-                let mut state = self.lock_unowned(instance, &claims);
-                let work = work.take().expect("work runs once");
-                return work(self, &mut state);
-            }
-            let work = work.take().expect("work runs once");
+            assert!(
+                claims.contains(&instance),
+                "scheduler allocator owner is not registered"
+            );
             let shared = &self.shared[instance];
             shared
                 .requests
@@ -898,7 +911,6 @@ impl ThreadSpecificAllocators {
         let ssi = &ssi::aligned_sched_sleep_info()[instance];
         ssi::set_aux_work_flags_wakeup_nob(ssi, ERTS_SSI_AUX_WORK_DD);
         let own = thread_alloc_ix();
-        let mut waited = 0u32;
         loop {
             match answer.recv_timeout(OWNER_WAIT_SLICE) {
                 Ok(result) => return result,
@@ -910,20 +922,19 @@ impl ThreadSpecificAllocators {
             if own != 0 {
                 crate::typed::run_owner_requests(own);
             }
-            let claims = CLAIMED
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if claims.contains(&instance) {
-                drop(claims);
-                waited += 1;
-                if waited.is_multiple_of(50) {
-                    ssi::set_aux_work_flags_wakeup_nob(ssi, ERTS_SSI_AUX_WORK_DD);
-                }
-            } else {
-                let mut state = self.lock_unowned(instance, &claims);
-                self.run_requests_on(instance, &mut state);
-            }
         }
+    }
+
+    /// Stops a standalone instance after the owner has drained delayed deallocations.
+    // Port of erl_alloc.c (erts_alc_test, 0xf04), OTP-29.1.1.
+    pub fn stop(&self, instance: usize) {
+        assert!(!self.lock_free(instance) || owns_instance(instance));
+        let mut state = self.lock_instance(instance);
+        assert!(!self.has_delayed(instance, &state));
+        if state.fix_shrink_scheduled {
+            sched_fix_shrink(&mut state, false);
+        }
+        state.allocator.stop();
     }
 
     /// [`ThreadSpecificAllocators::alloc_thr_spec`] of the fixed-size type `fix_ix`, returning
@@ -977,7 +988,7 @@ impl ThreadSpecificAllocators {
                 .free(Allocation::from_payload(payload, size))?;
             return Ok(());
         }
-        fix.used = fix.used.saturating_sub(1);
+        fix.used = fix.used.wrapping_sub(1);
         if fix.shrink_list == 0 && fix.list_size < FIX_MAX_LIST_SIZE {
             // SAFETY: this owner holds the live, word-aligned fixed-size payload exclusively.
             unsafe { payload.write(fix.list as u64) };
@@ -987,7 +998,7 @@ impl ThreadSpecificAllocators {
             return Ok(());
         }
         let allocation = Allocation::from_payload(payload, size);
-        fix.allocated = fix.allocated.saturating_sub(1);
+        fix.allocated = fix.allocated.wrapping_sub(1);
         state.allocator.free(allocation)?;
         fix_check_shrink(&mut state, fix_ix, &mut None)
     }
@@ -1033,7 +1044,10 @@ impl ThreadSpecificAllocators {
     pub fn fix_bytes(&self, instance: usize, fix_ix: usize) -> (usize, usize) {
         self.on_owner(instance, move |_, state| {
             state.fix.get(fix_ix).map_or((0, 0), |fix| {
-                (fix.type_size * fix.allocated, fix.type_size * fix.used)
+                (
+                    fix.type_size.wrapping_mul(fix.allocated),
+                    fix.type_size.wrapping_mul(fix.used),
+                )
             })
         })
     }
@@ -1080,14 +1094,24 @@ impl ThreadSpecificAllocators {
 
     /// Current size of allocated blocks across this allocator's instances.
     ///
-    /// Port of `erts_alcu_foreign_size` (erl_alloc_util.c, OTP-29.1.1): foreign readers take the
-    /// thread-safe instance lock or obtain the value through the instance owner.
+    /// Port of `erts_alcu_foreign_size` (erl_alloc_util.c, OTP-29.1.1): shared instances are
+    /// locked, and scheduler-local counters are read when exclusive scheduler access is ensured.
     // Port of erts/emulator/beam/erl_alloc_util.c:5952 (erts_alcu_current_size), OTP-29.1.1.
     pub(crate) fn current_blocks_size(&self) -> usize {
         self.instances
             .iter()
             .enumerate()
-            .map(|(instance, _)| self.on_owner(instance, |_, state| state.allocator.blocks_size()))
+            .map(|(instance, slot)| {
+                if self.lock_free(instance) && thread_alloc_ix() != instance {
+                    let claims = CLAIMED
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !claims.contains(&instance) {
+                        return raw::unclaimed_blocks_size(slot, instance, &claims);
+                    }
+                }
+                self.on_owner(instance, |_, state| state.allocator.blocks_size())
+            })
             .sum()
     }
 
@@ -1124,14 +1148,13 @@ impl ThreadSpecificAllocators {
     /// (erl_alloc_util.c, OTP-29.1.1): `cinit` is the difference of the two instance numbers
     /// (`used_allctr->dd.ix - pref_allctr->dd.ix`) that spreads racing enqueuers.
     #[inline(always)]
-    fn enqueue_fix(owner: usize, current: usize, fix_ix: usize, allocation: Allocation) {
-        debug_assert!(fix_ix < 1 << FIX_INFO_SHIFT);
+    fn enqueue_dealloc(owner: usize, current: usize, info: usize, allocation: Allocation) {
         // The block becomes the queue node, its payload holding the `next` and `info` words: a
         // block is never smaller than `min_block_size`, which holds a free-tree node.
         let (instance, tail) = crate::raw::allctr_delayed(owner);
         if tail.enqueue(
             allocation.payload_address(),
-            Some(dd_info(fix_ix, allocation.size())),
+            Some(info),
             instance.wrapping_sub(current),
         ) {
             erts_alloc_notify_delayed_dealloc(instance);
@@ -1189,7 +1212,7 @@ impl ThreadSpecificAllocators {
                 continue;
             }
             let info = node_info(node);
-            let fix_ix = info & ((1 << FIX_INFO_SHIFT) - 1);
+            let fix_ix = info & FIX_TYPE_MASK;
             let size = info >> FIX_INFO_SHIFT;
             let allocation = Allocation::from_payload(node as *mut u64, size);
             // erl_alloc_util.c (dealloc_block / handle_delayed_fix_dealloc): an SBC or
@@ -1203,14 +1226,14 @@ impl ThreadSpecificAllocators {
                 let pref = state.allocator.owner_address();
                 let used = get_used_allctr_cpool(pref, node, &mut busy);
                 if used != pref {
-                    Self::enqueue_fix(used, instance, fix_ix, allocation);
+                    Self::enqueue_dealloc(used, instance, info, allocation);
                     continue;
                 }
             }
             let released = if fix_ix == NOT_FIX {
                 state.allocator.free_busy(allocation, &mut busy)
             } else {
-                fix_free_owned(state, fix_ix, allocation, &mut busy)
+                fix_free_owned(state, fix_ix, info & FIX_SHRINK, allocation, &mut busy)
             };
             state.allocator.clear_busy_pool_carrier(busy);
             released?;
@@ -1264,7 +1287,7 @@ fn fix_cpool_alloc(
     let listed = fix.type_size == size;
     if listed && let Some(payload) = fix_list_pop_payload(fix) {
         fix.min_list_size = fix.min_list_size.min(fix.list_size);
-        fix.used += 1;
+        fix.used = fix.used.wrapping_add(1);
         fix_check_shrink(state, fix_ix, &mut None)?;
         return Ok(payload as *mut u64);
     }
@@ -1272,8 +1295,8 @@ fn fix_cpool_alloc(
     let payload = state.allocator.payload_address(allocation);
     if listed {
         let fix = &mut state.fix[fix_ix];
-        fix.used += 1;
-        fix.allocated += 1;
+        fix.used = fix.used.wrapping_add(1);
+        fix.allocated = fix.allocated.wrapping_add(1);
     }
     Ok(payload)
 }
@@ -1285,6 +1308,7 @@ fn fix_cpool_alloc(
 fn fix_free_owned(
     state: &mut Instance,
     fix_ix: usize,
+    flags: usize,
     allocation: Allocation,
     busy: &mut Option<crate::raw::CarrierRef>,
 ) -> Result<(), AllocError> {
@@ -1301,14 +1325,16 @@ fn fix_free_owned(
         return state.allocator.free_busy(allocation, busy);
     }
     let fix = &mut state.fix[fix_ix];
-    fix.used = fix.used.saturating_sub(1);
+    if flags & FIX_SHRINK == 0 {
+        fix.used = fix.used.wrapping_sub(1);
+    }
     if busy.is_none() && fix.shrink_list == 0 && fix.list_size < FIX_MAX_LIST_SIZE {
         fix_list_push(fix, allocation);
         sched_fix_shrink(state, true);
         return Ok(());
     }
-    fix.allocated = fix.allocated.saturating_sub(1);
     state.allocator.free_busy(allocation, busy)?;
+    fix.allocated = fix.allocated.wrapping_sub(1);
     fix_check_shrink(state, fix_ix, busy)
 }
 
@@ -1333,10 +1359,13 @@ fn fix_check_shrink(
     let allocation = fix_list_pop(fix).expect("nonempty fix list");
     fix.shrink_list -= 1;
     fix.min_list_size = fix.min_list_size.min(fix.list_size);
-    fix.allocated = fix.allocated.saturating_sub(1);
-    state
+    if state
         .allocator
-        .dealloc_block(allocation, dd_info(fix_ix, allocation.size()))
+        .dealloc_block(allocation, dd_info(fix_ix, allocation.size()) | FIX_SHRINK)?
+    {
+        fix.allocated = fix.allocated.wrapping_sub(1);
+    }
+    Ok(())
 }
 
 /// The queue info word of a block of fixed-size type `fix_ix` (or [`NOT_FIX`]) and payload
@@ -1390,13 +1419,11 @@ fn sched_fix_shrink(state: &mut Instance, on: bool) {
         return;
     }
     state.fix_shrink_scheduled = on;
-    if let Some(set_timeout) = AUX_WORK_TIMEOUT.get() {
-        set_timeout(
-            state.ix,
-            ERTS_SSI_AUX_WORK_FIX_ALLOC_LOWER_LIM | ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC,
-            on,
-        );
-    }
+    erts_set_aux_work_timeout(
+        state.ix,
+        ERTS_SSI_AUX_WORK_FIX_ALLOC_LOWER_LIM | ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC,
+        on,
+    );
 }
 
 /// One shrink pass over the free lists of an instance. `ERTS_SSI_AUX_WORK_FIX_ALLOC_LOWER_LIM`
@@ -1431,10 +1458,12 @@ fn fix_shrink_owned(state: &mut Instance, flgs: u32) -> Result<u32, AllocError> 
                 break;
             };
             fix.shrink_list -= 1;
-            fix.allocated = fix.allocated.saturating_sub(1);
-            state
+            if state
                 .allocator
-                .dealloc_block(allocation, dd_info(fix_ix, allocation.size()))?;
+                .dealloc_block(allocation, dd_info(fix_ix, allocation.size()) | FIX_SHRINK)?
+            {
+                fix.allocated = fix.allocated.wrapping_sub(1);
+            }
         }
         let fix = &mut state.fix[fix_ix];
         fix.min_list_size = fix.min_list_size.min(fix.list_size);
@@ -1475,8 +1504,7 @@ impl ThreadSpecificAllocators {
             // SAFETY: `instance` is a scheduler instance and the caller is its registered owner
             // (checked above in debug builds; every caller reaches here through the thread's own
             // allocator index or through the owner's aux work). Registration gives an instance
-            // one owner at a time, and a non owner only enters through `lock_unowned`, which
-            // excludes registration, so no other reference to the state exists.
+            // one owner at a time, so no other reference to the state exists.
             let state = unsafe { &mut *slot.state.0.get() };
             InstanceGuard { state, _lock: None }
         } else {
@@ -1489,22 +1517,6 @@ impl ThreadSpecificAllocators {
                 _lock: Some(lock),
             }
         }
-    }
-
-    /// Takes a scheduler instance that has no owner thread. `claims` is the held [`CLAIMED`] set,
-    /// which does not contain `instance`, so no thread can register as its owner until the
-    /// guard is gone and the caller releases `claims`.
-    fn lock_unowned<'a>(
-        &'a self,
-        instance: usize,
-        claims: &std::sync::MutexGuard<'_, BTreeSet<usize>>,
-    ) -> InstanceGuard<'a> {
-        debug_assert!(self.lock_free(instance) && !claims.contains(&instance));
-        let slot = &self.instances[instance];
-        // SAFETY: the scheduler instance has no owner and registration of one needs `CLAIMED`,
-        // which the caller holds; other non owner threads also hold `CLAIMED` while they touch it.
-        let state = unsafe { &mut *slot.state.0.get() };
-        InstanceGuard { state, _lock: None }
     }
 }
 
@@ -1543,20 +1555,14 @@ mod tests {
         let guard = REGISTRATION
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::typed::configure(3, 0).unwrap();
         ssi::init_sched_sleep_info(3, 0);
         guard
     }
 
-    fn with_scheduler_instances(
-        mut allocators: ThreadSpecificAllocators,
-    ) -> Arc<ThreadSpecificAllocators> {
-        allocators.scheduler_instances = allocators.instances.len() - 1;
-        Arc::new(allocators)
-    }
-
     /// [`four_instances`] of `fix_alloc`, the allocator with fix lists.
     fn four_fix_instances() -> Arc<ThreadSpecificAllocators> {
-        with_scheduler_instances(ThreadSpecificAllocators::new_for_type(
+        Arc::new(ThreadSpecificAllocators::new_for_type(
             4,
             true,
             Strategy::AoffCbf,
@@ -1566,12 +1572,48 @@ mod tests {
     }
 
     fn four_instances() -> Arc<ThreadSpecificAllocators> {
-        with_scheduler_instances(ThreadSpecificAllocators::new(
+        Arc::new(ThreadSpecificAllocators::new(
             4,
             true,
             Strategy::AoffCbf,
             AllocUtilOptions::default(),
         ))
+    }
+
+    fn with_live_owners(allocators: &Arc<ThreadSpecificAllocators>, work: impl FnOnce()) {
+        let schedulers = Schedulers::new(3);
+        let owners: Vec<_> = (1..=3)
+            .map(|ix| {
+                let (started, registered) = mpsc::channel();
+                let (stop, stopping) = mpsc::channel();
+                let allocators = Arc::clone(allocators);
+                let stopped = schedulers.dispatch(ix - 1, move || {
+                    started.send(()).unwrap();
+                    loop {
+                        allocators
+                            .handle_owner_work(ix, &mut DdStatus::default())
+                            .unwrap();
+                        if !matches!(
+                            arinsal_thr_progress::thread_progress_wait(
+                                || stopping.recv_timeout(OWNER_WAIT_SLICE)
+                            ),
+                            Err(RecvTimeoutError::Timeout)
+                        ) {
+                            break;
+                        }
+                    }
+                    allocators.stop(ix);
+                });
+                registered.recv().unwrap();
+                (stop, stopped)
+            })
+            .collect();
+        work();
+        for (stop, stopped) in owners {
+            stop.send(()).unwrap();
+            stopped.recv().unwrap();
+        }
+        allocators.stop(0);
     }
 
     #[test]
@@ -1858,21 +1900,32 @@ mod tests {
                     }
                     allocators.drain_deallocations(own).unwrap();
                     arinsal_thr_progress::thread_progress_wait(|| drained.wait());
+                    let size = allocators.info(own).mbcs.blocks_size
+                        + allocators.info(own).sbcs.blocks_size;
+                    allocators.stop(own);
+                    size
                 })
             })
             .collect();
         drop(senders);
-        for worker in workers {
-            worker.join().unwrap();
-        }
+        let scheduler_blocks: usize = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .sum();
         for instance in 0..allocators.instance_count() {
             assert_eq!(allocators.pending_deallocations(instance), 0);
         }
-        assert_eq!(allocators.current_blocks_size(), 0);
+        let global = allocators.info(0);
+        similar_asserts::assert_eq!(
+            scheduler_blocks + global.mbcs.blocks_size + global.sbcs.blocks_size,
+            0
+        );
+        allocators.stop(0);
     }
 
     #[test]
     fn unregistered_threads_use_instance_zero() {
+        let _serial = registration();
         let allocators = four_instances();
         for _ in 0..3 {
             let worker_allocators = Arc::clone(&allocators);
@@ -2071,47 +2124,51 @@ mod tests {
     #[test]
     fn passed_index_allocates_on_the_owner_and_queues_a_foreign_free() {
         let _serial = registration();
-        register_current();
         let allocators = four_instances();
+        let schedulers = Schedulers::new(3);
         let owner_allocators = Arc::clone(&allocators);
-        let (handle, ptr) = thread::spawn(move || {
-            assert_eq!(register_thread(ThreadKind::Scheduler(1)), Ok(1));
+        let (handle, ptr) = schedulers.run(0, move || {
             let ix = thread_alloc_ix();
-            assert_eq!(ix, 1);
+            similar_asserts::assert_eq!(ix, 1);
             let (handle, ptr) = owner_allocators.alloc_with_ptr_at(ix, 64).unwrap();
-            assert_eq!(handle.instance(), 1);
-            assert_eq!(ptr, owner_allocators.allocation_ptr(handle).unwrap());
+            similar_asserts::assert_eq!(handle.instance(), 1);
+            similar_asserts::assert_eq!(ptr, owner_allocators.allocation_ptr(handle).unwrap());
             let (second, _) = owner_allocators.alloc_with_ptr_at(ix, 64).unwrap();
             owner_allocators.free_at(ix, second).unwrap();
-            assert_eq!(owner_allocators.pending_deallocations(1), 0);
+            similar_asserts::assert_eq!(owner_allocators.pending_deallocations(1), 0);
             (handle, ptr as usize)
-        })
-        .join()
-        .unwrap();
+        });
         assert_ne!(ptr, 0);
         let foreign_allocators = Arc::clone(&allocators);
-        thread::spawn(move || {
-            assert_eq!(register_thread(ThreadKind::Scheduler(2)), Ok(2));
+        schedulers.run(1, move || {
+            similar_asserts::assert_eq!(thread_alloc_ix(), 2);
             foreign_allocators
                 .free_at(thread_alloc_ix(), handle)
                 .unwrap();
-        })
-        .join()
-        .unwrap();
-        assert_eq!(allocators.pending_deallocations(1), 1);
-        similar_asserts::assert_eq!(drain_with_progress(&allocators, 1, advance), 1);
-        assert_eq!(allocators.current_blocks_size(), 0);
+        });
+        similar_asserts::assert_eq!(allocators.pending_deallocations(1), 1);
+        let owner_allocators = Arc::clone(&allocators);
+        schedulers.run(0, move || {
+            similar_asserts::assert_eq!(drain_with_progress(&owner_allocators, 1, advance), 1);
+            similar_asserts::assert_eq!(owner_allocators.info(1).mbcs.blocks, 0);
+            owner_allocators.stop(1);
+        });
+        for ix in 2..=3 {
+            let allocators = Arc::clone(&allocators);
+            schedulers.run(ix - 1, move || allocators.stop(ix));
+        }
+        allocators.stop(0);
     }
 
     #[test]
     fn cross_instance_free_is_delayed_until_owner_drains() {
+        let _serial = registration();
         let allocators = Arc::new(ThreadSpecificAllocators::new(
             2,
             true,
             Strategy::AoffCbf,
             AllocUtilOptions::default(),
         ));
-        let _serial = registration();
         register_current();
         let allocation = allocators.alloc(24).unwrap();
         let owner = allocation.instance;
@@ -2134,44 +2191,53 @@ mod tests {
 
     #[test]
     fn block_stats_and_dyn_sbct_follow_instance_ownership() {
+        let _serial = registration();
         let allocators = four_instances();
-        let live = allocators.alloc(1000).unwrap();
-        let held = allocators.lock_instance(0);
-        let worker_allocators = Arc::clone(&allocators);
-        let (started_tx, started_rx) = mpsc::channel();
-        let (result_tx, result_rx) = mpsc::channel();
-        let worker = thread::spawn(move || {
-            started_tx.send(()).unwrap();
-            let size = worker_allocators.current_blocks_size();
-            let accepted = worker_allocators.try_set_dyn_sbct(8192);
-            result_tx.send((size, accepted)).unwrap();
+        with_live_owners(&allocators, || {
+            let live = allocators.alloc(1000).unwrap();
+            let held = allocators.lock_instance(0);
+            let worker_allocators = Arc::clone(&allocators);
+            let (started_tx, started_rx) = mpsc::channel();
+            let (result_tx, result_rx) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                let size = worker_allocators.current_blocks_size();
+                let accepted = worker_allocators.try_set_dyn_sbct(8192);
+                result_tx.send((size, accepted)).unwrap();
+            });
+            started_rx.recv().unwrap();
+            assert!(result_rx.recv_timeout(Duration::from_millis(20)).is_err());
+            drop(held);
+            let (size, accepted) = result_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("instance owner did not finish the stats and threshold operations");
+            worker.join().unwrap();
+            assert!(size >= 1000, "blocks size {size}");
+            assert!(accepted);
+            allocators.free(live).unwrap();
+            similar_asserts::assert_eq!(allocators.current_blocks_size(), 0);
         });
-        started_rx.recv().unwrap();
-        assert!(result_rx.recv_timeout(Duration::from_millis(20)).is_err());
-        drop(held);
-        let (size, accepted) = result_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("instance owner did not finish the stats and threshold operations");
-        worker.join().unwrap();
-        assert!(size >= 1000, "blocks size {size}");
-        assert!(accepted);
-        allocators.free(live).unwrap();
-        assert_eq!(allocators.current_blocks_size(), 0);
     }
 
     #[test]
     fn dyn_sbct_applies_to_the_next_allocation_of_every_instance() {
+        let _serial = registration();
         let allocators = four_instances();
-        let before = allocators.alloc(10_000).unwrap();
-        assert_eq!(allocators.info(0).sbcs.blocks, 0);
-        assert!(!allocators.try_set_dyn_sbct(100));
-        assert!(allocators.try_set_dyn_sbct(8192));
-        let after = allocators.alloc(10_000).unwrap();
-        let info = allocators.info(0);
-        assert_eq!(info.sbcs.blocks, 1);
-        assert_eq!(info.options.sbct, 8192);
-        allocators.free(before).unwrap();
-        allocators.free(after).unwrap();
+        with_live_owners(&allocators, || {
+            let before = allocators.alloc(10_000).unwrap();
+            assert_eq!(allocators.info(0).sbcs.blocks, 0);
+            assert!(!allocators.try_set_dyn_sbct(100));
+            assert!(allocators.try_set_dyn_sbct(8192));
+            let after = allocators.alloc(10_000).unwrap();
+            let info = allocators.info(0);
+            assert_eq!(info.sbcs.blocks, 1);
+            assert_eq!(info.options.sbct, 8192);
+            allocators.free(before).unwrap();
+            allocators.free(after).unwrap();
+            for ix in 1..=3 {
+                similar_asserts::assert_eq!(allocators.info(ix).options.sbct, 8192);
+            }
+        });
     }
 
     #[test]
@@ -2196,6 +2262,7 @@ mod tests {
                     arinsal_thr_progress::erts_thr_progress_update();
                     thread::sleep(Duration::from_micros(100));
                 }
+                allocators.stop(1);
             })
         };
         let handles = ready.recv().unwrap();
@@ -2217,11 +2284,13 @@ mod tests {
         allocators.free(handles[0]).unwrap();
         allocators.free(handles[1]).unwrap();
         assert!(drain_with_progress(&allocators, 1, || {}) <= 2);
-        assert_eq!(allocators.pending_deallocations(1), 0);
+        similar_asserts::assert_eq!(allocators.pending_deallocations(1), 0);
+        similar_asserts::assert_eq!(allocators.info(1).mbcs.blocks, 1);
+        allocators.free(handles[2]).unwrap();
+        drain_with_progress(&allocators, 1, || {});
         stop_sender.send(()).unwrap();
         owner.join().unwrap();
-        assert_eq!(allocators.info(1).mbcs.blocks, 1);
-        allocators.free(handles[2]).unwrap();
+        allocators.stop(0);
     }
 
     #[test]
@@ -2278,6 +2347,7 @@ mod tests {
 
     #[test]
     fn non_thread_specific_mode_uses_instance_zero() {
+        let _serial = registration();
         let allocators =
             ThreadSpecificAllocators::new(4, false, Strategy::Afit, AllocUtilOptions::default());
         assert_eq!(allocators.current_instance(), 0);
@@ -2301,7 +2371,7 @@ mod tests {
             ..AllocUtilOptions::default()
         };
         let schedulers = Schedulers::new(instances - 1);
-        let allocators = with_scheduler_instances(ThreadSpecificAllocators::new(
+        let allocators = Arc::new(ThreadSpecificAllocators::new(
             instances,
             true,
             Strategy::AoffCbf,
@@ -2616,9 +2686,6 @@ mod tests {
             if line.contains(".lock_instance(") {
                 sites.push(current);
             }
-            if line.contains(".lock_unowned(") {
-                sites.push("unowned");
-            }
         }
         similar_asserts::assert_eq!(
             sites,
@@ -2630,8 +2697,7 @@ mod tests {
                 "handle_owner_work",
                 "run_owner_requests",
                 "on_owner",
-                "unowned",
-                "unowned",
+                "stop",
                 "fix_free_payload_at",
                 "fix_shrink_at",
             ]
@@ -2696,6 +2762,7 @@ mod tests {
 
     #[test]
     fn read_write_allocation_ptr_do_not_wait_for_owner_instance() {
+        let _serial = registration();
         let allocators = four_instances();
         let handle = allocators.alloc(32).unwrap();
         assert_eq!(handle.instance(), 0);

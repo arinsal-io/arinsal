@@ -86,6 +86,12 @@ impl ErtsSchedulerSleepInfo {
 
 pub use raw::{aligned_sched_sleep_info, init_sched_sleep_info};
 
+/// `erts_no_aux_work_threads`, the number of scheduler sleep-info entries.
+// Port of erts/emulator/beam/erl_process.c (`erts_init_scheduling`), OTP-29.1.1.
+pub fn erts_no_aux_work_threads() -> u32 {
+    aligned_sched_sleep_info().len() as u32
+}
+
 /// A finished async job was queued for normal scheduler `no` (one-based).
 // Port of erts/emulator/beam/erl_process.c:1992 (erts_notify_check_async_ready_queue), OTP-29.1.1.
 pub fn erts_notify_check_async_ready_queue(no: usize) {

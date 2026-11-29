@@ -1,10 +1,26 @@
 //! ERTS allocator registry and per-instance defaults.
+// Port of erts/emulator/beam/erl_alloc.c, OTP-29.1.1.
 
 use crate::alloc_util::{AllocUtilOptions, Strategy};
+
+// Port of erts/emulator/utils/make_alloc_types (allocator numbers), OTP-29.1.1.
+pub(crate) const ERTS_ALC_A_TEMPORARY: usize = 2;
+const ERTS_ALC_A_SHORT_LIVED: usize = 3;
+const ERTS_ALC_A_STANDARD: usize = 4;
+const ERTS_ALC_A_LONG_LIVED: usize = 5;
+const ERTS_ALC_A_EHEAP: usize = 6;
+const ERTS_ALC_A_ETS: usize = 7;
+pub(crate) const ERTS_ALC_A_FIXED_SIZE: usize = 8;
+const ERTS_ALC_A_LITERAL: usize = 9;
+const ERTS_ALC_A_BINARY: usize = 10;
+const ERTS_ALC_A_DRIVER: usize = 11;
+const ERTS_ALC_A_TEST: usize = 12;
 
 /// Default options for one OTP allocator.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AllocatorSpec {
+    /// `AllctrInit_t.alloc_no` from `erl_alloc.types`.
+    pub(crate) alloc_no: usize,
     /// Public allocator name used by `system_info/1`.
     pub name: &'static str,
     /// Prefix used by allocator block records.
@@ -42,67 +58,93 @@ pub const ALLOC_UTIL_ALLOCATORS: &[&str] = &[
 
 /// Return the OTP 29.1.1 allocator defaults for the configured scheduler count.
 pub fn defaults(schedulers: usize) -> Vec<AllocatorSpec> {
-    let schedulers = schedulers.max(1);
-    let mbc = 128 * 1024 / schedulers.min(4);
-    let lbc = 5 * 1024 * 1024;
-    let sbc = 1024 * 1024 / schedulers.min(4);
-    let make = |name, prefix, strategy, strategy_name, atags, mbcs| {
+    initial_specs()
+        .into_iter()
+        .filter(|spec| spec.enabled)
+        .map(|mut spec| {
+            spec.adjust(schedulers);
+            spec
+        })
+        .collect()
+}
+
+// Port of erl_alloc.c (set_default_*_alloc_opts) and erl_alloc_util.h
+// (ERTS_DEFAULT_ALLCTR_INIT), OTP-29.1.1.
+pub(crate) fn initial_specs() -> [AllocatorSpec; 11] {
+    let make = |alloc_no, name, prefix, strategy, atags, mmbcs, cpool, acul| {
         let options = AllocUtilOptions {
-            mmbcs: mbcs,
-            lmbcs: lbc,
-            smbcs: sbc,
+            rsbcst: 20,
+            mmbcs,
+            lmbcs: 10 * 1024 * 1024,
+            smbcs: 1024 * 1024,
+            acnl: 1000,
+            acul,
+            cpool,
             ..AllocUtilOptions::default()
         };
         AllocatorSpec {
+            alloc_no,
             name,
             prefix,
             enabled: true,
             thread_specific: true,
             strategy,
             global_strategy: strategy,
-            strategy_name,
+            strategy_name: strategy_name(strategy),
             atags,
             options,
         }
     };
 
     let mut temp = make(
+        ERTS_ALC_A_TEMPORARY,
         "temp_alloc",
         "temp_",
         Strategy::Afit,
-        "af",
         false,
         128 * 1024,
+        None,
+        0,
     );
     // Port of erts/emulator/beam/erl_alloc.c (temp_alloc init): afit per scheduler, goodfit global.
     temp.global_strategy = Strategy::GoodFit;
     temp.options.rsbcst = 90;
     temp.options.rmbcmt = 100;
-    temp.options.lmbcs = 10 * 1024 * 1024;
-    temp.options.smbcs = 1024 * 1024;
 
-    let mut sl = make("sl_alloc", "sl_", Strategy::AoffCbf, "aoffcbf", false, mbc);
+    let mut sl = make(
+        ERTS_ALC_A_SHORT_LIVED,
+        "sl_alloc",
+        "sl_",
+        Strategy::GoodFit,
+        false,
+        128 * 1024,
+        Some('S'),
+        60,
+    );
     sl.options.rsbcst = 80;
-    sl.options.rmbcmt = 50;
 
-    let mut std = make(
+    let std = make(
+        ERTS_ALC_A_STANDARD,
         "std_alloc",
         "std_",
-        Strategy::AoffCbf,
-        "aoffcbf",
+        Strategy::BestFit,
         false,
-        mbc,
+        128 * 1024,
+        Some('D'),
+        60,
     );
-    std.options.rsbcst = 20;
 
     let mut ll = make(
+        ERTS_ALC_A_LONG_LIVED,
         "ll_alloc",
         "ll_",
-        Strategy::AoffCbf,
-        "aoffcbf",
+        Strategy::AddressOrderBestFit,
         false,
-        2 * 1024 * 1024 / schedulers.min(4),
+        2 * 1024 * 1024,
+        Some('L'),
+        85,
     );
+    ll.thread_specific = false;
     ll.options.sbct = usize::MAX;
     ll.options.asbcst = 0;
     ll.options.rsbcst = 0;
@@ -111,42 +153,48 @@ pub fn defaults(schedulers: usize) -> Vec<AllocatorSpec> {
     ll.options.mmsbc = 0;
 
     let mut eheap = make(
+        ERTS_ALC_A_EHEAP,
         "eheap_alloc",
         "eheap_",
-        Strategy::AoffCbf,
-        "aoffcbf",
+        Strategy::GoodFit,
         false,
-        512 * 1024 / schedulers.min(4),
+        512 * 1024,
+        Some('H'),
+        45,
     );
     eheap.options.rsbcst = 50;
 
-    let mut ets = make(
+    let ets = make(
+        ERTS_ALC_A_ETS,
         "ets_alloc",
         "ets_",
-        Strategy::AoffCbf,
-        "aoffcbf",
+        Strategy::BestFit,
         false,
-        mbc,
+        128 * 1024,
+        Some('E'),
+        60,
     );
-    ets.options.rsbcst = 20;
 
-    let mut fix = make(
+    let fix = make(
+        ERTS_ALC_A_FIXED_SIZE,
         "fix_alloc",
         "fix_",
-        Strategy::AoffCbf,
-        "aoffcbf",
+        Strategy::AddressOrderBestFit,
         false,
-        mbc,
+        128 * 1024,
+        Some('F'),
+        60,
     );
-    fix.options.rsbcst = 20;
 
     let mut literal = make(
+        ERTS_ALC_A_LITERAL,
         "literal_alloc",
         "literal_",
         Strategy::AddressOrderBestFit,
-        "aobf",
         false,
         1024 * 1024,
+        None,
+        0,
     );
     literal.thread_specific = false;
     literal.options.sbct = usize::MAX;
@@ -155,32 +203,86 @@ pub fn defaults(schedulers: usize) -> Vec<AllocatorSpec> {
     literal.options.rsbcmt = 0;
     literal.options.rmbcmt = 0;
     literal.options.mmsbc = 0;
-    literal.options.lmbcs = 10 * 1024 * 1024;
-    literal.options.smbcs = 1024 * 1024;
 
-    let mut binary = make(
+    let binary = make(
+        ERTS_ALC_A_BINARY,
         "binary_alloc",
         "binary_",
-        Strategy::AoffCbf,
-        "aoffcbf",
+        Strategy::BestFit,
         true,
-        mbc,
+        128 * 1024,
+        Some('B'),
+        60,
     );
-    binary.options.rsbcst = 20;
-    binary.options.rmbcmt = 50;
 
-    let mut driver = make(
+    let driver = make(
+        ERTS_ALC_A_DRIVER,
         "driver_alloc",
         "driver_",
-        Strategy::AoffCbf,
-        "aoffcbf",
+        Strategy::BestFit,
         true,
-        mbc,
+        128 * 1024,
+        Some('R'),
+        60,
     );
-    driver.options.rsbcst = 20;
-    driver.options.rmbcmt = 50;
 
-    vec![temp, sl, std, ll, eheap, ets, fix, literal, binary, driver]
+    let mut test = make(
+        ERTS_ALC_A_TEST,
+        "test_alloc",
+        "test_",
+        Strategy::AoffCbf,
+        true,
+        0,
+        Some('Z'),
+        60,
+    );
+    test.enabled = false;
+    test.options.sbct = crate::raw::ERTS_MMAP_SUPERALIGNED_SIZE;
+    test.options.smbcs = test.options.sbct;
+    test.options.lmbcs = test.options.sbct;
+
+    [
+        temp, sl, std, ll, eheap, ets, fix, literal, binary, driver, test,
+    ]
+}
+
+impl AllocatorSpec {
+    // Port of erl_alloc.c (adjust_carrier_migration_support, adjust_tpref), OTP-29.1.1.
+    pub(crate) fn adjust(&mut self, schedulers: usize) {
+        if self.alloc_no != ERTS_ALC_A_TEST && self.options.acul != 0 {
+            self.thread_specific = true;
+            if !matches!(
+                self.strategy,
+                Strategy::Aoff | Strategy::AoffCbf | Strategy::AoffCaobf
+            ) {
+                self.strategy = Strategy::AoffCbf;
+            }
+        }
+        if self.alloc_no != ERTS_ALC_A_TEST {
+            self.options.acful = self.options.acful.min(self.options.acul);
+        }
+        if self.alloc_no != ERTS_ALC_A_TEMPORARY {
+            self.global_strategy = self.strategy;
+            if self.thread_specific {
+                self.options.mmbcs /= schedulers.clamp(1, 4);
+                self.options.lmbcs /= schedulers.clamp(1, 2);
+                self.options.smbcs /= schedulers.clamp(1, 4);
+            }
+        }
+        self.strategy_name = strategy_name(self.strategy);
+    }
+}
+
+fn strategy_name(strategy: Strategy) -> &'static str {
+    match strategy {
+        Strategy::BestFit => "bf",
+        Strategy::AddressOrderBestFit => "aobf",
+        Strategy::Aoff => "aoff",
+        Strategy::AoffCbf => "aoffcbf",
+        Strategy::AoffCaobf => "aoffcaobf",
+        Strategy::GoodFit => "gf",
+        Strategy::Afit => "af",
+    }
 }
 
 /// Look up one allocator's default specification.

@@ -182,7 +182,7 @@ pub extern "C" fn handle_error(
     let freason = exc::primary_exception(process.heap.abi.exc.freason);
     process.heap.abi.exc.freason = freason;
     process.heap.abi.exc.fvalue = Term::NIL.tagged_word();
-    if (process.heap.abi.catches != 0 || process.return_trace_frames != 0)
+    if (process.heap.abi.catches != 0 || process.heap.abi.return_trace_frames > 0)
         && freason & exc::EXF_PANIC == 0
     {
         // `handle_error` publishes the exception registers before `next_catch` can trace a
@@ -552,6 +552,7 @@ mod raw {
 mod tests {
     use super::*;
     use crate::erl_map::{erts_maps_get, erts_maps_put, erts_maps_update};
+    use similar_asserts::assert_eq;
 
     #[test]
     fn map_runtime_symbol_signatures_match_otp() {
@@ -590,6 +591,7 @@ mod tests {
         let expected = reference
             .eval("[maps:get(rt_b,#{rt_a=>1,rt_b=>2}),maps:get(rt_b,#{rt_a=>1,rt_b=>2}),maps:get(rt_b,#{rt_a=>1,rt_b=>2}),maps:get(rt_a,#{rt_a=>3,rt_b=>2}),maps:get(rt_b,#{rt_a=>3,rt_b=>4}),maps:get(rt_a,#{rt_a=>5,rt_b=>4}),maps:get(rt_b,#{rt_a=>5,rt_b=>6}),maps:get(rt_b,#{rt_a=>5,rt_b=>6}),maps:get(rt_a,#{rt_a=>5,rt_b=>6})]")
             .unwrap();
+        let mut process = crate::Process::new(crate::boot::test_runtime());
         let atoms = arinsal_term::global_atoms();
         let key_a = Term::atom(atoms.intern("rt_a").unwrap());
         let key_b = Term::atom(atoms.intern("rt_b").unwrap());
@@ -599,7 +601,6 @@ mod tests {
         let four = Term::small(4).unwrap();
         let five = Term::small(5).unwrap();
         let six = Term::small(6).unwrap();
-        let mut process = crate::Process::new(crate::boot::test_runtime());
         let mut registers = arinsal_beamasm::SchedulerRegisters::default();
         let base_map = arinsal_maps::from_pairs(
             &[(key_a, one), (key_b, two)],

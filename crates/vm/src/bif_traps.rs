@@ -224,10 +224,6 @@ mod export_trap_tests {
     /// live X registers (erts `reg[0..n]`), and the export is read back from `c_p->current`.
     #[test]
     fn export_trap_arguments_survive_a_collection_while_trapped() {
-        crate::code_ix::global();
-        crate::bif_table::init_trap_exports();
-        crate::bif_traps::init_bif_c_trap_exports();
-        crate::natives::init_trap_exports();
         let mut process = Process::new(crate::boot::test_runtime());
         arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
         let tuple = TermBuilder::new(&mut process.heap)

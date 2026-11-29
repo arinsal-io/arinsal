@@ -2,8 +2,9 @@
 
 use crate::{Db, TableLock, Tid};
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_alloc_enomem};
-use arinsal_sched::{ErtsThrPrgrLaterOp, erts_schedule_thr_prgr_later_cleanup_op_from_thread};
+use arinsal_drv::misc_aux_work::erts_schedule_thr_prgr_later_cleanup_op_from_thread;
 use arinsal_term::{Atom, Term};
+use arinsal_thr_progress::{ErtsThrPrgrLaterOp, erts_thr_progress_unmanaged_delay};
 use std::mem::{offset_of, size_of};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -260,7 +261,7 @@ impl Db {
     /// Resolve a registered table name through `meta_name_tab`.
     // Port of erts/emulator/beam/erl_db.c (ets_whereis_1, db_get_table_aux), OTP-29.1.1.
     pub fn whereis(&self, name: Atom) -> Option<Tid> {
-        let _progress = arinsal_sched::erts_thr_progress_unmanaged_delay();
+        let _progress = erts_thr_progress_unmanaged_delay();
         // SAFETY: thread progress keeps old bucket entries and the table live through the lookup.
         unsafe {
             meta_name_tab_lookup(name).map(|table| Tid::from_magic(table.as_ref().btid.clone()))

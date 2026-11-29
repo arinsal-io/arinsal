@@ -92,6 +92,7 @@ fn start_scheduler<T: arinsal_sched::Task>(
     config: arinsal_sched::Config,
 ) -> arinsal_sched::Scheduler<T> {
     let dirty_cpu_online = config.dirty_cpu_schedulers.max(1);
+    arinsal_alloc::typed::configure(config.workers, 0).expect("start emulator allocators");
     let scheduler = Scheduler::erts_init_scheduling(config, dirty_cpu_online);
     scheduler.erts_start_schedulers();
     scheduler

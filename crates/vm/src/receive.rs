@@ -676,12 +676,12 @@ impl Process {
             return Ok(undefined);
         }
         // Port of erts/emulator/beam/erl_proc_sig_queue.c:4084 (recv_marker_uniq), OTP-29.1.1.
-        let id = arinsal_term::MIN_SMALL.wrapping_add(self.uniq_counter);
+        let id = arinsal_term::MIN_SMALL.wrapping_add(self.heap.abi.uniq);
         let Some(ix) = self.recv_marker_alloc() else {
             return Ok(undefined);
         };
         let id_term = TermBuilder::new(&mut self.heap).int_from_i64(id);
-        self.uniq_counter = self.uniq_counter.wrapping_add(1);
+        self.heap.abi.uniq = self.heap.abi.uniq.wrapping_add(1);
         self.recv_marker_block_mut().expect("allocated").refs[ix] = id_term;
         self.recv_marker_insert(ix, false);
         Ok(id_term)
@@ -1146,7 +1146,7 @@ mod tests {
         let mut process = Process::new(crate::boot::test_runtime());
         arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
         process.inbox.push_back(Term::small(7).unwrap());
-        process.uniq_counter = arinsal_term::MAX_SMALL - arinsal_term::MIN_SMALL + 1;
+        process.heap.abi.uniq = arinsal_term::MAX_SMALL - arinsal_term::MIN_SMALL + 1;
         let marker = process.reserve_receive_marker().unwrap();
         similar_asserts::assert_eq!(marker.as_small(), None);
         similar_asserts::assert_eq!(
@@ -1154,7 +1154,7 @@ mod tests {
             Some(arinsal_term::MAX_SMALL + 1)
         );
         similar_asserts::assert_eq!(
-            process.uniq_counter,
+            process.heap.abi.uniq,
             arinsal_term::MAX_SMALL - arinsal_term::MIN_SMALL + 2
         );
     }

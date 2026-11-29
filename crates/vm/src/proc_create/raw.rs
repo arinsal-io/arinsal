@@ -294,9 +294,7 @@ pub(crate) fn initialize_spawned<'a>(
             arity: 0,
         });
         std::ptr::addr_of_mut!((*process).gc_live).write(x_registers);
-        std::ptr::addr_of_mut!((*process).reductions_used).write(0);
         std::ptr::addr_of_mut!((*process).gc_deferred).write(false);
-        std::ptr::addr_of_mut!((*process).uniq_counter).write(0);
         std::ptr::addr_of_mut!((*process).stats).write(stats);
         std::ptr::addr_of_mut!((*process).runtime).write(runtime);
         std::ptr::addr_of_mut!((*process).scheduler_data)
@@ -321,8 +319,6 @@ pub(crate) fn initialize_spawned<'a>(
         std::ptr::addr_of_mut!((*process).apply_inline_len).write(0);
         std::ptr::addr_of_mut!((*process).native_continuation_resume).write(false);
         std::ptr::addr_of_mut!((*process).native_arity_set).write(false);
-        // erl_process.c:12604 (erl_create_process: `p->return_trace_frames = 0`).
-        std::ptr::addr_of_mut!((*process).return_trace_frames).write(0);
 
         #[cfg(feature = "pf-mem-counters")]
         if min_heap == 233 {

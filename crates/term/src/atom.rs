@@ -774,6 +774,7 @@ mod tests {
 
     #[test]
     fn erl_init_atoms_follow_static_table() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         crate::init_global_literals();
         let table = AtomTable::new(DEFAULT_ATOM_TABLE_LIMIT);
         crate::intern_erl_init_atoms_into(&table).unwrap();
@@ -785,6 +786,7 @@ mod tests {
 
     #[test]
     fn fresh_table_matches_index_and_hash_shape() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         crate::init_global_literals();
         let table = AtomTable::new(DEFAULT_ATOM_TABLE_LIMIT);
         let index = table.index_info();
@@ -805,6 +807,7 @@ mod tests {
 
     #[test]
     fn grow_and_shrink_follow_load_thresholds() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         crate::init_global_literals();
         let table = AtomTable::new(DEFAULT_ATOM_TABLE_LIMIT);
         let start = table.len();
@@ -827,6 +830,7 @@ mod tests {
 
     #[test]
     fn encodings_and_limit() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         crate::init_global_literals();
         let table = AtomTable::new(atoms::PREDEFINED.len() + 8);
         let latin = table.put(&[0xe5], AtomEncoding::Latin1, false).unwrap();

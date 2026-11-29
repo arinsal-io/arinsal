@@ -5,3 +5,4 @@ pub mod sched_data_key;
 pub mod sys_time;
 #[cfg(not(target_os = "linux"))]
 pub mod sys_time_fallback;
+pub mod timer_wheel;

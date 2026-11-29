@@ -2,6 +2,7 @@
 //! do_send_to_logger), OTP-29.1.1.
 
 use crate::erl_trace::{SysMsgQ, SysMsgType, enqueue_sys_msg, erts_get_system_logger};
+use arinsal_erts_process::sched_random::erts_sched_local_random;
 use arinsal_term::message::{MessageHeap, MessageHeapBlock};
 use arinsal_term::{ProcessHeap, Term, TermBuilder, TermError, atoms};
 
@@ -87,32 +88,4 @@ fn atom(name: &str) -> Term {
             .intern(name)
             .expect("logger atom"),
     )
-}
-
-/// `erts_sched_local_random(additional_seed)` for the calling scheduler.
-// Port of erts/emulator/beam/erl_process.h:3054 (erts_sched_local_random), OTP-29.1.1.
-#[inline]
-pub fn erts_sched_local_random(additional_seed: u64) -> u32 {
-    arinsal_erts_process::with_head(|esdp| {
-        let state = esdp.rand_state.get();
-        esdp.rand_state.set(state.wrapping_add(1));
-        state
-    })
-    .map_or_else(
-        || arinsal_term::erts_sched_local_random_no_scheduler(additional_seed),
-        |state| erts_sched_local_random_hash_64_to_32_shift(state.wrapping_add(additional_seed)),
-    )
-}
-
-// Port of erts/emulator/beam/erl_process.h:3038 (erts_sched_local_random_hash_64_to_32_shift),
-// OTP-29.1.1.
-#[inline]
-fn erts_sched_local_random_hash_64_to_32_shift(mut key: u64) -> u32 {
-    key = (!key).wrapping_add(key << 18);
-    key ^= key >> 31;
-    key = key.wrapping_add(key << 2).wrapping_add(key << 4);
-    key ^= key >> 11;
-    key = key.wrapping_add(key << 6);
-    key ^= key >> 22;
-    key as u32
 }

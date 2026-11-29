@@ -334,7 +334,7 @@ impl ProcEnv {
             return None;
         }
         // erl_nif.c (enif_self): `c_p->common.id`, the tagged word as is.
-        arinsal_sched::Pid::from_pixdata(word >> 4).to_term()
+        Some(Term::pid_from_pixdata(word >> 4))
     }
 
     pub(crate) fn proc_mut(&mut self) -> &mut ProcessHeap {
@@ -1376,8 +1376,8 @@ pub(crate) fn put<T>(out: *mut T, value: T) {
 /// report as normal here).
 // Port of erts/emulator/beam/erl_nif.c:168-177 (is_scheduler), OTP-29.1.1.
 pub(crate) fn is_scheduler() -> c_int {
-    match arinsal_sched::current_scheduler_type() {
-        arinsal_sched::SchedulerType::Normal => 1,
+    match arinsal_erts_process::current_scheduler_type() {
+        arinsal_erts_process::SchedulerType::Normal => 1,
         _ => -1,
     }
 }

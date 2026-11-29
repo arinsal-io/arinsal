@@ -1,4 +1,5 @@
 use arinsal_term_test_symbols as _;
+use similar_asserts::assert_eq;
 use std::path::{Path, PathBuf};
 
 fn beams(root: &Path, files: &mut Vec<PathBuf>) {
@@ -17,6 +18,7 @@ fn beams(root: &Path, files: &mut Vec<PathBuf>) {
 
 #[test]
 fn otp_and_elixir_corpus_loads() {
+    arinsal_difftest::start_test_allocators();
     let roots = [
         std::env::var_os("ARINSAL_OTP_ROOT")
             .map(PathBuf::from)

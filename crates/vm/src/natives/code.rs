@@ -164,7 +164,7 @@ fn schedule_aux_code_permission_work(runtime: &Runtime, work: Option<Arc<dyn Fn(
     if let Some(work) = work
         && let Ok(scheduler) = runtime.scheduler()
     {
-        let scheduler_id = arinsal_sched::current_normal_scheduler().map_or(1, |id| id + 1);
+        let scheduler_id = arinsal_erts_process::current_normal_scheduler().map_or(1, |id| id + 1);
         scheduler.erts_schedule_misc_aux_work(scheduler_id, move || work());
     }
 }
@@ -1811,7 +1811,7 @@ pub(crate) fn wakeup_literal_area_collector(runtime: &'static Runtime) {
     let scheduler = runtime
         .scheduler()
         .expect("literal release unblocks after scheduler initialization");
-    let sched_id = arinsal_sched::current_normal_scheduler().map_or(1, |worker| worker + 1);
+    let sched_id = arinsal_erts_process::current_normal_scheduler().map_or(1, |worker| worker + 1);
     scheduler.erts_schedule_misc_aux_work(sched_id, move || {
         let pid = (*runtime
             .literal_collector
@@ -2833,6 +2833,7 @@ mod boot_loop1_tests {
     use arinsal_difftest::{CallResult, CompareMode, compare};
     use arinsal_etf::OwnedTerm;
     use arinsal_term::{VecHeap, from_owned};
+    use similar_asserts::assert_eq;
 
     #[test]
     fn prepared_code_on_load_matches_otp() {
@@ -2855,12 +2856,10 @@ mod boot_loop1_tests {
                 path.display()
             );
             let expected = reference.eval(&expression).unwrap();
+            let node = crate::boot::test_node();
             let mut input_heap = VecHeap::new();
             let name = crate::atom_cache::put(module);
             let binary = from_owned(&OwnedTerm::Binary(beam), &mut input_heap).unwrap();
-            // The node first: erts initializes the persistent-term store with erl_init, before
-            // any process exists.
-            let node = crate::boot::test_node();
             let mut process = Process::new(crate::boot::test_runtime());
             let prepared = prepare(&node, &mut process, &[name, binary]).unwrap();
             drop(node);

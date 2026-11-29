@@ -2,10 +2,14 @@
 // Port of erts/emulator/beam/erl_process.c (init_scheduler_data, erts_init_scheduling),
 // OTP-29.1.1.
 
+pub mod aux_work_tmo;
 pub mod erl_poll;
+pub mod erl_time_sup;
 pub mod msacc;
+pub mod sched_random;
 pub mod ssi;
 pub mod sys_time;
+pub mod twheel;
 pub mod unique;
 
 mod aux_work;
@@ -20,9 +24,21 @@ pub use raw::sched_data_key::{self, with_head};
 use std::any::Any;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// `ERTS_CONTEXT_REDS`.
 pub const CONTEXT_REDS_SYS: u32 = 4000;
+
+/// Convert elapsed dirty CPU scheduler time into reductions.
+// Port of erts/emulator/beam/erl_process.h (`erts_time2reds`), OTP-29.1.1.
+#[inline]
+pub fn erts_time2reds(elapsed: Duration) -> u64 {
+    let microseconds = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+    if microseconds == 0 {
+        return 1;
+    }
+    microseconds.saturating_mul(u64::from((CONTEXT_REDS_SYS - 1) / 1000 + 1))
+}
 
 /// The task-independent fields of the scheduler data, embedded at offset zero of the
 /// scheduler data that also owns the task-specific register and process types.
@@ -51,6 +67,8 @@ pub struct ErtsSchedulerData {
     pub ssi: &'static ssi::ErtsSchedulerSleepInfo,
     /// Scheduler-owned auxiliary work.
     pub aux_work_data: ErtsAuxWorkData,
+    /// The normal scheduler's timer wheel. Dirty schedulers have no wheel.
+    pub timer_wheel: raw::timer_wheel::SchedulerTimerWheel,
 }
 
 impl ErtsSchedulerData {
@@ -72,6 +90,38 @@ pub enum SchedulerType {
     DirtyCpu,
     /// A dirty I/O scheduler.
     DirtyIo,
+}
+
+/// `erts_get_scheduler_id()`: normal scheduler number, or zero on any other thread.
+// Port of erts/emulator/beam/erl_process.h (erts_get_scheduler_id), OTP-29.1.1.
+#[inline]
+pub fn erts_get_scheduler_id() -> usize {
+    with_head(|esdp| {
+        if esdp.sched_type == SchedulerType::Normal {
+            esdp.worker.map_or(0, |worker| worker + 1)
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+/// Scheduler type of the calling thread, defaulting to normal off-scheduler.
+pub fn current_scheduler_type() -> SchedulerType {
+    with_head(|esdp| esdp.sched_type).unwrap_or(SchedulerType::Normal)
+}
+
+/// Zero-based index of the normal scheduler running on the calling thread.
+// Port of erts/emulator/beam/erl_process.h (`erts_get_scheduler_data`, `erts_get_scheduler_id`),
+// OTP-29.1.1.
+pub fn current_normal_scheduler() -> Option<usize> {
+    with_head(|esdp| esdp.worker).flatten()
+}
+
+/// `erts_no_schedulers` as seen from a scheduler thread.
+// Port of erts/emulator/beam/erl_process.c (`erts_init_scheduling`), OTP-29.1.1.
+pub fn current_normal_scheduler_count() -> Option<usize> {
+    with_head(|_| unique::normal_scheduler_count() as usize)
 }
 
 impl SchedulerType {

@@ -195,7 +195,9 @@ impl Table {
             prior_matches,
         )
     }
+}
 
+impl crate::TableReadGuard<'_, Table> {
     /// Run the write callbacks under hash stripe locks with the table read-locked.
     // Port of erts/emulator/beam/erl_db_hash.c (db_select_delete_hash, db_select_replace_hash,
     // match_traverse, next_slot_w), OTP-29.1.1.
@@ -211,8 +213,8 @@ impl Table {
         let Storage::Hash(storage) = &self.storage else {
             return Err(EtsError::BadArg);
         };
-        Self::db_select_hash_modify(
-            HashTableWrite::FineLocked(storage),
+        Table::db_select_hash_modify(
+            HashTableWrite::FineLocked(storage, self.hash_resize_state()),
             (&self.options, &self.fixed, scheduler_reductions),
             program,
             operation,
@@ -221,7 +223,9 @@ impl Table {
             prior_matches,
         )
     }
+}
 
+impl Table {
     // Port of erts/emulator/beam/erl_db_hash.c (db_select_delete_hash, db_select_replace_hash),
     // OTP-29.1.1.
     fn db_select_hash_modify(

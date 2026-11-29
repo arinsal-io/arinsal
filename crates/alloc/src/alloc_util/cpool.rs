@@ -170,19 +170,6 @@ impl CarrierPool {
     }
 }
 
-impl Drop for CarrierPool {
-    /// Carriers still pooled when the allocators are torn down (`erts_alcu_stop`).
-    fn drop(&mut self) {
-        let sentinel = self.sentinel_ref();
-        let mut cpdp = cpool_aint2cpd(self.sentinel.next.load(Ordering::Acquire));
-        while cpdp != sentinel.addr() {
-            let node = sentinel.link(cpdp);
-            cpdp = cpool_aint2cpd(node.word(CPD_NEXT).load(Ordering::Acquire));
-            drop(carrier_region(node.carrier(CPOOL_BYTE)));
-        }
-    }
-}
-
 /// Port of cpool_aint2cpd.
 #[inline(always)]
 fn cpool_aint2cpd(aint: usize) -> usize {
@@ -900,9 +887,10 @@ impl AllctrState {
         &mut self,
         allocation: Allocation,
         info: usize,
-    ) -> Result<(), AllocError> {
+    ) -> Result<bool, AllocError> {
         if !self.cpool_enabled() {
-            return self.free(allocation);
+            self.free(allocation)?;
+            return Ok(true);
         }
         let mut busy = None;
         let used = get_used_allctr_cpool(
@@ -913,7 +901,7 @@ impl AllctrState {
         if used == self.owner_address() {
             self.free_busy(allocation, &mut busy)?;
             self.clear_busy_pool_carrier(busy);
-            return Ok(());
+            return Ok(true);
         }
         // Carrier migrated; need to redirect block to new owner...
         debug_assert!(busy.is_none());
@@ -925,7 +913,7 @@ impl AllctrState {
         ) {
             arinsal_erts_process::erts_alloc_notify_delayed_dealloc(owner);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Port of schedule_dealloc_carrier, erl_alloc_util.c, OTP-29.1.1: an empty multiblock

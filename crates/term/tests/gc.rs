@@ -25,6 +25,7 @@ mod support;
 
 #[test]
 fn process_heap_allocator_leaves_the_native_stack_redzone() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let reserve = S_REDZONE;
     let words = reserve + 16;
@@ -38,6 +39,7 @@ fn process_heap_allocator_leaves_the_native_stack_redzone() {
 
 #[test]
 fn halloc_reserves_the_stack_redzone_before_using_a_fragment() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let words = S_REDZONE + 16;
     let mut heap = ProcessHeap::with_words(words);
@@ -52,6 +54,7 @@ fn halloc_reserves_the_stack_redzone_before_using_a_fragment() {
 
 #[test]
 fn hrelease_shrinks_and_reuses_the_current_heap_fragment() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(16);
     let block = heap.heap_fragment(16);
@@ -67,6 +70,7 @@ fn hrelease_shrinks_and_reuses_the_current_heap_fragment() {
 
 #[test]
 fn adopted_message_keeps_term_and_off_heap_owner_through_gc() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut source = VecHeap::new();
     let binary = TermBuilder::new(&mut source).binary(&[0x5a; 100]).unwrap();
@@ -101,6 +105,7 @@ const MSG: usize = arinsal_term::message::sigtag::msg_tag(false);
 
 #[test]
 fn gc_moves_a_message_built_in_its_node_fragment() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let payload = vec![0x5a; 100];
     let mut node = arinsal_term::message::OwnedSignal::with_heap_fragment(MSG, NoHost, 32);
@@ -131,6 +136,7 @@ fn gc_moves_a_message_built_in_its_node_fragment() {
 
 #[test]
 fn a_received_node_fragment_is_collected_with_the_process() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut node = arinsal_term::message::OwnedSignal::with_heap_fragment(MSG, NoHost, 16);
     let message = {
@@ -153,6 +159,7 @@ fn a_received_node_fragment_is_collected_with_the_process() {
 
 #[test]
 fn gc_rebases_message_binary_chains_before_releasing_fragments() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut message_heap = arinsal_term::message::MessageHeapBlock::with_words(128);
     let payload = vec![0x5a; 100];
@@ -183,6 +190,7 @@ fn gc_rebases_message_binary_chains_before_releasing_fragments() {
 
 #[test]
 fn magic_reference_survives_copy_and_gc_then_releases() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let count = Arc::new(AtomicUsize::new(0));
     let owner = MagicBin::new(DropCounter(count.clone()));
@@ -205,6 +213,7 @@ fn magic_reference_survives_copy_and_gc_then_releases() {
 
 #[test]
 fn magic_reference_is_freed_with_its_last_reference() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let count = Arc::new(AtomicUsize::new(0));
     let mut heap = ProcessHeap::with_words(1 << 16);
@@ -223,6 +232,7 @@ fn magic_reference_is_freed_with_its_last_reference() {
 
 #[test]
 fn magic_reference_stays_alive_while_any_heap_holds_it() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let count = Arc::new(AtomicUsize::new(0));
     let owner = MagicBin::new(DropCounter(count.clone()));
@@ -243,6 +253,7 @@ fn magic_reference_stays_alive_while_any_heap_holds_it() {
 
 #[test]
 fn collections_with_many_live_magic_references_stay_linear() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     // A mailbox of messages carrying sockets keeps thousands of magic references live; each
     // collection used to search the owner list once per live reference.
@@ -283,6 +294,7 @@ arinsal_term::magic_payload!(ExternalPayload => destroy_external_payload);
 // count keeps the resource's bytes alive through a copy and a collection.
 #[test]
 fn resource_binary_keeps_magic_binary_through_copy_and_gc() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let count = Arc::new(AtomicUsize::new(0));
     let owner = MagicBin::new(ExternalPayload {
@@ -322,6 +334,7 @@ fn resource_binary_keeps_magic_binary_through_copy_and_gc() {
 
 #[test]
 fn deep_list_is_iterative() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let count = if cfg!(miri) { 100 } else { 1_000_000 };
     let mut heap = ProcessHeap::with_words(count * 2 + 128);
@@ -344,6 +357,7 @@ fn deep_list_is_iterative() {
 
 #[test]
 fn sharing_and_stack_roots_survive() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(256);
     let child = TermBuilder::new(&mut heap).cons(Term::small(42).unwrap(), Term::NIL);
@@ -360,6 +374,7 @@ fn sharing_and_stack_roots_survive() {
 
 #[test]
 fn dead_off_heap_binary_is_released() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(256);
     let _binary = TermBuilder::new(&mut heap).binary(&[7; 100]).unwrap();
@@ -370,6 +385,7 @@ fn dead_off_heap_binary_is_released() {
 
 #[test]
 fn reachable_fragment_is_merged() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(64);
     let pointer = heap.gc_fragment(2);
@@ -389,6 +405,7 @@ fn reachable_fragment_is_merged() {
 
 #[test]
 fn heap_fragment_is_merged() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(64);
     let pointer = heap.heap_fragment(2);
@@ -407,6 +424,7 @@ fn heap_fragment_is_merged() {
 
 #[test]
 fn heap_alloc_fills_the_newest_fragment_before_adding_one() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     // erts_heap_alloc (utils.c:135): HAlloc fragments are exact-size, and a request goes
     // to the newest fragment while it has room, as a delayed-GC heap joining mbuf does.
@@ -424,6 +442,7 @@ fn heap_alloc_fills_the_newest_fragment_before_adding_one() {
 
 #[test]
 fn collection_moves_fragment_terms_and_keeps_the_global_empty_tuple() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let empty = arinsal_term::global_empty_tuple();
     let mut heap = ProcessHeap::with_words(64);
@@ -448,6 +467,7 @@ fn collection_moves_fragment_terms_and_keeps_the_global_empty_tuple() {
 
 #[test]
 fn sparse_heap_shrinks_after_full_collection() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(10_000);
     let mut roots = [TermBuilder::new(&mut heap)
@@ -462,6 +482,7 @@ fn sparse_heap_shrinks_after_full_collection() {
 
 #[test]
 fn random_shared_graphs_survive_repeated_collections() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(2048);
     let mut roots = [Term::NIL; 16];
@@ -500,6 +521,7 @@ fn random_shared_graphs_survive_repeated_collections() {
 
 #[test]
 fn hamt_sizes_survive_repeated_collections() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let sizes: &[usize] = if cfg!(miri) {
         &[33, 48]
@@ -535,6 +557,7 @@ fn hamt_sizes_survive_repeated_collections() {
 
 #[test]
 fn writable_append_survives_collections_and_releases_dead_owners() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(256);
     let mut roots = [TermBuilder::new(&mut heap)
@@ -572,6 +595,7 @@ fn writable_append_survives_collections_and_releases_dead_owners() {
 
 #[test]
 fn external_things_move_their_node_reference_through_collections() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(256);
     let module = global_atoms().intern("gc_external_node_module").unwrap();
@@ -598,6 +622,7 @@ fn external_things_move_their_node_reference_through_collections() {
 
 #[test]
 fn live_binary_keeps_one_reference_per_binref_through_collections() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(256);
     let binary = TermBuilder::new(&mut heap).binary(&[7; 100]).unwrap();
@@ -620,6 +645,7 @@ fn live_binary_keeps_one_reference_per_binref_through_collections() {
 
 #[test]
 fn br_val_names_the_binary_without_taking_a_count() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(256);
     let binary = TermBuilder::new(&mut heap).binary(&[7; 100]).unwrap();
@@ -639,6 +665,7 @@ fn br_val_names_the_binary_without_taking_a_count() {
 
 #[test]
 fn heaps_do_not_count_fun_or_export_entries() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(256);
     let module = global_atoms().intern("gc_owner_module").unwrap();
@@ -678,6 +705,7 @@ fn heaps_do_not_count_fun_or_export_entries() {
 
 #[test]
 fn fun_entries_survive_heap_owner_drop_and_collection() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(256);
     let module = global_atoms().intern("gc_permanent_fun_module").unwrap();
@@ -718,6 +746,7 @@ fn fun_entries_survive_heap_owner_drop_and_collection() {
 
 #[test]
 fn sub_binary_of_writable_owner_shares_the_binref_and_owner_is_released() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(256);
     let writable = TermBuilder::new(&mut heap)
@@ -742,6 +771,7 @@ fn sub_binary_of_writable_owner_shares_the_binref_and_owner_is_released() {
 
 #[test]
 fn stack_skips_return_addresses_and_catch_markers() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(128);
     assert!(heap.reserve_stack(2));
@@ -807,6 +837,7 @@ fn gc_throughput() {
 
 #[test]
 fn promotion_closes_old_graph_without_young_references() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(512);
     let leaf = TermBuilder::new(&mut heap).cons(Term::small(9).unwrap(), Term::NIL);
@@ -841,6 +872,7 @@ fn promotion_closes_old_graph_without_young_references() {
 
 #[test]
 fn fullsweep_after_zero_never_builds_old_generation() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(256);
     heap.set_fullsweep_after(0);
@@ -857,6 +889,7 @@ fn fullsweep_after_zero_never_builds_old_generation() {
 
 #[test]
 fn fullsweep_shrinks_heap_with_many_dead_objects() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(12_000);
     heap.set_fullsweep_after(0);
@@ -876,6 +909,7 @@ fn fullsweep_shrinks_heap_with_many_dead_objects() {
 
 #[test]
 fn young_owners_release_on_minor_and_old_owners_on_major() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(1024);
     let mut roots = [TermBuilder::new(&mut heap).binary(&[1; 100]).unwrap()];
@@ -897,6 +931,7 @@ fn young_owners_release_on_minor_and_old_owners_on_major() {
 
 #[test]
 fn trees_like_short_lived_tuples_copy_few_words() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(2048);
     heap.set_min_heap_size(2048);
@@ -936,6 +971,7 @@ fn trees_like_short_lived_tuples_copy_few_words() {
 
 #[test]
 fn repeated_short_lived_bursts_do_not_expand_young_heap() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(512);
     let mut roots = [TermBuilder::new(&mut heap)
@@ -955,6 +991,7 @@ fn repeated_short_lived_bursts_do_not_expand_young_heap() {
 
 #[test]
 fn high_survival_grows_young_without_oversizing_old() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(512);
     heap.set_min_heap_size(512);
@@ -985,6 +1022,7 @@ fn high_survival_grows_young_without_oversizing_old() {
 
 #[test]
 fn minor_gc_shrinks_a_dead_heap_without_a_presizing_walk() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(16_000);
     let bits = TermBuilder::new(&mut heap).binary(&[0xab; 32]).unwrap();

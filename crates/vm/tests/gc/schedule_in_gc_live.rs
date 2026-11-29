@@ -97,6 +97,7 @@ fn run_cli(dir: &std::path::Path) -> String {
 
 #[test]
 fn schedule_in_gc_roots_only_live_registers() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     let Ok(reference) = RefErl::start() else {
         eprintln!("erl unavailable; skipping schedule-in GC live register test");
         return;

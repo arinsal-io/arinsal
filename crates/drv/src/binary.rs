@@ -143,11 +143,13 @@ pub fn free(ptr: *mut c_void) {
 mod tests {
     use super::*;
     use arinsal_alloc::typed::BIN_FLAG_DRV;
+    use similar_asserts::assert_eq;
 
     /// `driver_alloc_binary` returns `Binary2ErlDrvBinary` of a `BIN_FLAG_DRV` Binary with a
     /// count of one; the driver reference operations use that header's count.
     #[test]
     fn driver_binary_is_an_erts_binary() {
+        crate::start_test_allocators();
         let bin = alloc_binary(5);
         assert!(!bin.is_null());
         let header = header_of_driver_binary(bin.cast::<u8>());
@@ -174,6 +176,7 @@ mod tests {
     /// `driver_realloc_binary` keeps the bytes and updates `orig_size`; NULL allocates.
     #[test]
     fn realloc_keeps_bytes_and_size() {
+        crate::start_test_allocators();
         let bin = realloc_binary(std::ptr::null_mut(), 3);
         assert!(!bin.is_null());
         crate::mem::slice_mut(bytes_ptr(bin), 3).copy_from_slice(b"abc");

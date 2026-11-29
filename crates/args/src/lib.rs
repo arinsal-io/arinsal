@@ -336,20 +336,8 @@ pub struct ActiveAllocatorOptions {
 
 static ACTIVE_ALLOCATOR_OPTIONS: OnceLock<Mutex<ActiveAllocatorOptions>> = OnceLock::new();
 
-/// Set allocator startup options before the VM starts.
+/// Record the allocator startup options for the VM's information calls.
 pub fn configure_allocator_options(options: ActiveAllocatorOptions) {
-    let sbct_flags = options
-        .flags
-        .iter()
-        .map(|flag| (flag.name.as_str(), flag.value.as_deref()))
-        .collect::<Vec<_>>();
-    // Port of erts/emulator/beam/erl_alloc.c (erts_alloc_set_dyn_param), OTP-29.1.1.
-    arinsal_alloc::typed::configure_sbct_options(
-        options
-            .schedulers
-            .and_then(|count| usize::try_from(count).ok()),
-        &sbct_flags,
-    );
     *ACTIVE_ALLOCATOR_OPTIONS
         .get_or_init(|| Mutex::new(ActiveAllocatorOptions::default()))
         .lock()

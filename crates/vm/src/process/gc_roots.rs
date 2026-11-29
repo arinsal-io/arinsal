@@ -180,11 +180,7 @@ impl Process {
             if hibernate {
                 self.heap.request_full_sweep();
             }
-            let limit = self
-                .cold
-                .as_ref()
-                .expect("limited heap has cold data")
-                .max_heap;
+            let limit = self.max_heap();
             let off_heap_words = if limit.include_shared_binaries {
                 self.heap.max_heap_off_heap_words()
             } else {

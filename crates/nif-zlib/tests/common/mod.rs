@@ -29,6 +29,13 @@ pub fn zstd_library() -> &'static NifLibrary {
     LIBRARY.get_or_init(|| load(arinsal_nif_zlib::zstd_nif_init(), "zstd"))
 }
 
+pub fn process_heap(words: usize) -> ProcessHeap {
+    // erl_start initializes the allocators and sizes the process table before
+    // creating a process heap or encoding its pid.
+    arinsal_difftest::start_nif_test_scheduler();
+    ProcessHeap::with_words(words)
+}
+
 /// Whether the library has `name/arity`.
 pub fn has(name: &str, arity: u32) -> bool {
     library().lookup(name, arity as usize).is_some()
@@ -76,9 +83,6 @@ pub fn call_owned_as(
     args: &[O],
     pid: Option<O>,
 ) -> Result<O, O> {
-    // erl_start sizes the process table (erts_ptab_init_table) before any pid word exists:
-    // the pid words below are encoded with the layout that boot installs.
-    arinsal_difftest::start_nif_test_scheduler();
     let terms = args
         .iter()
         .map(|arg| from_owned(arg, &mut *heap).unwrap())
@@ -90,13 +94,13 @@ pub fn call_owned_as(
 
 /// `name(args...)` on a fresh heap as the default test process.
 pub fn call(name: &str, args: &[O]) -> Result<O, O> {
-    let mut heap = ProcessHeap::with_words(1 << 20);
+    let mut heap = process_heap(1 << 20);
     call_owned_as(&mut heap, name, args, None)
 }
 
 /// `name(args...)` as process `pid`.
 pub fn call_as(name: &str, args: &[O], pid: Option<O>) -> Result<O, O> {
-    let mut heap = ProcessHeap::with_words(1 << 20);
+    let mut heap = process_heap(1 << 20);
     call_owned_as(&mut heap, name, args, pid)
 }
 
@@ -126,8 +130,6 @@ pub fn zstd_call_owned_as(
     args: &[O],
     pid: Option<O>,
 ) -> Result<O, O> {
-    // Boot sizes the process table before any pid word exists (erts_ptab_init_table).
-    arinsal_difftest::start_nif_test_scheduler();
     let terms = args
         .iter()
         .map(|arg| from_owned(arg, &mut *heap).unwrap())
@@ -145,12 +147,12 @@ pub fn zstd_call_owned_as(
 
 /// `zstd:name(args...)` on a fresh heap as the default test process.
 pub fn zstd_call(name: &str, args: &[O]) -> Result<O, O> {
-    let mut heap = ProcessHeap::with_words(1 << 20);
+    let mut heap = process_heap(1 << 20);
     zstd_call_owned_as(&mut heap, name, args, None)
 }
 
 /// `zstd:name(args...)` as process `pid`.
 pub fn zstd_call_as(name: &str, args: &[O], pid: Option<O>) -> Result<O, O> {
-    let mut heap = ProcessHeap::with_words(1 << 20);
+    let mut heap = process_heap(1 << 20);
     zstd_call_owned_as(&mut heap, name, args, pid)
 }

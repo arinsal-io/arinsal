@@ -258,6 +258,7 @@ pub(crate) fn efile_pwritev(
 mod tests {
     use super::*;
     use arinsal_term::{ProcessHeap, TermBuilder};
+    use similar_asserts::assert_eq;
 
     fn list(heap: &mut ProcessHeap, items: &[Term]) -> Term {
         arinsal_vm::ensure_nif_exports();
@@ -270,6 +271,7 @@ mod tests {
 
     #[test]
     fn refc_binaries_are_referenced_and_heap_or_unaligned_ones_copied() {
+        arinsal_difftest::start_test_allocators();
         let mut process = ProcessHeap::with_words(1024);
         let heap = &mut process;
         let data: Vec<u8> = (0..=255).cycle().take(1 << 20).collect();
@@ -293,6 +295,7 @@ mod tests {
 
     #[test]
     fn unaligned_bits_are_copied_and_the_tail_is_kept() {
+        arinsal_difftest::start_test_allocators();
         let bytes = [0b1010_1010, 0b1100_1100, 0b1111_0000];
         let mut out = [0; 2];
         copy_binary_to_buffer(&mut out, &bytes, 3);

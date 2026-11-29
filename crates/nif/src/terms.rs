@@ -637,8 +637,11 @@ pub extern "C" fn enif_make_copy(e: *mut ErlNifEnv, t: Term) -> Term {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_make_ref(e: *mut ErlNifEnv) -> Term {
-    Term::local_ref_with_ids(&mut env(e).heap, arinsal_sched::unique::next_ref_words)
-        .unwrap_or_else(|| enif_make_badarg(e))
+    Term::local_ref_with_ids(
+        &mut env(e).heap,
+        arinsal_erts_process::unique::next_ref_words,
+    )
+    .unwrap_or_else(|| enif_make_badarg(e))
 }
 // Port of erts/emulator/beam/erl_nif.c:1791-1794 (enif_make_badarg), OTP-29.1.1.
 #[unsafe(no_mangle)]

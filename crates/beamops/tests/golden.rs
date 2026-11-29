@@ -146,11 +146,13 @@ fn check(fixture_name: &str, hashes: &BTreeMap<String, (u64, u64)>) {
 /// keys by atom, so the output depends on the order of the atoms, and the digests with it.
 #[test]
 fn modules_transform_as_recorded() {
+    arinsal_difftest::start_test_allocators();
     otp_modules_transform_as_recorded();
     elixir_modules_transform_as_recorded();
 }
 
 fn otp_modules_transform_as_recorded() {
+    arinsal_difftest::start_test_allocators();
     let Some(dirs) = erl_output(
         "io:format(\"~s\", [string:join([P || P <- code:get_path(), P =/= \".\"], \"\\n\")]), halt().",
     ) else {
@@ -166,6 +168,7 @@ fn otp_modules_transform_as_recorded() {
 }
 
 fn elixir_modules_transform_as_recorded() {
+    arinsal_difftest::start_test_allocators();
     let Some(dir) = erl_output("io:format(\"~s\", [filename:dirname(code:which(lists))]), halt().")
         .and_then(|_| {
             std::process::Command::new("elixir")

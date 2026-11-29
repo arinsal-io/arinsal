@@ -248,6 +248,7 @@ fn alloc_util_split(background: bool) -> (f64, f64) {
 #[test]
 #[ignore = "timing: cargo test --release -p arinsal_alloc --test layer_bench -- --ignored --nocapture"]
 fn layer_bench() {
+    arinsal_alloc::typed::configure(3, 0).unwrap();
     std::thread::spawn(|| {
         assert_eq!(register_thread(ThreadKind::Scheduler(1)), Ok(1));
         for background in [false, true] {
@@ -286,6 +287,7 @@ fn layer_bench() {
 #[test]
 #[ignore = "timing: cargo test --release -p arinsal_alloc --test layer_bench pair160 -- --ignored --nocapture"]
 fn pair160() {
+    arinsal_alloc::typed::configure(3, 0).unwrap();
     std::thread::spawn(|| {
         assert_eq!(register_thread(ThreadKind::Scheduler(1)), Ok(1));
         let n: usize = std::env::var("PAIR_N")

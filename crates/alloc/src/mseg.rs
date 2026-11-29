@@ -1,6 +1,65 @@
-//! ERTS segment cache and per-instance accounting.
+//! Port of erts/emulator/sys/common/erl_mseg.c, OTP-29.1.1.
 
-use crate::raw::{ERTS_MMAP_SUPERALIGNED_SIZE, MapError, RawRegion, page_size};
+use crate::instances::thread_alloc_ix;
+use crate::raw::{
+    ERTS_MMAP_SUPERALIGNED_BITS, ERTS_MMAP_SUPERALIGNED_SIZE, MapError, RawRegion, page_size,
+};
+use arinsal_erts_process::aux_work_tmo::{
+    ERTS_SSI_AUX_WORK_MSEG_CACHE_CHECK, erts_set_aux_work_timeout,
+};
+
+pub(crate) use crate::raw::mseg::erts_mseg_init;
+use crate::raw::mseg::with_mseg_allocator;
+
+const CACHE_AREAS: usize = 32 - ERTS_MMAP_SUPERALIGNED_BITS as usize;
+const MAX_CACHE_SIZE: usize = 30;
+const UNPOWERED: usize = CACHE_AREAS;
+const FREE: usize = UNPOWERED + 1;
+
+/// Port of `erts_mseg_alloc_opt` and `erts_mseg_dealloc_opt` (erl_mseg.c).
+pub(crate) fn with_mseg_opt<R>(opts: MsegOptions, f: impl FnOnce(&mut MsegAllocator) -> R) -> R {
+    let ix = if opts.scheduler_specific {
+        thread_alloc_ix()
+    } else {
+        0
+    };
+    with_mseg_allocator(ix, f)
+}
+
+/// Enables cache checks for the allocator of the initializing thread.
+// Port of erl_mseg.c (erts_mseg_late_init), OTP-29.1.1.
+pub fn erts_mseg_late_init() {
+    with_mseg_allocator(thread_alloc_ix(), |ma| {
+        ma.is_init_done = true;
+        if ma.status.cached_segments != 0 {
+            ma.schedule_cache_check();
+        }
+    });
+}
+
+/// Runs one cache check on the calling allocator index.
+// Port of erl_mseg.c (erts_mseg_cache_check, mseg_cache_check), OTP-29.1.1.
+pub fn erts_mseg_cache_check() {
+    with_mseg_allocator(thread_alloc_ix(), |ma| {
+        ma.drop_oldest();
+        if ma.status.cached_segments == 0 {
+            ma.is_cache_check_scheduled = false;
+            erts_set_aux_work_timeout(ma.instance, ERTS_SSI_AUX_WORK_MSEG_CACHE_CHECK, false);
+        }
+        ma.calls.check_cache.inc();
+    });
+}
+
+/// Returns information for index zero or for the reporting allocator thread's index.
+// Port of erl_mseg.c (erts_mseg_info), OTP-29.1.1.
+pub fn erts_mseg_info(ix: usize) -> InstanceInfo {
+    with_mseg_allocator(ix, |ma| {
+        let info = ma.info();
+        ma.status.segments_max = ma.status.segments_current;
+        ma.status.size_max = ma.status.size_current;
+        info
+    })
+}
 
 /// Superaligned segment unit (`MSEG_ALIGNED_SIZE = 1 << ERTS_MMAP_SUPERALIGNED_BITS`), bounded
 /// below by the host page size.
@@ -211,27 +270,49 @@ pub struct InstanceInfo {
     pub calls: MsegCalls,
 }
 
+#[derive(Default)]
+struct CacheNode {
+    segment: Option<Segment>,
+    next: Option<usize>,
+    prev: Option<usize>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CacheQueue {
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
 /// A scheduler-local segment allocator and cache.
 pub struct MsegAllocator {
     pub instance: usize,
     pub config: CacheConfig,
     status: SegmentStatus,
     calls: MsegCalls,
-    powered: Vec<Segment>,
-    unpowered: Vec<Segment>,
+    is_init_done: bool,
+    is_cache_check_scheduled: bool,
+    cache: [CacheNode; MAX_CACHE_SIZE],
+    queues: [CacheQueue; FREE + 1],
 }
 
 impl MsegAllocator {
     /// Creates one allocator instance. Instance zero is the global instance.
-    pub fn new(instance: usize, config: CacheConfig) -> Self {
-        Self {
+    pub fn new(instance: usize, mut config: CacheConfig) -> Self {
+        config.max_cache_size = config.max_cache_size.min(MAX_CACHE_SIZE);
+        let mut allocator = Self {
             instance,
             config,
             status: SegmentStatus::default(),
             calls: MsegCalls::default(),
-            powered: Vec::new(),
-            unpowered: Vec::new(),
+            is_init_done: false,
+            is_cache_check_scheduled: false,
+            cache: std::array::from_fn(|_| CacheNode::default()),
+            queues: [CacheQueue::default(); FREE + 1],
+        };
+        for node in 0..config.max_cache_size {
+            allocator.push_head(FREE, node);
         }
+        allocator
     }
 
     /// Maps a segment, reusing a compatible cached mapping when possible.
@@ -239,75 +320,11 @@ impl MsegAllocator {
     pub fn alloc(&mut self, requested: usize, flags: SegmentFlags) -> Result<Segment, MapError> {
         self.calls.alloc.inc();
         let size = rounded_size(requested, flags);
-        if flags == SegmentFlags::PowerOfTwo {
-            if let Some(index) = self
-                .powered
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.len() >= size)
-                .min_by_key(|(_, s)| s.len())
-                .map(|(index, _)| index)
-            {
-                let mut seg = self.powered.remove(index);
-                self.status.cached_segments -= 1;
-                self.status.cache_hits += 1;
-                if seg.len() > size {
-                    self.calls.destroy.inc();
-                    let (head, _tail) = seg
-                        .region
-                        .split_at(size)
-                        .expect("powered segment boundaries are aligned");
-                    seg = Segment {
-                        region: head,
-                        flags,
-                    };
-                }
-                self.account_alloc(seg.len());
-                return Ok(seg);
-            }
-        } else if !self.unpowered.is_empty() {
-            let best = self
-                .unpowered
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.len() >= size)
-                .min_by_key(|(_, s)| s.len() - size)
-                .map(|(i, _)| i);
-            if let Some(index) = best {
-                let current = self.unpowered[index].len();
-                let within_absolute = current - size < self.config.absolute_bad_fit;
-                let within_relative = (current - size) as u128 * 100
-                    < self.config.relative_bad_fit as u128 * size as u128;
-                let (segment, actual) = if within_absolute && within_relative {
-                    let segment = self.unpowered.remove(index);
-                    self.status.cached_segments -= 1;
-                    self.status.cache_hits += 1;
-                    (segment, current)
-                } else {
-                    let cached = self.unpowered.remove(index);
-                    let (head, tail) = cached
-                        .region
-                        .split_at(size)
-                        .expect("page-aligned size splits cached segment");
-                    self.unpowered.insert(
-                        index,
-                        Segment {
-                            region: tail,
-                            flags: SegmentFlags::PageAligned,
-                        },
-                    );
-                    self.status.cache_hits += 1;
-                    (
-                        Segment {
-                            region: head,
-                            flags,
-                        },
-                        size,
-                    )
-                };
-                self.account_alloc(actual);
-                return Ok(segment);
-            }
+        if self.status.cached_segments != 0
+            && let Some(segment) = self.cache_get_segment(size, flags)
+        {
+            self.account_alloc(segment.len());
+            return Ok(segment);
         }
         self.calls.create.inc();
         let region = if flags == SegmentFlags::PowerOfTwo {
@@ -321,15 +338,16 @@ impl MsegAllocator {
     }
 
     /// Returns a segment to the cache or unmaps it according to mcs.
-    /// Port of erts/emulator/sys/common/erl_mseg.c:602 (cache_bless_segment), OTP-29.1.1.
+    /// Port of erts/emulator/sys/common/erl_mseg.c (mseg_dealloc), OTP-29.1.1.
     pub fn dealloc(&mut self, segment: Segment, options: MsegOptions) {
         self.status.segments_current -= 1;
         self.status.size_current -= segment.len();
-        self.calls.dealloc.inc();
         if options.cache && self.cache_segment(segment) {
-            return;
+            self.schedule_cache_check();
+        } else {
+            self.calls.destroy.inc();
         }
-        self.calls.destroy.inc();
+        self.calls.dealloc.inc();
     }
 
     /// Resizes a segment while preserving the original prefix.
@@ -428,29 +446,28 @@ impl MsegAllocator {
     /// Port of erts/emulator/sys/common/erl_mseg.c:681 (erts_mseg_clear_cache), OTP-29.1.1.
     pub fn clear_cache(&mut self) {
         self.calls.clear_cache.inc();
-        let cached = self.powered.len() + self.unpowered.len();
-        self.calls.destroy.count = self.calls.destroy.count.saturating_add(cached as u32);
-        self.status.segments_watermark = self.status.segments_watermark.saturating_sub(cached);
-        self.status.cached_segments = 0;
-        self.powered.clear();
-        self.unpowered.clear();
+        for queue in 0..=UNPOWERED {
+            while let Some(node) = self.queues[queue].tail {
+                self.drop_cache_node(queue, node);
+            }
+        }
     }
 
     /// Drops one cached segment, as scheduler aux-work does.
-    /// Port of erts/emulator/sys/common/erl_mseg.c:446 (mseg_check_cache), OTP-29.1.1.
+    /// Port of erts/emulator/sys/common/erl_mseg.c (mseg_check_cache), OTP-29.1.1.
     pub fn check_cache(&mut self) -> bool {
+        let dropped = self.drop_oldest();
         self.calls.check_cache.inc();
-        if !self.powered.is_empty() {
-            self.powered.remove(0);
-        } else if !self.unpowered.is_empty() {
-            self.unpowered.remove(0);
-        } else {
-            return false;
+        dropped
+    }
+
+    fn drop_oldest(&mut self) -> bool {
+        let oldest =
+            (0..=UNPOWERED).find_map(|queue| self.queues[queue].tail.map(|node| (queue, node)));
+        if let Some((queue, node)) = oldest {
+            self.drop_cache_node(queue, node);
         }
-        self.status.cached_segments -= 1;
-        self.status.segments_watermark = self.status.segments_watermark.saturating_sub(1);
-        self.calls.destroy.inc();
-        true
+        oldest.is_some()
     }
 
     /// Returns the data fields in OTP's version 0.9 info shape.
@@ -474,39 +491,157 @@ impl MsegAllocator {
         self.status.segments_watermark = self
             .status
             .segments_watermark
-            .max(self.status.segments_current + self.status.cached_segments);
+            .max(self.status.segments_current);
         self.status.size_current += size;
         self.status.size_max = self.status.size_max.max(self.status.size_current);
         self.status.size_max_ever = self.status.size_max_ever.max(self.status.size_current);
     }
 
-    fn cache_segment(&mut self, segment: Segment) -> bool {
-        let count = self.powered.len() + self.unpowered.len();
-        if count < self.config.max_cache_size {
-            if segment.flags == SegmentFlags::PowerOfTwo {
-                self.powered.insert(0, segment);
-            } else {
-                self.unpowered.insert(0, segment);
-            }
-            self.status.cached_segments += 1;
-            return true;
+    // Port of erl_mseg.c (schedule_cache_check), OTP-29.1.1.
+    fn schedule_cache_check(&mut self) {
+        if !self.is_cache_check_scheduled && self.is_init_done {
+            erts_set_aux_work_timeout(self.instance, ERTS_SSI_AUX_WORK_MSEG_CACHE_CHECK, true);
+            self.is_cache_check_scheduled = true;
         }
-        if segment.flags == SegmentFlags::PageAligned {
-            if !self.unpowered.is_empty() {
-                self.unpowered.pop();
-                self.calls.destroy.inc();
-                self.unpowered.insert(0, segment);
-                return true;
-            }
-            if let Some((index, _)) = self.powered.iter().enumerate().min_by_key(|(_, s)| s.len()) {
-                self.powered.remove(index);
-                self.calls.destroy.inc();
-                self.unpowered.insert(0, segment);
-                return true;
-            }
-        }
-        false
     }
+
+    // Port of erl_mseg.c (cache_bless_segment), OTP-29.1.1.
+    fn cache_segment(&mut self, segment: Segment) -> bool {
+        let queue = match segment.flags {
+            SegmentFlags::PowerOfTwo => {
+                let Some(queue) = powered_class(segment.len()) else {
+                    return false;
+                };
+                queue
+            }
+            SegmentFlags::PageAligned => UNPOWERED,
+        };
+        let node = if let Some(node) = self.queues[FREE].head {
+            self.unlink(FREE, node);
+            self.status.cached_segments += 1;
+            node
+        } else if queue == UNPOWERED {
+            let victim = self.queues[UNPOWERED]
+                .tail
+                .map(|node| (UNPOWERED, node))
+                .or_else(|| {
+                    (0..CACHE_AREAS)
+                        .find_map(|class| self.queues[class].tail.map(|node| (class, node)))
+                });
+            let Some((class, node)) = victim else {
+                return false;
+            };
+            self.unlink(class, node);
+            drop(self.cache[node].segment.take());
+            self.calls.destroy.inc();
+            node
+        } else {
+            return false;
+        };
+        self.cache[node].segment = Some(segment);
+        self.push_head(queue, node);
+        true
+    }
+
+    // Port of erl_mseg.c (cache_get_segment), OTP-29.1.1.
+    fn cache_get_segment(&mut self, size: usize, flags: SegmentFlags) -> Option<Segment> {
+        if flags == SegmentFlags::PowerOfTwo {
+            let class = powered_class(size)?;
+            let (queue, node) = (class..CACHE_AREAS)
+                .find_map(|queue| self.queues[queue].head.map(|node| (queue, node)))?;
+            let segment = self.take_cache_node(queue, node);
+            self.status.cache_hits += 1;
+            if segment.len() == size {
+                return Some(segment);
+            }
+            let (region, tail) = segment
+                .region
+                .split_at(size)
+                .expect("powered segment split");
+            drop(tail);
+            self.calls.destroy.inc();
+            return Some(Segment { region, flags });
+        }
+        let mut best = None;
+        let mut best_diff = usize::MAX;
+        let mut next = self.queues[UNPOWERED].head;
+        while let Some(node) = next {
+            let entry = &self.cache[node];
+            next = entry.next;
+            let current = entry.segment.as_ref().expect("cached segment").len();
+            if let Some(diff) = current.checked_sub(size) {
+                if diff < self.config.absolute_bad_fit
+                    && (diff as u128) * 100 < self.config.relative_bad_fit as u128 * size as u128
+                {
+                    self.status.cache_hits += 1;
+                    return Some(self.take_cache_node(UNPOWERED, node));
+                }
+                if diff < best_diff {
+                    best = Some(node);
+                    best_diff = diff;
+                }
+            }
+        }
+        let entry = &mut self.cache[best?];
+        let segment = entry.segment.take().expect("cached segment");
+        let (region, tail) = segment
+            .region
+            .split_at(size)
+            .expect("page-aligned segment split");
+        entry.segment = Some(Segment {
+            region: tail,
+            flags,
+        });
+        self.status.cache_hits += 1;
+        Some(Segment { region, flags })
+    }
+
+    fn push_head(&mut self, queue: usize, node: usize) {
+        let queue = &mut self.queues[queue];
+        self.cache[node].next = queue.head;
+        self.cache[node].prev = None;
+        if let Some(head) = queue.head {
+            self.cache[head].prev = Some(node);
+        } else {
+            queue.tail = Some(node);
+        }
+        queue.head = Some(node);
+    }
+
+    fn unlink(&mut self, queue: usize, node: usize) {
+        let queue = &mut self.queues[queue];
+        let prev = self.cache[node].prev.take();
+        let next = self.cache[node].next.take();
+        if let Some(prev) = prev {
+            self.cache[prev].next = next;
+        } else {
+            queue.head = next;
+        }
+        if let Some(next) = next {
+            self.cache[next].prev = prev;
+        } else {
+            queue.tail = prev;
+        }
+    }
+
+    fn take_cache_node(&mut self, queue: usize, node: usize) -> Segment {
+        self.unlink(queue, node);
+        let segment = self.cache[node].segment.take().expect("cached segment");
+        self.push_head(FREE, node);
+        self.status.cached_segments -= 1;
+        segment
+    }
+
+    fn drop_cache_node(&mut self, queue: usize, node: usize) {
+        drop(self.take_cache_node(queue, node));
+        self.calls.destroy.inc();
+        self.status.segments_watermark = self.status.segments_watermark.wrapping_sub(1);
+    }
+}
+
+fn powered_class(size: usize) -> Option<usize> {
+    let class = size.ilog2().checked_sub(ERTS_MMAP_SUPERALIGNED_BITS)? as usize;
+    (class < CACHE_AREAS).then_some(class)
 }
 
 /// Builds a global instance and one independent instance per scheduler.
@@ -598,6 +733,34 @@ mod tests {
         a.dealloc(s, MsegOptions::default());
         assert!(a.check_cache());
         assert_eq!(a.info().status.cached_segments, 0);
+    }
+
+    #[test]
+    fn mseg_check_cache_evicts_oldest_in_smallest_powered_class_first() {
+        let mut allocator = MsegAllocator::new(0, CacheConfig::default());
+        let small = superaligned_size();
+        let segments = [
+            allocator
+                .alloc(small * 2, SegmentFlags::PowerOfTwo)
+                .unwrap(),
+            allocator.alloc(small, SegmentFlags::PowerOfTwo).unwrap(),
+            allocator.alloc(small, SegmentFlags::PowerOfTwo).unwrap(),
+            allocator.alloc(small, SegmentFlags::PageAligned).unwrap(),
+        ];
+        let addresses = segments.each_ref().map(Segment::as_ptr);
+        for segment in segments {
+            allocator.dealloc(segment, MsegOptions::default());
+        }
+        for victim in [addresses[1], addresses[2], addresses[0], addresses[3]] {
+            assert!(allocator.check_cache());
+            assert!(!allocator.cache.iter().any(|node| {
+                node.segment
+                    .as_ref()
+                    .is_some_and(|segment| segment.as_ptr() == victim)
+            }));
+        }
+        similar_asserts::assert_eq!(allocator.info().calls.destroy.count, 4);
+        similar_asserts::assert_eq!(allocator.info().status.cached_segments, 0);
     }
     #[test]
     fn mseg_instance_counters_are_separate() {

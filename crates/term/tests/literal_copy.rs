@@ -120,6 +120,7 @@ fn literal_membership_uses_reserved_range_after_drop() {
 /// in one collection reuse earlier copies and must not be resized against a rebuilt set.
 #[test]
 fn shared_copy_cache_reuses_earlier_roots() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     use arinsal_term::{ProcessHeap, SharedCopyCache, copy_term_preserving_sharing_with_cache};
     let mut source = VecHeap::new();
@@ -144,6 +145,7 @@ fn shared_copy_cache_reuses_earlier_roots() {
 
 #[test]
 fn indexed_ownership_matches_linear_scan() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     use arinsal_term::{FragmentAlloc, FragmentIndex, ProcessHeap};
     let mut heap = ProcessHeap::with_words(64);

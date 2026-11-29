@@ -69,8 +69,8 @@ pub(crate) fn traverse_modify<S: StackStorage>(
     (root, stack): (&mut Link, &mut DbTreeStack<S>),
     counters: &FlxCtr,
     (keypos, operation): (usize, SelectModify),
-    (bound, after, search): (Option<Term>, Option<Term>, Option<&mut Option<SavedKey>>),
-    eligible: impl Fn(Term) -> bool,
+    (bound, after, upper): (Option<Term>, Option<Term>, Option<Term>),
+    search: Option<&mut Option<SavedKey>>,
     mut evaluate: impl FnMut(&StoredTerm) -> Result<Option<SelectModifyAction>, EtsError>,
     end: &mut TreeModifyEnd,
 ) -> Result<bool, EtsError> {
@@ -78,16 +78,20 @@ pub(crate) fn traverse_modify<S: StackStorage>(
         stack.find_prev(root, key, keypos)?;
         stack.entries.top(stack.pos)
     };
+    // find_next_from_pb_key positions the stack at the first key above the upper
+    // bound. traverse_backwards then starts at the predecessor of that key.
+    let last = after.or_else(|| {
+        upper.and_then(|upper| stack.find_from_partly_bound(root, upper, false, keypos))
+    });
     let mut next = if let Some(key) = bound {
         find_bound(root, stack, key, keypos)
-    } else if let Some(key) = after {
+    } else if let Some(key) = last {
         prev(stack, root, key)
     } else {
-        stack.find_first_eligible(root, true, keypos, eligible);
+        stack.push_right_spine(root);
         stack.entries.top(stack.pos)
     };
-    let mut removed = None;
-    let mut last_key = None;
+    let mut last_key = last;
     while let Some(current) = next {
         // SAFETY: this owner pointer is either the stack top or the predecessor saved before
         // linkout. AVL rebalancing changes links without relocating other row allocations.
@@ -98,7 +102,7 @@ pub(crate) fn traverse_modify<S: StackStorage>(
         } else {
             None
         };
-        drop(removed.take());
+        end.free_last_erased(counters);
         let Some(action) = evaluate(&node.data)? else {
             return Ok(true);
         };
@@ -110,8 +114,7 @@ pub(crate) fn traverse_modify<S: StackStorage>(
                 let old = tree_linkout(root, key, keypos, &mut |_| true)
                     .expect("traversed tree node is linked");
                 counters.add(NITEMS_COUNTER_ID, -1);
-                counters.add(MEM_COUNTER_ID, -(old.db_size_words() as isize));
-                removed = Some(old);
+                end.last_erased = Some(old);
                 end.changed += 1;
             }
             SelectModifyAction::Replace(mut replacement) => {
@@ -138,14 +141,13 @@ pub(crate) fn traverse_modify<S: StackStorage>(
             return Ok(true);
         }
         last_key = Some(key);
-        if bound.is_none() && operation == SelectModify::Replace {
+        if operation == SelectModify::Replace {
             next = prev(stack, root, key);
         }
     }
     if let (Some(search), Some(key)) = (search, last_key) {
-        // The iterator releases the base lock before crossing to the next root. Keep the
-        // key alive across that unlock, including when it belongs to the last removed row.
-        *search = Some(SavedKey::new(key)?);
+        // The next base's predecessor lookup must survive unlocking this base.
+        SavedKey::save_search_key(search, key)?;
     }
     Ok(false)
 }

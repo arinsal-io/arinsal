@@ -1,16 +1,17 @@
 //! Port of erts/emulator/beam/erl_db_catree.c, OTP-29.1.1.
 
 use super::{EtsError, HeapAlloc, StoredTerm, Term, TreeDbTerm, cmp};
-use crate::dbterm::DbTreeStack;
+use crate::dbterm::{DbTreeStack, TreeDbHandle};
 use crate::flxctr::FlxCtr;
 use crate::match_spec::cmp_partly_bound;
 use crate::rwmtx::{RwMtxLock, RwMtxReadGuard, RwMtxWriteGuard};
 use crate::tree::{InsertResult, Node, TreeRoot};
 use crate::{
     CATREE_BASE_SHRINK, MEM_COUNTER_ID, MUTEX_SHRINK, NITEMS_COUNTER_ID, SavedKey, SelectModify,
-    TREE_SELECT_ITERATIONS, TreeModifyEnd,
+    TreeModifyEnd,
 };
-use arinsal_sched::{ErtsThrPrgrLaterOp, UnmanagedDelay, erts_thr_progress_unmanaged_delay};
+use arinsal_erts_process::sched_random::erts_sched_local_random;
+use arinsal_thr_progress::{ErtsThrPrgrLaterOp, UnmanagedDelay, erts_thr_progress_unmanaged_delay};
 use std::cmp::Ordering;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
@@ -128,10 +129,138 @@ pub(crate) struct CATree {
     counters: FlxCtr,
 }
 
-struct FindBaseNode<'a> {
+pub(super) struct FindBaseNode<'a> {
     base: &'a BaseNode,
     parent: Option<&'a RouteNode>,
     level: usize,
+}
+
+/// Base-node write lock and the CA-tree fields of `DbUpdateHandle`.
+// Port of erts/emulator/beam/erl_db_util.h (DbUpdateHandle.u.catree), OTP-29.1.1.
+pub(super) type CATreeDbLock<'a> = (FindBaseNode<'a>, RwMtxWriteGuard<'a, TreeRoot>);
+
+/// The base lock owned by the root iterator's read or write mode.
+enum BaseRoot<'a> {
+    Read(RwMtxReadGuard<'a, TreeRoot>),
+    Write(RwMtxWriteGuard<'a, TreeRoot>),
+}
+
+/// The root iterator keeps the route boundary and locks one base at a time.
+// Port of erts/emulator/beam/erl_db_catree.h (CATreeRootIterator), OTP-29.1.1.
+struct RootIterator<'a, 'p> {
+    tree: &'a CATree,
+    progress: &'a UnmanagedDelay<'p>,
+    read_only: bool,
+    locked: Option<(FindBaseNode<'a>, BaseRoot<'a>)>,
+    next_route_key: Option<Term>,
+    search_key: Option<SavedKey>,
+}
+
+impl<'a, 'p> RootIterator<'a, 'p> {
+    // Port of erl_db_catree.c (init_root_iterator), OTP-29.1.1.
+    fn new(tree: &'a CATree, progress: &'a UnmanagedDelay<'p>, read_only: bool) -> Self {
+        Self {
+            tree,
+            progress,
+            read_only,
+            locked: None,
+            next_route_key: None,
+            search_key: None,
+        }
+    }
+
+    // Port of erl_db_catree.c (lock_iter_base_node), OTP-29.1.1.
+    fn lock_base(&mut self, found: FindBaseNode<'a>, boundary: Option<&RouteNode>) -> bool {
+        let base = found.base;
+        let root = if self.read_only {
+            BaseRoot::Read(base.read(self.tree.read_group()))
+        } else {
+            BaseRoot::Write(base.write())
+        };
+        self.locked = Some((found, root));
+        if base.is_valid.load(Relaxed) {
+            self.next_route_key = boundary.map(|route| route.key.term);
+            true
+        } else {
+            self.unlock_base();
+            false
+        }
+    }
+
+    // Port of erl_db_catree.c (unlock_iter_base_node), OTP-29.1.1.
+    fn unlock_base(&mut self) {
+        if let Some((found, root)) = self.locked.take() {
+            match root {
+                BaseRoot::Read(root) => {
+                    drop(root);
+                    self.tree.random_join(found.base, self.progress);
+                }
+                BaseRoot::Write(root) if found.base.is_valid.load(Relaxed) => {
+                    self.tree.adapt(found, root, self.progress);
+                }
+                BaseRoot::Write(_) => {}
+            }
+        }
+    }
+
+    // Port of erl_db_catree.c (catree_find_root), OTP-29.1.1.
+    fn find_root(&mut self, key: Term) {
+        loop {
+            let found = self.tree.find_base_node(key, self.progress);
+            if self.lock_base(found, None) {
+                return;
+            }
+        }
+    }
+
+    // Port of erl_db_catree.c (catree_find_firstlast_root, catree_find_nextprev_root,
+    // catree_find_next_from_pb_key_root and catree_find_prev_from_pb_key_root), OTP-29.1.1.
+    fn seek(&mut self, route_key: Option<Term>, partial: Option<Term>, reverse: bool) {
+        loop {
+            let (found, boundary) =
+                self.tree
+                    .find_iter_base(route_key, partial, reverse, self.progress);
+            if self.lock_base(found, boundary) {
+                return;
+            }
+        }
+    }
+
+    // Port of erl_db_catree.c (catree_find_nextprev_root), OTP-29.1.1.
+    fn advance(&mut self, reverse: bool) -> bool {
+        loop {
+            let boundary = self.next_route_key;
+            self.unlock_base();
+            let Some(boundary) = boundary else {
+                return false;
+            };
+            self.seek(Some(boundary), None, reverse);
+            if self.root().link().is_some() {
+                return true;
+            }
+        }
+    }
+
+    fn root(&self) -> &TreeRoot {
+        match &self.locked.as_ref().expect("root iterator holds a base").1 {
+            BaseRoot::Read(root) => root,
+            BaseRoot::Write(root) => root,
+        }
+    }
+
+    fn write_root(&mut self) -> (&mut TreeRoot, &mut Option<SavedKey>) {
+        match &mut self.locked.as_mut().expect("root iterator holds a base").1 {
+            BaseRoot::Write(root) => (root, &mut self.search_key),
+            BaseRoot::Read(_) => unreachable!("the stored base lock is in write mode"),
+        }
+    }
+}
+
+impl Drop for RootIterator<'_, '_> {
+    // Port of erl_db_catree.c (destroy_root_iterator), OTP-29.1.1.
+    fn drop(&mut self) {
+        self.unlock_base();
+    }
 }
 
 impl CATree {
@@ -281,20 +410,26 @@ impl CATree {
         }
     }
 
-    // Port of erl_db_catree.c (db_lookup_dbterm_catree and db_finalize_dbterm_catree), OTP-29.1.1.
-    pub(crate) fn update_dbterm<T, H: HeapAlloc>(
-        &self,
-        key: Term,
-        default: Option<Term>,
+    // Port of erts/emulator/beam/erl_db_catree.c (db_lookup_dbterm_catree), OTP-29.1.1.
+    pub(super) fn db_lookup_dbterm<'a: 'b, 'b, H: HeapAlloc>(
+        &'a self,
+        lock: &'b mut Option<CATreeDbLock<'a>>,
+        (key, default): (Term, Option<Term>),
         options: &super::TableOptions,
+        progress: &'a UnmanagedDelay<'_>,
         heap: &mut H,
-        update: impl FnOnce(&mut TreeDbTerm, &mut H) -> Result<(T, Option<isize>), EtsError>,
-    ) -> Result<Option<T>, EtsError> {
-        let progress = erts_thr_progress_unmanaged_delay();
-        let (found, mut root) = self.find_wlock_valid_base_node(key, &progress);
-        let result = root.update_dbterm(key, default, options, Some(&self.counters), heap, update);
-        self.adapt(found, root, &progress);
-        result
+    ) -> Result<Option<TreeDbHandle<'b>>, EtsError> {
+        let (_, root) = lock.insert(self.find_wlock_valid_base_node(key, progress));
+        root.db_lookup_dbterm(key, default, options, Some(&self.counters), heap)
+    }
+
+    // Port of erts/emulator/beam/erl_db_catree.c (db_finalize_dbterm_catree), OTP-29.1.1.
+    pub(super) fn db_finalize_dbterm(
+        &self,
+        (found, root): CATreeDbLock<'_>,
+        progress: &UnmanagedDelay<'_>,
+    ) {
+        self.adapt(found, root, progress);
     }
 
     // Port of erl_db_catree.c (db_get_binary_info_catree), OTP-29.1.1.
@@ -375,9 +510,10 @@ impl CATree {
         key: Term,
         visit: impl FnOnce(Option<&StoredTerm>) -> R,
     ) -> R {
-        self.with_read(key, self.read_group(), |root| {
-            visit(Node::get(root, key, self.keypos))
-        })
+        let progress = erts_thr_progress_unmanaged_delay();
+        let mut iter = RootIterator::new(self, &progress, true);
+        iter.find_root(key);
+        visit(Node::get(iter.root(), key, self.keypos))
     }
 
     // Port of erl_db_catree.c (db_erase_catree), OTP-29.1.1.
@@ -418,46 +554,39 @@ impl CATree {
         let progress = erts_thr_progress_unmanaged_delay();
         let mut slots = DbTreeStack::inline_storage();
         let mut stack = DbTreeStack::with_inline(&mut slots);
-        let mut end = TreeModifyEnd {
-            iterations_left: TREE_SELECT_ITERATIONS,
-            resume_key: None,
-            changed: 0,
-            key_bound: bound.is_some(),
-        };
-        let mut search = None;
-        let mut route_key = after;
-        let mut partial_route = partial;
-        loop {
-            let (found, next_route) = if let Some(key) = bound {
-                (self.find_base_node(key, &progress), None)
-            } else {
-                self.find_iter_base(route_key, partial_route, true, &progress)
-            };
-            let mut root = found.base.write();
-            if !found.base.is_valid.load(Relaxed) {
-                continue;
+        let mut end = TreeModifyEnd::new(bound.is_some());
+        let mut iter = RootIterator::new(self, &progress, false);
+        if let Some(key) = bound {
+            iter.find_root(key);
+        } else if after.is_some() {
+            iter.next_route_key = after;
+            if !iter.advance(true) {
+                return Ok(end);
             }
+        } else {
+            iter.seek(None, partial, true);
+        }
+        let mut upper = partial;
+        let result = loop {
+            let resume = iter.search_key.as_ref().map(SavedKey::term).or(after);
+            let (root, search) = iter.write_root();
             stack.reset(0);
-            let resume = search.as_ref().map(SavedKey::term).or(after);
             let done = crate::dbterm::raw_select::traverse_modify(
                 (root.write_link(), &mut stack),
                 &self.counters,
                 (self.keypos, operation),
-                (bound, resume, Some(&mut search)),
-                |key| partial.is_none_or(|upper| cmp_partly_bound(upper, key) >= 0),
+                (bound, resume, upper),
+                Some(search),
                 &mut evaluate,
                 &mut end,
             );
-            self.adapt(found, root, &progress);
-            if done? {
-                break;
+            match done {
+                Ok(false) if iter.advance(true) => upper = None,
+                result => break result,
             }
-            let Some(next_route) = next_route else {
-                break;
-            };
-            route_key = Some(next_route.key.term);
-            partial_route = None;
-        }
+        };
+        end.free_last_erased(&self.counters);
+        result?;
         Ok(end)
     }
 
@@ -473,7 +602,7 @@ impl CATree {
             && self.debug_random_split_join.load(Relaxed)
             && !self.force_split.load(Relaxed)
         {
-            match arinsal_sched::erts_sched_local_random(0) % 8 {
+            match erts_sched_local_random(0) % 8 {
                 1 => found.base.adjust_stat(1 + HIGH_CONTENTION_LIMIT),
                 2 => found.base.adjust_stat(LOW_CONTENTION_LIMIT - 1),
                 _ => (),
@@ -650,8 +779,7 @@ impl CATree {
     // Port of erl_db_catree.c (do_random_join_with_low_probability), OTP-29.1.1.
     #[inline]
     fn random_join(&self, unlocked: &BaseNode, progress: &UnmanagedDelay<'_>) {
-        let random =
-            arinsal_sched::erts_sched_local_random(std::ptr::from_ref(unlocked) as usize as u64);
+        let random = erts_sched_local_random(std::ptr::from_ref(unlocked) as usize as u64);
         if random & LOCK_GRAVITY_PATTERN == 0 {
             self.do_random_join(random, progress);
         }
@@ -766,26 +894,24 @@ impl CATree {
     // The next boundary stays live through the same thread-progress delay.
     fn with_roots<R>(
         &self,
-        mut route_key: Option<Term>,
-        mut partial: Option<Term>,
+        route_key: Option<Term>,
+        partial: Option<Term>,
         reverse: bool,
         mut visit: impl FnMut(&BaseNode, &TreeRoot) -> Option<R>,
     ) -> Option<R> {
         let progress = erts_thr_progress_unmanaged_delay();
-        let group = self.read_group();
+        let mut iter = RootIterator::new(self, &progress, true);
+        iter.seek(route_key, partial, reverse);
         loop {
-            let (found, next_route) = self.find_iter_base(route_key, partial, reverse, &progress);
-            let base = found.base;
-            let root = base.read(group);
-            if base.is_valid.load(Relaxed) {
-                let result = visit(base, &root);
-                drop(root);
-                self.random_join(base, &progress);
-                if result.is_some() {
-                    return result;
-                }
-                route_key = Some(next_route?.key.term);
-                partial = None;
+            let base = iter
+                .locked
+                .as_ref()
+                .expect("root iterator holds a base")
+                .0
+                .base;
+            let result = visit(base, iter.root());
+            if result.is_some() || !iter.advance(reverse) {
+                return result;
             }
         }
     }
@@ -871,11 +997,10 @@ impl CATree {
 
     // Port of erl_db_catree.c (db_select_catree) and erl_db_tree.c (db_select_tree_common),
     // OTP-29.1.1.
-    pub(crate) fn scan_where<F>(
+    pub(crate) fn scan<F>(
         &self,
         reverse: bool,
         (after, partial): (Option<Term>, Option<Term>),
-        eligible: &dyn Fn(Term) -> bool,
         mut visit: F,
     ) -> Result<bool, EtsError>
     where
@@ -883,48 +1008,38 @@ impl CATree {
     {
         let mut slots = DbTreeStack::inline_storage();
         let mut stack = DbTreeStack::with_inline(&mut slots);
-        let mut search = None;
-        self.with_roots(after, partial, reverse, |_, root| {
-            let mut last_key = None;
-            let accepted = |key| {
-                search.as_ref().map_or_else(
-                    || eligible(key),
-                    |saved: &SavedKey| {
-                        let order = cmp(key, saved.term());
-                        if reverse {
-                            order == Ordering::Less
-                        } else {
-                            order == Ordering::Greater
-                        }
-                    },
-                )
-            };
-            let mut step = |object: &StoredTerm| {
-                last_key = Some(object.key(self.keypos));
-                visit(object)
-            };
+        let progress = erts_thr_progress_unmanaged_delay();
+        let mut iter = RootIterator::new(self, &progress, true);
+        if after.is_some() {
+            iter.next_route_key = after;
+            if !iter.advance(reverse) {
+                return Ok(false);
+            }
+        } else {
+            iter.seek(None, partial, reverse);
+        }
+        let mut last_key = after;
+        let mut partial = partial;
+        loop {
             stack.reset(0);
-            match Node::scan_with_stack_using(
-                root,
+            if Node::scan_with_stack_using(
+                iter.root(),
                 &mut stack,
                 reverse,
-                &accepted,
+                (&mut last_key, partial.take()),
                 self.keypos,
-                &mut step,
-            ) {
-                Ok(false) => {
-                    if let Some(key) = last_key {
-                        match SavedKey::new(key) {
-                            Ok(key) => search = Some(key),
-                            Err(error) => return Some(Err(error)),
-                        }
-                    }
-                    None
-                }
-                done => Some(done),
+                &mut visit,
+            )? {
+                return Ok(true);
             }
-        })
-        .unwrap_or(Ok(false))
+            if let Some(key) = last_key {
+                SavedKey::save_search_key(&mut iter.search_key, key)?;
+                last_key = iter.search_key.as_ref().map(SavedKey::term);
+            }
+            if !iter.advance(reverse) {
+                return Ok(false);
+            }
+        }
     }
 
     pub(crate) fn walk<H: HeapAlloc>(
@@ -933,7 +1048,7 @@ impl CATree {
         dst: &mut H,
     ) -> Result<Vec<Term>, EtsError> {
         let mut objects = Vec::new();
-        self.scan_where(reverse, (None, None), &|_| true, |obj| {
+        self.scan(reverse, (None, None), |obj| {
             objects.push(obj.copy_out(dst)?);
             Ok(false)
         })?;

@@ -5,12 +5,14 @@ use arinsal_difftest::{CallResult, Error as RefError, RefErl};
 use arinsal_etf::OwnedTerm as O;
 use arinsal_nif::NifLibrary;
 use arinsal_term::{ProcessHeap, Term, from_owned, to_owned};
+use similar_asserts::assert_eq;
 use std::process::Command;
 
 fn library() -> &'static NifLibrary {
     arinsal_vm::ensure_nif_exports();
     static LIBRARY: OnceLock<NifLibrary> = OnceLock::new();
     LIBRARY.get_or_init(|| {
+        arinsal_difftest::start_nif_test_scheduler();
         let image =
             arinsal_nif::static_nif_image(arinsal_nif_socket::prim_net_nif_init(), "prim_net")
                 .unwrap();

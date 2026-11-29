@@ -205,7 +205,7 @@ pub(crate) extern "C" fn hibernate_3(c_p: *mut ProcessHeader, reg: *mut u64, _i:
             .heap
             .release_stack(process.heap.stack_words() - keep);
     }
-    process.return_trace_frames = 0;
+    process.heap.abi.return_trace_frames = 0;
     process.heap.abi.catches = 0;
 
     crate::beam_common::erts_hibernate(process, &mut registers.x_reg_array, 3);
@@ -1689,7 +1689,7 @@ fn unlink_local_pid(
             return;
         }
         // erts_proc_sig_send_unlink: erts_proc_sig_make_unlink_op takes `c_p->uniq++`.
-        let id = crate::process::erts_proc_sig_new_unlink_id(&mut process.uniq_counter);
+        let id = crate::process::erts_proc_sig_new_unlink_id(&mut process.heap.abi.uniq);
         let op = crate::monitor_link::UnlinkOp::signal::<
             MonitorInfo,
             OriginMonitor,

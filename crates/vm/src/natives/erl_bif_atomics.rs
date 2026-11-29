@@ -451,7 +451,7 @@ fn counters_add(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
             - 1;
         let increment = arithmetic_value(increment_term).ok_or_else(badarg)?;
         // Port of erts/emulator/beam/erl_bif_counters.c:149-152 (`esdp->no`).
-        let slot = arinsal_sched::current_normal_scheduler()
+        let slot = arinsal_erts_process::current_normal_scheduler()
             .map(|worker| worker + 1)
             .unwrap_or(0);
         let cell = counter_cell(cells, index, slot, slots);
@@ -577,6 +577,7 @@ mod tests {
 
     #[test]
     fn atomics_array_lifetime_follows_its_magic_ref_heap_owner() {
+        arinsal_difftest::start_test_allocators();
         let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut heap = ProcessHeap::with_words(64);
         let reference = {
@@ -601,6 +602,7 @@ mod tests {
 
     #[test]
     fn counters_rows_share_the_magic_allocation_until_its_last_release() {
+        arinsal_difftest::start_test_allocators();
         let (cell_count, _, memory) = counters_layout(9, 3).unwrap();
         let owner = new_counter_array(9, 3).unwrap();
         similar_asserts::assert_eq!(cell_count, 3 * 2 * ATOMICS_PER_CACHE_LINE);

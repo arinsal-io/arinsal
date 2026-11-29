@@ -604,34 +604,6 @@ pub(super) fn note_allocated_areas() {
     intern_all(ALLOCATED_AREAS);
 }
 
-/// `erlang:system_info({allocator, Name})` for one alloc_util allocator.
-pub(super) fn note_one_allocator(name: &str) {
-    note_memory_internal(&[name]);
-}
-
-/// A disabled allocator contributes only its name (`erts_bld_atom` of `ERTS_ALC_A2AD`).
-pub(super) fn note_disabled_allocator(name: &str) {
-    let _order = ORDER.lock().unwrap();
-    intern(name);
-}
-
-/// Option atoms of `sys_alloc` (`m`/`libc`, plus `tt`/`tp` when `sys_alloc_opt` stored them).
-pub(super) fn note_sys_alloc_options() {
-    let _order = ORDER.lock().unwrap();
-    intern("sys_alloc");
-    intern("e");
-    intern("m");
-    intern("libc");
-    intern_sys_alloc_mallopt_atoms();
-}
-
-/// `erlang:system_info({allocator, mseg_alloc})`.
-pub(super) fn note_mseg() {
-    let _order = ORDER.lock().unwrap();
-    intern("mseg_alloc");
-    intern_all(MSEG_ATOMS);
-}
-
 /// `erlang:system_info(allocator)` — `erts_allocator_options`.
 pub(super) fn note_allocator_catalog() {
     let _order = ORDER.lock().unwrap();

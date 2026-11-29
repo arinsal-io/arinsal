@@ -15,7 +15,7 @@ pub(super) fn make_match_program(header: MatchProg, text: &[u64]) -> MagicBin {
         bytes,
         word_align,
         orig_size,
-        arinsal_sched::unique::next_ref_words(),
+        arinsal_erts_process::unique::next_ref_words(),
     );
     let address = owner
         .trailing_ptr::<MatchProg>(word_align)

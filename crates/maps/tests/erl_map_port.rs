@@ -4,6 +4,7 @@ use arinsal_maps::{
 };
 use arinsal_term::{Term, VecHeap, internal_hash};
 use arinsal_term_test_symbols as _;
+use similar_asserts::assert_eq;
 use std::process::Command;
 
 fn small(value: i64) -> Term {
@@ -174,6 +175,7 @@ fn merge_vs_erl() {
 
 #[test]
 fn from_list_dups_vs_erl() {
+    arinsal_difftest::start_test_allocators();
     arinsal_term::init_global_literals();
     // Port of erts/emulator/beam/erl_map.c:3187-3240, OTP-29.1.1.
     let expected = erl(
@@ -308,6 +310,7 @@ fn remove_take_without_and_empty_map_sizes_vs_erl() {
 
 #[test]
 fn empty_map_literal_sharing_and_fill_vs_erl() {
+    arinsal_difftest::start_test_allocators();
     arinsal_term::init_global_literals();
     let expected = erl(
         "E=#{},F=maps:put(key,value,E),D=#{key=>value},io:put_chars(binary:encode_hex(term_to_binary({erts_debug:size(E),erts_debug:flat_size(E),term_to_binary(E),erts_debug:size(F),erts_debug:flat_size(F),F=:=D,term_to_binary(F),term_to_binary(D)}))),halt().",
@@ -339,6 +342,7 @@ fn empty_map_literal_sharing_and_fill_vs_erl() {
 
 #[test]
 fn take_and_flatmap_next_vs_erl() {
+    arinsal_difftest::start_test_allocators();
     arinsal_term::init_global_literals();
     // Port of erts/emulator/beam/erl_map.c:1943-2041 (erts_maps_take) and :3710-3735
     // (erts_internal_map_next_3, flatmap branch), OTP-29.1.1.
