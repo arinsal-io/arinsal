@@ -3,11 +3,11 @@
 //! Port of erts/emulator/beam/erl_bif_info.c (`statistics_1`, `system_info_1`)
 //! and erl_proc_sig_queue.c (`handle_cla`), OTP-29.1.1.
 
-use crate::process::Message;
+use crate::process::{Message, MessageNode, MessageNodePtr, SaveField};
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_pterm::RetiredArea;
-use arinsal_sched::RunCtx;
+use arinsal_sched::{Event, Payload, RunCtx, SavedNMSignals, Signal, YieldAdjMsgQOwner};
 use arinsal_term::{
     FragmentIndex, HeapReservation, SharedCopyCache, Term, TermBuilder, TermKind, copy_term,
     copy_term_preserving_sharing_with_cache, global_atoms, pflags,
@@ -138,7 +138,8 @@ pub(crate) extern "C" fn await_exit_trap_0(c_p: *mut ProcessHeader, reg: *mut u6
     let result = crate::natives::bif::with_sched(process, reg, |_vm, process, ctx| {
         let mut reds = process.heap.abi.fcalls;
         let max_reds = reds;
-        process.handle_incoming(ctx, &mut reds, max_reds, true);
+        let mut state = ctx.proc_state().load(Ordering::Acquire);
+        process.handle_incoming(ctx, &mut state, &mut reds, max_reds, true);
         crate::process::bump_fcalls(process, reds);
         Process::erts_bif_chk_exited(process)?;
         crate::bif_traps::vbump_all_reds(process);
@@ -242,85 +243,275 @@ pub(crate) fn initialize_statistics_origins() {
     });
 }
 
-/// The next action of `handle_cla`; a yield keeps the signal and its resume markers alive.
-pub(crate) enum HandleClaResult {
-    Yield { cnt: i32 },
-    Complete { result: Term, cnt: i32 },
-}
-
-/// Handle `ERTS_SIG_Q_OP_CLA` while retaining its signal-owned resume markers.
+/// Handle `ERTS_SIG_Q_TYPE_CLA` from the first non-message signal in the middle queue.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:8128 (`handle_cla`), OTP-29.1.1.
 pub(crate) fn handle_cla(
     process: &mut Process,
-    request: &mut arinsal_sched::LiteralAreaCopyRequest<Message>,
+    ctx: &mut RunCtx<'_, Process>,
+    signal: SaveField,
+    node: MessageNodePtr,
     limit: i32,
-) -> HandleClaResult {
-    let store = process.persistent_terms();
-    let Some(area) = store.retired_area(request.area_id) else {
-        return HandleClaResult::Complete {
-            result: Term::atom(arinsal_term::atoms::OK),
-            cnt: 1,
+    delayed: &mut SavedNMSignals<Event<Message>>,
+) -> i32 {
+    const REDS_FACTOR: i32 = 4;
+    const SCAN_FACTOR: usize = 128;
+    const COPY_FACTOR: usize = SCAN_FACTOR / 8;
+    let mut cnt = 1;
+    let mut nmsgs = 0;
+    let (area_id, mut progress) = process.inbox.entries.with_signal_at(signal, |event, _| {
+        let Payload::Signal(Signal::LiteralAreaCopy(request)) = &mut event.payload else {
+            unreachable!("ADJ_MSGQ/CLA carries a literal-copy request");
         };
-    };
-
-    let resumed_after_root_yield = request.yield_data.is_some();
-    let mut cnt = 1_i32;
-    if !resumed_after_root_yield {
-        // `handle_cla` first makes the messages before this signal self-contained.
-        let work = process
-            .inbox
-            .copy_literal_area_references(&area)
-            .expect("a live literal-copy request has a valid message layout");
-        cnt = cnt.saturating_add(
-            (work.messages_scanned / 25)
-                .saturating_add(work.words_scanned / 128)
-                .min(i32::MAX as usize) as i32,
-        );
-        if work.messages_copied != 0 {
-            cnt = cnt.saturating_add(
-                (work.words_scanned / 128)
-                    .saturating_add(work.words_copied / 16)
-                    .min(i32::MAX as usize) as i32,
-            );
+        (request.area_id, request.yield_data.take())
+    });
+    let mut field = process.inbox.entries.first_field();
+    let cont = process.sig_cont_mut().first_field();
+    if process.inbox.entries.tag_at(field).is_none() {
+        field = cont;
+    }
+    let mut end = signal;
+    let mut stretch_yield_limit = false;
+    if let Some(yp) = progress.as_mut() {
+        if yp.next.in_msgq == 0 {
+            debug_assert_eq!(yp.last.in_msgq, 0);
+            stretch_yield_limit = true;
+            field = signal;
+        } else {
+            debug_assert_ne!(yp.last.in_msgq, 0);
+            field = yp.next.prev_next();
+            process.inbox.entries.remove_yield_marker(&mut yp.next);
+            end = yp.last.prev_next();
         }
     }
 
-    cnt = cnt.saturating_add(1);
+    let store = process.persistent_terms();
+    let area = store
+        .retired_area(area_id)
+        .expect("CLA retains its active literal area");
+    while field != end {
+        nmsgs += 1;
+        if nmsgs == 25 {
+            cnt += 1;
+            nmsgs = 0;
+        }
+        let tag = process
+            .inbox
+            .entries
+            .tag_at(field)
+            .expect("node before the CLA end");
+        if !arinsal_term::message::sigtag::is_signal(tag) {
+            let (scanned, copied) = process.inbox.copy_message_literals(field, &area);
+            cnt += (scanned / SCAN_FACTOR) as i32;
+            if copied != 0 {
+                cnt += (scanned / SCAN_FACTOR + copied / COPY_FACTOR) as i32;
+            }
+        }
+        let next = process
+            .inbox
+            .entries
+            .next_of(field)
+            .expect("node before the CLA end");
+        field = if process.inbox.entries.tag_at(next).is_none() {
+            cont
+        } else {
+            next
+        };
+        if cnt > limit && field != end {
+            let yp = progress.get_or_insert_with(YieldAdjMsgQOwner::default);
+            process
+                .inbox
+                .entries
+                .insert_yield_marker_at(field, &mut yp.next);
+            let last = (yp.last.in_msgq == 0).then_some(&mut yp.last);
+            let node = process.sig_cont_mut().remove_nm_sig(node, last);
+            save_delayed_cla(delayed, node, progress);
+            return cnt;
+        }
+    }
+
+    let node = process.sig_cont_mut().remove_nm_sig(node, None);
     let reds = erts_check_copy_literals_gc_need_max_reds(process);
-    if reds > crate::process::CONTEXT_REDS {
-        return HandleClaResult::Complete {
-            result: Term::atom(arinsal_term::atoms::CHECK_GC),
-            cnt,
+    cnt += 1;
+    let result = if reds > crate::process::CONTEXT_REDS {
+        arinsal_term::atoms::CHECK_GC
+    } else if stretch_yield_limit || cnt + reds * REDS_FACTOR <= limit {
+        let (has_roots, scan_reds) = if process.heap.gc_enabled() {
+            check_copy_literal_area_gc_need(process, &area)
+        } else {
+            // erts_check_copy_literals_gc_need defers the scan while GC is disabled.
+            (true, crate::process::CONTEXT_REDS)
         };
-    }
-    if !resumed_after_root_yield && cnt.saturating_add(reds.saturating_mul(4)) > limit {
-        request
-            .yield_data
-            .get_or_insert_with(|| Box::new(arinsal_sched::YieldAdjMsgQ::default()));
-        return HandleClaResult::Yield { cnt };
-    }
-
-    // `erts_check_copy_literals_gc_need` defers its scan while GC is disabled.
-    if !process.heap.gc_enabled() {
-        return HandleClaResult::Complete {
-            result: Term::atom(arinsal_term::atoms::NEED_GC),
-            cnt: cnt.saturating_add(crate::process::CONTEXT_REDS * 4),
-        };
-    }
-
-    let (has_roots, scan_reds) = check_copy_literal_area_gc_need(process, &area);
-    if has_roots {
-        HandleClaResult::Complete {
-            result: Term::atom(arinsal_term::atoms::NEED_GC),
-            cnt: cnt.saturating_add(scan_reds.saturating_mul(4)),
+        cnt += scan_reds * REDS_FACTOR;
+        if has_roots {
+            arinsal_term::atoms::NEED_GC
+        } else {
+            store.acknowledge_copied(area_id, 0);
+            arinsal_term::atoms::OK
         }
     } else {
-        store.acknowledge_copied(request.area_id, 0);
-        HandleClaResult::Complete {
-            result: Term::atom(arinsal_term::atoms::OK),
-            cnt: cnt.saturating_add(scan_reds.saturating_mul(4)),
+        let yp = progress.get_or_insert_with(YieldAdjMsgQOwner::default);
+        if yp.last.in_msgq != 0 {
+            process.inbox.entries.remove_yield_marker(&mut yp.last);
+        }
+        save_delayed_cla(delayed, node, progress);
+        return cnt;
+    };
+    destroy_adj_msgq_yield_markers(process, &mut progress);
+    send_cla_reply(ctx, node, Term::atom(result));
+    cnt.min(REDS_FACTOR * crate::process::CONTEXT_REDS)
+}
+
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (save_delayed_nm_signal), OTP-29.1.1.
+fn save_delayed_cla(
+    delayed: &mut SavedNMSignals<Event<Message>>,
+    mut node: MessageNode,
+    progress: Option<YieldAdjMsgQOwner<Event<Message>>>,
+) {
+    let Payload::Signal(Signal::LiteralAreaCopy(request)) = &mut node.payload else {
+        unreachable!("a delayed CLA keeps its request");
+    };
+    request.yield_data = progress;
+    delayed.push(node);
+}
+
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_move_msgq_off_heap),
+// OTP-29.1.1.
+pub(crate) fn handle_move_msgq_off_heap(
+    process: &mut Process,
+    signal: SaveField,
+    node: MessageNodePtr,
+    limit: i32,
+    delayed: &mut SavedNMSignals<Event<Message>>,
+) -> i32 {
+    use arinsal_term::ErtsSignalPrivQueues as SigQs;
+    debug_assert_ne!(
+        process.heap.abi.sig_qs.flags & SigQs::FS_OFF_HEAP_MSGQ_CHNG,
+        0
+    );
+    let mut progress = process.inbox.entries.with_signal_at(signal, |event, _| {
+        let Payload::Signal(Signal::MoveMsgqOffHeap(progress)) = &mut event.payload else {
+            unreachable!("off-heap queue adjustment");
+        };
+        progress.take()
+    });
+    let mut cnt = 1;
+    if process.heap.abi.sig_qs.flags & SigQs::FS_OFF_HEAP_MSGQ == 0 {
+        process
+            .heap
+            .abi
+            .state
+            .fetch_and(!arinsal_sched::psflg::OFF_HEAP_MSGQ, Ordering::Relaxed);
+    } else {
+        let mut field = process.inbox.entries.first_field();
+        let cont = process.sig_cont_mut().first_field();
+        if process.inbox.entries.tag_at(field).is_none() {
+            field = cont;
+        }
+        let mut end = signal;
+        if let Some(markers) = progress.as_mut() {
+            field = markers.next.prev_next();
+            process.inbox.entries.remove_yield_marker(&mut markers.next);
+            end = markers.last.prev_next();
+        }
+
+        let mut nmsgs = 0;
+        while field != end {
+            nmsgs += 1;
+            if nmsgs == 25 {
+                cnt += 1;
+                nmsgs = 0;
+            }
+            let entries = &mut process.inbox.entries;
+            let tag = entries
+                .tag_at(field)
+                .expect("node before off-heap adjustment");
+            if !arinsal_term::message::sigtag::is_signal(tag) {
+                cnt += (process.inbox.move_message_off_heap(field) / 16) as i32;
+            }
+            let entries = &mut process.inbox.entries;
+            let next = entries
+                .next_of(field)
+                .expect("node before off-heap adjustment");
+            field = if entries.tag_at(next).is_none() {
+                cont
+            } else {
+                next
+            };
+            if cnt > limit && field != end {
+                let markers = progress.get_or_insert_with(YieldAdjMsgQOwner::default);
+                entries.insert_yield_marker_at(field, &mut markers.next);
+                let last = (markers.last.in_msgq == 0).then_some(&mut markers.last);
+                let mut node = process.sig_cont_mut().remove_nm_sig(node, last);
+                let Payload::Signal(Signal::MoveMsgqOffHeap(saved)) = &mut node.payload else {
+                    unreachable!("off-heap queue adjustment");
+                };
+                *saved = progress;
+                delayed.push(node);
+                return cnt;
+            }
         }
     }
+    let node = process.sig_cont_mut().remove_nm_sig(node, None);
+    destroy_adj_msgq_yield_markers(process, &mut progress);
+    drop(node);
+    process.heap.abi.sig_qs.flags &= !SigQs::FS_OFF_HEAP_MSGQ_CHNG;
+    cnt.min(4 * crate::process::CONTEXT_REDS)
+}
+
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_move_msgq_off_heap: exiting),
+// OTP-29.1.1.
+pub(crate) fn handle_move_msgq_off_heap_exiting(process: &mut Process, mut node: MessageNode) {
+    let Payload::Signal(Signal::MoveMsgqOffHeap(progress)) = &mut node.payload else {
+        unreachable!("off-heap queue adjustment");
+    };
+    destroy_adj_msgq_yield_markers(process, progress);
+    drop(node);
+    process.heap.abi.sig_qs.flags &= !arinsal_term::ErtsSignalPrivQueues::FS_OFF_HEAP_MSGQ_CHNG;
+}
+
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (destroy_adj_msgq_yield_markers), OTP-29.1.1.
+fn destroy_adj_msgq_yield_markers(
+    process: &mut Process,
+    progress: &mut Option<YieldAdjMsgQOwner<Event<Message>>>,
+) {
+    if let Some(mut yp) = progress.take() {
+        let yp = &mut *yp;
+        for marker in [&mut yp.next, &mut yp.last] {
+            if marker.in_msgq != 0 {
+                process.inbox.entries.remove_yield_marker(marker);
+            }
+        }
+    }
+}
+
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (send_cla_reply), OTP-29.1.1.
+fn send_cla_reply(ctx: &mut RunCtx<'_, Process>, mut node: MessageNode, result: Term) {
+    node.clear_next();
+    let Payload::Signal(Signal::LiteralAreaCopy(copy)) = &mut node.payload else {
+        unreachable!("CLA reply reuses the request node");
+    };
+    let requester = copy.requester;
+    let request = std::mem::replace(&mut copy.request, Message::immediate(Term::NIL));
+    node.payload = Payload::Message(request.literal_copy_reply(result), ctx.pid().into());
+    arinsal_sched::event_node_set_tag(&mut node);
+    match ctx.queue_message_node(requester, node) {
+        Ok(()) | Err(arinsal_sched::Error::NoProcess) => {}
+        Err(error) => panic!("literal-copy reply has no send error except NoProcess: {error}"),
+    }
+}
+
+/// Handle an already unlinked CLA while exiting.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_cla: exiting), OTP-29.1.1.
+pub(crate) fn handle_cla_exiting(
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, Process>,
+    mut node: MessageNode,
+) {
+    let Payload::Signal(Signal::LiteralAreaCopy(copy)) = &mut node.payload else {
+        unreachable!("CLA exit handling consumes the request");
+    };
+    destroy_adj_msgq_yield_markers(process, &mut copy.yield_data);
+    send_cla_reply(ctx, node, Term::atom(arinsal_term::atoms::OK));
 }
 
 /// Handle a dirty literal-copy system task.

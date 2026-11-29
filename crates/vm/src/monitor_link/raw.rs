@@ -6,6 +6,24 @@ use super::NodePtr;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 
+/// `ErtsMonitor.other.item` in a queued target half.
+// Port of erts/emulator/beam/erl_monitor_link.h (ErtsMonLnkNode), OTP-29.1.1.
+pub(crate) fn queued_monitor_origin(header: NonNull<u8>) -> arinsal_term::Term {
+    // SAFETY: the caller holds the live target half of the held monitor signal.
+    unsafe { header.cast::<super::MonLnkNode>().as_ref().other }
+}
+
+pub(super) fn set_unlink_from(header: NonNull<u8>, from: arinsal_term::Term) {
+    // SAFETY: the caller uniquely owns the initialized unlink operation.
+    unsafe { (*header.cast::<super::UnlinkOpData>().as_ptr()).from = from };
+}
+
+pub(super) fn unlink_fields(header: NonNull<u8>) -> (arinsal_term::Term, u64) {
+    // SAFETY: the caller holds a live unlink operation outside any queue.
+    let op = unsafe { header.cast::<super::UnlinkOpData>().as_ref() };
+    (op.from, op.id)
+}
+
 /// Allocate both link halves and fix the proc half's key to the inline heap.
 // Port of erts/emulator/beam/erl_monitor_link.c (erts_link_external_create), OTP-29.1.1.
 pub(super) fn alloc_external_link(link: super::ELink) -> (NodePtr, NodePtr) {

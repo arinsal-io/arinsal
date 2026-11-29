@@ -2,10 +2,11 @@
 
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
+use similar_asserts::assert_eq;
 
 const SOURCE: &str = r#"
 -module(literal_gc_diff).
--export([applied_get_all/0, shared_literals/0, dirty_results/0]).
+-export([applied_get_all/0, shared_literals/0, dirty_results/0, queued_literals/0]).
 
 applied_get_all() ->
     Keys = lists:seq(1, 5000),
@@ -70,6 +71,40 @@ dirty_worker(N) ->
         true -> dirty_worker(N - 1);
         false -> {corrupt, N}
     end.
+
+queued_literals() ->
+    Key = {literal_gc_diff, queued},
+    persistent_term:put(Key, lists:seq(1, 1024)),
+    Self = self(),
+    Pid = spawn_opt(fun() ->
+                            receive drain -> Self ! {drained, drain(192, 0)} end
+                    end, [{message_queue_data, off_heap}]),
+    [Collector] = [P || P <- processes(),
+                        {current_function, {erts_literal_area_collector, _, _}}
+                            <- [process_info(P, current_function)]],
+    1 = erlang:trace(Collector, true, ['receive']),
+    true = erlang:suspend_process(Pid),
+    queue_literals(Pid, persistent_term:get(Key), 192),
+    true = persistent_term:erase(Key),
+    receive
+        {trace, Collector, 'receive', {copy_literals, {_, init, Pid}, ok}} ->
+            Pid ! drain,
+            true = erlang:resume_process(Pid)
+    after 5000 ->
+        exit(literal_copy_timeout)
+    end,
+    receive {drained, Count} -> Count end.
+
+queue_literals(_, _, 0) -> ok;
+queue_literals(Pid, Literal, N) ->
+    Pid ! {queued, #{N => Literal}},
+    queue_literals(Pid, Literal, N - 1).
+
+drain(0, Sum) -> Sum;
+drain(N, Sum) ->
+    receive
+        {queued, Map} -> drain(N - 1, Sum + length(maps:get(N, Map)))
+    end.
 "#;
 
 #[test]
@@ -129,5 +164,23 @@ fn dirty_bif_results_are_roots_of_literal_area_collections() {
     let actual = vm
         .eval_scheduled("literal_gc_diff", "dirty_results", &[], 2)
         .expect("scheduled evaluation");
+    assert_eq!(expected, CallResult::Ok(actual.term));
+}
+
+#[test]
+fn queued_literal_copy_resumes_before_replying_to_the_collector() {
+    let reference = RefErl::start().expect("OTP 29.1.1 erl is required");
+    let beam = reference
+        .compile_named("literal_gc_diff", SOURCE, &[])
+        .unwrap();
+    reference.load("literal_gc_diff", &beam).unwrap();
+    let expected = reference.call("literal_gc_diff", "queued_literals", &[]);
+    assert_eq!(expected, CallResult::Ok(OwnedTerm::Int(192 * 1024)));
+
+    let mut vm = crate::common::node();
+    crate::common::load_fresh(&mut vm, &beam);
+    let actual = vm
+        .eval_scheduled("literal_gc_diff", "queued_literals", &[], 1)
+        .unwrap();
     assert_eq!(expected, CallResult::Ok(actual.term));
 }

@@ -29,10 +29,16 @@ impl Task for Collector {
     ) {
         esdp.with_ctx(c_p, |this, ctx| {
             while let Some(node) = ctx.receive() {
-                let from = Pid::from_term(node.from()).expect("a pid sender");
                 let entry = match node.into_value().payload {
-                    Payload::Message(n) => (ctx.pid(), from, n, false),
-                    Payload::Signal(Signal::Unlink(n)) => (ctx.pid(), from, n as u32, true),
+                    Payload::Message(n, from) => (
+                        ctx.pid(),
+                        Pid::from_term(from).expect("a pid sender"),
+                        n,
+                        false,
+                    ),
+                    Payload::Signal(Signal::Unlink { from, id }) => {
+                        (ctx.pid(), from, id as u32, true)
+                    }
                     _ => panic!("unexpected signal"),
                 };
                 this.output.lock().unwrap().push(entry);
@@ -85,7 +91,14 @@ fn per_pair_ordering_across_messages_and_signals() {
             let signal = x & 1 == 0;
             if signal {
                 sched
-                    .signal(senders[s], receivers[r], Signal::Unlink(sequence))
+                    .signal(
+                        senders[s],
+                        receivers[r],
+                        Signal::Unlink {
+                            from: senders[s],
+                            id: sequence,
+                        },
+                    )
                     .unwrap();
             } else {
                 sched
@@ -416,7 +429,14 @@ fn worker_blocks_preserve_sender_message_signal_order() {
                         if sequence % 2 == 0 {
                             ctx.send(*to, sequence).unwrap();
                         } else {
-                            ctx.signal(*to, Signal::Unlink(sequence as u64)).unwrap();
+                            ctx.signal(
+                                *to,
+                                Signal::Unlink {
+                                    from: ctx.pid(),
+                                    id: sequence as u64,
+                                },
+                            )
+                            .unwrap();
                         }
                     }
                     {
@@ -425,16 +445,14 @@ fn worker_blocks_preserve_sender_message_signal_order() {
                 }
                 WorkKind::Sink(output) => {
                     while let Some(node) = ctx.receive() {
-                        let from = node.from();
-                        let sequence = match node.into_value().payload {
-                            Payload::Message(value) => value,
-                            Payload::Signal(Signal::Unlink(value)) => value as u32,
+                        let (from, sequence) = match node.into_value().payload {
+                            Payload::Message(value, from) => {
+                                (Pid::from_term(from).expect("a pid sender"), value)
+                            }
+                            Payload::Signal(Signal::Unlink { from, id }) => (from, id as u32),
                             _ => panic!("unexpected event"),
                         };
-                        output
-                            .lock()
-                            .unwrap()
-                            .push((Pid::from_term(from).expect("a pid sender"), sequence));
+                        output.lock().unwrap().push((from, sequence));
                     }
                     {
                         let _ = ctx.clear_active_unless_queued();

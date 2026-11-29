@@ -88,7 +88,7 @@ impl Process {
         if !hibernate
             && self.inbox.is_empty()
             && self.sig_cont().is_empty()
-            && self.receive_marker_block.is_none()
+            && self.heap.abi.sig_qs.recv_mrk_blk.is_null()
             && self.dictionary.is_none()
             && !self.seq_token_root.is_pointer()
             // `fvalue` and `ftrace` are roots (erl_gc.c:2678-2690); a BIF that failed before
@@ -134,6 +134,7 @@ impl Process {
         // new heap. With an on-heap message queue the collection moves queued message data
         // onto the heap (erl_gc.c:1500-1501 and 1947-1948).
         let on_heap_msgq = !hibernate && self.message_queue_data() == MessageQueueData::OnHeap;
+        let scan_sigq_roots = self.gc_must_fetch_signals();
         let message_words = if on_heap_msgq {
             arinsal_term::GcMessageQueue::attached_words(&self.inbox)
         } else {
@@ -233,9 +234,7 @@ impl Process {
         }
         roots.push(objv);
         roots.push(extra);
-        if let Some(markers) = self.receive_marker_block.as_deref_mut() {
-            markers.append_gc_root_slots(&mut roots);
-        }
+        crate::receive::raw::put_recv_marker_refs(self.heap.abi.sig_qs.recv_mrk_blk, &mut roots);
         if let Some(dictionary) = self.dictionary.as_mut() {
             dictionary.append_gc_root_slots(&mut roots);
         }
@@ -255,13 +254,15 @@ impl Process {
             }
             roots.push(&mut cold.apply_roots);
         }
-        let sig_cont = arinsal_sched::SigCont::<arinsal_sched::Event<Message>>::new(
-            &mut self.heap.abi.sig_qs,
-            &mut self.sig_cont,
-        );
-        for event in sig_cont.into_iter_mut() {
-            if let Some(message) = Self::sig_cont_message_mut(&mut event.payload) {
-                message.append_heap_roots_mut(&mut roots);
+        if scan_sigq_roots {
+            let sig_cont = arinsal_sched::SigCont::<arinsal_sched::Event<Message>>::new(
+                &mut self.heap.abi.sig_qs,
+                &mut self.sig_cont,
+            );
+            for event in sig_cont.into_iter_mut() {
+                if let Some(message) = Self::sig_cont_message_mut(&mut event.payload) {
+                    message.append_heap_roots_mut(&mut roots);
+                }
             }
         }
         roots.push_term(&mut self.seq_token_root);

@@ -14,7 +14,11 @@ use crate::sig_queue::SignalHost;
 /// once the task sits in the process struct and before the process is published.
 pub(super) fn publish_initial<T: SignalHost + Send + 'static>(incoming: &Incoming<T>) {
     if T::STATE_WORD_DELTA.is_some() {
-        word(incoming).store(incoming.state.load(Ordering::Relaxed), Ordering::Relaxed);
+        let state = word(incoming);
+        state.store(
+            state.load(Ordering::Relaxed) | incoming.state.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
     }
 }
 

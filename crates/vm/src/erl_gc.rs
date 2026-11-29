@@ -3,7 +3,7 @@
 
 use crate::{Process, process::Message};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_sched::{ErtsSchedulerData, Payload, ProcRef, psflg};
+use arinsal_sched::{ErtsSchedulerData, ProcRef, psflg};
 use arinsal_term::{
     HeapAlloc, MAX_SMALL, ProcessHeapHandle, THE_NON_VALUE, Term, TermBuilder, atoms, exc,
 };
@@ -77,8 +77,7 @@ fn reply_gc_info(
             reclaimed,
         );
         crate::trace_bp::adjust_memory_break(process, -(words as i64));
-        let node =
-            arinsal_sched::plain_event_node(from, Payload::Message(Message::immediate(term)));
+        let node = arinsal_sched::plain_message_node(from, Message::immediate(term));
         let _ = arinsal_sched::erts_queue_proc_message(esdp, receiver, node);
         None
     };

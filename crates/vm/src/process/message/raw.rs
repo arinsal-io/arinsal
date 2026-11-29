@@ -1,9 +1,56 @@
 //! Port of erts/emulator/sys/common/erl_check_io.c (erts_io_handle_nif_select), OTP-29.1.1.
+//! Port of erts/emulator/beam/erl_message.c (change_off_heap_msgq), OTP-29.1.1.
 
 use super::MessageNode;
-use arinsal_sched::{Payload, Signal};
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_fnf, erts_free};
+use arinsal_sched::{ErtsThrPrgrLaterOp, Payload, Pid, Scheduler, Signal};
 use arinsal_term::Term;
 use std::os::fd::RawFd;
+use std::ptr::NonNull;
+
+// Port of erts/emulator/beam/erl_message.c (ErtsChangeOffHeapMessageQueue), OTP-29.1.1.
+#[repr(C)]
+struct ErtsChangeOffHeapMessageQueue {
+    pid: Term,
+    lop: ErtsThrPrgrLaterOp,
+}
+
+pub(in crate::process) fn schedule_msgq_off_heap(scheduler: &Scheduler<crate::Process>, pid: Pid) {
+    let data = erts_alloc_fnf(
+        ErtsAlcType::MSGQ_CHNG,
+        size_of::<ErtsChangeOffHeapMessageQueue>(),
+    )
+    .expect("allocate ErtsChangeOffHeapMessageQueue")
+    .cast::<ErtsChangeOffHeapMessageQueue>();
+    // SAFETY: the allocation is sized and aligned for the later operation, whose callback
+    // owns it until it sends the signal.
+    let lop = unsafe {
+        data.as_ptr().write(ErtsChangeOffHeapMessageQueue {
+            pid: pid.into(),
+            lop: ErtsThrPrgrLaterOp::new(),
+        });
+        &raw mut (*data.as_ptr()).lop
+    };
+    scheduler.erts_schedule_thr_prgr_later_op(change_off_heap_msgq, data.as_ptr().cast(), lop);
+}
+
+// Port of erts/emulator/beam/erl_message.c (change_off_heap_msgq) and
+// erl_proc_sig_queue.c (erts_proc_sig_send_move_msgq_off_heap), OTP-29.1.1.
+fn change_off_heap_msgq(data: *mut ()) {
+    let data = NonNull::new(data.cast::<ErtsChangeOffHeapMessageQueue>()).expect("later op data");
+    // SAFETY: only the scheduled operation uses this allocation, which its caller initialized.
+    let pid = Pid::from_term(unsafe { data.as_ref().pid }).expect("internal pid");
+    let scheduler = crate::erl_init::erts_runtime()
+        .expect("message queue change runs in the runtime")
+        .scheduler()
+        .expect("message queue change runs on a scheduler");
+    let _ = scheduler.signal_null_sender(
+        Term::atom(arinsal_term::atoms::SYSTEM),
+        pid,
+        Signal::MoveMsgqOffHeap(None),
+    );
+    erts_free(ErtsAlcType::MSGQ_CHNG, data.cast());
+}
 
 /// The term and descriptor from a prepared NIF select signal.
 pub(crate) fn nif_select_signal_data(node: &MessageNode) -> (Term, RawFd) {

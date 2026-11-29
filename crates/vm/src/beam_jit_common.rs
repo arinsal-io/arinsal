@@ -716,7 +716,7 @@ pub extern "C" fn beam_jit_decode_dist(
         .entries
         .peek_mut()
         .is_some_and(|event| match &mut event.payload {
-            arinsal_sched::Payload::Message(message) => {
+            arinsal_sched::Payload::Message(message, _) => {
                 crate::process::erts_proc_sig_decode_dist(Some(runtime), message, false)
             }
             _ => false,

@@ -197,10 +197,9 @@ pub(super) fn incoming_link(
         let signal = Signal::DistLink(arinsal_sched::SharedPayload(Arc::new(DistLinkHalf::new(
             proc_half,
         ))));
-        let node = Term::atom(arinsal_term::Atom(mld.nodename));
         if runtime
             .scheduler()?
-            .signal_ordered_node(remote, to, plain_event_node(node, Payload::Signal(signal)))
+            .signal_ordered_node(remote, to, plain_event_node(Payload::Signal(signal)))
             .is_ok()
         {
             if let Some(dist_half) = not_inserted {
@@ -238,8 +237,7 @@ pub(crate) fn send_link_exit_noconnection(runtime: &crate::process::Runtime, dis
         return;
     };
     if let Ok(scheduler) = runtime.scheduler() {
-        let node = Term::atom(super::ctl_external_pid(from).expect("external link PID"));
-        send_dist_exit(scheduler, node, from, to, true, Some(connection_id), reason);
+        send_dist_exit(scheduler, from, to, true, Some(connection_id), reason);
     }
 }
 
@@ -262,7 +260,6 @@ pub(super) fn links_connection_down(
 // erts_proc_sig_send_dist_exit), OTP-29.1.1.
 pub(super) fn send_dist_exit(
     scheduler: &arinsal_sched::Scheduler<crate::Process>,
-    node: Term,
     from: Term,
     to: Pid,
     linked: bool,
@@ -273,15 +270,14 @@ pub(super) fn send_dist_exit(
     let _ = scheduler.signal_ordered_node(
         from,
         to,
-        plain_event_node(
-            node,
-            Payload::Signal(Signal::DistExit(Box::new(arinsal_sched::DistExitSignal {
+        plain_event_node(Payload::Signal(Signal::DistExit(Box::new(
+            arinsal_sched::DistExitSignal {
                 from: arinsal_term::raw::InlineExternalPid::copy_from(from),
                 linked,
                 connection_lost,
                 reason,
-            }))),
-        ),
+            },
+        )))),
     );
 }
 
@@ -309,11 +305,10 @@ pub(super) fn incoming_unlink(
     } else {
         Signal::DistUnlink(op)
     };
-    let node = Term::atom(arinsal_term::Atom(mld.nodename));
     if let Err(error) = runtime.scheduler()?.signal_ordered_node(
         remote,
         to,
-        plain_event_node(node, Payload::Signal(signal)),
+        plain_event_node(Payload::Signal(signal)),
     ) && let Signal::DistUnlink(op) = error.into_parts().1
     {
         reply_dist_unlink_ack(runtime, &op);

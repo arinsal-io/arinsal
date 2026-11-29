@@ -99,16 +99,15 @@ pub(super) fn schedule_in_running_sys(
     ctx: &mut RunCtx<'_, crate::Process>,
 ) -> bool {
     use arinsal_sched::psflg;
-    let state = ctx.proc_state().load(Ordering::Acquire);
+    let mut state = ctx.proc_state().load(Ordering::Acquire);
     if state & psflg::RUNNING_SYS != 0 {
         // `if (state & (ERTS_PSFLG_SIG_Q|ERTS_PSFLG_NMSG_SIG_IN_Q))`.
         if state & (psflg::SIG_Q | psflg::NMSG_SIG_IN_Q) != 0 {
-            schedule_in_signals(process, ctx, state);
+            schedule_in_signals(process, ctx, &mut state);
         }
         // `if ((state & (ERTS_PSFLG_SYS_TASKS | ERTS_PSFLG_EXITING)) == ERTS_PSFLG_SYS_TASKS)`
         // with `!(p->flags & F_DELAY_GC)`: a process scheduled out with a delayed GC (the hand
         // written receive of prim_eval) runs no system task (erl_process.c:10352-10372).
-        let state = ctx.proc_state().load(Ordering::Acquire);
         if state & (psflg::SYS_TASKS | psflg::EXITING) == psflg::SYS_TASKS
             && !process.delay_gc()
             && *process.inbox.flags_mut() & crate::receive::FS_FLUSHING_SIGS == 0
@@ -149,14 +148,14 @@ pub(super) fn schedule_in_running_sys(
 pub(crate) fn schedule_in_signals(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
-    state: u32,
+    state: &mut u32,
 ) {
     use arinsal_sched::psflg;
     let reds = process.heap.abi.fcalls;
     // `sig_reds = reds`, limited to ERTS_SIG_HANDLE_REDS_MAX_PREFERED when the process has
     // Erlang work (`ERTS_PSFLG_ACTIVE`) and no dirty work, unless a BIF is flushing signals.
     // Port of erl_process.c:10334-10344, OTP-29.1.1.
-    let mut sig_reds = if state & (psflg::DIRTY_WORK | psflg::ACTIVE) == psflg::ACTIVE
+    let mut sig_reds = if *state & (psflg::DIRTY_WORK | psflg::ACTIVE) == psflg::ACTIVE
         && *process.inbox.flags_mut() & crate::receive::FS_FLUSHING_SIGS == 0
     {
         SIG_HANDLE_REDS_MAX_PREFERED
@@ -164,7 +163,7 @@ pub(crate) fn schedule_in_signals(
         reds
     };
     let max_reds = sig_reds;
-    process.handle_incoming(ctx, &mut sig_reds, max_reds, false);
+    process.handle_incoming(ctx, state, &mut sig_reds, max_reds, false);
     // Port of erts/emulator/beam/erl_process.c (schedule: `reds -= sig_reds`,
     // then `p->fcalls = reds`; the process's reductions are what the slice
     // used), OTP-29.1.1: the signal handling is the process's own work.

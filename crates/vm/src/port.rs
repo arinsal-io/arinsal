@@ -2664,6 +2664,7 @@ fn notify_links_monitors(
                     from,
                     pid,
                     arinsal_sched::Signal::MonitorDownMsg {
+                        from: from.into(),
                         reference,
                         message: Box::new(message),
                     },
@@ -2675,6 +2676,7 @@ fn notify_links_monitors(
                 from,
                 pid,
                 arinsal_sched::Signal::MonitorDown {
+                    from: from.into(),
                     reference,
                     reason: Box::new(reason),
                 },

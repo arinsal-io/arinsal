@@ -1,16 +1,53 @@
 //! Port of erts/emulator/beam/erl_nif.c (enif_send, erts_flush_trace_messages), OTP-29.1.1.
 
-use crate::sig_queue::SignalQueue;
+use crate::sig_queue::{InqField, NodePtr, SignalQueue};
 use crate::{Event, Pid, Process, SignalMessage, Task};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_term::message::OwnedSignal;
+use std::cell::{Cell, UnsafeCell};
 use std::ptr::NonNull;
 
 // Port of erts/emulator/beam/erl_process.h (ErlTraceMessageQueue), OTP-29.1.1.
-struct ErlTraceMessageQueue<M: SignalMessage> {
+pub(super) struct ErlTraceMessageQueue<M: SignalMessage> {
     next: Option<NonNull<Self>>,
     receiver: Pid,
-    messages: SignalQueue<Event<M>>,
+    first: UnsafeCell<Option<NodePtr<Event<M>>>>,
+    last: Cell<InqField<Event<M>>>,
+    len: Cell<usize>,
+}
+
+impl<M: SignalMessage> ErlTraceMessageQueue<M> {
+    // Port of erts/emulator/beam/erl_nif.c (enif_send), OTP-29.1.1.
+    pub(super) fn push_back_node(&self, message: OwnedSignal<Event<M>>) {
+        let node = message.into_raw();
+        // SAFETY: TRACE protects the run. `last` names its final link or the entry's `first`.
+        unsafe {
+            *self.last.get() = Some(node);
+            self.last.set(&raw mut (*node.as_ptr()).next);
+        }
+        self.len.set(self.len.get() + 1);
+    }
+
+    // Port of erts/emulator/beam/erl_nif.c (erts_flush_trace_messages), OTP-29.1.1.
+    fn detach(&self, messages: &mut SignalQueue<Event<M>>) -> usize {
+        // SAFETY: TRACE protects the run, or this is the sole owner dropping the entry.
+        let first = unsafe { self.first.get().replace(None) };
+        let last = self.last.replace(self.first.get());
+        let len = self.len.replace(0);
+        if let Some(first) = first {
+            // SAFETY: the entry owned the entire run until it was detached above.
+            messages.link_message_run(unsafe { OwnedSignal::from_raw(first) }, last, len);
+        }
+        len
+    }
+}
+
+impl<M: SignalMessage> Drop for ErlTraceMessageQueue<M> {
+    fn drop(&mut self) {
+        let mut messages = SignalQueue::new_unbound();
+        messages.init();
+        self.detach(&mut messages);
+    }
 }
 
 /// `Process.trace_msg_q`, a linked list of FIFO message chains, one per receiver.
@@ -32,13 +69,13 @@ impl<M: SignalMessage> TraceMessageQueues<M> {
         self.first.is_none()
     }
 
-    pub(crate) fn for_receiver(&mut self, receiver: Pid) -> Option<&mut SignalQueue<Event<M>>> {
+    pub(super) fn for_receiver(&self, receiver: Pid) -> Option<&ErlTraceMessageQueue<M>> {
         let mut next = self.first;
-        while let Some(mut pointer) = next {
-            // SAFETY: every node is in this list, uniquely accessible while TRACE is held.
-            let entry = unsafe { pointer.as_mut() };
+        while let Some(pointer) = next {
+            // SAFETY: every node is in this list while TRACE is held.
+            let entry = unsafe { pointer.as_ref() };
             if entry.receiver == receiver {
-                return Some(&mut entry.messages);
+                return Some(entry);
             }
             next = entry.next;
         }
@@ -51,14 +88,15 @@ impl<M: SignalMessage> TraceMessageQueues<M> {
         let entry = erts_alloc_fnf(ty, size)
             .unwrap_or_else(|_| erts_alloc_enomem(ty, size))
             .cast();
-        let mut messages = SignalQueue::default();
-        messages.push_back_node(message);
+        let node = message.into_raw();
         // SAFETY: the allocator returned uninitialized storage for one aligned node.
         unsafe {
             entry.write(ErlTraceMessageQueue {
                 next: self.first,
                 receiver,
-                messages,
+                first: UnsafeCell::new(Some(node)),
+                last: Cell::new(&raw mut (*node.as_ptr()).next),
+                len: Cell::new(1),
             })
         };
         self.first = Some(entry);
@@ -69,7 +107,7 @@ impl<M: SignalMessage> TraceMessageQueues<M> {
         while let Some(mut pointer) = *link {
             // SAFETY: TRACE is held and the only flusher owns MAIN, so the link is live.
             let entry = unsafe { pointer.as_mut() };
-            if entry.messages.is_empty() {
+            if entry.len.get() == 0 {
                 *link = entry.next;
                 free(pointer);
             } else {
@@ -99,25 +137,27 @@ impl<M: SignalMessage> Drop for TraceMessageQueues<M> {
 /// during enqueue, then remove the empty entries. MAIN serializes the flushers.
 pub(crate) fn flush<T: Task>(
     tracee: &Process<T>,
-    mut enqueue: impl FnMut(Pid, SignalQueue<Event<T::Message>>) -> bool,
+    mut enqueue: impl FnMut(Pid, &mut SignalQueue<Event<T::Message>>, usize) -> bool,
 ) -> i32 {
     #[cfg(debug_assertions)]
     assert!(tracee.cell.is_owned());
     let mut queue = tracee.lock_trace();
     let mut entry = queue.first;
     let mut reds = 0;
-    while let Some(mut pointer) = entry {
+    while let Some(pointer) = entry {
         // SAFETY: the list owns this entry. TRACE protects its fields and MAIN prevents
         // another flusher from unlinking it while this flusher releases TRACE.
-        let data = unsafe { pointer.as_mut() };
-        let messages = std::mem::take(&mut data.messages);
+        let data = unsafe { pointer.as_ref() };
+        let mut messages = SignalQueue::new_unbound();
+        messages.init();
+        let len = data.detach(&mut messages);
         let receiver = data.receiver;
         entry = data.next;
         drop(queue);
-        let len = messages.len() as i32;
-        if enqueue(receiver, messages) {
-            reds += len;
+        if enqueue(receiver, &mut messages, len) {
+            reds += len as i32;
         }
+        drop(messages);
         reds += 1;
         queue = tracee.lock_trace();
     }

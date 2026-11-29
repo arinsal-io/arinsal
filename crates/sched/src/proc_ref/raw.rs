@@ -1,5 +1,5 @@
 use super::ProcRef;
-use super::TaskCell;
+use super::{ProcessBlock, TaskCell};
 use crate::Task;
 use crate::process_lock::ErtsProcLocks;
 use crate::process_lock::flags::{self, ErtsProcLock};
@@ -8,6 +8,28 @@ use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicPtr, Ordering};
+
+/// Port of erts/emulator/beam/erl_process.c:12143 (erts_free_proc), OTP-29.1.1.
+/// The final reference releases a dirty-exited process's heap and then its allocation.
+pub(super) fn erts_free_proc<T: Task>(reference: &mut ProcRef<T>) {
+    let block = reference.block.as_ptr();
+    // SAFETY: ProcRef::drop decremented the last reference and acquired the preceding writes.
+    // No thread holds the block or any process lock now, and this path destroys it once.
+    unsafe {
+        let process = &mut (*block).process;
+        let cell = process.cell.get_mut();
+        if cell.initialized && cell.task().p_flags() & arinsal_term::pflags::F_DELAYED_DEL_PROC != 0
+        {
+            cell.task_mut().delete_process();
+        }
+        std::ptr::drop_in_place(process);
+    }
+    let _ = arinsal_alloc::typed::fix_free_payload_at(
+        arinsal_alloc::typed::ErtsAlcType::PROC,
+        block.cast::<u64>(),
+        std::mem::size_of::<ProcessBlock<T>>(),
+    );
+}
 
 // Port of erts/emulator/beam/erl_process.h (erts_proc_lookup_raw), OTP-29.1.1.
 /// Index the process table directly, test the slot, and compare `common.id` before borrowing.

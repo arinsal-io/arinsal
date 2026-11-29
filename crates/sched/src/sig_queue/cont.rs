@@ -13,16 +13,66 @@
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
-use arinsal_term::ErtsSignalPrivQueues;
+use arinsal_term::{ErtsSignalPrivQueues, message::sigtag};
 
 use super::raw;
-use super::{Iter, IterMut, OwnedSignal, RecvMarker, SignalHost, SignalNode, SignalQueue};
+use super::{
+    Iter, IterMut, NextField, NodePtr, OwnedSignal, RecvMarker, SignalHost, SignalNode, SignalQueue,
+};
 
 /// The borrow the views of a process's middle queue hold: a zero-sized field of the process
 /// next to its prefix, so the nodes a view lends stay apart from borrows of the rest of the
 /// prefix (the collector roots the messages of the middle queue while it rewrites the heap).
 #[derive(Debug, Default)]
 pub struct SigContToken(());
+
+/// `ErtsSavedNMSignals` for one call to `erts_proc_sig_handle_incoming`.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (save_delayed_nm_signal), OTP-29.1.1.
+pub struct SavedNMSignals<T: SignalHost> {
+    first: Option<NodePtr<T>>,
+    last: Option<NodePtr<T>>,
+}
+
+impl<T: SignalHost> Default for SavedNMSignals<T> {
+    fn default() -> Self {
+        Self {
+            first: None,
+            last: None,
+        }
+    }
+}
+
+impl<T: SignalHost> SavedNMSignals<T> {
+    /// Save an unlinked signal on the chain restored at the end of this pass.
+    pub fn push(&mut self, signal: OwnedSignal<T>) {
+        debug_assert!(arinsal_term::message::sigtag::is_signal(signal.tag()));
+        let node = signal.into_raw();
+        raw::store_next(raw::next_field(node), None);
+        OwnedSignal::set_mlenoffs_of(node, 0);
+        OwnedSignal::set_specific_of(node, std::ptr::null_mut());
+        if let Some(first) = self.first {
+            let previous = self.last.map_or(first, |node| {
+                raw::load_next(raw::next_field(node)).expect("the delayed chain has a tail")
+            });
+            let next = raw::next_field(previous);
+            raw::store_next(next, Some(node));
+            OwnedSignal::set_specific_of(previous, next);
+            self.last = Some(previous);
+        } else {
+            self.first = Some(node);
+        }
+    }
+}
+
+impl<T: SignalHost> Drop for SavedNMSignals<T> {
+    fn drop(&mut self) {
+        let mut node = self.first;
+        while let Some(current) = node {
+            node = raw::take_next(current);
+            drop(raw::owned_signal(current));
+        }
+    }
+}
 
 /// `c_p->sig_qs.cont`, for change.
 pub struct SigCont<'a, T: SignalHost> {
@@ -99,42 +149,372 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
         OwnedSignal::value_of(self.q().cont?)
     }
 
-    /// Link an allocated node at the end: `*cont_last = sig; cont_last = &sig->next`.
+    /// `&c_p->sig_qs.cont`.
+    pub fn first_field(&mut self) -> NextField<T> {
+        NextField(&raw mut self.q_mut().cont)
+    }
+
+    /// `c_p->sig_qs.nmsigs.next`.
+    pub fn next_non_message(&self) -> Option<NextField<T>> {
+        let next = self.q().nmsigs_next;
+        (!next.is_null()).then_some(NextField(next))
+    }
+
+    /// The field and signal selected by `nmsigs.next`.
+    #[inline]
+    pub fn next_nm_sig(&self) -> Option<(NextField<T>, NodePtr<T>)> {
+        let field = self.next_non_message()?;
+        let sig = raw::load_next(field.0).expect("nmsigs.next names a signal");
+        Some((field, sig))
+    }
+
+    /// Whether the receive tracing cursor names an already-handled receive marker.
+    pub fn handled_marker_at(&self, at: NextField<T>) -> bool {
+        raw::load_next(at.0).is_some_and(raw::handled_marker)
+    }
+
+    /// Read the next non-message signal's tag and add the run before it to `mq_len`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:6320-6334 (erts_proc_sig_handle_incoming),
+    // OTP-29.1.1.
+    #[inline]
+    pub fn account_next_nm_sig(&mut self) -> Option<(NextField<T>, NodePtr<T>, usize)> {
+        let (field, sig) = self.next_nm_sig()?;
+        let tag = OwnedSignal::tag_of(sig);
+        let count = OwnedSignal::mlenoffs_of(sig);
+        debug_assert!(count >= 0);
+        raw::privq_inner_mut::<T>(self.qs.as_ptr()).len += count as usize;
+        Some((field, sig, tag))
+    }
+
+    /// Account the remaining message prefix at the end of a pass and reset its offset.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:7048-7088 (erts_proc_sig_handle_incoming),
+    // OTP-29.1.1.
+    #[inline]
+    pub fn account_message_run(&mut self) {
+        let q = self.q_mut();
+        let count = if let Some(sig) = (!q.nmsigs_next.is_null())
+            .then(|| raw::load_next(q.nmsigs_next).expect("nmsigs.next names a signal"))
+        {
+            let count = OwnedSignal::mlenoffs_of(sig);
+            OwnedSignal::set_mlenoffs_of(sig, 0);
+            count
+        } else {
+            std::mem::take(&mut q.mlenoffs)
+        };
+        debug_assert!(count >= 0);
+        raw::privq_inner_mut::<T>(self.qs.as_ptr()).len += count as usize;
+    }
+
+    /// Update the accounting offset for the current message run.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (inc_converted_msgs_len, handle_msg_tracing).
+    pub fn change_mlenoffs(&mut self, amount: isize) {
+        let q = self.q_mut();
+        if q.nmsigs_next.is_null() {
+            q.mlenoffs += amount;
+        } else {
+            let sig = raw::load_next(q.nmsigs_next).expect("nmsigs.next names a signal");
+            OwnedSignal::set_mlenoffs_of(sig, OwnedSignal::mlenoffs_of(sig) + amount);
+        }
+    }
+
+    /// Account one traced message before it is spliced into the inner queue.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_msg_tracing).
+    pub fn account_traced_message(&mut self) {
+        raw::privq_inner_mut::<T>(self.qs.as_ptr()).len += 1;
+    }
+
+    /// `remove_middleq_sig` when an external message cannot be decoded while being traced.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_msg_tracing).
+    pub fn remove_message(&mut self, field: NextField<T>) {
+        let q = self.q_mut();
+        let node = raw::load_next(field.0).expect("the message being traced");
+        let next = raw::next_field(node);
+        if q.cont_last == next {
+            q.cont_last = field.0;
+        }
+        if q.nmsigs_next == next {
+            q.nmsigs_next = field.0;
+        }
+        if q.nmsigs_last == next {
+            q.nmsigs_last = field.0;
+        }
+        let following = raw::take_next(node);
+        raw::store_next(field.0, following);
+        drop(raw::owned_signal(node));
+    }
+
+    /// Link a message at the former signal position.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (convert_to_msg, inc_converted_msgs_len).
+    pub fn insert_converted_message(
+        &mut self,
+        field: NextField<T>,
+        message: OwnedSignal<T>,
+        traced: bool,
+    ) {
+        let node = message.into_raw();
+        let next = raw::next_field(node);
+        let q = self.q_mut();
+        let following = raw::load_next(field.0);
+        raw::store_next(next, following);
+        raw::store_next(field.0, Some(node));
+        if q.cont_last == field.0 {
+            q.cont_last = next;
+        }
+        if q.nmsigs_next == field.0 {
+            q.nmsigs_next = next;
+        }
+        if q.nmsigs_last == field.0 {
+            q.nmsigs_last = next;
+        }
+        self.inc_converted_msgs_len(traced);
+    }
+
+    /// Convert the selected non-message signal in place and advance the cursor.
+    /// The signal must still be the one selected by `nmsigs.next`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:3856-3870
+    // (convert_prepared_sig_to_msg_attached), OTP-29.1.1.
+    #[inline]
+    pub fn convert_prepared_sig_to_msg(&mut self, sig: NodePtr<T>, traced: bool) {
+        let q = self.q_mut();
+        debug_assert_eq!(raw::load_next(q.nmsigs_next), Some(sig));
+        q.nmsigs_next = OwnedSignal::specific_of(sig);
+        OwnedSignal::set_tag_of(sig, sigtag::msg_tag(false));
+        self.inc_converted_msgs_len(traced);
+    }
+
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (inc_converted_msgs_len), OTP-29.1.1.
+    fn inc_converted_msgs_len(&mut self, traced: bool) {
+        if traced {
+            self.change_mlenoffs(1);
+        } else {
+            raw::privq_inner_mut::<T>(self.qs.as_ptr()).len += 1;
+        }
+    }
+
+    /// Advance `nmsigs.next` past a receive marker which enters the logical inner queue.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_RECV_MARK).
+    pub fn handle_recv_marker(&mut self, sig: NodePtr<T>, marker: &mut RecvMarker<T>) {
+        let q = self.q_mut();
+        let field = q.nmsigs_next;
+        debug_assert_eq!(raw::load_next(field), Some(sig));
+        marker.prev_next = field;
+        marker.in_msgq = 1;
+        q.nmsigs_next = OwnedSignal::specific_of(sig);
+    }
+
+    /// Finish a handling pass, clearing the non-message tail if the cursor is exhausted.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:7013, 7086, 7477
+    // (erts_proc_sig_handle_incoming, erts_proc_sig_handle_exit), OTP-29.1.1.
+    #[inline]
+    pub fn finish_non_messages(&mut self) -> bool {
+        let q = self.q_mut();
+        if !q.nmsigs_next.is_null() {
+            return false;
+        }
+        q.nmsigs_last = std::ptr::null_mut();
+        true
+    }
+
+    /// Splice the handled prefix of `cont` into the inner queue. The boundary is the first
+    /// untraced message, the next non-message signal, or `cont_last` at the end.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:6980-7112 (erts_proc_sig_handle_incoming,
+    // stop) and :5329-5340 (handle_process_info), OTP-29.1.1.
+    #[inline]
+    pub fn splice_to_inner(&mut self, traced: Option<NextField<T>>) {
+        let qs = self.qs.as_ptr();
+        let q = self.q_mut();
+        let cont = &raw mut q.cont;
+        let inner = raw::privq_inner_mut::<T>(qs);
+        if inner.save == cont {
+            inner.save = inner.last;
+        }
+        let boundary = match traced {
+            Some(field) => field.0,
+            None if !q.nmsigs_next.is_null() => q.nmsigs_next,
+            None => {
+                // erl_proc_sig_queue.c:7083-7112: the whole middle queue joins the inner
+                // queue and its last link already points to NULL.
+                if q.cont_last != cont {
+                    raw::set_marker_prev_next(q.cont, inner.last);
+                    raw::store_next(inner.last, q.cont);
+                    inner.last = q.cont_last;
+                    q.cont_last = cont;
+                    q.cont = None;
+                }
+                return;
+            }
+        };
+        if boundary == cont {
+            return;
+        }
+        raw::set_marker_prev_next(q.cont, inner.last);
+        raw::store_next(inner.last, q.cont);
+        inner.last = boundary;
+        q.cont = raw::load_next(boundary);
+        raw::store_next(boundary, None);
+        if q.nmsigs_next == boundary {
+            q.nmsigs_next = cont;
+        }
+        if q.nmsigs_last == boundary {
+            q.nmsigs_last = cont;
+        }
+        if q.cont.is_none() {
+            q.cont_last = cont;
+        }
+    }
+
+    /// Unlink the selected non-message signal, leaving its preceding run where it is. For
+    /// the first yield of an adjustment signal, its last marker takes the signal's place.
+    /// The signal must still be the one selected by `nmsigs.next`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (remove_nm_sig, remove_middleq_sig,
+    // insert_adj_msgq_yield_markers), OTP-29.1.1.
+    #[inline]
+    pub fn remove_nm_sig(
+        &mut self,
+        sig: NodePtr<T>,
+        last: Option<&mut RecvMarker<T>>,
+    ) -> OwnedSignal<T> {
+        let q = self.q_mut();
+        let field = q.nmsigs_next;
+        debug_assert_eq!(raw::load_next(field), Some(sig));
+        let next = raw::next_field(sig);
+        q.nmsigs_next = OwnedSignal::specific_of(sig);
+        let following = raw::load_next(next);
+        let link = if let Some(marker) = last {
+            let node = marker.signal().into_raw();
+            marker.prev_next = field;
+            marker.in_msgq = 1;
+            marker.in_sigq = 1;
+            raw::store_next(field, Some(node));
+            raw::next_field(node)
+        } else {
+            field
+        };
+        if q.cont_last == next {
+            q.cont_last = link;
+        }
+        if q.nmsigs_next == next {
+            q.nmsigs_next = link;
+        }
+        if q.nmsigs_last == next {
+            q.nmsigs_last = link;
+        }
+        raw::store_next(link, following);
+        raw::owned_signal(sig)
+    }
+
+    /// Link an allocated node at the end: `*cont_last = sig; cont_last = &sig->next`. A
+    /// non-message signal (a receive marker) is chained after `nmsigs.last` and takes the
+    /// trailing messages as its `mlenoffs`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:4324-4344 (recv_marker_insert: "Insert in
+    // (middle) signal queue"), OTP-29.1.1.
     #[inline]
     pub fn push_back_node(&mut self, signal: OwnedSignal<T>) {
+        let nmsig = arinsal_term::message::sigtag::is_signal(signal.tag());
         let node = signal.into_raw();
         let q = self.q_mut();
         debug_assert!(!q.cont_last.is_null(), "the middle queue is anchored");
+        if nmsig {
+            OwnedSignal::set_specific_of(node, std::ptr::null_mut());
+            if q.nmsigs_last.is_null() {
+                debug_assert!(q.nmsigs_next.is_null());
+                q.nmsigs_next = q.cont_last;
+            } else {
+                let lsig = raw::deref_field(q.nmsigs_last).expect("nmsigs.last names a signal");
+                debug_assert!(OwnedSignal::specific_of(lsig).is_null());
+                OwnedSignal::set_specific_of(lsig, q.cont_last);
+            }
+            q.nmsigs_last = q.cont_last;
+            OwnedSignal::set_mlenoffs_of(node, q.mlenoffs);
+            q.mlenoffs = 0;
+        } else {
+            q.mlenoffs += 1;
+        }
         raw::store_next(q.cont_last, Some(node));
         q.cont_last = raw::next_field(node);
     }
 
-    /// Restore a delayed signal at the front.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:420-430 (save_delayed_nm_signal:
-    // `sig->next = c_p->sig_qs.cont; c_p->sig_qs.cont = sig; if (cont_last == &cont)
-    // cont_last = &sig->next`), OTP-29.1.1.
-    pub fn push_front_node(&mut self, signal: OwnedSignal<T>) {
-        let node = signal.into_raw();
+    /// Restore delayed non-message signals at the front of the middle queue.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:394 (restore_delayed_nm_signals),
+    // OTP-29.1.1.
+    pub fn restore_delayed_nm_signals(&mut self, saved: &mut SavedNMSignals<T>) -> bool {
+        let Some(first) = saved.first.take() else {
+            return false;
+        };
+        let last = saved.last.take();
+        let lsig = match last {
+            None => first,
+            Some(node) => {
+                raw::load_next(raw::next_field(node)).expect("the delayed chain has a tail")
+            }
+        };
         let q = self.q_mut();
-        let first = q.cont.take();
-        raw::store_next(raw::next_field(node), first);
-        q.cont = Some(node);
-        if first.is_none() {
-            q.cont_last = raw::next_field(node);
+        let cont_field: *mut Option<NonNull<SignalNode<T>>> = &raw mut q.cont;
+        let last_next = raw::next_field(lsig);
+        raw::store_next(last_next, q.cont);
+        let next = if q.nmsigs_next == cont_field {
+            last_next
+        } else {
+            q.nmsigs_next
+        };
+        OwnedSignal::set_specific_of(lsig, next);
+        if q.nmsigs_last.is_null() {
+            q.nmsigs_last = match last {
+                None => cont_field,
+                Some(node) => raw::next_field(node),
+            };
+        } else if q.nmsigs_last == cont_field {
+            q.nmsigs_last = last_next;
         }
+        if q.cont.is_none() {
+            q.cont_last = last_next;
+        }
+        q.cont = Some(first);
+        q.nmsigs_next = cont_field;
+        true
     }
 
-    /// Unlink the first node; an emptied queue gets `cont_last = &cont` back.
+    /// Unlink the first node (remove_middleq_sig at `&cont`; for the first non-message signal
+    /// remove_nm_sig); an emptied queue gets `cont_last = &cont` back. A message taken out
+    /// leaves the offset of the non-message signal after it (or the trailing messages).
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:3745-3772 (remove_middleq_sig,
+    // remove_nm_sig), OTP-29.1.1.
     #[inline]
     fn pop_front_node(&mut self) -> Option<NonNull<SignalNode<T>>> {
         let q = self.q_mut();
-        let first = q.cont?;
-        let next = raw::take_next(first);
-        q.cont = next;
-        if next.is_none() {
-            q.cont_last = &raw mut q.cont;
+        let sig = q.cont?;
+        let cont_field: *mut Option<NonNull<SignalNode<T>>> = &raw mut q.cont;
+        let sig_next = raw::next_field(sig);
+        if arinsal_term::message::sigtag::is_signal(OwnedSignal::tag_of(sig)) {
+            if raw::handled_marker(sig) {
+                debug_assert_ne!(q.nmsigs_next, cont_field);
+            } else {
+                debug_assert_eq!(q.nmsigs_next, cont_field);
+                debug_assert_eq!(OwnedSignal::mlenoffs_of(sig), 0);
+                q.nmsigs_next = OwnedSignal::specific_of(sig);
+            }
+        } else if q.nmsigs_next.is_null() {
+            q.mlenoffs -= 1;
+        } else {
+            let nmsig = raw::deref_field(q.nmsigs_next).expect("nmsigs.next names a signal");
+            OwnedSignal::set_mlenoffs_of(nmsig, OwnedSignal::mlenoffs_of(nmsig) - 1);
         }
-        Some(first)
+        if q.cont_last == sig_next {
+            q.cont_last = cont_field;
+        }
+        if q.nmsigs_next == sig_next {
+            q.nmsigs_next = cont_field;
+        }
+        if q.nmsigs_last == sig_next {
+            q.nmsigs_last = cont_field;
+        }
+        if q.nmsigs_next.is_null() {
+            // The last non-message signal is gone (erts clears `nmsigs.last` when handling
+            // stops with no next non-message signal).
+            q.nmsigs_last = std::ptr::null_mut();
+        }
+        q.cont = raw::take_next(sig);
+        Some(sig)
     }
 
     /// Take the first signal out.
@@ -143,28 +523,79 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
         self.pop_front_node().map(raw::owned_signal)
     }
 
-    /// Splice the whole of `other` onto the end, leaving it empty (erts_proc_sig_fetch__:
-    /// `*sig_qs.cont_last = sig_inq.first; sig_qs.cont_last = sig_inq.last`).
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:1382-1383 and 1427-1428, OTP-29.1.1.
+    /// Splice the whole of `other` onto the end, leaving it empty, with its non-message chain
+    /// and message offsets. Returns whether the fetch needs to set `ERTS_PSFLG_SIG_Q`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:1366-1433 (erts_proc_sig_fetch__: the
+    // middle-queue branches), OTP-29.1.1.
     #[inline]
-    pub fn append(&mut self, other: &mut SignalQueue<T>) {
-        let Some((first, last)) = other.take_chain() else {
-            return;
+    pub fn append(&mut self, other: &mut SignalQueue<T>) -> bool {
+        let Some(first) = other.first_node() else {
+            return false;
         };
         let q = self.q_mut();
+        let set_sig_q = if other.nmsigs_next.is_null() {
+            q.mlenoffs += other.mlenoffs;
+            true
+        } else {
+            let nmsig = raw::load_next(other.nmsigs_next).expect("nmsigs.next names a signal");
+            OwnedSignal::set_mlenoffs_of(nmsig, OwnedSignal::mlenoffs_of(nmsig) + q.mlenoffs);
+            q.mlenoffs = other.mlenoffs;
+            let next = other.relink_head(other.nmsigs_next, q.cont_last);
+            let set_sig_q = q.nmsigs_last.is_null();
+            if set_sig_q {
+                debug_assert!(q.nmsigs_next.is_null());
+                q.nmsigs_next = next;
+            } else {
+                let sig = raw::deref_field(q.nmsigs_last).expect("nmsigs.last names a signal");
+                debug_assert!(OwnedSignal::specific_of(sig).is_null());
+                OwnedSignal::set_specific_of(sig, next);
+            }
+            q.nmsigs_last = other.relink_head(other.nmsigs_last, q.cont_last);
+            set_sig_q
+        };
         raw::store_next(q.cont_last, Some(first));
-        q.cont_last = raw::next_field(last);
+        q.cont_last = other.last;
+        other.reset();
+        set_sig_q
     }
 
     /// Free every signal, receive markers excepted (they belong to their block), and leave the
     /// queue empty and anchored.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_cleanup_queues), OTP-29.1.1.
     pub fn clear(&mut self) {
-        while let Some(node) = self.pop_front_node() {
-            if !RecvMarker::is_marker_node(node) {
-                drop(raw::owned_signal(node));
+        let q = self.q_mut();
+        let mut node = q.cont.take();
+        q.cont_last = &raw mut q.cont;
+        q.nmsigs_next = std::ptr::null_mut();
+        q.nmsigs_last = std::ptr::null_mut();
+        q.mlenoffs = 0;
+        while let Some(current) = node {
+            node = raw::take_next(current);
+            if !RecvMarker::is_marker_node(current) {
+                drop(raw::owned_signal(current));
             }
         }
+    }
+
+    /// The non-message chain from `sig_qs.nmsigs.next` through `specific.next`, and whether
+    /// `nmsigs.last` names its last signal.
+    #[cfg(test)]
+    pub(crate) fn nm_chain(&self) -> (Vec<NonNull<SignalNode<T>>>, bool) {
+        let q = self.q();
+        let (mut out, mut field, mut last) = (Vec::new(), q.nmsigs_next, std::ptr::null_mut());
+        while !field.is_null() {
+            let node = raw::deref_field(field).expect("a chained field names a signal");
+            out.push(node);
+            last = field;
+            field = OwnedSignal::specific_of(node);
+        }
+        (out, last == q.nmsigs_last)
+    }
+
+    /// `sig_qs.mlenoffs`.
+    #[cfg(test)]
+    pub(crate) fn mlenoffs(&self) -> isize {
+        self.q().mlenoffs
     }
 
     /// Signals first to last.

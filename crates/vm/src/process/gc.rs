@@ -168,44 +168,16 @@ impl Process {
     // erl_proc_sig_queue.h:1997 / .c:1332 (erts_proc_sig_fetch, erts_proc_sig_fetch__),
     // OTP-29.1.1.
     pub(super) fn fetch_outer_queue_for_gc(&mut self) {
-        if self.message_queue_data() != MessageQueueData::OnHeap {
+        if !self.gc_must_fetch_signals() {
             return;
         }
-        let queued = self.inbox.len();
-        let recv_traced = crate::trace::is_self_traced_fl(self, crate::trace::RECEIVE);
-        if self.probe_fetch_signals(recv_traced) {
-            self.fetched(queued);
-        }
+        self.probe_fetch_signals();
     }
 
     pub(super) fn sig_cont_message_mut(payload: &mut Payload<Message>) -> Option<&mut Message> {
         match payload {
-            Payload::Message(message) => Some(message),
+            Payload::Message(message, _) => Some(message),
             _ => None,
-        }
-    }
-
-    pub(super) fn message_words_before(&self) -> Option<i64> {
-        crate::proc_create::raw::erts_psd_get::<Vec<crate::trace_bp::ProcBpTrace>>(
-            &self.psd,
-            crate::proc_create::raw::ERTS_PSD_CALL_MEMORY_BP,
-        )
-        .is_some_and(|entries| !entries.is_empty())
-        .then(|| self.allocated_words(0))
-    }
-
-    pub(super) fn uncount_message_words(&mut self, allocated_before: Option<i64>) {
-        if let Some(allocated_before) = allocated_before
-            && crate::proc_create::raw::erts_psd_get::<Vec<crate::trace_bp::ProcBpTrace>>(
-                &self.psd,
-                crate::proc_create::raw::ERTS_PSD_CALL_MEMORY_BP,
-            )
-            .is_some_and(|entries| !entries.is_empty())
-        {
-            let delta = self.allocated_words(0) - allocated_before;
-            if delta > 0 {
-                crate::trace_bp::adjust_memory_break(self, -delta);
-            }
         }
     }
 }
