@@ -237,7 +237,7 @@ fn hashmap_from_pairs<H: HeapAlloc + ?Sized>(
         hxns.push(arinsal_term::HxNode::new(key, leaf, index));
     })?;
     leaves.finish_cells()?;
-    let mut random = || arinsal_sched::erts_sched_local_random(0);
+    let mut random = || arinsal_erts_process::sched_random::erts_sched_local_random(0);
     Ok(
         arinsal_term::hashmap_from_unsorted_array_with_random(&mut hxns, false, heap, &mut random)
             .expect("duplicates accepted"),

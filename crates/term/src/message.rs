@@ -1733,6 +1733,7 @@ mod tests {
 
     #[test]
     fn a_message_is_built_in_its_node_and_kept_as_a_fragment() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut node = OwnedSignal::with_heap_fragment(MSG, V(String::from("value")), 8);
         let term = {
             let mut fragment = node.heap_fragment().expect("inline fragment");
@@ -1789,6 +1790,7 @@ mod tests {
 
     #[test]
     fn a_host_node_read_in_place_is_replaced_by_an_allocated_one() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut host = Host {
             header: [0; NODE_HEADER_BYTES / 8],
             from: Term::small(5).unwrap(),
@@ -1818,6 +1820,7 @@ mod tests {
 
     #[test]
     fn a_fragment_that_is_full_refuses_more_words() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut node = OwnedSignal::with_heap_fragment(MSG, V(String::new()), 2);
         let mut fragment = node.heap_fragment().expect("inline fragment");
         assert!(fragment.alloc(2).is_some());
@@ -1827,6 +1830,7 @@ mod tests {
 
     #[test]
     fn an_unused_combined_fragment_releases_its_msg_block() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let node = OwnedSignal::with_heap_fragment(MSG, V(String::new()), 3);
         let (value, fragment) = node.split_fragment();
         assert_eq!(value, V(String::new()));

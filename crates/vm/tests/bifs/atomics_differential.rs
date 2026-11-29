@@ -171,12 +171,12 @@ fn reference_call(reference: &RefErl, function: &str, args: &[O]) -> O {
 }
 
 fn vm_call(beam: &[u8], function: &str, args: &[O]) -> O {
+    let mut vm = crate::common::node();
     let mut heap = ProcessHeap::with_words(150_000);
     let args = args
         .iter()
         .map(|arg| from_owned(arg, &mut heap).unwrap())
         .collect::<Vec<_>>();
-    let mut vm = crate::common::node();
     vm.load_bytes(beam).unwrap();
     let result = vm
         .eval_scheduled(MODULE, function, &args, 1)
@@ -219,6 +219,7 @@ fn atomics_operations_errors_and_info_match_otp() {
 #[test]
 fn counters_modes_values_errors_and_memory_match_otp() {
     let (reference, beam) = setup();
+    drop(crate::common::node());
     for mode in ["atomics", "write_concurrency"] {
         let args = [O::atom(mode)];
         assert_eq!(

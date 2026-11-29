@@ -3,7 +3,20 @@ use arinsal_etf::OwnedTerm;
 
 const SOURCE: &str = r#"
 -module(proc_max_heap_diff).
--export([run/0]).
+-export([run/0, flags/0]).
+
+flags() ->
+    Changed = #{size => 0, kill => false, error_logger => false,
+                include_shared_binaries => true},
+    _ = erlang:system_flag(max_heap_size, Changed),
+    Parent = self(),
+    Child = spawn(fun() -> Parent ! {self(), process_info(self(), max_heap_size)} end),
+    Inherited = receive {Child, Value} -> Value end,
+    Previous = process_flag(max_heap_size, 0),
+    FromSystem = process_info(self(), max_heap_size),
+    Extra = [{Key, Key} || Key <- lists:seq(1, 40)],
+    PreviousMap = process_flag(max_heap_size, maps:from_list([{size, 0}, {kill, true} | Extra])),
+    {Inherited, Previous, FromSystem, PreviousMap, process_info(self(), max_heap_size)}.
 
 run() -> [
     probe(Name, Fun, Wrap)
@@ -239,4 +252,29 @@ fn max_heap_kill_is_immediate_across_exit_paths() {
     }
     similar_asserts::assert_eq!(expected, CallResult::Ok(expected_reasons), "erts max heap");
     similar_asserts::assert_eq!(expected_arin, actual_owned, "Arinsal max heap");
+}
+
+#[test]
+fn max_heap_flags_follow_system_defaults_and_accept_large_maps() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping max heap flag differential");
+        return;
+    };
+    let beam = reference
+        .compile_named("proc_max_heap_diff", SOURCE, &[])
+        .expect("compile max heap flag differential");
+    reference
+        .load("proc_max_heap_diff", &beam)
+        .expect("load max heap flag differential");
+    let expected = reference.call("proc_max_heap_diff", "flags", &[]);
+
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam)
+        .expect("load max heap flag differential");
+    let actual = vm
+        .eval_scheduled("proc_max_heap_diff", "flags", &[], 2)
+        .expect("run max heap flag differential")
+        .term;
+
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual), "max heap flags");
 }

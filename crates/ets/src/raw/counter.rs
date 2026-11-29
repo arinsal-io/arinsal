@@ -1,14 +1,12 @@
 // Port of erts/emulator/beam/erl_db.c (do_update_counter), OTP-29.1.1.
 
-use crate::dbterm::Node;
 use crate::{
-    DbTerm, EtsError, Prefix, StoredTerm, TableOptions, db_add_counter, integer_is_negative,
+    DbTerm, DbUpdateTuple, EtsError, Prefix, TableOptions, db_add_counter, db_update_tuple,
+    integer_is_negative,
 };
 use arinsal_arith::big;
 use arinsal_term::raw::{Cons, Tuple};
-use arinsal_term::{
-    HeapAlloc, HeapReservation, Term, TermBuilder, VecHeap, copy_term, term_sequence,
-};
+use arinsal_term::{HeapAlloc, HeapReservation, Term, TermBuilder, copy_term};
 use std::cmp::Ordering;
 
 /// The operation list after the first `do_update_counter` pass validated its cells and tuples.
@@ -72,17 +70,16 @@ impl CounterOps {
 // (db_do_read_element, db_do_update_element, db_finalize_resize), OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn update_counter_record<P: Prefix, H: HeapAlloc>(
-    object: &mut DbTerm<P>,
+    (object, expanded): (&mut DbTerm<P>, &mut Option<DbUpdateTuple>),
     options: &TableOptions,
     operations: Term,
     return_list: bool,
     heap: &mut H,
-) -> Result<(Term, Option<isize>), EtsError> {
+) -> Result<Term, EtsError> {
     let tuple = object.tpl_ptr();
     debug_assert_eq!(object.term().tagged_word() & !7, tuple as u64);
     // SAFETY: a table record's allocation starts its term payload with the tuple header.
     let arity = (unsafe { tuple.read() } >> 6) as usize;
-    let mut expanded = None;
     let operations = CounterOps::verify(
         operations,
         options.keypos,
@@ -90,7 +87,7 @@ pub(crate) fn update_counter_record<P: Prefix, H: HeapAlloc>(
         #[inline(always)]
         |index| {
             if options.compressed {
-                return compressed_counter_field(object, &mut expanded, index);
+                return compressed_counter_field(object, expanded, index);
             }
             // SAFETY: verify checked this position against the tuple header before the read.
             Ok(unsafe { Term::from_raw_bits(tuple.add(index + 1).read()) })
@@ -110,7 +107,7 @@ pub(crate) fn update_counter_record<P: Prefix, H: HeapAlloc>(
         for operation in operations {
             let index = operation.index;
             let increment = operation.increment;
-            let old = match &expanded {
+            let old = match &*expanded {
                 Some((_, fields)) => fields[index],
                 // SAFETY: the same verified position is in the held, still-live tuple.
                 None => unsafe { Term::from_raw_bits(tuple.add(index + 1).read()) },
@@ -128,7 +125,7 @@ pub(crate) fn update_counter_record<P: Prefix, H: HeapAlloc>(
                 }
             }
 
-            if let Some((_, fields)) = &mut expanded {
+            if let Some((_, fields)) = expanded {
                 fields[index] = result;
             } else if old.word() & result.word() & 3 == 3 {
                 // SAFETY: the verified field belongs to the exclusively held tuple. Both
@@ -142,9 +139,9 @@ pub(crate) fn update_counter_record<P: Prefix, H: HeapAlloc>(
                 let written = object.overwrite_boxed_element(index, result);
                 debug_assert!(written);
             } else {
-                let (scratch, mut fields) = expand_counter_record(object)?;
+                let (scratch, mut fields) = db_update_tuple(object)?;
                 fields[index] = result;
-                expanded = Some((scratch, fields));
+                *expanded = Some((scratch, fields));
             }
 
             if let Some(results) = &mut results {
@@ -160,20 +157,7 @@ pub(crate) fn update_counter_record<P: Prefix, H: HeapAlloc>(
         result_heap.finish();
         result
     };
-    let resized = if let Some((mut scratch, fields)) = expanded {
-        let prefix_words = std::mem::offset_of!(Node<P>, data) / 8;
-        let old_words = object.db_size_words();
-        if options.compressed {
-            let tuple = TermBuilder::new(&mut scratch).tuple(&fields)?;
-            StoredTerm::overwrite_from_input(object, tuple, true, options.keypos, prefix_words)?;
-        } else {
-            StoredTerm::overwrite_counter_values(object, &fields, prefix_words)?;
-        }
-        Some(object.db_size_words() as isize - old_words as isize)
-    } else {
-        None
-    };
-    Ok((result, resized))
+    Ok(result)
 }
 
 /// `db_do_read_element` of a compressed record: the first compressed field expands the row.
@@ -181,7 +165,7 @@ pub(crate) fn update_counter_record<P: Prefix, H: HeapAlloc>(
 #[cold]
 fn compressed_counter_field<P: Prefix>(
     object: &mut DbTerm<P>,
-    expanded: &mut Option<(VecHeap, Vec<Term>)>,
+    expanded: &mut Option<DbUpdateTuple>,
     index: usize,
 ) -> Result<Term, EtsError> {
     if expanded.is_none()
@@ -190,22 +174,13 @@ fn compressed_counter_field<P: Prefix>(
             .get(index)
             .is_some_and(Option::is_some)
     {
-        *expanded = Some(expand_counter_record(object)?);
+        *expanded = Some(db_update_tuple(object)?);
     }
     Ok(match expanded {
         Some((_, fields)) => fields[index],
         // SAFETY: verify checked this position against the record's tuple header.
         None => unsafe { Term::from_raw_bits(object.tpl_ptr().add(index + 1).read()) },
     })
-}
-
-// Port of erts/emulator/beam/erl_db_util.c (db_alloc_tmp_uncompressed), OTP-29.1.1.
-#[cold]
-fn expand_counter_record(object: &StoredTerm) -> Result<(VecHeap, Vec<Term>), EtsError> {
-    let mut scratch = VecHeap::new();
-    let tuple = object.term_for_filter(&mut scratch)?;
-    let fields = term_sequence(tuple).expect("stored record is a tuple");
-    Ok((scratch, fields))
 }
 
 fn counter_integer_words(term: Term) -> Result<usize, EtsError> {

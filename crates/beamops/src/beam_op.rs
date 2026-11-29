@@ -715,6 +715,7 @@ impl<'a> BeamCodeReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use similar_asserts::assert_eq;
 
     #[test]
     fn freed_operations_are_reused_in_free_list_order() {
@@ -843,6 +844,7 @@ mod tests {
 
     #[test]
     fn the_byte_reader_equals_the_decoded_instruction_stream() {
+        arinsal_difftest::start_test_allocators();
         let Ok(output) = std::process::Command::new("erl")
             .args([
                 "-noshell",

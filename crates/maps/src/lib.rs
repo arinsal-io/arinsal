@@ -246,7 +246,7 @@ fn empty_flatmap<H: HeapAlloc + ?Sized>(heap: &mut H) -> Term {
 
 fn build_hamt<H: HeapAlloc + ?Sized>(pairs: &[(Term, Term)], heap: &mut H) -> Term {
     // Port of erts/emulator/beam/erl_map.c:712-759 (erts_hashmap_from_ks_and_vs_extra), OTP-29.1.1.
-    let mut random = || arinsal_sched::erts_sched_local_random(0);
+    let mut random = || arinsal_erts_process::sched_random::erts_sched_local_random(0);
     arinsal_term::build_hamt_from_unique_with_random(pairs, heap, &mut random)
 }
 // Port of erts/emulator/beam/erl_map.h:178-205 (HAMT headers), OTP-29.1.1.
@@ -1179,7 +1179,7 @@ fn hashmap_from_ks_and_vs_extra<H: HeapAlloc + ?Sized>(
     extra: Option<(Term, Term)>,
     heap: &mut H,
 ) -> MapResult<Term> {
-    let mut random = || arinsal_sched::erts_sched_local_random(0);
+    let mut random = || arinsal_erts_process::sched_random::erts_sched_local_random(0);
     Ok(arinsal_term::hashmap_from_ks_and_vs_extra_with_random(
         ks,
         vs,

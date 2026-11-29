@@ -629,7 +629,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         let state = self.set_enqueued_flags(state, set);
         drop(queue);
         if let Some(args) = later_op {
-            crate::erts_schedule_thr_prgr_later_cleanup_op_from_thread(
+            arinsal_drv::misc_aux_work::erts_schedule_thr_prgr_later_cleanup_op_from_thread(
                 args.func,
                 args.data,
                 args.lop,
@@ -796,7 +796,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         let state = self.set_enqueued_flags(state, set);
         drop(queue);
         if let Some(args) = later_op {
-            crate::erts_schedule_thr_prgr_later_cleanup_op_from_thread(
+            arinsal_drv::misc_aux_work::erts_schedule_thr_prgr_later_cleanup_op_from_thread(
                 args.func,
                 args.data,
                 args.lop,
@@ -1297,6 +1297,7 @@ mod tests {
     }
 
     fn test_progress() -> Progress {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         Progress(thr_progress::init(0, 0, 0))
     }
 
@@ -1372,6 +1373,7 @@ mod tests {
 
     #[test]
     fn in_queue_state_bits_follow_enqueue_and_fetch() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut input = Incoming::default();
         input.init_queue();
         let mut inner = SignalQueue::new_unbound();
@@ -1408,6 +1410,7 @@ mod tests {
 
     #[test]
     fn batch_order() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut input = Incoming::default();
         input.init_queue();
         let mut inner = SignalQueue::new_unbound();
@@ -1426,6 +1429,7 @@ mod tests {
 
     #[test]
     fn fetch_of_messages_splices_onto_the_message_queue() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut input = Incoming::<Val<i32>>::default();
         input.init_queue();
         let mut qs = TestMsgq::new();
@@ -1468,6 +1472,7 @@ mod tests {
 
     #[test]
     fn fetch_chains_non_message_signals_into_the_middle_queue() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut input = Incoming::<Val<i32>>::default();
         input.init_queue();
         let mut qs = TestMsgq::new();
@@ -1508,6 +1513,7 @@ mod tests {
 
     #[test]
     fn receive_fetch_keeps_the_lock_only_when_nothing_is_queued() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut input = Incoming::<Val<i32>>::default();
         input.init_queue();
         let mut qs = TestMsgq::new();
@@ -1548,6 +1554,7 @@ mod tests {
 
     #[test]
     fn concurrent_producers_keep_sender_order() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         let mut input = Arc::new(Incoming::default());

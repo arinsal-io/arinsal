@@ -510,6 +510,7 @@ mod tests {
 
     #[test]
     fn push_pop_and_append_keep_order_and_offsets() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut first = SignalQueue::new_unbound();
         first.init();
         let mut second = SignalQueue::new_unbound();
@@ -565,6 +566,7 @@ mod tests {
 
     #[test]
     fn dropping_a_queue_frees_its_values() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let counter = std::sync::Arc::new(());
         struct Counted(#[allow(dead_code)] std::sync::Arc<()>);
         impl SignalHost for Counted {

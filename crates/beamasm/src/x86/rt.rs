@@ -1567,6 +1567,7 @@ mod tests {
 
     #[test]
     fn plain_return_publishes_cursors() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut fixture = Fixture::new();
         let htop = fixture.header.htop;
         assert_eq!(fixture.enter(arinsal_x86_test_return), ExitReason::Returned);
@@ -1586,6 +1587,7 @@ mod tests {
 
     #[test]
     fn runtime_call_runs_on_runtime_stack() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut fixture = Fixture::new();
         assert_eq!(
             fixture.enter(arinsal_x86_test_runtime_call),
@@ -1604,6 +1606,7 @@ mod tests {
 
     #[test]
     fn jump_to_do_schedule_yields() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut fixture = Fixture::new();
         assert_eq!(
             fixture.enter(arinsal_x86_test_yield_jump),

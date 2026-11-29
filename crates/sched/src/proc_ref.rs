@@ -2,122 +2,35 @@
 //! release of the process table's reference once thread progress has passed.
 //!
 //! Port of erts/emulator/beam/erl_process.c (alloc_process takes the struct with
-//! `erts_alloc(ERTS_ALC_T_PROC)`, erts_free_proc gives it back), erl_process.h
-//! (erts_proc_inc_refc, erts_proc_dec_refc on `common.refc`) and erl_ptab.c
-//! (erts_ptab_delete_element hands the table's reference to release_process through
-//! erts_schedule_thr_prgr_later_cleanup_op), OTP-29.1.1. Every `unsafe` of the process lifetime is
-//! in this module.
+//! `erts_alloc_fnf(ERTS_ALC_T_PROC)`, erts_free_proc gives it back, and
+//! erts_continue_exit_process schedules the table's reference for later release) and
+//! erl_process_lock.h (erts_proc_inc_refc and erts_proc_dec_refc on `common.refc`), OTP-29.1.1.
 
 use super::{Event, Incoming, Pid, ProcShared, Process, SignalMessage, Task};
 use crate::ptab_slot::Progress;
-use arinsal_alloc::typed::{ErtsAlcType, fix_alloc_payload_at, fix_free_payload_at};
 use raw::ProcLockGuard;
 use std::any::TypeId;
 use std::marker::PhantomData;
-use std::mem::{ManuallyDrop, MaybeUninit};
+use std::mem::MaybeUninit;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicU32, Ordering, fence};
 
 pub(crate) mod raw;
-
-/// The fix_alloc block of one process: `common.refc` and the process. The owning allocator
-/// instance is read from the block's carrier on free, as erts does.
-struct ProcessBlock<T: Task> {
-    refc: AtomicUsize,
-    /// `common.u.release`: the table's later-op node, used after `erts_ptab_delete_element`.
-    later_op: crate::thr_progress::ErtsThrPrgrLaterOp,
-    process: Process<T>,
-}
 
 /// A counted reference to a process (erts `Process *` with a reference taken by
 /// erts_proc_inc_refc).
 #[repr(transparent)]
 pub struct ProcRef<T: Task> {
-    block: NonNull<ProcessBlock<T>>,
+    process: NonNull<Process<T>>,
 }
 
-// SAFETY: a `ProcRef` is a counted shared reference to a `Process<T>`, like `Arc<Process<T>>`:
-// the count is atomic and the process is only reached through `&Process<T>`, which may cross
-// threads because `Process<T>` is `Sync` and `Send`.
-unsafe impl<T: Task> Send for ProcRef<T> where Process<T>: Send + Sync {}
-// SAFETY: as for `Send`: shared access goes through `&Process<T>` only.
-unsafe impl<T: Task> Sync for ProcRef<T> where Process<T>: Send + Sync {}
-
 impl<T: Task> ProcRef<T> {
-    /// A new process struct with one reference, the caller's, holding the process `build`
-    /// returns, written once into the allocated block.
-    ///
-    /// Port of erts/emulator/beam/erl_process.c (alloc_process: `erts_alloc(ERTS_ALC_T_PROC)`
-    /// and `refc` 1), OTP-29.1.1.
-    pub(crate) fn new_with<C, R>(
-        alloc_ix: Option<usize>,
-        prepare: impl FnOnce() -> Option<C>,
-        build: impl FnOnce(&C) -> Process<T>,
-        init: impl FnOnce(&mut Process<T>, &C) -> R,
-    ) -> Option<(Self, R, C)> {
-        assert!(
-            std::mem::align_of::<ProcessBlock<T>>() <= std::mem::align_of::<u64>(),
-            "allocator blocks are word aligned"
-        );
-        // erts allocates the Process with the scheduler's own allocator instance (`esdp`); a
-        // caller that knows it passes it, any other caller looks the thread up.
-        let ix = alloc_ix.unwrap_or_else(arinsal_alloc::thread_alloc_ix);
-        let payload = fix_alloc_payload_at(
-            ix,
-            ErtsAlcType::PROC,
-            std::mem::size_of::<ProcessBlock<T>>(),
-        )
-        .expect("process struct allocation");
-        let block = NonNull::new(payload.cast::<ProcessBlock<T>>()).expect("allocated block");
-        let context = match prepare() {
-            Some(context) => context,
-            None => {
-                let _ = fix_free_payload_at(
-                    ErtsAlcType::PROC,
-                    payload,
-                    std::mem::size_of::<ProcessBlock<T>>(),
-                );
-                return None;
-            }
-        };
-        // SAFETY: `fix_alloc_at` returned a live, word-aligned block of
-        // `size_of::<ProcessBlock<T>>()` bytes that nothing else refers to, and the alignment of
-        // `ProcessBlock<T>` is at most a word (asserted above). `prepare` acquires the table lock
-        // and reserves the id only after this allocation, matching alloc_process; the process is
-        // initialized in the unpublished block and `init` has exclusive access before it escapes.
-        let result = unsafe {
-            let raw = block.as_ptr();
-            (&raw mut (*raw).refc).write(AtomicUsize::new(1));
-            (&raw mut (*raw).later_op).write(crate::thr_progress::ErtsThrPrgrLaterOp::new());
-            (&raw mut (*raw).process).write(build(&context));
-            init(&mut (*raw).process, &context)
-        };
-        Some((Self { block }, result, context))
-    }
-
-    fn block(&self) -> &ProcessBlock<T> {
-        // SAFETY: this reference is counted in `refc`, so the block is alive.
-        unsafe { self.block.as_ref() }
-    }
-
     /// Give up this value and keep its reference in the returned address, for a process table
     /// slot or a later operation.
     pub(crate) fn into_raw(self) -> *mut () {
-        let raw = self.block.as_ptr().cast();
+        let raw = self.process.as_ptr().cast();
         std::mem::forget(self);
         raw
-    }
-
-    /// Take back a reference given up by [`ProcRef::into_raw`].
-    ///
-    /// # Safety
-    ///
-    /// `raw` came from `ProcRef::<T>::into_raw` and its reference was not taken back before.
-    pub(crate) unsafe fn from_raw(raw: *mut ()) -> Self {
-        Self {
-            // SAFETY: `into_raw` returned a non-null block address, per the caller's contract.
-            block: unsafe { NonNull::new_unchecked(raw.cast()) },
-        }
     }
 
     /// Run `f` on the process in `slot` for a caller that is a managed thread: the slot's
@@ -134,29 +47,6 @@ impl<T: Task> ProcRef<T> {
     ) -> Option<R> {
         raw::with_slot_managed_word::<T, R>(base, pix, id, f)
     }
-
-    /// Run `f` on the process whose reference a table slot holds, without taking a reference.
-    ///
-    /// # Safety
-    ///
-    /// `raw` is the address in a slot that held it under the caller's thread progress delay:
-    /// the slot's reference is released only after thread progress, so the block outlives `f`.
-    pub(crate) unsafe fn with_borrowed<R>(raw: *mut (), f: impl FnOnce(&Self) -> R) -> R {
-        // SAFETY: per the caller's contract the block is alive for the call; `ManuallyDrop`
-        // keeps the borrowed value from giving back a reference it does not own.
-        let borrowed = ManuallyDrop::new(unsafe { Self::from_raw(raw) });
-        f(&borrowed)
-    }
-
-    /// Schedule `release_process` of the table's reference at `raw` after thread progress.
-    ///
-    /// Port of erts/emulator/beam/erl_ptab.c (`erts_ptab_delete_element`:
-    /// `erts_schedule_thr_prgr_later_cleanup_op(release_element, ptab_el, &ptab_el->u.release,
-    /// element_size)`), OTP-29.1.1.
-    /// `ptab->r.o.element_size` (`sizeof(Process)`).
-    pub(crate) const fn element_size() -> usize {
-        std::mem::size_of::<ProcessBlock<T>>()
-    }
 }
 
 /// `Process *` without a reference of its own: what a normal run queue entry and
@@ -170,7 +60,7 @@ impl<T: Task> ProcRef<T> {
 /// OTP-29.1.1.
 #[repr(transparent)]
 pub(crate) struct ProcPtr<T: Task> {
-    block: NonNull<ProcessBlock<T>>,
+    process: NonNull<Process<T>>,
 }
 
 impl<T: Task> Clone for ProcPtr<T> {
@@ -181,17 +71,12 @@ impl<T: Task> Clone for ProcPtr<T> {
 
 impl<T: Task> Copy for ProcPtr<T> {}
 
-// SAFETY: as for `ProcRef`: shared access goes through `&Process<T>` only.
-unsafe impl<T: Task> Send for ProcPtr<T> where Process<T>: Send + Sync {}
-// SAFETY: as for `Send`.
-unsafe impl<T: Task> Sync for ProcPtr<T> where Process<T>: Send + Sync {}
-
 impl<T: Task> ProcPtr<T> {
     /// The bare pointer of `process`; no reference is taken.
     #[inline(always)]
     pub(crate) fn of(process: &ProcRef<T>) -> Self {
         Self {
-            block: process.block,
+            process: process.process,
         }
     }
 
@@ -201,9 +86,9 @@ impl<T: Task> ProcPtr<T> {
         (*self).clone()
     }
 
-    /// The block address, for an intrusive run queue node.
+    /// The process address, for an intrusive run queue node.
     pub(crate) fn into_raw(self) -> *mut () {
-        self.block.as_ptr().cast()
+        self.process.as_ptr().cast()
     }
 
     /// Take over the reference `erts_proc_exit_free` took for the real entry of a process that
@@ -212,7 +97,9 @@ impl<T: Task> ProcPtr<T> {
     /// Only that dequeue calls this, once per such reference: the `IN_RUNQ` bit the exit saw
     /// is cleared by exactly that dequeue.
     pub(crate) fn adopt_exit_refc(self) -> ProcRef<T> {
-        ProcRef { block: self.block }
+        ProcRef {
+            process: self.process,
+        }
     }
 
     /// Take over the `erts_proc_inc_refc` the enqueuer took for an entry of a dirty run queue
@@ -221,47 +108,31 @@ impl<T: Task> ProcPtr<T> {
     /// (:10164 `if (!is_normal_sched) erts_proc_dec_refc(p)`). Only that dequeue calls this,
     /// once per entry.
     pub(crate) fn adopt_dirty_runq_refc(self) -> ProcRef<T> {
-        ProcRef { block: self.block }
-    }
-}
-
-impl<T: Task> std::ops::Deref for ProcPtr<T> {
-    type Target = ProcRef<T>;
-
-    #[inline(always)]
-    fn deref(&self) -> &ProcRef<T> {
-        // SAFETY: both types are `repr(transparent)` over the same block pointer; the borrowed
-        // `ProcRef` is never dropped (it is behind `&`), so no reference is given back. The
-        // block is alive while the pointer is used (see the type's documentation).
-        unsafe { &*std::ptr::from_ref(self).cast::<ProcRef<T>>() }
+        ProcRef {
+            process: self.process,
+        }
     }
 }
 
 impl<T: Task> Clone for ProcRef<T> {
-    /// Port of erts/emulator/beam/erl_process.h (erts_proc_inc_refc), OTP-29.1.1.
+    /// Port of erts/emulator/beam/erl_process_lock.h (erts_proc_inc_refc), OTP-29.1.1.
     fn clone(&self) -> Self {
-        self.block().refc.fetch_add(1, Ordering::Relaxed);
-        Self { block: self.block }
+        self.refc.fetch_add(1, Ordering::Relaxed);
+        Self {
+            process: self.process,
+        }
     }
 }
 
 impl<T: Task> Drop for ProcRef<T> {
-    /// Port of erts/emulator/beam/erl_process.h (erts_proc_dec_refc frees the struct with
+    /// Port of erts/emulator/beam/erl_process_lock.h (erts_proc_dec_refc frees the struct with
     /// erts_free_proc when the count reaches zero), OTP-29.1.1.
     fn drop(&mut self) {
-        if self.block().refc.fetch_sub(1, Ordering::Release) != 1 {
+        if self.refc.fetch_sub(1, Ordering::Release) != 1 {
             return;
         }
         fence(Ordering::Acquire);
         raw::erts_free_proc(self);
-    }
-}
-
-impl<T: Task> std::ops::Deref for ProcRef<T> {
-    type Target = Process<T>;
-
-    fn deref(&self) -> &Process<T> {
-        &self.block().process
     }
 }
 
@@ -296,17 +167,6 @@ impl ErasedProcPtr {
         // SAFETY: the type matches, and the table's reference outlives the creator's use (the
         // child cannot exit while the creator holds its main lock, or before it schedules it).
         Some(unsafe { ProcRef::with_borrowed(self.raw, f) })
-    }
-
-    /// The pointer as a `ProcPtr<T>`, if the process type is `T`.
-    pub(crate) fn downcast<T: Task>(&self) -> Option<ProcPtr<T>> {
-        if self.type_id != TypeId::of::<T>() {
-            return None;
-        }
-        Some(ProcPtr {
-            // SAFETY: `of` stored a non-null block address of this type.
-            block: unsafe { NonNull::new_unchecked(self.raw.cast()) },
-        })
     }
 }
 
@@ -357,22 +217,22 @@ impl<M: SignalMessage> SignalProbe<M> {
             timer: NonNull::from(&process.rtimer),
             progress: NonNull::from(progress),
             shared: NonNull::from(&process.shared),
-            process: process.block.cast(),
+            process: process.process.cast(),
             type_id: TypeId::of::<T>(),
         }
     }
 
     /// The process struct (`c_p`) this probe points into; its task type is `T`.
     pub(crate) fn process<T: Task<Message = M>>(&self) -> &Process<T> {
-        &self.field(self.process_ptr::<T>().block).process
+        self.field(self.process_ptr::<T>().process)
     }
 
-    /// The process block named by this probe, borrowed without taking a reference.
+    /// The process named by this probe, borrowed without taking a reference.
     #[inline(always)]
     pub(crate) fn process_ptr<T: Task<Message = M>>(&self) -> ProcPtr<T> {
         assert_eq!(self.type_id, TypeId::of::<T>());
         ProcPtr {
-            block: self.process.cast(),
+            process: self.process.cast(),
         }
     }
 

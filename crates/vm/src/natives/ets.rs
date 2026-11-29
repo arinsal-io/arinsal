@@ -1580,7 +1580,11 @@ pub(crate) fn ets_match_spec_run_r(
 // Port of erts/emulator/beam/erl_db.c (handle_lacking_permission,
 // ets_insert_2_list_continuation), OTP-29.1.1.
 #[cold]
-fn continue_busy_table(process: &mut Process, table: &mut Table, group: usize) -> bool {
+fn continue_busy_table(
+    process: &mut Process,
+    table: &mut arinsal_ets::TableWriteGuard<'_, Table>,
+    group: usize,
+) -> bool {
     let initial = process.heap.abi.fcalls.max(0) as isize;
     let mut reds = initial;
     let finished = table.continue_busy(&mut reds, group);
@@ -1723,7 +1727,7 @@ pub(crate) fn fix_table(process: &mut Process, table: &Table, caller: Term) -> R
         ])
         .map_err(|_| system_limit())?;
     let monotonic_time = TermBuilder::new(&mut heap)
-        .int_from_i128(arinsal_sched::erl_time_sup::monotonic_time_nanos());
+        .int_from_i128(arinsal_erts_process::erl_time_sup::monotonic_time_nanos());
     with_current_fixed_tables(process, |fixations, process| {
         let inserted = table
             .fix_table_for_at(caller, system_time, monotonic_time, fixations)
@@ -1858,7 +1862,7 @@ fn ets_select(
 // db_select_count_hash, select_chunk_on_loop_ended, on_simple_trap), OTP-29.1.1.
 fn db_select_hash(
     process: &mut Process,
-    table: &Table,
+    table: &TableReadGuard<'_, Table>,
     target: Term,
     context: &select_chunk::HashSelectContext,
     count: bool,
@@ -2101,13 +2105,7 @@ pub(crate) fn ets_select_modify(
         process,
         target,
         group,
-        |shared, group| {
-            if shared.options().is_fine_locked_hash() {
-                TableGuard::Read(shared.read_at(group))
-            } else {
-                TableGuard::Write(shared.write())
-            }
-        },
+        db_lock_write_rec,
         |table, process| {
             Ok((|| {
                 if operation == SelectModify::Replace && table.options.table_type == TableType::Bag
@@ -2203,6 +2201,9 @@ pub(crate) fn ets_select_modify(
                         Ok::<_, VmError>((end, changed))
                     })();
                     if local_fix {
+                        let TableGuard::Read(table) = table else {
+                            unreachable!("unsafe hash iteration holds the shared table lock");
+                        };
                         table.local_unfix_hash();
                     }
                     let (end, changed) = cycle?;
@@ -2214,9 +2215,15 @@ pub(crate) fn ets_select_modify(
                         false,
                     )
                 } else {
-                    let (end, end_condition) = table
-                        .tree_modify_cycle(&program, operation, tree_after)
-                        .map_err(|error| err(&mut process.heap, error))?;
+                    let (end, end_condition) = match table {
+                        TableGuard::Read(table) => {
+                            table.tree_modify_cycle_shared(&program, operation, tree_after)
+                        }
+                        TableGuard::Write(table) => {
+                            table.tree_modify_cycle(&program, operation, tree_after)
+                        }
+                    }
+                    .map_err(|error| err(&mut process.heap, error))?;
                     let changed = end.changed;
                     (
                         end.resume_key.map(ScanPosition::After),

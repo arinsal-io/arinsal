@@ -1,5 +1,6 @@
 use arinsal_difftest::{CallOptions, CallResult, RefErl};
 use arinsal_etf::{EncodeOptions, OwnedTerm, decode, encode};
+use similar_asserts::assert_eq;
 
 #[test]
 fn aux_work_debug_wait_returns_after_scheduler_auxiliary_work() {
@@ -54,6 +55,114 @@ fn aux_work_allocator_replies_match_erts_shapes() {
     let actual = vm
         .eval_scheduled("aux_work_allocator", "run", &[], 2)
         .unwrap();
+    let canonical = decode(&encode(&actual.term, EncodeOptions::default())).unwrap();
+    assert_eq!(expected, CallResult::Ok(canonical));
+}
+
+const ALLOC_INFO_SOURCE: &str = r#"
+    -module(aux_work_alloc_info).
+    -export([dispatch/0, shapes/1]).
+
+    dispatch() ->
+        process_flag(scheduler, 1),
+        Ref = make_ref(),
+        Names = [temp_alloc, sys_alloc, test_alloc],
+        Accepted = erlang:system_info({allocator, Ref, Names}),
+        Replies = lists:sort(collect(Ref, erts_internal:no_aux_work_threads() - 1)),
+        Sizes = erlang:system_info({allocator_sizes, sys_alloc}),
+        Trapped = erlang:system_info({allocator, Names}),
+        Invalid = [query(S) || S <- [{allocator, unknown_round4_alloc}, {allocator, 42},
+                  {allocator, []}, {allocator, Ref, [sys_alloc, sys_alloc]},
+                  {allocator, Ref, [sys_alloc, 42]}, {allocator, Ref, [sys_alloc | bad_tail]},
+                  {allocator, not_a_ref, [sys_alloc]}, {allocator, Ref, []}]],
+        {Accepted, Replies, Sizes,
+         [{A, instances(A, Infos, [])} || {A, Infos} <- Trapped], Invalid}.
+
+    collect(_Ref, 0) -> [];
+    collect(Ref, N) ->
+        receive
+            {Ref, Ix, Data} -> [{Ix, [entry_shape(E) || E <- Data]} | collect(Ref, N-1)]
+        after 5000 -> error({allocator_replies_missing, N})
+        end.
+
+    entry_shape({A, Ix, Info}) -> {A, Ix, shape(A, Info)};
+    entry_shape({A, false}) -> {A, false}.
+
+    query(S) ->
+        try erlang:system_info(S) of Result -> Result
+        catch error:Reason -> Reason
+        end.
+
+    shapes(IsOtp) ->
+        Names = erlang:system_info(alloc_util_allocators) ++ [mseg_alloc, sys_alloc, alloc_util],
+        [{A, instances(A, erlang:system_info({allocator, A}), deferred(A, IsOtp))} || A <- Names].
+
+    %% ALLOC-FIX-TYPES-1 is the only exception to comparing all section keys.
+    deferred(fix_alloc, true) ->
+        [receive_marker_block, nsched_magic_ref_entry, nsched_pid_ref_entry,
+         process_signal_queue_buffers, driver_select_data_state, enif_select_data_state];
+    deferred(_, _) -> [].
+
+    instances(_A, false, _) -> false;
+    instances(A, Infos, Deferred) ->
+        lists:map(fun({instance, Ix, Info}) ->
+            {instance, Ix, [section(A, S, Deferred) || S <- Info]}
+        end, Infos).
+
+    section(A, {fix_types, Types}, Deferred) ->
+        {fix_types, shape(A, lists:filter(
+            fun(T) -> not lists:member(element(1, T), Deferred) end, Types))};
+    section(A, Section, _) -> shape(A, Section).
+
+    %% The entries in a blocks list depend on the observed allocation history.
+    %% Check each live entry's keys and tuple arities before comparing its enclosing section.
+    shape(A, {blocks, Blocks}) ->
+        lists:foreach(fun
+            ({A0, [{count, N, NM, NE}, {size, B, BM, BE}]})
+                    when A0 =:= A, is_integer(N), is_integer(NM), is_integer(NE),
+                         is_integer(B), is_integer(BM), is_integer(BE) -> ok;
+            ({A0, [{count, N}, {size, B}]})
+                    when A0 =:= A, is_integer(N), is_integer(B) -> ok;
+            (Other) -> error({unexpected_allocator_blocks, A, Other})
+        end, Blocks),
+        {blocks, allocation_history};
+    shape(A, T) when is_tuple(T) -> list_to_tuple([shape(A, E) || E <- tuple_to_list(T)]);
+    shape(A, [H|T]) -> [shape(A, H)|shape(A, T)];
+    shape(_A, N) when is_number(N) -> number;
+    shape(_A, T) -> T.
+"#;
+
+#[test]
+fn aux_work_allocator_dispatch_matches_erts() {
+    alloc_info_differential("dispatch", &[], &[]);
+}
+
+#[test]
+fn aux_work_allocator_full_info_shapes_match_erts() {
+    alloc_info_differential(
+        "shapes",
+        &[OwnedTerm::Atom("true".into())],
+        &[arinsal_term::Term::atom(arinsal_term::atoms::FALSE)],
+    );
+}
+
+fn alloc_info_differential(function: &str, erl_args: &[OwnedTerm], args: &[arinsal_term::Term]) {
+    let Ok(reference) = RefErl::start_with_erl_args(&["+S", "2:2"]) else {
+        eprintln!("erl unavailable; skipping allocator info differential");
+        return;
+    };
+    let module = "aux_work_alloc_info";
+    let beam = reference
+        .compile_named(module, ALLOC_INFO_SOURCE, &[])
+        .unwrap();
+    reference.load(module, &beam).unwrap();
+    let expected = reference.call(module, function, erl_args);
+    assert!(matches!(expected, CallResult::Ok(_)), "{expected:?}");
+
+    arinsal_vm::Vm::request_eval_plus_s(2);
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam).unwrap();
+    let actual = vm.eval_scheduled(module, function, args, 2).unwrap();
     let canonical = decode(&encode(&actual.term, EncodeOptions::default())).unwrap();
     assert_eq!(expected, CallResult::Ok(canonical));
 }

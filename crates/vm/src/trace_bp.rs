@@ -265,7 +265,7 @@ impl TimemInner {
 
 impl Default for TimemTrace {
     fn default() -> Self {
-        let normal_schedulers = arinsal_sched::current_normal_scheduler_count()
+        let normal_schedulers = arinsal_erts_process::current_normal_scheduler_count()
             .unwrap_or(1)
             .max(1);
         Self {
@@ -280,7 +280,7 @@ impl TimemTrace {
     /// The bucket map of the calling scheduler; dirty schedulers share the last map.
     // Port of erts/emulator/beam/beam_bp.c (acquire_bp_sched_ix, release_bp_sched_ix), OTP-29.1.1.
     fn shard(&self) -> &Mutex<TimemInner> {
-        let ix = arinsal_sched::current_normal_scheduler().unwrap_or(self.shards.len() - 1);
+        let ix = arinsal_erts_process::current_normal_scheduler().unwrap_or(self.shards.len() - 1);
         &self.shards[ix]
     }
 
@@ -1873,7 +1873,7 @@ pub(crate) fn call_trace_return(
                 let pbt = &pbt_list(process, false).expect("call time slot initialized")[pbt_index];
                 (pbt.ci, pbt.accumulator)
             };
-            let time = arinsal_sched::erl_time_sup::monotonic_time_raw_nanos();
+            let time = arinsal_erts_process::erl_time_sup::monotonic_time_raw_nanos();
             // Might have been removed by trace_pattern(false).
             if let Some(bdt) = ci.and_then(|ci| timem_break(process, session, ci, false)) {
                 bdt.accum(pid, 0, time - accumulator);
@@ -1908,7 +1908,7 @@ pub(crate) fn call_trace_return(
 /// accounting.
 // Port of erts/emulator/beam/beam_bp.c:2017-2073 (erts_schedule_time_break), OTP-29.1.1.
 pub(crate) fn schedule_time_break(process: &mut Process, pid: Pid, out: bool) {
-    let now = arinsal_sched::erl_time_sup::monotonic_time_raw_nanos();
+    let now = arinsal_erts_process::erl_time_sup::monotonic_time_raw_nanos();
     let entries = pbt_list(process, false).map_or_else(Vec::new, |entries| entries.clone());
     if out {
         // When a process is scheduled out, add its delta to the previous breakpoint.

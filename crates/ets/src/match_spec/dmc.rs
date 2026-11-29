@@ -422,7 +422,7 @@ fn const_value(term: Term, heap: &mut VecHeap) -> DmcResult<Term> {
             for (key, value) in map_pairs(term)? {
                 pairs.push((const_value(key, heap)?, const_value(value, heap)?));
             }
-            let mut random = || arinsal_sched::erts_sched_local_random(0);
+            let mut random = || arinsal_erts_process::sched_random::erts_sched_local_random(0);
             Ok(TermBuilder::new(heap).flatmap_from_pairs_with_random(&pairs, &mut random)?)
         }
         _ => Ok(term),
@@ -1463,7 +1463,7 @@ fn match_compact(
                 for (key, value) in map_pairs(term)? {
                     pairs.push((rewrite(key, map, heap)?, rewrite(value, map, heap)?));
                 }
-                let mut random = || arinsal_sched::erts_sched_local_random(0);
+                let mut random = || arinsal_erts_process::sched_random::erts_sched_local_random(0);
                 TermBuilder::new(heap).flatmap_from_pairs_with_random(&pairs, &mut random)?
             }
             _ => term,

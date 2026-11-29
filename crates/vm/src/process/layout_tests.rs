@@ -124,6 +124,7 @@ fn post_bif_result_root_survives_collection_in_the_fast_arm() {
 
 #[test]
 fn trace_frame_kinds_round_trip_through_their_return_addresses() {
+    arinsal_difftest::start_test_allocators();
     crate::beam_jit_main::beamasm_init();
     use crate::trace::TraceFrameKind;
     for kind in [
@@ -141,7 +142,6 @@ fn trace_frame_kinds_round_trip_through_their_return_addresses() {
 fn check_process_code_sees_the_function_of_a_return_trace_frame() {
     // A return trace frame names its traced function by a pc in it (erts `&mfa`); a purge of
     // that code has to find it.
-    crate::beam_jit_main::beamasm_init();
     let mut process = Process::new(crate::boot::test_runtime());
     arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
     let range = (0x4000_usize, 0x5000_usize);
@@ -336,6 +336,7 @@ fn process_state_word_offset_is_a_single_load_from_c_p() {
 /// `ldr x, [c_p, #imm]` (unsigned scaled immediate: up to 4095 * 8).
 #[test]
 fn sig_qs_fields_are_at_their_exported_offsets() {
+    arinsal_difftest::start_test_allocators();
     let mut qs = Box::<arinsal_term::ErtsSignalPrivQueues>::default();
     let mut queue = super::MessageQueue::default();
     queue.entries.bind(&mut qs);

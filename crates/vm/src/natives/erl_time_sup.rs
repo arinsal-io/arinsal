@@ -22,6 +22,7 @@ fn convert_time_unit_export() -> &'static arinsal_term::ExportEntry {
         .expect("convert_time_unit export initialized by erl_init")
 }
 use arinsal_beamasm::ProcessHeader;
+use arinsal_erts_process::erl_time_sup;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, atoms, global_atoms, tuple2_at, tuple3_at};
 use libc::{time_t, tm};
@@ -104,8 +105,7 @@ fn convert_native(
     offset_multiplier: i8,
 ) -> Result<Term, VmError> {
     let external_value = value
-        + i128::from(offset_multiplier)
-            * i128::from(arinsal_sched::erl_time_sup::MONOTONIC_TIME_START_EXTERNAL);
+        + i128::from(offset_multiplier) * i128::from(erl_time_sup::MONOTONIC_TIME_START_EXTERNAL);
     if value < 0 || atom_name(unit) == Some("perf_counter") {
         let native = Term::small(NATIVE as i64).ok_or_else(system_limit)?;
         let value = integer(process, external_value);
@@ -117,7 +117,7 @@ fn convert_native(
     if let Some(frequency) = known_unit(unit) {
         let result = value * frequency / NATIVE;
         let offset = i128::from(offset_multiplier)
-            * i128::from(arinsal_sched::erl_time_sup::MONOTONIC_TIME_START_EXTERNAL)
+            * i128::from(erl_time_sup::MONOTONIC_TIME_START_EXTERNAL)
             * frequency
             / NATIVE;
         return Ok(integer(process, result + offset));
@@ -133,7 +133,7 @@ fn convert_native(
         let frequency = frequency.to_i128().ok_or_else(badarg)?;
         let result = value * frequency / NATIVE;
         let offset = i128::from(offset_multiplier)
-            * i128::from(arinsal_sched::erl_time_sup::MONOTONIC_TIME_START_EXTERNAL)
+            * i128::from(erl_time_sup::MONOTONIC_TIME_START_EXTERNAL)
             * frequency
             / NATIVE;
         return Ok(integer(process, result + offset));
@@ -149,15 +149,15 @@ fn convert_native(
 
 // Port of erts/emulator/beam/erl_time_sup.c (get_time), OTP-29.1.1.
 fn monotonic_nanos() -> i128 {
-    arinsal_sched::erl_time_sup::monotonic_time_nanos()
+    erl_time_sup::monotonic_time_nanos()
 }
 
 fn raw_monotonic_nanos() -> i128 {
-    i128::from(arinsal_sched::erl_time_sup::monotonic_time_raw_nanos())
+    i128::from(erl_time_sup::monotonic_time_raw_nanos())
 }
 
 fn raw_time_offset_nanos() -> Result<i128, VmError> {
-    arinsal_sched::erl_time_sup::time_offset_raw_nanos().ok_or_else(system_limit)
+    erl_time_sup::time_offset_raw_nanos().ok_or_else(system_limit)
 }
 
 // Port of erts/emulator/beam/erl_time_sup.c (get_sys_now), OTP-29.1.1.
@@ -199,7 +199,7 @@ pub(crate) extern "C" fn monotonic_time_0(c_p: *mut ProcessHeader, _reg: *mut u6
 pub(crate) extern "C" fn monotonic_time_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     let [unit] = bif_args::<1>(reg);
     call(c_p, i, |process| {
-        let raw = i128::from(arinsal_sched::erl_time_sup::monotonic_time_raw_nanos());
+        let raw = i128::from(erl_time_sup::monotonic_time_raw_nanos());
         convert_native(process, raw, unit, 1)
     })
 }
@@ -276,8 +276,8 @@ pub(crate) extern "C" fn perf_counter_unit_0(
 // Port of erts/emulator/beam/erl_time_sup.c (time_offset_0), OTP-29.1.1.
 pub(crate) extern "C" fn time_offset_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
     call(c_p, i, |process| {
-        let offset = raw_time_offset_nanos()?
-            - i128::from(arinsal_sched::erl_time_sup::MONOTONIC_TIME_START_EXTERNAL);
+        let offset =
+            raw_time_offset_nanos()? - i128::from(erl_time_sup::MONOTONIC_TIME_START_EXTERNAL);
         Ok(integer(process, offset))
     })
 }
@@ -324,7 +324,7 @@ pub(crate) extern "C" fn os_timestamp_0(c_p: *mut ProcessHeader, _reg: *mut u64,
 }
 
 pub(crate) fn now_tuple(process: &mut Process) -> Result<Term, VmError> {
-    let micros = arinsal_sched::erl_time_sup::next_now_micros().ok_or_else(system_limit)?;
+    let micros = erl_time_sup::next_now_micros().ok_or_else(system_limit)?;
     timestamp_tuple(process, i128::from(micros))
 }
 

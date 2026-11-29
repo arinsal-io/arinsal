@@ -123,6 +123,7 @@ fn canon(term: &OwnedTerm) -> OwnedTerm {
 }
 
 fn run_arinsal(against: &OwnedTerm, spec: &OwnedTerm, dialect: MatchDialect) -> OwnedTerm {
+    arinsal_difftest::start_nif_test_scheduler();
     let mut heap = VecHeap::new();
     let against = from_owned(against, &mut heap).unwrap();
     let spec = from_owned(spec, &mut heap).unwrap();

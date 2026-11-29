@@ -12,7 +12,6 @@
 pub(crate) mod raw;
 
 use crate::process::Message;
-use crate::signals::reference;
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::OwnedTerm;
@@ -148,14 +147,13 @@ fn bif_timer(process: &mut Process, args: &[Term], wrap: bool) -> Result<Term, V
                 &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
                 ref_words,
             );
-            let refn = arinsal_sched::unique::ordinary_ref_key(ref_words);
             // The timeout tuple is the timer's queued message, so expiry enqueues it as it is.
             let message = if wrap {
                 raw::copy_timeout_tuple(reference, message)?
             } else {
                 Message::copy_from_timer(message)?
             };
-            ctx.setup_bif_timer(receiver, deadline, message, refn);
+            ctx.setup_bif_timer(receiver, deadline, message, ref_words);
             Ok(reference)
         })
     })
@@ -182,10 +180,7 @@ fn access_bif_timer(
 ) -> Result<Term, VmError> {
     // `is_not_internal_ref(tref)`: a ref of another node names no timer, whatever its
     // numbers.
-    let Some(refn) = tref
-        .local_ref_numbers()
-        .map(arinsal_sched::unique::ordinary_ref_key)
-    else {
+    let Some(refn) = tref.local_ref_numbers() else {
         // `is_not_ref(tref)` is badarg.
         if !matches!(to_owned(tref), Ok(OwnedTerm::Ref { .. })) {
             return Err(badarg());
@@ -223,17 +218,22 @@ fn access_bif_timer(
     let mut request = Box::new(BifTimerRequest {
         pid: me,
         trefn: refn,
-        rrefn: None,
-        cancel,
-        asynchronous,
-        info,
+        rrefn: [0; 3],
+        flags: (u32::from(asynchronous) * BTM_REQ_FLG_ASYNC)
+            | (u32::from(cancel) * BTM_REQ_FLG_CANCEL)
+            | (u32::from(info) * BTM_REQ_FLG_INFO),
     });
     let result = if asynchronous {
         Ok(Term::atom(atoms::OK))
     } else {
-        let id = process.next_ref();
-        request.rrefn = Some(id);
-        let rref = reference(process, id);
+        request.rrefn = arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
+            esdp.erts_sched_make_ref_in_array()
+        })
+        .ok_or_else(no_scheduler)?;
+        let rref = Term::local_ref(
+            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
+            request.rrefn,
+        );
         // erts_msgq_set_save_end: no message with `rref` can be in the queue yet.
         process.msgq_set_save_end();
         Err(VmError::TrapExport(crate::ExportTrap::new(
@@ -245,16 +245,19 @@ fn access_bif_timer(
     result
 }
 
+const BTM_REQ_FLG_ASYNC: u32 = 1 << 0;
+const BTM_REQ_FLG_CANCEL: u32 = 1 << 1;
+const BTM_REQ_FLG_INFO: u32 = 1 << 2;
+
 /// `ErtsBifTimerRequest`.
 // Port of erts/emulator/beam/erl_hl_timer.c (ErtsBifTimerRequest), OTP-29.1.1.
+#[repr(C)]
 struct BifTimerRequest {
     pid: Pid,
-    trefn: u64,
+    trefn: [u32; 3],
     /// The reference the synchronous caller waits for.
-    rrefn: Option<u64>,
-    cancel: bool,
-    asynchronous: bool,
-    info: bool,
+    rrefn: [u32; 3],
+    flags: u32,
 }
 
 /// `bif_timer_access_request`: the owning scheduler accesses its timer
@@ -268,28 +271,23 @@ fn bif_timer_access_request(arg: arinsal_sched::ErtsMiscAuxWorkArgument) {
         unreachable!("bif_timer_access_request takes an ErtsBifTimerRequest");
     };
     arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
-        let time_left =
-            arinsal_sched::erts_access_sched_local_btm(esdp, request.trefn, request.cancel);
-        if request.asynchronous && !request.info {
-            return;
-        }
-        let message = match request.rrefn {
-            Some(rrefn) => {
-                let result = if request.info {
-                    return_info(time_left)
-                } else {
-                    Term::atom(atoms::OK)
-                };
-                raw::ref_tuple_message(None, rrefn, result)
+        let asynchronous = request.flags & BTM_REQ_FLG_ASYNC != 0;
+        let cancel = request.flags & BTM_REQ_FLG_CANCEL != 0;
+        let info = request.flags & BTM_REQ_FLG_INFO != 0;
+        let time_left = arinsal_sched::erts_access_sched_local_btm(esdp, request.trefn, cancel);
+        let message = if asynchronous {
+            if !info {
+                return;
             }
-            None => {
-                let tag = crate::atom_cache::put(if request.cancel {
-                    "cancel_timer"
-                } else {
-                    "read_timer"
-                });
-                raw::ref_tuple_message(Some(tag), request.trefn, return_info(time_left))
-            }
+            let tag = crate::atom_cache::put(if cancel { "cancel_timer" } else { "read_timer" });
+            raw::ref_tuple_message(Some(tag), request.trefn, return_info(time_left))
+        } else {
+            let result = if info {
+                return_info(time_left)
+            } else {
+                Term::atom(atoms::OK)
+            };
+            raw::ref_tuple_message(None, request.rrefn, result)
         };
         // `if (proc)`: a caller that exited gets no answer.
         let _ = arinsal_sched::erts_send_message(

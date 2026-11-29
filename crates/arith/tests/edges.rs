@@ -14,6 +14,7 @@ fn small(n: i64) -> Term {
 
 #[test]
 fn zero_addition_and_subtraction_still_check_operand_types() {
+    arinsal_difftest::start_test_allocators();
     let atom = Term::atom(
         arinsal_term::global_atoms()
             .intern("arith_zero_type")
@@ -37,6 +38,7 @@ fn zero_addition_and_subtraction_still_check_operand_types() {
 
 #[test]
 fn process_heap_halloc_uses_fragment_fallback() {
+    arinsal_difftest::start_test_allocators();
     let mut heap = ProcessHeap::with_words(0);
     let above_small = arith::add(small(MAX_SMALL), small(1), &mut heap).unwrap();
     let expected = arith::big::from_i64(MAX_SMALL + 1, &mut heap).unwrap();

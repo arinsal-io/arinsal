@@ -131,55 +131,10 @@ fn erl_launch(args: &[String], detached_child: bool) -> ! {
     ];
     emu_args.extend(launch.boot_args.iter().cloned());
     arinsal_args::configure_emu_args(emu_args);
-    let default_dirty_allocators = launch
-        .emulator
-        .dirty_cpu_schedulers
-        .map(|count| usize::try_from(count.total).unwrap_or(0))
-        .or_else(|| {
-            launch
-                .emulator
-                .schedulers
-                .map(|count| usize::try_from(count.total).unwrap_or(0))
-        })
-        .unwrap_or_else(|| arinsal_alloc::cpuinfo::default_schedulers().0);
-    let dirty_instances = launch
-        .emulator
-        .allocator_options
-        .iter()
-        .find(|flag| flag.name == "+Mdai")
-        .and_then(|flag| flag.value.as_deref())
-        .and_then(|value| {
-            if value == "max" {
-                Some(default_dirty_allocators)
-            } else {
-                value
-                    .parse()
-                    .ok()
-                    .map(|count: usize| count.min(default_dirty_allocators))
-            }
-        });
-    arinsal_args::configure_allocator_options(arinsal_args::ActiveAllocatorOptions {
-        schedulers: launch.emulator.schedulers.map(|count| count.total),
-        dirty_instances,
-        flags: launch.emulator.allocator_options.clone(),
-    });
     let (cpus, cpus_online) = arinsal_alloc::cpuinfo::default_schedulers();
     let workers =
         arinsal_args::resolve_scheduler_count_online(launch.emulator.schedulers, cpus, cpus_online)
             .map_or(cpus, |(total, _)| total);
-    // Port of erts/emulator/beam/erl_alloc.c (erts_alloc_init), OTP-29.1.1: the allocator instances
-    // are sized from the scheduler count and `+Mdai` before anything allocates.
-    let allocator_flags = launch
-        .emulator
-        .allocator_options
-        .iter()
-        .map(|flag| (flag.name.as_str(), flag.value.as_deref()))
-        .collect::<Vec<_>>();
-    let _ = arinsal_alloc::typed::configure_with_sbct(
-        workers,
-        dirty_instances.unwrap_or(0),
-        &allocator_flags,
-    );
     arinsal_args::configure_scheduler_options(arinsal_args::ActiveSchedulerOptions(
         launch.emulator.scheduler.clone(),
     ));

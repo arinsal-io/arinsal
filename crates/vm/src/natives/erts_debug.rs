@@ -2779,7 +2779,7 @@ pub(crate) fn internal_state_set(
             let Some(counter) = to_owned(value).ok().and_then(|term| owned_signed(&term)) else {
                 return Err(badarg());
             };
-            process.uniq_counter = counter;
+            process.heap.abi.uniq = counter;
             return Ok(Term::atom(arinsal_term::atoms::OK));
         }
         Some("proc_sig_block") => {

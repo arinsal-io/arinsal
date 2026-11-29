@@ -36,6 +36,7 @@ fn parse_u64_list(text: &str) -> Option<Vec<u64>> {
 
 #[test]
 fn atom_hash_low_32_matches_make_hash2() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let Some(text) = erl_stdout(
         "Names = [false, true, erlang, '', hello_world_atom,
@@ -77,6 +78,7 @@ fn atom_hash_low_32_matches_make_hash2() {
 
 #[test]
 fn latin1_round_trip_and_limits_match_erl() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let Some(text) = erl_stdout(
         "A = list_to_atom([0, 127, 128, 255]),
@@ -131,6 +133,7 @@ fn latin1_round_trip_and_limits_match_erl() {
 
 #[test]
 fn static_and_erl_init_atom_indices_match_erl_boot() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let table = AtomTable::new(DEFAULT_ATOM_TABLE_LIMIT);
     arinsal_term::intern_erl_init_atoms_into(&table).unwrap();

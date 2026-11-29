@@ -737,6 +737,7 @@ mod tests {
 
     #[test]
     fn save_pointer_follows_push_unlink_and_splice() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut qs = Box::<ErtsSignalPrivQueues>::default();
         let mut list = MessageQueueList::<V>::default();
         list.bind(&mut qs);
@@ -787,6 +788,7 @@ mod tests {
 
     #[test]
     fn markers_are_linked_passed_and_removed_without_counting() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut markers: Box<[RecvMarker<V>; 2]> = Box::default();
         let mut qs = Box::<ErtsSignalPrivQueues>::default();
         let mut list = MessageQueueList::<V>::default();
@@ -848,6 +850,7 @@ mod tests {
 
     #[test]
     fn prio_end_insert_puts_the_message_at_save() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         // Port of erts/emulator/beam/erl_proc_sig_queue.c:9429-9482
         // (insert_prepared_prio_msg_attached): END at first, CONT at save, save at
         // END.prev_next, then the prio message before END.

@@ -7,6 +7,7 @@ use arinsal_term::AtomTable;
 
 #[test]
 fn intern_all_matches_intern_and_keeps_the_order_of_new_atoms() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let table = AtomTable::new(1 << 16);
     let before = table.intern("already_there").unwrap();
@@ -37,6 +38,7 @@ mod support;
 
 #[test]
 fn intern_all_reports_the_name_the_table_refuses() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let table = AtomTable::new(1 << 16);
     let too_long = "a".repeat(300);

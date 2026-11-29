@@ -119,10 +119,15 @@ pub fn ordinary_ref_key(ids: [u32; 3]) -> u64 {
     ref_key(thr_id, value)
 }
 
-/// Scheduler identity encoded in the reference's three numbers.
-// Port of erts/emulator/beam/erl_bif_unique.h (erts_get_ref_numbers_thr_id), OTP-29.1.1.
+/// Scheduler identity encoded in the packed ordinary-reference key.
 pub fn ref_numbers_thr_id(key: u64) -> usize {
     (key >> VALUE_BITS) as usize
+}
+
+/// Scheduler identity encoded in the reference's three numbers.
+// Port of erts/emulator/beam/erl_bif_unique.h (erts_get_ref_numbers_thr_id), OTP-29.1.1.
+pub fn erts_get_ref_numbers_thr_id(numbers: [u32; 3]) -> usize {
+    (numbers[1] & THR_ID_MASK) as usize
 }
 
 #[inline]

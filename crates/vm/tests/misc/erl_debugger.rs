@@ -108,6 +108,7 @@ fn erl_debugger_line_metadata_loads_from_beam_debug_info() {
             &[arinsal_etf::OwnedTerm::Atom("beam_debug_info".into())],
         )
         .expect("compile OTP debug-line fixture");
+    let mut vm = crate::common::node();
     let parsed = arinsal_beam::parse(&beam).expect("parse compiled BEAM");
     let mut module = arinsal_loader::load_native(&parsed).expect("load debug-line fixture");
     arinsal_loader::set_native_debug_lines(&mut module, &parsed);
@@ -126,7 +127,6 @@ fn erl_debugger_line_metadata_loads_from_beam_debug_info() {
         "run",
         &[arinsal_etf::OwnedTerm::Atom("sample".into())],
     );
-    let mut vm = crate::common::node();
     vm.load_bytes(&beam).expect("load VM fixture");
     let actual = vm
         .eval_scheduled(

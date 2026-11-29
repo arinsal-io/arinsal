@@ -1,33 +1,140 @@
-use super::ProcRef;
-use super::{ProcessBlock, TaskCell};
-use crate::Task;
+use super::{ErasedProcPtr, ProcPtr, ProcRef, TaskCell};
 use crate::process_lock::ErtsProcLocks;
 use crate::process_lock::flags::{self, ErtsProcLock};
+use crate::{ProcBtm, ProcShared, Process, Task};
+use arinsal_alloc::typed::{ErtsAlcType, fix_alloc_payload_at, fix_free_payload_at};
+use std::any::TypeId;
 #[cfg(debug_assertions)]
 use std::cell::RefCell;
 use std::marker::PhantomData;
-use std::mem::MaybeUninit;
+use std::mem::{ManuallyDrop, MaybeUninit};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicPtr, Ordering};
+
+// SAFETY: `release` is written only by the scheduler after the process table entry is
+// removed. Only the scheduler's later-op list reads it, before dropping the table reference.
+unsafe impl<T: Task> Sync for Process<T>
+where
+    ProcLock<TaskCell<T>>: Sync,
+    ProcShared<T::Message>: Sync,
+    ProcLock<ProcBtm<T>>: Sync,
+{
+}
+
+// SAFETY: the count is atomic and shared access goes through `&Process<T>`.
+unsafe impl<T: Task> Send for ProcRef<T> where Process<T>: Send + Sync {}
+// SAFETY: as for `Send`, shared access goes through `&Process<T>`.
+unsafe impl<T: Task> Sync for ProcRef<T> where Process<T>: Send + Sync {}
+// SAFETY: as for `ProcRef`, shared access goes through `&Process<T>`.
+unsafe impl<T: Task> Send for ProcPtr<T> where Process<T>: Send + Sync {}
+// SAFETY: as for `Send`.
+unsafe impl<T: Task> Sync for ProcPtr<T> where Process<T>: Send + Sync {}
+
+impl<T: Task> ProcRef<T> {
+    /// Port of erts/emulator/beam/erl_process.c (alloc_process), OTP-29.1.1.
+    /// Allocate the process before reserving its table entry. The new process has one reference.
+    pub(crate) fn new_with<C, R>(
+        alloc_ix: Option<usize>,
+        prepare: impl FnOnce() -> Option<C>,
+        build: impl FnOnce(&C) -> Process<T>,
+        init: impl FnOnce(&mut Process<T>, &C) -> R,
+    ) -> Option<(Self, R, C)> {
+        const { assert!(std::mem::align_of::<Process<T>>() <= std::mem::align_of::<u64>()) };
+        let size = std::mem::size_of::<Process<T>>();
+        let ix = alloc_ix.unwrap_or_else(arinsal_alloc::thread_alloc_ix);
+        let payload = fix_alloc_payload_at(ix, ErtsAlcType::PROC, size).ok()?;
+        let process = NonNull::new(payload.cast::<Process<T>>())?;
+        let Some(context) = prepare() else {
+            let _ = fix_free_payload_at(ErtsAlcType::PROC, payload, size);
+            return None;
+        };
+        // SAFETY: the allocator returned a live word-aligned block large enough for the
+        // process. Its table slot is reserved but unpublished, so `init` has exclusive access.
+        let result = unsafe {
+            process.as_ptr().write(build(&context));
+            init(&mut *process.as_ptr(), &context)
+        };
+        Some((Self { process }, result, context))
+    }
+
+    /// Take back a reference given up by [`ProcRef::into_raw`].
+    ///
+    /// # Safety
+    ///
+    /// `raw` came from `ProcRef::<T>::into_raw` and its reference was not taken back before.
+    pub(crate) unsafe fn from_raw(raw: *mut ()) -> Self {
+        Self {
+            // SAFETY: `into_raw` returned a non-null process address.
+            process: unsafe { NonNull::new_unchecked(raw.cast()) },
+        }
+    }
+
+    /// Run `f` on the process without taking a reference.
+    ///
+    /// # Safety
+    ///
+    /// The caller must keep `raw` alive for `f`, for example through thread progress when the
+    /// address came from a process table slot.
+    pub(crate) unsafe fn with_borrowed<R>(raw: *mut (), f: impl FnOnce(&Self) -> R) -> R {
+        let borrowed = ManuallyDrop::new(Self {
+            // SAFETY: the caller retains the process, and this borrow leaves refc alone.
+            process: unsafe { NonNull::new_unchecked(raw.cast()) },
+        });
+        f(&borrowed)
+    }
+}
+
+impl<T: Task> std::ops::Deref for ProcRef<T> {
+    type Target = Process<T>;
+
+    fn deref(&self) -> &Process<T> {
+        // SAFETY: this reference is counted or borrowed from a live process.
+        unsafe { self.process.as_ref() }
+    }
+}
+
+impl<T: Task> std::ops::Deref for ProcPtr<T> {
+    type Target = ProcRef<T>;
+
+    #[inline(always)]
+    fn deref(&self) -> &ProcRef<T> {
+        // SAFETY: both types are transparent over the same process pointer. The borrowed
+        // `ProcRef` is never dropped. The `ProcPtr` contract keeps the process alive.
+        unsafe { &*std::ptr::from_ref(self).cast::<ProcRef<T>>() }
+    }
+}
+
+impl ErasedProcPtr {
+    /// The pointer as a `ProcPtr<T>`, if the process type is `T`.
+    pub(crate) fn downcast<T: Task>(&self) -> Option<ProcPtr<T>> {
+        if self.type_id != TypeId::of::<T>() {
+            return None;
+        }
+        Some(ProcPtr {
+            // SAFETY: `of` stored a non-null process address of this type.
+            process: unsafe { NonNull::new_unchecked(self.raw.cast()) },
+        })
+    }
+}
 
 /// Port of erts/emulator/beam/erl_process.c:12143 (erts_free_proc), OTP-29.1.1.
 /// The final reference releases a dirty-exited process's heap and then its allocation.
 pub(super) fn erts_free_proc<T: Task>(reference: &mut ProcRef<T>) {
-    let block = reference.block.as_ptr();
+    let process = reference.process.as_ptr();
     // SAFETY: ProcRef::drop decremented the last reference and acquired the preceding writes.
-    // No thread holds the block or any process lock now, and this path destroys it once.
+    // No thread holds a reference or process lock now, and this path destroys the process once.
     unsafe {
-        let process = &mut (*block).process;
-        let cell = process.cell.get_mut();
+        let cell = (*process).cell.get_mut();
         if cell.initialized && cell.task().p_flags() & arinsal_term::pflags::F_DELAYED_DEL_PROC != 0
         {
             cell.task_mut().delete_process();
         }
         std::ptr::drop_in_place(process);
     }
-    let _ = arinsal_alloc::typed::fix_free_payload_at(
-        arinsal_alloc::typed::ErtsAlcType::PROC,
-        block.cast::<u64>(),
-        std::mem::size_of::<ProcessBlock<T>>(),
+    let _ = fix_free_payload_at(
+        ErtsAlcType::PROC,
+        process.cast::<u64>(),
+        std::mem::size_of::<Process<T>>(),
     );
 }
 
@@ -599,19 +706,6 @@ pub(crate) fn current_process_held<T: Task>(
     (current, held)
 }
 
-/// `ptab_el->u.release`: the later-op node of the process block.
-///
-/// Port of erts/emulator/beam/erl_ptab.h (`ErtsPTabElementCommon.u.release`), OTP-29.1.1.
-pub(crate) fn later_op_node<T: crate::Task>(
-    block: *mut (),
-) -> *mut crate::thr_progress::ErtsThrPrgrLaterOp {
-    debug_assert!(!block.is_null());
-    // SAFETY: `block` is a live `ProcessBlock<T>` from `ProcRef::into_raw`; the later-op
-    // node is a field of that block, used only after the table dropped its slot (erts
-    // overlays `common.u.release` then).
-    unsafe { &raw mut (*block.cast::<super::ProcessBlock<T>>()).later_op }
-}
-
 /// `erts_proc_dec_refc` as the later op of ERTS_CONTINUE_EXIT_DONE: drop the reference the
 /// process table held until the ptab delete, after thread progress.
 ///
@@ -619,7 +713,7 @@ pub(crate) fn later_op_node<T: crate::Task>(
 /// `erts_schedule_thr_prgr_later_cleanup_op(erts_proc_dec_refc, &p->common, ...)`),
 /// OTP-29.1.1.
 pub(crate) fn release_process<T: crate::Task>(data: *mut ()) {
-    // SAFETY: `data` is the block address of the table slot's reference, which the ptab
+    // SAFETY: `data` is the process address of the table slot's reference, which the ptab
     // delete left with the process and erts_proc_exit_free hands over once; this later op
     // runs once, after every managed thread passed a progress point.
     drop(unsafe { super::ProcRef::<T>::from_raw(data) });

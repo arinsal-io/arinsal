@@ -12,6 +12,7 @@ use std::time::Instant;
 fn binary_parse_uses_raw_match_start() {
     const FRAMES: usize = 10_000;
     const ROUNDS: usize = 20;
+    let mut process = process_with_heap(16_384);
     let mut heap = VecHeap::new();
     let mut frame = vec![0u8; 1028];
     frame[..4].copy_from_slice(&(1024u32).to_be_bytes());
@@ -20,7 +21,6 @@ fn binary_parse_uses_raw_match_start() {
     let stream = TermBuilder::new(&mut heap)
         .binary(&frame.repeat(FRAMES))
         .unwrap();
-    let mut process = process_with_heap(16_384);
     let begin = Instant::now();
     let mut checksum = 0usize;
     for _ in 0..ROUNDS {

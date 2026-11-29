@@ -188,13 +188,17 @@ pub(crate) struct Resource {
 // Port of erts/emulator/beam/erl_nif.c (nif_resource_dtor_prologue), OTP-29.1.1.
 #[inline(never)]
 pub(crate) fn nif_resource_dtor_prologue(bin: ZeroCountMagicBin) -> bool {
-    let scheduler_id = arinsal_sched::erts_get_scheduler_id().max(1);
-    arinsal_sched::erts_schedule_misc_aux_work(scheduler_id, run_resource_dtor, Box::new(bin));
+    let scheduler_id = arinsal_erts_process::erts_get_scheduler_id().max(1);
+    arinsal_drv::misc_aux_work::erts_schedule_misc_aux_work(
+        scheduler_id,
+        run_resource_dtor,
+        Box::new(bin),
+    );
     false
 }
 
 // Port of erts/emulator/beam/erl_nif.c (run_resource_dtor), OTP-29.1.1.
-fn run_resource_dtor(arg: arinsal_sched::ErtsMiscAuxWorkArgument) {
+fn run_resource_dtor(arg: arinsal_drv::misc_aux_work::ErtsMiscAuxWorkArgument) {
     let bin = *arg
         .downcast::<ZeroCountMagicBin>()
         .expect("a resource binary aux argument");
@@ -552,7 +556,7 @@ pub extern "C" fn enif_alloc_resource(kind: *mut c_void, size: usize) -> *mut c_
         trailing.max(1),
         DATA_ALIGN,
         orig_size,
-        arinsal_sched::unique::next_ref_words(),
+        arinsal_erts_process::unique::next_ref_words(),
     );
     if has_down {
         crate::raw::init_resource_monitors(&bin, resource_data(&bin), size);

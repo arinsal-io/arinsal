@@ -2401,7 +2401,7 @@ fn call_event_scope(
             if bp_flags & BPF_TIME_TRACE_ACTIVE != 0
                 && let Some(bdt) = hit.time.as_ref()
             {
-                let time = arinsal_sched::erl_time_sup::monotonic_time_raw_nanos();
+                let time = arinsal_erts_process::erl_time_sup::monotonic_time_raw_nanos();
                 prev = crate::trace_bp::trace_call_acc(
                     process,
                     pid,
@@ -3051,7 +3051,7 @@ pub(crate) fn push_native_trace_frame(
         }
         index += 1 + kind.data_words();
     }
-    process.return_trace_frames += frames
+    process.heap.abi.return_trace_frames += frames
         .iter()
         .filter(|(kind, _)| {
             matches!(
@@ -3065,8 +3065,8 @@ pub(crate) fn push_native_trace_frame(
 
 /// A return or exception trace frame left the stack.
 pub(crate) fn release_return_frame(process: &mut Process) {
-    debug_assert!(process.return_trace_frames > 0);
-    process.return_trace_frames -= 1;
+    debug_assert!(process.heap.abi.return_trace_frames > 0);
+    process.heap.abi.return_trace_frames -= 1;
 }
 
 /// Deliver an exception trace frame while the frame fields and the tracee's MAIN lock are live.
@@ -4286,7 +4286,7 @@ fn schedule_trace_session_destroy_aux(runtime: &'static crate::process::Runtime,
     let scheduler = runtime
         .scheduler()
         .expect("trace session destructor runs before scheduler shutdown");
-    let scheduler_id = arinsal_sched::current_normal_scheduler().map_or(1, |id| id + 1);
+    let scheduler_id = arinsal_erts_process::current_normal_scheduler().map_or(1, |id| id + 1);
     scheduler.erts_schedule_misc_aux_work(scheduler_id, move || work());
 }
 

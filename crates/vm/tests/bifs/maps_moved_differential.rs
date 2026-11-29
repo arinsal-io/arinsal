@@ -184,6 +184,7 @@ fn moved_maps_projection_collision_nodes_match_otp_through_vm() {
             .map(|(key, value)| (O::Int(*key), O::Int(*value)))
             .collect(),
     );
+    let mut vm = crate::common::node();
     let mut heap = ProcessHeap::with_words(256);
     let entries = pairs.map(|(key, value)| {
         (
@@ -196,7 +197,6 @@ fn moved_maps_projection_collision_nodes_match_otp_through_vm() {
     let map = arinsal_term::hashmap_from_unsorted_array(&mut leaves, false, &mut heap).unwrap();
     assert!(map.is_hashmap());
 
-    let mut vm = crate::common::node();
     vm.load_bytes(&beam).unwrap();
     for (name, selector) in [("keys", "keys"), ("values", "values")] {
         let expected = reference.call(

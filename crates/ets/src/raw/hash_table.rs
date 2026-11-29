@@ -3,12 +3,13 @@
 use crate::hash::{HashBucket, HashNode};
 use crate::rwmtx::RwMtx;
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_alloc_enomem};
-use arinsal_sched::{ErtsThrPrgrLaterOp, erts_schedule_thr_prgr_later_cleanup_op_from_thread};
+use arinsal_drv::misc_aux_work::erts_schedule_thr_prgr_later_cleanup_op_from_thread;
 use arinsal_term::Term;
+use arinsal_thr_progress::ErtsThrPrgrLaterOp;
 use std::cell::UnsafeCell;
 use std::mem::size_of;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicIsize, AtomicPtr, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicPtr, AtomicUsize, Ordering};
 
 pub(crate) const FIRST_SEGSZ: usize = 256;
 pub(crate) const EXT_SEGSZ: usize = 2048;
@@ -342,9 +343,9 @@ const LCK_AUTO_UNCONTENDED_STAT_CONTRIB: isize = -1;
 const LCK_AUTO_GROW_LIMIT: isize = 1000;
 const LCK_AUTO_SHRINK_LIMIT: isize = -10_000_000;
 
-pub(crate) const RESIZE_NORMAL: u8 = 0;
-pub(crate) const RESIZE_GROW: u8 = 1;
-pub(crate) const RESIZE_SHRINK: u8 = 2;
+pub(crate) const RESIZE_NORMAL: usize = 0;
+pub(crate) const RESIZE_GROW: usize = 1;
+pub(crate) const RESIZE_SHRINK: usize = 2;
 
 // Port of erts/emulator/beam/erl_db_hash.h (DbTableHashLockAndCounter), OTP-29.1.1.
 #[repr(C)]
@@ -358,7 +359,7 @@ struct HashLockAndCounter {
 fn wlock_after_failed_trylock(
     entry: &HashLockAndCounter,
     count: usize,
-    state: &AtomicU8,
+    state: &AtomicUsize,
     fixed: impl FnOnce() -> bool,
 ) {
     entry.lock.write_lock();
@@ -517,7 +518,7 @@ impl HashLocks {
     pub(crate) fn write(
         &self,
         hash: usize,
-        resize_state: Option<&AtomicU8>,
+        resize_state: Option<&AtomicUsize>,
         fixed: impl FnOnce() -> bool,
     ) -> HashWriteLock<'_> {
         let count = self.count();
@@ -621,8 +622,9 @@ mod tests {
 
     #[test]
     fn write_statistics_request_growth_and_shrink_when_unfixed() {
+        arinsal_difftest::start_test_allocators();
         let mut locks = HashLocks::new(64, false);
-        let state = AtomicU8::new(RESIZE_NORMAL);
+        let state = AtomicUsize::new(RESIZE_NORMAL);
         let entry = &locks.entries(locks.slots.unwrap())[0].entry;
         entry.lck_stat.store(LCK_AUTO_GROW_LIMIT, Ordering::Relaxed);
         wlock_after_failed_trylock(entry, locks.count(), &state, || true);

@@ -230,6 +230,7 @@ mod tests {
 
     #[test]
     fn pstack_growth_preserves_the_stack_order() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut default = [MaybeUninit::uninit(); 2];
         let mut stack = PStack::declare(&mut default);
         for value in [10, 20, 30, 40] {
@@ -244,6 +245,7 @@ mod tests {
 
     #[test]
     fn pstack_save_restore_copies_and_transfers() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut saved = SavedPStack::default();
         let mut default = [MaybeUninit::uninit(); 2];
         let mut stack = PStack::declare(&mut default);

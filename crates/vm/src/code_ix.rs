@@ -772,10 +772,11 @@ pub(crate) fn global() -> &'static Arc<CodeIndexes> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use similar_asserts::assert_eq;
 
     #[test]
     fn commit_rotates_through_the_code_indexes() {
-        let indexes = CodeIndexes::new();
+        let indexes = private_indexes();
         assert_eq!((indexes.active(), indexes.staging()), (0, 0));
         indexes.commit_indexes();
         assert_eq!((indexes.active(), indexes.staging()), (0, 1));
@@ -789,7 +790,7 @@ mod tests {
 
     #[test]
     fn save_calls_overrides_the_active_index_the_way_process_main_does() {
-        let indexes = CodeIndexes::new();
+        let indexes = private_indexes();
         indexes.commit_indexes();
         similar_asserts::assert_eq!(process_code_ix(false), indexes.active());
         similar_asserts::assert_eq!(process_code_ix(true), ERTS_SAVE_CALLS_CODE_IX);
@@ -797,14 +798,15 @@ mod tests {
 
     /// A fresh index set: these tests assert exact index and table state, which the process's
     /// own indexes (shared with every other test) do not keep.
-    fn node() -> Arc<CodeIndexes> {
+    fn private_indexes() -> Arc<CodeIndexes> {
+        arinsal_difftest::start_test_allocators();
         crate::beam_jit_main::beamasm_init();
         Arc::new(CodeIndexes::new())
     }
 
     #[test]
     fn staged_changes_become_active_only_on_commit() {
-        let code = node();
+        let code = private_indexes();
         let before = code.active_tables();
         let (active, staging_ix) = (code.active(), code.staging());
         let staging = code.start_staging();
@@ -833,7 +835,7 @@ mod tests {
 
     #[test]
     fn repeated_fun_stub_hits_keep_active_tables_published_in_place() {
-        let code = node();
+        let code = private_indexes();
         let candidate = Arc::new(FunEntry {
             dispatch_target: Default::default(),
             pend_purge_address: Default::default(),
@@ -860,7 +862,7 @@ mod tests {
 
     #[test]
     fn only_a_commit_rotates_the_code_indexes() {
-        let code = node();
+        let code = private_indexes();
         let staging = code.start_staging();
         staging.with(|tables| {
             tables.loaded.insert("barrier_mod", 11);
@@ -878,7 +880,7 @@ mod tests {
 
     #[test]
     fn aborted_staging_changes_nothing() {
-        let code = node();
+        let code = private_indexes();
         let before = code.active_tables();
         let (active, staging_ix) = (code.active(), code.staging());
         let staging = code.start_staging();
@@ -897,7 +899,7 @@ mod tests {
 
     #[test]
     fn staging_holds_the_code_modification_permission() {
-        let code = node();
+        let code = private_indexes();
         let staging = code.start_staging();
         let other = Arc::clone(&code);
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -927,7 +929,7 @@ mod tests {
 
     #[test]
     fn active_updates_keep_the_code_index() {
-        let code = node();
+        let code = private_indexes();
         let before = code.active_tables();
         let (active, staging_ix) = (code.active(), code.staging());
         code.update_active(|tables| {

@@ -577,9 +577,7 @@ fn create_child(
         child
             .heap
             .set_flag(arinsal_term::pflags::F_ASYNC_DIST, so.async_dist);
-        if !crate::natives::proc::is_default_max_heap(max_heap) {
-            child.cold_mut().max_heap = max_heap;
-        }
+        child.set_max_heap(max_heap);
         if so.off_heap_msgq == Some(true) {
             child.init_off_heap_msgq();
         }
@@ -779,7 +777,7 @@ pub(crate) extern "C" fn erts_internal_no_aux_work_threads_0(
         return 0;
     };
     // Port of erts/emulator/beam/erl_process.c:9234-9236: `BIF_RET(make_small(erts_no_aux_work_threads))`.
-    let n = u64::from(arinsal_sched::erts_no_aux_work_threads());
+    let n = u64::from(arinsal_erts_process::ssi::erts_no_aux_work_threads());
     bif_ret(c_p, i, crate::natives::sys::non_neg(process, n))
 }
 

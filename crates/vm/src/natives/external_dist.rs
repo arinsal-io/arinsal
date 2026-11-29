@@ -234,6 +234,7 @@ fn decode_term<H: arinsal_term::HeapAlloc + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use similar_asserts::assert_eq;
 
     fn edep(payload: &[u8], attab: &[Atom]) -> ErtsDistExternal {
         ErtsDistExternal {
@@ -265,6 +266,7 @@ mod tests {
     /// the term.
     #[test]
     fn atom_cache_ref_translates_through_attab() {
+        arinsal_difftest::start_test_allocators();
         let mut edep = edep(&[104, 2, 82, 0, 97, 1], &[arinsal_term::atoms::OK]);
         let (term, _hfrag) = decode(&mut edep).expect("decodes");
         let tuple = arinsal_term::to_owned(term).unwrap();
@@ -282,6 +284,7 @@ mod tests {
     /// term do not decode (erts_decode_dist_ext_size / dec_atom errors).
     #[test]
     fn bad_payloads_do_not_decode() {
+        arinsal_difftest::start_test_allocators();
         assert!(decode(&mut edep(&[82, 1], &[arinsal_term::atoms::OK])).is_none());
         assert!(decode(&mut edep(&[131, 97, 1], &[])).is_none());
         assert!(decode(&mut edep(&[104, 2, 97], &[])).is_none());

@@ -472,7 +472,7 @@ pub(crate) fn monitor_process(h: &Sock, pid: &O) -> Option<u64> {
         return None;
     };
     let target = arinsal_term::Term::pid(*id, *serial)?;
-    let id = arinsal_sched::unique::next_ref_id();
+    let id = arinsal_erts_process::unique::next_ref_id();
     let monitor = arinsal_nif::resource_monitor(&h.0, target, id);
     if let Err(monitor) = reactor.monitor(pid, monitor) {
         monitor.not_sent();
@@ -3129,6 +3129,7 @@ mod tests {
     use super::*;
     use crate::{BlockingReactor, set_reactor};
     use arinsal_term::{ProcessHeap, Term, from_owned, to_owned};
+    use similar_asserts::assert_eq;
     use std::os::fd::IntoRawFd;
     use std::process::Command;
     use std::time::Duration;
@@ -3213,6 +3214,7 @@ mod tests {
     }
 
     fn invoke(op: &str, args: &[O]) -> O {
+        library();
         let mut heap = ProcessHeap::with_words(8192);
         let terms: Vec<_> = args
             .iter()
@@ -3289,6 +3291,7 @@ mod tests {
     }
 
     fn invoke_bif(module: &str, op: &str, args: &[O]) -> O {
+        arinsal_difftest::start_nif_test_scheduler();
         let mut heap = ProcessHeap::with_words(2048);
         let terms = args
             .iter()

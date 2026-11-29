@@ -14,26 +14,30 @@ fn terms<'a>(heap: &'a mut ProcessHeap, args: &[O]) -> (ProcessHeapHandle<'a>, V
         .collect();
     (alloc, terms)
 }
+fn regex_heap(words: usize) -> ProcessHeap {
+    arinsal_difftest::start_test_allocators();
+    ProcessHeap::with_words(words)
+}
 fn call_version() -> Result<O, TermError> {
-    let mut heap = ProcessHeap::with_words(1024);
+    let mut heap = regex_heap(1024);
     let mut alloc = ProcessHeapHandle(&mut heap);
     arinsal_re::version(&mut alloc).and_then(|value| to_owned(value).map_err(|_| TermError::BadArg))
 }
 fn call_compile(args: &[O]) -> Result<O, TermError> {
-    let mut heap = ProcessHeap::with_words(4096);
+    let mut heap = regex_heap(4096);
     let (mut alloc, terms) = terms(&mut heap, args);
     let options = arinsal_re::parse_options_term(terms.get(1).copied().unwrap_or(Term::NIL))?;
     arinsal_re::compile(&mut alloc, &terms, options)
         .and_then(|value| to_owned(value).map_err(|_| TermError::BadArg))
 }
 fn call_inspect(args: &[O]) -> Result<O, TermError> {
-    let mut heap = ProcessHeap::with_words(4096);
+    let mut heap = regex_heap(4096);
     let (mut alloc, terms) = terms(&mut heap, args);
     arinsal_re::inspect(&mut alloc, &terms)
         .and_then(|value| to_owned(value).map_err(|_| TermError::BadArg))
 }
 fn call_import(args: &[O]) -> Result<O, TermError> {
-    let mut heap = ProcessHeap::with_words(4096);
+    let mut heap = regex_heap(4096);
     let (mut alloc, terms) = terms(&mut heap, args);
     arinsal_re::import(&mut alloc, &terms)
         .and_then(|value| to_owned(value).map_err(|_| TermError::BadArg))
@@ -42,7 +46,7 @@ fn call_run(args: &[O]) -> Result<O, TermError> {
     call_run_slices(args).map(|(result, _)| result)
 }
 fn call_run_slices(args: &[O]) -> Result<(O, usize), TermError> {
-    let mut heap = ProcessHeap::with_words(4096);
+    let mut heap = regex_heap(4096);
     let (mut alloc, terms) = terms(&mut heap, args);
     let mut state = None;
     let mut yields = 0;

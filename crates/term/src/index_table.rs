@@ -617,6 +617,7 @@ mod tests {
 
     #[test]
     fn slot_map_matches_hash_h() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         // hash.h:108 (hash_get_slot) with the shift `hash_init` picks for the atom table.
         let hash = Hash::init(ErtsAlcType::ATOM_TABLE, 3 * 3000 / 4);
         assert_eq!(hash.shift, 52);

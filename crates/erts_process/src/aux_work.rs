@@ -104,6 +104,20 @@ impl ErtsAuxWorkData {
     pub fn later_cell(&self) -> &UnsafeCell<thr_progress::AuxWorkLater> {
         &self.later
     }
+
+    /// Append a later-op node and notify the scheduler before it sleeps again.
+    // Port of erts/emulator/beam/erl_process.c:2324-2347 (enqueue_later_op), OTP-29.1.1.
+    pub fn enqueue_later_op(&self, args: thr_progress::raw::LaterOpArgs) {
+        let ssi = self.ssi;
+        // A nested schedule from `lop->func` must poke when it sets the flag. The poke leaves
+        // ERTS_SSI_FLG_WAITING set so scheduler_wait handles the later op before it resumes waiting.
+        thr_progress::enqueue_later_op_args(
+            thr_progress::raw::aux_work_later_mut(self.later_cell()),
+            &ssi.aux_work,
+            || ssi::erts_sched_poke(ssi),
+            args,
+        );
+    }
 }
 
 impl ErtsSchedulerData {

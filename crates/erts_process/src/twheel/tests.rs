@@ -7,13 +7,14 @@ thread_local! {
     static NOW: Cell<i64> = const { Cell::new(0) };
     static CANCEL_TARGET: Cell<Option<Pin<&'static TWheelTimer>>> = const { Cell::new(None) };
     static SET_TARGET: Cell<Option<Pin<&'static TWheelTimer>>> = const { Cell::new(None) };
+    static CALLBACK_WHEEL: Cell<Option<&'static TimerWheel>> = const { Cell::new(None) };
 }
 
 fn clock() -> i64 {
     CLOCK.with(Cell::get)
 }
 
-fn record(_wheel: &mut TimerWheel, _esdp: &mut dyn TimeoutContext, arg: *mut ()) {
+fn record(arg: *mut ()) {
     let now = NOW.with(Cell::get);
     FIRED.with(|f| f.borrow_mut().push((arg.addr(), now)));
 }
@@ -35,13 +36,13 @@ fn wheel_at(pos: i64) -> TimerWheel {
 }
 
 /// Bumps to `to` until the bump no longer yields; returns the number of bump calls.
-fn bump_to(wheel: &mut TimerWheel, to: i64) -> usize {
+fn bump_to(wheel: &TimerWheel, to: i64) -> usize {
     NOW.with(|c| c.set(to));
     let mut calls = 0;
     loop {
-        wheel.bump_timers(to, &mut ());
+        wheel.bump_timers(to);
         calls += 1;
-        if wheel.yield_slot == SLOT_INACTIVE {
+        if wheel.yield_slot.get() == SLOT_INACTIVE {
             return calls;
         }
     }
@@ -82,13 +83,13 @@ fn every_timer_fires_at_its_position_when_bumped_each_tick() {
         1000 + 5 * i64::from(SOON_WHEEL_SIZE) + 3,
     ];
     let ts = timers(positions.len());
-    let mut wheel = wheel_at(1000);
+    let wheel = wheel_at(1000);
     for (i, (t, pos)) in ts.iter().zip(&positions).enumerate() {
         wheel.set_timer(t.as_ref(), record, id(i), *pos);
     }
     let end = 1000 + 6 * i64::from(SOON_WHEEL_SIZE);
     for now in 1001..=end {
-        bump_to(&mut wheel, now);
+        bump_to(&wheel, now);
     }
     let mut fired = take_fired();
     fired.sort();
@@ -99,7 +100,7 @@ fn every_timer_fires_at_its_position_when_bumped_each_tick() {
         .collect();
     similar_asserts::assert_eq!(fired, expected);
     assert!(ts.iter().all(|t| !t.is_active()));
-    similar_asserts::assert_eq!(wheel.nto, 0);
+    similar_asserts::assert_eq!(wheel.nto.get(), 0);
 }
 
 #[test]
@@ -108,7 +109,7 @@ fn random_set_cancel_and_jumps_match_a_model() {
     let start = 50_000;
     let n = 3000;
     let ts = timers(n);
-    let mut wheel = wheel_at(start);
+    let wheel = wheel_at(start);
     let mut deadline: Vec<Option<i64>> = vec![None; n];
     let mut now = start;
     let mut total_fired = 0;
@@ -142,7 +143,7 @@ fn random_set_cancel_and_jumps_match_a_model() {
                     _ => 0,
                 };
                 now += step;
-                bump_to(&mut wheel, now);
+                bump_to(&wheel, now);
                 for (i, at) in take_fired() {
                     total_fired += 1;
                     let pos = deadline[i].take().expect("fired timer was set");
@@ -162,7 +163,7 @@ fn random_set_cancel_and_jumps_match_a_model() {
                 }
             }
         }
-        similar_asserts::assert_eq!(wheel.nto, deadline.iter().flatten().count());
+        similar_asserts::assert_eq!(wheel.nto.get(), deadline.iter().flatten().count());
     }
     assert!(total_fired > 2000, "only {total_fired} timers fired");
 }
@@ -170,7 +171,7 @@ fn random_set_cancel_and_jumps_match_a_model() {
 #[test]
 fn next_timeout_is_exact_in_the_soon_wheel_and_early_for_the_later_wheel() {
     let ts = timers(2);
-    let mut wheel = wheel_at(0);
+    let wheel = wheel_at(0);
     similar_asserts::assert_eq!(wheel.check_next_timeout_time(clock), CLKTCKS_WEEK);
     let later = 3 * i64::from(SOON_WHEEL_SIZE) + 77;
     wheel.set_timer(ts[0].as_ref(), record, id(0), later);
@@ -181,36 +182,42 @@ fn next_timeout_is_exact_in_the_soon_wheel_and_early_for_the_later_wheel() {
     wheel.cancel_timer(ts[1].as_ref());
     assert!(wheel.check_next_timeout_time(clock) <= later);
     wheel.cancel_timer(ts[0].as_ref());
-    similar_asserts::assert_eq!(wheel.nto, 0);
+    similar_asserts::assert_eq!(wheel.nto.get(), 0);
 }
 
 #[test]
 fn bump_yields_after_the_limit_and_resumes_in_the_same_slot() {
     let n = 250;
     let ts = timers(n);
-    let mut wheel = wheel_at(0);
+    let wheel = wheel_at(0);
     for (i, t) in ts.iter().enumerate() {
         wheel.set_timer(t.as_ref(), record, id(i), 10);
     }
     NOW.with(|c| c.set(10));
-    wheel.bump_timers(10, &mut ());
+    wheel.bump_timers(10);
     let first = take_fired().len();
     assert!(first < n, "first bump fired all {first}");
-    similar_asserts::assert_eq!(wheel.yield_slot, soon_slot(10));
-    let calls = bump_to(&mut wheel, 10);
+    similar_asserts::assert_eq!(wheel.yield_slot.get(), soon_slot(10));
+    let calls = bump_to(&wheel, 10);
     assert!(calls >= 2);
     similar_asserts::assert_eq!(first + take_fired().len(), n);
 }
 
-fn set_at_once(wheel: &mut TimerWheel, esdp: &mut dyn TimeoutContext, arg: *mut ()) {
-    record(wheel, esdp, arg);
+fn set_at_once(arg: *mut ()) {
+    record(arg);
+    let wheel = CALLBACK_WHEEL
+        .get()
+        .expect("the wheel running the callback");
     let target = SET_TARGET.with(Cell::take).expect("target");
     let pos = NOW.with(Cell::get);
     wheel.set_timer(target, record, id(100), pos);
 }
 
-fn cancel_other(wheel: &mut TimerWheel, esdp: &mut dyn TimeoutContext, arg: *mut ()) {
-    record(wheel, esdp, arg);
+fn cancel_other(arg: *mut ()) {
+    record(arg);
+    let wheel = CALLBACK_WHEEL
+        .get()
+        .expect("the wheel running the callback");
     if let Some(target) = CANCEL_TARGET.with(Cell::take) {
         wheel.cancel_timer(target);
     }
@@ -222,7 +229,8 @@ fn callbacks_may_set_and_cancel_timers_on_the_bumping_wheel() {
     let b: Pin<&'static TWheelTimer> = Pin::static_ref(Box::leak(Box::new(TWheelTimer::new())));
     let c: Pin<&'static TWheelTimer> = Pin::static_ref(Box::leak(Box::new(TWheelTimer::new())));
     let d = Box::pin(TWheelTimer::new());
-    let mut wheel = wheel_at(0);
+    let wheel = Box::leak(Box::new(wheel_at(0)));
+    CALLBACK_WHEEL.set(Some(wheel));
     // `a` and `c` share a slot: `a` fires first and cancels `c` while it sits on the sentinel.
     wheel.set_timer(a.as_ref(), cancel_other, id(1), 5);
     wheel.set_timer(c, record, id(3), 5);
@@ -230,18 +238,19 @@ fn callbacks_may_set_and_cancel_timers_on_the_bumping_wheel() {
     wheel.set_timer(d.as_ref(), set_at_once, id(4), 7);
     CANCEL_TARGET.with(|t| t.set(Some(c)));
     SET_TARGET.with(|t| t.set(Some(b)));
-    bump_to(&mut wheel, 10);
+    bump_to(wheel, 10);
+    CALLBACK_WHEEL.set(None);
     let fired = take_fired();
     similar_asserts::assert_eq!(fired, vec![(1, 10), (4, 10), (100, 10)]);
     assert!(!c.is_active() && !b.is_active());
-    similar_asserts::assert_eq!(wheel.nto, 0);
+    similar_asserts::assert_eq!(wheel.nto.get(), 0);
 }
 
 #[test]
 fn dropping_the_wheel_unlinks_its_timers() {
     let ts = timers(3);
     {
-        let mut wheel = wheel_at(0);
+        let wheel = wheel_at(0);
         wheel.set_timer(ts[0].as_ref(), record, id(0), 0);
         wheel.set_timer(ts[1].as_ref(), record, id(1), 100);
         wheel.set_timer(
@@ -257,7 +266,7 @@ fn dropping_the_wheel_unlinks_its_timers() {
 #[test]
 fn cancelling_with_the_owning_wheel_unlinks_the_timer() {
     let t = Box::pin(TWheelTimer::new());
-    let mut wheel = wheel_at(0);
+    let wheel = wheel_at(0);
     wheel.set_timer(t.as_ref(), record, std::ptr::null_mut(), 100);
     wheel.cancel_timer(t.as_ref());
     assert!(!t.is_active());

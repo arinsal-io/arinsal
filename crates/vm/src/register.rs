@@ -331,9 +331,11 @@ impl Kind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use similar_asserts::assert_eq;
 
     #[test]
     fn hash_put_get_erase_grow_and_shrink() {
+        arinsal_difftest::start_test_allocators();
         let mut table = ProcessReg::new();
         let mut names = Vec::new();
         for index in 0..40 {

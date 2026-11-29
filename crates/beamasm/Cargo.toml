@@ -18,6 +18,7 @@ arinsal_term = { path = "../term" }
 arinsal_x64 = { path = "../x64" }
 
 [dev-dependencies]
+arinsal_alloc = { path = "../alloc" }
 arinsal_term_test_symbols = { path = "../term_test_symbols" }
 arinsal_beamasm = { path = ".", features = ["test-runtime-stubs"] }
 arinsal_beam.workspace = true

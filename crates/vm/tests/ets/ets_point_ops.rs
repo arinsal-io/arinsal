@@ -5,7 +5,7 @@ const SOURCE: &str = r#"
 -module(ets_point_ops_diff).
 -export([set_ops/0, ordered_ops/0, shared_ordered_ops/0, shared_set_ops/0, overflow/0, errors/0,
          resize_list/0, compressed_key/0, fixed_default_rollback/0, default_tuple/0,
-         large_hash_directory/0]).
+         large_hash_directory/0, tree_update_handle/0]).
 
 set_ops() ->
     T = ets:new(point_set, [set, public]),
@@ -144,6 +144,22 @@ default_tuple() ->
           ets:lookup(T, CounterKey), ets:lookup(T, other), Default}
      end || Type <- [set, ordered_set], Concurrent <- [false, true]].
 
+tree_update_handle() ->
+    [begin
+         T = ets:new(tree_update_handle, [ordered_set, public, {write_concurrency, Concurrent} | Options]),
+         true = ets:insert(T, [{a, 1, initial}, {b, 2, initial}, {c, 3, initial}]),
+         [{b, 2, initial}] = ets:slot(T, 1),
+         Before = ets:info(T, memory),
+         Rejected = badarg(fun() -> ets:update_element(T, bb, [{3, compound}, {4, invalid}], {other, 9, initial}) end),
+         RolledBack = {ets:info(T, memory) =:= Before, ets:lookup(T, bb), ets:slot(T, 2)},
+         Big = 1 bsl 90,
+         Total = 2 + Big,
+         Total = ets:update_counter(T, b, Big),
+         Payload = {refc, binary:copy(<<45, 92>>, 400)},
+         true = ets:update_element(T, b, {3, Payload}),
+         {Rejected, RolledBack, ets:slot(T, 1), ets:prev(T, b), ets:next(T, b)}
+     end || Concurrent <- [false, true], Options <- [[], [compressed]]].
+
 badarg(Fun) ->
     try Fun() catch error:badarg -> badarg end.
 "#;
@@ -266,4 +282,14 @@ fn ets_fixed_lock_array_segment_growth_and_shrink_match_otp() {
         .unwrap();
     reference.load("ets_point_ops_diff", &beam).unwrap();
     run("large_hash_directory", &reference, &beam);
+}
+
+#[test]
+fn ets_tree_update_handle_rolls_back_and_replaces_the_slot_like_otp() {
+    let reference = RefErl::start().expect("OTP 29.1.1 reference runtime");
+    let beam = reference
+        .compile_named("ets_point_ops_diff", SOURCE, &[])
+        .unwrap();
+    reference.load("ets_point_ops_diff", &beam).unwrap();
+    run("tree_update_handle", &reference, &beam);
 }

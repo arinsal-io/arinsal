@@ -394,6 +394,10 @@ impl ModuleIndex {
 mod tests {
     use super::ModuleIndex;
     use arinsal_term::global_atoms;
+    fn module_index() -> ModuleIndex {
+        arinsal_difftest::start_test_allocators();
+        ModuleIndex::new()
+    }
 
     fn name_at(index: &ModuleIndex, i: usize) -> String {
         global_atoms()
@@ -404,7 +408,7 @@ mod tests {
 
     #[test]
     fn put_module_index_is_creation_order() {
-        let mut index = ModuleIndex::new();
+        let mut index = module_index();
         similar_asserts::assert_eq!(index.put_module("mi_first"), Some(0));
         similar_asserts::assert_eq!(index.put_module("mi_second"), Some(1));
         similar_asserts::assert_eq!(index.put_module("mi_first"), Some(0));
@@ -446,7 +450,7 @@ mod tests {
 
     #[test]
     fn curr_old_on_load_share_one_module_slot() {
-        let mut index = ModuleIndex::new();
+        let mut index = module_index();
         similar_asserts::assert_eq!(index.put_module("mi_one"), Some(0));
         similar_asserts::assert_eq!(index.insert("mi_one", 1), None);
         similar_asserts::assert_eq!(index.set_old("mi_one", 2), None);
@@ -470,7 +474,7 @@ mod tests {
     #[test]
     fn make_current_old_then_insert_keeps_previous_curr_as_old() {
         // Port of beam_bif_load.c `delete_code` then `beam_load_finalize_code` writing curr.
-        let mut index = ModuleIndex::new();
+        let mut index = module_index();
         similar_asserts::assert_eq!(index.insert("mi_reload", 1), None);
         similar_asserts::assert_eq!(index.make_current_old("mi_reload"), Some(1));
         similar_asserts::assert_eq!(index.get("mi_reload").copied(), None);
@@ -491,7 +495,7 @@ mod tests {
     #[test]
     fn staging_clone_copies_curr_old_on_load() {
         // Port of module.c `copy_module` / `module_start_staging`.
-        let mut src = ModuleIndex::new();
+        let mut src = module_index();
         src.insert("mi_staged", 7);
         src.set_old("mi_staged", 8);
         src.set_on_load("mi_other", 9);
@@ -507,7 +511,7 @@ mod tests {
     #[test]
     fn abort_erases_modules_put_after_staging_started() {
         // Port of module.c `module_end_staging` abort / index.c `index_erase_latest_from`.
-        let mut index = ModuleIndex::new();
+        let mut index = module_index();
         index.put_module("mi_keep");
         let entries = index.code_size();
         index.put_module("mi_aborted");
@@ -523,7 +527,7 @@ mod tests {
 
     #[test]
     fn hash_grows_and_clone_keeps_every_module() {
-        let mut index = ModuleIndex::new();
+        let mut index = module_index();
         for i in 0..300 {
             let name = format!("mi_grow_{i}");
             similar_asserts::assert_eq!(index.put_module(&name), Some(i));
@@ -546,7 +550,7 @@ mod tests {
 
     #[test]
     fn module_hash_is_atom_index() {
-        let mut index = ModuleIndex::new();
+        let mut index = module_index();
         let atom = global_atoms().intern("mi_hash").expect("atom");
         index.put_module("mi_hash");
         let entry = index.entry(&atom).expect("module");

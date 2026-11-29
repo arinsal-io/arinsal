@@ -64,6 +64,7 @@ pub fn erl_start(
     distribution_buffer_busy_limit_kb: Option<u64>,
     initial_env: &[(String, String)],
 ) -> Result<Vm, VmError> {
+    early_init(workers)?;
     // erts_sys_env_init runs from erl_sys_args after erts_sys_pre_init and before erl_sys_init.
     crate::erl_osenv::erts_sys_env_init(initial_env);
     // Port of erts/emulator/sys/common/erl_sys_common_misc.c (erts_init_sys_common_misc):
@@ -134,6 +135,50 @@ pub fn erl_start(
     crate::natives::nif::init_socket_reactor();
     runtime.erts_start_schedulers()?;
     Ok(vm)
+}
+
+// Port of erts/emulator/beam/erl_init.c (early_init), OTP-29.1.1.
+fn early_init(workers: usize) -> Result<(), VmError> {
+    let workers = workers.max(1);
+    let flags = arinsal_args::active_emulator_flags();
+    let (cpus, cpus_online) = arinsal_alloc::cpuinfo::default_schedulers();
+    let dirty_cpu_workers =
+        arinsal_args::resolve_scheduler_count_online(flags.dirty_cpu_schedulers, cpus, cpus_online)
+            .map_or(cpus, |(total, _)| total)
+            .clamp(1, workers);
+    let dirty_instances = flags
+        .allocator_options
+        .iter()
+        .find(|flag| flag.name == "+Mdai")
+        .and_then(|flag| flag.value.as_deref())
+        .and_then(|value| {
+            if value == "max" {
+                Some(dirty_cpu_workers)
+            } else {
+                value
+                    .parse()
+                    .ok()
+                    .map(|count: usize| count.min(dirty_cpu_workers))
+            }
+        });
+    let allocator_flags = flags
+        .allocator_options
+        .iter()
+        .map(|flag| (flag.name.as_str(), flag.value.as_deref()))
+        .collect::<Vec<_>>();
+    arinsal_alloc::typed::erts_alloc_init(
+        workers,
+        dirty_cpu_workers,
+        dirty_instances.unwrap_or(0),
+        &allocator_flags,
+    )
+    .map_err(|_| VmError::Unsupported("erts_alloc_init: allocators already started".into()))?;
+    arinsal_args::configure_allocator_options(arinsal_args::ActiveAllocatorOptions {
+        schedulers: flags.schedulers.map(|count| count.total),
+        dirty_instances,
+        flags: flags.allocator_options,
+    });
+    Ok(())
 }
 
 /// Loads the preloaded modules into one staging code index and commits it once.

@@ -1,3 +1,4 @@
+use arinsal_sched::unique::ordinary_ref_words;
 use arinsal_sched::{
     Config, ErtsThrPrgrLaterOp, Payload, Pid, Scheduler, Signal, Task,
     erts_schedule_thr_prgr_later_cleanup_op_current,
@@ -644,7 +645,7 @@ fn timer_firing() {
     // The owning scheduler accesses its timer (`access_sched_local_btm`).
     let remaining = common::on_scheduler(&sched, 1, move |_| {
         arinsal_sched::erts_get_scheduler_data::<CountTask, _>(|esdp| {
-            arinsal_sched::erts_access_sched_local_btm(esdp, cancelled, true)
+            arinsal_sched::erts_access_sched_local_btm(esdp, ordinary_ref_words(cancelled), true)
         })
         .unwrap()
     });
@@ -1155,12 +1156,7 @@ fn wait_timer_keeps_its_position_across_reentry() {
                     };
                 }
                 {
-                    arinsal_sched::erts_set_proc_timer_term(
-                        ctx.receive_timer(),
-                        ctx.pid(),
-                        ctx.esdp(),
-                        pos,
-                    );
+                    ctx.erts_set_proc_timer_term(pos);
                     let _ = ctx.clear_active_unless_queued();
                 }
             })
@@ -1207,6 +1203,7 @@ fn start_scheduler<T: arinsal_sched::Task>(
     config: arinsal_sched::Config,
 ) -> arinsal_sched::Scheduler<T> {
     let dirty_cpu_online = config.dirty_cpu_schedulers.max(1);
+    arinsal_alloc::typed::configure(config.workers, 0).expect("start emulator allocators");
     let scheduler = Scheduler::erts_init_scheduling(config, dirty_cpu_online);
     scheduler.erts_start_schedulers();
     scheduler

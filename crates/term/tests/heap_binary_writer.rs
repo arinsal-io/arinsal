@@ -7,6 +7,7 @@ use similar_asserts::assert_eq;
 
 #[test]
 fn every_small_binary_split_preserves_bytes_and_gc_state() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     for len in 0..=64 {
         let bytes = (0..len).map(|i| (i * 137 + 23) as u8).collect::<Vec<_>>();
@@ -29,6 +30,7 @@ mod support;
 
 #[test]
 fn cancel_partial_binary_releases_the_reservation() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = ProcessHeap::with_words(256);
     let available = heap.words_left();
@@ -43,6 +45,7 @@ fn cancel_partial_binary_releases_the_reservation() {
 /// offset 0x60; changing one keeps the other flags.
 #[test]
 fn gc_flags_live_in_the_process_flags_word() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     use arinsal_term::{ProcessHeap, pflags};
     let mut heap = ProcessHeap::with_words(16);
     assert!(heap.gc_enabled() && !heap.force_gc());

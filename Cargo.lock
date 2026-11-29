@@ -63,6 +63,7 @@ name = "arinsal_beamasm"
 version = "0.0.1"
 dependencies = [
  "arinsal_a64",
+ "arinsal_alloc",
  "arinsal_beam",
  "arinsal_beamasm",
  "arinsal_beamops",
@@ -95,6 +96,7 @@ name = "arinsal_beamops"
 version = "0.0.1"
 dependencies = [
  "arinsal_beam",
+ "arinsal_difftest",
  "arinsal_etf",
  "arinsal_spec",
  "arinsal_term",
@@ -122,6 +124,7 @@ dependencies = [
 name = "arinsal_difftest"
 version = "0.0.1"
 dependencies = [
+ "arinsal_alloc",
  "arinsal_arith",
  "arinsal_etf",
  "arinsal_sched",
@@ -206,11 +209,12 @@ dependencies = [
  "arinsal_arith",
  "arinsal_difftest",
  "arinsal_drv",
+ "arinsal_erts_process",
  "arinsal_etf",
  "arinsal_maps",
- "arinsal_sched",
  "arinsal_term",
  "arinsal_term_test_symbols",
+ "arinsal_thr_progress",
  "parking_lot",
  "similar-asserts",
  "smallvec",
@@ -221,11 +225,13 @@ name = "arinsal_external"
 version = "0.0.1"
 dependencies = [
  "arinsal_alloc",
+ "arinsal_difftest",
  "arinsal_maps",
  "arinsal_term",
  "arinsal_term_test_symbols",
  "flate2",
  "rustix",
+ "similar-asserts",
  "smallvec",
 ]
 
@@ -243,9 +249,11 @@ name = "arinsal_loader"
 version = "0.0.1"
 dependencies = [
  "arinsal_beam",
+ "arinsal_difftest",
  "arinsal_spec",
  "arinsal_term",
  "arinsal_term_test_symbols",
+ "similar-asserts",
  "thiserror",
 ]
 
@@ -255,8 +263,8 @@ version = "0.0.1"
 dependencies = [
  "arinsal_alloc",
  "arinsal_difftest",
+ "arinsal_erts_process",
  "arinsal_etf",
- "arinsal_sched",
  "arinsal_term",
  "arinsal_term_test_symbols",
  "proptest",
@@ -271,10 +279,10 @@ dependencies = [
  "arinsal_alloc",
  "arinsal_difftest",
  "arinsal_drv",
+ "arinsal_erts_process",
  "arinsal_etf",
  "arinsal_external",
  "arinsal_maps",
- "arinsal_sched",
  "arinsal_term",
  "arinsal_term_test_symbols",
  "cc",
@@ -319,10 +327,10 @@ version = "0.0.1"
 dependencies = [
  "arinsal_difftest",
  "arinsal_drv",
+ "arinsal_erts_process",
  "arinsal_etf",
  "arinsal_nif",
  "arinsal_nif_file",
- "arinsal_sched",
  "arinsal_term",
  "arinsal_term_test_symbols",
  "arinsal_vm",
@@ -400,8 +408,8 @@ version = "0.0.1"
 dependencies = [
  "arinsal_alloc",
  "arinsal_difftest",
+ "arinsal_erts_process",
  "arinsal_etf",
- "arinsal_sched",
  "arinsal_term",
  "arinsal_term_test_symbols",
  "cc",

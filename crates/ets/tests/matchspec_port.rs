@@ -36,6 +36,7 @@ fn ref_erl() -> Option<RefErl> {
 }
 
 fn options(table_type: TableType) -> TableOptions {
+    arinsal_difftest::start_nif_test_scheduler();
     TableOptions {
         name: global_atoms().intern("matchspec_port").unwrap(),
         named_table: false,
@@ -84,6 +85,7 @@ fn canonical_list(term: OwnedTerm) -> OwnedTerm {
 
 #[test]
 fn test_ms_results_vs_erl() {
+    arinsal_difftest::start_nif_test_scheduler();
     let Some(erl) = ref_erl() else { return };
     for seed in 0..200 {
         let value = seed - 100;
@@ -143,6 +145,7 @@ fn test_ms_results_vs_erl() {
 
 #[test]
 fn map_guard_sorts_evaluated_keys_like_otp() {
+    arinsal_difftest::start_nif_test_scheduler();
     let Some(erl) = ref_erl() else { return };
     let object = tuple(vec![
         int(11),
@@ -183,6 +186,7 @@ fn map_guard_sorts_evaluated_keys_like_otp() {
 
 #[test]
 fn tuple_construction_evaluates_nested_matchspec_expressions_like_otp() {
+    arinsal_difftest::start_nif_test_scheduler();
     let Some(erl) = ref_erl() else { return };
     let factor = 0x0fff_ffff;
     let beam = erl
@@ -231,6 +235,7 @@ fn tuple_construction_evaluates_nested_matchspec_expressions_like_otp() {
 
 #[test]
 fn tuple_construction_in_guard_matches_otp() {
+    arinsal_difftest::start_nif_test_scheduler();
     let Some(erl) = ref_erl() else { return };
     let beam = erl
         .compile_named(
@@ -286,6 +291,7 @@ fn tuple_construction_in_guard_matches_otp() {
 
 #[test]
 fn ets_test_ms_errors_vs_erl() {
+    arinsal_difftest::start_nif_test_scheduler();
     let Some(erl) = ref_erl() else { return };
     let object = tuple(vec![int(1)]);
     let spec = list(vec![tuple(vec![
@@ -314,6 +320,7 @@ fn ets_test_ms_errors_vs_erl() {
 
 #[test]
 fn select_order_vs_erl() {
+    arinsal_difftest::start_nif_test_scheduler();
     let Some(erl) = ref_erl() else { return };
     let beam = erl
         .compile_named(
@@ -355,6 +362,7 @@ fn select_order_vs_erl() {
 
 #[test]
 fn select_replace_vs_erl() {
+    arinsal_difftest::start_nif_test_scheduler();
     let Some(erl) = ref_erl() else { return };
     let beam = erl
         .compile_named(
@@ -404,6 +412,7 @@ fn select_replace_vs_erl() {
 
 #[test]
 fn match_spec_run_vs_erl() {
+    arinsal_difftest::start_nif_test_scheduler();
     let Some(erl) = ref_erl() else { return };
     let objects = list((0..20).map(|n| tuple(vec![int(n), atom("item")])).collect());
     let spec = list(vec![tuple(vec![

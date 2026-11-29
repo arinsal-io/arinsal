@@ -143,6 +143,7 @@ mod export_entry_tests {
 
     #[test]
     fn export_object_has_its_shared_lambda_before_publication() {
+        arinsal_difftest::start_test_allocators();
         let module = global_atoms()
             .intern("export_lambda_creation_test")
             .unwrap();

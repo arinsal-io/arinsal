@@ -276,6 +276,7 @@ mod tests {
 
     #[test]
     fn native_range_becomes_visible_when_its_code_index_commits() {
+        arinsal_difftest::start_test_allocators();
         let indexes = Arc::new(crate::code_ix::CodeIndexes::new());
         let start = 0x2000;
 
@@ -300,6 +301,7 @@ mod tests {
     // may then reuse the same executable span; it must replace the retired staging entry.
     #[test]
     fn purge_reload_replaces_ranges_after_a_staging_snapshot() {
+        arinsal_difftest::start_test_allocators();
         // A private instance: the test replaces the whole range table.
         let indexes = Arc::new(crate::code_ix::CodeIndexes::new());
         let (start, end) = (0x1000, 0x1100);

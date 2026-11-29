@@ -128,6 +128,7 @@ const CASES: &[(i64, i64, i64)] = &[
 
 #[test]
 fn differential_merge_order_and_sharing() {
+    arinsal_difftest::start_test_allocators();
     arinsal_term::init_global_literals();
     let eval = format!(
         "lists:foreach(fun({{A,B,Off}}) -> \
@@ -167,6 +168,7 @@ fn erl_cases() -> String {
 
 #[test]
 fn yielding_merge_matches_unbounded_merge() {
+    arinsal_difftest::start_test_allocators();
     arinsal_term::init_global_literals();
     let mut heap = VecHeap::new();
     let left = int_map(&mut heap, 1..=5000, 0);
@@ -208,6 +210,7 @@ type Attempt<'a> = dyn Fn(&mut ProcessHeap) -> Result<Term, MapError> + 'a;
 
 #[test]
 fn small_young_heap_spills_map_results_into_heap_fragments() {
+    arinsal_difftest::start_test_allocators();
     arinsal_term::init_global_literals();
     let mut heap = VecHeap::new();
     let left = int_map(&mut heap, 1..=200, 0);

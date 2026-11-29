@@ -1,5 +1,11 @@
 use super::*;
 
+// Port of erts/emulator/beam/erl_process.h (`MAX_HEAP_SIZE_*`), OTP-29.1.1.
+const MAX_HEAP_KILL: u64 = 1;
+const MAX_HEAP_LOG: u64 = 1 << 1;
+const MAX_HEAP_INCLUDE_SHARED_BINARIES: u64 = 1 << 2;
+const MAX_HEAP_FLAG_BITS: u32 = 3;
+
 /// Port of erts/emulator/beam/erl_gc.c (ERTS_ABANDON_HEAP_COST), OTP-29.1.1.
 pub(super) const ABANDON_HEAP_COST: i32 = 10;
 
@@ -25,12 +31,40 @@ impl Default for MaxHeap {
     }
 }
 
+impl MaxHeap {
+    /// Unpack `MAX_HEAP_SIZE_GET` and `MAX_HEAP_SIZE_FLAGS_GET`.
+    pub(crate) fn from_word(word: u64) -> Self {
+        Self {
+            size: word >> MAX_HEAP_FLAG_BITS,
+            kill: word & MAX_HEAP_KILL != 0,
+            log: word & MAX_HEAP_LOG != 0,
+            include_shared_binaries: word & MAX_HEAP_INCLUDE_SHARED_BINARIES != 0,
+        }
+    }
+
+    /// Pack the size and flags into the word owned by the process or system defaults.
+    pub(crate) fn word(self) -> u64 {
+        (self.size << MAX_HEAP_FLAG_BITS)
+            | (u64::from(self.kill) * MAX_HEAP_KILL)
+            | (u64::from(self.log) * MAX_HEAP_LOG)
+            | (u64::from(self.include_shared_binaries) * MAX_HEAP_INCLUDE_SHARED_BINARIES)
+    }
+}
+
 impl Process {
+    /// The process's packed `max_heap_size` settings, read under the process lock.
+    pub(crate) fn max_heap(&self) -> MaxHeap {
+        MaxHeap::from_word(self.heap.abi.max_heap_size)
+    }
+
+    /// Store the heap limit and flags together in `p->max_heap_size`.
+    pub(crate) fn set_max_heap(&mut self, limit: MaxHeap) {
+        self.heap.abi.max_heap_size = limit.word();
+    }
+
     /// Whether this process has a `max_heap_size` limit. The peak is tracked only then.
     pub(super) fn max_heap_limited(&self) -> bool {
-        self.cold
-            .as_ref()
-            .is_some_and(|cold| cold.max_heap.size != 0)
+        self.heap.abi.max_heap_size >> MAX_HEAP_FLAG_BITS != 0
     }
 }
 

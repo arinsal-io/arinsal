@@ -365,15 +365,8 @@ pub extern "C" fn beam_jit_wait_timeout(
                 // timer is `c_p->common.timer`, the wheel is `esdp->timer_wheel`. A timer
                 // already set for this receive stays as it is.
                 arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-                    let pid = process
-                        .self_pid()
-                        .expect("native wait_timeout runs on a live process");
-                    arinsal_sched::erts_set_proc_timer_term(
-                        receive_probe(process).receive_timer(),
-                        pid,
-                        esdp,
-                        pos,
-                    );
+                    let probe = *receive_probe(process);
+                    esdp.with_c_p(&probe, process, |_, ctx| ctx.erts_set_proc_timer_term(pos));
                 })
                 .expect(
                     "native code runs inside an executor slice, which publishes its scheduler data",
@@ -547,6 +540,7 @@ mod tests {
 
     #[test]
     fn printable_return_address_skips_a_trace_frame() {
+        arinsal_difftest::start_test_allocators();
         crate::beam_jit_main::beamasm_init();
         let continuation = 0x1234_5678_u64;
         for kind in [

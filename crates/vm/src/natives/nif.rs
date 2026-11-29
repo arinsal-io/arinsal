@@ -175,7 +175,7 @@ fn close_dynlib(lib: Arc<ModuleNif>) {
         lib.library.close();
         return;
     };
-    let sched_ix = arinsal_sched::current_normal_scheduler().map_or(0, |ix| ix + 1);
+    let sched_ix = arinsal_erts_process::current_normal_scheduler().map_or(0, |ix| ix + 1);
     scheduler.erts_schedule_misc_aux_work(sched_ix, move || lib.library.close());
 }
 
@@ -1961,7 +1961,7 @@ pub(super) fn thread_type() -> std::ffi::c_int {
         SchedulerType::DirtyIo => return 3,
         SchedulerType::Normal => {}
     }
-    if arinsal_sched::current_normal_scheduler().is_some() {
+    if arinsal_erts_process::current_normal_scheduler().is_some() {
         1
     } else {
         0

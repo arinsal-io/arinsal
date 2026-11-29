@@ -113,6 +113,7 @@ mod tests {
 
     #[test]
     fn many_producers_preserve_each_producers_fifo_order() {
+        crate::start_test_allocators();
         init_progress();
         const PRODUCERS: usize = 4;
         const ITEMS: usize = 500;
@@ -151,6 +152,7 @@ mod tests {
 
     #[test]
     fn clean_and_inspect_report_thread_progress_waits() {
+        crate::start_test_allocators();
         init_progress();
         let queue = ThrQueue::new();
         queue.push(1usize);

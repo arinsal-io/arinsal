@@ -10,6 +10,7 @@ use similar_asserts::assert_eq;
 
 #[test]
 fn live_off_heap_chain_longer_than_one_million_survives_heap_resize() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     const BINARIES: usize = 1_200_000;
     const HEAP_WORDS: usize = 3 + 5 + 2; // BinRef, SubBits, and cons.

@@ -5,9 +5,8 @@ use arinsal_term_test_symbols as _;
 pub mod common;
 use similar_asserts::assert_eq;
 
-use arinsal_sched::{
-    Config, PortExecution, PortRunQueue, RunPort, Scheduler, Task, current_normal_scheduler,
-};
+use arinsal_erts_process::current_normal_scheduler;
+use arinsal_sched::{Config, PortExecution, PortRunQueue, RunPort, Scheduler, Task};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -192,6 +191,7 @@ fn start_scheduler<T: arinsal_sched::Task>(
     config: arinsal_sched::Config,
 ) -> arinsal_sched::Scheduler<T> {
     let dirty_cpu_online = config.dirty_cpu_schedulers.max(1);
+    arinsal_alloc::typed::configure(config.workers, 0).expect("start emulator allocators");
     let scheduler = Scheduler::erts_init_scheduling(config, dirty_cpu_online);
     scheduler.erts_start_schedulers();
     scheduler

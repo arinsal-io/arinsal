@@ -593,6 +593,7 @@ mod tests {
 
     #[test]
     fn atoms_are_quoted_like_erts() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let table = global_atoms();
         let plain = Term::atom(table.intern("hello_World1").unwrap());
         let quoted = Term::atom(table.intern("Hello world").unwrap());

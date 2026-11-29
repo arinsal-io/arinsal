@@ -83,6 +83,7 @@ fn node_shapes(map: Term) -> Vec<(u64, Vec<u8>)> {
 #[test]
 #[cfg(not(miri))]
 fn differential_5000_mixed_maps() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let expression = r#"erts_debug:set_internal_state(available_internal_state,true),
         F=fun(I)->case I rem 6 of
@@ -353,6 +354,7 @@ fn differential_mixed_hamt_comparison_sizes() {
 
 #[test]
 fn nested_hamt_key_and_value() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = VecHeap::new();
     let mut builder = TermBuilder::new(&mut heap);

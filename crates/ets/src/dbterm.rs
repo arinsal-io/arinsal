@@ -6,10 +6,13 @@
 //! allocated once and freed once. This module holds the only raw allocation of the crate's
 //! stored objects; everything else reaches the words through the safe slice field.
 
-use super::{Compressed, EtsError, OffHeap};
+use super::{Compressed, EtsError, MEM_COUNTER_ID, NITEMS_COUNTER_ID, OffHeap, TableOptions};
+use crate::flxctr::FlxCtr;
+use crate::match_spec::cmp_partly_bound;
 use arinsal_alloc::typed::{ets_alloc_words, ets_free_words, ets_realloc_words};
 use arinsal_term::{HeapAlloc, MagicBin, Node as TermNode, Term, TermError, WritableBinary, cmp};
 use std::cmp::Ordering;
+use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -343,6 +346,13 @@ impl<P> Drop for DbTerm<P> {
 }
 
 impl<P: Prefix> DbTerm<P> {
+    /// Publish a resized block at the same link, transferring its hash or tree prefix.
+    // Port of erts/emulator/beam/erl_db_util.c (db_finalize_resize), OTP-29.1.1.
+    pub(crate) fn replace_row(&mut self, mut replacement: Self) -> Self {
+        std::mem::swap(&mut self.prefix, &mut replacement.prefix);
+        std::mem::replace(self, replacement)
+    }
+
     const HEAD_WORDS: usize = {
         assert!(
             std::mem::size_of::<Node<P>>()
@@ -653,9 +663,9 @@ impl Slot {
         Self(link)
     }
 
-    /// The link the slot addresses. Slots are only made from, and used within, one AVL routine
-    /// that holds `&mut` to the whole tree, and rotations only exchange which block sits in a
-    /// slot, so every slot on the stack stays valid and is not otherwise referenced.
+    /// The link the slot addresses. Slots live within an exclusive tree operation.
+    /// AVL rotations exchange which block sits in a slot. The update handle holds its slot
+    /// only while the tree structure stays fixed.
     fn link<'a>(self) -> &'a mut Link {
         // SAFETY: see above; the pointer is non-null because only `of` makes slots that are used.
         unsafe { &mut *self.0 }
@@ -664,6 +674,125 @@ impl Slot {
 
 fn node(link: &mut Link) -> &mut TreeDbTerm {
     link.as_mut().expect("AVL slot holds a node")
+}
+
+/// `DbUpdateHandle` from the lookup until the owning table or base unlocks.
+// Port of erts/emulator/beam/erl_db_util.h (DbUpdateHandle), OTP-29.1.1.
+#[must_use]
+pub(crate) struct TreeDbHandle<'a> {
+    root: Slot,
+    bp: Slot,
+    new_object: bool,
+    version: &'a mut u64,
+    static_stack: Option<&'a mut DbTreeStack>,
+    counters: &'a FlxCtr,
+    expanded: Option<super::DbUpdateTuple>,
+    _tree: PhantomData<&'a mut Link>,
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (find_node2), OTP-29.1.1.
+fn find_node2(mut slot: Slot, key: Term, keypos: usize) -> Option<Slot> {
+    while let Some(row) = slot.link() {
+        slot = match cmp(key, row.key(keypos)) {
+            Ordering::Equal => return Some(slot),
+            Ordering::Less => Slot::of(&mut row.prefix.left),
+            Ordering::Greater => Slot::of(&mut row.prefix.right),
+        };
+    }
+    None
+}
+
+impl<'a> TreeDbHandle<'a> {
+    // Port of erts/emulator/beam/erl_db_tree.c (db_lookup_dbterm_tree_common), OTP-29.1.1.
+    pub(crate) fn lookup<H: HeapAlloc>(
+        root: &'a mut Link,
+        key: Term,
+        default: Option<Term>,
+        options: &TableOptions,
+        counters: &'a FlxCtr,
+        (version, mut static_stack): (&'a mut u64, Option<&'a mut DbTreeStack>),
+        heap: &mut H,
+    ) -> Result<Option<Self>, EtsError> {
+        let root = Slot::of(root);
+        let keypos = options.keypos;
+        let (bp, new_object) = match find_node2(root, key, keypos) {
+            Some(bp) => (bp, false),
+            None => {
+                let Some(default) = default else {
+                    return Ok(None);
+                };
+                let bp = super::with_update_default(heap, keypos, key, default, |tuple| {
+                    let row = StoredTerm::copy_for_table(tuple, options.compressed, keypos, 3)?;
+                    counters.add(MEM_COUNTER_ID, row.db_size_words() as isize);
+                    tree_insert(root.link(), row, key, keypos, true);
+                    counters.add(NITEMS_COUNTER_ID, 1);
+                    *version += 1;
+                    if let Some(stack) = &mut static_stack {
+                        stack.reset(*version);
+                    }
+                    Ok(find_node2(root, key, keypos).expect("the default was just inserted"))
+                })?;
+                (bp, true)
+            }
+        };
+        Ok(Some(Self {
+            root,
+            bp,
+            new_object,
+            counters,
+            version,
+            static_stack,
+            expanded: None,
+            _tree: PhantomData,
+        }))
+    }
+
+    fn dbterm(&mut self) -> &mut TreeDbTerm {
+        node(self.bp.link())
+    }
+
+    /// The locked record and the temporary tuple used by `DB_MUST_RESIZE`.
+    pub(crate) fn record(&mut self) -> (&mut TreeDbTerm, &mut Option<super::DbUpdateTuple>) {
+        (node(self.bp.link()), &mut self.expanded)
+    }
+
+    // Port of erts/emulator/beam/erl_db_tree.c (db_finalize_dbterm_tree_common), OTP-29.1.1.
+    pub(crate) fn finalize(&mut self, ok: bool, options: &TableOptions) -> Result<(), EtsError> {
+        let mut result = Ok(());
+        if let Some(tuple) = self.expanded.take()
+            && ok
+        {
+            match super::db_finalize_resize(self.dbterm(), options, tuple) {
+                Ok(old) => {
+                    let words = self.dbterm().db_size_words() as isize;
+                    self.counters.add(MEM_COUNTER_ID, words);
+                    self.reset_static_stack();
+                    self.counters
+                        .add(MEM_COUNTER_ID, -(old.db_size_words() as isize));
+                    drop(old);
+                }
+                Err(error) => result = Err(error),
+            }
+        }
+        if self.new_object && (!ok || result.is_err()) {
+            let key = self.dbterm().key(options.keypos);
+            let removed = tree_linkout(self.root.link(), key, options.keypos, &mut |_| true)
+                .expect("the handle still holds the inserted record's lock");
+            self.counters
+                .add(MEM_COUNTER_ID, -(removed.db_size_words() as isize));
+            self.counters.add(NITEMS_COUNTER_ID, -1);
+            self.reset_static_stack();
+        }
+        result
+    }
+
+    // Port of erts/emulator/beam/erl_db_tree.c (reset_static_stack), OTP-29.1.1.
+    fn reset_static_stack(&mut self) {
+        *self.version += 1;
+        if let Some(stack) = &mut self.static_stack {
+            stack.reset(*self.version);
+        }
+    }
 }
 
 /// Port of erts/emulator/beam/erl_db_tree.c (tree_balance_left), OTP-29.1.1. Returns whether
@@ -1301,7 +1430,7 @@ impl<S: StackStorage> DbTreeStack<S> {
         self.entries.pop(self.pos)
     }
 
-    fn top<'tree>(&self, _tree: &'tree Link) -> Option<&'tree TreeNode> {
+    pub(crate) fn top<'tree>(&self, _tree: &'tree Link) -> Option<&'tree TreeNode> {
         let node = self.entries.top(self.pos)?;
         // SAFETY: entries point into the tree borrowed by `_tree` and that has not been
         // changed since they were pushed (see the type's contract).
@@ -1350,37 +1479,42 @@ impl<S: StackStorage> DbTreeStack<S> {
         true
     }
 
-    /// Find the first key accepted by a monotone bound while building the path used by
-    /// `find_next` or `find_prev` for the rest of the traversal.
+    /// Position the stack at the strict successor or predecessor of a partly bound key.
     // Port of erts/emulator/beam/erl_db_tree.c (`find_next_from_pb_key`,
     // `find_prev_from_pb_key`), OTP-29.1.1.
-    pub(crate) fn find_first_eligible<'a>(
+    pub(crate) fn find_from_partly_bound(
         &mut self,
-        root: &'a Link,
+        root: &Link,
+        bound: Term,
         reverse: bool,
         keypos: usize,
-        eligible: impl Fn(Term) -> bool,
-    ) -> Option<&'a TreeNode> {
+    ) -> Option<Term> {
         self.clear();
         self.slot = 0;
         let mut this = root.as_ref();
         let mut candidate = 0;
         while let Some(node) = this {
             self.push(node);
-            let accepted = eligible(node.key(keypos));
-            if accepted {
-                candidate = self.pos;
-            }
-            this = if accepted == reverse {
+            let key = node.key(keypos);
+            let order = cmp_partly_bound(bound, key);
+            let accepted = if reverse { order > 0 } else { order < 0 };
+            let next = if accepted == reverse {
                 node.prefix.right.as_ref()
             } else {
                 node.prefix.left.as_ref()
             };
+            if accepted {
+                if next.is_none() {
+                    return Some(key);
+                }
+                candidate = self.pos;
+            }
+            this = next;
         }
         while self.pos > candidate {
             self.pop();
         }
-        self.top(root)
+        self.top(root).map(|node| node.key(keypos))
     }
 
     /// Move the stack top to `slot`, forward or back, inside the tree whose nodes the stack

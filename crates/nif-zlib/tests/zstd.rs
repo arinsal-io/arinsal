@@ -557,7 +557,7 @@ fn lone_integer_is_not_an_iolist_like_erts() {
 #[test]
 fn unaligned_byte_sized_bitstring_is_a_dictionary_like_erts() {
     let dict = b"hello hello hello hello dictionary";
-    let mut heap = ProcessHeap::with_words(1 << 16);
+    let mut heap = common::process_heap(1 << 16);
     let unaligned = unaligned_binary(&mut heap, dict);
     let level = arinsal_term::from_owned(&O::Int(3), &mut heap).unwrap();
     let library = common::zstd_library();
@@ -673,7 +673,7 @@ fn run_zstd_on(ctx: &O, data: &[u8], _pledge: bool) -> Vec<u8> {
 #[test]
 fn context_is_freed_with_the_heap_that_holds_its_reference() {
     let owner = {
-        let mut heap = ProcessHeap::with_words(1024);
+        let mut heap = common::process_heap(1024);
         let resource =
             common::zstd_call_owned_as(&mut heap, "init_compress_nif", &[], None).unwrap();
         resource_term_owner(&resource, &mut heap)

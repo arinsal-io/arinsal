@@ -31,6 +31,7 @@ fn sign(order: Ordering) -> i8 {
 
 #[test]
 fn compound_term_comparison_matches_erts() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let expression = r#"
         BasePairs = [

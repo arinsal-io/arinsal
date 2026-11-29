@@ -2434,7 +2434,7 @@ struct VmHooks {
 
 impl arinsal_drv::SystemHooks for VmHooks {
     fn monotonic_nanos(&self) -> i128 {
-        arinsal_sched::erl_time_sup::monotonic_time_nanos()
+        arinsal_erts_process::erl_time_sup::monotonic_time_nanos()
     }
 
     fn time_offset_nanos(&self) -> i128 {
@@ -2443,7 +2443,7 @@ impl arinsal_drv::SystemHooks for VmHooks {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos() as i128;
-            wall - arinsal_sched::erl_time_sup::monotonic_time_nanos()
+            wall - arinsal_erts_process::erl_time_sup::monotonic_time_nanos()
         })
     }
 
@@ -3851,7 +3851,7 @@ pub(crate) fn link(
             Some(link) if link.unlinking() == 0 => {}
             _ => return Ok(true),
         }
-        let unlink_id = crate::process::erts_proc_sig_new_unlink_id(&mut process.uniq_counter);
+        let unlink_id = crate::process::erts_proc_sig_new_unlink_id(&mut process.heap.abi.uniq);
         let mut prio = false;
         if let Some(mut link) = process.links.get_mut(key) {
             // bif.c unlink_1 (is_internal_port): unlink_clear_prio, then `ilnk->unlinking`.

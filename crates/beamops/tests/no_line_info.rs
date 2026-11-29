@@ -1,10 +1,12 @@
 use arinsal_beam::parse;
 use arinsal_beamops::transform_module;
 use arinsal_term_test_symbols as _;
+use similar_asserts::assert_eq;
 use std::{fs, process::Command};
 
 #[test]
 fn no_line_info_functions_receive_nil_function_lines() {
+    arinsal_difftest::start_test_allocators();
     let dir = std::env::temp_dir().join(format!(
         "arinsal-beamops-no-line-info-{}",
         std::process::id()

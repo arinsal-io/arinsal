@@ -57,6 +57,7 @@ pub fn call_owned(heap: &mut ProcessHeap, name: &str, args: &[O]) -> Result<O, B
 
 /// `name(args...)` on a fresh heap.
 pub fn call(name: &str, args: &[O]) -> Result<O, Badarg> {
+    library();
     let mut heap = ProcessHeap::with_words(2048);
     call_owned(&mut heap, name, args)
 }

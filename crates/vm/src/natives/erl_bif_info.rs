@@ -289,16 +289,6 @@ pub(crate) fn system_info_body(process: &mut Process, selector: Term) -> Result<
     if let Some(item) = crate::natives::sys::alloc_info::system_info(process, selector) {
         return item;
     }
-    let owned_selector = arinsal_term::to_owned(selector).ok();
-    if let Some(arinsal_etf::OwnedTerm::Tuple(parts)) = owned_selector.as_ref()
-        && let [
-            arinsal_etf::OwnedTerm::Atom(operation),
-            arinsal_etf::OwnedTerm::Atom(name),
-        ] = parts.as_slice()
-        && operation == "allocator"
-    {
-        return crate::natives::sys::allocator_system_info(process, name);
-    }
     let name = selector
         .as_atom()
         .and_then(|atom| global_atoms().text(atom));
