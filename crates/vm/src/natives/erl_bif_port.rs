@@ -224,7 +224,7 @@ pub(crate) extern "C" fn erts_internal_port_info_1(
     let [port] = crate::bif_table::bif_args::<1>(reg);
     let result = with_sched(process, reg, |_, process, ctx| {
         let prt = crate::port::resolved_port_term(process, port);
-        let result = port_info_reply(process, port, None, false);
+        let result = port_info_reply(process, ctx, port, None, false);
         finish_port_op(process, ctx, port, prt, result, PortExiting::Ignore)
     })
     .flatten();
@@ -244,7 +244,7 @@ pub(crate) extern "C" fn erts_internal_port_info_2(
     let [port, item] = crate::bif_table::bif_args::<2>(reg);
     let result = with_sched(process, reg, |_, process, ctx| {
         let prt = crate::port::resolved_port_term(process, port);
-        let result = port_info_reply(process, port, Some(item), true);
+        let result = port_info_reply(process, ctx, port, Some(item), true);
         finish_port_op(process, ctx, port, prt, result, PortExiting::Ignore)
     })
     .flatten();
@@ -253,12 +253,13 @@ pub(crate) extern "C" fn erts_internal_port_info_2(
 
 fn port_info_reply(
     process: &mut Process,
+    ctx: &mut RunCtx<'_, Process>,
     port: Term,
     item: Option<Term>,
     info_2: bool,
 ) -> Result<Term, VmError> {
     if port.is_port() || port.as_atom().is_some() {
-        return port_reply(crate::port::port_info(process, port, item));
+        return port_reply(crate::port::port_info(process, ctx, port, item));
     }
     if let Some(Identity::Port { node, creation, .. }) = port.identity()
         && !port.is_port()

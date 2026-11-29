@@ -1,7 +1,7 @@
 //! Port of erts/emulator/sys/common/erl_check_io.c and erl_process.c, OTP-29.1.1.
 
 use super::{PollThread, erts_poll_max_fds};
-use arinsal_sched::{ErtsThrPrgrCallbacks, erts_thr_progress_register_managed_thread};
+use arinsal_thr_progress::{ErtsThrPrgrCallbacks, erts_thr_progress_register_managed_thread};
 use parking_lot::{Mutex, MutexGuard};
 use std::cell::UnsafeCell;
 use std::ffi::c_void;

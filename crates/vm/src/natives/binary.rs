@@ -306,6 +306,7 @@ pub(crate) extern "C" fn split_binary_2(c_p: *mut ProcessHeader, reg: *mut u64, 
 /// `binary_to_list`: the whole list in one chunk, or the first chunk of a trapped fill.
 // Port of erts/emulator/beam/binary.c (binary_to_list), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)]
+#[inline]
 fn binary_to_list(
     c_p: *mut ProcessHeader,
     i: u64,

@@ -8,6 +8,7 @@ mod drv_smoke;
 mod msgq_port;
 mod open_port_filename_differential;
 mod pid_port_follow_differential;
+mod port_closing_ptab_differential;
 mod port_eof_close;
 mod port_exit_demonitor_race;
 mod port_fix;

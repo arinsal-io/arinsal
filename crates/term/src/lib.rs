@@ -1,4 +1,5 @@
 //! OTP 29 tagged words and heap-backed runtime terms.
+//! Port of erts/emulator/beam/erl_term.h, OTP-29.1.1.
 extern crate self as arinsal_term;
 
 mod atom;
@@ -262,8 +263,13 @@ impl Term {
         if value < MIN_SMALL || value > MAX_SMALL {
             None
         } else {
-            Some(Self(((value as u64) << 4) | 0x0f))
+            Some(Self::make_small(value))
         }
+    }
+    // Port of erts/emulator/beam/erl_term.h:271 (make_small), OTP-29.1.1.
+    #[inline]
+    const fn make_small(value: i64) -> Self {
+        Self(((value as u64) << 4) + 0x0f)
     }
     /// Tagged atom index.
     #[inline]
@@ -560,8 +566,10 @@ impl Term {
         // A list pointer denotes two initialized words on a live heap (the caller's contract).
         raw::Cons::try_from(self).ok().map(raw::Cons::pair)
     }
+    // Port of erts/emulator/beam/erl_term.h:199,219 (_unchecked_make_boxed,
+    // _unchecked_make_list), OTP-29.1.1. The untagged word address is aligned.
     pub(crate) fn from_ptr(ptr: *mut u64, tag: u64) -> Self {
-        Self((ptr as u64) | tag)
+        Self((ptr as u64).wrapping_add(tag))
     }
 }
 

@@ -54,6 +54,7 @@ dependencies = [
  "arinsal_etf",
  "arinsal_spec",
  "flate2",
+ "md-5",
  "thiserror",
 ]
 
@@ -136,14 +137,16 @@ name = "arinsal_drv"
 version = "0.0.1"
 dependencies = [
  "arinsal_alloc",
+ "arinsal_erts_process",
  "arinsal_etf",
- "arinsal_sched",
  "arinsal_term",
  "arinsal_term_test_symbols",
+ "arinsal_thr_progress",
  "cc",
  "libc",
  "libloading",
  "parking_lot",
+ "similar-asserts",
  "smallvec",
 ]
 
@@ -243,7 +246,6 @@ dependencies = [
  "arinsal_spec",
  "arinsal_term",
  "arinsal_term_test_symbols",
- "md-5",
  "thiserror",
 ]
 
@@ -411,6 +413,7 @@ name = "arinsal_sched"
 version = "0.0.1"
 dependencies = [
  "arinsal_alloc",
+ "arinsal_drv",
  "arinsal_erts_process",
  "arinsal_term",
  "arinsal_term_test_symbols",
@@ -451,6 +454,7 @@ name = "arinsal_thr_progress"
 version = "0.0.1"
 dependencies = [
  "libc",
+ "rustix",
  "similar-asserts",
 ]
 

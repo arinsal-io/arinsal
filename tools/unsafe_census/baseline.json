@@ -17,7 +17,7 @@
     "ets": 155,
     "erts_etc": 244,
     "erts_process": 82,
-    "float": 14,
+    "float": 34,
     "loader": 0,
     "maps": 48,
     "nif": 269,
@@ -30,14 +30,14 @@
     "packet": 0,
     "pterm": 3,
     "re": 18,
-    "sched": 295,
+    "sched": 259,
     "spec": 0,
-    "term": 473,
+    "term": 475,
     "term_test_symbols": 6,
     "thr_progress": 74,
-    "vm": 741,
+    "vm": 735,
     "x64": 15,
-    "drv": 95,
+    "drv": 144,
     "zlib-sys": 3
   }
 }

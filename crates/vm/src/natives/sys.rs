@@ -1,6 +1,7 @@
 //! VM-facing system native bindings: statistics and literal retirement.
 //!
-//! Return shapes follow OTP-29.1.1's `statistics_1` and `system_info_1`.
+//! Port of erts/emulator/beam/erl_bif_info.c (`statistics_1`, `system_info_1`)
+//! and erl_proc_sig_queue.c (`handle_cla`), OTP-29.1.1.
 
 use crate::process::Message;
 use crate::{Process, VmError};
@@ -239,13 +240,6 @@ pub(crate) fn initialize_statistics_origins() {
         );
         StatisticsOrigins::now()
     });
-}
-
-/// Record a collection in the runtime statistics.
-pub(crate) fn after_collection(process: &mut Process, collections: u64, words_reclaimed: u64) {
-    let flags = runtime_state(process);
-    flags.gc_count.fetch_add(collections, Ordering::Relaxed);
-    flags.gc_words.fetch_add(words_reclaimed, Ordering::Relaxed);
 }
 
 /// The next action of `handle_cla`; a yield keeps the signal and its resume markers alive.
@@ -1620,20 +1614,13 @@ pub(crate) fn system_info_dump(process: &mut Process, selector: &str) -> Result<
     owned_system_info(process, O::Binary(dump.into_bytes()))
 }
 
-pub(crate) fn system_logger(process: &Process) -> Term {
-    runtime_state(process).system_logger()
+pub(crate) fn system_logger(_process: &Process) -> Term {
+    arinsal_drv::erl_trace::erts_get_system_logger()
 }
 
 /// `erts_set_system_logger(am_logger)` of the dispatcher after a bad logger pid.
-pub(crate) fn reset_system_logger(runtime: &crate::process::Runtime) {
-    runtime
-        .statistics
-        .set_system_logger(Term::atom(arinsal_term::atoms::LOGGER));
-}
-
-/// `erts_get_system_logger` of `runtime`.
-pub(crate) fn runtime_system_logger(runtime: &crate::process::Runtime) -> Term {
-    runtime.statistics.system_logger()
+pub(crate) fn reset_system_logger() {
+    arinsal_drv::erl_trace::erts_set_system_logger(Term::atom(arinsal_term::atoms::LOGGER));
 }
 
 // Port of erts/emulator/beam/erl_trace.c (erts_get_system_logger, erts_set_system_logger), OTP-29.1.1.
@@ -3125,12 +3112,6 @@ pub(crate) fn statistics(
             // Port of erts/emulator/beam/erl_bif_info.c:4230, OTP-29.1.1.
             pair(process, total, 0)
         }
-        "garbage_collection" => triple(
-            process,
-            runtime_state(process).gc_count.load(Ordering::Relaxed),
-            runtime_state(process).gc_words.load(Ordering::Relaxed),
-            0,
-        ),
         "io" => io_counters(process),
         "run_queue" => non_neg(
             process,
@@ -3832,7 +3813,7 @@ fn erts_alloc_flag(process: &mut Process, value: Term) -> Result<Term, VmError> 
     Ok(Term::atom(arinsal_term::atoms::OK))
 }
 
-pub(crate) fn set_system_logger(process: &Process, value: Term) -> Result<Term, VmError> {
+pub(crate) fn set_system_logger(_process: &Process, value: Term) -> Result<Term, VmError> {
     // Port of erts/emulator/beam/erl_trace.c:2486, OTP-29.1.1.
     if value != Term::atom(arinsal_term::atoms::LOGGER)
         && value != Term::atom(arinsal_term::atoms::UNDEFINED)
@@ -3840,7 +3821,7 @@ pub(crate) fn set_system_logger(process: &Process, value: Term) -> Result<Term, 
     {
         return Err(badarg());
     }
-    Ok(runtime_state(process).set_system_logger(value))
+    Ok(arinsal_drv::erl_trace::erts_set_system_logger(value))
 }
 
 fn set_scheduler_wall_enabled(
@@ -3987,13 +3968,10 @@ fn scheduler_wall_time_integer(value: u64) -> arinsal_etf::OwnedTerm {
 pub(crate) struct StatisticsState {
     pub(crate) last_reductions: AtomicU64,
     pub(crate) last_exact_reductions: AtomicU64,
-    pub(crate) gc_count: AtomicU64,
-    pub(crate) gc_words: AtomicU64,
     last_runtime_ms: AtomicU64,
     last_wall_ms: AtomicU64,
     cpu_origin_ns: u64,
     wall_origin: Instant,
-    system_logger: AtomicU64,
 }
 
 /// `erlang:system_flag/2` state of one runtime.
@@ -4014,28 +3992,11 @@ impl StatisticsState {
         Self {
             last_reductions: AtomicU64::new(0),
             last_exact_reductions: AtomicU64::new(0),
-            gc_count: AtomicU64::new(0),
-            gc_words: AtomicU64::new(0),
             last_runtime_ms: AtomicU64::new(0),
             last_wall_ms: AtomicU64::new(0),
             cpu_origin_ns: origins.cpu_ns,
             wall_origin: origins.wall,
-            system_logger: AtomicU64::new(Term::atom(arinsal_term::atoms::LOGGER).word()),
         }
-    }
-
-    /// Reads the immediate logger term from the atomic word owned by this runtime.
-    // Port of erts/emulator/beam/erl_trace.c (erts_get_system_logger), OTP-29.1.1.
-    fn system_logger(&self) -> Term {
-        Term::from_immed_word(self.system_logger.load(Ordering::Relaxed))
-            .expect("system_logger is an atom or pid")
-    }
-
-    /// Replaces the logger term with one atomic exchange.
-    // Port of erts/emulator/beam/erl_trace.c (erts_set_system_logger), OTP-29.1.1.
-    fn set_system_logger(&self, logger: Term) -> Term {
-        Term::from_immed_word(self.system_logger.swap(logger.word(), Ordering::Relaxed))
-            .expect("system_logger is an atom or pid")
     }
 }
 
@@ -5235,7 +5196,7 @@ fn check_io_info(process: &mut Process) -> Result<Term, VmError> {
     ];
     let mut sets = Vec::with_capacity(entries.len());
     // The scheduler pollset (second entry) exists only with `+IOs true`.
-    let scheduler_polling = crate::check_io::sched_poll_enabled();
+    let scheduler_polling = crate::check_io::erts_sched_poll_enabled();
     for (
         index,
         (primary, kernel_poll, memory, lazy, batch, concurrent, fallback, poll_threads, set_size),
@@ -5289,13 +5250,6 @@ fn pair(process: &mut Process, a: u64, b: u64) -> Result<Term, VmError> {
     let a = non_neg(process, a)?;
     let b = non_neg(process, b)?;
     tuple(process, &[a, b])
-}
-
-fn triple(process: &mut Process, a: u64, b: u64, c: u64) -> Result<Term, VmError> {
-    let a = non_neg(process, a)?;
-    let b = non_neg(process, b)?;
-    let c = non_neg(process, c)?;
-    tuple(process, &[a, b, c])
 }
 
 fn tagged(process: &mut Process, name: &str, value: u64) -> Result<Term, VmError> {
@@ -6129,7 +6083,6 @@ mod tests {
             "run_queue_lengths",
             "total_run_queue_lengths",
             "context_switches",
-            "garbage_collection",
             "io",
             "scheduler_wall_time",
             "total_active_tasks",

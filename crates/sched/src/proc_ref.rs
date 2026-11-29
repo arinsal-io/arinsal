@@ -214,6 +214,15 @@ impl<T: Task> ProcPtr<T> {
     pub(crate) fn adopt_exit_refc(self) -> ProcRef<T> {
         ProcRef { block: self.block }
     }
+
+    /// Take over the `erts_proc_inc_refc` the enqueuer took for an entry of a dirty run queue
+    /// (erl_process.c:6846/6886): the dirty scheduler that dequeued the entry gives it back,
+    /// after the job (`dec_refc` of schedule_out_process, :9782) or at once for a stale entry
+    /// (:10164 `if (!is_normal_sched) erts_proc_dec_refc(p)`). Only that dequeue calls this,
+    /// once per entry.
+    pub(crate) fn adopt_dirty_runq_refc(self) -> ProcRef<T> {
+        ProcRef { block: self.block }
+    }
 }
 
 impl<T: Task> std::ops::Deref for ProcPtr<T> {

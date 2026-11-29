@@ -41,7 +41,7 @@ const RESULT_MARKER: &str = "ARINSAL_RESULT:";
 /// Run `expr` as `-eval` in a one-shot VM `program` (erl or the arinsal CLI) with `dir` on the
 /// code path, and decode the result. The VM boots OTP like erl does, so its atom table, and
 /// with it erts' hash order for atom keys, matches erl. `None` when the program cannot run.
-fn eval_once(
+pub(crate) fn eval_once(
     program: &std::path::Path,
     flags: &[&str],
     dir: &std::path::Path,
@@ -154,7 +154,7 @@ fn test_bindir() -> std::path::PathBuf {
     .clone()
 }
 
-fn arinsal_binary() -> Option<std::path::PathBuf> {
+pub(crate) fn arinsal_binary() -> Option<std::path::PathBuf> {
     let executable = std::env::current_exe().ok()?;
     let mut directory = executable.parent();
     while let Some(parent) = directory {

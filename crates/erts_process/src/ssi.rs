@@ -8,7 +8,7 @@
 
 use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::erl_poll::ErtsPollThread;
 use arinsal_thr_progress::ThreadEvent;
@@ -27,6 +27,10 @@ pub const ERTS_SSI_FLG_WAITING: u32 = 1 << 3;
 pub const ERTS_SSI_FLG_SUSPENDED: u32 = 1 << 4;
 /// Scheduler executes while a multi-scheduling block is active.
 pub const ERTS_SSI_FLG_MSB_EXEC: u32 = 1 << 5;
+/// A scheduler has completed async driver work to handle.
+pub const ERTS_SSI_AUX_WORK_ASYNC_READY: u32 = 1 << 8;
+/// A scheduler has miscellaneous auxiliary work to handle.
+pub const ERTS_SSI_AUX_WORK_MISC: u32 = 1 << 11;
 const ERTS_SSI_FLGS_SLEEP_TYPE: u32 = ERTS_SSI_FLG_TSE_SLEEPING | ERTS_SSI_FLG_POLL_SLEEPING;
 const ERTS_SSI_FLGS_SLEEP: u32 = ERTS_SSI_FLG_SLEEPING | ERTS_SSI_FLGS_SLEEP_TYPE;
 
@@ -63,9 +67,14 @@ impl ErtsSchedulerSleepInfo {
 
     /// `erts_check_io_interrupt(ssi->psi, 1)`.
     fn erts_check_io_interrupt(&self, set: bool) {
-        if let Some(psi) = raw::poll_thread(self) {
+        if let Some(psi) = self.poll_thread() {
             psi.erts_check_io_interrupt(set);
         }
+    }
+
+    /// The poll thread record associated with this SSI, if it poll-sleeps.
+    pub fn poll_thread(&self) -> Option<&'static ErtsPollThread> {
+        raw::poll_thread(self)
     }
 
     /// Associate the concrete poll thread before this scheduler publishes poll-sleep flags.
@@ -76,6 +85,14 @@ impl ErtsSchedulerSleepInfo {
 }
 
 pub use raw::{aligned_sched_sleep_info, init_sched_sleep_info};
+
+/// A finished async job was queued for normal scheduler `no` (one-based).
+// Port of erts/emulator/beam/erl_process.c:1992 (erts_notify_check_async_ready_queue), OTP-29.1.1.
+pub fn erts_notify_check_async_ready_queue(no: usize) {
+    if let Some(ssi) = aligned_sched_sleep_info().get(no) {
+        set_aux_work_flags_wakeup_nob(ssi, ERTS_SSI_AUX_WORK_ASYNC_READY);
+    }
+}
 
 /// Set work and poke the scheduler, using relaxed ordering.
 // Port of erts/emulator/beam/erl_process.c:1604 (set_aux_work_flags_wakeup_nob), OTP-29.1.1.
@@ -220,31 +237,13 @@ pub fn sched_wait_clear(ssi: &ErtsSchedulerSleepInfo, flgs: u32) {
 // Port of erts/emulator/beam/erl_process.c (scheduler_wait) and
 // erts/lib_src/pthread/ethr_event.c (wait__), OTP-29.1.1.
 pub fn tse_twait_until(ssi: &ErtsSchedulerSleepInfo, deadline: Instant) {
-    #[cfg(target_os = "macos")]
-    {
-        loop {
-            let timeout = deadline.saturating_duration_since(Instant::now());
-            if ssi.event.twait(timeout) {
-                return;
-            }
-            if Instant::now() >= deadline {
-                return;
-            }
+    loop {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        if ssi.event.twait(timeout) {
+            return;
         }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                return;
-            }
-            if ssi
-                .event
-                .twait((deadline - now).max(Duration::from_micros(1)))
-            {
-                return;
-            }
+        if Instant::now() >= deadline {
+            return;
         }
     }
 }

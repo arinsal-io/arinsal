@@ -4,6 +4,7 @@
 //! `erts/emulator/beam/jit/x86/beam_asm_module.cpp`, OTP-29.1.1.
 
 use std::fmt;
+use std::num::NonZeroUsize;
 
 use crate::enc::logger::Operand as LogOperand;
 use crate::enc::{Emitter, EncodeError, RipFixup};
@@ -84,20 +85,19 @@ impl FinalizedCode {
         })
     }
 
-    /// Combines the sections using the finalized aligned data offset.
-    pub fn image(&self) -> Result<Vec<u8>, BufferError> {
-        let end = self
-            .address_table_offset
-            .checked_add(self.address_table.len() * 8)
-            .ok_or(BufferError::LayoutOverflow)?;
-        let mut image = vec![0; end];
-        image[..self.code.len()].copy_from_slice(&self.code);
-        image[self.data_offset..self.data_offset + self.data.len()].copy_from_slice(&self.data);
+    /// Copies the flattened sections to their offsets in writable code memory.
+    // Port of erts/emulator/asmjit/core/codeholder.cpp:1341 (copy_flattened_data), OTP-29.1.1.
+    pub fn copy_flattened_data(&self, dst: &mut [u8]) -> Result<(), BufferError> {
+        if dst.len() < self.code_size() {
+            return Err(BufferError::LayoutOverflow);
+        }
+        dst[..self.code.len()].copy_from_slice(&self.code);
+        dst[self.data_offset..self.data_offset + self.data.len()].copy_from_slice(&self.data);
         for (slot, entry) in self.address_table_slots.iter().enumerate() {
             let at = self.address_table_offset + slot * 8;
-            image[at..at + 8].copy_from_slice(&entry.to_le_bytes());
+            dst[at..at + 8].copy_from_slice(&entry.to_le_bytes());
         }
-        Ok(image)
+        Ok(())
     }
 
     /// Applies recorded addresses after the combined image has been assigned `base_address`.
@@ -345,8 +345,23 @@ struct Fixup {
     next_offset: usize,
     width: u8,
     addend: i64,
-    next: Option<usize>,
-    resolved: bool,
+    next: Option<NonZeroUsize>,
+}
+
+// Port of erts/emulator/asmjit/core/codeholder.h (LabelEntry::_offset_or_fixups), OTP-29.1.1.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LabelState {
+    Unbound(Option<NonZeroUsize>),
+    Bound(LabelLocation),
+}
+
+impl LabelState {
+    fn location(self) -> Option<LabelLocation> {
+        match self {
+            Self::Bound(location) => Some(location),
+            Self::Unbound(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -370,10 +385,12 @@ pub struct CodeBuffer {
     data: Vec<u8>,
     active: Section,
     data_alignment: usize,
-    labels: Vec<Option<LabelLocation>>,
+    labels: Vec<LabelState>,
     label_names: Vec<Option<String>>,
     fixups: Vec<Fixup>,
-    waiting: Vec<Option<usize>>,
+    free_fixups: Option<NonZeroUsize>,
+    cross_section_fixups: Option<NonZeroUsize>,
+    unresolved_fixups: usize,
     relocations: Vec<Relocation>,
     /// `_address_table_entries`: distinct external `call`/`jmp` targets.
     address_table: Vec<u64>,
@@ -389,7 +406,9 @@ impl Default for CodeBuffer {
             labels: Vec::new(),
             label_names: Vec::new(),
             fixups: Vec::new(),
-            waiting: Vec::new(),
+            free_fixups: None,
+            cross_section_fixups: None,
+            unresolved_fixups: 0,
             relocations: Vec::new(),
             address_table: Vec::new(),
         }
@@ -436,12 +455,12 @@ impl CodeBuffer {
         self.labels
             .iter()
             .enumerate()
-            .filter_map(|(id, location)| location.map(|loc| (Label(id as u32), loc)))
+            .filter_map(|(id, state)| state.location().map(|loc| (Label(id as u32), loc)))
     }
 
     /// Returns the location of a bound label.
     pub fn label_location(&self, label: Label) -> Option<LabelLocation> {
-        self.labels.get(label.0 as usize).copied().flatten()
+        self.labels.get(label.0 as usize)?.location()
     }
 
     /// Returns recorded base-dependent relocations.
@@ -453,9 +472,8 @@ impl CodeBuffer {
     // Port of erts/emulator/asmjit/core/codeholder.cpp:685-698 (CodeHolder::new_label_id), OTP-29.1.1.
     pub fn new_label(&mut self) -> Label {
         let label = Label(u32::try_from(self.labels.len()).expect("x86 label id exhausted"));
-        self.labels.push(None);
+        self.labels.push(LabelState::Unbound(None));
         self.label_names.push(None);
-        self.waiting.push(None);
         label
     }
 
@@ -471,39 +489,47 @@ impl CodeBuffer {
     // Port of erts/emulator/asmjit/core/codeholder.cpp:874 (CodeHolder::bind_label), OTP-29.1.1.
     pub fn bind(&mut self, label: Label) -> Result<(), BufferError> {
         let index = label.0 as usize;
-        if self
+        let state = *self
             .labels
             .get(index)
-            .ok_or(BufferError::InvalidLabel(label))?
-            .is_some()
-        {
+            .ok_or(BufferError::InvalidLabel(label))?;
+        let LabelState::Unbound(mut pending) = state else {
             return Err(BufferError::AlreadyBound(label));
-        }
+        };
         let location = LabelLocation {
             section: self.active,
             offset: self.offset(),
         };
-
-        // Validate every same-section reference before changing the label or any code bytes.
-        let mut pending = self.waiting[index];
-        while let Some(fixup_index) = pending {
+        self.labels[index] = LabelState::Bound(location);
+        let mut remaining = None;
+        let mut tail: Option<usize> = None;
+        let mut result = Ok(());
+        while let Some(id) = pending {
+            let fixup_index = id.get() - 1;
             let fixup = self.fixups[fixup_index];
             pending = fixup.next;
             if fixup.section == location.section {
-                self.displacement(fixup, location.offset)?;
+                match self.patch_displacement(fixup, location.offset) {
+                    Ok(()) => {
+                        self.fixups[fixup_index].next = self.free_fixups;
+                        self.free_fixups = Some(id);
+                        self.unresolved_fixups -= 1;
+                        continue;
+                    }
+                    Err(error) => result = Err(error),
+                }
             }
-        }
-
-        self.labels[index] = Some(location);
-        pending = self.waiting[index].take();
-        while let Some(fixup_index) = pending {
-            let fixup = self.fixups[fixup_index];
-            pending = fixup.next;
-            if fixup.section == location.section {
-                self.patch_displacement(fixup, location.offset)?;
-                self.fixups[fixup_index].resolved = true;
+            match tail {
+                Some(last) => self.fixups[last].next = Some(id),
+                None => remaining = Some(id),
             }
+            tail = Some(fixup_index);
         }
+        if let Some(last) = tail {
+            self.fixups[last].next = self.cross_section_fixups;
+            self.cross_section_fixups = remaining;
+        }
+        result?;
         if let Some(name) = self.label_names[index].as_deref() {
             self.code.log_named_label(name);
         } else {
@@ -584,7 +610,6 @@ impl CodeBuffer {
             width: 4,
             addend,
             next: None,
-            resolved: false,
         });
         if result.is_err() {
             self.code.truncate(old_len);
@@ -712,27 +737,31 @@ impl CodeBuffer {
         Ok(offset)
     }
 
+    // Port of erts/emulator/asmjit/x86/x86assembler.cpp:4796-4852,4918-4964
+    // (EmitJmpCall, EmitJmpCallRel, EmitRel), OTP-29.1.1.
     fn branch(
         &mut self,
         kind: BranchKind,
         requested: BranchWidth,
         label: Label,
     ) -> Result<(), BufferError> {
-        self.ensure_label(label)?;
         if self.active != Section::Code {
             return Err(BufferError::CodeSectionRequired);
         }
+        let state = *self
+            .labels
+            .get(label.0 as usize)
+            .ok_or(BufferError::InvalidLabel(label))?;
         let site = self.code.len();
-        let bound_here = self
-            .label_location(label)
+        let bound_here = state
+            .location()
             .filter(|location| location.section == Section::Code);
         let width = match requested {
             BranchWidth::Short => 1,
             BranchWidth::Near => 4,
             BranchWidth::Auto => {
                 if let Some(location) = bound_here {
-                    let short_len = opcode(kind, 1).len() + 1;
-                    let displacement = location.offset as i128 - (site + short_len) as i128;
+                    let displacement = location.offset as i128 - (site + 2) as i128;
                     if (-128..=127).contains(&displacement) {
                         1
                     } else {
@@ -743,38 +772,26 @@ impl CodeBuffer {
                 }
             }
         };
-        let branch_opcode = opcode(kind, width);
-        if let Some(location) = bound_here {
-            let next_offset = site
-                .checked_add(branch_opcode.len())
-                .and_then(|offset| offset.checked_add(width as usize))
-                .ok_or(BufferError::LayoutOverflow)?;
-            self.displacement(
-                Fixup {
-                    label,
-                    section: Section::Code,
-                    displacement_offset: next_offset - width as usize,
-                    next_offset,
-                    width,
-                    addend: 0,
-                    next: None,
-                    resolved: false,
-                },
-                location.offset,
-            )?;
-        }
-        let (displacement_offset, next_offset) =
-            self.code.emit_relative_placeholder(&branch_opcode, width);
-        self.record_fixup(Fixup {
+        let (opcode, opcode_len) = opcode(kind, width);
+        let branch_opcode = &opcode[..opcode_len];
+        let displacement_offset = site + branch_opcode.len();
+        let fixup = Fixup {
             label,
             section: Section::Code,
             displacement_offset,
-            next_offset,
+            next_offset: displacement_offset + usize::from(width),
             width,
             addend: 0,
             next: None,
-            resolved: false,
-        })?;
+        };
+        if let Some(location) = bound_here {
+            let bytes = Self::displacement(fixup, location.offset)?;
+            self.code
+                .emit_relative(branch_opcode, &bytes[..usize::from(width)]);
+        } else {
+            self.add_fixup(state, fixup);
+            self.code.emit_relative_placeholder(branch_opcode, width);
+        }
         let (prefix, mnemonic) = match kind {
             BranchKind::Jump => (if width == 1 { "short " } else { "" }, "jmp"),
             BranchKind::Call => ("", "call"),
@@ -788,24 +805,45 @@ impl CodeBuffer {
         Ok(())
     }
 
-    fn record_fixup(&mut self, mut fixup: Fixup) -> Result<(), BufferError> {
-        if let Some(location) = self.label_location(fixup.label) {
-            if location.section == fixup.section {
-                self.patch_displacement(fixup, location.offset)?;
-                return Ok(());
-            }
-            self.fixups.push(fixup);
-            return Ok(());
+    fn record_fixup(&mut self, fixup: Fixup) -> Result<(), BufferError> {
+        let state = self.labels[fixup.label.0 as usize];
+        if let LabelState::Bound(location) = state
+            && location.section == fixup.section
+        {
+            return self.patch_displacement(fixup, location.offset);
         }
-        let label_index = fixup.label.0 as usize;
-        fixup.next = self.waiting[label_index];
-        let index = self.fixups.len();
-        self.fixups.push(fixup);
-        self.waiting[label_index] = Some(index);
+        self.add_fixup(state, fixup);
         Ok(())
     }
 
-    fn displacement(&self, fixup: Fixup, target: usize) -> Result<[u8; 4], BufferError> {
+    // Port of erts/emulator/asmjit/core/codeholder.cpp:663 (CodeHolder::new_fixup), OTP-29.1.1.
+    fn add_fixup(&mut self, state: LabelState, mut fixup: Fixup) {
+        fixup.next = match state {
+            LabelState::Unbound(head) => head,
+            LabelState::Bound(_) => self.cross_section_fixups,
+        };
+        let id = match self.free_fixups {
+            Some(id) => {
+                let slot = &mut self.fixups[id.get() - 1];
+                self.free_fixups = slot.next;
+                *slot = fixup;
+                id
+            }
+            None => {
+                self.fixups.push(fixup);
+                NonZeroUsize::new(self.fixups.len()).expect("inserted fixup")
+            }
+        };
+        match state {
+            LabelState::Unbound(_) => {
+                self.labels[fixup.label.0 as usize] = LabelState::Unbound(Some(id));
+            }
+            LabelState::Bound(_) => self.cross_section_fixups = Some(id),
+        }
+        self.unresolved_fixups += 1;
+    }
+
+    fn displacement(fixup: Fixup, target: usize) -> Result<[u8; 4], BufferError> {
         let delta = target as i128 - fixup.next_offset as i128 + fixup.addend as i128;
         let valid = if fixup.width == 1 {
             (-128..=127).contains(&delta)
@@ -829,7 +867,7 @@ impl CodeBuffer {
     }
 
     fn patch_displacement(&mut self, fixup: Fixup, target: usize) -> Result<(), BufferError> {
-        let bytes = self.displacement(fixup, target)?;
+        let bytes = Self::displacement(fixup, target)?;
         match fixup.section {
             Section::Code => self
                 .code
@@ -965,21 +1003,19 @@ impl CodeBuffer {
     }
 
     /// Resolves cross-section references and returns both sections and relocation records.
+    // Port of erts/emulator/asmjit/core/codeholder.cpp:826 (resolve_cross_section_fixups),
+    // OTP-29.1.1.
     pub fn finish(mut self) -> Result<FinalizedCode, BufferError> {
-        if let Some(fixup) = self
-            .fixups
-            .iter()
-            .find(|fixup| !fixup.resolved && self.label_location(fixup.label).is_none())
-        {
-            return Err(BufferError::UnboundLabel(fixup.label));
-        }
         let data_offset = self
             .code
             .len()
             .checked_add(self.data_alignment - 1)
             .ok_or(BufferError::LayoutOverflow)?
             & !(self.data_alignment - 1);
-        for fixup in self.fixups.iter().copied().filter(|fixup| !fixup.resolved) {
+        let mut pending = self.cross_section_fixups;
+        while let Some(id) = pending {
+            let fixup = self.fixups[id.get() - 1];
+            pending = fixup.next;
             let target = self
                 .label_location(fixup.label)
                 .ok_or(BufferError::UnboundLabel(fixup.label))?;
@@ -1003,7 +1039,7 @@ impl CodeBuffer {
                 next_offset: absolute_next,
                 ..fixup
             };
-            let bytes = self.displacement(absolute_fixup, absolute_target)?;
+            let bytes = Self::displacement(absolute_fixup, absolute_target)?;
             let patch = &bytes[..fixup.width as usize];
             match fixup.section {
                 Section::Code => self.code.patch(fixup.displacement_offset, patch),
@@ -1012,6 +1048,15 @@ impl CodeBuffer {
                     self.data[fixup.displacement_offset..end].copy_from_slice(patch);
                 }
             }
+            self.unresolved_fixups -= 1;
+        }
+        if self.unresolved_fixups != 0 {
+            let index = self
+                .labels
+                .iter()
+                .position(|state| matches!(state, LabelState::Unbound(Some(_))))
+                .expect("unresolved fixups belong to an unbound label");
+            return Err(BufferError::UnboundLabel(Label(index as u32)));
         }
         // `.addrtab` follows the data, 8-byte aligned.
         let address_table_offset = data_offset
@@ -1027,7 +1072,7 @@ impl CodeBuffer {
             address_table: self.address_table,
             address_table_slots: Vec::new(),
             relocations: self.relocations,
-            labels: self.labels,
+            labels: self.labels.into_iter().map(LabelState::location).collect(),
         })
     }
 
@@ -1048,13 +1093,13 @@ impl CodeBuffer {
     }
 }
 
-fn opcode(kind: BranchKind, width: u8) -> Vec<u8> {
+fn opcode(kind: BranchKind, width: u8) -> ([u8; 2], usize) {
     match (kind, width) {
-        (BranchKind::Jump, 1) => vec![0xeb],
-        (BranchKind::Jump, _) => vec![0xe9],
-        (BranchKind::Call, _) => vec![0xe8],
-        (BranchKind::Conditional(condition), 1) => vec![0x70 | condition],
-        (BranchKind::Conditional(condition), _) => vec![0x0f, 0x80 | condition],
+        (BranchKind::Jump, 1) => ([0xeb, 0], 1),
+        (BranchKind::Jump, _) => ([0xe9, 0], 1),
+        (BranchKind::Call, _) => ([0xe8, 0], 1),
+        (BranchKind::Conditional(condition), 1) => ([0x70 | condition, 0], 1),
+        (BranchKind::Conditional(condition), _) => ([0x0f, 0x80 | condition], 2),
     }
 }
 
@@ -1131,6 +1176,32 @@ mod tests {
     }
 
     #[test]
+    fn resolved_local_fixups_are_reused_while_cross_section_fixups_wait() {
+        let mut buffer = CodeBuffer::new();
+        let data = buffer.new_label();
+        let local = buffer.new_label();
+        let next = buffer.new_label();
+        buffer
+            .emit_rip_label(data, |emitter| emitter.mov_rm(RAX, Mem::rip(0, 8)))
+            .unwrap();
+        buffer.jmp(local).unwrap();
+        buffer.bind(local).unwrap();
+        buffer.jmp(next).unwrap();
+        buffer.bind(next).unwrap();
+        similar_asserts::assert_eq!(buffer.fixups.len(), 2);
+
+        buffer.select(Section::Data);
+        buffer.bind(data).unwrap();
+        let finalized = buffer.finish().unwrap();
+        similar_asserts::assert_eq!(
+            finalized.code,
+            [
+                0x48, 0x8b, 0x05, 10, 0, 0, 0, 0xe9, 0, 0, 0, 0, 0xe9, 0, 0, 0, 0
+            ]
+        );
+    }
+
+    #[test]
     fn sections_align_and_embed_integer_double_and_label_data() {
         let mut buffer = CodeBuffer::new();
         let label = buffer.new_label();
@@ -1190,9 +1261,12 @@ mod tests {
         similar_asserts::assert_eq!(&finalized.code[..6], &[0xff, 0x15, 18, 0, 0, 0]);
         similar_asserts::assert_eq!(&finalized.code[6..12], &[0xff, 0x25, 12, 0, 0, 0]);
         similar_asserts::assert_eq!(&finalized.code[12..18], &[0x40, 0xe8, 0xee, 0x0f, 0, 0]);
-        let image = finalized.image().unwrap();
-        assert_eq!(image.len(), 40);
-        assert_eq!(&image[24..32], &far.to_le_bytes());
+        let mut image = [0xa5; 40];
+        finalized.copy_flattened_data(&mut image).unwrap();
+        similar_asserts::assert_eq!(&image[..18], &finalized.code);
+        similar_asserts::assert_eq!(&image[18..24], &[0xa5; 6]);
+        similar_asserts::assert_eq!(&image[24..32], &far.to_le_bytes());
+        similar_asserts::assert_eq!(&image[32..], &[0xa5; 8]);
     }
 
     #[test]

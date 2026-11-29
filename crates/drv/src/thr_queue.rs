@@ -4,7 +4,7 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::ptr;
 
-use crate::ErtsSchedulerSleepInfo;
+use crate::ssi::ErtsSchedulerSleepInfo;
 
 mod raw;
 
@@ -21,7 +21,7 @@ pub enum CleanState {
 
 /// Creates the queue element pool; `erl_start` runs it once, right after `erts_thr_progress_init`.
 // Port of erts/emulator/beam/erl_thr_queue.c:erts_thr_q_init, OTP-29.1.1.
-pub(crate) fn erts_thr_q_init(schedulers: usize) {
+pub fn erts_thr_q_init(schedulers: usize) {
     raw::init_sl_element_alloc(schedulers);
 }
 
@@ -48,7 +48,7 @@ impl<T> ThrQueue<T> {
     }
 
     /// Initializes a misc aux queue with `notify_aux_work` and its scheduler sleep info.
-    pub(crate) fn with_notify(ssi: &'static ErtsSchedulerSleepInfo) -> Self {
+    pub fn with_notify(ssi: &'static ErtsSchedulerSleepInfo) -> Self {
         let arg = ptr::from_ref(ssi).cast_mut().cast::<()>();
         Self {
             raw: raw::ErtsThrQ::new(raw::notify_misc_aux_work, arg),
@@ -79,7 +79,7 @@ impl<T> ThrQueue<T> {
     }
 
     /// Inspects the queue using `erts_thr_q_inspect` semantics.
-    pub(crate) fn inspect(&self, ensure_empty: bool) -> CleanState {
+    pub fn inspect(&self, ensure_empty: bool) -> CleanState {
         self.raw.as_ref().get_ref().inspect(ensure_empty)
     }
 

@@ -145,11 +145,6 @@ static the_staging_code_index: AtomicU32 = AtomicU32::new(0);
 pub(crate) struct CodeIndexes {
     /// `module_tables[ERTS_NUM_CODE_IX]`, the export tables and the ranges of each code index.
     tables: [RawSlot<CodeTables>; ERTS_NUM_CODE_IX],
-    /// `bccix[ERTS_NUM_CODE_IX].beam_catches`: the catch table of each code index. Readers load
-    /// the active slot; the pools that own the free lists are in `bccix`.
-    catches: [RawSlot<crate::beam_catches::CatchVec>; ERTS_NUM_CODE_IX],
-    /// `bccix[ERTS_NUM_CODE_IX]` (beam_catches.c): free list and high mark of each pool.
-    bccix: crate::beam_catches::Bccix,
     /// `r[ERTS_NUM_CODE_IX]` in beam_ranges.c: sorted module ranges.
     ranges: [RawSlot<CodeRanges>; ERTS_NUM_CODE_IX],
     /// `r[ERTS_NUM_CODE_IX].mid` in beam_ranges.c: the per-index search midpoint.
@@ -174,11 +169,9 @@ impl CodeIndexes {
     // runs with active and staging both zero, and its commit sets things straight.
     pub(crate) fn new() -> Self {
         let initial = Arc::new(CodeTables::new());
-        let (bccix, catch_vec) = crate::beam_catches::beam_catches_init();
+        crate::beam_catches::beam_catches_init();
         Self {
             tables: std::array::from_fn(|_| RawSlot::new(Arc::clone(&initial))),
-            catches: std::array::from_fn(|_| RawSlot::new(Arc::clone(&catch_vec))),
-            bccix,
             ranges: std::array::from_fn(|_| RawSlot::new(Arc::new(CodeRanges::new(0)))),
             range_mid: std::array::from_fn(|_| AtomicUsize::new(0)),
             retire_hook: OnceLock::new(),
@@ -252,34 +245,6 @@ impl CodeIndexes {
         } else {
             pending.push(retired);
         }
-    }
-
-    /// Reads the catch table of `erts_active_code_ix()` without cloning its `Arc`.
-    // Port of erts/emulator/beam/beam_catches.c:146-154 (`beam_catches_car`), OTP-29.1.1.
-    pub(crate) fn with_active_catch_vec<R>(
-        &self,
-        read: impl FnOnce(&crate::beam_catches::CatchVec) -> R,
-    ) -> R {
-        self.catches[self.active()].read(read)
-    }
-
-    /// `bccix`, the pools behind the catch tables.
-    pub(crate) fn bccix(&self) -> &crate::beam_catches::Bccix {
-        &self.bccix
-    }
-
-    /// Makes `vec` the catch table of the staging code index `ix` and drops that index's
-    /// reference to the table it replaces, which is freed at once when no pool holds it
-    /// (`gc_old_vec`). No thread reads the staging index: it was last active before the
-    /// previous commit, and every commit follows a code barrier or blocked thread progress.
-    // Port of erts/emulator/beam/beam_catches.c:77-100,122-132 (gc_old_vec), OTP-29.1.1.
-    pub(crate) fn store_staging_catch_vec(
-        &self,
-        ix: usize,
-        vec: Arc<crate::beam_catches::CatchVec>,
-    ) {
-        debug_assert_eq!(ix, self.staging());
-        self.catches[ix].store_unread(vec);
     }
 
     /// Read ranges and module tables from one active code index without cloning their `Arc`s.
@@ -479,7 +444,7 @@ impl CodeIndexes {
         crate::export::export_start_staging(&copy, self.active(), self.staging());
         self.lock_permission().work = Some(copy);
         self.stage_code_ranges();
-        crate::beam_catches::beam_catches_start_staging(self);
+        crate::beam_catches::beam_catches_start_staging();
         Staging {
             code: Arc::clone(self),
             ended: false,
@@ -651,7 +616,7 @@ impl CodeIndexes {
 
     /// `erts_staging_code_ix`.
     pub(crate) fn staging(&self) -> usize {
-        the_staging_code_index.load(Ordering::Acquire) as usize
+        erts_staging_code_ix()
     }
 
     /// Makes the staging index active and opens the next one for staging.
@@ -726,7 +691,7 @@ impl Staging {
     /// change code in place but not stage before the commit.
     // Port of erts/emulator/beam/code_ix.c:131-140 (erts_end_staging_code_ix), OTP-29.1.1.
     pub(crate) fn end(mut self) -> EndedStaging {
-        crate::beam_catches::beam_catches_end_staging(&self.code, true);
+        crate::beam_catches::beam_catches_end_staging(true);
         {
             let mut permission = self.code.lock_permission();
             debug_assert!(permission.depth == 1 && permission.work.is_some());
@@ -751,7 +716,7 @@ impl Drop for Staging {
     // Port of erts/emulator/beam/code_ix.c:173-182 (erts_abort_staging_code_ix), OTP-29.1.1.
     fn drop(&mut self) {
         if !self.ended {
-            crate::beam_catches::beam_catches_end_staging(&self.code, false);
+            crate::beam_catches::beam_catches_end_staging(false);
             self.code.release();
         }
     }
@@ -762,6 +727,12 @@ impl Drop for Staging {
 #[inline(always)]
 pub(crate) fn erts_active_code_ix() -> usize {
     the_active_code_index.load(Ordering::Acquire) as usize
+}
+
+/// The index available to the writer holding code modification permission.
+// Port of erts/emulator/beam/code_ix.h (erts_staging_code_ix), OTP-29.1.1.
+pub(crate) fn erts_staging_code_ix() -> usize {
+    the_staging_code_index.load(Ordering::Acquire) as usize
 }
 
 /// The code-indexed tables of `code_ix`: `module_tables[code_ix]` (module.c),

@@ -87,18 +87,53 @@ impl QueuedMessage {
             fragment,
         )
     }
+}
 
-    /// The node released into the receiver's heap: its inline data becomes a fragment of the
-    /// process (`erts_save_message_in_proc`); any other data was adopted already.
-    fn save_in_process(mut self, heap: &mut ProcessHeap) {
-        if let Some(heap_frag) = queued_mut(&mut self.0).take_heap_frag() {
-            heap.adopt_message_node(heap_frag);
+impl Process {
+    /// `erts_save_message_in_proc(p, msgp)`: the message node, unlinked from the queue, hands
+    /// its data to the process. The heap fragment inline in the node (`ERTS_MSG_COMBINED_HFRAG`)
+    /// stays with the node, which joins `p->msg_frag`; a separate heap fragment
+    /// (`data.heap_frag`) or the heap of attached signal data joins the process heap; a
+    /// message whose term is on the heap already counts toward call_memory
+    /// (`erts_adjust_message_break`) and its node is freed (`erts_free_message`).
+    // Port of erts/emulator/beam/erl_message.c:965 (erts_save_message_in_proc), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn erts_save_message_in_proc(&mut self, mut msgp: MessageNode) {
+        let message = queued_mut(&mut msgp);
+        if message.combined {
+            if let Some(fragment) = msgp.into_fragment() {
+                self.heap.adopt_message_node(fragment);
+            }
+            return;
         }
-        if queued(&self.0).combined
-            && let Some(fragment) = self.0.into_fragment()
-        {
-            heap.adopt_message_node(fragment);
+        let term = message.term;
+        let on_heap = match message.data.take() {
+            None => true,
+            Some(data) => match data.into_heap_frag() {
+                Ok(heap_frag) => {
+                    self.heap.adopt_message_node(heap_frag);
+                    false
+                }
+                Err(mut attached) => {
+                    let heap = attached
+                        .as_attached_mut()
+                        .and_then(|fragment| fragment.heap.take());
+                    drop(attached);
+                    match heap {
+                        Some(heap) => {
+                            self.heap.adopt_message_heap(heap);
+                            false
+                        }
+                        None => true,
+                    }
+                }
+            },
+        };
+        if on_heap {
+            crate::trace_bp::erts_adjust_message_break(self, term);
         }
+        // `erts_free_message`: the node owns nothing any more.
+        msgp.free_message();
     }
 }
 
@@ -242,16 +277,6 @@ impl MessageQueue {
         self.entries.back().map(|entry| &queued(entry).term)
     }
 
-    /// Whether the data of the message at the save pointer lives on the receiver's heap (no
-    /// off-heap fragment holds it).
-    pub(crate) fn is_on_heap_at_save(&self) -> bool {
-        self.entries.peek().map(queued).is_some_and(|entry| {
-            !entry.combined
-                && !entry.has_heap_frag()
-                && entry.fragment().is_none_or(|f| f.heap.is_none())
-        })
-    }
-
     /// The fragment words of messages whose data is inline in their node, with the message.
     fn with_inline_words(&self) -> impl Iterator<Item = (&Message, Option<&[u64]>)> {
         self.entries.iter_with_fragments().map(|(entry, words)| {
@@ -275,76 +300,29 @@ impl MessageQueue {
             .fold(0, usize::saturating_add)
     }
 
-    /// Remove a message, transferring any off-heap fragment into the process heap.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:7142 (message receive), OTP-29.1.1.
-    #[cfg(test)]
-    pub(crate) fn remove_to_heap(
-        &mut self,
-        heap: &mut ProcessHeap,
-    ) -> Result<Option<Term>, VmError> {
-        let removed = self.remove_to_heap_with_token(heap)?;
-        Ok(removed.map(|(term, _token)| term))
-    }
-
-    /// Unlink the head message when it carries no seq_trace token to apply to the receiver.
-    /// Returns `Ok(false)` and leaves the queue untouched otherwise.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.h (erts_msgq_unlink_msg_set_save_first for
-    // the first message) and erl_message.c (erts_save_message_in_proc), OTP-29.1.1.
+    /// `ERL_MESSAGE_TOKEN(erts_msgq_peek_msg(c_p))`, taken out of the matched message for the
+    /// receiver: `Nil` for a message from a process without a token, `Undefined` for one from
+    /// a port.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1092-1146 (beam_jit_remove_message:
+    // ERL_MESSAGE_TOKEN(msgp)), OTP-29.1.1.
     #[inline]
-    pub(crate) fn pop_front_untokened(
-        &mut self,
-        heap: &mut ProcessHeap,
-        receiver_has_token: bool,
-    ) -> Result<bool, VmError> {
-        let Some(entry) = self.entries.front_mut().map(queued_mut) else {
-            return Ok(false);
-        };
-        if (entry.seq_nil && receiver_has_token)
-            || entry
-                .fragment()
-                .is_some_and(|fragment| fragment.seq_token.is_some())
-        {
-            return Ok(false);
-        }
-        if let Some(heap_fragment) = entry
+    pub(crate) fn take_token_at_save(&mut self) -> crate::seq_trace::SeqState {
+        let entry = queued_mut(
+            self.entries
+                .peek_mut()
+                .expect("the matched message is at save"),
+        );
+        if let Some(token) = entry
             .fragment_mut()
-            .and_then(|fragment| fragment.heap.take())
+            .and_then(|fragment| fragment.seq_token.take())
         {
-            heap.adopt_message_heap(heap_fragment);
+            return crate::seq_trace::SeqState::Token(token);
         }
-        debug_assert!(self.entries.save_is_first());
-        if let Some(node) = self.entries.unlink_at_save() {
-            QueuedMessage(node).save_in_process(heap);
+        if entry.seq_nil {
+            crate::seq_trace::SeqState::Nil
+        } else {
+            crate::seq_trace::SeqState::Undefined
         }
-        Ok(true)
-    }
-
-    /// Unlink the message at the save pointer (`erts_msgq_unlink_msg`) into the process heap,
-    /// with the seq_trace state it carries.
-    pub(crate) fn remove_to_heap_with_token(
-        &mut self,
-        heap: &mut ProcessHeap,
-    ) -> Result<Option<RemovedMessage>, VmError> {
-        let mut state = crate::seq_trace::SeqState::Undefined;
-        if let Some(entry) = self.entries.peek_mut().map(queued_mut) {
-            if entry.seq_nil {
-                state = crate::seq_trace::SeqState::Nil;
-            }
-            if let Some(fragment) = entry.fragment_mut() {
-                if let Some(token) = fragment.seq_token.take() {
-                    state = crate::seq_trace::SeqState::Token(token);
-                }
-                if let Some(heap_fragment) = fragment.heap.take() {
-                    heap.adopt_message_heap(heap_fragment);
-                }
-            }
-        }
-        let removed = self.entries.unlink_at_save().map(|node| {
-            let term = queued(&node).term;
-            QueuedMessage(node).save_in_process(heap);
-            (term, state)
-        });
-        Ok(removed)
     }
 
     /// Obtain and later rewrite only the mailbox entries scanned by process GC: the message

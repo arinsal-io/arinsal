@@ -125,6 +125,11 @@ impl ErtsPollThread {
         pollset
     }
 
+    /// Whether this thread waits in the fallback pollset.
+    pub fn is_fallback(&self) -> bool {
+        matches!(&self.ps, PollSet::Fallback(_))
+    }
+
     /// Set or reset the interrupt on this poll thread's pollset.
     // Port of erts/emulator/sys/common/erl_check_io.c (erts_check_io_interrupt), OTP-29.1.1.
     pub fn erts_check_io_interrupt(&self, set: bool) {

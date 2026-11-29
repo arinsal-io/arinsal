@@ -2325,26 +2325,58 @@ impl ProcessHeap {
         words: usize,
         ix: Option<usize>,
         min_heap_size: usize,
+        min_vheap_size: u64,
         fcalls: i32,
         arity: u8,
     ) -> Self {
         let words_ix = ix.map_or(NO_ALLOC_IX, |ix| {
             u16::try_from(ix).map_or(NO_ALLOC_IX, |ix| ix.min(NO_ALLOC_IX - 1))
         });
+        // The block is allocated before the value is built: with no call between the field
+        // initializers and the caller's write, the fields are stored in the process block
+        // directly, as erl_create_process sets them on the allocated Process.
         let block = WordBlock::new_for(words, ErtsAlcType::HEAP, words_ix);
         let base = block.as_ptr().cast::<u64>().cast_mut();
-        let mut heap = Self::empty_fields();
-        heap.abi.htop = base;
-        heap.abi.stop = base.wrapping_add(words);
-        heap.abi.heap = base;
-        heap.abi.hend = base.wrapping_add(words);
-        heap.abi.high_water = base;
-        heap.abi.fcalls = fcalls;
-        heap.abi.arity = arity;
-        heap.words = block;
-        heap.min_heap_size = u32::try_from(min_heap_size).unwrap_or(u32::MAX);
-        heap.alloc_ix = NO_ALLOC_IX;
-        heap
+        Self {
+            abi: NativeAbi {
+                htop: base,
+                stop: base.wrapping_add(words),
+                heap: base,
+                hend: base.wrapping_add(words),
+                high_water: base,
+                fcalls,
+                arity,
+                // erl_process.c:12606 (`p->bin_vheap_sz = p->min_vheap_size`).
+                bin_vheap_sz: min_vheap_size,
+                ..NativeAbi::default()
+            },
+            words: block,
+            old_words: WordBlock::default(),
+            old_htop: 0,
+            min_heap_size: u32::try_from(min_heap_size).unwrap_or(u32::MAX),
+            fullsweep_after: u16::MAX,
+            minor_since_major: 0,
+            alloc_ix: NO_ALLOC_IX,
+            bin_vheap: 0,
+            bif_hidden_words: 0,
+            detached: false,
+            abandoned_heap: WordBlock::default(),
+            abandoned_used: 0,
+            abandoned_high_water: 0,
+            msg_frag: Vec::new(),
+            live_frag_saved: std::cell::Cell::new(INVALID_HFRAG),
+            // erl_process.c:12563/12569 (`p->min_vheap_size`, the spawn option or
+            // BIN_VH_MIN_SIZE, normalized when parsed) and :12607 (`p->bin_old_vheap_sz`).
+            owners: LazyOwners(HeapOwners {
+                vheap: VheapCold {
+                    old: 0,
+                    old_size: min_vheap_size,
+                    min: min_vheap_size,
+                },
+                wrt_bins: 0,
+                detached: None,
+            }),
+        }
     }
 
     /// The fields of a heap that owns no block, for the constructors.

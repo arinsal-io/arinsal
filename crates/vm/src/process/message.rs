@@ -1,4 +1,9 @@
+//! Port of erts/emulator/beam/erl_message.c and erl_message.h, OTP-29.1.1.
+
 use super::*;
+
+mod raw;
+pub(crate) use raw::nif_select_signal_data;
 
 /// A sender-owned copy that can cross scheduler threads without accessing the
 /// destination process heap.
@@ -47,8 +52,6 @@ pub(super) type MessageFragmentBox = arinsal_alloc::typed::FixOrBox<MessageFragm
 pub(super) fn system_fragment(fragment: MessageFragment) -> MessageFragmentBox {
     MessageFragmentBox::boxed(fragment)
 }
-
-pub(super) type RemovedMessage = (Term, crate::seq_trace::SeqState);
 
 impl Message {
     /// The attached signal data (`fragment`), unless `data` is a heap fragment.
@@ -289,6 +292,43 @@ impl Message {
         node
     }
 
+    /// Build a NIF readiness message in its own queue node before polling can deliver it.
+    // Port of erts/emulator/sys/common/erl_check_io.c:691 (prepare_select_msg), OTP-29.1.1.
+    pub(crate) fn nif_select_node(
+        fd: Option<std::os::fd::RawFd>,
+        words: usize,
+        build: impl FnOnce(&mut arinsal_term::message::FragmentMut<'_>) -> Option<Term>,
+    ) -> Option<MessageNode> {
+        let (from, payload) = match fd {
+            Some(_) => (Term::NIL, Payload::Signal(Signal::NifSelect)),
+            None => (
+                Term::atom(arinsal_term::atoms::SYSTEM),
+                Payload::Message(Self::combined_message(Term::NON_VALUE)),
+            ),
+        };
+        // prepare_select_msg reserves two extra words for ErtsNifSelectSignalData.
+        let mut node = arinsal_sched::plain_event_node_with_fragment(from, payload, words + 2);
+        let mut fragment = node
+            .heap_fragment()
+            .expect("the select message has a fragment");
+        let term = build(&mut fragment)?;
+        if let Some(fd) = fd {
+            fragment.set_nif_select_data(term, fd);
+        } else {
+            node.payload = Payload::Message(Self::combined_message(term));
+        }
+        Some(node)
+    }
+
+    /// Restore the term of a prepared message while keeping its inline fragment.
+    // Port of erl_proc_sig_queue.c (convert_prepared_sig_to_msg), OTP-29.1.1.
+    pub(super) fn combined_message(term: Term) -> Self {
+        Self {
+            combined: true,
+            ..Self::immediate(term)
+        }
+    }
+
     /// The message of a send to an on-heap receiver that could not take it on its heap:
     /// `erts_alloc_message(0, NULL)` (a message reference) plus `new_message_buffer(sz)` as
     /// `data.heap_frag`, then `copy_struct` into the buffer. `words` is
@@ -351,6 +391,35 @@ impl Message {
         }
     }
 
+    /// Build a message in the fragment selected by `erts_alloc_message_heap_state`.
+    // Port of erts/emulator/beam/erl_message.c:668-688 (erts_try_alloc_message_on_heap), OTP-29.1.1.
+    pub(crate) fn alloc_message_fragment(
+        from: Term,
+        words: usize,
+        off_heap: bool,
+        build: impl FnOnce(&mut arinsal_term::message::FragmentMut<'_>) -> Term,
+    ) -> MessageNode {
+        let mut message = Self::immediate(Term::NIL);
+        if off_heap {
+            message.combined = true;
+            let mut node = arinsal_sched::plain_event_node_with_fragment(
+                from,
+                Payload::Message(message),
+                words,
+            );
+            let term = build(&mut node.heap_fragment().expect("inline heap fragment"));
+            if let Payload::Message(message) = &mut node.payload {
+                message.term = term;
+            }
+            node
+        } else {
+            let mut fragment = arinsal_term::message::NodeFragment::new_message_buffer(words);
+            message.term = build(&mut fragment.fragment_mut());
+            message.data = Some(MessageData::heap_frag(fragment));
+            arinsal_sched::plain_event_node(from, Payload::Message(message))
+        }
+    }
+
     /// A message whose term was built in `heap`, its own heap fragment
     /// (`erts_alloc_message(hsz, &hp)`).
     // Port of erts/emulator/beam/erl_message.c (erts_alloc_message), OTP-29.1.1.
@@ -366,6 +435,36 @@ impl Message {
                 dist_ext: None,
             }))),
             ..Self::immediate(term)
+        }
+    }
+
+    /// The term and heap fragment carried by `ErtsSysMsgQ`.
+    pub(crate) fn into_system_message(
+        mut self,
+    ) -> (Term, Option<arinsal_term::message::MessageHeap>) {
+        let term = self.term;
+        let heap = if let Some(fragment) = self.take_heap_frag() {
+            Some(arinsal_term::message::MessageHeap::Node(fragment))
+        } else {
+            self.fragment_mut()
+                .and_then(|fragment| fragment.heap.take())
+        };
+        (term, heap)
+    }
+
+    /// Rebuild the message envelope when the dispatcher delivers its fragment.
+    pub(crate) fn from_system_message(
+        term: Term,
+        heap: Option<arinsal_term::message::MessageHeap>,
+    ) -> Self {
+        match heap {
+            Some(arinsal_term::message::MessageHeap::Heap(heap)) => {
+                Self::from_heap_block(term, heap)
+            }
+            Some(arinsal_term::message::MessageHeap::Node(node)) => {
+                Self::from_nif_env(term, Some(node))
+            }
+            None => Self::immediate(term),
         }
     }
 
@@ -690,11 +789,17 @@ pub(crate) fn erts_alloc_message_heap(
     state: u32,
     sz: usize,
 ) -> Option<arinsal_term::message::MessageHeapBlock> {
+    (!erts_try_alloc_message_on_heap(c_p, state, sz))
+        .then(|| arinsal_term::message::MessageHeapBlock::with_words(sz))
+}
+
+/// Whether a message fits on the locked receiver's heap.
+// Port of erts/emulator/beam/erl_message.c:635-641 (erts_try_alloc_message_on_heap), OTP-29.1.1.
+pub(crate) fn erts_try_alloc_message_on_heap(c_p: &Process, state: u32, sz: usize) -> bool {
     use arinsal_sched::psflg;
-    let on_heap = state & (psflg::OFF_HEAP_MSGQ | psflg::VOLATILE_HEAP) == 0
+    state & (psflg::OFF_HEAP_MSGQ | psflg::VOLATILE_HEAP) == 0
         && c_p.heap.gc_enabled()
-        && c_p.heap.halloc_words_left().is_some_and(|left| left > sz);
-    (!on_heap).then(|| arinsal_term::message::MessageHeapBlock::with_words(sz))
+        && c_p.heap.halloc_words_left().is_some_and(|left| left > sz)
 }
 
 impl Message {

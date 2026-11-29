@@ -427,6 +427,61 @@ impl<H: NodeHandle> MonLnkTree<H> {
         }
     }
 
+    /// `ml_rbt_lookup_create`: find the key or create a node at its vacant child.
+    // Port of erts/emulator/beam/erl_monitor_link.c (ml_rbt_lookup_create) and
+    // erl_rbtree.h (lookup_create), OTP-29.1.1.
+    #[inline]
+    fn lookup_create_node(
+        &mut self,
+        key: <H::Order as KeyOrder>::Key,
+        create: impl FnOnce() -> H,
+    ) -> (NodePtr, bool) {
+        let edge = self.root.map(|root| {
+            let mut current = root;
+            loop {
+                let order = H::Order::compare(key, node_key(current));
+                let child = match order {
+                    Ordering::Equal => break (current, order),
+                    Ordering::Less => left(current),
+                    Ordering::Greater => right(current),
+                };
+                let Some(child) = child else {
+                    break (current, order);
+                };
+                current = child;
+            }
+        });
+        if let Some((node, Ordering::Equal)) = edge {
+            return (node, false);
+        }
+
+        let node = create().into_node();
+        debug_assert!(H::Order::compare(key, node_key(node)) == Ordering::Equal);
+        debug_assert_eq!(node_flags(node) & node_flag::IN_TABLE, 0);
+        *tree_links_mut(node) = TreeLinks {
+            parent: 0,
+            right: None,
+            left: None,
+        };
+        if let Some((parent, order)) = edge {
+            set_parent(node, Some(parent));
+            if order == Ordering::Less {
+                set_left(parent, Some(node));
+            } else {
+                set_right(parent, Some(node));
+            }
+            set_red(node);
+            if is_red(parent) {
+                self.insert_fixup(node);
+            }
+        } else {
+            set_black(node);
+            self.root = Some(node);
+        }
+        set_node_flags(node, node_flags(node) | node_flag::IN_TABLE);
+        (node, true)
+    }
+
     /// `left_rotate__`.
     // Port of erts/emulator/beam/erl_rbtree.h:565 (`left_rotate__`), OTP-29.1.1.
     #[inline]
@@ -2654,30 +2709,19 @@ impl MonLnkTree<Link> {
 
     /// Port of erts/emulator/beam/erl_monitor_link.c (erts_link_internal_tree_lookup_create),
     /// OTP-29.1.1: the link keyed by `other` and whether `create` had to build and insert it;
-    /// one tree walk when the link exists.
+    /// one descent whether or not the link exists.
     pub(crate) fn lookup_create(
         &mut self,
         other: Term,
         create: impl FnOnce() -> Link,
     ) -> (LinkMut<'_>, bool) {
-        if let Some(node) = self.lookup_node(other) {
-            return (
-                LinkMut {
-                    node,
-                    _link: PhantomData,
-                },
-                false,
-            );
-        }
-        let link = create();
-        let node = link.node;
-        self.insert(link);
+        let (node, created) = self.lookup_create_node(other, create);
         (
             LinkMut {
                 node,
                 _link: PhantomData,
             },
-            true,
+            created,
         )
     }
 
@@ -2735,24 +2779,18 @@ impl MonLnkTree<Link> {
         this: Term,
         other: Term,
     ) -> (LinkMut<'_>, Option<Link>) {
-        if let Some(node) = self.lookup_node(other) {
-            return (
-                LinkMut {
-                    node,
-                    _link: PhantomData,
-                },
-                None,
-            );
-        }
-        let (proc_half, dist_half) = Link::create_external(kind, this, other);
-        let node = proc_half.node;
-        self.insert(proc_half);
+        let mut dist = None;
+        let (node, _) = self.lookup_create_node(other, || {
+            let (proc_half, dist_half) = Link::create_external(kind, this, other);
+            dist = Some(dist_half);
+            proc_half
+        });
         (
             LinkMut {
                 node,
                 _link: PhantomData,
             },
-            Some(dist_half),
+            dist,
         )
     }
 
@@ -3022,6 +3060,8 @@ mod tests {
 
     #[test]
     fn link_tree_matches_a_btree_map_under_random_inserts_and_removes() {
+        use similar_asserts::assert_eq;
+
         let mut tree = MonLnkTree::<Link>::default();
         let mut model = BTreeMap::new();
         let mut state = 0x9E37_79B9_7F4A_7C15;
@@ -3030,11 +3070,17 @@ mod tests {
             if next_random(&mut state).is_multiple_of(3) {
                 let removed = tree.remove(pid(key)).map(|link| link.view().unlinking());
                 assert_eq!(removed, model.remove(&key));
-            } else if let std::collections::btree_map::Entry::Vacant(entry) = model.entry(key) {
-                let mut link = Link::create(node_type::LINK_PROC, pid(key), 0);
-                link.view_mut().set_unlinking(step);
-                tree.insert(link);
-                entry.insert(step);
+            } else {
+                let existing = model.get(&key).copied();
+                let (mut link, created) = tree.lookup_create(pid(key), || {
+                    assert!(existing.is_none(), "create called for an existing key");
+                    Link::create(node_type::LINK_PROC, pid(key), 0)
+                });
+                assert_eq!(created, existing.is_none());
+                if created {
+                    link.set_unlinking(step);
+                    model.insert(key, step);
+                }
             }
             if step % 257 == 0 {
                 check_tree(&tree);

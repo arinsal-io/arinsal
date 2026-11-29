@@ -1473,7 +1473,7 @@ fn link_opt(
             return ok;
         }
         let scheduler = process.runtime.scheduler()?;
-        if !process.trap_exit() && !scheduler.lookup(pid) {
+        if !scheduler.erts_proc_lookup(pid) && !process.trap_exit() {
             return link_no_proc(process);
         }
         // erts_link_internal_tree_lookup_create; a link that exists and is not unlinking sends
@@ -2454,7 +2454,7 @@ fn float_to_charbuf(
     value: Term,
     option_list: Term,
     buffer: &mut arinsal_float::FloatBuffer,
-) -> Option<usize> {
+) -> Option<&[u8]> {
     use arinsal_float::{FloatFormatOpts, FloatNotation};
 
     let value = crate::natives::raw::float(value)?;
@@ -2492,54 +2492,46 @@ fn float_to_charbuf(
 /// `float_to_list/1` and `/2`.
 // Port of erts/emulator/beam/bif.c (do_float_to_charbuf, do_float_to_list), OTP-29.1.1.
 pub(crate) extern "C" fn float_to_list_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let args = bif_args::<1>(reg);
-    float_to_list_output(c_p, &args)
+    let [value] = bif_args::<1>(reg);
+    float_to_list_output(c_p, value, Term::NIL)
 }
 
 /// `float_to_list/2`.
 // Port of erts/emulator/beam/bif.c (float_to_list_2), OTP-29.1.1.
 pub(crate) extern "C" fn float_to_list_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let args = bif_args::<2>(reg);
-    float_to_list_output(c_p, &args)
+    let [value, options] = bif_args::<2>(reg);
+    float_to_list_output(c_p, value, options)
 }
 
 /// `float_to_binary/1` and `/2`.
 // Port of erts/emulator/beam/bif.c (do_float_to_charbuf, do_float_to_binary), OTP-29.1.1.
 pub(crate) extern "C" fn float_to_binary_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let args = bif_args::<1>(reg);
-    float_to_binary_output(c_p, &args)
+    let [value] = bif_args::<1>(reg);
+    float_to_binary_output(c_p, value, Term::NIL)
 }
 
 /// `float_to_binary/2`.
 // Port of erts/emulator/beam/bif.c (float_to_binary_2), OTP-29.1.1.
 pub(crate) extern "C" fn float_to_binary_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let args = bif_args::<2>(reg);
-    float_to_binary_output(c_p, &args)
+    let [value, options] = bif_args::<2>(reg);
+    float_to_binary_output(c_p, value, options)
 }
 
 /// `do_float_to_list`.
 // Port of erts/emulator/beam/bif.c (do_float_to_list), OTP-29.1.1.
-fn float_to_list_output(c_p: *mut ProcessHeader, args: &[Term]) -> u64 {
+fn float_to_list_output(c_p: *mut ProcessHeader, value: Term, options: Term) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let mut buffer = arinsal_float::FloatBuffer::new();
-    let option_list = args.get(1).copied().unwrap_or(Term::NIL);
-    let Some(length) = float_to_charbuf(args[0], option_list, &mut buffer) else {
+    let mut buffer = arinsal_float::FloatBuffer::uninit();
+    let Some(bytes) = float_to_charbuf(value, options, &mut buffer) else {
         return bif_badarg(c_p);
     };
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    let mut builder = TermBuilder::new(&mut heap);
-    let list = match builder.reserve_cons_list(length) {
-        Ok(list) => list,
-        Err(_) => return bif_system_limit(c_p),
-    };
-    let values = buffer
-        .as_bytes(length)
-        .iter()
-        .rev()
-        .map(|byte| Term::small(i64::from(*byte)).expect("ASCII byte is a small integer"));
-    match list.prepend_exact_with_tail(values, Term::NIL) {
+    let result = TermBuilder::new(&mut heap)
+        .reserve_cons_list(bytes.len())
+        .and_then(|list| list.prepend_bytes_with_tail(bytes, Term::NIL));
+    match result {
         Ok(result) => crate::native_hooks::raw(result),
         Err(_) => bif_system_limit(c_p),
     }
@@ -2547,17 +2539,16 @@ fn float_to_list_output(c_p: *mut ProcessHeader, args: &[Term]) -> u64 {
 
 /// `do_float_to_binary`.
 // Port of erts/emulator/beam/bif.c (do_float_to_binary), OTP-29.1.1.
-fn float_to_binary_output(c_p: *mut ProcessHeader, args: &[Term]) -> u64 {
+fn float_to_binary_output(c_p: *mut ProcessHeader, value: Term, options: Term) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let mut buffer = arinsal_float::FloatBuffer::new();
-    let option_list = args.get(1).copied().unwrap_or(Term::NIL);
-    let Some(length) = float_to_charbuf(args[0], option_list, &mut buffer) else {
+    let mut buffer = arinsal_float::FloatBuffer::uninit();
+    let Some(bytes) = float_to_charbuf(value, options, &mut buffer) else {
         return bif_badarg(c_p);
     };
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    let result = TermBuilder::new(&mut heap).binary(buffer.as_bytes(length));
+    let result = TermBuilder::new(&mut heap).binary(bytes);
     match result {
         Ok(result) => crate::native_hooks::raw(result),
         Err(_) => bif_system_limit(c_p),
@@ -2991,7 +2982,6 @@ pub(crate) extern "C" fn erts_internal_garbage_collect_1(
     // live X registers, so this BIF passes no register roots.
     let gc =
         process.collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, &mut [], &mut [], 0);
-    crate::natives::sys::after_collection(process, gc.collections, gc.words_reclaimed);
     process.bump_gc_reds(gc.reductions);
     // Port of bif.c:4085-4088: max-heap collection already set EXITING; THE_NON_VALUE with
     // that state, no extra freason.

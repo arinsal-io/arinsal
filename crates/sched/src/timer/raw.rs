@@ -261,7 +261,7 @@ impl<T: Task> Scheduler<T> {
                 // SAFETY: the scheduler keeps its published data alive and has stopped
                 // mutating its service for the duration of the thread progress block.
                 let esdp = unsafe { esdp.as_ref() };
-                if let Some(service) = esdp.and_then(|esdp| esdp.timer_wheel.as_ref()) {
+                if let Some(service) = esdp.and_then(|esdp| esdp.timer_wheel()) {
                     // SAFETY: every writer of the wheel and of BIF timer messages is either
                     // this scheduler or a scheduler stopped by the thread progress block.
                     let wheel = unsafe { &*service.wheel.get() };
@@ -1333,8 +1333,7 @@ pub(crate) fn queue_canceled_timer<T: Task>(
     // timers; it remains live until the scheduler thread leaves its loop.
     let target = unsafe { &*target };
     let service = target
-        .timer_wheel
-        .as_ref()
+        .timer_wheel()
         .expect("canceled timers are owned by a normal scheduler");
     cq_enqueue(
         &service.canceled_queue,

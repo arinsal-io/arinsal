@@ -23,10 +23,10 @@ fn assert_forward_veneer(words: &[u32], labels: &LabelTable, veneer: usize, targ
     assert_eq!(words[veneer + 1], 0xd61f_0220);
     let site = veneer * 4 + disp(words, veneer, 5, 19) as usize;
     assert_eq!(site % 8, 0);
-    let mut image: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let mut text = words.to_vec();
     let base = 0x1000_0000;
-    labels.relocate(&mut image, base);
-    let pointer = u64::from_le_bytes(image[site..site + 8].try_into().unwrap());
+    labels.relocate(&mut text, base);
+    let pointer = u64::from(text[site / 4]) | (u64::from(text[site / 4 + 1]) << 32);
     assert_eq!(pointer as usize, base + labels[&target]);
 }
 

@@ -302,17 +302,24 @@ impl BeamGlobalAssembler {
     // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp (BeamGlobalAssembler::
     // BeamGlobalAssembler, from `codegen`), OTP-29.1.1.
     fn codegen(&mut self) -> Result<(), ExecError> {
-        let (words, table) = std::mem::take(&mut self.code)
+        let (mut words, table) = std::mem::take(&mut self.code)
             .finish_with_labels()
             .map_err(fail)?;
-        let mut bytes = words
-            .iter()
-            .flat_map(|word| word.to_le_bytes())
-            .collect::<Vec<_>>();
-        let mut memory = CodeMemory::new(bytes.len().max(4))?;
-        let offset = memory.alloc(bytes.len().max(4))?;
-        table.relocate(&mut bytes, memory.ptr_at(offset) as usize);
-        memory.write_bytes(offset, &bytes)?;
+        // Port of erts/emulator/beam/jit/beam_jit_common.cpp:130-133 (codegen), OTP-29.1.1.
+        let size = words.len() * 4;
+        let mut memory = CodeMemory::new(size.max(4))?;
+        let offset = memory.alloc(size.max(4))?;
+        table.relocate(&mut words, memory.ptr_at(offset) as usize);
+        let dump_directory = crate::dump::dump_directory().map(std::path::Path::new);
+        memory.write(offset, size, |dst| {
+            for (chunk, word) in dst.as_chunks_mut::<4>().0.iter_mut().zip(&words) {
+                *chunk = word.to_le_bytes();
+            }
+            if let Some(directory) = dump_directory {
+                let _ = std::fs::create_dir_all(directory);
+                let _ = std::fs::write(directory.join("fragments.bin"), dst);
+            }
+        })?;
         self.ptrs = self
             .labels
             .iter()
@@ -320,8 +327,7 @@ impl BeamGlobalAssembler {
             .collect();
         // `ARINSAL_BEAMASM_DUMP`: the global fragments' code image and entry offsets, so the
         // fragments a profile samples can be listed like a module's code.
-        if let Some(directory) = crate::dump::dump_directory() {
-            let directory = std::path::Path::new(directory);
+        if let Some(directory) = dump_directory {
             let map = GLOBAL_LABELS
                 .iter()
                 .zip(&self.ptrs)
@@ -333,8 +339,6 @@ impl BeamGlobalAssembler {
                     ))
                 })
                 .collect::<String>();
-            let _ = std::fs::create_dir_all(directory);
-            let _ = std::fs::write(directory.join("fragments.bin"), &bytes);
             let _ = std::fs::write(
                 directory.join("fragments.base"),
                 format!("{:x}", memory.ptr_at(0) as usize),

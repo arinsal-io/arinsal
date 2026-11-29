@@ -137,7 +137,8 @@ impl SspaPool {
     }
 
     /// Allocate from the calling scheduler's chunk; `None` requests the MSG_REF fallback.
-    // Port of `erts_sspa_alloc`, erl_sched_spec_pre_alloc.h, OTP-29.1.1.
+    // Port of `erts_sspa_alloc`, erl_sched_spec_pre_alloc.h, OTP-29.1.1 (ERTS_GLB_INLINE).
+    #[inline]
     pub fn alloc(&self, ix: usize) -> Option<NonNull<u8>> {
         if ix >= self.threads {
             return None;
@@ -167,7 +168,8 @@ impl SspaPool {
     }
 
     /// Return a block to its owner; false means it belongs to another allocator.
-    // Port of `erts_sspa_free`, erl_sched_spec_pre_alloc.h, OTP-29.1.1.
+    // Port of `erts_sspa_free`, erl_sched_spec_pre_alloc.h, OTP-29.1.1 (ERTS_GLB_INLINE).
+    #[inline]
     pub fn free(&self, ix: isize, block: NonNull<u8>) -> bool {
         let Some(owner) = self.ptr_to_index(block.as_ptr()) else {
             return false;
@@ -248,6 +250,7 @@ impl SspaPool {
     // SAFETY: caller validated that `block` is a live node in `header`'s chunk.
     // Port of `erts_sspa_remote_free`, erl_sched_spec_pre_alloc.c, OTP-29.1.1.
     #[allow(unsafe_op_in_unsafe_fn)]
+    #[inline(never)]
     unsafe fn remote_free(&self, header: &ChunkHeader, block: usize, cinit: isize) {
         let managed = is_managed_thread();
         let refc_ix = if managed {
@@ -314,6 +317,7 @@ impl SspaPool {
     // SAFETY: called only by the thread that owns this chunk.
     // Port of `erts_sspa_process_remote_frees`, erl_sched_spec_pre_alloc.c, OTP-29.1.1.
     #[allow(unsafe_op_in_unsafe_fn)]
+    #[inline(never)]
     unsafe fn process_remote(&self, header: &ChunkHeader, result: &mut usize) {
         self.fetch_remote(header);
         if *result == 0 {

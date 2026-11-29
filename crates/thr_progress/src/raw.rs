@@ -14,6 +14,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+#[cfg(not(target_os = "macos"))]
+use rustix::thread::futex;
+
 use super::{
     BC_FLG_NOT_BLOCKING, INTRNL, LFLG_NO_LEADER, MANAGED_OF, ManagedThread, Misc, Slot, TPD,
     ThrPrgrData, ThrProgress, UNMANAGED_BLOCKING, UNMANAGED_TPD, UNMANAGED_WAKEUP_BM_BITS,
@@ -916,11 +919,125 @@ fn fatal_event_error(operation: &str) -> ! {
     fatal_event_error_with(operation, std::io::Error::last_os_error())
 }
 
-#[cfg(target_os = "macos")]
 /// Port of `ETHR_FATAL_ERROR__` calls in `wait__` and `setup_nonblocking_pipe`, OTP-29.1.1.
 fn fatal_event_error_with(operation: &str, error: std::io::Error) -> ! {
     eprintln!("ethr_event {operation} failed: {error}");
     std::process::abort()
+}
+
+/// `ETHR_EVENT_OFF_WAITER__`: off, and the waiter has committed to `FUTEX_WAIT`.
+#[cfg(not(target_os = "macos"))]
+const FUTEX_EVENT_OFF_WAITER: u32 = -1_i32 as u32;
+/// `ETHR_EVENT_OFF__`.
+#[cfg(not(target_os = "macos"))]
+const FUTEX_EVENT_OFF: u32 = 1;
+/// `ETHR_EVENT_ON__`.
+#[cfg(not(target_os = "macos"))]
+const FUTEX_EVENT_ON: u32 = 0;
+
+/// The Linux futex `ethr_event`: one futex word that is ON, OFF, or OFF with a waiter. A set
+/// enters the kernel only when the waiter has committed to sleep.
+// Port of erts/include/internal/pthread/ethr_event.h:27-100 (ETHR_LINUX_FUTEX_IMPL__:
+// ethr_event, ethr_event_set__, ethr_event_reset__) and erts/lib_src/pthread/ethr_event.c:35-190
+// (ethr_event_init, wait__), OTP-29.1.1.
+#[cfg(not(target_os = "macos"))]
+#[derive(Debug)]
+pub(crate) struct FutexEvent {
+    futex: AtomicU32,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl FutexEvent {
+    /// `ethr_event_init`: the event starts off.
+    pub(crate) const fn new() -> Self {
+        Self {
+            futex: AtomicU32::new(FUTEX_EVENT_OFF),
+        }
+    }
+
+    /// `ethr_event_reset__`: `ethr_atomic32_set(OFF)` then `ETHR_MEMORY_BARRIER`.
+    pub(crate) fn reset(&self) {
+        self.futex.store(FUTEX_EVENT_OFF, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+
+    /// `ethr_event_set__`: `ethr_atomic32_xchg_mb(ON)`; `FUTEX_WAKE` one only when the old
+    /// value says a waiter sleeps.
+    pub(crate) fn signal(&self) {
+        if self.futex.swap(FUTEX_EVENT_ON, Ordering::SeqCst) == FUTEX_EVENT_OFF_WAITER
+            && let Err(error) = futex::wake(&self.futex, futex::Flags::PRIVATE, 1)
+        {
+            fatal_event_error_with("futex wake", error.into());
+        }
+    }
+
+    /// `ethr_event_wait`: `wait__(e, 0, -1)`.
+    pub(crate) fn wait(&self) {
+        self.wait__(None);
+    }
+
+    /// `ethr_event_twait`: `wait__(e, 0, timeout)`; true on 0, false on ETIMEDOUT/EINTR.
+    pub(crate) fn twait(&self, timeout: std::time::Duration) -> bool {
+        self.wait__(Some(timeout))
+    }
+
+    /// `wait__` with `spincount == 0`, the only count `ethr_event_wait`/`ethr_event_twait`
+    /// pass: no spin, the timeout counted from the call on the monotonic clock.
+    fn wait__(&self, timeout: Option<std::time::Duration>) -> bool {
+        let start = std::time::Instant::now();
+        let mut val;
+        loop {
+            val = self.futex.load(Ordering::Relaxed);
+            if val == FUTEX_EVENT_ON {
+                break;
+            }
+            let ts = match timeout {
+                None => None,
+                Some(timeout) => {
+                    // set_timeout: `time = timeout - (now - start)`, expired at `time <= 0`.
+                    let time = timeout.saturating_sub(start.elapsed());
+                    if time.is_zero() {
+                        val = self.futex.load(Ordering::Relaxed);
+                        if val == FUTEX_EVENT_ON {
+                            break;
+                        }
+                        return false;
+                    }
+                    Some(futex::Timespec {
+                        tv_sec: time.as_secs() as _,
+                        tv_nsec: time.subsec_nanos() as _,
+                    })
+                }
+            };
+            if val != FUTEX_EVENT_OFF_WAITER {
+                match self.futex.compare_exchange(
+                    FUTEX_EVENT_OFF,
+                    FUTEX_EVENT_OFF_WAITER,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => {}
+                    Err(FUTEX_EVENT_ON) => break,
+                    Err(actual) => {
+                        debug_assert_eq!(actual, FUTEX_EVENT_OFF);
+                    }
+                }
+            }
+            match futex::wait(
+                &self.futex,
+                futex::Flags::PRIVATE,
+                FUTEX_EVENT_OFF_WAITER,
+                ts.as_ref(),
+            ) {
+                Ok(()) | Err(rustix::io::Errno::AGAIN) => {}
+                Err(rustix::io::Errno::TIMEDOUT | rustix::io::Errno::INTR) => return false,
+                Err(error) => fatal_event_error_with("futex wait", error.into()),
+            }
+        }
+        // return_event_on: ETHR_MEMBAR(ETHR_LoadLoad|ETHR_LoadStore).
+        std::sync::atomic::fence(Ordering::Acquire);
+        true
+    }
 }
 
 thread_local! {
@@ -1365,5 +1482,47 @@ mod darwin_event_tests {
     fn timed_select_returns_on_timeout() {
         let event = DarwinEvent::new();
         assert!(!event.twait(Duration::from_millis(2)));
+    }
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod futex_event_tests {
+    use super::{FUTEX_EVENT_OFF_WAITER, FUTEX_EVENT_ON, FutexEvent};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    #[test]
+    fn timed_wait_checks_a_pending_set_before_zero_timeout() {
+        let event = FutexEvent::new();
+        assert!(!event.twait(Duration::ZERO));
+        event.signal();
+        assert!(event.twait(Duration::ZERO));
+        // The event stays set until a reset, as ethr_event does.
+        assert!(event.twait(Duration::ZERO));
+        event.reset();
+        assert!(!event.twait(Duration::ZERO));
+    }
+
+    #[test]
+    fn set_wakes_a_committed_waiter() {
+        let event = Arc::new(FutexEvent::new());
+        let notifier_event = Arc::clone(&event);
+        let notifier = std::thread::spawn(move || {
+            while notifier_event.futex.load(Ordering::SeqCst) != FUTEX_EVENT_OFF_WAITER {
+                std::thread::yield_now();
+            }
+            notifier_event.signal();
+        });
+        event.wait();
+        assert_eq!(event.futex.load(Ordering::SeqCst), FUTEX_EVENT_ON);
+        notifier.join().expect("event notifier thread");
+    }
+
+    #[test]
+    fn timed_wait_returns_on_timeout() {
+        let event = FutexEvent::new();
+        assert!(!event.twait(Duration::from_millis(2)));
+        assert_eq!(event.futex.load(Ordering::SeqCst), FUTEX_EVENT_OFF_WAITER);
     }
 }

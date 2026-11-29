@@ -849,9 +849,9 @@ pub(crate) fn module_info(process: &mut Process, args: &[Term]) -> Result<Term, 
             }
             // Port of erts/emulator/beam/erl_bif_info.c:5913 (md5_of_module), OTP-29.1.1.
             "md5" => {
-                let md5 = meta.md5.ok_or_else(badarg)?;
                 let mut heap = ProcessHeapHandle(&mut process.heap);
-                from_owned(&OwnedTerm::Binary(md5.to_vec()), &mut heap).map_err(|_| badarg())
+                from_owned(&OwnedTerm::Binary(meta.beam.checksum.to_vec()), &mut heap)
+                    .map_err(|_| badarg())
             }
             _ => Err(badarg()),
         }
@@ -893,7 +893,7 @@ fn prepare(vm: &Vm, process: &mut Process, args: &[Term]) -> Result<Term, VmErro
         if beam.module != name {
             return Err(PrepareLoadingError::Module(VmError::Load(beam.module)));
         }
-        let code = vm.prepare_loading(beam, bytes)?;
+        let code = vm.prepare_loading(beam)?;
         magic
             .downcast_ref::<Prepared>()
             .expect("allocated loader state")
@@ -1295,12 +1295,11 @@ fn beamfile_module_md5(process: &mut Process, binary: Term) -> Result<Term, VmEr
     let OwnedTerm::Binary(bytes) = &owned else {
         return Err(badarg());
     };
-    if arinsal_beam::read(bytes).is_err() {
+    let Ok(beam) = arinsal_beam::read(bytes) else {
         return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
-    }
-    let md5 = arinsal_loader::module_uniq(bytes).map_err(|_| badarg())?;
+    };
     let mut heap = ProcessHeapHandle(&mut process.heap);
-    from_owned(&OwnedTerm::Binary(md5.to_vec()), &mut heap).map_err(|_| system_limit())
+    from_owned(&OwnedTerm::Binary(beam.checksum.to_vec()), &mut heap).map_err(|_| system_limit())
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:1275-1450, OTP-29.1.1.
