@@ -169,6 +169,7 @@ pub(crate) fn suspend_remote(
                 origin,
                 target,
                 Signal::Suspend {
+                    origin,
                     shared: SharedPayload(monitor),
                 },
             );
@@ -274,6 +275,7 @@ pub(crate) fn resume_remote(process: &mut Process, me: Pid, target: Pid) -> Opti
             me,
             target,
             Signal::SuspendRelease {
+                origin: me,
                 shared: SharedPayload(monitor),
             },
         );
@@ -294,6 +296,7 @@ pub(crate) fn release_on_exit(process: &mut Process, ctx: &mut RunCtx<'_, crate:
         let _ = ctx.signal(
             target,
             Signal::SuspendRelease {
+                origin: ctx.pid(),
                 shared: SharedPayload(monitor),
             },
         );
@@ -314,6 +317,7 @@ pub(crate) fn down_on_exit(process: &mut Process, ctx: &mut RunCtx<'_, crate::Pr
         let _ = ctx.signal(
             origin,
             Signal::SuspendDown {
+                target: ctx.pid(),
                 shared: SharedPayload(monitor),
             },
         );

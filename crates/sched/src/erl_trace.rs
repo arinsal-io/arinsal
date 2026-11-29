@@ -158,32 +158,21 @@ impl<T: Task> Scheduler<T> {
             let Some(message) = prepare() else {
                 return false;
             };
-            let mut message = crate::plain_event_node(from, crate::Payload::Message(message));
+            let mut message = crate::plain_message_node(from, message);
             let mut queue = tracee.lock_trace();
             let pending = queue.for_receiver(receiver);
             if pending.is_none()
                 && let Some(msgq) = target.input.try_lock_msgq()
             {
                 drop(queue);
-                let mut messages = SignalQueue::default();
+                let mut messages = SignalQueue::new_unbound();
+                messages.init();
                 messages.push_back_node(message);
-                let pending = sender.and_then(|_| {
-                    crate::with_pending_slot(None::<&crate::Local<T>>, |slot| {
-                        slot.take_for(target.id())
-                    })
-                    .flatten()
-                });
-                self.inner.queue_trace_messages(
-                    sender,
-                    target,
-                    messages,
-                    Some(msgq),
-                    pending,
-                    None,
-                );
+                self.inner
+                    .queue_trace_messages(sender, target, &mut messages, 1, Some(msgq), None);
                 return true;
             }
-            let crate::Payload::Message(payload) = &mut message.payload else {
+            let crate::Payload::Message(payload, _) = &mut message.payload else {
                 unreachable!()
             };
             payload.clear_trace_message_token();
@@ -233,31 +222,38 @@ impl<T: Task> Inner<T> {
         &self,
         sender: Option<Pid>,
         target: &'a crate::ProcRef<T>,
-        mut messages: SignalQueue<crate::Event<T::Message>>,
+        messages: &mut SignalQueue<crate::Event<T::Message>>,
+        num_msgs: usize,
         msgq: Option<crate::ProcLockGuard<'a, SignalQueue<crate::Event<T::Message>>>>,
-        pending: Option<crate::OwnedSignal<crate::Event<T::Message>>>,
         local: Option<&crate::Local<T>>,
     ) {
         if sender == Some(target.pid()) {
             target.set_maybe_self_sigs();
         }
-        if let Some(pending) = pending {
-            let mut chain = SignalQueue::default();
+        let pending = if msgq.is_some() && sender.is_some() {
+            crate::with_pending_slot(local, |slot| slot.take_for(target.id())).flatten()
+        } else {
+            local.and_then(|local| local.pending_signal.take_for(target.id()))
+        };
+        let mut chain;
+        let messages = if let Some(pending) = pending {
+            chain = SignalQueue::new_unbound();
+            chain.init();
             chain.push_back_node(pending);
-            chain.append(&mut messages);
-            messages = chain;
-        }
+            chain.append(messages);
+            &mut chain
+        } else {
+            messages
+        };
         let from = sender.map_or(Term::atom(arinsal_term::atoms::UNDEFINED), Term::from);
-        let kind = (
-            messages.non_messages() != 0,
-            messages.non_messages() < messages.len(),
-        );
+        let nonmsg = messages.has_non_messages();
         match target
             .input
-            .queue_messages(&self.progress_domain, from, messages, msgq)
+            .queue_messages(&self.progress_domain, from, messages, num_msgs, msgq)
         {
-            Ok(state) => self.wake_after_publish(target, Some(state), kind),
-            Err(mut messages) if kind.0 => {
+            Some(state) if nonmsg => self.erts_proc_notify_new_sig(target, state, psflg::ACTIVE),
+            Some(_) => self.erts_proc_notify_new_message(target),
+            None if nonmsg => {
                 // erl_message.c::queue_messages restores the prepended pending signal
                 // before cleaning up the messages to an exiting receiver.
                 let pending = messages
@@ -268,7 +264,7 @@ impl<T: Task> Inner<T> {
                         .expect("a pending signal belongs to a normal scheduler");
                 debug_assert!(previous.is_none());
             }
-            Err(_) => {}
+            None => {}
         }
     }
 
@@ -277,18 +273,17 @@ impl<T: Task> Inner<T> {
         tracee: &Process<T>,
         local: Option<&crate::Local<T>>,
     ) -> i32 {
-        raw::flush(tracee, |receiver, messages| {
+        raw::flush(tracee, |receiver, messages, num_msgs| {
             let queue = |target: &crate::ProcRef<T>| {
                 if target.input.state().load(Ordering::Relaxed) & psflg::EXITING != 0 {
                     return false;
                 }
-                let pending = local.and_then(|local| local.pending_signal.take_for(target.id()));
                 self.queue_trace_messages(
                     Some(tracee.pid()),
                     target,
                     messages,
+                    num_msgs,
                     None,
-                    pending,
                     local,
                 );
                 true
@@ -321,13 +316,13 @@ fn flush_dirty_trace_messages<T: Task>(arg: crate::ErtsMiscAuxWorkArgument) {
 impl<T: Task> RunCtx<'_, T> {
     /// The live process pointer to put in `ErlNifEnv.tracee` for this synchronous call.
     pub fn tracee(&self) -> &Process<T> {
-        self.proc
+        &self.proc
     }
 
     /// Drain trace messages as `ERTS_PSTT_FTMQ` or at process exit, holding MAIN.
     pub fn flush_trace_messages(&self) -> i32 {
         self.esdp
             .run_queue
-            .flush_trace_messages(self.proc, self.esdp.local())
+            .flush_trace_messages(&self.proc, self.esdp.local())
     }
 }

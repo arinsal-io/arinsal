@@ -1,3 +1,5 @@
+//! Port of erts/emulator/beam/erl_proc_sig_queue.c, OTP-29.1.1.
+
 use super::*;
 use arinsal_term::message::sigtag;
 
@@ -65,40 +67,28 @@ impl Process {
     // OTP-29.1.1.
     pub(crate) fn pi_maybe_flush_signals(c_p: &mut Process) -> Result<FlushSignals, VmError> {
         use crate::receive::{FS_FLUSHED_SIGS, FS_FLUSHING_SIGS};
-        if *c_p.inbox.flags_mut() & FS_FLUSHED_SIGS != 0 {
-            debug_assert!(*c_p.inbox.flags_mut() & FS_FLUSHING_SIGS != 0);
-            *c_p.inbox.flags_mut() &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
+        let flags = c_p.heap.abi.sig_qs.flags;
+        if flags & FS_FLUSHED_SIGS != 0 {
+            debug_assert!(flags & FS_FLUSHING_SIGS != 0);
+            c_p.heap.abi.sig_qs.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
             c_p.set_gc_enabled(true);
             return Ok(FlushSignals::Done);
         }
-        if *c_p.inbox.flags_mut() & FS_FLUSHING_SIGS == 0 {
-            let probe = c_p
-                .signal_probe()
-                .copied()
-                .expect("a running process has its signal probe");
-            if !probe.maybe_self_sigs() {
-                if probe.proc_state().load(Ordering::Relaxed) & arinsal_sched::psflg::MSG_SIG_IN_Q
-                    != 0
-                {
-                    let queued = c_p.inbox.len();
-                    let recv_traced = crate::trace::is_traced_word(
-                        probe.erts_trace_flags(),
-                        crate::trace::RECEIVE,
-                    );
-                    if c_p.probe_fetch_signals(recv_traced) {
-                        c_p.fetched(queued);
-                    }
-                }
-                return Ok(FlushSignals::Done);
+        let state = c_p.heap.abi.state.load(Ordering::Relaxed);
+        let probe = c_p
+            .signal_probe()
+            .copied()
+            .expect("a running process has its signal probe");
+        let start_flush = flags & FS_FLUSHING_SIGS == 0;
+        if start_flush && !probe.maybe_self_sigs() {
+            if state & arinsal_sched::psflg::MSG_SIG_IN_Q != 0 {
+                c_p.probe_fetch_signals();
             }
+            return Ok(FlushSignals::Done);
         }
         arinsal_sched::erts_proc_sched_data(c_p, |c_p, esdp| {
-            let probe = c_p
-                .signal_probe()
-                .copied()
-                .expect("a running process has its signal probe");
             esdp.with_c_p(&probe, c_p, |c_p, ctx| {
-                c_p.pi_maybe_flush_signals_with_ctx(ctx)
+                c_p.pi_maybe_flush_signals_with_ctx(ctx, start_flush, state)
             })
         })
         .expect("a running process has scheduler data")
@@ -107,52 +97,42 @@ impl Process {
     fn pi_maybe_flush_signals_with_ctx(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
+        start_flush: bool,
+        mut state: u32,
     ) -> Result<FlushSignals, VmError> {
         use crate::receive::{FS_FLUSHED_SIGS, FS_FLUSHING_SIGS};
-        if *self.inbox.flags_mut() & FS_FLUSHED_SIGS != 0 {
-            debug_assert!(*self.inbox.flags_mut() & FS_FLUSHING_SIGS != 0);
-            *self.inbox.flags_mut() &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
-            self.set_gc_enabled(true);
-            return Ok(FlushSignals::Done);
-        }
-        if *self.inbox.flags_mut() & FS_FLUSHING_SIGS == 0 {
-            if !ctx.maybe_self_sigs() {
-                if ctx.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::MSG_SIG_IN_Q
-                    != 0
-                {
-                    self.fetch_signals(ctx);
-                }
-                return Ok(FlushSignals::Done);
-            }
+        if start_flush {
             self.erts_proc_sig_init_flush_signals(
                 ctx,
                 ERTS_PROC_SIG_FLUSH_FLG_FROM_ID,
-                ctx.pid().to_term().unwrap_or(Term::NIL),
+                Term::from(ctx.pid()),
             );
-            if *self.inbox.flags_mut() & FS_FLUSHED_SIGS != 0 {
-                *self.inbox.flags_mut() &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
+            if self.heap.abi.sig_qs.flags & FS_FLUSHED_SIGS != 0 {
+                self.heap.abi.sig_qs.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
                 self.set_gc_enabled(true);
                 return Ok(FlushSignals::Done);
             }
         }
-        debug_assert!(*self.inbox.flags_mut() & FS_FLUSHING_SIGS != 0);
+        debug_assert!(self.heap.abi.sig_qs.flags & FS_FLUSHING_SIGS != 0);
         let mut reds_left = self.heap.abi.fcalls;
-        while reds_left > 0 {
+        loop {
             let mut sreds = reds_left;
             let max = sreds;
-            self.handle_incoming(ctx, &mut sreds, max, true);
+            self.handle_incoming(ctx, &mut state, &mut sreds, max, true);
             super::executor::bump_fcalls(self, sreds);
-            if Self::erts_proc_is_exiting(ctx) {
+            if state & arinsal_sched::psflg::EXITING != 0 {
                 return Ok(FlushSignals::Exiting);
             }
-            if *self.inbox.flags_mut() & FS_FLUSHED_SIGS != 0 {
-                *self.inbox.flags_mut() &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
+            if self.heap.abi.sig_qs.flags & FS_FLUSHED_SIGS != 0 {
+                self.heap.abi.sig_qs.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
                 self.set_gc_enabled(true);
                 return Ok(FlushSignals::Done);
             }
             reds_left -= sreds;
+            if reds_left <= 0 {
+                return Ok(FlushSignals::Yield);
+            }
         }
-        Ok(FlushSignals::Yield)
     }
 
     /// `bif_handle_signals_return/2`: flush signals from `from` then return `value`.
@@ -185,10 +165,11 @@ impl Process {
         }
         debug_assert!(*self.inbox.flags_mut() & FS_FLUSHING_SIGS != 0);
         let mut reds_left = self.heap.abi.fcalls;
+        let mut state = ctx.proc_state().load(Ordering::Acquire);
         while reds_left > 0 {
             let mut sreds = reds_left;
             let max = sreds;
-            self.handle_incoming(ctx, &mut sreds, max, true);
+            self.handle_incoming(ctx, &mut state, &mut sreds, max, true);
             super::executor::bump_fcalls(self, sreds);
             Self::erts_bif_chk_exited(self)?;
             if *self.inbox.flags_mut() & FS_FLUSHED_SIGS != 0 {
@@ -225,32 +206,80 @@ impl Process {
         )))
     }
 
-    /// Receive-trace a signal that was converted into a message.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:3804-3890 (convert_to_msg with
-    // receive tracing) and 8627 (trace_receive), OTP-29.1.1.
-    pub(super) fn trace_converted_signal(
+    /// Keep a converted ordinary message at its signal position, or put a priority message
+    /// at the priority queue's end marker and trace it there.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:3804-3890 (convert_to_msg) and
+    // insert_prepared_prio_msg_attached, OTP-29.1.1.
+    pub(super) fn convert_prepared_signal(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
-        message: Term,
-        from: Term,
-    ) {
-        if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::RECEIVE) {
-            crate::trace::receive_event(None, self, ctx, message, from);
+        next: SaveField,
+        mut node: MessageNode,
+        priority: bool,
+        traced: bool,
+    ) -> i32 {
+        node.set_tag(sigtag::msg_tag(false));
+        if priority {
+            let from = node.message_from();
+            let (term, cnt) = self.insert_prio_message(node);
+            if traced {
+                crate::trace::receive_event(None, self, ctx, term, from);
+            }
+            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
+            cnt
+        } else {
+            self.sig_cont_mut()
+                .insert_converted_message(next, node, traced);
+            if !traced {
+                crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
+            }
+            0
         }
     }
 
-    /// Receive-trace the message, if any, that a conversion appended after `queued` entries.
-    fn trace_new_message(
+    /// Trace the ordinary messages up to the next non-message signal. `true` means this
+    /// batch exhausted the receive tracing budget.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:8634 (handle_msg_tracing), OTP-29.1.1.
+    fn handle_msg_tracing(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
-        queued: usize,
-        from: Pid,
-    ) {
-        if self.inbox.len() > queued
-            && let Some(message) = self.inbox.back().copied()
-        {
-            self.trace_converted_signal(ctx, message, from.into());
+        cursor: &mut SaveField,
+    ) -> bool {
+        if self.sig_cont_mut().handled_marker_at(*cursor) {
+            *cursor = self.inbox.entries.next_of(*cursor).expect("queued marker");
         }
+        let mut cnt = 0;
+        while let Some(tag) = self.inbox.entries.tag_at(*cursor) {
+            if sigtag::is_signal(tag) {
+                break;
+            }
+            if cnt > 200 {
+                return true;
+            }
+            self.sig_cont_mut().change_mlenoffs(-1);
+            let runtime = self.runtime;
+            let term = self.inbox.entries.with_signal_at(*cursor, |event, _| {
+                let from = event.message_from();
+                let message = queued_mut(event);
+                if message.is_external() {
+                    cnt += 50;
+                    if !super::message::erts_proc_sig_decode_dist(Some(runtime), message, false) {
+                        return None;
+                    }
+                }
+                Some((message.term, from))
+            });
+            if let Some((term, from)) = term {
+                self.sig_cont_mut().account_traced_message();
+                crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
+                crate::trace::receive_event(None, self, ctx, term, from);
+                *cursor = self.inbox.entries.next_of(*cursor).expect("queued message");
+                cnt += 1;
+            } else {
+                self.sig_cont_mut().remove_message(*cursor);
+            }
+        }
+        false
     }
 
     /// `erts_proc_notify_new_message(c_p, ERTS_PROC_LOCK_MAIN)` on the running process after a
@@ -259,52 +288,10 @@ impl Process {
     /// (ERTS_PSFLG_RUNNING_SYS) goes on to run the receive that takes the message.
     // Port of erts/emulator/beam/erl_proc_sig_queue.h:2080 (erts_proc_notify_new_message),
     // OTP-29.1.1.
-    fn erts_proc_notify_new_message(ctx: &RunCtx<'_, crate::Process>) {
+    pub(super) fn erts_proc_notify_new_message(ctx: &RunCtx<'_, crate::Process>) {
         let state = ctx.proc_state();
         if state.load(Ordering::Relaxed) & arinsal_sched::psflg::ACTIVE == 0 {
             state.fetch_or(arinsal_sched::psflg::ACTIVE, Ordering::AcqRel);
-        }
-    }
-
-    /// The notify at the end of convert_to_down_message (erl_proc_sig_queue.c:5058), when the
-    /// monitor signal was converted (a message appended after `queued` entries).
-    fn notify_converted(&self, ctx: &RunCtx<'_, crate::Process>, queued: usize) {
-        if self.inbox.len() > queued {
-            Self::erts_proc_notify_new_message(ctx);
-        }
-    }
-
-    /// Move the outer signal queue into this process, as `erts_proc_sig_fetch__`: when the
-    /// batch holds only ordinary messages, the middle queue is empty and receive tracing is
-    /// off, the messages go straight onto the message queue; otherwise the batch is appended to
-    /// the middle queue (`sig_cont`) for [`Self::handle_incoming`].
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:1332 (erts_proc_sig_fetch__), OTP-29.1.1.
-    pub(crate) fn fetch_signals(&mut self, ctx: &mut RunCtx<'_, crate::Process>) {
-        let queued = self.inbox.len();
-        let recv_traced =
-            crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::RECEIVE);
-        // The fetch sets `ERTS_PSFLG_SIG_Q` itself when it leaves signals to handle.
-        self.fetch_outer_queue(ctx, recv_traced);
-        self.fetched(queued);
-    }
-
-    /// After a fetch: a spliced message batch changed the message queue length
-    /// (`erts_chk_sys_mon_long_msgq_on`).
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:1370-1380 (erts_proc_sig_fetch__), OTP-29.1.1.
-    #[inline(always)]
-    pub(super) fn fetched(&mut self, queued: usize) {
-        if self.inbox.len() > queued {
-            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
-        }
-    }
-
-    /// An ordinary message signal: it joins the message queue without being handled. A
-    /// priority message or a message sent through an alias is an `ERTS_SIG_Q_OP_ALTACT_MSG`
-    /// non-message signal in erts.
-    fn is_ordinary_message(payload: &Payload<Message>) -> bool {
-        match payload {
-            Payload::Message(message) => !message.is_altact_msg(),
-            Payload::Signal(_) => false,
         }
     }
 
@@ -319,92 +306,139 @@ impl Process {
     pub(crate) fn handle_incoming(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
+        statep: &mut u32,
         reds: &mut i32,
         max_reds: i32,
         local_only: bool,
     ) -> bool {
-        if !local_only && *self.inbox.flags_mut() & crate::receive::FS_FLUSHING_SIGS == 0 {
-            let state = ctx.proc_state().load(Ordering::Acquire);
-            if state & arinsal_sched::psflg::SIG_IN_Q != 0 {
-                self.fetch_signals(ctx);
-            }
+        use arinsal_sched::psflg;
+
+        let state = *statep;
+        if !local_only
+            && self.inbox.flags() & crate::receive::FS_FLUSHING_SIGS == 0
+            && state & psflg::SIG_IN_Q != 0
+        {
+            self.fetch_signals(ctx);
         }
         let limit_in = *reds;
         *reds = 0;
         if self.sig_cont_empty() {
-            ctx.set_sig_q(false);
             return true;
         }
         // Port of erts/emulator/beam/erl_proc_sig_queue.c:6275-6283 (erts_proc_sig_handle_incoming:
         // `if (state & ERTS_PSFLG_EXITING) return 0`), OTP-29.1.1: an exiting process handles
         // nothing here; its remaining signals, an `is alive` request included, are answered by
-        // erts_proc_exit_handle_signal while it terminates. Only the process itself sets
-        // EXITING, so this load equals erts' `*statep`.
-        if ctx.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::EXITING != 0 {
+        // erts_proc_exit_handle_signal while it terminates.
+        if state & psflg::EXITING != 0 {
             return false;
         }
-        let mut limit = limit_in.saturating_mul(SIG_REDS_CNT_FACTOR);
-        let abs_lim = SIG_REDS_CNT_FACTOR.saturating_mul(max_reds);
+        let mut limit = limit_in * SIG_REDS_CNT_FACTOR;
+        let mut abs_lim = SIG_REDS_CNT_FACTOR * max_reds;
         if limit > abs_lim {
             limit = abs_lim;
         }
-        // The end of the message queue before this call: erts moves the handled part of the
-        // middle queue there only when it stops, so `stretch_limit` looks at what precedes.
-        let msgq_end = self.inbox.entries.last_field();
+        let cont = self.sig_cont_mut().first_field();
+        let mut tracing =
+            crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::RECEIVE)
+                .then_some(cont);
         let mut cnt = 0_i32;
         let mut yield_ = false;
-        let mut handled = false;
-        let done = loop {
-            // Messages up to the next non-message signal or receive marker (a host-overlaid node, which
-            // has no value to look at).
-            while let Some(event) = self.sig_cont().front()
-                && Self::is_ordinary_message(&event.payload)
+        let mut save_in_msgq = true;
+        let mut delayed = arinsal_sched::SavedNMSignals::default();
+        loop {
+            if let Some(cursor) = &mut tracing
+                && self.handle_msg_tracing(ctx, cursor)
             {
-                let node = self.pop_sig_cont_signal().expect("front checked");
-                let _ = self.move_message(ctx, node);
+                yield_ = true;
+                break;
             }
-            if self.sig_cont().is_empty() {
-                break true;
-            }
-            if handled && !(cnt <= limit || self.stretch_limit(abs_lim, &mut limit, msgq_end)) {
-                break false;
-            }
-            handled = true;
-            let Some(mut node) = self.pop_sig_cont_signal() else {
-                break true;
+            let Some((mut next, signal, tag)) = self.sig_cont_mut().account_next_nm_sig() else {
+                break;
             };
-            if arinsal_sched::RecvMarker::is_marker(&node) {
-                // ERTS_SIG_Q_OP_RECV_MARK: inserted by this process, not fetched.
-                self.recv_marker_enter_msgq(node);
-                cnt += 1;
-                continue;
-            }
-            // Port of erl_proc_sig_queue.c (erts_proc_sig_handle_incoming: `switch
-            // (ERTS_PROC_SIG_OP(tag))`), OTP-29.1.1: the operation is read from the node header
-            // first. A link, unlink or monitor signal is its ErtsLink / ErtsMonitor node
-            // itself and is handled from it; reading a payload would allocate a value for it.
-            let tag = node.tag();
-            if sigtag::is_host(tag) && sigtag::op(tag) != sigtag::OP_MONITOR_DOWN {
-                let op = sigtag::op(tag);
-                if op == sigtag::OP_UNLINK || op == sigtag::OP_UNLINK_ACK {
+            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
+            let op = sigtag::op(tag);
+            let cost = match op {
+                sigtag::OP_ADJ_MSGQ => {
+                    let min_adj_limit = SIG_REDS_CNT_FACTOR * crate::process::CONTEXT_REDS / 6;
+                    let adj_limit = if self
+                        .inbox
+                        .entries
+                        .next_of(next)
+                        .and_then(|field| self.inbox.entries.tag_at(field))
+                        .is_some()
+                    {
+                        min_adj_limit
+                    } else {
+                        (limit - cnt).max(min_adj_limit)
+                    };
+                    let adj_cnt = match sigtag::ty(tag) {
+                        sigtag::TYPE_CLA => crate::natives::sys::handle_cla(
+                            self,
+                            ctx,
+                            next,
+                            signal,
+                            adj_limit,
+                            &mut delayed,
+                        ),
+                        sigtag::TYPE_OFF_HEAP => crate::natives::sys::handle_move_msgq_off_heap(
+                            self,
+                            next,
+                            signal,
+                            adj_limit,
+                            &mut delayed,
+                        ),
+                        _ => unreachable!("invalid adjust-message-queue signal type"),
+                    };
+                    limit += adj_cnt;
+                    abs_lim = abs_lim.max(limit);
+                    adj_cnt
+                }
+                sigtag::OP_RECV_MARK => {
+                    save_in_msgq &= !self.handle_recv_marker(next, signal);
+                    0
+                }
+                sigtag::OP_PROCESS_INFO => {
+                    let event = self
+                        .inbox
+                        .entries
+                        .at(next)
+                        .flatten()
+                        .expect("queued process info");
+                    let Payload::Signal(Signal::ProcessInfo(request)) = &event.payload else {
+                        unreachable!("process info signal");
+                    };
+                    if request.flags & crate::natives::proc::ERTS_PI_FLAG_NEED_MSGQ != 0 {
+                        self.sig_cont_mut().splice_to_inner(None);
+                        if tracing == Some(next) {
+                            tracing = Some(cont);
+                        }
+                        next = cont;
+                    }
+                    if MessageNode::specific_of(signal).is_null() {
+                        ctx.set_sig_q(false);
+                    }
+                    let event = self.sig_cont_mut().remove_nm_sig(signal, None).into_value();
+                    self.handle_signal(ctx, event.payload, &mut false, next, tracing.is_some())
+                }
+                sigtag::OP_UNLINK | sigtag::OP_UNLINK_ACK if sigtag::is_host(tag) => {
+                    let node = self.sig_cont_mut().remove_nm_sig(signal, None);
                     let (unlink_op, from, id, ack) =
-                        crate::monitor_link::UnlinkOp::take_signal(node)
+                        crate::monitor_link::UnlinkOp::take_signal(node, tag)
                             .expect("host unlink node has an unlink operation");
-                    let cost = if ack {
+                    if ack {
                         // erl_proc_sig_queue.c:6733 (ERTS_SIG_Q_OP_UNLINK_ACK): release the
                         // matching link before destroying the unlink operation.
                         let cost = self.handle_unlink_ack_signal(from, id);
                         drop(unlink_op);
                         cost
                     } else {
-                        self.handle_unlink_signal(ctx, from, id, Some(unlink_op))
-                    };
-                    cnt += cost + 1;
-                    continue;
+                        self.handle_unlink_signal(ctx, from, unlink_op)
+                    }
                 }
-                if op == sigtag::OP_LINK {
+                sigtag::OP_LINK if sigtag::is_host(tag) => {
                     // ERTS_SIG_Q_OP_LINK: the receiver inserts the same ErtsLink allocation
                     // that arrived as the signal node.
+                    let node = self.sig_cont_mut().remove_nm_sig(signal, None);
                     let link =
                         crate::monitor_link::Link::from_signal_header(node.into_raw().cast());
                     let from = Pid::from_internal(link.view().other());
@@ -413,128 +447,120 @@ impl Process {
                     } else {
                         self.trace_getting_linked(ctx, from);
                     }
-                    cnt += 1;
-                    continue;
+                    0
                 }
-                // ERTS_SIG_Q_OP_MONITOR / ERTS_SIG_Q_OP_DEMONITOR: the half's target flag tells
-                // them apart. A monitor costs 2; a demonitor 1, plus 1 when it released the
-                // target half; then the `cnt++` every signal gets after the switch.
-                let half = crate::proc_create::ProcessMonitorData::take_signal_half(node)
-                    .expect("a host signal other than link, unlink and DOWN is a monitor half");
-                if half.view().is_target() {
-                    self.insert_target_process_monitor_half(half);
-                    cnt += 2 + 1;
-                } else {
-                    cnt += 1 + i32::from(self.remove_demonitored_target_half(half)) + 1;
+                // erl_proc_sig_queue.c:6544-6631: the selected ErtsMonitor is the signal.
+                sigtag::OP_MONITOR if sigtag::is_host(tag) => {
+                    let node = self.sig_cont_mut().remove_nm_sig(signal, None);
+                    let target = crate::proc_create::ProcessMonitorData::take_signal_half(node);
+                    self.insert_target_process_monitor_half(target);
+                    2
                 }
-                continue;
-            }
-            if let Payload::Signal(Signal::LiteralAreaCopy(request)) = &mut node.payload {
-                // `handle_cla` gets the adjustment limit chosen by erts: signals followed by
-                // more queue entries receive the minimum adjustment budget; a last signal gets
-                // the remaining budget, with that same minimum.
-                let min_adj_limit =
-                    SIG_REDS_CNT_FACTOR.saturating_mul(crate::process::CONTEXT_REDS) / 6;
-                let adj_limit = if self.sig_cont_empty() {
-                    limit.saturating_sub(cnt).max(min_adj_limit)
-                } else {
-                    min_adj_limit
-                };
-                match crate::natives::sys::handle_cla(self, request, adj_limit) {
-                    crate::natives::sys::HandleClaResult::Yield { cnt: cla_cnt } => {
-                        self.sig_cont_mut().push_front_node(node);
-                        cnt = cnt.saturating_add(cla_cnt);
-                        break false;
-                    }
-                    crate::natives::sys::HandleClaResult::Complete {
-                        result,
-                        cnt: cla_cnt,
-                    } => {
-                        let Event { payload, .. } = node.into_value();
-                        let Payload::Signal(Signal::LiteralAreaCopy(copy)) = payload else {
-                            unreachable!("the literal-copy signal is preserved while handled");
-                        };
-                        crate::natives::sys::reply_literal_area_copy(
-                            ctx,
-                            copy.request,
-                            copy.requester,
-                            result,
-                        );
-                        cnt = cnt.saturating_add(
-                            cla_cnt.min(SIG_REDS_CNT_FACTOR * crate::process::CONTEXT_REDS),
-                        );
-                        continue;
-                    }
+                sigtag::OP_DEMONITOR if sigtag::is_host(tag) => {
+                    let kind = sigtag::ty(tag);
+                    let node = self.sig_cont_mut().remove_nm_sig(signal, None);
+                    let origin = crate::proc_create::ProcessMonitorData::take_signal_half(node);
+                    1 + i32::from(self.remove_demonitored_target_half(origin, kind))
                 }
-            }
-            if matches!(node.payload, Payload::Signal(Signal::Flush)) {
-                // Port of erl_proc_sig_queue.c:6853-6865 (`ERTS_SIG_Q_OP_FLUSH`): set
-                // `FS_FLUSHED_SIGS` and `goto stop`. No `cnt++`.
-                debug_assert!(*self.inbox.flags_mut() & crate::receive::FS_FLUSHING_SIGS != 0);
-                *self.inbox.flags_mut() |= crate::receive::FS_FLUSHED_SIGS;
-                break self.sig_cont_empty();
-            }
-            if !node.is_host() && !matches!(node.payload, Payload::Signal(_)) {
-                // ERTS_SIG_Q_OP_ALTACT_MSG: a priority message enters the priority queue.
-                let delivered = self.move_message(ctx, node);
-                if delivered {
-                    // erl_proc_sig_queue.c:6219 (handle_altact_msg).
+                sigtag::OP_FLUSH => {
+                    // erl_proc_sig_queue.c:6853-6865: set FS_FLUSHED_SIGS and go to stop.
+                    drop(self.sig_cont_mut().remove_nm_sig(signal, None));
+                    debug_assert!(self.inbox.flags() & crate::receive::FS_FLUSHING_SIGS != 0);
+                    *self.inbox.flags_mut() |= crate::receive::FS_FLUSHED_SIGS;
+                    break;
+                }
+                sigtag::OP_ALTACT_MSG => {
+                    self.handle_altact_msg(ctx, signal, next, tracing.is_some())
+                }
+                sigtag::OP_NIF_SELECT => {
+                    // erl_proc_sig_queue.c:6949-6968 (OP_NIF_SELECT).
+                    let mut node = self.sig_cont_mut().remove_nm_sig(signal, None);
+                    let (term, fd) = nif_select_signal_data(&node);
+                    crate::check_io::erts_io_handle_nif_select(fd);
+                    node.payload = Payload::Message(
+                        Message::combined_message(term),
+                        Term::atom(arinsal_term::atoms::SYSTEM),
+                    );
+                    self.convert_prepared_signal(ctx, next, node, false, tracing.is_some());
                     Self::erts_proc_notify_new_message(ctx);
+                    4
                 }
-                cnt += 1;
-                continue;
+                _ => {
+                    let event = self.sig_cont_mut().remove_nm_sig(signal, None).into_value();
+                    let mut exited = false;
+                    let cost = match event.payload {
+                        Payload::Signal(Signal::Rpc(rpc)) => {
+                            self.handle_rpc(ctx, *rpc, cnt, limit, &mut yield_)
+                        }
+                        payload => {
+                            self.handle_signal(ctx, payload, &mut exited, next, tracing.is_some())
+                        }
+                    };
+                    if op == sigtag::OP_TRACE_CHANGE_STATE {
+                        if crate::trace::is_traced_word(
+                            ctx.erts_trace_flags(),
+                            crate::trace::RECEIVE,
+                        ) {
+                            tracing.get_or_insert(next);
+                        } else {
+                            tracing = None;
+                        }
+                    }
+                    if exited {
+                        // erl_proc_sig_queue.c:6349: go to stop on a terminating signal.
+                        cnt += cost + 1;
+                        break;
+                    }
+                    cost
+                }
+            };
+            cnt += cost + 1;
+            if cnt > limit && !self.stretch_limit(abs_lim, &mut limit, cont, tracing, save_in_msgq)
+            {
+                break;
             }
-            // Port of erl_proc_sig_queue.c:6949-6968 (OP_NIF_SELECT), OTP-29.1.1.
-            if sigtag::op(tag) == sigtag::OP_NIF_SELECT {
-                let (term, fd) = nif_select_signal_data(&node);
-                crate::check_io::erts_io_handle_nif_select(fd);
-                node.payload = Payload::Message(Message::combined_message(term));
-                arinsal_sched::event_node_set_tag(&mut node);
-                self.move_message(ctx, node);
-                Self::erts_proc_notify_new_message(ctx);
-                cnt += 5;
-                continue;
-            }
-            let from = node.from();
-            let Event { payload } = &*node;
-            if let Payload::Signal(Signal::Unlink(id)) = payload {
-                let cost = self.handle_unlink_signal(ctx, sender_pid(from), *id, None);
-                cnt += cost + 1;
-                continue;
-            }
-            let Event { payload } = node.into_value();
-            if let Payload::Signal(Signal::Rpc(rpc)) = payload {
-                // ERTS_SIG_Q_OP_RPC: `cnt += handle_rpc(c_p, sig, cnt, limit, &yield)`.
-                cnt += self.handle_rpc(ctx, sender_pid(from), *rpc, cnt, limit, &mut yield_) + 1;
-                continue;
-            }
-            let mut exited = false;
-            cnt += self.handle_signal(ctx, from, payload, &mut exited) + 1;
-            if exited {
-                // erl_proc_sig_queue.c:6349 (`if (exited) goto stop`): terminated by signal.
-                break self.sig_cont_empty();
-            }
-        };
-        // Port of erl_proc_sig_queue.c:7146-7150: the save pointer does not stay at a marker.
-        self.pass_markers_at_save();
-        // Port of erl_proc_sig_queue.c:7160 (`*redsp = cnt/ERTS_SIG_REDS_CNT_FACTOR + 1`).
-        *reds = cnt / SIG_REDS_CNT_FACTOR + 1;
-        if yield_ {
-            // The virtual reductions (`esdp->virtual_reds`) are not counted.
-            *reds = max_reds;
         }
-        ctx.set_sig_q(!self.sig_cont_empty());
+        if let Some(cursor) = &mut tracing {
+            if self.sig_cont_mut().handled_marker_at(*cursor) {
+                *cursor = self.inbox.entries.next_of(*cursor).expect("queued marker");
+            }
+        } else {
+            self.sig_cont_mut().account_message_run();
+            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
+        }
+        let no_non_messages = self.sig_cont_mut().finish_non_messages();
+        self.sig_cont_mut().splice_to_inner(tracing);
+        let done = self.sig_cont_empty();
+        // Port of erl_proc_sig_queue.c:7013-7112: only clear SIG_Q at the end of the chain.
+        let mut state = if !no_non_messages {
+            ctx.proc_state().load(Ordering::Relaxed)
+        } else {
+            ctx.proc_state().fetch_and(!psflg::SIG_Q, Ordering::Relaxed) & !psflg::SIG_Q
+        };
         // Port of erl_proc_sig_queue.c:7114-7122: no outstanding signals from ourselves.
-        let state = ctx.proc_state().load(Ordering::Acquire);
-        if state & (arinsal_sched::psflg::SIG_Q | arinsal_sched::psflg::SIG_IN_Q) == 0 {
+        if state & (psflg::SIG_Q | psflg::SIG_IN_Q) == 0 {
             ctx.clear_maybe_self_sigs();
         }
+        if self.sig_cont_mut().restore_delayed_nm_signals(&mut delayed) {
+            state = ctx.proc_state().fetch_or(psflg::SIG_Q, Ordering::Relaxed) | psflg::SIG_Q;
+        }
+        *statep = state;
+        // Port of erl_proc_sig_queue.c:7146-7150: the save pointer does not stay at a marker.
+        self.pass_markers_at_save();
         // Port of erl_proc_sig_queue.c:7151-7153: a hibernated process with messages is
         // made active.
         if !self.inbox.is_empty() && self.hibernated() {
             Self::erts_proc_notify_new_message(ctx);
         }
-        crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
+        // Port of erl_proc_sig_queue.c:7160-7172: report consumed reductions.
+        *reds = cnt / SIG_REDS_CNT_FACTOR + 1;
+        if yield_ {
+            let remaining = max_reds - *reds;
+            if remaining > 0 {
+                ctx.add_virtual_reds(remaining as u32);
+            }
+            *reds = max_reds;
+        }
         done
     }
 
@@ -547,14 +573,14 @@ impl Process {
     fn handle_signal(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
-        from_term: Term,
         payload: Payload<Message>,
         exited: &mut bool,
+        next: SaveField,
+        traced: bool,
     ) -> i32 {
         let Payload::Signal(signal) = payload else {
             unreachable!("message signals are moved to the message queue before this");
         };
-        let from = sender_pid(from_term);
         match signal {
             arinsal_sched::Signal::TraceChangeState(shared) => {
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c:8524-8565
@@ -608,17 +634,16 @@ impl Process {
                 }
                 0
             }
-            arinsal_sched::Signal::Unlink(id) => self.handle_unlink_signal(ctx, from, id, None),
-            arinsal_sched::Signal::Suspend { shared } => {
-                crate::suspend::activate(self, ctx.pid(), from, shared);
+            arinsal_sched::Signal::Suspend { origin, shared } => {
+                crate::suspend::activate(self, ctx.pid(), origin, shared);
                 2
             }
-            arinsal_sched::Signal::SuspendRelease { shared } => {
-                crate::suspend::release(self, ctx.pid(), from, shared);
+            arinsal_sched::Signal::SuspendRelease { origin, shared } => {
+                crate::suspend::release(self, ctx.pid(), origin, shared);
                 2
             }
-            arinsal_sched::Signal::SuspendDown { shared } => {
-                crate::suspend::suspendee_down(self, from, shared);
+            arinsal_sched::Signal::SuspendDown { target, shared } => {
+                crate::suspend::suspendee_down(self, target, shared);
                 2
             }
             arinsal_sched::Signal::SuspendResume => {
@@ -641,7 +666,7 @@ impl Process {
             }
             arinsal_sched::Signal::Monitor { half } => {
                 self.insert_target_process_monitor_half(half);
-                1
+                2
             }
             arinsal_sched::Signal::MonitorOpaque { reference, shared } => {
                 let target = Self::take_resource_monitor(*shared);
@@ -658,14 +683,17 @@ impl Process {
                 1 + 2 * i32::from(crate::dist::handle_dist_demonitor(self, reference))
             }
             arinsal_sched::Signal::DemonitorOrigin(origin) => {
-                i32::from(self.remove_demonitored_target_half(origin))
+                let kind = origin.view().kind();
+                1 + i32::from(self.remove_demonitored_target_half(origin, kind))
             }
-            signal @ (arinsal_sched::Signal::Exit(_) | arinsal_sched::Signal::ExitLinked(_)) => {
-                let (linked_exit, mut message) = match signal {
-                    arinsal_sched::Signal::ExitLinked(message) => (true, message),
-                    arinsal_sched::Signal::Exit(message) => (false, message),
+            signal @ (arinsal_sched::Signal::Exit { .. }
+            | arinsal_sched::Signal::ExitLinked { .. }) => {
+                let (linked_exit, from_term, mut message) = match signal {
+                    arinsal_sched::Signal::ExitLinked { from, reason } => (true, from, reason),
+                    arinsal_sched::Signal::Exit { from, reason } => (false, from, reason),
                     _ => unreachable!(),
                 };
+                let from = sender_pid(from_term);
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c:4632-4815
                 // (handle_exit_signal), OTP-29.1.1: an exit through an alias checks active state
                 // without consuming a reply-once alias; a linked exit removes the link, and a
@@ -725,17 +753,14 @@ impl Process {
                     }
                     if self.trap_exit() {
                         let tuple = self.trapped_exit_tuple(4, |_| from_term, reason);
-                        if priority {
-                            self.push_priority_message(tuple);
-                        } else if let Some(token) = seq_token {
-                            self.inbox.push_back_token(tuple, token);
-                        } else {
-                            // A process exit without a token converts to a message with NIL.
-                            self.inbox.push_back_nil(tuple);
+                        let mut message = Message::immediate(tuple);
+                        message.seq_nil = !priority && seq_token.is_none();
+                        if !priority && let Some(token) = seq_token {
+                            message.attach_seq_token(token);
                         }
-                        // erl_proc_sig_queue.c:4790 (handle_exit_signal).
-                        Self::erts_proc_notify_new_message(ctx);
-                        self.trace_converted_signal(ctx, tuple, from_term);
+                        self.push_converted_message(
+                            ctx, next, from_term, message, priority, traced,
+                        );
                         if was_linked {
                             self.trace_getting_unlinked(ctx, from);
                         }
@@ -799,13 +824,14 @@ impl Process {
                 let result: i32 = 'exit: {
                     if self.trap_exit() {
                         let tuple = self.trapped_exit_tuple(4, |_| port, reason);
-                        if prio {
-                            self.push_priority_message(tuple);
-                        } else {
-                            self.inbox.push_back(tuple);
-                        }
-                        // erl_proc_sig_queue.c:4790 (handle_exit_signal).
-                        Self::erts_proc_notify_new_message(ctx);
+                        self.push_converted_message(
+                            ctx,
+                            next,
+                            port,
+                            Message::immediate(tuple),
+                            prio,
+                            traced,
+                        );
                         break 'exit 1;
                     }
                     if reason != Term::atom(arinsal_term::atoms::NORMAL) {
@@ -824,19 +850,19 @@ impl Process {
                 result
             }
             arinsal_sched::Signal::MonitorNoproc(reference) => {
-                let queued = self.inbox.len();
                 self.deliver_monitor_down(
-                    ctx.proc_state().load(Ordering::Acquire),
-                    from,
+                    ctx,
+                    next,
+                    None,
                     reference,
                     Term::atom(arinsal_term::atoms::NOPROC),
+                    traced,
                 );
-                self.notify_converted(ctx, queued);
-                self.trace_new_message(ctx, queued, from);
                 // convert_to_down_message (erl_proc_sig_queue.c:4838-5056).
                 8
             }
             arinsal_sched::Signal::MonitorDown {
+                from,
                 reference,
                 mut reason,
             } => {
@@ -853,64 +879,57 @@ impl Process {
                     return 8;
                 }
                 let reason = reason.into_receiver(self);
-                let queued = self.inbox.len();
-                self.deliver_monitor_down(
-                    ctx.proc_state().load(Ordering::Acquire),
-                    from,
-                    reference,
-                    reason,
-                );
-                self.notify_converted(ctx, queued);
-                self.trace_new_message(ctx, queued, from);
+                self.deliver_monitor_down(ctx, next, Some(from), reference, reason, traced);
                 8
             }
-            arinsal_sched::Signal::MonitorDownImmediate { reference, reason } => {
+            arinsal_sched::Signal::MonitorDownImmediate {
+                from,
+                reference,
+                reason,
+            } => {
                 let reason = Term::from_immed_word(reason).expect("an immediate reason");
-                let queued = self.inbox.len();
-                self.deliver_monitor_down(
-                    ctx.proc_state().load(Ordering::Acquire),
-                    from,
-                    reference,
-                    reason,
-                );
-                self.notify_converted(ctx, queued);
-                self.trace_new_message(ctx, queued, from);
+                self.deliver_monitor_down(ctx, next, Some(from), reference, reason, traced);
                 8
             }
             arinsal_sched::Signal::MonitorDownHalf { half } => {
                 let reference = half.view().reference();
                 drop(half);
-                let queued = self.inbox.len();
                 self.deliver_monitor_down(
-                    ctx.proc_state().load(Ordering::Acquire),
-                    from,
+                    ctx,
+                    next,
+                    None,
                     reference,
                     Term::atom(arinsal_term::atoms::NOPROC),
+                    traced,
                 );
-                self.notify_converted(ctx, queued);
-                self.trace_new_message(ctx, queued, from);
                 8
             }
-            arinsal_sched::Signal::MonitorDownMsg { reference, message } => {
+            arinsal_sched::Signal::MonitorDownMsg {
+                from,
+                reference,
+                message,
+            } => {
                 // The sender built the DOWN message (erl_proc_sig_queue.c:2836-2900). The origin
                 // still drops it when its monitor is gone (erl_proc_sig_queue.c:6355).
-                let queued = self.inbox.len();
-                self.deliver_monitor_down_message(reference, *message);
-                self.notify_converted(ctx, queued);
-                self.trace_new_message(ctx, queued, from);
+                self.deliver_monitor_down_message(ctx, next, from, reference, *message, traced);
                 8
             }
             arinsal_sched::Signal::ProcessInfo(request) => {
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c:6794
                 // (ERTS_SIG_Q_OP_PROCESS_INFO, handle_process_info at :5312, which costs at
                 // least 8), OTP-29.1.1.
-                let arinsal_sched::ProcessInfoRequest { id, items } = *request;
+                let arinsal_sched::ProcessInfoRequest {
+                    requester,
+                    id,
+                    items,
+                    ..
+                } = *request;
                 crate::signals::reply_request(
                     self,
                     ctx,
                     crate::signals::Pending {
                         id,
-                        from,
+                        from: requester,
                         op: crate::signals::RemoteOp::Info { items },
                     },
                 )
@@ -918,13 +937,17 @@ impl Process {
             arinsal_sched::Signal::GroupLeader(request) => {
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_GROUP_LEADER:
                 // erts_set_group_leader, then `{Ref, true | badarg}` to the sender), OTP-29.1.1.
-                let arinsal_sched::GroupLeaderRequest { id, leader } = *request;
+                let arinsal_sched::GroupLeaderRequest {
+                    requester,
+                    id,
+                    leader,
+                } = *request;
                 crate::signals::reply_request(
                     self,
                     ctx,
                     crate::signals::Pending {
                         id,
-                        from,
+                        from: requester,
                         op: crate::signals::RemoteOp::GroupLeader { leader },
                     },
                 );
@@ -933,10 +956,10 @@ impl Process {
             arinsal_sched::Signal::Rpc(_) => {
                 unreachable!("rpc signals are handled with the loop's cnt and limit")
             }
-            arinsal_sched::Signal::IsAlive(id) => {
+            arinsal_sched::Signal::IsAlive { requester, id } => {
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c:6787 (ERTS_SIG_Q_OP_IS_ALIVE)
                 // and is_alive_response (:3625), OTP-29.1.1.
-                crate::signals::alive_response(ctx, from, id, true);
+                crate::signals::alive_response(ctx, requester, id, true);
                 1
             }
             arinsal_sched::Signal::DistLink(shared) => {
@@ -1000,19 +1023,23 @@ impl Process {
                 }
             }
             arinsal_sched::Signal::DistExit(exit) => {
-                self.handle_dist_exit_signal(ctx, from_term, *exit, exited)
+                self.handle_dist_exit_signal(ctx, *exit, exited, next, traced)
             }
-            arinsal_sched::Signal::UnlinkAckSignal(id) => self.handle_unlink_ack_signal(from, id),
+            arinsal_sched::Signal::Unlink { .. }
+            | arinsal_sched::Signal::UnlinkAckSignal { .. } => {
+                unreachable!("a local unlink operation is handled from its signal node")
+            }
             // Port of erl_proc_sig_queue.c:6879 (ERTS_SIG_Q_OP_DIST_SPAWN_REPLY): the handler
             // counts the signal itself, so the caller's `cnt++` is taken back.
             arinsal_sched::Signal::DistSpawnReply(shared) => {
-                self.handle_dist_spawn_reply(ctx, &shared) - 1
+                self.handle_dist_spawn_reply(ctx, &shared, next, traced) - 1
             }
             arinsal_sched::Signal::Link => {
                 unreachable!("a local link signal is its ErtsLink node, handled by its tag")
             }
-            arinsal_sched::Signal::LiteralAreaCopy(_) => {
-                unreachable!("handle_cla preserves the literal-copy signal while it yields")
+            arinsal_sched::Signal::LiteralAreaCopy(_)
+            | arinsal_sched::Signal::MoveMsgqOffHeap(_) => {
+                unreachable!("queue adjustments are handled from their signal nodes")
             }
             arinsal_sched::Signal::NifSelect => {
                 unreachable!("NIF select signals are converted with their inline fragment")
@@ -1030,6 +1057,8 @@ impl Process {
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
         shared: &arinsal_sched::SharedPayload,
+        next: SaveField,
+        traced: bool,
     ) -> i32 {
         use crate::monitor_link::node_flag;
         let data = shared
@@ -1129,9 +1158,14 @@ impl Process {
         }
         if convert_to_message {
             let message = crate::dist::spawn_reply_message(heap, tag, data);
-            self.push_converted_message(message, false);
-            // erl_proc_sig_queue.c:5910 (handle_dist_spawn_reply).
-            Self::erts_proc_notify_new_message(ctx);
+            self.push_converted_message(
+                ctx,
+                next,
+                Term::atom(arinsal_term::atoms::SYSTEM),
+                message,
+                false,
+                traced,
+            );
         }
         cnt
     }
@@ -1140,8 +1174,7 @@ impl Process {
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
         from: Pid,
-        id: u64,
-        operation: Option<crate::monitor_link::UnlinkOp>,
+        operation: crate::monitor_link::UnlinkOp,
     ) -> i32 {
         // Port of erl_proc_sig_queue.c (ERTS_SIG_Q_OP_UNLINK), OTP-29.1.1: delete the link only
         // when no unlink is pending, then send the operation's acknowledgement.
@@ -1161,16 +1194,12 @@ impl Process {
         if removed {
             self.trace_getting_unlinked(ctx, from);
         }
-        if let Some(operation) = operation {
-            let ack = operation.into_ack_signal::<
-                crate::proc_create::MonitorInfo,
-                crate::proc_create::OriginMonitor,
-                Event<Message>,
-            >(ctx.pid());
-            let _ = ctx.signal_node(from, ack);
-        } else {
-            let _ = ctx.signal(from, arinsal_sched::Signal::UnlinkAckSignal(id));
-        }
+        let ack = operation.into_ack_signal::<
+            crate::proc_create::MonitorInfo,
+            crate::proc_create::OriginMonitor,
+            Event<Message>,
+        >(ctx.pid());
+        let _ = ctx.signal_node(from, ack, sigtag::OP_UNLINK_ACK);
         if removed { 4 } else { 0 }
     }
 
@@ -1195,9 +1224,10 @@ impl Process {
     fn handle_dist_exit_signal(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
-        sender: Term,
         exit: arinsal_sched::DistExitSignal<Message>,
         exited: &mut bool,
+        next: SaveField,
+        traced: bool,
     ) -> i32 {
         let arinsal_sched::DistExitSignal {
             from,
@@ -1206,6 +1236,7 @@ impl Process {
             reason,
         } = exit;
         let from_term = from.term();
+        let sender = Term::atom(from.node_name());
         let mut prio = false;
         let mut was_linked = false;
         let mut prio_link_removed = false;
@@ -1245,7 +1276,7 @@ impl Process {
             prio = link_prio;
         }
         let result = self.convert_dist_exit_signal(
-            ctx, sender, from_term, linked, was_linked, prio, reason, exited,
+            ctx, sender, from_term, linked, was_linked, prio, reason, exited, next, traced,
         );
         // handle_exit_signal: deleted after the message is inserted, so the prio queue is
         // still installed for it.
@@ -1268,6 +1299,8 @@ impl Process {
         prio: bool,
         reason: Message,
         exited: &mut bool,
+        next: SaveField,
+        traced: bool,
     ) -> i32 {
         let mut message = reason;
         // erl_proc_sig_queue.c:4724-4736 (handle_exit_signal): the reason of an exit received
@@ -1286,16 +1319,12 @@ impl Process {
                 |heap| arinsal_term::copy_term_infallible(from, heap),
                 reason,
             );
-            if prio {
-                self.push_priority_message(tuple);
-            } else if let Some(token) = seq_token {
-                self.inbox.push_back_token(tuple, token);
-            } else {
-                self.inbox.push_back_nil(tuple);
+            let mut message = Message::immediate(tuple);
+            message.seq_nil = !prio && seq_token.is_none();
+            if !prio && let Some(token) = seq_token {
+                message.attach_seq_token(token);
             }
-            // erl_proc_sig_queue.c:4790 (handle_exit_signal).
-            Self::erts_proc_notify_new_message(ctx);
-            self.trace_converted_signal(ctx, tuple, sender);
+            self.push_converted_message(ctx, next, sender, message, prio, traced);
             if was_linked {
                 self.trace_getting_unlinked_external(ctx, from);
             }
@@ -1429,34 +1458,15 @@ impl Process {
     /// left (`more`), so the handler calls again.
     pub(crate) fn handle_dirty_signals(
         &mut self,
-        vm: &mut Vm,
         ctx: &mut RunCtx<'_, crate::Process>,
-        reds: i32,
+        reds: &mut i32,
     ) -> bool {
-        if self.dirty_exiting() {
-            return true;
-        }
         let gc = self.set_gc_enabled(false);
-        // `reds = ERTS_BIF_REDS_LEFT(BIF_P)` (the caller's) and one
-        // `erts_proc_sig_handle_incoming`.
-        let mut reds = reds.max(1);
-        let max_reds = reds;
-        let done = self.handle_incoming(ctx, &mut reds, max_reds, false);
+        let max_reds = *reds;
+        let mut state = ctx.proc_state().load(Ordering::Acquire);
+        let done = self.handle_incoming(ctx, &mut state, reds, max_reds, false);
         self.set_gc_enabled(gc);
-        let exiting = ctx.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::EXITING != 0;
-        if exiting {
-            // Port of erts/emulator/beam/erl_process.c:10096 (need_forced_exit), OTP-29.1.1:
-            // an exiting process is terminated while its dirty job keeps running.
-            self.set_dirty_exited();
-            crate::signals::process_exiting(self, ctx);
-            let reason = crate::native_hooks::from_raw(self.heap.abi.exc.fvalue);
-            self.notify_exit(vm, ctx, reason);
-            // `notify_exit` released the cold state; the process stays marked exited.
-            self.slice_mut().dirty_exited = true;
-        }
-        // Replies, exit and DOWN signals must not wait for the dirty job to return.
-        ctx.flush_pending();
-        done || exiting
+        done || state & arinsal_sched::psflg::EXITING != 0
     }
 
     /// Drop the literal-release hold of a process that exited while executing dirty, and wake
@@ -1472,11 +1482,6 @@ impl Process {
             let runtime = self.runtime;
             crate::natives::code::wakeup_literal_area_collector(runtime);
         }
-    }
-
-    /// Whether this process already exited while executing a dirty job.
-    pub(crate) fn dirty_exiting(&self) -> bool {
-        self.slice().is_some_and(|work| work.dirty_exited)
     }
 }
 
@@ -1551,7 +1556,11 @@ pub(crate) fn erts_proc_sig_send_rpc_request_prio(
         func,
         arg: Mutex::new(arg),
     }));
-    let signal = arinsal_sched::Signal::Rpc(Box::new(arinsal_sched::RpcRequest { id, call }));
+    let signal = arinsal_sched::Signal::Rpc(Box::new(arinsal_sched::RpcRequest {
+        requester: ctx.pid(),
+        id,
+        call,
+    }));
     match ctx.signal(to, signal) {
         Ok(()) => {
             // maybe_elevate_sig_handling_prio(c_p, -1, to)
@@ -1578,13 +1587,16 @@ impl Process {
     pub(crate) fn handle_rpc(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
-        requester: Pid,
         rpc: arinsal_sched::RpcRequest,
         cnt: i32,
         limit: i32,
         yield_: &mut bool,
     ) -> i32 {
-        let arinsal_sched::RpcRequest { id, call } = rpc;
+        let arinsal_sched::RpcRequest {
+            requester,
+            id,
+            call,
+        } = rpc;
         let call = call
             .0
             .downcast_ref::<ProcSigRpc>()

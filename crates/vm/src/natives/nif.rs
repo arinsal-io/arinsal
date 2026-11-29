@@ -1144,9 +1144,6 @@ pub(crate) fn erts_call_dirty_nif_finish(
     result: DirtyNifResult,
     reg: &mut [Term],
 ) {
-    if c_p.dirty_exiting() {
-        return;
-    }
     let atom = |name: &str| {
         Term::atom(
             arinsal_term::global_atoms()

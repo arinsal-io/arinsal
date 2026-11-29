@@ -4,6 +4,7 @@ use super::*;
 
 mod raw;
 pub(crate) use raw::nif_select_signal_data;
+pub(super) use raw::schedule_msgq_off_heap;
 
 /// A sender-owned copy that can cross scheduler threads without accessing the
 /// destination process heap.
@@ -81,16 +82,6 @@ impl Message {
             .as_ref()
             .and_then(MessageData::heap_frag_size)
             .unwrap_or(0)
-    }
-
-    /// Whether any word in the message's heap-fragment chain refers to `area`.
-    pub(super) fn heap_frag_references_area(
-        &self,
-        is_area_pointer: impl FnMut(Term) -> bool,
-    ) -> bool {
-        self.data
-            .as_ref()
-            .is_some_and(|data| data.heap_frag_has_heap_reference(is_area_pointer))
     }
 
     /// Whether `data` is a heap fragment (`data.heap_frag`).
@@ -274,19 +265,18 @@ impl Message {
     ) -> MessageNode {
         let mut message = Self::immediate(term);
         if words == 0 {
-            return arinsal_sched::plain_event_node(from.into(), Payload::Message(message));
+            return arinsal_sched::plain_message_node(from.into(), message);
         }
         message.combined = true;
         let mut node = arinsal_sched::plain_event_node_with_fragment(
-            from.into(),
-            Payload::Message(message),
+            Payload::Message(message, from.into()),
             words,
         );
         let copied = {
             let mut fragment = node.heap_fragment().expect("inline heap fragment");
             arinsal_term::copy_struct_litopt_infallible(term, &mut fragment, words, literals)
         };
-        if let Payload::Message(message) = &mut node.payload {
+        if let Payload::Message(message, _) = &mut node.payload {
             message.term = copied;
         }
         node
@@ -299,15 +289,13 @@ impl Message {
         words: usize,
         build: impl FnOnce(&mut arinsal_term::message::FragmentMut<'_>) -> Option<Term>,
     ) -> Option<MessageNode> {
-        let (from, payload) = match fd {
-            Some(_) => (Term::NIL, Payload::Signal(Signal::NifSelect)),
-            None => (
-                Term::atom(arinsal_term::atoms::SYSTEM),
-                Payload::Message(Self::combined_message(Term::NON_VALUE)),
-            ),
+        let from = Term::atom(arinsal_term::atoms::SYSTEM);
+        let payload = match fd {
+            Some(_) => Payload::Signal(Signal::NifSelect),
+            None => Payload::Message(Self::combined_message(Term::NON_VALUE), from),
         };
         // prepare_select_msg reserves two extra words for ErtsNifSelectSignalData.
-        let mut node = arinsal_sched::plain_event_node_with_fragment(from, payload, words + 2);
+        let mut node = arinsal_sched::plain_event_node_with_fragment(payload, words + 2);
         let mut fragment = node
             .heap_fragment()
             .expect("the select message has a fragment");
@@ -315,7 +303,7 @@ impl Message {
         if let Some(fd) = fd {
             fragment.set_nif_select_data(term, fd);
         } else {
-            node.payload = Payload::Message(Self::combined_message(term));
+            node.payload = Payload::Message(Self::combined_message(term), from);
         }
         Some(node)
     }
@@ -352,7 +340,7 @@ impl Message {
             );
             message.data = Some(MessageData::heap_frag(heap_frag));
         }
-        arinsal_sched::plain_event_node(from.into(), Payload::Message(message))
+        arinsal_sched::plain_message_node(from.into(), message)
     }
 
     /// A node for a message built directly in its own inline heap fragment: the driver's
@@ -367,13 +355,12 @@ impl Message {
         let mut message = Self::immediate(Term::NIL);
         message.combined = words != 0;
         let mut node = arinsal_sched::plain_event_node_with_fragment(
-            Pid::from_data(0).into(),
-            Payload::Message(message),
+            Payload::Message(message, Pid::from_data(0).into()),
             words,
         );
         let (to, term) = build(&mut node.heap_fragment()?)?;
-        node.set_from(to.into());
-        if let Payload::Message(message) = &mut node.payload {
+        if let Payload::Message(message, from) = &mut node.payload {
+            *from = to.into();
             message.term = term;
         }
         Some((to, node))
@@ -403,12 +390,11 @@ impl Message {
         if off_heap {
             message.combined = true;
             let mut node = arinsal_sched::plain_event_node_with_fragment(
-                from,
-                Payload::Message(message),
+                Payload::Message(message, from),
                 words,
             );
             let term = build(&mut node.heap_fragment().expect("inline heap fragment"));
-            if let Payload::Message(message) = &mut node.payload {
+            if let Payload::Message(message, _) = &mut node.payload {
                 message.term = term;
             }
             node
@@ -416,7 +402,7 @@ impl Message {
             let mut fragment = arinsal_term::message::NodeFragment::new_message_buffer(words);
             message.term = build(&mut fragment.fragment_mut());
             message.data = Some(MessageData::heap_frag(fragment));
-            arinsal_sched::plain_event_node(from, Payload::Message(message))
+            arinsal_sched::plain_message_node(from, message)
         }
     }
 
@@ -539,13 +525,6 @@ impl Message {
         self.priority
     }
 
-    /// A priority message or one sent through an alias: an `ERTS_SIG_Q_OP_ALTACT_MSG` signal
-    /// that is handled, not spliced into the message queue, when the outer queue is fetched.
-    #[inline]
-    pub(crate) fn is_altact_msg(&self) -> bool {
-        self.priority || self.alias != 0
-    }
-
     /// The seq_trace token the sender attached, if any.
     pub(crate) fn take_seq_token(&mut self) -> Option<Box<crate::seq_trace::Token>> {
         self.fragment_mut()
@@ -655,11 +634,7 @@ impl arinsal_sched::SignalMessage for Message {
     /// `erts_proc_sig_handle_incoming` reads the host structure by `ERTS_PROC_SIG_OP(tag)`: a
     /// monitor, demonitor or monitor-down signal is a monitor half, a link a link half, an
     /// unlink or its acknowledgement an unlink operation.
-    unsafe fn take_host(
-        tag: usize,
-        _from: Term,
-        header: std::ptr::NonNull<u8>,
-    ) -> arinsal_sched::Signal<Self> {
+    unsafe fn take_host(tag: usize, header: std::ptr::NonNull<u8>) -> arinsal_sched::Signal<Self> {
         use arinsal_term::message::sigtag;
         type Half = crate::proc_create::ProcessMonitorData;
         // SAFETY: the contract of `SignalMessage::take_host`, passed on to the host's owner.
@@ -695,17 +670,17 @@ impl arinsal_sched::SignalMessage for Message {
         use crate::proc_create::ProcessMonitorData;
         // Monitor and unlink halves are keyed by the sender's pid; a signal sent as
         // `am_system` (a NIF resource monitor) or by a port is queued as an ordinary node.
-        let Some(from) = Pid::from_term(from_term) else {
-            return arinsal_sched::plain_event_node(from_term, Payload::Signal(signal));
-        };
-        if let arinsal_sched::Signal::Unlink(id) = signal {
+        if !from_term.is_pid() {
+            return arinsal_sched::plain_event_node(Payload::Signal(signal));
+        }
+        if let arinsal_sched::Signal::Unlink { from, id } = signal {
             return crate::monitor_link::UnlinkOp::signal::<
                 crate::proc_create::MonitorInfo,
                 crate::proc_create::OriginMonitor,
                 Event<Message>,
             >(from, id, false);
         }
-        if let arinsal_sched::Signal::UnlinkAckSignal(id) = signal {
+        if let arinsal_sched::Signal::UnlinkAckSignal { from, id } = signal {
             return crate::monitor_link::UnlinkOp::signal::<
                 crate::proc_create::MonitorInfo,
                 crate::proc_create::OriginMonitor,
@@ -716,27 +691,38 @@ impl arinsal_sched::SignalMessage for Message {
             arinsal_sched::Signal::MonitorDownHalf { half } => {
                 match ProcessMonitorData::half_down_signal(
                     half,
-                    from_term,
                     Term::atom(arinsal_term::atoms::NOPROC),
                 ) {
                     Ok(node) => node,
-                    Err(half) => arinsal_sched::plain_event_node(
-                        from_term,
-                        Payload::Signal(arinsal_sched::Signal::MonitorDownHalf { half }),
-                    ),
+                    Err(half) => arinsal_sched::plain_event_node(Payload::Signal(
+                        arinsal_sched::Signal::MonitorDownHalf { half },
+                    )),
                 }
             }
             arinsal_sched::Signal::Monitor { half }
                 if half.view().is_target() && half.origin_id() == from_term =>
             {
-                ProcessMonitorData::half_signal(half, from_term)
+                ProcessMonitorData::half_signal(half)
             }
             arinsal_sched::Signal::DemonitorOrigin(half)
                 if !half.view().is_target() && half.origin_id() == from_term =>
             {
-                ProcessMonitorData::half_signal(half, from_term)
+                ProcessMonitorData::half_signal(half)
             }
-            signal => arinsal_sched::plain_event_node(from_term, Payload::Signal(signal)),
+            signal => arinsal_sched::plain_event_node(Payload::Signal(signal)),
+        }
+    }
+
+    fn monitor_signal_origin(signal: &arinsal_sched::OwnedSignal<Event<Self>>) -> Term {
+        if signal.is_host() {
+            return crate::monitor_link::queued_monitor_origin(signal.raw_header());
+        }
+        match &signal.payload {
+            Payload::Signal(Signal::Monitor { half }) => half.origin_id(),
+            Payload::Signal(Signal::MonitorOpaque { .. }) => {
+                Term::atom(arinsal_term::atoms::SYSTEM)
+            }
+            _ => unreachable!("a held process monitor"),
         }
     }
 }
@@ -772,12 +758,12 @@ impl
         }
     }
 
-    fn from_unlink_signal(id: u64, ack: bool) -> Self {
+    fn from_unlink_signal(from: Pid, id: u64, ack: bool) -> Self {
         Event {
             payload: Payload::Signal(if ack {
-                arinsal_sched::Signal::UnlinkAckSignal(id)
+                arinsal_sched::Signal::UnlinkAckSignal { from, id }
             } else {
-                arinsal_sched::Signal::Unlink(id)
+                arinsal_sched::Signal::Unlink { from, id }
             }),
         }
     }
@@ -857,11 +843,7 @@ pub(crate) fn erts_queue_dist_message(
 ) {
     let node = Term::atom(dist_ext.dep);
     let message = Message::dist_external(dist_ext, token);
-    sched.erts_queue_dist_message(
-        rcvr,
-        from,
-        arinsal_sched::plain_event_node(node, Payload::Message(message)),
-    );
+    sched.erts_queue_dist_message(rcvr, from, arinsal_sched::plain_message_node(node, message));
 }
 
 /// `erts_proc_sig_decode_dist(proc, proc_locks, msgp, force_off_heap)`: decode the payload of
@@ -909,10 +891,7 @@ pub(crate) fn erts_proc_sig_decode_dist(
     true
 }
 
-/// The process that sent a signal. A signal that acts on its sender (link, exit, unlink, rpc,
-/// reply requests) is only ever sent by a pid; one sent as `am_system` (a NIF resource monitor)
-/// or by a port carries no process, which erts represents as `ERTS_INVALID_PID` in the handlers
-/// that never use it (erl_proc_sig_queue.c, ErtsSignalCommon `from`).
+/// Interpret a message's `ERL_MESSAGE_FROM`, including its non-pid values.
 pub(crate) fn sender_pid(from: Term) -> Pid {
     Pid::from_term(from).unwrap_or(Pid::from_data(arinsal_term::ptab::PTAB_INVALID_DATA))
 }

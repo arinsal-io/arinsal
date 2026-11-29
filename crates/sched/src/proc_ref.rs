@@ -253,14 +253,7 @@ impl<T: Task> Drop for ProcRef<T> {
             return;
         }
         fence(Ordering::Acquire);
-        // SAFETY: the count reached zero, so this was the last reference: no other thread can
-        // reach the block, and the process is dropped exactly once before its block is freed.
-        unsafe { std::ptr::drop_in_place(&raw mut (*self.block.as_ptr()).process) };
-        let _ = fix_free_payload_at(
-            ErtsAlcType::PROC,
-            self.block.as_ptr().cast::<u64>(),
-            std::mem::size_of::<ProcessBlock<T>>(),
-        );
+        raw::erts_free_proc(self);
     }
 }
 
@@ -357,25 +350,30 @@ unsafe impl<M: SignalMessage> Sync for SignalProbe<M> {}
 
 impl<M: SignalMessage> SignalProbe<M> {
     /// The probe of `process`, whose runtime's progress domain is `progress`.
-    pub(crate) fn of<T: Task<Message = M>>(process: &Process<T>, progress: &Progress) -> Self {
+    pub(crate) fn of<T: Task<Message = M>>(process: &ProcRef<T>, progress: &Progress) -> Self {
         Self {
             input: NonNull::from(&process.input),
             flags: NonNull::from(&process.exit_flags),
             timer: NonNull::from(&process.rtimer),
             progress: NonNull::from(progress),
             shared: NonNull::from(&process.shared),
-            process: NonNull::from(process).cast(),
+            process: process.block.cast(),
             type_id: TypeId::of::<T>(),
         }
     }
 
     /// The process struct (`c_p`) this probe points into; its task type is `T`.
     pub(crate) fn process<T: Task<Message = M>>(&self) -> &Process<T> {
-        assert!(
-            self.type_id == TypeId::of::<T>(),
-            "a probe names the process type it was made from"
-        );
-        self.field(self.process.cast())
+        &self.field(self.process_ptr::<T>().block).process
+    }
+
+    /// The process block named by this probe, borrowed without taking a reference.
+    #[inline(always)]
+    pub(crate) fn process_ptr<T: Task<Message = M>>(&self) -> ProcPtr<T> {
+        assert_eq!(self.type_id, TypeId::of::<T>());
+        ProcPtr {
+            block: self.process.cast(),
+        }
     }
 
     /// Sets the process's user priority; it takes effect when the process is next queued.
@@ -402,15 +400,17 @@ impl<M: SignalMessage> SignalProbe<M> {
         shared.bind_scheduler(scheduler_id, Some(curr))
     }
 
-    /// Flush and remove the parallel sender buffers of the process's message queue; the
-    /// buffer array is released after thread progress.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:10597
-    // (erts_proc_sig_queue_flush_and_deinstall_buffers: erts_schedule_thr_prgr_later_cleanup_op
-    // of the buffer array), OTP-29.1.1.
-    pub fn flush_and_deinstall_buffers<S: Task>(&self, scheduler: &crate::Scheduler<S>) {
-        if let Some(args) = self.input().flush_and_deinstall_buffers() {
+    /// Remove sender buffers and publish the private on-heap mode with MSGQ held.
+    // Port of erts/emulator/beam/erl_message.c (erts_change_message_queue_management),
+    // OTP-29.1.1.
+    pub fn set_on_heap_msgq<S: Task>(&self, scheduler: &crate::Scheduler<S>, flags: &mut u32) {
+        use arinsal_term::ErtsSignalPrivQueues as SigQs;
+        let input = self.input();
+        let mut queue = input.erts_proc_lock_msgq();
+        if let Some(args) = input.uninstall_buffers_locked(&mut queue) {
             scheduler.schedule_later_op_args(args);
         }
+        *flags = (*flags & !SigQs::FS_OFF_HEAP_MSGQ) | SigQs::FS_ON_HEAP_MSGQ;
     }
 
     fn field<U>(&self, field: NonNull<U>) -> &U {
@@ -454,7 +454,7 @@ impl<M: SignalMessage> SignalProbe<M> {
 // Port of erts/emulator/beam/erl_process.c:9607 (erts_schedule returns the `Process *` that
 // process_main runs, with ERTS_PROC_LOCK_MAIN held), OTP-29.1.1.
 pub struct CP<'a, T: Task> {
-    p: &'a Process<T>,
+    p: &'a ProcRef<T>,
     /// The slice holds the main lock: the task is reached only through this handle for `'a`.
     _locked: PhantomData<&'a mut TaskCell<T>>,
 }
@@ -462,7 +462,7 @@ pub struct CP<'a, T: Task> {
 impl<'a, T: Task> CP<'a, T> {
     /// `c_p` of `process`, whose main lock the caller holds in `locked` for `'a`.
     pub(crate) fn new(
-        process: &'a Process<T>,
+        process: &'a ProcRef<T>,
         locked: &'a mut ProcLockGuard<'_, TaskCell<T>>,
     ) -> Self {
         debug_assert!(std::ptr::eq(
@@ -495,6 +495,11 @@ impl<'a, T: Task> CP<'a, T> {
     // Port of erts/emulator/beam/erl_process.h (ErtsSchedulerData_.current_process), OTP-29.1.1.
     #[inline(always)]
     pub fn process(&self) -> &'a Process<T> {
+        self.p
+    }
+
+    #[inline(always)]
+    pub(crate) fn process_ref(&self) -> &'a ProcRef<T> {
         self.p
     }
 

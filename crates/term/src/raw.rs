@@ -646,14 +646,15 @@ pub(crate) fn boxed_words(header: u64, address: usize) -> usize {
 
 use crate::message::SignalNode;
 
-/// The queue header of a node (`ErtsSignalCommon` plus the sender): `next`, the tag word
-/// (`ERTS_PROC_SIG_MAKE_TAG`) and `from`. A node that is the header of its host structure
+/// The queue header of a node (`ErtsNonMsgSignal`): `next`, `specific.next`,
+/// the tag word (`ERTS_PROC_SIG_MAKE_TAG`) and `mlenoffs`. A node that is the header of its host structure
 /// carries nothing else; the host structure leaves these words free while queued.
 #[repr(C)]
 struct NodeHeader<T> {
     next: Option<NonNull<SignalNode<T>>>,
+    specific: *mut Option<NonNull<SignalNode<T>>>,
     tag: usize,
-    from: Term,
+    mlenoffs: isize,
 }
 
 /// Bytes of a node header, which a host structure has to leave free in transit.
@@ -663,7 +664,12 @@ const _: () = assert!(std::mem::offset_of!(SignalNode<()>, next) == 0);
 const _: () =
     assert!(std::mem::offset_of!(SignalNode<()>, tag) == std::mem::offset_of!(NodeHeader<()>, tag));
 const _: () = assert!(
-    std::mem::offset_of!(SignalNode<()>, from) == std::mem::offset_of!(NodeHeader<()>, from)
+    std::mem::offset_of!(SignalNode<()>, specific)
+        == std::mem::offset_of!(NodeHeader<()>, specific)
+);
+const _: () = assert!(
+    std::mem::offset_of!(SignalNode<()>, mlenoffs)
+        == std::mem::offset_of!(NodeHeader<()>, mlenoffs)
 );
 
 /// Writes the header of a host-overlaid node at `header`.
@@ -671,13 +677,14 @@ const _: () = assert!(
 /// Contract: `header` is word aligned and addresses [`NODE_HEADER_BYTES`] bytes that nothing
 /// else uses until the node is taken out of its queue.
 #[inline(always)]
-pub(crate) fn node_header_write<T>(header: NonNull<u8>, tag: usize, from: Term) {
+pub(crate) fn node_header_write<T>(header: NonNull<u8>, tag: usize) {
     // SAFETY: the contract above.
     unsafe {
         header.cast::<NodeHeader<T>>().as_ptr().write(NodeHeader {
             next: None,
+            specific: std::ptr::null_mut(),
             tag,
-            from,
+            mlenoffs: 0,
         });
     }
 }
@@ -688,16 +695,6 @@ pub(crate) fn node_header_write<T>(header: NonNull<u8>, tag: usize, from: Term) 
 #[inline(always)]
 pub(crate) fn node_tag(node: NonNull<u8>) -> usize {
     load(node.as_ptr() as usize + std::mem::offset_of!(NodeHeader<()>, tag)) as usize
-}
-
-/// The sender word of a signal node.
-///
-/// Contract: as [`node_tag`].
-#[inline(always)]
-pub(crate) fn node_from(node: NonNull<u8>) -> Term {
-    Term(load(
-        node.as_ptr() as usize + std::mem::offset_of!(NodeHeader<()>, from),
-    ))
 }
 
 /// Replaces the tag word of a node the caller owns.
@@ -714,18 +711,48 @@ pub(crate) fn node_set_tag(node: NonNull<u8>, tag: usize) {
     }
 }
 
-/// Replaces the sender word of a node the caller owns.
+/// `specific.next` of a signal node.
 ///
-/// Contract: as [`node_tag`], and the caller has exclusive use of the node.
+/// Contract: as [`node_tag`].
 #[inline(always)]
-pub(crate) fn node_set_from(node: NonNull<u8>, from: Term) {
-    // SAFETY: the contract above; the offset is that of `from` in every node.
-    unsafe {
-        node.as_ptr()
-            .add(std::mem::offset_of!(NodeHeader<()>, from))
-            .cast::<Term>()
-            .write(from);
-    }
+pub(crate) fn node_specific<T>(
+    node: NonNull<SignalNode<T>>,
+) -> *mut Option<NonNull<SignalNode<T>>> {
+    load(node.as_ptr() as usize + std::mem::offset_of!(NodeHeader<()>, specific)) as usize
+        as *mut Option<NonNull<SignalNode<T>>>
+}
+
+/// Replaces `specific.next` of a node the caller's queue owns.
+///
+/// Contract: as [`node_tag`], and the caller has exclusive use of the node's header.
+#[inline(always)]
+pub(crate) fn node_set_specific<T>(
+    node: NonNull<SignalNode<T>>,
+    specific: *mut Option<NonNull<SignalNode<T>>>,
+) {
+    store(
+        node.as_ptr() as usize + std::mem::offset_of!(NodeHeader<()>, specific),
+        specific as u64,
+    );
+}
+
+/// `mlenoffs` of a signal node.
+///
+/// Contract: as [`node_tag`].
+#[inline(always)]
+pub(crate) fn node_mlenoffs<T>(node: NonNull<SignalNode<T>>) -> isize {
+    load(node.as_ptr() as usize + std::mem::offset_of!(NodeHeader<()>, mlenoffs)) as isize
+}
+
+/// Replaces `mlenoffs` of a node the caller's queue owns.
+///
+/// Contract: as [`node_set_specific`].
+#[inline(always)]
+pub(crate) fn node_set_mlenoffs<T>(node: NonNull<SignalNode<T>>, mlenoffs: isize) {
+    store(
+        node.as_ptr() as usize + std::mem::offset_of!(NodeHeader<()>, mlenoffs),
+        mlenoffs as u64,
+    );
 }
 
 /// The value of a node that has one.
@@ -1640,6 +1667,11 @@ pub fn external_dist_entry_addr(term: Term) -> Option<usize> {
 pub struct InlineExternalPid([u64; 4]);
 
 impl InlineExternalPid {
+    /// The external node's name, used for receive tracing of distributed signals.
+    pub fn node_name(&self) -> crate::Atom {
+        node_entry(self.0[1] as usize).sysname()
+    }
+
     /// Copy the external PID and take its heap's reference to the node.
     pub fn copy_from(pid: Term) -> Self {
         let (header, node, [data]) = external_thing_identity(pid).expect("external PID");

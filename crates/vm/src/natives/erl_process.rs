@@ -580,8 +580,8 @@ fn create_child(
         if !crate::natives::proc::is_default_max_heap(max_heap) {
             child.cold_mut().max_heap = max_heap;
         }
-        if let Some(off_heap) = so.off_heap_msgq {
-            child.cold_mut().off_heap_msgq = off_heap;
+        if so.off_heap_msgq == Some(true) {
+            child.init_off_heap_msgq();
         }
         // Port of erl_process.c:12614 (`p->current = &p->u.initial`), OTP-29.1.1.
         child.initial = arinsal_term::ErtsCodeMfa {
@@ -686,16 +686,6 @@ fn create_child(
             return Err(CreateError::SystemLimit);
         }
     };
-    // Port of erts/emulator/beam/erl_process.c (erl_create_process), OTP-29.1.1: the state
-    // word carries ERTS_PSFLG_OFF_HEAP_MSGQ before the pid is handed out.
-    if so.off_heap_msgq == Some(true) {
-        scheduler.with_proc_state(spawned.pid(), |state| {
-            state.fetch_or(
-                arinsal_sched::psflg::OFF_HEAP_MSGQ,
-                std::sync::atomic::Ordering::AcqRel,
-            );
-        });
-    }
     let seq_spawn = if crate::seq_trace::has_token(parent) {
         spawned
             .with_task(|child: &mut Process| {

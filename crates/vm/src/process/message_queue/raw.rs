@@ -10,10 +10,10 @@ use super::*;
 // OTP-29.1.1.
 pub(crate) const MESSAGE_TERM_OFFSET: usize = {
     let event = Event {
-        payload: Payload::Message(Message::immediate(Term::NIL)),
+        payload: Payload::Message(Message::immediate(Term::NIL), Term::NIL),
     };
     let term = match &event.payload {
-        Payload::Message(message) => std::ptr::addr_of!(message.term),
+        Payload::Message(message, _) => std::ptr::addr_of!(message.term),
         _ => unreachable!(),
     };
     // SAFETY: both pointers are into `event`, which is alive here.

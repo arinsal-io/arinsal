@@ -212,8 +212,6 @@ pub struct Process {
     pub(crate) gc_deferred: bool,
     pub(crate) uniq_counter: i64,
     pub(crate) stats: ProcessStats,
-    /// Final reason remains on the task until the scheduler reaps late monitors.
-    pub(crate) final_exit_reason: Option<Term>,
     // ---- processes and messages ----
     /// The runtime system the process belongs to; erts has one per node and no process
     /// outside it.
@@ -236,9 +234,6 @@ pub struct Process {
     /// through `sig_cont`/`sig_cont_mut`; the collector's root walk borrows it apart from the
     /// heap while it roots the queued messages.
     pub(crate) sig_cont: arinsal_sched::SigContToken,
-    /// Rust owner for `sig_qs.recv_mrk_blk`; its allocation is the block erts stores there.
-    /// Declared after both queues so their marker nodes are unlinked before the block is freed.
-    pub(crate) receive_marker_block: Option<Box<receive::ReceiveMarkers>>,
     pub(crate) receive_timeout_pos: Option<u64>,
     /// `def_arg_reg[0]` of a receive with a timer: where the process continues when it is
     /// scheduled in timed out: a native code address, 0 when unset.
@@ -1267,13 +1262,10 @@ pub(crate) fn port_link(port: arinsal_term::Term) -> crate::monitor_link::Link {
 #[derive(Clone, Debug)]
 pub struct OriginHalf;
 
-/// Rare per-process work of the cold state: a dirty exit, the literal-area release hold of
-/// it, and the receive-timeout pause of a suspended process.
+/// Rare per-process work, including the literal-area release hold and the receive-timeout
+/// pause of a suspended process.
 #[derive(Default)]
 pub(crate) struct SliceWork {
-    /// The process already exited while its dirty job keeps running.
-    /// Port of erl_process.c:10096 (`need_forced_exit`), OTP-29.1.1.
-    pub(crate) dirty_exited: bool,
     /// Hold on literal-area release taken when the process exited while executing dirty: the
     /// job may access any term on the heap, literals included, until it stops
     /// (`trap_state->block_rla_ref`, erl_process.c:14374).
@@ -1300,8 +1292,6 @@ pub(crate) struct ProcessCold {
     pub(crate) max_heap: crate::process::MaxHeap,
     /// `next` of a dirty shadow process (`None` on a real process).
     pub(crate) next: Option<crate::raw::dirty_shadow::ProcessLink>,
-    /// `message_queue_data` is `off_heap` (erts `FS_OFF_HEAP_MSGQ` in `sig_qs.flags`).
-    pub(crate) off_heap_msgq: bool,
     /// Stable snapshot and cursor for a trapped `persistent_term:get/0` call.
     pub(crate) persistent_get_all: Option<Box<PersistentGetAll>>,
     /// Operand registers of `apply` calls in progress. A callee may collect before it
@@ -1579,32 +1569,26 @@ impl Process {
     pub(crate) fn timer_pause_mut(&mut self) -> Option<&mut crate::process::TimerPause> {
         self.cold.as_deref_mut()?.work.timer_pause.as_mut()
     }
-    /// Removes the first signal of the middle queue.
-    #[inline(always)]
-    pub(crate) fn pop_sig_cont_signal(
-        &mut self,
-    ) -> Option<arinsal_sched::OwnedSignal<arinsal_sched::Event<crate::process::Message>>> {
-        self.sig_cont_mut().pop_front_signal()
-    }
     /// `erts_proc_sig_fetch` of the outer queue through the signal probe, without a run context
-    /// (a collection): onto the message queue or the middle queue. Returns whether a probe and
-    /// a started scheduler were there to fetch with.
+    /// or a local process-info flush): onto the message queue or the middle queue.
     // Port of erts/emulator/beam/erl_proc_sig_queue.h:1997 (erts_proc_sig_fetch), OTP-29.1.1.
     #[inline(always)]
-    pub(crate) fn probe_fetch_signals(&mut self, recv_traced: bool) -> bool {
+    pub(crate) fn probe_fetch_signals(&mut self) {
         let Some(probe) = self.signal_probe.as_ref() else {
-            return false;
+            return;
         };
         let Some(scheduler) = self.runtime.scheduler_if_started() else {
-            return false;
+            return;
         };
-        probe.fetch_signals(
+        let spliced = probe.fetch_signals(
             scheduler,
             &mut arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.sig_cont),
             &mut self.inbox.entries,
-            recv_traced,
+            |flags| crate::trace::is_traced_word(flags, crate::trace::RECEIVE),
         );
-        true
+        if spliced {
+            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
+        }
     }
     /// The receive helper's `erts_proc_sig_queue_lock` + `erts_proc_sig_fetch` into the empty
     /// middle queue. `true` when nothing is queued: the msgq lock stays held for the wait
@@ -1633,16 +1617,15 @@ impl Process {
     /// or the middle queue.
     // Port of erts/emulator/beam/erl_proc_sig_queue.h:1997 (erts_proc_sig_fetch), OTP-29.1.1.
     #[inline(always)]
-    pub(crate) fn fetch_outer_queue(
-        &mut self,
-        ctx: &mut arinsal_sched::RunCtx<'_, Process>,
-        recv_traced: bool,
-    ) {
-        ctx.fetch_signals(
+    pub(crate) fn fetch_signals(&mut self, ctx: &mut arinsal_sched::RunCtx<'_, Process>) {
+        let spliced = ctx.fetch_signals(
             &mut arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.sig_cont),
             &mut self.inbox.entries,
-            recv_traced,
+            |flags| crate::trace::is_traced_word(flags, crate::trace::RECEIVE),
         );
+        if spliced {
+            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
+        }
     }
     /// The slice work of the cold state, if a cold part exists.
     #[inline(always)]
@@ -1757,6 +1740,7 @@ impl Process {
         );
         // `c_p->fcalls` starts at a full slice; there is no separate counter to refill it.
         heap.abi.fcalls = crate::process::CONTEXT_REDS;
+        heap.abi.sig_qs.flags = arinsal_term::ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ;
         let mut process = Self {
             heap,
             psd: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
@@ -1778,7 +1762,6 @@ impl Process {
             gc_deferred: false,
             uniq_counter: 0,
             stats: ProcessStats::default(),
-            final_exit_reason: None,
             runtime,
             scheduler_data: arinsal_sched::ProcSchedData::default(),
             signal_probe: None,
@@ -1787,7 +1770,6 @@ impl Process {
             native_resume_after_call: None,
             inbox: process::MessageQueue::default(),
             sig_cont: arinsal_sched::SigContToken::default(),
-            receive_marker_block: None,
             receive_timeout_pos: None,
             receive_timeout_next: 0,
             receive_infinity: false,
@@ -1940,12 +1922,19 @@ pub(crate) struct ExitCont {
     pub(crate) timer_yield_state: Option<arinsal_sched::BifTimerYieldState>,
     /// The deleting `DbTable` and its storage while `FREE_OWNED_TABLE` yields.
     pub(crate) free_table: Option<(arinsal_ets::DeletingTable, arinsal_ets::Garbage)>,
-    /// The phases up to ERTS_CONTINUE_EXIT_DIST_MONITORS are done; the exit continues at
-    /// ERTS_CONTINUE_EXIT_DIST_PEND_SPAWN_MONITORS (erl_process.c:14674), OTP-29.1.1.
-    pub(crate) pend_spawn: bool,
+    /// The exit phase to resume after a reduction or distribution yield.
+    pub(crate) phase: ExitPhase,
     /// `pend_spawn_monitors` of `ErtsProcExitContext`: the pending-spawn origin monitors the
     /// MONITORS phase moved aside (erl_process.c erts_proc_exit_handle_monitor).
     pub(crate) pend_spawn_monitors: MonitorTree,
+}
+
+// Port of erts/emulator/beam/erl_process.c:14233 (ErtsContinueExitPhase), OTP-29.1.1.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExitPhase {
+    Timers,
+    HandleProcSig,
+    DistPendSpawnMonitors,
 }
 
 #[cfg(test)]
@@ -2008,7 +1997,6 @@ mod procdict_tests {
 #[derive(Default)]
 pub(crate) struct ProcFlags {
     pub(crate) priority: Option<Term>,
-    pub(crate) message_queue_data: Option<Term>,
     pub(crate) priority_messages: Option<Term>,
     pub(crate) save_calls: Option<Term>,
     pub(crate) group_leader: Option<Term>,
@@ -2021,7 +2009,6 @@ impl ProcFlags {
     fn slot(&mut self, name: &str) -> &mut Option<Term> {
         match name {
             "priority" => &mut self.priority,
-            "message_queue_data" => &mut self.message_queue_data,
             "priority_messages" => &mut self.priority_messages,
             "save_calls" => &mut self.save_calls,
             "group_leader" => &mut self.group_leader,
@@ -2036,7 +2023,6 @@ impl ProcFlags {
     pub(crate) fn get(&self, name: &str) -> Option<Term> {
         match name {
             "priority" => self.priority,
-            "message_queue_data" => self.message_queue_data,
             "priority_messages" => self.priority_messages,
             "save_calls" => self.save_calls,
             "group_leader" => self.group_leader,
@@ -2111,10 +2097,6 @@ mod layout_report {
             size_of_val(&process.uniq_counter)
         );
         eprintln!("  Process.stats {}", size_of_val(&process.stats));
-        eprintln!(
-            "  Process.final_exit_reason {}",
-            size_of_val(&process.final_exit_reason)
-        );
         eprintln!("  Process.runtime {}", size_of_val(process.runtime));
         eprintln!(
             "  Process.signal_probe {}",

@@ -9,7 +9,7 @@ pub(crate) extern "C" fn dirty_process_handle_signals_1(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    crate::natives::bif::bif_sched(c_p, reg, i, |vm, process, ctx, [target]| {
-        crate::signals::dirty_process_handle_signals(vm, process, ctx, target)
+    crate::natives::bif::bif_sched(c_p, reg, i, |_, process, ctx, [target]| {
+        crate::signals::dirty_process_handle_signals(process, ctx, target)
     })
 }

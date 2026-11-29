@@ -2122,10 +2122,8 @@ pub(crate) fn tracer(process: &Process, pid: Pid) -> Option<Tracer> {
 /// before the exit continues, so no event is delivered to them from the exit path.
 // Port of erts/emulator/beam/erl_trace.c:3746 (delete_unalive_trace_refs), called from
 // erl_process.c:14433 (erts_continue_exit_process), OTP-29.1.1.
-pub(crate) fn delete_unalive_refs(ctx: &RunCtx<'_, crate::Process>, _process: &Process) {
-    change_own_tracee(ctx, |refs| {
-        refs.retain(|tracer_ref| tracer_ref.session.is_alive());
-    });
+pub(crate) fn delete_unalive_refs(refs: &mut TracerRefs) {
+    refs.retain(|tracer_ref| tracer_ref.session.is_alive());
 }
 
 /// `delete_all_trace_refs` of the exiting process the context acts as.

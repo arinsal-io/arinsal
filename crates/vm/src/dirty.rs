@@ -49,9 +49,6 @@ impl Process {
     }
 
     fn next_dirty_job(&mut self) -> Option<ShadowJob> {
-        if self.dirty_exiting() {
-            return None;
-        }
         self.verify_dirty_gc_roots(crate::process::switched_out_live(self), "dirty job entry");
         // Port of erts/emulator/beam/beam_common.c:271-274 (erts_dirty_process_main:
         // `c_p->current = erts_code_to_codemfa(I)` before the dirty call), OTP-29.1.1.
@@ -91,27 +88,25 @@ impl Process {
             return;
         };
         let (done, sproc) = *done;
-        match done {
-            DirtyDone::Nif(result) => {
-                crate::process::erts_dirty_sched_x_reg_array(|reg| {
-                    crate::natives::nif::erts_call_dirty_nif_finish(self, result, reg)
-                });
-            }
-            DirtyDone::Bif(done) => {
-                crate::process::erts_dirty_sched_x_reg_array(|reg| {
-                    crate::natives::bif::erts_call_dirty_bif_finish(self, done, reg)
-                });
+        // erl_nif.c:529 and bif.c:5815: a shadow still flushes when its real process is
+        // EXITING, but leaves the exit PC and registers belonging to the normal scheduler.
+        if !crate::raw::dirty_shadow::process_is_exiting(self) {
+            match done {
+                DirtyDone::Nif(result) => {
+                    crate::process::erts_dirty_sched_x_reg_array(|reg| {
+                        crate::natives::nif::erts_call_dirty_nif_finish(self, result, reg)
+                    });
+                }
+                DirtyDone::Bif(done) => {
+                    crate::process::erts_dirty_sched_x_reg_array(|reg| {
+                        crate::natives::bif::erts_call_dirty_bif_finish(self, done, reg)
+                    });
+                }
             }
         }
         // Port of erts/emulator/beam/erl_process.c (erts_dirty_process_main: the process
         // returns to a normal run queue), OTP-29.1.1: the finish halves wrote the
         // continuation into `c_p->i` and `c_p->arity`, which process_main jumps to.
         crate::erl_nfunc_sched::erts_flush_dirty_shadow_proc(esdp, sproc, self);
-    }
-
-    /// Record that this process exited while executing a dirty job. Call it before the
-    /// exit releases the cold state, so the running job's flag is seen.
-    pub(crate) fn set_dirty_exited(&mut self) {
-        self.slice_mut().dirty_exited = true;
     }
 }

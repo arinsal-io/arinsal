@@ -181,7 +181,7 @@ struct Instance {
 }
 
 /// Number of fixed-size allocation types (`ERTS_ALC_NO_FIXED_SIZES`) the port knows.
-pub const FIX_TYPES: usize = 9;
+pub const FIX_TYPES: usize = 10;
 
 /// Longest free list of one fixed-size type.
 ///

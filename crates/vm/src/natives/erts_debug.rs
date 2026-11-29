@@ -1905,34 +1905,32 @@ fn remote_relations(
             let Some(target) = task else {
                 return;
             };
-            let exiting = |target: &Process| target.dirty_exiting() || target.has_exit_cont();
             // A handled exit signal makes the target exiting (ERTS_PROC_IS_EXITING):
             // it has no relations to report, and its exit is not the caller's failure.
-            if !exiting(target) {
+            let mut state = target_ctx.proc_state().load(Ordering::Acquire);
+            if state & arinsal_sched::psflg::EXITING == 0 {
                 target.fetch_signals(target_ctx);
                 loop {
                     let mut reds = crate::process::CONTEXT_REDS;
                     let done = target.handle_incoming(
                         target_ctx,
+                        &mut state,
                         &mut reds,
                         crate::process::CONTEXT_REDS,
                         true,
                     );
                     if let Err(error) = Process::erts_bif_chk_exited(target) {
-                        if !Process::erts_proc_is_exiting(target_ctx) {
+                        if state & arinsal_sched::psflg::EXITING == 0 {
                             signal_error = Some(error);
                         }
                         break;
                     }
-                    if done || exiting(target) || Process::erts_proc_is_exiting(target_ctx) {
+                    if done || state & arinsal_sched::psflg::EXITING != 0 {
                         break;
                     }
                 }
             }
-            if signal_error.is_none()
-                && !exiting(target)
-                && !Process::erts_proc_is_exiting(target_ctx)
-            {
+            if signal_error.is_none() && !Process::erts_proc_is_exiting(target_ctx) {
                 relations = Some(Relations::of(target));
             }
         },
@@ -1956,19 +1954,25 @@ fn current_relations(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
 ) -> Result<Option<Relations>, VmError> {
-    let exiting = |target: &Process| target.dirty_exiting() || target.has_exit_cont();
-    if !exiting(process) {
+    let mut state = ctx.proc_state().load(Ordering::Acquire);
+    if state & arinsal_sched::psflg::EXITING == 0 {
         process.fetch_signals(ctx);
         loop {
             let mut reds = crate::process::CONTEXT_REDS;
-            let done = process.handle_incoming(ctx, &mut reds, crate::process::CONTEXT_REDS, true);
+            let done = process.handle_incoming(
+                ctx,
+                &mut state,
+                &mut reds,
+                crate::process::CONTEXT_REDS,
+                true,
+            );
             Process::erts_bif_chk_exited(process)?;
-            if done || exiting(process) || Process::erts_proc_is_exiting(ctx) {
+            if done || state & arinsal_sched::psflg::EXITING != 0 {
                 break;
             }
         }
     }
-    Ok((!exiting(process)).then(|| Relations::of(process)))
+    Ok((state & arinsal_sched::psflg::EXITING == 0).then(|| Relations::of(process)))
 }
 
 fn internal_monitor_list_from(

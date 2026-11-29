@@ -1,3 +1,5 @@
+//! Port of erts/emulator/beam/erl_proc_sig_queue.c and erl_monitor_link.c, OTP-29.1.1.
+
 use super::*;
 use arinsal_term::message::sigtag;
 
@@ -53,12 +55,13 @@ impl Process {
     /// reached through the data they share (erl_proc_sig_queue.c erts_proc_sig_handle_incoming,
     /// ERTS_SIG_Q_OP_DEMONITOR): both are released.
     /// True when the target half was still in the table and both halves were released.
-    /// True when the target half was still in the table and both halves were released.
     pub(super) fn remove_demonitored_target_half(
         &mut self,
         origin: crate::proc_create::ProcessMonitor,
+        kind: u32,
     ) -> bool {
-        let target = if origin.view().kind() == crate::monitor_link::node_type::MONITOR_DIST_PROC {
+        debug_assert_eq!(kind, origin.view().kind());
+        let target = if kind == crate::monitor_link::node_type::MONITOR_DIST_PROC {
             self.monitors.remove_target_of(&origin)
         } else {
             self.lt_monitors.remove_target_of(&origin)
@@ -72,42 +75,74 @@ impl Process {
         }
     }
 
-    /// Handle the signals an exiting process still has. Distributed spawn replies are returned:
-    /// erts handles them in ERTS_CONTINUE_EXIT_HANDLE_PROC_SIG, after the monitors phase moved
-    /// the pending-spawn monitors aside (erl_process.c:14589), and the caller hands them to
-    /// [`crate::dist::handle_dist_spawn_reply_exiting`] at that point.
+    /// Handle the pending non-message signals of an exiting process under MAIN.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:7259 (erts_proc_sig_handle_exit), OTP-29.1.1.
     #[must_use]
-    pub(super) fn absorb_exit_signals(
+    pub(super) fn erts_proc_sig_handle_exit(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
-    ) -> Vec<arinsal_sched::SharedPayload> {
+        reds: &mut i32,
+        exit: &mut crate::proc_create::ExitCont,
+    ) -> bool {
         self.destroy_prio_q_info_terminating();
-        let mut spawn_replies = Vec::new();
-        // Port of erts/emulator/beam/erl_proc_sig_queue.c:7426 (erts_proc_exit_handle_signal),
-        // OTP-29.1.1: the signals left in the inner queue come before the outer queue's.
-        loop {
-            let signal = match self.sig_cont_mut().pop_front_signal() {
-                // A receive marker goes with the marker block (erts_proc_sig_cleanup_queues).
-                Some(signal) if arinsal_sched::RecvMarker::is_marker(&signal) => {
-                    arinsal_sched::RecvMarker::from_signal(signal);
-                    continue;
-                }
-                Some(signal) => signal,
-                None => match ctx.receive() {
-                    Some(node) => node,
-                    None => break,
-                },
+        let limit = *reds * SIG_REDS_CNT_FACTOR;
+        let mut cnt = 0;
+        let mut yield_ = false;
+        while cnt <= limit && !yield_ {
+            let Some((_, signal)) = self.sig_cont_mut().next_nm_sig() else {
+                break;
             };
+            let tag = MessageNode::tag_of(signal);
+            let signal = self.sig_cont_mut().remove_nm_sig(signal, None);
+            cnt += 1;
             // Port of erl_proc_sig_queue.c (erts_proc_sig_handle_exit, ERTS_SIG_Q_OP_LINK),
             // OTP-29.1.1: the node is the ErtsLink itself; a link reaching an exiting
             // process gets `noproc`.
-            let tag = signal.tag();
+            if sigtag::op(tag) == sigtag::OP_ADJ_MSGQ {
+                match sigtag::ty(tag) {
+                    sigtag::TYPE_CLA => crate::natives::sys::handle_cla_exiting(self, ctx, signal),
+                    sigtag::TYPE_OFF_HEAP => {
+                        crate::natives::sys::handle_move_msgq_off_heap_exiting(self, signal);
+                    }
+                    _ => unreachable!("invalid adjust-message-queue signal type"),
+                }
+                continue;
+            }
+            if arinsal_sched::RecvMarker::is_marker(&signal) {
+                self.recv_marker_exit(signal);
+                continue;
+            }
             if sigtag::is_host(tag) && sigtag::op(tag) == sigtag::OP_LINK {
                 let link = crate::monitor_link::Link::from_signal_header(signal.into_raw().cast());
                 self.erts_proc_exit_handle_link(ctx, link, Term::atom(arinsal_term::atoms::NOPROC));
                 continue;
             }
-            let from = sender_pid(signal.from());
+            // Port of erl_proc_sig_queue.c:7369-7385 (erts_proc_exit_handle_signal,
+            // ERTS_SIG_Q_OP_UNLINK: erts_proc_sig_send_unlink_ack with the same
+            // ErtsSigUnlinkOp; ERTS_SIG_Q_OP_UNLINK_ACK: the operation is destroyed),
+            // OTP-29.1.1: the queued operation is answered or freed as it is.
+            if sigtag::is_host(tag)
+                && (sigtag::op(tag) == sigtag::OP_UNLINK
+                    || sigtag::op(tag) == sigtag::OP_UNLINK_ACK)
+            {
+                let (op, from, _, ack) = crate::monitor_link::UnlinkOp::take_signal(signal, tag)
+                    .expect("host unlink node has an unlink operation");
+                if !ack {
+                    let ack = op.into_ack_signal::<
+                        crate::proc_create::MonitorInfo,
+                        crate::proc_create::OriginMonitor,
+                        Event<Message>,
+                    >(ctx.pid());
+                    let _ = ctx.signal_node(from, ack, sigtag::OP_UNLINK_ACK);
+                }
+                continue;
+            }
+            if sigtag::is_host(tag) && sigtag::op(tag) == sigtag::OP_DEMONITOR {
+                drop(crate::proc_create::ProcessMonitorData::take_signal_half(
+                    signal,
+                ));
+                continue;
+            }
             let Event { payload } = signal.into_value();
             match payload {
                 Payload::Signal(Signal::Monitor { half }) => {
@@ -115,6 +150,7 @@ impl Process {
                     // OTP-29.1.1: a monitor arriving after exit has begun is answered as noproc.
                     // A driver port's monitor (`ERTS_MON_TYPE_PORT`) fires at once instead
                     // (erts_proc_exit_handle_monitor).
+                    cnt += 4;
                     let reference = half.view().reference();
                     if half.view().kind() == crate::monitor_link::node_type::MONITOR_PORT {
                         let runtime = self.runtime;
@@ -127,17 +163,13 @@ impl Process {
                             Term::atom(arinsal_term::atoms::NOPROC),
                         );
                     } else {
-                        let _ = ctx.signal(from, Signal::MonitorDownHalf { half });
+                        let origin = Pid::from_internal(half.view().other());
+                        let _ = ctx.signal(origin, Signal::MonitorDownHalf { half });
                     }
                 }
                 Payload::Signal(Signal::MonitorOpaque { shared, .. }) => {
+                    cnt += 4;
                     Self::take_resource_monitor(*shared).fire(ctx.pid().into());
-                }
-                Payload::Signal(Signal::DistDemonitor(reference)) => {
-                    crate::dist::handle_dist_demonitor(self, reference);
-                }
-                Payload::Signal(Signal::DemonitorOrigin(origin)) => {
-                    self.remove_demonitored_target_half(origin);
                 }
                 // Port of erl_proc_sig_queue.c (erts_proc_exit_handle_signal,
                 // ERTS_SIG_Q_OP_LINK and ERTS_SIG_Q_OP_UNLINK with a remote origin).
@@ -155,48 +187,51 @@ impl Process {
                     let runtime = self.runtime;
                     crate::dist::reply_dist_unlink_ack(runtime, &op);
                 }
+                Payload::Signal(Signal::PortLink(port)) => {
+                    crate::port::owner_exit(
+                        self.runtime,
+                        ctx.pid(),
+                        Term::atom(arinsal_term::atoms::NOPROC),
+                        &[port],
+                    );
+                }
                 // Port of erl_proc_sig_queue.c:7400 (erts_proc_exit_handle_signal,
                 // ERTS_SIG_Q_OP_IS_ALIVE): an exiting process answers `false`.
                 // Port of erl_proc_sig_queue.c:7400 area (process_info request of an exiting
                 // process): the requester gets `undefined`.
                 Payload::Signal(Signal::ProcessInfo(request)) => {
-                    crate::signals::reply_request_failure(self, ctx, from, request.id);
+                    crate::signals::reply_request_failure(self, ctx, request.requester, request.id);
                 }
                 Payload::Signal(Signal::GroupLeader(request)) => {
                     crate::signals::reply_failure(
                         self,
                         ctx,
-                        from,
+                        request.requester,
                         request.id,
-                        crate::signals::RemoteOp::GroupLeader { leader: from },
+                        crate::signals::RemoteOp::GroupLeader {
+                            leader: request.leader,
+                        },
                     );
                 }
                 // ERTS_SIG_Q_OP_RPC: `func` runs in the exiting process too and answers for it
-                // (erts_proc_exit_handle_signal: `handle_rpc(c_p, sig, cnt, limit, &yield)`;
-                // this loop has no reduction budget, so `func` gets one reduction).
+                // (erts_proc_sig_handle_exit: `handle_rpc(c_p, sig, cnt, limit, &yield)`).
                 Payload::Signal(Signal::Rpc(request)) => {
-                    let mut yield_ = false;
-                    let _ = self.handle_rpc(ctx, from, *request, 0, 0, &mut yield_);
+                    cnt += self.handle_rpc(ctx, *request, cnt, limit, &mut yield_);
                 }
-                Payload::Signal(Signal::IsAlive(id)) => {
-                    crate::signals::alive_response(ctx, from, id, false);
-                }
-                Payload::Signal(Signal::Unlink(id)) => {
-                    self.links.remove(from.into());
-                    let _ = ctx.signal(from, Signal::UnlinkAckSignal(id));
-                }
-                Payload::Signal(Signal::LiteralAreaCopy(copy)) => {
-                    let arinsal_sched::LiteralAreaCopyRequest {
-                        request, requester, ..
-                    } = *copy;
-                    let _ = crate::natives::sys::reply_exiting_literal_area(
-                        self, ctx, request, requester,
-                    );
+                Payload::Signal(Signal::IsAlive { requester, id }) => {
+                    crate::signals::alive_response(ctx, requester, id, false);
                 }
                 // Port of erl_proc_sig_queue.c:7347 (erts_proc_exit_handle_signal, monitor
                 // signals): a suspend that arrives at an exiting process is dropped at once.
-                Payload::Signal(Signal::Suspend { shared }) => {
-                    let _ = ctx.signal(from, Signal::SuspendDown { shared });
+                Payload::Signal(Signal::Suspend { origin, shared }) => {
+                    cnt += 4;
+                    let _ = ctx.signal(
+                        origin,
+                        Signal::SuspendDown {
+                            target: ctx.pid(),
+                            shared,
+                        },
+                    );
                 }
                 // Port of erl_proc_sig_queue.c:7408 (erts_proc_exit_handle_signal,
                 // ERTS_SIG_Q_OP_SYNC_SUSPEND), OTP-29.1.1: answered from the exiting state.
@@ -211,7 +246,15 @@ impl Process {
                 }
                 // Port of erl_proc_sig_queue.c:7418 (erts_proc_exit_handle_signal,
                 // ERTS_SIG_Q_OP_DIST_SPAWN_REPLY), OTP-29.1.1.
-                Payload::Signal(Signal::DistSpawnReply(shared)) => spawn_replies.push(shared),
+                Payload::Signal(Signal::DistSpawnReply(shared)) => {
+                    cnt += crate::dist::handle_dist_spawn_reply_exiting(
+                        self.runtime,
+                        ctx.pid(),
+                        exit.reason,
+                        &shared,
+                        &mut exit.pend_spawn_monitors,
+                    );
+                }
                 // Port of erl_proc_sig_queue.c:7439-7443 (`ERTS_SIG_Q_OP_FLUSH` while exiting).
                 Payload::Signal(Signal::Flush) => {
                     debug_assert!(*self.inbox.flags_mut() & crate::receive::FS_FLUSHING_SIGS != 0);
@@ -220,14 +263,27 @@ impl Process {
                 _ => {}
             }
         }
-        spawn_replies
+        *reds = 1 + cnt / SIG_REDS_CNT_FACTOR;
+        let done = self.sig_cont_mut().finish_non_messages();
+        if done {
+            ctx.set_sig_q(false);
+        }
+        done
     }
 }
 
 impl Process {
     /// Queues a DOWN message the sender built, if the origin monitor is still active.
     /// Port of erts/emulator/beam/erl_proc_sig_queue.c:6355 (ERTS_SIG_Q_OP_MONITOR_DOWN).
-    pub(super) fn deliver_monitor_down_message(&mut self, reference: u64, message: Message) {
+    pub(super) fn deliver_monitor_down_message(
+        &mut self,
+        ctx: &mut RunCtx<'_, crate::Process>,
+        next: SaveField,
+        from: Term,
+        reference: u64,
+        message: Message,
+        traced: bool,
+    ) {
         let origin = crate::signals::take_origin_monitor_down(self, reference);
         let active = origin.is_some();
         let priority = origin
@@ -245,7 +301,7 @@ impl Process {
         }
         // erl_proc_sig_queue.c:4818 (convert_prepared_down_message): the prepared message
         // keeps its data.
-        self.push_converted_message(message, priority);
+        self.push_converted_message(ctx, next, from, message, priority, traced);
         if priority {
             // erl_proc_sig_queue.c:6496-6504: deleted after the message is inserted, so the
             // prio queue is still installed for it.
@@ -259,19 +315,19 @@ impl Process {
     // OTP-29.1.1.
     pub(super) fn deliver_monitor_down(
         &mut self,
-        state: u32,
-        from: Pid,
+        ctx: &mut RunCtx<'_, crate::Process>,
+        next: SaveField,
+        from: Option<Term>,
         reference: u64,
         reason: Term,
+        traced: bool,
     ) {
+        let state = ctx.proc_state().load(Ordering::Acquire);
         #[cfg(feature = "pf-mem-counters")]
         {
             let count = PF_MONITOR_DOWN.fetch_add(1, Ordering::Relaxed) + 1;
             if count.is_multiple_of(1024) {
-                let markers = self
-                    .receive_marker_block
-                    .as_ref()
-                    .map_or(0, |markers| markers.len());
+                let markers = self.recv_marker_block().map_or(0, |markers| markers.len());
                 eprintln!("PF_MEM down={count} markers={markers}");
             }
         }
@@ -295,6 +351,7 @@ impl Process {
         if !active {
             return;
         }
+        let sender = from.unwrap_or_else(|| entry.as_ref().expect("active monitor").view().other());
         if let Some(entry) = entry.as_ref()
             && entry.view().spawn_pending()
         {
@@ -314,7 +371,7 @@ impl Process {
                 reference,
                 reason,
             );
-            self.push_converted_message(message, priority);
+            self.push_converted_message(ctx, next, sender, message, priority, traced);
             if priority {
                 self.prio_item_deleted(crate::receive::PrioItemType::Monitor);
             }
@@ -365,12 +422,9 @@ impl Process {
                 .expect("a live distribution monitor object has a valid term layout");
             (Term::atom(arinsal_term::atoms::PROCESS), object)
         } else {
-            let from = from
-                .to_term()
-                .expect("a process monitor sender is a representable pid");
             (
                 Term::atom(arinsal_term::atoms::PROCESS),
-                crate::signals::monitor_object(&mut scratch, name.as_deref(), from)
+                crate::signals::monitor_object(&mut scratch, name.as_deref(), sender)
                     .expect("a live process monitor has a valid object term"),
             )
         };
@@ -410,7 +464,7 @@ impl Process {
         {
             crate::dist::release_origin(entry);
         }
-        self.push_converted_message(message, priority);
+        self.push_converted_message(ctx, next, sender, message, priority, traced);
         if priority {
             // erl_proc_sig_queue.c:6496-6504: deleted after the message is inserted.
             self.prio_item_deleted(crate::receive::PrioItemType::Monitor);

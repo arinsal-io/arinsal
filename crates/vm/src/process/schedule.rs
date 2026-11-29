@@ -82,7 +82,7 @@ impl Task for Process {
             // (ERTS_IS_P_TRACED_FL(p, F_TRACE_SCHED...) || exiting) trace_schedule_in(p,
             // state)`), OTP-29.1.1.
             // `ERTS_TRACE_FLAGS(p)` is read once, from the process struct.
-            let exiting = process.has_exit_cont();
+            let exiting = Process::erts_proc_is_exiting(ctx);
             let trace_flags = ctx.erts_trace_flags();
             if trace_flags != 0 || exiting {
                 trace_schedule_in_procs(process, ctx, trace_flags, exiting);
@@ -100,7 +100,7 @@ impl Task for Process {
             // a dirty scheduler's job), OTP-29.1.1. A process that is exiting resumes its
             // exit (`p->i = beam_continue_exit`) without it.
             let dirty = ctx.scheduler_type().is_dirty();
-            if dirty || process.dirty_exiting() || exiting {
+            if dirty || exiting {
                 // An exiting process claimed for system work (ERTS_PSFLG_RUNNING_SYS) goes to
                 // ERTS_PSFLG_RUNNING: the cmpxchg of erl_process.c:10377-10404 never refuses an
                 // exiting process.
@@ -126,9 +126,6 @@ impl Task for Process {
             // the generated process_main jumps to `c_p->i` next, so the resume is set up here;
             // on a dirty scheduler `Task::run` runs the job.
             if !dirty {
-                if !process.schedule_in_admit(ctx) {
-                    return false;
-                }
                 arinsal_sched::erts_sched_registers(esdp)
                     .registers
                     .with(|reg| super::executor_run::schedule_in_native(process, ctx, reg));
@@ -308,112 +305,9 @@ impl Task for Process {
         self.heap.abi.exc.fvalue = arinsal_term::Term::NIL.tagged_word();
         self.set_exit_cont(None);
         self.seq_trace_token = None;
-        self.final_exit_reason = None;
         // erts_unblock_release_literal_area is the last operation in delete_process.
         self.unblock_literal_release();
         self.cold = None;
-    }
-
-    fn reap_signals(&mut self, pid: Pid, events: Vec<(Term, Event<Message>)>) {
-        let mut monitors = Vec::new();
-        let mut links = Vec::new();
-        let mut unlink_acks = Vec::new();
-        let mut literal_replies = Vec::new();
-        for (event_from, event) in events {
-            match event.payload {
-                Payload::Signal(Signal::Monitor { half }) => {
-                    monitors.push((half.view().reference(), sender_pid(event_from)));
-                }
-                Payload::Signal(Signal::MonitorOpaque { shared, .. }) => {
-                    Self::take_resource_monitor(*shared).fire(pid.into());
-                }
-                // Port of erts/emulator/beam/erl_proc_sig_queue.c:7426 (erts_proc_exit_handle_signal),
-                // OTP-29.1.1: a link that reaches a process after its exit handling gets `noproc`.
-                Payload::Signal(Signal::Link) => links.push(sender_pid(event_from)),
-                Payload::Signal(Signal::DistLink(shared)) => {
-                    if let Some(link) = crate::dist::DistLinkHalf::take(&shared) {
-                        crate::dist::proc_exit_handle_link(
-                            self.runtime,
-                            pid,
-                            link,
-                            Term::atom(arinsal_term::atoms::NOPROC),
-                        );
-                    }
-                }
-                Payload::Signal(Signal::DistUnlink(op)) => {
-                    let runtime = self.runtime;
-                    crate::dist::reply_dist_unlink_ack(runtime, &op);
-                }
-                // A spawn reply that reached the queue after exit handling: answered as when
-                // erts_proc_sig_send_dist_spawn_reply fails (dist.c:3090-3121).
-                Payload::Signal(Signal::DistSpawnReply(shared)) => {
-                    if let Some(data) = shared.0.downcast_ref::<crate::dist::DistSpawnReplyData>() {
-                        crate::dist::spawn_reply_send_failed(self.runtime, data);
-                    }
-                }
-                Payload::Signal(Signal::Unlink(id)) => {
-                    links.retain(|from| *from != sender_pid(event_from));
-                    unlink_acks.push((sender_pid(event_from), id));
-                }
-                Payload::Signal(
-                    Signal::Demonitor(reference) | Signal::DistDemonitor(reference),
-                ) => {
-                    monitors.retain(|(id, _)| *id != reference);
-                }
-                Payload::Signal(Signal::DemonitorOrigin(origin)) => {
-                    let reference = origin.view().reference();
-                    monitors.retain(|(id, _)| *id != reference);
-                }
-                // Port of erts/emulator/beam/erl_proc_sig_queue.c:7426 (erts_proc_exit_handle_signal),
-                // OTP-29.1.1: an exiting process still answers a queued literal-copy request.
-                Payload::Signal(Signal::LiteralAreaCopy(copy)) => {
-                    let arinsal_sched::LiteralAreaCopyRequest {
-                        request, requester, ..
-                    } = *copy;
-                    let reply = request.literal_copy_reply(Term::atom(arinsal_term::atoms::OK));
-                    literal_replies.push((requester, reply));
-                }
-                _ => {}
-            }
-        }
-        if monitors.is_empty()
-            && literal_replies.is_empty()
-            && links.is_empty()
-            && unlink_acks.is_empty()
-        {
-            return;
-        }
-        let Ok(scheduler) = self.runtime.scheduler() else {
-            return;
-        };
-        for (requester, reply) in literal_replies {
-            let _ = scheduler.send(pid, requester, reply);
-        }
-        for (requester, id) in unlink_acks {
-            let _ = scheduler.signal(pid, requester, Signal::UnlinkAckSignal(id));
-        }
-        for linker in links {
-            if let Ok(reason) = Message::copy_from(Term::atom(arinsal_term::atoms::NOPROC)) {
-                // A link exit (erts_proc_exit_handle_link), so the linker drops its half.
-                let _ = scheduler.signal(pid, linker, Signal::ExitLinked(Box::new(reason)));
-            }
-        }
-        for (reference, watcher) in monitors {
-            let reason = self
-                .final_exit_reason
-                .unwrap_or_else(|| Term::atom(arinsal_term::atoms::NOPROC));
-            let Ok(reason) = Message::copy_from(reason) else {
-                continue;
-            };
-            let _ = scheduler.signal(
-                pid,
-                watcher,
-                Signal::MonitorDown {
-                    reference,
-                    reason: Box::new(reason),
-                },
-            );
-        }
     }
 }
 
@@ -571,9 +465,6 @@ impl Process {
     /// The part of [`Self::run_task`] before the process_main loop: `false` when the slice
     /// ended without running Erlang code.
     fn run_task_begin(&mut self, ctx: &mut RunCtx<'_, crate::Process>) -> bool {
-        if !self.schedule_in_admit(ctx) {
-            return false;
-        }
         if self.has_exit_cont() {
             // Port of erts/emulator/beam/erl_process.c:14819 (erts_continue_exit_process
             // yield: `p->i = beam_continue_exit`) and beam_emu.c / jit/x86/instr_common.cpp:295
@@ -585,21 +476,9 @@ impl Process {
         true
     }
 
-    /// The schedule-in checks before a process runs: one a dirty signal handler already
-    /// exited is freed at once (`false`); runnable-proc profiling records the process active.
-    fn schedule_in_admit(&mut self, ctx: &mut RunCtx<'_, crate::Process>) -> bool {
-        if self.dirty_exiting() {
-            // Exited by a dirty signal handler while queued for a dirty scheduler: the exit
-            // ran there, only the process structure remains to be released.
-            ctx.erts_proc_exit_free(self);
-            return false;
-        }
-        true
-    }
-
     /// The end of the slice process_main ran, as the outcome erts_schedule's schedule-out
     /// reads from `p->state`: a BIF trap's backtrace PC, the deferred system tasks of a slice
-    /// that yields or waits, a debug wait, then the terminated / dirty-exited / normal ends.
+    /// that yields or waits, a debug wait, then the terminated or normal end.
     // Port of erts/emulator/beam/jit/x86/process_main.cpp (context_switch / do_schedule leave
     // the slice's outcome in `p->state` for erts_schedule) and beam_jit_common.cpp
     // (beam_jit_handle_error -> terminate_proc, `jmp do_schedule`), OTP-29.1.1.
@@ -612,13 +491,6 @@ impl Process {
             // OTP-29.1.1: the slice terminated the process in place (terminate_proc ->
             // erts_do_exit_process); erts_schedule reads FREE or the exit continuation, and a
             // pend-spawn wait cleared ACTIVE at its wait site.
-            return;
-        }
-        if self.dirty_exiting() {
-            // Port of erts/emulator/beam/erl_process.c:10096 (need_forced_exit), OTP-29.1.1:
-            // the process already terminated while the job ran; whatever the job returned,
-            // only the process structure remains to be released.
-            ctx.erts_proc_exit_free(self);
             return;
         }
         self.finish_run(ctx, result)
@@ -650,7 +522,7 @@ impl Process {
         {
             report_process_error(self, ctx, reason);
         }
-        crate::signals::process_exiting(self, ctx);
+        crate::signals::process_exiting(self);
         if trace_boot_enabled() {
             eprintln!("arinsal boot: process {:?} exited: {error}", ctx.pid());
         }
@@ -671,9 +543,7 @@ fn trace_schedule_in_procs(
     trace_flags: u32,
     exiting: bool,
 ) {
-    if !process.dirty_exiting() {
-        Process::trace_schedule_in(process, ctx, exiting);
-    }
+    Process::trace_schedule_in(process, ctx, exiting);
     if trace_flags & crate::trace::F_SENSITIVE == 0
         && u64::from(trace_flags) & crate::trace::RUNNING_PROCS != 0
     {
