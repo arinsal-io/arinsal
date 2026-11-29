@@ -397,7 +397,7 @@ impl Runtime {
             session_monitors: Mutex::new(Vec::new()),
             system_monitor_flags: AtomicU8::new(0),
             port_ids,
-            ets: std::sync::RwLock::new(ets),
+            ets,
             code_mod_permission: Mutex::new(crate::natives::code::CodeModPermission::default()),
             trace_finish: Mutex::new(None),
             breakpoints: Arc::new(crate::trace_bp::BpNode::new()),

@@ -642,6 +642,12 @@ impl arinsal_sched::SignalMessage for Message {
         session.reference()
     }
 
+    // Port of erts/emulator/beam/erl_nif.c:1046 (enif_send, deferred trace message), OTP-29.1.1.
+    fn clear_trace_message_token(&mut self) {
+        self.seq_nil = false;
+        drop(self.take_seq_token());
+    }
+
     #[inline]
     fn is_altact_msg(&self) -> bool {
         self.priority || self.alias != 0

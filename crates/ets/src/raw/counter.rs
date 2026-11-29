@@ -77,8 +77,7 @@ pub(crate) fn update_counter_record<P: Prefix, H: HeapAlloc>(
     operations: Term,
     return_list: bool,
     heap: &mut H,
-    resized: &mut isize,
-) -> Result<Term, EtsError> {
+) -> Result<(Term, Option<isize>), EtsError> {
     let tuple = object.tpl_ptr();
     debug_assert_eq!(object.term().tagged_word() & !7, tuple as u64);
     // SAFETY: a table record's allocation starts its term payload with the tuple header.
@@ -161,7 +160,7 @@ pub(crate) fn update_counter_record<P: Prefix, H: HeapAlloc>(
         result_heap.finish();
         result
     };
-    if let Some((mut scratch, fields)) = expanded {
+    let resized = if let Some((mut scratch, fields)) = expanded {
         let prefix_words = std::mem::offset_of!(Node<P>, data) / 8;
         let old_words = object.db_size_words();
         if options.compressed {
@@ -170,9 +169,11 @@ pub(crate) fn update_counter_record<P: Prefix, H: HeapAlloc>(
         } else {
             StoredTerm::overwrite_counter_values(object, &fields, prefix_words)?;
         }
-        *resized = object.db_size_words() as isize - old_words as isize;
-    }
-    Ok(result)
+        Some(object.db_size_words() as isize - old_words as isize)
+    } else {
+        None
+    };
+    Ok((result, resized))
 }
 
 /// `db_do_read_element` of a compressed record: the first compressed field expands the row.

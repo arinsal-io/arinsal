@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 mod counter;
 mod fixation;
 mod fixdel;
+pub(crate) mod hash_table;
 mod named_table;
 pub(crate) use counter::update_counter_record;
 pub use fixation::DetachedFixation;
@@ -17,8 +18,8 @@ pub use fixation::ProcessFixations;
 pub(crate) use fixdel::{FixedDeletionState, FixedDeletions};
 #[cfg(test)]
 pub(crate) use named_table::META_NAME_TAB_BUCKET_COUNT;
-pub use named_table::{init_db, meta_name_tab_lookup};
-pub(crate) use named_table::{insert_named_tab, remove_named_tab};
+pub use named_table::{RenameNameLocks, init_db, meta_name_tab_lookup};
+pub(crate) use named_table::{insert_named_tab, meta_name_tab_lock, remove_named_tab};
 
 impl StoredTerm {
     /// The validated key field of a stored table object.

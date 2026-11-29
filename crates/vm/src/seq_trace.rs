@@ -666,6 +666,7 @@ fn emit(
         // erl_trace.c (seq_trace_output_generic): both callbacks run with no process.
         let action = crate::natives::nif::invoke_tracer(
             None,
+            None,
             module,
             "enabled",
             None,
@@ -698,6 +699,7 @@ fn emit(
             return;
         };
         let _ = crate::natives::nif::invoke_tracer(
+            None,
             None,
             module,
             "trace",

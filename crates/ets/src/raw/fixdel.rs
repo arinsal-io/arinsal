@@ -1,4 +1,5 @@
 //! Intrusive hash-table fixed-deletion records.
+//! Port of erts/emulator/beam/erl_db_hash.c, OTP-29.1.1.
 
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -56,6 +57,11 @@ impl FixedDeletions {
         Self {
             head: AtomicPtr::new(ptr::null_mut()),
         }
+    }
+
+    /// Whether `unfix_table_locked` has any pseudo-deleted buckets to purge.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.head.load(Ordering::Relaxed).is_null()
     }
 
     /// Allocate and publish one record unless the BIF's own fixation covers it.

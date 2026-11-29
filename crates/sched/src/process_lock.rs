@@ -6,9 +6,8 @@
 //! The lock bits and their order are erts', all in one word (`p->lock`, [`flags`]). MAIN guards
 //! the task cell, MSGQ the outer signal queue, BTM the BIF timers, STATUS the STATUS slots of
 //! the process-specific data (erl_process.h `ERTS_PSD_*_GET_LOCKS`) and TRACE the tracer
-//! references. LINK guards no data here (the data erts guards with it is under MAIN, ledger
-//! "Process locks"); TRACE is taken alone by the tracer reference readers and writers
-//! (`erts_change_tracee`), so `erts_pid2proc_opt` does not take those two bits.
+//! message queue. A reader of a tracer reference can hold any process lock, and a writer
+//! must hold all of them.
 
 pub(crate) mod flags;
 
@@ -43,6 +42,9 @@ pub const ERTS_PROC_LOCKS_ALL: ErtsProcLocks = ERTS_PROC_LOCK_MAIN
     | ERTS_PROC_LOCK_BTM
     | ERTS_PROC_LOCK_STATUS
     | ERTS_PROC_LOCK_TRACE;
+const ERTS_PROC_LOCKS_ALL_MINOR: ErtsProcLocks = ERTS_PROC_LOCKS_ALL & !ERTS_PROC_LOCK_MAIN;
+pub(crate) const ERTS_PROC_LOCKS_SCHEDULE_OUT: ErtsProcLocks =
+    ERTS_PROC_LOCK_STATUS | ERTS_PROC_LOCK_TRACE;
 
 /// `ERTS_P2P_FLG_TRY_LOCK`: a busy lock returns [`Pid2ProcError::Busy`] instead of waiting.
 pub const ERTS_P2P_FLG_TRY_LOCK: u32 = 1 << 1;
@@ -62,9 +64,11 @@ pub enum Pid2ProcError {
 pub(crate) struct ProcLocksHeld<'p, T: Task> {
     p: &'p Process<T>,
     main: Option<ProcLockGuard<'p, TaskCell<T>>>,
+    link: Option<ProcLockGuard<'p, ()>>,
     msgq: Option<ProcLockGuard<'p, SignalQueue<Event<T::Message>>>>,
     btm: Option<ProcLockGuard<'p, ProcBtm<T>>>,
     status: Option<ProcLockGuard<'p, crate::ProcSysTaskQs<T::Message>>>,
+    trace: Option<ProcLockGuard<'p, crate::TraceMessageQueues<T::Message>>>,
 }
 
 impl<'p, T: Task> ProcLocksHeld<'p, T> {
@@ -72,22 +76,22 @@ impl<'p, T: Task> ProcLocksHeld<'p, T> {
         Self {
             p,
             main: None,
+            link: None,
             msgq: None,
             btm: None,
             status: None,
+            trace: None,
         }
     }
-
-    /// The locks among `locks` that guard data here: LINK and TRACE are not taken (module
-    /// doc).
-    const DATA_LOCKS: ErtsProcLocks =
-        ERTS_PROC_LOCK_MAIN | ERTS_PROC_LOCK_MSGQ | ERTS_PROC_LOCK_BTM | ERTS_PROC_LOCK_STATUS;
 
     /// The guards of `locks`, just taken in one operation on the lock word.
     fn guards_locked(&mut self, locks: ErtsProcLocks) {
         let (p, lock) = (self.p, self.p.input.proc_lock());
         if locks & ERTS_PROC_LOCK_MAIN != 0 {
             self.main = Some(p.cell.guard_locked(lock, ERTS_PROC_LOCK_MAIN));
+        }
+        if locks & ERTS_PROC_LOCK_LINK != 0 {
+            self.link = Some(p.link_lock.guard_locked(lock, ERTS_PROC_LOCK_LINK));
         }
         if locks & ERTS_PROC_LOCK_MSGQ != 0 {
             self.msgq = Some(p.input.msgq_guard_locked());
@@ -98,12 +102,14 @@ impl<'p, T: Task> ProcLocksHeld<'p, T> {
         if locks & ERTS_PROC_LOCK_STATUS != 0 {
             self.status = Some(p.status.guard_locked(lock, ERTS_PROC_LOCK_STATUS));
         }
+        if locks & ERTS_PROC_LOCK_TRACE != 0 {
+            self.trace = Some(p.trace_msg_q.guard_locked(lock, ERTS_PROC_LOCK_TRACE));
+        }
     }
 
     /// `erts_proc_lock(p, locks)`: every lock in one operation on the lock word.
     // Port of erts/emulator/beam/erl_process_lock.h:663-726 (erts_proc_lock__), OTP-29.1.1.
     fn lock(&mut self, locks: ErtsProcLocks) {
-        let locks = locks & Self::DATA_LOCKS;
         if locks != 0 {
             flags::erts_proc_lock(self.p.input.proc_lock(), locks);
             self.guards_locked(locks);
@@ -114,7 +120,6 @@ impl<'p, T: Task> ProcLocksHeld<'p, T> {
     // Port of erts/emulator/beam/erl_process_lock.h:595-620 (erts_proc_raw_trylock__),
     // OTP-29.1.1.
     fn try_lock(&mut self, locks: ErtsProcLocks) -> bool {
-        let locks = locks & Self::DATA_LOCKS;
         if locks != 0 && !flags::erts_proc_trylock(self.p.input.proc_lock(), locks) {
             return false;
         }
@@ -126,6 +131,9 @@ impl<'p, T: Task> ProcLocksHeld<'p, T> {
     // Port of erts/emulator/beam/erl_process_lock.h:735-822 (erts_proc_unlock__), OTP-29.1.1.
     fn unlock(&mut self, locks: ErtsProcLocks) {
         let mut held = 0;
+        if locks & ERTS_PROC_LOCK_TRACE != 0 {
+            held |= self.trace.take().map_or(0, |g| g.into_unlocked_by_caller());
+        }
         if locks & ERTS_PROC_LOCK_STATUS != 0 {
             held |= self
                 .status
@@ -137,6 +145,9 @@ impl<'p, T: Task> ProcLocksHeld<'p, T> {
         }
         if locks & ERTS_PROC_LOCK_MSGQ != 0 {
             held |= self.msgq.take().map_or(0, |g| g.into_unlocked_by_caller());
+        }
+        if locks & ERTS_PROC_LOCK_LINK != 0 {
+            held |= self.link.take().map_or(0, |g| g.into_unlocked_by_caller());
         }
         if locks & ERTS_PROC_LOCK_MAIN != 0 {
             held |= self.main.take().map_or(0, |g| g.into_unlocked_by_caller());
@@ -167,6 +178,10 @@ impl<T: Task> Side<'_, '_, T> {
                     p.status
                         .safelock_relock(p.input.proc_lock(), ERTS_PROC_LOCK_STATUS);
                 }
+                if locks & ERTS_PROC_LOCK_TRACE != 0 {
+                    p.trace_msg_q
+                        .safelock_relock(p.input.proc_lock(), ERTS_PROC_LOCK_TRACE);
+                }
             }
             Side::Other(held) => held.lock(locks),
         }
@@ -175,6 +190,10 @@ impl<T: Task> Side<'_, '_, T> {
     fn unlock(&mut self, locks: ErtsProcLocks) {
         match self {
             Side::CurrentProcess(p) => {
+                if locks & ERTS_PROC_LOCK_TRACE != 0 {
+                    p.trace_msg_q
+                        .safelock_unlock(p.input.proc_lock(), ERTS_PROC_LOCK_TRACE);
+                }
                 if locks & ERTS_PROC_LOCK_STATUS != 0 {
                     p.status
                         .safelock_unlock(p.input.proc_lock(), ERTS_PROC_LOCK_STATUS);
@@ -434,18 +453,32 @@ impl<T: Task> RunCtx<'_, T> {
         self.proc.erts_set_sensitive(on, sensitive)
     }
 
-    /// See [`Process::erts_change_tracee`].
+    /// Adjust this process's tracee refs with MAIN already held by the running process.
     pub fn erts_change_tracee<R>(
         &self,
         sensitive: u32,
         change: impl FnOnce(&mut crate::ErtsTracerRefs<T::Message>) -> R,
     ) -> R {
-        self.proc.erts_change_tracee(sensitive, change)
+        self.proc.change_own_tracee(sensitive, change)
     }
 
-    /// See [`Process::erts_tracee`].
-    pub fn erts_tracee(&self) -> ProcLockGuard<'_, crate::ErtsTracerRefs<T::Message>> {
-        self.proc.erts_tracee()
+    /// Adjust the tracee refs under ALL, using `erts_pid2proc_opt` to order the locks.
+    // Port of erts/emulator/beam/erl_bif_trace.c:1004 (erts_internal_trace_3), OTP-29.1.1.
+    pub fn erts_change_proc_tracee<R>(
+        &mut self,
+        pid: Pid,
+        sensitive: u32,
+        change: impl FnOnce(&mut crate::ErtsTracerRefs<T::Message>) -> R,
+    ) -> Result<R, Pid2ProcError> {
+        erts_pid2proc_opt(
+            self.esdp,
+            self.proc,
+            ERTS_PROC_LOCK_MAIN,
+            pid,
+            ERTS_PROC_LOCKS_ALL,
+            0,
+            |_, target, _| target.change_tracee_locked(sensitive, change),
+        )
     }
 }
 
@@ -496,63 +529,31 @@ impl<T: Task> Process<T> {
     pub fn erts_set_sensitive(&self, on: bool, sensitive: u32) {
         #[cfg(debug_assertions)]
         assert!(self.cell.is_owned(), "written under the main lock");
-        let refs = self.lock_trace();
-        let flags = if on {
-            sensitive
-        } else {
-            sum_tracer_refs(&refs)
-        };
-        self.trace_flags.store(flags, Ordering::Release);
+        let mut held = ProcLocksHeld::new(self);
+        held.lock(ERTS_PROC_LOCKS_ALL_MINOR);
+        self.set_tracee_sensitive_locked(on, sensitive);
+        held.unlock(ERTS_PROC_LOCKS_ALL_MINOR);
     }
 
     /// Change the tracer references of the process this context acts as and publish
     /// `ERTS_P_ALL_TRACE_FLAGS(p) = erts_sum_all_trace_flags(&p->common)`. erts does both with
-    /// ERTS_PROC_LOCKS_ALL held: here the main lock of the context and ERTS_PROC_LOCK_TRACE.
+    /// ERTS_PROC_LOCKS_ALL held: MAIN from the caller and the remaining process locks here.
     /// A sensitive process (`sensitive` set in the summary) keeps the summary `sensitive`.
     // Port of erts/emulator/beam/erl_trace.c:3680-3830 (new_tracer_ref, delete_tracer_ref,
     // erts_change_proc_trace_session_flags, erts_sum_all_trace_flags), OTP-29.1.1.
-    pub fn erts_change_tracee<R>(
+    pub(crate) fn change_own_tracee<R>(
         &self,
         sensitive: u32,
         change: impl FnOnce(&mut crate::ErtsTracerRefs<T::Message>) -> R,
     ) -> R {
         #[cfg(debug_assertions)]
         assert!(self.cell.is_owned(), "written under the main lock");
-        change_tracee(&self.shared, sensitive, change)
+        let mut held = ProcLocksHeld::new(self);
+        held.lock(ERTS_PROC_LOCKS_ALL_MINOR);
+        let result = self.change_tracee_locked(sensitive, change);
+        held.unlock(ERTS_PROC_LOCKS_ALL_MINOR);
+        result
     }
-
-    /// The tracer references of the process this context acts as (under ERTS_PROC_LOCK_TRACE).
-    // Port of erts/emulator/beam/erl_trace.c:3637 (get_tracer_ref), OTP-29.1.1.
-    pub fn erts_tracee(&self) -> ProcLockGuard<'_, crate::ErtsTracerRefs<T::Message>> {
-        self.lock_trace()
-    }
-}
-
-/// Apply `change` to `p`'s tracer references under ERTS_PROC_LOCK_TRACE, drop the references
-/// left without flags (delete_tracer_ref) and publish the summary word.
-pub(crate) fn change_tracee<M: crate::SignalMessage, R>(
-    p: &crate::ProcShared<M>,
-    sensitive: u32,
-    change: impl FnOnce(&mut crate::ErtsTracerRefs<M>) -> R,
-) -> R {
-    let mut refs = p.lock_trace();
-    let result = change(&mut refs);
-    refs.retain(|r| r.flags != 0);
-    let all = p.trace_flags.load(Ordering::Acquire);
-    let flags = if all & sensitive != 0 {
-        sensitive
-    } else {
-        sum_tracer_refs(&refs)
-    };
-    p.trace_flags.store(flags, Ordering::Release);
-    result
-}
-
-/// `erts_sum_all_trace_flags` of a non-sensitive process: the flags of its references.
-// Port of erts/emulator/beam/erl_trace.c:3792-3810 (erts_sum_all_trace_flags), OTP-29.1.1.
-fn sum_tracer_refs<Tr, Session>(refs: &[crate::ErtsTracerRef<Tr, Session>]) -> u32 {
-    let all = refs.iter().fold(0u64, |all, r| all | r.flags);
-    u32::try_from(all).expect("trace flags are F_TRACE_FLAG bits below 32")
 }
 
 #[cfg(test)]
@@ -581,6 +582,7 @@ mod tests {
     );
 
     enum Role {
+        Idle,
         /// Runs one slice holding its main lock until the locker's try-lock has come back.
         Holder(Sender<()>),
         /// Locks the holder while it runs.
@@ -606,6 +608,7 @@ mod tests {
             {
                 let this = c_p.task();
                 match &this.role {
+                    Role::Idle => {}
                     Role::Holder(started) => {
                         let _ = started.send(());
                         // The slice lasts until the locker has tried the lock (bounded, so a
@@ -643,15 +646,15 @@ mod tests {
                             0,
                             |task, target, locks| {
                                 assert_eq!(locks, ERTS_PROC_LOCKS_ALL);
+                                assert_eq!(
+                                    target.input.proc_lock().flags_read() & ERTS_PROC_LOCK_TRACE,
+                                    ERTS_PROC_LOCK_TRACE
+                                );
                                 assert_eq!(target.pid(), *holder);
                                 assert!(task.is_some());
                                 seen_done = shared.holder_done.load(Ordering::SeqCst);
-                                target.erts_change_tracee(1 << 3, |refs| {
-                                    refs.push(crate::ErtsTracerRef {
-                                        session: std::sync::Arc::new(0u64),
-                                        flags: 0x105,
-                                        tracer: Default::default(),
-                                    })
+                                target.change_tracee_locked(1 << 3, |refs| {
+                                    refs.insert(std::sync::Arc::new(0u64), 0x105, ())
                                 });
                                 flags = target.erts_trace_flags();
                             },
@@ -734,5 +737,98 @@ mod tests {
             "the main lock was taken only after the holder's slice ended"
         );
         assert_eq!(flags, 0x105);
+    }
+
+    #[test]
+    fn trace_nif_messages_wait_behind_an_existing_receiver_queue() {
+        let scheduler = Arc::new(crate::start_scheduler(Config {
+            workers: 1,
+            max_processes: 8,
+            ..Config::default()
+        }));
+        let shared = Arc::new(Shared {
+            holder_done: AtomicBool::new(false),
+            tried: AtomicBool::new(false),
+        });
+        let spawn = || {
+            scheduler
+                .spawn_unscheduled_handle(
+                    Probe {
+                        id: 0,
+                        role: Role::Idle,
+                        shared: shared.clone(),
+                    },
+                    crate::Priority::Normal,
+                )
+                .unwrap()
+        };
+        let tracee = spawn();
+        let receiver = spawn();
+        let tracee_proc = scheduler.inner.table.lookup(tracee.pid()).unwrap();
+        let receiver_proc = scheduler.inner.table.lookup(receiver.pid()).unwrap();
+
+        let msgq = receiver_proc.input.erts_proc_lock_msgq();
+        assert!(scheduler.enif_send_trace(
+            &tracee_proc,
+            Some(tracee.pid()),
+            receiver.pid(),
+            || Some(())
+        ));
+        assert!(msgq.is_empty());
+        drop(msgq);
+        assert!(scheduler.enif_send_trace(&tracee_proc, None, receiver.pid(), || Some(())));
+        assert!(receiver_proc.input.erts_proc_lock_msgq().is_empty());
+
+        assert_eq!(scheduler.inner.flush_trace_messages(&tracee_proc, None), 3);
+        let mut msgq = receiver_proc.input.erts_proc_lock_msgq();
+        assert_eq!(msgq.pop_front_signal().unwrap().from(), tracee.pid().into());
+        assert_eq!(
+            msgq.pop_front_signal().unwrap().from(),
+            arinsal_term::Term::atom(arinsal_term::atoms::UNDEFINED)
+        );
+        assert!(msgq.is_empty());
+        assert!(tracee_proc.lock_trace().is_empty());
+        drop(msgq);
+
+        let tracee_pid = tracee.pid();
+        let receiver_pid = receiver.pid();
+        let sending_scheduler = Arc::clone(&scheduler);
+        let (result, received) = channel();
+        scheduler.erts_schedule_misc_aux_work(1, move || {
+            let inner = &sending_scheduler.inner;
+            let tracee = inner.table.lookup(tracee_pid).unwrap();
+            let receiver = inner.table.lookup(receiver_pid).unwrap();
+            crate::hold_pending_signal(
+                inner,
+                None,
+                receiver_pid,
+                crate::plain_event_node(
+                    tracee_pid.into(),
+                    crate::Payload::Signal(crate::Signal::Monitor { half: () }),
+                ),
+            );
+            assert!(sending_scheduler.enif_send_trace(
+                &tracee,
+                Some(tracee_pid),
+                receiver_pid,
+                || {
+                    // The receiver exits between the initial lookup and enqueue.
+                    receiver
+                        .input
+                        .state()
+                        .fetch_or(psflg::EXITING, Ordering::Relaxed);
+                    Some(())
+                },
+            ));
+            let pending = crate::with_pending_slot::<Probe, _>(None, |slot| {
+                slot.take_for(receiver_pid.word())
+            })
+            .flatten();
+            result.send(pending.unwrap().from()).unwrap();
+        });
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(30)).unwrap(),
+            arinsal_term::Term::from(tracee_pid)
+        );
     }
 }

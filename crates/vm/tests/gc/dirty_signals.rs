@@ -73,15 +73,21 @@ static ERL_NIF_TERM tracer_enabled(ErlNifEnv* env, int argc, const ERL_NIF_TERM 
 static ERL_NIF_TERM tracer_trace(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
     ErlNifPid to;
     (void)argc;
-    if (enif_get_local_pid(env, argv[1], &to))
-        enif_send(env, &to, NULL,
-                  enif_make_tuple4(env, enif_make_atom(env, "module_trace"), argv[2], argv[0],
-                                   argv[3]));
+    if (enif_get_local_pid(env, argv[1], &to)) {
+        ERL_NIF_TERM message =
+            enif_make_tuple4(env, enif_make_atom(env, "module_trace"), argv[2], argv[0], argv[3]);
+        enif_send(env, &to, NULL, enif_make_tuple2(env, message, enif_make_atom(env, "copied")));
+        ErlNifEnv* msg_env = enif_alloc_env();
+        ERL_NIF_TERM transferred = enif_make_tuple2(msg_env, enif_make_copy(msg_env, message),
+                                                    enif_make_atom(msg_env, "transferred"));
+        enif_send(env, &to, msg_env, transferred);
+        enif_free_env(msg_env);
+    }
     return enif_make_atom(env, "ok");
 }
 static ErlNifFunc funcs[] = {
     {"enabled", 3, tracer_enabled},
-    {"trace", 5, tracer_trace},
+    {"trace", 5, tracer_trace, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"cpu_build_sleep", 2, build_sleep, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"io_build_sleep", 2, build_sleep, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"cpu_alive_wait", 2, alive_wait, ERL_NIF_DIRTY_JOB_CPU_BOUND},
@@ -119,7 +125,7 @@ run(Path, Case) ->
         queued_status -> queued_status(fun cpu_sleep/1);
         converted -> {converted(Cpu), converted(Io)};
         module_traced ->
-            {module_traced(fun cpu_build_sleep/2), module_traced(fun io_build_sleep/2)}
+            {module_traced(fun cpu_build_sleep/2), module_traced(fun io_build_sleep/2), module_call_traced()}
     end.
 
 start(Sleep) -> start(Sleep, fun() -> ok end).
@@ -336,13 +342,26 @@ module_traced(Build) ->
     1 = erlang:trace(P, true, ['receive', {tracer, dirty_signals, Me}]),
     P ! hello,
     M = monitor(process, P),
-    Event = receive {module_trace, P, 'receive', hello} -> event
-            after 60000 -> no_event
-            end,
+    Events = [receive {{module_trace, P, 'receive', hello}, Type} -> Type
+              after 60000 -> no_event end || _ <- [1,2]],
     receive
-        {done, P, Intact} -> demonitor(M, [flush]), {Event, Intact}
-    after 60000 -> {Event, timeout}
+        {done, P, Intact} -> demonitor(M, [flush]), {Events, Intact}
+    after 60000 -> {Events, timeout}
     end.
+
+%% The same tracer callback runs synchronously on the calling process, even though its
+%% ordinary Erlang entry is declared as a dirty NIF.
+module_call_traced() ->
+    Parent = self(),
+    Pid = spawn(fun() -> receive go -> Parent ! {done, self(), traced_call(hello)} end end),
+    1 = erlang:trace(Pid, true, [call, {tracer, dirty_signals, Parent}]),
+    1 = erlang:trace_pattern({dirty_signals, traced_call, 1}, true, [local]),
+    Pid ! go,
+    Events = [receive {{module_trace, Pid, call, {dirty_signals, traced_call, [hello]}}, Type} -> Type
+              after 60000 -> no_event end || _ <- [1,2]],
+    receive {done, Pid, Value} -> {Events, Value} after 60000 -> {Events, timeout} end.
+
+traced_call(Value) -> Value.
 
 down_check(M, Tag) ->
     fun() -> receive {Tag, M, process, From, Why} -> {name_or_pid(From), Why} after 60000 -> timeout end end.
@@ -446,10 +465,10 @@ fn signals_to_long_dirty_nifs_are_handled_while_they_run() {
             Ok(result) => result.term,
             Err(error) => panic!("{module}:run({case}) failed on Arinsal: {error}"),
         };
-        assert_eq!(actual, expected, "{module}:run({case})");
+        similar_asserts::assert_eq!(actual, expected, "{module}:run({case})");
         if case == "queued_status" {
             // The sampled process must have been seen queued, not after its NIF ran.
-            assert_eq!(
+            similar_asserts::assert_eq!(
                 actual,
                 OwnedTerm::Atom("runnable".into()),
                 "queued status on OTP and Arinsal"

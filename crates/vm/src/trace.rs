@@ -516,7 +516,8 @@ impl arinsal_ets::match_spec::MatchContext for CallMatchContext {
 
 /// `ErtsTracerRef` of a process or port in this runtime.
 pub(crate) type TracerRef = arinsal_sched::ErtsTracerRef<Tracer, raw::SessionPointer>;
-type TracerRefSnapshot = arinsal_sched::ErtsTracerRef<Tracer, raw::SessionRef>;
+pub(crate) type TracerRefs = arinsal_sched::ErtsTracee<Tracer, raw::SessionPointer>;
+type TracerRefSnapshot = arinsal_sched::TracerRefSnapshot<Tracer, raw::SessionRef>;
 
 /// `ERTS_P_ALL_TRACE_FLAGS(p)`: the trace flags summary word of `pid`, read without a lock.
 /// The process itself reads it through its own struct, others through the process table.
@@ -586,13 +587,9 @@ fn tracee_refs(process: &Process, pid: Pid) -> Vec<TracerRefSnapshot> {
         return Vec::new();
     }
     if process.self_pid() == Some(pid) {
-        return process.signal_probe().map_or_else(Vec::new, |probe| {
-            probe
-                .erts_tracee()
-                .iter()
-                .filter_map(snapshot_tracee_ref)
-                .collect()
-        });
+        return process
+            .signal_probe()
+            .map_or_else(Vec::new, |probe| probe.erts_tracee());
     }
     process
         .runtime
@@ -636,42 +633,21 @@ fn enabled_tracee_refs(process: &Process, pid: Pid) -> Vec<TracerRefSnapshot> {
         trace_session_alive(tracer_ref) && tracer_exists(process, &tracer_ref.tracer)
     });
     if !dead.is_empty() && process.self_pid() == Some(pid) {
-        change_tracee(process, pid, |refs| {
-            refs.retain(|tracer_ref| {
-                !dead
-                    .iter()
-                    .any(|gone| trace_ref_session_key(gone) == trace_ref_session_key(tracer_ref))
+        arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
+            arinsal_sched::RunCtx::with_current(esdp, |ctx| {
+                if ctx.pid() == pid {
+                    change_own_tracee(ctx, |refs| {
+                        refs.retain(|reference| {
+                            !dead
+                                .iter()
+                                .any(|gone| gone.session.key() == reference.session.key())
+                        });
+                    });
+                }
             });
         });
     }
     live
-}
-
-/// Run `change` on the tracer references of `pid` and publish the summary word; `None` when no
-/// process has that pid. References left without flags are deleted.
-// Port of erts/emulator/beam/erl_trace.c:3680-3830 (new_tracer_ref, delete_tracer_ref,
-// erts_sum_all_trace_flags), OTP-29.1.1.
-fn change_tracee<R>(
-    process: &Process,
-    pid: Pid,
-    change: impl FnOnce(&mut Vec<TracerRef>) -> R,
-) -> Option<R> {
-    let counted = |refs: &mut Vec<TracerRef>| {
-        let out = change(refs);
-        refs.retain(|tracer_ref| tracer_ref.flags != 0);
-        out
-    };
-    if process.self_pid() == Some(pid)
-        && let Some(probe) = process.signal_probe()
-    {
-        Some(probe.erts_change_tracee(F_SENSITIVE, counted))
-    } else {
-        process
-            .runtime
-            .scheduler()
-            .ok()
-            .and_then(|scheduler| scheduler.erts_proc_change_tracee(pid, F_SENSITIVE, counted))
-    }
 }
 
 /// `change` on the tracer references of `pid` with `ERTS_PROC_LOCKS_ALL` of it taken in erts lock
@@ -681,28 +657,17 @@ fn change_tracee<R>(
 fn change_tracee_locked<R>(
     ctx: &mut RunCtx<'_, crate::Process>,
     pid: Pid,
-    change: impl FnOnce(&mut Vec<TracerRef>) -> R,
+    change: impl FnOnce(&mut TracerRefs) -> R,
 ) -> Option<R> {
-    ctx.erts_pid2proc_opt(
-        arinsal_sched::ERTS_PROC_LOCK_MAIN,
-        pid,
-        arinsal_sched::ERTS_PROC_LOCKS_ALL,
-        0,
-        |_task, tracee| change_own_tracee(tracee, change),
-    )
-    .ok()
+    ctx.erts_change_proc_tracee(pid, F_SENSITIVE, change).ok()
 }
 
 /// The same change on the process the context acts as.
 fn change_own_tracee<R>(
     ctx: &RunCtx<'_, crate::Process>,
-    change: impl FnOnce(&mut Vec<TracerRef>) -> R,
+    change: impl FnOnce(&mut TracerRefs) -> R,
 ) -> R {
-    ctx.erts_change_tracee(F_SENSITIVE, |refs| {
-        let out = change(refs);
-        refs.retain(|tracer_ref| tracer_ref.flags != 0);
-        out
-    })
+    ctx.erts_change_tracee(F_SENSITIVE, change)
 }
 
 /// `get_tracer_ref` list of a port (`prt->common.tracee.first_ref`), read under its trace lock.
@@ -723,11 +688,7 @@ fn port_tracee_refs(runtime: &crate::process::Runtime, port: Term) -> Vec<Tracer
 
 /// Take a counted session reference while a process or port tracee lock protects the raw link.
 fn snapshot_tracee_ref(reference: &TracerRef) -> Option<TracerRefSnapshot> {
-    Some(TracerRefSnapshot {
-        session: reference.session.reference()?,
-        flags: reference.flags,
-        tracer: reference.tracer.clone(),
-    })
+    Some(reference.snapshot(reference.session.reference()?))
 }
 
 /// Change the tracer references of a port, drop the ones left without flags and publish the
@@ -737,13 +698,13 @@ fn snapshot_tracee_ref(reference: &TracerRef) -> Option<TracerRefSnapshot> {
 fn change_port_tracee<R>(
     runtime: &crate::process::Runtime,
     port: Term,
-    change: impl FnOnce(&mut Vec<TracerRef>) -> R,
+    change: impl FnOnce(&mut TracerRefs) -> R,
 ) -> Option<R> {
     runtime.ports.with(port, |handle| {
         let mut refs = handle.tracee.lock();
         let out = change(&mut refs);
-        refs.retain(|tracer_ref| tracer_ref.flags != 0);
-        let all = refs.iter().fold(0u64, |all, r| all | r.flags);
+        refs.retain(|tracer_ref| tracer_ref.flags() != 0);
+        let all = refs.iter().fold(0u64, |all, r| all | r.flags());
         handle.trace_flags.store(
             u32::try_from(all).expect("trace flags are F_TRACE_FLAG bits below 32"),
             Ordering::Release,
@@ -1034,34 +995,7 @@ impl ErtsTraceSession {
     }
 }
 
-trait TraceSessionLink {
-    fn key(&self) -> u64;
-    fn is_alive(&self) -> bool;
-}
-
-impl TraceSessionLink for raw::SessionPointer {
-    fn key(&self) -> u64 {
-        self.key()
-    }
-
-    fn is_alive(&self) -> bool {
-        self.is_alive()
-    }
-}
-
-impl TraceSessionLink for raw::SessionRef {
-    fn key(&self) -> u64 {
-        self.key()
-    }
-
-    fn is_alive(&self) -> bool {
-        self.is_alive()
-    }
-}
-
-fn trace_ref_session_key<S: TraceSessionLink>(
-    reference: &arinsal_sched::ErtsTracerRef<Tracer, S>,
-) -> u64 {
+fn trace_ref_session_key(reference: &TracerRefSnapshot) -> u64 {
     reference.session.key()
 }
 
@@ -1069,9 +1003,7 @@ fn same_trace_session(reference: &TracerRef, session: &ErtsTraceSession) -> bool
     reference.session.same(session)
 }
 
-fn trace_session_alive<S: TraceSessionLink>(
-    reference: &arinsal_sched::ErtsTracerRef<Tracer, S>,
-) -> bool {
+fn trace_session_alive(reference: &TracerRefSnapshot) -> bool {
     reference.session.is_alive()
 }
 
@@ -1167,7 +1099,7 @@ pub(crate) fn handle_trace_clean_rpc(
 // Port of erts/emulator/beam/erl_trace.c:3746-3765 (delete_unalive_trace_refs), OTP-29.1.1.
 pub(crate) fn delete_unalive_port_refs(runtime: &crate::process::Runtime, port: Term) {
     change_port_tracee(runtime, port, |refs| {
-        refs.retain(trace_session_alive);
+        refs.retain(|reference| reference.session.is_alive());
     });
 }
 
@@ -1309,21 +1241,18 @@ pub(crate) fn start_trace(
     let Some(session_ref) = session_object_for_process(process, session) else {
         return false;
     };
-    ctx.erts_pid2proc_opt(
-        arinsal_sched::ERTS_PROC_LOCK_MAIN,
-        pid,
-        arinsal_sched::ERTS_PROC_LOCKS_ALL,
-        0,
-        |_task, tracee| {
-            if how_on && traced_by_other(process, session, pid, tracer) {
-                return false;
-            }
-            change_own_tracee(tracee, |refs| {
-                apply_session_change(refs, session_ref.get(), how_on, flags, tracer)
-            });
-            true
-        },
-    )
+    change_tracee_locked(ctx, pid, |refs| {
+        if how_on
+            && let Some(reference) = refs
+                .iter()
+                .find(|reference| reference.session.key() == session && reference.flags() != 0)
+            && traced_by_other(process, pid, &reference.tracer, tracer)
+        {
+            return false;
+        }
+        apply_session_change(refs, session_ref.get(), how_on, flags, tracer);
+        true
+    })
     // A pid that exited meanwhile is left untraced, as `configure_session` does.
     .unwrap_or(true)
 }
@@ -1332,38 +1261,26 @@ pub(crate) fn start_trace(
 /// before and whether the session still traces. A new reference goes first.
 // Port of erts/emulator/beam/erl_trace.c:3680-3830, OTP-29.1.1.
 fn apply_session_change(
-    refs: &mut Vec<TracerRef>,
+    refs: &mut TracerRefs,
     session: &ErtsTraceSession,
     how_on: bool,
     flags: u64,
     tracer: &Tracer,
 ) -> (u64, bool) {
-    let at = refs
-        .iter()
-        .position(|reference| same_trace_session(reference, session));
-    let before = at.map_or(0, |at| refs[at].flags);
-    if how_on {
-        match at {
-            Some(at) => {
-                refs[at].flags |= flags;
-                refs[at].tracer = tracer.clone();
-            }
-            None => refs.insert(
-                0,
-                TracerRef {
-                    session: trace_ref_session(session),
-                    flags,
-                    tracer: tracer.clone(),
-                },
-            ),
+    if let Some(reference) = refs.find_mut(|reference| same_trace_session(reference, session)) {
+        let before = reference.flags();
+        if how_on {
+            reference.set_flags(before | flags);
+            reference.tracer = tracer.clone();
+        } else {
+            reference.set_flags(before & !flags);
         }
-    } else if let Some(at) = at {
-        refs[at].flags &= !flags;
+        return (before, reference.flags() != 0);
     }
-    let traced = refs
-        .iter()
-        .any(|reference| same_trace_session(reference, session) && reference.flags != 0);
-    (before, traced)
+    if how_on {
+        refs.insert(trace_ref_session(session), flags, tracer.clone());
+    }
+    (0, how_on && flags != 0)
 }
 
 /// Configure flags on a port in one trace session.
@@ -1457,7 +1374,7 @@ fn live_port_entry(process: &Process, session: u64, port: Term) -> Option<Entry>
         });
     }
     change_port_tracee(runtime, port, |refs| {
-        refs.retain(|tracer_ref| trace_ref_session_key(tracer_ref) != session);
+        refs.retain(|tracer_ref| tracer_ref.session.key() != session);
     });
     None
 }
@@ -1521,7 +1438,9 @@ pub(crate) fn emit_port_event_scoped(
     let entries = port_handle
         .tracee
         .lock()
-        .clone()
+        .iter()
+        .filter_map(snapshot_tracee_ref)
+        .collect::<Vec<_>>()
         .into_iter()
         .filter(|tracer_ref| tracer_ref.flags & class != 0)
         .map(|tracer_ref| {
@@ -1614,16 +1533,16 @@ pub(crate) fn emit_port_event_scoped(
     }
 }
 
-/// Emit a process trace event whose cause is a port operation rather than a process instruction.
-pub(crate) fn emit_external_process_event(
+/// Emit a trace event while the tracee's process heap belongs to a different scheduler.
+fn emit_external_process_event(
     runtime: &crate::process::Runtime,
     subject: Pid,
     class: u64,
     name: &str,
     fields: &[Term],
-) -> bool {
+) {
     let Ok(scheduler) = runtime.scheduler() else {
-        return false;
+        return;
     };
     // The caller holds no context of the tracee: the summary word first, then the references
     // under the tracee's trace lock.
@@ -1631,54 +1550,29 @@ pub(crate) fn emit_external_process_event(
         .erts_proc_trace_flags(subject)
         .is_none_or(|word| word & F_SENSITIVE != 0 || u64::from(word) & class == 0)
     {
-        return false;
+        return;
     }
-    let entries = scheduler
-        .erts_proc_tracee(subject)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|tracer_ref| tracer_ref.flags & class != 0)
-        .map(|tracer_ref| Entry {
-            flags: tracer_ref.flags,
-            tracer: tracer_ref.tracer,
-        })
-        .collect::<Vec<_>>();
-    let Some(subject_term) = subject.to_term() else {
-        return false;
-    };
-    let mut traced = false;
-    for entry in entries {
-        let Tracer::Pid(tracer) = entry.tracer else {
-            continue;
-        };
-        if tracer == subject {
-            continue;
-        }
-        let mut heap = VecHeap::new();
-        let mut values = Vec::with_capacity(fields.len() + 3);
-        values.extend([
-            Term::atom(arinsal_term::atoms::TRACE),
-            subject_term,
-            crate::atom_cache::put(name),
-        ]);
-        let Ok(fields) = fields
+    scheduler.with_proc_lookup(subject, |tracee| {
+        let references = scheduler.erts_proc_tracee(subject).unwrap_or_default();
+        for reference in references
             .iter()
-            .map(|field| copy_term(*field, &mut heap))
-            .collect::<Result<Vec<_>, _>>()
-        else {
-            continue;
-        };
-        values.extend(fields);
-        let Ok(event) = TermBuilder::new(&mut heap).tuple(&values) else {
-            continue;
-        };
-        let Ok(message) = Message::copy_from(event) else {
-            continue;
-        };
-        let _ = scheduler.send(subject, tracer, message);
-        traced = true;
-    }
-    traced
+            .filter(|reference| reference.flags & class != 0)
+        {
+            send_to_tracer_nif(
+                None,
+                Some(tracee),
+                &reference.tracer,
+                TraceEvent {
+                    class,
+                    flags: reference.flags,
+                    tracee: subject.into(),
+                    name,
+                    fields,
+                    extra: None,
+                },
+            );
+        }
+    });
 }
 
 pub(crate) fn traced_port_by_other(
@@ -1777,19 +1671,8 @@ pub(crate) fn port_session_refs(process: &Process, port: Term) -> Vec<(String, i
 
 /// Whether `pid` is already traced in `session` by a live tracer other than `tracer`.
 // Port of erts/emulator/beam/erl_bif_trace.c:853-863 (start_trace), OTP-29.1.1.
-pub(crate) fn traced_by_other(
-    process: &mut Process,
-    session: u64,
-    pid: Pid,
-    tracer: &Tracer,
-) -> bool {
-    let current = tracee_ref(process, session, pid)
-        .filter(|tracer_ref| tracer_ref.flags != 0)
-        .map(|tracer_ref| tracer_ref.tracer);
-    let Some(current) = current else {
-        return false;
-    };
-    let same = match (&current, tracer) {
+fn traced_by_other(process: &Process, pid: Pid, current: &Tracer, tracer: &Tracer) -> bool {
+    let same = match (current, tracer) {
         (Tracer::Default, Tracer::Default) => true,
         (Tracer::Pid(a), Tracer::Pid(b)) => a == b,
         (Tracer::Port(a), Tracer::Port(b)) => a == b,
@@ -1811,9 +1694,9 @@ pub(crate) fn traced_by_other(
         Tracer::Default => false,
         Tracer::Pid(tracer) => runtime
             .scheduler()
-            .is_ok_and(|scheduler| scheduler.lookup(tracer)),
-        Tracer::Port(id) => runtime.ports.contains(id),
-        Tracer::Module { module, state } => module_tracer_alive(&module, &state, pid.to_term()),
+            .is_ok_and(|scheduler| scheduler.lookup(*tracer)),
+        Tracer::Port(id) => runtime.ports.contains(*id),
+        Tracer::Module { module, state } => module_tracer_alive(module, state, pid.to_term()),
     }
 }
 
@@ -1829,6 +1712,7 @@ fn module_tracer_alive(module: &str, state: &OwnedTerm, tracee: Option<Term>) ->
         return false;
     };
     let result = crate::natives::nif::invoke_tracer(
+        None,
         None,
         module,
         "enabled",
@@ -1852,16 +1736,9 @@ fn replace_session_flags(
         return;
     };
     let _ = change_tracee_locked(ctx, pid, |refs| {
-        refs.retain(|r| trace_ref_session_key(r) != session);
+        refs.retain(|r| r.session.key() != session);
         if flags != 0 {
-            refs.insert(
-                0,
-                TracerRef {
-                    session: trace_ref_session(session_ref.get()),
-                    flags,
-                    tracer: tracer.clone(),
-                },
-            );
+            refs.insert(trace_ref_session(session_ref.get()), flags, tracer.clone());
         }
     });
 }
@@ -1974,13 +1851,10 @@ fn set_session_flags(
     tracer: Option<Tracer>,
 ) -> bool {
     change_tracee_locked(ctx, pid, |refs| {
-        let Some(tracer_ref) = refs
-            .iter_mut()
-            .find(|reference| trace_ref_session_key(reference) == session)
-        else {
+        let Some(tracer_ref) = refs.find_mut(|reference| reference.session.key() == session) else {
             return false;
         };
-        tracer_ref.flags = (tracer_ref.flags & !clear) | set;
+        tracer_ref.set_flags((tracer_ref.flags() & !clear) | set);
         if let Some(tracer) = tracer {
             tracer_ref.tracer = tracer;
         }
@@ -2163,17 +2037,15 @@ fn apply_match_trace_action(
 }
 
 // Port of erts/emulator/beam/erl_db_util.c:3007-3018 (matchSilent), OTP-29.1.1.
-fn set_session_silent(process: &Process, session: u64, pid: Pid, silent: bool) {
-    let _ = change_tracee(process, pid, |refs| {
-        if let Some(tracer_ref) = refs
-            .iter_mut()
-            .find(|reference| trace_ref_session_key(reference) == session)
-        {
-            if silent {
-                tracer_ref.flags |= SILENT;
+fn set_session_silent(ctx: &RunCtx<'_, crate::Process>, session: u64, silent: bool) {
+    change_own_tracee(ctx, |refs| {
+        if let Some(reference) = refs.find_mut(|reference| reference.session.key() == session) {
+            let flags = reference.flags();
+            reference.set_flags(if silent {
+                flags | SILENT
             } else {
-                tracer_ref.flags &= !SILENT;
-            }
+                flags & !SILENT
+            });
         }
     });
 }
@@ -2259,18 +2131,7 @@ pub(crate) fn delete_unalive_refs(ctx: &RunCtx<'_, crate::Process>, _process: &P
 /// `delete_all_trace_refs` of the exiting process the context acts as.
 // Port of erts/emulator/beam/erl_trace.c:3774 (delete_all_trace_refs), OTP-29.1.1.
 pub(crate) fn clear(ctx: &RunCtx<'_, crate::Process>) {
-    change_own_tracee(ctx, Vec::clear);
-}
-
-/// Keep only the `exiting` flag of an exiting process's trace entries, so its scheduling
-/// events stay visible until `out_exited` while all other events stop at exit.
-// Port of erts/emulator/beam/erl_process.c:14784 (delete_all_trace_refs after out_exited), OTP-29.1.1.
-pub(crate) fn retain_exiting(ctx: &RunCtx<'_, crate::Process>) {
-    change_own_tracee(ctx, |refs| {
-        for tracer_ref in refs.iter_mut() {
-            tracer_ref.flags &= EXITING;
-        }
-    });
+    change_own_tracee(ctx, TracerRefs::clear);
 }
 
 /// Port of erts/emulator/beam/beam_bp.c:1115-1285 (generic entry breakpoint), OTP-29.1.1.
@@ -2369,7 +2230,7 @@ fn run_call_match(
         local.commit(process);
     }
     if let Some(silent) = context.silent.get() {
-        set_session_silent(process, session, ctx.pid(), silent);
+        set_session_silent(ctx, session, silent);
     }
     // Port of erts/emulator/beam/erl_trace.c:1293-1297 (erts_call_trace), OTP-29.1.1.
     // A false result (`{message,false}`) only drops the call message;
@@ -2487,7 +2348,7 @@ fn call_event_scope(
             && let Some(meta) = hit.meta_tracer.as_ref()
             // Port of erts/emulator/beam/erl_trace.c:1211-1240 (erts_call_trace, meta branch),
             // OTP-29.1.1: `remove` clears the meta tracer of the breakpoint.
-            && module_call_enabled(&meta.tracer(), pid).unwrap_or_else(|| {
+            && tracer_call_enabled(&meta.tracer(), pid).unwrap_or_else(|| {
                 meta.clear();
                 false
             })
@@ -2605,7 +2466,7 @@ fn session_call_enabled(
     let Some(tracer) = tracer else {
         return false;
     };
-    match module_call_enabled(&tracer, pid) {
+    match tracer_call_enabled(&tracer, pid) {
         Some(enabled) => enabled,
         None => {
             // The tracee is the current process, so the tracer is removed right away.
@@ -2618,15 +2479,12 @@ fn session_call_enabled(
 /// `Some(enabled)` for the call event of `pid`, or `None` when a tracer module answers
 /// `trace_status` with `remove` (or no longer has its NIFs).
 // Port of erts/emulator/beam/erl_trace.c:3270-3303 (call_enabled_tracer), OTP-29.1.1.
-fn module_call_enabled(tracer: &Tracer, pid: Pid) -> Option<bool> {
-    let Tracer::Module { module, state, .. } = tracer else {
-        return Some(true);
-    };
+fn tracer_call_enabled(tracer: &Tracer, pid: Pid) -> Option<bool> {
     let mut scratch = VecHeap::new();
-    let (Some(tracee), Ok(state)) = (pid.to_term(), from_owned(state, &mut scratch)) else {
-        return Some(false);
-    };
+    let (module, state) = tracer_nif_state(tracer, &mut scratch)?;
+    let tracee = Term::from(pid);
     let status = crate::natives::nif::invoke_tracer(
+        None,
         None,
         module,
         "enabled",
@@ -2637,6 +2495,7 @@ fn module_call_enabled(tracer: &Tracer, pid: Pid) -> Option<bool> {
         return None;
     }
     let call = crate::natives::nif::invoke_tracer(
+        None,
         None,
         module,
         "enabled",
@@ -2673,117 +2532,23 @@ fn emit_meta_call_event(
     extra: Option<Term>,
 ) -> Result<(), VmError> {
     let mfa = call_mfa_term(process, module, function, args, false)?;
-    emit_meta(process, ctx, meta, "call", &[mfa], extra, true);
-    Ok(())
-}
-
-/// Send a trace event of the traced process to a meta tracer.
-#[allow(clippy::too_many_arguments)] // The event and its meta tracer are separate inputs.
-fn emit_meta(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    meta: &crate::trace_bp::MetaTracer,
-    name: &str,
-    fields: &[Term],
-    extra: Option<Term>,
-    remove_dead: bool,
-) {
-    let tracer = meta.tracer();
-    emit_meta_tracer(
-        process,
-        ctx,
-        &tracer,
-        name,
-        fields,
-        extra,
-        Some(meta),
-        remove_dead,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_meta_tracer(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    tracer: &Tracer,
-    name: &str,
-    fields: &[Term],
-    extra: Option<Term>,
-    meta: Option<&crate::trace_bp::MetaTracer>,
-    remove_dead: bool,
-) {
-    let subject = ctx.pid();
-    let Some(subject_term) = subject.to_term() else {
-        return;
-    };
-    // Port of erts/emulator/nifs/common/erl_tracer_nif.c:127-155 (enabled): a dead tracer is
-    // removed, and nothing is traced when tracer and tracee are the same.
-    match tracer {
-        Tracer::Default => return,
-        Tracer::Pid(pid) => {
-            let alive = process
-                .runtime
-                .scheduler()
-                .ok()
-                .is_some_and(|scheduler| scheduler.lookup(*pid));
-            if !alive {
-                if remove_dead && let Some(meta) = meta {
-                    meta.clear();
-                }
-                return;
-            }
-        }
-        Tracer::Port(id) => {
-            let alive = process.runtime.ports.contains(*id);
-            if !alive {
-                if remove_dead && let Some(meta) = meta {
-                    meta.clear();
-                }
-                return;
-            }
-        }
-        Tracer::Module { module, state, .. } => {
-            let mut scratch = VecHeap::new();
-            let Some(state) = from_owned(state, &mut scratch).ok() else {
-                return;
-            };
-            let status = crate::natives::nif::invoke_tracer(
-                None,
-                module,
-                "enabled",
-                None,
-                &[
-                    Term::atom(arinsal_term::atoms::TRACE_STATUS),
-                    state,
-                    subject_term,
-                ],
-            );
-            if status == Some(Term::atom(arinsal_term::atoms::REMOVE)) {
-                if remove_dead && let Some(meta) = meta {
-                    meta.clear();
-                }
-                return;
-            }
-            if status != Some(Term::atom(arinsal_term::atoms::TRACE)) {
-                return;
-            }
-        }
-    }
-    let entry = Entry {
-        flags: CALL | TIMESTAMP,
-        tracer: tracer.clone(),
-    };
+    let mut fields = SmallVec::<[Term; 2]>::new();
+    fields.push(mfa);
+    fields.extend(extra);
     deliver(
         process,
-        ctx,
-        subject,
-        subject_term,
-        CALL,
-        &entry,
-        name,
-        fields,
-        extra,
+        Some(ctx),
+        &meta.tracer(),
+        TraceEvent {
+            class: CALL,
+            flags: CALL | TIMESTAMP,
+            tracee: ctx.pid().into(),
+            name: "call",
+            fields: &fields,
+            extra: None,
+        },
     );
+    Ok(())
 }
 
 /// A trace frame at the top of the stack.
@@ -3300,276 +3065,200 @@ pub(crate) fn push_native_trace_frame(
     Ok(())
 }
 
-/// Emit the `return_from` event of a return_trace or exception_trace frame left by a return,
-/// or the `exception_from` event of an exception_trace frame left by an exception when
-/// `exception` is set.
-// Port of erts/emulator/beam/jit/arm/instr_trace.cpp (return_trace -> erts_trace_return) and
-// erts/emulator/beam/beam_common.c:622-640 (next_catch -> erts_trace_exception), OTP-29.1.1.
-#[allow(clippy::too_many_arguments)] // erts passes the copied frame fields separately.
-pub(crate) fn native_return_event(
-    vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    function_pc: usize,
-    tracer: Term,
-    session: Term,
-    value: Term,
-    exception: bool,
-) -> Result<(), VmError> {
-    let result = native_return_event_inner(
-        vm,
-        process,
-        ctx,
-        function_pc,
-        tracer,
-        session,
-        value,
-        exception,
-    );
-    release_return_frame(process);
-    result
-}
-
 /// A return or exception trace frame left the stack.
 pub(crate) fn release_return_frame(process: &mut Process) {
-    consume_return_trace_frame(process);
-}
-
-fn consume_return_trace_frame(process: &mut Process) {
     debug_assert!(process.return_trace_frames > 0);
     process.return_trace_frames -= 1;
 }
 
-#[allow(clippy::too_many_arguments)] // Mirrors erts_trace_return and erts_trace_exception.
-fn native_return_event_inner(
-    vm: &mut Vm,
+/// Deliver an exception trace frame while the frame fields and the tracee's MAIN lock are live.
+// Port of erts/emulator/beam/erl_trace.c:1113 (erts_trace_exception), OTP-29.1.1.
+pub(crate) fn native_exception_event(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    function_pc: usize,
+    mfa: Term,
     tracer: Term,
     session: Term,
-    value: Term,
-    exception: bool,
-) -> Result<(), VmError> {
-    let Some(function) = crate::beam_ranges::erts_find_function_from_pc(function_pc) else {
-        return Ok(());
-    };
-    let pid = ctx.pid();
-    let (meta_tracer, session) = if tracer == Term::atom(arinsal_term::atoms::TRUE) {
-        let Some(session) = session_id_from_frame_term(process, session) else {
-            return Ok(());
-        };
-        let flags = active_session_flags(process, session, pid);
-        if flags & CALL == 0 || flags & SILENT != 0 {
-            return Ok(());
-        }
-        (None, Some(session))
-    } else {
-        (Some(tracer_from_term(tracer)?), None)
-    };
-    let mfa = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-        .tuple(&[
-            crate::native_hooks::from_raw(function.module),
-            crate::native_hooks::from_raw(function.function),
-            Term::small(function.arity as i64)
-                .ok_or_else(|| VmError::Unsupported("trace arity".into()))?,
-        ])
-        .map_err(|error| VmError::Unsupported(format!("trace MFA: {error:?}")))?;
-    let name = if exception {
-        "exception_from"
-    } else {
-        "return_from"
-    };
-    if let Some(tracer) = meta_tracer {
-        emit_meta_tracer(
-            process,
-            ctx,
-            &tracer,
-            name,
-            &[mfa, value],
-            None,
-            None,
-            false,
-        );
-    } else {
-        emit_filtered(
-            Some(vm),
-            process,
-            ctx,
-            pid,
-            CALL,
-            name,
-            &[mfa, value],
-            session,
-            None,
-        );
-    }
-    Ok(())
+    class: Term,
+    reason: Term,
+) {
+    trace_return_frame(process, mfa.word(), tracer, session, Some(class), reason);
+    release_return_frame(process);
 }
 
-/// Emits the `return_to` event of a return_to frame for `target`, the function the return
-/// continues in.
-// Port of erts/emulator/beam/jit/beam_jit_common.cpp (beam_jit_return_to_trace), OTP-29.1.1.
-pub(crate) fn native_return_to_event(
-    vm: &mut Vm,
+// Port of erts/emulator/beam/erl_trace.c:1058-1155 (erts_trace_return, erts_trace_exception),
+// OTP-29.1.1. The breakpoint has already applied the call's SILENT and match-spec checks.
+fn trace_return_frame(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    session: u64,
-    target: Option<(String, String, u8)>,
-) -> Result<(), VmError> {
-    let flags = flags(process, ctx.pid());
-    if flags & RETURN_TO == 0 || flags & SILENT != 0 {
-        return Ok(());
+    mfa: u64,
+    tracer: Term,
+    session: Term,
+    class: Option<Term>,
+    value: Term,
+) {
+    if tracer == Term::NIL {
+        return;
     }
-    emit_return_to(vm, process, ctx, session, target)
+    let send = |process: &mut Process, tracer: &Tracer, flags| {
+        let Some((module, function, arity)) = crate::raw::beam_common_ffi::code_mfa(mfa) else {
+            return;
+        };
+        let hp = process
+            .heap
+            .alloc_halloc(if class.is_some() { 7 } else { 4 });
+        let mfa = arinsal_term::tuple3_at(
+            hp,
+            Term::atom(module),
+            Term::atom(function),
+            trace_arity(arity),
+        );
+        let (name, value) = match class {
+            Some(class) => (
+                "exception_from",
+                arinsal_term::tuple2_at(hp.wrapping_add(4), class, value),
+            ),
+            None => ("return_from", value),
+        };
+        send_return_event(process, tracer, flags, name, &[mfa, value]);
+    };
+    if tracer == Term::atom(arinsal_term::atoms::TRUE) {
+        let (Some(probe), Some(weak_id)) =
+            (process.signal_probe().copied(), frame_weak_id(session))
+        else {
+            return;
+        };
+        raw::with_tracee_refs(probe, |refs| {
+            if let Some(reference) = get_tracer_ref_from_weak_id(refs, weak_id)
+                && reference.flags() & CALL != 0
+                && !matches!(reference.tracer, Tracer::Default)
+            {
+                send(process, &reference.tracer, reference.flags());
+            }
+        });
+    } else {
+        let tracer = tracer_from_term(tracer).expect("valid tracer on the return frame");
+        send(process, &tracer, CALL | TIMESTAMP);
+    }
 }
 
 /// Mark the live tracer reference named by a return_to frame's weak id.
 // Port of erts/emulator/beam/beam_common.c:630-638 (next_catch), OTP-29.1.1.
-pub(crate) fn mark_return_to_ref(
-    process: &Process,
-    ctx: Option<&mut RunCtx<'_, crate::Process>>,
-    weak_id: i64,
-) -> bool {
-    with_tracee_refs(process, ctx, |refs| {
-        if let Some(reference) = refs.iter_mut().find(|reference| {
-            reference.session.weak_id() == weak_id && reference.flags & RETURN_TO != 0
-        }) {
-            reference.flags |= RETURN_TO_MARK;
-            true
-        } else {
-            false
+pub(crate) fn mark_return_to_ref(process: &Process, session: Term) -> bool {
+    let (Some(probe), Some(weak_id)) = (process.signal_probe().copied(), frame_weak_id(session))
+    else {
+        return false;
+    };
+    raw::with_tracee_refs(probe, |refs| {
+        let Some(reference) =
+            get_tracer_ref_from_weak_id(refs, weak_id).filter(|r| return_to_traced(r))
+        else {
+            return false;
+        };
+        reference.set_mark(RETURN_TO_MARK as u32, true);
+        true
+    })
+}
+
+/// Send marked return-to events after `next_catch` positions the stack, or clear the marks
+/// when it exhausts the stack.
+// Port of erts/emulator/beam/beam_common.c:642-669 (next_catch), OTP-29.1.1.
+pub(crate) fn finish_return_to_trace(process: &mut Process, return_address: Option<usize>) {
+    let probe = *process.signal_probe().expect("next_catch holds MAIN");
+    raw::with_tracee_refs(probe, |refs| {
+        for reference in refs.iter() {
+            if let Some(pc) = return_address {
+                if reference.flags() & RETURN_TO_MARK == 0 {
+                    continue;
+                }
+                trace_return_to(process, pc, reference);
+            }
+            reference.set_mark(RETURN_TO_MARK as u32, false);
         }
     })
-    .unwrap_or(false)
 }
 
-/// Count the live tracer refs for the marked-ref pass in `next_catch`.
-// Port of erts/emulator/beam/beam_common.c:662-668 (tracee first_ref loop), OTP-29.1.1.
-pub(crate) fn tracee_ref_count(
-    process: &Process,
-    ctx: Option<&mut RunCtx<'_, crate::Process>>,
-) -> usize {
-    with_tracee_refs(process, ctx, |refs| refs.len()).unwrap_or(0)
-}
-
-/// Return the session key at `index` when its return_to mark is set.
-pub(crate) fn marked_return_to_ref(
-    process: &Process,
-    ctx: Option<&mut RunCtx<'_, crate::Process>>,
-    index: usize,
-) -> Option<u64> {
-    with_tracee_refs(process, ctx, |refs| {
-        let reference = refs.get_mut(index)?;
-        (reference.flags & RETURN_TO_MARK != 0).then(|| reference.session.key())
-    })
-    .flatten()
-}
-
-/// Clear a return_to mark after its event has been delivered.
-// Port of erts/emulator/beam/beam_common.c:663-668 (next_catch), OTP-29.1.1.
-pub(crate) fn clear_return_to_mark(
-    process: &Process,
-    ctx: Option<&mut RunCtx<'_, crate::Process>>,
-    index: usize,
-) {
-    with_tracee_refs(process, ctx, |refs| {
-        if let Some(reference) = refs.get_mut(index) {
-            reference.flags &= !RETURN_TO_MARK;
-        }
-    });
-}
-
-/// Clear temporary return_to marks when a stack walk found no catch.
-// Port of erts/emulator/beam/beam_common.c:649-654 (next_catch), OTP-29.1.1.
-pub(crate) fn clear_return_to_marks(
-    process: &Process,
-    ctx: Option<&mut RunCtx<'_, crate::Process>>,
-) {
-    with_tracee_refs(process, ctx, |refs| {
-        for reference in refs {
-            reference.flags &= !RETURN_TO_MARK;
-        }
-    });
-}
-
-// Port of erts/emulator/beam/erl_trace.c (`get_tracer_ref` under the tracee lock), OTP-29.1.1.
-fn with_tracee_refs<R>(
-    process: &Process,
-    ctx: Option<&mut RunCtx<'_, crate::Process>>,
-    mut f: impl FnMut(&mut [TracerRef]) -> R,
-) -> Option<R> {
-    if let Some(ctx) = ctx {
-        let mut refs = ctx.erts_tracee();
-        Some(f(refs.as_mut_slice()))
+fn frame_weak_id(session: Term) -> Option<i64> {
+    if session == Term::atom(arinsal_term::atoms::DEFAULT) {
+        Some(-1)
     } else {
-        process.signal_probe().map(|probe| {
-            let mut refs = probe.erts_tracee();
-            f(refs.as_mut_slice())
-        })
+        session.as_small()
     }
 }
 
-/// The function of the first return address at or after stack index `start` that is not a
-/// trace frame.
+// Port of erts/emulator/beam/erl_trace.c:3650 (get_tracer_ref_from_weak_id), OTP-29.1.1.
+fn get_tracer_ref_from_weak_id(refs: &TracerRefs, weak_id: i64) -> Option<&TracerRef> {
+    refs.iter()
+        .find(|reference| reference.session.weak_id() == weak_id)
+}
+
+fn return_to_traced(reference: &TracerRef) -> bool {
+    reference.flags() & RETURN_TO != 0 && !matches!(reference.tracer, Tracer::Default)
+}
+
+/// The first return address at or after stack index `start` that is not a trace frame.
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp (beam_jit_return_to_trace: the
 // erts_inspect_frame loop), OTP-29.1.1.
-fn return_to_target(process: &Process, start: usize) -> Option<(String, String, u8)> {
+fn return_to_target(process: &Process, start: usize) -> Option<usize> {
     let mut index = start;
     loop {
         if let Some(words) = trace_frame_words_at(&process.heap, index) {
             index += words;
             continue;
         }
-        let raw = process.heap.stack_get(index)?.tagged_word() as usize;
-        if let Some(mfa) = crate::beam_ranges::erts_find_function_from_pc(raw) {
-            let (module, function, arity) = crate::native_bridge::mfa_names(mfa);
-            return Some((module.to_owned(), function.to_owned(), arity as u8));
-        }
-        index += 1;
+        return Some(process.heap.stack_get(index)?.tagged_word() as usize);
     }
 }
 
-fn emit_return_to(
-    vm: &mut Vm,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    session: u64,
-    target: Option<(String, String, u8)>,
-) -> Result<(), VmError> {
-    let mfa = if let Some((module, function, arity)) = target {
-        let values = [
-            Term::atom(
-                global_atoms()
-                    .intern(&module)
-                    .map_err(|_| VmError::Unsupported("return_to module atom".into()))?,
-            ),
-            Term::atom(
-                global_atoms()
-                    .intern(&function)
-                    .map_err(|_| VmError::Unsupported("return_to function atom".into()))?,
-            ),
-            Term::small(i64::from(arity))
-                .ok_or_else(|| VmError::Unsupported("return_to arity".into()))?,
-        ];
-        TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-            .tuple(&values)
-            .map_err(|error| VmError::Unsupported(format!("return_to MFA: {error:?}")))?
+// Port of erts/emulator/beam/erl_trace.c:1038 (erts_trace_return_to), OTP-29.1.1.
+fn trace_return_to(process: &mut Process, target: usize, reference: &TracerRef) {
+    let mfa = if let Some(mfa) = crate::beam_ranges::erts_find_function_from_pc(target) {
+        let hp = process.heap.alloc_halloc(4);
+        arinsal_term::tuple3_at(
+            hp,
+            crate::native_hooks::from_raw(mfa.module),
+            crate::native_hooks::from_raw(mfa.function),
+            trace_arity(mfa.arity as u32),
+        )
     } else {
         Term::atom(arinsal_term::atoms::UNDEFINED)
     };
-    emit_filtered(
-        Some(vm),
+    send_return_event(
         process,
-        ctx,
-        ctx.pid(),
-        RETURN_TO,
+        &reference.tracer,
+        reference.flags(),
         "return_to",
         &[mfa],
-        Some(session),
-        None,
     );
-    Ok(())
+}
+
+fn trace_arity(arity: u32) -> Term {
+    Term::small(i64::from(arity)).expect("arity is small")
+}
+
+fn send_return_event(
+    process: &mut Process,
+    tracer: &Tracer,
+    flags: u64,
+    name: &str,
+    fields: &[Term],
+) {
+    arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+        arinsal_sched::RunCtx::with_current(esdp, |ctx| {
+            let pid = ctx.pid();
+            deliver(
+                process,
+                Some(ctx),
+                tracer,
+                TraceEvent {
+                    class: CALL,
+                    flags,
+                    tracee: pid.into(),
+                    name,
+                    fields,
+                    extra: None,
+                },
+            );
+        });
+    });
 }
 
 /// The child's tracer refs, set in `erl_create_process` before the child can run and before
@@ -3654,16 +3343,9 @@ pub(crate) fn erl_create_process_tracer_refs(
             });
         }
         for (session_key, session, flags, tracer) in inherited {
-            refs.retain(|r| trace_ref_session_key(r) != session_key);
+            refs.retain(|r| r.session.key() != session_key);
             if flags != 0 {
-                refs.insert(
-                    0,
-                    TracerRef {
-                        session,
-                        flags,
-                        tracer,
-                    },
-                );
+                refs.insert(session, flags, tracer);
             }
         }
     });
@@ -3912,47 +3594,8 @@ pub(crate) fn emit_process(
 // Port of erts/emulator/beam/erl_trace.c:1062-1099 (erts_trace_return), OTP-29.1.1.
 fn native_trace_return(process: &mut Process, mfa: u64, value: Term, tracer: Term, session: Term) {
     // Port of erl_trace.c:1069-1070: consume the frame before resolving its tracer.
-    consume_return_trace_frame(process);
-    let Some(pid) = process.self_pid() else {
-        return;
-    };
-    if tracer == Term::NIL {
-        return;
-    }
-    let Some((module, function, arity)) = crate::raw::beam_common_ffi::code_mfa(mfa) else {
-        return;
-    };
-    let Some(arity) = Term::small(i64::from(arity)) else {
-        return;
-    };
-    let Ok(mfa) = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-        .tuple(&[Term::atom(module), Term::atom(function), arity])
-    else {
-        return;
-    };
-    if tracer == Term::atom(arinsal_term::atoms::TRUE) {
-        let Some(session) = session_id_from_frame_term(process, session) else {
-            return;
-        };
-        if process_tracer(process, session, pid).is_none()
-            || active_session_flags(process, session, pid) & (CALL | SILENT) != CALL
-        {
-            return;
-        }
-        emit_filtered_without_ctx(
-            process,
-            pid,
-            CALL,
-            "return_from",
-            &[mfa, value],
-            Some(session),
-        );
-    } else {
-        let Ok(tracer) = tracer_from_term(tracer) else {
-            return;
-        };
-        emit_meta_return_without_ctx(process, pid, &tracer, mfa, value);
-    }
+    release_return_frame(process);
+    trace_return_frame(process, mfa, tracer, session, None, value);
 }
 
 /// Resolves the frame's weak trace-session id through the process's active trace sessions.
@@ -3962,74 +3605,6 @@ pub(crate) fn session_id_from_weak_id(process: &Process, weak_id: i64) -> Option
         return Some(0);
     }
     find_session(process, |session| session.weak_id == weak_id).map(|session| session.key())
-}
-
-fn emit_meta_return_without_ctx(
-    process: &mut Process,
-    subject: Pid,
-    tracer: &Tracer,
-    mfa: Term,
-    value: Term,
-) {
-    if is_sensitive(process, subject) {
-        return;
-    }
-    let Some(subject_term) = subject.to_term() else {
-        return;
-    };
-    let entry = Entry {
-        flags: CALL | TIMESTAMP,
-        tracer: tracer.clone(),
-    };
-    if let Tracer::Module { module, state } = &entry.tracer {
-        let event = TraceEvent {
-            class: CALL,
-            flags: entry.flags,
-            tracee: subject_term,
-            name: "return_from",
-            fields: &[mfa, value],
-            extra: None,
-        };
-        emit_module(process, None, module, state, event);
-        return;
-    }
-    let mut values = vec![
-        crate::atom_cache::put("trace_ts"),
-        subject_term,
-        crate::atom_cache::put("return_from"),
-        mfa,
-        value,
-    ];
-    if let Some(stamp) = timestamp_term(
-        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
-        entry.flags,
-    ) {
-        values.push(stamp);
-    }
-    match entry.tracer {
-        Tracer::Pid(pid) if pid != subject => {
-            let mut scratch = VecHeap::new();
-            let Ok(event) = TermBuilder::new(&mut scratch).tuple(&values) else {
-                return;
-            };
-            let Ok(message) = Message::copy_from(event) else {
-                return;
-            };
-            if let Ok(scheduler) = process.runtime.scheduler() {
-                let _ = scheduler.send(subject, pid, message);
-            }
-        }
-        Tracer::Port(id) => {
-            let Ok(event) =
-                TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-                    .tuple(&values)
-            else {
-                return;
-            };
-            let _ = crate::port::trace_command(process, id, event);
-        }
-        Tracer::Default | Tracer::Pid(_) | Tracer::Module { .. } => {}
-    }
 }
 
 /// Resolves a native return-to frame and sends its trace event.
@@ -4043,15 +3618,13 @@ pub extern "C" fn beam_jit_return_to_trace(
     let Some(process) = crate::native_hooks::enter_runtime(header) else {
         return;
     };
-    let Some(pid) = process.self_pid() else {
+    let (Some(probe), Some(weak_id)) = (
+        process.signal_probe().copied(),
+        frame_weak_id(crate::native_hooks::from_raw(session_weak_id)),
+    ) else {
         return;
     };
-    let Some(session) =
-        session_id_from_frame_term(process, crate::native_hooks::from_raw(session_weak_id))
-    else {
-        return;
-    };
-    if is_sensitive(process, pid) || active_session_flags(process, session, pid) & RETURN_TO == 0 {
+    if probe.erts_trace_flags() & F_SENSITIVE != 0 {
         return;
     }
     let stop = process.heap.abi.stop as usize;
@@ -4060,23 +3633,14 @@ pub extern "C" fn beam_jit_return_to_trace(
         return;
     }
     let start = (address - stop) / core::mem::size_of::<u64>();
-    let Some((module, function, arity)) = return_to_target(process, start) else {
-        return;
-    };
-    let names = global_atoms();
-    let (Some(module), Some(function)) = (names.get(&module), names.get(&function)) else {
-        return;
-    };
-    let Ok(mfa) =
-        TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap)).tuple(&[
-            Term::atom(module),
-            Term::atom(function),
-            Term::small(i64::from(arity)).unwrap_or(Term::NIL),
-        ])
-    else {
-        return;
-    };
-    emit_filtered_without_ctx(process, pid, RETURN_TO, "return_to", &[mfa], Some(session));
+    raw::with_tracee_refs(probe, |refs| {
+        if let Some(reference) =
+            get_tracer_ref_from_weak_id(refs, weak_id).filter(|r| return_to_traced(r))
+            && let Some(pc) = return_to_target(process, start)
+        {
+            trace_return_to(process, pc, reference);
+        }
+    });
 }
 
 /// Emits `{trace, Pid, return_from, MFA, Value}` for a native return trace.
@@ -4175,79 +3739,19 @@ fn emit_filtered_without_ctx(
         return;
     };
     for entry in entries {
-        if let Tracer::Module { module, state } = &entry.tracer {
-            let event = TraceEvent {
+        deliver(
+            process,
+            None,
+            &entry.tracer,
+            TraceEvent {
                 class,
                 flags: entry.flags,
                 tracee: subject_term,
                 name,
                 fields,
                 extra: None,
-            };
-            emit_module(process, None, module, state, event);
-            continue;
-        }
-        let mut values = Vec::with_capacity(3 + fields.len());
-        values.extend([
-            crate::atom_cache::put(
-                if entry.flags & (TIMESTAMP | MONOTONIC_TIMESTAMP | STRICT_MONOTONIC_TIMESTAMP) != 0
-                {
-                    "trace_ts"
-                } else {
-                    "trace"
-                },
-            ),
-            subject_term,
-            crate::atom_cache::put(name),
-        ]);
-        values.extend_from_slice(fields);
-        if let Some(stamp) = timestamp_term(
-            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
-            entry.flags,
-        ) {
-            values.push(stamp);
-        }
-        match entry.tracer {
-            Tracer::Default => continue,
-            // A process never traces itself: the default tracer discards such events.
-            Tracer::Pid(pid) if pid == subject => continue,
-            Tracer::Pid(pid) => {
-                // Port of erts/emulator/beam/erl_trace.c:3240 (send_to_tracer_nif_raw ->
-                // erts_nif_call_function) and erts/emulator/nifs/common/erl_tracer_nif.c:237-253,
-                // OTP-29.1.1: `alloc_heap` of the process-bound NIF env (erl_nif.c:207-237)
-                // HAllocs the tuple on the tracee, `enif_send` copies it into the tracer's
-                // message, and the call frees the tuple's fragment.
-                crate::natives::nif::erts_nif_call_function(process, |process| {
-                    let Ok(event) =
-                        TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-                            .tuple(&values)
-                    else {
-                        return;
-                    };
-                    let Ok(message) = Message::copy_from(event) else {
-                        return;
-                    };
-                    if let Ok(scheduler) = process.runtime.scheduler() {
-                        let _ = scheduler.send(subject, pid, message);
-                    }
-                });
-            }
-            Tracer::Port(id) => {
-                // Port of erts/emulator/beam/erl_trace.c:3240 (send_to_tracer_nif_raw ->
-                // erts_nif_call_function) and erts/emulator/nifs/common/erl_tracer_nif.c:237-253,
-                // OTP-29.1.1: the port copies this term synchronously.
-                crate::natives::nif::erts_nif_call_function(process, |process| {
-                    let Ok(event) =
-                        TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-                            .tuple(&values)
-                    else {
-                        return;
-                    };
-                    let _ = crate::port::trace_command(process, id, event);
-                });
-            }
-            Tracer::Module { .. } => unreachable!(),
-        }
+            },
+        );
     }
 }
 
@@ -4412,7 +3916,7 @@ fn emit_filtered(
                     context.trace_control_word.get(),
                 );
                 if let Some(silent) = context.silent.get() {
-                    set_session_silent(process, session, subject, silent);
+                    set_session_silent(ctx, session, silent);
                 }
                 if !result.is_ok_and(|result| {
                     result.is_some_and(|value| value != Term::atom(arinsal_term::atoms::FALSE))
@@ -4425,136 +3929,58 @@ fn emit_filtered(
         }
         deliver(
             process,
-            ctx,
-            subject,
-            subject_term,
-            class,
-            &entry,
-            name,
-            fields,
-            extra,
+            Some(ctx),
+            &entry.tracer,
+            TraceEvent {
+                class,
+                flags: entry.flags,
+                tracee: subject_term,
+                name,
+                fields,
+                extra,
+            },
         );
     }
 }
 
-/// Send one trace event to the tracer of `entry`.
+/// Send one trace event to its tracer.
 // Port of erts/emulator/nifs/common/erl_tracer_nif.c:204-260 (trace) and
 // erts/emulator/beam/erl_trace.c:3150-3260 (send_to_tracer_nif), OTP-29.1.1.
-#[allow(clippy::too_many_arguments)] // The event and its tracer are separate inputs.
 fn deliver(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    subject: Pid,
-    subject_term: Term,
-    class: u64,
-    entry: &Entry,
-    name: &str,
-    fields: &[Term],
-    extra: Option<Term>,
-) {
-    if let Tracer::Module { module, state } = &entry.tracer {
-        let event = TraceEvent {
-            class,
-            flags: entry.flags,
-            tracee: subject_term,
-            name,
-            fields,
-            extra,
-        };
-        emit_module(process, Some(ctx), module, state, event);
-        return;
-    }
-    let mut values = Vec::with_capacity(3 + fields.len() + 1);
-    values.extend([
-        crate::atom_cache::put(
-            if entry.flags & (TIMESTAMP | MONOTONIC_TIMESTAMP | STRICT_MONOTONIC_TIMESTAMP) != 0 {
-                "trace_ts"
-            } else {
-                "trace"
-            },
-        ),
-        subject_term,
-        crate::atom_cache::put(name),
-    ]);
-    values.extend_from_slice(fields);
-    if let Some(extra) = extra {
-        values.push(extra);
-    }
-    if entry.flags & SCHEDULER_ID != 0 {
-        values.push(
-            Term::small(ctx.scheduler_id().unwrap_or(0) as i64)
-                .unwrap_or(Term::atom(arinsal_term::atoms::UNDEFINED)),
-        );
-    }
-    // Port of erts/emulator/beam/erl_trace.c (send_to_tracer_nif): the event is built in
-    // temporary storage; the tracee's heap is not touched, it may be in use by a dirty
-    // scheduler while this process's signals are traced.
-    let mut scratch = VecHeap::new();
-    if let Some(stamp) = timestamp_term(&mut scratch, entry.flags) {
-        values.push(stamp);
-    }
-    // Port of erts/emulator/nifs/common/erl_tracer_nif.c:237-253 (enif_make_tuple_from_array
-    // in the tracee env, then enif_send copies it), OTP-29.1.1. A full heap must not drop
-    // the event, so the tuple may land in a heap fragment.
-    match &entry.tracer {
-        Tracer::Default => {}
-        Tracer::Pid(pid) if *pid == subject => {}
-        Tracer::Pid(pid) => {
-            let Ok(event) = TermBuilder::new(&mut scratch).tuple(&values) else {
-                return;
-            };
-            let Ok(message) = Message::copy_from(event) else {
-                return;
-            };
-            let _ = ctx.send(*pid, message);
-        }
-        Tracer::Port(id) => {
-            let Ok(event) = TermBuilder::new(&mut scratch).tuple(&values) else {
-                return;
-            };
-            let port = *id;
-            let _ = crate::port::trace_command(process, port, event);
-        }
-        Tracer::Module { .. } => unreachable!(),
-    }
-}
-
-/// The timestamp field of a trace message for the timestamp flags in `flags`.
-// Port of erts/emulator/beam/erl_trace.c:3221-3234 and :2970-3010 (patch_ts, erts_trace_ts):
-// `timestamp` wins over `strict_monotonic_timestamp`, which wins over `monotonic_timestamp`.
-fn timestamp_term<H: arinsal_term::HeapAlloc + ?Sized>(heap: &mut H, flags: u64) -> Option<Term> {
-    if flags & (TIMESTAMP | STRICT_MONOTONIC_TIMESTAMP | MONOTONIC_TIMESTAMP) == 0 {
-        return None;
-    }
-    if flags & TIMESTAMP != 0 {
-        // erl_trace.c: `get_now(&ms, &s, &us)` then the {Mega, Sec, Micro} tuple.
-        return crate::natives::erl_time_sup::now_tuple_on(heap).ok();
-    }
-    let monotonic =
-        TermBuilder::new(heap).int_from_i128(arinsal_sched::erl_time_sup::monotonic_time_nanos());
-    if flags & STRICT_MONOTONIC_TIMESTAMP != 0 {
-        let unique =
-            TermBuilder::new(heap).int_from_i128(arinsal_sched::unique::next_unique_monotonic());
-        return TermBuilder::new(heap).tuple(&[monotonic, unique]).ok();
-    }
-    Some(monotonic)
-}
-
-fn emit_module(
-    process: &mut Process,
-    ctx: Option<&mut RunCtx<'_, crate::Process>>,
-    module: &str,
-    owned_state: &OwnedTerm,
+    ctx: Option<&RunCtx<'_, crate::Process>>,
+    tracer: &Tracer,
     event: TraceEvent<'_>,
 ) {
-    let scheduler_id = ctx.as_ref().and_then(|ctx| ctx.scheduler_id()).or_else(|| {
-        // Port of erts/emulator/beam/erl_process.h:2649 (`erts_get_scheduler_id`).
-        arinsal_sched::current_normal_scheduler().map(|worker| worker + 1)
-    });
-    // erts passes the state held by the tracer ref and builds the options map in
-    // `local_heap`: neither is on a process heap.
+    let runtime = process.runtime;
+    // Receive, process and port tracing pass c_p == NULL (erl_trace.c).
+    let c_p = (event.class & (RECEIVE | PROCS | PORTS | RUNNING_PORTS) == 0
+        && process
+            .self_pid()
+            .is_some_and(|pid| Term::from(pid) == event.tracee))
+    .then_some(process);
+    if let Some(pid) = Pid::from_term(event.tracee) {
+        if let Some(ctx) = ctx.filter(|ctx| ctx.pid() == pid) {
+            send_to_tracer_nif(c_p, Some(ctx.tracee()), tracer, event);
+        } else if let Ok(scheduler) = runtime.scheduler() {
+            scheduler.with_proc_lookup(pid, |tracee| {
+                send_to_tracer_nif(c_p, Some(tracee), tracer, event);
+            });
+        }
+    } else {
+        send_to_tracer_nif(c_p, None, tracer, event);
+    }
+}
+
+fn send_to_tracer_nif(
+    c_p: Option<&mut Process>,
+    tracee: Option<&arinsal_sched::Process<Process>>,
+    tracer: &Tracer,
+    event: TraceEvent<'_>,
+) {
+    // Keep the tracer state live through the synchronous callback.
     let mut local_heap = VecHeap::new();
-    let Some(state) = from_owned(owned_state, &mut local_heap).ok() else {
+    let Some((module, state)) = tracer_nif_state(tracer, &mut local_heap) else {
         return;
     };
     let tag = crate::atom_cache::put(event.name);
@@ -4568,9 +3994,10 @@ fn emit_module(
     ) {
         let action = crate::natives::nif::invoke_tracer(
             None,
+            None,
             module,
             "enabled",
-            tracer_enabled_callback(event.flags),
+            tracer_enabled_callback(event.class),
             &[tag, state, event.tracee],
         );
         if action != Some(Term::atom(arinsal_term::atoms::TRACE)) {
@@ -4578,7 +4005,6 @@ fn emit_module(
         }
     }
     let data = event.fields.first().copied().unwrap_or(Term::NIL);
-    let mut options = Vec::new();
     // Port of erts/emulator/beam/erl_trace.c:3195-3206 (send_to_tracer_nif_raw), OTP-29.1.1:
     // the second event field is `extra`, except for call events where it is the match spec
     // result; send and receive carry that result separately.
@@ -4587,51 +4013,45 @@ fn emit_module(
     } else {
         (event.fields.get(1).copied(), event.extra)
     };
-    if let Some(extra) = extra {
-        options.push((Term::atom(arinsal_term::atoms::EXTRA), extra));
-    }
-    if let Some(result) = match_spec_result {
-        options.push((Term::atom(arinsal_term::atoms::MATCH_SPEC_RESULT), result));
-    }
     // Port of erts/emulator/beam/erl_trace.c:3216-3219 (F_TRACE_SCHED_NO option), OTP-29.1.1.
-    if event.flags & SCHEDULER_ID != 0
-        && let Some(id) = scheduler_id.and_then(|id| Term::small(id as i64))
-    {
-        options.push((Term::atom(arinsal_term::atoms::SCHEDULER_ID), id));
-    }
-    if event.flags & TIMESTAMP != 0 {
-        options.push((
-            Term::atom(arinsal_term::atoms::TIMESTAMP),
-            Term::atom(arinsal_term::atoms::TIMESTAMP),
-        ));
+    let scheduler_id = (event.flags & SCHEDULER_ID != 0).then(|| {
+        Term::small(arinsal_sched::erts_get_scheduler_id() as i64).expect("scheduler ID is small")
+    });
+    let timestamp = if event.flags & TIMESTAMP != 0 {
+        Some(Term::atom(arinsal_term::atoms::TIMESTAMP))
     } else if event.flags & STRICT_MONOTONIC_TIMESTAMP != 0 {
-        options.push((
-            Term::atom(arinsal_term::atoms::TIMESTAMP),
-            Term::atom(arinsal_term::atoms::STRICT_MONOTONIC),
-        ));
+        Some(Term::atom(arinsal_term::atoms::STRICT_MONOTONIC))
     } else if event.flags & MONOTONIC_TIMESTAMP != 0 {
-        options.push((
-            Term::atom(arinsal_term::atoms::TIMESTAMP),
-            Term::atom(arinsal_term::atoms::MONOTONIC),
-        ));
-    }
-    let mut random = || arinsal_sched::erts_sched_local_random(0);
-    let Ok(options) =
-        TermBuilder::new(&mut local_heap).flatmap_from_pairs_with_random(&options, &mut random)
-    else {
-        return;
+        Some(Term::atom(arinsal_term::atoms::MONOTONIC))
+    } else {
+        None
     };
-    // erl_trace.c: trace_receive, trace_proc, trace_proc_spawn and the port events pass
-    // `c_p == NULL` to send_to_tracer_nif; the process may be running a dirty NIF while its
-    // signals are traced.
-    let c_p = (event.class & (RECEIVE | PROCS | PORTS | RUNNING_PORTS) == 0).then_some(process);
-    let _ = crate::natives::nif::invoke_tracer(
-        c_p,
-        module,
-        "trace",
-        tracer_trace_callback(event.flags),
-        &[tag, state, event.tracee, data, options],
+    raw::with_tracer_options(
+        extra,
+        match_spec_result.filter(|&term| term != Term::atom(arinsal_term::atoms::TRUE)),
+        scheduler_id,
+        timestamp,
+        |options| {
+            let _ = crate::natives::nif::invoke_tracer(
+                c_p,
+                tracee,
+                module,
+                "trace",
+                tracer_trace_callback(event.class),
+                &[tag, state, event.tracee, data, options],
+            );
+        },
     );
+}
+
+// Port of erts/emulator/beam/erl_ptab.h (ERTS_TRACER_MODULE and ERTS_TRACER_STATE), OTP-29.1.1.
+fn tracer_nif_state<'a>(tracer: &'a Tracer, local_heap: &mut VecHeap) -> Option<(&'a str, Term)> {
+    match tracer {
+        Tracer::Default => None,
+        Tracer::Pid(pid) => Some(("erl_tracer", Term::from(*pid))),
+        Tracer::Port(port) => Some(("erl_tracer", *port)),
+        Tracer::Module { module, state } => Some((module, from_owned(state, local_heap).ok()?)),
+    }
 }
 
 // Port of erts/emulator/beam/erl_trace.c:732-763, 829-840, 1457-1472 and 1400-1410,

@@ -9,7 +9,7 @@ use crate::bif_traps::TrapContext;
 use crate::natives::ets;
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_ets::{Heir, Protection, WriteConcurrency};
+use arinsal_ets::{EtsError, Heir, Protection};
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{MagicBin, Term, TermBuilder, TermKind, atoms};
 
@@ -523,27 +523,13 @@ pub(crate) extern "C" fn ets_lookup_binary_info_2(
         return 0;
     };
     let x = bif_args::<2>(reg);
-    let result = (|| {
-        ets::help_busy_table(process, x[0], false)?;
-        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
-        let super_user = ets::ets_super_user(process);
-        let rt = process.runtime;
-        let registry = rt.ets.read().unwrap();
+    let group = scheduler_reader_group(process);
+    let result = ets::db_get_read_table(process, x[0], group, |table, process| {
         let mut heap = ProcessHeapHandle(&mut process.heap);
-        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
-        let table = registry
-            .get_shared(&tid)
-            .map_err(|error| ets::err(&mut *heap.0, error))?;
-        if !ets::allowed(&table, caller, super_user, false) {
-            return Err(ets::badarg_cause(&mut *heap.0, "access"));
-        }
-        let binaries = table
-            .lookup_binary_info(x[1], &mut heap)
-            .map_err(|error| ets::binary_info_err(&mut *heap.0, error))?;
-        TermBuilder::new(&mut heap)
-            .list_from_iter(binaries)
-            .map_err(|_| ets::system_limit())
-    })();
+        let binaries = table.lookup_binary_info(x[1], &mut heap)?;
+        Ok(TermBuilder::new(&mut heap).list_from_iter(binaries)?)
+    })
+    .map_err(|error| ets::binary_info_err(&mut process.heap, error));
     finish(
         c_p,
         reg,
@@ -566,25 +552,14 @@ pub(crate) extern "C" fn ets_raw_first_1(c_p: *mut ProcessHeader, reg: *mut u64,
         return 0;
     };
     let x = bif_args::<1>(reg);
-    let result = (|| {
-        ets::help_busy_table(process, x[0], false)?;
-        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
-        let super_user = ets::ets_super_user(process);
-        let rt = process.runtime;
-        let registry = rt.ets.read().unwrap();
+    let group = scheduler_reader_group(process);
+    let result = ets::db_get_read_table(process, x[0], group, |table, process| {
         let mut heap = ProcessHeapHandle(&mut process.heap);
-        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
-        let table = registry
-            .get_shared(&tid)
-            .map_err(|error| ets::err(&mut *heap.0, error))?;
-        if !ets::allowed(&table, caller, super_user, false) {
-            return Err(ets::badarg_cause(&mut *heap.0, "access"));
-        }
         Ok(table
-            .raw_first(&mut heap)
-            .map_err(|error| ets::err(&mut *heap.0, error))?
+            .raw_first(&mut heap)?
             .unwrap_or(Term::atom(atoms::EOT)))
-    })();
+    })
+    .map_err(|error| ets::err(&mut process.heap, error));
     finish(
         c_p,
         reg,
@@ -607,25 +582,14 @@ pub(crate) extern "C" fn ets_raw_next_2(c_p: *mut ProcessHeader, reg: *mut u64, 
         return 0;
     };
     let x = bif_args::<2>(reg);
-    let result = (|| {
-        ets::help_busy_table(process, x[0], false)?;
-        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
-        let super_user = ets::ets_super_user(process);
-        let rt = process.runtime;
-        let registry = rt.ets.read().unwrap();
+    let group = scheduler_reader_group(process);
+    let result = ets::db_get_read_table(process, x[0], group, |table, process| {
         let mut heap = ProcessHeapHandle(&mut process.heap);
-        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
-        let table = registry
-            .get_shared(&tid)
-            .map_err(|error| ets::err(&mut *heap.0, error))?;
-        if !ets::allowed(&table, caller, super_user, false) {
-            return Err(ets::badarg_cause(&mut *heap.0, "access"));
-        }
         Ok(table
-            .raw_next(x[1], &mut heap)
-            .map_err(|error| ets::err(&mut *heap.0, error))?
+            .raw_next(x[1], &mut heap)?
             .unwrap_or(Term::atom(atoms::EOT)))
-    })();
+    })
+    .map_err(|error| ets::err(&mut process.heap, error));
     finish(
         c_p,
         reg,
@@ -653,7 +617,7 @@ pub(crate) extern "C" fn ets_whereis_1(c_p: *mut ProcessHeader, reg: *mut u64, i
             return Err(ets::badarg());
         };
         let rt = process.runtime;
-        let registry = rt.ets.read().unwrap();
+        let registry = &rt.ets;
         let mut heap = ProcessHeapHandle(&mut process.heap);
         match registry.whereis(name) {
             Some(tid) => registry
@@ -678,27 +642,16 @@ pub(crate) extern "C" fn ets_slot_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
         return 0;
     };
     let x = bif_args::<2>(reg);
-    let result = (|| {
-        ets::help_busy_table(process, x[0], false)?;
-        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
-        let super_user = ets::ets_super_user(process);
-        let rt = process.runtime;
-        let registry = rt.ets.read().unwrap();
+    let group = scheduler_reader_group(process);
+    let result = ets::db_get_read_table(process, x[0], group, |table, process| {
         let mut heap = ProcessHeapHandle(&mut process.heap);
-        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
-        let table = registry
-            .get_shared(&tid)
-            .map_err(|error| ets::err(&mut *heap.0, error))?;
-        if !ets::allowed(&table, caller, super_user, false) {
-            return Err(ets::badarg_cause(&mut *heap.0, "access"));
-        }
-        let slot =
-            usize::try_from(x[1].as_small().ok_or_else(ets::badarg)?).map_err(|_| ets::badarg())?;
+        let slot = usize::try_from(x[1].as_small().ok_or(EtsError::BadArg)?)
+            .map_err(|_| EtsError::BadArg)?;
         Ok(table
-            .slot(slot, &mut heap)
-            .map_err(|error| ets::err(&mut *heap.0, error))?
+            .slot(slot, &mut heap)?
             .unwrap_or(Term::atom(atoms::EOT)))
-    })();
+    })
+    .map_err(|error| ets::err(&mut process.heap, error));
     finish(
         c_p,
         reg,
@@ -715,25 +668,14 @@ pub(crate) extern "C" fn ets_first_1(c_p: *mut ProcessHeader, reg: *mut u64, i: 
         return 0;
     };
     let x = bif_args::<1>(reg);
-    let result = (|| {
-        ets::help_busy_table(process, x[0], false)?;
-        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
-        let super_user = ets::ets_super_user(process);
-        let rt = process.runtime;
-        let registry = rt.ets.read().unwrap();
+    let group = scheduler_reader_group(process);
+    let result = ets::db_get_read_table(process, x[0], group, |table, process| {
         let mut heap = ProcessHeapHandle(&mut process.heap);
-        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
-        let table = registry
-            .get_shared(&tid)
-            .map_err(|error| ets::err(&mut *heap.0, error))?;
-        if !ets::allowed(&table, caller, super_user, false) {
-            return Err(ets::badarg_cause(&mut *heap.0, "access"));
-        }
         Ok(table
-            .edge(false, &mut heap)
-            .map_err(|error| ets::err(&mut *heap.0, error))?
+            .edge(false, &mut heap)?
             .unwrap_or(Term::atom(atoms::EOT)))
-    })();
+    })
+    .map_err(|error| ets::err(&mut process.heap, error));
     finish(
         c_p,
         reg,
@@ -750,25 +692,14 @@ pub(crate) extern "C" fn ets_last_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u
         return 0;
     };
     let x = bif_args::<1>(reg);
-    let result = (|| {
-        ets::help_busy_table(process, x[0], false)?;
-        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
-        let super_user = ets::ets_super_user(process);
-        let rt = process.runtime;
-        let registry = rt.ets.read().unwrap();
+    let group = scheduler_reader_group(process);
+    let result = ets::db_get_read_table(process, x[0], group, |table, process| {
         let mut heap = ProcessHeapHandle(&mut process.heap);
-        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
-        let table = registry
-            .get_shared(&tid)
-            .map_err(|error| ets::err(&mut *heap.0, error))?;
-        if !ets::allowed(&table, caller, super_user, false) {
-            return Err(ets::badarg_cause(&mut *heap.0, "access"));
-        }
         Ok(table
-            .edge(true, &mut heap)
-            .map_err(|error| ets::err(&mut *heap.0, error))?
+            .edge(true, &mut heap)?
             .unwrap_or(Term::atom(atoms::EOT)))
-    })();
+    })
+    .map_err(|error| ets::err(&mut process.heap, error));
     finish(
         c_p,
         reg,
@@ -785,26 +716,17 @@ pub(crate) extern "C" fn ets_next_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
         return 0;
     };
     let x = bif_args::<2>(reg);
-    let result = (|| {
-        ets::help_busy_table(process, x[0], false)?;
-        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
-        let super_user = ets::ets_super_user(process);
-        let rt = process.runtime;
-        let registry = rt.ets.read().unwrap();
+    let group = scheduler_reader_group(process);
+    let result = ets::db_get_read_table(process, x[0], group, |table, process| {
         let mut heap = ProcessHeapHandle(&mut process.heap);
-        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
-        let table = ets::table_guard(&registry, &tid, true, &mut *heap.0)?;
-        if !ets::allowed(&table, caller, super_user, false) {
-            return Err(ets::badarg_cause(&mut *heap.0, "access"));
-        }
         if ets::end_of_table(x[1]) {
-            return Err(ets::badarg());
+            return Err(EtsError::BadArg);
         }
         Ok(table
-            .next(x[1], &mut heap)
-            .map_err(|error| ets::err(&mut *heap.0, error))?
+            .next(x[1], &mut heap)?
             .unwrap_or(Term::atom(atoms::EOT)))
-    })();
+    })
+    .map_err(|error| ets::err(&mut process.heap, error));
     finish(
         c_p,
         reg,
@@ -821,26 +743,17 @@ pub(crate) extern "C" fn ets_prev_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
         return 0;
     };
     let x = bif_args::<2>(reg);
-    let result = (|| {
-        ets::help_busy_table(process, x[0], false)?;
-        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
-        let super_user = ets::ets_super_user(process);
-        let rt = process.runtime;
-        let registry = rt.ets.read().unwrap();
+    let group = scheduler_reader_group(process);
+    let result = ets::db_get_read_table(process, x[0], group, |table, process| {
         let mut heap = ProcessHeapHandle(&mut process.heap);
-        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
-        let table = ets::table_guard(&registry, &tid, true, &mut *heap.0)?;
-        if !ets::allowed(&table, caller, super_user, false) {
-            return Err(ets::badarg_cause(&mut *heap.0, "access"));
-        }
         if ets::end_of_table(x[1]) {
-            return Err(ets::badarg());
+            return Err(EtsError::BadArg);
         }
         Ok(table
-            .prev(x[1], &mut heap)
-            .map_err(|error| ets::err(&mut *heap.0, error))?
+            .prev(x[1], &mut heap)?
             .unwrap_or(Term::atom(atoms::EOT)))
-    })();
+    })
+    .map_err(|error| ets::err(&mut process.heap, error));
     finish(
         c_p,
         reg,
@@ -857,32 +770,43 @@ pub(crate) extern "C" fn ets_rename_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
         return 0;
     };
     let x = bif_args::<2>(reg);
+    let group = scheduler_reader_group(process);
     let result = (|| {
-        ets::help_busy_table(process, x[0], false)?;
-        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
-        let super_user = ets::ets_super_user(process);
-        let rt = process.runtime;
-        let mut registry = rt.ets.write().unwrap();
-        let heap = ProcessHeapHandle(&mut process.heap);
-        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
-        let named = {
-            let table = registry
-                .get(&tid)
-                .map_err(|error| ets::err(&mut *heap.0, error))?;
-            if table.is_busy() {
-                return Err(VmError::Yield);
-            }
-            if !ets::allowed(&table, caller, super_user, true) {
-                return Err(ets::badarg_cause(&mut *heap.0, "access"));
-            }
-            table.options.named_table
+        let Some(new_name) = x[1].as_atom() else {
+            return ets::db_get_table(
+                process,
+                x[0],
+                group,
+                true,
+                |table, group| ets::TableGuard::Read(table.read_at(group)),
+                |_, _, _| Err(EtsError::BadArg),
+            );
         };
-        let new_name = x[1].as_atom().ok_or_else(ets::badarg)?;
-        registry
-            .rename(&tid, new_name)
-            .map_err(|error| ets::err(&mut *heap.0, error))?;
-        if named { Ok(x[1]) } else { Ok(x[0]) }
-    })();
+        loop {
+            let old_name = if let Some(name) = x[0].as_atom() {
+                Some(name)
+            } else {
+                crate::raw::ets::tid2tab(x[0])?
+                    .with(|table| table.options().named_table.then(|| table.name()))
+            };
+            let names = arinsal_ets::raw::RenameNameLocks::lock(old_name, new_name);
+            let named = ets::db_get_table(
+                process,
+                x[0],
+                group,
+                true,
+                |table, _| ets::TableGuard::Write(table.write()),
+                |shared, table, _| shared.rename_locked(table, old_name, new_name, &names),
+            )?;
+            if let Some(named) = named {
+                return Ok(if named { x[1] } else { x[0] });
+            }
+        }
+    })()
+    .map_err(|error| match error {
+        EtsError::NameTaken => ets::badarg(),
+        error => ets::err(&mut process.heap, error),
+    });
     finish(
         c_p,
         reg,
@@ -907,8 +831,8 @@ pub(crate) extern "C" fn ets_info_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u
                 return Ok(value);
             }
             let rt = process.runtime;
-            let registry = rt.ets.read().unwrap();
-            let tid = match ets::resolve(&registry, x[0]) {
+            let registry = &rt.ets;
+            let tid = match ets::resolve(registry, x[0]) {
                 Ok(tid) => tid,
                 Err(ets::ResolveFail::Missing) => {
                     return Ok(Term::atom(atoms::UNDEFINED));
@@ -918,7 +842,7 @@ pub(crate) extern "C" fn ets_info_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u
                 }
             };
             let mut heap = ProcessHeapHandle(&mut process.heap);
-            let table = ets::table_guard(&registry, &tid, true, &mut *heap.0)?;
+            let table = ets::table_guard(registry, &tid, true, &mut *heap.0)?;
             table
                 .info_list_for_schedulers(
                     Term::atom(atoms::NONAME),
@@ -966,8 +890,8 @@ pub(crate) extern "C" fn ets_info_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
                 return Ok(value);
             }
             let rt = process.runtime;
-            let registry = rt.ets.read().unwrap();
-            let tid = match ets::resolve(&registry, x[0]) {
+            let registry = &rt.ets;
+            let tid = match ets::resolve(registry, x[0]) {
                 Ok(tid) => tid,
                 Err(ets::ResolveFail::Missing) => {
                     return Ok(Term::atom(atoms::UNDEFINED));
@@ -978,7 +902,7 @@ pub(crate) extern "C" fn ets_info_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
             };
             let key = ets::info_item_name(x[1]).ok_or_else(ets::badarg)?;
             let mut heap = ProcessHeapHandle(&mut process.heap);
-            let table = ets::table_guard(&registry, &tid, true, &mut *heap.0)?;
+            let table = ets::table_guard(registry, &tid, true, &mut *heap.0)?;
             let schedulers = if key == "memory" {
                 rt.scheduler().map_err(|_| ets::badarg())?.scheduler_count()
             } else {
@@ -1007,99 +931,80 @@ pub(crate) extern "C" fn ets_setopts_2(c_p: *mut ProcessHeader, reg: *mut u64, i
         return 0;
     };
     let x = bif_args::<2>(reg);
-    let result = (|| {
-        ets::help_busy_table(process, x[0], false)?;
-        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
-        let super_user = ets::ets_super_user(process);
-        let rt = process.runtime;
-        let registry = rt.ets.read().unwrap();
-        let mut heap = ProcessHeapHandle(&mut process.heap);
-        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
-        let mut table = registry
-            .get_mut(&tid)
-            .map_err(|error| ets::err(&mut *heap.0, error))?;
-        if !ets::allowed(&table, caller, super_user, true) {
-            return Err(ets::badarg_cause(&mut *heap.0, "access"));
-        }
-        if table.options.owner != caller {
-            return Err(ets::badarg());
-        }
-        let entries = if x[1].classify() == TermKind::Tuple {
-            vec![x[1]]
-        } else {
-            ets::list(x[1]).ok_or_else(ets::badarg)?
-        };
-        let mut protection = None;
-        let mut heir: Option<Option<Heir>> = None;
-        for option in entries {
-            let owned = arinsal_term::to_owned(option).map_err(|_| ets::badarg())?;
-            let arinsal_etf::OwnedTerm::Tuple(fields) = &owned else {
-                return Err(ets::badarg());
-            };
-            if fields.len() < 2 {
-                return Err(ets::badarg());
-            }
-            let arinsal_etf::OwnedTerm::Atom(name) = &fields[0] else {
-                return Err(ets::badarg());
-            };
-            let name = arinsal_term::global_atoms()
-                .intern(name)
-                .map_err(|_| ets::badarg())?;
-            if Some(name) == ets::ETS_ATOMS.get("protection").copied() {
-                if fields.len() != 2 || protection.is_some() {
-                    return Err(ets::badarg());
-                }
-                let arinsal_etf::OwnedTerm::Atom(value) = &fields[1] else {
-                    return Err(ets::badarg());
-                };
-                protection = Some(match value.as_str() {
-                    "private" => Protection::Private,
-                    "protected" => Protection::Protected,
-                    "public" => Protection::Public,
-                    _ => return Err(ets::badarg()),
-                });
-            } else if Some(name) == ets::ETS_ATOMS.get("heir").copied() {
-                if heir.is_some() {
-                    return Err(ets::badarg());
-                }
-                if fields.len() == 2 && fields[1] == arinsal_etf::OwnedTerm::Atom("none".to_owned())
-                {
-                    heir = Some(None);
-                } else if fields.len() == 2 || fields.len() == 3 {
-                    let pid_term = arinsal_term::from_owned(&fields[1], &mut heap)
-                        .map_err(|_| ets::badarg())?;
-                    let pid = arinsal_sched::Pid::from_term(pid_term).ok_or_else(ets::badarg)?;
-                    let data = if fields.len() == 2 {
-                        Term::atom(atoms::UNDEFINED)
-                    } else {
-                        arinsal_term::from_owned(&fields[2], &mut heap)
-                            .map_err(|_| ets::badarg())?
-                    };
-                    let started = rt
-                        .scheduler()
-                        .map_err(|_| ets::badarg())?
-                        .heir_started_interval(pid);
-                    heir = Some(started.map(|started_interval| Heir {
-                        pid: pid_term,
-                        data,
-                        transfer: fields.len() == 3,
-                        started_interval,
-                    }));
-                } else {
-                    return Err(ets::badarg());
-                }
+    let group = scheduler_reader_group(process);
+    let result = ets::db_get_write_table(
+        process,
+        x[0],
+        group,
+        |table, _| ets::TableGuard::Write(table.write()),
+        |table, process| {
+            let mut fakelist = [0_u64; 2];
+            let mut tail = if x[1].classify() == TermKind::Tuple {
+                arinsal_term::cons_at(fakelist.as_mut_ptr(), x[1], Term::NIL)
             } else {
-                return Err(ets::badarg());
+                x[1]
+            };
+            let mut protection = None;
+            let mut heir = None;
+            while let Some((option, rest)) = ets::list_next(tail) {
+                tail = rest;
+                let tuple =
+                    arinsal_term::raw::Tuple::try_from(option).map_err(|_| EtsError::BadArg)?;
+                let name = tuple
+                    .get(0)
+                    .and_then(Term::as_atom)
+                    .ok_or(EtsError::BadArg)?;
+                let value = tuple.get(1).ok_or(EtsError::BadArg)?;
+                if Some(name) == ets::ETS_ATOMS.get("protection").copied() {
+                    if tuple.arity() != 2 || protection.is_some() {
+                        return Err(EtsError::BadArg);
+                    }
+                    protection = Some(match value.as_atom() {
+                        Some(atoms::PRIVATE) => Protection::Private,
+                        Some(atoms::PROTECTED) => Protection::Protected,
+                        Some(atoms::PUBLIC) => Protection::Public,
+                        _ => return Err(EtsError::BadArg),
+                    });
+                } else if Some(name) == ets::ETS_ATOMS.get("heir").copied() {
+                    if heir.is_some() {
+                        return Err(EtsError::BadArg);
+                    }
+                    if tuple.arity() == 2 && value.as_atom() == ets::ETS_ATOMS.get("none").copied()
+                    {
+                        heir = Some(None);
+                    } else if (2..=3).contains(&tuple.arity()) {
+                        let pid = arinsal_sched::Pid::from_term(value).ok_or(EtsError::BadArg)?;
+                        heir = Some(Some((pid, value, tuple.get(2))));
+                    } else {
+                        return Err(EtsError::BadArg);
+                    }
+                } else {
+                    return Err(EtsError::BadArg);
+                }
             }
-        }
-        table
-            .set_access_options(protection, heir.flatten())
-            .map_err(|error| ets::err(&mut *heap.0, error))?;
-        if matches!(heir, Some(None)) {
-            table.options.heir = None;
-        }
-        Ok(Term::atom(atoms::TRUE))
-    })();
+            if tail != Term::NIL || ets::direct_caller(process) != Some(table.options.owner) {
+                return Err(EtsError::BadArg);
+            }
+            let heir = heir.map(|heir| {
+                heir.and_then(|(pid, pid_term, data)| {
+                    process
+                        .runtime
+                        .scheduler()
+                        .expect("ETS runs on a scheduler")
+                        .heir_started_interval(pid)
+                        .map(|started_interval| Heir {
+                            pid: pid_term,
+                            data: data.unwrap_or(Term::atom(atoms::UNDEFINED)),
+                            transfer: data.is_some(),
+                            started_interval,
+                        })
+                })
+            });
+            table.set_access_options(protection, heir)?;
+            Ok(Term::atom(atoms::TRUE))
+        },
+    )
+    .map_err(|error| ets::err(&mut process.heap, error));
     finish(
         c_p,
         reg,
@@ -1134,26 +1039,15 @@ pub(crate) extern "C" fn ets_first_lookup_1(c_p: *mut ProcessHeader, reg: *mut u
         return 0;
     };
     let x = bif_args::<1>(reg);
-    let result = (|| {
-        ets::help_busy_table(process, x[0], false)?;
-        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
-        let super_user = ets::ets_super_user(process);
-        let rt = process.runtime;
-        let registry = rt.ets.read().unwrap();
+    let group = scheduler_reader_group(process);
+    let result = ets::db_get_read_table(process, x[0], group, |table, process| {
         let mut heap = ProcessHeapHandle(&mut process.heap);
-        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
-        let table = ets::table_guard(&registry, &tid, true, &mut *heap.0)?;
-        if !ets::allowed(&table, caller, super_user, false) {
-            return Err(ets::badarg_cause(&mut *heap.0, "access"));
-        }
-        match table
-            .edge_lookup(false, &mut heap)
-            .map_err(|error| ets::err(&mut *heap.0, error))?
-        {
+        match table.edge_lookup(false, &mut heap)? {
             None => Ok(Term::atom(atoms::EOT)),
             Some((key, objects)) => ets::lookup_pair(&mut heap, key, objects),
         }
-    })();
+    })
+    .map_err(|error| ets::err(&mut process.heap, error));
     finish(
         c_p,
         reg,
@@ -1170,26 +1064,15 @@ pub(crate) extern "C" fn ets_last_lookup_1(c_p: *mut ProcessHeader, reg: *mut u6
         return 0;
     };
     let x = bif_args::<1>(reg);
-    let result = (|| {
-        ets::help_busy_table(process, x[0], false)?;
-        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
-        let super_user = ets::ets_super_user(process);
-        let rt = process.runtime;
-        let registry = rt.ets.read().unwrap();
+    let group = scheduler_reader_group(process);
+    let result = ets::db_get_read_table(process, x[0], group, |table, process| {
         let mut heap = ProcessHeapHandle(&mut process.heap);
-        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
-        let table = ets::table_guard(&registry, &tid, true, &mut *heap.0)?;
-        if !ets::allowed(&table, caller, super_user, false) {
-            return Err(ets::badarg_cause(&mut *heap.0, "access"));
-        }
-        match table
-            .edge_lookup(true, &mut heap)
-            .map_err(|error| ets::err(&mut *heap.0, error))?
-        {
+        match table.edge_lookup(true, &mut heap)? {
             None => Ok(Term::atom(atoms::EOT)),
             Some((key, objects)) => ets::lookup_pair(&mut heap, key, objects),
         }
-    })();
+    })
+    .map_err(|error| ets::err(&mut process.heap, error));
     finish(
         c_p,
         reg,
@@ -1206,29 +1089,18 @@ pub(crate) extern "C" fn ets_next_lookup_2(c_p: *mut ProcessHeader, reg: *mut u6
         return 0;
     };
     let x = bif_args::<2>(reg);
-    let result = (|| {
-        ets::help_busy_table(process, x[0], false)?;
-        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
-        let super_user = ets::ets_super_user(process);
-        let rt = process.runtime;
-        let registry = rt.ets.read().unwrap();
+    let group = scheduler_reader_group(process);
+    let result = ets::db_get_read_table(process, x[0], group, |table, process| {
         let mut heap = ProcessHeapHandle(&mut process.heap);
-        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
-        let table = ets::table_guard(&registry, &tid, true, &mut *heap.0)?;
-        if !ets::allowed(&table, caller, super_user, false) {
-            return Err(ets::badarg_cause(&mut *heap.0, "access"));
-        }
         if ets::end_of_table(x[1]) {
-            return Err(ets::badarg());
+            return Err(EtsError::BadArg);
         }
-        match table
-            .adjacent_lookup(x[1], false, &mut heap)
-            .map_err(|error| ets::err(&mut *heap.0, error))?
-        {
+        match table.adjacent_lookup(x[1], false, &mut heap)? {
             None => Ok(Term::atom(atoms::EOT)),
             Some((found, objects)) => ets::lookup_pair(&mut heap, found, objects),
         }
-    })();
+    })
+    .map_err(|error| ets::err(&mut process.heap, error));
     finish(
         c_p,
         reg,
@@ -1245,29 +1117,18 @@ pub(crate) extern "C" fn ets_prev_lookup_2(c_p: *mut ProcessHeader, reg: *mut u6
         return 0;
     };
     let x = bif_args::<2>(reg);
-    let result = (|| {
-        ets::help_busy_table(process, x[0], false)?;
-        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
-        let super_user = ets::ets_super_user(process);
-        let rt = process.runtime;
-        let registry = rt.ets.read().unwrap();
+    let group = scheduler_reader_group(process);
+    let result = ets::db_get_read_table(process, x[0], group, |table, process| {
         let mut heap = ProcessHeapHandle(&mut process.heap);
-        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
-        let table = ets::table_guard(&registry, &tid, true, &mut *heap.0)?;
-        if !ets::allowed(&table, caller, super_user, false) {
-            return Err(ets::badarg_cause(&mut *heap.0, "access"));
-        }
         if ets::end_of_table(x[1]) {
-            return Err(ets::badarg());
+            return Err(EtsError::BadArg);
         }
-        match table
-            .adjacent_lookup(x[1], true, &mut heap)
-            .map_err(|error| ets::err(&mut *heap.0, error))?
-        {
+        match table.adjacent_lookup(x[1], true, &mut heap)? {
             None => Ok(Term::atom(atoms::EOT)),
             Some((found, objects)) => ets::lookup_pair(&mut heap, found, objects),
         }
-    })();
+    })
+    .map_err(|error| ets::err(&mut process.heap, error));
     finish(
         c_p,
         reg,
@@ -1288,48 +1149,30 @@ pub(crate) extern "C" fn ets_safe_fixtable_2(
         return 0;
     };
     let x = bif_args::<2>(reg);
+    let group = scheduler_reader_group(process);
     let result = (|| {
-        ets::help_busy_table(process, x[0], false)?;
-        let caller_pid = process.self_pid().ok_or_else(ets::badarg)?;
-        let caller = caller_pid.to_term().ok_or_else(ets::badarg)?;
-        let super_user = ets::ets_super_user(process);
-        let rt = process.runtime;
-        let registry = rt.ets.read().unwrap();
-        let tid = {
-            let heap = ProcessHeapHandle(&mut process.heap);
-            ets::handle(&mut *heap.0, &registry, x[0])?
-        };
+        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
         if x[1] == Term::atom(atoms::TRUE) {
-            let table = registry
-                .get_shared(&tid)
-                .map_err(|error| ets::err(&mut process.heap, error))?;
-            if !ets::allowed(&table, caller, super_user, false) {
-                return Err(ets::badarg_cause(&mut process.heap, "access"));
-            }
-            ets::with_current_fixed_tables(process, |process_fixations, process| {
-                let mut heap = ProcessHeapHandle(&mut process.heap);
-                ets::fix_table(&mut heap, &table, caller, process_fixations)
-            })?;
-            drop(table);
-            let _ = rt.publish_proc_flag(caller_pid, arinsal_sched::proc_flags::USING_DB);
-        } else {
-            let fine_hash = tid
-                .with_table_lock(|table| table.options().is_fine_locked_hash())
-                .ok_or_else(ets::badarg)?;
-            let mut table = {
-                let heap = ProcessHeapHandle(&mut process.heap);
-                let table = ets::table_guard(&registry, &tid, fine_hash, &mut *heap.0)?;
-                if !ets::allowed(&table, caller, super_user, false) {
-                    return Err(ets::badarg_cause(&mut *heap.0, "access"));
-                }
-                if x[1] != Term::atom(atoms::FALSE) {
-                    return Err(ets::badarg());
-                }
-                table
-            };
-            ets::with_current_fixed_tables(process, |process_fixations, _| {
-                ets::unfix_table_locked(&mut table, caller, process_fixations)
+            ets::db_get_read_table(process, x[0], group, |table, process| {
+                Ok(ets::fix_table(process, &table, caller))
             })
+            .map_err(|error| ets::err(&mut process.heap, error))??;
+        } else {
+            ets::db_get_table(
+                process,
+                x[0],
+                group,
+                false,
+                ets::db_lock_write_rec,
+                |_, table, process| {
+                    if x[1] != Term::atom(atoms::FALSE) {
+                        return Err(EtsError::BadArg);
+                    }
+                    ets::with_current_fixed_tables(process, |process_fixations, _| {
+                        ets::unfix_table_locked(table, caller, process_fixations)
+                    })
+                },
+            )
             .map_err(|error| ets::err(&mut process.heap, error))?;
         }
         Ok(Term::atom(atoms::TRUE))
@@ -1354,45 +1197,16 @@ pub(crate) extern "C" fn ets_delete_object_2(
         return 0;
     };
     let x = bif_args::<2>(reg);
-    let result = (|| {
-        ets::help_busy_table(process, x[0], false)?;
-        let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
-        let super_user = ets::ets_super_user(process);
-        let rt = process.runtime;
-        let registry = rt.ets.read().unwrap();
-        let heap = ProcessHeapHandle(&mut process.heap);
-        let tid = ets::handle(&mut *heap.0, &registry, x[0])?;
-        if registry
-            .shared(&tid)
-            .map_err(|error| ets::err(&mut *heap.0, error))?
-            .options()
-            .write_concurrency
-            != WriteConcurrency::Disabled
-        {
-            let table = registry
-                .get_shared(&tid)
-                .map_err(|error| ets::err(&mut *heap.0, error))?;
-            if !ets::allowed(&table, caller, super_user, true) {
-                return Err(ets::badarg_cause(&mut *heap.0, "access"));
+    let group = scheduler_reader_group(process);
+    let result =
+        ets::db_get_write_table(process, x[0], group, ets::db_lock_write_rec, |table, _| {
+            match table {
+                ets::TableGuard::Read(table) => table.delete_object_shared(x[1])?,
+                ets::TableGuard::Write(table) => table.delete_object(x[1])?,
             }
-            if table
-                .delete_object_shared(x[1])
-                .map_err(|error| ets::err(&mut *heap.0, error))?
-            {
-                return Ok(Term::atom(atoms::TRUE));
-            }
-        }
-        let mut table = registry
-            .get_mut(&tid)
-            .map_err(|error| ets::err(&mut *heap.0, error))?;
-        if !ets::allowed(&table, caller, super_user, true) {
-            return Err(ets::badarg_cause(&mut *heap.0, "access"));
-        }
-        table
-            .delete_object(x[1])
-            .map_err(|error| ets::err(&mut *heap.0, error))?;
-        Ok(Term::atom(atoms::TRUE))
-    })();
+            Ok(Term::atom(atoms::TRUE))
+        })
+        .map_err(|error| ets::err(&mut process.heap, error));
     finish(
         c_p,
         reg,

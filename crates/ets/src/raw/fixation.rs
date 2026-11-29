@@ -1,11 +1,14 @@
 //! `DbFixation` intrusive table tree and process list.
+// Port of erts/emulator/beam/erl_db.c (fix_table_locked, unfix_table_locked), OTP-29.1.1.
+
+use std::ptr::NonNull;
 
 use arinsal_term::{MagicBin, Term, cmp};
 
 use crate::Tid;
 
 /// One `DbFixation`, linked in a table's `fixing_procs` tree and a process's PSD list.
-struct DbFixation {
+pub(crate) struct DbFixation {
     pid: Term,
     table: MagicBin,
     count: usize,
@@ -40,7 +43,8 @@ impl ProcessFixations {
     }
 
     /// Insert a new node into the process's circular fixation list.
-    fn insert(&mut self, node: *mut DbFixation) {
+    pub(crate) fn insert(&mut self, node: NonNull<DbFixation>) {
+        let node = node.as_ptr();
         // SAFETY: `node` is a live Box allocation and the PSD head is protected by its main lock.
         unsafe {
             if self.0.is_null() {
@@ -199,17 +203,16 @@ impl FixingProcs {
         }
     }
 
-    /// Increment the process's fixation, inserting its `DbFixation` on first use.
+    /// Increment the process's fixation, returning a fresh node for the process list.
     pub(crate) fn fix(
         &mut self,
         pid: Term,
         table: super::TableBtid,
-        process: &mut ProcessFixations,
-    ) -> bool {
+    ) -> Option<NonNull<DbFixation>> {
         if let Some(node) = self.lookup(pid) {
             // SAFETY: the tree root and node links are protected by the table lock.
             unsafe { (*node).count += 1 };
-            return false;
+            return None;
         }
         let node = Box::into_raw(Box::new(DbFixation {
             pid,
@@ -223,8 +226,7 @@ impl FixingProcs {
             tabs_next: std::ptr::null_mut(),
         }));
         self.insert_node(node);
-        process.insert(node);
-        true
+        NonNull::new(node)
     }
 
     /// Decrement one fixation and unlink the process node when its count reaches zero.

@@ -136,6 +136,20 @@ impl Default for RwMtx {
 }
 
 impl RwMtx {
+    /// The caller's reader group is used only by a frequent-read lock.
+    #[inline(always)]
+    pub(crate) fn calling_reader_group(&self) -> usize {
+        if self.is_frequent_read() {
+            arinsal_term::current_reader_group()
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn is_frequent_read(&self) -> bool {
+        self.readers.is_some()
+    }
+
     /// `ethr_rwmutex_init` with the default spin counts (`mtxb_init`).
     pub fn new() -> Self {
         Self::with_readers(None)
@@ -1026,11 +1040,7 @@ impl<T> RwMtxLock<T> {
 
     /// Lock for reading (`ethr_rwmutex_rlock`) as the calling thread's reader group.
     pub fn read(&self) -> RwMtxReadGuard<'_, T> {
-        self.read_at(if self.mtx.readers.is_some() {
-            arinsal_term::current_reader_group()
-        } else {
-            0
-        })
+        self.read_at(self.mtx.calling_reader_group())
     }
 
     /// Lock for reading in reader group `group`, the scheduler id of the caller.
@@ -1076,6 +1086,15 @@ impl<T> Drop for RwMtxReadGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
         self.lock.mtx.read_unlock(self.group);
+    }
+}
+
+impl<'a, T> RwMtxReadGuard<'a, T> {
+    // Port of erts/emulator/beam/erl_db.c:5231 (unfix_table_locked), OTP-29.1.1.
+    pub(crate) fn unlock_and_write(self) -> RwMtxWriteGuard<'a, T> {
+        let lock = self.lock;
+        drop(self);
+        lock.write()
     }
 }
 

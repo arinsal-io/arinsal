@@ -8,7 +8,7 @@ const SOURCE: &str = r#"
          tail_delete/0, tail_delete_in_fun/0, catree_update_counter/0,
          insert_list_trap_cursor/0, overwrite_memory/0, overwrite_binary_refc/0,
          overwrite_readers/0, delete_race_badarg/0, named_rename_race/0,
-         named_insert_continuation/0]).
+         named_insert_continuation/0, ordered_counter_resize_memory/0]).
 
 sample_terms() ->
     [{"abc", abc, 42, -7, 1.5, <<1,2,3>>, [a|b], {nested, {deep, [1,2,3]}}},
@@ -259,6 +259,29 @@ overwrite_memory() ->
      overwrite_memory_case(bag, []),
      overwrite_memory_case(duplicate_bag, [])].
 
+ordered_counter_resize_memory() ->
+    [begin
+        T = ets:new(t, [ordered_set | Extra]),
+        true = ets:insert(T, [{1, 0}, {2, 0}, {3, 0}]),
+        1 = ets:first(T),
+        Initial = ets:info(T, memory),
+        Large = 1 bsl 67,
+        Large = ets:update_counter(T, 2, Large),
+        Grown = ets:info(T, memory),
+        Incremented = ets:update_counter(T, 2, 1),
+        SameSize = ets:info(T, memory),
+        3 = ets:next(T, 2),
+        0 = ets:update_counter(T, 2, -Incremented),
+        Shrunk = ets:info(T, memory),
+        BadDefault = try ets:update_counter(T, 4, {1, 1}, {4, 0})
+                     catch error:badarg -> badarg end,
+        AfterRollback = ets:info(T, memory),
+        {[M - Initial || M <- [Grown, SameSize, Shrunk, AfterRollback]],
+         BadDefault, ets:tab2list(T)}
+     end || Extra <- [[], [compressed],
+                      [{write_concurrency, true}],
+                      [compressed, {write_concurrency, true}]]].
+
 overwrite_memory_case(Type, Extra) ->
     T = ets:new(t, [Type | Extra]),
     Empty = ets:info(T, memory),
@@ -373,6 +396,11 @@ fn native_loop_matches_otp_29() {
 #[test]
 fn catree_update_counter_matches_otp_29() {
     assert_same("catree_update_counter");
+}
+
+#[test]
+fn ordered_ets_counter_resize_memory_matches_otp_29() {
+    assert_same("ordered_counter_resize_memory");
 }
 
 #[test]

@@ -188,6 +188,10 @@ impl Task for Process {
         })
     }
 
+    fn trace_flush_task(pid: Pid) -> Option<crate::signals::Pending> {
+        Some(crate::signals::Pending::flush_trace_messages(pid))
+    }
+
     // Port of erts/emulator/beam/erl_trace.c (erts_system_profile_flags.runnable_procs), OTP-29.1.1.
     fn runnable_procs_profiled() -> bool {
         crate::natives::misc::profile_runnable_procs()
