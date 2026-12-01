@@ -192,11 +192,16 @@ pub(crate) fn check_term(heap: &ProcessHeap, term: Term, context: &str) {
 
 /// Check one term load. Immediates and an inactive checker return.
 #[inline(always)]
-pub fn check_if_active(heap: &ProcessHeap, term: Term, context: &str) {
+pub fn check_if_active(
+    heap: &ProcessHeap,
+    messages: &dyn crate::GcMessageQueue,
+    term: Term,
+    context: &str,
+) {
     if !active() || !term.is_pointer() {
         return;
     }
-    if accepted(heap, term) {
+    if accepted_with_saved_messages(heap, messages, term) {
         return;
     }
     fail(heap, term, context);
@@ -206,7 +211,12 @@ pub fn check_if_active(heap: &ProcessHeap, term: Term, context: &str) {
 /// validation active). A message about to be copied must only name live allocations; the
 /// first dangling child is reported with the path depth so the step that left it stale can be
 /// named. Not an erts function: erts relies on `erts_check_heap` in debug builds.
-pub fn check_deep_if_active(heap: &ProcessHeap, term: Term, context: &str) {
+pub fn check_deep_if_active(
+    heap: &ProcessHeap,
+    messages: &dyn crate::GcMessageQueue,
+    term: Term,
+    context: &str,
+) {
     if !active() || !term.is_pointer() {
         return;
     }
@@ -220,7 +230,7 @@ pub fn check_deep_if_active(heap: &ProcessHeap, term: Term, context: &str) {
         if seen > 4_000_000 {
             return;
         }
-        if !accepted(heap, t) {
+        if !accepted_with_saved_messages(heap, messages, t) {
             fail(
                 heap,
                 t,
@@ -245,25 +255,43 @@ pub fn check_deep_if_active(heap: &ProcessHeap, term: Term, context: &str) {
 
 /// Check every root the collector just rewrote, including the live stack.
 #[inline]
-pub fn check_roots_if_active(heap: &ProcessHeap, roots: &[Term], extra: &[Term], context: &str) {
+pub fn check_roots_if_active(
+    heap: &ProcessHeap,
+    messages: &dyn crate::GcMessageQueue,
+    roots: &[Term],
+    extra: &[Term],
+    context: &str,
+) {
     if !active() {
         return;
     }
     for (index, term) in roots.iter().copied().enumerate() {
-        if !accepted(heap, term) {
+        if !accepted_with_saved_messages(heap, messages, term) {
             fail(heap, term, &format!("{context} after GC root[{index}]"));
         }
     }
     for (index, term) in extra.iter().copied().enumerate() {
-        if !accepted(heap, term) {
+        if !accepted_with_saved_messages(heap, messages, term) {
             fail(heap, term, &format!("{context} after GC extra[{index}]"));
         }
     }
     for (index, term) in heap.stack_terms().enumerate() {
-        if !accepted(heap, term) {
+        if !accepted_with_saved_messages(heap, messages, term) {
             fail(heap, term, &format!("{context} after GC stack[{index}]"));
         }
     }
+}
+
+fn accepted_with_saved_messages(
+    heap: &ProcessHeap,
+    messages: &dyn crate::GcMessageQueue,
+    term: Term,
+) -> bool {
+    accepted(heap, term)
+        || messages.for_each_saved_fragment(heap, &mut |words| {
+            let start = words.as_ptr() as usize;
+            (start..start + std::mem::size_of_val(words)).contains(&((term.0 & !7) as usize))
+        })
 }
 
 /// Verify every root after collection in debug builds, even when load-time
@@ -340,11 +368,24 @@ fn area_of(areas: &[(usize, usize, &'static str)], address: usize) -> Option<&'s
 /// or a literal, no old-generation object points into the young generation, and every
 /// `wrt_bins` node is a `BinRef` in a used heap area. Not an erts function: erts checks the
 /// same heap shape in debug builds with `erts_check_heap` and `disallow_heap_frag_ref_in_old_heap`.
-pub fn check_heap_bits_if_active(heap: &ProcessHeap, context: &str) {
+pub fn check_heap_bits_if_active(
+    heap: &ProcessHeap,
+    messages: &dyn crate::GcMessageQueue,
+    context: &str,
+) {
     if !active() {
         return;
     }
-    let areas = used_areas(heap);
+    let mut areas = used_areas(heap);
+    messages.for_each_saved_fragment(heap, &mut |words| {
+        let start = words.as_ptr() as usize;
+        areas.push((
+            start,
+            start + std::mem::size_of_val(words),
+            "message fragment",
+        ));
+        false
+    });
     let literals = crate::literal::literal_area();
     let valid_target = |address: usize| -> Result<&'static str, String> {
         let area = if let Some(area) = area_of(&areas, address) {
@@ -505,7 +546,7 @@ mod tests {
             return;
         }
         let heap = ProcessHeap::new();
-        super::check_if_active(&heap, Term(0x1002), "test");
+        super::check_if_active(&heap, &(), Term(0x1002), "test");
     }
 
     #[cfg(target_os = "macos")]

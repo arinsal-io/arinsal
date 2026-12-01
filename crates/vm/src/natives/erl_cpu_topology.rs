@@ -299,11 +299,7 @@ fn topology_term(
 
 /// `erts_set_cpu_topology`: replaces `user_cpudata` under `cpuinfo_rwmtx`.
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_set_cpu_topology), OTP-29.1.1.
-pub(crate) fn set_cpu_topology(
-    process: &mut Process,
-    value: Term,
-    error_function: &str,
-) -> Result<Term, VmError> {
+pub(crate) fn set_cpu_topology(process: &mut Process, value: Term) -> Result<Term, VmError> {
     let topology_state = &process.runtime().cpu_topology;
     let scheduler = process
         .runtime()
@@ -314,15 +310,9 @@ pub(crate) fn set_cpu_topology(
     let new = if value == Term::atom(arinsal_term::atoms::UNDEFINED) {
         None
     } else {
-        let owned = arinsal_term::to_owned(value)
-            .map_err(|_| super::sys::bif_error_for(process, error_function, &[value], "badarg"))?;
+        let owned = arinsal_term::to_owned(value).map_err(|_| super::sys::badarg())?;
         if !valid_cpu_topology(&owned) {
-            return Err(super::sys::bif_error_for(
-                process,
-                error_function,
-                &[value],
-                "badarg",
-            ));
+            return Err(super::sys::badarg());
         }
         Some(canonical_cpu_topology(owned))
     };
@@ -330,20 +320,14 @@ pub(crate) fn set_cpu_topology(
     let bindings = scheduler_bindings(&data, scheduler.worker_count());
     if !scheduler.set_cpu_bindings(&bindings) {
         drop(data);
-        return Err(super::sys::bif_error_for(
-            process,
-            error_function,
-            &[value],
-            "badarg",
-        ));
+        return Err(super::sys::badarg());
     }
     Ok(previous)
 }
 
 /// `erts_bind_schedulers`: updates the protected bind order and scheduler CPU map.
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_bind_schedulers), OTP-29.1.1.
-pub(crate) fn bind_schedulers(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
-    let value = args[1];
+pub(crate) fn bind_schedulers(process: &mut Process, value: Term) -> Result<Term, VmError> {
     #[cfg(target_os = "linux")]
     {
         const NAMES: &[&str] = &[
@@ -358,12 +342,7 @@ pub(crate) fn bind_schedulers(process: &mut Process, args: &[Term]) -> Result<Te
             "unbound",
         ];
         let Some(name) = super::sys::atom_name(value).filter(|name| NAMES.contains(name)) else {
-            return Err(super::sys::bif_error(
-                process,
-                "system_flag",
-                args,
-                "badarg",
-            ));
+            return Err(super::sys::badarg());
         };
         let order = CpuBindOrder::from_system_flag(name).expect("validated scheduler bind type");
         let runtime = process.runtime();
@@ -375,30 +354,20 @@ pub(crate) fn bind_schedulers(process: &mut Process, args: &[Term]) -> Result<Te
             .expect("cpuinfo_rwmtx");
         let old = data.cpu_bind_order;
         let bindings = scheduler_bindings_for_order(&data, order, scheduler.worker_count())
-            .ok_or_else(|| super::sys::bif_error(process, "system_flag", args, "badarg"))?;
+            .ok_or_else(super::sys::badarg)?;
         if !scheduler.set_cpu_bindings(&bindings) {
-            return Err(super::sys::bif_error(
-                process,
-                "system_flag",
-                args,
-                "badarg",
-            ));
+            return Err(super::sys::badarg());
         }
         data.cpu_bind_order = order;
         Ok(crate::atom_cache::put(old.sort_name()))
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = value;
+        let _ = process;
         if value == crate::atom_cache::put("unbound") {
             Ok(crate::atom_cache::put("unbound"))
         } else {
-            Err(super::sys::bif_error(
-                process,
-                "system_flag",
-                args,
-                "notsup",
-            ))
+            Err(VmError::Freason(arinsal_term::exc::EXC_NOTSUP))
         }
     }
 }

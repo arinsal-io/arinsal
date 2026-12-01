@@ -127,8 +127,11 @@ pub(crate) fn erts_gc_after_bif_call_lhf(
     regs: &mut [Term],
     arity: usize,
 ) -> u64 {
-    // `if (!p->mbuf) live_hf_end = ERTS_INVALID_HFRAG_PTR` is applied where the collection
-    // takes the mark (ProcessHeap::gc_live_hf_end).
+    let live_hf_end = if p.heap.abi.mbuf.is_empty() {
+        arinsal_term::raw::INVALID_HFRAG_PTR
+    } else {
+        live_hf_end
+    };
     // Port of erl_gc.c:428-445: `if (p->flags & (F_HIBERNATE_SCHED | F_DISABLE_GC))`.
     // Hibernate must not be followed by an ordinary GC; F_DISABLE_GC still books live_hf_end
     // on the first trap.
@@ -139,7 +142,7 @@ pub(crate) fn erts_gc_after_bif_call_lhf(
         }
         return result;
     }
-    let (stats, mut result) = if result == THE_NON_VALUE {
+    let (stats, result) = if result == THE_NON_VALUE {
         let live = if p.heap.abi.exc.freason == exc::TRAP {
             usize::from(p.heap.abi.arity)
         } else {
@@ -152,16 +155,14 @@ pub(crate) fn erts_gc_after_bif_call_lhf(
     } else {
         let mut val = [crate::native_hooks::from_raw(result)];
         let stats = p.collect_heap_roots_objv(live_hf_end, &mut [], &mut val, 0);
-        (stats, crate::native_hooks::raw(val[0]))
+        let result = if p.erts_c_p_state_exiting() {
+            THE_NON_VALUE
+        } else {
+            crate::native_hooks::raw(val[0])
+        };
+        (stats, result)
     };
-    // BUMP_REDS(p, cost).
-    p.charge_gc_stats(&stats);
-    if result != THE_NON_VALUE && p.erts_c_p_state_exiting() {
-        // Port of erts/emulator/beam/erl_gc.c:465-469
-        // (erts_gc_after_bif_call_lhf): a collection may kill the process, so its BIF result
-        // must not return to generated code.
-        result = THE_NON_VALUE;
-    }
+    p.bump_gc_reds(stats.reductions);
     result
 }
 
@@ -178,22 +179,11 @@ pub extern "C" fn erts_garbage_collect_nobump(
     let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
         return 0;
     };
-    // `garbage_collect(p, ..., fcalls, ...)` takes the reductions left from the caller, whose
-    // FCALLS lives in a register; a delayed collection (delay_garbage_collection) reads them
-    // from `p->fcalls` here.
-    process.heap.abi.fcalls = fcalls;
     let nobj = usize::try_from(nobj).expect("erts_garbage_collect_nobump: nobj >= 0");
-    if process.gc_must_fetch_signals() {
-        arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-            arinsal_sched::RunCtx::with_current(esdp, |ctx| process.fetch_signals(ctx))
-        })
-        .expect("erts_garbage_collect_nobump runs with scheduler data");
-    }
-    let reds = crate::raw::beam_common_ffi::with_mut_terms(objv, nobj, |roots| {
-        process.ensure_uncharged(need, roots)
+    crate::raw::beam_common_ffi::with_mut_terms(objv, nobj, |roots| {
+        process.garbage_collect_nobump(roots, need, fcalls)
     })
-    .expect("erts_garbage_collect_nobump: objv holds nobj registers");
-    i32::try_from(reds).unwrap_or(i32::MAX).min(fcalls.max(0))
+    .expect("erts_garbage_collect_nobump: objv holds nobj registers")
 }
 
 /// `ARINSAL_GC_STRESS=1`: every process is spawned with the smallest heap, so collections
@@ -213,5 +203,21 @@ mod tests {
     fn garbage_collection_symbol_signature_matches_otp() {
         let _: extern "C" fn(*mut ProcessHeader, usize, *mut u64, i32, i32) -> i32 =
             erts_garbage_collect_nobump;
+    }
+
+    #[test]
+    fn bif_epilogue_charges_one_reduction_when_gc_is_delayed_without_need() {
+        let _node = crate::boot::test_node();
+        let mut process = Process::new(crate::boot::test_runtime());
+        process
+            .heap
+            .set_flag(arinsal_term::pflags::F_DELAY_GC, true);
+        process.heap.abi.fcalls = 37;
+        let result = Term::atom(atoms::OK).tagged_word();
+        similar_asserts::assert_eq!(
+            erts_gc_after_bif_call_lhf(&mut process, 0, result, &mut [], 0),
+            result
+        );
+        similar_asserts::assert_eq!(process.heap.abi.fcalls, 36);
     }
 }

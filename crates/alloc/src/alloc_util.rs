@@ -243,6 +243,7 @@ impl UsedBlock {
     }
 
     /// `ERTS_CRR_ALCTR_FLG_*` bits of the owner word.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn flags(self) -> usize {
         self.allctr & CRR_ALCTR_FLG_MASK
@@ -997,7 +998,7 @@ impl AllocUtil {
         &self.allctr.tail
     }
 
-    fn state_mut(&mut self) -> &mut AllctrState {
+    pub(crate) fn state_mut(&mut self) -> &mut AllctrState {
         self.allctr.state_mut(&mut self.access)
     }
 
@@ -1109,9 +1110,12 @@ impl AllocUtil {
     pub(crate) fn dealloc_block(
         &mut self,
         allocation: Allocation,
-        info: usize,
+        allocation_type: crate::typed::ErtsAlcType,
+        flags: u32,
+        fix: Option<&mut crate::instances::FixList>,
     ) -> Result<bool, AllocError> {
-        self.state_mut().dealloc_block(allocation, info)
+        self.state_mut()
+            .dealloc_block(allocation, allocation_type, flags, fix)
     }
 }
 
@@ -1256,13 +1260,6 @@ impl AllctrState {
         self.class_stats[0].blocks.current + self.class_stats[1].blocks.current
     }
 
-    /// Payload bytes of the block an allocation of `size` bytes gets: the block is at least
-    /// `min_block_size` (a free block must hold its tree node), so a small fixed-size type's
-    /// block reports more than was asked for when it is read back from its header.
-    pub(crate) fn payload_capacity(&self, size: usize) -> usize {
-        block_size(size, self.strategy).map_or(size, |block| block - BLOCK_HEADER)
-    }
-
     /// Allocates a payload of `size` bytes.
     #[inline(always)]
     pub fn alloc(&mut self, size: usize) -> Result<Allocation, AllocError> {
@@ -1278,7 +1275,19 @@ impl AllctrState {
     /// Port of `do_erts_alcu_alloc` / `mbc_alloc`, `erl_alloc_util.c:2377`, OTP-29.1.1.
     #[inline]
     pub(crate) fn alloc_blk(&mut self, size: usize) -> Result<usize, AllocError> {
+        self.inc_alloc_calls();
+        self.alloc_block(size)
+    }
+
+    #[inline(always)]
+    pub(crate) fn inc_alloc_calls(&mut self) {
         self.stats.alloc_calls += 1;
+    }
+
+    /// Allocates a block from its carrier after the logical allocation has been counted.
+    // Port of erts/emulator/beam/erl_alloc_util.c (do_erts_alcu_alloc), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn alloc_block(&mut self, size: usize) -> Result<usize, AllocError> {
         let block_size = block_size(size, self.strategy)?;
         if block_size >= self.sbct() {
             return self.alloc_sbc(block_size);

@@ -23,10 +23,7 @@ const VERSION_MAGIC: u8 = 131;
 /// `ErtsDistExternalData`: the bytes and the part not yet decoded (`extp`..`ext_endp`, as
 /// offsets into them). `binp` is the Binary the bytes live in; it is NULL (`None`) for an
 /// `ErtsDistExternal` on the stack over the input buffer, whose bytes are then `input`. A
-/// queued message always has a `binp` (`erts_make_dist_ext_copy`). The fragments of a
-/// fragmented message are joined by the dist entry before the message is queued
-/// (`reassemble_port_fragment`), so one data block with `frag_id == 1` is all a message
-/// carries and `seq_id`/`frag_id` are not kept.
+/// queued message always has a `binp` (`erts_make_dist_ext_copy`).
 pub(crate) struct ErtsDistExternalData {
     pub(crate) extp: usize,
     pub(crate) ext_endp: usize,
@@ -52,12 +49,29 @@ impl ErtsDistExternalData {
             None => &self.input,
         }
     }
+
+    /// Keep a fragment in its own Binary (`erts_dist_ext_frag`).
+    pub(crate) fn retain_binary(&mut self) {
+        if self.binp.is_none() {
+            let bytes = &self.input[self.extp..self.ext_endp];
+            let mut binp = RefcBinary::new_uninit(bytes.len());
+            binp.bytes_mut_unique()
+                .expect("a new Binary is unique")
+                .copy_from_slice(bytes);
+            self.extp = 0;
+            self.ext_endp = bytes.len();
+            self.binp = Some(binp);
+            self.input = Box::default();
+        }
+    }
 }
 
 /// `ErtsDistExternal` (external.h): what `erts_queue_dist_message` attaches to a message whose
 /// term is `THE_NON_VALUE` until the receiver decodes it.
 pub(crate) struct ErtsDistExternal {
     pub(crate) data: ErtsDistExternalData,
+    /// The remaining `ErtsDistExternalData` entries after the first packet.
+    pub(crate) fragments: Vec<ErtsDistExternalData>,
     pub(crate) flags: u32,
     pub(crate) connection_id: u32,
     /// `heap_size`: the decoded size in words, `-1` until `erts_decode_dist_ext_size` ran.
@@ -87,6 +101,34 @@ impl ErtsDistExternal {
         } else {
             (first == VERSION_MAGIC).then_some((1, &ext[1..]))
         }
+    }
+
+    // Port of erts/emulator/beam/external.c (erts_decode_dist_ext_size), OTP-29.1.1.
+    fn join_payload_fragments(&mut self) {
+        if self.fragments.is_empty() {
+            return;
+        }
+        let size = self.ext().len()
+            + self
+                .fragments
+                .iter()
+                .map(|data| data.ext_endp - data.extp)
+                .sum::<usize>();
+        let mut binp = RefcBinary::new_uninit(size);
+        let bytes = binp.bytes_mut_unique().expect("a new Binary is unique");
+        let mut pos = 0;
+        for data in std::iter::once(&self.data).chain(&self.fragments) {
+            let source = &data.bytes()[data.extp..data.ext_endp];
+            bytes[pos..pos + source.len()].copy_from_slice(source);
+            pos += source.len();
+        }
+        self.fragments = Vec::new();
+        self.data = ErtsDistExternalData {
+            extp: 0,
+            ext_endp: size,
+            binp: Some(binp),
+            input: Box::default(),
+        };
     }
 }
 
@@ -130,6 +172,7 @@ pub(crate) fn erts_make_dist_ext_copy(edep: &mut ErtsDistExternal) -> Box<ErtsDi
     };
     Box::new(ErtsDistExternal {
         data,
+        fragments: Vec::new(),
         flags: edep.flags,
         connection_id: edep.connection_id,
         heap_size,
@@ -152,14 +195,18 @@ fn bad_dist_ext(runtime: Option<&crate::process::Runtime>, edep: &ErtsDistExtern
 
 /// `erts_decode_dist_ext_size(edep, kill_connection, payload)`: the heap words the payload
 /// decodes to, `-1` when it is malformed (the connection is killed when `kill_connection`).
-/// A fragmented payload is joined when the dist entry reassembles it, before the message is
-/// queued, so `frag_id` is always 1 here.
+/// A fragmented payload is joined here on the receiver. The control size pass reads only
+/// the first fragment.
 // Port of erts/emulator/beam/external.c (erts_decode_dist_ext_size), OTP-29.1.1.
 pub(crate) fn erts_decode_dist_ext_size(
     runtime: Option<&crate::process::Runtime>,
     edep: &mut ErtsDistExternal,
     kill_connection: bool,
+    payload: bool,
 ) -> isize {
+    if payload {
+        edep.join_payload_fragments();
+    }
     let mut sc = B2tSizeState::default();
     let size = edep.term_bytes().and_then(|(_, bytes)| {
         let mut reds = i64::MAX;
@@ -239,6 +286,7 @@ mod tests {
     fn edep(payload: &[u8], attab: &[Atom]) -> ErtsDistExternal {
         ErtsDistExternal {
             data: ErtsDistExternalData::input(payload.into()),
+            fragments: Vec::new(),
             flags: ERTS_DIST_EXT_DFLAG_HDR | ERTS_DIST_EXT_ATOM_TRANS_TAB,
             connection_id: 0,
             heap_size: -1,
@@ -249,7 +297,7 @@ mod tests {
     }
 
     fn decode(edep: &mut ErtsDistExternal) -> Option<(Term, arinsal_term::message::NodeFragment)> {
-        let need = erts_decode_dist_ext_size(None, edep, false);
+        let need = erts_decode_dist_ext_size(None, edep, false, true);
         if need < 0 {
             return None;
         }
@@ -260,6 +308,34 @@ mod tests {
             erts_decode_dist_ext(None, &mut fac, edep, false)?
         };
         Some((term, hfrag))
+    }
+
+    #[test]
+    fn fragmented_dist_payload_is_joined_after_control_decode() {
+        arinsal_difftest::start_test_allocators();
+        // The first fragment has the control tuple and the first two bytes of a binary.
+        let mut external = edep(&[104, 1, 97, 2, 109, 0, 0, 0, 5, 11, 12], &[]);
+        external.data.retain_binary();
+        let mut continuation = ErtsDistExternalData::input(Box::new([13, 14, 15]));
+        continuation.retain_binary();
+        external.fragments.push(continuation);
+
+        let words =
+            usize::try_from(erts_decode_dist_ext_size(None, &mut external, false, false)).unwrap();
+        let mut ctl = arinsal_term::message::NodeFragment::new_message_buffer(words);
+        let mut heap = ctl.fragment_mut();
+        let mut factory = HeapReservation::new(&mut heap, words);
+        let control = erts_decode_dist_ext(None, &mut factory, &mut external, false).unwrap();
+        let control = arinsal_term::raw::Tuple::try_from(control).unwrap();
+        assert_eq!(control.get(0).and_then(Term::as_small), Some(2));
+        assert_eq!(external.fragments.len(), 1);
+
+        let (payload, _payload_heap) = decode(&mut external).unwrap();
+        assert_eq!(
+            arinsal_term::to_owned(payload).unwrap(),
+            arinsal_etf::OwnedTerm::Binary(vec![11, 12, 13, 14, 15])
+        );
+        assert!(external.fragments.is_empty());
     }
 
     /// `{ATOM_CACHE_REF 0, 1}` with `attab = [ok]` decodes to `{ok, 1}` and `extp` moves past

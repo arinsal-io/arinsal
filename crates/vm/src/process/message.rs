@@ -20,8 +20,8 @@ pub struct Message {
     pub(super) priority: bool,
     /// Sent by a process without a seq_trace token (`ERL_MESSAGE_TOKEN == NIL`).
     pub(super) seq_nil: bool,
-    /// The alias the message was sent through, 0 for none (checked when it is handled).
-    pub(super) alias: u64,
+    /// The alias in the ALTACT signal's data, or NIL.
+    pub(super) alias: Term,
     /// `ErtsExitSignalData.u.link.flags & ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` for exit signals.
     pub(super) normal_kills: bool,
     /// The data is in the heap fragment inline in this message's own node
@@ -30,16 +30,26 @@ pub struct Message {
 }
 
 /// The one word of [`Message::data`].
-pub(super) type MessageData = arinsal_term::message::MessageData<MessageFragment, 22>;
+pub(super) type MessageData =
+    arinsal_term::message::MessageData<MessageFragment, TIMER_FRAGMENT_TYPE>;
+
+const TIMER_FRAGMENT_TYPE: u32 = arinsal_alloc::typed::ErtsAlcType::BIF_TIMER.number();
 
 /// What the sender knows about a message beyond its term: the sequential trace token state
 /// and the alias it was sent through.
-#[derive(Default)]
 pub(super) struct SendMeta {
     pub(super) seq: crate::seq_trace::SeqState,
-    pub(super) alias: u64,
+    pub(super) alias: Term,
 }
 
+impl Default for SendMeta {
+    fn default() -> Self {
+        Self {
+            seq: Default::default(),
+            alias: Term::NIL,
+        }
+    }
+}
 pub(super) struct MessageFragment {
     pub(super) heap: Option<arinsal_term::message::MessageHeap>,
     pub(super) seq_token: Option<Box<crate::seq_trace::Token>>,
@@ -49,7 +59,8 @@ pub(super) struct MessageFragment {
 }
 
 /// A message's attached data, kept in a pointer-stable allocation.
-pub(super) type MessageFragmentBox = arinsal_alloc::typed::FixOrBox<MessageFragment, 22>;
+pub(super) type MessageFragmentBox =
+    arinsal_alloc::typed::FixOrBox<MessageFragment, TIMER_FRAGMENT_TYPE>;
 
 pub(super) fn system_fragment(fragment: MessageFragment) -> MessageFragmentBox {
     MessageFragmentBox::boxed(fragment)
@@ -101,10 +112,25 @@ impl Message {
         }
     }
 
-    /// Mark a message as having arrived through a process alias.
-    pub(crate) fn with_alias(mut self, alias: u64) -> Self {
+    /// Store the distribution control's reference in the message's fragment.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_altact_msg,
+    // send_gen_exit_signal), OTP-29.1.1.
+    pub(crate) fn store_dist_ref(&mut self, reference: Term) -> Term {
+        let fragment = self.fragment_mut().expect("external message data");
+        let mut heap = arinsal_term::message::MessageHeapBlock::with_words(size_object(reference));
+        let copy = arinsal_term::copy_term_infallible(reference, &mut heap);
+        fragment.prepend_heap(heap.into_fragment());
+        copy
+    }
+
+    /// Store the alias carried by a distributed ALTACT signal.
+    pub(crate) fn set_dist_alias(&mut self, alias: Term) {
+        self.alias = self.store_dist_ref(alias);
+    }
+
+    /// Use the alias already stored in the incoming control fragment.
+    pub(crate) fn set_fragmented_dist_alias(&mut self, alias: Term) {
         self.alias = alias;
-        self
     }
 
     /// Make a normal exit signal terminate its receiver.
@@ -114,34 +140,22 @@ impl Message {
         self
     }
 
-    /// A message whose term lives on the receiver's heap (sent there by
-    /// `erts_try_alloc_message_on_heap`), not in its own fragment.
-    fn is_heap_root(&self) -> bool {
-        self.term.is_pointer()
-            && !self.combined
-            && !self.has_heap_frag()
-            && self
-                .fragment()
-                .is_none_or(|fragment| fragment.heap.is_none())
-    }
-
-    /// The copy of the sequential trace token that sits on the receiver's heap, a collection
-    /// root like the message term.
-    pub(super) fn append_heap_roots_mut<'a>(&'a mut self, roots: &mut arinsal_term::GcRootSet<'a>) {
-        let heap_root = self.is_heap_root();
+    /// Roots of an internal message with no attached data: `m[]` of erl_gc.c setup_rootset.
+    pub(super) fn visit_heap_roots(&mut self, visit: &mut dyn FnMut(&mut Term)) {
+        visit(&mut self.term);
+        if self.alias.is_pointer() {
+            visit(&mut self.alias);
+        }
         let token_root = self
             .data
             .as_mut()
             .and_then(MessageData::as_attached_mut)
             .filter(|fragment| fragment.heap.is_none())
             .and_then(|fragment| fragment.seq_token.as_mut())
-            .filter(|token| token.root().is_pointer())
+            .filter(|token| token.heap_ref().is_pointer())
             .map(|token| token.heap_ref_mut());
-        if heap_root {
-            roots.push_term(&mut self.term);
-        }
         if let Some(token) = token_root {
-            roots.push_term(token);
+            visit(token);
         }
     }
 
@@ -164,7 +178,23 @@ impl Message {
         // Literals outside the collector's purge area stay shared (copy_struct_litopt).
         let literals = arinsal_term::copy_literal_areas();
         let words = arinsal_term::size_object_litopt(term, &literals);
-        Ok(Self::copy_counted(term, words, None, &literals))
+        Ok(Self::copy_counted(term, words, None, Term::NIL, &literals))
+    }
+
+    /// Copy an exit reason and its reference into the same signal data.
+    pub(crate) fn copy_with_reference(term: Term, reference: Term) -> (Self, Term) {
+        let literals = arinsal_term::copy_literal_areas();
+        let words = arinsal_term::size_object_litopt(term, &literals);
+        let mut message = Self::copy_counted(term, words, None, reference, &literals);
+        let reference = std::mem::replace(&mut message.alias, Term::NIL);
+        (message, reference)
+    }
+
+    /// Copy an exit reason and its destination alias into the signal's heap.
+    pub(crate) fn copy_with_alias(term: Term, alias: Term) -> Self {
+        let literals = arinsal_term::copy_literal_areas();
+        let words = arinsal_term::size_object_litopt(term, &literals);
+        Self::copy_counted(term, words, None, alias, &literals)
     }
 
     /// A message whose term and heap-fragment chain were built in a process-independent NIF
@@ -218,15 +248,18 @@ impl Message {
         term: Term,
         words: usize,
         token: Option<&mut crate::seq_trace::Token>,
+        alias: Term,
         literals: &arinsal_term::LiteralAreas,
     ) -> Self {
         let token_words = token
             .as_deref()
             .map_or(0, crate::seq_trace::Token::heap_words);
-        if words + token_words == 0 {
+        let alias_words = size_object(alias);
+        if words + token_words + alias_words == 0 {
             return Self::immediate(term);
         }
-        let mut fragment = arinsal_term::message::MessageHeapBlock::with_words(words + token_words);
+        let mut fragment =
+            arinsal_term::message::MessageHeapBlock::with_words(words + token_words + alias_words);
         // Size was computed by the caller; copy_struct must not walk the term again
         // (erts_send_message: size_object then copy_struct).
         let term = if words == 0 {
@@ -238,6 +271,8 @@ impl Message {
             let copy = token.build_on(&mut fragment);
             *token.heap_ref_mut() = copy;
         }
+        let alias =
+            arinsal_term::copy_struct(alias, &mut fragment, alias_words).expect("alias size");
         Self {
             term,
             data: Some(MessageData::attached(system_fragment(MessageFragment {
@@ -247,7 +282,7 @@ impl Message {
             }))),
             priority: false,
             seq_nil: false,
-            alias: 0,
+            alias,
             normal_kills: false,
             combined: false,
         }
@@ -262,23 +297,30 @@ impl Message {
         from: Pid,
         term: Term,
         words: usize,
+        alias: Term,
         literals: &arinsal_term::LiteralAreas,
     ) -> MessageNode {
         let mut message = Self::immediate(term);
-        if words == 0 {
+        let alias_words = size_object(alias);
+        if words + alias_words == 0 {
             return arinsal_sched::plain_message_node(from.into(), message);
         }
         message.combined = true;
         let mut node = arinsal_sched::plain_event_node_with_fragment(
             Payload::Message(message, from.into()),
-            words,
+            words + alias_words,
         );
-        let copied = {
+        let (copied, alias) = {
             let mut fragment = node.heap_fragment().expect("inline heap fragment");
-            arinsal_term::copy_struct_litopt_infallible(term, &mut fragment, words, literals)
+            let term =
+                arinsal_term::copy_struct_litopt_infallible(term, &mut fragment, words, literals);
+            let alias =
+                arinsal_term::copy_struct(alias, &mut fragment, alias_words).expect("alias size");
+            (term, alias)
         };
         if let Payload::Message(message, _) = &mut node.payload {
             message.term = copied;
+            message.alias = alias;
         }
         node
     }
@@ -311,7 +353,7 @@ impl Message {
 
     /// Restore the term of a prepared message while keeping its inline fragment.
     // Port of erl_proc_sig_queue.c (convert_prepared_sig_to_msg), OTP-29.1.1.
-    pub(super) fn combined_message(term: Term) -> Self {
+    pub(crate) fn combined_message(term: Term) -> Self {
         Self {
             combined: true,
             ..Self::immediate(term)
@@ -326,7 +368,7 @@ impl Message {
         from_tag: Term,
         from: Term,
         from_type: Term,
-        reference: Option<(u64, Option<Term>)>,
+        reference: Option<Term>,
         reason: Term,
         connection_id: Option<u32>,
         mut token: Option<Box<crate::seq_trace::Token>>,
@@ -336,11 +378,14 @@ impl Message {
         let from_words = size_object(from);
         let reason_words = size_object(reason);
         let token_words = token.as_ref().map_or(0, |token| token.heap_words());
-        let message_words = match reference {
-            Some((_, creator)) => 6 + if creator.is_some() { 4 } else { 3 },
-            None => 4,
-        };
-        let words = from_words + reason_words + token_words + message_words + ExitSignalData::WORDS;
+        let reference_words = reference.map_or(0, size_object);
+        let message_words = if reference.is_some() { 6 } else { 4 };
+        let words = from_words
+            + reason_words
+            + token_words
+            + reference_words
+            + message_words
+            + ExitSignalData::WORDS;
         let mut node = arinsal_sched::plain_event_node_with_fragment(
             Payload::Message(Self::combined_message(Term::NON_VALUE), from_tag),
             words,
@@ -352,9 +397,9 @@ impl Message {
         }
         let from = arinsal_term::copy_struct(from, &mut heap, from_words)
             .expect("exit fragment sized for sender");
-        let reference = reference.map(|(id, creator)| {
-            crate::signals::monitor_reference_term(&mut heap, id, creator)
-                .expect("an internal monitor reference")
+        let reference = reference.map(|reference| {
+            arinsal_term::copy_struct(reference, &mut heap, reference_words)
+                .expect("exit fragment sized for reference")
         });
         let reason = arinsal_term::copy_struct(reason, &mut heap, reason_words)
             .expect("exit fragment sized for reason");
@@ -399,18 +444,18 @@ impl Message {
         } else {
             arinsal_term::atoms::PROCESS
         };
-        let name = monitor.info().name_term();
+        let name = monitor.port_name();
         let mut scratch = [0; 3];
         let monitored = name.map_or(from, |name| {
             let node = crate::atom_cache::put(crate::node_tables::this_node().0);
-            arinsal_term::tuple2_at(scratch.as_mut_ptr(), name, node)
+            arinsal_term::tuple2_at(scratch.as_mut_ptr(), Term::atom(name), node)
         });
         Self::gen_exit_signal(
             arinsal_term::message::sigtag::OP_MONITOR_DOWN,
             from,
             monitored,
             Term::atom(from_type),
-            Some((monitor.reference(), monitor.reference_creator())),
+            Some(monitor.reference_term()),
             reason,
             None,
             None,
@@ -449,17 +494,19 @@ impl Message {
         from: Pid,
         term: Term,
         words: usize,
+        alias: Term,
         literals: &arinsal_term::LiteralAreas,
     ) -> MessageNode {
         let mut message = Self::immediate(term);
-        if words != 0 {
-            let mut heap_frag = arinsal_term::message::NodeFragment::new_message_buffer(words);
-            message.term = arinsal_term::copy_struct_litopt_infallible(
-                term,
-                &mut heap_frag.fragment_mut(),
-                words,
-                literals,
-            );
+        let alias_words = size_object(alias);
+        if words + alias_words != 0 {
+            let mut heap_frag =
+                arinsal_term::message::NodeFragment::new_message_buffer(words + alias_words);
+            let mut fragment = heap_frag.fragment_mut();
+            message.term =
+                arinsal_term::copy_struct_litopt_infallible(term, &mut fragment, words, literals);
+            message.alias =
+                arinsal_term::copy_struct(alias, &mut fragment, alias_words).expect("alias size");
             message.data = Some(MessageData::heap_frag(heap_frag));
         }
         arinsal_sched::plain_message_node(from.into(), message)
@@ -494,7 +541,7 @@ impl Message {
             data: None,
             priority: false,
             seq_nil: false,
-            alias: 0,
+            alias: Term::NIL,
             normal_kills: false,
             combined: false,
         }
@@ -611,7 +658,7 @@ impl Message {
             }))),
             priority: false,
             seq_nil: false,
-            alias: 0,
+            alias: Term::NIL,
             normal_kills: false,
             combined: false,
         })
@@ -675,17 +722,16 @@ impl Message {
     }
 
     /// The term of a signal handled by `process`, its data kept with the process
-    /// (`erts_save_message_in_proc`). The words are never copied onto the young heap: signals
+    /// (`erts_link_mbuf_to_proc`). The words are never copied onto the young heap: signals
     /// are also handled while a dirty scheduler builds at `HEAP_TOP`.
-    // Port of erts/emulator/beam/erl_message.c:965 (erts_save_message_in_proc), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_message.c:563 (erts_link_mbuf_to_proc), OTP-29.1.1.
     pub(crate) fn into_receiver(mut self, process: &mut Process) -> Term {
         debug_assert!(
             !self.combined,
             "a message with inline data stays in its node"
         );
         if let Some(heap_frag) = self.take_heap_frag() {
-            // erts_save_message_in_proc: the fragment is kept with the process.
-            process.heap.adopt_message_node(heap_frag);
+            process.heap.link_message_buffer(heap_frag);
             return self.term;
         }
         if self.fragment().is_none() {
@@ -713,7 +759,9 @@ impl Message {
         if let Some(fragment) = self.fragment_mut()
             && let Some(heap_fragment) = fragment.heap.take()
         {
-            process.heap.adopt_message_heap(heap_fragment);
+            process
+                .heap
+                .link_message_buffer(heap_fragment.into_fragment());
         }
         self.term
     }
@@ -725,6 +773,7 @@ impl Message {
 }
 
 impl arinsal_sched::SignalMessage for Message {
+    type SeqTraceToken = crate::seq_trace::Token;
     type MonitorData = crate::proc_create::ProcessMonitorData;
     type Tracer = crate::trace::Tracer;
     type TraceSession = crate::TraceSessionPointer;
@@ -751,7 +800,7 @@ impl arinsal_sched::SignalMessage for Message {
 
     #[inline]
     fn is_altact_msg(&self) -> bool {
-        self.priority || self.alias != 0
+        self.priority || self.alias != Term::NIL
     }
     /// `erts_proc_sig_handle_incoming` reads the host structure by `ERTS_PROC_SIG_OP(tag)`: a
     /// monitor, demonitor or monitor-down signal is a monitor half, a link a link half, an
@@ -848,12 +897,8 @@ impl
         crate::proc_create::OriginMonitor,
     > for Event<Message>
 {
-    fn from_half(
-        data: arinsal_alloc::typed::FixAllocArc<crate::proc_create::ProcessMonitorData>,
-        target: bool,
-        down: bool,
-    ) -> Self {
-        let half = crate::proc_create::ProcessMonitorData::from_signal(data, target);
+    fn from_half(half: crate::proc_create::ProcessMonitor, down: bool) -> Self {
+        let target = half.view().is_target();
         let signal = if down {
             let reason = half.view().other();
             arinsal_sched::Signal::MonitorDownHalf { half, reason }
@@ -920,22 +965,27 @@ impl Message {
 impl Message {
     /// A distribution message whose payload is still encoded: `ERL_MESSAGE_TERM(mp) =
     /// THE_NON_VALUE` with the `ErtsDistExternal` attached.
-    /// The message keeps `erts_make_dist_ext_copy(dist_ext)`.
+    /// A fragmented message keeps the control fragment. An unfragmented message takes
+    /// `erts_make_dist_ext_copy(dist_ext)` from its temporary control buffer.
     // Port of erts/emulator/beam/erl_message.c (erts_queue_dist_message, the message it
     // builds), OTP-29.1.1.
     // `ERL_MESSAGE_TOKEN(mp) = token`: `NIL` when the operation carried none.
     pub(crate) fn dist_external(
         mut dist_ext: crate::natives::external_dist::ErtsDistExternal,
+        hfrag: Option<arinsal_term::message::NodeFragment>,
         token: Option<Box<crate::seq_trace::Token>>,
     ) -> Self {
         let mut message = Self::immediate(Term::NON_VALUE);
         message.seq_nil = token.is_none();
+        let dist_ext = if hfrag.is_some() {
+            Box::new(dist_ext)
+        } else {
+            crate::natives::external_dist::erts_make_dist_ext_copy(&mut dist_ext)
+        };
         message.set_fragment(system_fragment(MessageFragment {
-            heap: None,
+            heap: hfrag.map(arinsal_term::message::MessageHeap::Node),
             seq_token: token,
-            dist_ext: Some(crate::natives::external_dist::erts_make_dist_ext_copy(
-                &mut dist_ext,
-            )),
+            dist_ext: Some(dist_ext),
         }));
         message
     }
@@ -954,11 +1004,12 @@ pub(crate) fn erts_queue_dist_message(
     sched: &arinsal_sched::Scheduler<Process>,
     rcvr: Pid,
     dist_ext: crate::natives::external_dist::ErtsDistExternal,
+    hfrag: Option<arinsal_term::message::NodeFragment>,
     token: Option<Box<crate::seq_trace::Token>>,
     from: Term,
 ) {
     let node = Term::atom(dist_ext.dep);
-    let message = Message::dist_external(dist_ext, token);
+    let message = Message::dist_external(dist_ext, hfrag, token);
     sched.erts_queue_dist_message(rcvr, from, arinsal_sched::plain_message_node(node, message));
 }
 
@@ -982,7 +1033,7 @@ pub(crate) fn erts_proc_sig_decode_dist(
     let need = if edep.heap_size >= 0 {
         edep.heap_size
     } else {
-        let need = erts_decode_dist_ext_size(runtime, edep, true);
+        let need = erts_decode_dist_ext_size(runtime, edep, true, true);
         if need < 0 {
             // bad signal; remove it...
             return false;
@@ -1002,7 +1053,21 @@ pub(crate) fn erts_proc_sig_decode_dist(
     };
     // erts_free_dist_ext_copy, then the buffer becomes the message's data.
     fragment.dist_ext = None;
-    fragment.heap = Some(arinsal_term::message::MessageHeap::Node(hfrag));
+    fragment.prepend_heap(hfrag);
     msgp.term = msg;
     true
+}
+
+impl MessageFragment {
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_decode_dist), OTP-29.1.1.
+    fn prepend_heap(&mut self, hfrag: arinsal_term::message::NodeFragment) {
+        let heap = if let Some(heap) = self.heap.take() {
+            let mut heap = heap.into_fragment();
+            heap.prepend(hfrag);
+            heap
+        } else {
+            hfrag
+        };
+        self.heap = Some(arinsal_term::message::MessageHeap::Node(heap));
+    }
 }

@@ -846,7 +846,6 @@ fn schedule_locked(
 ) -> Term {
     // erts_inspect_frame(c_p->stop, &caller): the continuation on top of the stack.
     let caller = c_p
-        .heap
         .stack_get(0)
         .map_or(0, |word| word.tagged_word() as usize);
     let mfa = c_p.heap.abi.current.cast::<arinsal_term::ErtsCodeMfa>();

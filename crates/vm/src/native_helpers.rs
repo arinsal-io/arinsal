@@ -50,49 +50,16 @@ pub(crate) fn vbump_reds(process: &mut crate::Process, reds: i32) {
 }
 
 /// `BIF_ERROR` of a `bif_table[].f` body: writes `freason` / `fvalue` / `ftrace` and returns
-/// THE_NON_VALUE. The raise path names the BIF: the call fragment's export MFA
-/// (`raise_exception_shared`), `ubif2mfa` for a guard BIF, or `c_p->current` for
-/// `call_bif_shared`. Nothing here reads `c_p->current`, so a guard BIF in a fresh process
-/// (no `current` yet) raises as in erts. A continuation's error that names the original BIF is
-/// `ERTS_BIF_PREP_ERROR_TRAPPED*`: `c_p->current` is that BIF and its arguments go to X0...
-// Port of erts/emulator/beam/bif.h (BIF_ERROR, ERTS_BIF_PREP_ERROR_TRAPPED1/2/3), OTP-29.1.1.
+/// THE_NON_VALUE. The raise path names the BIF from the call fragment, the guard BIF table,
+/// or the current MFA already installed by the call.
+// Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
 #[cold]
 #[inline(never)]
 pub(crate) fn bif_error_trap(header: *mut ProcessHeader, trap: crate::exceptions::Trap) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(header) else {
         return 0;
     };
-    if let Some(bif) = error_trapped_bif(&trap) {
-        process.heap.abi.current = std::ptr::from_ref(bif.mfa()).cast();
-    }
     bif_error(process, trap)
-}
-
-/// `ERTS_BIF_PREP_ERROR_TRAPPED1/2/3(p, reason, bif, args...)`: a continuation's error names
-/// the original BIF, whose arguments go back to X0... The export of that BIF when the error's
-/// frame names one; the caller points `c_p->current` at it, as the macro does.
-// Port of erts/emulator/beam/bif.h (ERTS_BIF_PREP_ERROR_TRAPPED1/2/3), OTP-29.1.1.
-fn error_trapped_bif(trap: &crate::exceptions::Trap) -> Option<&'static arinsal_term::ExportEntry> {
-    let Some(crate::stacktrace::TopFrame::Bif {
-        module,
-        function,
-        args,
-        ..
-    }) = &trap.top
-    else {
-        return None;
-    };
-    let terms = args.inline_terms()?;
-    let atoms = arinsal_term::global_atoms();
-    let bif = arinsal_spec::bif_lookup(
-        atoms.text(*module)?,
-        atoms.text(*function)?,
-        u8::try_from(terms.len()).ok()?,
-    )?;
-    if let Ok(reg) = (crate::Vm {}).x_regs() {
-        reg[..terms.len()].copy_from_slice(terms);
-    }
-    Some(crate::bif_table::trap_export(usize::from(bif.index)))
 }
 
 /// `BIF_ERROR` from a native BIF body: writes only `freason`, `fvalue` and `ftrace` and
@@ -103,27 +70,14 @@ fn error_trapped_bif(trap: &crate::exceptions::Trap) -> Option<&'static arinsal_
 // Port of erts/emulator/beam/bif.h (BIF_ERROR, ERTS_BIF_EXITED: KILL_CATCHES), bif.c
 // (raise_3: `c_p->ftrace`) and beam_common.c (save_stacktrace, EXF_HAS_EXT_INFO), OTP-29.1.1.
 pub(crate) fn bif_error(process: &mut crate::Process, trap: crate::exceptions::Trap) -> u64 {
-    use crate::stacktrace::{BifErrorInfo, TopFrame};
     if trap.untrappable {
         // `KILL_CATCHES(p)`: `handle_error` finds no catch, on either resolver.
         process.heap.abi.catches = 0;
     }
-    let (freason, fvalue, ftrace) = match (&trap.top, trap.trace) {
-        (
-            Some(
-                TopFrame::Bif {
-                    info: BifErrorInfo::Cause(cause),
-                    ..
-                }
-                | TopFrame::BifRegisters {
-                    info: BifErrorInfo::Cause(cause),
-                    ..
-                },
-            ),
-            _,
-        ) => (
+    let (freason, fvalue, ftrace) = match (trap.cause, trap.trace) {
+        (Some(cause), _) => (
             arinsal_beamasm::exc::EXC_BADARG | arinsal_beamasm::exc::EXF_HAS_EXT_INFO,
-            *cause,
+            cause,
             0,
         ),
         (_, Some(trace)) => (

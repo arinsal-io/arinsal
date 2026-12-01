@@ -228,6 +228,18 @@ run1() ->
         {unalias_bad, catching(fun() -> M:unalias(foo) end)},
         {unalias_plain_ref, unalias(make_ref())},
         {unalias_other, unalias(OtherAlias)},
+        {demonitor_keeps_explicit_alias, (fun() ->
+            P = spawn(fun idle/0),
+            A = monitor(process, P, [{alias, explicit_unalias}]),
+            true = demonitor(A, [info]),
+            false = demonitor(A, [info]),
+            A ! through_alias,
+            Delivery = receive through_alias -> received after 2000 -> timeout end,
+            true = unalias(A),
+            A ! stale,
+            P ! stop,
+            {Delivery, receive stale -> received after 0 -> dropped end}
+        end)()},
         {unalias_keeps_only_the_monitor, (fun() ->
             P = spawn(fun idle/0),
             A = monitor(process, P, [{alias, explicit_unalias}]),

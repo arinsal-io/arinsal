@@ -26,25 +26,25 @@ fn badarg() -> VmError {
 }
 
 fn flag_value(process: &Process, name: &str) -> Option<Term> {
-    if name == "error_handler" {
-        crate::proc_create::raw::erts_psd_get_term(
+    match name {
+        "error_handler" => crate::proc_create::raw::erts_psd_get_term(
             &process.psd,
             crate::proc_create::raw::ERTS_PSD_ERROR_HANDLER,
-        )
-    } else {
-        process.cold.as_ref()?.flags.get(name)
+        ),
+        "priority" => process.user_priority,
+        _ => None,
     }
 }
 
 pub(crate) fn set_flag(process: &mut Process, name: &str, value: Term) -> Option<Term> {
-    if name == "error_handler" {
-        crate::proc_create::raw::erts_psd_set_term(
+    match name {
+        "error_handler" => crate::proc_create::raw::erts_psd_set_term(
             &mut process.psd,
             crate::proc_create::raw::ERTS_PSD_ERROR_HANDLER,
             Some(value),
-        )
-    } else {
-        process.cold_mut().flags.insert(name, value)
+        ),
+        "priority" => process.user_priority.replace(value),
+        _ => unreachable!("unknown process flag {name}"),
     }
 }
 
@@ -1183,7 +1183,6 @@ fn process_info_aux(
             flag_value(src.read(process), text).unwrap_or_else(|| match text {
                 "priority" => Term::atom(arinsal_term::atoms::NORMAL),
                 "error_handler" => Term::atom(arinsal_term::atoms::ERROR_HANDLER),
-                "save_calls" => Term::atom(arinsal_term::atoms::FALSE),
                 _ => Term::small(0).unwrap(),
             })
         }
@@ -1277,10 +1276,7 @@ fn process_info_aux(
         // Port of erts/emulator/beam/erl_bif_info.c:2256 (ERTS_PI_IX_PARENT), OTP-29.1.1.
         36 => {
             let rp = src.read(process);
-            match (
-                rp.parent,
-                rp.cold.as_ref().and_then(|c| c.parent_external.clone()),
-            ) {
+            match (rp.parent, rp.parent_external.clone()) {
                 (Some(parent), _) => parent
                     .to_term()
                     .unwrap_or_else(|| Term::atom(arinsal_term::atoms::UNDEFINED)),
@@ -1481,12 +1477,12 @@ fn process_info_item_monitors(
             Some(crate::proc_create::OriginMonitor::Port {
                 name: Some(name), ..
             }) => Some(Object::NameNode(
-                Term::atom(*name),
+                Term::atom(name),
                 crate::atom_cache::put(crate::node_tables::this_node().0),
             )),
             Some(crate::proc_create::OriginMonitor::Port {
                 port_id: Some(id), ..
-            }) => Some(Object::Term(*id)),
+            }) => Some(Object::Term(id)),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -1537,6 +1533,7 @@ fn process_info_item_monitored_by(
     let mut items = process
         .lt_monitors
         .iter()
+        .filter(|monitor| monitor.kind() != crate::monitor_link::node_type::MONITOR_SUSPEND)
         .map(|monitor| Item::Term(monitor.other()))
         .collect::<Vec<_>>();
     for monitor in process
@@ -1546,7 +1543,7 @@ fn process_info_item_monitored_by(
     {
         match monitor.info().external_origin() {
             Some(origin) => {
-                items.push(Item::ExternalPid(origin.watcher));
+                items.push(Item::ExternalPid(origin.watcher()));
             }
             None => {
                 if let Some(pid) = Some(monitor.other()) {
@@ -1556,14 +1553,13 @@ fn process_info_item_monitored_by(
         }
     }
     items.reverse();
-    if let Some(cold) = process.cold.as_ref() {
-        items.extend(
-            cold.resource_monitors
-                .values()
-                .filter_map(|monitor| monitor.resource_ref())
-                .map(Item::Magic),
-        );
-    }
+    items.extend(
+        process
+            .resource_monitors
+            .values()
+            .filter_map(|monitor| monitor.resource_ref())
+            .map(Item::Magic),
+    );
     *info_reds = info_reds.saturating_add((items.len() / 4) as i32);
 
     let mut result = Term::NIL;
@@ -2260,7 +2256,7 @@ fn backtrace_with(process: &Process) -> Vec<u8> {
     let base = process.heap.heap_cursor().1 as usize;
     let mut yreg = 0usize;
     for index in 0..process.heap.stack_words() {
-        let Some(word) = process.heap.stack_get(index) else {
+        let Some(word) = process.stack_get(index) else {
             continue;
         };
         let raw = word.tagged_word() as usize;
@@ -2496,28 +2492,6 @@ pub(crate) fn process_info_call(
     .unwrap_or_else(|| Err(VmError::Unsupported("process_info scheduler data".into())))
 }
 
-pub(crate) fn collect_heap(
-    process: &mut Process,
-    major: bool,
-    keep: &mut [Term],
-) -> arinsal_term::GcStats {
-    if !process.heap.gc_enabled() {
-        process.gc_deferred = true;
-        return arinsal_term::GcStats::default();
-    }
-    // A requested major sweep must not change the process's own `fullsweep_after`.
-    let fullsweep_after = process.heap.fullsweep_after();
-    if major {
-        process.heap.set_fullsweep_after(0);
-    }
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:8257 (message queue GC scan), OTP-29.1.1.
-    // erl_process.c execute_sys_tasks runs with the process switched out: `c_p->arity`.
-    let live = crate::process::switched_out_live(process);
-    let collected = process.collect_arg_reg(live, keep, 0);
-    process.heap.set_fullsweep_after(fullsweep_after);
-    collected
-}
-
 fn gc_message(process: &mut Process, request_id: Term, ok: bool) -> Result<Term, VmError> {
     make_tuple(
         process,
@@ -2534,10 +2508,8 @@ fn gc_message(process: &mut Process, request_id: Term, ok: bool) -> Result<Term,
 }
 
 pub(crate) fn set_group_leader(process: &mut Process, leader: Pid) -> Result<(), VmError> {
-    let term = leader.to_term().ok_or_else(badarg)?;
-    set_flag(process, "group_leader", term);
+    leader.to_term().ok_or_else(badarg)?;
     process.group_leader = Some(leader);
-    process.cold_mut().group_leader = Some(leader);
     Ok(())
 }
 
@@ -2620,7 +2592,7 @@ fn handle_process_info(
             let reference = block.local_ref(arinsal_sched::unique::ordinary_ref_words(id));
             block.tuple2(reference, info)
         });
-        (reply, info_reds.saturating_mul(4).saturating_add(8))
+        (reply, info_reds.min(i32::MAX / 8) * 4 + 8)
     });
     factory.close(&mut process.heap);
     reply
@@ -3010,11 +2982,6 @@ pub(crate) fn save_calls_flag(process: &mut Process, value: Term) -> Result<Term
             arinsal_term::exc::EXC_BADARG | arinsal_term::exc::EXF_HAS_EXT_INFO,
         ))?;
     let old = crate::trace::set_save_calls(process, n as usize);
-    set_flag(
-        process,
-        "save_calls",
-        Term::small(n).expect("bounded save_calls size"),
-    );
     Ok(Term::small(old as i64).expect("bounded old save_calls size"))
 }
 
@@ -3076,7 +3043,10 @@ fn suspend_core(
     });
     let reference = if outcome.sync {
         let id = arinsal_sched::unique::next_ref_id();
-        Some(crate::signals::reference(process, id))
+        let reference = crate::signals::reference(process, id);
+        process.probe_fetch_signals();
+        process.msgq_set_save_end();
+        Some(reference)
     } else {
         None
     };
@@ -3087,15 +3057,16 @@ fn suspend_core(
         } else {
             Term::atom(atoms::SUSPENDED)
         };
-        crate::suspend::send_sync_suspend(
+        if crate::suspend::send_sync_suspend(
             process,
             me,
             target_pid,
             tag,
             default,
             reference.is_none(),
-        )?;
-        requested = Some(target_pid);
+        )? {
+            requested = Some(target_pid);
+        }
     }
     if outcome.noproc && !parsed.asynchronous {
         return Ok((Term::atom(atoms::BADARG), requested));
@@ -3312,8 +3283,8 @@ fn suspending_term(
     let mut result = Term::NIL;
     for (target, active, outstanding) in rows {
         let target = target.to_term().unwrap_or(Term::NIL);
-        let active = Term::small(i64::from(active)).ok_or_else(badarg)?;
-        let outstanding = Term::small(i64::from(outstanding)).ok_or_else(badarg)?;
+        let active = Term::small(active as i64).ok_or_else(badarg)?;
+        let outstanding = Term::small(outstanding as i64).ok_or_else(badarg)?;
         info_unreserve(reserve, 6);
         result = info_produce(factory, process, *reserve, 6, |block| {
             let tuple = block.tuple3(target, active, outstanding);

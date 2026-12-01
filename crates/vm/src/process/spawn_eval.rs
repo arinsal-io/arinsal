@@ -50,12 +50,11 @@ impl Runtime {
         );
         let mut child =
             Process::with_spawn_registers_sized(self, args.len().max(3), heap_words, min_heap);
-        child.cold_mut().group_leader = None;
         // Port of erts/emulator/beam/erl_process.c:12756-12767 (erl_create_process p->parent),
         // OTP-29.1.1: a remote parent is kept as its external pid.
         let parent_external = arinsal_term::to_owned(parent)
             .map_err(|error| VmError::Unsupported(format!("spawn parent: {error:?}")))?;
-        child.cold_mut().parent_external = Some(Box::new(parent_external));
+        child.parent_external = Some(Box::new(parent_external));
         let copied_args = arinsal_term::copy_struct_litopt(
             decoded_args,
             &mut arinsal_term::ProcessHeapHandle(&mut child.heap),
@@ -735,7 +734,7 @@ impl Vm {
             // cache-line aligned) and may write the scratch words beside the X registers.
             let mut registers = Box::<arinsal_beamasm::SchedulerRegisters>::default();
             registers.x_reg_array[..args.len()].copy_from_slice(args);
-            process.heap.abi.current = std::ptr::from_ref(export.mfa()).cast();
+            process.heap.abi.current = std::ptr::from_ref(&export.info.mfa).cast();
             let reg_ptr = registers.x_reg_array.as_mut_ptr().cast::<u64>();
             if let Some(scheduler_registers) = crate::native_hooks::registers_at(
                 arinsal_beamasm::SchedulerRegisters::from_reg(reg_ptr),

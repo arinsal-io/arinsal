@@ -1,17 +1,42 @@
 //! Port of erts/emulator/beam/erl_process.c and erl_proc_sig_queue.c, OTP-29.1.1.
 
 use super::*;
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-// Port of erts/emulator/beam/erl_monitor_link.c (`erts_monitor_destroy__`), OTP-29.1.1.
-pub(crate) fn drop_dist_port_monitor_object(
-    object: &mut std::mem::ManuallyDrop<Box<arinsal_etf::OwnedTerm>>,
-) {
-    // SAFETY: this monitor owns the initialized box, and its final release invokes this once;
-    // the containing `ManuallyDrop` prevents a second drop after the allocation is freed.
-    unsafe { std::mem::ManuallyDrop::drop(object) }
+/// The owned continuation saved in `p->u.terminate` when an exit yields.
+pub(crate) struct ContinueExitTrap(NonNull<ExitCont>);
+
+impl ContinueExitTrap {
+    // Port of erts/emulator/beam/erl_process.c:14804 (erts_continue_exit_process), OTP-29.1.1.
+    pub(crate) fn new(state: ExitCont) -> Self {
+        const { assert!(std::mem::align_of::<ExitCont>() <= std::mem::align_of::<u64>()) };
+        let ty = ErtsAlcType::CONT_EXIT_TRAP;
+        let size = std::mem::size_of::<ExitCont>();
+        let block = erts_alloc_fnf(ty, size)
+            .unwrap_or_else(|_| erts_alloc_enomem(ty, size))
+            .cast::<ExitCont>();
+        // SAFETY: the short-lived allocator returned a fresh, aligned block for ExitCont.
+        unsafe { block.as_ptr().write(state) };
+        Self(block)
+    }
+
+    pub(crate) fn state_mut(&mut self) -> &mut ExitCont {
+        // SAFETY: the trap owns the initialized state and its caller borrows it exclusively.
+        unsafe { self.0.as_mut() }
+    }
+}
+
+impl Drop for ContinueExitTrap {
+    // Port of erts/emulator/beam/erl_process.c:14779 (erts_continue_exit_process), OTP-29.1.1.
+    fn drop(&mut self) {
+        // SAFETY: the trap owns one initialized ExitCont and frees it exactly once.
+        unsafe { self.0.as_ptr().drop_in_place() };
+        erts_free(ErtsAlcType::CONT_EXIT_TRAP, self.0.cast());
+    }
 }
 
 // Port of erts/emulator/beam/erl_process.h:883-908 (`ErtsPSD`, `ERTS_PSD_*`), OTP-29.1.1:
@@ -34,6 +59,38 @@ pub(crate) fn erts_psd_get_ptr(process_psd: &AtomicPtr<ErtsPSD>, ix: usize) -> *
     // SAFETY: the published PSD allocation lives until Process drop; `data[ix]` is the slot
     // erts returns as `void *`.
     unsafe { (*psd).data[ix].load(Ordering::Acquire) }
+}
+
+type PendingSuspend = crate::process::sig_queue::PendingSuspend;
+use arinsal_sched::erl_process_psd::ERTS_PSD_PENDING_SUSPEND;
+
+pub(crate) fn pending_suspend(psd: &mut AtomicPtr<ErtsPSD>) -> Option<&mut PendingSuspend> {
+    erts_psd_get_mut(psd, ERTS_PSD_PENDING_SUSPEND)
+}
+
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_suspend), OTP-29.1.1.
+pub(crate) fn init_pending_suspend(psd: &mut AtomicPtr<ErtsPSD>) {
+    use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf};
+    let size = std::mem::size_of::<PendingSuspend>();
+    let ptr = erts_alloc_fnf(ErtsAlcType::SIG_DATA, size)
+        .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::SIG_DATA, size));
+    // SAFETY: the allocator returned a uniquely owned, aligned pending-suspend block.
+    unsafe {
+        ptr.cast::<PendingSuspend>()
+            .as_ptr()
+            .write(PendingSuspend::default())
+    };
+    let old = erts_psd_set_ptr(psd, ERTS_PSD_PENDING_SUSPEND, ptr.as_ptr().cast());
+    debug_assert!(old.is_null());
+}
+
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_pending_suspend), OTP-29.1.1.
+pub(crate) fn free_pending_suspend(psd: &mut AtomicPtr<ErtsPSD>) {
+    let old = erts_psd_set_ptr(psd, ERTS_PSD_PENDING_SUSPEND, std::ptr::null_mut());
+    let ptr = std::ptr::NonNull::new(old).expect("a pending suspend block");
+    // SAFETY: the removed slot transferred its exclusively owned SIG_DATA allocation.
+    unsafe { ptr.cast::<PendingSuspend>().as_ptr().drop_in_place() };
+    arinsal_alloc::typed::erts_free(arinsal_alloc::typed::ErtsAlcType::SIG_DATA, ptr.cast());
 }
 
 /// Read one process-specific pointer (`erts_psd_get`).
@@ -181,6 +238,9 @@ fn erts_psd_set_ptr(process_psd: &AtomicPtr<ErtsPSD>, ix: usize, data: *mut c_vo
 
 // Port of erts/emulator/beam/erl_process.c (`delete_process` PSD cleanup), OTP-29.1.1.
 pub(crate) fn destroy_psd(process_psd: &mut AtomicPtr<ErtsPSD>) {
+    if pending_suspend(process_psd).is_some() {
+        free_pending_suspend(process_psd);
+    }
     // `psd = erts_atomic_read_nob(&p->psd)`: the process is being freed, so no other thread
     // reaches the field and no read-modify-write is needed (`&mut` proves it).
     let psd = std::mem::replace(process_psd.get_mut(), std::ptr::null_mut());
@@ -233,6 +293,9 @@ impl Drop for Process {
         crate::receive::raw::recv_marker_free_block(&mut self.heap.abi.sig_qs.recv_mrk_blk);
         arg_reg_free(&mut self.heap.abi);
         destroy_psd(&mut self.psd);
+        if self.heap.abi.msg_frag.is_some() {
+            self.heap.clear_for_exit_with_messages(&mut self.inbox);
+        }
     }
 }
 
@@ -251,10 +314,8 @@ pub(crate) fn initialize_spawned<'a>(
 
     // Construct every owning or fallible value before the first field write. If any of these
     // operations panics, the allocated slot is still wholly uninitialized.
-    let seq_trace_epoch = crate::seq_trace::current_epoch();
     let stats = ProcessStats::default();
     let inbox = process::MessageQueue::default();
-    let sig_cont = arinsal_sched::SigContToken::default();
     let links = LinkTree::default();
     let monitors = MonitorTree::default();
     let lt_monitors = TargetMonitorList::default();
@@ -284,7 +345,6 @@ pub(crate) fn initialize_spawned<'a>(
         std::ptr::addr_of_mut!((*process).seq_token_root).write(Term::NIL);
         std::ptr::addr_of_mut!((*process).seq_trace_clock).write(0);
         std::ptr::addr_of_mut!((*process).seq_trace_lastcnt).write(0);
-        std::ptr::addr_of_mut!((*process).seq_trace_epoch).write(seq_trace_epoch);
         std::ptr::addr_of_mut!((*process).seq_trace_spawn_pending).write(false);
         std::ptr::addr_of_mut!((*process).initial).write(arinsal_term::ErtsCodeMfa {
             module: 0,
@@ -302,14 +362,21 @@ pub(crate) fn initialize_spawned<'a>(
         std::ptr::addr_of_mut!((*process).native_transfer).write(false);
         std::ptr::addr_of_mut!((*process).native_resume_after_call).write(None);
         std::ptr::addr_of_mut!((*process).inbox).write(inbox);
-        std::ptr::addr_of_mut!((*process).sig_cont).write(sig_cont);
         std::ptr::addr_of_mut!((*process).receive_timeout_pos).write(None);
         std::ptr::addr_of_mut!((*process).receive_timeout_next).write(0);
         std::ptr::addr_of_mut!((*process).receive_infinity).write(false);
         std::ptr::addr_of_mut!((*process).links).write(links);
         std::ptr::addr_of_mut!((*process).monitors).write(monitors);
         std::ptr::addr_of_mut!((*process).lt_monitors).write(lt_monitors);
-        std::ptr::addr_of_mut!((*process).cold).write(None);
+        std::ptr::addr_of_mut!((*process).next).write(None);
+        std::ptr::addr_of_mut!((*process).persistent_get_all).write(None);
+        std::ptr::addr_of_mut!((*process).dirty_sys_tasks).write(Vec::new());
+        std::ptr::addr_of_mut!((*process).user_priority).write(None);
+        std::ptr::addr_of_mut!((*process).monitor_nodes).write(0);
+        std::ptr::addr_of_mut!((*process).parent_external).write(None);
+        std::ptr::addr_of_mut!((*process).resource_monitors).write(Default::default());
+        std::ptr::addr_of_mut!((*process).rla_block).write(None);
+        std::ptr::addr_of_mut!((*process).timer_pause).write(None);
         std::ptr::addr_of_mut!((*process).group_leader).write(None);
         std::ptr::addr_of_mut!((*process).parent).write(None);
         std::ptr::addr_of_mut!((*process).exit_cont).write(None);

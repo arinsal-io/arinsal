@@ -1644,8 +1644,10 @@ pub struct NativeAbi {
     /// against null after a light BIF.
     // Port of erts/emulator/beam/erl_process.h (`ErlHeapFragment* mbuf`), OTP-29.1.1.
     pub mbuf: crate::raw::heap_frag::MbufList,
-    /// `live_hf_end`, `msg_frag`.
-    pub _pad_552_568: [u8; 16],
+    /// `live_hf_end`.
+    pub _pad_552_560: [u8; 8],
+    /// `c_p->msg_frag`: the head of the saved `ErtsMessage` list.
+    pub msg_frag: Option<std::ptr::NonNull<u8>>,
     /// `c_p->mbuf_sz`: the used words of `mbuf` and of the heap fragments of `msg_frag`.
     pub mbuf_sz: usize,
     /// `psd`.
@@ -1715,7 +1717,8 @@ impl Default for NativeAbi {
             off_heap: ErlOffHeap::default(),
             _pad_536_544: [0; 8],
             mbuf: crate::raw::heap_frag::MbufList::EMPTY,
-            _pad_552_568: [0; 16],
+            _pad_552_560: [0; 8],
+            msg_frag: None,
             mbuf_sz: 0,
             _pad_576_584: [0; 8],
             bin_vheap_sz: 46_422,
@@ -1766,6 +1769,7 @@ const _: () = assert!(std::mem::size_of::<ErtsSignalPrivQueues>() == 88);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, off_heap) == 520);
 const _: () = assert!(std::mem::offset_of!(ErlOffHeap, overhead) == 8);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, mbuf) == 544);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, msg_frag) == 560);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, mbuf_sz) == 568);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, bin_vheap_sz) == 584);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, state) == 624);
@@ -1789,9 +1793,6 @@ pub struct ProcessHeap {
     pub(crate) bif_hidden_words: usize,
     /// Allocations go to `owners.detached` (see [`ProcessHeap::begin_detached`]).
     pub(crate) detached: bool,
-    /// `p->msg_frag`: received messages whose data stays in their heap fragments until the
-    /// next collection.
-    pub(crate) msg_frag: Vec<crate::message::NodeFragment>,
     /// `c_p->live_hf_end`: the mark saved when a BIF trapped with collection disabled, or
     /// `ERTS_INVALID_HFRAG_PTR`; the collection that follows the continuation uses it instead
     /// of that call's own mark.
@@ -1878,9 +1879,7 @@ pub(crate) struct HeapOwners {
     pub(crate) detached: Option<Box<VecHeap>>,
 }
 
-/// The off-heap lists of a message's inline heap fragment, stored in the fragment header
-/// (`ErlHeapFragment.off_heap`: `first` and `overhead`; the writable list is ours).
-// Port of erts/emulator/beam/erl_message.h (ErlHeapFragment, ErlOffHeap), OTP-29.1.1.
+/// Off-heap owners of temporary inline storage.
 #[derive(Default)]
 pub(crate) struct OffHeapLists {
     pub(crate) off_heap_first: usize,
@@ -1956,6 +1955,12 @@ impl ProcessHeap {
     // Port of erts/emulator/beam/erl_gc.c:2101-2148 (erts_deallocate_young_generation) and
     // erl_process.c:13394-13482 (delete_process), OTP-29.1.1.
     pub fn clear_for_exit(&mut self) {
+        self.clear_for_exit_with_messages(&mut ());
+    }
+
+    /// Release process-owned storage, including the saved messages of the process.
+    // Port of erts/emulator/beam/erl_process.c (delete_process), OTP-29.1.1.
+    pub fn clear_for_exit_with_messages(&mut self, messages: &mut dyn crate::GcMessageQueue) {
         debug_assert!(self.abi.static_flags & ERTS_STC_FLG_SHADOW_PROC == 0);
         // The off-heap lists link objects in the heap and its fragments: release them first.
         crate::gc::release_off_heap_chain(self.abi.off_heap.first);
@@ -1963,19 +1968,13 @@ impl ProcessHeap {
         self.owners = LazyOwners::default();
         let heap = std::mem::replace(&mut self.abi.heap, std::ptr::null_mut());
         let abandoned = std::mem::replace(&mut self.abi.abandoned_heap, std::ptr::null_mut());
-        crate::gc::deallocate_young_generation(
-            heap,
-            abandoned,
-            self.abi.mbuf.take(),
-            &mut self.msg_frag,
-        );
-        self.msg_frag = Vec::new();
+        let mbuf = self.abi.mbuf.take();
+        crate::gc::deallocate_young_generation(heap, abandoned, mbuf, self, messages);
         self.abi.heap_sz = 0;
         self.abi.hend = std::ptr::null_mut();
         self.abi.htop = std::ptr::null_mut();
         self.abi.stop = std::ptr::null_mut();
         self.abi.high_water = std::ptr::null_mut();
-        self.abi.mbuf_sz = 0;
         self.set_flag(pflags::F_ABANDONED_HEAP_USE, false);
         crate::raw::heap_words::heap_free(ErtsAlcType::OLD_HEAP, self.take_old_heap());
         self.live_frag_saved.set(INVALID_HFRAG);
@@ -2116,7 +2115,6 @@ impl ProcessHeap {
             bin_vheap: 0,
             bif_hidden_words: 0,
             detached: false,
-            msg_frag: Vec::new(),
             live_frag_saved: std::cell::Cell::new(INVALID_HFRAG),
             // erl_process.c:12563/12569 (`p->min_vheap_size`, the spawn option or
             // BIN_VH_MIN_SIZE, normalized when parsed) and :12607 (`p->bin_old_vheap_sz`).
@@ -2141,7 +2139,6 @@ impl ProcessHeap {
             bin_vheap: 0,
             bif_hidden_words: 0,
             detached: false,
-            msg_frag: Vec::new(),
             live_frag_saved: std::cell::Cell::new(INVALID_HFRAG),
             owners: LazyOwners::default(),
         }
@@ -2813,14 +2810,9 @@ impl ProcessHeap {
     }
 
     /// Every area of young objects outside the young heap block, as `(start address, used
-    /// words)`: the `mbuf` fragments, the heap fragments of `msg_frag` and the abandoned heap.
+    /// words)`: the `mbuf` fragments and the abandoned heap.
     pub(crate) fn heap_frag_areas(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.mbufs()
-            .chain(
-                self.msg_frag
-                    .iter()
-                    .flat_map(crate::message::NodeFragment::fragment_areas),
-            )
             .chain(self.abandoned_heap().map(|heap| (heap.start, heap.used)))
     }
 
@@ -2831,36 +2823,11 @@ impl ProcessHeap {
             .any(|(start, used)| address >= start && address < start.saturating_add(used * 8))
     }
 
-    /// Adopt a standalone `ErlHeapFragment` without copying its term words: the message
-    /// joins `msg_frag` and its used words count in `mbuf_sz`.
-    // Port of erts/emulator/beam/erl_message.c:965-1000 (erts_save_message_in_proc), OTP-29.1.1.
-    pub fn adopt_message_heap_block(&mut self, source: crate::message::MessageHeapBlock) {
-        self.adopt_message_node(source.into_fragment());
-    }
-
-    /// Keep the inline heap fragment of a received message as a fragment of this process,
-    /// with its off-heap objects linked into this process's lists (`erts_save_message_in_proc`
-    /// for an `ERTS_MSG_COMBINED_HFRAG` message). The words are not copied.
-    // Port of erts/emulator/beam/erl_message.c (erts_save_message_in_proc), OTP-29.1.1.
-    pub fn adopt_message_node(&mut self, mut fragment: crate::message::NodeFragment) {
-        fragment.for_each_fragment_mut(|fragment| {
-            let (off_heap, bin_vheap) = fragment.take_owners();
-            self.absorb_off_heap(off_heap, bin_vheap);
-        });
-        self.abi.mbuf_sz += fragment.len();
-        self.msg_frag.push(fragment);
-    }
-
-    /// Adopt the data of a received message, wherever it was allocated.
-    pub fn adopt_message_heap(&mut self, data: crate::message::MessageHeap) {
-        match data {
-            crate::message::MessageHeap::Heap(heap) => {
-                self.adopt_message_heap_block(heap);
-            }
-            crate::message::MessageHeap::Node(fragment) => {
-                self.adopt_message_node(fragment);
-            }
-        }
+    /// Link a standalone message buffer to this process's `mbuf`.
+    // Port of erts/emulator/beam/erl_message.c:563 (erts_link_mbuf_to_proc), OTP-29.1.1.
+    pub fn link_message_buffer(&mut self, mut fragment: crate::message::NodeFragment) {
+        let last = fragment.fragment_mut().save_fragment_chain(self);
+        self.abi.mbuf.prepend_with_tail(fragment.into_mbuf(), last);
     }
 
     /// Flush the heap a dirty job built directly into this process's free heap window.
@@ -2882,7 +2849,6 @@ impl ProcessHeap {
         self.abi.mbuf.prepend(source.abi.mbuf.take());
         self.abi.mbuf_sz += source.abi.mbuf_sz;
         source.abi.mbuf_sz = 0;
-        self.msg_frag.append(&mut source.msg_frag);
         self.absorb_fragment_owners(&mut source);
     }
 
@@ -2892,7 +2858,6 @@ impl ProcessHeap {
     pub fn message_data_size(&self) -> usize {
         self.mbufs()
             .map(|(_, used)| used)
-            .chain(self.msg_frag.iter().map(crate::message::NodeFragment::len))
             .fold(self.htop_index(), usize::saturating_add)
     }
 
@@ -2915,21 +2880,10 @@ impl ProcessHeap {
         self.absorb_owners(owners, source.bin_vheap);
     }
 
-    /// [`ProcessHeap::absorb_fragment_owners`] of the off-heap owners and virtual binary heap
-    /// words of a message fragment.
-    pub(crate) fn absorb_off_heap(&mut self, mut source: OffHeapLists, bin_vheap: u64) {
-        self.bin_vheap = self.bin_vheap.saturating_add(bin_vheap);
-        if source.off_heap_first == 0 && source.wrt_bins == 0 && source.overhead == 0 {
-            return;
-        }
-        Self::prepend_bin_ref_chain(
-            &mut self.abi.off_heap.first,
-            std::mem::take(&mut source.off_heap_first),
-        );
-        Self::prepend_bin_ref_chain(
-            &mut self.owners.wrt_bins,
-            std::mem::take(&mut source.wrt_bins),
-        );
+    /// Transfer one message fragment's off-heap list and its overhead.
+    // Port of erts/emulator/beam/erl_message.c:980-990 (erts_save_message_in_proc), OTP-29.1.1.
+    pub(crate) fn absorb_message_off_heap(&mut self, source: ErlOffHeap) {
+        Self::prepend_bin_ref_chain(&mut self.abi.off_heap.first, source.first);
         self.abi.off_heap.overhead = self.abi.off_heap.overhead.saturating_add(source.overhead);
     }
 
@@ -3115,18 +3069,15 @@ impl ProcessHeap {
         &self,
         live_hf_end: usize,
     ) -> Option<*mut crate::raw::heap_frag::ErlHeapFragment> {
-        let mut mark = live_hf_end;
         let saved = self.live_frag_saved.replace(INVALID_HFRAG);
-        if saved != INVALID_HFRAG {
-            mark = saved;
-        }
-        // erts_gc_after_bif_call_lhf: `if (!p->mbuf) live_hf_end = ERTS_INVALID_HFRAG_PTR`.
-        if mark == INVALID_HFRAG || self.abi.mbuf.is_empty() {
-            return None;
-        }
-        let mark = mark as *mut crate::raw::heap_frag::ErlHeapFragment;
-        // The mark is on the list unless a collection ran inside the BIF and freed it.
-        (mark.is_null() || self.abi.mbuf.iter().any(|bp| bp.as_ptr() == mark)).then_some(mark)
+        let mark = if self.has_abandoned_heap() {
+            INVALID_HFRAG
+        } else if saved != INVALID_HFRAG {
+            saved
+        } else {
+            live_hf_end
+        };
+        (mark != INVALID_HFRAG).then_some(mark as *mut crate::raw::heap_frag::ErlHeapFragment)
     }
 }
 impl Default for ProcessHeap {

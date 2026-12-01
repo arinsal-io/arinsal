@@ -273,29 +273,40 @@ fn idle_process_layout_stays_compact() {
 
 #[test]
 fn monitor_data_is_one_small_block() {
-    // Both halves of a monitor in one allocation (erts `ErtsMonitorData`); each half is
-    // queued as its own signal, so the signal nodes cost nothing. The inline reference thing
-    // has room for a pid reference's creator (`ErtsPRefThing`, as `ref_heap` in erts); the
-    // rare tag and name are boxed separately. Each half overlays the four-word
-    // `ErtsNonMsgSignal` on its tree or list links, as in erl_monitor_link.h.
-    assert_eq!(std::mem::size_of::<crate::monitor_link::MonLnkNode>(), 48);
+    use crate::monitor_link::{MonLnkNode, MonitorDataHeap, MonitorDataTagged, MonitorSuspend};
+    use crate::proc_create::{MonitorInfo, MonitorSignal, OriginMonitor, ProcessMonitorData};
+    use similar_asserts::assert_eq;
+    use std::mem::size_of;
+
+    assert_eq!(size_of::<MonLnkNode>(), 48);
+    assert_eq!(size_of::<ProcessMonitorData>(), 112);
     assert_eq!(
-        std::mem::size_of::<crate::proc_create::ProcessMonitorData>(),
-        168
+        size_of::<MonitorDataHeap<MonitorInfo, OriginMonitor, MonitorSignal>>(),
+        144
+    );
+    assert_eq!(
+        size_of::<MonitorDataTagged<MonitorInfo, OriginMonitor, MonitorSignal>>(),
+        152
+    );
+    assert_eq!(
+        size_of::<MonitorSuspend<MonitorInfo, OriginMonitor, MonitorSignal>>(),
+        128
     );
 }
 
 #[test]
 fn queued_event_stays_compact() {
-    // ErtsNonMsgSignal ends at mlenoffs. The message sender occupies a payload word,
-    // so moving it from the common header leaves the ordinary node at 72 bytes.
+    // The intrusive link names ErtsSignalCommon. The allocation also carries mlenoffs
+    // and the typed event.
     type Event = arinsal_sched::Event<Message>;
-    type Node = arinsal_term::message::SignalNode<Event>;
+    type Header = arinsal_term::message::SignalNode<Event>;
+    type Node = arinsal_term::message::OwnedSignal<Event>;
     assert_eq!(std::mem::size_of::<Message>(), 32);
     assert_eq!(std::mem::size_of::<arinsal_sched::Signal<Message>>(), 32);
     assert_eq!(std::mem::size_of::<Event>(), 40);
-    assert_eq!(std::mem::offset_of!(Node, value), 32);
-    assert_eq!(std::mem::size_of::<Node>(), 72);
+    assert_eq!(std::mem::size_of::<Header>(), 24);
+    assert_eq!(Node::VALUE_OFFSET, 32);
+    assert_eq!(Node::NODE_BYTES, 72);
 }
 
 /// Live `Process` fields native fragments read in the 768-byte erts prefix.

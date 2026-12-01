@@ -481,7 +481,11 @@ pub extern "C" fn erts_bs_append_checked(
         let unit = unit as usize;
         let live = live as usize;
         let extra_words = extra_words as usize;
-        arinsal_term::validate::check_heap_bits_if_active(&process.heap, "bs_append_checked entry");
+        arinsal_term::validate::check_heap_bits_if_active(
+            &process.heap,
+            &process.inbox,
+            "bs_append_checked entry",
+        );
         let source = x[live];
         if source.classify() != arinsal_term::TermKind::Bitstring {
             set_bs_append_error(process, "type", "badarg");
@@ -631,6 +635,7 @@ pub extern "C" fn erts_bs_append_checked(
             };
             arinsal_term::validate::check_heap_bits_if_active(
                 &process.heap,
+                &process.inbox,
                 "bs_append_checked writable exit",
             );
             crate::native_hooks::raw(term)

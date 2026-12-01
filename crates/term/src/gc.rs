@@ -10,7 +10,6 @@
 use crate::VecHeap;
 use crate::bits::writable_gc_visit;
 use crate::hamt::{boxed_object_words, boxed_term_range};
-use crate::message::NodeFragment;
 use crate::raw::heap_frag::{HeapFrag, MbufList};
 use crate::raw::heap_words::{heap_alloc, heap_free, heap_realloc, move_stack};
 use crate::raw::{copy_words, load, store};
@@ -104,9 +103,18 @@ impl Default for GcRootSet<'_> {
 // Port of erts/emulator/beam/erl_gc.c (young_gen_usage, setup_rootset, offset_mqueue,
 // move_msgs_to_heap) and erl_proc_sig_queue.c (erts_proc_sig_move_msgs_to_heap), OTP-29.1.1.
 pub trait GcMessageQueue {
-    /// Words of the data still attached to queued messages (`young_gen_usage` with
-    /// `FS_ON_HEAP_MSGQ`).
-    fn attached_words(&self) -> usize;
+    /// Walk each used heap-fragment area of the process's saved messages.
+    fn for_each_saved_fragment(
+        &self,
+        _heap: &ProcessHeap,
+        _visit: &mut dyn FnMut(&[u64]) -> bool,
+    ) -> bool {
+        false
+    }
+    /// Free `p->msg_frag` after the off-heap chain and `p->mbuf` have been handled.
+    fn cleanup_saved_messages(&mut self, heap: &mut ProcessHeap) {
+        debug_assert!(heap.abi.msg_frag.is_none());
+    }
     /// Visit the term slots of each queued message whose data is on the process heap
     /// (`!mp->data.attached`): roots in `setup_rootset`, offset by `offset_mqueue`.
     fn for_each_heap_root(&mut self, visit: &mut dyn FnMut(&mut Term));
@@ -118,21 +126,12 @@ pub trait GcMessageQueue {
 
 /// A process without queued messages.
 impl GcMessageQueue for () {
-    fn attached_words(&self) -> usize {
-        0
-    }
     fn for_each_heap_root(&mut self, _visit: &mut dyn FnMut(&mut Term)) {}
     fn move_msgs_to_heap(&mut self, _heap: &mut ProcessHeap) {}
 }
 
 /// Messages as `(term, seq_trace token, attached data)`: the data is `None` once on the heap.
 impl GcMessageQueue for &mut [(Term, Term, Option<crate::message::MessageHeap>)] {
-    fn attached_words(&self) -> usize {
-        self.iter()
-            .filter_map(|(_, _, heap)| heap.as_ref())
-            .map(crate::message::MessageHeap::message_data_size)
-            .fold(0usize, usize::saturating_add)
-    }
     fn for_each_heap_root(&mut self, visit: &mut dyn FnMut(&mut Term)) {
         for (term, token, heap) in self.iter_mut() {
             if heap.is_none() {
@@ -331,41 +330,6 @@ fn sub_bits_update_moved(sub_bits: usize, orig: u64) {
     }
 }
 
-fn binref_chain_nodes(mut link: usize) -> Vec<usize> {
-    let mut nodes = Vec::new();
-    while link != 0 {
-        nodes.push(link);
-        link = crate::heap::load((link as *const u64).wrapping_add(2)) as usize;
-    }
-    nodes
-}
-
-fn rebase_binref_chains(
-    heap: &mut ProcessHeap,
-    nodes: &[usize],
-    old_start: usize,
-    old_end: usize,
-    new_start: usize,
-) {
-    let rebase = |address: usize| {
-        if address >= old_start && address < old_end {
-            new_start + (address - old_start)
-        } else {
-            address
-        }
-    };
-    heap.abi.off_heap.first = rebase(heap.abi.off_heap.first);
-    let Some(owners) = heap.owners.as_mut() else {
-        return;
-    };
-    owners.wrt_bins = rebase(owners.wrt_bins);
-    for &old_node in nodes {
-        let node = rebase(old_node) as *mut u64;
-        let next = crate::heap::load(node.wrapping_add(2)) as usize;
-        crate::heap::store(node.wrapping_add(2), rebase(next) as u64);
-    }
-}
-
 /// Release the reference every node of an off-heap list holds: a refc Binary behind a BinRef,
 /// the owner of a magic reference or the node of an external thing.
 // Port of erts/emulator/beam/erl_binary.h (`erts_bin_release`), OTP-29.1.1.
@@ -416,8 +380,6 @@ struct FromSpace {
     owners: crate::heap::LazyOwners,
     /// `p->mbuf` when the collection began.
     mbuf: MbufList,
-    /// `p->msg_frag` when the collection began.
-    msg_frag: Vec<NodeFragment>,
     /// `p->abandoned_heap` when the collection began.
     abandoned_heap: *mut u64,
 }
@@ -425,39 +387,41 @@ struct FromSpace {
 impl FromSpace {
     /// Free the collected generations after their objects and owners have moved.
     // Port of erts/emulator/beam/erl_gc.c (do_minor, major_collection), OTP-29.1.1.
-    fn release(self) -> Vec<NodeFragment> {
+    fn release(self, heap: &mut ProcessHeap, msgq: &mut dyn GcMessageQueue) {
         let Self {
-            heap,
+            heap: young_heap,
             owners,
             mbuf,
-            mut msg_frag,
             abandoned_heap,
             ..
         } = self;
         drop(owners);
-        deallocate_young_generation(heap, abandoned_heap, mbuf, &mut msg_frag);
-        msg_frag
+        deallocate_young_generation(young_heap, abandoned_heap, mbuf, heap, msgq);
     }
 }
 
 /// Free young heap fragments, saved messages, then the original young heap.
 // Port of erts/emulator/beam/erl_gc.c:2100-2148 (erts_deallocate_young_generation), OTP-29.1.1.
 pub(crate) fn deallocate_young_generation(
-    heap: *mut u64,
+    young_heap: *mut u64,
     abandoned_heap: *mut u64,
     mut mbuf: MbufList,
-    msg_frag: &mut Vec<NodeFragment>,
+    heap: &mut ProcessHeap,
+    msgq: &mut dyn GcMessageQueue,
 ) {
     let original_heap = if abandoned_heap.is_null() {
-        heap
+        young_heap
     } else {
-        let fragment = HeapFrag::from_mem(heap);
+        let fragment = HeapFrag::from_mem(young_heap);
         debug_assert!(!fragment.has_off_heap());
         mbuf.push(fragment);
         abandoned_heap
     };
     drop(mbuf);
-    msg_frag.clear();
+    if heap.abi.msg_frag.is_some() {
+        msgq.cleanup_saved_messages(heap);
+    }
+    heap.abi.mbuf_sz = 0;
     heap_free(ErtsAlcType::HEAP, original_heap);
 }
 
@@ -564,7 +528,7 @@ impl Copier<'_> {
     /// Move every object of the area `start..start + words` (a heap fragment) to `n_htop` in
     /// address order and leave move markers behind.
     // Port of erts/emulator/beam/erl_gc.c:2459 (`move_one_area`), OTP-29.1.1.
-    fn move_one_area(start: usize, words: usize, n_htop: &mut HeapTop) {
+    fn move_one_area(mut n_htop: HeapTop, start: usize, words: usize) -> HeapTop {
         let mut at = start;
         let end = start + words * 8;
         // The area is a live fragment holding complete objects (`used_size`); the destination
@@ -573,13 +537,14 @@ impl Copier<'_> {
             debug_assert!(at < end);
             let val = load(at);
             if val & 3 == 0 {
-                let (_, object_words) = move_boxed(at, val, n_htop);
+                let (_, object_words) = move_boxed(at, val, &mut n_htop);
                 at += object_words * 8;
             } else {
-                move_cons(at, val, n_htop);
+                move_cons(at, val, &mut n_htop);
                 at += 16;
             }
         }
+        n_htop
     }
 
     /// Sweep the objects copied to `n_htop` (or, with `INTO_OLD`, to `old_htop`) from
@@ -787,16 +752,11 @@ impl ProcessHeap {
         } else {
             0
         };
-        let heap_fragments = self
-            .mbufs()
-            .map(|(_, used)| used)
-            .chain(self.msg_frag.iter().map(NodeFragment::len))
-            .fold(0_usize, usize::saturating_add);
         self.stack_words()
             .saturating_add(self.htop_index())
             .saturating_add(abandoned)
             .saturating_add(self.old_used_words())
-            .saturating_add(heap_fragments)
+            .saturating_add(self.abi.mbuf_sz)
     }
 
     /// Scan the stack range used by `erts_check_copy_literals_gc_need`.
@@ -882,30 +842,6 @@ impl ProcessHeap {
         (false, scanned)
     }
 
-    /// Scan `msg_frag` heap fragments in their list order.
-    // Port of erts/emulator/beam/beam_bif_load.c:1078-1094, OTP-29.1.1.
-    pub fn copy_literal_message_fragments_reference(
-        &self,
-        mut is_area_pointer: impl FnMut(Term) -> bool,
-    ) -> (bool, usize) {
-        let mut scanned = 0_usize;
-        for fragment in &self.msg_frag {
-            for (start, words) in fragment.fragment_areas() {
-                scanned = scanned.saturating_add(words);
-                if Self::any_heap_reference_words(
-                    start as *const u64,
-                    0,
-                    words,
-                    true,
-                    &mut is_area_pointer,
-                ) {
-                    return (true, scanned);
-                }
-            }
-        }
-        (false, scanned)
-    }
-
     /// Return whether initialized process storage contains a direct pointer into an area.
     /// Port of erts/emulator/beam/beam_bif_load.c:1240 (`any_heap_refs`), OTP-29.1.1.
     pub fn has_heap_reference(&self, mut is_area_pointer: impl FnMut(Term) -> bool) -> bool {
@@ -944,7 +880,7 @@ impl ProcessHeap {
     }
 
     /// [`ProcessHeap::has_heap_reference`] of a block of heap objects.
-    pub(crate) fn words_have_heap_reference(
+    pub fn words_have_heap_reference(
         words: &[u64],
         mut is_area_pointer: impl FnMut(Term) -> bool,
     ) -> bool {
@@ -1229,7 +1165,7 @@ impl ProcessHeap {
 
     /// Number of heap fragments attached to this heap.
     pub fn fragment_count(&self) -> usize {
-        self.abi.mbuf.iter().count() + self.msg_frag.len() + usize::from(self.has_abandoned_heap())
+        self.abi.mbuf.iter().count() + usize::from(self.has_abandoned_heap())
     }
 
     /// Words held in heap fragments.
@@ -1405,13 +1341,7 @@ impl ProcessHeap {
     /// Read a stack word relative to the current stack pointer.
     #[inline]
     pub fn stack_get(&self, index: usize) -> Option<Term> {
-        (index < self.stack_words()).then(|| {
-            let term = Term(load(self.abi.stop.wrapping_add(index) as usize));
-            // g_asan
-            #[cfg(any(feature = "validate-terms", debug_assertions))]
-            crate::validate::check_if_active(self, term, "ProcessHeap::stack_get");
-            term
-        })
+        (index < self.stack_words()).then(|| Term(load(self.abi.stop.wrapping_add(index) as usize)))
     }
 
     /// Replace a live stack word.
@@ -1441,6 +1371,7 @@ impl ProcessHeap {
             extra,
             min_free,
             crate::raw::heap_frag::INVALID_HFRAG_PTR,
+            &mut (),
         )
     }
 
@@ -1453,6 +1384,7 @@ impl ProcessHeap {
         extra: &mut [Term],
         min_free: usize,
         live_hf_end: usize,
+        messages: &mut dyn GcMessageQueue,
     ) -> GcStats {
         let mut root_slots = GcRootSet::new();
         root_slots.push(roots);
@@ -1463,7 +1395,7 @@ impl ProcessHeap {
             &mut root_slots,
             &mut extra_slots,
             min_free,
-            &mut (),
+            messages,
             false,
             (live_hf_end, ygen_usage),
         )
@@ -1486,8 +1418,13 @@ impl ProcessHeap {
         root_slots.push(roots);
         let mut extra_slots = GcRootSet::new();
         extra_slots.push(extra);
+        let ygen_usage = self.young_gen_usage()
+            + messages
+                .iter()
+                .filter_map(|(_, _, heap)| heap.as_ref())
+                .map(crate::message::MessageHeap::message_data_size)
+                .sum::<usize>();
         let mut messages = messages;
-        let ygen_usage = self.young_gen_usage() + messages.attached_words();
         self.collect_with_root_slots(
             &mut root_slots,
             &mut extra_slots,
@@ -1514,7 +1451,7 @@ impl ProcessHeap {
         on_heap_msgq: bool,
         (live_hf_end, ygen_usage): (usize, usize),
     ) -> GcStats {
-        crate::validate::check_heap_bits_if_active(self, "before collection");
+        crate::validate::check_heap_bits_if_active(self, msgq, "before collection");
         // Port of erl_gc.c:803-804: the clock is read only for long_gc monitoring.
         // Microstate accounting uses the same sample (`ERTS_MSACC_IS_ENABLED`).
         let start = gc_clock_active().then(Instant::now);
@@ -1533,6 +1470,11 @@ impl ProcessHeap {
                 .heap_frag_areas()
                 .map(|(start, used)| (start, start + used * 8))
                 .collect::<Vec<_>>();
+            msgq.for_each_saved_fragment(self, &mut |words| {
+                let start = words.as_ptr() as usize;
+                ranges.push((start, start + std::mem::size_of_val(words)));
+                false
+            });
             ranges.sort_unstable_by_key(|&(start, _)| start);
             ranges
         };
@@ -1590,7 +1532,6 @@ impl ProcessHeap {
             stop: self.abi.stop,
             owners: std::mem::take(&mut self.owners),
             mbuf: self.abi.mbuf.take(),
-            msg_frag: std::mem::take(&mut self.msg_frag),
             abandoned_heap: self.abi.abandoned_heap,
         };
         if major {
@@ -1603,7 +1544,6 @@ impl ProcessHeap {
         }
         self.abi.gen_gcs = if major { 0 } else { self.abi.gen_gcs + 1 };
         self.bin_vheap = 0;
-        self.abi.mbuf_sz = 0;
         self.detached = false;
         self.set_gc_enabled(true);
         // Port of erts/emulator/beam/erl_gc.c:934 and 1100 (`FLAGS(p) &= ~F_FORCE_GC`),
@@ -1691,7 +1631,7 @@ impl ProcessHeap {
             while qb != live_hf_end {
                 let frag = crate::raw::heap_frag::HeapFrag::from_ptr(qb)
                     .expect("live_hf_end is on the mbuf list");
-                Copier::move_one_area(frag.mem() as usize, frag.used_size(), &mut n_htop);
+                n_htop = Copier::move_one_area(n_htop, frag.mem() as usize, frag.used_size());
                 qb = frag.next();
             }
         }
@@ -1756,11 +1696,7 @@ impl ProcessHeap {
         drop(copier);
         self.abi.abandoned_heap = std::ptr::null_mut();
         self.set_flag(crate::pflags::F_ABANDONED_HEAP_USE, false);
-        // The emptied `msg_frag` vector serves the next cycle instead of a malloc/free per GC.
-        let spare = from.release();
-        if self.msg_frag.is_empty() && spare.capacity() != 0 {
-            self.msg_frag = spare;
-        }
+        from.release(self, msgq);
         self.set_young_heap(to_heap, capacity);
         self.abi.htop = to_htop;
         if major {
@@ -1768,12 +1704,18 @@ impl ProcessHeap {
         }
         // Port of erts/emulator/beam/erl_gc.c:203-217 (move_msgs_to_heap) as called at
         // erl_gc.c:1500-1501 and 1947-1948, OTP-29.1.1: after the copy, before the resize.
+        self.abi.bin_vheap_sz = next_vheap_size(
+            self.abi.off_heap.overhead,
+            self.abi.bin_vheap_sz,
+            self.owners.vheap_min(),
+        );
         if on_heap_msgq {
-            let pre_overhead = self.bin_vheap;
+            let pre_overhead = self.abi.off_heap.overhead;
             msgq.move_msgs_to_heap(self);
-            if pre_overhead != self.bin_vheap {
+            let post_overhead = self.abi.off_heap.overhead;
+            if pre_overhead != post_overhead {
                 self.abi.bin_vheap_sz = next_vheap_size(
-                    self.bin_vheap,
+                    post_overhead,
                     self.abi.bin_vheap_sz,
                     self.owners.vheap_min(),
                 );
@@ -1782,7 +1724,7 @@ impl ProcessHeap {
         // erts resize_new_heap offsets the on-heap queue with the rest of the root set.
         let adjusted = self.adjust_young_heap(major, min_free, roots, extra, msgq);
         // erl_gc.c:1506/1952: `size_after` includes the moved message data.
-        let copied = self.htop_index() as u64;
+        let copied = (self.htop_index() + self.abi.mbuf_sz) as u64;
         #[cfg(debug_assertions)]
         {
             self.verify_stack_words();
@@ -1821,12 +1763,7 @@ impl ProcessHeap {
                 self.owners.vheap_min(),
             );
         }
-        self.abi.bin_vheap_sz = next_vheap_size(
-            self.bin_vheap,
-            self.abi.bin_vheap_sz,
-            self.owners.vheap_min(),
-        );
-        crate::validate::check_heap_bits_if_active(self, "after collection");
+        crate::validate::check_heap_bits_if_active(self, msgq, "after collection");
         stats
     }
 
@@ -2011,10 +1948,7 @@ impl ProcessHeap {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:8851-8880 (move_msg_to_heap) and
     // erl_gc.c:2514-2611 (erts_copy_one_frag), OTP-29.1.1.
     pub fn move_message_heap(&mut self, data: crate::message::MessageHeap, refs: &mut [Term]) {
-        let mut fragment = match data {
-            crate::message::MessageHeap::Heap(fragment) => fragment.into_fragment(),
-            crate::message::MessageHeap::Node(fragment) => fragment,
-        };
+        let mut fragment = data.into_fragment();
         if fragment.has_next() {
             self.move_multi_message_fragments(&mut fragment, refs);
         } else {
@@ -2031,10 +1965,9 @@ impl ProcessHeap {
         mut fragment: crate::message::FragmentMut<'_>,
         refs: &mut [Term],
     ) {
-        let range = self.copy_one_frag(fragment.words(), refs);
-        rebase_binref_chains_to_range(fragment.owners_mut(), range);
-        let (off_heap, bin_vheap) = fragment.take_data();
-        self.absorb_off_heap(off_heap, bin_vheap);
+        self.abi.off_heap.overhead += fragment.owners_mut().overhead;
+        self.copy_one_frag(fragment.words(), refs);
+        fragment.take_data();
     }
 
     /// Move every fragment in `data.heap_frag` to the young heap and follow the forwarding
@@ -2077,6 +2010,9 @@ impl ProcessHeap {
                 crate::raw::copy_heap_words(source_word, target, object_words);
                 let moved = Term::from_ptr(target, if boxed { 2 } else { 1 });
                 if boxed {
+                    if message_off_heap_header(header, target as usize) {
+                        self.link_moved_message_owner(target as usize);
+                    }
                     crate::raw::store(source_word as usize, moved.word());
                 } else {
                     crate::raw::store(source_word as usize, Term::NON_VALUE.word());
@@ -2085,27 +2021,20 @@ impl ProcessHeap {
                 offset += object_words;
             }
             copied += source_words;
+            self.abi.off_heap.overhead += source.take_data().overhead;
         });
         debug_assert_eq!(copied, words);
         self.set_htop_index(at + words);
 
+        follow_moved_message_objects(destination, words);
         for term in refs {
             *term = follow_moved_message_term(*term);
         }
-        follow_moved_message_objects(destination, words);
-
-        fragment.for_each_fragment_mut(|source| {
-            let owners = source.owners_mut();
-            rebase_moved_off_heap_chain(&mut owners.off_heap_first);
-            rebase_moved_off_heap_chain(&mut owners.wrt_bins);
-            let (off_heap, bin_vheap) = source.take_data();
-            self.absorb_off_heap(off_heap, bin_vheap);
-        });
     }
 
     /// Copy `block` onto the heap top and offset its pointers and `refs` by the distance.
     // Port of erts/emulator/beam/erl_gc.c:2514-2611 (erts_copy_one_frag), OTP-29.1.1.
-    fn copy_one_frag(&mut self, block: &[u64], refs: &mut [Term]) -> MoveRange {
+    fn copy_one_frag(&mut self, block: &[u64], refs: &mut [Term]) {
         let words = block.len();
         // The collection sized the heap for the queue (`young_gen_usage`); a block past the
         // stack is erl_gc.c `OverRunCheck`.
@@ -2117,18 +2046,39 @@ impl ProcessHeap {
         }
         let at = self.htop_index();
         let base = self.abi.htop;
-        copy_words(block.as_ptr() as usize, base as usize, words);
         let range = MoveRange {
             old_start: block.as_ptr() as usize,
             old_end: block.as_ptr() as usize + words * 8,
             new_start: base as usize,
         };
+        let mut i = 0;
+        while i < words {
+            let val = block[i];
+            let hp = base.wrapping_add(i) as usize;
+            store(hp, offset_word(val, range).unwrap_or(val));
+            i += 1;
+            if val & 3 != 0 || matches!(val & 63, ARITY | RECORD) {
+                continue;
+            }
+            let mut raw = thing_arityval(val);
+            if val & 63 == SUB_BITS {
+                raw -= 1; // The final word (orig) is a term slot.
+            }
+            copy_words(block.as_ptr().wrapping_add(i) as usize, hp + 8, raw);
+            i += raw;
+            if message_off_heap_header(val, hp) {
+                self.link_moved_message_owner(hp);
+            }
+        }
         self.set_htop_index(at + words);
-        offset_young_objects(base, words, range);
         for term in refs {
             term.0 = offset_word(term.0, range).unwrap_or(term.0);
         }
-        range
+    }
+
+    fn link_moved_message_owner(&mut self, address: usize) {
+        store(address + 16, self.abi.off_heap.first as u64);
+        self.abi.off_heap.first = address;
     }
 
     /// Resize the young heap with `ERTS_HEAP_REALLOC`. When the block stays put, only
@@ -2152,10 +2102,6 @@ impl ProcessHeap {
             return;
         }
         let prev_heap = self.abi.heap as usize;
-        let mut binref_nodes = binref_chain_nodes(self.abi.off_heap.first);
-        if self.owners.wrt_bins != 0 {
-            binref_nodes.extend(binref_chain_nodes(self.owners.wrt_bins));
-        }
         let prev_stop = self.stop_index();
         let prev_stack = prev_heap + prev_stop * 8;
         let prev_stack_end = prev_heap + prev_len * 8;
@@ -2170,15 +2116,6 @@ impl ProcessHeap {
         let new_heap = base as usize;
         // The block may have moved: the cursors are addresses, so set them again from indexes.
         self.set_htop_index(htop_index);
-        if new_heap != prev_heap {
-            rebase_binref_chains(
-                self,
-                &binref_nodes,
-                prev_heap,
-                prev_heap.saturating_add(prev_len.saturating_mul(8)),
-                new_heap,
-            );
-        }
         let new_stop = new_words - stack;
         if new_words > prev_len {
             // Realloc leaves the stack at its old index (or copies it there). Slide it to the end.
@@ -2202,7 +2139,7 @@ impl ProcessHeap {
             new_start: new_stack,
         };
         if new_heap != prev_heap {
-            offset_young_objects(base, htop_index, heap_move);
+            offset_heap(base, htop_index, heap_move);
             roots.for_each_mut(|term| term.0 = offset_word(term.0, heap_move).unwrap_or(term.0));
             extra.for_each_mut(|term| term.0 = offset_word(term.0, heap_move).unwrap_or(term.0));
             // Port of erts/emulator/beam/erl_gc.c (offset_mqueue), OTP-29.1.1.
@@ -2213,6 +2150,12 @@ impl ProcessHeap {
         // Port of erl_gc.c:3368 (`offset_stack`): `is_CP` words are skipped by
         // `offset_word`, while frame pointers inside the stack move with it.
         offset_stack_slots(self.abi.stop, stack, heap_move, stack_move);
+        if new_heap != prev_heap {
+            offset_off_heap_head(&mut self.abi.off_heap.first, heap_move);
+            if let Some(owners) = self.owners.as_mut() {
+                offset_off_heap_head(&mut owners.wrt_bins, heap_move);
+            }
+        }
         #[cfg(debug_assertions)]
         {
             self.verify_stack_words();
@@ -2277,38 +2220,24 @@ fn follow_moved_message_objects(base: *mut u64, words: usize) {
             }
             3 => index += 1,
             _ => {
-                let object_words = crate::raw::boxed_object_words(word, slot);
-                if word & 63 == crate::ARITY || word & 63 == crate::RECORD {
-                    index += 1;
-                } else {
-                    index += object_words;
+                index += match word & 63 {
+                    ARITY | RECORD => 1,
+                    SUB_BITS => thing_arityval(word), // Leave the final orig term to the next step.
+                    _ => 1 + thing_arityval(word),
                 }
             }
         }
     }
 }
 
-/// Rebase an off-heap chain whose objects were forwarded from a message fragment.
-// Port of erts/emulator/beam/copy.c:2100-2110 (`erts_move_multi_frags`), OTP-29.1.1.
-fn rebase_moved_off_heap_chain(head: &mut usize) {
-    if *head == 0 {
-        return;
+// Port of erts/emulator/beam/erl_gc.c (erts_copy_one_frag) and copy.c (move_one_frag),
+// OTP-29.1.1. The list is rebuilt from the copied headers in heap order.
+fn message_off_heap_header(header: u64, address: usize) -> bool {
+    match header & 63 {
+        crate::REF => crate::is_magic_ref_thing_with_hdr(header, load(address + 8)),
+        crate::BIN_REF | crate::EXTERNAL_PID | crate::EXTERNAL_PORT | crate::EXTERNAL_REF => true,
+        _ => false,
     }
-    let mut node = moved_off_heap_address(*head);
-    *head = node;
-    while node != 0 {
-        let link = node + 2 * std::mem::size_of::<u64>();
-        let next = moved_off_heap_address(crate::raw::load(link) as usize);
-        crate::raw::store(link, next as u64);
-        node = next;
-    }
-}
-
-fn moved_off_heap_address(address: usize) -> usize {
-    if address == 0 {
-        return 0;
-    }
-    (follow_moved_message_term(Term(address as u64 | 2)).word() & !7) as usize
 }
 
 #[derive(Clone, Copy)]
@@ -2324,7 +2253,7 @@ pub(crate) fn offset_message_fragment(
     base: *mut u64,
     words: usize,
     old_start: usize,
-    owners: &mut crate::heap::OffHeapLists,
+    owners: &mut crate::heap::ErlOffHeap,
     root: &mut Term,
 ) {
     let new_start = base as usize;
@@ -2335,36 +2264,19 @@ pub(crate) fn offset_message_fragment(
             old_end,
             new_start,
         };
-        rebase_binref_chains_to_range(owners, range);
-        offset_young_objects(base, words, range);
+        offset_off_heap_head(&mut owners.first, range);
+        offset_heap(base, words, range);
         if let Some(word) = offset_word(root.word(), range) {
             *root = Term(word);
         }
     }
 }
 
-// Port of erts/emulator/beam/erl_gc.c:2514-2611 (erts_copy_one_frag off-heap links),
-// OTP-29.1.1: the copied chain is walked in the new heap, each link offset by the distance.
-fn rebase_binref_chains_to_range(owners: &mut crate::heap::OffHeapLists, range: MoveRange) {
-    for head in [&mut owners.off_heap_first, &mut owners.wrt_bins] {
-        let rebase = |address: usize| {
-            if address == 0 {
-                return 0;
-            }
-            assert!(
-                address >= range.old_start && address < range.old_end,
-                "message BinRef chain points outside its copied heap fragment"
-            );
-            range.new_start + address - range.old_start
-        };
-        *head = rebase(*head);
-        let mut node = *head;
-        while node != 0 {
-            let link = (node as *mut u64).wrapping_add(2);
-            let next = rebase(crate::heap::load(link) as usize);
-            crate::heap::store(link, next as u64);
-            node = next;
-        }
+// Port of erts/emulator/beam/erl_gc.c:407 (erts_offset_off_heap) and
+// erl_gc.c:3433 (offset_off_heap), OTP-29.1.1. The heap scan offsets the intrusive links.
+fn offset_off_heap_head(head: &mut usize, range: MoveRange) {
+    if *head >= range.old_start && *head < range.old_end {
+        *head = rebase_address(*head, range);
     }
 }
 
@@ -2397,10 +2309,9 @@ fn rebase_address(address: usize, range: MoveRange) -> usize {
     range.new_start + (address - range.old_start)
 }
 
-/// Rewrite tagged pointers in the copied young heap. Raw payloads (bignums,
-/// floats, binary bytes) stay byte-for-byte; only term slots move.
+/// Rewrite term pointers and intrusive off-heap links in the moved heap.
 // Port of erts/emulator/beam/erl_gc.c:3297 (`offset_heap`), OTP-29.1.1.
-fn offset_young_objects(base: *mut u64, mut words: usize, range: MoveRange) {
+fn offset_heap(base: *mut u64, mut words: usize, range: MoveRange) {
     let offs = (range.new_start as u64).wrapping_sub(range.old_start as u64);
     let area = Area {
         start: range.old_start,
@@ -2410,10 +2321,20 @@ fn offset_young_objects(base: *mut u64, mut words: usize, range: MoveRange) {
     while words != 0 {
         words -= 1;
         let val = load(hp);
-        let tag = val & 3;
-        if tag == 0 {
-            if !matches!(val & 63, ARITY | RECORD) {
-                if val & 63 == SUB_BITS {
+        match val & 3 {
+            1 | 2 => {
+                if area.contains((val & !7) as usize) {
+                    store(hp, val.wrapping_add(offs));
+                }
+            }
+            0 if val & (63 & !crate::SHARED_SUBTAG) != ARITY && val & 63 != RECORD => {
+                let arity = thing_arityval(val);
+                if message_off_heap_header(val, hp) {
+                    let next = load(hp + 16);
+                    if area.contains(next as usize) {
+                        store(hp + 16, next.wrapping_add(offs));
+                    }
+                } else if val & 63 == SUB_BITS {
                     let orig = load(hp + 32);
                     if area.contains((orig & !7) as usize) {
                         let moved = orig.wrapping_add(offs);
@@ -2421,12 +2342,10 @@ fn offset_young_objects(base: *mut u64, mut words: usize, range: MoveRange) {
                         sub_bits_update_moved(hp, moved);
                     }
                 }
-                let arity = thing_arityval(val);
                 words -= arity;
                 hp += arity * 8;
             }
-        } else if tag != 3 && area.contains((val & !7) as usize) {
-            store(hp, val.wrapping_add(offs));
+            _ => {}
         }
         hp += 8;
     }
@@ -2572,6 +2491,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn heap_offset_rebases_young_off_heap_links_and_keeps_old_tail() {
+        use similar_asserts::assert_eq;
+
+        arinsal_alloc::typed::configure(1, 0).unwrap();
+        crate::init_global_literals();
+        let mut heap = ProcessHeap::with_words(64);
+        let mut roots = [crate::TermBuilder::new(&mut heap)
+            .binary(&[1; 100])
+            .unwrap()];
+        heap.collect(&mut roots, &mut [], 0);
+        heap.collect(&mut roots, &mut [], 0);
+        let old_bin = heap.abi.off_heap.first;
+        assert!(old_bin >= heap.abi.old_heap as usize && old_bin < heap.abi.old_htop as usize);
+        crate::TermBuilder::new(&mut heap)
+            .binary(&[2; 100])
+            .unwrap();
+        let first = heap.abi.off_heap.first;
+        crate::TermBuilder::new(&mut heap)
+            .binary(&[3; 100])
+            .unwrap();
+        let second = heap.abi.off_heap.first;
+
+        let words = heap.htop_index();
+        let mut moved = vec![0; words];
+        let old_start = heap.abi.heap as usize;
+        let range = MoveRange {
+            old_start,
+            old_end: old_start + words * size_of::<u64>(),
+            new_start: moved.as_mut_ptr() as usize,
+        };
+        copy_words(old_start, range.new_start, words);
+        offset_heap(moved.as_mut_ptr(), words, range);
+        let mut head = second;
+        offset_off_heap_head(&mut head, range);
+
+        assert_eq!(head, rebase_address(second, range));
+        assert_eq!(load(head + 16) as usize, rebase_address(first, range));
+        assert_eq!(load(rebase_address(first, range) + 16) as usize, old_bin);
+        assert_eq!(load(old_bin + 16), 0);
+    }
+
+    #[test]
     fn next_heap_size_matches_erts_table_bisection() {
         let sizes = heap_sizes();
         let mut probes: Vec<usize> = (1..5000).collect();
@@ -2625,7 +2586,7 @@ mod tests {
         let inner = {
             let mut fragment = older.fragment_mut();
             crate::TermBuilder::new(&mut fragment)
-                .tuple(&[Term::small(1).unwrap()])
+                .binary(&[0x5a; 100])
                 .unwrap()
         };
         let mut newer = crate::message::NodeFragment::new_message_buffer(8);
@@ -2637,17 +2598,14 @@ mod tests {
         };
         older.prepend(newer);
         similar_asserts::assert_eq!(older.fragment_areas().count(), 2);
+        let expected = crate::to_owned(outer).unwrap();
 
         let mut heap = ProcessHeap::with_words(64);
         let mut refs = [outer];
         heap.move_message_heap(crate::message::MessageHeap::Node(older), &mut refs);
 
-        similar_asserts::assert_eq!(
-            crate::to_owned(refs[0]).unwrap(),
-            arinsal_etf::OwnedTerm::tuple(vec![arinsal_etf::OwnedTerm::tuple(vec![
-                arinsal_etf::OwnedTerm::Int(1),
-            ])]),
-        );
+        similar_asserts::assert_eq!(heap.off_heap_count(), 1);
+        similar_asserts::assert_eq!(crate::to_owned(refs[0]).unwrap(), expected);
     }
 
     #[test]
@@ -2663,7 +2621,7 @@ mod tests {
 
         let mut message_heap = crate::message::MessageHeapBlock::with_words(32);
         let _ = message_heap.alloc(7).unwrap();
-        heap.adopt_message_heap_block(message_heap);
+        heap.link_message_buffer(message_heap.into_fragment());
         assert_eq!(heap.fragment_words(), 136);
 
         let mut dirty_shadow = heap.dirty_shadow_view();
@@ -2696,9 +2654,9 @@ mod tests {
             .tuple(&[Term::NIL, Term::NIL])
             .unwrap();
         let mut heap = ProcessHeap::with_words(64);
-        heap.adopt_message_heap_block(message_heap);
+        heap.link_message_buffer(message_heap.into_fragment());
         assert_eq!(heap.fragment_count(), 1);
-        assert_eq!(heap.msg_frag[0].len(), 3);
+        assert_eq!(heap.mbufs().next().unwrap().1, 3);
         assert_eq!(heap.message_data_size(), 3);
     }
 

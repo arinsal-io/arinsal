@@ -234,6 +234,7 @@ fn command_path(program: &str, args: &[&str]) -> Option<PathBuf> {
 
 #[test]
 fn otp_and_elixir_corpus_compiles_with_beamasm() {
+    arinsal_difftest::start_test_allocators();
     let roots = [
         std::env::var_os("ARINSAL_OTP_ROOT")
             .map(PathBuf::from)
@@ -320,6 +321,7 @@ fn otp_and_elixir_corpus_compiles_with_beamasm() {
 /// fixtures keep X6+ operands in most op families; `jit_xmem.rs` runs them against `erl`.
 #[test]
 fn extended_x_fixtures_compile_with_beamasm() {
+    arinsal_difftest::start_test_allocators();
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("asm_corpus_xmem");
     std::fs::create_dir_all(&root).unwrap();
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../beamjit/tests/fixtures");
