@@ -791,10 +791,11 @@ impl DriverPort {
     }
 
     /// Port of erts/emulator/beam/io.c:923 (try_imm_drv_call): lock the port for a driver
-    /// call on the caller's thread. `invalid_flags` are the scheduling flags that force
-    /// the operation to be scheduled; `asynchronous` adds `PARALLELISM`.
+    /// call on the caller's thread. `invalid_state` rejects port states. `invalid_flags`
+    /// forces schedule on the selected task flags, and `asynchronous` adds `PARALLELISM`.
     pub fn try_imm_call(
         &self,
+        invalid_state: u32,
         invalid_flags: u32,
         asynchronous: bool,
         where_: &'static str,
@@ -816,7 +817,7 @@ impl DriverPort {
         let Some(guard) = lock.try_lock() else {
             return Err(ImmFail::BusyLock);
         };
-        if !self.accepts_signals() {
+        if !self.valid_state(invalid_state) {
             return Err(ImmFail::InvalidPort);
         }
         let mut act = self.sched.flags();

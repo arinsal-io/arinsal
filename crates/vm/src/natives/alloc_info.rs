@@ -4,10 +4,12 @@
 //! erts/emulator/beam/erl_alloc.c (erts_request_alloc_info, reply_alloc_info), OTP-29.1.1.
 
 use super::{MemorySources, Process, VmError, badarg};
-use arinsal_alloc::alloc_util::{AllocatorInfo, CarrierPoolStats};
+use arinsal_alloc::alloc_util::{AllocatorInfo, CarrierPoolStats, Strategy};
 use arinsal_etf::OwnedTerm;
+use arinsal_sched::{ErtsMiscAuxWorkArgument, ProcRef, Scheduler};
 use arinsal_term::erl_term::{TagValDef, tag_val_def, tuple_arity, tuple_element};
 use arinsal_term::{Term, global_atoms};
+use std::sync::Arc;
 
 static ALLOC_SIZES_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
@@ -59,6 +61,18 @@ pub(crate) fn system_info(process: &mut Process, selector: Term) -> Option<Resul
     })
 }
 
+// Port of erts/emulator/beam/erl_alloc.c (ErtsAllocInfoReq), OTP-29.1.1.
+struct ErtsAllocInfoReq {
+    proc: ProcRef<Process>,
+    reference: OwnedTerm,
+    allocators: Vec<(&'static str, Option<super::AllocatorSystemInfo>)>,
+    sources: Option<MemorySources>,
+    requester: usize,
+    only_sizes: bool,
+    internal: bool,
+    scheduler: Arc<Scheduler<Process>>,
+}
+
 // Port of erts/emulator/beam/erl_alloc.c (erts_request_alloc_info), OTP-29.1.1.
 fn erts_request_alloc_info(
     process: &mut Process,
@@ -72,7 +86,7 @@ fn erts_request_alloc_info(
     // Port of erl_alloc.c:3102 (reply_alloc_info) atom initialization. Done on
     // the caller before aux workers build replies, so the intern order matches
     // the aux-thread-then-requester order and does not race.
-    super::alloc_atoms::note_memory_internal(&names);
+    super::alloc_atoms::note_memory_internal(&names, only_sizes);
     // `allocated_areas` runs after this reply is built and interns its labels then.
     // Intern them first so `atom_space` matches the bytes added to `std_alloc`.
     if internal {
@@ -88,37 +102,64 @@ fn erts_request_alloc_info(
         .into_iter()
         .map(|name| (name, super::allocator_reply_spec(name, &configured)))
         .collect::<Vec<_>>();
-    let runtime = process.runtime;
-    let requester = arinsal_alloc::thread_alloc_ix();
-    let target = process.self_pid().ok_or_else(badarg)?;
-    let reply = move || {
-        // Port of erl_alloc.c (reply_alloc_info), OTP-29.1.1.
-        let ix = arinsal_alloc::thread_alloc_ix();
-        let data = allocator_data_owned(
-            &allocators,
-            sources.as_ref(),
-            ix,
-            requester,
-            only_sizes,
-            internal,
+    let scheduler = process.runtime.scheduler()?;
+    let (proc, requester) = arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
+        (arinsal_sched::erts_current_proc_ref(esdp), esdp.no())
+    })
+    .expect("allocator info BIF runs on a normal scheduler");
+    let request = Arc::new(ErtsAllocInfoReq {
+        proc,
+        reference,
+        allocators,
+        sources,
+        requester,
+        only_sizes,
+        internal,
+        scheduler: Arc::clone(scheduler),
+    });
+    let aux_threads = arinsal_erts_process::ssi::erts_no_aux_work_threads() as usize;
+    if aux_threads > 2 {
+        scheduler.erts_schedule_multi_misc_aux_work_fn(
+            true,
+            1,
+            aux_threads - 1,
+            reply_alloc_info,
+            Arc::clone(&request),
         );
-        let reply = OwnedTerm::Tuple(vec![reference.clone(), OwnedTerm::Int(ix as i64), data]);
-        let Ok(message) = super::Message::from_owned(&reply) else {
-            return;
-        };
-        if let Ok(scheduler) = runtime.scheduler() {
-            let _ = scheduler.send(target, target, message);
-        }
-    };
-    // Port of erl_alloc.c (erts_request_alloc_info), OTP-29.1.1.
-    runtime.scheduler()?.erts_schedule_multi_misc_aux_work_tids(
-        true,
-        1,
-        arinsal_erts_process::ssi::erts_no_aux_work_threads() as usize - 1,
-        reply.clone(),
-    );
-    reply();
+    }
+    send_alloc_info_reply(&request);
     Ok(Term::atom(arinsal_term::atoms::TRUE))
+}
+
+// Port of erts/emulator/beam/erl_alloc.c (reply_alloc_info), OTP-29.1.1.
+fn reply_alloc_info(arg: ErtsMiscAuxWorkArgument) {
+    let request = arg
+        .downcast::<Arc<ErtsAllocInfoReq>>()
+        .expect("allocator info aux work argument");
+    send_alloc_info_reply(&request);
+}
+
+// The requester and the queued workers both report the allocator index of the executing thread.
+// Port of erts/emulator/beam/erl_alloc.c (reply_alloc_info), OTP-29.1.1.
+fn send_alloc_info_reply(request: &ErtsAllocInfoReq) {
+    let ix = arinsal_alloc::thread_alloc_ix();
+    let data = allocator_data_owned(
+        &request.allocators,
+        request.sources.as_ref(),
+        ix,
+        request.requester,
+        request.only_sizes,
+        request.internal,
+    );
+    let reply = OwnedTerm::Tuple(vec![
+        request.reference.clone(),
+        OwnedTerm::Int(ix as i64),
+        data,
+    ]);
+    let message = super::Message::from_owned(&reply).expect("allocator info reply encodes on heap");
+    let _ = request
+        .scheduler
+        .erts_queue_system_message(&request.proc, message);
 }
 
 // Port of erts/emulator/beam/erl_alloc.c (erts_request_alloc_info), OTP-29.1.1.
@@ -172,7 +213,12 @@ fn allocator_data_owned(
                     entries.push(mseg_instance_owned(0, only_sizes));
                 }
             }
-            "sys_alloc" | "alloc_util" | "erts_mmap" => {
+            "erts_mmap" => {
+                if global_instances {
+                    entries.extend(mmap_instances_owned(only_sizes));
+                }
+            }
+            "sys_alloc" | "alloc_util" => {
                 if global_instances {
                     let info = match (name, only_sizes) {
                         ("sys_alloc", false) => owned_list(vec![super::option(
@@ -181,7 +227,7 @@ fn allocator_data_owned(
                         )]),
                         ("alloc_util", false) => {
                             let configured = arinsal_args::active_allocator_options();
-                            let (_, _, _, _, _, ycs, mmc, sac) =
+                            let (_, _, _, _, ycs, mmc, sac) =
                                 super::allocator_global_settings(&configured.flags);
                             super::alloc_util_option_terms(ycs, mmc, sac)
                         }
@@ -227,6 +273,99 @@ fn allocator_data_owned(
         }
     }
     owned_list(entries)
+}
+
+// Port of reply_alloc_info (ERTS_ALC_INFO_A_ERTS_MMAP), erl_alloc.c, OTP-29.1.1.
+fn mmap_instances_owned(only_sizes: bool) -> [OwnedTerm; 2] {
+    use OwnedTerm as O;
+    use arinsal_alloc::mmap::{default_mapper, literal_mapper};
+
+    let instance = |name: &str, mapper: &arinsal_alloc::mmap::MemMapper| {
+        let info = if only_sizes {
+            O::Nil
+        } else {
+            mmap_info_owned(mapper.info())
+        };
+        O::Tuple(vec![
+            O::Atom("erts_mmap".into()),
+            O::Atom(name.into()),
+            info,
+        ])
+    };
+    let default = instance("default_mmap", default_mapper());
+    let literal = instance("literal_mmap", literal_mapper());
+    [literal, default]
+}
+
+// Port of erts_mmap_info, erts/emulator/sys/common/erl_mmap.c, OTP-29.1.1.
+fn mmap_info_owned(info: arinsal_alloc::mmap::MmapInfo) -> OwnedTerm {
+    use super::option;
+    let mut groups = vec![option("options", mmap_options_owned(info.options))];
+    if let Some(sc) = info.supercarrier {
+        let sizes = [
+            "total",
+            "total_sa",
+            "total_sua",
+            "used",
+            "used_sa",
+            "used_sua",
+        ];
+        let segments = [
+            "used",
+            "max",
+            "allocated",
+            "reserved",
+            "used_sa",
+            "used_sua",
+        ];
+        let fields = |tags: [&str; 6], values: [usize; 6]| {
+            owned_list(
+                tags.into_iter()
+                    .zip(values)
+                    .map(|(tag, value)| option(tag, mmap_uint(value)))
+                    .collect(),
+            )
+        };
+        groups.push(option(
+            "supercarrier",
+            owned_list(vec![
+                option("sizes", fields(sizes, sc.sizes)),
+                option("free_segs", fields(segments, sc.free_segs)),
+            ]),
+        ));
+    }
+    if let Some(used) = info.os_used {
+        groups.push(option(
+            "os",
+            owned_list(vec![option(
+                "sizes",
+                owned_list(vec![option("used", mmap_uint(used))]),
+            )]),
+        ));
+    }
+    owned_list(groups)
+}
+
+// Port of erts_mmap_info_options, erts/emulator/sys/common/erl_mmap.c, OTP-29.1.1.
+pub(super) fn mmap_options_owned(options: arinsal_alloc::mmap::MmapOptions) -> OwnedTerm {
+    use super::option;
+    let mut fields = vec![option("scs", mmap_uint(options.scs))];
+    if let Some(sc) = options.supercarrier {
+        let boolean = |value| OwnedTerm::Atom(if value { "true" } else { "false" }.into());
+        fields.extend([
+            option("sco", boolean(sc.sco)),
+            option("scrpm", boolean(sc.scrpm)),
+            option("scrfsd", mmap_uint(sc.scrfsd)),
+        ]);
+    }
+    owned_list(fields)
+}
+
+fn mmap_uint(value: usize) -> OwnedTerm {
+    i64::try_from(value).map_or_else(
+        |_| OwnedTerm::BigInt(arinsal_etf::BigInt::from_digits(vec![value as u64], false)),
+        OwnedTerm::Int,
+    )
 }
 
 // Port of erts/emulator/sys/common/erl_mseg.c
@@ -329,7 +468,9 @@ fn instance_info_owned(
     info: &AllocatorInfo,
     mut spec: super::AllocatorSystemInfo,
 ) -> OwnedTerm {
-    let global = info.instance == 0;
+    // erl_alloc.c (start_au_allocator): the shared temp_alloc instances use GoodFit.
+    let global =
+        info.instance == 0 || (allocator == "temp_alloc" && info.strategy == Strategy::GoodFit);
     let (strategy_version, util_version) = info.version;
     spec.sbct = info.options.sbct as u64;
     let mut sections = vec![
@@ -485,6 +626,7 @@ fn fix_types_owned(instance: usize, pooled: bool) -> OwnedTerm {
         ("hl_ptimer", ErtsAlcType::HL_PTIMER),
         ("bif_timer", ErtsAlcType::BIF_TIMER),
         ("magic_indirection", ErtsAlcType::MINDIRECTION),
+        ("process_signal_queue_buffers", ErtsAlcType::SIGQ_BUFFERS),
         ("sl_thr_q_element", ErtsAlcType::THR_Q_EL_SL),
         ("monitor", ErtsAlcType::MONITOR),
         ("link", ErtsAlcType::LINK),

@@ -547,7 +547,7 @@ pub(super) fn note_alloc_util_allocator_names() {
 /// `erts_schedule_multi_misc_aux_work` (erl_alloc.c:3433). They initialize
 /// thread-specific instances only. The requesting scheduler then initializes
 /// instance 0 and allocators that are not thread specific (`literal_alloc`).
-pub(super) fn note_memory_internal(names: &[&str]) {
+pub(super) fn note_memory_internal(names: &[&str], only_sizes: bool) {
     let _order = ORDER.lock().unwrap();
     let mut reverse = names.to_vec();
     reverse.reverse();
@@ -574,7 +574,11 @@ pub(super) fn note_memory_internal(names: &[&str]) {
             }
             "erts_mmap" => {
                 intern("erts_mmap");
-                intern_all(MMAP_ATOMS);
+                if !only_sizes {
+                    intern_all(MMAP_ATOMS);
+                }
+                intern("default_mmap");
+                intern("literal_mmap");
             }
             "alloc_util" => {
                 begin();

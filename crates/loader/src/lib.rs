@@ -7,7 +7,7 @@ use arinsal_spec::Opcode;
 use arinsal_term::{Atom, Term, TermBuilder, VecHeap, from_owned, global_atoms};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64};
 
 // ---- vm_funs ----
 mod funs;
@@ -82,12 +82,6 @@ pub struct Module {
     /// `None` when the module has no `nif_start` at all, in which case any function may.
     // Port of erts `BeamCodeHeader.are_nifs` (erts/emulator/beam/beam_code.h:127), OTP-29.1.1.
     pub nif_stubs: Option<Vec<(&'static str, u8)>>,
-    /// The NIF body bound to each function of `functions` (an index into the node's native
-    /// function table), or [`NO_NIF_BODY`]. Written by the loader for static NIFs and by
-    /// `load_nif`.
-    // Port of erts/emulator/beam/erl_nif.c (the call_nif code `load_nif_1st_finisher` patches
-    // behind a NIF function's prologue), OTP-29.1.1.
-    pub nif_bodies: Box<[AtomicU32]>,
     /// Original function entry indices parallel to `exports`.
     pub export_entry_targets: Box<[usize]>,
     /// Coverage state allocated only when coverage was enabled at load time.
@@ -108,13 +102,6 @@ pub struct Module {
     /// of the module refers to these same terms, like erts' single literal area per module.
     literal_terms: Arc<HashMap<u32, Term>>,
 }
-/// The value of a [`Module::nif_bodies`] slot with no NIF body.
-pub const NO_NIF_BODY: u32 = u32::MAX;
-
-fn unbound_nif_bodies(count: usize) -> Box<[AtomicU32]> {
-    (0..count).map(|_| AtomicU32::new(NO_NIF_BODY)).collect()
-}
-
 impl Clone for Module {
     fn clone(&self) -> Self {
         Self {
@@ -130,11 +117,6 @@ impl Clone for Module {
             functions: self.functions.clone(),
             function_atoms: self.function_atoms.clone(),
             nif_stubs: self.nif_stubs.clone(),
-            nif_bodies: self
-                .nif_bodies
-                .iter()
-                .map(|body| AtomicU32::new(body.load(Ordering::Acquire)))
-                .collect(),
             export_entry_targets: self.export_entry_targets.clone(),
             coverage: self.coverage.clone(),
             coverage_load_state: self.coverage_load_state.clone(),
@@ -285,7 +267,6 @@ impl Module {
         self.functions = Vec::new();
         self.function_atoms = Vec::new();
         self.nif_stubs = None;
-        self.nif_bodies = Box::new([]);
         self.export_entry_targets = Box::new([]);
         self.coverage = None;
         self.coverage_load_state = None;
@@ -341,17 +322,6 @@ impl Module {
             .functions
             .partition_point(|(start, _, _)| start.saturating_add(1) < entry);
         (self.functions.get(index)?.0.saturating_add(1) == entry).then_some(index)
-    }
-    /// The NIF body bound to function `ordinal`, if any.
-    pub fn nif_body(&self, ordinal: usize) -> Option<u32> {
-        let body = self.nif_bodies.get(ordinal)?.load(Ordering::Acquire);
-        (body != NO_NIF_BODY).then_some(body)
-    }
-    /// Binds NIF body `index` to function `ordinal`.
-    pub fn set_nif_body(&self, ordinal: usize, index: u32) {
-        if let Some(slot) = self.nif_bodies.get(ordinal) {
-            slot.store(index, Ordering::Release);
-        }
     }
     /// Atom and arity of the function containing a code offset.
     pub fn function_atom_at(&self, ip: usize) -> Option<(Atom, u8)> {
@@ -719,7 +689,6 @@ pub fn load_native(file: &BeamFile) -> Result<Module, LoadError> {
         functions: Vec::new(),
         function_atoms: Vec::new(),
         nif_stubs: None,
-        nif_bodies: unbound_nif_bodies(0),
         export_entry_targets: Box::new([]),
         coverage: None,
         coverage_load_state: None,
@@ -794,7 +763,6 @@ impl Module {
             .collect::<Vec<_>>()
             .into_boxed_slice();
         self.exports = exports;
-        self.nif_bodies = unbound_nif_bodies(functions.len());
         self.functions = functions;
         self.function_atoms = function_atoms;
         self.nif_stubs = nif_stubs;

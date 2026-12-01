@@ -1488,32 +1488,26 @@ fn link_opt(
         let rlnk = crate::proc_create::process_link(me, false);
         let node = crate::proc_create::ProcessMonitorData::link_signal(rlnk);
         let sent = arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
-            arinsal_sched::erts_proc_sig_send_signal_node(esdp, me, pid, node, sigtag::OP_LINK)
+            arinsal_sched::erts_proc_sig_send_link(esdp, me, pid, node)
         })
         .ok_or_else(|| VmError::Unsupported("link: no scheduler data".into()))?;
-        match sent {
+        match sent.map_err(arinsal_sched::DeliveryError::into_parts) {
             Ok(()) => {}
             // erts_proc_sig_send_link_exit(NULL, other, rlnk, am_noproc, NIL): the target is
             // gone; a `noproc` link exit from it dissolves the link.
-            Err(error) if error.error() == arinsal_sched::Error::NoProcess => {
-                let reason = Message::copy_from(Term::atom(atoms::NOPROC))?;
-                scheduler
-                    .signal(
-                        pid,
-                        me,
-                        arinsal_sched::Signal::ExitLinked {
-                            from: pid.into(),
-                            reason: Box::new(reason),
-                        },
-                    )
-                    .map_err(|_| badarg())?;
+            Err((arinsal_sched::Error::NoProcess, node)) => {
+                let link = crate::monitor_link::Link::from_signal_header(node.into_raw().cast());
+                let from = Term::from(pid);
+                let signal =
+                    Message::link_exit_signal(from, from, Term::atom(atoms::NOPROC), None, None);
+                scheduler.proc_queue_signal(from, me, signal);
+                drop(link);
             }
-            Err(error) if error.error() == arinsal_sched::Error::Capacity => {
+            Err((arinsal_sched::Error::Capacity, _)) => {
                 return Err(VmError::Trap(crate::exceptions::Trap::error(Term::atom(
                     atoms::SYSTEM_LIMIT,
                 ))));
             }
-            Err(error) => return Err(VmError::Unsupported(format!("link signal: {error}"))),
         }
         return ok;
     }
@@ -1536,22 +1530,19 @@ fn link_opt(
         if !send {
             return ok;
         }
-        let linked = live && crate::port::link(process, other, me, true)?;
+        let linked = live && crate::port::link(process, other, me)?;
         if !linked {
             // ERTS_PORT_OP_BADARG: erts_proc_sig_send_link_exit(NULL, other, rlnk, am_noproc,
             // NIL). `sender` is NULL (no MAYBE_SELF_SIGS); `from` is the port, which hashes
             // the outer-queue buffer slot. Handling the GEN_EXIT removes the link and, when
             // trapping exits, converts it with insert_prepared_prio_msg if the link is
             // ERTS_ML_FLG_PRIO_ML.
-            let signal = arinsal_sched::Signal::PortExit(Box::new(arinsal_sched::PortExitSignal {
-                port: Message::copy_from(other)?,
-                reason: Message::copy_from(Term::atom(atoms::NOPROC))?,
-            }));
+            let signal =
+                Message::link_exit_signal(other, other, Term::atom(atoms::NOPROC), None, None);
             process
                 .runtime
                 .scheduler()?
-                .signal_null_sender(other, me, signal)
-                .map_err(|_| badarg())?;
+                .proc_queue_signal(other, me, signal);
         }
         return ok;
     }
@@ -1690,11 +1681,8 @@ fn unlink_local_pid(
         }
         // erts_proc_sig_send_unlink: erts_proc_sig_make_unlink_op takes `c_p->uniq++`.
         let id = crate::process::erts_proc_sig_new_unlink_id(&mut process.heap.abi.uniq);
-        let op = crate::monitor_link::UnlinkOp::signal::<
-            MonitorInfo,
-            OriginMonitor,
-            arinsal_sched::Event<Message>,
-        >(me, id, false);
+        let op = crate::monitor_link::UnlinkOp::new(me.into(), id)
+            .into_signal::<MonitorInfo, OriginMonitor, arinsal_sched::Event<Message>>(false);
         let sent =
             arinsal_sched::erts_proc_sig_send_signal_node(esdp, me, pid, op, sigtag::OP_UNLINK)
                 .is_ok();
@@ -1724,15 +1712,7 @@ fn unlink_local_pid(
 fn unlink(process: &mut Process, reg: *mut u64, other: Term, me: Pid) -> Result<Term, VmError> {
     let ok = Ok(Term::atom(atoms::TRUE));
     if other.is_port() {
-        // A port that is gone has its link deleted.
-        if crate::port::is_live(process, other) {
-            crate::port::link(process, other, me, false)?;
-        } else if let Some(link) = process.links.remove(other)
-            && link.view().is_priority()
-        {
-            // bif.c unlink_1: unlink_clear_prio before the link is deleted.
-            process.prio_item_deleted(crate::receive::PrioItemType::Link);
-        }
+        crate::port::unlink(process, other, me);
         return ok;
     }
     match external(other, false, false) {
@@ -2720,7 +2700,7 @@ pub(crate) extern "C" fn tuple_to_list_1(c_p: *mut ProcessHeader, reg: *mut u64,
     let Ok(tuple) = arinsal_term::raw::Tuple::try_from(term) else {
         return bif_badarg(c_p);
     };
-    crate::native_hooks::raw(process.heap.tuple_to_list(tuple))
+    crate::native_hooks::raw(tuple.to_list(&mut process.heap))
 }
 
 /// `list_to_tuple/1`.
@@ -2733,10 +2713,10 @@ pub(crate) extern "C" fn list_to_tuple_1(c_p: *mut ProcessHeader, reg: *mut u64,
     let Ok(proper_list) = arinsal_term::raw::ProperList::try_from(list) else {
         return bif_badarg(c_p);
     };
-    if proper_list.len() > ERTS_MAX_TUPLE_SIZE {
-        return bif_badarg(c_p);
+    match proper_list.to_tuple(&mut process.heap) {
+        Ok(tuple) => crate::native_hooks::raw(tuple),
+        Err(_) => bif_badarg(c_p),
     }
-    crate::native_hooks::raw(process.heap.list_to_tuple(list, proper_list.len()))
 }
 
 /// The arity argument of `make_tuple/2,3`, `None` for `BADARG`.

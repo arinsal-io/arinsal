@@ -191,6 +191,7 @@ fn yielding_merge_matches_unbounded_merge() {
 
 #[test]
 fn merge_reuses_shared_hamt_subtrees_like_erts() {
+    arinsal_difftest::start_test_allocators();
     arinsal_term::init_global_literals();
     let expected = erl_lines(
         "A=maps:from_list([{K,K}||K<-lists:seq(1,1000)]),B=maps:put(2000,2000,A),M=maps:merge(A,B),io:format(\"~p~n\",[erts_debug:same(M,B)]),halt().",
@@ -243,6 +244,7 @@ fn small_young_heap_spills_map_results_into_heap_fragments() {
 
 #[test]
 fn differential_from_list_and_from_keys() {
+    arinsal_difftest::start_test_allocators();
     arinsal_term::init_global_literals();
     let cases: &[(i64, i64)] = &[
         (0, 1),

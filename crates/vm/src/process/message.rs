@@ -3,6 +3,7 @@
 use super::*;
 
 mod raw;
+pub(super) use raw::exit_signal_data;
 pub(crate) use raw::nif_select_signal_data;
 pub(super) use raw::schedule_msgq_off_heap;
 
@@ -315,6 +316,127 @@ impl Message {
             combined: true,
             ..Self::immediate(term)
         }
+    }
+
+    /// Prepare an EXIT or DOWN whose reason is already available as a term.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (send_gen_exit_signal), OTP-29.1.1.
+    #[allow(clippy::too_many_arguments)] // The fields are those of send_gen_exit_signal.
+    pub(crate) fn gen_exit_signal(
+        op: u32,
+        from_tag: Term,
+        from: Term,
+        from_type: Term,
+        reference: Option<(u64, Option<Term>)>,
+        reason: Term,
+        connection_id: Option<u32>,
+        mut token: Option<Box<crate::seq_trace::Token>>,
+    ) -> MessageNode {
+        use arinsal_term::message::{ExitSignalData, sigtag};
+
+        let from_words = size_object(from);
+        let reason_words = size_object(reason);
+        let token_words = token.as_ref().map_or(0, |token| token.heap_words());
+        let message_words = match reference {
+            Some((_, creator)) => 6 + if creator.is_some() { 4 } else { 3 },
+            None => 4,
+        };
+        let words = from_words + reason_words + token_words + message_words + ExitSignalData::WORDS;
+        let mut node = arinsal_sched::plain_event_node_with_fragment(
+            Payload::Message(Self::combined_message(Term::NON_VALUE), from_tag),
+            words,
+        );
+        node.set_tag(sigtag::make_tag(op, sigtag::TYPE_GEN_EXIT, 0));
+        let mut heap = node.heap_fragment().expect("GEN_EXIT has a fragment");
+        if let Some(token) = token.as_mut() {
+            *token.heap_ref_mut() = token.build_on(&mut heap);
+        }
+        let from = arinsal_term::copy_struct(from, &mut heap, from_words)
+            .expect("exit fragment sized for sender");
+        let reference = reference.map(|(id, creator)| {
+            crate::signals::monitor_reference_term(&mut heap, id, creator)
+                .expect("an internal monitor reference")
+        });
+        let reason = arinsal_term::copy_struct(reason, &mut heap, reason_words)
+            .expect("exit fragment sized for reason");
+        let message = if let Some(reference) = reference {
+            TermBuilder::new(&mut heap).tuple5(
+                Term::atom(arinsal_term::atoms::DOWN),
+                reference,
+                from_type,
+                from,
+                reason,
+            )
+        } else {
+            TermBuilder::new(&mut heap).tuple3(
+                Term::atom(arinsal_term::atoms::EXIT_2),
+                from,
+                reason,
+            )
+        };
+        heap.set_exit_signal_data(ExitSignalData {
+            message,
+            from,
+            reason,
+            reference: reference.unwrap_or_else(|| ExitSignalData::link(connection_id)),
+        });
+        if let Some(token) = token {
+            queued_mut(&mut node).attach_seq_token(token);
+        }
+        node
+    }
+
+    /// Prepare a DOWN with a boxed reason before releasing its target monitor.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down),
+    // OTP-29.1.1.
+    pub(crate) fn monitor_down_signal(
+        target: &crate::proc_create::ProcessMonitor,
+        from: Term,
+        reason: Term,
+    ) -> MessageNode {
+        let monitor = target.view();
+        let from_type = if from.is_port() {
+            arinsal_term::atoms::PORT
+        } else {
+            arinsal_term::atoms::PROCESS
+        };
+        let name = monitor.info().name_term();
+        let mut scratch = [0; 3];
+        let monitored = name.map_or(from, |name| {
+            let node = crate::atom_cache::put(crate::node_tables::this_node().0);
+            arinsal_term::tuple2_at(scratch.as_mut_ptr(), name, node)
+        });
+        Self::gen_exit_signal(
+            arinsal_term::message::sigtag::OP_MONITOR_DOWN,
+            from,
+            monitored,
+            Term::atom(from_type),
+            Some((monitor.reference(), monitor.reference_creator())),
+            reason,
+            None,
+            None,
+        )
+    }
+
+    /// Prepare a linked EXIT message and its signal data in one allocation.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_link_exit and
+    // erts_proc_sig_send_link_exit_noconnection), OTP-29.1.1.
+    pub(crate) fn link_exit_signal(
+        from_tag: Term,
+        from: Term,
+        reason: Term,
+        connection_id: Option<u32>,
+        token: Option<Box<crate::seq_trace::Token>>,
+    ) -> MessageNode {
+        Self::gen_exit_signal(
+            arinsal_term::message::sigtag::OP_EXIT_LINKED,
+            from_tag,
+            from,
+            Term::atom(arinsal_term::atoms::PROCESS),
+            None,
+            reason,
+            connection_id,
+            token,
+        )
     }
 
     /// The message of a send to an on-heap receiver that could not take it on its heap:
@@ -668,45 +790,38 @@ impl arinsal_sched::SignalMessage for Message {
         signal: arinsal_sched::Signal<Self>,
     ) -> arinsal_sched::OwnedSignal<Event<Self>> {
         use crate::proc_create::ProcessMonitorData;
-        // Monitor and unlink halves are keyed by the sender's pid; a signal sent as
-        // `am_system` (a NIF resource monitor) or by a port is queued as an ordinary node.
+        let signal = match signal {
+            arinsal_sched::Signal::MonitorDownHalf { half, reason } => {
+                return ProcessMonitorData::half_down_signal(half, reason);
+            }
+            signal => signal,
+        };
+        if let arinsal_sched::Signal::Unlink { from, id } = signal {
+            return crate::monitor_link::UnlinkOp::new(from, id).into_signal::<
+                crate::proc_create::MonitorInfo,
+                crate::proc_create::OriginMonitor,
+                Event<Message>,
+            >(false);
+        }
+        if let arinsal_sched::Signal::UnlinkAckSignal { from, id } = signal {
+            return crate::monitor_link::UnlinkOp::new(from, id).into_signal::<
+                crate::proc_create::MonitorInfo,
+                crate::proc_create::OriginMonitor,
+                Event<Message>,
+            >(true);
+        }
+        // A monitor sent as `am_system` (a NIF resource monitor) or by a port is queued
+        // as an ordinary node.
         if !from_term.is_pid() {
             return arinsal_sched::plain_event_node(Payload::Signal(signal));
         }
-        if let arinsal_sched::Signal::Unlink { from, id } = signal {
-            return crate::monitor_link::UnlinkOp::signal::<
-                crate::proc_create::MonitorInfo,
-                crate::proc_create::OriginMonitor,
-                Event<Message>,
-            >(from, id, false);
-        }
-        if let arinsal_sched::Signal::UnlinkAckSignal { from, id } = signal {
-            return crate::monitor_link::UnlinkOp::signal::<
-                crate::proc_create::MonitorInfo,
-                crate::proc_create::OriginMonitor,
-                Event<Message>,
-            >(from, id, true);
-        }
         match signal {
-            arinsal_sched::Signal::MonitorDownHalf { half } => {
-                match ProcessMonitorData::half_down_signal(
-                    half,
-                    Term::atom(arinsal_term::atoms::NOPROC),
-                ) {
-                    Ok(node) => node,
-                    Err(half) => arinsal_sched::plain_event_node(Payload::Signal(
-                        arinsal_sched::Signal::MonitorDownHalf { half },
-                    )),
-                }
-            }
             arinsal_sched::Signal::Monitor { half }
                 if half.view().is_target() && half.origin_id() == from_term =>
             {
                 ProcessMonitorData::half_signal(half)
             }
-            arinsal_sched::Signal::DemonitorOrigin(half)
-                if !half.view().is_target() && half.origin_id() == from_term =>
-            {
+            arinsal_sched::Signal::DemonitorOrigin(half) if !half.view().is_target() => {
                 ProcessMonitorData::half_signal(half)
             }
             signal => arinsal_sched::plain_event_node(Payload::Signal(signal)),
@@ -740,7 +855,8 @@ impl
     ) -> Self {
         let half = crate::proc_create::ProcessMonitorData::from_signal(data, target);
         let signal = if down {
-            arinsal_sched::Signal::MonitorDownHalf { half }
+            let reason = half.view().other();
+            arinsal_sched::Signal::MonitorDownHalf { half, reason }
         } else if target {
             arinsal_sched::Signal::Monitor { half }
         } else {
@@ -758,7 +874,7 @@ impl
         }
     }
 
-    fn from_unlink_signal(from: Pid, id: u64, ack: bool) -> Self {
+    fn from_unlink_signal(from: Term, id: u64, ack: bool) -> Self {
         Event {
             payload: Payload::Signal(if ack {
                 arinsal_sched::Signal::UnlinkAckSignal { from, id }
@@ -889,9 +1005,4 @@ pub(crate) fn erts_proc_sig_decode_dist(
     fragment.heap = Some(arinsal_term::message::MessageHeap::Node(hfrag));
     msgp.term = msg;
     true
-}
-
-/// Interpret a message's `ERL_MESSAGE_FROM`, including its non-pid values.
-pub(crate) fn sender_pid(from: Term) -> Pid {
-    Pid::from_term(from).unwrap_or(Pid::from_data(arinsal_term::ptab::PTAB_INVALID_DATA))
 }

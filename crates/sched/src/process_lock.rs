@@ -23,25 +23,18 @@ pub type ErtsProcLocks = u32;
 
 /// `ERTS_PROC_LOCK_MAIN`.
 pub const ERTS_PROC_LOCK_MAIN: ErtsProcLocks = 1 << 0;
-/// `ERTS_PROC_LOCK_LINK`.
-pub const ERTS_PROC_LOCK_LINK: ErtsProcLocks = 1 << 1;
 /// `ERTS_PROC_LOCK_MSGQ`.
-pub const ERTS_PROC_LOCK_MSGQ: ErtsProcLocks = 1 << 2;
+pub const ERTS_PROC_LOCK_MSGQ: ErtsProcLocks = 1 << 1;
 /// `ERTS_PROC_LOCK_BTM`.
-pub const ERTS_PROC_LOCK_BTM: ErtsProcLocks = 1 << 3;
+pub const ERTS_PROC_LOCK_BTM: ErtsProcLocks = 1 << 2;
 /// `ERTS_PROC_LOCK_STATUS`.
-pub const ERTS_PROC_LOCK_STATUS: ErtsProcLocks = 1 << 4;
+pub const ERTS_PROC_LOCK_STATUS: ErtsProcLocks = 1 << 3;
 /// `ERTS_PROC_LOCK_TRACE`.
-pub const ERTS_PROC_LOCK_TRACE: ErtsProcLocks = 1 << 5;
+pub const ERTS_PROC_LOCK_TRACE: ErtsProcLocks = 1 << ERTS_PROC_LOCK_MAX_BIT;
 /// `ERTS_PROC_LOCK_MAX_BIT`.
-pub(crate) const ERTS_PROC_LOCK_MAX_BIT: u32 = 5;
+pub(crate) const ERTS_PROC_LOCK_MAX_BIT: u32 = 4;
 /// `ERTS_PROC_LOCKS_ALL`.
-pub const ERTS_PROC_LOCKS_ALL: ErtsProcLocks = ERTS_PROC_LOCK_MAIN
-    | ERTS_PROC_LOCK_LINK
-    | ERTS_PROC_LOCK_MSGQ
-    | ERTS_PROC_LOCK_BTM
-    | ERTS_PROC_LOCK_STATUS
-    | ERTS_PROC_LOCK_TRACE;
+pub const ERTS_PROC_LOCKS_ALL: ErtsProcLocks = (1 << (ERTS_PROC_LOCK_MAX_BIT + 1)) - 1;
 const ERTS_PROC_LOCKS_ALL_MINOR: ErtsProcLocks = ERTS_PROC_LOCKS_ALL & !ERTS_PROC_LOCK_MAIN;
 pub(crate) const ERTS_PROC_LOCKS_SCHEDULE_OUT: ErtsProcLocks =
     ERTS_PROC_LOCK_STATUS | ERTS_PROC_LOCK_TRACE;
@@ -64,7 +57,6 @@ pub enum Pid2ProcError {
 pub(crate) struct ProcLocksHeld<'p, T: Task> {
     p: &'p Process<T>,
     main: Option<ProcLockGuard<'p, TaskCell<T>>>,
-    link: Option<ProcLockGuard<'p, ()>>,
     msgq: Option<ProcLockGuard<'p, SignalQueue<Event<T::Message>>>>,
     btm: Option<ProcLockGuard<'p, ProcBtm<T>>>,
     status: Option<ProcLockGuard<'p, crate::ProcSysTaskQs<T::Message>>>,
@@ -76,7 +68,6 @@ impl<'p, T: Task> ProcLocksHeld<'p, T> {
         Self {
             p,
             main: None,
-            link: None,
             msgq: None,
             btm: None,
             status: None,
@@ -89,9 +80,6 @@ impl<'p, T: Task> ProcLocksHeld<'p, T> {
         let (p, lock) = (self.p, self.p.input.proc_lock());
         if locks & ERTS_PROC_LOCK_MAIN != 0 {
             self.main = Some(p.cell.guard_locked(lock, ERTS_PROC_LOCK_MAIN));
-        }
-        if locks & ERTS_PROC_LOCK_LINK != 0 {
-            self.link = Some(p.link_lock.guard_locked(lock, ERTS_PROC_LOCK_LINK));
         }
         if locks & ERTS_PROC_LOCK_MSGQ != 0 {
             self.msgq = Some(p.input.msgq_guard_locked());
@@ -145,9 +133,6 @@ impl<'p, T: Task> ProcLocksHeld<'p, T> {
         }
         if locks & ERTS_PROC_LOCK_MSGQ != 0 {
             held |= self.msgq.take().map_or(0, |g| g.into_unlocked_by_caller());
-        }
-        if locks & ERTS_PROC_LOCK_LINK != 0 {
-            held |= self.link.take().map_or(0, |g| g.into_unlocked_by_caller());
         }
         if locks & ERTS_PROC_LOCK_MAIN != 0 {
             held |= self.main.take().map_or(0, |g| g.into_unlocked_by_caller());

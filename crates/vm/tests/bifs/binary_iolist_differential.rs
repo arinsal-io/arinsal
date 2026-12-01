@@ -84,6 +84,7 @@ substrings() ->
     Large = binary:copy(<<173>>, 1024),
     LargePart = binary:part(Large, 11, 100),
     LargeRangePart = erlang:binary_part(Large, {13, 100}),
+    <<_:3, Unaligned:127/binary, _/bitstring>> = Large,
     HugeInteger = (1 bsl 1024) - 1,
     Iolist = [[1, 2], [<<3, 4>>, [5, 6]]],
     {binary:referenced_byte_size(SmallPart),
@@ -91,6 +92,7 @@ substrings() ->
      binary:referenced_byte_size(LargePart),
      binary:referenced_byte_size(LargeRangePart),
      binary_to_list(LargePart, 2, 4),
+     binary_to_list(Unaligned), binary_to_list(Unaligned, 2, 126),
      iolist_size(Iolist), list_to_binary(Iolist),
      integer_to_binary(-1234567890123), integer_to_binary(HugeInteger)}.
 "#;

@@ -1001,6 +1001,11 @@ impl<T> RqMutex<T> {
         }
     }
 
+    /// Initialize the protected fields before publishing the lock.
+    pub(crate) fn get_mut(&mut self) -> &mut T {
+        self.data.get_mut()
+    }
+
     /// `erts_mtx_lock`.
     #[inline]
     pub(crate) fn lock(&self) -> RqGuard<'_, T> {

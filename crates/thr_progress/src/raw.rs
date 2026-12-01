@@ -272,8 +272,9 @@ impl Internal {
     // Port of erts/emulator/beam/erl_thr_progress.c (wakeup_unmanaged), OTP-29.1.1.
     pub(super) fn wakeup_unmanaged(&self, id: usize) {
         let slot = self.header().unmanaged.callback(id);
-        // SAFETY: The registrant uses its initialized slot or has published it via the
-        // wakeup request bitmap. Only arg can change after that. Registration guarantees
+        // SAFETY: Unmanaged wakeup requests are only issued by the unit tests, which
+        // register before starting the managed thread. Only arg can change after that.
+        // Registration guarantees
         // the callback can run with the loaded argument, including NULL after unregister.
         unsafe {
             let arg = AtomicPtr::from_ptr(&raw mut (*slot).arg).load(Ordering::Relaxed);
@@ -1103,11 +1104,13 @@ pub(crate) fn blocker_event_store(
     slot.store(ptr::from_ref(event).cast_mut(), Ordering::Relaxed);
 }
 
-/// `erts_atomic_xchg` / read-and-clear of `blocker_event` in `erts_thr_progress_unblock`.
+/// `erts_atomic_read_nob` followed by `erts_atomic_set_nob` in `erts_thr_progress_unblock`.
 pub(crate) fn blocker_event_take(
     slot: &AtomicPtr<super::ThreadEvent>,
 ) -> Option<&'static super::ThreadEvent> {
-    tse_from_ptr(slot.swap(ptr::null_mut(), Ordering::Relaxed))
+    let event = blocker_event_load(slot);
+    slot.store(ptr::null_mut(), Ordering::Relaxed);
+    event
 }
 
 fn tse_from_ptr(event: *mut super::ThreadEvent) -> Option<&'static super::ThreadEvent> {
@@ -1298,7 +1301,7 @@ fn later_op_list_became_empty(
         (*later).later_op.size = cleanup_threshold;
         (*later).later_op.list.last = ptr::null_mut();
     }
-    aux_work.fetch_and(!later_op_flag, Ordering::AcqRel);
+    aux_work.fetch_and(!later_op_flag, Ordering::Relaxed);
 }
 
 /// Reset `current_thr_prgr` in the scheduler-owned `ErtsAuxWorkData`.

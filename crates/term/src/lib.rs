@@ -97,13 +97,13 @@ pub use hash::{
     make_hash2, phash, phash2, phash2_range, resume_make_hash2, trapping_make_hash2,
 };
 pub use heap::{
-    AdoptError, BinaryRef, CP_WORDS, ConsHeapChain, ConsListBuilder, ErlOffHeap,
+    BinaryRef, CP_WORDS, ConsHeapChain, ConsListBuilder, ERTS_STC_FLG_SHADOW_PROC, ErlOffHeap,
     ErtsSignalPrivQueues, FrameLayout, HAllocReservation, HeapAlloc, HeapBinaryWriter,
     HeapBlockBuilder, HeapFactory, HeapFactoryBuilder, HeapFactoryMark, HeapReservation,
     HeapReservationState, HeapTermSlot, IovecSegment, LiteralArea, MfaLocation, NativeAbi,
     NifCallSaved, ProcessHeap, S_REDZONE, S_RESERVED, StackWord, TemporaryHeap,
     TemporaryHeapFactory, TemporaryTermBuffer, TermBuilder, Tuple3Chain, TupleBuilder, VecHeap,
-    cons_at, flat_key_cmp, heap_bits_size, neg_bignum_prefix_at, pflags, pos_bignum_prefix_at,
+    flat_key_cmp, heap_bits_size, neg_bignum_prefix_at, pflags, pos_bignum_prefix_at,
     release_halloc_tail, tuple2_at, tuple3_at, tuple4_at, write_heap_bitstring,
 };
 pub use identity::Identity;
@@ -134,11 +134,11 @@ pub use ops::{
 };
 pub use owned::{from_owned, to_owned};
 pub use process_heap::{ProcessHeapCursor, ProcessHeapHandle};
-pub use raw::erts_bin_bytes_to_list;
 pub use raw::magic_bin::{
     ExclusiveMagicPayload, MAGIC_BIN_DATA_OFFSET, MagicBin, MagicBinPtr, MagicDestructor,
     MagicPayload, MagicRef, ZeroCountMagicBin,
 };
+pub use raw::{cons_at, erts_bin_bytes_to_list};
 pub use record::{
     RecordRef, RecordSnapshot, record_map_pairs, term_sequence, term_sequence_frames,
     term_sequence_small,
@@ -566,6 +566,7 @@ impl Term {
     }
     // Port of erts/emulator/beam/erl_term.h:199,219 (_unchecked_make_boxed,
     // _unchecked_make_list), OTP-29.1.1. The untagged word address is aligned.
+    #[inline]
     pub(crate) fn from_ptr(ptr: *mut u64, tag: u64) -> Self {
         Self((ptr as u64).wrapping_add(tag))
     }

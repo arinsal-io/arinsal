@@ -79,11 +79,10 @@ fn adopted_message_keeps_term_and_off_heap_owner_through_gc() {
         .tuple(&[binary, list])
         .unwrap();
     let expected = to_owned(message).unwrap();
-    // HEAP_LIMIT keeps S_REDZONE words below the stack free (erl_process.h:997).
-    let mut envelope = ProcessHeap::with_words(size_object(message) + S_REDZONE);
+    let mut envelope = arinsal_term::message::MessageHeapBlock::with_words(size_object(message));
     let copied = copy_term(message, &mut envelope).unwrap();
     let mut receiver = ProcessHeap::new();
-    receiver.adopt_message_fragment(envelope).unwrap();
+    receiver.adopt_message_heap_block(envelope);
     drop(source);
     assert_eq!(receiver.off_heap_count(), 1);
     let mut roots = [copied];

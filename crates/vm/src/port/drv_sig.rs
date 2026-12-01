@@ -6,12 +6,12 @@
 //! erts_port_link, erts_port_unlink, erts_port_control), OTP-29.1.1.
 
 use super::*;
-use arinsal_drv::DriverPort;
 use arinsal_drv::port_task::{
     INVALID_CALLER, ImmFail, PT_FLG_ASYNC_NOSUSPEND, PT_FLG_NOSUSPEND, PT_FLG_WAIT_BUSY,
     PTS_FLG_BUSY_PORT, PTS_FLG_EXIT, PTS_FLG_PARALLELISM, PTS_FLGS_BUSY,
     PTS_FLGS_FORCE_SCHEDULE_OP, ProcSig, SigOp,
 };
+use arinsal_drv::{DriverPort, SFLGS_DEAD, SFLGS_INVALID_LOOKUP};
 use arinsal_sched::RunCtx;
 
 // Port of erts/emulator/beam/erl_port.h:362-381 (ERTS_PORT_REDS_*), OTP-29.1.1.
@@ -20,7 +20,8 @@ const REDS_CMD_OUTPUT: i32 = CONTEXT_REDS / 100;
 const REDS_EXIT: i32 = CONTEXT_REDS / 100;
 const REDS_CONNECT: i32 = CONTEXT_REDS / 200;
 const REDS_LINK: i32 = CONTEXT_REDS / 200;
-const REDS_UNLINK: i32 = CONTEXT_REDS / 200;
+pub(super) const REDS_UNLINK: i32 = CONTEXT_REDS / 200;
+pub(super) const REDS_UNLINK_ACK: i32 = CONTEXT_REDS / 200;
 const REDS_DEMONITOR: i32 = CONTEXT_REDS / 200;
 const REDS_CONTROL: i32 = CONTEXT_REDS / 100;
 const REDS_INFO: i32 = CONTEXT_REDS / 100;
@@ -258,7 +259,13 @@ pub(crate) fn output(
     }
     if try_call {
         let reductions_left = u32::try_from(process.heap.abi.fcalls.max(0)).unwrap_or(0);
-        match drv.try_imm_call(invalid_flags, asynchronous, "command", reductions_left) {
+        match drv.try_imm_call(
+            SFLGS_INVALID_LOOKUP,
+            invalid_flags,
+            asynchronous,
+            "command",
+            reductions_left,
+        ) {
             Ok(imm) => {
                 // Port of erts/emulator/beam/io.c:1005-1055 (try_imm_drv_call and
                 // finalize_imm_drv_call), OTP-29.1.1.
@@ -374,7 +381,13 @@ fn imm_or_schedule(
     where_: &'static str,
     op: impl FnOnce(SigOp) -> i32 + Send + 'static,
 ) -> Result<bool, ()> {
-    match drv.try_imm_call(0, asynchronous, where_, (CONTEXT_REDS / 10) as u32) {
+    match drv.try_imm_call(
+        SFLGS_INVALID_LOOKUP,
+        0,
+        asynchronous,
+        where_,
+        (CONTEXT_REDS / 10) as u32,
+    ) {
         Ok(imm) => {
             op(SigOp::Exec);
             drop(imm);
@@ -401,7 +414,13 @@ pub(crate) fn control(
     let runtime = process.runtime;
     let sched_flags = drv.sched_flags();
     if sched_flags & PTS_FLGS_FORCE_SCHEDULE_OP == 0 {
-        match drv.try_imm_call(0, false, "control", (CONTEXT_REDS / 10) as u32) {
+        match drv.try_imm_call(
+            SFLGS_INVALID_LOOKUP,
+            0,
+            false,
+            "control",
+            (CONTEXT_REDS / 10) as u32,
+        ) {
             Ok(imm) => {
                 let reply = call_driver_control(runtime, drv, caller, op, &bytes);
                 drop(imm);
@@ -513,7 +532,7 @@ pub(super) fn info(
         .drv_port_state()
         .expect("info signal to a driver port");
     let reductions_left = process.heap.abi.fcalls.max(0) as u32;
-    match drv.try_imm_call(0, false, "info", reductions_left) {
+    match drv.try_imm_call(SFLGS_INVALID_LOOKUP, 0, false, "info", reductions_left) {
         Ok(_imm) => {
             let heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
             let result = make_port_info_term(heap, handle, item);
@@ -605,7 +624,13 @@ pub(crate) fn exit(
     // port_close/1 traces `receive {Caller, close}` when the signal executes
     // (io.c:2196 call_deliver_port_exit).
     let trace_close = want_ref;
-    match drv.try_imm_call(0, !want_ref, "close", (CONTEXT_REDS / 10) as u32) {
+    match drv.try_imm_call(
+        SFLGS_INVALID_LOOKUP,
+        0,
+        !want_ref,
+        "close",
+        (CONTEXT_REDS / 10) as u32,
+    ) {
         Ok(imm) => {
             let mut heap = ProcessHeap::with_words(64);
             let reason = from_owned(&reason, &mut heap)
@@ -656,7 +681,7 @@ pub(crate) fn exit_for_halt(handle: Arc<PortHandle>, from: Pid, reason: OwnedTer
     let Some(drv) = handle.drv_port() else {
         return;
     };
-    match drv.try_imm_call(0, true, "close", REDS_EXIT as u32) {
+    match drv.try_imm_call(SFLGS_INVALID_LOOKUP, 0, true, "close", REDS_EXIT as u32) {
         Ok(imm) => {
             let mut heap = ProcessHeap::with_words(64);
             let reason = from_owned(&reason, &mut heap)
@@ -735,75 +760,98 @@ pub(crate) fn connect(
     });
 }
 
-/// Port of erts/emulator/beam/io.c:2698 (erts_port_link) and io.c:2541 (erts_port_unlink)
-/// for a loaded driver. `false` when the port is gone (`ERTS_PORT_OP_BADARG`).
+/// Port of erts/emulator/beam/io.c (erts_port_link), OTP-29.1.1.
+/// Returns `false` when the port is gone (`ERTS_PORT_OP_BADARG`).
 pub(crate) fn link(
     runtime: &'static crate::process::Runtime,
     handle: &Arc<PortHandle>,
     drv: &DriverPort,
     pid: Pid,
-    linked: bool,
-    unlink_id: u64,
 ) -> bool {
     let task_runtime = runtime;
     let task_handle = Arc::clone(handle);
-    imm_or_schedule(
-        drv,
-        pid,
-        true,
-        if linked { "link" } else { "unlink" },
-        move |op| {
-            let handle = &task_handle;
-            let live = op == SigOp::Exec && handle.is_alive();
-            if linked {
-                // Port of erts/emulator/beam/io.c:2669 (port_sig_link), OTP-29.1.1.
-                if live {
-                    let _ = handle
-                        .links
-                        .lock()
-                        .lookup_insert(crate::proc_create::port_peer_link(pid));
-                    trace_link(task_runtime, handle.id, pid, "getting_linked");
-                } else if let Ok(reason) =
-                    Message::copy_from(Term::atom(arinsal_term::atoms::NOPROC))
-                    && let Ok(port) = Message::copy_from(handle.id)
-                {
-                    let _ = handle.scheduler.signal(
-                        pid,
-                        pid,
-                        arinsal_sched::Signal::PortExit(Box::new(arinsal_sched::PortExitSignal {
-                            port,
-                            reason,
-                        })),
-                    );
-                }
-                REDS_LINK
-            } else {
-                // Port of erts/emulator/beam/io.c:2507 (port_sig_unlink), OTP-29.1.1.
-                if live {
-                    let mut links = handle.links.lock();
-                    let has_link = links
-                        .get(pid.into())
-                        .is_some_and(|link| link.unlinking() == 0);
-                    if has_link {
-                        trace_link(task_runtime, handle.id, pid, "getting_unlinked");
-                    }
-                    links.remove(pid.into());
-                }
-                // `port_sig_unlink` acknowledges both execution and abort; the caller's link
-                // remains pending until this id-matched process signal is handled.
-                let _ = handle.scheduler.signal(
-                    pid,
-                    pid,
-                    arinsal_sched::Signal::PortUnlinkAck {
-                        port: handle.id,
-                        unlink_id,
-                    },
-                );
-                REDS_UNLINK
-            }
-        },
-    )
+    imm_or_schedule(drv, pid, true, "link", move |op| {
+        let handle = &task_handle;
+        // Port of erts/emulator/beam/io.c (port_sig_link), OTP-29.1.1.
+        if op == SigOp::Exec && handle.is_alive() {
+            let _ = handle
+                .links
+                .lock()
+                .lookup_insert(crate::proc_create::port_peer_link(pid));
+            trace_link(task_runtime, handle.id, pid, "getting_linked");
+        } else {
+            let node = Message::link_exit_signal(
+                handle.id,
+                handle.id,
+                Term::atom(arinsal_term::atoms::NOPROC),
+                None,
+                None,
+            );
+            handle.scheduler.proc_queue_signal(handle.id, pid, node);
+        }
+        REDS_LINK
+    })
     .is_ok()
+}
+
+/// Execute or schedule a process-to-port unlink with ownership of the operation.
+// Port of erts/emulator/beam/io.c (erts_port_unlink, port_sig_unlink), OTP-29.1.1.
+pub(super) fn unlink(
+    process: &mut Process,
+    handle: &Arc<PortHandle>,
+    drv: &DriverPort,
+    operation: UnlinkOp,
+) {
+    let reductions_left = process.heap.abi.fcalls.max(0) as u32;
+    match drv.try_imm_call(SFLGS_DEAD, 0, true, "unlink", reductions_left) {
+        Ok(imm) => {
+            port_unlink(handle, operation);
+            drop(imm);
+            crate::natives::bif::bump_reds(process, REDS_UNLINK);
+        }
+        Err(ImmFail::InvalidPort) => send_unlink_ack(handle, operation),
+        Err(_) => {
+            let (caller, _) = operation.fields();
+            let handle = Arc::clone(handle);
+            schedule(drv, Pid::from_internal(caller), move |op| {
+                if op == SigOp::Exec {
+                    port_unlink(&handle, operation);
+                } else {
+                    send_unlink_ack(&handle, operation);
+                }
+                REDS_UNLINK
+            });
+        }
+    }
+}
+
+/// Complete a port-originated unlink, immediately or from the port task queue.
+// Port of erts/emulator/beam/io.c (erts_port_unlink_ack, port_sig_unlink_ack), OTP-29.1.1.
+pub(super) fn unlink_ack(
+    process: &mut Process,
+    handle: &Arc<PortHandle>,
+    drv: &DriverPort,
+    operation: UnlinkOp,
+) {
+    let reductions_left = process.heap.abi.fcalls.max(0) as u32;
+    match drv.try_imm_call(SFLGS_DEAD, 0, true, "unlink", reductions_left) {
+        Ok(imm) => {
+            port_unlink_ack(handle, operation);
+            drop(imm);
+            crate::natives::bif::bump_reds(process, REDS_UNLINK_ACK);
+        }
+        Err(ImmFail::InvalidPort) => drop(operation),
+        Err(_) => {
+            let (caller, _) = operation.fields();
+            let handle = Arc::clone(handle);
+            schedule(drv, Pid::from_internal(caller), move |op| {
+                if op == SigOp::Exec {
+                    port_unlink_ack(&handle, operation);
+                }
+                REDS_UNLINK_ACK
+            });
+        }
+    }
 }
 
 /// Port of erts/emulator/beam/io.c:2850 (`erts_port_demonitor`) and :2836
@@ -834,7 +882,13 @@ pub(crate) fn demonitor_now(
     drv: &DriverPort,
     origin: &crate::proc_create::ProcessMonitor,
 ) -> bool {
-    match drv.try_imm_call(0, true, "demonitor", (CONTEXT_REDS / 10) as u32) {
+    match drv.try_imm_call(
+        SFLGS_INVALID_LOOKUP,
+        0,
+        true,
+        "demonitor",
+        (CONTEXT_REDS / 10) as u32,
+    ) {
         Ok(imm) => {
             let _ = handle.lt_monitors.lock().remove_target_of(origin);
             drop(imm);

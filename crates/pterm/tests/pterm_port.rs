@@ -42,6 +42,7 @@ fn info_fields(result: CallResult) -> (i64, i64) {
 
 #[test]
 fn get_is_lock_free_under_concurrent_put() {
+    arinsal_difftest::start_test_allocators();
     let store = Store::new();
     let key = Term::small(9001).unwrap();
     let mut source = VecHeap::new();
@@ -83,6 +84,7 @@ fn get_is_lock_free_under_concurrent_put() {
 
 #[test]
 fn erase_keeps_old_value_alive_for_readers() {
+    arinsal_difftest::start_test_allocators();
     let store = Store::new();
     let key = Term::small(41).unwrap();
     let mut source = VecHeap::new();
@@ -116,6 +118,7 @@ fn erase_keeps_old_value_alive_for_readers() {
 /// until it is gone (erts_block_release_literal_area, dirty_nif_SUITE:literal_area).
 #[test]
 fn a_blocker_holds_the_release_of_the_active_area() {
+    arinsal_difftest::start_test_allocators();
     let store = Store::new();
     let mut heap = VecHeap::new();
     let mut builder = TermBuilder::new(&mut heap);
@@ -150,6 +153,7 @@ fn a_blocker_holds_the_release_of_the_active_area() {
 
 #[test]
 fn counters_are_per_scheduler_and_resume_at_the_waiting_scheduler() {
+    arinsal_difftest::start_test_allocators();
     let store = Store::new_with_schedulers(2);
     store.retire_module_area(Arc::new(VecHeap::new()));
     similar_asserts::assert_eq!(
@@ -171,6 +175,7 @@ fn counters_are_per_scheduler_and_resume_at_the_waiting_scheduler() {
 
 #[test]
 fn queued_area_is_published_while_an_old_blocker_waits() {
+    arinsal_difftest::start_test_allocators();
     let store = Store::new();
     store.retire_module_area(Arc::new(VecHeap::new()));
     similar_asserts::assert_eq!(
@@ -202,6 +207,7 @@ fn queued_area_is_published_while_an_old_blocker_waits() {
 
 #[test]
 fn info_matches_erl() {
+    arinsal_difftest::start_test_allocators();
     let reference = RefErl::start().expect("OTP 29.1.1 erl is required");
     let store = Store::new();
     let baseline = store.info();
@@ -245,6 +251,7 @@ fn get_default_vs_erl() {
 
 #[test]
 fn put_same_value_is_noop_like_erl() {
+    arinsal_difftest::start_test_allocators();
     let reference = RefErl::start().expect("OTP 29.1.1 erl is required");
     let store = Store::new();
     let key = Term::small(101).unwrap();
@@ -272,6 +279,7 @@ fn put_same_value_is_noop_like_erl() {
 
 #[test]
 fn release_get_10k_entries_reports_ns_per_op() {
+    arinsal_difftest::start_test_allocators();
     let store = Store::new();
     for index in 0..10_000 {
         store

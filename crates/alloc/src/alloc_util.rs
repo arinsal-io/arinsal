@@ -853,14 +853,13 @@ pub struct AllocatorCallCounts {
 
 enum CarrierMemory {
     Mapped(RawRegion),
-    Arena(RawRegion),
     Segmented(Segment),
 }
 
 impl CarrierMemory {
     fn len(&self) -> usize {
         match self {
-            Self::Mapped(region) | Self::Arena(region) => region.len(),
+            Self::Mapped(region) => region.len(),
             Self::Segmented(segment) => segment.len(),
         }
     }
@@ -868,87 +867,9 @@ impl CarrierMemory {
     /// Hands the mapping over to the carrier header: `(address, length)`.
     fn into_raw_parts(self) -> (usize, usize) {
         match self {
-            Self::Mapped(region) | Self::Arena(region) => region.into_raw_parts(),
+            Self::Mapped(region) => region.into_raw_parts(),
             Self::Segmented(segment) => segment.into_region().into_raw_parts(),
         }
-    }
-}
-
-/// Free extents of the literal super-carrier, split into alloc_util carriers on demand.
-/// Port of `erts_alcu_mmapper_mseg_alloc` / `erts_alcu_mmapper_mseg_dealloc`,
-/// `erl_alloc_util.c:1049-1083`, OTP-29.1.1.
-struct CarrierArena {
-    free: Vec<RawRegion>,
-}
-
-impl CarrierArena {
-    fn new(region: RawRegion) -> Self {
-        Self { free: vec![region] }
-    }
-
-    fn allocate(&mut self, requested: usize, flags: SegmentFlags) -> Result<RawRegion, AllocError> {
-        let page = page_size();
-        let align = if flags == SegmentFlags::PowerOfTwo {
-            SACRR_UNIT_SZ.max(page)
-        } else {
-            page
-        };
-        let size = requested
-            .max(1)
-            .checked_add(align - 1)
-            .ok_or(AllocError::Overflow)?
-            & !(align - 1);
-        let (index, prefix) = self
-            .free
-            .iter()
-            .enumerate()
-            .find_map(|(i, region)| {
-                let base = region.as_ptr() as usize;
-                let aligned = base.checked_add(align - 1)? & !(align - 1);
-                let prefix = aligned - base;
-                (prefix.checked_add(size)? <= region.len()).then_some((i, prefix))
-            })
-            .ok_or(AllocError::NoSpace)?;
-        let mut region = self.free.remove(index);
-        if prefix > 0 {
-            let (head, rest) = region.split_at(prefix).map_err(|_| AllocError::Corrupt)?;
-            self.free.push(head);
-            region = rest;
-        }
-        if region.len() > size {
-            let (allocated, tail) = region.split_at(size).map_err(|_| AllocError::Corrupt)?;
-            self.free.push(tail);
-            region = allocated;
-        }
-        if prefix > 0 || !self.free.is_empty() {
-            self.sort_and_coalesce();
-        }
-        Ok(region)
-    }
-
-    fn release(&mut self, region: RawRegion) {
-        self.free.push(region);
-        self.sort_and_coalesce();
-    }
-
-    fn sort_and_coalesce(&mut self) {
-        self.free
-            .sort_unstable_by_key(|region| region.as_ptr() as usize);
-        let mut merged: Vec<RawRegion> = Vec::with_capacity(self.free.len());
-        for region in std::mem::take(&mut self.free) {
-            if let Some(previous) = merged.pop() {
-                match previous.merge_adjacent(region) {
-                    Ok(joined) => merged.push(joined),
-                    Err((previous, region)) => {
-                        merged.push(previous);
-                        merged.push(region);
-                    }
-                }
-            } else {
-                merged.push(region);
-            }
-        }
-        self.free = merged;
     }
 }
 
@@ -1005,8 +926,6 @@ pub struct AllctrState {
     carrier_walks: std::cell::Cell<usize>,
     #[cfg(test)]
     verify_abandon_by_walk: bool,
-    /// `allctr->sbc_threshold`, updated on the instance owner.
-    sbc_threshold: usize,
     /// `allctr->main_carrier`: the address of the main multiblock carrier, 0 before it exists.
     main_carrier: usize,
     free_root: Cell<usize>,
@@ -1028,7 +947,7 @@ pub struct AllctrState {
     /// `free_list` head of erl_afit_alloc.c; 0 is empty.
     afit_head: usize,
     mseg_opt: MsegOptions,
-    carrier_arena: Option<CarrierArena>,
+    mseg_mmapper: Option<&'static crate::mmap::MemMapper>,
 }
 
 impl AllocUtil {
@@ -1058,6 +977,12 @@ impl AllocUtil {
     ) -> Self {
         let allctr = Arc::new(crate::raw::Allctr::new(
             instance_index,
+            options.sbct,
+            if strategy == Strategy::GoodFit {
+                gfalc_try_set_dyn_sbct
+            } else {
+                try_set_dyn_sbct
+            },
             AllctrState::new(strategy, options, allocation_type, cpool),
         ));
         allctr.tail.init();
@@ -1066,26 +991,6 @@ impl AllocUtil {
             allctr,
             access: AllctrAccess(()),
         }
-    }
-
-    /// Creates OTP's non-thread-specific literal allocator inside its reserved super-carrier.
-    ///
-    /// Port of `set_default_literal_alloc_opts`, `erl_alloc.c:287-310`, and the literal
-    /// mmapper binding, `erl_alloc.c:333`, OTP-29.1.1.
-    pub fn new_literal_alloc(region: RawRegion) -> Self {
-        let options = AllocUtilOptions {
-            sbct: usize::MAX,
-            mmsbc: 0,
-            mmbcs: 1024 * 1024,
-            ..AllocUtilOptions::default()
-        };
-        let mut allocator =
-            Self::new_for_type(Strategy::AddressOrderBestFit, options, "literal_alloc");
-        allocator.state_mut().carrier_arena = Some(CarrierArena::new(region));
-        allocator
-            .initialize_main_carrier()
-            .expect("failed to create literal allocator main carrier");
-        allocator
     }
 
     pub(crate) fn dd_tail(&self) -> &DdTail {
@@ -1098,7 +1003,7 @@ impl AllocUtil {
 
     /// Updates the single-block carrier threshold.
     pub fn try_set_dyn_sbct(&mut self, value: usize) -> bool {
-        self.state_mut().try_set_dyn_sbct(value)
+        self.allctr.try_set_dyn_sbct(value)
     }
 
     /// Allocates a payload of `size` bytes.
@@ -1171,12 +1076,22 @@ impl AllocUtil {
     }
 
     #[inline]
-    pub(crate) fn free_busy(
+    pub(crate) fn free_block(
         &mut self,
         allocation: Allocation,
         busy: &mut Option<CarrierRef>,
     ) -> Result<(), AllocError> {
-        self.state_mut().free_busy(allocation, busy)
+        self.state_mut().free_block(allocation, busy)
+    }
+
+    #[inline]
+    pub(crate) fn inc_free_calls(&mut self) {
+        self.state_mut().inc_free_calls();
+    }
+
+    #[inline]
+    pub(crate) fn dec_free_calls(&mut self) {
+        self.state_mut().dec_free_calls();
     }
 
     pub(crate) fn clear_busy_pool_carrier(&mut self, busy: Option<CarrierRef>) {
@@ -1198,6 +1113,22 @@ impl AllocUtil {
     ) -> Result<bool, AllocError> {
         self.state_mut().dealloc_block(allocation, info)
     }
+}
+
+// Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_try_set_dyn_param, adjust_sbct), OTP-29.1.1.
+fn try_set_dyn_sbct(threshold: &AtomicUsize, value: usize) -> bool {
+    const MIN_DYN_SBCT: usize = 4000;
+    if value < MIN_DYN_SBCT {
+        return false;
+    }
+    threshold.store(value, Ordering::Relaxed);
+    true
+}
+
+// Port of erts/emulator/beam/erl_goodfit_alloc.c (gfalc_try_set_dyn_param), OTP-29.1.1.
+fn gfalc_try_set_dyn_sbct(_: &AtomicUsize, _: usize) -> bool {
+    // Changing the threshold would require rearranging the existing buckets.
+    false
 }
 
 impl AllctrState {
@@ -1280,11 +1211,12 @@ impl AllctrState {
             goodfit_mask: [0; 4],
             goodfit_interval_d: goodfit_interval_d(options.sbct),
             afit_head: 0,
-            sbc_threshold: options.sbct,
             stats: AllocStats::default(),
             class_stats: [ClassStats::default(); 2],
             mseg_opt: MsegOptions::default(),
-            carrier_arena: None,
+            // Port of set_default_literal_alloc_opts and erts_alcu_start,
+            // erl_alloc.c and erl_alloc_util.c, OTP-29.1.1.
+            mseg_mmapper: (allocation_type == "literal_alloc").then(crate::mmap::literal_mapper),
         }
     }
 
@@ -1302,18 +1234,6 @@ impl AllctrState {
         Ok(())
     }
 
-    /// Dynamic `sbct` update.
-    // Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_try_set_dyn_param, adjust_sbct) and
-    // erl_goodfit_alloc.c (gfalc_try_set_dyn_param, which cannot rearrange its buckets), OTP-29.1.1.
-    pub fn try_set_dyn_sbct(&mut self, value: usize) -> bool {
-        const MIN_DYN_SBCT: usize = 4000;
-        if self.strategy == Strategy::GoodFit || value < MIN_DYN_SBCT {
-            return false;
-        }
-        self.sbc_threshold = value;
-        true
-    }
-
     /// `blocks[ix].curr.size` of the SBC (`sbc`) or MBC class.
     #[inline(always)]
     fn blocks_size_current(&self, sbc: bool) -> usize {
@@ -1322,7 +1242,7 @@ impl AllctrState {
 
     #[inline(always)]
     fn sbct(&self) -> usize {
-        self.sbc_threshold
+        crate::raw::allctr_sbct(self.owner_address())
     }
 
     /// Bytes in allocated blocks.
@@ -1464,22 +1384,35 @@ impl AllctrState {
     /// comes from the block header (`IS_SBC_BLK`, `BLK_TO_SBC`, `ABLK_TO_MBC`).
     #[inline]
     pub fn free(&mut self, allocation: Allocation) -> Result<(), AllocError> {
-        self.free_busy(allocation, &mut None)
+        self.inc_free_calls();
+        self.free_block(allocation, &mut None)
+    }
+
+    // Port of erl_alloc_util.c (do_erts_alcu_free, handle_delayed_dealloc,
+    // handle_delayed_fix_dealloc, dealloc_block), OTP-29.1.1.
+    #[inline(always)]
+    fn inc_free_calls(&mut self) {
+        self.stats.free_calls += 1;
+    }
+
+    #[inline(always)]
+    fn dec_free_calls(&mut self) {
+        self.stats.free_calls -= 1;
     }
 
     /// [`AllocUtil::free`] for a block whose carrier the caller may have claimed with BUSY
     /// (`busy`, from [`get_used_allctr_cpool`]): a block of this instance's own pooled carrier
     /// is freed in place. `busy` is cleared when the free destroyed the carrier.
     ///
-    /// Port of `do_erts_alcu_free` / `mbc_free` with `busy_pcrr_pp`, erl_alloc_util.c,
-    /// OTP-29.1.1.
+    /// Port of the physical release in `do_erts_alcu_free` / `mbc_free` with
+    /// `busy_pcrr_pp`, erl_alloc_util.c, OTP-29.1.1. Logical free callers account
+    /// for the call before choosing whether to recycle, release, or redirect it.
     #[inline]
-    pub(crate) fn free_busy(
+    pub(crate) fn free_block(
         &mut self,
         allocation: Allocation,
         busy: &mut Option<CarrierRef>,
     ) -> Result<(), AllocError> {
-        self.stats.free_calls += 1;
         let blk = allocation.id as usize;
         let header = WordView::new(blk as *mut u64, 1)
             .read_word(0)
@@ -2760,7 +2693,19 @@ impl AllctrState {
             .checked_add(new_block_size)
             .ok_or(AllocError::Overflow)?;
         let region = carrier_region(crr);
-        let (resized, (new_base, new_carrier_size)) = if is_mseg {
+        let (resized, (new_base, new_carrier_size)) = if let Some(mapper) = self.mseg_mmapper {
+            // Port of erts_alcu_mmapper_mseg_realloc, erl_alloc_util.c, OTP-29.1.1.
+            self.stats.mseg_realloc_calls += 1;
+            let mut region = region;
+            let resized = mapper
+                .resize(&mut region, requested_size, false)
+                .map_err(AllocError::mapped);
+            let parts = region.into_raw_parts();
+            if resized.is_err() {
+                return self.replace_sbc_carrier(crr, old_block_size, new_block_size, true);
+            }
+            (resized, parts)
+        } else if is_mseg {
             self.stats.mseg_realloc_calls += 1;
             let mut segment = Segment::from_region(region, SegmentFlags::PageAligned);
             let mseg_size = align_to_unit(requested_size, SACRR_UNIT_SZ.max(page_size()))?;
@@ -3103,8 +3048,9 @@ impl AllctrState {
     fn release_carrier(&mut self, crr: CarrierRef) {
         let (sbc, mseg) = (crr.is_sbc(), crr.is_mseg());
         let region = carrier_region(crr);
-        if let Some(arena) = &mut self.carrier_arena {
-            arena.release(region);
+        if let Some(mapper) = self.mseg_mmapper {
+            // Port of erts_alcu_mmapper_mseg_dealloc, erl_alloc_util.c, OTP-29.1.1.
+            mapper.unmap(region);
         } else if mseg {
             let flags = if sbc {
                 SegmentFlags::PageAligned
@@ -3127,11 +3073,13 @@ impl AllctrState {
         force_sys_alloc: bool,
         force_mseg_alloc: bool,
     ) -> Result<(CarrierMemory, bool), AllocError> {
-        if let Some(arena) = &mut self.carrier_arena {
-            self.stats.sys_alloc_calls += 1;
-            return arena
-                .allocate(size, mseg_flags)
-                .map(|region| (CarrierMemory::Arena(region), false));
+        if let Some(mapper) = self.mseg_mmapper {
+            // Port of erts_alcu_mmapper_mseg_alloc, erl_alloc_util.c, OTP-29.1.1.
+            self.stats.mseg_alloc_calls += 1;
+            return mapper
+                .map(size, mseg_flags == SegmentFlags::PowerOfTwo, true)
+                .map(|region| (CarrierMemory::Mapped(region), true))
+                .map_err(AllocError::mapped);
         }
         debug_assert!(!(force_sys_alloc && force_mseg_alloc));
         if force_mseg_alloc || (may_use_mseg && !force_sys_alloc) {
@@ -4799,10 +4747,13 @@ mod tests {
     #[test]
     fn literal_allocator_returns_empty_carriers_to_the_reserved_range() {
         crate::typed::configure(1, 0).unwrap();
-        let region = RawRegion::map(4 * 1024 * 1024).unwrap();
-        let start = region.as_ptr() as usize;
-        let end = start + region.len();
-        let mut allocator = AllocUtil::new_literal_alloc(region);
+        let (start, end) = crate::mmap::literal_mapper().range();
+        let options = crate::allocator::allocator("literal_alloc", 1)
+            .unwrap()
+            .options;
+        let mut allocator =
+            AllocUtil::new_for_type(Strategy::AddressOrderBestFit, options, "literal_alloc");
+        allocator.initialize_main_carrier().unwrap();
 
         let first = allocator.alloc(600 * 1024).unwrap();
         let second = allocator.alloc(600 * 1024).unwrap();
@@ -4820,6 +4771,7 @@ mod tests {
         allocator.free(reused).unwrap();
         allocator.free(first).unwrap();
         allocator.validate().unwrap();
+        allocator.stop();
     }
 
     #[test]
@@ -5102,7 +5054,8 @@ mod tests {
             &mut busy,
         );
         similar_asserts::assert_eq!(used, allocator.owner_address());
-        allocator.free_busy(allocation, &mut busy).unwrap();
+        allocator.inc_free_calls();
+        allocator.free_block(allocation, &mut busy).unwrap();
         allocator.clear_busy_pool_carrier(busy);
     }
 

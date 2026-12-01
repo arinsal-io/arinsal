@@ -326,34 +326,7 @@ impl Process {
                     crate::dist::proc_exit_handle_target(self.runtime, ctx.pid(), monitor, reason);
                     continue;
                 }
-                let pid = Pid::from_internal(half.other());
-                if reason.is_pointer() {
-                    if let Ok(message) = down_message_on_sender(
-                        reference,
-                        half.reference_creator(),
-                        half.info(),
-                        ctx.pid(),
-                        reason,
-                    ) {
-                        let _ = ctx.signal(
-                            pid,
-                            arinsal_sched::Signal::MonitorDownMsg {
-                                from: ctx.pid().into(),
-                                reference,
-                                message: Box::new(message),
-                            },
-                        );
-                    }
-                } else {
-                    let _ = ctx.signal(
-                        pid,
-                        arinsal_sched::Signal::MonitorDownImmediate {
-                            from: ctx.pid().into(),
-                            reference,
-                            reason: reason.word(),
-                        },
-                    );
-                }
+                Self::erts_proc_sig_send_monitor_down(ctx, monitor, reason);
                 continue;
             }
             match monitor.state() {
@@ -396,36 +369,32 @@ impl Process {
                 crate::port::fire_port_monitor(runtime, half.other(), reference);
                 continue;
             }
-            let pid = Pid::from_internal(half.other());
-            if reason.is_pointer() {
-                if let Ok(message) = down_message_on_sender(
-                    reference,
-                    half.reference_creator(),
-                    half.info(),
-                    ctx.pid(),
-                    reason,
-                ) {
-                    let _ = ctx.signal(
-                        pid,
-                        arinsal_sched::Signal::MonitorDownMsg {
-                            from: ctx.pid().into(),
-                            reference,
-                            message: Box::new(message),
-                        },
-                    );
-                }
-            } else {
-                let _ = ctx.signal(
-                    pid,
-                    arinsal_sched::Signal::MonitorDownImmediate {
-                        from: ctx.pid().into(),
-                        reference,
-                        reason: reason.word(),
-                    },
-                );
-            }
+            Self::erts_proc_sig_send_monitor_down(ctx, target, reason);
         }
         pend_spawn_monitors
+    }
+
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down),
+    // OTP-29.1.1.
+    fn erts_proc_sig_send_monitor_down(
+        ctx: &mut RunCtx<'_, crate::Process>,
+        target: crate::proc_create::ProcessMonitor,
+        reason: Term,
+    ) {
+        let to = Pid::from_internal(target.view().other());
+        if reason.is_pointer() {
+            let node = Message::monitor_down_signal(&target, ctx.pid().into(), reason);
+            ctx.proc_queue_signal(to, node);
+            drop(target);
+        } else {
+            let _ = ctx.signal(
+                to,
+                arinsal_sched::Signal::MonitorDownHalf {
+                    half: target,
+                    reason,
+                },
+            );
+        }
     }
 
     /// One link of an exiting process: a link of its tree, with the exit reason, or a link
@@ -450,23 +419,13 @@ impl Process {
             return;
         }
         let pid = Pid::from_internal(node.view().other());
-        if let Ok(mut message) = Message::copy_from(reason) {
-            // Port of erts/emulator/beam/erl_proc_sig_queue.c (send_gen_exit_signal),
-            // OTP-29.1.1: the exit signal carries the exiting process's token and counts as
-            // a send.
-            if crate::seq_trace::has_token(self)
-                && let Some(token) = crate::seq_trace::on_exit_signal(self, ctx, pid, reason)
-            {
-                message.attach_seq_token(token);
-            }
-            let _ = ctx.signal(
-                pid,
-                arinsal_sched::Signal::ExitLinked {
-                    from: ctx.pid().into(),
-                    reason: Box::new(message),
-                },
-            );
-        }
+        let from = Term::from(ctx.pid());
+        let token = crate::seq_trace::has_token(self)
+            .then(|| crate::seq_trace::on_exit_signal(self, ctx, pid, reason))
+            .flatten();
+        let signal = Message::link_exit_signal(from, from, reason, None, token);
+        ctx.proc_queue_signal(pid, signal);
+        drop(node);
     }
 }
 

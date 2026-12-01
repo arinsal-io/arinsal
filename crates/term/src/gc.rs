@@ -10,10 +10,15 @@
 use crate::VecHeap;
 use crate::bits::writable_gc_visit;
 use crate::hamt::{boxed_object_words, boxed_term_range};
+use crate::message::NodeFragment;
+use crate::raw::heap_frag::{HeapFrag, MbufList};
+use crate::raw::heap_words::{heap_alloc, heap_free, heap_realloc, move_stack};
+use crate::raw::{copy_words, load, store};
 use crate::{
     ARITY, FUN, HEAP_BITS, HeapAlloc, MAP, MagicBin, Node, ProcessHeap, RECORD, RefcBinary,
     S_RESERVED, SUB_BITS, StackWord, Term, WritableBinary,
 };
+use arinsal_alloc::typed::ErtsAlcType;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -69,22 +74,21 @@ impl<'a> GcRootSet<'a> {
     }
 
     #[inline(always)]
-    fn evacuate<const INTO_OLD: bool>(
-        &mut self,
-        copier: &mut Copier<'_>,
-        n_htop: &mut HeapTop,
-        old_htop: &mut HeapTop,
-    ) {
+    fn evacuate(&mut self, copier: &Copier<'_>, n_htop: &mut HeapTop, old_htop: &mut HeapTop) {
         for descriptor in &mut self.inline[..self.inline_len] {
             if let Some(range) = descriptor.as_deref_mut() {
                 for root in range {
-                    root.0 = copier.evacuate::<INTO_OLD>(root.0, n_htop, old_htop);
+                    if let Some(moved) = copier.evacuate::<true, false>(root.0, n_htop, old_htop) {
+                        root.0 = moved;
+                    }
                 }
             }
         }
         for range in &mut self.overflow {
             for root in range.iter_mut() {
-                root.0 = copier.evacuate::<INTO_OLD>(root.0, n_htop, old_htop);
+                if let Some(moved) = copier.evacuate::<true, false>(root.0, n_htop, old_htop) {
+                    root.0 = moved;
+                }
             }
         }
     }
@@ -165,10 +169,9 @@ fn gc_clock_active() -> bool {
 /// Location and sizes of an abandoned young heap.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AbandonedHeap {
-    start: usize,
-    used: usize,
+    pub(crate) start: usize,
+    pub(crate) used: usize,
     high_water: usize,
-    block_words: usize,
 }
 
 /// Counters for one collection. The caller may add them to process totals.
@@ -281,6 +284,53 @@ struct HeapTop {
     end: usize,
 }
 
+// Port of erts/emulator/beam/erl_gc.h:42-61 (move_cons), OTP-29.1.1.
+#[inline(always)]
+fn move_cons(source: usize, car: u64, top: &mut HeapTop) -> u64 {
+    let destination = top.at;
+    debug_assert!(destination <= top.end && top.end - destination >= 16);
+    store(destination, car);
+    store(destination + 8, load(source + 8));
+    let moved = destination as u64 | 1;
+    store(source, crate::THE_NON_VALUE);
+    store(source + 8, moved);
+    top.at += 16;
+    moved
+}
+
+// Port of erts/emulator/beam/erl_gc.h:63-95 (move_boxed), OTP-29.1.1.
+#[inline(always)]
+fn move_boxed(source: usize, header: u64, top: &mut HeapTop) -> (u64, usize) {
+    let words = crate::raw::boxed_words(header, source);
+    let destination = top.at;
+    debug_assert!(destination <= top.end && (top.end - destination) / 8 >= words);
+    let moved = destination as u64 | 2;
+    store(destination, header);
+    store(source, moved);
+    copy_words(source + 8, destination + 8, words - 1);
+    top.at += words * 8;
+    (moved, words)
+}
+
+// Port of erts/emulator/beam/erl_term.h:310-313 (thing_arityval), OTP-29.1.1.
+#[inline(always)]
+fn thing_arityval(header: u64) -> usize {
+    match header & 63 {
+        MAP => ((header >> 8) & 255) as usize,
+        FUN => 1,
+        _ => (header >> 6) as usize,
+    }
+}
+
+// Port of erts/emulator/beam/erl_bits.h:522-539 (erl_sub_bits_update_moved), OTP-29.1.1.
+#[inline(always)]
+fn sub_bits_update_moved(sub_bits: usize, orig: u64) {
+    let ptr = (orig & !7) as usize;
+    if load(ptr) & 63 == HEAP_BITS {
+        store(sub_bits + 8, (ptr + 16) as u64 | (load(sub_bits + 8) & 3));
+    }
+}
+
 fn binref_chain_nodes(mut link: usize) -> Vec<usize> {
     let mut nodes = Vec::new();
     while link != 0 {
@@ -355,38 +405,29 @@ fn release_binary_ref(bin_ref: usize) {
 }
 
 /// What a collection copies out of: the blocks and tops a process heap held when the collection
-/// began. erts keeps these in locals of `garbage_collect` while `Process` itself points at the
-/// to-space; the heap here is the to-space in place, so the from-space moves into this record
-/// instead of into a second `ProcessHeap` built and dropped for every collection.
+/// began, held until evacuation and the stack copy finish. The process receives the new
+/// heap after deallocating this generation, as in `do_minor` and `major_collection`.
 struct FromSpace {
-    words: crate::heap::WordBlock,
-    htop: usize,
-    stop: usize,
-    old_words: crate::heap::WordBlock,
-    /// Only the debug ownership check reads it.
+    heap: *mut u64,
+    hend: *mut u64,
     #[cfg(debug_assertions)]
-    old_htop: usize,
+    htop: *mut u64,
+    stop: *mut u64,
     owners: crate::heap::LazyOwners,
     /// `p->mbuf` when the collection began.
-    mbuf: crate::raw::heap_frag::MbufList,
+    mbuf: MbufList,
     /// `p->msg_frag` when the collection began.
-    msg_frag: Vec<crate::heap::MsgFrag>,
+    msg_frag: Vec<NodeFragment>,
     /// `p->abandoned_heap` when the collection began.
-    abandoned_heap: crate::heap::WordBlock,
+    abandoned_heap: *mut u64,
 }
 
 impl FromSpace {
-    /// Frees the from-space blocks on the allocator index of the scheduler thread, in the order
-    /// the fields of a `ProcessHeap` drop: token owners, heap fragments, young heap, old heap.
-    ///
-    /// Returns the `msg_frag` vector, emptied, so its buffer can serve the next collection
-    /// instead of a malloc/free per GC.
-    // Port of erts/emulator/beam/erl_gc.c:2100-2148 (erts_deallocate_young_generation:
-    // free_message_buffer(c_p->mbuf), erts_cleanup_messages(c_p->msg_frag)), OTP-29.1.1.
-    fn release(self, alloc_ix: u16) -> Vec<crate::heap::MsgFrag> {
+    /// Free the collected generations after their objects and owners have moved.
+    // Port of erts/emulator/beam/erl_gc.c (do_minor, major_collection), OTP-29.1.1.
+    fn release(self) -> Vec<NodeFragment> {
         let Self {
-            words,
-            old_words,
+            heap,
             owners,
             mbuf,
             mut msg_frag,
@@ -394,20 +435,30 @@ impl FromSpace {
             ..
         } = self;
         drop(owners);
-        drop(mbuf);
-        msg_frag.clear();
-        if alloc_ix == crate::heap::NO_ALLOC_IX {
-            drop(abandoned_heap);
-            drop(words);
-            drop(old_words);
-        } else {
-            let ix = usize::from(alloc_ix);
-            abandoned_heap.release_at(ix);
-            words.release_at(ix);
-            old_words.release_at(ix);
-        }
+        deallocate_young_generation(heap, abandoned_heap, mbuf, &mut msg_frag);
         msg_frag
     }
+}
+
+/// Free young heap fragments, saved messages, then the original young heap.
+// Port of erts/emulator/beam/erl_gc.c:2100-2148 (erts_deallocate_young_generation), OTP-29.1.1.
+pub(crate) fn deallocate_young_generation(
+    heap: *mut u64,
+    abandoned_heap: *mut u64,
+    mut mbuf: MbufList,
+    msg_frag: &mut Vec<NodeFragment>,
+) {
+    let original_heap = if abandoned_heap.is_null() {
+        heap
+    } else {
+        let fragment = HeapFrag::from_mem(heap);
+        debug_assert!(!fragment.has_off_heap());
+        mbuf.push(fragment);
+        abandoned_heap
+    };
+    drop(mbuf);
+    msg_frag.clear();
+    heap_free(ErtsAlcType::HEAP, original_heap);
 }
 
 struct Copier<'a> {
@@ -415,6 +466,7 @@ struct Copier<'a> {
     to: &'a mut ProcessHeap,
     major: bool,
     /// The young heap being evacuated: `HEAP_START(p)..HEAP_TOP(p)`.
+    #[cfg(debug_assertions)]
     young: Area,
     /// do_minor's `mature`/`mature_size`: objects that a minor collection tenures.
     mature: Area,
@@ -424,31 +476,26 @@ struct Copier<'a> {
     literals: Area,
     n_htop: HeapTop,
     old_htop: HeapTop,
+    /// To-space still lives in the collector's locals while the heap is swept.
+    #[cfg(debug_assertions)]
+    n_heap: usize,
     /// Sorted owned fragment ranges, kept only to check the erts rule in debug builds.
     #[cfg(debug_assertions)]
     fragment_ranges: Vec<(usize, usize)>,
-    sub_bits: Vec<Term>,
 }
 
 impl Copier<'_> {
-    /// `ErtsInYoungGen` for a pointer outside the young heap block: heap fragments and
-    /// the abandoned heap are young; literals (`erts_is_literal`: the literal area and the
-    /// global empty tuple) and, in a minor collection, the old heap are not.
+    /// Heap fragments and the abandoned heap are young. Literals and pointers to
+    /// the old generation stay in place.
     // Port of erts/emulator/beam/erl_gc.h:97 (ErtsInYoungGen), OTP-29.1.1.
     #[inline]
     fn in_young_gen(&self, address: usize) -> bool {
-        if self.young.contains(address) {
-            return true;
-        }
-        if self.old.contains(address)
-            || self.literals.contains(address)
-            || address == (crate::global_empty_tuple().bits() & !7) as usize
-        {
-            return false;
-        }
+        let young = !self.literals.contains(address) & !self.old.contains(address);
         #[cfg(debug_assertions)]
-        self.check_owned(address);
-        true
+        if young && !self.young.contains(address) {
+            self.check_owned(address);
+        }
+        young
     }
 
     /// Evacuate the object `gval` points to, or follow its forwarding pointer. With
@@ -457,306 +504,142 @@ impl Copier<'_> {
     // Port of erts/emulator/beam/erl_gc.c:1688-1717 (do_minor root loop) and
     // erl_gc.h:42-94 (MOVE_CONS, MOVE_BOXED, move_cons, move_boxed), OTP-29.1.1.
     #[inline(always)]
-    fn evacuate<const INTO_OLD: bool>(
-        &mut self,
+    fn evacuate<const MATURE: bool, const INTO_OLD: bool>(
+        &self,
         gval: u64,
         n_htop: &mut HeapTop,
         old_htop: &mut HeapTop,
-    ) -> u64 {
-        let tag = gval & 3;
-        if tag != 1 && tag != 2 {
-            return gval;
+    ) -> Option<u64> {
+        match gval & 3 {
+            1 => self.evacuate_list::<MATURE, INTO_OLD>(gval, n_htop, old_htop),
+            2 => self.evacuate_boxed::<MATURE, INTO_OLD>(gval, n_htop, old_htop),
+            _ => None,
         }
-        let address = (gval & !7) as usize;
-        // SAFETY: `gval` is a live list or boxed term of this process, so its first word
-        // is readable (literal and old heap objects are never forwarded). Objects that
-        // move are in owned, live from-space memory; the destination ranges were sized
-        // before the copy and do not overlap the sources. The collector has exclusive
-        // access to the process.
-        unsafe {
-            let ptr = address as *mut u64;
-            let val = *ptr;
-            if tag == 1 {
-                // Port of erts/emulator/beam/erl_gc.h:42 (IS_MOVED_CONS): zero cannot be a
-                // cons head, so a zero head marks a moved cell and the tail holds the new term.
-                if val == 0 {
-                    return *ptr.add(1);
-                }
-            } else if val & 3 == 2 {
-                // IS_MOVED_BOXED: a header never has the boxed tag.
-                return val;
-            }
-            let promote = if self.mature.contains(address) {
-                true
-            } else if self.in_young_gen(address) {
-                INTO_OLD
-            } else {
-                return gval;
-            };
-            if tag == 1 {
-                // `minor_collection` and `major_collection` size to-space from the
-                // maximum source usage before the root scan. Like erts' move_cons, the
-                // copy path relies on that bound instead of checking capacity per object.
-                let destination = if promote {
-                    debug_assert!(old_htop.at <= old_htop.end && old_htop.end - old_htop.at >= 16);
-                    let destination = old_htop.at as *mut u64;
-                    old_htop.at += 16;
-                    destination
-                } else {
-                    debug_assert!(n_htop.at <= n_htop.end && n_htop.end - n_htop.at >= 16);
-                    let destination = n_htop.at as *mut u64;
-                    n_htop.at += 16;
-                    destination
-                };
-                *destination = val;
-                *destination.add(1) = *ptr.add(1);
-                let moved = destination as u64 | 1;
-                *ptr = 0;
-                *ptr.add(1) = moved;
-                return moved;
-            }
-            let words = if val & 63 == ARITY || val & 63 == RECORD {
-                1 + (val >> 6) as usize
-            } else {
-                boxed_object_words(val, ptr)
-            };
-            // Port of erts/emulator/beam/erl_gc.h (move_boxed), OTP-29.1.1: the
-            // collection sizing pass guarantees room for all reachable source words.
-            let destination = if promote {
-                debug_assert!(
-                    old_htop.at <= old_htop.end && (old_htop.end - old_htop.at) / 8 >= words
-                );
-                let destination = old_htop.at as *mut u64;
-                old_htop.at += words * 8;
-                destination
-            } else {
-                debug_assert!(n_htop.at <= n_htop.end && (n_htop.end - n_htop.at) / 8 >= words);
-                let destination = n_htop.at as *mut u64;
-                n_htop.at += words * 8;
-                destination
-            };
-            *destination = val;
-            for i in 1..words {
-                *destination.add(i) = *ptr.add(i);
-            }
-            let moved = destination as u64 | 2;
-            *ptr = moved;
-            // Binary references, magic references and external things move with their
-            // counted reference: `sweep_off_heap` relinks the copy from the forwarded
-            // original, as erts does.
-            if val & 63 == SUB_BITS {
-                self.sub_bits.push(Term(moved));
-            }
-            moved
+    }
+
+    // Port of erts/emulator/beam/erl_gc.c:1701-1711 (do_minor, TAG_PRIMARY_LIST), OTP-29.1.1.
+    #[inline(always)]
+    fn evacuate_list<const MATURE: bool, const INTO_OLD: bool>(
+        &self,
+        gval: u64,
+        n_htop: &mut HeapTop,
+        old_htop: &mut HeapTop,
+    ) -> Option<u64> {
+        let address = (gval - 1) as usize;
+        let car = load(address);
+        if car == crate::THE_NON_VALUE {
+            Some(load(address + 8))
+        } else if MATURE && self.mature.contains(address) {
+            Some(move_cons(address, car, old_htop))
+        } else if self.in_young_gen(address) {
+            let top = if INTO_OLD { old_htop } else { n_htop };
+            Some(move_cons(address, car, top))
+        } else {
+            None
+        }
+    }
+
+    // Port of erts/emulator/beam/erl_gc.c:1688-1699 (do_minor, TAG_PRIMARY_BOXED), OTP-29.1.1.
+    #[inline(always)]
+    fn evacuate_boxed<const MATURE: bool, const INTO_OLD: bool>(
+        &self,
+        gval: u64,
+        n_htop: &mut HeapTop,
+        old_htop: &mut HeapTop,
+    ) -> Option<u64> {
+        let address = (gval - 2) as usize;
+        let header = load(address);
+        if header & 3 != 0 {
+            Some(header)
+        } else if MATURE && self.mature.contains(address) {
+            Some(move_boxed(address, header, old_htop).0)
+        } else if self.in_young_gen(address) {
+            let top = if INTO_OLD { old_htop } else { n_htop };
+            Some(move_boxed(address, header, top).0)
+        } else {
+            None
         }
     }
 
     /// Move every object of the area `start..start + words` (a heap fragment) to `n_htop` in
     /// address order and leave move markers behind.
     // Port of erts/emulator/beam/erl_gc.c:2459 (`move_one_area`), OTP-29.1.1.
-    fn move_one_area(&mut self, start: usize, words: usize, n_htop: &mut HeapTop) {
-        use crate::raw::{copy_words, load, store};
+    fn move_one_area(start: usize, words: usize, n_htop: &mut HeapTop) {
         let mut at = start;
         let end = start + words * 8;
-        // `n_htop` stays in a local while the area is moved, as move_one_area's own
-        // `n_htop` parameter, and is written back once.
-        let mut top = n_htop.at;
         // The area is a live fragment holding complete objects (`used_size`); the destination
         // was sized for all fragment words before the copy and does not overlap it.
         while at != end {
+            debug_assert!(at < end);
             let val = load(at);
-            let destination = top;
             if val & 3 == 0 {
-                let object_words = if val & 63 == ARITY || val & 63 == RECORD {
-                    1 + (val >> 6) as usize
-                } else {
-                    crate::raw::boxed_words(val, at)
-                };
-                debug_assert!(n_htop.end - top >= object_words * 8);
-                top += object_words * 8;
-                store(destination, val);
-                copy_words(at + 8, destination + 8, object_words - 1);
-                let moved = destination as u64 | 2;
-                store(at, moved);
-                if val & 63 == SUB_BITS {
-                    self.sub_bits.push(Term(moved));
-                }
+                let (_, object_words) = move_boxed(at, val, n_htop);
                 at += object_words * 8;
             } else {
-                debug_assert!(n_htop.end - top >= 16);
-                top += 16;
-                store(destination, val);
-                store(destination + 8, load(at + 8));
-                store(at, 0);
-                store(at + 8, destination as u64 | 1);
+                move_cons(at, val, n_htop);
                 at += 16;
             }
         }
-        n_htop.at = top;
     }
 
     /// Sweep the objects copied to `n_htop` (or, with `INTO_OLD`, to `old_htop`) from
     /// `n_hp` until the scan catches up with the top.
     // Port of erts/emulator/beam/erl_gc.c:1728-1813 (do_minor sweep) and
     // erl_gc.c:2281 (sweep), OTP-29.1.1.
-    fn sweep<const INTO_OLD: bool>(&mut self, mut n_hp: usize) {
-        // Keep the moving heap tops local while this linear scan runs, as sweep_new_heap
-        // keeps n_htop in its local pointer and move_boxed/move_cons update it in place.
+    fn sweep<const MATURE: bool, const INTO_OLD: bool>(&mut self, mut n_hp: usize) {
         let mut n_htop = self.n_htop;
         let mut old_htop = self.old_htop;
-        loop {
-            let scan_top = if INTO_OLD { old_htop.at } else { n_htop.at };
-            if n_hp == scan_top {
-                break;
+        while n_hp != if INTO_OLD { old_htop.at } else { n_htop.at } {
+            debug_assert!(n_hp < if INTO_OLD { old_htop.at } else { n_htop.at });
+            let gval = load(n_hp);
+            let tag = gval & 3;
+            // The do_minor tag switch has a direct branch for each pointer tag. After
+            // those cases, bit 0 distinguishes an immediate from a header.
+            if tag == 1 {
+                if let Some(moved) =
+                    self.evacuate_list::<MATURE, INTO_OLD>(gval, &mut n_htop, &mut old_htop)
+                {
+                    store(n_hp, moved);
+                }
+                #[cfg(debug_assertions)]
+                self.verify_swept_term(Term(load(n_hp)));
+            } else if tag == 2 {
+                if let Some(moved) =
+                    self.evacuate_boxed::<MATURE, INTO_OLD>(gval, &mut n_htop, &mut old_htop)
+                {
+                    store(n_hp, moved);
+                }
+                #[cfg(debug_assertions)]
+                self.verify_swept_term(Term(load(n_hp)));
+            } else if gval & 1 == 0 && !matches!(gval & 63, ARITY | RECORD) {
+                if gval == (4 << 6) | SUB_BITS {
+                    let orig = load(n_hp + 32);
+                    if let Some(moved) =
+                        self.evacuate_boxed::<MATURE, INTO_OLD>(orig, &mut n_htop, &mut old_htop)
+                    {
+                        store(n_hp + 32, moved);
+                        sub_bits_update_moved(n_hp, moved);
+                    }
+                    #[cfg(debug_assertions)]
+                    self.verify_swept_term(Term(load(n_hp + 32)));
+                }
+                n_hp += thing_arityval(gval) * 8;
             }
-            debug_assert!(n_hp < scan_top);
-            let ptr = n_hp as *mut u64;
-            // SAFETY: `n_hp` is below the destination top, so it addresses an initialized
-            // word of a completely copied object; this collector alone writes to it.
-            unsafe {
-                let gval = *ptr;
-                // Port of erts' list and boxed cases in `do_minor`/`sweep`: dispatch the
-                // common pointer tags directly, leaving the header-tagged object case below.
-                if gval & 3 == 1 {
-                    let target = (gval & !7) as usize as *mut u64;
-                    let val = *target;
-                    if val == 0 {
-                        *ptr = *target.add(1);
-                    } else {
-                        let promote = if self.mature.contains(target as usize) {
-                            Some(true)
-                        } else if self.in_young_gen(target as usize) {
-                            Some(INTO_OLD)
-                        } else {
-                            None
-                        };
-                        if let Some(promote) = promote {
-                            let destination = if promote {
-                                debug_assert!(
-                                    old_htop.at <= old_htop.end && old_htop.end - old_htop.at >= 16
-                                );
-                                let destination = old_htop.at as *mut u64;
-                                old_htop.at += 16;
-                                destination
-                            } else {
-                                debug_assert!(
-                                    n_htop.at <= n_htop.end && n_htop.end - n_htop.at >= 16
-                                );
-                                let destination = n_htop.at as *mut u64;
-                                n_htop.at += 16;
-                                destination
-                            };
-                            *destination = val;
-                            *destination.add(1) = *target.add(1);
-                            let moved = destination as u64 | 1;
-                            *target = 0;
-                            *target.add(1) = moved;
-                            *ptr = moved;
-                        }
-                    }
-                    #[cfg(debug_assertions)]
-                    crate::validate::verify_copied_term_after_collection(self.to, Term(*ptr));
-                    n_hp += 8;
-                    continue;
-                }
-                if gval & 3 == 2 {
-                    let target = (gval & !7) as usize as *mut u64;
-                    let val = *target;
-                    if val & 3 == 2 {
-                        *ptr = val;
-                    } else {
-                        let promote = if self.mature.contains(target as usize) {
-                            Some(true)
-                        } else if self.in_young_gen(target as usize) {
-                            Some(INTO_OLD)
-                        } else {
-                            None
-                        };
-                        if let Some(promote) = promote {
-                            let words = if val & 63 == ARITY || val & 63 == RECORD {
-                                1 + (val >> 6) as usize
-                            } else {
-                                boxed_object_words(val, target)
-                            };
-                            let destination = if promote {
-                                debug_assert!(
-                                    old_htop.at <= old_htop.end
-                                        && (old_htop.end - old_htop.at) / 8 >= words
-                                );
-                                let destination = old_htop.at as *mut u64;
-                                old_htop.at += words * 8;
-                                destination
-                            } else {
-                                debug_assert!(
-                                    n_htop.at <= n_htop.end
-                                        && (n_htop.end - n_htop.at) / 8 >= words
-                                );
-                                let destination = n_htop.at as *mut u64;
-                                n_htop.at += words * 8;
-                                destination
-                            };
-                            *destination = val;
-                            for index in 1..words {
-                                *destination.add(index) = *target.add(index);
-                            }
-                            let moved = destination as u64 | 2;
-                            *target = moved;
-                            *ptr = moved;
-                            if val & 63 == SUB_BITS {
-                                self.sub_bits.push(Term(moved));
-                            }
-                        }
-                    }
-                    #[cfg(debug_assertions)]
-                    crate::validate::verify_copied_term_after_collection(self.to, Term(*ptr));
-                    n_hp += 8;
-                    continue;
-                }
-                // Neither list nor boxed: the tag is TAG_PRIMARY_IMMED1 or the header tag, and
-                // bit 0 tells them apart. Testing it, not `gval & 3 == 3`, keeps the dispatch
-                // the compare chain of do_minor's switch instead of a jump table on the tag.
-                if gval & 1 != 0 {
-                    n_hp += 8;
-                    continue;
-                }
-                let kind = gval & 63;
-                let (start, words) = if kind == ARITY || kind == RECORD {
-                    (1, 1 + (gval >> 6) as usize)
-                } else if kind == FUN {
-                    (2, 2 + ((gval >> 16) & 255) as usize)
-                } else if kind == MAP {
-                    // Port of erts/emulator/beam/erl_gc.c:2281 (`sweep`), OTP-29.1.1.
-                    // The copied map node is scanned from its header layout in place.
-                    let map_type = (gval >> 6) & 3;
-                    let object_words = boxed_object_words(gval, ptr);
-                    let first_child = if map_type == 1 { 1 } else { 2 };
-                    for offset in first_child..object_words {
-                        let slot = ptr.add(offset);
-                        *slot = self.evacuate::<INTO_OLD>(*slot, &mut n_htop, &mut old_htop);
-                        #[cfg(debug_assertions)]
-                        crate::validate::verify_copied_term_after_collection(self.to, Term(*slot));
-                    }
-                    n_hp += object_words * 8;
-                    continue;
-                } else if kind == SUB_BITS {
-                    // The orig field; the byte pointer is rebased in finish_bits.
-                    (4, 5)
-                } else {
-                    // Things without term fields.
-                    n_hp += boxed_object_words(gval, ptr) * 8;
-                    continue;
-                };
-                for offset in start..words {
-                    let slot = ptr.add(offset);
-                    *slot = self.evacuate::<INTO_OLD>(*slot, &mut n_htop, &mut old_htop);
-                    #[cfg(debug_assertions)]
-                    crate::validate::verify_copied_term_after_collection(self.to, Term(*slot));
-                }
-                n_hp += words * 8;
-            }
+            n_hp += 8;
         }
         self.n_htop = n_htop;
         self.old_htop = old_htop;
+    }
+
+    #[cfg(debug_assertions)]
+    fn verify_swept_term(&self, term: Term) {
+        let young = self.n_heap..self.n_htop.end;
+        let old = if self.major {
+            0..0
+        } else {
+            self.to.abi.old_heap as usize..self.to.abi.old_hend as usize
+        };
+        crate::validate::verify_copied_term_after_collection(term, young, old);
     }
 
     /// Debug check of the erts invariant behind the ownership rule: a moved pointer that is
@@ -770,15 +653,15 @@ impl Copier<'_> {
             .fragment_ranges
             .get(index)
             .is_some_and(|&(start, end)| start <= address && address < end);
-        let old_start = self.from.old_words.as_ptr() as usize;
-        let in_old = address >= old_start && address < old_start + self.from.old_htop * 8;
+        let in_old =
+            self.to.abi.old_heap as usize <= address && address < self.to.abi.old_htop as usize;
         assert!(
             in_fragment || (self.major && in_old),
             "collection found a pointer {address:#x} outside the process heap and literals"
         );
     }
 
-    fn finish_bits(&mut self) {
+    fn visit_writable_bins(&mut self) {
         // Port of erts/emulator/beam/erl_gc.c:3149-3157 (wrt_bins traversal), OTP-29.1.1.
         // Visit every live writable BinRef, including entries that stayed in the old heap.
         if self.to.owners.is_allocated() {
@@ -789,20 +672,6 @@ impl Copier<'_> {
                     let next = *writable.add(2) as *mut u64;
                     writable_gc_visit(Term::from_ptr(writable, 2));
                     writable = next;
-                }
-            }
-        }
-        // Port of erts/emulator/beam/erl_bits.h (erl_sub_bits_update_moved), OTP-29.1.1: only
-        // a match context over a moved HeapBits gets a new base. A BinRef's Binary does not
-        // move, and a volatile SUB_BITS follows `br->val` in ERTS_GET_BITSTRING.
-        for &sub in &self.sub_bits {
-            // SAFETY: Its orig field has been rewritten by the scan; the owner is live.
-            unsafe {
-                let ptr = sub.raw_ptr().cast_mut();
-                let orig = Term(*ptr.add(4));
-                if orig.header().map(|h| h & 63) == Some(HEAP_BITS) {
-                    let base = orig.raw_ptr().add(2) as u64;
-                    *ptr.add(1) = base | (*ptr.add(1) & 3);
                 }
             }
         }
@@ -871,10 +740,10 @@ impl Copier<'_> {
         let old_block = if self.major {
             Area::EMPTY
         } else {
-            let start = self.to.old_words.as_ptr() as usize;
+            let start = self.to.abi.old_heap as usize;
             Area {
                 start,
-                end: start + self.to.old_words.len() * 8,
+                end: self.to.abi.old_hend as usize,
             }
         };
         let refc = self.sweep_off_heap_list(refc_head, false, old_block);
@@ -913,16 +782,20 @@ impl ProcessHeap {
     /// Maximum stack, heap, and process fragment words in the CLA slice estimate.
     // Port of erts/emulator/beam/beam_bif_load.c:976 (`erts_check_copy_literals_gc_need_max_reds`), OTP-29.1.1.
     pub fn literal_scan_words(&self) -> usize {
-        let abandoned = self.abandoned_heap().map_or(0, |heap| heap.block_words);
+        let abandoned = if self.has_abandoned_heap() {
+            self.abi.heap_sz
+        } else {
+            0
+        };
         let heap_fragments = self
             .mbufs()
             .map(|(_, used)| used)
-            .chain(self.msg_frag.iter().map(crate::heap::MsgFrag::len))
+            .chain(self.msg_frag.iter().map(NodeFragment::len))
             .fold(0_usize, usize::saturating_add);
         self.stack_words()
             .saturating_add(self.htop_index())
             .saturating_add(abandoned)
-            .saturating_add(self.old_htop)
+            .saturating_add(self.old_used_words())
             .saturating_add(heap_fragments)
     }
 
@@ -934,13 +807,9 @@ impl ProcessHeap {
     ) -> (bool, usize) {
         let words = self.stack_words();
         (
-            Self::any_heap_reference_words(
-                self.words.as_ptr().cast::<u64>(),
-                self.stop_index(),
-                words,
-                false,
-                &mut { is_area_pointer },
-            ),
+            Self::any_heap_reference_words(self.abi.heap, self.stop_index(), words, false, &mut {
+                is_area_pointer
+            }),
             words,
         )
     }
@@ -953,13 +822,7 @@ impl ProcessHeap {
     ) -> (bool, usize) {
         let words = self.htop_index();
         (
-            Self::any_heap_reference_words(
-                self.words.as_ptr().cast::<u64>(),
-                0,
-                words,
-                true,
-                &mut { is_area_pointer },
-            ),
+            Self::any_heap_reference_words(self.abi.heap, 0, words, true, &mut { is_area_pointer }),
             words,
         )
     }
@@ -970,12 +833,12 @@ impl ProcessHeap {
         &self,
         is_area_pointer: impl FnMut(Term) -> bool,
     ) -> (bool, usize) {
-        let Some(abandoned) = self.abandoned_heap() else {
+        if !self.has_abandoned_heap() {
             return (false, 0);
-        };
-        let words = abandoned.block_words;
+        }
+        let words = self.abi.heap_sz;
         (
-            Self::any_heap_reference_words(abandoned.start as *const u64, 0, words, true, &mut {
+            Self::any_heap_reference_words(self.abi.abandoned_heap, 0, words, true, &mut {
                 is_area_pointer
             }),
             words,
@@ -988,15 +851,11 @@ impl ProcessHeap {
         &self,
         is_area_pointer: impl FnMut(Term) -> bool,
     ) -> (bool, usize) {
-        let words = self.old_htop;
+        let words = self.old_used_words();
         (
-            Self::any_heap_reference_words(
-                self.old_words.as_ptr().cast::<u64>(),
-                0,
-                words,
-                true,
-                &mut { is_area_pointer },
-            ),
+            Self::any_heap_reference_words(self.abi.old_heap, 0, words, true, &mut {
+                is_area_pointer
+            }),
             words,
         )
     }
@@ -1031,7 +890,7 @@ impl ProcessHeap {
     ) -> (bool, usize) {
         let mut scanned = 0_usize;
         for fragment in &self.msg_frag {
-            for (start, words) in fragment.areas() {
+            for (start, words) in fragment.fragment_areas() {
                 scanned = scanned.saturating_add(words);
                 if Self::any_heap_reference_words(
                     start as *const u64,
@@ -1051,7 +910,7 @@ impl ProcessHeap {
     /// Port of erts/emulator/beam/beam_bif_load.c:1240 (`any_heap_refs`), OTP-29.1.1.
     pub fn has_heap_reference(&self, mut is_area_pointer: impl FnMut(Term) -> bool) -> bool {
         let young = Self::any_heap_reference_words(
-            self.words.as_ptr().cast::<u64>(),
+            self.abi.heap,
             0,
             self.htop_index(),
             true,
@@ -1061,9 +920,9 @@ impl ProcessHeap {
             return true;
         }
         let stack = Self::any_heap_reference_words(
-            self.words.as_ptr().cast::<u64>(),
+            self.abi.heap,
             self.stop_index(),
-            self.words.len() - self.stop_index(),
+            self.stack_words(),
             false,
             &mut is_area_pointer,
         );
@@ -1071,9 +930,9 @@ impl ProcessHeap {
             return true;
         }
         if Self::any_heap_reference_words(
-            self.old_words.as_ptr().cast::<u64>(),
+            self.abi.old_heap,
             0,
-            self.old_htop,
+            self.old_used_words(),
             true,
             &mut is_area_pointer,
         ) {
@@ -1150,8 +1009,7 @@ impl ProcessHeap {
         }
         let first = ptr as usize;
         let last = first + (words - 1) * 8;
-        let young = self.words.as_ptr() as usize;
-        let in_young = first >= young && last < young + self.words.len() * 8;
+        let in_young = first >= self.abi.heap as usize && last < self.abi.hend as usize;
         let in_fragment = self
             .heap_frag_areas()
             .any(|(start, used)| first >= start && last < start + used * 8);
@@ -1168,9 +1026,7 @@ impl ProcessHeap {
             return false;
         }
         let address = (term.bits() & !7) as usize;
-        self.words.contains_initialized(address, self.htop_index())
-            || self.old_words.contains_initialized(address, self.old_htop)
-            || self.in_heap_frag_area(address)
+        self.in_young_or_old_heap(address) || self.in_heap_frag_area(address)
     }
 
     /// Like `owns_term`, but resolves fragment ownership through `index`, which
@@ -1181,9 +1037,7 @@ impl ProcessHeap {
             return false;
         }
         let address = (term.bits() & !7) as usize;
-        if self.words.contains_initialized(address, self.htop_index())
-            || self.old_words.contains_initialized(address, self.old_htop)
-        {
+        if self.in_young_or_old_heap(address) {
             return true;
         }
         index.sync(self);
@@ -1192,6 +1046,11 @@ impl ProcessHeap {
             .range(..=address)
             .next_back()
             .is_some_and(|(_, end)| address < *end)
+    }
+
+    fn in_young_or_old_heap(&self, address: usize) -> bool {
+        (self.abi.heap as usize <= address && address < self.abi.htop as usize)
+            || (self.abi.old_heap as usize <= address && address < self.abi.old_htop as usize)
     }
 
     /// Allocate a heap fragment and return its pointer after it enters the owner list.
@@ -1208,9 +1067,6 @@ impl ProcessHeap {
     pub fn begin_detached(&mut self) {
         self.owners.detached = Some(Box::new(VecHeap::new()));
         self.detached = true;
-        // `HAllocX` tests `!HEAP_START(p)` (erl_vm.h:157). Clearing `c_p->heap` sends the
-        // fast path to `erts_heap_alloc` without loading an Arinsal-only flag.
-        self.abi.heap = std::ptr::null_mut();
     }
 
     /// Whether allocations currently go to the detached heap.
@@ -1222,24 +1078,22 @@ impl ProcessHeap {
     pub fn end_detached(&mut self) {
         self.detached = false;
         self.owners.detached = None;
-        self.refresh_native_heap_bounds();
     }
 
     /// Total words in the contiguous young heap and stack allocation.
     pub fn capacity_words(&self) -> usize {
-        self.words.len()
+        (self.abi.hend as usize - self.abi.heap as usize) / size_of::<u64>()
     }
 
     /// Young heap capacity in words, for `process_info(heap_size)`.
     // erts `HEAP_SIZE(p)` keeps the size of an abandoned heap until the delayed collection.
     pub fn heap_size_words(&self) -> usize {
-        self.abandoned_heap()
-            .map_or(self.words.len(), |abandoned| abandoned.block_words)
+        self.abi.heap_sz
     }
 
     /// Young heap, old heap, and fragment capacity in words.
     pub fn total_heap_size_words(&self) -> usize {
-        self.heap_size_words() + self.old_words.len() + self.abi.mbuf_sz
+        self.heap_size_words() + self.old_heap_words() + self.abi.mbuf_sz
     }
 
     /// Words allocated on the active heap since the high-water mark (`p->htop - p->high_water`).
@@ -1249,19 +1103,26 @@ impl ProcessHeap {
 
     /// Whether a delayed collection left a young heap behind (erts `p->abandoned_heap != NULL`).
     pub fn has_abandoned_heap(&self) -> bool {
-        !self.abandoned_heap.is_empty()
+        !self.abi.abandoned_heap.is_null()
     }
 
     /// The young heap a delayed collection abandoned, if any (erts `p->abandoned_heap`).
+    // Port of erts/emulator/beam/erl_gc.c (get_orig_heap), OTP-29.1.1.
     pub(crate) fn abandoned_heap(&self) -> Option<AbandonedHeap> {
-        if self.abandoned_heap.is_empty() {
+        if !self.has_abandoned_heap() {
             return None;
         }
+        let start = self.abi.abandoned_heap as usize;
+        let used = if self.has_flag(crate::pflags::F_ABANDONED_HEAP_USE) {
+            load(start + (self.abi.heap_sz - 1) * size_of::<u64>()) as usize
+        } else {
+            self.abi.heap_sz
+        };
+        let high_water = (load(self.abi.hend as usize) as usize - start) / size_of::<u64>();
         Some(AbandonedHeap {
-            start: self.abandoned_heap.as_ptr() as usize,
-            used: self.abandoned_used,
-            high_water: self.abandoned_high_water,
-            block_words: self.abandoned_heap.len(),
+            start,
+            used,
+            high_water,
         })
     }
 
@@ -1295,56 +1156,75 @@ impl ProcessHeap {
         let stack = self.stack_words();
         let words = stack + need + DELAY_GC_EXTRA_FREE + S_RESERVED;
         // erl_gc.c:532: `hfrag = new_message_buffer(hsz + 1)`, `p->heap = &hfrag->mem[0]`.
-        let mut next = crate::heap::WordBlock::in_heap_frag(words);
-        let next_stop = words - stack;
+        let next = HeapFrag::new_message_buffer(words + 1, words + 1);
+        let next_heap = next.mem();
+        let next_stop = next_heap.wrapping_add(words - stack);
+        let next_hend = next_heap.wrapping_add(words);
+        let orig_heap = self.abi.heap;
+        let orig_hend = self.abi.hend;
+        let orig_htop = self.abi.htop;
         let stack_move = MoveRange {
-            old_start: self.words.as_ptr() as usize + self.stop_index() * 8,
-            old_end: self.words.as_ptr() as usize + self.words.len() * 8,
-            new_start: next.as_ptr() as usize + next_stop * 8,
+            old_start: self.abi.stop as usize,
+            old_end: orig_hend as usize,
+            new_start: next_stop as usize,
         };
         // Port of erl_gc.c:520 (copy_erlang_stack): frame pointers move with the stack.
-        for (destination, &word) in next.words_mut()[next_stop..]
-            .iter_mut()
-            .zip(&self.words.words()[self.stop_index()..])
-        {
-            *destination = match classify_stack_word(word, stack_move) {
+        for (index, &word) in self.stack_raw_words().iter().enumerate() {
+            let word = match classify_stack_word(word, stack_move) {
                 StackWord::FramePtr(address) => rebase_address(address, stack_move) as u64,
                 StackWord::Term(_) => word,
             };
+            store(next_stop.wrapping_add(index) as usize, word);
         }
-        // erl_gc.c:563-566: the hole above htop is one heap filler (erts_write_heap_filler), not
-        // a clear of every word. A scan of the abandoned heap steps over it in O(1).
-        let used = self.htop_index();
-        let hole = self.words.len().saturating_sub(used);
-        if hole > 0 {
-            self.words.words_mut()[used] = ((hole as u64 - 1) << 6) | crate::POS_BIG;
-        }
-        // The mature boundary is an address in the block that is about to move out.
-        let old_high_water = self.high_water_index();
-        let abandoned = std::mem::replace(&mut self.words, next);
-        self.refresh_native_heap_bounds();
-        if self.has_abandoned_heap() {
+        let already_abandoned = self.has_abandoned_heap();
+        let saved_high_water = if already_abandoned {
+            load(orig_hend as usize)
+        } else {
+            self.abi.high_water as u64
+        };
+        store(next_hend as usize, saved_high_water);
+        self.abi.heap = next_heap;
+        self.abi.htop = next_heap;
+        self.abi.hend = next_hend;
+        self.abi.stop = next_stop;
+        let used = (orig_htop as usize - orig_heap as usize) / size_of::<u64>();
+        if already_abandoned {
             // Port of erl_gc.c:546-558: the active heap already is a fragment; it joins
             // the mbuf list.
-            let hfrag = abandoned.into_heap_frag();
+            let hfrag = HeapFrag::from_mem(orig_heap);
             debug_assert!(!hfrag.has_off_heap());
             hfrag.set_used_size(used);
             self.abi.mbuf_sz += used;
             self.abi.mbuf.push(hfrag);
         } else {
-            self.abandoned_heap = abandoned;
-            self.abandoned_used = used;
-            self.abandoned_high_water = old_high_water;
+            let hole = (orig_hend as usize - orig_htop as usize) / size_of::<u64>();
+            if hole > 0 {
+                store(
+                    orig_htop as usize,
+                    ((hole as u64 - 1) << 6) | crate::POS_BIG,
+                );
+                if hole > 1 {
+                    store(orig_hend.wrapping_sub(1) as usize, used as u64);
+                    self.set_flag(crate::pflags::F_ABANDONED_HEAP_USE, true);
+                }
+            }
+            self.abi.abandoned_heap = orig_heap;
         }
-        self.set_htop_index(0);
-        self.set_stop_index(next_stop);
         // Port of erl_gc.c:578-581: the high-water mark points into the current heap.
-        self.set_high_water_index(0);
+        self.abi.high_water = next_heap;
     }
 
     /// Old generation capacity in words.
     pub fn old_heap_words(&self) -> usize {
-        self.old_words.len()
+        (self.abi.old_hend as usize - self.abi.old_heap as usize) / size_of::<u64>()
+    }
+
+    // Port of erts/emulator/beam/erl_gc.c:1471-1478 (minor_collection), OTP-29.1.1.
+    fn init_old_heap(&mut self, words: usize) {
+        let base = heap_alloc(ErtsAlcType::OLD_HEAP, words);
+        self.abi.old_heap = base;
+        self.abi.old_htop = base;
+        self.abi.old_hend = base.wrapping_add(words);
     }
 
     /// Number of heap fragments attached to this heap.
@@ -1362,26 +1242,26 @@ impl ProcessHeap {
     pub fn gc_info_words(&self) -> GcInfoWords {
         let abandoned = self.abandoned_heap();
         GcInfoWords {
-            old_heap_block_size: self.old_words.len(),
+            old_heap_block_size: self.old_heap_words(),
             heap_block_size: self.heap_size_words(),
             // MBUF_SIZE(p) already includes the words of adopted message fragments.
             mbuf_size: self.abi.mbuf_sz,
             recent_size: abandoned
                 .map_or(self.high_water_index(), |abandoned| abandoned.high_water),
-            stack_size: self.words.len() - self.stop_index(),
-            old_heap_size: self.old_htop,
+            stack_size: self.stack_words(),
+            old_heap_size: self.old_used_words(),
             heap_size: abandoned.map_or(self.htop_index(), |abandoned| abandoned.used),
         }
     }
 
     /// Number of allocated words in the old generation.
     pub fn old_used_words(&self) -> usize {
-        self.old_htop
+        (self.abi.old_htop as usize - self.abi.old_heap as usize) / size_of::<u64>()
     }
 
     /// Capacity of the old heap block.
     pub fn old_heap_block_size(&self) -> usize {
-        self.old_words.len()
+        self.old_heap_words()
     }
 
     /// Words allocated in the young heap at the last collection.
@@ -1425,9 +1305,9 @@ impl ProcessHeap {
     /// The `minor_collection` old-heap checks for a mature region of `mature` words.
     #[inline]
     fn minor_attempt_fails(&self, mature: usize) -> bool {
-        (self.old_words.is_empty() && mature == 0)
-            || (!self.old_words.is_empty()
-                && (mature > self.old_words.len().saturating_sub(self.old_htop)
+        (self.abi.old_heap.is_null() && mature == 0)
+            || (!self.abi.old_heap.is_null()
+                && (mature > self.old_heap_words().saturating_sub(self.old_used_words())
                     || self.owners.vheap_old_size() <= self.owners.vheap_old()))
     }
 
@@ -1444,18 +1324,16 @@ impl ProcessHeap {
             return false;
         }
         let address = (term.0 & !7) as usize;
-        let start = self.old_words.as_ptr() as usize;
-        address >= start && address < start + self.old_htop * 8
+        self.abi.old_heap as usize <= address && address < self.abi.old_htop as usize
     }
 
     /// Check that every old-generation term field avoids the young heap and fragments.
     pub fn old_generation_is_closed(&self) -> bool {
-        let young_start = self.words.as_ptr() as usize;
-        let young_end = young_start + self.htop_index() * 8;
+        let young_start = self.abi.heap as usize;
+        let young_end = self.abi.htop as usize;
         let mut index = 0;
-        while index < self.old_htop {
-            // SAFETY: The scan index is inside the initialized old heap.
-            let ptr = unsafe { self.old_words.as_ptr().add(index).cast::<u64>() };
+        while index < self.old_used_words() {
+            let ptr = self.abi.old_heap.wrapping_add(index).cast_const();
             // SAFETY: All copied objects have complete initialized layouts.
             let first = unsafe { *ptr };
             let (first_child, words) = if first & 3 != 0 {
@@ -1503,22 +1381,19 @@ impl ProcessHeap {
 
     /// Number of live stack words.
     pub fn stack_words(&self) -> usize {
-        self.words.len() - self.stop_index()
+        (self.abi.hend as usize - self.abi.stop as usize) / size_of::<u64>()
     }
 
     /// The live stack words in stack order, as raw words.
     #[inline]
     pub fn stack_raw_words(&self) -> &[u64] {
-        &self.words.words()[self.stop_index()..]
+        crate::raw::heap_words::stack_words(self)
     }
 
     /// Iterate over live stack words in stack order without an indexed bounds check per word.
     #[inline]
     pub fn stack_terms(&self) -> impl ExactSizeIterator<Item = Term> + '_ {
-        self.words.words()[self.stop_index()..]
-            .iter()
-            .copied()
-            .map(Term)
+        self.stack_raw_words().iter().copied().map(Term)
     }
 
     /// Make the next collection sweep both generations (`FLAGS(p) |= F_NEED_FULLSWEEP`).
@@ -1530,9 +1405,8 @@ impl ProcessHeap {
     /// Read a stack word relative to the current stack pointer.
     #[inline]
     pub fn stack_get(&self, index: usize) -> Option<Term> {
-        self.words.get(self.stop_index() + index).map(|word| {
-            // SAFETY: A live stack slot is initialized before collection.
-            let term = Term(unsafe { *word.get() });
+        (index < self.stack_words()).then(|| {
+            let term = Term(load(self.abi.stop.wrapping_add(index) as usize));
             // g_asan
             #[cfg(any(feature = "validate-terms", debug_assertions))]
             crate::validate::check_if_active(self, term, "ProcessHeap::stack_get");
@@ -1542,9 +1416,8 @@ impl ProcessHeap {
 
     /// Replace a live stack word.
     pub fn stack_set(&mut self, index: usize, value: Term) -> bool {
-        if let Some(word) = self.words.get(self.stop_index() + index) {
-            // SAFETY: Exclusive process access permits writing this live slot.
-            unsafe { *word.get() = value.0 };
+        if index < self.stack_words() {
+            store(self.abi.stop.wrapping_add(index) as usize, value.0);
             true
         } else {
             false
@@ -1672,7 +1545,7 @@ impl ProcessHeap {
         // (`major_collection` adds the old heap). Usage is an upper bound on
         // survivors: a copying collector cannot move more words than are allocated.
         let size_before = if major {
-            source_words.saturating_add(self.old_htop)
+            source_words.saturating_add(self.old_used_words())
         } else {
             source_words
         };
@@ -1701,39 +1574,25 @@ impl ProcessHeap {
                 if major { 0 } else { self.owners.vheap_old() },
             )
         });
-        if !major && self.old_words.is_empty() && mature_words > 0 {
+        if !major && self.abi.old_heap.is_null() && mature_words > 0 {
             // Port of erl_gc.c:1471 (`erts_next_heap_size(size_before, 1)`):
             // the first old heap is one step larger than the mature data.
             let old_capacity = next_heap_size(source_words, 1, 0);
-            self.old_words =
-                self.new_block(old_capacity, arinsal_alloc::typed::ErtsAlcType::OLD_HEAP);
+            self.init_old_heap(old_capacity);
         }
-        let to_words = self.new_block(capacity, arinsal_alloc::typed::ErtsAlcType::HEAP);
-        // The cursors are addresses in the block that is about to move out: read them first.
-        let (from_htop, from_stop) = (self.htop_index(), self.stop_index());
+        let to_heap = heap_alloc(ErtsAlcType::HEAP, capacity);
+        let to_stop = to_heap.wrapping_add(capacity - stack);
         let mut from = FromSpace {
-            words: std::mem::replace(&mut self.words, to_words),
-            htop: from_htop,
-            stop: from_stop,
-            old_words: if major {
-                std::mem::take(&mut self.old_words)
-            } else {
-                crate::heap::WordBlock::default()
-            },
+            heap: self.abi.heap,
+            hend: self.abi.hend,
             #[cfg(debug_assertions)]
-            old_htop: self.old_htop,
+            htop: self.abi.htop,
+            stop: self.abi.stop,
             owners: std::mem::take(&mut self.owners),
             mbuf: self.abi.mbuf.take(),
             msg_frag: std::mem::take(&mut self.msg_frag),
-            abandoned_heap: std::mem::take(&mut self.abandoned_heap),
+            abandoned_heap: self.abi.abandoned_heap,
         };
-        self.refresh_native_heap_bounds();
-        self.set_htop_index(0);
-        self.set_stop_index(capacity - stack);
-        self.set_high_water_index(0);
-        if major {
-            self.old_htop = 0;
-        }
         if major {
             // Port of erts/emulator/beam/erl_gc.c:1908 (major_collection:
             // `FLAGS(p) &= ~(F_HEAP_GROW|F_NEED_FULLSWEEP)`), OTP-29.1.1.
@@ -1745,8 +1604,6 @@ impl ProcessHeap {
         self.abi.gen_gcs = if major { 0 } else { self.abi.gen_gcs + 1 };
         self.bin_vheap = 0;
         self.abi.mbuf_sz = 0;
-        self.abandoned_used = 0;
-        self.abandoned_high_water = 0;
         self.detached = false;
         self.set_gc_enabled(true);
         // Port of erts/emulator/beam/erl_gc.c:934 and 1100 (`FLAGS(p) &= ~F_FORCE_GC`),
@@ -1758,14 +1615,15 @@ impl ProcessHeap {
             self.owners.vheap.old = old;
         }
         let stack_move = MoveRange {
-            old_start: from.words.as_ptr() as usize + from.stop * 8,
-            old_end: from.words.as_ptr() as usize + from.words.len() * 8,
-            new_start: self.words.as_ptr() as usize + self.stop_index() * 8,
+            old_start: from.stop as usize,
+            old_end: from.hend as usize,
+            new_start: to_stop as usize,
         };
-        let young_start = from.words.as_ptr() as usize;
+        let young_start = from.heap as usize;
+        #[cfg(debug_assertions)]
         let young = Area {
             start: young_start,
-            end: young_start + from.htop * 8,
+            end: from.htop as usize,
         };
         // Port of erts/emulator/beam/erl_gc.c:1402-1427 (minor_collection): the mature
         // area is below the high-water mark of the abandoned heap if there is one, else
@@ -1784,30 +1642,35 @@ impl ProcessHeap {
                     end: young_start + mature_words * 8,
                 }
             };
-            let old_start = self.old_words.as_ptr() as usize;
             (
                 mature,
                 Area {
-                    start: old_start,
-                    end: old_start + self.old_htop * 8,
+                    start: self.abi.old_heap as usize,
+                    end: self.abi.old_htop as usize,
                 },
             )
         };
-        let n_heap = self.words.as_ptr() as usize;
-        let old_heap = self.old_words.as_ptr() as usize;
-        let tenured_from = old_heap + self.old_htop * 8;
+        let n_heap = to_heap as usize;
+        let (tenured_from, old_end) = if major {
+            (0, 0)
+        } else {
+            (self.abi.old_htop as usize, self.abi.old_hend as usize)
+        };
         let mut copier = Copier {
             n_htop: HeapTop {
                 at: n_heap,
-                end: n_heap + self.stop_index() * 8,
+                end: to_stop as usize,
             },
             old_htop: HeapTop {
                 at: tenured_from,
-                end: old_heap + self.old_words.len() * 8,
+                end: old_end,
             },
             from: &mut from,
             to: self,
             major,
+            #[cfg(debug_assertions)]
+            n_heap,
+            #[cfg(debug_assertions)]
             young,
             mature,
             old,
@@ -1817,7 +1680,6 @@ impl ProcessHeap {
             },
             #[cfg(debug_assertions)]
             fragment_ranges,
-            sub_bits: Vec::new(),
         };
         let mut n_htop = copier.n_htop;
         let mut old_htop = copier.old_htop;
@@ -1829,53 +1691,80 @@ impl ProcessHeap {
             while qb != live_hf_end {
                 let frag = crate::raw::heap_frag::HeapFrag::from_ptr(qb)
                     .expect("live_hf_end is on the mbuf list");
-                copier.move_one_area(frag.mem() as usize, frag.used_size(), &mut n_htop);
+                Copier::move_one_area(frag.mem() as usize, frag.used_size(), &mut n_htop);
                 qb = frag.next();
             }
         }
-        roots.evacuate::<false>(&mut copier, &mut n_htop, &mut old_htop);
-        extra.evacuate::<false>(&mut copier, &mut n_htop, &mut old_htop);
-        msgq.for_each_heap_root(&mut |term| {
-            term.0 = copier.evacuate::<false>(term.0, &mut n_htop, &mut old_htop);
-        });
-        // Port of erts/emulator/beam/erl_gc.c:1679-1720 (do_minor root loop over the stack)
-        // and erl_gc.c:520 (copy_erlang_stack), OTP-29.1.1: words with the header tag are
-        // continuation pointers or frame pointers; only frame pointers into the stack move.
-        let source = copier.from.words.as_ptr() as usize + copier.from.stop * 8;
-        let destination = copier.to.words.as_ptr() as usize + copier.to.stop_index() * 8;
+        // Port of erts/emulator/beam/erl_gc.c:2616 (setup_rootset) and the do_minor root
+        // loop at 1679, OTP-29.1.1: evacuate the from-space stack as the first root range.
         for i in 0..stack {
-            // SAFETY: The live source and reserved destination stack slots are distinct
-            // words of two live heap blocks, `stack` words each.
-            unsafe {
-                let raw = *((source + i * 8) as *const u64);
-                *((destination + i * 8) as *mut u64) = if raw & 3 != 0 {
-                    copier.evacuate::<false>(raw, &mut n_htop, &mut old_htop)
-                } else if stack_move.old_start <= raw as usize
-                    && (raw as usize) < stack_move.old_end
-                {
-                    rebase_address(raw as usize, stack_move) as u64
-                } else {
-                    raw
-                };
+            let slot = stack_move.old_start + i * 8;
+            if let Some(moved) =
+                copier.evacuate::<true, false>(load(slot), &mut n_htop, &mut old_htop)
+            {
+                store(slot, moved);
             }
         }
+        roots.evacuate(&copier, &mut n_htop, &mut old_htop);
+        extra.evacuate(&copier, &mut n_htop, &mut old_htop);
+        msgq.for_each_heap_root(&mut |term| {
+            if let Some(moved) = copier.evacuate::<true, false>(term.0, &mut n_htop, &mut old_htop)
+            {
+                term.0 = moved;
+            }
+        });
         copier.n_htop = n_htop;
         copier.old_htop = old_htop;
         // Port of erts/emulator/beam/erl_gc.c:1728-1823 (do_minor), OTP-29.1.1: sweep the
         // new heap, then the tenured objects, whose young referents are tenured as well.
-        copier.sweep::<false>(n_heap);
-        copier.sweep::<true>(tenured_from);
-        copier.to.set_htop_index((copier.n_htop.at - n_heap) / 8);
-        copier.to.old_htop = (copier.old_htop.at - old_heap) / 8;
+        if mature_words == 0 || major {
+            copier.sweep::<false, false>(n_heap);
+        } else {
+            copier.sweep::<true, false>(n_heap);
+        }
+        if tenured_from < copier.old_htop.at {
+            copier.sweep::<false, true>(tenured_from);
+        }
+        let to_htop = copier.n_htop.at as *mut u64;
+        if !major {
+            copier.to.abi.old_htop = copier.old_htop.at as *mut u64;
+            copier.to.abi.high_water = to_htop;
+        }
         copier.sweep_off_heap();
-        copier.finish_bits();
-        copier.to.set_high_water_index(copier.to.htop_index());
+        copier.visit_writable_bins();
+        if major {
+            // Port of erl_gc.c:2051-2057 (full_sweep_heaps): old space can be returned
+            // as soon as the sweep rewrites its references, before copying the stack.
+            heap_free(ErtsAlcType::OLD_HEAP, copier.to.take_old_heap());
+        }
+        // Port of erts/emulator/beam/erl_gc.c:1576-1637 (copy_erlang_stack), OTP-29.1.1.
+        // Roots already point to their destinations. Only stack frame pointers need rebasing.
+        for i in 0..stack {
+            let val = load(stack_move.old_start + i * 8);
+            let val = if crate::is_cp(val)
+                && stack_move.old_start <= val as usize
+                && (val as usize) < stack_move.old_end
+            {
+                rebase_address(val as usize, stack_move) as u64
+            } else {
+                val
+            };
+            store(stack_move.new_start + i * 8, val);
+        }
+        copier.to.abi.stop = to_stop;
         let promoted = ((copier.old_htop.at - tenured_from) / 8) as u64;
         drop(copier);
+        self.abi.abandoned_heap = std::ptr::null_mut();
+        self.set_flag(crate::pflags::F_ABANDONED_HEAP_USE, false);
         // The emptied `msg_frag` vector serves the next cycle instead of a malloc/free per GC.
-        let spare = from.release(self.alloc_ix);
+        let spare = from.release();
         if self.msg_frag.is_empty() && spare.capacity() != 0 {
             self.msg_frag = spare;
+        }
+        self.set_young_heap(to_heap, capacity);
+        self.abi.htop = to_htop;
+        if major {
+            self.abi.high_water = to_htop;
         }
         // Port of erts/emulator/beam/erl_gc.c:203-217 (move_msgs_to_heap) as called at
         // erl_gc.c:1500-1501 and 1947-1948, OTP-29.1.1: after the copy, before the resize.
@@ -1960,15 +1849,15 @@ impl ProcessHeap {
         }
 
         let mature_words = self.mature_words();
-        let extra_old_heap_size = if self.old_words.is_empty() && mature_words != 0 {
+        let extra_old_heap_size = if self.abi.old_heap.is_null() && mature_words != 0 {
             next_heap_size(source_words, 1, 0)
         } else {
             0
         };
-        let old_heap_capacity = if self.old_words.is_empty() {
+        let old_heap_capacity = if self.abi.old_heap.is_null() {
             extra_old_heap_size
         } else {
-            self.old_words.len()
+            self.old_heap_words()
         };
         let need = min_free + S_RESERVED;
         let young_capacity = next_heap_size(
@@ -1988,7 +1877,7 @@ impl ProcessHeap {
     }
 
     fn major_max_heap_check(&self, source_words: usize) -> MaxHeapCollectionCheck {
-        let size_before = source_words + self.old_htop;
+        let size_before = source_words + self.old_used_words();
         let capacity = next_heap_size(
             self.stack_words() + size_before + S_RESERVED,
             0,
@@ -2002,7 +1891,7 @@ impl ProcessHeap {
             };
         MaxHeapCollectionCheck {
             total_heap_size: size_before
-                + self.old_words.len().saturating_sub(self.old_htop)
+                + self.old_heap_words().saturating_sub(self.old_used_words())
                 + self.stop_index().saturating_sub(self.htop_index())
                 + capacity,
             extra_heap_size: capacity,
@@ -2043,7 +1932,7 @@ impl ProcessHeap {
             .htop_index()
             .saturating_add(S_RESERVED)
             .saturating_add(self.stack_words());
-        if exact != self.words.len() {
+        if exact != self.capacity_words() {
             self.relocate_young(exact, roots, extra, msgq);
         }
         self.set_flag(crate::pflags::F_HEAP_GROW, false);
@@ -2065,8 +1954,8 @@ impl ProcessHeap {
             .saturating_add(min_free)
             .saturating_add(stack)
             .saturating_add(S_RESERVED);
-        let capacity = self.words.len();
-        let old_len = self.old_words.len();
+        let capacity = self.capacity_words();
+        let old_len = self.old_heap_words();
         let wanted = if major {
             self.set_flag(crate::pflags::F_HEAP_GROW, false);
             if need_after > capacity {
@@ -2165,12 +2054,7 @@ impl ProcessHeap {
             );
         }
         let at = self.htop_index();
-        let destination = self
-            .words
-            .as_ptr()
-            .cast::<u64>()
-            .cast_mut()
-            .wrapping_add(at);
+        let destination = self.abi.htop;
         let mut copied = 0usize;
         fragment.for_each_fragment_mut(|source| {
             let source_base = source.as_ptr();
@@ -2232,20 +2116,15 @@ impl ProcessHeap {
             );
         }
         let at = self.htop_index();
-        self.words.words_mut()[at..at + words].copy_from_slice(block);
+        let base = self.abi.htop;
+        copy_words(block.as_ptr() as usize, base as usize, words);
         let range = MoveRange {
             old_start: block.as_ptr() as usize,
             old_end: block.as_ptr() as usize + words * 8,
-            new_start: self.words.as_ptr() as usize + at * 8,
+            new_start: base as usize,
         };
         self.set_htop_index(at + words);
-        let base = self
-            .words
-            .as_ptr()
-            .cast::<u64>()
-            .cast_mut()
-            .wrapping_add(at);
-        offset_young_objects(base, words, range.old_start, range.old_end, range.new_start);
+        offset_young_objects(base, words, range);
         for term in refs {
             term.0 = offset_word(term.0, range).unwrap_or(term.0);
         }
@@ -2267,11 +2146,12 @@ impl ProcessHeap {
         let htop_index = self.htop_index();
         let high_water_index = self.high_water_index();
         debug_assert!(new_words >= htop_index.saturating_add(stack));
-        let prev_len = self.words.len();
+        debug_assert!(!self.has_abandoned_heap());
+        let prev_len = self.abi.heap_sz;
         if new_words == prev_len {
             return;
         }
-        let prev_heap = self.words.as_ptr() as usize;
+        let prev_heap = self.abi.heap as usize;
         let mut binref_nodes = binref_chain_nodes(self.abi.off_heap.first);
         if self.owners.wrt_bins != 0 {
             binref_nodes.extend(binref_chain_nodes(self.owners.wrt_bins));
@@ -2279,18 +2159,15 @@ impl ProcessHeap {
         let prev_stop = self.stop_index();
         let prev_stack = prev_heap + prev_stop * 8;
         let prev_stack_end = prev_heap + prev_len * 8;
-        let heap_end = prev_heap + htop_index * 8;
         // Shrinking discards the tail, so the stack has to sit inside the kept prefix first.
         if new_words < prev_len {
             let new_stop = new_words - stack;
-            self.words
-                .words_mut()
-                .copy_within(prev_stop..prev_len, new_stop);
+            move_stack(self.abi.stop, self.abi.heap.wrapping_add(new_stop), stack);
         }
-        self.words.realloc(new_words);
-        self.refresh_native_heap_bounds();
+        let base = heap_realloc(self.abi.heap, prev_len, new_words);
+        self.set_young_heap(base, new_words);
         self.set_high_water_index(high_water_index);
-        let new_heap = self.words.as_ptr() as usize;
+        let new_heap = base as usize;
         // The block may have moved: the cursors are addresses, so set them again from indexes.
         self.set_htop_index(htop_index);
         if new_heap != prev_heap {
@@ -2306,15 +2183,17 @@ impl ProcessHeap {
         if new_words > prev_len {
             // Realloc leaves the stack at its old index (or copies it there). Slide it to the end.
             let old_index = prev_len - stack;
-            self.words
-                .words_mut()
-                .copy_within(old_index..old_index + stack, new_stop);
+            move_stack(
+                base.wrapping_add(old_index),
+                base.wrapping_add(new_stop),
+                stack,
+            );
         }
         self.set_stop_index(new_stop);
         let new_stack = new_heap + new_stop * 8;
         let heap_move = MoveRange {
             old_start: prev_heap,
-            old_end: heap_end,
+            old_end: prev_stack_end,
             new_start: new_heap,
         };
         let stack_move = MoveRange {
@@ -2323,13 +2202,7 @@ impl ProcessHeap {
             new_start: new_stack,
         };
         if new_heap != prev_heap {
-            offset_young_objects(
-                self.words.as_ptr().cast::<u64>().cast_mut(),
-                htop_index,
-                prev_heap,
-                heap_end,
-                new_heap,
-            );
+            offset_young_objects(base, htop_index, heap_move);
             roots.for_each_mut(|term| term.0 = offset_word(term.0, heap_move).unwrap_or(term.0));
             extra.for_each_mut(|term| term.0 = offset_word(term.0, heap_move).unwrap_or(term.0));
             // Port of erts/emulator/beam/erl_gc.c (offset_mqueue), OTP-29.1.1.
@@ -2339,16 +2212,7 @@ impl ProcessHeap {
         }
         // Port of erl_gc.c:3368 (`offset_stack`): `is_CP` words are skipped by
         // `offset_word`, while frame pointers inside the stack move with it.
-        offset_stack_slots(
-            self.words
-                .as_ptr()
-                .cast::<u64>()
-                .cast_mut()
-                .wrapping_add(new_stop),
-            stack,
-            heap_move,
-            stack_move,
-        );
+        offset_stack_slots(self.abi.stop, stack, heap_move, stack_move);
         #[cfg(debug_assertions)]
         {
             self.verify_stack_words();
@@ -2357,9 +2221,8 @@ impl ProcessHeap {
 
     #[cfg(debug_assertions)]
     fn verify_stack_words(&self) {
-        let base = self.words.as_ptr() as usize;
-        let stack_start = base + self.stop_index() * 8;
-        let stack_end = base + self.words.len() * 8;
+        let stack_start = self.abi.stop as usize;
+        let stack_end = self.abi.hend as usize;
         let stack_range = MoveRange {
             old_start: stack_start,
             old_end: stack_end,
@@ -2473,7 +2336,7 @@ pub(crate) fn offset_message_fragment(
             new_start,
         };
         rebase_binref_chains_to_range(owners, range);
-        offset_young_objects(base, words, old_start, old_end, new_start);
+        offset_young_objects(base, words, range);
         if let Some(word) = offset_word(root.word(), range) {
             *root = Term(word);
         }
@@ -2537,74 +2400,35 @@ fn rebase_address(address: usize, range: MoveRange) -> usize {
 /// Rewrite tagged pointers in the copied young heap. Raw payloads (bignums,
 /// floats, binary bytes) stay byte-for-byte; only term slots move.
 // Port of erts/emulator/beam/erl_gc.c:3297 (`offset_heap`), OTP-29.1.1.
-fn offset_young_objects(
-    base: *mut u64,
-    htop: usize,
-    old_start: usize,
-    old_end: usize,
-    new_start: usize,
-) {
-    // `offs` and `area_size` of offset_heap: a pointer moves when `ErtsInArea` (one unsigned
-    // compare of `ptr - area`), and the moved word is `val + offs` (the offset is word aligned,
-    // so the tag survives).
-    let offs = (new_start as u64).wrapping_sub(old_start as u64);
-    let area_size = old_end.wrapping_sub(old_start);
-    let mut index = 0;
-    while index < htop {
-        // SAFETY: `index` stays below the initialized young top of `base`.
-        let first = unsafe { *base.add(index) };
-        let tag = first & 3;
-        if tag != 0 {
-            // TAG_PRIMARY_LIST and TAG_PRIMARY_BOXED; an immediate stays.
-            if tag != 3 && ((first & !7) as usize).wrapping_sub(old_start) < area_size {
-                crate::raw::store(base.wrapping_add(index) as usize, first.wrapping_add(offs));
-            }
-            index += 1;
-            continue;
-        }
-        // SAFETY: A header begins a complete object that the collector just copied.
-        // SAFETY: `index` starts a complete object in the copied heap.
-        let (words, first_child, end_child) = unsafe {
-            let words = boxed_object_words(first, base.add(index));
-            if first & 63 == MAP {
-                let first_child = if (first >> 6) & 3 == 1 { 1 } else { 2 };
-                (words, first_child, words)
-            } else {
-                let range = boxed_term_range(first, base.add(index));
-                (words, range.start, range.end)
-            }
-        };
-        if first & 63 == SUB_BITS {
-            // Word 1 is an absolute byte pointer with flag bits in the low pair.
-            // finish_bits stored it before this move. Term slot 4 is handled below.
-            // SAFETY: SUB_BITS objects occupy at least five words.
-            unsafe {
-                let slot = base.add(index + 1);
-                let data = *slot;
-                let address = (data & !3) as usize;
-                if address >= old_start && address < old_end {
-                    let updated = (new_start + (address - old_start)) as u64;
-                    *slot = (updated & !3) | (data & 3);
+fn offset_young_objects(base: *mut u64, mut words: usize, range: MoveRange) {
+    let offs = (range.new_start as u64).wrapping_sub(range.old_start as u64);
+    let area = Area {
+        start: range.old_start,
+        end: range.old_end,
+    };
+    let mut hp = base as usize;
+    while words != 0 {
+        words -= 1;
+        let val = load(hp);
+        let tag = val & 3;
+        if tag == 0 {
+            if !matches!(val & 63, ARITY | RECORD) {
+                if val & 63 == SUB_BITS {
+                    let orig = load(hp + 32);
+                    if area.contains((orig & !7) as usize) {
+                        let moved = orig.wrapping_add(offs);
+                        store(hp + 32, moved);
+                        sub_bits_update_moved(hp, moved);
+                    }
                 }
+                let arity = thing_arityval(val);
+                words -= arity;
+                hp += arity * 8;
             }
+        } else if tag != 3 && area.contains((val & !7) as usize) {
+            store(hp, val.wrapping_add(offs));
         }
-        for offset in first_child..end_child {
-            // SAFETY: `range` selects initialized term fields of this object.
-            unsafe {
-                let slot = base.add(index + offset);
-                if let Some(updated) = offset_word(
-                    *slot,
-                    MoveRange {
-                        old_start,
-                        old_end,
-                        new_start,
-                    },
-                ) {
-                    *slot = updated;
-                }
-            }
-        }
-        index += words;
+        hp += 8;
     }
 }
 
@@ -2837,16 +2661,18 @@ mod tests {
         assert_eq!(heap.fragment_words(), 129);
         assert!(heap.gc_desired());
 
-        let mut message_heap = ProcessHeap::with_words(32);
-        message_heap.gc_fragment(7);
-        heap.adopt_message_fragment(message_heap).unwrap();
+        let mut message_heap = crate::message::MessageHeapBlock::with_words(32);
+        let _ = message_heap.alloc(7).unwrap();
+        heap.adopt_message_heap_block(message_heap);
         assert_eq!(heap.fragment_words(), 136);
 
-        let mut dirty_shadow = ProcessHeap::with_words(256);
-        dirty_shadow.set_htop_index(9);
+        let mut dirty_shadow = heap.dirty_shadow_view();
+        assert_eq!(dirty_shadow.htop_index(), heap.htop_index());
+        dirty_shadow.set_htop_index(heap.htop_index() + 9);
         dirty_shadow.gc_fragment(5);
-        heap.adopt_message_fragment(dirty_shadow).unwrap();
-        assert_eq!(heap.fragment_words(), 150);
+        heap.flush_dirty_shadow(dirty_shadow);
+        assert_eq!(heap.used_words(), 9);
+        assert_eq!(heap.fragment_words(), 141);
     }
 
     #[test]
@@ -2865,10 +2691,12 @@ mod tests {
         arinsal_alloc::typed::configure(1, 0).unwrap();
         // The message heap block is not cleared; words above its heap top are not objects, so a
         // literal-area scan must not walk them (heap fragment `used_size`).
-        let mut message_heap = ProcessHeap::with_words(256);
-        message_heap.set_htop_index(3);
+        let mut message_heap = crate::message::MessageHeapBlock::with_words(256);
+        crate::TermBuilder::new(&mut message_heap)
+            .tuple(&[Term::NIL, Term::NIL])
+            .unwrap();
         let mut heap = ProcessHeap::with_words(64);
-        heap.adopt_message_fragment(message_heap).unwrap();
+        heap.adopt_message_heap_block(message_heap);
         assert_eq!(heap.fragment_count(), 1);
         assert_eq!(heap.msg_frag[0].len(), 3);
         assert_eq!(heap.message_data_size(), 3);
@@ -2878,7 +2706,7 @@ mod tests {
     fn minor_collection_preserves_empty_inline_owner_state() {
         arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = ProcessHeap::with_words(128);
-        heap.old_words = std::mem::take(&mut ProcessHeap::with_words(128).words);
+        heap.init_old_heap(128);
         heap.owners.vheap.old = 0;
 
         heap.collect(&mut [], &mut [], 0);
@@ -2892,14 +2720,16 @@ mod tests {
     fn old_heap_capacity_failure_stays_a_minor_attempt_until_minor_collection() {
         arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = ProcessHeap::with_words(512);
-        heap.old_words = std::mem::take(&mut ProcessHeap::with_words(100).words);
-        heap.old_htop = 25;
+        heap.init_old_heap(100);
+        heap.abi.old_htop = heap.abi.old_heap.wrapping_add(25);
         heap.set_high_water_index(80);
 
         assert!(!heap.collection_is_major());
         assert!(heap.minor_falls_back_to_major());
 
-        heap.old_words = std::mem::take(&mut ProcessHeap::with_words(128).words);
+        heap_free(ErtsAlcType::OLD_HEAP, heap.take_old_heap());
+        heap.init_old_heap(128);
+        heap.abi.old_htop = heap.abi.old_heap.wrapping_add(25);
         assert!(!heap.minor_falls_back_to_major());
 
         heap.request_full_sweep();

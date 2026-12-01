@@ -1855,7 +1855,6 @@ impl Relations {
                     else {
                         return None;
                     };
-                    // The name wins over the tag, as make_monitor_list shows a registered name.
                     Some((
                         monitor.reference(),
                         arinsal_sched::Pid::from_internal(monitor.other()),
@@ -2021,9 +2020,8 @@ fn internal_monitor_list_from(
 }
 
 fn monitor_extra(data: &crate::proc_create::MonitorInfo) -> Option<OwnedTerm> {
-    data.name()
-        .map(|name| OwnedTerm::Atom(name.to_owned()))
-        .or_else(|| data.tag().and_then(|tag| arinsal_term::to_owned(tag).ok()))
+    // Port of erts/emulator/beam/erl_bif_info.c (do_make_one_mon_element), OTP-29.1.1.
+    data.name().map(|name| OwnedTerm::Atom(name.to_owned()))
 }
 
 fn monitor_extra_term(process: &mut Process, extra: Option<&OwnedTerm>) -> Result<Term, VmError> {
@@ -2212,14 +2210,23 @@ pub(crate) fn internal_state_get(
         }
         Some("node_and_dist_references") => node_and_dist_references(process),
         Some("memory") => {
-            ctx.block_thread_progress(std::time::Duration::ZERO);
-            let values = crate::natives::sys::memory_values(process);
-            let mut entries = Vec::with_capacity(values.len());
-            for (name, value) in values {
-                let value = int(process, value as usize);
-                entries.push(tuple(process, &[crate::atom_cache::put(name), value])?);
-            }
-            list(process, &entries)
+            // Port of erts/emulator/beam/erl_bif_info.c (get_internal_state_1), OTP-29.1.1.
+            let mut result = None;
+            process
+                .runtime
+                .scheduler()?
+                .with_thread_progress_blocked(|| {
+                    result = Some((|| {
+                        let values = crate::natives::sys::memory_values(process);
+                        let mut entries = Vec::with_capacity(values.len());
+                        for (name, value) in values {
+                            let value = int(process, value as usize);
+                            entries.push(tuple(process, &[crate::atom_cache::put(name), value])?);
+                        }
+                        list(process, &entries)
+                    })());
+                });
+            result.expect("thread progress block runs the memory request")
         }
         Some("processes") => {
             let processes = // Port of erts/emulator/beam/erl_ptab.c (erts_debug_ptab_list), OTP-29.1.1:
@@ -2362,13 +2369,6 @@ pub(crate) fn internal_state_set(
             "deallocations" | "timer_cancellations" | "aux_work" | "thread_progress"
         ) {
             return Err(badarg());
-        }
-        // Port of erts/emulator/beam/erl_process.c:2103 (handle_delayed_dealloc), OTP-29.1.1.
-        // Refc binaries released with a literal area are queued on the allocating
-        // scheduler; this wait is what code_SUITE uses before erlang:memory(binary).
-        let drain_owned = kind == "deallocations";
-        if drain_owned {
-            arinsal_alloc::typed::drain_shared_deallocations();
         }
         // Port of erts/emulator/beam/erl_bif_info.c:5260 and erl_process.c:2499
         // (erts_debug_wait_completed), OTP-29.1.1: only one process at a time can wait; the

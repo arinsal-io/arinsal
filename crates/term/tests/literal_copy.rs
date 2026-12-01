@@ -44,6 +44,7 @@ fn cons(cell: Term) -> (Term, Term) {
 
 #[test]
 fn litopt_copy_keeps_literal_references() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut area = LiteralArea::new();
     let mut source = VecHeap::new();
@@ -70,6 +71,7 @@ fn litopt_copy_keeps_literal_references() {
 
 #[test]
 fn purge_area_literals_are_copied() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut area = LiteralArea::new();
     let mut source = VecHeap::new();
@@ -80,13 +82,14 @@ fn purge_area_literals_are_copied() {
     let mut target = VecHeap::new();
     let copy = copy_term_litopt(outer, &mut target, &literals).unwrap();
     assert!(!element(copy, 1).is_literal());
-    assert_ne!(element(copy, 1), literal);
+    similar_asserts::assert_eq!(element(copy, 1) == literal, false);
     // A fresh snapshot shares the area again.
     similar_asserts::assert_eq!(size_object_litopt(outer, &LiteralAreas::empty()), 5);
 }
 
 #[test]
 fn copy_shared_honours_copy_literals() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut area = LiteralArea::new();
     let mut source = VecHeap::new();
@@ -107,6 +110,7 @@ fn copy_shared_honours_copy_literals() {
 
 #[test]
 fn literal_membership_uses_reserved_range_after_drop() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut area = LiteralArea::with_capacity_words(8);
     let literal = area.builder().tuple(&[small(1)]).unwrap();

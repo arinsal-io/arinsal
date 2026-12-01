@@ -20,7 +20,13 @@ unsafe impl Sync for AlignedMsegAllocator {}
 static ALIGNED_MSEG_ALLCTR: OnceLock<Box<[AlignedMsegAllocator]>> = OnceLock::new();
 
 // Port of erts/emulator/sys/common/erl_mseg.c (erts_mseg_init), OTP-29.1.1.
-pub(crate) fn erts_mseg_init(schedulers: usize, dirty: usize, config: CacheConfig) {
+pub(crate) fn erts_mseg_init(
+    schedulers: usize,
+    dirty: usize,
+    config: CacheConfig,
+    flags: &[(&str, Option<&str>)],
+) {
+    crate::mmap::erts_mmap_init(flags);
     let instances = (0..=schedulers + dirty)
         .map(|ix| AlignedMsegAllocator {
             allocator: UnsafeCell::new(MsegAllocator::new(ix, config)),

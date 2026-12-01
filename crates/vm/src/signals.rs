@@ -246,12 +246,23 @@ pub(crate) fn take_origin_monitor_down(
     if view.kind() == crate::monitor_link::node_type::MONITOR_ALIAS {
         return None;
     }
-    let mode = view.alias_mode();
     let entry = process.monitors.remove(id)?;
+    finish_origin_monitor_down(process, &entry);
+    Some(entry)
+}
+
+/// Complete the origin-side alias transition after removing a DOWN monitor from its tree.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_MONITOR_DOWN), OTP-29.1.1.
+pub(crate) fn finish_origin_monitor_down(
+    process: &mut Process,
+    entry: &crate::proc_create::ProcessMonitor,
+) {
+    let view = entry.view();
+    let id = view.reference();
     if let Some(cold) = process.cold.as_mut() {
         cold.dist_monitors.remove(&id);
     }
-    match mode {
+    match view.alias_mode() {
         Some(crate::proc_create::AliasMode::ExplicitUnalias) => {
             insert_explicit_unalias(process, id);
         }
@@ -261,7 +272,6 @@ pub(crate) fn take_origin_monitor_down(
         ) => {}
         None => {}
     }
-    Some(entry)
 }
 
 /// The alias a monitor with `explicit_unalias` leaves behind once it is gone.
@@ -371,7 +381,7 @@ pub(crate) fn monitor_port(
         {
             return Err(badarg("monitor/2"));
         }
-        let (origin, _target) = crate::proc_create::create_monitor_with_reference_at(
+        let (origin, target_half) = crate::proc_create::create_monitor_with_reference_at(
             process.heap.alloc_ix(),
             crate::proc_create::monitor_reference(reference_id, alias_mode, false),
             me.into(),
@@ -382,7 +392,7 @@ pub(crate) fn monitor_port(
             },
         );
         process.monitors.insert(origin);
-        send_port_noproc_down(runtime, me, reference_id)?;
+        send_port_noproc_down(runtime, me, target, target_half)?;
         return Ok(reference_term);
     } else {
         return Err(badarg("monitor/2"));
@@ -393,7 +403,7 @@ pub(crate) fn monitor_port(
         process.heap.alloc_ix(),
         crate::proc_create::monitor_reference(reference_id, alias_mode, false),
         me.into(),
-        Term::NIL,
+        port_id.unwrap_or(Term::atom(arinsal_term::atoms::UNDEFINED)),
         crate::proc_create::MonitorInfo::with_port_name(
             (tag != Term::atom(arinsal_term::atoms::DOWN)).then_some(tag),
             name,
@@ -401,17 +411,24 @@ pub(crate) fn monitor_port(
         crate::proc_create::OriginMonitor::Port { port_id, name },
     );
     process.monitors.insert(origin);
+    let mut target_half = Some(target_half);
     let registered = port_id.and_then(|id| {
         runtime
             .ports
             .with_from(id, process.on_normal_scheduler(), |handle| {
-                crate::port::monitor(process, id, handle, target_half, true)
+                crate::port::monitor(process, handle, target_half.take().expect("target half"))
             })
     });
     // `!prt || erts_port_monitor(..) == ERTS_PORT_OP_DROPPED`: the origin half stays in the
     // tree and the DOWN goes to this process as a signal.
-    if !registered.transpose()?.unwrap_or(false) {
-        send_port_noproc_down(runtime, me, reference_id)?;
+    let failed = match registered {
+        Some(Ok(())) => None,
+        Some(Err(half)) => Some(half),
+        None => target_half,
+    };
+    if let Some(half) = failed {
+        let from = port_id.unwrap_or(Term::atom(arinsal_term::atoms::UNDEFINED));
+        send_port_noproc_down(runtime, me, from, half)?;
     }
     Ok(reference_term)
 }
@@ -425,17 +442,17 @@ pub(crate) fn monitor_port(
 fn send_port_noproc_down(
     runtime: &crate::process::Runtime,
     me: Pid,
-    reference_id: u64,
+    from: Term,
+    half: crate::proc_create::ProcessMonitor,
 ) -> Result<(), VmError> {
     runtime
         .scheduler()?
         .signal(
+            from,
             me,
-            me,
-            Signal::MonitorDownImmediate {
-                from: me.into(),
-                reference: reference_id,
-                reason: Term::atom(arinsal_term::atoms::NOPROC).word(),
+            Signal::MonitorDownHalf {
+                half,
+                reason: Term::atom(arinsal_term::atoms::NOPROC),
             },
         )
         .map_err(|error| VmError::Unsupported(format!("port monitor DOWN: {error}")))
@@ -1347,18 +1364,20 @@ pub(crate) fn send_noproc_down(
     priority: bool,
 ) -> Result<(), VmError> {
     // A named target is reported by name; the signal sender is then irrelevant.
-    let from = target_pid.or_else(|| name.map(|_| me));
+    let from = target_pid
+        .map(Term::from)
+        .or_else(|| name.map(|_| Term::atom(arinsal_term::atoms::UNDEFINED)));
     if let Some(from) = from {
         let runtime = process.runtime;
         let info = monitor_info_for(tag, name)?;
-        let (origin, _target) = crate::proc_create::create_monitor_with_reference_at(
+        let (origin, target_half) = crate::proc_create::create_monitor_with_reference_at(
             process.heap.alloc_ix(),
             crate::natives::bif::prio_ml(
                 crate::proc_create::monitor_reference(id, alias_mode, false),
                 priority,
             ),
             me.into(),
-            from.into(),
+            from,
             info,
             crate::proc_create::OriginMonitor::Process(crate::proc_create::OriginHalf),
         );
@@ -1367,71 +1386,50 @@ pub(crate) fn send_noproc_down(
         if priority {
             process.prio_item_added(crate::receive::PrioItemType::Monitor);
         }
-        let reason = Message::copy_from(Term::atom(arinsal_term::atoms::NOPROC))?;
         return runtime
             .scheduler()?
             .signal(
                 from,
                 me,
-                Signal::MonitorDown {
-                    from: from.into(),
-                    reference: id,
-                    reason: Box::new(reason),
+                Signal::MonitorDownHalf {
+                    half: target_half,
+                    reason: Term::atom(arinsal_term::atoms::NOPROC),
                 },
             )
             .map_err(|error| VmError::Unsupported(format!("monitor: {error}")));
     }
-    // A pid of another incarnation of this node: no local sender to report it.
-    let object = monitor_object(
-        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
-        name,
-        target,
-    )?;
-    let reference = if alias_mode.is_some() {
-        pid_reference(process, id, me)?
-    } else {
-        reference(process, id)
-    };
-    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    let down = TermBuilder::new(&mut heap)
-        .tuple(&[
-            tag,
-            reference,
-            Term::atom(arinsal_term::atoms::PROCESS),
-            object,
-            Term::atom(arinsal_term::atoms::NOPROC),
-        ])
-        .map_err(|error| VmError::Unsupported(format!("DOWN tuple: {error:?}")))?;
     // Port of erts/emulator/beam/bif.c:816-823 (monitor/3, an external pid of this node:
     // ERTS_MON_TYPE_DIST_PROC origin, then erts_proc_sig_send_monitor_down(.., am_noproc)),
     // OTP-29.1.1: the origin half goes into the tree and the DOWN reaches this process as a
     // signal through its in-queue, behind a receive marker reserved before the call.
-    let (origin, _target) = crate::proc_create::create_monitor_with_reference_at(
+    let (info, target) = crate::proc_create::MonitorInfo::stale_local_process(
+        (tag != Term::atom(arinsal_term::atoms::DOWN)).then_some(tag),
+        target,
+    );
+    let (origin, target_half) = crate::proc_create::create_monitor_with_reference_at(
         process.heap.alloc_ix(),
         crate::natives::bif::prio_ml(
             crate::proc_create::monitor_reference(id, alias_mode, false),
             priority,
         ),
         me.into(),
-        Term::NIL,
-        monitor_info_for(tag, name)?,
+        target,
+        info,
         crate::proc_create::OriginMonitor::Distributed,
     );
     process.monitors.insert(origin);
     if priority {
         process.prio_item_added(crate::receive::PrioItemType::Monitor);
     }
-    let message = Message::copy_from(down)?;
     process
         .runtime
         .scheduler()?
         .signal(
+            target,
             me,
-            me,
-            Signal::MonitorDownMsg {
-                from: me.into(),
-                reference: id,
-                message: Box::new(message),
+            Signal::MonitorDownHalf {
+                half: target_half,
+                reason: Term::atom(arinsal_term::atoms::NOPROC),
             },
         )
         .map_err(|error| VmError::Unsupported(format!("monitor: {error}")))
@@ -1453,39 +1451,15 @@ pub(crate) fn send_noproc_down_half(
     process
         .runtime
         .scheduler()?
-        .signal(target, me, arinsal_sched::Signal::MonitorDownHalf { half })
+        .signal(
+            target,
+            me,
+            Signal::MonitorDownHalf {
+                half,
+                reason: Term::atom(arinsal_term::atoms::NOPROC),
+            },
+        )
         .map_err(|error| VmError::Unsupported(format!("monitor: {error}")))
-}
-
-pub(crate) fn monitor_object<H: arinsal_term::HeapAlloc + ?Sized>(
-    heap: &mut H,
-    name: Option<&str>,
-    target: Term,
-) -> Result<Term, VmError> {
-    let Some(name) = name else {
-        return Ok(target);
-    };
-    let node = crate::node_tables::this_node().0.to_owned();
-    TermBuilder::new(heap)
-        .tuple(&[crate::atom_cache::put(name), crate::atom_cache::put(&node)])
-        .map_err(|error| VmError::Unsupported(format!("monitor object: {error:?}")))
-}
-
-/// The monitored object of a local port monitor in `'DOWN'` messages and `process_info`.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c (convert_to_down_message), OTP-29.1.1:
-// a monitor created by name reports `{Name, node()}`, otherwise the port id.
-pub(crate) fn port_monitor_object<H: arinsal_term::HeapAlloc + ?Sized>(
-    heap: &mut H,
-    port_id: Option<Term>,
-    name: Option<Atom>,
-) -> Result<Term, VmError> {
-    if let Some(name) = name {
-        let node = crate::node_tables::this_node().0.to_owned();
-        return TermBuilder::new(heap)
-            .tuple(&[Term::atom(name), crate::atom_cache::put(&node)])
-            .map_err(|error| VmError::Unsupported(format!("monitor object: {error:?}")));
-    }
-    port_id.ok_or_else(|| VmError::Unsupported("port monitor without a port id".into()))
 }
 
 /// The target's answer to an `ERTS_SIG_Q_OP_IS_ALIVE` signal: `{Ref, Alive}` as an ordinary

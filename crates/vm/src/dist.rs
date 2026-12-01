@@ -1081,7 +1081,7 @@ fn net_message_dispatch(
             dep_pid(parts[1]).ok_or_else(badarg)?;
             let to = ctl_internal_pid(parts[2]).ok_or_else(badarg)?;
             let reason = dist_exit_reason(op < 24, parts, edep, token)?;
-            elink::send_dist_exit(sched, parts[1], to, true, None, reason);
+            elink::send_dist_exit(sched, parts[1], to, true, reason);
         }
         // DOP_EXIT2 {8, ..}, DOP_EXIT2_TT {18, ..}, DOP_PAYLOAD_EXIT2 {26, ..},
         // DOP_PAYLOAD_EXIT2_TT {27, ..}: erts_proc_sig_send_dist_exit.
@@ -1107,7 +1107,7 @@ fn net_message_dispatch(
                 return Err(badarg());
             };
             let reason = dist_exit_reason(op < 24, parts, edep, token)?;
-            elink::send_dist_exit(sched, from, to, false, None, reason);
+            elink::send_dist_exit(sched, from, to, false, reason);
         }
         // DOP_SPAWN_REQUEST {29, ReqId, From, GroupLeader, {M,F,Arity}, Opts},
         // DOP_SPAWN_REQUEST_TT {30, .., Token} (token dropped, DIST-TOKEN-1); the argument
@@ -1218,7 +1218,7 @@ fn erts_proc_sig_send_dist_altact_exit(
             },
         );
     } else {
-        elink::send_dist_exit(sched, from, target, false, None, message);
+        elink::send_dist_exit(sched, from, target, false, message);
     }
     Ok(())
 }

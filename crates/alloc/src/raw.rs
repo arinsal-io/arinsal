@@ -1,16 +1,43 @@
 //! Audited OS memory operations and bounded access to mapped memory.
 
+pub(crate) mod mmap;
 pub(crate) mod mseg;
 
-use crate::alloc_util::{AllctrState, CpoolStat};
+use crate::alloc_util::{AllctrState, AllocError, CpoolStat};
 use crate::ddq::DdTail;
+use crate::instances::ThreadSpecificAllocators;
 use std::cell::{Cell, UnsafeCell};
 use std::fmt;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 const WORD_BYTES: usize = std::mem::size_of::<usize>();
 const BIN_FLAG_WRITABLE: u64 = 1 << 2;
+
+// Port of erts/emulator/beam/erl_alloc.c:102 (erts_allctrs), OTP-29.1.1.
+// Each slot holds the permanent `extra` for one alloc_util family. Typed callers use
+// the corresponding Rust entry points directly.
+static ERTS_ALLCTRS: [AtomicPtr<ThreadSpecificAllocators>; crate::typed::ALLOCATOR_NAMES.len()] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; crate::typed::ALLOCATOR_NAMES.len()];
+
+// Port of erl_alloc.c (start_au_allocator), OTP-29.1.1.
+pub(crate) fn start_allocator_entry(index: usize, allocators: ThreadSpecificAllocators) {
+    ERTS_ALLCTRS[index].store(Box::into_raw(Box::new(allocators)), Ordering::Release);
+}
+
+// Port of erl_alloc.h (erts_alloc_fnf, erts_realloc, erts_free), OTP-29.1.1.
+#[inline]
+pub(crate) fn allocator_entry(
+    index: usize,
+) -> Result<&'static ThreadSpecificAllocators, AllocError> {
+    let entry = ERTS_ALLCTRS[index].load(Ordering::Acquire);
+    if entry.is_null() {
+        return Err(AllocError::InvalidAllocation);
+    }
+    // SAFETY: startup publishes a fully initialized allocator and retains it for the node's
+    // lifetime. Instance access follows its own scheduler ownership and locking rules.
+    Ok(unsafe { &*entry })
+}
 
 // Port of erl_thr_progress.c (erts_thr_progress_register_managed_thread), OTP-29.1.1.
 #[cfg(test)]
@@ -52,26 +79,40 @@ pub(crate) struct Allctr {
     pub(crate) ix: usize,
     pub(crate) tail: DdTail,
     pub(crate) cpool_stat: CpoolStat,
+    /// `allctr->try_set_dyn_param` and `allctr->sbc_threshold` are shared with the BIF.
+    try_set_dyn_sbct: fn(&AtomicUsize, usize) -> bool,
+    sbc_threshold: AtomicUsize,
     state: UnsafeCell<AllctrState>,
 }
 
 // SAFETY: AllocUtil is the only owner of state access. Foreign threads share only the
-// immutable instance index and the atomic enqueue state.
+// immutable instance index and method, and the atomic enqueue, statistics and threshold fields.
 unsafe impl Sync for Allctr {}
 
 impl Allctr {
-    pub(crate) fn new(ix: usize, state: AllctrState) -> Self {
+    pub(crate) fn new(
+        ix: usize,
+        sbc_threshold: usize,
+        try_set_dyn_sbct: fn(&AtomicUsize, usize) -> bool,
+        state: AllctrState,
+    ) -> Self {
         Self {
             ix,
             tail: DdTail::new(),
             cpool_stat: CpoolStat::default(),
+            try_set_dyn_sbct,
+            sbc_threshold: AtomicUsize::new(sbc_threshold),
             state: UnsafeCell::new(state),
         }
     }
 
+    pub(crate) fn try_set_dyn_sbct(&self, value: usize) -> bool {
+        (self.try_set_dyn_sbct)(&self.sbc_threshold, value)
+    }
+
     pub(crate) fn state(&self) -> &AllctrState {
-        // SAFETY: The owning AllocUtil provides the shared borrow. Carrier readers only
-        // access ix and tail, which are outside the cell.
+        // SAFETY: The owning AllocUtil provides the shared borrow. The other accessible
+        // allocator fields are outside the cell.
         unsafe { &*self.state.get() }
     }
 
@@ -79,8 +120,8 @@ impl Allctr {
         &'a self,
         _owner: &'a mut crate::alloc_util::AllctrAccess,
     ) -> &'a mut AllctrState {
-        // SAFETY: The owning AllocUtil provides its exclusive access token. Carrier
-        // readers only access ix and tail, which are outside the cell.
+        // SAFETY: The owning AllocUtil provides its exclusive access token. The other
+        // accessible allocator fields are outside the cell.
         unsafe { &mut *self.state.get() }
     }
 
@@ -103,10 +144,21 @@ pub(crate) fn allctr_cpool_stat(owner: usize) -> &'static CpoolStat {
     &carrier_allctr(owner).cpool_stat
 }
 
+/// Read `allctr->sbc_threshold` as an allocator operation observes it.
+#[inline(always)]
+pub(crate) fn allctr_sbct(owner: usize) -> usize {
+    carrier_allctr(owner).sbc_threshold.load(Ordering::Relaxed)
+}
+
+/// Apply `allctr->try_set_dyn_param` for `sbct` without accessing the owner-only fields.
+pub(crate) fn allctr_try_set_dyn_sbct(owner: usize, value: usize) -> bool {
+    carrier_allctr(owner).try_set_dyn_sbct(value)
+}
+
 #[inline(always)]
 fn carrier_allctr(owner: usize) -> &'static Allctr {
-    // SAFETY: The address comes from a live block of an allocator family whose instances
-    // remain allocated while callers access their carriers and enqueue delayed frees.
+    // SAFETY: The enclosing allocator or the live block retains the allocator instance
+    // while callers access its shared fields.
     unsafe { &*std::ptr::with_exposed_provenance::<Allctr>(owner) }
 }
 

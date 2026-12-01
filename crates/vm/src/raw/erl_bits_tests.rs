@@ -37,8 +37,8 @@ fn invoke_erts_bs_start_match_3(process: &mut Process, source: Term) -> Term {
 
 #[test]
 fn match_context_aliases_keep_one_cursor_and_moved_base() {
-    arinsal_term::init_global_literals();
     let mut process = process_with_heap(256);
+    arinsal_term::init_global_literals();
     let source = TermBuilder::new(&mut process.heap)
         .binary(&[0xa5; 32])
         .unwrap();
@@ -58,8 +58,8 @@ fn match_context_aliases_keep_one_cursor_and_moved_base() {
 
 #[test]
 fn start_match_uses_the_heap_test_without_rechecking_a_stale_stack_pointer() {
-    arinsal_term::init_global_literals();
     let mut process = process_with_heap(64);
+    arinsal_term::init_global_literals();
     let source = TermBuilder::new(&mut process.heap)
         .binary(&[0xa5; 8])
         .unwrap();
@@ -75,8 +75,8 @@ fn start_match_uses_the_heap_test_without_rechecking_a_stale_stack_pointer() {
 
 #[test]
 fn mixed_boxed_graph_survives_one_hundred_collections() {
-    arinsal_term::init_global_literals();
     let mut process = process_with_heap(32_768);
+    arinsal_term::init_global_literals();
     let module = global_atoms().intern("gc_graph_module").unwrap();
     let name = global_atoms().intern("gc_graph_name").unwrap();
     let node = Node::new(module, 3);
