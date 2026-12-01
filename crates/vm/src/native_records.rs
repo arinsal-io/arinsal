@@ -207,10 +207,10 @@ fn vararg_elements(
     elements: *const u64,
     count: usize,
     x: &[Term],
-    stack: &arinsal_term::ProcessHeap,
+    process: &Process,
 ) -> Option<Vec<Term>> {
     let elements = crate::raw::runtime_ffi::RuntimeOperandArray::from_raw(elements, count)?;
-    crate::raw::runtime_ffi::resolve_operands(elements, x, stack)
+    crate::raw::runtime_ffi::resolve_operands(elements, x, process)
 }
 
 /// Scans the definition's atom-sorted fields once and writes values for the sorted request.
@@ -268,11 +268,8 @@ pub extern "C" fn erl_get_record_elements(
         requests,
         |index, key, value| {
             let descriptor = operands.get(index * 2)?;
-            let requested = crate::raw::runtime_ffi::get_source(
-                descriptor,
-                &registers.x_reg_array,
-                &process.heap,
-            )?;
+            let requested =
+                crate::raw::runtime_ffi::get_source(descriptor, &registers.x_reg_array, process)?;
             if requested != key {
                 return Some(false);
             }
@@ -331,8 +328,7 @@ fn create_native_record(
     if !count.is_multiple_of(2) {
         return native_hooks::raw(Term::NON_VALUE);
     }
-    let Some(values) = vararg_elements(elements, count, &registers.x_reg_array, &process.heap)
-    else {
+    let Some(values) = vararg_elements(elements, count, &registers.x_reg_array, process) else {
         return native_hooks::raw(Term::NON_VALUE);
     };
     let Some(end) = live.checked_add(count) else {
@@ -376,8 +372,7 @@ pub extern "C" fn erl_update_native_record(
     if count == 0 || !count.is_multiple_of(2) {
         return native_hooks::raw(Term::NON_VALUE);
     }
-    let Some(values) = vararg_elements(elements, count, &registers.x_reg_array, &process.heap)
-    else {
+    let Some(values) = vararg_elements(elements, count, &registers.x_reg_array, process) else {
         return native_hooks::raw(Term::NON_VALUE);
     };
     let Some(end) = live.checked_add(count) else {

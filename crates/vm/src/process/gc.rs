@@ -10,7 +10,7 @@ use super::*;
 // Port of erts/emulator/beam/erl_process.c:10415-10418 and 9558 (`scheduler_gc_proc`),
 // OTP-29.1.1.
 #[inline]
-pub(super) fn collect_on_schedule_in(process: &mut Process) -> bool {
+pub(super) fn collect_on_schedule_in(process: &mut Process, reds: &mut i32) -> bool {
     use arinsal_term::pflags::{F_DELAY_GC, F_DIRTY_MAJOR_GC, F_DIRTY_MINOR_GC, F_DISABLE_GC};
     // A trapping BIF can leave dirty collection pending while it disables GC.
     let heap = &process.heap;
@@ -19,15 +19,11 @@ pub(super) fn collect_on_schedule_in(process: &mut Process) -> bool {
     {
         return false;
     }
-    let live = switched_out_live(process);
-    let stats = process.collect_arg_reg(live, &mut [], 0);
-    // erl_process.c:10415 (`reds -= erts_garbage_collect_nobump(...)`): the cost, clamped to
-    // the reductions left.
-    process.bump_gc_reds(stats.reductions);
+    *reds -= process.scheduler_gc_proc(*reds);
     // `calls += cost; reds -= cost; if (reds <= 0) goto sched_out_proc;` and
     // `if (p->flags & (F_DIRTY_MAJOR_GC|F_DIRTY_MINOR_GC)) goto sched_out_proc;`: a delayed
     // collection leaves at once, before the process runs an instruction on this scheduler.
-    process.heap.abi.fcalls <= 0 || process.heap.has_flag(F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC)
+    *reds <= 0 || process.heap.has_flag(F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC)
 }
 
 impl Process {
@@ -66,15 +62,18 @@ impl Process {
         true
     }
 
-    /// Force collection with the current BEAM live-register count.
-    // Port of erts/emulator/beam/erl_gc.c:1136 (`erts_garbage_collect_literals`), OTP-29.1.1.
-    pub(crate) fn force_gc_live(&mut self, live: usize) {
-        if !self.heap.gc_enabled() {
-            self.gc_deferred = true;
-            return;
-        }
-        let live = live.min(self.arg_reg().len());
-        self.collect_arg_reg(live, &mut [], 0);
+    /// Collect from the switched-out process and return the normal scheduler's debit.
+    // Port of erts/emulator/beam/erl_process.c:9558 (scheduler_gc_proc), OTP-29.1.1.
+    pub(crate) fn scheduler_gc_proc(&mut self, reds_left: i32) -> i32 {
+        let fcalls = if crate::trace::saves_calls(self) {
+            reds_left - CONTEXT_REDS
+        } else {
+            reds_left
+        };
+        let live = switched_out_live(self);
+        self.with_arg_reg_roots(live, |process, roots| {
+            process.garbage_collect_nobump(roots, 0, fcalls)
+        })
     }
 
     /// Emit a `garbage_collection` trace event with the GC info list and `{wordsize, Size}`.
@@ -111,12 +110,26 @@ impl Process {
         extra: &mut [Term],
         min_free: usize,
     ) -> arinsal_term::GcStats {
+        self.fetch_outer_queue_for_gc();
+        self.collect_arg_reg_with_fcalls(live_x, extra, min_free, self.heap.abi.fcalls)
+    }
+
+    /// Collect saved registers after the literal collector has fetched the private queues.
+    // Port of erts/emulator/beam/erl_gc.c:1189 (garbage_collect with p->arg_reg), OTP-29.1.1.
+    pub(crate) fn collect_arg_reg_with_fcalls(
+        &mut self,
+        live_x: usize,
+        extra: &mut [Term],
+        min_free: usize,
+        fcalls: i32,
+    ) -> arinsal_term::GcStats {
         self.with_arg_reg_roots(live_x, |process, roots| {
-            process.collect_heap_roots_objv(
+            process.garbage_collect(
                 arinsal_term::raw::INVALID_HFRAG_PTR,
                 roots,
                 extra,
                 min_free,
+                fcalls,
             )
         })
     }
@@ -130,7 +143,21 @@ impl Process {
         extra: &mut [Term],
         min_free: usize,
     ) -> arinsal_term::GcStats {
-        let stats = self.collect_roots(live_hf_end, objv, extra, min_free, false);
+        self.fetch_outer_queue_for_gc();
+        self.garbage_collect(live_hf_end, objv, extra, min_free, self.heap.abi.fcalls)
+    }
+
+    /// `garbage_collect` with the reduction budget supplied by its caller.
+    // Port of erts/emulator/beam/erl_gc.c:763 (garbage_collect), OTP-29.1.1.
+    fn garbage_collect(
+        &mut self,
+        live_hf_end: usize,
+        objv: &mut [Term],
+        extra: &mut [Term],
+        min_free: usize,
+        fcalls: i32,
+    ) -> arinsal_term::GcStats {
+        let stats = self.collect_roots(live_hf_end, objv, extra, min_free, false, fcalls);
         if stats.collections != 0 {
             arinsal_sched::erts_proc_sched_data_ref(self, |esdp| {
                 esdp.record_garbage_collection(stats.words_reclaimed);
@@ -140,9 +167,29 @@ impl Process {
         stats
     }
 
+    /// Collect without changing FCALLS and return at most the caller's remaining budget.
+    // Port of erts/emulator/beam/erl_gc.c:967 (erts_garbage_collect_nobump), OTP-29.1.1.
+    pub(crate) fn garbage_collect_nobump(
+        &mut self,
+        objv: &mut [Term],
+        need: usize,
+        fcalls: i32,
+    ) -> i32 {
+        self.fetch_outer_queue_for_gc();
+        let stats = self.garbage_collect(
+            arinsal_term::raw::INVALID_HFRAG_PTR,
+            objv,
+            &mut [],
+            need,
+            fcalls,
+        );
+        (stats.reductions as i32).min(fcalls)
+    }
+
     /// Shrink the heap to the live data of `x[..live_x]` and the mailbox.
     // Port of erts/emulator/beam/erl_gc.c:1004 (garbage_collect_hibernate), OTP-29.1.1.
     pub(crate) fn garbage_collect_hibernate(&mut self, live_x: usize) -> arinsal_term::GcStats {
+        self.fetch_outer_queue_for_gc();
         let stats = self.with_arg_reg_roots(live_x, |process, roots| {
             process.collect_roots(
                 arinsal_term::raw::INVALID_HFRAG_PTR,
@@ -150,6 +197,7 @@ impl Process {
                 &mut [],
                 0,
                 true,
+                process.heap.abi.fcalls,
             )
         });
         self.set_hibernated(true);
@@ -172,12 +220,5 @@ impl Process {
             return;
         }
         self.probe_fetch_signals();
-    }
-
-    pub(super) fn sig_cont_message_mut(payload: &mut Payload<Message>) -> Option<&mut Message> {
-        match payload {
-            Payload::Message(message, _) => Some(message),
-            _ => None,
-        }
     }
 }

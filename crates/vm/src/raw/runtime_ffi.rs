@@ -46,10 +46,10 @@ impl RuntimeOperandArray {
 pub(crate) fn resolve_operands(
     operands: RuntimeOperandArray,
     x: &[Term],
-    stack: &arinsal_term::ProcessHeap,
+    process: &crate::Process,
 ) -> Option<Vec<Term>> {
     (0..operands.len())
-        .map(|index| get_source(operands.get(index)?, x, stack))
+        .map(|index| get_source(operands.get(index)?, x, process))
         .collect()
 }
 
@@ -63,11 +63,7 @@ pub(crate) fn with_runtime_terms<R>(
 }
 
 /// Resolves one erts `GetSource` descriptor through X registers or the Erlang stack.
-pub(crate) fn get_source(
-    descriptor: u64,
-    x: &[Term],
-    stack: &arinsal_term::ProcessHeap,
-) -> Option<Term> {
+pub(crate) fn get_source(descriptor: u64, x: &[Term], process: &crate::Process) -> Option<Term> {
     const LOADER_TAG_MASK: u64 = 0x0f;
     const LOADER_TAG_SIZE: u32 = 4;
     const LOADER_X_REG: u64 = 0x3;
@@ -76,7 +72,7 @@ pub(crate) fn get_source(
     let index = usize::try_from(descriptor >> LOADER_TAG_SIZE).ok()?;
     match descriptor & LOADER_TAG_MASK {
         LOADER_X_REG => x.get(index).copied(),
-        LOADER_Y_REG => stack.stack_get(index),
+        LOADER_Y_REG => process.stack_get(index),
         _ => Some(crate::native_hooks::from_raw(descriptor)),
     }
 }

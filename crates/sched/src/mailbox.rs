@@ -438,6 +438,26 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         self.msgq.lock(&self.lock, ERTS_PROC_LOCK_MSGQ)
     }
 
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_clear_seq_trace_tokens),
+    // OTP-29.1.1. The caller holds MAIN and has blocked thread progress.
+    pub(crate) fn erts_proc_sig_clear_seq_trace_tokens(
+        &self,
+        clear_private: impl FnOnce(),
+        mut clear_token: impl FnMut(&mut T),
+    ) {
+        let mut queue = self.erts_proc_lock_msgq();
+        clear_private();
+        queue.iter_mut().for_each(&mut clear_token);
+        self.buffers.with_locked(|buffers| {
+            for slot in &buffers.slots {
+                let mut buffer = slot.mutex.lock();
+                if buffer.alive != 0 {
+                    buffer.queue.iter_mut().for_each(&mut clear_token);
+                }
+            }
+        });
+    }
+
     /// `erts_proc_trylock(p, ERTS_PROC_LOCK_MSGQ)` in `enif_send`.
     pub(crate) fn try_lock_msgq(&self) -> Option<ProcLockGuard<'_, SignalQueue<T>>> {
         self.msgq.try_lock(&self.lock, ERTS_PROC_LOCK_MSGQ)

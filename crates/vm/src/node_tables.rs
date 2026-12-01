@@ -3,7 +3,7 @@
 
 pub(crate) mod raw;
 
-use arinsal_etf::{AtomCache, DistributionPacket, OwnedTerm};
+use arinsal_etf::{AtomCache, OwnedTerm};
 use arinsal_external::EncodeError;
 use arinsal_external::dist::{
     DFLAG_DIST_HOPEFULLY, DFLAG_PENDING_CONNECT, DsigEncode, DsigEncodeResult, ErtsAtomCache,
@@ -204,7 +204,7 @@ pub(crate) struct DistState {
     pub(crate) dist_cmd: Option<arinsal_drv::port_task::TaskHandle>,
     pub(crate) incoming_cache: AtomCache,
     /// Incomplete incoming fragmented signals, keyed by OTP sequence id.
-    pub(crate) incoming_fragments: HashMap<u64, IncomingDistFragment>,
+    pub(crate) incoming_fragments: HashMap<u64, crate::dist::DistSeqNode>,
     pub(crate) outgoing_cache: ErtsAtomCache,
     /// The atom cache map reused by every signal encoded for this connection; erts keeps it
     /// per scheduler (`erts_get_atom_cache_map`).
@@ -218,13 +218,6 @@ pub(crate) struct DistState {
     pub(crate) busy: bool,
     pub(crate) suspended_senders: Vec<Pid>,
     pub(crate) flags: u64,
-}
-
-/// Reassembly state for an OTP `DIST_FRAG_HEADER` signal.
-#[derive(Clone, Debug)]
-pub(crate) struct IncomingDistFragment {
-    pub(crate) next_fragment_id: u64,
-    pub(crate) packet: DistributionPacket,
 }
 
 impl DistState {

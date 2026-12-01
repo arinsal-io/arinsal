@@ -15,7 +15,9 @@ use crate::mailbox::psflg;
 use crate::proc_ref::raw::ProcLockGuard;
 use crate::proc_ref::{ProcRef, TaskCell};
 use crate::sig_queue::SignalQueue;
-use crate::{ErtsSchedulerData, Event, Pid, ProcBtm, Process, RunCtx, Task};
+use crate::{
+    ErtsSchedulerData, Event, Pid, ProcBtm, Process, RunCtx, Scheduler, SignalFreeError, Task,
+};
 use std::sync::atomic::Ordering;
 
 /// `ErtsProcLocks`.
@@ -140,6 +142,97 @@ impl<'p, T: Task> ProcLocksHeld<'p, T> {
         if held != 0 {
             flags::erts_proc_unlock(self.p.input.proc_lock(), held);
         }
+    }
+}
+
+impl<T: Task> Scheduler<T> {
+    /// Suspend a non-running process whose outer and middle signal queues are empty.
+    // Port of erts/emulator/beam/erl_process.c (erts_internal_suspend_process_2,
+    // erts_try_lock_sig_free_proc, suspend_process), OTP-29.1.1.
+    pub fn suspend_signal_free(
+        &self,
+        pid: Pid,
+        middle_empty: impl FnOnce(&T) -> bool,
+        pause_receive_timer: impl FnOnce(&mut T),
+        activate_monitor: impl FnOnce(&mut T),
+    ) -> Result<(), SignalFreeError> {
+        let p = self
+            .inner
+            .table
+            .lookup(pid)
+            .ok_or(SignalFreeError::NoProcess)?;
+        let state = p.input.state();
+        let fail = psflg::SIG_Q
+            | psflg::SIG_IN_Q
+            | psflg::EXITING
+            | psflg::RUNNING
+            | psflg::RUNNING_SYS
+            | psflg::DIRTY_RUNNING
+            | psflg::DIRTY_RUNNING_SYS;
+        let current = state.load(Ordering::Relaxed);
+        if current & psflg::FREE != 0 {
+            return Err(SignalFreeError::NoProcess);
+        }
+        if current & fail != 0 {
+            return Err(SignalFreeError::Busy);
+        }
+        let keep = ERTS_PROC_LOCK_MAIN | ERTS_PROC_LOCK_STATUS | ERTS_PROC_LOCK_BTM;
+        let all = keep | ERTS_PROC_LOCK_MSGQ;
+        let mut held = ProcLocksHeld::new(&p);
+        if !held.try_lock(all) {
+            return Err(SignalFreeError::Busy);
+        }
+        let mut current = state.load(Ordering::Acquire);
+        if current & (fail | psflg::FREE) != 0
+            || !held.msgq.as_ref().expect("MSGQ held").is_empty()
+            || !middle_empty(held.main.as_ref().expect("MAIN held").task())
+        {
+            held.unlock(all);
+            return Err(if current & psflg::FREE != 0 {
+                SignalFreeError::NoProcess
+            } else {
+                SignalFreeError::Busy
+            });
+        }
+        held.unlock(ERTS_PROC_LOCK_MSGQ);
+        while current & psflg::SUSPENDED == 0 {
+            if current & (psflg::RUNNING | psflg::DIRTY_RUNNING | psflg::EXITING) != 0 {
+                held.unlock(keep);
+                return Err(SignalFreeError::Busy);
+            }
+            match state.compare_exchange(
+                current,
+                current | psflg::SUSPENDED,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    if T::runnable_procs_profiled()
+                        && current
+                            & (psflg::ACTIVE
+                                | psflg::ACTIVE_SYS
+                                | psflg::DIRTY_ACTIVE_SYS
+                                | psflg::RUNNING
+                                | psflg::RUNNING_SYS
+                                | psflg::DIRTY_RUNNING
+                                | psflg::DIRTY_RUNNING_SYS)
+                            == psflg::ACTIVE
+                    {
+                        self.inner.profile_runnable_proc(&p, false);
+                    }
+                    break;
+                }
+                Err(updated) => current = updated,
+            }
+        }
+        let task = held.main.as_mut().expect("MAIN held").task_mut();
+        pause_receive_timer(task);
+        let btm = held.btm.as_mut().expect("BTM held");
+        crate::erts_get_scheduler_data::<T, _>(|esdp| self.inner.pause_bif_timers(esdp, &p, btm))
+            .expect("suspend runs on a scheduler thread");
+        activate_monitor(task);
+        held.unlock(keep);
+        Ok(())
     }
 }
 

@@ -34,9 +34,7 @@ pub(crate) fn badarg() -> VmError {
 /// `BIF_ERROR(c_p, BADARG | EXF_HAS_EXT_INFO)` with `c_p->fvalue = cause`.
 fn badarg_cause(cause: arinsal_term::Atom) -> VmError {
     let mut trap = crate::exceptions::Trap::error(Term::atom(atoms::BADARG));
-    trap.top = Some(crate::stacktrace::TopFrame::BifRegisters {
-        info: crate::stacktrace::BifErrorInfo::Cause(Term::atom(cause)),
-    });
+    trap.cause = Some(Term::atom(cause));
     VmError::Trap(trap)
 }
 
@@ -51,7 +49,7 @@ pub(crate) fn bif_ret(c_p: *mut ProcessHeader, i: u64, result: Result<Term, VmEr
         Err(VmError::Freason(freason)) => bif_error(c_p, freason),
         Err(VmError::Trap(trap)) => crate::native_helpers::bif_error_trap(c_p, trap),
         Err(VmError::TrapExport(trap)) => bif_trap(c_p, trap),
-        Err(VmError::Exception { reason, frame }) => bif_error_legacy(c_p, i, reason, frame),
+        Err(VmError::Exception { reason, .. }) => bif_error_legacy(c_p, i, reason),
         // erts has no "not implemented" outcome; an unresolved native export is EXC_UNDEF.
         Err(VmError::Unsupported(_)) => bif_error(c_p, arinsal_term::exc::EXC_UNDEF),
         Err(error) => bif_no_outcome(i, error),
@@ -105,12 +103,8 @@ fn modified_timing_result(result: Result<Term, VmError>) -> Result<Term, VmError
 // Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
 #[cold]
 #[inline(never)]
-fn bif_error_legacy(c_p: *mut ProcessHeader, i: u64, reason: String, frame: String) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
-    let reg: &[Term] = (crate::Vm {}).x_regs().ok().map_or(&[], |reg| &*reg);
-    match crate::process::legacy_exception_trap(process, reg, &reason, &frame) {
+fn bif_error_legacy(c_p: *mut ProcessHeader, i: u64, reason: String) -> u64 {
+    match crate::exceptions::from_legacy(&reason) {
         Ok(trap) => crate::native_helpers::bif_error_trap(c_p, trap),
         Err(error) => bif_no_outcome(i, error),
     }
@@ -239,7 +233,7 @@ pub(crate) fn bif_error_trapped(
     args: &[Term],
     freason: u64,
 ) -> u64 {
-    process.heap.abi.current = std::ptr::from_ref(bif.mfa()).cast();
+    process.heap.abi.current = std::ptr::from_ref(&bif.info.mfa).cast();
     for (index, arg) in args.iter().copied().enumerate() {
         crate::bif_table::set_bif_arg(reg, index, arg);
     }
@@ -458,7 +452,7 @@ fn monitor_process(
         let (origin, target_half) = crate::proc_create::create_monitor_with_reference_at(
             process.heap.alloc_ix(),
             prio_ml(
-                crate::proc_create::monitor_reference(id, alias_mode, false),
+                crate::proc_create::monitor_reference(ref_term, alias_mode, false),
                 priority,
             ),
             me.into(),
@@ -493,7 +487,7 @@ fn monitor_process(
         }
     } else {
         crate::signals::send_noproc_down(
-            process, me, id, name, pid, target, tag, alias_mode, priority,
+            process, me, ref_term, name, pid, target, tag, alias_mode, priority,
         )?;
     }
     Ok(ref_term)
@@ -547,10 +541,19 @@ fn demonitor(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
         Some(options) => crate::signals::demonitor_flags(*options).ok_or_else(badarg)?,
         None => (false, false),
     };
-    let id = crate::signals::ref_id(reference).ok_or_else(badarg)?;
+    let monitor = if reference.local_ref_numbers().is_some() {
+        crate::signals::demonitor_origin(process, reference)
+    } else if reference.is_magic_ref()
+        || (reference.classify() == arinsal_term::TermKind::Ref
+            && crate::dist::ctl_is_this_node(reference))
+    {
+        OriginDemonitor::Missing
+    } else {
+        return Err(badarg());
+    };
     let me = process.self_pid().ok_or_else(badarg)?;
     // `am_true` / `am_false` of erts `demonitor`: whether a monitor was removed.
-    let was_active = match crate::signals::demonitor_origin(process, id) {
+    let was_active = match monitor {
         OriginDemonitor::Alias | OriginDemonitor::Missing => false,
         // ERTS_MON_TYPE_PROC: the origin half itself is the demonitor signal
         // (erts_proc_sig_send_demonitor).
@@ -579,9 +582,6 @@ fn demonitor(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
         }
         // ERTS_MON_TYPE_DIST_PROC: erts_dsig_send_demonitor.
         OriginDemonitor::Distributed(origin) => {
-            if let Some(cold) = process.cold.as_mut() {
-                cold.dist_monitors.remove(&id);
-            }
             crate::dist::demonitor_remote(process.runtime, me, origin);
             true
         }
@@ -601,9 +601,7 @@ fn demonitor(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
 /// `BIF_ERROR(c_p, BADARG | EXF_HAS_EXT_INFO)` with `c_p->fvalue = cause`, for `module:function`.
 pub(crate) fn badarg_ext(cause: Term) -> VmError {
     let mut trap = crate::exceptions::Trap::error(Term::atom(atoms::BADARG));
-    trap.top = Some(crate::stacktrace::TopFrame::BifRegisters {
-        info: crate::stacktrace::BifErrorInfo::Cause(cause),
-    });
+    trap.cause = Some(cause);
     VmError::Trap(trap)
 }
 
@@ -853,8 +851,8 @@ fn monitor_nodes(
         nodes.monitor_nodes(me, options, false);
     }
     drop(nodes);
-    let count = process.cold.as_ref().map_or(0, |cold| cold.monitor_nodes);
-    process.cold_mut().monitor_nodes = if enabled {
+    let count = process.monitor_nodes;
+    process.monitor_nodes = if enabled {
         count.saturating_add(1)
     } else {
         count.saturating_sub(1)
@@ -1791,11 +1789,9 @@ fn send_exit_signal_bif(
     let me = process.self_pid().ok_or_else(badarg)?;
     // is_internal_pid(id) || is_internal_ref(id): an alias names its creator.
     let target = if let Some(pid) = Pid::from_term(id) {
-        Some((pid, 0))
-    } else if let (Some(pid_data), Some(alias)) =
-        (id.local_pid_ref_pid_data(), crate::signals::ref_id(id))
-    {
-        Some((Pid::from_data(pid_data), alias))
+        Some((pid, Term::NIL))
+    } else if let Some(pid_data) = id.local_pid_ref_pid_data() {
+        Some((Pid::from_data(pid_data), id))
     } else if id.local_ref_numbers().is_some() {
         // An internal reference that is not an alias of a process: no receiver.
         return ok;
@@ -1806,20 +1802,17 @@ fn send_exit_signal_bif(
         // "Preserve the very old and *very strange* behaviour of erlang:exit/2": the caller
         // terminates itself before exit/2 returns, even for `normal`, unless it traps exits.
         let exit2_suicide = exit2
-            && alias == 0
+            && alias == Term::NIL
             && pid == me
             && (reason == Term::atom(atoms::KILL) || !process.trap_exit());
         // erts_proc_sig_send_exit(&c_p->common, c_p->common.id, id, reason, NIL,
         // exit2_suicide, prio).
-        let mut message = Message::copy_from(reason)?;
+        let mut message = Message::copy_with_alias(reason, alias);
         if exit2_suicide {
             message = message.with_normal_kills();
         }
-        if alias != 0 {
-            message = message.with_alias(alias);
-            if prio {
-                message = message.with_priority();
-            }
+        if alias != Term::NIL && prio {
+            message = message.with_priority();
         }
         let scheduler = process.runtime.scheduler()?;
         let _ = scheduler.signal_ordered(
@@ -2041,8 +2034,7 @@ pub(crate) extern "C" fn spawn_request_abandon_1(
     } else {
         // A local request has completed when spawn_request returned; only a distributed one
         // has a spawn-pending monitor in the process monitor tree.
-        let abandoned = crate::signals::ref_id(id)
-            .is_some_and(|key| crate::dist::spawn_request_abandon(process, key));
+        let abandoned = crate::dist::spawn_request_abandon(process, id);
         Ok(Term::atom(if abandoned {
             atoms::TRUE
         } else {
@@ -2083,7 +2075,7 @@ fn alias(process: &mut Process, opts: Term) -> Result<Term, VmError> {
     process
         .monitors
         .insert(crate::proc_create::origin_monitor_with_reference(
-            crate::proc_create::monitor_reference(id, Some(mode), priority),
+            crate::proc_create::monitor_reference(reference, Some(mode), priority),
             me.into(),
             Term::NIL,
             OriginMonitor::Alias,
@@ -2108,9 +2100,7 @@ pub(crate) extern "C" fn unalias_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u6
         let mine = reference
             .local_pid_ref_pid_data()
             .is_some_and(|pid| Some(pid) == process.self_pid().map(Pid::data));
-        let unaliased = mine
-            && crate::signals::ref_id(reference)
-                .is_some_and(|id| crate::signals::unalias_origin(process, id));
+        let unaliased = mine && crate::signals::unalias_origin(process, reference);
         Ok(Term::atom(if unaliased {
             atoms::TRUE
         } else {
@@ -2710,12 +2700,9 @@ pub(crate) extern "C" fn list_to_tuple_1(c_p: *mut ProcessHeader, reg: *mut u64,
         return 0;
     };
     let [list] = bif_args::<1>(reg);
-    let Ok(proper_list) = arinsal_term::raw::ProperList::try_from(list) else {
-        return bif_badarg(c_p);
-    };
-    match proper_list.to_tuple(&mut process.heap) {
-        Ok(tuple) => crate::native_hooks::raw(tuple),
-        Err(_) => bif_badarg(c_p),
+    match arinsal_term::raw::list_to_tuple(list, &mut process.heap) {
+        Some(tuple) => crate::native_hooks::raw(tuple),
+        None => bif_badarg(c_p),
     }
 }
 

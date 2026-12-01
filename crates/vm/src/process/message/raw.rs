@@ -8,6 +8,20 @@ use arinsal_term::Term;
 use std::os::fd::RawFd;
 use std::ptr::NonNull;
 
+impl super::Message {
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (sync_suspend_reply), OTP-29.1.1.
+    pub(crate) fn sync_suspend_data(
+        node: &mut MessageNode,
+        result: impl FnOnce(bool) -> Option<Term>,
+    ) -> (Term, Pid) {
+        debug_assert!(matches!(node.payload, Payload::Signal(Signal::SyncSuspend)));
+        // SAFETY: send_sync_suspend created this signal with an inline reply tuple and request
+        // metadata, and the handler owns its node.
+        let (message, requester) = unsafe { node.sync_suspend_reply(result) };
+        (message, Pid::from_internal(requester))
+    }
+}
+
 // Port of erts/emulator/beam/erl_message.c (ErtsChangeOffHeapMessageQueue), OTP-29.1.1.
 #[repr(C)]
 struct ErtsChangeOffHeapMessageQueue {

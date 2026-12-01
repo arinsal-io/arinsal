@@ -833,6 +833,14 @@ impl RetiredArea {
     pub fn id(&self) -> u64 {
         self.id
     }
+    /// Word count used by `erts_garbage_collect_literals` for the retired area.
+    // Port of erts/emulator/beam/beam_bif_load.c:1129 (erts_copy_literals_gc), OTP-29.1.1.
+    pub fn used_words(&self) -> usize {
+        match &self._area {
+            RetiredStorage::Persistent(stored) => stored.area.used_words(),
+            RetiredStorage::Module(area) => area.used_words(),
+        }
+    }
     /// Whether a term pointer directly belongs to this area.
     pub fn contains(&self, term: Term) -> bool {
         if !term.is_pointer() {

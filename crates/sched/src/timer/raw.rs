@@ -1314,25 +1314,20 @@ fn scheduled_timer_destroy<T: Task>(data: *mut ()) {
             let freed = NonNull::new(raw.cast::<u8>()).is_some_and(bif_timer_pre_free);
             debug_assert!(freed, "a pre-allocated timer is a bif_timer_pre block");
         } else {
-            let _ = fix_free_payload_at(
-                ErtsAlcType::BIF_TIMER,
-                raw.cast(),
-                std::mem::size_of::<BifEntry<T>>(),
-            );
+            let _ = fix_free_payload_at(ErtsAlcType::BIF_TIMER, raw.cast());
         }
     } else {
         let raw = data.cast::<Entry<T>>();
         // SAFETY: as above.
         unsafe { std::ptr::drop_in_place(raw) };
-        let bytes = std::mem::size_of::<Entry<T>>();
         if hlt {
-            let _ = fix_free_payload_at(ErtsAlcType::HL_PTIMER, raw.cast(), bytes);
+            let _ = fix_free_payload_at(ErtsAlcType::HL_PTIMER, raw.cast());
         } else {
             let (ix, scheduler) = arinsal_alloc::instances::thread_alloc_ix_and_scheduler();
             let cix = if scheduler { ix as isize - 1 } else { -1 };
             let block = timer.0.cast();
             if !TW_TIMER_PRE.get().is_some_and(|pool| pool.free(cix, block)) {
-                let _ = fix_free_payload_at(ErtsAlcType::LL_PTIMER, raw.cast(), bytes);
+                let _ = fix_free_payload_at(ErtsAlcType::LL_PTIMER, raw.cast());
             }
         }
     }

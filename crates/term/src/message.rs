@@ -15,10 +15,12 @@ use std::sync::Arc;
 
 mod raw;
 
-pub use raw::{ExitSignalData, HeapFragTerm};
+pub use raw::{ErtsMessageRef, ExitSignalData, HeapFragmentTerm};
 
 use crate::bits::{RefcBinary, WritableBinary};
-use crate::heap::{HeapAlloc, OffHeapLists, link_magic_thing, link_node_thing, store};
+use crate::heap::{ErlOffHeap, HeapAlloc, link_magic_thing, link_node_thing, store};
+pub(crate) use crate::raw::heap_frag::ErlHeapFragment as HeapFragment;
+use crate::raw::heap_frag::{HeapFrag, MbufList};
 use crate::{Node, Term};
 use arinsal_alloc::typed::{ErtsAlcType, FixOrBox};
 use std::num::NonZeroUsize;
@@ -28,8 +30,8 @@ use std::num::NonZeroUsize;
 /// Port of erts/emulator/beam/erl_proc_sig_queue.h (`ERTS_SIG_Q_OP_*`, `ERTS_SIG_Q_TYPE_*`,
 /// `ERTS_PROC_SIG_MAKE_TAG`, `ERTS_PROC_SIG_OP`, `ERTS_PROC_SIG_TYPE`, `ERTS_PROC_SIG_XTRA`),
 /// OTP-29.1.1. A signal's tag is a header word (`_TAG_HEADER_EXTERNAL_PID` with the op, type and
-/// extra bits in its arity); a message's tag is not a header word, as `ERL_MESSAGE_TERM` is not
-/// one in erts, so a tag tells a message from a signal.
+/// extra bits in its arity). An external message may carry `THE_NON_VALUE`, which is
+/// a header word but has a different subtag.
 pub mod sigtag {
     pub const OP_EXIT: u32 = 0;
     pub const OP_EXIT_LINKED: u32 = 1;
@@ -109,9 +111,9 @@ pub mod sigtag {
             | TAG_HEADER_EXTERNAL_PID
     }
 
-    /// Whether a tag is a signal's (a header word) and not a message's.
+    /// `ERTS_SIG_IS_NON_MSG_TAG` (erl_message.h, OTP-29.1.1).
     pub const fn is_signal(tag: usize) -> bool {
-        tag & 3 == 0
+        tag & ((1 << HEADER_ARITY_OFFS) - 1) == TAG_HEADER_EXTERNAL_PID
     }
 
     /// `ERTS_PROC_SIG_OP`.
@@ -184,10 +186,8 @@ pub trait SignalHost: Sized {
     unsafe fn take_host(tag: usize, header: NonNull<u8>) -> Self;
 }
 
-/// One signal or message (`ErtsNonMsgSignal`): the queue link, the link to the
-/// next non-message signal (`specific.next`), the tag word ([`sigtag`]), the count of messages
-/// before it (`mlenoffs`), then the value. A message node may be followed in
-/// the same allocation by a heap fragment (`ERTS_MSG_COMBINED_HFRAG`).
+/// The prefix shared by all queued nodes (`ErtsSignalCommon`).
+// Port of erts/emulator/beam/erl_proc_sig_queue.h (ErtsSignalCommon), OTP-29.1.1.
 #[repr(C)]
 pub struct SignalNode<T> {
     /// The next node of the queue holding this one (`next`).
@@ -196,24 +196,8 @@ pub struct SignalNode<T> {
     /// points at the next non-message signal of its queue, null for the last one.
     pub(crate) specific: *mut Option<NonNull<SignalNode<T>>>,
     /// `ErtsSignalCommon.tag`, see [`sigtag`].
-    pub(crate) tag: usize,
-    /// `ErtsNonMsgSignal.mlenoffs` of a queued non-message signal: the messages between it and
-    /// the non-message signal before it.
-    pub(crate) mlenoffs: isize,
-    /// The signal. Absent while the node is the header of its host structure.
-    pub value: T,
-}
-
-/// erts `ErlHeapFragment`, inline after a message node: the off-heap objects of its data
-/// (`off_heap`), `alloc_size`, `used_size`, then the words (`mem`).
-#[repr(C)]
-pub(crate) struct HeapFragment {
-    /// Next fragment of `data.heap_frag`, newest first.
-    pub(crate) next: *mut HeapFragment,
-    pub(crate) off_heap: crate::heap::OffHeapLists,
-    pub(crate) bin_vheap: u64,
-    pub(crate) alloc_size: usize,
-    pub(crate) used_size: usize,
+    pub(crate) tag: Term,
+    pub(crate) value_type: PhantomData<T>,
 }
 
 /// A standalone message heap fragment with its terms and linked off-heap owners.
@@ -268,7 +252,8 @@ impl MessageHeapBlock {
         raw::resize_message_buffer(&mut self.fragment, root);
     }
 
-    pub(crate) fn into_fragment(self) -> NodeFragment {
+    /// Give up the standalone heap fragment.
+    pub fn into_fragment(self) -> NodeFragment {
         self.fragment
     }
 }
@@ -351,6 +336,13 @@ impl InlineHeapOwners {
     /// Create an empty off-heap owner list.
     pub fn new() -> Self {
         Self(crate::heap::OffHeapLists::default())
+    }
+
+    /// Transfer the copied identity terms' off-heap chain to a monitor's `uptr.ohhp`.
+    // Port of erts/emulator/beam/erl_monitor_link.c (erts_monitor_create), OTP-29.1.1.
+    pub fn take_monitor_off_heap_head(&mut self) -> usize {
+        debug_assert_eq!(self.0.wrt_bins, 0);
+        std::mem::take(&mut self.0.off_heap_first)
     }
 }
 
@@ -449,7 +441,7 @@ impl HeapAlloc for InlineHeapAlloc<'_> {
 /// The layout of a node of `T` with an inline fragment of `words`, and the offset of the
 /// fragment header (0 when `words` is 0).
 fn node_layout<T>(words: usize) -> (Layout, usize) {
-    let node = Layout::new::<SignalNode<T>>();
+    let node = Layout::new::<crate::raw::AllocatedSignal<T>>();
     if words == 0 {
         return (node.pad_to_align(), 0);
     }
@@ -495,6 +487,12 @@ pub struct OwnedSignal<T: SignalHost> {
 unsafe impl<T: SignalHost + Send> Send for OwnedSignal<T> {}
 
 impl<T: SignalHost> OwnedSignal<T> {
+    /// Bytes allocated for a node before its optional heap fragment.
+    pub const NODE_BYTES: usize = std::mem::size_of::<crate::raw::AllocatedSignal<T>>();
+
+    /// Offset of the value in an allocated node.
+    pub const VALUE_OFFSET: usize = std::mem::offset_of!(crate::raw::AllocatedSignal<T>, value);
+
     /// A node for `value` without a heap fragment (`erts_alloc_message(0, NULL)`), with the tag
     /// word `tag` ([`sigtag`]).
     pub fn new(tag: usize, value: T) -> Self {
@@ -524,30 +522,7 @@ impl<T: SignalHost> OwnedSignal<T> {
         } else {
             sigtag::with_hfrag(tag)
         };
-        // SAFETY: `node` is a fresh allocation of `layout`, which places the node at its start
-        // and, when `words` is not 0, a fragment header at `header_offset` followed by `words`.
-        unsafe {
-            node.as_ptr().write(SignalNode {
-                next: None,
-                specific: std::ptr::null_mut(),
-                tag,
-                mlenoffs: 0,
-                value,
-            });
-            if words != 0 {
-                node.as_ptr()
-                    .cast::<u8>()
-                    .add(header_offset)
-                    .cast::<HeapFragment>()
-                    .write(HeapFragment {
-                        next: std::ptr::null_mut(),
-                        off_heap: crate::heap::OffHeapLists::default(),
-                        bin_vheap: 0,
-                        alloc_size: words,
-                        used_size: 0,
-                    });
-            }
-        }
+        crate::raw::node_write(node, tag, value, header_offset, words);
         Self {
             node: Cell::new(node),
             _value: PhantomData,
@@ -729,6 +704,12 @@ impl<T: SignalHost> OwnedSignal<T> {
         }
     }
 
+    /// Visit the used words of the inline fragment and the rest of its chain.
+    pub fn for_each_inline_fragment(&self, visit: impl FnMut(&[u64]) -> bool) -> bool {
+        self.header()
+            .is_some_and(|header| visit_fragment_words(header.as_ptr(), visit))
+    }
+
     /// [`OwnedSignal::fragment_words`] of a node a queue holds.
     ///
     /// # Safety
@@ -753,7 +734,7 @@ impl<T: SignalHost> OwnedSignal<T> {
     pub fn fragment_bin_vheap(&self) -> u64 {
         // SAFETY: the handle borrows the node, so the header is live.
         self.header()
-            .map_or(0, |header| unsafe { (*header.as_ptr()).bin_vheap })
+            .map_or(0, |header| unsafe { (*header.as_ptr()).off_heap.overhead })
     }
 
     /// Free the node, giving back the signal (`erts_free_message`). An inline fragment is
@@ -776,14 +757,13 @@ impl<T: SignalHost> OwnedSignal<T> {
             if sigtag::is_host(Self::tag_word(node)) {
                 return (Self::take_host(node), None);
             }
-            let value = std::ptr::addr_of!((*node.as_ptr()).value).read();
+            let value = crate::raw::node_take_value(node);
             match header {
                 Some(header) => {
                     if (*header.as_ptr()).used_size == 0 && (*header.as_ptr()).next.is_null() {
                         // `erts_shrink_message(..., 0, ...)` frees the combined MSG block; the
                         // caller that retains a queue node replaces it with a MSG_REF node.
-                        std::ptr::drop_in_place(header.as_ptr());
-                        arinsal_alloc::typed::msg_free(node.cast());
+                        crate::raw::free_message_fragment(header, node.cast());
                         (value, None)
                     } else {
                         (
@@ -856,16 +836,14 @@ impl<T: SignalHost> std::ops::Deref for OwnedSignal<T> {
 
     fn deref(&self) -> &T {
         self.realise();
-        // SAFETY: the handle owns the node, so it is live and not borrowed elsewhere.
-        unsafe { &(*self.node.get().as_ptr()).value }
+        crate::raw::node_value(self.node.get())
     }
 }
 
 impl<T: SignalHost> std::ops::DerefMut for OwnedSignal<T> {
     fn deref_mut(&mut self) -> &mut T {
         self.realise();
-        // SAFETY: as in `deref`, and the handle is borrowed exclusively.
-        unsafe { &mut (*self.node.get().as_ptr()).value }
+        crate::raw::node_value_mut(self.node.get())
     }
 }
 
@@ -873,22 +851,18 @@ impl<T: SignalHost> Drop for OwnedSignal<T> {
     /// `erts_cleanup_messages` of one node: drop the signal and its fragment, then free it.
     fn drop(&mut self) {
         let header = self.header();
-        // SAFETY: the handle owns the node; the value is dropped once, and the memory is
-        // released by the fragment or here, or goes back to its embedding storage.
-        unsafe {
-            if sigtag::is_host(Self::tag_word(self.node.get())) {
-                drop(Self::take_host(self.node.get()));
-                return;
-            }
-            std::ptr::drop_in_place(std::ptr::addr_of_mut!((*self.node.get().as_ptr()).value));
-            if let Some(header) = header {
-                drop(NodeFragment {
-                    memory: self.node.get().cast(),
-                    header,
-                });
-            } else {
-                Self::free_ref_node(self.node.get());
-            }
+        if sigtag::is_host(Self::tag_word(self.node.get())) {
+            drop(Self::take_host(self.node.get()));
+            return;
+        }
+        crate::raw::node_drop_value(self.node.get());
+        if let Some(header) = header {
+            drop(NodeFragment {
+                memory: self.node.get().cast(),
+                header,
+            });
+        } else {
+            Self::free_ref_node(self.node.get());
         }
     }
 }
@@ -907,17 +881,17 @@ pub fn erts_init_message<T: SignalHost>(schedulers: usize) {
 /// either the attached data of a message (`T` in a [`FixOrBox`]) or its standalone heap
 /// fragment (`data.heap_frag`, a [`NodeFragment::new_message_buffer`] block). The heap
 /// fragment is tagged with bit 1, which a [`FixOrBox`] word never sets.
-pub struct MessageData<T, const TYPE: u8> {
+pub struct MessageData<T, const TYPE: u32> {
     tagged: NonNull<T>,
     _owns: PhantomData<FixOrBox<T, TYPE>>,
 }
 
 // SAFETY: the word owns either a `FixOrBox<T>` or a message buffer, both `Send` for `T: Send`.
-unsafe impl<T: Send, const TYPE: u8> Send for MessageData<T, TYPE> {}
+unsafe impl<T: Send, const TYPE: u32> Send for MessageData<T, TYPE> {}
 
 const HEAP_FRAG_TAG: usize = 2;
 
-impl<T, const TYPE: u8> MessageData<T, TYPE> {
+impl<T, const TYPE: u32> MessageData<T, TYPE> {
     /// Attached data.
     pub fn attached(data: FixOrBox<T, TYPE>) -> Self {
         let tagged = data.into_raw();
@@ -1017,6 +991,12 @@ impl<T, const TYPE: u8> MessageData<T, TYPE> {
         })
     }
 
+    /// Visit each used word range in `data.heap_frag`, stopping when `visit` returns true.
+    pub fn for_each_heap_fragment(&self, visit: impl FnMut(&[u64]) -> bool) -> bool {
+        self.header()
+            .is_some_and(|header| visit_fragment_words(header.as_ptr(), visit))
+    }
+
     /// The heap fragment as an owned buffer, or the attached data back.
     pub fn into_heap_frag(self) -> Result<NodeFragment, Self> {
         match self.header() {
@@ -1032,7 +1012,7 @@ impl<T, const TYPE: u8> MessageData<T, TYPE> {
     }
 }
 
-impl<T, const TYPE: u8> Drop for MessageData<T, TYPE> {
+impl<T, const TYPE: u32> Drop for MessageData<T, TYPE> {
     fn drop(&mut self) {
         match self.header() {
             Some(header) => drop(NodeFragment {
@@ -1076,26 +1056,12 @@ impl NodeFragment {
 
     fn new_message_buffer_with_used(words: usize, used: usize) -> Self {
         debug_assert!(used <= words);
-        let (layout, _) = Layout::new::<HeapFragment>()
-            .extend(Layout::array::<u64>(words).expect("message size fits"))
-            .expect("message size fits");
-        let layout = layout.pad_to_align();
-        let Ok(memory) = arinsal_alloc::typed::heap_frag_alloc(layout.size()) else {
-            std::alloc::handle_alloc_error(layout)
-        };
-        let header = memory.cast::<HeapFragment>();
-        // SAFETY: `memory` is a fresh word-aligned block of `layout`: the header at its start,
-        // then `words` words.
-        unsafe {
-            header.as_ptr().write(HeapFragment {
-                next: std::ptr::null_mut(),
-                off_heap: crate::heap::OffHeapLists::default(),
-                bin_vheap: 0,
-                alloc_size: words,
-                used_size: used,
-            });
+        let header = NonNull::new(HeapFrag::new_message_buffer(words, used).as_ptr())
+            .expect("new heap fragment");
+        Self {
+            memory: header.cast(),
+            header,
         }
-        Self { memory, header }
     }
 
     /// The fragment to allocate message data in.
@@ -1192,30 +1158,31 @@ impl NodeFragment {
         crate::raw::message_fragment_set_used_size(self.header.as_ptr(), used);
     }
 
-    pub(crate) fn take_over_owners(&mut self, owners: &mut OffHeapLists, bin_vheap: u64) {
-        self.fragment_mut().take_over_owners(owners, bin_vheap);
+    pub(crate) fn into_mbuf(self) -> MbufList {
+        assert!(self.is_message_buffer());
+        let head = self.header.as_ptr();
+        std::mem::forget(self);
+        MbufList::from_head(head)
     }
 }
 
 impl Drop for NodeFragment {
     fn drop(&mut self) {
-        let mut standalone = self.is_message_buffer();
-        let mut header = self.header.as_ptr();
-        while !header.is_null() {
-            let next = crate::raw::message_fragment_next(header);
-            crate::raw::free_message_fragment(
-                NonNull::new(header).expect("message fragment chain has a head"),
-                if standalone {
-                    NonNull::new(header.cast()).expect("message fragment memory is non-null")
-                } else {
-                    self.memory
-                },
-                standalone,
-            );
-            header = next;
-            standalone = true;
-        }
+        let head = self.header.as_ptr();
+        let standalone = if self.is_message_buffer() {
+            head
+        } else {
+            let next = crate::raw::message_fragment_next(head);
+            crate::raw::free_message_fragment(self.header, self.memory);
+            next
+        };
+        drop(MbufList::from_head(standalone));
     }
+}
+
+fn visit_fragment_words(header: *mut HeapFragment, mut visit: impl FnMut(&[u64]) -> bool) -> bool {
+    crate::raw::heap_frag::iter(header)
+        .any(|fragment| visit(crate::raw::message_fragment_words(fragment.as_ptr())))
 }
 
 /// The process-independent NIF environment heap: a phony process heap cursor followed by
@@ -1228,8 +1195,7 @@ pub struct NifEnvHeap {
     hp: *mut u64,
     hp_end: *mut u64,
     heap_frag: Option<NodeFragment>,
-    off_heap: OffHeapLists,
-    bin_vheap: u64,
+    off_heap: ErlOffHeap,
 }
 
 impl NifEnvHeap {
@@ -1240,8 +1206,7 @@ impl NifEnvHeap {
             hp: std::ptr::null_mut(),
             hp_end: std::ptr::null_mut(),
             heap_frag: None,
-            off_heap: OffHeapLists::default(),
-            bin_vheap: 0,
+            off_heap: ErlOffHeap::default(),
         });
         let top = heap.phony_heap.as_mut_ptr();
         heap.hp = top;
@@ -1255,10 +1220,11 @@ impl NifEnvHeap {
         self.flush_env();
         let mut heap_frag = self.heap_frag.take();
         if let Some(fragment) = heap_frag.as_mut() {
-            fragment.take_over_owners(&mut self.off_heap, self.bin_vheap);
+            let owners = fragment.fragment_mut().take_owners();
+            debug_assert_eq!(owners.first, 0);
+            debug_assert_eq!(owners.overhead, 0);
+            *fragment.fragment_mut().owners_mut() = std::mem::take(&mut self.off_heap);
         }
-        self.off_heap = OffHeapLists::default();
-        self.bin_vheap = 0;
         let top = self.phony_heap.as_mut_ptr();
         self.hp = top;
         self.hp_end = top;
@@ -1313,22 +1279,16 @@ impl HeapAlloc for NifEnvHeap {
         Some(self.alloc_heap(words))
     }
 
-    fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
-        self.bin_vheap = self.bin_vheap.saturating_add((binary.len() / 8) as u64);
-    }
+    fn retain_binary(&mut self, _binary: Arc<RefcBinary>) {}
 
     fn link_bin_ref(
         &mut self,
         bin_ref: *mut u64,
-        writable: bool,
+        _writable: bool,
         overhead_words: u64,
         owner: Option<arinsal_alloc::raw::OwnedBinaryRef>,
     ) {
-        let head = if writable {
-            &mut self.off_heap.wrt_bins
-        } else {
-            &mut self.off_heap.off_heap_first
-        };
+        let head = &mut self.off_heap.first;
         store(bin_ref.wrapping_add(2), *head as u64);
         *head = bin_ref as usize;
         if let Some(owner) = owner {
@@ -1337,25 +1297,7 @@ impl HeapAlloc for NifEnvHeap {
         self.off_heap.overhead = self.off_heap.overhead.saturating_add(overhead_words);
     }
 
-    fn add_bin_vheap(&mut self, words: u64) {
-        self.bin_vheap = self.bin_vheap.saturating_add(words);
-    }
-
-    fn retain_writable_binary(&mut self, binary: Arc<WritableBinary>) {
-        self.bin_vheap = self
-            .bin_vheap
-            .saturating_add((binary.capacity() / 8) as u64);
-    }
-
-    fn retain_writable_binary_with_apparent_size(
-        &mut self,
-        _binary: Arc<WritableBinary>,
-        apparent_size_bits: usize,
-    ) {
-        self.bin_vheap = self
-            .bin_vheap
-            .saturating_add((apparent_size_bits.div_ceil(8) / 8) as u64);
-    }
+    fn add_bin_vheap(&mut self, _words: u64) {}
 
     fn update_writable_binary_overhead(
         &mut self,
@@ -1374,12 +1316,12 @@ impl HeapAlloc for NifEnvHeap {
     }
 
     fn link_node(&mut self, thing: *mut u64, node: Node) {
-        link_node_thing(&mut self.off_heap.off_heap_first, thing, node);
+        link_node_thing(&mut self.off_heap.first, thing, node);
     }
 
     fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
         link_magic_thing(
-            &mut self.off_heap.off_heap_first,
+            &mut self.off_heap.first,
             &mut self.off_heap.overhead,
             thing,
             owner,
@@ -1388,6 +1330,13 @@ impl HeapAlloc for NifEnvHeap {
 
     fn supports_magic(&self) -> bool {
         true
+    }
+}
+
+impl Drop for NifEnvHeap {
+    // Port of erts/emulator/beam/erl_nif.c (enif_clear_env), OTP-29.1.1.
+    fn drop(&mut self) {
+        crate::gc::release_off_heap_chain(self.off_heap.first);
     }
 }
 
@@ -1446,39 +1395,42 @@ impl FragmentMut<'_> {
     }
 
     /// The off-heap owners, for rebasing their chain after the words moved.
-    pub(crate) fn owners_mut(&mut self) -> &mut crate::heap::OffHeapLists {
+    pub(crate) fn owners_mut(&mut self) -> &mut ErlOffHeap {
         &mut self.fragment().off_heap
     }
 
-    pub(crate) fn take_owners(&mut self) -> (crate::heap::OffHeapLists, u64) {
-        let fragment = self.fragment();
-        (
-            std::mem::take(&mut fragment.off_heap),
-            std::mem::take(&mut fragment.bin_vheap),
-        )
+    pub(crate) fn take_owners(&mut self) -> ErlOffHeap {
+        std::mem::take(self.owners_mut())
     }
 
-    pub(crate) fn take_over_owners(
-        &mut self,
-        owners: &mut crate::heap::OffHeapLists,
-        bin_vheap: u64,
-    ) {
-        let fragment = self.fragment();
-        debug_assert_eq!(fragment.off_heap.off_heap_first, 0);
-        debug_assert_eq!(fragment.off_heap.wrt_bins, 0);
-        fragment.off_heap = std::mem::take(owners);
-        fragment.bin_vheap = bin_vheap;
+    /// Transfer the chain's off-heap lists and account for its used words.
+    // Port of erts/emulator/beam/erl_message.c:980-995 (erts_save_message_in_proc), OTP-29.1.1.
+    pub fn save_in_process(&mut self, heap: &mut crate::ProcessHeap) {
+        self.save_fragment_chain(heap);
+    }
+
+    pub(crate) fn save_fragment_chain(&mut self, heap: &mut crate::ProcessHeap) -> HeapFrag {
+        let mut fragment = HeapFrag::from_ptr(self.header.as_ptr()).expect("live fragment");
+        loop {
+            let mut view = FragmentMut {
+                header: NonNull::new(fragment.as_ptr()).expect("live fragment"),
+                _node: PhantomData,
+            };
+            heap.absorb_message_off_heap(view.take_owners());
+            heap.abi.mbuf_sz += fragment.used_size();
+            let Some(next) = HeapFrag::from_ptr(fragment.next()) else {
+                return fragment;
+            };
+            fragment = next;
+        }
     }
 
     /// Give up the data after it was copied out: the off-heap owners and virtual binary heap
     /// words go to the receiver, and the fragment is left empty in its node.
-    pub(crate) fn take_data(&mut self) -> (crate::heap::OffHeapLists, u64) {
+    pub(crate) fn take_data(&mut self) -> ErlOffHeap {
         let fragment = self.fragment();
         fragment.used_size = 0;
-        (
-            std::mem::take(&mut fragment.off_heap),
-            std::mem::take(&mut fragment.bin_vheap),
-        )
+        std::mem::take(&mut fragment.off_heap)
     }
 }
 
@@ -1494,25 +1446,17 @@ impl HeapAlloc for FragmentMut<'_> {
         Some(fragment_words_ptr(header).wrapping_add(at))
     }
 
-    fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
-        // Port of erts/emulator/beam/erl_message.h (OH_OVERHEAD), OTP-29.1.1.
-        let fragment = self.fragment();
-        fragment.bin_vheap = fragment.bin_vheap.saturating_add((binary.len() / 8) as u64);
-    }
+    fn retain_binary(&mut self, _binary: Arc<RefcBinary>) {}
 
     fn link_bin_ref(
         &mut self,
         bin_ref: *mut u64,
-        writable: bool,
+        _writable: bool,
         overhead_words: u64,
         owner: Option<arinsal_alloc::raw::OwnedBinaryRef>,
     ) {
         let owners = &mut self.fragment().off_heap;
-        let head = if writable {
-            &mut owners.wrt_bins
-        } else {
-            &mut owners.off_heap_first
-        };
+        let head = &mut owners.first;
         crate::heap::store(bin_ref.wrapping_add(2), *head as u64);
         *head = bin_ref as usize;
         if let Some(owner) = owner {
@@ -1521,29 +1465,7 @@ impl HeapAlloc for FragmentMut<'_> {
         owners.overhead = owners.overhead.saturating_add(overhead_words);
     }
 
-    fn add_bin_vheap(&mut self, words: u64) {
-        let fragment = self.fragment();
-        fragment.bin_vheap = fragment.bin_vheap.saturating_add(words);
-    }
-
-    fn retain_writable_binary(&mut self, binary: Arc<WritableBinary>) {
-        let fragment = self.fragment();
-        fragment.bin_vheap = fragment
-            .bin_vheap
-            .saturating_add((binary.capacity() / 8) as u64);
-    }
-
-    fn retain_writable_binary_with_apparent_size(
-        &mut self,
-        _binary: Arc<WritableBinary>,
-        apparent_size_bits: usize,
-    ) {
-        // Port of erl_bits.c (`build_writable_bitstring`), OTP-29.1.1.
-        let fragment = self.fragment();
-        fragment.bin_vheap = fragment
-            .bin_vheap
-            .saturating_add((apparent_size_bits.div_ceil(8) / 8) as u64);
-    }
+    fn add_bin_vheap(&mut self, _words: u64) {}
 
     fn update_writable_binary_overhead(
         &mut self,
@@ -1577,17 +1499,12 @@ impl HeapAlloc for FragmentMut<'_> {
     }
 
     fn link_node(&mut self, thing: *mut u64, node: Node) {
-        link_node_thing(&mut self.fragment().off_heap.off_heap_first, thing, node);
+        link_node_thing(&mut self.fragment().off_heap.first, thing, node);
     }
 
     fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
         let owners = &mut self.fragment().off_heap;
-        link_magic_thing(
-            &mut owners.off_heap_first,
-            &mut owners.overhead,
-            thing,
-            owner,
-        );
+        link_magic_thing(&mut owners.first, &mut owners.overhead, thing, owner);
     }
 
     fn supports_magic(&self) -> bool {
@@ -1609,6 +1526,14 @@ pub fn words_have_heap_reference(words: &[u64], is_area_pointer: impl FnMut(Term
 }
 
 impl MessageHeap {
+    /// Give up the heap-fragment chain.
+    pub fn into_fragment(self) -> NodeFragment {
+        match self {
+            Self::Heap(fragment) => fragment.into_fragment(),
+            Self::Node(fragment) => fragment,
+        }
+    }
+
     /// The first fragment of the message's data.
     pub fn fragment_mut(&mut self) -> FragmentMut<'_> {
         match self {
@@ -1702,6 +1627,16 @@ mod tests {
     use super::*;
     use crate::{TermBuilder, to_owned};
     use similar_asserts::assert_eq;
+
+    #[test]
+    fn signal_tag_distinguishes_external_messages_from_non_message_signals() {
+        assert!(!sigtag::is_signal(Term::NON_VALUE.word() as usize));
+        let term = Term::small(64).unwrap().word() as usize;
+        assert_eq!(sigtag::op(term), sigtag::OP_RECV_MARK);
+        assert!(!sigtag::is_signal(term));
+        let marker = sigtag::make_tag(sigtag::OP_RECV_MARK, sigtag::TYPE_UNDEFINED, 0);
+        assert!(sigtag::is_signal(marker));
+    }
 
     /// A value type with a host structure of one word, for the tests.
     #[derive(Debug, PartialEq)]

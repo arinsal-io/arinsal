@@ -17,7 +17,7 @@ use arinsal_term::{ErtsSignalPrivQueues, message::sigtag};
 
 use super::raw;
 use super::{
-    Iter, IterMut, NextField, NodePtr, OwnedSignal, RecvMarker, SignalHost, SignalNode, SignalQueue,
+    Iter, NextField, NodePtr, OwnedSignal, RecvMarker, SignalHost, SignalNode, SignalQueue,
 };
 
 /// The borrow the views of a process's middle queue hold: a zero-sized field of the process
@@ -106,15 +106,46 @@ impl<'a, T: SignalHost> SigContRef<'a, T> {
     pub fn front(&self) -> Option<&'a T> {
         OwnedSignal::value_of(raw::privq_cont::<T>(NonNull::from(self.qs)).cont?)
     }
+
+    /// Count private queue signals up to the ordinary GC size check's limits.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.h:2031 (erts_proc_sig_privqs_len), OTP-29.1.1.
+    pub fn private_queue_len(&self, max_sigs: usize, max_nmsigs: usize) -> Option<usize> {
+        let queue = raw::privq_cont::<T>(NonNull::from(self.qs));
+        let max_sigs = max_sigs as isize;
+        let mut len = self.qs.mq_len;
+        if len > max_sigs {
+            return None;
+        }
+        len += queue.mlenoffs;
+        let mut next = queue.nmsigs_next;
+        let mut nmsigs = 0;
+        while !next.is_null() {
+            let sig = raw::load_next(next).expect("nmsigs.next names a signal");
+            len += OwnedSignal::mlenoffs_of(sig) + 1;
+            nmsigs += 1;
+            if len > max_sigs || nmsigs > max_nmsigs {
+                return None;
+            }
+            next = OwnedSignal::specific_of(sig);
+        }
+        usize::try_from(len).ok()
+    }
 }
 
 impl<'a, T: SignalHost> SigCont<'a, T> {
     /// The middle queue of `qs`; `token` is the process's borrow of it, held for `'a`.
     #[inline(always)]
     pub fn new(qs: &mut ErtsSignalPrivQueues, token: &'a mut SigContToken) -> Self {
+        Self::from_bound(NonNull::from(qs), token)
+    }
+
+    pub(super) fn from_bound(
+        qs: NonNull<ErtsSignalPrivQueues>,
+        token: &'a mut SigContToken,
+    ) -> Self {
         let _ = token;
         Self {
-            qs: NonNull::from(qs),
+            qs,
             _queue: PhantomData,
         }
     }
@@ -606,11 +637,17 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
         }
     }
 
-    /// Signals first to last, mutably, for as long as the view's borrow.
-    pub fn into_iter_mut(self) -> IterMut<'a, T> {
-        IterMut {
-            node: self.q().cont,
-            _queue: PhantomData,
-        }
+    /// Signals first to last, lending the node's tag and value.
+    pub fn into_iter_mut(self) -> impl Iterator<Item = (usize, &'a mut T)> {
+        let mut next = self.q().cont;
+        std::iter::from_fn(move || {
+            while let Some(node) = next {
+                next = raw::load_next(raw::next_field(node));
+                if let Some(value) = OwnedSignal::value_mut_of(node) {
+                    return Some((OwnedSignal::tag_of(node), value));
+                }
+            }
+            None
+        })
     }
 }

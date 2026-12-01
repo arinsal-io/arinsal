@@ -514,41 +514,45 @@ pub(crate) fn handle_cla_exiting(
     send_cla_reply(ctx, node, Term::atom(arinsal_term::atoms::OK));
 }
 
-/// Handle a dirty literal-copy system task.
-// Port of erts/emulator/beam/erl_process.c:11144-11170 (`F_DIRTY_CHECK_CLA`), OTP-29.1.1.
+/// Check the active literal area in the `F_DIRTY_CHECK_CLA` phase.
+// Port of erts/emulator/beam/erl_process.c:11144-11170 (erts_execute_dirty_system_task), OTP-29.1.1.
+pub(crate) fn check_dirty_literal_area(process: &mut Process, area_id: u64) -> bool {
+    process
+        .persistent_terms()
+        .retired_area(area_id)
+        .is_some_and(|area| check_copy_literal_area_gc_need(process, &area).0)
+}
+
+/// Collect the active literal area and return the system task's reduction cost.
+// Port of erts/emulator/beam/beam_bif_load.c:1119 (erts_copy_literals_gc) and
+// erl_gc.c:1136 (erts_garbage_collect_literals), OTP-29.1.1.
 pub(crate) fn copy_literal_area(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
     area_id: u64,
-    request: Message,
-    how: arinsal_sched::LiteralCopyHow,
-    requester: arinsal_sched::Pid,
-) -> Result<(), VmError> {
+    fcalls: i32,
+) -> Result<i32, VmError> {
     let store = process.persistent_terms();
     let Some(area) = store.retired_area(area_id) else {
-        reply_literal_area_copy(ctx, request, requester, Term::atom(arinsal_term::atoms::OK));
-        return Ok(());
+        return Ok(0);
     };
-
-    // `check_gc` always reaches the dirty-scheduler scan; `need_gc` already scanned in `handle_cla`.
-    let has_roots = how == arinsal_sched::LiteralCopyHow::NeedGc
-        || check_copy_literal_area_gc_need(process, &area).0;
-    if has_roots {
-        let live_x = crate::process::switched_out_live(process);
-        let hibernated = process.hibernated();
-        let copied = rewrite_roots(process, live_x, std::slice::from_ref(&area))?;
-        process.heap.request_full_sweep();
-        process.force_gc_live(live_x);
-        if hibernated {
-            // Port of erts/emulator/beam/erl_gc.c:1387 (`erts_garbage_collect_literals`), OTP-29.1.1.
-            process.garbage_collect_hibernate(live_x);
-        }
-        store.acknowledge_copied(area_id, u64::from(copied));
-    } else {
-        store.acknowledge_copied(area_id, 0);
+    let hibernated = process.hibernated();
+    let literal_words = area.used_words();
+    if process.prepare_literal_gc(literal_words, hibernated) {
+        return Ok(10);
     }
-    reply_literal_area_copy(ctx, request, requester, Term::atom(arinsal_term::atoms::OK));
-    Ok(())
+    let live_x = crate::process::switched_out_live(process);
+    let stats = process.collect_arg_reg_with_fcalls(live_x, &mut [], 0, fcalls);
+    if process.erts_c_p_state_exiting() {
+        return Ok(0);
+    }
+    let literal_reds = arinsal_term::gc_cost(process.heap.used_words() + literal_words, 0);
+    let copied = rewrite_roots(process, live_x, std::slice::from_ref(&area))?;
+    let mut reds = i64::from(stats.reductions) + i64::from(literal_reds);
+    if hibernated {
+        reds += i64::from(process.garbage_collect_hibernate(live_x).reductions);
+    }
+    store.acknowledge_copied(area_id, u64::from(copied));
+    Ok(reds.min(i64::from(i32::MAX)) as i32)
 }
 
 // Return whether the scan found a literal root and the reductions charged by erts.
@@ -606,9 +610,8 @@ fn check_copy_literal_area_gc_need(process: &mut Process, area: &RetiredArea) ->
     if found {
         return (true, literal_scan_reds(scanned));
     }
-    let (found, words) = process
-        .heap
-        .copy_literal_message_fragments_reference(|term| area.contains(term));
+    let (found, words) =
+        process.copy_literal_message_fragments_reference(|term| area.contains(term));
     scanned = scanned.saturating_add(words);
     if found {
         return (true, literal_scan_reds(scanned));
@@ -623,9 +626,8 @@ fn check_copy_literal_area_gc_need(process: &mut Process, area: &RetiredArea) ->
         return (true, literal_scan_reds(scanned));
     }
     if let Some(result) = process
-        .cold
+        .persistent_get_all
         .as_ref()
-        .and_then(|cold| cold.persistent_get_all.as_ref())
         .map(|state| state.result)
     {
         scanned = scanned.saturating_add(1);
@@ -692,10 +694,11 @@ pub(crate) fn reply_literal_area_copy(
     request: Message,
     requester: arinsal_sched::Pid,
     result: Term,
-) {
+) -> i32 {
     // A reply to an exited requester is dropped, like any message to a dead process.
     match ctx.send(requester, request.literal_copy_reply(result)) {
-        Ok(()) | Err(arinsal_sched::Error::NoProcess) => {}
+        Ok(()) => 1,
+        Err(arinsal_sched::Error::NoProcess) => 0,
         Err(error) => panic!("literal-copy reply has no send error except NoProcess: {error}"),
     }
 }
@@ -1169,20 +1172,15 @@ pub(crate) fn wake_literal_collector(
 // Port of erts/emulator/beam/erl_bif_persistent.c:324 (persistent_term_get_0)
 // and :831 (do_get_all), OTP-29.1.1.
 fn get_all_step(process: &mut Process) -> Result<Term, VmError> {
-    if process
-        .cold
-        .as_ref()
-        .is_none_or(|cold| cold.persistent_get_all.is_none())
-    {
+    if process.persistent_get_all.is_none() {
         let snapshot = process.persistent_terms().snapshot();
         let remaining = snapshot.len();
-        process.cold_mut().persistent_get_all =
-            Some(Box::new(crate::proc_create::PersistentGetAll {
-                snapshot,
-                cursor: 0,
-                remaining,
-                result: Term::NIL,
-            }));
+        process.persistent_get_all = Some(Box::new(crate::proc_create::PersistentGetAll {
+            snapshot,
+            cursor: 0,
+            remaining,
+            result: Term::NIL,
+        }));
     }
 
     // OTP's BIF chunk size is `ERTS_BIF_REDS_LEFT(c_p)`, which is also how
@@ -1191,9 +1189,8 @@ fn get_all_step(process: &mut Process) -> Result<Term, VmError> {
     let mut copied = 0_usize;
     loop {
         let (remaining, next_entry, tail) = process
-            .cold
+            .persistent_get_all
             .as_ref()
-            .and_then(|cold| cold.persistent_get_all.as_ref())
             .map(|state| {
                 (
                     state.remaining,
@@ -1226,25 +1223,22 @@ fn get_all_step(process: &mut Process) -> Result<Term, VmError> {
         match result {
             Ok(list) => {
                 process
-                    .cold_mut()
                     .persistent_get_all
                     .as_mut()
                     .expect("persistent get/0 continuation remains live")
                     .result = list;
             }
             Err(error) => {
-                process.cold_mut().persistent_get_all = None;
+                process.persistent_get_all = None;
                 return Err(error);
             }
         }
         process
-            .cold_mut()
             .persistent_get_all
             .as_mut()
             .expect("persistent get/0 continuation remains live")
             .cursor = next_cursor;
         process
-            .cold_mut()
             .persistent_get_all
             .as_mut()
             .expect("persistent get/0 continuation remains live")
@@ -1253,13 +1247,11 @@ fn get_all_step(process: &mut Process) -> Result<Term, VmError> {
     }
 
     let done = process
-        .cold
+        .persistent_get_all
         .as_ref()
-        .and_then(|cold| cold.persistent_get_all.as_ref())
         .is_some_and(|state| state.remaining == 0);
     if done {
         let state = process
-            .cold_mut()
             .persistent_get_all
             .take()
             .expect("persistent get/0 continuation remains live");
@@ -3156,7 +3148,7 @@ fn system_flag(
         "trace_control_word" => trace_control_word(process, args[1]),
         "sequential_tracer" => crate::seq_trace::set_system_tracer(process, args[1]),
         "reset_seq_trace" => {
-            crate::seq_trace::clear_all();
+            crate::seq_trace::clear_all(esdp);
             Ok(Term::atom(arinsal_term::atoms::TRUE))
         }
         "scheduler_wall_time" => {
@@ -3186,20 +3178,20 @@ fn system_flag(
             // Port of erts/emulator/beam/bif.c:5284 and
             // erts/emulator/beam/erl_cpu_topology.c:714, OTP-29.1.1.
             warn_deprecated_scheduler_bind(process);
-            crate::natives::erl_cpu_topology::bind_schedulers(process, args)
+            crate::natives::erl_cpu_topology::bind_schedulers(process, args[1])
         }
         "cpu_topology" => {
             // Port of erts/emulator/beam/bif.c:5276 and
             // erts/emulator/beam/erl_cpu_topology.c:1348, OTP-29.1.1.
             warn_deprecated_cpu_topology(process);
-            crate::natives::erl_cpu_topology::set_cpu_topology(process, args[1], "set_cpu_topology")
+            crate::natives::erl_cpu_topology::set_cpu_topology(process, args[1])
         }
         "internal_cpu_topology" => {
             // Port of erts/emulator/beam/bif.c:5272 and
             // erts/emulator/beam/erl_cpu_topology.c:1348, OTP-29.1.1.
-            crate::natives::erl_cpu_topology::set_cpu_topology(process, args[1], "system_flag")
+            crate::natives::erl_cpu_topology::set_cpu_topology(process, args[1])
         }
-        "erts_alloc" => erts_alloc_flag(process, args[1]),
+        "erts_alloc" => erts_alloc_flag(args[1]),
         "system_logger" => set_system_logger(process, args[1]),
         _ => Err(badarg()),
     }
@@ -3685,51 +3677,11 @@ fn warn_deprecated_cpu_topology(process: &mut Process) {
     );
 }
 
-pub(crate) fn bif_error_for(
-    _process: &mut Process,
-    function: &str,
-    args: &[Term],
-    reason: &str,
-) -> VmError {
-    let mut trap = crate::exceptions::Trap::error(crate::atom_cache::put(reason));
-    trap.top = Some(crate::stacktrace::TopFrame::Bif {
-        module: global_atoms().intern("erlang").expect("built-in atom"),
-        function: global_atoms().intern(function).expect("system BIF atom"),
-        args: match crate::stacktrace::BifArgs::from_terms(args) {
-            Ok(args) => args,
-            Err(error) => return error,
-        },
-        info: crate::stacktrace::BifErrorInfo::Plain,
-    });
-    VmError::Trap(trap)
-}
-
-pub(crate) fn bif_error(
-    process: &mut Process,
-    function: &str,
-    args: &[Term],
-    reason: &str,
-) -> VmError {
-    bif_error_for(process, function, args, reason)
-}
-
 // Port of erts/emulator/beam/erl_alloc.c:3445 (`erts_alloc_set_dyn_param`), OTP-29.1.1.
-fn erts_alloc_flag(process: &mut Process, value: Term) -> Result<Term, VmError> {
-    let owned = arinsal_term::to_owned(value).map_err(|_| {
-        bif_error_for(
-            process,
-            "system_flag",
-            &[crate::atom_cache::put("erts_alloc"), value],
-            "badarg",
-        )
-    })?;
+fn erts_alloc_flag(value: Term) -> Result<Term, VmError> {
+    let owned = arinsal_term::to_owned(value).map_err(|_| badarg())?;
     let arinsal_etf::OwnedTerm::Tuple(ref items) = owned else {
-        return Err(bif_error_for(
-            process,
-            "system_flag",
-            &[crate::atom_cache::put("erts_alloc"), value],
-            "badarg",
-        ));
+        return Err(badarg());
     };
     let [
         arinsal_etf::OwnedTerm::Atom(allocator),
@@ -3737,12 +3689,7 @@ fn erts_alloc_flag(process: &mut Process, value: Term) -> Result<Term, VmError> 
         integer,
     ] = items.as_slice()
     else {
-        return Err(bif_error_for(
-            process,
-            "system_flag",
-            &[crate::atom_cache::put("erts_alloc"), value],
-            "badarg",
-        ));
+        return Err(badarg());
     };
     let amount = match integer {
         arinsal_etf::OwnedTerm::Int(amount) => u64::try_from(*amount).ok(),
@@ -3750,12 +3697,7 @@ fn erts_alloc_flag(process: &mut Process, value: Term) -> Result<Term, VmError> 
         _ => None,
     };
     let Some(amount) = amount else {
-        return Err(bif_error_for(
-            process,
-            "system_flag",
-            &[crate::atom_cache::put("erts_alloc"), value],
-            "badarg",
-        ));
+        return Err(badarg());
     };
     const ALLOCATORS: &[&str] = &[
         "temp_alloc",
@@ -3772,12 +3714,7 @@ fn erts_alloc_flag(process: &mut Process, value: Term) -> Result<Term, VmError> 
         "test_alloc",
     ];
     if !ALLOCATORS.contains(&allocator.as_str()) {
-        return Err(bif_error_for(
-            process,
-            "system_flag",
-            &[crate::atom_cache::put("erts_alloc"), value],
-            "badarg",
-        ));
+        return Err(badarg());
     }
     // Only alloc_util allocators accept dynamic parameters, and only `sbct`.
     // Port of erts/emulator/beam/erl_alloc.c:3445 (`erts_alloc_set_dyn_param`), OTP-29.1.1.
@@ -4731,7 +4668,7 @@ fn rewrite_roots(
     }
     let depth = process.heap.stack_words();
     for index in 0..depth {
-        let Some(term) = process.heap.stack_get(index) else {
+        let Some(term) = process.stack_get(index) else {
             continue;
         };
         let (term, did) = rewrite_root(process, term, areas, &mut shared_copy, &mut frag_index)?;
@@ -4754,15 +4691,13 @@ fn rewrite_roots(
         }
     }
     if let Some(result) = process
-        .cold
+        .persistent_get_all
         .as_ref()
-        .and_then(|cold| cold.persistent_get_all.as_ref())
         .map(|state| state.result)
     {
         let (updated, did) =
             rewrite_root(process, result, areas, &mut shared_copy, &mut frag_index)?;
         process
-            .cold_mut()
             .persistent_get_all
             .as_mut()
             .expect("persistent get/0 continuation remains live")
@@ -4827,7 +4762,16 @@ fn references_retired_from_roots(
         if areas.iter().any(|area| area.contains(term)) {
             return true;
         }
-        if !process.heap.owns_term_indexed(term, index) {
+        if !process.heap.owns_term_indexed(term, index)
+            && !arinsal_term::GcMessageQueue::for_each_saved_fragment(
+                &process.inbox,
+                &process.heap,
+                &mut |words| {
+                    let start = words.as_ptr() as usize;
+                    (start..start + std::mem::size_of_val(words)).contains(&addr)
+                },
+            )
+        {
             continue;
         }
         push_children(term, &mut stack);

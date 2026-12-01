@@ -15,7 +15,7 @@ use arinsal_term::ERTS_STC_FLG_SHADOW_PROC;
 /// `p->next` of a dirty shadow process `p` (`p->static_flags & ERTS_STC_FLG_SHADOW_PROC`), or
 /// `None` for a real process.
 pub(crate) fn shadow_next(p: &Process) -> Option<crate::raw::dirty_shadow::ProcessLink> {
-    p.cold.as_ref()?.next
+    p.next
 }
 
 /// A dirty scheduler's `dirty_shadow_process`.
@@ -28,7 +28,6 @@ pub(crate) fn erts_init_dirty_shadow_proc(
 ) -> Box<Process> {
     let mut sproc = Box::new(Process::new(runtime));
     sproc.heap = ProcessHeap::empty_dirty_shadow();
-    sproc.cold_mut().next = None;
     sproc
 }
 
@@ -46,7 +45,7 @@ pub(crate) fn erts_make_dirty_shadow_proc(esdp: &SchedulerData, c_p: &mut Proces
         .take()
         .expect("a dirty scheduler has its dirty shadow process");
     debug_assert!(is_dirty_shadow_proc(&sproc));
-    sproc.cold_mut().next = Some(crate::raw::dirty_shadow::ProcessLink::from_mut(c_p));
+    sproc.next = Some(crate::raw::dirty_shadow::ProcessLink::from_mut(c_p));
     sproc.runtime = c_p.runtime;
     erts_cache_dirty_shadow_proc(&mut sproc, c_p);
     sproc

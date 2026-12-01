@@ -2,9 +2,17 @@
 //!
 //! Port of erts/emulator/beam/erl_proc_sig_queue.c (`erts_proc_sig_send_monitor_down`), OTP-29.1.1.
 
-use super::NodePtr;
+use super::{
+    InlineReference, MonitorData, MonitorDataExtended, MonitorDataHeap, MonitorDataPart,
+    MonitorDataTagged, MonitorSuspend, NodeHandle, NodePtr, node_flag, node_type,
+};
+use arinsal_alloc::typed::ErtsAlcType;
+use arinsal_term::Term;
+use arinsal_term::message::{HeapFragmentTerm, InlineHeapAlloc, InlineHeapOwners};
+use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 pub(super) fn init_unlink_op(
     block: &mut arinsal_alloc::typed::AllocBlock,
@@ -94,136 +102,442 @@ pub(super) fn external_link_key(key: u64) -> arinsal_term::Term {
     unsafe { arinsal_term::Term::from_raw_bits(key) }
 }
 
-type MonitorOwners<I, O, S> = (
-    arinsal_alloc::typed::FixAllocArc<super::MonitorData<I, O, S>>,
-    arinsal_alloc::typed::FixAllocArc<super::MonitorData<I, O, S>>,
-);
+// Port of erts/emulator/beam/erl_monitor_link.c (ml_cmp_keys), OTP-29.1.1.
+#[inline]
+pub(super) fn compare_ref_keys(left: Term, right: Term) -> std::cmp::Ordering {
+    // SAFETY: monitor-tree keys which are not immediate are live ordinary, PID, or
+    // external references, owned by the node or the lookup caller.
+    unsafe { arinsal_term::raw::compare_monitor_ref_keys(left, right) }
+}
 
-/// Allocate the monitor's fixed block, then initialize both halves and its reference words in
-/// that block, as `erts_monitor_create` does.
+/// Allocate the selected monitor representation and initialize its embedded halves.
 // Port of erts/emulator/beam/erl_monitor_link.c:856 (`erts_monitor_create`), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn create_monitor_pair<I: super::MonitorDataPart, O: super::MonitorDataPart, S>(
+pub(super) fn create_monitor<I: MonitorDataPart, O: MonitorDataPart, S>(
     allocator_ix: usize,
-    reference: u64,
-    pid_ref_creator: Option<arinsal_term::Term>,
-    origin_other: arinsal_term::Term,
-    target_other: arinsal_term::Term,
+    reference: super::MonitorReference,
+    mut orgn: Term,
+    mut trgt: Term,
     origin_flags: u32,
     target_flags: u32,
-    origin_offset: u16,
-    target_offset: u16,
-    origin_key_offset: u16,
-    target_key_offset: u16,
-    info: I,
-    origin_state: O,
-) -> Result<MonitorOwners<I, O, S>, arinsal_alloc::alloc_util::AllocError> {
-    use arinsal_alloc::typed::{ErtsAlcType, FixAllocArc};
+    info: crate::proc_create::MonitorInfo,
+    state: crate::proc_create::OriginMonitor,
+) -> (NodePtr, Option<NodePtr>) {
+    type Data<I, O, S> = MonitorData<I, O, S>;
+    type Extended<I, O, S> = MonitorDataExtended<I, O, S>;
+    use std::mem::{offset_of, size_of};
 
-    type Data<I, O, S> = super::MonitorData<I, O, S>;
-    if std::mem::align_of::<Data<I, O, S>>() > std::mem::align_of::<u64>() {
-        return Err(arinsal_alloc::alloc_util::AllocError::OutOfBounds);
-    }
-    let size = std::mem::size_of::<Data<I, O, S>>();
-    let payload =
-        arinsal_alloc::typed::fix_alloc_payload_at(allocator_ix, ErtsAlcType::MONITOR, size)?;
-    let data = NonNull::new(payload.cast::<Data<I, O, S>>())
-        .ok_or(arinsal_alloc::alloc_util::AllocError::InvalidAllocation)?;
-    let pointer = data.as_ptr();
-    // SAFETY: the fixed allocator returned aligned storage for exactly `Data`; each field is
-    // written once before any typed owner or reference to the initialized object is created.
-    unsafe {
-        let origin = std::ptr::addr_of_mut!((*pointer).origin).cast::<super::MonLnkNode>();
-        write_node(
-            origin,
-            origin_other,
-            origin_offset,
-            origin_key_offset,
-            origin_flags,
-        );
-        let target = std::ptr::addr_of_mut!((*pointer).target).cast::<super::MonLnkNode>();
-        write_node(
-            target,
-            target_other,
-            target_offset,
-            target_key_offset,
-            target_flags,
-        );
-        write_inline_reference(
-            std::ptr::addr_of_mut!((*pointer).reference),
-            reference,
-            pid_ref_creator,
-        );
-        std::ptr::addr_of_mut!((*pointer).reference_count)
-            .write(std::sync::atomic::AtomicU32::new(2));
-        std::ptr::addr_of_mut!((*pointer).info).write(std::mem::ManuallyDrop::new(info));
-        std::ptr::addr_of_mut!((*pointer).origin_state).write(std::cell::UnsafeCell::new(
-            std::mem::ManuallyDrop::new(origin_state),
-        ));
-        std::ptr::addr_of_mut!((*pointer)._signal).write(std::marker::PhantomData);
+    let kind = origin_flags & node_flag::TYPE_MASK;
+    let mut name = info.port_name.map_or_else(
+        || {
+            info.name
+                .as_deref()
+                .map_or(Term::NIL, crate::atom_cache::put)
+        },
+        Term::atom,
+    );
+    let mut dist = None;
+    match (info.dist_target, info.dist_origin) {
+        (Some(remote), None) => {
+            trgt = remote.target;
+            name = remote.reply_tag.unwrap_or(name);
+            dist = Some(remote.dist);
+        }
+        (None, Some(remote)) => {
+            orgn = remote.watcher;
+            dist = Some(remote.dist);
+        }
+        (None, None) => match state {
+            crate::proc_create::OriginMonitor::Port { port_id, .. } => {
+                trgt = port_id.unwrap_or(Term::atom(arinsal_term::atoms::UNDEFINED));
+            }
+            crate::proc_create::OriginMonitor::DistPort { object } => trgt = object,
+            _ => {}
+        },
+        _ => unreachable!("one external endpoint per monitor"),
     }
 
-    // SAFETY: both owners correspond to one of the two references initialized in `refc` above.
-    let origin_owner = unsafe { FixAllocArc::from_raw(data) };
-    // SAFETY: the second initialized reference to this same live MONITOR block is transferred.
-    let target_owner = unsafe { FixAllocArc::from_raw(data) };
-    Ok((origin_owner, target_owner))
-}
-
-/// Write the full ordinary reference thing in the monitor's trailing inline heap.
-// Port of erts/emulator/beam/erl_monitor_link.c:856 (`erts_monitor_create`) and
-// erl_term.h (`ERTS_REF_THING_HEADER`, `ERTS_ORDINARY_REF_MARKER`), OTP-29.1.1.
-fn write_inline_reference(
-    reference: *mut super::InlineReference,
-    id: u64,
-    pid_ref_creator: Option<arinsal_term::Term>,
-) {
-    let words = arinsal_sched::unique::ordinary_ref_words(id);
-    // write_pid_ref_thing: `num[3] = pid & 0xffffffff`, `num[4] = pid >> 32`, under
-    // ERTS_PID_REF_THING_HEADER (one more word than ERTS_REF_THING_HEADER).
-    let (header, pid) = match pid_ref_creator {
-        Some(pid) => (
-            (3 << 6) | 0x10,
-            [pid.word() as u32, (pid.word() >> 32) as u32],
-        ),
-        None => ((2 << 6) | 0x10, [0, 0]),
-    };
-    // SAFETY: `reference` names the uninitialized inline-reference field in the live MONITOR
-    // block; the header, marker, number and pid words are each initialized exactly once.
-    unsafe {
-        std::ptr::addr_of_mut!((*reference).pid).write(pid);
-        std::ptr::addr_of_mut!((*reference).header).write(header);
-        std::ptr::addr_of_mut!((*reference).marker).write(u32::MAX);
-        let numbers = std::ptr::addr_of_mut!((*reference).numbers.0).cast::<u8>();
-        for (word_index, word) in words.into_iter().enumerate() {
-            for (byte_index, byte) in word.to_ne_bytes().into_iter().enumerate() {
-                numbers.add(word_index * 4 + byte_index).write(byte);
+    let tagged = origin_flags & node_flag::TAG != 0;
+    let pending = origin_flags & node_flag::SPAWN_PENDING != 0;
+    let alias = kind == node_type::MONITOR_ALIAS;
+    let suspend = kind == node_type::MONITOR_SUSPEND;
+    let pid_key = matches!(
+        kind,
+        node_type::MONITOR_SUSPEND | node_type::MONITOR_NODE | node_type::MONITOR_NODES
+    );
+    let reference = reference.term;
+    let terms = [reference, trgt, orgn];
+    let reserved = usize::from(pending) * EXTERNAL_PID_HEAP_SIZE;
+    let (allocation_type, size, terms_words) = match kind {
+        node_type::MONITOR_PROC | node_type::MONITOR_PORT | node_type::MONITOR_TIME_OFFSET
+            if origin_flags & node_flag::NAME == 0 =>
+        {
+            if tagged {
+                (
+                    ErtsAlcType::MONITOR_TAG,
+                    size_of::<MonitorDataTagged<I, O, S>>(),
+                    [0; 3],
+                )
+            } else {
+                (
+                    ErtsAlcType::MONITOR,
+                    size_of::<MonitorDataHeap<I, O, S>>(),
+                    [0; 3],
+                )
             }
         }
+        node_type::MONITOR_ALIAS => (ErtsAlcType::ALIAS, size_of::<Data<I, O, S>>(), [0; 3]),
+        node_type::MONITOR_SUSPEND => (
+            ErtsAlcType::MONITOR_SUSPEND,
+            size_of::<MonitorSuspend<I, O, S>>(),
+            [0; 3],
+        ),
+        _ => {
+            let words = terms.map(arinsal_term::size_object);
+            let size = size_of::<Extended<I, O, S>>()
+                + (usize::from(tagged) + reserved + words.iter().sum::<usize>()) * size_of::<u64>();
+            (ErtsAlcType::MONITOR_EXT, size, words)
+        }
+    };
+    let ext = allocation_type == ErtsAlcType::MONITOR_EXT;
+    let payload = arinsal_alloc::typed::erts_alloc_fnf_at(allocator_ix, allocation_type, size)
+        .unwrap_or_else(|_| arinsal_alloc::typed::erts_alloc_enomem(allocation_type, size));
+    let pointer = payload.cast::<Data<I, O, S>>().as_ptr();
+    let target_offset = offset_of!(Data<I, O, S>, u);
+    let ref_offset = offset_of!(Data<I, O, S>, reference);
+    let other_offset = offset_of!(super::MonLnkNode, other);
+
+    // SAFETY: the selected allocator returned aligned storage for this representation
+    // and its trailing words. The headers, terms and nodes are initialized before either
+    // half becomes observable. The alias union contains reference words in place of its target.
+    unsafe {
+        let origin = std::ptr::addr_of_mut!((*pointer).origin).cast::<super::MonLnkNode>();
+        let target = std::ptr::addr_of_mut!((*pointer).u).cast::<super::MonLnkNode>();
+        let [reference, trgt, orgn] = if ext {
+            let extended = pointer.cast::<Extended<I, O, S>>();
+            let heap = std::ptr::addr_of_mut!((*extended).heap).cast::<MaybeUninit<u64>>();
+            if let Some(tag) = info.tag {
+                heap.cast::<HeapFragmentTerm>()
+                    .write(HeapFragmentTerm::new(tag));
+            }
+            let terms_start = heap.add(usize::from(tagged) + reserved);
+            let words = std::slice::from_raw_parts_mut(terms_start, terms_words.iter().sum());
+            let mut owners = InlineHeapOwners::new();
+            let mut heap = InlineHeapAlloc::new(words, &mut owners);
+            let copied = std::array::from_fn(|i| {
+                arinsal_term::copy_struct(terms[i], &mut heap, terms_words[i])
+                    .expect("monitor term size")
+            });
+            std::ptr::addr_of_mut!((*extended).name).write(HeapFragmentTerm::new(name));
+            std::ptr::addr_of_mut!((*extended).off_heap)
+                .write(UnsafeCell::new(owners.take_monitor_off_heap_head()));
+            std::ptr::addr_of_mut!((*extended).dist).write(dist);
+            copied
+        } else if suspend {
+            let suspend = pointer.cast::<MonitorSuspend<I, O, S>>();
+            std::ptr::addr_of_mut!((*suspend).next).write(UnsafeCell::new(None));
+            std::ptr::addr_of_mut!((*suspend).state).write(AtomicUsize::new(0));
+            [Term::NIL, trgt, orgn]
+        } else {
+            let heap = if alias {
+                target.cast::<InlineReference>()
+            } else if let Some(tag) = info.tag {
+                let tagged = pointer.cast::<MonitorDataTagged<I, O, S>>();
+                std::ptr::addr_of_mut!((*tagged).tag).write(HeapFragmentTerm::new(tag));
+                std::ptr::addr_of_mut!((*tagged).ref_heap)
+            } else {
+                std::ptr::addr_of_mut!((*pointer.cast::<MonitorDataHeap<I, O, S>>()).ref_heap)
+            };
+            let source = reference.raw_ptr();
+            let words = 1 + (*source >> 6) as usize;
+            std::ptr::copy_nonoverlapping(source, heap.cast::<u64>(), words);
+            [boxed_reference(heap), if alias { orgn } else { trgt }, orgn]
+        };
+        origin.write(super::MonLnkNode::new(
+            trgt,
+            0,
+            if pid_key { other_offset } else { ref_offset },
+            origin_flags,
+        ));
+        if !alias {
+            target.write(super::MonLnkNode::new(
+                orgn,
+                target_offset,
+                if pid_key {
+                    other_offset
+                } else {
+                    ref_offset - target_offset
+                },
+                target_flags,
+            ));
+        }
+        std::ptr::addr_of_mut!((*pointer).reference).write(reference);
+        std::ptr::addr_of_mut!((*pointer).reference_count).write(AtomicU32::new(if alias {
+            1
+        } else {
+            2
+        }));
+        (
+            NonNull::new_unchecked(origin),
+            (!alias).then(|| NonNull::new_unchecked(target)),
+        )
     }
 }
 
-fn write_node(
-    node: *mut super::MonLnkNode,
-    other: arinsal_term::Term,
-    offset: u16,
-    key_offset: u16,
-    flags: u32,
-) {
-    // SAFETY: the caller passes a node field in the not-yet-initialized monitor allocation.
+pub(super) const EXTERNAL_PID_HEAP_SIZE: usize = 4;
+
+/// The ordinary or PID reference thing copied into the monitor's inline heap.
+// Port of erts/emulator/beam/erl_monitor_link.c:856 (`erts_monitor_create`) and
+// erl_term.h (`ERTS_REF_THING_HEADER`, `ERTS_ORDINARY_REF_MARKER`), OTP-29.1.1.
+impl InlineReference {
+    /// Decode the numeric driver monitor handle into its inline ordinary reference.
+    pub(crate) fn ordinary(id: u64) -> Self {
+        Self {
+            header: (2 << 6) | 0x10,
+            marker: u32::MAX,
+            numbers: arinsal_sched::unique::ordinary_ref_words(id),
+            pid: [0; 2],
+        }
+    }
+
+    /// The reference term borrowing this inline storage.
+    pub(crate) fn term(&self) -> Term {
+        boxed_reference(self)
+    }
+}
+
+fn boxed_reference(reference: *const InlineReference) -> Term {
+    // SAFETY: the caller provides an initialized, word-aligned reference thing living
+    // as long as the returned term is used.
+    unsafe { Term::from_raw_bits(reference as u64 | 2) }
+}
+
+pub(super) fn monitor_data<'a, I: MonitorDataPart, O: MonitorDataPart, S>(
+    node: NodePtr,
+) -> &'a MonitorData<I, O, S> {
+    let data = super::node_to_main(node).cast::<MonitorData<I, O, S>>();
+    // SAFETY: the live half keeps the whole initialized data allocation alive.
+    unsafe { data.as_ref() }
+}
+
+pub(super) fn target_node<I: MonitorDataPart, O: MonitorDataPart, S>(
+    data: &MonitorData<I, O, S>,
+) -> NodePtr {
+    NonNull::from(&data.u).cast()
+}
+
+pub(super) fn clear_monitor_signal_header(node: NodePtr) {
+    // SAFETY: the dequeued half is exclusively owned by the signal handler.
     unsafe {
-        std::ptr::addr_of_mut!((*node).node).write(super::NodeLinks {
+        std::ptr::addr_of_mut!((*node.as_ptr()).node).write(super::NodeLinks {
             tree: super::TreeLinks {
                 parent: 0,
                 right: None,
                 left: None,
             },
         });
-        std::ptr::addr_of_mut!((*node).other).write(other);
-        std::ptr::addr_of_mut!((*node).offset).write(offset);
-        std::ptr::addr_of_mut!((*node).key_offset).write(key_offset);
-        std::ptr::addr_of_mut!((*node).flags).write(flags);
     }
+}
+
+pub(super) fn monitor_alloc_type(flags: u32) -> ErtsAlcType {
+    match flags & node_flag::TYPE_MASK {
+        node_type::MONITOR_ALIAS => ErtsAlcType::ALIAS,
+        node_type::MONITOR_SUSPEND => ErtsAlcType::MONITOR_SUSPEND,
+        _ if flags & node_flag::EXTENDED != 0 => ErtsAlcType::MONITOR_EXT,
+        _ if flags & node_flag::TAG != 0 => ErtsAlcType::MONITOR_TAG,
+        _ => ErtsAlcType::MONITOR,
+    }
+}
+
+// Port of erts/emulator/beam/erl_monitor_link.h (erts_monitor_release, erts_monitor_release_both)
+// and erl_monitor_link.c (erts_monitor_destroy__), OTP-29.1.1.
+pub(super) fn release_monitor<I: MonitorDataPart, O: MonitorDataPart, S>(
+    node: NodePtr,
+    count: u32,
+) {
+    let data = super::node_to_main(node).cast::<MonitorData<I, O, S>>();
+    // SAFETY: owns count live references to this allocation. The last release has
+    // exclusive access to both nodes and their storage.
+    let old_count = unsafe { data.as_ref() }
+        .reference_count
+        .fetch_sub(count, Ordering::AcqRel);
+    debug_assert!(old_count >= count);
+    if old_count != count {
+        return;
+    }
+    let flags = super::node_flags(data.cast());
+    let allocation_type = monitor_alloc_type(flags);
+    // SAFETY: only the last owner reaches this block. Storage is initialized according
+    // to the type and flags written by create_monitor, retained on both halves.
+    unsafe {
+        match allocation_type {
+            ErtsAlcType::MONITOR_TAG => {
+                let tagged = data.cast::<MonitorDataTagged<I, O, S>>().as_ptr();
+                std::ptr::addr_of_mut!((*tagged).tag).drop_in_place();
+            }
+            ErtsAlcType::MONITOR_EXT => {
+                let ext = data.cast::<MonitorDataExtended<I, O, S>>().as_ptr();
+                if flags & node_flag::TAG != 0 {
+                    std::ptr::addr_of_mut!((*ext).heap)
+                        .cast::<HeapFragmentTerm>()
+                        .drop_in_place();
+                }
+                drop(InlineHeapOwners::from_monitor_off_heap_head(
+                    *(*ext).off_heap.get(),
+                ));
+                std::ptr::addr_of_mut!((*ext).dist).drop_in_place();
+                std::ptr::addr_of_mut!((*ext).name).drop_in_place();
+            }
+            _ => {}
+        }
+    }
+    arinsal_alloc::typed::erts_free(allocation_type, data.cast());
+}
+
+pub(super) fn monitor_ext<'a, I: MonitorDataPart, O: MonitorDataPart, S>(
+    node: NodePtr,
+) -> &'a MonitorDataExtended<I, O, S> {
+    let data = super::node_to_main(node).cast::<MonitorDataExtended<I, O, S>>();
+    // SAFETY: the live half's kind and flags select the extended representation.
+    unsafe { data.as_ref() }
+}
+
+pub(super) fn monitor_tag<'a, I: MonitorDataPart, O: MonitorDataPart, S>(
+    node: NodePtr,
+    flags: u32,
+) -> &'a HeapFragmentTerm {
+    let ptr = super::node_to_main(node);
+    // SAFETY: a live tagged monitor has an initialized tag word in its selected allocation.
+    unsafe {
+        if flags & node_flag::EXTENDED != 0 {
+            let ext = ptr.cast::<MonitorDataExtended<I, O, S>>().as_ptr();
+            &*std::ptr::addr_of!((*ext).heap).cast::<HeapFragmentTerm>()
+        } else {
+            let tagged = ptr.cast::<MonitorDataTagged<I, O, S>>().as_ptr();
+            &*std::ptr::addr_of!((*tagged).tag)
+        }
+    }
+}
+
+pub(crate) fn suspend_state<'a>(monitor: NonNull<super::ProcessSuspendMonitor>) -> &'a AtomicUsize {
+    // SAFETY: the caller holds a live suspend half or the pending suspend reference.
+    unsafe { &monitor.as_ref().state }
+}
+
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_suspend), OTP-29.1.1.
+pub(crate) fn push_pending_suspend(
+    head: &mut Option<NonNull<super::ProcessSuspendMonitor>>,
+    monitor: NonNull<super::ProcessSuspendMonitor>,
+) {
+    // SAFETY: MAIN protects the intrusive next pointer. The target half is live
+    // and its extra reference is transferred into the pending list.
+    unsafe {
+        *monitor.as_ref().next.get() = head.replace(monitor);
+        monitor
+            .as_ref()
+            .md
+            .reference_count
+            .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_pending_suspend), OTP-29.1.1.
+pub(crate) fn pop_pending_suspend(
+    head: &mut Option<NonNull<super::ProcessSuspendMonitor>>,
+) -> Option<crate::proc_create::ProcessMonitor> {
+    let monitor = head.take()?;
+    // SAFETY: MAIN owns the pending list and the returned handle adopts its reference.
+    let data = unsafe {
+        let monitor = monitor.as_ref();
+        *head = (*monitor.next.get()).take();
+        &monitor.md
+    };
+    Some(super::Monitor::from_node(super::ContainedNode {
+        node: target_node(data),
+        _handle: std::marker::PhantomData,
+    }))
+}
+
+pub(super) fn origin_node<I: MonitorDataPart, O: MonitorDataPart, S>(
+    data: &MonitorData<I, O, S>,
+) -> NodePtr {
+    NonNull::from(&data.origin).cast()
+}
+
+// Port of erts/emulator/beam/dist.c (dist_pend_spawn_exit_save_child_result), OTP-29.1.1.
+pub(super) fn monitor_origin_other<I: MonitorDataPart, O: MonitorDataPart, S>(
+    node: NodePtr,
+) -> Term {
+    let node = origin_node(monitor_data::<I, O, S>(node));
+    // SAFETY: the live origin node owns the aligned term word. A delayed spawn reply
+    // publishes this word after filling the reserved heap.
+    unsafe {
+        let word = std::ptr::addr_of_mut!((*node.as_ptr()).other).cast::<u64>();
+        Term::from_raw_bits(std::sync::atomic::AtomicU64::from_ptr(word).load(Ordering::Acquire))
+    }
+}
+
+// Port of erts/emulator/beam/erl_monitor_link.h (erts_monitor_set_target), OTP-29.1.1.
+pub(super) fn set_spawn_result<I: MonitorDataPart, O: MonitorDataPart, S>(
+    node: NodePtr,
+    result: Term,
+) {
+    let origin = origin_node(monitor_data::<I, O, S>(node));
+    let flags = super::node_flags(origin);
+    let ext = super::node_to_main(node)
+        .cast::<MonitorDataExtended<I, O, S>>()
+        .as_ptr();
+    let words = arinsal_term::size_object(result);
+    debug_assert!(words <= EXTERNAL_PID_HEAP_SIZE);
+    // SAFETY: MAIN or the distribution mutex serializes the writer. The constructor
+    // reserved the external PID words before the copied identity terms.
+    unsafe {
+        let off_heap = (*ext).off_heap.get();
+        let mut owners = InlineHeapOwners::from_monitor_off_heap_head(*off_heap);
+        let words_start = std::ptr::addr_of_mut!((*ext).heap)
+            .cast::<MaybeUninit<u64>>()
+            .add(usize::from(flags & node_flag::TAG != 0));
+        let words_storage = std::slice::from_raw_parts_mut(words_start, EXTERNAL_PID_HEAP_SIZE);
+        let result = arinsal_term::copy_struct(
+            result,
+            &mut InlineHeapAlloc::new(words_storage, &mut owners),
+            words,
+        )
+        .expect("reserved external PID heap");
+        *off_heap = owners.take_monitor_off_heap_head();
+        let word = std::ptr::addr_of_mut!((*origin.as_ptr()).other).cast::<u64>();
+        std::sync::atomic::AtomicU64::from_ptr(word).store(result.word(), Ordering::Release);
+    }
+}
+
+// Port of erts/emulator/beam/dist.c (erts_dist_pend_spawn_exit_parent_wait), OTP-29.1.1.
+pub(super) fn swap_spawn_waiter<I: MonitorDataPart, O: MonitorDataPart, S>(
+    node: NodePtr,
+    waiter: Option<arinsal_sched::SuspendedProcess<crate::Process>>,
+) -> Option<arinsal_sched::ProcRef<crate::Process>> {
+    let target = target_node(monitor_data::<I, O, S>(node));
+    let waiter = waiter.map_or(std::ptr::null_mut(), |waiter| {
+        waiter.into_process().into_raw()
+    });
+    // SAFETY: the pending-spawn target stores a live process reference in its aligned
+    // other.ptr, transferred once to the task performing the resume.
+    unsafe {
+        let word = std::ptr::addr_of_mut!((*target.as_ptr()).other).cast::<u64>();
+        let old =
+            std::sync::atomic::AtomicU64::from_ptr(word).swap(waiter as u64, Ordering::AcqRel);
+        (old != 0).then(|| arinsal_sched::ProcRef::from_raw(old as *mut ()))
+    }
+}
+
+pub(super) fn reset_spawn_waiter<I: MonitorDataPart, O: MonitorDataPart, S>(node: NodePtr) {
+    let target = target_node(monitor_data::<I, O, S>(node));
+    // SAFETY: the target has left the connection list, and has not been published in
+    // the pending-exit tree. Its other union now holds a Process pointer.
+    unsafe {
+        std::ptr::addr_of_mut!((*target.as_ptr()).other)
+            .cast::<u64>()
+            .write(0)
+    };
 }
 
 /// The `null_x` stack node used by `mon_lnk_rbt_delete` has only tree links initialized.

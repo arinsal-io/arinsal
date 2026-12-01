@@ -237,12 +237,9 @@ pub(crate) enum TraceFrame {
 /// The trace frame whose return address is at stack index `index`, and its size with the
 /// return address. Port of erts/emulator/beam/beam_common.h (erts_inspect_frame) followed by
 /// the `BeamIsReturn*` tests of its callers, OTP-29.1.1.
-pub(crate) fn trace_frame_at(
-    heap: &arinsal_term::ProcessHeap,
-    index: usize,
-) -> Option<(TraceFrame, usize)> {
-    let kind = TraceFrameKind::of(heap.stack_get(index)?.tagged_word() as usize)?;
-    let data = |offset: usize| heap.stack_get(index + 1 + offset).unwrap_or(Term::NIL);
+pub(crate) fn trace_frame_at(process: &Process, index: usize) -> Option<(TraceFrame, usize)> {
+    let kind = TraceFrameKind::of(process.stack_get(index)?.tagged_word() as usize)?;
+    let data = |offset: usize| process.stack_get(index + 1 + offset).unwrap_or(Term::NIL);
     let frame = match kind {
         TraceFrameKind::ReturnTrace | TraceFrameKind::ExceptionTrace => TraceFrame::Return {
             // erts `make_cp(&info->mfa.module)`: the MFA sits immediately before the function
@@ -256,11 +253,9 @@ pub(crate) fn trace_frame_at(
 }
 
 /// The size, with its return address, of the trace frame at stack index `index`.
-pub(crate) fn trace_frame_words_at(
-    heap: &arinsal_term::ProcessHeap,
-    index: usize,
-) -> Option<usize> {
-    heap.stack_get(index)
+pub(crate) fn trace_frame_words_at(process: &Process, index: usize) -> Option<usize> {
+    process
+        .stack_get(index)
         .and_then(|word| TraceFrameKind::of(word.tagged_word() as usize))
         .map(|kind| 1 + kind.data_words())
 }
@@ -2569,7 +2564,7 @@ pub(crate) enum StackScan {
 fn special_frames(process: &Process, first_only: bool) -> Vec<SpecialFrame> {
     let mut frames = Vec::new();
     let mut index = 0;
-    while let Some((frame, words)) = trace_frame_at(&process.heap, index) {
+    while let Some((frame, words)) = trace_frame_at(process, index) {
         if first_only && !frames.is_empty() {
             break;
         }
@@ -2764,7 +2759,7 @@ fn caller_info(
     {
         let mut index = 0;
         loop {
-            let Some(word) = process.heap.stack_get(index) else {
+            let Some(word) = process.stack_get(index) else {
                 return Ok((None, None));
             };
             let raw_address = word.tagged_word() as usize;
@@ -3198,11 +3193,11 @@ fn return_to_traced(reference: &TracerRef) -> bool {
 fn return_to_target(process: &Process, start: usize) -> Option<usize> {
     let mut index = start;
     loop {
-        if let Some(words) = trace_frame_words_at(&process.heap, index) {
+        if let Some(words) = trace_frame_words_at(process, index) {
             index += words;
             continue;
         }
-        return Some(process.heap.stack_get(index)?.tagged_word() as usize);
+        return Some(process.stack_get(index)?.tagged_word() as usize);
     }
 }
 

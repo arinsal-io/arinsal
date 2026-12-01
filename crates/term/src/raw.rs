@@ -528,16 +528,10 @@ pub(crate) fn message_fragment_set_used_size(
 pub(crate) fn free_message_fragment(
     header: NonNull<crate::message::HeapFragment>,
     memory: NonNull<u8>,
-    standalone: bool,
 ) {
-    // SAFETY: the caller owns this live fragment, read its successor before this call, and
-    // releases each chain allocation exactly once.
-    unsafe { std::ptr::drop_in_place(header.as_ptr()) };
-    if standalone {
-        arinsal_alloc::typed::heap_frag_free(memory);
-    } else {
-        arinsal_alloc::typed::msg_free(memory);
-    }
+    let fragment = heap_frag::HeapFrag::from_ptr(header.as_ptr()).expect("inline heap fragment");
+    crate::gc::release_off_heap_chain(fragment.off_heap_first());
+    arinsal_alloc::typed::msg_free(memory);
 }
 
 /// Free a message node allocated without an inline fragment (`message_ref_free` of an
@@ -660,26 +654,40 @@ use crate::message::SignalNode;
 /// carries nothing else; the host structure leaves these words free while queued.
 #[repr(C)]
 struct NodeHeader<T> {
-    next: Option<NonNull<SignalNode<T>>>,
-    specific: *mut Option<NonNull<SignalNode<T>>>,
-    tag: usize,
+    common: SignalNode<T>,
     mlenoffs: isize,
+}
+
+#[repr(C)]
+pub(crate) struct AllocatedSignal<T> {
+    header: NodeHeader<T>,
+    pub(crate) value: T,
 }
 
 /// Bytes of a node header, which a host structure has to leave free in transit.
 pub(crate) const NODE_HEADER_BYTES: usize = std::mem::size_of::<NodeHeader<()>>();
 
-const _: () = assert!(std::mem::offset_of!(SignalNode<()>, next) == 0);
-const _: () =
-    assert!(std::mem::offset_of!(SignalNode<()>, tag) == std::mem::offset_of!(NodeHeader<()>, tag));
-const _: () = assert!(
-    std::mem::offset_of!(SignalNode<()>, specific)
-        == std::mem::offset_of!(NodeHeader<()>, specific)
-);
-const _: () = assert!(
-    std::mem::offset_of!(SignalNode<()>, mlenoffs)
-        == std::mem::offset_of!(NodeHeader<()>, mlenoffs)
-);
+const _: () = {
+    assert!(std::mem::size_of::<SignalNode<()>>() == 24);
+    assert!(std::mem::offset_of!(SignalNode<()>, next) == 0);
+    assert!(std::mem::offset_of!(SignalNode<()>, specific) == 8);
+    assert!(std::mem::offset_of!(SignalNode<()>, tag) == 16);
+    assert!(std::mem::offset_of!(NodeHeader<()>, mlenoffs) == 24);
+};
+
+impl<T> NodeHeader<T> {
+    fn new(tag: usize) -> Self {
+        Self {
+            common: SignalNode {
+                next: None,
+                specific: std::ptr::null_mut(),
+                tag: Term(tag as u64),
+                value_type: std::marker::PhantomData,
+            },
+            mlenoffs: 0,
+        }
+    }
+}
 
 /// Writes the header of a host-overlaid node at `header`.
 ///
@@ -689,12 +697,45 @@ const _: () = assert!(
 pub(crate) fn node_header_write<T>(header: NonNull<u8>, tag: usize) {
     // SAFETY: the contract above.
     unsafe {
-        header.cast::<NodeHeader<T>>().as_ptr().write(NodeHeader {
-            next: None,
-            specific: std::ptr::null_mut(),
-            tag,
-            mlenoffs: 0,
-        });
+        header
+            .cast::<NodeHeader<T>>()
+            .as_ptr()
+            .write(NodeHeader::new(tag));
+    }
+}
+
+/// Initialize a freshly allocated node and its optional inline fragment.
+///
+/// Contract: `node` owns the allocation described by `node_layout`.
+pub(crate) fn node_write<T>(
+    node: NonNull<SignalNode<T>>,
+    tag: usize,
+    value: T,
+    fragment_offset: usize,
+    words: usize,
+) {
+    // SAFETY: the allocation starts with AllocatedSignal<T> and reserves a fragment of
+    // `words` words at `fragment_offset` when `words` is nonzero.
+    unsafe {
+        node.cast::<AllocatedSignal<T>>()
+            .as_ptr()
+            .write(AllocatedSignal {
+                header: NodeHeader::new(tag),
+                value,
+            });
+        if words != 0 {
+            node.cast::<u8>()
+                .as_ptr()
+                .add(fragment_offset)
+                .cast::<crate::message::HeapFragment>()
+                .write(crate::message::HeapFragment {
+                    next: std::ptr::null_mut(),
+                    off_heap: crate::heap::ErlOffHeap::default(),
+                    alloc_size: words,
+                    used_size: 0,
+                    mem: [],
+                });
+        }
     }
 }
 
@@ -703,7 +744,7 @@ pub(crate) fn node_header_write<T>(header: NonNull<u8>, tag: usize) {
 /// Contract: `node` is a live signal node of an owned handle or a queue.
 #[inline(always)]
 pub(crate) fn node_tag(node: NonNull<u8>) -> usize {
-    load(node.as_ptr() as usize + std::mem::offset_of!(NodeHeader<()>, tag)) as usize
+    load(node.as_ptr() as usize + crate::message::ErtsMessageRef::TERM_OFFSET) as usize
 }
 
 /// Replaces the tag word of a node the caller owns.
@@ -714,9 +755,9 @@ pub(crate) fn node_set_tag(node: NonNull<u8>, tag: usize) {
     // SAFETY: the contract above; the offset is that of `tag` in every node.
     unsafe {
         node.as_ptr()
-            .add(std::mem::offset_of!(NodeHeader<()>, tag))
-            .cast::<usize>()
-            .write(tag);
+            .add(crate::message::ErtsMessageRef::TERM_OFFSET)
+            .cast::<Term>()
+            .write(Term(tag as u64));
     }
 }
 
@@ -727,7 +768,7 @@ pub(crate) fn node_set_tag(node: NonNull<u8>, tag: usize) {
 pub(crate) fn node_specific<T>(
     node: NonNull<SignalNode<T>>,
 ) -> *mut Option<NonNull<SignalNode<T>>> {
-    load(node.as_ptr() as usize + std::mem::offset_of!(NodeHeader<()>, specific)) as usize
+    load(node.as_ptr() as usize + std::mem::offset_of!(SignalNode<()>, specific)) as usize
         as *mut Option<NonNull<SignalNode<T>>>
 }
 
@@ -740,7 +781,7 @@ pub(crate) fn node_set_specific<T>(
     specific: *mut Option<NonNull<SignalNode<T>>>,
 ) {
     store(
-        node.as_ptr() as usize + std::mem::offset_of!(NodeHeader<()>, specific),
+        node.as_ptr() as usize + std::mem::offset_of!(SignalNode<()>, specific),
         specific as u64,
     );
 }
@@ -770,14 +811,26 @@ pub(crate) fn node_set_mlenoffs<T>(node: NonNull<SignalNode<T>>, mlenoffs: isize
 #[inline(always)]
 pub(crate) fn node_value<'a, T>(node: NonNull<SignalNode<T>>) -> &'a T {
     // SAFETY: the contract above.
-    unsafe { &(*node.as_ptr()).value }
+    unsafe { &(*node.cast::<AllocatedSignal<T>>().as_ptr()).value }
 }
 
 /// [`node_value`], mutably; the caller has exclusive use of the node.
 #[inline(always)]
 pub(crate) fn node_value_mut<'a, T>(node: NonNull<SignalNode<T>>) -> &'a mut T {
     // SAFETY: the contract above.
-    unsafe { &mut (*node.as_ptr()).value }
+    unsafe { &mut (*node.cast::<AllocatedSignal<T>>().as_ptr()).value }
+}
+
+/// Take the value from an allocated node exactly once.
+pub(crate) fn node_take_value<T>(node: NonNull<SignalNode<T>>) -> T {
+    // SAFETY: the caller holds the allocated node and gives up its initialized value.
+    unsafe { (&raw const (*node.cast::<AllocatedSignal<T>>().as_ptr()).value).read() }
+}
+
+/// Drop the value of an exclusively owned allocated node in place.
+pub(crate) fn node_drop_value<T>(node: NonNull<SignalNode<T>>) {
+    // SAFETY: the caller owns the initialized value and does not use it after this call.
+    unsafe { (&raw mut (*node.cast::<AllocatedSignal<T>>().as_ptr()).value).drop_in_place() }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -888,33 +941,7 @@ impl Cons<'_> {
     }
 }
 
-/// A proper list whose length and terminator were checked in one pass.
-#[derive(Clone, Copy)]
-pub struct ProperList<'h> {
-    term: Term,
-    len: usize,
-    heap: PhantomData<&'h ()>,
-}
-
-impl TryFrom<Term> for ProperList<'_> {
-    type Error = WrongShape;
-
-    /// Checks every cons tag and the final `[]`, like `erts_list_length`.
-    // Port of erts/emulator/beam/utils.c:345-354 (erts_list_length), OTP-29.1.1.
-    #[inline(always)]
-    fn try_from(term: Term) -> Result<Self, WrongShape> {
-        let len = proper_list_len(term);
-        if len < 0 {
-            return Err(WrongShape);
-        }
-        Ok(Self {
-            term,
-            len: len as usize,
-            heap: PhantomData,
-        })
-    }
-}
-
+// Port of erts/emulator/beam/utils.c:345-354 (erts_list_length), OTP-29.1.1.
 #[inline(never)]
 fn proper_list_len(mut current: Term) -> isize {
     let mut len = 0isize;
@@ -925,43 +952,29 @@ fn proper_list_len(mut current: Term) -> isize {
     if current == Term::NIL { len } else { -1 }
 }
 
-impl ProperList<'_> {
-    /// Number of cons cells.
-    #[inline(always)]
-    pub fn len(self) -> usize {
-        self.len
+/// Convert a proper list to a tuple when its length fits the tuple header.
+///
+/// The list's heap area must remain live through the allocation and copy.
+// Port of erts/emulator/beam/bif.c:3789-3814 (list_to_tuple_1), OTP-29.1.1.
+#[inline(always)]
+pub fn list_to_tuple<H: HeapAlloc + ?Sized>(mut list: Term, heap: &mut H) -> Option<Term> {
+    let len = proper_list_len(list);
+    if !(0..=(1 << 24) - 1).contains(&len) {
+        return None;
     }
-
-    /// Whether the list is empty.
-    #[inline(always)]
-    pub fn is_empty(self) -> bool {
-        self.len == 0
+    if len == 0 {
+        return Some(crate::global_empty_tuple());
     }
-
-    /// Copies the validated list into a tuple using its list terminator as the loop condition.
-    ///
-    /// The list's heap area must remain live and unmoved through the allocation and copy.
-    // Port of erts/emulator/beam/bif.c:3789-3814 (list_to_tuple_1), OTP-29.1.1.
-    #[inline(always)]
-    pub fn to_tuple<H: HeapAlloc + ?Sized>(self, heap: &mut H) -> Result<Term, TermError> {
-        if self.len > (1 << 24) - 1 {
-            return Err(TermError::SystemLimit);
-        }
-        if self.len == 0 {
-            return Ok(crate::global_empty_tuple());
-        }
-        let start = heap.alloc_halloc(self.len + 1);
-        let tuple = Term::from_ptr(start, 2);
-        store(start as usize, (self.len as u64) << 6 | ARITY);
-        let mut source = self.term;
-        let mut dst = start.wrapping_add(1) as usize;
-        while let Some(cons) = Cons::list_val(source) {
-            store(dst, cons.head().bits());
-            dst = dst.wrapping_add(8);
-            source = cons.tail();
-        }
-        Ok(tuple)
+    let start = heap.alloc_halloc(len as usize + 1);
+    let tuple = Term::from_ptr(start, 2);
+    store(start as usize, (len as u64) << 6 | ARITY);
+    let mut dst = start.wrapping_add(1) as usize;
+    while let Some(cons) = Cons::list_val(list) {
+        store(dst, cons.head().bits());
+        dst = dst.wrapping_add(8);
+        list = cons.tail();
     }
+    Some(tuple)
 }
 
 /// A tuple: a boxed term whose header is an arity word.
@@ -1739,6 +1752,52 @@ pub fn compare_external_pid_keys(left: Term, right: Term) -> std::cmp::Ordering 
         .0
         .cmp(&right_node.sysname().0)
         .then_with(|| left_node.creation().cmp(&right_node.creation()))
+}
+
+/// Compare reference keys by their stored numbers and, for external refs, the node.
+///
+/// # Safety
+///
+/// Both terms must be live ordinary, PID, or external reference terms.
+// Port of erts/emulator/beam/erl_monitor_link.c (ml_cmp_keys), OTP-29.1.1.
+#[inline]
+pub unsafe fn compare_monitor_ref_keys(left: Term, right: Term) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    // SAFETY: monitor keys here are live boxed ordinary, PID, or external refs.
+    unsafe {
+        let left = left.raw_ptr();
+        let right = right.raw_ptr();
+        let left_external = *left & 63 == crate::EXTERNAL_REF;
+        let right_external = *right & 63 == crate::EXTERNAL_REF;
+        match (left_external, right_external) {
+            (false, false) => {
+                let left = &*left.cast::<u32>().add(3).cast::<[u8; 12]>();
+                let right = &*right.cast::<u32>().add(3).cast::<[u8; 12]>();
+                left.cmp(right)
+            }
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (true, true) => {
+                let left_node = *left.add(1) as usize;
+                let right_node = *right.add(1) as usize;
+                if left_node != right_node {
+                    let left = node_entry(left_node);
+                    let right = node_entry(right_node);
+                    return left
+                        .sysname()
+                        .0
+                        .cmp(&right.sysname().0)
+                        .then_with(|| left.creation().cmp(&right.creation()));
+                }
+                let data = |ptr: *const u64| {
+                    let words = ((*ptr >> 6) - 2) as usize;
+                    std::slice::from_raw_parts(ptr.add(3).cast::<u8>(), words * 8)
+                };
+                data(left).cmp(data(right))
+            }
+        }
+    }
 }
 
 /// The node pointer and normalized reference numbers of an external reference.

@@ -11,7 +11,7 @@
 //! `aoff_lookup_pooled_mbc`), OTP-29.1.1.
 
 use super::*;
-use crate::ddq::DdStatus;
+use crate::ddq::{DdStatus, set_node_info};
 use crate::raw::CpoolRef;
 
 /// `offsetof(Carrier_t, cpool)`: a pool node is the `cpool` field of its carrier.
@@ -470,6 +470,14 @@ pub(crate) fn get_used_allctr_cpool(
     iallctr & !CRR_ALCTR_FLG_MASK
 }
 
+// Port of erts/emulator/beam/erl_alloc_util.c (dealloc_block), OTP-29.1.1.
+fn account_fixed_dealloc(fix: &mut crate::instances::FixList, flags: u32) {
+    if flags & crate::instances::FIX_SHRINK == 0 {
+        fix.used = fix.used.wrapping_sub(1);
+    }
+    fix.allocated = fix.allocated.wrapping_sub(1);
+}
+
 impl AllctrState {
     /// `ERTS_ALC_IS_CPOOL_ENABLED(allctr)`.
     #[inline(always)]
@@ -697,7 +705,7 @@ impl AllctrState {
             crr.load(crr.homecoming_node() - BLOCK_HEADER),
             HOMECOMING_MBC_BLK_HDR
         );
-        if tail.enqueue(crr.homecoming_node(), None, cinit) {
+        if tail.enqueue(crr.homecoming_node(), cinit) {
             arinsal_erts_process::erts_alloc_notify_delayed_dealloc(orig);
         }
     }
@@ -879,18 +887,29 @@ impl AllctrState {
     }
 
     /// Frees a delayed ordinary block or a block popped by fix shrink, or sends it
-    /// to the current owner of its carrier. `info` carries the queue type and flags.
+    /// to the current owner of its carrier.
     ///
     /// Port of dealloc_block, erl_alloc_util.c, OTP-29.1.1.
     pub(crate) fn dealloc_block(
         &mut self,
         allocation: Allocation,
-        info: usize,
+        allocation_type: crate::typed::ErtsAlcType,
+        flags: u32,
+        fix: Option<&mut crate::instances::FixList>,
     ) -> Result<bool, AllocError> {
         let header = WordView::new(allocation.id() as *mut u64, 1)
             .atomic_load(0, Ordering::Relaxed)
             .expect("live block header") as usize;
-        if is_sbc_blk_hdr(header) || !self.cpool_enabled() {
+        if is_sbc_blk_hdr(header) {
+            self.free_block(allocation, &mut None)?;
+            if self.cpool_enabled()
+                && let Some(fix) = fix
+            {
+                account_fixed_dealloc(fix, flags);
+            }
+            return Ok(true);
+        }
+        if !self.cpool_enabled() {
             self.free_block(allocation, &mut None)?;
             return Ok(true);
         }
@@ -901,21 +920,22 @@ impl AllctrState {
             &mut busy,
         );
         if used == self.owner_address() {
+            if let Some(fix) = fix {
+                account_fixed_dealloc(fix, flags);
+            }
             self.free_block(allocation, &mut busy)?;
             self.clear_busy_pool_carrier(busy);
             return Ok(true);
         }
         // Carrier migrated; need to redirect block to new owner...
         debug_assert!(busy.is_none());
-        if info & crate::instances::DEALLOC_FLG_REDIRECTED != 0 {
+        let payload = allocation.payload_address();
+        set_node_info(payload, allocation_type, flags);
+        if flags & crate::instances::DEALLOC_FLG_REDIRECTED != 0 {
             self.dec_free_calls();
         }
         let (owner, tail) = crate::raw::allctr_delayed(used);
-        if tail.enqueue(
-            allocation.payload_address(),
-            Some(info),
-            owner.wrapping_sub(self.instance_index()),
-        ) {
+        if tail.enqueue(payload, owner.wrapping_sub(self.instance_index())) {
             arinsal_erts_process::erts_alloc_notify_delayed_dealloc(owner);
         }
         Ok(false)

@@ -1,33 +1,5 @@
 use super::*;
 
-/// Turns a legacy interpreter exception into a trap, attaching the `undef` call arguments.
-pub(crate) fn legacy_exception_trap(
-    _process: &mut Process,
-    reg: &[Term],
-    reason: &str,
-    frame: &str,
-) -> Result<crate::exceptions::Trap, VmError> {
-    let mut trap = crate::exceptions::from_legacy(reason)?;
-    if reason == "undef"
-        && let Some((mfa, arity)) = frame.rsplit_once('/')
-        && let Some((module, function)) = mfa.split_once(':')
-        && let Ok(arity) = arity.parse::<usize>()
-        && arity <= reg.len()
-    {
-        trap.top = Some(crate::stacktrace::TopFrame::Bif {
-            module: global_atoms()
-                .intern(module)
-                .map_err(|_| VmError::Unsupported("undef module atom".into()))?,
-            function: global_atoms()
-                .intern(function)
-                .map_err(|_| VmError::Unsupported("undef function atom".into()))?,
-            args: crate::stacktrace::BifArgs::from_terms(&reg[..arity])?,
-            info: crate::stacktrace::BifErrorInfo::None,
-        });
-    }
-    Ok(trap)
-}
-
 /// `BUMP_REDS` by the executor itself, between two native runs: FCALLS is the slice's one
 /// counter, which the context switch reads.
 // Port of erts/emulator/beam/bif.h (BUMP_REDS) and jit/arm/instr_msg.cpp (i_loop_rec_shared:

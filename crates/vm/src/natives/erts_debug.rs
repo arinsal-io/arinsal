@@ -2019,7 +2019,7 @@ fn internal_monitor_list_from(
     list(process, &records)
 }
 
-fn monitor_extra(data: &crate::proc_create::MonitorInfo) -> Option<OwnedTerm> {
+fn monitor_extra(data: crate::proc_create::ProcessMonitorRef<'_>) -> Option<OwnedTerm> {
     // Port of erts/emulator/beam/erl_bif_info.c (do_make_one_mon_element), OTP-29.1.1.
     data.name().map(|name| OwnedTerm::Atom(name.to_owned()))
 }

@@ -11,32 +11,23 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use crate::bits::{RefcBinary, WritableBinary};
+use crate::heap::ErlOffHeap;
 use crate::{HeapAlloc, MagicBin, Node};
 use arinsal_alloc::raw::OwnedBinaryRef;
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
-
-/// erts `ErlOffHeap` of a heap fragment: the head of the off-heap list of the objects in
-/// `mem` and their virtual binary heap overhead.
-// Port of erts/emulator/beam/erl_term.h (ErlOffHeap), OTP-29.1.1.
-#[repr(C)]
-#[derive(Default)]
-pub(crate) struct ErlOffHeap {
-    pub(crate) first: usize,
-    pub(crate) overhead: u64,
-}
 
 /// erts `ErlHeapFragment`. The words follow the header in the same block.
 #[repr(C)]
 pub struct ErlHeapFragment {
     /// Next fragment of the list (`next`), null at its end.
-    next: *mut ErlHeapFragment,
+    pub(crate) next: *mut ErlHeapFragment,
     /// Off-heap objects of the words (`off_heap`).
-    off_heap: ErlOffHeap,
+    pub(crate) off_heap: ErlOffHeap,
     /// Words allocated after the header (`alloc_size`).
-    alloc_size: usize,
+    pub(crate) alloc_size: usize,
     /// Words in use (`used_size`).
-    used_size: usize,
-    mem: [u64; 0],
+    pub(crate) used_size: usize,
+    pub(crate) mem: [u64; 0],
 }
 
 /// `offsetof(ErlHeapFragment, mem)`.
@@ -440,6 +431,11 @@ impl MbufList {
     /// `NULL`.
     pub(crate) const EMPTY: Self = Self(std::ptr::null_mut());
 
+    /// Take ownership of a chain of standalone heap fragments.
+    pub(crate) fn from_head(head: *mut ErlHeapFragment) -> Self {
+        Self(head)
+    }
+
     /// `c_p->mbuf`.
     #[inline(always)]
     pub(crate) fn head(&self) -> Option<HeapFrag> {
@@ -451,8 +447,9 @@ impl MbufList {
         self.0
     }
 
+    /// Whether `c_p->mbuf` is null.
     #[inline(always)]
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.0.is_null()
     }
 
@@ -470,7 +467,7 @@ impl MbufList {
     }
 
     /// Splice `other` in front of this list (erts_flush_dirty_shadow_proc).
-    pub(crate) fn prepend(&mut self, mut other: Self) {
+    pub(crate) fn prepend(&mut self, other: Self) {
         let Some(first) = HeapFrag::from_ptr(other.0) else {
             return;
         };
@@ -478,6 +475,12 @@ impl MbufList {
         while let Some(next) = HeapFrag::from_ptr(last.next()) {
             last = next;
         }
+        self.prepend_with_tail(other, last);
+    }
+
+    /// Link the tail of the incoming buffers to the former `MBUF(p)`.
+    // Port of erts/emulator/beam/erl_message.c:586-587 (erts_link_mbuf_to_proc), OTP-29.1.1.
+    pub(crate) fn prepend_with_tail(&mut self, mut other: Self, last: HeapFrag) {
         last.set_next(self.0);
         self.0 = std::mem::replace(&mut other.0, std::ptr::null_mut());
     }

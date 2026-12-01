@@ -13,7 +13,7 @@ pub(crate) type CP<'a> = arinsal_sched::CP<'a, Process>;
 pub(crate) type ErtsSchedulerData = arinsal_sched::ErtsSchedulerData<Process>;
 use arinsal_term::ptab::PtabIdRing;
 use arinsal_term::{
-    Atom, ProcessHeap, Term, TermBuilder, copy_struct_litopt, copy_term, global_atoms, size_object,
+    Atom, ProcessHeap, Term, TermBuilder, copy_struct_litopt, copy_term, size_object,
 };
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -35,7 +35,7 @@ mod registers;
 mod runtime;
 mod schedule;
 mod send;
-mod sig_queue;
+pub(crate) mod sig_queue;
 pub(crate) use sig_queue::{
     FlushSignals, RpcArg, erts_proc_sig_new_unlink_id, erts_proc_sig_send_rpc_request,
     erts_proc_sig_send_rpc_request_prio,

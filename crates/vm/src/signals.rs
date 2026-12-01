@@ -118,22 +118,6 @@ pub(crate) fn reference(process: &mut Process, id: u64) -> Term {
     Term::local_ref(&mut heap, arinsal_sched::unique::ordinary_ref_words(id))
 }
 
-/// The reference of the monitor `id` built in `heap`: a pid reference when it has a
-/// `creator`.
-// Port of erts/emulator/beam/erl_message.h (STORE_NC of `mdp->ref`), OTP-29.1.1.
-pub(crate) fn monitor_reference_term<H: arinsal_term::HeapAlloc + ?Sized>(
-    heap: &mut H,
-    id: u64,
-    creator: Option<Term>,
-) -> Result<Term, VmError> {
-    let ids = arinsal_sched::unique::ordinary_ref_words(id);
-    let Some(owner) = creator else {
-        return Ok(Term::local_ref(heap, ids));
-    };
-    Term::local_pid_ref(heap, ids, owner)
-        .map_err(|error| VmError::Unsupported(format!("PID reference allocation: {error:?}")))
-}
-
 /// Create a local PID reference whose creator is `owner`.
 // Port of erts_make_pid_ref (erl_bif_unique.c), OTP-29.1.1.
 pub(crate) fn pid_reference(process: &mut Process, id: u64, owner: Pid) -> Result<Term, VmError> {
@@ -207,40 +191,21 @@ pub(crate) fn dirty_process_handle_signals(
 
 /// Clear alias state from this process's monitor tree, retaining an active monitor when present.
 // Port of erts/emulator/beam/bif.c (unalias_1), OTP-29.1.1.
-pub(crate) fn unalias_origin(process: &mut Process, id: u64) -> bool {
-    let mut remove = false;
-    let (node_alias, prio) = process.monitors.get(id).map_or((false, false), |entry| {
-        (entry.alias_mode().is_some(), entry.alias_priority())
-    });
-    let owned = {
-        match process.monitors.get_state_mut(id) {
-            Some(crate::proc_create::OriginMonitor::Process(_)) => node_alias,
-            Some(crate::proc_create::OriginMonitor::Alias) => {
-                remove = true;
-                true
-            }
-            Some(crate::proc_create::OriginMonitor::Distributed) => node_alias,
-            Some(
-                crate::proc_create::OriginMonitor::Port { .. }
-                | crate::proc_create::OriginMonitor::DistPort { .. },
-            ) => node_alias,
-            Some(crate::proc_create::OriginMonitor::PortOrigin) | None => false,
-        }
+pub(crate) fn unalias_origin(process: &mut Process, id: Term) -> bool {
+    let Some(prio) = process.monitors.clear_alias(id) else {
+        return false;
     };
-    if owned && remove {
-        process.monitors.remove(id);
-    }
-    if owned && prio {
+    if prio {
         process.prio_item_deleted(crate::receive::PrioItemType::Alias);
     }
-    owned
+    true
 }
 
 /// Apply the alias transition that erts performs when an origin monitor reports DOWN.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_monitor_down), OTP-29.1.1.
 pub(crate) fn take_origin_monitor_down(
     process: &mut Process,
-    id: u64,
+    id: Term,
 ) -> Option<crate::proc_create::ProcessMonitor> {
     let view = process.monitors.get(id)?;
     if view.kind() == crate::monitor_link::node_type::MONITOR_ALIAS {
@@ -258,10 +223,7 @@ pub(crate) fn finish_origin_monitor_down(
     entry: &crate::proc_create::ProcessMonitor,
 ) {
     let view = entry.view();
-    let id = view.reference();
-    if let Some(cold) = process.cold.as_mut() {
-        cold.dist_monitors.remove(&id);
-    }
+    let id = view.reference_term();
     match view.alias_mode() {
         Some(crate::proc_create::AliasMode::ExplicitUnalias) => {
             insert_explicit_unalias(process, id);
@@ -275,7 +237,7 @@ pub(crate) fn finish_origin_monitor_down(
 }
 
 /// The alias a monitor with `explicit_unalias` leaves behind once it is gone.
-fn insert_explicit_unalias(process: &mut Process, id: u64) {
+fn insert_explicit_unalias(process: &mut Process, id: Term) {
     let creator = process.self_pid().map_or(Term::NIL, Term::from);
     process
         .monitors
@@ -302,7 +264,7 @@ pub(crate) enum OriginDemonitor {
 }
 
 // Port of erts/emulator/beam/bif.c (demonitor), OTP-29.1.1.
-pub(crate) fn demonitor_origin(process: &mut Process, id: u64) -> OriginDemonitor {
+pub(crate) fn demonitor_origin(process: &mut Process, id: Term) -> OriginDemonitor {
     // The reference lookup also decides whether this is an alias placeholder; erts performs
     // the same classification from the found node's type before deleting it.
     // bif.c demonitor: a pending-spawn monitor is not removed until the spawn operation has
@@ -317,7 +279,7 @@ pub(crate) fn demonitor_origin(process: &mut Process, id: u64) -> OriginDemonito
 
 fn finish_demonitor_origin(
     process: &mut Process,
-    id: u64,
+    id: Term,
     entry: crate::proc_create::ProcessMonitor,
 ) -> OriginDemonitor {
     let mode = entry.view().alias_mode();
@@ -337,7 +299,7 @@ fn finish_demonitor_origin(
     }
     let kind = match entry.state() {
         Some(crate::proc_create::OriginMonitor::Process(_)) => Kind::Process,
-        Some(crate::proc_create::OriginMonitor::Port { port_id, .. }) => Kind::Port(*port_id),
+        Some(crate::proc_create::OriginMonitor::Port { port_id, .. }) => Kind::Port(port_id),
         Some(crate::proc_create::OriginMonitor::DistPort { .. }) => Kind::DistPort,
         _ => Kind::Distributed,
     };
@@ -383,13 +345,11 @@ pub(crate) fn monitor_port(
         }
         let (origin, target_half) = crate::proc_create::create_monitor_with_reference_at(
             process.heap.alloc_ix(),
-            crate::proc_create::monitor_reference(reference_id, alias_mode, false),
+            crate::proc_create::monitor_reference(reference_term, alias_mode, false),
             me.into(),
             Term::NIL,
             monitor_info_for(tag, None)?,
-            crate::proc_create::OriginMonitor::DistPort {
-                object: std::mem::ManuallyDrop::new(Box::new(object)),
-            },
+            crate::proc_create::OriginMonitor::DistPort { object: target },
         );
         process.monitors.insert(origin);
         send_port_noproc_down(runtime, me, target, target_half)?;
@@ -401,7 +361,7 @@ pub(crate) fn monitor_port(
     // just like the monitor object in `erts_proc_sig_send_monitor_down`.
     let (origin, target_half) = crate::proc_create::create_monitor_with_reference_at(
         process.heap.alloc_ix(),
-        crate::proc_create::monitor_reference(reference_id, alias_mode, false),
+        crate::proc_create::monitor_reference(reference_term, alias_mode, false),
         me.into(),
         port_id.unwrap_or(Term::atom(arinsal_term::atoms::UNDEFINED)),
         crate::proc_create::MonitorInfo::with_port_name(
@@ -416,19 +376,18 @@ pub(crate) fn monitor_port(
         runtime
             .ports
             .with_from(id, process.on_normal_scheduler(), |handle| {
-                crate::port::monitor(process, handle, target_half.take().expect("target half"))
+                crate::port::monitor(
+                    process,
+                    handle,
+                    target_half.take().expect("unregistered monitor"),
+                )
             })
     });
     // `!prt || erts_port_monitor(..) == ERTS_PORT_OP_DROPPED`: the origin half stays in the
     // tree and the DOWN goes to this process as a signal.
-    let failed = match registered {
-        Some(Ok(())) => None,
-        Some(Err(half)) => Some(half),
-        None => target_half,
-    };
-    if let Some(half) = failed {
+    if let Some(target_half) = registered.and_then(Result::err).or(target_half) {
         let from = port_id.unwrap_or(Term::atom(arinsal_term::atoms::UNDEFINED));
-        send_port_noproc_down(runtime, me, from, half)?;
+        send_port_noproc_down(runtime, me, from, target_half)?;
     }
     Ok(reference_term)
 }
@@ -843,6 +802,10 @@ fn run_request(
     minor_gc: &mut bool,
     major_gc: &mut bool,
 ) -> i32 {
+    use arinsal_term::pflags::{
+        F_DIRTY_CHECK_CLA, F_DIRTY_CLA, F_DIRTY_MAJOR_GC, F_DIRTY_MINOR_GC,
+    };
+
     if matches!(pending.op, RemoteOp::FlushTraceMessages) {
         return ctx.flush_trace_messages();
     }
@@ -888,25 +851,23 @@ fn run_request(
             RemoteOp::Collect { .. } | RemoteOp::CopyLiteralArea { .. }
         )
     {
+        // Only ERTS_PSTT_GC_MAJOR/MINOR charge a reduction for saving the task.
+        let cost = i32::from(matches!(pending.op, RemoteOp::Collect { .. }));
         save_gc_task(process, ctx, pending, index);
-        return 1;
+        return cost;
     }
     if let RemoteOp::Collect { major, .. } = &pending.op
         && (!*minor_gc || (!*major_gc && *major))
         && !process.hibernated()
-        && !ctx.scheduler_type().is_dirty()
     {
         if *major {
             process.heap.request_full_sweep();
         }
         crate::natives::code::code_mod_permission_before_gc(process, ctx.pid());
-        let stats = crate::natives::proc::collect_heap(process, *major, &mut []);
+        let gc_reds = process.scheduler_gc_proc(in_reds);
         crate::natives::code::code_mod_permission_after_gc(process, ctx.pid());
-        let gc_reds = stats.reductions.min(i32::MAX as u32) as i32;
-        if process.heap.has_flag(
-            arinsal_term::pflags::F_DIRTY_MAJOR_GC | arinsal_term::pflags::F_DIRTY_MINOR_GC,
-        ) {
-            process.cold_mut().dirty_sys_tasks.push(pending);
+        if process.heap.has_flag(F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC) {
+            process.dirty_sys_tasks.push(pending);
             ctx.set_dirty_active_sys();
             return gc_reds;
         }
@@ -914,36 +875,64 @@ fn run_request(
         if *major {
             *major_gc = true;
         }
-        return gc_reds.saturating_add(reply_request(process, ctx, pending));
+        return gc_reds + reply_request(process, ctx, pending);
     }
     // `ERTS_PSTT_CLA` with the check flag is only queued when the signal handler
     // already estimated that a normal-scheduler scan is too expensive. erts moves it
     // directly to dirty system execution, where `F_DIRTY_CHECK_CLA` scans without a
     // second maximum-reductions check.
-    if matches!(
-        pending.op,
-        RemoteOp::CopyLiteralArea {
-            how: arinsal_sched::LiteralCopyHow::CheckGc,
-            ..
+    if let RemoteOp::CopyLiteralArea { area_id, how, .. } = &pending.op {
+        if *how == arinsal_sched::LiteralCopyHow::CheckGc {
+            process.heap.set_flag(F_DIRTY_CHECK_CLA, true);
+            process.dirty_sys_tasks.push(pending);
+            ctx.set_dirty_active_sys();
+            return 0;
         }
-    ) && !ctx.scheduler_type().is_dirty()
-    {
-        process.cold_mut().dirty_sys_tasks.push(pending);
-        ctx.set_dirty_active_sys();
-        return 0;
+        let fcalls = if crate::trace::saves_calls(process) {
+            in_reds - crate::process::CONTEXT_REDS
+        } else {
+            in_reds
+        };
+        let gc_reds = crate::natives::sys::copy_literal_area(process, *area_id, fcalls)
+            .expect("literal-copy system tasks have no failure result in erts");
+        if process.heap.has_flag(F_DIRTY_CLA) {
+            process.dirty_sys_tasks.push(pending);
+            return gc_reds;
+        }
+        *minor_gc = true;
+        *major_gc = true;
+        return gc_reds.saturating_add(reply_request(process, ctx, pending));
     }
     reply_request(process, ctx, pending)
 }
 
-/// Port of erts/emulator/beam/erl_process.c:11196-11250 (erts_execute_dirty_system_task, the
-/// `c_p->dirty_sys_tasks` loop), OTP-29.1.1: answer the tasks saved for the dirty scheduler.
+/// Execute dirty collections before answering the tasks that requested them.
+// Port of erts/emulator/beam/erl_process.c:11094 (erts_execute_dirty_system_task), OTP-29.1.1.
 pub(crate) fn execute_dirty_sys_tasks(process: &mut Process, ctx: &mut RunCtx<'_, crate::Process>) {
-    let tasks = process
-        .cold
-        .as_mut()
-        .map(|cold| std::mem::take(&mut cold.dirty_sys_tasks))
-        .unwrap_or_default();
-    for pending in tasks {
+    use arinsal_term::pflags::{F_DIRTY_CHECK_CLA, F_DIRTY_CLA};
+
+    if process.heap.has_flag(F_DIRTY_CHECK_CLA | F_DIRTY_CLA) {
+        let area_id = process
+            .dirty_sys_tasks
+            .iter()
+            .find_map(|task| match task.op {
+                RemoteOp::CopyLiteralArea { area_id, .. } => Some(area_id),
+                _ => None,
+            })
+            .expect("dirty CLA flags have a queued CLA task");
+        if process.heap.has_flag(F_DIRTY_CHECK_CLA) {
+            process.heap.set_flag(F_DIRTY_CHECK_CLA, false);
+            let need_gc = crate::natives::sys::check_dirty_literal_area(process, area_id);
+            process.heap.set_flag(F_DIRTY_CLA, need_gc);
+        }
+        if process.heap.has_flag(F_DIRTY_CLA) {
+            crate::natives::sys::copy_literal_area(process, area_id, process.heap.abi.fcalls)
+                .expect("dirty literal-copy system tasks have no failure result in erts");
+        }
+    }
+    process.run_dirty_gc();
+    let tasks = std::mem::take(&mut process.dirty_sys_tasks);
+    for pending in tasks.into_iter().rev() {
         reply_request(process, ctx, pending);
     }
 }
@@ -1040,18 +1029,13 @@ pub(crate) fn reply_request(
     if matches!(op, RemoteOp::PrioSig { .. }) {
         return 0;
     }
-    // Port of erts/emulator/beam/erl_process.c:11144-11170 (F_DIRTY_CHECK_CLA): the dirty
-    // system task performs the root scan unconditionally, then copies the live switched-out
-    // registers if a literal reference remains.
-    if let RemoteOp::CopyLiteralArea {
-        area_id,
-        request,
-        how,
-    } = op
-    {
-        crate::natives::sys::copy_literal_area(process, ctx, area_id, request, how, from)
-            .expect("literal-copy system tasks have no failure result in erts");
-        return 0;
+    if let RemoteOp::CopyLiteralArea { request, .. } = op {
+        return crate::natives::sys::reply_literal_area_copy(
+            ctx,
+            request,
+            from,
+            Term::atom(arinsal_term::atoms::OK),
+        );
     }
     if let RemoteOp::GroupLeader { leader } = op {
         let success = match crate::natives::proc::set_group_leader(process, leader) {
@@ -1073,6 +1057,12 @@ pub(crate) fn reply_request(
     }
     let process_info = matches!(op, RemoteOp::Info { .. });
     if process_info {
+        if !ctx
+            .process_state_of(from)
+            .is_some_and(|state| state & arinsal_sched::psflg::EXITING == 0)
+        {
+            return 8;
+        }
         process.heap.begin_detached();
     }
     let (term, reds) = crate::natives::proc::fulfill_request(process, ctx, id, op)
@@ -1202,9 +1192,7 @@ fn fail_sys_task(process: &mut Process, ctx: &mut RunCtx<'_, crate::Process>, ta
 pub(crate) fn process_exiting(process: &mut Process) {
     // OTP destroys the trapped BIF state together with the exiting process.
     // Persistent get/0's snapshot retains a table generation and its literals.
-    if let Some(cold) = process.cold.as_mut() {
-        cold.persistent_get_all = None;
-    }
+    process.persistent_get_all = None;
 }
 
 /// Enter `cleanup_sys_tasks` if the exit phase finds queued or dirty system tasks.
@@ -1215,21 +1203,12 @@ pub(crate) fn cleanup_sys_tasks(process: &mut Process, ctx: &mut RunCtx<'_, crat
     use std::sync::atomic::Ordering;
 
     let mut state = ctx.proc_state().load(Ordering::Acquire);
-    if state & psflg::SYS_TASKS == 0
-        && process
-            .cold
-            .as_ref()
-            .is_none_or(|cold| cold.dirty_sys_tasks.is_empty())
-    {
+    if state & psflg::SYS_TASKS == 0 && process.dirty_sys_tasks.is_empty() {
         return;
     }
     let mut qmask = 1;
     while qmask != 0 {
-        let pending = match process
-            .cold
-            .as_mut()
-            .and_then(|cold| cold.dirty_sys_tasks.pop())
-        {
+        let pending = match process.dirty_sys_tasks.pop() {
             Some(dirty) => dirty,
             None => {
                 let (task, remaining) = ctx.fetch_sys_task(state, delayed_gc_qmask(process));
@@ -1355,7 +1334,7 @@ pub(crate) fn monitor_info_for(
 pub(crate) fn send_noproc_down(
     process: &mut Process,
     me: Pid,
-    id: u64,
+    reference: Term,
     name: Option<&str>,
     target_pid: Option<Pid>,
     target: Term,
@@ -1373,7 +1352,7 @@ pub(crate) fn send_noproc_down(
         let (origin, target_half) = crate::proc_create::create_monitor_with_reference_at(
             process.heap.alloc_ix(),
             crate::natives::bif::prio_ml(
-                crate::proc_create::monitor_reference(id, alias_mode, false),
+                crate::proc_create::monitor_reference(reference, alias_mode, false),
                 priority,
             ),
             me.into(),
@@ -1402,14 +1381,11 @@ pub(crate) fn send_noproc_down(
     // ERTS_MON_TYPE_DIST_PROC origin, then erts_proc_sig_send_monitor_down(.., am_noproc)),
     // OTP-29.1.1: the origin half goes into the tree and the DOWN reaches this process as a
     // signal through its in-queue, behind a receive marker reserved before the call.
-    let (info, target) = crate::proc_create::MonitorInfo::stale_local_process(
-        (tag != Term::atom(arinsal_term::atoms::DOWN)).then_some(tag),
-        target,
-    );
+    let info = monitor_info_for(tag, None)?;
     let (origin, target_half) = crate::proc_create::create_monitor_with_reference_at(
         process.heap.alloc_ix(),
         crate::natives::bif::prio_ml(
-            crate::proc_create::monitor_reference(id, alias_mode, false),
+            crate::proc_create::monitor_reference(reference, alias_mode, false),
             priority,
         ),
         me.into(),

@@ -1210,6 +1210,32 @@ fn list_to_binary_error_after_yield_keeps_original_bif_frame() {
 }
 
 #[test]
+fn ordinary_bif_errors_use_the_callers_export_and_arguments() {
+    const MODULE: &str = "ordinary_bif_error_mfa_test";
+    let reference = RefErl::start().expect("OTP 29.1.1 is required to compile the test module");
+    let source = r#"-module(ordinary_bif_error_mfa_test).
+        -export([run/0]).
+        run() ->
+            {failed_flag(erts_alloc, invalid_allocator_spec),
+             failed_flag(internal_cpu_topology, invalid_topology)}.
+        failed_flag(Flag, Value) ->
+            try erlang:system_flag(Flag, Value)
+            catch error:Reason:Stack -> {Reason, hd(Stack)}
+            end.
+    "#;
+    let beam = reference.compile_named(MODULE, source, &[]).unwrap();
+    reference.load(MODULE, &beam).unwrap();
+    let CallResult::Ok(expected) = reference.call(MODULE, "run", &[]) else {
+        panic!("OTP failed to capture the BIF error frames");
+    };
+
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam).unwrap();
+    let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
+    assert_eq!(actual.term, expected);
+}
+
+#[test]
 fn malformed_large_etf_trap_keeps_original_binary_to_term_frame() {
     const MODULE: &str = "malformed_large_etf_trap_vm_test";
     let reference = RefErl::start().expect("OTP 29.1.1 is required to compile the test module");

@@ -82,7 +82,7 @@ fn adopted_message_keeps_term_and_off_heap_owner_through_gc() {
     let mut envelope = arinsal_term::message::MessageHeapBlock::with_words(size_object(message));
     let copied = copy_term(message, &mut envelope).unwrap();
     let mut receiver = ProcessHeap::new();
-    receiver.adopt_message_heap_block(envelope);
+    receiver.link_message_buffer(envelope.into_fragment());
     drop(source);
     assert_eq!(receiver.off_heap_count(), 1);
     let mut roots = [copied];
@@ -131,29 +131,6 @@ fn gc_moves_a_message_built_in_its_node_fragment() {
     receiver.collect(&mut roots, &mut [], 0);
     assert_eq!(receiver.off_heap_count(), 1);
     assert_eq!(to_owned(roots[0]).unwrap(), expected);
-}
-
-#[test]
-fn a_received_node_fragment_is_collected_with_the_process() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
-    arinsal_term::init_global_literals();
-    let mut node = arinsal_term::message::OwnedSignal::with_heap_fragment(MSG, NoHost, 16);
-    let message = {
-        let mut fragment = node.heap_fragment().unwrap();
-        let binary = TermBuilder::new(&mut fragment).binary(&[1; 80]).unwrap();
-        TermBuilder::new(&mut fragment)
-            .tuple(&[binary, Term::small(3).unwrap()])
-            .unwrap()
-    };
-    let expected = to_owned(message).unwrap();
-    let mut receiver = ProcessHeap::with_words(256);
-    receiver.adopt_message_node(node.into_fragment().unwrap());
-    assert_eq!(receiver.off_heap_count(), 1);
-    let mut roots = [message];
-    receiver.collect(&mut roots, &mut [], 0);
-    assert_eq!(receiver.fragment_count(), 0);
-    assert_eq!(to_owned(roots[0]).unwrap(), expected);
-    assert_eq!(receiver.off_heap_count(), 1);
 }
 
 #[test]

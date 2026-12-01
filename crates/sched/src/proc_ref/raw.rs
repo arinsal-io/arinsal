@@ -45,7 +45,7 @@ impl<T: Task> ProcRef<T> {
         let payload = fix_alloc_payload_at(ix, ErtsAlcType::PROC, size).ok()?;
         let process = NonNull::new(payload.cast::<Process<T>>())?;
         let Some(context) = prepare() else {
-            let _ = fix_free_payload_at(ErtsAlcType::PROC, payload, size);
+            let _ = fix_free_payload_at(ErtsAlcType::PROC, payload);
             return None;
         };
         // SAFETY: the allocator returned a live word-aligned block large enough for the
@@ -62,7 +62,7 @@ impl<T: Task> ProcRef<T> {
     /// # Safety
     ///
     /// `raw` came from `ProcRef::<T>::into_raw` and its reference was not taken back before.
-    pub(crate) unsafe fn from_raw(raw: *mut ()) -> Self {
+    pub unsafe fn from_raw(raw: *mut ()) -> Self {
         Self {
             // SAFETY: `into_raw` returned a non-null process address.
             process: unsafe { NonNull::new_unchecked(raw.cast()) },
@@ -131,11 +131,7 @@ pub(super) fn erts_free_proc<T: Task>(reference: &mut ProcRef<T>) {
         }
         std::ptr::drop_in_place(process);
     }
-    let _ = fix_free_payload_at(
-        ErtsAlcType::PROC,
-        process.cast::<u64>(),
-        std::mem::size_of::<Process<T>>(),
-    );
+    let _ = fix_free_payload_at(ErtsAlcType::PROC, process.cast::<u64>());
 }
 
 // Port of erts/emulator/beam/erl_process.h (erts_proc_lookup_raw), OTP-29.1.1.

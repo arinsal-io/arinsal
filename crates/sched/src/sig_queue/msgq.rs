@@ -16,7 +16,9 @@ use std::marker::PhantomData;
 use std::ptr::NonNull;
 
 use super::raw::{self, PrivQInner};
-use super::{Iter, IterMut, OwnedSignal, SignalHost, SignalNode, SignalQueue};
+use super::{
+    Iter, IterMut, OwnedSignal, SigCont, SigContToken, SignalHost, SignalNode, SignalQueue,
+};
 use arinsal_term::ErtsSignalPrivQueues;
 
 /// A `next` field: `&first` or `&node.next` (`ErtsMessage **`).
@@ -152,8 +154,7 @@ impl<T: SignalHost> RecvMarker<T> {
 
     /// `ERTS_SIG_IS_RECV_MARKER` of a node a queue holds.
     pub(crate) fn is_marker_node(node: NonNull<SignalNode<T>>) -> bool {
-        arinsal_term::message::sigtag::op(OwnedSignal::tag_of(node))
-            == arinsal_term::message::sigtag::OP_RECV_MARK
+        OwnedSignal::tag_of(node) == arinsal_term::message::sigtag::with_host(RECV_MARKER_TAG, true)
     }
 
     /// The address of the marker of a marker node taken out of a queue; the block keeps
@@ -165,8 +166,7 @@ impl<T: SignalHost> RecvMarker<T> {
 
     /// Whether `signal` is a marker node.
     pub fn is_marker(signal: &OwnedSignal<T>) -> bool {
-        arinsal_term::message::sigtag::op(signal.tag())
-            == arinsal_term::message::sigtag::OP_RECV_MARK
+        Self::is_marker_node(NonNull::cast(signal.raw_header()))
     }
 }
 
@@ -290,6 +290,15 @@ impl<T: SignalHost> MessageQueueList<T> {
     pub fn bind(&mut self, qs: &mut ErtsSignalPrivQueues) {
         debug_assert!(self.bound.is_null(), "bind_erts_prefix binds a queue once");
         self.bound = qs;
+    }
+
+    /// Borrow the middle queue of these same private queues.
+    // Port of erts/emulator/beam/erl_message.h (ERTS_FOREACH_SIG_PRIVQS), OTP-29.1.1.
+    pub fn middle_queue<'a>(&'a mut self, token: &'a mut SigContToken) -> SigCont<'a, T> {
+        SigCont::from_bound(
+            NonNull::new(self.qs_mut()).expect("bound private queues"),
+            token,
+        )
     }
 
     /// `sig_qs.flags`.
@@ -460,7 +469,7 @@ impl<T: SignalHost> MessageQueueList<T> {
                         continue;
                     }
                     return Some((
-                        &(*current.as_ptr()).value,
+                        OwnedSignal::value_of(current).expect("an allocated message"),
                         OwnedSignal::fragment_words_of(current),
                     ));
                 }
