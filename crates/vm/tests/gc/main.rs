@@ -20,6 +20,7 @@ mod dirty_signals;
 mod gc_bif_epilogue_once;
 mod gc_failed_bif_differential;
 mod gc_map_differential;
+mod gc_old_heap_size_differential;
 mod gc_reductions;
 mod gc_root_probe;
 mod gc_state_requests;

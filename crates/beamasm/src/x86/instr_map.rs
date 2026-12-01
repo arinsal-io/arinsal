@@ -687,7 +687,10 @@ impl BeamModuleAssembler {
 mod tests {
     use super::*;
     use crate::x86::beam_asm_global::{BeamGlobalAssembler, GLOBAL_LABELS};
-    use crate::x86::jdump::{erts_dump, erts_to_arinsal, gnu_as, matches_with_global_jumps};
+    use crate::x86::jdump::{
+        erts_boot_atom_word, erts_dump, erts_to_arinsal, gnu_as, matches_with_global_jumps,
+    };
+    use arinsal_term::immediate_internal_hash;
     use arinsal_x64::buf::Section;
     use similar_asserts::assert_eq;
 
@@ -960,9 +963,11 @@ mod tests {
             eprintln!("skipping: `erl +JDdump true` unavailable");
             return;
         };
+        let ok = erts_boot_atom_word("ok");
+        let ok_data = format!(".dq 0x{ok:016X}");
         let new_map_block = full_op_blocks(&new_map_dump, "new_map_dtI")
             .into_iter()
-            .find(|block| block.iter().any(|line| line == ".dq 0x0000000000007E8B"))
+            .find(|block| block.contains(&ok_data))
             .expect("new_map_dtI example in global module dump");
         let mut addresses = vec![None; GLOBAL_LABELS.len()];
         addresses[GlobalLabels::NewMapShared as usize] = Some(0x7000_1000);
@@ -973,7 +978,7 @@ mod tests {
                 ArgVal::X(0),
                 ArgVal::Word(0),
                 ArgVal::Word(2),
-                &[ArgVal::Immediate(0x17), ArgVal::Immediate(0x7E8B)],
+                &[ArgVal::Immediate(0x17), ArgVal::Immediate(ok)],
             )
             .unwrap();
         let mut code = new_map.asm.a.bytes(Section::Code)[1..].to_vec();
@@ -987,13 +992,11 @@ mod tests {
             eprintln!("skipping: `erl +JDdump true` unavailable");
             return;
         };
+        let erl_kernel_errors = erts_boot_atom_word("erl_kernel_errors");
+        let store_errors = format!("mov qword ptr [r15+32], {erl_kernel_errors}");
         let small_map_block = full_op_blocks(&small_map_dump, "i_new_small_map_lit_dtqI")
             .into_iter()
-            .find(|block| {
-                block
-                    .iter()
-                    .any(|line| line == "mov qword ptr [r15+32], 15371")
-            })
+            .find(|block| block.contains(&store_errors))
             .expect("small literal map example in os module dump");
         let mut addresses = vec![None; GLOBAL_LABELS.len()];
         addresses[GlobalLabels::GarbageCollect as usize] = Some(0x7000_2000);
@@ -1007,7 +1010,7 @@ mod tests {
                 ArgVal::Word(2),
                 ArgVal::Literal(i64::MAX),
                 ArgVal::Word(2),
-                &[ArgVal::X(1), ArgVal::Immediate(15371)],
+                &[ArgVal::X(1), ArgVal::Immediate(erl_kernel_errors)],
             )
             .unwrap();
         let op_end = small_map.asm.a.offset();
@@ -1076,13 +1079,12 @@ mod tests {
             eprintln!("skipping: `erl +JDdump true` unavailable");
             return;
         };
+        let parent = erts_boot_atom_word("parent");
+        let reader = erts_boot_atom_word("reader");
+        let cmp_reader = format!("cmp qword ptr [rsi+rax*8+6], {reader}");
         let block = full_op_blocks(&dump, "i_get_map_elements_fsI")
             .into_iter()
-            .find(|block| {
-                block
-                    .iter()
-                    .any(|line| line == "cmp qword ptr [rsi+rax*8+6], 505611")
-            })
+            .find(|block| block.contains(&cmp_reader))
             .expect("multi-get map example in prim_tty_sighandler module dump");
         let mut module = BeamModuleAssembler::new(2);
         // The selected erts block starts with the source already cached in ARG1 (rdi), as
@@ -1103,12 +1105,12 @@ mod tests {
                 ArgVal::X(0),
                 ArgVal::Word(6),
                 &[
-                    ArgVal::Immediate(33931),
+                    ArgVal::Immediate(parent),
                     ArgVal::X(SCRATCH_X_REG),
-                    ArgVal::Word(0xA0CFAE5A7B1DDE7E),
-                    ArgVal::Immediate(505611),
+                    ArgVal::Word(immediate_internal_hash(parent)),
+                    ArgVal::Immediate(reader),
                     ArgVal::X(SCRATCH_X_REG),
-                    ArgVal::Word(0x9F1673045FDAB106),
+                    ArgVal::Word(immediate_internal_hash(reader)),
                 ],
             )
             .unwrap();
@@ -1176,6 +1178,7 @@ mod tests {
             "{expected:?}; actual={code:02x?}"
         );
 
+        let connection_id = erts_boot_atom_word("connection_id");
         let hash_block = full_op_blocks(&dump, "i_get_map_element_hash_fScWS")
             .into_iter()
             .find(|block| block.iter().any(|line| line == "call L1351"))
@@ -1189,8 +1192,8 @@ mod tests {
             .emit_i_get_map_element_hash(
                 ArgVal::Label(1),
                 ArgVal::X(0),
-                ArgVal::Immediate(10443),
-                ArgVal::Word(3942270382581511675),
+                ArgVal::Immediate(connection_id),
+                ArgVal::Word(immediate_internal_hash(connection_id)),
                 ArgVal::X(2),
             )
             .unwrap();

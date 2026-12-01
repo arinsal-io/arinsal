@@ -15,7 +15,10 @@ use std::sync::Arc;
 
 mod raw;
 
-pub use raw::{ErtsMessageRef, ExitSignalData, HeapFragmentTerm};
+pub use raw::{
+    ErtsMessageRef, ExitSignalData, HFRAG_MEM_OFFSET, HeapFragmentTerm, from_message_buffer,
+    into_message_buffer,
+};
 
 use crate::bits::{RefcBinary, WritableBinary};
 use crate::heap::{ErlOffHeap, HeapAlloc, link_magic_thing, link_node_thing, store};
@@ -1156,6 +1159,24 @@ impl NodeFragment {
     /// Set the head fragment's `used_size` to the environment's current heap pointer.
     pub fn set_head_used(&mut self, used: usize) {
         crate::raw::message_fragment_set_used_size(self.header.as_ptr(), used);
+    }
+
+    /// Cover the unused part of the allocated control area with a heap filler.
+    // Port of erts/emulator/beam/erl_term.h (erts_write_heap_filler), OTP-29.1.1.
+    pub fn write_heap_filler(&mut self, end: usize) {
+        let used = crate::raw::message_fragment_used_size(self.header.as_ptr());
+        if end > used {
+            let words = end - used;
+            let filler = self.fragment_mut().alloc_halloc(words);
+            crate::raw::store(
+                filler as usize,
+                (((words - 1) as u64) << 6) | crate::POS_BIG,
+            );
+            // Fragment readers borrow these words as a Rust slice.
+            for index in 1..words {
+                crate::raw::store(filler.wrapping_add(index) as usize, 0);
+            }
+        }
     }
 
     pub(crate) fn into_mbuf(self) -> MbufList {

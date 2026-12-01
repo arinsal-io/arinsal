@@ -552,21 +552,10 @@ fn create_child(
     // takes the process struct and its table entry first, and the fields are then initialized
     // in place.
     let system_proc = so.system_proc;
-    let init_child = |child_pid: Pid, child: &mut Process| -> Result<(), VmError> {
-        // Both active and user priority come from so->priority; a normal priority is the
-        // absent flag (process_info reports `normal` for it).
-        if priority != Priority::Normal {
-            crate::natives::proc::set_flag(
-                child,
-                "priority",
-                Term::atom(match priority {
-                    Priority::Max => atoms::MAX,
-                    Priority::High => atoms::HIGH,
-                    Priority::Normal => atoms::NORMAL,
-                    Priority::Low => atoms::LOW,
-                }),
-            );
-        }
+    let init_child = |child_pid: Pid,
+                      child: &mut Process,
+                      initial: &mut arinsal_term::ErtsCodeMfa|
+     -> Result<(), VmError> {
         child.heap.set_fullsweep_after(fullsweep_after);
         // Port of erts/emulator/beam/erl_process.c:12552-12553 (erl_create_process:
         // SPO_ASYNC_DIST sets F_ASYNC_DIST), OTP-29.1.1.
@@ -578,12 +567,12 @@ fn create_child(
             child.init_off_heap_msgq();
         }
         // Port of erl_process.c:12614 (`p->current = &p->u.initial`), OTP-29.1.1.
-        child.initial = arinsal_term::ErtsCodeMfa {
+        *initial = arinsal_term::ErtsCodeMfa {
             module: Term::atom(m).tagged_word(),
             function: Term::atom(f).tagged_word(),
             arity,
         };
-        child.heap.abi.current = std::ptr::from_ref(&child.initial).cast();
+        child.heap.abi.current = std::ptr::from_mut(initial).cast();
         child.group_leader = Some(group_leader);
         child.parent = Some(parent_pid);
         // `args` is copied with copy_struct_litopt and the three arg registers take mod, func

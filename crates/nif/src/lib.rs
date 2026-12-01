@@ -22,9 +22,9 @@ pub use terms::{
     enif_inspect_iolist_as_binary, enif_is_binary, enif_is_empty_list, enif_is_exception,
     enif_is_identical, enif_is_map, enif_make_atom, enif_make_atom_len, enif_make_badarg,
     enif_make_binary, enif_make_copy, enif_make_double, enif_make_existing_atom, enif_make_int,
-    enif_make_int64, enif_make_list_from_array, enif_make_map_from_arrays, enif_make_new_binary,
-    enif_make_string_len, enif_make_sub_binary, enif_make_tuple_from_array, enif_make_uint,
-    enif_make_uint64, enif_make_ulong, enif_raise_exception, enif_realloc_binary,
+    enif_make_int64, enif_make_list_cell, enif_make_list_from_array, enif_make_map_from_arrays,
+    enif_make_new_binary, enif_make_string_len, enif_make_sub_binary, enif_make_tuple_from_array,
+    enif_make_uint, enif_make_uint64, enif_make_ulong, enif_raise_exception, enif_realloc_binary,
     enif_release_binary, enif_self, enif_set_pid_undefined,
 };
 
@@ -39,8 +39,9 @@ pub use ioq::{
 pub use iovec::{ErlNifIOVec, SysIOVec, enif_inspect_iovec};
 pub use raw::{adopt_allocated_resource, with_callback_resource};
 pub use res_monitor::{
-    ResourceMonitor, enif_demonitor_process, enif_monitor_process, remove_resource_monitor,
-    resource_monitor,
+    ResourceMonitor, enif_demonitor_process, enif_monitor_process, erts_fire_nif_monitor,
+    erts_nif_demonitored, monitored_resource_ref, remove_resource_monitor, resource_monitor,
+    resource_monitor_not_sent,
 };
 pub use resources::{
     LibraryRefs, enif_alloc_resource, enif_get_resource, enif_init_resource_type,
@@ -670,10 +671,42 @@ impl ErlNifEnv {
     /// (full_flush_env), OTP-29.1.1. A dirty call's shadow heap is flushed into the real
     /// process by the dirty executor (`erts_flush_dirty_shadow_proc`).
     pub fn post_nif(mut self) -> bool {
+        self.flush_env();
+        self.exception_thrown
+    }
+
+    /// Flushes the heap cursors before a dirty call merges its shadow back into the process.
+    // Port of erts/emulator/beam/erl_nif.c:546-552 (full_flush_env), OTP-29.1.1.
+    pub fn flush_env(&mut self) {
         if let Some(p) = self.heap.proc_env() {
             p.flush_env();
         }
+    }
+
+    /// Whether this call raised an exception with `enif_raise_exception`.
+    pub fn exception_thrown(&self) -> bool {
         self.exception_thrown
+    }
+
+    /// The heap bound to this NIF environment.
+    pub fn process_heap(&self) -> &ProcessHeap {
+        match &self.heap {
+            EnvHeap::Proc(p) => p.proc_ref(),
+            EnvHeap::Owned(..) => unreachable!("a dirty NIF uses its scheduler's shadow process"),
+        }
+    }
+
+    /// Change `env->proc` to the dirty shadow that uses the cached heap cursors.
+    // Port of erts/emulator/beam/erl_nif.c:453 (erts_call_dirty_nif), OTP-29.1.1.
+    pub fn bind_dirty_shadow(&mut self, shadow: &mut ProcessHeap) -> *mut ProcessHeap {
+        let p = self
+            .heap
+            .proc_env()
+            .expect("a dirty NIF uses a process environment");
+        debug_assert_eq!(p.hp, shadow.abi.htop);
+        debug_assert_eq!(p.hp_end, shadow.heap_limit());
+        p.proc = shadow;
+        p.proc
     }
 }
 
@@ -981,6 +1014,26 @@ impl NifLibrary {
             fptr,
             (argv, argc),
         )
+    }
+
+    /// Prepare a dirty call's environment while the real process still holds MAIN.
+    // Port of erts/emulator/beam/erl_nif.c:451-460 (erts_call_dirty_nif), OTP-29.1.1.
+    pub fn pre_dirty_nif(&self, p: &mut ProcessHeap) -> ErlNifEnv {
+        let mut env = ErlNifEnv::pre_nif(p);
+        env.priv_data = self.priv_data.load(Ordering::Acquire);
+        env
+    }
+
+    /// Invoke a dirty callback between release and reacquisition of the real process's MAIN.
+    // Port of erts/emulator/beam/erl_nif.c:468-500 (erts_call_dirty_nif), OTP-29.1.1.
+    pub fn call_dirty_nif(
+        &self,
+        env: &mut ErlNifEnv,
+        fptr: NifFn,
+        args: (*const Term, usize),
+    ) -> Term {
+        let _call = self.halt_calls.enter();
+        call_fptr(env, fptr, args)
     }
     /// One call of `fptr` without a process context: the environment is process independent
     /// (the "phony" one), so nothing the call allocates is on a process heap and only an

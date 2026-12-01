@@ -25,29 +25,6 @@ fn badarg() -> VmError {
     VmError::Freason(arinsal_term::exc::EXC_BADARG)
 }
 
-fn flag_value(process: &Process, name: &str) -> Option<Term> {
-    match name {
-        "error_handler" => crate::proc_create::raw::erts_psd_get_term(
-            &process.psd,
-            crate::proc_create::raw::ERTS_PSD_ERROR_HANDLER,
-        ),
-        "priority" => process.user_priority,
-        _ => None,
-    }
-}
-
-pub(crate) fn set_flag(process: &mut Process, name: &str, value: Term) -> Option<Term> {
-    match name {
-        "error_handler" => crate::proc_create::raw::erts_psd_set_term(
-            &mut process.psd,
-            crate::proc_create::raw::ERTS_PSD_ERROR_HANDLER,
-            Some(value),
-        ),
-        "priority" => process.user_priority.replace(value),
-        _ => unreachable!("unknown process flag {name}"),
-    }
-}
-
 pub(crate) fn list(term: Term) -> Option<Vec<Term>> {
     let mut result = Vec::new();
     for_each_list_item(term, |item| {
@@ -441,50 +418,6 @@ const PI_ARGS: [ProcessInfoArg; PROCESS_INFO_ARG_COUNT] = [
     ),
 ];
 
-const PROCESS_INFO_ARG_NAMES: [&str; PROCESS_INFO_ARG_COUNT] = [
-    "registered_name",
-    "current_function",
-    "initial_call",
-    "status",
-    "messages",
-    "message_queue_len",
-    "links",
-    "monitors",
-    "monitored_by",
-    "dictionary",
-    "trap_exit",
-    "error_handler",
-    "heap_size",
-    "stack_size",
-    "memory",
-    "garbage_collection",
-    "group_leader",
-    "reductions",
-    "priority",
-    "trace",
-    "binary",
-    "sequential_trace_token",
-    "catchlevel",
-    "backtrace",
-    "last_calls",
-    "total_heap_size",
-    "suspending",
-    "min_heap_size",
-    "min_bin_vheap_size",
-    "max_heap_size",
-    "current_location",
-    "current_stacktrace",
-    "message_queue_data",
-    "garbage_collection_info",
-    "magic_ref",
-    "fullsweep_after",
-    "parent",
-    "async_dist",
-    "dictionary",
-    "label",
-    "priority_messages",
-];
-
 const PROCESS_INFO_1_ARGS: [u8; 17] = [0, 1, 2, 3, 5, 6, 9, 10, 11, 18, 16, 25, 12, 13, 17, 15, 26];
 
 /// Append one selector to the caller's `process_info_bif` arrays.
@@ -724,13 +657,26 @@ pub(crate) fn scheduler_priority(name: &str) -> Option<Priority> {
     }
 }
 
-/// The process's user priority (`process_flag(priority, _)`).
+/// Read `ERTS_PSFLGS_GET_USR_PRIO(p->state)` for the process.
 pub(crate) fn user_priority(process: &Process) -> Priority {
-    flag_value(process, "priority")
-        .and_then(atom_name)
-        .as_deref()
-        .and_then(scheduler_priority)
-        .unwrap_or(Priority::Normal)
+    let state = process
+        .heap
+        .abi
+        .state
+        .load(std::sync::atomic::Ordering::Relaxed);
+    Priority::from_index(arinsal_sched::psflg::usr_prio(state) as u8)
+}
+
+/// The `am_*` result for a process's user priority.
+// Port of erts/emulator/beam/erl_process.c (erts_get_process_priority), OTP-29.1.1.
+pub(crate) fn priority_term(priority: Priority) -> Term {
+    use arinsal_term::atoms;
+    Term::atom(match priority {
+        Priority::Max => atoms::MAX,
+        Priority::High => atoms::HIGH,
+        Priority::Normal => atoms::NORMAL,
+        Priority::Low => atoms::LOW,
+    })
 }
 
 // Port of erts/emulator/beam/bif.c:2028-2145 (process_flag_2), OTP-29.1.1.
@@ -756,18 +702,12 @@ pub(crate) fn flag(process: &mut Process, name: Atom, value: Term) -> Result<Ter
             if value.as_atom().is_none() {
                 return Err(badarg());
             }
-            set_flag(process, "error_handler", value)
-                .unwrap_or_else(|| Term::atom(arinsal_term::atoms::ERROR_HANDLER))
-        }
-        arinsal_term::atoms::PRIORITY => {
-            if !["low", "normal", "high", "max"]
-                .iter()
-                .any(|n| value == crate::atom_cache::put(n))
-            {
-                return Err(badarg());
-            }
-            set_flag(process, "priority", value)
-                .unwrap_or_else(|| Term::atom(arinsal_term::atoms::NORMAL))
+            crate::proc_create::raw::erts_psd_set_term(
+                &mut process.psd,
+                crate::proc_create::raw::ERTS_PSD_ERROR_HANDLER,
+                Some(value),
+            )
+            .unwrap_or_else(|| Term::atom(arinsal_term::atoms::ERROR_HANDLER))
         }
         // Port of erts/emulator/beam/bif.c:2031-2041 (process_flag_2, am_async_dist), OTP-29.1.1.
         arinsal_term::atoms::ASYNC_DIST => {
@@ -1176,16 +1116,12 @@ fn process_info_aux(
                 arinsal_term::atoms::FALSE
             },
         ),
-        11 | 18 => {
-            // The flag name is needed as text for the process flag table, and the defaults
-            // are per name; only these arms read it.
-            let text = PROCESS_INFO_ARG_NAMES[item_ix];
-            flag_value(src.read(process), text).unwrap_or_else(|| match text {
-                "priority" => Term::atom(arinsal_term::atoms::NORMAL),
-                "error_handler" => Term::atom(arinsal_term::atoms::ERROR_HANDLER),
-                _ => Term::small(0).unwrap(),
-            })
-        }
+        11 => crate::proc_create::raw::erts_psd_get_term(
+            &src.read(process).psd,
+            crate::proc_create::raw::ERTS_PSD_ERROR_HANDLER,
+        )
+        .unwrap_or_else(|| Term::atom(arinsal_term::atoms::ERROR_HANDLER)),
+        18 => priority_term(user_priority(src.read(process))),
         23 => process_info_item_backtrace(factory, process, *reserve)?,
         20 => process_info_item_binary(factory, process, *reserve),
         22 => Term::small(0).unwrap(),
@@ -1533,8 +1469,13 @@ fn process_info_item_monitored_by(
     let mut items = process
         .lt_monitors
         .iter()
-        .filter(|monitor| monitor.kind() != crate::monitor_link::node_type::MONITOR_SUSPEND)
-        .map(|monitor| Item::Term(monitor.other()))
+        .filter_map(|monitor| match monitor.kind() {
+            crate::monitor_link::node_type::MONITOR_SUSPEND => None,
+            crate::monitor_link::node_type::MONITOR_RESOURCE => {
+                arinsal_nif::monitored_resource_ref(monitor).map(Item::Magic)
+            }
+            _ => Some(Item::Term(monitor.other())),
+        })
         .collect::<Vec<_>>();
     for monitor in process
         .monitors
@@ -1553,13 +1494,6 @@ fn process_info_item_monitored_by(
         }
     }
     items.reverse();
-    items.extend(
-        process
-            .resource_monitors
-            .values()
-            .filter_map(|monitor| monitor.resource_ref())
-            .map(Item::Magic),
-    );
     *info_reds = info_reds.saturating_add((items.len() / 4) as i32);
 
     let mut result = Term::NIL;
@@ -1637,7 +1571,7 @@ fn process_info_item_initial_call(
 ) -> Result<Term, VmError> {
     // Port of erts/emulator/beam/erl_bif_info.c:1649-1654 (`ERTS_PI_IX_INITIAL_CALL`): read
     // `rp->u.initial` as words and preserve the stored terms as-is.
-    let initial = src.read(process).initial;
+    let initial = *src.read(process).initial_mfa().ok_or_else(badarg)?;
     let arity = Term::small(initial.arity as i64).ok_or_else(badarg)?;
     Ok(info_produce(factory, process, reserve, 4, |block| {
         block.tuple3(

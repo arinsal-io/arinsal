@@ -94,7 +94,7 @@ ERL_NIF_INIT(dirty_nif_reds, funcs, NULL, NULL, NULL, NULL)
 
 const REDS_ERL_SOURCE: &str = r#"
 -module(dirty_nif_reds).
--export([run/0, run/1, cpu_sleep/1, io_sleep/1]).
+-export([run/0, run/1, run_statistics/1, cpu_sleep/1, io_sleep/1]).
 -nifs([cpu_sleep/1, io_sleep/1]).
 
 run(Path) ->
@@ -103,6 +103,25 @@ run(Path) ->
     Io = [delta(fun() -> io_sleep(20) end) || _ <- lists:seq(1, 3)],
     {lists:all(fun(D) -> D >= 80000 andalso D =< 280000 end, Cpu),
      lists:all(fun(D) -> D =< 100 end, Io)}.
+
+run_statistics(Path) ->
+    ok = erlang:load_nif(Path, []),
+    Before = dirty_reductions(),
+    Io = delta(fun() -> io_sleep(25) end),
+    AfterIo = dirty_reductions(),
+    Cpu = delta(fun() -> cpu_sleep(25) end),
+    AfterCpu = dirty_reductions(),
+    CpuQueueReds = AfterCpu - AfterIo,
+    %% Approximate totals include dirty queues, while exact totals include only
+    %% normal queues. The two samples can see slightly different normal work.
+    true = Io < 100 andalso abs(AfterIo - Before) < 4000,
+    true = CpuQueueReds >= 96000 andalso abs(CpuQueueReds - Cpu) < 4000,
+    ok.
+
+dirty_reductions() ->
+    {Total, _} = erlang:statistics(reductions),
+    {Exact, _} = erlang:statistics(exact_reductions),
+    Total - Exact.
 
 delta(Fun) ->
     {reductions, R0} = process_info(self(), reductions),
@@ -283,7 +302,7 @@ fn check_entry(module: &str, c_source: &str, erl_source: &str, entry: &str) {
         Ok(result) => result.term,
         Err(error) => panic!("{module}:run/0 failed on Arinsal: {error}"),
     };
-    assert_eq!(actual, expected, "{module}:run/0");
+    similar_asserts::assert_eq!(actual, expected, "{module}:{entry}/1");
 }
 
 fn check(module: &str, c_source: &str, erl_source: &str) {
@@ -298,6 +317,16 @@ fn dirty_nifs_and_scheduled_continuations_match_erts() {
 #[test]
 fn dirty_cpu_nif_is_charged_by_time_like_erts() {
     check("dirty_nif_reds", REDS_NIF_SOURCE, REDS_ERL_SOURCE);
+}
+
+#[test]
+fn dirty_nif_reductions_are_in_ordinary_scheduler_statistics_like_erts() {
+    check_entry(
+        "dirty_nif_reds",
+        REDS_NIF_SOURCE,
+        REDS_ERL_SOURCE,
+        "run_statistics",
+    );
 }
 
 #[test]

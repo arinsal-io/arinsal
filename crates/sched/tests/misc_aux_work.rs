@@ -83,16 +83,21 @@ impl Task for Probe {
         }
     }
 
-    fn take_dirty_job(&mut self, kind: DirtyKind, _esdp: &Self::SchedulerData) -> Option<DirtyJob> {
+    fn take_dirty_job(
+        c_p: &mut arinsal_sched::CP<'_, Self>,
+        kind: DirtyKind,
+        _esdp: &Self::SchedulerData,
+    ) -> DirtyJob {
         assert_eq!(kind, DirtyKind::Cpu);
-        if self.dirty_job_taken {
-            return None;
-        }
-        self.dirty_job_taken = true;
-        let dirty_id = self.dirty_id.clone();
-        let count = Arc::clone(&self.count);
-        let reports = self.reports.clone();
-        Some(Box::new(move || {
+        c_p.state()
+            .fetch_and(!arinsal_sched::psflg::DIRTY_CPU_PROC, Ordering::SeqCst);
+        let task = c_p.task();
+        assert!(!task.dirty_job_taken);
+        task.dirty_job_taken = true;
+        let dirty_id = task.dirty_id.clone();
+        let count = Arc::clone(&task.count);
+        let reports = task.reports.clone();
+        Box::new(move || {
             dirty_id.send(erts_get_scheduler_id()).unwrap();
             erts_schedule_misc_aux_work(
                 2,
@@ -104,7 +109,7 @@ impl Task for Probe {
                 }),
             );
             Box::new(())
-        }))
+        })
     }
 
     fn finish_dirty_job(&mut self, _result: Box<dyn std::any::Any>, _esdp: &Self::SchedulerData) {

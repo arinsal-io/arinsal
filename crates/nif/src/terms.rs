@@ -1,4 +1,5 @@
 //! Term-oriented NIF entry points.
+// Port of erts/emulator/beam/erl_nif.c, OTP-29.1.1.
 use crate::raw::{
     binary_view, cons, cstr, deref_mut, float_view, list_iter, slice, tuple_view,
     write_empty_iolist_binary, write_inspected_binary,
@@ -6,7 +7,7 @@ use crate::raw::{
 use crate::{ErlNifBinary, ErlNifEnv, bits, put, term};
 use arinsal_term::{
     Term, TermBuilder, TermKind, cmp, copy_term, exact_eq, global_atoms, internal_salted_hash,
-    make_hash2, size_object, writable_bytes_mut,
+    make_hash2, size_object,
 };
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::hint::black_box;
@@ -791,21 +792,32 @@ pub extern "C" fn enif_make_binary(e: *mut ErlNifEnv, bin: *mut ErlNifBinary) ->
         built(env(e), |builder| builder.binary(bytes))
     }
 }
+// Port of erts/emulator/beam/erl_nif.c:1463 (enif_make_new_binary), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_make_new_binary(e: *mut ErlNifEnv, size: usize, out: *mut Term) -> *mut u8 {
-    if out.is_null() || size > isize::MAX as usize {
+    let Some(bit_len) = size.checked_mul(8) else {
         return ptr::null_mut();
     };
-    let zeros = vec![0u8; size];
-    let result = built(env(e), |builder| {
-        builder.writable_binary(&zeros, size * 8, size)
-    });
-    if bits(result) == 0 {
+    if out.is_null() || bit_len > isize::MAX as usize {
+        return ptr::null_mut();
+    }
+
+    let result = match &mut env(e).heap {
+        super::EnvHeap::Owned(heap, _) => {
+            TermBuilder::new(heap.as_mut()).bitstring_with_address(bit_len)
+        }
+        super::EnvHeap::Proc(process) => {
+            process.flush_env();
+            let result = TermBuilder::new(process.proc_mut()).bitstring_with_address(bit_len);
+            process.cache_env();
+            result
+        }
+    };
+    let Ok((binary, address)) = result else {
         return ptr::null_mut();
     };
-    put(out, result);
-    // SAFETY: writable_binary returns an exclusive, live owner held by the environment.
-    unsafe { writable_bytes_mut(result) }.map_or(ptr::null_mut(), |b| b.as_mut_ptr())
+    put(out, binary);
+    address as *mut u8
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_make_sub_binary(

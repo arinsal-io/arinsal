@@ -5,7 +5,7 @@ const MODULE: &str = "spawn_priority_diff";
 const SOURCE: &str = r#"
 -module(spawn_priority_diff).
 -behaviour(gen_server).
--export([run/0, init/1, handle_call/3, handle_cast/2,
+-export([run/0, run_queue_pick/0, init/1, handle_call/3, handle_cast/2,
          handle_info/2, terminate/2, code_change/3]).
 
 run() ->
@@ -27,6 +27,17 @@ run() ->
     ServerPriority = process_info(Server, priority),
     ok = gen_server:stop(Server),
     {SpawnPriority, ProcLibPriority, ServerPriority}.
+
+run_queue_pick() ->
+    process_flag(scheduler, 1),
+    process_flag(priority, max),
+    Parent = self(),
+    [spawn_opt(fun() -> Parent ! {ran, Name} end,
+               [{priority, Priority}, {scheduler, 1}])
+     || {Name, Priority} <- [{low_first, low}, {normal_first, normal},
+                             {low_second, low}, {normal_second, normal},
+                             {high, high}, {max, max}]],
+    [receive {ran, Name} -> Name end || _ <- lists:seq(1, 6)].
 
 init(State) -> {ok, State}.
 handle_call(_Request, _From, State) -> {reply, ok, State}.
@@ -51,6 +62,37 @@ fn spawn_opt_priority_is_visible_through_spawn_proc_lib_and_gen_server() {
     similar_asserts::assert_eq!(
         expected,
         CallResult::Ok(OwnedTerm::Tuple(vec![high.clone(), high.clone(), high,]))
+    );
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
+}
+
+#[test]
+fn run_queue_pick_matches_erts_for_max_high_normal_and_low() {
+    let reference = RefErl::start().expect("OTP 29.1.1 is required for this test");
+    let beam = reference.compile_named(MODULE, SOURCE, &[]).unwrap();
+    reference.load(MODULE, &beam).unwrap();
+    let expected = reference.call(MODULE, "run_queue_pick", &[]);
+
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam).unwrap();
+    let actual = vm.eval_scheduled(MODULE, "run_queue_pick", &[], 1).unwrap();
+
+    similar_asserts::assert_eq!(
+        expected,
+        CallResult::Ok(OwnedTerm::List {
+            elems: [
+                "max",
+                "high",
+                "normal_first",
+                "normal_second",
+                "low_first",
+                "low_second"
+            ]
+            .into_iter()
+            .map(OwnedTerm::atom)
+            .collect(),
+            tail: Box::new(OwnedTerm::Nil),
+        })
     );
     similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }

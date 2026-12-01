@@ -486,16 +486,11 @@ impl MagicBin {
         }
     }
 
-    /// Gives a monitor token access to a payload whose owner has already acquired the
-    /// corresponding external monitor count.
-    ///
-    /// # Safety
-    /// The caller must hold one resource-monitor count for this exact block until the returned
-    /// token is dropped.
-    // Port of erts/emulator/beam/erl_nif.c (enif_monitor_process), OTP-29.1.1.
-    pub unsafe fn monitor_ref<T: MagicPayload>(&self) -> Option<MagicMonitor> {
+    /// `ERTS_MAGIC_BIN_UNALIGNED_DATA` of the counted block, when it has a `T` payload.
+    pub fn payload_ptr<T: MagicPayload>(&self) -> Option<NonNull<T>> {
         self.downcast_ref::<T>()?;
-        Some(MagicMonitor(self.0))
+        // SAFETY: this block has a live T at the known payload offset.
+        Some(unsafe { self.block().byte_add(data_offset::<T>()).cast() })
     }
 
     /// Transfers this count to the NIF C owner and returns its trailing data pointer.
@@ -626,6 +621,18 @@ impl std::fmt::Debug for MagicBin {
 pub struct MagicMonitor(usize);
 
 impl MagicMonitor {
+    /// Recover the magic binary from the resource pointer carried by a monitor target.
+    ///
+    /// # Safety
+    /// `payload` must hold a live monitor count on its magic binary. The count must
+    /// cover all uses of this token, up to and including the last acknowledgement.
+    // Port of erts/emulator/beam/erl_nif.c (erts_fire_nif_monitor), OTP-29.1.1.
+    pub unsafe fn from_payload_ptr<T: MagicPayload>(payload: NonNull<T>) -> Self {
+        // SAFETY: the live target count protects the header at this known offset.
+        let block = unsafe { payload.byte_sub(data_offset::<T>()).cast::<MagicRef>() };
+        Self(block.as_ptr() as usize)
+    }
+
     fn block(&self) -> NonNull<MagicRef> {
         NonNull::new(self.0 as *mut MagicRef).expect("magic monitor block")
     }

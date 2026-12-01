@@ -283,6 +283,7 @@ dependencies = [
  "arinsal_etf",
  "arinsal_external",
  "arinsal_maps",
+ "arinsal_sched",
  "arinsal_term",
  "arinsal_term_test_symbols",
  "cc",
@@ -430,6 +431,7 @@ dependencies = [
  "parking_lot",
  "rustix",
  "similar-asserts",
+ "smallvec",
 ]
 
 [[package]]

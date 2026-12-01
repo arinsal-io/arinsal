@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod elink;
 mod emon;
+pub(crate) mod raw;
 pub(crate) use elink::{
     DistLinkHalf, proc_exit_handle_link, reply_dist_unlink_ack, send_link_exit_noconnection,
 };
@@ -210,6 +211,12 @@ fn create_channel(
             let Some(ctrlr) = Pid::from_term(args[1]) else {
                 return badarg_res;
             };
+            {
+                let mut entry = dep.lock();
+                if entry.pending_nodedown {
+                    return suspend_nodeup(process, ctx, &mut entry, args);
+                }
+            }
             let scdc = SetupConnDistCtrl {
                 dep,
                 node: args[0],
@@ -262,6 +269,9 @@ fn create_channel(
             if !owns_tcp_port || entry.dist.is_some() {
                 return badarg_res;
             }
+            if entry.pending_nodedown {
+                return suspend_nodeup(process, ctx, &mut entry, args);
+            }
             // erts_prtsd_set(pp, ERTS_PRTSD_DIST_ENTRY, dep)
             if let Some(port) = runtime.ports.get(port_id) {
                 port.set_dist_entry(Some(dep.clone()));
@@ -292,6 +302,23 @@ fn create_channel(
         }
     };
     tuple(process, vec![Term::atom(res_tag), res])
+}
+
+// Port of erts/emulator/beam/dist.c (erts_internal_create_dist_channel_3, suspend),
+// OTP-29.1.1.
+fn suspend_nodeup(
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, Process>,
+    entry: &mut node_tables::NodeEntry,
+    args: &[Term],
+) -> Result<Term, VmError> {
+    debug_assert!(entry.suspended_nodeup.is_none());
+    entry.suspended_nodeup = Some(ctx.erts_suspend(process));
+    Err(crate::natives::bif::erts_bif_yield(
+        process,
+        crate::bif_table::bif_index("erts_internal", "create_dist_channel", 3),
+        args,
+    ))
 }
 
 /// `BUMP_REDS(p, gc)` (bif.h): charge `reds` to the running BIF's process.
@@ -636,8 +663,10 @@ pub(crate) fn put_data(
     if bytes.is_empty() {
         return Ok(Term::atom(arinsal_term::atoms::OK));
     }
-    let (handle_id, sysname, connection_id, packet) =
-        with_dhandle_input(handle, ctx.pid(), |state, sysname, connection_id| {
+    let (handle_id, sysname, connection_id, packet) = with_dhandle_input(
+        handle,
+        ctx.pid(),
+        |state, sequences, sysname, connection_id| {
             state.read = state.read.saturating_add(1);
             let packet = arinsal_etf::decode_dist_packet_indexed(
                 &bytes,
@@ -655,14 +684,17 @@ pub(crate) fn put_data(
                 },
             )
             .ok()
-            .map(|packet| reassemble_fragment(state, packet, sysname, connection_id));
+            .map(|packet| {
+                reassemble_fragment(sequences, state.flags, packet, sysname, connection_id)
+            });
             Ok((
                 state.handle,
                 node_tables::dist_entry_name_text(sysname),
                 connection_id,
                 packet,
             ))
-        })?;
+        },
+    )?;
     let runtime = process.runtime;
     let packet = match packet {
         Some(Ok(Some(packet))) => packet,
@@ -793,7 +825,6 @@ fn dist_ext(
     ErtsDistExternal {
         // `binp = NULL`: the bytes are the input buffer.
         data: ErtsDistExternalData::input(packet.payload.into_boxed_slice()),
-        fragments: Vec::new(),
         flags: ERTS_DIST_EXT_DFLAG_HDR | ERTS_DIST_EXT_ATOM_TRANS_TAB,
         connection_id,
         heap_size: -1,
@@ -827,22 +858,22 @@ fn net_message(
     runtime: &'static crate::process::Runtime,
     handle: u64,
     sysname: &str,
-    (mut edep, fragment): DistInput,
+    mut edep: DistInput,
 ) -> Result<(), VmError> {
     use crate::natives::external_dist::{erts_decode_dist_ext, erts_decode_dist_ext_size};
-    let fragmented = fragment.is_some();
-    let (ctl_len, mut ctl) = if let Some(fragment) = fragment {
-        fragment
-    } else {
-        let ctl_len = usize::try_from(erts_decode_dist_ext_size(None, &mut edep, false, false))
-            .map_err(|_| badarg())?;
-        (ctl_len, NodeFragment::new_message_buffer(ctl_len))
-    };
-    let arg = {
-        let mut target = ctl.fragment_mut();
-        let mut factory = arinsal_term::HeapReservation::new(&mut target, ctl_len);
-        erts_decode_dist_ext(None, &mut factory, &mut edep, false).ok_or_else(badarg)?
-    };
+    let mut tmp_ctl;
+    let arg = match &mut edep {
+        DistInput::Stack(edep) => {
+            let ctl_len = usize::try_from(erts_decode_dist_ext_size(None, edep, false))
+                .map_err(|_| badarg())?;
+            tmp_ctl = NodeFragment::new_message_buffer(ctl_len);
+            let mut target = tmp_ctl.fragment_mut();
+            let mut factory = arinsal_term::HeapReservation::new(&mut target, ctl_len);
+            erts_decode_dist_ext(None, &mut factory, edep, false)
+        }
+        DistInput::Fragmented { ctl_len, external } => external.decode_control(*ctl_len),
+    }
+    .ok_or_else(badarg)?;
     // The payload is sized by its receiver (`erts_decode_dist_ext_size(edep, 1, 1)`).
     edep.heap_size = -1;
     let tuple = arinsal_term::raw::Tuple::try_from(arg).map_err(|_| badarg())?;
@@ -851,11 +882,7 @@ fn net_message(
     let Some(op) = parts.first().and_then(|op| op.as_small()) else {
         return Err(badarg());
     };
-    if fragmented {
-        net_message_dispatch(runtime, handle, sysname, op, &parts, edep, Some(ctl))
-    } else {
-        net_message_dispatch(runtime, handle, sysname, op, &parts, edep, None)
-    }
+    net_message_dispatch(runtime, handle, sysname, op, &parts, edep)
 }
 
 /// The `switch (type)` of [`erts_net_message`] over the decoded control tuple `parts`
@@ -867,8 +894,7 @@ fn net_message_dispatch(
     sysname: &str,
     op: i64,
     parts: &[Term],
-    edep: ErtsDistExternal,
-    mut hfrag: Option<NodeFragment>,
+    edep: DistInput,
 ) -> Result<(), VmError> {
     const FLG_PRIO: u64 = 1 << 0;
     const FLG_TOKEN: u64 = 1 << 1;
@@ -876,7 +902,7 @@ fn net_message_dispatch(
     const FLG_NAME: u64 = 1 << 3;
     const FLG_EXIT: u64 = 1 << 4;
     let arity = parts.len();
-    let fragmented = hfrag.is_some();
+    let fragmented = matches!(edep, DistInput::Fragmented { .. });
     let dep = global_atoms().intern(sysname).map_err(|_| badarg())?.0;
     // `is_external_pid(from) && dep == external_pid_dist_entry(from)`.
     let dep_pid = |term: Term| ctl_external_pid(term).filter(|sysname| sysname.0 == dep);
@@ -943,7 +969,7 @@ fn net_message_dispatch(
             let name = to.as_atom().ok_or_else(badarg)?;
             if let Some(rp) = runtime.reg.whereis_proc(name) {
                 let token = dist_token((op == 16).then(|| parts[4]), fragmented)?;
-                crate::process::erts_queue_dist_message(sched, rp, edep, hfrag, token, from);
+                crate::process::erts_queue_dist_message(sched, rp, edep, token, from);
             }
         }
         // DOP_SEND {2, '', To}, DOP_SEND_SENDER {22, From, To}, DOP_SEND_TT {12, '', To, Token},
@@ -960,7 +986,7 @@ fn net_message_dispatch(
             }
             // `erts_proc_lookup(to)`: an external pid names no local process.
             if let Some(rp) = ctl_internal_pid(to) {
-                crate::process::erts_queue_dist_message(sched, rp, edep, hfrag, token, parts[1]);
+                crate::process::erts_queue_dist_message(sched, rp, edep, token, parts[1]);
             }
         }
         // DOP_ALIAS_SEND {33, From, Alias}, DOP_ALIAS_SEND_TT {34, From, Alias, Token}
@@ -978,7 +1004,7 @@ fn net_message_dispatch(
                 Term::atom(edep.dep),
                 parts[1],
                 to,
-                Message::dist_external(edep, hfrag, token),
+                Message::dist_external(edep, token),
                 false,
                 fragmented,
             )?;
@@ -1017,7 +1043,7 @@ fn net_message_dispatch(
             }
             let prio = flags & FLG_PRIO != 0;
             let node = Term::atom(edep.dep);
-            let message = Message::dist_external(edep, hfrag, token);
+            let message = Message::dist_external(edep, token);
             if flags & FLG_EXIT != 0 {
                 // erts_proc_sig_send_dist_exit with the reason still encoded.
                 erts_proc_sig_send_dist_altact_exit(sched, from, to, message, prio)?;
@@ -1055,7 +1081,7 @@ fn net_message_dispatch(
             let (reason, reference) = if op == 21 {
                 Message::copy_with_reference(parts[4], reference)
             } else {
-                let mut reason = Message::dist_external(edep, hfrag, None);
+                let mut reason = Message::dist_external(edep, None);
                 let reference = reason.store_dist_ref(reference);
                 (reason, reference)
             };
@@ -1087,7 +1113,7 @@ fn net_message_dispatch(
             let token = dist_token(matches!(op, 13 | 25).then(|| parts[3]), false)?;
             dep_pid(parts[1]).ok_or_else(badarg)?;
             let to = ctl_internal_pid(parts[2]).ok_or_else(badarg)?;
-            let reason = dist_exit_reason(op < 24, parts, edep, &mut hfrag, token)?;
+            let reason = dist_exit_reason(op < 24, parts, edep, token)?;
             elink::send_dist_exit(sched, parts[1], to, true, reason);
         }
         // DOP_EXIT2 {8, ..}, DOP_EXIT2_TT {18, ..}, DOP_PAYLOAD_EXIT2 {26, ..},
@@ -1113,7 +1139,7 @@ fn net_message_dispatch(
                 }
                 return Err(badarg());
             };
-            let reason = dist_exit_reason(op < 24, parts, edep, &mut hfrag, token)?;
+            let reason = dist_exit_reason(op < 24, parts, edep, token)?;
             elink::send_dist_exit(sched, from, to, false, reason);
         }
         // DOP_SPAWN_REQUEST {29, ReqId, From, GroupLeader, {M,F,Arity}, Opts},
@@ -1146,12 +1172,11 @@ fn net_message_dispatch(
 fn dist_exit_reason(
     in_control: bool,
     parts: &[Term],
-    edep: ErtsDistExternal,
-    hfrag: &mut Option<NodeFragment>,
+    edep: DistInput,
     token: Option<Box<crate::seq_trace::Token>>,
 ) -> Result<Message, VmError> {
     if !in_control {
-        return Ok(Message::dist_external(edep, hfrag.take(), token));
+        return Ok(Message::dist_external(edep, token));
     }
     let mut reason = Message::copy_from(parts[parts.len() - 1])?;
     if let Some(token) = token {
@@ -1533,8 +1558,10 @@ pub(crate) fn ingest_port_data(
     let (handle, connection_id, packet) = {
         let mut entry = dep.lock();
         let connection_id = entry.connection_id;
-        let state = entry
-            .dist
+        let node_tables::NodeEntry {
+            dist, sequences, ..
+        } = &mut *entry;
+        let state = dist
             .as_mut()
             .filter(|state| state.port_id == Some(port_id))
             .ok_or_else(badarg)?;
@@ -1555,7 +1582,9 @@ pub(crate) fn ingest_port_data(
             },
         )
         .ok()
-        .map(|packet| reassemble_fragment(state, packet, dep.sysname, connection_id));
+        .map(|packet| {
+            reassemble_fragment(sequences, state.flags, packet, dep.sysname, connection_id)
+        });
         (state.handle, connection_id, packet)
     };
     match packet {
@@ -1574,30 +1603,41 @@ pub(crate) fn ingest_port_data(
     Ok(())
 }
 
-/// A pending distribution sequence (`dep->sequences` in `dist.c`).
-pub(crate) struct DistSeqNode {
-    next_fragment_id: u64,
-    ctl_len: usize,
-    hfrag: NodeFragment,
-    edep: ErtsDistExternal,
+/// Distribution input over the current packet or reassembled in a message heap buffer.
+pub(crate) enum DistInput {
+    Stack(ErtsDistExternal),
+    Fragmented {
+        ctl_len: usize,
+        external: raw::DistExtFragment,
+    },
 }
 
-impl std::fmt::Debug for DistSeqNode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DistSeqNode")
-            .field("next_fragment_id", &self.next_fragment_id)
-            .field("ctl_len", &self.ctl_len)
-            .finish_non_exhaustive()
+impl std::ops::Deref for DistInput {
+    type Target = ErtsDistExternal;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Stack(edep) => edep,
+            Self::Fragmented { external, .. } => external,
+        }
     }
 }
 
-type DistInput = (ErtsDistExternal, Option<(usize, NodeFragment)>);
+impl std::ops::DerefMut for DistInput {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Stack(edep) => edep,
+            Self::Fragmented { external, .. } => external,
+        }
+    }
+}
 
 /// Collect the packets of a distribution signal under the dist entry lock.
 ///
 /// Port of erts/emulator/beam/dist.c:2119-2165, OTP-29.1.1.
 fn reassemble_fragment(
-    state: &mut node_tables::DistState,
+    sequences: &mut raw::DistSeqTree,
+    flags: u64,
     packet: arinsal_etf::DistributionPacket,
     sysname: Atom,
     connection_id: u32,
@@ -1608,64 +1648,48 @@ fn reassemble_fragment(
             sequence_id: None,
             fragment_id: None,
             ..
-        } => Ok(Some((dist_ext(packet, sysname, connection_id), None))),
+        } => Ok(Some(DistInput::Stack(dist_ext(
+            packet,
+            sysname,
+            connection_id,
+        )))),
         DistributionHeader::Start {
             sequence_id: Some(sequence_id),
             fragment_id: Some(fragment_id),
             ..
         } if *fragment_id > 0 => {
-            if state.flags & node_tables::DFLAG_FRAGMENTS == 0 {
+            if flags & node_tables::DFLAG_FRAGMENTS == 0 {
                 return Err(badarg());
             }
             let sequence_id = *sequence_id;
             let fragment_id = *fragment_id;
+            if sequence_id == 0 {
+                return Ok(Some(DistInput::Stack(dist_ext(
+                    packet,
+                    sysname,
+                    connection_id,
+                ))));
+            }
             let mut edep = dist_ext(packet, sysname, connection_id);
             edep.data.retain_binary();
-            let ctl_len = usize::try_from(erts_decode_dist_ext_size(None, &mut edep, false, false))
+            let ctl_len = usize::try_from(erts_decode_dist_ext_size(None, &mut edep, false))
                 .map_err(|_| badarg())?;
-            let std::collections::hash_map::Entry::Vacant(slot) =
-                state.incoming_fragments.entry(sequence_id)
-            else {
-                return Err(badarg());
-            };
-            let hfrag = NodeFragment::new_message_buffer(ctl_len);
-            if fragment_id == 1 {
-                return Ok(Some((edep, Some((ctl_len, hfrag)))));
-            }
-            slot.insert(DistSeqNode {
-                next_fragment_id: fragment_id - 1,
-                ctl_len,
-                hfrag,
-                edep,
-            });
-            Ok(None)
+            sequences.start(sequence_id, fragment_id, ctl_len, edep)
         }
         DistributionHeader::Continuation {
             sequence_id,
             fragment_id,
         } => {
-            if state.flags & node_tables::DFLAG_FRAGMENTS == 0 {
+            if flags & node_tables::DFLAG_FRAGMENTS == 0 {
                 return Err(badarg());
             }
-            let sequence_id = *sequence_id;
-            let fragment_id = *fragment_id;
-            let Some(fragment) = state.incoming_fragments.get_mut(&sequence_id) else {
-                return Err(badarg());
-            };
-            if fragment.next_fragment_id != fragment_id || fragment_id == 0 {
-                return Err(badarg());
-            }
-            let mut data = ErtsDistExternalData::input(packet.payload.into_boxed_slice());
-            data.retain_binary();
-            fragment.edep.fragments.push(data);
-            if fragment_id > 1 {
-                fragment.next_fragment_id -= 1;
-                return Ok(None);
-            }
-            Ok(state
-                .incoming_fragments
-                .remove(&sequence_id)
-                .map(|fragment| (fragment.edep, Some((fragment.ctl_len, fragment.hfrag)))))
+            sequences.finish_fragment(
+                *sequence_id,
+                *fragment_id,
+                Some(ErtsDistExternalData::input(
+                    packet.payload.into_boxed_slice(),
+                )),
+            )
         }
         _ => Err(badarg()),
     }
@@ -1702,7 +1726,7 @@ pub(crate) fn erts_do_net_exits(
 // Port of erts/emulator/beam/dist.c:922 (erts_do_net_exits, "Call from distribution
 // controller (port/process)"), OTP-29.1.1.
 pub(crate) fn erts_do_net_exits_ctrl(
-    runtime: &crate::process::Runtime,
+    runtime: &'static crate::process::Runtime,
     dep: &node_tables::DistEntryRef,
     cid: crate::natives::erts_debug::DistCid,
     mut reason: Term,
@@ -1744,44 +1768,114 @@ pub(crate) fn erts_do_net_exits_ctrl(
             drv.abort_task(&task);
         }
     }
-    let (watchers, node_events, mld, suspendees) = {
-        let mut tables = node_tables::lock();
-        let (connection_id, visible, suspendees) = {
-            let mut entry = dep.lock();
-            // Port of erts/emulator/beam/dist.c:3599-3611 (discard output from an obsolete
-            // connection), OTP-29.1.1: only the controller of the current connection.
-            let current = entry.dist.as_ref().is_some_and(|state| match cid {
-                DistCid::Port(port_id) => state.port_id == Some(port_id),
-                DistCid::Pid(pid) => state.port_id.is_none() && state.owner == pid,
-            });
-            if !current {
-                return Ok(());
-            }
-            (
-                entry.connection_id,
-                entry.visible,
-                get_suspended_on_de(&mut entry),
-            )
+    let (cleanup, suspendees) = {
+        let tables = node_tables::lock();
+        let mut entry = dep.lock();
+        let current = entry.dist.as_ref().is_some_and(|state| match cid {
+            DistCid::Port(port_id) => state.port_id == Some(port_id),
+            DistCid::Pid(pid) => state.port_id.is_none() && state.owner == pid,
+        });
+        if !current {
+            return Ok(());
+        }
+        entry.state = node_tables::ConnState::Exiting;
+        let mld = entry.mld.take();
+        let seq = std::mem::take(&mut entry.sequences);
+        let suspendees = get_suspended_on_de(&mut entry);
+        let cleanup = ErtsConMonLnkSeqCleanup {
+            dep: dep.clone(),
+            connection_id: entry.connection_id,
+            visible: entry.visible,
+            mld,
+            seq,
+            yield_state: None,
+            node,
+            watchers: tables.node_watchers(&entry.name),
+            reason: nodedown_reason,
         };
-        let mld = tables.take_mld(&node);
-        let watchers = tables.disconnect(&node);
-        let events = tables.nodes_monitor_events(
-            "nodedown",
-            &node,
-            connection_id,
-            visible,
-            Some(nodedown_reason),
-        );
-        (watchers, events, mld, suspendees)
+        entry.set_not_connected();
+        entry.pending_nodedown = true;
+        (cleanup, suspendees)
     };
-    elink::links_connection_down(runtime, mld.clone());
-    emon::monitors_connection_down(runtime, mld.as_ref());
+    schedule_con_monitor_link_seq_cleanup(runtime, cleanup)?;
     resume_dist_senders(runtime, suspendees);
-    notify_node_watchers(runtime, &node, watchers)?;
-    send_nodes_monitor_events(runtime.scheduler()?, node_events)?;
     // Port of erts/emulator/beam/dist.c:1114 (erts_do_net_exits: dec_no_nodes).
     node_tables::dec_no_nodes(runtime);
     Ok(())
+}
+
+/// Detached distribution lists, tree, and node-down notification.
+// Port of erts/emulator/beam/dist.c (ErtsConMonLnkSeqCleanup), OTP-29.1.1.
+struct ErtsConMonLnkSeqCleanup {
+    dep: node_tables::DistEntryRef,
+    connection_id: u32,
+    visible: bool,
+    mld: Option<Arc<crate::monitor_link::MonLnkDist>>,
+    seq: raw::DistSeqTree,
+    yield_state: Option<raw::SeqYieldState>,
+    node: String,
+    watchers: Vec<node_tables::NodeMonitor>,
+    reason: OwnedTerm,
+}
+
+// Port of erts/emulator/beam/dist.c (schedule_con_monitor_link_seq_cleanup), OTP-29.1.1.
+fn schedule_con_monitor_link_seq_cleanup(
+    runtime: &'static crate::process::Runtime,
+    cleanup: ErtsConMonLnkSeqCleanup,
+) -> Result<(), VmError> {
+    let scheduler = runtime.scheduler()?;
+    let sched = arinsal_erts_process::current_normal_scheduler().map_or(1, |ix| ix + 1);
+    if let Some(mld) = &cleanup.mld {
+        mld.mark_dead();
+    }
+    let cleanup = raw::CmlCleanup::new(cleanup);
+    scheduler.erts_schedule_misc_aux_work(sched, move || {
+        con_monitor_link_seq_cleanup(runtime, sched, cleanup);
+    });
+    Ok(())
+}
+
+// Port of erts/emulator/beam/dist.c (con_monitor_link_seq_cleanup), OTP-29.1.1.
+fn con_monitor_link_seq_cleanup(
+    runtime: &'static crate::process::Runtime,
+    sched: usize,
+    mut cleanup: raw::CmlCleanup,
+) {
+    let Ok(scheduler) = runtime.scheduler() else {
+        return;
+    };
+    let state = cleanup.state_mut();
+    if let Some(mld) = state.mld.take() {
+        elink::links_connection_down(runtime, Some(Arc::clone(&mld)));
+        emon::monitors_connection_down(runtime, Some(&mld));
+    }
+    let reds = arinsal_erts_process::CONTEXT_REDS_SYS as isize;
+    if raw::erts_dist_seq_tree_foreach_delete_yielding(&mut state.seq, &mut state.yield_state, reds)
+        <= 0
+    {
+        scheduler.erts_schedule_misc_aux_work(sched, move || {
+            con_monitor_link_seq_cleanup(runtime, sched, cleanup);
+        });
+        return;
+    }
+
+    let _ = notify_node_watchers(runtime, &state.node, std::mem::take(&mut state.watchers));
+    let events = node_tables::lock().nodes_monitor_events(
+        "nodedown",
+        &state.node,
+        state.connection_id,
+        state.visible,
+        Some(std::mem::replace(&mut state.reason, OwnedTerm::Nil)),
+    );
+    let _ = send_nodes_monitor_events(scheduler, events);
+    let waiter = {
+        let mut entry = state.dep.lock();
+        entry.pending_nodedown = false;
+        entry.suspended_nodeup.take()
+    };
+    if let Some(waiter) = waiter {
+        waiter.erts_resume();
+    }
 }
 
 /// `erts_kill_dist_connection(dep, conn_id)`: a connected entry of that connection goes
@@ -2045,7 +2139,6 @@ fn transcode_spawn_notsup(runtime: &crate::process::Runtime, handle: u64, ctl: &
     };
     let mut edep = ErtsDistExternal {
         data: ErtsDistExternalData::input(ctl.into()),
-        fragments: Vec::new(),
         flags: ERTS_DIST_EXT_DFLAG_HDR,
         connection_id: 0,
         heap_size: -1,
@@ -2054,7 +2147,7 @@ fn transcode_spawn_notsup(runtime: &crate::process::Runtime, handle: u64, ctl: &
         size_state: Default::default(),
     };
     // This node encoded the control message, so it decodes.
-    let Ok(hsz) = usize::try_from(erts_decode_dist_ext_size(None, &mut edep, false, false)) else {
+    let Ok(hsz) = usize::try_from(erts_decode_dist_ext_size(None, &mut edep, false)) else {
         return;
     };
     let mut heap = arinsal_term::message::NodeFragment::new_message_buffer(hsz);
@@ -2120,12 +2213,7 @@ fn is_pending(item: Term) -> bool {
 
 /// The distribution target of a pending-spawn monitor half.
 fn spawn_target<'a>(
-    monitor: crate::monitor_link::MonitorRef<
-        'a,
-        crate::proc_create::MonitorInfo,
-        crate::proc_create::OriginMonitor,
-        crate::proc_create::MonitorSignal,
-    >,
+    monitor: crate::proc_create::ProcessMonitorRef<'a>,
 ) -> crate::proc_create::ProcessMonitorRef<'a> {
     monitor
         .info()
@@ -2608,7 +2696,7 @@ fn handle_spawn_request(
     runtime: &'static crate::process::Runtime,
     handle: u64,
     parts: &[Term],
-    mut edep: crate::natives::external_dist::ErtsDistExternal,
+    mut edep: DistInput,
 ) -> Result<(), VmError> {
     use crate::natives::external_dist::{erts_decode_dist_ext, erts_decode_dist_ext_size};
     let (ref_term, from_term, gl, mfa, opts) = (parts[1], parts[2], parts[3], parts[4], parts[5]);
@@ -2637,7 +2725,10 @@ fn handle_spawn_request(
     };
     // The argument list, the payload (erts decodes it on the child's heap in
     // erts_internal:dist_spawn_init from `so.edep`).
-    let need = erts_decode_dist_ext_size(None, &mut edep, false, true);
+    if let DistInput::Fragmented { external, .. } = &mut edep {
+        external.join_payload_fragments();
+    }
+    let need = erts_decode_dist_ext_size(None, &mut edep, false);
     if need < 0 {
         return Err(badarg());
     }
@@ -3881,7 +3972,7 @@ fn with_dhandle<R>(
 fn with_dhandle_input<R>(
     handle: Term,
     caller: Pid,
-    f: impl FnOnce(&mut DistState, Atom, u32) -> Result<R, VmError>,
+    f: impl FnOnce(&mut DistState, &mut raw::DistSeqTree, Atom, u32) -> Result<R, VmError>,
 ) -> Result<R, VmError> {
     let (conn_id, entry_ref) = parse_dhandle(handle)?;
     let dep = node_tables::lock()
@@ -3892,11 +3983,14 @@ fn with_dhandle_input<R>(
     if entry.connection_id != conn_id || entry.state != node_tables::ConnState::Connected {
         return Err(badarg());
     }
-    let state = entry.dist.as_mut().ok_or_else(badarg)?;
+    let node_tables::NodeEntry {
+        dist, sequences, ..
+    } = &mut *entry;
+    let state = dist.as_mut().ok_or_else(badarg)?;
     if state.input_handler != caller {
         return Err(badarg());
     }
-    f(state, dep.sysname, conn_id)
+    f(state, sequences, dep.sysname, conn_id)
 }
 
 fn owned(term: Term) -> Result<OwnedTerm, VmError> {

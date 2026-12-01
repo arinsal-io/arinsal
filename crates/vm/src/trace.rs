@@ -2506,9 +2506,11 @@ pub(crate) fn is_initial_call(process: &Process, module: &str, function: &str, a
     let (Some(module), Some(function)) = (names.get(module), names.get(function)) else {
         return false;
     };
-    process.initial.arity == usize::from(arity)
-        && process.initial.module == Term::atom(module).tagged_word()
-        && process.initial.function == Term::atom(function).tagged_word()
+    process.initial_mfa().is_some_and(|initial| {
+        initial.arity == usize::from(arity)
+            && initial.module == Term::atom(module).tagged_word()
+            && initial.function == Term::atom(function).tagged_word()
+    })
 }
 
 /// The call event of a meta trace: fixed `call` and `timestamp` flags.

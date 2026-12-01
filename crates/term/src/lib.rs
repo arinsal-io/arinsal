@@ -75,7 +75,7 @@ pub use fun::{
 };
 pub use gc::{
     FragmentAlloc, FragmentIndex, GcMessageQueue, GcRootSet, GcStats, MaxHeapCollectionCheck,
-    erts_next_heap_size, gc_cost, normalize_heap_minimum, set_gc_clock_for_long_gc,
+    erts_next_heap_size, gc_cost, heap_sizes, normalize_heap_minimum, set_gc_clock_for_long_gc,
     spawned_heap_words,
 };
 pub use global_literals::{

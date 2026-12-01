@@ -475,19 +475,19 @@ pub(crate) fn monitor_process(h: &Sock, pid: &O) -> Option<u64> {
     let id = arinsal_erts_process::unique::next_ref_id();
     let monitor = arinsal_nif::resource_monitor(&h.0, target, id);
     if let Err(monitor) = reactor.monitor(pid, monitor) {
-        monitor.not_sent();
+        arinsal_nif::resource_monitor_not_sent(monitor);
         return None;
     }
     Some(id)
 }
 /// `DEMONP`: `enif_demonitor_process(env, descP, &mon)`.
 // Port of erts/emulator/beam/erl_nif.c (enif_demonitor_process), OTP-29.1.1.
-pub(crate) fn demonitor_process(h: &Sock, pid: &O, monitor: Option<u64>) {
+pub(crate) fn demonitor_process(h: &Sock, _pid: &O, monitor: Option<u64>) {
     if let Some(monitor) = monitor
-        && arinsal_nif::remove_resource_monitor(&h.0, monitor).is_some()
+        && let Some(origin) = arinsal_nif::remove_resource_monitor(&h.0, monitor)
         && let Some(reactor) = active_reactor()
     {
-        reactor.demonitor(pid, monitor);
+        reactor.demonitor(origin);
     }
 }
 /// `esock_requestor_release`.

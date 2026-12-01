@@ -41,6 +41,8 @@ const ERTS_SCHED_SPIN_UNTIL_YIELD: i32 = 100;
 // Port of erts/emulator/beam/erl_process.h:362 (ErtsSchedulerSleepInfo), OTP-29.1.1.
 #[repr(align(64))]
 pub struct ErtsSchedulerSleepInfo {
+    /// `ssi->next` and `ssi->prev`, used by a dirty run queue's sleeper list.
+    links: raw::SleepListLinks,
     /// The scheduling and sleep state.
     pub flags: AtomicU32,
     /// `ssi->event`: the erts_tse the scheduler sleeps on.
@@ -57,6 +59,7 @@ impl ErtsSchedulerSleepInfo {
     /// Initialize the sleep state before the owning thread starts.
     pub fn new(flags: u32) -> Self {
         Self {
+            links: raw::SleepListLinks::default(),
             flags: AtomicU32::new(flags),
             // Port of `ethr_event_init` in erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
             event: ThreadEvent::new(),
@@ -84,7 +87,7 @@ impl ErtsSchedulerSleepInfo {
     }
 }
 
-pub use raw::{aligned_sched_sleep_info, init_sched_sleep_info};
+pub use raw::{ErtsSchedulerSleepList, aligned_sched_sleep_info, init_sched_sleep_info};
 
 /// `erts_no_aux_work_threads`, the number of scheduler sleep-info entries.
 // Port of erts/emulator/beam/erl_process.c (`erts_init_scheduling`), OTP-29.1.1.

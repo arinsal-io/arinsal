@@ -63,12 +63,16 @@ pub struct ErtsSchedulerData {
     pub nif_select_fds: [Cell<std::os::fd::RawFd>; 5],
     /// Cumulative reductions charged to the scheduler.
     pub reductions: AtomicU64,
+    /// `esdp->last_monotonic_time`, in the native nanosecond unit.
+    pub last_monotonic_time: Cell<u64>,
+    /// `esdp->check_time_reds`, reset by a monotonic clock read.
+    pub check_time_reds: Cell<u32>,
     /// Scheduler sleep info, shared with threads that wake this scheduler.
     pub ssi: &'static ssi::ErtsSchedulerSleepInfo,
     /// Scheduler-owned auxiliary work.
     pub aux_work_data: ErtsAuxWorkData,
     /// The normal scheduler's timer wheel. Dirty schedulers have no wheel.
-    pub timer_wheel: raw::timer_wheel::SchedulerTimerWheel,
+    pub timer_wheel: Cell<raw::timer_wheel::SchedulerTimerWheel>,
 }
 
 impl ErtsSchedulerData {
@@ -78,6 +82,15 @@ impl ErtsSchedulerData {
         let old = self.reductions.load(Ordering::Relaxed);
         self.reductions
             .store(old.wrapping_add(reds), Ordering::Relaxed);
+    }
+
+    /// Charge reductions toward the next scheduler clock read.
+    // Port of erts/emulator/beam/erl_process.h (ERTS_PROC_REDUCTIONS_EXECUTED and
+    // ERTS_PORT_REDUCTIONS_EXECUTED), OTP-29.1.1.
+    #[inline]
+    pub fn add_check_time_reds(&self, reds: u32) {
+        self.check_time_reds
+            .set(self.check_time_reds.get().wrapping_add(reds));
     }
 }
 

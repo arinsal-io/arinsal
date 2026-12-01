@@ -731,18 +731,6 @@ pub(crate) extern "C" fn term_to_string_2(c_p: *mut ProcessHeader, reg: *mut u64
     crate::natives::bif::bif_ret(c_p, i, result)
 }
 
-// Port of erts/emulator/beam/beam_common.c (erts_current_reductions: `REDS_IN(c_p) -
-// FCALLS - virtual_reds`), OTP-29.1.1.
-fn current_reductions(process: &Process) -> u64 {
-    u64::try_from(
-        process
-            .reds_in()
-            .saturating_sub(process.heap.abi.fcalls)
-            .saturating_sub(i32::try_from(process.sched_virtual_reds()).unwrap_or(i32::MAX)),
-    )
-    .unwrap_or(0)
-}
-
 /// `erlang:system_flag/2`; the scheduler-data items reach `esdp` through
 /// `erts_proc_sched_data(c_p)`.
 // Port of erts/emulator/beam/bif.c:4972 (system_flag_2), OTP-29.1.1.
@@ -1684,42 +1672,18 @@ pub(crate) fn system_info_process_item(
     }
 }
 
+// Port of erts/emulator/beam/erl_gc.c (erts_heap_sizes), OTP-29.1.1.
 fn heap_sizes(process: &mut Process) -> Result<Term, VmError> {
-    use arinsal_etf::OwnedTerm as O;
-
-    let capacity = if usize::BITS == 64 { 154 } else { 59 };
-    let max_size = if usize::BITS == 64 {
-        1_u64 << 50
-    } else {
-        u64::from(u32::MAX) / 4
-    };
-    let mut sizes = Vec::with_capacity(capacity);
-    sizes.extend([12_u64, 38]);
-    for index in 2..23 {
-        sizes.push(sizes[index - 1] + sizes[index - 2] + 1);
+    let sizes = arinsal_term::heap_sizes();
+    let mut reservation = HeapReservation::new(&mut process.heap, 2 * sizes.len());
+    let mut builder = TermBuilder::new(&mut reservation);
+    let mut list = Term::NIL;
+    for &size in sizes.iter().rev() {
+        // The capped 64-bit erts table fits in small terms.
+        let value = Term::small(size as i64).expect("heap size fits a small term");
+        list = builder.cons(value, list);
     }
-    for _ in 23..capacity {
-        let previous = *sizes.last().expect("the initial heap sizes are nonempty");
-        let next = previous + previous / 5;
-        if next > max_size {
-            // erts decrements its loop index before publishing num_heap_sizes, which drops
-            // the last valid entry as well as the first entry that exceeds max_size.
-            sizes.pop();
-            break;
-        }
-        sizes.push(next);
-    }
-    let values = sizes
-        .into_iter()
-        .map(|size| O::Int(i64::try_from(size).expect("heap size fits a signed word")))
-        .collect();
-    owned_system_info(
-        process,
-        O::List {
-            elems: values,
-            tail: Box::new(O::Nil),
-        },
-    )
+    Ok(list)
 }
 
 fn allocator_names(process: &mut Process) -> Result<Term, VmError> {
@@ -3067,7 +3031,10 @@ pub(crate) fn statistics(
         }
         "reductions" => {
             let flags = runtime_state(process);
-            let (total, delta) = since(reduction_total(process, esdp), &flags.last_reductions);
+            // Port of erts/emulator/beam/erl_bif_info.c (statistics_1), OTP-29.1.1.
+            let (total, delta) = esdp.map_or((0, 0), |esdp| {
+                arinsal_sched::erts_get_reductions_since(esdp, &flags.last_reductions)
+            });
             pair(process, total, delta)
         }
         "exact_reductions" => {
@@ -4845,17 +4812,6 @@ fn push_children(term: Term, out: &mut Vec<Term>) {
         }
         _ => {}
     }
-}
-
-// Port of erts/emulator/beam/erl_bif_info.c (statistics(reductions):
-// erts_get_total_reductions plus erts_current_reductions of the caller), OTP-29.1.1.
-fn reduction_total(
-    process: &Process,
-    esdp: Option<&arinsal_sched::ErtsSchedulerData<crate::Process>>,
-) -> u64 {
-    esdp.map_or(0, |esdp| {
-        esdp.total_reductions() + current_reductions(process)
-    })
 }
 
 fn since(total: u64, last: &AtomicU64) -> (u64, u64) {

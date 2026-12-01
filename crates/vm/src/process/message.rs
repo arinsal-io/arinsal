@@ -55,7 +55,7 @@ pub(super) struct MessageFragment {
     pub(super) seq_token: Option<Box<crate::seq_trace::Token>>,
     /// The `ErtsDistExternal` of a distribution message not yet decoded (the term is
     /// `THE_NON_VALUE`); erts keeps it in `data.heap_frag` behind the token.
-    pub(super) dist_ext: Option<Box<crate::natives::external_dist::ErtsDistExternal>>,
+    pub(super) dist_ext: Option<crate::dist::raw::DistExtFragment>,
 }
 
 /// A message's attached data, kept in a pointer-stable allocation.
@@ -150,7 +150,7 @@ impl Message {
             .data
             .as_mut()
             .and_then(MessageData::as_attached_mut)
-            .filter(|fragment| fragment.heap.is_none())
+            .filter(|fragment| fragment.heap.is_none() && fragment.dist_ext.is_none())
             .and_then(|fragment| fragment.seq_token.as_mut())
             .filter(|token| token.heap_ref().is_pointer())
             .map(|token| token.heap_ref_mut());
@@ -859,18 +859,19 @@ impl arinsal_sched::SignalMessage for Message {
                 Event<Message>,
             >(true);
         }
-        // A monitor sent as `am_system` (a NIF resource monitor) or by a port is queued
-        // as an ordinary node.
-        if !from_term.is_pid() {
-            return arinsal_sched::plain_event_node(Payload::Signal(signal));
-        }
+        use crate::monitor_link::node_type::MONITOR_RESOURCE;
         match signal {
             arinsal_sched::Signal::Monitor { half }
-                if half.view().is_target() && half.origin_id() == from_term =>
+                if (from_term.is_pid() || half.view().kind() == MONITOR_RESOURCE)
+                    && half.view().is_target()
+                    && half.origin_id() == from_term =>
             {
                 ProcessMonitorData::half_signal(half)
             }
-            arinsal_sched::Signal::DemonitorOrigin(half) if !half.view().is_target() => {
+            arinsal_sched::Signal::DemonitorOrigin(half)
+                if (from_term.is_pid() || half.view().kind() == MONITOR_RESOURCE)
+                    && !half.view().is_target() =>
+            {
                 ProcessMonitorData::half_signal(half)
             }
             signal => arinsal_sched::plain_event_node(Payload::Signal(signal)),
@@ -883,49 +884,7 @@ impl arinsal_sched::SignalMessage for Message {
         }
         match &signal.payload {
             Payload::Signal(Signal::Monitor { half }) => half.origin_id(),
-            Payload::Signal(Signal::MonitorOpaque { .. }) => {
-                Term::atom(arinsal_term::atoms::SYSTEM)
-            }
             _ => unreachable!("a held process monitor"),
-        }
-    }
-}
-
-impl
-    crate::monitor_link::HalfSignal<
-        crate::proc_create::MonitorInfo,
-        crate::proc_create::OriginMonitor,
-    > for Event<Message>
-{
-    fn from_half(half: crate::proc_create::ProcessMonitor, down: bool) -> Self {
-        let target = half.view().is_target();
-        let signal = if down {
-            let reason = half.view().other();
-            arinsal_sched::Signal::MonitorDownHalf { half, reason }
-        } else if target {
-            arinsal_sched::Signal::Monitor { half }
-        } else {
-            arinsal_sched::Signal::DemonitorOrigin(half)
-        };
-        Event {
-            payload: Payload::Signal(signal),
-        }
-    }
-
-    fn from_link_signal(header: std::ptr::NonNull<u8>) -> Self {
-        drop(crate::monitor_link::Link::from_signal_header(header));
-        Event {
-            payload: Payload::Signal(arinsal_sched::Signal::Link),
-        }
-    }
-
-    fn from_unlink_signal(from: Term, id: u64, ack: bool) -> Self {
-        Event {
-            payload: Payload::Signal(if ack {
-                arinsal_sched::Signal::UnlinkAckSignal { from, id }
-            } else {
-                arinsal_sched::Signal::Unlink { from, id }
-            }),
         }
     }
 }
@@ -971,19 +930,19 @@ impl Message {
     // builds), OTP-29.1.1.
     // `ERL_MESSAGE_TOKEN(mp) = token`: `NIL` when the operation carried none.
     pub(crate) fn dist_external(
-        mut dist_ext: crate::natives::external_dist::ErtsDistExternal,
-        hfrag: Option<arinsal_term::message::NodeFragment>,
+        dist_ext: crate::dist::DistInput,
         token: Option<Box<crate::seq_trace::Token>>,
     ) -> Self {
         let mut message = Self::immediate(Term::NON_VALUE);
         message.seq_nil = token.is_none();
-        let dist_ext = if hfrag.is_some() {
-            Box::new(dist_ext)
-        } else {
-            crate::natives::external_dist::erts_make_dist_ext_copy(&mut dist_ext)
+        let dist_ext = match dist_ext {
+            crate::dist::DistInput::Stack(mut edep) => crate::dist::raw::DistExtFragment::new(
+                crate::natives::external_dist::erts_make_dist_ext_copy(&mut edep),
+            ),
+            crate::dist::DistInput::Fragmented { external, .. } => external,
         };
         message.set_fragment(system_fragment(MessageFragment {
-            heap: hfrag.map(arinsal_term::message::MessageHeap::Node),
+            heap: None,
             seq_token: token,
             dist_ext: Some(dist_ext),
         }));
@@ -1003,13 +962,12 @@ impl Message {
 pub(crate) fn erts_queue_dist_message(
     sched: &arinsal_sched::Scheduler<Process>,
     rcvr: Pid,
-    dist_ext: crate::natives::external_dist::ErtsDistExternal,
-    hfrag: Option<arinsal_term::message::NodeFragment>,
+    dist_ext: crate::dist::DistInput,
     token: Option<Box<crate::seq_trace::Token>>,
     from: Term,
 ) {
     let node = Term::atom(dist_ext.dep);
-    let message = Message::dist_external(dist_ext, hfrag, token);
+    let message = Message::dist_external(dist_ext, token);
     sched.erts_queue_dist_message(rcvr, from, arinsal_sched::plain_message_node(node, message));
 }
 
@@ -1033,7 +991,8 @@ pub(crate) fn erts_proc_sig_decode_dist(
     let need = if edep.heap_size >= 0 {
         edep.heap_size
     } else {
-        let need = erts_decode_dist_ext_size(runtime, edep, true, true);
+        edep.join_payload_fragments();
+        let need = erts_decode_dist_ext_size(runtime, edep, true);
         if need < 0 {
             // bad signal; remove it...
             return false;
@@ -1052,7 +1011,10 @@ pub(crate) fn erts_proc_sig_decode_dist(
         return false;
     };
     // erts_free_dist_ext_copy, then the buffer becomes the message's data.
-    fragment.dist_ext = None;
+    let external = fragment.dist_ext.take().expect("external message data");
+    if external.heap_words() > 0 {
+        fragment.prepend_heap(external.into_control_fragment());
+    }
     fragment.prepend_heap(hfrag);
     msgp.term = msg;
     true
