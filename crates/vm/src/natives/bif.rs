@@ -558,19 +558,10 @@ fn demonitor(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
         // ERTS_MON_TYPE_PROC: the origin half itself is the demonitor signal
         // (erts_proc_sig_send_demonitor).
         OriginDemonitor::Process(origin) => {
-            let target = Pid::from_internal(origin.view().other());
-            let node = crate::proc_create::ProcessMonitorData::half_signal(origin);
-            let sent = arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
-                arinsal_sched::erts_proc_sig_send_signal_node(
-                    esdp,
-                    me,
-                    target,
-                    node,
-                    sigtag::OP_DEMONITOR,
-                )
+            arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
+                crate::signals::erts_proc_sig_send_demonitor(esdp, me, origin);
             })
             .ok_or_else(|| VmError::Unsupported("demonitor: no scheduler data".into()))?;
-            let _ = sent;
             true
         }
         // ERTS_MON_TYPE_PORT: `erts_port_demonitor`; ERTS_MON_TYPE_DIST_PORT: released.
@@ -723,15 +714,19 @@ fn process_flag(
         return crate::natives::proc::flag(process, atoms::ERROR_HANDLER, value);
     }
     if flag == Term::atom(atoms::PRIORITY) {
-        let old = crate::natives::proc::flag(process, atoms::PRIORITY, value)?;
-        let priority = arinsal_term::global_atoms()
-            .text(value.as_atom().ok_or_else(badarg)?)
-            .and_then(crate::natives::proc::scheduler_priority)
-            .ok_or_else(badarg)?;
-        if let Some(probe) = process.signal_probe() {
-            probe.set_user_priority(priority, crate::signals::delayed_gc_qmask(process));
-        }
-        return Ok(old);
+        use arinsal_sched::Priority;
+        let priority = match value.as_atom() {
+            Some(atoms::MAX) => Priority::Max,
+            Some(atoms::HIGH) => Priority::High,
+            Some(atoms::NORMAL) => Priority::Normal,
+            Some(atoms::LOW) => Priority::Low,
+            _ => return Err(badarg()),
+        };
+        let probe = process
+            .signal_probe()
+            .expect("process_flag runs in a published process");
+        let old = probe.set_user_priority(priority, crate::signals::delayed_gc_qmask(process));
+        return Ok(crate::natives::proc::priority_term(old));
     }
     if flag == Term::atom(atoms::TRAP_EXIT) {
         let old = process.trap_exit();
@@ -851,12 +846,6 @@ fn monitor_nodes(
         nodes.monitor_nodes(me, options, false);
     }
     drop(nodes);
-    let count = process.monitor_nodes;
-    process.monitor_nodes = if enabled {
-        count.saturating_add(1)
-    } else {
-        count.saturating_sub(1)
-    };
     Term::small(previous as i64).ok_or_else(badarg)
 }
 
@@ -3306,7 +3295,11 @@ pub(crate) struct DirtyBifDone {
 /// cleared, and the shadow set up from `c_p` (`freason`, `fvalue`, `ftrace`, `i`). The job it
 /// returns is `(*bf)(dirty_shadow_proc, reg, I)`.
 // Port of erts/emulator/beam/bif.c:5760-5797 (erts_call_dirty_bif), OTP-29.1.1.
-pub(crate) fn erts_call_dirty_bif(c_p: &mut Process) -> crate::dirty::ShadowJob {
+pub(crate) fn erts_call_dirty_bif(
+    c_p: &mut Process,
+    state: &std::sync::atomic::AtomicU32,
+    esdp: &crate::process::SchedulerData,
+) -> arinsal_sched::DirtyJob {
     let i = c_p.heap.abi.i as usize;
     let nep = crate::erl_nfunc_sched::i_beam_op_to_nfunc(i);
     let ep = crate::erl_nfunc_sched::nfunc_at(nep);
@@ -3314,33 +3307,32 @@ pub(crate) fn erts_call_dirty_bif(c_p: &mut Process) -> crate::dirty::ShadowJob 
     let bf = crate::bif_table::bif_at(ep.trampoline.dfunc);
     // `c_p->arity` / `nep->argc` after erts_nfunc_schedule; `reg` is `esdp->registers`.
     // erts_atomic32_read_band_mb(&c_p->state, ~(DIRTY_CPU_PROC | DIRTY_IO_PROC)).
-    crate::natives::nif::bset_dirty_psflg(c_p.runtime, c_p.self_pid(), 0);
-    let (freason, fvalue, ftrace) = (
-        c_p.heap.abi.exc.freason,
-        c_p.heap.abi.exc.fvalue,
-        c_p.heap.abi.ftrace,
+    state.fetch_and(
+        !(arinsal_sched::psflg::DIRTY_CPU_PROC | arinsal_sched::psflg::DIRTY_IO_PROC),
+        std::sync::atomic::Ordering::SeqCst,
     );
+    let mut shadow = crate::erl_nfunc_sched::erts_make_dirty_shadow_proc(esdp, c_p);
+    shadow.heap.abi.exc.freason = c_p.heap.abi.exc.freason;
+    shadow.heap.abi.exc.fvalue = c_p.heap.abi.exc.fvalue;
+    shadow.heap.abi.ftrace = c_p.heap.abi.ftrace;
+    shadow.heap.abi.i = c_p.heap.abi.i;
     let nep = crate::erl_nfunc_sched::NfuncPtr(nep);
-    Box::new(move |sproc: &mut Process| {
-        sproc.heap.abi.exc.freason = freason;
-        sproc.heap.abi.exc.fvalue = fvalue;
-        sproc.heap.abi.ftrace = ftrace;
-        sproc.heap.abi.i = i as *const _;
-        let header = std::ptr::from_mut(sproc).cast::<ProcessHeader>();
+    Box::new(move || {
+        let header = std::ptr::from_mut(&mut *shadow).cast::<ProcessHeader>();
         let result = crate::process::erts_dirty_sched_x_reg_array(|reg| {
             bf(header, reg.as_mut_ptr().cast::<u64>(), i as u64)
         });
-        let arity = sproc.heap.abi.arity;
-        let abi = &sproc.heap.abi;
-        crate::dirty::DirtyDone::Bif(DirtyBifDone {
+        let abi = &shadow.heap.abi;
+        let done = crate::dirty::DirtyDone::Bif(DirtyBifDone {
             result: crate::native_hooks::from_raw(result),
             freason: abi.exc.freason,
             fvalue: crate::native_hooks::from_raw(abi.exc.fvalue),
             ftrace: crate::native_hooks::from_raw(abi.ftrace),
-            i: sproc.heap.abi.i as usize,
-            arity,
+            i: abi.i as usize,
+            arity: abi.arity,
             nep,
-        })
+        });
+        Box::new((done, shadow))
     })
 }
 

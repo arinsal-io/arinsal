@@ -299,19 +299,12 @@ impl Process {
         for node in links {
             self.erts_proc_exit_handle_link(ctx, node, reason);
         }
-        // Port of erts/emulator/beam/erl_process.c:13829 (erts_proc_exit_handle_monitor,
-        // ERTS_MON_TYPE_RESOURCE): erts_fire_nif_monitor.
-        for (_, monitor) in std::mem::take(&mut self.resource_monitors) {
-            monitor.fire(ctx.pid().into());
-        }
         // Port of erts/emulator/beam/erl_process.c (erts_proc_exit_handle_monitor): the target
         // halves, of remote origins in the monitor tree and of local ones in the list.
         let monitors = self.monitors.drain();
         for monitor in monitors {
             if monitor.view().kind() == crate::monitor_link::node_type::MONITOR_SUSPEND {
-                let target = Pid::from_internal(monitor.view().other());
-                let node = crate::proc_create::ProcessMonitorData::half_signal(monitor);
-                let _ = ctx.signal_node(target, node, arinsal_term::message::sigtag::OP_DEMONITOR);
+                crate::signals::erts_proc_sig_send_demonitor(ctx.esdp(), ctx.pid(), monitor);
                 continue;
             }
             if monitor.view().is_target() {
@@ -331,8 +324,7 @@ impl Process {
             }
             match monitor.state() {
                 Some(crate::proc_create::OriginMonitor::Process(_)) => {
-                    let target = Pid::from_internal(monitor.view().other());
-                    let _ = ctx.signal(target, arinsal_sched::Signal::DemonitorOrigin(monitor));
+                    crate::signals::erts_proc_sig_send_demonitor(ctx.esdp(), ctx.pid(), monitor);
                 }
                 Some(crate::proc_create::OriginMonitor::Port {
                     port_id: Some(port_id),
@@ -363,6 +355,10 @@ impl Process {
         let lt_monitors = self.lt_monitors.drain();
         for target in lt_monitors {
             let half = target.view();
+            if half.kind() == crate::monitor_link::node_type::MONITOR_RESOURCE {
+                Self::erts_proc_exit_resource_monitor(ctx, target);
+                continue;
+            }
             if half.kind() == crate::monitor_link::node_type::MONITOR_SUSPEND {
                 crate::suspend::send_suspend_down(ctx, target);
                 continue;
@@ -376,6 +372,16 @@ impl Process {
             Self::erts_proc_sig_send_monitor_down(ctx, target, reason);
         }
         pend_spawn_monitors
+    }
+
+    // Port of erts/emulator/beam/erl_process.c:13829 (erts_proc_exit_handle_monitor), OTP-29.1.1.
+    pub(super) fn erts_proc_exit_resource_monitor(
+        ctx: &RunCtx<'_, crate::Process>,
+        target: crate::proc_create::ProcessMonitor,
+    ) {
+        ctx.erts_proc_unlock_main();
+        arinsal_nif::erts_fire_nif_monitor(target);
+        ctx.erts_proc_lock_main();
     }
 
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down),

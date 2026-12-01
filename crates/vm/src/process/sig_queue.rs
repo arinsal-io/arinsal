@@ -537,7 +537,7 @@ impl Process {
                             1
                         }
                     } else {
-                        1 + i32::from(self.remove_demonitored_target_half(origin, kind))
+                        self.remove_demonitored_target_half(origin, kind)
                     }
                 }
                 sigtag::OP_MONITOR_DOWN
@@ -753,23 +753,12 @@ impl Process {
                 self.insert_target_process_monitor_half(half);
                 2
             }
-            arinsal_sched::Signal::MonitorOpaque { reference, shared } => {
-                let target = Self::take_resource_monitor(*shared);
-                self.resource_monitors.insert(reference, target);
-                2
-            }
-            // ERTS_SIG_Q_OP_DEMONITOR of an ERTS_MON_TYPE_RESOURCE monitor: 1, plus 2
-            // (erts_nif_demonitored and erts_monitor_release_both) when the target half was
-            // still in the table.
-            arinsal_sched::Signal::Demonitor(reference) => {
-                1 + 2 * i32::from(self.remove_target_monitor(reference))
-            }
             arinsal_sched::Signal::DistDemonitor(_) => {
                 unreachable!("distributed demonitor is handled with its owning fragment")
             }
             arinsal_sched::Signal::DemonitorOrigin(origin) => {
                 let kind = origin.view().kind();
-                1 + i32::from(self.remove_demonitored_target_half(origin, kind))
+                self.remove_demonitored_target_half(origin, kind)
             }
             arinsal_sched::Signal::Exit {
                 from: from_term,
@@ -832,19 +821,6 @@ impl Process {
                     // Ignored: `cnt = 1` plus one for destroying the signal.
                     2
                 }
-            }
-            arinsal_sched::Signal::MonitorNoproc(reference) => {
-                let reference = crate::monitor_link::InlineReference::ordinary(reference);
-                self.deliver_monitor_down(
-                    ctx,
-                    next,
-                    None,
-                    reference.term(),
-                    Term::atom(arinsal_term::atoms::NOPROC),
-                    traced,
-                );
-                // convert_to_down_message (erl_proc_sig_queue.c:4838-5056).
-                8
             }
             arinsal_sched::Signal::MonitorDown {
                 from,

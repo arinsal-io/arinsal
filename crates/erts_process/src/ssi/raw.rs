@@ -2,8 +2,8 @@
 
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use arinsal_thr_progress::{
     ErtsThrPrgrCallbacks, ManagedThread, ThrProgress, UnmanagedRegistration,
@@ -19,6 +19,85 @@ use crate::erl_poll::ErtsPollThread;
 static ALIGNED_SCHED_SLEEP_INFO: AtomicPtr<ErtsSchedulerSleepInfo> =
     AtomicPtr::new(ptr::null_mut());
 static ERTS_NO_AUX_WORK_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+type Sleeper = &'static ErtsSchedulerSleepInfo;
+
+#[derive(Default)]
+pub(super) struct SleepListLinks {
+    next: AtomicPtr<ErtsSchedulerSleepInfo>,
+    prev: AtomicPtr<ErtsSchedulerSleepInfo>,
+}
+
+fn linked(link: &AtomicPtr<ErtsSchedulerSleepInfo>) -> Option<Sleeper> {
+    // SAFETY: every non-null link was set from a process-lifetime SSI reference.
+    unsafe { link.load(Ordering::Relaxed).as_ref() }
+}
+
+fn set_link(link: &AtomicPtr<ErtsSchedulerSleepInfo>, ssi: Option<Sleeper>) {
+    link.store(
+        ssi.map_or(ptr::null_mut(), |ssi| ptr::from_ref(ssi).cast_mut()),
+        Ordering::Relaxed,
+    );
+}
+
+/// `ErtsRunQueue.sleepers`: the dirty queue's mutex and circular SSI list.
+// Port of erts/emulator/beam/erl_process.h (ErtsSchedulerSleepList), OTP-29.1.1.
+#[derive(Default)]
+pub struct ErtsSchedulerSleepList(Mutex<Option<Sleeper>>);
+
+impl ErtsSchedulerSleepList {
+    /// Join while holding the run queue lock. The entry after the head slept most recently.
+    // Port of erts/emulator/beam/erl_process.c (scheduler_wait), OTP-29.1.1.
+    pub fn insert(&self, ssi: Sleeper) {
+        let mut list = self.0.lock().unwrap();
+        debug_assert!(linked(&ssi.links.next).is_none() && linked(&ssi.links.prev).is_none());
+        if let Some(head) = *list {
+            let next = linked(&head.links.next).unwrap();
+            set_link(&ssi.links.prev, Some(head));
+            set_link(&ssi.links.next, Some(next));
+            set_link(&head.links.next, Some(ssi));
+            set_link(&next.links.prev, Some(ssi));
+        } else {
+            set_link(&ssi.links.next, Some(ssi));
+            set_link(&ssi.links.prev, Some(ssi));
+            *list = Some(ssi);
+        }
+    }
+
+    /// Detach the sleeper selected by `wake_dirty_scheduler`. The caller wakes it unlocked.
+    // Port of erts/emulator/beam/erl_process.c (wake_dirty_scheduler), OTP-29.1.1.
+    pub fn pop(&self) -> Option<Sleeper> {
+        let mut list = self.0.lock().unwrap();
+        let head = (*list)?;
+        let ssi = linked(&head.links.next).unwrap();
+        self.unlink(&mut list, ssi, linked(&ssi.links.next).unwrap());
+        Some(ssi)
+    }
+
+    /// Remove the scheduler on return from `scheduler_wait` if a waker left it linked.
+    // Port of erts/emulator/beam/erl_process.c (scheduler_wait), OTP-29.1.1.
+    pub fn remove(&self, ssi: Sleeper) {
+        let mut list = self.0.lock().unwrap();
+        if let Some(next) = linked(&ssi.links.next) {
+            self.unlink(&mut list, ssi, next);
+        }
+    }
+
+    fn unlink(&self, list: &mut Option<Sleeper>, ssi: Sleeper, next: Sleeper) {
+        if ptr::eq(ssi, next) {
+            *list = None;
+        } else {
+            if list.is_some_and(|head| ptr::eq(head, ssi)) {
+                *list = Some(next);
+            }
+            let prev = linked(&ssi.links.prev).unwrap();
+            set_link(&prev.links.next, Some(next));
+            set_link(&next.links.prev, Some(prev));
+        }
+        set_link(&ssi.links.next, None);
+        set_link(&ssi.links.prev, None);
+    }
+}
 
 /// Allocate the standard aux, normal scheduler and extra aux SSI entries for process lifetime.
 // Port of erl_process.c (erts_init_scheduling), OTP-29.1.1.

@@ -587,10 +587,7 @@ impl<T: Task> Process<T> {
         delete_unalive_refs();
         if !self.ptab_deleted.load(Ordering::Relaxed) {
             self.ptab_deleted.store(true, Ordering::Relaxed);
-            let worker = esdp
-                .worker
-                .expect("process exit runs on a normal scheduler");
-            let _rq = esdp.run_queue.run_queues[worker].lock();
+            let _rq = esdp.runq().lock();
             crate::erts_ptab_delete_element(esdp, self.pid());
         }
         self.proc_state().fetch_or(psflg::FREE, Ordering::Release);

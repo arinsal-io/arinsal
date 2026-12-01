@@ -109,7 +109,9 @@ fn nif_resource_monitor_exit_and_demonitor_match_erts() {
             enif_free_env(msg_env);
         }
         static void down(ErlNifEnv *env, void *ptr, ErlNifPid *pid, ErlNifMonitor *mon) {
-            event(env, ptr, "resource_down");
+            Resource *r = ptr;
+            event(env, r, enif_compare_monitors(&r->monitor, mon) == 0
+                ? "resource_down" : "wrong_monitor");
         }
         static void dtor(ErlNifEnv *env, void *ptr) {
             event(env, ptr, "resource_dtor");
@@ -154,6 +156,8 @@ fn nif_resource_monitor_exit_and_demonitor_match_erts() {
             {{Pid, Mon}} = spawn_monitor(fun worker/0),
             Ref = watch(Pid),
             true = is_reference(Ref),
+            {{monitored_by, Watchers}} = process_info(Pid, monitored_by),
+            true = lists:member(Ref, Watchers),
             case Mode of
                 exit_first ->
                     Pid ! stop,
@@ -177,6 +181,7 @@ fn nif_resource_monitor_exit_and_demonitor_match_erts() {
         await_dtor(Down) ->
             receive
                 resource_down -> await_dtor(Down + 1);
+                wrong_monitor -> error(wrong_monitor);
                 resource_dtor ->
                     receive
                         resource_down -> error(down_after_dtor);

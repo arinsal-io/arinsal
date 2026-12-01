@@ -3,14 +3,17 @@
 //! Each helper holds the one `unsafe` block for its pattern, with the contract of the NIF API
 //! as its safety argument, so call sites stay free of repeated blocks.
 use crate::ErlNifEnv;
+use crate::res_monitor::ResourceMonitor;
 use crate::res_monitor::ResourceMonitors;
 use crate::resources::{MONITORS_SIZE, Resource};
+use arinsal_sched::monitor_link::MonitorReference;
 use arinsal_term::raw::magic_bin::MagicMonitor;
 use arinsal_term::{
     BinaryRef, FloatRef, ListIter, MagicBin, MagicDestructor, MagicPayload, Term, TermBuilder,
     TupleRef, ZeroCountMagicBin,
 };
 use std::ffi::{CStr, c_char, c_uint, c_void};
+use std::ptr::NonNull;
 
 // `erl_nif.c` calls these emulator functions through declarations in its headers. The NIF
 // crate uses the same link-time contract for the two process-signal operations it owns.
@@ -20,13 +23,13 @@ unsafe extern "Rust" {
         monitor: crate::res_monitor::ResourceMonitor,
     ) -> Result<(), crate::res_monitor::ResourceMonitor>;
     #[link_name = "erts_proc_sig_send_demonitor"]
-    fn c_erts_proc_sig_send_demonitor(target: Term, id: u64);
+    fn c_erts_proc_sig_send_demonitor(origin: ResourceMonitor);
 }
 
 // Unit tests run without a scheduler, so their process demonitor signals have no receiver.
 #[cfg(test)]
 #[unsafe(no_mangle)]
-pub(crate) extern "Rust" fn erts_proc_sig_send_demonitor(_target: Term, _id: u64) {}
+pub(crate) extern "Rust" fn erts_proc_sig_send_demonitor(_origin: ResourceMonitor) {}
 
 /// Send the target half of a resource monitor through the emulator signal path.
 pub(crate) fn send_resource_monitor(
@@ -39,10 +42,10 @@ pub(crate) fn send_resource_monitor(
 }
 
 /// Send the demonitor signal through the emulator signal path.
-pub(crate) fn send_resource_demonitor(target: Term, id: u64) {
+pub(crate) fn send_resource_demonitor(origin: ResourceMonitor) {
     // SAFETY: the VM executable defines this symbol with the matching Rust ABI and owns the
     // process signal path.
-    unsafe { c_erts_proc_sig_send_demonitor(target, id) }
+    unsafe { c_erts_proc_sig_send_demonitor(origin) }
 }
 
 // SAFETY: the pointer is initialized before the binary is published and the monitor state
@@ -200,14 +203,28 @@ pub(crate) fn release_resource(data: *mut c_void) {
     drop(unsafe { adopt_resource_count(data) });
 }
 
-/// Makes a weak monitor handle after the corresponding `ErtsResourceMonitors.refc` count was
-/// added for `owner`.
-pub(crate) fn monitor_ref(owner: &MagicBin, target: Term, id: u64) -> MagicMonitor {
-    let resource = owner.downcast_ref::<Resource>().expect("a resource binary");
-    let state = resource_monitors(resource).expect("a resource with monitors");
-    state.add(target, id);
-    // SAFETY: the count just inserted into this payload keeps it live until the target event.
-    unsafe { owner.monitor_ref::<Resource>() }.expect("a monitored resource matches its binary")
+/// Allocate the pair whose target points at the resource payload.
+pub(crate) fn create_resource_monitor(
+    owner: &MagicBin,
+    reference: MonitorReference,
+    target: Term,
+) -> (ResourceMonitor, ResourceMonitor) {
+    let resource = owner.payload_ptr::<Resource>().expect("a resource binary");
+    // SAFETY: the caller holds the binary count and will take an external monitor count
+    // under the resource lock before publishing either half.
+    unsafe {
+        arinsal_sched::monitor_link::raw::create_resource_monitor(
+            reference,
+            resource.cast(),
+            target,
+        )
+    }
+}
+
+/// `ERTS_MAGIC_BIN_FROM_UNALIGNED_DATA` while a resource target half holds a monitor count.
+pub(crate) fn resource_monitor_binary(resource: NonNull<()>) -> MagicMonitor {
+    // SAFETY: this pointer came from a live resource target whose acknowledgement is pending.
+    unsafe { MagicMonitor::from_payload_ptr(resource.cast::<Resource>()) }
 }
 
 /// Runs the deferred resource destructor after the final monitor count was released.

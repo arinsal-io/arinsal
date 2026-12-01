@@ -820,7 +820,6 @@ pub(crate) extern "C" fn erts_debug_dist_ext_to_term_2(
     }
     let mut ede = ErtsDistExternal {
         data: ErtsDistExternalData::input(bytes.into()),
-        fragments: Vec::new(),
         flags: ERTS_DIST_EXT_ATOM_TRANS_TAB,
         connection_id: 0,
         heap_size: -1,
@@ -828,7 +827,7 @@ pub(crate) extern "C" fn erts_debug_dist_ext_to_term_2(
         attab: attab.into_boxed_slice(),
         size_state: B2tSizeState::default(),
     };
-    let hsz = erts_decode_dist_ext_size(None, &mut ede, true, true);
+    let hsz = erts_decode_dist_ext_size(None, &mut ede, true);
     if hsz < 0 {
         return bif_badarg(c_p);
     }

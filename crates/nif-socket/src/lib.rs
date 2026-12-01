@@ -77,8 +77,8 @@ pub trait Reactor: Send + Sync {
     ) -> Result<(), arinsal_nif::ResourceMonitor> {
         Err(target)
     }
-    /// `enif_demonitor_process(env, obj, &mon)`; `pid` is the process it was taken on.
-    fn demonitor(&self, _pid: &O, _monitor: u64) {}
+    /// Send the removed origin half as the resource demonitor signal.
+    fn demonitor(&self, _origin: arinsal_nif::ResourceMonitor) {}
 }
 
 /// A pending selection of the [`BlockingReactor`].
@@ -147,12 +147,6 @@ impl BlockingReactor {
 
     /// The process `pid` exits, firing each registered resource monitor.
     pub fn exit(&self, pid: &O) {
-        let O::Pid { id, serial, .. } = pid else {
-            return;
-        };
-        let Some(exiting) = arinsal_term::Term::pid(*id, *serial) else {
-            return;
-        };
         self.dead.lock().unwrap().push(pid.clone());
         let fired: Vec<arinsal_nif::ResourceMonitor> = {
             let mut monitors = self.monitors.lock().unwrap();
@@ -163,7 +157,7 @@ impl BlockingReactor {
             fired.into_iter().map(|(_, _, monitor)| monitor).collect()
         };
         for monitor in fired {
-            monitor.fire(exiting);
+            arinsal_nif::erts_fire_nif_monitor(monitor);
         }
     }
 
@@ -294,20 +288,20 @@ impl Reactor for BlockingReactor {
         self.monitors
             .lock()
             .unwrap()
-            .push((monitor.id(), pid.clone(), monitor));
+            .push((monitor.view().reference(), pid.clone(), monitor));
         Ok(())
     }
-    fn demonitor(&self, _pid: &O, monitor: u64) {
-        let removed: Vec<arinsal_nif::ResourceMonitor> = {
+    fn demonitor(&self, origin: arinsal_nif::ResourceMonitor) {
+        let target = {
             let mut monitors = self.monitors.lock().unwrap();
-            let (removed, kept) = std::mem::take(&mut *monitors)
-                .into_iter()
-                .partition(|(id, _, _)| *id == monitor);
-            *monitors = kept;
-            removed.into_iter().map(|(_, _, target)| target).collect()
+            let id = origin.view().reference();
+            monitors
+                .iter()
+                .position(|(key, _, _)| *key == id)
+                .map(|index| monitors.remove(index).2)
         };
-        for monitor in removed {
-            monitor.demonitored();
+        if let Some(target) = target {
+            arinsal_nif::erts_nif_demonitored(origin, target);
         }
     }
 }

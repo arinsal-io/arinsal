@@ -274,22 +274,22 @@ fn idle_process_layout_stays_compact() {
 #[test]
 fn monitor_data_is_one_small_block() {
     use crate::monitor_link::{MonLnkNode, MonitorDataHeap, MonitorDataTagged, MonitorSuspend};
-    use crate::proc_create::{MonitorInfo, MonitorSignal, OriginMonitor, ProcessMonitorData};
+    use crate::proc_create::{MonitorInfo, OriginMonitor, ProcessMonitorData};
     use similar_asserts::assert_eq;
     use std::mem::size_of;
 
     assert_eq!(size_of::<MonLnkNode>(), 48);
     assert_eq!(size_of::<ProcessMonitorData>(), 112);
     assert_eq!(
-        size_of::<MonitorDataHeap<MonitorInfo, OriginMonitor, MonitorSignal>>(),
+        size_of::<MonitorDataHeap<MonitorInfo, OriginMonitor, ()>>(),
         144
     );
     assert_eq!(
-        size_of::<MonitorDataTagged<MonitorInfo, OriginMonitor, MonitorSignal>>(),
+        size_of::<MonitorDataTagged<MonitorInfo, OriginMonitor, ()>>(),
         152
     );
     assert_eq!(
-        size_of::<MonitorSuspend<MonitorInfo, OriginMonitor, MonitorSignal>>(),
+        size_of::<MonitorSuspend<MonitorInfo, OriginMonitor, ()>>(),
         128
     );
 }

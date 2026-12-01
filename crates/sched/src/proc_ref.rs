@@ -11,7 +11,7 @@ use crate::ptab_slot::Progress;
 use raw::ProcLockGuard;
 use std::any::TypeId;
 use std::marker::PhantomData;
-use std::mem::MaybeUninit;
+use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering, fence};
 
@@ -25,6 +25,25 @@ pub struct ProcRef<T: Task> {
 }
 
 impl<T: Task> ProcRef<T> {
+    // Port of erts/emulator/beam/erl_process_lock.h (erts_proc_dec_refc_free_func) and
+    // erl_process.c:9782 (unlock_lock_rq), OTP-29.1.1.
+    pub(crate) fn dec_refc_free_func(self, rq: &mut crate::run_queue::RqHold<'_, T>) {
+        let mut this = ManuallyDrop::new(self);
+        if this.dec_refc() {
+            rq.unlock();
+            raw::erts_free_proc(&mut this);
+            rq.lock();
+        }
+    }
+
+    fn dec_refc(&self) -> bool {
+        if self.refc.fetch_sub(1, Ordering::Release) != 1 {
+            return false;
+        }
+        fence(Ordering::Acquire);
+        true
+    }
+
     /// Give up this value and keep its reference in the returned address, for a process table
     /// slot or a later operation.
     pub fn into_raw(self) -> *mut () {
@@ -49,18 +68,20 @@ impl<T: Task> ProcRef<T> {
     }
 }
 
-/// `Process *` without a reference of its own: what a normal run queue entry and
+/// `Process *` without a reference of its own: what a normal run queue link and
 /// `esdp->current_process` hold. The process is kept alive by the process table's reference
 /// until its exit, then by the reference `erts_continue_exit_process` takes for an entry still
 /// queued (ERTS_CONTINUE_EXIT_DONE), and the table's reference is released only after thread
 /// progress, which the scheduler that holds this pointer does not pass while it uses it.
+/// A pointer to a partially initialized proxy must only access the run-queue fields
+/// through the raw run-queue methods, until `u.real_proc` has been read.
 ///
 /// Port of erts/emulator/beam/erl_process.c:6846/6886 (schedule_out_process / add2runq take
 /// erts_proc_inc_refc only for a dirty run queue) and erl_process.h (`esdp->current_process`),
 /// OTP-29.1.1.
 #[repr(transparent)]
 pub(crate) struct ProcPtr<T: Task> {
-    process: NonNull<Process<T>>,
+    pub(super) process: NonNull<Process<T>>,
 }
 
 impl<T: Task> Clone for ProcPtr<T> {
@@ -112,6 +133,13 @@ impl<T: Task> ProcPtr<T> {
             process: self.process,
         }
     }
+
+    /// Take back the reference from `make_proxy_proc` when freeing or reusing its proxy.
+    pub(crate) fn adopt_proxy_refc(self) -> ProcRef<T> {
+        ProcRef {
+            process: self.process,
+        }
+    }
 }
 
 impl<T: Task> Clone for ProcRef<T> {
@@ -128,11 +156,9 @@ impl<T: Task> Drop for ProcRef<T> {
     /// Port of erts/emulator/beam/erl_process_lock.h (erts_proc_dec_refc frees the struct with
     /// erts_free_proc when the count reaches zero), OTP-29.1.1.
     fn drop(&mut self) {
-        if self.refc.fetch_sub(1, Ordering::Release) != 1 {
-            return;
+        if self.dec_refc() {
+            raw::erts_free_proc(self);
         }
-        fence(Ordering::Acquire);
-        raw::erts_free_proc(self);
     }
 }
 
@@ -227,6 +253,11 @@ impl<M: SignalMessage> SignalProbe<M> {
         self.field(self.process_ptr::<T>().process)
     }
 
+    /// The immutable `p->u.initial` of the real process.
+    pub fn initial_mfa<T: Task<Message = M>>(&self) -> &arinsal_term::ErtsCodeMfa {
+        self.process::<T>().initial_mfa()
+    }
+
     /// The process named by this probe, borrowed without taking a reference.
     #[inline(always)]
     pub(crate) fn process_ptr<T: Task<Message = M>>(&self) -> ProcPtr<T> {
@@ -236,15 +267,19 @@ impl<M: SignalMessage> SignalProbe<M> {
         }
     }
 
-    /// Sets the process's user priority; it takes effect when the process is next queued.
+    /// Sets the user priority for the next enqueue and returns the previous priority.
     // Port of erts/emulator/beam/erl_process.c (erts_set_process_priority on `c_p`),
     // OTP-29.1.1.
     ///
     /// `delayed_qmask` is the `qmask` of the process's `ERTS_PSD_DELAYED_GC_TASK_QS`, which `c_p`
     /// reads under its main lock, as `erts_set_process_priority` does.
-    pub fn set_user_priority(&self, priority: crate::Priority, delayed_qmask: u8) {
+    pub fn set_user_priority(
+        &self,
+        priority: crate::Priority,
+        delayed_qmask: u8,
+    ) -> crate::Priority {
         self.field(self.shared)
-            .set_user_priority(priority, delayed_qmask);
+            .set_user_priority(priority, delayed_qmask)
     }
 
     /// Binds the process to the one-based scheduler `scheduler_id` (zero unbinds) and returns
@@ -333,16 +368,6 @@ impl<'a, T: Task> CP<'a, T> {
             p: process,
             _locked: PhantomData,
         }
-    }
-
-    /// The task part of the process (the VM's `Process` fields).
-    #[inline(always)]
-    pub fn task(&mut self) -> &mut T {
-        // SAFETY: `p` is a live `&Process<T>` for `'a`, and the cell is reached through its
-        // `UnsafeCell` (`data_ptr`), so the shared provenance allows the write. The main
-        // lock is held for `'a` and its guard is mutably borrowed by this handle, so no other
-        // reference to the cell exists while the returned borrow of `self` lives.
-        unsafe { (*self.p.cell.data_ptr()).task_mut() }
     }
 
     /// The scheduler-side part of the process (`p->state`, signal queues, flags).

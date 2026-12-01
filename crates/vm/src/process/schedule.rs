@@ -1,3 +1,5 @@
+// Port of erts/emulator/beam/erl_process.c (erts_schedule), OTP-29.1.1.
+
 use super::*;
 
 impl Task for Process {
@@ -62,11 +64,35 @@ impl Task for Process {
         self.heap.abi.flags
     }
 
-    // Port of erts/emulator/beam/erl_process.c:10232-10470 (erts_schedule, schedule-in of the
-    // selected process: `p->scheduler_data = esdp`, trace_schedule_in, RUNNING_SYS work,
-    // then `p->fcalls = reds` and return to process_main or `goto sched_out_proc`), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_process.c:10195-10204 (erts_schedule), OTP-29.1.1.
+    fn schedule_in_long_msgq(&mut self) {
+        crate::natives::erts_debug::schedule_in_long_msgq(self);
+    }
+
+    // Port of erts/emulator/beam/erl_process.c:10287-10293 (erts_schedule), OTP-29.1.1.
+    fn trace_schedule_in(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData, state: u32) {
+        esdp.with_ctx(c_p, |process, ctx| {
+            let exiting = state & arinsal_sched::psflg::EXITING != 0;
+            let trace_flags = ctx.erts_trace_flags();
+            if trace_flags != 0 || exiting {
+                trace_schedule_in_procs(process, ctx, trace_flags, exiting);
+            }
+        });
+    }
+
+    // Port of erts/emulator/beam/erl_process.c:10293-10470 (erts_schedule, schedule-in of the
+    // selected process: `p->fcalls = reds`, the
+    // RUNNING_SYS work, then `return p` to process_main or `goto sched_out_proc`), OTP-29.1.1.
     // One body in the erts order; the steps it shares with no other path are inline.
-    fn schedule_in(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData, reds: u32, calls: &mut u32) -> bool {
+    fn schedule_in(
+        c_p: &mut CP<'_>,
+        esdp: &ErtsSchedulerData,
+        state: u32,
+        reds: u32,
+        calls: &mut u32,
+    ) -> bool {
+        use arinsal_sched::psflg;
+
         esdp.with_ctx(c_p, |process, ctx| {
             // `c_p` (the native prefix at the start of this task) and the process state word are in
             // one process struct, the state word at `offsetof(Process, state)` from `c_p`.
@@ -75,18 +101,8 @@ impl Task for Process {
                     - std::ptr::from_mut(process.native_header()).addr(),
                 crate::process::PROCESS_STATE_OFFSET
             );
-            // Port of erts/emulator/beam/erl_process.c:10195-10204 (erts_schedule: the
-            // long_message_queue flags under the main lock), OTP-29.1.1.
-            crate::natives::erts_debug::schedule_in_long_msgq(process);
-            // Port of erts/emulator/beam/erl_process.c:10292 (erts_schedule: `if
-            // (ERTS_IS_P_TRACED_FL(p, F_TRACE_SCHED...) || exiting) trace_schedule_in(p,
-            // state)`), OTP-29.1.1.
-            // `ERTS_TRACE_FLAGS(p)` is read once, from the process struct.
-            let exiting = Process::erts_proc_is_exiting(ctx);
-            let trace_flags = ctx.erts_trace_flags();
-            if trace_flags != 0 || exiting {
-                trace_schedule_in_procs(process, ctx, trace_flags, exiting);
-            }
+            let exiting = state & (psflg::EXITING | psflg::FREE) != 0;
+            let dirty = ctx.scheduler_type().is_dirty();
             if process.receive_timeout_pos.is_some() {
                 process.receive_timeout_schedule_in();
             }
@@ -98,19 +114,16 @@ impl Task for Process {
             // RUNNING_SYS work is the normal-scheduler branch; erts_dirty_process_main runs
             // a dirty scheduler's job), OTP-29.1.1. A process that is exiting resumes its
             // exit (`p->i = beam_continue_exit`) without it.
-            let dirty = ctx.scheduler_type().is_dirty();
             if dirty || exiting {
                 // An exiting process claimed for system work (ERTS_PSFLG_RUNNING_SYS) goes to
                 // ERTS_PSFLG_RUNNING: the cmpxchg of erl_process.c:10377-10404 never refuses an
                 // exiting process.
-                if !dirty
-                    && ctx.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::RUNNING_SYS
-                        != 0
-                {
+                if !dirty && state & psflg::RUNNING_SYS != 0 {
                     let _ = ctx.running_sys_to_running();
                 }
             } else {
-                let execute = super::executor_run::schedule_in_running_sys(process, ctx, &mut reds);
+                let execute =
+                    super::executor_run::schedule_in_running_sys(process, ctx, state, &mut reds);
                 *calls = (context_reds - reds) as u32;
                 if !execute {
                     return false;
@@ -130,25 +143,11 @@ impl Task for Process {
         })
     }
 
-    // Inlined into the worker loop: the slice between erts_schedule's schedule-in and
-    // schedule-out, as process_main runs it.
+    // Port of erts/emulator/beam/beam_common.c:206-208 (erts_dirty_process_main),
+    // OTP-29.1.1. Native calls are dispatched by take_dirty_job.
     #[inline(always)]
-    fn run(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData, _budget: u32, calls: &mut u32) {
-        esdp.with_ctx(c_p, |process, ctx| {
-            // Port of jit/arm/process_main.cpp (`REDS_IN = FCALLS` after copy_in_registers),
-            // OTP-29.1.1: only process_main stores REDS_IN. erts_dirty_process_main
-            // (beam_common.c:179-300) never does: its DIRTY_RUNNING_SYS task runs on the
-            // switched-out process, whose saved `arg_reg` includes `def_arg_reg[5]`.
-            if ctx.scheduler_type() == arinsal_sched::SchedulerType::Normal {
-                process.set_reds_in(process.heap.abi.fcalls);
-            }
-            // Port of erts/emulator/beam/beam_common.c (erts_dirty_process_main: `start_time`),
-            // OTP-29.1.1: a dirty CPU scheduler charges the time from picking the process up.
-            let dirty_start = (ctx.scheduler_type() == arinsal_sched::SchedulerType::DirtyCpu)
-                .then(std::time::Instant::now);
-            process.run_task(ctx);
-            *calls = process.reds_used(ctx, dirty_start);
-        })
+    fn run(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData, _budget: u32, _calls: &mut u32) {
+        esdp.with_ctx(c_p, super::executor_run::erts_execute_dirty_system_task)
     }
 
     // Port of erts/emulator/beam/erl_process.c (sched_thread_func: `process_main(esdp)`) and
@@ -162,8 +161,8 @@ impl Task for Process {
     // Port of erts/emulator/beam/erl_process.c:9700 (erts_schedule: `p->reds +=
     // actual_reds`), OTP-29.1.1.
     #[inline]
-    fn add_reds(&mut self, actual_reds: u64) {
-        self.heap.abi.reds = self.heap.abi.reds.wrapping_add(actual_reds);
+    fn add_reds(c_p: &mut CP<'_>, actual_reds: u64) {
+        crate::proc_create::raw::add_reds(c_p, actual_reds);
     }
 
     // Port of erts/emulator/beam/erl_process.c:9715-9718 (erts_schedule: `if
@@ -257,15 +256,21 @@ impl Task for Process {
     }
 
     fn take_dirty_job(
-        &mut self,
+        c_p: &mut CP<'_>,
         kind: arinsal_sched::DirtyKind,
         esdp: &SchedulerData,
-    ) -> Option<arinsal_sched::DirtyJob> {
-        Process::take_dirty_job(self, kind, esdp)
+    ) -> arinsal_sched::DirtyJob {
+        let state = c_p.state();
+        Process::take_dirty_job(c_p.task(), state, kind, esdp)
     }
 
     fn finish_dirty_job(&mut self, result: Box<dyn std::any::Any>, esdp: &SchedulerData) {
         Process::finish_dirty_job(self, result, esdp);
+    }
+
+    // Port of erts/emulator/beam/beam_common.c:176 (erts_dirty_process_main), OTP-29.1.1.
+    fn erts_proc_sig_handle_pending_suspend(&mut self) {
+        Process::erts_proc_sig_handle_pending_suspend(self);
     }
 
     // Port of erts/emulator/beam/erl_process.c:6030-6032 (init_scheduler_data:
@@ -304,7 +309,6 @@ impl Task for Process {
         self.persistent_get_all = None;
         self.dirty_sys_tasks = Vec::new();
         self.parent_external = None;
-        self.resource_monitors.clear();
         self.timer_pause = None;
         // erts_unblock_release_literal_area is the last operation in delete_process.
         self.unblock_literal_release();
@@ -423,93 +427,6 @@ impl Process {
                     );
                 }
             }
-        }
-    }
-
-    /// The reductions the slice used, the `calls` the scheduler passes to `erts_schedule`:
-    /// what it took from FCALLS on a normal scheduler, a dirty scheduler's own rule otherwise.
-    /// `esdp->virtual_reds` stays for erts_schedule's schedule-out to subtract.
-    // Port of erts/emulator/beam/jit/arm/process_main.cpp (context_switch: `reds_used =
-    // REDS_IN - FCALLS`) and beam_common.c (erts_dirty_process_main: `reds_used`), OTP-29.1.1.
-    #[inline(always)]
-    fn reds_used(
-        &self,
-        ctx: &mut RunCtx<'_, crate::Process>,
-        dirty_start: Option<std::time::Instant>,
-    ) -> u32 {
-        let virtual_reds = ctx.esdp().virtual_reds();
-        match ctx.scheduler_type() {
-            arinsal_sched::SchedulerType::Normal => {
-                u32::try_from(self.reds_in().saturating_sub(self.heap.abi.fcalls)).unwrap_or(0)
-            }
-            arinsal_sched::SchedulerType::DirtyIo => virtual_reds.saturating_add(1),
-            arinsal_sched::SchedulerType::DirtyCpu => {
-                let treds = dirty_start.map_or(0, |start| {
-                    arinsal_erts_process::erts_time2reds(start.elapsed())
-                });
-                u32::try_from(treds.saturating_add(u64::from(virtual_reds)))
-                    .unwrap_or(i32::MAX as u32)
-                    .min(i32::MAX as u32)
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn run_task(&mut self, ctx: &mut RunCtx<'_, crate::Process>) {
-        if !self.run_task_begin(ctx) {
-            return;
-        }
-        let result = super::executor_run::erts_dirty_process_main(self, ctx);
-        self.slice_out(ctx, result)
-    }
-
-    /// The part of [`Self::run_task`] before the process_main loop: `false` when the slice
-    /// ended without running Erlang code.
-    fn run_task_begin(&mut self, ctx: &mut RunCtx<'_, crate::Process>) -> bool {
-        if self.has_exit_cont() {
-            // Port of erts/emulator/beam/erl_process.c:14819 (erts_continue_exit_process
-            // yield: `p->i = beam_continue_exit`) and beam_emu.c / jit/x86/instr_common.cpp:295
-            // (continue_exit: `erts_continue_exit_process(c_p); goto do_schedule`),
-            // OTP-29.1.1: an exiting process resumes at its exit continuation.
-            self.erts_continue_exit_process(&mut Vm {}, ctx);
-            return false;
-        }
-        true
-    }
-
-    /// The end of the slice process_main ran, as the outcome erts_schedule's schedule-out
-    /// reads from `p->state`: a BIF trap's backtrace PC, the deferred system tasks of a slice
-    /// that yields or waits, a debug wait, then the terminated or normal end.
-    // Port of erts/emulator/beam/jit/x86/process_main.cpp (context_switch / do_schedule leave
-    // the slice's outcome in `p->state` for erts_schedule) and beam_jit_common.cpp
-    // (beam_jit_handle_error -> terminate_proc, `jmp do_schedule`), OTP-29.1.1.
-    fn slice_out(&mut self, ctx: &mut RunCtx<'_, crate::Process>, result: Result<(), VmError>) {
-        if self.has_exit_cont()
-            || ctx.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::FREE != 0
-        {
-            // Port of erts/emulator/beam/jit/x86/beam_asm_global.cpp:304-385 (process_exit /
-            // raise_exception_shared: `handle_error` returned NULL, `jmp do_schedule`),
-            // OTP-29.1.1: the slice terminated the process in place (terminate_proc ->
-            // erts_do_exit_process); erts_schedule reads FREE or the exit continuation, and a
-            // pend-spawn wait cleared ACTIVE at its wait site.
-            return;
-        }
-        self.finish_run(ctx, result)
-    }
-
-    fn finish_run(&mut self, ctx: &mut RunCtx<'_, crate::Process>, result: Result<(), VmError>) {
-        match result {
-            // Port of erts/emulator/beam/erl_process.c:6695-6840 (schedule_out_process),
-            // OTP-29.1.1: a process with ERTS_PSFLG_DIRTY_ACTIVE_SYS is enqueued on the dirty
-            // CPU run queue.
-            // The schedule-out sets the ACTIVE bit others read (remote_status) instead of
-            // publishing a status under the runtime lock.
-            Ok(()) => {}
-            // The BIF or NIF call that asked for a dirty scheduler set ERTS_PSFLG_DIRTY_CPU_PROC /
-            // ERTS_PSFLG_DIRTY_IO_PROC in `p->state` (bif.c erts_schedule_bif, erl_nif.c
-            // schedule_dirty_nif); `VmError::Dirty` only carries what was read from there.
-            Err(VmError::Yield | VmError::Dirty(_)) => {}
-            Err(error) => self.terminate_proc(ctx, error),
         }
     }
 

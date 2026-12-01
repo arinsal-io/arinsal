@@ -343,14 +343,7 @@ pub(crate) fn initialize_spawned<'a>(
         std::ptr::addr_of_mut!((*process).dictionary).write(None);
         std::ptr::addr_of_mut!((*process).seq_trace_token).write(None);
         std::ptr::addr_of_mut!((*process).seq_token_root).write(Term::NIL);
-        std::ptr::addr_of_mut!((*process).seq_trace_clock).write(0);
-        std::ptr::addr_of_mut!((*process).seq_trace_lastcnt).write(0);
         std::ptr::addr_of_mut!((*process).seq_trace_spawn_pending).write(false);
-        std::ptr::addr_of_mut!((*process).initial).write(arinsal_term::ErtsCodeMfa {
-            module: 0,
-            function: 0,
-            arity: 0,
-        });
         std::ptr::addr_of_mut!((*process).gc_live).write(x_registers);
         std::ptr::addr_of_mut!((*process).gc_deferred).write(false);
         std::ptr::addr_of_mut!((*process).stats).write(stats);
@@ -371,10 +364,7 @@ pub(crate) fn initialize_spawned<'a>(
         std::ptr::addr_of_mut!((*process).next).write(None);
         std::ptr::addr_of_mut!((*process).persistent_get_all).write(None);
         std::ptr::addr_of_mut!((*process).dirty_sys_tasks).write(Vec::new());
-        std::ptr::addr_of_mut!((*process).user_priority).write(None);
-        std::ptr::addr_of_mut!((*process).monitor_nodes).write(0);
         std::ptr::addr_of_mut!((*process).parent_external).write(None);
-        std::ptr::addr_of_mut!((*process).resource_monitors).write(Default::default());
         std::ptr::addr_of_mut!((*process).rla_block).write(None);
         std::ptr::addr_of_mut!((*process).timer_pause).write(None);
         std::ptr::addr_of_mut!((*process).group_leader).write(None);
@@ -413,6 +403,15 @@ pub(super) fn reds_in_word(reds: i32) -> Term {
     // reader takes a term from it then (`arg_reg` and GC roots see `arity` registers), and
     // `copy_out_registers` overwrites it before it becomes a register again.
     unsafe { Term::from_raw_bits(u64::from(reds as u32)) }
+}
+
+/// Charge the scheduled reductions directly to the MAIN-owned `p->reds` word.
+// Port of erts/emulator/beam/erl_process.c:9700,10440 (erts_schedule), OTP-29.1.1.
+#[inline]
+pub(crate) fn add_reds(c_p: &mut arinsal_sched::CP<'_, Process>, actual_reds: u64) {
+    // SAFETY: c_p retains the live allocation and MAIN. Only the reduction counter is borrowed.
+    let reds = unsafe { &mut (*c_p.as_ptr()).heap.abi.reds };
+    *reds = reds.wrapping_add(actual_reds);
 }
 
 /// `p->arg_reg[0..p->arity]`. `arg_reg` is `def_arg_reg` while `max_arg_reg` is the inline

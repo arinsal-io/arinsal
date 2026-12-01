@@ -139,6 +139,10 @@ impl ErtsAlcType {
     pub const DIST_TABLE: Self = Self::named("DIST_TABLE");
     /// Distribution entries (`ERTS_ALC_T_DIST_ENTRY`).
     pub const DIST_ENTRY: Self = Self::named("DIST_ENTRY");
+    /// Connection monitor, link and sequence cleanup (`ERTS_ALC_T_CML_CLEANUP`).
+    pub const CML_CLEANUP: Self = Self::named("CML_CLEANUP");
+    /// Suspended distribution sequence destruction (`ERTS_ALC_T_SEQ_YIELD_STATE`).
+    pub const SEQ_YIELD_STATE: Self = Self::named("SEQ_YIELD_STATE");
     /// Saved stack arrays which can outlive the scheduler slice (`ERTS_ALC_T_SAVED_ESTACK`).
     pub const SAVED_ESTACK: Self = Self::named("SAVED_ESTACK");
     /// Named ETS table bucket array (`ERTS_ALC_T_DB_TABLES`).

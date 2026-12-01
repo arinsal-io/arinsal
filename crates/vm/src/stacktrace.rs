@@ -412,8 +412,10 @@ pub(super) fn build_stacktrace(p: &mut Process, exc: Term) -> Term {
     let args = if fi.present() {
         get_args_from_exc(exc)
     } else {
-        if depth == 0 {
-            fi = erts_set_current_function(&mut current_info, &p.initial);
+        if depth == 0
+            && let Some(initial) = p.initial_mfa()
+        {
+            fi = erts_set_current_function(&mut current_info, initial);
         }
         Term::atom(arinsal_term::atoms::TRUE)
     };

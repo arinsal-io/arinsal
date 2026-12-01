@@ -11,7 +11,7 @@ use arinsal_external::dist::{
 };
 use arinsal_sched::Pid;
 use arinsal_term::{HashBucket, HashEntry, HashFunctions, HashValue, Term};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
@@ -52,6 +52,11 @@ pub(crate) struct NodeEntry {
     pub(crate) pending_out: VecDeque<ErtsDistOutputBuf>,
     /// `dep->mld`: the links and monitors of the current (pending or up) connection.
     pub(crate) mld: Option<std::sync::Arc<crate::monitor_link::MonLnkDist>>,
+    /// `dep->sequences`: incomplete incoming signals for this connection.
+    pub(crate) sequences: crate::dist::raw::DistSeqTree,
+    /// Publish this connection's nodedown before a replacement can publish nodeup.
+    pub(crate) pending_nodedown: bool,
+    pub(crate) suspended_nodeup: Option<arinsal_sched::SuspendedProcess<crate::Process>>,
 }
 
 impl NodeEntry {
@@ -64,6 +69,15 @@ impl NodeEntry {
         self.connected = false;
         self.dist = None;
         self.mld = Some(new_mld(&self.name, self.connection_id));
+    }
+
+    /// `erts_set_dist_entry_not_connected` after the connection's lists have been detached.
+    // Port of erts/emulator/beam/erl_node_tables.c (erts_set_dist_entry_not_connected),
+    // OTP-29.1.1.
+    pub(crate) fn set_not_connected(&mut self) {
+        self.connected = false;
+        self.state = ConnState::Idle;
+        self.dist = None;
     }
 }
 
@@ -203,8 +217,6 @@ pub(crate) struct DistState {
     /// `dep->dist_cmd`: the handle of the scheduled dist command task.
     pub(crate) dist_cmd: Option<arinsal_drv::port_task::TaskHandle>,
     pub(crate) incoming_cache: AtomCache,
-    /// Incomplete incoming fragmented signals, keyed by OTP sequence id.
-    pub(crate) incoming_fragments: HashMap<u64, crate::dist::DistSeqNode>,
     pub(crate) outgoing_cache: ErtsAtomCache,
     /// The atom cache map reused by every signal encoded for this connection; erts keeps it
     /// per scheduler (`erts_get_atom_cache_map`).
@@ -232,7 +244,6 @@ impl DistState {
             flushing_output: false,
             dist_cmd: None,
             incoming_cache: AtomCache::new(),
-            incoming_fragments: HashMap::new(),
             outgoing_cache: ErtsAtomCache::default(),
             acmp: ErtsAtomCacheMap::default(),
             get_size: false,
@@ -723,6 +734,9 @@ fn fresh_entry(name: String) -> NodeEntry {
         dist: None,
         pending_out: VecDeque::new(),
         mld: None,
+        sequences: Default::default(),
+        pending_nodedown: false,
+        suspended_nodeup: None,
     }
 }
 
@@ -903,11 +917,10 @@ impl NodeTables {
                 references: 1,
             });
         }
-        if find_dist_entry(&node).is_some_and(|dep| dep.lock().connected) {
-            return false;
-        }
-        let _ = self.find_or_insert(&node);
-        !self.disconnect(&node).is_empty()
+        // Port of erts/emulator/beam/dist.c (monitor_node), OTP-29.1.1.
+        // A monitor observing an idle or pending entry reports nodedown without changing it.
+        self.find_or_insert(&node)
+            .is_none_or(|dep| !dep.lock().connected)
     }
 
     /// Register an emulator-level node monitor and return its previous reference count.
@@ -1046,17 +1059,8 @@ impl NodeTables {
         find_dist_entry(node)?.lock().mld.take()
     }
 
-    pub(crate) fn disconnect(&mut self, node: &str) -> Vec<NodeMonitor> {
-        // Port of erl_node_tables.c (erts_set_dist_entry_not_connected), OTP-29.1.1. The
-        // controlling port keeps its `ERTS_PRTSD_DIST_ENTRY` reference until it terminates;
-        // `dep->cid` is reset here, so the port no longer counts as this entry's controller.
-        if let Some(dep) = find_dist_entry(node) {
-            let mut entry = dep.lock();
-            entry.connected = false;
-            entry.state = ConnState::Idle;
-            entry.mld = None;
-            entry.dist = None;
-        }
+    /// Per-node monitors detached by the connection exit.
+    pub(crate) fn node_watchers(&self, node: &str) -> Vec<NodeMonitor> {
         self.monitors
             .iter()
             .filter(|monitor| monitor.node == node)
@@ -1174,13 +1178,14 @@ mod tests {
     }
 
     #[test]
-    fn monitor_node_creates_known_entry_and_disconnect_reports_watchers() {
+    fn monitor_node_creates_known_entry_and_reports_watchers() {
         setup(-1);
         let mut tables = NodeTables::default();
         assert!(tables.set_local_node("test@localhost".into(), 4));
         let pid = arinsal_sched::Pid::new(1, 0);
         assert!(tables.monitor(pid, "unknown@host".into(), true));
-        let watchers = tables.disconnect("unknown@host");
+        assert_eq!(entry("unknown@host").lock().state, ConnState::Idle);
+        let watchers = tables.node_watchers("unknown@host");
         assert_eq!(watchers.len(), 1);
         assert_eq!(watchers[0].pid, pid);
         assert_eq!(watchers[0].node, "unknown@host");

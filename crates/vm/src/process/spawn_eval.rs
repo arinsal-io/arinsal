@@ -63,13 +63,30 @@ impl Runtime {
         )
         .map_err(|error| VmError::Unsupported(format!("spawn arguments: {error:?}")))?;
         drop(decoded);
-        // erl_create_process: every MFA, a BIF's too, starts at beam_run_process, which
-        // applies X0..X2 through the export.
-        child.start_at_run_process(module_atom, function_atom, copied_args, arity)?;
         let scheduler = self.scheduler()?;
         let mut spawned = scheduler
-            .spawn_unscheduled_handle(child, arinsal_sched::Priority::Normal)
-            .map_err(|error| VmError::Unsupported(format!("spawn: {error}")))?;
+            .spawn_unscheduled_try_init_mfa(
+                || Ok(child),
+                |_, child, initial| {
+                    // erl_create_process: every MFA starts at beam_run_process, which
+                    // applies X0..X2 through the export.
+                    child.start_at_run_process(
+                        initial,
+                        module_atom,
+                        function_atom,
+                        copied_args,
+                        arity,
+                    )
+                },
+                arinsal_sched::Priority::Normal,
+                None,
+            )
+            .map_err(|error| match error {
+                arinsal_sched::SpawnInitError::Init(error) => error,
+                arinsal_sched::SpawnInitError::Table(error) => {
+                    VmError::Unsupported(format!("spawn: {error}"))
+                }
+            })?;
         let pid = spawned.pid();
         // Port of erts/emulator/beam/erl_process.c (erl_create_process, remote SPO_LINK),
         // OTP-29.1.1. The child is visible to link-exit delivery and still main-locked.
@@ -144,29 +161,27 @@ impl Vm {
         let args = arinsal_term::TermBuilder::new(&mut process.heap)
             .list_from_slice(&copied)
             .map_err(|error| VmError::Load(format!("system process {module}: {error:?}")))?;
-        // erl_create_process starts every MFA at beam_run_process.
-        process.start_at_run_process(module_atom, function_atom, args, arity)?;
-        if priority != arinsal_sched::Priority::Normal {
-            let name = match priority {
-                arinsal_sched::Priority::Max => "max",
-                arinsal_sched::Priority::High => "high",
-                arinsal_sched::Priority::Normal => "normal",
-                arinsal_sched::Priority::Low => "low",
-            };
-            crate::natives::proc::set_flag(&mut process, "priority", crate::atom_cache::put(name));
-        }
         // erl_system_process_otp: `so.scheduler = 0`; erl_create_process enqueues on the
         // creating (boot) scheduler's run queue, before the other schedulers exist.
         let pid = runtime
             .scheduler()?
-            .spawn_priority_on(
+            .spawn_priority_on_init(
                 process,
+                |_, process, initial| {
+                    // erl_create_process starts every MFA at beam_run_process.
+                    process.start_at_run_process(initial, module_atom, function_atom, args, arity)
+                },
                 priority,
                 0,
                 // erl_system_process_otp: `so.flags |= SPO_SYSTEM_PROC`.
                 crate::proc_create::ERTS_STC_FLG_SYSTEM_PROC,
             )
-            .map_err(|error| VmError::Unsupported(format!("system process {module}: {error}")))?;
+            .map_err(|error| match error {
+                arinsal_sched::SpawnInitError::Init(error) => error,
+                arinsal_sched::SpawnInitError::Table(error) => {
+                    VmError::Unsupported(format!("system process {module}: {error}"))
+                }
+            })?;
         Ok(pid)
     }
 
@@ -431,6 +446,7 @@ impl Runtime {
             utilization_balancing: scheduler_options.utilization_balancing.unwrap_or(false),
             busy_wait_thresholds: scheduler_options.busy_wait,
             wakeup_thresholds: scheduler_options.wakeup,
+            legacy_wakeup: scheduler_options.legacy_wakeup,
             forced_wakeup_interval: scheduler_options.forced_wakeup_interval,
             port_parallelism: scheduler_options.port_parallelism,
             scheduler_bind_type: scheduler_options.bind_type,

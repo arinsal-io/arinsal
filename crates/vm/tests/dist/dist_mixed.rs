@@ -405,6 +405,63 @@ fn dist_mixed_arinsal_fragmented_alias_send() {
     arinsal_eval_with_dist_buffer(&cookie, &host, &expression, Some("1"));
 }
 
+#[test]
+fn dist_fragment_sequences_interleave_and_cleanup_matches_otp() {
+    let _serial = serial_test();
+    let expression = r#"
+        N = distseq_fragment_controller@localhost,
+        Flags = element(2, erts_internal:get_dflags()) bor 1,
+        Parent = self(),
+        <<131,Control/binary>> = term_to_binary({2,'',Parent}),
+        First = fun(D, Seq, Count, Data) ->
+            ok = erlang:dist_ctrl_put_data(D, <<131,69,Seq:64,Count:64,0,Control/binary,Data/binary>>)
+        end,
+        Last = fun(D, Seq, Data) ->
+            ok = erlang:dist_ctrl_put_data(D, <<131,70,Seq:64,1:64,Data/binary>>)
+        end,
+        Controller = fun(Work) ->
+            spawn(fun() ->
+                _ = erts_internal:new_connection(N),
+                D = erlang:setnode(N,self(),{Flags,1}),
+                ok = erlang:dist_ctrl_input_handler(D,self()),
+                Work(D)
+            end)
+        end,
+        ok = net_kernel:monitor_nodes(true),
+        High = 16#ffffffffffffffff,
+        Ids = [8,4,12,2,6,10,14,1,3,5,7,9,11,13,15,High],
+        C = Controller(fun(D) ->
+            lists:foreach(fun(I) -> First(D,I,2,<<97>>) end, Ids),
+            lists:foreach(fun(I) -> Last(D,I,<<(I rem 251)>>) end, lists:reverse(Ids)),
+            lists:foreach(fun(I) -> First(D,I,2,<<97>>) end, lists:seq(1,4001)),
+            Parent ! pending_sequences,
+            receive stop -> ok end
+        end),
+        receive {nodeup,N} -> ok after 10000 -> exit(no_nodeup) end,
+        lists:foreach(fun(I) ->
+            Expected = I rem 251,
+            receive Expected -> ok after 10000 -> exit({no_fragment,I}) end
+        end, lists:reverse(Ids)),
+        receive pending_sequences -> C ! stop after 10000 -> exit(no_pending_sequences) end,
+        receive {nodedown,N} -> ok after 10000 -> exit(no_nodedown) end,
+        _ = Controller(fun(D) ->
+            First(D,8,1,<<97,255>>),
+            First(D,9,2,<<97>>),
+            First(D,9,1,<<97,254>>),
+            receive stop -> ok end
+        end),
+        receive 255 -> ok after 10000 -> exit(no_reconnect_fragment) end,
+        receive {nodedown,N} -> ok after 10000 -> exit(duplicate_sequence_accepted) end,
+        receive 254 -> exit(duplicate_sequence_dispatched) after 0 -> ok end,
+        io:format("DIST_MIXED_OK fragment sequences interleaved, cleaned and reused~n")
+    "#;
+    let expected = "DIST_MIXED_OK fragment sequences interleaved, cleaned and reused";
+    let otp = otp_eval("distseq_cookie", expression);
+    assert!(otp.contains(expected), "{otp}");
+    let arinsal = arinsal_eval("distseq_cookie", &short_hostname(), expression);
+    assert!(arinsal.contains(expected), "{arinsal}");
+}
+
 /// A message larger than the distribution buffer is sent as fragments. The sender parks in
 /// `dsend_continue_trap/1` while the queue is busy (dist.c erts_dsig_send,
 /// ERTS_DSIG_SEND_CONTINUE): the peer receives the data intact, another process keeps

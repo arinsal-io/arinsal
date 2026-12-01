@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) use arinsal_erts_process::sched_data_key::Previous;
 
-/// The permanent cache-aligned entry for a normal scheduler.
+/// A permanent cache-aligned entry of the normal or dirty scheduler data.
 // Port of erts/emulator/beam/erl_process.c (erts_aligned_scheduler_data,
 // erts_init_scheduling), OTP-29.1.1.
 #[repr(C, align(64))]
@@ -19,8 +19,8 @@ pub(crate) struct SchedulerSlot<T: Task> {
     initialized: AtomicBool,
 }
 
-// SAFETY: the slot has permanent storage and one initializing scheduler. Other threads get
-// only a raw pointer after publication and use it for atomic or thread-progress-protected reads.
+// SAFETY: the slot has permanent storage and is initialized once at boot. Cross-thread
+// reads use the immutable SSI pointer, atomics or thread-progress-protected fields.
 unsafe impl<T: Task> Sync for SchedulerSlot<T> {}
 
 impl<T: Task> SchedulerSlot<T> {
@@ -38,16 +38,11 @@ impl<T: Task> SchedulerSlot<T> {
     pub(crate) fn init(&'static self, data: ErtsSchedulerData<T>) -> &'static ErtsSchedulerData<T> {
         debug_assert!(!self.initialized.load(Ordering::Relaxed));
         let ptr = self.data.get().cast::<ErtsSchedulerData<T>>();
-        // SAFETY: each normal scheduler initializes its unique slot before entering its loop.
+        // SAFETY: erts_init_scheduling initializes each slot once before any scheduler starts.
         let esdp = unsafe {
             ptr.write(data);
             &*ptr
         };
-        // init_canceled_queue links its embedded marker at its final address.
-        esdp.timer_wheel()
-            .expect("normal scheduler timer service")
-            .canceled_queue
-            .init(esdp.run_queue.progress.current_value());
         self.initialized.store(true, Ordering::Release);
         esdp
     }
@@ -61,12 +56,46 @@ impl<T: Task> SchedulerSlot<T> {
     }
 
     pub(crate) fn reductions(&self) -> u64 {
-        let esdp = self.get();
-        if esdp.is_null() {
-            return 0;
+        self.data()
+            .map_or(0, |esdp| esdp.common.reductions.load(Ordering::Relaxed))
+    }
+
+    /// `rq->scheduler->ssi` is immutable after `init_scheduler_data`.
+    pub(crate) fn ssi(&self) -> &'static arinsal_erts_process::ssi::ErtsSchedulerSleepInfo {
+        self.data().expect("initialized scheduler data").ssi
+    }
+
+    pub(crate) fn sched_type(&self) -> crate::SchedulerType {
+        self.data().expect("initialized scheduler data").sched_type
+    }
+
+    /// `read_dirty_sched_wall_time` reads only the dirty scheduler's atomic counters.
+    pub(crate) fn dirty_wall_time(&self) -> &crate::DirtySchedulerWallTime {
+        match &self
+            .data()
+            .expect("initialized scheduler data")
+            .sched_wall_time
+        {
+            crate::SchedulerWallTimeData::Dirty(wall_time) => wall_time,
+            crate::SchedulerWallTimeData::Normal(_) => unreachable!("dirty scheduler data"),
         }
-        // SAFETY: get acquired publication of this permanent slot. Only the atomic field is read.
-        unsafe { (*esdp).common.reductions.load(Ordering::Relaxed) }
+    }
+
+    /// Entry of the thread created with this scheduler data in `erts_start_schedulers`.
+    pub(crate) fn run_normal(&'static self) {
+        let esdp = self.data().expect("initialized scheduler data");
+        crate::worker_loop(esdp, esdp.worker.unwrap());
+    }
+
+    /// Entry of the dirty thread created with this scheduler data in `erts_start_schedulers`.
+    pub(crate) fn run_dirty(&'static self) {
+        crate::dirty_scheduler_loop(self.data().expect("initialized scheduler data"));
+    }
+
+    pub(crate) fn data(&self) -> Option<&ErtsSchedulerData<T>> {
+        // SAFETY: get acquired publication of this permanent slot. Cross-thread methods only
+        // read immutable or atomic fields. `run` is called once, by the owning scheduler.
+        unsafe { self.get().as_ref() }
     }
 }
 

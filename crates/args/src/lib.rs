@@ -430,6 +430,8 @@ pub struct SchedulerOptions {
     pub busy_wait: [Option<String>; 3],
     /// `+swt`, `+swtdcpu`, and `+swtdio` wakeup thresholds.
     pub wakeup: [Option<String>; 3],
+    /// `+sws legacy` selects the legacy wakeup strategy for normal schedulers.
+    pub legacy_wakeup: bool,
     /// `+sfwi` forced wakeup interval.
     pub forced_wakeup_interval: Option<u64>,
     /// `+spp` port parallelism hint.
@@ -1476,6 +1478,19 @@ fn parse_emulator_flag(
             };
             out.scheduler.wakeup[index] = Some(v);
         }
+        // Port of erts/emulator/beam/erl_init.c (erl_start, `ws` scheduler flag), OTP-29.1.1.
+        "+sws" => {
+            let v = value(true, &mut consumed)?.unwrap();
+            out.scheduler.legacy_wakeup = match v.as_str() {
+                "default" => false,
+                "legacy" => true,
+                _ => {
+                    return Err(scheduler_diagnostic(format!(
+                        "scheduler wakeup strategy: {v}"
+                    )));
+                }
+            };
+        }
         // Port of erts/emulator/beam/erl_init.c:2087-2094 and erl_process.c:5892-5904,
         // OTP-29.1.1.
         "+sfwi" => {
@@ -1836,6 +1851,7 @@ fn split_emulator_flag(token: &str) -> (&str, Option<&str>) {
         "+sub",
         "+sbwt",
         "+swt",
+        "+sws",
         "+sfwi",
         "+spp",
         "+sbt",

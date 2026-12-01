@@ -101,8 +101,12 @@ pub(crate) struct RunQueueBalance {
     procs_reductions: AtomicU64,
     /// `rq->procs.context_switches`.
     context_switches: AtomicU64,
-    /// The scheduler of this run queue sleeps waiting for work (`rq->waiting`).
-    pub(crate) waiting: AtomicBool,
+    /// Schedulers of this run queue sleeping for work (`rq->waiting`).
+    pub(crate) waiting: AtomicI32,
+    /// `rq->wakeup_other` and `rq->wakeup_other_reds`. The owner updates these with plain
+    /// loads and stores, under the run-queue lock when a queue has multiple schedulers.
+    pub(crate) wakeup_other: AtomicI32,
+    pub(crate) wakeup_other_reds: AtomicI32,
     /// The global `no_empty_run_queues` of a normal run queue; `None` for a dirty one, which
     /// erts leaves out of that count (`ERTS_RUNQ_IX_IS_DIRTY`).
     no_empty_run_queues: Option<Arc<NoEmptyRunQueues>>,
@@ -157,8 +161,18 @@ impl NoEmptyRunQueues {
 }
 
 impl RunQueueBalance {
+    /// `rq->wakeup_other_reds += reds` of the scheduler executing the work.
+    #[inline(always)]
+    pub(crate) fn add_wakeup_other_reds(&self, reds: u32) {
+        let previous = self.wakeup_other_reds.load(Ordering::Relaxed);
+        self.wakeup_other_reds
+            .store(previous.wrapping_add(reds as i32), Ordering::Relaxed);
+    }
+
     pub(crate) fn new(no_empty_run_queues: Option<Arc<NoEmptyRunQueues>>) -> Self {
         Self {
+            wakeup_other: AtomicI32::new(0),
+            wakeup_other_reds: AtomicI32::new(0),
             len: std::array::from_fn(|_| AtomicI32::new(0)),
             max_len: std::array::from_fn(|_| AtomicI32::new(0)),
             reds: std::array::from_fn(|_| AtomicI64::new(0)),
@@ -168,7 +182,7 @@ impl RunQueueBalance {
             check_balance_reds: AtomicI64::new(CALL_CHECK_BALANCE_REDS),
             procs_reductions: AtomicU64::new(0),
             context_switches: AtomicU64::new(0),
-            waiting: AtomicBool::new(false),
+            waiting: AtomicI32::new(0),
             no_empty_run_queues,
         }
     }
@@ -212,7 +226,7 @@ impl RunQueueBalance {
         debug_assert!(len >= 0);
         if len == 0 {
             debug_assert_ne!(self.flags.load(Ordering::Relaxed) & (1 << prio), 0);
-            self.flags.fetch_and(!(1 << prio), Ordering::Release);
+            self.flags.fetch_and(!(1 << prio), Ordering::Relaxed);
         }
         self.len[prio].store(len, Ordering::Release);
     }
@@ -232,7 +246,7 @@ impl RunQueueBalance {
     /// The process-priority part of `rq->flags` (`ERTS_RUNQ_FLGS_PROCS_QMASK`).
     #[inline]
     pub(crate) fn process_qmask(&self) -> u32 {
-        self.flags.load(Ordering::Acquire) & PROC_QMASK
+        self.flags.load(Ordering::Relaxed) & PROC_QMASK
     }
 
     /// `runq_got_work_to_execute_flags`: a halting run queue counts only its ports.
@@ -330,6 +344,7 @@ impl RunQueueBalance {
             Ordering::Relaxed,
         );
         self.reductions_executed(prio, i64::from(reds));
+        self.add_wakeup_other_reds(areds);
     }
 
     /// `rq->procs.context_switches++` by the owning scheduler.
@@ -493,16 +508,21 @@ impl<T: Task> Balance<T> {
     /// preallocation), 6330-6343 (balance_info initialization), and 4797 (init_migration_paths),
     /// OTP-29.1.1.
     pub(crate) fn new(
-        schedulers: usize,
+        scheduler_data: &'static [crate::SchedulerSlot<T>],
         online: usize,
         compact_load: bool,
         runq_supervised: bool,
         progress: Arc<crate::thr_progress::ThrProgress>,
     ) -> Self {
+        let schedulers = scheduler_data.len();
         let no_empty_run_queues = Arc::new(NoEmptyRunQueues::new(runq_supervised));
         Self {
-            rqs: (0..schedulers)
-                .map(|_| ProcQueues::new(Some(Arc::clone(&no_empty_run_queues))))
+            rqs: scheduler_data
+                .iter()
+                .enumerate()
+                .map(|(ix, scheduler)| {
+                    ProcQueues::new(Some(Arc::clone(&no_empty_run_queues)), scheduler, ix)
+                })
                 .collect(),
             checking_balance: AtomicBool::new(false),
             halftime: AtomicBool::new(true),
@@ -706,25 +726,21 @@ impl<T: Task> Balance<T> {
     /// `c_rq` is the run queue whose scheduler ran out of balance reductions.
     // Out of line, as check_balance is in erts: erts_schedule's loop keeps only its own state live.
     #[inline(never)]
-    pub(crate) fn check_balance(&self, c_rq: usize) {
+    pub(crate) fn check_balance(&self, c_rq: &ProcQueues<T>) {
         if self.checking_balance.swap(true, Ordering::AcqRel) {
-            self.rqs[c_rq]
-                .check_balance_reds
-                .store(i64::MAX, Ordering::Relaxed);
+            c_rq.check_balance_reds.store(i64::MAX, Ordering::Relaxed);
             return;
         }
         let (_, blnc_no_rqs) = self.no_runqs();
         if blnc_no_rqs == 1 {
-            self.rqs[c_rq]
-                .check_balance_reds
-                .store(i64::MAX, Ordering::Relaxed);
+            c_rq.check_balance_reds.store(i64::MAX, Ordering::Relaxed);
             self.checking_balance.store(false, Ordering::Release);
             return;
         }
         if self.halftime.swap(false, Ordering::AcqRel) {
             self.checking_balance.store(false, Ordering::Release);
             for rq in self.rqs.iter() {
-                if rq.waiting.load(Ordering::Acquire) {
+                if rq.waiting.load(Ordering::Acquire) != 0 {
                     rq.flags
                         .fetch_or(FLG_HALFTIME_OUT_OF_WORK, Ordering::AcqRel);
                 } else {
@@ -741,9 +757,7 @@ impl<T: Task> Balance<T> {
         let (current_active, blnc_no_rqs) = self.no_runqs();
         if blnc_no_rqs == 1 {
             drop(state);
-            self.rqs[c_rq]
-                .check_balance_reds
-                .store(i64::MAX, Ordering::Relaxed);
+            c_rq.check_balance_reds.store(i64::MAX, Ordering::Relaxed);
             self.checking_balance.store(false, Ordering::Release);
             return;
         }
@@ -793,7 +807,7 @@ impl<T: Task> Balance<T> {
                 info.full_reds_history_change,
             );
             let mut flags = self.paths.flags(qix);
-            if rq.waiting.load(Ordering::Acquire) {
+            if rq.waiting.load(Ordering::Acquire) != 0 {
                 flags |= FLG_OUT_OF_WORK;
             }
             let _ = rq
@@ -1296,9 +1310,15 @@ mod tests {
 
     #[test]
     fn full_reds_history_rotates() {
-        let balance = Balance::<IdleTask>::new(2, 2, true, false, test_progress());
-        balance.check_balance(0);
-        balance.check_balance(0);
+        let balance = Balance::<IdleTask>::new(
+            crate::SchedulerSlot::allocate(2),
+            2,
+            true,
+            false,
+            test_progress(),
+        );
+        balance.check_balance(&balance.rqs[0]);
+        balance.check_balance(&balance.rqs[0]);
         let queue = balance.rqs[0].lock();
         let (history_sum, history_change) = queue.full_reds_history_sample(0);
         assert_eq!(
@@ -1317,10 +1337,16 @@ mod tests {
 
     #[test]
     fn balance_counts_checks_after_halftime() {
-        let balance = Balance::<IdleTask>::new(2, 2, true, false, test_progress());
-        balance.check_balance(0);
+        let balance = Balance::<IdleTask>::new(
+            crate::SchedulerSlot::allocate(2),
+            2,
+            true,
+            false,
+            test_progress(),
+        );
+        balance.check_balance(&balance.rqs[0]);
         assert_eq!(balance.checks(), 0);
-        balance.check_balance(0);
+        balance.check_balance(&balance.rqs[0]);
         assert_eq!(balance.checks(), 1);
         assert_eq!(
             balance.rqs[1].check_balance_reds.load(Ordering::Relaxed),
@@ -1330,18 +1356,24 @@ mod tests {
 
     #[test]
     fn migration_paths_publish_only_after_the_full_pass() {
-        let balance = Balance::<IdleTask>::new(2, 2, true, false, test_progress());
+        let balance = Balance::<IdleTask>::new(
+            crate::SchedulerSlot::allocate(2),
+            2,
+            true,
+            false,
+            test_progress(),
+        );
         for (rq, len) in balance.rqs.iter().zip([100, 10]) {
             rq.add_len(PRIORITY_NORMAL, len);
             rq.reductions_executed(PRIORITY_NORMAL, CHECK_BALANCE_REDS_PER_SCHED);
         }
         let before = balance.paths.snapshot();
 
-        balance.check_balance(0);
+        balance.check_balance(&balance.rqs[0]);
         assert_eq!(balance.paths.snapshot(), before);
         assert_eq!(balance.checks(), 0);
 
-        balance.check_balance(0);
+        balance.check_balance(&balance.rqs[0]);
         let published = balance.paths.snapshot();
         assert_ne!(published, before);
         assert_ne!(published[0].flags & flg_emigrate(PRIORITY_NORMAL), 0);
@@ -1351,7 +1383,13 @@ mod tests {
 
     #[test]
     fn offline_run_queues_evacuate() {
-        let balance = Balance::<IdleTask>::new(4, 4, true, false, test_progress());
+        let balance = Balance::<IdleTask>::new(
+            crate::SchedulerSlot::allocate(4),
+            4,
+            true,
+            false,
+            test_progress(),
+        );
         balance.change_no_used_runqs(2);
         let paths = balance.paths.snapshot();
         assert_eq!(paths[3].prio[PRIORITY_LOW].runq, Some(1));

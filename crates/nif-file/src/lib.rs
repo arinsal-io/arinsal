@@ -970,25 +970,33 @@ extern "C" fn read_file_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term)
             .unwrap_or_else(|e| posix(&e)))
     })
 }
+// Port of erts/emulator/nifs/common/prim_file_nif.c:1132 (list_dir_nif) and
+// erts/emulator/nifs/unix/unix_prim_file.c:907 (efile_list_dir), OTP-29.1.1.
 extern "C" fn list_dir_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, |a| {
-        let path = match path_result(&a[0]) {
-            Ok(p) => p,
-            Err(e) => return Ok(e),
+    let Ok(path_arg) = to_owned(raw::args(argc, argv)[0]) else {
+        return arinsal_nif::enif_make_badarg(env);
+    };
+    let path = match path_result(&path_arg) {
+        Ok(path) => path,
+        Err(error) => return make(env, &error),
+    };
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) => return make(env, &posix(&error)),
+    };
+    let mut names = Term::NIL;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => return make(env, &posix(&error)),
         };
-        let entries = match fs::read_dir(path) {
-            Ok(e) => e,
-            Err(e) => return Ok(posix(&e)),
+        let Some(name) = raw::make_binary(env, entry.file_name().as_bytes()) else {
+            return arinsal_nif::enif_make_badarg(env);
         };
-        let mut names = Vec::new();
-        for entry in entries {
-            match entry {
-                Ok(e) => names.push(O::Binary(e.file_name().into_vec())),
-                Err(e) => return Ok(posix(&e)),
-            }
-        }
-        Ok(success(O::list(names)))
-    })
+        names = arinsal_nif::enif_make_list_cell(env, name, names);
+    }
+    let result = [Term::atom(arinsal_term::atoms::OK), names];
+    arinsal_nif::enif_make_tuple_from_array(env, result.as_ptr(), 2)
 }
 extern "C" fn read_link_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
     call(env, argc, argv, |a| {
