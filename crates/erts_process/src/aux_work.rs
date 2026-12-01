@@ -113,8 +113,12 @@ impl ErtsAuxWorkData {
         // ERTS_SSI_FLG_WAITING set so scheduler_wait handles the later op before it resumes waiting.
         thr_progress::enqueue_later_op_args(
             thr_progress::raw::aux_work_later_mut(self.later_cell()),
-            &ssi.aux_work,
-            || ssi::erts_sched_poke(ssi),
+            || {
+                ssi::set_aux_work_flags_wakeup_nob(
+                    ssi,
+                    thr_progress::SSI_AUX_WORK_THR_PRGR_LATER_OP,
+                )
+            },
             args,
         );
     }
@@ -160,7 +164,7 @@ impl ErtsSchedulerData {
             return aux_work;
         }
         let flag = ERTS_SSI_AUX_WORK_DELAYED_AW_WAKEUP;
-        self.ssi.aux_work.fetch_and(!flag, Ordering::SeqCst);
+        ssi::unset_aux_work_flags_mb(self.ssi, flag);
         let max_jix = delayed.jix.replace(-1);
         let ssi = ssi::aligned_sched_sleep_info();
         for jix in 0..=max_jix {

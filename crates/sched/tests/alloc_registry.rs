@@ -76,13 +76,15 @@ fn scheduler_threads_own_their_instance() {
     drop(owned);
     drop(block);
     let (done, finished) = mpsc::channel();
-    std::thread::spawn(move || {
-        done.send(arinsal_alloc::typed::drain_owned_deallocations(2))
-            .unwrap();
+    scheduler.erts_schedule_misc_aux_work(2, move || {
+        let instance = arinsal_alloc::thread_alloc_ix();
+        arinsal_alloc::typed::drain_owned_deallocations(instance);
+        done.send(instance).unwrap();
     });
-    assert!(
-        finished.recv_timeout(Duration::from_secs(30)).is_ok(),
-        "the owner of instance 2 answers a drain request from this thread"
+    assert_eq!(
+        finished.recv_timeout(Duration::from_secs(30)).unwrap(),
+        2,
+        "scheduler 2 runs the delayed-deallocation pass on its own instance"
     );
 }
 

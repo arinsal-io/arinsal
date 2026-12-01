@@ -116,12 +116,12 @@ fn in_span(start: usize, bytes: usize, addr: usize) -> bool {
 }
 
 fn heap_contains(heap: &ProcessHeap, addr: usize) -> bool {
-    let young = heap.words.len() * 8;
-    if in_span(heap.words.as_ptr() as usize, young, addr) {
+    let young = heap.capacity_words() * 8;
+    if in_span(heap.abi.heap as usize, young, addr) {
         return true;
     }
-    let old = heap.old_words.len() * 8;
-    if in_span(heap.old_words.as_ptr() as usize, old, addr) {
+    let old = heap.old_heap_words() * 8;
+    if in_span(heap.abi.old_heap as usize, old, addr) {
         return true;
     }
     heap.heap_frag_areas()
@@ -138,17 +138,17 @@ fn accepted(heap: &ProcessHeap, term: Term) -> bool {
 
 fn describe(heap: &ProcessHeap) -> String {
     let young = describe_block(
-        heap.words.as_ptr() as usize,
-        heap.words.len(),
+        heap.abi.heap as usize,
+        heap.capacity_words(),
         heap.htop_index(),
         heap.stop_index(),
     );
-    let old = if heap.old_words.is_empty() {
+    let old = if heap.abi.old_heap.is_null() {
         "<empty>".to_owned()
     } else {
-        let start = heap.old_words.as_ptr() as usize;
-        let end = start + heap.old_words.len() * 8;
-        let used = start + heap.old_htop * 8;
+        let start = heap.abi.old_heap as usize;
+        let end = heap.abi.old_hend as usize;
+        let used = heap.abi.old_htop as usize;
         format!("{start:#x}..{end:#x} used={start:#x}..{used:#x}")
     };
     let fragments = heap
@@ -259,12 +259,7 @@ pub fn check_roots_if_active(heap: &ProcessHeap, roots: &[Term], extra: &[Term],
             fail(heap, term, &format!("{context} after GC extra[{index}]"));
         }
     }
-    for index in 0..heap.stack_words() {
-        let Some(word) = heap.words.get(heap.stop_index() + index) else {
-            continue;
-        };
-        // SAFETY: `stack_words` counts the live suffix; the collector initialized it.
-        let term = Term(unsafe { *word.get() });
+    for (index, term) in heap.stack_terms().enumerate() {
         if !accepted(heap, term) {
             fail(heap, term, &format!("{context} after GC stack[{index}]"));
         }
@@ -299,22 +294,33 @@ pub(crate) fn verify_roots_after_collection(heap: &ProcessHeap, roots: &[Term], 
 }
 
 #[cfg(debug_assertions)]
-pub(crate) fn verify_copied_term_after_collection(heap: &ProcessHeap, term: Term) {
-    if gc_verify_active() && !accepted(heap, term) {
-        fail(heap, term, "after GC heap field");
+pub(crate) fn verify_copied_term_after_collection(
+    term: Term,
+    young: std::ops::Range<usize>,
+    old: std::ops::Range<usize>,
+) {
+    if gc_verify_active() && term.is_pointer() {
+        let address = (term.0 & !7) as usize;
+        assert!(
+            young.contains(&address) || old.contains(&address) || stable_contains(address),
+            "term validation failed after GC heap field: {:#x}, young {young:#x?}, old {old:#x?}",
+            term.0,
+        );
     }
 }
 
 /// The used areas of a process heap: young `0..htop`, old `0..old_htop` and every fragment.
 fn used_areas(heap: &ProcessHeap) -> Vec<(usize, usize, &'static str)> {
     let mut areas = Vec::new();
-    let young = heap.words.as_ptr() as usize;
-    if !heap.words.is_empty() {
-        areas.push((young, young + heap.htop_index() * 8, "young"));
+    if !heap.abi.heap.is_null() {
+        areas.push((heap.abi.heap as usize, heap.abi.htop as usize, "young"));
     }
-    let old = heap.old_words.as_ptr() as usize;
-    if !heap.old_words.is_empty() {
-        areas.push((old, old + heap.old_htop * 8, "old"));
+    if !heap.abi.old_heap.is_null() {
+        areas.push((
+            heap.abi.old_heap as usize,
+            heap.abi.old_htop as usize,
+            "old",
+        ));
     }
     for (start, used) in heap.heap_frag_areas() {
         areas.push((start, start + used * 8, "fragment"));

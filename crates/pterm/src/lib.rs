@@ -105,6 +105,11 @@ struct Table {
 }
 
 impl Table {
+    fn bytes(&self) -> usize {
+        // Size of the ERTS hash table including its inline term array.
+        96 + (self.allocated - 1) * 8
+    }
+
     fn new() -> Self {
         // Port of erts/emulator/beam/erl_bif_persistent.c:786 (create_initial_table), OTP-29.1.1
         Self {
@@ -543,13 +548,18 @@ impl Store {
     pub fn info(&self) -> (usize, usize) {
         let table = deref_table(self.table.load(Ordering::Acquire));
         // Port of erts/emulator/beam/erl_bif_persistent.c:970 (memory), OTP-29.1.1
-        let bytes = 96 // sizeof(HashTable) + offsetof(HashTable, term) is 96 in erl
-            + (table.allocated - 1) * 8 // term array inside HashTable
+        let bytes = table.bytes()
             + table
                 .entries()
                 .map(|(_, item)| 16 + item.area.used_words() * 8) // size of literal area struct + words
                 .sum::<usize>();
         (table.num_entries, bytes)
+    }
+
+    /// Bytes attributed to the hash table itself (`ERTS_ALC_T_PERSISTENT_TERM`).
+    // Port of erts/emulator/beam/erl_bif_persistent.c (memory), OTP-29.1.1.
+    pub fn table_bytes(&self) -> usize {
+        deref_table(self.table.load(Ordering::Acquire)).bytes()
     }
     /// Visit a consistent snapshot of all key/value pairs.
     pub fn for_each(&self, mut visit: impl FnMut(Term, Term)) {
@@ -850,6 +860,7 @@ mod tests {
 
     #[test]
     fn the_collector_activates_queued_areas_in_order_and_releases_on_the_next_switch() {
+        arinsal_difftest::start_test_allocators();
         let store = Store::new();
         let key = Term::small(2).unwrap();
         let mut heap = VecHeap::new();
@@ -910,6 +921,7 @@ mod tests {
 
     #[test]
     fn immediate_values_need_no_collection() {
+        arinsal_difftest::start_test_allocators();
         let store = Store::new();
         let key = Term::small(1).unwrap();
         store.put(key, Term::small(5).unwrap()).unwrap();
@@ -932,6 +944,7 @@ mod tests {
 
     #[test]
     fn retired_storage_drops_after_the_switch_and_thread_progress() {
+        arinsal_difftest::start_test_allocators();
         let store = Store::new();
         let key = Term::small(1).unwrap();
         let mut heap = VecHeap::new();

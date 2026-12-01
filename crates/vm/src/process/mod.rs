@@ -46,7 +46,6 @@ pub(crate) use self::spawn_eval::eval_carrier_args;
 pub(crate) use self::executor::*;
 use self::exit::*;
 use self::gc::*;
-pub(crate) use self::links::down_message_on_sender;
 pub(crate) use self::max_heap::*;
 pub(crate) use self::message::*;
 pub(crate) use self::message_queue::*;

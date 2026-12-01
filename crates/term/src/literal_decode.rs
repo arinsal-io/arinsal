@@ -683,6 +683,7 @@ mod tests {
     /// An old-style float (`FLOAT_EXT`).
     #[test]
     fn old_float() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let bytes = encode(
             &OwnedTerm::Float(2.25),
             EncodeOptions {
@@ -699,6 +700,7 @@ mod tests {
     /// Nesting has no limit but the memory.
     #[test]
     fn deep_nesting() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut bytes = vec![131];
         for _ in 0..100_000 {
             bytes.extend_from_slice(&[104, 1]);

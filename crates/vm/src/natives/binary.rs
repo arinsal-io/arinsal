@@ -8,8 +8,8 @@
 //! `erts_internal:binary_to_list_continue/1`.
 
 use crate::bif_traps::TrapContext;
-use crate::natives::bif::{bif_badarg, bif_ret, bump_reds, erts_bif_yield};
-use crate::natives::erl_bif_lists::{bif_reds_left, bif_trap, create_trap_state};
+use crate::natives::bif::{bif_badarg, bif_ret, erts_bif_yield};
+use crate::natives::erl_bif_lists::{bif_reds_left, bif_trap, bump_reds, create_trap_state};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::raw::BinRef;
@@ -80,8 +80,8 @@ fn term_to_uint(term: Term) -> Option<usize> {
 
 /// `int bump_reds = (size - 1)/ERTS_B2L_BYTES_PER_REDUCTION + 1`.
 #[inline(always)]
-fn b2l_bump_reds(size: usize) -> i32 {
-    ((size.wrapping_sub(1) / B2L_BYTES_PER_REDUCTION) + 1) as i32
+fn b2l_bump_reds(size: usize) -> usize {
+    (size.wrapping_sub(1) / B2L_BYTES_PER_REDUCTION) + 1
 }
 
 /// One-chunk decision of `binary_to_list_1` / `_3` / `bitstring_to_list_1`.
@@ -306,7 +306,7 @@ pub(crate) extern "C" fn split_binary_2(c_p: *mut ProcessHeader, reg: *mut u64, 
 /// `binary_to_list`: the whole list in one chunk, or the first chunk of a trapped fill.
 // Port of erts/emulator/beam/binary.c (binary_to_list), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)]
-#[inline]
+#[inline(always)]
 fn binary_to_list(
     c_p: *mut ProcessHeader,
     i: u64,

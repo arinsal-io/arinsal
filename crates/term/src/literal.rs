@@ -5,61 +5,14 @@
 //! the area currently being purged and supplies a local view to each copy.
 // Port of erts/emulator/beam/global.h:1568 (erts_is_literal) and
 // global.h:1116 (INITIALIZE_LITERAL_PURGE_AREA), OTP-29.1.1.
-use arinsal_alloc::alloc_util::{AllocUtil, Allocation};
-use arinsal_alloc::raw::RawRegion;
-use std::sync::{Arc, Mutex, OnceLock};
+use arinsal_alloc::mmap::literal_mapper;
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_fnf, erts_free};
+use std::sync::Arc;
 
-const LITERAL_VIRTUAL_AREA_SIZE: usize = 1024 * 1024 * 1024;
 const LITERAL_AREA_HEADER_WORDS: usize = 2;
-
-struct LiteralArena {
-    start: usize,
-    end: usize,
-    allocator: Mutex<AllocUtil>,
-}
-
-impl LiteralArena {
-    fn new() -> Result<Self, arinsal_alloc::raw::MapError> {
-        // Port of erts/emulator/sys/common/erl_mmap.h:99 and erl_mmap.c:2447-2449,
-        // OTP-29.1.1: every literal allocation occupies this one 1-GiB virtual range.
-        let region = RawRegion::map(LITERAL_VIRTUAL_AREA_SIZE)?;
-        let start = region.as_ptr() as usize;
-        let end = start + region.len();
-        Ok(Self {
-            start,
-            end,
-            allocator: Mutex::new(AllocUtil::new_literal_alloc(region)),
-        })
-    }
-
-    fn allocate(&self, words: usize) -> Option<LiteralChunk> {
-        // Port of ERTS_LITERAL_AREA_ALLOC_SIZE, global.h:946-950, and the
-        // persistent_term allocation, erl_bif_persistent.c:754, OTP-29.1.1.
-        let payload_words = words.checked_add(LITERAL_AREA_HEADER_WORDS)?;
-        let bytes = payload_words.checked_mul(std::mem::size_of::<u64>())?;
-        let mut allocator = self.allocator.lock().expect("literal allocator poisoned");
-        let allocation = allocator.alloc(bytes).ok()?;
-        let base = allocator.allocation_ptr(allocation).ok()? as usize;
-        let end = base.checked_add(bytes)?;
-        let header = allocator.allocation_bytes_mut(allocation).ok()?;
-        header.get_mut(..8)?.fill(0);
-        header.get_mut(8..16)?.copy_from_slice(&end.to_ne_bytes());
-        Some(LiteralChunk {
-            allocation,
-            base,
-            words,
-        })
-    }
-}
-
-fn arena() -> Option<&'static LiteralArena> {
-    static ARENA: OnceLock<Option<LiteralArena>> = OnceLock::new();
-    ARENA.get_or_init(|| LiteralArena::new().ok()).as_ref()
-}
 
 /// One stable chunk allocated inside the shared literal virtual range.
 pub(crate) struct LiteralChunk {
-    allocation: Allocation,
     base: usize,
     words: usize,
 }
@@ -88,18 +41,29 @@ impl LiteralChunk {
 
 impl Drop for LiteralChunk {
     fn drop(&mut self) {
-        let Some(arena) = arena() else { return };
-        arena
-            .allocator
-            .lock()
-            .expect("literal allocator poisoned")
-            .free(self.allocation)
-            .expect("live literal allocation");
+        erts_free(
+            ErtsAlcType::LITERAL,
+            std::ptr::NonNull::new(self.base as *mut u8).expect("live literal"),
+        );
     }
 }
 
 pub(crate) fn allocate_chunk(words: usize) -> Option<LiteralChunk> {
-    arena()?.allocate(words)
+    // Port of ERTS_LITERAL_AREA_ALLOC_SIZE, global.h:946-950, and erts_alloc of
+    // ERTS_ALC_T_LITERAL in erl_bif_persistent.c:754, OTP-29.1.1.
+    let payload_words = words.checked_add(LITERAL_AREA_HEADER_WORDS)?;
+    let bytes = payload_words.checked_mul(std::mem::size_of::<u64>())?;
+    let base = erts_alloc_fnf(ErtsAlcType::LITERAL, bytes).ok()?;
+    let header = base.as_ptr().cast::<u64>();
+    crate::heap::store(header, 0);
+    crate::heap::store(
+        header.wrapping_add(1),
+        base.as_ptr().wrapping_add(bytes) as u64,
+    );
+    Some(LiteralChunk {
+        base: base.as_ptr() as usize,
+        words,
+    })
 }
 
 /// The reserved literal range as `(start, end)`, or `(0, 0)` before any literal exists.
@@ -107,12 +71,13 @@ pub(crate) fn allocate_chunk(words: usize) -> Option<LiteralChunk> {
 // collection reads the globals once and tests every pointer against them.
 #[inline]
 pub(crate) fn literal_area() -> (usize, usize) {
-    arena().map_or((0, 0), |arena| (arena.start, arena.end))
+    literal_mapper().range()
 }
 
 fn precise(address: usize) -> bool {
     // Port of erts/emulator/beam/erl_alloc.h:337-348 (`ErtsInArea`), OTP-29.1.1.
-    arena().is_some_and(|arena| address.wrapping_sub(arena.start) < arena.end - arena.start)
+    let (start, end) = literal_area();
+    address.wrapping_sub(start) < end - start
 }
 
 /// Whether `ptr` lies in the reserved literal range.
@@ -213,6 +178,7 @@ mod tests {
 
     #[test]
     fn literal_chunks_share_the_reserved_range_and_keep_purge_tracking() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = crate::VecHeap::new_literal();
         let first = heap.alloc(1024).unwrap() as usize;
         heap.alloc(1025).unwrap();

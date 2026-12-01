@@ -95,6 +95,10 @@ fn tuple_construction_bifs_match_otp() {
         ("tuple_to_list", vec![O::Tuple(Vec::new())]),
         (
             "tuple_to_list",
+            vec![O::Tuple(vec![O::atom("a"), O::Nil, O::Int(7)])],
+        ),
+        (
+            "tuple_to_list",
             vec![O::Tuple((0..10).map(O::Int).collect())],
         ),
         (

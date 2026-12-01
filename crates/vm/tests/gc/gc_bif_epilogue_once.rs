@@ -8,12 +8,13 @@
 
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
+use similar_asserts::assert_eq;
 
 const MODULE: &str = "gc_bif_epilogue_once";
 const ROUNDS: i64 = 20;
 const SOURCE: &str = r#"
 -module(gc_bif_epilogue_once).
--export([both/0, fragments/0]).
+-export([both/0, fragments/0, binary_lists/0]).
 
 both() -> measure(4000, 500000).
 
@@ -36,6 +37,37 @@ loop(N, Table, Acc) ->
     true = erlang:garbage_collect(),
     [{1, List, Bin}] = ets:lookup(Table, 1),
     loop(N - 1, Table, Acc + length(List) + byte_size(Bin)).
+
+binary_lists() ->
+    Parent = self(),
+    {Pid, Ref} = spawn_opt(fun() ->
+        Bin = binary:copy(<<17, 93>>, 512),
+        true = garbage_collect(),
+        Parent ! {self(), list_batches(8, Bin, [])}
+    end, [monitor, {min_heap_size, 6772}]),
+    receive
+        {Pid, Result} ->
+            erlang:demonitor(Ref, [flush]),
+            Result;
+        {'DOWN', Ref, process, Pid, Reason} ->
+            error(Reason)
+    end.
+
+list_batches(0, _, Acc) -> lists:reverse(Acc);
+list_batches(N, Bin, Acc) ->
+    %% Retain results from both ends of the loop across later BIF epilogue collections.
+    First = binary_to_list(Bin),
+    Last = make_lists(19, Bin),
+    {heap_size, Heap} = process_info(self(), heap_size),
+    {garbage_collection, GC} = process_info(self(), garbage_collection),
+    First = Last,
+    Bin = list_to_binary(First),
+    list_batches(N - 1, Bin, [{Heap, proplists:get_value(minor_gcs, GC), length(Last)} | Acc]).
+
+make_lists(1, Bin) -> binary_to_list(Bin);
+make_lists(N, Bin) ->
+    [17, 93 | _] = binary_to_list(Bin),
+    make_lists(N - 1, Bin).
 "#;
 
 fn collections(term: &OwnedTerm) -> i64 {
@@ -80,4 +112,27 @@ fn bif_epilogue_collects_once_with_fragments_and_vheap() {
             "{function}: {actual} epilogue collections in {ROUNDS} rounds, one each expected"
         );
     }
+}
+
+#[test]
+fn binary_lists_survive_epilogue_gc_with_otp_heap_sizes() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping binary-list GC differential test");
+        return;
+    };
+    let beam = reference
+        .compile_named(MODULE, SOURCE, &[])
+        .expect("compile binary-list GC probe");
+    reference.load(MODULE, &beam).expect("load GC probe");
+    let expected = match reference.call(MODULE, "binary_lists", &[]) {
+        CallResult::Ok(term) => term,
+        other => panic!("reference GC probe failed: {other:?}"),
+    };
+    let mut vm = crate::common::node();
+    crate::common::load_fresh(&mut vm, &beam);
+    let actual = vm
+        .eval_scheduled(MODULE, "binary_lists", &[], 1)
+        .expect("Arinsal GC probe")
+        .term;
+    assert_eq!(actual, expected);
 }

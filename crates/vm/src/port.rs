@@ -1,5 +1,7 @@
 //! Local OS ports backed by child processes.
 // Port of erts/emulator/beam/io.c, erl_bif_port.c and erts/emulator/sys/unix/sys_drivers.c, OTP-29.1.1.
+use crate::monitor_link::UnlinkOp;
+use crate::proc_create::{MonitorInfo, OriginMonitor};
 use crate::process::Message;
 use crate::{Process, Vm, VmError};
 use arinsal_etf::OwnedTerm;
@@ -2070,17 +2072,7 @@ impl arinsal_drv::PortHost for DrvHost {
 
     fn unlink_connected(&self, _port: &arinsal_drv::DriverPort) {
         if let Some(handle) = self.handle() {
-            let owner = handle.owner_pid();
-            // Port of erts/emulator/beam/io.c:2889 (unlink_proc), OTP-29.1.1: the unlink
-            // signal goes only where the port still has a link; a process that unlinked
-            // already may have linked the port again since.
-            if handle.links.lock().remove(owner.into()).is_some() {
-                let _ = handle.scheduler.signal(
-                    owner,
-                    owner,
-                    arinsal_sched::Signal::PortUnlink(handle.id),
-                );
-            }
+            unlink_proc(&handle, handle.owner_pid());
         }
     }
 
@@ -2408,14 +2400,7 @@ fn send_open_reply(handle: &PortHandle, result: Result<(), Term>) {
     let result = match result {
         Ok(()) => port_term,
         Err(errno) => {
-            // unlink_proc (io.c:2889): only a link the port still has.
-            if handle.links.lock().remove(opener.into()).is_some() {
-                let _ = handle.scheduler.signal(
-                    opener,
-                    opener,
-                    arinsal_sched::Signal::PortUnlink(handle.id),
-                );
-            }
+            unlink_proc(handle, opener);
             errno
         }
     };
@@ -2598,7 +2583,6 @@ pub(crate) fn alloc_inet_port(
 
 fn notify_links_monitors(
     handle: &PortHandle,
-    from: Pid,
     reason: Term,
     links: impl Iterator<Item = crate::monitor_link::Link>,
     origins: impl Iterator<Item = crate::proc_create::ProcessMonitor>,
@@ -2608,99 +2592,51 @@ fn notify_links_monitors(
     let scheduler = &handle.scheduler;
     // Port of erts/emulator/beam/io.c:3804 (`link_port_exit`), OTP-29.1.1.
     for link in links {
-        let linked = Pid::from_internal(link.view().other());
-        if let (Ok(port_message), Ok(reason_message)) =
-            (Message::copy_from(id), Message::copy_from(reason))
-        {
-            let _ = scheduler.signal(
-                from,
-                linked,
-                arinsal_sched::Signal::PortExit(Box::new(arinsal_sched::PortExitSignal {
-                    port: port_message,
-                    reason: reason_message,
-                })),
-            );
+        if link.view().unlinking() != 0 {
+            continue;
         }
+        let linked = Pid::from_internal(link.view().other());
+        let node = Message::link_exit_signal(id, id, reason, None, None);
+        scheduler.proc_queue_signal(id, linked, node);
+        drop(link);
     }
     // Port of io.c (monitor_port_exit): origin halves are demonitor signals; target halves
     // are DOWNs. The tree's drain follows erts' postorder foreach-delete traversal.
     for origin in origins {
         let target = Pid::from_internal(origin.view().other());
-        let _ = scheduler.signal(from, target, arinsal_sched::Signal::DemonitorOrigin(origin));
+        let _ = scheduler.signal(id, target, arinsal_sched::Signal::DemonitorOrigin(origin));
     }
     for target in targets {
-        let monitor = target.view();
-        let reference = monitor.reference();
-        let pid = Pid::from_internal(monitor.other());
-        let name = monitor.info().port_name();
-        let mut heap = ProcessHeap::with_words(32);
+        let pid = Pid::from_internal(target.view().other());
         if reason.is_pointer() {
-            let reference_term = TermBuilder::new(&mut heap)
-                .local_ref(arinsal_sched::unique::ordinary_ref_words(reference));
-            let Ok(object) = crate::signals::port_monitor_object(&mut heap, Some(id), name) else {
-                continue;
-            };
-            // The monitor's `{tag, Tag}` option replaces 'DOWN', as for process monitors
-            // (erl_proc_sig_queue.c:2836-2900 builds the DOWN from the monitor data).
-            let tag = match monitor.info().tag() {
-                Some(tag) => match copy_term(tag, &mut heap) {
-                    Ok(tag) => tag,
-                    Err(_) => continue,
-                },
-                None => Term::atom(arinsal_term::atoms::DOWN),
-            };
-            let Ok(down) = TermBuilder::new(&mut heap).tuple(&[
-                tag,
-                reference_term,
-                Term::atom(arinsal_term::atoms::PORT),
-                object,
-                reason,
-            ]) else {
-                continue;
-            };
-            if let Ok(message) = Message::copy_from(down) {
-                // Port of erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down), OTP-29.1.1.
-                let _ = scheduler.signal(
-                    from,
-                    pid,
-                    arinsal_sched::Signal::MonitorDownMsg {
-                        from: from.into(),
-                        reference,
-                        message: Box::new(message),
-                    },
-                );
-            }
-        } else if let Ok(reason) = Message::copy_from(reason) {
-            // The reference and monitor type stay in the signal for immediate exit reasons.
+            let node = Message::monitor_down_signal(&target, id, reason);
+            scheduler.proc_queue_signal(id, pid, node);
+            drop(target);
+        } else {
+            // erts_proc_sig_send_monitor_down queues the target half for immediate reasons.
             let _ = scheduler.signal(
-                from,
+                id,
                 pid,
-                arinsal_sched::Signal::MonitorDown {
-                    from: from.into(),
-                    reference,
-                    reason: Box::new(reason),
+                arinsal_sched::Signal::MonitorDownHalf {
+                    half: target,
+                    reason,
                 },
             );
         }
     }
 }
 
-fn signal_port_exit(handle: &PortHandle, port: Term, reason: Term) {
-    let owner = handle.owner.get();
-    if let (Ok(port), Ok(reason)) = (Message::copy_from(port), Message::copy_from(reason)) {
-        let _ = handle.scheduler.signal(
-            owner,
-            owner,
-            arinsal_sched::Signal::PortExit(Box::new(arinsal_sched::PortExitSignal {
-                port,
-                reason,
-            })),
-        );
-    }
-}
-
+// Port of erts/emulator/beam/io.c (send_badsig), OTP-29.1.1.
 fn signal_badsig(handle: &PortHandle, id: Term) {
-    signal_port_exit(handle, id, Term::atom(arinsal_term::atoms::BADSIG));
+    let reason = Message::immediate(Term::atom(arinsal_term::atoms::BADSIG));
+    let _ = handle.scheduler.signal(
+        id,
+        handle.owner.get(),
+        arinsal_sched::Signal::Exit {
+            from: id,
+            reason: Box::new(reason),
+        },
+    );
 }
 
 /// `SET_CLOEXEC(fd)`.
@@ -3587,7 +3523,7 @@ pub(crate) fn erts_deliver_port_exit(
             modified_reason,
         );
     }
-    notify_links_monitors(handle, from, modified_reason, links, monitors, lt_monitors);
+    notify_links_monitors(handle, modified_reason, links, monitors, lt_monitors);
     if reason != Term::atom(arinsal_term::atoms::KILL)
         && let Some(drv) = drv
         && drv.queue_size() != 0
@@ -3830,94 +3766,26 @@ fn link_opener(process: &mut Process, id: Term) {
         .lookup_insert(crate::proc_create::port_link(id));
 }
 
-/// Add or remove a process from a port's link set.
+/// Add a process to a port's link set.
 ///
-/// Port of erts/emulator/beam/bif.c (link_1/unlink_1 for a port): the calling process updates
+/// Port of erts/emulator/beam/bif.c (link_1 for a port): the calling process updates
 /// its own link tree first, then the port gets the signal.
-pub(crate) fn link(
-    process: &mut Process,
-    port: Term,
-    pid: Pid,
-    linked: bool,
-) -> Result<bool, VmError> {
+pub(crate) fn link(process: &mut Process, port: Term, pid: Pid) -> Result<bool, VmError> {
     let id = port.is_port().then_some(port).ok_or_else(badarg)?;
     let runtime: &'static crate::process::Runtime = process.runtime;
     let Some(handle) = runtime.ports.get(id) else {
-        return Ok(!linked);
+        return Ok(false);
     };
-    if !linked {
-        let key = port;
-        match process.links.get(key) {
-            Some(link) if link.unlinking() == 0 => {}
-            _ => return Ok(true),
-        }
-        let unlink_id = crate::process::erts_proc_sig_new_unlink_id(&mut process.heap.abi.uniq);
-        let mut prio = false;
-        if let Some(mut link) = process.links.get_mut(key) {
-            // bif.c unlink_1 (is_internal_port): unlink_clear_prio, then `ilnk->unlinking`.
-            prio = link.view().is_priority();
-            link.set_priority(false);
-            link.set_unlinking(unlink_id);
-        }
-        if prio {
-            process.prio_item_deleted(crate::receive::PrioItemType::Link);
-        }
-        if let Some(drv) = handle.drv_port() {
-            if !drv_sig::link(runtime, &handle, &drv, pid, false, unlink_id) {
-                // `erts_port_unlink` acknowledges an invalid port lookup through
-                // `port_unlink_failure` instead of scheduling a port task.
-                let _ = handle.scheduler.signal(
-                    pid,
-                    pid,
-                    arinsal_sched::Signal::PortUnlinkAck {
-                        port: id,
-                        unlink_id,
-                    },
-                );
-            }
-            return Ok(true);
-        }
-        // Port of erts/emulator/beam/io.c:2514 (port_unlink), OTP-29.1.1: trace the port half
-        // before deleting it, then acknowledge the process-side unlink.
-        let mut links = handle.links.lock();
-        let has_link = links
-            .get(pid.into())
-            .is_some_and(|link| link.unlinking() == 0);
-        if has_link && let Some(pid_term) = pid.to_term() {
-            crate::trace::emit_port_event(
-                runtime,
-                id,
-                crate::trace::PORTS,
-                "getting_unlinked",
-                &[pid_term],
-            );
-        }
-        links.remove(pid.into());
-        drop(links);
-        let _ = handle.scheduler.signal(
-            pid,
-            pid,
-            arinsal_sched::Signal::PortUnlinkAck {
-                port: id,
-                unlink_id,
-            },
-        );
-        return Ok(true);
-    }
-    let runtime = process.runtime;
     if let Some(drv) = handle.drv_port() {
-        let done = drv_sig::link(runtime, &handle, &drv, pid, linked, 0);
-        return Ok(done || !linked);
+        return Ok(drv_sig::link(runtime, &handle, &drv, pid));
     }
     // The in-tree ram_file port enters EXITING under the table lock before draining links.
     let ports = runtime.ports.read().unwrap();
-    if linked && !runtime.ports.contains(id) {
+    if !runtime.ports.contains(id) {
         return Ok(false);
     }
     let mut links = handle.links.lock();
-    if linked {
-        let _ = links.lookup_insert(crate::proc_create::process_link(pid, false));
-    }
+    let _ = links.lookup_insert(crate::proc_create::process_link(pid, false));
     drop(links);
     drop(ports);
     if let Some(pid_term) = pid.to_term() {
@@ -3925,52 +3793,168 @@ pub(crate) fn link(
             runtime,
             id,
             crate::trace::PORTS,
-            if linked {
-                "getting_linked"
-            } else {
-                "getting_unlinked"
-            },
+            "getting_linked",
             &[pid_term],
         );
     }
     Ok(true)
 }
 
-/// Register or remove a process monitor on a port the caller already looked up
+/// Start a process-originated port unlink and keep its id in the process link.
+// Port of erts/emulator/beam/bif.c (unlink_1, internal port), OTP-29.1.1.
+pub(crate) fn unlink(process: &mut Process, port: Term, pid: Pid) {
+    let Some(mut link) = process.links.get_mut(port) else {
+        return;
+    };
+    if link.view().unlinking() != 0 {
+        return;
+    }
+    if link.view().is_priority() {
+        link.set_priority(false);
+        process.prio_item_deleted(crate::receive::PrioItemType::Link);
+    }
+    let Some(handle) = process.runtime.ports.get(port).filter(|handle| {
+        handle
+            .driver
+            .as_ref()
+            .is_none_or(arinsal_drv::DriverPort::live)
+    }) else {
+        process.links.remove(port);
+        return;
+    };
+    let id = crate::process::erts_proc_sig_new_unlink_id(&mut process.heap.abi.uniq);
+    let operation = UnlinkOp::new(pid.into(), id);
+    process
+        .links
+        .get_mut(port)
+        .expect("the port link is still held")
+        .set_unlinking(id);
+    if let Some(drv) = handle.driver.as_ref() {
+        drv_sig::unlink(process, &handle, drv, operation);
+    } else {
+        port_unlink(&handle, operation);
+        crate::natives::bif::bump_reds(process, drv_sig::REDS_UNLINK);
+    }
+}
+
+// Port of erts/emulator/beam/io.c (port_unlink), OTP-29.1.1.
+fn port_unlink(handle: &PortHandle, operation: UnlinkOp) {
+    let (from, _) = operation.fields();
+    let mut links = handle.links.lock();
+    if handle.is_alive() && links.get(from).is_some_and(|link| link.unlinking() == 0) {
+        crate::trace::emit_port_event(
+            handle.runtime,
+            handle.id,
+            crate::trace::PORTS,
+            "getting_unlinked",
+            &[from],
+        );
+        links.remove(from);
+    }
+    drop(links);
+    send_unlink_ack(handle, operation);
+}
+
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_unlink_ack)
+// and io.c (port_unlink_failure), OTP-29.1.1.
+fn send_unlink_ack(handle: &PortHandle, operation: UnlinkOp) {
+    let (to, _) = operation.fields();
+    let ack = operation
+        .into_ack_signal::<MonitorInfo, OriginMonitor, arinsal_sched::Event<Message>>(handle.id);
+    handle
+        .scheduler
+        .proc_queue_signal(handle.id, Pid::from_internal(to), ack);
+}
+
+// Port of erts/emulator/beam/io.c (unlink_proc) and erl_proc_sig_queue.c
+// (erts_proc_sig_send_unlink, erts_proc_sig_new_unlink_id), OTP-29.1.1.
+fn unlink_proc(handle: &PortHandle, pid: Pid) {
+    let mut links = handle.links.lock();
+    let Some(mut link) = links.get_mut(pid.into()) else {
+        return;
+    };
+    if link.view().unlinking() != 0 {
+        return;
+    }
+    use arinsal_sched::unique::raw_get_unique_monotonic_integer;
+    let mut id = raw_get_unique_monotonic_integer();
+    if id == 0 {
+        id = raw_get_unique_monotonic_integer();
+    }
+    let operation = UnlinkOp::new(handle.id, id)
+        .into_signal::<MonitorInfo, OriginMonitor, arinsal_sched::Event<Message>>(false);
+    if handle
+        .scheduler
+        .signal_ordered_node(handle.id, pid, operation)
+        .is_ok()
+    {
+        link.set_unlinking(id);
+    } else {
+        links.remove(pid.into());
+    }
+}
+
+/// Return the operation to the originating port, if its driver port still exists.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_UNLINK) and
+// io.c (erts_port_unlink_ack), OTP-29.1.1.
+pub(crate) fn unlink_ack(process: &mut Process, pid: Pid, mut operation: UnlinkOp) {
+    let (port, _) = operation.fields();
+    let Some(handle) = process.runtime.ports.get(port).filter(|handle| {
+        handle
+            .driver
+            .as_ref()
+            .is_none_or(arinsal_drv::DriverPort::live)
+    }) else {
+        return;
+    };
+    operation.set_from(pid.into());
+    if let Some(drv) = handle.driver.as_ref() {
+        drv_sig::unlink_ack(process, &handle, drv, operation);
+    } else {
+        port_unlink_ack(&handle, operation);
+        crate::natives::bif::bump_reds(process, drv_sig::REDS_UNLINK_ACK);
+    }
+}
+
+// Port of erts/emulator/beam/io.c (port_unlink_ack), OTP-29.1.1.
+fn port_unlink_ack(handle: &PortHandle, operation: UnlinkOp) {
+    let (from, id) = operation.fields();
+    if handle.is_alive() {
+        handle
+            .links
+            .lock()
+            .delete_if(from, |link| link.unlinking() == id);
+    }
+}
+
+/// Register a process monitor on a port the caller already looked up
 /// (`erts_port_lookup` in bif.c monitor, then `erts_port_monitor`). A port that vanished
 /// in between is refused and the caller sends DOWN noproc.
 pub(crate) fn monitor(
     process: &Process,
-    _id: Term,
     handle: &PortHandle,
     target: crate::proc_create::ProcessMonitor,
-    monitored: bool,
-) -> Result<bool, VmError> {
-    if monitored && let Some(drv_port) = handle.driver.as_ref() {
+) -> Result<(), crate::proc_create::ProcessMonitor> {
+    if let Some(drv_port) = handle.driver.as_ref() {
         // Port of erts/emulator/beam/io.c:6787 (erts_port_monitor): the request is a port
         // signal, handled once the callback holding the port lock has returned.
-        return drv_port.serialized(|| register_monitor(process, handle, target, monitored));
+        return drv_port.serialized(|| register_monitor(process, handle, target));
     }
-    register_monitor(process, handle, target, monitored)
+    register_monitor(process, handle, target)
 }
 
 fn register_monitor(
     process: &Process,
     handle: &PortHandle,
     target: crate::proc_create::ProcessMonitor,
-    monitored: bool,
-) -> Result<bool, VmError> {
+) -> Result<(), crate::proc_create::ProcessMonitor> {
     // See `link`: a ram_file port uses the table lock when it enters EXITING.
     let _ports = process.runtime.ports.read().unwrap();
-    if monitored && !handle.is_alive() {
-        return Ok(false);
+    if !handle.is_alive() {
+        return Err(target);
     }
-    if monitored {
-        handle.lt_monitors.lock().insert(target);
-    } else {
-        drop(target);
-    }
-    Ok(true)
+    handle.lt_monitors.lock().insert(target);
+    Ok(())
 }
 
 /// Demonitor one port. The caller already removed the origin from its monitor tree.

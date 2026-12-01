@@ -10,7 +10,7 @@ use arinsal_term::ProcessHeap;
 use crate::Process;
 use crate::process::SchedulerData;
 
-const ERTS_STC_FLG_SHADOW_PROC: u8 = 1 << 1;
+use arinsal_term::ERTS_STC_FLG_SHADOW_PROC;
 
 /// `p->next` of a dirty shadow process `p` (`p->static_flags & ERTS_STC_FLG_SHADOW_PROC`), or
 /// `None` for a real process.
@@ -28,7 +28,6 @@ pub(crate) fn erts_init_dirty_shadow_proc(
 ) -> Box<Process> {
     let mut sproc = Box::new(Process::new(runtime));
     sproc.heap = ProcessHeap::empty_dirty_shadow();
-    sproc.heap.abi.static_flags = ERTS_STC_FLG_SHADOW_PROC;
     sproc.cold_mut().next = None;
     sproc
 }
@@ -57,9 +56,7 @@ pub(crate) fn erts_make_dirty_shadow_proc(esdp: &SchedulerData, c_p: &mut Proces
 /// off-heap lists.
 // Port of erts/emulator/beam/erl_nfunc_sched.h (erts_cache_dirty_shadow_proc), OTP-29.1.1.
 fn erts_cache_dirty_shadow_proc(sproc: &mut Process, c_p: &Process) {
-    let static_flags = sproc.heap.abi.static_flags;
     sproc.heap = c_p.heap.dirty_shadow_view();
-    sproc.heap.abi.static_flags = static_flags;
 }
 
 /// Port of erts/emulator/beam/erl_nfunc_sched.h (erts_flush_dirty_shadow_proc), OTP-29.1.1:
@@ -77,9 +74,7 @@ pub(crate) fn erts_flush_dirty_shadow_proc(
         shadow_next(&sproc).is_some_and(|next| { next.as_ptr() == std::ptr::from_mut(c_p) })
     );
     debug_assert_eq!(sproc.heap.abi.self_pid, c_p.heap.abi.self_pid);
-    let static_flags = sproc.heap.abi.static_flags;
     let heap = std::mem::replace(&mut sproc.heap, ProcessHeap::empty_dirty_shadow());
-    sproc.heap.abi.static_flags = static_flags;
     c_p.heap.flush_dirty_shadow(heap);
     esdp.dirty_shadow_process.set(Some(sproc));
 }

@@ -256,16 +256,22 @@ pub fn debug_make_unique_integer(val0: u64, val1: u64) -> i128 {
 static MONOTONIC: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_UNIQUE: AtomicU64 = AtomicU64::new(u64::MAX);
 
+/// Return the raw counter value shared by monotonic integers and port unlink ids.
+// Port of erts/emulator/beam/erl_bif_unique.c (erts_raw_get_unique_monotonic_integer), OTP-29.1.1.
+pub fn raw_get_unique_monotonic_integer() -> u64 {
+    MONOTONIC.fetch_add(1, Ordering::SeqCst)
+}
+
 /// Next strictly monotonic unique integer, as `erlang:unique_integer([monotonic])`.
 // Port of erts/emulator/beam/erl_bif_unique.c (`get_raw_unique_monotonic_integer`,
 // `make_unique_monotonic_integer_value`), OTP-29.1.1.
 pub fn next_unique_monotonic() -> i128 {
-    MIN_SMALL + i128::from(MONOTONIC.fetch_add(1, Ordering::SeqCst))
+    MIN_SMALL + i128::from(raw_get_unique_monotonic_integer())
 }
 
 /// Next strictly increasing positive monotonic unique integer.
 pub fn next_unique_monotonic_positive() -> i128 {
-    i128::from(MONOTONIC.fetch_add(1, Ordering::SeqCst).wrapping_add(1))
+    i128::from(raw_get_unique_monotonic_integer().wrapping_add(1))
 }
 
 #[cfg(test)]

@@ -239,9 +239,7 @@ pub(super) fn monitors_connection_down(
         if monitor.view().is_target() {
             // A local watcher of a remote process: erts_proc_sig_send_monitor_down(NULL,
             // ..., mon, am_noconnection) with the target half.
-            let reference = monitor.view().reference();
-            drop(monitor);
-            send_monitor_down_noconnection(scheduler, to, reference);
+            send_monitor_down_noconnection(scheduler, monitor);
             continue;
         }
         let _ = scheduler.signal(to, to, Signal::DemonitorOrigin(monitor));
@@ -263,22 +261,27 @@ fn dist_pend_spawn_exit_connection_down(monitor: ProcessMonitor) {
     }
 }
 
-/// The `noconnection` DOWN of the monitor `reference` of the local `watcher`, whose target
-/// half left the connection (or never reached one).
+/// The `noconnection` DOWN carried by a target half which left the connection or could
+/// never join it.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down with
 // am_noconnection), OTP-29.1.1.
 pub(crate) fn send_monitor_down_noconnection(
     scheduler: &arinsal_sched::Scheduler<crate::Process>,
-    watcher: Pid,
-    reference: u64,
+    half: ProcessMonitor,
 ) {
+    let view = half.view();
+    let watcher = Pid::from_internal(view.other());
+    let from = view
+        .info()
+        .dist_target()
+        .expect("distributed monitor target")
+        .target();
     let _ = scheduler.signal(
+        from,
         watcher,
-        watcher,
-        Signal::MonitorDownImmediate {
-            from: watcher.into(),
-            reference,
-            reason: Term::atom(arinsal_term::atoms::NOCONNECTION).word(),
+        Signal::MonitorDownHalf {
+            half,
+            reason: Term::atom(arinsal_term::atoms::NOCONNECTION),
         },
     );
 }
@@ -293,43 +296,10 @@ fn watched_remote(info: &crate::proc_create::MonitorInfo, target: &DistTarget) -
 }
 
 /// Create a monitor of the remote `target` by the local `watcher` on connection `mld`, or a
-/// dead-dist monitor when `mld` is `None` (bif.c monitor, `remote_process`): the origin half
-/// goes to the caller, the target half into the connection (`erts_monitor_dist_insert`).
-/// Returns the origin half and, when the target half did not reach a connection, `false`:
-/// the caller then sends itself the `noconnection` DOWN.
+/// dead-dist monitor (bif.c monitor, `remote_process`): insert the target half into the
+/// connection, or send it to the watcher as a `noconnection` DOWN.
 // Port of erts/emulator/beam/bif.c (erts_internal_monitor_process_2, remote_process),
 // OTP-29.1.1.
-pub(crate) fn create_origin(
-    ix: Option<usize>,
-    reference: crate::monitor_link::MonitorReference,
-    watcher: Pid,
-    info: crate::proc_create::MonitorInfo,
-    target: DistTarget,
-) -> (ProcessMonitor, bool) {
-    let dist = target.dist.clone();
-    let named = info.name().is_some();
-    let info = info.with_dist_target(target);
-    let (origin, target) = Monitor::create_at(
-        ix,
-        node_type::MONITOR_DIST_PROC,
-        reference,
-        watcher.into(),
-        Term::NIL,
-        if named { node_flag::NAME } else { 0 },
-        info,
-        OriginMonitor::Distributed,
-    );
-    match dist.monitor_insert(target) {
-        Ok(()) => (origin, true),
-        Err(target) => {
-            drop(target);
-            (origin, false)
-        }
-    }
-}
-
-/// [`create_origin`] followed by the `noconnection` DOWN when the target half reached no
-/// connection, for an origin half the caller inserts itself.
 pub(crate) fn create_origin_or_down(
     runtime: &crate::process::Runtime,
     ix: Option<usize>,
@@ -338,9 +308,22 @@ pub(crate) fn create_origin_or_down(
     info: crate::proc_create::MonitorInfo,
     target: DistTarget,
 ) -> Result<ProcessMonitor, crate::VmError> {
-    let (origin, connected) = create_origin(ix, reference, watcher, info, target);
-    if !connected {
-        send_monitor_down_noconnection(runtime.scheduler()?, watcher, origin.view().reference());
+    let dist = target.dist.clone();
+    let named = info.name().is_some();
+    let remote = target.target();
+    let info = info.with_dist_target(target);
+    let (origin, target) = Monitor::create_at(
+        ix,
+        node_type::MONITOR_DIST_PROC,
+        reference,
+        watcher.into(),
+        remote,
+        if named { node_flag::NAME } else { 0 },
+        info,
+        OriginMonitor::Distributed,
+    );
+    if let Err(target) = dist.monitor_insert(target) {
+        send_monitor_down_noconnection(runtime.scheduler()?, target);
     }
     Ok(origin)
 }

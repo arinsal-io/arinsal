@@ -115,7 +115,8 @@ value() -> {literal, <<16#5a:1600000>>}.
     let reference_after = reference.eval("erlang:memory(binary)").unwrap();
 
     let mut vm = crate::common::node();
-    let local_before = arinsal_term::binary_memory_bytes();
+    let binary = arinsal_term::Term::atom(arinsal_term::atoms::BINARY);
+    let before = vm.eval_scheduled("erlang", "memory", &[binary], 1).unwrap();
     crate::common::load_fresh(&mut vm, &beam);
     let expected_value = reference.call("bin_accounting_literal", "value", &[]);
     let actual_value = vm
@@ -123,7 +124,7 @@ value() -> {literal, <<16#5a:1600000>>}.
         .unwrap();
     let canonical_value = decode(&encode(&actual_value.term, EncodeOptions::default())).unwrap();
     similar_asserts::assert_eq!(expected_value, CallResult::Ok(canonical_value));
-    let local_after = arinsal_term::binary_memory_bytes();
+    let after = vm.eval_scheduled("erlang", "memory", &[binary], 1).unwrap();
     let increased = |before: &arinsal_etf::OwnedTerm, after: &arinsal_etf::OwnedTerm| {
         let (arinsal_etf::OwnedTerm::Int(before), arinsal_etf::OwnedTerm::Int(after)) =
             (before, after)
@@ -134,7 +135,7 @@ value() -> {literal, <<16#5a:1600000>>}.
     };
     similar_asserts::assert_eq!(
         increased(&reference_before, &reference_after),
-        local_after > local_before
+        increased(&before.term, &after.term)
     );
 }
 

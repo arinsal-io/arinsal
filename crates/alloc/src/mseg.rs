@@ -1,6 +1,7 @@
 //! Port of erts/emulator/sys/common/erl_mseg.c, OTP-29.1.1.
 
 use crate::instances::thread_alloc_ix;
+use crate::mmap::default_mapper;
 use crate::raw::{
     ERTS_MMAP_SUPERALIGNED_BITS, ERTS_MMAP_SUPERALIGNED_SIZE, MapError, RawRegion, page_size,
 };
@@ -123,19 +124,24 @@ pub enum SegmentFlags {
 
 /// A mapped segment with its original allocation mode.
 pub struct Segment {
-    region: RawRegion,
+    region: std::mem::ManuallyDrop<RawRegion>,
     flags: SegmentFlags,
 }
 
 impl Segment {
     /// The segment made of `region`, mapped with `flags` (`ERTS_MSEG_FLG_2POW` or none).
     pub(crate) fn from_region(region: RawRegion, flags: SegmentFlags) -> Self {
-        Self { region, flags }
+        Self {
+            region: std::mem::ManuallyDrop::new(region),
+            flags,
+        }
     }
 
     /// The mapping of the segment.
     pub(crate) fn into_region(self) -> RawRegion {
-        self.region
+        let (address, size) = (self.as_ptr() as usize, self.len());
+        std::mem::forget(self);
+        crate::raw::mmap::carrier_region(address, size)
     }
 
     /// Segment base address.
@@ -195,14 +201,16 @@ impl Segment {
         flags: SegmentFlags,
     ) -> Result<(), MapError> {
         let wanted = rounded_size(new_size, flags);
-        let alignment = if flags == SegmentFlags::PowerOfTwo {
-            superaligned_size()
-        } else {
-            page_size()
-        };
-        self.region.resize_preserving(wanted, alignment)?;
+        default_mapper().resize(&mut self.region, wanted, flags == SegmentFlags::PowerOfTwo)?;
         self.flags = flags;
         Ok(())
+    }
+}
+
+impl Drop for Segment {
+    fn drop(&mut self) {
+        let region = crate::raw::mmap::carrier_region(self.as_ptr() as usize, self.len());
+        default_mapper().unmap(region);
     }
 }
 
@@ -327,12 +335,8 @@ impl MsegAllocator {
             return Ok(segment);
         }
         self.calls.create.inc();
-        let region = if flags == SegmentFlags::PowerOfTwo {
-            RawRegion::map_aligned(size, superaligned_size())?
-        } else {
-            RawRegion::map(size)?
-        };
-        let segment = Segment { region, flags };
+        let region = default_mapper().map(size, flags == SegmentFlags::PowerOfTwo, false)?;
+        let segment = Segment::from_region(region, flags);
         self.account_alloc(segment.len());
         Ok(segment)
     }
@@ -389,22 +393,17 @@ impl MsegAllocator {
                 return Ok(Some(segment));
             }
         }
-        let (region, result_size) = if wanted == old_size {
-            (segment.region, old_size)
-        } else {
+        let mut segment = segment;
+        if wanted != old_size {
             self.calls.recreate.inc();
-            let alignment = if flags == SegmentFlags::PowerOfTwo {
-                superaligned_size()
-            } else {
-                page_size()
-            };
-            (segment.region.resize_aligned(wanted, alignment)?, wanted)
-        };
+            segment.resize_preserving(wanted, flags)?;
+        }
+        let result_size = segment.len();
         self.calls.realloc.inc();
         self.status.size_current = self.status.size_current - old_size + result_size;
         self.status.size_max = self.status.size_max.max(self.status.size_current);
         self.status.size_max_ever = self.status.size_max_ever.max(self.status.size_current);
-        Ok(Some(Segment { region, flags }))
+        Ok(Some(segment))
     }
 
     /// Resizes an owned segment without consuming it on mapping failure.
@@ -555,12 +554,12 @@ impl MsegAllocator {
                 return Some(segment);
             }
             let (region, tail) = segment
-                .region
+                .into_region()
                 .split_at(size)
                 .expect("powered segment split");
-            drop(tail);
+            default_mapper().unmap(tail);
             self.calls.destroy.inc();
-            return Some(Segment { region, flags });
+            return Some(Segment::from_region(region, flags));
         }
         let mut best = None;
         let mut best_diff = usize::MAX;
@@ -585,15 +584,12 @@ impl MsegAllocator {
         let entry = &mut self.cache[best?];
         let segment = entry.segment.take().expect("cached segment");
         let (region, tail) = segment
-            .region
+            .into_region()
             .split_at(size)
             .expect("page-aligned segment split");
-        entry.segment = Some(Segment {
-            region: tail,
-            flags,
-        });
+        entry.segment = Some(Segment::from_region(tail, flags));
         self.status.cache_hits += 1;
-        Some(Segment { region, flags })
+        Some(Segment::from_region(region, flags))
     }
 
     fn push_head(&mut self, queue: usize, node: usize) {

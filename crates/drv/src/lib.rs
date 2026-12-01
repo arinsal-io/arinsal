@@ -752,6 +752,11 @@ const SFLG_CLOSING: u32 = 128;
 /// handle_reap_ports); the halt progress it decrements is kept in [`DrvCold::halt`].
 const SFLG_HALT: u32 = 256;
 
+/// `ERTS_PORT_SFLGS_DEAD`, using the driver's inverse STARTED bit for INITIALIZING.
+pub const SFLGS_DEAD: u32 = SFLG_STARTED | SFLG_FREE;
+/// `ERTS_PORT_SFLGS_INVALID_LOOKUP` for operations that require an open port.
+pub const SFLGS_INVALID_LOOKUP: u32 = SFLGS_DEAD | SFLG_EXITING | SFLG_CLOSING;
+
 /// The driver side of one port (`Port` fields used by drivers in erts).
 pub struct DriverPort {
     driver: Arc<Driver>,
@@ -1158,15 +1163,18 @@ impl DriverPort {
         true
     }
 
-    fn live(&self) -> bool {
-        let state = self.state.load(Ordering::Acquire);
-        state & (SFLG_STARTED | SFLG_FREE) == SFLG_STARTED
+    /// State accepted by `erts_port_lookup` with `ERTS_PORT_SFLGS_DEAD`.
+    pub fn live(&self) -> bool {
+        self.valid_state(SFLGS_DEAD)
     }
 
     /// `!ERTS_PORT_SFLGS_INVALID_LOOKUP`, for operations from Erlang processes.
     pub fn accepts_signals(&self) -> bool {
-        let state = self.state.load(Ordering::Acquire);
-        state & (SFLG_STARTED | SFLG_FREE | SFLG_EXITING | SFLG_CLOSING) == SFLG_STARTED
+        self.valid_state(SFLGS_INVALID_LOOKUP)
+    }
+
+    fn valid_state(&self, invalid_state: u32) -> bool {
+        (self.state.load(Ordering::Acquire) ^ SFLG_STARTED) & invalid_state == 0
     }
 
     /// Port of io.c:542 (erts_open_driver, the `start` call). `command` is the

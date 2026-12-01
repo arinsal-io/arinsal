@@ -163,6 +163,54 @@ fn demonitor_flush_drops_a_racing_dynamic_port_down() {
 }
 
 #[test]
+fn driver_exit_port_unlink_is_processed_before_down() {
+    let reference = RefErl::start().expect("start OTP reference");
+    let scratch = ScratchDir::new();
+    let _driver = compile_driver(scratch.path(), &otp_root());
+    let driver_dir = scratch.path().to_str().expect("scratch path is UTF-8");
+    let module = "driver_exit_unlink_diff";
+    let source = r#"
+-module(driver_exit_unlink_diff).
+-export([run/0]).
+
+run() ->
+    ok = erl_ddll:load_driver("{driver_dir}", "port_exit_race_drv"),
+    Parent = self(),
+    {Owner, OwnerRef} = spawn_monitor(fun() ->
+        process_flag(trap_exit, true),
+        Port = open_port({spawn_driver, "port_exit_race_drv"}, []),
+        PortRef = monitor(port, Port),
+        Parent ! {open, self(), Port},
+        receive go -> ok end,
+        true = port_command(Port, "exit"),
+        receive
+            {'DOWN', PortRef, port, Port, normal} -> ok;
+            {'EXIT', Port, Reason} -> exit({unexpected_exit, Reason})
+        after 3000 -> exit(port_timeout)
+        end,
+        {links, Links} = process_info(self(), links),
+        Parent ! {unlinked, self(), not lists:member(Port, Links)}
+    end),
+    Port = receive {open, Owner, P} -> P after 3000 -> exit(open_timeout) end,
+    1 = erlang:trace(Owner, true, [procs, {tracer, Parent}]),
+    Owner ! go,
+    Traced = receive {trace, Owner, getting_unlinked, Port} -> true
+             after 1000 -> false end,
+    Unlinked = receive {unlinked, Owner, Value} -> Value after 3000 -> exit(unlink_timeout) end,
+    receive {'DOWN', OwnerRef, process, Owner, normal} -> {Traced, Unlinked}
+    after 3000 -> exit(owner_timeout) end.
+"#
+    .replace("{driver_dir}", driver_dir);
+    let beam = reference.compile_named(module, &source, &[]).unwrap();
+    reference.load(module, &beam).unwrap();
+    let expected = reference.call(module, "run", &[]);
+    let mut vm = crate::common::node();
+    crate::common::load_fresh(&mut vm, &beam);
+    let actual = vm.eval_scheduled(module, "run", &[], 2).unwrap();
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
+}
+
+#[test]
 fn port_reply_fragment_words_match_otp() {
     let reference = RefErl::start().expect("start OTP reference");
     let scratch = ScratchDir::new();

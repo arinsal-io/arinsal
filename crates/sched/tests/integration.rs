@@ -38,7 +38,7 @@ impl Task for Collector {
                         false,
                     ),
                     Payload::Signal(Signal::Unlink { from, id }) => {
-                        (ctx.pid(), from, id as u32, true)
+                        (ctx.pid(), Pid::from_term(from).unwrap(), id as u32, true)
                     }
                     _ => panic!("unexpected signal"),
                 };
@@ -96,7 +96,7 @@ fn per_pair_ordering_across_messages_and_signals() {
                         senders[s],
                         receivers[r],
                         Signal::Unlink {
-                            from: senders[s],
+                            from: senders[s].into(),
                             id: sequence,
                         },
                     )
@@ -433,7 +433,7 @@ fn worker_blocks_preserve_sender_message_signal_order() {
                             ctx.signal(
                                 *to,
                                 Signal::Unlink {
-                                    from: ctx.pid(),
+                                    from: ctx.pid().into(),
                                     id: sequence as u64,
                                 },
                             )
@@ -450,7 +450,9 @@ fn worker_blocks_preserve_sender_message_signal_order() {
                             Payload::Message(value, from) => {
                                 (Pid::from_term(from).expect("a pid sender"), value)
                             }
-                            Payload::Signal(Signal::Unlink { from, id }) => (from, id as u32),
+                            Payload::Signal(Signal::Unlink { from, id }) => {
+                                (Pid::from_term(from).unwrap(), id as u32)
+                            }
                             _ => panic!("unexpected event"),
                         };
                         output.lock().unwrap().push((from, sequence));

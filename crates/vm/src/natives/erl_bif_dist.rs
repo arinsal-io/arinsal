@@ -277,8 +277,7 @@ fn dist_spawn_request(
     origin.add_flags(oflags);
     process.monitors.insert(origin);
     if let Err(target) = mld.monitor_insert(target) {
-        drop(target);
-        crate::dist::send_monitor_down_noconnection(process.runtime.scheduler()?, me, id);
+        crate::dist::send_monitor_down_noconnection(process.runtime.scheduler()?, target);
     }
     if monitor_priority {
         process.prio_item_added(crate::receive::PrioItemType::Monitor);

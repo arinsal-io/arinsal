@@ -649,7 +649,6 @@ fn create_child(
                 runtime,
                 3,
                 heap_words,
-                parent_alloc_ix,
                 min_heap,
                 min_bin_vheap as u64,
             )

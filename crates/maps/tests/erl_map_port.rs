@@ -63,6 +63,7 @@ fn local_map(map: Term) -> O {
 
 #[test]
 fn to_list_order_small_vs_erl() {
+    arinsal_difftest::start_test_allocators();
     arinsal_term::init_global_literals();
     let expected = erl(
         "M=maps:from_list([{K,K*3}||K<-lists:seq(1,32)]),io:put_chars(binary:encode_hex(term_to_binary(maps:to_list(M)))),halt().",
@@ -77,6 +78,7 @@ fn to_list_order_small_vs_erl() {
 
 #[test]
 fn to_list_order_large_vs_erl() {
+    arinsal_difftest::start_test_allocators();
     arinsal_term::init_global_literals();
     // Port of erts/emulator/beam/erl_map.c:764-911, OTP-29.1.1.
     let mut buckets: [Vec<i64>; 16] = std::array::from_fn(|_| Vec::new());
@@ -111,6 +113,7 @@ fn to_list_order_large_vs_erl() {
 
 #[test]
 fn put_update_remove_sequences_vs_erl() {
+    arinsal_difftest::start_test_allocators();
     arinsal_term::init_global_literals();
     // Port of erts/emulator/beam/erl_map.c:2036-2234, OTP-29.1.1.
     let mut state = 0x2a83_9f17_45d1_u64;
@@ -153,6 +156,7 @@ fn put_update_remove_sequences_vs_erl() {
 
 #[test]
 fn merge_vs_erl() {
+    arinsal_difftest::start_test_allocators();
     arinsal_term::init_global_literals();
     // Port of erts/emulator/beam/erl_map.c:1558-1848, OTP-29.1.1.
     let expected = erl(
@@ -211,6 +215,7 @@ fn from_list_dups_vs_erl() {
 
 #[test]
 fn term_to_binary_roundtrip_vs_erl() {
+    arinsal_difftest::start_test_allocators();
     arinsal_term::init_global_literals();
     // Port of erts/emulator/beam/erl_map.c:2424-2474, OTP-29.1.1.
     let expected = erl(
@@ -246,6 +251,7 @@ fn term_to_binary_roundtrip_vs_erl() {
 
 #[test]
 fn remove_take_without_and_empty_map_sizes_vs_erl() {
+    arinsal_difftest::start_test_allocators();
     arinsal_term::init_global_literals();
     // Port of erts/emulator/beam/erl_map.c:1910-2030 (erts_maps_take) and
     // 2881-3184 (hashmap_delete), OTP-29.1.1; maps:without/2 folds maps:remove/2.

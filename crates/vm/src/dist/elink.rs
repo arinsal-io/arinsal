@@ -228,17 +228,22 @@ pub(super) fn incoming_link(
 /// connection so that it leaves a link made over a newer connection alone.
 pub(crate) fn send_link_exit_noconnection(runtime: &crate::process::Runtime, dist_half: Link) {
     let view = dist_half.view();
-    let (Some(from), Some(local)) = (view.external_pid(), view.external_local()) else {
-        return;
-    };
-    let connection_id = view.external_dist().map_or(!0, |dist| dist.connection_id);
+    let from = view.external_pid().expect("distributed link pid");
+    let local = view.external_local().expect("distributed link local pid");
+    let dist = view.external_dist().expect("distributed link connection");
+    let from_tag = Term::atom(arinsal_term::Atom(dist.nodename));
     let to = Pid::from_internal(local);
-    let Ok(reason) = Message::copy_from(Term::atom(arinsal_term::atoms::NOCONNECTION)) else {
-        return;
-    };
     if let Ok(scheduler) = runtime.scheduler() {
-        send_dist_exit(scheduler, from, to, true, Some(connection_id), reason);
+        let node = Message::link_exit_signal(
+            from_tag,
+            from,
+            Term::atom(arinsal_term::atoms::NOCONNECTION),
+            Some(dist.connection_id),
+            None,
+        );
+        scheduler.proc_queue_signal(from, to, node);
     }
+    drop(dist_half);
 }
 
 /// The links of a connection that went down (dist.c link_connection_down for each link of
@@ -263,7 +268,6 @@ pub(super) fn send_dist_exit(
     from: Term,
     to: Pid,
     linked: bool,
-    connection_lost: Option<u32>,
     reason: Message,
 ) {
     // A dead process takes the signal along (dist.c: "Process not alive").
@@ -274,7 +278,6 @@ pub(super) fn send_dist_exit(
             arinsal_sched::DistExitSignal {
                 from: arinsal_term::raw::InlineExternalPid::copy_from(from),
                 linked,
-                connection_lost,
                 reason,
             },
         )))),

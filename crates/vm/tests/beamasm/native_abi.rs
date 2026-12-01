@@ -643,7 +643,7 @@ fn inet_udp_open_trace_matches_otp_with_native_open() {
                 undefined -> ets:new(ac_tab, [named_table, public, set]);
                 _ -> ok
             end,
-            {ok, Socket} = inet_udp:open(0, []),
+            {ok, Socket} = inet_udp:open(0, [{ip, {127, 0, 0, 1}}]),
             {ok, inet_udp:close(Socket)}.
     "#;
     let wrapper = reference.compile_named(MODULE, source, &[]).unwrap();

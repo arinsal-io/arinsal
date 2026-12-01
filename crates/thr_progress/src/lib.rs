@@ -55,7 +55,7 @@ const UNMANAGED_WAKEUP_BM_BITS: usize = 32;
 /// `ERTS_MIN_THR_PRGR_LATER_OPS`: later operations run per pass at least.
 const MIN_THR_PRGR_LATER_OPS: usize = 50;
 /// `ERTS_SSI_AUX_WORK_THR_PRGR_LATER_OP` (erl_process.h).
-const SSI_AUX_WORK_THR_PRGR_LATER_OP: u32 = 1 << 5;
+pub const SSI_AUX_WORK_THR_PRGR_LATER_OP: u32 = 1 << 5;
 /// `thr_prgr_later_cleanup_op_threshold` at its default
 /// (`ERTS_THR_PRGR_LATER_CLEANUP_OP_THRESHOLD_MEDIUM`, `+swct medium`): bytes of later cleanup
 /// operations queued before a thread progress wakeup is requested for them.
@@ -64,6 +64,34 @@ const LATER_CLEANUP_OP_THRESHOLD: usize = 64 * 1024;
 fn next_val(val: u64) -> u64 {
     let next = val.wrapping_add(1);
     if next == VAL_WAITING { 0 } else { next }
+}
+
+// Port of erts/emulator/beam/erl_thr_progress.c (set_mb), OTP-29.1.1.
+#[inline]
+fn set_mb(slot: &AtomicU64, value: u64) {
+    slot.store(value, MB_WRITE_ORDER);
+    mb_after_write();
+}
+
+// Port of erts/include/internal/ethr_atomics.h (set_mb, add_read_mb, read_band_mb),
+// OTP-29.1.1. On AArch64 a release write plus a full barrier also orders a following
+// relaxed load. A Rust SeqCst store alone emits STLR, which lacks that ordering.
+#[cfg(target_arch = "aarch64")]
+const MB_WRITE_ORDER: Ordering = Ordering::Release;
+#[cfg(not(target_arch = "aarch64"))]
+const MB_WRITE_ORDER: Ordering = Ordering::SeqCst;
+
+#[inline]
+fn mb_after_write() {
+    #[cfg(target_arch = "aarch64")]
+    fence(Ordering::SeqCst);
+}
+
+// Port of erts/emulator/beam/erl_thr_progress.h (erts_thr_prgr_read_mb__), OTP-29.1.1.
+#[inline]
+fn read_mb(slot: &AtomicU64) -> u64 {
+    fence(Ordering::SeqCst);
+    slot.load(Ordering::Acquire)
 }
 
 // Port of erl_thr_progress.h (erts_thr_progress_current_to_later__), OTP-29.1.1.
@@ -347,7 +375,7 @@ pub fn debug_print_state() {
     };
     println!("--- thread progress ---\ncurrent={}", std::process::id());
     for (id, slot) in progress.intrnl.confirmations().iter().enumerate() {
-        let value = slot.0.load(Ordering::Acquire);
+        let value = slot.0.load(Ordering::Relaxed);
         if value == VAL_WAITING {
             println!("  id={id}, current=WAITING");
         } else {
@@ -373,8 +401,13 @@ pub fn current_value() -> u64 {
 #[inline]
 pub fn later_value() -> u64 {
     let confirmed = TPD.with_borrow(|tpd| tpd.as_ref().map(|managed| managed.0.borrow().confirmed));
-    let value = confirmed.unwrap_or_else(|| CURRENT.load(Ordering::Relaxed));
-    fence(Ordering::SeqCst);
+    let value = match confirmed {
+        Some(confirmed) => {
+            fence(Ordering::SeqCst);
+            confirmed
+        }
+        None => read_mb(&CURRENT),
+    };
     current_to_later(value)
 }
 
@@ -551,7 +584,8 @@ impl ThrProgress {
     // Port of erl_thr_progress.c:361 (block_count_dec), OTP-29.1.1.
     fn block_count_dec(&self) -> bool {
         let misc = self.intrnl.misc();
-        let block_count = misc.block_count.fetch_sub(1, Ordering::SeqCst) - 1;
+        let block_count = misc.block_count.fetch_sub(1, MB_WRITE_ORDER) - 1;
+        mb_after_write();
         if block_count == 0 {
             if let Some(event) = raw::blocker_event_load(&misc.blocker_event) {
                 raw::erts_tse_set(event);
@@ -563,12 +597,8 @@ impl ThrProgress {
 
     // Port of erl_thr_progress.c:378 (block_count_inc), OTP-29.1.1.
     fn block_count_inc(&self) -> bool {
-        let block_count = self
-            .intrnl
-            .misc()
-            .block_count
-            .fetch_add(1, Ordering::SeqCst)
-            + 1;
+        let block_count = self.intrnl.misc().block_count.fetch_add(1, MB_WRITE_ORDER) + 1;
+        mb_after_write();
         block_count & BC_FLG_NOT_BLOCKING == 0
     }
 
@@ -581,15 +611,15 @@ impl ThrProgress {
     fn handle_wakeup_requests(&self, current: u64) {
         let wix = (current as usize) & (WAKEUP_DATA_SIZE - 1);
         let data = self.intrnl.managed_wakeup(wix);
-        let len = data.len.load(Ordering::Acquire) as usize;
+        let len = data.len.load(Ordering::Relaxed) as usize;
         if len != 0 {
             for id in &data.id[..len] {
-                self.wakeup_managed(id.load(Ordering::Acquire) as usize);
+                self.wakeup_managed(id.load(Ordering::Relaxed) as usize);
             }
             data.len.store(0, Ordering::Relaxed);
         }
         let data = self.intrnl.unmanaged_wakeup(wix);
-        if data.len.load(Ordering::Acquire) != 0 {
+        if data.len.load(Ordering::Relaxed) != 0 {
             for (hix, high) in data.high.iter().enumerate() {
                 let mut hmask = high.load(Ordering::Relaxed);
                 while hmask != 0 {
@@ -597,9 +627,7 @@ impl ThrProgress {
                     hmask &= hmask - 1;
                     let lix = hix * UNMANAGED_WAKEUP_BM_BITS + hbit;
                     if let Some(low) = data.low.get(lix) {
-                        // A new ID may be visible before its increment of len. Acquire
-                        // the release that published this ID's callback record.
-                        let mut lmask = low.load(Ordering::Acquire);
+                        let mut lmask = low.load(Ordering::Relaxed);
                         while lmask != 0 {
                             let lbit = lmask.trailing_zeros() as usize;
                             lmask &= lmask - 1;
@@ -626,7 +654,7 @@ impl ThrProgress {
     /// Whether the global value has reached `val` (erts erts_thr_progress_has_reached).
     #[cfg(test)]
     fn has_reached(&self, val: u64) -> bool {
-        has_reached_this(CURRENT.load(Ordering::Acquire), val)
+        has_reached_value(val)
     }
 
     /// Current thread progress value for intrusive retired-block lists.
@@ -636,7 +664,7 @@ impl ThrProgress {
 
     /// Progress point two steps beyond the current value, used by erts later operations.
     pub fn later_value(&self) -> u64 {
-        current_to_later(self.current_value())
+        later_value()
     }
 
     /// Whether thread progress has reached a value captured by a retired block.
@@ -655,7 +683,7 @@ fn block_thread(tpd: &mut ThrPrgrData) -> u32 {
         progress.block_count_dec();
         loop {
             cbp.prepare_wait();
-            lflgs = progress.intrnl.misc().lflgs.load(Ordering::Acquire);
+            lflgs = progress.intrnl.misc().lflgs.load(Ordering::Relaxed);
             if lflgs & LFLG_BLOCK != 0 {
                 cbp.wait();
             } else {
@@ -713,7 +741,7 @@ fn leader_update(tpd: &mut ThrPrgrData) -> bool {
         if tpd.confirmed == tpd.leader_current {
             let val = next_val(tpd.leader_current);
             tpd.confirmed = val;
-            thr[my_ix].0.store(val, Ordering::SeqCst);
+            set_mb(&thr[my_ix].0, val);
         }
     }
     let next = tpd.leader_next;
@@ -731,7 +759,7 @@ fn leader_update(tpd: &mut ThrPrgrData) -> bool {
         }
     }
     // Check unmanaged threads.
-    let mut waiting_unmanaged = tpd.leader_umrefc_waiting != -1;
+    let mut waiting_unmanaged = caught_up && tpd.leader_umrefc_waiting != -1;
     let umrefc_ix = if waiting_unmanaged {
         tpd.leader_umrefc_waiting as usize
     } else {
@@ -759,7 +787,7 @@ fn leader_update(tpd: &mut ThrPrgrData) -> bool {
         let current = next;
         let next = next_val(next);
         thr[my_ix].0.store(next, Ordering::Relaxed);
-        CURRENT.store(current, Ordering::SeqCst);
+        set_mb(&CURRENT, current);
         tpd.confirmed = next;
         tpd.leader_next = next;
         tpd.leader_current = current;
@@ -813,9 +841,7 @@ fn update(tpd: &mut ThrPrgrData) -> bool {
     if tpd.confirmed == val {
         let val = next_val(val);
         tpd.confirmed = val;
-        progress.intrnl.confirmations()[tpd.id]
-            .0
-            .store(val, Ordering::SeqCst);
+        set_mb(&progress.intrnl.confirmations()[tpd.id].0, val);
     }
     let misc = progress.intrnl.misc();
     let lflgs = misc.lflgs.load(Ordering::Relaxed);
@@ -837,9 +863,7 @@ fn prepare_wait(tpd: &mut ThrPrgrData) {
     let progress = Arc::clone(&tpd.progress);
     progress.block_count_dec();
     tpd.confirmed = VAL_WAITING;
-    progress.intrnl.confirmations()[tpd.id]
-        .0
-        .store(VAL_WAITING, Ordering::SeqCst);
+    set_mb(&progress.intrnl.confirmations()[tpd.id].0, VAL_WAITING);
     let lflgs = progress.intrnl.misc().lflgs.load(Ordering::Relaxed);
     if lflgs & (LFLG_NO_LEADER | LFLG_WAITING_UM | LFLG_ACTIVE_MASK) == LFLG_NO_LEADER
         && progress.got_sched_wakeups()
@@ -858,9 +882,7 @@ fn finalize_wait(tpd: &mut ThrPrgrData) {
     loop {
         val = next_val(val);
         tpd.confirmed = val;
-        progress.intrnl.confirmations()[tpd.id]
-            .0
-            .store(val, Ordering::SeqCst);
+        set_mb(&progress.intrnl.confirmations()[tpd.id].0, val);
         val = CURRENT.load(Ordering::Acquire);
         if current == val {
             break;
@@ -922,12 +944,12 @@ fn request_wakeup_managed(tpd: &mut ThrPrgrData, mut value: u64) {
     }
     tpd.wakeup_request[wix] = value;
     let data = progress.intrnl.managed_wakeup(wix);
-    let ix = data.len.fetch_add(1, Ordering::AcqRel) as usize;
+    let ix = data.len.fetch_add(1, Ordering::Relaxed) as usize;
     assert!(
         ix < progress.managed_no(),
         "too many thread progress wakeup requests"
     );
-    data.id[ix].store(tpd.id as u32, Ordering::Release);
+    data.id[ix].store(tpd.id as u32, Ordering::Relaxed);
 }
 
 // Port of erl_thr_progress.c:1172 (request_wakeup_unmanaged), OTP-29.1.1.
@@ -947,10 +969,11 @@ fn request_wakeup_unmanaged(tpd: &mut UnmanagedTpd, value: u64) {
     let low_bit = tpd.id & 0x1f;
     let high_ix = low_ix >> 5;
     let high_bit = low_ix & 0x1f;
-    data.low[low_ix].fetch_or(1 << low_bit, Ordering::Release);
+    data.low[low_ix].fetch_or(1 << low_bit, Ordering::Relaxed);
     data.high[high_ix].fetch_or(1 << high_bit, Ordering::Relaxed);
-    data.len.fetch_add(1, Ordering::SeqCst);
-    if progress.has_reached_wakeup(value) {
+    data.len.fetch_add(1, MB_WRITE_ORDER);
+    mb_after_write();
+    if has_reached_value(value) {
         progress.wakeup_unmanaged(tpd.id);
     } else {
         tpd.wakeup_request[wix] = value;
@@ -995,8 +1018,9 @@ fn thr_progress_block(progress: &ThrProgress, tpd: Option<&mut ThrPrgrData>) {
     }
     let mut bc = misc
         .block_count
-        .fetch_and(!BC_FLG_NOT_BLOCKING, Ordering::SeqCst)
+        .fetch_and(!BC_FLG_NOT_BLOCKING, MB_WRITE_ORDER)
         & !BC_FLG_NOT_BLOCKING;
+    mb_after_write();
     while bc != 0 {
         raw::erts_tse_wait(event);
         raw::erts_tse_reset(event);
@@ -1035,12 +1059,10 @@ fn thr_progress_unblock(progress: &ThrProgress, tpd: Option<&mut ThrPrgrData>) {
     let event = raw::blocker_event_take(&misc.blocker_event);
     misc.block_count
         .fetch_or(BC_FLG_NOT_BLOCKING, Ordering::Release);
-    misc.lflgs.fetch_and(!LFLG_BLOCK, Ordering::SeqCst);
+    misc.lflgs.fetch_and(!LFLG_BLOCK, MB_WRITE_ORDER);
+    mb_after_write();
     // Unmanaged threads waiting to take `LFLG_BLOCK` wait on this event.
     progress.notify_event();
-    if let Some(event) = event {
-        raw::erts_tse_return(event);
-    }
     if wakeup {
         loop {
             if progress.intrnl.confirmations()[id]
@@ -1058,6 +1080,9 @@ fn thr_progress_unblock(progress: &ThrProgress, tpd: Option<&mut ThrPrgrData>) {
                 break;
             }
         }
+    }
+    if let Some(event) = event {
+        raw::erts_tse_return(event);
     }
 }
 
@@ -1350,6 +1375,12 @@ pub fn unblock(progress: &ThrProgress) {
     });
 }
 
+/// Whether the calling managed thread has blocked process-wide thread progress.
+// Port of erts/emulator/beam/erl_thr_progress.c:1495 (erts_thr_progress_is_blocking), OTP-29.1.1.
+pub fn erts_thr_progress_is_blocking() -> bool {
+    with_tpd(|tpd| tpd.is_some_and(|tpd| tpd.is_blocking != 0))
+}
+
 // Port of erts/emulator/beam/erl_process.c (haw_chk_later_cleanup_op_wakeup), OTP-29.1.1.
 fn haw_chk_later_cleanup_op_wakeup(awdp: &mut AuxWorkLater, val: u64) {
     if !awdp.later_op.is_empty() && cmp(val, awdp.later_op.thr_prgr) != std::cmp::Ordering::Less {
@@ -1474,7 +1505,7 @@ pub(crate) fn enqueue_later_op(
         fence(Ordering::SeqCst);
         raw::enqueue(&mut awdp.later_op.list, later, later_func, later_data, lop);
         // Port of erl_process.c:2344 (`set_aux_work_flags_wakeup_nob` in `enqueue_later_op`).
-        aux_work.fetch_or(SSI_AUX_WORK_THR_PRGR_LATER_OP, Ordering::Release);
+        aux_work.fetch_or(SSI_AUX_WORK_THR_PRGR_LATER_OP, Ordering::Relaxed);
         match cleanup_size {
             Some(size) => haw_thr_prgr_later_cleanup_op_wakeup(tpd, awdp, later, size),
             None => haw_thr_prgr_wakeup(tpd, awdp, later),
@@ -1485,12 +1516,10 @@ pub(crate) fn enqueue_later_op(
 /// `enqueue_later_op` of a node already packed as `LaterOpArgs` (erts dirty/non-scheduler
 /// callers that first `erts_schedule_misc_aux_work`).
 ///
-/// `poke` is `erts_sched_poke` of `set_aux_work_flags_wakeup_nob` when the later-op flag
-/// was not already set.
+/// The scheduler sets its later-op flag using `set_aux_work_flags_wakeup_nob`.
 pub fn enqueue_later_op_args(
     awdp: &mut AuxWorkLater,
-    aux_work: &AtomicU32,
-    poke: impl FnOnce(),
+    set_aux_work: impl FnOnce(),
     args: raw::LaterOpArgs,
 ) {
     with_tpd(|tpd| {
@@ -1507,10 +1536,7 @@ pub fn enqueue_later_op_args(
         let cleanup_size = args.size;
         args.enqueue(&mut awdp.later_op.list, later);
         // Port of erl_process.c:2344 (`set_aux_work_flags_wakeup_nob` in `enqueue_later_op`).
-        let previous = aux_work.fetch_or(SSI_AUX_WORK_THR_PRGR_LATER_OP, Ordering::Release);
-        if previous & SSI_AUX_WORK_THR_PRGR_LATER_OP != SSI_AUX_WORK_THR_PRGR_LATER_OP {
-            poke();
-        }
+        set_aux_work();
         match cleanup_size {
             Some(size) => haw_thr_prgr_later_cleanup_op_wakeup(tpd, awdp, later, size),
             None => haw_thr_prgr_wakeup(tpd, awdp, later),

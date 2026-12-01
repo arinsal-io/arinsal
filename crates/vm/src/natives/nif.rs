@@ -1,5 +1,7 @@
 //! `erlang:load_nif/2` and dynamic `.so` bindings.
 //!
+//! Port of erts/emulator/beam/erl_nif.c, OTP-29.1.1.
+//!
 //! Dirty NIFs and dirty `enif_schedule_nif` continuations move the calling process
 //! to the dirty scheduler pools (see [`DirtyNifJob`]).
 
@@ -1251,15 +1253,6 @@ fn publish(key: &str) {
     });
 }
 
-fn patch_native(module: &arinsal_loader::Module, entry: usize, index: u32) -> Result<(), VmError> {
-    let slot = entry.saturating_add(1);
-    let Some(ordinal) = module.function_by_entry(slot) else {
-        return Err(VmError::Unsupported("nif entry".into()));
-    };
-    module.set_nif_body(ordinal, index);
-    Ok(())
-}
-
 fn nif_open_error(
     process: &mut Process,
     path: &[u8],
@@ -1310,33 +1303,35 @@ fn nif_open_error(
     error_reason(process, "bad_lib", &message)
 }
 
+// Port of erts/emulator/beam/erl_nif.c:4840-4899 (erts_load_nif: resolve the stubs
+// through this_mi->code_hdr->functions), OTP-29.1.1.
 fn validate_image(
     module_id: usize,
+    version: &crate::beamasm_integration::CompiledVersion,
     caller: &str,
     image: &arinsal_nif::NifImage,
-) -> Result<Vec<(usize, usize)>, String> {
-    let module = code_tables(erts_active_code_ix())
-        .modules
-        .get(module_id)
-        .ok_or_else(|| format!("module {caller} is not loaded"))?;
+) -> Result<Vec<usize>, String> {
+    let module = &code_tables(erts_active_code_ix()).modules[module_id];
     let declared = declared_nifs(module);
     let mut seen = HashSet::new();
-    let mut binds = Vec::new();
-    for (index, function) in image.functions().iter().enumerate() {
-        let Some(arity) = u8::try_from(function.arity).ok() else {
+    let mut code_infos = Vec::with_capacity(image.functions().len());
+    for function in image.functions() {
+        let atom = arinsal_term::global_atoms().get(&function.name);
+        let (Some(atom), Ok(arity)) = (atom, u8::try_from(function.arity)) else {
             return Err(format!(
                 "Function not found {caller}:{}/{}",
                 function.name, function.arity
             ));
         };
-        let Some(entry) = module.functions.iter().find_map(|(entry, name, found)| {
-            (*name == function.name && *found == arity).then_some(*entry)
-        }) else {
-            return Err(format!(
+        let index = get_func_ix(version.code_header(), atom, arity).ok_or_else(|| {
+            format!(
                 "Function not found {caller}:{}/{}",
                 function.name, function.arity
-            ));
-        };
+            )
+        })?;
+        let ci = version
+            .function(index)
+            .expect("resolved NIF function index");
         if declared
             .as_ref()
             .is_some_and(|declared| !declared.contains(&(function.name.clone(), arity)))
@@ -1352,15 +1347,15 @@ fn validate_image(
                 function.flags, function.name, function.arity
             ));
         }
-        if !seen.insert((function.name.clone(), arity)) {
+        if !seen.insert(ci) {
             return Err(format!(
                 "Duplicate NIF entry for {caller}:{}/{}",
                 function.name, function.arity
             ));
         }
-        binds.push((entry, index));
+        code_infos.push(ci);
     }
-    Ok(binds)
+    Ok(code_infos)
 }
 
 /// Bind the functions of `library`, loaded for module instance `module_id`, to the code they
@@ -1368,12 +1363,12 @@ fn validate_image(
 // Port of erts/emulator/beam/erl_nif.c:4840-4942 (the ErtsNifBeamStub of every function, built
 // by beamasm_emit_call_nif and hashed in erts_nif_call_tab) and 4993-5011 (`this_mi->nif =
 // lib`, patch_call_nif_early under erts_nif_call_tab_lock, then the code barrier to
-// load_nif_1st_finisher), OTP-29.1.1. Functions without native code retain their ErlNifFunc
-// ordinal in the loader's function metadata.
+// load_nif_1st_finisher), OTP-29.1.1.
 fn install_stubs(
     module_id: usize,
     library: arinsal_nif::NifLibrary,
-    binds: &[(usize, usize)],
+    version: Arc<crate::beamasm_integration::CompiledVersion>,
+    code_infos: &[usize],
     scheduler: Weak<Scheduler<Process>>,
 ) -> Result<(), VmError> {
     // The library resolves `enif_schedule_nif` from this binary's dynamic symbols.
@@ -1387,7 +1382,7 @@ fn install_stubs(
         finish: Mutex::new(None),
         barrier: crate::code_ix::ErtsCodeBarrier::new(),
     });
-    let result = finish_stubs(module_id, &lib, binds);
+    let result = finish_stubs(version, &lib, code_infos);
     match result {
         Ok(()) => {
             // Port of erts/emulator/beam/erl_nif.c:4997 (`prepare_opened_rt`): the resource
@@ -1414,39 +1409,16 @@ fn install_stubs(
 }
 
 fn finish_stubs(
-    module_id: usize,
+    version: Arc<crate::beamasm_integration::CompiledVersion>,
     lib: &Arc<ModuleNif>,
-    binds: &[(usize, usize)],
+    code_infos: &[usize],
 ) -> Result<(), VmError> {
-    let module = Arc::clone(&code_tables(erts_active_code_ix()).modules[module_id]);
-    let version = native_version(module_id);
-    let mut interpreted = Vec::new();
-    let mut beam_stubv = Vec::new();
-    for &(entry, index) in binds {
-        let function = lib
-            .function(index)
-            .ok_or_else(|| VmError::Freason(arinsal_term::exc::EXC_BADARG))?;
-        let (_, name, arity) = module
-            .functions
-            .iter()
-            .find(|(start, _, _)| *start == entry)
-            .ok_or_else(|| VmError::Unsupported("nif entry".into()))?;
-        let code_info = version.as_ref().and_then(|version| {
-            let atom = arinsal_term::global_atoms().get(name)?;
-            let index = get_func_ix(version.code_header(), atom, *arity)?;
-            version.function(index)
-        });
-        match code_info {
-            Some(ci) => beam_stubv.push(beam_stub(ci, lib, function)?),
-            None => {
-                interpreted.push((
-                    entry,
-                    u32::try_from(index).map_err(|_| VmError::Unsupported("nif index".into()))?,
-                ));
-            }
-        }
+    let mut beam_stubv = Vec::with_capacity(code_infos.len());
+    for (index, &ci) in code_infos.iter().enumerate() {
+        let function = lib.function(index).expect("validated NIF entry");
+        beam_stubv.push(beam_stub(ci, lib, function)?);
     }
-    if let Some(version) = version.filter(|_| !beam_stubv.is_empty()) {
+    if !beam_stubv.is_empty() {
         {
             let mut tab = ERTS_NIF_CALL_TAB
                 .write()
@@ -1480,9 +1452,6 @@ fn finish_stubs(
                 arinsal_beamasm::common::beam_asm_h::ERTS_ASM_BP_FLAG_CALL_NIF_EARLY,
             );
         }
-    }
-    for (entry, body) in interpreted {
-        patch_native(&module, entry, body)?;
     }
     lib.publishing
         .store(false, std::sync::atomic::Ordering::Release);
@@ -1753,8 +1722,9 @@ fn load_image(
     image: arinsal_nif::NifImage,
     info: Term,
 ) -> Result<Term, VmError> {
-    let binds = match validate_image(caller_id, caller, &image) {
-        Ok(binds) => binds,
+    let version = native_version(caller_id).expect("load_nif target has native code");
+    let code_infos = match validate_image(caller_id, &version, caller, &image) {
+        Ok(code_infos) => code_infos,
         Err(message) => return error_reason(process, "bad_lib", &message),
     };
     // Port of erts/emulator/beam/erl_nif.c:4956-4987 (erts_load_nif), OTP-29.1.1: when the
@@ -1776,7 +1746,7 @@ fn load_image(
         .scheduler()
         .ok()
         .map_or_else(Weak::new, Arc::downgrade);
-    install_stubs(caller_id, library, &binds, scheduler)?;
+    install_stubs(caller_id, library, version, &code_infos, scheduler)?;
     Ok(Term::atom(arinsal_term::atoms::OK))
 }
 

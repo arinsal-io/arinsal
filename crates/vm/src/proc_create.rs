@@ -764,7 +764,7 @@ impl std::fmt::Debug for HeapFrag {
     }
 }
 
-/// What both halves of a monitor share and never change. The DOWN tag and the name are rare,
+/// Data shared by both halves. The origin can transfer the tag fragment under MAIN. The tag and name are rare,
 /// so they live in a separate box, as erts keeps them only in `ErtsMonitorDataExtended` /
 /// `ErtsMonitorDataTagHeap` (erl_monitor_link.h) and a plain monitor stays small.
 #[derive(Debug, Default)]
@@ -801,27 +801,27 @@ impl crate::monitor_link::MonitorDataPart for MonitorInfo {
 
 #[derive(Debug)]
 struct MonitorExtension {
-    /// `ErtsMonitorDataTagHeap`: the DOWN tag, copied into `tag_heap`.
-    tag: Option<Term>,
-    _tag_heap: HeapFrag,
+    /// `ErtsMonitorDataTagHeap`: the DOWN tag, or the pointer to its owned fragment.
+    tag: Option<arinsal_term::message::HeapFragTerm>,
+    target_heap: HeapFrag,
     name: Option<String>,
     dist_origin: Option<DistOrigin>,
     dist_target: Option<DistTarget>,
     port_name: Option<arinsal_term::Atom>,
 }
 
+// The tag word and its option retain the monitor extension's size and alignment.
+const _: () = {
+    type Tag = Option<arinsal_term::message::HeapFragTerm>;
+    assert!(size_of::<Tag>() == size_of::<Option<Term>>());
+    assert!(align_of::<Tag>() == align_of::<Option<Term>>());
+};
+
 impl MonitorExtension {
     fn new(tag: Option<Term>) -> Box<Self> {
-        let (tag_heap, tag) = match tag {
-            Some(tag) => {
-                let (heap, [tag]) = HeapFrag::copy([tag]);
-                (heap, Some(tag))
-            }
-            None => (HeapFrag::default(), None),
-        };
         Box::new(Self {
-            tag,
-            _tag_heap: tag_heap,
+            tag: tag.map(arinsal_term::message::HeapFragTerm::new),
+            target_heap: HeapFrag::default(),
             name: None,
             dist_origin: None,
             dist_target: None,
@@ -931,15 +931,19 @@ impl DistTarget {
     }
 
     /// Replace `am_pending` in `other.item` by the spawn result, copied into the monitor
-    /// (`omon->other.item = copy_struct(result, ..)`). A second result is ignored, as erts
-    /// ignores the extra responses of a misbehaving peer.
-    pub(crate) fn set_item(&self, result: Term) {
-        if let Some(spawn) = self.spawn.as_ref() {
-            let _ = spawn.item.get_or_init(|| {
+    /// (`omon->other.item = copy_struct(result, ..)`). Return the stored term so the
+    /// caller can publish it in the origin half without copying it again.
+    pub(crate) fn set_item(&self, result: Term) -> Term {
+        let Some(spawn) = self.spawn.as_ref() else {
+            return self.target;
+        };
+        spawn
+            .item
+            .get_or_init(|| {
                 let (heap, [item]) = HeapFrag::copy([result]);
                 (heap, item)
-            });
-        }
+            })
+            .1
     }
 
     /// `mdp->u.target.other.ptr`: set (`Some`) or take (`None`) the waiting exiting parent.
@@ -1007,6 +1011,15 @@ impl MonitorInfo {
         Self(Some(extension))
     }
 
+    /// An external pid of this node's previous incarnation, stored in the monitor heap.
+    // Port of erts/emulator/beam/erl_monitor_link.c (erts_monitor_create), OTP-29.1.1.
+    pub(crate) fn stale_local_process(tag: Option<Term>, target: Term) -> (Self, Term) {
+        let mut extension = MonitorExtension::new(tag);
+        let (heap, [target]) = HeapFrag::copy([target]);
+        extension.target_heap = heap;
+        (Self(Some(extension)), target)
+    }
+
     /// This monitor info for a monitor of the remote `target`.
     pub(crate) fn with_dist_target(self, target: DistTarget) -> Self {
         let mut extension = self.0.unwrap_or_else(|| MonitorExtension::new(None));
@@ -1049,13 +1062,26 @@ impl MonitorInfo {
         self.0.as_ref()?.port_name
     }
 
-    /// The DOWN tag in the monitor's tag heap; copy it to use it elsewhere.
-    pub(crate) fn tag(&self) -> Option<Term> {
-        self.0.as_ref()?.tag
+    /// Transfer the DOWN tag and its fragment under the origin's MAIN lock.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (save_heap_frag_eterm), OTP-29.1.1.
+    pub(crate) fn take_down_tag(&self) -> (Term, Option<arinsal_term::message::NodeFragment>) {
+        self.0
+            .as_ref()
+            .and_then(|extension| extension.tag.as_ref())
+            .map_or((Term::atom(arinsal_term::atoms::DOWN), None), |tag| {
+                tag.take()
+            })
     }
 
     pub(crate) fn name(&self) -> Option<&str> {
         self.0.as_ref()?.name.as_deref()
+    }
+
+    /// The registered name in `ErtsMonitorDataExtended.u.name`.
+    pub(crate) fn name_term(&self) -> Option<Term> {
+        self.port_name()
+            .map(Term::atom)
+            .or_else(|| self.name().map(crate::atom_cache::put))
     }
 }
 

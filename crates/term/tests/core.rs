@@ -52,6 +52,7 @@ mod support;
 
 #[test]
 fn flatmap_update_reuses_keys_and_allocates_header_and_values_only() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let keys = [
         Term::small(2).unwrap(),
@@ -90,6 +91,7 @@ fn process_heap_and_fragment() {
 
 #[test]
 fn contiguous_list_builder_prepends_exact_sequence() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = VecHeap::new();
     let mut builder = TermBuilder::new(&mut heap);
@@ -140,6 +142,7 @@ fn copy_and_owned_roundtrip() {
 
 #[test]
 fn number_equality_and_order() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = VecHeap::new();
     let mut b = TermBuilder::new(&mut heap);
@@ -177,6 +180,7 @@ fn number_equality_and_order() {
 
 #[test]
 fn small_arithmetic_boundaries_and_random_pairs() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let values = [
         MIN_SMALL,
@@ -365,6 +369,7 @@ fn differential_hash2_improper_byte_list_and_tuple_order() {
 #[test]
 #[cfg(not(miri))]
 fn differential_hash2_binary_tail_bytes() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let expression = "lists:foreach(fun(N)->B=list_to_binary(lists:seq(1,N)),io:format(\"~w \",[erlang:phash2(B,4294967296)]) end,[9,10,11,21,22,23]),halt().";
     let Some(reference) = erl_values(expression) else {
@@ -485,6 +490,7 @@ fn differential_hash2_ten_thousand_terms() {
 
 #[test]
 fn copy_deep_list_and_tuple() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut source = VecHeap::new();
     let mut tail = Term::NIL;
@@ -746,6 +752,7 @@ fn native_record_layout_order_hash_and_copy() {
 #[test]
 #[cfg(not(miri))]
 fn differential_local_identities() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let expression = "erts_debug:set_internal_state(available_internal_state,true),L=[erlang:list_to_pid(\"<0.42.0>\"),erlang:list_to_port(\"#Port<0.123>\"),erlang:list_to_ref(\"#Ref<0.1.2.3>\")],lists:foreach(fun(T)->io:format(\"~w ~w ~w ~w~n\",[erlang:phash2(T,4294967296),erlang:phash(T,4294967296),erts_debug:get_internal_state({internal_hash,T}),erts_debug:flat_size(T)]) end,L),halt().";
     let Some(expected) = erl_values_u64(expression) else {
@@ -801,6 +808,7 @@ fn differential_atom_key_map_internal_hash() {
 
 #[test]
 fn unaligned_sub_binary_copy() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut source = VecHeap::new();
     let mut builder = TermBuilder::new(&mut source);
@@ -896,6 +904,7 @@ fn offheap_sub_binary_retains_data_after_source_drops() {
 #[test]
 #[cfg(not(miri))]
 fn differential_term_order_two_thousand_terms() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let expression = "F=fun(N)->case N rem 8 of 0->N-1000; 1->(1 bsl (60+N rem 30))+N; 2->(N-1000)/7; 3-><<(N band 255),((N bsr 3) band 255),((N bsr 8) band 255)>>; 4-><<(N band 31):5>>; 5->{N rem 97,N-1000,ok}; 6->[N band 255,(N bsr 8) band 255,N]; 7->#{(N rem 31)=>N,ok=> -N} end end,L=[{F(N),N}||N<-lists:seq(0,1999)],S=lists:sort(fun({A,I},{B,J})->A<B orelse (A==B andalso I=<J) end,L),lists:foreach(fun({_,N})->io:format(\"~w \",[N]) end,S),halt().";
     let Some(reference) = erl_values(expression) else {
@@ -1039,6 +1048,7 @@ fn differential_local_fun_hashes() {
 #[test]
 #[cfg(not(miri))]
 fn differential_number_equality_truth_table() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let expression = "Pairs=[{0,0.0},{0.0,-0.0},{(1 bsl 53)+1,float((1 bsl 53)+1)},{1 bsl 53,float(1 bsl 53)},{-(1 bsl 60),-1152921504606846976.0},{1,1.5}],lists:foreach(fun({A,B})->io:format(\"~w ~w \",[case A==B of true->1;false->0 end,case A=:=B of true->1;false->0 end]) end,Pairs),halt().";
     let Some(reference) = erl_values(expression) else {
@@ -1080,6 +1090,7 @@ fn differential_number_equality_truth_table() {
 #[test]
 #[cfg(not(miri))]
 fn differential_integer_float_ordering_boundaries() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let expression = "Pairs=[{(1 bsl 53)+1,float((1 bsl 53)+1)},{-(1 bsl 53)-1,float(-(1 bsl 53)-1)},{(1 bsl 100)+1,float(1 bsl 100)},{-(1 bsl 100)-1,float(-(1 bsl 100))},{1,1.5},{2,1.5},{0,-0.0},{1,5.0e-324}],lists:foreach(fun({A,B})->io:format(\"~w \",[if A<B->0; A==B->1; true->2 end]) end,Pairs),halt().";
     let Some(reference) = erl_values(expression) else {
@@ -1311,6 +1322,7 @@ arinsal_term::magic_payload!(TestU32 => destroy_test_u32, TestUnit => destroy_te
 
 #[test]
 fn bitstring_equality_compares_sizes_before_bits() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut heap = VecHeap::new();
     let mut builder = TermBuilder::new(&mut heap);
