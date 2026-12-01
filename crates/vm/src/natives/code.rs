@@ -805,26 +805,6 @@ pub(crate) fn module_info(process: &mut Process, args: &[Term]) -> Result<Term, 
                             ],
                         )?);
                     }
-                    return info_list(process, nifs);
-                }
-                // Natively backed stubs of modules that never ran load_nif are not NIFs in erts.
-                let loaded = code_tables(erts_active_code_ix())
-                    .loaded_nifs
-                    .iter()
-                    .any(|key| {
-                        key.strip_prefix(&module.name)
-                            .is_some_and(|tail| tail.starts_with('#'))
-                    });
-                for (ordinal, (_, function, arity)) in module.functions.iter().enumerate().rev() {
-                    if loaded && module.nif_body(ordinal).is_some() {
-                        nifs.push(make_tuple(
-                            process,
-                            &[
-                                crate::atom_cache::put(function),
-                                Term::small(i64::from(*arity)).unwrap(),
-                            ],
-                        )?);
-                    }
                 }
                 info_list(process, nifs)
             }

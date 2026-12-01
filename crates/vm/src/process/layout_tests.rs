@@ -69,7 +69,7 @@ fn collection_publishes_the_new_heap_to_the_native_header() {
     let _node = crate::boot::test_node();
     let mut process = Process::new(crate::boot::test_runtime());
     arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
-    let before = (process.heap.abi.heap, process.heap.abi.hend);
+    let before = process.heap.heap_bounds();
     // Force a collection that grows the young heap.
     process.ensure_objv(1 << 14, &mut []);
     let (heap, hend) = process.heap.heap_bounds();
@@ -79,22 +79,26 @@ fn collection_publishes_the_new_heap_to_the_native_header() {
         false,
         "the collection must move or grow the heap"
     );
-    assert_eq!(process.heap.abi.heap, heap);
-    assert_eq!(process.heap.abi.hend, hend);
-    assert_eq!(process.heap.abi.htop, htop);
-    assert_eq!(process.heap.abi.stop, stop);
+    similar_asserts::assert_eq!(process.heap.abi.heap, heap);
+    similar_asserts::assert_eq!(process.heap.abi.hend, hend);
+    assert!(heap <= htop && htop <= stop && stop <= hend);
+    similar_asserts::assert_eq!(process.heap.abi.htop, htop);
+    similar_asserts::assert_eq!(process.heap.abi.stop, stop);
 }
 
 #[test]
-fn partial_cursor_sync_also_publishes_heap_bounds() {
+fn delayed_collection_updates_active_heap_bounds_and_keeps_allocated_size() {
     let mut process = Process::new(crate::boot::test_runtime());
     arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
-    let _ = process.heap.heap_bounds();
-    process.heap.delay_collection(0);
-    process.heap.abi.heap = std::ptr::null_mut();
-    process.heap.abi.hend = std::ptr::null_mut();
-    assert_eq!(process.heap.abi.heap, process.heap.heap_bounds().0);
-    assert_eq!(process.heap.abi.hend, process.heap.heap_bounds().1);
+    let (original_heap, _) = process.heap.heap_bounds();
+    let original_size = process.heap.heap_size_words();
+    process.heap.delay_collection(8);
+    let (heap, hend) = process.heap.heap_bounds();
+    assert!(process.heap.has_abandoned_heap());
+    assert!(heap != original_heap);
+    similar_asserts::assert_eq!(heap, process.heap.abi.htop);
+    similar_asserts::assert_eq!(hend, process.heap.abi.stop);
+    similar_asserts::assert_eq!(process.heap.heap_size_words(), original_size);
 }
 
 #[test]

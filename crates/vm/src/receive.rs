@@ -418,10 +418,11 @@ impl Process {
     }
 
     /// Link a priority message at the end of the prio queue; a save pointer outside the prio
-    /// queue moves before it, a marker remembering where to continue.
+    /// queue moves before it, a marker remembering where to continue. Return the field
+    /// that names the inserted message under MAIN.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:9300
     // (insert_prepared_prio_msg_attached), OTP-29.1.1.
-    pub(crate) fn insert_prio_message(&mut self, node: MessageNode) -> (Term, i32) {
+    pub(crate) fn insert_prio_message(&mut self, node: MessageNode) -> (SaveField, Term, i32) {
         let message = queued_term(&node);
         let mut cnt = 1;
         let empty_prio_q = *self.inbox.flags_mut() & FS_PRIO_MQ_END_MARK == 0;
@@ -485,10 +486,11 @@ impl Process {
                 *inbox.flags_mut() |= FS_PRIO_MQ_SAVE;
             }
         }
+        let field = pq.marker[PRIO_Q_MARK_END].prev_next();
         inbox
             .entries
             .insert_before_marker(&mut pq.marker[PRIO_Q_MARK_END], node);
-        (message, cnt)
+        (field, message, cnt)
     }
 
     /// `erts_proc_sig_prio_item_added`: a priority alias, link or monitor was created; the

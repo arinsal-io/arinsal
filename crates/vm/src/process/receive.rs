@@ -376,7 +376,8 @@ impl Process {
                     return cnt;
                 }
             }
-            cnt += self.convert_prepared_signal(ctx, next, node, true, traced);
+            let (_, cost) = self.convert_prepared_signal(ctx, next, node, true, traced);
+            cnt += cost;
         } else {
             if priority {
                 let event =

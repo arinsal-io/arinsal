@@ -6,6 +6,24 @@ use super::NodePtr;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 
+pub(super) fn init_unlink_op(
+    block: &mut arinsal_alloc::typed::AllocBlock,
+    from: arinsal_term::Term,
+    id: u64,
+) {
+    // SAFETY: the aligned SIG_DATA block has room for exactly one unlink operation.
+    unsafe {
+        block
+            .as_mut_ptr()
+            .cast::<super::UnlinkOpData>()
+            .write(super::UnlinkOpData {
+                header: [0; super::UNLINK_OP_WORDS - 2],
+                from,
+                id,
+            });
+    }
+}
+
 /// `ErtsMonitor.other.item` in a queued target half.
 // Port of erts/emulator/beam/erl_monitor_link.h (ErtsMonLnkNode), OTP-29.1.1.
 pub(crate) fn queued_monitor_origin(header: NonNull<u8>) -> arinsal_term::Term {
@@ -13,14 +31,20 @@ pub(crate) fn queued_monitor_origin(header: NonNull<u8>) -> arinsal_term::Term {
     unsafe { header.cast::<super::MonLnkNode>().as_ref().other }
 }
 
-pub(super) fn set_unlink_from(header: NonNull<u8>, from: arinsal_term::Term) {
-    // SAFETY: the caller uniquely owns the initialized unlink operation.
-    unsafe { (*header.cast::<super::UnlinkOpData>().as_ptr()).from = from };
+pub(super) fn take_unlink_block(header: NonNull<u8>) -> arinsal_alloc::typed::AllocBlock {
+    // SAFETY: the caller removed the operation from its queue and owns the live block.
+    unsafe {
+        arinsal_alloc::typed::AllocBlock::from_raw(
+            header,
+            arinsal_alloc::typed::ErtsAlcType::SIG_DATA,
+            super::UNLINK_OP_WORDS,
+        )
+    }
 }
 
-pub(super) fn unlink_fields(header: NonNull<u8>) -> (arinsal_term::Term, u64) {
+pub(super) fn unlink_fields(header: *const u8) -> (arinsal_term::Term, u64) {
     // SAFETY: the caller holds a live unlink operation outside any queue.
-    let op = unsafe { header.cast::<super::UnlinkOpData>().as_ref() };
+    let op = unsafe { &*header.cast::<super::UnlinkOpData>() };
     (op.from, op.id)
 }
 
@@ -232,8 +256,8 @@ impl EmptyTreeNode {
     }
 }
 
-/// Store the immediate DOWN reason in `ErtsMonitor.other.item` before its node is queued.
+/// Store `ErtsMonitor.other.item` while the caller has exclusive access to the half.
 pub(super) fn set_other(node: NodePtr, value: arinsal_term::Term) {
-    // SAFETY: the caller owns this monitor half, which is not in a process tree or signal queue.
+    // SAFETY: the caller owns this unqueued half or borrows it exclusively under its tree lock.
     unsafe { (*node.as_ptr()).other = value }
 }

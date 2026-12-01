@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 mod raw;
 
+pub use raw::{ExitSignalData, HeapFragTerm};
+
 use crate::bits::{RefcBinary, WritableBinary};
 use crate::heap::{HeapAlloc, OffHeapLists, link_magic_thing, link_node_thing, store};
 use crate::{Node, Term};
@@ -67,6 +69,8 @@ pub mod sigtag {
     pub const TYPE_UNDEFINED: u32 = 14;
     /// `ERTS_SIG_Q_TYPE_DIST_LINK`.
     pub const TYPE_DIST_LINK: u32 = 15;
+    /// `ERTS_SIG_Q_TYPE_GEN_EXIT`.
+    pub const TYPE_GEN_EXIT: u32 = 16;
     /// `ERTS_SIG_Q_TYPE_DIST_PROC_DEMONITOR`.
     pub const TYPE_DIST_PROC_DEMONITOR: u32 = 17;
     /// `ERTS_SIG_Q_TYPE_OFF_HEAP` (`ERTS_MON_LNK_TYPE_MAX + 9`).

@@ -84,9 +84,9 @@ mod mailbox;
 mod proc_ref;
 mod process_lock;
 pub use process_lock::{
-    ERTS_P2P_FLG_ALLOW_OTHER_X, ERTS_P2P_FLG_TRY_LOCK, ERTS_PROC_LOCK_BTM, ERTS_PROC_LOCK_LINK,
-    ERTS_PROC_LOCK_MAIN, ERTS_PROC_LOCK_MSGQ, ERTS_PROC_LOCK_STATUS, ERTS_PROC_LOCK_TRACE,
-    ERTS_PROC_LOCKS_ALL, ErtsProcLocks, Pid2ProcError, erts_pid2proc_opt,
+    ERTS_P2P_FLG_ALLOW_OTHER_X, ERTS_P2P_FLG_TRY_LOCK, ERTS_PROC_LOCK_BTM, ERTS_PROC_LOCK_MAIN,
+    ERTS_PROC_LOCK_MSGQ, ERTS_PROC_LOCK_STATUS, ERTS_PROC_LOCK_TRACE, ERTS_PROC_LOCKS_ALL,
+    ErtsProcLocks, Pid2ProcError, erts_pid2proc_opt,
 };
 mod ptab_slot;
 pub mod raw;
@@ -236,7 +236,7 @@ mod ssi_aux_work_flags {
     pub use arinsal_alloc::instances::{
         ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC, ERTS_SSI_AUX_WORK_FIX_ALLOC_LOWER_LIM,
     };
-    pub const ERTS_SSI_AUX_WORK_THR_PRGR_LATER_OP: u32 = 1 << 5;
+    pub use arinsal_thr_progress::SSI_AUX_WORK_THR_PRGR_LATER_OP as ERTS_SSI_AUX_WORK_THR_PRGR_LATER_OP;
     pub const ERTS_SSI_AUX_WORK_CNCLD_TMRS: u32 = 1 << 6;
     pub const ERTS_SSI_AUX_WORK_CNCLD_TMRS_THR_PRGR: u32 = 1 << 7;
     pub use arinsal_erts_process::ssi::ERTS_SSI_AUX_WORK_ASYNC_READY;
@@ -966,7 +966,7 @@ pub enum Signal<M: SignalMessage> {
     // ERTS_SIG_Q_OP_TRACE_CHANGE_STATE), OTP-29.1.1.
     TraceChangeState(SharedPayload),
     /// Unlink request carrying its acknowledgement id.
-    Unlink { from: Pid, id: u64 },
+    Unlink { from: arinsal_term::Term, id: u64 },
     /// A remote process links the receiver: the payload is the proc half of the external link
     /// the distribution entry created, queued as the signal itself (erts queues `&ldp->proc`,
     /// dist.c DOP_LINK, erts_proc_sig_send_link). The VM downcasts the payload.
@@ -998,7 +998,7 @@ pub enum Signal<M: SignalMessage> {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_RPC), OTP-29.1.1.
     Rpc(Box<RpcRequest>),
     /// Acknowledgement for the link protocol's unlink operation.
-    UnlinkAckSignal { from: Pid, id: u64 },
+    UnlinkAckSignal { from: arinsal_term::Term, id: u64 },
     /// Monitor request carrying its target half as the signal node.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor), OTP-29.1.1.
     Monitor { half: M::MonitorHalf },
@@ -1027,9 +1027,12 @@ pub enum Signal<M: SignalMessage> {
     SyncSuspend(Box<SyncSuspendRequest<M>>),
     /// `Monitor` could not be published because the target exited first.
     MonitorNoproc(u64),
-    /// Monitor half returned as `noproc` when the target was already gone.
+    /// An immediate DOWN carried by the target half of the monitor.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down), OTP-29.1.1.
-    MonitorDownHalf { half: M::MonitorHalf },
+    MonitorDownHalf {
+        half: M::MonitorHalf,
+        reason: arinsal_term::Term,
+    },
     /// Demonitor request carrying a VM reference.
     Demonitor(u64),
     /// A remote process demonitors the receiver (`DOP_DEMONITOR_P`): the reference of the
@@ -1044,54 +1047,20 @@ pub enum Signal<M: SignalMessage> {
         from: arinsal_term::Term,
         reason: Box<M>,
     },
-    /// Exit signal of a link: removes the receiver's link to the sender.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:4640 (ERTS_SIG_Q_OP_EXIT_LINKED), OTP-29.1.1.
-    ExitLinked {
-        from: arinsal_term::Term,
-        reason: Box<M>,
-    },
-    /// Exit signal whose origin is a process on another node (`DOP_EXIT`, `DOP_EXIT2`, or the
-    /// `noconnection` exit of a link whose connection went down).
+    /// Exit signal whose origin is a process on another node (`DOP_EXIT` or `DOP_EXIT2`).
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_link_exit,
     // erts_proc_sig_send_dist_exit, erts_proc_sig_send_link_exit_noconnection), OTP-29.1.1.
     DistExit(Box<DistExitSignal<M>>),
-    /// Port exit signal preserving the port term used as the signal origin.
-    /// Boxed: the signal is rare and would otherwise widen every queued event.
-    PortExit(Box<PortExitSignal<M>>),
     /// A port links the receiver: the receiver inserts its half of the link, keyed by the port
     /// id (`prt->common.id`). A port has no pid to send `Link` from.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_LINK with a port origin),
     // OTP-29.1.1.
     PortLink(arinsal_term::Term),
-    /// A port drops its link to the receiver: the receiver removes its half.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_UNLINK with a port origin),
-    // OTP-29.1.1.
-    PortUnlink(arinsal_term::Term),
-    /// A port confirms an unlink operation, identified so a stale acknowledgement cannot remove
-    /// a newer link to the same port (erts `ERTS_SIG_Q_OP_UNLINK_ACK`).
-    PortUnlinkAck {
-        port: arinsal_term::Term,
-        unlink_id: u64,
-    },
     /// Monitor DOWN signal carrying an opaque reason envelope.
     MonitorDown {
         from: arinsal_term::Term,
         reference: u64,
         reason: Box<M>,
-    },
-    /// Monitor DOWN signal whose reason is an immediate term, carried by value.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:2836-2900 (erts_proc_sig_send_monitor_down),
-    // OTP-29.1.1: an immediate reason travels in the signal itself, with no allocation.
-    MonitorDownImmediate {
-        from: arinsal_term::Term,
-        reference: u64,
-        reason: u64,
-    },
-    /// Monitor DOWN message the sender already built (a non-immediate reason, erl_proc_sig_queue.c:2836-2900).
-    MonitorDownMsg {
-        from: arinsal_term::Term,
-        reference: u64,
-        message: Box<M>,
     },
     /// Ask a process to copy terms from a retiring literal area.
     /// Boxed: the request is rare and would otherwise widen every queued event.
@@ -1124,10 +1093,6 @@ pub struct DistExitSignal<M: SignalMessage> {
     pub from: arinsal_term::raw::InlineExternalPid,
     /// `ERTS_SIG_Q_OP_EXIT_LINKED` rather than `ERTS_SIG_Q_OP_EXIT`.
     pub linked: bool,
-    /// `ERTS_SIG_LNK_X_FLAG_CONNECTION_LOST` with `xsigd->u.link.connection_id`: set only on
-    /// the `noconnection` exit of a link, which must not dissolve a link made over a newer
-    /// connection.
-    pub connection_lost: Option<u32>,
     /// `xsigd->reason`.
     pub reason: M,
 }
@@ -1193,13 +1158,6 @@ pub struct SyncSuspendRequest<M: SignalMessage> {
     /// Atom index of the reply when the target is suspended.
     pub reply: u32,
     pub async_: bool,
-}
-
-/// The fields of [`Signal::PortExit`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PortExitSignal<M: SignalMessage> {
-    pub port: M,
-    pub reason: M,
 }
 
 /// The fields of [`Signal::LiteralAreaCopy`].
@@ -1272,11 +1230,23 @@ impl<M: SignalMessage> Signal<M> {
             Self::PortLink(_) => (OP_LINK, TYPE_LNK_PORT),
             Self::DistLink(_) => (OP_LINK, TYPE_LNK_DIST_PROC),
             Self::TraceChangeState(_) => (OP_TRACE_CHANGE_STATE, TYPE_UNDEFINED),
-            Self::Unlink { .. } | Self::PortUnlink(_) => (OP_UNLINK, TYPE_UNDEFINED),
+            Self::Unlink { from, .. } => (
+                OP_UNLINK,
+                if from.is_port() {
+                    TYPE_LNK_PORT
+                } else {
+                    TYPE_LNK_PROC
+                },
+            ),
             Self::DistUnlink(_) => (OP_UNLINK, TYPE_DIST_LINK),
-            Self::UnlinkAckSignal { .. } | Self::PortUnlinkAck { .. } => {
-                (OP_UNLINK_ACK, TYPE_UNDEFINED)
-            }
+            Self::UnlinkAckSignal { from, .. } => (
+                OP_UNLINK_ACK,
+                if from.is_port() {
+                    TYPE_LNK_PORT
+                } else {
+                    TYPE_LNK_PROC
+                },
+            ),
             Self::DistUnlinkAck(_) => (OP_UNLINK_ACK, TYPE_DIST_LINK),
             Self::Rpc(_) | Self::ProcSigBlock(_) => (OP_RPC, TYPE_UNDEFINED),
             Self::IsAlive { .. } => (OP_IS_ALIVE, TYPE_UNDEFINED),
@@ -1288,16 +1258,13 @@ impl<M: SignalMessage> Signal<M> {
             Self::Demonitor(_) | Self::DemonitorOrigin(_) => (OP_DEMONITOR, TYPE_MON_PROC),
             Self::DistDemonitor(_) => (OP_DEMONITOR, TYPE_DIST_PROC_DEMONITOR),
             Self::SuspendDown { .. } => (OP_MONITOR_DOWN, TYPE_MON_SUSPEND),
-            Self::MonitorNoproc(_)
-            | Self::MonitorDownHalf { .. }
-            | Self::MonitorDown { .. }
-            | Self::MonitorDownImmediate { .. }
-            | Self::MonitorDownMsg { .. } => (OP_MONITOR_DOWN, TYPE_MON_PROC),
+            Self::MonitorNoproc(_) | Self::MonitorDownHalf { .. } | Self::MonitorDown { .. } => {
+                (OP_MONITOR_DOWN, TYPE_MON_PROC)
+            }
             Self::SuspendResume | Self::SuspendInternal | Self::SyncSuspend(_) => {
                 (OP_SYNC_SUSPEND, TYPE_UNDEFINED)
             }
             Self::Exit { .. } => (OP_EXIT, TYPE_UNDEFINED),
-            Self::ExitLinked { .. } | Self::PortExit(_) => (OP_EXIT_LINKED, TYPE_UNDEFINED),
             Self::DistExit(exit) => (
                 if exit.linked { OP_EXIT_LINKED } else { OP_EXIT },
                 TYPE_UNDEFINED,
@@ -2118,7 +2085,8 @@ impl<M: SignalMessage> SignalSendError<M> {
     }
 }
 
-pub(crate) struct DeliveryError<M: SignalMessage> {
+/// A control signal that could not be published to the receiver.
+pub struct DeliveryError<M: SignalMessage> {
     error: Error,
     node: OwnedSignal<Event<M>>,
 }
@@ -2126,6 +2094,11 @@ pub(crate) struct DeliveryError<M: SignalMessage> {
 impl<M: SignalMessage> DeliveryError<M> {
     fn from_node(error: Error, node: OwnedSignal<Event<M>>) -> Self {
         Self { error, node }
+    }
+
+    /// Recover the queue node and the reason it did not reach the receiver.
+    pub fn into_parts(self) -> (Error, OwnedSignal<Event<M>>) {
+        (self.error, self.node)
     }
 }
 
@@ -2706,8 +2679,6 @@ pub struct ProcShared<M: SignalMessage> {
     tracee: TraceeCell<ErtsTracerRefs<M>>,
     /// `p->trace_msg_q`, protected by ERTS_PROC_LOCK_TRACE.
     trace_msg_q: ProcLock<TraceMessageQueues<M>>,
-    /// ERTS_PROC_LOCK_LINK in the process lock word.
-    link_lock: ProcLock<()>,
     /// ERTS_PROC_LOCK_STATUS: the lock of the PSD slots erts guards with it
     /// (`ERTS_PSD_ETS_OWNED_TABLES`, `ERTS_PSD_SCHED_ID`, erl_process.h:913-950), taken by
     /// another process without the main lock (erl_db.c save_owned_table/delete_owned_table).
@@ -3596,7 +3567,6 @@ impl<T: Task> ProcessTable<T> {
                     trace_flags: AtomicU32::new(0),
                     tracee: TraceeCell::new(ErtsTracee::default()),
                     trace_msg_q: ProcLock::new(TraceMessageQueues::default()),
-                    link_lock: ProcLock::new(()),
                     status: ProcLock::new(None),
                     ptab_deleted: AtomicBool::new(false),
                     reg_atom: AtomicU32::new(u32::MAX),
@@ -5119,12 +5089,12 @@ impl<T: Task> Inner<T> {
 
     fn set_aux_work_flags_tid(&self, tid: usize, flags: u32) -> u32 {
         self.aux_work_flags_tid(tid)
-            .fetch_or(flags, Ordering::Release)
+            .fetch_or(flags, Ordering::Relaxed)
     }
 
     fn unset_aux_work_flags_tid(&self, tid: usize, flags: u32) {
         self.aux_work_flags_tid(tid)
-            .fetch_and(!flags, Ordering::AcqRel);
+            .fetch_and(!flags, Ordering::Relaxed);
     }
 
     fn aux_work_flags_tid(&self, tid: usize) -> &AtomicU32 {
@@ -5333,14 +5303,7 @@ impl<T: Task> Inner<T> {
             let current = thr_progress::haw_thr_prgr_current(later);
             match thr_progress::handle_thr_prgr_later_op(later, current, &ssi.aux_work) {
                 thr_progress::LaterOpHandle::More => {}
-                thr_progress::LaterOpHandle::Waiting => {
-                    aux_work &= !ssi_aux_work_flags::ERTS_SSI_AUX_WORK_THR_PRGR_LATER_OP;
-                }
-                thr_progress::LaterOpHandle::Empty => {
-                    self.unset_aux_work_flags_tid(
-                        tid,
-                        ssi_aux_work_flags::ERTS_SSI_AUX_WORK_THR_PRGR_LATER_OP,
-                    );
+                thr_progress::LaterOpHandle::Waiting | thr_progress::LaterOpHandle::Empty => {
                     aux_work &= !ssi_aux_work_flags::ERTS_SSI_AUX_WORK_THR_PRGR_LATER_OP;
                 }
             }
@@ -5400,7 +5363,7 @@ impl<T: Task> Inner<T> {
         ignore |= ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MISC;
         if aux_work & ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MISC != 0 {
             misc_aux_work::with_queues(|queues| {
-                self.unset_aux_work_flags_tid(tid, ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MISC);
+                ssi::unset_aux_work_flags_mb(ssi, ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MISC);
                 while let Some(work) = queues.pop(tid) {
                     (work.func)(work.arg);
                 }
@@ -5421,7 +5384,7 @@ impl<T: Task> Inner<T> {
         if aux_work & ssi_aux_work_flags::ERTS_SSI_AUX_WORK_SET_TMO != 0 {
             // Port of erl_process.c:2657 (handle_setup_aux_work_timer), OTP-29.1.1: only
             // scheduler 1 gets SET_TMO, and it has a timer wheel.
-            self.unset_aux_work_flags_tid(tid, ssi_aux_work_flags::ERTS_SSI_AUX_WORK_SET_TMO);
+            ssi::unset_aux_work_flags_mb(ssi, ssi_aux_work_flags::ERTS_SSI_AUX_WORK_SET_TMO);
             aux_work_tmo::setup_aux_work_timer(esdp.map(|esdp| &esdp.common));
             aux_work &= !ssi_aux_work_flags::ERTS_SSI_AUX_WORK_SET_TMO;
             if aux_work & !ignore == 0 {
@@ -5463,8 +5426,6 @@ impl<T: Task> Inner<T> {
         aux_work
     }
 
-    /// Run the wait callback once the flags it waits for have cleared.
-    // Port of erts/emulator/beam/erl_process.c:2372-2398 (handle_debug_wait_completed), OTP-29.1.1.
     // Port of erts/emulator/beam/erl_process.c (handle_yield), OTP-29.1.1.
     fn handle_yield(&self, esdp: Option<&ErtsSchedulerData<T>>, tid: usize, aux_work: u32) -> u32 {
         let flag = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_YIELD;
@@ -5476,6 +5437,8 @@ impl<T: Task> Inner<T> {
         }
     }
 
+    /// Run the wait callback once the flags it waits for have cleared.
+    // Port of erts/emulator/beam/erl_process.c:2372-2398 (handle_debug_wait_completed), OTP-29.1.1.
     fn handle_debug_wait_completed(&self, aux_work_data: &ErtsAuxWorkData, aux_work: u32) -> u32 {
         let tid = aux_work_data.sched_id;
         let done = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DEBUG_WAIT_COMPLETED;
@@ -5488,15 +5451,12 @@ impl<T: Task> Inner<T> {
             return aux_work & !done;
         }
         let (callback, arg) = {
-            let mut wait = aux_work_data.debug_wait_completed.borrow_mut();
-            wait.flags = 0;
-            (wait.callback.take(), wait.arg)
+            let wait = aux_work_data.debug_wait_completed.borrow();
+            (wait.callback.expect("debug wait callback"), wait.arg)
         };
-        if let Some(callback) = callback {
-            callback(arg);
-        }
-        self.aux_work_flags_tid(tid)
-            .fetch_and(!done, Ordering::SeqCst);
+        callback(arg);
+        *aux_work_data.debug_wait_completed.borrow_mut() = DebugWaitCompleted::default();
+        ssi::unset_aux_work_flags_mb(aux_work_data.ssi, done);
         aux_work & !done
     }
 
@@ -5613,16 +5573,13 @@ impl<T: Task> Inner<T> {
         tid: usize,
         mut aux_work: u32,
     ) -> u32 {
-        let flags = self.aux_work_flags_tid(tid);
-        flags.fetch_and(
-            !ssi_aux_work_flags::ERTS_SSI_AUX_WORK_ASYNC_READY,
-            Ordering::SeqCst,
+        ssi::unset_aux_work_flags_mb(
+            aux_work_data.ssi,
+            ssi_aux_work_flags::ERTS_SSI_AUX_WORK_ASYNC_READY,
         );
         if T::erts_check_async_ready(tid) {
-            if flags.fetch_or(
-                ssi_aux_work_flags::ERTS_SSI_AUX_WORK_ASYNC_READY,
-                Ordering::AcqRel,
-            ) & ssi_aux_work_flags::ERTS_SSI_AUX_WORK_ASYNC_READY_CLEAN
+            if self.set_aux_work_flags_tid(tid, ssi_aux_work_flags::ERTS_SSI_AUX_WORK_ASYNC_READY)
+                & ssi_aux_work_flags::ERTS_SSI_AUX_WORK_ASYNC_READY_CLEAN
                 != 0
             {
                 self.unset_aux_work_flags_tid(
@@ -5634,10 +5591,7 @@ impl<T: Task> Inner<T> {
             return aux_work;
         }
         aux_work_data.async_ready_thr_prgr.set(None);
-        flags.fetch_or(
-            ssi_aux_work_flags::ERTS_SSI_AUX_WORK_ASYNC_READY_CLEAN,
-            Ordering::AcqRel,
-        );
+        self.set_aux_work_flags_tid(tid, ssi_aux_work_flags::ERTS_SSI_AUX_WORK_ASYNC_READY_CLEAN);
         (aux_work & !ssi_aux_work_flags::ERTS_SSI_AUX_WORK_ASYNC_READY)
             | ssi_aux_work_flags::ERTS_SSI_AUX_WORK_ASYNC_READY_CLEAN
     }
@@ -5680,12 +5634,11 @@ impl<T: Task> Inner<T> {
     fn handle_fix_alloc(&self, tid: usize, mut aux_work: u32) -> u32 {
         let fix_alloc = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_FIX_ALLOC_LOWER_LIM
             | ssi_aux_work_flags::ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC;
-        self.unset_aux_work_flags_tid(tid, fix_alloc);
+        ssi::unset_aux_work_flags_mb(&ssi::aligned_sched_sleep_info()[tid], fix_alloc);
         aux_work &= !fix_alloc;
         let res = arinsal_alloc::typed::erts_alloc_fix_alloc_shrink(tid, aux_work);
         if res != 0 {
-            self.aux_work_flags_tid(tid)
-                .fetch_or(res, Ordering::Release);
+            self.set_aux_work_flags_tid(tid, res);
             aux_work |= res;
         }
         aux_work
@@ -5694,7 +5647,7 @@ impl<T: Task> Inner<T> {
     // Port of erts/emulator/beam/erl_process.c (handle_mseg_cache_check), OTP-29.1.1.
     fn handle_mseg_cache_check(&self, tid: usize, aux_work: u32) -> u32 {
         let flag = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_MSEG_CACHE_CHECK;
-        self.unset_aux_work_flags_tid(tid, flag);
+        ssi::unset_aux_work_flags_mb(&ssi::aligned_sched_sleep_info()[tid], flag);
         arinsal_alloc::mseg::erts_mseg_cache_check();
         aux_work & !flag
     }
@@ -5712,7 +5665,7 @@ impl<T: Task> Inner<T> {
         let tid = aux_work_data.sched_id;
         let canceled_flag = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_CNCLD_TMRS;
         let thr_progress_flag = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_CNCLD_TMRS_THR_PRGR;
-        self.unset_aux_work_flags_tid(tid, canceled_flag);
+        ssi::unset_aux_work_flags_mb(aux_work_data.ssi, canceled_flag);
         aux_work &= !canceled_flag;
         let service = esdp
             .timer_wheel()
@@ -5817,7 +5770,7 @@ impl<T: Task> Inner<T> {
         let flags = self.aux_work_flags_tid(tid);
         let dd_flag = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DD;
         let thr_progress_flag = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_DD_THR_PRGR;
-        flags.fetch_and(!dd_flag, Ordering::SeqCst);
+        ssi::unset_aux_work_flags_mb(aux_work_data.ssi, dd_flag);
         let status = arinsal_alloc::typed::handle_owner_work(tid);
         if status.more_work {
             if flags.fetch_or(dd_flag, Ordering::Relaxed) & thr_progress_flag != 0 {
@@ -7625,7 +7578,7 @@ impl<T: Task> ErtsSchedulerData<T> {
     // Port of erts/emulator/beam/erl_process.c (erts_more_yield_aux_work), OTP-29.1.1.
     pub fn erts_more_yield_aux_work(&self) {
         self.run_queue
-            .set_aux_work_flags_tid(self.no(), ssi_aux_work_flags::ERTS_SSI_AUX_WORK_YIELD);
+            .set_aux_work_flags_wakeup_tid(self.no(), ssi_aux_work_flags::ERTS_SSI_AUX_WORK_YIELD);
     }
 
     /// Identity of this normal scheduler, or zero on a dirty scheduler.
@@ -8559,6 +8512,21 @@ impl<T: Task> RunCtx<'_, T> {
     ) -> Result<(), SignalSendError<T::Message>> {
         erts_proc_sig_send_signal_node(self.esdp, self.proc.pid(), to, node, op)
     }
+    /// Queue a prepared signal, destroying it if the receiver has gone.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (send_gen_exit_signal), OTP-29.1.1.
+    pub fn proc_queue_signal(&mut self, to: Pid, node: OwnedSignal<Event<T::Message>>) {
+        let from = self.proc.pid();
+        let op = sigtag::op(node.tag());
+        let _ = proc_queue_signal(
+            &self.esdp.run_queue,
+            Some(self.esdp),
+            Some(from),
+            from.into(),
+            to,
+            node,
+            op,
+        );
+    }
     /// A BIF timer delivering `msg` to the calling process after `ms`; its reference key.
     pub fn start_timer(&mut self, ms: u64, msg: T::Message) -> Result<u64, Error> {
         erts_start_timer(self.esdp, self.proc.pid(), ms, msg)
@@ -8809,7 +8777,10 @@ fn bounce_rejected_monitor<T: Task>(
     };
     let Event { payload, .. } = event;
     let signal = match payload {
-        Payload::Signal(Signal::Monitor { half }) => Signal::MonitorDownHalf { half },
+        Payload::Signal(Signal::Monitor { half }) => Signal::MonitorDownHalf {
+            half,
+            reason: arinsal_term::Term::atom(arinsal_term::atoms::NOPROC),
+        },
         Payload::Signal(Signal::MonitorOpaque { reference, .. }) => {
             Signal::MonitorNoproc(reference)
         }
@@ -9456,6 +9427,25 @@ pub fn erts_proc_sig_send_signal_node<T: Task>(
         op,
     )
     .map_err(SignalSendError::from_delivery)
+}
+
+/// Send the link half as its signal, returning that half if the process has gone.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_link), OTP-29.1.1.
+pub fn erts_proc_sig_send_link<T: Task>(
+    esdp: &ErtsSchedulerData<T>,
+    from: Pid,
+    to: Pid,
+    node: OwnedSignal<Event<T::Message>>,
+) -> Result<(), DeliveryError<T::Message>> {
+    proc_queue_signal(
+        &esdp.run_queue,
+        Some(esdp),
+        Some(from),
+        from.into(),
+        to,
+        node,
+        sigtag::OP_LINK,
+    )
 }
 
 /// Allocate and queue a control signal from `from` to `to` through this scheduler.
@@ -10292,6 +10282,19 @@ impl<T: Task> Scheduler<T> {
         self.inner
             .erts_queue_message(to, plain_message_node(from.into(), msg), None)
     }
+
+    /// Queue a system reply to a process retained by a scheduler or an auxiliary thread.
+    // Port of erts/emulator/beam/erl_message.c (erts_queue_message), OTP-29.1.1.
+    pub fn erts_queue_system_message(
+        &self,
+        process: &ProcRef<T>,
+        message: T::Message,
+    ) -> Result<(), Error> {
+        let from = arinsal_term::Term::atom(arinsal_term::atoms::SYSTEM);
+        self.inner
+            .erts_queue_proc_message(process, from, plain_message_node(from, message), None)
+    }
+
     /// [`Self::send`] of a message node the sender allocated.
     pub fn send_node(&self, to: Pid, signal: OwnedSignal<Event<T::Message>>) -> Result<(), Error> {
         self.inner.erts_queue_message(to, signal, None)
@@ -10489,6 +10492,17 @@ impl<T: Task> Scheduler<T> {
         proc_queue_signal(&self.inner, None, None, from, to, node, op)
             .map_err(SignalSendError::from_delivery)
     }
+    /// Queue a prepared signal with no sender process, destroying it on rejection.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (send_gen_exit_signal), OTP-29.1.1.
+    pub fn proc_queue_signal(
+        &self,
+        from: arinsal_term::Term,
+        to: Pid,
+        node: OwnedSignal<Event<T::Message>>,
+    ) {
+        let op = sigtag::op(node.tag());
+        let _ = proc_queue_signal(&self.inner, None, None, from, to, node, op);
+    }
     /// Run one copy of `work` on every scheduler at its next scheduling point.
     pub fn erts_schedule_multi_misc_aux_work(&self, work: impl Fn(usize) + Send + Sync + 'static) {
         self.inner.erts_schedule_multi_misc_aux_work(Arc::new(work));
@@ -10518,6 +10532,19 @@ impl<T: Task> Scheduler<T> {
         work: impl FnOnce() + Send + 'static,
     ) {
         self.inner.erts_schedule_misc_aux_work(sched_id, work);
+    }
+    /// Queue the same auxiliary work function and argument on the selected threads.
+    // Port of erts/emulator/beam/erl_process.c (erts_schedule_multi_misc_aux_work), OTP-29.1.1.
+    pub fn erts_schedule_multi_misc_aux_work_fn<A: Clone + Send + 'static>(
+        &self,
+        ignore_self: bool,
+        min_tid: usize,
+        max_tid: usize,
+        func: ErtsMiscAuxWorkFunction,
+        arg: A,
+    ) {
+        self.inner
+            .erts_schedule_multi_misc_aux_work_fn(ignore_self, min_tid, max_tid, func, arg);
     }
     /// Queue a one-shot operation on the current run queue, or run queue 0 outside a scheduler.
     ///

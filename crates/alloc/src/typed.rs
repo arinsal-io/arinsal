@@ -29,7 +29,7 @@ impl std::fmt::Debug for ErtsAlcType {
 
 /// Name and serving allocator (index in `ALLOCATOR_NAMES`, mapped like erl_alloc.types) of each
 /// type, indexed by the type number.
-const ALC_TYPES: [(&str, u8); 47] = [
+const ALC_TYPES: [(&str, u8); 49] = [
     ("HEAP", 4),
     ("OLD_HEAP", 4),
     ("HEAP_FRAG", 4),
@@ -77,6 +77,8 @@ const ALC_TYPES: [(&str, u8); 47] = [
     ("SIG_YIELD_DATA", 1),
     ("RECV_MARK_BLK", 6),
     ("MSGQ_CHNG", 1),
+    ("LITERAL", 7),
+    ("SIGQ_BUFFERS", 6),
 ];
 
 // Fixed-size type indices encoded in the generated allocation types in erl_alloc.h.
@@ -92,6 +94,8 @@ const ALC_FIX_INDICES: [usize; ALC_TYPES.len()] = {
     indices[ErtsAlcType::LL_PTIMER.0 as usize] = 7;
     indices[ErtsAlcType::HL_PTIMER.0 as usize] = 8;
     indices[ErtsAlcType::RECV_MARK_BLK.0 as usize] = 9;
+    // Port of erts/emulator/beam/erl_alloc.c (erts_alloc_init), OTP-29.1.1.
+    indices[ErtsAlcType::SIGQ_BUFFERS.0 as usize] = 10;
     indices
 };
 
@@ -194,6 +198,10 @@ impl ErtsAlcType {
     pub const RECV_MARK_BLK: Self = Self(45);
     /// Message queue mode change (`ERTS_ALC_T_MSGQ_CHNG`), served by sl_alloc.
     pub const MSGQ_CHNG: Self = Self(46);
+    /// Literal areas (`ERTS_ALC_T_LITERAL`), served by literal_alloc.
+    pub const LITERAL: Self = Self(47);
+    /// Process signal queue buffers (`ERTS_ALC_T_SIGQ_BUFFERS`), served by fix_alloc.
+    pub const SIGQ_BUFFERS: Self = Self(48);
 
     /// Name generated from `erl_alloc.types`.
     pub const fn name(self) -> &'static str {
@@ -1499,7 +1507,7 @@ impl Drop for AllocBlock {
 }
 
 /// Allocators indexed by `ErtsAlcType::allocator`.
-const ALLOCATOR_NAMES: [&str; 11] = [
+pub(crate) const ALLOCATOR_NAMES: [&str; 11] = [
     "temp_alloc",
     "sl_alloc",
     "std_alloc",
@@ -1566,7 +1574,6 @@ struct InstanceConfig {
 }
 
 static CONFIG: OnceLock<InstanceConfig> = OnceLock::new();
-static ALLOCATORS: OnceLock<Vec<Option<ThreadSpecificAllocators>>> = OnceLock::new();
 
 /// The emulator allocators have already been configured.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1603,8 +1610,8 @@ pub fn erts_alloc_init(
     // `erts_no_dirty_alloc_instances` before `set_au_allocator` starts instances.
     // Publish both counts first so each allocator marks only normal scheduler instances as
     // owner-only; dirty instances use their configured thread-safe allocation path.
-    let allocators = allocator_registry(config, flags);
-    ALLOCATORS.set(allocators).map_err(|_| AlreadyConfigured)
+    start_allocators(config, flags);
+    Ok(())
 }
 
 /// Scheduler and dirty instance counts published at allocator startup.
@@ -1766,15 +1773,12 @@ fn parse_sbct_kilobytes(value: &str) -> Option<usize> {
 
 /// Number of instances of the allocator `name`, `None` for an unknown or absent allocator.
 pub fn instance_count(name: &str) -> Option<usize> {
-    let index = ALLOCATOR_NAMES.iter().position(|known| *known == name)?;
-    registry()
-        .get(index)
-        .and_then(Option::as_ref)
-        .map(ThreadSpecificAllocators::instance_count)
+    allocator_by_name(name).map(ThreadSpecificAllocators::instance_count)
 }
 
-fn registry() -> &'static Vec<Option<ThreadSpecificAllocators>> {
-    ALLOCATORS.get().expect("erts_alloc_init ran")
+fn allocator_by_name(name: &str) -> Option<&'static ThreadSpecificAllocators> {
+    let index = ALLOCATOR_NAMES.iter().position(|known| *known == name)?;
+    crate::raw::allocator_entry(index).ok()
 }
 
 // Port of erl_alloc.c (erts_alloc_init), OTP-29.1.1.
@@ -1791,18 +1795,14 @@ fn init_mseg(config: InstanceConfig, flags: &[(&str, Option<&str>)]) {
             _ => {}
         }
     }
-    crate::mseg::erts_mseg_init(config.schedulers, config.dirty_instances, cache);
+    crate::mseg::erts_mseg_init(config.schedulers, config.dirty_instances, cache, flags);
 }
 
-fn allocator_registry(
-    config: InstanceConfig,
-    flags: &[(&str, Option<&str>)],
-) -> Vec<Option<ThreadSpecificAllocators>> {
+// Port of erl_alloc.c (erts_alloc_init, start_au_allocator), OTP-29.1.1.
+fn start_allocators(config: InstanceConfig, flags: &[(&str, Option<&str>)]) {
     let specs = allocator_specs(config.schedulers, flags);
     init_mseg(config, flags);
     crate::raw::apply_default_sys_alloc_opts();
-    let mut registry: Vec<Option<ThreadSpecificAllocators>> =
-        ALLOCATOR_NAMES.iter().map(|_| None).collect();
     // Port of erl_alloc_util.c (erts_alcu_init, erts_alcu_start), OTP-29.1.1.
     // Each default pool index names one sentinel shared by its scheduler-local instances.
     let pools = ALLOCATOR_CHARS.map(|_| CarrierPool::new());
@@ -1816,7 +1816,7 @@ fn allocator_registry(
         let pool_index = spec.options.cpool.map_or(index, |cp| {
             ALLOCATOR_CHARS.iter().position(|&name| name == cp).unwrap()
         });
-        registry[index] = Some(ThreadSpecificAllocators::new_with_pool(
+        let allocators = ThreadSpecificAllocators::new_with_pool(
             count,
             spec.thread_specific,
             spec.strategy,
@@ -1824,29 +1824,22 @@ fn allocator_registry(
             spec.options,
             spec.name,
             std::sync::Arc::clone(&pools[pool_index]),
-        ));
+        );
+        crate::raw::start_allocator_entry(index, allocators);
     }
-    registry
 }
 
 /// `system_flag(erts_alloc, {Allocator, sbct, Value})` for the alloc_util allocator `name`;
 /// `None` when no such allocator exists.
 pub fn try_set_dyn_sbct(name: &str, value: usize) -> Option<bool> {
-    let index = ALLOCATOR_NAMES.iter().position(|known| *known == name)?;
-    registry()
-        .get(index)
-        .and_then(Option::as_ref)
-        .map(|allocators| allocators.try_set_dyn_sbct(value))
+    allocator_by_name(name).map(|allocators| allocators.try_set_dyn_sbct(value))
 }
 
 #[inline]
 fn allocator_for(
     allocation_type: ErtsAlcType,
 ) -> Result<&'static ThreadSpecificAllocators, AllocError> {
-    registry()
-        .get(allocation_type.allocator())
-        .and_then(Option::as_ref)
-        .ok_or(AllocError::InvalidAllocation)
+    crate::raw::allocator_entry(allocation_type.allocator())
 }
 
 /// Allocates one block of the fixed-size type `allocation_type` (`bytes` long, the same on every
@@ -1939,11 +1932,7 @@ pub fn allocator_names() -> &'static [&'static str] {
 /// Instances `1..=n` that belong to scheduler threads of the allocator `name`; the instances above
 /// are dirty scheduler instances, instance 0 is global. `None` for an unknown allocator.
 pub fn scheduler_instances(name: &str) -> Option<usize> {
-    let index = ALLOCATOR_NAMES.iter().position(|known| *known == name)?;
-    registry()
-        .get(index)
-        .and_then(Option::as_ref)
-        .map(ThreadSpecificAllocators::scheduler_instance_count)
+    allocator_by_name(name).map(ThreadSpecificAllocators::scheduler_instance_count)
 }
 
 /// The `alloc_util` counters of instance `instance` of the allocator `name`.
@@ -1951,19 +1940,14 @@ pub fn scheduler_instances(name: &str) -> Option<usize> {
 /// Port of the data `erts_alcu_info` and `erts_alcu_sz_info` report, OTP-29.1.1; gathered on the
 /// instance's owner.
 pub fn allocator_info(name: &str, instance: usize) -> Option<crate::alloc_util::AllocatorInfo> {
-    let index = ALLOCATOR_NAMES.iter().position(|known| *known == name)?;
-    let allocators = registry().get(index).and_then(Option::as_ref)?;
+    let allocators = allocator_by_name(name)?;
     (instance < allocators.instance_count()).then(|| allocators.info(instance))
 }
 
 /// Current allocated block bytes of the allocator `name` over all its instances
 /// (`alcu_size` of erl_alloc.c).
 pub fn allocator_blocks_bytes(name: &str) -> Option<u64> {
-    let index = ALLOCATOR_NAMES.iter().position(|known| *known == name)?;
-    registry()
-        .get(index)
-        .and_then(Option::as_ref)
-        .map(|allocators| allocators.current_blocks_size() as u64)
+    allocator_by_name(name).map(|allocators| allocators.current_blocks_size() as u64)
 }
 
 /// Blocks of the fixed-size type `allocation_type` in use and allocated on `instance`.
@@ -1977,8 +1961,10 @@ pub fn fix_info(allocation_type: ErtsAlcType, instance: usize) -> Option<(usize,
 }
 
 fn for_each_allocator(mut visit: impl FnMut(&ThreadSpecificAllocators)) {
-    for allocators in registry().iter().flatten() {
-        visit(allocators);
+    for index in 0..ALLOCATOR_NAMES.len() {
+        if let Ok(allocators) = crate::raw::allocator_entry(index) {
+            visit(allocators);
+        }
     }
 }
 
@@ -2307,22 +2293,6 @@ fn msg_allocators() -> Result<&'static ThreadSpecificAllocators, AllocError> {
     Ok(MSG.get_or_init(|| allocators))
 }
 
-/// Apply the queued cross-thread frees of the instances no scheduler owns.
-///
-/// Port of `handle_delayed_dealloc` (erl_process.c) and
-/// erl_alloc.c (`erts_alloc_handle_delayed_dealloc`), OTP-29.1.1, for instance 0 and the dirty
-/// instances, whose frees the aux and dirty threads handle. Scheduler instances drain on their
-/// owners through [`drain_owned_deallocations`]. A literal area released on the collector thread
-/// queues its refc binaries on the allocating scheduler; `wait, deallocations` does not return
-/// until those frees land.
-pub fn drain_shared_deallocations() -> usize {
-    let mut total = 0;
-    for_each_allocator(|allocators| {
-        total += allocators.drain_shared_deallocations().unwrap_or(0);
-    });
-    total
-}
-
 /// Apply the queued cross-thread frees of scheduler instance `instance`, on its owner.
 ///
 /// Port of the `ERTS_SSI_AUX_WORK_DD` aux-work handler (erl_process.c, `handle_delayed_dealloc`),
@@ -2354,9 +2324,8 @@ pub fn flush_owned_deallocations(instance: usize) -> crate::DdStatus {
     total
 }
 
-/// Runs the owner work of scheduler instance `instance` for every allocator: queued requests and
-/// a bounded number of delayed frees. The result says whether any allocator still has frees queued
-/// behind the limit, and whether any waits for thread progress, with its earliest pending epoch.
+/// Runs a bounded number of delayed frees of scheduler instance `instance` for every allocator.
+/// Reports any remaining frees and their earliest pending thread-progress epoch.
 ///
 /// Port of `erts_alloc_handle_delayed_dealloc`, OTP-29.1.1, as run by the owner's aux work after
 /// [`notify_owner`](crate::notify_owner).
@@ -2368,15 +2337,6 @@ pub fn handle_owner_work(instance: usize) -> crate::DdStatus {
         }
     });
     total
-}
-
-/// Runs only the queued requests of scheduler instance `instance` for every allocator.
-pub fn run_owner_requests(instance: usize) {
-    for_each_allocator(|allocators| {
-        if instance < allocators.instance_count() {
-            allocators.run_owner_requests(instance);
-        }
-    });
 }
 
 /// Bytes of the process heap and process struct allocators (`eheap_alloc` and the process
@@ -2675,7 +2635,10 @@ mod tests {
         std::thread::spawn(move || driver_free(addr as *mut u8))
             .join()
             .unwrap();
-        crate::typed::drain_shared_deallocations();
+        super::allocator_for(ErtsAlcType::DRV)
+            .unwrap()
+            .drain_deallocations(crate::instances::thread_alloc_ix())
+            .unwrap();
     }
 
     #[test]
@@ -2709,6 +2672,25 @@ mod tests {
         let drv = BinaryBlock::drv_alloc(8);
         assert_eq!(drv.size(), 8);
         assert_eq!(drv.flags() & 2, 2);
+    }
+
+    #[test]
+    fn binary_alloc_reuses_a_block_freed_on_its_scheduler() {
+        use super::{ErtsAlcType, allocator_for, erts_alloc_fnf, erts_free};
+        use crate::instances::{ThreadKind, register_thread};
+
+        configure(1, 0).unwrap();
+        let instance = register_thread(ThreadKind::Scheduler(1)).unwrap();
+        let ty = ErtsAlcType::BINARY;
+        let allocators = allocator_for(ty).unwrap();
+        let bytes = BinaryBlock::HEADER_WORDS * size_of::<u64>() + 1024;
+        let first = erts_alloc_fnf(ty, bytes).unwrap();
+        erts_free(ty, first);
+        similar_asserts::assert_eq!(allocators.pending_deallocations(instance), 0);
+
+        let second = erts_alloc_fnf(ty, bytes).unwrap();
+        similar_asserts::assert_eq!(second, first);
+        erts_free(ty, second);
     }
 
     /// `struct binary_internals` and `orig_size` sit at the allocator payload address of

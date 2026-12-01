@@ -1160,7 +1160,7 @@ pub(crate) trait HalfSignal<I: MonitorDataPart, O: MonitorDataPart>:
     fn from_link_signal(header: NonNull<u8>) -> Self;
 
     /// Value made when a queued unlink operation is materialised for disposal.
-    fn from_unlink_signal(from: arinsal_sched::Pid, id: u64, ack: bool) -> Self;
+    fn from_unlink_signal(from: Term, id: u64, ack: bool) -> Self;
 }
 
 /// `ErtsSigUnlinkOp`: the node header, the endpoint sending this operation, and its id.
@@ -1174,7 +1174,7 @@ struct UnlinkOpData {
 
 /// Unique owner of a `SIG_DATA` unlink operation while it is outside a signal queue.
 pub(crate) struct UnlinkOp {
-    header: NonNull<u8>,
+    block: arinsal_alloc::typed::AllocBlock,
 }
 
 const UNLINK_OP_WORDS: usize =
@@ -1182,84 +1182,71 @@ const UNLINK_OP_WORDS: usize =
 const _: () = assert!(std::mem::size_of::<UnlinkOpData>() == 6 * std::mem::size_of::<u64>());
 
 impl UnlinkOp {
-    /// Allocate and queue the `ErtsSigUnlinkOp` itself, with its operation marker in the tag.
+    /// Allocate the unlink operation before sending it to the other link endpoint.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c
-    // (erts_proc_sig_make_unlink_op, erts_proc_sig_send_unlink), OTP-29.1.1.
-    pub(crate) fn signal<I: MonitorDataPart, O: MonitorDataPart, S>(
-        from: arinsal_sched::Pid,
-        id: u64,
-        ack: bool,
-    ) -> arinsal_sched::OwnedSignal<S>
-    where
-        S: HalfSignal<I, O>,
-    {
+    // (erts_proc_sig_make_unlink_op), OTP-29.1.1.
+    pub(crate) fn new(from: Term, id: u64) -> Self {
         let mut block = arinsal_alloc::typed::AllocBlock::new(
             arinsal_alloc::typed::ErtsAlcType::SIG_DATA,
             UNLINK_OP_WORDS,
         )
         .expect("short-lived unlink signal allocation");
-        let op = block.as_mut_ptr().cast::<UnlinkOpData>();
-        // SAFETY: the allocator returned aligned storage for `UNLINK_OP_WORDS`; this writes the
-        // exact `ErtsSigUnlinkOp` header before transferring ownership to the queue node.
-        unsafe {
-            op.write(UnlinkOpData {
-                header: [0; arinsal_term::message::NODE_HEADER_BYTES
-                    / std::mem::size_of::<usize>()],
-                from: from.into(),
-                id,
-            });
-        }
-        let header = block.into_raw();
-        Self { header }.into_signal::<I, O, S>(ack)
+        raw::init_unlink_op(&mut block, from, id);
+        Self { block }
     }
 
     /// Take an unlink operation from its popped queue node and its decoded tag.
     pub(crate) fn take_signal<S: arinsal_term::message::SignalHost>(
         signal: arinsal_sched::OwnedSignal<S>,
         tag: usize,
-    ) -> Option<(Self, arinsal_sched::Pid, u64, bool)> {
+    ) -> Option<(Self, Term, u64, bool)> {
         let ack = match sigtag::op(tag) {
             sigtag::OP_UNLINK if sigtag::is_host(tag) => false,
             sigtag::OP_UNLINK_ACK if sigtag::is_host(tag) => true,
             _ => return None,
         };
         let header = signal.into_raw().cast::<u8>();
-        let op = Self { header };
-        let (from, id) = op.read_fields();
+        let op = Self {
+            block: raw::take_unlink_block(header),
+        };
+        let (from, id) = op.fields();
         Some((op, from, id, ack))
     }
 
     /// Forward the same operation allocation as the unlink acknowledgement.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_unlink_ack), OTP-29.1.1.
     pub(crate) fn into_ack_signal<I: MonitorDataPart, O: MonitorDataPart, S>(
-        self,
-        from: arinsal_sched::Pid,
+        mut self,
+        from: Term,
     ) -> arinsal_sched::OwnedSignal<S>
     where
         S: HalfSignal<I, O>,
     {
-        raw::set_unlink_from(self.header, from.into());
+        self.set_from(from);
         self.into_signal::<I, O, S>(true)
     }
 
-    fn into_signal<I: MonitorDataPart, O: MonitorDataPart, S>(
+    /// Queue the same allocation as the unlink request or acknowledgment.
+    pub(crate) fn into_signal<I: MonitorDataPart, O: MonitorDataPart, S>(
         self,
         ack: bool,
     ) -> arinsal_sched::OwnedSignal<S>
     where
         S: HalfSignal<I, O>,
     {
-        let header = self.header;
-        std::mem::forget(self);
+        let (from, _) = self.fields();
+        let header = self.block.into_raw();
         let op = if ack {
             sigtag::OP_UNLINK_ACK
         } else {
             sigtag::OP_UNLINK
         };
-        arinsal_sched::OwnedSignal::host_node(
-            header,
-            sigtag::make_tag(op, sigtag::TYPE_UNDEFINED, 0),
-        )
+        let ty = if from.is_port() {
+            sigtag::TYPE_LNK_PORT
+        } else {
+            sigtag::TYPE_LNK_PROC
+        };
+        arinsal_sched::OwnedSignal::host_node(header, sigtag::make_tag(op, ty, 0))
     }
 
     /// The signal of a queued unlink operation of `tag` sent by `from`, made when it is taken
@@ -1267,7 +1254,7 @@ impl UnlinkOp {
     ///
     /// # Safety
     ///
-    /// `header` must point to the live allocation passed to [`Self::signal`] and must be taken
+    /// `header` must point to the live allocation passed to [`Self::into_signal`] and must be taken
     /// only once after its queue ownership ends.
     pub(crate) unsafe fn take_host<I: MonitorDataPart, O: MonitorDataPart, S>(
         tag: usize,
@@ -1276,28 +1263,22 @@ impl UnlinkOp {
     where
         S: HalfSignal<I, O>,
     {
-        let op = Self { header };
-        let (from, id) = op.read_fields();
+        let op = Self {
+            block: raw::take_unlink_block(header),
+        };
+        let (from, id) = op.fields();
         drop(op);
         S::from_unlink_signal(from, id, sigtag::op(tag) == sigtag::OP_UNLINK_ACK)
     }
 
-    fn read_fields(&self) -> (arinsal_sched::Pid, u64) {
-        let (from, id) = raw::unlink_fields(self.header);
-        (arinsal_sched::Pid::from_internal(from), id)
+    /// Sending endpoint and id of the unlink operation.
+    pub(crate) fn fields(&self) -> (Term, u64) {
+        raw::unlink_fields(self.block.as_ptr().cast())
     }
-}
 
-impl Drop for UnlinkOp {
-    fn drop(&mut self) {
-        // SAFETY: this allocation was transferred by `AllocBlock::into_raw` and is unique here.
-        drop(unsafe {
-            arinsal_alloc::typed::AllocBlock::from_raw(
-                self.header,
-                arinsal_alloc::typed::ErtsAlcType::SIG_DATA,
-                UNLINK_OP_WORDS,
-            )
-        });
+    /// Set the sending endpoint when forwarding the operation as an acknowledgment.
+    pub(crate) fn set_from(&mut self, from: Term) {
+        self.block.as_mut_slice()[UNLINK_OP_WORDS - 2] = from.word();
     }
 }
 
@@ -1361,7 +1342,8 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorData<I, O, S> {
 
     /// The originating pid in the target half, until it becomes a monitor-down signal.
     pub(crate) fn origin_id(&self) -> Term {
-        // SAFETY: `other` is written when the halves are created and never changes.
+        // SAFETY: the pending monitor still owns the target half. Its `other` is only
+        // changed once that half leaves the target as a DOWN.
         unsafe { (*self.target.get()).other }
     }
 
@@ -1380,23 +1362,18 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorData<I, O, S> {
         Self::half_signal_with_tag(this, op, None)
     }
 
-    /// Queue the target half as the immediate `noproc` monitor-down signal.
+    /// Queue the target half as an immediate monitor-down signal.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down), OTP-29.1.1.
     pub(crate) fn half_down_signal(
         this: Monitor<I, O, S>,
         reason: Term,
-    ) -> Result<arinsal_term::message::OwnedSignal<S>, Monitor<I, O, S>>
+    ) -> arinsal_term::message::OwnedSignal<S>
     where
         S: HalfSignal<I, O>,
     {
-        if !this.view().is_target() {
-            return Err(this);
-        }
-        Ok(Self::half_signal_with_tag(
-            this,
-            sigtag::OP_MONITOR_DOWN,
-            Some(reason),
-        ))
+        debug_assert!(this.view().is_target());
+        debug_assert!(!reason.is_pointer());
+        Self::half_signal_with_tag(this, sigtag::OP_MONITOR_DOWN, Some(reason))
     }
 
     /// The handle is the only owner of its half (erts: the `ErtsMonitor` is either in a tree,
@@ -1679,6 +1656,18 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
         }
     }
 
+    /// Reach the origin of a DOWN from its target half while holding the origin process MAIN.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_incoming,
+    // ERTS_SIG_Q_OP_MONITOR_DOWN), OTP-29.1.1.
+    pub(crate) fn down_origin(&self) -> Option<MonitorRef<'_, I, O, S>> {
+        debug_assert!(self.view().is_target());
+        let node = MonitorData::<I, O, S>::node_of(self._data.as_ptr(), false);
+        (node_flags(node) & node_flag::IN_TABLE != 0).then_some(MonitorRef {
+            node,
+            _monitor: PhantomData,
+        })
+    }
+
     /// The origin pid stored in the target node, used to validate its signal sender.
     pub(crate) fn origin_id(&self) -> Term {
         MonitorData::<I, O, S>::from_node(self.node).origin_id()
@@ -1857,6 +1846,12 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorMut<'a, I, O, S> {
         set_node_flags(self.node, (node_flags(self.node) | set) & !clear);
     }
 
+    /// Replace `other.item` while the process owns this half under MAIN.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_dist_spawn_reply), OTP-29.1.1.
+    pub(crate) fn set_other_item(&mut self, item: Term) {
+        raw::set_other(self.node, item);
+    }
+
     /// The shared monitor data of this half.
     pub(crate) fn info(&self) -> &I {
         &MonitorData::<I, O, S>::from_node(self.node).info
@@ -1870,6 +1865,19 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorMut<'a, I, O, S> {
 }
 
 impl<I: MonitorDataPart, O: MonitorDataPart, S> MonLnkTree<Monitor<I, O, S>> {
+    /// Delete the origin identified by an immediate DOWN under the receiver's MAIN lock.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_incoming,
+    // ERTS_SIG_Q_OP_MONITOR_DOWN), OTP-29.1.1.
+    pub(crate) fn remove_down_origin(&mut self, target: &Monitor<I, O, S>) -> Monitor<I, O, S> {
+        let node = target.down_origin().expect("active DOWN origin").node;
+        self.delete_node(node);
+        set_node_flags(node, node_flags(node) & !node_flag::IN_TABLE);
+        Monitor::from_node(ContainedNode {
+            node,
+            _handle: PhantomData,
+        })
+    }
+
     /// Look up, check the demonitor flags, and delete the found origin half as `bif.c` does.
     // Port of erts/emulator/beam/bif.c:437 (`demonitor`) and erl_monitor_link.c
     // (`erts_monitor_tree_lookup`, `erts_monitor_tree_delete`), OTP-29.1.1.
@@ -2778,7 +2786,7 @@ mod tests {
             unreachable!("monitor tests do not materialize link signals")
         }
 
-        fn from_unlink_signal(_: arinsal_sched::Pid, _: u64, _: bool) -> Self {
+        fn from_unlink_signal(_: Term, _: u64, _: bool) -> Self {
             unreachable!("monitor tests do not materialize unlink signals")
         }
     }

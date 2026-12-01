@@ -197,24 +197,6 @@ impl HeapFrag {
         self.store(USED_SIZE, used as u64);
     }
 
-    /// The `alloc_size` words of the fragment.
-    ///
-    /// Contract: the caller holds the list the fragment is on exclusively for `'a`.
-    #[inline]
-    pub(crate) fn words_mut<'a>(self) -> &'a mut [u64] {
-        // SAFETY: the block holds `alloc_size` words after the header, owned by the caller.
-        unsafe { std::slice::from_raw_parts_mut(self.mem(), self.alloc_size()) }
-    }
-
-    /// The `alloc_size` words of the fragment.
-    ///
-    /// Contract: the fragment stays live for `'a`.
-    #[inline]
-    pub(crate) fn words<'a>(self) -> &'a [u64] {
-        // SAFETY: the block holds `alloc_size` words after the header.
-        unsafe { std::slice::from_raw_parts(self.mem(), self.alloc_size()) }
-    }
-
     /// Whether the fragment has off-heap objects of its own (`bp->off_heap.first`).
     #[inline]
     pub(crate) fn has_off_heap(self) -> bool {

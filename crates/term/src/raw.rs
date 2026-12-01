@@ -464,6 +464,15 @@ pub(crate) fn store(address: usize, value: u64) {
     unsafe { *(address as *mut u64) = value }
 }
 
+/// Write `CONS(hp, car, cdr)` to two words reserved by the caller.
+// Port of erts/emulator/beam/erl_term.h:240-241 (CONS), OTP-29.1.1.
+#[inline(always)]
+pub fn cons_at(hp: *mut u64, car: Term, cdr: Term) -> Term {
+    store(hp as usize, car.bits());
+    store(hp.wrapping_add(1) as usize, cdr.bits());
+    Term::from_ptr(hp, 1)
+}
+
 /// `bp->next` of a message-owned heap fragment.
 #[inline(always)]
 pub(crate) fn message_fragment_next(
@@ -932,28 +941,26 @@ impl ProperList<'_> {
     /// Copies the validated list into a tuple using its list terminator as the loop condition.
     ///
     /// The list's heap area must remain live and unmoved through the allocation and copy.
-    // Port of erts/emulator/beam/bif.c:3789-3808 (list_to_tuple_1), OTP-29.1.1.
+    // Port of erts/emulator/beam/bif.c:3789-3814 (list_to_tuple_1), OTP-29.1.1.
     #[inline(always)]
     pub fn to_tuple<H: HeapAlloc + ?Sized>(self, heap: &mut H) -> Result<Term, TermError> {
-        if self.len == 0 {
-            return Ok(crate::global_empty_tuple());
-        }
         if self.len > (1 << 24) - 1 {
             return Err(TermError::SystemLimit);
         }
+        if self.len == 0 {
+            return Ok(crate::global_empty_tuple());
+        }
         let start = heap.alloc_halloc(self.len + 1);
+        let tuple = Term::from_ptr(start, 2);
         store(start as usize, (self.len as u64) << 6 | ARITY);
         let mut source = self.term;
         let mut dst = start.wrapping_add(1) as usize;
-        // The proof guarantees every value in this chain is a list cell or the final nil;
-        // erts tests only the list tag bit in its copy loop.
-        while source.0 & 2 == 0 {
-            store(dst, read_tagged(source.0, -1));
+        while let Some(cons) = Cons::list_val(source) {
+            store(dst, cons.head().bits());
             dst = dst.wrapping_add(8);
-            source = Term(read_tagged(source.0, 7));
+            source = cons.tail();
         }
-        debug_assert_eq!(source, Term::NIL);
-        Ok(Term::from_ptr(start, 2))
+        Ok(tuple)
     }
 }
 
@@ -999,6 +1006,27 @@ impl Tuple<'_> {
     #[inline(always)]
     pub fn term(self) -> Term {
         Term(self.word)
+    }
+
+    /// Convert the tuple to a list in one process-heap reservation.
+    // Port of erts/emulator/beam/bif.c:3762-3786 (tuple_to_list_1), OTP-29.1.1.
+    #[inline(always)]
+    pub fn to_list(self, heap: &mut ProcessHeap) -> Term {
+        let mut n = self.arity;
+        let mut hp = heap.alloc_halloc(2 * n);
+        let tupleptr = self.word.wrapping_add(6) as *const u64;
+        let mut list = Term::NIL;
+
+        // SAFETY: the validated header gives n live tuple elements, and HAlloc reserves
+        // two writable words for each one without moving the tuple.
+        unsafe {
+            while n != 0 {
+                n -= 1;
+                list = cons_at(hp, Term(*tupleptr.add(n)), list);
+                hp = hp.add(2);
+            }
+        }
+        list
     }
 
     /// Copy a temporary tuple to `heap`, replace one element, and release it after the callback.
@@ -1217,12 +1245,8 @@ pub fn erts_bin_bytes_to_list(
         if bitoffs == 0 {
             while size != 0 {
                 size -= 1;
-                previous = crate::heap::cons_at(
-                    hp,
-                    Term::make_small(i64::from(*bytes.add(size))),
-                    previous,
-                );
-                hp = hp.wrapping_add(2);
+                previous = cons_at(hp, Term::make_small(i64::from(*bytes.add(size))), previous);
+                hp = hp.add(2);
             }
         } else {
             let mut next = *bytes.add(size);
@@ -1232,8 +1256,8 @@ pub fn erts_bin_bytes_to_list(
                 next = *bytes.add(size);
                 let byte =
                     ((u32::from(present) >> (8 - bitoffs)) | (u32::from(next) << bitoffs)) & 255;
-                previous = crate::heap::cons_at(hp, Term::make_small(i64::from(byte)), previous);
-                hp = hp.wrapping_add(2);
+                previous = cons_at(hp, Term::make_small(i64::from(byte)), previous);
+                hp = hp.add(2);
             }
         }
     }
@@ -1245,9 +1269,11 @@ mod bin_bytes_to_list_tests {
     use super::Cons;
     use super::erts_bin_bytes_to_list;
     use crate::{HeapAlloc, Term, VecHeap};
+    use similar_asserts::assert_eq;
 
     #[test]
     fn aligned_bytes_become_a_list_backwards() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         crate::init_global_literals();
         let mut heap = VecHeap::new();
         let hp = heap.alloc(6).expect("test heap");

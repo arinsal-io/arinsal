@@ -47,7 +47,7 @@ pub(crate) fn bif_reds_left(process: &crate::Process) -> usize {
 /// `BUMP_REDS(p, reds)`.
 // Port of erts/emulator/beam/bif.h (BUMP_REDS), OTP-29.1.1.
 #[inline(always)]
-fn bump_reds(process: &mut crate::Process, reds: usize) {
+pub(super) fn bump_reds(process: &mut crate::Process, reds: usize) {
     process.heap.abi.fcalls = process.heap.abi.fcalls.wrapping_sub(reds as i32).max(0);
 }
 

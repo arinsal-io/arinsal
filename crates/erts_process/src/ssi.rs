@@ -7,7 +7,7 @@
 // (erts_sched_finish_poke), OTP-29.1.1.
 
 use std::sync::atomic::AtomicPtr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering, fence};
 use std::time::Instant;
 
 use crate::erl_poll::ErtsPollThread;
@@ -118,6 +118,19 @@ pub fn set_aux_work_flags_wakeup_relb(ssi: &ErtsSchedulerSleepInfo, flags: u32) 
     if ssi.aux_work.fetch_or(flags, Ordering::Release) & flags != flags {
         erts_sched_poke(ssi);
     }
+}
+
+/// Clear the work flags before inspecting the queue or resource they protect.
+// Port of erts/emulator/beam/erl_process.c (unset_aux_work_flags_mb), OTP-29.1.1.
+#[inline]
+pub fn unset_aux_work_flags_mb(ssi: &ErtsSchedulerSleepInfo, flags: u32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        ssi.aux_work.fetch_and(!flags, Ordering::Release);
+        fence(Ordering::SeqCst);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    ssi.aux_work.fetch_and(!flags, Ordering::SeqCst);
 }
 
 /// `ETHR_SPIN_BODY`: `pause` on x86, a compiler barrier on AArch64.
@@ -431,16 +444,16 @@ pub fn ssi_wake(ssi: &ErtsSchedulerSleepInfo) {
 /// `erts_sched_poke`: wake the thread only if it sleeps, leaving WAITING as it is.
 #[inline]
 pub fn erts_sched_poke(ssi: &ErtsSchedulerSleepInfo) {
-    std::sync::atomic::fence(Ordering::SeqCst);
+    fence(Ordering::SeqCst);
     if ssi.flags.load(Ordering::Relaxed) & ERTS_SSI_FLG_SLEEPING != 0 {
-        let flags = ssi.flags.fetch_and(!ERTS_SSI_FLGS_SLEEP, Ordering::SeqCst);
+        let flags = ssi.flags.fetch_and(!ERTS_SSI_FLGS_SLEEP, Ordering::Relaxed);
         erts_sched_finish_poke(ssi, flags);
     }
 }
 
 /// `thr_prgr_prep_wait`.
 pub(crate) fn thr_prgr_prep_wait(ssi: &ErtsSchedulerSleepInfo) {
-    ssi.flags.fetch_or(ERTS_SSI_FLG_SLEEPING, Ordering::SeqCst);
+    ssi.flags.fetch_or(ERTS_SSI_FLG_SLEEPING, Ordering::Acquire);
 }
 
 /// `thr_prgr_wait`.
@@ -451,7 +464,7 @@ pub(crate) fn thr_prgr_wait(ssi: &ErtsSchedulerSleepInfo) {
         let nflgs = xflgs | ERTS_SSI_FLG_TSE_SLEEPING;
         match ssi
             .flags
-            .compare_exchange(xflgs, nflgs, Ordering::SeqCst, Ordering::SeqCst)
+            .compare_exchange(xflgs, nflgs, Ordering::Acquire, Ordering::Acquire)
         {
             Ok(_) => {
                 ssi.event.wait();

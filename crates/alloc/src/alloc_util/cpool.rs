@@ -793,13 +793,13 @@ impl AllctrState {
             }
         }
 
-        // Finally search the shared pool and try employ foreign carriers.
-        let pool = Arc::clone(self.cpool.as_ref().expect("carrier pool enabled"));
-        let sentinel = pool.sentinel_ref();
+        // Port of erl_alloc_util.c (cpool_fetch): read the sentinel from the allocator's pool.
+        // The allocator keeps the pool alive throughout the search.
+        let sentinel = self.pool().sentinel_ref();
         // No pooled carrier seen above: start at the sentinel, but begin by passing one element
         // before trying to fetch. This in order to avoid contention with threads inserting.
         let cpool_entrance = cpool_entrance
-            .unwrap_or_else(|| sentinel.link(cpool_aint2cpd(cpool_read(&pool.sentinel.prev))));
+            .unwrap_or_else(|| sentinel.link(cpool_aint2cpd(cpool_read(sentinel.word(CPD_PREV)))));
         if cpool_entrance != sentinel {
             let mut cpdp = cpool_entrance;
             let mut seen_sentinel = false;
@@ -878,9 +878,8 @@ impl AllctrState {
         None
     }
 
-    /// Frees a block this instance gave out, or sends it to the instance that owns its carrier
-    /// now: a carrier with blocks still on this instance's fix lists may have been fetched by
-    /// another instance. `info` is the block's queue info word (`type` / `flags`).
+    /// Frees a delayed ordinary block or a block popped by fix shrink, or sends it
+    /// to the current owner of its carrier. `info` carries the queue type and flags.
     ///
     /// Port of dealloc_block, erl_alloc_util.c, OTP-29.1.1.
     pub(crate) fn dealloc_block(
@@ -888,8 +887,11 @@ impl AllctrState {
         allocation: Allocation,
         info: usize,
     ) -> Result<bool, AllocError> {
-        if !self.cpool_enabled() {
-            self.free(allocation)?;
+        let header = WordView::new(allocation.id() as *mut u64, 1)
+            .atomic_load(0, Ordering::Relaxed)
+            .expect("live block header") as usize;
+        if is_sbc_blk_hdr(header) || !self.cpool_enabled() {
+            self.free_block(allocation, &mut None)?;
             return Ok(true);
         }
         let mut busy = None;
@@ -899,12 +901,15 @@ impl AllctrState {
             &mut busy,
         );
         if used == self.owner_address() {
-            self.free_busy(allocation, &mut busy)?;
+            self.free_block(allocation, &mut busy)?;
             self.clear_busy_pool_carrier(busy);
             return Ok(true);
         }
         // Carrier migrated; need to redirect block to new owner...
         debug_assert!(busy.is_none());
+        if info & crate::instances::DEALLOC_FLG_REDIRECTED != 0 {
+            self.dec_free_calls();
+        }
         let (owner, tail) = crate::raw::allctr_delayed(used);
         if tail.enqueue(
             allocation.payload_address(),

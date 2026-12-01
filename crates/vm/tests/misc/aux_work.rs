@@ -61,7 +61,43 @@ fn aux_work_allocator_replies_match_erts_shapes() {
 
 const ALLOC_INFO_SOURCE: &str = r#"
     -module(aux_work_alloc_info).
-    -export([dispatch/0, shapes/1]).
+    -export([dispatch/0, shapes/1, mmap_info/0, dynamic_sbct/0, debug_memory/0]).
+
+    dynamic_sbct() ->
+        A = ets_alloc,
+        TooSmall = erlang:system_flag(erts_alloc, {A, sbct, 100}),
+        Changed = erlang:system_flag(erts_alloc, {A, sbct, 8192}),
+        {TooSmall, Changed,
+         [{Ix, proplists:get_value(sbct, proplists:get_value(options, Info))}
+          || {instance, Ix, Info} <- erlang:system_info({allocator, A})]}.
+
+    debug_memory() ->
+        process_flag(scheduler, 1),
+        erts_debug:set_internal_state(available_internal_state, true),
+        Parent = self(),
+        Pid = spawn_opt(fun() ->
+            Bins = [binary:copy(<<1>>, 8192) || _ <- lists:seq(1, 128)],
+            Parent ! ready,
+            receive stop -> Parent ! {done, length(Bins)} end
+        end, [{scheduler, 2}]),
+        receive ready -> ok end,
+        Memory = erts_debug:get_internal_state(memory),
+        Pid ! stop,
+        receive {done, 128} -> ok end,
+        {lists:sort([Key || {Key, _} <- Memory]),
+         proplists:get_value(binary, Memory) >= 128 * 8192}.
+
+    mmap_info() ->
+        {_, _, _, Options} = erlang:system_info(allocator),
+        {erts_mmap, MmapOptions} = lists:keyfind(erts_mmap, 1, Options),
+        {mmap_shape(erlang:system_info({allocator, erts_mmap})),
+         erlang:system_info({allocator_sizes, erts_mmap}),
+         mmap_shape(MmapOptions)}.
+
+    mmap_shape({Key, Value}) -> {Key, mmap_shape(Value)};
+    mmap_shape(Value) when is_list(Value) -> lists:map(fun mmap_shape/1, Value);
+    mmap_shape(Value) when is_integer(Value) -> integer;
+    mmap_shape(Value) -> Value.
 
     dispatch() ->
         process_flag(scheduler, 1),
@@ -100,7 +136,7 @@ const ALLOC_INFO_SOURCE: &str = r#"
     %% ALLOC-FIX-TYPES-1 is the only exception to comparing all section keys.
     deferred(fix_alloc, true) ->
         [receive_marker_block, nsched_magic_ref_entry, nsched_pid_ref_entry,
-         process_signal_queue_buffers, driver_select_data_state, enif_select_data_state];
+         driver_select_data_state, enif_select_data_state];
     deferred(_, _) -> [].
 
     instances(_A, false, _) -> false;
@@ -144,6 +180,35 @@ fn aux_work_allocator_full_info_shapes_match_erts() {
         &[OwnedTerm::Atom("true".into())],
         &[arinsal_term::Term::atom(arinsal_term::atoms::FALSE)],
     );
+}
+
+#[test]
+fn system_info_allocator_mmap_reply_shapes_match_erts() {
+    alloc_info_differential("mmap_info", &[], &[]);
+}
+
+#[test]
+fn aux_work_allocator_dynamic_sbct_matches_erts() {
+    alloc_info_differential("dynamic_sbct", &[], &[]);
+}
+
+#[test]
+fn aux_work_allocator_debug_memory_matches_erts() {
+    alloc_info_differential("debug_memory", &[], &[]);
+}
+
+#[test]
+fn aux_work_allocator_replies_include_dirty_allocator_instances() {
+    let flags = ["+S", "2:2", "+SDcpu", "1", "+Mdai", "2"];
+    let reference = RefErl::start_with_erl_args(&flags).expect("start OTP reference node");
+    let module = "aux_work_alloc_info";
+    let beam = reference
+        .compile_named(module, ALLOC_INFO_SOURCE, &[])
+        .unwrap();
+    reference.load(module, &beam).unwrap();
+    let expected = reference.call(module, "dispatch", &[]);
+    let actual = crate::common::peer_eval(&flags, &[&beam], "aux_work_alloc_info:dispatch()");
+    assert_eq!(expected, CallResult::Ok(actual));
 }
 
 fn alloc_info_differential(function: &str, erl_args: &[OwnedTerm], args: &[arinsal_term::Term]) {

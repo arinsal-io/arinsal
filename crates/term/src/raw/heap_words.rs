@@ -1,29 +1,55 @@
-use crate::heap::WordBlock;
+// Port of erts/emulator/beam/erl_process.h (ERTS_HEAP_ALLOC, ERTS_HEAP_REALLOC,
+// ERTS_HEAP_FREE) and erl_gc.c (copy_erlang_stack, resize_new_heap), OTP-29.1.1.
+use arinsal_alloc::typed::{
+    ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc, erts_realloc_enomem,
+};
+use std::ptr::NonNull;
 
-/// View the cached heap words of `c_p` through the dirty shadow process.
-// Port of erts/emulator/beam/erl_nfunc_sched.h (erts_cache_dirty_shadow_proc), OTP-29.1.1.
-pub(crate) fn borrowed_words(block: &WordBlock) -> &[u64] {
-    debug_assert!(block.borrowed);
-    if block.ptr.is_null() {
-        return &[];
-    }
-    let len = arinsal_alloc::typed::AllocBlock::heap_user_len(block.ptr);
-    // SAFETY: `borrow` copies the pointer of the live process heap block. The real process
-    // remains referenced until the dirty job returns, and its main lock is released while the
-    // shadow owns heap access. The caller holds the borrowed block and uses only its address
-    // until the lock is reacquired and the view is flushed.
-    unsafe { std::slice::from_raw_parts(block.ptr.cast_const(), len) }
+/// Allocate the process's uninitialized Eterms from the scheduler's typed allocator.
+#[inline]
+pub(crate) fn heap_alloc(allocation_type: ErtsAlcType, words: usize) -> *mut u64 {
+    let bytes = words.checked_mul(size_of::<u64>()).expect("heap size fits");
+    erts_alloc_fnf(allocation_type, bytes)
+        .unwrap_or_else(|_| erts_alloc_enomem(allocation_type, bytes))
+        .cast()
+        .as_ptr()
 }
 
-/// Mutable view of the cached heap words of `c_p` through the dirty shadow process.
-// Port of erts/emulator/beam/erl_nfunc_sched.h (erts_cache_dirty_shadow_proc), OTP-29.1.1.
-pub(crate) fn borrowed_words_mut(block: &mut WordBlock) -> &mut [u64] {
-    debug_assert!(block.borrowed);
-    if block.ptr.is_null() {
-        return &mut [];
+/// Resize the live young heap, whose size comes from `p->heap_sz`.
+#[inline]
+pub(crate) fn heap_realloc(base: *mut u64, old_words: usize, new_words: usize) -> *mut u64 {
+    let base = NonNull::new(base).expect("resize_new_heap has a heap");
+    let old_bytes = old_words * size_of::<u64>();
+    let new_bytes = new_words
+        .checked_mul(size_of::<u64>())
+        .expect("heap size fits");
+    erts_realloc(ErtsAlcType::HEAP, base.cast(), old_bytes, new_bytes)
+        .unwrap_or_else(|_| erts_realloc_enomem(ErtsAlcType::HEAP, new_bytes))
+        .cast()
+        .as_ptr()
+}
+
+/// Return an owned heap to its typed allocator.
+#[inline]
+pub(crate) fn heap_free(allocation_type: ErtsAlcType, base: *mut u64) {
+    if let Some(base) = NonNull::new(base) {
+        erts_free(allocation_type, base.cast());
     }
-    let len = arinsal_alloc::typed::AllocBlock::heap_user_len(block.ptr);
-    // SAFETY: the dirty shadow process is the only process allowed to mutate this block while
-    // the real process's main lock is released; `block` is the sole mutable view held here.
-    unsafe { std::slice::from_raw_parts_mut(block.ptr, len) }
+}
+
+/// Slide the initialized stack within the heap allocation, allowing overlap.
+pub(crate) fn move_stack(source: *const u64, dest: *mut u64, words: usize) {
+    // SAFETY: resize_new_heap keeps the stack inside the heap both before and after the
+    // move. The process owns the allocation exclusively and ptr::copy allows overlap.
+    unsafe { std::ptr::copy(source, dest, words) }
+}
+
+/// Return just the live stack suffix: the rest of the block can be uninitialized.
+pub(crate) fn stack_words(heap: &crate::ProcessHeap) -> &[u64] {
+    let words = heap.stack_words();
+    if words == 0 {
+        return &[];
+    }
+    // SAFETY: stop..hend is the live, initialized stack of the borrowed process heap.
+    unsafe { std::slice::from_raw_parts(heap.abi.stop, words) }
 }

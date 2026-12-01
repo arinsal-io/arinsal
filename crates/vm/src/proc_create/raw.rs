@@ -243,7 +243,6 @@ pub(crate) fn initialize_spawned<'a>(
     runtime: &'static crate::process::Runtime,
     x_registers: usize,
     heap_words: usize,
-    alloc_ix: Option<usize>,
     min_heap: usize,
     min_vheap: u64,
 ) -> &'a mut Process {
@@ -271,7 +270,6 @@ pub(crate) fn initialize_spawned<'a>(
         // the first field written.
         std::ptr::addr_of_mut!((*process).heap).write(ProcessHeap::spawned_at(
             heap_words,
-            alloc_ix,
             min_heap,
             min_vheap,
             crate::process::CONTEXT_REDS,

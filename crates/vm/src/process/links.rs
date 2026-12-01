@@ -5,13 +5,45 @@ use arinsal_term::message::sigtag;
 
 // Uncaught errors leave `{Reason, Stack}` so links and monitors match erts.
 // boot_loop2: OTP sends that pair; other raised classes send the reason alone.
-/// The origin entry of a port monitor, as needed to build its `'DOWN'` message.
-enum PortObject {
-    Local(Option<Term>, Option<arinsal_term::Atom>),
-    Dist(arinsal_etf::OwnedTerm),
-}
-
 impl Process {
+    /// Convert an immediate DOWN using the live origin in the same monitor allocation.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_incoming,
+    // ERTS_SIG_Q_OP_MONITOR_DOWN), OTP-29.1.1.
+    pub(super) fn handle_monitor_down_half(
+        &mut self,
+        ctx: &mut RunCtx<'_, crate::Process>,
+        next: SaveField,
+        target: crate::proc_create::ProcessMonitor,
+        traced: bool,
+    ) -> i32 {
+        let Some(origin) = target.down_origin() else {
+            return 0;
+        };
+        let reason = target.view().other();
+        let sender = match origin.kind() {
+            crate::monitor_link::node_type::MONITOR_DIST_PROC
+            | crate::monitor_link::node_type::MONITOR_DIST_PORT => {
+                origin.info().dist_target().map_or_else(
+                    || crate::atom_cache::put(crate::node_tables::this_node().0),
+                    |remote| Term::atom(arinsal_term::Atom(remote.dist.nodename)),
+                )
+            }
+            _ if origin.other() == Term::atom(arinsal_term::atoms::UNDEFINED) => {
+                Term::atom(arinsal_term::atoms::SYSTEM)
+            }
+            _ => origin.other(),
+        };
+        let (cost, priority) =
+            self.convert_to_down_message(ctx, next, sender, origin, reason, traced);
+        let origin = self.monitors.remove_down_origin(&target);
+        crate::signals::finish_origin_monitor_down(self, &origin);
+        if priority {
+            self.prio_item_deleted(crate::receive::PrioItemType::Monitor);
+        }
+        crate::proc_create::ProcessMonitor::release_both(origin, target);
+        cost
+    }
+
     /// Insert the target half a monitor signal carries (erl_proc_sig_queue.c
     /// erts_proc_sig_handle_incoming, ERTS_SIG_Q_OP_MONITOR): a remote origin's half goes into
     /// the monitor tree, a local one into the `ERTS_P_LT_MONITORS` list; or the
@@ -128,12 +160,7 @@ impl Process {
                 let (op, from, _, ack) = crate::monitor_link::UnlinkOp::take_signal(signal, tag)
                     .expect("host unlink node has an unlink operation");
                 if !ack {
-                    let ack = op.into_ack_signal::<
-                        crate::proc_create::MonitorInfo,
-                        crate::proc_create::OriginMonitor,
-                        Event<Message>,
-                    >(ctx.pid());
-                    let _ = ctx.signal_node(from, ack, sigtag::OP_UNLINK_ACK);
+                    self.reply_unlink(ctx, from, op);
                 }
                 continue;
             }
@@ -164,7 +191,13 @@ impl Process {
                         );
                     } else {
                         let origin = Pid::from_internal(half.view().other());
-                        let _ = ctx.signal(origin, Signal::MonitorDownHalf { half });
+                        let _ = ctx.signal(
+                            origin,
+                            Signal::MonitorDownHalf {
+                                half,
+                                reason: Term::atom(arinsal_term::atoms::NOPROC),
+                            },
+                        );
                     }
                 }
                 Payload::Signal(Signal::MonitorOpaque { shared, .. }) => {
@@ -275,38 +308,63 @@ impl Process {
 impl Process {
     /// Queues a DOWN message the sender built, if the origin monitor is still active.
     /// Port of erts/emulator/beam/erl_proc_sig_queue.c:6355 (ERTS_SIG_Q_OP_MONITOR_DOWN).
-    pub(super) fn deliver_monitor_down_message(
+    pub(super) fn convert_prepared_down_message(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
         next: SaveField,
-        from: Term,
-        reference: u64,
-        message: Message,
+        signal: MessageNodePtr,
         traced: bool,
-    ) {
-        let origin = crate::signals::take_origin_monitor_down(self, reference);
-        let active = origin.is_some();
-        let priority = origin
-            .as_ref()
-            .is_some_and(|origin| origin.view().prio_ml());
-        // erl_proc_sig_queue.c (ERTS_SIG_Q_OP_MONITOR_DOWN): a monitor of a remote process
-        // takes its target half out of the connection (erts_monitor_dist_delete).
-        if let Some(origin) = origin
-            && origin.view().info().dist_target().is_some()
-        {
+    ) -> i32 {
+        let data = self.inbox.entries.with_signal_at(next, |_, fragment| {
+            super::message::exit_signal_data(fragment)
+        });
+        let reference = crate::signals::ref_id(data.reference).expect("a DOWN reference");
+        let Some(origin) = self.monitors.get(reference) else {
+            drop(self.sig_cont_mut().remove_nm_sig(signal, None));
+            return 0;
+        };
+        if origin.kind() == crate::monitor_link::node_type::MONITOR_ALIAS {
+            drop(self.sig_cont_mut().remove_nm_sig(signal, None));
+            return 0;
+        }
+        let priority = origin.prio_ml();
+        let tagged = origin.flags() & crate::monitor_link::node_flag::TAG != 0;
+        self.inbox.entries.with_signal_at(next, |event, _| {
+            queued_mut(event).term = data.message;
+        });
+        let (field, cnt) = self.convert_prepared_exit_signal(ctx, next, signal, priority, traced);
+        Self::erts_proc_notify_new_message(ctx);
+        if tagged {
+            let (tag, buffer) = self
+                .monitors
+                .get(reference)
+                .expect("the origin remains active under MAIN")
+                .info()
+                .take_down_tag();
+            // Port of erl_proc_sig_queue.c:6414-6426, OTP-29.1.1. Priority receive
+            // markers and tracing inspect the original DOWN tuple before this store.
+            self.inbox.entries.with_signal_at(field, |_, fragment| {
+                let mut fragment = fragment.expect("prepared DOWN fragment");
+                if let Some(buffer) = buffer {
+                    fragment.attach_message_buffer(buffer);
+                }
+                fragment.set_down_tag(tag);
+            });
+        }
+        let origin = self
+            .monitors
+            .remove(reference)
+            .expect("the origin remains active under MAIN");
+        crate::signals::finish_origin_monitor_down(self, &origin);
+        if origin.view().info().dist_target().is_some() {
             crate::dist::release_origin(origin);
         }
-        if !active {
-            return;
-        }
-        // erl_proc_sig_queue.c:4818 (convert_prepared_down_message): the prepared message
-        // keeps its data.
-        self.push_converted_message(ctx, next, from, message, priority, traced);
         if priority {
             // erl_proc_sig_queue.c:6496-6504: deleted after the message is inserted, so the
             // prio queue is still installed for it.
             self.prio_item_deleted(crate::receive::PrioItemType::Monitor);
         }
+        cnt + i32::from(!priority)
     }
 
     /// Convert a monitor exit with an immediate reason, or with one already kept with this
@@ -322,7 +380,6 @@ impl Process {
         reason: Term,
         traced: bool,
     ) {
-        let state = ctx.proc_state().load(Ordering::Acquire);
         #[cfg(feature = "pf-mem-counters")]
         {
             let count = PF_MONITOR_DOWN.fetch_add(1, Ordering::Relaxed) + 1;
@@ -345,135 +402,121 @@ impl Process {
         {
             return;
         }
-        let entry = crate::signals::take_origin_monitor_down(self, reference);
-        let active = entry.is_some();
-        let priority = entry.as_ref().is_some_and(|entry| entry.view().prio_ml());
-        if !active {
+        let Some(entry) = crate::signals::take_origin_monitor_down(self, reference) else {
             return;
+        };
+        let origin = entry.view();
+        let sender = from.unwrap_or_else(|| origin.other());
+        let (_, priority) = self.convert_to_down_message(ctx, next, sender, origin, reason, traced);
+        if origin.info().dist_target().is_some() {
+            crate::dist::release_origin(entry);
         }
-        let sender = from.unwrap_or_else(|| entry.as_ref().expect("active monitor").view().other());
-        if let Some(entry) = entry.as_ref()
-            && entry.view().spawn_pending()
-        {
+        if priority {
+            self.prio_item_deleted(crate::receive::PrioItemType::Monitor);
+        }
+    }
+
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (convert_to_down_message), OTP-29.1.1.
+    fn convert_to_down_message(
+        &mut self,
+        ctx: &mut RunCtx<'_, crate::Process>,
+        next: SaveField,
+        sender: Term,
+        origin: crate::monitor_link::MonitorRef<
+            '_,
+            crate::proc_create::MonitorInfo,
+            crate::proc_create::OriginMonitor,
+            Event<Message>,
+        >,
+        reason: Term,
+        traced: bool,
+    ) -> (i32, bool) {
+        let state = ctx.proc_state().load(Ordering::Acquire);
+        let reference = origin.reference();
+        let priority = origin.prio_ml();
+        if origin.spawn_pending() {
             // Port of erts/emulator/beam/erl_proc_sig_queue.c:4864-4900
             // (convert_to_down_message, ERTS_ML_FLG_SPAWN_PENDING), OTP-29.1.1: the
             // connection of a pending spawn request broke; the signal becomes the
             // `{Tag, Ref, error, Reason}` spawn reply unless the operation was abandoned or
             // error messages are off. The target half already left the connection.
             use crate::monitor_link::node_flag;
-            if entry.view().flags() & (node_flag::SPAWN_ABANDONED | node_flag::SPAWN_NO_EMSG) != 0 {
-                return;
+            if origin.flags() & (node_flag::SPAWN_ABANDONED | node_flag::SPAWN_NO_EMSG) != 0 {
+                return (1, false);
             }
-            let message = crate::dist::spawn_down_message(
-                self,
-                state,
-                entry.view().info(),
-                reference,
+            let message =
+                crate::dist::spawn_down_message(self, state, origin.info(), reference, reason);
+            self.push_converted_message(
+                ctx,
+                next,
+                Term::atom(arinsal_term::atoms::UNDEFINED),
+                message,
+                false,
+                traced,
+            );
+            return (8, priority);
+        }
+        use crate::monitor_link::node_type::{MONITOR_DIST_PORT, MONITOR_PORT};
+        let from_type = if matches!(origin.kind(), MONITOR_PORT | MONITOR_DIST_PORT) {
+            arinsal_term::atoms::PORT
+        } else {
+            arinsal_term::atoms::PROCESS
+        };
+        let from_type = Term::atom(from_type);
+        let info = origin.info();
+        let creator = origin.reference_creator();
+        let mut named = [0; 3];
+        let mut external_port = arinsal_term::VecHeap::new();
+        let from = if let Some(name) = info.name_term() {
+            let node = info.dist_target().map_or_else(
+                || crate::atom_cache::put(crate::node_tables::this_node().0),
+                |remote| Term::atom(arinsal_term::Atom(remote.dist.nodename)),
+            );
+            arinsal_term::tuple2_at(named.as_mut_ptr(), name, node)
+        } else if let Some(crate::proc_create::OriginMonitor::DistPort { object }) =
+            origin.origin_state()
+        {
+            arinsal_term::from_owned(object, &mut external_port).expect("a distribution port")
+        } else {
+            origin.other()
+        };
+        let reference_words = if creator.is_some() { 4 } else { 3 };
+        let hsz = 6 + reference_words + size_object(from) + size_object(reason);
+        let (tag, buffer) = origin.info().take_down_tag();
+        let node = if super::message::erts_try_alloc_message_on_heap(self, state, hsz) {
+            if let Some(buffer) = buffer {
+                self.heap.adopt_message_node(buffer);
+            }
+            let from = arinsal_term::copy_term_infallible(from, &mut self.heap);
+            let term = down_tuple(
+                &mut self.heap,
+                tag,
+                (reference, creator),
+                from_type,
+                from,
                 reason,
             );
-            self.push_converted_message(ctx, next, sender, message, priority, traced);
-            if priority {
-                self.prio_item_deleted(crate::receive::PrioItemType::Monitor);
-            }
-            return;
-        }
-        let (info, port_object) = match entry.as_ref().and_then(|entry| entry.state()) {
-            Some(
-                crate::proc_create::OriginMonitor::Process(_)
-                | crate::proc_create::OriginMonitor::Distributed,
-            ) => (entry.as_ref().map(|entry| entry.view().info()), None),
-            Some(crate::proc_create::OriginMonitor::Port { port_id, name, .. }) => {
-                (None, Some(PortObject::Local(*port_id, *name)))
-            }
-            Some(crate::proc_create::OriginMonitor::DistPort { object, .. }) => {
-                (None, Some(PortObject::Dist((***object).clone())))
-            }
-            _ => (None, None),
-        };
-        // The DOWN tag lives in the shared monitor data of every monitor type, ports included
-        // (erts_monitor_create(.., tag); convert_to_down_message reads `mdep->heap`).
-        let tag = entry
-            .as_ref()
-            .and_then(|entry| entry.view().info().tag())
-            .unwrap_or(Term::atom(arinsal_term::atoms::DOWN));
-        let name = info.and_then(|info| info.name().map(str::to_owned));
-        let creator = entry
-            .as_ref()
-            .and_then(|entry| entry.view().reference_creator());
-        // The monitored object when it is not the sender's pid; it is built here first to
-        // know its size.
-        let mut scratch = arinsal_term::VecHeap::new();
-        let (from_type, from) = if let Some(object) = port_object {
-            let object = match object {
-                PortObject::Local(port_id, name) => {
-                    crate::signals::port_monitor_object(&mut scratch, port_id, name)
-                        .expect("a live port monitor has a valid object term")
-                }
-                PortObject::Dist(object) => arinsal_term::from_owned(&object, &mut scratch)
-                    .expect("a live distribution port monitor has a valid term layout"),
-            };
-            (Term::atom(arinsal_term::atoms::PORT), object)
-        } else if let Some(object) = info.and_then(crate::dist::remote_object) {
-            // Port of erts/emulator/beam/erl_proc_sig_queue.c (convert_to_down_message and
-            // erts_proc_sig_send_dist_monitor_down), OTP-29.1.1: the external pid, or
-            // `{Name, Node}` for a monitor by name.
-            let object = object
-                .build(&mut scratch)
-                .expect("a live distribution monitor object has a valid term layout");
-            (Term::atom(arinsal_term::atoms::PROCESS), object)
+            arinsal_sched::plain_message_node(sender, Message::immediate(term))
         } else {
-            (
-                Term::atom(arinsal_term::atoms::PROCESS),
-                crate::signals::monitor_object(&mut scratch, name.as_deref(), sender)
-                    .expect("a live process monitor has a valid object term"),
-            )
-        };
-        // hsz = 6 (5-tuple) + reference + From + tag; a boxed reason is copied only into a
-        // message fragment, which must be self-contained.
-        let reference_words = if creator.is_some() { 4 } else { 3 };
-        let hsz = 6 + reference_words + size_object(from) + size_object(tag) + size_object(reason);
-        let message = match erts_alloc_message_heap(self, state, hsz) {
-            None => {
-                let from = arinsal_term::copy_term_infallible(from, &mut self.heap);
-                Message::immediate(down_tuple(
-                    &mut self.heap,
-                    tag,
-                    (reference, creator),
-                    from_type,
-                    from,
-                    reason,
-                ))
+            let mut node = Message::alloc_message_fragment(sender, hsz, true, |heap| {
+                let from = arinsal_term::copy_term_infallible(from, heap);
+                let reason = arinsal_term::copy_term_infallible(reason, heap);
+                down_tuple(heap, tag, (reference, creator), from_type, from, reason)
+            });
+            if let Some(buffer) = buffer {
+                node.heap_fragment()
+                    .expect("combined DOWN message")
+                    .attach_message_buffer(buffer);
             }
-            Some(mut block) => {
-                let from = arinsal_term::copy_term_infallible(from, &mut block);
-                let reason = arinsal_term::copy_term_infallible(reason, &mut block);
-                let tuple = down_tuple(
-                    &mut block,
-                    tag,
-                    (reference, creator),
-                    from_type,
-                    from,
-                    reason,
-                );
-                Message::from_heap_block(tuple, block)
-            }
+            node
         };
-        // The monitor of a remote process leaves its connection (erts_monitor_dist_delete).
-        if let Some(entry) = entry
-            && entry.view().info().dist_target().is_some()
-        {
-            crate::dist::release_origin(entry);
-        }
-        self.push_converted_message(ctx, next, sender, message, priority, traced);
-        if priority {
-            // erl_proc_sig_queue.c:6496-6504: deleted after the message is inserted.
-            self.prio_item_deleted(crate::receive::PrioItemType::Monitor);
-        }
+        let (_, cost) = self.convert_prepared_signal(ctx, next, node, priority, traced);
+        Self::erts_proc_notify_new_message(ctx);
+        (4 + if priority { cost } else { 4 }, priority)
     }
 }
 
-/// `{Tag, Ref, Type, From, Reason}` built in `heap`: the tag is copied there and the reference
-/// built there; `from` and `reason` are used as they are.
+/// `{Tag, Ref, Type, From, Reason}` built in `heap`; the tag fragment is already owned.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:4838 (convert_to_down_message: STORE_NC,
 // save_heap_frag_eterm, TUPLE5), OTP-29.1.1.
 fn down_tuple<H: arinsal_term::HeapAlloc + ?Sized>(
@@ -484,45 +527,7 @@ fn down_tuple<H: arinsal_term::HeapAlloc + ?Sized>(
     from: Term,
     reason: Term,
 ) -> Term {
-    let tag = arinsal_term::copy_term_infallible(tag, heap);
     let reference = crate::signals::monitor_reference_term(heap, reference, creator)
         .expect("a monitor reference creator is a representable pid");
     TermBuilder::new(heap).tuple5(tag, reference, from_type, from, reason)
-}
-
-// Port of erts/emulator/beam/beam_common.c:685 (terminate_proc) and
-// erts/emulator/beam/utils.c:802 (do_send_logger_message), OTP-29.1.1.
-/// Builds the DOWN message on the sender for a non-immediate reason: the tuple
-/// `{Tag, Ref, process, Object, Reason}` is built in the signal's own fragment, never on the
-/// exiting process's heap (a dirty NIF may still be building there).
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:2880 (the `else` branch of
-// erts_proc_sig_send_monitor_down, send_gen_exit_signal), OTP-29.1.1.
-pub(crate) fn down_message_on_sender(
-    reference: u64,
-    reference_creator: Option<Term>,
-    data: &crate::proc_create::MonitorInfo,
-    target: Pid,
-    reason: Term,
-) -> Result<Message, VmError> {
-    let tag = data.tag().unwrap_or(Term::atom(arinsal_term::atoms::DOWN));
-    let from = target
-        .to_term()
-        .ok_or_else(|| VmError::Unsupported("invalid monitor target pid".into()))?;
-    let literals = arinsal_term::copy_literal_areas();
-    let reason_words = arinsal_term::size_object_litopt(reason, &literals);
-    // 5-tuple, reference, `{Name, Node}`.
-    let hsz = 6 + 4 + 3 + size_object(tag) + reason_words;
-    let mut block = arinsal_term::message::MessageHeapBlock::with_words(hsz);
-    let reason =
-        arinsal_term::copy_struct_litopt_infallible(reason, &mut block, reason_words, &literals);
-    let object = crate::signals::monitor_object(&mut block, data.name(), from)?;
-    let tuple = down_tuple(
-        &mut block,
-        tag,
-        (reference, reference_creator),
-        Term::atom(arinsal_term::atoms::PROCESS),
-        object,
-        reason,
-    );
-    Ok(Message::from_heap_block(tuple, block))
 }

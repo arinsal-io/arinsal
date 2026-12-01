@@ -1,4 +1,5 @@
 #include "erl_driver.h"
+#include <string.h>
 
 typedef struct {
     ErlDrvPort port;
@@ -20,6 +21,10 @@ static void port_exit_race_stop(ErlDrvData drv_data) {
 
 static void port_exit_race_output(ErlDrvData drv_data, char *buf, ErlDrvSizeT len) {
     PortExitRaceData *data = (PortExitRaceData *)drv_data;
+    if (len == 4 && memcmp(buf, "exit", 4) == 0) {
+        driver_exit(data->port, 0);
+        return;
+    }
     driver_output(data->port, buf, len);
 }
 

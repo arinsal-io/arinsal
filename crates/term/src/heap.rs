@@ -1,4 +1,4 @@
-//! Stable word allocations. Every pointer remains valid until its heap is dropped.
+//! Process heap fields from `erts/emulator/beam/erl_process.h`, OTP-29.1.1.
 //! Heap factory port of `erts/emulator/beam/erl_message.c`, OTP-29.1.1.
 use crate::bits::{RefcBinary, WritableBinary};
 use crate::identity::check_external_ref;
@@ -12,287 +12,14 @@ use crate::{
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use std::cell::UnsafeCell;
 use std::cmp::Ordering;
-use std::ops::Index;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
-
-/// One young or old heap block: the user pointer only.
-///
-/// The allocator handle sits in a prefix of the same allocation (`ERTS_HEAP_ALLOC`
-/// stores `Eterm *heap` in the process, not a side object). Null is an absent block,
-/// the way erts leaves `old_heap` NULL.
-///
-/// The young heap of a delayed collection is the `mem` of a heap fragment
-/// (`delay_garbage_collection`: `p->heap = &hfrag->mem[0]`); erts knows that from
-/// `p->abandoned_heap != NULL`, and the block carries the same fact in the low bit of its
-/// pointer ([`IN_HEAP_FRAG`]) because it frees itself.
-pub(crate) struct WordBlock {
-    pub(crate) ptr: *mut u64,
-    /// `false` only while a dirty shadow process has this process's heap fields cached.
-    pub(crate) borrowed: bool,
-}
-
-/// [`WordBlock`] pointer bit: the words are the `mem` of a heap fragment.
-const IN_HEAP_FRAG: usize = 1;
 
 /// `ProcessHeap::alloc_ix` of a heap whose allocations read the thread's allocator index.
 pub(crate) const NO_ALLOC_IX: u16 = u16::MAX;
 
 const LITERAL_HEAP_BIT: usize = MAPPED_WORDS;
 const MAPPED_WORDS: usize = 1 << (usize::BITS - 1);
-
-// SAFETY: A process owns its word block exclusively; moving it changes no pointers within it.
-unsafe impl Send for WordBlock {}
-
-/// A received message whose data stays where it was built until the next collection: erts
-/// keeps the whole `ErtsMessage` on `p->msg_frag` (`erts_save_message_in_proc`) and adds the
-/// used words of its heap fragments to `mbuf_sz`.
-// Port of erts/emulator/beam/erl_message.c:965-1000 (erts_save_message_in_proc), OTP-29.1.1.
-pub(crate) enum MsgFrag {
-    /// A message whose data is in a heap fragment of its own (`data.heap_frag`): the first
-    /// `used` words of `memory`.
-    Block { memory: AllocBlock, used: usize },
-    /// A message whose data is in the heap fragment inline in its node
-    /// (`ERTS_MSG_COMBINED_HFRAG`).
-    Node(crate::message::NodeFragment),
-}
-
-impl MsgFrag {
-    /// Words that hold objects (`used_size`).
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            Self::Block { used, .. } => *used,
-            Self::Node(fragment) => fragment.len(),
-        }
-    }
-
-    pub(crate) fn areas(&self) -> MsgFragAreas<'_> {
-        match self {
-            Self::Block { memory, used } => {
-                MsgFragAreas::Block(Some((memory.as_ptr() as usize, *used)))
-            }
-            Self::Node(fragment) => MsgFragAreas::Node(fragment.fragment_areas()),
-        }
-    }
-}
-
-pub(crate) enum MsgFragAreas<'a> {
-    Block(Option<(usize, usize)>),
-    Node(crate::message::NodeFragmentAreas<'a>),
-}
-
-impl Iterator for MsgFragAreas<'_> {
-    type Item = (usize, usize);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Block(area) => area.take(),
-            Self::Node(areas) => areas.next(),
-        }
-    }
-}
-
-impl WordBlock {
-    /// A heap block whose words are not cleared: like `ERTS_HEAP_ALLOC`, only the words
-    /// below the heap top and above the stack pointer are ever read.
-    // Port of erts/emulator/beam/erl_gc.c:1659 (do_minor `ERTS_HEAP_ALLOC`), OTP-29.1.1.
-    pub(crate) fn new(words: usize, allocation_type: ErtsAlcType) -> Self {
-        Self {
-            ptr: AllocBlock::detach_heap(allocation_type, words)
-                .expect("ERTS heap block allocation failed"),
-            borrowed: false,
-        }
-    }
-
-    /// [`WordBlock::new`] on the allocator index `ix` of the calling scheduler thread.
-    pub(crate) fn new_at(words: usize, allocation_type: ErtsAlcType, ix: usize) -> Self {
-        Self {
-            ptr: AllocBlock::detach_heap_at(ix, allocation_type, words)
-                .expect("ERTS heap block allocation failed"),
-            borrowed: false,
-        }
-    }
-
-    /// A block on the allocator index `alloc_ix`, or on the thread's own when it is
-    /// [`NO_ALLOC_IX`].
-    fn new_for(words: usize, allocation_type: ErtsAlcType, alloc_ix: u16) -> Self {
-        if alloc_ix == NO_ALLOC_IX {
-            Self::new(words, allocation_type)
-        } else {
-            Self::new_at(words, allocation_type, usize::from(alloc_ix))
-        }
-    }
-
-    /// A young heap of `words` words in a heap fragment of `words + 1` (erl_gc.c
-    /// delay_garbage_collection: `new_message_buffer(hsz + 1)`, the extra word for the saved
-    /// high-water mark).
-    // Port of erts/emulator/beam/erl_gc.c:532 (delay_garbage_collection), OTP-29.1.1.
-    pub(crate) fn in_heap_frag(words: usize) -> Self {
-        let frag = crate::raw::heap_frag::HeapFrag::new_message_buffer(words + 1, 0);
-        Self {
-            ptr: (frag.mem() as usize | IN_HEAP_FRAG) as *mut u64,
-            borrowed: false,
-        }
-    }
-
-    /// Cache the same heap allocation in the dirty shadow process without taking ownership.
-    // Port of erts/emulator/beam/erl_nfunc_sched.h (erts_cache_dirty_shadow_proc), OTP-29.1.1.
-    fn borrow(&self) -> Self {
-        Self {
-            ptr: self.ptr,
-            borrowed: true,
-        }
-    }
-
-    /// The heap fragment whose `mem` this block is, if it is one.
-    #[inline]
-    pub(crate) fn heap_frag(&self) -> Option<crate::raw::heap_frag::HeapFrag> {
-        (self.ptr as usize & IN_HEAP_FRAG != 0)
-            .then(|| crate::raw::heap_frag::HeapFrag::from_mem(self.user()))
-    }
-
-    /// The heap fragment of a block made by [`WordBlock::in_heap_frag`], which now belongs to
-    /// the caller.
-    pub(crate) fn into_heap_frag(self) -> crate::raw::heap_frag::HeapFrag {
-        let frag = self.heap_frag().expect("young heap is in a heap fragment");
-        std::mem::forget(self);
-        frag
-    }
-
-    #[inline(always)]
-    fn user(&self) -> *mut u64 {
-        (self.ptr as usize & !IN_HEAP_FRAG) as *mut u64
-    }
-
-    /// Frees the block on the allocator index `ix` of the calling scheduler thread.
-    pub(crate) fn release_at(self, ix: usize) {
-        assert!(
-            !self.borrowed,
-            "a cached shadow heap does not own its words"
-        );
-        if let Some(frag) = self.heap_frag() {
-            std::mem::forget(self);
-            crate::raw::heap_frag::free_message_buffer(frag);
-            return;
-        }
-        let ptr = self.ptr;
-        // The allocator frees the block here; the destructor must not free it again.
-        std::mem::forget(self);
-        AllocBlock::free_detached_heap_at(ix, ptr);
-    }
-
-    /// Grow or shrink this block in place when the carrier allows it.
-    /// Port of erts/emulator/beam/erl_gc.c:2794 (`resize_new_heap` / `ERTS_HEAP_REALLOC`), OTP-29.1.1.
-    pub(crate) fn realloc(&mut self, words: usize) {
-        assert!(
-            !self.borrowed,
-            "a cached shadow heap cannot resize its words"
-        );
-        assert!(
-            self.heap_frag().is_none(),
-            "a collection never resizes a delayed heap"
-        );
-        self.ptr = AllocBlock::realloc_detached_heap(self.ptr, words)
-            .expect("ERTS heap block reallocation failed");
-    }
-
-    /// The typed block itself, for a heap block that stays on `p->msg_frag`.
-    pub(crate) fn into_alloc_block(self) -> AllocBlock {
-        assert!(
-            !self.borrowed,
-            "a cached shadow heap cannot transfer its words"
-        );
-        assert!(
-            self.heap_frag().is_none(),
-            "a delayed heap joins the mbuf list"
-        );
-        let ptr = self.ptr;
-        // The reconstructed block frees the allocation; this value must not.
-        std::mem::forget(self);
-        AllocBlock::reattach_heap(ptr).expect("ERTS heap block reattach failed")
-    }
-
-    /// The block's words, for a copy that holds the heap exclusively.
-    pub(crate) fn words(&self) -> &[u64] {
-        match self.heap_frag() {
-            Some(frag) => &frag.words()[..self.len()],
-            None if self.borrowed => crate::raw::heap_words::borrowed_words(self),
-            None => AllocBlock::heap_user_slice(self.ptr),
-        }
-    }
-
-    pub(crate) fn words_mut(&mut self) -> &mut [u64] {
-        match self.heap_frag() {
-            Some(frag) => {
-                let len = self.len();
-                &mut frag.words_mut()[..len]
-            }
-            None if self.borrowed => crate::raw::heap_words::borrowed_words_mut(self),
-            None => AllocBlock::heap_user_slice_mut(self.ptr),
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn as_ptr(&self) -> *const UnsafeCell<u64> {
-        self.user().cast()
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        match self.heap_frag() {
-            Some(frag) => frag.alloc_size() - 1,
-            None => AllocBlock::heap_user_len(self.ptr),
-        }
-    }
-
-    pub(crate) fn contains_initialized(&self, address: usize, words: usize) -> bool {
-        if self.ptr.is_null() {
-            return false;
-        }
-        let start = self.as_ptr() as usize;
-        address >= start && address < start.saturating_add(words.saturating_mul(8))
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.ptr.is_null()
-    }
-
-    pub(crate) fn get(&self, index: usize) -> Option<&UnsafeCell<u64>> {
-        let word = self.words().get(index)?;
-        // SAFETY: The allocator supplies aligned word storage; UnsafeCell has u64's layout.
-        Some(unsafe { &*std::ptr::from_ref(word).cast::<UnsafeCell<u64>>() })
-    }
-}
-
-impl Drop for WordBlock {
-    fn drop(&mut self) {
-        if self.borrowed {
-            return;
-        }
-        if let Some(frag) = self.heap_frag() {
-            crate::raw::heap_frag::free_message_buffer(frag);
-            return;
-        }
-        AllocBlock::free_detached_heap(self.ptr);
-    }
-}
-
-impl Default for WordBlock {
-    fn default() -> Self {
-        // An absent old heap: erts leaves OLD_HEAP null and does not allocate.
-        Self {
-            ptr: std::ptr::null_mut(),
-            borrowed: false,
-        }
-    }
-}
-
-impl Index<usize> for WordBlock {
-    type Output = UnsafeCell<u64>;
-
-    fn index(&self, index: usize) -> &Self::Output {
-        self.get(index).expect("word index out of bounds")
-    }
-}
 
 /// Order of flatmap keys (`erts_cmp_flatmap_keys`), also the order of record fields.
 // Port of erts/emulator/beam/erl_utils.h:267-271 (erts_cmp_flatmap_keys), OTP-29.1.1.
@@ -663,15 +390,6 @@ pub(crate) fn allocation_oom(words: usize, extra: usize) -> ! {
 pub(crate) fn store(ptr: *mut u64, value: u64) {
     // SAFETY: callers pass an in-bounds, initialized-or-reserved slot of a live heap block.
     unsafe { *ptr = value }
-}
-
-/// `CONS(hp, car, cdr)`.
-// Port of erts/emulator/beam/erl_term.h:240-241 (CONS), OTP-29.1.1.
-#[inline(always)]
-pub fn cons_at(hp: *mut u64, car: Term, cdr: Term) -> Term {
-    store(hp, car.bits());
-    store(hp.wrapping_add(1), cdr.bits());
-    Term::from_ptr(hp, 1)
 }
 
 /// `TUPLE2(hp, a, b)`.
@@ -1755,6 +1473,10 @@ pub mod pflags {
     pub const F_ASYNC_DIST: u32 = 1 << 26;
 }
 
+/// `Process.static_flags` bit for a dirty scheduler's shadow process.
+// Port of erts/emulator/beam/erl_process.h (ERTS_STC_FLG_SHADOW_PROC), OTP-29.1.1.
+pub const ERTS_STC_FLG_SHADOW_PROC: u8 = 1 << 1;
+
 /// `MBUF(p)`, `MSO(p)` and `HEAP_TOP(p)` as `erts_nif_call_function` found them.
 pub struct NifCallSaved {
     mbuf: crate::raw::heap_frag::MbufList,
@@ -1861,8 +1583,10 @@ pub struct NativeAbi {
     pub heap: *mut u64,
     /// Young heap end.
     pub hend: *mut u64,
-    /// `abandoned_heap` and `heap_sz`.
-    pub _pad_208_224: [u8; 16],
+    /// Original young heap while the active heap is in an `ErlHeapFragment`.
+    pub abandoned_heap: *mut u64,
+    /// Size in words of the allocated young heap, including when it is abandoned.
+    pub heap_sz: usize,
     /// Minimum young heap size in words.
     pub min_heap_size: usize,
     /// `min_vheap_size`.
@@ -1906,8 +1630,12 @@ pub struct NativeAbi {
     pub max_gen_gcs: u16,
     /// First heap address safe for destructive tuple updates.
     pub high_water: *mut u64,
-    /// `old_hend`/`old_htop`/`old_heap`.
-    pub _pad_496_520: [u8; 24],
+    /// End of the old-generation allocation.
+    pub old_hend: *mut u64,
+    /// Top of the initialized old-generation objects.
+    pub old_htop: *mut u64,
+    /// Beginning of the old-generation allocation, or null until one is needed.
+    pub old_heap: *mut u64,
     /// `p->off_heap` (`first` at 520, `overhead` at 528).
     pub off_heap: ErlOffHeap,
     /// `wrt_bins`.
@@ -1959,7 +1687,8 @@ impl Default for NativeAbi {
             def_arg_reg: [Term::NIL; 6],
             heap: std::ptr::null_mut(),
             hend: std::ptr::null_mut(),
-            _pad_208_224: [0; 16],
+            abandoned_heap: std::ptr::null_mut(),
+            heap_sz: 0,
             min_heap_size: 233,
             _pad_232_240: [0; 8],
             max_heap_size: 0,
@@ -1980,7 +1709,9 @@ impl Default for NativeAbi {
             gen_gcs: 0,
             max_gen_gcs: u16::MAX,
             high_water: std::ptr::null_mut(),
-            _pad_496_520: [0; 24],
+            old_hend: std::ptr::null_mut(),
+            old_htop: std::ptr::null_mut(),
+            old_heap: std::ptr::null_mut(),
             off_heap: ErlOffHeap::default(),
             _pad_536_544: [0; 8],
             mbuf: crate::raw::heap_frag::MbufList::EMPTY,
@@ -2011,6 +1742,8 @@ const _: () = assert!(std::mem::offset_of!(NativeAbi, rcount) == 128);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, arity) == 133);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, heap) == 192);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, hend) == 200);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, abandoned_heap) == 208);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, heap_sz) == 216);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, i) == 248);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, catches) == 256);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, return_trace_frames) == 264);
@@ -2020,6 +1753,9 @@ const _: () = assert!(std::mem::offset_of!(NativeAbi, uniq) == 304);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, current) == 464);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, static_flags) == 480);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, high_water) == 488);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, old_hend) == 496);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, old_htop) == 504);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, old_heap) == 512);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, max_arg_reg) == 134);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, arg_reg) == 136);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, def_arg_reg) == 144);
@@ -2043,9 +1779,6 @@ pub struct ProcessHeap {
     pub abi: NativeAbi,
     // Drop token owners before the heap words referenced by BinRef.val/next.
     pub(crate) owners: LazyOwners,
-    pub(crate) words: WordBlock,
-    pub(crate) old_words: WordBlock,
-    pub(crate) old_htop: usize,
     /// Allocator index of the scheduler thread running this process, set for the span of one
     /// run; [`NO_ALLOC_IX`] otherwise, when allocations read it from thread-local storage.
     pub(crate) alloc_ix: u16,
@@ -2056,18 +1789,9 @@ pub struct ProcessHeap {
     pub(crate) bif_hidden_words: usize,
     /// Allocations go to `owners.detached` (see [`ProcessHeap::begin_detached`]).
     pub(crate) detached: bool,
-    /// `p->abandoned_heap`: the young heap a delayed collection left behind, null when there
-    /// is none. Not part of `mbuf` or `mbuf_sz`.
-    pub(crate) abandoned_heap: WordBlock,
-    /// Used words of `abandoned_heap` (erts `aheap[heap_sz - 1]` with
-    /// `F_ABANDONED_HEAP_USE`).
-    pub(crate) abandoned_used: usize,
-    /// High-water mark of `abandoned_heap` as a word index (erts saves it in the extra word
-    /// at `hend` of the delayed heap).
-    pub(crate) abandoned_high_water: usize,
     /// `p->msg_frag`: received messages whose data stays in their heap fragments until the
     /// next collection.
-    pub(crate) msg_frag: Vec<MsgFrag>,
+    pub(crate) msg_frag: Vec<crate::message::NodeFragment>,
     /// `c_p->live_hf_end`: the mark saved when a BIF trapped with collection disabled, or
     /// `ERTS_INVALID_HFRAG_PTR`; the collection that follows the continuation uses it instead
     /// of that call's own mark.
@@ -2227,40 +1951,33 @@ impl std::ops::DerefMut for LazyOwners {
     }
 }
 
-/// A heap with stack or old-generation words cannot be adopted as a message.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AdoptError {
-    /// The source is not a standalone message fragment.
-    NotStandalone,
-}
-
 impl ProcessHeap {
     /// Release process-owned heap storage after the exit phases have finished.
     // Port of erts/emulator/beam/erl_gc.c:2101-2148 (erts_deallocate_young_generation) and
     // erl_process.c:13394-13482 (delete_process), OTP-29.1.1.
     pub fn clear_for_exit(&mut self) {
+        debug_assert!(self.abi.static_flags & ERTS_STC_FLG_SHADOW_PROC == 0);
         // The off-heap lists link objects in the heap and its fragments: release them first.
         crate::gc::release_off_heap_chain(self.abi.off_heap.first);
         self.abi.off_heap = ErlOffHeap::default();
         self.owners = LazyOwners::default();
-        // erts_deallocate_young_generation frees mbuf, cleans msg_frag, clears mbuf_sz, then
-        // frees the young generation. The process prefix otherwise remains intact.
-        self.abi.mbuf = crate::raw::heap_frag::MbufList::EMPTY;
+        let heap = std::mem::replace(&mut self.abi.heap, std::ptr::null_mut());
+        let abandoned = std::mem::replace(&mut self.abi.abandoned_heap, std::ptr::null_mut());
+        crate::gc::deallocate_young_generation(
+            heap,
+            abandoned,
+            self.abi.mbuf.take(),
+            &mut self.msg_frag,
+        );
         self.msg_frag = Vec::new();
+        self.abi.heap_sz = 0;
+        self.abi.hend = std::ptr::null_mut();
+        self.abi.htop = std::ptr::null_mut();
+        self.abi.stop = std::ptr::null_mut();
+        self.abi.high_water = std::ptr::null_mut();
         self.abi.mbuf_sz = 0;
-        if !self.abandoned_heap.is_empty() {
-            // Port of erl_gc.c:2109-2130: `abandoned_heap` is the original young heap and
-            // the active heap is the temporary heap fragment linked into `mbuf` for freeing.
-            self.set_flag(pflags::F_ABANDONED_HEAP_USE, false);
-            let original_heap = std::mem::take(&mut self.abandoned_heap);
-            let temporary_heap = std::mem::take(&mut self.words);
-            self.abi.mbuf.push(temporary_heap.into_heap_frag());
-            self.abi.mbuf = crate::raw::heap_frag::MbufList::EMPTY;
-            drop(original_heap);
-        } else {
-            self.words = WordBlock::default();
-        }
-        self.old_words = WordBlock::default();
+        self.set_flag(pflags::F_ABANDONED_HEAP_USE, false);
+        crate::raw::heap_words::heap_free(ErtsAlcType::OLD_HEAP, self.take_old_heap());
         self.live_frag_saved.set(INVALID_HFRAG);
     }
 
@@ -2352,12 +2069,15 @@ impl ProcessHeap {
     }
     /// Create a heap of the specified word capacity.
     pub fn with_words(words: usize) -> Self {
-        Self::with_words_for_type(words, ErtsAlcType::HEAP)
+        let mut heap = Self::empty_fields();
+        let base = crate::raw::heap_words::heap_alloc(ErtsAlcType::HEAP, words);
+        heap.set_young_heap(base, words);
+        heap.abi.htop = base;
+        heap.abi.stop = heap.abi.hend;
+        heap.abi.high_water = base;
+        heap
     }
 
-    /// [`ProcessHeap::with_words`] allocating on allocator index `ix` (the creating scheduler's
-    /// `esdp->no`, which must be the calling thread's). The heap does not keep the index: it is
-    /// set on each run, since the new process may first run on another scheduler.
     /// The young heap of a process erl_create_process is building: `words` heap words, the
     /// minimum heap size the spawn options settled (already a heap-size table entry), and the
     /// native ABI fields of a process that has not run yet.
@@ -2367,26 +2087,22 @@ impl ProcessHeap {
     #[inline(always)]
     pub fn spawned_at(
         words: usize,
-        ix: Option<usize>,
         min_heap_size: usize,
         min_vheap_size: u64,
         fcalls: i32,
         arity: u8,
     ) -> Self {
-        let words_ix = ix.map_or(NO_ALLOC_IX, |ix| {
-            u16::try_from(ix).map_or(NO_ALLOC_IX, |ix| ix.min(NO_ALLOC_IX - 1))
-        });
         // The block is allocated before the value is built: with no call between the field
         // initializers and the caller's write, the fields are stored in the process block
         // directly, as erl_create_process sets them on the allocated Process.
-        let block = WordBlock::new_for(words, ErtsAlcType::HEAP, words_ix);
-        let base = block.as_ptr().cast::<u64>().cast_mut();
+        let base = crate::raw::heap_words::heap_alloc(ErtsAlcType::HEAP, words);
         Self {
             abi: NativeAbi {
                 htop: base,
                 stop: base.wrapping_add(words),
                 heap: base,
                 hend: base.wrapping_add(words),
+                heap_sz: words,
                 high_water: base,
                 fcalls,
                 arity,
@@ -2396,16 +2112,10 @@ impl ProcessHeap {
                 bin_vheap_sz: min_vheap_size,
                 ..NativeAbi::default()
             },
-            words: block,
-            old_words: WordBlock::default(),
-            old_htop: 0,
             alloc_ix: NO_ALLOC_IX,
             bin_vheap: 0,
             bif_hidden_words: 0,
             detached: false,
-            abandoned_heap: WordBlock::default(),
-            abandoned_used: 0,
-            abandoned_high_water: 0,
             msg_frag: Vec::new(),
             live_frag_saved: std::cell::Cell::new(INVALID_HFRAG),
             // erl_process.c:12563/12569 (`p->min_vheap_size`, the spawn option or
@@ -2427,16 +2137,10 @@ impl ProcessHeap {
     fn empty_fields() -> Self {
         Self {
             abi: NativeAbi::default(),
-            words: WordBlock::default(),
-            old_words: WordBlock::default(),
-            old_htop: 0,
             alloc_ix: NO_ALLOC_IX,
             bin_vheap: 0,
             bif_hidden_words: 0,
             detached: false,
-            abandoned_heap: WordBlock::default(),
-            abandoned_used: 0,
-            abandoned_high_water: 0,
             msg_frag: Vec::new(),
             live_frag_saved: std::cell::Cell::new(INVALID_HFRAG),
             owners: LazyOwners::default(),
@@ -2446,58 +2150,31 @@ impl ProcessHeap {
     /// Empty cached heap state of an initialized dirty shadow process.
     // Port of erts/emulator/beam/erl_process.c (erts_init_empty_process), OTP-29.1.1.
     pub fn empty_dirty_shadow() -> Self {
-        Self::empty_fields()
+        let mut shadow = Self::empty_fields();
+        shadow.abi.static_flags = ERTS_STC_FLG_SHADOW_PROC;
+        shadow
     }
 
     /// Copy the heap cursors and backing-block references cached by `c_p` into its shadow.
     // Port of erts/emulator/beam/erl_nfunc_sched.h (erts_cache_dirty_shadow_proc), OTP-29.1.1.
     pub fn dirty_shadow_view(&self) -> Self {
-        let mut shadow = Self::empty_fields();
+        let mut shadow = Self::empty_dirty_shadow();
         shadow.abi.self_pid = self.abi.self_pid;
         shadow.abi.htop = self.abi.htop;
         shadow.abi.stop = self.abi.stop;
         shadow.abi.heap = self.abi.heap;
         shadow.abi.hend = self.abi.hend;
+        shadow.abi.abandoned_heap = self.abi.abandoned_heap;
+        shadow.abi.heap_sz = self.abi.heap_sz;
         shadow.abi.high_water = self.abi.high_water;
-        shadow.words = self.words.borrow();
-        shadow.old_words = self.old_words.borrow();
-        shadow.old_htop = self.old_htop;
-        shadow.abandoned_heap = self.abandoned_heap.borrow();
-        shadow.abandoned_used = self.abandoned_used;
-        shadow.abandoned_high_water = self.abandoned_high_water;
+        shadow.abi.old_heap = self.abi.old_heap;
+        shadow.abi.old_htop = self.abi.old_htop;
+        shadow.abi.old_hend = self.abi.old_hend;
         shadow
     }
 
-    pub fn with_words_at(words: usize, ix: Option<usize>) -> Self {
-        let words_ix = ix.map_or(NO_ALLOC_IX, |ix| {
-            u16::try_from(ix).map_or(NO_ALLOC_IX, |ix| ix.min(NO_ALLOC_IX - 1))
-        });
-        let mut heap = Self::with_words_for_type_at(words, ErtsAlcType::HEAP, words_ix);
-        heap.alloc_ix = NO_ALLOC_IX;
-        heap
-    }
-
-    /// Create a heap fragment block with the requested typed allocator.
-    pub fn with_words_for_type(words: usize, allocation_type: ErtsAlcType) -> Self {
-        Self::with_words_for_type_at(words, allocation_type, NO_ALLOC_IX)
-    }
-
-    fn with_words_for_type_at(words: usize, allocation_type: ErtsAlcType, alloc_ix: u16) -> Self {
-        let block = WordBlock::new_for(words, allocation_type, alloc_ix);
-        let base = block.as_ptr().cast::<u64>().cast_mut();
-        let mut heap = Self::empty_fields();
-        heap.abi.htop = base;
-        heap.abi.stop = base.wrapping_add(words);
-        heap.abi.heap = base;
-        heap.abi.hend = base.wrapping_add(words);
-        heap.abi.high_water = base;
-        heap.words = block;
-        heap.alloc_ix = alloc_ix;
-        heap
-    }
-
-    /// Names the allocator index of the scheduler thread that runs this process, or `None` once
-    /// it stops running, so heap blocks are allocated and freed without a thread-local read.
+    /// Names the allocator index of the scheduler thread that runs this process for callers
+    /// that already have that index, or `None` once it stops running.
     ///
     /// Port of the `esdp->no` the scheduler passes to `erts_alloc` for the thread-specific heap
     /// types, in place of a lookup of the thread, OTP-29.1.1. The index must be that of the
@@ -2513,11 +2190,6 @@ impl ProcessHeap {
     #[inline]
     pub fn alloc_ix(&self) -> Option<usize> {
         (self.alloc_ix != NO_ALLOC_IX).then_some(usize::from(self.alloc_ix))
-    }
-
-    /// A word block of `allocation_type` for this heap's scheduler thread.
-    pub(crate) fn new_block(&self, words: usize, allocation_type: ErtsAlcType) -> WordBlock {
-        WordBlock::new_for(words, allocation_type, self.alloc_ix)
     }
 
     /// Record the allocation state a failing builder can roll back to.
@@ -2579,17 +2251,16 @@ impl ProcessHeap {
     ///
     /// This debug-only API deliberately permits invalid term headers and sentinels.
     pub fn debug_write_heap_word(&mut self, index: usize, word: u64) -> bool {
-        let Some(cell) = self.words.get(index).filter(|_| index < self.htop_index()) else {
+        if index >= self.htop_index() {
             return false;
-        };
-        // SAFETY: The index is within the allocated young heap, owned exclusively here.
-        unsafe { cell.get().write(word) };
+        }
+        store(self.abi.heap.wrapping_add(index), word);
         true
     }
     /// Young-heap words `alloc` will accept, or `None` when allocations are
     /// redirected to a detached heap.
     pub fn alloc_words_left(&self) -> Option<usize> {
-        if self.abi.heap.is_null() {
+        if self.detached || self.abi.heap.is_null() {
             None
         } else {
             Some(self.words_left())
@@ -2598,7 +2269,7 @@ impl ProcessHeap {
     /// erts `HeapWordsLeft`: `HEAP_LIMIT - HTOP`.
     // Port of erts/emulator/beam/erl_vm.h:175 (HeapWordsLeft), OTP-29.1.1.
     pub fn words_left(&self) -> usize {
-        if self.abi.heap.is_null() {
+        if self.detached || self.abi.heap.is_null() {
             return 0;
         }
         self.heap_limit_addr()
@@ -2678,7 +2349,7 @@ impl ProcessHeap {
     // Port of erts/emulator/beam/erl_vm.h:150-175 (HAllocX/HeapWordsLeft), OTP-29.1.1.
     #[inline(always)]
     pub fn halloc_words_left(&self) -> Option<usize> {
-        (!self.abi.heap.is_null())
+        (!self.detached && !self.abi.heap.is_null())
             .then(|| self.heap_limit_addr().wrapping_sub(self.abi.htop as usize) >> 3)
     }
     /// Check `HeapWordsLeft` once and reserve object words plus a following-store allowance.
@@ -2688,7 +2359,7 @@ impl ProcessHeap {
         used_words: usize,
         extra_words: usize,
     ) -> Option<HAllocReservation<'_>> {
-        if self.abi.heap.is_null() {
+        if self.detached || self.abi.heap.is_null() {
             return None;
         }
         let required = used_words.wrapping_add(extra_words);
@@ -2842,40 +2513,6 @@ impl ProcessHeap {
         Term::from_ptr(hp, 2)
     }
 
-    /// Port `tuple_to_list_1`'s reverse cons loop into one HAlloc reservation.
-    // Port of erts/emulator/beam/bif.c:3762-3786 (tuple_to_list_1), OTP-29.1.1.
-    pub fn tuple_to_list(&mut self, source: crate::raw::Tuple<'_>) -> Term {
-        let arity = source.arity();
-        let words = arity * 2;
-        let hp = self.alloc_halloc(words);
-        let mut list = Term::NIL;
-        for at in (0..arity).rev() {
-            let cell = hp.wrapping_add((arity - 1 - at) * 2);
-            store(cell, source.get(at).unwrap().bits());
-            store(cell.wrapping_add(1), list.bits());
-            list = Term::from_ptr(cell, 1);
-        }
-        list
-    }
-
-    /// Port `list_to_tuple_1`'s allocation and cons-chain copy after length validation.
-    // Port of erts/emulator/beam/bif.c:3789-3814 (list_to_tuple_1), OTP-29.1.1.
-    pub fn list_to_tuple(&mut self, mut list: Term, len: usize) -> Term {
-        if len == 0 {
-            return crate::global_empty_tuple();
-        }
-        let words = len + 1;
-        let hp = self.alloc_halloc(words);
-        store(hp, ((len as u64) << 6) | ARITY);
-        let mut dst = hp.wrapping_add(1);
-        while let Some(cons) = crate::raw::Cons::list_val(list) {
-            store(dst, cons.head().bits());
-            dst = dst.wrapping_add(1);
-            list = cons.tail();
-        }
-        Term::from_ptr(hp, 2)
-    }
-
     /// Port `make_tuple_2`'s allocation and initialization loop after size validation.
     // Port of erts/emulator/beam/bif.c:3006-3024 (make_tuple_2), OTP-29.1.1.
     pub fn make_tuple(&mut self, len: usize, initial: Term) -> Term {
@@ -2942,7 +2579,10 @@ impl ProcessHeap {
     pub fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
         let top = self.abi.htop as usize;
         // `!HEAP_START(p) || HeapWordsLeft(p) < (sz)` then `erts_heap_alloc((p),(sz),(xtra))`.
-        if self.abi.heap.is_null() || (self.heap_limit_addr().wrapping_sub(top) >> 3) < words {
+        if self.detached
+            || self.abi.heap.is_null()
+            || (self.heap_limit_addr().wrapping_sub(top) >> 3) < words
+        {
             return self.alloc_halloc_slow(words, extra);
         }
         self.abi.htop = top.wrapping_add(words << 3) as *mut u64;
@@ -2974,11 +2614,7 @@ impl ProcessHeap {
     // Port of erts/emulator/beam/erl_process.h:990-998 (HEAP_LIMIT), OTP-29.1.1.
     #[inline(always)]
     pub fn heap_limit(&self) -> *mut u64 {
-        self.words
-            .as_ptr()
-            .cast::<u64>()
-            .cast_mut()
-            .wrapping_add(self.heap_limit_words())
+        self.abi.heap.wrapping_add(self.heap_limit_words())
     }
     /// `MBUF(p)` as `(mem, used_size, alloc_size)`, or `None` without heap fragments.
     // Port of erts/emulator/beam/erl_process.h (MBUF), OTP-29.1.1.
@@ -3005,10 +2641,18 @@ impl ProcessHeap {
     pub fn heap_bounds(&self) -> (*mut u64, *mut u64) {
         (self.abi.heap, self.abi.hend)
     }
-    /// Refresh the native bounds after the collector replaces or resizes `words`.
-    pub(crate) fn refresh_native_heap_bounds(&mut self) {
-        self.abi.heap = self.words.as_ptr().cast::<u64>().cast_mut();
-        self.abi.hend = self.abi.heap.wrapping_add(self.words.len());
+    /// Publish an allocated young generation in `Process` after allocation or resizing.
+    pub(crate) fn set_young_heap(&mut self, base: *mut u64, words: usize) {
+        self.abi.heap = base;
+        self.abi.hend = base.wrapping_add(words);
+        self.abi.heap_sz = words;
+    }
+
+    /// Detach the old generation when a major collection or process exit will free it.
+    pub(crate) fn take_old_heap(&mut self) -> *mut u64 {
+        self.abi.old_htop = std::ptr::null_mut();
+        self.abi.old_hend = std::ptr::null_mut();
+        std::mem::replace(&mut self.abi.old_heap, std::ptr::null_mut())
     }
     /// Mature boundary as an index in the current young heap.
     pub(crate) fn high_water_index(&self) -> usize {
@@ -3024,7 +2668,7 @@ impl ProcessHeap {
     }
     /// Commit a VM-local cursor before collection or another heap allocator runs.
     pub fn set_heap_top(&mut self, top: *mut u64) {
-        let base = self.words.as_ptr() as usize;
+        let base = self.abi.heap as usize;
         let address = top as usize;
         // The cursor is the BIF's own bump of the native HTOP (erts stores `HEAP_TOP` unchecked),
         // so the range test is a debug check, not a release cost on every light BIF.
@@ -3032,7 +2676,7 @@ impl ProcessHeap {
             address >= base && address <= base + self.stop_index() * 8,
             "heap top={address:#x} base={base:#x} stop={:#x} end={:#x}",
             base + self.stop_index() * 8,
-            base + self.words.len() * 8,
+            self.abi.hend as usize,
         );
         debug_assert_eq!((address - base) % 8, 0);
         self.set_htop_index((address - base) / 8);
@@ -3040,32 +2684,22 @@ impl ProcessHeap {
     /// The young heap top as a word index from the heap base.
     #[inline(always)]
     pub(crate) fn htop_index(&self) -> usize {
-        (self.abi.htop as usize).wrapping_sub(self.words.as_ptr() as usize) >> 3
+        (self.abi.htop as usize).wrapping_sub(self.abi.heap as usize) >> 3
     }
     /// Sets the young heap top from a word index.
     #[inline(always)]
     pub(crate) fn set_htop_index(&mut self, index: usize) {
-        self.abi.htop = self
-            .words
-            .as_ptr()
-            .cast::<u64>()
-            .cast_mut()
-            .wrapping_add(index);
+        self.abi.htop = self.abi.heap.wrapping_add(index);
     }
     /// The stack pointer as a word index from the heap base.
     #[inline(always)]
     pub(crate) fn stop_index(&self) -> usize {
-        (self.abi.stop as usize).wrapping_sub(self.words.as_ptr() as usize) >> 3
+        (self.abi.stop as usize).wrapping_sub(self.abi.heap as usize) >> 3
     }
     /// Sets the stack pointer from a word index.
     #[inline(always)]
     pub(crate) fn set_stop_index(&mut self, index: usize) {
-        self.abi.stop = self
-            .words
-            .as_ptr()
-            .cast::<u64>()
-            .cast_mut()
-            .wrapping_add(index);
+        self.abi.stop = self.abi.heap.wrapping_add(index);
     }
     /// The young heap top as an address, `c_p->htop`.
     #[inline(always)]
@@ -3091,13 +2725,13 @@ impl ProcessHeap {
     /// Address of the word at `index` in the young heap block.
     #[inline]
     pub fn word_address(&self, index: usize) -> *mut u64 {
-        (self.words.as_ptr() as usize).wrapping_add(index.wrapping_mul(8)) as *mut u64
+        self.abi.heap.wrapping_add(index)
     }
     /// Commit the native Erlang stack pointer before collection or interpretation.
     pub fn set_stack_pointer(&mut self, stop: *mut u64) {
-        let base = self.words.as_ptr() as usize;
+        let base = self.abi.heap as usize;
         let address = stop as usize;
-        assert!(address >= base && address <= base + self.words.len() * 8);
+        assert!(address >= base && address <= self.abi.hend as usize);
         assert_eq!((address - base) % 8, 0);
         let index = (address - base) / 8;
         assert!(index >= self.htop_index());
@@ -3182,11 +2816,12 @@ impl ProcessHeap {
     /// words)`: the `mbuf` fragments, the heap fragments of `msg_frag` and the abandoned heap.
     pub(crate) fn heap_frag_areas(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.mbufs()
-            .chain(self.msg_frag.iter().flat_map(MsgFrag::areas))
             .chain(
-                (!self.abandoned_heap.is_empty())
-                    .then(|| (self.abandoned_heap.as_ptr() as usize, self.abandoned_used)),
+                self.msg_frag
+                    .iter()
+                    .flat_map(crate::message::NodeFragment::fragment_areas),
             )
+            .chain(self.abandoned_heap().map(|heap| (heap.start, heap.used)))
     }
 
     /// Whether `address` lies in the used words of a heap fragment area
@@ -3194,48 +2829,6 @@ impl ProcessHeap {
     pub(crate) fn in_heap_frag_area(&self, address: usize) -> bool {
         self.heap_frag_areas()
             .any(|(start, used)| address >= start && address < start.saturating_add(used * 8))
-    }
-
-    /// Move a standalone message heap into this process without copying its terms.
-    ///
-    /// The source must have no live stack or old generation. Terms allocated in
-    /// it remain valid until this process next collects its fragments: its heap fragments
-    /// join `c_p->mbuf` in front (erts_flush_dirty_shadow_proc), its heap block is kept with
-    /// the received message data on `msg_frag`.
-    pub fn adopt_message_fragment(&mut self, mut source: ProcessHeap) -> Result<(), AdoptError> {
-        if source.stop_index() != source.words.len()
-            || source.old_htop != 0
-            || !source.old_words.is_empty()
-        {
-            return Err(AdoptError::NotStandalone);
-        }
-        // Port of erts/emulator/beam/erl_nfunc_sched.h (erts_flush_dirty_shadow_proc),
-        // OTP-29.1.1: the shadow's mbuf list goes in front of the process's, and its
-        // `mbuf_sz` is added.
-        let used = source.htop_index();
-        self.abi.mbuf_sz += used + source.abi.mbuf_sz;
-        let block = std::mem::take(&mut source.words);
-        source.abi.htop = std::ptr::null_mut();
-        source.abi.stop = std::ptr::null_mut();
-        let source_mbuf = source.abi.mbuf.take();
-        source.abi.mbuf_sz = 0;
-        self.abi.mbuf.prepend(source_mbuf);
-        if !block.is_empty() {
-            let memory = block.into_alloc_block();
-            let used = used.min(memory.len());
-            self.msg_frag.push(MsgFrag::Block { memory, used });
-        }
-        self.msg_frag.append(&mut source.msg_frag);
-        if !source.abandoned_heap.is_empty() {
-            let memory = std::mem::take(&mut source.abandoned_heap).into_alloc_block();
-            self.abi.mbuf_sz += source.abandoned_used;
-            self.msg_frag.push(MsgFrag::Block {
-                memory,
-                used: source.abandoned_used,
-            });
-        }
-        self.absorb_fragment_owners(&mut source);
-        Ok(())
     }
 
     /// Adopt a standalone `ErlHeapFragment` without copying its term words: the message
@@ -3255,7 +2848,7 @@ impl ProcessHeap {
             self.absorb_off_heap(off_heap, bin_vheap);
         });
         self.abi.mbuf_sz += fragment.len();
-        self.msg_frag.push(MsgFrag::Node(fragment));
+        self.msg_frag.push(fragment);
     }
 
     /// Adopt the data of a received message, wherever it was allocated.
@@ -3273,14 +2866,16 @@ impl ProcessHeap {
     /// Flush the heap a dirty job built directly into this process's free heap window.
     // Port of erts/emulator/beam/erl_nfunc_sched.h (erts_flush_dirty_shadow_proc), OTP-29.1.1.
     pub fn flush_dirty_shadow(&mut self, mut source: ProcessHeap) {
-        debug_assert!(source.words.borrowed);
-        debug_assert_eq!(source.words.ptr, self.words.ptr);
-        debug_assert_eq!(source.old_words.ptr, self.old_words.ptr);
-        debug_assert_eq!(source.abandoned_heap.ptr, self.abandoned_heap.ptr);
+        debug_assert!(source.abi.static_flags & ERTS_STC_FLG_SHADOW_PROC != 0);
         debug_assert_eq!(source.abi.stop, self.abi.stop);
         debug_assert_eq!(source.abi.heap, self.abi.heap);
         debug_assert_eq!(source.abi.hend, self.abi.hend);
+        debug_assert_eq!(source.abi.abandoned_heap, self.abi.abandoned_heap);
+        debug_assert_eq!(source.abi.heap_sz, self.abi.heap_sz);
         debug_assert_eq!(source.abi.high_water, self.abi.high_water);
+        debug_assert_eq!(source.abi.old_heap, self.abi.old_heap);
+        debug_assert_eq!(source.abi.old_htop, self.abi.old_htop);
+        debug_assert_eq!(source.abi.old_hend, self.abi.old_hend);
         debug_assert!(self.abi.htop <= source.abi.htop && source.abi.htop <= self.abi.stop);
 
         self.abi.htop = source.abi.htop;
@@ -3297,7 +2892,7 @@ impl ProcessHeap {
     pub fn message_data_size(&self) -> usize {
         self.mbufs()
             .map(|(_, used)| used)
-            .chain(self.msg_frag.iter().map(MsgFrag::len))
+            .chain(self.msg_frag.iter().map(crate::message::NodeFragment::len))
             .fold(self.htop_index(), usize::saturating_add)
     }
 
@@ -3542,16 +3137,18 @@ impl Default for ProcessHeap {
 
 impl Drop for ProcessHeap {
     fn drop(&mut self) {
-        // The off-heap lists link objects in the heap blocks and the `mbuf` fragments, which
-        // drop after them with `abi`: release the lists first.
-        crate::gc::release_off_heap_chain(self.abi.off_heap.first);
-        self.abi.off_heap.first = 0;
-        drop(std::mem::take(&mut self.owners));
+        if self.abi.static_flags & ERTS_STC_FLG_SHADOW_PROC != 0 {
+            // erl_process.c (erts_cleanup_empty_process): the real process owns the heaps.
+            crate::gc::release_off_heap_chain(self.abi.off_heap.first);
+            drop(std::mem::take(&mut self.owners));
+        } else {
+            self.clear_for_exit();
+        }
     }
 }
 impl HeapAlloc for ProcessHeap {
     fn allocator_identity(&self) -> usize {
-        self.words.as_ptr() as usize
+        self.abi.heap as usize
     }
     fn words_left(&self) -> Option<usize> {
         self.alloc_words_left()
@@ -3562,7 +3159,7 @@ impl HeapAlloc for ProcessHeap {
         if start == end || self.detached {
             return start != end;
         }
-        let base = self.words.as_ptr() as usize;
+        let base = self.abi.heap as usize;
         let top = base + self.htop_index() * 8;
         let address = start as usize;
         !(address >= base && address < top && end as usize == top)
@@ -3588,7 +3185,7 @@ impl HeapAlloc for ProcessHeap {
         }
         // Port of erts/emulator/beam/erl_vm.h:164-173 (HRelease): on the heap the top moves
         // back, else the newest fragment shrinks (erts_heap_frag_shrink).
-        let base = self.words.as_ptr() as usize;
+        let base = self.abi.heap as usize;
         let top = base + self.htop_index() * 8;
         let address = start as usize;
         if address >= base && address < top && end as usize == top {
@@ -3613,7 +3210,7 @@ impl HeapAlloc for ProcessHeap {
     }
     #[inline]
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
-        if self.abi.heap.is_null() {
+        if self.detached {
             return self.owners.detached.as_deref_mut()?.alloc(words);
         }
         let top = self.abi.htop as usize;
@@ -3765,8 +3362,8 @@ impl HeapAlloc for ProcessHeap {
         } else {
             0
         };
-        let old_start = self.old_words.as_ptr() as usize;
-        let old_end = old_start.wrapping_add(self.old_htop.wrapping_mul(8));
+        let old_start = self.abi.old_heap as usize;
+        let old_end = self.abi.old_htop as usize;
         let old_generation = bin_ref >= old_start && bin_ref < old_end;
         if old_generation {
             self.owners.0.vheap.old = self.owners.0.vheap.old.wrapping_add(increase);
@@ -7281,7 +6878,6 @@ mod heap_block_tests {
         // erl_gc.c:2101 (erts_deallocate_young_generation): heap ownership ends, while the
         // process prefix remains available to the post-exit scheduler path.
         let mut heap = ProcessHeap::with_words(64);
-        let heap_start = heap.abi.heap;
         heap.abi.self_pid = 0x1234;
         heap.abi.fcalls = 3882;
         heap.abi.i = 0x1111_usize as *const core::ffi::c_void;
@@ -7304,7 +6900,9 @@ mod heap_block_tests {
             heap.abi.state.load(std::sync::atomic::Ordering::Relaxed),
             0x4444
         );
-        similar_asserts::assert_eq!(heap.abi.heap, heap_start);
+        assert!(heap.abi.heap.is_null());
+        assert!(heap.abi.hend.is_null());
+        similar_asserts::assert_eq!(heap.abi.heap_sz, 0);
         similar_asserts::assert_eq!(heap.abi.mbuf_sz, 0);
     }
 
@@ -7313,10 +6911,10 @@ mod heap_block_tests {
         arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = ProcessHeap::with_words(64);
         heap.delay_collection(1);
-        assert!(!heap.abandoned_heap.is_empty());
+        assert!(heap.has_abandoned_heap());
         heap.clear_for_exit();
-        assert!(heap.abandoned_heap.is_empty());
-        assert!(heap.words.is_empty());
+        assert!(!heap.has_abandoned_heap());
+        assert!(heap.abi.heap.is_null());
         assert!(heap.abi.mbuf.is_empty());
         assert!(!heap.has_flag(pflags::F_ABANDONED_HEAP_USE));
     }
@@ -7408,22 +7006,25 @@ mod heap_block_tests {
     }
 
     #[test]
-    fn realloc_preserves_the_user_prefix_and_can_shrink() {
+    fn heap_realloc_preserves_words_and_can_shrink() {
+        use crate::raw::heap_words::heap_realloc;
         arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut heap = ProcessHeap::with_words(64);
-        assert!(heap.old_words.is_empty());
-        heap.words.words_mut()[0] = 0x1111;
-        heap.words.words_mut()[3] = 0x2222;
-        heap.words.words_mut()[60] = 0x3333;
-        heap.words.realloc(128);
-        similar_asserts::assert_eq!(heap.words.len(), 128);
-        similar_asserts::assert_eq!(heap.words.words()[0], 0x1111);
-        similar_asserts::assert_eq!(heap.words.words()[3], 0x2222);
-        similar_asserts::assert_eq!(heap.words.words()[60], 0x3333);
-        heap.words.realloc(32);
-        similar_asserts::assert_eq!(heap.words.len(), 32);
-        similar_asserts::assert_eq!(heap.words.words()[0], 0x1111);
-        similar_asserts::assert_eq!(heap.words.words()[3], 0x2222);
+        assert!(heap.abi.old_heap.is_null());
+        super::store(heap.abi.heap, 0x1111);
+        super::store(heap.abi.heap.wrapping_add(3), 0x2222);
+        super::store(heap.abi.heap.wrapping_add(60), 0x3333);
+        let grown = heap_realloc(heap.abi.heap, heap.abi.heap_sz, 128);
+        heap.set_young_heap(grown, 128);
+        similar_asserts::assert_eq!(heap.capacity_words(), 128);
+        similar_asserts::assert_eq!(super::load(grown), 0x1111);
+        similar_asserts::assert_eq!(super::load(grown.wrapping_add(3)), 0x2222);
+        similar_asserts::assert_eq!(super::load(grown.wrapping_add(60)), 0x3333);
+        let shrunk = heap_realloc(heap.abi.heap, heap.abi.heap_sz, 32);
+        heap.set_young_heap(shrunk, 32);
+        similar_asserts::assert_eq!(heap.capacity_words(), 32);
+        similar_asserts::assert_eq!(super::load(shrunk), 0x1111);
+        similar_asserts::assert_eq!(super::load(shrunk.wrapping_add(3)), 0x2222);
     }
 
     #[test]

@@ -1819,8 +1819,8 @@ pub(crate) fn reset_system_logger() {
 // Port of erts/emulator/beam/erl_alloc.c:1708-1840 (handle_args), OTP-29.1.1.
 fn allocator_global_settings(
     flags: &[arinsal_args::IgnoredFlag],
-) -> (i64, i64, i64, i64, &'static str, i64, u64, bool) {
-    let (mut amcbf, mut rmcbf, mut mcs, mut mmap_scs) = (4 * 1024 * 1024, 20, 10, 0);
+) -> (i64, i64, i64, &'static str, i64, u64, bool) {
+    let (mut amcbf, mut rmcbf, mut mcs) = (4 * 1024 * 1024, 20, 10);
     let (mut lock_memory, mut ycs, mut mmc, mut sac) = ("no", 1024 * 1024, u64::MAX, true);
     for flag in flags {
         let Some(value) = flag.value.as_deref() else {
@@ -1838,13 +1838,12 @@ fn allocator_global_settings(
             "+MMamcbf" => amcbf = amount.saturating_mul(1024).min(i64::MAX as u64) as i64,
             "+MMrmcbf" => rmcbf = amount.min(i64::MAX as u64) as i64,
             "+MMmcs" => mcs = amount.min(i64::MAX as u64) as i64,
-            "+MMscs" => mmap_scs = amount.saturating_mul(1024 * 1024).min(i64::MAX as u64) as i64,
             "+Muycs" => ycs = amount.saturating_mul(1024).min(i64::MAX as u64) as i64,
             "+Mummc" => mmc = amount,
             _ => {}
         }
     }
-    (amcbf, rmcbf, mcs, mmap_scs, lock_memory, ycs, mmc, sac)
+    (amcbf, rmcbf, mcs, lock_memory, ycs, mmc, sac)
 }
 
 // Port of erts/emulator/beam/erl_alloc.c (erts_alloc_init, handle_au_arg), OTP-29.1.1.
@@ -1982,8 +1981,7 @@ fn all_allocator_options(process: &mut Process) -> Result<Term, VmError> {
     // Port of erl_alloc.c:2902 (erts_allocator_options).
     alloc_atoms::note_allocator_catalog();
     let active = arinsal_args::active_allocator_options();
-    let (amcbf, rmcbf, mcs, mmap_scs, lock_memory, ycs, mmc, sac) =
-        allocator_global_settings(&active.flags);
+    let (amcbf, rmcbf, mcs, lock_memory, ycs, mmc, sac) = allocator_global_settings(&active.flags);
     let schedulers = active
         .schedulers
         .and_then(|count| usize::try_from(count).ok())
@@ -2070,10 +2068,7 @@ fn all_allocator_options(process: &mut Process) -> Result<Term, VmError> {
     ]));
     configured.push(O::Tuple(vec![
         O::Atom("erts_mmap".into()),
-        O::List {
-            elems: vec![option("scs", O::Int(mmap_scs))],
-            tail: Box::new(O::Nil),
-        },
+        alloc_info::mmap_options_owned(arinsal_alloc::mmap::default_mapper().info_options()),
     ]));
     configured.push(O::Tuple(vec![
         O::Atom("lock_physical_memory".into()),
@@ -2917,22 +2912,21 @@ pub(crate) struct MemorySources {
     pub(crate) code: crate::load::CodeTableBytes,
     /// ETS table and segment structures kept outside the `ets_alloc` blocks (`ets_alloc`).
     pub(crate) ets: u64,
-    /// Persistent terms (`literal_alloc`).
-    pub(crate) persistent: u64,
+    /// Persistent-term hash table (`ll_alloc`).
+    pub(crate) persistent_table: u64,
     pub(crate) process_table: u64,
     pub(crate) port_table: u64,
 }
 
 impl MemorySources {
     pub(crate) fn gather(process: &Process) -> Self {
-        let (_, persistent) = process.persistent_terms().info();
         Self {
             atom: global_atoms().memory(),
             code: process
                 .runtime
                 .with_active_code(|_, tables| tables.table_bytes()),
             ets: ets_structure_bytes(process),
-            persistent: persistent as u64,
+            persistent_table: process.persistent_terms().table_bytes() as u64,
             process_table: process
                 .runtime
                 .scheduler()
@@ -2946,12 +2940,10 @@ impl MemorySources {
 
     /// Bytes Arinsal holds in its own structures that erts allocates from `allocator`.
     // Port of the ERTS_ALC_T_* to allocator mapping of erts/emulator/beam/erl_alloc.types
-    // (ETS data in ets_alloc, persistent terms in literal_alloc, atoms, code tables and the
-    // process and port tables in ll_alloc), OTP-29.1.1.
+    // (ETS data in ets_alloc, atoms and runtime tables in ll_alloc), OTP-29.1.1.
     pub(crate) fn blocks_in(&self, allocator: &str) -> u64 {
         match allocator {
             "ets_alloc" => self.ets,
-            "literal_alloc" => self.persistent,
             "ll_alloc" => self
                 .atom
                 .table
@@ -2963,6 +2955,7 @@ impl MemorySources {
                 .saturating_add(self.code.fun_table)
                 .saturating_add(self.code.fun_list)
                 .saturating_add(self.code.module_refs)
+                .saturating_add(self.persistent_table)
                 .saturating_add(self.process_table)
                 .saturating_add(self.port_table),
             _ => 0,

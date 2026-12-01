@@ -191,7 +191,75 @@ run(12) ->
         process_flag(trap_exit, true),
         erlang:exit(self(), kill)
     end),
-    receive {'DOWN', Ref, process, Child, killed} -> killed after 1000 -> timeout end.
+    receive {'DOWN', Ref, process, Child, killed} -> killed after 1000 -> timeout end;
+run(13) ->
+    monitor_exit_reason(normal, on_heap),
+    monitor_exit_reason(normal, off_heap);
+run(14) ->
+    Reason = {boxed, binary:copy(<<"reason">>, 64), make_ref()},
+    monitor_exit_reason(Reason, on_heap),
+    monitor_exit_reason(Reason, off_heap);
+run(15) ->
+    process_flag(trap_exit, true),
+    process_flag(message_queue_data, off_heap),
+    Self = self(),
+    Reason = {boxed, binary:copy(<<"linked">>, 64), make_ref()},
+    Child = spawn_link(fun() ->
+        receive go -> Self ! before_exit, exit(Reason) end
+    end),
+    Child ! go,
+    receive before_exit -> ok after 3000 -> exit(no_message) end,
+    true = erlang:garbage_collect(),
+    receive {'EXIT', Child, Reason} -> ok after 3000 -> exit(no_link_exit) end,
+    {links, Links} = process_info(self(), links),
+    false = lists:member(Child, Links),
+    {Watcher, Ref} = spawn_monitor(fun() ->
+        spawn_link(fun() -> exit(Reason) end),
+        receive after 3000 -> exit(no_propagation) end
+    end),
+    receive {'DOWN', Ref, process, Watcher, Reason} -> ok
+    after 4000 -> exit(no_propagated_exit)
+    end;
+run(16) ->
+    Parent = self(),
+    Watcher = spawn(fun() ->
+        receive go -> ok end,
+        Child = spawn(fun() -> receive die -> exit({boxed, reason}) end end),
+        Ref = monitor(process, Child, [priority, {tag, {custom, tag}}]),
+        Child ! die,
+        receive {Tag, Ref, process, Child, {boxed, reason}} -> Parent ! {received, Tag}
+        after 3000 -> Parent ! no_down
+        end
+    end),
+    1 = erlang:trace(Watcher, true, ['receive', {tracer, Parent}]),
+    Watcher ! go,
+    Traced = receive {trace, Watcher, 'receive', {TraceTag, _, process, _, {boxed, reason}}} ->
+        TraceTag
+    after 3000 -> no_trace
+    end,
+    Received = receive {received, ReceivedTag} -> ReceivedTag after 3000 -> no_message end,
+    {Traced, Received}.
+
+monitor_exit_reason(Reason, Queue) ->
+    process_flag(message_queue_data, Queue),
+    Self = self(),
+    Tag = {custom_down, binary:copy(<<"tag">>, 64), make_ref()},
+    Child = spawn(fun() ->
+        receive go -> Self ! before_down, exit(Reason) end
+    end),
+    {Monitor, Object} = case Queue of
+        on_heap -> {Child, Child};
+        off_heap ->
+            true = register(sig_down_test, Child),
+            {sig_down_test, {sig_down_test, node()}}
+    end,
+    Ref = monitor(process, Monitor, [{tag, Tag}]),
+    Child ! go,
+    receive before_down -> ok after 3000 -> exit(no_message) end,
+    true = erlang:garbage_collect(),
+    receive {Tag, Ref, process, Object, Reason} -> ok after 3000 -> exit(no_down) end,
+    false = demonitor(Ref, [info]),
+    ok.
 
 drain(Acc) ->
     receive
@@ -219,6 +287,30 @@ fn assert_scenario(reference: &RefErl, scenario: i64) {
         .eval_scheduled("sig_bifs", "run", &[Term::small(scenario).unwrap()], 1)
         .unwrap_or_else(|error| panic!("scenario {scenario}: {error}"));
     similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term), "scenario {scenario}");
+}
+
+#[test]
+fn immediate_monitor_down_keeps_custom_tag_across_gc() {
+    let reference = RefErl::start().expect("OTP 29.1.1");
+    assert_scenario(&reference, 13);
+}
+
+#[test]
+fn boxed_monitor_down_keeps_custom_tag_across_gc() {
+    let reference = RefErl::start().expect("OTP 29.1.1");
+    assert_scenario(&reference, 14);
+}
+
+#[test]
+fn linked_exit_keeps_boxed_reason_across_gc() {
+    let reference = RefErl::start().expect("OTP 29.1.1");
+    assert_scenario(&reference, 15);
+}
+
+#[test]
+fn priority_boxed_monitor_down_is_traced_before_installing_custom_tag() {
+    let reference = RefErl::start().expect("OTP 29.1.1");
+    assert_scenario(&reference, 16);
 }
 
 #[test]
