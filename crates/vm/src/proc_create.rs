@@ -2,7 +2,6 @@
 //! Port of erts/emulator/beam/erl_process.c and erl_gc.c, OTP-29.1.1.
 
 use super::*;
-use arinsal_alloc::typed::FixAllocBox;
 
 pub(crate) mod raw;
 
@@ -187,11 +186,9 @@ pub struct Process {
     /// it like erts' `setup_rootset`, so its words stay live. `NIL` when the token has no
     /// heap copy.
     pub(crate) seq_token_root: Term,
-    /// `p->seq_trace_clock` and `p->seq_trace_lastcnt` (erl_process.h:1112); the epoch of the
-    /// last `seq_trace:reset_trace/0` this process has applied.
+    /// `p->seq_trace_clock` and `p->seq_trace_lastcnt` (erl_process.h:1112).
     pub(crate) seq_trace_clock: u64,
     pub(crate) seq_trace_lastcnt: u64,
-    pub(crate) seq_trace_epoch: u64,
     /// A spawned child whose first action is the spawn reply: the token update of
     /// erl_process.c:12960-12965 happens when it first runs.
     pub(crate) seq_trace_spawn_pending: bool,
@@ -224,11 +221,6 @@ pub struct Process {
     /// Native continuation to install after an interpreted external call returns.
     pub(crate) native_resume_after_call: Option<usize>,
     pub(crate) inbox: process::MessageQueue,
-    /// The borrow of the middle queue `sig_qs.cont`/`cont_last` (signals fetched from the
-    /// outer queue and not handled yet), whose words are in the prefix's `sig_qs`. Reached
-    /// through `sig_cont`/`sig_cont_mut`; the collector's root walk borrows it apart from the
-    /// heap while it roots the queued messages.
-    pub(crate) sig_cont: arinsal_sched::SigContToken,
     pub(crate) receive_timeout_pos: Option<u64>,
     /// `def_arg_reg[0]` of a receive with a timer: where the process continues when it is
     /// scheduled in timed out: a native code address, 0 when unset.
@@ -242,17 +234,31 @@ pub struct Process {
     pub(crate) monitors: MonitorTree,
     /// `ERTS_P_LT_MONITORS(p)`: target monitor list embedded in the process block in erts.
     pub(crate) lt_monitors: TargetMonitorList,
-    pub(crate) cold: Option<FixAllocBox<ProcessCold>>,
-    /// `p->group_leader`. Kept on the process so a spawn does not allocate `ProcessCold`.
+    /// `p->next` of a dirty shadow process.
+    pub(crate) next: Option<crate::raw::dirty_shadow::ProcessLink>,
+    /// Stable snapshot and cursor for a trapped `persistent_term:get/0` call.
+    pub(crate) persistent_get_all: Option<Box<PersistentGetAll>>,
+    /// `p->dirty_sys_tasks`: replies pending dirty system execution.
+    pub(crate) dirty_sys_tasks: Vec<crate::signals::Pending>,
+    /// User priority reported by `process_info`.
+    pub(crate) user_priority: Option<Term>,
+    pub(crate) monitor_nodes: usize,
+    /// `p->parent` when the spawning process is external.
+    pub(crate) parent_external: Option<Box<arinsal_etf::OwnedTerm>>,
+    /// Target halves of NIF resource monitors.
+    pub(crate) resource_monitors: std::collections::BTreeMap<u64, arinsal_nif::ResourceMonitor>,
+    /// Literal-area release hold while an exiting process is still running dirty.
+    pub(crate) rla_block: Option<arinsal_pterm::RlaBlock>,
+    /// Receive-timeout pause for the active suspends (`ErtsPausedProcTimer`).
+    pub(crate) timer_pause: Option<crate::process::TimerPause>,
+    /// `p->group_leader`.
     pub(crate) group_leader: Option<arinsal_sched::Pid>,
     /// `p->parent` (erl_process.c:12756): the spawning process, `None` (`undefined`) for the
-    /// first process; a remote parent's external pid is `ProcessCold::parent_external`.
+    /// first process; a remote parent's external pid is `parent_external`.
     pub(crate) parent: Option<arinsal_sched::Pid>,
-    /// `p->u.terminate`. erts reuses the initial-call union; a side `ProcessCold` would
-    /// allocate on every exit.
-    exit_cont: Option<FixAllocBox<ExitCont>>,
-    /// Outermost `apply` operands that must stay GC roots. Nested applies spill into
-    /// `ProcessCold.apply_roots`.
+    /// `p->u.terminate`. erts reuses the initial-call union.
+    exit_cont: Option<raw::ContinueExitTrap>,
+    /// Outermost `apply` operands that must stay GC roots.
     pub(crate) apply_inline: [Term; 3],
     pub(crate) apply_inline_len: u8,
     /// The next native entry resumes a raw continuation already on the stack.
@@ -764,128 +770,37 @@ impl std::fmt::Debug for HeapFrag {
     }
 }
 
-/// Data shared by both halves. The origin can transfer the tag fragment under MAIN. The tag and name are rare,
-/// so they live in a separate box, as erts keeps them only in `ErtsMonitorDataExtended` /
-/// `ErtsMonitorDataTagHeap` (erl_monitor_link.h) and a plain monitor stays small.
+/// Optional arguments of `erts_monitor_create`.
 #[derive(Debug, Default)]
-pub struct MonitorInfo(Option<Box<MonitorExtension>>);
-
-impl crate::monitor_link::MonitorDataPart for MonitorInfo {
-    fn release(&mut self) {
-        drop(self.0.take());
-    }
-
-    #[inline(always)]
-    fn monitor_flags(&self) -> u32 {
-        let Some(extension) = self.0.as_ref() else {
-            return 0;
-        };
-        let mut flags = if extension.tag.is_some() {
-            crate::monitor_link::node_flag::TAG
-        } else {
-            0
-        };
-        if extension.name.is_some() || extension.port_name.is_some() {
-            flags |= crate::monitor_link::node_flag::NAME;
-        }
-        flags
-    }
-
-    /// The extension box stands for the fields `ErtsMonitorDataExtended` adds to a monitor.
-    fn extended_bytes(&self) -> usize {
-        self.0
-            .as_ref()
-            .map_or(0, |_| std::mem::size_of::<MonitorExtension>())
-    }
+pub struct MonitorInfo {
+    pub(crate) tag: Option<Term>,
+    pub(crate) name: Option<String>,
+    pub(crate) dist_origin: Option<DistOrigin>,
+    pub(crate) dist_target: Option<DistTarget>,
+    pub(crate) port_name: Option<arinsal_term::Atom>,
 }
 
-#[derive(Debug)]
-struct MonitorExtension {
-    /// `ErtsMonitorDataTagHeap`: the DOWN tag, or the pointer to its owned fragment.
-    tag: Option<arinsal_term::message::HeapFragTerm>,
-    target_heap: HeapFrag,
-    name: Option<String>,
-    dist_origin: Option<DistOrigin>,
-    dist_target: Option<DistTarget>,
-    port_name: Option<arinsal_term::Atom>,
-}
-
-// The tag word and its option retain the monitor extension's size and alignment.
-const _: () = {
-    type Tag = Option<arinsal_term::message::HeapFragTerm>;
-    assert!(size_of::<Tag>() == size_of::<Option<Term>>());
-    assert!(align_of::<Tag>() == align_of::<Option<Term>>());
-};
-
-impl MonitorExtension {
-    fn new(tag: Option<Term>) -> Box<Self> {
-        Box::new(Self {
-            tag: tag.map(arinsal_term::message::HeapFragTerm::new),
-            target_heap: HeapFrag::default(),
-            name: None,
-            dist_origin: None,
-            dist_target: None,
-            port_name: None,
-        })
-    }
-}
+impl crate::monitor_link::MonitorDataPart for MonitorInfo {}
 
 /// The remote target of an `ERTS_MON_TYPE_DIST_PROC` monitor a local process holds, as
 /// `ErtsMonitorDataExtended` keeps it: the origin half's `other.item` (the external pid, or
-/// the node of a monitor by name, whose name is the monitor's `name`), the reference sent in
-/// `DOP_MONITOR_P` (`md.ref`), both copied into the monitor's `heap`, and the connection the
+/// the node of a monitor by name, whose name is the monitor's `name`), and the connection the
 /// target half was inserted in, or the dead-dist record of a monitor made while not
 /// connected (`dist`).
 #[derive(Debug)]
 pub(crate) struct DistTarget {
-    target: Term,
-    reference: Term,
-    _heap: HeapFrag,
+    pub(crate) target: Term,
     pub(crate) dist: std::sync::Arc<crate::monitor_link::MonLnkDist>,
-    /// The parts of a pending-spawn monitor (`ERTS_ML_FLG_SPAWN_PENDING`), `None` for any
-    /// other monitor.
-    spawn: Option<Box<SpawnPending>>,
-}
-
-/// The parts of `ErtsMonitorDataExtended` a pending distributed spawn uses (dist.c
-/// erts_internal_dist_spawn_request_4, erts_monitor_create with `am_pending`): the reply tag
-/// erts keeps in `u.name` until the reply, the child pid or error atom that replaces
-/// `am_pending` in `origin.other.item` (copied into the words `erts_monitor_create` reserved),
-/// and the exiting parent waiting for it (`u.target.other.ptr`).
-struct SpawnPending {
-    /// `u.name`: the reply tag, in the monitor's heap.
-    reply_tag: Term,
-    /// `origin.other.item` once the reply arrived; written once, by the parent
-    /// (handle_dist_spawn_reply) or under `dist->mtx` (dist_pend_spawn_exit_save_child_result,
-    /// erts_dist_pend_spawn_exit_parent_setup).
-    item: std::sync::OnceLock<(HeapFrag, Term)>,
-    /// `u.target.other.ptr`: the suspended exiting parent, resumed by whoever takes it.
-    /// Written and taken under `dist->mtx`.
-    waiter: std::sync::Mutex<Option<arinsal_sched::SuspendedProcess<crate::Process>>>,
-}
-
-impl std::fmt::Debug for SpawnPending {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SpawnPending")
-            .field("resolved", &self.item.get().is_some())
-            .finish_non_exhaustive()
-    }
+    pub(crate) reply_tag: Option<Term>,
 }
 
 impl DistTarget {
-    /// Copy `target` and `reference` into the monitor's heap (erts_monitor_create).
-    pub(crate) fn new(
-        target: Term,
-        reference: Term,
-        dist: std::sync::Arc<crate::monitor_link::MonLnkDist>,
-    ) -> Self {
-        let (heap, [target, reference]) = HeapFrag::copy([target, reference]);
+    /// The target copied into the monitor's heap (erts_monitor_create).
+    pub(crate) fn new(target: Term, dist: std::sync::Arc<crate::monitor_link::MonLnkDist>) -> Self {
         Self {
             target,
-            reference,
-            _heap: heap,
             dist,
-            spawn: None,
+            reply_tag: None,
         }
     }
 
@@ -893,72 +808,13 @@ impl DistTarget {
     /// is copied into the monitor's heap with the reference (dist.c
     /// erts_internal_dist_spawn_request_4: erts_monitor_create(.., am_pending, tag, ..)).
     pub(crate) fn spawn_pending(
-        reference: Term,
         reply_tag: Term,
         dist: std::sync::Arc<crate::monitor_link::MonLnkDist>,
     ) -> Self {
-        let (heap, [reference, reply_tag]) = HeapFrag::copy([reference, reply_tag]);
         Self {
             target: Term::atom(arinsal_term::atoms::PENDING),
-            reference,
-            _heap: heap,
             dist,
-            spawn: Some(Box::new(SpawnPending {
-                reply_tag,
-                item: std::sync::OnceLock::new(),
-                waiter: std::sync::Mutex::new(None),
-            })),
-        }
-    }
-
-    /// `other.item`: the external pid, or the node of a monitor by name; for a spawn request
-    /// `am_pending` until the reply stored the child pid or the error atom.
-    pub(crate) fn target(&self) -> Term {
-        match self.spawn.as_ref().and_then(|spawn| spawn.item.get()) {
-            Some((_, item)) => *item,
-            None => self.target,
-        }
-    }
-
-    /// `md.ref`.
-    pub(crate) fn reference(&self) -> Term {
-        self.reference
-    }
-
-    /// The reply tag of a spawn request (`mdep->u.name` while pending).
-    pub(crate) fn reply_tag(&self) -> Option<Term> {
-        self.spawn.as_ref().map(|spawn| spawn.reply_tag)
-    }
-
-    /// Replace `am_pending` in `other.item` by the spawn result, copied into the monitor
-    /// (`omon->other.item = copy_struct(result, ..)`). Return the stored term so the
-    /// caller can publish it in the origin half without copying it again.
-    pub(crate) fn set_item(&self, result: Term) -> Term {
-        let Some(spawn) = self.spawn.as_ref() else {
-            return self.target;
-        };
-        spawn
-            .item
-            .get_or_init(|| {
-                let (heap, [item]) = HeapFrag::copy([result]);
-                (heap, item)
-            })
-            .1
-    }
-
-    /// `mdp->u.target.other.ptr`: set (`Some`) or take (`None`) the waiting exiting parent.
-    pub(crate) fn swap_waiter(
-        &self,
-        waiter: Option<arinsal_sched::SuspendedProcess<crate::Process>>,
-    ) -> Option<arinsal_sched::SuspendedProcess<crate::Process>> {
-        let spawn = self.spawn.as_ref()?;
-        let mut slot = spawn
-            .waiter
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match waiter {
-            Some(waiter) => slot.replace(waiter),
-            None => slot.take(),
+            reply_tag: Some(reply_tag),
         }
     }
 }
@@ -970,8 +826,7 @@ impl DistTarget {
 #[derive(Debug)]
 pub(crate) struct DistOrigin {
     pub(crate) watcher: Term,
-    reference: Term,
-    _heap: HeapFrag,
+    pub(crate) reference: Term,
     pub(crate) dist: std::sync::Arc<crate::monitor_link::MonLnkDist>,
 }
 
@@ -982,11 +837,9 @@ impl DistOrigin {
         reference: Term,
         dist: std::sync::Arc<crate::monitor_link::MonLnkDist>,
     ) -> Self {
-        let (heap, [watcher, reference]) = HeapFrag::copy([watcher, reference]);
         Self {
             watcher,
             reference,
-            _heap: heap,
             dist,
         }
     }
@@ -1003,85 +856,42 @@ impl MonitorInfo {
     /// `name`: the registered name of a monitor created by name; its DOWN object is
     /// `{Name, Node}`.
     pub(crate) fn new(tag: Option<Term>, name: Option<String>) -> Self {
-        if tag.is_none() && name.is_none() {
-            return Self(None);
+        Self {
+            tag,
+            name,
+            ..Self::default()
         }
-        let mut extension = MonitorExtension::new(tag);
-        extension.name = name;
-        Self(Some(extension))
-    }
-
-    /// An external pid of this node's previous incarnation, stored in the monitor heap.
-    // Port of erts/emulator/beam/erl_monitor_link.c (erts_monitor_create), OTP-29.1.1.
-    pub(crate) fn stale_local_process(tag: Option<Term>, target: Term) -> (Self, Term) {
-        let mut extension = MonitorExtension::new(tag);
-        let (heap, [target]) = HeapFrag::copy([target]);
-        extension.target_heap = heap;
-        (Self(Some(extension)), target)
     }
 
     /// This monitor info for a monitor of the remote `target`.
-    pub(crate) fn with_dist_target(self, target: DistTarget) -> Self {
-        let mut extension = self.0.unwrap_or_else(|| MonitorExtension::new(None));
-        extension.dist_target = Some(target);
-        Self(Some(extension))
-    }
-
-    /// The remote target of a monitor this process holds.
-    pub(crate) fn dist_target(&self) -> Option<&DistTarget> {
-        self.0.as_ref()?.dist_target.as_ref()
+    pub(crate) fn with_dist_target(mut self, target: DistTarget) -> Self {
+        self.dist_target = Some(target);
+        self
     }
 
     /// The shared data of a monitor of a local process by the external `origin`, created by
     /// the name `name` when it has one.
     pub(crate) fn dist_origin(origin: DistOrigin, name: Option<String>) -> Self {
-        let mut extension = MonitorExtension::new(None);
-        extension.name = name;
-        extension.dist_origin = Some(origin);
-        Self(Some(extension))
-    }
-
-    /// The external watcher of a monitor of a local process.
-    pub(crate) fn external_origin(&self) -> Option<&DistOrigin> {
-        self.0.as_ref()?.dist_origin.as_ref()
+        Self {
+            name,
+            dist_origin: Some(origin),
+            ..Self::default()
+        }
     }
 
     /// The shared part of a port monitor: its DOWN tag (`None` for `'DOWN'`) and the registered
     /// name it was created with, as `erts_monitor_create(ERTS_MON_TYPE_PORT, .., name, tag)`
     /// keeps both in `ErtsMonitorDataExtended`.
     pub(crate) fn with_port_name(tag: Option<Term>, name: Option<arinsal_term::Atom>) -> Self {
-        if tag.is_none() && name.is_none() {
-            return Self::default();
+        Self {
+            tag,
+            port_name: name,
+            ..Self::default()
         }
-        let mut extension = MonitorExtension::new(tag);
-        extension.port_name = name;
-        Self(Some(extension))
-    }
-
-    pub(crate) fn port_name(&self) -> Option<arinsal_term::Atom> {
-        self.0.as_ref()?.port_name
-    }
-
-    /// Transfer the DOWN tag and its fragment under the origin's MAIN lock.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (save_heap_frag_eterm), OTP-29.1.1.
-    pub(crate) fn take_down_tag(&self) -> (Term, Option<arinsal_term::message::NodeFragment>) {
-        self.0
-            .as_ref()
-            .and_then(|extension| extension.tag.as_ref())
-            .map_or((Term::atom(arinsal_term::atoms::DOWN), None), |tag| {
-                tag.take()
-            })
     }
 
     pub(crate) fn name(&self) -> Option<&str> {
-        self.0.as_ref()?.name.as_deref()
-    }
-
-    /// The registered name in `ErtsMonitorDataExtended.u.name`.
-    pub(crate) fn name_term(&self) -> Option<Term> {
-        self.port_name()
-            .map(Term::atom)
-            .or_else(|| self.name().map(crate::atom_cache::put))
+        self.name.as_deref()
     }
 }
 
@@ -1091,6 +901,8 @@ impl MonitorInfo {
 pub type MonitorSignal = arinsal_sched::Event<crate::process::Message>;
 pub(crate) type ProcessMonitor =
     crate::monitor_link::Monitor<MonitorInfo, OriginMonitor, MonitorSignal>;
+pub(crate) type ProcessMonitorRef<'a> =
+    crate::monitor_link::MonitorRef<'a, MonitorInfo, OriginMonitor, MonitorSignal>;
 /// The allocation both halves of a monitor share (`ErtsMonitorData`).
 pub type ProcessMonitorData =
     crate::monitor_link::MonitorData<MonitorInfo, OriginMonitor, MonitorSignal>;
@@ -1103,7 +915,7 @@ pub(crate) type TargetMonitorList =
 /// Both halves of a new monitor of `target` by `origin` (erts `erts_monitor_create`): the
 /// origin half's `other` is the target, the target half's the origin.
 pub(crate) fn create_monitor(
-    reference: u64,
+    reference: arinsal_term::Term,
     origin: arinsal_term::Term,
     target: arinsal_term::Term,
     info: MonitorInfo,
@@ -1115,7 +927,7 @@ pub(crate) fn create_monitor(
 /// [`create_monitor`] on the creating scheduler's allocator index `ix` when the caller has it.
 pub(crate) fn create_monitor_at(
     ix: Option<usize>,
-    reference: u64,
+    reference: arinsal_term::Term,
     origin: arinsal_term::Term,
     target: arinsal_term::Term,
     info: MonitorInfo,
@@ -1149,6 +961,9 @@ pub(crate) fn origin_monitor_with_reference(
     target: arinsal_term::Term,
     state: OriginMonitor,
 ) -> ProcessMonitor {
+    if matches!(state, OriginMonitor::Alias) {
+        return ProcessMonitor::create_alias(reference, creator);
+    }
     let (origin, _target) = crate::monitor_link::Monitor::create(
         state.kind(),
         reference,
@@ -1177,14 +992,14 @@ pub enum AliasMode {
 /// The reference flags of a new monitor or alias: `alias_priority` is `ERTS_ML_FLG_PRIO_ALIAS`
 /// (`alias([priority])` only); a priority monitor adds `with_prio_ml` itself.
 pub(crate) fn monitor_reference(
-    id: u64,
+    term: arinsal_term::Term,
     alias_mode: Option<AliasMode>,
     alias_priority: bool,
 ) -> crate::monitor_link::MonitorReference {
     let mut reference = if let Some(mode) = alias_mode {
-        crate::monitor_link::MonitorReference::pid_ref(id).with_alias_mode(mode)
+        crate::monitor_link::MonitorReference::pid_ref(term).with_alias_mode(mode)
     } else {
-        crate::monitor_link::MonitorReference::ordinary(id)
+        crate::monitor_link::MonitorReference::ordinary(term)
     };
     if alias_mode.is_some() && alias_priority {
         reference = reference.with_alias_priority();
@@ -1206,38 +1021,16 @@ pub enum OriginMonitor {
     },
     /// `ERTS_MON_TYPE_DIST_PORT`: an external port of an old incarnation of this node.
     DistPort {
-        /// Boxed so the common origin entries stay small: the monitor tree allocates a node
-        /// per entry sized by its largest variant.
-        object: std::mem::ManuallyDrop<Box<arinsal_etf::OwnedTerm>>,
+        object: Term,
     },
     Alias,
+    Suspend,
     /// `ERTS_MON_TYPE_PORT` with a port as the origin (`driver_monitor_process`): the process
     /// holds the target half.
     PortOrigin,
 }
 
-impl crate::monitor_link::MonitorDataPart for OriginMonitor {
-    fn release(&mut self) {
-        if let Self::DistPort { object } = self {
-            raw::drop_dist_port_monitor_object(object);
-        }
-    }
-
-    /// `NC_HEAP_SIZE(mdep->md.origin.other.item)` of a `ERTS_MON_TYPE_DIST_PORT` monitor: the
-    /// external port is kept in its own box.
-    fn extended_bytes(&self) -> usize {
-        match self {
-            Self::DistPort { .. } => std::mem::size_of::<arinsal_etf::OwnedTerm>(),
-            _ => 0,
-        }
-    }
-}
-
-impl Drop for OriginMonitor {
-    fn drop(&mut self) {
-        crate::monitor_link::MonitorDataPart::release(self);
-    }
-}
+impl crate::monitor_link::MonitorDataPart for OriginMonitor {}
 
 impl OriginMonitor {
     /// The erts monitor type of this entry (`ERTS_MON_TYPE_*`).
@@ -1249,6 +1042,7 @@ impl OriginMonitor {
             Self::Port { .. } | Self::PortOrigin => node_type::MONITOR_PORT,
             Self::DistPort { .. } => node_type::MONITOR_DIST_PORT,
             Self::Alias => node_type::MONITOR_ALIAS,
+            Self::Suspend => node_type::MONITOR_SUSPEND,
         }
     }
 }
@@ -1282,69 +1076,6 @@ pub(crate) fn port_link(port: arinsal_term::Term) -> crate::monitor_link::Link {
 /// data is its [`MonitorInfo`].
 #[derive(Clone, Debug)]
 pub struct OriginHalf;
-
-/// Rare per-process work, including the literal-area release hold and the receive-timeout
-/// pause of a suspended process.
-#[derive(Default)]
-pub(crate) struct SliceWork {
-    /// Hold on literal-area release taken when the process exited while executing dirty: the
-    /// job may access any term on the heap, literals included, until it stops
-    /// (`trap_state->block_rla_ref`, erl_process.c:14374).
-    pub(crate) rla_block: Option<arinsal_pterm::RlaBlock>,
-    /// Call site (module, ip) of a traced native BIF whose call event was emitted and which
-    /// yielded before finishing, with the trace actions its return events still need.
-    /// Receive-timeout pause of the active suspends (erts `common.timer` as `ErtsPausedProcTimer`).
-    pub(crate) timer_pause: Option<crate::process::TimerPause>,
-}
-
-/// Read access to the slice work through the cold part; writes go through
-/// `Process::slice_mut`.
-impl std::ops::Deref for ProcessCold {
-    type Target = SliceWork;
-    #[inline(always)]
-    fn deref(&self) -> &SliceWork {
-        &self.work
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct ProcessCold {
-    /// `next` of a dirty shadow process (`None` on a real process).
-    pub(crate) next: Option<crate::raw::dirty_shadow::ProcessLink>,
-    /// Stable snapshot and cursor for a trapped `persistent_term:get/0` call.
-    pub(crate) persistent_get_all: Option<Box<PersistentGetAll>>,
-    /// Operand registers of `apply` calls in progress. A callee may collect before it
-    /// yields back to re-execute the apply, so these stay GC roots until it returns.
-    pub(crate) apply_roots: Vec<Term>,
-    /// erts `c_p->dirty_sys_tasks`: tasks answered once the dirty scheduler has run the
-    /// collection the process was scheduled out for (`save_dirty_task`).
-    pub(crate) dirty_sys_tasks: Vec<crate::signals::Pending>,
-    pub(crate) flags: ProcFlags,
-    pub(crate) monitor_nodes: usize,
-    pub(crate) group_leader: Option<arinsal_sched::Pid>,
-    /// `p->parent` when the spawning process is external (a distributed spawn request).
-    pub(crate) parent_external: Option<Box<arinsal_etf::OwnedTerm>>,
-    /// Remote-process monitors. `demonitor` of any other ref does not take the
-    /// node-table lock: erts finds `ERTS_MON_TYPE_DIST_PROC` in this process's
-    /// own monitor tree (`bif.c` `demonitor`), not in a global scan.
-    pub(crate) dist_monitors: std::collections::BTreeSet<u64>,
-    /// Target halves of NIF resource monitors (erts `ERTS_MON_TYPE_RESOURCE` in `ERTS_P_LT_MONITORS`).
-    pub(crate) resource_monitors: std::collections::BTreeMap<u64, arinsal_nif::ResourceMonitor>,
-    /// Suspends this process holds on others, keyed by target (erts `ERTS_P_MONITORS` SUSPEND).
-    pub(crate) suspend_monitors: std::collections::BTreeMap<
-        arinsal_sched::Pid,
-        std::sync::Arc<crate::suspend::SuspendMonitor>,
-    >,
-    /// Suspend monitors others hold on this process, keyed by suspender (erts `ERTS_P_LT_MONITORS`).
-    pub(crate) suspended_by: std::collections::BTreeMap<
-        arinsal_sched::Pid,
-        std::sync::Arc<crate::suspend::SuspendMonitor>,
-    >,
-    /// Rare per-slice work (see [`SliceWork`]); reached through `Process::slice`/`slice_mut`.
-    /// Only the collector's root walk borrows it field-wise next to its sibling fields, for
-    /// roots whose update keeps the work pending.
-    pub(crate) work: SliceWork,
-}
 
 pub(crate) struct PersistentGetAll {
     pub(crate) snapshot: arinsal_pterm::Snapshot,
@@ -1539,11 +1270,11 @@ impl Process {
         self.exit_cont.is_some()
     }
     #[inline(always)]
-    pub(crate) fn set_exit_cont(&mut self, state: Option<FixAllocBox<ExitCont>>) {
+    pub(crate) fn set_exit_cont(&mut self, state: Option<raw::ContinueExitTrap>) {
         self.exit_cont = state;
     }
     #[inline(always)]
-    pub(crate) fn take_exit_cont(&mut self) -> Option<FixAllocBox<ExitCont>> {
+    pub(crate) fn take_exit_cont(&mut self) -> Option<raw::ContinueExitTrap> {
         self.exit_cont.take()
     }
     #[inline(always)]
@@ -1571,20 +1302,7 @@ impl Process {
     pub(crate) fn sig_cont_mut(
         &mut self,
     ) -> arinsal_sched::SigCont<'_, arinsal_sched::Event<crate::process::Message>> {
-        arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.sig_cont)
-    }
-    /// Runs `f` on the slice work when a cold part exists.
-    #[inline(always)]
-    pub(crate) fn take_work<R>(
-        &mut self,
-        f: impl FnOnce(&mut SliceWork) -> Option<R>,
-    ) -> Option<R> {
-        f(&mut self.cold.as_deref_mut()?.work)
-    }
-    /// The timer pause, for a change that leaves it in place.
-    #[inline(always)]
-    pub(crate) fn timer_pause_mut(&mut self) -> Option<&mut crate::process::TimerPause> {
-        self.cold.as_deref_mut()?.work.timer_pause.as_mut()
+        arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.inbox.cont_token)
     }
     /// `erts_proc_sig_fetch` of the outer queue through the signal probe, without a run context
     /// or a local process-info flush): onto the message queue or the middle queue.
@@ -1599,7 +1317,7 @@ impl Process {
         };
         let spliced = probe.fetch_signals(
             scheduler,
-            &mut arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.sig_cont),
+            &mut arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.inbox.cont_token),
             &mut self.inbox.entries,
             |flags| crate::trace::is_traced_word(flags, crate::trace::RECEIVE),
         );
@@ -1621,7 +1339,7 @@ impl Process {
             .expect("a running process has its signal probe from schedule-in");
         // `ERTS_MSG_RECV_TRACED(c_p)`, from `c_p->common.trace_flags`.
         let (locked, spliced) = probe.fetch_signals_receive::<Process>(
-            &mut arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.sig_cont),
+            &mut arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.inbox.cont_token),
             &mut self.inbox.entries,
             |flags| crate::trace::is_traced_word(flags, crate::trace::RECEIVE),
         );
@@ -1636,7 +1354,7 @@ impl Process {
     #[inline(always)]
     pub(crate) fn fetch_signals(&mut self, ctx: &mut arinsal_sched::RunCtx<'_, Process>) {
         let spliced = ctx.fetch_signals(
-            &mut arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.sig_cont),
+            &mut arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.inbox.cont_token),
             &mut self.inbox.entries,
             |flags| crate::trace::is_traced_word(flags, crate::trace::RECEIVE),
         );
@@ -1644,42 +1362,9 @@ impl Process {
             crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
         }
     }
-    /// The slice work of the cold state, if a cold part exists.
-    #[inline(always)]
-    pub(crate) fn slice(&self) -> Option<&SliceWork> {
-        self.cold.as_deref().map(|cold| &cold.work)
-    }
-    /// The slice work for change.
-    #[inline(always)]
-    pub(crate) fn slice_mut(&mut self) -> &mut SliceWork {
-        &mut self.cold_mut().work
-    }
-
-    #[inline]
-    pub(crate) fn cold_mut(&mut self) -> &mut ProcessCold {
-        if self.cold.is_none() {
-            self.allocate_cold();
-        }
-        self.cold.as_deref_mut().expect("cold part allocated")
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn allocate_cold(&mut self) {
-        self.cold = Some(
-            match self.heap.alloc_ix() {
-                Some(ix) => FixAllocBox::new_with_at(ix, ProcessCold::default),
-                None => FixAllocBox::new_with(ProcessCold::default),
-            }
-            .expect("ProcessCold allocation"),
-        );
-    }
-
     /// Group leader, or `fallback` when spawn did not record one (`p->group_leader`).
     pub(crate) fn group_leader_pid(&self, fallback: arinsal_sched::Pid) -> arinsal_sched::Pid {
-        self.group_leader
-            .or_else(|| self.cold.as_ref().and_then(|cold| cold.group_leader))
-            .unwrap_or(fallback)
+        self.group_leader.unwrap_or(fallback)
     }
 
     /// Construct a process of `runtime` with the erts minimum heap size.
@@ -1767,7 +1452,6 @@ impl Process {
             seq_token_root: Term::NIL,
             seq_trace_clock: 0,
             seq_trace_lastcnt: 0,
-            seq_trace_epoch: crate::seq_trace::current_epoch(),
             seq_trace_spawn_pending: false,
             initial: arinsal_term::ErtsCodeMfa {
                 module: 0,
@@ -1784,14 +1468,21 @@ impl Process {
             native_call_pc: 0,
             native_resume_after_call: None,
             inbox: process::MessageQueue::default(),
-            sig_cont: arinsal_sched::SigContToken::default(),
             receive_timeout_pos: None,
             receive_timeout_next: 0,
             receive_infinity: false,
             links: LinkTree::default(),
             monitors: MonitorTree::default(),
             lt_monitors: TargetMonitorList::default(),
-            cold: None,
+            next: None,
+            persistent_get_all: None,
+            dirty_sys_tasks: Vec::new(),
+            user_priority: None,
+            monitor_nodes: 0,
+            parent_external: None,
+            resource_monitors: Default::default(),
+            rla_block: None,
+            timer_pause: None,
             group_leader: None,
             parent: None,
             exit_cont: None,
@@ -1811,13 +1502,6 @@ impl Process {
         }
         process
     }
-    /// [`Process::ensure_objv`] that returns the collection's reduction cost instead of charging it,
-    /// for `arinsal_beamasm_gc_sync`, whose generated code subtracts the cost from FCALLS.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn ensure_uncharged(&mut self, words: usize, objv: &mut [Term]) -> u32 {
-        self.ensure_objv_cost(words, objv)
-    }
     /// Charge `cost` reductions for a collection against FCALLS, which stops at zero.
     // Port of erts/emulator/beam/bif.h (BUMP_REDS) as used by erl_gc.c
     // (`erts_gc_after_bif_call_lhf`, `erts_garbage_collect`), OTP-29.1.1.
@@ -1828,18 +1512,6 @@ impl Process {
             .fcalls
             .saturating_sub(cost.min(i32::MAX as u32) as i32)
             .max(0);
-    }
-    /// Charge a collection the epilogue of a BIF ran: its cost, or, when erts postponed it, the
-    /// rest of the slice.
-    // Port of erts/emulator/beam/erl_gc.c (`delay_garbage_collection` returns `reds_left` from
-    // `force_reschedule`, and `erts_gc_after_bif_call_lhf` bumps the process by it),
-    // OTP-29.1.1. The part of it that is not the process's own work is already in `esdp->virtual_reds`.
-    pub(crate) fn charge_gc_stats(&mut self, stats: &arinsal_term::GcStats) {
-        if stats.collections == 0 {
-            self.heap.abi.fcalls = 0;
-            return;
-        }
-        self.bump_gc_reds(stats.reductions);
     }
     /// Ensure with `objv` (the register array prefix the caller holds) as the roots, without
     /// a collection when the heap has room.
@@ -1879,12 +1551,6 @@ impl Process {
         {
             return 0;
         }
-        if !self.heap.gc_enabled() {
-            // Port of erts/emulator/beam/erl_gc.c:780-783 (garbage_collect with F_DISABLE_GC):
-            // the need is satisfied in a fresh heap fragment and the collection is delayed.
-            self.delay_heap_collection(words);
-            return 0;
-        }
         // Port of erts/emulator/beam/jit/arm/instr_common.cpp:94-99, OTP-29.1.1:
         // the native heap check uses S_RESERVED, but GC receives the raw `need`.
         let gc = self.collect_heap_roots_objv(
@@ -1893,11 +1559,6 @@ impl Process {
             &mut [],
             words,
         );
-        // Port of erl_gc.c:501-513 (`delay_garbage_collection`): a zero-need
-        // delayed collection forces rescheduling without manufacturing heap space.
-        if words == 0 && gc.collections == 0 {
-            return 0;
-        }
         // erl_gc.c:961 (garbage_collect): `ASSERT(need <= HEAP_LIMIT(p) - HEAP_TOP(p))`; the
         // collection (or the delayed collection's fresh heap) always leaves room for `need`.
         debug_assert!(
@@ -2007,53 +1668,6 @@ mod procdict_tests {
     }
 }
 
-/// `process_flag/2` values kept on the process: erts stores these as struct fields (`p->sig_qs.flags`, `ERTS_PSD_*`), not behind string keys. A field is
-/// `None` until the flag is first set; readers then report the erts default.
-#[derive(Default)]
-pub(crate) struct ProcFlags {
-    pub(crate) priority: Option<Term>,
-    pub(crate) priority_messages: Option<Term>,
-    pub(crate) save_calls: Option<Term>,
-    pub(crate) group_leader: Option<Term>,
-    pub(crate) fullsweep_after: Option<Term>,
-    pub(crate) min_heap_size: Option<Term>,
-    pub(crate) min_bin_vheap_size: Option<Term>,
-}
-
-impl ProcFlags {
-    fn slot(&mut self, name: &str) -> &mut Option<Term> {
-        match name {
-            "priority" => &mut self.priority,
-            "priority_messages" => &mut self.priority_messages,
-            "save_calls" => &mut self.save_calls,
-            "group_leader" => &mut self.group_leader,
-            "fullsweep_after" => &mut self.fullsweep_after,
-            "min_heap_size" => &mut self.min_heap_size,
-            "min_bin_vheap_size" => &mut self.min_bin_vheap_size,
-            other => unreachable!("unknown process flag {other}"),
-        }
-    }
-
-    /// The value of a flag by name, for the cold `process_info` paths.
-    pub(crate) fn get(&self, name: &str) -> Option<Term> {
-        match name {
-            "priority" => self.priority,
-            "priority_messages" => self.priority_messages,
-            "save_calls" => self.save_calls,
-            "group_leader" => self.group_leader,
-            "fullsweep_after" => self.fullsweep_after,
-            "min_heap_size" => self.min_heap_size,
-            "min_bin_vheap_size" => self.min_bin_vheap_size,
-            _ => None,
-        }
-    }
-
-    /// Stores a flag and returns the previous value.
-    pub(crate) fn insert(&mut self, name: &str, value: Term) -> Option<Term> {
-        self.slot(name).replace(value)
-    }
-}
-
 #[cfg(test)]
 mod layout_report {
     use super::*;
@@ -2084,10 +1698,6 @@ mod layout_report {
         eprintln!(
             "  Process.seq_trace_lastcnt {}",
             size_of_val(&process.seq_trace_lastcnt)
-        );
-        eprintln!(
-            "  Process.seq_trace_epoch {}",
-            size_of_val(&process.seq_trace_epoch)
         );
         eprintln!(
             "  Process.seq_trace_spawn_pending {}",
@@ -2132,7 +1742,6 @@ mod layout_report {
             "  Process.receive_infinity {}",
             size_of_val(&process.receive_infinity)
         );
-        eprintln!("  Process.cold {}", size_of_val(&process.cold));
         eprintln!(
             "  Process.group_leader {}",
             size_of_val(&process.group_leader)
@@ -2179,15 +1788,9 @@ mod layout_report {
                 arinsal_term::message::SignalNode<arinsal_sched::Event<crate::process::Message>>,
             >()
         );
-        eprintln!("ProcessCold {}", size_of::<ProcessCold>());
-        macro_rules! field {
-            ($name:literal, $ty:ty) => {
-                eprintln!("  cold.{} {}", $name, size_of::<$ty>());
-            };
-        }
-        field!("timer_pause", Option<crate::process::TimerPause>);
-        field!("flags", ProcFlags);
-        field!("btreeset", std::collections::BTreeSet<u64>);
-        field!("suspend_map", std::collections::BTreeMap<arinsal_sched::Pid, std::sync::Arc<crate::suspend::SuspendMonitor>>);
+        eprintln!(
+            "  Process.timer_pause {}",
+            size_of_val(&process.timer_pause)
+        );
     }
 }

@@ -7,7 +7,6 @@ use crate::{Process, VmError};
 use arinsal_etf::OwnedTerm;
 use arinsal_sched::{Pid, RunCtx};
 use arinsal_term::{Term, TermBuilder, from_owned, to_owned};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const SEND: u64 = 1;
 const RECEIVE: u64 = 2;
@@ -20,13 +19,12 @@ const MONOTONIC: u64 = 32;
 #[derive(Clone)]
 /// The five-tuple `{Flags, Label, Serial, From, LastCnt}` of `SEQ_TRACE_TOKEN`
 /// (erl_trace.h SEQ_TRACE_T_*), OTP-29.1.1.
-pub(crate) struct Token {
+pub struct Token {
     label: OwnedTerm,
     flags: u64,
     serial: u64,
     sender: OwnedTerm,
     lastcnt: u64,
-    epoch: u64,
     /// Where a queued message's copy of the token lives (the words copied after the message
     /// term); `NIL` when it has none. Not part of the token's value.
     heap_ref: Term,
@@ -64,39 +62,18 @@ struct SeqEvent {
 pub(crate) fn has_token(process: &Process) -> bool {
     process.seq_trace_token.is_some()
 }
-fn epoch() -> &'static AtomicU64 {
-    static EPOCH: AtomicU64 = AtomicU64::new(0);
-    &EPOCH
-}
 fn badarg() -> VmError {
     VmError::Trap(crate::exceptions::Trap::error(Term::atom(
         arinsal_term::atoms::BADARG,
     )))
 }
-/// The process's token for `process_info(Pid, sequential_trace_token)`, read without clearing
-/// a stale one. Port of erts/emulator/beam/erl_bif_info.c:2140 (ERTS_PI_IX_SEQUENTIAL_TRACE_TOKEN),
+/// The process's token for `process_info(Pid, sequential_trace_token)`.
+/// Port of erts/emulator/beam/erl_bif_info.c:2140 (ERTS_PI_IX_SEQUENTIAL_TRACE_TOKEN),
 /// OTP-29.1.1.
 pub(crate) fn token_of(process: &Process) -> Option<Token> {
-    process
-        .seq_trace_token
-        .as_deref()
-        .filter(|token| token.epoch == epoch().load(Ordering::Relaxed))
-        .cloned()
-}
-/// Apply a `seq_trace:reset_trace/0` that happened since the process last looked: erts clears
-/// every process's token, `seq_trace_clock` and `seq_trace_lastcnt` (bif.c:5150-5170).
-pub(crate) fn sync_epoch(process: &mut Process) {
-    let now = epoch().load(Ordering::Relaxed);
-    if process.seq_trace_epoch != now {
-        process.seq_trace_epoch = now;
-        process.seq_trace_token = None;
-        process.seq_token_root = Term::NIL;
-        process.seq_trace_clock = 0;
-        process.seq_trace_lastcnt = 0;
-    }
+    process.seq_trace_token.as_deref().cloned()
 }
 fn token(process: &mut Process) -> Option<Token> {
-    sync_epoch(process);
     if process.seq_trace_spawn_pending {
         process.seq_trace_spawn_pending = false;
         if let (Some(pid), Some(mut token)) = (process.self_pid(), process.seq_trace_token.take()) {
@@ -111,7 +88,7 @@ fn token(process: &mut Process) -> Option<Token> {
             process.seq_trace_token = Some(token);
         }
     }
-    process.seq_trace_token.as_deref().cloned()
+    token_of(process)
 }
 fn put(process: &mut Process, value: Option<Token>) {
     if value.is_none() {
@@ -270,7 +247,6 @@ impl Token {
                     serial: *serial as u64,
                     sender: sender.clone(),
                     lastcnt: *lastcnt as u64,
-                    epoch: epoch().load(Ordering::Relaxed),
                     heap_ref: Term::NIL,
                 }))),
                 _ => Err(()),
@@ -310,16 +286,6 @@ impl Token {
 
     pub(crate) fn heap_ref_mut(&mut self) -> &mut Term {
         &mut self.heap_ref
-    }
-
-    /// The heap copy as a collection root: a `seq_trace:reset_trace/0` since the token was
-    /// made cleared it (`erts_proc_sig_clear_seq_trace_tokens`), so it names nothing.
-    pub(crate) fn root(&self) -> Term {
-        if self.epoch == epoch().load(Ordering::Relaxed) {
-            self.heap_ref
-        } else {
-            Term::NIL
-        }
     }
 
     /// The five-tuple built on `heap`.
@@ -392,7 +358,6 @@ pub(crate) fn on_receive(
     state: SeqState,
     message: OwnedTerm,
 ) {
-    sync_epoch(process);
     let token = match state {
         // A message from a port leaves the token alone (msg_instrs.tab:177).
         SeqState::Undefined => return,
@@ -402,10 +367,6 @@ pub(crate) fn on_receive(
         }
         SeqState::Token(token) => *token,
     };
-    if token.epoch != epoch().load(Ordering::Relaxed) {
-        put(process, None);
-        return;
-    }
     process.seq_trace_lastcnt = token.serial;
     process.seq_trace_clock = process.seq_trace_clock.max(token.serial);
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp (beam_jit_remove_message), OTP-29.1.1:
@@ -466,10 +427,6 @@ pub(crate) fn on_exit_signal(
     Some(Box::new(token))
 }
 
-pub(crate) fn current_epoch() -> u64 {
-    epoch().load(Ordering::Relaxed)
-}
-
 /// The parent's side of a spawn with a token: bump the parent's serial and give the child the
 /// token.
 // Port of erts/emulator/beam/erl_process.c:12786-12832 (erl_create_process, seq trace), OTP-29.1.1.
@@ -483,7 +440,6 @@ pub(crate) fn spawn_prepare(
     // The counters behave the same way on spawning as they do on messages.
     child.seq_trace_clock = token.serial;
     child.seq_trace_lastcnt = token.serial;
-    child.seq_trace_epoch = epoch().load(Ordering::Relaxed);
     child.seq_trace_spawn_pending = true;
     Some(token)
 }
@@ -556,8 +512,20 @@ pub(crate) fn spawn_events(
     reply
 }
 
-pub(crate) fn clear_all() {
-    epoch().fetch_add(1, Ordering::Relaxed);
+/// Clear the active and queued tokens in every process.
+// Port of erts/emulator/beam/bif.c (system_flag_2, am_reset_seq_trace), OTP-29.1.1.
+pub(crate) fn clear_all(esdp: &arinsal_sched::ErtsSchedulerData<Process>) {
+    arinsal_sched::erts_reset_seq_trace(
+        esdp,
+        |process| {
+            put(process, None);
+            process.seq_trace_clock = 0;
+            process.seq_trace_lastcnt = 0;
+            process.seq_trace_spawn_pending = false;
+        },
+        Process::erts_proc_sig_clear_seq_trace_tokens,
+        crate::process::sig_queue::clear_seq_trace_token,
+    );
 }
 
 fn term(process: &mut Process, owned: &OwnedTerm) -> Result<Term, VmError> {
@@ -835,7 +803,6 @@ impl Local {
                 .and_then(|p| to_owned(p).ok())
                 .unwrap_or(OwnedTerm::atom("undefined")),
             lastcnt,
-            epoch: epoch().load(Ordering::Relaxed),
             heap_ref: Term::NIL,
         });
         self.changed = true;
@@ -994,18 +961,38 @@ mod tests {
 
     #[test]
     fn seq_trace_reset_clears_active_tokens() {
-        let mut process = Process::new(crate::boot::test_runtime());
-        let pid = Pid::new(8102, 1);
-        set_component(
-            &mut process,
-            pid,
-            Term::atom(arinsal_term::atoms::LABEL),
-            Term::small(7).unwrap(),
-        )
-        .unwrap();
-        assert!(token(&mut process).is_some());
-        clear_all();
-        assert!(token(&mut process).is_none());
+        let Ok(reference) = RefErl::start() else {
+            eprintln!("erl unavailable; skipping seq_trace reset differential test");
+            return;
+        };
+        let source = r#"-module(seq_trace_reset).
+-export([run/0]).
+run() ->
+    Parent = self(),
+    Child = spawn(fun() ->
+        seq_trace:set_token(label, 25),
+        Parent ! {ready, self()},
+        receive stop -> ok end
+    end),
+    receive {ready, Child} -> ok end,
+    seq_trace:set_token(label, 7),
+    {label, 7} = seq_trace:get_token(label),
+    true = seq_trace:reset_trace(),
+    Result = {seq_trace:get_token(label), process_info(Child, sequential_trace_token)},
+    Child ! stop,
+    Result.
+"#;
+        let beam = reference
+            .compile_named("seq_trace_reset", source, &[])
+            .unwrap();
+        reference.load("seq_trace_reset", &beam).unwrap();
+        let CallResult::Ok(expected) = reference.call("seq_trace_reset", "run", &[]) else {
+            panic!("reference reset failed");
+        };
+        let mut vm = crate::boot::test_node();
+        vm.load_bytes(&beam).unwrap();
+        let actual = vm.eval_scheduled("seq_trace_reset", "run", &[], 2).unwrap();
+        similar_asserts::assert_eq!(actual.term, expected);
     }
 
     #[test]

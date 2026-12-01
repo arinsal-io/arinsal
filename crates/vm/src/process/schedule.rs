@@ -63,8 +63,8 @@ impl Task for Process {
     }
 
     // Port of erts/emulator/beam/erl_process.c:10232-10470 (erts_schedule, schedule-in of the
-    // selected process: `p->scheduler_data = esdp`, trace_schedule_in, `p->fcalls = reds`, the
-    // RUNNING_SYS work, then `return p` to process_main or `goto sched_out_proc`), OTP-29.1.1.
+    // selected process: `p->scheduler_data = esdp`, trace_schedule_in, RUNNING_SYS work,
+    // then `p->fcalls = reds` and return to process_main or `goto sched_out_proc`), OTP-29.1.1.
     // One body in the erts order; the steps it shares with no other path are inline.
     fn schedule_in(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData, reds: u32, calls: &mut u32) -> bool {
         esdp.with_ctx(c_p, |process, ctx| {
@@ -90,11 +90,10 @@ impl Task for Process {
             if process.receive_timeout_pos.is_some() {
                 process.receive_timeout_schedule_in();
             }
-            // Port of erts/emulator/beam/erl_process.c:10435 (`p->fcalls = reds`), OTP-29.1.1:
-            // the RUNNING_SYS work below charges `reds` (`reds -= sig_reds`, `reds -= cost`)
-            // through `c_p->fcalls`.
-            let reds = reds.min(i32::MAX as u32) as i32;
-            process.heap.abi.fcalls = reds;
+            // Port of erts/emulator/beam/erl_process.c:10183 and 10435, OTP-29.1.1:
+            // schedule-in charges local reds until a slice is ready to enter process_main.
+            let context_reds = reds as i32;
+            let mut reds = context_reds;
             // Port of erts/emulator/beam/erl_process.c:10232-10318 (erts_schedule: the
             // RUNNING_SYS work is the normal-scheduler branch; erts_dirty_process_main runs
             // a dirty scheduler's job), OTP-29.1.1. A process that is exiting resumes its
@@ -111,16 +110,13 @@ impl Task for Process {
                     let _ = ctx.running_sys_to_running();
                 }
             } else {
-                let execute = super::executor_run::schedule_in_running_sys(process, ctx);
-                let used = u32::try_from(reds.saturating_sub(process.heap.abi.fcalls)).unwrap_or(0);
-                *calls = used;
+                let execute = super::executor_run::schedule_in_running_sys(process, ctx, &mut reds);
+                *calls = (context_reds - reds) as u32;
                 if !execute {
                     return false;
                 }
-                // Port of erts/emulator/beam/erl_process.c:10436-10440, OTP-29.1.1.
-                let actual_reds = used.saturating_sub(esdp.virtual_reds());
-                process.add_reds(u64::from(actual_reds));
             }
+            process.heap.abi.fcalls = reds;
             // Port of erts/emulator/beam/erl_process.c:10440-10470 (erts_schedule: `return p` to
             // process_main) and jit/x86/process_main.cpp:265-312 (`jmp c_p->i`), OTP-29.1.1:
             // the generated process_main jumps to `c_p->i` next, so the resume is set up here;
@@ -297,7 +293,7 @@ impl Task for Process {
         crate::trace::clear_save_calls(self);
         crate::erl_nfunc_sched::erts_destroy_nfunc(self);
         crate::proc_create::raw::destroy_psd(&mut self.psd);
-        self.heap.clear_for_exit();
+        self.heap.clear_for_exit_with_messages(&mut self.inbox);
         // The probe keeps a reference to this process; holding it past exit leaks the struct.
         self.set_signal_probe(None);
         self.dictionary = None;
@@ -305,9 +301,13 @@ impl Task for Process {
         self.heap.abi.exc.fvalue = arinsal_term::Term::NIL.tagged_word();
         self.set_exit_cont(None);
         self.seq_trace_token = None;
+        self.persistent_get_all = None;
+        self.dirty_sys_tasks = Vec::new();
+        self.parent_external = None;
+        self.resource_monitors.clear();
+        self.timer_pause = None;
         // erts_unblock_release_literal_area is the last operation in delete_process.
         self.unblock_literal_release();
-        self.cold = None;
     }
 }
 

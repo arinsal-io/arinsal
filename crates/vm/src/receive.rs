@@ -737,7 +737,8 @@ impl Process {
             .marker_at(at)
             .expect("queued receive marker");
         let addr = std::ptr::from_ref(marker) as usize;
-        let mut cont = arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.sig_cont);
+        let mut cont =
+            arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.inbox.cont_token);
         let slot = &mut self.heap.abi.sig_qs.recv_mrk_blk;
         let b = raw::recv_marker_block_mut(slot).expect("a queued marker has its block");
         let ix = b.ix_of(addr);
@@ -1127,7 +1128,6 @@ mod tests {
             process.reserve_receive_marker().unwrap(),
             Term::atom(arinsal_term::atoms::UNDEFINED)
         );
-        assert!(process.cold.is_none());
         assert!(process.heap.abi.sig_qs.recv_mrk_blk.is_null());
         process.inbox.push_back(Term::small(7).unwrap());
         let first = process.reserve_receive_marker().unwrap();

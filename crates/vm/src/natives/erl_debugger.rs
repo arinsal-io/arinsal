@@ -861,7 +861,7 @@ fn inspect_frames(process: &Process, max_size: usize) -> Vec<O> {
     let mut stack_index = 0;
     // The bottom frame's return address is `beam_normal_exit` (erl_create_process).
     let mut reached_exit = false;
-    while let Some(word) = process.heap.stack_get(stack_index) {
+    while let Some(word) = process.stack_get(stack_index) {
         stack_index += 1;
         let raw = word.tagged_word() as usize;
         let normal_exit = raw == crate::beam_jit_main::beam_normal_exit();

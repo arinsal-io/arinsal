@@ -276,11 +276,11 @@ impl Process {
     pub(super) fn alias_message_accepted(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
-        alias: u64,
+        alias: Term,
     ) -> Option<(bool, bool)> {
         use crate::monitor_link::{node_flag, node_type};
 
-        if alias == 0 {
+        if alias == Term::NIL {
             return Some((false, false));
         }
         let mut origin = match self.monitors.remove_if(alias, |flags| {
@@ -316,9 +316,6 @@ impl Process {
                 crate::port::demonitor_port(self, ctx.pid(), port, origin);
             }
             node_type::MONITOR_DIST_PROC => {
-                if let Some(cold) = self.cold.as_mut() {
-                    cold.dist_monitors.remove(&alias);
-                }
                 crate::dist::demonitor_remote(self.runtime, ctx.pid(), origin);
             }
             _ => {}
@@ -330,7 +327,7 @@ impl Process {
     /// reply-once deactivation.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:4632-4660 (handle_exit_signal),
     // OTP-29.1.1.
-    pub(super) fn alias_exit_accepted(&self, alias: u64) -> Option<bool> {
+    pub(super) fn alias_exit_accepted(&self, alias: Term) -> Option<bool> {
         use crate::monitor_link::node_flag;
 
         let flags = self.monitors.get(alias)?.flags();
@@ -363,6 +360,8 @@ impl Process {
         };
 
         let mut cnt = 1;
+        let event = MessageNode::value_mut_of(signal).expect("queued alternative-action message");
+        queued_mut(event).alias = Term::NIL;
         if priority && alias_priority {
             let mut node = self.sig_cont_mut().remove_nm_sig(signal, None);
             let message = queued_mut(&mut node);

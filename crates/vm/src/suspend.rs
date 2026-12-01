@@ -6,61 +6,20 @@
 //! suspendee counts its active suspends (erts `p->rcount`), and its `SUSPENDED` state bit is the
 //! source of truth for "suspended", as erts' `ERTS_PSFLG_SUSPENDED` is.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use arinsal_sched::{Pid, RunCtx, SharedPayload, Signal, psflg};
+use arinsal_sched::{Payload, Pid, RunCtx, Signal, psflg};
 
 use arinsal_term::{Term, TermBuilder, size_object};
 
-use crate::process::{Message, Runtime};
+use crate::monitor_link::node_type;
+use crate::proc_create::{ProcessMonitor, ProcessMonitorData};
+use crate::process::{Message, MessageNode, Runtime};
 use crate::{Process, VmError};
 
-/// One suspend monitor, shared by its suspender (counter) and suspendee (ACTIVE).
-pub(crate) struct SuspendMonitor {
-    state: AtomicU64,
-}
-
 /// Set by the suspendee once it applied the suspends (`ERTS_MSUSPEND_STATE_FLG_ACTIVE`).
-const ACTIVE: u64 = 1 << 32;
-const COUNT_MASK: u64 = ACTIVE - 1;
-
-impl SuspendMonitor {
-    /// A new monitor with no suspends counted yet.
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: AtomicU64::new(0),
-        })
-    }
-
-    /// The suspender's number of outstanding suspends.
-    pub(crate) fn count(&self) -> u32 {
-        (self.state.load(Ordering::Acquire) & COUNT_MASK) as u32
-    }
-
-    /// Whether the suspendee has applied the suspends.
-    pub(crate) fn active(&self) -> bool {
-        self.state.load(Ordering::Acquire) & ACTIVE != 0
-    }
-
-    /// Counts one more suspend; returns the new count.
-    fn add(&self) -> u32 {
-        (self.state.fetch_add(1, Ordering::AcqRel) + 1) as u32
-    }
-
-    /// Drops one suspend; returns the new count.
-    fn sub(&self) -> u32 {
-        (self.state.fetch_sub(1, Ordering::AcqRel) - 1) as u32
-    }
-
-    fn set_active(&self, on: bool) {
-        if on {
-            self.state.fetch_or(ACTIVE, Ordering::AcqRel);
-        } else {
-            self.state.fetch_and(!ACTIVE, Ordering::AcqRel);
-        }
-    }
-}
+const ACTIVE: usize = 1 << (usize::BITS - 1);
+const COUNT_MASK: usize = ACTIVE - 1;
 
 /// Sets or clears the `SUSPENDED` bit of the process's own state word (erts
 /// `ERTS_PSFLG_SUSPENDED` in `p->state`), written only by the suspendee itself or under its
@@ -91,23 +50,6 @@ pub(crate) fn suspended_bit(runtime: &Runtime, pid: Pid) -> bool {
         .unwrap_or(false)
 }
 
-/// An ordered signal from the running process `me`, without a turn context (erts sends these
-/// from `c_p`).
-fn send_signal(
-    process: &Process,
-    me: Pid,
-    to: Pid,
-    signal: Signal<Message>,
-) -> Result<(), arinsal_sched::Error> {
-    let scheduler = process
-        .runtime
-        .scheduler()
-        .map_err(|_| arinsal_sched::Error::NoProcess)?;
-    scheduler
-        .signal_ordered(me, to, signal)
-        .map_err(|error| error.error())
-}
-
 /// What `erts_internal_suspend_process_2` decided (erl_process.c:9013-9163).
 pub(crate) struct SuspendOutcome {
     /// The suspend count of this process changed (`res` is `true`).
@@ -129,60 +71,88 @@ pub(crate) fn suspend_remote(
     unless_suspending: bool,
     asynchronous: bool,
 ) -> Result<SuspendOutcome, ()> {
-    if let Some(monitor) = process
-        .cold
-        .as_ref()
-        .and_then(|cold| cold.suspend_monitors.get(&target))
-    {
-        let changed = if unless_suspending {
-            false
-        } else {
-            if monitor.count() as u64 >= COUNT_MASK {
-                return Err(());
-            }
-            monitor.add();
-            true
-        };
+    if unless_suspending && let Some(monitor) = process.monitors.suspend_lookup(target.into()) {
         return Ok(SuspendOutcome {
-            changed,
-            sync: !asynchronous && !monitor.active(),
+            changed: false,
+            sync: !asynchronous && monitor.suspend_state().load(Ordering::Relaxed) & ACTIVE == 0,
             noproc: false,
         });
     }
-    let monitor = SuspendMonitor::new();
-    monitor.add();
-    process
-        .cold_mut()
-        .suspend_monitors
-        .insert(target, Arc::clone(&monitor));
-    let direct = process.runtime.scheduler().ok().map(|scheduler| {
-        scheduler.modify_signal_free(target, |rp| {
-            activate(rp, target, origin, SharedPayload(Arc::clone(&monitor) as _));
-        })
-    });
-    let (signalled, noproc) = match direct {
-        Some(Ok(())) => (false, false),
-        Some(Err(arinsal_sched::SignalFreeError::NoProcess)) => (false, true),
-        _ => {
-            let sent = send_signal(
-                process,
-                origin,
-                target,
-                Signal::Suspend {
-                    origin,
-                    shared: SharedPayload(monitor),
-                },
-            );
-            (sent.is_ok(), sent.is_err())
-        }
-    };
-    if noproc {
-        process.cold_mut().suspend_monitors.remove(&target);
+
+    let (monitor, mut target_half) = process.monitors.suspend_lookup_create(
+        process.heap.alloc_ix(),
+        origin.into(),
+        target.into(),
+    );
+    let state = monitor.suspend_state();
+    let mstate = state.fetch_add(1, Ordering::Release) + 1;
+    if mstate & COUNT_MASK == COUNT_MASK {
+        state.fetch_sub(1, Ordering::Relaxed);
+        return Err(());
     }
+    if target_half.is_none() {
+        return Ok(SuspendOutcome {
+            changed: true,
+            sync: !asynchronous && mstate & ACTIVE == 0,
+            noproc: false,
+        });
+    }
+
+    if let Ok(scheduler) = process.runtime.scheduler() {
+        match scheduler.suspend_signal_free(
+            target,
+            Process::sig_cont_empty,
+            |rp| {
+                rp.heap.abi.rcount += 1;
+                rp.runtime.erts_pause_proc_timer(rp);
+            },
+            |rp| {
+                let half = target_half.take().expect("new suspend target half");
+                rp.lt_monitors.insert(half);
+                state.fetch_or(ACTIVE, Ordering::Release);
+            },
+        ) {
+            Ok(()) => {
+                return Ok(SuspendOutcome {
+                    changed: true,
+                    sync: false,
+                    noproc: false,
+                });
+            }
+            Err(arinsal_sched::SignalFreeError::NoProcess) => {}
+            Err(arinsal_sched::SignalFreeError::Busy) => {
+                let half = target_half.take().expect("new suspend target half");
+                match scheduler.signal_ordered_node(
+                    origin.into(),
+                    target,
+                    ProcessMonitorData::half_signal(half),
+                ) {
+                    Ok(()) => {
+                        return Ok(SuspendOutcome {
+                            changed: true,
+                            sync: !asynchronous,
+                            noproc: false,
+                        });
+                    }
+                    Err(error) => {
+                        let (_, Signal::Monitor { half }) = error.into_parts() else {
+                            unreachable!("rejected suspend monitor signal")
+                        };
+                        target_half = Some(half);
+                    }
+                }
+            }
+        }
+    }
+    let monitor = process
+        .monitors
+        .remove_suspend(target.into())
+        .expect("new suspend origin half");
+    ProcessMonitor::release_both(monitor, target_half.expect("new suspend target half"));
     Ok(SuspendOutcome {
         changed: true,
-        sync: signalled && !asynchronous,
-        noproc,
+        sync: false,
+        noproc: true,
     })
 }
 
@@ -195,162 +165,129 @@ pub(crate) fn send_sync_suspend(
     tag: Term,
     reply: Term,
     asynchronous: bool,
-) -> Result<(), VmError> {
-    let signal = Signal::SyncSuspend(Box::new(arinsal_sched::SyncSuspendRequest {
-        requester: me,
-        tag: Message::copy_from(tag)?,
-        reply: reply.as_atom().map_or(0, |atom| atom.0),
-        async_: asynchronous,
-    }));
-    if send_signal(process, me, target, signal).is_err() {
-        let gone = Term::atom(if asynchronous {
-            arinsal_term::atoms::BADARG
-        } else {
-            arinsal_term::atoms::EXITED
-        });
-        let message = process.tuple(&[tag, gone])?;
-        // Not a traced `!`: `erts_queue_message(c_p, .., am_system)` (erl_proc_sig_queue.c:3237)
-        // queues the reply to the requester itself through its signal in-queue, so it lands
-        // behind a receive marker reserved before the call.
-        process
-            .runtime
-            .scheduler()?
-            .send(me, me, Message::copy_from(message)?)
-            .map_err(|error| VmError::Unsupported(format!("sync suspend reply: {error}")))?;
+) -> Result<bool, VmError> {
+    let tag_words = size_object(tag);
+    let mut node = arinsal_sched::plain_event_node_with_fragment(
+        Payload::Signal(Signal::SyncSuspend),
+        3 + tag_words + 3,
+    );
+    let mut heap = node.heap_fragment().expect("sync suspend fragment");
+    let tag = arinsal_term::copy_struct(tag, &mut heap, tag_words).expect("sync suspend tag");
+    let message = TermBuilder::new(&mut heap).tuple2(tag, reply);
+    heap.set_sync_suspend_data(message, me.into(), asynchronous);
+    let scheduler = process.runtime.scheduler()?;
+    match scheduler.signal_ordered_node(me.into(), target, node) {
+        Ok(()) => Ok(true),
+        Err(error) => {
+            let (_, reply) = prepare_sync_reply(error.into_node(), |asynchronous| {
+                Some(Term::atom(if asynchronous {
+                    arinsal_term::atoms::BADARG
+                } else {
+                    arinsal_term::atoms::EXITED
+                }))
+            });
+            process
+                .signal_probe()
+                .expect("a running process has a signal queue")
+                .send_self_node(me, reply)
+                .map_err(|error| VmError::Unsupported(format!("sync suspend reply: {error}")))?;
+            Ok(false)
+        }
     }
-    Ok(())
 }
 
 /// `sync_suspend_reply` (erl_proc_sig_queue.c:5480): the target answers with its state at the
 /// time it handles the request.
-pub(crate) fn sync_reply(
-    ctx: &mut RunCtx<'_, crate::Process>,
-    requester: Pid,
-    tag: Message,
-    reply: u32,
-    asynchronous: bool,
-    exiting: bool,
-) {
-    let state = ctx.proc_state().load(Ordering::Acquire);
-    let atom = if exiting || state & psflg::EXITING != 0 {
-        Some(if asynchronous { "exited" } else { "badarg" })
-    } else if state & psflg::SUSPENDED == 0 {
-        Some(if asynchronous {
-            "not_suspended"
-        } else {
-            "internal_error"
-        })
-    } else {
-        None
-    };
-    let result = match atom {
-        Some(name) => crate::atom_cache::put(name),
-        None => Term::atom(arinsal_term::Atom(reply)),
-    };
-    // erts patches the reply the requester prepared in the signal's fragment; the target's
-    // heap is not used.
-    let mut heap = arinsal_term::message::MessageHeapBlock::with_words(3 + size_object(tag.term()));
-    let tag = arinsal_term::copy_term_infallible(tag.term(), &mut heap);
-    let tuple = TermBuilder::new(&mut heap).tuple2(tag, result);
-    let message = Message::from_heap_block(tuple, heap);
-    match ctx.send(requester, message) {
+pub(crate) fn sync_reply(ctx: &mut RunCtx<'_, crate::Process>, node: MessageNode) {
+    let (requester, reply) = sync_reply_node(node, ctx.proc_state().load(Ordering::Acquire));
+    match ctx.queue_message_node(requester, reply) {
         Ok(()) | Err(arinsal_sched::Error::NoProcess) => {}
         Err(error) => panic!("a suspend reply has no send error except NoProcess: {error}"),
     }
 }
 
+/// Convert an already prepared sync request to its reply without moving its fragment.
+pub(crate) fn sync_reply_node(node: MessageNode, state: u32) -> (Pid, MessageNode) {
+    prepare_sync_reply(node, |asynchronous| {
+        let atom = if state & psflg::EXITING != 0 {
+            if asynchronous { "exited" } else { "badarg" }
+        } else if state & psflg::SUSPENDED == 0 {
+            if asynchronous {
+                "not_suspended"
+            } else {
+                "internal_error"
+            }
+        } else {
+            return None;
+        };
+        Some(crate::atom_cache::put(atom))
+    })
+}
+
+fn prepare_sync_reply(
+    mut node: MessageNode,
+    result: impl FnOnce(bool) -> Option<Term>,
+) -> (Pid, MessageNode) {
+    let (message, requester) = Message::sync_suspend_data(&mut node, result);
+    node.payload = Payload::Message(
+        Message::combined_message(message),
+        Term::atom(arinsal_term::atoms::SYSTEM),
+    );
+    arinsal_sched::event_node_set_tag(&mut node);
+    (requester, node)
+}
+
 /// `resume_process_1` (erl_process.c:9181): drops one suspend of `target` this process holds.
 /// `None` when this process holds none.
 pub(crate) fn resume_remote(process: &mut Process, me: Pid, target: Pid) -> Option<()> {
-    let monitor = process
-        .cold
-        .as_ref()?
-        .suspend_monitors
-        .get(&target)?
-        .clone();
-    if monitor.sub() == 0 {
-        process.cold_mut().suspend_monitors.remove(&target);
-        let _ = send_signal(
-            process,
-            me,
-            target,
-            Signal::SuspendRelease {
-                origin: me,
-                shared: SharedPayload(monitor),
-            },
-        );
+    let monitor = process.monitors.suspend_lookup(target.into())?;
+    let state = monitor.suspend_state().fetch_sub(1, Ordering::Release) - 1;
+    if state & COUNT_MASK == 0 {
+        let origin = process
+            .monitors
+            .remove_suspend(target.into())
+            .expect("retiring suspend origin half");
+        if let Ok(scheduler) = process.runtime.scheduler() {
+            let _ = scheduler.signal_ordered_node(
+                me.into(),
+                target,
+                ProcessMonitorData::half_signal(origin),
+            );
+        }
     }
     Some(())
 }
 
-/// Exit of a suspender (erl_process.c:13894): every suspend it holds is released at its target.
-pub(crate) fn release_on_exit(process: &mut Process, ctx: &mut RunCtx<'_, crate::Process>) {
-    let Some(cold) = process.cold.as_mut() else {
-        return;
-    };
-    if cold.suspend_monitors.is_empty() {
-        return;
-    }
-    let monitors = std::mem::take(&mut cold.suspend_monitors);
-    for (target, monitor) in monitors {
-        let _ = ctx.signal(
-            target,
-            Signal::SuspendRelease {
-                origin: ctx.pid(),
-                shared: SharedPayload(monitor),
-            },
-        );
+/// Handle the target half of an exiting suspendee.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_MONITOR_DOWN), OTP-29.1.1.
+pub(crate) fn suspendee_down(process: &mut Process, target: ProcessMonitor) {
+    if let Some(origin) = process.monitors.remove_suspend_origin_of(&target) {
+        ProcessMonitor::release_both(origin, target);
     }
 }
 
-/// Exit of a suspendee (erl_process.c:13809): every suspender drops its half of the monitor.
-pub(crate) fn down_on_exit(process: &mut Process, ctx: &mut RunCtx<'_, crate::Process>) {
-    let Some(cold) = process.cold.as_mut() else {
-        return;
-    };
-    if cold.suspended_by.is_empty() {
-        return;
-    }
-    let monitors = std::mem::take(&mut cold.suspended_by);
-    for (origin, monitor) in monitors {
-        monitor.set_active(false);
-        let _ = ctx.signal(
-            origin,
-            Signal::SuspendDown {
-                target: ctx.pid(),
-                shared: SharedPayload(monitor),
-            },
-        );
-    }
-}
-
-/// The suspendee `target` exited: this suspender forgets the monitor, so a later
-/// `resume_process/1` is `badarg` (erl_proc_sig_queue.c handle_monitor_down).
-pub(crate) fn suspendee_down(process: &mut Process, target: Pid, shared: SharedPayload) {
-    let Ok(monitor) = shared.0.downcast::<SuspendMonitor>() else {
-        return;
-    };
-    if let Some(cold) = process.cold.as_mut()
-        && cold
-            .suspend_monitors
-            .get(&target)
-            .is_some_and(|stored| Arc::ptr_eq(stored, &monitor))
-    {
-        cold.suspend_monitors.remove(&target);
-    }
+/// Send the target half to the suspender when its suspendee exits.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down), OTP-29.1.1.
+pub(crate) fn send_suspend_down(ctx: &mut RunCtx<'_, Process>, target: ProcessMonitor) {
+    use arinsal_term::message::sigtag;
+    let origin = Pid::from_internal(target.view().other());
+    let signal =
+        ProcessMonitorData::half_down_signal(target, Term::atom(arinsal_term::atoms::UNDEFINED));
+    let _ = ctx.signal_node(origin, signal, sigtag::OP_MONITOR_DOWN);
 }
 
 /// `process_info(P, suspending)` rows `{Suspendee, Active, Outstanding}` for this process
 /// (erl_bif_info.c:727): an applied suspend is active, one not yet applied is outstanding.
-pub(crate) fn suspending_of(process: &Process) -> Vec<(Pid, u32, u32)> {
-    let Some(cold) = process.cold.as_ref() else {
-        return Vec::new();
-    };
-    cold.suspend_monitors
+pub(crate) fn suspending_of(process: &Process) -> Vec<(Pid, usize, usize)> {
+    process
+        .monitors
         .iter()
-        .map(|(&target, monitor)| {
-            let count = monitor.count();
-            if monitor.active() {
+        .filter(|monitor| monitor.kind() == node_type::MONITOR_SUSPEND)
+        .map(|monitor| {
+            let target = Pid::from_internal(monitor.other());
+            let state = monitor.suspend_state().load(Ordering::Relaxed);
+            let count = state & COUNT_MASK;
+            if state & ACTIVE != 0 {
                 (target, count, 0)
             } else {
                 (target, 0, count)
@@ -361,41 +298,26 @@ pub(crate) fn suspending_of(process: &Process) -> Vec<(Pid, u32, u32)> {
 
 /// Applies a suspend monitor on this process (erl_proc_sig_queue.c handle_suspend, erl_process.c:9140
 /// activate_suspend_monitor): the process counts one more active suspend, and its timers pause.
-pub(crate) fn activate(process: &mut Process, pid: Pid, origin: Pid, shared: SharedPayload) {
-    let Ok(monitor) = shared.0.downcast::<SuspendMonitor>() else {
-        return;
-    };
-    monitor.set_active(true);
-    process.cold_mut().suspended_by.insert(origin, monitor);
-    process.heap.abi.rcount += 1;
-    if process.heap.abi.rcount == 1 {
-        mirror_bit(process, true);
+pub(crate) fn activate(process: &mut Process, pid: Pid, state: &AtomicUsize) {
+    process.runtime.erts_pause_proc_timer(process);
+    if let Ok(scheduler) = process.runtime.scheduler() {
+        scheduler.pause_target_timers(pid);
     }
-    let runtime = process.runtime;
-    runtime.erts_pause_proc_timer(process, pid);
+    let old = state.fetch_or(ACTIVE, Ordering::Acquire);
+    debug_assert_eq!(old & ACTIVE, 0);
+    suspend_self(process);
 }
 
 /// Releases a suspend monitor on this process (erl_proc_sig_queue.c:6609): its ACTIVE bit clears and
 /// the count drops; the last release clears `SUSPENDED` and resumes the timers.
-pub(crate) fn release(process: &mut Process, pid: Pid, origin: Pid, shared: SharedPayload) {
-    let Ok(monitor) = shared.0.downcast::<SuspendMonitor>() else {
-        return;
-    };
-    let cold = process.cold_mut();
-    let Some(stored) = cold.suspended_by.get(&origin) else {
-        return;
-    };
-    if !Arc::ptr_eq(stored, &monitor) {
-        return;
+pub(crate) fn release(process: &mut Process, pid: Pid, state: &AtomicUsize) {
+    if state.fetch_and(!ACTIVE, Ordering::Acquire) & ACTIVE != 0 {
+        resume_self(process);
+        process.runtime.erts_resume_proc_timer(process);
+        if let Ok(scheduler) = process.runtime.scheduler() {
+            scheduler.resume_target_timers(pid);
+        }
     }
-    cold.suspended_by.remove(&origin);
-    monitor.set_active(false);
-    process.heap.abi.rcount -= 1;
-    if process.heap.abi.rcount == 0 {
-        mirror_bit(process, false);
-    }
-    let runtime = process.runtime;
-    runtime.erts_resume_proc_timer(process, pid);
 }
 
 /// Runtime-internal suspend of the calling process (erl_process.c:9369, erts_suspend): one suspend

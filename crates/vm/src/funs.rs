@@ -4,27 +4,6 @@ use crate::{EvalResult, Vm, VmError};
 use arinsal_term::Term;
 
 impl Vm {
-    /// `reg[..live]` of `esdp->registers`, the roots of a collection the scheduler does for the
-    /// running process.
-    // Port of erts/emulator/beam/erl_process.h (erts_proc_sched_data(c_p)->registers),
-    // OTP-29.1.1.
-    pub(crate) fn reg_prefix<'a>(&self, live: usize) -> Result<&'a mut [Term], VmError> {
-        let registers = arinsal_sched::erts_get_scheduler_data::<crate::Process, _>(|esdp| {
-            arinsal_sched::erts_sched_registers(esdp)
-                .registers_addr
-                .get()
-        })
-        .unwrap_or(0);
-        crate::native_hooks::registers_at(registers as *mut arinsal_beamasm::SchedulerRegisters)
-            .and_then(|registers| registers.x_reg_array.get_mut(..live))
-            .ok_or_else(|| VmError::Unsupported("no scheduler registers".into()))
-    }
-
-    /// `reg`, the whole register array of `esdp->registers`.
-    pub(crate) fn x_regs<'a>(&self) -> Result<&'a mut [Term], VmError> {
-        self.reg_prefix(crate::proc_create::MAX_REG)
-    }
-
     pub(crate) fn eval_erlang_fun_builtin(
         &mut self,
         function: &str,

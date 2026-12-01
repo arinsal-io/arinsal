@@ -1,6 +1,7 @@
 //! Port of erts/emulator/beam/erl_process.c (process exit), OTP-29.1.1.
 
 use super::*;
+use crate::proc_create::raw::ContinueExitTrap;
 use crate::proc_create::{ExitCont, ExitPhase};
 
 pub(super) fn exit_reason_from(process: &mut Process, error: &VmError) -> Term {
@@ -222,16 +223,14 @@ impl Process {
         // Port of erts/emulator/beam/erl_process.c:14374-14392
         // (ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS), OTP-29.1.1. Keep the literal area alive
         // through system task replies while the reason or a dirty-running process can access it.
-        if (!reason.is_immed() || ctx.dirty_running())
-            && self.slice().is_none_or(|work| work.rla_block.is_none())
-        {
+        if (!reason.is_immed() || ctx.dirty_running()) && self.rla_block.is_none() {
             // `erts_block_release_literal_area` uses the current normal scheduler's index.
             let sched_ix = ctx
                 .scheduler_id()
                 .expect("literal release runs on a normal scheduler")
                 - 1;
             let block = self.persistent_terms().block_release(sched_ix);
-            self.slice_mut().rla_block = Some(block);
+            self.rla_block = Some(block);
         }
         // Requeue delayed GC tasks before the initial system-task cleanup.
         self.set_gc_enabled(true);
@@ -289,7 +288,7 @@ impl Process {
         self.set_gc_enabled(false);
         // ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS_AFTER fetches under MSGQ before the links phase.
         let spliced = ctx.fetch_exit_signals(
-            &mut arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.sig_cont),
+            &mut arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.inbox.cont_token),
             &mut self.inbox.entries,
             |flags| crate::trace::is_traced_word(flags, crate::trace::RECEIVE),
         );
@@ -300,23 +299,24 @@ impl Process {
         for node in links {
             self.erts_proc_exit_handle_link(ctx, node, reason);
         }
-        // Suspend monitors are handled with the process monitor phase, after links.
-        crate::suspend::release_on_exit(self, ctx);
-        crate::suspend::down_on_exit(self, ctx);
         // Port of erts/emulator/beam/erl_process.c:13829 (erts_proc_exit_handle_monitor,
         // ERTS_MON_TYPE_RESOURCE): erts_fire_nif_monitor.
-        if let Some(cold) = self.cold.as_mut() {
-            for (_, monitor) in std::mem::take(&mut cold.resource_monitors) {
-                monitor.fire(ctx.pid().into());
-            }
+        for (_, monitor) in std::mem::take(&mut self.resource_monitors) {
+            monitor.fire(ctx.pid().into());
         }
         // Port of erts/emulator/beam/erl_process.c (erts_proc_exit_handle_monitor): the target
         // halves, of remote origins in the monitor tree and of local ones in the list.
         let monitors = self.monitors.drain();
         for monitor in monitors {
+            if monitor.view().kind() == crate::monitor_link::node_type::MONITOR_SUSPEND {
+                let target = Pid::from_internal(monitor.view().other());
+                let node = crate::proc_create::ProcessMonitorData::half_signal(monitor);
+                let _ = ctx.signal_node(target, node, arinsal_term::message::sigtag::OP_DEMONITOR);
+                continue;
+            }
             if monitor.view().is_target() {
                 let half = monitor.view();
-                let reference = half.reference();
+                let reference = half.reference_term();
                 if half.kind() == crate::monitor_link::node_type::MONITOR_PORT {
                     let runtime = self.runtime;
                     crate::port::fire_port_monitor(runtime, half.other(), reference);
@@ -338,7 +338,7 @@ impl Process {
                     port_id: Some(port_id),
                     ..
                 }) => {
-                    crate::port::demonitor_port(self, ctx.pid(), *port_id, monitor);
+                    crate::port::demonitor_port(self, ctx.pid(), port_id, monitor);
                 }
                 // Port of erts/emulator/beam/erl_process.c:13931-13935
                 // (erts_proc_exit_handle_monitor, ERTS_ML_FLG_SPAWN_PENDING) with dist.c:665
@@ -363,7 +363,11 @@ impl Process {
         let lt_monitors = self.lt_monitors.drain();
         for target in lt_monitors {
             let half = target.view();
-            let reference = half.reference();
+            if half.kind() == crate::monitor_link::node_type::MONITOR_SUSPEND {
+                crate::suspend::send_suspend_down(ctx, target);
+                continue;
+            }
+            let reference = half.reference_term();
             if half.kind() == crate::monitor_link::node_type::MONITOR_PORT {
                 let runtime = self.runtime;
                 crate::port::fire_port_monitor(runtime, half.other(), reference);
@@ -583,10 +587,7 @@ impl Process {
         if self.continue_exit(ctx, &mut state) {
             self.exit_done(vm, ctx);
         } else {
-            self.yield_exit(
-                arinsal_alloc::typed::FixAllocBox::new(state)
-                    .expect("exit continuation allocation"),
-            );
+            self.yield_exit(ContinueExitTrap::new(state));
         }
     }
 
@@ -602,7 +603,11 @@ impl Process {
         let mut state = self
             .take_exit_cont()
             .expect("a continued exit has its p->u.terminate");
-        if self.continue_exit(ctx, &mut state) {
+        // erl_process.c:14283 reloads the reason from fvalue after a possible GC.
+        let continuation = state.state_mut();
+        continuation.reason = crate::native_hooks::from_raw(self.heap.abi.exc.fvalue);
+        if self.continue_exit(ctx, continuation) {
+            drop(state);
             self.exit_done(vm, ctx);
         } else {
             self.yield_exit(state);
@@ -610,7 +615,7 @@ impl Process {
     }
 
     // Port of erts/emulator/beam/erl_process.c:14800-14819 (yield), OTP-29.1.1.
-    fn yield_exit(&mut self, state: arinsal_alloc::typed::FixAllocBox<ExitCont>) {
+    fn yield_exit(&mut self, state: ContinueExitTrap) {
         self.set_exit_cont(Some(state));
         self.heap.abi.i = crate::beam_jit_main::beam_continue_exit() as *const _;
         let reds = self.heap.abi.fcalls.max(0);

@@ -2290,7 +2290,7 @@ impl arinsal_drv::PortHost for DrvHost {
         // erts_monitor_create(ERTS_MON_TYPE_PORT): the port keeps the origin half, the target
         // process gets the other one in a monitor signal.
         let (origin, target_half) = crate::proc_create::create_monitor(
-            monitor,
+            crate::monitor_link::InlineReference::ordinary(monitor).term(),
             port.id(),
             target.into(),
             crate::proc_create::MonitorInfo::default(),
@@ -2304,7 +2304,10 @@ impl arinsal_drv::PortHost for DrvHost {
             arinsal_sched::Signal::Monitor { half: target_half },
         );
         if sent.is_err() {
-            handle.monitors.lock().remove(monitor);
+            handle
+                .monitors
+                .lock()
+                .remove(crate::monitor_link::InlineReference::ordinary(monitor).term());
             return false;
         }
         true
@@ -2314,7 +2317,8 @@ impl arinsal_drv::PortHost for DrvHost {
         if let Some(handle) = self.handle() {
             // erts_proc_sig_send_demonitor: the origin half goes to the target, which drops
             // its half.
-            if let Some(origin) = handle.monitors.lock().remove(monitor) {
+            let reference = crate::monitor_link::InlineReference::ordinary(monitor);
+            if let Some(origin) = handle.monitors.lock().remove(reference.term()) {
                 let pid = Pid::from_internal(origin.view().other());
                 let _ = handle.scheduler.signal(
                     handle.owner_pid(),
@@ -3745,7 +3749,7 @@ pub(crate) fn owner_exit(
 /// A process that a driver port monitors exited: the port runs its `process_exit` callback and
 /// drops its origin half.
 // Port of erts/emulator/beam/io.c:7143 (erts_fire_port_monitor), OTP-29.1.1.
-pub(crate) fn fire_port_monitor(runtime: &crate::process::Runtime, port: Term, monitor: u64) {
+pub(crate) fn fire_port_monitor(runtime: &crate::process::Runtime, port: Term, monitor: Term) {
     let Some(handle) = runtime.ports.get(port) else {
         return;
     };
@@ -3753,7 +3757,12 @@ pub(crate) fn fire_port_monitor(runtime: &crate::process::Runtime, port: Term, m
         return;
     };
     if handle.monitors.lock().remove(monitor).is_some() {
-        drv_port.arc().process_exit(monitor);
+        let words = monitor
+            .local_ref_numbers()
+            .expect("driver monitor reference");
+        drv_port
+            .arc()
+            .process_exit(arinsal_sched::unique::ordinary_ref_key(words));
     }
 }
 

@@ -108,5 +108,7 @@ impl Process {
         // returns to a normal run queue), OTP-29.1.1: the finish halves wrote the
         // continuation into `c_p->i` and `c_p->arity`, which process_main jumps to.
         crate::erl_nfunc_sched::erts_flush_dirty_shadow_proc(esdp, sproc, self);
+        // Port of erts/emulator/beam/beam_common.c (erts_dirty_process_main, do_dirty_schedule).
+        self.erts_proc_sig_handle_pending_suspend();
     }
 }

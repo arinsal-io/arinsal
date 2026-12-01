@@ -11,6 +11,7 @@
 //! This is the module that owns the raw memory access of the queue, so callers stay safe: a
 //! node is named by the payload address of a block the caller owns and has just freed.
 
+use crate::typed::ErtsAlcType;
 use arinsal_thr_progress::{
     current_value, erts_thr_progress_cmp, has_reached_value, is_managed_thread, later_value,
 };
@@ -26,7 +27,8 @@ pub(crate) const NODE_BYTES: usize = 2 * std::mem::size_of::<usize>();
 #[repr(C)]
 struct DdBlock {
     next: AtomicUsize,
-    info: AtomicUsize,
+    allocation_type: ErtsAlcType,
+    flags: u32,
 }
 
 /// The enqueue side of the queue (`ErtsDDTail_t`), written by every thread that frees a block of
@@ -81,7 +83,8 @@ impl DdTail {
         Self {
             marker: DdBlock {
                 next: AtomicUsize::new(NULL),
-                info: AtomicUsize::new(0),
+                allocation_type: ErtsAlcType::UNDEF,
+                flags: 0,
             },
             last: AtomicUsize::new(NULL),
             um_refc: [AtomicUsize::new(0), AtomicUsize::new(0)],
@@ -119,10 +122,10 @@ impl DdTail {
 
     /// Port of `ddq_enqueue`: appends the block whose payload starts at `node`, which the caller
     /// owns and just freed, and returns whether it went to the end of the queue (then the
-    /// caller notifies the owner). `info` is stored in the node's second word first, as
-    /// `enqueue_dealloc_other_instance` sets `type`/`flags`; a homecoming carrier (`None`,
-    /// `enqueue_homecoming`) is told apart by its block header and its second word is left alone.
-    pub(crate) fn enqueue(&self, node: usize, info: Option<usize>, cinit: usize) -> bool {
+    /// caller notifies the owner). The caller has already set the type and flags of an
+    /// ordinary block.
+    #[inline(always)]
+    pub(crate) fn enqueue(&self, node: usize, cinit: usize) -> bool {
         debug_assert!(node.is_multiple_of(std::mem::align_of::<DdBlock>()));
         let managed = is_managed_thread();
         let mut um_refc_ix = 0;
@@ -142,7 +145,7 @@ impl DdTail {
         self.queued.fetch_add(1, Ordering::Relaxed);
         // SAFETY: `node` is the payload of a block this caller owns (its contract), at least
         // `NODE_BYTES` long and word aligned.
-        let last_elem = unsafe { self.managed_thread_enqueue(node, info, cinit) };
+        let last_elem = unsafe { self.managed_thread_enqueue(node, cinit) };
         if !managed {
             self.um_refc[um_refc_ix].fetch_sub(1, Ordering::Release);
         }
@@ -158,22 +161,15 @@ impl DdTail {
     /// until the owner dequeues it past `unref_end`, which cannot happen while the calling
     /// thread is counted in `um_refc` or has not passed a thread progress point.
     #[allow(unsafe_code)]
-    unsafe fn managed_thread_enqueue(
-        &self,
-        this: usize,
-        info: Option<usize>,
-        cinit: usize,
-    ) -> bool {
+    #[inline(always)]
+    unsafe fn managed_thread_enqueue(&self, this: usize, cinit: usize) -> bool {
         // SAFETY: see the function contract.
-        let block = unsafe { node_ref(this) };
-        if let Some(info) = info {
-            block.info.store(info, Ordering::Relaxed);
-        }
-        block.next.store(NULL, Ordering::Relaxed);
+        let next = unsafe { node_next(this) };
+        next.store(NULL, Ordering::Relaxed);
         // Enqueue at end of list...
         let mut enq = self.last.load(Ordering::Relaxed);
         // SAFETY: `enq` was `last`, so it is the marker or a node not yet released (see above).
-        let first_try = unsafe { node_ref(enq) }.next.compare_exchange(
+        let first_try = unsafe { node_next(enq) }.compare_exchange(
             NULL,
             this,
             Ordering::Release,
@@ -191,9 +187,9 @@ impl DdTail {
         // earlier and the actual last element.
         let mut i = cinit;
         loop {
-            block.next.store(itmp, Ordering::Relaxed);
+            next.store(itmp, Ordering::Relaxed);
             // SAFETY: `enq` is a node reached from `last` through `next` links (see above).
-            let itmp2 = match unsafe { node_ref(enq) }.next.compare_exchange(
+            let itmp2 = match unsafe { node_next(enq) }.compare_exchange(
                 itmp,
                 this,
                 Ordering::Release,
@@ -207,7 +203,7 @@ impl DdTail {
             } else {
                 enq = itmp2;
                 // SAFETY: as above, `itmp2` was linked from a live node.
-                itmp = unsafe { node_ref(enq) }.next.load(Ordering::Acquire);
+                itmp = unsafe { node_next(enq) }.load(Ordering::Acquire);
                 debug_assert_ne!(itmp, NULL);
             }
             i = i.wrapping_add(1);
@@ -247,7 +243,7 @@ impl DdHead {
             debug_assert!(self.used_marker);
             self.used_marker = false;
             // SAFETY: the marker lives as long as the tail.
-            blk = unsafe { node_ref(blk) }.next.load(Ordering::Relaxed);
+            blk = unsafe { node_next(blk) }.load(Ordering::Relaxed);
             if blk == self.unref_end {
                 self.first = blk;
                 return None;
@@ -256,7 +252,7 @@ impl DdHead {
         // SAFETY: `blk` precedes `unref_end`, so no producer holds it (the owner's side of the
         // protocol of `managed_thread_enqueue`) and its link was published before `unref_end`
         // moved past it.
-        self.first = unsafe { node_ref(blk) }.next.load(Ordering::Relaxed);
+        self.first = unsafe { node_next(blk) }.load(Ordering::Relaxed);
         debug_assert_ne!(self.first, NULL);
         #[cfg(test)]
         tail.queued.fetch_sub(1, Ordering::Relaxed);
@@ -315,7 +311,7 @@ impl DdHead {
             tail.marker.next.store(NULL, Ordering::Relaxed);
             // SAFETY: `ilast` is the node `unref_end` points at, which the owner has not
             // released, or the marker.
-            let appended = unsafe { node_ref(ilast) }.next.compare_exchange(
+            let appended = unsafe { node_next(ilast) }.compare_exchange(
                 NULL,
                 tail.marker_address(),
                 Ordering::Release,
@@ -337,12 +333,30 @@ impl DdHead {
     }
 }
 
-/// Reads the second word of a dequeued node.
+/// Writes the packed allocation type and flags of a block before queue publication.
+// Port of erts/emulator/beam/erl_alloc_util.c (enqueue_dealloc_other_instance,
+// handle_delayed_fix_dealloc, dealloc_block), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn set_node_info(node: usize, allocation_type: ErtsAlcType, flags: u32) {
+    let block = node as *mut DdBlock;
+    // SAFETY: the caller exclusively owns this live, word-aligned payload of at least
+    // NODE_BYTES until enqueue publishes it. The pointer is also used for redirections
+    // after dequeue has returned exclusive ownership.
+    unsafe {
+        (*block).allocation_type = allocation_type;
+        (*block).flags = flags;
+    }
+}
+
+/// Reads the type and flags from a block dequeued past the thread-progress barrier.
+// Port of erts/emulator/beam/erl_alloc_util.c (handle_delayed_dealloc), OTP-29.1.1.
+#[inline(always)]
 #[allow(unsafe_code)]
-pub(crate) fn node_info(node: usize) -> usize {
-    // SAFETY: the owner dequeued `node` (precondition of this module's callers), so it is a
-    // block of the owner's instance with a word-aligned payload of at least `NODE_BYTES`.
-    unsafe { node_ref(node) }.info.load(Ordering::Relaxed)
+pub(crate) fn node_info(node: usize) -> (ErtsAlcType, u32) {
+    let block = node as *const DdBlock;
+    // SAFETY: the owner dequeued a block with initialized metadata and a word-aligned
+    // payload of at least NODE_BYTES. Homecoming nodes are identified before this call.
+    unsafe { ((*block).allocation_type, (*block).flags) }
 }
 
 /// # Safety
@@ -350,9 +364,9 @@ pub(crate) fn node_info(node: usize) -> usize {
 /// `node` is the marker of a live tail or the word-aligned payload of a block of at least
 /// `NODE_BYTES` that stays allocated for the duration of the returned reference.
 #[allow(unsafe_code)]
-unsafe fn node_ref<'a>(node: usize) -> &'a DdBlock {
-    // SAFETY: see the function contract.
-    unsafe { &*(node as *const DdBlock) }
+unsafe fn node_next<'a>(node: usize) -> &'a AtomicUsize {
+    // SAFETY: see the function contract. Only the atomic link is shared with producers.
+    unsafe { &*std::ptr::addr_of!((*(node as *const DdBlock)).next) }
 }
 
 #[cfg(test)]
@@ -384,10 +398,21 @@ mod tests {
         tail.init();
         let mut head = DdHead::new(&tail);
         assert!(!tail.pending(&head));
-        let nodes: Vec<Box<[usize; 2]>> = (0..5).map(|_| Box::new([0usize; 2])).collect();
-        let addresses: Vec<usize> = nodes.iter().map(|node| node.as_ptr() as usize).collect();
-        for (index, &node) in addresses.iter().enumerate() {
-            assert!(tail.enqueue(node, Some(index + 100), 0));
+        let mut nodes: Vec<Box<[usize; 2]>> = (0..5).map(|_| Box::new([0usize; 2])).collect();
+        let addresses: Vec<usize> = nodes
+            .iter_mut()
+            .map(|node| node.as_mut_ptr() as usize)
+            .collect();
+        let types = [
+            ErtsAlcType::BINARY,
+            ErtsAlcType::PROC,
+            ErtsAlcType::UNDEF,
+            ErtsAlcType::MONITOR,
+            ErtsAlcType::CONT_EXIT_TRAP,
+        ];
+        for (index, (&node, ty)) in addresses.iter().zip(types).enumerate() {
+            set_node_info(node, ty, index as u32 + 100);
+            assert!(tail.enqueue(node, 0));
         }
         assert!(tail.pending(&head));
         let mut got = Vec::new();
@@ -396,8 +421,8 @@ mod tests {
             advance();
         }
         assert_eq!(got, addresses);
-        for (index, &node) in got.iter().enumerate() {
-            assert_eq!(node_info(node), index + 100);
+        for (index, (&node, ty)) in got.iter().zip(types).enumerate() {
+            assert_eq!(node_info(node), (ty, index as u32 + 100));
         }
         assert!(!tail.pending(&head));
     }
@@ -409,8 +434,10 @@ mod tests {
         let tail = Box::new(DdTail::new());
         tail.init();
         let mut head = DdHead::new(&tail);
-        let node = Box::new([0usize; 2]);
-        tail.enqueue(node.as_ptr() as usize, Some(1), 0);
+        let mut node = Box::new([0usize; 2]);
+        let address = node.as_mut_ptr() as usize;
+        set_node_info(address, ErtsAlcType::PROC, 1);
+        tail.enqueue(address, 0);
         for _ in 0..5 {
             assert!(pass(&mut head, &tail).is_empty());
         }
@@ -430,7 +457,7 @@ mod tests {
             got.extend(pass(&mut head, &tail));
             advance();
         }
-        assert_eq!(got, vec![node.as_ptr() as usize]);
+        assert_eq!(got, vec![address]);
     }
 
     #[test]
@@ -441,18 +468,24 @@ mod tests {
         let mut head = DdHead::new(&tail);
         let per_thread = 20_000usize;
         let threads = 4usize;
-        let storage: Vec<Vec<[usize; 2]>> = (0..threads)
+        let mut storage: Vec<Vec<[usize; 2]>> = (0..threads)
             .map(|_| vec![[0usize; 2]; per_thread])
             .collect();
-        let bases: Vec<usize> = storage.iter().map(|v| v.as_ptr() as usize).collect();
+        let bases: Vec<usize> = storage
+            .iter_mut()
+            .map(|v| v.as_mut_ptr() as usize)
+            .collect();
         let handles: Vec<_> = bases
-            .into_iter()
+            .iter()
+            .copied()
             .enumerate()
             .map(|(t, base)| {
                 let tail = std::sync::Arc::clone(&tail);
                 std::thread::spawn(move || {
                     for i in 0..per_thread {
-                        tail.enqueue(base + i * NODE_BYTES, Some(t), t);
+                        let node = base + i * NODE_BYTES;
+                        set_node_info(node, ErtsAlcType::PROC, t as u32);
+                        tail.enqueue(node, t);
                     }
                 })
             })
@@ -462,8 +495,10 @@ mod tests {
         let mut done = false;
         while seen < per_thread * threads {
             for node in pass(&mut head, &tail) {
-                let t = node_info(node);
-                let base = storage[t].as_ptr() as usize;
+                let (ty, t) = node_info(node);
+                assert_eq!(ty, ErtsAlcType::PROC);
+                let t = t as usize;
+                let base = bases[t];
                 let index = (node - base) / NODE_BYTES;
                 assert!(index < per_thread);
                 assert!(seen_nodes.insert(node), "a node is delivered once");

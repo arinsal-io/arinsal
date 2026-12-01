@@ -263,11 +263,11 @@ fn dist_spawn_request(
         }
     }
     let info = crate::proc_create::MonitorInfo::new(monitor_tag, None).with_dist_target(
-        crate::proc_create::DistTarget::spawn_pending(reference, tag, mld.clone()),
+        crate::proc_create::DistTarget::spawn_pending(tag, mld.clone()),
     );
     let (mut origin, target) = crate::monitor_link::Monitor::create(
         crate::monitor_link::node_type::MONITOR_DIST_PROC,
-        crate::monitor_link::MonitorReference::ordinary(id),
+        crate::monitor_link::MonitorReference::ordinary(reference),
         me.into(),
         arinsal_term::Term::atom(arinsal_term::atoms::PENDING),
         0,
@@ -305,7 +305,7 @@ fn dist_spawn_request(
         }
         Ok(crate::dist::DistSendResult::WouldSuspend) => return Err(badarg()),
         Err(error) => {
-            if let Some(origin) = process.monitors.remove(id) {
+            if let Some(origin) = process.monitors.remove(reference) {
                 if origin.view().prio_ml() {
                     process.prio_item_deleted(crate::receive::PrioItemType::Monitor);
                 }

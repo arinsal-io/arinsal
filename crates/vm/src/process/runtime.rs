@@ -173,8 +173,8 @@ impl Runtime {
     /// `paused_bif_timers->count`.
     // Port of erts/emulator/beam/erl_hl_timer.c:2849 (erts_pause_proc_timer), :1029
     // (create_paused_proc_timer) and :2864 (erts_pause_bif_timers), OTP-29.1.1.
-    pub(crate) fn erts_pause_proc_timer(&self, process: &mut Process, pid: Pid) {
-        if let Some(pause) = process.timer_pause_mut() {
+    pub(crate) fn erts_pause_proc_timer(&self, process: &mut Process) {
+        if let Some(pause) = process.timer_pause.as_mut() {
             pause.count += 1;
             return;
         }
@@ -192,32 +192,27 @@ impl Runtime {
             }
             _ => None,
         };
-        process.slice_mut().timer_pause = Some(TimerPause {
+        process.timer_pause = Some(TimerPause {
             count: 1,
             time_left_ms,
         });
-        if let Ok(scheduler) = self.scheduler() {
-            scheduler.pause_target_timers(pid);
-        }
     }
 
     /// `erts_resume_paused_proc_timer`: the last resume sets the receive timer again with the
     /// time it had left (`erts_set_proc_timer_uword(c_p, time_left)`, a zero left times out at
-    /// once), and re-arms the BIF timers the pauses held.
-    // Port of erts/emulator/beam/erl_hl_timer.c:2919 (erts_resume_paused_proc_timer) and :2949
-    // (erts_resume_paused_bif_timers), OTP-29.1.1.
-    pub(crate) fn erts_resume_proc_timer(&self, process: &mut Process, pid: Pid) {
-        let Some(pause) = process.timer_pause_mut() else {
+    /// once).
+    // Port of erts/emulator/beam/erl_hl_timer.c:2919 (erts_resume_paused_proc_timer), OTP-29.1.1.
+    pub(crate) fn erts_resume_proc_timer(&self, process: &mut Process) {
+        let Some(pause) = process.timer_pause.as_mut() else {
             return;
         };
         pause.count = pause.count.saturating_sub(1);
         if pause.count != 0 {
             return;
         }
-        let Some(pause) = process.take_work(|work| work.timer_pause.take()) else {
-            return;
-        };
-        if let Some(left) = pause.time_left_ms
+        let time_left_ms = pause.time_left_ms;
+        process.timer_pause = None;
+        if let Some(left) = time_left_ms
             && process.receive_timeout_pos.is_some()
         {
             // erts_resume_paused_proc_timer clears common.timer and immediately sets it again;
@@ -235,9 +230,6 @@ impl Runtime {
             if let Some(timeout_pos) = timeout_pos {
                 process.receive_timeout_pos = Some(timeout_pos);
             }
-        }
-        if let Ok(scheduler) = self.scheduler() {
-            scheduler.resume_target_timers(pid);
         }
     }
 

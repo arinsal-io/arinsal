@@ -27,7 +27,7 @@ pub struct ProcRef<T: Task> {
 impl<T: Task> ProcRef<T> {
     /// Give up this value and keep its reference in the returned address, for a process table
     /// slot or a later operation.
-    pub(crate) fn into_raw(self) -> *mut () {
+    pub fn into_raw(self) -> *mut () {
         let raw = self.process.as_ptr().cast();
         std::mem::forget(self);
         raw

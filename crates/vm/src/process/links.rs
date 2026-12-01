@@ -23,9 +23,9 @@ impl Process {
         let sender = match origin.kind() {
             crate::monitor_link::node_type::MONITOR_DIST_PROC
             | crate::monitor_link::node_type::MONITOR_DIST_PORT => {
-                origin.info().dist_target().map_or_else(
+                origin.dist_target().map_or_else(
                     || crate::atom_cache::put(crate::node_tables::this_node().0),
-                    |remote| Term::atom(arinsal_term::Atom(remote.dist.nodename)),
+                    |remote| Term::atom(arinsal_term::Atom(remote.dist().nodename)),
                 )
             }
             _ if origin.other() == Term::atom(arinsal_term::atoms::UNDEFINED) => {
@@ -71,11 +71,7 @@ impl Process {
 
     /// A demonitor by reference of a NIF resource; true when the target half was still there.
     pub(super) fn remove_target_monitor(&mut self, reference: u64) -> bool {
-        let target = self
-            .cold
-            .as_deref_mut()
-            .and_then(|cold| cold.resource_monitors.remove(&reference));
-        if let Some(target) = target {
+        if let Some(target) = self.resource_monitors.remove(&reference) {
             target.demonitored();
             true
         } else {
@@ -144,6 +140,12 @@ impl Process {
                 self.recv_marker_exit(signal);
                 continue;
             }
+            if sigtag::op(tag) == sigtag::OP_SYNC_SUSPEND
+                && matches!(signal.payload, Payload::Signal(Signal::SyncSuspend))
+            {
+                crate::suspend::sync_reply(ctx, signal);
+                continue;
+            }
             if sigtag::is_host(tag) && sigtag::op(tag) == sigtag::OP_LINK {
                 let link = crate::monitor_link::Link::from_signal_header(signal.into_raw().cast());
                 self.erts_proc_exit_handle_link(ctx, link, Term::atom(arinsal_term::atoms::NOPROC));
@@ -178,7 +180,11 @@ impl Process {
                     // A driver port's monitor (`ERTS_MON_TYPE_PORT`) fires at once instead
                     // (erts_proc_exit_handle_monitor).
                     cnt += 4;
-                    let reference = half.view().reference();
+                    if half.view().kind() == crate::monitor_link::node_type::MONITOR_SUSPEND {
+                        crate::suspend::send_suspend_down(ctx, half);
+                        continue;
+                    }
+                    let reference = half.view().reference_term();
                     if half.view().kind() == crate::monitor_link::node_type::MONITOR_PORT {
                         let runtime = self.runtime;
                         crate::port::fire_port_monitor(runtime, half.view().other(), reference);
@@ -254,32 +260,9 @@ impl Process {
                 Payload::Signal(Signal::IsAlive { requester, id }) => {
                     crate::signals::alive_response(ctx, requester, id, false);
                 }
-                // Port of erl_proc_sig_queue.c:7347 (erts_proc_exit_handle_signal, monitor
-                // signals): a suspend that arrives at an exiting process is dropped at once.
-                Payload::Signal(Signal::Suspend { origin, shared }) => {
-                    cnt += 4;
-                    let _ = ctx.signal(
-                        origin,
-                        Signal::SuspendDown {
-                            target: ctx.pid(),
-                            shared,
-                        },
-                    );
-                }
-                // Port of erl_proc_sig_queue.c:7408 (erts_proc_exit_handle_signal,
-                // ERTS_SIG_Q_OP_SYNC_SUSPEND), OTP-29.1.1: answered from the exiting state.
-                Payload::Signal(Signal::SyncSuspend(sync)) => {
-                    let arinsal_sched::SyncSuspendRequest {
-                        requester,
-                        tag,
-                        reply,
-                        async_,
-                    } = *sync;
-                    crate::suspend::sync_reply(ctx, requester, tag, reply, async_, true);
-                }
                 // Port of erl_proc_sig_queue.c:7418 (erts_proc_exit_handle_signal,
                 // ERTS_SIG_Q_OP_DIST_SPAWN_REPLY), OTP-29.1.1.
-                Payload::Signal(Signal::DistSpawnReply(shared)) => {
+                Payload::Signal(Signal::DistSpawnReply(shared, _)) => {
                     cnt += crate::dist::handle_dist_spawn_reply_exiting(
                         self.runtime,
                         ctx.pid(),
@@ -318,7 +301,7 @@ impl Process {
         let data = self.inbox.entries.with_signal_at(next, |_, fragment| {
             super::message::exit_signal_data(fragment)
         });
-        let reference = crate::signals::ref_id(data.reference).expect("a DOWN reference");
+        let reference = data.reference;
         let Some(origin) = self.monitors.get(reference) else {
             drop(self.sig_cont_mut().remove_nm_sig(signal, None));
             return 0;
@@ -356,7 +339,7 @@ impl Process {
             .remove(reference)
             .expect("the origin remains active under MAIN");
         crate::signals::finish_origin_monitor_down(self, &origin);
-        if origin.view().info().dist_target().is_some() {
+        if origin.view().dist_target().is_some() {
             crate::dist::release_origin(origin);
         }
         if priority {
@@ -376,7 +359,7 @@ impl Process {
         ctx: &mut RunCtx<'_, crate::Process>,
         next: SaveField,
         from: Option<Term>,
-        reference: u64,
+        reference: Term,
         reason: Term,
         traced: bool,
     ) {
@@ -422,17 +405,12 @@ impl Process {
         ctx: &mut RunCtx<'_, crate::Process>,
         next: SaveField,
         sender: Term,
-        origin: crate::monitor_link::MonitorRef<
-            '_,
-            crate::proc_create::MonitorInfo,
-            crate::proc_create::OriginMonitor,
-            Event<Message>,
-        >,
+        origin: crate::proc_create::ProcessMonitorRef<'_>,
         reason: Term,
         traced: bool,
     ) -> (i32, bool) {
         let state = ctx.proc_state().load(Ordering::Acquire);
-        let reference = origin.reference();
+        let reference = origin.reference_term();
         let priority = origin.prio_ml();
         if origin.spawn_pending() {
             // Port of erts/emulator/beam/erl_proc_sig_queue.c:4864-4900
@@ -463,45 +441,31 @@ impl Process {
             arinsal_term::atoms::PROCESS
         };
         let from_type = Term::atom(from_type);
-        let info = origin.info();
-        let creator = origin.reference_creator();
         let mut named = [0; 3];
-        let mut external_port = arinsal_term::VecHeap::new();
-        let from = if let Some(name) = info.name_term() {
-            let node = info.dist_target().map_or_else(
+        let from = if let Some(name) = origin.port_name() {
+            let node = origin.dist_target().map_or_else(
                 || crate::atom_cache::put(crate::node_tables::this_node().0),
-                |remote| Term::atom(arinsal_term::Atom(remote.dist.nodename)),
+                |remote| Term::atom(arinsal_term::Atom(remote.dist().nodename)),
             );
-            arinsal_term::tuple2_at(named.as_mut_ptr(), name, node)
-        } else if let Some(crate::proc_create::OriginMonitor::DistPort { object }) =
-            origin.origin_state()
-        {
-            arinsal_term::from_owned(object, &mut external_port).expect("a distribution port")
+            arinsal_term::tuple2_at(named.as_mut_ptr(), Term::atom(name), node)
         } else {
             origin.other()
         };
-        let reference_words = if creator.is_some() { 4 } else { 3 };
-        let hsz = 6 + reference_words + size_object(from) + size_object(reason);
+        let hsz = 6 + size_object(reference) + size_object(from) + size_object(reason);
         let (tag, buffer) = origin.info().take_down_tag();
         let node = if super::message::erts_try_alloc_message_on_heap(self, state, hsz) {
             if let Some(buffer) = buffer {
-                self.heap.adopt_message_node(buffer);
+                // Port of erl_proc_sig_queue.c:3934 (save_heap_frag_eterm), OTP-29.1.1.
+                self.heap.link_message_buffer(buffer);
             }
             let from = arinsal_term::copy_term_infallible(from, &mut self.heap);
-            let term = down_tuple(
-                &mut self.heap,
-                tag,
-                (reference, creator),
-                from_type,
-                from,
-                reason,
-            );
+            let term = down_tuple(&mut self.heap, tag, reference, from_type, from, reason);
             arinsal_sched::plain_message_node(sender, Message::immediate(term))
         } else {
             let mut node = Message::alloc_message_fragment(sender, hsz, true, |heap| {
                 let from = arinsal_term::copy_term_infallible(from, heap);
                 let reason = arinsal_term::copy_term_infallible(reason, heap);
-                down_tuple(heap, tag, (reference, creator), from_type, from, reason)
+                down_tuple(heap, tag, reference, from_type, from, reason)
             });
             if let Some(buffer) = buffer {
                 node.heap_fragment()
@@ -522,12 +486,11 @@ impl Process {
 fn down_tuple<H: arinsal_term::HeapAlloc + ?Sized>(
     heap: &mut H,
     tag: Term,
-    (reference, creator): (u64, Option<Term>),
+    reference: Term,
     from_type: Term,
     from: Term,
     reason: Term,
 ) -> Term {
-    let reference = crate::signals::monitor_reference_term(heap, reference, creator)
-        .expect("a monitor reference creator is a representable pid");
+    let reference = arinsal_term::copy_term_infallible(reference, heap);
     TermBuilder::new(heap).tuple5(tag, reference, from_type, from, reason)
 }

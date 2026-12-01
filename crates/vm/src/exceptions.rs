@@ -13,7 +13,7 @@ pub struct Trap {
     pub(super) class: Class,
     pub(super) reason: Term,
     pub(super) trace: Option<Term>,
-    pub(super) top: Option<stacktrace::TopFrame>,
+    pub(super) cause: Option<Term>,
     pub(super) untrappable: bool,
 }
 
@@ -110,7 +110,7 @@ impl Trap {
             class: Class::Error,
             reason,
             trace: None,
-            top: None,
+            cause: None,
             untrappable: false,
         }
     }
@@ -120,7 +120,7 @@ impl Trap {
             class: Class::Exit,
             reason,
             trace: None,
-            top: None,
+            cause: None,
             untrappable: true,
         }
     }

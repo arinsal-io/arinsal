@@ -318,14 +318,11 @@ pub(crate) fn erl_create_process(
     let parent_pid = parent.self_pid().ok_or(CreateError::SystemLimit)?;
     let alias = so.monitor.as_ref().and_then(|monitor| monitor.alias);
     // The reference is made before the arguments are checked, as erts does.
-    let mut monitor_id = None;
     let spawn_ref = if alias.is_some() {
         let id = parent.next_ref();
-        monitor_id = Some(id);
         crate::signals::pid_reference(parent, id, parent_pid)?
     } else if so.monitor.is_some() || so.r#async {
         let id = parent.next_ref();
-        monitor_id = Some(id);
         crate::signals::reference(parent, id)
     } else if crate::seq_trace::has_token(parent) {
         crate::signals::reference(parent, parent.next_ref())
@@ -342,7 +339,6 @@ pub(crate) fn erl_create_process(
     ) else {
         return Err(CreateError::Badarg);
     };
-    let monitor_id = so.monitor.as_ref().and(monitor_id);
     let UnscheduledChild {
         mut spawned,
         seq_spawn,
@@ -352,7 +348,7 @@ pub(crate) fn erl_create_process(
         (module, function, args),
         (m, f, arity),
         so,
-        monitor_id,
+        spawn_ref,
     )?;
     let pid = spawned.pid();
     let pid_term = pid.to_term().ok_or(CreateError::SystemLimit)?;
@@ -517,7 +513,7 @@ fn create_child(
     call: (Term, Term, Term),
     mfa: (Atom, Atom, usize),
     so: &ErlSpawnOpts,
-    monitor_id: Option<u64>,
+    spawn_ref: Term,
 ) -> Result<UnscheduledChild, CreateError> {
     let (module, function, args) = call;
     // `p->u.initial`: the spawned MFA, or `so->mfa` of a spawn_request.
@@ -611,13 +607,13 @@ fn create_child(
                 .links
                 .insert(crate::proc_create::process_link(parent_pid, false));
         }
-        if let (Some(id), Some(monitor)) = (monitor_id, so.monitor.as_ref()) {
+        if let Some(monitor) = so.monitor.as_ref() {
             // Port of erts/emulator/beam/erl_process.c:12932-12942 (erl_create_process):
             // the child has a pid and remains locked while both monitor halves are installed.
             let (origin, target) = crate::proc_create::create_monitor_with_reference_at(
                 parent.heap.alloc_ix(),
                 crate::natives::bif::prio_ml(
-                    crate::proc_create::monitor_reference(id, monitor.alias, false),
+                    crate::proc_create::monitor_reference(spawn_ref, monitor.alias, false),
                     monitor.priority,
                 ),
                 parent_pid.into(),

@@ -73,65 +73,6 @@ impl StackTrace {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(super) enum BifArgs {
-    Inline {
-        values: [Term; 4],
-        len: u8,
-    },
-    /// More than four arguments: `save_stacktrace` takes them from `reg`.
-    Spilled,
-}
-
-impl BifArgs {
-    pub(super) fn from_terms(args: &[Term]) -> Result<Self, VmError> {
-        if args.len() <= 4 {
-            let mut values = [Term::NIL; 4];
-            values[..args.len()].copy_from_slice(args);
-            return Ok(Self::Inline {
-                values,
-                len: args.len() as u8,
-            });
-        }
-        Ok(Self::Spilled)
-    }
-
-    /// The argument terms when they are held inline (up to four).
-    pub(super) fn inline_terms(&self) -> Option<&[Term]> {
-        match self {
-            Self::Inline { values, len } => Some(&values[..usize::from(*len)]),
-            _ => None,
-        }
-    }
-}
-
-/// What `save_stacktrace` puts in a BIF frame's `error_info`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BifErrorInfo {
-    /// Not a BIF failure (`undef`): no `error_info`.
-    None,
-    /// `#{module => FormatModule}`.
-    Plain,
-    /// `EXF_HAS_EXT_INFO`: `#{cause => c_p->fvalue, module => FormatModule}`.
-    Cause(Term),
-}
-
-/// Live exception metadata used until `save_stacktrace` records `c_p->ftrace`.
-///
-/// `save_stacktrace` takes erts' `(pc, reg, bif_mfa, args)` and does not store these variants.
-#[derive(Debug)]
-pub(super) enum TopFrame {
-    /// A failing BIF, or the MFA of an `undef` call.
-    Bif {
-        module: Atom,
-        function: Atom,
-        args: BifArgs,
-        info: BifErrorInfo,
-    },
-    /// A native BIF frame whose arguments are still live in the scheduler X registers.
-    BifRegisters { info: BifErrorInfo },
-}
-
 /// The first `arity` argument registers as a list on the process heap (HAlloc: young heap,
 /// else a heap fragment; never fails).
 // Port of erts/emulator/beam/beam_common.c:1186 (make_arglist), OTP-29.1.1.
