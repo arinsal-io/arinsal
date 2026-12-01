@@ -6,9 +6,8 @@
 //! ErtsTWheelTimer), OTP-29.1.1. The wheel knows nothing of processes or messages: each timer
 //! carries a callback and an argument, as `ErlTimeoutProc` and `void *arg` in erts.
 //!
-//! Positions are clock ticks. Arinsal's clock tick is one millisecond (erts with
-//! `SYS_CLOCK_RESOLUTION == 1`), so `ERTS_MONOTONIC_TO_CLKTCKS` and its inverse are the identity
-//! and `next_timeout_time` equals `next_timeout_pos`.
+//! Positions are millisecond clock ticks. The scheduler compares its native nanosecond
+//! time with the wheel's next deadline before converting to ticks for the walk.
 
 mod raw;
 
@@ -84,6 +83,7 @@ pub struct TimerWheel {
     sentinel: Sentinel,
     true_next_timeout_time: Cell<bool>,
     next_timeout_pos: Cell<i64>,
+    next_timeout_time: Cell<i64>,
 }
 
 /// Where a bump enters its loop: from the top, or at the point a yield left it.
@@ -228,6 +228,7 @@ impl TimerWheel {
             sentinel: Sentinel::new(),
             true_next_timeout_time: Cell::new(false),
             next_timeout_pos: Cell::new(pos + CLKTCKS_WEEK),
+            next_timeout_time: Cell::new((pos + CLKTCKS_WEEK).saturating_mul(1_000_000)),
         }
     }
 
@@ -239,10 +240,22 @@ impl TimerWheel {
         self.slots[(slot + 1) as usize].set(timer);
     }
 
-    /// The cached next timeout time (`erts_next_timeout_time` on the reference from
-    /// `erts_get_next_timeout_reference`).
+    /// The cached next timeout in wheel ticks.
     pub fn next_timeout_time(&self) -> i64 {
         self.next_timeout_pos.get()
+    }
+
+    /// The wheel's `erts_next_timeout_time` in native monotonic units.
+    #[inline]
+    pub fn next_timeout_time_nanos(&self) -> i64 {
+        self.next_timeout_time.get()
+    }
+
+    // Port of erts/emulator/beam/time.c (find_next_timeout, erts_twheel_set_timer,
+    // erts_bump_timers), OTP-29.1.1: update the position and native deadline together.
+    fn set_next_timeout_pos(&self, pos: i64) {
+        self.next_timeout_pos.set(pos);
+        self.next_timeout_time.set(pos.saturating_mul(1_000_000));
     }
 
     /// Port of erts/emulator/beam/time.c (erts_check_next_timeout_time), OTP-29.1.1. `clock`
@@ -365,7 +378,7 @@ impl TimerWheel {
             min_timeout_pos = timeout_pos_limit;
             true_min_timeout = false;
         }
-        self.next_timeout_pos.set(min_timeout_pos);
+        self.set_next_timeout_pos(min_timeout_pos);
         self.true_next_timeout_time.set(true_min_timeout);
         min_timeout_pos
     }
@@ -540,7 +553,7 @@ impl TimerWheel {
                 restarted = false;
                 bump_to = curr_time;
                 self.true_next_timeout_time.set(true);
-                self.next_timeout_pos.set(bump_to);
+                self.set_next_timeout_pos(bump_to);
             }
 
             loop {
@@ -611,7 +624,7 @@ impl TimerWheel {
                             };
                             let slot = soon_slot(self.pos.get() + 1);
                             self.pos.set(bump_to);
-                            self.next_timeout_pos.set(bump_to);
+                            self.set_next_timeout_pos(bump_to);
                             (slot, slots, scnt_get_ix(slot), true)
                         }
                     };
@@ -676,7 +689,7 @@ impl TimerWheel {
     // The `empty_wheel` exit of erts_bump_timers.
     fn empty_wheel(&self, bump_to: i64) {
         self.true_next_timeout_time.set(false);
-        self.next_timeout_pos.set(bump_to + CLKTCKS_WEEK);
+        self.set_next_timeout_pos(bump_to + CLKTCKS_WEEK);
         self.pos.set(bump_to);
         self.later
             .pos
@@ -894,7 +907,7 @@ impl TimerWheel {
         if timeout_pos <= self.next_timeout_pos.get() {
             self.true_next_timeout_time.set(true);
             if timeout_pos < self.next_timeout_pos.get() {
-                self.next_timeout_pos.set(timeout_pos);
+                self.set_next_timeout_pos(timeout_pos);
             }
         }
     }

@@ -101,7 +101,18 @@ static ERL_NIF_TERM binary_probe(ErlNifEnv *env, int argc, const ERL_NIF_TERM ar
     if (!enif_alloc_binary(3, &binary)) return enif_make_badarg(env);
     binary.data[0] = 1; binary.data[1] = 2; binary.data[2] = 3;
     ERL_NIF_TERM full = enif_make_binary(env, &binary);
-    return enif_make_sub_binary(env, full, 1, 2);
+    ERL_NIF_TERM slice = enif_make_sub_binary(env, full, 1, 2);
+    ERL_NIF_TERM samples = enif_make_list(env, 0);
+    const unsigned int sizes[] = {0, 1, 64, 65};
+    for (unsigned int i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        ERL_NIF_TERM sample;
+        unsigned char *data = enif_make_new_binary(env, sizes[i], &sample);
+        if (!data) return enif_make_badarg(env);
+        memset(data, sizes[i], sizes[i]);
+        ERL_NIF_TERM footprint = enif_make_ulong(env, enif_term_size(sample));
+        samples = enif_make_list_cell(env, enif_make_tuple2(env, sample, footprint), samples);
+    }
+    return enif_make_tuple2(env, slice, samples);
 }
 static ERL_NIF_TERM resource_probe(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc; (void)argv;

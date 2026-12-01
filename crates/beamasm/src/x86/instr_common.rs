@@ -1694,7 +1694,7 @@ mod tests {
     use super::*;
     use crate::common::types::ArgType;
     use crate::x86::beam_asm::register::TMP1;
-    use crate::x86::jdump::{beam_register, erts_dump, gnu_as, op_blocks};
+    use crate::x86::jdump::{beam_register, erts_boot_atom_word, erts_dump, gnu_as, op_blocks};
     use arinsal_x64::buf::Section;
     use similar_asserts::assert_eq;
 
@@ -3554,10 +3554,10 @@ mod tests {
 
     #[test]
     fn record_emitters_and_copy_words_match_erts_dump() {
+        let undefined = erts_boot_atom_word("undefined");
+        let cmp_undefined = format!("cmp qword ptr [rdi+70], {undefined}");
         let update = dump_block("update_record_aIsdI", |block| {
-            block
-                .iter()
-                .any(|line| line == "cmp qword ptr [rdi+70], 907" && line.starts_with("cmp"))
+            block.contains(&cmp_undefined)
         });
         assert_erts_block_matches(&update, |m| {
             m.emit_update_record(
@@ -3566,14 +3566,14 @@ mod tests {
                 ArgVal::X(1),
                 ArgVal::X(0),
                 ArgVal::Word(2),
-                &[ArgVal::Word(9), ArgVal::Immediate(907)],
+                &[ArgVal::Word(9), ArgVal::Immediate(undefined)],
             )
         });
 
+        let true_atom = erts_boot_atom_word("true");
+        let store_true = format!("mov qword ptr [rax+30], {true_atom}");
         let safe = dump_block("update_record_in_place_IsdI", |block| {
-            block
-                .iter()
-                .any(|line| line == "mov qword ptr [rax+30], 75")
+            block.contains(&store_true)
         });
         assert_erts_block_matches(&safe, |m| {
             m.emit_update_record_in_place(
@@ -3581,7 +3581,7 @@ mod tests {
                 ArgVal::X(1),
                 ArgVal::X(1),
                 ArgVal::Word(2),
-                &[ArgVal::Word(4), ArgVal::Immediate(75)],
+                &[ArgVal::Word(4), ArgVal::Immediate(true_atom)],
             )
         });
 

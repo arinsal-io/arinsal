@@ -70,8 +70,6 @@ impl ErtsDistExternalData {
 /// term is `THE_NON_VALUE` until the receiver decodes it.
 pub(crate) struct ErtsDistExternal {
     pub(crate) data: ErtsDistExternalData,
-    /// The remaining `ErtsDistExternalData` entries after the first packet.
-    pub(crate) fragments: Vec<ErtsDistExternalData>,
     pub(crate) flags: u32,
     pub(crate) connection_id: u32,
     /// `heap_size`: the decoded size in words, `-1` until `erts_decode_dist_ext_size` ran.
@@ -103,26 +101,28 @@ impl ErtsDistExternal {
         }
     }
 
+    /// Join the completed fragments once their receiver sizes the payload.
     // Port of erts/emulator/beam/external.c (erts_decode_dist_ext_size), OTP-29.1.1.
-    fn join_payload_fragments(&mut self) {
-        if self.fragments.is_empty() {
+    pub(crate) fn join_payload_fragments(&mut self, fragments: &[Option<ErtsDistExternalData>]) {
+        if fragments.is_empty() {
             return;
         }
+        let fragments = fragments
+            .iter()
+            .map(|data| data.as_ref().expect("completed distribution sequence"));
         let size = self.ext().len()
-            + self
-                .fragments
-                .iter()
+            + fragments
+                .clone()
                 .map(|data| data.ext_endp - data.extp)
                 .sum::<usize>();
         let mut binp = RefcBinary::new_uninit(size);
         let bytes = binp.bytes_mut_unique().expect("a new Binary is unique");
         let mut pos = 0;
-        for data in std::iter::once(&self.data).chain(&self.fragments) {
+        for data in std::iter::once(&self.data).chain(fragments) {
             let source = &data.bytes()[data.extp..data.ext_endp];
             bytes[pos..pos + source.len()].copy_from_slice(source);
             pos += source.len();
         }
-        self.fragments = Vec::new();
         self.data = ErtsDistExternalData {
             extp: 0,
             ext_endp: size,
@@ -138,7 +138,7 @@ impl ErtsDistExternal {
 /// can reference it when it is decoded (`dec_term`, `BINARY_EXT`).
 // Port of erts/emulator/beam/external.c (erts_make_dist_ext_copy, erts_dist_ext_frag),
 // OTP-29.1.1.
-pub(crate) fn erts_make_dist_ext_copy(edep: &mut ErtsDistExternal) -> Box<ErtsDistExternal> {
+pub(crate) fn erts_make_dist_ext_copy(edep: &mut ErtsDistExternal) -> ErtsDistExternal {
     let (data, heap_size, size_state) = match &edep.data.binp {
         // The bytes stay where `heap_size` and its `decoded_size` walk saw them.
         Some(binp) => (
@@ -170,16 +170,15 @@ pub(crate) fn erts_make_dist_ext_copy(edep: &mut ErtsDistExternal) -> Box<ErtsDi
             )
         }
     };
-    Box::new(ErtsDistExternal {
+    ErtsDistExternal {
         data,
-        fragments: Vec::new(),
         flags: edep.flags,
         connection_id: edep.connection_id,
         heap_size,
         dep: edep.dep,
         attab: edep.attab.clone(),
         size_state,
-    })
+    }
 }
 
 /// `bad_dist_ext`: a payload that does not decode takes the connection down.
@@ -202,11 +201,7 @@ pub(crate) fn erts_decode_dist_ext_size(
     runtime: Option<&crate::process::Runtime>,
     edep: &mut ErtsDistExternal,
     kill_connection: bool,
-    payload: bool,
 ) -> isize {
-    if payload {
-        edep.join_payload_fragments();
-    }
     let mut sc = B2tSizeState::default();
     let size = edep.term_bytes().and_then(|(_, bytes)| {
         let mut reds = i64::MAX;
@@ -286,7 +281,6 @@ mod tests {
     fn edep(payload: &[u8], attab: &[Atom]) -> ErtsDistExternal {
         ErtsDistExternal {
             data: ErtsDistExternalData::input(payload.into()),
-            fragments: Vec::new(),
             flags: ERTS_DIST_EXT_DFLAG_HDR | ERTS_DIST_EXT_ATOM_TRANS_TAB,
             connection_id: 0,
             heap_size: -1,
@@ -297,7 +291,7 @@ mod tests {
     }
 
     fn decode(edep: &mut ErtsDistExternal) -> Option<(Term, arinsal_term::message::NodeFragment)> {
-        let need = erts_decode_dist_ext_size(None, edep, false, true);
+        let need = erts_decode_dist_ext_size(None, edep, false);
         if need < 0 {
             return None;
         }
@@ -316,26 +310,26 @@ mod tests {
         // The first fragment has the control tuple and the first two bytes of a binary.
         let mut external = edep(&[104, 1, 97, 2, 109, 0, 0, 0, 5, 11, 12], &[]);
         external.data.retain_binary();
-        let mut continuation = ErtsDistExternalData::input(Box::new([13, 14, 15]));
-        continuation.retain_binary();
-        external.fragments.push(continuation);
-
-        let words =
-            usize::try_from(erts_decode_dist_ext_size(None, &mut external, false, false)).unwrap();
-        let mut ctl = arinsal_term::message::NodeFragment::new_message_buffer(words);
-        let mut heap = ctl.fragment_mut();
-        let mut factory = HeapReservation::new(&mut heap, words);
-        let control = erts_decode_dist_ext(None, &mut factory, &mut external, false).unwrap();
+        let words = usize::try_from(erts_decode_dist_ext_size(None, &mut external, false)).unwrap();
+        let mut sequences = crate::dist::raw::DistSeqTree::default();
+        assert!(sequences.start(9, 2, words, external).unwrap().is_none());
+        let continuation = ErtsDistExternalData::input(Box::new([13, 14, 15]));
+        let crate::dist::DistInput::Fragmented { mut external, .. } = sequences
+            .finish_fragment(9, 1, Some(continuation))
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("fragmented input");
+        };
+        let control = external.decode_control(words).unwrap();
         let control = arinsal_term::raw::Tuple::try_from(control).unwrap();
         assert_eq!(control.get(0).and_then(Term::as_small), Some(2));
-        assert_eq!(external.fragments.len(), 1);
-
+        external.join_payload_fragments();
         let (payload, _payload_heap) = decode(&mut external).unwrap();
         assert_eq!(
             arinsal_term::to_owned(payload).unwrap(),
             arinsal_etf::OwnedTerm::Binary(vec![11, 12, 13, 14, 15])
         );
-        assert!(external.fragments.is_empty());
     }
 
     /// `{ATOM_CACHE_REF 0, 1}` with `attab = [ok]` decodes to `{ok, 1}` and `extp` moves past

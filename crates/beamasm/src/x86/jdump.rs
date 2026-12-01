@@ -74,6 +74,16 @@ pub(crate) fn erts_boot_atom_names() -> Option<Vec<String>> {
     (!names.is_empty()).then_some(names)
 }
 
+/// Returns the tagged atom word used by the reference dump for `name`.
+pub(crate) fn erts_boot_atom_word(name: &str) -> u64 {
+    let names = erts_boot_atom_names().expect("OTP 29 +JDdump atoms.bin unavailable");
+    let index = names
+        .iter()
+        .position(|atom| atom == name)
+        .unwrap_or_else(|| panic!("atom {name:?} missing from OTP 29 +JDdump atoms.bin"));
+    arinsal_term::Term::atom(arinsal_term::Atom(index as u32)).word()
+}
+
 /// The `<module>.asm` erts emitted for a module loaded at boot (`lists`, `beam_asm_global`, ...).
 pub(crate) fn erts_dump(module: &str) -> Option<String> {
     // Atom and string comments may hold bytes that are not UTF-8.

@@ -1,3 +1,6 @@
+// Port of erts/emulator/beam/erl_process.c (erts_schedule, erts_execute_dirty_system_task)
+// and jit/x86/process_main.cpp (schedule_next), OTP-29.1.1.
+
 use super::*;
 
 /// `ARINSAL_XREG_POISON=1` (debug builds only): at schedule-in, every X register above the
@@ -18,34 +21,21 @@ pub(crate) fn xreg_poison_enabled() -> bool {
 /// recognize it.
 pub(crate) const XREG_POISON: Term = Term::catch(u64::MAX >> 6);
 
-/// The VM half of `erts_dirty_process_main` for one process a dirty scheduler picked: a dirty
-/// scheduler never executes Erlang code. With `ERTS_PSFLG_DIRTY_RUNNING_SYS` it runs the
-/// dirty system task (the collection, then the system tasks) on the switched-out process and
-/// goes to `do_dirty_schedule`; otherwise the dirty call of `c_p->i` (`op_call_nif_WWW` /
-/// `op_call_bif_W`) is the scheduler's dirty job ([`Process::take_dirty_job`]), and with no
-/// job left to run the process goes back through `context_switch`, to the run queue its
-/// `ERTS_PSFLG_DIRTY_*_PROC` bits name.
-// Port of erts/emulator/beam/beam_common.c:61-302 (erts_dirty_process_main) and
-// erl_process.c:11094-11238 (erts_execute_dirty_system_task), OTP-29.1.1.
-pub(super) fn erts_dirty_process_main(
+/// Run the collection and answer the pending dirty system tasks with MAIN held.
+// Port of erts/emulator/beam/erl_process.c:11094-11238 (erts_execute_dirty_system_task),
+// OTP-29.1.1.
+pub(super) fn erts_execute_dirty_system_task(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
-) -> Result<(), VmError> {
-    if ctx.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::DIRTY_RUNNING_SYS != 0 {
-        debug_assert_eq!(ctx.scheduler_type(), arinsal_sched::SchedulerType::DirtyCpu);
-        crate::signals::execute_dirty_sys_tasks(process, ctx);
-        // The signals are handled on the normal scheduler the process returns to.
-        return Ok(());
-    }
-    debug_assert!(
-        crate::erl_nfunc_sched::i_is_call_nif(process)
-            || crate::erl_nfunc_sched::i_is_call_bif(process),
-        "a dirty scheduler holds a process at its dirty call"
+) {
+    use arinsal_sched::psflg;
+    debug_assert_eq!(ctx.scheduler_type(), arinsal_sched::SchedulerType::DirtyCpu);
+    debug_assert_ne!(
+        ctx.proc_state().load(Ordering::Relaxed) & psflg::DIRTY_RUNNING_SYS,
+        0
     );
-    match dirty_proc_kind(ctx.proc_state()) {
-        Some(kind) => Err(VmError::Dirty(kind)),
-        None => Ok(()),
-    }
+    process.run_dirty_gc();
+    crate::signals::execute_dirty_sys_tasks(process, ctx);
 }
 
 /// `schedule_next` after `erts_schedule` returned, up to `jmp c_p->i`: `esdp->registers`
@@ -96,10 +86,10 @@ pub(super) fn schedule_in_native(
 pub(super) fn schedule_in_running_sys(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
+    mut state: u32,
     reds: &mut i32,
 ) -> bool {
     use arinsal_sched::psflg;
-    let mut state = ctx.proc_state().load(Ordering::Acquire);
     if state & psflg::RUNNING_SYS != 0 {
         // `if (state & (ERTS_PSFLG_SIG_Q|ERTS_PSFLG_NMSG_SIG_IN_Q))`.
         if state & (psflg::SIG_Q | psflg::NMSG_SIG_IN_Q) != 0 {
@@ -161,20 +151,4 @@ fn schedule_in_signals(
     let max_reds = sig_reds;
     process.handle_incoming(ctx, state, &mut sig_reds, max_reds, false);
     sig_reds
-}
-
-/// The dirty run queue `ERTS_PSFLG_DIRTY_CPU_PROC` / `ERTS_PSFLG_DIRTY_IO_PROC` in the process
-/// state asks for.
-pub(super) fn dirty_proc_kind(
-    state: &std::sync::atomic::AtomicU32,
-) -> Option<arinsal_sched::DirtyKind> {
-    use arinsal_sched::psflg;
-    let state = state.load(std::sync::atomic::Ordering::Acquire);
-    if state & psflg::DIRTY_CPU_PROC != 0 {
-        Some(arinsal_sched::DirtyKind::Cpu)
-    } else if state & psflg::DIRTY_IO_PROC != 0 {
-        Some(arinsal_sched::DirtyKind::Io)
-    } else {
-        None
-    }
 }

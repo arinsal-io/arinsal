@@ -186,14 +186,9 @@ pub struct Process {
     /// it like erts' `setup_rootset`, so its words stay live. `NIL` when the token has no
     /// heap copy.
     pub(crate) seq_token_root: Term,
-    /// `p->seq_trace_clock` and `p->seq_trace_lastcnt` (erl_process.h:1112).
-    pub(crate) seq_trace_clock: u64,
-    pub(crate) seq_trace_lastcnt: u64,
     /// A spawned child whose first action is the spawn reply: the token update of
     /// erl_process.c:12960-12965 happens when it first runs.
     pub(crate) seq_trace_spawn_pending: bool,
-    /// `p->u.initial`; `p->current` points here before the first function runs.
-    pub(crate) initial: arinsal_term::ErtsCodeMfa,
     /// The arm Rust process_main's next native entry: its `c_p->i` until arm's process_main is
     /// generated. On x86 the one word is `c_p->i` itself (`heap.abi.i`), written by the yield
     /// sites and context_switch* as in erts.
@@ -240,13 +235,8 @@ pub struct Process {
     pub(crate) persistent_get_all: Option<Box<PersistentGetAll>>,
     /// `p->dirty_sys_tasks`: replies pending dirty system execution.
     pub(crate) dirty_sys_tasks: Vec<crate::signals::Pending>,
-    /// User priority reported by `process_info`.
-    pub(crate) user_priority: Option<Term>,
-    pub(crate) monitor_nodes: usize,
     /// `p->parent` when the spawning process is external.
     pub(crate) parent_external: Option<Box<arinsal_etf::OwnedTerm>>,
-    /// Target halves of NIF resource monitors.
-    pub(crate) resource_monitors: std::collections::BTreeMap<u64, arinsal_nif::ResourceMonitor>,
     /// Literal-area release hold while an exiting process is still running dirty.
     pub(crate) rla_block: Option<arinsal_pterm::RlaBlock>,
     /// Receive-timeout pause for the active suspends (`ErtsPausedProcTimer`).
@@ -770,147 +760,21 @@ impl std::fmt::Debug for HeapFrag {
     }
 }
 
-/// Optional arguments of `erts_monitor_create`.
-#[derive(Debug, Default)]
-pub struct MonitorInfo {
-    pub(crate) tag: Option<Term>,
-    pub(crate) name: Option<String>,
-    pub(crate) dist_origin: Option<DistOrigin>,
-    pub(crate) dist_target: Option<DistTarget>,
-    pub(crate) port_name: Option<arinsal_term::Atom>,
-}
-
-impl crate::monitor_link::MonitorDataPart for MonitorInfo {}
-
-/// The remote target of an `ERTS_MON_TYPE_DIST_PROC` monitor a local process holds, as
-/// `ErtsMonitorDataExtended` keeps it: the origin half's `other.item` (the external pid, or
-/// the node of a monitor by name, whose name is the monitor's `name`), and the connection the
-/// target half was inserted in, or the dead-dist record of a monitor made while not
-/// connected (`dist`).
-#[derive(Debug)]
-pub(crate) struct DistTarget {
-    pub(crate) target: Term,
-    pub(crate) dist: std::sync::Arc<crate::monitor_link::MonLnkDist>,
-    pub(crate) reply_tag: Option<Term>,
-}
-
-impl DistTarget {
-    /// The target copied into the monitor's heap (erts_monitor_create).
-    pub(crate) fn new(target: Term, dist: std::sync::Arc<crate::monitor_link::MonLnkDist>) -> Self {
-        Self {
-            target,
-            dist,
-            reply_tag: None,
-        }
-    }
-
-    /// The target of a pending spawn request: `other.item` is `am_pending` and the reply tag
-    /// is copied into the monitor's heap with the reference (dist.c
-    /// erts_internal_dist_spawn_request_4: erts_monitor_create(.., am_pending, tag, ..)).
-    pub(crate) fn spawn_pending(
-        reply_tag: Term,
-        dist: std::sync::Arc<crate::monitor_link::MonLnkDist>,
-    ) -> Self {
-        Self {
-            target: Term::atom(arinsal_term::atoms::PENDING),
-            dist,
-            reply_tag: Some(reply_tag),
-        }
-    }
-}
-
-/// The external watcher of an `ERTS_MON_TYPE_DIST_PROC` monitor of a local process, as
-/// `ErtsMonitorDataExtended` keeps it: the watcher pid (`md.u.target.other.item`), the
-/// reference as the remote node made it (`md.ref`, copied into the monitor's `heap`), and the
-/// connection the origin half was inserted in (`dist`).
-#[derive(Debug)]
-pub(crate) struct DistOrigin {
-    pub(crate) watcher: Term,
-    pub(crate) reference: Term,
-    pub(crate) dist: std::sync::Arc<crate::monitor_link::MonLnkDist>,
-}
-
-impl DistOrigin {
-    /// Copy both external terms into the monitor's heap (erts_monitor_create).
-    pub(crate) fn new(
-        watcher: Term,
-        reference: Term,
-        dist: std::sync::Arc<crate::monitor_link::MonLnkDist>,
-    ) -> Self {
-        Self {
-            watcher,
-            reference,
-            dist,
-        }
-    }
-
-    /// `md.ref`.
-    pub(crate) fn reference(&self) -> Term {
-        self.reference
-    }
-}
-
-impl MonitorInfo {
-    /// `tag`: the DOWN tag, copied into the monitor's tag heap so a tuple tag such as
-    /// `{'ON_LOAD_DOWN', Mod}` survives GC of the caller, `None` for the default `DOWN`.
-    /// `name`: the registered name of a monitor created by name; its DOWN object is
-    /// `{Name, Node}`.
-    pub(crate) fn new(tag: Option<Term>, name: Option<String>) -> Self {
-        Self {
-            tag,
-            name,
-            ..Self::default()
-        }
-    }
-
-    /// This monitor info for a monitor of the remote `target`.
-    pub(crate) fn with_dist_target(mut self, target: DistTarget) -> Self {
-        self.dist_target = Some(target);
-        self
-    }
-
-    /// The shared data of a monitor of a local process by the external `origin`, created by
-    /// the name `name` when it has one.
-    pub(crate) fn dist_origin(origin: DistOrigin, name: Option<String>) -> Self {
-        Self {
-            name,
-            dist_origin: Some(origin),
-            ..Self::default()
-        }
-    }
-
-    /// The shared part of a port monitor: its DOWN tag (`None` for `'DOWN'`) and the registered
-    /// name it was created with, as `erts_monitor_create(ERTS_MON_TYPE_PORT, .., name, tag)`
-    /// keeps both in `ErtsMonitorDataExtended`.
-    pub(crate) fn with_port_name(tag: Option<Term>, name: Option<arinsal_term::Atom>) -> Self {
-        Self {
-            tag,
-            port_name: name,
-            ..Self::default()
-        }
-    }
-
-    pub(crate) fn name(&self) -> Option<&str> {
-        self.name.as_deref()
-    }
-}
+pub use crate::monitor_link::{
+    AliasMode, DistOrigin, DistTarget, MonitorInfo, OriginHalf, OriginMonitor,
+};
 
 /// One half of a monitor this process holds: an origin entry in `ERTS_P_MONITORS` or a target
 /// entry in `ERTS_P_LT_MONITORS` (or, for a remote origin, in `ERTS_P_MONITORS`).
-/// The signal value a monitor half is sent in.
-pub type MonitorSignal = arinsal_sched::Event<crate::process::Message>;
-pub(crate) type ProcessMonitor =
-    crate::monitor_link::Monitor<MonitorInfo, OriginMonitor, MonitorSignal>;
+pub(crate) type ProcessMonitor = crate::monitor_link::Monitor<MonitorInfo, OriginMonitor>;
 pub(crate) type ProcessMonitorRef<'a> =
-    crate::monitor_link::MonitorRef<'a, MonitorInfo, OriginMonitor, MonitorSignal>;
+    crate::monitor_link::MonitorRef<'a, MonitorInfo, OriginMonitor>;
 /// The allocation both halves of a monitor share (`ErtsMonitorData`).
-pub type ProcessMonitorData =
-    crate::monitor_link::MonitorData<MonitorInfo, OriginMonitor, MonitorSignal>;
+pub type ProcessMonitorData = crate::monitor_link::MonitorData<MonitorInfo, OriginMonitor>;
 /// `ERTS_P_MONITORS`: origin halves, and target halves of remote origins, keyed by reference.
 pub(crate) type MonitorTree = crate::monitor_link::MonLnkTree<ProcessMonitor>;
 /// `ERTS_P_LT_MONITORS`: target halves of local monitors.
-pub(crate) type TargetMonitorList =
-    crate::monitor_link::MonitorList<MonitorInfo, OriginMonitor, MonitorSignal>;
+pub(crate) type TargetMonitorList = crate::monitor_link::MonitorList<MonitorInfo, OriginMonitor>;
 
 /// Both halves of a new monitor of `target` by `origin` (erts `erts_monitor_create`): the
 /// origin half's `other` is the target, the target half's the origin.
@@ -980,15 +844,6 @@ pub(crate) fn origin_monitor_with_reference(
     origin
 }
 
-/// Alias lifecycle stored in the origin monitor entry.
-// Port of erts/emulator/beam/erl_monitor_link.h (ERTS_ML_STATE_ALIAS_*), OTP-29.1.1.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AliasMode {
-    ExplicitUnalias,
-    Demonitor,
-    ReplyDemonitor,
-}
-
 /// The reference flags of a new monitor or alias: `alias_priority` is `ERTS_ML_FLG_PRIO_ALIAS`
 /// (`alias([priority])` only); a priority monitor adds `with_prio_ml` itself.
 pub(crate) fn monitor_reference(
@@ -1005,46 +860,6 @@ pub(crate) fn monitor_reference(
         reference = reference.with_alias_priority();
     }
     reference
-}
-
-/// An origin-side entry in the per-process monitor tree.
-// Port of erts/emulator/beam/erl_monitor_link.c (monitor tree origin entries), OTP-29.1.1.
-#[derive(Clone, Debug)]
-pub enum OriginMonitor {
-    Process(OriginHalf),
-    Distributed,
-    /// `ERTS_MON_TYPE_PORT`: the port id (none when `name` is not registered) and the
-    /// registered name the monitor was created with.
-    Port {
-        port_id: Option<Term>,
-        name: Option<arinsal_term::Atom>,
-    },
-    /// `ERTS_MON_TYPE_DIST_PORT`: an external port of an old incarnation of this node.
-    DistPort {
-        object: Term,
-    },
-    Alias,
-    Suspend,
-    /// `ERTS_MON_TYPE_PORT` with a port as the origin (`driver_monitor_process`): the process
-    /// holds the target half.
-    PortOrigin,
-}
-
-impl crate::monitor_link::MonitorDataPart for OriginMonitor {}
-
-impl OriginMonitor {
-    /// The erts monitor type of this entry (`ERTS_MON_TYPE_*`).
-    pub(crate) fn kind(&self) -> u32 {
-        use crate::monitor_link::node_type;
-        match self {
-            Self::Process(_) => node_type::MONITOR_PROC,
-            Self::Distributed => node_type::MONITOR_DIST_PROC,
-            Self::Port { .. } | Self::PortOrigin => node_type::MONITOR_PORT,
-            Self::DistPort { .. } => node_type::MONITOR_DIST_PORT,
-            Self::Alias => node_type::MONITOR_ALIAS,
-            Self::Suspend => node_type::MONITOR_SUSPEND,
-        }
-    }
 }
 
 /// `ERTS_P_LINKS`: the local links of a process, keyed by the pid at the other end.
@@ -1071,11 +886,6 @@ pub(crate) fn port_link(port: arinsal_term::Term) -> crate::monitor_link::Link {
     debug_assert!(port.is_port());
     crate::monitor_link::Link::create(crate::monitor_link::node_type::LINK_PORT, port, 0)
 }
-
-/// Origin state of a local process monitor; the target is the half's `other` and the shared
-/// data is its [`MonitorInfo`].
-#[derive(Clone, Debug)]
-pub struct OriginHalf;
 
 pub(crate) struct PersistentGetAll {
     pub(crate) snapshot: arinsal_pterm::Snapshot,
@@ -1290,6 +1100,11 @@ impl Process {
     ) {
         self.signal_probe = probe;
     }
+    /// `p->u.initial` in the allocated process block.
+    // Port of erts/emulator/beam/erl_process.h:1116 (struct process.u), OTP-29.1.1.
+    pub(crate) fn initial_mfa(&self) -> Option<&arinsal_term::ErtsCodeMfa> {
+        self.signal_probe().map(|probe| probe.initial_mfa::<Self>())
+    }
     /// The middle signal queue.
     #[inline(always)]
     pub(crate) fn sig_cont(
@@ -1450,14 +1265,7 @@ impl Process {
             dictionary: None,
             seq_trace_token: None,
             seq_token_root: Term::NIL,
-            seq_trace_clock: 0,
-            seq_trace_lastcnt: 0,
             seq_trace_spawn_pending: false,
-            initial: arinsal_term::ErtsCodeMfa {
-                module: 0,
-                function: 0,
-                arity: 0,
-            },
             gc_live: 0,
             gc_deferred: false,
             stats: ProcessStats::default(),
@@ -1477,10 +1285,7 @@ impl Process {
             next: None,
             persistent_get_all: None,
             dirty_sys_tasks: Vec::new(),
-            user_priority: None,
-            monitor_nodes: 0,
             parent_external: None,
-            resource_monitors: Default::default(),
             rla_block: None,
             timer_pause: None,
             group_leader: None,
@@ -1692,18 +1497,17 @@ mod layout_report {
             size_of_val(&process.seq_token_root)
         );
         eprintln!(
-            "  Process.seq_trace_clock {}",
-            size_of_val(&process.seq_trace_clock)
+            "  Process.heap.abi.seq_trace_clock {}",
+            size_of_val(&process.heap.abi.seq_trace_clock)
         );
         eprintln!(
-            "  Process.seq_trace_lastcnt {}",
-            size_of_val(&process.seq_trace_lastcnt)
+            "  Process.heap.abi.seq_trace_lastcnt {}",
+            size_of_val(&process.heap.abi.seq_trace_lastcnt)
         );
         eprintln!(
             "  Process.seq_trace_spawn_pending {}",
             size_of_val(&process.seq_trace_spawn_pending)
         );
-        eprintln!("  Process.initial {}", size_of_val(&process.initial));
         eprintln!("  Process.gc_live {}", size_of_val(&process.gc_live));
         eprintln!(
             "  Process.reductions {}",

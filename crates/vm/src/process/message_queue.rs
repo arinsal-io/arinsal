@@ -244,10 +244,16 @@ impl MessageQueue {
             .map(|(entry, inline)| {
                 inline.map_or(0, <[u64]>::len)
                     + entry.heap_frag_size()
-                    + entry
-                        .fragment()
-                        .and_then(|fragment| fragment.heap.as_ref())
-                        .map_or(0, arinsal_term::message::MessageHeap::message_data_size)
+                    + entry.fragment().map_or(0, |fragment| {
+                        fragment
+                            .heap
+                            .as_ref()
+                            .map_or(0, arinsal_term::message::MessageHeap::message_data_size)
+                            + fragment
+                                .dist_ext
+                                .as_ref()
+                                .map_or(0, crate::dist::raw::DistExtFragment::heap_words)
+                    })
             })
             .fold(0, usize::saturating_add)
     }
@@ -514,12 +520,12 @@ impl Message {
         }
 
         let fragment = self.fragment_mut().expect("external message data");
-        let external = fragment.dist_ext.as_deref_mut().expect("external term");
+        let external = fragment.dist_ext.as_mut().expect("external term");
         if external.heap_size < 0 {
+            external.join_payload_fragments();
             external.heap_size = crate::natives::external_dist::erts_decode_dist_ext_size(
                 Some(runtime),
                 external,
-                true,
                 true,
             );
         }
@@ -531,6 +537,7 @@ impl Message {
                 .heap
                 .as_ref()
                 .map_or(0, arinsal_term::message::MessageHeap::message_data_size)
+                + external.heap_words()
         } else {
             0
         };

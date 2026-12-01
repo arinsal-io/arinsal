@@ -7,6 +7,7 @@ use crate::{
 use std::{pin::Pin, ptr::NonNull};
 
 /// `ErtsSchedulerData.timer_wheel`, valid for the owning scheduler's lifetime.
+#[derive(Clone, Copy)]
 pub struct SchedulerTimerWheel(Option<NonNull<TimerWheel>>);
 
 impl SchedulerTimerWheel {

@@ -15,6 +15,7 @@ arinsal_erts_process = { path = "../erts_process" }
 arinsal_term.workspace = true
 arinsal_external = { path = "../external" }
 arinsal_maps.workspace = true
+arinsal_sched.workspace = true
 arinsal_alloc = { path = "../alloc" }
 arinsal_etf.workspace = true
 libloading = "0.8.9"

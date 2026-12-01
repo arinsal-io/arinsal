@@ -34,6 +34,7 @@ mod erl_init;
 mod erl_map;
 mod erl_nfunc_sched;
 mod erl_osenv;
+mod erl_rbtree;
 use arinsal_erts_process::erl_poll;
 mod erl_process_dump;
 mod erl_trace;
@@ -46,7 +47,7 @@ mod proc_create;
 // ---- vm_funs ----
 mod funs;
 mod lists;
-mod monitor_link;
+use arinsal_sched::monitor_link;
 mod process;
 mod raw;
 mod register;

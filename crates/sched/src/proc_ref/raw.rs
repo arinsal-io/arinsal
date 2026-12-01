@@ -1,8 +1,10 @@
-use super::{ErasedProcPtr, ProcPtr, ProcRef, TaskCell};
+// Port of erts/emulator/beam/erl_process.c (erts_schedule), OTP-29.1.1.
+use super::{CP, ErasedProcPtr, ProcPtr, ProcRef, TaskCell};
 use crate::process_lock::ErtsProcLocks;
 use crate::process_lock::flags::{self, ErtsProcLock};
-use crate::{ProcBtm, ProcShared, Process, Task};
+use crate::{Pid, ProcBtm, ProcShared, Process, Task};
 use arinsal_alloc::typed::{ErtsAlcType, fix_alloc_payload_at, fix_free_payload_at};
+use arinsal_term::ErtsCodeMfa;
 use std::any::TypeId;
 #[cfg(debug_assertions)]
 use std::cell::RefCell;
@@ -10,6 +12,25 @@ use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicPtr, Ordering};
+
+impl<T: Task> Process<T> {
+    // Port of erts/emulator/beam/erl_process.c:12610-12614 (erl_create_process), OTP-29.1.1.
+    pub(crate) fn init_task<R>(
+        &mut self,
+        pid: Pid,
+        init: impl FnOnce(Pid, &mut TaskCell<T>, &mut ErtsCodeMfa) -> R,
+    ) -> R {
+        // SAFETY: the real process's constructor initialized u.initial. The allocation
+        // has not been published, so the task and its initial MFA are exclusively owned.
+        unsafe { init(pid, self.cell.get_mut(), &mut self.u.initial) }
+    }
+
+    pub(crate) fn initial_mfa(&self) -> &ErtsCodeMfa {
+        // SAFETY: only fully initialized real processes are reached via &Process.
+        // u.initial is immutable after publication.
+        unsafe { &self.u.initial }
+    }
+}
 
 // SAFETY: `release` is written only by the scheduler after the process table entry is
 // removed. Only the scheduler's later-op list reads it, before dropping the table reference.
@@ -101,6 +122,41 @@ impl<T: Task> std::ops::Deref for ProcPtr<T> {
         // SAFETY: both types are transparent over the same process pointer. The borrowed
         // `ProcRef` is never dropped. The `ProcPtr` contract keeps the process alive.
         unsafe { &*std::ptr::from_ref(self).cast::<ProcRef<T>>() }
+    }
+}
+
+impl<T: Task> ProcPtr<T> {
+    /// The process address that BeamAsm holds as `c_p`.
+    // Port of erts/emulator/beam/erl_process.c (erts_schedule returns p), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn task_ptr(self) -> *mut T {
+        const { assert!(Process::<T>::TASK_OFFSET == 0) };
+        self.process.as_ptr().cast()
+    }
+}
+
+impl<T: Task> CP<'_, T> {
+    /// The live process address under the main lock.
+    // Port of erts/emulator/beam/erl_process.c (erts_schedule returns p), OTP-29.1.1.
+    #[inline(always)]
+    pub fn as_ptr(&self) -> *mut T {
+        ProcPtr::of(self.p).task_ptr()
+    }
+
+    /// Shared access to the VM fields while MAIN is held.
+    #[inline(always)]
+    pub(crate) fn task_ref(&self) -> &T {
+        // SAFETY: this handle retains the live process and its MAIN guard. Mutable borrows
+        // of the MAIN data require a mutable borrow of this handle.
+        unsafe { (&*self.p.cell.data_ptr()).task() }
+    }
+
+    /// Exclusive access to the task part of the process.
+    #[inline(always)]
+    pub fn task(&mut self) -> &mut T {
+        // SAFETY: the live cell is reached through its UnsafeCell. The main lock is held and
+        // its guard is mutably borrowed, so no other borrow of MAIN data overlaps this one.
+        unsafe { (*self.p.cell.data_ptr()).task_mut() }
     }
 }
 
@@ -684,12 +740,8 @@ pub(crate) fn current_process_held<T: Task>(
         .current_process
         .get()
         .expect("erts_schedule: p is esdp->current_process");
-    let cell = current.cell.data_ptr();
-    // SAFETY: `cell` addresses the live task cell of `current` (the reference above keeps the
-    // block); the projection reads no data.
-    let task = unsafe { (&raw mut (*cell).task).cast::<T>() };
     debug_assert!(
-        std::ptr::eq(task, p),
+        std::ptr::eq(current.task_ptr(), p),
         "erts_schedule: p is esdp->current_process"
     );
     // `esdp` is the scheduler data of the calling thread (a reference to it cannot leave the

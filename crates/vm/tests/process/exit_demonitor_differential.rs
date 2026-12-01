@@ -7,7 +7,7 @@ use arinsal_vm::VmError;
 
 const SOURCE: &str = r#"
 -module(exit_demonitor).
--export([run/0]).
+-export([run/0, missing/0]).
 
 run() ->
     Self = self(),
@@ -26,6 +26,15 @@ watcher(Parent, Target) ->
     erlang:monitor(process, Target),
     Parent ! {ready, self()},
     receive go -> ok end.
+
+missing() ->
+    {_, Ref} = spawn_monitor(fun() ->
+        Removed = erlang:monitor(process, exit_demonitor_unregistered),
+        true = erlang:demonitor(Removed, [info]),
+        _Pending = erlang:monitor(process, exit_demonitor_unregistered),
+        erlang:error(watcher_exit)
+    end),
+    receive {'DOWN', Ref, process, _, {Reason, _}} -> Reason end.
 "#;
 
 #[test]
@@ -54,4 +63,24 @@ fn exiting_watcher_demonitors_its_target_like_otp() {
             panic!("exit demonitor differs with {workers} schedulers: {diff}")
         });
     }
+}
+
+#[test]
+fn demonitor_unregistered_target_before_down_matches_otp() {
+    let reference = RefErl::start().expect("OTP 29.1.1");
+    let beam = reference
+        .compile_named("exit_demonitor", SOURCE, &[])
+        .expect("compile differential");
+    reference
+        .load("exit_demonitor", &beam)
+        .expect("load reference module");
+    let expected = reference.call("exit_demonitor", "missing", &[]);
+    similar_asserts::assert_eq!(
+        expected,
+        CallResult::Ok(crate::common::peer_eval(
+            &["+S", "1"],
+            &[&beam],
+            "exit_demonitor:missing()",
+        ))
+    );
 }

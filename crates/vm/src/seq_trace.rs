@@ -82,9 +82,9 @@ fn token(process: &mut Process) -> Option<Token> {
                 .to_term()
                 .and_then(|p| to_owned(p).ok())
                 .unwrap_or_else(|| OwnedTerm::atom("undefined"));
-            process.seq_trace_clock += 1;
-            token.serial = process.seq_trace_clock;
-            token.lastcnt = process.seq_trace_lastcnt;
+            process.heap.abi.seq_trace_clock += 1;
+            token.serial = process.heap.abi.seq_trace_clock;
+            token.lastcnt = process.heap.abi.seq_trace_lastcnt;
             process.seq_trace_token = Some(token);
         }
     }
@@ -137,9 +137,9 @@ fn update_serial(process: &mut Process, pid: Pid) -> Option<Token> {
         .to_term()
         .and_then(|p| to_owned(p).ok())
         .unwrap_or_else(|| OwnedTerm::atom("undefined"));
-    process.seq_trace_clock += 1;
-    token.serial = process.seq_trace_clock;
-    token.lastcnt = process.seq_trace_lastcnt;
+    process.heap.abi.seq_trace_clock += 1;
+    token.serial = process.heap.abi.seq_trace_clock;
+    token.lastcnt = process.heap.abi.seq_trace_lastcnt;
     put(process, Some(token.clone()));
     Some(token)
 }
@@ -367,8 +367,8 @@ pub(crate) fn on_receive(
         }
         SeqState::Token(token) => *token,
     };
-    process.seq_trace_lastcnt = token.serial;
-    process.seq_trace_clock = process.seq_trace_clock.max(token.serial);
+    process.heap.abi.seq_trace_lastcnt = token.serial;
+    process.heap.abi.seq_trace_clock = process.heap.abi.seq_trace_clock.max(token.serial);
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp (beam_jit_remove_message), OTP-29.1.1:
     // SEQ_TRACE_TOKEN(c_p) becomes the message's own token tuple, no copy.
     let mut token = token;
@@ -438,8 +438,8 @@ pub(crate) fn spawn_prepare(
     let token = update_serial(parent, parent_pid)?;
     child.seq_trace_token = Some(Box::new(token.clone()));
     // The counters behave the same way on spawning as they do on messages.
-    child.seq_trace_clock = token.serial;
-    child.seq_trace_lastcnt = token.serial;
+    child.heap.abi.seq_trace_clock = token.serial;
+    child.heap.abi.seq_trace_lastcnt = token.serial;
     child.seq_trace_spawn_pending = true;
     Some(token)
 }
@@ -494,8 +494,8 @@ pub(crate) fn spawn_events(
     );
     if synchronous {
         // The parent is updated as if it had received the reply.
-        parent.seq_trace_lastcnt = reply.serial;
-        parent.seq_trace_clock = reply.serial;
+        parent.heap.abi.seq_trace_lastcnt = reply.serial;
+        parent.heap.abi.seq_trace_clock = reply.serial;
         emit(
             parent,
             Some(ctx),
@@ -519,8 +519,8 @@ pub(crate) fn clear_all(esdp: &arinsal_sched::ErtsSchedulerData<Process>) {
         esdp,
         |process| {
             put(process, None);
-            process.seq_trace_clock = 0;
-            process.seq_trace_lastcnt = 0;
+            process.heap.abi.seq_trace_clock = 0;
+            process.heap.abi.seq_trace_lastcnt = 0;
             process.seq_trace_spawn_pending = false;
         },
         Process::erts_proc_sig_clear_seq_trace_tokens,
@@ -717,8 +717,8 @@ impl Local {
         let token = token(process);
         Self {
             token,
-            clock: process.seq_trace_clock,
-            lastcnt: process.seq_trace_lastcnt,
+            clock: process.heap.abi.seq_trace_clock,
+            lastcnt: process.heap.abi.seq_trace_lastcnt,
             changed: false,
         }
     }
@@ -726,8 +726,8 @@ impl Local {
     pub(crate) fn commit(self, process: &mut Process) {
         if self.changed {
             put(process, self.token);
-            process.seq_trace_clock = self.clock;
-            process.seq_trace_lastcnt = self.lastcnt;
+            process.heap.abi.seq_trace_clock = self.clock;
+            process.heap.abi.seq_trace_lastcnt = self.lastcnt;
             // Port of erts/emulator/beam/erl_bif_trace.c (new_seq_trace_token), OTP-29.1.1: a
             // new token is a tuple built on the process heap.
             if let Some(token) = process.seq_trace_token.as_deref()

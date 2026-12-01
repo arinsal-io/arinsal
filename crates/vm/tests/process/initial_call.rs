@@ -5,7 +5,7 @@ use arinsal_etf::OwnedTerm;
 
 const SOURCE: &str = r#"
 -module(initial_call_diff).
--export([initial/0, unstarted/0, idle/0]).
+-export([initial/0, unstarted/0, idle/0, proxy/0, proxy_child/1]).
 
 idle() -> wait(), ok.
 
@@ -29,6 +29,17 @@ unstarted() ->
     exit(P1, kill),
     exit(P2, kill),
     R.
+
+proxy() ->
+    process_flag(priority, max),
+    P = spawn_opt(initial_call_diff, proxy_child, [self()], [{priority, low}]),
+    Ref = make_ref(),
+    ok = erts_internal:request_system_task(P, high, {garbage_collect, Ref, major}),
+    receive {garbage_collect, Ref, true} -> ok after 3000 -> error(gc_timeout) end,
+    receive {P, Initial} -> Initial after 3000 -> error(child_timeout) end.
+
+proxy_child(Parent) ->
+    Parent ! {self(), process_info(self(), initial_call)}.
 
 "#;
 
@@ -66,5 +77,14 @@ fn unstarted_process_info_uses_initial_code_mfa() {
     };
     arinsal_vm::Vm::request_eval_plus_s(1);
     let (expected, actual) = run(&reference, "unstarted");
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
+}
+
+#[test]
+fn run_queue_proxy_preserves_the_real_process_initial_mfa() {
+    let reference =
+        RefErl::start_with_erl_args(&["+S", "1:1"]).expect("OTP 29.1.1 is required for this test");
+    arinsal_vm::Vm::request_eval_plus_s(1);
+    let (expected, actual) = run(&reference, "proxy");
     similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
 }

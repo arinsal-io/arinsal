@@ -207,10 +207,10 @@ fn run_resource_dtor(arg: arinsal_drv::misc_aux_work::ErtsMiscAuxWorkArgument) {
         .downcast_ref::<Resource>()
         .and_then(crate::raw::resource_monitors)
         .map(crate::res_monitor::ResourceMonitors::detach_for_destruction);
-    if let Some((origins, remaining)) = detached {
+    if let Some((mut origins, remaining)) = detached {
         // A target can queue the next destructor pass as soon as its signal is sent.
-        for (target, id) in origins {
-            crate::res_monitor::send_demonitor(target, id);
+        for origin in origins.drain() {
+            crate::raw::send_resource_demonitor(origin);
         }
         if remaining != 0 {
             return;
@@ -762,10 +762,10 @@ mod orig_size_tests {
         drop(bin);
         drop(env);
         // The last count is gone; the monitor keeps the block allocated for its destructor.
-        assert!(monitor.resource_ref().is_none());
+        assert!(crate::res_monitor::monitored_resource_ref(monitor.view()).is_none());
         arinsal_difftest::wait_for_nif_test_aux_work();
         assert_eq!(callback.try_recv(), Err(mpsc::TryRecvError::Empty));
-        monitor.demonitored();
+        crate::res_monitor::erts_fire_nif_monitor(monitor);
         assert_eq!(callback.recv_timeout(Duration::from_secs(5)).unwrap(), 13);
         assert_eq!(callback.try_recv(), Err(mpsc::TryRecvError::Empty));
     }

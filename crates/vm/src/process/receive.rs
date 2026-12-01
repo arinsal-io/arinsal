@@ -308,8 +308,7 @@ impl Process {
         }
         match flags & node_flag::TYPE_MASK {
             node_type::MONITOR_PROC => {
-                let target = Pid::from_internal(origin.view().other());
-                let _ = ctx.signal(target, arinsal_sched::Signal::DemonitorOrigin(origin));
+                crate::signals::erts_proc_sig_send_demonitor(ctx.esdp(), ctx.pid(), origin);
             }
             node_type::MONITOR_PORT => {
                 let port = origin.view().other();

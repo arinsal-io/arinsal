@@ -46,18 +46,7 @@ impl Process {
 
     /// Insert the target half a monitor signal carries (erl_proc_sig_queue.c
     /// erts_proc_sig_handle_incoming, ERTS_SIG_Q_OP_MONITOR): a remote origin's half goes into
-    /// the monitor tree, a local one into the `ERTS_P_LT_MONITORS` list; or the
-    /// `ERTS_MON_TYPE_RESOURCE` monitor of a NIF resource.
-    pub(crate) fn take_resource_monitor(
-        shared: arinsal_sched::SharedPayload,
-    ) -> arinsal_nif::ResourceMonitor {
-        let monitor = shared
-            .0
-            .downcast::<arinsal_nif::ResourceMonitor>()
-            .expect("a resource monitor signal carries its target half");
-        std::sync::Arc::into_inner(monitor).expect("the signal owns the target half")
-    }
-
+    /// the monitor tree; a local origin, including a resource, goes into the local-target list.
     pub(super) fn insert_target_process_monitor_half(
         &mut self,
         target: crate::proc_create::ProcessMonitor,
@@ -69,25 +58,15 @@ impl Process {
         }
     }
 
-    /// A demonitor by reference of a NIF resource; true when the target half was still there.
-    pub(super) fn remove_target_monitor(&mut self, reference: u64) -> bool {
-        if let Some(target) = self.resource_monitors.remove(&reference) {
-            target.demonitored();
-            true
-        } else {
-            false
-        }
-    }
-
     /// The demonitor signal of a local monitor carries its origin half; the target half is
     /// reached through the data they share (erl_proc_sig_queue.c erts_proc_sig_handle_incoming,
     /// ERTS_SIG_Q_OP_DEMONITOR): both are released.
-    /// True when the target half was still in the table and both halves were released.
+    /// Returns the signal handling cost, including the resource acknowledgement when applicable.
     pub(super) fn remove_demonitored_target_half(
         &mut self,
         origin: crate::proc_create::ProcessMonitor,
         kind: u32,
-    ) -> bool {
+    ) -> i32 {
         debug_assert_eq!(kind, origin.view().kind());
         let target = if kind == crate::monitor_link::node_type::MONITOR_DIST_PROC {
             self.monitors.remove_target_of(&origin)
@@ -95,11 +74,15 @@ impl Process {
             self.lt_monitors.remove_target_of(&origin)
         };
         if let Some(target) = target {
+            if kind == crate::monitor_link::node_type::MONITOR_RESOURCE {
+                arinsal_nif::erts_nif_demonitored(origin, target);
+                return 3;
+            }
             crate::proc_create::ProcessMonitor::release_both(origin, target);
-            true
+            2
         } else {
             drop(origin);
-            false
+            1
         }
     }
 
@@ -180,6 +163,10 @@ impl Process {
                     // A driver port's monitor (`ERTS_MON_TYPE_PORT`) fires at once instead
                     // (erts_proc_exit_handle_monitor).
                     cnt += 4;
+                    if half.view().kind() == crate::monitor_link::node_type::MONITOR_RESOURCE {
+                        Self::erts_proc_exit_resource_monitor(ctx, half);
+                        continue;
+                    }
                     if half.view().kind() == crate::monitor_link::node_type::MONITOR_SUSPEND {
                         crate::suspend::send_suspend_down(ctx, half);
                         continue;
@@ -205,10 +192,6 @@ impl Process {
                             },
                         );
                     }
-                }
-                Payload::Signal(Signal::MonitorOpaque { shared, .. }) => {
-                    cnt += 4;
-                    Self::take_resource_monitor(*shared).fire(ctx.pid().into());
                 }
                 // Port of erl_proc_sig_queue.c (erts_proc_exit_handle_signal,
                 // ERTS_SIG_Q_OP_LINK and ERTS_SIG_Q_OP_UNLINK with a remote origin).

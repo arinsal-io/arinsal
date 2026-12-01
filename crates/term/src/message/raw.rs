@@ -14,6 +14,32 @@ use std::os::fd::RawFd;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Byte offset of `ErlHeapFragment.mem`.
+pub const HFRAG_MEM_OFFSET: usize = crate::raw::heap_frag::HEAP_FRAG_MEM_OFFSET;
+
+/// Transfer the message buffer to an owner that embeds the heap-fragment header.
+// Port of erts/emulator/beam/erl_message.c (new_message_buffer), OTP-29.1.1.
+pub fn into_message_buffer(fragment: NodeFragment) -> NonNull<HeapFragment> {
+    assert!(fragment.is_message_buffer());
+    let header = fragment.header;
+    std::mem::forget(fragment);
+    header
+}
+
+/// Take ownership of a heap fragment beginning at `header`.
+///
+/// # Safety
+///
+/// The caller owns the live message buffer previously transferred by
+/// [`into_message_buffer`].
+// Port of erts/emulator/beam/erl_message.c (free_message_buffer), OTP-29.1.1.
+pub unsafe fn from_message_buffer(header: NonNull<HeapFragment>) -> NodeFragment {
+    NodeFragment {
+        memory: header.cast(),
+        header,
+    }
+}
+
 /// Prefix shared by standalone message references and combined messages.
 // Port of erts/emulator/beam/erl_message.h (ERL_MESSAGE_REF_FIELDS__), OTP-29.1.1.
 #[repr(C)]

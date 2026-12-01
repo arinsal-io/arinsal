@@ -263,6 +263,27 @@ pub(crate) enum OriginDemonitor {
     Distributed(crate::proc_create::ProcessMonitor),
 }
 
+/// Send a local demonitor using its origin half, releasing it if there is no receiver.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_demonitor), OTP-29.1.1.
+pub(crate) fn erts_proc_sig_send_demonitor(
+    esdp: &arinsal_sched::ErtsSchedulerData<Process>,
+    from: Pid,
+    origin: crate::proc_create::ProcessMonitor,
+) {
+    let other = origin.view().other();
+    debug_assert!(other.is_pid() || other == Term::atom(arinsal_term::atoms::UNDEFINED));
+    let signal = crate::proc_create::ProcessMonitorData::half_signal(origin);
+    if let Some(to) = Pid::from_term(other) {
+        let _ = arinsal_sched::erts_proc_sig_send_signal_node(
+            esdp,
+            from,
+            to,
+            signal,
+            arinsal_term::message::sigtag::OP_DEMONITOR,
+        );
+    }
+}
+
 // Port of erts/emulator/beam/bif.c (demonitor), OTP-29.1.1.
 pub(crate) fn demonitor_origin(process: &mut Process, id: Term) -> OriginDemonitor {
     // The reference lookup also decides whether this is an alias placeholder; erts performs
@@ -935,6 +956,12 @@ pub(crate) fn execute_dirty_sys_tasks(process: &mut Process, ctx: &mut RunCtx<'_
     for pending in tasks.into_iter().rev() {
         reply_request(process, ctx, pending);
     }
+    // erl_process.c:11238 (erts_execute_dirty_system_task), OTP-29.1.1:
+    // leave DIRTY_ACTIVE_SYS set if schedule-in migrated before executing this task.
+    ctx.proc_state().fetch_and(
+        !arinsal_sched::psflg::DIRTY_ACTIVE_SYS,
+        std::sync::atomic::Ordering::Release,
+    );
 }
 
 /// `save_gc_task`: the task joins the delayed GC queue of its priority, which

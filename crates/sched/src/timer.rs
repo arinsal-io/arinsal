@@ -1189,11 +1189,16 @@ impl<T: crate::Task> Wheel<T> {
         self.data.borrow().entry_count != 0
     }
 
-    /// The cached next timeout time (`erts_next_timeout_time(esdp->next_tmo_ref)`): the
-    /// scheduler bumps the timers once its time reaches it.
-    #[inline]
+    /// The cached next timeout in wheel ticks.
+    #[cfg(test)]
     pub(crate) fn next_timeout_time(&self) -> u64 {
         self.tw.next_timeout_time().max(0) as u64
+    }
+
+    /// `erts_next_timeout_time(esdp->next_tmo_ref)`, in native monotonic units.
+    #[inline]
+    pub(crate) fn next_timeout_time_nanos(&self) -> u64 {
+        self.tw.next_timeout_time_nanos().max(0) as u64
     }
 
     /// Port of erts/emulator/beam/time.c (erts_check_next_timeout_time), OTP-29.1.1.
@@ -1478,23 +1483,10 @@ mod tests {
             },
             1,
         );
-        let local = scheduler
-            .sched_data
-            .lock()
-            .unwrap()
-            .take()
-            .unwrap()
-            .pop()
-            .unwrap()
-            .into_local();
-        let esdp = crate::init_normal_scheduler_data(
-            Arc::clone(&scheduler.inner),
-            worker,
-            local,
-            crate::TimerService {
-                canceled_queue: CanceledTimerQueue::new(),
-                wheel: Wheel::new(0, test_schedule_cleanup).for_worker(worker),
-            },
+        let esdp = scheduler.inner.scheduler_data[worker].data().unwrap();
+        crate::erts_sched_init_time_sup(
+            esdp,
+            Wheel::new(0, test_schedule_cleanup).for_worker(worker),
         );
         TimerTest {
             _key: crate::sched_data_key::SchedDataKey::set(esdp),

@@ -3,6 +3,7 @@ mod common;
 use arinsal_difftest::{CallResult, Error as RefError, RefErl};
 use arinsal_etf::OwnedTerm as O;
 use common::{Badarg, call};
+use similar_asserts::assert_eq;
 
 use std::fs;
 use std::os::fd::IntoRawFd;
@@ -379,8 +380,10 @@ fn differential_real_directory_and_links() {
     else {
         panic!("list_dir entries")
     };
-    let mut own_names = own_names
+    // The Erlang wrapper prepends each decoded name to the result again.
+    let own_names = own_names
         .iter()
+        .rev()
         .map(|o| match o {
             O::Binary(b) => String::from_utf8(b.clone()).unwrap(),
             _ => panic!("binary name"),
@@ -396,7 +399,7 @@ fn differential_real_directory_and_links() {
     else {
         panic!("list_dir wrapper entries")
     };
-    let mut ref_names = ref_names
+    let ref_names = ref_names
         .iter()
         .map(|o| match o {
             O::List { elems, .. } => elems
@@ -409,8 +412,6 @@ fn differential_real_directory_and_links() {
             _ => panic!("name list"),
         })
         .collect::<Vec<_>>();
-    own_names.sort();
-    ref_names.sort();
     assert_eq!(own_names, ref_names);
     let hard = dir.join("hard");
     assert_eq!(

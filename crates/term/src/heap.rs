@@ -1614,8 +1614,14 @@ pub struct NativeAbi {
     pub uniq: i64,
     /// `p->sig_qs`: inner and middle queues. `save` is at offset 328.
     pub sig_qs: ErtsSignalPrivQueues,
-    /// `bif_timers`, `dictionary`, `seq_trace_*`, `u`.
-    pub _pad_400_464: [u8; 64],
+    /// `bif_timers` and `dictionary`.
+    pub _pad_400_416: [u8; 16],
+    /// `seq_trace_clock`: the process's next sequential trace serial is based on this clock.
+    pub seq_trace_clock: u64,
+    /// `seq_trace_lastcnt`: serial of the last sequential trace token received.
+    pub seq_trace_lastcnt: u64,
+    /// `seq_trace_token` and `u`.
+    pub _pad_432_464: [u8; 32],
     /// Current function metadata pointer.
     pub current: *const core::ffi::c_void,
     /// `parent`.
@@ -1644,8 +1650,9 @@ pub struct NativeAbi {
     /// against null after a light BIF.
     // Port of erts/emulator/beam/erl_process.h (`ErlHeapFragment* mbuf`), OTP-29.1.1.
     pub mbuf: crate::raw::heap_frag::MbufList,
-    /// `live_hf_end`.
-    pub _pad_552_560: [u8; 8],
+    /// Heap fragment mark saved when a BIF first traps with collection disabled.
+    // Port of erts/emulator/beam/erl_gc.c (erts_gc_after_bif_call_lhf), OTP-29.1.1.
+    pub live_hf_end: usize,
     /// `c_p->msg_frag`: the head of the saved `ErtsMessage` list.
     pub msg_frag: Option<std::ptr::NonNull<u8>>,
     /// `c_p->mbuf_sz`: the used words of `mbuf` and of the heap fragments of `msg_frag`.
@@ -1703,7 +1710,10 @@ impl Default for NativeAbi {
             _pad_296_304: [0; 8],
             uniq: 0,
             sig_qs: ErtsSignalPrivQueues::default(),
-            _pad_400_464: [0; 64],
+            _pad_400_416: [0; 16],
+            seq_trace_clock: 0,
+            seq_trace_lastcnt: 0,
+            _pad_432_464: [0; 32],
             current: std::ptr::null(),
             _pad_472_480: [0; 8],
             static_flags: 0,
@@ -1717,7 +1727,7 @@ impl Default for NativeAbi {
             off_heap: ErlOffHeap::default(),
             _pad_536_544: [0; 8],
             mbuf: crate::raw::heap_frag::MbufList::EMPTY,
-            _pad_552_560: [0; 8],
+            live_hf_end: INVALID_HFRAG,
             msg_frag: None,
             mbuf_sz: 0,
             _pad_576_584: [0; 8],
@@ -1772,6 +1782,9 @@ const _: () = assert!(std::mem::offset_of!(NativeAbi, mbuf) == 544);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, msg_frag) == 560);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, mbuf_sz) == 568);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, bin_vheap_sz) == 584);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, live_hf_end) == 552);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, seq_trace_clock) == 416);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, seq_trace_lastcnt) == 424);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, state) == 624);
 const _: () = assert!(pflags::F_DISABLE_GC == 0x800 && pflags::F_FORCE_GC == 0x400);
 const _: () = assert!(pflags::F_DELAY_GC == 0x2000 && pflags::F_TRAP_EXIT == 0x40_0000);
@@ -1793,10 +1806,6 @@ pub struct ProcessHeap {
     pub(crate) bif_hidden_words: usize,
     /// Allocations go to `owners.detached` (see [`ProcessHeap::begin_detached`]).
     pub(crate) detached: bool,
-    /// `c_p->live_hf_end`: the mark saved when a BIF trapped with collection disabled, or
-    /// `ERTS_INVALID_HFRAG_PTR`; the collection that follows the continuation uses it instead
-    /// of that call's own mark.
-    live_frag_saved: std::cell::Cell<usize>,
 }
 
 /// `ERTS_INVALID_HFRAG_PTR` (erl_gc.h) as the address the marks hold.
@@ -1977,7 +1986,7 @@ impl ProcessHeap {
         self.abi.high_water = std::ptr::null_mut();
         self.set_flag(pflags::F_ABANDONED_HEAP_USE, false);
         crate::raw::heap_words::heap_free(ErtsAlcType::OLD_HEAP, self.take_old_heap());
-        self.live_frag_saved.set(INVALID_HFRAG);
+        self.abi.live_hf_end = INVALID_HFRAG;
     }
 
     /// Byte offset of `c_p->mbuf` in the heap, which starts `c_p`.
@@ -2115,7 +2124,6 @@ impl ProcessHeap {
             bin_vheap: 0,
             bif_hidden_words: 0,
             detached: false,
-            live_frag_saved: std::cell::Cell::new(INVALID_HFRAG),
             // erl_process.c:12563/12569 (`p->min_vheap_size`, the spawn option or
             // BIN_VH_MIN_SIZE, normalized when parsed) and :12607 (`p->bin_old_vheap_sz`).
             owners: LazyOwners(HeapOwners {
@@ -2139,7 +2147,6 @@ impl ProcessHeap {
             bin_vheap: 0,
             bif_hidden_words: 0,
             detached: false,
-            live_frag_saved: std::cell::Cell::new(INVALID_HFRAG),
             owners: LazyOwners::default(),
         }
     }
@@ -3052,9 +3059,9 @@ impl ProcessHeap {
     /// A BIF disables collection to trap: keep its `live_hf_end` as `c_p->live_hf_end`.
     // Port of erts/emulator/beam/erl_gc.c:428-436 (erts_gc_after_bif_call_lhf: the first trap
     // with F_DISABLE_GC saves live_hf_end), OTP-29.1.1.
-    pub fn save_live_frags_mark(&self, live_hf_end: usize) {
-        if self.live_frag_saved.get() == INVALID_HFRAG {
-            self.live_frag_saved.set(live_hf_end);
+    pub fn save_live_frags_mark(&mut self, live_hf_end: usize) {
+        if self.abi.live_hf_end == INVALID_HFRAG {
+            self.abi.live_hf_end = live_hf_end;
         }
     }
 
@@ -3066,10 +3073,10 @@ impl ProcessHeap {
     // erl_gc.c:796-798, 935 (garbage_collect: `else if (p->live_hf_end != INVALID)` and the
     // reset at the end), OTP-29.1.1.
     pub(crate) fn gc_live_hf_end(
-        &self,
+        &mut self,
         live_hf_end: usize,
     ) -> Option<*mut crate::raw::heap_frag::ErlHeapFragment> {
-        let saved = self.live_frag_saved.replace(INVALID_HFRAG);
+        let saved = std::mem::replace(&mut self.abi.live_hf_end, INVALID_HFRAG);
         let mark = if self.has_abandoned_heap() {
             INVALID_HFRAG
         } else if saved != INVALID_HFRAG {

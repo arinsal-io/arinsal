@@ -3,7 +3,7 @@ use arinsal_difftest::{CallResult, RefErl};
 
 const SOURCE: &str = r#"
 -module(sched_online).
--export([counts/0, spawn_order/0]).
+-export([counts/0, spawn_order/0, wake_bound_schedulers/0]).
 
 %% A child spawned before a process the parent then wakes runs first (FIFO run queue), so the
 %% child has blocked in its receive before the woken process traces it.
@@ -34,6 +34,21 @@ counts() ->
                                      dirty_cpu_schedulers, dirty_cpu_schedulers_online,
                                      dirty_io_schedulers]],
      [Spawn(N) || N <- [0, 1, Total, Total + 1]]}.
+
+wake_bound_schedulers() ->
+    process_flag(scheduler, 1),
+    Parent = self(),
+    Children = [spawn_opt(fun() ->
+        Parent ! {ready, self()},
+        receive wake -> Parent ! {done, N, erlang:system_info(scheduler_id)} end
+    end, [{scheduler, N}]) || N <- [2, 3, 4]],
+    [receive {ready, Pid} -> ok end || Pid <- Children],
+    Before = erlang:system_flag(schedulers_online, 1),
+    [Pid ! wake || Pid <- Children],
+    Offline = erlang:system_info(schedulers_online),
+    Previous = erlang:system_flag(schedulers_online, Before),
+    Results = [receive {done, N, Scheduler} -> Scheduler end || N <- [2, 3, 4]],
+    {Before, Offline, Previous, Results}.
 "#;
 
 #[test]
@@ -50,5 +65,18 @@ fn sched_online_spawned_child_runs_before_a_later_woken_process() {
         .expect("load reference");
     let expected = reference.call("sched_online", "spawn_order", &[]);
     let actual = crate::common::peer_eval(&[], &[&beam], "sched_online:spawn_order()");
-    assert_eq!(expected, CallResult::Ok(actual));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
+}
+
+#[test]
+fn wake_bound_schedulers_after_online_change_matches_erts() {
+    let flags = ["+S", "4:4", "+swt", "very_low", "+sws", "legacy"];
+    let reference = RefErl::start_with_erl_args(&flags).expect("OTP 29.1.1 reference");
+    let beam = reference
+        .compile_named("sched_online", SOURCE, &[])
+        .unwrap();
+    reference.load("sched_online", &beam).unwrap();
+    let expected = reference.call("sched_online", "wake_bound_schedulers", &[]);
+    let actual = crate::common::peer_eval(&flags, &[&beam], "sched_online:wake_bound_schedulers()");
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
 }

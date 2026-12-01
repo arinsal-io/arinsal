@@ -1831,7 +1831,13 @@ fn internal_link_list_from(
 struct Relations {
     links: Vec<(arinsal_sched::Pid, bool)>,
     monitors: Vec<(u64, arinsal_sched::Pid, Option<OwnedTerm>)>,
-    monitored_by: Vec<(u64, arinsal_sched::Pid, Option<OwnedTerm>)>,
+    monitored_by: Vec<(u64, MonitorEntity, Option<OwnedTerm>)>,
+}
+
+// Port of erts/emulator/beam/erl_bif_info.c (do_make_one_mon_element), OTP-29.1.1.
+enum MonitorEntity {
+    Process(arinsal_sched::Pid),
+    Resource(arinsal_term::MagicBin),
 }
 
 impl Relations {
@@ -1871,12 +1877,15 @@ impl Relations {
                         .iter()
                         .filter(|monitor| monitor.is_target()),
                 )
-                .map(|monitor| {
-                    (
-                        monitor.reference(),
-                        arinsal_sched::Pid::from_internal(monitor.other()),
-                        monitor_extra(monitor.info()),
-                    )
+                .filter_map(|monitor| {
+                    let entity = if monitor.kind()
+                        == crate::monitor_link::node_type::MONITOR_RESOURCE
+                    {
+                        MonitorEntity::Resource(arinsal_nif::monitored_resource_ref(monitor)?)
+                    } else {
+                        MonitorEntity::Process(arinsal_sched::Pid::from_internal(monitor.other()))
+                    };
+                    Some((monitor.reference(), entity, monitor_extra(monitor.info())))
                 })
                 .collect(),
         }
@@ -1977,7 +1986,7 @@ fn current_relations(
 fn internal_monitor_list_from(
     process: &mut Process,
     origins: &[(u64, arinsal_sched::Pid, Option<OwnedTerm>)],
-    targets: &[(u64, arinsal_sched::Pid, Option<OwnedTerm>)],
+    targets: &[(u64, MonitorEntity, Option<OwnedTerm>)],
 ) -> Result<Term, VmError> {
     let mut records = Vec::with_capacity(origins.len() + targets.len());
     for &(id, pid, ref tag) in origins {
@@ -1998,9 +2007,18 @@ fn internal_monitor_list_from(
             ],
         )?);
     }
-    for (id, pid, extra) in targets {
-        let Some(pid) = pid.to_term() else {
-            continue;
+    for (id, entity, extra) in targets {
+        let (kind, term) = match entity {
+            MonitorEntity::Process(pid) => {
+                let Some(pid) = pid.to_term() else { continue };
+                (Term::atom(arinsal_term::atoms::PROCESS), pid)
+            }
+            MonitorEntity::Resource(owner) => {
+                let term =
+                    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
+                        .magic_ref(owner.clone());
+                (crate::atom_cache::put("resource"), term)
+            }
         };
         let reference = crate::signals::reference(process, *id);
         let extra = monitor_extra_term(process, extra.as_ref())?;
@@ -2008,10 +2026,10 @@ fn internal_monitor_list_from(
             process,
             &[
                 crate::atom_cache::put("erl_monitor"),
-                Term::atom(arinsal_term::atoms::PROCESS),
+                kind,
                 crate::atom_cache::put("target"),
                 reference,
-                pid,
+                term,
                 extra,
             ],
         )?);

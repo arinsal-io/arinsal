@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use arinsal_beamasm::ProcessHeader;
@@ -576,18 +577,8 @@ impl arinsal_nif_socket::Reactor for NifSelectReactor {
         send_resource_monitor(scheduler, target, monitor)
     }
 
-    fn demonitor(&self, pid: &arinsal_etf::OwnedTerm, monitor: u64) {
-        let Some(target) = owned_local_pid(pid) else {
-            return;
-        };
-        let Some(scheduler) = scheduler() else {
-            return;
-        };
-        let _ = scheduler.signal(
-            Term::atom(arinsal_term::atoms::SYSTEM),
-            target,
-            arinsal_sched::Signal::Demonitor(monitor),
-        );
+    fn demonitor(&self, origin: arinsal_nif::ResourceMonitor) {
+        erts_proc_sig_send_demonitor(origin);
     }
 
     fn send(&self, pid: &arinsal_etf::OwnedTerm, message: &arinsal_etf::OwnedTerm) -> bool {
@@ -748,30 +739,6 @@ pub(crate) fn schedule_dirty_sys_execution(c_p: &mut Process) {
     arinsal_sched::erts_proc_sched_data(c_p, |_, esdp| {
         arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.set_dirty_active_sys())
     });
-}
-
-fn bset_dirty_bits(state: &std::sync::atomic::AtomicU32, flag: u32) {
-    use arinsal_sched::psflg;
-    let _ = state.fetch_update(
-        std::sync::atomic::Ordering::AcqRel,
-        std::sync::atomic::Ordering::Acquire,
-        |word| Some((word & !(psflg::DIRTY_CPU_PROC | psflg::DIRTY_IO_PROC)) | flag),
-    );
-}
-
-/// [`bset_running_dirty_psflg`] for a process that is not running on this thread (its dirty
-/// job, or the dirty scheduler that takes the job), through the process table.
-pub(crate) fn bset_dirty_psflg(
-    runtime: &'static crate::process::Runtime,
-    pid: Option<Pid>,
-    flag: u32,
-) {
-    let Some(pid) = pid else {
-        return;
-    };
-    if let Ok(scheduler) = runtime.scheduler() {
-        scheduler.with_proc_state(pid, |state| bset_dirty_bits(state, flag));
-    }
 }
 
 /// Schedule `direct_fp` (called by `call_nif` through the wrapper's trampoline, with
@@ -1060,89 +1027,78 @@ pub extern "C" fn enif_schedule_nif(
 // Port of erts/emulator/beam/erl_nif.c:425-520 (erts_call_dirty_nif), OTP-29.1.1.
 pub(crate) struct DirtyNifJob {
     lib: Arc<ModuleNif>,
-    dirty_nif: usize,
+    dirty_nif: arinsal_nif::NifFn,
     arity: usize,
-}
-
-/// What the dirty NIF left for `erts_call_dirty_nif` to schedule on the process.
-pub(crate) enum DirtyNifResult {
-    /// `env.exception_thrown`: `dirty_nif_exception(fvalue)`.
-    Exception(Term),
-    /// A value: `dirty_nif_finalizer(result)`.
-    Value(Term),
-    /// The NIF rescheduled itself: the shadow's `i`, `arity` and argument registers.
-    Rescheduled { i: usize, arity: u8 },
-    /// `THE_NON_VALUE` without TRAP: `badreturn`.
-    BadReturn,
 }
 
 impl DirtyNifJob {
     /// The job for the call at `c_p->i` (a wrapper trampoline) with arguments `args`.
-    pub(crate) fn new(process: &mut Process) -> Self {
+    pub(crate) fn new(process: &Process) -> Self {
         let i = process.heap.abi.i as usize;
         let nep = crate::erl_nfunc_sched::i_beam_op_to_nfunc(i);
         let ep = crate::erl_nfunc_sched::nfunc_at(nep);
         let arity = ep.trampoline.info.mfa.arity;
         let lib = crate::natives::raw::nif_mod(ep.m);
-        bset_running_dirty_psflg(process, 0);
         Self {
             lib,
-            dirty_nif: ep.trampoline.dfunc,
+            dirty_nif: crate::natives::raw::nif_fptr(ep.trampoline.dfunc)
+                .expect("a dirty NIF trampoline has a native function"),
             arity,
         }
     }
 
-    /// Call the dirty NIF on the shadow heap `shadow`.
-    pub(crate) fn run(self, shadow: &mut Process, reg: &mut [Term]) -> DirtyNifResult {
-        let Some(fptr) = crate::natives::raw::nif_fptr(self.dirty_nif) else {
-            return DirtyNifResult::BadReturn;
-        };
+    /// Prepare the shadow environment and publish it before releasing MAIN.
+    // Port of erts/emulator/beam/erl_nif.c:451-468 (erts_call_dirty_nif), OTP-29.1.1.
+    pub(crate) fn prepare(
+        self,
+        c_p: &mut Process,
+        state: &AtomicU32,
+        esdp: &crate::process::SchedulerData,
+    ) -> arinsal_sched::DirtyJob {
+        use arinsal_sched::psflg;
+        let mut env = self.lib.library.pre_dirty_nif(&mut c_p.heap);
+        let mut shadow = crate::erl_nfunc_sched::erts_make_dirty_shadow_proc(esdp, c_p);
+        let shadow_heap = env.bind_dirty_shadow(&mut shadow.heap);
         shadow.heap.abi.exc.freason = 0;
         shadow.heap.abi.exc.fvalue = crate::native_hooks::raw(Term::NIL);
         shadow.heap.abi.ftrace = crate::native_hooks::raw(Term::NIL);
-        let process = crate::erl_nfunc_sched::shadow_next(shadow)
+        shadow.heap.abi.i = c_p.heap.abi.i;
+        let process = crate::erl_nfunc_sched::shadow_next(&shadow)
             .expect("a dirty NIF shadow links to its process");
-        let current = CurrentNif {
+        state.fetch_and(
+            !(psflg::DIRTY_CPU_PROC | psflg::DIRTY_IO_PROC),
+            Ordering::SeqCst,
+        );
+        let current = crate::process::erts_dirty_sched_x_reg_array(|reg| CurrentNif {
             c_p: std::ptr::null_mut(),
             reg: reg.as_mut_ptr(),
             reg_len: reg.len(),
             mod_nif: Arc::as_ptr(&self.lib) as usize,
             dirty: Some(DirtyNifCall {
                 process,
-                shadow: std::ptr::from_mut(&mut shadow.heap),
+                shadow: shadow_heap,
             }),
-        };
-        let result = with_current_nif(current, || {
-            self.lib.library.call(
-                &mut shadow.heap,
-                (fptr, reg.as_ptr(), self.arity),
-                true,
-                std::ptr::null(),
-            )
         });
-        if !result.is_non_value() {
-            DirtyNifResult::Value(result)
-        } else if shadow.heap.abi.exc.freason == arinsal_term::exc::TRAP {
-            // Rescheduled by the dirty NIF call.
-            DirtyNifResult::Rescheduled {
-                i: shadow.heap.abi.i as usize,
-                arity: shadow.heap.abi.arity,
-            }
-        } else if shadow.heap.abi.exc.freason != 0 {
-            DirtyNifResult::Exception(crate::native_hooks::from_raw(shadow.heap.abi.exc.fvalue))
-        } else {
-            DirtyNifResult::BadReturn
-        }
+        assert!(esdp.current_nif.replace(Some(current)).is_none());
+        Box::new(move || {
+            let result = self.lib.library.call_dirty_nif(
+                &mut env,
+                self.dirty_nif,
+                (current.reg, self.arity),
+            );
+            Box::new((crate::dirty::DirtyDone::Nif(result, env), shadow))
+        })
     }
 }
 
 /// The part of `erts_call_dirty_nif` after the call, with the process locked again:
 /// schedule `dirty_nif_finalizer` or `dirty_nif_exception`, or take the call the NIF
 /// rescheduled, into `c_p->i`, `c_p->arity` and the argument registers.
-// Port of erts/emulator/beam/erl_nif.c:483-516 (erts_call_dirty_nif), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_nif.c:499-549 (erts_call_dirty_nif), OTP-29.1.1.
 pub(crate) fn erts_call_dirty_nif_finish(
     c_p: &mut Process,
-    result: DirtyNifResult,
+    env: &arinsal_nif::ErlNifEnv,
+    result: Term,
     reg: &mut [Term],
 ) {
     let atom = |name: &str| {
@@ -1152,33 +1108,34 @@ pub(crate) fn erts_call_dirty_nif_finish(
                 .expect("dirty NIF atom"),
         )
     };
-    let (fp, name, value) = match result {
-        DirtyNifResult::Rescheduled { i, arity } => {
-            c_p.heap.abi.i = i as *const _;
-            c_p.heap.abi.arity = arity;
-            return;
-        }
-        DirtyNifResult::Exception(fvalue) => (
+    let shadow = &env.process_heap().abi;
+    let (fp, name, value) = if env.exception_thrown() {
+        (
             dirty_nif_exception as *const () as usize,
             "dirty_nif_exception",
-            fvalue,
-        ),
-        DirtyNifResult::Value(value) => (
+            crate::native_hooks::from_raw(shadow.exc.fvalue),
+        )
+    } else if !result.is_non_value() {
+        (
             dirty_nif_finalizer as *const () as usize,
             "dirty_nif_finalizer",
-            value,
-        ),
+            result,
+        )
+    } else if shadow.exc.freason != arinsal_term::exc::TRAP {
         // User returned garbage: enif_raise_exception(&env, badreturn).
-        DirtyNifResult::BadReturn => (
+        (
             dirty_nif_exception as *const () as usize,
             "dirty_nif_exception",
             atom("badreturn"),
-        ),
-    };
-    let Some(nep) = crate::erl_nfunc_sched::get_nfunc_trap_wrapper(c_p).map(|nep| nep.as_ptr())
-    else {
+        )
+    } else {
+        c_p.heap.abi.i = shadow.i;
+        c_p.heap.abi.arity = shadow.arity;
         return;
     };
+    let nep = crate::erl_nfunc_sched::get_nfunc_trap_wrapper(c_p)
+        .expect("the running NIF has a native trampoline")
+        .as_ptr();
     let mut shadow_freason = 0;
     let abi = &mut c_p.heap.abi;
     crate::erl_nfunc_sched::erts_nfunc_schedule(
@@ -1888,36 +1845,28 @@ fn send_resource_monitor(
     pid: Pid,
     monitor: arinsal_nif::ResourceMonitor,
 ) -> Result<(), arinsal_nif::ResourceMonitor> {
-    // erts_proc_sig_send_monitor of a resource monitor: the origin is no process, so the
-    // signal is sent as `am_system`.
+    // The target half is the signal node, sent with a NULL sender and `am_system`.
     scheduler
-        .signal(
+        .signal_null_sender(
             Term::atom(arinsal_term::atoms::SYSTEM),
             pid,
-            arinsal_sched::Signal::MonitorOpaque {
-                reference: monitor.id(),
-                shared: Box::new(arinsal_sched::SharedPayload(Arc::new(monitor))),
-            },
+            arinsal_sched::Signal::Monitor { half: monitor },
         )
         .map_err(|error| {
-            let (_, arinsal_sched::Signal::MonitorOpaque { shared, .. }) = error.into_parts()
-            else {
-                unreachable!("the scheduler returns the rejected monitor signal");
-            };
-            Process::take_resource_monitor(*shared)
+            crate::proc_create::ProcessMonitorData::take_signal_half(error.into_node())
         })
 }
 
 // erl_nif.c: erts_proc_sig_send_demonitor for a resource monitor.
 #[unsafe(no_mangle)]
-pub(crate) extern "Rust" fn erts_proc_sig_send_demonitor(target: Term, id: u64) {
-    let (Some(scheduler), Some(pid)) = (scheduler(), Pid::from_term(target)) else {
+pub(crate) extern "Rust" fn erts_proc_sig_send_demonitor(origin: arinsal_nif::ResourceMonitor) {
+    let (Some(scheduler), Some(pid)) = (scheduler(), Pid::from_term(origin.view().other())) else {
         return;
     };
-    let _ = scheduler.signal(
+    let _ = scheduler.signal_null_sender(
         Term::atom(arinsal_term::atoms::SYSTEM),
         pid,
-        arinsal_sched::Signal::Demonitor(id),
+        arinsal_sched::Signal::DemonitorOrigin(origin),
     );
 }
 

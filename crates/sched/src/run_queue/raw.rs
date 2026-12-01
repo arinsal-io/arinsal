@@ -4,24 +4,25 @@
 //! `Process.next`, a singly linked list) and erl_process.c (`enqueue_process_internal`, `dequeue_process`,
 //! `unqueue_process`, the `ERTS_PSFLG_PROXY` entries made by `active_sys_enqueue`), OTP-29.1.1.
 //!
-//! A node is either a process (links in `Process.rq_link`; `IN_RUNQ` lives in the process state word) or a
-//! proxy (a small heap node that stands for a process already queued at a lower priority).
-//! A proxy owns one counted reference to its process (make_proxy_proc); a process node is a
-//! bare `Process *` (the `erts_proc_inc_refc` of a dirty run queue, erl_process.c:6846/6886,
-//! is the enqueuer's and the dirty scheduler's, not the node's). The links are only touched
-//! by the thread that holds the run queue lock, which is the argument of every SAFETY comment
-//! below.
+//! Each node is a `Process *`. A proxy is a partially initialized Process
+//! allocation that holds a reference to `u.real_proc`. A dirty run queue
+//! separately holds the enqueuer's reference until the dirty scheduler runs
+//! or discards the process.
 
 use std::alloc::{Layout, alloc, dealloc};
 use std::cell::UnsafeCell;
+use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
-use crate::proc_ref::{ProcPtr, ProcRef};
-use crate::{PROC_QUEUES, Task};
+use crate::proc_ref::ProcPtr;
+use crate::{PROC_QUEUES, Process, Task, process_state_offset, psflg};
+use arinsal_alloc::typed::{
+    ErtsAlcType, erts_alloc_enomem, fix_alloc_payload_at, fix_free_payload_at,
+};
 use arinsal_drv::ports::raw::PortList;
 
-/// `esdp->run_queue`: the run queue of one scheduler, a normal run queue (`run_queues[ix]`)
+/// `esdp->run_queue`: the run queue of one scheduler, a normal run queue (`ERTS_RUNQ_IX(ix)`)
 /// or a dirty pool's, held with the `Inner` it lives in so that the pointer stays valid.
 // Port of erts/emulator/beam/erl_process.h (ErtsSchedulerData_.run_queue) and erl_process.c
 // (init_scheduler_data: `esdp->run_queue = runq` for every scheduler type), OTP-29.1.1.
@@ -34,7 +35,7 @@ impl<T: Task> EsdpRunQueue<T> {
     /// Normal run queue `ix` (`ERTS_RUNQ_IX(ix)`).
     pub(crate) fn normal(inner: &Arc<crate::Inner<T>>, ix: usize) -> Self {
         Self {
-            runq: std::ptr::NonNull::from(&inner.run_queues[ix]),
+            runq: std::ptr::NonNull::from(&inner.balance.rqs[ix]),
             _inner: Arc::clone(inner),
         }
     }
@@ -50,7 +51,7 @@ impl<T: Task> EsdpRunQueue<T> {
     /// `esdp->run_queue`.
     #[inline(always)]
     pub(crate) fn get(&self) -> &crate::run_queue::ProcQueues<T> {
-        // SAFETY: `runq` points into the `Inner` this value holds (its `run_queues` slice or a
+        // SAFETY: `runq` points into the `Inner` this value holds (its normal queue slice or a
         // dirty pool), which is never mutated or moved after it is shared.
         unsafe { self.runq.as_ref() }
     }
@@ -363,100 +364,133 @@ impl Drop for MigrationPaths {
 }
 
 /// Tag bit of a node address that names a [`Proxy`].
-const PROXY: usize = 1;
-
 /// The `next` link (`Process.next`, erl_process.h:1104) and queue state in a process (or
 /// proxy). Relaxed atomics: all accesses are under the run queue lock, which orders them.
 #[derive(Default)]
 pub(crate) struct RqLink {
-    next: AtomicUsize,
+    next: AtomicPtr<()>,
     /// `Process.schedule_count`.
     schedule_count: AtomicU8,
-    /// `ERTS_PSFLGS_GET_PRQ_PRIO` of the entry: the priority its run queue length counts.
-    prio: AtomicU8,
 }
 
-/// `ERTS_PSFLG_PROXY` entry: a second queue entry of a process.
-struct Proxy<T: Task> {
-    link: RqLink,
-    process: ProcRef<T>,
-}
-
-/// `Process *` as a run queue links it: the process itself, or a proxy of it
-/// (`ERTS_PSFLG_PROXY`, `proxy->u.real_proc`). `enqueue_process` links one,
-/// `dequeue_process` / `unqueue_process` hand it back. A proxy owns its box and the counted
-/// reference `make_proxy_proc` took; dropping the handle of a proxy is `free_proxy_proc`.
-/// A process entry owns nothing: a dirty run queue's `erts_proc_inc_refc` is taken by the
-/// caller of `enqueue_process` and given back by the dirty scheduler
-/// ([`ProcPtr::adopt_dirty_runq_refc`]), as in erts.
-// Port of erts/emulator/beam/erl_process.c:3957-4064 (enqueue_process, dequeue_process,
-// unqueue_process, free_proxy_proc) and :6437 (make_proxy_proc), OTP-29.1.1.
-pub(crate) struct RunqProc<T: Task> {
-    node: usize,
-    _marker: std::marker::PhantomData<ProcRef<T>>,
-}
-
-impl<T: Task> RunqProc<T> {
-    /// The entry `add2runq` / `schedule_out_process` enqueue for `process`: the process itself
-    /// or, with `proxy` (`enqueue < 0`), `make_proxy_proc(NULL, proc, prio)`.
-    // Port of erts/emulator/beam/erl_process.c:6437 (make_proxy_proc: erts_proc_inc_refc),
-    // :6836 and :6879, OTP-29.1.1.
-    #[inline]
-    pub(crate) fn make(process: &ProcRef<T>, proxy: bool) -> Self {
-        let node = if proxy {
-            let boxed = Box::new(Proxy {
-                link: RqLink::default(),
-                process: ProcPtr::of(process).inc_refc(),
-            });
-            Box::into_raw(boxed) as usize | PROXY
-        } else {
-            ProcPtr::of(process).into_raw() as usize
-        };
-        Self {
-            node,
-            _marker: std::marker::PhantomData,
+/// Allocate a Process proxy or reuse the one selected by this call to `erts_schedule`.
+// Port of erts/emulator/beam/erl_process.c:6437 (make_proxy_proc), OTP-29.1.1.
+pub(crate) fn make_proxy_proc<T: Task>(
+    previous: Option<ProcPtr<T>>,
+    process: ProcPtr<T>,
+    prio: usize,
+) -> ProcPtr<T> {
+    let prio = prio as u32;
+    let state = psflg::PROXY
+        | psflg::IN_RUNQ
+        | (psflg::IN_PRQ_OFFSET_BIT << prio)
+        | (prio << psflg::PRQ_PRIO_OFFSET)
+        | psflg::initial(prio);
+    let run_queue = process.run_queue_word().load(Ordering::Relaxed);
+    let id = process.id();
+    let proxy = match previous {
+        Some(proxy) => {
+            drop(proxy.proxy_real_proc().adopt_proxy_refc());
+            proxy.state_word().store(state, Ordering::Relaxed);
+            proxy.run_queue_word().store(run_queue, Ordering::Relaxed);
+            proxy
         }
+        None => {
+            let size = std::mem::size_of::<Process<T>>();
+            let payload =
+                fix_alloc_payload_at(arinsal_alloc::thread_alloc_ix(), ErtsAlcType::PROC, size)
+                    .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::PROC, size));
+            let process = NonNull::new(payload.cast::<Process<T>>()).expect("process allocation");
+            let raw = process.as_ptr();
+            // SAFETY: this is a fresh, aligned Process allocation. The proxy uses only
+            // the fields explicitly initialized here and below.
+            unsafe {
+                raw.byte_add(process_state_offset::<T>())
+                    .cast::<AtomicU32>()
+                    .write(AtomicU32::new(state));
+                (&raw mut (*raw).shared.run_queue).write(AtomicUsize::new(run_queue));
+                (&raw mut (*raw).shared.rq_link).write(RqLink::default());
+            }
+            ProcPtr { process }
+        }
+    };
+    let raw = proxy.process.as_ptr();
+    // SAFETY: the proxy is detached and exclusively owned by this call. Both fields
+    // are written directly without creating a reference to the partial Process.
+    unsafe {
+        raw.byte_add(T::COMMON_ID_OFFSET).cast::<u64>().write(id);
+        (&raw mut (*raw).u.real_proc).write(process);
     }
+    std::mem::forget(process.inc_refc());
+    proxy
+}
 
-    /// `state & ERTS_PSFLG_PROXY`.
+/// Release a detached proxy and its reference to the real process.
+// Port of erts/emulator/beam/erl_process.c:4057 (free_proxy_proc), OTP-29.1.1.
+pub(crate) fn free_proxy_proc<T: Task>(proxy: ProcPtr<T>) {
+    drop(proxy.proxy_real_proc().adopt_proxy_refc());
+    debug_assert_ne!(proxy.runq_state(Ordering::Relaxed) & psflg::PROXY, 0);
+    let _ = fix_free_payload_at(ErtsAlcType::PROC, proxy.process.as_ptr().cast());
+}
+
+impl<T: Task> ProcPtr<T> {
+    /// State of a linked or detached process, including a partially initialized proxy.
     #[inline(always)]
-    pub(crate) fn is_proxy(&self) -> bool {
-        self.node & PROXY != 0
+    pub(crate) fn runq_state(&self, order: Ordering) -> u32 {
+        self.state_word().load(order)
     }
 
-    /// `p` of a process entry, `proxy->u.real_proc` of a proxy.
     #[inline(always)]
-    pub(crate) fn real_proc(&self) -> ProcPtr<T> {
-        // SAFETY: the handle names a live process: a proxy's box (owned by the handle) holds a
-        // counted reference, and a process entry is alive while it is queued or dequeued and
-        // not yet run (see [`ProcPtr`]).
-        unsafe { with_node::<T, _>(self.node, |_, process| ProcPtr::of(process)) }
-    }
-
-    fn into_node(self) -> usize {
-        let node = self.node;
-        std::mem::forget(self);
-        node
-    }
-
-    /// The handle of `node`, which its list just unlinked.
-    fn from_node(node: usize) -> Self {
-        Self {
-            node,
-            _marker: std::marker::PhantomData,
+    fn state_word(&self) -> &AtomicU32 {
+        // SAFETY: both a real process and a proxy initialize p->state at this offset
+        // before publication. Linking or detaching preserves the allocation's lifetime.
+        unsafe {
+            &*self
+                .process
+                .as_ptr()
+                .byte_add(process_state_offset::<T>())
+                .cast::<AtomicU32>()
         }
     }
-}
 
-impl<T: Task> Drop for RunqProc<T> {
-    /// `free_proxy_proc` for a proxy; a process entry holds nothing.
-    // Port of erts/emulator/beam/erl_process.c:4057 (free_proxy_proc), OTP-29.1.1.
+    /// Read `proxy->u.real_proc` after observing ERTS_PSFLG_PROXY in the state word.
+    #[inline(always)]
+    pub(crate) fn proxy_real_proc(&self) -> Self {
+        // SAFETY: a proxy initializes this field before it becomes reachable and
+        // retains the referenced process until its detached allocation is freed.
+        unsafe { (&raw const (*self.process.as_ptr()).u.real_proc).read() }
+    }
+
+    #[inline(always)]
+    fn rq_link(&self) -> &RqLink {
+        // SAFETY: both kinds of Process allocation initialize the link before publication.
+        unsafe { &(*self.process.as_ptr()).shared.rq_link }
+    }
+
+    #[inline(always)]
+    fn run_queue_word(&self) -> &AtomicUsize {
+        // SAFETY: both kinds of Process allocation initialize p->run_queue before publication.
+        unsafe { &(*self.process.as_ptr()).shared.run_queue }
+    }
+
+    /// `erts_try_change_runq_proc` on the process or proxy reached through its intrusive link.
     #[inline]
-    fn drop(&mut self) {
-        if self.node & PROXY != 0 {
-            // SAFETY: the proxy box was allocated by `make` and is owned by this handle.
-            drop(unsafe { Box::from_raw((self.node & !PROXY) as *mut Proxy<T>) });
-        }
+    pub(crate) fn try_change_runq_proc(&self, rq: usize) -> bool {
+        crate::try_change_runq_proc(self.run_queue_word(), rq)
+    }
+
+    #[inline(always)]
+    fn next(&self) -> Option<Self> {
+        NonNull::new(self.rq_link().next.load(Ordering::Relaxed).cast())
+            .map(|process| Self { process })
+    }
+
+    #[inline(always)]
+    fn set_next(&self, next: Option<Self>) {
+        self.rq_link().next.store(
+            next.map_or(std::ptr::null_mut(), Self::into_raw),
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -553,8 +587,7 @@ pub(crate) fn execute_misc_ops(mut ops: Option<Box<MiscOp>>) {
 
 /// The lists of one run queue.
 pub(crate) struct Lists<T: Task> {
-    first: [usize; PROC_QUEUES],
-    last: [usize; PROC_QUEUES],
+    prio: [RunPrioQueue<T>; PROC_QUEUES],
     ports: PortList,
     misc: MiscOpList,
     /// `rq->full_reds_history_sum`, guarded by `rq->mtx`.
@@ -566,112 +599,96 @@ pub(crate) struct Lists<T: Task> {
     /// A dirty run queue: each entry stands for an `erts_proc_inc_refc` its enqueuer took,
     /// which dropping the queue gives back.
     counted: bool,
-    _marker: std::marker::PhantomData<ProcRef<T>>,
+}
+
+/// `ErtsRunPrioQueue` and `ErtsStuckBoundProcesses` both hold intrusive process pointers.
+// Port of erts/emulator/beam/erl_process.h (ErtsRunPrioQueue) and erl_process.c:4253
+// (ErtsStuckBoundProcesses), OTP-29.1.1.
+pub(crate) struct RunPrioQueue<T: Task> {
+    first: Option<ProcPtr<T>>,
+    last: Option<ProcPtr<T>>,
+}
+
+impl<T: Task> Default for RunPrioQueue<T> {
+    fn default() -> Self {
+        Self {
+            first: None,
+            last: None,
+        }
+    }
+}
+
+impl<T: Task> RunPrioQueue<T> {
+    // Port of erts/emulator/beam/erl_process.c:3942 (enqueue_process_internal), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn push_back(&mut self, p: ProcPtr<T>) {
+        p.set_next(None);
+        if let Some(last) = self.last {
+            last.set_next(Some(p));
+        } else {
+            self.first = Some(p);
+        }
+        self.last = Some(p);
+    }
+
+    // Port of erts/emulator/beam/erl_process.c:3975 (unqueue_process_no_update_lengths).
+    #[inline]
+    fn unlink(&mut self, prev: Option<ProcPtr<T>>, p: ProcPtr<T>) {
+        let next = p.next();
+        if let Some(prev) = prev {
+            prev.set_next(next);
+        } else {
+            self.first = next;
+        }
+        if next.is_none() {
+            self.last = prev;
+        }
+    }
+
+    /// Remove the first process from the detached bound or stolen list.
+    pub(crate) fn pop_first(&mut self) -> Option<ProcPtr<T>> {
+        let p = self.first?;
+        self.unlink(None, p);
+        Some(p)
+    }
 }
 
 /// Detached process nodes stolen from one `ErtsRunPrioQueue`.
 // Port of erts/emulator/beam/erl_process.c (try_steal_task_from_victim), OTP-29.1.1.
 pub(crate) struct ProcessChain<T: Task> {
-    first: usize,
-    last: usize,
+    procs: RunPrioQueue<T>,
+    first_prio: usize,
     queue: usize,
     counts: [usize; crate::balance::PRIO_LEVELS],
-    _marker: std::marker::PhantomData<ProcRef<T>>,
 }
 
 impl<T: Task> Default for ProcessChain<T> {
     fn default() -> Self {
         Self {
-            first: 0,
-            last: 0,
+            procs: RunPrioQueue::default(),
+            first_prio: 0,
             queue: 0,
             counts: [0; crate::balance::PRIO_LEVELS],
-            _marker: std::marker::PhantomData,
         }
     }
 }
 
 impl<T: Task> ProcessChain<T> {
     pub(crate) fn is_empty(&self) -> bool {
-        self.first == 0
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.counts.iter().sum()
+        self.procs.first.is_none()
     }
 
     pub(crate) fn counts(&self) -> &[usize; crate::balance::PRIO_LEVELS] {
         &self.counts
     }
 
+    /// Return the first stolen process and keep the rest linked for the thief.
     // Port of erts/emulator/beam/erl_process.c (try_steal_task_from_victim), OTP-29.1.1.
-    pub(crate) fn visit_all(&self, mut visit: impl FnMut(&ProcRef<T>)) {
-        let mut node = self.first;
-        while node != 0 {
-            // SAFETY: node is linked in this exclusively owned detached chain.
-            let next = unsafe {
-                with_node::<T, _>(node, |link, process| {
-                    visit(process);
-                    link.next.load(Ordering::Relaxed)
-                })
-            };
-            node = next;
-        }
-    }
-
-    /// Return the first runnable node and keep the rest linked for the thief.
-    // Port of erts/emulator/beam/erl_process.c (try_steal_task_from_victim), OTP-29.1.1.
-    pub(crate) fn pop_first(&mut self) -> Option<(RunqProc<T>, usize)> {
-        let node = self.first;
-        if node == 0 {
-            return None;
-        }
-        // SAFETY: node is owned by this detached chain.
-        let (next, prio) = unsafe {
-            with_node::<T, _>(node, |link, _| {
-                (
-                    link.next.load(Ordering::Relaxed),
-                    link.prio.load(Ordering::Relaxed),
-                )
-            })
-        };
-        self.first = next;
-        if next == 0 {
-            self.last = 0;
-        }
-        self.counts[usize::from(prio)] -= 1;
-        Some((RunqProc::from_node(node), usize::from(prio)))
-    }
-}
-
-impl<T: Task> Drop for ProcessChain<T> {
-    fn drop(&mut self) {
-        while let Some((p, _)) = self.pop_first() {
-            drop(p);
-        }
-    }
-}
-
-// SAFETY: the lists hold bare pointers to `Process<T>`, which is `Send + Sync` (the bound
-// `ProcRef<T>: Send` of proc_ref.rs), and proxies that own a reference; the raw addresses are
-// never shared outside the lock.
-unsafe impl<T: Task> Send for Lists<T> where ProcRef<T>: Send {}
-
-/// Run `f` on the link and process of `node`.
-///
-/// # Safety
-///
-/// `node` is linked in a list the caller holds the lock of, or owned by a [`RunqProc`] (so its
-/// process is alive, see [`ProcPtr`], and, if tagged, its `Proxy` box is alive).
-#[inline(always)]
-unsafe fn with_node<T: Task, R>(node: usize, f: impl FnOnce(&RqLink, &ProcRef<T>) -> R) -> R {
-    if node & PROXY == 0 {
-        // SAFETY: per the contract the process block `node` names is alive.
-        unsafe { ProcRef::<T>::with_borrowed(node as *mut (), |p| f(&p.rq_link, p)) }
-    } else {
-        // SAFETY: per the contract the box made by `RunqProc::make` is alive.
-        let proxy = unsafe { &*((node & !PROXY) as *const Proxy<T>) };
-        f(&proxy.link, &proxy.process)
+    pub(crate) fn pop_first(&mut self) -> Option<ProcPtr<T>> {
+        self.procs.last?.set_next(None);
+        let p = self.procs.pop_first()?;
+        self.counts[self.first_prio] -= 1;
+        Some(p)
     }
 }
 
@@ -679,8 +696,7 @@ impl<T: Task> Lists<T> {
     /// `counted`: a dirty run queue, whose entries stand for a reference.
     pub(crate) fn new(counted: bool) -> Self {
         Self {
-            first: [0; PROC_QUEUES],
-            last: [0; PROC_QUEUES],
+            prio: std::array::from_fn(|_| RunPrioQueue::default()),
             ports: PortList::default(),
             misc: MiscOpList::default(),
             // Port of erts/emulator/beam/erl_process.c:6160-6164 (erts_init_scheduling), OTP-29.1.1.
@@ -689,7 +705,6 @@ impl<T: Task> Lists<T> {
             full_reds_history: [crate::balance::CHECK_BALANCE_REDS_PER_SCHED;
                 crate::balance::FULL_REDS_HISTORY_SIZE],
             counted,
-            _marker: std::marker::PhantomData,
         }
     }
 
@@ -720,80 +735,28 @@ impl<T: Task> Lists<T> {
     // Port of erts/emulator/beam/erl_process.c:3957 (enqueue_process) and :3940
     // (enqueue_process_internal), OTP-29.1.1.
     #[inline]
-    pub(crate) fn enqueue_process(&mut self, prio: usize, p: RunqProc<T>) {
+    pub(crate) fn enqueue_process(&mut self, prio: usize, p: ProcPtr<T>) {
         let schedule_count = if prio == crate::balance::PRIORITY_LOW {
             crate::balance::RESCHEDULE_LOW
         } else {
             1
         };
-        self.link_tail(
-            crate::queue_index(prio),
-            p.into_node(),
-            schedule_count,
-            prio as u8,
-        );
+        p.rq_link()
+            .schedule_count
+            .store(schedule_count, Ordering::Relaxed);
+        self.prio[crate::queue_index(prio)].push_back(p);
     }
 
-    /// Link `node` at the tail of `queue`.
-    #[inline(always)]
-    fn link_tail(&mut self, queue: usize, node: usize, schedule_count: u8, prio: u8) {
-        let prev = self.last[queue];
-        // SAFETY: `node` was just handed to the list, `prev` is the list's last node, and the
-        // caller holds the lock.
-        unsafe {
-            with_node::<T, _>(node, |link, _| {
-                link.next.store(0, Ordering::Relaxed);
-                link.schedule_count.store(schedule_count, Ordering::Relaxed);
-                link.prio.store(prio, Ordering::Relaxed);
-            });
-            if prev == 0 {
-                self.first[queue] = node;
-            } else {
-                with_node::<T, _>(prev, |link, _| link.next.store(node, Ordering::Relaxed));
-            }
-        }
-        self.last[queue] = node;
-    }
-
-    /// `unqueue_process_no_update_lengths`: unlink `node` (whose predecessor is `prev`, 0 for
-    /// the head) from `queue`; returns `node` and the priority it was counted at.
-    // Port of erts/emulator/beam/erl_process.c:3975 (unqueue_process_no_update_lengths),
-    // OTP-29.1.1.
-    #[inline(always)]
-    fn unqueue_process(&mut self, queue: usize, node: usize, prev: usize) -> (RunqProc<T>, usize) {
-        // SAFETY: `node` is in `queue` and `prev` precedes it; the caller holds the lock.
-        let (next, prio) = unsafe {
-            with_node::<T, _>(node, |link, _| {
-                (
-                    link.next.load(Ordering::Relaxed),
-                    link.prio.load(Ordering::Relaxed),
-                )
-            })
-        };
-        // SAFETY: as above for `prev` and `next`.
-        unsafe {
-            if prev == 0 {
-                self.first[queue] = next;
-            } else {
-                with_node::<T, _>(prev, |link, _| link.next.store(next, Ordering::Relaxed));
-            }
-        }
-        if next == 0 {
-            self.last[queue] = prev;
-        }
-        (RunqProc::from_node(node), usize::from(prio))
-    }
-
-    /// `dequeue_process` without the length update: unlink the head of `queue`; returns it and
-    /// the priority it was counted at (`ERTS_PSFLGS_GET_PRQ_PRIO(state)`).
+    /// Read the head's state and unlink it. The caller accounts for the state word's priority.
     // Port of erts/emulator/beam/erl_process.c:4004 (dequeue_process), OTP-29.1.1.
     #[inline]
-    pub(crate) fn dequeue_process(&mut self, queue: usize) -> Option<(RunqProc<T>, usize)> {
-        let node = self.first[queue];
-        if node == 0 {
-            return None;
-        }
-        Some(self.unqueue_process(queue, node, 0))
+    pub(crate) fn dequeue_process(&mut self, queue: usize, state: &mut u32) -> Option<ProcPtr<T>> {
+        let rpq = &mut self.prio[queue];
+        let p = rpq.first?;
+        *state = p.runq_state(Ordering::Relaxed);
+        debug_assert_ne!(*state & psflg::IN_RUNQ, 0);
+        rpq.unlink(None, p);
+        Some(p)
     }
 
     /// `check_requeue_process`: count a head visit of the first entry; move it to the tail while
@@ -801,60 +764,41 @@ impl<T: Task> Lists<T> {
     // Port of erts/emulator/beam/erl_process.c:4041 (check_requeue_process), OTP-29.1.1.
     #[inline]
     pub(crate) fn check_requeue_process(&mut self, queue: usize) -> bool {
-        let node = self.first[queue];
-        if node == 0 {
+        let rpq = &mut self.prio[queue];
+        let p = rpq.first.expect("occupied run queue");
+        let count = &p.rq_link().schedule_count;
+        let left = count.load(Ordering::Relaxed) - 1;
+        count.store(left, Ordering::Relaxed);
+        if left == 0 {
             return false;
         }
-        // SAFETY: `node` is the head; the caller holds the lock.
-        let (count, next) = unsafe {
-            with_node::<T, _>(node, |link, _| {
-                let count = link
-                    .schedule_count
-                    .load(Ordering::Relaxed)
-                    .saturating_sub(1);
-                link.schedule_count.store(count, Ordering::Relaxed);
-                (count, link.next.load(Ordering::Relaxed))
-            })
-        };
-        if count == 0 || next == 0 {
+        let last = rpq.last.expect("occupied run queue");
+        if p.process == last.process {
             return false;
         }
-        let last = self.last[queue];
-        // SAFETY: `node` and `last` are nodes of this list; the caller holds the lock.
-        unsafe {
-            with_node::<T, _>(last, |link, _| link.next.store(node, Ordering::Relaxed));
-            with_node::<T, _>(node, |link, _| link.next.store(0, Ordering::Relaxed));
-        }
-        self.first[queue] = next;
-        self.last[queue] = node;
+        rpq.first = p.next();
+        last.set_next(Some(p));
+        rpq.last = Some(p);
+        p.set_next(None);
         true
     }
 
-    /// Unlink up to `max` entries, front to back, whose process `accept`s.
-    pub(crate) fn take(
-        &mut self,
-        queue: usize,
-        max: usize,
-        mut accept: impl FnMut(&ProcRef<T>) -> bool,
-    ) -> Vec<(RunqProc<T>, usize)> {
-        let mut taken = Vec::new();
-        let mut prev = 0;
-        let mut node = self.first[queue];
-        while node != 0 && taken.len() < max {
-            // SAFETY: `node` is in `queue`; the caller holds the lock.
-            let (next, ok) = unsafe {
-                with_node::<T, _>(node, |link, process| {
-                    (link.next.load(Ordering::Relaxed), accept(process))
-                })
-            };
-            if ok {
-                taken.push(self.unqueue_process(queue, node, prev));
-            } else {
-                prev = node;
+    /// Unlink the first process at the requested priority that can change run queues.
+    // Port of erts/emulator/beam/erl_process.c:4180 (immigrate), OTP-29.1.1.
+    pub(crate) fn immigrate(&mut self, prio: usize, to: usize) -> Option<ProcPtr<T>> {
+        let rpq = &mut self.prio[crate::queue_index(prio)];
+        let mut prev = None;
+        let mut next = rpq.first;
+        while let Some(p) = next {
+            let state = p.runq_state(Ordering::Acquire);
+            if psflg::prq_prio(state) as usize == prio && p.try_change_runq_proc(to) {
+                rpq.unlink(prev, p);
+                return Some(p);
             }
-            node = next;
+            prev = Some(p);
+            next = p.next();
         }
-        taken
+        None
     }
 
     /// Detach accepted process nodes into the chain used by `try_steal_task_from_victim`.
@@ -862,99 +806,69 @@ impl<T: Task> Lists<T> {
     pub(crate) fn take_chain(
         &mut self,
         queue: usize,
-        max: usize,
-        mut accept: impl FnMut(&ProcRef<T>) -> bool,
+        mut max: usize,
+        to: usize,
     ) -> ProcessChain<T> {
         let mut chain = ProcessChain {
             queue,
             ..ProcessChain::default()
         };
-        let mut prev = 0;
-        let mut node = self.first[queue];
-        while node != 0 && chain.len() < max {
-            // SAFETY: node is in queue; the caller holds the run-queue mutex.
-            let (next, prio, ok) = unsafe {
-                with_node::<T, _>(node, |link, process| {
-                    (
-                        link.next.load(Ordering::Relaxed),
-                        link.prio.load(Ordering::Relaxed),
-                        accept(process),
-                    )
-                })
-            };
-            if ok {
-                // SAFETY: prev and next are adjacent nodes in the victim list. The victim's
-                // run-queue mutex is held, and chain owns the detached nodes after this update.
-                unsafe {
-                    if prev == 0 {
-                        self.first[queue] = next;
-                    } else {
-                        with_node::<T, _>(prev, |link, _| link.next.store(next, Ordering::Relaxed));
-                    }
-                    if next == 0 {
-                        self.last[queue] = prev;
-                    }
-                    with_node::<T, _>(node, |link, _| link.next.store(0, Ordering::Relaxed));
-                    if chain.last == 0 {
-                        chain.first = node;
-                    } else {
-                        with_node::<T, _>(chain.last, |link, _| {
-                            link.next.store(node, Ordering::Relaxed)
-                        });
-                    }
+        let rpq = &mut self.prio[queue];
+        let mut prev = None;
+        let mut next = rpq.first;
+        while let Some(p) = next.filter(|_| max > 0) {
+            if p.try_change_runq_proc(to) {
+                let state = p.runq_state(Ordering::Acquire);
+                let prio = psflg::prq_prio(state) as usize;
+                rpq.unlink(prev, p);
+                if let Some(last) = chain.procs.last {
+                    last.set_next(Some(p));
+                } else {
+                    chain.procs.first = Some(p);
+                    chain.first_prio = prio;
                 }
-                chain.last = node;
-                chain.counts[usize::from(prio)] += 1;
+                chain.procs.last = Some(p);
+                chain.counts[prio] += 1;
+                max -= 1;
             } else {
-                prev = node;
+                prev = Some(p);
             }
-            node = next;
+            next = p.next();
         }
         chain
     }
 
     /// Splice a detached chain at the tail of its priority queue.
     // Port of erts/emulator/beam/erl_process.c (try_steal_task_from_victim), OTP-29.1.1.
-    pub(crate) fn append_chain(&mut self, chain: &mut ProcessChain<T>) {
+    pub(crate) fn append_chain(&mut self, chain: ProcessChain<T>) {
         if chain.is_empty() {
             return;
         }
-        let queue = chain.queue;
-        let first = chain.first;
-        let last = chain.last;
-        let prev = self.last[queue];
-        // SAFETY: chain exclusively owns its detached nodes, this list is protected by the
-        // thief's run-queue mutex, and neither chain nor list has another writer.
-        unsafe {
-            if prev == 0 {
-                self.first[queue] = first;
-            } else {
-                with_node::<T, _>(prev, |link, _| link.next.store(first, Ordering::Relaxed));
-            }
+        let rpq = &mut self.prio[chain.queue];
+        if let Some(last) = rpq.last {
+            last.set_next(chain.procs.first);
+        } else {
+            rpq.first = chain.procs.first;
         }
-        self.last[queue] = last;
-        chain.first = 0;
-        chain.last = 0;
-        chain.counts = [0; crate::balance::PRIO_LEVELS];
-    }
-
-    /// Unlink every entry of every queue.
-    pub(crate) fn drain(&mut self) -> Vec<(RunqProc<T>, usize)> {
-        let mut all = Vec::new();
-        for queue in 0..PROC_QUEUES {
-            while let Some(entry) = self.dequeue_process(queue) {
-                all.push(entry);
-            }
-        }
-        all
+        rpq.last = chain.procs.last;
     }
 }
 
 impl<T: Task> Drop for Lists<T> {
     fn drop(&mut self) {
-        for (p, _) in self.drain() {
-            if self.counted {
-                drop(p.real_proc().adopt_dirty_runq_refc());
+        for queue in 0..PROC_QUEUES {
+            let mut state = 0;
+            while let Some(p) = self.dequeue_process(queue, &mut state) {
+                let real = if state & psflg::PROXY != 0 {
+                    let real = p.proxy_real_proc();
+                    free_proxy_proc(p);
+                    real
+                } else {
+                    p
+                };
+                if self.counted {
+                    drop(real.adopt_dirty_runq_refc());
+                }
             }
         }
     }
@@ -983,6 +897,39 @@ unsafe impl<T: Send> Sync for RqMutex<T> {}
 /// The lock held; dropping it is `erts_mtx_unlock`.
 pub(crate) struct RqGuard<'a, T> {
     mutex: &'a RqMutex<T>,
+}
+
+// Port of erts/emulator/beam/erl_process.c:534 (ERTS_ATOMIC_FOREACH_RUNQ_X), OTP-29.1.1.
+// The locks are taken, sampled and later released in run-queue index order.
+pub(crate) fn atomic_foreach_runq<'a, T: super::Task, A, R>(
+    queues: impl Iterator<Item = &'a super::ProcQueues<T>> + Clone,
+    mut acc: A,
+    mut visit: impl FnMut(A, &super::ProcQueues<T>) -> A,
+    finish: impl FnOnce(A) -> R,
+) -> R {
+    struct Unlock<'a, T: super::Task, I: Iterator<Item = &'a super::ProcQueues<T>>> {
+        remaining: I,
+        locked: usize,
+    }
+
+    impl<'a, T: super::Task, I: Iterator<Item = &'a super::ProcQueues<T>>> Drop for Unlock<'a, T, I> {
+        fn drop(&mut self) {
+            for rq in self.remaining.by_ref().take(self.locked) {
+                drop(RqGuard { mutex: &rq.lists });
+            }
+        }
+    }
+
+    let mut unlock = Unlock {
+        remaining: queues.clone(),
+        locked: 0,
+    };
+    for rq in queues {
+        std::mem::forget(rq.lists.lock());
+        unlock.locked += 1;
+        acc = visit(acc, rq);
+    }
+    finish(acc)
 }
 
 impl<T> RqMutex<T> {

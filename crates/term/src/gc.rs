@@ -1518,8 +1518,8 @@ impl ProcessHeap {
         });
         if !major && self.abi.old_heap.is_null() && mature_words > 0 {
             // Port of erl_gc.c:1471 (`erts_next_heap_size(size_before, 1)`):
-            // the first old heap is one step larger than the mature data.
-            let old_capacity = next_heap_size(source_words, 1, 0);
+            // reserve one additional table step beyond the rounded young usage.
+            let old_capacity = erts_next_heap_size(source_words, 1);
             self.init_old_heap(old_capacity);
         }
         let to_heap = heap_alloc(ErtsAlcType::HEAP, capacity);
@@ -1787,7 +1787,7 @@ impl ProcessHeap {
 
         let mature_words = self.mature_words();
         let extra_old_heap_size = if self.abi.old_heap.is_null() && mature_words != 0 {
-            next_heap_size(source_words, 1, 0)
+            erts_next_heap_size(source_words, 1)
         } else {
             0
         };
@@ -2369,6 +2369,7 @@ fn offset_stack_slots(base: *mut u64, count: usize, heap_move: MoveRange, stack_
 /// Port of erl_gc.c:177-186 (`MAX_HEAP_SIZES`), OTP-29.1.1.
 const HEAP_SIZE_COUNT: usize = if usize::BITS == 64 { 154 } else { 59 };
 
+// Port of erts/emulator/beam/erl_gc.c (erts_init_gc), OTP-29.1.1.
 const fn make_heap_sizes() -> ([usize; HEAP_SIZE_COUNT], usize) {
     let mut sizes = [0usize; HEAP_SIZE_COUNT];
     sizes[0] = 12;
@@ -2383,25 +2384,25 @@ const fn make_heap_sizes() -> ([usize; HEAP_SIZE_COUNT], usize) {
     } else {
         (1usize << 53) / 8
     };
-    let mut count = index;
     while index < HEAP_SIZE_COUNT {
         let previous = sizes[index - 1];
         let next = previous + previous / 5;
-        if next <= previous || next > max_heap_size {
-            break;
-        }
         sizes[index] = next;
-        count += 1;
+        if next > max_heap_size {
+            // The search can read beyond num_heap_sizes through mid[1].
+            return (sizes, index - 1);
+        }
         index += 1;
     }
-    (sizes, count)
+    (sizes, index)
 }
 
 /// Port of erl_gc.c:265-291 (`heap_sizes[]`), OTP-29.1.1: the same capped static table.
 const HEAP_SIZES_DATA: ([usize; HEAP_SIZE_COUNT], usize) = make_heap_sizes();
 static HEAP_SIZES: [usize; HEAP_SIZE_COUNT] = HEAP_SIZES_DATA.0;
 
-fn heap_sizes() -> &'static [usize] {
+/// Heap sizes exposed by `erts_heap_sizes`, bounded by `num_heap_sizes`.
+pub fn heap_sizes() -> &'static [usize] {
     &HEAP_SIZES[..HEAP_SIZES_DATA.1]
 }
 
@@ -2422,12 +2423,12 @@ pub fn spawned_heap_words(heap_need: usize, min_heap: usize) -> usize {
 ///
 /// Port of erts/emulator/beam/erl_gc.c:311-338 (`erts_next_heap_size`), OTP-29.1.1.
 pub fn erts_next_heap_size(size: usize, offset: usize) -> usize {
-    let sizes = heap_sizes();
+    let sizes = &HEAP_SIZES;
     if size < sizes[0] {
         return sizes[0];
     }
     let mut low = 0;
-    let mut high = sizes.len();
+    let mut high = HEAP_SIZES_DATA.1;
     while low < high {
         let mid = low + (high - low) / 2;
         let index = if size < sizes[mid] {
@@ -2441,8 +2442,7 @@ pub fn erts_next_heap_size(size: usize, offset: usize) -> usize {
             low = mid + 1;
             continue;
         };
-        // erl_gc.c ASSERT(mid+offset-heap_sizes < num_heap_sizes): the table always has a
-        // larger entry for a size the collector reached.
+        debug_assert!(mid + offset < HEAP_SIZES_DATA.1);
         if let Some(&next) = sizes.get(index) {
             return next;
         }
