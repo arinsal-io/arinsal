@@ -99,11 +99,12 @@ pub(crate) fn init_pending_suspend(psd: &mut AtomicPtr<ErtsPSD>) {
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_pending_suspend), OTP-29.1.1.
 pub(crate) fn free_pending_suspend(psd: &mut AtomicPtr<ErtsPSD>) {
-    let old = erts_psd_set_ptr(psd, ERTS_PSD_PENDING_SUSPEND, std::ptr::null_mut());
-    let ptr = std::ptr::NonNull::new(old).expect("a pending suspend block");
-    // SAFETY: the removed slot transferred its exclusively owned SIG_DATA allocation.
+    let ptr = NonNull::new(erts_psd_get_ptr(psd, ERTS_PSD_PENDING_SUSPEND))
+        .expect("a pending suspend block");
+    // SAFETY: MAIN covers this uniquely owned SIG_DATA allocation and its PSD slot.
     unsafe { ptr.cast::<PendingSuspend>().as_ptr().drop_in_place() };
     arinsal_alloc::typed::erts_free(arinsal_alloc::typed::ErtsAlcType::SIG_DATA, ptr.cast());
+    erts_psd_set_ptr(psd, ERTS_PSD_PENDING_SUSPEND, std::ptr::null_mut());
 }
 
 /// Read one process-specific pointer (`erts_psd_get`).
@@ -664,7 +665,6 @@ pub(crate) fn signal_flags(c_p: *const Process) -> u32 {
 // OTP-29.1.1.
 pub(crate) fn handle_incoming(
     c_p: *mut Process,
-    ctx: &mut arinsal_sched::RunCtx<'_, Process>,
     state: &mut u32,
     reds: &mut i32,
     max_reds: i32,
@@ -676,7 +676,7 @@ pub(crate) fn handle_incoming(
         && signal_flags(c_p) & crate::receive::FS_FLUSHING_SIGS == 0
         && *state & psflg::SIG_IN_Q != 0
     {
-        fetch_signals(c_p, ctx);
+        fetch_signals(c_p);
     }
     let limit = std::mem::replace(reds, 0);
     // SAFETY: MAIN covers sig_qs. No signal queue reference is kept across dispatch.
@@ -693,63 +693,52 @@ pub(crate) fn handle_incoming(
     }
     // SAFETY: the caller holds MAIN and the prologue retains no borrows of its fields.
     unsafe {
-        crate::process::sig_queue::raw::handle_cont_signals(c_p, ctx, state, reds, limit, max_reds)
+        crate::process::sig_queue::raw::handle_cont_signals(c_p, state, reds, limit, max_reds)
     }
 }
 
 /// Fetch the outer queue into the running process's private queues.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:1332-1386 (erts_proc_sig_fetch__), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn fetch_signals(c_p: *mut Process, ctx: &mut arinsal_sched::RunCtx<'_, Process>) {
-    // SAFETY: the caller holds MAIN for c_p. The cont token gives the middle queue
-    // exclusive access while entries names the disjoint inner queue.
+pub(crate) fn fetch_signals(c_p: *mut Process) {
+    // SAFETY: the caller holds MAIN for c_p, which keeps the probe and private queues live.
     unsafe {
-        let inbox = &mut (*c_p).inbox;
-        let spliced = ctx.fetch_signals(
-            &mut arinsal_sched::SigCont::new(&mut (*c_p).heap.abi.sig_qs, &mut inbox.cont_token),
-            &mut inbox.entries,
-            |flags| crate::trace::is_traced_word(flags, crate::trace::RECEIVE),
-        );
-        if spliced {
-            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                &mut (*c_p).psd,
-                inbox,
-                (*c_p).runtime,
-                (*c_p).heap.abi.self_pid,
+        if let Some(probe) = (*c_p).signal_probe {
+            let input = probe.input();
+            let mut queue = input.lock_msgq();
+            crate::process::sig_queue::raw::erts_proc_sig_fetch(
+                c_p,
+                input,
+                probe.trace_flags_word(),
+                &mut queue,
             );
         }
     }
 }
 
-/// Fetch the outer queue when the caller has MAIN without a `RunCtx`.
-// Port of erts/emulator/beam/erl_proc_sig_queue.h:1997 (erts_proc_sig_fetch), OTP-29.1.1.
+/// Deinstall parallel send buffers and fetch the remaining signals under MSGQ.
+// Port of erts/emulator/beam/erl_process.c:14532 (ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS_AFTER),
+// OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn probe_fetch_signals(c_p: *mut Process) {
-    // SAFETY: the caller holds MAIN for c_p. The cont token gives the middle queue
-    // exclusive access while entries names the disjoint inner queue.
+pub(crate) fn fetch_exit_signals(c_p: *mut Process, process: &arinsal_sched::Process<Process>) {
+    // SAFETY: the exit continuation holds MAIN. The outer and private queues belong to
+    // the same process, and the mutable projection is confined to the private fields.
     unsafe {
-        let Some(probe) = (*c_p).signal_probe.as_ref() else {
-            return;
-        };
-        let runtime = (*c_p).runtime;
-        let Some(scheduler) = runtime.scheduler_if_started() else {
-            return;
-        };
-        let inbox = &mut (*c_p).inbox;
-        let spliced = probe.fetch_signals(
-            scheduler,
-            &mut arinsal_sched::SigCont::new(&mut (*c_p).heap.abi.sig_qs, &mut inbox.cont_token),
-            &mut inbox.entries,
-            |flags| crate::trace::is_traced_word(flags, crate::trace::RECEIVE),
-        );
-        if spliced {
-            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                &mut (*c_p).psd,
-                inbox,
-                runtime,
-                (*c_p).heap.abi.self_pid,
-            );
+        let input = process.sig_inq();
+        let mut queue = input.erts_proc_lock_msgq();
+        if let Some(args) = input.uninstall_buffers_locked(&mut queue) {
+            (*c_p)
+                .runtime
+                .scheduler()
+                .expect("a running process has a scheduler")
+                .schedule_later_op_args(args);
         }
+        crate::process::sig_queue::raw::erts_proc_sig_fetch(
+            c_p,
+            input,
+            process.trace_flags_word(),
+            &mut queue,
+        );
     }
 }
 
@@ -763,7 +752,7 @@ pub(crate) fn fetch_outer_queue_for_gc(c_p: *mut Process) {
     if flags & (ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ | ErtsSignalPrivQueues::FS_OFF_HEAP_MSGQ_CHNG)
         != 0
     {
-        probe_fetch_signals(c_p);
+        fetch_signals(c_p);
     }
 }
 

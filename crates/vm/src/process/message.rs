@@ -515,6 +515,41 @@ impl Message {
         }
     }
 
+    /// Build and queue a message for the receiver found by the caller's process lookup.
+    // Port of erts/emulator/beam/erl_process.h (erts_alloc_message_heap) and
+    // erl_message.c (erts_try_alloc_message_on_heap), OTP-29.1.1.
+    pub(crate) fn alloc_message_heap(
+        receiver: &arinsal_sched::ProcRef<Process>,
+        current: Option<&mut Process>,
+        from: Term,
+        words: usize,
+        build: impl FnOnce(&mut dyn arinsal_term::HeapAlloc) -> Term,
+        queue: impl FnOnce(MessageNode),
+    ) {
+        let mut state = receiver.proc_state().load(Ordering::Relaxed);
+        let mut build_and_queue = Some((build, queue));
+        erts_alloc_message_heap_state(receiver, current, &mut state, words, |process| {
+            let (build, queue) = build_and_queue.take().expect("one message allocation");
+            let term = build(&mut arinsal_term::HeapReservation::new(
+                &mut process.heap,
+                words,
+            ));
+            crate::trace_bp::adjust_memory_break(process, -(words as i64));
+            queue(arinsal_sched::plain_message_node(
+                from,
+                Self::immediate(term),
+            ));
+        });
+        if let Some((build, queue)) = build_and_queue {
+            queue(Self::alloc_message_fragment(
+                from,
+                words,
+                state & arinsal_sched::psflg::OFF_HEAP_MSGQ != 0,
+                |heap| build(heap),
+            ));
+        }
+    }
+
     /// Build a message in the fragment selected by `erts_alloc_message_heap_state`.
     // Port of erts/emulator/beam/erl_message.c:668-688 (erts_try_alloc_message_on_heap), OTP-29.1.1.
     pub(crate) fn alloc_message_fragment(
@@ -889,6 +924,39 @@ pub(crate) fn erts_try_alloc_message_on_heap(c_p: &Process, state: u32, sz: usiz
     state & (psflg::OFF_HEAP_MSGQ | psflg::VOLATILE_HEAP) == 0
         && c_p.heap.gc_enabled()
         && c_p.heap.halloc_words_left().is_some_and(|left| left > sz)
+}
+
+/// Run the on-heap allocation under MAIN. On a fragment allocation, preserve the
+/// state read that determines whether the message and fragment share an allocation.
+// Port of erts/emulator/beam/erl_process.h (erts_alloc_message_heap_state) and
+// erl_message.c (erts_try_alloc_message_on_heap), OTP-29.1.1.
+#[inline]
+pub(crate) fn erts_alloc_message_heap_state(
+    receiver: &arinsal_sched::ProcRef<Process>,
+    current: Option<&mut Process>,
+    state: &mut u32,
+    words: usize,
+    on_heap: impl FnOnce(&mut Process),
+) -> bool {
+    use arinsal_sched::psflg;
+    if *state & (psflg::OFF_HEAP_MSGQ | psflg::VOLATILE_HEAP) != 0 {
+        return false;
+    }
+    let initial_state = *state;
+    let try_on_heap = |process: &mut Process, locked_state| {
+        *state = locked_state;
+        // After try-lock, erl_message.c retests VOLATILE_HEAP and the heap limit.
+        if !erts_try_alloc_message_on_heap(process, locked_state & !psflg::OFF_HEAP_MSGQ, words) {
+            return false;
+        }
+        on_heap(process);
+        true
+    };
+    if let Some(process) = current {
+        try_on_heap(process, initial_state)
+    } else {
+        arinsal_sched::erts_proc_trylock_main(receiver, try_on_heap).unwrap_or(false)
+    }
 }
 
 impl Message {

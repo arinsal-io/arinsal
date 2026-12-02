@@ -1902,7 +1902,7 @@ fn open_driver_port(
             drv_port.expect_init_ack();
             // Port of erts/emulator/beam/erl_bif_port.c (erts_internal_open_port_2,
             // erts_msgq_set_save_end): the opener now must receive the `{Ref, Result}`.
-            set_save_end(process, ctx);
+            set_save_end(process);
         }
         if let Some(start) = sys {
             start.begin(&drv_port);
@@ -2398,12 +2398,7 @@ fn send_open_reply(handle: &PortHandle, result: Result<(), Term>) {
             errno
         }
     };
-    let mut heap = ProcessHeap::with_words(16);
-    let reference =
-        TermBuilder::new(&mut heap).local_ref(arinsal_sched::unique::ordinary_ref_words(reference));
-    if let Ok(message) = TermBuilder::new(&mut heap).tuple(&[reference, result]) {
-        publish(&handle.scheduler, opener, port_term, message);
-    }
+    drv_sig::port_sched_op_reply(&handle.scheduler, opener, port_term, reference, result);
 }
 
 /// Process-wide services for the driver API (`arinsal_drv::SystemHooks`).
@@ -2856,9 +2851,9 @@ fn wake_suspended(scheduler: &Scheduler<Process>, pids: Vec<Pid>) {
 /// be queued before the save pointer moves. The receive that waits for the reply then starts at
 /// the end of the message queue.
 // Port of erts/emulator/beam/erl_proc_sig_queue.h:2397 (erts_msgq_set_save_end), OTP-29.1.1.
-pub(crate) fn set_save_end(process: &mut Process, ctx: &mut RunCtx<'_, crate::Process>) {
+pub(crate) fn set_save_end(process: &mut Process) {
     // Port of erts_proc_sig_fetch(c_p): fetching only links queued messages.
-    crate::proc_create::raw::fetch_signals(process, ctx);
+    crate::proc_create::raw::fetch_signals(process);
     process.msgq_set_save_end();
 }
 
@@ -3034,7 +3029,7 @@ pub(crate) fn port_control(
         return Ok(Term::atom(arinsal_term::atoms::BADARG));
     };
     if let Some(drv_port) = handle.driver.as_ref() {
-        return driver_control(process, ctx, caller, drv_port, op, data);
+        return driver_control(process, caller, drv_port, op, data);
     }
     Ok(Term::atom(arinsal_term::atoms::BADARG))
 }
@@ -3093,7 +3088,6 @@ const ERL_DRV_FLAG_SOFT_BUSY: i32 = 1 << 1;
 // io.c:4268 (erts_port_control) for a loaded driver.
 fn driver_control(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
     caller: Pid,
     drv_port: &arinsal_drv::DriverPort,
     op: Term,
@@ -3107,7 +3101,7 @@ fn driver_control(
     let Some(bytes) = control_input(data) else {
         return Ok(Term::atom(arinsal_term::atoms::BADARG));
     };
-    drv_sig::control(process, ctx, caller, drv_port, opcode, bytes)
+    drv_sig::control(process, caller, drv_port, opcode, bytes)
 }
 
 /// `ERTS_PORT_OP_BUSY` without `nosuspend`, after `erts_suspend(BIF_P, ERTS_PROC_LOCK_MAIN,
@@ -3832,12 +3826,7 @@ pub(crate) fn link(process: &mut Process, port: Term, pid: Pid) -> Result<bool, 
 
 /// Start a process-originated port unlink and keep its id in the process link.
 // Port of erts/emulator/beam/bif.c (unlink_1, internal port), OTP-29.1.1.
-pub(crate) fn unlink(
-    process: &mut Process,
-    reg: *mut u64,
-    port: Term,
-    pid: Pid,
-) -> Result<Option<Term>, VmError> {
+pub(crate) fn unlink(process: &mut Process, port: Term, pid: Pid) -> Result<Option<Term>, VmError> {
     let Some(mut link) = process.links.get_mut(port) else {
         return Ok(None);
     };
@@ -3866,7 +3855,7 @@ pub(crate) fn unlink(
     let operation = UnlinkOp::new(pid.into(), id);
     link.set_unlinking(id);
     if let Some(drv) = handle.driver.as_ref() {
-        return drv_sig::unlink(process, reg, &handle, drv, operation);
+        return drv_sig::unlink(process, &handle, drv, operation);
     }
     port_unlink(&handle, operation);
     crate::natives::bif::bump_reds(

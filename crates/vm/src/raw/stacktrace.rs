@@ -2,7 +2,7 @@
 // Port of erts/emulator/beam/error.h:222-230 and beam_common.c:880-1055, OTP-29.1.1.
 
 use arinsal_term::{
-    ErtsCodeMfa, HeapAlloc, ProcessHeap, Term, atoms, neg_bignum_prefix_at, tuple2_at,
+    ErtsCodeMfa, HeapAlloc, ProcessHeap, Term, atoms, map1_at, neg_bignum_prefix_at, tuple2_at,
 };
 use std::ffi::c_void;
 
@@ -199,15 +199,7 @@ pub(crate) fn format_error_info(
         store_word(hp, 4, format_module.word());
         hp
     } else {
-        let hp = heap.alloc_halloc(6);
-        let keys = hp.wrapping_add(4);
-        store_word(keys, 0, 1 << 6);
-        store_word(keys, 1, module_key.word());
-        store_word(hp, 0, MAP_HEADER_FLATMAP);
-        store_word(hp, 1, 1);
-        store_word(hp, 2, boxed_term(keys).word());
-        store_word(hp, 3, format_module.word());
-        hp
+        return map1_at(heap.alloc_halloc(6), module_key, format_module);
     };
     boxed_term(hp)
 }

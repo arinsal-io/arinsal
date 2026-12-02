@@ -98,7 +98,6 @@ impl Process {
     /// Port of erts/emulator/beam/erl_proc_sig_queue.c:6355 (ERTS_SIG_Q_OP_MONITOR_DOWN).
     pub(super) fn convert_prepared_down_message(
         &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
         next: SaveField,
         signal: MessageNodePtr,
         traced: bool,
@@ -120,8 +119,8 @@ impl Process {
         self.inbox.entries.with_signal_at(next, |event, _| {
             queued_mut(event).term = data.message;
         });
-        let (field, cnt) = self.convert_prepared_exit_signal(ctx, next, signal, priority, traced);
-        Self::erts_proc_notify_new_message(ctx);
+        let (field, cnt) = self.convert_prepared_exit_signal(next, signal, priority, traced);
+        Self::erts_proc_notify_new_message(&self.heap.abi.state);
         if tagged {
             let (tag, buffer) = self
                 .monitors
@@ -240,7 +239,6 @@ impl Process {
             let message =
                 crate::dist::spawn_down_message(self, state, origin.info(), reference, reason);
             self.push_converted_message(
-                ctx,
                 next,
                 Term::atom(arinsal_term::atoms::UNDEFINED),
                 message,
@@ -266,31 +264,47 @@ impl Process {
         } else {
             origin.other()
         };
-        let hsz = 6 + size_object(reference) + size_object(from) + size_object(reason);
+        let hsz = 6 + size_object(reference) + size_object(from);
         let (tag, buffer) = origin.info().take_down_tag();
         let node = if super::message::erts_try_alloc_message_on_heap(self, state, hsz) {
             if let Some(buffer) = buffer {
                 // Port of erl_proc_sig_queue.c:3934 (save_heap_frag_eterm), OTP-29.1.1.
                 self.heap.link_message_buffer(buffer);
             }
-            let from = arinsal_term::copy_term_infallible(from, &mut self.heap);
-            let term = down_tuple(&mut self.heap, tag, reference, from_type, from, reason);
+            let mut heap = arinsal_term::HeapReservation::new(&mut self.heap, hsz);
+            let from = arinsal_term::copy_term_infallible(from, &mut heap);
+            let term = down_tuple(&mut heap, tag, reference, from_type, from, reason);
+            drop(heap);
+            crate::trace_bp::adjust_memory_break(self, -(hsz as i64));
             arinsal_sched::plain_message_node(sender, Message::immediate(term))
         } else {
-            let mut node = Message::alloc_message_fragment(sender, hsz, true, |heap| {
-                let from = arinsal_term::copy_term_infallible(from, heap);
-                let reason = arinsal_term::copy_term_infallible(reason, heap);
-                down_tuple(heap, tag, reference, from_type, from, reason)
-            });
-            if let Some(buffer) = buffer {
-                node.heap_fragment()
-                    .expect("combined DOWN message")
-                    .attach_message_buffer(buffer);
+            let off_heap = state & arinsal_sched::psflg::OFF_HEAP_MSGQ != 0;
+            let mut node = Message::alloc_message_fragment(
+                sender,
+                hsz + size_object(reason),
+                off_heap,
+                |heap| {
+                    let from = arinsal_term::copy_term_infallible(from, heap);
+                    let reason = arinsal_term::copy_term_infallible(reason, heap);
+                    down_tuple(heap, tag, reference, from_type, from, reason)
+                },
+            );
+            if let Some(mut buffer) = buffer {
+                if off_heap {
+                    node.heap_fragment()
+                        .expect("combined DOWN message")
+                        .attach_message_buffer(buffer);
+                } else {
+                    let message = super::queued_mut(&mut node);
+                    let fragment = message.take_heap_frag().expect("DOWN message fragment");
+                    buffer.fragment_mut().attach_message_buffer(fragment);
+                    message.data = Some(super::MessageData::heap_frag(buffer));
+                }
             }
             node
         };
-        let (_, cost) = self.convert_prepared_signal(ctx, next, node, priority, traced);
-        Self::erts_proc_notify_new_message(ctx);
+        let (_, cost) = self.convert_prepared_signal(next, node, priority, traced);
+        Self::erts_proc_notify_new_message(&self.heap.abi.state);
         (4 + if priority { cost } else { 4 }, priority)
     }
 }

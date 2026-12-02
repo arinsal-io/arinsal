@@ -14,7 +14,7 @@
     "drv": 149,
     "erl_main": 0,
     "erts_etc": 244,
-    "erts_process": 92,
+    "erts_process": 91,
     "etf": 0,
     "ets": 198,
     "external": 25,
@@ -36,7 +36,7 @@
     "term": 513,
     "term_test_symbols": 6,
     "thr_progress": 74,
-    "vm": 893,
+    "vm": 900,
     "x64": 15,
     "zlib-sys": 3
   }

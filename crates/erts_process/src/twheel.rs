@@ -11,6 +11,7 @@
 
 mod raw;
 
+use crate::{ErtsSchedulerData, erl_time_sup::erts_get_monotonic_time};
 use std::{cell::Cell, pin::Pin};
 
 pub use raw::TWheelTimer;
@@ -922,6 +923,19 @@ impl TimerWheel {
             self.nto.update(|n| n - 1);
         }
     }
+}
+
+/// Create the permanent wheel of a normal scheduler.
+// Port of erts/emulator/beam/time.c (erts_create_timer_wheel), OTP-29.1.1.
+pub fn erts_create_timer_wheel(esdp: &ErtsSchedulerData) -> &'static TimerWheel {
+    let pos = erts_get_monotonic_time(esdp) as i64 / 1_000_000;
+    Box::leak(Box::new(TimerWheel::new(pos)))
+}
+
+/// Return the wheel's cached deadline for the scheduler loop.
+// Port of erts/emulator/beam/time.c (erts_get_next_timeout_reference), OTP-29.1.1.
+pub fn erts_get_next_timeout_reference(wheel: &TimerWheel) -> &Cell<i64> {
+    &wheel.next_timeout_time
 }
 
 impl TimerWheel {

@@ -3,12 +3,11 @@
 
 use crate::{Process, process::Message};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_sched::{ErtsSchedulerData, ProcRef, psflg};
+use arinsal_sched::{ErtsSchedulerData, ProcRef};
 use arinsal_term::{
     HeapAlloc, MAX_SMALL, ProcessHeapHandle, THE_NON_VALUE, Term, TermBuilder, atoms, exc,
 };
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 // Port of erts/emulator/beam/erl_gc.c (ErtsGCInfoReq), OTP-29.1.1.
 struct ErtsGcInfoReq {
@@ -64,44 +63,21 @@ fn reply_gc_info(
         + 2 * usize::from(collections > MAX_SMALL as u64)
         + 2 * usize::from(reclaimed > MAX_SMALL as u64);
     let from = Term::atom(atoms::SYSTEM);
-    let state = receiver.proc_state().load(Ordering::Relaxed);
-    let try_on_heap = |process: &mut Process, state| {
-        if !crate::process::erts_try_alloc_message_on_heap(process, state, words) {
-            return Some(state);
-        }
-        let term = build_gc_info_reply(
-            &mut process.heap,
-            request.reference,
-            esdp.no(),
-            collections,
-            reclaimed,
-        );
-        crate::trace_bp::adjust_memory_break(process, -(words as i64));
-        let node = arinsal_sched::plain_message_node(from, Message::immediate(term));
-        let _ = arinsal_sched::erts_queue_proc_message(esdp, receiver, node);
-        None
-    };
-    let fragment_state = if let Some(process) = requester {
-        try_on_heap(process, state)
-    } else if state & (psflg::OFF_HEAP_MSGQ | psflg::VOLATILE_HEAP) == 0 {
-        arinsal_sched::erts_proc_trylock_main(receiver, try_on_heap).unwrap_or(Some(state))
-    } else {
-        Some(state)
-    };
-    if let Some(state) = fragment_state {
-        let node = Message::alloc_message_fragment(
-            from,
-            words,
-            state & psflg::OFF_HEAP_MSGQ != 0,
-            |heap| build_gc_info_reply(heap, request.reference, esdp.no(), collections, reclaimed),
-        );
-        let _ = arinsal_sched::erts_queue_proc_message(esdp, receiver, node);
-    }
+    Message::alloc_message_heap(
+        receiver,
+        requester,
+        from,
+        words,
+        |heap| build_gc_info_reply(heap, request.reference, esdp.no(), collections, reclaimed),
+        |node| {
+            let _ = arinsal_sched::erts_queue_message(esdp, receiver, node);
+        },
+    );
 }
 
 // Port of erts/emulator/beam/erl_gc.c:3583-3594 (reply_gc_info), OTP-29.1.1.
 fn build_gc_info_reply(
-    heap: &mut impl HeapAlloc,
+    heap: &mut (impl HeapAlloc + ?Sized),
     reference: [u32; 3],
     scheduler: usize,
     collections: u64,

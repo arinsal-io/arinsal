@@ -40,7 +40,7 @@ pub(crate) const FULL_REDS_HISTORY_SIZE: usize = (1 << FULL_REDS_HISTORY_AVG_SHF
 const QMASK: u32 = (1 << PRIO_LEVELS) - 1;
 // Port of erl_process.h:140-172 (run-queue qmask and migration flag layout), OTP-29.1.1.
 const EMIGRATE_SHFT: u32 = PRIO_LEVELS as u32;
-const IMMIGRATE_SHFT: u32 = EMIGRATE_SHFT + PRIO_LEVELS as u32;
+pub(crate) const IMMIGRATE_SHFT: u32 = EMIGRATE_SHFT + PRIO_LEVELS as u32;
 const EVACUATE_SHFT: u32 = IMMIGRATE_SHFT + PRIO_LEVELS as u32;
 const FLG_BASE2: u32 = EVACUATE_SHFT + PRIO_LEVELS as u32;
 pub(crate) const EMIGRATE_QMASK: u32 = QMASK << EMIGRATE_SHFT;
@@ -622,8 +622,10 @@ impl<T: Task> Balance<T> {
             .is_ok()
     }
 
-    pub(crate) fn path_flags(&self, ix: usize) -> u32 {
-        self.paths.flags(ix)
+    /// Path from the block published to this managed scheduler.
+    // Port of erts/emulator/beam/erl_process.c:9817-9818 (erts_schedule), OTP-29.1.1.
+    pub(crate) fn migration_path(&self, ix: usize) -> Option<&MigrationPath> {
+        Some(&self.paths.erts_get_migration_paths()?[ix])
     }
 
     /// Read misc-op evacuation from the active migration path.
@@ -673,17 +675,17 @@ impl<T: Task> Balance<T> {
     }
 
     /// Port of erts/emulator/beam/erl_process.c:4071 (check_immigration_need), OTP-29.1.1.
-    pub(crate) fn check_immigration_need(&self, c_rq: usize, prio: usize) -> Option<usize> {
-        let path = &self.paths.erts_get_migration_paths()?[c_rq];
-        if path.flags & flg_immigrate(prio) == 0 {
-            return None;
-        }
+    pub(crate) fn check_immigration_need(
+        &self,
+        c_rq: usize,
+        path: &MigrationPath,
+        prio: usize,
+    ) -> Option<usize> {
         let migration = &path.prio[prio];
+        debug_assert_ne!(path.flags & flg_immigrate(prio), 0);
         let f_rq = migration.runq?;
-        if migration.flags & flg_evacuate(prio) != 0 {
-            return Some(f_rq);
-        }
-        if self.rqs[f_rq].flags.load(Ordering::Acquire) & FLG_INACTIVE != 0 {
+        let flags = self.rqs[f_rq].flags.load(Ordering::Acquire);
+        if migration.flags & flg_evacuate(prio) != 0 || flags & FLG_INACTIVE != 0 {
             return Some(f_rq);
         }
         if self.rqs[c_rq].len(prio) < migration.limit_here

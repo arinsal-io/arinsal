@@ -104,7 +104,7 @@ pub(super) fn schedule_in_running_sys(
     if *state & psflg::RUNNING_SYS != 0 {
         // `if (state & (ERTS_PSFLG_SIG_Q|ERTS_PSFLG_NMSG_SIG_IN_Q))`.
         if *state & (psflg::SIG_Q | psflg::NMSG_SIG_IN_Q) != 0 {
-            *reds -= schedule_in_signals(c_p, ctx, state, *reds);
+            *reds -= schedule_in_signals(c_p, state, *reds);
         }
         // `if ((state & (ERTS_PSFLG_SYS_TASKS | ERTS_PSFLG_EXITING)) == ERTS_PSFLG_SYS_TASKS)`
         // with `!(p->flags & F_DELAY_GC)`: a process scheduled out with a delayed GC (the hand
@@ -142,12 +142,7 @@ pub(super) fn schedule_in_running_sys(
 /// no dirty work, all its reductions otherwise.
 // Port of erts/emulator/beam/erl_process.c:10319-10350 (erts_schedule:
 // erts_proc_sig_handle_incoming with `sig_reds`, then `reds -= sig_reds`), OTP-29.1.1.
-fn schedule_in_signals(
-    c_p: &mut CP<'_>,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    state: &mut u32,
-    reds: i32,
-) -> i32 {
+fn schedule_in_signals(c_p: &mut CP<'_>, state: &mut u32, reds: i32) -> i32 {
     use arinsal_sched::psflg;
     // `sig_reds = reds`, limited to ERTS_SIG_HANDLE_REDS_MAX_PREFERED when the process has
     // Erlang work (`ERTS_PSFLG_ACTIVE`) and no dirty work, unless a BIF is flushing signals.
@@ -161,13 +156,6 @@ fn schedule_in_signals(
         reds
     };
     let max_reds = sig_reds;
-    crate::proc_create::raw::handle_incoming(
-        c_p.as_ptr(),
-        ctx,
-        state,
-        &mut sig_reds,
-        max_reds,
-        false,
-    );
+    crate::proc_create::raw::handle_incoming(c_p.as_ptr(), state, &mut sig_reds, max_reds, false);
     sig_reds
 }

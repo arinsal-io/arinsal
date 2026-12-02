@@ -29,7 +29,6 @@ impl Process {
     // insert_prepared_prio_msg_attached, OTP-29.1.1.
     pub(super) fn push_converted_message(
         &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
         next: SaveField,
         from: Term,
         message: Message,
@@ -37,8 +36,8 @@ impl Process {
         traced: bool,
     ) {
         let node = arinsal_sched::plain_message_node(from, message);
-        self.convert_prepared_signal(ctx, next, node, priority, traced);
-        Self::erts_proc_notify_new_message(ctx);
+        self.convert_prepared_signal(next, node, priority, traced);
+        Self::erts_proc_notify_new_message(&self.heap.abi.state);
     }
 
     // Port of erts/emulator/beam/erl_proc_sig_queue.h (FS_OFF_HEAP_MSGQ in sig_qs.flags),
@@ -103,10 +102,6 @@ impl Process {
         }
         Ok(old)
     }
-
-    pub(super) fn sender_off_heap_msgq(&self) -> bool {
-        self.heap.abi.state.load(Ordering::Relaxed) & psflg::OFF_HEAP_MSGQ != 0
-    }
 }
 
 /// Outcome of [`Process::receive_helper`] (`*msgpp` / `*get_outp`).
@@ -168,11 +163,7 @@ impl Process {
     /// priority item is deleted once the message is in the queue).
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_alias_message, ERTS_ALIAS_ONCE),
     // OTP-29.1.1.
-    pub(super) fn alias_message_accepted(
-        &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
-        alias: Term,
-    ) -> Option<(bool, bool)> {
+    pub(super) fn alias_message_accepted(&mut self, alias: Term) -> Option<(bool, bool)> {
         use crate::monitor_link::{node_flag, node_type};
 
         if alias == Term::NIL {
@@ -206,16 +197,20 @@ impl Process {
                 crate::receive::PrioItemType::Monitor,
             );
         }
+        let pid = self.self_pid().expect("a running process has a pid");
         match flags & node_flag::TYPE_MASK {
             node_type::MONITOR_PROC => {
-                crate::signals::erts_proc_sig_send_demonitor(ctx.esdp(), ctx.pid(), origin);
+                arinsal_sched::erts_get_scheduler_data(|esdp| {
+                    crate::signals::erts_proc_sig_send_demonitor(esdp, pid, origin);
+                })
+                .expect("demonitor signal handling runs on a scheduler");
             }
             node_type::MONITOR_PORT => {
                 let port = origin.view().other();
-                crate::port::demonitor_port(self, ctx.pid(), port, origin);
+                crate::port::demonitor_port(self, pid, port, origin);
             }
             node_type::MONITOR_DIST_PROC => {
-                crate::dist::demonitor_remote(self.runtime, ctx.pid(), origin);
+                crate::dist::demonitor_remote(self.runtime, pid, origin);
             }
             _ => {}
         }
@@ -240,7 +235,6 @@ impl Process {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:6020-6220 (handle_altact_msg), OTP-29.1.1.
     pub(super) fn handle_altact_msg(
         &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
         signal: MessageNodePtr,
         next: SaveField,
         traced: bool,
@@ -277,8 +271,7 @@ impl Process {
             || (message.alias, message.is_priority()),
             |(_, alias, _, priority)| (alias, priority),
         );
-        let Some((alias_priority, prio_alias_deactivated)) =
-            self.alias_message_accepted(ctx, alias)
+        let Some((alias_priority, prio_alias_deactivated)) = self.alias_message_accepted(alias)
         else {
             drop(self.sig_cont_mut().remove_nm_sig(signal, None));
             return 2;
@@ -319,7 +312,7 @@ impl Process {
                     return cnt;
                 }
             }
-            let (_, cost) = self.convert_prepared_signal(ctx, next, node, true, traced);
+            let (_, cost) = self.convert_prepared_signal(next, node, true, traced);
             cnt += cost;
         } else {
             if priority {
@@ -347,7 +340,7 @@ impl Process {
                 crate::receive::PrioItemType::Alias,
             );
         }
-        Self::erts_proc_notify_new_message(ctx);
+        Self::erts_proc_notify_new_message(&self.heap.abi.state);
         cnt
     }
 }

@@ -16,7 +16,10 @@ use crate::natives::bif::{bif_badarg, bif_ret, bif_system_limit};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_maps::{HashmapMergeContext, HashmapMergePStack, MAP_MERGE_LOOP_FACTOR, MapError};
 use arinsal_term::ProcessHeapHandle;
-use arinsal_term::{MagicBin, Term, TermBuilder, TermKind, atoms, hashmap_node_children};
+use arinsal_term::{
+    HeapReservation, MAX_SMALL, MagicBin, MapNodeChildren, Term, TermBuilder, TermKind, WStack,
+    atoms, hashmap_node_children,
+};
 
 #[path = "erl_map/raw.rs"]
 mod raw;
@@ -829,10 +832,7 @@ pub(crate) extern "C" fn erts_debug_map_info_1(
     };
     let [node] = crate::bif_table::bif_args::<1>(reg);
     if node.is_hashmap() {
-        match hashmap_info(process, node) {
-            Ok(result) => crate::native_hooks::raw(result),
-            Err(()) => bif_system_limit(c_p),
-        }
+        crate::native_hooks::raw(hashmap_info(process, node))
     } else if node.is_flatmap() {
         bif_badarg(c_p)
     } else {
@@ -841,9 +841,7 @@ pub(crate) extern "C" fn erts_debug_map_info_1(
 }
 
 /// Port of erts/emulator/beam/erl_map.c:3464 (hashmap_info), OTP-29.1.1.
-/// A malformed node is `ASSERT` / `ERTS_ASSERT` in erts (abort in debug); `Err(())` is only
-/// `SYSTEM_LIMIT` from heap growth (`HAlloc` does not fail in erts).
-fn hashmap_info(process: &mut crate::Process, node: Term) -> Result<Term, ()> {
+fn hashmap_info(process: &mut crate::Process, node: Term) -> Term {
     // Port of erts/emulator/beam/erl_map.h:220 (`HAMT_MAX_LEVEL` on a 64-bit `erts_ihash_t`).
     const HAMT_MAX_LEVEL: usize = 16;
     // `_HEADER_MAP_SUBTAG_MASK`: two HAMT-type bits plus the map subtag.
@@ -851,6 +849,11 @@ fn hashmap_info(process: &mut crate::Process, node: Term) -> Result<Term, ()> {
     const HAMT_SUBTAG_NODE_BITMAP: u64 = (1 << 6) | 0x2c;
     const HAMT_SUBTAG_HEAD_ARRAY: u64 = (2 << 6) | 0x2c;
     const HAMT_SUBTAG_HEAD_BITMAP: u64 = (3 << 6) | 0x2c;
+    let depth = crate::atom_cache::put("depth");
+    let leafs = crate::atom_cache::put("leafs");
+    let bitmaps = crate::atom_cache::put("bitmaps");
+    let arrays = crate::atom_cache::put("arrays");
+    let collisions = crate::atom_cache::put("collisions");
     let mut leaf_usage = [0usize; HAMT_MAX_LEVEL + 2];
     let mut bitmap_usage = [0usize; 16];
     let mut collision_usage = [0usize; 16];
@@ -859,7 +862,9 @@ fn hashmap_info(process: &mut crate::Process, node: Term) -> Result<Term, ()> {
     let mut narray = 0usize;
     let mut ncollision = 0usize;
     let mut max_depth = 0usize;
-    let mut stack = vec![(0usize, node)];
+    // DECLARE_ESTACK holds sixteen words, two per pending node.
+    let mut stack = WStack::<(usize, Term), 8>::new();
+    stack.push((0, node));
     while let Some((clvl, node)) = stack.pop() {
         if node.classify() == TermKind::List {
             nleaf += 1;
@@ -873,7 +878,7 @@ fn hashmap_info(process: &mut crate::Process, node: Term) -> Result<Term, ()> {
             );
             std::process::abort();
         };
-        let children = hashmap_node_children(node);
+        let children = MapNodeChildren::new(node);
         debug_assert!(
             children.is_some(),
             "hashmap_info boxed node (erts ASSERT(is_header) then walks ptr[sz+1])"
@@ -884,13 +889,13 @@ fn hashmap_info(process: &mut crate::Process, node: Term) -> Result<Term, ()> {
         let sz = match hdr & HEADER_MAP_SUBTAG_MASK {
             HAMT_SUBTAG_NODE_BITMAP => {
                 nbitmap += 1;
-                let sz = children.len();
+                let sz = ((hdr >> 16) & 0xffff).count_ones() as usize;
                 debug_assert!(sz < 17);
                 sz
             }
             HAMT_SUBTAG_HEAD_BITMAP => {
                 nbitmap += 1;
-                children.len()
+                ((hdr >> 16) & 0xffff).count_ones() as usize
             }
             HAMT_SUBTAG_HEAD_ARRAY => {
                 narray += 1;
@@ -901,7 +906,7 @@ fn hashmap_info(process: &mut crate::Process, node: Term) -> Result<Term, ()> {
                 assert_eq!(hdr & 63, 0, "hashmap_info collision node");
                 debug_assert_eq!(clvl, HAMT_MAX_LEVEL);
                 ncollision += 1;
-                let sz = children.len();
+                let sz = (hdr >> 6) as usize;
                 debug_assert!(sz >= 2);
                 sz
             }
@@ -920,45 +925,40 @@ fn hashmap_info(process: &mut crate::Process, node: Term) -> Result<Term, ()> {
             max_depth = clvl;
         }
         // erts `while (sz--) { ESTACK_PUSH(clvl); ESTACK_PUSH(ptr[sz+1]); }`: last child first.
-        for child in children.into_iter().rev() {
+        for child in children {
             stack.push((clvl, child));
         }
     }
-    let mut heap = ProcessHeapHandle(&mut process.heap);
-    let mut builder = TermBuilder::new(&mut heap);
-    let mut uint_tuple = |values: &[usize]| -> Result<Term, ()> {
-        let mut terms = Vec::with_capacity(values.len());
-        for value in values {
-            terms.push(builder.int_from_u64(*value as u64));
-        }
-        builder.tuple(&terms).map_err(|_| ())
-    };
-    let leaf_info = uint_tuple(&leaf_usage)?;
-    let bitmap_info = uint_tuple(&bitmap_usage)?;
-    let collision_info = uint_tuple(&collision_usage)?;
     let entries = [
-        ("leafs", nleaf, leaf_info),
-        ("bitmaps", nbitmap, bitmap_info),
-        ("collisions", ncollision, collision_info),
+        (leafs, nleaf, leaf_usage.as_slice()),
+        (bitmaps, nbitmap, bitmap_usage.as_slice()),
+        (collisions, ncollision, collision_usage.as_slice()),
     ];
+    // hashmap_bld_tuple_uint sizes the tuple and two words per boxed Uint.
+    let histogram_words: usize = entries
+        .iter()
+        .map(|(_, _, counts)| {
+            1 + counts.len() + 2 * counts.iter().filter(|&&n| n > MAX_SMALL as usize).count()
+        })
+        .sum();
+    let mut region = HeapReservation::new(&mut process.heap, 2 + 3 + 4 * (2 + 4) + histogram_words);
+    let mut builder = TermBuilder::new(&mut region);
     let mut result = Term::NIL;
-    for (name, count, info) in entries {
-        let count_term = builder.int_from_u64(count as u64);
-        let item = builder
-            .tuple(&[crate::atom_cache::put(name), count_term, info])
-            .map_err(|_| ())?;
+    for (name, count, counts) in entries {
+        let mut terms = [Term::NIL; HAMT_MAX_LEVEL + 2];
+        for (term, &n) in terms.iter_mut().zip(counts) {
+            *term = builder.int_from_u64(n as u64);
+        }
+        let info = builder
+            .tuple(&terms[..counts.len()])
+            .expect("map histogram tuple arity is fixed");
+        let item = builder.tuple3(name, Term::make_small(count as i64), info);
         result = builder.cons(item, result);
     }
-    let arrays_count = builder.int_from_u64(narray as u64);
-    let arrays_item = builder
-        .tuple(&[crate::atom_cache::put("arrays"), arrays_count, Term::NIL])
-        .map_err(|_| ())?;
+    let arrays_item = builder.tuple3(arrays, Term::make_small(narray as i64), Term::NIL);
     result = builder.cons(arrays_item, result);
-    let depth_count = builder.int_from_u64(max_depth as u64);
-    let depth_item = builder
-        .tuple(&[crate::atom_cache::put("depth"), depth_count])
-        .map_err(|_| ())?;
-    Ok(builder.cons(depth_item, result))
+    let depth_item = builder.tuple2(depth, Term::make_small(max_depth as i64));
+    builder.cons(depth_item, result)
 }
 
 /// `erts_internal:map_to_tuple_keys/1`.
@@ -1084,10 +1084,9 @@ pub(crate) extern "C" fn erts_internal_map_next_3(
         return 0;
     };
     let args = crate::bif_table::bif_args::<3>(reg);
-    match crate::natives::maps::map_next(process, &args) {
+    match crate::natives::maps::map_next(process, args) {
         Ok(value) => crate::native_hooks::raw(value),
         Err(crate::natives::maps::MapNextError::Badarg) => bif_badarg(c_p),
-        Err(crate::natives::maps::MapNextError::SystemLimit) => bif_system_limit(c_p),
     }
 }
 
