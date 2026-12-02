@@ -64,20 +64,24 @@ impl<T: crate::Task> crate::RunCtx<'_, T> {
         let tmr = service.wheel.insert_proc(timeout_pos, self.proc);
         timer.word.store(tmr, Ordering::Release);
     }
+}
 
-    /// Arm the receive timer after the last suspend, returning a new wheel position for a
-    /// nonzero delay.
-    // Port of erts/emulator/beam/erl_hl_timer.c (erts_set_proc_timer_uword), OTP-29.1.1.
-    pub fn erts_set_proc_timer_uword(&self, timeout_ms: u64) -> Option<u64> {
-        let timer = self.proc.receive_timer();
-        debug_assert_eq!(timer.word.load(Ordering::Relaxed), 0);
-        if timeout_ms == 0 {
-            timer.word.store(crate::PTMR_TIMEDOUT, Ordering::Release);
-            return None;
-        }
-        let timeout_pos = crate::receive_timeout_pos(timeout_ms);
-        self.erts_set_proc_timer_term(timeout_pos);
-        Some(timeout_pos)
+impl crate::ReceiveTimer {
+    /// Read the time left on the process's started timer while holding MAIN on a scheduler.
+    // Port of erts/emulator/beam/erl_hl_timer.c:984 (time_left_for_timer_in_msec) and
+    // :1029 (create_paused_proc_timer), OTP-29.1.1.
+    pub fn time_left_for_proc_timer<T: crate::Task>(&self) -> Option<u64> {
+        crate::erts_get_scheduler_data::<T, _>(|esdp| {
+            let word = self.word.load(Ordering::Acquire);
+            if !crate::is_wheel_timer(word) {
+                return None;
+            }
+            // Thread progress keeps the allocation live even if the timer fires
+            // on its owner's scheduler before CANCEL_TIMER takes the handle.
+            let deadline = TimerPtr::<T>::from_word(word).get().timeout();
+            Some(deadline.saturating_sub(esdp.run_queue.time_left_now_ms(esdp)))
+        })
+        .expect("the receiver pauses its timer on a scheduler thread")
     }
 }
 
@@ -1565,7 +1569,7 @@ mod tests {
                     barrier_ref.wait();
                     let target = target_ref.load(Ordering::SeqCst);
                     while progress_ref.current_value() < target {
-                        crate::thr_progress::scheduler_progress(&managed, &mut ());
+                        crate::thr_progress::scheduler_progress(&managed);
                         std::thread::yield_now();
                     }
                     barrier_ref.wait();
@@ -1603,7 +1607,7 @@ mod tests {
                 target.store(progress.later_value(), Ordering::SeqCst);
                 barrier.wait();
                 while progress.current_value() < target.load(Ordering::SeqCst) {
-                    crate::thr_progress::scheduler_progress(&managed, &mut ());
+                    crate::thr_progress::scheduler_progress(&managed);
                     std::thread::yield_now();
                 }
                 barrier.wait();

@@ -407,10 +407,10 @@ pub fn hashmap_leaves<H: HeapAlloc + ?Sized>(
 pub fn hashmap_leaves_hashed<H: HeapAlloc + ?Sized>(
     entries: &[(u64, Term, Term)],
     heap: &mut H,
-) -> Vec<HxNode> {
+) -> crate::raw::HxNodeArray {
     let n = entries.len();
     let (slice, ptr) = produce(heap, 2 * n);
-    let mut hxns = Vec::with_capacity(n);
+    let mut hxns = crate::raw::HxNodeArray::new(n, arinsal_alloc::typed::ErtsAlcType::MAP_TRAP);
     for (i, &(hx, key, value)) in entries.iter().enumerate() {
         slice[2 * i].write(key.bits());
         slice[2 * i + 1].write(value.bits());

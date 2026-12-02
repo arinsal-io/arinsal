@@ -19,10 +19,10 @@ impl Process {
     /// holds (the register array `reg[..live]`, or `c_p->arg_reg` of a process that is not
     /// running), never read back from the process.
     // Port of erts/emulator/beam/erl_gc.c (garbage_collect, erts_garbage_collect), OTP-29.1.1.
-    pub(super) fn collect_roots(
+    pub(crate) fn collect_roots(
         &mut self,
         live_hf_end: usize,
-        objv: &mut [Term],
+        objv: arinsal_term::GcRootRange<'_>,
         extra: &mut [Term],
         min_free: usize,
         hibernate: bool,
@@ -57,19 +57,20 @@ impl Process {
     fn collect_roots_inner(
         &mut self,
         live_hf_end: usize,
-        objv: &mut [Term],
+        objv: arinsal_term::GcRootRange<'_>,
         extra: &mut [Term],
         min_free: usize,
         hibernate: bool,
         fcalls: i32,
     ) -> arinsal_term::GcStats {
-        if crate::xreg_poison_enabled()
-            && let Some(register) = objv.iter().position(|term| *term == crate::XREG_POISON)
-        {
-            panic!(
-                "xreg poison: GC roots dead register x{register} (live_x={})",
-                objv.len()
-            );
+        if crate::xreg_poison_enabled() {
+            let terms = objv.terms(&self.heap.abi.def_arg_reg);
+            if let Some(register) = terms.iter().position(|term| *term == crate::XREG_POISON) {
+                panic!(
+                    "xreg poison: GC roots dead register x{register} (live_x={})",
+                    terms.len()
+                );
+            }
         }
         // Port of erts/emulator/beam/erl_gc.c:780-785 (garbage_collect delays when disabled,
         // delayed or exiting), OTP-29.1.1.
@@ -231,7 +232,7 @@ impl Process {
                 roots.push_term(root);
             }
         }
-        roots.push(objv);
+        roots.push_range(objv);
         roots.push(extra);
         crate::receive::raw::put_recv_marker_refs(self.heap.abi.sig_qs.recv_mrk_blk, &mut roots);
         if let Some(dictionary) = self.dictionary.as_mut() {
@@ -409,33 +410,23 @@ impl Process {
     /// Run the collection a normal scheduler delayed, on the dirty CPU scheduler.
     // Port of erts/emulator/beam/erl_process.c:11196-11201 (erts_execute_dirty_system_task),
     // OTP-29.1.1: the roots are the `arity` registers the process was scheduled out with.
-    pub(crate) fn run_dirty_gc(&mut self) {
-        if !self.heap.has_flag(F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC) {
+    pub(crate) fn run_dirty_gc(c_p: &mut CP<'_>) {
+        use crate::proc_create::raw;
+
+        let flags = raw::process_flags(c_p);
+        if flags & (F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC) == 0 {
             return;
         }
-        if self.heap.has_flag(F_DIRTY_MAJOR_GC) {
+        if flags & F_DIRTY_MAJOR_GC != 0 {
             // F_NEED_FULLSWEEP.
-            self.heap.request_full_sweep();
+            *raw::process_flags_mut(c_p) |= arinsal_term::pflags::F_NEED_FULLSWEEP;
         }
-        let live = switched_out_live(self);
-        self.verify_dirty_gc_roots(live, "before dirty GC");
-        self.collect_arg_reg(live, &mut [], 0);
-        self.verify_dirty_gc_roots(live, "after dirty GC");
+        let live = usize::from(raw::saved_arity(c_p));
+        let process = c_p.as_ptr();
+        raw::verify_dirty_gc_roots(process, live, "before dirty GC");
+        raw::collect_arg_reg(process, live);
+        raw::verify_dirty_gc_roots(process, live, "after dirty GC");
     }
-
-    /// Check the roots presented to a dirty system task when validation is enabled.
-    #[cfg(debug_assertions)]
-    pub(crate) fn verify_dirty_gc_roots(&self, live: usize, when: &str) {
-        if !arinsal_term::validate::active() {
-            return;
-        }
-        let roots: Vec<Term> = self.arg_reg()[..live.min(self.arg_reg().len())].to_vec();
-        arinsal_term::validate::check_roots_if_active(&self.heap, &self.inbox, &roots, &[], when);
-    }
-
-    #[cfg(not(debug_assertions))]
-    #[inline(always)]
-    pub(crate) fn verify_dirty_gc_roots(&self, _live: usize, _when: &str) {}
 
     // Port of erts/emulator/beam/beam_bif_load.c:1149 (check_process_code), OTP-29.1.1.
     // A process is checked by its code address (`rp->i`) and the native continuation pointers

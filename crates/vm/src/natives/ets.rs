@@ -522,24 +522,40 @@ pub(crate) fn finish_free_table(
 
 /// Run on the current process's fixation PSD while it is executing its BIF or exit callback.
 pub(crate) fn with_current_fixed_tables<R>(
-    process: &mut Process,
-    body: impl FnOnce(&mut arinsal_ets::raw::ProcessFixations, &mut Process) -> R,
+    psd: &std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
+    body: impl FnOnce(&mut arinsal_ets::raw::ProcessFixations) -> R,
 ) -> R {
     use crate::proc_create::raw::{
         ERTS_PSD_ETS_FIXED_TABLES, erts_psd_get_word, erts_psd_set_word,
     };
-    let word = erts_psd_get_word(&process.psd, ERTS_PSD_ETS_FIXED_TABLES);
+    let word = erts_psd_get_word(psd, ERTS_PSD_ETS_FIXED_TABLES);
     let mut fixations = crate::raw::ets::process_fixations_from_word(word);
-    let result = body(&mut fixations, process);
-    erts_psd_set_word(&process.psd, ERTS_PSD_ETS_FIXED_TABLES, fixations.word());
+    let result = body(&mut fixations);
+    erts_psd_set_word(psd, ERTS_PSD_ETS_FIXED_TABLES, fixations.word());
     result
+}
+
+/// Release a detached fixation from the target's MAIN-owned fixation list.
+// Port of erts/emulator/beam/erl_db.c (erts_db_execute_free_fixation), OTP-29.1.1.
+pub(crate) fn erts_db_execute_free_fixation(
+    psd: &std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
+    address: usize,
+) -> i32 {
+    use crate::proc_create::raw::{
+        ERTS_PSD_ETS_FIXED_TABLES, erts_psd_get_word, erts_psd_set_word,
+    };
+    let word = erts_psd_get_word(psd, ERTS_PSD_ETS_FIXED_TABLES);
+    let mut fixations = crate::raw::ets::process_fixations_from_word(word);
+    fixations.remove_address(address);
+    erts_psd_set_word(psd, ERTS_PSD_ETS_FIXED_TABLES, fixations.word());
+    1
 }
 
 /// Finish `free_fixations_op` after table deletion removed the table-side tree nodes.
 // Port of erts/emulator/beam/erl_db.c (`free_fixations_op`) and erl_process.c
 // (`erts_schedule_ets_free_fixation`), OTP-29.1.1.
 pub(crate) fn free_table_fixations(
-    process: &mut Process,
+    psd: &std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
     ctx: &mut RunCtx<'_, crate::Process>,
     current: Pid,
     fixations: Vec<arinsal_ets::raw::DetachedFixation>,
@@ -548,7 +564,7 @@ pub(crate) fn free_table_fixations(
     for fixation in fixations {
         let pid = Pid::from_term(fixation.pid).expect("DbFixation stores a local process id");
         if pid == current {
-            with_current_fixed_tables(process, |process_fixations, _| {
+            with_current_fixed_tables(psd, |process_fixations| {
                 assert!(process_fixations.remove_address(fixation.address));
             });
         } else {
@@ -1643,7 +1659,7 @@ pub(crate) fn ets_delete_1(
             }))
         })
         .map_err(|error| err(&mut process.heap, error))?;
-    let fixation_work = free_table_fixations(process, ctx, caller_pid, fixation_nodes)?;
+    let fixation_work = free_table_fixations(&process.psd, ctx, caller_pid, fixation_nodes)?;
     debug_assert_eq!(fixation_work, fixations);
     reds -= fixation_work as isize;
     if !garbage.step(&mut reds) {
@@ -1728,13 +1744,13 @@ pub(crate) fn fix_table(process: &mut Process, table: &Table, caller: Term) -> R
         .map_err(|_| system_limit())?;
     let monotonic_time = TermBuilder::new(&mut heap)
         .int_from_i128(arinsal_erts_process::erl_time_sup::monotonic_time_nanos());
-    with_current_fixed_tables(process, |fixations, process| {
+    let probe = process.signal_probe().copied();
+    with_current_fixed_tables(&process.psd, |fixations| {
         let inserted = table
             .fix_table_for_at(caller, system_time, monotonic_time, fixations)
             .map_err(|error| err(&mut process.heap, error))?;
         if inserted {
-            process
-                .signal_probe()
+            probe
                 .expect("ETS fixation runs on the current process")
                 .proc_flags()
                 .fetch_or(arinsal_sched::proc_flags::USING_DB, AtomicOrdering::Relaxed);
@@ -1830,7 +1846,7 @@ fn ets_select(
                     && !matches!(result, Err(VmError::TrapExport(_)))
                 {
                     // ets_select_trap_1 releases the process fixation before db_unlock.
-                    with_current_fixed_tables(process, |fixations, _| {
+                    with_current_fixed_tables(&process.psd, |fixations| {
                         Table::unfix_table_read_locked(table, caller, fixations)
                     })
                     .map_err(|error| err(&mut process.heap, error))?;
@@ -2283,7 +2299,7 @@ pub(crate) fn ets_select_modify(
                 }
                 bump_direct(process, charge);
                 if continuing && hash && safety != IterSafety::Safe {
-                    with_current_fixed_tables(process, |process_fixations, _| {
+                    with_current_fixed_tables(&process.psd, |process_fixations| {
                         unfix_table_locked(table, caller, process_fixations)
                     })
                     .map_err(|error| err(&mut process.heap, error))?;

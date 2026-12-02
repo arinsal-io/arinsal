@@ -10,6 +10,7 @@ use arinsal_term::{HeapAlloc, Term, TermBuilder};
 
 const ERTS_ON_HEAP_BITS_LIMIT: usize = 64 * 8;
 const ERTS_HEAP_BITS_TAG: u64 = 0x20;
+const ERTS_BITSTRING_HEADER_MASK: u64 = 63 & !4;
 const ERTS_SUB_BITS_HEADER: u64 = (4 << 6) | 0x24;
 const ERTS_HEADER_BIN_REF: u64 = (2 << 6) | 0x28;
 const ERTS_BOXED_TAG: u64 = 2;
@@ -483,41 +484,27 @@ pub extern "C" fn erts_bs_append_checked(
             "bs_append_checked entry",
         );
         let source = x[live];
-        if source.classify() != arinsal_term::TermKind::Bitstring {
+        let Some(header) = source
+            .header()
+            .filter(|header| header & ERTS_BITSTRING_HEADER_MASK == ERTS_HEAP_BITS_TAG)
+        else {
             set_bs_append_error(process, "type", "badarg");
             return 0;
-        }
+        };
 
-        let writable = if source.header() == Some(ERTS_SUB_BITS_HEADER) {
-            // SAFETY: `source` is the live bitstring in an X register and the exact
-            // SUB_BITS header proves its five-word layout. Its owner stays stable until the
-            // explicit HAlloc reservation below; `binary_ref` also proves the BinRef owner
-            // and rejects Arinsal's resource-backed Binary representation.
+        let writable = if header == ERTS_SUB_BITS_HEADER {
+            // SAFETY: the exact header proves the SUB_BITS layout. The writable flags are set
+            // only on a process-owned sub-bits whose original is a BinRef to an ordinary Binary.
             unsafe {
                 let sub_bits = source.raw_ptr().cast_mut();
                 let flags = *sub_bits.add(1);
-                let original = crate::native_hooks::from_raw(*sub_bits.add(4));
-                if flags & 3 == ERTS_SUB_BITS_FLAGS_WRITABLE
-                    && original.header() == Some(ERTS_HEADER_BIN_REF)
-                {
-                    if let Some(binary_ref) = source.binary_ref()
-                        && binary_ref.is_refc()
-                    {
-                        let data = binary_ref.bytes().as_ptr();
-                        let capacity = binary_ref.referenced_size();
-                        let header = data.cast::<u64>().wrapping_sub(ERTS_BINARY_HEADER_WORDS);
-                        let binary = BinaryView::from_header(
-                            header,
-                            ERTS_BINARY_HEADER_WORDS + capacity.div_ceil(8),
-                        );
-                        if binary.has_flags(ERTS_BINARY_FLAG_WRITABLE) {
-                            Some((sub_bits, original.raw_ptr().cast_mut(), binary))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
+                if flags & ERTS_SUB_BITS_FLAG_MASK == ERTS_SUB_BITS_FLAGS_WRITABLE {
+                    let original = crate::native_hooks::from_raw(*sub_bits.add(4));
+                    let bin_ref = original.raw_ptr().cast_mut();
+                    debug_assert_eq!(*bin_ref, ERTS_HEADER_BIN_REF);
+                    let binary = *bin_ref.add(1) as *mut u64;
+                    (*binary & ERTS_BINARY_FLAG_WRITABLE != 0)
+                        .then_some((sub_bits, original, bin_ref, binary))
                 } else {
                     None
                 }
@@ -525,11 +512,12 @@ pub extern "C" fn erts_bs_append_checked(
         } else {
             None
         };
-        if let Some((sub_bits, bin_ref, binary)) = writable {
-            let bin_ref_address = bin_ref as usize;
-            let adjustment = binary.bytes_ptr() as usize & 3;
-            // SAFETY: `sub_bits` is the live five-word term validated above, before any GC.
-            let position = unsafe { *sub_bits.add(3) as usize } - adjustment * 8;
+        if let Some((sub_bits, original, bin_ref, mut binary)) = writable {
+            // SAFETY: the live writable bitstring starts at the aligned Binary payload.
+            let position = unsafe {
+                debug_assert_eq!(*sub_bits.add(2), 0);
+                *sub_bits.add(3) as usize
+            };
             if unit > 1
                 && !(if unit == 8 {
                     position & 7 == 0
@@ -557,11 +545,6 @@ pub extern "C" fn erts_bs_append_checked(
                 return 0;
             };
             let new_len = new_bits.div_ceil(8);
-            let Some(old_capacity) = binary.capacity() else {
-                let detail = if unit > 1 { "unit" } else { "type" };
-                set_bs_append_error(process, detail, "badarg");
-                return 0;
-            };
 
             // Port of erl_bits.c (`erts_bs_append_checked`): clear the prior writer and
             // account the new visible size before any binary growth.
@@ -573,31 +556,40 @@ pub extern "C" fn erts_bs_append_checked(
             }
             process.heap.update_writable_binary_overhead_at(
                 source,
-                bin_ref_address,
+                bin_ref as usize,
                 position,
                 new_bits,
             );
-            binary.set_flags(ERTS_BINARY_FLAG_ACTIVE_WRITER);
-            let data_address = if new_len > old_capacity {
-                let mut allocation = BinaryBlock::borrow_from_view(binary)
+            // SAFETY: the process owns the writable Binary. No other owner can change its
+            // flags or capacity, and it has yet to be reallocated.
+            let old_capacity = unsafe {
+                *binary |= ERTS_BINARY_FLAG_ACTIVE_WRITER;
+                *binary.add(3) as usize
+            };
+            if new_len > old_capacity {
+                // SAFETY: the BinRef retains the live Binary and its capacity covers the view.
+                let view = unsafe {
+                    BinaryView::from_header(
+                        binary,
+                        ERTS_BINARY_HEADER_WORDS + old_capacity.div_ceil(8),
+                    )
+                };
+                let mut allocation = BinaryBlock::borrow_from_view(view)
                     .expect("live writable Binary has allocator metadata");
                 let new_size = grow_proc_bin_size(new_len);
                 allocation.realloc(new_size);
-                let header = allocation.header_ptr();
+                binary = allocation.header_ptr().cast_mut();
                 // SAFETY: `bin_ref` is the live BinRef that owns this uniquely writable
                 // allocation; realloc completed before this pointer is published.
-                unsafe { *bin_ref.add(1) = header as u64 };
-                let reds = (position / (8 * 1024)) as i32;
-                process.heap.abi.fcalls = process.heap.abi.fcalls.wrapping_sub(reds).max(0);
-                allocation.set_apparent_size(new_len);
-                header.wrapping_add(ERTS_BINARY_HEADER_WORDS).cast::<u8>() as usize
-            } else {
-                binary.set_apparent_size(new_len);
-                binary.bytes_ptr() as usize
-            };
+                unsafe { *bin_ref.add(1) = binary as u64 };
+                charge_binary_reductions(process, position);
+            }
+            // SAFETY: binary points to the BinRef's live, uniquely writable allocation.
+            unsafe { *binary.add(1) = new_len as u64 };
+            let data_address = binary.wrapping_add(ERTS_BINARY_HEADER_WORDS) as usize;
 
             *ebs = [data_address as u64, position as u64];
-            x[live] = crate::native_hooks::from_raw(bin_ref as u64 | ERTS_BOXED_TAG);
+            x[live] = original;
             let used_words = 5usize;
             let heap_need = used_words.wrapping_add(extra_words);
             let reservation = match process.heap.reserve_native_halloc(used_words, extra_words) {

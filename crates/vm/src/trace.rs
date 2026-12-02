@@ -799,15 +799,6 @@ pub(crate) fn set_save_calls(process: &mut Process, len: usize) -> usize {
     was
 }
 
-/// Drops the buffer of an exiting process.
-pub(crate) fn clear_save_calls(process: &mut Process) {
-    crate::proc_create::raw::erts_psd_set::<SavedCalls>(
-        &mut process.psd,
-        crate::proc_create::raw::ERTS_PSD_SAVED_CALLS_BUF,
-        None,
-    );
-}
-
 /// Records a call in the buffer of `process`, unless it is sensitive.
 // Port of erts/emulator/beam/erl_trace.c:1409 (save_calls), OTP-29.1.1.
 pub(crate) fn save_call(process: &mut Process, call: SavedCall) {
@@ -3511,6 +3502,36 @@ pub(crate) fn emit(
     emit_filtered(vm, process, ctx, subject, class, name, fields, None, None);
 }
 
+/// Emit a process event to the live tracee refs under MAIN.
+// Port of erts/emulator/beam/erl_trace.c (trace_proc), OTP-29.1.1.
+pub(crate) fn trace_proc(
+    probe: arinsal_sched::SignalProbe<crate::process::Message>,
+    ctx: &RunCtx<'_, crate::Process>,
+    name: &str,
+    fields: &[Term],
+) {
+    raw::with_tracee_refs(probe, |refs| {
+        for reference in refs.iter() {
+            let flags = reference.flags();
+            if flags & PROCS != 0 && reference.session.is_alive() {
+                send_to_tracer_nif(
+                    None,
+                    Some(ctx.tracee()),
+                    &reference.tracer,
+                    TraceEvent {
+                        class: PROCS,
+                        flags,
+                        tracee: ctx.pid().into(),
+                        name,
+                        fields,
+                        extra: None,
+                    },
+                );
+            }
+        }
+    });
+}
+
 pub(crate) fn receive_event(
     vm: Option<&mut Vm>,
     process: &mut Process,
@@ -3750,71 +3771,6 @@ fn emit_filtered_without_ctx(
             },
         );
     }
-}
-
-/// `{trace, Pid, in|out, MFA}` of `trace_sched_session`: `p->current`, else
-/// `erts_find_function_from_pc(p->i)`, else `0`.
-///
-/// Port of erts/emulator/beam/erl_trace.c:745-760 (trace_sched_session), OTP-29.1.1.
-pub(crate) fn running_mfa(process: &mut Process, subject: Pid) -> Result<Option<Term>, VmError> {
-    if flags(process, subject) & RUNNING == 0 {
-        return Ok(None);
-    }
-    let mut current = process.heap.abi.current as *const arinsal_term::ErtsCodeMfa;
-    if current.is_null() {
-        // `if (!p->current) p->current = erts_find_function_from_pc(p->i)`
-        if let Some(mfa) =
-            crate::beam_ranges::erts_find_function_from_pc(process.heap.abi.i as usize)
-        {
-            current = std::ptr::from_ref(mfa);
-            process.heap.abi.current = current.cast();
-        }
-    }
-    if current.is_null() {
-        // A dirty NIF wrapper: erts names the NIF through `c_p->current`; when that pointer is
-        // still unset, name the function the wrapper scheduled.
-        if let Some((module, function, arity)) = crate::erl_nfunc_sched::trampoline_mfa(process) {
-            return running_mfa_from_names(process, module, function, arity);
-        }
-        return Ok(None);
-    }
-    let Some((module, function, arity)) = crate::raw::beam_common_ffi::code_mfa(current as u64)
-    else {
-        return Ok(None);
-    };
-    running_mfa_tuple(process, Term::atom(module), Term::atom(function), arity)
-}
-
-fn running_mfa_from_names(
-    process: &mut Process,
-    module: &str,
-    function: &str,
-    arity: u32,
-) -> Result<Option<Term>, VmError> {
-    let module = global_atoms()
-        .intern(module)
-        .map_err(|_| VmError::Unsupported("running module atom".into()))?;
-    let function = global_atoms()
-        .intern(function)
-        .map_err(|_| VmError::Unsupported("running function atom".into()))?;
-    running_mfa_tuple(process, Term::atom(module), Term::atom(function), arity)
-}
-
-fn running_mfa_tuple(
-    process: &mut Process,
-    module: Term,
-    function: Term,
-    arity: u32,
-) -> Result<Option<Term>, VmError> {
-    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-        .tuple(&[
-            module,
-            function,
-            Term::small(i64::from(arity))
-                .ok_or_else(|| VmError::Unsupported("running arity".into()))?,
-        ])
-        .map(Some)
-        .map_err(|error| VmError::Unsupported(format!("running MFA: {error:?}")))
 }
 
 #[allow(clippy::too_many_arguments)] // Trace event identity and routing stay explicit at emission sites.

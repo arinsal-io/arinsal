@@ -22,12 +22,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+mod raw;
+pub use raw::GcRootRange;
+
 /// The process root descriptors walked by garbage collection.
 // Port of erts/emulator/beam/erl_gc.c:112-119 (`Roots` / `Rootset`), OTP-29.1.1.
 pub struct GcRootSet<'a> {
-    inline: [Option<&'a mut [Term]>; 32],
+    inline: [Option<GcRootRange<'a>>; 32],
     inline_len: usize,
-    overflow: Vec<&'a mut [Term]>,
+    overflow: Vec<GcRootRange<'a>>,
 }
 
 impl<'a> GcRootSet<'a> {
@@ -42,11 +45,16 @@ impl<'a> GcRootSet<'a> {
 
     /// Adds a mutable term range without copying its values.
     pub fn push(&mut self, terms: &'a mut [Term]) {
+        self.push_range(GcRootRange::from_slice(terms));
+    }
+
+    /// Adds the saved or caller-owned object vector to this rootset.
+    pub fn push_range(&mut self, range: GcRootRange<'a>) {
         if let Some(slot) = self.inline.get_mut(self.inline_len) {
-            *slot = Some(terms);
+            *slot = Some(range);
             self.inline_len += 1;
         } else {
-            self.overflow.push(terms);
+            self.overflow.push(range);
         }
     }
 
@@ -57,37 +65,31 @@ impl<'a> GcRootSet<'a> {
 
     // Port of erts/emulator/beam/erl_gc.c:1679-1720 (root ranges in do_minor), OTP-29.1.1.
     #[inline(always)]
-    pub fn for_each_mut(&mut self, mut visit: impl FnMut(&mut Term)) {
-        for descriptor in &mut self.inline[..self.inline_len] {
-            if let Some(range) = descriptor.as_deref_mut() {
-                for term in range {
-                    visit(term);
-                }
-            }
-        }
-        for range in &mut self.overflow {
-            for term in range.iter_mut() {
+    fn for_each_mut(&mut self, def_arg_reg: &mut [Term; 6], mut visit: impl FnMut(&mut Term)) {
+        for descriptor in self.inline[..self.inline_len]
+            .iter_mut()
+            .flatten()
+            .chain(&mut self.overflow)
+        {
+            for term in descriptor.terms_mut(def_arg_reg) {
                 visit(term);
             }
         }
     }
 
-    #[inline(always)]
-    fn evacuate(&mut self, copier: &Copier<'_>, n_htop: &mut HeapTop, old_htop: &mut HeapTop) {
-        for descriptor in &mut self.inline[..self.inline_len] {
-            if let Some(range) = descriptor.as_deref_mut() {
-                for root in range {
-                    if let Some(moved) = copier.evacuate::<true, false>(root.0, n_htop, old_htop) {
-                        root.0 = moved;
-                    }
-                }
-            }
-        }
-        for range in &mut self.overflow {
-            for root in range.iter_mut() {
-                if let Some(moved) = copier.evacuate::<true, false>(root.0, n_htop, old_htop) {
-                    root.0 = moved;
-                }
+    #[cfg(debug_assertions)]
+    fn verify_after_collection(&self, heap: &ProcessHeap) {
+        for descriptor in self.inline[..self.inline_len]
+            .iter()
+            .flatten()
+            .chain(&self.overflow)
+        {
+            for term in descriptor.terms(&heap.abi.def_arg_reg) {
+                crate::validate::verify_roots_after_collection(
+                    heap,
+                    std::slice::from_ref(term),
+                    &[],
+                );
             }
         }
     }
@@ -112,8 +114,8 @@ pub trait GcMessageQueue {
         false
     }
     /// Free `p->msg_frag` after the off-heap chain and `p->mbuf` have been handled.
-    fn cleanup_saved_messages(&mut self, heap: &mut ProcessHeap) {
-        debug_assert!(heap.abi.msg_frag.is_none());
+    fn cleanup_saved_messages(&mut self, msg_frag: &mut Option<std::ptr::NonNull<u8>>) {
+        debug_assert!(msg_frag.is_none());
     }
     /// Visit the term slots of each queued message whose data is on the process heap
     /// (`!mp->data.attached`): roots in `setup_rootset`, offset by `offset_mqueue`.
@@ -396,7 +398,14 @@ impl FromSpace {
             ..
         } = self;
         drop(owners);
-        deallocate_young_generation(young_heap, abandoned_heap, mbuf, heap, msgq);
+        deallocate_young_generation(
+            young_heap,
+            abandoned_heap,
+            mbuf,
+            &mut heap.abi.msg_frag,
+            &mut heap.abi.mbuf_sz,
+            msgq,
+        );
     }
 }
 
@@ -406,7 +415,8 @@ pub(crate) fn deallocate_young_generation(
     young_heap: *mut u64,
     abandoned_heap: *mut u64,
     mut mbuf: MbufList,
-    heap: &mut ProcessHeap,
+    msg_frag: &mut Option<std::ptr::NonNull<u8>>,
+    mbuf_sz: &mut usize,
     msgq: &mut dyn GcMessageQueue,
 ) {
     let original_heap = if abandoned_heap.is_null() {
@@ -418,16 +428,15 @@ pub(crate) fn deallocate_young_generation(
         abandoned_heap
     };
     drop(mbuf);
-    if heap.abi.msg_frag.is_some() {
-        msgq.cleanup_saved_messages(heap);
+    if msg_frag.is_some() {
+        msgq.cleanup_saved_messages(msg_frag);
     }
-    heap.abi.mbuf_sz = 0;
+    *mbuf_sz = 0;
     heap_free(ErtsAlcType::HEAP, original_heap);
 }
 
 struct Copier<'a> {
     from: &'a mut FromSpace,
-    to: &'a mut ProcessHeap,
     major: bool,
     /// The young heap being evacuated: `HEAP_START(p)..HEAP_TOP(p)`.
     #[cfg(debug_assertions)]
@@ -443,6 +452,10 @@ struct Copier<'a> {
     /// To-space still lives in the collector's locals while the heap is swept.
     #[cfg(debug_assertions)]
     n_heap: usize,
+    #[cfg(debug_assertions)]
+    old_heap_end: usize,
+    #[cfg(debug_assertions)]
+    old_heap_used: Area,
     /// Sorted owned fragment ranges, kept only to check the erts rule in debug builds.
     #[cfg(debug_assertions)]
     fragment_ranges: Vec<(usize, usize)>,
@@ -602,7 +615,7 @@ impl Copier<'_> {
         let old = if self.major {
             0..0
         } else {
-            self.to.abi.old_heap as usize..self.to.abi.old_hend as usize
+            self.old.start..self.old_heap_end
         };
         crate::validate::verify_copied_term_after_collection(term, young, old);
     }
@@ -618,19 +631,18 @@ impl Copier<'_> {
             .fragment_ranges
             .get(index)
             .is_some_and(|&(start, end)| start <= address && address < end);
-        let in_old =
-            self.to.abi.old_heap as usize <= address && address < self.to.abi.old_htop as usize;
+        let in_old = self.old_heap_used.contains(address);
         assert!(
             in_fragment || (self.major && in_old),
             "collection found a pointer {address:#x} outside the process heap and literals"
         );
     }
 
-    fn visit_writable_bins(&mut self) {
+    fn visit_writable_bins(to: &ProcessHeap) {
         // Port of erts/emulator/beam/erl_gc.c:3149-3157 (wrt_bins traversal), OTP-29.1.1.
         // Visit every live writable BinRef, including entries that stayed in the old heap.
-        if self.to.owners.is_allocated() {
-            let mut writable = self.to.owners.wrt_bins as *mut u64;
+        if to.owners.is_allocated() {
+            let mut writable = to.owners.wrt_bins as *mut u64;
             while !writable.is_null() {
                 // SAFETY: sweep_off_heap linked only retained, complete BinRef objects here.
                 unsafe {
@@ -652,7 +664,8 @@ impl Copier<'_> {
     /// whole, because writable binaries may live on the old heap.
     // Port of erts/emulator/beam/erl_gc.c (sweep_off_heap), OTP-29.1.1.
     fn sweep_off_heap_list(
-        &mut self,
+        &self,
+        to: &mut ProcessHeap,
         source_head: usize,
         writable: bool,
         old_block: Area,
@@ -667,7 +680,7 @@ impl Copier<'_> {
             let keep = if thing & 3 == 2 {
                 let copy = (thing & !3) as usize;
                 let words = off_heap_node_overhead_words(copy);
-                self.to.add_vheap(old_block.contains(copy), words);
+                to.add_vheap(old_block.contains(copy), words);
                 Some(copy)
             } else if !self.major && self.old.contains(source) {
                 Some(source)
@@ -697,29 +710,29 @@ impl Copier<'_> {
 
     /// Sweep the refc list, then the separate writable list, before releasing from-space.
     // Port of erts/emulator/beam/erl_gc.c:2996-3289 (sweep_off_heap), OTP-29.1.1.
-    fn sweep_off_heap(&mut self) {
-        let (refc_head, writable_head) = (self.to.abi.off_heap.first, self.from.owners.wrt_bins);
-        if refc_head == 0 && writable_head == 0 && !self.to.has_off_heap_state() {
+    fn sweep_off_heap(&mut self, to: &mut ProcessHeap) {
+        let (refc_head, writable_head) = (to.abi.off_heap.first, self.from.owners.wrt_bins);
+        if refc_head == 0 && writable_head == 0 && !to.has_off_heap_state() {
             return;
         }
         let old_block = if self.major {
             Area::EMPTY
         } else {
-            let start = self.to.abi.old_heap as usize;
+            let start = to.abi.old_heap as usize;
             Area {
                 start,
-                end: self.to.abi.old_hend as usize,
+                end: to.abi.old_hend as usize,
             }
         };
-        let refc = self.sweep_off_heap_list(refc_head, false, old_block);
-        let writable = self.sweep_off_heap_list(writable_head, true, old_block);
-        self.to.abi.off_heap.first = refc;
+        let refc = self.sweep_off_heap_list(to, refc_head, false, old_block);
+        let writable = self.sweep_off_heap_list(to, writable_head, true, old_block);
+        to.abi.off_heap.first = refc;
         if let Some(owners) = self.from.owners.as_mut() {
             owners.wrt_bins = 0;
         }
-        self.to.owners.wrt_bins = writable;
-        if self.to.has_off_heap_state() {
-            self.to.abi.off_heap.overhead = self.to.bin_vheap;
+        to.owners.wrt_bins = writable;
+        if to.has_off_heap_state() {
+            to.abi.off_heap.overhead = to.bin_vheap;
         }
     }
 }
@@ -1367,7 +1380,7 @@ impl ProcessHeap {
     /// Literal and shared allocations retain their addresses.
     pub fn collect(&mut self, roots: &mut [Term], extra: &mut [Term], min_free: usize) -> GcStats {
         self.collect_live_hf_end(
-            roots,
+            GcRootRange::from_slice(roots),
             extra,
             min_free,
             crate::raw::heap_frag::INVALID_HFRAG_PTR,
@@ -1380,14 +1393,14 @@ impl ProcessHeap {
     // OTP-29.1.1.
     pub fn collect_live_hf_end(
         &mut self,
-        roots: &mut [Term],
+        roots: GcRootRange<'_>,
         extra: &mut [Term],
         min_free: usize,
         live_hf_end: usize,
         messages: &mut dyn GcMessageQueue,
     ) -> GcStats {
         let mut root_slots = GcRootSet::new();
-        root_slots.push(roots);
+        root_slots.push_range(roots);
         let mut extra_slots = GcRootSet::new();
         extra_slots.push(extra);
         let ygen_usage = self.young_gen_usage();
@@ -1606,10 +1619,16 @@ impl ProcessHeap {
                 end: old_end,
             },
             from: &mut from,
-            to: self,
             major,
             #[cfg(debug_assertions)]
             n_heap,
+            #[cfg(debug_assertions)]
+            old_heap_end: self.abi.old_hend as usize,
+            #[cfg(debug_assertions)]
+            old_heap_used: Area {
+                start: self.abi.old_heap as usize,
+                end: self.abi.old_htop as usize,
+            },
             #[cfg(debug_assertions)]
             young,
             mature,
@@ -1645,14 +1664,15 @@ impl ProcessHeap {
                 store(slot, moved);
             }
         }
-        roots.evacuate(&copier, &mut n_htop, &mut old_htop);
-        extra.evacuate(&copier, &mut n_htop, &mut old_htop);
-        msgq.for_each_heap_root(&mut |term| {
+        let mut evacuate_root = |term: &mut Term| {
             if let Some(moved) = copier.evacuate::<true, false>(term.0, &mut n_htop, &mut old_htop)
             {
                 term.0 = moved;
             }
-        });
+        };
+        roots.for_each_mut(&mut self.abi.def_arg_reg, &mut evacuate_root);
+        extra.for_each_mut(&mut self.abi.def_arg_reg, &mut evacuate_root);
+        msgq.for_each_heap_root(&mut evacuate_root);
         copier.n_htop = n_htop;
         copier.old_htop = old_htop;
         // Port of erts/emulator/beam/erl_gc.c:1728-1823 (do_minor), OTP-29.1.1: sweep the
@@ -1667,15 +1687,15 @@ impl ProcessHeap {
         }
         let to_htop = copier.n_htop.at as *mut u64;
         if !major {
-            copier.to.abi.old_htop = copier.old_htop.at as *mut u64;
-            copier.to.abi.high_water = to_htop;
+            self.abi.old_htop = copier.old_htop.at as *mut u64;
+            self.abi.high_water = to_htop;
         }
-        copier.sweep_off_heap();
-        copier.visit_writable_bins();
+        copier.sweep_off_heap(self);
+        Copier::visit_writable_bins(self);
         if major {
             // Port of erl_gc.c:2051-2057 (full_sweep_heaps): old space can be returned
             // as soon as the sweep rewrites its references, before copying the stack.
-            heap_free(ErtsAlcType::OLD_HEAP, copier.to.take_old_heap());
+            heap_free(ErtsAlcType::OLD_HEAP, self.take_old_heap());
         }
         // Port of erts/emulator/beam/erl_gc.c:1576-1637 (copy_erlang_stack), OTP-29.1.1.
         // Roots already point to their destinations. Only stack frame pointers need rebasing.
@@ -1691,7 +1711,7 @@ impl ProcessHeap {
             };
             store(stack_move.new_start + i * 8, val);
         }
-        copier.to.abi.stop = to_stop;
+        self.abi.stop = to_stop;
         let promoted = ((copier.old_htop.at - tenured_from) / 8) as u64;
         drop(copier);
         self.abi.abandoned_heap = std::ptr::null_mut();
@@ -1731,13 +1751,9 @@ impl ProcessHeap {
         }
         // Verify all roots after collection so stale pointers fail where they enter.
         #[cfg(debug_assertions)]
-        roots.for_each_mut(|root| {
-            crate::validate::verify_roots_after_collection(self, std::slice::from_ref(&*root), &[])
-        });
+        roots.verify_after_collection(self);
         #[cfg(debug_assertions)]
-        extra.for_each_mut(|root| {
-            crate::validate::verify_roots_after_collection(self, std::slice::from_ref(&*root), &[])
-        });
+        extra.verify_after_collection(self);
         let stats = GcStats {
             collections: 1,
             minor_collections: u64::from(!major),
@@ -2140,8 +2156,12 @@ impl ProcessHeap {
         };
         if new_heap != prev_heap {
             offset_heap(base, htop_index, heap_move);
-            roots.for_each_mut(|term| term.0 = offset_word(term.0, heap_move).unwrap_or(term.0));
-            extra.for_each_mut(|term| term.0 = offset_word(term.0, heap_move).unwrap_or(term.0));
+            let def_arg_reg = &mut self.abi.def_arg_reg;
+            let offset = |term: &mut Term| {
+                term.0 = offset_word(term.0, heap_move).unwrap_or(term.0);
+            };
+            roots.for_each_mut(def_arg_reg, offset);
+            extra.for_each_mut(def_arg_reg, offset);
             // Port of erts/emulator/beam/erl_gc.c (offset_mqueue), OTP-29.1.1.
             msgq.for_each_heap_root(&mut |term| {
                 term.0 = offset_word(term.0, heap_move).unwrap_or(term.0)

@@ -108,7 +108,19 @@ cases() ->
     ].
 
 run() ->
-    [{Name, result(Input)} || {Name, Input} <- cases()] ++ [{survives_gc, survives_gc()}].
+    [{Name, result(Input)} || {Name, Input} <- cases()] ++
+        [{survives_gc, survives_gc()},
+         {error_frame, error_frame([bad, 1])},
+         {error_frame_after_yield, error_frame(lists:duplicate(40000, 0) ++ [bad])}].
+
+error_frame(Input) ->
+    try erlang:iolist_to_iovec(Input) of
+        Vec -> {ok, Vec}
+    catch
+        error:Reason:Stack ->
+            [{Module, Function, Args, _} | _] = Stack,
+            {Reason, Module, Function, Args =:= [Input]}
+    end.
 
 survives_gc() ->
     Vec = erlang:iolist_to_iovec([bin(1, 1), bin(600, 2), 3, bin(40, 4), unaligned(700, 5), bin(9, 6)]),

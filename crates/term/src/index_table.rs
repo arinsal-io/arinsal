@@ -443,12 +443,11 @@ impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
         if ix >= self.entries.load(Ordering::Acquire) as usize {
             return None;
         }
-        let addr = crate::raw::index_lookup_published(
+        Some(crate::raw::index_lookup_published(
             self.seg_table as *const AtomicUsize,
             ix,
             INDEX_PAGE_SHIFT,
-        );
-        Some(entry_ref(addr))
+        ))
     }
 
     /// Port of index.h:90 (erts_index_num_entries).

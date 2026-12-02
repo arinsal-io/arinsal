@@ -17,8 +17,152 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 mod erl_bits;
+mod erl_map;
 pub use erl_bits::copy_binary_to_buffer;
 pub(crate) use erl_bits::{copy_bits_fwd, with_unaligned_binary_bytes};
+pub use erl_map::HxNodeArray;
+
+impl ProcessHeap {
+    /// Allocate `words`, with `extra` available if allocation needs a new fragment.
+    // Port of erts/emulator/beam/erl_vm.h:154-160 (HAllocX), OTP-29.1.1.
+    #[inline(always)]
+    pub fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
+        // SAFETY: self owns both the heap and its fragment list.
+        unsafe { halloc(self, words, extra) }
+    }
+
+    /// Extend the newest fragment or link a new one to the process's fragment list.
+    // Port of erts/emulator/beam/utils.c:135-192 (erts_heap_alloc), OTP-29.1.1.
+    pub fn heap_fragment_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
+        // SAFETY: self owns the process's fragment list.
+        unsafe { erts_heap_alloc(self, words, extra) }
+    }
+}
+
+// Port of erts/emulator/beam/erl_process.h:997-999 (HEAP_LIMIT), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn heap_limit_addr(htop: *mut u64, stop: *mut u64) -> usize {
+    let top = htop as usize;
+    let red = (stop as usize).wrapping_sub(crate::S_REDZONE << 3);
+    top.max(red)
+}
+
+/// Allocate `words` from HTOP, or from the process's fragment list when its heap is full.
+// Port of erts/emulator/beam/erl_vm.h:154-160 (HAllocX), OTP-29.1.1.
+///
+/// # Safety
+/// The caller owns the heap cursors and fragment list of the live process at `p`.
+#[inline(always)]
+pub unsafe fn halloc(p: *mut ProcessHeap, words: usize, extra: usize) -> *mut u64 {
+    // SAFETY: the owner holds MAIN and can advance HTOP and use the fragments exclusively.
+    unsafe {
+        let top = (*p).abi.htop;
+        if (*p).detached
+            || (*p).abi.heap.is_null()
+            || (heap_limit_addr(top, (*p).abi.stop).wrapping_sub(top as usize) >> 3) < words
+        {
+            return erts_heap_alloc(p, words, extra);
+        }
+        (*p).abi.htop = top.wrapping_add(words);
+        top
+    }
+}
+
+// Port of erts/emulator/beam/utils.c:135-192 (erts_heap_alloc), OTP-29.1.1.
+#[cold]
+#[inline(never)]
+unsafe fn erts_heap_alloc(p: *mut ProcessHeap, words: usize, extra: usize) -> *mut u64 {
+    // SAFETY: the owner holds MAIN and owns the fragment list and its used-word count.
+    unsafe {
+        if (*p).detached
+            && let Some(ptr) = (*p)
+                .owners
+                .0
+                .detached
+                .as_deref_mut()
+                .and_then(|heap| heap.alloc_with_extra(words, extra))
+        {
+            return ptr;
+        }
+        if let Some(bp) = (*p).abi.mbuf.head() {
+            let used = bp.used_size();
+            if words <= bp.alloc_size() - used {
+                bp.set_used_size(used + words);
+                (*p).abi.mbuf_sz += words;
+                return bp.mem().wrapping_add(used);
+            }
+        }
+        let capacity = words.checked_add(extra).unwrap_or(words);
+        let bp = heap_frag::HeapFrag::new_message_buffer(capacity, words);
+        (*p).abi.mbuf.push(bp);
+        (*p).abi.mbuf_sz += words;
+        bp.mem()
+    }
+}
+
+pub(crate) fn clear_for_exit_with_messages(
+    p: &mut ProcessHeap,
+    messages: &mut dyn crate::GcMessageQueue,
+) {
+    // SAFETY: the unique heap borrow covers all fields used to release the heap.
+    unsafe {
+        cleanup_process_off_heap(p);
+        deallocate_process_heap(p, messages);
+    }
+}
+
+/// Release off-heap owners before freeing the heap and fragments that link them.
+// Port of erts/emulator/beam/erl_process.c:13444-13453 (delete_process), OTP-29.1.1.
+///
+/// # Safety
+/// `p` is a real process heap with its off-heap state exclusively owned by the caller.
+pub unsafe fn cleanup_process_off_heap(p: *mut ProcessHeap) {
+    // SAFETY: these fields are process-owned and the caller has exclusive access.
+    unsafe {
+        debug_assert!((*p).abi.static_flags & crate::heap::ERTS_STC_FLG_SHADOW_PROC == 0);
+        crate::gc::release_off_heap_chain((*p).abi.off_heap.first);
+        (*p).abi.off_heap = crate::heap::ErlOffHeap::default();
+        (*p).owners = crate::heap::LazyOwners::default();
+    }
+}
+
+/// Release the young and old generations of an exiting process.
+// Port of erts/emulator/beam/erl_process.c:13459-13473 (delete_process), OTP-29.1.1.
+///
+/// # Safety
+/// The caller owns the heap fields of `p`, and its off-heap owners have been released.
+pub unsafe fn deallocate_process_heap(
+    p: *mut ProcessHeap,
+    messages: &mut dyn crate::GcMessageQueue,
+) {
+    // SAFETY: the generations and the saved-message head are exclusively owned by the caller.
+    unsafe {
+        let null = std::ptr::null_mut();
+        let heap = std::mem::replace(&mut (*p).abi.heap, null);
+        let abandoned = std::mem::replace(&mut (*p).abi.abandoned_heap, null);
+        (*p).abi.flags &= !crate::pflags::F_ABANDONED_HEAP_USE;
+        crate::gc::deallocate_young_generation(
+            heap,
+            abandoned,
+            (*p).abi.mbuf.take(),
+            &mut (*p).abi.msg_frag,
+            &mut (*p).abi.mbuf_sz,
+            messages,
+        );
+        (*p).abi.heap_sz = 0;
+        (*p).abi.hend = null;
+        (*p).abi.htop = null;
+        (*p).abi.stop = null;
+        (*p).abi.high_water = null;
+        (*p).abi.old_htop = null;
+        (*p).abi.old_hend = null;
+        heap_words::heap_free(
+            ErtsAlcType::OLD_HEAP,
+            std::mem::replace(&mut (*p).abi.old_heap, null),
+        );
+        (*p).abi.live_hf_end = INVALID_HFRAG_PTR;
+    }
+}
 
 /// `ERTS_IS_GC_DESIRED_INTERNAL`, with the live heap and stack cursor values.
 // Port of erts/emulator/beam/erl_gc.h:132-142, OTP-29.1.1.
@@ -52,27 +196,35 @@ pub fn heap_only_alloc(htop: &mut *mut u64, used_words: usize) -> *mut u64 {
 
 use crate::Atom;
 
-/// Load an entry address from a published index slot as `erts_index_lookup` does.
+// Port of erts/emulator/beam/erl_term_hashing.c:805 (make_hash2_ctx_bin_dtor), OTP-29.1.1.
+crate::magic_payload!(crate::ErtsMakeHash2Context => make_hash2_ctx_bin_dtor);
+crate::exclusive_magic_payload!(crate::ErtsMakeHash2Context);
+
+/// Load an entry from a published index slot as `erts_index_lookup` does.
 ///
 /// The caller checks the table's published entry count first. The index table publishes a page
 /// and its entry pointer before increasing that count with release ordering, so both atomic words
 /// are initialized and nonzero for every accepted index.
+// Port of erts/emulator/beam/index.h:79 (erts_index_lookup), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn index_lookup_published(
+pub(crate) fn index_lookup_published<'a, E>(
     seg_table: *const std::sync::atomic::AtomicUsize,
     index: usize,
     page_shift: usize,
-) -> usize {
+) -> &'a E {
     let page = unsafe {
         // SAFETY: the caller checked the acquire-published entry count and the index table's
         // segment table spans its configured limit.
         (&*seg_table.add(index >> page_shift)).load(std::sync::atomic::Ordering::Acquire)
     };
-    let slot = unsafe {
-        // SAFETY: a published entry count implies the page and slot were initialized first.
-        &*((page as *const std::sync::atomic::AtomicUsize).add(index & ((1 << page_shift) - 1)))
-    };
-    slot.load(std::sync::atomic::Ordering::Acquire)
+    // SAFETY: a published entry count implies the page and slot were initialized first.
+    // The append-only table keeps the non-null entry of type E live for the borrow.
+    unsafe {
+        let slot = &*((page as *const std::sync::atomic::AtomicUsize)
+            .add(index & ((1 << page_shift) - 1)));
+        let entry = slot.load(std::sync::atomic::Ordering::Acquire) as *mut E;
+        std::ptr::NonNull::new_unchecked(entry).as_ref()
+    }
 }
 
 static COPY_LITERAL_AREAS: AtomicPtr<std::sync::Arc<[(usize, usize)]>> =
@@ -880,8 +1032,7 @@ fn read_tagged(word: u64, offset: i64) -> u64 {
 }
 
 fn write_tagged(word: u64, offset: i64, value: u64) {
-    // SAFETY: the same contract as `read_tagged`; the caller allocated this cell and is
-    // filling `CDR` the way `raise_3` writes `*tp = CONS(...); tp = &CDR(list_val(*tp))`.
+    // SAFETY: the offset names an allocated word of an object the current process may mutate.
     unsafe { *(word.wrapping_add_signed(offset) as *mut u64) = value }
 }
 
@@ -1120,12 +1271,12 @@ impl TryFrom<Term> for Tuple2<'_> {
     /// Checks the boxed tuple header and arity once.
     #[inline(always)]
     fn try_from(term: Term) -> Result<Self, WrongShape> {
-        let tuple = Tuple::try_from(term)?;
-        if tuple.arity() != 2 {
+        // Port of `*tuple_val(res) != make_arityval(2)` in erl_map.c:341, OTP-29.1.1.
+        if term.0 & 3 != 2 || read_tagged(term.0, -2) != ((2 << 6) | ARITY) {
             return Err(WrongShape);
         }
         Ok(Tuple2 {
-            word: tuple.word,
+            word: term.0,
             heap: PhantomData,
         })
     }
@@ -1375,6 +1526,29 @@ pub fn boxed_header(term: Term) -> Option<u64> {
     (term.0 & 3 == 2).then(|| read_tagged(term.0, -2))
 }
 
+/// Address of the first data word of a live tuple or record.
+// Port of erts/emulator/beam/erl_term_hashing.c (make_hash, tuple and record), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn hash_boxed_array(term: Term) -> u64 {
+    (term.0 & !7) + size_of::<u64>() as u64
+}
+
+/// Term at the array cursor saved by `make_hash`.
+// Port of erts/emulator/beam/erl_term_hashing.c (MAKE_HASH_TERM_ARRAY_OP), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn hash_array_term(cursor: u64) -> Term {
+    Term(read_tagged(cursor, 0))
+}
+
+/// Borrow the first `arity` elements of a live tuple whose header was already read.
+// Port of erts/emulator/beam/erl_term_hashing.c:1109 (arityval_subtag), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn tuple_elements<'a>(term: Term, arity: usize) -> &'a [u64] {
+    // SAFETY: make_hash2_helper gets arity from the tuple header or its saved loop index.
+    // Its process keeps the tuple's allocation live and stable throughout the walk.
+    unsafe { std::slice::from_raw_parts(term.0.wrapping_add(6) as *const u64, arity) }
+}
+
 /// Copy the raw words of a live boxed object into an erts match-program stream.
 // Port of erts/emulator/beam/erl_db_util.c (dmc_one_term), OTP-29.1.1.
 pub fn copy_boxed_object_words(term: Term, destination: &mut Vec<u64>) {
@@ -1428,29 +1602,42 @@ pub fn bitstring_extent(term: Term) -> Option<(usize, usize)> {
     }
 }
 
-/// Test and extract the bit offsets of a bitstring with one `ERTS_GET_BITSTRING` tag walk.
-// Port of erts/emulator/beam/erl_bits.h (is_bitstring / ERTS_GET_BITSTRING), OTP-29.1.1.
+/// Test an Erlang term for a bitstring and extract its offsets, refreshing a volatile base
+/// once its binary stops being writable.
+///
+/// # Safety
+/// `term` must be a live Erlang value, and any volatile bitstring must belong to this process.
+// Port of erts/emulator/beam/erl_term.h (is_bitstring) and erl_bits.h (ERTS_GET_BITSTRING),
+// OTP-29.1.1.
 #[inline(always)]
-pub fn get_bitstring(term: Term, start_bit: &mut usize, bit_size: &mut usize) -> bool {
-    if term.0 & 3 != 2 {
+pub unsafe fn get_bitstring(term: Term, start_bit: &mut usize, bit_size: &mut usize) -> bool {
+    if term.0 & 1 != 0 {
         return false;
     }
     let header = read_tagged(term.0, -2);
-    match header & 63 {
-        crate::HEAP_BITS => {
-            *start_bit = 0;
-            *bit_size = read_tagged(term.0, 8 - 2) as usize;
-            true
-        }
-        crate::SUB_BITS => {
-            let start = read_tagged(term.0, 16 - 2) as usize;
-            let end = read_tagged(term.0, 24 - 2) as usize;
-            *start_bit = start;
-            *bit_size = end - start;
-            true
-        }
-        _ => false,
+    const BITSTRING_TAG_MASK: u64 = 63 & !4;
+    const HEADER_SUB_BITS: u64 = (4 << 6) | crate::SUB_BITS;
+    if header & BITSTRING_TAG_MASK != crate::HEAP_BITS {
+        return false;
     }
+    if header == HEADER_SUB_BITS {
+        let flags = read_tagged(term.0, 8 - 2);
+        if flags & crate::bits::SUB_BITS_VOLATILE != 0 {
+            let orig = read_tagged(term.0, 32 - 2);
+            let binary = read_tagged(orig, 8 - 2);
+            if read_tagged(binary, 0) & crate::bits::BINARY_FLAG_WRITABLE == 0 {
+                let base = binary + (crate::bits::BINARY_HEADER_WORDS * size_of::<u64>()) as u64;
+                write_tagged(term.0, 8 - 2, base);
+            }
+        }
+        let start = read_tagged(term.0, 16 - 2) as usize;
+        *start_bit = start;
+        *bit_size = read_tagged(term.0, 24 - 2) as usize - start;
+    } else {
+        *start_bit = 0;
+        *bit_size = read_tagged(term.0, 8 - 2) as usize;
+    }
+    true
 }
 
 /// `is_byte(x)`: a small integer from zero through 255, tested in the tagged word.
@@ -1700,6 +1887,25 @@ pub(crate) fn external_thing_identity(term: Term) -> Option<(u64, usize, [u64; 1
     let ptr = unsafe { term.raw_ptr() };
     // SAFETY: pid and port ExternalThings store the node word followed by two data words.
     Some(unsafe { (*ptr, *ptr.add(1) as usize, [*ptr.add(3)]) })
+}
+
+/// Packed first data word of a live external pid, port, or reference.
+// Port of erts/emulator/beam/erl_node_container_utils.h (external_*_data), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn external_thing_data(term: Term) -> u64 {
+    read_tagged(term.0, 3 * size_of::<u64>() as i64 - 2)
+}
+
+/// First number of a live internal reference.
+// Port of erts/emulator/beam/erl_node_container_utils.h (internal_ref_numbers), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn internal_ref_number(term: Term) -> u32 {
+    let word = read_tagged(term.0, size_of::<u64>() as i64 - 2);
+    if crate::is_magic_ref_thing_with_hdr(boxed_header(term).unwrap(), word) {
+        term.magic_ref_numbers().unwrap()[0]
+    } else {
+        (word >> 32) as u32
+    }
 }
 
 /// The distribution entry referenced by a boxed PID, port or reference.

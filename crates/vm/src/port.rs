@@ -3820,7 +3820,12 @@ pub(crate) fn unlink(process: &mut Process, port: Term, pid: Pid) {
     }
     if link.view().is_priority() {
         link.set_priority(false);
-        process.prio_item_deleted(crate::receive::PrioItemType::Link);
+        Process::prio_item_deleted(
+            &mut process.inbox,
+            &mut process.psd,
+            &mut process.heap.abi.sig_qs.recv_mrk_blk,
+            crate::receive::PrioItemType::Link,
+        );
     }
     let Some(handle) = process.runtime.ports.get(port).filter(|handle| {
         handle
@@ -3842,7 +3847,11 @@ pub(crate) fn unlink(process: &mut Process, port: Term, pid: Pid) {
         drv_sig::unlink(process, &handle, drv, operation);
     } else {
         port_unlink(&handle, operation);
-        crate::natives::bif::bump_reds(process, drv_sig::REDS_UNLINK);
+        crate::natives::bif::bump_reds(
+            &mut process.heap.abi.fcalls,
+            &process.psd,
+            drv_sig::REDS_UNLINK,
+        );
     }
 }
 
@@ -3906,9 +3915,15 @@ fn unlink_proc(handle: &PortHandle, pid: Pid) {
 /// Return the operation to the originating port, if its driver port still exists.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_UNLINK) and
 // io.c (erts_port_unlink_ack), OTP-29.1.1.
-pub(crate) fn unlink_ack(process: &mut Process, pid: Pid, mut operation: UnlinkOp) {
+pub(crate) fn unlink_ack(
+    runtime: &crate::process::Runtime,
+    psd: &std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
+    fcalls: &mut i32,
+    pid: Pid,
+    mut operation: UnlinkOp,
+) {
     let (port, _) = operation.fields();
-    let Some(handle) = process.runtime.ports.get(port).filter(|handle| {
+    let Some(handle) = runtime.ports.get(port).filter(|handle| {
         handle
             .driver
             .as_ref()
@@ -3918,10 +3933,10 @@ pub(crate) fn unlink_ack(process: &mut Process, pid: Pid, mut operation: UnlinkO
     };
     operation.set_from(pid.into());
     if let Some(drv) = handle.driver.as_ref() {
-        drv_sig::unlink_ack(process, &handle, drv, operation);
+        drv_sig::unlink_ack(psd, fcalls, &handle, drv, operation);
     } else {
         port_unlink_ack(&handle, operation);
-        crate::natives::bif::bump_reds(process, drv_sig::REDS_UNLINK_ACK);
+        crate::natives::bif::bump_reds(fcalls, psd, drv_sig::REDS_UNLINK_ACK);
     }
 }
 
@@ -3932,7 +3947,7 @@ fn port_unlink_ack(handle: &PortHandle, operation: UnlinkOp) {
         handle
             .links
             .lock()
-            .delete_if(from, |link| link.unlinking() == id);
+            .delete_if(from, |link| link.view().unlinking() == id);
     }
 }
 

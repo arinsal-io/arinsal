@@ -69,6 +69,8 @@ pub(crate) fn decoded_size(
     const SMALL_MAP_LIMIT: usize = 32;
     const ERL_ONHEAP_BIN_LIMIT: usize = 64;
     const EXTERNAL_THING_HEAD_SIZE: usize = 3;
+    // DOUBLE_DATA_WORDS + one header word on the 64-bit targets.
+    const FLOAT_SIZE_OBJECT: usize = 2;
     let B2tSizeWalk {
         mut lext_state,
         ep,
@@ -90,6 +92,13 @@ pub(crate) fn decoded_size(
     // `CHKSIZE` + read of erts compile to.
     let mut rest: &[u8] = bytes.get(ep..).ok_or(TermError::BadArg)?;
     let error = || TermError::BadArg;
+    let binary_words = |n: usize| {
+        if n <= ERL_ONHEAP_BIN_LIMIT {
+            2 + n.div_ceil(8)
+        } else {
+            8
+        }
+    };
     macro_rules! ep {
         () => {
             bytes.len() - rest.len()
@@ -121,6 +130,12 @@ pub(crate) fn decoded_size(
             u16::from_be_bytes(*b)
         }};
     }
+    macro_rules! peek16 {
+        () => {{ u16::from_be_bytes(*rest.first_chunk::<2>().ok_or_else(error)?) }};
+    }
+    macro_rules! peek32 {
+        () => {{ u32::from_be_bytes(*rest.first_chunk::<4>().ok_or_else(error)?) }};
+    }
     macro_rules! rd32 {
         () => {{
             let (b, r) = rest.split_first_chunk::<4>().ok_or_else(error)?;
@@ -139,13 +154,35 @@ pub(crate) fn decoded_size(
             heap_size = heap_size.checked_add($n).ok_or_else(error)?;
         }};
     }
-    // `goto continue_check_lext`: a hash that yielded resumes at the check, not at a tag.
-    let mut resume_lext = terms == lext_term_end && lext_hash.is_some();
-    loop {
-        'tag: {
-            if std::mem::take(&mut resume_lext) {
-                break 'tag;
+    let mut remaining_reds = *reds;
+    'walk: loop {
+        // `continue_check_lext`: reached at the end of LOCAL_EXT or when its hash resumes.
+        if terms == lext_term_end {
+            let (expected, start) = lext_hash.ok_or_else(error)?;
+            let ep = ep!();
+            if ep <= start {
+                return Err(error());
             }
+            let walk = lext_state
+                .get_or_insert_with(|| arinsal_external::BlockHashWalk::local(ep - start));
+            let (done, hashed) = walk.step(&bytes[start..ep], remaining_reds.max(0) as usize);
+            if !done {
+                remaining_reds = 0;
+            } else {
+                remaining_reds -= hashed as i64;
+                if walk.hash() != Some(expected) {
+                    return Err(error());
+                }
+                lext_state = None;
+                lext_hash = None;
+                lext_term_end = u32::MAX;
+            }
+            remaining_reds -= 1;
+            if remaining_reds <= 0 || terms == 0 {
+                break;
+            }
+        }
+        loop {
             let tag = rd8!();
             match tag {
                 97 => skip!(1),
@@ -163,17 +200,30 @@ pub(crate) fn decoded_size(
                     skip2!(n, 1);
                     words!(2 + n.div_ceil(8));
                 }
-                100 | 118 => {
-                    let n = rd16!() as usize;
-                    if (tag == 118 && n > 1020) || (tag == 100 && n > 255) {
+                100 => {
+                    let n = peek16!() as usize;
+                    if n > 255 {
                         return Err(error());
                     }
-                    skip2!(n, atom_extra_skip);
+                    skip!(n + 2 + atom_extra_skip);
                     atom_extra_skip = 0;
                 }
-                115 | 119 => {
+                118 => {
+                    let n = rd16!() as usize;
+                    if n > 1020 {
+                        return Err(error());
+                    }
+                    skip!(n + atom_extra_skip);
+                    atom_extra_skip = 0;
+                }
+                115 => {
+                    let n = *rest.first().ok_or_else(error)? as usize;
+                    skip!(n + 1 + atom_extra_skip);
+                    atom_extra_skip = 0;
+                }
+                119 => {
                     let n = rd8!() as usize;
-                    skip2!(n, atom_extra_skip);
+                    skip!(n + atom_extra_skip);
                     atom_extra_skip = 0;
                 }
                 82 => {
@@ -224,19 +274,22 @@ pub(crate) fn decoded_size(
                 }
                 108 => {
                     let n = rd32!() as usize;
-                    if n.checked_add(1).is_none_or(|count| count > rest.len()) {
+                    if n > rest.len() {
                         return Err(error());
                     }
                     addterms!(n);
                     addterms!(1usize);
-                    words!(n.checked_mul(2).ok_or_else(error)?);
+                    words!(2 * n);
                 }
-                104 | 105 => {
-                    let n = if tag == 104 {
-                        rd8!() as usize
-                    } else {
-                        rd32!() as usize
-                    };
+                104 => {
+                    let n = rd8!() as usize;
+                    addterms!(n);
+                    if n > 0 {
+                        words!(n + 1);
+                    }
+                }
+                105 => {
+                    let n = rd32!() as usize;
                     if n > (1 << 24) - 1 || n > rest.len() {
                         return Err(error());
                     }
@@ -247,58 +300,43 @@ pub(crate) fn decoded_size(
                 }
                 116 => {
                     let n = rd32!() as usize;
-                    if n > (1 << 31) - 1 {
-                        return Err(error());
-                    }
-                    let children = n.checked_mul(2).ok_or_else(error)?;
-                    if children > rest.len() {
-                        return Err(error());
-                    }
                     if n <= SMALL_MAP_LIMIT {
-                        words!(3 + n + usize::from(n > 0) * (1 + n));
+                        words!(3 + n);
+                        if n > 0 {
+                            words!(1 + n);
+                        }
                     } else {
-                        words!(
-                            n.checked_mul(3)
-                                .and_then(|base| base.checked_add(n.saturating_mul(8) / 10))
-                                .ok_or_else(error)?
-                        );
+                        if n >> 31 != 0 || 2 * n > rest.len() {
+                            return Err(error());
+                        }
+                        // HASHMAP_ESTIMATED_HEAP_SIZE, erl_map.h, OTP-29.1.1.
+                        words!(3 * n + 8 * n / 10);
                     }
-                    addterms!(children);
+                    addterms!(n);
+                    addterms!(n);
                 }
                 107 => {
-                    let n = rd16!() as usize;
-                    skip!(n);
-                    words!(n.checked_mul(2).ok_or_else(error)?);
+                    let n = peek16!() as usize;
+                    skip!(n + 2);
+                    words!(2 * n);
                 }
                 99 => {
                     skip!(31);
-                    words!(3);
+                    words!(FLOAT_SIZE_OBJECT);
                 }
                 70 => {
                     skip!(8);
-                    words!(3);
+                    words!(FLOAT_SIZE_OBJECT);
                 }
                 109 => {
-                    let n = rd32!() as usize;
-                    skip!(n);
-                    words!(if n <= ERL_ONHEAP_BIN_LIMIT {
-                        2 + n.div_ceil(8)
-                    } else {
-                        8
-                    });
+                    let n = peek32!() as usize;
+                    skip!(n + 4);
+                    words!(binary_words(n));
                 }
                 77 => {
-                    let n = rd32!() as usize;
-                    let bits = rd8!();
-                    if !(1..=8).contains(&bits) || n == 0 {
-                        return Err(error());
-                    }
-                    skip!(n);
-                    words!(if n <= ERL_ONHEAP_BIN_LIMIT {
-                        2 + n.div_ceil(8)
-                    } else {
-                        8
-                    });
+                    let n = peek32!() as usize;
+                    skip!(n + 5);
+                    words!(binary_words(n));
                 }
                 113 => addterms!(3usize),
                 112 => {
@@ -340,51 +378,33 @@ pub(crate) fn decoded_size(
                 }
                 _ => return Err(error()),
             }
-            terms = terms.checked_sub(1).ok_or_else(error)?;
-        }
-        if terms == lext_term_end {
-            let (expected, start) = lext_hash.ok_or_else(error)?;
-            let ep = ep!();
-            if ep <= start {
-                return Err(error());
+            terms -= 1;
+            if terms == lext_term_end {
+                continue 'walk;
             }
-            let walk = lext_state
-                .get_or_insert_with(|| arinsal_external::BlockHashWalk::local(ep - start));
-            // `chunk_len = reds`: the hash yields when the reductions run out.
-            let (done, hashed) = walk.step(&bytes[start..ep], (*reds).max(0) as usize);
-            if !done {
-                // Yield: erts only zeroes `reds` here; the `--reds <= 0 && terms != 0` test
-                // below saves the state, and a hash that is the last term is never checked.
-                *reds = 0;
-            } else {
-                *reds -= hashed as i64;
-                if walk.hash() != Some(expected) {
-                    return Err(error());
-                }
-                lext_state = None;
-                lext_hash = None;
-                lext_term_end = u32::MAX;
+            remaining_reds -= 1;
+            if remaining_reds <= 0 || terms == 0 {
+                break 'walk;
             }
-        }
-        *reds -= 1;
-        if *reds <= 0 && terms != 0 {
-            sc.walk = Some(B2tSizeWalk {
-                lext_state,
-                ep: ep!(),
-                atom_extra_skip,
-                heap_size,
-                lext_hash,
-                lext_term_end,
-                terms,
-            });
-            return Ok(None);
-        }
-        if terms == 0 {
-            sc.validation = Some(B2tValidation {
-                input_ptr: bytes.as_ptr() as usize,
-                input_len: bytes.len(),
-            });
-            return Ok(Some(heap_size));
         }
     }
+    if terms != 0 {
+        sc.walk = Some(B2tSizeWalk {
+            lext_state,
+            ep: ep!(),
+            atom_extra_skip,
+            heap_size,
+            lext_hash,
+            lext_term_end,
+            terms,
+        });
+        *reds = 0;
+        return Ok(None);
+    }
+    sc.validation = Some(B2tValidation {
+        input_ptr: bytes.as_ptr() as usize,
+        input_len: bytes.len(),
+    });
+    *reds = remaining_reds;
+    Ok(Some(heap_size))
 }

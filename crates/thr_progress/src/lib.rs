@@ -1101,6 +1101,22 @@ fn with_tpd<R>(body: impl FnOnce(Option<&mut ThrPrgrData>) -> R) -> R {
 #[derive(Clone)]
 pub struct ManagedThread(std::rc::Rc<RefCell<ThrPrgrData>>);
 
+impl ManagedThread {
+    /// Confirm progress and report whether this thread must lead or enter a block.
+    // Port of erts/emulator/beam/erl_thr_progress.c (erts_thr_progress_update), OTP-29.1.1.
+    #[inline]
+    pub fn update(&self) -> bool {
+        update(&mut self.0.borrow_mut())
+    }
+
+    /// Advance global progress or honor a pending thread-progress block.
+    // Port of erts/emulator/beam/erl_thr_progress.c (erts_thr_progress_leader_update), OTP-29.1.1.
+    #[inline]
+    pub fn leader_update(&self) -> bool {
+        leader_update(&mut self.0.borrow_mut())
+    }
+}
+
 /// Update progress from a managed thread without a scheduler run queue.
 // Port of erl_trace.c (sys_msg_dispatcher_func -> erts_thr_progress_update,
 // erts_thr_progress_leader_update), OTP-29.1.1.
@@ -1267,28 +1283,13 @@ impl Drop for UnmanagedDelay<'_> {
     }
 }
 
-/// The scheduler's progress point: update, lead and block if requested.
-// Port of erl_process.c:9857-9866 (schedule: erts_thr_progress_update and
-// erts_thr_progress_leader_update), OTP-29.1.1.
-///
-/// `run_queue_held` is the scheduler's run queue lock analogue. Port of
-/// erts/emulator/beam/erl_process.c:9857-9866 (schedule), OTP-29.1.1: `erts_thr_progress_update`
-/// runs with the run queue locked; `erts_thr_progress_leader_update`, which can block the thread
-/// for a thread progress blocker, and the aux work run with it unlocked, so a thief retrying this
-/// victim cannot keep the blocker waiting.
-pub fn scheduler_progress(managed: &ManagedThread, run_queue: &mut dyn RunQueueHold) {
-    let held = run_queue.is_held();
-    let mut released = false;
-    {
-        let tpd = &mut *managed.0.borrow_mut();
-        if update(tpd) {
-            run_queue.release();
-            released = true;
-            leader_update(tpd);
-        }
-    }
-    if released && held {
-        run_queue.reacquire();
+/// Confirm progress and perform the leader update at a point with no run queue lock held.
+// Port of erts/emulator/beam/erl_process.c (scheduler_wait, suspend_scheduler, aux_thread),
+// OTP-29.1.1.
+pub fn scheduler_progress(managed: &ManagedThread) {
+    let tpd = &mut *managed.0.borrow_mut();
+    if update(tpd) {
+        leader_update(tpd);
     }
 }
 
@@ -1308,25 +1309,6 @@ pub fn handle_thr_prgr_later_op(
         aux_work,
         SSI_AUX_WORK_THR_PRGR_LATER_OP,
     )
-}
-
-/// The scheduler's hold on its run queue lock across `erts_schedule`.
-pub trait RunQueueHold {
-    /// The scheduler holds the run queue lock now.
-    fn is_held(&self) -> bool;
-    /// `erts_runq_unlock`.
-    fn release(&mut self);
-    /// `erts_runq_lock`.
-    fn reacquire(&mut self);
-}
-
-/// A thread without a run queue (tests, unmanaged callers).
-impl RunQueueHold for () {
-    fn is_held(&self) -> bool {
-        false
-    }
-    fn release(&mut self) {}
-    fn reacquire(&mut self) {}
 }
 
 /// Before a managed thread sleeps: it stops counting as active and waits.
@@ -1755,7 +1737,7 @@ mod tests {
                 };
                 schedule_flag(&progress, &mut awdp, &mut op);
                 for _ in 0..8 {
-                    scheduler_progress(&managed, &mut ());
+                    scheduler_progress(&managed);
                 }
                 drain(&mut awdp, current_value());
                 similar_asserts::assert_eq!(op.flag.load(Ordering::SeqCst), true);
@@ -1797,7 +1779,7 @@ mod tests {
                     SSI_AUX_WORK_THR_PRGR_LATER_OP
                 );
                 for _ in 0..8 {
-                    scheduler_progress(&managed, &mut ());
+                    scheduler_progress(&managed);
                 }
                 let current = current_value();
                 assert!(has_reached_this(current, later));
@@ -1904,7 +1886,7 @@ mod tests {
                 };
                 schedule_flag(&progress, &mut awdp, &mut op);
                 for _ in 0..8 {
-                    scheduler_progress(&managed, &mut ());
+                    scheduler_progress(&managed);
                 }
                 drain(&mut awdp, current_value());
                 assert!(
@@ -1913,7 +1895,7 @@ mod tests {
                 );
                 unmanaged_continue(&progress, delay);
                 for _ in 0..8 {
-                    scheduler_progress(&managed, &mut ());
+                    scheduler_progress(&managed);
                 }
                 drain(&mut awdp, current_value());
                 assert!(ran.load(Ordering::SeqCst));
@@ -1939,7 +1921,7 @@ mod tests {
                 similar_asserts::assert_eq!(awdp.later_op.list.last, second);
                 similar_asserts::assert_eq!(awdp.is_empty(), false);
                 for _ in 0..8 {
-                    scheduler_progress(&managed, &mut ());
+                    scheduler_progress(&managed);
                 }
                 while !awdp.is_empty() {
                     drain(&mut awdp, current_value());
@@ -2001,7 +1983,7 @@ mod tests {
                     &mut nest.parent,
                 );
                 for _ in 0..8 {
-                    scheduler_progress(&managed, &mut ());
+                    scheduler_progress(&managed);
                 }
                 handle_thr_prgr_later_op(&awdp, current_value(), &AUX_WORK_FLAGS);
                 similar_asserts::assert_eq!(nest.ran_parent.load(Ordering::SeqCst), 1);
@@ -2014,7 +1996,7 @@ mod tests {
                     &raw::aux_work_later_ref(&awdp).later_op.list
                 ));
                 for _ in 0..8 {
-                    scheduler_progress(&managed, &mut ());
+                    scheduler_progress(&managed);
                 }
                 handle_thr_prgr_later_op(&awdp, current_value(), &AUX_WORK_FLAGS);
                 similar_asserts::assert_eq!(nest.ran_child.load(Ordering::SeqCst), 1);
@@ -2102,7 +2084,7 @@ mod tests {
                 }
                 similar_asserts::assert_eq!(raw::aux_work_later_ref(&awdp).list_len(), 8);
                 for _ in 0..8 {
-                    scheduler_progress(&managed, &mut ());
+                    scheduler_progress(&managed);
                 }
                 while !raw::aux_work_later_ref(&awdp).is_empty() {
                     assert!(raw::list_len_matches_chain(
@@ -2110,7 +2092,7 @@ mod tests {
                     ));
                     handle_thr_prgr_later_op(&awdp, current_value(), &AUX_WORK_FLAGS);
                     for _ in 0..4 {
-                        scheduler_progress(&managed, &mut ());
+                        scheduler_progress(&managed);
                     }
                 }
                 assert!(raw::list_len_matches_chain(
@@ -2135,7 +2117,7 @@ mod tests {
             scope.spawn(|| {
                 let managed = register_managed_thread(&progress, 0);
                 for _ in 0..8 {
-                    scheduler_progress(&managed, &mut ());
+                    scheduler_progress(&managed);
                 }
                 unregister_managed_thread();
             });
@@ -2158,7 +2140,7 @@ mod tests {
 
         let managed = register_managed_thread(&progress, 0);
         for _ in 0..8 {
-            scheduler_progress(&managed, &mut ());
+            scheduler_progress(&managed);
         }
         unregister_managed_thread();
         assert!(UNREGISTERED_WAKEUP.load(Ordering::Relaxed));
@@ -2178,7 +2160,7 @@ mod tests {
                 scope.spawn(move || {
                     let managed = register_managed_thread(&progress, id);
                     while !stop.load(Ordering::SeqCst) {
-                        scheduler_progress(&managed, &mut ());
+                        scheduler_progress(&managed);
                         passes.fetch_add(1, Ordering::SeqCst);
                     }
                     scheduler_prepare_wait();
@@ -2207,7 +2189,7 @@ mod tests {
             scope.spawn(|| {
                 let managed = register_managed_thread(&progress, 0);
                 while !stop.load(Ordering::SeqCst) {
-                    scheduler_progress(&managed, &mut ());
+                    scheduler_progress(&managed);
                     passes.fetch_add(1, Ordering::SeqCst);
                 }
                 scheduler_prepare_wait();

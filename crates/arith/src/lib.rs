@@ -411,31 +411,7 @@ pub fn mul_with_charge<H: HeapAlloc + ?Sized>(
     b: Term,
     heap: &mut H,
 ) -> (ArithResult, u32) {
-    let a_small = a.as_small();
-    let b_small = b.as_small();
-    if as_float(a).is_some() || as_float(b).is_some() {
-        return (float_binary(a, b, heap, |x, y| x * y), 0);
-    }
-    if !is_integer(a) || !is_integer(b) {
-        return (Err(ArithError::Badarith), 0);
-    }
-    if a_small == Some(0) || b_small == Some(0) {
-        return (Ok(Term::small(0).unwrap()), 0);
-    }
-    if a_small == Some(1) {
-        return (Ok(b), 0);
-    }
-    if b_small == Some(1) {
-        return (Ok(a), 0);
-    }
-    let left_size = integer_words(a).unwrap_or(1);
-    let right_size = integer_words(b).unwrap_or(1);
-    let charge = if a_small.is_some() && b_small.is_some() {
-        0
-    } else {
-        mul_reduction_charge_words(left_size, right_size)
-    };
-    (big::mul(a, b, heap), charge)
+    big::mixed_times(a, b, heap)
 }
 /// `A / B`, always a float.
 pub fn fdiv<H: HeapAlloc + ?Sized>(a: Term, b: Term, heap: &mut H) -> ArithResult {

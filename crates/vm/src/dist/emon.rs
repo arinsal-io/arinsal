@@ -206,8 +206,11 @@ pub(crate) fn proc_exit_handle_target(
 /// receiver's monitor tree, and its origin half out of the connection.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_incoming,
 // ERTS_SIG_Q_OP_DEMONITOR), OTP-29.1.1.
-pub(crate) fn handle_dist_demonitor(process: &mut crate::Process, reference: Term) -> bool {
-    let Ok(Some(target)) = process.monitors.remove_if(reference, |flags| {
+pub(crate) fn handle_dist_demonitor(
+    monitors: &mut crate::proc_create::MonitorTree,
+    reference: Term,
+) -> bool {
+    let Ok(Some(target)) = monitors.remove_if(reference, |flags| {
         flags & node_flag::TARGET != 0
             && flags & node_flag::TYPE_MASK == node_type::MONITOR_DIST_PROC
     }) else {

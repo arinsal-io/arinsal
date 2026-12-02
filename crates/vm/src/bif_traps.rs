@@ -42,7 +42,6 @@ impl<T> std::ops::DerefMut for TrapContext<T> {
 // One named destructor per trap context, as each erts trap passes its own to
 // erts_create_magic_binary (bif.c, erl_bif_binary.c, external.c, erl_map.c, ...).
 arinsal_term::magic_payload!(
-    TrapContext<arinsal_term::ErtsMakeHash2Context> => make_hash2_destructor,
     TrapContext<crate::dist::DsigSendContext> => dsig_send_context_destructor,
 
 );
@@ -244,7 +243,7 @@ mod export_trap_tests {
         let live = process.gc_live;
         process.heap.abi.arity = live as u8;
         process.copy_out_registers(&reg);
-        process.collect_arg_reg(live, &mut [], 0);
+        crate::proc_create::raw::collect_arg_reg(&mut process, live);
         reg.fill(Term::NIL);
         process.copy_in_registers(&mut reg);
 

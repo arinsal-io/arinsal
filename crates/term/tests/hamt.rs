@@ -497,7 +497,9 @@ fn flatmap_and_hamt_with_identical_entries_compare_equal() {
 fn yielding_builder_matches_straight_line_builder() {
     arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
-    use arinsal_term::{HashmapBuild, hashmap_key_hash, hashmap_leaves_hashed};
+    use arinsal_term::{
+        HashmapBuild, ProcessHeap, ProcessHeapHandle, hashmap_key_hash, hashmap_leaves_hashed,
+    };
     for (case, n) in [33, 34, 100, 129, 700, 3_000].into_iter().enumerate() {
         for duplicates in [false, true] {
             let mut heap = VecHeap::new();
@@ -518,8 +520,9 @@ fn yielding_builder_matches_straight_line_builder() {
                 .iter()
                 .map(|&(k, v)| (hashmap_key_hash(k), k, v))
                 .collect();
-            let mut heap = VecHeap::new();
-            let mut build = HashmapBuild::new(hashmap_leaves_hashed(&hashed, &mut heap));
+            let mut heap = ProcessHeap::new();
+            let leaves = hashmap_leaves_hashed(&hashed, &mut ProcessHeapHandle(&mut heap));
+            let mut build = HashmapBuild::new(leaves, &mut heap);
             let mut yields = 0;
             let actual = loop {
                 let mut reds = 7;

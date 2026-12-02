@@ -9,12 +9,15 @@
 
 use crate::hamt::{
     HAMT_MAX_LEVEL, HEAD_ARRAY_HEADER, HxNode, boxed_object_words, cdepth, child_range,
-    head_bitmap_header, leaf_key, maskval, node_bitmap_header, produce_words,
+    head_bitmap_header, leaf_key, maskval, node_bitmap_header,
 };
-use crate::{HeapAlloc, HeapBlockBuilder, Term, TermBuilder, TermError, TermKind};
+use crate::raw::estack::{ErtsEStack, ErtsSavedEStack};
+use crate::{HeapBlockBuilder, HeapFactory, ProcessHeap, Term, TermError, TermKind};
+use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_erts_process::sched_random::erts_sched_local_random_hash_64_to_32_shift as random_hash_64_to_32;
 use smallvec::{SmallVec, smallvec};
 use std::cmp::Ordering;
+use std::mem::MaybeUninit;
 
 /// Reductions YCF charges per iteration of a loop nested `depth` loops deep in its function: the
 /// transform wraps every enclosing loop body once more (ycf_yield_fun.c, loop consume
@@ -658,11 +661,12 @@ impl SortedUnique {
     }
 
     /// Returns the element count for the chunked stage once the array is annotated.
-    fn step<H: HeapAlloc + ?Sized>(
+    fn step(
         &mut self,
         hxns: &mut [HxNode],
         reds: &mut i64,
-        heap: &mut H,
+        heap: &mut ProcessHeap,
+        factory: &mut HeapFactory,
     ) -> Result<Option<usize>, TermError> {
         let n = hxns.len();
         if pay_debt(reds, &mut self.debt) {
@@ -702,8 +706,8 @@ impl SortedUnique {
                         continue;
                     }
                     self.n_colliders = self.jx - self.ix;
-                    let mut builder = TermBuilder::new(heap)
-                        .reserve_boxed_words(self.n_colliders + 1, HALLOC_EXTRA)?;
+                    let mut builder =
+                        factory.produce_boxed_words(heap, self.n_colliders + 1, HALLOC_EXTRA);
                     builder.write_header((self.n_colliders as u64) << 6)?;
                     self.pending = Some(builder);
                     self.i = 0;
@@ -797,9 +801,8 @@ fn hxnode_word(hxns: &[HxNode], index: usize, word_offset: usize) -> u64 {
 
 /// `hashmap_from_chunked_array`: builds the trie bottom-up on an explicit stack.
 ///
-/// Port of erts/emulator/beam/erl_map.c:919-1158, OTP-29.1.1. Where C allocates a node and then
-/// fills it inside a `while (sz--)` loop that can yield, the words are gathered first and the
-/// node is allocated when the loop ends (nothing else allocates in between).
+/// Port of erts/emulator/beam/erl_map.c:919-1158, OTP-29.1.1. A reserved node stays live if
+/// its child-copy loop yields.
 struct Chunked {
     ph: ChunkPhase,
     /// Records in the annotated array.
@@ -819,112 +822,10 @@ struct Chunked {
     sz: usize,
     elems: usize,
     res: Term,
-    stack: ErtsEStack,
+    stack: ErtsSavedEStack<u64, 16>,
     pending: Option<HeapBlockBuilder>,
     /// Consume sites left unpaid at the last yield.
     debt: i64,
-}
-
-/// The default-array and growth behavior of erts `ErtsEStack`.
-///
-/// Port of erts/emulator/beam/global.h:306-445 and utils.c:212-237, OTP-29.1.1.
-struct ErtsEStack {
-    inline: [u64; 16],
-    len: usize,
-    spill: Option<Vec<u64>>,
-}
-
-impl ErtsEStack {
-    #[inline(always)]
-    fn new() -> Self {
-        Self {
-            inline: [0; 16],
-            len: 0,
-            spill: None,
-        }
-    }
-
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.spill.as_ref().map_or(self.len, Vec::len)
-    }
-
-    #[inline(always)]
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    #[inline(always)]
-    fn as_slice(&self) -> &[u64] {
-        self.spill.as_deref().unwrap_or(&self.inline[..self.len])
-    }
-
-    #[inline(always)]
-    fn reserve(&mut self, need: usize) {
-        if let Some(spill) = &mut self.spill {
-            let old_size = spill.capacity();
-            if old_size - spill.len() < need {
-                let new_size = if need < old_size {
-                    2 * old_size
-                } else {
-                    (need / old_size + 2) * old_size
-                };
-                let mut grown = Vec::with_capacity(new_size);
-                grown.extend_from_slice(spill);
-                *spill = grown;
-            }
-        } else if 16 - self.len < need {
-            let new_size = if need < 16 { 32 } else { (need / 16 + 2) * 16 };
-            let mut spill = Vec::with_capacity(new_size);
-            spill.extend_from_slice(&self.inline[..self.len]);
-            self.spill = Some(spill);
-        }
-    }
-
-    #[inline(always)]
-    fn push(&mut self, value: u64) {
-        self.reserve(1);
-        if let Some(spill) = &mut self.spill {
-            spill.push(value);
-        } else {
-            self.inline[self.len] = value;
-            self.len += 1;
-        }
-    }
-
-    #[inline(always)]
-    fn push2(&mut self, first: u64, second: u64) {
-        self.reserve(2);
-        if let Some(spill) = &mut self.spill {
-            spill.push(first);
-            spill.push(second);
-        } else {
-            self.inline[self.len] = first;
-            self.inline[self.len + 1] = second;
-            self.len += 2;
-        }
-    }
-
-    #[inline(always)]
-    fn pop(&mut self) -> Option<u64> {
-        if let Some(spill) = &mut self.spill {
-            spill.pop()
-        } else if self.len == 0 {
-            None
-        } else {
-            self.len -= 1;
-            Some(self.inline[self.len])
-        }
-    }
-
-    #[inline(always)]
-    fn truncate(&mut self, len: usize) {
-        if let Some(spill) = &mut self.spill {
-            spill.truncate(len);
-        } else {
-            self.len = len;
-        }
-    }
 }
 
 impl Chunked {
@@ -946,39 +847,38 @@ impl Chunked {
             sz: 0,
             elems: 0,
             res: Term::NIL,
-            stack: ErtsEStack::new(),
+            stack: ErtsSavedEStack::new(),
             pending: None,
             debt: 0,
         }
     }
 
-    fn collision_node<H: HeapAlloc + ?Sized>(
-        heap: &mut H,
+    fn collision_node(
+        factory: &mut HeapFactory,
+        heap: &mut ProcessHeap,
         level_hash: u64,
-        dc: usize,
+        depth: usize,
         res: Term,
     ) -> Result<Term, TermError> {
-        let mut builder = TermBuilder::new(heap).reserve_boxed_words(2, HALLOC_EXTRA)?;
-        builder.write_words(&[node_bitmap_header(1 << maskval(level_hash, dc)), res.bits()])?;
-        builder.finish()
+        produce_node(
+            factory,
+            heap,
+            HALLOC_EXTRA,
+            &[
+                node_bitmap_header(1 << maskval(level_hash, depth)),
+                res.bits(),
+            ],
+        )
     }
 
-    fn pop(&mut self) -> u64 {
-        self.stack.pop().expect("HAMT build stack")
-    }
-
-    #[inline(always)]
-    fn push2(&mut self, first: u64, second: u64) {
-        self.stack.push2(first, second);
-    }
-
-    #[inline(always)]
-    fn run_simple_elements<H: HeapAlloc + ?Sized>(
+    fn run_simple_elements(
         &mut self,
         hxns: &[HxNode],
         reds: &mut i64,
         paid_first: bool,
-        heap: &mut H,
+        heap: &mut ProcessHeap,
+        factory: &mut HeapFactory,
+        stack: &mut ErtsEStack<'_, u64, 16>,
     ) -> Result<(), TermError> {
         let mut elems = self.elems;
         let mut ix = self.ix;
@@ -1014,7 +914,7 @@ impl Chunked {
             }
             paid = false;
 
-            let hdr = self.pop();
+            let hdr = stack.pop();
             ix += hxnode_word(hxns, ix, 1) as usize;
             let skip = hxnode_word(hxns, ix, 1) as usize;
             let vn = hxnode_word(hxns, ix + skip, 0);
@@ -1042,7 +942,7 @@ impl Chunked {
                         *reds = remaining_reds;
                         return Ok(());
                     }
-                    res = Self::collision_node(heap, v, dc, res)?;
+                    res = Self::collision_node(factory, heap, v, dc, res)?;
                     dc -= 1;
                 }
             }
@@ -1064,15 +964,15 @@ impl Chunked {
                         return Ok(());
                     }
                     let slot = maskval(v, d);
-                    self.stack.push(hdr | (1 << slot));
+                    stack.push(hdr | (1 << slot));
                     d += 1;
                     hdr = 0;
                 }
                 let slot = maskval(v, d);
-                self.push2(res.bits(), 1 << slot);
+                stack.push2(res.bits(), 1 << slot);
             } else if d == dn {
                 let bp = 1 << maskval(v, d);
-                self.push2(res.bits(), hdr | bp);
+                stack.push2(res.bits(), hdr | bp);
             } else {
                 while dn != d {
                     if consume(&mut remaining_reds, &mut self.debt, LOOP_DEPTH_2) {
@@ -1092,15 +992,14 @@ impl Chunked {
                     let slot = maskval(v, d);
                     hdr |= 1 << slot;
                     let mut sz = (hdr as u16).count_ones() as usize;
-                    let mut builder =
-                        TermBuilder::new(heap).reserve_boxed_words(sz + 1, HALLOC_EXTRA)?;
+                    let mut builder = factory.produce_boxed_words(heap, sz + 1, HALLOC_EXTRA);
                     builder.write_words(&[node_bitmap_header(hdr), res.bits()])?;
                     sz -= 1;
                     if sz != 0 && remaining_reds > LOOP_DEPTH_3 {
                         let count = sz.min(((remaining_reds - 1) / LOOP_DEPTH_3) as usize);
-                        let stack_start = self.stack.len() - count;
-                        builder.write_term_bits_reversed(&self.stack.as_slice()[stack_start..])?;
-                        self.stack.truncate(stack_start);
+                        let stack_start = stack.len() - count;
+                        builder.write_term_bits_reversed(&stack.as_slice()[stack_start..])?;
+                        stack.truncate(stack_start);
                         sz -= count;
                         remaining_reds -= count as i64 * LOOP_DEPTH_3;
                     }
@@ -1123,10 +1022,10 @@ impl Chunked {
                         return Ok(());
                     }
                     res = builder.finish()?;
-                    hdr = self.pop();
+                    hdr = stack.pop();
                     d -= 1;
                 }
-                self.push2(res.bits(), hdr);
+                stack.push2(res.bits(), hdr);
             }
             vp = v;
             v = vn;
@@ -1134,11 +1033,33 @@ impl Chunked {
         }
     }
 
-    fn step<H: HeapAlloc + ?Sized>(
+    fn step(
         &mut self,
         hxns: &[HxNode],
         reds: &mut i64,
-        heap: &mut H,
+        heap: &mut ProcessHeap,
+        factory: &mut HeapFactory,
+    ) -> Result<Option<Term>, TermError> {
+        // erl_map.c:940-959, OTP-29.1.1: use the default array until it grows or a
+        // YCF yield needs it to survive this stack frame.
+        let mut default = [MaybeUninit::uninit(); 16];
+        let mut stack = ErtsEStack::new(&mut default);
+        stack.change_allocator(ErtsAlcType::MAP_TRAP);
+        stack.restore(&mut self.stack);
+        let result = self.run(hxns, reds, heap, factory, &mut stack);
+        if matches!(result, Ok(None)) {
+            stack.save(&mut self.stack);
+        }
+        result
+    }
+
+    fn run(
+        &mut self,
+        hxns: &[HxNode],
+        reds: &mut i64,
+        heap: &mut ProcessHeap,
+        factory: &mut HeapFactory,
+        stack: &mut ErtsEStack<'_, u64, 16>,
     ) -> Result<Option<Term>, TermError> {
         use ChunkPhase as C;
         let max_level = HAMT_MAX_LEVEL;
@@ -1183,19 +1104,21 @@ impl Chunked {
                         chunk_tick!(1, C::OneBody);
                     }
                     let slot = maskval(self.v, 0);
-                    let root = produce_words(
+                    let root = produce_node(
+                        factory,
                         heap,
+                        0,
                         &[
                             head_bitmap_header(1 << slot),
                             self.size as u64,
                             self.res.bits(),
                         ],
-                    );
+                    )?;
                     *reds = remaining_reds;
                     return Ok(Some(root));
                 }
                 C::OneBody => {
-                    self.res = Self::collision_node(heap, self.v, self.d, self.res)?;
+                    self.res = Self::collision_node(factory, heap, self.v, self.d, self.res)?;
                     self.d -= 1;
                     phase = C::OneTest;
                 }
@@ -1206,7 +1129,7 @@ impl Chunked {
                     phase = C::AfterL1;
                 }
                 C::L1Body => {
-                    self.stack.push(1 << self.slot);
+                    stack.push(1 << self.slot);
                     self.d += 1;
                     self.slot = maskval(self.vp, self.d);
                     phase = C::L1Test;
@@ -1227,18 +1150,25 @@ impl Chunked {
                     phase = C::PushFirst;
                 }
                 C::L2Body => {
-                    self.res = Self::collision_node(heap, self.vp, self.dc, self.res)?;
+                    self.res = Self::collision_node(factory, heap, self.vp, self.dc, self.res)?;
                     self.dc -= 1;
                     phase = C::L2Test;
                 }
                 C::PushFirst => {
-                    self.push2(self.res.bits(), 1 << self.slot);
+                    stack.push2(self.res.bits(), 1 << self.slot);
                     // Remove first and last elements.
                     self.elems = self.n - 2;
                     phase = C::ElemsTest;
                 }
                 C::ElemsTest => {
-                    self.run_simple_elements(hxns, &mut remaining_reds, false, heap)?;
+                    self.run_simple_elements(
+                        hxns,
+                        &mut remaining_reds,
+                        false,
+                        heap,
+                        factory,
+                        stack,
+                    )?;
                     phase = self.ph;
                     // run_simple_elements stops at a yield with the budget spent.
                     if remaining_reds <= 0 {
@@ -1247,7 +1177,14 @@ impl Chunked {
                     }
                 }
                 C::ElemsBody => {
-                    self.run_simple_elements(hxns, &mut remaining_reds, true, heap)?;
+                    self.run_simple_elements(
+                        hxns,
+                        &mut remaining_reds,
+                        true,
+                        heap,
+                        factory,
+                        stack,
+                    )?;
                     phase = self.ph;
                     // run_simple_elements stops at a yield with the budget spent.
                     if remaining_reds <= 0 {
@@ -1262,7 +1199,7 @@ impl Chunked {
                     phase = C::Branch;
                 }
                 C::L4Body => {
-                    self.res = Self::collision_node(heap, self.v, self.dc, self.res)?;
+                    self.res = Self::collision_node(factory, heap, self.v, self.dc, self.res)?;
                     self.dc -= 1;
                     phase = C::L4Test;
                 }
@@ -1273,7 +1210,7 @@ impl Chunked {
                     } else if self.d == self.dn {
                         // No collisions at all.
                         let bp = 1 << maskval(self.v, self.d);
-                        self.push2(self.res.bits(), self.hdr | bp);
+                        stack.push2(self.res.bits(), self.hdr | bp);
                         phase = C::ElemEnd;
                     } else {
                         // A drop: build nodes and subtree.
@@ -1285,12 +1222,12 @@ impl Chunked {
                         chunk_tick!(LOOP_DEPTH_2, C::L5Body);
                     }
                     self.slot = maskval(self.v, self.d);
-                    self.push2(self.res.bits(), 1 << self.slot);
+                    stack.push2(self.res.bits(), 1 << self.slot);
                     phase = C::ElemEnd;
                 }
                 C::L5Body => {
                     self.slot = maskval(self.v, self.d);
-                    self.stack.push(self.hdr | (1 << self.slot));
+                    stack.push(self.hdr | (1 << self.slot));
                     self.d += 1;
                     self.hdr = 0;
                     phase = C::L5Test;
@@ -1299,7 +1236,7 @@ impl Chunked {
                     if self.dn != self.d {
                         chunk_tick!(LOOP_DEPTH_2, C::L6Body);
                     }
-                    self.push2(self.res.bits(), self.hdr);
+                    stack.push2(self.res.bits(), self.hdr);
                     phase = C::ElemEnd;
                 }
                 C::L6Body => {
@@ -1308,8 +1245,7 @@ impl Chunked {
                     // collisions.
                     self.hdr |= 1 << self.slot;
                     self.sz = (self.hdr as u16).count_ones() as usize;
-                    let mut builder =
-                        TermBuilder::new(heap).reserve_boxed_words(self.sz + 1, HALLOC_EXTRA)?;
+                    let mut builder = factory.produce_boxed_words(heap, self.sz + 1, HALLOC_EXTRA);
                     builder.write_words(&[node_bitmap_header(self.hdr), self.res.bits()])?;
                     self.pending = Some(builder);
                     self.sz -= 1;
@@ -1318,12 +1254,12 @@ impl Chunked {
                 C::L7Test => {
                     if self.sz != 0 && remaining_reds > LOOP_DEPTH_3 {
                         let count = self.sz.min(((remaining_reds - 1) / LOOP_DEPTH_3) as usize);
-                        let stack_start = self.stack.len() - count;
+                        let stack_start = stack.len() - count;
                         self.pending
                             .as_mut()
                             .expect("bitmap node allocation")
-                            .write_term_bits_reversed(&self.stack.as_slice()[stack_start..])?;
-                        self.stack.truncate(stack_start);
+                            .write_term_bits_reversed(&stack.as_slice()[stack_start..])?;
+                        stack.truncate(stack_start);
                         self.sz -= count;
                         remaining_reds -= count as i64 * LOOP_DEPTH_3;
                     }
@@ -1339,7 +1275,7 @@ impl Chunked {
                     phase = C::L6End;
                 }
                 C::L7Body => {
-                    let word = self.pop();
+                    let word = stack.pop();
                     self.pending
                         .as_mut()
                         .expect("bitmap node allocation")
@@ -1353,7 +1289,7 @@ impl Chunked {
                         .expect("bitmap node allocation")
                         .finish()?;
                     // Pop the next hdr; it is pushed back if it is not needed.
-                    self.hdr = self.pop();
+                    self.hdr = stack.pop();
                     self.d -= 1;
                     phase = C::L6Test;
                 }
@@ -1381,12 +1317,12 @@ impl Chunked {
                     phase = C::AfterL8;
                 }
                 C::L8Body => {
-                    self.res = Self::collision_node(heap, self.v, self.dc, self.res)?;
+                    self.res = Self::collision_node(factory, heap, self.v, self.dc, self.res)?;
                     self.dc -= 1;
                     phase = C::L8Test;
                 }
                 C::AfterL8 => {
-                    self.hdr = self.pop();
+                    self.hdr = stack.pop();
                     phase = C::L9Test;
                 }
                 C::L9Test => {
@@ -1399,8 +1335,7 @@ impl Chunked {
                     self.slot = maskval(self.v, self.dn);
                     self.hdr |= 1 << self.slot;
                     self.sz = (self.hdr as u16).count_ones() as usize;
-                    let mut builder =
-                        TermBuilder::new(heap).reserve_boxed_words(self.sz + 1, HALLOC_EXTRA)?;
+                    let mut builder = factory.produce_boxed_words(heap, self.sz + 1, HALLOC_EXTRA);
                     builder.write_words(&[node_bitmap_header(self.hdr), self.res.bits()])?;
                     self.pending = Some(builder);
                     self.sz -= 1;
@@ -1409,12 +1344,12 @@ impl Chunked {
                 C::L10Test => {
                     if self.sz != 0 && remaining_reds > LOOP_DEPTH_2 {
                         let count = self.sz.min(((remaining_reds - 1) / LOOP_DEPTH_2) as usize);
-                        let stack_start = self.stack.len() - count;
+                        let stack_start = stack.len() - count;
                         self.pending
                             .as_mut()
                             .expect("bitmap node allocation")
-                            .write_term_bits_reversed(&self.stack.as_slice()[stack_start..])?;
-                        self.stack.truncate(stack_start);
+                            .write_term_bits_reversed(&stack.as_slice()[stack_start..])?;
+                        stack.truncate(stack_start);
                         self.sz -= count;
                         remaining_reds -= count as i64 * LOOP_DEPTH_2;
                     }
@@ -1429,7 +1364,7 @@ impl Chunked {
                     phase = C::L9End;
                 }
                 C::L10Body => {
-                    let word = self.pop();
+                    let word = stack.pop();
                     self.pending
                         .as_mut()
                         .expect("bitmap node allocation")
@@ -1442,7 +1377,7 @@ impl Chunked {
                         .take()
                         .expect("bitmap node allocation")
                         .finish()?;
-                    self.hdr = self.pop();
+                    self.hdr = stack.pop();
                     self.dn -= 1;
                     phase = C::L9Test;
                 }
@@ -1451,7 +1386,7 @@ impl Chunked {
                     self.slot = maskval(self.v, self.dn);
                     self.hdr |= 1 << self.slot;
                     self.sz = (self.hdr as u16).count_ones() as usize;
-                    let mut builder = TermBuilder::new(heap).reserve_boxed_words(self.sz + 2, 0)?;
+                    let mut builder = factory.produce_boxed_words(heap, self.sz + 2, 0);
                     builder.write_words(&[
                         if self.hdr == 0xffff {
                             HEAD_ARRAY_HEADER
@@ -1468,12 +1403,12 @@ impl Chunked {
                 C::L11Test => {
                     if self.sz != 0 && remaining_reds > 1 {
                         let count = self.sz.min((remaining_reds - 1) as usize);
-                        let stack_start = self.stack.len() - count;
+                        let stack_start = stack.len() - count;
                         self.pending
                             .as_mut()
                             .expect("map head allocation")
-                            .write_term_bits_reversed(&self.stack.as_slice()[stack_start..])?;
-                        self.stack.truncate(stack_start);
+                            .write_term_bits_reversed(&stack.as_slice()[stack_start..])?;
+                        stack.truncate(stack_start);
                         self.sz -= count;
                         remaining_reds -= count as i64;
                     }
@@ -1488,7 +1423,7 @@ impl Chunked {
                     phase = C::RootEnd;
                 }
                 C::L11Body => {
-                    let word = self.pop();
+                    let word = stack.pop();
                     self.pending
                         .as_mut()
                         .expect("map head allocation")
@@ -1497,7 +1432,7 @@ impl Chunked {
                 }
                 C::RootEnd => {
                     let root = self.pending.take().expect("map head allocation").finish()?;
-                    debug_assert!(self.stack.is_empty());
+                    debug_assert!(stack.is_empty());
                     *reds = remaining_reds;
                     return Ok(Some(root));
                 }
@@ -1512,21 +1447,36 @@ enum Stage {
     Chunked(Chunked),
 }
 
+// Node allocation and immediate fill in erl_map.c:844-848 and :969-981, OTP-29.1.1.
+fn produce_node(
+    factory: &mut HeapFactory,
+    heap: &mut ProcessHeap,
+    extra: usize,
+    words: &[u64],
+) -> Result<Term, TermError> {
+    let mut node = factory.produce_boxed_words(heap, words.len(), extra);
+    node.write_words(words)?;
+    node.finish()
+}
+
 /// Yielding `hashmap_from_unsorted_array`: sort, compact, annotate collisions, chunk.
 ///
 /// Port of erts/emulator/beam/erl_map.c:774-1158 as transformed by YCF, OTP-29.1.1. All four
 /// functions are `-f` (automatic) yielders and cost nothing for the calls between them.
 pub struct HashmapBuild {
-    hxns: Vec<HxNode>,
+    hxns: crate::raw::HxNodeArray,
+    factory: HeapFactory,
     stage: Stage,
 }
 
 impl HashmapBuild {
-    /// Start building from the leaf records created by [`crate::hashmap_leaves_hashed`].
-    pub fn new(hxns: Vec<HxNode>) -> Self {
+    /// Start building from the leaf records using the process heap factory.
+    // Port of erl_map.c:534-536 (`erts_factory_proc_init`), OTP-29.1.1.
+    pub fn new(hxns: crate::raw::HxNodeArray, heap: &mut ProcessHeap) -> Self {
         assert!(!hxns.is_empty());
         Self {
             hxns,
+            factory: HeapFactory::proc_init(heap),
             stage: Stage::Unsorted(Unsorted {
                 ph: UnsortedPhase::Sort1,
                 sort: None,
@@ -1541,13 +1491,13 @@ impl HashmapBuild {
 
     /// Run with `reds` reductions of budget left (the `ycf_nr_of_reductions` counter, which
     /// may end up negative). Returns the map once complete, `None` after a yield.
-    pub fn step<H: HeapAlloc + ?Sized>(
+    pub fn step(
         &mut self,
         reds: &mut i64,
-        heap: &mut H,
+        heap: &mut ProcessHeap,
         random: &mut impl FnMut() -> u32,
     ) -> Result<Option<Term>, TermError> {
-        loop {
+        let root = loop {
             match &mut self.stage {
                 Stage::Unsorted(unsorted) => match unsorted.step(&mut self.hxns, reds, random) {
                     UnsortedOut::Yield => return Ok(None),
@@ -1559,22 +1509,33 @@ impl HashmapBuild {
                         // One item, either because n was 1 or because every key repeats. The
                         // swizzled hash keeps the root slot in its top nibble.
                         let slot = self.hxns[0].hx >> ((HAMT_MAX_LEVEL - 1) * 4);
-                        return Ok(Some(produce_words(
+                        break produce_node(
+                            &mut self.factory,
                             heap,
+                            0,
                             &[head_bitmap_header(1 << slot), 1, self.hxns[0].val.bits()],
-                        )));
+                        )?;
                     }
                 },
-                Stage::SortedUnique(sorted) => match sorted.step(&mut self.hxns, reds, heap)? {
-                    None => return Ok(None),
-                    Some(elems) => {
-                        let size = self.hxns.len();
-                        self.stage = Stage::Chunked(Chunked::new(elems, size));
+                Stage::SortedUnique(sorted) => {
+                    match sorted.step(&mut self.hxns, reds, heap, &mut self.factory)? {
+                        None => return Ok(None),
+                        Some(elems) => {
+                            let size = self.hxns.len();
+                            self.stage = Stage::Chunked(Chunked::new(elems, size));
+                        }
                     }
-                },
-                Stage::Chunked(chunked) => return chunked.step(&self.hxns, reds, heap),
+                }
+                Stage::Chunked(chunked) => {
+                    let Some(map) = chunked.step(&self.hxns, reds, heap, &mut self.factory)? else {
+                        return Ok(None);
+                    };
+                    break map;
+                }
             }
-        }
+        };
+        self.factory.close(heap);
+        Ok(Some(root))
     }
 }
 

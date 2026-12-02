@@ -11,6 +11,7 @@ use common::{
 
 #[test]
 fn bignum_multiplication_matches_otp_across_dispatch_paths() {
+    arinsal_difftest::start_test_allocators();
     let Ok(reference) = RefErl::shared() else {
         eprintln!("Skipping bignum multiplication differential: erl is unavailable");
         return;

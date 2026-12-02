@@ -7,7 +7,8 @@ use arinsal_difftest::{CallResult, RefErl};
 
 const SOURCE: &str = r#"
 -module(link_exit_race).
--export([reply_then_exit/0, dead_link/0, behind_kill/0, monitors_at_exit/0]).
+-export([reply_then_exit/0, dead_link/0, behind_kill/0, monitors_at_exit/0,
+         process_info_at_exit/0]).
 
 %% Link right after the target replied and started to exit (the wait_finish pattern).
 reply_then_exit() ->
@@ -63,6 +64,18 @@ monitors_at_exit() ->
     AfterReason = receive {'DOWN', After, process, P, R2} -> R2 end,
     {BeforeReason, AfterReason, process_info(P)}.
 
+%% A process_info signal queued behind a kill replies to both receiver queue modes.
+process_info_at_exit() ->
+    [begin
+         process_flag(message_queue_data, Mode),
+         Results = [begin
+                        P = spawn(fun() -> receive after infinity -> ok end end),
+                        true = exit(P, kill),
+                        process_info(P, [status, message_queue_len])
+                    end || _ <- lists:seq(1, 200)],
+         {Mode, lists:usort(Results)}
+     end || Mode <- [on_heap, off_heap]].
+
 links() -> element(2, process_info(self(), links)).
 
 flush_exits() ->
@@ -86,6 +99,7 @@ fn link_to_exiting_process_matches_otp_29() {
         "dead_link",
         "behind_kill",
         "monitors_at_exit",
+        "process_info_at_exit",
     ] {
         let expected = reference.call("link_exit_race", function, &[]);
         let mut vm = crate::common::node();

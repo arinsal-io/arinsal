@@ -19,6 +19,8 @@ f4(N) -> element(2 + (N band 1), {a, b, c, d}).
 f5(N) when is_integer(N), N > 0, N < 4 -> element(N, {a, b, c, d}).
 f6(N) when is_integer(N) -> element(N, {a}).
 
+replace(I, T, V) -> setelement(I, T, V).
+
 r(F) ->
     try F() of
         V -> {ok, V}
@@ -35,8 +37,10 @@ run(_) ->
      [f4(I) || I <- [0, 1, 2]],
      [r(fun() -> f5(I) end) || I <- [1, 2, 3, 0, 4]],
      [r(fun() -> f6(I) end) || I <- [1, 2, 0, Big]],
-     [r(fun() -> setelement(I, T, x) end) || I <- [1, 5, 40, 0, 41, -1, a, Big]],
+     [r(fun() -> replace(I, T, x) end)
+      || I <- [1, 5, 40, 0, 41, -1, -(1 bsl 59), (1 bsl 59) - 1, a, Big, -Big]],
      [r(fun() -> setelement(1, X, x) end) || X <- [{}, [], a, <<1>>]],
+     {T, replace(40, T, {nested, [a, b]})},
      [setelement(1, {1}, {y}), setelement(2, {1, 2}, z)],
      [begin X = setelement(2, {1, 2, 3}, I), erlang:garbage_collect(), X end
       || I <- lists:seq(1, 100000), I rem 20000 =:= 0]].

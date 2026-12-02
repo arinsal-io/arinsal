@@ -22,8 +22,8 @@ mod merge;
 mod raw;
 pub use merge::{
     HashmapFromPairs, HashmapMergeContext, HashmapMergePStack, MAP_MERGE_LOOP_FACTOR,
-    flatmap_merge, from_keys, from_list, from_small_pairs, hashmap_merge, hashmap_merge_walk,
-    map_merge_mixed_hashmap, merge,
+    flatmap_if_small, flatmap_merge, from_keys, from_list, from_small_pairs, hashmap_merge,
+    hashmap_merge_walk, map_merge_mixed_hashmap, merge,
 };
 pub use raw::update;
 
@@ -182,29 +182,21 @@ fn is_atom_bits(word: u64) -> bool {
 // :238-260 (erts_cmp immediate fast paths), OTP-29.1.1.
 #[inline(always)]
 fn key_cmp(a: Term, b: Term) -> Ordering {
+    cmp_flatmap_keys(a, b).cmp(&0)
+}
+
+// Port of erts/emulator/beam/erl_utils.h:238-271 (erts_cmp_flatmap_keys), OTP-29.1.1.
+#[inline(always)]
+fn cmp_flatmap_keys(a: Term, b: Term) -> i64 {
     let a_word = a.tagged_word();
     let b_word = b.tagged_word();
-    if a_word & 0x0f == 0x0f && b_word & 0x0f == 0x0f {
-        return (a_word as i64).cmp(&(b_word as i64));
-    }
     if is_atom_bits(a_word) && is_atom_bits(b_word) {
-        return a_word.cmp(&b_word);
+        return a_word.wrapping_sub(b_word) as i64;
     }
-    if a.is_immed() && b.is_immed() {
-        let a_kind = a.classify();
-        let b_kind = b.classify();
-        let kind_order = a_kind.cmp(&b_kind);
-        if kind_order != Ordering::Equal {
-            return kind_order;
-        }
-        return match a_kind {
-            TermKind::Number | TermKind::Atom => unreachable!("simple immediates use word paths"),
-            // Ports and pids compare their immediate identities; this path never
-            // dereferences a boxed header.
-            _ => cmp_exact(a, b),
-        };
+    if (a_word & b_word & 0x0f) == 0x0f {
+        return ((a_word as i64) >> 4) - ((b_word as i64) >> 4);
     }
-    cmp_exact(a, b)
+    cmp_exact(a, b) as i64
 }
 
 /// Flatmap key order (atoms by atom index), as erts `CMP_TERM` for flatmap keys.

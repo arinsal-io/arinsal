@@ -1,6 +1,7 @@
 use arinsal_arith as arith;
 use arinsal_term::{Term, VecHeap};
 use arinsal_term_test_symbols as _;
+use similar_asserts::assert_eq;
 use std::collections::BTreeMap;
 
 type RenderedFixture = (usize, bool, String);
@@ -45,6 +46,7 @@ fn list_bytes(mut list: Term) -> Vec<u8> {
 
 #[test]
 fn arithmetic_matches_otp_4096_digit_fixtures() {
+    arinsal_difftest::start_test_allocators();
     let (expected, _) = fixtures();
     let a_text = "9".repeat(4096);
     let b_text = "7".repeat(2048);
@@ -78,6 +80,7 @@ fn arithmetic_matches_otp_4096_digit_fixtures() {
 
 #[test]
 fn integer_text_matches_otp_all_bases_through_4096_digits() {
+    arinsal_difftest::start_test_allocators();
     let (_, rendered) = fixtures();
     let positive = "9".repeat(4096);
     let negative = format!("-{positive}");

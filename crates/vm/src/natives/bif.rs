@@ -23,9 +23,11 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_sched::{Pid, RunCtx};
 use arinsal_term::message::sigtag;
 use arinsal_term::{
-    AtomEncoding, AtomError, Term, TermBuilder, TermKind, atoms, cmp_exact, global_atoms, phash,
+    AtomEncoding, AtomError, Term, TermBuilder, TermKind, atoms, cmp_exact, global_atoms, make_hash,
 };
 use std::cmp::Ordering;
+
+mod raw;
 
 pub(crate) fn badarg() -> VmError {
     VmError::Trap(crate::exceptions::Trap::error(Term::atom(atoms::BADARG)))
@@ -270,14 +272,18 @@ pub(crate) fn bif_system_limit(c_p: *mut ProcessHeader) -> u64 {
 /// `BUMP_REDS(p, gc)`: FCALLS goes down by `gc`, never below zero, or below `-CONTEXT_REDS`
 /// while the process saves calls (FCALLS then counts up from `-CONTEXT_REDS`).
 // Port of erts/emulator/beam/bif.h (BUMP_REDS), OTP-29.1.1.
-pub(crate) fn bump_reds(process: &mut Process, gc: i32) {
-    let fcalls = process.heap.abi.fcalls.saturating_sub(gc);
-    process.heap.abi.fcalls = if fcalls >= 0 {
-        fcalls
-    } else if !crate::trace::saves_calls(&process.psd) {
+pub(crate) fn bump_reds(
+    fcalls: &mut i32,
+    psd: &std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
+    gc: i32,
+) {
+    let remaining = fcalls.saturating_sub(gc);
+    *fcalls = if remaining >= 0 {
+        remaining
+    } else if !crate::trace::saves_calls(psd) {
         0
     } else {
-        fcalls.max(-crate::process::CONTEXT_REDS)
+        remaining.max(-crate::process::CONTEXT_REDS)
     };
 }
 
@@ -293,7 +299,7 @@ pub(crate) extern "C" fn bump_reductions_1(c_p: *mut ProcessHeader, reg: *mut u6
     };
     // `reds > CONTEXT_REDS` is capped; BIF_RET2 bumps after the cap.
     let reds = reds.min(i64::from(crate::process::CONTEXT_REDS)) as i32;
-    bump_reds(process, reds);
+    bump_reds(&mut process.heap.abi.fcalls, &process.psd, reds);
     crate::native_hooks::raw(Term::atom(atoms::TRUE))
 }
 
@@ -1576,7 +1582,12 @@ fn link_node_create(
     node.set_priority(priority);
     match (before, priority) {
         (false, true) => process.prio_item_added(crate::receive::PrioItemType::Link),
-        (true, false) => process.prio_item_deleted(crate::receive::PrioItemType::Link),
+        (true, false) => Process::prio_item_deleted(
+            &mut process.inbox,
+            &mut process.psd,
+            &mut process.heap.abi.sig_qs.recv_mrk_blk,
+            crate::receive::PrioItemType::Link,
+        ),
         _ => {}
     }
     send
@@ -1656,32 +1667,34 @@ fn unlink_local_pid(
     // `erts_proc_sched_data(c_p)`: the scheduler data the signal send needs, taken before the
     // link node is held (erts keeps `ilnk` as a pointer across the send).
     let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-        // erts_link_tree_lookup; a link already unlinking sends nothing.
-        let Some(mut node) = process.links.get_mut(pid.into()) else {
-            return;
-        };
-        if node.view().unlinking() != 0 {
-            return;
-        }
-        // erts_proc_sig_send_unlink: erts_proc_sig_make_unlink_op takes `c_p->uniq++`.
-        let id = crate::process::erts_proc_sig_new_unlink_id(&mut process.heap.abi.uniq);
-        let op = crate::monitor_link::UnlinkOp::new(me.into(), id)
-            .into_signal::<MonitorInfo, OriginMonitor, arinsal_sched::Event<Message>>(false);
-        let sent =
-            arinsal_sched::erts_proc_sig_send_signal_node(esdp, me, pid, op, sigtag::OP_UNLINK)
-                .is_ok();
-        // unlink_clear_prio, then `ilnk->unlinking = id`, or the link deleted when the target
-        // is gone (erts_proc_sig_send_unlink returned 0).
-        let prio = node.view().is_priority();
-        if sent {
-            node.set_unlinking(id);
-            node.set_priority(false);
-        } else {
-            process.links.remove(pid.into());
-        }
-        if prio {
-            process.prio_item_deleted(crate::receive::PrioItemType::Link);
-        }
+        // `erts_link_tree_lookup`; keep its node until the send determines whether to
+        // mark it unlinking or pass it to `erts_link_tree_delete`.
+        process.links.delete_if(pid.into(), |mut node| {
+            if node.view().unlinking() != 0 {
+                return false;
+            }
+            // erts_proc_sig_send_unlink: erts_proc_sig_make_unlink_op takes `c_p->uniq++`.
+            let id = crate::process::erts_proc_sig_new_unlink_id(&mut process.heap.abi.uniq);
+            let op = crate::monitor_link::UnlinkOp::new(me.into(), id)
+                .into_signal::<MonitorInfo, OriginMonitor, arinsal_sched::Event<Message>>(false);
+            let sent =
+                arinsal_sched::erts_proc_sig_send_signal_node(esdp, me, pid, op, sigtag::OP_UNLINK)
+                    .is_ok();
+            // `unlink_clear_prio` precedes either update to the link tree.
+            if node.view().is_priority() {
+                node.set_priority(false);
+                Process::prio_item_deleted(
+                    &mut process.inbox,
+                    &mut process.psd,
+                    &mut process.heap.abi.sig_qs.recv_mrk_blk,
+                    crate::receive::PrioItemType::Link,
+                );
+            }
+            if sent {
+                node.set_unlinking(id);
+            }
+            !sent
+        });
     });
     if result.is_none() {
         return bif_ret(
@@ -2147,18 +2160,20 @@ pub(crate) extern "C" fn tuple_size_1(c_p: *mut ProcessHeader, reg: *mut u64, _i
 /// element.
 // Port of erts/emulator/beam/bif.c:2976-3000 (setelement_3), OTP-29.1.1.
 pub(crate) extern "C" fn setelement_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
-    let [index, tuple, value] = bif_args::<3>(reg);
-    let Some((ix, source)) = index
-        .as_small()
-        .zip(arinsal_term::raw::Tuple::try_from(tuple).ok())
-        .filter(|(ix, source)| *ix >= 1 && *ix as usize <= source.arity())
-    else {
-        return bif_badarg(c_p);
-    };
-    crate::native_hooks::raw(process.heap.setelement(source, ix as usize, value))
+    let process = crate::raw::beam_common_ffi::process_mut(c_p);
+    let [index, tuple] = bif_args::<2>(reg);
+    if let Some(index) = index.as_small()
+        && let Ok(source) = arinsal_term::raw::Tuple::try_from(tuple)
+    {
+        let ix = index as usize;
+        let size = source.arity() + 1;
+        if ix != 0 && ix < size {
+            let hp = process.heap.alloc_halloc(size);
+            return raw::copy_setelement(hp, source, size, ix, reg);
+        }
+    }
+    process.heap.abi.exc.freason = arinsal_term::exc::EXC_BADARG;
+    arinsal_term::THE_NON_VALUE
 }
 
 /// `BIF_P->fvalue = BIF_ARG_1; BIF_ERROR(BIF_P, freason)`.
@@ -2362,20 +2377,35 @@ fn atom_from_list(c_p: *mut ProcessHeader, reg: *mut u64, existing: bool) -> u64
 /// `erlang:phash/2`.
 // Port of erts/emulator/beam/bif.c (phash_2), OTP-29.1.1.
 pub(crate) extern "C" fn phash_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
     let [term, range_term] = bif_args::<2>(reg);
-    let Some(range) = crate::natives::raw::integer(range_term).and_then(|n| n.to_u64()) else {
-        return bif_badarg(c_p);
+    let range = if arinsal_arith::big::term_equals_2pow32(range_term) {
+        0
+    } else {
+        let Some(range) = arinsal_arith::big::term_to_uint(range_term) else {
+            return bif_badarg(c_p);
+        };
+        if range >> 32 != 0 || range == 0 {
+            return bif_badarg(c_p);
+        }
+        range as u32
     };
-    let Some(value) = phash(term, range) else {
-        return bif_badarg(c_p);
+
+    let hash = make_hash(term);
+    let final_hash = if range != 0 {
+        1 + hash % range
+    } else {
+        let value = hash.wrapping_add(1);
+        if value == 0 {
+            return crate::erl_arith::erts_mixed_plus(
+                c_p,
+                Term::make_small(i64::from(hash)).tagged_word(),
+                Term::make_small(1).tagged_word(),
+            );
+        }
+        value
     };
-    crate::native_hooks::raw(
-        TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-            .int_from_u64(value),
-    )
+    // `erts_make_integer`: the 32-bit result fits the small tag on both supported targets.
+    Term::make_small(i64::from(final_hash)).tagged_word()
 }
 
 /// `erts_internal:cmp_term/2`.

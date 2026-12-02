@@ -165,11 +165,13 @@ pub fn sub<H: HeapAlloc + ?Sized>(x: Term, y: Term, heap: &mut H) -> ArithResult
 /// Multiply two integer terms using OTP's bignum digit representation.
 // Port of erts/emulator/beam/big.c (small_times / big_times), OTP-29.1.1.
 pub fn mul<H: HeapAlloc + ?Sized>(x: Term, y: Term, heap: &mut H) -> ArithResult {
-    match (x.as_small(), y.as_small()) {
-        (Some(x), Some(y)) => raw::small_times(x, y, heap),
-        _ => raw::times(x, y, heap),
+    if !super::is_integer(x) || !super::is_integer(y) {
+        return Err(ArithError::Badarith);
     }
+    super::mul(x, y, heap)
 }
+
+pub(crate) use raw::mixed_times;
 
 /// Compute `x * y + z` in one result allocation.
 // Port of erts/emulator/beam/big.c (big_mul_add), OTP-29.1.1.
@@ -251,6 +253,26 @@ pub fn to_i128(term: Term) -> Option<i128> {
 // Port of erts/emulator/beam/big.c (term_to_Uint64), OTP-29.1.1.
 pub fn to_u64(term: Term) -> Option<u64> {
     raw::to_u64(term)
+}
+
+/// `term_to_Uint` for the one-digit unsigned word on a 64-bit build.
+// Port of erts/emulator/beam/big.c (term_to_Uint), OTP-29.1.1.
+#[inline(always)]
+pub fn term_to_uint(term: Term) -> Option<u64> {
+    if let Some(value) = term.as_small() {
+        return u64::try_from(value).ok();
+    }
+    arinsal_term::raw::with_bignum_digits(term, |digits, negative| match digits {
+        [digit] if !negative => Some(*digit),
+        _ => None,
+    })?
+}
+
+/// `term_equals_2pow32` on a 64-bit build.
+// Port of erts/emulator/beam/big.c (term_equals_2pow32), OTP-29.1.1.
+#[inline(always)]
+pub fn term_equals_2pow32(term: Term) -> bool {
+    term_to_uint(term) == Some(1_u64 << 32)
 }
 
 /// Construct an integer term from an unsigned 64-bit value.

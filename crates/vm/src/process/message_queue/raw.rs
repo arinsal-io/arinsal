@@ -31,8 +31,8 @@ pub(super) fn save_message(heap: &mut ProcessHeap, message: MessageNode) {
 }
 
 // Port of erts/emulator/beam/erl_message.c:241 (erts_cleanup_messages), OTP-29.1.1.
-pub(super) fn cleanup_saved_messages(heap: &mut ProcessHeap) {
-    let mut next: Option<MessageNodePtr> = heap.abi.msg_frag.take().map(std::ptr::NonNull::cast);
+pub(super) fn cleanup_saved_messages(msg_frag: &mut Option<std::ptr::NonNull<u8>>) {
+    let mut next: Option<MessageNodePtr> = msg_frag.take().map(std::ptr::NonNull::cast);
     while let Some(node) = next {
         // SAFETY: the process owns the entire list, which was taken from the process above.
         unsafe {

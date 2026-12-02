@@ -128,7 +128,7 @@ impl Process {
     /// message to inspect and handling more signals may make one available.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:7181-7250 (stretch_limit), OTP-29.1.1.
     pub(super) fn stretch_limit(
-        &self,
+        inbox: &MessageQueue,
         abs_lim: i32,
         limit: &mut i32,
         cont: SaveField,
@@ -138,7 +138,7 @@ impl Process {
         if abs_lim == *limit {
             return false;
         }
-        let entries = &self.inbox.entries;
+        let entries = &inbox.entries;
         let mut field = entries.save_field();
         let last = entries.last_field();
         if field == last {
@@ -300,7 +300,12 @@ impl Process {
             node_flag::STATE_ALIAS_MASK | node_flag::PRIO_ALIAS | node_flag::PRIO_ML,
         );
         if flags & node_flag::PRIO_ML != 0 {
-            self.prio_item_deleted(crate::receive::PrioItemType::Monitor);
+            Self::prio_item_deleted(
+                &mut self.inbox,
+                &mut self.psd,
+                &mut self.heap.abi.sig_qs.recv_mrk_blk,
+                crate::receive::PrioItemType::Monitor,
+            );
         }
         match flags & node_flag::TYPE_MASK {
             node_type::MONITOR_PROC => {
@@ -365,7 +370,12 @@ impl Process {
                 cnt = 50;
                 if !erts_proc_sig_decode_dist(Some(self.runtime), message, true) {
                     if prio_alias_deactivated {
-                        self.prio_item_deleted(crate::receive::PrioItemType::Alias);
+                        Self::prio_item_deleted(
+                            &mut self.inbox,
+                            &mut self.psd,
+                            &mut self.heap.abi.sig_qs.recv_mrk_blk,
+                            crate::receive::PrioItemType::Alias,
+                        );
                     }
                     return cnt;
                 }
@@ -391,7 +401,12 @@ impl Process {
         }
         // The queue stays installed until the message has been inserted.
         if prio_alias_deactivated {
-            self.prio_item_deleted(crate::receive::PrioItemType::Alias);
+            Self::prio_item_deleted(
+                &mut self.inbox,
+                &mut self.psd,
+                &mut self.heap.abi.sig_qs.recv_mrk_blk,
+                crate::receive::PrioItemType::Alias,
+            );
         }
         Self::erts_proc_notify_new_message(ctx);
         cnt

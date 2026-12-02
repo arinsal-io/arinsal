@@ -36,12 +36,6 @@ impl<'a> Cursor<'a> {
         (self.ptr as usize) - (bytes.as_slice().as_ptr() as usize)
     }
 
-    /// Move the cursor back over a tag byte it just passed.
-    #[inline(always)]
-    pub(super) fn back(&mut self, n: usize) {
-        self.ptr = self.ptr.wrapping_sub(n);
-    }
-
     #[inline(always)]
     pub(super) fn skip(&mut self, n: usize) {
         self.ptr = self.ptr.wrapping_add(n);

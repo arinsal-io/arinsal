@@ -30,30 +30,24 @@ fn run_arith(
     operation: &'static str,
     args: &[Term],
 ) -> Result<Term, u64> {
-    let (result, charge) = if operation == "*" {
-        let mut heap = ProcessHeapHandle(&mut process.heap);
-        let (result, charge) = arinsal_arith::mul_with_charge(args[0], args[1], &mut heap);
-        (result, charge)
-    } else {
-        let mut heap = ProcessHeapHandle(&mut process.heap);
-        let result = match operation {
-            "+" => arinsal_arith::add(args[0], args[1], &mut heap),
-            "-" if args.len() == 1 => arinsal_arith::neg(args[0], &mut heap),
-            "-" => arinsal_arith::sub(args[0], args[1], &mut heap),
-            "/" => arinsal_arith::fdiv(args[0], args[1], &mut heap),
-            "div" => arinsal_arith::int_div(args[0], args[1], &mut heap),
-            "rem" => arinsal_arith::rem(args[0], args[1], &mut heap),
-            "band" => arinsal_arith::band(args[0], args[1], &mut heap),
-            "bor" => arinsal_arith::bor(args[0], args[1], &mut heap),
-            "bxor" => arinsal_arith::bxor(args[0], args[1], &mut heap),
-            "bsl" => arinsal_arith::bsl(args[0], args[1], &mut heap),
-            "bsr" => arinsal_arith::bsr(args[0], args[1], &mut heap),
-            "bnot" => arinsal_arith::bnot(args[0], &mut heap),
-            "+1" => arinsal_arith::plus(args[0], &mut heap),
-            _ => unreachable!(),
-        };
-        (result, arinsal_arith::reduction_charge(operation, args))
+    let mut heap = ProcessHeapHandle(&mut process.heap);
+    let result = match operation {
+        "+" => arinsal_arith::add(args[0], args[1], &mut heap),
+        "-" if args.len() == 1 => arinsal_arith::neg(args[0], &mut heap),
+        "-" => arinsal_arith::sub(args[0], args[1], &mut heap),
+        "/" => arinsal_arith::fdiv(args[0], args[1], &mut heap),
+        "div" => arinsal_arith::int_div(args[0], args[1], &mut heap),
+        "rem" => arinsal_arith::rem(args[0], args[1], &mut heap),
+        "band" => arinsal_arith::band(args[0], args[1], &mut heap),
+        "bor" => arinsal_arith::bor(args[0], args[1], &mut heap),
+        "bxor" => arinsal_arith::bxor(args[0], args[1], &mut heap),
+        "bsl" => arinsal_arith::bsl(args[0], args[1], &mut heap),
+        "bsr" => arinsal_arith::bsr(args[0], args[1], &mut heap),
+        "bnot" => arinsal_arith::bnot(args[0], &mut heap),
+        "+1" => arinsal_arith::plus(args[0], &mut heap),
+        _ => unreachable!(),
     };
+    let charge = arinsal_arith::reduction_charge(operation, args);
     process.heap.abi.fcalls = process
         .heap
         .abi
@@ -80,7 +74,6 @@ macro_rules! arithmetic_bif {
 
 arithmetic_bif!(add_2, "+", 2, "+", "splus_2");
 arithmetic_bif!(sub_2, "-", 2, "-", "sminus_2");
-arithmetic_bif!(mul_2, "*", 2, "*", "stimes_2");
 arithmetic_bif!(fdiv_2, "/", 2, "/", "div_2");
 arithmetic_bif!(int_div_2, "div", 2, "div", "intdiv_2");
 arithmetic_bif!(rem_2, "rem", 2, "rem", "rem_2");
@@ -92,6 +85,13 @@ arithmetic_bif!(bsr_2, "bsr", 2, "bsr", "bsr_2");
 arithmetic_bif!(bnot_1, "bnot", 1, "bnot", "bnot_1");
 arithmetic_bif!(neg_1, "-", 1, "-", "sminus_1");
 arithmetic_bif!(plus_1, "+", 1, "+1", "splus_1");
+
+/// `erlang:'*'/2`.
+// Port of erts/emulator/beam/erl_arith.c:117-120 (stimes_2), OTP-29.1.1.
+pub(crate) extern "C" fn mul_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+    let [x, y] = crate::bif_table::bif_args::<2>(reg);
+    crate::erl_arith::erts_mixed_times(c_p, x.tagged_word(), y.tagged_word())
+}
 
 /// The `BIF_RET` / `BIF_ERROR` of `integer_to_list`; the text itself is built by
 /// `arinsal_arith` (`Sint_to_buf` and `buf_to_intlist` for a small).

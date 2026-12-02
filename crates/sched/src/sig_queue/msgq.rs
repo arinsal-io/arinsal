@@ -153,7 +153,7 @@ impl<T: SignalHost> RecvMarker<T> {
     }
 
     /// `ERTS_SIG_IS_RECV_MARKER` of a node a queue holds.
-    pub(crate) fn is_marker_node(node: NonNull<SignalNode<T>>) -> bool {
+    pub fn is_marker_node(node: NonNull<SignalNode<T>>) -> bool {
         OwnedSignal::tag_of(node) == arinsal_term::message::sigtag::with_host(RECV_MARKER_TAG, true)
     }
 
