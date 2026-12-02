@@ -16,14 +16,16 @@ use std::cell::Cell;
 use std::marker::PhantomPinned;
 use std::pin::Pin;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{SLOT_INACTIVE, TimeoutProc};
 
 /// A timer-wheel timer (`ErtsTWheelTimer`): embedded in its owner, linked into one wheel at a
 /// time by [`super::TimerWheel::set_timer`].
+#[repr(C)]
 pub struct TWheelTimer {
     /// Timeout in absolute clock ticks.
-    timeout_pos: Cell<i64>,
+    timeout_pos: AtomicU64,
     next: Cell<TimerPtr>,
     prev: Cell<TimerPtr>,
     timeout: Cell<Option<TimeoutProc>>,
@@ -36,7 +38,7 @@ impl TWheelTimer {
     /// An inactive timer (`erts_twheel_init_timer`).
     pub const fn new() -> Self {
         Self {
-            timeout_pos: Cell::new(0),
+            timeout_pos: AtomicU64::new(0),
             next: Cell::new(TimerPtr::DANGLING),
             prev: Cell::new(TimerPtr::DANGLING),
             timeout: Cell::new(None),
@@ -53,7 +55,18 @@ impl TWheelTimer {
 
     /// The timeout position the timer was set with (`erts_tweel_read_timeout`).
     pub fn read_timeout(&self) -> i64 {
-        self.timeout_pos.get()
+        self.timeout_pos.load(Ordering::Relaxed) as i64
+    }
+
+    /// Read the first word of the timer without borrowing the links, which retirement overlays.
+    ///
+    /// # Safety
+    ///
+    /// `timer` must point to a timer allocation protected by thread progress, with either
+    /// its wheel node or its cleanup later-op present.
+    pub unsafe fn read_timeout_at(timer: *const Self) -> i64 {
+        // SAFETY: both union members have an AtomicU64 at this offset.
+        unsafe { &*timer.cast::<AtomicU64>() }.load(Ordering::Relaxed) as i64
     }
 }
 
@@ -91,10 +104,10 @@ impl TimerPtr {
     }
 
     pub(super) fn timeout_pos(self) -> i64 {
-        self.node().timeout_pos.get()
+        self.node().read_timeout()
     }
     pub(super) fn set_timeout_pos(self, pos: i64) {
-        self.node().timeout_pos.set(pos);
+        self.node().timeout_pos.store(pos as u64, Ordering::Relaxed);
     }
     pub(super) fn next(self) -> TimerPtr {
         self.node().next.get()

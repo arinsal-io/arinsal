@@ -1,4 +1,4 @@
-use arinsal_maps::{MapError, from_pairs, get, iter, merge, put, put_many, remove, size, update};
+use arinsal_maps::{MapError, from_pairs, get, iter, merge, put, remove, size, update};
 use arinsal_term::{LiteralArea, Term, VecHeap};
 use arinsal_term_test_symbols as _;
 use similar_asserts::assert_eq;
@@ -148,39 +148,14 @@ fn mutation_uses_heap_fragments_when_young_heap_is_full() {
 }
 
 #[test]
-fn no_op_updates_and_empty_merge_preserve_map_identity() {
+fn empty_merge_preserves_map_identity() {
     arinsal_difftest::start_test_allocators();
     arinsal_term::init_global_literals();
     let mut heap = VecHeap::new();
     let map = from_pairs(&pairs(4), &mut heap);
     let empty = from_pairs(&[], &mut heap);
-    let unchanged = put_many(map, &[(small(2), small(2))], false, &mut heap).unwrap();
-    assert_eq!(unchanged, map);
     assert_eq!(merge(empty, map, &mut heap).unwrap(), map);
     assert_eq!(merge(map, empty, &mut heap).unwrap(), map);
-}
-
-#[test]
-fn exact_multi_key_update_reuses_keys_and_allocates_one_flatmap() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
-    let mut source_heap = VecHeap::new();
-    let original = from_pairs(&pairs(3), &mut source_heap);
-    let keys = original.flatmap_keys_tuple().unwrap();
-    let updates = [
-        (small(1), small(11)),
-        (small(2), small(22)),
-        (small(3), small(33)),
-    ];
-
-    let mut update_heap = VecHeap::new();
-    let updated = put_many(original, &updates, true, &mut update_heap).unwrap();
-
-    assert_eq!(update_heap.used_words(), 3 + updates.len());
-    assert_eq!(updated.flatmap_keys_tuple(), Some(keys));
-    for (key, value) in updates {
-        assert_eq!(get(updated, key), Ok(Some(value)));
-    }
 }
 
 #[test]
@@ -224,22 +199,6 @@ fn equal_key_merge_mutates_the_heap_map_to_use_literal_keys() {
     let merged = merge(literal_map, right, &mut heap).unwrap();
     assert_eq!(merged, right);
     assert_eq!(merged.flatmap_keys_tuple(), Some(literal_keys));
-}
-
-#[test]
-fn exact_multi_update_reports_the_first_sorted_missing_key() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
-    let mut heap = VecHeap::new();
-    let map = from_pairs(&[], &mut heap);
-    let float = arinsal_term::TermBuilder::new(&mut heap).float(42.0);
-    let result = put_many(
-        map,
-        &[(float, small(1)), (small(42), small(2))],
-        true,
-        &mut heap,
-    );
-    assert_eq!(result, Err(MapError::Badkey(small(42))));
 }
 
 #[test]
@@ -776,15 +735,6 @@ fn differential_error_reasons_and_helpers() {
         arinsal_maps::get_many(merged, &[small(1), small(7)]).unwrap(),
         vec![Some(small(9)), None]
     );
-    assert_eq!(
-        arinsal_maps::put_many(
-            left,
-            &[(small(1), small(3)), (small(3), small(4))],
-            true,
-            &mut heap
-        ),
-        Err(MapError::Badkey(small(3)))
-    );
     let made =
         arinsal_maps::from_keys(&[small(2), small(1), small(2)], small(5), &mut heap).unwrap();
     assert_eq!(
@@ -1105,106 +1055,6 @@ fn differential_term_to_binary_mixed_hamt() {
     assert_eq!(actual, expected);
 }
 
-fn instruction_ops(seed: u64, rounds: usize) -> Vec<(bool, Vec<(i64, i64)>)> {
-    let mut state = seed;
-    let mut next = || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        state
-    };
-    (0..rounds)
-        .map(|_| {
-            let exact = next() % 3 == 0;
-            let mut keys: Vec<i64> = (0..1 + next() % 4).map(|_| (next() % 60) as i64).collect();
-            keys.sort_unstable();
-            keys.dedup();
-            let batch = keys
-                .into_iter()
-                .map(|key| (key, (next() % 5) as i64))
-                .collect();
-            (exact, batch)
-        })
-        .collect()
-}
-
-// Port check of erts/emulator/beam/beam_common.c:1863-2344 (erts_gc_new_map,
-// erts_gc_update_map_assoc, erts_gc_update_map_exact), OTP-29.1.1, against `erl`: the
-// sorted vector bodies must give the same maps and flat sizes as `M#{...}` in erl.
-#[test]
-fn differential_instruction_update_bodies() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
-    let ops = instruction_ops(0x9e37_79b9_7f4a_7c15, 300);
-    let source = ops
-        .iter()
-        .map(|(exact, batch)| {
-            let pairs = batch
-                .iter()
-                .map(|(k, v)| format!("{{{k},{v}}}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            format!("{{{exact},[{pairs}]}}")
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    let eval = format!(
-        "Ops=[{source}],F=fun({{true,B}},A)->try lists:foldl(fun({{K,V}},X)->maps:update(K,V,X) end,A,B) catch error:{{badkey,_}}->A end;({{false,B}},A)->maps:merge(A,maps:from_list(B)) end,\
-         Ms=lists:foldl(fun(O,[A|_]=Acc)->[F(O,A)|Acc] end,[maps:from_list([{{100,0}}])],Ops),\
-         io:put_chars(binary:encode_hex(term_to_binary([{{maps:to_list(M),erts_debug:flat_size(M)}}||M<-lists:reverse(Ms)]))),halt()."
-    );
-    let Some(reference) = reference_terms(&eval) else {
-        return;
-    };
-    let arinsal_etf::OwnedTerm::List {
-        elems: expected, ..
-    } = &reference
-    else {
-        panic!("reference returned unexpected term");
-    };
-    let mut heap = VecHeap::new();
-    let mut map = arinsal_maps::gc_new_map(2, |i| small([100, 0][i]), &mut heap);
-    let mut maps = vec![map];
-    for (exact, batch) in &ops {
-        let arg = |i: usize| {
-            let (key, value) = batch[i / 2];
-            small(if i.is_multiple_of(2) { key } else { value })
-        };
-        let n = 2 * batch.len();
-        map = if *exact {
-            match arinsal_maps::gc_update_map_exact(map, n, arg, &mut heap) {
-                Ok(updated) => updated,
-                Err(MapError::Badkey(key)) => {
-                    assert!(get(map, key).unwrap().is_none());
-                    map
-                }
-                Err(error) => panic!("exact update: {error:?}"),
-            }
-        } else {
-            arinsal_maps::gc_update_map_assoc(map, n, arg, &mut heap).unwrap()
-        };
-        maps.push(map);
-    }
-    assert_eq!(maps.len(), expected.len());
-    for (map, expected) in maps.into_iter().zip(expected) {
-        let actual = arinsal_etf::OwnedTerm::tuple(vec![
-            arinsal_etf::OwnedTerm::list(
-                iter(map)
-                    .unwrap()
-                    .map(|(k, v)| {
-                        arinsal_etf::OwnedTerm::tuple(vec![
-                            arinsal_etf::OwnedTerm::Int(k.as_small().unwrap()),
-                            arinsal_etf::OwnedTerm::Int(v.as_small().unwrap()),
-                        ])
-                    })
-                    .collect(),
-            ),
-            arinsal_etf::OwnedTerm::Int(map_words(map) as i64),
-        ]);
-        assert_eq!(&actual, expected);
-    }
-}
-
 // Port check of erts/emulator/beam/erl_map.c:2036-2232 (erts_maps_update, erts_maps_put)
 // heap use: unchanged maps release their optimistic copy (HRelease), a value change
 // reuses the key tuple, and a new key costs a key tuple plus a flatmap.
@@ -1232,9 +1082,4 @@ fn put_and_update_release_unused_words() {
         iter(grown).unwrap().map(|(k, _)| k).collect::<Vec<_>>(),
         (0..=4).map(small).collect::<Vec<_>>()
     );
-    let used = heap.used_words();
-    let same =
-        arinsal_maps::gc_update_map_assoc(grown, 4, |i| small([1, 1, 3, 3][i]), &mut heap).unwrap();
-    assert_eq!(same, grown);
-    assert_eq!(heap.used_words(), used);
 }

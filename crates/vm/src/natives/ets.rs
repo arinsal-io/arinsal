@@ -397,10 +397,6 @@ pub(crate) fn binary_info_err(heap: &mut ProcessHeap, error: EtsError) -> VmErro
         error => err(heap, error),
     }
 }
-/// `is_list(arg2) && CDR(arg2) != NIL`: a list for `ets_insert_2_list_driver`.
-pub(crate) fn is_list_insert(objects: Term) -> bool {
-    list_next(objects).is_some_and(|(_, tail)| tail != Term::NIL)
-}
 pub(crate) fn list_next(term: Term) -> Option<(Term, Term)> {
     // SAFETY: every caller keeps the source list on the active process heap while traversing it.
     unsafe { term.cons_ref() }
@@ -1132,36 +1128,14 @@ pub(crate) fn ets_take_2(
     output_list(&mut heap, values)
 }
 
-/// `ets:insert/2`.
-// Port of erts/emulator/beam/erl_db.c (ets_insert_2), OTP-29.1.1.
-pub(crate) fn ets_insert_2(
-    process: &mut Process,
-    target: Term,
-    objects: Term,
-    group: usize,
-) -> Result<Term, VmError> {
-    insert_args::<false>(process, target, objects, group)
-}
-
-/// `ets:insert_new/2`.
-// Port of erts/emulator/beam/erl_db.c (ets_insert_new_2), OTP-29.1.1.
-pub(crate) fn ets_insert_new_2(
-    process: &mut Process,
-    target: Term,
-    objects: Term,
-    group: usize,
-) -> Result<Term, VmError> {
-    insert_args::<true>(process, target, objects, group)
-}
-
+/// Acquire `LCK_WRITE_REC` for a single record, or verify write access for an empty list.
 // Port of erts/emulator/beam/erl_db.c (ets_insert_2, ets_insert_new_2), OTP-29.1.1.
-fn insert_args<const NEW: bool>(
+pub(crate) fn insert_object<const NEW: bool>(
     process: &mut Process,
     target: Term,
-    objects: Term,
+    object: Option<Term>,
     group: usize,
 ) -> Result<Term, VmError> {
-    let object = list_next(objects).map_or(objects, |(object, _)| object);
     let result = db_get_write_table(
         process,
         target,
@@ -1174,9 +1148,9 @@ fn insert_args<const NEW: bool>(
             }
         },
         move |table, _| {
-            if objects == Term::NIL {
+            let Some(object) = object else {
                 return Ok(boolean_term(true));
-            }
+            };
             let inserted = match table {
                 TableGuard::Read(table) => table.insert_term_shared(object, NEW)?,
                 TableGuard::Write(table) => table.insert_term(object, NEW)?,

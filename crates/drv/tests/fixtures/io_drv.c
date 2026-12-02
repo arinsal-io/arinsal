@@ -210,6 +210,16 @@ static ErlDrvSSizeT io_control(ErlDrvData data, unsigned int cmd, char *buf, Erl
             return snprintf(*rbuf, rlen, "none");
         return snprintf(*rbuf, rlen, "%s", left <= (unsigned long)st->timer_ms ? "inrange" : "toolarge");
     }
+    case 13: {
+        long set = driver_set_timer(st->port, 0);
+        long cancel = driver_cancel_timer(st->port);
+        return reply(rbuf, rlen, "%ld,%ld", set, cancel);
+    }
+    case 14: {
+        long first = driver_set_timer(st->port, 0);
+        long second = driver_set_timer(st->port, 0);
+        return reply(rbuf, rlen, "%ld,%ld", first, second);
+    }
     case 20:
     case 21:
     case 22: { /* async job: 20 round robin, 21 keyed, 22 slow */

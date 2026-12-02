@@ -236,7 +236,7 @@ impl Process {
         roots.push(extra);
         crate::receive::raw::put_recv_marker_refs(self.heap.abi.sig_qs.recv_mrk_blk, &mut roots);
         if let Some(dictionary) = self.dictionary.as_mut() {
-            dictionary.append_gc_root_slots(&mut roots);
+            roots.push(dictionary.buckets_mut());
         }
         let inline_len = usize::from(self.apply_inline_len);
         roots.push(&mut self.apply_inline[..inline_len]);

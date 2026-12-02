@@ -1,4 +1,4 @@
-//! Raw heap layout operations ported from `erts/emulator/beam/erl_map.c`.
+//! Port of `erts/emulator/beam/erl_map.c` and `jit/beam_jit_common.cpp`, OTP-29.1.1.
 
 use crate::{
     FLATMAP_HEADER_WORDS, MAP, MAP_HEADER_FLATMAP, MapError, MapResult, bits, boxed,
@@ -7,6 +7,98 @@ use crate::{
 use arinsal_term::{HeapAlloc, Term, TermError, exact_eq, internal_hash};
 use std::cmp::Ordering;
 use std::mem::MaybeUninit;
+
+/// Insert in a HAMT already selected by the caller's map-header check.
+///
+/// # Safety
+/// `map` must be a live HAMT head.
+// Port of erts/emulator/beam/erl_map.c:2477-2794 (erts_hashmap_insert), OTP-29.1.1.
+#[inline]
+pub unsafe fn erts_hashmap_insert<H: HeapAlloc + ?Sized>(
+    map: Term,
+    key: Term,
+    value: Term,
+    exact: bool,
+    heap: &mut H,
+) -> MapResult<Term> {
+    hashmap_insert(map, key, value, exact, heap)
+}
+
+/// Gets map elements from loader triplets and writes them into the compiled destinations.
+/// BeamAsm supplies a live map and at least one loader triplet, with destinations in `reg`
+/// and `stack`.
+// Port of erts/emulator/beam/jit/beam_jit_common.cpp:706-767 (beam_jit_get_map_elements), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "C" fn beam_jit_get_map_elements(
+    map: u64,
+    reg: *mut u64,
+    stack: *mut u64,
+    mut n: u64,
+    mut fs: *mut u64,
+) -> u64 {
+    let map = term(map);
+    if map.is_flatmap() {
+        // SAFETY: the flatmap is live and no collection takes place in this operation.
+        let mp = unsafe { map.raw_ptr() };
+        let mut size = read_word(mp, 1);
+        if size == 0 {
+            return 0;
+        }
+        // SAFETY: the validated map's key tuple stays live with it.
+        let mut keys = unsafe { term(read_word(mp, 2)).raw_ptr() }.wrapping_add(1);
+        let mut values = mp.wrapping_add(FLATMAP_HEADER_WORDS);
+        while size != 0 {
+            if exact_eq(term(read_word(fs, 0)), term(read_word(keys, 0))) {
+                put_term_reg(read_word(values, 0), read_word(fs, 1), reg, stack);
+                n -= 1;
+                fs = fs.wrapping_add(3);
+                if n == 0 {
+                    return 1;
+                }
+            }
+            keys = keys.wrapping_add(1);
+            values = values.wrapping_add(1);
+            size -= 1;
+        }
+        return 0;
+    }
+
+    debug_assert!(map.is_hashmap_head());
+    while n != 0 {
+        let hash = read_word(fs, 2);
+        let key = term(read_word(fs, 0));
+        debug_assert_eq!(hash, internal_hash(key));
+        let Some(value) = hashmap_get_ptr(map, key, hash) else {
+            return 0;
+        };
+        put_term_reg(read_word(value, 0), read_word(fs, 1), reg, stack);
+        fs = fs.wrapping_add(3);
+        n -= 1;
+    }
+    1
+}
+
+#[inline(always)]
+fn read_word(words: *const u64, index: usize) -> u64 {
+    // SAFETY: each cursor stays within its live map array or loader triplets.
+    unsafe { words.add(index).read() }
+}
+
+// Port of erts/emulator/beam/beam_common.h:135-149 (PUT_TERM_REG), OTP-29.1.1.
+#[inline(always)]
+fn put_term_reg(value: u64, descriptor: u64, reg: *mut u64, stack: *mut u64) {
+    const LOADER_X_REG: u64 = 0x3;
+    const LOADER_Y_REG: u64 = 0x7;
+    let index = (descriptor >> 4) as usize;
+    // SAFETY: the loader encodes the destination as an in-bounds X or Y register.
+    unsafe {
+        match descriptor & 0xf {
+            LOADER_X_REG => reg.add(index).write(value),
+            LOADER_Y_REG => stack.add(index).write(value),
+            _ => debug_assert!(false, "invalid map element destination"),
+        }
+    }
+}
 
 /// `Map#{Key := Value}` / `maps:update/3`. Reports `Badkey` when the key is absent.
 // Port of erts/emulator/beam/erl_map.c:2036-2103 (erts_maps_update), OTP-29.1.1.

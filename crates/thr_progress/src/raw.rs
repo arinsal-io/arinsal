@@ -1163,10 +1163,9 @@ pub(crate) fn instruction_barrier() {
 ///
 /// Port of erts/emulator/beam/erl_thr_progress.h (`struct ErtsThrPrgrLaterOp_`), OTP-29.1.1.
 #[repr(C)]
-#[derive(Clone, Copy)]
 pub struct ErtsThrPrgrLaterOp {
     /// `later`: the thread-progress value this op waits for.
-    pub later: u64,
+    pub later: AtomicU64,
     /// `func`: runs `data` once progress has reached `later`.
     pub func: Option<fn(*mut ())>,
     /// `data`: the argument of `func`, usually the object that owns this node.
@@ -1179,7 +1178,7 @@ impl ErtsThrPrgrLaterOp {
     /// An unlinked node. `enqueue_later_op` fills every field.
     pub const fn new() -> Self {
         Self {
-            later: 0,
+            later: AtomicU64::new(0),
             func: None,
             data: ptr::null_mut(),
             next: ptr::null_mut(),
@@ -1274,7 +1273,7 @@ pub(crate) fn handle_thr_prgr_later_op(
                 later_op_list_became_empty(later, cleanup_threshold, aux_work, later_op_flag);
                 return LaterOpHandle::Empty;
             }
-            let op_later = (*lop).later;
+            let op_later = (*lop).later.load(Ordering::Relaxed);
             if !has_reached_this(current, op_later) {
                 return LaterOpHandle::Waiting;
             }
@@ -1328,13 +1327,16 @@ pub(crate) fn enqueue(
     later: u64,
     func: fn(*mut ()),
     data: *mut (),
-    lop: &mut ErtsThrPrgrLaterOp,
+    lop: *mut ErtsThrPrgrLaterOp,
 ) {
-    lop.func = Some(func);
-    lop.data = data;
-    lop.later = later;
-    lop.next = ptr::null_mut();
-    let lop = ptr::from_mut(lop);
+    // SAFETY: the caller lends unlinked storage with an initialized first atomic word.
+    // A retiring wheel timer may still have deadline readers of that word until progress.
+    unsafe {
+        (&*lop.cast::<AtomicU64>()).store(later, Ordering::Relaxed);
+        (&raw mut (*lop).func).write(Some(func));
+        (&raw mut (*lop).data).write(data);
+        (&raw mut (*lop).next).write(ptr::null_mut());
+    }
     // erts `enqueue_later_op` of a node still in this list writes `last->next = lop` after
     // `lop->next = NULL`. When that node is already `last`, the list becomes a self-loop and
     // `handle_thr_prgr_later_op` unlinks past `list_len` (`list_len -= 1` overflow).
@@ -1445,8 +1447,7 @@ impl LaterOpArgs {
     /// Link this deferred node into the scheduler's later-op list (`enqueue_later_op`).
     pub(crate) fn enqueue(self, list: &mut LaterOpList, later: u64) {
         debug_assert!(!self.lop.is_null());
-        // SAFETY: `lop` is the live caller-owned node stored when this `LaterOpArgs` was built.
-        enqueue(list, later, self.func, self.data, unsafe { &mut *self.lop });
+        enqueue(list, later, self.func, self.data, self.lop);
     }
 }
 

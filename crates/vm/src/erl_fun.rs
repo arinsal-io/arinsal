@@ -5,8 +5,8 @@ use arinsal_term::{ErtsCodeMfa, FunEntry};
 /// Resolve a local closure's function MFA in the active code index: the `ErtsCodeMfa` inside
 /// the function's `ErtsCodeInfo`, not a copy.
 // Port of erts/emulator/beam/erl_fun.c:37 (`erts_get_fun_mfa`), OTP-29.1.1.
-pub(crate) fn erts_get_fun_mfa(entry: &FunEntry) -> Option<&'static ErtsCodeMfa> {
-    let code_ix = crate::code_ix::erts_active_code_ix();
+#[inline(never)]
+pub(crate) fn erts_get_fun_mfa(entry: &FunEntry, code_ix: usize) -> Option<&'static ErtsCodeMfa> {
     let address = entry.dispatch_target.address(code_ix);
     if address == arinsal_term::beam_unloaded_fun() {
         return None;

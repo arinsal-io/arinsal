@@ -1,13 +1,14 @@
 //! Heap-word arithmetic for OTP bignums.
 //!
 //! Port of `BIG_V`, `BIG_SIGN`, `BIG_SIZE`, `BIG_DIGIT`, and the digit routines in
-//! `erts/emulator/beam/big.h` and `big.c`, OTP-29.1.1.
+//! `erts/emulator/beam/big.h`, `big.c`, and the integer conversions in `utils.c`, OTP-29.1.1.
 
 use super::{ArithError, ArithResult};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_term::raw::with_bignum_digits;
 use arinsal_term::{HeapAlloc, MAX_SMALL, Term, TermBuilder};
 use std::cmp::Ordering;
+use std::mem::MaybeUninit;
 
 const BIG_ARITY_MAX: usize = 65_535;
 const POS_BIG: u64 = 0x08;
@@ -121,6 +122,49 @@ fn integer_size(term: Term) -> Option<usize> {
         .or_else(|| term.bignum_digit_count())
 }
 
+/// Writes a small integer into the end of the buffer and returns the initialized digits.
+// Port of erts/emulator/beam/utils.c:2995-3031 (Sint_to_buf), OTP-29.1.1.
+pub(crate) fn sint_to_buf(mut value: i64, base: u32, buf: &mut [MaybeUninit<u8>; 128]) -> &[u8] {
+    debug_assert!((2..=36).contains(&base));
+    debug_assert!((arinsal_term::MIN_SMALL..=MAX_SMALL).contains(&value));
+    let mut cursor = buf.as_mut_ptr().cast::<u8>().wrapping_add(buf.len());
+    let mut len = 0;
+    let mut negative = false;
+
+    // SAFETY: a small needs at most 60 binary digits and a sign. Every step writes one byte
+    // within the buffer, so precisely the final `len` bytes are initialized.
+    unsafe {
+        if value == 0 {
+            cursor = cursor.sub(1);
+            cursor.write(b'0');
+            len += 1;
+        } else if value < 0 {
+            negative = true;
+            value = -value;
+        }
+
+        let base = i64::from(base);
+        while value != 0 {
+            let digit = (value % base) as u8;
+            cursor = cursor.sub(1);
+            cursor.write(if digit < 10 {
+                b'0' + digit
+            } else {
+                b'A' + (digit - 10)
+            });
+            len += 1;
+            value /= base;
+        }
+
+        if negative {
+            cursor = cursor.sub(1);
+            cursor.write(b'-');
+            len += 1;
+        }
+        std::slice::from_raw_parts(cursor, len)
+    }
+}
+
 // Port of erts/emulator/beam/utils.c (buf_to_intlist) and big.c (write_list), OTP-29.1.1.
 pub(super) fn ascii_to_list<H: HeapAlloc + ?Sized>(bytes: &[u8], heap: &mut H) -> ArithResult {
     let words = bytes.len().checked_mul(2).ok_or(ArithError::SystemLimit)?;
@@ -134,7 +178,7 @@ pub(super) fn ascii_to_list<H: HeapAlloc + ?Sized>(bytes: &[u8], heap: &mut H) -
         let cell = unsafe { start.add(index * 2) };
         // SAFETY: HAlloc reserved two initialized words per input character.
         unsafe {
-            cell.write(Term::small(i64::from(byte)).unwrap().tagged_word());
+            cell.write(Term::make_small(i64::from(byte)).tagged_word());
             cell.add(1).write(head.tagged_word());
         }
         // SAFETY: `cell` is the live cons-cell allocation just initialized above.

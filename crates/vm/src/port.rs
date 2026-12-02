@@ -2246,8 +2246,8 @@ impl arinsal_drv::PortHost for DrvHost {
     }
 
     // Port of erts/emulator/beam/erl_hl_timer.c:3031 (erts_set_port_timer), OTP-29.1.1.
-    fn start_port_timer(&self, ms: u64, request: arinsal_drv::PortTimerRequest) -> u64 {
-        raw::start_port_timer(self.runtime, ms, request)
+    fn start_port_timer(&self, ms: i64, port: arinsal_drv::PortRef) -> u64 {
+        raw::start_port_timer(self.runtime, ms, port)
     }
 
     // Port of erts/emulator/beam/erl_hl_timer.c:3063 (erts_cancel_port_timer), OTP-29.1.1.
@@ -2256,6 +2256,11 @@ impl arinsal_drv::PortHost for DrvHost {
             .scheduler()
             .expect("VM ports are created after scheduler startup")
             .cancel_port_timer(handle);
+    }
+
+    // Port of erts/emulator/beam/erl_hl_timer.c (erts_read_port_timer), OTP-29.1.1.
+    fn read_port_timer(&self, handle: u64) -> i64 {
+        raw::read_port_timer(self.runtime, handle)
     }
 
     fn enqueue_port(&self, port: arinsal_drv::PortRef) {

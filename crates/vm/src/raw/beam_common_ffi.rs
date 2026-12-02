@@ -171,11 +171,6 @@ pub(crate) fn read_word(words: *const u64, index: usize) -> u64 {
     unsafe { words.add(index).read() }
 }
 
-/// Reads a caller-owned word at `index`, or returns `None` for a null table.
-pub(crate) fn read_optional_word(words: *const u64, index: usize) -> Option<u64> {
-    (!words.is_null()).then(|| read_word(words, index))
-}
-
 /// Writes one caller-owned Eterm slot, returning false when the output is null.
 pub(crate) fn write_word(output: *mut u64, value: u64) -> bool {
     if output.is_null() {

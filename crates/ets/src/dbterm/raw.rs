@@ -71,7 +71,7 @@ pub(crate) fn store_term<P: Prefix>(
     old: Option<&mut DbTerm<P>>,
     fresh: &mut Option<DbTerm<P>>,
     term: Term,
-) -> Result<(), EtsError> {
+) -> Result<isize, EtsError> {
     let tuple = Tuple::try_from(term).map_err(|_| EtsError::BadArg)?;
     let arity = tuple.arity();
     let source = (tuple.term().tagged_word() & !7) as *const u64;
@@ -98,16 +98,17 @@ pub(crate) fn store_term<P: Prefix>(
         }
     }
 
-    let block = if let Some(old) = old {
+    let (block, old_size) = if let Some(old) = old {
         debug_assert_eq!(old.data.meta & COMPRESSED_BIT, 0);
         let head = std::mem::take(&mut old.data.first_oh);
         // SAFETY: the exclusive table or base-node lock protects the old payload
         // and its owned off-heap chain until this call finishes.
         unsafe { cleanup_off_heap(head) };
-        old.resize(old.data.meta as usize, size);
-        old
+        let old_size = old.data.term_size_words();
+        old.resize(old_size, size);
+        (old, old_size)
     } else {
-        fresh.insert(super::new_block(size))
+        (fresh.insert(super::new_block(size)), 0)
     };
 
     let result = (|| {
@@ -132,7 +133,7 @@ pub(crate) fn store_term<P: Prefix>(
             debug_assert_eq!(hpp, block.tpl_ptr().add(size));
             block.data.first_oh = off_heap.into_off_heap();
         }
-        Ok(())
+        Ok(size as isize - old_size as isize)
     })();
 
     if sizes != default {

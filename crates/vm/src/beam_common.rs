@@ -7,6 +7,12 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_maps::MapError;
 use arinsal_term::{Term, TermBuilder, exc};
 
+mod raw;
+#[cfg(test)]
+use raw::{
+    erts_gc_new_map, erts_gc_new_small_map_lit, erts_gc_update_map_assoc, erts_gc_update_map_exact,
+};
+
 /// `erts_proc_sched_data(c_p)->registers->x_reg_array`: the X register array of the scheduler
 /// running `c_p`, which `BIF_TRAPn` and `ERTS_BIF_PREP_TRAPn` write while the process runs.
 // Port of erts/emulator/beam/bif.h:343-434 (ERTS_BIF_PREP_TRAP1..4, BIF_TRAP1..4: `Eterm* reg =
@@ -94,22 +100,6 @@ fn set_system_limit(process: &mut Process) -> u64 {
     process.heap.abi.exc.freason = exc::EXC_SYSTEM_LIMIT;
     process.heap.abi.exc.fvalue = raw(Term::atom(arinsal_term::atoms::SYSTEM_LIMIT));
     Term::NON_VALUE.tagged_word()
-}
-
-fn ensure_x_roots(
-    process: &mut Process,
-    registers: &mut arinsal_beamasm::SchedulerRegisters,
-    need: usize,
-    live: usize,
-) -> bool {
-    if process.heap.words_left() >= need {
-        return true;
-    }
-    let Some(roots) = registers.x_reg_array.get_mut(..live) else {
-        return false;
-    };
-    process.ensure_objv(need, roots);
-    true
 }
 
 /// Resolves the exception of `c_p` to its catch handler, or returns zero when the scheduler
@@ -342,198 +332,6 @@ pub extern "C" fn get_map_element_hash(map: u64, key: u64, hash: u64) -> u64 {
     }
 }
 
-/// Builds a map from the key/value operands embedded by the loader.
-// Port of erts/emulator/beam/beam_common.c:1864-1923 (erts_gc_new_map), OTP-29.1.1.
-#[unsafe(no_mangle)]
-pub extern "C" fn erts_gc_new_map(
-    c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    live: u64,
-    n: u64,
-    data: *const u64,
-) -> u64 {
-    let Some((process, registers)) = crate::native_hooks::enter_runtime_reg(c_p, reg) else {
-        return Term::NON_VALUE.tagged_word();
-    };
-    let (Ok(live), Ok(n)) = (usize::try_from(live), usize::try_from(n)) else {
-        return set_system_limit(process);
-    };
-    if n % 2 != 0 {
-        return set_system_limit(process);
-    }
-    let need = arinsal_maps::new_map_need(n);
-    if !ensure_x_roots(process, registers, need, live) {
-        return set_system_limit(process);
-    }
-    let stack = process.heap.abi.stop.cast_const();
-    raw(arinsal_maps::gc_new_map(
-        n,
-        |index| {
-            term(
-                raw::read_operand(data, index, reg, stack).unwrap_or(Term::NON_VALUE.tagged_word()),
-            )
-        },
-        &mut crate::ProcessHeapHandle(&mut process.heap),
-    ))
-}
-
-/// Builds a compiler-literal-key flatmap from embedded values.
-// Port of erts/emulator/beam/beam_common.c:1925-1957 (erts_gc_new_small_map_lit), OTP-29.1.1.
-#[unsafe(no_mangle)]
-pub extern "C" fn erts_gc_new_small_map_lit(
-    c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    keys_literal: u64,
-    live: u64,
-    data: *const u64,
-) -> u64 {
-    let Some((process, registers)) = crate::native_hooks::enter_runtime_reg(c_p, reg) else {
-        return Term::NON_VALUE.tagged_word();
-    };
-    let Ok(live) = usize::try_from(live) else {
-        return set_system_limit(process);
-    };
-    let keys_literal = term(keys_literal);
-    let Some(tuple) = arinsal_term::raw::Tuple::try_from(keys_literal).ok() else {
-        return set_system_limit(process);
-    };
-    let n = tuple.arity();
-    let need = n.saturating_add(4);
-    if !ensure_x_roots(process, registers, need, live) {
-        return set_system_limit(process);
-    }
-    let stack = process.heap.abi.stop.cast_const();
-    let mut values = [Term::NIL; 32];
-    if n > values.len() {
-        return set_system_limit(process);
-    }
-    for (index, value) in values[..n].iter_mut().enumerate() {
-        let Some(bits) = raw::read_operand(data, index, reg, stack) else {
-            return set_system_limit(process);
-        };
-        *value = term(bits);
-    }
-    let result = TermBuilder::new(&mut crate::ProcessHeapHandle(&mut process.heap))
-        .flatmap_with_key_tuple(keys_literal, &values[..n]);
-    match result {
-        Ok(map) => raw(map),
-        Err(_) => set_system_limit(process),
-    }
-}
-
-/// Applies an associative map update from an embedded key/value vector.
-// Port of erts/emulator/beam/beam_common.c:1960-2192 (erts_gc_update_map_assoc), OTP-29.1.1.
-#[unsafe(no_mangle)]
-pub extern "C" fn erts_gc_update_map_assoc(
-    c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    live: u64,
-    n: u64,
-    data: *const u64,
-) -> u64 {
-    let Some((process, registers)) = crate::native_hooks::enter_runtime_reg(c_p, reg) else {
-        return Term::NON_VALUE.tagged_word();
-    };
-    let (Ok(live), Ok(n)) = (usize::try_from(live), usize::try_from(n)) else {
-        return set_system_limit(process);
-    };
-    if n % 2 != 0 || live >= registers.x_reg_array.len() {
-        return set_system_limit(process);
-    }
-    let source = registers.x_reg_array[live];
-    let need = arinsal_maps::update_map_assoc_need(source, n);
-    if !ensure_x_roots(process, registers, need, live.saturating_add(1)) {
-        return set_system_limit(process);
-    }
-    let source = registers.x_reg_array[live];
-    let stack = process.heap.abi.stop.cast_const();
-    match arinsal_maps::gc_update_map_assoc(
-        source,
-        n,
-        |index| {
-            term(
-                raw::read_operand(data, index, reg, stack).unwrap_or(Term::NON_VALUE.tagged_word()),
-            )
-        },
-        &mut crate::ProcessHeapHandle(&mut process.heap),
-    ) {
-        Ok(map) => raw(map),
-        Err(error) => set_map_error(process, error),
-    }
-}
-
-/// Applies an exact map update from an embedded key/value vector.
-// Port of erts/emulator/beam/beam_common.c:2203-2344 (erts_gc_update_map_exact), OTP-29.1.1.
-#[unsafe(no_mangle)]
-pub extern "C" fn erts_gc_update_map_exact(
-    c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    live: u64,
-    n: u64,
-    data: *const u64,
-) -> u64 {
-    let Some((process, registers)) = crate::native_hooks::enter_runtime_reg(c_p, reg) else {
-        return Term::NON_VALUE.tagged_word();
-    };
-    let (Ok(live), Ok(n)) = (usize::try_from(live), usize::try_from(n)) else {
-        return set_system_limit(process);
-    };
-    if n % 2 != 0 || live >= registers.x_reg_array.len() {
-        return set_system_limit(process);
-    }
-    let source = registers.x_reg_array[live];
-    let need = arinsal_maps::update_map_exact_need(source);
-    if !ensure_x_roots(process, registers, need, live.saturating_add(1)) {
-        return set_system_limit(process);
-    }
-    let source = registers.x_reg_array[live];
-    let stack = process.heap.abi.stop.cast_const();
-    match arinsal_maps::gc_update_map_exact(
-        source,
-        n,
-        |index| {
-            term(
-                raw::read_operand(data, index, reg, stack).unwrap_or(Term::NON_VALUE.tagged_word()),
-            )
-        },
-        &mut crate::ProcessHeapHandle(&mut process.heap),
-    ) {
-        Ok(map) => raw(map),
-        Err(error) => set_map_error(process, error),
-    }
-}
-
-mod raw {
-    //! Loader-table reads and `Eterm *` result stores for `beam_common.c`.
-    // Port of erts/emulator/beam/beam_common.c (GET_TERM/PUT_TERM_REG), OTP-29.1.1.
-
-    const LOADER_TAG_MASK: u64 = 0x0f;
-    const LOADER_TAG_SIZE: u32 = 4;
-    const LOADER_X_REG: u64 = 0x3;
-    const LOADER_Y_REG: u64 = 0x7;
-
-    /// Reads one operand from the immutable vararg table, resolving loader-tagged registers.
-    pub(super) fn read_operand(
-        data: *const u64,
-        index: usize,
-        reg: *mut u64,
-        stack: *const u64,
-    ) -> Option<u64> {
-        let descriptor = crate::raw::beam_common_ffi::read_optional_word(data, index)?;
-        match descriptor & LOADER_TAG_MASK {
-            LOADER_X_REG => crate::raw::beam_common_ffi::read_optional_word(
-                reg.cast_const(),
-                (descriptor >> LOADER_TAG_SIZE) as usize,
-            ),
-            LOADER_Y_REG => crate::raw::beam_common_ffi::read_optional_word(
-                stack,
-                (descriptor >> LOADER_TAG_SIZE) as usize,
-            ),
-            _ => Some(descriptor),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -667,7 +465,7 @@ mod tests {
         let value_table = [raw(key_a), 3, arinsal_term::internal_hash(key_a)];
         let mut stack = [0_u64; 8];
         assert_eq!(
-            crate::beam_jit_common::beam_jit_get_map_elements(
+            arinsal_maps::beam_jit_get_map_elements(
                 updated,
                 registers.x_reg_array.as_mut_ptr().cast(),
                 stack.as_mut_ptr(),
@@ -688,6 +486,232 @@ mod tests {
             tail: Box::new(arinsal_etf::OwnedTerm::Nil),
         };
         similar_asserts::assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn map_instruction_updates_match_otp() {
+        use arinsal_etf::OwnedTerm as Owned;
+
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let ops: Vec<_> = (0..300)
+            .map(|_| {
+                let exact = next() % 3 == 0;
+                let mut keys: Vec<i64> =
+                    (0..1 + next() % 4).map(|_| (next() % 60) as i64).collect();
+                keys.sort_unstable();
+                keys.dedup();
+                let batch: Vec<_> = keys
+                    .into_iter()
+                    .map(|key| (key, (next() % 5) as i64))
+                    .collect();
+                (exact, batch)
+            })
+            .collect();
+        let source = ops
+            .iter()
+            .map(|(exact, batch)| {
+                let pairs = batch
+                    .iter()
+                    .map(|(key, value)| format!("{{{key},{value}}}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("{{{exact},[{pairs}]}}")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let reference = arinsal_difftest::RefErl::start().expect("OTP 29.1.1 is required");
+        let expected = reference
+            .eval(&format!(
+                "Ops=[{source}],\
+                 F=fun({{true,B}},A)->try lists:foldl(fun({{K,V}},X)->maps:update(K,V,X) end,A,B) catch error:{{badkey,_}}->A end;\
+                 ({{false,B}},A)->maps:merge(A,maps:from_list(B)) end,\
+                 Ms=lists:foldl(fun(O,[A|_]=Acc)->[F(O,A)|Acc] end,[#{{100=>0}}],Ops),\
+                 [{{maps:to_list(M),erts_debug:flat_size(M)}}||M<-lists:reverse(Ms)]"
+            ))
+            .unwrap();
+        let Owned::List {
+            elems: expected, ..
+        } = &expected
+        else {
+            panic!("reference returned {expected:?}");
+        };
+
+        let mut process = Process::new(crate::boot::test_runtime());
+        arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+        let mut registers = arinsal_beamasm::SchedulerRegisters::default();
+        let reg = registers.x_reg_array.as_mut_ptr().cast();
+        let small = |value| Term::small(value).unwrap();
+        let data = [raw(small(100)), raw(small(0))];
+        let map = erts_gc_new_map(process.native_header(), reg, 0, 2, data.as_ptr());
+        registers.x_reg_array[0] = term(map);
+        assert_eq!(expected.len(), ops.len() + 1);
+        for (round, snapshot) in expected.iter().enumerate() {
+            if round > 0 {
+                let (exact, batch) = &ops[round - 1];
+                let data: Vec<_> = batch
+                    .iter()
+                    .flat_map(|&(key, value)| [raw(small(key)), raw(small(value))])
+                    .collect();
+                let update = if *exact {
+                    erts_gc_update_map_exact
+                } else {
+                    erts_gc_update_map_assoc
+                };
+                let result = term(update(
+                    process.native_header(),
+                    reg,
+                    0,
+                    data.len() as u64,
+                    data.as_ptr(),
+                ));
+                if result.is_non_value() {
+                    assert!(*exact);
+                    assert_eq!(process.heap.abi.exc.freason, exc::EXC_BADKEY);
+                    let key = term(process.heap.abi.exc.fvalue);
+                    assert_eq!(arinsal_maps::get(registers.x_reg_array[0], key), Ok(None));
+                } else {
+                    registers.x_reg_array[0] = result;
+                }
+            }
+            let map = registers.x_reg_array[0];
+            let entries = arinsal_maps::iter(map)
+                .unwrap()
+                .map(|(key, value)| Owned::tuple(vec![own(raw(key)), own(raw(value))]))
+                .collect();
+            let words = arinsal_term::size_object(map);
+            assert_eq!(
+                &Owned::tuple(vec![Owned::list(entries), Owned::Int(words as i64)]),
+                snapshot,
+                "round {round}",
+            );
+        }
+    }
+
+    #[test]
+    fn map_instruction_commits_only_the_result() {
+        let reference = arinsal_difftest::RefErl::start().expect("OTP 29.1.1 is required");
+        let module = "map_instruction_commit_probe";
+        let beam = reference
+            .compile_named(
+                module,
+                r#"
+                -module(map_instruction_commit_probe).
+                -export([run/0]).
+                run() ->
+                    M = #{1=>1,2=>2,3=>3},
+                    [M#{1:=11,2:=22,3:=33}, missing(M,4), empty_keys(#{})].
+                missing(Map,K) ->
+                    try Map#{1:=9,K:=4} catch error:R -> R end.
+                empty_keys(Map) ->
+                    try Map#{42.0:=1,42:=2} catch error:R -> R end.
+                "#,
+                &[],
+            )
+            .unwrap();
+        reference.load(module, &beam).unwrap();
+        let expected = reference.call(module, "run", &[]);
+        let arinsal_difftest::CallResult::Ok(expected) = expected else {
+            panic!("reference returned {expected:?}");
+        };
+        let mut process = Process::new(crate::boot::test_runtime());
+        let mut registers = arinsal_beamasm::SchedulerRegisters::default();
+        let reg = registers.x_reg_array.as_mut_ptr().cast();
+        let small = |value| Term::small(value).unwrap();
+        let data = [1, 1, 2, 2, 3, 3].map(|value| raw(small(value)));
+        let map = erts_gc_new_map(process.native_header(), reg, 0, 6, data.as_ptr());
+        registers.x_reg_array[0] = term(map);
+        let words = process.heap.used_words();
+        assert_eq!(
+            erts_gc_update_map_assoc(process.native_header(), reg, 0, 6, data.as_ptr()),
+            map
+        );
+        assert_eq!(
+            erts_gc_update_map_exact(process.native_header(), reg, 0, 6, data.as_ptr()),
+            map
+        );
+        assert_eq!(process.heap.used_words(), words);
+
+        let data = [1, 11, 2, 22, 3, 33].map(|value| raw(small(value)));
+        let updated = erts_gc_update_map_exact(process.native_header(), reg, 0, 6, data.as_ptr());
+        assert_eq!(process.heap.used_words(), words + 6);
+        assert_eq!(
+            term(updated).flatmap_keys_tuple(),
+            term(map).flatmap_keys_tuple()
+        );
+
+        let data = [1, 9, 4, 4].map(|value| raw(small(value)));
+        let words = process.heap.used_words();
+        let missing = erts_gc_update_map_exact(process.native_header(), reg, 0, 4, data.as_ptr());
+        assert_eq!(term(missing), Term::NON_VALUE);
+        assert_eq!(process.heap.used_words(), words);
+        assert_eq!(process.heap.abi.exc.freason, exc::EXC_BADKEY);
+        let badkey = arinsal_etf::OwnedTerm::atom("badkey");
+        let missing =
+            arinsal_etf::OwnedTerm::tuple(vec![badkey.clone(), own(process.heap.abi.exc.fvalue)]);
+
+        let empty = erts_gc_new_map(process.native_header(), reg, 0, 0, std::ptr::null());
+        assert_eq!(process.heap.used_words(), words + 3);
+        registers.x_reg_array[0] = term(empty);
+        let float = TermBuilder::new(&mut crate::ProcessHeapHandle(&mut process.heap)).float(42.0);
+        let data = [small(42), small(2), float, small(1)].map(raw);
+        let words = process.heap.used_words();
+        let missing_empty = erts_gc_update_map_exact(
+            process.native_header(),
+            registers.x_reg_array.as_mut_ptr().cast(),
+            0,
+            4,
+            data.as_ptr(),
+        );
+        assert_eq!(term(missing_empty), Term::NON_VALUE);
+        assert_eq!(process.heap.used_words(), words);
+        assert_eq!(process.heap.abi.exc.freason, exc::EXC_BADKEY);
+        let missing_empty =
+            arinsal_etf::OwnedTerm::tuple(vec![badkey, own(process.heap.abi.exc.fvalue)]);
+        assert_eq!(
+            arinsal_etf::OwnedTerm::list(vec![own(updated), missing, missing_empty]),
+            expected
+        );
+    }
+
+    #[test]
+    fn new_map_builds_a_hashmap_from_committed_leaves() {
+        let reference = arinsal_difftest::RefErl::start().expect("OTP 29.1.1 is required");
+        let expected = reference
+            .eval("maps:to_list(maps:from_list([{I,I}||I<-lists:seq(1,33)]++[{1,99}]))")
+            .unwrap();
+        let mut process = Process::new(crate::boot::test_runtime());
+        let mut registers = arinsal_beamasm::SchedulerRegisters::default();
+        let reg = registers.x_reg_array.as_mut_ptr().cast();
+        let small = |value| raw(Term::small(value).unwrap());
+        let data: Vec<_> = (1..=33)
+            .flat_map(|i| [small(i), small(i)])
+            .chain([small(1), small(99)])
+            .collect();
+        let padding = process.heap.words_left() - data.len();
+        TermBuilder::new(&mut crate::ProcessHeapHandle(&mut process.heap))
+            .tuple(&vec![Term::NIL; padding - 1])
+            .unwrap();
+        let map = erts_gc_new_map(
+            process.native_header(),
+            reg,
+            0,
+            data.len() as u64,
+            data.as_ptr(),
+        );
+        assert!(term(map).is_hashmap_head());
+        assert_eq!(process.heap.words_left(), 0);
+        assert!(process.heap.fragment_words() > 0);
+        let actual = arinsal_maps::iter(term(map))
+            .unwrap()
+            .map(|(key, value)| arinsal_etf::OwnedTerm::tuple(vec![own(raw(key)), own(raw(value))]))
+            .collect();
+        assert_eq!(arinsal_etf::OwnedTerm::list(actual), expected);
     }
 
     fn own(bits: u64) -> arinsal_etf::OwnedTerm {

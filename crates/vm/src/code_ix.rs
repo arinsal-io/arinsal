@@ -10,7 +10,7 @@
 //! runs with `ERTS_SAVE_CALLS_CODE_IX`, whose address of every export is the save_calls
 //! dispatch fragment.
 
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub(crate) mod raw;
@@ -147,8 +147,6 @@ pub(crate) struct CodeIndexes {
     tables: [RawSlot<CodeTables>; ERTS_NUM_CODE_IX],
     /// `r[ERTS_NUM_CODE_IX]` in beam_ranges.c: sorted module ranges.
     ranges: [RawSlot<CodeRanges>; ERTS_NUM_CODE_IX],
-    /// `r[ERTS_NUM_CODE_IX].mid` in beam_ranges.c: the per-index search midpoint.
-    range_mid: [AtomicUsize; ERTS_NUM_CODE_IX],
     /// Installed when the owning runtime creates its scheduler; boot-time replacements wait here.
     retire_hook: OnceLock<Box<dyn Fn(RetireOp) + Send + Sync>>,
     /// Boot and no-progress replacements stay owned here until scheduler progress resumes or the
@@ -173,7 +171,6 @@ impl CodeIndexes {
         Self {
             tables: std::array::from_fn(|_| RawSlot::new(Arc::clone(&initial))),
             ranges: std::array::from_fn(|_| RawSlot::new(Arc::new(CodeRanges::new(0)))),
-            range_mid: std::array::from_fn(|_| AtomicUsize::new(0)),
             retire_hook: OnceLock::new(),
             pending_retired: Mutex::new(Vec::new()),
             permission: Mutex::default(),
@@ -264,13 +261,8 @@ impl CodeIndexes {
     // Port of erts/emulator/beam/beam_ranges.c:307-327 (find_range:
     // `r[erts_active_code_ix()]`), OTP-29.1.1.
     #[inline(always)]
-    pub(crate) fn with_active_code_ranges<R>(
-        &self,
-        read: impl FnOnce(&[crate::beam_ranges::Range], &AtomicUsize) -> R,
-    ) -> R {
-        let index = self.active();
-        self.ranges[index]
-            .read(|ranges| ranges.with(|entries| read(entries, &self.range_mid[index])))
+    pub(crate) fn with_active_code_ranges<R>(&self, read: impl FnOnce(&CodeRanges) -> R) -> R {
+        self.ranges[self.active()].read(read)
     }
 
     /// Read the active export table without loading the unrelated module-range table.
@@ -298,7 +290,7 @@ impl CodeIndexes {
     fn end_staging_code_ranges(&self) {
         let index = self.staging();
         let active = self.active();
-        let midpoint = self.ranges[index].read(|staging| {
+        self.ranges[index].read(|staging| {
             staging.with_staging_mut(|ranges| {
                 if active != index {
                     self.ranges[active].read(|active_ranges| {
@@ -314,10 +306,9 @@ impl CodeIndexes {
                 }
                 ranges.retain(|range| range.end() > range.start());
                 ranges.sort_unstable_by_key(crate::beam_ranges::Range::start);
-                ranges.len() / 2
-            })
+            });
+            staging.set_midpoint();
         });
-        self.range_mid[index].store(midpoint, Ordering::Relaxed);
     }
 
     /// Adds a compiled module range to the index being staged by the code loader.
@@ -335,13 +326,9 @@ impl CodeIndexes {
         self.seize(true);
         let active = self.active();
         self.ranges[active].read(|ranges| {
-            ranges.with(|entries| {
-                if let Some(range) =
-                    crate::beam_ranges::find_range_with(entries, start, &self.range_mid[active])
-                {
-                    range.retire();
-                }
-            });
+            if let Some(range) = ranges.find_range(start) {
+                range.retire();
+            }
         });
         self.release();
     }

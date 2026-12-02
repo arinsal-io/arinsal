@@ -20,17 +20,25 @@ use super::PortDataBlock;
 // Port of erts/emulator/beam/erl_hl_timer.c (erts_set_port_timer), OTP-29.1.1.
 pub(super) fn start_port_timer(
     runtime: &'static crate::process::Runtime,
-    ms: u64,
-    request: arinsal_drv::PortTimerRequest,
+    ms: i64,
+    owner: arinsal_drv::PortRef,
 ) -> u64 {
     let scheduler = runtime
         .scheduler()
         .expect("VM ports are created after scheduler startup");
-    let (port, epoch, owner) = request.into_parts();
-    // SAFETY: `PortTimerRequest` is made from the embedded `DriverPort` pointer and owns a
-    // `PortRef` to its enclosing port header; converting that owner preserves the allocation.
-    let receiver = unsafe { arinsal_sched::PortTimerReceiver::new(port, epoch, owner.into_run()) };
+    // SAFETY: make_driver_handle embeds DriverPort in its Arc<PortHandle> and initializes
+    // DriverPort's self weak reference from that same allocation.
+    let receiver = unsafe { arinsal_drv::PortTimerReceiver::new(owner) };
     scheduler.start_port_timer(ms, receiver)
+}
+
+// Port of erts/emulator/beam/erl_hl_timer.c (erts_read_port_timer), OTP-29.1.1.
+pub(super) fn read_port_timer(runtime: &crate::process::Runtime, timer: u64) -> i64 {
+    let scheduler = runtime
+        .scheduler()
+        .expect("VM ports are created after scheduler startup");
+    // SAFETY: DriverPort::read_timer loads this pointer while holding its progress delay.
+    unsafe { scheduler.read_port_timer(timer) }
 }
 
 /// `SET_CLOEXEC(fd)`: `fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC)`.

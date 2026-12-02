@@ -408,11 +408,7 @@ pub(crate) unsafe fn handle_cont_signals(
                     let origin = crate::proc_create::ProcessMonitorData::take_signal_half(node);
                     if kind == sigtag::TYPE_MON_SUSPEND {
                         if let Some(target) = (*c_p).lt_monitors.remove_target_of(&origin) {
-                            crate::suspend::release(
-                                &mut *c_p,
-                                ctx.pid(),
-                                target.view().suspend_state(),
-                            );
+                            crate::suspend::release(&mut *c_p, ctx, target.view().suspend_state());
                             crate::proc_create::ProcessMonitor::release_both(origin, target);
                             2
                         } else {
