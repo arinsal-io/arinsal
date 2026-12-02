@@ -66,12 +66,7 @@ impl Process {
     /// Insert a flush signal and set `FS_FLUSHING_SIGS`.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:3520-3560
     // (`erts_proc_sig_init_flush_signals`), OTP-29.1.1.
-    pub(crate) fn erts_proc_sig_init_flush_signals(
-        &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
-        flags: i32,
-        from: Term,
-    ) {
+    pub(crate) fn erts_proc_sig_init_flush_signals(&mut self, flags: i32, from: Term) {
         debug_assert!(
             *self.inbox.flags_mut()
                 & (crate::receive::FS_FLUSHING_SIGS | crate::receive::FS_FLUSHED_SIGS)
@@ -80,19 +75,31 @@ impl Process {
         // `proc_queue_signal(NULL, id, ..)`: the flush is queued as sent by `id` (a pid or a
         // port), which selects the outer-queue buffer slot.
         let (from_id, force_flush, slot) = match flags {
-            ERTS_PROC_SIG_FLUSH_FLG_FROM_ALL => (Term::from(ctx.pid()), true, None),
+            ERTS_PROC_SIG_FLUSH_FLG_FROM_ALL => (
+                Term::from(self.self_pid().expect("a running process has a pid")),
+                true,
+                None,
+            ),
             ERTS_PROC_SIG_FLUSH_FLG_FROM_ID => (from, false, None),
             _ => {
                 self.set_gc_enabled(false);
-                crate::proc_create::raw::fetch_signals(self, ctx);
+                crate::proc_create::raw::fetch_signals(self);
                 *self.inbox.flags_mut() |= crate::receive::FS_FLUSHING_SIGS;
                 return;
             }
         };
-        ctx.queue_self_flush(from_id, force_flush, slot)
-            .expect("Failed to send flush signal to ourselves");
+        let probe = self
+            .signal_probe()
+            .expect("a running process has a signal queue");
+        arinsal_sched::erts_get_scheduler_data(|esdp| {
+            probe
+                .process::<Process>()
+                .queue_self_flush(esdp, from_id, force_flush, slot)
+                .expect("Failed to send flush signal to ourselves");
+        })
+        .expect("signal flushing runs on a scheduler");
         self.set_gc_enabled(false);
-        crate::proc_create::raw::fetch_signals(self, ctx);
+        crate::proc_create::raw::fetch_signals(self);
         *self.inbox.flags_mut() |= crate::receive::FS_FLUSHING_SIGS;
     }
 
@@ -117,53 +124,35 @@ impl Process {
                 .maybe_self_sigs()
         {
             if state & arinsal_sched::psflg::MSG_SIG_IN_Q != 0 {
-                crate::proc_create::raw::probe_fetch_signals(c_p);
+                crate::proc_create::raw::fetch_signals(c_p);
             }
             return Ok(FlushSignals::Done);
         }
-        let probe = *c_p
-            .signal_probe()
-            .expect("a running process has its signal probe");
-        arinsal_sched::erts_proc_sched_data(c_p, |c_p, esdp| {
-            esdp.with_c_p(&probe, c_p, |c_p, ctx| {
-                c_p.pi_maybe_flush_signals_with_ctx(ctx, start_flush, state)
-            })
-        })
-        .expect("a running process has scheduler data")
-    }
-
-    fn pi_maybe_flush_signals_with_ctx(
-        &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
-        start_flush: bool,
-        mut state: u32,
-    ) -> Result<FlushSignals, VmError> {
-        use crate::receive::{FS_FLUSHED_SIGS, FS_FLUSHING_SIGS};
+        let mut state = state;
         if start_flush {
-            self.erts_proc_sig_init_flush_signals(
-                ctx,
+            c_p.erts_proc_sig_init_flush_signals(
                 ERTS_PROC_SIG_FLUSH_FLG_FROM_ID,
-                Term::from(ctx.pid()),
+                Term::from(c_p.self_pid().expect("a running process has a pid")),
             );
-            if self.heap.abi.sig_qs.flags & FS_FLUSHED_SIGS != 0 {
-                self.heap.abi.sig_qs.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
-                self.set_gc_enabled(true);
+            if c_p.heap.abi.sig_qs.flags & FS_FLUSHED_SIGS != 0 {
+                c_p.heap.abi.sig_qs.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
+                c_p.set_gc_enabled(true);
                 return Ok(FlushSignals::Done);
             }
         }
-        debug_assert!(self.heap.abi.sig_qs.flags & FS_FLUSHING_SIGS != 0);
-        let mut reds_left = self.heap.abi.fcalls;
+        debug_assert!(c_p.heap.abi.sig_qs.flags & FS_FLUSHING_SIGS != 0);
+        let mut reds_left = c_p.heap.abi.fcalls;
         loop {
             let mut sreds = reds_left;
             let max = sreds;
-            crate::proc_create::raw::handle_incoming(self, ctx, &mut state, &mut sreds, max, true);
-            super::executor::bump_fcalls(&mut self.heap.abi.fcalls, sreds);
+            crate::proc_create::raw::handle_incoming(c_p, &mut state, &mut sreds, max, true);
+            super::executor::bump_fcalls(&mut c_p.heap.abi.fcalls, sreds);
             if state & arinsal_sched::psflg::EXITING != 0 {
                 return Ok(FlushSignals::Exiting);
             }
-            if self.heap.abi.sig_qs.flags & FS_FLUSHED_SIGS != 0 {
-                self.heap.abi.sig_qs.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
-                self.set_gc_enabled(true);
+            if c_p.heap.abi.sig_qs.flags & FS_FLUSHED_SIGS != 0 {
+                c_p.heap.abi.sig_qs.flags &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
+                c_p.set_gc_enabled(true);
                 return Ok(FlushSignals::Done);
             }
             reds_left -= sreds;
@@ -177,7 +166,6 @@ impl Process {
     // Port of erts/emulator/beam/bif.c:5452-5498 (`bif_handle_signals_return`), OTP-29.1.1.
     pub(crate) fn bif_handle_signals_return(
         &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
         from: Term,
         value: Term,
     ) -> Result<Term, VmError> {
@@ -194,7 +182,7 @@ impl Process {
             } else {
                 ERTS_PROC_SIG_FLUSH_FLG_FROM_ALL
             };
-            self.erts_proc_sig_init_flush_signals(ctx, flags, from);
+            self.erts_proc_sig_init_flush_signals(flags, from);
             if *self.inbox.flags_mut() & FS_FLUSHED_SIGS != 0 {
                 *self.inbox.flags_mut() &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
                 self.set_gc_enabled(true);
@@ -203,11 +191,11 @@ impl Process {
         }
         debug_assert!(*self.inbox.flags_mut() & FS_FLUSHING_SIGS != 0);
         let mut reds_left = self.heap.abi.fcalls;
-        let mut state = ctx.proc_state().load(Ordering::Acquire);
+        let mut state = self.heap.abi.state.load(Ordering::Relaxed);
         while reds_left > 0 {
             let mut sreds = reds_left;
             let max = sreds;
-            crate::proc_create::raw::handle_incoming(self, ctx, &mut state, &mut sreds, max, true);
+            crate::proc_create::raw::handle_incoming(self, &mut state, &mut sreds, max, true);
             super::executor::bump_fcalls(&mut self.heap.abi.fcalls, sreds);
             Self::erts_bif_chk_exited(self)?;
             if *self.inbox.flags_mut() & FS_FLUSHED_SIGS != 0 {
@@ -250,7 +238,6 @@ impl Process {
     // insert_prepared_prio_msg_attached, OTP-29.1.1.
     pub(super) fn convert_prepared_signal(
         &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
         next: SaveField,
         mut node: MessageNode,
         priority: bool,
@@ -261,7 +248,15 @@ impl Process {
             let from = node.message_from();
             let (field, term, cnt) = self.insert_prio_message(node);
             if traced {
-                crate::trace::receive_event(None, self, ctx, term, from);
+                let probe = *self
+                    .signal_probe()
+                    .expect("a running process has a signal queue");
+                arinsal_sched::erts_get_scheduler_data(|esdp| {
+                    esdp.with_c_p(&probe, &mut *self, |c_p, ctx| {
+                        crate::trace::receive_event(None, c_p, ctx, term, from);
+                    })
+                })
+                .expect("receive tracing runs on a scheduler");
             }
             crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                 &mut self.psd,
@@ -290,7 +285,6 @@ impl Process {
     // insert_prepared_prio_msg), OTP-29.1.1.
     pub(super) fn convert_prepared_exit_signal(
         &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
         next: SaveField,
         signal: MessageNodePtr,
         priority: bool,
@@ -298,7 +292,7 @@ impl Process {
     ) -> (SaveField, i32) {
         if priority {
             let node = self.sig_cont_mut().remove_nm_sig(signal, None);
-            self.convert_prepared_signal(ctx, next, node, true, traced)
+            self.convert_prepared_signal(next, node, true, traced)
         } else {
             self.sig_cont_mut()
                 .convert_prepared_sig_to_msg(signal, traced);
@@ -370,8 +364,7 @@ impl Process {
     /// (ERTS_PSFLG_RUNNING_SYS) goes on to run the receive that takes the message.
     // Port of erts/emulator/beam/erl_proc_sig_queue.h:2080 (erts_proc_notify_new_message),
     // OTP-29.1.1.
-    pub(super) fn erts_proc_notify_new_message(ctx: &RunCtx<'_, crate::Process>) {
-        let state = ctx.proc_state();
+    pub(super) fn erts_proc_notify_new_message(state: &std::sync::atomic::AtomicU32) {
         if state.load(Ordering::Relaxed) & arinsal_sched::psflg::ACTIVE == 0 {
             state.fetch_or(arinsal_sched::psflg::ACTIVE, Ordering::AcqRel);
         }
@@ -507,9 +500,7 @@ impl Process {
                         if let Some(token) = seq_token {
                             message.attach_seq_token(token);
                         }
-                        self.push_converted_message(
-                            ctx, next, from_term, message, priority, traced,
-                        );
+                        self.push_converted_message(next, from_term, message, priority, traced);
                         // handle_exit_signal (erl_proc_sig_queue.c:4633-4800): converted, `cnt = 1`.
                         break 'exit 1;
                     }
@@ -787,7 +778,6 @@ impl Process {
         if convert_to_message {
             let message = crate::dist::spawn_reply_message(heap, tag, data, token);
             self.push_converted_message(
-                ctx,
                 next,
                 Term::atom(arinsal_term::atoms::SYSTEM),
                 message,
@@ -804,7 +794,7 @@ impl Process {
         runtime: &'static Runtime,
         psd: &std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
         fcalls: &mut i32,
-        ctx: &mut RunCtx<'_, crate::Process>,
+        sender: Pid,
         from: Term,
         operation: crate::monitor_link::UnlinkOp,
     ) {
@@ -813,10 +803,19 @@ impl Process {
                 crate::proc_create::MonitorInfo,
                 crate::proc_create::OriginMonitor,
                 Event<Message>,
-            >(ctx.pid().into());
-            let _ = ctx.signal_node(Pid::from_internal(from), ack, sigtag::OP_UNLINK_ACK);
+            >(sender.into());
+            arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
+                let _ = arinsal_sched::erts_proc_sig_send_signal_node(
+                    esdp,
+                    sender,
+                    Pid::from_internal(from),
+                    ack,
+                    sigtag::OP_UNLINK_ACK,
+                );
+            })
+            .expect("unlink signal handling runs on a scheduler");
         } else {
-            crate::port::unlink_ack(runtime, psd, fcalls, ctx.pid(), operation);
+            crate::port::unlink_ack(runtime, psd, fcalls, sender, operation);
         }
     }
 
@@ -856,14 +855,13 @@ impl Process {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_suspend), OTP-29.1.1.
     fn handle_suspend(
         &mut self,
-        ctx: &mut RunCtx<'_, Process>,
         monitor: std::ptr::NonNull<crate::monitor_link::ProcessSuspendMonitor>,
         yield_: &mut bool,
     ) {
         use crate::monitor_link::raw;
         use crate::proc_create::raw::{init_pending_suspend, pending_suspend};
-        if ctx.proc_state().load(Ordering::Relaxed) & arinsal_sched::psflg::DIRTY_RUNNING == 0 {
-            crate::suspend::activate(self, ctx, raw::suspend_state(monitor));
+        if self.heap.abi.state.load(Ordering::Relaxed) & arinsal_sched::psflg::DIRTY_RUNNING == 0 {
+            crate::suspend::activate(self, raw::suspend_state(monitor));
             *yield_ = true;
         } else {
             if pending_suspend(&mut self.psd).is_none() {
@@ -872,35 +870,6 @@ impl Process {
             let pending = pending_suspend(&mut self.psd).expect("pending dirty suspend");
             raw::push_pending_suspend(&mut pending.mon, monitor);
         }
-    }
-
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_pending_suspend),
-    // OTP-29.1.1. Runs under MAIN before the dirty scheduler gives up the process.
-    pub(crate) fn erts_proc_sig_handle_pending_suspend(&mut self, ctx: &RunCtx<'_, Process>) {
-        use crate::monitor_link::raw::pop_pending_suspend;
-        use crate::proc_create::raw::{free_pending_suspend, pending_suspend};
-        if pending_suspend(&mut self.psd).is_none() {
-            return;
-        }
-        let exiting =
-            self.heap.abi.state.load(Ordering::Relaxed) & arinsal_sched::psflg::EXITING != 0;
-        while let Some(monitor) =
-            pending_suspend(&mut self.psd).and_then(|pending| pop_pending_suspend(&mut pending.mon))
-        {
-            if !exiting && monitor.in_table() {
-                crate::suspend::activate(self, ctx, monitor.view().suspend_state());
-            }
-        }
-        let state = self.heap.abi.state.load(Ordering::Relaxed);
-        while let Some(node) = pending_suspend(&mut self.psd)
-            .and_then(|pending| arinsal_sched::OwnedSignal::pop_pending(&mut pending.sync))
-        {
-            if let Ok(scheduler) = self.runtime.scheduler() {
-                let (requester, reply) = crate::suspend::sync_reply_node(node, state);
-                let _ = scheduler.send_node(requester, reply);
-            }
-        }
-        free_pending_suspend(&mut self.psd);
     }
 }
 
@@ -959,9 +928,9 @@ impl Process {
                         .is_none_or(|fragment| fragment.seq_token.is_none());
                 });
                 let (_, cost) =
-                    self.convert_prepared_exit_signal(ctx, next, signal, prio_link_removed, traced);
+                    self.convert_prepared_exit_signal(next, signal, prio_link_removed, traced);
                 cnt += cost;
-                Self::erts_proc_notify_new_message(ctx);
+                Self::erts_proc_notify_new_message(&self.heap.abi.state);
             } else if data.reason != Term::atom(arinsal_term::atoms::NORMAL) {
                 let mut node = self.sig_cont_mut().remove_nm_sig(signal, None);
                 queued_mut(&mut node).term = data.message;
@@ -1091,7 +1060,7 @@ impl Process {
             if let Some(token) = seq_token {
                 message.attach_seq_token(token);
             }
-            self.push_converted_message(ctx, next, sender, message, prio, traced);
+            self.push_converted_message(next, sender, message, prio, traced);
             if was_linked {
                 self.trace_getting_unlinked(ctx, from);
             }
@@ -1170,30 +1139,6 @@ impl Process {
         self.heap.link_message_buffer(heap.into_fragment());
         tuple
     }
-
-    /// Handle incoming signals while this process is in a dirty state. A dirty signal
-    /// handler process calls this with `ctx` acting as this process.
-    ///
-    /// Port of erts/emulator/beam/erl_proc_sig_queue.c:8893
-    /// (erts_internal_dirty_process_handle_signals_1), OTP-29.1.1. Collections are deferred
-    /// until the job returns, and an exit signal makes the process exiting: pending requests
-    /// fail now and it terminates on a normal scheduler.
-    ///
-    /// Signals are handled within the handler's reductions; returns `false` when some are
-    /// left (`more`), so the handler calls again.
-    pub(crate) fn handle_dirty_signals(
-        &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
-        reds: &mut i32,
-    ) -> bool {
-        let gc = self.set_gc_enabled(false);
-        let max_reds = *reds;
-        let mut state = ctx.proc_state().load(Ordering::Acquire);
-        let done =
-            crate::proc_create::raw::handle_incoming(self, ctx, &mut state, reds, max_reds, false);
-        self.set_gc_enabled(gc);
-        done || state & arinsal_sched::psflg::EXITING != 0
-    }
 }
 
 /// `func` of an `ErtsProcSigRPC`: runs in the receiving process `c_p` with `arg`. `redsp` is
@@ -1258,7 +1203,7 @@ pub(crate) fn erts_proc_sig_send_rpc_request_prio(
     let (id, res) = if reply {
         let id = c_p.next_ref();
         let res = crate::signals::reference(c_p, id);
-        crate::port::set_save_end(c_p, ctx);
+        crate::port::set_save_end(c_p);
         (Some(id), res)
     } else {
         (None, Term::atom(arinsal_term::atoms::OK))
@@ -1324,26 +1269,22 @@ impl Process {
             reds = -reds;
         }
         let out_cnt = reds * SIG_REDS_CNT_FACTOR;
-        // `rp = erts_proc_lookup(rpc->requester)`: the send below drops the reply of a gone
-        // requester, and `bp` with it.
         if let Some(id) = id {
-            // hsz = 3 + sizeof(ErtsORefThing)/sizeof(Eterm), plus the result copied out of `bp`
-            // (Arinsal's message fragment holds one heap, erts chains `bp` as `hfrag.next`).
-            let res_words = if bp.is_some() { size_object(res) } else { 0 };
-            let mut heap = arinsal_term::message::MessageHeapBlock::with_words(3 + 3 + res_words);
-            let res = if bp.is_some() {
-                arinsal_term::copy_term_infallible(res, &mut heap)
-            } else {
-                res
-            };
-            drop(bp);
-            let reference =
-                Term::local_ref(&mut heap, arinsal_sched::unique::ordinary_ref_words(id));
-            let msg = TermBuilder::new(&mut heap).tuple2(reference, res);
-            match ctx.send(requester, Message::from_heap_block(msg, heap)) {
-                Ok(()) | Err(arinsal_sched::Error::NoProcess) => {}
-                Err(error) => panic!("erts_proc_sig_send_rpc_request reply has no error: {error}"),
-            }
+            let esdp = ctx.esdp();
+            let from = ctx.pid();
+            arinsal_sched::erts_proc_lookup(esdp, requester, |rp| {
+                let mut node = Message::alloc_message_fragment(from.into(), 6, true, |heap| {
+                    let reference =
+                        Term::local_ref(heap, arinsal_sched::unique::ordinary_ref_words(id));
+                    TermBuilder::new(heap).tuple2(reference, res)
+                });
+                if let Some(bp) = bp {
+                    node.heap_fragment()
+                        .expect("combined RPC reply")
+                        .attach_message_buffer(bp.into_fragment());
+                }
+                let _ = arinsal_sched::erts_queue_proc_message(esdp, rp.proc_ref(), node);
+            });
         }
         out_cnt
     }

@@ -1559,7 +1559,6 @@ fn send_copy_request(process: &mut Process, args: &[Term]) -> Result<Term, VmErr
                 })
         } else {
             let mut task = Some(crate::signals::Pending {
-                id: process.next_ref(),
                 from: requester,
                 op: crate::signals::RemoteOp::CopyLiteralArea {
                     area_id,

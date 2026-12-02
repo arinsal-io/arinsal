@@ -7,12 +7,13 @@
 mod cq;
 mod raw;
 
-use std::{cell::RefCell, pin::Pin, sync::atomic::Ordering};
+use std::{cell::Cell, pin::Pin, sync::atomic::Ordering};
 
-use crate::twheel::{TIMER_WHEEL_MSEC, TWheelTimer, TimerWheel};
+use crate::twheel::TWheelTimer;
+#[cfg(test)]
+use crate::twheel::{TIMER_WHEEL_MSEC, TimerWheel};
 
 pub(crate) use cq::CanceledTimerQueue;
-pub(crate) use raw::{ScheduleLaterCleanup, scheduler_timer_wheel};
 
 pub use arinsal_drv::PortTimerReceiver;
 pub(crate) use raw::BifTimerYieldCursor;
@@ -35,7 +36,8 @@ pub(crate) const BIF_TIMER_SHORT_TIME: i64 = 5000;
 // setup_bif_timer: `tmo < ERTS_TIMER_WHEEL_MSEC`), OTP-29.1.1.
 #[derive(Clone, Copy, Debug)]
 pub struct TimeoutPos {
-    pub(crate) pos: u64,
+    /// The absolute position in the timer wheel's millisecond ticks.
+    pub pos: u64,
     pub(crate) hlt: bool,
     pub(crate) short_time: bool,
 }
@@ -52,16 +54,16 @@ impl<T: crate::Task> crate::RunCtx<'_, T> {
     /// in the sleep queue keeps its original timer.
     // Port of erts/emulator/beam/erl_hl_timer.c (erts_set_proc_timer_term,
     // set_proc_timer_common, create_tw_timer, create_hl_timer), OTP-29.1.1.
-    pub fn erts_set_proc_timer_term(&self, timeout_pos: u64) {
+    pub fn erts_set_proc_timer_term(&self, position: TimeoutPos) {
         let timer = self.proc.receive_timer();
         if timer.word.load(Ordering::Relaxed) != 0 {
             return;
         }
         let service = self
             .esdp
-            .timer_wheel()
+            .timer_service()
             .expect("a receive timer has a normal scheduler");
-        let tmr = service.wheel.insert_proc(timeout_pos, self.proc);
+        let tmr = service.insert_proc(self.esdp, position, self.proc);
         timer.word.store(tmr, Ordering::Release);
     }
 }
@@ -87,17 +89,19 @@ impl crate::ReceiveTimer {
 
 /// The `time_rbt_*` instance of `erl_rbtree.h`, with every node embedded in its timer.
 struct TimerTree<T: crate::Task> {
-    root: Option<TimerPtr<T>>,
+    root: Cell<Option<TimerPtr<T>>>,
 }
 
 impl<T: crate::Task> TimerTree<T> {
     fn new() -> Self {
-        Self { root: None }
+        Self {
+            root: Cell::new(None),
+        }
     }
 
     #[cfg(test)]
     fn root(&self) -> Option<TimerPtr<T>> {
-        self.root
+        self.root.get()
     }
 
     fn parent(node: TimerPtr<T>) -> Option<TimerPtr<T>> {
@@ -144,13 +148,13 @@ impl<T: crate::Task> TimerTree<T> {
     }
 
     // Port of erts/emulator/beam/erl_rbtree.h (time_rbt_lookup_insert), OTP-29.1.1.
-    fn lookup_insert(&mut self, node: TimerPtr<T>) -> Option<TimerPtr<T>> {
+    fn lookup_insert(&self, node: TimerPtr<T>) -> Option<TimerPtr<T>> {
         node.set_time_parent_word(0);
         node.set_time_children(None, None);
         node.set_time_same_time(None);
         let key = node.hl_timeout();
         let mut parent = None;
-        let mut cursor = self.root;
+        let mut cursor = self.root.get();
         while let Some(current) = cursor {
             parent = Some(current);
             match key.cmp(&current.hl_timeout()) {
@@ -171,13 +175,13 @@ impl<T: crate::Task> TimerTree<T> {
             self.insert_fixup(node);
         } else {
             Self::set_black(node);
-            self.root = Some(node);
+            self.root.set(Some(node));
         }
         None
     }
 
     // Port of erts/emulator/beam/erl_rbtree.h (time_rbt_left_rotate__), OTP-29.1.1.
-    fn rotate_left(&mut self, x: TimerPtr<T>) {
+    fn rotate_left(&self, x: TimerPtr<T>) {
         let y = Self::right(x).expect("left rotation has a right child");
         let beta = Self::left(y);
         Self::set_right(x, beta);
@@ -193,14 +197,14 @@ impl<T: crate::Task> TimerTree<T> {
                 Self::set_right(parent, Some(y));
             }
         } else {
-            self.root = Some(y);
+            self.root.set(Some(y));
         }
         Self::set_left(y, Some(x));
         Self::set_parent(x, Some(y));
     }
 
     // Port of erts/emulator/beam/erl_rbtree.h (time_rbt_right_rotate__), OTP-29.1.1.
-    fn rotate_right(&mut self, x: TimerPtr<T>) {
+    fn rotate_right(&self, x: TimerPtr<T>) {
         let y = Self::left(x).expect("right rotation has a left child");
         let beta = Self::right(y);
         Self::set_left(x, beta);
@@ -216,14 +220,14 @@ impl<T: crate::Task> TimerTree<T> {
                 Self::set_left(parent, Some(y));
             }
         } else {
-            self.root = Some(y);
+            self.root.set(Some(y));
         }
         Self::set_right(y, Some(x));
         Self::set_parent(x, Some(y));
     }
 
     // Port of erts/emulator/beam/erl_rbtree.h (time_rbt_insert_fixup__), OTP-29.1.1.
-    fn insert_fixup(&mut self, mut node: TimerPtr<T>) {
+    fn insert_fixup(&self, mut node: TimerPtr<T>) {
         while Self::red(Self::parent(node)) {
             let parent = Self::parent(node).expect("red parent exists");
             let grand = Self::parent(parent).expect("red parent has a parent");
@@ -265,14 +269,14 @@ impl<T: crate::Task> TimerTree<T> {
                 }
             }
         }
-        if let Some(root) = self.root {
+        if let Some(root) = self.root.get() {
             Self::set_black(root);
         }
     }
 
     // Port of erts/emulator/beam/erl_rbtree.h (time_rbt_smallest), OTP-29.1.1.
     fn smallest(&self) -> Option<TimerPtr<T>> {
-        let mut node = self.root?;
+        let mut node = self.root.get()?;
         while let Some(left) = Self::left(node) {
             node = left;
         }
@@ -287,7 +291,7 @@ impl<T: crate::Task> TimerTree<T> {
     }
 
     // Port of erts/emulator/beam/erl_rbtree.h (time_rbt_replace__), OTP-29.1.1.
-    fn replace(&mut self, old: TimerPtr<T>, new: TimerPtr<T>) {
+    fn replace(&self, old: TimerPtr<T>, new: TimerPtr<T>) {
         debug_assert_eq!(old.hl_timeout(), new.hl_timeout());
         let parent = Self::parent(old);
         let left = Self::left(old);
@@ -299,8 +303,8 @@ impl<T: crate::Task> TimerTree<T> {
                 Self::set_right(parent, Some(new));
             }
         } else {
-            debug_assert_eq!(self.root, Some(old));
-            self.root = Some(new);
+            debug_assert_eq!(self.root.get(), Some(old));
+            self.root.set(Some(new));
         }
         if let Some(left) = left {
             Self::set_parent(left, Some(new));
@@ -315,7 +319,7 @@ impl<T: crate::Task> TimerTree<T> {
     }
 
     // Port of erts/emulator/beam/erl_rbtree.h (time_rbt_delete), OTP-29.1.1.
-    fn delete(&mut self, node: TimerPtr<T>) {
+    fn delete(&self, node: TimerPtr<T>) {
         let mut moved = node;
         let mut moved_was_red = Self::red(Some(moved));
         let replacement;
@@ -370,7 +374,7 @@ impl<T: crate::Task> TimerTree<T> {
     }
 
     // Port of erts/emulator/beam/erl_rbtree.h (time_rbt_delete), OTP-29.1.1.
-    fn transplant(&mut self, old: TimerPtr<T>, new: Option<TimerPtr<T>>) {
+    fn transplant(&self, old: TimerPtr<T>, new: Option<TimerPtr<T>>) {
         let parent = Self::parent(old);
         if let Some(parent) = parent {
             if Self::left(parent) == Some(old) {
@@ -379,7 +383,7 @@ impl<T: crate::Task> TimerTree<T> {
                 Self::set_right(parent, new);
             }
         } else {
-            self.root = new;
+            self.root.set(new);
         }
         if let Some(new) = new {
             Self::set_parent(new, parent);
@@ -388,12 +392,12 @@ impl<T: crate::Task> TimerTree<T> {
 
     // Port of erts/emulator/beam/erl_rbtree.h (time_rbt_delete), OTP-29.1.1.
     fn delete_fixup(
-        &mut self,
+        &self,
         mut node: Option<TimerPtr<T>>,
         mut parent: Option<TimerPtr<T>>,
         mut node_is_left: bool,
     ) {
-        while node != self.root && !Self::red(node) {
+        while node != self.root.get() && !Self::red(node) {
             let Some(parent_node) = parent else {
                 break;
             };
@@ -438,7 +442,7 @@ impl<T: crate::Task> TimerTree<T> {
                         Self::set_black(right);
                     }
                     self.rotate_left(parent_node);
-                    node = self.root;
+                    node = self.root.get();
                     parent = None;
                     node_is_left = false;
                 }
@@ -482,7 +486,7 @@ impl<T: crate::Task> TimerTree<T> {
                         Self::set_black(left);
                     }
                     self.rotate_right(parent_node);
-                    node = self.root;
+                    node = self.root.get();
                     parent = None;
                     node_is_left = false;
                 }
@@ -491,18 +495,6 @@ impl<T: crate::Task> TimerTree<T> {
         if let Some(node) = node {
             Self::set_black(node);
         }
-    }
-
-    /// `time_rbt_foreach`: callback order is unspecified by erts.
-    fn for_each(&self, mut op: impl FnMut(TimerPtr<T>)) {
-        fn walk<T: crate::Task>(node: Option<TimerPtr<T>>, op: &mut impl FnMut(TimerPtr<T>)) {
-            if let Some(node) = node {
-                walk(TimerTree::<T>::left(node), op);
-                op(node);
-                walk(TimerTree::<T>::right(node), op);
-            }
-        }
-        walk(self.root, &mut op);
     }
 
     #[cfg(test)]
@@ -533,11 +525,11 @@ impl<T: crate::Task> TimerTree<T> {
             similar_asserts::assert_eq!(left, right, "black height differs at key {key}");
             left + usize::from(!TimerTree::red(Some(node)))
         }
-        if let Some(root) = self.root {
+        if let Some(root) = self.root.get() {
             assert!(!Self::red(Some(root)));
             assert_eq!(Self::parent(root), None);
         }
-        walk(self.root, None, None);
+        walk(self.root.get(), None, None);
     }
 }
 
@@ -546,8 +538,9 @@ struct SameTimeListYieldState {
     dummy: i32,
 }
 
+#[repr(C)]
 struct ErtsYieldingTimeoutState<T: crate::Task> {
-    root: Option<TimerPtr<T>>,
+    root: Cell<Option<TimerPtr<T>>>,
     state: SameTimeListYieldState,
 }
 
@@ -600,32 +593,11 @@ fn same_time_list_new_root<T: crate::Task>(root: TimerPtr<T>) {
     }
 }
 
-// Port of erts/emulator/beam/erl_hl_timer.c (same_time_list_foreach), OTP-29.1.1.
-fn same_time_list_foreach<T: crate::Task>(
-    root: Option<TimerPtr<T>>,
-    mut op: impl FnMut(TimerPtr<T>),
-) {
-    if let Some(root) = root {
-        let first = root;
-        let mut timer = first;
-        loop {
-            op(timer);
-            timer = timer
-                .time_list_links()
-                .1
-                .expect("same-time ring has a next timer");
-            if timer == first {
-                break;
-            }
-        }
-    }
-}
-
 // Port of erts/emulator/beam/erl_hl_timer.c (same_time_list_foreach_destroy_yielding),
 // OTP-29.1.1.
 fn same_time_list_foreach_destroy_yielding<T: crate::Task>(
     root: TimerPtr<T>,
-    state: &mut SameTimeListYieldState,
+    state: &SameTimeListYieldState,
     limit: usize,
     mut op: impl FnMut(TimerPtr<T>),
 ) -> bool {
@@ -662,30 +634,43 @@ fn same_time_list_foreach_destroy_yielding<T: crate::Task>(
     }
 }
 
-/// Timer service state that callbacks access while the wheel walks a slot.
-pub(crate) struct WheelData<T: crate::Task> {
-    /// `srv->service_timer`: set at the earliest time-tree timeout.
-    service_timer: Pin<Box<TWheelTimer>>,
+/// The high-level timer service of one normal scheduler.
+// Port of erts/emulator/beam/erl_hl_timer.c (ErtsHLTimerService), OTP-29.1.1.
+#[repr(C)]
+pub(crate) struct TimerService<T: crate::Task> {
+    /// The cross-scheduler cancellation queue, with a scheduler-owned head.
+    pub(crate) canceled_queue: CanceledTimerQueue,
     /// `srv->time_tree`: representative timer nodes too far ahead for the wheel.
     time_tree: TimerTree<T>,
-    /// `srv->next_timeout` and `srv->yield`.
-    next_timeout: Option<TimerPtr<T>>,
-    yielding: ErtsYieldingTimeoutState<T>,
     /// `srv->btm_tree`: the BIF timers started with a reference, by `refn`.
     btm_tree: BtmTree<T>,
-    /// Frees a timer after thread progress (`erts_schedule_thr_prgr_later_cleanup_op`).
-    schedule_cleanup: ScheduleLaterCleanup,
-    /// The timers this service owns are `ErtsTimer<T>` allocations reached by address.
-    _timers: std::marker::PhantomData<TimerPtr<T>>,
-    /// The time of the latest bump; timeouts are measured from it to pick wheel or tree.
-    now: u64,
-    /// The scheduler that owns this service; it is the value of the receivers' tree entries.
-    worker: usize,
+    next_timeout: Cell<Option<TimerPtr<T>>>,
+    yielding: ErtsYieldingTimeoutState<T>,
+    /// Wheel node set at the earliest time-tree timeout.
+    service_timer: TWheelTimer,
 }
 
-impl<T: crate::Task> WheelData<T> {
-    fn is_hlt(&self, timeout: u64) -> bool {
-        timeout.saturating_sub(self.now) >= TIMER_WHEEL_MSEC as u64
+/// Create the permanent service of a normal scheduler.
+// Port of erts/emulator/beam/erl_hl_timer.c (erts_create_timer_service), OTP-29.1.1.
+pub(crate) fn erts_create_timer_service<T: crate::Task>(current: u64) -> &'static TimerService<T> {
+    let service = Box::leak(Box::new(TimerService {
+        canceled_queue: CanceledTimerQueue::new(),
+        time_tree: TimerTree::new(),
+        btm_tree: BtmTree::default(),
+        next_timeout: Cell::new(None),
+        yielding: ErtsYieldingTimeoutState {
+            root: Cell::new(None),
+            state: SameTimeListYieldState::default(),
+        },
+        service_timer: TWheelTimer::new(),
+    }));
+    service.canceled_queue.init(current);
+    service
+}
+
+impl<T: crate::Task> TimerService<T> {
+    fn service_timer(&'static self) -> Pin<&'static TWheelTimer> {
+        Pin::static_ref(&self.service_timer)
     }
 
     /// `create_tw_timer` / `create_hl_timer` with `ERTS_TMR_BIF`: a timer of reference
@@ -693,9 +678,9 @@ impl<T: crate::Task> WheelData<T> {
     /// `receiver.proc`.
     // Port of erts/emulator/beam/erl_hl_timer.c (create_tw_timer, create_hl_timer,
     // init_btm_specifics), OTP-29.1.1.
-    pub(crate) fn create_bif_timer(
-        &mut self,
-        tw: &TimerWheel,
+    pub(crate) fn insert_bif_timer(
+        &'static self,
+        esdp: &crate::ErtsSchedulerData<T>,
         position: TimeoutPos,
         name: Option<arinsal_term::Atom>,
         refn: [u32; 3],
@@ -704,7 +689,7 @@ impl<T: crate::Task> WheelData<T> {
         let index = TimerPtr::create_bif(
             position.hlt,
             position.short_time,
-            self.worker + 1,
+            esdp.worker.expect("BIF timer scheduler") + 1,
             position.pos,
             name,
             refn,
@@ -716,74 +701,94 @@ impl<T: crate::Task> WheelData<T> {
             "duplicate timer ref"
         );
         self.btm_tree.insert_timer(index);
-        self.set_timer(tw, index, position.pos);
+        self.set_timer(esdp, index, position.pos);
         index
     }
 
     /// A port timer (`ERTS_TMR_PORT`): the returned `ErtsTimer *` word goes into
     /// `prt->common.timer`, which holds the second reference.
-    pub(crate) fn insert_port_on(
-        &mut self,
-        tw: &TimerWheel,
+    pub(crate) fn insert_port(
+        &'static self,
+        esdp: &crate::ErtsSchedulerData<T>,
         hlt: bool,
         deadline: u64,
         receiver: PortTimerReceiver,
     ) -> u64 {
-        let index = TimerPtr::create(hlt, self.worker + 1, deadline);
+        let index = TimerPtr::create(
+            hlt,
+            esdp.worker.expect("port timer scheduler") + 1,
+            deadline,
+        );
         index.set_port_receiver(receiver);
-        self.set_timer(tw, index, deadline);
+        self.set_timer(esdp, index, deadline);
         index.to_word()
     }
 
     /// A receive timer (`ERTS_TMR_PROC`) of the process whose reference `proc_` holds: the
     /// returned `ErtsTimer *` word goes into `c_p->common.timer`, which holds the second of
     /// the timer's two references.
-    pub(crate) fn insert_proc_on(
-        &mut self,
-        tw: &TimerWheel,
-        deadline: u64,
+    pub(crate) fn insert_proc(
+        &'static self,
+        esdp: &crate::ErtsSchedulerData<T>,
+        position: TimeoutPos,
         process: crate::ProcPtr<T>,
     ) -> u64 {
-        let index = TimerPtr::create(self.is_hlt(deadline), self.worker + 1, deadline);
+        let index = TimerPtr::create(
+            position.hlt,
+            esdp.worker.expect("receive timer scheduler") + 1,
+            position.pos,
+        );
         index.set_proc_receiver(process);
-        self.set_timer(tw, index, deadline);
+        self.set_timer(esdp, index, position.pos);
         index.to_word()
     }
 
     /// A callback timer (`ERTS_TMR_CALLBACK`).
-    pub(crate) fn insert_callback_on(
-        &mut self,
-        tw: &TimerWheel,
+    pub(crate) fn insert_callback(
+        &'static self,
+        esdp: &crate::ErtsSchedulerData<T>,
+        hlt: bool,
         deadline: u64,
         callback: crate::TimerCallback,
         arg: usize,
     ) {
-        let index = TimerPtr::create(self.is_hlt(deadline), self.worker + 1, deadline);
+        let index = TimerPtr::create(
+            hlt,
+            esdp.worker.expect("callback timer scheduler") + 1,
+            deadline,
+        );
         index.set_callback(callback, arg);
-        self.set_timer(tw, index, deadline);
+        self.set_timer(esdp, index, deadline);
     }
 
-    fn set_timer(&mut self, tw: &TimerWheel, index: TimerPtr<T>, deadline: u64) {
+    fn set_timer(
+        &'static self,
+        esdp: &crate::ErtsSchedulerData<T>,
+        index: TimerPtr<T>,
+        deadline: u64,
+    ) {
         if index.hlt() {
-            self.insert_hl_timer(tw, index);
+            self.insert_hl_timer(esdp, index);
         } else {
             let pos = deadline.min(i64::MAX as u64) as i64;
-            tw.set_timer(index.tw(), tw_timer_timeout::<T>, index.as_arg(), pos);
+            esdp.timer_wheel()
+                .expect("normal scheduler wheel")
+                .set_timer(index.tw(), tw_timer_timeout::<T>, index.as_arg(), pos);
         }
     }
 
     // Port of erts/emulator/beam/erl_hl_timer.c (create_hl_timer), OTP-29.1.1.
-    fn insert_hl_timer(&mut self, tw: &TimerWheel, index: TimerPtr<T>) {
+    fn insert_hl_timer(&'static self, esdp: &crate::ErtsSchedulerData<T>, index: TimerPtr<T>) {
         let deadline = index.hl_timeout();
-        if self
-            .next_timeout
-            .is_none_or(|current| deadline < current.hl_timeout())
-        {
-            if self.next_timeout.is_some() {
-                tw.cancel_timer(self.service_timer.as_ref());
+        let next_timeout = self.next_timeout.get();
+        if next_timeout.is_none_or(|current| deadline < current.hl_timeout()) {
+            if next_timeout.is_some() {
+                esdp.timer_wheel()
+                    .expect("normal scheduler wheel")
+                    .cancel_timer(self.service_timer());
             }
-            self.set_service_timer(tw, deadline);
-            self.next_timeout = Some(index);
+            self.set_service_timer(esdp, deadline);
+            self.next_timeout.set(Some(index));
         }
 
         if let Some(representative) = self.time_tree.lookup_insert(index) {
@@ -793,19 +798,18 @@ impl<T: crate::Task> WheelData<T> {
     }
 
     // Port of erl_hl_timer.c (create_hl_timer and hlt_service_timeout), OTP-29.1.1.
-    fn set_service_timer(&self, tw: &TimerWheel, deadline: u64) {
-        let esdp =
-            arinsal_erts_process::with_head(|esdp| std::ptr::from_ref(esdp).cast_mut().cast())
-                .expect("the high-level timer service runs on its scheduler");
-        tw.set_timer(
-            self.service_timer.as_ref(),
-            hlt_service_timeout::<T>,
-            esdp,
-            deadline.min(i64::MAX as u64) as i64,
-        );
+    fn set_service_timer(&'static self, esdp: &crate::ErtsSchedulerData<T>, deadline: u64) {
+        esdp.timer_wheel()
+            .expect("normal scheduler wheel")
+            .set_timer(
+                self.service_timer(),
+                raw::hlt_service_timeout::<T>,
+                std::ptr::from_ref(esdp).cast_mut().cast(),
+                deadline.min(i64::MAX as u64) as i64,
+            );
     }
 
-    fn unlink_bif_target(&mut self, index: TimerPtr<T>) {
+    fn unlink_bif_target(index: TimerPtr<T>) {
         if index.is_bif_timer() && index.unlink_bif_target() {
             let last = index.get().release_reference();
             debug_assert!(!last, "the wheel still retains the timer");
@@ -813,7 +817,7 @@ impl<T: crate::Task> WheelData<T> {
     }
 
     // Port of erts/emulator/beam/erl_hl_timer.c (hlt_delete_timer), OTP-29.1.1.
-    fn delete_hl_timer(&mut self, tw: &TimerWheel, index: TimerPtr<T>) {
+    fn delete_hl_timer(&'static self, esdp: &crate::ErtsSchedulerData<T>, index: TimerPtr<T>) {
         let parent = index.time_parent_word();
         if parent == NOT_IN_TABLE {
             return;
@@ -829,16 +833,19 @@ impl<T: crate::Task> WheelData<T> {
             container.set_time_same_time(index.time_same_time());
             same_time_list_new_root(container);
             self.time_tree.replace(index, container);
-            if self.next_timeout == Some(index) {
-                self.next_timeout = Some(container);
+            if self.next_timeout.get() == Some(index) {
+                self.next_timeout.set(Some(container));
             }
         } else {
             self.time_tree.delete(index);
-            if self.next_timeout == Some(index) {
-                tw.cancel_timer(self.service_timer.as_ref());
-                self.next_timeout = self.time_tree.smallest();
-                if let Some(next) = self.next_timeout {
-                    self.set_service_timer(tw, next.hl_timeout());
+            if self.next_timeout.get() == Some(index) {
+                esdp.timer_wheel()
+                    .expect("normal scheduler wheel")
+                    .cancel_timer(self.service_timer());
+                let next = self.time_tree.smallest();
+                self.next_timeout.set(next);
+                if let Some(next) = next {
+                    self.set_service_timer(esdp, next.hl_timeout());
                 }
             }
         }
@@ -848,18 +855,10 @@ impl<T: crate::Task> WheelData<T> {
     // Port of erts/emulator/beam/erl_hl_timer.c (tw_timer_dec_refc, hl_timer_dec_refc),
     // OTP-29.1.1.
     #[inline]
-    fn release_entry(&mut self, index: TimerPtr<T>) {
+    fn release_entry(index: TimerPtr<T>) {
         if index.get().release_reference() {
-            self.retire(index);
+            index.schedule_destroy();
         }
-    }
-
-    // Port of erts/emulator/beam/erl_hl_timer.c (tw_timer_dec_refc, hl_timer_dec_refc: the
-    // last reference schedules the destroy later-op), OTP-29.1.1.
-    fn retire(&mut self, index: TimerPtr<T>) {
-        debug_assert!(!index.wheel_active());
-        debug_assert_eq!(index.get().references(), 0);
-        index.schedule_destroy(self.schedule_cleanup);
     }
 
     /// The receiver's timeout won its `common.timer` word (`proc_timeout_common` /
@@ -867,20 +866,17 @@ impl<T: crate::Task> WheelData<T> {
     /// still held by the running timeout.
     // Port of erts/emulator/beam/erl_hl_timer.c (tw_proc_timeout, hlt_proc_timeout,
     // tw_port_timeout, hlt_port_timeout), OTP-29.1.1.
-    pub(crate) fn release_ptimer_handle(&mut self, timer: u64) {
-        let index = TimerPtr::<T>::from_word(timer);
-        if index.get().release_reference() {
-            self.retire(index);
-        }
+    fn release_ptimer_handle(timer: u64) {
+        Self::release_entry(TimerPtr::<T>::from_word(timer));
     }
 
     // Port of erts/emulator/beam/erl_hl_timer.c (bif_timer_timeout: the timer leaves
     // `btm_tree` whether or not its timeout won the state CAS), OTP-29.1.1.
-    fn timeout_finish(&mut self, index: TimerPtr<T>) {
+    fn timeout_finish(&self, index: TimerPtr<T>) {
         if index.is_bif_timer() {
             self.btm_tree.delete_timer(index);
         }
-        self.release_entry(index);
+        Self::release_entry(index);
     }
 }
 
@@ -890,7 +886,7 @@ impl<T: crate::Task> WheelData<T> {
 // bif_timer_timeout), OTP-29.1.1.
 fn timeout_entry<T: crate::Task>(
     esdp: &crate::ErtsSchedulerData<T>,
-    service: &Wheel<T>,
+    service: &TimerService<T>,
     index: TimerPtr<T>,
     high_level: bool,
 ) {
@@ -905,167 +901,76 @@ fn timeout_entry<T: crate::Task>(
         if !high_level && index.is_callback_timer() {
             // tw_callback_timeout drops the wheel's reference before calling out.
             let (callback, arg) = index.callback();
-            service.data.borrow_mut().release_entry(index);
+            TimerService::release_entry(index);
             callback(arg);
             return;
         }
         if esdp.run_queue.fire_timer(index, message, esdp.local()) {
-            service
-                .data
-                .borrow_mut()
-                .release_ptimer_handle(index.to_word());
+            TimerService::<T>::release_ptimer_handle(index.to_word());
         }
         if bif_timed_out {
-            service.data.borrow_mut().unlink_bif_target(index);
+            TimerService::unlink_bif_target(index);
         }
     }
     if high_level {
         // Port of erts/emulator/beam/erl_hl_timer.c (hlt_timeout), OTP-29.1.1.
         index.set_time_parent_word(NOT_IN_TABLE);
     }
-    service.data.borrow_mut().timeout_finish(index);
+    service.timeout_finish(index);
 }
 
 // Port of erts/emulator/beam/erl_hl_timer.c (hlt_service_timeout), OTP-29.1.1.
-fn hlt_service_timeout<T: crate::Task>(arg: *mut ()) {
-    crate::erts_get_scheduler_data::<T, _>(|esdp| {
-        debug_assert_eq!(std::ptr::from_ref(&esdp.common).cast_mut().cast(), arg);
-        let service = &esdp.timer_wheel().expect("normal scheduler").wheel;
-        let (timer, mut state, has_yield_root) = {
-            let mut data = service.data.borrow_mut();
-            let timer = data.next_timeout.expect("service timer has a next timeout");
-            debug_assert!(data.yielding.root.is_none_or(|root| root == timer));
-            debug_assert!(timer.hl_timeout() <= data.now);
-            let has_yield_root = data.yielding.root.is_some();
-            if !has_yield_root {
-                data.time_tree.delete(timer);
-                timer.set_time_parent_word(NOT_IN_TABLE);
-            }
-            (timer, data.yielding.state, has_yield_root)
-        };
+fn hlt_service_timeout<T: crate::Task>(esdp: &crate::ErtsSchedulerData<T>) {
+    let service = esdp.timer_service().expect("normal scheduler service");
+    let timer = service
+        .next_timeout
+        .get()
+        .expect("service timer's next timeout");
+    let yield_root = service.yielding.root.get();
+    debug_assert!(yield_root.is_none_or(|root| root == timer));
+    debug_assert!(timer.hl_timeout() <= esdp.last_monotonic_time.get() / 1_000_000);
+    if yield_root.is_none() {
+        service.time_tree.delete(timer);
+        timer.set_time_parent_word(NOT_IN_TABLE);
+    }
 
-        let yielding = if timer.time_same_time().is_none() && !has_yield_root {
-            false
-        } else {
-            same_time_list_foreach_destroy_yielding(
-                timer,
-                &mut state,
-                TIMEOUT_YIELD_LIMIT,
-                |index| {
-                    timeout_entry(esdp, service, index, true);
-                },
-            )
-        };
-        {
-            let mut data = service.data.borrow_mut();
-            data.yielding.state = state;
-            data.yielding.root = yielding.then_some(timer);
-        }
-        if !yielding {
-            timeout_entry(esdp, service, timer, true);
-            let mut data = service.data.borrow_mut();
-            data.next_timeout = data.time_tree.smallest();
-        }
-        let data = service.data.borrow();
-        if let Some(next) = data.next_timeout {
-            data.set_service_timer(&service.tw, next.hl_timeout());
-        }
-    })
-    .expect("high-level timer timeout runs on the owning scheduler");
+    let yielding = (timer.time_same_time().is_some() || yield_root.is_some())
+        && same_time_list_foreach_destroy_yielding(
+            timer,
+            &service.yielding.state,
+            TIMEOUT_YIELD_LIMIT,
+            |index| timeout_entry(esdp, service, index, true),
+        );
+    let next = if yielding {
+        service.yielding.root.set(Some(timer));
+        Some(timer)
+    } else {
+        service.yielding.root.set(None);
+        timeout_entry(esdp, service, timer, true);
+        let next = service.time_tree.smallest();
+        service.next_timeout.set(next);
+        next
+    };
+    if let Some(next) = next {
+        service.set_service_timer(esdp, next.hl_timeout());
+    }
 }
 
 // Port of erl_hl_timer.c (tw_proc_timeout, tw_port_timeout, tw_bif_timer_timeout,
 // tw_callback_timeout), OTP-29.1.1.
 fn tw_timer_timeout<T: crate::Task>(arg: *mut ()) {
     crate::erts_get_scheduler_data::<T, _>(|esdp| {
-        let service = &esdp.timer_wheel().expect("normal scheduler").wheel;
+        let service = esdp.timer_service().expect("normal scheduler service");
         timeout_entry(esdp, service, TimerPtr::from_arg(arg), false);
     })
     .expect("wheel timer timeout runs on the owning scheduler");
 }
 
-/// The timer service of one scheduler (`ErtsHLTimerService`) with its timer wheel
-/// (`esdp->timer_wheel`). The scheduler serializes requests from other threads into it.
-pub(crate) struct Wheel<T: crate::Task> {
-    pub(super) tw: Pin<Box<TimerWheel>>,
-    data: RefCell<WheelData<T>>,
-}
-
-impl<T: crate::Task> Wheel<T> {
-    // Port of erts/emulator/beam/erl_hl_timer.c (erts_create_timer_service) and time.c
-    // (erts_create_timer_wheel), OTP-29.1.1. Created on the scheduler's own thread, as
-    // erts_sched_init_time_sup does.
-    pub(crate) fn new(now: u64, schedule_cleanup: ScheduleLaterCleanup) -> Self {
-        Self {
-            tw: Box::pin(TimerWheel::new(now as i64)),
-            data: RefCell::new(WheelData {
-                service_timer: Box::pin(TWheelTimer::new()),
-                time_tree: TimerTree::new(),
-                next_timeout: None,
-                yielding: ErtsYieldingTimeoutState {
-                    root: None,
-                    state: SameTimeListYieldState::default(),
-                },
-                btm_tree: BtmTree::default(),
-                schedule_cleanup,
-                _timers: std::marker::PhantomData,
-                now,
-                worker: 0,
-            }),
-        }
-    }
-
-    pub(crate) fn for_worker(mut self, worker: usize) -> Self {
-        self.data.get_mut().worker = worker;
-        self
-    }
-
+impl<T: crate::Task> TimerService<T> {
     /// The BIF timer of `refn` while still set: in `btm_tree` (`btm_rbt_lookup`) until it
     /// times out or its cancel is cleaned up.
     fn lookup_bif_timer(&self, refn: [u32; 3]) -> Option<TimerPtr<T>> {
-        self.data.borrow().btm_tree.lookup_timer(refn)
-    }
-
-    // Port of erts/emulator/beam/erl_hl_timer.c (setup_bif_timer: create_timer), OTP-29.1.1.
-    pub(crate) fn insert_bif_timer(
-        &self,
-        position: TimeoutPos,
-        name: Option<arinsal_term::Atom>,
-        refn: [u32; 3],
-        message: T::Message,
-    ) -> TimerPtr<T> {
-        self.data
-            .borrow_mut()
-            .create_bif_timer(&self.tw, position, name, refn, message)
-    }
-
-    /// A receive timer; returns the `ErtsTimer *` word for `c_p->common.timer`.
-    // Port of erts/emulator/beam/erl_hl_timer.c (set_proc_timer_common -> create_tw_timer /
-    // create_hl_timer), OTP-29.1.1.
-    pub(crate) fn insert_proc(&self, deadline: u64, process: crate::ProcPtr<T>) -> u64 {
-        self.data
-            .borrow_mut()
-            .insert_proc_on(&self.tw, deadline, process)
-    }
-
-    /// Insert a port timer whose `Port *` receiver is stored in `ErtsTmrHead`.
-    // Port of erts/emulator/beam/erl_hl_timer.c (create_tw_timer, create_hl_timer), OTP-29.1.1.
-    pub(crate) fn insert_port(&self, hlt: bool, deadline: u64, receiver: PortTimerReceiver) -> u64 {
-        self.data
-            .borrow_mut()
-            .insert_port_on(&self.tw, hlt, deadline, receiver)
-    }
-
-    // Port of erts/emulator/beam/erl_hl_timer.c (start_callback_timer), OTP-29.1.1.
-    pub(crate) fn insert_callback(
-        &self,
-        deadline: u64,
-        callback: crate::TimerCallback,
-        arg: usize,
-    ) {
-        self.data
-            .borrow_mut()
-            .insert_callback_on(&self.tw, deadline, callback, arg);
+        self.btm_tree.lookup_timer(refn)
     }
 
     /// Inserts the timer's process-tree node under the receiver's BTM lock.
@@ -1095,33 +1000,31 @@ impl<T: crate::Task> Wheel<T> {
     /// setup_bif_timer discarded a timer before it published a receiver-tree reference.
     // Port of erts/emulator/beam/erl_hl_timer.c (setup_bif_timer: btm_rbt_delete,
     // free_message_buffer, cancel_tw_timer/hlt_delete_timer, timer_destroy), OTP-29.1.1.
-    pub(crate) fn discard_unlinked_bif_timer(&self, index: TimerPtr<T>) {
-        let mut data = self.data.borrow_mut();
-        data.btm_tree.delete_timer(index);
+    pub(crate) fn discard_unlinked_bif_timer(
+        &'static self,
+        esdp: &crate::ErtsSchedulerData<T>,
+        index: TimerPtr<T>,
+    ) {
+        self.btm_tree.delete_timer(index);
         drop(index.btm().take_message());
-        self.cancel_wheel(&mut data, index);
+        self.cancel_timer(esdp, index);
         index.destroy();
     }
 
-    fn cancel_wheel(&self, data: &mut WheelData<T>, index: TimerPtr<T>) {
-        let tw = &self.tw;
+    fn cancel_timer(&'static self, esdp: &crate::ErtsSchedulerData<T>, index: TimerPtr<T>) {
         if index.hlt() {
-            data.delete_hl_timer(tw, index);
+            self.delete_hl_timer(esdp, index);
         } else {
-            tw.cancel_timer(index.tw());
+            esdp.timer_wheel()
+                .expect("normal scheduler wheel")
+                .cancel_timer(index.tw());
         }
-    }
-
-    // Port of erts/emulator/beam/erl_hl_timer.c:2210-2248, OTP-29.1.1.
-    #[cfg(test)]
-    pub(crate) fn cancel(&self, id: u64) -> Option<u64> {
-        let now = self.data.borrow().now;
-        self.access_btm(crate::unique::ordinary_ref_words(id), true, || now)
     }
 
     // Port of erts/emulator/beam/erl_hl_timer.c (access_btm, cancel_bif_timer), OTP-29.1.1.
     pub(crate) fn access_btm(
-        &self,
+        &'static self,
+        esdp: &crate::ErtsSchedulerData<T>,
         refn: [u32; 3],
         cancel: bool,
         now: impl FnOnce() -> u64,
@@ -1131,14 +1034,13 @@ impl<T: crate::Task> Wheel<T> {
         if !cancel {
             return Some(remaining);
         }
-        let mut data = self.data.borrow_mut();
-        data.btm_tree.delete_timer(index);
+        self.btm_tree.delete_timer(index);
         if unlinked {
             let last = index.get().release_reference();
             debug_assert!(!last, "the wheel still retains the timer");
         }
-        self.cancel_wheel(&mut data, index);
-        data.release_entry(index);
+        self.cancel_timer(esdp, index);
+        Self::release_entry(index);
         Some(remaining)
     }
 
@@ -1149,19 +1051,20 @@ impl<T: crate::Task> Wheel<T> {
     // Port of erts/emulator/beam/erl_hl_timer.c (cleanup_sched_local_canceled_timer, called by
     // continue_cancel_ptimer, exit_cancel_bif_timer, access_btm and handle_canceled_queue),
     // OTP-29.1.1.
-    pub(crate) fn cleanup_canceled(&self, index: TimerPtr<T>) {
-        let mut data = self.data.borrow_mut();
-        debug_assert_eq!(index.sid(), data.worker + 1);
+    pub(crate) fn cleanup_canceled(
+        &'static self,
+        esdp: &crate::ErtsSchedulerData<T>,
+        index: TimerPtr<T>,
+    ) {
+        debug_assert_eq!(Some(index.sid() - 1), esdp.worker);
         if index.is_bif_timer() {
-            data.btm_tree.delete_timer(index);
+            self.btm_tree.delete_timer(index);
         }
         if index.wheel_active() {
-            self.cancel_wheel(&mut data, index);
-            data.release_entry(index);
+            self.cancel_timer(esdp, index);
+            Self::release_entry(index);
         }
-        if index.get().release_reference() {
-            data.retire(index);
-        }
+        Self::release_entry(index);
     }
 
     /// Messages of the active BIF timers (`send_after`, `start_timer`) of this service, for the
@@ -1170,7 +1073,7 @@ impl<T: crate::Task> Wheel<T> {
     // message is reported), OTP-29.1.1.
     pub(crate) fn bif_timer_messages(&self) -> Vec<&T::Message> {
         let mut messages = Vec::new();
-        self.data.borrow().btm_tree.for_each_timer(|index| {
+        self.btm_tree.for_each_timer(|index| {
             let node = index.btm().get_ref();
             if node.is_active()
                 && let Some(message) = node.message()
@@ -1182,76 +1085,10 @@ impl<T: crate::Task> Wheel<T> {
     }
 
     #[cfg(test)]
-    pub(crate) fn remaining(&self, id: u64) -> Option<u64> {
-        let now = self.data.borrow().now;
-        self.access_btm(crate::unique::ordinary_ref_words(id), false, || now)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_timers(&self) -> bool {
+    pub(crate) fn has_timers(&self, wheel: &TimerWheel) -> bool {
         let mut wheel_timer = false;
-        self.tw
-            .debug_foreach(tw_timer_timeout::<T>, |_, _| wheel_timer = true);
-        let data = self.data.borrow();
-        wheel_timer || data.time_tree.root.is_some() || data.yielding.root.is_some()
-    }
-
-    /// The cached next timeout in wheel ticks.
-    #[cfg(test)]
-    pub(crate) fn next_timeout_time(&self) -> u64 {
-        self.tw.next_timeout_time().max(0) as u64
-    }
-
-    /// `erts_next_timeout_time(esdp->next_tmo_ref)`, in native monotonic units.
-    #[inline]
-    pub(crate) fn next_timeout_time_nanos(&self) -> u64 {
-        self.tw.next_timeout_time_nanos().max(0) as u64
-    }
-
-    /// Port of erts/emulator/beam/time.c (erts_check_next_timeout_time), OTP-29.1.1.
-    pub(crate) fn check_next_timeout_time(&self, now: impl FnOnce() -> u64) -> u64 {
-        self.tw
-            .check_next_timeout_time(|| now().min(i64::MAX as u64) as i64)
-            .max(0) as u64
-    }
-
-    /// Port of erts/emulator/beam/time.c:784 (erts_bump_timers), OTP-29.1.1: every service
-    /// timeout runs from `timeout_timer` during the at-once, soon-wheel, or later-wheel walk.
-    /// The callback order and yield points are therefore the wheel's own order and boundaries.
-    pub(crate) fn bump_timers(&self, now: u64) {
-        {
-            let mut data = self.data.borrow_mut();
-            data.now = data.now.max(now);
-        }
-        self.tw.bump_timers(now.min(i64::MAX as u64) as i64);
-    }
-}
-
-/// Runtime teardown: the timers still in the service are unlinked and freed. erts never tears a
-/// timer service down; with the scheduler gone no thread can reach them.
-impl<T: crate::Task> Drop for Wheel<T> {
-    fn drop(&mut self) {
-        // The timers the service still holds are the ones in the wheel and in the time tree.
-        let mut timers = Vec::new();
-        self.tw.debug_foreach(tw_timer_timeout::<T>, |_, arg| {
-            timers.push(TimerPtr::<T>::from_arg(arg));
-        });
-        let data = self.data.get_mut();
-        data.time_tree.for_each(|representative| {
-            timers.push(representative);
-            same_time_list_foreach(representative.time_same_time(), |timer| timers.push(timer));
-        });
-        if let Some(root) = data.yielding.root {
-            timers.push(root);
-            same_time_list_foreach(root.time_same_time(), |timer| timers.push(timer));
-        }
-        for index in timers {
-            data.unlink_bif_target(index);
-            if !index.hlt() && index.tw().is_active() {
-                self.tw.cancel_timer(index.tw());
-            }
-            index.destroy();
-        }
+        wheel.debug_foreach(tw_timer_timeout::<T>, |_, _| wheel_timer = true);
+        wheel_timer || self.time_tree.root.get().is_some() || self.yielding.root.get().is_some()
     }
 }
 
@@ -1259,9 +1096,9 @@ impl<T: crate::Task> Drop for Wheel<T> {
 mod tests {
     use super::*;
     use crate::unique::ordinary_ref_words;
-    use std::process::Command;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Barrier, mpsc};
+    use std::{cell::RefCell, process::Command};
 
     struct DropMessage(Arc<AtomicBool>);
 
@@ -1316,13 +1153,12 @@ mod tests {
     impl Drop for ObservedMessage {
         fn drop(&mut self) {
             let root = crate::erts_get_scheduler_data::<TestTask<Self>, _>(|esdp| {
-                esdp.timer_wheel()
+                esdp.timer_service()
                     .unwrap()
-                    .wheel
-                    .data
-                    .try_borrow()
-                    .ok()
-                    .and_then(|data| data.yielding.root.map(|t| t.refn_value()))
+                    .yielding
+                    .root
+                    .get()
+                    .map(|t| t.refn_value())
             })
             .flatten();
             DELIVERED.with_borrow_mut(|delivered| delivered.push((self.0, root)));
@@ -1331,7 +1167,7 @@ mod tests {
 
     /// A BIF timer to a pid, with the receiver tree's reference but no `receiver.proc`.
     fn insert_to_process<M: crate::SignalMessage>(
-        wheel: &Wheel<TestTask<M>>,
+        esdp: &crate::ErtsSchedulerData<TestTask<M>>,
         refn: u64,
         deadline: u64,
         message: M,
@@ -1341,7 +1177,13 @@ mod tests {
             hlt: false,
             short_time: false,
         };
-        wheel.insert_bif_timer(position, None, ordinary_ref_words(refn), message)
+        esdp.timer_service().unwrap().insert_bif_timer(
+            esdp,
+            position,
+            None,
+            ordinary_ref_words(refn),
+            message,
+        )
     }
 
     /// A task type for a wheel whose timers carry `M`.
@@ -1368,18 +1210,15 @@ mod tests {
     }
 
     /// A BIF timer to a registered name: no receiver process is needed.
-    fn insert(
-        wheel: &Wheel<TestTask<ObservedMessage>>,
-        refn: u64,
-        deadline: u64,
-    ) -> TimerPtr<TestTask<ObservedMessage>> {
-        let tmo = deadline.saturating_sub(wheel.data.borrow().now);
+    fn insert(wheel: &TimerTest, refn: u64, deadline: u64) -> TimerPtr<TestTask<ObservedMessage>> {
+        let tmo = deadline.saturating_sub(wheel.now());
         let position = TimeoutPos {
             pos: deadline,
             hlt: tmo >= TIMER_WHEEL_MSEC as u64,
             short_time: tmo < BIF_TIMER_SHORT_TIME as u64,
         };
-        wheel.insert_bif_timer(
+        wheel.service().insert_bif_timer(
+            wheel.esdp,
             position,
             Some(arinsal_term::Atom(1)),
             ordinary_ref_words(refn),
@@ -1398,47 +1237,49 @@ mod tests {
         }
         for key in &keys {
             insert(&wheel, refn(*key), TIMER_WHEEL_MSEC as u64 + *key);
-            wheel.data.borrow().time_tree.validate();
+            wheel.service().time_tree.validate();
         }
         for key in keys {
             wheel.cancel(refn(key)).expect("timer remains in the tree");
-            wheel.data.borrow().time_tree.validate();
+            wheel.service().time_tree.validate();
         }
-        similar_asserts::assert_eq!(wheel.data.borrow().time_tree.root(), None);
+        similar_asserts::assert_eq!(wheel.service().time_tree.root(), None);
         similar_asserts::assert_eq!(thread_progress(), 2_000);
     }
 
-    /// A scheduled later-op: `lop->func` and `lop->data`.
-    type LaterOp = (fn(*mut ()), *mut ());
-
-    thread_local! {
-        /// The later-ops this test thread scheduled, waiting for "thread progress".
-        static LATER_OPS: std::cell::RefCell<Vec<LaterOp>> =
-            const { std::cell::RefCell::new(Vec::new()) };
-    }
-
-    fn test_schedule_cleanup(
-        func: fn(*mut ()),
-        data: *mut (),
-        _lop: *mut crate::thr_progress::ErtsThrPrgrLaterOp,
-        _size: usize,
-    ) -> bool {
-        LATER_OPS.with_borrow_mut(|ops| ops.push((func, data)));
-        true
-    }
-
-    /// Thread progress reached: run the scheduled later-ops.
+    // Let the owner's real later-op list reach a reclamation point, then process it.
     fn thread_progress() -> usize {
-        let ops = LATER_OPS.take();
-        let count = ops.len();
-        for (func, data) in ops {
-            func(data);
-        }
-        count
+        crate::erts_get_scheduler_data::<TestTask<ObservedMessage>, _>(|esdp| {
+            let managed = esdp.thr_progress_data().unwrap();
+            let progress = &esdp.run_queue.progress;
+            let target = crate::thr_progress::erts_thr_progress_later(managed);
+            while !progress.reached(target) {
+                crate::thr_progress::scheduler_progress(managed);
+            }
+            drain_cleanup_ops(esdp)
+        })
+        .unwrap()
     }
 
-    fn pending_cleanup_ops() -> usize {
-        LATER_OPS.with_borrow(Vec::len)
+    fn pending_cleanup_ops<T: crate::Task>(esdp: &crate::ErtsSchedulerData<T>) -> usize {
+        crate::thr_progress::raw::aux_work_later_ref(esdp.aux_work_data.later_cell()).list_len()
+    }
+
+    fn drain_cleanup_ops<T: crate::Task>(esdp: &crate::ErtsSchedulerData<T>) -> usize {
+        use crate::thr_progress::{LaterOpHandle, handle_thr_prgr_later_op};
+        let count = pending_cleanup_ops(esdp);
+        let current = esdp.run_queue.progress.current_value();
+        loop {
+            match handle_thr_prgr_later_op(
+                esdp.aux_work_data.later_cell(),
+                current,
+                &esdp.ssi.aux_work,
+            ) {
+                LaterOpHandle::Empty => return count,
+                LaterOpHandle::More => {}
+                LaterOpHandle::Waiting => panic!("cleanup is still waiting for thread progress"),
+            }
+        }
     }
 
     /// `btm.refn` of the BIF timer made with reference number `n`.
@@ -1449,18 +1290,53 @@ mod tests {
     struct TimerTest {
         _key: crate::sched_data_key::SchedDataKey,
         scheduler: crate::Scheduler<TestTask<ObservedMessage>>,
-        wheel: &'static Wheel<TestTask<ObservedMessage>>,
+        esdp: &'static crate::ErtsSchedulerData<TestTask<ObservedMessage>>,
     }
 
     impl std::ops::Deref for TimerTest {
-        type Target = Wheel<TestTask<ObservedMessage>>;
+        type Target = TimerService<TestTask<ObservedMessage>>;
 
         fn deref(&self) -> &Self::Target {
-            self.wheel
+            self.service()
         }
     }
 
     impl TimerTest {
+        fn service(&self) -> &'static TimerService<TestTask<ObservedMessage>> {
+            self.esdp.timer_service().unwrap()
+        }
+
+        fn wheel(&self) -> &TimerWheel {
+            self.esdp.timer_wheel().unwrap()
+        }
+
+        fn now(&self) -> u64 {
+            self.esdp.last_monotonic_time.get() / 1_000_000
+        }
+
+        fn bump_timers(&self, now: u64) {
+            self.esdp.last_monotonic_time.set(now * 1_000_000);
+            self.wheel().bump_timers(now as i64);
+        }
+
+        fn cancel(&self, id: u64) -> Option<u64> {
+            self.service()
+                .access_btm(self.esdp, ordinary_ref_words(id), true, || self.now())
+        }
+
+        fn remaining(&self, id: u64) -> Option<u64> {
+            self.service()
+                .access_btm(self.esdp, ordinary_ref_words(id), false, || self.now())
+        }
+
+        fn cleanup_canceled(&self, timer: TimerPtr<TestTask<ObservedMessage>>) {
+            self.service().cleanup_canceled(self.esdp, timer);
+        }
+
+        fn has_timers(&self) -> bool {
+            self.service().has_timers(self.wheel())
+        }
+
         fn insert_receive_timer(&self, deadline: u64, active: bool) -> u64 {
             let pid = self
                 .scheduler
@@ -1470,9 +1346,14 @@ mod tests {
                 })
                 .unwrap();
             let process = self.scheduler.inner.table.lookup(pid).unwrap();
-            let timer = self
-                .wheel
-                .insert_proc(deadline, crate::ProcPtr::of(&process));
+            let position = TimeoutPos {
+                pos: deadline,
+                hlt: false,
+                short_time: true,
+            };
+            let timer =
+                self.service()
+                    .insert_proc(self.esdp, position, crate::ProcPtr::of(&process));
             if active {
                 process.rtimer.word.store(timer, Ordering::Relaxed);
             }
@@ -1480,46 +1361,85 @@ mod tests {
         }
     }
 
-    fn test_wheel(worker: usize) -> TimerTest {
-        arinsal_alloc::typed::configure(worker + 1, 0).expect("start emulator allocators");
-        let scheduler = crate::Scheduler::erts_init_scheduling(
+    fn test_scheduler<M: crate::SignalMessage>(workers: usize) -> crate::Scheduler<TestTask<M>> {
+        arinsal_alloc::typed::configure(workers, 0).expect("start emulator allocators");
+        crate::Scheduler::erts_init_scheduling(
             crate::Config {
-                workers: worker + 1,
+                workers,
                 max_processes: 32,
                 ..crate::Config::default()
             },
             1,
-        );
+        )
+    }
+
+    fn test_wheel(worker: usize) -> TimerTest {
+        let scheduler = test_scheduler(worker + 1);
         let esdp = scheduler.inner.scheduler_data[worker].data().unwrap();
-        crate::erts_sched_init_time_sup(
-            esdp,
-            Wheel::new(0, test_schedule_cleanup).for_worker(worker),
-        );
+        init_test_time_sup(esdp);
+        let progress = &scheduler.inner.progress;
+        std::thread::scope(|scope| {
+            park_other_managed_threads(scope, progress, &[worker + 1]);
+            let managed =
+                crate::ssi::raw::register_managed(progress, esdp.ssi, Some(worker + 1), false);
+            assert!(
+                esdp.normal
+                    .as_ref()
+                    .unwrap()
+                    .thr_progress_data
+                    .set(managed)
+                    .is_ok()
+            );
+        });
         TimerTest {
             _key: crate::sched_data_key::SchedDataKey::set(esdp),
             scheduler,
-            wheel: &esdp.timer_wheel().unwrap().wheel,
+            esdp,
+        }
+    }
+
+    fn init_test_time_sup<T: crate::Task>(esdp: &crate::ErtsSchedulerData<T>) {
+        // These wheel walks use exact ticks on a manually advanced clock.
+        let wheel = Box::leak(Box::new(TimerWheel::new(0)));
+        esdp.timer_wheel.set(Some(wheel));
+        esdp.next_tmo_ref
+            .set(Some(crate::twheel::erts_get_next_timeout_reference(wheel)));
+        let service = erts_create_timer_service(esdp.run_queue.progress.current_value());
+        esdp.timer_service.set(Some(service));
+    }
+
+    fn park_other_managed_threads<'scope, 'env>(
+        scope: &'scope std::thread::Scope<'scope, 'env>,
+        progress: &'scope Arc<crate::thr_progress::ThrProgress>,
+        active: &[usize],
+    ) {
+        for (id, ssi) in crate::ssi::aligned_sched_sleep_info().iter().enumerate() {
+            if !active.contains(&id) {
+                scope.spawn(move || {
+                    let _managed =
+                        crate::ssi::raw::register_managed(progress, ssi, Some(id), false);
+                    crate::thr_progress::scheduler_prepare_wait();
+                });
+            }
         }
     }
 
     #[test]
     fn remote_cancellation_waits_for_queue_progress_and_timer_reclamation_progress() {
-        arinsal_alloc::typed::configure(2, 0).unwrap();
-        let progress = crate::thr_progress::init(2, 2, 0);
+        let scheduler = test_scheduler(2);
+        let progress = &scheduler.inner.progress;
+        let esdp = scheduler.inner.scheduler_data[0].data().unwrap();
+        let source_ssi = scheduler.inner.scheduler_data[1].ssi();
+        init_test_time_sup(esdp);
+        let _key = crate::sched_data_key::SchedDataKey::set(esdp);
         let freed = Arc::new(AtomicBool::new(false));
-        let wheel = Wheel::new(0, test_schedule_cleanup).for_worker(0);
         let timer_id = refn(77);
-        insert_to_process(&wheel, timer_id, 100, DropMessage(Arc::clone(&freed)));
-        let timer = wheel
+        let service = esdp.timer_service().unwrap();
+        insert_to_process(esdp, timer_id, 100, DropMessage(Arc::clone(&freed)));
+        let timer = service
             .lookup_bif_timer(ordinary_ref_words(timer_id))
             .expect("inserted timer");
         let timer_word = timer.to_word();
-        let service = crate::TimerService {
-            canceled_queue: CanceledTimerQueue::new(),
-            wheel,
-        };
-        service.canceled_queue.init(progress.current_value());
-
         // Each process stays alive until both have cancelled: a process that exits first
         // cancels its own timer (erl_hl_timer.c erts_cancel_proc_timers via erts_do_exit_process),
         // and the peer's cancel_timer then returns false in erts too.
@@ -1550,19 +1470,16 @@ mod tests {
         let barrier = Arc::new(Barrier::new(2));
         let target = std::sync::atomic::AtomicU64::new(0);
         let (ready_tx, ready_rx) = mpsc::channel();
-        let (first, last) = std::thread::scope(|scope| {
-            let progress_ref = Arc::clone(&progress);
+        std::thread::scope(|scope| {
+            park_other_managed_threads(scope, progress, &[1, 2]);
+            let progress_ref = Arc::clone(progress);
             let queue_ref = &service.canceled_queue;
             let barrier_ref = Arc::clone(&barrier);
             let freed_ref = &freed;
             let target_ref = &target;
             scope.spawn(move || {
-                let managed = crate::ssi::raw::register_managed(
-                    &progress_ref,
-                    Box::leak(Box::new(crate::ssi::ErtsSchedulerSleepInfo::new(0))),
-                    Some(1),
-                    false,
-                );
+                let managed =
+                    crate::ssi::raw::register_managed(&progress_ref, source_ssi, Some(2), false);
                 let timer = TimerPtr::<TestTask<DropMessage>>::from_word(timer_word);
                 similar_asserts::assert_eq!(timer.access_btm(true, || 0), Some((100, false)));
                 assert!(freed_ref.load(Ordering::SeqCst));
@@ -1579,24 +1496,17 @@ mod tests {
                 }
             });
 
-            let managed = crate::ssi::raw::register_managed(
-                &progress,
-                Box::leak(Box::new(crate::ssi::ErtsSchedulerSleepInfo::new(0))),
-                Some(0),
-                false,
-            );
+            let managed = crate::ssi::raw::register_managed(progress, esdp.ssi, Some(1), false);
             ready_rx.recv().unwrap();
             let handle = || {
                 handle_canceled_queue::<TestTask<DropMessage>>(
                     &service.canceled_queue,
-                    &service,
-                    &progress,
+                    service,
+                    progress,
                     &managed,
                     true,
                     100,
-                    |timer| {
-                        service.wheel.cleanup_canceled(timer);
-                    },
+                    |timer| service.cleanup_canceled(esdp, timer),
                 )
             };
             let first = handle();
@@ -1616,21 +1526,20 @@ mod tests {
                 barrier.wait();
                 last_need_thr_progress = handle().need_thr_progress;
             }
-            (first.need_thr_progress, last_need_thr_progress)
+            assert!(first.need_thr_progress);
+            assert!(!last_need_thr_progress);
         });
-        assert!(first);
-        assert!(!last);
         assert!(freed.load(Ordering::SeqCst));
         // The timer remains addressable with refc zero until the scheduled later-op runs.
-        similar_asserts::assert_eq!(pending_cleanup_ops(), 1);
+        similar_asserts::assert_eq!(pending_cleanup_ops(esdp), 1);
         similar_asserts::assert_eq!(
             TimerPtr::<TestTask<DropMessage>>::from_word(timer_word)
                 .get()
                 .references(),
             0
         );
-        similar_asserts::assert_eq!(thread_progress(), 1);
-        similar_asserts::assert_eq!(pending_cleanup_ops(), 0);
+        similar_asserts::assert_eq!(drain_cleanup_ops(esdp), 1);
+        similar_asserts::assert_eq!(pending_cleanup_ops(esdp), 0);
     }
 
     fn drain(wheel: &TimerTest, now: u64) -> Vec<u64> {
@@ -1643,7 +1552,7 @@ mod tests {
         let mut ids = Vec::new();
         loop {
             ids.extend(drain(wheel, now));
-            if wheel.next_timeout_time() > now || !wheel.has_timers() {
+            if wheel.wheel().next_timeout_time() as u64 > now || !wheel.has_timers() {
                 return ids;
             }
         }
@@ -1665,9 +1574,9 @@ mod tests {
     #[test]
     fn process_exit_retires_each_timer_targeting_that_process() {
         let wheel = test_wheel(0);
-        insert_to_process(&wheel, refn(1), 10, ObservedMessage(1));
-        insert_to_process(&wheel, refn(2), 20, ObservedMessage(2));
-        insert_to_process(&wheel, refn(3), 30, ObservedMessage(3));
+        insert_to_process(wheel.esdp, refn(1), 10, ObservedMessage(1));
+        insert_to_process(wheel.esdp, refn(2), 20, ObservedMessage(2));
+        insert_to_process(wheel.esdp, refn(3), 30, ObservedMessage(3));
 
         // exit_cancel_bif_timer: the won cancel passes the process tree's reference to the
         // owner's cleanup.
@@ -1685,7 +1594,7 @@ mod tests {
     #[test]
     fn read_timer_ignores_a_canceled_timer_awaiting_owner_cleanup() {
         let wheel = test_wheel(0);
-        insert_to_process(&wheel, refn(1), 10, ObservedMessage(1));
+        insert_to_process(wheel.esdp, refn(1), 10, ObservedMessage(1));
         let index = wheel.lookup_bif_timer(ordinary_ref_words(refn(1))).unwrap();
         assert!(index.btm().cancel());
 
@@ -1768,10 +1677,14 @@ mod tests {
             runnable,
             timeout,
         );
-        let timed_out = wheel.insert_port(false, 10, expired_port.receiver());
+        let timed_out = wheel
+            .service()
+            .insert_port(wheel.esdp, false, 10, expired_port.receiver());
         wheel_handle.store(timed_out, Ordering::Relaxed);
         expired_port.driver_port().set_timer(10);
-        let canceled = wheel.insert_port(false, 20, cancel_port.receiver());
+        let canceled = wheel
+            .service()
+            .insert_port(wheel.esdp, false, 20, cancel_port.receiver());
         wheel_handle.store(canceled, Ordering::Relaxed);
         cancel_port.driver_port().set_timer(20);
         for tmr in [timed_out, canceled] {
@@ -1820,7 +1733,7 @@ mod tests {
         // A BIF timer: in `btm_tree` by its reference until the cancel takes it out.
         let id = refn(1);
         let wheel = test_wheel(0);
-        insert_to_process(&wheel, id, 10, ObservedMessage(1));
+        insert_to_process(wheel.esdp, id, 10, ObservedMessage(1));
         let index = wheel.lookup_bif_timer(ordinary_ref_words(id)).unwrap();
 
         similar_asserts::assert_eq!(wheel.cancel(id), Some(10));
@@ -1829,7 +1742,7 @@ mod tests {
         // exit_cancel_bif_timer: the process tree drops the last reference and schedules the
         // destroy itself.
         similar_asserts::assert_eq!(index.get().references(), 1);
-        index.release_exiting_bif_timer(test_schedule_cleanup);
+        index.release_exiting_bif_timer();
         similar_asserts::assert_eq!(thread_progress(), 1);
     }
 
@@ -1886,13 +1799,13 @@ mod tests {
         );
         similar_asserts::assert_eq!(wheel.cancel(refn(2)), Some(deadline));
         similar_asserts::assert_eq!(bump(&wheel, 50), [refn(5)]);
-        assert!(wheel.check_next_timeout_time(|| 50) <= deadline);
+        assert!(wheel.wheel().check_next_timeout_time(|| 50) as u64 <= deadline);
         similar_asserts::assert_eq!(bump(&wheel, deadline - 1), Vec::<u64>::new());
         similar_asserts::assert_eq!(bump(&wheel, deadline), [refn(3), refn(1)]);
         similar_asserts::assert_eq!(wheel.remaining(refn(4)), Some(5));
         similar_asserts::assert_eq!(bump(&wheel, deadline + 5), [refn(4)]);
         assert!(!wheel.has_timers());
-        assert!(!wheel.data.borrow().service_timer.is_active());
+        assert!(!wheel.service_timer.is_active());
     }
 
     #[test]
@@ -1904,27 +1817,18 @@ mod tests {
         }
 
         wheel.cancel(refn(1)).expect("representative is active");
-        wheel.data.borrow().time_tree.validate();
+        wheel.time_tree.validate();
         similar_asserts::assert_eq!(
-            wheel
-                .data
-                .borrow()
-                .next_timeout
-                .map(|timer| timer.refn_value()),
+            wheel.next_timeout.get().map(|timer| timer.refn_value()),
             Some(refn(3))
         );
         similar_asserts::assert_eq!(
-            wheel
-                .data
-                .borrow()
-                .time_tree
-                .smallest()
-                .map(|timer| timer.refn_value()),
+            wheel.time_tree.smallest().map(|timer| timer.refn_value()),
             Some(refn(3))
         );
 
         similar_asserts::assert_eq!(drain(&wheel, deadline), [refn(2), refn(3)]);
-        assert!(wheel.data.borrow().time_tree.root().is_none());
+        assert!(wheel.time_tree.root().is_none());
         similar_asserts::assert_eq!(thread_progress(), 3);
     }
 
@@ -1944,9 +1848,9 @@ mod tests {
             deliveries.contains(&(refn(102), Some(refn(1)))),
             "next service callback sees the yielded representative"
         );
-        assert!(wheel.data.borrow().yielding.root.is_none());
-        assert!(wheel.data.borrow().next_timeout.is_none());
-        assert!(!wheel.data.borrow().service_timer.is_active());
+        assert!(wheel.yielding.root.get().is_none());
+        assert!(wheel.next_timeout.get().is_none());
+        assert!(!wheel.service_timer.is_active());
         similar_asserts::assert_eq!(thread_progress(), 205);
     }
 
@@ -1959,7 +1863,7 @@ mod tests {
         }
         let mut ids = drain(&wheel, deadline);
         assert!(ids.len() < 20_050);
-        assert!(wheel.next_timeout_time() <= deadline);
+        assert!(wheel.wheel().next_timeout_time() as u64 <= deadline);
         ids.extend(bump(&wheel, deadline));
         similar_asserts::assert_eq!(ids, (1..=20_050).map(refn).collect::<Vec<_>>());
     }

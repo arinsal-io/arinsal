@@ -2350,7 +2350,7 @@ pub(crate) fn process_info_call(
     // then ERTS_BIF_PREP_TRAP1(erts_await_result, ref)), OTP-29.1.1.
     let id = process.next_ref();
     let reference = crate::signals::reference(process, id);
-    crate::proc_create::raw::probe_fetch_signals(process);
+    crate::proc_create::raw::fetch_signals(process);
     process.msgq_set_save_end();
     let requester = process.self_pid().expect("running process");
     let signal = process_info_raw::with_pi_args(item_ix, item_extra, len, |items, extras| {
@@ -2394,21 +2394,6 @@ pub(crate) fn process_info_call(
     .unwrap_or_else(|| Err(VmError::Unsupported("process_info scheduler data".into())))
 }
 
-fn gc_message(process: &mut Process, request_id: Term, ok: bool) -> Result<Term, VmError> {
-    make_tuple(
-        process,
-        &[
-            Term::atom(arinsal_term::atoms::GARBAGE_COLLECT),
-            request_id,
-            Term::atom(if ok {
-                arinsal_term::atoms::TRUE
-            } else {
-                arinsal_term::atoms::FALSE
-            }),
-        ],
-    )
-}
-
 /// Answer a `process_info` request signal on the target.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:5312 (handle_process_info), OTP-29.1.1.
 pub(crate) fn handle_process_info(
@@ -2419,7 +2404,7 @@ pub(crate) fn handle_process_info(
     let mut reds = 0;
     let esdp = ctx.esdp();
     let from = ctx.pid();
-    arinsal_sched::erts_proc_lookup_raw(esdp, request.requester(), |recipient| {
+    arinsal_sched::erts_proc_lookup(esdp, request.requester(), |recipient| {
         let mut node =
             arinsal_sched::plain_message_node(from.into(), Message::immediate(Term::NIL));
         let reserve_size = 6 + request.reserve_size();
@@ -2450,7 +2435,7 @@ pub(crate) fn handle_process_info(
             unreachable!("process_info allocated a message reference");
         };
         *message = Message::from_message_buffer(reply, fragment);
-        let _ = arinsal_sched::erts_queue_message(esdp, recipient, from, node);
+        let _ = arinsal_sched::erts_queue_proc_message(esdp, recipient.proc_ref(), node);
     });
     reds.min(i32::MAX / 8) * 4 + 8
 }
@@ -2495,139 +2480,6 @@ fn erts_have_non_prio_elev_sys_tasks(ctx: &RunCtx<'_, Process>) -> bool {
         }
         false
     })
-}
-
-/// Answer a request signal on the target process.
-///
-/// Port of erts/emulator/beam/erl_process.c (execute_sys_tasks)
-/// and erl_proc_sig_queue.c (handle_group_leader), OTP-29.1.1.
-pub(crate) fn fulfill_request(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    id: u64,
-    op: crate::signals::RemoteOp,
-) -> Result<(Term, i32), VmError> {
-    let reference = crate::signals::reference(process, id);
-    match op {
-        crate::signals::RemoteOp::Collect { .. }
-        | crate::signals::RemoteOp::CopyLiteralArea { .. } => Err(VmError::Unsupported(
-            "garbage_collect and copy-literal-area tasks are answered by reply_request".into(),
-        )),
-        crate::signals::RemoteOp::SystemTaskTest { request_id } => {
-            let request_id = request_id.decode_into(process)?;
-            Ok((
-                make_tuple(
-                    process,
-                    &[
-                        crate::atom_cache::put("system_task_test"),
-                        request_id,
-                        Term::atom(arinsal_term::atoms::TRUE),
-                    ],
-                )?,
-                0,
-            ))
-        }
-        crate::signals::RemoteOp::PrioSig { .. } => Err(VmError::Unsupported(
-            "priority signal task has no reply".into(),
-        )),
-        crate::signals::RemoteOp::FreeEtsFixation { .. }
-        | crate::signals::RemoteOp::FlushTraceMessages => {
-            unreachable!("internal system tasks do not request replies")
-        }
-        crate::signals::RemoteOp::CheckProcessCode {
-            module,
-            async_request,
-            kill,
-        } => {
-            // Port of erts/emulator/beam/beam_bif_load.c:593-613 and erl_process.c:10866
-            // (`erts_check_process_code` of `st->arg[0]`), OTP-29.1.1: the module atom is
-            // looked up on the active code index when the task runs, not when it is queued.
-            let (references, reds) = crate::natives::code::check_process_code(process, &module);
-            if kill && references {
-                let reason = Message::copy_from(Term::atom(arinsal_term::atoms::KILL))?;
-                ctx.signal(
-                    ctx.pid(),
-                    Signal::Exit {
-                        from: ctx.pid().into(),
-                        reason: Box::new(reason),
-                    },
-                )
-                .map_err(|error| VmError::Unsupported(format!("CPC kill signal: {error}")))?;
-            }
-            let result = Term::atom(if references {
-                arinsal_term::atoms::TRUE
-            } else {
-                arinsal_term::atoms::FALSE
-            });
-            if let Some(request) = async_request {
-                let request = request.decode_into(process)?;
-                Ok((
-                    make_tuple(
-                        process,
-                        &[
-                            Term::atom(arinsal_term::atoms::CHECK_PROCESS_CODE),
-                            request,
-                            result,
-                        ],
-                    )?,
-                    reds,
-                ))
-            } else {
-                Ok((make_tuple(process, &[reference, result])?, reds))
-            }
-        }
-    }
-}
-
-pub(crate) fn failure_reply(
-    process: &mut Process,
-    id: u64,
-    op: crate::signals::RemoteOp,
-) -> Result<Term, VmError> {
-    let reference = crate::signals::reference(process, id);
-    match op {
-        crate::signals::RemoteOp::PrioSig { .. } => Err(VmError::Unsupported(
-            "priority signal task has no reply".into(),
-        )),
-        crate::signals::RemoteOp::FreeEtsFixation { .. }
-        | crate::signals::RemoteOp::FlushTraceMessages => {
-            unreachable!("internal system tasks have no failure reply")
-        }
-        crate::signals::RemoteOp::Collect { request_id, .. } => {
-            let request_id = request_id.decode_into(process)?;
-            gc_message(process, request_id, false)
-        }
-        crate::signals::RemoteOp::CopyLiteralArea { .. } => Err(VmError::Unsupported(
-            "copy-literal-area failure is answered by fail_sys_task".into(),
-        )),
-        crate::signals::RemoteOp::SystemTaskTest { request_id } => {
-            let request_id = request_id.decode_into(process)?;
-            make_tuple(
-                process,
-                &[
-                    crate::atom_cache::put("system_task_test"),
-                    request_id,
-                    Term::atom(arinsal_term::atoms::FALSE),
-                ],
-            )
-        }
-        crate::signals::RemoteOp::CheckProcessCode { async_request, .. } => {
-            let result = Term::atom(arinsal_term::atoms::FALSE);
-            if let Some(request) = async_request {
-                let request = request.decode_into(process)?;
-                make_tuple(
-                    process,
-                    &[
-                        Term::atom(arinsal_term::atoms::CHECK_PROCESS_CODE),
-                        request,
-                        result,
-                    ],
-                )
-            } else {
-                make_tuple(process, &[reference, result])
-            }
-        }
-    }
 }
 
 /// `erts_internal:process_flag/3`.
@@ -2845,7 +2697,7 @@ fn suspend_core(
     let reference = if outcome.sync {
         let id = arinsal_sched::unique::next_ref_id();
         let reference = crate::signals::reference(process, id);
-        crate::proc_create::raw::probe_fetch_signals(process);
+        crate::proc_create::raw::fetch_signals(process);
         process.msgq_set_save_end();
         Some(reference)
     } else {

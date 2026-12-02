@@ -8,7 +8,7 @@ use crate::proc_ref::raw::{ProcLock, ProcLockGuard};
 use crate::process_lock::ERTS_PROC_LOCK_MSGQ;
 use crate::process_lock::flags::ErtsProcLock;
 use crate::ptab_slot::Progress;
-use crate::sig_queue::{MessageQueueList, OwnedSignal, SigCont, SignalHost, SignalQueue};
+use crate::sig_queue::{OwnedSignal, SignalHost, SignalQueue};
 use crate::thr_progress::raw as thr_progress_raw;
 
 mod msgq_lock;
@@ -180,13 +180,10 @@ impl SigNotify {
     }
 }
 
-/// What a fetch leaves its caller (erts does these inside `erts_proc_sig_fetch__`): the later
-/// op that frees a removed buffer array, whether the in-queue went onto the message queue
-/// (`erts_chk_sys_mon_long_msgq_on` follows), and the `sched_sig_notify` request.
+/// A later buffer release and a scheduler notification from taking outer signals.
 #[derive(Default)]
 pub(crate) struct Fetched {
     pub(crate) later_op: Option<thr_progress_raw::LaterOpArgs>,
-    pub(crate) spliced: bool,
     pub(crate) notify: SigNotify,
 }
 
@@ -420,7 +417,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     /// free one cancels one. The contention counter lives under the lock.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:10240 (erts_proc_sig_queue_lock), OTP-29.1.1.
     #[inline(always)]
-    fn lock_msgq(&self) -> ProcLockGuard<'_, SignalQueue<T>> {
+    pub fn lock_msgq(&self) -> ProcLockGuard<'_, SignalQueue<T>> {
         if let Some(queue) = self.msgq.try_lock(&self.lock, ERTS_PROC_LOCK_MSGQ) {
             let contention = self.contention_count.load(Ordering::Relaxed);
             if contention > 0 {
@@ -440,7 +437,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     // Port of erts/emulator/beam/erl_process_lock.h (erts_proc_lock with ERTS_PROC_LOCK_MSGQ),
     // OTP-29.1.1.
     #[inline(always)]
-    pub(crate) fn erts_proc_lock_msgq(&self) -> ProcLockGuard<'_, SignalQueue<T>> {
+    pub fn erts_proc_lock_msgq(&self) -> ProcLockGuard<'_, SignalQueue<T>> {
         self.msgq.lock(&self.lock, ERTS_PROC_LOCK_MSGQ)
     }
 
@@ -838,7 +835,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     // (erts_proc_sig_queue_flush_and_deinstall_buffers), OTP-29.1.1: only the msgq lock holder
     // installs or removes the array, so it reads the pointer without a reference; the array is
     // freed by a later operation after thread progress (`take`).
-    pub(crate) fn uninstall_buffers_locked(
+    pub fn uninstall_buffers_locked(
         &self,
         queue: &mut SignalQueue<T>,
     ) -> Option<thr_progress_raw::LaterOpArgs> {
@@ -877,7 +874,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     /// Move buffered signals to the queue tail; the caller holds the msgq lock.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:10532 (proc_sig_queue_flush_buffers),
     // OTP-29.1.1: the nonempty mask is exchanged to zero and only its buffers are visited.
-    fn flush_buffers_locked(
+    pub fn flush_buffers_locked(
         &self,
         queue: &mut SignalQueue<T>,
     ) -> Option<thr_progress_raw::LaterOpArgs> {
@@ -996,55 +993,11 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         self.state().load(Ordering::SeqCst) & psflg::SIG_IN_Q != 0
     }
 
-    /// Take the whole in-queue, in order, for the receiver's inner queue: the
-    /// receiver handles the signals and moves the messages into its own message queue.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.h:1997 (erts_proc_sig_fetch: the outer
-    // queue is spliced onto the end of the inner queue under the msgq lock), OTP-29.1.1.
-    ///
-    /// `into` is the middle queue (`sig_qs.cont`) and `msgq` the message queue. Only
-    /// messages and nothing in the middle queue (and `!recv_traced()`: erts `ERTS_MSG_RECV_TRACED`)
-    /// splice straight onto `msgq`; otherwise the fetch goes to the middle queue and
-    /// `ERTS_PSFLG_SIG_Q` is set in the same read-modify-write that clears the in-queue bits.
-    pub(crate) fn take_all(
-        &self,
-        into: &mut SigCont<'_, T>,
-        msgq: &mut MessageQueueList<T>,
-        recv_traced: impl FnOnce() -> bool,
-    ) -> Fetched {
-        let mut queue = self.lock_msgq();
-        self.erts_proc_sig_fetch__(&mut queue, into, msgq, recv_traced)
-    }
-
-    /// The final fetch of `erts_proc_sig_receive_helper`: take the msgq lock, splice the
-    /// in-queue onto `into` as [`Self::take_all`], and when nothing was queued keep the lock
-    /// held (`ERTS_PROC_LOCKS_MSG_RECEIVE`) for the wait instruction the receive continues at,
-    /// which clears `ERTS_PSFLG_ACTIVE` under it and releases it
-    /// ([`Self::release_receive_lock`]). `recv_traced` is `ERTS_MSG_RECV_TRACED(c_p)`, read
-    /// only when the in-queue could go straight onto the message queue. Returns the fetch
-    /// result and whether the lock stays held.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:7767-7795 (erts_proc_sig_receive_helper:
-    // erts_proc_sig_queue_lock, erts_proc_sig_fetch, "return with message queue locked"),
+    /// Keep MSGQ held for the BEAM wait instruction after a receive finds no work.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:7794 (erts_proc_sig_receive_helper),
     // OTP-29.1.1.
-    #[inline(always)]
-    pub(crate) fn take_all_or_keep_locked(
-        &self,
-        into: &mut SigCont<'_, T>,
-        msgq: &mut MessageQueueList<T>,
-        recv_traced: impl FnOnce() -> bool,
-    ) -> (Fetched, bool) {
-        debug_assert!(
-            into.is_empty(),
-            "the receive helper fetches with an empty middle queue"
-        );
-        let mut queue = self.lock_msgq();
-        let fetched = self.erts_proc_sig_fetch__(&mut queue, into, msgq, recv_traced);
-        // erts_msgq_peek_msg: a message the fetch moved directly onto the message queue is
-        // returned with the lock released; nothing in either queue keeps it for the wait.
-        if into.is_empty() && msgq.peek().is_none() {
-            msgq_lock::keep_locked(queue);
-            return (fetched, true);
-        }
-        (fetched, false)
+    pub fn keep_receive_lock(queue: ProcLockGuard<'_, SignalQueue<T>>) {
+        msgq_lock::keep_locked(queue);
     }
 
     /// `beam_jit_take_receive_lock`: take `ERTS_PROC_LOCKS_MSG_RECEIVE` for a wait not reached
@@ -1084,60 +1037,27 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         true
     }
 
-    /// The fetch of the outer queue under the msgq lock.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:1332 (erts_proc_sig_fetch__), OTP-29.1.1:
-    // flush the buffers; with nothing queued return when no in-queue flag needs clearing; an
-    // outer queue without non-message signals, with an empty middle queue and no receive
-    // tracing is spliced onto the message queue (`*sig_qs.last = sig_inq.first`, `mq_len +=
-    // sig_inq.mlenoffs`), otherwise onto the middle queue with `ERTS_PSFLG_SIG_Q`, its
-    // non-message chain linked after `sig_qs.nmsigs.last` and the offsets carried over
-    // (`SigCont::append`); then the in-queue flags are cleared.
-    // `recv_traced` (`ERTS_MSG_RECV_TRACED`) is read only on that decision; the second result
-    // is whether the in-queue went onto the message queue.
+    /// Whether this process had a buffer array when the fetch began under MSGQ.
     #[inline(always)]
-    pub(crate) fn erts_proc_sig_fetch__(
+    pub fn has_buffers(&self) -> bool {
+        self.buffers.is_occupied()
+    }
+
+    /// Publish the queue state after fetching the outer queue under MSGQ.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:1434-1514 (erts_proc_sig_fetch__),
+    // OTP-29.1.1.
+    #[inline(always)]
+    pub fn publish_fetch(
         &self,
-        queue: &mut ProcLockGuard<'_, SignalQueue<T>>,
-        cont: &mut SigCont<'_, T>,
-        msgq: &mut MessageQueueList<T>,
-        recv_traced: impl FnOnce() -> bool,
-    ) -> Fetched {
-        let buffers = self.buffers.is_occupied();
-        // erts_proc_sig_fetch: `if (buffers || proc->sig_inq.first) erts_proc_sig_fetch__()`.
-        // Without buffers every in-queue bit belongs to a signal in the in-queue: senders set
-        // them under the msgq lock (`enqueued_locked`) and only this fetch clears them.
-        if !buffers && queue.is_empty() {
-            return Fetched::default();
-        }
-        let later_op = buffers.then(|| self.flush_buffers_locked(queue)).flatten();
-        if queue.is_empty() {
-            // 'clear_flags' may be set even though the in-queue is empty: only with buffers.
-            if self.state().load(Ordering::Relaxed) & psflg::SIG_IN_Q == 0 {
-                return Fetched {
-                    later_op,
-                    ..Fetched::default()
-                };
-            }
-            let notify = self.dequeued(queue, 0);
-            return Fetched {
-                later_op,
-                spliced: false,
-                notify,
-            };
-        }
-        let spliced = !queue.has_non_messages() && cont.is_empty() && !recv_traced();
-        let set = if spliced {
-            msgq.append(queue);
-            0
-        } else if cont.append(queue) {
-            psflg::SIG_Q
-        } else {
-            0
-        };
-        let mut notify = SigNotify::default();
+        queue: &ProcLockGuard<'_, SignalQueue<T>>,
+        buffers: bool,
+        set: u32,
+    ) -> SigNotify {
+        debug_assert!(queue.is_empty());
         if buffers {
-            notify = self.dequeued(queue, set);
-        } else if set == 0 {
+            return self.dequeued(queue, set);
+        }
+        if set == 0 {
             // `erts_atomic32_read_band_nob(&proc->state, ~clear_flags)`: the whole in-queue
             // was taken and no buffer can hold a signal.
             self.state().fetch_and(!psflg::SIG_IN_Q, Ordering::Relaxed);
@@ -1149,11 +1069,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
                     Some(word & !psflg::SIG_IN_Q | set)
                 });
         }
-        Fetched {
-            later_op,
-            spliced,
-            notify,
-        }
+        SigNotify::default()
     }
 
     /// Take the whole in-queue when `accept` takes every queued signal; otherwise leave it.
@@ -1190,14 +1106,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         // `accept` took only messages.
         let notify = self.dequeued(&queue, 0);
         drop(queue);
-        (
-            count,
-            Fetched {
-                later_op,
-                spliced: false,
-                notify,
-            },
-        )
+        (count, Fetched { later_op, notify })
     }
 
     /// Fetch the oldest signal when `accept` takes it, for a receiver whose inner queue
@@ -1237,6 +1146,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
 mod tests {
     use super::*;
     use crate::thr_progress;
+    use crate::{MessageQueueList, SigCont};
     use std::sync::Arc;
 
     fn run_later_op(args: Option<thr_progress_raw::LaterOpArgs>) {
@@ -1286,17 +1196,45 @@ mod tests {
 
     impl<T: InSignal + SignalHost + Send + 'static> TestMsgq<T> {
         fn take_all(&mut self, input: &Incoming<T>, recv_traced: bool) -> Fetched {
-            let mut cont = SigCont::new(&mut self.qs, &mut self.token);
-            input.take_all(&mut cont, &mut self.msgq, || recv_traced)
+            let mut queue = input.lock_msgq();
+            self.fetch_locked(input, &mut queue, recv_traced).0
         }
 
         fn take_all_or_keep_locked(
             &mut self,
             input: &Incoming<T>,
             recv_traced: bool,
+        ) -> (Fetched, bool, bool) {
+            let mut queue = input.lock_msgq();
+            let (fetched, spliced) = self.fetch_locked(input, &mut queue, recv_traced);
+            let locked = self.cont().is_empty() && self.msgq.peek().is_none();
+            if locked {
+                Incoming::keep_receive_lock(queue);
+            }
+            (fetched, spliced, locked)
+        }
+
+        fn fetch_locked(
+            &mut self,
+            input: &Incoming<T>,
+            queue: &mut ProcLockGuard<'_, SignalQueue<T>>,
+            recv_traced: bool,
         ) -> (Fetched, bool) {
-            let mut cont = SigCont::new(&mut self.qs, &mut self.token);
-            input.take_all_or_keep_locked(&mut cont, &mut self.msgq, || recv_traced)
+            let buffers = input.has_buffers();
+            let later_op = buffers.then(|| input.flush_buffers_locked(queue)).flatten();
+            let (spliced, set) = if queue.is_empty() {
+                (false, 0)
+            } else {
+                let mut cont = SigCont::new(&mut self.qs, &mut self.token);
+                let flags = AtomicU32::new(if recv_traced {
+                    crate::erl_trace::F_TRACE_RECEIVE
+                } else {
+                    0
+                });
+                self.msgq.splice_fetched(queue, &mut cont, &flags)
+            };
+            let notify = input.publish_fetch(queue, buffers, set);
+            (Fetched { later_op, notify }, spliced)
         }
     }
 
@@ -1466,35 +1404,20 @@ mod tests {
         let mut input = Incoming::<Val<i32>>::default();
         input.init_queue();
         let mut qs = TestMsgq::new();
-        let (
-            Fetched {
-                later_op, spliced, ..
-            },
-            locked,
-        ) = qs.take_all_or_keep_locked(&input, false);
+        let (Fetched { later_op, .. }, spliced, locked) = qs.take_all_or_keep_locked(&input, false);
         run_later_op(later_op);
         assert!(locked);
         assert!(!spliced);
         input.release_receive_lock();
         let _ = input.push(Val(1));
-        let (
-            Fetched {
-                later_op, spliced, ..
-            },
-            locked,
-        ) = qs.take_all_or_keep_locked(&input, false);
+        let (Fetched { later_op, .. }, spliced, locked) = qs.take_all_or_keep_locked(&input, false);
         run_later_op(later_op);
         assert!(!locked);
         assert!(spliced);
         assert_eq!(qs.msgq.len(), 1);
         // Receive tracing keeps the fetched messages in the middle queue: no splice.
         let _ = input.push(Val(2));
-        let (
-            Fetched {
-                later_op, spliced, ..
-            },
-            locked,
-        ) = qs.take_all_or_keep_locked(&input, true);
+        let (Fetched { later_op, .. }, spliced, locked) = qs.take_all_or_keep_locked(&input, true);
         run_later_op(later_op);
         assert!(!locked);
         assert!(!spliced);

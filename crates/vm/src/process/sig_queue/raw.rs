@@ -3,6 +3,22 @@
 use super::*;
 use arinsal_sched::{SigCont, SigContRef, psflg};
 
+/// Handle incoming signals for a dirty process with the signal handler's reductions.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:8947-8953
+// (erts_internal_dirty_process_handle_signals_1), OTP-29.1.1.
+pub(crate) fn handle_dirty_signals(target: &mut CP<'_>, mut state: u32, reds: &mut i32) -> bool {
+    let c_p = target.as_ptr();
+    let max_reds = *reds;
+    // SAFETY: target holds MAIN. The temporary GC borrows end before dispatch and are
+    // recovered from the original address only after dispatch returns with MAIN.
+    unsafe {
+        let gc = (*c_p).set_gc_enabled(false);
+        let done = crate::proc_create::raw::handle_incoming(c_p, &mut state, reds, max_reds, false);
+        (*c_p).set_gc_enabled(gc);
+        done || state & psflg::EXITING != 0
+    }
+}
+
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (accesses to p->sig_qs.cont), OTP-29.1.1.
 #[inline(always)]
 unsafe fn sig_cont<'a>(c_p: *mut Process) -> SigCont<'a, Event<Message>> {
@@ -52,7 +68,8 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     match sigtag::ty(tag) {
                         sigtag::TYPE_CLA => crate::natives::sys::handle_cla_exiting(
                             &mut (*c_p).inbox.entries,
-                            ctx,
+                            runtime,
+                            ctx.pid(),
                             signal,
                         ),
                         sigtag::TYPE_OFF_HEAP => {
@@ -72,7 +89,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                 sigtag::OP_SYNC_SUSPEND
                     if matches!(signal.payload, Payload::Signal(Signal::SyncSuspend)) =>
                 {
-                    crate::suspend::sync_reply(ctx, signal);
+                    sync_suspend_reply(c_p, signal, (*c_p).heap.abi.state.load(Ordering::Relaxed));
                     continue;
                 }
                 sigtag::OP_LINK if sigtag::is_host(tag) => {
@@ -91,7 +108,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                             runtime,
                             &(*c_p).psd,
                             &mut (*c_p).heap.abi.fcalls,
-                            ctx,
+                            ctx.pid(),
                             from,
                             op,
                         );
@@ -149,7 +166,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     crate::port::owner_exit(runtime, ctx.pid(), noproc, &[port])
                 }
                 Payload::Signal(Signal::ProcessInfo(request)) => {
-                    crate::signals::reply_request_failure(ctx, &request);
+                    crate::signals::reply_request_failure(ctx.esdp(), ctx.pid(), &request);
                 }
                 Payload::Signal(Signal::GroupLeader(request)) => {
                     crate::signals::handle_group_leader(&mut *c_p, ctx, request);
@@ -186,13 +203,119 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
     }
 }
 
+/// Move the outer signal queue into the private queues under MAIN and MSGQ.
+// Port of erts/emulator/beam/erl_proc_sig_queue.h:1998 (erts_proc_sig_fetch),
+// OTP-29.1.1.
+#[inline(always)]
+pub(crate) unsafe fn erts_proc_sig_fetch(
+    c_p: *mut Process,
+    input: &arinsal_sched::Incoming<Event<Message>>,
+    trace_flags: &std::sync::atomic::AtomicU32,
+    queue: &mut arinsal_sched::ProcLockGuard<'_, arinsal_sched::SignalQueue<Event<Message>>>,
+) {
+    let buffers = input.has_buffers();
+    if buffers || !queue.is_empty() {
+        // SAFETY: the caller holds this process's MAIN and MSGQ throughout the fetch.
+        unsafe { erts_proc_sig_fetch__(c_p, input, trace_flags, queue, buffers) };
+    }
+}
+
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:1332-1518 (erts_proc_sig_fetch__),
+// OTP-29.1.1.
+#[inline(never)]
+unsafe fn erts_proc_sig_fetch__(
+    c_p: *mut Process,
+    input: &arinsal_sched::Incoming<Event<Message>>,
+    trace_flags: &std::sync::atomic::AtomicU32,
+    queue: &mut arinsal_sched::ProcLockGuard<'_, arinsal_sched::SignalQueue<Event<Message>>>,
+    buffers: bool,
+) {
+    // SAFETY: the caller holds both MAIN and MSGQ for this process. The monitor sees the
+    // new private length before the in-queue state bits are published.
+    unsafe {
+        if buffers && let Some(args) = input.flush_buffers_locked(queue) {
+            (*c_p)
+                .runtime
+                .scheduler()
+                .expect("a running process has a scheduler")
+                .schedule_later_op_args(args);
+        }
+        let (spliced, set) = if queue.is_empty() {
+            if input.state().load(Ordering::Relaxed) & psflg::SIG_IN_Q == 0 {
+                return;
+            }
+            (false, 0)
+        } else {
+            let inbox = &mut (*c_p).inbox;
+            let mut cont =
+                SigCont::from_raw(&raw mut (*c_p).heap.abi.sig_qs, &mut inbox.cont_token);
+            inbox.entries.splice_fetched(queue, &mut cont, trace_flags)
+        };
+        if spliced {
+            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
+                &mut (*c_p).psd,
+                &mut (*c_p).inbox,
+                (*c_p).runtime,
+                (*c_p).heap.abi.self_pid,
+            );
+        }
+        let notify = input.publish_fetch(queue, buffers, set);
+        arinsal_sched::erts_schedule_sched_sig_notify::<Process>(
+            || Pid::from_internal(crate::native_hooks::from_raw((*c_p).heap.abi.self_pid)),
+            notify,
+        );
+    }
+}
+
+/// Complete deferred suspend monitors before dirty schedule-out relinquishes MAIN.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:5649-5687 (erts_proc_sig_handle_pending_suspend),
+// OTP-29.1.1.
+pub(crate) fn erts_proc_sig_handle_pending_suspend(current: &mut CP<'_>) {
+    use crate::monitor_link::raw::pop_pending_suspend;
+    use crate::proc_create::raw::{free_pending_suspend, pending_suspend};
+
+    let c_p = current.as_ptr();
+    // SAFETY: dirty schedule-out holds MAIN. Detach each list node before activating its
+    // monitor or sending its reply so no borrow of the PSD survives either operation.
+    unsafe {
+        let Some(pending) = pending_suspend(&mut (*c_p).psd).map(std::ptr::from_mut) else {
+            return;
+        };
+        let state = (*c_p).heap.abi.state.load(Ordering::Relaxed);
+        while let Some(monitor) = pop_pending_suspend(&mut (*pending).mon) {
+            if state & psflg::EXITING == 0 && monitor.in_table() {
+                crate::suspend::activate(&mut *c_p, monitor.view().suspend_state());
+            }
+        }
+        let state = (*c_p).heap.abi.state.load(Ordering::Relaxed);
+        while let Some(node) = arinsal_sched::OwnedSignal::pop_pending(&mut (*pending).sync) {
+            sync_suspend_reply(c_p, node, state);
+        }
+        free_pending_suspend(&mut (*c_p).psd);
+    }
+}
+
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:5480 (sync_suspend_reply), OTP-29.1.1.
+unsafe fn sync_suspend_reply(c_p: *mut Process, node: MessageNode, state: u32) {
+    // SAFETY: the live target holds MAIN for the pending request; runtime has node lifetime.
+    let (runtime, sender) = unsafe { ((*c_p).runtime, (*c_p).heap.abi.self_pid) };
+    let (requester, reply) =
+        crate::suspend::sync_reply_node(node, crate::native_hooks::from_raw(sender), state);
+    let scheduler = runtime
+        .scheduler()
+        .expect("a running process has a scheduler");
+    match scheduler.send_node(requester, reply) {
+        Ok(()) | Err(arinsal_sched::Error::NoProcess) => {}
+        Err(error) => panic!("a suspend reply has no send error except NoProcess: {error}"),
+    }
+}
+
 /// Dispatch the nonempty middle queue of a live process under MAIN.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:6229-7178 (erts_proc_sig_handle_incoming),
 // OTP-29.1.1. Kept in the prologue's frame.
 #[inline(always)]
 pub(crate) unsafe fn handle_cont_signals(
     c_p: *mut Process,
-    ctx: &mut RunCtx<'_, Process>,
     statep: &mut u32,
     reds: &mut i32,
     limit_in: i32,
@@ -201,6 +324,7 @@ pub(crate) unsafe fn handle_cont_signals(
     // SAFETY: the caller holds MAIN and owns all projected fields. Each queue projection
     // ends before running any signal handler, which can read or change those fields itself.
     unsafe {
+        let probe = crate::proc_create::raw::signal_probe(c_p);
         let mut limit = limit_in * SIG_REDS_CNT_FACTOR;
         let mut abs_lim = SIG_REDS_CNT_FACTOR * max_reds;
         if limit > abs_lim {
@@ -208,7 +332,7 @@ pub(crate) unsafe fn handle_cont_signals(
         }
         let cont = sig_cont(c_p).first_field();
         let mut tracing =
-            crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::RECEIVE)
+            crate::trace::is_traced_word(probe.erts_trace_flags(), crate::trace::RECEIVE)
                 .then_some(cont);
         let mut cnt = 0_i32;
         let mut yield_ = false;
@@ -216,7 +340,12 @@ pub(crate) unsafe fn handle_cont_signals(
         let mut delayed = arinsal_sched::SavedNMSignals::default();
         loop {
             if let Some(cursor) = &mut tracing
-                && (*c_p).handle_msg_tracing(ctx, cursor)
+                && arinsal_sched::erts_get_scheduler_data(|esdp| {
+                    esdp.with_c_p(&probe, c_p, |c_p, ctx| {
+                        (*c_p).handle_msg_tracing(ctx, cursor)
+                    })
+                })
+                .expect("receive tracing runs on a scheduler")
             {
                 yield_ = true;
                 break;
@@ -247,7 +376,6 @@ pub(crate) unsafe fn handle_cont_signals(
                     let adj_cnt = match sigtag::ty(tag) {
                         sigtag::TYPE_CLA => crate::natives::sys::handle_cla(
                             &mut *c_p,
-                            ctx,
                             next,
                             signal,
                             adj_limit,
@@ -288,11 +416,22 @@ pub(crate) unsafe fn handle_cont_signals(
                         next = cont;
                     }
                     if MessageNode::specific_of(signal).is_null() {
-                        ctx.set_sig_q(false);
+                        probe.set_sig_q(false);
                     }
                     let event = sig_cont(c_p).remove_nm_sig(signal, None).into_value();
                     // The dispatch at erl_proc_sig_queue.c:6796 charges the base iteration.
-                    (*c_p).handle_signal(ctx, event.payload, &mut false, next, tracing.is_some());
+                    arinsal_sched::erts_get_scheduler_data(|esdp| {
+                        esdp.with_c_p(&probe, c_p, |c_p, ctx| {
+                            (*c_p).handle_signal(
+                                ctx,
+                                event.payload,
+                                &mut false,
+                                next,
+                                tracing.is_some(),
+                            );
+                        })
+                    })
+                    .expect("process info signal handling runs on a scheduler");
                     0
                 }
                 sigtag::OP_UNLINK | sigtag::OP_UNLINK_ACK if sigtag::is_host(tag) => {
@@ -322,15 +461,10 @@ pub(crate) unsafe fn handle_cont_signals(
                                 );
                             }
                             if crate::trace::is_traced_word(
-                                ctx.erts_trace_flags(),
+                                probe.erts_trace_flags(),
                                 crate::trace::PROCS,
                             ) {
-                                crate::trace::trace_proc(
-                                    crate::proc_create::raw::signal_probe(c_p),
-                                    ctx,
-                                    "getting_unlinked",
-                                    &[from],
-                                );
+                                crate::trace::trace_proc(probe, "getting_unlinked", &[from]);
                             }
                             true
                         });
@@ -340,7 +474,7 @@ pub(crate) unsafe fn handle_cont_signals(
                             (*c_p).runtime,
                             &(*c_p).psd,
                             &mut (*c_p).heap.abi.fcalls,
-                            ctx,
+                            probe.process::<Process>().pid(),
                             from,
                             unlink_op,
                         );
@@ -356,16 +490,11 @@ pub(crate) unsafe fn handle_cont_signals(
                     if let Err(duplicate) = (*c_p).links.lookup_insert(link) {
                         drop(duplicate);
                     } else if crate::trace::is_traced_word(
-                        ctx.erts_trace_flags(),
+                        probe.erts_trace_flags(),
                         crate::trace::PROCS,
                     ) && let Some(from) = from.to_term()
                     {
-                        crate::trace::trace_proc(
-                            crate::proc_create::raw::signal_probe(c_p),
-                            ctx,
-                            "getting_linked",
-                            &[from],
-                        );
+                        crate::trace::trace_proc(probe, "getting_linked", &[from]);
                     }
                     0
                 }
@@ -376,7 +505,7 @@ pub(crate) unsafe fn handle_cont_signals(
                     if sigtag::ty(tag) == sigtag::TYPE_MON_SUSPEND {
                         let monitor = target.suspend_monitor();
                         (*c_p).lt_monitors.insert(target);
-                        (*c_p).handle_suspend(ctx, monitor, &mut yield_);
+                        (*c_p).handle_suspend(monitor, &mut yield_);
                         if yield_ {
                             cnt += 3;
                             break;
@@ -396,7 +525,7 @@ pub(crate) unsafe fn handle_cont_signals(
                     let origin = crate::proc_create::ProcessMonitorData::take_signal_half(node);
                     if kind == sigtag::TYPE_MON_SUSPEND {
                         if let Some(target) = (*c_p).lt_monitors.remove_target_of(&origin) {
-                            crate::suspend::release(&mut *c_p, ctx, target.view().suspend_state());
+                            crate::suspend::release(&mut *c_p, target.view().suspend_state());
                             crate::proc_create::ProcessMonitor::release_both(origin, target);
                             2
                         } else {
@@ -430,7 +559,11 @@ pub(crate) unsafe fn handle_cont_signals(
                     {
                         node.push_pending(&mut pending.sync);
                     } else {
-                        crate::suspend::sync_reply(ctx, node);
+                        sync_suspend_reply(
+                            c_p,
+                            node,
+                            (*c_p).heap.abi.state.load(Ordering::Relaxed),
+                        );
                     }
                     2
                 }
@@ -452,15 +585,17 @@ pub(crate) unsafe fn handle_cont_signals(
                     *inbox.flags_mut() |= crate::receive::FS_FLUSHED_SIGS;
                     break;
                 }
-                sigtag::OP_ALTACT_MSG => {
-                    (*c_p).handle_altact_msg(ctx, signal, next, tracing.is_some())
-                }
+                sigtag::OP_ALTACT_MSG => (*c_p).handle_altact_msg(signal, next, tracing.is_some()),
                 sigtag::OP_MONITOR_DOWN if sigtag::ty(tag) == sigtag::TYPE_GEN_EXIT => {
-                    (*c_p).convert_prepared_down_message(ctx, next, signal, tracing.is_some())
+                    (*c_p).convert_prepared_down_message(next, signal, tracing.is_some())
                 }
                 sigtag::OP_EXIT_LINKED if sigtag::ty(tag) == sigtag::TYPE_GEN_EXIT => {
-                    let (cost, exited) =
-                        (*c_p).handle_link_exit_signal(ctx, next, signal, tracing.is_some());
+                    let (cost, exited) = arinsal_sched::erts_get_scheduler_data(|esdp| {
+                        esdp.with_c_p(&probe, c_p, |c_p, ctx| {
+                            (*c_p).handle_link_exit_signal(ctx, next, signal, tracing.is_some())
+                        })
+                    })
+                    .expect("linked exit signal handling runs on a scheduler");
                     if exited {
                         cnt += cost + 1;
                         break;
@@ -500,7 +635,7 @@ pub(crate) unsafe fn handle_cont_signals(
                             .next_of(next)
                             .expect("converted message");
                         let words = arinsal_term::size_object(term);
-                        let state = ctx.proc_state().load(Ordering::Relaxed);
+                        let state = (*c_p).heap.abi.state.load(Ordering::Relaxed);
                         let from = Term::atom(arinsal_term::atoms::SYSTEM);
                         for _ in 1..count {
                             let copy = |heap: &mut arinsal_term::message::FragmentMut<'_>| {
@@ -532,7 +667,7 @@ pub(crate) unsafe fn handle_cont_signals(
                                 (*c_p).heap.abi.self_pid,
                             );
                         }
-                        Process::erts_proc_notify_new_message(ctx);
+                        Process::erts_proc_notify_new_message(&(*c_p).heap.abi.state);
                         1
                     }
                 }
@@ -560,23 +695,30 @@ pub(crate) unsafe fn handle_cont_signals(
                             (*c_p).heap.abi.self_pid,
                         );
                     }
-                    Process::erts_proc_notify_new_message(ctx);
+                    Process::erts_proc_notify_new_message(&(*c_p).heap.abi.state);
                     4
                 }
                 _ => {
                     let event = sig_cont(c_p).remove_nm_sig(signal, None).into_value();
                     let mut exited = false;
-                    let cost = match event.payload {
-                        Payload::Signal(Signal::Rpc(rpc)) => {
-                            (*c_p).handle_rpc(ctx, *rpc, cnt, limit, &mut yield_)
-                        }
-                        payload => {
-                            (*c_p).handle_signal(ctx, payload, &mut exited, next, tracing.is_some())
-                        }
-                    };
+                    let cost = arinsal_sched::erts_get_scheduler_data(|esdp| {
+                        esdp.with_c_p(&probe, c_p, |c_p, ctx| match event.payload {
+                            Payload::Signal(Signal::Rpc(rpc)) => {
+                                (*c_p).handle_rpc(ctx, *rpc, cnt, limit, &mut yield_)
+                            }
+                            payload => (*c_p).handle_signal(
+                                ctx,
+                                payload,
+                                &mut exited,
+                                next,
+                                tracing.is_some(),
+                            ),
+                        })
+                    })
+                    .expect("signal handling runs on a scheduler");
                     if op == sigtag::OP_TRACE_CHANGE_STATE {
                         if crate::trace::is_traced_word(
-                            ctx.erts_trace_flags(),
+                            probe.erts_trace_flags(),
                             crate::trace::RECEIVE,
                         ) {
                             tracing.get_or_insert(next);
@@ -628,16 +770,26 @@ pub(crate) unsafe fn handle_cont_signals(
         let done = SigContRef::<Event<Message>>::new(&(*c_p).heap.abi.sig_qs).is_empty();
         // Port of erl_proc_sig_queue.c:7013-7112: only clear SIG_Q at the end of the chain.
         let mut state = if !no_non_messages {
-            ctx.proc_state().load(Ordering::Relaxed)
+            (*c_p).heap.abi.state.load(Ordering::Relaxed)
         } else {
-            ctx.proc_state().fetch_and(!psflg::SIG_Q, Ordering::Relaxed) & !psflg::SIG_Q
+            (*c_p)
+                .heap
+                .abi
+                .state
+                .fetch_and(!psflg::SIG_Q, Ordering::Relaxed)
+                & !psflg::SIG_Q
         };
         // Port of erl_proc_sig_queue.c:7114-7122: no outstanding signals from ourselves.
         if state & (psflg::SIG_Q | psflg::SIG_IN_Q) == 0 {
-            ctx.clear_maybe_self_sigs();
+            probe.clear_maybe_self_sigs();
         }
         if sig_cont(c_p).restore_delayed_nm_signals(&mut delayed) {
-            state = ctx.proc_state().fetch_or(psflg::SIG_Q, Ordering::Relaxed) | psflg::SIG_Q;
+            state = (*c_p)
+                .heap
+                .abi
+                .state
+                .fetch_or(psflg::SIG_Q, Ordering::Relaxed)
+                | psflg::SIG_Q;
         }
         *statep = state;
         // Port of erl_proc_sig_queue.c:7146-7150: the save pointer does not stay at a marker.
@@ -648,7 +800,7 @@ pub(crate) unsafe fn handle_cont_signals(
         if !(*c_p).inbox.is_empty()
             && (*c_p).heap.abi.flags & arinsal_term::pflags::F_HIBERNATED != 0
         {
-            Process::erts_proc_notify_new_message(ctx);
+            Process::erts_proc_notify_new_message(&(*c_p).heap.abi.state);
         }
         // Port of erl_proc_sig_queue.c:7160-7172: report consumed reductions.
         *reds = cnt / SIG_REDS_CNT_FACTOR + 1;

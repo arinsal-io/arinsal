@@ -8,7 +8,7 @@
 
 use crate::{Process, native_hooks, native_hooks::enter_runtime};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::{Atom, Term, TermBuilder, global_atoms, term_sequence};
+use arinsal_term::{Atom, Term, TermBuilder, exc, global_atoms, term_sequence};
 
 /// Why a record operation failed, reported as `error:{Tag, Value}`.
 enum Failure {
@@ -18,7 +18,7 @@ enum Failure {
     BadField(Atom, Atom, Atom),
     /// `{novalue, {{Module, Name}, Field}}`.
     NoValue(Atom, Atom, Atom),
-    /// A heap that cannot hold the result.
+    /// Invalid staged operands or record metadata.
     SystemLimit,
 }
 
@@ -50,41 +50,28 @@ impl Definition {
     }
 }
 
+// Port of erts/emulator/beam/erl_record.c (erl_create_local_native_record,
+// erl_update_native_record, erl_get_local_record_field, erl_get_record_field), OTP-29.1.1.
 fn report(process: &mut Process, failure: Failure) {
-    let (tag, value) = match failure {
-        Failure::BadRecord(value) => ("badrecord", Ok(value)),
+    let (reason, value) = match failure {
+        Failure::BadRecord(value) => (exc::EXC_BADRECORD, value),
         Failure::BadField(module, name, field) => {
-            ("badfield", field_value(process, module, name, field))
+            let value =
+                crate::natives::erl_record::field_id(process, module, name, Term::atom(field));
+            (exc::EXC_BADFIELD, value)
         }
         Failure::NoValue(module, name, field) => {
-            ("novalue", field_value(process, module, name, field))
+            let value =
+                crate::natives::erl_record::field_id(process, module, name, Term::atom(field));
+            (exc::EXC_NOVALUE, value)
         }
         Failure::SystemLimit => {
             native_hooks::set_error(process, "system_limit");
             return;
         }
     };
-    match value
-        .and_then(|value| crate::exceptions::tuple(process, &[crate::atom_cache::put(tag), value]))
-    {
-        Ok(reason) => {
-            process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_ERROR;
-            process.heap.abi.exc.fvalue = native_hooks::raw(reason);
-        }
-        Err(_) => native_hooks::set_error(process, "system_limit"),
-    }
-}
-
-/// `{{Module, Name}, Field}`.
-// Port of erts/emulator/beam/erl_record.c:325-331, OTP-29.1.1.
-fn field_value(
-    process: &mut Process,
-    module: Atom,
-    name: Atom,
-    field: Atom,
-) -> Result<Term, crate::VmError> {
-    let id = crate::exceptions::tuple(process, &[Term::atom(module), Term::atom(name)])?;
-    crate::exceptions::tuple(process, &[id, Term::atom(field)])
+    process.heap.abi.exc.freason = reason;
+    process.heap.abi.exc.fvalue = native_hooks::raw(value);
 }
 
 /// Make the live X registers and the staged operands collector roots; the registers between

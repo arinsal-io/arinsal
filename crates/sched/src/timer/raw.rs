@@ -65,19 +65,24 @@ impl<T: Task> crate::RunCtx<'_, T> {
         }
         true
     }
+}
 
+impl<M: crate::SignalMessage> crate::SignalProbe<M> {
     /// Hold the process's BIF timers while its suspend monitor is active.
     ///
     /// # Safety
     ///
     /// The caller holds this process's MAIN lock.
     // Port of erts/emulator/beam/erl_hl_timer.c (erts_pause_bif_timers), OTP-29.1.1.
-    pub unsafe fn pause_target_timers(&self) {
+    pub unsafe fn erts_pause_bif_timers<T: Task<Message = M>>(
+        &self,
+        esdp: &crate::ErtsSchedulerData<T>,
+    ) {
+        let process = self.process::<T>();
         #[cfg(debug_assertions)]
-        assert!(self.proc.cell.is_owned());
-        self.esdp
-            .run_queue
-            .pause_bif_timers(self.esdp, &mut self.proc.lock_btm());
+        assert!(process.cell.is_owned());
+        esdp.run_queue
+            .pause_bif_timers(esdp, &mut process.lock_btm());
     }
 
     /// Release a suspend of the process's BIF timers and re-arm them on the last release.
@@ -86,10 +91,14 @@ impl<T: Task> crate::RunCtx<'_, T> {
     ///
     /// The caller holds this process's MAIN lock.
     // Port of erts/emulator/beam/erl_hl_timer.c (erts_resume_paused_bif_timers), OTP-29.1.1.
-    pub unsafe fn resume_target_timers(&self) {
+    pub unsafe fn erts_resume_paused_bif_timers<T: Task<Message = M>>(
+        &self,
+        esdp: &crate::ErtsSchedulerData<T>,
+    ) {
+        let process = self.process_ptr::<T>();
         #[cfg(debug_assertions)]
-        assert!(self.proc.cell.is_owned());
-        self.esdp.run_queue.resume_bif_timers(self.esdp, self.proc);
+        assert!(process.cell.is_owned());
+        esdp.run_queue.resume_bif_timers(esdp, process);
     }
 }
 
@@ -326,15 +335,12 @@ impl TimerHead {
     }
 }
 
-// Port of erl_process.h (ErtsSchedulerData.timer_wheel), OTP-29.1.1.
-pub(crate) fn scheduler_timer_wheel<T: Task>(
-    service: &crate::TimerService<T>,
-) -> arinsal_erts_process::raw::timer_wheel::SchedulerTimerWheel {
-    // SAFETY: the scheduler keeps the pinned box in its permanent timer service.
-    // The timer wheel pointer is dereferenced only by its owner's TLS or timeout.
-    unsafe {
-        arinsal_erts_process::raw::timer_wheel::SchedulerTimerWheel::new(service.wheel.tw.as_ref())
-    }
+// Port of erts/emulator/beam/erl_hl_timer.c (hlt_service_timeout), OTP-29.1.1.
+pub(super) fn hlt_service_timeout<T: Task>(arg: *mut ()) {
+    // SAFETY: create_hl_timer stores its permanent scheduler data in the embedded timer.
+    // The callback runs on that scheduler's own wheel.
+    let esdp = unsafe { &*arg.cast::<crate::ErtsSchedulerData<T>>() };
+    super::hlt_service_timeout(esdp);
 }
 
 impl<T: Task> Scheduler<T> {
@@ -345,13 +351,13 @@ impl<T: Task> Scheduler<T> {
         self.with_thread_progress_blocked(|| {
             for slot in self.inner.scheduler_data {
                 let esdp = slot.get();
-                // SAFETY: the scheduler keeps its published data alive and has stopped
-                // mutating its service for the duration of the thread progress block.
+                // SAFETY: the thread-progress block waits for the scheduler, which installs
+                // its permanent service before registering. The block excludes service mutations.
                 let esdp = unsafe { esdp.as_ref() };
-                if let Some(service) = esdp.and_then(|esdp| esdp.timer_wheel()) {
+                if let Some(service) = esdp.and_then(|esdp| esdp.timer_service()) {
                     // SAFETY: every writer of the wheel and of BIF timer messages is either
                     // this scheduler or a scheduler stopped by the thread progress block.
-                    results.extend(service.wheel.bif_timer_messages().into_iter().map(&f));
+                    results.extend(service.bif_timer_messages().into_iter().map(&f));
                 }
             }
         });
@@ -598,13 +604,6 @@ pub(crate) mod port_timer_receiver_tests {
         }
     }
 }
-
-/// `erts_schedule_thr_prgr_later_cleanup_op` of the scheduler that owns a timer service,
-/// resolved for its runtime's task type; `false` when the calling thread is no scheduler.
-// Port of erts/emulator/beam/erl_process.c:2361 (erts_schedule_thr_prgr_later_cleanup_op),
-// OTP-29.1.1.
-pub(crate) type ScheduleLaterCleanup =
-    fn(fn(*mut ()), *mut (), *mut ErtsThrPrgrLaterOp, usize) -> bool;
 
 /// One timer allocation (`ErtsTimer *`): created with one allocation by `create_tw_timer` /
 /// `create_hl_timer`, linked by address into the wheel, the time tree and the receiver's tree,
@@ -1031,7 +1030,7 @@ impl<T: Task> TimerPtr<T> {
     // from the receiver's tree under its BTM lock.
     pub(super) fn unlink_bif_target(self) -> bool {
         self.with_receiver_proc(|process| {
-            let mut btm = process.lock_btm();
+            let btm = process.lock_btm();
             let exiting =
                 process.input.state().load(Ordering::Acquire) & crate::psflg::EXITING != 0;
             !exiting && btm.tree.delete_timer(self)
@@ -1056,10 +1055,10 @@ impl<T: Task> TimerPtr<T> {
     /// Drop the exiting receiver's tree reference after another scheduler won the state CAS.
     // Port of erts/emulator/beam/erl_hl_timer.c (exit_cancel_bif_timer -> tw_timer_dec_refc
     // or hl_timer_dec_refc), OTP-29.1.1.
-    pub(crate) fn release_exiting_bif_timer(self, schedule: ScheduleLaterCleanup) {
+    pub(crate) fn release_exiting_bif_timer(self) {
         if self.get().release_reference() {
             debug_assert!(!BtmRbt::in_table(self.bif_node_ptr()));
-            self.schedule_destroy(schedule);
+            self.schedule_destroy();
         }
     }
 
@@ -1149,7 +1148,9 @@ impl<T: Task> TimerPtr<T> {
     /// (a remote canceller after its `refc` decrement) has passed thread progress.
     // Port of erts/emulator/beam/erl_hl_timer.c (schedule_tw_timer_destroy,
     // schedule_hl_timer_destroy), OTP-29.1.1.
-    pub(super) fn schedule_destroy(self, schedule: ScheduleLaterCleanup) {
+    pub(super) fn schedule_destroy(self) {
+        debug_assert!(!self.wheel_active());
+        debug_assert_eq!(self.get().references(), 0);
         self.drop_receiver();
         let lop = if self.hlt() {
             self.hl_timer().time.get().cast::<ErtsThrPrgrLaterOp>()
@@ -1162,7 +1163,12 @@ impl<T: Task> TimerPtr<T> {
         } else {
             size_of::<HlTimer>()
         };
-        let scheduled = schedule(scheduled_timer_destroy::<T>, self.as_arg(), lop, size);
+        let scheduled = crate::erts_schedule_thr_prgr_later_cleanup_op_current::<T>(
+            scheduled_timer_destroy::<T>,
+            self.as_arg(),
+            lop,
+            size,
+        );
         assert!(scheduled, "a timer is destroyed on a scheduler thread");
     }
 
@@ -1222,9 +1228,8 @@ impl CanceledTimerQueue {
     ) {
         assert!(std::ptr::eq(self, &owner.canceled_queue));
         let head = self.head.get();
-        // SAFETY: the owner is the timer service embedded in one scheduler's data. Its wheel
-        // contains an UnsafeCell and makes the service !Sync; only that scheduler calls these
-        // private operations, and their closures do not re-enter while the head is borrowed.
+        // SAFETY: the service is !Sync. Only its scheduler calls these private operations,
+        // and their closures do not re-enter while the head is borrowed.
         f(unsafe { &mut *head });
     }
 
@@ -1481,11 +1486,11 @@ pub(crate) fn queue_canceled_timer<T: Task>(
         !target.is_null(),
         "the timer's scheduler data is initialized"
     );
-    // SAFETY: each slot publishes its scheduler's stable `esdp` before that scheduler creates
-    // timers; it remains live until the scheduler thread leaves its loop.
+    // SAFETY: the owner installs its permanent service before publishing any timer. Only the
+    // immutable service pointer and the queue's atomic tail are accessed remotely here.
     let target = unsafe { &*target };
     let service = target
-        .timer_wheel()
+        .timer_service()
         .expect("canceled timers are owned by a normal scheduler");
     cq_enqueue(
         &service.canceled_queue,
@@ -1632,7 +1637,7 @@ pub(crate) struct PausedBtm<T: Task> {
 
 /// An `erl_rbtree.h` tree of BIF timers; `I` names the instance (its link field).
 pub(crate) struct Rbt<T: Task, I: RbtInstance> {
-    root: *mut BifTimerNode<T>,
+    root: Cell<*mut BifTimerNode<T>>,
     _instance: std::marker::PhantomData<I>,
 }
 
@@ -1693,7 +1698,7 @@ unsafe impl<T: Task, I: RbtInstance> Send for Rbt<T, I> {}
 impl<T: Task, I: RbtInstance> Default for Rbt<T, I> {
     fn default() -> Self {
         Self {
-            root: std::ptr::null_mut(),
+            root: Cell::new(std::ptr::null_mut()),
             _instance: std::marker::PhantomData,
         }
     }
@@ -1707,13 +1712,13 @@ impl<T: Task, I: RbtInstance> Rbt<T, I> {
     }
 
     /// `btm_rbt_insert(&srv->btm_tree, tmr)` (init_btm_specifics).
-    pub(super) fn insert_timer(&mut self, timer: TimerPtr<T>) {
+    pub(super) fn insert_timer(&self, timer: TimerPtr<T>) {
         self.insert_node(timer.bif_node_ptr());
     }
 
     /// `if (tmr->btm.tree.parent != ERTS_HLT_PFIELD_NOT_IN_TABLE) { btm_rbt_delete(...);
     /// tmr->btm.tree.parent = ERTS_HLT_PFIELD_NOT_IN_TABLE; }`, as every remover writes it.
-    pub(super) fn delete_timer(&mut self, timer: TimerPtr<T>) -> bool {
+    pub(super) fn delete_timer(&self, timer: TimerPtr<T>) -> bool {
         let node = timer.bif_node_ptr();
         if I::in_table(node) {
             self.delete(node);
@@ -1736,13 +1741,13 @@ impl<T: Task, I: RbtInstance> Rbt<T, I> {
 
     // Port of erts/emulator/beam/erl_rbtree.h (rbt_insert) as erl_hl_timer.c:530-625
     // instantiates it for btm and proc_btm, OTP-29.1.1.
-    fn insert_node(&mut self, node: *mut BifTimerNode<T>) {
+    fn insert_node(&self, node: *mut BifTimerNode<T>) {
         debug_assert!(I::left(node).is_null() && I::right(node).is_null());
         // ERTS_RBT_INIT_EMPTY_TNODE.
         I::init_empty_tnode(node);
 
         let mut parent_node = std::ptr::null_mut();
-        let mut cursor = self.root;
+        let mut cursor = self.root.get();
         while !cursor.is_null() {
             parent_node = cursor;
             cursor = if refn_is_lt(node_key(node), node_key(cursor)) {
@@ -1756,7 +1761,7 @@ impl<T: Task, I: RbtInstance> Rbt<T, I> {
         I::set_right(node, std::ptr::null_mut());
         I::set_red(node, true);
         if parent_node.is_null() {
-            self.root = node;
+            self.root.set(node);
         } else if refn_is_lt(node_key(node), node_key(parent_node)) {
             I::set_left(parent_node, node);
         } else {
@@ -1775,7 +1780,7 @@ impl<T: Task, I: RbtInstance> Rbt<T, I> {
     }
 
     /// `proc_btm_rbt_delete` of a linked node; the node stays pinned in its timer allocation.
-    fn delete(&mut self, node: *mut BifTimerNode<T>) {
+    fn delete(&self, node: *mut BifTimerNode<T>) {
         let mut moved = node;
         let mut moved_red = I::is_red(moved);
         let child;
@@ -1823,7 +1828,7 @@ impl<T: Task, I: RbtInstance> Rbt<T, I> {
     // Port of erts/emulator/beam/erl_rbtree.h (rbt_lookup) as erl_hl_timer.c instantiates it
     // for proc_btm, OTP-29.1.1.
     fn lookup(&self, key: [u32; 3]) -> Option<*mut BifTimerNode<T>> {
-        let mut x = self.root;
+        let mut x = self.root.get();
         while !x.is_null() {
             let x_key = node_key(x);
             if x_key == key {
@@ -1841,7 +1846,7 @@ impl<T: Task, I: RbtInstance> Rbt<T, I> {
     /// `proc_btm_rbt_foreach` handing out the node pointers, for a worklist.
     // Port of erts/emulator/beam/erl_rbtree.h (proc_btm_rbt_foreach), OTP-29.1.1.
     fn for_each_node(&self, mut op: impl FnMut(*mut BifTimerNode<T>)) {
-        let mut node = self.root;
+        let mut node = self.root.get();
         if node.is_null() {
             return;
         }
@@ -1871,7 +1876,7 @@ impl<T: Task, I: RbtInstance> Rbt<T, I> {
     }
 
     // Port of erts/emulator/beam/erl_rbtree.h (proc_btm_rbt_insert), OTP-29.1.1.
-    fn insert_fixup(&mut self, mut node: *mut BifTimerNode<T>) {
+    fn insert_fixup(&self, mut node: *mut BifTimerNode<T>) {
         while I::is_red(I::parent(node)) {
             let p = I::parent(node);
             let g = I::parent(p);
@@ -1913,11 +1918,11 @@ impl<T: Task, I: RbtInstance> Rbt<T, I> {
                 }
             }
         }
-        I::set_red(self.root, false);
+        I::set_red(self.root.get(), false);
     }
 
     // Port of erts/emulator/beam/erl_rbtree.h (proc_btm_rbt_insert), OTP-29.1.1.
-    fn rotate_left(&mut self, x: *mut BifTimerNode<T>) {
+    fn rotate_left(&self, x: *mut BifTimerNode<T>) {
         let y = I::right(x);
         let beta = I::left(y);
         I::set_right(x, beta);
@@ -1925,7 +1930,7 @@ impl<T: Task, I: RbtInstance> Rbt<T, I> {
         let p = I::parent(x);
         I::set_parent(y, p);
         if p.is_null() {
-            self.root = y;
+            self.root.set(y);
         } else if x == I::left(p) {
             I::set_left(p, y);
         } else {
@@ -1936,7 +1941,7 @@ impl<T: Task, I: RbtInstance> Rbt<T, I> {
     }
 
     // Port of erts/emulator/beam/erl_rbtree.h (proc_btm_rbt_insert), OTP-29.1.1.
-    fn rotate_right(&mut self, x: *mut BifTimerNode<T>) {
+    fn rotate_right(&self, x: *mut BifTimerNode<T>) {
         let y = I::left(x);
         let beta = I::right(y);
         I::set_left(x, beta);
@@ -1944,7 +1949,7 @@ impl<T: Task, I: RbtInstance> Rbt<T, I> {
         let p = I::parent(x);
         I::set_parent(y, p);
         if p.is_null() {
-            self.root = y;
+            self.root.set(y);
         } else if x == I::right(p) {
             I::set_right(p, y);
         } else {
@@ -1955,10 +1960,10 @@ impl<T: Task, I: RbtInstance> Rbt<T, I> {
     }
 
     // Port of erts/emulator/beam/erl_rbtree.h (proc_btm_rbt_delete), OTP-29.1.1.
-    fn transplant(&mut self, old: *mut BifTimerNode<T>, new: *mut BifTimerNode<T>) {
+    fn transplant(&self, old: *mut BifTimerNode<T>, new: *mut BifTimerNode<T>) {
         let p = I::parent(old);
         if p.is_null() {
-            self.root = new;
+            self.root.set(new);
         } else if old == I::left(p) {
             I::set_left(p, new);
         } else {
@@ -1968,8 +1973,8 @@ impl<T: Task, I: RbtInstance> Rbt<T, I> {
     }
 
     // Port of erts/emulator/beam/erl_rbtree.h (proc_btm_rbt_delete), OTP-29.1.1.
-    fn delete_fixup(&mut self, mut node: *mut BifTimerNode<T>, mut p: *mut BifTimerNode<T>) {
-        while node != self.root && !I::is_red(node) {
+    fn delete_fixup(&self, mut node: *mut BifTimerNode<T>, mut p: *mut BifTimerNode<T>) {
+        while node != self.root.get() && !I::is_red(node) {
             if p.is_null() {
                 break;
             }
@@ -1997,7 +2002,7 @@ impl<T: Task, I: RbtInstance> Rbt<T, I> {
                     I::set_red(p, false);
                     I::set_red(I::right(sibling), false);
                     self.rotate_left(p);
-                    node = self.root;
+                    node = self.root.get();
                     p = std::ptr::null_mut();
                 }
             } else {
@@ -2024,7 +2029,7 @@ impl<T: Task, I: RbtInstance> Rbt<T, I> {
                     I::set_red(p, false);
                     I::set_red(I::left(sibling), false);
                     self.rotate_right(p);
-                    node = self.root;
+                    node = self.root.get();
                     p = std::ptr::null_mut();
                 }
             }
@@ -2036,7 +2041,7 @@ impl<T: Task, I: RbtInstance> Rbt<T, I> {
 impl<T: Task> Rbt<T, ProcBtmRbt> {
     /// Whether `p->bif_timers` has a root to destroy.
     pub(crate) fn is_empty(&self) -> bool {
-        self.root.is_null()
+        self.root.get().is_null()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -2059,7 +2064,7 @@ impl<T: Task> Rbt<T, ProcBtmRbt> {
             debug_assert!(state.up);
             state.x.cast::<BifTimerNode<T>>()
         } else {
-            self.root
+            self.root.get()
         };
         if x.is_null() {
             return reds;
@@ -2072,7 +2077,7 @@ impl<T: Task> Rbt<T, ProcBtmRbt> {
             let p = P::parent(x);
             reds -= op(TimerPtr::of_bif_node(x), reds);
             if p.is_null() {
-                self.root = std::ptr::null_mut();
+                self.root.set(std::ptr::null_mut());
                 state.x = std::ptr::null_mut();
                 state.up = false;
                 return if reds <= 0 { 1 } else { reds };
@@ -2092,7 +2097,7 @@ impl<T: Task> Rbt<T, ProcBtmRbt> {
                     let p = P::parent(x);
                     reds -= op(TimerPtr::of_bif_node(x), reds);
                     if p.is_null() {
-                        self.root = std::ptr::null_mut();
+                        self.root.set(std::ptr::null_mut());
                         state.x = std::ptr::null_mut();
                         state.up = false;
                         return if reds <= 0 { 1 } else { reds };
@@ -2132,7 +2137,7 @@ impl<T: Task> Rbt<T, ProcBtmRbt> {
                 let p = P::parent(x);
                 reds -= op(TimerPtr::of_bif_node(x), reds);
                 if p.is_null() {
-                    self.root = std::ptr::null_mut();
+                    self.root.set(std::ptr::null_mut());
                     state.x = std::ptr::null_mut();
                     state.up = false;
                     return if reds <= 0 { 1 } else { reds };
@@ -2194,7 +2199,7 @@ impl<T: Task> Rbt<T, ProcBtmRbt> {
     /// Traverse each timer without an auxiliary stack.
     // Port of erts/emulator/beam/erl_rbtree.h (proc_btm_rbt_foreach), OTP-29.1.1.
     pub(crate) fn for_each(&self, mut op: impl FnMut(u64)) {
-        let mut node = self.root;
+        let mut node = self.root.get();
         if node.is_null() {
             return;
         }
@@ -2403,6 +2408,7 @@ type P = ProcBtmRbt;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use similar_asserts::assert_eq;
 
     /// A task type for timers carrying a `u32` message.
     struct TestTask {
@@ -2468,9 +2474,10 @@ mod tests {
     }
 
     fn validate_tree(tree: &BifTimerTree<TestTask>) {
-        assert!(!P::is_red(tree.root));
-        assert_eq!(P::parent(tree.root), std::ptr::null_mut());
-        let count = validate(tree.root, None, None).1;
+        let root = tree.root.get();
+        assert!(!P::is_red(root));
+        assert_eq!(P::parent(root), std::ptr::null_mut());
+        let count = validate(root, None, None).1;
         assert_eq!(tree.len(), count);
         assert_eq!(tree.entries().len(), count);
     }
@@ -2522,7 +2529,7 @@ mod tests {
         }
 
         let mut expected = Vec::new();
-        post_order(tree.root, &mut expected);
+        post_order(tree.root.get(), &mut expected);
         let mut actual = Vec::new();
         let mut cancel = |timer: TimerPtr<TestTask>| {
             let key = timer.refn_value();
@@ -2542,7 +2549,7 @@ mod tests {
             }) > 0;
         }
         similar_asserts::assert_eq!(actual, expected);
-        assert!(tree.root.is_null());
+        assert!(tree.is_empty());
         assert!(state.x.is_null());
         assert!(!state.up);
         for timer in timers {

@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 pub(crate) mod raw;
 
 pub(crate) const SEND: u64 = 1 << 4;
-pub(crate) const RECEIVE: u64 = 1 << 5;
+pub(crate) const RECEIVE: u64 = arinsal_sched::F_TRACE_RECEIVE as u64;
 pub(crate) const SET_ON_SPAWN: u64 = 1 << 6;
 pub(crate) const SET_ON_FIRST_SPAWN: u64 = 1 << 7;
 pub(crate) const SET_ON_LINK: u64 = 1 << 8;
@@ -715,7 +715,7 @@ fn change_port_tracee<R>(
 
 /// `F_SENSITIVE` (`F_TRACE_FLAG(0)`): kept in the trace flags summary word of the process.
 // Port of erts/emulator/beam/erl_process.h (F_SENSITIVE), OTP-29.1.1.
-pub(crate) const F_SENSITIVE: u32 = 1 << 3;
+pub(crate) use arinsal_sched::F_SENSITIVE;
 
 /// `ERTS_IS_P_TRACED`'s sensitive test (`ERTS_P_ALL_TRACE_FLAGS(p) & F_SENSITIVE`) on `pid`:
 /// its summary word, read without a lock.
@@ -3536,22 +3536,22 @@ pub(crate) fn trace_sched(
 // Port of erts/emulator/beam/erl_trace.c (trace_proc), OTP-29.1.1.
 pub(crate) fn trace_proc(
     probe: arinsal_sched::SignalProbe<crate::process::Message>,
-    ctx: &RunCtx<'_, crate::Process>,
     name: &str,
     fields: &[Term],
 ) {
+    let tracee = probe.process::<Process>();
     raw::with_tracee_refs(probe, |refs| {
         for reference in refs.iter() {
             let flags = reference.flags();
             if flags & PROCS != 0 && reference.session.is_alive() {
                 send_to_tracer_nif(
                     None,
-                    Some(ctx.tracee()),
+                    Some(tracee),
                     &reference.tracer,
                     TraceEvent {
                         class: PROCS,
                         flags,
-                        tracee: ctx.pid().into(),
+                        tracee: tracee.pid().into(),
                         name,
                         fields,
                         extra: None,

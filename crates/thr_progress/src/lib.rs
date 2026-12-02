@@ -459,7 +459,6 @@ impl LaterOpState {
         self.list.is_empty()
     }
 
-    #[cfg(test)]
     pub(crate) fn list_len(&self) -> usize {
         self.list.list_len
     }
@@ -496,8 +495,8 @@ impl AuxWorkLater {
         self.later_op.is_empty()
     }
 
-    #[cfg(test)]
-    pub(crate) fn list_len(&self) -> usize {
+    /// The number of operations on this scheduler's later-op list.
+    pub fn list_len(&self) -> usize {
         self.later_op.list_len()
     }
 

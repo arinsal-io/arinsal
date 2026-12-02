@@ -1,10 +1,9 @@
 //! BEAM exception tags, handlers, and exception terms.
 
-use crate::{Process, VmError, stacktrace};
+use crate::{VmError, stacktrace};
 use arinsal_etf::OwnedTerm;
-use arinsal_term::ProcessHeapHandle;
 use arinsal_term::exc::Class;
-use arinsal_term::{Atom, Term, TermBuilder, global_atoms};
+use arinsal_term::{Atom, Term, global_atoms};
 use std::fmt;
 
 /// A BEAM exception before handler dispatch.
@@ -143,12 +142,6 @@ fn atom(name: &str) -> Result<Term, VmError> {
     };
     atom.map(Term::atom)
         .map_or_else(|| stacktrace::atom_term(name), Ok)
-}
-
-pub(super) fn tuple(p: &mut Process, values: &[Term]) -> Result<Term, VmError> {
-    TermBuilder::new(&mut ProcessHeapHandle(&mut p.heap))
-        .tuple(values)
-        .map_err(|e| VmError::Unsupported(format!("exception tuple {e:?}")))
 }
 
 /// The last `{error_info, Map}` map of a proper, non-empty option list, kept as a heap term.

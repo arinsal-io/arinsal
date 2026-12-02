@@ -235,9 +235,14 @@ impl<T: Task> LockedRunQueue<'_, T> {
         self.lists.append_chain(chain);
     }
 
+    /// Append the port before publishing its new run-queue length.
+    // Port of erts/emulator/beam/erl_port_task.c:941-961 (enqueue_port), OTP-29.1.1.
     pub(crate) fn enqueue_port(&mut self, port: Arc<dyn RunPort>) {
         self.lists.enqueue_port(port);
         self.owner.info.add_len(crate::balance::PORT_PRIO_LEVEL, 1);
+        if self.owner.info.flags.load(Ordering::Relaxed) & crate::balance::FLG_HALTING != 0 {
+            self.owner.info.non_empty_runq();
+        }
     }
 
     pub(crate) fn pop_port(&mut self) -> Option<Arc<dyn RunPort>> {
@@ -290,6 +295,13 @@ impl<'a, T: Task> RqHold<'a, T> {
     /// `erts_runq_unlock`.
     pub(crate) fn unlock(&mut self) {
         self.guard = None;
+    }
+
+    /// Keep a lock obtained through the port's run-queue pointer.
+    // Port of erts/emulator/beam/erl_process.c:4167-4171 (immigrate), OTP-29.1.1.
+    pub(crate) fn set_locked(&mut self, guard: LockedRunQueue<'a, T>) {
+        assert!(std::ptr::eq(self.rq, guard.owner), "unexpected run queue");
+        self.guard = Some(guard);
     }
 
     /// The locked run queue; only valid between `lock` and `unlock`.

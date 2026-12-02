@@ -1920,12 +1920,11 @@ fn remote_relations(
             // it has no relations to report, and its exit is not the caller's failure.
             let mut state = target_ctx.proc_state().load(Ordering::Acquire);
             if state & arinsal_sched::psflg::EXITING == 0 {
-                crate::proc_create::raw::fetch_signals(target, target_ctx);
+                crate::proc_create::raw::fetch_signals(target);
                 loop {
                     let mut reds = crate::process::CONTEXT_REDS;
                     let done = crate::proc_create::raw::handle_incoming(
                         target,
-                        target_ctx,
                         &mut state,
                         &mut reds,
                         crate::process::CONTEXT_REDS,
@@ -1968,12 +1967,11 @@ fn current_relations(
 ) -> Result<Option<Relations>, VmError> {
     let mut state = ctx.proc_state().load(Ordering::Acquire);
     if state & arinsal_sched::psflg::EXITING == 0 {
-        crate::proc_create::raw::fetch_signals(process, ctx);
+        crate::proc_create::raw::fetch_signals(process);
         loop {
             let mut reds = crate::process::CONTEXT_REDS;
             let done = crate::proc_create::raw::handle_incoming(
                 process,
-                ctx,
                 &mut state,
                 &mut reds,
                 crate::process::CONTEXT_REDS,

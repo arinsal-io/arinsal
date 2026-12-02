@@ -1138,7 +1138,7 @@ fn wait_timer_keeps_its_position_across_reentry() {
     // non-matching message makes the process scan and wait again.
     struct Timed {
         id: u64,
-        pos: Option<u64>,
+        pos: Option<arinsal_sched::TimeoutPos>,
         fired: Arc<Mutex<Option<Instant>>>,
     }
     impl Task for Timed {
@@ -1160,7 +1160,7 @@ fn wait_timer_keeps_its_position_across_reentry() {
                 let pos = *this
                     .pos
                     .get_or_insert_with(|| arinsal_sched::receive_timeout_pos(200));
-                if arinsal_sched::monotonic_now_ms() >= pos {
+                if arinsal_sched::monotonic_now_ms() >= pos.pos {
                     *this.fired.lock().unwrap() = Some(Instant::now());
                     return {
                         ctx.erts_proc_exit_free(&mut 0);

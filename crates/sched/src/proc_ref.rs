@@ -249,7 +249,7 @@ impl<M: SignalMessage> SignalProbe<M> {
     }
 
     /// The process struct (`c_p`) this probe points into; its task type is `T`.
-    pub(crate) fn process<T: Task<Message = M>>(&self) -> &Process<T> {
+    pub fn process<T: Task<Message = M>>(&self) -> &Process<T> {
         self.field(self.process_ptr::<T>().process)
     }
 
@@ -275,7 +275,7 @@ impl<M: SignalMessage> SignalProbe<M> {
     }
 
     /// The process's outer signal queue.
-    pub(crate) fn input(&self) -> &Incoming<Event<M>> {
+    pub fn input(&self) -> &Incoming<Event<M>> {
         self.field(self.input)
     }
 

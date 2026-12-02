@@ -1019,7 +1019,7 @@ pub fn flatmap_next<H: HeapAlloc + ?Sized>(
     heap: &mut H,
 ) -> MapResult<Term> {
     let (ks, vs, _) = merge::flatmap_kv(map);
-    flatmap_next_words(ks, vs, list_mode, acc, heap)
+    Ok(flatmap_next_words(ks, vs, list_mode, acc, heap))
 }
 
 /// One flatmap iterator step with the already validated header from this call site.
@@ -1031,7 +1031,7 @@ pub fn flatmap_next_checked<H: HeapAlloc + ?Sized>(
     list_mode: bool,
     acc: Term,
     heap: &mut H,
-) -> MapResult<Term> {
+) -> Term {
     let (ks, vs, _) = merge::flatmap_kv_with_size(map.term(), size);
     flatmap_next_words(ks, vs, list_mode, acc, heap)
 }
@@ -1043,7 +1043,7 @@ fn flatmap_next_words<H: HeapAlloc + ?Sized>(
     list_mode: bool,
     acc: Term,
     heap: &mut H,
-) -> MapResult<Term> {
+) -> Term {
     let n = ks.len();
     if list_mode {
         let need_words = 5 * n;
@@ -1060,7 +1060,7 @@ fn flatmap_next_words<H: HeapAlloc + ?Sized>(
             res = cons(at.wrapping_add(3));
             at = at.wrapping_add(5);
         }
-        Ok(res)
+        res
     } else {
         let need_words = 4 * n;
         let (output, start) = merge::produce(heap, need_words);
@@ -1075,7 +1075,7 @@ fn flatmap_next_words<H: HeapAlloc + ?Sized>(
             res = boxed(at);
             at = at.wrapping_add(4);
         }
-        Ok(res)
+        res
     }
 }
 

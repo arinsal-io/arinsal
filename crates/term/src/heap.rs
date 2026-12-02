@@ -406,6 +406,20 @@ pub fn tuple4_at(hp: *mut u64, a: Term, b: Term, c: Term, d: Term) -> Term {
     Term::from_ptr(hp, 2)
 }
 
+/// `MAP1(hp, key, value)` with its two-word key tuple after the flatmap.
+// Port of erts/emulator/beam/erl_term.h (MAP1), OTP-29.1.1.
+#[inline(always)]
+pub fn map1_at(hp: *mut u64, key: Term, value: Term) -> Term {
+    let keys = hp.wrapping_add(4);
+    store(keys, (1 << 6) | ARITY);
+    store(keys.wrapping_add(1), key.bits());
+    store(hp, MAP_HEADER_FLATMAP);
+    store(hp.wrapping_add(1), 1);
+    store(hp.wrapping_add(2), Term::from_ptr(keys, 2).bits());
+    store(hp.wrapping_add(3), value.bits());
+    Term::from_ptr(hp, 2)
+}
+
 /// Allocate and fill a positive bignum at an `HAlloc` destination.
 // Port of erts/emulator/beam/erl_term.h (`make_pos_bignum_header`) and
 // beam_common.c (`save_stacktrace`), OTP-29.1.1.
@@ -4078,12 +4092,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     /// `*patch_ptr = make_tuple(hp); patch_ptr = &hp[3];` in erl_map.c.
     // Port of erts/emulator/beam/erl_map.c:3920-3927 (iterator tuple chain), OTP-29.1.1.
     #[inline(always)]
-    pub fn chain3_push(
-        &mut self,
-        chain: &mut Tuple3Chain,
-        first: Term,
-        second: Term,
-    ) -> Result<(), TermError> {
+    pub fn chain3_push(&mut self, chain: &mut Tuple3Chain, first: Term, second: Term) {
         let words = self.words(4);
         store(words, (3u64 << 6) | ARITY);
         store(words.wrapping_add(1), first.bits());
@@ -4095,7 +4104,6 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             None => chain.head = tuple,
         }
         chain.last = Some(words);
-        Ok(())
     }
 }
 
@@ -5679,16 +5687,20 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         fields: &[(Atom, Term)],
     ) -> Result<Term, TermError> {
         let layout = RecordLayout::new(module, name, exported, fields.iter().map(|(k, _)| *k))?;
-        let definition = match crate::record_table::canonical_definition(&layout) {
-            Some(canonical) => canonical,
-            None => self.record_definition_tuple(&layout)?,
-        };
-        let values: Vec<_> = layout
-            .sorted
-            .iter()
-            .map(|(original_index, _)| fields[*original_index].1)
-            .collect();
-        Ok(self.native_record_instance(definition, &values))
+        let count = fields.len();
+        let order_words = count + usize::from(count != 0);
+        let definition_words = 6 + count;
+        let mut block = HeapReservation::new(self.heap, order_words + definition_words + 2 + count);
+        let mut builder = TermBuilder::new(&mut block);
+        let definition = builder.record_definition_tuple(&layout);
+        let instance = builder.words(2 + count);
+        store(instance, ((1 + count) as u64) << 6 | RECORD);
+        for (index, (original, _)) in layout.sorted.iter().enumerate() {
+            store(instance.wrapping_add(2 + index), fields[*original].1.bits());
+        }
+        let canonical = crate::record_table::canonical_definition(&layout).unwrap_or(definition);
+        store(instance.wrapping_add(1), canonical.bits());
+        Ok(Term::from_ptr(instance, 2))
     }
     /// Port of erts/emulator/beam/beam_file.c:1100-1310 (parse_record_chunk), OTP-29.1.1.
     /// Build the literal `[Definition | DefaultValues]` cons of one compiler-emitted record:
@@ -5702,7 +5714,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         fields: &[(Atom, Option<Term>)],
     ) -> Result<Term, TermError> {
         let layout = RecordLayout::new(module, name, exported, fields.iter().map(|(k, _)| *k))?;
-        let definition = self.record_definition_tuple(&layout)?;
+        let definition = self.record_definition_tuple(&layout);
         let defaults: Vec<_> = layout
             .sorted
             .iter()
@@ -5711,30 +5723,36 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         let defaults = self.tuple(&defaults)?;
         Ok(self.cons(definition, defaults))
     }
-    fn record_definition_tuple(&mut self, layout: &RecordLayout) -> Result<Term, TermError> {
+    // Port of erts/emulator/beam/erl_record.c (records_create_4), OTP-29.1.1.
+    fn record_definition_tuple(&mut self, layout: &RecordLayout) -> Term {
         let count = layout.sorted.len();
-        let order: Vec<Term> = layout
-            .order
-            .iter()
-            .map(|index| Term::small(*index as i64).unwrap_or(Term::NIL))
-            .collect();
-        let order = self.tuple(&order)?;
-        let def = self.words(6 + count);
-        // SAFETY: definition tuple has header and 5 fields plus field keys.
-        unsafe {
-            *def = ((5 + count) as u64) << 6 | ARITY;
-            *def.add(1) = order.bits();
-            *def.add(2) = Term::small(i64::from(layout.hash))
-                .unwrap_or(Term::NIL)
-                .bits();
-            *def.add(3) = Term::atom(layout.module).bits();
-            *def.add(4) = Term::atom(layout.name).bits();
-            *def.add(5) = layout.exported_term().bits();
-            for (i, (_, key)) in layout.sorted.iter().enumerate() {
-                *def.add(6 + i) = Term::atom(*key).bits();
+        let order = if count == 0 {
+            crate::global_empty_tuple()
+        } else {
+            let order = self.words(count + 1);
+            store(order, (count as u64) << 6 | ARITY);
+            for (index, sorted_index) in layout.order.iter().enumerate() {
+                store(
+                    order.wrapping_add(1 + index),
+                    Term::make_small(*sorted_index as i64).bits(),
+                );
             }
+            Term::from_ptr(order, 2)
+        };
+        let def = self.words(6 + count);
+        store(def, ((5 + count) as u64) << 6 | ARITY);
+        store(def.wrapping_add(1), order.bits());
+        store(
+            def.wrapping_add(2),
+            Term::make_small(i64::from(layout.hash)).bits(),
+        );
+        store(def.wrapping_add(3), Term::atom(layout.module).bits());
+        store(def.wrapping_add(4), Term::atom(layout.name).bits());
+        store(def.wrapping_add(5), layout.exported_term().bits());
+        for (index, (_, key)) in layout.sorted.iter().enumerate() {
+            store(def.wrapping_add(6 + index), Term::atom(*key).bits());
         }
-        Ok(Term::from_ptr(def, 2))
+        Term::from_ptr(def, 2)
     }
     /// Copy a native record with selected field replacements.
     pub fn update_native_record(
@@ -6543,7 +6561,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         let layout = RecordLayout::new(module, name, exported, keys.iter().copied())?;
         let definition = match crate::record_table::canonical_definition(&layout) {
             Some(canonical) => canonical,
-            None => TermBuilder::new(&mut *self.heap).record_definition_tuple(&layout)?,
+            None => TermBuilder::new(&mut *self.heap).record_definition_tuple(&layout),
         };
         let count = keys.len();
         let ptr = self.words(2 + count);

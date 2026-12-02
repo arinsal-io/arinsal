@@ -172,10 +172,14 @@ pub(crate) fn dirty_process_handle_signals(
     // `ERTS_BIF_REDS_LEFT(BIF_P)`: the caller's reductions bound the target's signal handling.
     let reds = process.heap.abi.fcalls.max(1);
     let mut used = 0;
-    let result = ctx.handle_dirty_signals(pid, &mut |target, target_ctx| {
-        used = reds;
-        target.handle_dirty_signals(target_ctx, &mut used)
-    });
+    let result = arinsal_sched::erts_internal_dirty_process_handle_signals_1(
+        ctx.esdp(),
+        pid,
+        |target, state| {
+            used = reds;
+            crate::process::sig_queue::raw::handle_dirty_signals(target, state, &mut used)
+        },
+    );
     if used != 0 {
         crate::process::bump_fcalls(&mut process.heap.abi.fcalls, used);
     }
@@ -461,11 +465,7 @@ fn named_on_this_node(target: Term, local_node: Option<Atom>) -> Option<Atom> {
 
 /// Work a target process runs when it next handles signals.
 ///
-/// Port of the signal-request ops in
-/// `erts/emulator/beam/erl_proc_sig_queue.c` (`ERTS_SIG_Q_OP_GROUP_LEADER`,
-/// `ERTS_SIG_Q_OP_IS_ALIVE`),
-/// OTP-29.1.1. The scheduler `Signal` enum has no request variant, so the
-/// payload lives here and [`Signal::UnlinkAck`] carries the id as a wakeup.
+/// Port of the `ErtsProcSysTask` operations in erl_process.c, OTP-29.1.1.
 pub(crate) enum RemoteOp {
     /// `garbage_collect` request. `request_id` is the term in the reply tuple.
     Collect { request_id: Message, major: bool },
@@ -474,8 +474,7 @@ pub(crate) enum RemoteOp {
         /// Module atom text; `erts_check_process_code` looks up `Module.old` of
         /// `erts_get_module(module, erts_active_code_ix())` when the task runs.
         module: String,
-        async_request: Option<Message>,
-        kill: bool,
+        request_id: Message,
     },
     /// `erts_internal:request_system_task/3,4` `system_task_test` (erts `ERTS_PSTT_TEST`).
     SystemTaskTest { request_id: Message },
@@ -507,7 +506,6 @@ pub(crate) enum Submit {
 
 /// A queued signal request; `Collect` ones may be saved while GC is disabled.
 pub struct Pending {
-    pub(crate) id: u64,
     pub(crate) from: Pid,
     pub(crate) op: RemoteOp,
 }
@@ -517,7 +515,6 @@ impl Pending {
     // Port of erts/emulator/beam/erl_process.c:11634 (schedule_generic_sys_task), OTP-29.1.1.
     pub(crate) fn flush_trace_messages(pid: Pid) -> Self {
         Self {
-            id: 0,
             from: pid,
             op: RemoteOp::FlushTraceMessages,
         }
@@ -584,7 +581,6 @@ pub(crate) fn submit_sys_task(
     priority: Priority,
 ) -> Result<Submit, VmError> {
     use arinsal_sched::psflg;
-    let id = process.next_ref();
     let signal = requester == ctx.pid()
         && matches!(
             op,
@@ -597,7 +593,6 @@ pub(crate) fn submit_sys_task(
         fail_state |= psflg::DIRTY_RUNNING;
     }
     let task = Pending {
-        id,
         from: requester,
         op,
     };
@@ -700,12 +695,7 @@ fn dispatch_system_task(
     target: Pid,
     priority: Priority,
 ) -> Result<Submit, VmError> {
-    let RemoteOp::CheckProcessCode {
-        module,
-        async_request,
-        ..
-    } = task.op
-    else {
+    let RemoteOp::CheckProcessCode { module, request_id } = task.op else {
         unreachable!("non-dispatchable system task");
     };
     let handler = ctx
@@ -714,9 +704,7 @@ fn dispatch_system_task(
     if handler == ctx.pid() {
         return Ok(Submit::DirtyExecution);
     }
-    let request_id = async_request
-        .expect("a check_process_code system task has its request id")
-        .decode_into(process)?;
+    let request_id = request_id.decode_into(process)?;
     let operation = crate::natives::proc::make_tuple(
         process,
         &[
@@ -764,7 +752,6 @@ pub(crate) fn submit_ets_free_fixation(
         return Ok(());
     };
     let task = Pending {
-        id: 0,
         from: ctx.pid(),
         op: RemoteOp::FreeEtsFixation { address },
     };
@@ -792,9 +779,7 @@ fn elevate_sig_handling_prio(
         Some(_) => return true,
         None => return false,
     }
-    let id = process.next_ref();
     let task = Pending {
-        id,
         from: ctx.pid(),
         op: RemoteOp::PrioSig { fetched: false },
     };
@@ -843,13 +828,12 @@ fn run_request(
     }
     if let RemoteOp::PrioSig { fetched } = &mut pending.op {
         if !*fetched {
-            raw::fetch_signals(c_p.as_ptr(), ctx);
+            raw::fetch_signals(c_p.as_ptr());
             *fetched = true;
         }
         let mut sig_reds = in_reds;
         let mut state = ctx.proc_state().load(std::sync::atomic::Ordering::Acquire);
-        let done =
-            raw::handle_incoming(c_p.as_ptr(), ctx, &mut state, &mut sig_reds, in_reds, true);
+        let done = raw::handle_incoming(c_p.as_ptr(), &mut state, &mut sig_reds, in_reds, true);
         if state & arinsal_sched::psflg::EXITING != 0 {
             ctx.exit_permanent_sys_task_priority(SYS_PRIORITIES[index]);
         } else if !done {
@@ -1067,39 +1051,42 @@ fn reply_sys_task(
     ctx: &mut RunCtx<'_, crate::Process>,
     pending: Pending,
 ) -> i32 {
-    let tag = match &pending.op {
-        RemoteOp::Collect { .. } => Term::atom(arinsal_term::atoms::GARBAGE_COLLECT),
-        RemoteOp::SystemTaskTest { .. } => crate::atom_cache::put("system_task_test"),
-        _ => Term::NIL,
-    };
-    let Pending { id, from, op } = pending;
+    let Pending { from, op } = pending;
+    let process = c_p.task();
+    let ok = Term::atom(arinsal_term::atoms::TRUE);
     match op {
-        RemoteOp::Collect { request_id, .. } | RemoteOp::SystemTaskTest { request_id } => {
-            let sender = ctx.pid();
-            arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
-                arinsal_sched::erts_proc_lookup_raw(esdp, from, |recipient| {
-                    let id = request_id.term();
-                    let id_words = arinsal_term::size_object(id);
-                    let node = Message::alloc_message_fragment(
-                        sender.into(),
-                        id_words + 4,
-                        false,
-                        |heap| {
-                            let id = arinsal_term::copy_struct(id, heap, id_words)
-                                .expect("system task request id size");
-                            TermBuilder::new(heap).tuple3(
-                                tag,
-                                id,
-                                Term::atom(arinsal_term::atoms::TRUE),
-                            )
-                        },
-                    );
-                    let _ = arinsal_sched::erts_queue_message(esdp, recipient, sender, node);
-                    1
-                })
-                .unwrap_or(0)
-            })
-            .expect("system task replies run on a scheduler")
+        RemoteOp::Collect { request_id, .. } => notify_sys_task_executed(
+            process,
+            ctx,
+            from,
+            Term::atom(arinsal_term::atoms::GARBAGE_COLLECT),
+            &request_id,
+            ok,
+        ),
+        RemoteOp::SystemTaskTest { request_id } => notify_sys_task_executed(
+            process,
+            ctx,
+            from,
+            crate::atom_cache::put("system_task_test"),
+            &request_id,
+            ok,
+        ),
+        RemoteOp::CheckProcessCode { module, request_id } => {
+            // Port of erl_process.c (execute_sys_tasks, ERTS_PSTT_CPC), OTP-29.1.1.
+            let (references, reds) = crate::natives::code::check_process_code(process, &module);
+            let result = if references {
+                ok
+            } else {
+                Term::atom(arinsal_term::atoms::FALSE)
+            };
+            reds.saturating_add(notify_sys_task_executed(
+                process,
+                ctx,
+                from,
+                Term::atom(arinsal_term::atoms::CHECK_PROCESS_CODE),
+                &request_id,
+                result,
+            ))
         }
         RemoteOp::CopyLiteralArea { request, .. } => crate::natives::sys::reply_literal_area_copy(
             ctx,
@@ -1107,40 +1094,67 @@ fn reply_sys_task(
             from,
             Term::atom(arinsal_term::atoms::OK),
         ),
-        op => reply_request(c_p.task(), ctx, Pending { id, from, op }),
+        RemoteOp::PrioSig { .. }
+        | RemoteOp::FreeEtsFixation { .. }
+        | RemoteOp::FlushTraceMessages => {
+            unreachable!("internal system tasks do not request replies")
+        }
     }
-}
-
-/// Run a queued request and send its reply.
-pub(crate) fn reply_request(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    pending: Pending,
-) -> i32 {
-    let Pending { id, from, op } = pending;
-    // Port of erts/emulator/beam/erl_process.c:11028 (ERTS_PSTT_PRIO_SIG): nothing to run.
-    if matches!(op, RemoteOp::PrioSig { .. }) {
-        return 0;
-    }
-    let (term, reds) = crate::natives::proc::fulfill_request(process, ctx, id, op)
-        .unwrap_or_else(|error| panic!("queued system request is valid in erts: {error}"));
-    let message =
-        Message::copy_from(term).expect("reply message heap allocation is infallible in erts");
-    let notify_reds = notify_sys_task_executed(ctx, from, message);
-    reds.saturating_add(notify_reds)
 }
 
 /// `notify_sys_task_executed`: target lookup precedes reply-heap allocation and costs one red.
 // Port of erts/emulator/beam/erl_process.c:10574-10652, OTP-29.1.1.
 fn notify_sys_task_executed(
-    ctx: &mut RunCtx<'_, crate::Process>,
+    process: &mut Process,
+    ctx: &RunCtx<'_, Process>,
     requester: Pid,
-    message: Message,
+    tag: Term,
+    request_id: &Message,
+    result: Term,
 ) -> i32 {
-    match ctx.send(requester, message) {
-        Ok(()) => 1,
-        Err(arinsal_sched::Error::NoProcess) => 0,
-        Err(error) => panic!("erts message-heap reply send cannot fail: {error}"),
+    let esdp = ctx.esdp();
+    let from = ctx.pid();
+    let reply = |receiver: &arinsal_sched::ProcRef<Process>| {
+        let current = if requester == from {
+            Some(process)
+        } else {
+            None
+        };
+        let id = request_id.term();
+        let id_words = arinsal_term::size_object(id);
+        Message::alloc_message_heap(
+            receiver,
+            current,
+            from.into(),
+            id_words + 4,
+            |heap| {
+                let id = arinsal_term::copy_struct(id, heap, id_words)
+                    .expect("system task request id size");
+                TermBuilder::new(heap).tuple3(tag, id, result)
+            },
+            |node| {
+                let _ = arinsal_sched::erts_queue_proc_message(esdp, receiver, node);
+            },
+        );
+    };
+    if esdp.scheduler_type() == arinsal_sched::SchedulerType::Normal {
+        i32::from(
+            arinsal_sched::erts_proc_lookup(esdp, requester, |rp| reply(rp.proc_ref())).is_some(),
+        )
+    } else {
+        let caller = arinsal_sched::erts_current_proc_ref(esdp);
+        i32::from(
+            arinsal_sched::erts_pid2proc_opt(
+                esdp,
+                &caller,
+                arinsal_sched::ERTS_PROC_LOCK_MAIN,
+                requester,
+                0,
+                0,
+                |_, receiver, _| reply(receiver),
+            )
+            .is_ok(),
+        )
     }
 }
 
@@ -1193,109 +1207,67 @@ fn group_leader_reply(
     reference: Term,
     success: bool,
 ) {
-    let source = Term::atom(arinsal_term::atoms::SYSTEM);
-    let result = Term::atom(if success {
-        arinsal_term::atoms::TRUE
-    } else {
-        arinsal_term::atoms::BADARG
-    });
-    let ref_words = arinsal_term::size_object(reference);
-    let words = ref_words + 3;
-    fn build(
-        heap: &mut impl arinsal_term::HeapAlloc,
-        reference: Term,
-        ref_words: usize,
-        result: Term,
-    ) -> Term {
-        let reference =
-            arinsal_term::copy_struct(reference, heap, ref_words).expect("reply reference size");
-        TermBuilder::new(heap)
-            .tuple(&[reference, result])
-            .expect("reply tuple size")
-    }
     let esdp = ctx.esdp();
-    let on_heap = |receiver: &mut Process| {
-        let state = receiver
-            .heap
-            .abi
-            .state
-            .load(std::sync::atomic::Ordering::Relaxed);
-        crate::process::erts_try_alloc_message_on_heap(receiver, state, words).then(|| {
-            let mut heap = arinsal_term::HeapReservation::new(&mut receiver.heap, words);
-            Message::immediate(build(&mut heap, reference, ref_words, result))
-        })
-    };
-    arinsal_sched::erts_proc_lookup_raw(esdp, requester, |rp| {
-        let off_heap = if ctx.pid() == requester {
-            if let Some(message) = on_heap(process) {
-                let node = arinsal_sched::plain_message_node(source, message);
-                let _ = arinsal_sched::erts_queue_message(esdp, rp, source, node);
-                return;
-            }
-            process
-                .heap
-                .abi
-                .state
-                .load(std::sync::atomic::Ordering::Relaxed)
-                & arinsal_sched::psflg::OFF_HEAP_MSGQ
-                != 0
+    arinsal_sched::erts_proc_lookup(esdp, requester, |rp| {
+        let current = if requester == ctx.pid() {
+            Some(process)
         } else {
-            match arinsal_sched::erts_try_alloc_message_on_heap(esdp, rp, source, on_heap) {
-                arinsal_sched::OnHeapSend::Queued => return,
-                arinsal_sched::OnHeapSend::OffHeapMsgq => true,
-                arinsal_sched::OnHeapSend::Unavailable | arinsal_sched::OnHeapSend::Declined => {
-                    false
-                }
-            }
+            None
         };
-        let node = Message::alloc_message_fragment(source, words, off_heap, |heap| {
-            build(heap, reference, ref_words, result)
+        let from = Term::atom(arinsal_term::atoms::SYSTEM);
+        let result = Term::atom(if success {
+            arinsal_term::atoms::TRUE
+        } else {
+            arinsal_term::atoms::BADARG
         });
-        let _ = arinsal_sched::erts_queue_message(esdp, rp, source, node);
+        let ref_words = arinsal_term::size_object(reference);
+        Message::alloc_message_heap(
+            rp.proc_ref(),
+            current,
+            from,
+            ref_words + 3,
+            |heap| {
+                let reference = arinsal_term::copy_struct(reference, heap, ref_words)
+                    .expect("group leader reply reference size");
+                TermBuilder::new(heap).tuple2(reference, result)
+            },
+            |node| {
+                let _ = arinsal_sched::erts_queue_message(esdp, rp.proc_ref(), node);
+            },
+        );
     });
 }
 
 /// `{Ref, undefined}` to the requester of a `process_info` signal the exiting target never ran.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:5376-5415 (handle_process_info), OTP-29.1.1.
 pub(crate) fn reply_request_failure(
-    ctx: &RunCtx<'_, crate::Process>,
+    esdp: &crate::process::ErtsSchedulerData,
+    from: Pid,
     request: &arinsal_sched::ProcessInfoRequest,
 ) {
-    use arinsal_sched::OnHeapSend;
-
-    let esdp = ctx.esdp();
-    let from = ctx.pid();
-    arinsal_sched::erts_proc_lookup_raw(esdp, request.requester(), |rp| {
+    arinsal_sched::erts_proc_lookup(esdp, request.requester(), |rp| {
         let result = Term::atom(arinsal_term::atoms::UNDEFINED);
-        let sent = arinsal_sched::erts_try_alloc_message_on_heap(esdp, rp, from, |receiver| {
-            if !crate::process::erts_try_alloc_message_on_heap(receiver, 0, 6) {
-                return None;
-            }
-            let mut heap = arinsal_term::HeapReservation::new(&mut receiver.heap, 6);
-            let reference = arinsal_term::copy_struct(request.reference(), &mut heap, 3)
-                .expect("ordinary reference fits in its reservation");
-            let reply = TermBuilder::new(&mut heap).tuple2(reference, result);
-            Some(Message::immediate(reply))
-        });
-        if sent != OnHeapSend::Queued {
-            let node = Message::alloc_message_fragment(
-                from.into(),
-                6,
-                sent == OnHeapSend::OffHeapMsgq,
-                |heap| {
-                    let reference = arinsal_term::copy_struct(request.reference(), heap, 3)
-                        .expect("ordinary reference fits in its reservation");
-                    TermBuilder::new(heap).tuple2(reference, result)
-                },
-            );
-            let _ = arinsal_sched::erts_queue_message(esdp, rp, from, node);
-        }
+        Message::alloc_message_heap(
+            rp.proc_ref(),
+            None,
+            from.into(),
+            6,
+            |heap| {
+                let reference = arinsal_term::copy_struct(request.reference(), heap, 3)
+                    .expect("ordinary reference fits in its reservation");
+                TermBuilder::new(heap).tuple2(reference, result)
+            },
+            |node| {
+                let _ = arinsal_sched::erts_queue_proc_message(esdp, rp.proc_ref(), node);
+            },
+        );
     });
 }
 
 /// Port of erts/emulator/beam/erl_process.c:11039 (cleanup_sys_tasks), OTP-29.1.1: the failure
 /// reply of a system task the process will never run.
 fn fail_sys_task(process: &mut Process, ctx: &mut RunCtx<'_, crate::Process>, task: Pending) {
+    let failed = Term::atom(arinsal_term::atoms::FALSE);
     match task.op {
         RemoteOp::FlushTraceMessages => {
             crate::process::bump_fcalls(&mut process.heap.abi.fcalls, ctx.flush_trace_messages());
@@ -1307,16 +1279,35 @@ fn fail_sys_task(process: &mut Process, ctx: &mut RunCtx<'_, crate::Process>, ta
             crate::natives::sys::reply_exiting_literal_area(process, ctx, request, task.from)
                 .expect("exiting literal-area request always replies ok in erts");
         }
-        op => {
-            let message = Message::copy_from(
-                crate::natives::proc::failure_reply(process, task.id, op)
-                    .expect("cleanup_sys_tasks failure reply is infallible in erts"),
-            )
-            .expect("cleanup_sys_tasks reply heap allocation is infallible in erts");
-            match ctx.send(task.from, message) {
-                Ok(()) | Err(arinsal_sched::Error::NoProcess) => {}
-                Err(error) => panic!("cleanup_sys_tasks reply send failed: {error}"),
-            }
+        RemoteOp::Collect { request_id, .. } => {
+            notify_sys_task_executed(
+                process,
+                ctx,
+                task.from,
+                Term::atom(arinsal_term::atoms::GARBAGE_COLLECT),
+                &request_id,
+                failed,
+            );
+        }
+        RemoteOp::SystemTaskTest { request_id } => {
+            notify_sys_task_executed(
+                process,
+                ctx,
+                task.from,
+                crate::atom_cache::put("system_task_test"),
+                &request_id,
+                failed,
+            );
+        }
+        RemoteOp::CheckProcessCode { request_id, .. } => {
+            notify_sys_task_executed(
+                process,
+                ctx,
+                task.from,
+                Term::atom(arinsal_term::atoms::CHECK_PROCESS_CODE),
+                &request_id,
+                failed,
+            );
         }
     }
 }
@@ -1728,6 +1719,94 @@ pub(crate) fn trace_cleaner_send(
 #[cfg(test)]
 mod task_latency_tests {
     use arinsal_difftest::RefErl;
+
+    #[test]
+    fn process_info_exit_reply_matches_erts() {
+        let Ok(reference) = RefErl::start_with_erl_args(&["+S", "1"]) else {
+            eprintln!("erl unavailable; skipping process_info differential test");
+            return;
+        };
+        let source = r#"
+-module(info_exit_reply_diff).
+-export([live/0]).
+live() ->
+    process_flag(priority, high),
+    Parent = self(),
+    {Target, TargetMonitor} = spawn_opt(fun() -> receive stop -> ok end end,
+                                       [monitor, {priority, low}]),
+    {Requester, RequestMonitor} = spawn_opt(
+        fun() ->
+            receive request -> ok end,
+            Parent ! {reply, process_info(Target, status)}
+        end, [monitor, {priority, max}]),
+    exit(Target, kill),
+    Requester ! request,
+    receive {'DOWN', TargetMonitor, process, Target, killed} -> ok after 5000 -> error(target) end,
+    receive {'DOWN', RequestMonitor, process, Requester, normal} -> ok after 5000 -> error(requester) end,
+    receive {reply, Value} -> Value after 5000 -> error(reply) end.
+"#;
+        let beam = reference
+            .compile_named("info_exit_reply_diff", source, &[])
+            .unwrap();
+        reference.load("info_exit_reply_diff", &beam).unwrap();
+        crate::Vm::request_eval_plus_s(1);
+        let mut vm = crate::boot::test_node();
+        vm.load_bytes(&beam).unwrap();
+        let expected = reference.call("info_exit_reply_diff", "live", &[]);
+        similar_asserts::assert_eq!(
+            expected,
+            arinsal_difftest::CallResult::Ok(arinsal_etf::OwnedTerm::Atom("undefined".into())),
+        );
+        let actual = vm
+            .eval_scheduled("info_exit_reply_diff", "live", &[], 1)
+            .unwrap()
+            .term;
+        similar_asserts::assert_eq!(expected, arinsal_difftest::CallResult::Ok(actual));
+    }
+
+    #[test]
+    fn process_info_reply_to_exiting_requester_does_not_allocate() {
+        use arinsal_sched::{Pid, Priority, ProcessInfoRequest, psflg};
+        use arinsal_term::{ProcessHeap, Term};
+        use std::{sync::atomic::Ordering, time::Duration};
+
+        crate::Vm::request_eval_plus_s(1);
+        let runtime = crate::boot::test_runtime();
+        let scheduler = runtime.scheduler().unwrap();
+        let requester = scheduler
+            .spawn_unscheduled_handle(crate::Process::new(runtime), Priority::Normal)
+            .unwrap();
+        let pid = requester.pid();
+        scheduler
+            .with_proc_state(pid, |state| {
+                state.fetch_or(psflg::EXITING, Ordering::Release)
+            })
+            .unwrap();
+        assert!(scheduler.lookup(pid));
+        assert!(!scheduler.erts_proc_lookup(pid));
+
+        let mut heap = ProcessHeap::with_words(8);
+        let reference = Term::local_ref(&mut heap, [1, 2, 3]);
+        let request = ProcessInfoRequest::new(pid, reference, &[], None, 0, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        scheduler.erts_schedule_misc_aux_work(1, move || {
+            arinsal_sched::erts_get_scheduler_data::<crate::Process, _>(|esdp| {
+                let alloc_calls = |name| {
+                    arinsal_alloc::typed::allocator_info(name, esdp.no())
+                        .unwrap()
+                        .call_counts
+                        .alloc
+                };
+                let before = (alloc_calls("eheap_alloc"), alloc_calls("std_alloc"));
+                super::reply_request_failure(esdp, Pid::from_data(0), &request);
+                let after = (alloc_calls("eheap_alloc"), alloc_calls("std_alloc"));
+                tx.send((before, after)).unwrap();
+            })
+            .unwrap();
+        });
+        let (before, after) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        similar_asserts::assert_eq!(before, after);
+    }
 
     const SOURCE: &str = concat!(
         "-module(task_latency_probe). -export([run/0]).\n",

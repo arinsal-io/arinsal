@@ -86,58 +86,96 @@ impl Reply {
         )
     }
 
-    fn send(self, build: impl FnOnce(&mut ProcessHeap) -> Option<Term>) {
-        self.send_sized(64, build);
+    // Port of erts/emulator/beam/io.c (port_sched_op_reply, port_sig_control),
+    // OTP-29.1.1. The raw lookup deliberately includes a process that is exiting.
+    fn send_sized(self, words: usize, build: impl FnOnce(&mut dyn HeapAlloc) -> Term) {
+        self.scheduler.with_proc_lookup_raw(self.to, |receiver| {
+            queue_port_sched_op_reply(
+                &self.scheduler,
+                receiver,
+                self.from,
+                self.reference,
+                words,
+                build,
+            );
+        });
     }
 
-    /// `send` for a value of up to `words` heap words (a control reply is a byte list).
-    fn send_sized(self, words: usize, build: impl FnOnce(&mut ProcessHeap) -> Option<Term>) {
-        let mut heap = ProcessHeap::with_words(64 + words);
-        if let Some(value) = build(&mut heap) {
-            self.send_value(value);
-        }
+    // Port of erts/emulator/beam/io.c (port_sig_info), OTP-29.1.1.
+    fn send_info(self, handle: &PortHandle, item: Option<Term>) {
+        let Reply {
+            to,
+            from,
+            reference,
+            scheduler,
+        } = self;
+        scheduler.with_proc_lookup_raw(to, |receiver| {
+            let mut heap = ProcessHeap::with_words(128);
+            let value = make_port_info_term(&mut heap, handle, item)
+                .unwrap_or(Term::atom(arinsal_term::atoms::BADARG));
+            let words = arinsal_term::size_object(value);
+            let node = Message::alloc_message_fragment(from, 6 + words, false, |heap| {
+                let value =
+                    arinsal_term::copy_struct(value, heap, words).expect("measured port info");
+                let reference =
+                    Term::local_ref(heap, arinsal_sched::unique::ordinary_ref_words(reference));
+                TermBuilder::new(heap).tuple2(reference, value)
+            });
+            let _ = scheduler.erts_queue_message(receiver, node);
+        });
     }
 
     fn atom(self, atom: Atom) {
-        self.send_value(Term::atom(atom));
+        port_sched_op_reply(
+            &self.scheduler,
+            self.to,
+            self.from,
+            self.reference,
+            Term::atom(atom),
+        );
     }
+}
 
-    // Port of erts/emulator/beam/io.c (port_sched_op_reply, queue_port_sched_op_reply), OTP-29.1.1.
-    fn send_value(self, value: Term) {
-        use arinsal_sched::OnHeapSend;
+// Port of erts/emulator/beam/io.c (port_sched_op_reply), OTP-29.1.1.
+pub(super) fn port_sched_op_reply(
+    scheduler: &Scheduler<Process>,
+    to: Pid,
+    from: Term,
+    reference: u64,
+    value: Term,
+) {
+    scheduler.with_proc_lookup_raw(to, |receiver| {
+        let words = arinsal_term::size_object(value);
+        queue_port_sched_op_reply(scheduler, receiver, from, reference, words, |heap| {
+            arinsal_term::copy_struct(value, heap, words).expect("measured port reply")
+        });
+    });
+}
 
-        let from = self.from;
-        let value_words = arinsal_term::size_object(value);
-        let words = 3 + 3 + value_words; // ERTS_REF_THING_SIZE + 3 + msg_sz
-        let ids = arinsal_sched::unique::ordinary_ref_words(self.reference);
-        let build = |heap: &mut dyn HeapAlloc| {
-            let mut builder = TermBuilder::new(heap);
-            let value = if value_words == 0 {
-                value
-            } else {
-                builder
-                    .copy_struct(value, value_words)
-                    .expect("message size")
-            };
-            let reference = builder.local_ref(ids);
-            builder.tuple2(reference, value)
-        };
-        let off_heap = match self.scheduler.try_send_on_heap(from, self.to, |receiver| {
-            let state = receiver.heap.abi.state.load(Ordering::Relaxed);
-            if !crate::process::erts_try_alloc_message_on_heap(receiver, state, words) {
-                return None;
-            }
-            let term = build(&mut arinsal_term::ProcessHeapHandle(&mut receiver.heap));
-            crate::trace_bp::adjust_memory_break(receiver, -(words as i64));
-            Some(Message::immediate(term))
-        }) {
-            OnHeapSend::Queued => return,
-            OnHeapSend::OffHeapMsgq => true,
-            OnHeapSend::Unavailable | OnHeapSend::Declined => false,
-        };
-        let node = Message::alloc_message_fragment(from, words, off_heap, |heap| build(heap));
-        let _ = self.scheduler.send_node(self.to, node);
-    }
+// Port of erts/emulator/beam/io.c (queue_port_sched_op_reply), OTP-29.1.1.
+fn queue_port_sched_op_reply(
+    scheduler: &Scheduler<Process>,
+    receiver: &arinsal_sched::ProcRef<Process>,
+    from: Term,
+    reference: u64,
+    words: usize,
+    build: impl FnOnce(&mut dyn HeapAlloc) -> Term,
+) {
+    Message::alloc_message_heap(
+        receiver,
+        None,
+        from,
+        6 + words,
+        |heap| {
+            let value = build(heap);
+            let reference =
+                Term::local_ref(heap, arinsal_sched::unique::ordinary_ref_words(reference));
+            TermBuilder::new(heap).tuple2(reference, value)
+        },
+        |node| {
+            let _ = scheduler.erts_queue_message(receiver, node);
+        },
+    );
 }
 
 fn caller_data(pid: Pid) -> u64 {
@@ -425,7 +463,6 @@ fn imm_or_schedule(
 /// the reply term, or a reference the caller waits on.
 pub(crate) fn control(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
     caller: Pid,
     drv: &DriverPort,
     op: u32,
@@ -456,7 +493,7 @@ pub(crate) fn control(
     }
     let (reply, reference) = Reply::new(process, caller, drv.id(), runtime.scheduler_arc()?);
     // Port of erts/emulator/beam/io.c:1203 (erts_schedule_proc2port_signal), OTP-29.1.1.
-    set_save_end(process, ctx);
+    set_save_end(process);
     let task_drv = drv.arc();
     let _ = drv.schedule_signal(ProcSig {
         caller: caller_data(caller),
@@ -471,15 +508,19 @@ pub(crate) fn control(
                 }
                 _ => None,
             };
-            // A list reply takes two words per byte, a binary its bytes.
             let words = match &result {
                 Some(arinsal_drv::ControlReply::List(bytes)) => bytes.len() * 2,
-                Some(arinsal_drv::ControlReply::Binary(bytes)) => bytes.len() / 8 + 8,
+                Some(arinsal_drv::ControlReply::Binary(bytes))
+                    if bytes.len() <= arinsal_drv::ERL_ONHEAP_BINARY_LIMIT =>
+                {
+                    arinsal_term::heap_bits_size(bytes.len() * 8)
+                }
+                Some(arinsal_drv::ControlReply::Binary(_)) => crate::dist::ERL_REFC_BITS_SIZE,
                 _ => 0,
             };
             reply.send_sized(words, |heap| match result {
-                Some(result) => control_term(heap, result).ok(),
-                None => Some(Term::atom(arinsal_term::atoms::BADARG)),
+                Some(result) => control_term(heap, result).expect("measured port control result"),
+                None => Term::atom(arinsal_term::atoms::BADARG),
             });
             REDS_CONTROL
         }),
@@ -567,12 +608,7 @@ pub(super) fn info(
     let handle = Arc::clone(handle);
     schedule(drv, caller, move |op| {
         if op == SigOp::Exec {
-            reply.send(|heap| {
-                Some(
-                    make_port_info_term(heap, &handle, item)
-                        .unwrap_or(Term::atom(arinsal_term::atoms::BADARG)),
-                )
-            });
+            reply.send_info(&handle, item);
         } else {
             reply.atom(atoms::UNDEFINED);
         }
@@ -812,7 +848,7 @@ fn prepare_port_reply(
     handle: &PortHandle,
 ) -> (Reply, u64) {
     let reply = Reply::new(process, ctx.pid(), handle.id, Arc::clone(&handle.scheduler));
-    set_save_end(process, ctx);
+    set_save_end(process);
     reply
 }
 
@@ -915,7 +951,6 @@ pub(crate) fn link(
 // Port of erts/emulator/beam/io.c (erts_port_unlink, port_sig_unlink), OTP-29.1.1.
 pub(super) fn unlink(
     process: &mut Process,
-    reg: *mut u64,
     handle: &Arc<PortHandle>,
     drv: &DriverPort,
     operation: UnlinkOp,
@@ -941,9 +976,7 @@ pub(super) fn unlink(
         let (reply, reference) =
             Reply::new(process, caller, handle.id, Arc::clone(&handle.scheduler));
         let reference = reference_term(process, reference);
-        crate::natives::bif::with_sched(process, reg, |_, process, ctx| {
-            set_save_end(process, ctx);
-        })?;
+        set_save_end(process);
         (Some(reply), Some(reference))
     } else {
         (None, None)
