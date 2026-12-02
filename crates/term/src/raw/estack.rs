@@ -153,10 +153,40 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
         if self.sp == self.end {
             self.grow(1);
         }
-        // SAFETY: `sp < end` and this slot has not been initialized in the active stack.
-        unsafe { self.sp.write(value) };
-        // SAFETY: the written slot is within the active allocation.
-        self.sp = unsafe { self.sp.add(1) };
+        let sp = self.sp;
+        // SAFETY: `sp < end`, so advancing reaches a slot or the end of the allocation.
+        self.sp = unsafe { sp.add(1) };
+        // SAFETY: the old stack pointer addresses the slot reserved by ESTACK_PUSH.
+        unsafe { sp.write(value) };
+    }
+
+    /// `ESTACK_PUSH2`: reserve both slots before writing either one.
+    #[inline(always)]
+    pub(crate) fn push2(&mut self, first: T, second: T) {
+        if (self.end as usize - self.sp as usize) / size_of::<T>() < 2 {
+            self.grow(2);
+        }
+        // SAFETY: the reserve leaves at least two writable entries above sp.
+        unsafe {
+            self.sp.write(first);
+            self.sp.add(1).write(second);
+            self.sp = self.sp.add(2);
+        }
+    }
+
+    /// Initialized entries that the caller can read before advancing the cursor.
+    #[inline(always)]
+    pub(crate) fn as_slice(&self) -> &[T] {
+        // SAFETY: entries from start up to sp are initialized and the block is live.
+        unsafe { std::slice::from_raw_parts(self.start, self.len()) }
+    }
+
+    /// Drop the entries already read by a batch of `ESTACK_POP` operations.
+    #[inline(always)]
+    pub(crate) fn truncate(&mut self, len: usize) {
+        assert!(len <= self.len());
+        // SAFETY: len is an offset in the existing initialized range.
+        self.sp = unsafe { self.start.add(len) };
     }
 
     /// `ESTACK_POP`; callers ensure the stack is not empty.
@@ -202,7 +232,8 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
     }
 
     // Port of erts/emulator/beam/utils.c (erl_grow_estack), OTP-29.1.1.
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     fn grow(&mut self, need: usize) {
         let old_size = (self.end as usize - self.start as usize) / std::mem::size_of::<T>();
         let new_size = if need < old_size {

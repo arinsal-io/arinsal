@@ -9,7 +9,11 @@ const MODULE: &str = "etf_vm_differential";
 const SOURCE: &str = r#"
 -module(etf_vm_differential).
 -export([run/3, run_raw/3, run_encoded/3, fun_encode/1, local_fun/0,
-         stress/1, fun_identity/1, iovec_shape/0]).
+         stress/1, fun_identity/1, iovec_shape/0, parity_binary/0]).
+
+parity_binary() ->
+    term_to_binary({[{I, <<I:32>>, integer_to_list(I)} || I <- lists:seq(1, 40)],
+                    #{a => 1, b => [1, 2, 3]}}).
 
 %% Port of erts/emulator/beam/external.c (erts_term_to_binary_int, return_normal): which
 %% elements reference the input binaries and which slice the one result binary.
@@ -78,6 +82,8 @@ fn terms() -> Vec<O> {
             tail: Box::new(O::atom("tail")),
         },
         O::Binary(Vec::new()),
+        O::Binary(vec![0xa5; 64]),
+        O::Binary(vec![0xa5; 65]),
         O::Binary(vec![7; 1000]),
         O::BitString {
             bytes: vec![0b1010_0000],
@@ -503,6 +509,13 @@ fn vm_etf_encode_decode_iovec_and_size_match_otp() {
             );
         }
     }
+    let CallResult::Ok(parity_binary @ O::Binary(_)) = reference.call(MODULE, "parity_binary", &[])
+    else {
+        panic!("OTP failed to encode the parity fixture");
+    };
+    for option in [O::Nil, O::list(vec![O::atom("safe"), O::atom("used")])] {
+        compare_case(&reference, &mut vm, "decode", parity_binary.clone(), option);
+    }
     let used_input = O::Binary(vec![131, 97, 42, 0, 1]);
     for option in [
         O::list(vec![O::atom("used")]),
@@ -531,6 +544,12 @@ fn vm_etf_encode_decode_iovec_and_size_match_otp() {
     let malformed = [
         O::Binary(vec![131, 97]),
         O::Binary(vec![131, 80, 255, 255, 255, 255, 0]),
+        O::Binary(vec![131, 104, 2, 106]),
+        O::Binary(vec![131, 108, 0, 0, 0, 1, 106]),
+        O::Binary(vec![131, 107, 0, 2, b'x']),
+        O::Binary(vec![131, 109, 0, 0, 0, 2, 1]),
+        O::Binary(vec![131, 77, 0, 0, 0, 1, 9, 0]),
+        O::Binary(vec![131, 116, 0, 0, 0, 1, 106]),
     ];
     for input in malformed {
         for option in [O::Nil, O::list(vec![O::atom("safe")])] {

@@ -4,13 +4,17 @@
 //! `erts/emulator/beam/big.h` and `big.c`, OTP-29.1.1.
 
 use super::{ArithError, ArithResult};
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
+use arinsal_term::raw::with_bignum_digits;
 use arinsal_term::{HeapAlloc, MAX_SMALL, Term, TermBuilder};
 use std::cmp::Ordering;
 
 const BIG_ARITY_MAX: usize = 65_535;
 const POS_BIG: u64 = 0x08;
 const NEG_BIG: u64 = 0x0c;
+const FLOAT: u64 = 0x18;
 const TAG_BOXED: u64 = 2;
+const TAG_IMMED1: u64 = 3;
 const KARATSUBA_THRESHOLD: usize = 16;
 
 #[derive(Clone, Copy)]
@@ -94,34 +98,16 @@ impl Output {
         while size > 1 && self.read(size - 1) == 0 {
             size -= 1;
         }
-        let low = self.read(0);
-        if size == 1
-            && (if negative {
-                low <= MAX_SMALL as u64 + 1
-            } else {
-                low <= MAX_SMALL as u64
-            })
-        {
-            heap.release(self.header.wrapping_add(allocated_words), self.header);
-            let value = if negative { -(low as i64) } else { low as i64 };
-            return Ok(Term::small(value).unwrap());
-        }
-        if size > BIG_ARITY_MAX {
-            heap.release(self.header.wrapping_add(allocated_words), self.header);
-            return Err(ArithError::SystemLimit);
-        }
-        // The header arity is the number of digit words; digits are little-endian ErtsDigit.
-        let header = ((size as u64) << 6) | if negative { NEG_BIG } else { POS_BIG };
-        // SAFETY: `header` is an HAlloc object with the OTP boxed tag and a valid live heap.
-        unsafe {
-            self.header.write(header);
-        }
+        let result = big_norm(self.header, size, negative);
+        let used = match result {
+            Ok(term) if !term.is_immed() => size + 1,
+            _ => 0,
+        };
         heap.release(
             self.header.wrapping_add(allocated_words),
-            self.header.wrapping_add(size + 1),
+            self.header.wrapping_add(used),
         );
-        // SAFETY: `header` now points at a normalized live bignum object.
-        Ok(unsafe { Term::from_raw_bits(self.header as usize as u64 | TAG_BOXED) })
+        result
     }
 
     fn discard<H: HeapAlloc + ?Sized>(self, heap: &mut H) {
@@ -162,15 +148,11 @@ fn with_integer<R>(term: Term, body: impl FnOnce(&[u64], bool) -> R) -> Option<R
         let digits = [value.unsigned_abs()];
         Some(body(&digits, value < 0))
     } else {
-        term.with_bignum_parts_mut(|digits, negative| body(digits, negative))
+        with_bignum_digits(term, body)
     }
 }
 
 fn with_pair<R>(x: Term, y: Term, body: impl FnOnce(&[u64], bool, &[u64], bool) -> R) -> Option<R> {
-    if x.as_small().is_none() && x.word() == y.word() {
-        return x
-            .with_bignum_parts_mut(|digits, negative| body(digits, negative, digits, negative));
-    }
     with_integer(x, |xd, xs| with_integer(y, |yd, ys| body(xd, xs, yd, ys)))?
 }
 
@@ -197,9 +179,8 @@ fn i_comp_digits(x: Digits, y: Digits) -> Ordering {
 // Port of erts/emulator/beam/big.c (DSUMc), OTP-29.1.1.
 #[inline(always)]
 fn dsum_c(x: u64, y: u64, carry: u64) -> (u64, u64) {
-    let (sum, carry_x) = x.overflowing_add(carry);
-    let (sum, carry_y) = sum.overflowing_add(y);
-    (sum, u64::from(carry_x) + u64::from(carry_y))
+    let sum = x as u128 + y as u128 + carry as u128;
+    (sum as u64, (sum >> 64) as u64)
 }
 
 // Port of erts/emulator/beam/big.c (DSUBb), OTP-29.1.1.
@@ -283,45 +264,49 @@ fn d_sub(x: &[u64], mut borrow: u64, output: &mut Output) -> usize {
     size
 }
 
-// Port of erts/emulator/beam/big.c (D_mul), OTP-29.1.1.
-fn d_mul(x: &[u64], digit: u64, output: &mut Output) -> usize {
+// Port of erts/emulator/beam/big.c:1018 (D_mul), OTP-29.1.1.
+// Keep one digit kernel shared by the boxed multiply and multiply-add paths.
+#[inline(never)]
+fn d_mul(x: Digits, digit: u64, output: *mut u64) -> usize {
     if digit == 0 {
-        output.write(0, 0);
+        write(output, 0, 0);
         return 1;
     }
     if digit == 1 {
-        for (index, value) in x.iter().copied().enumerate() {
-            output.write(index, value);
+        if x.ptr != output.cast_const() {
+            // SAFETY: the source has x.len initialized digits and the result has room for all of them.
+            unsafe { std::ptr::copy(x.ptr, output, x.len) };
         }
-        return x.len();
+        return x.len;
     }
     let mut carry = 0;
     if digit == 2 {
-        for (index, &value) in x.iter().enumerate() {
+        for index in 0..x.len {
+            let value = x.get(index);
             let (product, next) = dsum_c(value, value, carry);
-            output.write(index, product);
+            write(output, index, product);
             carry = next;
         }
     } else {
-        for (index, &value) in x.iter().enumerate() {
-            let product = digit as u128 * value as u128 + carry as u128;
-            output.write(index, product as u64);
+        for index in 0..x.len {
+            let product = digit as u128 * x.get(index) as u128 + carry as u128;
+            write(output, index, product as u64);
             carry = (product >> 64) as u64;
         }
     }
     if carry != 0 {
-        output.write(x.len(), carry);
-        x.len() + 1
+        write(output, x.len, carry);
+        x.len + 1
     } else {
-        x.len()
+        x.len
     }
 }
 
 // Port of erts/emulator/beam/big.c (I_mul), OTP-29.1.1.
-fn i_mul(x: Digits, y: Digits, output: &mut Output) -> usize {
+fn i_mul(x: Digits, y: Digits, output: *mut u64) -> usize {
     debug_assert!(x.len >= y.len);
     for index in 0..x.len {
-        output.write(index, 0);
+        write(output, index, 0);
     }
     let mut last = 0;
     for xi in 0..x.len {
@@ -333,17 +318,18 @@ fn i_mul(x: Digits, y: Digits, output: &mut Output) -> usize {
             0 => at += y.len,
             1 => {
                 for yi in 0..y.len {
-                    let (product, next) = dsum_c(y.get(yi), output.read(at), carry_sum);
-                    output.write(at, product);
+                    let (product, next) = dsum_c(y.get(yi), read(output, at), carry_sum);
+                    write(output, at, product);
                     at += 1;
                     carry_sum = next;
                 }
             }
             2 => {
                 for yi in 0..y.len {
-                    let (double, next_product) = dsum_c(y.get(yi), y.get(yi), carry_product);
-                    let (product, next_sum) = dsum_c(double, output.read(at), carry_sum);
-                    output.write(at, product);
+                    let digit = y.get(yi);
+                    let (double, next_product) = dsum_c(digit, digit, carry_product);
+                    let (product, next_sum) = dsum_c(double, read(output, at), carry_sum);
+                    write(output, at, product);
                     at += 1;
                     carry_product = next_product;
                     carry_sum = next_sum;
@@ -353,18 +339,18 @@ fn i_mul(x: Digits, y: Digits, output: &mut Output) -> usize {
                 for yi in 0..y.len {
                     let partial = digit as u128 * y.get(yi) as u128 + carry_product as u128;
                     carry_product = (partial >> 64) as u64;
-                    let (product, next_sum) = dsum_c(partial as u64, output.read(at), carry_sum);
-                    output.write(at, product);
+                    let (product, next_sum) = dsum_c(partial as u64, read(output, at), carry_sum);
+                    write(output, at, product);
                     at += 1;
                     carry_sum = next_sum;
                 }
             }
         }
-        output.write(at, carry_sum + carry_product);
+        write(output, at, carry_sum + carry_product);
         last = at;
     }
     let size = x.len + y.len - 1;
-    if output.read(last) == 0 {
+    if read(output, last) == 0 {
         size
     } else {
         size + 1
@@ -372,13 +358,13 @@ fn i_mul(x: Digits, y: Digits, output: &mut Output) -> usize {
 }
 
 // Port of erts/emulator/beam/big.c (I_sqr), OTP-29.1.1.
-fn i_sqr(x: Digits, output: &mut Output) -> usize {
+fn i_sqr(x: Digits, output: *mut u64) -> usize {
     let mut remaining = x.len;
     let mut input = 0;
     let mut offset = 0;
     let mut last = 0;
     for index in 0..=x.len {
-        output.write(index, 0);
+        write(output, index, 0);
     }
     while remaining != 0 {
         remaining -= 1;
@@ -390,7 +376,7 @@ fn i_sqr(x: Digits, output: &mut Output) -> usize {
             last += cross + 1;
             if remaining != 0 {
                 last += 1;
-                output.write(last, 0);
+                write(output, last, 0);
                 offset += 2;
             }
         } else {
@@ -399,12 +385,10 @@ fn i_sqr(x: Digits, output: &mut Output) -> usize {
             let mut carry0 = 0;
             let mut carry1 = 0;
             let mut carry2 = 0;
-            let mut carry3 = 0;
             let mut high_sum = (square >> 64) as u64;
-            let (value, next3) = dsum_c(output.read(last), low, carry3);
-            output.write(last, value);
+            let (value, mut carry3) = dsum_c(read(output, last), low, 0);
+            write(output, last, value);
             last += 1;
-            carry3 = next3;
             let mut y = input;
             while cross != 0 {
                 let product = digit as u128 * x.get(y) as u128;
@@ -413,8 +397,8 @@ fn i_sqr(x: Digits, output: &mut Output) -> usize {
                 let product_high = (product >> 64) as u64;
                 let (doubled, next0) = dsum_c(product_low, product_low, carry0);
                 let (middle, next2) = dsum_c(doubled, high_sum, carry2);
-                let (value, next3) = dsum_c(output.read(last), middle, carry3);
-                output.write(last, value);
+                let (value, next3) = dsum_c(read(output, last), middle, carry3);
+                write(output, last, value);
                 last += 1;
                 let (next_high, next1) = dsum_c(product_high, product_high, carry1);
                 carry0 = next0;
@@ -425,18 +409,20 @@ fn i_sqr(x: Digits, output: &mut Output) -> usize {
                 cross -= 1;
             }
             let (middle, next2) = dsum_c(carry0, high_sum, carry2);
-            let (value, next3) = dsum_c(output.read(last), middle, carry3);
-            output.write(last, value);
+            let (value, next3) = dsum_c(read(output, last), middle, carry3);
+            write(output, last, value);
             carry2 = next2;
             carry3 = next3;
             if remaining != 0 {
                 last += 1;
-                output.write(last, carry1.wrapping_add(carry2).wrapping_add(carry3));
+                write(output, last, carry1 + carry2 + carry3);
                 offset += 2;
+            } else {
+                debug_assert_eq!(carry1 + carry2 + carry3, 0);
             }
         }
     }
-    if output.read(last) == 0 {
+    if read(output, last) == 0 {
         last
     } else {
         last + 1
@@ -444,10 +430,7 @@ fn i_sqr(x: Digits, output: &mut Output) -> usize {
 }
 
 // Port of erts/emulator/beam/big.c (I_mul_karatsuba), OTP-29.1.1.
-fn i_mul_karatsuba(mut x: Digits, mut y: Digits, output: &mut Output) -> usize {
-    if x.len < y.len {
-        std::mem::swap(&mut x, &mut y);
-    }
+fn i_mul_karatsuba(x: Digits, y: Digits, output: *mut u64) -> usize {
     debug_assert!(x.len >= y.len);
     if y.len < KARATSUBA_THRESHOLD {
         if x.ptr == y.ptr && x.len > 1 {
@@ -474,24 +457,16 @@ fn i_mul_karatsuba(mut x: Digits, mut y: Digits, output: &mut Output) -> usize {
     }
     low_y = low_y.subslice(0, low_y_len);
 
-    let mut scratch = vec![0_u64; 4 * m + 1];
-    let (z1, diff0, diff1, temp) = {
-        let p = scratch.as_mut_ptr();
-        // SAFETY: each region is within the 4*m+1-word scratch allocation.
-        unsafe { (p, p.add(1), p.add(1 + m), p.add(1 + 2 * m)) }
-    };
-    let z0 = output.digits;
-    // SAFETY: output reserved at least 2*x.len words for multiplication.
-    let z2 = unsafe { output.digits.add(2 * m) };
-    let mut z0_len = i_mul_karatsuba(
-        low_x,
-        low_y,
-        &mut Output {
-            header: std::ptr::null_mut(),
-            digits: z0,
-            capacity: output.capacity.min(2 * m),
-        },
-    );
+    let bytes = (4 * m + 1) * size_of::<u64>();
+    let scratch = erts_alloc_fnf(ErtsAlcType::TMP, bytes)
+        .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::TMP, bytes));
+    let z1 = scratch.as_ptr().cast::<u64>();
+    let diff0 = z1.wrapping_add(1);
+    let diff1 = diff0.wrapping_add(m);
+    let temp = diff1.wrapping_add(m);
+    let z0 = output;
+    let z2 = output.wrapping_add(2 * m);
+    let mut z0_len = i_operation_mul(low_x, low_y, z0);
     while z0_len < 2 * m {
         // SAFETY: the low product region is within result capacity.
         unsafe { z0.add(z0_len).write(0) };
@@ -504,15 +479,7 @@ fn i_mul_karatsuba(mut x: Digits, mut y: Digits, output: &mut Output) -> usize {
         write(z2, 0, 0);
         1
     } else {
-        let mut len = i_mul_karatsuba(
-            high_x,
-            high_y,
-            &mut Output {
-                header: std::ptr::null_mut(),
-                digits: z2,
-                capacity: output.capacity - 2 * m,
-            },
-        );
+        let mut len = i_operation_mul(high_x, high_y, z2);
         while len > 1 && read(z2, len - 1) == 0 {
             len -= 1;
         }
@@ -546,15 +513,7 @@ fn i_mul_karatsuba(mut x: Digits, mut y: Digits, output: &mut Output) -> usize {
         ptr: diff1_ptr,
         len: diff1_len,
     };
-    let mut temp_len = i_mul_karatsuba(
-        diff0_digits,
-        diff1_digits,
-        &mut Output {
-            header: std::ptr::null_mut(),
-            digits: temp,
-            capacity: 2 * m,
-        },
-    );
+    let mut temp_len = i_operation_mul(diff0_digits, diff1_digits, temp);
     while temp_len > 1 && read(temp, temp_len - 1) == 0 {
         temp_len -= 1;
     }
@@ -592,10 +551,21 @@ fn i_mul_karatsuba(mut x: Digits, mut y: Digits, output: &mut Output) -> usize {
     // SAFETY: the result occupies the in-bounds upper half of the result buffer.
     let mut result_len = i_add_raw(z0_upper, z1_digits, unsafe { z0.add(m) });
     result_len += m;
-    while result_len > 1 && read(output.digits, result_len - 1) == 0 {
+    while result_len > 1 && read(output, result_len - 1) == 0 {
         result_len -= 1;
     }
+    erts_free(ErtsAlcType::TMP, scratch);
     result_len
+}
+
+// Port of erts/emulator/beam/big.c:851-859 (I_OPERATION for I_mul_karatsuba), OTP-29.1.1.
+#[inline(always)]
+fn i_operation_mul(x: Digits, y: Digits, output: *mut u64) -> usize {
+    if x.len >= y.len {
+        i_mul_karatsuba(x, y, output)
+    } else {
+        i_mul_karatsuba(y, x, output)
+    }
 }
 
 // Port of erts/emulator/beam/big.c (I_sub), OTP-29.1.1.
@@ -690,57 +660,273 @@ pub(super) fn plus_minus<H: HeapAlloc + ?Sized>(
     output.finish(heap, size.0, size.1)
 }
 
-// Port of erts/emulator/beam/big.c (small_times), OTP-29.1.1.
-pub(super) fn small_times<H: HeapAlloc + ?Sized>(x: i64, y: i64, heap: &mut H) -> ArithResult {
+// Port of erts/emulator/beam/erl_arith.c:716-918 (erts_mixed_times), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn mixed_times<H: HeapAlloc + ?Sized>(
+    x: Term,
+    y: Term,
+    heap: &mut H,
+) -> (ArithResult, u32) {
+    const BADARITH: (ArithResult, u32) = (Err(ArithError::Badarith), 0);
+    match x.tagged_word() & 3 {
+        TAG_IMMED1 => {
+            let Some(a) = x.as_small() else {
+                return BADARITH;
+            };
+            match y.tagged_word() & 3 {
+                TAG_IMMED1 => {
+                    let Some(b) = y.as_small() else {
+                        return BADARITH;
+                    };
+                    let result = match (a, b) {
+                        (0, _) => x,
+                        (_, 0) => y,
+                        (1, _) => y,
+                        (_, 1) => x,
+                        _ => small_times(a, b, heap),
+                    };
+                    (Ok(result), 0)
+                }
+                TAG_BOXED => {
+                    let y_ptr = boxed_val(y);
+                    let header = read(y_ptr, 0);
+                    match header & 63 {
+                        POS_BIG | NEG_BIG => {
+                            if a == 0 {
+                                return (Ok(x), 0);
+                            }
+                            if a == 1 {
+                                return (Ok(y), 0);
+                            }
+                            let small = small_to_big(a);
+                            let y_size = (header >> 6) as usize;
+                            mixed_big_times(small.as_ptr(), y_ptr, 2 + y_size, 1, y_size, heap)
+                        }
+                        FLOAT => times_float(a as f64, get_double(y_ptr), heap),
+                        _ => BADARITH,
+                    }
+                }
+                _ => BADARITH,
+            }
+        }
+        TAG_BOXED => {
+            let x_ptr = boxed_val(x);
+            let x_header = read(x_ptr, 0);
+            match x_header & 63 {
+                POS_BIG | NEG_BIG => match y.tagged_word() & 3 {
+                    TAG_IMMED1 => {
+                        let Some(b) = y.as_small() else {
+                            return BADARITH;
+                        };
+                        if b == 0 {
+                            return (Ok(y), 0);
+                        }
+                        if b == 1 {
+                            return (Ok(x), 0);
+                        }
+                        let small = small_to_big(b);
+                        let x_size = (x_header >> 6) as usize;
+                        mixed_big_times(x_ptr, small.as_ptr(), 2 + x_size, x_size, 1, heap)
+                    }
+                    TAG_BOXED => {
+                        let y_ptr = boxed_val(y);
+                        let y_header = read(y_ptr, 0);
+                        match y_header & 63 {
+                            POS_BIG | NEG_BIG => {
+                                let x_size = (x_header >> 6) as usize;
+                                let y_size = (y_header >> 6) as usize;
+                                mixed_big_times(x_ptr, y_ptr, x_size + y_size, x_size, y_size, heap)
+                            }
+                            FLOAT => {
+                                let Some(a) = to_double(x) else {
+                                    return BADARITH;
+                                };
+                                times_float(a, get_double(y_ptr), heap)
+                            }
+                            _ => BADARITH,
+                        }
+                    }
+                    _ => BADARITH,
+                },
+                FLOAT => match y.tagged_word() & 3 {
+                    TAG_IMMED1 => {
+                        let Some(b) = y.as_small() else {
+                            return BADARITH;
+                        };
+                        times_float(get_double(x_ptr), b as f64, heap)
+                    }
+                    TAG_BOXED => {
+                        let y_ptr = boxed_val(y);
+                        let header = read(y_ptr, 0);
+                        match header & 63 {
+                            POS_BIG | NEG_BIG => {
+                                let a = get_double(x_ptr);
+                                let Some(b) = to_double(y) else {
+                                    return BADARITH;
+                                };
+                                times_float(a, b, heap)
+                            }
+                            FLOAT => times_float(get_double(x_ptr), get_double(y_ptr), heap),
+                            _ => BADARITH,
+                        }
+                    }
+                    _ => BADARITH,
+                },
+                _ => BADARITH,
+            }
+        }
+        _ => BADARITH,
+    }
+}
+
+// Port of erts/emulator/beam/erl_term.h (boxed_val), OTP-29.1.1.
+#[inline(always)]
+fn boxed_val(term: Term) -> *const u64 {
+    // SAFETY: the primary tag is boxed and the caller keeps its owning heap live.
+    unsafe { term.raw_ptr() }
+}
+
+// Port of erts/emulator/beam/erl_term.h (make_boxed), OTP-29.1.1.
+#[inline(always)]
+fn make_boxed(header: *mut u64) -> Term {
+    // SAFETY: callers provide the address of an initialized boxed object.
+    unsafe { Term::from_raw_bits(header as usize as u64 | TAG_BOXED) }
+}
+
+// Port of erts/emulator/beam/erl_vm.h (HeapFragOnlyAlloc), OTP-29.1.1.
+#[inline(always)]
+fn times_heap_fragment<H: HeapAlloc + ?Sized>(heap: &mut H, words: usize) -> *mut u64 {
+    heap.alloc_fragment_only(words)
+        .unwrap_or_else(|| erts_alloc_enomem(ErtsAlcType::HEAP_FRAG, words * size_of::<u64>()))
+}
+
+// Port of erts/emulator/beam/big.c (small_to_big), OTP-29.1.1.
+fn small_to_big(value: i64) -> [u64; 2] {
+    let tag = if value < 0 { NEG_BIG } else { POS_BIG };
+    [(1 << 6) | tag, value.unsigned_abs()]
+}
+
+// Port of erts/emulator/beam/erl_arith.c:835-860 (do_big and maybe_shrink), OTP-29.1.1.
+#[inline(always)]
+fn mixed_big_times<H: HeapAlloc + ?Sized>(
+    x: *const u64,
+    y: *const u64,
+    digits: usize,
+    x_size: usize,
+    y_size: usize,
+    heap: &mut H,
+) -> (ArithResult, u32) {
+    let words = digits + 1;
+    let result_start = times_heap_fragment(heap, words);
+    let result = big_times(x, y, result_start);
+    let used = match result {
+        Ok(term) if !term.is_immed() => (read(result_start, 0) >> 6) as usize + 1,
+        _ => 0,
+    };
+    if used < words {
+        heap.shrink_fragment_tail(result_start, words, used);
+    }
+    let charge = crate::mul_reduction_charge_words(x_size, y_size);
+    (result, charge)
+}
+
+// Port of erts/emulator/beam/big.c:3794-3820 (small_times), and
+// erts/emulator/beam/erl_arith.c:747-772 (copy a boxed product), OTP-29.1.1.
+fn small_times<H: HeapAlloc + ?Sized>(x: i64, y: i64, heap: &mut H) -> Term {
     let negative = (x < 0) != (y < 0);
     let product = x.unsigned_abs() as u128 * y.unsigned_abs() as u128;
     let low = product as u64;
     let high = (product >> 64) as u64;
     if high == 0
-        && (if negative {
-            low <= MAX_SMALL as u64 + 1
-        } else {
-            low <= MAX_SMALL as u64
-        })
+        && let Some(small) = unsigned_small(low, negative)
     {
-        return Ok(Term::small(if negative { -(low as i64) } else { low as i64 }).unwrap());
+        return small;
     }
-    let mut output = Output::allocate(heap, if high == 0 { 1 } else { 2 })?;
-    output.write(0, low);
-    if high != 0 {
-        output.write(1, high);
+    let size = if high == 0 { 1 } else { 2 };
+    let tag = if negative { NEG_BIG } else { POS_BIG };
+    let stack_result = [(size as u64) << 6 | tag, low, high];
+    let result = times_heap_fragment(heap, size + 1);
+    for (index, &word) in stack_result[..size + 1].iter().enumerate() {
+        write(result, index, word);
     }
-    output.finish(heap, if high == 0 { 1 } else { 2 }, negative)
+    make_boxed(result)
 }
 
-// Port of erts/emulator/beam/big.c (big_times), OTP-29.1.1.
-pub(super) fn times<H: HeapAlloc + ?Sized>(x: Term, y: Term, heap: &mut H) -> ArithResult {
-    let (Some(xlen), Some(ylen)) = (integer_size(x), integer_size(y)) else {
-        return Err(ArithError::Badarith);
-    };
-    let capacity = xlen.checked_add(ylen).ok_or(ArithError::SystemLimit)?;
-    let mut output = Output::allocate(heap, capacity)?;
-    let result = with_pair(x, y, |xd, xs, yd, ys| {
-        let x = Digits::from_slice(xd);
-        let y = Digits::from_slice(yd);
-        let size = if x.len >= y.len {
-            if y.len == 1 {
-                d_mul(xd, yd[0], &mut output)
-            } else {
-                i_mul_karatsuba(x, y, &mut output)
-            }
-        } else if x.len == 1 {
-            d_mul(yd, xd[0], &mut output)
+// Port of erts/emulator/beam/erl_term.h (IS_USMALL), OTP-29.1.1.
+#[inline(always)]
+fn unsigned_small(digit: u64, negative: bool) -> Option<Term> {
+    let limit = MAX_SMALL as u64 + u64::from(negative);
+    (digit <= limit).then(|| {
+        Term::make_small(if negative {
+            -(digit as i64)
         } else {
-            i_mul_karatsuba(y, x, &mut output)
-        };
-        (size, xs != ys)
-    });
-    let Some((size, negative)) = result else {
-        output.discard(heap);
-        return Err(ArithError::Badarith);
+            digit as i64
+        })
+    })
+}
+
+// Port of erts/emulator/beam/big.c:3827-3847 (big_times), OTP-29.1.1.
+fn big_times(x: *const u64, y: *const u64, result: *mut u64) -> ArithResult {
+    let x_header = read(x, 0);
+    let y_header = read(y, 0);
+    let negative = (x_header & 63 == NEG_BIG) != (y_header & 63 == NEG_BIG);
+    let x = Digits {
+        ptr: x.wrapping_add(1),
+        len: (x_header >> 6) as usize,
     };
-    output.finish(heap, size, negative)
+    let y = Digits {
+        ptr: y.wrapping_add(1),
+        len: (y_header >> 6) as usize,
+    };
+    let size = multiply_digits(x, y, result.wrapping_add(1));
+    big_norm(result, size, negative)
+}
+
+// Port of erts/emulator/beam/big.c:3344-3369 (big_norm), OTP-29.1.1.
+#[inline(always)]
+fn big_norm(result: *mut u64, size: usize, negative: bool) -> ArithResult {
+    if size == 1
+        && let Some(small) = unsigned_small(read(result, 1), negative)
+    {
+        return Ok(small);
+    }
+    if size > BIG_ARITY_MAX {
+        return Err(ArithError::SystemLimit);
+    }
+    let tag = if negative { NEG_BIG } else { POS_BIG };
+    write(result, 0, (size as u64) << 6 | tag);
+    Ok(make_boxed(result))
+}
+
+// Port of erts/emulator/beam/big.c (big_times and big_mul_add digit dispatch), OTP-29.1.1.
+#[inline(always)]
+fn multiply_digits(x: Digits, y: Digits, result: *mut u64) -> usize {
+    if y.len == 1 {
+        d_mul(x, y.get(0), result)
+    } else if x.len == 1 {
+        d_mul(y, x.get(0), result)
+    } else if x.len >= y.len {
+        i_mul_karatsuba(x, y, result)
+    } else {
+        i_mul_karatsuba(y, x, result)
+    }
+}
+
+// Port of erts/emulator/beam/erl_term.h (GET_DOUBLE), OTP-29.1.1.
+fn get_double(ptr: *const u64) -> f64 {
+    f64::from_bits(read(ptr, 1))
+}
+
+// Port of erts/emulator/beam/erl_arith.c:896-903 (do_float), OTP-29.1.1.
+fn times_float<H: HeapAlloc + ?Sized>(a: f64, b: f64, heap: &mut H) -> (ArithResult, u32) {
+    let product = a * b;
+    if !product.is_finite() {
+        return (Err(ArithError::Badarith), 0);
+    }
+    let result = times_heap_fragment(heap, 2);
+    write(result, 0, (1 << 6) | FLOAT);
+    write(result, 1, product.to_bits());
+    (Ok(make_boxed(result)), 0)
 }
 
 // Port of erts/emulator/beam/big.c (big_mul_add), OTP-29.1.1.
@@ -758,17 +944,11 @@ pub(super) fn mul_add<H: HeapAlloc + ?Sized>(
     let mut output = Output::allocate(heap, product_len.max(zlen).saturating_add(1))?;
     // The fused kernel stores the product into the result digits, then applies B_plus_minus.
     let result = with_triple(x, y, z, |xd, xs, yd, ys, zd, zs| {
-        let product = if xd.len() >= yd.len() {
-            if yd.len() == 1 {
-                d_mul(xd, yd[0], &mut output)
-            } else {
-                i_mul_karatsuba(Digits::from_slice(xd), Digits::from_slice(yd), &mut output)
-            }
-        } else if xd.len() == 1 {
-            d_mul(yd, xd[0], &mut output)
-        } else {
-            i_mul_karatsuba(Digits::from_slice(yd), Digits::from_slice(xd), &mut output)
-        };
+        let product = multiply_digits(
+            Digits::from_slice(xd),
+            Digits::from_slice(yd),
+            output.digits,
+        );
         let product_sign = xs != ys;
         let product_digits = Digits {
             ptr: output.digits,
@@ -795,36 +975,6 @@ fn with_triple<R>(
     z: Term,
     body: impl FnOnce(&[u64], bool, &[u64], bool, &[u64], bool) -> R,
 ) -> Option<R> {
-    // Small values live in stack words; equal boxed terms are borrowed once to avoid aliasing.
-    if let (Some(a), Some(b), Some(c)) = (x.as_small(), y.as_small(), z.as_small()) {
-        return Some(body(
-            &[a.unsigned_abs()],
-            a < 0,
-            &[b.unsigned_abs()],
-            b < 0,
-            &[c.unsigned_abs()],
-            c < 0,
-        ));
-    }
-    // The fully boxed path handles repeated operands explicitly, then the all-distinct path.
-    if x.as_small().is_none() && x.word() == y.word() && x.word() == z.word() {
-        return x.with_bignum_parts_mut(|d, s| body(d, s, d, s, d, s));
-    }
-    if x.as_small().is_none() && x.word() == y.word() {
-        return x.with_bignum_parts_mut(|xd, xs| {
-            with_integer(z, |zd, zs| body(xd, xs, xd, xs, zd, zs))
-        })?;
-    }
-    if x.as_small().is_none() && x.word() == z.word() {
-        return x.with_bignum_parts_mut(|xd, xs| {
-            with_integer(y, |yd, ys| body(xd, xs, yd, ys, xd, xs))
-        })?;
-    }
-    if y.as_small().is_none() && y.word() == z.word() {
-        return y.with_bignum_parts_mut(|yd, ys| {
-            with_integer(x, |xd, xs| body(xd, xs, yd, ys, yd, ys))
-        })?;
-    }
     with_integer(x, |xd, xs| {
         with_integer(y, |yd, ys| {
             with_integer(z, |zd, zs| body(xd, xs, yd, ys, zd, zs))
@@ -1635,7 +1785,7 @@ fn bz_div_3n_2n(
     while b2len > 1 && read(b2, b2len - 1) == 0 {
         b2len -= 1;
     }
-    let product_len = i_mul_karatsuba(
+    let product_len = i_operation_mul(
         Digits {
             ptr: quotient,
             len: qlen,
@@ -1644,11 +1794,7 @@ fn bz_div_3n_2n(
             ptr: b2,
             len: b2len,
         },
-        &mut Output {
-            header: std::ptr::null_mut(),
-            digits: product,
-            capacity: 2 * n,
-        },
+        product,
     );
     for i in product_len..2 * n {
         write(product, i, 0);
@@ -2384,12 +2530,11 @@ fn compute_base_to_n(base: usize, exponent: usize, output: &mut [u64]) -> usize 
 
 // Port of erts/emulator/beam/big.c (I_mul_karatsuba), OTP-29.1.1.
 fn multiply_into(x: &[u64], y: &[u64], output: &mut [u64]) -> usize {
-    let mut result = Output {
-        header: std::ptr::null_mut(),
-        digits: output.as_mut_ptr(),
-        capacity: output.len(),
-    };
-    i_mul_karatsuba(Digits::from_slice(x), Digits::from_slice(y), &mut result)
+    i_operation_mul(
+        Digits::from_slice(x),
+        Digits::from_slice(y),
+        output.as_mut_ptr(),
+    )
 }
 
 // Port of erts/emulator/beam/big.c (build_dc_powers), OTP-29.1.1.

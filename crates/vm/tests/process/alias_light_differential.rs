@@ -39,6 +39,8 @@ const CASES: &[&str] = &[
     "iolist_size_nested",
     "iolist_size_long",
     "iolist_size_huge_yields",
+    "iolist_size_grown_stack",
+    "iolist_size_trapped_badarg",
     "iolist_size_badarg",
     "iolist_size_improper",
 ];
@@ -178,6 +180,24 @@ run(iolist_size_long) ->
 run(iolist_size_huge_yields) ->
     L = lists:duplicate(300000, [<<"ab">>, 3, [4]]),
     {iolist_size(L), iolist_size([L, L])};
+run(iolist_size_grown_stack) ->
+    Bin = binary:copy(<<42>>, 100),
+    <<_:3, Unaligned:90/binary, _/bits>> = Bin,
+    Leaf = lists:duplicate(100000, [1 | Unaligned]),
+    Deep = lists:foldl(fun(_, Acc) -> [Acc, 1] end, Leaf, lists:seq(1, 40)),
+    {iolist_size(Deep), iolist_size(Unaligned)};
+run(iolist_size_trapped_badarg) ->
+    Bytes = lists:duplicate(100000, 1),
+    Check = fun(Arg) ->
+        try iolist_size(Arg) of
+            Size -> {unexpected_success, Size}
+        catch error:Reason:Stack ->
+            [{Module, Function, [Arg], _} | _] = Stack,
+            {Reason, Module, Function}
+        end
+    end,
+    [Check(Arg) || Arg <- [1, [1, -1], [1 | bad_tail], <<1:3>>,
+                          [Bytes, <<1:3>>], [Bytes | bad_tail]]];
 run(iolist_size_badarg) ->
     try iolist_size([1, 256]) catch error:E -> E end;
 run(iolist_size_improper) ->

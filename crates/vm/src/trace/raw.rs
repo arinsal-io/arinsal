@@ -10,13 +10,50 @@ use std::ptr::NonNull;
 use std::sync::RwLock;
 use std::sync::atomic::Ordering;
 
+/// The current MFA tuple built by `trace_sched_session` under MAIN.
+// Port of erts/emulator/beam/erl_trace.c:745-760 (trace_sched_session), OTP-29.1.1.
+pub(crate) fn running_mfa(c_p: &mut crate::process::CP<'_>) -> Option<Term> {
+    let p = c_p.as_ptr();
+    // SAFETY: the scheduled process holds MAIN for the instruction pointer, current MFA,
+    // NIF trap-wrapper slot and heap allocator fields used here.
+    unsafe {
+        let i = (*p).heap.abi.i as usize;
+        let mut current = (*p).heap.abi.current;
+        if current.is_null()
+            && let Some(mfa) = crate::beam_ranges::erts_find_function_from_pc(i)
+        {
+            current = std::ptr::from_ref(mfa).cast();
+            (*p).heap.abi.current = current;
+        }
+        let (module, function, arity) = if current.is_null() {
+            let (module, function, arity) = crate::erl_nfunc_sched::trampoline_mfa(&(*p).psd, i)?;
+            let atoms = arinsal_term::global_atoms();
+            (
+                atoms.intern(module).ok()?,
+                atoms.intern(function).ok()?,
+                arity,
+            )
+        } else {
+            crate::raw::beam_common_ffi::code_mfa(current as u64)?
+        };
+        let arity = Term::small(i64::from(arity)).expect("MFA arity fits a small");
+        let hp = arinsal_term::raw::halloc(&raw mut (*p).heap, 4, 0);
+        Some(arinsal_term::tuple3_at(
+            hp,
+            Term::atom(module),
+            Term::atom(function),
+            arity,
+        ))
+    }
+}
+
 // Port of erts/emulator/beam/beam_common.c (next_catch) and erl_trace.c
 // (get_tracer_ref_from_weak_id), OTP-29.1.1.
 pub(super) fn with_tracee_refs<R>(
     probe: arinsal_sched::SignalProbe<crate::process::Message>,
     read: impl FnOnce(&super::TracerRefs) -> R,
 ) -> R {
-    // SAFETY: return tracing and next_catch run under the tracee's MAIN lock. The callbacks
+    // SAFETY: these trace handlers and next_catch run under the tracee's MAIN lock. The callbacks
     // may mark a ref or invoke a tracer, but cannot structurally edit the refs or release MAIN.
     unsafe { probe.erts_read_tracee(read) }
 }

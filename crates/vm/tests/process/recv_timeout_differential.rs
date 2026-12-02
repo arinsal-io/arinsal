@@ -2,7 +2,8 @@ use arinsal_difftest::{CallResult, RefErl};
 
 const SOURCE: &str = r#"
 -module(recv_timeout_diff).
--export([before/0, during/0, down/0, nested/0, marker/0, priority/0, rearm/0]).
+-export([before/0, during/0, down/0, nested/0, marker/0, priority/0, rearm/0,
+         cancel_suspended_wait/0]).
 
 before() ->
     self() ! before_timeout,
@@ -63,6 +64,30 @@ rearm() ->
           || _ <- lists:seq(1, 50)],
     [[P ! [N | N] || N <- lists:seq(1, 1000)] || P <- Ps],
     lists:usort([receive {done, P} -> ok after 10000 -> timeout end || P <- Ps]).
+
+cancel_suspended_wait() ->
+    Parent = self(),
+    {Pid, Ref} = spawn_monitor(fun() ->
+        Match = receive go -> matched after 5000 -> missed end,
+        Next = receive after 20 -> expired end,
+        Parent ! {Match, Next}
+    end),
+    wait_until_receiving(Pid),
+    true = erlang:suspend_process(Pid),
+    Pid ! go,
+    true = erlang:resume_process(Pid),
+    receive
+        {matched, expired} ->
+            receive {'DOWN', Ref, process, Pid, normal} -> ok end;
+        Other -> {unexpected, Other}
+    after 10000 -> no_reply
+    end.
+
+wait_until_receiving(Pid) ->
+    case process_info(Pid, status) of
+        {status, waiting} -> ok;
+        {status, _} -> erlang:yield(), wait_until_receiving(Pid)
+    end.
 "#;
 
 fn compare(function: &str) {
@@ -120,4 +145,9 @@ fn recv_timeout_priority_message_with_after() {
 #[test]
 fn recv_timeout_rearmed_wait_ignores_dead_operand() {
     compare_with("rearm");
+}
+
+#[test]
+fn recv_timeout_cancel_after_suspend_and_resume() {
+    compare_with("cancel_suspended_wait");
 }

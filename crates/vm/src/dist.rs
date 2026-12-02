@@ -2314,7 +2314,12 @@ pub(crate) fn spawn_request_abandon(process: &mut Process, id: Term) -> bool {
         emon::release_origin(origin);
     }
     if flags & node_flag::PRIO_ML != 0 {
-        process.prio_item_deleted(crate::receive::PrioItemType::Monitor);
+        Process::prio_item_deleted(
+            &mut process.inbox,
+            &mut process.psd,
+            &mut process.heap.abi.sig_qs.recv_mrk_blk,
+            crate::receive::PrioItemType::Monitor,
+        );
     }
     true
 }

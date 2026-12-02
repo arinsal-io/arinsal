@@ -99,9 +99,8 @@ impl Runtime {
 /// number of active suspends holding it and the time the timer had left when it was paused.
 pub(crate) struct TimerPause {
     count: u32,
-    /// `time_left_in_msec`; `None` when no unfired receive timer was set at the first pause
-    /// (erts then creates no paused timer and the resume leaves the timer word alone).
-    time_left_ms: Option<u64>,
+    /// `time_left_in_msec` when the running timer was paused.
+    time_left_ms: u64,
 }
 
 /// Value and process info returned by a scheduler-backed entry process.
@@ -178,64 +177,43 @@ impl Runtime {
             pause.count += 1;
             return;
         }
-        // create_paused_proc_timer: only a set timer that is neither NONE nor TIMEDOUT is paused.
-        let time_left_ms = match process.receive_timeout_pos {
-            Some(pos) if !process.receive_timer_timed_out() => {
-                let now = self.receive_clock_now_ms();
-                // CANCEL_TIMER: the timer word is cleared, so a fire racing with the pause finds
-                // nothing to time out. `receive_timeout_pos` stays set, as erts keeps
-                // `common.timer` non-NONE (the paused timer) and the wait does not set it again.
-                if let Some(probe) = process.signal_probe() {
-                    arinsal_sched::erts_cancel_proc_timer::<crate::Process>(probe.receive_timer());
-                }
-                Some(pos.saturating_sub(now))
-            }
-            _ => None,
-        };
-        process.timer_pause = Some(TimerPause {
-            count: 1,
-            time_left_ms,
-        });
+        let probe = process.signal_probe().expect("a live suspended process");
+        if let Some(time_left_ms) = probe.receive_timer().time_left_for_proc_timer::<Process>() {
+            process.cancel_receive_timer();
+            process.timer_pause = Some(TimerPause {
+                count: 1,
+                time_left_ms,
+            });
+        }
     }
 
     /// `erts_resume_paused_proc_timer`: the last resume sets the receive timer again with the
-    /// time it had left (`erts_set_proc_timer_uword(c_p, time_left)`, a zero left times out at
-    /// once).
+    /// time it had left (`erts_set_proc_timer_uword(c_p, time_left)`).
     // Port of erts/emulator/beam/erl_hl_timer.c:2919 (erts_resume_paused_proc_timer), OTP-29.1.1.
     pub(crate) fn erts_resume_proc_timer(&self, process: &mut Process) {
         let Some(pause) = process.timer_pause.as_mut() else {
             return;
         };
-        pause.count = pause.count.saturating_sub(1);
+        pause.count -= 1;
         if pause.count != 0 {
             return;
         }
-        let time_left_ms = pause.time_left_ms;
+        let left = pause.time_left_ms;
         process.timer_pause = None;
-        if let Some(left) = time_left_ms
-            && process.receive_timeout_pos.is_some()
-        {
-            // erts_resume_paused_proc_timer clears common.timer and immediately sets it again;
-            // the receive timeout position tracks that new timer for later waits.
-            let timeout_pos = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-                let probe = process
-                    .signal_probe()
-                    .copied()
-                    .expect("a live suspended process has its signal probe");
-                esdp.with_c_p(&probe, process, |_, ctx| {
-                    ctx.erts_set_proc_timer_uword(left)
-                })
+        use arinsal_term::pflags::{F_INSLPQUEUE, F_TIMO};
+        // Port of erts/emulator/beam/erl_hl_timer.c:2809 (erts_set_proc_timer_uword),
+        // OTP-29.1.1.
+        if left == 0 {
+            process.heap.abi.flags |= F_TIMO;
+        } else {
+            let pos = arinsal_sched::receive_timeout_pos(left);
+            process.heap.abi.flags |= F_INSLPQUEUE;
+            arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+                let probe = *process.signal_probe().expect("a live suspended process");
+                esdp.with_c_p(&probe, process, |_, ctx| ctx.erts_set_proc_timer_term(pos))
             })
             .expect("a suspended process resumes on a scheduler thread");
-            if let Some(timeout_pos) = timeout_pos {
-                process.receive_timeout_pos = Some(timeout_pos);
-            }
         }
-    }
-
-    /// Current position of the clock receive timeout positions are taken on.
-    fn receive_clock_now_ms(&self) -> u64 {
-        arinsal_sched::receive_timeout_pos(0)
     }
 
     /// Live pids in this runtime's process table.

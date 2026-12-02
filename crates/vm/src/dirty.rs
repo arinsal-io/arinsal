@@ -37,7 +37,8 @@ impl Process {
         _kind: DirtyKind,
         esdp: &crate::process::SchedulerData,
     ) -> DirtyJob {
-        self.verify_dirty_gc_roots(crate::process::switched_out_live(self), "dirty job entry");
+        let live = crate::process::switched_out_live(self);
+        crate::proc_create::raw::verify_dirty_gc_roots(self, live, "dirty job entry");
         // Port of erts/emulator/beam/beam_common.c:271-274 (erts_dirty_process_main:
         // `c_p->current = erts_code_to_codemfa(I)` before the dirty call), OTP-29.1.1.
         let codemfa = crate::erl_nfunc_sched::trampoline_codemfa(self)

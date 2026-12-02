@@ -74,9 +74,9 @@ pub use fun::{
     beam_unloaded_fun, export_get_or_make_stub, export_lambda, set_fun_dispatch_fragments,
 };
 pub use gc::{
-    FragmentAlloc, FragmentIndex, GcMessageQueue, GcRootSet, GcStats, MaxHeapCollectionCheck,
-    erts_next_heap_size, gc_cost, heap_sizes, normalize_heap_minimum, set_gc_clock_for_long_gc,
-    spawned_heap_words,
+    FragmentAlloc, FragmentIndex, GcMessageQueue, GcRootRange, GcRootSet, GcStats,
+    MaxHeapCollectionCheck, erts_next_heap_size, gc_cost, heap_sizes, normalize_heap_minimum,
+    set_gc_clock_for_long_gc, spawned_heap_words,
 };
 pub use global_literals::{
     GlobalLiteralBuild, global_dflags_record, global_empty_tuple, global_erl_file_suffix,
@@ -94,8 +94,8 @@ pub use hamt::{
 };
 pub use hamt_yield::{HashmapBuild, MapNodeChildren, MapReverseIter, hashmap_leaf_pair};
 pub use hash::{
-    ErtsMakeHash2Context, HASH2_ITERATIONS_PER_RED, Hash2Progress, hash2_immediate, make_hash,
-    make_hash2, phash, phash2, phash2_range, resume_make_hash2, trapping_make_hash2,
+    ErtsMakeHash2Context, HASH2_ITERATIONS_PER_RED, hash2_immediate, make_hash, make_hash2, phash,
+    phash2, phash2_range, resume_make_hash2, trapping_make_hash2,
 };
 pub use heap::{
     BinaryRef, CP_WORDS, ConsHeapChain, ConsListBuilder, ERTS_STC_FLG_SHADOW_PROC, ErlOffHeap,

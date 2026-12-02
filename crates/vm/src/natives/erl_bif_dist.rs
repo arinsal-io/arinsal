@@ -307,7 +307,12 @@ fn dist_spawn_request(
         Err(error) => {
             if let Some(origin) = process.monitors.remove(reference) {
                 if origin.view().prio_ml() {
-                    process.prio_item_deleted(crate::receive::PrioItemType::Monitor);
+                    Process::prio_item_deleted(
+                        &mut process.inbox,
+                        &mut process.psd,
+                        &mut process.heap.abi.sig_qs.recv_mrk_blk,
+                        crate::receive::PrioItemType::Monitor,
+                    );
                 }
                 crate::dist::release_origin(origin);
             }

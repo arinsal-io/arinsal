@@ -35,7 +35,7 @@ impl Task for Slice {
             ctx.add_virtual_reds(this.virtual_reds);
             let _ = this.done.send(());
             {
-                ctx.erts_proc_exit_free(this);
+                ctx.erts_proc_exit_free(&mut 0);
             }
         })
     }

@@ -18,7 +18,7 @@ pub struct Message {
     /// When set, the receiver inserts this into the priority section of its
     /// private message queue (OTP 28+ priority messages).
     pub(super) priority: bool,
-    /// Sent by a process without a seq_trace token (`ERL_MESSAGE_TOKEN == NIL`).
+    /// `ERL_MESSAGE_TOKEN == NIL`; a NIL token has no attached token tuple.
     pub(super) seq_nil: bool,
     /// The alias in the ALTACT signal's data, or NIL.
     pub(super) alias: Term,
@@ -700,7 +700,23 @@ impl Message {
             .and_then(|fragment| fragment.seq_token.take())
     }
 
-    /// Record what the sender's token state was.
+    /// `ERL_MESSAGE_TOKEN(msgp)` of the matched message.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1092-1146, OTP-29.1.1.
+    #[inline]
+    pub(crate) fn take_received_token(&mut self) -> crate::seq_trace::SeqState {
+        // The ordinary process send sets NIL when there is no token. Check it
+        // before following the message's attached data for a token tuple.
+        if self.seq_nil {
+            crate::seq_trace::SeqState::Nil
+        } else {
+            self.take_seq_token().map_or(
+                crate::seq_trace::SeqState::Undefined,
+                crate::seq_trace::SeqState::Token,
+            )
+        }
+    }
+
+    /// Set the token state of a newly built message.
     pub(crate) fn apply_seq_state(&mut self, state: crate::seq_trace::SeqState) {
         match state {
             crate::seq_trace::SeqState::Undefined => {}
@@ -710,6 +726,7 @@ impl Message {
     }
 
     pub(crate) fn attach_seq_token(&mut self, token: Box<crate::seq_trace::Token>) {
+        self.seq_nil = false;
         if let Some(fragment) = self.fragment_mut() {
             fragment.seq_token = Some(token);
         } else {

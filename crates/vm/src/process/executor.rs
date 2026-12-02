@@ -4,8 +4,8 @@ use super::*;
 /// counter, which the context switch reads.
 // Port of erts/emulator/beam/bif.h (BUMP_REDS) and jit/arm/instr_msg.cpp (i_loop_rec_shared:
 // `FCALLS -= erts_proc_sig_receive_helper(...)`), OTP-29.1.1.
-pub(crate) fn bump_fcalls(process: &mut Process, reds: i32) {
-    process.heap.abi.fcalls = process.heap.abi.fcalls.saturating_sub(reds.max(0)).max(0);
+pub(crate) fn bump_fcalls(fcalls: &mut i32, reds: i32) {
+    *fcalls = fcalls.saturating_sub(reds.max(0)).max(0);
 }
 
 #[inline]

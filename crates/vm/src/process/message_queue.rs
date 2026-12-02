@@ -53,7 +53,7 @@ pub(super) fn queued(event: &Event<Message>) -> &Message {
     }
 }
 
-pub(super) fn queued_mut(event: &mut Event<Message>) -> &mut Message {
+pub(crate) fn queued_mut(event: &mut Event<Message>) -> &mut Message {
     match &mut event.payload {
         Payload::Message(message, _) => message,
         _ => unreachable!("the message queue holds message nodes only"),
@@ -107,11 +107,11 @@ impl Process {
     /// Scan saved messages for references to retiring literals.
     // Port of erts/emulator/beam/beam_bif_load.c:1078-1094, OTP-29.1.1.
     pub(crate) fn copy_literal_message_fragments_reference(
-        &self,
+        heap: &ProcessHeap,
         mut is_area_pointer: impl FnMut(Term) -> bool,
     ) -> (bool, usize) {
         let mut scanned = 0;
-        let found = raw::saved_fragments(&self.heap, |words| {
+        let found = raw::saved_fragments(heap, |words| {
             scanned += words.len();
             ProcessHeap::words_have_heap_reference(words, &mut is_area_pointer)
         });
@@ -188,12 +188,6 @@ impl MessageQueue {
         self.entries.peek().map(|entry| &queued(entry).term)
     }
 
-    /// `erts_msgq_set_save_first`.
-    #[inline(always)]
-    pub(crate) fn set_save_first(&mut self) {
-        self.entries.set_save_first();
-    }
-
     /// `erts_msgq_set_save_next`.
     #[inline(always)]
     pub(crate) fn set_save_next(&mut self) {
@@ -256,31 +250,6 @@ impl MessageQueue {
                     })
             })
             .fold(0, usize::saturating_add)
-    }
-
-    /// `ERL_MESSAGE_TOKEN(erts_msgq_peek_msg(c_p))`, taken out of the matched message for the
-    /// receiver: `Nil` for a message from a process without a token, `Undefined` for one from
-    /// a port.
-    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1092-1146 (beam_jit_remove_message:
-    // ERL_MESSAGE_TOKEN(msgp)), OTP-29.1.1.
-    #[inline]
-    pub(crate) fn take_token_at_save(&mut self) -> crate::seq_trace::SeqState {
-        let entry = queued_mut(
-            self.entries
-                .peek_mut()
-                .expect("the matched message is at save"),
-        );
-        if let Some(token) = entry
-            .fragment_mut()
-            .and_then(|fragment| fragment.seq_token.take())
-        {
-            return crate::seq_trace::SeqState::Token(token);
-        }
-        if entry.seq_nil {
-            crate::seq_trace::SeqState::Nil
-        } else {
-            crate::seq_trace::SeqState::Undefined
-        }
     }
 
     /// Obtain and later rewrite only the mailbox entries scanned by process GC: the message
@@ -407,8 +376,11 @@ impl MessageQueue {
 
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_move_msgq_off_heap),
     // OTP-29.1.1. Attach one fragment to the existing message node.
-    pub(crate) fn move_message_off_heap(&mut self, field: SaveField) -> usize {
-        self.entries.with_signal_at(field, |event, _| {
+    pub(crate) fn move_message_off_heap(
+        entries: &mut arinsal_sched::MessageQueueList<Event<Message>>,
+        field: SaveField,
+    ) -> usize {
+        entries.with_signal_at(field, |event, _| {
             let message = queued_mut(event);
             if message.data_attached() || message.is_external() {
                 return 0;
@@ -570,8 +542,8 @@ impl arinsal_term::GcMessageQueue for MessageQueue {
         raw::saved_fragments(heap, visit)
     }
 
-    fn cleanup_saved_messages(&mut self, heap: &mut ProcessHeap) {
-        raw::cleanup_saved_messages(heap);
+    fn cleanup_saved_messages(&mut self, msg_frag: &mut Option<std::ptr::NonNull<u8>>) {
+        raw::cleanup_saved_messages(msg_frag);
     }
 
     fn for_each_heap_root(&mut self, visit: &mut dyn FnMut(&mut Term)) {

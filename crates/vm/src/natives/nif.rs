@@ -1963,7 +1963,11 @@ pub(super) fn charge_send_copy(words: usize) {
     if let Some(current) = current_nif()
         && let Some(process) = crate::natives::raw::current_nif_proc(current.c_p)
     {
-        super::bif::bump_reds(process, (words / 64).min(4000) as i32);
+        super::bif::bump_reds(
+            &mut process.heap.abi.fcalls,
+            &process.psd,
+            (words / 64).min(4000) as i32,
+        );
     }
 }
 

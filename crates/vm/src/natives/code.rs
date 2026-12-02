@@ -294,8 +294,7 @@ pub(crate) fn code_mod_permission_process_exit(process: &Process, pid: Pid) {
 /// a permission handed to it but not taken yet goes to the next waiter.
 // Port of erts/emulator/beam/erl_gc.c:725-742 (erts_garbage_collect_nobump: set
 // ERTS_PXSFLG_GC, erts_reject_code_permissions), OTP-29.1.1.
-pub(crate) fn code_mod_permission_before_gc(process: &Process, pid: Pid) {
-    let runtime = process.runtime;
+pub(crate) fn code_mod_permission_before_gc(runtime: &Runtime, pid: Pid) {
     let resume = {
         let mut perm = lock(runtime);
         perm.collecting.insert(pid);
@@ -306,8 +305,7 @@ pub(crate) fn code_mod_permission_before_gc(process: &Process, pid: Pid) {
 }
 
 /// Clears the `ERTS_PXSFLG_GC` mark of [`code_mod_permission_before_gc`].
-pub(crate) fn code_mod_permission_after_gc(process: &Process, pid: Pid) {
-    let runtime = process.runtime;
+pub(crate) fn code_mod_permission_after_gc(runtime: &Runtime, pid: Pid) {
     lock(runtime).collecting.remove(&pid);
 }
 
@@ -1681,7 +1679,7 @@ fn check_dirty_process_code_2_body(
             .expect("busy is an atom"),
         DirtyProcess::Locked => {
             let (references, reds) = checked.expect("the locked target was checked");
-            super::bif::bump_reds(process, reds);
+            super::bif::bump_reds(&mut process.heap.abi.fcalls, &process.psd, reds);
             if references {
                 atoms::TRUE
             } else {

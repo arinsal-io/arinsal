@@ -1891,7 +1891,8 @@ fn do_binary_copy(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, arity: usize) 
         return bif_ret(c_p, i, Err(trap));
     }
     bump_reds(
-        process,
+        &mut process.heap.abi.fcalls,
+        &process.psd,
         (target_bits / BITSTRING_COPY_LOOP_FACTOR).min(i32::MAX as usize) as i32,
     );
     crate::native_hooks::raw(result)
@@ -1934,7 +1935,8 @@ pub(crate) extern "C" fn binary_copy_trap(c_p: *mut ProcessHeader, reg: *mut u64
     };
     if copied == target_size {
         bump_reds(
-            process,
+            &mut process.heap.abi.fcalls,
+            &process.psd,
             ((copied - initial_target_offset) / BITSTRING_COPY_LOOP_FACTOR).min(i32::MAX as usize)
                 as i32,
         );

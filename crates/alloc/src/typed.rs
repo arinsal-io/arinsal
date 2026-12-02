@@ -113,6 +113,8 @@ impl ErtsAlcType {
     pub const FUN_ENTRY: Self = Self::named("FUN_ENTRY");
     /// Short-lived scratch (`ERTS_ALC_T_TMP`), the temporary allocator.
     pub const TMP: Self = Self::named("TMP");
+    /// Map BIF work arrays and continuation state (`ERTS_ALC_T_MAP_TRAP`).
+    pub const MAP_TRAP: Self = Self::named("MAP_TRAP");
     /// Process structures (`ERTS_ALC_T_PROC`), a fixed-size type of fix_alloc.
     pub const PROC: Self = Self::named("PROC");
     /// Permanent preallocation data (`ERTS_ALC_T_PRE_ALLOC_DATA`).

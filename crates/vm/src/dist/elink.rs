@@ -6,6 +6,7 @@
 //! erl_process.c (erts_proc_exit_handle_link) and bif.c (link_opt, unlink_1), OTP-29.1.1.
 
 use super::{CtlHeap, badarg, local_pid_term};
+use crate::Process;
 use crate::monitor_link::{Link, node_type};
 use crate::node_tables;
 use crate::process::Message;
@@ -406,7 +407,12 @@ pub(super) fn link_external(
     };
     match (was_priority, priority) {
         (false, true) => process.prio_item_added(crate::receive::PrioItemType::Link),
-        (true, false) => process.prio_item_deleted(crate::receive::PrioItemType::Link),
+        (true, false) => Process::prio_item_deleted(
+            &mut process.inbox,
+            &mut process.psd,
+            &mut process.heap.abi.sig_qs.recv_mrk_blk,
+            crate::receive::PrioItemType::Link,
+        ),
         _ => {}
     }
     if dist_half.is_none() && prepared.is_none() && !unlinking {
@@ -509,7 +515,12 @@ pub(super) fn unlink_external(
     // Port of bif.c:1318 (unlink_clear_prio): the process stops accepting priority link
     // messages as soon as unlink starts, before the unlink acknowledgement.
     if was_priority {
-        process.prio_item_deleted(crate::receive::PrioItemType::Link);
+        Process::prio_item_deleted(
+            &mut process.inbox,
+            &mut process.psd,
+            &mut process.heap.abi.sig_qs.recv_mrk_blk,
+            crate::receive::PrioItemType::Link,
+        );
     }
     let current = {
         let entry = dep.lock();

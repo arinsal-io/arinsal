@@ -453,10 +453,10 @@ impl RunStateWord<'_> {
     // Port of erts/emulator/beam/erl_process.c:14715-14745 (erts_continue_exit_process:
     // erts_proc_inc_refc before the cmpxchg when ERTS_PSFLG_IN_RUNQ is set, erts_proc_dec_refc
     // when the entry left the run queue before the cmpxchg), OTP-29.1.1.
-    fn exit_done<T: Task>(&self, process: ProcPtr<T>) {
+    fn exit_done<T: Task>(&self, process: ProcPtr<T>) -> u32 {
         let mut refc_inced: Option<ProcRef<T>> = None;
         let mut a = self.0.load(Ordering::SeqCst);
-        loop {
+        let state = loop {
             let n = a & !(ANY_ACTIVE | psflg::DIRTY_ACTIVE_SYS);
             if n & psflg::IN_RUNQ != 0 && refc_inced.is_none() {
                 refc_inced = Some(process.inc_refc());
@@ -470,13 +470,14 @@ impl RunStateWord<'_> {
                         // Held by the queued entry from here on.
                         std::mem::forget(refc_inced.take());
                     }
-                    break;
+                    break n;
                 }
                 Err(current) => a = current,
             }
-        }
+        };
         // An entry dequeued between the first read and the cmpxchg: the reference goes.
         drop(refc_inced);
+        state
     }
 
     /// Port of erts/emulator/beam/erl_process.c:6899 (change_proc_schedule_state), OTP-29.1.1:
@@ -7622,8 +7623,8 @@ impl<T: Task> RunCtx<'_, T> {
         rq.add2runq(&self.proc, change.enqueue, change.enq_prio());
     }
     /// See [`Process::erts_proc_exit_free`].
-    pub fn erts_proc_exit_free(&mut self, task: &mut T) {
-        self.proc.erts_proc_exit_free(self.esdp, task);
+    pub fn erts_proc_exit_free(&mut self, p_flags: &mut u32) {
+        self.proc.erts_proc_exit_free(self.esdp, p_flags);
     }
 }
 
@@ -7667,12 +7668,13 @@ impl<T: Task> Process<T> {
     }
     /// The end of the running process's exit, from erts_continue_exit_process: the ptab delete
     /// of ERTS_CONTINUE_EXIT_FREE (when `begin_exit` has not done it), FREE without ACTIVE in
-    /// `p->state` (the inactivation of ERTS_CONTINUE_EXIT_DONE), then `delete_process`.
+    /// `p->state` (the inactivation of ERTS_CONTINUE_EXIT_DONE). Mark whether the
+    /// dirty scheduler must defer deleting the process's resources.
     /// ERTS_CONTINUE_EXIT_HANDLE_PROC_SIG already handled the pending non-message signals.
     // Port of erts/emulator/beam/erl_process.c:14406-14470 (ERTS_CONTINUE_EXIT_FREE:
     // erts_ptab_delete_element, `p->state |= ERTS_PSFLG_FREE`), 14700-14760
     // (ERTS_CONTINUE_EXIT_DONE: inactivate) and 14777 (delete_process), OTP-29.1.1.
-    pub fn erts_proc_exit_free(&self, esdp: &ErtsSchedulerData<T>, task: &mut T) {
+    pub fn erts_proc_exit_free(&self, esdp: &ErtsSchedulerData<T>, p_flags: &mut u32) {
         if self.proc_state().load(Ordering::Relaxed) & psflg::FREE == 0 {
             erts_cancel_proc_timer::<T>(&self.rtimer);
             self.begin_exit(esdp, || {});
@@ -7686,7 +7688,10 @@ impl<T: Task> Process<T> {
             .get()
             .expect("erts_continue_exit_process runs the current process");
         debug_assert!(std::ptr::eq::<Process<T>>(&**current, self));
-        self.run_state().exit_done(current);
+        let state = self.run_state().exit_done(current);
+        if state & (psflg::DIRTY_RUNNING | psflg::DIRTY_RUNNING_SYS) != 0 {
+            *p_flags |= arinsal_term::pflags::F_DELAYED_DEL_PROC;
+        }
         // Port of erts/emulator/beam/erl_process.c:14762-14766 (ERTS_CONTINUE_EXIT_DONE:
         // erts_schedule_thr_prgr_later_cleanup_op(erts_proc_dec_refc, &p->common, ...)),
         // OTP-29.1.1: the reference the process table held until begin_exit is released
@@ -7699,9 +7704,6 @@ impl<T: Task> Process<T> {
             self.release.get(),
             std::mem::size_of::<Process<T>>(),
         );
-        if task.p_flags() & arinsal_term::pflags::F_DELAYED_DEL_PROC == 0 {
-            task.delete_process();
-        }
     }
 }
 
@@ -12107,7 +12109,7 @@ mod proxy_requeue_tests {
                         return if runs.fetch_add(1, Ordering::AcqRel) == 0 {
                         } else {
                             {
-                                ctx.erts_proc_exit_free(this);
+                                ctx.erts_proc_exit_free(&mut 0);
                             }
                         };
                     }
@@ -12118,7 +12120,7 @@ mod proxy_requeue_tests {
                         } else {
                             // The message is never consumed, so leave for good on the second run.
                             return {
-                                ctx.erts_proc_exit_free(this);
+                                ctx.erts_proc_exit_free(&mut 0);
                             };
                         }
                     }
@@ -13218,22 +13220,25 @@ fn erts_schedule<T: Task>(
                     erts_sched_chk_cpu_bind_flag(esdp);
                 }
             }
-            // Port of erts/emulator/beam/erl_process.c:9857-9866 (`leader_update =
-            // erts_thr_progress_update(...); aux_work = read(ssi->aux_work); if (aux_work |
-            // leader_update) { erts_runq_unlock; leader_update; handle_aux_work; erts_runq_lock
-            // }`), OTP-29.1.1.
-            thr_progress::scheduler_progress(managed_thread, &mut rq);
+            // Port of erts/emulator/beam/erl_process.c:9857-9866 (erts_schedule), OTP-29.1.1.
+            // Leader work can block for thread progress. It and auxiliary work share one
+            // unlocked interval, with the auxiliary flags read before either runs.
+            let leader_update = managed_thread.update();
             let aux_work = esdp.ssi.aux_work.load(Ordering::Acquire);
-            if aux_work != 0 {
+            if leader_update || aux_work != 0 {
                 rq.unlock();
-                // erl_process.c:9864 discards the result before selecting runnable work.
-                let _ = inner.handle_aux_work(
-                    Some(esdp),
-                    &esdp.aux_work_data,
-                    managed_thread,
-                    aux_work,
-                    false,
-                );
+                if leader_update {
+                    managed_thread.leader_update();
+                }
+                if aux_work != 0 {
+                    let _ = inner.handle_aux_work(
+                        Some(esdp),
+                        &esdp.aux_work_data,
+                        managed_thread,
+                        aux_work,
+                        false,
+                    );
+                }
                 rq.lock();
             }
             // erl_process.c:9871 (`flags = ERTS_RUNQ_FLGS_GET_NOB(rq)`) and :9881
@@ -13501,7 +13506,7 @@ fn suspend_scheduler<T: Task>(
             // (aux_work && erts_thr_progress_update(tpd)) erts_thr_progress_leader_update(tpd)`),
             // OTP-29.1.1.
             if aux_work != 0 {
-                thr_progress::scheduler_progress(managed_thread, rq);
+                thr_progress::scheduler_progress(managed_thread);
             }
         }
         if evacuate {
@@ -13637,7 +13642,7 @@ fn scheduler_wait<T: Task>(
                 true,
             );
             if aux_work != 0 {
-                thr_progress::scheduler_progress(managed_thread, rq);
+                thr_progress::scheduler_progress(managed_thread);
             }
         }
 
@@ -14021,7 +14026,7 @@ fn aux_thread_loop<T: Task>(inner: Arc<Inner<T>>, tid: usize, id: usize) -> ! {
             }
             aux_work = inner.handle_aux_work(None, &aux_work_data, &managed, aux_work, true);
             if aux_work != 0 {
-                thr_progress::scheduler_progress(&managed, &mut ());
+                thr_progress::scheduler_progress(&managed);
             }
         }
         if inner.stopped.load(Ordering::Acquire) {
@@ -14598,7 +14603,7 @@ mod worker_drop_tests {
                     Some(slot) => {
                         drop(slot.lock().unwrap().take());
                         {
-                            ctx.erts_proc_exit_free(this);
+                            ctx.erts_proc_exit_free(&mut 0);
                         }
                     }
                     None => {

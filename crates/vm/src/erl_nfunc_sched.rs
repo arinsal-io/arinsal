@@ -87,9 +87,9 @@ pub(crate) fn erts_new_proc_nfunc(c_p: &mut Process, argc: usize) -> &mut Native
 }
 
 /// Port of erts/emulator/beam/erl_nfunc_sched.c (erts_destroy_nfunc), OTP-29.1.1.
-pub(crate) fn erts_destroy_nfunc(p: &mut Process) {
+pub(crate) fn erts_destroy_nfunc(psd: &mut AtomicPtr<ErtsPSD>) {
     let nep = crate::proc_create::raw::erts_psd_set::<NativeFuncBox>(
-        &mut p.psd,
+        psd,
         crate::proc_create::raw::ERTS_PSD_NFUNC_TRAP_WRAPPER,
         None,
     );
@@ -232,12 +232,14 @@ pub(crate) fn i_is_call_bif(psd: &AtomicPtr<ErtsPSD>, i: usize) -> bool {
 
 /// The MFA of the trampoline `c_p->i` is at, when the process is about to run a scheduled
 /// wrapper call (`call_nif` or `call_bif`).
-pub(crate) fn trampoline_mfa(p: &Process) -> Option<(&'static str, &'static str, u32)> {
-    let i = p.heap.abi.i as usize;
-    if !i_is_call_nif(&p.psd, i) && !i_is_call_bif(&p.psd, i) {
+pub(crate) fn trampoline_mfa(
+    psd: &AtomicPtr<ErtsPSD>,
+    i: usize,
+) -> Option<(&'static str, &'static str, u32)> {
+    if !i_is_call_nif(psd, i) && !i_is_call_bif(psd, i) {
         return None;
     }
-    let mfa = &nfunc_trap_wrapper(&p.psd)?.get().trampoline.info.mfa;
+    let mfa = &nfunc_trap_wrapper(psd)?.get().trampoline.info.mfa;
     let atoms = arinsal_term::global_atoms();
     let module = atoms.text(crate::native_hooks::from_raw(mfa.module).as_atom()?)?;
     let function = atoms.text(crate::native_hooks::from_raw(mfa.function).as_atom()?)?;

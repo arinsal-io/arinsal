@@ -4,7 +4,7 @@
     "a64": 13,
     "alloc": 148,
     "args": 0,
-    "arith": 33,
+    "arith": 32,
     "beam": 0,
     "beamasm": 294,
     "beamjit": 3,
@@ -33,10 +33,10 @@
     "re": 18,
     "sched": 348,
     "spec": 0,
-    "term": 489,
+    "term": 514,
     "term_test_symbols": 6,
     "thr_progress": 74,
-    "vm": 798,
+    "vm": 837,
     "x64": 15,
     "zlib-sys": 3
   }

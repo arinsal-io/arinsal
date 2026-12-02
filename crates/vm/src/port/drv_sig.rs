@@ -807,7 +807,7 @@ pub(super) fn unlink(
         Ok(imm) => {
             port_unlink(handle, operation);
             drop(imm);
-            crate::natives::bif::bump_reds(process, REDS_UNLINK);
+            crate::natives::bif::bump_reds(&mut process.heap.abi.fcalls, &process.psd, REDS_UNLINK);
         }
         Err(ImmFail::InvalidPort) => send_unlink_ack(handle, operation),
         Err(_) => {
@@ -828,17 +828,18 @@ pub(super) fn unlink(
 /// Complete a port-originated unlink, immediately or from the port task queue.
 // Port of erts/emulator/beam/io.c (erts_port_unlink_ack, port_sig_unlink_ack), OTP-29.1.1.
 pub(super) fn unlink_ack(
-    process: &mut Process,
+    psd: &std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
+    fcalls: &mut i32,
     handle: &Arc<PortHandle>,
     drv: &DriverPort,
     operation: UnlinkOp,
 ) {
-    let reductions_left = process.heap.abi.fcalls.max(0) as u32;
+    let reductions_left = (*fcalls).max(0) as u32;
     match drv.try_imm_call(SFLGS_DEAD, 0, true, "unlink", reductions_left) {
         Ok(imm) => {
             port_unlink_ack(handle, operation);
             drop(imm);
-            crate::natives::bif::bump_reds(process, REDS_UNLINK_ACK);
+            crate::natives::bif::bump_reds(fcalls, psd, REDS_UNLINK_ACK);
         }
         Err(ImmFail::InvalidPort) => drop(operation),
         Err(_) => {

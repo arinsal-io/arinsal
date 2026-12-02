@@ -610,11 +610,6 @@ pub(crate) fn atom_hash(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Low 32 bits of [`atom_hash`], which is what `make_hash2` returns for an atom.
-pub(crate) fn otp_atom_hash(text: &str) -> u32 {
-    atom_hash(text.as_bytes()) as u32
-}
-
 fn latin1_to_utf8(src: &[u8]) -> Cow<'_, [u8]> {
     // Port of atom.c:193 (latin1_to_utf8).
     let Some(first) = src.iter().position(|byte| byte & 0x80 != 0) else {

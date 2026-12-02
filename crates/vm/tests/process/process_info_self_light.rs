@@ -180,7 +180,17 @@ scenario(39) ->
     {{dictionary, missing_key}, undefined} = lists:last(Result),
     47 = length(Result),
     erase(spill_key),
-    true.
+    true;
+scenario(40) ->
+    P = self(),
+    Empty = process_info(P, message_queue_len),
+    P ! queued,
+    Queued = process_info(P, message_queue_len),
+    process_flag(sensitive, true),
+    Hidden = process_info(P, [message_queue_len, messages, message_queue_len]),
+    StillQueued = process_info(P, message_queue_len),
+    receive queued -> ok end,
+    {Empty, Queued, Hidden, StillQueued, process_info(P, message_queue_len)}.
 
 idle() -> spawn(fun idle_loop/0).
 idle_loop() -> receive stop -> ok end.
@@ -251,6 +261,12 @@ fn process_info_self_items_match_otp_29() {
 #[test]
 fn process_info_setup_spill_matches_otp_29() {
     let mismatches = run_scenarios(&[39]);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+fn process_info_self_message_queue_len_matches_otp_29() {
+    let mismatches = run_scenarios(&[40]);
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 

@@ -110,7 +110,7 @@ impl Task for Process {
             );
             let exiting = state & (psflg::EXITING | psflg::FREE) != 0;
             let dirty = ctx.scheduler_type().is_dirty();
-            crate::proc_create::raw::receive_timeout_schedule_in(c_p);
+            crate::proc_create::raw::receive_timeout_schedule_in(c_p, state);
             // Port of erts/emulator/beam/erl_process.c:10183 and 10435, OTP-29.1.1:
             // schedule-in charges local reds until a slice is ready to enter process_main.
             let context_reds = reds as i32;
@@ -295,28 +295,7 @@ impl Task for Process {
     // off-heap list, message queue, dictionary and the link and monitor state are freed by
     // the exiting scheduler, not when the last reference to the struct goes.
     fn delete_process(&mut self) {
-        // erts_proc_sig_cleanup_queues frees pending messages before PSD and heap state.
-        self.inbox = MessageQueue::default();
-        self.sig_cont_mut().clear();
-        // Port of erl_process.c:13415-13461 (delete_process): PSD data precedes off-heap and
-        // heap cleanup; nfunc cleanup runs while its wrapper is still in the PSD.
-        crate::trace::clear_save_calls(self);
-        crate::erl_nfunc_sched::erts_destroy_nfunc(self);
-        crate::proc_create::raw::destroy_psd(&mut self.psd);
-        self.heap.clear_for_exit_with_messages(&mut self.inbox);
-        // The probe keeps a reference to this process; holding it past exit leaks the struct.
-        self.set_signal_probe(None);
-        self.dictionary = None;
-        // Port of erl_process.c:13475 (delete_process sets `p->fvalue = NIL`).
-        self.heap.abi.exc.fvalue = arinsal_term::Term::NIL.tagged_word();
-        self.set_exit_cont(None);
-        self.seq_trace_token = None;
-        self.persistent_get_all = None;
-        self.dirty_sys_tasks = Vec::new();
-        self.parent_external = None;
-        self.timer_pause = None;
-        // erts_unblock_release_literal_area is the last operation in delete_process.
-        self.unblock_literal_release();
+        crate::proc_create::raw::free_delayed_process(self);
     }
 }
 
@@ -346,41 +325,26 @@ impl Process {
     // ...) || p->u.terminate)`).
     #[cold]
     #[inline(never)]
-    fn trace_schedule_in(
-        process: &mut Process,
-        ctx: &mut RunCtx<'_, crate::Process>,
-        exiting: bool,
-    ) {
-        {
-            {
-                let pid = ctx.pid();
-                if exiting {
-                    let zero = [Term::small(0).expect("small zero")];
-                    crate::trace::emit(
-                        Some(&mut Vm {}),
-                        process,
-                        ctx,
-                        pid,
-                        crate::trace::EXITING,
-                        "in_exiting",
-                        &zero,
-                    );
-                } else {
-                    // The MFA tuple is built on the process heap, where erts' HAlloc never fails.
-                    let running = crate::trace::running_mfa(process, pid).unwrap_or(None);
-                    let running_fields = [running.unwrap_or(Term::small(0).expect("small zero"))];
-                    crate::trace::emit(
-                        Some(&mut Vm {}),
-                        process,
-                        ctx,
-                        pid,
-                        crate::trace::RUNNING,
-                        "in",
-                        &running_fields,
-                    );
-                }
-            }
-        }
+    fn trace_schedule_in(c_p: &mut CP<'_>, ctx: &mut RunCtx<'_, crate::Process>, exiting: bool) {
+        let zero = Term::small(0).expect("small zero");
+        let (class, name, mfa) = if exiting {
+            (crate::trace::EXITING, "in_exiting", zero)
+        } else {
+            (
+                crate::trace::RUNNING,
+                "in",
+                crate::trace::raw::running_mfa(c_p).unwrap_or(zero),
+            )
+        };
+        crate::trace::emit(
+            Some(&mut Vm {}),
+            c_p.task(),
+            ctx,
+            ctx.pid(),
+            class,
+            name,
+            &[mfa],
+        );
     }
 
     // Port of erts/emulator/beam/erl_process.c:10548-10570 (trace_schedule_out), OTP-29.1.1: a
@@ -391,42 +355,26 @@ impl Process {
     // ...))`).
     #[cold]
     #[inline(never)]
-    fn trace_schedule_out(
-        process: &mut Process,
-        ctx: &mut RunCtx<'_, crate::Process>,
-        exiting: bool,
-    ) {
-        {
-            {
-                let pid = ctx.pid();
-                if exiting {
-                    let zero = [Term::small(0).expect("small zero")];
-                    crate::trace::emit(
-                        Some(&mut Vm {}),
-                        process,
-                        ctx,
-                        pid,
-                        crate::trace::EXITING,
-                        "out_exiting",
-                        &zero,
-                    );
-                } else {
-                    // erl_trace.c:752-760 (trace_sched_session): no current function is reported
-                    // as 0.
-                    let running = crate::trace::running_mfa(process, pid).unwrap_or(None);
-                    let running_fields = [running.unwrap_or(Term::small(0).expect("small zero"))];
-                    crate::trace::emit(
-                        Some(&mut Vm {}),
-                        process,
-                        ctx,
-                        pid,
-                        crate::trace::RUNNING,
-                        "out",
-                        &running_fields,
-                    );
-                }
-            }
-        }
+    fn trace_schedule_out(c_p: &mut CP<'_>, ctx: &mut RunCtx<'_, crate::Process>, exiting: bool) {
+        let zero = Term::small(0).expect("small zero");
+        let (class, name, mfa) = if exiting {
+            (crate::trace::EXITING, "out_exiting", zero)
+        } else {
+            (
+                crate::trace::RUNNING,
+                "out",
+                crate::trace::raw::running_mfa(c_p).unwrap_or(zero),
+            )
+        };
+        crate::trace::emit(
+            Some(&mut Vm {}),
+            c_p.task(),
+            ctx,
+            ctx.pid(),
+            class,
+            name,
+            &[mfa],
+        );
     }
 
     /// Terminates the process with the exception `error` found no catch for: `{Value,
@@ -466,7 +414,7 @@ fn trace_schedule_in_procs(
         crate::trace::RUNNING
     };
     if crate::trace::is_traced_word(trace_flags, event_flag) {
-        Process::trace_schedule_in(c_p.task(), ctx, exiting);
+        Process::trace_schedule_in(c_p, ctx, exiting);
     }
     if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::CALL) {
         crate::proc_create::raw::schedule_time_break(c_p, ctx.pid(), false);
@@ -519,7 +467,7 @@ fn trace_schedule_out_procs(
             crate::trace::RUNNING
         };
         if crate::trace::is_traced_word(ctx.erts_trace_flags(), event_flag) {
-            Process::trace_schedule_out(c_p.task(), ctx, exiting);
+            Process::trace_schedule_out(c_p, ctx, exiting);
         }
     }
 }

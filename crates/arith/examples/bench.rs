@@ -54,6 +54,7 @@ fn term(digits: &[u64], heap: &mut VecHeap) -> Term {
 }
 
 fn main() {
+    arinsal_alloc::typed::configure(1, 0).expect("start emulator allocators");
     let mut inputs = VecHeap::new();
     let a = term(&power_of_two(1000), &mut inputs);
     let b = term(&power_of_three(700), &mut inputs);

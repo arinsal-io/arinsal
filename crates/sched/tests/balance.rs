@@ -32,7 +32,7 @@ impl Task for Busy {
             let this = c_p.task();
             if this.stop.load(Ordering::Relaxed) {
                 return {
-                    ctx.erts_proc_exit_free(this);
+                    ctx.erts_proc_exit_free(&mut 0);
                 };
             }
             this.runs.fetch_add(1, Ordering::Relaxed);

@@ -7,6 +7,11 @@ const SOURCE: &str = r#"
 peer() ->
     receive
         {ping, From} -> From ! pong, peer();
+        {link_peers, From, Peers} ->
+            [true = link(Peer) || Peer <- Peers],
+            true = link(From, [priority]),
+            From ! linked,
+            peer();
         stop -> ok
     end.
 
@@ -66,10 +71,22 @@ run() ->
     [true = unlink(Peer) || Peer <- Peers],
     [sync(Peer) || Peer <- Peers],
     TreeUnlinked = [both(P, Peer) || Peer <- Peers],
+    Receiver = spawn(link_state_diff, peer, []),
+    Receiver ! {link_peers, P, Peers},
+    receive linked -> ok after 2000 -> erlang:error(link_timeout) end,
+    ReceiverLinked = both(P, Receiver),
+    {priority_messages, ReceiverPriority} = process_info(Receiver, priority_messages),
+    true = unlink(Receiver),
+    sync(Receiver),
+    ReceiverUnlinked = both(P, Receiver),
+    {priority_messages, ReceiverNoPriority} = process_info(Receiver, priority_messages),
+    Remaining = [both(Receiver, Peer) || Peer <- Peers],
+    Receiver ! stop,
     [Peer ! stop || Peer <- Peers],
     {Twice, lists:member(T, I1), Relinked, HasPriority, Unlinked, NoPriority,
      lists:member(T, I2), Flapped,
-     NoProcError, NoProc, TreeLinked, TreeUnlinked}.
+     NoProcError, NoProc, TreeLinked, TreeUnlinked,
+     ReceiverLinked, ReceiverPriority, ReceiverUnlinked, ReceiverNoPriority, Remaining}.
 "#;
 
 #[test]

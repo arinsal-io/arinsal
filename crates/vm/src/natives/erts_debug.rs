@@ -504,18 +504,14 @@ pub(crate) fn erts_chk_sys_mon_long_msgq_on(
 // Port of erts/emulator/beam/erl_proc_sig_queue.h:1987-1994 (erts_chk_sys_mon_long_msgq_off),
 // OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn erts_chk_sys_mon_long_msgq_off(
-    psd: &mut AtomicPtr<ErtsPSD>,
-    inbox: &mut MessageQueue,
-    runtime: &'static Runtime,
-    id: u64,
-) {
-    if inbox.flags() & FS_MON_MSGQ_LEN_LOW != 0
-        && inbox.len() as i64
+pub(crate) fn erts_chk_sys_mon_long_msgq_off(process: &mut Process) {
+    let qs = &process.heap.abi.sig_qs;
+    if qs.flags & FS_MON_MSGQ_LEN_LOW != 0
+        && qs.mq_len as i64
             <= crate::raw::erl_process_ffi::erts_system_monitor_long_msgq_off
                 .load(Ordering::Relaxed)
     {
-        monitor_long_msgq_off(psd, inbox, runtime, id);
+        monitor_long_msgq_off(process);
     }
 }
 
@@ -672,14 +668,13 @@ fn monitor_long_msgq_on(
 // Port of erts/emulator/beam/erl_trace.c:1904-1928 (monitor_long_msgq_off), OTP-29.1.1.
 #[cold]
 #[inline(never)]
-fn monitor_long_msgq_off(
-    psd: &mut AtomicPtr<ErtsPSD>,
-    inbox: &mut MessageQueue,
-    runtime: &'static Runtime,
-    id: u64,
-) {
-    let len = inbox.len() as u64;
-    let flags = inbox.flags_mut();
+fn monitor_long_msgq_off(process: &mut Process) {
+    let psd = &mut process.psd;
+    let runtime = process.runtime;
+    let id = process.heap.abi.self_pid;
+    let qs = &mut process.heap.abi.sig_qs;
+    let len = qs.mq_len as u64;
+    let flags = &mut qs.flags;
     for state in monitor_states(runtime) {
         if !get_msgq_low_session(psd, *flags, state.key) {
             // The upper limit of this session is not reached.

@@ -170,12 +170,12 @@ impl Task for ReentrantTimerTask {
             let this = c_p.task();
             let Some(scheduler) = this.scheduler.get().and_then(Weak::upgrade) else {
                 return {
-                    ctx.erts_proc_exit_free(this);
+                    ctx.erts_proc_exit_free(&mut 0);
                 };
             };
             let Ok(timer) = scheduler.start_timer(ctx.pid(), 60_000, 1) else {
                 return {
-                    ctx.erts_proc_exit_free(this);
+                    ctx.erts_proc_exit_free(&mut 0);
                 };
             };
             // The owner accesses its own wheel at once (access_sched_local_btm).
@@ -186,7 +186,7 @@ impl Task for ReentrantTimerTask {
             let after_cancel = arinsal_sched::erts_access_sched_local_btm(esdp, refn, false);
             let _ = this.result.send((remaining, canceled, after_cancel));
             {
-                ctx.erts_proc_exit_free(this);
+                ctx.erts_proc_exit_free(&mut 0);
             }
         })
     }
@@ -255,12 +255,12 @@ impl Task for CrossCancelTask {
             let this = c_p.task();
             let Some(scheduler) = this.scheduler.get().and_then(Weak::upgrade) else {
                 return {
-                    ctx.erts_proc_exit_free(this);
+                    ctx.erts_proc_exit_free(&mut 0);
                 };
             };
             let Ok(timer) = scheduler.start_timer(ctx.pid(), 60_000, 1) else {
                 return {
-                    ctx.erts_proc_exit_free(this);
+                    ctx.erts_proc_exit_free(&mut 0);
                 };
             };
             this.slots.lock().unwrap()[this.me] = Some(timer);
@@ -271,7 +271,7 @@ impl Task for CrossCancelTask {
                 }
                 if Instant::now() > deadline {
                     return {
-                        ctx.erts_proc_exit_free(this);
+                        ctx.erts_proc_exit_free(&mut 0);
                     };
                 }
                 thread::yield_now();
@@ -288,7 +288,7 @@ impl Task for CrossCancelTask {
             request_timer_access::<CrossCancelTask>(other, true, cancel_reply);
             let _ = canceled.send((me, true, cancel_answer));
             {
-                ctx.erts_proc_exit_free(this);
+                ctx.erts_proc_exit_free(&mut 0);
             }
         })
     }
@@ -367,7 +367,7 @@ impl Task for Victim {
                 assert!(ctx.cancel_target_timers(ctx.pid(), &mut reds, &mut yield_state));
                 this.done.send(()).unwrap();
                 return {
-                    ctx.erts_proc_exit_free(this);
+                    ctx.erts_proc_exit_free(&mut 0);
                 };
             }
             {
@@ -401,7 +401,11 @@ fn exit_cancels_target_timers_on_every_wheel() {
     let remote = on_scheduler(&scheduler, other, move |scheduler| {
         scheduler.start_timer(pid, 60_000, 2).unwrap()
     });
-    assert_ne!((own >> 48), (remote >> 48));
+    assert_eq!(
+        (own >> 48) != (remote >> 48),
+        true,
+        "timer IDs {own:#x} and {remote:#x} must name different schedulers"
+    );
     assert!(read_timer(&scheduler, own).is_some());
     assert!(read_timer(&scheduler, remote).is_some());
     scheduler.send(pid, pid, 0).unwrap();

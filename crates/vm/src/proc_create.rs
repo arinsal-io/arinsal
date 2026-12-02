@@ -169,30 +169,6 @@ impl Process {
     pub fn set_reds_in(&mut self, reds: i32) {
         self.heap.abi.def_arg_reg[5] = raw::reds_in_word(reds);
     }
-
-    /// Run `f` with a copy of `arg_reg[..live]` as its root array and store the result back:
-    /// erts passes `p->arg_reg` itself to `erts_garbage_collect`, which a Rust `&mut self`
-    /// borrow cannot alias.
-    // Port of erts/emulator/beam/erl_gc.c (garbage_collect with `p->arg_reg`, `p->arity`),
-    // OTP-29.1.1.
-    pub(crate) fn with_arg_reg_roots<R>(
-        &mut self,
-        live: usize,
-        f: impl FnOnce(&mut Self, &mut [Term]) -> R,
-    ) -> R {
-        let mut def = [Term::NIL; DEF_ARG_REG];
-        let mut long;
-        let roots: &mut [Term] = if live <= DEF_ARG_REG {
-            def[..live].copy_from_slice(&self.arg_reg()[..live]);
-            &mut def[..live]
-        } else {
-            long = self.arg_reg()[..live].to_vec();
-            &mut long[..]
-        };
-        let result = f(self, roots);
-        self.arg_reg_mut()[..live].copy_from_slice(roots);
-        result
-    }
 }
 
 /// One future schedulable process, with private registers and heap.
@@ -241,13 +217,6 @@ pub struct Process {
     /// Native continuation to install after an interpreted external call returns.
     pub(crate) native_resume_after_call: Option<usize>,
     pub(crate) inbox: process::MessageQueue,
-    pub(crate) receive_timeout_pos: Option<u64>,
-    /// `def_arg_reg[0]` of a receive with a timer: where the process continues when it is
-    /// scheduled in timed out: a native code address, 0 when unset.
-    pub(crate) receive_timeout_next: usize,
-    /// `F_TIMO` for `wait_timeout infinity`: the wait is initialised, so a wakeup must not
-    /// re-read the operand (erts/emulator/beam/emu/msg_instrs.tab, wait.src).
-    pub(crate) receive_infinity: bool,
     /// `ERTS_P_LINKS(p)`: links are embedded in the process block in erts.
     pub(crate) links: LinkTree,
     /// `ERTS_P_MONITORS(p)`: origin monitor tree embedded in the process block in erts.
@@ -1246,9 +1215,6 @@ impl Process {
             native_call_pc: 0,
             native_resume_after_call: None,
             inbox: process::MessageQueue::default(),
-            receive_timeout_pos: None,
-            receive_timeout_next: 0,
-            receive_infinity: false,
             links: LinkTree::default(),
             monitors: MonitorTree::default(),
             lt_monitors: TargetMonitorList::default(),
@@ -1389,6 +1355,41 @@ pub(crate) enum ExitPhase {
 }
 
 #[cfg(test)]
+mod saved_register_tests {
+    use super::*;
+    use arinsal_term::TermBuilder;
+    use similar_asserts::assert_eq;
+
+    #[test]
+    fn garbage_collection_rewrites_inline_and_grown_saved_registers() {
+        let mut process = Process::new(crate::boot::test_runtime());
+        arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+        for live in [DEF_ARG_REG, DEF_ARG_REG + 1, 1] {
+            let values: Vec<_> = (0..live)
+                .map(|index| {
+                    let value = Term::small(index as i64).unwrap();
+                    TermBuilder::new(&mut process.heap).tuple2(value, value)
+                })
+                .collect();
+            process.set_arity_arg_reg(live);
+            process.copy_out_registers(&values);
+            process.heap.request_full_sweep();
+            let stats = raw::collect_arg_reg(&mut process, live);
+            assert_eq!(stats.major_collections, 1);
+            let roots = process.arg_reg();
+            for (index, (&root, &previous)) in roots.iter().zip(&values).enumerate() {
+                assert!(root.tagged_word() != previous.tagged_word());
+                let expected = Term::small(index as i64).unwrap();
+                assert_eq!(
+                    arinsal_term::erl_term::tuple_pair(root),
+                    Some((expected, expected))
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod procdict_tests {
     use super::ProcDict;
 
@@ -1508,14 +1509,6 @@ mod layout_report {
             size_of_val(&process.native_resume_after_call)
         );
         eprintln!("  Process.inbox {}", size_of_val(&process.inbox));
-        eprintln!(
-            "  Process.receive_timeout_pos {}",
-            size_of_val(&process.receive_timeout_pos)
-        );
-        eprintln!(
-            "  Process.receive_infinity {}",
-            size_of_val(&process.receive_infinity)
-        );
         eprintln!(
             "  Process.group_leader {}",
             size_of_val(&process.group_leader)

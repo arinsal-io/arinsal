@@ -84,18 +84,6 @@ fn mixed_plus(process: &mut Process, arg1: Term, arg2: Term) -> u64 {
     })
 }
 
-fn mixed_times(process: &mut Process, arg1: Term, arg2: Term) -> u64 {
-    let (result, charge) =
-        arinsal_arith::mul_with_charge(arg1, arg2, &mut FragmentOnlyHeap(&mut process.heap));
-    process.heap.abi.fcalls = process
-        .heap
-        .abi
-        .fcalls
-        .saturating_sub(charge.min(i32::MAX as u32) as i32)
-        .max(0);
-    finish(process, result)
-}
-
 fn is_integer(term: Term) -> bool {
     term.as_small().is_some() || term.bignum_digit_count().is_some()
 }
@@ -141,7 +129,21 @@ pub extern "C" fn erts_mixed_times(c_p: *mut ProcessHeader, arg1: u64, arg2: u64
         crate::native_hooks::from_raw(arg1),
         crate::native_hooks::from_raw(arg2),
     );
-    mixed_times(process, arg1, arg2)
+    let (result, charge) = arinsal_arith::mul_with_charge(arg1, arg2, &mut process.heap);
+    // Port of erts/emulator/beam/erl_arith.c:74-85 (bump_reds_quadratic), OTP-29.1.1.
+    if charge != 0 && !process.heap.abi.htop.is_null() {
+        process.heap.abi.fcalls = (process.heap.abi.fcalls - charge as i32).max(0);
+    }
+    match result {
+        Ok(value) => value.tagged_word(),
+        Err(error) => {
+            process.heap.abi.exc.freason = match error {
+                ArithError::SystemLimit => exc::EXC_SYSTEM_LIMIT,
+                ArithError::Badarith | ArithError::Badarg => exc::EXC_BADARITH,
+            };
+            Term::NON_VALUE.tagged_word()
+        }
+    }
 }
 
 /// `Eterm erts_mixed_div(Process *, Eterm, Eterm)`.
@@ -340,13 +342,12 @@ pub extern "C" fn erts_mul_add(
             .max(0);
         return finish(process, result);
     }
-    let product = mixed_times(process, arg1, arg2);
+    let product = erts_mixed_times(c_p, arg1.tagged_word(), arg2.tagged_word());
     crate::raw::beam_common_ffi::write_word(product_out, product);
     if product == Term::NON_VALUE.tagged_word() {
         return product;
     }
-    let product = crate::native_hooks::from_raw(product);
-    mixed_plus(process, product, arg3)
+    erts_mixed_plus(c_p, product, arg3.tagged_word())
 }
 
 #[cfg(test)]

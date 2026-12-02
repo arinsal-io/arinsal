@@ -24,6 +24,15 @@ pub(crate) fn copy_bits(
     unsafe { copy_binary_to_buffer(target.as_mut_ptr(), target_bit, source, source_bit, bits) };
 }
 
+/// `is_bitstring` and `ERTS_GET_BITSTRING` while walking the process's input iolist.
+// Port of erts/emulator/beam/erl_iolist.c:176-180 and :213-217, OTP-29.1.1.
+#[inline(always)]
+pub(super) fn get_bitstring(obj: Term, start: &mut usize, size: &mut usize) -> bool {
+    // SAFETY: obj is a live Erlang argument or one of its list cells' terms. Volatile
+    // bitstrings are private to the process running this BIF.
+    unsafe { arinsal_term::raw::get_bitstring(obj, start, size) }
+}
+
 /// `generic_iolist_copy(copy_state, VecThreshold, Unit, 0, 1)`.
 #[inline(always)]
 pub(super) fn generic_iolist_copy<const UNIT: usize>(
@@ -59,8 +68,9 @@ pub(super) fn generic_iolist_copy<const UNIT: usize>(
             IolistAction::Ok
         }
         Some(obj) => {
+            iolist.yield_pass(process, obj);
             estack.save(&mut iolist.estack);
-            iolist.yield_pass(process, obj)
+            IolistAction::Yield
         }
     }
 }
@@ -71,10 +81,10 @@ fn copy_pass<const UNIT: usize>(
     copy: &mut CopyState,
     process: &mut crate::Process,
     threshold: usize,
-    init: i64,
+    init: i32,
     start: Term,
     estack: &mut ErtsEStack<'_, Term, 16>,
-) -> (Option<Term>, i64) {
+) -> (Option<Term>, i32) {
     let CopyState {
         vec,
         from,
@@ -194,7 +204,7 @@ fn copy_bitstring(
     base: *mut u8,
     to_offset: &mut usize,
     source: BinRef<'_>,
-    yield_count: &mut i64,
+    yield_count: &mut i32,
 ) -> bool {
     let (bytes, offset, size) = if from.base == 0 {
         (source.window(), source.start_bit(), source.bit_len())
@@ -224,6 +234,6 @@ fn copy_bitstring(
         *yield_count = 0;
         return true;
     }
-    *yield_count -= (copy_size / COPY_BITS_PER_YIELD) as i64;
+    *yield_count -= (copy_size / COPY_BITS_PER_YIELD) as i32;
     false
 }
