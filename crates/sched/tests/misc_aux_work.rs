@@ -2,8 +2,9 @@ use arinsal_term_test_symbols as _;
 pub mod common;
 
 use arinsal_sched::{
-    Config, DirtyJob, DirtyKind, ErtsMiscAuxWorkArgument, Priority, Scheduler, Task,
-    erts_get_scheduler_id, erts_schedule_misc_aux_work,
+    Config, DirtyJob, DirtyKind, ErtsMiscAuxWorkArgument, Priority, Scheduler, SchedulerType, Task,
+    erts_get_scheduler_data, erts_get_scheduler_id, erts_proc_sched_data_ref,
+    erts_schedule_misc_aux_work,
 };
 use similar_asserts::assert_eq;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -51,12 +52,16 @@ impl Task for Probe {
 
     fn run(
         c_p: &mut arinsal_sched::CP<'_, Self>,
-        _esdp: &arinsal_sched::ErtsSchedulerData<Self>,
+        esdp: &arinsal_sched::ErtsSchedulerData<Self>,
         _budget: u32,
         _calls: &mut u32,
     ) {
         let (schedule_dirty, exit) = {
             let task = c_p.task();
+            assert_eq!(
+                erts_get_scheduler_data::<Probe, _>(|current| std::ptr::eq(esdp, current)),
+                Some(true)
+            );
             if !task.normal_started {
                 task.normal_started = true;
                 task.normal_id.send(erts_get_scheduler_id()).unwrap();
@@ -92,12 +97,20 @@ impl Task for Probe {
         c_p.state()
             .fetch_and(!arinsal_sched::psflg::DIRTY_CPU_PROC, Ordering::SeqCst);
         let task = c_p.task();
+        assert_eq!(
+            erts_proc_sched_data_ref(task, |esdp| esdp.scheduler_type()),
+            Some(SchedulerType::DirtyCpu)
+        );
         assert!(!task.dirty_job_taken);
         task.dirty_job_taken = true;
         let dirty_id = task.dirty_id.clone();
         let count = Arc::clone(&task.count);
         let reports = task.reports.clone();
         Box::new(move || {
+            assert_eq!(
+                erts_get_scheduler_data::<Probe, _>(|esdp| esdp.scheduler_type()),
+                Some(SchedulerType::DirtyCpu)
+            );
             dirty_id.send(erts_get_scheduler_id()).unwrap();
             erts_schedule_misc_aux_work(
                 2,

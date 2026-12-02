@@ -3,8 +3,8 @@
 //! Port of erts/emulator/beam/erl_bif_unique.c and erl_bif_unique.h, OTP-29.1.1.
 
 use std::cell::Cell;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Once, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Low 18 bits of a reference number (`REF_MASK` in `erl_term.h`).
@@ -178,19 +178,28 @@ struct UniqueLayout {
 static LAYOUT_BITS: AtomicU64 = AtomicU64::new(5);
 static NORMAL_SCHEDULERS: AtomicU64 = AtomicU64::new(1);
 
-/// Set the scheduler-count width used to interleave scheduler IDs and unique counters.
+/// Set the node's scheduler counts at startup, before starting its scheduler threads.
 // Port of erts/emulator/beam/erl_bif_unique.c (`init_unique_integer`), OTP-29.1.1.
 pub fn init_unique_scheduler_count(normal: u32, dirty_cpu: u32, dirty_io: u32) {
-    NORMAL_SCHEDULERS.store(u64::from(normal.max(1)), Ordering::Relaxed);
-    let max = u64::from(normal)
-        .saturating_add(u64::from(dirty_cpu))
-        .saturating_add(u64::from(dirty_io))
-        .max(1);
-    LAYOUT_BITS.store(u64::from(max.ilog2() + 1), Ordering::Relaxed);
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        NORMAL_SCHEDULERS.store(u64::from(normal.max(1)), Ordering::Relaxed);
+        let max = u64::from(normal)
+            .saturating_add(u64::from(dirty_cpu))
+            .saturating_add(u64::from(dirty_io))
+            .max(1);
+        LAYOUT_BITS.store(u64::from(max.ilog2() + 1), Ordering::Relaxed);
+    });
+    assert_eq!(
+        normal.max(1),
+        normal_scheduler_count(),
+        "configured scheduler count is fixed at startup"
+    );
 }
 
 /// Configured normal scheduler count used to number dirty schedulers.
 // Port of erts/emulator/beam/erl_bif_unique.c (`init_unique_integer`), OTP-29.1.1.
+#[inline]
 pub fn normal_scheduler_count() -> u32 {
     NORMAL_SCHEDULERS.load(Ordering::Relaxed) as u32
 }

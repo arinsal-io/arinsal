@@ -798,11 +798,6 @@ impl MatchProgram {
         TermBuilder::new(dst).magic_ref(self.0.clone())
     }
 
-    pub(crate) fn matches_reference(&self, term: Term) -> bool {
-        term.magic_owner()
-            .is_some_and(|owner| MagicBin::ptr_eq(&owner, &self.0))
-    }
-
     /// Retain the compiled match program in a magic reference.
     // Port of erts/emulator/beam/erl_db_util.h (erts_db_get_match_prog_binary), OTP-29.1.1.
     pub fn from_reference(term: Term) -> Option<Self> {
@@ -991,12 +986,13 @@ impl MatchRunner<'_> {
 
     /// Consume the result before resetting the match pseudo-process heap.
     // Port of erts/emulator/beam/erl_db_util.c (db_prog_match, ERTS_PAM_TMP_RESULT), OTP-29.1.1.
-    pub(crate) fn run_temporary<R>(
+    pub(crate) fn run_temporary<R, C: MatchContext>(
         &mut self,
         object: Term,
+        context: &C,
         consume: impl FnOnce(Option<Term>) -> Result<R, EtsError>,
     ) -> Result<R, EtsError> {
-        let (outcome, state) = self.run_program(object, None, &EmptyContext);
+        let (outcome, state) = self.run_program(object, None, context);
         let result = outcome.and_then(consume);
         state.cleanup_match_pseudo_process();
         result

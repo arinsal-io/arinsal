@@ -132,30 +132,27 @@ fn bif_timer(process: &mut Process, args: &[Term], wrap: bool) -> Result<Term, V
         .or_else(|| crate::natives::raw::integer(time)?.to_i64())
         .ok_or_else(|| badarg_cause("time"))?;
     arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-        let probe = process.signal_probe().copied().ok_or_else(no_scheduler)?;
-        esdp.with_c_p(&probe, process, |process, ctx| {
-            let deadline = ctx
-                .parse_bif_timer_timeout(time, absolute)
-                .ok_or_else(|| badarg_cause("time"))?;
-            // setup_bif_timer: `is_not_internal_pid(rcvr) && is_not_atom(rcvr)`.
-            if Pid::from_term(receiver).is_none() && receiver.as_atom().is_none() {
-                return Err(badarg());
-            }
-            // erts_sched_make_ref_in_buffer(esdp, hp): the reference names the caller's scheduler.
-            let ref_words = esdp.erts_sched_make_ref_in_array();
-            let reference = Term::local_ref(
-                &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
-                ref_words,
-            );
-            // The timeout tuple is the timer's queued message, so expiry enqueues it as it is.
-            let message = if wrap {
-                raw::copy_timeout_tuple(reference, message)?
-            } else {
-                Message::copy_from_timer(message)?
-            };
-            ctx.setup_bif_timer(receiver, deadline, message, ref_words);
-            Ok(reference)
-        })
+        let c_p = process.signal_probe().copied().ok_or_else(no_scheduler)?;
+        let deadline = arinsal_sched::erts_parse_bif_timer_timeout(esdp, time, absolute)
+            .ok_or_else(|| badarg_cause("time"))?;
+        // setup_bif_timer: `is_not_internal_pid(rcvr) && is_not_atom(rcvr)`.
+        if Pid::from_term(receiver).is_none() && receiver.as_atom().is_none() {
+            return Err(badarg());
+        }
+        // erts_sched_make_ref_in_buffer(esdp, hp): allocate, then advance esdp->ref.
+        let mut ref_words = [0; 3];
+        let reference = Term::local_ref_with_process_heap(&mut process.heap, || {
+            ref_words = esdp.erts_sched_make_ref_in_array();
+            ref_words
+        });
+        // The timeout tuple is the timer's queued message, so expiry enqueues it as it is.
+        let message = if wrap {
+            raw::copy_timeout_tuple(reference, message)?
+        } else {
+            Message::copy_from_timer(message)?
+        };
+        arinsal_sched::erts_setup_bif_timer(&c_p, esdp, receiver, deadline, message, ref_words);
+        Ok(reference)
     })
     .ok_or_else(no_scheduler)?
 }
@@ -189,17 +186,20 @@ fn access_bif_timer(
     };
     // The sid and what this scheduler can answer at once: its own wheel, or a timer aimed
     // at the caller.
-    let found = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-        let probe = process.signal_probe().copied()?;
-        esdp.with_c_p(&probe, process, |_, ctx| {
-            let (sid, own) = ctx.bif_timer_sid(refn)?;
-            let time_left = if own {
-                Some(ctx.access_sched_local_btm(refn, cancel))
-            } else {
-                ctx.try_access_sched_remote_btm(refn, cancel)
-            };
-            Some((sid, time_left))
-        })
+    let found = arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
+        let sid = arinsal_sched::unique::erts_get_ref_numbers_thr_id(refn);
+        if !(1..=esdp.scheduler_count()).contains(&sid) {
+            return None;
+        }
+        let time_left = if sid == esdp.no() {
+            Some(arinsal_sched::erts_access_sched_local_btm(
+                esdp, refn, cancel,
+            ))
+        } else {
+            let c_p = process.signal_probe()?;
+            arinsal_sched::erts_try_access_sched_remote_btm(esdp, c_p, refn, cancel)
+        };
+        Some((sid, time_left))
     })
     .ok_or_else(no_scheduler)?;
     let Some((sid, time_left)) = found else {

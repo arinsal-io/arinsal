@@ -1079,25 +1079,31 @@ fn reply_sys_task(
     let Pending { id, from, op } = pending;
     match op {
         RemoteOp::Collect { request_id, .. } | RemoteOp::SystemTaskTest { request_id } => {
-            let esdp = ctx.scheduler_data();
             let sender = ctx.pid();
-            arinsal_sched::erts_proc_lookup_raw(esdp, from, |recipient| {
-                let id = request_id.term();
-                let id_words = arinsal_term::size_object(id);
-                let node =
-                    Message::alloc_message_fragment(sender.into(), id_words + 4, false, |heap| {
-                        let id = arinsal_term::copy_struct(id, heap, id_words)
-                            .expect("system task request id size");
-                        TermBuilder::new(heap).tuple3(
-                            tag,
-                            id,
-                            Term::atom(arinsal_term::atoms::TRUE),
-                        )
-                    });
-                let _ = arinsal_sched::erts_queue_message(esdp, recipient, sender, node);
-                1
+            arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
+                arinsal_sched::erts_proc_lookup_raw(esdp, from, |recipient| {
+                    let id = request_id.term();
+                    let id_words = arinsal_term::size_object(id);
+                    let node = Message::alloc_message_fragment(
+                        sender.into(),
+                        id_words + 4,
+                        false,
+                        |heap| {
+                            let id = arinsal_term::copy_struct(id, heap, id_words)
+                                .expect("system task request id size");
+                            TermBuilder::new(heap).tuple3(
+                                tag,
+                                id,
+                                Term::atom(arinsal_term::atoms::TRUE),
+                            )
+                        },
+                    );
+                    let _ = arinsal_sched::erts_queue_message(esdp, recipient, sender, node);
+                    1
+                })
+                .unwrap_or(0)
             })
-            .unwrap_or(0)
+            .expect("system task replies run on a scheduler")
         }
         RemoteOp::CopyLiteralArea { request, .. } => crate::natives::sys::reply_literal_area_copy(
             ctx,
@@ -1629,7 +1635,7 @@ pub(crate) fn trace_delivered(
     ]);
     let caller = ctx.pid();
     let refc = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(
-        ctx.scheduler_count().max(1),
+        ctx.esdp().scheduler_count().max(1),
     ));
     ctx.erts_schedule_multi_misc_aux_work(move |_| {
         if refc.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) != 1 {

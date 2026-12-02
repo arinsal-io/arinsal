@@ -115,12 +115,6 @@ fn boolean_term(value: bool) -> Term {
     })
 }
 
-/// A BIF that sends or traps was called without a scheduler context; the direct path never
-/// routes those, so this only guards the invariant.
-fn needs_context() -> VmError {
-    VmError::Unsupported("ETS BIF needs the scheduler context".into())
-}
-
 /// Initialize a table, link it on the caller's scheduler and owner lists, and publish its name.
 // Port of erts/emulator/beam/erl_db.c (ets_new_2), OTP-29.1.1.
 pub(crate) fn ets_new_2(
@@ -208,11 +202,6 @@ pub(crate) fn ets_new_2(
                                 )
                             }
                         };
-                        // Port of erl_db.c (ets_new_2) and erl_db_util.h (DB_LOCK_FREE),
-                        // OTP-29.1.1. One normal scheduler selects the unfine-locked table.
-                        if esdp.scheduler_count() == 1 {
-                            opts.write_concurrency = WriteConcurrency::Disabled;
-                        }
                     }
                     [key, value] if key.as_atom() == ETS_ATOMS.get("heir").copied() => {
                         heir = if *value == Term::atom(atoms::NONE) {
@@ -260,7 +249,8 @@ pub(crate) fn ets_new_2(
     let mut state = data.ets_all.borrow_mut();
     let refn = esdp.erts_sched_make_ref_in_array();
     let tid = RunCtx::with_current(esdp, |ctx| {
-        let tid = rt.ets.create_with_magic_ref_numbers(
+        let tid = crate::raw::ets::db_create_table(
+            &rt.ets,
             &data.ets_tables,
             &mut state.tab,
             opts,
@@ -450,13 +440,6 @@ pub(crate) fn err(heap: &mut ProcessHeap, error: EtsError) -> VmError {
         EtsError::Term(arinsal_term::TermError::SystemLimit) => system_limit(),
         EtsError::Term(_) => badarg(),
     }
-}
-
-pub(crate) enum ResolveFail {
-    /// Not an atom and not an ETS table reference.
-    BadType,
-    /// Atom or table reference that does not name a live table.
-    Missing,
 }
 
 /// Run `body` on the `ERTS_PSD_ETS_OWNED_TABLES` head of process `pid` (`c_p` or another
@@ -728,37 +711,6 @@ impl std::ops::DerefMut for TableGuard<'_> {
     }
 }
 
-// Port of erts/emulator/beam/erl_db.c (db_lock read/write modes), OTP-29.1.1.
-pub(crate) fn table_guard<'a>(
-    registry: &'a arinsal_ets::Db,
-    tid: &'a Tid,
-    shared: bool,
-    heap: &mut ProcessHeap,
-) -> Result<TableGuard<'a>, VmError> {
-    if shared {
-        Ok(TableGuard::Read(
-            registry.get_shared(tid).map_err(|error| err(heap, error))?,
-        ))
-    } else {
-        Ok(TableGuard::Write(
-            registry.get_mut(tid).map_err(|error| err(heap, error))?,
-        ))
-    }
-}
-
-pub(crate) fn resolve(registry: &arinsal_ets::Db, term: Term) -> Result<Tid, ResolveFail> {
-    if Tid::is_reference(term) {
-        return match Tid::from_term(term) {
-            Some(tid) if registry.shared(&tid).is_ok() => Ok(tid),
-            _ => Err(ResolveFail::Missing),
-        };
-    }
-    if let Some(name) = term.as_atom() {
-        return registry.whereis(name).ok_or(ResolveFail::Missing);
-    }
-    Err(ResolveFail::BadType)
-}
-
 /// Resolve the table through its btid or name bucket.
 // Port of erts/emulator/beam/erl_db.c (tid2tab, db_get_table_aux), OTP-29.1.1.
 #[inline]
@@ -772,6 +724,7 @@ fn with_table<R>(
         &mut Process,
     ) -> Result<R, EtsError>,
 ) -> Result<R, EtsError> {
+    debug_assert_ne!(arinsal_sched::erts_get_scheduler_id(), 0);
     let (table, name) = if let Some(name) = target.as_atom() {
         let table = crate::raw::ets::name_tab_lookup(name);
         (table.ok_or(EtsError::NoTable)?, Some(name))
@@ -788,6 +741,35 @@ fn with_table<R>(
         }
         body(table, name, process)
     })
+}
+
+// Port of erts/emulator/beam/erl_db.c (db_get_table_aux with DB_INFO and LCK_READ), OTP-29.1.1.
+pub(crate) fn db_get_info_table(
+    process: &mut Process,
+    target: Term,
+    group: usize,
+    body: impl FnOnce(TableReadGuard<'_, Table>, &mut Process) -> Result<Term, VmError>,
+) -> Result<Term, VmError> {
+    let result = with_table(process, target, false, |shared, name, process| {
+        let table = shared.read_at(group);
+        if name.is_some_and(|name| shared.name() != name) || table.is_detached() {
+            return Err(EtsError::NoTable);
+        }
+        if table.is_busy() {
+            return Err(handle_busy_table(
+                process,
+                shared,
+                TableGuard::Read(table),
+                group,
+            ));
+        }
+        Ok(body(table, process))
+    });
+    match result {
+        Ok(result) => result,
+        Err(EtsError::NoTable) => Ok(Term::atom(arinsal_term::atoms::UNDEFINED)),
+        Err(error) => Err(err(&mut process.heap, error)),
+    }
 }
 
 // Port of erts/emulator/beam/erl_db.c (DB_BIF_GET_TABLE, db_get_table_aux), OTP-29.1.1.
@@ -1215,10 +1197,12 @@ pub(crate) fn insert_list(
         EtsInsert::Check { cursor, count } => (cursor, count, None),
         EtsInsert::Copy { cursor, prepared } => (cursor, 0, Some(prepared)),
         EtsInsert::Global(outcome) => {
-            let pending = btid.with_table_lock(|shared| {
-                let mut table = shared.write();
-                table.has_insert_continuation(&outcome)
-                    && !continue_busy_table(process, &mut table, group)
+            let pending = crate::raw::ets::btid2tab(&btid).map(|table| {
+                table.with(|shared| {
+                    let mut table = shared.write();
+                    table.has_insert_continuation(&outcome)
+                        && !continue_busy_table(process, &mut table, group)
+                })
             });
             if pending == Some(true) {
                 return trap(btid, EtsInsert::Global(outcome));
@@ -1385,16 +1369,18 @@ fn with_list_insert_table<R>(
     group: usize,
     body: impl FnOnce(&mut Table, &mut Process) -> Result<R, VmError>,
 ) -> Result<R, VmError> {
-    let result = btid
-        .with_table_lock(|shared| {
-            let mut table = shared.write();
-            let access = db_check_access(shared, &table, process, None, true);
-            if access == Err(EtsError::Busy) {
-                continue_busy_table(process, &mut table, group);
-            }
-            access?;
-            check_table_id(shared, &table, target.as_atom())?;
-            Ok(body(&mut table, process))
+    let result = crate::raw::ets::btid2tab(btid)
+        .map(|table| {
+            table.with(|shared| {
+                let mut table = shared.write();
+                let access = db_check_access(shared, &table, process, None, true);
+                if access == Err(EtsError::Busy) {
+                    continue_busy_table(process, &mut table, group);
+                }
+                access?;
+                check_table_id(shared, &table, target.as_atom())?;
+                Ok(body(&mut table, process))
+            })
         })
         .unwrap_or(Err(EtsError::NoTable));
     result.map_err(|error| err(&mut process.heap, error))?
@@ -1450,9 +1436,19 @@ pub(crate) fn lookup_pair<H: HeapAlloc>(
 }
 
 struct ProcessMatchContext(Term, Term, Term);
+impl ProcessMatchContext {
+    fn table(caller: Term) -> Self {
+        Self(caller, Term::NIL, Term::NIL)
+    }
+}
+
 impl arinsal_ets::match_spec::MatchContext for ProcessMatchContext {
     fn self_pid(&self) -> Option<Term> {
         Some(self.0)
+    }
+
+    fn node_name(&self) -> Option<Term> {
+        Some(crate::natives::node::node_0_term())
     }
 
     fn trace_control_word(&self) -> Option<Term> {
@@ -1540,6 +1536,7 @@ pub(crate) fn ets_match_spec_run_r(
         return Err(badarg());
     }
     let program = MatchProgram::from_reference(compiled).ok_or_else(badarg)?;
+    let context = ProcessMatchContext::table(direct_caller(process).ok_or_else(badarg)?);
     let mut count = 0;
     while let Some((object, tail)) = list_next(objects) {
         if count == crate::process::CONTEXT_REDS as isize {
@@ -1552,7 +1549,7 @@ pub(crate) fn ets_match_spec_run_r(
         }
         let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
         if let Some(value) = program
-            .run(object, &mut heap)
+            .run_with_context(object, &mut heap, &context)
             .map_err(|error| err(&mut *heap.0, error))?
         {
             accumulator = TermBuilder::new(&mut heap).cons(value, accumulator);
@@ -1841,7 +1838,7 @@ fn ets_select(
                     None if count => select_chunk::decode_tree_count(continuation.unwrap())?,
                     None => select_chunk::decode_tree(continuation.unwrap())?,
                 };
-                db_select_tree(process, &table, target, &context, count)
+                db_select_tree(process, &table, target, &context, count, caller)
             }
         })())
     })
@@ -1861,6 +1858,7 @@ fn db_select_hash(
     use arinsal_ets::{HASH_SELECT_ITERATIONS, IterSafety};
 
     let program = &context.program;
+    let matcher = ProcessMatchContext::table(caller);
     let safety = context
         .safety
         .unwrap_or_else(|| table.iteration_safety(caller));
@@ -1870,7 +1868,7 @@ fn db_select_hash(
     }
     let scan = if count {
         table
-            .db_select_count_hash(program, context.slot)
+            .db_select_count_hash(program, context.slot, &matcher)
             .map(|(end, counted)| (end, Term::NIL, context.got + counted))
     } else {
         table.db_select_hash(
@@ -1882,6 +1880,7 @@ fn db_select_hash(
             },
             context.matches,
             &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
+            &matcher,
         )
     };
     // ets_select2/3 install the process fixation while the local fixation is held.
@@ -1978,15 +1977,17 @@ fn db_select_tree(
     target: Term,
     context: &select_chunk::TreeSelectContext,
     count: bool,
+    caller: Term,
 ) -> Result<Term, VmError> {
     use arinsal_ets::TREE_SELECT_ITERATIONS;
 
     let program = &context.program;
+    let matcher = ProcessMatchContext::table(caller);
     let chunk = context.chunk;
     let backwards = context.reverse != (chunk == 0);
     let (end, accum, got) = if count {
         table
-            .db_select_count_tree(program, context.last_key)
+            .db_select_count_tree(program, context.last_key, &matcher)
             .map(|(end, counted)| (end, Term::NIL, context.got + counted))
     } else {
         table.db_select_tree(
@@ -1995,6 +1996,7 @@ fn db_select_tree(
             context.last_key,
             (chunk, context.got, context.accum),
             &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
+            &matcher,
         )
     }
     .map_err(|error| err(&mut process.heap, error))?;
@@ -2089,6 +2091,7 @@ pub(crate) fn ets_select_modify(
     };
     let caller = direct_caller(process).ok_or_else(badarg)?;
     let target = continuation.map_or(target, |tuple| tuple.get(0).unwrap());
+    let matcher = ProcessMatchContext::table(caller);
     let group = arinsal_sched::erts_proc_sched_data_ref(process, |esdp| esdp.no() - 1)
         .expect("ETS selection runs on a normal scheduler");
     let result = db_get_write_table(
@@ -2168,7 +2171,7 @@ pub(crate) fn ets_select_modify(
                         };
                         let (end, changed) = match &mut *table {
                             TableGuard::Read(table) => table.hash_modify_cycle_shared(
-                                &program,
+                                (&program, &matcher),
                                 operation,
                                 hash_from,
                                 fixated_by_me,
@@ -2176,7 +2179,7 @@ pub(crate) fn ets_select_modify(
                                 total,
                             ),
                             TableGuard::Write(table) => table.hash_modify_cycle(
-                                &program,
+                                (&program, &matcher),
                                 operation,
                                 hash_from,
                                 fixated_by_me,
@@ -2206,11 +2209,13 @@ pub(crate) fn ets_select_modify(
                     )
                 } else {
                     let (end, end_condition) = match table {
-                        TableGuard::Read(table) => {
-                            table.tree_modify_cycle_shared(&program, operation, tree_after)
-                        }
+                        TableGuard::Read(table) => table.tree_modify_cycle_shared(
+                            (&program, &matcher),
+                            operation,
+                            tree_after,
+                        ),
                         TableGuard::Write(table) => {
-                            table.tree_modify_cycle(&program, operation, tree_after)
+                            table.tree_modify_cycle((&program, &matcher), operation, tree_after)
                         }
                     }
                     .map_err(|error| err(&mut process.heap, error))?;
@@ -2417,12 +2422,9 @@ impl arinsal_ets::flxctr::SnapshotHost for NoopHost {
 /// Port of erts/emulator/beam/erl_flxctr.c:299-318 (snapshot magic bin + later op), OTP-29.1.1.
 fn schedule_snapshot_later_op(
     process: &mut Process,
-    ctx: Option<&mut RunCtx<'_, crate::Process>>,
+    ctx: &mut RunCtx<'_, crate::Process>,
     bin: MagicBin,
 ) -> Result<(), VmError> {
-    let Some(ctx) = ctx else {
-        return Err(needs_context());
-    };
     crate::suspend::suspend_self(process);
     crate::bif_traps::vbump_all_reds(process);
     let lop = crate::code_ix::raw_magic_payload::<DecentralizedReadSnapshotInfo>(&bin)
@@ -2436,13 +2438,10 @@ fn schedule_snapshot_later_op(
 /// Port of erts/emulator/beam/erl_flxctr.c:154 (`suspend_until_thr_prg`), OTP-29.1.1.
 fn suspend_until_thr_prg(
     process: &mut Process,
-    ctx: Option<&mut RunCtx<'_, crate::Process>>,
+    ctx: &mut RunCtx<'_, crate::Process>,
     pid: Pid,
 ) -> Result<(), VmError> {
     let runtime = process.runtime;
-    let Some(ctx) = ctx else {
-        return Err(needs_context());
-    };
     let bin = MagicBin::with_erts_payload_size(
         ErtsFlxCtrWakeUpLaterInfo {
             later_op: ErtsThrPrgrLaterOp::new(),
@@ -2490,7 +2489,7 @@ fn thr_prg_wake_up_and_count(data: *mut ()) {
 // (erts_flxctr_snapshot), OTP-29.1.1.
 pub(crate) fn info_counters(
     process: &mut Process,
-    ctx: Option<&mut RunCtx<'_, crate::Process>>,
+    ctx: &mut RunCtx<'_, crate::Process>,
     caller_pid: Pid,
     args: &[Term],
 ) -> Result<Option<Term>, VmError> {
@@ -2533,108 +2532,97 @@ pub(crate) fn info_counters(
         [table, _] => (*table, None),
         _ => return Ok(None),
     };
-    let registry = &rt.ets;
-    let tid = match resolve(registry, table_arg) {
-        Ok(tid) => tid,
-        Err(ResolveFail::Missing) => {
-            return Ok(Some(Term::atom(arinsal_term::atoms::UNDEFINED)));
+    let group = arinsal_sched::erts_get_scheduler_id() - 1;
+    db_get_info_table(process, table_arg, group, |table, process| {
+        let schedulers = if key == Some("size") {
+            1
+        } else {
+            rt.scheduler()?.scheduler_count()
+        };
+        enum TrapKind {
+            Wait,
+            Snapshot(MagicBin),
         }
-        Err(ResolveFail::BadType) => return Err(badarg_cause(&mut process.heap, "type")),
-    };
-    let table = table_guard(registry, &tid, true, &mut process.heap)?;
-    let schedulers = if key == Some("size") {
-        1
-    } else {
-        rt.scheduler()?.scheduler_count()
-    };
-    enum TrapKind {
-        Wait,
-        Snapshot(MagicBin),
-    }
-    let mut trap_with = None;
-    if snapshot.is_none() {
-        let counters = table.counters();
-        if ctx.is_none() && counters.is_decentralized() {
-            // The direct call cannot suspend the process: the scheduler path takes the snapshot.
-            return Err(needs_context());
-        }
-        if !counters.is_decentralized() {
-            match counters.snapshot(&mut NoopHost) {
-                arinsal_ets::flxctr::SnapshotResult::Done(values) => {
-                    snapshot = Some(arinsal_ets::CounterValues {
-                        size: values[arinsal_ets::NITEMS_COUNTER_ID],
-                        memory_words: table.structure_memory_words_for_schedulers(schedulers)
-                            + values[arinsal_ets::MEM_COUNTER_ID].max(0) as usize,
-                    });
+        let mut trap_with = None;
+        if snapshot.is_none() {
+            let counters = table.counters();
+            if !counters.is_decentralized() {
+                match counters.snapshot(&mut NoopHost) {
+                    arinsal_ets::flxctr::SnapshotResult::Done(values) => {
+                        snapshot = Some(arinsal_ets::CounterValues {
+                            size: values[arinsal_ets::NITEMS_COUNTER_ID],
+                            memory_words: table.structure_memory_words_for_schedulers(schedulers)
+                                + values[arinsal_ets::MEM_COUNTER_ID].max(0) as usize,
+                        });
+                    }
+                    _ => return Err(badarg()),
                 }
-                _ => return Err(badarg()),
+            } else if let Some(work) = counters.try_begin_snapshot() {
+                let runtime = process.runtime;
+                trap_with = Some(TrapKind::Snapshot(MagicBin::with_erts_payload_size(
+                    DecentralizedReadSnapshotInfo {
+                        later_op: ErtsThrPrgrLaterOp::new(),
+                        runtime,
+                        pid: caller_pid,
+                        work,
+                        completed: AtomicBool::new(false),
+                        result: std::array::from_fn(|_| AtomicIsize::new(0)),
+                        structure_words: table.structure_memory_words_for_schedulers(schedulers),
+                    },
+                    std::mem::size_of::<DecentralizedReadSnapshotInfo>(),
+                )));
+            } else {
+                trap_with = Some(TrapKind::Wait);
             }
-        } else if let Some(work) = counters.try_begin_snapshot() {
-            let runtime = process.runtime;
-            trap_with = Some(TrapKind::Snapshot(MagicBin::with_erts_payload_size(
-                DecentralizedReadSnapshotInfo {
-                    later_op: ErtsThrPrgrLaterOp::new(),
-                    runtime,
-                    pid: caller_pid,
-                    work,
-                    completed: AtomicBool::new(false),
-                    result: std::array::from_fn(|_| AtomicIsize::new(0)),
-                    structure_words: table.structure_memory_words_for_schedulers(schedulers),
-                },
-                std::mem::size_of::<DecentralizedReadSnapshotInfo>(),
+        }
+        if let Some(kind) = trap_with {
+            // `db_unlock` before the trap.
+            drop(table);
+            let state_term = match &kind {
+                TrapKind::Snapshot(bin) => Some(
+                    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
+                        .magic_ref(bin.clone()),
+                ),
+                TrapKind::Wait => None,
+            };
+            match kind {
+                TrapKind::Wait => suspend_until_thr_prg(process, ctx, caller_pid)?,
+                TrapKind::Snapshot(bin) => {
+                    schedule_snapshot_later_op(process, ctx, bin)?;
+                }
+            }
+            let trap_args = if args.len() == 2 {
+                vec![state_term.unwrap_or(args[0]), args[1]]
+            } else if let Some(state) = state_term {
+                // Port of erts/emulator/beam/erl_db.c (ets_info_1), OTP-29.1.1.
+                let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+                let tuple = TermBuilder::new(&mut heap).tuple2(state, table_arg);
+                vec![tuple]
+            } else {
+                vec![table_arg]
+            };
+            let bif_number = if args.len() == 2 {
+                crate::bif_table::BIF_ETS_INFO_2
+            } else {
+                crate::bif_table::BIF_ETS_INFO_1
+            };
+            return Err(VmError::TrapExport(crate::ExportTrap::new(
+                crate::bif_table::trap_export(bif_number),
+                trap_args,
             )));
-        } else {
-            trap_with = Some(TrapKind::Wait);
         }
-    }
-    if let Some(kind) = trap_with {
-        // `db_unlock` before the trap.
-        drop(table);
-        let state_term = match &kind {
-            TrapKind::Snapshot(bin) => Some(
-                TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-                    .magic_ref(bin.clone()),
-            ),
-            TrapKind::Wait => None,
-        };
-        match kind {
-            TrapKind::Wait => suspend_until_thr_prg(process, ctx, caller_pid)?,
-            TrapKind::Snapshot(bin) => {
-                schedule_snapshot_later_op(process, ctx, bin)?;
+        let counters = snapshot.expect("the snapshot is complete");
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+        let node = Term::atom(arinsal_term::atoms::NONAME);
+        let value = match key {
+            Some(key) => {
+                table.info_item_with_counters(key, node, &mut heap, schedulers, Some(counters))
             }
-        }
-        let trap_args = if args.len() == 2 {
-            vec![state_term.unwrap_or(args[0]), args[1]]
-        } else if let Some(state) = state_term {
-            // Port of erts/emulator/beam/erl_db.c (ets_info_1), OTP-29.1.1.
-            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-            let tuple = TermBuilder::new(&mut heap).tuple2(state, table_arg);
-            vec![tuple]
-        } else {
-            vec![table_arg]
+            None => table.info_list_with_counters(node, &mut heap, schedulers, Some(counters)),
         };
-        let bif_number = if args.len() == 2 {
-            crate::bif_table::BIF_ETS_INFO_2
-        } else {
-            crate::bif_table::BIF_ETS_INFO_1
-        };
-        return Err(VmError::TrapExport(crate::ExportTrap::new(
-            crate::bif_table::trap_export(bif_number),
-            trap_args,
-        )));
-    }
-    let counters = snapshot.expect("the snapshot is complete");
-    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    let node = Term::atom(arinsal_term::atoms::NONAME);
-    let value = match key {
-        Some(key) => {
-            table.info_item_with_counters(key, node, &mut heap, schedulers, Some(counters))
-        }
-        None => table.info_list_with_counters(node, &mut heap, schedulers, Some(counters)),
-    };
-    value
-        .map(Some)
-        .map_err(|error| err(&mut process.heap, error))
+        value.map_err(|error| err(&mut process.heap, error))
+    })
+    .map(Some)
 }
 
 /// Apply element replacements inside the table's write-record lock.

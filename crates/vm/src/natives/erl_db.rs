@@ -609,20 +609,16 @@ pub(crate) extern "C" fn ets_whereis_1(c_p: *mut ProcessHeader, reg: *mut u64, i
         return 0;
     };
     let x = bif_args::<1>(reg);
-    let result = (|| {
-        let Some(name) = x[0].as_atom() else {
-            return Err(ets::badarg());
-        };
-        let rt = process.runtime;
-        let registry = &rt.ets;
-        let mut heap = ProcessHeapHandle(&mut process.heap);
-        match registry.whereis(name) {
-            Some(tid) => registry
-                .tid_term(&tid, &mut heap)
-                .map_err(|error| ets::err(&mut *heap.0, error)),
-            None => Ok(Term::atom(atoms::UNDEFINED)),
-        }
-    })();
+    let result = if x[0].as_atom().is_some() {
+        let group = scheduler_reader_group(process);
+        ets::db_get_info_table(process, x[0], group, |table, process| {
+            table
+                .tid_term(&mut ProcessHeapHandle(&mut process.heap))
+                .map_err(|error| ets::err(&mut process.heap, error))
+        })
+    } else {
+        Err(ets::badarg())
+    };
     finish(
         c_p,
         reg,
@@ -786,7 +782,7 @@ pub(crate) extern "C" fn ets_rename_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
                 crate::raw::ets::tid2tab(x[0])?
                     .with(|table| table.options().named_table.then(|| table.name()))
             };
-            let names = arinsal_ets::raw::RenameNameLocks::lock(old_name, new_name);
+            let names = crate::raw::ets::lock_rename_names(old_name, new_name);
             let named = ets::db_get_table(
                 process,
                 x[0],
@@ -824,29 +820,8 @@ pub(crate) extern "C" fn ets_info_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u
         arinsal_sched::RunCtx::with_current(esdp, |ctx| {
             let caller = process.self_pid().ok_or_else(ets::badarg)?;
             let args = [x[0]];
-            if let Some(value) = ets::info_counters(process, Some(ctx), caller, &args)? {
-                return Ok(value);
-            }
-            let rt = process.runtime;
-            let registry = &rt.ets;
-            let tid = match ets::resolve(registry, x[0]) {
-                Ok(tid) => tid,
-                Err(ets::ResolveFail::Missing) => {
-                    return Ok(Term::atom(atoms::UNDEFINED));
-                }
-                Err(ets::ResolveFail::BadType) => {
-                    return Err(ets::badarg_cause(&mut process.heap, "type"));
-                }
-            };
-            let mut heap = ProcessHeapHandle(&mut process.heap);
-            let table = ets::table_guard(registry, &tid, true, &mut *heap.0)?;
-            table
-                .info_list_for_schedulers(
-                    Term::atom(atoms::NONAME),
-                    &mut heap,
-                    rt.scheduler().map_err(|_| ets::badarg())?.scheduler_count(),
-                )
-                .map_err(|error| ets::err(&mut *heap.0, error))
+            Ok(ets::info_counters(process, ctx, caller, &args)?
+                .expect("ets:info/1 always reads counters"))
         })
     })
     .flatten()
@@ -883,31 +858,17 @@ pub(crate) extern "C" fn ets_info_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
         arinsal_sched::RunCtx::with_current(esdp, |ctx| {
             let caller = process.self_pid().ok_or_else(ets::badarg)?;
             let args = [x[0], x[1]];
-            if let Some(value) = ets::info_counters(process, Some(ctx), caller, &args)? {
+            if let Some(value) = ets::info_counters(process, ctx, caller, &args)? {
                 return Ok(value);
             }
-            let rt = process.runtime;
-            let registry = &rt.ets;
-            let tid = match ets::resolve(registry, x[0]) {
-                Ok(tid) => tid,
-                Err(ets::ResolveFail::Missing) => {
-                    return Ok(Term::atom(atoms::UNDEFINED));
-                }
-                Err(ets::ResolveFail::BadType) => {
-                    return Err(ets::badarg_cause(&mut process.heap, "type"));
-                }
-            };
-            let key = ets::info_item_name(x[1]).ok_or_else(ets::badarg)?;
-            let mut heap = ProcessHeapHandle(&mut process.heap);
-            let table = ets::table_guard(registry, &tid, true, &mut *heap.0)?;
-            let schedulers = if key == "memory" {
-                rt.scheduler().map_err(|_| ets::badarg())?.scheduler_count()
-            } else {
-                1
-            };
-            table
-                .info_item_for_schedulers(key, Term::atom(atoms::NONAME), &mut heap, schedulers)
-                .map_err(|error| ets::err(&mut *heap.0, error))
+            let group = arinsal_sched::erts_get_scheduler_id() - 1;
+            ets::db_get_info_table(process, x[0], group, |table, process| {
+                let key = ets::info_item_name(x[1]).ok_or_else(ets::badarg)?;
+                let mut heap = ProcessHeapHandle(&mut process.heap);
+                table
+                    .info_item(key, Term::atom(atoms::NONAME), &mut heap)
+                    .map_err(|error| ets::err(&mut *heap.0, error))
+            })
         })
     })
     .flatten()

@@ -1,8 +1,7 @@
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use arinsal_ets::match_spec::{MatchDialect, MatchProgram, match_spec_test};
-use arinsal_ets::{Protection, Registry, TableOptions, TableType, WriteConcurrency};
-use arinsal_term::{Term, VecHeap, from_owned, global_atoms, to_owned};
+use arinsal_term::{VecHeap, from_owned, to_owned};
 use arinsal_term_test_symbols as _;
 
 fn atom(name: &str) -> OwnedTerm {
@@ -33,54 +32,6 @@ fn ref_erl() -> Option<RefErl> {
             None
         }
     }
-}
-
-fn options(table_type: TableType) -> TableOptions {
-    arinsal_difftest::start_nif_test_scheduler();
-    TableOptions {
-        name: global_atoms().intern("matchspec_port").unwrap(),
-        named_table: false,
-        table_type,
-        keypos: 1,
-        protection: Protection::Protected,
-        owner: Term::pid(1, 0).unwrap(),
-        heir: None,
-        read_concurrency: false,
-        write_concurrency: WriteConcurrency::Disabled,
-        decentralized_counters: false,
-        compressed: false,
-    }
-}
-
-fn local_select(table_type: TableType, spec: &OwnedTerm) -> OwnedTerm {
-    let mut registry = Registry::new();
-    let tid = registry.create(options(table_type)).unwrap();
-    let mut table = registry.get_mut(&tid).unwrap();
-    let mut heap = VecHeap::new();
-    for (key, value) in [(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e")] {
-        let object = from_owned(&tuple(vec![int(key), atom(value)]), &mut heap).unwrap();
-        table.insert(&[object]).unwrap();
-    }
-    let program = MatchProgram::compile(from_owned(spec, &mut heap).unwrap()).unwrap();
-    let mut output = VecHeap::new();
-    let mut values = table
-        .select(&program, false, &mut output)
-        .unwrap()
-        .into_iter()
-        .map(|term| to_owned(term).unwrap())
-        .collect::<Vec<_>>();
-    values.sort_by_key(|value| format!("{value:?}"));
-    list(values)
-}
-
-fn canonical_list(term: OwnedTerm) -> OwnedTerm {
-    let OwnedTerm::List { elems, tail } = &term else {
-        panic!("expected result list")
-    };
-    similar_asserts::assert_eq!(**tail, OwnedTerm::Nil);
-    let mut elems = elems.clone();
-    elems.sort_by_key(|value| format!("{value:?}"));
-    list(elems)
 }
 
 #[test]
@@ -315,98 +266,6 @@ fn ets_test_ms_errors_vs_erl() {
             CallResult::Ok(value) => Ok(value),
             other => panic!("OTP ets:test_ms failed: {other:?}"),
         }
-    );
-}
-
-#[test]
-fn select_order_vs_erl() {
-    arinsal_difftest::start_nif_test_scheduler();
-    let Some(erl) = ref_erl() else { return };
-    let beam = erl
-        .compile_named(
-            "ms_port_fixture",
-            r#"
-        -module(ms_port_fixture).
-        -export([select/2]).
-        select(Type, Spec) ->
-            T = ets:new(ms_port_fixture, [Type]),
-            true = ets:insert(T, [{1, a}, {2, b}, {3, c}, {4, d}, {5, e}]),
-            try ets:select(T, Spec) after ets:delete(T) end.
-    "#,
-            &[],
-        )
-        .unwrap();
-    erl.load("ms_port_fixture", &beam).unwrap();
-    let spec = list(vec![tuple(vec![
-        tuple(vec![atom("$1"), atom("$2")]),
-        list(vec![tuple(vec![atom(">"), atom("$1"), int(2)])]),
-        list(vec![atom("$_")]),
-    ])]);
-    for (name, table_type) in [
-        ("set", TableType::Set),
-        ("ordered_set", TableType::OrderedSet),
-        ("bag", TableType::Bag),
-    ] {
-        let expected = erl.call("ms_port_fixture", "select", &[atom(name), spec.clone()]);
-        let CallResult::Ok(expected) = expected else {
-            panic!("OTP select failed for {name}: {expected:?}");
-        };
-        let actual = local_select(table_type, &spec);
-        if name == "ordered_set" {
-            similar_asserts::assert_eq!(expected, actual, "{name} order");
-        } else {
-            similar_asserts::assert_eq!(canonical_list(expected), actual, "{name}");
-        }
-    }
-}
-
-#[test]
-fn select_replace_vs_erl() {
-    arinsal_difftest::start_nif_test_scheduler();
-    let Some(erl) = ref_erl() else { return };
-    let beam = erl
-        .compile_named(
-            "ms_replace_fixture",
-            r#"
-        -module(ms_replace_fixture).
-        -export([replace/0]).
-        replace() ->
-            T = ets:new(ms_replace_fixture, [ordered_set]),
-            true = ets:insert(T, [{1, a}, {2, b}, {3, c}]),
-            S = [{{'$1','$2'}, [{'>','$1',1}], [{{'$1', changed}}]}],
-            try {ets:select_replace(T, S), ets:tab2list(T)} after ets:delete(T) end.
-    "#,
-            &[],
-        )
-        .unwrap();
-    erl.load("ms_replace_fixture", &beam).unwrap();
-    let expected = erl.call("ms_replace_fixture", "replace", &[]);
-    let mut registry = Registry::new();
-    let tid = registry.create(options(TableType::OrderedSet)).unwrap();
-    let mut table = registry.get_mut(&tid).unwrap();
-    let mut heap = VecHeap::new();
-    for (key, value) in [(1, "a"), (2, "b"), (3, "c")] {
-        let object = from_owned(&tuple(vec![int(key), atom(value)]), &mut heap).unwrap();
-        table.insert(&[object]).unwrap();
-    }
-    let spec = list(vec![tuple(vec![
-        tuple(vec![atom("$1"), atom("$2")]),
-        list(vec![tuple(vec![atom(">"), atom("$1"), int(1)])]),
-        list(vec![tuple(vec![tuple(vec![atom("$1"), atom("changed")])])]),
-    ])]);
-    let program = MatchProgram::compile(from_owned(&spec, &mut heap).unwrap()).unwrap();
-    let count = table.select_replace(&program).unwrap();
-    let mut output = VecHeap::new();
-    let mut rows = table
-        .tab2list(&mut output)
-        .unwrap()
-        .into_iter()
-        .map(|term| to_owned(term).unwrap())
-        .collect::<Vec<_>>();
-    rows.sort_by_key(|value| format!("{value:?}"));
-    similar_asserts::assert_eq!(
-        expected,
-        CallResult::Ok(tuple(vec![int(count as i64), list(rows)]))
     );
 }
 

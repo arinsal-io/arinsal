@@ -1,30 +1,8 @@
 //! Local closures, export funs, and dynamic calls.
 
-use crate::{EvalResult, Vm, VmError};
-use arinsal_term::Term;
-
-impl Vm {
-    pub(crate) fn eval_erlang_fun_builtin(
-        &mut self,
-        function: &str,
-        args: &[Term],
-    ) -> Option<Result<EvalResult, VmError>> {
-        let arity = args.len();
-        let result = match (function, arity) {
-            // erts runs every call in a process: these BIFs read and write the scheduler's
-            // `reg`, which only a scheduled process has.
-            ("apply", 2 | 3) | ("make_fun", 3) | ("fun_info", 1 | 2) | ("fun_info_mfa", 1) => {
-                self.eval_in_scheduled_process("erlang", function, args)
-            }
-            _ => return None,
-        };
-        Some(result)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use arinsal_term::Term;
 
     #[test]
     fn make_fun_keeps_arguments_live_under_gc_stress() {

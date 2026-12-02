@@ -531,12 +531,14 @@ impl Node {
     }
 
     /// Check the balance factors against the subtree heights, and the number of objects.
+    #[cfg(test)]
     pub(super) fn validate(root: &TreeRoot) -> bool {
         Self::validate_links(root).is_some()
     }
 
     /// The number of objects when the balance factors are right.
-    pub(super) fn validate_links(root: &TreeRoot) -> Option<usize> {
+    #[cfg(test)]
+    fn validate_links(root: &TreeRoot) -> Option<usize> {
         fn check(node: &Link) -> Option<(i32, usize)> {
             let Some(node) = node else {
                 return Some((0, 0));

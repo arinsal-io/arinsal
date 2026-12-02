@@ -1,10 +1,10 @@
 //! Port of erts/emulator/beam/erl_db.c (meta_name_tab), OTP-29.1.1.
 
-use crate::{Db, TableLock, Tid};
+use crate::{TableLock, db_lock_free};
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_alloc_enomem};
 use arinsal_drv::misc_aux_work::erts_schedule_thr_prgr_later_cleanup_op_from_thread;
 use arinsal_term::{Atom, Term};
-use arinsal_thr_progress::{ErtsThrPrgrLaterOp, erts_thr_progress_unmanaged_delay};
+use arinsal_thr_progress::ErtsThrPrgrLaterOp;
 use std::mem::{offset_of, size_of};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -59,8 +59,7 @@ static META_NAME_TAB_LOCKS: [BucketLock; META_NAME_TAB_LOCK_COUNT] =
     [const { BucketLock(parking_lot::const_mutex(())) }; META_NAME_TAB_LOCK_COUNT];
 
 /// Allocate and publish `meta_name_tab`. The emulator calls this once from `erl_init` before
-/// the schedulers start; standalone registries call it before their first table. A second call
-/// keeps the published table.
+/// the schedulers start.
 // Port of erts/emulator/beam/erl_db.c:4801 (init_db: meta_name_tab), OTP-29.1.1.
 pub fn init_db() {
     if !META_NAME_TAB.load(Ordering::Acquire).is_null() {
@@ -112,6 +111,7 @@ fn meta_name_tab_bucket(name: Atom) -> (&'static Bucket, usize) {
 }
 
 pub(crate) fn meta_name_tab_lock(name: Atom) -> &'static parking_lot::Mutex<()> {
+    debug_assert_ne!(arinsal_erts_process::erts_get_scheduler_id(), 0);
     &META_NAME_TAB_LOCKS[name.0 as usize & (META_NAME_TAB_LOCK_COUNT - 1)].0
 }
 
@@ -124,7 +124,10 @@ pub struct RenameNameLocks {
 
 impl RenameNameLocks {
     /// Hold both writer locks in address order, once each, for a named table.
-    pub fn lock(old: Option<Atom>, new: Atom) -> Self {
+    ///
+    /// # Safety
+    /// The caller must be the normal scheduler performing `ets:rename/2`.
+    pub unsafe fn lock(old: Option<Atom>, new: Atom) -> Self {
         let Some(old) = old else {
             return Self {
                 _first: None,
@@ -175,8 +178,9 @@ pub unsafe fn meta_name_tab_lookup(name: Atom) -> Option<NonNull<TableLock>> {
 
 // Port of erts/emulator/beam/erl_db.c:1000 (insert_named_tab), OTP-29.1.1.
 pub(crate) fn insert_named_tab(name: Atom, table: &TableLock, have_lock: bool) -> bool {
+    debug_assert_ne!(arinsal_erts_process::erts_get_scheduler_id(), 0);
     let (bucket, _) = meta_name_tab_bucket(name);
-    let _lock = (!have_lock).then(|| meta_name_tab_lock(name).lock());
+    let _lock = (!have_lock && !db_lock_free()).then(|| meta_name_tab_lock(name).lock());
     let current = bucket.entries.load(Ordering::Relaxed);
     let inline = ptr::from_ref(&bucket.inline).cast_mut();
     let name = Term::atom(name).word();
@@ -255,18 +259,6 @@ pub(crate) fn remove_named_tab(name: Atom) -> bool {
         }
     }
     true
-}
-
-impl Db {
-    /// Resolve a registered table name through `meta_name_tab`.
-    // Port of erts/emulator/beam/erl_db.c (ets_whereis_1, db_get_table_aux), OTP-29.1.1.
-    pub fn whereis(&self, name: Atom) -> Option<Tid> {
-        let _progress = erts_thr_progress_unmanaged_delay();
-        // SAFETY: thread progress keeps old bucket entries and the table live through the lookup.
-        unsafe {
-            meta_name_tab_lookup(name).map(|table| Tid::from_magic(table.as_ref().btid.clone()))
-        }
-    }
 }
 
 // Port of erts/emulator/beam/erl_db.c:951 (alloc_size_meta_name_tab_entries), OTP-29.1.1.

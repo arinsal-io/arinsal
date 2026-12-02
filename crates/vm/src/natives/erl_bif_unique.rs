@@ -1,8 +1,8 @@
 //! Reference and unique integer BIFs.
 //!
 //! Port of erts/emulator/beam/erl_bif_unique.c and erl_bif_unique.h, OTP-29.1.1. The scheduler's
-//! reference and unique counters are reached through the running process, as `c_p->scheduler_data`
-//! reaches `ErtsSchedulerData` in erts.
+//! reference and ordinary unique-integer BIFs reach their counters through
+//! `erts_proc_sched_data(c_p)`.
 
 use crate::bif_table::bif_args;
 use crate::natives::bif::{badarg, bif_ret};
@@ -12,16 +12,18 @@ use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, atoms};
 
 /// `erlang:make_ref/0`.
-// Port of erts/emulator/beam/erl_bif_unique.c (make_ref_0) and
+// Port of erts/emulator/beam/erl_bif_unique.c:822 (make_ref_0) and
 // erl_bif_unique.h (erts_sched_make_ref_in_buffer), OTP-29.1.1.
 pub(crate) extern "C" fn make_ref_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-        Term::local_ref_with_process_heap(&mut process.heap, || esdp.erts_sched_make_ref_in_array())
-    })
-    .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)");
+    let scheduler_data = &process.scheduler_data;
+    let result = Term::local_ref_with_process_heap(&mut process.heap, || {
+        scheduler_data
+            .erts_proc_sched_data(|esdp| esdp.erts_sched_make_ref_in_array())
+            .expect("make_ref_0 runs on a scheduler")
+    });
     bif_ret(c_p, i, Ok(result))
 }
 

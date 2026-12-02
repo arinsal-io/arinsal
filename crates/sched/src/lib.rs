@@ -7362,19 +7362,13 @@ impl<T: Task> ErtsSchedulerData<T> {
     // Port of erts/emulator/beam/bif.h:85-112 (ERTS_VBUMP_*), OTP-29.1.1.
     #[inline]
     pub fn add_virtual_reds(&self, reds: u32) {
-        self.virtual_reds
-            .set(self.virtual_reds.get().saturating_add(reds));
+        self.virtual_reds.set(self.virtual_reds.get() + reds);
     }
     /// `esdp->no`: 1-based id of a normal scheduler; 0 on a dirty scheduler.
     // Port of erts/emulator/beam/erl_process.h (`ErtsSchedulerData_.no`), OTP-29.1.1.
     #[inline]
     pub fn no(&self) -> usize {
         self.worker.map(|worker| worker + 1).unwrap_or(0)
-    }
-
-    /// Worker running this scheduler data, or `None` on a dirty scheduler.
-    pub fn worker_id(&self) -> Option<usize> {
-        self.worker
     }
 
     /// Number of normal scheduler workers in this runtime.
@@ -7417,16 +7411,6 @@ impl<T: Task> ErtsSchedulerData<T> {
     pub fn erts_more_yield_aux_work(&self) {
         self.run_queue
             .set_aux_work_flags_wakeup_tid(self.no(), ssi_aux_work_flags::ERTS_SSI_AUX_WORK_YIELD);
-    }
-
-    /// Identity of this normal scheduler, or zero on a dirty scheduler.
-    // Port of erts/emulator/beam/erl_process.h (`ErtsSchedulerData.no`), OTP-29.1.1.
-    #[inline(always)]
-    pub fn scheduler_key(&self) -> u64 {
-        if self.sched_type != SchedulerType::Normal {
-            return 0;
-        }
-        self.worker.map_or(0, |worker| worker as u64 + 1)
     }
 
     /// Type of this scheduler.
@@ -7534,10 +7518,6 @@ impl<T: Task> RunCtx<'_, T> {
     /// See [`Process::proc_state`].
     pub fn proc_state(&self) -> &AtomicU32 {
         self.proc.proc_state()
-    }
-    /// Return the scheduler worker currently running this process.
-    pub fn worker_id(&self) -> Option<usize> {
-        self.esdp.worker_id()
     }
     /// See [`Process::receive_timer`].
     pub fn receive_timer(&self) -> &ReceiveTimer {
@@ -7669,32 +7649,6 @@ impl<T: Task> RunCtx<'_, T> {
     pub fn schedule_spawned(&mut self, spawned: SpawnedProcess<T::Message>) -> Result<(), Error> {
         erts_schedule_spawned(self.esdp, spawned)
     }
-    /// Number of scheduler workers available to this runtime.
-    pub fn scheduler_count(&self) -> usize {
-        self.esdp.scheduler_count()
-    }
-    /// One-based id of the worker executing this process turn.
-    pub fn scheduler_id(&self) -> Option<usize> {
-        self.esdp.scheduler_id()
-    }
-    /// Identity of the normal scheduler thread running this slice, zero on a dirty
-    /// scheduler. A task caches what it derived from the scheduler (its `esdp`) under this key
-    /// and redoes it only when the process moves to another scheduler.
-    // Port of erts/emulator/beam/erl_process.h (ErtsSchedulerData: the per-scheduler values
-    // process_main reads once per scheduler, not once per process switch), OTP-29.1.1.
-    #[inline(always)]
-    pub fn scheduler_key(&self) -> u64 {
-        self.esdp.scheduler_key()
-    }
-    /// Type of the scheduler executing this process turn.
-    pub fn scheduler_type(&self) -> SchedulerType {
-        self.esdp.scheduler_type()
-    }
-    /// Publish messages and signals this turn has buffered so far. A long dirty job
-    /// calls this so its sends do not wait for the job to return.
-    pub fn flush_pending(&mut self) {
-        erts_proc_sig_send_pending(self.esdp);
-    }
     /// See [`Process::has_pending_input`].
     pub fn has_pending_input(&self) -> bool {
         self.proc.has_pending_input()
@@ -7824,89 +7778,10 @@ impl<T: Task> RunCtx<'_, T> {
         erts_halt(self.esdp, code, timeout, start, reap, complete)
     }
 
-    /// Parse a BIF timer timeout into its position.
-    // Port of erts/emulator/beam/erl_hl_timer.c (parse_timeout_pos), OTP-29.1.1.
-    pub fn parse_bif_timer_timeout(&self, time: i64, absolute: bool) -> Option<TimeoutPos> {
-        erts_parse_bif_timer_timeout(self.esdp, time, absolute)
-    }
-
-    /// `setup_bif_timer` to `rcvr` (a pid or a registered name) at the position computed by
-    /// `parse_bif_timer_timeout`, as the timer of reference `refn`.
-    pub fn setup_bif_timer(
-        &mut self,
-        rcvr: arinsal_term::Term,
-        timeout_pos: TimeoutPos,
-        message: T::Message,
-        refn: [u32; 3],
-    ) {
-        self.esdp.run_queue.setup_bif_timer(
-            self.esdp,
-            Some(&self.proc),
-            rcvr,
-            timeout_pos,
-            message,
-            refn,
-        );
-    }
-
-    /// `access_sched_local_btm`'s `access_btm` of a timer on this scheduler: the time left,
-    /// `None` when no timer of `refn` is active.
-    pub fn access_sched_local_btm(&self, refn: [u32; 3], cancel: bool) -> Option<u64> {
-        erts_access_sched_local_btm(self.esdp, refn, cancel)
-    }
-
-    /// Access another scheduler's timer through this process's own BIF-timer tree. `None`
-    /// when the timer is not aimed at this process.
-    // Port of erts/emulator/beam/erl_hl_timer.c (try_access_sched_remote_btm), OTP-29.1.1.
-    pub fn try_access_sched_remote_btm(&self, refn: [u32; 3], cancel: bool) -> Option<Option<u64>> {
-        self.proc
-            .try_access_sched_remote_btm(self.esdp, refn, cancel)
-    }
-
-    /// `erts_get_ref_numbers_thr_id(trefn)` when it names a normal scheduler
-    /// (`1 <= sid <= erts_no_schedulers`), with whether it is this one (`esdp->no`).
-    // Port of erts/emulator/beam/erl_hl_timer.c (access_bif_timer), OTP-29.1.1.
-    pub fn bif_timer_sid(&self, refn: [u32; 3]) -> Option<(usize, bool)> {
-        let sid = unique::erts_get_ref_numbers_thr_id(refn);
-        (1..=self.esdp.worker_count)
-            .contains(&sid)
-            .then(|| (sid, self.esdp.worker == Some(sid - 1)))
-    }
     /// Change the process scheduler binding and return its previous scheduler id.
     /// Scheduler ids are one-based; zero clears the binding.
     pub fn bind_scheduler(&mut self, scheduler_id: usize) -> (usize, bool) {
         self.proc.bind_scheduler(self.esdp, scheduler_id)
-    }
-    /// Record that `reds` of the consumed budget are virtual: they end the slice but are not
-    /// work, so no scheduler counter sees them.
-    // Port of erts/emulator/beam/erl_process.c:9678 (`reds = actual_reds = calls -
-    // esdp->virtual_reds`), OTP-29.1.1.
-    #[inline]
-    pub fn add_virtual_reds(&mut self, reds: u32) {
-        self.esdp.add_virtual_reds(reds);
-    }
-    /// Scheduler-wide reductions committed before this process turn.
-    pub fn total_reductions(&self) -> u64 {
-        erts_get_total_reductions(self.esdp)
-    }
-    /// Read exact reductions while all other managed schedulers are paused at a progress point.
-    pub fn exact_total_reductions(&self) -> u64 {
-        erts_get_exact_total_reductions(self.esdp)
-    }
-    /// Read run-queue lengths, with optional active scheduler counts, directly from the
-    /// scheduler and dirty run-queue counters.
-    // Port of erts/emulator/beam/erl_process.c:9240-9300 (erts_run_queues_len), OTP-29.1.1.
-    pub fn erts_run_queues_len(&self, include_active: bool, include_dirty_io: bool) -> Vec<u64> {
-        self.esdp
-            .erts_run_queues_len(include_active, include_dirty_io)
-    }
-    /// Read cheap scheduler counters without taking a scheduler-local snapshot.
-    pub fn statistics_counters(&self) -> (u64, u64, u64) {
-        self.esdp.statistics_counters()
-    }
-    /// Change the current scheduler worker's microstate category.
-    pub fn set_msacc_state(&mut self, state: MsaccState) {
-        crate::msacc::erts_msacc_set_state(state);
     }
 
     /// Apply an msacc action on every managed thread and reply to the requester from each one.
@@ -8226,10 +8101,6 @@ impl<T: Task> RunCtx<'_, T> {
             .run_queue
             .erts_queue_message(to, message, self.esdp.local())
     }
-    /// The scheduler data of the thread running this slice (`c_p->scheduler_data`).
-    pub fn scheduler_data(&self) -> &ErtsSchedulerData<T> {
-        self.esdp
-    }
     /// See [`Process::send_self`].
     pub fn send_self(&mut self, msg: T::Message) -> Result<(), Error> {
         self.proc.send_self(self.esdp, msg)
@@ -8379,10 +8250,6 @@ impl<T: Task> RunCtx<'_, T> {
             node,
             op,
         );
-    }
-    /// A BIF timer delivering `msg` to the calling process after `ms`; its reference key.
-    pub fn start_timer(&mut self, ms: u64, msg: T::Message) -> Result<u64, Error> {
-        erts_start_timer(self.esdp, self.proc.pid(), ms, msg)
     }
     /// Port of erl_process.c:2351 (`erts_schedule_thr_prgr_later_op`), OTP-29.1.1.
     pub fn erts_schedule_thr_prgr_later_op(
@@ -8539,7 +8406,6 @@ impl<T: Task> ErtsSchedulerData<T> {
     /// Runs `op` with every other managed thread blocked (`erts_thr_progress_block`).
     // Port of erts/emulator/beam/erl_process.c (erts_sched_stat_modify), OTP-29.1.1.
     pub fn with_thread_progress_blocked(&self, op: impl FnOnce()) {
-        erts_proc_sig_send_pending(self);
         let mut op = Some(op);
         erts_thr_progress_block_during(self, &mut || op.take().expect("operation runs once")());
     }
@@ -8567,20 +8433,13 @@ pub(crate) fn erts_schedule_process<T: Task>(
     Ok(())
 }
 
-/// Publish the held monitor of this scheduler, if any.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_pending), OTP-29.1.1.
-pub(crate) fn send_pending_signal<T: Task>(rq: &Inner<T>, local: Option<&Local<T>>) {
-    if let Some((to, sig)) = with_pending_slot(local, |slot| slot.take()).flatten() {
-        send_held_monitor(rq, local, to, sig);
-    }
-}
-
 /// Publish the held monitor only when it is for `to`, so the signal to `to` goes after it.
 /// `to` is the receiver's tagged id word (`receiver->common.id`).
 #[inline(always)]
 pub(crate) fn send_pending_signal_to<T: Task>(rq: &Inner<T>, local: Option<&Local<T>>, to: u64) {
     if let Some(sig) = with_pending_slot(local, |slot| slot.take_for(to)).flatten() {
-        send_held_monitor(rq, local, Pid::from_pixdata(to >> 4), sig);
+        let from = T::Message::monitor_signal_origin(&sig);
+        send_held_monitor(rq, local, from, Pid::from_pixdata(to >> 4), sig);
     }
 }
 
@@ -8595,7 +8454,8 @@ pub(crate) fn hold_pending_signal<T: Task>(
     let previous = with_pending_slot(local, |slot| slot.replace(to, sig))
         .expect("a process monitor is held only on a normal scheduler");
     if let Some((previous_to, previous)) = previous {
-        send_held_monitor(rq, local, previous_to, previous);
+        let from = T::Message::monitor_signal_origin(&previous);
+        send_held_monitor(rq, local, from, previous_to, previous);
     }
 }
 
@@ -8606,10 +8466,10 @@ pub(crate) fn hold_pending_signal<T: Task>(
 pub(crate) fn send_held_monitor<T: Task>(
     rq: &Inner<T>,
     local: Option<&Local<T>>,
+    from: arinsal_term::Term,
     to: Pid,
     sig: OwnedSignal<Event<T::Message>>,
 ) {
-    let from = T::Message::monitor_signal_origin(&sig);
     let sender = Pid::from_term(from);
     if let Err(error) = queue_signal(rq, local, sender, from, to, sig, None) {
         bounce_rejected_monitor(rq, to, from, error.node.into_value(), local);
@@ -9429,11 +9289,16 @@ fn queue_signal<T: Task>(
         }
     }
 }
-/// Send the signal this scheduler holds in `esdp->pending_signal`
-/// (`erts_proc_sig_send_pending`, erl_proc_sig_queue.c).
-pub fn erts_proc_sig_send_pending<T: Task>(esdp: &ErtsSchedulerData<T>) {
-    let rq = &*esdp.run_queue;
-    send_pending_signal(rq, esdp.local());
+/// Send the current process's pending monitor before scheduling it out.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:1254 (erts_proc_sig_send_pending), OTP-29.1.1.
+fn erts_proc_sig_send_pending<T: Task>(c_p: &Process<T>, esdp: &ErtsSchedulerData<T>) {
+    let local = esdp
+        .local()
+        .expect("only a normal scheduler holds a pending monitor");
+    let (to, sig) = local.pending_signal.take().expect("pending monitor");
+    let from = c_p.pid().into();
+    debug_assert_eq!(from, T::Message::monitor_signal_origin(&sig));
+    send_held_monitor(&esdp.run_queue, Some(local), from, to, sig);
 }
 /// `erts_get_total_reductions` (erl_process.c).
 pub fn erts_get_total_reductions<T: Task>(esdp: &ErtsSchedulerData<T>) -> u64 {
@@ -9482,6 +9347,38 @@ pub(crate) fn setup_bif_timer_self<T: Task>(
     rq.setup_bif_timer(esdp, caller.as_deref(), rcvr, pos, msg, refn)
         .then(|| unique::ordinary_ref_key(refn))
         .ok_or(Error::NoProcess)
+}
+
+/// Create a BIF timer on `esdp` and link it to its receiver under the BTM lock.
+// Port of erts/emulator/beam/erl_hl_timer.c (setup_bif_timer), OTP-29.1.1.
+pub fn erts_setup_bif_timer<T: Task>(
+    c_p: &SignalProbe<T::Message>,
+    esdp: &ErtsSchedulerData<T>,
+    receiver: arinsal_term::Term,
+    position: TimeoutPos,
+    message: T::Message,
+    refn: [u32; 3],
+) {
+    esdp.run_queue.setup_bif_timer(
+        esdp,
+        Some(&c_p.process_ptr()),
+        receiver,
+        position,
+        message,
+        refn,
+    );
+}
+
+/// Access a remote scheduler's timer through the calling process's BIF-timer tree.
+// Port of erts/emulator/beam/erl_hl_timer.c (try_access_sched_remote_btm), OTP-29.1.1.
+pub fn erts_try_access_sched_remote_btm<T: Task>(
+    esdp: &ErtsSchedulerData<T>,
+    c_p: &SignalProbe<T::Message>,
+    refn: [u32; 3],
+    cancel: bool,
+) -> Option<Option<u64>> {
+    c_p.process::<T>()
+        .try_access_sched_remote_btm(esdp, refn, cancel)
 }
 
 /// Parse a BIF timer timeout into its position, wheel/tree and short-timer selection.
@@ -9538,7 +9435,6 @@ pub fn erts_start_timer<T: Task>(
     ms: u64,
     message: T::Message,
 ) -> Result<u64, Error> {
-    erts_proc_sig_send_pending(esdp);
     setup_bif_timer_self(esdp, sender_pid, ms, message)
 }
 
@@ -11565,17 +11461,21 @@ mod dirty_state_tests {
     #[test]
     fn a_dirty_queue_takes_one_entry_per_priority() {
         let scheduler = crate::start_scheduler::<Idle>(Config::default());
-        let pid = scheduler.spawn(Idle { id: 0 }).unwrap();
-        let process = scheduler.inner.table.lookup(pid).unwrap();
+        let child = scheduler
+            .spawn_unscheduled_handle(Idle { id: 0 }, Priority::Normal)
+            .unwrap();
+        let process = scheduler.inner.table.lookup(child.pid()).unwrap();
         let normal = queue_index(Priority::Normal.index());
         assert!(process.fin_dirty_enq_s_change(false, normal, DirtyKind::Cpu));
-        // A second entry is refused, and a process struct reserved for it is released.
-        process
+        // The child is not linked into any run queue, so this reservation belongs to
+        // the rejected enqueue and fin_dirty_enq_s_change must release it.
+        let previous = process
             .input
             .state()
             .fetch_or(psflg::IN_RUNQ, Ordering::Relaxed);
+        similar_asserts::assert_eq!(previous & psflg::IN_RUNQ, 0);
         assert!(!process.fin_dirty_enq_s_change(true, normal, DirtyKind::Cpu));
-        assert_eq!(
+        similar_asserts::assert_eq!(
             process.input.state().load(Ordering::Relaxed) & psflg::IN_RUNQ,
             0
         );
@@ -12636,7 +12536,6 @@ fn run_slice<T: Task>(
     esdp.with_ctx(&mut CP::new(process, &mut cell), |c_p, ctx| {
         c_p.task().erts_proc_sig_handle_pending_suspend(ctx);
     });
-    erts_proc_sig_send_pending(esdp);
     (cell.keep_locked(), calls)
 }
 
@@ -13071,8 +12970,10 @@ fn erts_schedule<T: Task>(
     // (esdp->pending_signal.sig) erts_proc_sig_send_pending(p, esdp)` once, at entry, with only
     // the main lock of `p` held), OTP-29.1.1: the send may look the receiver up, which needs this
     // scheduler's local state, not yet borrowed here. `goto sched_out_proc` does not send again.
-    if p.is_some() {
-        erts_proc_sig_send_pending(esdp);
+    if let Some((process, _)) = &p
+        && local.pending_signal.to.get() != PendingSlot::<T::Message>::NO_TARGET
+    {
+        erts_proc_sig_send_pending(process, esdp);
     }
     // erts_schedule keeps rq->mtx across the jump from scheduler_wait back
     // to check_activities_to_run, until a path explicitly releases it.

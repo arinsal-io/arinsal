@@ -3788,13 +3788,13 @@ fn erts_sched_wall_time_request(
         enable: set.unwrap_or(false),
         proc: ctx.pid(),
         reference: owned_reference,
-        req_sched: ctx
+        req_sched: esdp
             .scheduler_id()
             .expect("scheduler wall-time request runs on a normal scheduler"),
         want_dirty_cpu,
         want_dirty_io,
     });
-    let scheduler_count = ctx.scheduler_count();
+    let scheduler_count = esdp.scheduler_count();
     let other_schedulers = Arc::clone(&request);
     ctx.erts_schedule_multi_misc_aux_work_tids(true, 1, scheduler_count, move || {
         arinsal_sched::erts_get_scheduler_data::<crate::Process, _>(|esdp| {
