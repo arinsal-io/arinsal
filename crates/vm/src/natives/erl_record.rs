@@ -9,9 +9,10 @@ use crate::Process;
 use crate::natives::bif::{bif_badarg, bif_system_limit};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
+use arinsal_term::raw::{Cons, Tuple, Tuple2, cons_at, proper_list_len};
 use arinsal_term::{
-    Atom, HeapReservation, Term, TermBuilder, TermKind, atoms, find_record_definition,
-    record_map_pairs, term_sequence,
+    Atom, HeapAlloc, HeapReservation, Term, TermBuilder, TermKind, atoms, find_record_definition,
+    map1_at, record_map_pairs, tuple2_at,
 };
 
 enum Fail {
@@ -48,14 +49,13 @@ fn ret(c_p: *mut ProcessHeader, result: Result<Term, Fail>) -> u64 {
     }
 }
 
-fn field_id(process: &mut Process, module: Atom, name: Atom, key: Term) -> Result<Term, Fail> {
-    let mut heap = HeapReservation::new(&mut process.heap, 6);
-    let record_id = TermBuilder::new(&mut heap)
-        .tuple(&[Term::atom(module), Term::atom(name)])
-        .map_err(|_| Fail::SystemLimit)?;
-    TermBuilder::new(&mut heap)
-        .tuple(&[record_id, key])
-        .map_err(|_| Fail::SystemLimit)
+/// Build the nested field identifier used by `EXC_BADFIELD` and `EXC_NOVALUE`.
+// Port of erts/emulator/beam/erl_record.c (erl_create_local_native_record, records_create_4,
+// records_update_4), OTP-29.1.1.
+pub(crate) fn field_id(process: &mut Process, module: Atom, name: Atom, key: Term) -> Term {
+    let hp = process.heap.alloc_halloc(6);
+    let record_id = tuple2_at(hp, Term::atom(module), Term::atom(name));
+    tuple2_at(hp.wrapping_add(3), record_id, key)
 }
 
 /// `records:create/4`.
@@ -68,47 +68,42 @@ pub(crate) extern "C" fn records_create_4(c_p: *mut ProcessHeader, reg: *mut u64
     let (Some(module_atom), Some(name_atom)) = (module.as_atom(), name.as_atom()) else {
         return bif_error_value(c_p, arinsal_term::exc::EXC_BADRECORD, name);
     };
-    if opts.classify() != TermKind::Map {
+    let Ok(options) = arinsal_maps::checked_map(opts) else {
         return bif_error_value(c_p, arinsal_term::exc::EXC_BADMAP, opts);
-    }
-    ret(c_p, create(process, module_atom, name_atom, fs, opts))
+    };
+    ret(c_p, create(process, module_atom, name_atom, fs, options))
 }
 
+// Port of erts/emulator/beam/erl_record.c (records_create_4), OTP-29.1.1.
 fn create(
     process: &mut Process,
     module: Atom,
     name: Atom,
-    fs: Term,
-    opts: Term,
+    mut fs: Term,
+    options: arinsal_maps::CheckedMap,
 ) -> Result<Term, Fail> {
-    let options = record_map_pairs(opts).ok_or(Fail::Badarg)?;
-    if options.len() != 1 {
+    if options.size() != 1 {
         return Err(Fail::Badarg);
     }
-    let exported = if options[0].0 == Term::atom(atoms::IS_EXPORTED) {
-        if options[0].1 == Term::atom(atoms::TRUE) {
-            true
-        } else if options[0].1 == Term::atom(atoms::FALSE) {
-            false
-        } else {
-            return Err(Fail::Badarg);
-        }
-    } else {
-        return Err(Fail::Badarg);
+    let exported = match options
+        .get(Term::atom(atoms::IS_EXPORTED))
+        .and_then(Term::as_atom)
+    {
+        Some(atoms::TRUE) => true,
+        Some(atoms::FALSE) => false,
+        _ => return Err(Fail::Badarg),
     };
-    let Some(fields) = term_sequence(fs) else {
-        return Err(Fail::Badarg);
-    };
-    let mut parsed = Vec::with_capacity(fields.len());
-    for pair in fields {
-        let Some(values) = term_sequence(pair).filter(|values| values.len() == 2) else {
-            return Err(Fail::Badarg);
-        };
-        let Some(key) = values[0].as_atom() else {
-            let badfield = field_id(process, module, name, values[0])?;
+    let count = usize::try_from(proper_list_len(fs)).map_err(|_| Fail::Badarg)?;
+    let mut parsed = Vec::with_capacity(count);
+    while let Some(cell) = Cons::list_val(fs) {
+        let pair = Tuple2::try_from(cell.head()).map_err(|_| Fail::Badarg)?;
+        let (key, value) = pair.pair();
+        let Some(key_atom) = key.as_atom() else {
+            let badfield = field_id(process, module, name, key);
             return Err(Fail::Tagged(arinsal_term::exc::EXC_BADFIELD, badfield));
         };
-        parsed.push((key, values[1]));
+        parsed.push((key_atom, value));
+        fs = cell.tail();
     }
     TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
         .native_record(module, name, exported, &parsed)
@@ -163,7 +158,7 @@ fn update(process: &mut Process, args: &[Term; 4]) -> Result<Term, Fail> {
         }
     }
     if let Some((key, _)) = changes.get(next) {
-        let badfield = field_id(process, snapshot.module, snapshot.name, *key)?;
+        let badfield = field_id(process, snapshot.module, snapshot.name, *key);
         return Err(Fail::Tagged(arinsal_term::exc::EXC_BADFIELD, badfield));
     }
     TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
@@ -174,10 +169,7 @@ fn update(process: &mut Process, args: &[Term; 4]) -> Result<Term, Fail> {
                 .map(|(key, value)| (key.as_atom().unwrap(), *value))
                 .collect::<Vec<_>>(),
         )
-        .map_err(|error| match error {
-            arinsal_term::TermError::BadArg => Fail::Badarg,
-            _ => Fail::SystemLimit,
-        })
+        .map_err(|_| Fail::Badarg)
 }
 
 /// `records:get/2`.
@@ -244,12 +236,12 @@ pub(crate) extern "C" fn records_get_field_names_1(
     let Some(snapshot) = record.record_snapshot() else {
         return bif_error_value(c_p, arinsal_term::exc::EXC_BADRECORD, record);
     };
-    ret(
-        c_p,
-        TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-            .list_from_iter(snapshot.fields.into_iter().map(Term::atom))
-            .map_err(|_| Fail::SystemLimit),
-    )
+    let hp = process.heap.alloc_halloc(2 * snapshot.fields.len());
+    let mut list = Term::NIL;
+    for (index, key) in snapshot.fields.into_iter().rev().enumerate() {
+        list = cons_at(hp.wrapping_add(2 * index), Term::atom(key), list);
+    }
+    crate::native_hooks::raw(list)
 }
 
 /// `records:is_exported/1`.
@@ -287,44 +279,41 @@ pub(crate) extern "C" fn records_get_definition_2(
     ret(c_p, definition(process, module, name))
 }
 
+// Port of erts/emulator/beam/erl_record.c (records_get_definition_2), OTP-29.1.1.
 fn definition(process: &mut Process, module: Atom, name: Atom) -> Result<Term, Fail> {
-    let cons = find_record_definition(module, name).ok_or(Fail::Badarg)?;
-    let (def_term, defaults_term) = crate::lists::split(cons).ok_or(Fail::Badarg)?;
-    let def_words = term_sequence(def_term).ok_or(Fail::Badarg)?;
-    if def_words.len() < 5 {
+    let entry = find_record_definition(module, name).ok_or(Fail::Badarg)?;
+    let (def_term, defaults_term) = Cons::list_val(entry).ok_or(Fail::Badarg)?.pair();
+    let definition = Tuple::try_from(def_term).map_err(|_| Fail::Badarg)?;
+    let exported = definition.get(4).ok_or(Fail::Badarg)?;
+    let order =
+        Tuple::try_from(definition.get(0).ok_or(Fail::Badarg)?).map_err(|_| Fail::Badarg)?;
+    let defaults = Tuple::try_from(defaults_term).map_err(|_| Fail::Badarg)?;
+    let count = definition.arity() - 5;
+    if order.arity() != count || defaults.arity() != count {
         return Err(Fail::Badarg);
     }
-    let order = term_sequence(def_words[0]).ok_or(Fail::Badarg)?;
-    let exported = def_words[4];
-    let keys = &def_words[5..];
-    let defaults = term_sequence(defaults_term).ok_or(Fail::Badarg)?;
-    if order.len() != keys.len() || defaults.len() != keys.len() {
-        return Err(Fail::Badarg);
-    }
-    let mut heap = HeapReservation::new(&mut process.heap, 0);
-    let mut fields = Vec::with_capacity(order.len());
-    for slot in &order {
-        let sorted =
-            usize::try_from(slot.as_small().ok_or(Fail::Badarg)?).map_err(|_| Fail::Badarg)?;
-        let key = *keys.get(sorted).ok_or(Fail::Badarg)?;
-        let default = *defaults.get(sorted).ok_or(Fail::Badarg)?;
+    let mut heap = HeapReservation::new(&mut process.heap, 5 * count + 6 + 3);
+    let mut builder = TermBuilder::new(&mut heap);
+    let mut fields = Term::NIL;
+    for index in (0..count).rev() {
+        let slot = order
+            .get(index)
+            .and_then(Term::as_small)
+            .ok_or(Fail::Badarg)?;
+        let sorted = usize::try_from(slot).map_err(|_| Fail::Badarg)?;
+        let default = defaults.get(sorted).ok_or(Fail::Badarg)?;
+        let key = definition.get(5 + sorted).ok_or(Fail::Badarg)?;
         let field = if default.classify() == TermKind::Catch {
             key
         } else {
-            TermBuilder::new(&mut heap)
-                .tuple(&[key, default])
-                .map_err(|_| Fail::SystemLimit)?
+            builder.tuple2(key, default)
         };
-        fields.push(field);
+        fields = builder.cons(field, fields);
     }
-    let fields = TermBuilder::new(&mut heap)
-        .list_from_iter(fields)
-        .map_err(|_| Fail::SystemLimit)?;
-    let mut random = || arinsal_sched::erts_sched_local_random(0);
-    let options = TermBuilder::new(&mut heap)
-        .flatmap_from_pairs_with_random(&[(Term::atom(atoms::IS_EXPORTED), exported)], &mut random)
-        .map_err(|_| Fail::SystemLimit)?;
-    TermBuilder::new(&mut heap)
-        .tuple(&[options, fields])
-        .map_err(|_| Fail::SystemLimit)
+    let options = map1_at(
+        builder.heap_alloc().alloc_halloc(6),
+        Term::atom(atoms::IS_EXPORTED),
+        exported,
+    );
+    Ok(builder.tuple2(options, fields))
 }

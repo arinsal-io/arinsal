@@ -163,13 +163,17 @@ pub(crate) fn send_sync_suspend(
     match scheduler.signal_ordered_node(me.into(), target, node) {
         Ok(()) => Ok(true),
         Err(error) => {
-            let (_, reply) = prepare_sync_reply(error.into_node(), |asynchronous| {
-                Some(Term::atom(if asynchronous {
-                    arinsal_term::atoms::BADARG
-                } else {
-                    arinsal_term::atoms::EXITED
-                }))
-            });
+            let (_, reply) = prepare_sync_reply(
+                error.into_node(),
+                Term::atom(arinsal_term::atoms::SYSTEM),
+                |asynchronous| {
+                    Some(Term::atom(if asynchronous {
+                        arinsal_term::atoms::BADARG
+                    } else {
+                        arinsal_term::atoms::EXITED
+                    }))
+                },
+            );
             process
                 .signal_probe()
                 .expect("a running process has a signal queue")
@@ -180,19 +184,9 @@ pub(crate) fn send_sync_suspend(
     }
 }
 
-/// `sync_suspend_reply` (erl_proc_sig_queue.c:5480): the target answers with its state at the
-/// time it handles the request.
-pub(crate) fn sync_reply(ctx: &mut RunCtx<'_, crate::Process>, node: MessageNode) {
-    let (requester, reply) = sync_reply_node(node, ctx.proc_state().load(Ordering::Acquire));
-    match ctx.queue_message_node(requester, reply) {
-        Ok(()) | Err(arinsal_sched::Error::NoProcess) => {}
-        Err(error) => panic!("a suspend reply has no send error except NoProcess: {error}"),
-    }
-}
-
 /// Convert an already prepared sync request to its reply without moving its fragment.
-pub(crate) fn sync_reply_node(node: MessageNode, state: u32) -> (Pid, MessageNode) {
-    prepare_sync_reply(node, |asynchronous| {
+pub(crate) fn sync_reply_node(node: MessageNode, from: Term, state: u32) -> (Pid, MessageNode) {
+    prepare_sync_reply(node, from, |asynchronous| {
         let atom = if state & psflg::EXITING != 0 {
             if asynchronous { "exited" } else { "badarg" }
         } else if state & psflg::SUSPENDED == 0 {
@@ -210,13 +204,11 @@ pub(crate) fn sync_reply_node(node: MessageNode, state: u32) -> (Pid, MessageNod
 
 fn prepare_sync_reply(
     mut node: MessageNode,
+    from: Term,
     result: impl FnOnce(bool) -> Option<Term>,
 ) -> (Pid, MessageNode) {
     let (message, requester) = Message::sync_suspend_data(&mut node, result);
-    node.payload = Payload::Message(
-        Message::combined_message(message),
-        Term::atom(arinsal_term::atoms::SYSTEM),
-    );
+    node.payload = Payload::Message(Message::combined_message(message), from);
     arinsal_sched::event_node_set_tag(&mut node);
     (requester, node)
 }

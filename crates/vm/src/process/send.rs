@@ -21,16 +21,13 @@ type Found<'a, 'b> = (
     &'a arinsal_sched::RawProc<'b, crate::Process>,
 );
 
-/// Allocate `value` on `receiver`'s young heap when `erts_try_alloc_message_on_heap` would.
-///
-/// `None` means the caller should build a heap fragment. The seq-trace token
-/// stays with the caller in that case.
+/// Copy the message and token into the space reserved on the receiver's young heap.
 // Port of erts/emulator/beam/erl_message.c:621 (`erts_try_alloc_message_on_heap`), OTP-29.1.1.
 fn message_on_receiver_heap(
     receiver: &mut Process,
     counted: CountedSend<'_>,
     seq_token: &mut SeqState,
-) -> Option<Message> {
+) -> Message {
     let CountedSend {
         value,
         words,
@@ -38,28 +35,20 @@ fn message_on_receiver_heap(
         literals,
         ..
     } = counted;
-    let total_words = words + token_words;
-    if total_words == 0 || receiver.sender_off_heap_msgq() || !receiver.heap.gc_enabled() {
-        return None;
-    }
-    // erl_message.c:640: `HEAP_LIMIT - HEAP_TOP <= sz` uses a fragment.
-    // One word stricter than `HAlloc`'s `HeapWordsLeft < sz`. Does not grow the heap.
-    let left = receiver.heap.halloc_words_left()?;
-    if left <= total_words {
-        return None;
-    }
+    let mut heap = arinsal_term::HeapReservation::new(&mut receiver.heap, words + token_words);
     let term = if words == 0 {
         value
     } else {
-        arinsal_term::copy_struct_litopt_infallible(value, &mut receiver.heap, words, &literals)
+        arinsal_term::copy_struct_litopt_infallible(value, &mut heap, words, &literals)
     };
     if let SeqState::Token(token) = seq_token {
-        *token.heap_ref_mut() =
-            token.build_on(&mut arinsal_term::ProcessHeapHandle(&mut receiver.heap));
+        *token.heap_ref_mut() = token.build_on(&mut heap);
     }
+    drop(heap);
+    crate::trace_bp::adjust_memory_break(receiver, -((words + token_words) as i64));
     let mut envelope = Message::immediate(term);
     envelope.apply_seq_state(std::mem::take(seq_token));
-    Some(envelope)
+    envelope
 }
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_altact_msg, info tuple),
@@ -102,35 +91,6 @@ fn altact_info(
 pub(crate) const ERTS_MSG_COPY_WORDS_PER_REDUCTION: usize = 64;
 
 impl Process {
-    /// Place `value` on a waiting on-heap receiver and queue it before the main lock drops.
-    ///
-    /// Port of erts/emulator/beam/erl_message.c:621 (`erts_try_alloc_message_on_heap`)
-    /// and erl_process.h:2878 (`erts_alloc_message_heap_state`), OTP-29.1.1.
-    /// `Ok(None)`: queued. `Ok(Some(off_heap))`: not queued; `off_heap` is the receiver's
-    /// `ERTS_PSFLG_OFF_HEAP_MSGQ` as read by the same lookup, which picks the message layout.
-    fn try_send_on_receiver_heap(
-        &self,
-        (esdp, receiver): Found<'_, '_>,
-        from: Pid,
-        counted: CountedSend<'_>,
-        seq_token: &mut SeqState,
-    ) -> Option<bool> {
-        use arinsal_sched::OnHeapSend;
-        // No data: a message reference either way, whatever the queue mode.
-        if counted.words + counted.token_words == 0 {
-            return Some(false);
-        }
-        let sent =
-            arinsal_sched::erts_try_alloc_message_on_heap(esdp, receiver, from, |receiver| {
-                message_on_receiver_heap(receiver, counted, seq_token)
-            });
-        match sent {
-            OnHeapSend::Unavailable | OnHeapSend::Declined => Some(false),
-            OnHeapSend::OffHeapMsgq => Some(true),
-            OnHeapSend::Queued => None,
-        }
-    }
-
     /// The part of a local send after the destination and the trace hooks are settled: size
     /// the term once, try the receiver's heap, else queue a copy.
     // Port of erts/emulator/beam/erl_message.c (erts_send_message from the size computation on),
@@ -221,33 +181,31 @@ impl Process {
                         sigtag::OP_ALTACT_MSG,
                     );
                 };
-                let state = receiver.state();
+                let mut state = receiver.state();
                 let off_heap = state & arinsal_sched::psflg::OFF_HEAP_MSGQ != 0;
-                let on_heap = |receiver: &mut Process, state| {
-                    if !super::message::erts_try_alloc_message_on_heap(receiver, state, hsz + 2) {
-                        return false;
-                    }
-                    let info = altact_info(
-                        &mut receiver.heap,
-                        from,
-                        counted,
-                        alias,
-                        token.as_deref(),
-                        None,
-                    );
-                    queue(
-                        Self::message_node(sender, Message::immediate(info)),
-                        sigtag::TYPE_HEAP,
-                    );
-                    true
-                };
-                let allocated = if off_heap {
-                    false
-                } else if sender == pid {
-                    on_heap(process, state)
+                let current = if sender == pid {
+                    Some(&mut *process)
                 } else {
-                    receiver.try_lock_main(on_heap).unwrap_or(false)
+                    None
                 };
+                let allocated = super::message::erts_alloc_message_heap_state(
+                    receiver.proc_ref(),
+                    current,
+                    &mut state,
+                    hsz + 2,
+                    |receiver| {
+                        let mut heap =
+                            arinsal_term::HeapReservation::new(&mut receiver.heap, hsz + 2);
+                        let info =
+                            altact_info(&mut heap, from, counted, alias, token.as_deref(), None);
+                        drop(heap);
+                        crate::trace_bp::adjust_memory_break(receiver, -((hsz + 2) as i64));
+                        queue(
+                            Self::message_node(sender, Message::immediate(info)),
+                            sigtag::TYPE_HEAP,
+                        );
+                    },
+                );
                 if allocated {
                     process.bump_send_reds(hsz);
                 } else if off_heap {
@@ -306,8 +264,11 @@ impl Process {
         // that sends to itself, with no sequential trace token and an on-heap message queue,
         // queues the term itself. It is neither sized nor copied, and no reductions are bumped
         // for its size.
-        let shares_own_term =
-            pid == sender && matches!(seq_token, SeqState::Nil) && !self.sender_off_heap_msgq();
+        let (esdp, receiver) = found;
+        let mut state = receiver.state();
+        let shares_own_term = pid == sender
+            && matches!(seq_token, SeqState::Nil)
+            && state & arinsal_sched::psflg::OFF_HEAP_MSGQ == 0;
         let (envelope, words) = if shares_own_term {
             let mut envelope = Message::immediate(value);
             envelope.apply_seq_state(std::mem::take(seq_token));
@@ -333,31 +294,27 @@ impl Process {
                 alias_words: 0,
                 literals,
             };
-            let mut on_heap = None;
-            // erts_send_message reads `receiver->state` (ERTS_PSFLG_OFF_HEAP_MSGQ) from the
-            // receiver it found; the heap attempt below reports it from the same lookup.
-            let receiver_off_heap = if pid == sender {
-                let off_heap = self.sender_off_heap_msgq();
-                if !off_heap {
-                    // Port of erts/emulator/beam/erl_message.c (erts_try_alloc_message_on_heap),
-                    // OTP-29.1.1: a process that sends to itself holds its own main lock, so
-                    // the message and its token are allocated on its own young heap when they
-                    // fit.
-                    on_heap = message_on_receiver_heap(self, counted, seq_token);
-                }
-                off_heap
+            let current = if pid == sender {
+                Some(&mut *self)
             } else {
-                match self.try_send_on_receiver_heap(found, sender, counted, seq_token) {
-                    None => {
-                        self.bump_send_reds(words);
-                        return;
-                    }
-                    Some(off_heap) => off_heap,
-                }
+                None
             };
-            let node = if let Some(envelope) = on_heap {
-                Self::message_node(sender, envelope)
-            } else if let SeqState::Token(token) = seq_token {
+            if super::message::erts_alloc_message_heap_state(
+                receiver.proc_ref(),
+                current,
+                &mut state,
+                words + token_words,
+                |process| {
+                    let message = message_on_receiver_heap(process, counted, seq_token);
+                    let node = Self::message_node(sender, message);
+                    let _ = arinsal_sched::erts_queue_proc_message(esdp, receiver.proc_ref(), node);
+                },
+            ) {
+                self.bump_send_reds(words);
+                return;
+            }
+            let receiver_off_heap = state & arinsal_sched::psflg::OFF_HEAP_MSGQ != 0;
+            let node = if let SeqState::Token(token) = seq_token {
                 let mut node = Message::alloc_message_fragment(
                     sender.into(),
                     words + token_words,
@@ -390,8 +347,7 @@ impl Process {
             };
             (node, words)
         };
-        let (esdp, receiver) = found;
-        let _ = arinsal_sched::erts_queue_message(esdp, receiver, sender, envelope);
+        let _ = arinsal_sched::erts_queue_proc_message(esdp, receiver.proc_ref(), envelope);
         self.bump_send_reds(words);
     }
 

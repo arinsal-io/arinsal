@@ -70,7 +70,7 @@ pub fn erts_set_aux_work_timeout(ix: usize, type_: u32, enable: bool) -> u32 {
 
 /// Set up the timer on the current scheduler's wheel, or notify scheduler 1.
 pub fn setup_aux_work_timer(esdp: Option<&ErtsSchedulerData>) {
-    if let Some(esdp) = esdp.filter(|esdp| esdp.timer_wheel.get().as_ref().is_some()) {
+    if let Some(esdp) = esdp.filter(|esdp| esdp.timer_wheel.get().is_some()) {
         start_aux_work_timer(esdp);
     } else {
         ssi::set_aux_work_flags_wakeup_nob(
@@ -85,7 +85,6 @@ fn start_aux_work_timer(esdp: &ErtsSchedulerData) {
     let pos = (now - 1).div_euclid(1_000_000) + 1001;
     esdp.timer_wheel
         .get()
-        .as_ref()
         .expect("normal scheduler wheel")
         .set_timer(
             aux_work_tmo().timer.node(),

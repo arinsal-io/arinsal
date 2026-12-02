@@ -1193,9 +1193,10 @@ impl Cons<'_> {
     }
 }
 
+/// Count a proper list, returning `-1` for any other tail.
 // Port of erts/emulator/beam/utils.c:345-354 (erts_list_length), OTP-29.1.1.
 #[inline(never)]
-fn proper_list_len(mut current: Term) -> isize {
+pub fn proper_list_len(mut current: Term) -> isize {
     let mut len = 0isize;
     while current.0 & 2 == 0 {
         len = len.wrapping_add(1);

@@ -3,8 +3,8 @@
 //! Port of erts/emulator/beam/erl_bif_unique.c and erl_bif_unique.h, OTP-29.1.1.
 
 use std::cell::Cell;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Once, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Low 18 bits of a reference number (`REF_MASK` in `erl_term.h`).
@@ -168,27 +168,24 @@ fn global_ref_counter() -> &'static AtomicU64 {
     GLOBAL.get_or_init(|| AtomicU64::new(initial_ref()))
 }
 
-#[derive(Clone, Copy)]
+#[repr(align(64))]
 struct UniqueLayout {
     left_shift: u32,
     right_shift: u32,
     mask: u64,
 }
 
-static LAYOUT_BITS: AtomicU64 = AtomicU64::new(5);
+static UNIQUE_LAYOUT: OnceLock<UniqueLayout> = OnceLock::new();
+const DEFAULT_LAYOUT: UniqueLayout = layout_for(5);
 static NORMAL_SCHEDULERS: AtomicU64 = AtomicU64::new(1);
 
 /// Set the node's scheduler counts at startup, before starting its scheduler threads.
 // Port of erts/emulator/beam/erl_bif_unique.c (`init_unique_integer`), OTP-29.1.1.
 pub fn init_unique_scheduler_count(normal: u32, dirty_cpu: u32, dirty_io: u32) {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
+    UNIQUE_LAYOUT.get_or_init(|| {
         NORMAL_SCHEDULERS.store(u64::from(normal.max(1)), Ordering::Relaxed);
-        let max = u64::from(normal)
-            .saturating_add(u64::from(dirty_cpu))
-            .saturating_add(u64::from(dirty_io))
-            .max(1);
-        LAYOUT_BITS.store(u64::from(max.ilog2() + 1), Ordering::Relaxed);
+        let max = u64::from(normal) + u64::from(dirty_cpu) + u64::from(dirty_io);
+        layout_for(max.max(1).ilog2() + 1)
     });
     assert_eq!(
         normal.max(1),
@@ -205,15 +202,14 @@ pub fn normal_scheduler_count() -> u32 {
 }
 
 #[inline]
-fn unique_layout() -> UniqueLayout {
-    layout_for(LAYOUT_BITS.load(Ordering::Relaxed).max(1))
+fn unique_layout() -> &'static UniqueLayout {
+    UNIQUE_LAYOUT.get().unwrap_or(&DEFAULT_LAYOUT)
 }
 
-fn layout_for(bits: u64) -> UniqueLayout {
-    let bits = bits.min(63);
+const fn layout_for(bits: u32) -> UniqueLayout {
     UniqueLayout {
-        left_shift: bits as u32,
-        right_shift: 64 - bits as u32,
+        left_shift: bits,
+        right_shift: 64 - bits,
         mask: (1_u64 << bits) - 1,
     }
 }
@@ -233,13 +229,10 @@ pub fn next_unique_integer(positive: bool) -> i128 {
     )
 }
 
-fn combine_unique(thr_id: u64, unique: u64, positive: bool, layout: UniqueLayout) -> i128 {
+// Port of erts/emulator/beam/erl_bif_unique.c (bld_unique_integer_term), OTP-29.1.1.
+fn combine_unique(thr_id: u64, unique: u64, positive: bool, layout: &UniqueLayout) -> i128 {
     let mut low = thr_id | unique.wrapping_shl(layout.left_shift);
-    let mut high = if layout.right_shift >= 64 {
-        0
-    } else {
-        (unique >> layout.right_shift) & layout.mask
-    };
+    let mut high = unique.wrapping_shr(layout.right_shift) & layout.mask;
     if positive {
         low = low.wrapping_add(1);
         if low == 0 {
@@ -286,10 +279,11 @@ pub fn next_unique_monotonic_positive() -> i128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use similar_asserts::assert_eq;
 
     #[test]
     fn debug_unique_integer_follows_the_layout_width() {
-        let build = |bits, val0, val1| combine_unique(val0, val1, false, layout_for(bits));
+        let build = |bits, val0, val1| combine_unique(val0, val1, false, &layout_for(bits));
         assert_eq!(build(5, 0, 1), MIN_SMALL + 32);
         assert_eq!(build(6, 0, 1), MIN_SMALL + 64);
         assert_eq!(build(6, 3, 0), MIN_SMALL + 3);

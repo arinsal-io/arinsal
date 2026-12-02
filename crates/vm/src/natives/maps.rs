@@ -1,15 +1,15 @@
-//! Map iterator primitives used by the OTP maps module.
+//! Port of erts/emulator/beam/erl_map.c (erts_internal_map_next_3), OTP-29.1.1.
 
 use crate::Process;
-use arinsal_term::{HeapReservation, Term, TermBuilder, TermKind, Tuple3Chain, atoms};
+use arinsal_term::{
+    HeapAlloc, HeapReservation, Term, TermBuilder, TermKind, Tuple3Chain, WStack, atoms,
+};
 
-/// `BIF_ERROR` of `erts_internal_map_next_3`: `BADARG` or `SYSTEM_LIMIT`. The C BIF never
-/// `BIF_TRAP`s (`BIF_RET` / `BIF_ERROR` and `BUMP_REDS` / `BUMP_ALL_REDS` only).
+/// `BIF_ERROR(BADARG)` from `erts_internal_map_next_3`.
 // Port of erts/emulator/beam/erl_map.c:3636 (erts_internal_map_next_3), OTP-29.1.1.
 #[derive(Clone, Copy)]
 pub(crate) enum MapNextError {
     Badarg,
-    SystemLimit,
 }
 
 /// Elements returned on the first `path = 0` hashmap call.
@@ -33,12 +33,6 @@ fn badarg() -> MapNextError {
     MapNextError::Badarg
 }
 
-#[cold]
-#[inline(never)]
-fn system_limit() -> MapNextError {
-    MapNextError::SystemLimit
-}
-
 /// `DECLARE_WSTACK` holds 16 words, or four `WSTACK_PUSH4` frames, before growing.
 /// Port of erts/emulator/beam/global.h:493-516, OTP-29.1.1.
 const WSTACK_INLINE_FRAMES: usize = 4;
@@ -52,97 +46,6 @@ struct Frame {
     idx: usize,
     sz: usize,
     ptr: *const u64,
-}
-
-impl Frame {
-    const EMPTY: Self = Self {
-        node: Term::NIL,
-        idx: 0,
-        sz: 0,
-        ptr: std::ptr::null(),
-    };
-}
-
-/// The inline and growing storage used by OTP's WSTACK macros.
-// Port of erts/emulator/beam/global.h:493-516, 623-655 and utils.c:238-262, OTP-29.1.1.
-struct WStack {
-    inline: [Frame; WSTACK_INLINE_FRAMES],
-    grown: Option<Box<[Frame]>>,
-    len: usize,
-}
-
-impl WStack {
-    #[inline(always)]
-    fn new() -> Self {
-        Self {
-            inline: [Frame::EMPTY; WSTACK_INLINE_FRAMES],
-            grown: None,
-            len: 0,
-        }
-    }
-
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    #[inline(always)]
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    fn get(&self, index: usize) -> &Frame {
-        debug_assert!(index < self.len);
-        if let Some(grown) = self.grown.as_ref() {
-            &grown[index]
-        } else {
-            &self.inline[index]
-        }
-    }
-
-    #[inline(always)]
-    fn push(&mut self, frame: Frame) -> Result<(), ()> {
-        if self.len == WSTACK_INLINE_FRAMES && self.grown.is_none() {
-            self.grow(WSTACK_INLINE_FRAMES * 2)?;
-        } else if let Some(grown) = self.grown.as_ref()
-            && self.len == grown.len()
-        {
-            self.grow(grown.len() * 2)?;
-        }
-        if let Some(grown) = self.grown.as_mut() {
-            grown[self.len] = frame;
-        } else {
-            self.inline[self.len] = frame;
-        }
-        self.len += 1;
-        Ok(())
-    }
-
-    #[inline(always)]
-    fn pop(&mut self) -> Option<Frame> {
-        if self.len == 0 {
-            return None;
-        }
-        let index = self.len - 1;
-        let frame = *self.get(index);
-        self.len = index;
-        Some(frame)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn grow(&mut self, size: usize) -> Result<(), ()> {
-        let mut frames = Vec::new();
-        frames.try_reserve_exact(size).map_err(|_| ())?;
-        if let Some(grown) = &self.grown {
-            frames.extend_from_slice(grown);
-        } else {
-            frames.extend_from_slice(&self.inline);
-        }
-        frames.resize(size, Frame::EMPTY);
-        self.grown = Some(frames.into_boxed_slice());
-        Ok(())
-    }
 }
 
 /// A decoded HAMT node: `sz` children starting at `ptr`.
@@ -257,9 +160,7 @@ fn chunk_len(reductions: i32, map_size: usize) -> usize {
 }
 
 /// Port of erts/emulator/beam/erl_map.c:3790-4130 (hashmap branch of erts_internal_map_next_3),
-/// OTP-29.1.1. Terms are built with `HAlloc` semantics (heap fragment on shortage, never a GC),
-/// so the node pointers kept on the stack stay valid; only the words used are allocated, which
-/// is what `HRelease` leaves of erts' worst-case reservation.
+/// OTP-29.1.1. `HAlloc` uses a fragment on shortage, keeping the node pointers valid.
 fn hamt_next(
     process: &mut Process,
     path: Term,
@@ -275,7 +176,7 @@ fn hamt_next(
     }
 
     // Look for the leaf to start at, pushing each node on the way.
-    let mut stack = WStack::new();
+    let mut stack = WStack::<Frame, WSTACK_INLINE_FRAMES>::new();
     let mut cur = NodeCursor::new(map)?;
     let mut curr_path = digits.get(0);
     let mut digit = 0usize;
@@ -295,18 +196,16 @@ fn hamt_next(
         if is_leaf_word(word) {
             break;
         }
-        stack
-            .push(Frame {
-                node: cur.node,
-                idx: if list_mode {
-                    idx.wrapping_sub(1)
-                } else {
-                    idx + 1
-                },
-                sz: cur.sz,
-                ptr: cur.ptr,
-            })
-            .map_err(|_| system_limit())?;
+        stack.push(Frame {
+            node: cur.node,
+            idx: if list_mode {
+                idx.wrapping_sub(1)
+            } else {
+                idx + 1
+            },
+            sz: cur.sz,
+            ptr: cur.ptr,
+        });
         // SAFETY: a non-leaf child word of a live HAMT node is a boxed node term.
         cur = NodeCursor::new(unsafe { Term::from_raw_bits(word) })?;
         curr_path >>= PATH_ELEM_SIZE;
@@ -363,9 +262,7 @@ fn hamt_next(
                     break;
                 }
                 let (key, value) = leaf_pair(word);
-                TermBuilder::new(&mut region)
-                    .chain3_push(&mut chain, key, value)
-                    .map_err(|_| system_limit())?;
+                TermBuilder::new(&mut region).chain3_push(&mut chain, key, value);
                 elems -= 1;
                 idx += 1;
             }
@@ -373,38 +270,32 @@ fn hamt_next(
         if elems == 0 {
             if idx < cur.sz {
                 // More elements in this node.
-                stack
-                    .push(Frame {
-                        node: cur.node,
-                        idx: enc(idx),
-                        sz: cur.sz,
-                        ptr: cur.ptr,
-                    })
-                    .map_err(|_| system_limit())?;
+                stack.push(Frame {
+                    node: cur.node,
+                    idx: enc(idx),
+                    sz: cur.sz,
+                    ptr: cur.ptr,
+                });
             } else {
                 // Pop to find the next value.
                 while let Some(f) = stack.pop() {
                     if f.idx < f.sz {
-                        stack
-                            .push(Frame {
-                                idx: enc(f.idx),
-                                ..f
-                            })
-                            .map_err(|_| system_limit())?;
+                        stack.push(Frame {
+                            idx: enc(f.idx),
+                            ..f
+                        });
                         break;
                     }
                 }
             }
             break;
         } else if idx < cur.sz {
-            stack
-                .push(Frame {
-                    node: cur.node,
-                    idx: enc(idx),
-                    sz: cur.sz,
-                    ptr: cur.ptr,
-                })
-                .map_err(|_| system_limit())?;
+            stack.push(Frame {
+                node: cur.node,
+                idx: enc(idx),
+                sz: cur.sz,
+                ptr: cur.ptr,
+            });
             // SAFETY: `idx < sz` and the word is not a leaf, so it is a boxed node term.
             cur = NodeCursor::new(unsafe { Term::from_raw_bits(cur.word(idx)) })?;
             idx = if list_mode { cur.sz - 1 } else { 0 };
@@ -452,14 +343,16 @@ fn hamt_next(
         let path = if use_big {
             slot -= 1;
             big[slot] = path_word;
-            builder.pos_bignum_from_digits(&big[slot..big_len])
+            builder
+                .pos_bignum_from_digits(&big[slot..big_len])
+                .expect("HAMT depth bounds the path bignum arity")
         } else {
-            Ok(builder.int_from_u64(path_word))
-        }
-        .map_err(|_| system_limit())?;
+            builder.int_from_u64(path_word)
+        };
         if list_mode {
-            res = builder.cons(map, res);
-            builder.cons(path, res)
+            let hp = builder.heap_alloc().alloc_halloc(4);
+            res = arinsal_term::raw::cons_at(hp, map, res);
+            arinsal_term::raw::cons_at(hp.wrapping_add(2), path, res)
         } else {
             let next = builder.cons(path, map);
             chain.finish(next)
@@ -491,8 +384,9 @@ fn flat_next(
         return Err(badarg());
     }
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    arinsal_maps::flatmap_next_checked(map, n, list_mode, acc, &mut heap)
-        .map_err(|_| system_limit())
+    Ok(arinsal_maps::flatmap_next_checked(
+        map, n, list_mode, acc, &mut heap,
+    ))
 }
 
 /// Port of erts/emulator/beam/erl_map.c:3655-3706, OTP-29.1.1.
@@ -515,9 +409,7 @@ fn ordered_next(
         // SAFETY: the iterator path is a list on the live heap.
         let (key, tail) = unsafe { path.cons_ref() }.ok_or_else(badarg)?;
         let value = map.get(key).ok_or_else(badarg)?;
-        builder
-            .chain3_push(&mut chain, key, value)
-            .map_err(|_| system_limit())?;
+        builder.chain3_push(&mut chain, key, value);
         path = tail;
         elems -= 1;
     }
@@ -539,40 +431,11 @@ fn ordered_next(
 
 /// `erts_internal:map_next/3`.
 /// Port of erts/emulator/beam/erl_map.c:3636 (erts_internal_map_next_3), OTP-29.1.1.
-pub(crate) fn map_next(process: &mut Process, args: &[Term]) -> Result<Term, MapNextError> {
-    if let Some((path, flat, list_mode, mode)) = flatmap_step(args) {
-        return flat_next(process, path, flat, list_mode, mode);
-    }
-    map_next_general(process, args)
-}
-
-/// The hot case: a small path over a flatmap, in iterator mode or in list mode (`mode` is
-/// the accumulator list). The flag tells which.
-#[inline(always)]
-fn flatmap_step(args: &[Term]) -> Option<(Term, arinsal_maps::CheckedFlatMap, bool, Term)> {
-    if let &[path, map, mode] = args
-        && path.as_small().is_some()
-        && let Ok(checked) = arinsal_maps::checked_map(map)
-        && let arinsal_maps::CheckedMapKind::Flatmap(flat) = checked.kind()
-    {
-        if mode == ITERATOR {
-            return Some((path, flat, false, mode));
-        }
-        if mode == Term::NIL || mode.classify() == TermKind::List {
-            return Some((path, flat, true, mode));
-        }
-    }
-    None
-}
-
-#[inline(never)]
-fn map_next_general(process: &mut Process, args: &[Term]) -> Result<Term, MapNextError> {
-    if args.len() != 3 {
-        return Err(badarg());
-    }
-    let path = args[0];
-    let map = arinsal_maps::checked_map(args[1]).map_err(|_| badarg())?;
-    let mode = args[2];
+pub(crate) fn map_next(
+    process: &mut Process,
+    [path, map, mode]: [Term; 3],
+) -> Result<Term, MapNextError> {
+    let map = arinsal_maps::checked_map(map).map_err(|_| badarg())?;
     let iterator = mode == ITERATOR;
     let list_mode = !iterator && (mode == Term::NIL || mode.classify() == TermKind::List);
     if !iterator && !list_mode {

@@ -72,7 +72,9 @@ pub struct ErtsSchedulerData {
     /// Scheduler-owned auxiliary work.
     pub aux_work_data: ErtsAuxWorkData,
     /// The normal scheduler's timer wheel. Dirty schedulers have no wheel.
-    pub timer_wheel: Cell<raw::timer_wheel::SchedulerTimerWheel>,
+    pub timer_wheel: Cell<Option<&'static twheel::TimerWheel>>,
+    /// Reference into the wheel's cached native monotonic deadline.
+    pub next_tmo_ref: Cell<Option<&'static Cell<i64>>>,
 }
 
 impl ErtsSchedulerData {

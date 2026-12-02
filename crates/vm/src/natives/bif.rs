@@ -1963,7 +1963,7 @@ fn unlink(process: &mut Process, reg: *mut u64, other: Term, me: Pid) -> Result<
     let true_term = Term::atom(atoms::TRUE);
     let ok = Ok(true_term);
     if other.is_port() {
-        if let Some(reference) = crate::port::unlink(process, reg, other, me)? {
+        if let Some(reference) = crate::port::unlink(process, other, me)? {
             return send_await_result(process, reference, true_term, true_term);
         }
         return ok;
@@ -2081,13 +2081,11 @@ fn send_exit_signal_bif(
         if exit2_suicide {
             // Port of erts/emulator/beam/bif.c:1763-1771: fetch the self-signal before trapping
             // to the hidden erts_internal:await_exit/0 export.
-            return with_sched(process, reg, |_vm, process, ctx| {
-                crate::proc_create::raw::fetch_signals(process, ctx);
-                Err(VmError::TrapExport(crate::ExportTrap::new(
-                    crate::natives::sys::await_exit_trap_export(),
-                    Vec::new(),
-                )))
-            })?;
+            crate::proc_create::raw::fetch_signals(process);
+            return Err(VmError::TrapExport(crate::ExportTrap::new(
+                crate::natives::sys::await_exit_trap_export(),
+                Vec::new(),
+            )));
         }
         return ok;
     }

@@ -10,6 +10,61 @@ fn envelope() -> Message {
 }
 
 #[test]
+fn reply_heap_allocation_uses_main_lock_and_queue_mode() {
+    use arinsal_sched::{Priority, psflg};
+    use std::sync::atomic::Ordering;
+
+    let runtime = crate::boot::test_runtime();
+    let scheduler = runtime.scheduler().unwrap();
+    let mut child = scheduler
+        .spawn_unscheduled_handle(Process::new(runtime), Priority::Normal)
+        .unwrap();
+    let pid = child.pid();
+    scheduler
+        .with_proc_lookup_raw(pid, |receiver| {
+            let allocate = |current: Option<&mut Process>| {
+                let mut storage = None;
+                Message::alloc_message_heap(
+                    receiver,
+                    current,
+                    Term::atom(arinsal_term::atoms::SYSTEM),
+                    3,
+                    |heap| TermBuilder::new(heap).tuple2(Term::NIL, Term::NIL),
+                    |mut node| {
+                        storage = Some((
+                            node.heap_fragment().is_some(),
+                            super::queued(&node).has_heap_frag(),
+                        ));
+                    },
+                );
+                storage.unwrap()
+            };
+            assert_eq!(allocate(None), (false, true));
+            child
+                .with_task::<Process, _>(|process| {
+                    let before = process.heap.used_words();
+                    assert_eq!(allocate(Some(process)), (false, false));
+                    assert_eq!(process.heap.used_words(), before + 3);
+                })
+                .unwrap();
+            receiver
+                .proc_state()
+                .fetch_or(psflg::OFF_HEAP_MSGQ, Ordering::Relaxed);
+            assert_eq!(allocate(None), (true, false));
+            receiver
+                .proc_state()
+                .fetch_and(!psflg::OFF_HEAP_MSGQ, Ordering::Relaxed);
+            drop(child);
+            assert_eq!(allocate(None), (false, false));
+            receiver
+                .proc_state()
+                .fetch_or(psflg::DIRTY_RUNNING, Ordering::Relaxed);
+            assert_eq!(allocate(None), (false, true));
+        })
+        .unwrap();
+}
+
+#[test]
 fn off_heap_message_fragment_stays_outside_gc_roots_until_removed() {
     let mut process = Process::new(crate::boot::test_runtime());
     arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));

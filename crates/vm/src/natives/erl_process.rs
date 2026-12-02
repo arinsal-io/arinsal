@@ -388,7 +388,7 @@ pub(crate) fn erl_create_process(
             seq_reply_token,
         )?;
     }
-    // add2runq on the parent's run queue: `erts_proc_sched_data(parent)`.
+    // Activate the child after releasing its main lock.
     arinsal_sched::erts_proc_sched_data(parent, |_, esdp| {
         arinsal_sched::erts_schedule_spawned(esdp, spawned)
     })
@@ -531,10 +531,11 @@ fn create_child(
     let (module, function, args) = call;
     // `p->u.initial`: the spawned MFA, or `so->mfa` of a spawn_request.
     let (m, f, arity) = so.mfa.unwrap_or(mfa);
-    // Port of erts/emulator/beam/erl_process.c (erl_create_process: erts_get_runq), OTP-29.1.1:
-    // resolve the parent's run queue once and keep its non-owning runtime borrow through enqueue.
     let runtime = parent.runtime;
     let scheduler = runtime.scheduler()?;
+    let parent_probe = *parent
+        .signal_probe()
+        .expect("a running process has a signal probe");
     let defaults = crate::natives::sys::gc_spawn_defaults(runtime);
     // `SPO_USE_ARGS`: the parsed values; otherwise H_MIN_SIZE, BIN_VH_MIN_SIZE, H_MAX_SIZE and
     // erts_max_gen_gcs.
@@ -648,6 +649,7 @@ fn create_child(
         Ok(())
     };
     let spawned = scheduler.spawn_unscheduled_try_prepare_init(
+        parent_probe.process::<Process>(),
         || {
             // erts allocates the Process before sizing the copied argument graph and
             // allocating its initial heap.
@@ -902,8 +904,7 @@ fn request_system_task(
             (
                 crate::signals::RemoteOp::CheckProcessCode {
                     module,
-                    async_request: Some(Message::copy_from(req_id)?),
-                    kill: false,
+                    request_id: Message::copy_from(req_id)?,
                 },
                 "check_process_code",
             )

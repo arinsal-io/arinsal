@@ -10,6 +10,14 @@ use crate::{
 };
 use arinsal_term::Term;
 
+/// `F_SENSITIVE` in the all-trace-flags word.
+// Port of erts/emulator/beam/erl_process.h (F_TRACE_FLAG), OTP-29.1.1.
+pub const F_SENSITIVE: u32 = 1 << 3;
+
+/// `F_TRACE_RECEIVE` in the all-trace-flags word.
+// Port of erts/emulator/beam/erl_process.h (F_TRACE_FLAG), OTP-29.1.1.
+pub const F_TRACE_RECEIVE: u32 = 1 << 5;
+
 /// One `ErtsTracerRef` linked from a tracee.
 pub struct ErtsTracerRef<Tr, S> {
     next: Option<Box<Self>>,

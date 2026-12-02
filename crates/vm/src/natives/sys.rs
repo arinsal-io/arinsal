@@ -8,7 +8,8 @@ use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_pterm::RetiredArea;
 use arinsal_sched::{
-    Event, MessageQueueList, Payload, RunCtx, SavedNMSignals, SigCont, Signal, YieldAdjMsgQOwner,
+    Event, MessageQueueList, Payload, Pid, RunCtx, SavedNMSignals, SigCont, Signal,
+    YieldAdjMsgQOwner,
 };
 use arinsal_term::{
     FragmentIndex, HeapReservation, SharedCopyCache, Term, TermBuilder, TermKind, copy_term,
@@ -133,17 +134,15 @@ pub(crate) fn await_exit_trap_export() -> &'static arinsal_term::ExportEntry {
 
 /// Handle incoming signals after `exit/2` sent a terminating signal to its own process.
 // Port of erts/emulator/beam/bif.c:1699-1715 (`erts_internal_await_exit_trap`), OTP-29.1.1.
-pub(crate) extern "C" fn await_exit_trap_0(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn await_exit_trap_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let result = crate::natives::bif::with_sched(process, reg, |_vm, process, ctx| {
+    let result = (|| {
         let mut reds = process.heap.abi.fcalls;
         let max_reds = reds;
-        let mut state = ctx.proc_state().load(Ordering::Acquire);
-        crate::proc_create::raw::handle_incoming(
-            process, ctx, &mut state, &mut reds, max_reds, true,
-        );
+        let mut state = process.heap.abi.state.load(Ordering::Relaxed);
+        crate::proc_create::raw::handle_incoming(process, &mut state, &mut reds, max_reds, true);
         crate::process::bump_fcalls(&mut process.heap.abi.fcalls, reds);
         Process::erts_bif_chk_exited(process)?;
         crate::bif_traps::vbump_all_reds(process);
@@ -151,8 +150,7 @@ pub(crate) extern "C" fn await_exit_trap_0(c_p: *mut ProcessHeader, reg: *mut u6
             await_exit_trap_export(),
             Vec::new(),
         )))
-    })
-    .flatten();
+    })();
     crate::natives::bif::bif_ret(c_p, i, result)
 }
 
@@ -251,7 +249,6 @@ pub(crate) fn initialize_statistics_origins() {
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:8128 (`handle_cla`), OTP-29.1.1.
 pub(crate) fn handle_cla(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, Process>,
     signal: SaveField,
     node: MessageNodePtr,
     limit: i32,
@@ -369,7 +366,12 @@ pub(crate) fn handle_cla(
         return cnt;
     };
     destroy_adj_msgq_yield_markers(&mut process.inbox.entries, &mut progress);
-    send_cla_reply(ctx, node, Term::atom(result));
+    send_cla_reply(
+        process.runtime,
+        process.self_pid().expect("a running process has a pid"),
+        node,
+        Term::atom(result),
+    );
     cnt.min(REDS_FACTOR * crate::process::CONTEXT_REDS)
 }
 
@@ -493,16 +495,24 @@ fn destroy_adj_msgq_yield_markers(
 }
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (send_cla_reply), OTP-29.1.1.
-fn send_cla_reply(ctx: &mut RunCtx<'_, Process>, mut node: MessageNode, result: Term) {
+fn send_cla_reply(
+    runtime: &crate::process::Runtime,
+    sender: Pid,
+    mut node: MessageNode,
+    result: Term,
+) {
     node.clear_next();
     let Payload::Signal(Signal::LiteralAreaCopy(copy)) = &mut node.payload else {
         unreachable!("CLA reply reuses the request node");
     };
     let requester = copy.requester;
     let request = std::mem::replace(&mut copy.request, Message::immediate(Term::NIL));
-    node.payload = Payload::Message(request.literal_copy_reply(result), ctx.pid().into());
+    node.payload = Payload::Message(request.literal_copy_reply(result), sender.into());
     arinsal_sched::event_node_set_tag(&mut node);
-    match ctx.queue_message_node(requester, node) {
+    let scheduler = runtime
+        .scheduler()
+        .expect("a running process has a scheduler");
+    match scheduler.send_node(requester, node) {
         Ok(()) | Err(arinsal_sched::Error::NoProcess) => {}
         Err(error) => panic!("literal-copy reply has no send error except NoProcess: {error}"),
     }
@@ -512,14 +522,15 @@ fn send_cla_reply(ctx: &mut RunCtx<'_, Process>, mut node: MessageNode, result: 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_cla: exiting), OTP-29.1.1.
 pub(crate) fn handle_cla_exiting(
     entries: &mut MessageQueueList<Event<Message>>,
-    ctx: &mut RunCtx<'_, Process>,
+    runtime: &crate::process::Runtime,
+    sender: Pid,
     mut node: MessageNode,
 ) {
     let Payload::Signal(Signal::LiteralAreaCopy(copy)) = &mut node.payload else {
         unreachable!("CLA exit handling consumes the request");
     };
     destroy_adj_msgq_yield_markers(entries, &mut copy.yield_data);
-    send_cla_reply(ctx, node, Term::atom(arinsal_term::atoms::OK));
+    send_cla_reply(runtime, sender, node, Term::atom(arinsal_term::atoms::OK));
 }
 
 /// Collect the active literal area and return the system task's reduction cost.
@@ -776,10 +787,7 @@ pub(crate) extern "C" fn bif_handle_signals_return_2(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let result = crate::natives::bif::with_sched(process, reg, |_vm, process, ctx| {
-        process.bif_handle_signals_return(ctx, from, value)
-    })
-    .flatten();
+    let result = process.bif_handle_signals_return(from, value);
     crate::natives::bif::bif_ret(c_p, i, result)
 }
 

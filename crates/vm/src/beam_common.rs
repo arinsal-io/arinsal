@@ -56,14 +56,8 @@ pub(crate) fn erts_hibernate(c_p: &mut Process, regs: &mut [Term], arity: usize)
 
 /// `erts_proc_sig_fetch(c_p)` then `mq_len == 0`.
 fn hibernate_mq_empty_after_fetch(c_p: &mut Process) -> bool {
-    arinsal_sched::erts_proc_sched_data(c_p, |process, esdp| {
-        arinsal_sched::RunCtx::with_current(esdp, |ctx| {
-            crate::proc_create::raw::fetch_signals(process, ctx);
-            process.inbox.is_empty()
-        })
-    })
-    .flatten()
-    .unwrap_or(true)
+    crate::proc_create::raw::fetch_signals(c_p);
+    c_p.inbox.is_empty()
 }
 
 fn term(raw: u64) -> Term {

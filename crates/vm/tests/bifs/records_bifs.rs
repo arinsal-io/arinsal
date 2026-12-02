@@ -2,9 +2,11 @@ use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
 use arinsal_vm::VmError;
 
 const SOURCE: &str = "-module(vm_records_bifs).\n\
-    -export([create_query_update/0, errors/0, definition/0, native_syntax/0, native_record_order/0, native_record_roundtrip/0, internal_hash_record/0]).\n\
+    -export([create_query_update/0, errors/0, definition/0, native_definitions/0, native_syntax/0, native_record_order/0, native_record_roundtrip/0, internal_hash_record/0]).\n\
+    -export_record([def_info]).\n\
     -record(user, {id = 7, name = guest, active = true}).\n\
     -record #empty{}.\n\
+    -record #def_info{zzzz = {default, [1, 2]}, true, aaaa = 2}.\n\
     -record #order{zzzz = 0, true = 1, aaaa = 2, wwww = 3}.\n\
     create_query_update() ->\n\
         R = records:create(vm_records_bifs, user, [{name, alice}, {id, 11}], #{is_exported => true}),\n\
@@ -16,9 +18,14 @@ const SOURCE: &str = "-module(vm_records_bifs).\n\
         {F(fun() -> records:create(1, user, [], #{is_exported => true}) end),\n\
          F(fun() -> records:create(m, n, [], nope) end),\n\
          F(fun() -> records:create(m, n, [{1, value}], #{is_exported => true}) end),\n\
+         F(fun() -> records:create(m, n, {{key, value}}, #{is_exported => true}) end),\n\
+         F(fun() -> records:create(m, n, [[key, value]], #{is_exported => true}) end),\n\
          F(fun() -> records:get(name, nope) end),\n\
          F(fun() -> records:get_field_names(nope) end)}.\n\
     definition() -> records:get_definition(vm_records_bifs, user).\n\
+    native_definitions() ->\n\
+        {records:get_definition(vm_records_bifs, def_info),\n\
+         records:get_definition(vm_records_bifs, empty)}.\n\
     native_syntax() ->\n\
         R = #user{}, U = R#user{name = alice, id = 9},\n\
         {R#user.id, R#user.name, U#user.id, U#user.name, record_info(fields, user)}.\n\
@@ -44,6 +51,9 @@ fn run(function: &str) {
         .unwrap();
     reference.load("vm_records_bifs", &beam).unwrap();
     let expected = reference.call("vm_records_bifs", function, &[]);
+    if function == "native_definitions" {
+        assert!(matches!(expected, CallResult::Ok(_)), "{expected:?}");
+    }
     let actual = if function == "internal_hash_record" {
         CallResult::Ok(crate::common::peer_eval(
             &[],
@@ -79,6 +89,11 @@ fn records_bifs_errors_match_otp() {
 
 #[test]
 fn records_bifs_definition_uses_loaded_recs_chunk() {
+    run("native_definitions");
+}
+
+#[test]
+fn records_bifs_definition_rejects_classic_records() {
     run("definition");
 }
 

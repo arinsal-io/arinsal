@@ -14,6 +14,7 @@
 
 use std::marker::PhantomData;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::raw::{self, PrivQInner};
 use super::{
@@ -515,6 +516,34 @@ impl<T: SignalHost> MessageQueueList<T> {
         q.last = other.last;
         q.len += len as usize;
         other.reset();
+    }
+
+    /// Splice a nonempty in-queue onto the inner or middle queue. Returns whether the
+    /// inner queue grew and the state flags to publish after accounting for the new length.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:1366-1433 (erts_proc_sig_fetch__),
+    // OTP-29.1.1.
+    #[inline(always)]
+    pub fn splice_fetched(
+        &mut self,
+        incoming: &mut SignalQueue<T>,
+        cont: &mut SigCont<'_, T>,
+        trace_flags: &AtomicU32,
+    ) -> (bool, u32) {
+        use crate::erl_trace::{F_SENSITIVE, F_TRACE_RECEIVE};
+
+        debug_assert!(!incoming.is_empty());
+        if !incoming.has_non_messages()
+            && cont.is_empty()
+            && trace_flags.load(Ordering::Acquire) & (F_SENSITIVE | F_TRACE_RECEIVE)
+                != F_TRACE_RECEIVE
+        {
+            self.append(incoming);
+            (true, 0)
+        } else if cont.append(incoming) {
+            (false, crate::psflg::SIG_Q)
+        } else {
+            (false, 0)
+        }
     }
 
     /// Unlink the node `field` points at; `last` follows. The save pointer is the caller's.

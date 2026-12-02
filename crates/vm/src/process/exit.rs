@@ -287,19 +287,7 @@ impl Process {
         // ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS_AFTER: keep the exit reason in place.
         self.set_gc_enabled(false);
         // ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS_AFTER fetches under MSGQ before the links phase.
-        let spliced = ctx.fetch_exit_signals(
-            &mut arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.inbox.cont_token),
-            &mut self.inbox.entries,
-            |flags| crate::trace::is_traced_word(flags, crate::trace::RECEIVE),
-        );
-        if spliced {
-            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                &mut self.psd,
-                &mut self.inbox,
-                self.runtime,
-                self.heap.abi.self_pid,
-            );
-        }
+        crate::proc_create::raw::fetch_exit_signals(self, ctx.process());
         let links = self.links.drain();
         for node in links {
             self.erts_proc_exit_handle_link(ctx, node, reason);

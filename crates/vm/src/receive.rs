@@ -973,12 +973,7 @@ pub extern "C" fn erts_msgq_recv_marker_insert(header: *mut arinsal_beamasm::Pro
     let Some(process) = crate::native_hooks::enter_runtime(header) else {
         return 0;
     };
-    arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-        arinsal_sched::RunCtx::with_current(esdp, |ctx| {
-            crate::proc_create::raw::fetch_signals(process, ctx)
-        })
-    })
-    .expect("native code runs inside an executor slice, which publishes its scheduler data");
+    crate::proc_create::raw::fetch_signals(process);
     match process.reserve_receive_marker() {
         Ok(marker) => crate::native_hooks::raw(marker),
         Err(_) => {
@@ -1043,11 +1038,7 @@ pub extern "C" fn erts_proc_sig_receive_helper(
         return 0;
     }
     let c_p = c_p.cast::<Process>();
-    let esdp = raw::receive_scheduler_data(c_p);
-    let result = arinsal_sched::erts_proc_sched_data_addr(esdp, |esdp| {
-        Process::receive_helper(c_p, esdp, fcalls, neg_o_reds)
-    })
-    .expect("loop_rec runs on the process's normal scheduler");
+    let result = Process::receive_helper(c_p, fcalls, neg_o_reds);
     let (consumed, message, get_out) = match result {
         (consumed, crate::process::ReceiveHelper::Message(node)) => {
             (consumed, node.as_ptr() as u64, 0)

@@ -9,13 +9,6 @@ use arinsal_term::GcRootSet;
 use std::ffi::c_void;
 use std::ptr::{NonNull, null_mut};
 
-/// Read the scheduler address published by schedule-in for the native `loop_rec`.
-// Port of erts/emulator/beam/erl_process.h:2595 (erts_proc_sched_data), OTP-29.1.1.
-pub(super) fn receive_scheduler_data(c_p: *const Process) -> arinsal_sched::SchedDataAddr<Process> {
-    // SAFETY: the native fragment passes the running process under MAIN.
-    unsafe { (*c_p).scheduler_data.addr() }
-}
-
 /// `ERTS_SIG_IS_RECV_MARKER(c_p->sig_qs.first)` with MAIN held.
 // Port of erts/emulator/beam/erl_proc_sig_queue.h:2343, OTP-29.1.1.
 #[inline(always)]

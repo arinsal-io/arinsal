@@ -104,7 +104,7 @@ pub use heap::{
     HeapReservationState, HeapTermSlot, IovecSegment, LiteralArea, MfaLocation, NativeAbi,
     NifCallSaved, ProcessHeap, S_REDZONE, S_RESERVED, StackWord, TemporaryHeap,
     TemporaryHeapFactory, TemporaryTermBuffer, TermBuilder, Tuple3Chain, TupleBuilder, VecHeap,
-    flat_key_cmp, heap_bits_size, neg_bignum_prefix_at, pflags, pos_bignum_prefix_at,
+    flat_key_cmp, heap_bits_size, map1_at, neg_bignum_prefix_at, pflags, pos_bignum_prefix_at,
     release_halloc_tail, tuple2_at, tuple3_at, tuple4_at, write_heap_bitstring,
 };
 pub use identity::Identity;
