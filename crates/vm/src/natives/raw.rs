@@ -8,6 +8,21 @@ use super::erl_bif_lists::{AppendContext, SubtractContext};
 use arinsal_etf::BigInt;
 use arinsal_term::Term;
 
+/// Run a tracer callback and discard its transient heap allocations.
+// Port of erts/emulator/beam/erl_nif.c:5417-5474 (erts_nif_call_function), OTP-29.1.1.
+pub(super) fn erts_nif_call_function<R>(
+    c_p: *mut crate::Process,
+    call: impl FnOnce(&mut arinsal_term::ProcessHeap) -> R,
+) -> R {
+    // SAFETY: the live caller holds MAIN and the NIF uses this process's heap for the call.
+    unsafe {
+        let saved = (*c_p).heap.begin_nif_call();
+        let result = call(&mut (*c_p).heap);
+        (*c_p).heap.end_nif_call(saved);
+        result
+    }
+}
+
 // Port of erts/emulator/beam/erl_nif.c:1023 (enif_send, env->tracee), OTP-29.1.1.
 pub(super) fn with_nif_tracee<R>(
     tracee: *const std::ffi::c_void,

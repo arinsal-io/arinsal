@@ -40,41 +40,51 @@ pub(super) fn erts_execute_dirty_system_task(c_p: &mut CP<'_>, esdp: &ErtsSchedu
     });
 }
 
-/// `schedule_next` after `erts_schedule` returned, up to `jmp c_p->i`: `esdp->registers`
-/// (the X registers copy_in_registers loaded) and the code index of the process.
-// Port of erts/emulator/beam/jit/x86/process_main.cpp:265-312 and
-// jit/arm/process_main.cpp:223-247 (schedule_next: copy_in_registers, the code-index
-// sequence), OTP-29.1.1.
+/// Prepare the native call on the scheduler's dirty shadow while the real process holds MAIN.
+// Port of erts/emulator/beam/beam_common.c:214-285 (erts_dirty_process_main), OTP-29.1.1.
+pub(super) fn take_dirty_job(
+    c_p: &mut CP<'_>,
+    _kind: arinsal_sched::DirtyKind,
+    esdp: &SchedulerData,
+) -> arinsal_sched::DirtyJob {
+    use crate::{erl_nfunc_sched as nfunc, proc_create::raw};
+    raw::verify_dirty_gc_roots(
+        c_p.as_ptr(),
+        usize::from(raw::saved_arity(c_p)),
+        "dirty job entry",
+    );
+    let i = raw::code_i(c_p) as usize;
+    let codemfa = nfunc::trampoline_codemfa(raw::psd(c_p), i)
+        .expect("dirty execution starts at its native trampoline");
+    raw::set_current(c_p, codemfa);
+    if nfunc::i_is_call_bif(raw::psd(c_p), i) {
+        crate::natives::bif::erts_call_dirty_bif(c_p, i, esdp)
+    } else {
+        crate::natives::nif::DirtyNifJob::new(i).prepare(c_p, esdp)
+    }
+}
+
+/// `schedule_next` after `erts_schedule` returned, up to `jmp c_p->i`.
+// Port of erts/emulator/beam/jit/arm/process_main.cpp:223-267 (schedule_next:
+// copy_in_registers, REDS_IN, code index, `br c_p->i`), OTP-29.1.1.
 #[inline(always)]
-fn schedule_next(c_p: &CP<'_>, esdp: &ErtsSchedulerData, reg: &mut SchedulerRegisters) {
+pub(super) fn schedule_in_native(
+    esdp: &ErtsSchedulerData,
+    reg: &mut SchedulerRegisters,
+    arity: u8,
+    psd: &std::sync::atomic::AtomicPtr<arinsal_sched::erl_process_psd::ErtsPSD>,
+) {
     let data = arinsal_sched::erts_sched_registers(esdp);
     // `esdp->registers` of this scheduler: the VM paths the slice runs reach `reg` here.
     data.registers_addr
         .set(std::ptr::from_mut(&mut *reg) as usize);
     if crate::xreg_poison_enabled() {
-        let saved_len = usize::from(crate::proc_create::raw::saved_arity(c_p));
-        reg.x_reg_array[saved_len..].fill(crate::XREG_POISON);
+        reg.x_reg_array[usize::from(arity)..].fill(crate::XREG_POISON);
     }
     // Port of jit/arm/process_main.cpp:236-247 and jit/x86/process_main.cpp:289-300,
     // OTP-29.1.1: resolve once per schedule_next. x86 generated process_main then loads the
     // same value into `active_code_ix` (r12) from `erts_psd_get` / `the_active_code_index`.
-    reg.active_code_ix = crate::code_ix::process_code_ix(crate::trace::saves_calls(
-        crate::proc_create::raw::psd(c_p),
-    )) as u64;
-}
-
-/// The end of erts_schedule's schedule-in of a process that runs Erlang code: the
-/// `schedule_next` state, then the resume at `c_p->i`, which the generated process_main
-/// jumps to.
-// Port of erts/emulator/beam/jit/x86/process_main.cpp:265-312 and
-// jit/arm/process_main.cpp:223-267 (schedule_next after erts_schedule returns:
-// copy_in_registers, REDS_IN, `br c_p->i`), OTP-29.1.1.
-pub(super) fn schedule_in_native(
-    c_p: &CP<'_>,
-    esdp: &ErtsSchedulerData,
-    reg: &mut SchedulerRegisters,
-) {
-    schedule_next(c_p, esdp, reg);
+    reg.active_code_ix = crate::code_ix::process_code_ix(crate::trace::saves_calls(psd)) as u64;
     crate::native_bridge::native_schedule_in(reg);
 }
 
@@ -86,20 +96,20 @@ pub(super) fn schedule_in_native(
 pub(super) fn schedule_in_running_sys(
     c_p: &mut CP<'_>,
     ctx: &mut RunCtx<'_, crate::Process>,
-    mut state: u32,
+    state: &mut u32,
     reds: &mut i32,
 ) -> bool {
     use crate::proc_create::raw;
     use arinsal_sched::psflg;
-    if state & psflg::RUNNING_SYS != 0 {
+    if *state & psflg::RUNNING_SYS != 0 {
         // `if (state & (ERTS_PSFLG_SIG_Q|ERTS_PSFLG_NMSG_SIG_IN_Q))`.
-        if state & (psflg::SIG_Q | psflg::NMSG_SIG_IN_Q) != 0 {
-            *reds -= schedule_in_signals(c_p, ctx, &mut state, *reds);
+        if *state & (psflg::SIG_Q | psflg::NMSG_SIG_IN_Q) != 0 {
+            *reds -= schedule_in_signals(c_p, ctx, state, *reds);
         }
         // `if ((state & (ERTS_PSFLG_SYS_TASKS | ERTS_PSFLG_EXITING)) == ERTS_PSFLG_SYS_TASKS)`
         // with `!(p->flags & F_DELAY_GC)`: a process scheduled out with a delayed GC (the hand
         // written receive of prim_eval) runs no system task (erl_process.c:10352-10372).
-        if state & (psflg::SYS_TASKS | psflg::EXITING) == psflg::SYS_TASKS
+        if *state & (psflg::SYS_TASKS | psflg::EXITING) == psflg::SYS_TASKS
             && raw::process_flags(c_p) & arinsal_term::pflags::F_DELAY_GC == 0
             && raw::signal_flags(c_p.as_ptr()) & crate::receive::FS_FLUSHING_SIGS == 0
         {
@@ -118,13 +128,13 @@ pub(super) fn schedule_in_running_sys(
     }
     // An exit signal made the process exiting: it continues at `beam_exit` or its exit
     // continuation, and `ERTS_IS_GC_DESIRED` is not acted on (`!(state & ERTS_PSFLG_EXITING)`).
-    let state = ctx.proc_state().load(Ordering::Acquire);
-    if state & psflg::FREE != 0 {
+    *state = ctx.proc_state().load(Ordering::Acquire);
+    if *state & psflg::FREE != 0 {
         return false;
     }
     // `if (ERTS_IS_GC_DESIRED(p)) { if (!(state & ERTS_PSFLG_EXITING) ...) scheduler_gc_proc`;
     // `reds <= 0` or a dirty collection goes to sched_out_proc.
-    raw::has_exit_cont(c_p) || state & psflg::EXITING != 0 || !collect_on_schedule_in(c_p, reds)
+    raw::has_exit_cont(c_p) || *state & psflg::EXITING != 0 || !collect_on_schedule_in(c_p, reds)
 }
 
 /// The signal handling of a `RUNNING_SYS` schedule-in: at most

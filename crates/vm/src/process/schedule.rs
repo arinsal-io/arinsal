@@ -16,6 +16,10 @@ impl Task for Process {
     const STATE_WORD_OFFSET: usize = arinsal_term::ProcessHeap::STATE_OFFSET;
 
     fn set_signal_probe(&mut self, probe: arinsal_sched::SignalProbe<crate::process::Message>) {
+        // erl_create_process: an inherited leader is already installed in the new heap.
+        if self.heap.abi.group_leader == Term::NIL {
+            self.heap.abi.group_leader = self.self_pid().expect("assigned process pid").into();
+        }
         crate::Process::set_signal_probe(self, Some(probe));
     }
 
@@ -33,6 +37,12 @@ impl Task for Process {
 
     fn scheduler_data(&self) -> Option<&arinsal_sched::ProcSchedData<Self>> {
         Some(&self.scheduler_data)
+    }
+
+    fn scheduler_data_locked<'a>(
+        c_p: &'a CP<'_>,
+    ) -> Option<&'a arinsal_sched::ProcSchedData<Self>> {
+        Some(crate::proc_create::raw::scheduler_data(c_p))
     }
 
     // Port of erts/emulator/beam/erl_process.c:12723-12727 (erl_create_process), OTP-29.1.1.
@@ -67,10 +77,12 @@ impl Task for Process {
         self.stats.gc.nanoseconds
     }
 
-    #[inline(always)]
-    fn p_flags(&self) -> u32 {
-        self.heap.abi.flags
-    }
+    // Port of erts/emulator/beam/erl_process.h (`Process.flags`), OTP-29.1.1.
+    const P_FLAGS_OFFSET: Option<usize> = Some(
+        std::mem::offset_of!(Process, heap)
+            + std::mem::offset_of!(arinsal_term::ProcessHeap, abi)
+            + std::mem::offset_of!(arinsal_term::NativeAbi, flags),
+    );
 
     // Port of erts/emulator/beam/erl_process.c:10195-10204 (erts_schedule), OTP-29.1.1.
     fn schedule_in_long_msgq(c_p: &mut CP<'_>) {
@@ -95,7 +107,7 @@ impl Task for Process {
     fn schedule_in(
         c_p: &mut CP<'_>,
         esdp: &ErtsSchedulerData,
-        state: u32,
+        mut state: u32,
         reds: u32,
         calls: &mut u32,
     ) -> bool {
@@ -110,7 +122,6 @@ impl Task for Process {
             );
             let exiting = state & (psflg::EXITING | psflg::FREE) != 0;
             let dirty = esdp.scheduler_type().is_dirty();
-            crate::proc_create::raw::receive_timeout_schedule_in(c_p, state);
             // Port of erts/emulator/beam/erl_process.c:10183 and 10435, OTP-29.1.1:
             // schedule-in charges local reds until a slice is ready to enter process_main.
             let context_reds = reds as i32;
@@ -128,13 +139,26 @@ impl Task for Process {
                 }
             } else {
                 let execute =
-                    super::executor_run::schedule_in_running_sys(c_p, ctx, state, &mut reds);
-                *calls = (context_reds - reds) as u32;
+                    super::executor_run::schedule_in_running_sys(c_p, ctx, &mut state, &mut reds);
                 if !execute {
+                    *calls = (context_reds - reds) as u32;
                     return false;
                 }
             }
-            crate::proc_create::raw::set_fcalls(c_p, reds);
+            use crate::proc_create::raw;
+            raw::set_fcalls(c_p, reds);
+            // Charge schedule-in work before installing the expired receive continuation,
+            // while MAIN is still held (erl_process.c:10435-10459).
+            if reds != context_reds {
+                let actual = (context_reds - reds) as u32 - esdp.take_virtual_reds();
+                raw::add_reds(c_p, u64::from(actual));
+                esdp.erts_proc_reductions_executed(
+                    psflg::usr_prio(state) as usize,
+                    reds as u32,
+                    actual,
+                );
+            }
+            raw::receive_timeout_schedule_in(c_p, state);
             // Port of erts/emulator/beam/erl_process.c:10440-10470 (erts_schedule: `return p` to
             // process_main) and jit/x86/process_main.cpp:265-312 (`jmp c_p->i`), OTP-29.1.1:
             // the generated process_main jumps to `c_p->i` next, so the resume is set up here;
@@ -142,7 +166,14 @@ impl Task for Process {
             if !dirty {
                 arinsal_sched::erts_sched_registers(esdp)
                     .registers
-                    .with(|reg| super::executor_run::schedule_in_native(c_p, esdp, reg));
+                    .with(|reg| {
+                        super::executor_run::schedule_in_native(
+                            esdp,
+                            reg,
+                            crate::proc_create::raw::saved_arity(c_p),
+                            crate::proc_create::raw::psd(c_p),
+                        )
+                    });
             }
             true
         })
@@ -265,12 +296,11 @@ impl Task for Process {
         kind: arinsal_sched::DirtyKind,
         esdp: &SchedulerData,
     ) -> arinsal_sched::DirtyJob {
-        let state = c_p.state();
-        Process::take_dirty_job(c_p.task(), state, kind, esdp)
+        super::executor_run::take_dirty_job(c_p, kind, esdp)
     }
 
-    fn finish_dirty_job(&mut self, result: Box<dyn std::any::Any>, esdp: &SchedulerData) {
-        Process::finish_dirty_job(self, result, esdp);
+    fn finish_dirty_job(c_p: &mut CP<'_>, result: Box<dyn std::any::Any>, esdp: &SchedulerData) {
+        Process::finish_dirty_job(c_p, result, esdp);
     }
 
     // Port of erts/emulator/beam/beam_common.c:176 (erts_dirty_process_main), OTP-29.1.1.
@@ -336,15 +366,7 @@ impl Process {
                 crate::trace::raw::running_mfa(c_p).unwrap_or(zero),
             )
         };
-        crate::trace::emit(
-            Some(&mut Vm {}),
-            c_p.task(),
-            ctx,
-            ctx.pid(),
-            class,
-            name,
-            &[mfa],
-        );
+        crate::trace::trace_sched(c_p, ctx, class, name, &[mfa]);
     }
 
     // Port of erts/emulator/beam/erl_process.c:10548-10570 (trace_schedule_out), OTP-29.1.1: a
@@ -366,15 +388,7 @@ impl Process {
                 crate::trace::raw::running_mfa(c_p).unwrap_or(zero),
             )
         };
-        crate::trace::emit(
-            Some(&mut Vm {}),
-            c_p.task(),
-            ctx,
-            ctx.pid(),
-            class,
-            name,
-            &[mfa],
-        );
+        crate::trace::trace_sched(c_p, ctx, class, name, &[mfa]);
     }
 
     /// Terminates the process with the exception `error` found no catch for: `{Value,
@@ -422,13 +436,7 @@ fn trace_schedule_in_procs(
     if trace_flags & crate::trace::F_SENSITIVE == 0
         && u64::from(trace_flags) & crate::trace::RUNNING_PROCS != 0
     {
-        crate::trace::emit_process(
-            c_p.task(),
-            ctx.pid(),
-            crate::trace::RUNNING_PROCS,
-            "in",
-            &[],
-        );
+        crate::trace::trace_sched(c_p, ctx, crate::trace::RUNNING_PROCS, "in", &[]);
     }
 }
 
@@ -449,13 +457,7 @@ fn trace_schedule_out_procs(
     if trace_flags & crate::trace::F_SENSITIVE == 0
         && u64::from(trace_flags) & crate::trace::RUNNING_PROCS != 0
     {
-        crate::trace::emit_process(
-            c_p.task(),
-            ctx.pid(),
-            crate::trace::RUNNING_PROCS,
-            "out",
-            &[],
-        );
+        crate::trace::trace_sched(c_p, ctx, crate::trace::RUNNING_PROCS, "out", &[]);
     }
     if ctx.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::FREE == 0 {
         if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::CALL) {

@@ -660,22 +660,6 @@ pub(crate) fn reply_exiting_literal_area(
     Ok(())
 }
 
-/// Complete a request when the target exited before the scheduler accepted its signal.
-pub(crate) fn reply_failed_literal_area_request(
-    _process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    area: Term,
-    how: arinsal_sched::LiteralCopyHow,
-    target: arinsal_sched::Pid,
-) -> Result<(), VmError> {
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:3480-3482
-    // (erts_proc_sig_send_cla_request), OTP-29.1.1: the reply goes back to the requester.
-    let request = Message::literal_copy_request(area, how, target)?;
-    let requester = ctx.pid();
-    reply_literal_area_copy(ctx, request, requester, Term::atom(arinsal_term::atoms::OK));
-    Ok(())
-}
-
 pub(crate) fn reply_literal_area_copy(
     ctx: &mut RunCtx<'_, crate::Process>,
     request: Message,
@@ -1129,18 +1113,15 @@ pub(crate) fn wake_literal_collector(
     process: &Process,
     esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
 ) {
-    let store = process.persistent_terms();
-    if !store.has_retired() {
-        return;
-    }
-    let Some(pid) = *process.runtime.literal_collector.lock().unwrap() else {
+    let Some(collector) = process.runtime.literal_collector.get() else {
         return;
     };
-    if let (Some(from), Ok(message)) = (
-        process.self_pid(),
-        Message::copy_from(Term::atom(arinsal_term::atoms::COPY_LITERALS)),
-    ) {
-        let _ = arinsal_sched::erts_send_message(esdp, from, pid, message);
+    if let Some(from) = process.self_pid() {
+        let node = arinsal_sched::plain_message_node(
+            from.into(),
+            Message::immediate(Term::atom(arinsal_term::atoms::COPY_LITERALS)),
+        );
+        let _ = arinsal_sched::erts_queue_proc_message(esdp, collector, node);
     }
 }
 
@@ -1724,7 +1705,7 @@ pub(crate) fn system_info_dump(process: &mut Process, selector: &str) -> Result<
         "loaded" => {
             let mut dump = String::new();
             let runtime = process.runtime;
-            runtime.with_active_code(|_, tables| {
+            runtime.code.with_active_tables(|tables| {
                 for module in tables.modules.iter() {
                     use std::fmt::Write as _;
                     let _ = writeln!(dump, "{}", module.name);
@@ -2865,9 +2846,9 @@ impl MemorySources {
     pub(crate) fn gather(process: &Process) -> Self {
         Self {
             atom: global_atoms().memory(),
-            code: process
-                .runtime
-                .with_active_code(|_, tables| tables.table_bytes()),
+            code: process.runtime.code.with_active_tables(|tables| {
+                tables.table_bytes(crate::beam_ranges::erts_ranges_sz())
+            }),
             ets: ets_structure_bytes(process),
             persistent_table: process.persistent_terms().table_bytes() as u64,
             process_table: process
@@ -2897,7 +2878,6 @@ impl MemorySources {
                 .saturating_add(self.code.export_list)
                 .saturating_add(self.code.fun_table)
                 .saturating_add(self.code.fun_list)
-                .saturating_add(self.code.module_refs)
                 .saturating_add(self.persistent_table)
                 .saturating_add(self.process_table)
                 .saturating_add(self.port_table),
@@ -3610,10 +3590,7 @@ fn send_deprecation_warning(process: &mut Process, text: &str) {
     let Some(pid) = process.self_pid() else {
         return;
     };
-    let group_leader = process
-        .group_leader
-        .and_then(|leader| leader.to_term())
-        .unwrap_or(Term::NIL);
+    let group_leader = process.heap.abi.group_leader;
     crate::utils::send_warning_to_logger_str(runtime, pid, group_leader, text);
 }
 

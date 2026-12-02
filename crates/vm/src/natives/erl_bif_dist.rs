@@ -6,7 +6,7 @@
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::OwnedTerm;
-use arinsal_sched::{Pid, RunCtx};
+use arinsal_sched::RunCtx;
 use arinsal_term::{Term, atoms, global_atoms, to_owned};
 
 /// `erlang:dist_ctrl_get_data/1` returns the next framed controller packet.
@@ -232,7 +232,7 @@ fn dist_spawn_request(
         OwnedTerm::Int(list_owned_len(&values[2]).ok_or_else(badarg)? as i64),
     ]);
     let me = ctx.pid();
-    let group_leader = crate::dist::local_pid_term(process.group_leader_pid(me));
+    let group_leader = process.heap.abi.group_leader;
     let mut ctl = crate::dist::CtlHeap::new();
     let fields = [
         reference,
@@ -350,16 +350,7 @@ fn send_spawn_error(
     if no_error_msg {
         return Ok(());
     }
-    let message = crate::natives::proc::make_tuple(
-        process,
-        &[tag, reference, Term::atom(atoms::ERROR), reason],
-    )?;
-    let self_pid = process
-        .self_pid()
-        .and_then(Pid::to_term)
-        .ok_or_else(badarg)?;
-    process.send_message(self_pid, message)?;
-    Ok(())
+    super::erl_process::erts_send_local_spawn_reply(process, None, tag, reference, reason, None)
 }
 
 fn badarg() -> VmError {

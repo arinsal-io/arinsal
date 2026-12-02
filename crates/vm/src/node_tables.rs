@@ -20,6 +20,7 @@ pub(crate) const DFLAG_FRAGMENTS: u64 = 0x0080_0000;
 pub(crate) const DFLAG_EXIT_PAYLOAD: u64 = 0x0040_0000;
 pub(crate) const DFLAG_SEND_SENDER: u64 = 0x0008_0000;
 pub(crate) const DFLAG_BIG_SEQTRACE_LABELS: u64 = 0x0010_0000;
+pub(crate) const DFLAG_ALIAS: u64 = 0x8 << 32;
 pub(crate) const DFLAG_ALTACT_SIG: u64 = 0x20 << 32;
 
 /// Connection lifecycle for one [`NodeEntry`].
@@ -311,74 +312,106 @@ pub(crate) struct NodeMonitor {
     pub(crate) references: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) struct NodeMonitorOptions {
-    pub(crate) info_map: bool,
-    pub(crate) list: bool,
-    pub(crate) connection_id: bool,
-    pub(crate) visible: bool,
-    pub(crate) hidden: bool,
-    pub(crate) nodedown_reason: bool,
-}
+// Port of erts/emulator/beam/dist.c:6698 (ERTS_NODES_MON_OPT_*), OTP-29.1.1.
+const NODES_MON_VISIBLE: i64 = 1 << 0;
+const NODES_MON_HIDDEN: i64 = 1 << 1;
+const NODES_MON_DOWN_REASON: i64 = 1 << 2;
+const NODES_MON_INFO_MAP: i64 = 1 << 3;
+const NODES_MON_CONN_ID: i64 = 1 << 4;
 
-#[derive(Clone, Debug)]
-pub(crate) struct NodesMonitor {
-    pub(crate) pid: Pid,
-    pub(crate) options: NodeMonitorOptions,
-    pub(crate) references: usize,
-}
+// Port of erts/emulator/beam/dist.c:6722 (init_nodes_monitors), OTP-29.1.1.
+static NODES_MONITORS: std::sync::LazyLock<Mutex<crate::proc_create::TargetMonitorList>> =
+    std::sync::LazyLock::new(|| Mutex::new(crate::proc_create::TargetMonitorList::default()));
 
 #[derive(Clone, Debug)]
 pub(crate) struct NodesMonitorEvent {
     pub(crate) pid: Pid,
+    pub(crate) key: Term,
     pub(crate) message: OwnedTerm,
 }
 
-/// Decode and validate the options accepted by `process_flag({monitor_nodes, Map}, Bool)`.
-/// Port of erts/emulator/beam/dist.c:6732-6790, OTP-29.1.1.
-pub(crate) fn parse_nodes_monitor_options(options: &OwnedTerm) -> Result<NodeMonitorOptions, ()> {
-    let OwnedTerm::Map(entries) = options else {
-        return Err(());
+/// Install or remove an origin monitor keyed by the node monitor options word.
+// Port of erts/emulator/beam/dist.c:6732 (erts_monitor_nodes), OTP-29.1.1.
+pub(crate) fn erts_monitor_nodes(
+    process: &mut crate::Process,
+    on: Term,
+    options: Term,
+) -> Result<Term, crate::VmError> {
+    use arinsal_term::atoms;
+    let badarg = crate::natives::sys::badarg;
+    let enabled = match on.as_atom() {
+        Some(atoms::TRUE) => true,
+        Some(atoms::FALSE) => false,
+        _ => return Err(badarg()),
     };
-    let mut result = NodeMonitorOptions {
-        info_map: true,
-        ..NodeMonitorOptions::default()
-    };
-    for (key, value) in entries {
-        let OwnedTerm::Atom(key) = key else {
-            return Err(());
-        };
-        match key.as_str() {
-            "list" => match value {
-                OwnedTerm::Atom(value) if value == "true" => {
-                    result.list = true;
-                    result.info_map = false;
+    let mut opts = 0;
+    if options != Term::NIL {
+        opts = NODES_MON_INFO_MAP;
+        let mut count = 0;
+        for (name, value) in [
+            ("list", NODES_MON_INFO_MAP),
+            ("connection_id", NODES_MON_CONN_ID),
+            ("node_type", NODES_MON_VISIBLE | NODES_MON_HIDDEN),
+            ("nodedown_reason", NODES_MON_DOWN_REASON),
+        ] {
+            let Some(option) =
+                arinsal_maps::get(options, crate::atom_cache::put(name)).map_err(|_| badarg())?
+            else {
+                continue;
+            };
+            count += 1;
+            match (name, option.as_atom()) {
+                ("list", Some(atoms::TRUE)) => opts &= !value,
+                ("node_type", Some(atom)) => {
+                    if atom == crate::atom_cache::put("visible").as_atom().expect("atom") {
+                        opts |= NODES_MON_VISIBLE;
+                    } else if atom == crate::atom_cache::put("hidden").as_atom().expect("atom") {
+                        opts |= NODES_MON_HIDDEN;
+                    } else if atom == crate::atom_cache::put("all").as_atom().expect("atom") {
+                        opts |= value;
+                    } else {
+                        return Err(badarg());
+                    }
                 }
-                _ => return Err(()),
-            },
-            "connection_id" => match value {
-                OwnedTerm::Atom(value) if value == "true" => result.connection_id = true,
-                OwnedTerm::Atom(value) if value == "false" => {}
-                _ => return Err(()),
-            },
-            "node_type" => match value {
-                OwnedTerm::Atom(value) if value == "visible" => result.visible = true,
-                OwnedTerm::Atom(value) if value == "hidden" => result.hidden = true,
-                OwnedTerm::Atom(value) if value == "all" => {
-                    result.visible = true;
-                    result.hidden = true;
-                }
-                _ => return Err(()),
-            },
-            "nodedown_reason" => match value {
-                OwnedTerm::Atom(value) if value == "true" => result.nodedown_reason = true,
-                OwnedTerm::Atom(value) if value == "false" => {}
-                _ => return Err(()),
-            },
-            _ => return Err(()),
+                ("connection_id" | "nodedown_reason", Some(atoms::TRUE)) => opts |= value,
+                ("connection_id" | "nodedown_reason", Some(atoms::FALSE)) => {}
+                _ => return Err(badarg()),
+            }
+        }
+        if arinsal_maps::size(options).map_err(|_| badarg())? != count {
+            return Err(badarg());
         }
     }
-    Ok(result)
+    let key = Term::make_small(opts);
+    let old = if enabled {
+        let pid = process.self_pid().expect("node monitor owner");
+        let (mut origin, target) = process
+            .monitors
+            .nodes_monitor_lookup_create(pid.into(), key);
+        if let Some(target) = target {
+            NODES_MONITORS.lock().unwrap().insert(target);
+        }
+        origin.increment_nodes_monitor()
+    } else if let Some(origin) = process.monitors.remove(key) {
+        let old = origin.view().nodes_monitor_count();
+        erts_monitor_nodes_delete(origin);
+        old
+    } else {
+        0
+    };
+    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+    Ok(arinsal_term::TermBuilder::new(&mut heap).int_from_u64(old as u64))
+}
+
+/// Remove the target half of an origin node monitor and release both halves.
+// Port of erts/emulator/beam/dist.c (erts_monitor_nodes_delete), OTP-29.1.1.
+pub(crate) fn erts_monitor_nodes_delete(origin: crate::proc_create::ProcessMonitor) {
+    let target = NODES_MONITORS
+        .lock()
+        .unwrap()
+        .remove_target_of(&origin)
+        .expect("node monitor target on the global list");
+    crate::proc_create::ProcessMonitor::release_both(origin, target);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -393,7 +426,6 @@ pub(crate) enum NodeKind {
 pub(crate) struct NodeTables {
     pub(crate) distribution_buffer_busy_limit: u64,
     pub(crate) monitors: Vec<NodeMonitor>,
-    pub(crate) nodes_monitors: Vec<NodesMonitor>,
 }
 
 pub(crate) struct NodeTablesGuard(MutexGuard<'static, NodeTables>);
@@ -417,7 +449,6 @@ impl Default for NodeTables {
         Self {
             distribution_buffer_busy_limit: 1024 * 1024,
             monitors: Vec::new(),
-            nodes_monitors: Vec::new(),
         }
     }
 }
@@ -477,7 +508,7 @@ pub(crate) fn find_or_insert_dist_entry_atom(sysname: arinsal_term::Atom) -> Dis
 }
 
 /// `erts_find_dist_entry`: atom lookup with one owned reference for the Rust caller.
-fn find_dist_entry_atom(sysname: arinsal_term::Atom) -> Option<DistEntryRef> {
+pub(crate) fn find_dist_entry_atom(sysname: arinsal_term::Atom) -> Option<DistEntryRef> {
     let table = dist_table()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -623,7 +654,7 @@ fn set_node_not_alive(scheduler: &arinsal_sched::Scheduler<crate::Process>) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        let events = lock().nodes_monitor_events(
+        let events = NodeTables::nodes_monitor_events(
             "nodedown",
             &nodename,
             u32::MAX,
@@ -923,51 +954,14 @@ impl NodeTables {
             .is_none_or(|dep| !dep.lock().connected)
     }
 
-    /// Register an emulator-level node monitor and return its previous reference count.
-    /// Port of erts/emulator/beam/dist.c:6732-6848 (`erts_monitor_nodes`), OTP-29.1.1.
-    pub(crate) fn monitor_nodes(
-        &mut self,
-        pid: Pid,
-        options: NodeMonitorOptions,
-        enabled: bool,
-    ) -> usize {
-        if let Some(monitor) = self
-            .nodes_monitors
-            .iter_mut()
-            .find(|monitor| monitor.pid == pid && monitor.options == options)
-        {
-            let previous = monitor.references;
-            if enabled {
-                monitor.references += 1;
-            } else if monitor.references > 1 {
-                monitor.references -= 1;
-            } else {
-                self.nodes_monitors
-                    .retain(|monitor| monitor.pid != pid || monitor.options != options);
-            }
-            previous
-        } else if enabled {
-            self.nodes_monitors.push(NodesMonitor {
-                pid,
-                options,
-                references: 1,
-            });
-            0
-        } else {
-            0
-        }
-    }
-
     /// Forget all node monitor registrations owned by a terminating process.
     pub(crate) fn forget_node_monitors(&mut self, pid: Pid) {
         self.monitors.retain(|monitor| monitor.pid != pid);
-        self.nodes_monitors.retain(|monitor| monitor.pid != pid);
     }
 
     /// Build nodeup/nodedown notifications for subscriptions matching this connection.
     /// Port of erts/emulator/beam/dist.c:7040-7090 (`send_nodes_mon_msgs`), OTP-29.1.1.
     pub(crate) fn nodes_monitor_events(
-        &self,
         what: &str,
         node: &str,
         connection_id: u32,
@@ -976,31 +970,36 @@ impl NodeTables {
     ) -> Vec<NodesMonitorEvent> {
         let node_type = if visible { "visible" } else { "hidden" };
         let node_term = OwnedTerm::Atom(node.to_owned());
-        self.nodes_monitors
+        let monitors = NODES_MONITORS
+            .lock()
+            .unwrap()
             .iter()
-            .filter(|monitor| {
-                if visible {
-                    !(monitor.options.visible || monitor.options.hidden) || monitor.options.visible
-                } else {
-                    monitor.options.hidden
-                }
-            })
             .map(|monitor| {
-                let options = monitor.options;
-                let event = if !options.info_map
-                    && !options.list
-                    && !options.connection_id
-                    && !options.visible
-                    && !options.hidden
-                    && !options.nodedown_reason
-                {
+                let pid = Pid::from_internal(monitor.other());
+                let key = monitor.nodes_monitor_key();
+                (pid, key)
+            })
+            .collect::<Vec<_>>();
+        monitors
+            .into_iter()
+            .filter_map(|(pid, key)| {
+                let opts = key.as_small().expect("node monitor options");
+                let node_types = opts & (NODES_MON_VISIBLE | NODES_MON_HIDDEN);
+                if visible {
+                    if node_types != 0 && node_types & NODES_MON_VISIBLE == 0 {
+                        return None;
+                    }
+                } else if node_types & NODES_MON_HIDDEN == 0 {
+                    return None;
+                }
+                let event = if opts == 0 {
                     OwnedTerm::Tuple(vec![OwnedTerm::atom(what), node_term.clone()])
                 } else {
                     let mut info = Vec::new();
-                    if options.visible || options.hidden {
+                    if node_types != 0 {
                         info.push((OwnedTerm::atom("node_type"), OwnedTerm::atom(node_type)));
                     }
-                    if what == "nodedown" && options.nodedown_reason {
+                    if what == "nodedown" && opts & NODES_MON_DOWN_REASON != 0 {
                         info.push((
                             OwnedTerm::atom("nodedown_reason"),
                             reason
@@ -1008,8 +1007,8 @@ impl NodeTables {
                                 .unwrap_or_else(|| OwnedTerm::atom("connection_closed")),
                         ));
                     }
-                    let info = if options.info_map {
-                        if options.connection_id {
+                    let info = if opts & NODES_MON_INFO_MAP != 0 {
+                        if opts & NODES_MON_CONN_ID != 0 {
                             info.push((
                                 OwnedTerm::atom("connection_id"),
                                 if connection_id == u32::MAX {
@@ -1021,7 +1020,7 @@ impl NodeTables {
                         }
                         OwnedTerm::Map(info)
                     } else {
-                        if options.connection_id {
+                        if opts & NODES_MON_CONN_ID != 0 {
                             info.push((
                                 OwnedTerm::atom("connection_id"),
                                 if connection_id == u32::MAX {
@@ -1042,10 +1041,11 @@ impl NodeTables {
                     };
                     OwnedTerm::Tuple(vec![OwnedTerm::atom(what), node_term.clone(), info])
                 };
-                NodesMonitorEvent {
-                    pid: monitor.pid,
+                Some(NodesMonitorEvent {
+                    pid,
+                    key,
                     message: event,
-                }
+                })
             })
             .collect()
     }

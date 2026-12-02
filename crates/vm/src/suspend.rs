@@ -24,22 +24,6 @@ pub(crate) use raw::{activate, release};
 const ACTIVE: usize = 1 << (usize::BITS - 1);
 const COUNT_MASK: usize = ACTIVE - 1;
 
-/// Sets or clears the `SUSPENDED` bit of the process's own state word (erts
-/// `ERTS_PSFLG_SUSPENDED` in `p->state`), written only by the suspendee itself or under its
-/// main lock. The word is reached through the process, not its process-table entry, so an
-/// exiting process that has left the table suspends as erts' does after
-/// ERTS_CONTINUE_EXIT_FREE.
-// Port of erts/emulator/beam/erl_process.c:7235 (suspend_process: `erts_atomic32_read_bor_relb(
-// &p->state, ERTS_PSFLG_SUSPENDED)`), OTP-29.1.1.
-fn mirror_bit(process: &Process, on: bool) {
-    let state = &process.heap.abi.state;
-    if on {
-        state.fetch_or(psflg::SUSPENDED, Ordering::AcqRel);
-    } else {
-        state.fetch_and(!psflg::SUSPENDED, Ordering::AcqRel);
-    }
-}
-
 /// Whether `pid` is suspended, read from its state bit (cross-thread safe).
 pub(crate) fn suspended_bit(runtime: &Runtime, pid: Pid) -> bool {
     runtime
@@ -105,10 +89,7 @@ pub(crate) fn suspend_remote(
         match scheduler.suspend_signal_free(
             target,
             Process::sig_cont_empty,
-            |rp| {
-                rp.heap.abi.rcount += 1;
-                rp.runtime.erts_pause_proc_timer(rp);
-            },
+            |rp| rp.runtime.erts_pause_proc_timer(rp),
             |rp| {
                 let half = target_half.take().expect("new suspend target half");
                 rp.lt_monitors.insert(half);
@@ -305,10 +286,10 @@ pub(crate) fn suspending_of(process: &Process) -> Vec<(Pid, usize, usize)> {
 /// Runtime-internal suspend of the calling process (erl_process.c:9369, erts_suspend): one suspend
 /// it takes on itself, undone by [`resume_self`] or by [`Runtime::resume_internal`].
 pub(crate) fn suspend_self(process: &mut Process) {
-    process.heap.abi.rcount += 1;
-    if process.heap.abi.rcount == 1 {
-        mirror_bit(process, true);
-    }
+    process
+        .signal_probe()
+        .expect("suspend has a process")
+        .erts_suspend_self();
 }
 
 /// [`suspend_self`] as a condition: always true, so it can sit in an `&&` chain.
@@ -319,15 +300,10 @@ pub(crate) fn suspend_self_true(process: &mut Process) -> bool {
 
 /// Undoes one [`suspend_self`] of the calling process (erl_process.c:9402, erts_resume).
 pub(crate) fn resume_self(process: &mut Process) -> bool {
-    if process.heap.abi.rcount == 0 {
-        return false;
-    }
-    process.heap.abi.rcount -= 1;
-    let resumed = process.heap.abi.rcount == 0;
-    if resumed {
-        mirror_bit(process, false);
-    }
-    resumed
+    process
+        .signal_probe()
+        .expect("resume has a process")
+        .erts_resume_self()
 }
 
 impl Runtime {

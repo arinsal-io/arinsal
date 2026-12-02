@@ -11,12 +11,12 @@ impl Runtime {
     // SPO_MONITOR), OTP-29.1.1.
     pub(crate) fn spawn_mfa_unscheduled(
         &'static self,
-        module: &str,
-        function: &str,
+        (module, function): (&str, &str),
         args: &[arinsal_etf::OwnedTerm],
         link_dist: Option<&Arc<crate::monitor_link::MonLnkDist>>,
         monitor: Option<crate::proc_create::DistOrigin>,
         parent: Term,
+        group_leader: Term,
     ) -> Result<arinsal_sched::SpawnedProcess<crate::process::Message>, VmError> {
         let arity = args.len();
         let (module_atom, function_atom, _) = mfa_atoms(module, function, arity)
@@ -43,9 +43,12 @@ impl Runtime {
             .map_err(|_| VmError::Unsupported("spawn argument decode failed".into()))?
         };
         let arg_size = arinsal_term::size_object_litopt(decoded_args, &literals);
+        let group_leader_words = arinsal_term::size_object(group_leader);
         let min_heap = crate::natives::sys::normalize_spawn_heap_minimum(self, None, false);
         let heap_words = arinsal_term::spawned_heap_words(
-            arg_size.saturating_add(arinsal_term::S_RESERVED),
+            arg_size
+                .saturating_add(arinsal_term::S_RESERVED)
+                .saturating_add(group_leader_words),
             min_heap,
         );
         let mut child =
@@ -55,6 +58,12 @@ impl Runtime {
         let parent_external = arinsal_term::to_owned(parent)
             .map_err(|error| VmError::Unsupported(format!("spawn parent: {error:?}")))?;
         child.parent_external = Some(Box::new(parent_external));
+        child.heap.abi.group_leader = arinsal_term::copy_struct(
+            group_leader,
+            &mut arinsal_term::ProcessHeapHandle(&mut child.heap),
+            group_leader_words,
+        )
+        .expect("sized distributed child group leader");
         let copied_args = arinsal_term::copy_struct_litopt(
             decoded_args,
             &mut arinsal_term::ProcessHeapHandle(&mut child.heap),
@@ -314,7 +323,24 @@ impl Vm {
     ) -> Result<(), VmError> {
         use arinsal_sched::Priority;
         // erl_system_process_otp(erts_init_process_id, name, off_heap_msgq, prio).
-        self.erl_spawn_system_process(runtime, "erts_code_purger", "start", &[], Priority::High)?;
+        let scheduler = runtime.scheduler()?;
+        let code_purger = self.erl_spawn_system_process(
+            runtime,
+            "erts_code_purger",
+            "start",
+            &[],
+            Priority::High,
+        )?;
+        assert!(
+            runtime
+                .code_purger
+                .set(
+                    scheduler
+                        .erts_proc_lookup_ref(code_purger)
+                        .expect("just spawned the purger"),
+                )
+                .is_ok()
+        );
         let literal_collector = self.erl_spawn_system_process(
             runtime,
             "erts_literal_area_collector",
@@ -322,7 +348,16 @@ impl Vm {
             &[],
             Priority::High,
         )?;
-        *runtime.literal_collector.lock().unwrap() = Some(literal_collector);
+        assert!(
+            runtime
+                .literal_collector
+                .set(
+                    scheduler
+                        .erts_proc_lookup_ref(literal_collector)
+                        .expect("just spawned the collector"),
+                )
+                .is_ok()
+        );
         let mut handlers = Vec::with_capacity(3);
         for priority in [Priority::Normal, Priority::High, Priority::Max] {
             let pid = self.erl_spawn_system_process(
@@ -374,6 +409,7 @@ impl Runtime {
         let erts_trace_session_0 = crate::trace::ErtsTraceSession::legacy();
         let trace_session_list = crate::trace::raw::TraceSessionList::new();
         let trace_cleaner_lists = crate::trace::raw::TraceCleanerLists::new();
+        let flags = arinsal_args::active_emulator_flags();
         Box::leak(Box::new(Runtime {
             statistics: crate::natives::sys::StatisticsState::new(
                 crate::natives::sys::erts_statistics_origins(),
@@ -381,7 +417,9 @@ impl Runtime {
             cpu_topology: crate::natives::erl_cpu_topology::CpuTopologyState::new(),
             code,
             dirty_signal_handlers: Mutex::new(std::collections::HashSet::new()),
-            literal_collector: Mutex::new(None),
+            literal_collector: OnceLock::new(),
+            code_purger: OnceLock::new(),
+            purger_later_op: arinsal_sched::ErtsThrPrgrLaterOp::new(),
             literal_area_switch_later_op: arinsal_sched::ErtsThrPrgrLaterOp::new(),
             init_process_id: OnceLock::new(),
             scheduler: OnceLock::new(),
@@ -393,13 +431,14 @@ impl Runtime {
             erts_new_ports_trace_cnt: AtomicU64::new(0),
             trace_cleaner_lists,
             ports: crate::port::PortTable::new(port_layout),
+            port_synchronous_ops: flags.port_synchronous_ops,
+            port_schedule_all_ops: flags.port_schedule_all_ops,
             forker_port: OnceLock::new(),
             system_monitor: Mutex::new(None),
             session_monitors: Mutex::new(Vec::new()),
             system_monitor_flags: AtomicU8::new(0),
             port_ids,
             ets,
-            code_mod_permission: Mutex::new(crate::natives::code::CodeModPermission::default()),
             trace_finish: Mutex::new(None),
             breakpoints: Arc::new(crate::trace_bp::BpNode::new()),
             system_flags: Mutex::new(system_flags),

@@ -16,13 +16,14 @@ use std::sync::Arc;
 mod raw;
 
 pub use raw::{
-    ErtsMessageRef, ExitSignalData, HFRAG_MEM_OFFSET, HeapFragmentTerm, from_message_buffer,
+    ErtsMessageRef, ExitSignalData, HFRAG_MEM_OFFSET, HeapFragmentTerm,
+    cleanup_inline_message_fragment, from_message_buffer, init_inline_message_fragment,
     into_message_buffer,
 };
 
 use crate::bits::{RefcBinary, WritableBinary};
 use crate::heap::{ErlOffHeap, HeapAlloc, link_magic_thing, link_node_thing, store};
-pub(crate) use crate::raw::heap_frag::ErlHeapFragment as HeapFragment;
+pub use crate::raw::heap_frag::ErlHeapFragment as HeapFragment;
 use crate::raw::heap_frag::{HeapFrag, MbufList};
 use crate::{Node, Term};
 use arinsal_alloc::typed::{ErtsAlcType, FixOrBox};
@@ -78,10 +79,21 @@ pub mod sigtag {
     pub const TYPE_GEN_EXIT: u32 = 16;
     /// `ERTS_SIG_Q_TYPE_DIST_PROC_DEMONITOR`.
     pub const TYPE_DIST_PROC_DEMONITOR: u32 = 17;
+    /// `ERTS_SIG_Q_TYPE_HEAP` (`ERTS_MON_LNK_TYPE_MAX + 8`).
+    pub const TYPE_HEAP: u32 = 21;
     /// `ERTS_SIG_Q_TYPE_OFF_HEAP` (`ERTS_MON_LNK_TYPE_MAX + 9`).
     pub const TYPE_OFF_HEAP: u32 = 22;
+    /// `ERTS_SIG_Q_TYPE_HEAP_FRAG` (`ERTS_MON_LNK_TYPE_MAX + 10`).
+    pub const TYPE_HEAP_FRAG: u32 = 23;
     /// `ERTS_SIG_Q_TYPE_CLA`.
     pub const TYPE_CLA: u32 = 24;
+
+    /// `ERTS_SIG_ALTACT_SIG_X_PRIO`.
+    pub const ALTACT_PRIO: u32 = 1 << 0;
+    /// `ERTS_SIG_ALTACT_SIG_X_TOKEN`.
+    pub const ALTACT_TOKEN: u32 = 1 << 1;
+    /// `ERTS_SIG_ALTACT_SIG_X_ALIAS`.
+    pub const ALTACT_ALIAS: u32 = 1 << 2;
 
     const OP_BITS: u32 = 8;
     const OP_MASK: u32 = (1 << OP_BITS) - 1;
@@ -134,14 +146,24 @@ pub mod sigtag {
         (tag >> HEADER_ARITY_OFFS) as u32 >> XTRA_SHIFT
     }
 
+    /// A locally prepared alternative-action message carries the fragment kind in its type.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.h (ERTS_SIG_IS_*_ALTACT_MSG_TAG), OTP-29.1.1.
+    pub const fn is_local_altact(tag: usize) -> bool {
+        is_signal(tag)
+            && op(tag) == OP_ALTACT_MSG
+            && matches!(ty(tag), TYPE_HEAP | TYPE_OFF_HEAP | TYPE_HEAP_FRAG)
+    }
+
     /// Whether the node of `tag` is the header of its host structure.
     pub const fn is_host(tag: usize) -> bool {
-        is_signal(tag) && xtra(tag) & XTRA_HOST != 0
+        is_signal(tag) && !is_local_altact(tag) && xtra(tag) & XTRA_HOST != 0
     }
 
     /// Whether the node of `tag` is followed by an inline heap fragment.
     pub const fn has_hfrag(tag: usize) -> bool {
-        if is_signal(tag) {
+        if is_local_altact(tag) {
+            ty(tag) == TYPE_OFF_HEAP
+        } else if is_signal(tag) {
             xtra(tag) & XTRA_HFRAG != 0
         } else {
             tag >> HEADER_ARITY_OFFS & 1 != 0
@@ -156,7 +178,9 @@ pub mod sigtag {
 
     /// `tag` with the inline-fragment bit of its kind set.
     pub const fn with_hfrag(tag: usize) -> usize {
-        if is_signal(tag) {
+        if is_local_altact(tag) {
+            tag
+        } else if is_signal(tag) {
             tag | ((XTRA_HFRAG << XTRA_SHIFT << HEADER_ARITY_OFFS) as usize)
         } else {
             tag | (1 << HEADER_ARITY_OFFS)
@@ -1086,6 +1110,11 @@ impl NodeFragment {
         fragment_words_ptr(self.header)
     }
 
+    /// Address of the `ErlHeapFragment` recorded by a heap-fragment ALTACT message.
+    pub fn header_address(&self) -> usize {
+        self.header.as_ptr() as usize
+    }
+
     /// Words that hold objects (`used_size`).
     pub fn len(&self) -> usize {
         self.fragment_areas()
@@ -1198,6 +1227,76 @@ impl Drop for NodeFragment {
             next
         };
         drop(MbufList::from_head(standalone));
+    }
+}
+
+/// The fragment chain and off-heap owner of an `ErtsHeapFactory` in `FACTORY_MESSAGE` mode.
+// Port of erts/emulator/beam/erl_message.c (erts_factory_selfcontained_message_init,
+// erts_reserve_heap__, erts_factory_trim_and_close), OTP-29.1.1.
+pub(crate) struct MessageHeapFactory {
+    fragments: NodeFragment,
+    off_heap: usize,
+    hp: usize,
+    hp_end: usize,
+}
+
+impl MessageHeapFactory {
+    pub(crate) fn new(reserve: usize) -> Self {
+        let fragments = NodeFragment::new_message_buffer(reserve);
+        let off_heap = fragments.header.as_ptr().expose_provenance();
+        let hp = fragments.head_bounds().0.expose_provenance();
+        let hp_end = hp + reserve * size_of::<u64>();
+        Self {
+            fragments,
+            off_heap,
+            hp,
+            hp_end,
+        }
+    }
+
+    pub(crate) fn produce(&mut self, words: usize, extra: usize) -> (*mut u64, FragmentMut<'_>) {
+        let bytes = words * size_of::<u64>();
+        if bytes > self.hp_end - self.hp {
+            let used = self.commit_head();
+            let old = self.fragments.header.as_ptr();
+            let fragment = NodeFragment::new_message_buffer(words + extra);
+            self.hp = fragment.head_bounds().0.expose_provenance();
+            self.hp_end = self.hp + (words + extra) * size_of::<u64>();
+            if used == 0 {
+                let next = crate::raw::message_fragment_next(old);
+                crate::raw::message_fragment_set_next(old, std::ptr::null_mut());
+                crate::raw::message_fragment_set_next(fragment.header.as_ptr(), next);
+                if self.off_heap == old.addr() {
+                    debug_assert_eq!(self.fragments.fragment_mut().owners_mut().first, 0);
+                    self.off_heap = fragment.header.as_ptr().expose_provenance();
+                }
+                self.fragments = fragment;
+            } else {
+                self.fragments.prepend(fragment);
+            }
+        }
+        let start = std::ptr::with_exposed_provenance_mut(self.hp);
+        self.hp += bytes;
+        let off_heap = FragmentMut {
+            header: NonNull::new(std::ptr::with_exposed_provenance_mut(self.off_heap))
+                .expect("factory off-heap owner"),
+            _node: PhantomData,
+        };
+        (start, off_heap)
+    }
+
+    fn commit_head(&mut self) -> usize {
+        let used = (self.hp - self.fragments.head_bounds().0.addr()) / size_of::<u64>();
+        self.fragments.set_head_used(used);
+        used
+    }
+
+    pub(crate) fn trim_and_close(mut self, root: &mut Term) -> NodeFragment {
+        self.commit_head();
+        if !self.fragments.has_next() {
+            raw::resize_message_buffer(&mut self.fragments, root);
+        }
+        self.fragments
     }
 }
 
@@ -1797,5 +1896,28 @@ mod tests {
         assert!(fragment.is_none());
         let replacement = OwnedSignal::new(MSG, value);
         assert!(replacement.fragment_words().is_none());
+    }
+
+    #[test]
+    fn dropping_an_undelivered_reply_releases_off_heap_refs_in_both_fragments() {
+        use crate::{HeapFactory, ProcessHeap, RefcBinary};
+
+        arinsal_alloc::typed::configure(1, 0).unwrap();
+        let binary = RefcBinary::new_uninit(128);
+        let witness = binary.share().unwrap();
+        let mut heap = ProcessHeap::new();
+        let mut factory = HeapFactory::selfcontained_message_init(8);
+        let older = factory.produce(&mut heap, 8, 0, |builder| {
+            builder.refc_bits(&binary, 0, 1024).unwrap()
+        });
+        let mut reply = factory.produce(&mut heap, 11, 262_144, |builder| {
+            let newer = builder.refc_bits(&binary, 0, 1024).unwrap();
+            builder.tuple2(older, newer)
+        });
+        let fragments = factory.trim_and_close(&mut reply);
+        assert!(fragments.has_next());
+        assert_eq!(witness.ref_count(), Some(4));
+        drop(fragments);
+        assert_eq!(witness.ref_count(), Some(2));
     }
 }

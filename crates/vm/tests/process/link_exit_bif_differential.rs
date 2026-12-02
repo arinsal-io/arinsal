@@ -7,7 +7,7 @@ use arinsal_vm::VmError;
 
 const SOURCE: &str = r#"
 -module(link_exit_bif).
--export([run/0]).
+-export([run/0, old_local/0]).
 
 %% Runs in a fresh process: the caller's trap_exit and leftover messages stay out of it.
 run() ->
@@ -45,6 +45,41 @@ waiter() -> spawn(fun() -> receive stop -> ok end end).
 outcome(F) ->
     {P, R} = spawn_monitor(F),
     receive {'DOWN', R, process, P, Reason} -> norm(Reason) after 2000 -> timeout end.
+
+old_local() ->
+    outcome(fun() ->
+        Self = self(),
+        Encoded = term_to_binary(Self),
+        PrefixSize = byte_size(Encoded) - 4,
+        <<Prefix:PrefixSize/binary, Creation:32>> = Encoded,
+        Old = binary_to_term(<<Prefix/binary, (Creation bxor 1):32>>),
+        true = node(Old) =:= node(),
+        true = Old =/= Self,
+        process_flag(trap_exit, false),
+        Untrapped = catching(fun() -> link(Old) end),
+        process_flag(trap_exit, true),
+        Self ! before_link,
+        true = exit(Self, before_signal),
+        Trapped = link(Old),
+        true = exit(Self, after_signal),
+        Self ! after_link,
+        Ordered = take_link_messages(5, Self, Old),
+        {links, Links} = process_info(Self, links),
+        Self ! ordinary,
+        true = erlang:link(Old, [priority]),
+        Priority = take_link_messages(2, Self, Old),
+        exit({Untrapped, Trapped, Ordered, lists:member(Old, Links), Priority})
+    end).
+
+take_link_messages(0, _, _) -> [];
+take_link_messages(N, Self, Old) ->
+    Message = receive
+        {'EXIT', Old, Why} -> {old_incarnation, Why};
+        {'EXIT', Self, Why} -> {self_signal, Why};
+        Other -> Other
+    after 1000 -> timeout
+    end,
+    [Message | take_link_messages(N - 1, Self, Old)].
 
 run1() ->
     M = erlang,
@@ -121,6 +156,15 @@ run1() ->
 
 #[test]
 fn link_exit_bifs_match_otp() {
+    compare_call("run");
+}
+
+#[test]
+fn link_exit_from_old_local_incarnation_matches_otp() {
+    compare_call("old_local");
+}
+
+fn compare_call(function: &str) {
     let reference = RefErl::start().expect("OTP 29.1.1");
     let beam = reference
         .compile_named("link_exit_bif", SOURCE, &[])
@@ -128,10 +172,10 @@ fn link_exit_bifs_match_otp() {
     reference
         .load("link_exit_bif", &beam)
         .expect("load reference module");
-    let expected = reference.call("link_exit_bif", "run", &[]);
+    let expected = reference.call("link_exit_bif", function, &[]);
     let mut vm = crate::common::node();
     vm.load_bytes(&beam).expect("load VM module");
-    let actual = match vm.eval_scheduled("link_exit_bif", "run", &[], 2) {
+    let actual = match vm.eval_scheduled("link_exit_bif", function, &[], 2) {
         Ok(outcome) => CallResult::Ok(outcome.term),
         Err(VmError::Raised(raised)) => CallResult::Exception {
             class: format!("{:?}", raised.class).to_lowercase(),

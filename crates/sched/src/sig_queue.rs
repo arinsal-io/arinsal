@@ -65,6 +65,7 @@ pub(crate) mod test_value {
 }
 
 mod cont;
+pub(crate) mod group_leader;
 mod msgq;
 mod raw;
 pub use cont::{SavedNMSignals, SigCont, SigContRef, SigContToken};

@@ -409,7 +409,7 @@ fn setup_connection_epiloge_rwunlock(
     }
     node_tables::inc_no_nodes();
     let nodeup_events =
-        node_tables::lock().nodes_monitor_events("nodeup", &sysname, conn_id, visible, None);
+        node_tables::NodeTables::nodes_monitor_events("nodeup", &sysname, conn_id, visible, None);
     send_nodes_monitor_events(runtime.scheduler()?, nodeup_events)?;
     Ok(true)
 }
@@ -749,7 +749,7 @@ fn ctl_internal_pid(term: Term) -> Option<Pid> {
 }
 
 /// `is_pid(term)`.
-fn ctl_is_pid(term: Term) -> bool {
+pub(crate) fn ctl_is_pid(term: Term) -> bool {
     term.classify() == arinsal_term::TermKind::Pid
 }
 
@@ -759,7 +759,7 @@ fn ctl_is_ref(term: Term) -> bool {
 }
 
 /// `is_internal_ref(term)`.
-fn ctl_is_internal_ref(term: Term) -> bool {
+pub(crate) fn ctl_is_internal_ref(term: Term) -> bool {
     term.local_ref_numbers().is_some() || term.is_magic_ref()
 }
 
@@ -922,6 +922,18 @@ fn net_message_dispatch(
         }
         // DOP_UNLINK: the new link protocol is mandatory as of OTP 26.
         4 => return Err(badarg()),
+        // DOP_GROUP_LEADER {7, Leader, Member}.
+        // Port of erts/emulator/beam/dist.c:2872 (erts_net_message), OTP-29.1.1.
+        7 => {
+            if arity != 3 || !ctl_is_pid(parts[1]) || !ctl_is_pid(parts[2]) {
+                return Err(badarg());
+            }
+            if let Some(to) = ctl_internal_pid(parts[2]) {
+                let (node, _) =
+                    arinsal_sched::erts_sig_group_leader(parts[1], Term::NIL, Term::NIL);
+                sched.proc_queue_signal(Term::NIL, to, node);
+            }
+        }
         // DOP_UNLINK_ID {35, Id, From, To}, DOP_UNLINK_ID_ACK {36, Id, From, To}
         35 | 36 => {
             if arity != 4 {
@@ -1349,6 +1361,21 @@ pub(crate) fn queue_outgoing_on(
         DistSendResult::WouldSuspend => Err(badarg()),
         DistSendResult::Continue(_) => unreachable!("a no_trap send never leaves fragments"),
     }
+}
+
+/// Send the control-only group leader signal on the prepared connection.
+// Port of erts/emulator/beam/dist.c:1832 (erts_dsig_send_group_leader), OTP-29.1.1.
+pub(crate) fn dsig_send_group_leader(
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, Process>,
+    dep: &node_tables::DistEntryRef,
+    connection_id: u32,
+    leader: Term,
+    remote: Term,
+) -> Result<DistSendResult, VmError> {
+    let mut ctl = CtlHeap::new();
+    let control = ctl.control(7, &[leader, remote])?;
+    queue_outgoing_with_options(process, ctx, dep, connection_id, control, None, true, false)
 }
 
 #[derive(Debug)]
@@ -1860,7 +1887,7 @@ fn con_monitor_link_seq_cleanup(
     }
 
     let _ = notify_node_watchers(runtime, &state.node, std::mem::take(&mut state.watchers));
-    let events = node_tables::lock().nodes_monitor_events(
+    let events = node_tables::NodeTables::nodes_monitor_events(
         "nodedown",
         &state.node,
         state.connection_id,
@@ -1977,9 +2004,27 @@ pub(crate) fn send_nodes_monitor_events(
         let mut heap = arinsal_term::VecHeap::new();
         let term = arinsal_term::from_owned(&event.message, &mut heap)
             .map_err(|error| VmError::Unsupported(format!("node monitor event: {error:?}")))?;
-        scheduler
-            .send(event.pid, event.pid, Message::copy_from(term)?)
-            .map_err(|error| VmError::Unsupported(format!("node monitor delivery: {error}")))?;
+        let words = arinsal_term::size_object(term);
+        let signal = arinsal_sched::Signal::PersistentMonitorMessage {
+            key: event.key,
+            message: Term::NIL,
+        };
+        let mut node = arinsal_sched::plain_event_node_with_fragment(
+            arinsal_sched::Payload::Signal(signal),
+            words,
+        );
+        let message = arinsal_term::copy_struct(
+            term,
+            &mut node.heap_fragment().expect("node monitor fragment"),
+            words,
+        )
+        .expect("node monitor message size");
+        node.payload =
+            arinsal_sched::Payload::Signal(arinsal_sched::Signal::PersistentMonitorMessage {
+                key: event.key,
+                message,
+            });
+        scheduler.proc_queue_signal(Term::atom(arinsal_term::atoms::SYSTEM), event.pid, node);
     }
     Ok(())
 }
@@ -2762,12 +2807,12 @@ fn handle_spawn_request(
         monitor.then(|| crate::proc_create::DistOrigin::new(from_term, ref_term, mld.clone()));
     let spawn_result = if spawn_opts_acceptable(options) {
         runtime.spawn_mfa_unscheduled(
-            mod_name,
-            fun_name,
+            (mod_name, fun_name),
             &arg_list,
             link.then_some(&mld),
             monitor_origin,
             from_term,
+            gl,
         )
     } else {
         Err(VmError::Unsupported("bad spawn options".into()))
@@ -3064,97 +3109,22 @@ fn dsig_send_msg_token(
         .map(|token| token.to_dist())
 }
 
-/// Send via the distribution controller when `target` is remote.
-///
-/// Returns `Ok(true)` when the message was queued remotely. Returns `Ok(false)`
-/// when `target` is a local destination and the caller should deliver locally.
-///
-/// Port of erts/emulator/beam/erl_message.c / `erts_send` remote arm, OTP-29.1.1.
-/// Whether `target` names a process, alias or registered name on another node, which only a
-/// send with a scheduler context (the distribution output path) can reach.
-pub(crate) fn is_remote_target(target: Term) -> Result<bool, VmError> {
-    // Port of erts/emulator/beam/bif.c:2469-2480 (do_send): internal pids and atoms skip the
-    // remote-destination checks.
-    if target.is_immed() {
-        return Ok(false);
-    }
-    if let Some((_, node)) = name_node_tuple(target) {
-        return Ok(node != arinsal_term::this_node().0);
-    }
-    Ok(matches!(target.classify(), TermKind::Pid | TermKind::Ref)
-        && arinsal_term::raw::external_dist_entry_addr(target).is_some())
-}
-
-pub(crate) fn try_remote_send(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    target: Term,
-    message: Term,
-) -> Result<bool, VmError> {
-    Ok(!matches!(
-        try_remote_send_with_options(process, ctx, target, message, true, true, false, false)?,
-        RemoteSendOutcome::NotRemote
-    ))
-}
-
-#[derive(Debug)]
-pub(crate) enum RemoteSendOutcome {
-    NotRemote,
-    Sent,
-    /// `ERTS_DSIG_SEND_YIELD`: the fragments were queued and the sender was suspended.
-    Yield,
-    NotConnected,
-    WouldSuspend,
-    /// `SEND_YIELD_CONTINUE`: the send traps to `dsend_continue_trap/1` with this context.
-    Continue(DsigSendContext),
-}
-
-// Port of erts/emulator/beam/bif.c:2381-2401 (`remote_send`), OTP-29.1.1.
+/// Send to `remote` over the connection selected by `erts_dsig_prepare`.
+// Port of erts/emulator/beam/dist.c (erts_dsig_send_msg), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn try_remote_send_with_options(
+pub(crate) fn erts_dsig_send_msg(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
-    target: Term,
+    dep: &node_tables::DistEntryRef,
+    connection_id: u32,
+    dflags: u64,
+    remote: Term,
+    full_to: Term,
     message: Term,
-    connect: bool,
     suspend: bool,
-    trap: bool,
     prio: bool,
-) -> Result<RemoteSendOutcome, VmError> {
-    // {Name, Node}: a registered send on a (possibly remote) node; else a remote pid or alias.
-    let (dep, remote) = if let Some((name, node)) = name_node_tuple(target) {
-        if node == arinsal_term::this_node().0 {
-            return Ok(RemoteSendOutcome::NotRemote);
-        }
-        (
-            node_tables::find_or_insert_dist_entry_atom(node),
-            Term::atom(name),
-        )
-    } else {
-        if !matches!(target.classify(), TermKind::Pid | TermKind::Ref) {
-            return Ok(RemoteSendOutcome::NotRemote);
-        }
-        let Some(dep) = node_tables::external_dist_entry(target) else {
-            return Ok(RemoteSendOutcome::NotRemote);
-        };
-        if dep.is_this() {
-            // bif.c do_send: discard a message to an old incarnation of this node.
-            return Ok(RemoteSendOutcome::Sent);
-        }
-        (dep, target)
-    };
-    let (connection_id, dflags) = match dsig_prepare(process, ctx, &dep, connect, suspend)? {
-        DsigPrepare::Connected {
-            connection_id,
-            dflags,
-            ..
-        } => (connection_id, dflags),
-        DsigPrepare::NotAlive | DsigPrepare::NotConnected => {
-            return Ok(RemoteSendOutcome::NotConnected);
-        }
-        DsigPrepare::WouldSuspend => return Ok(RemoteSendOutcome::WouldSuspend),
-    };
-    let token = dsig_send_msg_token(process, ctx, dflags, target, message);
+) -> Result<DistSendResult, VmError> {
+    let token = dsig_send_msg_token(process, ctx, dflags, full_to, message);
     let mut ctl = CtlHeap::new();
     let token = token.map(|token| ctl.owned(&token)).transpose()?;
     let control = dsig_send_msg_ctl(
@@ -3165,23 +3135,15 @@ pub(crate) fn try_remote_send_with_options(
         token,
         prio,
     )?;
-    Ok(
-        match queue_outgoing_with_options(
-            process,
-            ctx,
-            &dep,
-            connection_id,
-            control,
-            Some(message),
-            suspend,
-            trap,
-        )? {
-            DistSendResult::Queued => RemoteSendOutcome::Sent,
-            DistSendResult::Yield => RemoteSendOutcome::Yield,
-            DistSendResult::NotConnected => RemoteSendOutcome::NotConnected,
-            DistSendResult::WouldSuspend => RemoteSendOutcome::WouldSuspend,
-            DistSendResult::Continue(send_ctx) => RemoteSendOutcome::Continue(send_ctx),
-        },
+    queue_outgoing_with_options(
+        process,
+        ctx,
+        dep,
+        connection_id,
+        control,
+        Some(message),
+        suspend,
+        true,
     )
 }
 
@@ -3870,13 +3832,6 @@ fn resume_dist_senders(runtime: &crate::process::Runtime, senders: Vec<Pid>) -> 
 // Port of erts/emulator/beam/dist.c (erts_dist_port_not_busy), OTP-29.1.1.
 pub(crate) fn erts_dist_port_not_busy(runtime: &crate::process::Runtime, port_id: Term) {
     let _ = flush_port_output(runtime, port_id);
-}
-
-/// When `target` is `{Name, Node}` and Node is this node, return the Name atom.
-pub(crate) fn local_reg_name(target: Term) -> Result<Option<Term>, VmError> {
-    Ok(name_node_tuple(target)
-        .filter(|(_, node)| *node == arinsal_term::this_node().0)
-        .map(|(name, _)| Term::atom(name)))
 }
 
 /// The two atoms of a named process destination.

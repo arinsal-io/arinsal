@@ -10,6 +10,13 @@ use std::ptr::NonNull;
 use std::sync::RwLock;
 use std::sync::atomic::Ordering;
 
+/// Snapshot the running process's tracer references through its own tracee.
+// Port of erts/emulator/beam/erl_trace.c:704-714 (trace_sched), OTP-29.1.1.
+pub(super) fn schedule_tracee_refs(c_p: &crate::process::CP<'_>) -> Vec<super::TracerRefSnapshot> {
+    // SAFETY: the live process holds MAIN and its probe owns the trace-lock protocol.
+    unsafe { crate::proc_create::raw::signal_probe(c_p.as_ptr()) }.erts_tracee()
+}
+
 /// The current MFA tuple built by `trace_sched_session` under MAIN.
 // Port of erts/emulator/beam/erl_trace.c:745-760 (trace_sched_session), OTP-29.1.1.
 pub(crate) fn running_mfa(c_p: &mut crate::process::CP<'_>) -> Option<Term> {

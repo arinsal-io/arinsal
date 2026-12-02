@@ -10,7 +10,7 @@ use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_term::Term;
 use arinsal_term::message::{HeapFragmentTerm, InlineHeapAlloc, InlineHeapOwners};
 use std::cell::UnsafeCell;
-use std::mem::MaybeUninit;
+use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -296,7 +296,16 @@ pub(super) fn create_monitor<I: MonitorDataPart, O: MonitorDataPart, S>(
                     item: copy(orgn.item, terms_words[2]),
                 }
             };
-            std::ptr::addr_of_mut!((*extended).name).write(HeapFragmentTerm::new(name));
+            let u = if matches!(kind, node_type::MONITOR_NODE | node_type::MONITOR_NODES) {
+                super::MonitorExtendedData {
+                    refc: ManuallyDrop::new(std::cell::Cell::new(0)),
+                }
+            } else {
+                super::MonitorExtendedData {
+                    name: ManuallyDrop::new(HeapFragmentTerm::new(name)),
+                }
+            };
+            std::ptr::addr_of_mut!((*extended).u).write(u);
             std::ptr::addr_of_mut!((*extended).off_heap)
                 .write(UnsafeCell::new(owners.take_monitor_off_heap_head()));
             std::ptr::addr_of_mut!((*extended).dist).write(dist);
@@ -470,7 +479,12 @@ pub(super) fn release_monitor<I: MonitorDataPart, O: MonitorDataPart, S>(
                     *(*ext).off_heap.get(),
                 ));
                 std::ptr::addr_of_mut!((*ext).dist).drop_in_place();
-                std::ptr::addr_of_mut!((*ext).name).drop_in_place();
+                if !matches!(
+                    flags & node_flag::TYPE_MASK,
+                    node_type::MONITOR_NODE | node_type::MONITOR_NODES
+                ) {
+                    ManuallyDrop::drop(&mut (*ext).u.name);
+                }
             }
             _ => {}
         }
@@ -484,6 +498,24 @@ pub(super) fn monitor_ext<'a, I: MonitorDataPart, O: MonitorDataPart, S>(
     let data = super::node_to_main(node).cast::<MonitorDataExtended<I, O, S>>();
     // SAFETY: the live half's kind and flags select the extended representation.
     unsafe { data.as_ref() }
+}
+
+pub(super) fn monitor_ext_name<'a, I: MonitorDataPart, O: MonitorDataPart, S>(
+    node: NodePtr,
+) -> &'a HeapFragmentTerm {
+    let data = super::node_to_main(node).cast::<MonitorDataExtended<I, O, S>>();
+    // SAFETY: callers read the name field for extended monitors whose type stores a name.
+    unsafe { &(*data.as_ptr()).u.name }
+}
+
+pub(super) fn nodes_monitor_count<'a, I: MonitorDataPart, O: MonitorDataPart, S>(
+    monitor: super::MonitorRef<'a, I, O, S>,
+) -> &'a std::cell::Cell<usize> {
+    assert_eq!(monitor.kind(), node_type::MONITOR_NODES);
+    assert!(!monitor.is_target());
+    // SAFETY: MONITOR_NODES initializes the refc union arm. Its origin is only accessed with
+    // MAIN held, and the target half never accesses this counter.
+    unsafe { &monitor_ext::<I, O, S>(monitor.node).u.refc }
 }
 
 pub(super) fn monitor_tag<'a, I: MonitorDataPart, O: MonitorDataPart, S>(

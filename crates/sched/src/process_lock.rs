@@ -61,7 +61,7 @@ pub(crate) struct ProcLocksHeld<'p, T: Task> {
     main: Option<ProcLockGuard<'p, TaskCell<T>>>,
     msgq: Option<ProcLockGuard<'p, SignalQueue<Event<T::Message>>>>,
     btm: Option<ProcLockGuard<'p, ProcBtm<T>>>,
-    status: Option<ProcLockGuard<'p, crate::ProcSysTaskQs<T::Message>>>,
+    status: Option<ProcLockGuard<'p, crate::ProcStatus<T::Message>>>,
     trace: Option<ProcLockGuard<'p, crate::TraceMessageQueues<T::Message>>>,
 }
 
@@ -147,6 +147,52 @@ impl<'p, T: Task> ProcLocksHeld<'p, T> {
 }
 
 impl<T: Task> Scheduler<T> {
+    /// Try MAIN and MSGQ together on a process with no incoming or middle signals.
+    /// Retain MAIN for the caller after releasing MSGQ.
+    // Port of erts/emulator/beam/erl_process.c:14836 (erts_try_lock_sig_free_proc),
+    // OTP-29.1.1.
+    pub fn erts_try_lock_sig_free_proc<R>(
+        &self,
+        pid: Pid,
+        fail_state: u32,
+        middle_empty: impl FnOnce(&T) -> bool,
+        body: impl FnOnce(&mut T, u32) -> R,
+    ) -> Result<R, SignalFreeError> {
+        let fail_state = fail_state | psflg::SIG_Q | psflg::SIG_IN_Q;
+        self.inner
+            .table
+            .with_live(pid, |p| {
+                let state = p.input.state();
+                let current = state.load(Ordering::Relaxed);
+                if current & psflg::FREE != 0 {
+                    return Err(SignalFreeError::NoProcess);
+                }
+                let locks = ERTS_PROC_LOCK_MAIN | ERTS_PROC_LOCK_MSGQ;
+                let mut held = ProcLocksHeld::new(p);
+                if current & fail_state != 0 || !held.try_lock(locks) {
+                    return Err(SignalFreeError::Busy);
+                }
+                let current = state.load(Ordering::Relaxed);
+                if current & fail_state != 0
+                    || !held.msgq.as_ref().expect("MSGQ held").is_empty()
+                    || !middle_empty(held.main.as_ref().expect("MAIN held").task())
+                {
+                    held.unlock(locks);
+                    return Err(if current & psflg::FREE != 0 {
+                        SignalFreeError::NoProcess
+                    } else {
+                        SignalFreeError::Busy
+                    });
+                }
+                held.unlock(ERTS_PROC_LOCK_MSGQ);
+                Ok(body(
+                    held.main.as_mut().expect("MAIN held").task_mut(),
+                    current,
+                ))
+            })
+            .unwrap_or(Err(SignalFreeError::NoProcess))
+    }
+
     /// Suspend a non-running process whose outer and middle signal queues are empty.
     // Port of erts/emulator/beam/erl_process.c (erts_internal_suspend_process_2,
     // erts_try_lock_sig_free_proc, suspend_process), OTP-29.1.1.
@@ -226,6 +272,7 @@ impl<T: Task> Scheduler<T> {
                 Err(updated) => current = updated,
             }
         }
+        held.status.as_mut().expect("STATUS held").rcount += 1;
         let task = held.main.as_mut().expect("MAIN held").task_mut();
         pause_receive_timer(task);
         let btm = held.btm.as_mut().expect("BTM held");
@@ -601,7 +648,7 @@ impl<T: Task> RunCtx<'_, T> {
     }
 
     /// See [`Process::erts_set_sensitive`].
-    pub fn erts_set_sensitive(&self, on: bool, sensitive: u32) {
+    pub fn erts_set_sensitive(&self, on: bool, sensitive: u32) -> bool {
         self.proc.erts_set_sensitive(on, sensitive)
     }
 
@@ -696,13 +743,15 @@ impl<T: Task> Process<T> {
     /// while on, else `erts_sum_all_trace_flags` of its tracer references.
     // Port of erts/emulator/beam/bif.c:2173-2197 (process_flag_2, am_sensitive) and
     // erl_trace.c:3792 (erts_sum_all_trace_flags), OTP-29.1.1.
-    pub fn erts_set_sensitive(&self, on: bool, sensitive: u32) {
+    pub fn erts_set_sensitive(&self, on: bool, sensitive: u32) -> bool {
         #[cfg(debug_assertions)]
         assert!(self.cell.is_owned(), "written under the main lock");
         let mut held = ProcLocksHeld::new(self);
         held.lock(ERTS_PROC_LOCKS_ALL_MINOR);
+        let old = self.erts_trace_flags() & sensitive != 0;
         self.set_tracee_sensitive_locked(on, sensitive);
         held.unlock(ERTS_PROC_LOCKS_ALL_MINOR);
+        old
     }
 
     /// Change the tracer references of the process this context acts as and publish

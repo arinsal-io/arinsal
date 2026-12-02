@@ -1,11 +1,24 @@
 //! Port of erts/emulator/beam/erl_process.c and erl_proc_sig_queue.c, OTP-29.1.1.
 
 use super::*;
-use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
+use arinsal_alloc::typed::{
+    ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc, erts_realloc_enomem,
+};
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicPtr, Ordering};
+
+/// Access the shared fields of the running BIF's process through its original `c_p`.
+// Port of erts/emulator/beam/bif.c (process_flag_2, BIF_P), OTP-29.1.1.
+pub(crate) fn bif_process_fields(
+    c_p: *mut arinsal_term::NativeAbi,
+) -> &'static arinsal_sched::Process<Process> {
+    // SAFETY: the BIF ABI passes the live, MAIN-locked allocation at the address of its native
+    // prefix. The scheduler struct places that prefix in its first field's UnsafeCell, so the
+    // shared fields can be read while the BIF uses its exclusive borrow of the VM fields.
+    unsafe { &*c_p.cast::<arinsal_sched::Process<Process>>() }
+}
 
 /// The owned continuation saved in `p->u.terminate` when an exit yields.
 pub(crate) struct ContinueExitTrap(NonNull<ExitCont>);
@@ -336,7 +349,7 @@ unsafe fn delete_process(p: *mut Process) {
         if let Some(block) = (*p).rla_block.take()
             && arinsal_pterm::global_store().unblock_release(block)
         {
-            crate::natives::code::wakeup_literal_area_collector((*p).runtime);
+            crate::natives::code::unblock_release_literal_area((*p).runtime);
         }
     }
 }
@@ -396,7 +409,7 @@ pub(crate) fn initialize_spawned<'a>(
         ));
         (*process).heap.abi.sig_qs.flags = arinsal_term::ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ;
         // Port of erts/emulator/beam/erl_process.c:12630 (`p->arg_reg = p->def_arg_reg`).
-        (*process).heap.abi.arg_reg = (*process).heap.abi.def_arg_reg.as_mut_ptr().cast();
+        (*process).heap.abi.arg_reg = (&raw mut (*process).heap.abi.def_arg_reg).cast();
         std::ptr::addr_of_mut!((*process).psd).write(AtomicPtr::new(std::ptr::null_mut()));
         std::ptr::addr_of_mut!((*process).dictionary).write(None);
         std::ptr::addr_of_mut!((*process).seq_trace_token).write(None);
@@ -422,7 +435,6 @@ pub(crate) fn initialize_spawned<'a>(
         std::ptr::addr_of_mut!((*process).parent_external).write(None);
         std::ptr::addr_of_mut!((*process).rla_block).write(None);
         std::ptr::addr_of_mut!((*process).timer_pause).write(None);
-        std::ptr::addr_of_mut!((*process).group_leader).write(None);
         std::ptr::addr_of_mut!((*process).parent).write(None);
         std::ptr::addr_of_mut!((*process).exit_cont).write(None);
         std::ptr::addr_of_mut!((*process).apply_inline).write(apply_inline);
@@ -486,12 +498,46 @@ pub(crate) fn set_fcalls(c_p: &mut crate::process::CP<'_>, reds: i32) {
     unsafe { (*c_p.as_ptr()).heap.abi.fcalls = reds };
 }
 
+/// `p->scheduler_data` installed and cleared by the normal scheduler under MAIN.
+// Port of erts/emulator/beam/erl_process.c:9756,10232 (erts_schedule), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn scheduler_data<'a>(
+    c_p: &'a crate::process::CP<'_>,
+) -> &'a arinsal_sched::ProcSchedData<Process> {
+    // SAFETY: the MAIN guard and its process reference outlive the field borrow.
+    unsafe { &(*c_p.as_ptr()).scheduler_data }
+}
+
+/// Run pre_nif on the heap of the MAIN-locked process before binding its dirty shadow.
+// Port of erts/emulator/beam/erl_nif.c:451-460 (erts_call_dirty_nif), OTP-29.1.1.
+pub(crate) fn with_process_heap<R>(
+    c_p: &mut crate::process::CP<'_>,
+    f: impl FnOnce(&mut ProcessHeap) -> R,
+) -> R {
+    // SAFETY: MAIN covers the heap. This preparation borrow ends before the dirty callback.
+    f(unsafe { &mut (*c_p.as_ptr()).heap })
+}
+
 /// Saved arity read by process_main on schedule-in.
 // Port of erts/emulator/beam/jit/x86/process_main.cpp:265-312, OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn saved_arity(c_p: &crate::process::CP<'_>) -> u8 {
     // SAFETY: MAIN covers the saved registers and arity.
     unsafe { (*c_p.as_ptr()).heap.abi.arity }
+}
+
+/// Instruction pointer of the selected process while its MAIN lock is held.
+// Port of erts/emulator/beam/beam_common.c:227 (erts_dirty_process_main), OTP-29.1.1.
+pub(crate) fn code_i(c_p: &crate::process::CP<'_>) -> *const c_void {
+    // SAFETY: MAIN covers updates to the instruction pointer.
+    unsafe { (*c_p.as_ptr()).heap.abi.i }
+}
+
+/// Publish the MFA of the dirty call to process inspection and profiling.
+// Port of erts/emulator/beam/beam_common.c:272 (erts_dirty_process_main), OTP-29.1.1.
+pub(crate) fn set_current(c_p: &mut crate::process::CP<'_>, mfa: *const arinsal_term::ErtsCodeMfa) {
+    // SAFETY: MAIN covers writes; the profiler reads the aligned pointer as one word.
+    unsafe { (*c_p.as_ptr()).heap.abi.current = mfa.cast() };
 }
 
 /// `p->flags` while the process's MAIN lock is held.
@@ -778,11 +824,7 @@ unsafe fn arg_reg_gc_root<'a>(c_p: *mut Process, live: usize) -> arinsal_term::G
         let abi = &raw mut (*c_p).heap.abi;
         let max_arg_reg = usize::from((*abi).max_arg_reg);
         assert!(live <= max_arg_reg, "live registers exceed max_arg_reg");
-        let start = if max_arg_reg <= DEF_ARG_REG {
-            (&raw mut (*abi).def_arg_reg).cast::<Term>()
-        } else {
-            (*abi).arg_reg.cast::<Term>()
-        };
+        let start = (*abi).arg_reg.cast::<Term>();
         arinsal_term::GcRootRange::from_arg_reg(NonNull::new_unchecked(start), live)
     }
 }
@@ -1075,35 +1117,45 @@ pub(crate) fn schedule_in_long_msgq(c_p: &mut crate::process::CP<'_>) {
     }
 }
 
-/// Load the live saved X registers into the scheduler's register array.
-// Port of erts/emulator/beam/beam_common.c:336 (copy_in_registers), OTP-29.1.1.
-#[inline]
-pub(crate) fn copy_in_registers(
-    arity: u8,
-    max_arg_reg: u8,
-    arg_reg_ptr: *const u64,
-    def_arg_reg: &[Term; DEF_ARG_REG],
-    reg: &mut [Term],
-) {
-    let saved = arg_reg(arity, max_arg_reg, arg_reg_ptr, def_arg_reg);
-    reg[..saved.len()].copy_from_slice(saved);
-}
-
 /// Save the live X registers into the process, growing its array when needed.
+///
+/// # Safety
+/// The caller owns the saved-register fields under MAIN. The saved array and `reg`
+/// are disjoint, and `reg` holds at least `arity` initialized words.
 // Port of erts/emulator/beam/beam_common.c:306 (copy_out_registers), OTP-29.1.1.
 #[inline]
-pub(crate) fn copy_out_registers(
+pub(crate) unsafe fn copy_out_registers(
+    arity: u8,
+    max_arg_reg: &mut u8,
+    arg_reg: &mut *mut u64,
+    def_arg_reg: *mut u64,
+    reg: *const u64,
+) {
+    if arity > *max_arg_reg {
+        *arg_reg = alloc_arg_reg(*arg_reg, def_arg_reg, *max_arg_reg, arity);
+        *max_arg_reg = arity;
+    }
+    // SAFETY: growth provides `arity` slots and the scheduler owns the disjoint source.
+    unsafe { std::ptr::copy_nonoverlapping(reg, *arg_reg, usize::from(arity)) };
+}
+
+/// Save from a slice on a process value that can be used before its final address is bound.
+// Port of erts/emulator/beam/beam_common.c:333 (copy_out_registers), OTP-29.1.1.
+pub(super) fn save_arg_reg(
     arity: u8,
     max_arg_reg: &mut u8,
     arg_reg: &mut *mut u64,
     def_arg_reg: &mut [Term; DEF_ARG_REG],
     reg: &[Term],
 ) {
-    if arity > *max_arg_reg {
-        arg_reg_grow(max_arg_reg, arg_reg, def_arg_reg, arity);
+    let inline = def_arg_reg.as_mut_ptr().cast();
+    if usize::from(*max_arg_reg) <= DEF_ARG_REG {
+        *arg_reg = inline;
     }
-    arg_reg_mut(arity, *max_arg_reg, arg_reg, def_arg_reg)
-        .copy_from_slice(&reg[..usize::from(arity)]);
+    let source = reg[..usize::from(arity)].as_ptr().cast();
+    // SAFETY: the caller holds the saved fields exclusively, and the slice supplies the
+    // checked number of registers, disjoint from the destination.
+    unsafe { copy_out_registers(arity, max_arg_reg, arg_reg, inline, source) };
 }
 
 /// `p->arg_reg[0..p->arity]`. `arg_reg` is `def_arg_reg` while `max_arg_reg` is the inline
@@ -1150,8 +1202,7 @@ pub(super) fn arg_reg_mut<'a>(
     }
 }
 
-/// `erts_alloc`/`erts_realloc(ERTS_ALC_T_ARG_REG, arg_reg, arity)` and `max_arg_reg = arity`,
-/// keeping the saved registers as `erts_realloc` does.
+/// Reserve initialized slots for a caller that fills `arg_reg` directly.
 // Port of erts/emulator/beam/beam_common.c:306-328 (copy_out_registers), OTP-29.1.1.
 #[cold]
 pub(super) fn arg_reg_grow(
@@ -1161,17 +1212,36 @@ pub(super) fn arg_reg_grow(
     arity: u8,
 ) {
     let max = usize::from(*max_arg_reg);
-    let mut block = vec![Term::NIL; usize::from(arity)].into_boxed_slice();
-    if max <= DEF_ARG_REG {
-        block[..max].copy_from_slice(&def_arg_reg[..max]);
-    } else {
-        // SAFETY: the old block holds `max` initialized terms (see `arg_reg`).
-        block[..max]
-            .copy_from_slice(unsafe { std::slice::from_raw_parts(arg_reg.cast::<Term>(), max) });
-        arg_reg_free(max_arg_reg, arg_reg, def_arg_reg);
+    let inline = def_arg_reg.as_mut_ptr().cast::<u64>();
+    let old = if max <= DEF_ARG_REG { inline } else { *arg_reg };
+    let new = alloc_arg_reg(old, inline, *max_arg_reg, arity).cast::<Term>();
+    // SAFETY: the new block holds `arity` words. Reallocation preserves its old prefix.
+    // An inline prefix still belongs to the process and must be copied for this caller.
+    unsafe {
+        if old == inline {
+            std::ptr::copy_nonoverlapping(def_arg_reg.as_ptr(), new, max);
+        }
+        for index in max..usize::from(arity) {
+            new.add(index).write(Term::NIL);
+        }
     }
-    *arg_reg = Box::into_raw(block).cast::<u64>();
+    *arg_reg = new.cast();
     *max_arg_reg = arity;
+}
+
+// Port of erts/emulator/beam/beam_common.c:320-327 (copy_out_registers), OTP-29.1.1.
+#[cold]
+fn alloc_arg_reg(arg_reg: *mut u64, def_arg_reg: *mut u64, old: u8, arity: u8) -> *mut u64 {
+    let ty = ErtsAlcType::ARG_REG;
+    let size = usize::from(arity) * std::mem::size_of::<Term>();
+    let block = if arg_reg == def_arg_reg {
+        erts_alloc_fnf(ty, size).unwrap_or_else(|_| erts_alloc_enomem(ty, size))
+    } else {
+        let old_size = usize::from(old) * std::mem::size_of::<Term>();
+        let block = NonNull::new(arg_reg.cast()).expect("grown arg_reg has an allocation");
+        erts_realloc(ty, block, old_size, size).unwrap_or_else(|_| erts_realloc_enomem(ty, size))
+    };
+    block.cast().as_ptr()
 }
 
 /// `if (p->arg_reg != p->def_arg_reg) erts_free(ERTS_ALC_T_ARG_REG, p->arg_reg)`.
@@ -1181,16 +1251,9 @@ pub(super) fn arg_reg_free(
     arg_reg: &mut *mut u64,
     def_arg_reg: &mut [Term; DEF_ARG_REG],
 ) {
-    let max = usize::from(*max_arg_reg);
-    if max > DEF_ARG_REG {
-        // SAFETY: `arg_reg_grow` leaked a boxed slice of exactly `max` terms at `arg_reg`;
-        // it is reclaimed once, and `max_arg_reg` returns to the inline six below.
-        drop(unsafe {
-            Box::from_raw(std::ptr::slice_from_raw_parts_mut(
-                arg_reg.cast::<Term>(),
-                max,
-            ))
-        });
+    if usize::from(*max_arg_reg) > DEF_ARG_REG {
+        let block = NonNull::new(arg_reg.cast()).expect("grown arg_reg has an allocation");
+        erts_free(ErtsAlcType::ARG_REG, block);
         *arg_reg = def_arg_reg.as_mut_ptr().cast();
         *max_arg_reg = DEF_ARG_REG as u8;
     }

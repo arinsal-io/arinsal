@@ -71,7 +71,7 @@ pub(crate) fn get_nfunc_trap_wrapper(p: &mut Process) -> Option<&mut NativeFuncB
 }
 
 /// `ERTS_PROC_GET_NFUNC_TRAP_WRAPPER(p)` for a read.
-fn nfunc_trap_wrapper(psd: &AtomicPtr<ErtsPSD>) -> Option<&NativeFuncBox> {
+pub(crate) fn nfunc_trap_wrapper(psd: &AtomicPtr<ErtsPSD>) -> Option<&NativeFuncBox> {
     crate::proc_create::raw::erts_psd_get(psd, crate::proc_create::raw::ERTS_PSD_NFUNC_TRAP_WRAPPER)
 }
 
@@ -213,13 +213,12 @@ pub(crate) fn i_is_call_nif(psd: &AtomicPtr<ErtsPSD>, i: usize) -> bool {
 
 /// `erts_code_to_codemfa(c_p->i)` for `c_p->i` at the trampoline of the wrapper in use: the
 /// trampoline's own `info.mfa`, which a later erts_nfunc_schedule rewrites in place.
-pub(crate) fn trampoline_codemfa(p: &Process) -> Option<*const ErtsCodeMfa> {
-    let i = p.heap.abi.i as usize;
-    if !i_is_call_nif(&p.psd, i) && !i_is_call_bif(&p.psd, i) {
+pub(crate) fn trampoline_codemfa(psd: &AtomicPtr<ErtsPSD>, i: usize) -> Option<*const ErtsCodeMfa> {
+    if !i_is_call_nif(psd, i) && !i_is_call_bif(psd, i) {
         return None;
     }
     Some(std::ptr::from_ref(
-        &nfunc_trap_wrapper(&p.psd)?.get().trampoline.info.mfa,
+        &nfunc_trap_wrapper(psd)?.get().trampoline.info.mfa,
     ))
 }
 

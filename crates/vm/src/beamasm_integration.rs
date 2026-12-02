@@ -74,7 +74,7 @@ fn native_version(
             let tables = crate::code_ix::code_tables(crate::code_ix::erts_active_code_ix());
             find(tables)
         },
-        |runtime| runtime.with_active_code(|_, tables| find(tables)),
+        |runtime| runtime.code.with_active_tables(find),
     )
 }
 

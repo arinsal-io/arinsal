@@ -438,7 +438,7 @@ impl CompiledVersion {
         beam: &BeamFile,
         deferred: bool,
     ) {
-        crate::native_bridge::register_native_module(self.code_hdr, self.code_end);
+        crate::native_bridge::register_native_module(staging, self.code_hdr, self.code_end);
         self.patch_catches();
         crate::export::finish_loading(
             staging,
@@ -475,14 +475,14 @@ impl CompiledVersion {
             }
         });
     }
-    /// Releases the version's catches and code range and queues its literal area.
+    /// Releases the version's catches and code range and returns its literal area.
     /// Run when the version is freed explicitly (purge
     /// `complete`, a load that reclaims it), never from drop: the code is gone at that point
     /// whatever else still holds this value, like the explicit free of the old code header in
     /// erts.
     // Port of erts/emulator/beam/beam_bif_load.c (erts_internal_purge_module_2 complete:
     // erts_queue_release_literals after the code is freed), OTP-29.1.1.
-    pub(crate) fn unpublish(&self) {
+    pub(crate) fn unpublish(&self) -> Option<Arc<VecHeap>> {
         // Port of erts/emulator/beam/beam_bif_load.c:2269 (beam_catches_delmod in purge
         // complete), OTP-29.1.1.
         crate::beam_catches::beam_catches_delmod(
@@ -493,9 +493,7 @@ impl CompiledVersion {
             crate::code_ix::erts_active_code_ix(),
         );
         crate::native_bridge::unregister_native_module(self.code_hdr);
-        if let Some(area) = self.literal_area.take() {
-            arinsal_pterm::global_store().retire_module_area(area);
-        }
+        self.literal_area.take()
     }
 
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:507-530 (patchCatches) and

@@ -133,3 +133,20 @@ pub(crate) fn pi_extra(item_extra: *const Term, ix: usize) -> Term {
     // SAFETY: each extra slot is initialized before its selector is appended to the item array.
     unsafe { item_extra.add(ix).read() }
 }
+
+/// The initialized prefix of the caller's selector arrays, including any TMP expansion.
+// Port of erts/emulator/beam/erl_bif_info.c (process_info_bif), OTP-29.1.1.
+pub(super) fn with_pi_args<R>(
+    item_ix: *const i32,
+    item_extra: *const Term,
+    len: usize,
+    send: impl FnOnce(&[i32], Option<&[Term]>) -> R,
+) -> R {
+    // SAFETY: process_info_setup wrote len selectors and initialized the optional extra array.
+    let items = unsafe { std::slice::from_raw_parts(item_ix, len) };
+    let extras = (!item_extra.is_null()).then(|| {
+        // SAFETY: each extra slot of the initialized array is live through send.
+        unsafe { std::slice::from_raw_parts(item_extra, len) }
+    });
+    send(items, extras)
+}

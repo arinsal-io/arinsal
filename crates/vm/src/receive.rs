@@ -1030,28 +1030,28 @@ pub extern "C" fn erts_msgq_recv_marker_set_save(
 /// available, the queues are empty, or the reductions run out. The message node goes to
 /// `*msgpp`, `get_out` to `*get_outp`; returns the reductions consumed.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:7730-7880 (erts_proc_sig_receive_helper)
-// and erts/emulator/beam/jit/arm/instr_msg.cpp (emit_i_loop_rec_shared), OTP-29.1.1.
+// and erts/emulator/beam/jit/arm/instr_msg.cpp:108-181 (emit_i_loop_rec_shared), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_proc_sig_receive_helper(
-    header: *mut arinsal_beamasm::ProcessHeader,
+    c_p: *mut arinsal_beamasm::ProcessHeader,
     fcalls: i32,
     neg_o_reds: i32,
     msgpp: *mut u64,
     get_outp: *mut i32,
 ) -> i32 {
-    let Some(process) = crate::native_hooks::enter_runtime(header) else {
+    if c_p.is_null() {
         return 0;
-    };
-    let (consumed, message, get_out) = match process.receive_helper(fcalls - neg_o_reds) {
-        (consumed, crate::process::ReceiveHelper::Message) => (
-            consumed,
-            process
-                .inbox
-                .entries
-                .peek_node()
-                .map_or(0, |node| node.as_ptr() as u64),
-            0,
-        ),
+    }
+    let c_p = c_p.cast::<Process>();
+    let esdp = raw::receive_scheduler_data(c_p);
+    let result = arinsal_sched::erts_proc_sched_data_addr(esdp, |esdp| {
+        Process::receive_helper(c_p, esdp, fcalls, neg_o_reds)
+    })
+    .expect("loop_rec runs on the process's normal scheduler");
+    let (consumed, message, get_out) = match result {
+        (consumed, crate::process::ReceiveHelper::Message(node)) => {
+            (consumed, node.as_ptr() as u64, 0)
+        }
         (consumed, crate::process::ReceiveHelper::Wait) => (consumed, 0, 0),
         // erl_proc_sig_queue.c:7843 / :7864: `*get_outp` is 1 for an exiting process and -1
         // for a yield.
@@ -1073,7 +1073,7 @@ pub extern "C" fn erts_msgq_set_save_next(header: *mut arinsal_beamasm::ProcessH
 
 #[cfg(test)]
 mod tests {
-    use super::{MARKER_SLOTS, Message, Process, Term};
+    use super::{MARKER_SLOTS, Message, Process, Term, queued_term};
 
     #[test]
     fn marker_block_is_allocated_only_for_a_nonempty_mailbox() {
@@ -1158,11 +1158,11 @@ mod tests {
             &mut process.heap.abi.sig_qs.recv_mrk_blk,
             super::PrioItemType::Link,
         );
-        similar_asserts::assert_eq!(process.inbox.peek().copied(), Some(exit));
+        similar_asserts::assert_eq!(process.inbox.entries.peek().map(queued_term), Some(exit));
         process.remove_message();
-        similar_asserts::assert_eq!(process.inbox.peek().copied(), Some(first));
+        similar_asserts::assert_eq!(process.inbox.entries.peek().map(queued_term), Some(first));
         process.remove_message();
-        assert!(process.inbox.peek().is_none());
+        assert!(process.inbox.entries.peek().is_none());
     }
 
     #[test]
@@ -1191,10 +1191,10 @@ mod tests {
             &mut process.heap.abi.sig_qs.recv_mrk_blk,
             super::PrioItemType::Link,
         );
-        similar_asserts::assert_eq!(process.inbox.peek().copied(), Some(exit));
+        similar_asserts::assert_eq!(process.inbox.entries.peek().map(queued_term), Some(exit));
         process.remove_message();
-        similar_asserts::assert_eq!(process.inbox.peek().copied(), Some(first));
+        similar_asserts::assert_eq!(process.inbox.entries.peek().map(queued_term), Some(first));
         process.remove_message();
-        assert!(process.inbox.peek().is_none());
+        assert!(process.inbox.entries.peek().is_none());
     }
 }

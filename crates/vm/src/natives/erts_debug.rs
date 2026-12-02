@@ -1284,9 +1284,12 @@ pub(crate) fn gather_allocator_info(
     } else {
         tuple(process, &[reference, Term::small(0).unwrap(), Term::NIL])?
     };
-    if let Some(receiver) = ctx.pid().to_term() {
-        let _ = process.send_message(receiver, message);
-    }
+    // erl_alloc_util.c (gather_cinfo_reply and gather_ahist_reply): queue from am_system.
+    let _ = process.runtime.scheduler()?.send(
+        Term::atom(arinsal_term::atoms::SYSTEM),
+        ctx.pid(),
+        Message::copy_from(message)?,
+    );
     Ok(Term::small(1).unwrap())
 }
 
@@ -2342,10 +2345,7 @@ pub(crate) fn internal_state_set(
             b"enabled access to the emulator internal state.\nNOTE: This is an erts internal test feature and should *only* be used by OTP test-suites.\n",
         );
             let text = String::from_utf8_lossy(&text);
-            let group_leader = process
-                .group_leader_pid(ctx.pid())
-                .to_term()
-                .unwrap_or(Term::NIL);
+            let group_leader = process.heap.abi.group_leader;
             crate::utils::send_warning_to_logger_str(runtime, ctx.pid(), group_leader, &text);
         }
         return Ok(Term::atom(if previous {
@@ -2364,13 +2364,13 @@ pub(crate) fn internal_state_set(
     if arg_name(selector).as_deref() == Some("code_mod_permission") {
         let runtime = process.runtime;
         if value == Term::atom(arinsal_term::atoms::FALSE) {
-            crate::natives::code::release_code_mod_permission(runtime);
+            crate::code_ix::release_code_mod_permission(runtime);
             return Ok(Term::atom(arinsal_term::atoms::TRUE));
         }
         if value != Term::atom(arinsal_term::atoms::TRUE) {
             return Err(badarg());
         }
-        if crate::natives::code::try_seize_code_mod_permission(runtime, process, ctx.pid()) {
+        if crate::code_ix::try_seize_code_mod_permission(process) {
             return Ok(Term::atom(arinsal_term::atoms::TRUE));
         }
         crate::bif_traps::vbump_all_reds(process);
@@ -2800,7 +2800,7 @@ pub(crate) fn internal_state_set(
                 ));
             }
             let runtime = process.runtime;
-            crate::natives::code::release_code_mod_permission(runtime);
+            crate::code_ix::release_code_mod_permission(runtime);
             return Ok(Term::atom(arinsal_term::atoms::TRUE));
         }
         Some("process_uniq_counter") => {

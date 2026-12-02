@@ -138,6 +138,12 @@ pub mod pxsflg {
     /// `ERTS_PXSFLG_MAYBE_SELF_SIGS`: outstanding signals from this process to itself.
     // Port of erts/emulator/beam/erl_process.h:1404-1406, OTP-29.1.1.
     pub const MAYBE_SELF_SIGS: u32 = 1 << 8;
+    /// A code modification permission was handed off to this process.
+    pub const HANDOVER_CODE_MOD_PERM: u32 = 1 << 9;
+    /// A code staging permission was handed off to this process.
+    pub const HANDOVER_CODE_STAGE_PERM: u32 = 1 << 10;
+    /// The process is collecting garbage.
+    pub const GC: u32 = 1 << 11;
 }
 
 /// A queued value: its node's tag word decides how it sets the in-queue state bits.
@@ -577,7 +583,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         signal: OwnedSignal<T>,
     ) -> Result<u32, OwnedSignal<T>> {
         let num_msgs = usize::from(!non_message_signal(&signal));
-        self.push_routed_chain(progress, slot, signal, None, num_msgs)
+        self.push_routed_chain(progress, slot, signal, None, num_msgs, false)
             .map_err(|(signal, _)| signal)
     }
 
@@ -595,13 +601,17 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         mut first: OwnedSignal<T>,
         mut last: Option<OwnedSignal<T>>,
         num_msgs: usize,
+        force_flush: bool,
     ) -> Result<u32, (OwnedSignal<T>, Option<OwnedSignal<T>>)> {
         let last_next = SignalQueue::prepare_signal_run(&mut first, last.as_mut(), num_msgs);
-        let (first, last) =
+        let (first, last) = if force_flush {
+            (first, last)
+        } else {
             match self.try_push_buffer(progress, slot, first, last, last_next, num_msgs) {
                 Ok(state) => return Ok(state),
                 Err(chain) => chain,
-            };
+            }
+        };
         let mut queue = self.lock_msgq();
         let state = self.state().load(Ordering::Relaxed);
         // erl_message.c:414 (queue_messages) drops ordinary message runs for an

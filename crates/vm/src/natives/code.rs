@@ -6,17 +6,20 @@
 //! beamfile_chunk, beamfile_module_md5, get_debug_info, literal-area collector),
 //! OTP-29.1.1.
 
-use crate::code_ix::{code_tables, erts_active_code_ix};
+use crate::code_ix::{
+    code_tables, erts_active_code_ix, release_code_load_permission, release_code_mod_permission,
+    release_code_stage_permission, try_seize_code_load_permission, try_seize_code_mod_permission,
+    try_seize_code_stage_permission,
+};
 use crate::load::PrepareLoadingError;
 use crate::process::Runtime;
 use crate::{Process, Vm, VmError, exceptions};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::OwnedTerm;
 use arinsal_sched::Pid;
-use arinsal_sched::{DirtyProcess, LiteralCopyHow, RunCtx, Signal, psflg};
+use arinsal_sched::{LiteralCopyHow, Signal, psflg};
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Atom, MagicBin, Term, TermBuilder, atoms, from_owned, global_atoms, to_owned};
-use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -39,167 +42,6 @@ fn wait_release_literal_area_switch_export() -> &'static arinsal_term::ExportEnt
         .get()
         .copied()
         .expect("wait_release_literal_area_switch export initialized by erl_init")
-}
-
-/// The code modification permission of a node.
-/// Port of erts/emulator/beam/code_ix.c:52-79 (`struct code_permission`,
-/// `code_mod_permission`), OTP-29.1.1.
-#[derive(Default)]
-pub(crate) struct CodeModPermission {
-    seized: bool,
-    owner: Option<Pid>,
-    aux_owner: Option<usize>,
-    /// Processes and aux jobs waiting in code-permission queue order.
-    queue: VecDeque<CodePermissionWaiter>,
-    /// `ERTS_PXSFLG_HANDOVER_CODE_MOD_PERM`: the waiter given the permission by a release
-    /// while it was suspended; its retried BIF call finds it already seized.
-    handover: Option<Pid>,
-    /// `ERTS_PXSFLG_GC`: processes that are garbage collecting, which a release passes over.
-    collecting: HashSet<Pid>,
-}
-
-enum CodePermissionWaiter {
-    Process(Pid),
-    Auxiliary {
-        key: usize,
-        work: Arc<dyn Fn() + Send + Sync>,
-    },
-}
-
-#[derive(Default)]
-struct CodePermissionRelease {
-    processes: Vec<Pid>,
-    auxiliary: Option<Arc<dyn Fn() + Send + Sync>>,
-}
-
-fn lock(runtime: &Runtime) -> std::sync::MutexGuard<'_, CodeModPermission> {
-    runtime
-        .code_mod_permission
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Seizes the code modification permission for `pid`. When another process holds it, `pid`
-/// is suspended and queued, and the caller must yield and retry its BIF call once resumed.
-// Port of erts/emulator/beam/code_ix.c:214-290 (try_seize_code_permission) and 378-386
-// (erts_try_seize_code_mod_permission), OTP-29.1.1.
-pub(crate) fn try_seize_code_mod_permission(
-    runtime: &Runtime,
-    process: &mut Process,
-    pid: Pid,
-) -> bool {
-    let mut perm = lock(runtime);
-    if perm.handover == Some(pid) {
-        // Given to us as a waiter.
-        debug_assert!(perm.seized && perm.owner == Some(pid));
-        perm.handover = None;
-        return true;
-    }
-    if !perm.seized {
-        perm.seized = true;
-        perm.owner = Some(pid);
-        perm.aux_owner = None;
-        return true;
-    }
-    debug_assert_ne!(perm.owner, Some(pid));
-    if !perm
-        .queue
-        .iter()
-        .any(|waiter| matches!(waiter, CodePermissionWaiter::Process(waiting) if *waiting == pid))
-    {
-        perm.queue.push_back(CodePermissionWaiter::Process(pid));
-    }
-    // erl_process.c:14215 visits the code-permission lock only when the handover
-    // xstate bit is set. A queued waiter is the same kind of process-local mark:
-    // exit removes it from this queue and otherwise skips the lock.
-    if !runtime.publish_proc_flag(pid, arinsal_sched::proc_flags::CODE_PERM) {
-        perm.queue.retain(
-            |waiter| !matches!(waiter, CodePermissionWaiter::Process(waiting) if *waiting == pid),
-        );
-        return false;
-    }
-    if process.self_pid() == Some(pid) {
-        crate::suspend::suspend_self(process);
-    }
-    false
-}
-
-/// Seizes code modification permission from an aux job, or queues that job like erts does.
-// Port of erts/emulator/beam/code_ix.c:363-369 (erts_try_seize_code_mod_permission_aux), OTP-29.1.1.
-pub(crate) fn try_seize_code_mod_permission_aux(
-    runtime: &Runtime,
-    key: usize,
-    work: Arc<dyn Fn() + Send + Sync>,
-) -> bool {
-    let mut permission = lock(runtime);
-    if permission.seized && permission.aux_owner == Some(key) {
-        return true;
-    }
-    if !permission.seized {
-        permission.seized = true;
-        permission.owner = None;
-        permission.aux_owner = Some(key);
-        return true;
-    }
-    if !permission.queue.iter().any(
-        |waiter| matches!(waiter, CodePermissionWaiter::Auxiliary { key: waiting, .. } if *waiting == key),
-    ) {
-        permission
-            .queue
-            .push_back(CodePermissionWaiter::Auxiliary { key, work });
-    }
-    false
-}
-
-/// Releases the code modification permission and hands it to the first eligible waiter.
-// Port of erts/emulator/beam/code_ix.c:292-357 (release_code_permission) and 388-391
-// (erts_release_code_mod_permission), OTP-29.1.1.
-pub(crate) fn release_code_mod_permission(runtime: &Runtime) {
-    let resume = lock(runtime).release();
-    resume_waiters(runtime, resume.processes);
-    schedule_aux_code_permission_work(runtime, resume.auxiliary);
-}
-
-fn schedule_aux_code_permission_work(runtime: &Runtime, work: Option<Arc<dyn Fn() + Send + Sync>>) {
-    if let Some(work) = work
-        && let Ok(scheduler) = runtime.scheduler()
-    {
-        let scheduler_id = arinsal_erts_process::current_normal_scheduler().map_or(1, |id| id + 1);
-        scheduler.erts_schedule_misc_aux_work(scheduler_id, move || work());
-    }
-}
-
-impl CodeModPermission {
-    /// Returns the waiters to resume: the new owner and the ones passed over while they
-    /// garbage collect, which retry after the collection.
-    fn release(&mut self) -> CodePermissionRelease {
-        self.seized = false;
-        self.owner = None;
-        self.aux_owner = None;
-        let mut resume = CodePermissionRelease::default();
-        while !self.seized
-            && let Some(waiter) = self.queue.pop_front()
-        {
-            // Avoid processes doing a potentially long GC: resume them and let them retry
-            // after the GC. This only happens when the suspended waiter got a GC signal.
-            match waiter {
-                CodePermissionWaiter::Process(waiter) => {
-                    if !self.collecting.contains(&waiter) {
-                        self.seized = true;
-                        self.owner = Some(waiter);
-                        self.handover = Some(waiter);
-                    }
-                    resume.processes.push(waiter);
-                }
-                CodePermissionWaiter::Auxiliary { key, work } => {
-                    self.seized = true;
-                    self.aux_owner = Some(key);
-                    resume.auxiliary = Some(work);
-                }
-            }
-        }
-        resume
-    }
 }
 
 fn resume_waiters(runtime: &Runtime, pids: Vec<Pid>) {
@@ -235,14 +77,14 @@ pub(crate) fn resume_suspended(runtime: &Runtime, pid: Pid) {
 
 /// Port of erts/emulator/beam/beam_bif_load.c (`erts_schedule_code_barrier` of
 /// `committer_state.barrier`, `commit_code_ix`), OTP-29.1.1.
-fn schedule_commit_code_ix(
-    ctx: &mut RunCtx<'_, crate::Process>,
-    runtime: &'static Runtime,
-    pid: Pid,
-) {
-    runtime.code.commit_pid.store(pid.data(), Ordering::Release);
-    crate::code_ix::erts_schedule_code_barrier_from_ctx(
-        ctx,
+fn schedule_commit_code_ix(c_p: &mut Process) {
+    let runtime = c_p.runtime;
+    let stager = c_p
+        .signal_probe()
+        .expect("a running stager")
+        .erts_proc_inc_refc::<Process>();
+    runtime.code.save_stager(stager);
+    crate::code_ix::erts_schedule_code_barrier(
         &runtime.code.barrier,
         commit_code_ix,
         runtime as *const Runtime as *mut (),
@@ -252,61 +94,16 @@ fn schedule_commit_code_ix(
 // Port of erts/emulator/beam/beam_bif_load.c:301-320 (commit_code_ix), OTP-29.1.1.
 fn commit_code_ix(data: *mut ()) {
     let runtime = crate::code_ix::later_data::<Runtime>(data);
-    let pid = Pid::from_data(runtime.code.commit_pid.swap(0, Ordering::AcqRel));
     runtime.code.commit_ended();
-    release_code_mod_permission(runtime);
-    resume_suspended(runtime, pid);
-}
-
-/// Gives up a permission handed to `pid` that it has not taken yet, so it goes to the next
-/// waiter.
-// Port of erts/emulator/beam/code_ix.c:430-445 (erts_reject_code_permissions), OTP-29.1.1.
-fn reject_code_permissions(perm: &mut CodeModPermission, pid: Pid) -> CodePermissionRelease {
-    if perm.handover == Some(pid) {
-        perm.handover = None;
-        // The process retries the BIF after GC (erl_gc.c:737). It is not put back on
-        // the queue here; the retry queues itself if the permission is still held.
-        perm.release()
-    } else {
-        CodePermissionRelease::default()
+    let stager = runtime.code.take_stager();
+    release_code_load_permission(runtime);
+    let mut status = stager.lock_status();
+    if stager.proc_state().load(Ordering::Relaxed) & psflg::EXITING == 0 {
+        runtime
+            .scheduler()
+            .expect("commit runs on a scheduler")
+            .erts_resume_process_locked(&stager, &mut status);
     }
-}
-
-/// An exiting process leaves the wait queue and gives up a permission it was handed but has
-/// not taken yet. A permission it holds stays seized, like in erts.
-// Port of erts/emulator/beam/erl_process.c:14215-14218 (erts_continue_exit_process) and
-// code_ix.c:319 (release_code_permission skips an exiting waiter), OTP-29.1.1.
-pub(crate) fn code_mod_permission_process_exit(process: &Process, pid: Pid) {
-    let runtime = process.runtime;
-    let resume = {
-        let mut perm = lock(runtime);
-        perm.queue.retain(
-            |waiter| !matches!(waiter, CodePermissionWaiter::Process(waiting) if *waiting == pid),
-        );
-        perm.collecting.remove(&pid);
-        reject_code_permissions(&mut perm, pid)
-    };
-    resume_waiters(runtime, resume.processes);
-    schedule_aux_code_permission_work(runtime, resume.auxiliary);
-}
-
-/// Marks `pid` as garbage collecting (`ERTS_PXSFLG_GC`) until [`code_mod_permission_after_gc`];
-/// a permission handed to it but not taken yet goes to the next waiter.
-// Port of erts/emulator/beam/erl_gc.c:725-742 (erts_garbage_collect_nobump: set
-// ERTS_PXSFLG_GC, erts_reject_code_permissions), OTP-29.1.1.
-pub(crate) fn code_mod_permission_before_gc(runtime: &Runtime, pid: Pid) {
-    let resume = {
-        let mut perm = lock(runtime);
-        perm.collecting.insert(pid);
-        reject_code_permissions(&mut perm, pid)
-    };
-    resume_waiters(runtime, resume.processes);
-    schedule_aux_code_permission_work(runtime, resume.auxiliary);
-}
-
-/// Clears the `ERTS_PXSFLG_GC` mark of [`code_mod_permission_before_gc`].
-pub(crate) fn code_mod_permission_after_gc(runtime: &Runtime, pid: Pid) {
-    lock(runtime).collecting.remove(&pid);
 }
 
 /// Port of erts/emulator/beam/beam_bif_load.c:50-66 (`purge_state`), OTP-29.1.1.
@@ -314,11 +111,7 @@ pub(crate) fn code_mod_permission_after_gc(runtime: &Runtime, pid: Pid) {
 /// purge" until it completes or aborts.
 #[derive(Default)]
 pub(crate) struct PurgeState {
-    /// Old module-instance id + 1 while a purge is prepared, 0 otherwise. Read on
-    /// every local fun call, so it lives outside the mutex.
-    old_id: std::sync::atomic::AtomicUsize,
     inner: Mutex<PurgeInner>,
-    stage_released: std::sync::Condvar,
 }
 
 #[derive(Default)]
@@ -328,8 +121,8 @@ struct PurgeInner {
     sprocs: Vec<Pid>,
     /// Global fun-table entries whose active code address is in the old module.
     funs: Vec<std::sync::Arc<arinsal_term::FunEntry>>,
-    /// `erts_fun_start_staging` stays seized while pending-purge markers exist.
-    holds_stage_permission: bool,
+    /// The previous old instance during a purge of failed on-load code.
+    saved_old: Option<usize>,
 }
 
 /// `static ErtsPurgeState purge_state` of beam_bif_load.c: one per runtime system.
@@ -345,13 +138,16 @@ pub(crate) fn erts_purge_state() -> &'static PurgeState {
 impl PurgeState {
     /// Port of erts/emulator/beam/beam_bif_load.c:1977
     /// (`erts_suspend_process_on_pending_purge_lambda`), OTP-29.1.1.
-    /// Returns true when the caller was registered and must suspend itself.
-    pub(crate) fn suspend_on_pending_lambda(&self, module: &str, pid: Pid) -> bool {
+    /// Returns true when the caller was registered and suspended.
+    pub(crate) fn suspend_on_pending_lambda(&self, process: &mut Process, module: &str) -> bool {
         let mut inner = self.inner.lock().unwrap();
         if inner.module.as_deref() != Some(module) {
             return false;
         }
-        inner.sprocs.push(pid);
+        inner
+            .sprocs
+            .push(process.self_pid().expect("a running lambda caller"));
+        crate::suspend::suspend_self(process);
         true
     }
 
@@ -363,27 +159,8 @@ impl PurgeState {
         self.inner.lock().unwrap().module.as_deref() == Some(name)
     }
 
-    /// Waits until purge markers no longer prohibit a new code staging area.
-    pub(crate) fn wait_for_stage_permission(&self) {
-        let mut inner = self.inner.lock().unwrap();
-        while inner.holds_stage_permission {
-            inner = self
-                .stage_released
-                .wait(inner)
-                .unwrap_or_else(|error| error.into_inner());
-        }
-    }
-
-    /// Acts as a prepared purge with fun entries, for tests of the staging wait.
-    #[cfg(test)]
-    pub(crate) fn hold_stage_permission_for_test(&self, held: bool) {
-        self.inner.lock().unwrap().holds_stage_permission = held;
-        self.stage_released.notify_all();
-    }
-
-    /// Whether a prepared purge currently holds the code staging permission.
-    pub(crate) fn stage_permission_held(&self) -> bool {
-        self.inner.lock().unwrap().holds_stage_permission
+    fn has_pending_funs(&self) -> bool {
+        !self.inner.lock().unwrap().funs.is_empty()
     }
 
     // Port of erts/emulator/beam/erl_fun.c:157-189 (fun_purge_foreach,
@@ -391,14 +168,14 @@ impl PurgeState {
     fn prepare<'a>(
         &self,
         name: &str,
-        old: usize,
+        saved_old: Option<usize>,
         code_ix: usize,
         code: Option<std::ops::Range<usize>>,
         entries: impl Iterator<Item = &'a std::sync::Arc<arinsal_term::FunEntry>>,
     ) {
         let mut inner = self.inner.lock().unwrap();
         inner.module = Some(name.to_owned());
-        self.old_id.store(old + 1, Ordering::Release);
+        inner.saved_old = saved_old;
         if let Some(code) = code {
             for entry in entries {
                 if entry.prepare_fun_purge(code_ix, code.clone()) {
@@ -406,7 +183,6 @@ impl PurgeState {
                 }
             }
         }
-        inner.holds_stage_permission = !inner.funs.is_empty();
     }
 
     /// Restores only the active addresses before the abort thread-progress barrier.
@@ -428,42 +204,27 @@ impl PurgeState {
         }
     }
 
-    /// Finalizes an aborted or completed purge and returns its suspended processes.
-    // Port of erts/emulator/beam/erl_fun.c:205-239 (abort_finalize / purge_complete) and
-    // beam_bif_load.c:2010-2036 (finalize_purge_operation), OTP-29.1.1.
-    fn finish(&self, aborted: bool, code_ix: usize) -> Vec<Pid> {
-        let mut inner = self.inner.lock().unwrap();
-        let funs = std::mem::take(&mut inner.funs);
-        if aborted {
-            for entry in funs {
-                entry.abort_fun_purge_finalize(code_ix);
-            }
+    // Port of erts/emulator/beam/erl_fun.c:205-223 (erts_fun_purge_abort_finalize), OTP-29.1.1.
+    fn abort_finalize(&self, code_ix: usize) {
+        for entry in &self.inner.lock().unwrap().funs {
+            entry.abort_fun_purge_finalize(code_ix);
         }
-        self.old_id.store(0, Ordering::Release);
-        inner.module = None;
-        inner.holds_stage_permission = false;
-        let pids = std::mem::take(&mut inner.sprocs);
-        drop(inner);
-        self.stage_released.notify_all();
-        pids
     }
-}
 
-/// Resume processes suspended on pending-purge lambdas.
-/// Port of erts/emulator/beam/beam_bif_load.c:2028-2036 (finalize_purge_operation), OTP-29.1.1.
-fn resume_pending_lambda_callers(
-    process: &Process,
-    _ctx: &mut RunCtx<'_, crate::Process>,
-    pids: Vec<Pid>,
-) {
-    let runtime = process.runtime;
-    for pid in pids {
-        if runtime.resume_internal(pid) {
-            // The signal only reschedules the target; a dead target needs no wake.
-            if let Ok(scheduler) = runtime.scheduler() {
-                let _ = scheduler.wake(pid);
+    // Port of erts/emulator/beam/beam_bif_load.c:2010-2059 (finalize_purge_operation), OTP-29.1.1.
+    fn finish(&self, runtime: &Runtime) {
+        let scheduler = runtime.scheduler().expect("purge has a scheduler");
+        let mut inner = self.inner.lock().unwrap();
+        inner.module = None;
+        for pid in inner.sprocs.drain(..) {
+            if let Some(process) = scheduler.erts_proc_lookup_ref(pid) {
+                let mut status = process.lock_status();
+                if process.proc_state().load(Ordering::Relaxed) & psflg::EXITING == 0 {
+                    scheduler.erts_resume_process_locked(&process, &mut status);
+                }
             }
         }
+        inner.funs.clear();
     }
 }
 
@@ -507,20 +268,6 @@ pub(crate) fn erts_bif_yield_return(process: &mut Process, value: Term) -> VmErr
     ))
 }
 
-/// `erts_try_seize_code_load_permission`; on failure `ERTS_BIF_YIELD` to `continuation`.
-fn seize_or_yield(
-    process: &mut Process,
-    pid: Option<Pid>,
-    bif_number: usize,
-    args: &[Term],
-) -> Result<(), VmError> {
-    match seize_code_load_permission(process, pid) {
-        Ok(()) => Ok(()),
-        Err(VmError::Yield) => Err(erts_bif_yield(process, bif_number, args)),
-        Err(error) => Err(error),
-    }
-}
-
 /// `erts_internal:prepare_loading/2`.
 // Port of erts/emulator/beam/beam_bif_load.c (erts_internal_prepare_loading_2), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_prepare_loading_2(
@@ -536,16 +283,14 @@ pub(crate) extern "C" fn erts_internal_prepare_loading_2(
 /// `erlang:finish_loading/1`.
 // Port of erts/emulator/beam/beam_bif_load.c (finish_loading_1), OTP-29.1.1.
 pub(crate) extern "C" fn finish_loading_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    crate::natives::bif::bif_sched::<1>(c_p, reg, i, |_vm, process, ctx, args| {
-        finish(process, ctx.esdp(), ctx.pid(), &args)
-    })
+    crate::natives::bif::bif_process::<1>(c_p, reg, i, |process, args| finish(process, &args))
 }
 
 /// `erlang:delete_module/1`.
 // Port of erts/emulator/beam/beam_bif_load.c (delete_module_1), OTP-29.1.1.
 pub(crate) extern "C" fn delete_module_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    crate::natives::bif::bif_sched::<1>(c_p, reg, i, |_vm, process, ctx, args| {
-        delete_module_1_body(process, ctx, &args)
+    crate::natives::bif::bif_process::<1>(c_p, reg, i, |process, args| {
+        delete_module_1_body(process, &args)
     })
 }
 
@@ -556,8 +301,8 @@ pub(crate) extern "C" fn erts_internal_purge_module_2(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    crate::natives::bif::bif_sched::<2>(c_p, reg, i, |_vm, process, ctx, args| {
-        purge_module_2_body(process, ctx, &args)
+    crate::natives::bif::bif_process::<2>(c_p, reg, i, |process, args| {
+        purge_module_2_body(process, &args)
     })
 }
 
@@ -588,8 +333,8 @@ pub(crate) extern "C" fn erts_internal_check_dirty_process_code_2(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    crate::natives::bif::bif_sched::<2>(c_p, reg, i, |_vm, process, ctx, args| {
-        check_dirty_process_code_2_body(process, ctx, &args)
+    crate::natives::bif::bif_process::<2>(c_p, reg, i, |process, args| {
+        check_dirty_process_code_2_body(process, &args)
     })
 }
 
@@ -600,8 +345,8 @@ pub(crate) extern "C" fn finish_after_on_load_2(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    crate::natives::bif::bif_sched::<2>(c_p, reg, i, |_vm, process, ctx, args| {
-        finish_after_on_load_2_body(process, ctx, &args)
+    crate::natives::bif::bif_process::<2>(c_p, reg, i, |process, args| {
+        finish_after_on_load_2_body(process, &args)
     })
 }
 
@@ -649,8 +394,8 @@ pub(crate) extern "C" fn erts_literal_area_collector_send_copy_request_3(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    crate::natives::bif::bif_sched::<3>(c_p, reg, i, |_vm, process, ctx, args| {
-        send_copy_request(process, ctx, &args)
+    crate::natives::bif::bif_process::<3>(c_p, reg, i, |process, args| {
+        send_copy_request(process, &args)
     })
 }
 
@@ -662,9 +407,7 @@ pub(crate) extern "C" fn erts_literal_area_collector_release_area_switch_0(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    crate::natives::bif::bif_sched::<0>(c_p, reg, i, |_vm, process, ctx, _args| {
-        release_area_switch(process, ctx)
-    })
+    crate::natives::bif::bif_process::<0>(c_p, reg, i, |process, _| release_area_switch(process))
 }
 
 fn has_prepared_code_on_load(term: Term) -> Result<Term, VmError> {
@@ -920,7 +663,7 @@ fn report_beam_load_error(process: &Process, module: &str, reason: BeamLoadReaso
     let Some(pid) = process.self_pid() else {
         return;
     };
-    let group_leader = process.group_leader_pid(pid).to_term().unwrap_or(Term::NIL);
+    let group_leader = process.heap.abi.group_leader;
     let text = format!(
         "beam/beam_load.c({}): Error loading module {}:\n  {}\n",
         reason.line, module, reason.text
@@ -979,56 +722,25 @@ fn beam_load_reason(error: &arinsal_beam::BeamError) -> BeamLoadReason {
     BeamLoadReason { line, text }
 }
 
-/// Seizes the code loading permission for the calling process; when another process holds
-/// it, the caller is suspended and queued and the returned yield retries the BIF call once
-/// the permission is handed over (ERTS_BIF_YIELD to the BIF's own trap export).
-// Port of erts/emulator/beam/code_ix.c:407-421 (erts_try_seize_code_load_permission),
-// OTP-29.1.1. Arinsal has only the code modification permission: no operation needs the
-// staging permission alone while another process holds the modification permission.
-fn seize_code_load_permission(process: &mut Process, pid: Option<Pid>) -> Result<(), VmError> {
-    let runtime = process.runtime;
-    match pid {
-        Some(pid) if !try_seize_code_mod_permission(runtime, process, pid) => Err(VmError::Yield),
-        _ => Ok(()),
-    }
-}
-
-/// Port of erts/emulator/beam/code_ix.c:423-427 (erts_release_code_load_permission),
-/// OTP-29.1.1.
-fn release_code_load_permission(process: &Process, pid: Option<Pid>) {
-    if pid.is_some() {
-        release_code_mod_permission(process.runtime);
-    }
-}
-
 // Port of erts/emulator/beam/beam_bif_load.c:340-372 (finish_loading_1), OTP-29.1.1.
-fn finish(
-    process: &mut Process,
-    esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
-    pid: Pid,
-    args: &[Term],
-) -> Result<Term, VmError> {
-    seize_or_yield(
-        process,
-        Some(pid),
-        crate::bif_table::BIF_ERLANG_FINISH_LOADING_1,
-        args,
-    )?;
-    let result = finish_stage(process, esdp, pid, args);
+fn finish(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
+    if !try_seize_code_load_permission(process) {
+        return Err(erts_bif_yield(
+            process,
+            crate::bif_table::BIF_ERLANG_FINISH_LOADING_1,
+            args,
+        ));
+    }
+    let result = finish_stage(process, args);
     // A load waiting for its code barrier keeps the permission; commit_code_ix releases it.
     if !matches!(result, Err(VmError::TrapExport(_))) {
-        release_code_load_permission(process, Some(pid));
+        release_code_load_permission(process.runtime);
     }
     result
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:340-507 (finish_loading_1), OTP-29.1.1.
-fn finish_stage(
-    process: &mut Process,
-    esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
-    pid: Pid,
-    args: &[Term],
-) -> Result<Term, VmError> {
+fn finish_stage(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
     let Some(codes) = args.first().and_then(|term| list(*term)) else {
         return Err(badarg());
     };
@@ -1047,7 +759,7 @@ fn finish_stage(
         return Err(system_limit());
     }
 
-    let staging = crate::code_ix::global().start_staging();
+    let staging = crate::code_ix::global().start_staging(modules.len());
     let conflicts = staging.with(|tables| {
         for &(_, module, _) in &modules {
             let name = global_atoms().text(module).expect("prepared module atom");
@@ -1076,16 +788,7 @@ fn finish_stage(
     });
     if let Some((reason, conflicts)) = conflicts {
         let result = load_exception_list(process, crate::atom_cache::put(reason), conflicts)?;
-        return staging_epilogue(
-            process,
-            esdp,
-            pid,
-            staging,
-            false,
-            false,
-            std::iter::empty(),
-            result,
-        );
+        return staging_epilogue(process, staging, false, false, std::iter::empty(), result);
     }
 
     let blocking = !crate::trace_bp::on_load_patterns_of(process).is_empty()
@@ -1123,8 +826,6 @@ fn finish_stage(
         };
         staging_epilogue(
             process,
-            esdp,
-            pid,
             staging,
             true,
             blocking,
@@ -1136,7 +837,10 @@ fn finish_stage(
     };
     if blocking {
         let mut result = Ok(Term::NIL);
-        esdp.with_thread_progress_blocked(|| result = finalize(process));
+        process
+            .runtime
+            .scheduler()?
+            .with_thread_progress_blocked(|| result = finalize(process));
         return result;
     }
     finalize(process)
@@ -1155,11 +859,8 @@ fn load_exception_list(
 // Port of erts/emulator/beam/beam_bif_load.c:510-571 (staging_epilogue), OTP-29.1.1. With
 // `blocking` the caller runs this with thread progress blocked and releases the permission,
 // as it also does when `commit` is false.
-#[allow(clippy::too_many_arguments)] // The arguments of staging_epilogue, plus its context.
 fn staging_epilogue(
     process: &mut Process,
-    esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
-    pid: Pid,
     staging: crate::code_ix::Staging,
     commit: bool,
     blocking: bool,
@@ -1179,11 +880,9 @@ fn staging_epilogue(
         crate::code_ix::erts_blocking_code_barrier();
         return Ok(res);
     }
-    let runtime = process.runtime;
     // `commit_code_ix` commits the ended staging area after the code barrier.
     let _ended = staging.end();
-    arinsal_sched::RunCtx::with_current(esdp, |ctx| schedule_commit_code_ix(ctx, runtime, pid))
-        .expect("code loading runs a process on this scheduler");
+    schedule_commit_code_ix(process);
     crate::suspend::suspend_self(process);
     Err(erts_bif_yield_return(process, res))
 }
@@ -1329,12 +1028,7 @@ fn get_debug_info(process: &mut Process, module: Term) -> Result<Term, VmError> 
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:679-736 (delete_module_1), OTP-29.1.1.
-fn delete(
-    process: &mut Process,
-    esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
-    pid: Pid,
-    name: &str,
-) -> Result<Term, VmError> {
+fn delete(process: &mut Process, name: &str) -> Result<Term, VmError> {
     enum Module {
         NotPurged,
         Undefined,
@@ -1342,7 +1036,7 @@ fn delete(
         // The module entry remains after purge, so a later delete is still true.
         Purged,
     }
-    let staging = crate::code_ix::global().start_staging();
+    let staging = crate::code_ix::global().start_staging(0);
     let ix = staging.ix();
     let module = staging.with(|tables| {
         if tables.loaded.has_old(name) {
@@ -1361,7 +1055,8 @@ fn delete(
             // they go to the active tables.
             staging.abort();
             let runtime = process.runtime;
-            let group_leader = process.group_leader_pid(pid).to_term().unwrap_or(Term::NIL);
+            let pid = process.self_pid().expect("delete_module has a caller");
+            let group_leader = process.heap.abi.group_leader;
             crate::utils::send_error_to_logger_str(
                 runtime,
                 pid,
@@ -1396,20 +1091,14 @@ fn delete(
                 }
             });
         }
-        staging_epilogue(
-            process,
-            esdp,
-            pid,
-            staging,
-            success,
-            blocking,
-            std::iter::empty(),
-            res,
-        )
+        staging_epilogue(process, staging, success, blocking, std::iter::empty(), res)
     };
     if blocking {
         let mut result = Ok(Term::NIL);
-        esdp.with_thread_progress_blocked(|| result = finalize(process));
+        process
+            .runtime
+            .scheduler()?
+            .with_thread_progress_blocked(|| result = finalize(process));
         return result;
     }
     finalize(process)
@@ -1427,77 +1116,88 @@ fn module_id_referenced(
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:2112-2330 (erts_internal_purge_module_2), OTP-29.1.1.
-fn purge(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    name: &str,
-    phase: &str,
-    args: &[Term],
-) -> Result<Term, VmError> {
-    let state = crate::natives::code::erts_purge_state();
+fn purge(process: &mut Process, name: &str, phase: &str, args: &[Term]) -> Result<Term, VmError> {
+    let runtime = process.runtime;
+    let state = erts_purge_state();
     match phase {
-        "prepare" | "prepare_on_load" if state.is_prepared() => return Err(badarg()),
-        "abort" | "complete" if !state.is_module(name) => return Err(badarg()),
-        "prepare" | "prepare_on_load" | "abort" | "complete" => {}
-        _ => return Err(badarg()),
-    }
-    // Port of erts/emulator/beam/beam_bif_load.c:2115-2118 and 2235-2238, OTP-29.1.1: the
-    // phases that change code wait for the code permission. Arinsal has no separate staging
-    // permission, so prepare holds the modification permission only for its own call.
-    let seizes = phase != "abort";
-    if seizes {
-        seize_or_yield(
-            process,
-            Some(ctx.pid()),
-            crate::bif_table::BIF_ERTS_INTERNAL_PURGE_MODULE_2,
-            args,
-        )?;
-    }
-    let mut resume = Vec::new();
-    // Purging changes the old code of the active code index in place (erts_rwlock_old_code).
-    let result = match phase {
         "prepare" | "prepare_on_load" => {
-            let old = crate::code_ix::global().update_active(|tables| {
-                if phase == "prepare_on_load"
-                    && let Some(id) = tables.loaded.take_on_load(name)
-                {
-                    tables.loaded.set_old(name, id);
-                }
-                tables.loaded.old(name)
-            });
-            if let Some(id) = old {
-                let code = code_tables(erts_active_code_ix()).code_meta[id]
-                    .as_ref()
-                    .and_then(|meta| meta.beamasm.as_ref())
-                    .map(|native| {
-                        let (start, end) = native.code_range();
-                        start..end
-                    });
-                let tables = crate::code_ix::global().active_tables();
-                state.prepare(
-                    name,
-                    id,
-                    crate::code_ix::global().active(),
-                    code,
-                    tables.fun_entries(),
-                );
+            if state.is_prepared() {
+                return purge_badarg(runtime, state);
             }
-            old.is_some()
+            if !try_seize_code_stage_permission(process) {
+                return Err(erts_bif_yield(
+                    process,
+                    crate::bif_table::BIF_ERTS_INTERNAL_PURGE_MODULE_2,
+                    args,
+                ));
+            }
+            let code = &runtime.code;
+            let code_ix = code.active();
+            let (old, saved_old) = if phase == "prepare_on_load" {
+                code.update_active(|tables| match tables.loaded.take_on_load(name) {
+                    Some(on_load) => (Some(on_load), tables.loaded.set_old(name, on_load)),
+                    None => (None, None),
+                })
+            } else {
+                (code_tables(code_ix).loaded.old(name), None)
+            };
+            let Some(id) = old else {
+                release_code_stage_permission(runtime);
+                return Ok(Term::atom(atoms::FALSE));
+            };
+            let tables = code.active_tables();
+            let range = tables.code_meta[id]
+                .as_ref()
+                .and_then(|meta| meta.beamasm.as_ref())
+                .map(|native| {
+                    let (start, end) = native.code_range();
+                    start..end
+                });
+            state.prepare(name, saved_old, code_ix, range, tables.fun_entries());
+            if !state.has_pending_funs() {
+                release_code_stage_permission(runtime);
+            }
+            runtime.scheduler()?.erts_schedule_thr_prgr_later_op(
+                resume_purger,
+                runtime as *const Runtime as *mut (),
+                runtime.purger_later_op.as_list_node(),
+            );
+            crate::suspend::suspend_self(process);
+            Err(erts_bif_yield_return(process, Term::atom(atoms::TRUE)))
         }
         "abort" => {
-            let code_ix = crate::code_ix::global().active();
-            if state.abort_prepare(code_ix) {
-                ctx.block_thread_progress(std::time::Duration::ZERO);
+            if !state.is_module(name) {
+                return purge_badarg(runtime, state);
             }
-            resume = state.finish(true, code_ix);
-            false
+            if state.abort_prepare(runtime.code.active()) {
+                runtime.scheduler()?.erts_schedule_thr_prgr_later_op(
+                    finalize_purge_abort,
+                    runtime as *const Runtime as *mut (),
+                    runtime.purger_later_op.as_list_node(),
+                );
+                crate::suspend::suspend_self(process);
+                return Err(erts_bif_yield_return(process, Term::atom(atoms::FALSE)));
+            }
+            state.finish(runtime);
+            Ok(Term::atom(atoms::FALSE))
         }
-        _ => {
-            let code_ix = crate::code_ix::global().active();
+        "complete" => {
+            if !state.is_module(name) {
+                return purge_badarg(runtime, state);
+            }
+            if !try_seize_code_mod_permission(process) {
+                return Err(erts_bif_yield(
+                    process,
+                    crate::bif_table::BIF_ERTS_INTERNAL_PURGE_MODULE_2,
+                    args,
+                ));
+            }
+            let code_ix = runtime.code.active();
             state.complete_fun_purge(code_ix);
             // g_code_fix: drop the old version's slot once nothing references it.
             let mut freed = Vec::new();
-            let removed = crate::code_ix::global().update_active(|tables| {
+            let saved_old = state.inner.lock().unwrap().saved_old.take();
+            let removed = runtime.code.update_active(|tables| {
                 let pending = std::mem::take(&mut *tables.condemned);
                 let mut keep = Vec::new();
                 for id in pending {
@@ -1519,35 +1219,64 @@ fn purge(
                     }
                 }
                 *tables.condemned = keep;
+                if let Some(id) = saved_old {
+                    tables.loaded.set_old(name, id);
+                }
                 removed.is_some()
             });
-            resume = state.finish(false, code_ix);
-            // The purge no longer holds the stage permission: free the native code explicitly,
-            // under the code modification permission this call holds, then let it drop.
-            // Port of erts/emulator/beam/beam_bif_load.c (erts_internal_purge_module_2 complete),
-            // OTP-29.1.1.
-            for native in freed {
-                native.unpublish();
+            let literals: Vec<_> = freed
+                .into_iter()
+                .filter_map(|native| native.unpublish())
+                .collect();
+            release_code_mod_permission(runtime);
+            if state.has_pending_funs() {
+                release_code_stage_permission(runtime);
             }
-            removed
+            state.finish(runtime);
+            for area in literals {
+                process.persistent_terms().retire_module_area(area);
+                arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
+                    super::sys::wake_literal_collector(process, esdp);
+                })
+                .expect("purge has scheduler data");
+            }
+            Ok(Term::atom(if removed { atoms::TRUE } else { atoms::FALSE }))
         }
-    };
-    if seizes {
-        release_code_load_permission(process, Some(ctx.pid()));
+        _ => purge_badarg(runtime, state),
     }
-    resume_pending_lambda_callers(process, ctx, resume);
-    Ok(Term::atom(if result { atoms::TRUE } else { atoms::FALSE }))
+}
+
+// Port of erts/emulator/beam/beam_bif_load.c:2330 (raise_badarg), OTP-29.1.1.
+fn purge_badarg(runtime: &Runtime, state: &PurgeState) -> Result<Term, VmError> {
+    if state.has_pending_funs() {
+        release_code_stage_permission(runtime);
+    }
+    Err(badarg())
+}
+
+// Port of erts/emulator/beam/beam_bif_load.c:2064 (resume_purger), OTP-29.1.1.
+fn resume_purger(data: *mut ()) {
+    let runtime = crate::code_ix::later_data::<Runtime>(data);
+    let purger = runtime.code_purger.get().expect("the system purger");
+    runtime
+        .scheduler()
+        .expect("purge has a scheduler")
+        .erts_resume_process(purger.clone());
+}
+
+// Port of erts/emulator/beam/beam_bif_load.c:2074 (finalize_purge_abort), OTP-29.1.1.
+fn finalize_purge_abort(data: *mut ()) {
+    let runtime = crate::code_ix::later_data::<Runtime>(data);
+    let state = erts_purge_state();
+    state.abort_finalize(runtime.code.active());
+    release_code_stage_permission(runtime);
+    state.finish(runtime);
+    resume_purger(data);
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:837-938 (erts_internal_finish_after_on_load_2),
 // OTP-29.1.1.
-fn finish_after_on_load(
-    process: &mut Process,
-    esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
-    pid: Pid,
-    module: Atom,
-    keep: bool,
-) -> Result<Term, VmError> {
+fn finish_after_on_load(process: &mut Process, module: Atom, keep: bool) -> Result<Term, VmError> {
     let name = global_atoms().text(module).ok_or_else(badarg)?;
     if !code_tables(erts_active_code_ix()).loaded.has_on_load(name) {
         return Err(badarg());
@@ -1559,9 +1288,10 @@ fn finish_after_on_load(
         return Ok(result);
     }
 
-    let staging = code.start_staging();
+    let staging = code.start_staging(0);
     let ix = staging.ix();
     let blocking = !crate::trace_bp::on_load_patterns_of(process).is_empty();
+    let scheduler = process.runtime.scheduler()?;
     let finalize = || {
         staging.with(|tables| {
             crate::export::finish_after_on_load(tables, module, true, ix);
@@ -1573,8 +1303,6 @@ fn finish_after_on_load(
         });
         staging_epilogue(
             process,
-            esdp,
-            pid,
             staging,
             true,
             blocking,
@@ -1584,133 +1312,108 @@ fn finish_after_on_load(
     };
     if blocking {
         let mut result = Ok(Term::NIL);
-        esdp.with_thread_progress_blocked(|| result = finalize());
+        scheduler.with_thread_progress_blocked(|| result = finalize());
         result
     } else {
         finalize()
     }
 }
 
-fn wake_after_code_change(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    result: Result<Term, VmError>,
-) -> Result<Term, VmError> {
-    if result.is_ok() {
-        super::sys::wake_literal_collector(process, ctx.esdp());
+fn delete_module_1_body(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
+    let name = module_name(args[0]).ok_or_else(badarg)?;
+    // Port of erts/emulator/beam/beam_bif_load.c:691-694, OTP-29.1.1.
+    if !try_seize_code_load_permission(process) {
+        return Err(erts_bif_yield(
+            process,
+            crate::bif_table::BIF_ERLANG_DELETE_MODULE_1,
+            args,
+        ));
+    }
+    let result = delete(process, &name);
+    // A delete waiting for its code barrier keeps the permission; commit_code_ix releases it.
+    if !matches!(result, Err(VmError::TrapExport(_))) {
+        release_code_load_permission(process.runtime);
     }
     result
 }
 
-fn delete_module_1_body(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    args: &[Term],
-) -> Result<Term, VmError> {
-    let name = module_name(args[0]).ok_or_else(badarg)?;
-    let pid = ctx.pid();
-    // Port of erts/emulator/beam/beam_bif_load.c:691-694, OTP-29.1.1.
-    seize_or_yield(
-        process,
-        Some(pid),
-        crate::bif_table::BIF_ERLANG_DELETE_MODULE_1,
-        args,
-    )?;
-    let result = delete(process, ctx.esdp(), pid, &name);
-    // A delete waiting for its code barrier keeps the permission; commit_code_ix releases it.
-    if matches!(result, Err(VmError::TrapExport(_))) {
-        super::sys::wake_literal_collector(process, ctx.esdp());
-        return result;
-    }
-    release_code_load_permission(process, Some(pid));
-    wake_after_code_change(process, ctx, result)
-}
-
-fn purge_module_2_body(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    args: &[Term],
-) -> Result<Term, VmError> {
-    let allowed = process.runtime.reg.whereis_proc_str("erts_code_purger") == Some(ctx.pid());
+fn purge_module_2_body(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
+    let allowed = process.runtime.code_purger.get().is_some_and(|purger| {
+        process
+            .signal_probe()
+            .expect("the running caller")
+            .is_process(purger)
+    });
     if !allowed {
         return Err(notsup());
     }
-    let name = module_name(args[0]).ok_or_else(badarg)?;
-    let phase = module_name(args[1]).ok_or_else(badarg)?;
-    let result = purge(process, ctx, &name, &phase, args);
-    wake_after_code_change(process, ctx, result)
+    let (Some(name), Some(phase)) = (module_name(args[0]), module_name(args[1])) else {
+        return purge_badarg(process.runtime, erts_purge_state());
+    };
+    purge(process, &name, &phase, args)
 }
 
-fn check_dirty_process_code_2_body(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    args: &[Term],
-) -> Result<Term, VmError> {
+fn check_dirty_process_code_2_body(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
     // Port of erts/emulator/beam/beam_bif_load.c:634
     // (erts_internal_check_dirty_process_code_2), OTP-29.1.1.
     // notsup is raised before argument checks when the caller is not a
     // dirty-process signal handler.
-    if !dirty_signal_handler(process, ctx.pid()) {
+    let caller = process.self_pid().expect("a running signal handler");
+    if !dirty_signal_handler(process, caller) {
         return Err(notsup());
     }
     let pid = Pid::from_term(args[0]).ok_or_else(badarg)?;
     let name = module_name(args[1]).ok_or_else(badarg)?;
-    if pid == ctx.pid() {
+    if pid == caller {
         return Ok(Term::atom(arinsal_term::atoms::NORMAL));
     }
-    let mut checked = None;
-    let atom = match ctx.lock_dirty_process(pid, &mut |target, target_ctx| {
-        let exiting = target_ctx
-            .proc_state()
-            .load(std::sync::atomic::Ordering::Acquire)
-            & psflg::EXITING
-            != 0;
-        checked = Some(if exiting {
-            (false, 0)
-        } else {
-            check_process_code(target, &name)
-        });
-        true
-    }) {
-        DirtyProcess::NoProc => atoms::FALSE,
-        DirtyProcess::Normal => arinsal_term::atoms::NORMAL,
-        DirtyProcess::Busy => crate::atom_cache::put("busy")
-            .as_atom()
-            .expect("busy is an atom"),
-        DirtyProcess::Locked => {
-            let (references, reds) = checked.expect("the locked target was checked");
-            super::bif::bump_reds(&mut process.heap.abi.fcalls, &process.psd, reds);
-            if references {
-                atoms::TRUE
-            } else {
-                atoms::FALSE
+    let result = arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
+        arinsal_sched::erts_proc_lookup_raw(esdp, pid, |target| {
+            if !target.in_dirty_state() {
+                return (Term::atom(atoms::NORMAL), 0);
             }
-        }
-    };
-    Ok(Term::atom(atom))
+            target
+                .try_lock_main(|target, state| {
+                    let (references, reds) = if state & psflg::EXITING != 0 {
+                        (false, 0)
+                    } else {
+                        check_process_code(target, &name)
+                    };
+                    (
+                        Term::atom(if references {
+                            atoms::TRUE
+                        } else {
+                            atoms::FALSE
+                        }),
+                        reds,
+                    )
+                })
+                .unwrap_or_else(|| (crate::atom_cache::put("busy"), 0))
+        })
+        .unwrap_or((Term::atom(atoms::FALSE), 0))
+    })
+    .expect("a running signal handler has scheduler data");
+    super::bif::bump_reds(&mut process.heap.abi.fcalls, &process.psd, result.1);
+    Ok(result.0)
 }
 
-fn finish_after_on_load_2_body(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    args: &[Term],
-) -> Result<Term, VmError> {
+fn finish_after_on_load_2_body(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
     let module = args[0].as_atom().ok_or_else(badarg)?;
     let keep = args[1].as_atom().ok_or_else(badarg)?;
     if keep != atoms::TRUE && keep != atoms::FALSE {
         return Err(badarg());
     }
     // Port of erts/emulator/beam/beam_bif_load.c:828-831, OTP-29.1.1.
-    seize_or_yield(
-        process,
-        Some(ctx.pid()),
-        crate::bif_table::BIF_ERLANG_FINISH_AFTER_ON_LOAD_2,
-        args,
-    )?;
-    let pid = ctx.pid();
-    let result = finish_after_on_load(process, ctx.esdp(), pid, module, keep == atoms::TRUE);
+    if !try_seize_code_load_permission(process) {
+        return Err(erts_bif_yield(
+            process,
+            crate::bif_table::BIF_ERLANG_FINISH_AFTER_ON_LOAD_2,
+            args,
+        ));
+    }
+    let result = finish_after_on_load(process, module, keep == atoms::TRUE);
     if !matches!(result, Err(VmError::TrapExport(_))) {
-        release_code_load_permission(process, Some(pid));
+        release_code_load_permission(process.runtime);
     }
     result
 }
@@ -1723,18 +1426,24 @@ fn notsup() -> VmError {
 
 // Port of erts/emulator/beam/beam_bif_load.c:1804 (`BIF_P != erts_literal_area_collector`),
 // OTP-29.1.1.
-fn literal_collector(process: &Process, pid: Pid) -> bool {
-    *process.runtime.literal_collector.lock().unwrap() == Some(pid)
+fn literal_collector(process: &Process) -> bool {
+    process
+        .runtime
+        .literal_collector
+        .get()
+        .is_some_and(|collector| {
+            process
+                .signal_probe()
+                .expect("a running collector")
+                .is_process(collector)
+        })
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:1794
 // (erts_literal_area_collector_release_area_switch_0), OTP-29.1.1.
 // Persistent-term and purged-module literal areas share the collector queue.
-fn release_area_switch(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-) -> Result<Term, VmError> {
-    if !literal_collector(process, ctx.pid()) {
+fn release_area_switch(process: &mut Process) -> Result<Term, VmError> {
+    if !literal_collector(process) {
         return Err(notsup());
     }
     match process.persistent_terms().collector_switch() {
@@ -1743,7 +1452,7 @@ fn release_area_switch(
             // publish_new_info (beam_bif_load.c:1830-1861): resume after thread progress, so
             // every scheduler has observed the new area and block index before scanning.
             let runtime = process.runtime;
-            ctx.erts_schedule_thr_prgr_later_op(
+            runtime.scheduler()?.erts_schedule_thr_prgr_later_op(
                 rla_resume,
                 runtime as *const Runtime as *mut (),
                 runtime.literal_area_switch_later_op.as_list_node(),
@@ -1775,55 +1484,48 @@ fn release_area_switch(
 // Port of erts/emulator/beam/beam_bif_load.c:1610 (`rla_resume`), OTP-29.1.1.
 fn rla_resume(data: *mut ()) {
     let runtime = crate::code_ix::later_data::<Runtime>(data);
-    let pid = (*runtime
+    let collector = runtime
         .literal_collector
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner))
-    .expect("thread progress is scheduled by the literal area collector");
-    resume_suspended(runtime, pid);
+        .get()
+        .expect("the system collector");
+    runtime
+        .scheduler()
+        .expect("collector has a scheduler")
+        .erts_resume_process_locked(collector, &mut collector.lock_status());
 }
 
 /// Wake the literal collector after the last blocker of an old block index exits.
 // Port of erts/emulator/beam/beam_bif_load.c:1684-1724 (wakeup_literal_area_collector), OTP-29.1.1.
-pub(crate) fn wakeup_literal_area_collector(runtime: &'static Runtime) {
+pub(crate) fn unblock_release_literal_area(runtime: &'static Runtime) {
     let scheduler = runtime
         .scheduler()
         .expect("literal release unblocks after scheduler initialization");
     let sched_id = arinsal_erts_process::current_normal_scheduler().map_or(1, |worker| worker + 1);
-    scheduler.erts_schedule_misc_aux_work(sched_id, move || {
-        let pid = (*runtime
-            .literal_collector
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner))
-        .expect("a zero release counter has a literal collector");
-        let message =
-            crate::process::Message::copy_from(Term::atom(arinsal_term::atoms::COPY_LITERALS))
-                .expect("copy_literals is an immediate message");
-        let scheduler = runtime
-            .scheduler()
-            .expect("literal collector wakeup runs after scheduler initialization");
-        let _ = scheduler.send(Term::NIL, pid, message);
-    });
+    scheduler.erts_schedule_misc_aux_work(sched_id, move || wakeup_literal_area_collector(runtime));
+}
+
+// Port of erts/emulator/beam/beam_bif_load.c:1684 (wakeup_literal_area_collector), OTP-29.1.1.
+fn wakeup_literal_area_collector(runtime: &Runtime) {
+    let collector = runtime
+        .literal_collector
+        .get()
+        .expect("the system collector");
+    let message = crate::process::Message::immediate(Term::atom(atoms::COPY_LITERALS));
+    arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
+        let _ = arinsal_sched::erts_queue_system_message(esdp, collector, message);
+    })
+    .expect("the collector wakeup runs on a scheduler");
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:1750
 // (erts_literal_area_collector_send_copy_request_3), OTP-29.1.1.
 // The collector owns the area selection; each request names its active area.
-fn send_copy_request(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    args: &[Term],
-) -> Result<Term, VmError> {
-    if !literal_collector(process, ctx.pid()) {
+fn send_copy_request(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
+    if !literal_collector(process) {
         return Err(notsup());
     }
-    if Pid::from_term(args[0]).is_none() {
-        return Err(badarg());
-    }
+    let target = Pid::from_term(args[0]).ok_or_else(badarg)?;
     let how = module_name(args[2]).ok_or_else(badarg)?;
-    if !matches!(how.as_str(), "init" | "check_gc" | "need_gc") {
-        return Err(badarg());
-    }
     let how = match how.as_str() {
         "init" => LiteralCopyHow::Init,
         "check_gc" => LiteralCopyHow::CheckGc,
@@ -1833,41 +1535,63 @@ fn send_copy_request(
     let Some(area_id) = process.persistent_terms().collector_area() else {
         return Err(notsup());
     };
-    let target = Pid::from_term(args[0]).expect("validated pid");
+    let requester = process.self_pid().expect("a running collector");
     let request = crate::process::Message::literal_copy_request(args[1], how, target)?;
     // Port of erts/emulator/beam/beam_bif_load.c:1750 (erts_literal_area_collector_send_copy_request_3):
     // `init` is the ERTS_SIG_Q_OP_CLA signal, `check_gc` / `need_gc` schedule a system task
     // (erts_schedule_cla_gc) at the target's user priority.
-    let signal_result = if how == LiteralCopyHow::Init {
-        ctx.signal(
-            target,
-            Signal::LiteralAreaCopy(Box::new(arinsal_sched::LiteralAreaCopyRequest {
+    arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
+        let failed = if how == LiteralCopyHow::Init {
+            let signal = Signal::LiteralAreaCopy(Box::new(arinsal_sched::LiteralAreaCopyRequest {
                 area_id,
                 request,
                 how,
-                requester: ctx.pid(),
+                requester,
                 yield_data: None,
-            })),
-        )
-        .is_ok()
-    } else {
-        let priority = ctx
-            .process_priority(target)
-            .unwrap_or(arinsal_sched::Priority::Normal);
-        let op = crate::signals::RemoteOp::CopyLiteralArea {
-            area_id,
-            request,
-            how,
+            }));
+            arinsal_sched::erts_proc_sig_send_signal(esdp, requester, target, signal)
+                .err()
+                .map(|error| {
+                    let (_, Signal::LiteralAreaCopy(request)) = error.into_parts() else {
+                        unreachable!("the signal was a literal-area copy request");
+                    };
+                    request.request
+                })
+        } else {
+            let mut task = Some(crate::signals::Pending {
+                id: process.next_ref(),
+                from: requester,
+                op: crate::signals::RemoteOp::CopyLiteralArea {
+                    area_id,
+                    request,
+                    how,
+                },
+            });
+            let rejected = arinsal_sched::erts_proc_lookup_raw(esdp, target, |target| {
+                arinsal_sched::erts_schedule_cla_gc(esdp, target, task.take().unwrap())
+            });
+            match rejected {
+                Some(Ok(())) => None,
+                Some(Err(refused)) => Some(refused.task),
+                None => task,
+            }
+            .map(|task| {
+                let crate::signals::RemoteOp::CopyLiteralArea { request, .. } = task.op else {
+                    unreachable!("the system task was a literal-area copy request");
+                };
+                request
+            })
         };
-        let requester = ctx.pid();
-        matches!(
-            crate::signals::submit_sys_task(process, ctx, requester, target, op, priority)?,
-            crate::signals::Submit::Sent
-        )
-    };
-    if !signal_result {
-        super::sys::reply_failed_literal_area_request(process, ctx, args[1], how, target)?;
-    }
+        if let Some(request) = failed {
+            let _ = arinsal_sched::erts_send_message(
+                esdp,
+                requester,
+                requester,
+                request.literal_copy_reply(Term::atom(atoms::OK)),
+            );
+        }
+    })
+    .expect("a running literal collector has scheduler data");
     Ok(Term::atom(arinsal_term::atoms::OK))
 }
 

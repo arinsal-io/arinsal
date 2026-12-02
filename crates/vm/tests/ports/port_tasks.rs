@@ -8,6 +8,7 @@ use std::process::Command;
 
 use arinsal_difftest::{CallOptions, CallResult, RefErl, pretty};
 use arinsal_etf::OwnedTerm;
+use similar_asserts::assert_eq;
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../drv/tests/fixtures")
@@ -44,6 +45,49 @@ fn compile_driver(dir: &Path, name: &str) {
         .status()
         .expect("cc");
     assert!(status.success(), "compile {name}.so");
+}
+
+const SCHEDULED_UNLINK: &str = r#"
+-module(scheduled_port_unlink).
+-export([run/1]).
+
+run(Dir) ->
+    ok = erl_ddll:load_driver(Dir, "sched_drv"),
+    process_flag(scheduler, 2),
+    Port = open_port({spawn_driver, "sched_drv"}, [binary]),
+    process_flag(scheduler, 1),
+    spawn_opt(fun() -> true = port_command(Port, <<$U>>) end, [{scheduler, 2}]),
+    receive {Port, {data, <<"held">>}} -> ok after 5000 -> exit(port_not_held) end,
+    self() ! before_unlink,
+    true = unlink(Port),
+    DoneAtReturn = receive {Port, {data, <<"done">>}} -> true after 0 -> false end,
+    receive before_unlink -> ok after 0 -> exit(lost_message) end,
+    true = port_close(Port),
+    DoneAtReturn.
+"#;
+
+#[test]
+fn scheduled_port_unlink_waits_for_reply_in_synchronous_mode() {
+    let dir = std::env::temp_dir().join(format!("arinsal-port-unlink-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("test directory");
+    compile_driver(&dir, "sched_drv");
+    let reference = RefErl::start().expect("erl reference node");
+    let beam = reference
+        .compile_named("scheduled_port_unlink", SCHEDULED_UNLINK, &[])
+        .expect("compile scheduled port unlink test");
+    std::fs::write(dir.join("scheduled_port_unlink.beam"), beam).unwrap();
+    drop(reference);
+
+    let expr = format!("scheduled_port_unlink:run({:?})", dir.to_str().unwrap());
+    for (mode, at_return) in [("d", "false"), ("s", "true"), ("a", "false")] {
+        let flags = ["+S", "2:2", "+n", mode];
+        let expected =
+            crate::common::eval_once(Path::new("erl"), &flags, &dir, &expr).expect("erl unlink");
+        assert_eq!(expected, OwnedTerm::atom(at_return));
+        let actual = crate::common::peer_eval_dir(&flags, &dir, &expr);
+        assert_eq!(expected, actual, "+n {mode}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -103,7 +147,7 @@ fn port_tasks_match_erl() {
         other => other.clone(),
     };
     let (actual, expected) = (sorted(&actual), sorted(&expected));
-    similar_asserts::assert_eq!(
+    assert_eq!(
         actual,
         expected,
         "\nexpected {}\nactual   {}",

@@ -6,6 +6,31 @@ use arinsal_term::pflags::{
 };
 
 impl Process {
+    // Port of erts/emulator/beam/erl_gc.c:718-748 (set_proc_state_gc), OTP-29.1.1.
+    fn set_proc_state_gc(&self, collecting: bool) {
+        let state = &self.heap.abi.state;
+        if collecting {
+            let handover = self.signal_probe().map(|probe| {
+                let xstate = probe.proc_xstate();
+                (
+                    xstate,
+                    xstate.fetch_or(arinsal_sched::pxsflg::GC, Ordering::Relaxed),
+                )
+            });
+            state.fetch_or(arinsal_sched::psflg::GC, Ordering::Relaxed);
+            if let Some((xstate, flags)) = handover {
+                crate::code_ix::reject_code_permissions(self.runtime, xstate, flags);
+            }
+        } else {
+            if let Some(probe) = self.signal_probe() {
+                probe
+                    .proc_xstate()
+                    .fetch_and(!arinsal_sched::pxsflg::GC, Ordering::Relaxed);
+            }
+            state.fetch_and(!arinsal_sched::psflg::GC, Ordering::Relaxed);
+        }
+    }
+
     /// Read an Erlang stack slot relative to `p->stop`.
     // Port of erts/emulator/beam/beam_common.h (E), OTP-29.1.1.
     #[inline]
@@ -91,6 +116,7 @@ impl Process {
         // Port of erts/emulator/beam/erl_gc.c:800-937 (garbage_collect switches to GC before
         // collection setup and restores the saved state after the collection), OTP-29.1.1.
         let _msacc = arinsal_sched::erts_msacc_push_and_set_state(arinsal_sched::MsaccState::Gc);
+        self.set_proc_state_gc(true);
         // Port of erl_gc.c:2616 (`setup_rootset` with no dictionary and an empty message
         // queue): the stack is scanned in place and `extra` is rooted directly, as in
         // `erts_garbage_collect(p, 0, &result, 1)` after a BIF. Building and rewriting
@@ -100,6 +126,7 @@ impl Process {
             && self.sig_cont().is_empty()
             && self.heap.abi.sig_qs.recv_mrk_blk.is_null()
             && self.dictionary.is_none()
+            && self.heap.abi.group_leader.is_immed()
             && !self.seq_token_root.is_pointer()
             // `fvalue` and `ftrace` are roots (erl_gc.c:2678-2690); a BIF that failed before
             // `erts_gc_after_bif_call_lhf` collects keeps its exception there.
@@ -132,6 +159,7 @@ impl Process {
             self.stats.gc.collections += stats.collections;
             self.stats.gc.nanoseconds += stats.nanoseconds;
             crate::natives::erts_debug::after_collection(self, stats.nanoseconds);
+            self.set_proc_state_gc(false);
             return stats;
         }
         // Port of erts/emulator/beam/erl_gc.c:790 (`garbage_collect`:
@@ -207,6 +235,7 @@ impl Process {
                 && reached_max_heap_size(self, limit, check)
             {
                 self.erts_set_self_exiting_c_p(Term::atom(arinsal_term::atoms::KILLED));
+                self.set_proc_state_gc(false);
                 return arinsal_term::GcStats {
                     reductions: self.delay_garbage_collection(min_free, fcalls),
                     ..arinsal_term::GcStats::default()
@@ -252,6 +281,11 @@ impl Process {
             roots.push_term(&mut state.result);
         }
         roots.push_term(&mut self.seq_token_root);
+        let mut group_leader = self.heap.abi.group_leader;
+        if !group_leader.is_immed() {
+            // Port of erts/emulator/beam/erl_gc.c:2661 (setup_rootset), OTP-29.1.1.
+            roots.push_term(&mut group_leader);
+        }
         let mut extra_rootset = arinsal_term::GcRootSet::new();
         let stats = if hibernate {
             self.heap.collect_hibernate_root_slots(
@@ -271,6 +305,7 @@ impl Process {
             )
         };
         drop((roots, extra_rootset));
+        self.heap.abi.group_leader = group_leader;
         if exc_rooted[0] {
             self.heap.abi.exc.fvalue = exc_roots[0].tagged_word();
         }
@@ -283,6 +318,7 @@ impl Process {
         self.stats.gc.collections += stats.collections;
         self.stats.gc.nanoseconds += stats.nanoseconds;
         crate::natives::erts_debug::after_collection(self, stats.nanoseconds);
+        self.set_proc_state_gc(false);
         stats
     }
 

@@ -406,7 +406,7 @@ impl CompiledVersion {
     ) {
         let ba = self.ba.take().expect("prepared module assembler");
         // erts_update_ranges.
-        crate::native_bridge::register_native_module(self.code_hdr, self.code_end);
+        crate::native_bridge::register_native_module(staging, self.code_hdr, self.code_end);
         let catches = self
             .with_memory(|rw| arinsal_beamjit::beamasm_patch_catches(&ba, rw))
             .expect("catch sites are in the prepared code");
@@ -451,10 +451,10 @@ impl CompiledVersion {
         });
     }
 
-    /// Releases the version's catches and code range and queues its literal area.
+    /// Releases the version's catches and code range and returns its literal area.
     // Port of erts/emulator/beam/beam_bif_load.c:2269-2341 (purge complete:
     // beam_catches_delmod, erts_queue_release_literals), OTP-29.1.1.
-    pub(crate) fn unpublish(&self) {
+    pub(crate) fn unpublish(&self) -> Option<Arc<VecHeap>> {
         crate::beam_catches::beam_catches_delmod(
             self.catch_head
                 .swap(crate::beam_catches::BEAM_CATCHES_NIL, Ordering::Relaxed),
@@ -463,9 +463,7 @@ impl CompiledVersion {
             crate::code_ix::erts_active_code_ix(),
         );
         crate::native_bridge::unregister_native_module(self.code_hdr);
-        if let Some(area) = self.literal_area.take() {
-            arinsal_pterm::global_store().retire_module_area(area);
-        }
+        self.literal_area.take()
     }
 
     /// The half-open address range of this version's code.

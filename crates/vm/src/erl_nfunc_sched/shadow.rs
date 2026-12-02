@@ -8,7 +8,7 @@
 use arinsal_term::ProcessHeap;
 
 use crate::Process;
-use crate::process::SchedulerData;
+use crate::process::{CP, SchedulerData};
 
 use arinsal_term::ERTS_STC_FLG_SHADOW_PROC;
 
@@ -39,23 +39,15 @@ pub(crate) fn is_dirty_shadow_proc(p: &Process) -> bool {
 /// Port of erts/emulator/beam/erl_nfunc_sched.h (erts_make_dirty_shadow_proc), OTP-29.1.1:
 /// takes the scheduler's shadow process, points it at `c_p` and caches `c_p`'s heap state in
 /// it. The caller holds `c_p`'s main lock; [`erts_flush_dirty_shadow_proc`] gives it back.
-pub(crate) fn erts_make_dirty_shadow_proc(esdp: &SchedulerData, c_p: &mut Process) -> Box<Process> {
+pub(crate) fn erts_make_dirty_shadow_proc(esdp: &SchedulerData, c_p: &CP<'_>) -> Box<Process> {
     let mut sproc = esdp
         .dirty_shadow_process
         .take()
         .expect("a dirty scheduler has its dirty shadow process");
     debug_assert!(is_dirty_shadow_proc(&sproc));
-    sproc.next = Some(crate::raw::dirty_shadow::ProcessLink::from_mut(c_p));
-    sproc.runtime = c_p.runtime;
-    erts_cache_dirty_shadow_proc(&mut sproc, c_p);
+    sproc.next = Some(crate::raw::dirty_shadow::ProcessLink::from_cp(c_p));
+    crate::raw::dirty_shadow::erts_cache_dirty_shadow_proc(&mut sproc, c_p);
     sproc
-}
-
-/// erts points the shadow's heap cursors and backing blocks at `c_p`, with empty fragment and
-/// off-heap lists.
-// Port of erts/emulator/beam/erl_nfunc_sched.h (erts_cache_dirty_shadow_proc), OTP-29.1.1.
-fn erts_cache_dirty_shadow_proc(sproc: &mut Process, c_p: &Process) {
-    sproc.heap = c_p.heap.dirty_shadow_view();
 }
 
 /// Port of erts/emulator/beam/erl_nfunc_sched.h (erts_flush_dirty_shadow_proc), OTP-29.1.1:
@@ -66,14 +58,14 @@ fn erts_cache_dirty_shadow_proc(sproc: &mut Process, c_p: &Process) {
 pub(crate) fn erts_flush_dirty_shadow_proc(
     esdp: &SchedulerData,
     mut sproc: Box<Process>,
-    c_p: &mut Process,
+    c_p: &mut CP<'_>,
 ) {
     debug_assert!(is_dirty_shadow_proc(&sproc));
-    debug_assert!(
-        shadow_next(&sproc).is_some_and(|next| { next.as_ptr() == std::ptr::from_mut(c_p) })
-    );
-    debug_assert_eq!(sproc.heap.abi.self_pid, c_p.heap.abi.self_pid);
+    debug_assert!(shadow_next(&sproc).is_some_and(|next| next.as_ptr() == c_p.as_ptr()));
     let heap = std::mem::replace(&mut sproc.heap, ProcessHeap::empty_dirty_shadow());
-    c_p.heap.flush_dirty_shadow(heap);
+    crate::proc_create::raw::with_process_heap(c_p, |process_heap| {
+        debug_assert_eq!(heap.abi.self_pid, process_heap.abi.self_pid);
+        process_heap.flush_dirty_shadow(heap);
+    });
     esdp.dirty_shadow_process.set(Some(sproc));
 }

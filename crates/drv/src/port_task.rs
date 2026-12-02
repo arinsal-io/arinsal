@@ -369,6 +369,12 @@ impl DriverPort {
         self.sched.flags()
     }
 
+    /// `init_port` sets `ERTS_PTS_FLG_FORCE_SCHED` in asynchronous port mode.
+    // Port of erts/emulator/beam/io.c (init_port), OTP-29.1.1.
+    pub fn force_schedule_port_ops(&self) {
+        self.sched.or(PTS_FLG_FORCE_SCHED);
+    }
+
     /// Set or clear `ERTS_PTS_FLG_PARALLELISM` (`{parallelism, Bool}`).
     pub fn set_parallelism(&self, on: bool) {
         if on {

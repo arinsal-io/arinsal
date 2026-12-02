@@ -692,6 +692,41 @@ fn dist_mixed_pending_signals_and_spawn_group_leader() {
     );
 }
 
+#[test]
+fn dist_mixed_group_leader_targets_and_boxed_leaders_match_otp() {
+    let _guard = serial_test();
+    let expression = r#"
+        Me = self(),
+        Old = group_leader(),
+        P = erpc:call(N, erlang, spawn, [fun() ->
+            receive {report, Requester} ->
+                erlang:garbage_collect(),
+                Requester ! {seen, group_leader()},
+                spawn(fun() -> Requester ! {child_leader, group_leader()} end)
+            end
+        end]),
+        Set = group_leader(Me, P),
+        P ! {report, Me},
+        Seen = receive {seen, Leader} -> Leader =:= Me after 5000 -> timeout end,
+        Child = receive {child_leader, CL} -> CL =:= Me after 5000 -> timeout end,
+        SelfSet = group_leader(P, Me),
+        erlang:garbage_collect(),
+        SelfSeen = group_leader() =:= P,
+        {group_leader, Info} = process_info(Me, group_leader),
+        true = group_leader(Old, Me),
+        io:format("GROUP_LEADER_RESULT ~p~n", [{Set, Seen, Child, SelfSet, SelfSeen, Info =:= P}]),
+        io:format("DIST_MIXED_OK group_leader~n")
+    "#;
+    let marker = "GROUP_LEADER_RESULT";
+    let expected = emon_run(false, false, expression, marker);
+    assert_eq!(
+        expected,
+        "GROUP_LEADER_RESULT {true,true,true,true,true,true}"
+    );
+    assert_eq!(emon_run(true, false, expression, marker), expected);
+    assert_eq!(emon_run(false, true, expression, marker), expected);
+}
+
 /// A signal larger than `ERTS_DIST_FRAGMENT_SIZE` (a binary inside a 1000-deep list) is
 /// encoded in `erts_dsig_send` phases on the sender's reductions, cut into fragments inside the
 /// encode (external.c store_in_vec), and arrives intact at an OTP node (1 MB). A 4 MB send

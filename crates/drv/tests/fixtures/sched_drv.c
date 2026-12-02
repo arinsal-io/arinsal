@@ -3,7 +3,7 @@
  * controlled from Erlang. Output commands:
  *   'B' V  set busy, record V        'L' V T  sleep T*10 ms, set busy, record V
  *   'C' V  record V                  'D' V T  sleep T*10 ms, record V
- *   'N'    clear busy
+ *   'N'    clear busy                'U'      signal while holding the port lock
  * Controls 'B'/'N' set and clear busy. `stop` outputs the recorded values.
  */
 #include <string.h>
@@ -56,6 +56,11 @@ static void sched_output(ErlDrvData drv_data, char *buf, ErlDrvSizeT len)
         if (len > 2)
             usleep((unsigned char)buf[2] * 10000);
         break;
+    case 'U':
+        driver_output(d->port, "held", 4);
+        usleep(1000000);
+        driver_output(d->port, "done", 4);
+        return;
     case 'N':
         set_busy_port(d->port, 0);
         return;
