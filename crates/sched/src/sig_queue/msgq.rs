@@ -582,7 +582,13 @@ impl<T: SignalHost> MessageQueueList<T> {
 
     /// The tag of the node reached by the private-queue cursor.
     pub fn tag_at(&self, field: NextField<T>) -> Option<usize> {
-        raw::load_next(field.0).map(OwnedSignal::tag_of)
+        self.node_at(field).map(OwnedSignal::tag_of)
+    }
+
+    /// The node named by a field of this queue, while its owner keeps it linked.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_prep_msgq_for_inspection).
+    pub fn node_at(&self, field: NextField<T>) -> Option<NonNull<SignalNode<T>>> {
+        raw::load_next(field.0)
     }
 
     /// Borrow the ordinary node reached by the private-queue cursor in place.

@@ -189,12 +189,9 @@ fn pending_purge_lambda(
     code_ix: usize,
 ) -> usize {
     let runtime = process.runtime;
-    if let (Some(pid), Some(name)) = (
-        process.self_pid(),
-        arinsal_term::global_atoms().text(module),
-    ) && crate::natives::code::erts_purge_state().suspend_on_pending_lambda(name, pid)
+    if let Some(name) = arinsal_term::global_atoms().text(module)
+        && crate::natives::code::erts_purge_state().suspend_on_pending_lambda(process, name)
     {
-        crate::suspend::suspend_self(process);
         // ERTS_VBUMP_ALL_REDS: the callee's reduction check leaves the scheduler.
         if process.heap.abi.fcalls > 0 {
             process.add_sched_virtual_reds(process.heap.abi.fcalls as u32);
@@ -556,10 +553,7 @@ pub extern "C" fn beam_jit_load_nif(
         return BeamJitNifLoadRet::Error;
     };
     let runtime = process.runtime;
-    let Some(pid) = process.self_pid() else {
-        return BeamJitNifLoadRet::Error;
-    };
-    if !crate::natives::code::try_seize_code_mod_permission(runtime, process, pid) {
+    if !crate::code_ix::try_seize_code_mod_permission(process) {
         // Yield and try again.
         process.heap.abi.current = std::ptr::null();
         process.heap.abi.arity = 2;
@@ -570,7 +564,7 @@ pub extern "C" fn beam_jit_load_nif(
         crate::natives::nif::erts_load_nif(process, i, path, info)
     })
     .expect("native code runs inside an executor slice, which publishes its scheduler data");
-    crate::natives::code::release_code_mod_permission(runtime);
+    crate::code_ix::release_code_mod_permission(runtime);
     match result {
         Ok(value) => {
             registers.x_reg_array[0] = value;

@@ -18,7 +18,7 @@ pub extern "C" fn get_on_load_address(header: *mut ProcessHeader, module_raw: u6
         .as_atom()
         .and_then(|module| arinsal_term::global_atoms().text(module))
         .and_then(|module| {
-            runtime.with_active_code(|_, tables| {
+            runtime.code.with_active_tables(|tables| {
                 let id = tables.loaded.on_load(module)?;
                 let meta = tables.code_meta.get(id)?.as_ref()?;
                 meta.beamasm.as_ref()?.on_load_address()

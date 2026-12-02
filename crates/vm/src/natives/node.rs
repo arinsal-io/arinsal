@@ -102,7 +102,8 @@ fn setnode(
             node_tables::inc_no_nodes();
             node_tables::set_this_node(name.clone(), creation.max(4));
             node_tables::set_alive(true);
-            events = node_tables::lock().nodes_monitor_events("nodeup", name, u32::MAX, true, None);
+            events =
+                node_tables::NodeTables::nodes_monitor_events("nodeup", name, u32::MAX, true, None);
             // F_DISTRIBUTION: the exit of net_kernel runs erts_do_net_exits (dist.c:5045) on
             // its dist entry, the new erts_this_dist_entry.
             target.heap.set_flag(pflags::F_DISTRIBUTION, true);

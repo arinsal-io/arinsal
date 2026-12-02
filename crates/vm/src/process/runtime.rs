@@ -7,8 +7,12 @@ pub(crate) struct Runtime {
     /// The node's code indexes and their code tables.
     pub(crate) code: Arc<crate::code_ix::CodeIndexes>,
     pub(crate) dirty_signal_handlers: Mutex<std::collections::HashSet<Pid>>,
-    /// Pid of `erts_literal_area_collector` (an unregistered system process).
-    pub(crate) literal_collector: Mutex<Option<Pid>>,
+    /// The system process `erts_literal_area_collector`.
+    pub(crate) literal_collector: OnceLock<arinsal_sched::ProcRef<Process>>,
+    /// The system process `erts_code_purger`.
+    pub(crate) code_purger: OnceLock<arinsal_sched::ProcRef<Process>>,
+    /// `purger_lop_data` of beam_bif_load.c, shared by prepare and abort.
+    pub(crate) purger_later_op: arinsal_sched::ErtsThrPrgrLaterOp,
     /// `later_literal_area_switch` (`beam_bif_load.c`), the `rla_resume` thread-progress op.
     pub(crate) literal_area_switch_later_op: arinsal_sched::ErtsThrPrgrLaterOp,
     /// `erts_init_process_id` (erl_init.c): the first process, sender of the `kill` that
@@ -33,6 +37,9 @@ pub(crate) struct Runtime {
     /// Intrusive cleaner wait/do chains and their session references.
     pub(crate) trace_cleaner_lists: crate::trace::raw::TraceCleanerLists,
     pub(crate) ports: crate::port::PortTable,
+    /// `erts_port_synchronous_ops` and `erts_port_schedule_all_ops` from erl_init.c.
+    pub(crate) port_synchronous_ops: bool,
+    pub(crate) port_schedule_all_ops: bool,
     /// `forker_port` of sys_drivers.c: the port of the `spawn_forker` driver, through which
     /// every OS port child is forked by `erl_child_setup`.
     pub(crate) forker_port: OnceLock<arinsal_term::Term>,
@@ -48,8 +55,6 @@ pub(crate) struct Runtime {
     /// Asynchronous suspends of a running process that it has not yet acted on.
     // Port of erts/emulator/beam/erl_process.c:9013 (`erts_internal_suspend_process_2` pending suspend), OTP-29.1.1.
     /// Replies owed to suspenders once their suspend is active (erts sync-suspend signal).
-    /// The code modification permission (`code_ix.c` `code_mod_permission`) of this node.
-    pub(crate) code_mod_permission: Mutex<crate::natives::code::CodeModPermission>,
     /// The in-flight node-wide trace finisher (`trace_info_state` / `finish_bp` in
     /// `erl_bif_trace.c`). Code modification permission permits only one finisher at a time.
     pub(crate) trace_finish: Mutex<Option<Box<crate::trace_bp::TraceFinish>>>,
@@ -70,14 +75,6 @@ pub(crate) struct Runtime {
 }
 
 impl Runtime {
-    /// Read ranges and module tables from one active code index.
-    pub(crate) fn with_active_code<R>(
-        &self,
-        read: impl FnOnce(&[crate::beam_ranges::Range], &crate::load::CodeTables) -> R,
-    ) -> R {
-        self.code.with_active_code(read)
-    }
-
     /// Catch table of this node's `erts_active_code_ix()`.
     // Port of erts/emulator/beam/code_ix.h:362 (`erts_active_code_ix` is one atomic, not
     // thread-local) and beam_catches.c:146 (`bccix[erts_active_code_ix()]`), OTP-29.1.1.

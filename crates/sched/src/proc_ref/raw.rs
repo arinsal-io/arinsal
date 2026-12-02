@@ -143,14 +143,6 @@ impl<T: Task> CP<'_, T> {
         ProcPtr::of(self.p).task_ptr()
     }
 
-    /// Shared access to the VM fields while MAIN is held.
-    #[inline(always)]
-    pub(crate) fn task_ref(&self) -> &T {
-        // SAFETY: this handle retains the live process and its MAIN guard. Mutable borrows
-        // of the MAIN data require a mutable borrow of this handle.
-        unsafe { (&*self.p.cell.data_ptr()).task() }
-    }
-
     /// Exclusive access to the task part of the process.
     #[inline(always)]
     pub fn task(&mut self) -> &mut T {
@@ -180,14 +172,26 @@ pub(super) fn erts_free_proc<T: Task>(reference: &mut ProcRef<T>) {
     // SAFETY: ProcRef::drop decremented the last reference and acquired the preceding writes.
     // No thread holds a reference or process lock now, and this path destroys the process once.
     unsafe {
-        let cell = (*process).cell.get_mut();
-        if cell.initialized && cell.task().p_flags() & arinsal_term::pflags::F_DELAYED_DEL_PROC != 0
+        if (*process).cell.get_mut().initialized
+            && p_flags(ProcPtr::of(reference)) & arinsal_term::pflags::F_DELAYED_DEL_PROC != 0
         {
-            cell.task_mut().delete_process();
+            (*process).cell.get_mut().task_mut().delete_process();
         }
         std::ptr::drop_in_place(process);
     }
     let _ = fix_free_payload_at(ErtsAlcType::PROC, process.cast::<u64>());
+}
+
+/// Read `p->flags` while MAIN is held or when the last reference owns the allocation.
+// Port of erts/emulator/beam/erl_process.h (`Process.flags`), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn p_flags<T: Task>(p: ProcPtr<T>) -> u32 {
+    T::P_FLAGS_OFFSET.map_or(0, |offset| {
+        let word = p.task_ptr().cast::<u8>().wrapping_add(offset).cast::<u32>();
+        // SAFETY: the task declares its aligned flags word, and the calling scheduler
+        // holds MAIN or owns the allocation after its final reference.
+        unsafe { word.read() }
+    })
 }
 
 // Port of erts/emulator/beam/erl_process.h (erts_proc_lookup_raw), OTP-29.1.1.

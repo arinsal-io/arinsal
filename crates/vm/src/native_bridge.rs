@@ -177,11 +177,15 @@ pub(crate) fn next_catch(process: &mut Process, reg: *mut u64) -> usize {
 /// `BeamCodeHeader` at `code_hdr` describes.
 // Port of erts/emulator/beam/jit/asm_load.c:1172 (`erts_update_ranges(inst_p->code_hdr,
 // code_size)` in beam_load_finalize_code), OTP-29.1.1.
-pub(crate) fn register_native_module(code_hdr: usize, code_end: usize) {
+pub(crate) fn register_native_module(
+    staging: &crate::code_ix::Staging,
+    code_hdr: usize,
+    code_end: usize,
+) {
     if perf_map_enabled() {
         update_perf_map(code_hdr, code_end);
     }
-    crate::beam_ranges::erts_update_ranges(code_hdr, code_end - code_hdr);
+    crate::beam_ranges::erts_update_ranges(staging, code_hdr, code_end - code_hdr);
 }
 
 /// Removes a purged module's range from the active code index.

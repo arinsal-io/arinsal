@@ -59,6 +59,25 @@ static ERL_NIF_TERM to_dirty_raise(ErlNifEnv* env, int argc, const ERL_NIF_TERM 
     (void)argc;
     return enif_schedule_nif(env, "dirty_raise", ERL_NIF_DIRTY_JOB_CPU_BOUND, dirty_raise, 1, argv);
 }
+static ERL_NIF_TERM wide_normal(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
+    return enif_make_tuple2(env, type_of(env), enif_make_tuple_from_array(env, argv, argc));
+}
+static ERL_NIF_TERM wide_io(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
+    ERL_NIF_TERM args[12];
+    for (int i = 0; i < argc; ++i)
+        args[i] = argv[i];
+    args[11] = type_of(env);
+    return enif_schedule_nif(env, "wide_normal", 0, wide_normal, 12, args);
+}
+static ERL_NIF_TERM wide_cpu(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
+    ERL_NIF_TERM args[11];
+    for (int i = 0; i < argc; ++i)
+        args[i] = argv[i];
+    args[8] = type_of(env);
+    args[9] = enif_make_tuple2(env, argv[6], argv[7]);
+    args[10] = enif_make_list_cell(env, argv[4], argv[5]);
+    return enif_schedule_nif(env, "wide_io", ERL_NIF_DIRTY_JOB_IO_BOUND, wide_io, 11, args);
+}
 static ErlNifFunc funcs[] = {
     {"thread_type", 0, thread_type, 0},
     {"cpu_type", 0, thread_type, ERL_NIF_DIRTY_JOB_CPU_BOUND},
@@ -70,6 +89,7 @@ static ErlNifFunc funcs[] = {
     {"both_flags", 0, both_flags, 0},
     {"bad_flags", 0, bad_flags, 0},
     {"to_dirty_raise", 1, to_dirty_raise, 0},
+    {"wide_cpu", 8, wide_cpu, ERL_NIF_DIRTY_JOB_CPU_BOUND},
 };
 ERL_NIF_INIT(dirty_nif, funcs, NULL, NULL, NULL, NULL)
 "#;
@@ -146,9 +166,9 @@ ERL_NIF_INIT(dirty_nif_bad, funcs, NULL, NULL, NULL, NULL)
 const ERL_SOURCE: &str = r#"
 -module(dirty_nif).
 -export([run/0, run/1, thread_type/0, cpu_type/0, io_type/0, cpu_sleep/1, io_sleep/1, chain/1,
-         io_chain/1, both_flags/0, bad_flags/0, to_dirty_raise/1]).
+         io_chain/1, both_flags/0, bad_flags/0, to_dirty_raise/1, wide/1, wide_cpu/8]).
 -nifs([thread_type/0, cpu_type/0, io_type/0, cpu_sleep/1, io_sleep/1, chain/1, io_chain/1,
-       both_flags/0, bad_flags/0, to_dirty_raise/1]).
+       both_flags/0, bad_flags/0, to_dirty_raise/1, wide_cpu/8]).
 
 err(F) ->
     try F() of
@@ -180,6 +200,11 @@ io_chain(_) -> erlang:nif_error(undef).
 both_flags() -> erlang:nif_error(undef).
 bad_flags() -> erlang:nif_error(undef).
 to_dirty_raise(_) -> erlang:nif_error(undef).
+wide_cpu(_, _, _, _, _, _, _, _) -> erlang:nif_error(undef).
+
+wide(Path) ->
+    ok = erlang:load_nif(Path, []),
+    wide_cpu(a, 2, {3, c}, <<4>>, fifth, [6], {7, g}, [8, h]).
 "#;
 
 const BAD_ERL_SOURCE: &str = r#"
@@ -312,6 +337,11 @@ fn check(module: &str, c_source: &str, erl_source: &str) {
 #[test]
 fn dirty_nifs_and_scheduled_continuations_match_erts() {
     check("dirty_nif", NIF_SOURCE, ERL_SOURCE);
+}
+
+#[test]
+fn dirty_schedule_grows_saved_x_registers_across_cpu_io_and_normal() {
+    check_entry("dirty_nif", NIF_SOURCE, ERL_SOURCE, "wide");
 }
 
 #[test]

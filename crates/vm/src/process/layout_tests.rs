@@ -20,7 +20,7 @@ fn off_heap_message_fragment_stays_outside_gc_roots_until_removed() {
     assert!(process.inbox.gc_root_snapshot().1.is_empty());
     assert_eq!(process.heap.total_heap_size_words(), heap_words);
     process.collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, &mut [], &mut [], 0);
-    let term = *process.inbox.peek().unwrap();
+    let term = super::queued_term(process.inbox.entries.peek().unwrap());
     process.remove_message();
     assert_eq!(
         arinsal_term::to_owned(term).unwrap(),
@@ -52,7 +52,7 @@ fn on_heap_message_is_a_gc_root_in_the_process_heap() {
             .is_none()
     );
     process.collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, &mut [], &mut [], 0);
-    let term = *process.inbox.peek().unwrap();
+    let term = super::queued_term(process.inbox.entries.peek().unwrap());
     process.remove_message();
     assert_eq!(
         arinsal_term::to_owned(term).unwrap(),
@@ -366,7 +366,7 @@ fn sig_qs_fields_are_at_their_exported_offsets() {
     assert_eq!(queue.entries.first_field(), save);
     let term_at = node.as_ptr() as usize + super::ERTS_MESSAGE_TERM_OFFSET;
     assert_eq!(
-        std::ptr::from_ref(queue.peek().expect("peek")) as usize,
+        std::ptr::from_ref(&super::queued(queue.entries.peek().expect("peek")).term) as usize,
         term_at
     );
     similar_asserts::assert_eq!(super::PROCESS_SIGQ_FIRST_OFFSET, 312);

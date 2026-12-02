@@ -560,40 +560,15 @@ impl Process {
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c:6794
                 // (ERTS_SIG_Q_OP_PROCESS_INFO, handle_process_info at :5312, which costs at
                 // least 8), OTP-29.1.1.
-                let arinsal_sched::ProcessInfoRequest {
-                    requester,
-                    id,
-                    items,
-                    ..
-                } = *request;
-                crate::signals::reply_request(
-                    self,
-                    ctx,
-                    crate::signals::Pending {
-                        id,
-                        from: requester,
-                        op: crate::signals::RemoteOp::Info { items },
-                    },
-                )
+                crate::natives::proc::handle_process_info(self, ctx, request)
             }
             arinsal_sched::Signal::GroupLeader(request) => {
-                // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_GROUP_LEADER:
-                // erts_set_group_leader, then `{Ref, true | badarg}` to the sender), OTP-29.1.1.
-                let arinsal_sched::GroupLeaderRequest {
-                    requester,
-                    id,
-                    leader,
-                } = *request;
-                crate::signals::reply_request(
-                    self,
-                    ctx,
-                    crate::signals::Pending {
-                        id,
-                        from: requester,
-                        op: crate::signals::RemoteOp::GroupLeader { leader },
-                    },
-                );
+                // Port of erts/emulator/beam/erl_proc_sig_queue.c:6778 (ERTS_SIG_Q_OP_GROUP_LEADER).
+                crate::signals::handle_group_leader(self, ctx, request);
                 1
+            }
+            arinsal_sched::Signal::PersistentMonitorMessage { .. } => {
+                unreachable!("persistent monitor messages are converted in their queue node")
             }
             arinsal_sched::Signal::Rpc(_) => {
                 unreachable!("rpc signals are handled with the loop's cnt and limit")
@@ -1300,8 +1275,7 @@ pub(crate) fn erts_proc_sig_send_rpc_request_prio(
     match ctx.signal(to, signal) {
         Ok(()) => {
             // maybe_elevate_sig_handling_prio(c_p, -1, to)
-            crate::signals::elevate_for_signal_request(c_p, ctx, to, prio)
-                .expect("elevating a queued RPC signal has no failure path in erts");
+            crate::signals::elevate_for_signal_request(c_p, ctx, to, prio);
             Ok(Some(res))
         }
         Err(error) if error.error() == arinsal_sched::Error::NoProcess => {

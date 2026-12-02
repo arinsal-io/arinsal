@@ -1076,10 +1076,16 @@ pub struct MonitorDataTagged<I: MonitorDataPart, O: MonitorDataPart, S> {
 #[repr(C)]
 pub struct MonitorDataExtended<I: MonitorDataPart, O: MonitorDataPart, S> {
     md: MonitorData<I, O, S>,
-    name: arinsal_term::message::HeapFragmentTerm,
+    u: MonitorExtendedData,
     off_heap: UnsafeCell<usize>,
     dist: Option<std::sync::Arc<MonLnkDist>>,
     heap: [std::mem::MaybeUninit<u64>; 0],
+}
+
+#[repr(C)]
+union MonitorExtendedData {
+    name: ManuallyDrop<arinsal_term::message::HeapFragmentTerm>,
+    refc: ManuallyDrop<std::cell::Cell<usize>>,
 }
 
 // Port of erts/emulator/beam/erl_monitor_link.h (ErtsMonitorSuspend), OTP-29.1.1.
@@ -1260,6 +1266,8 @@ pub enum OriginMonitor {
     Suspend,
     /// `ERTS_MON_TYPE_RESOURCE`: its origin belongs to the resource monitor tree.
     Resource,
+    /// `ERTS_MON_TYPE_NODES`, keyed by the node monitor options word.
+    Nodes,
     /// `ERTS_MON_TYPE_PORT` with a port as the origin (`driver_monitor_process`): the process
     /// holds the target half.
     PortOrigin,
@@ -1279,6 +1287,7 @@ impl OriginMonitor {
             Self::Alias => node_type::MONITOR_ALIAS,
             Self::Suspend => node_type::MONITOR_SUSPEND,
             Self::Resource => node_type::MONITOR_RESOURCE,
+            Self::Nodes => node_type::MONITOR_NODES,
         }
     }
 }
@@ -1894,6 +1903,21 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Clone for MonitorRef<'_, I, O, S
 impl<I: MonitorDataPart, O: MonitorDataPart, S> Copy for MonitorRef<'_, I, O, S> {}
 
 impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorRef<'a, I, O, S> {
+    /// Registration count stored in the origin node monitor.
+    // Port of erts/emulator/beam/dist.c (erts_monitor_nodes, mdep->u.refc).
+    pub fn nodes_monitor_count(self) -> usize {
+        raw::nodes_monitor_count(self).get()
+    }
+
+    /// The option key in the origin half for this target node monitor.
+    // Port of erts/emulator/beam/dist.c (save_nodes_monitor).
+    pub fn nodes_monitor_key(self) -> Term {
+        assert!(self.kind() == node_type::MONITOR_NODES && self.is_target());
+        node_other(raw::origin_node(MonitorData::<I, O, S>::from_node(
+            self.node,
+        )))
+    }
+
     pub fn kind(self) -> u32 {
         node_flags(self.node) & node_flag::TYPE_MASK
     }
@@ -2011,7 +2035,7 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorRef<'a, I, O, S> {
 
     pub fn port_name(self) -> Option<arinsal_term::Atom> {
         (self.flags() & node_flag::NAME != 0)
-            .then(|| raw::monitor_ext::<I, O, S>(self.node).name.term().as_atom())
+            .then(|| raw::monitor_ext_name::<I, O, S>(self.node).term().as_atom())
             .flatten()
     }
 
@@ -2052,7 +2076,7 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorRef<'a, I, O, S> {
 
     pub fn reply_tag(self) -> Option<Term> {
         self.spawn_pending()
-            .then(|| raw::monitor_ext::<I, O, S>(self.node).name.term())
+            .then(|| raw::monitor_ext_name::<I, O, S>(self.node).term())
     }
 
     pub fn set_item(self, result: Term) {
@@ -2100,6 +2124,13 @@ pub struct MonitorMut<'a, I: MonitorDataPart, O: MonitorDataPart, S = ()> {
 }
 
 impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorMut<'a, I, O, S> {
+    /// Increase the subscription count on the origin half, returning its old value.
+    // Port of erts/emulator/beam/dist.c (erts_monitor_nodes, mdep->u.refc).
+    pub fn increment_nodes_monitor(&mut self) -> usize {
+        let count = raw::nodes_monitor_count::<I, O, S>(self.info());
+        count.replace(count.get() + 1)
+    }
+
     /// `mon->flags = (mon->flags | set) & ~clear` on this half (bif.c spawn_request_abandon_1,
     /// erl_proc_sig_queue.c handle_dist_spawn_reply).
     pub fn update_flags(&mut self, set: u32, clear: u32) {
@@ -2118,7 +2149,40 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorMut<'a, I, O, S> {
 
 type SuspendLookup<'a, I, O, S> = (MonitorRef<'a, I, O, S>, Option<Monitor<I, O, S>>);
 
+type NodesMonitorLookup<'a, I, O, S> = (MonitorMut<'a, I, O, S>, Option<Monitor<I, O, S>>);
+
 impl<I: MonitorDataPart, O: MonitorDataPart, S> MonLnkTree<Monitor<I, O, S>> {
+    /// Find a node subscription by its option word, or make its two monitor halves.
+    // Port of erts/emulator/beam/erl_monitor_link.c:669 (erts_monitor_tree_lookup_create).
+    pub fn nodes_monitor_lookup_create(
+        &mut self,
+        origin: Term,
+        key: Term,
+    ) -> NodesMonitorLookup<'_, I, O, S> {
+        let mut target_half = None;
+        let (node, _) = self.lookup_create_node(key, || {
+            let (origin, target) = Monitor::create_at(
+                None,
+                node_type::MONITOR_NODES,
+                MonitorReference::ordinary(Term::NIL),
+                origin,
+                key,
+                0,
+                MonitorInfo::default(),
+                OriginMonitor::Nodes,
+            );
+            target_half = Some(target);
+            origin
+        });
+        (
+            MonitorMut {
+                node,
+                _monitor: PhantomData,
+            },
+            target_half,
+        )
+    }
+
     /// Look up the suspender's origin half by its PID key.
     // Port of erts/emulator/beam/erl_monitor_link.c (erts_monitor_tree_lookup), OTP-29.1.1.
     pub fn suspend_lookup(&self, pid: Term) -> Option<MonitorRef<'_, I, O, S>> {

@@ -89,9 +89,8 @@ pub(crate) fn nif_key(name: &str, id: usize) -> String {
 }
 
 /// The code tables of one code index: module.c `module_tables[ix]` (current, old and on_load
-/// instances by module), export.c's export table and the instances' code and ranges.
-// Port of erts/emulator/beam/module.c:47 (module_tables), export.c (export_tables) and
-// beam_ranges.c:58 (r), OTP-29.1.1.
+/// instances by module), export.c's export table and the instances' code.
+// Port of erts/emulator/beam/module.c:47 (module_tables) and export.c (export_tables), OTP-29.1.1.
 #[derive(Clone)]
 pub(crate) struct CodeTables {
     /// The published version of these tables; see [`crate::code_ix::next_generation`].
@@ -454,7 +453,7 @@ impl CodeTables {
     // export_entries_sz), beam_ranges.c (erts_ranges_sz), fun.c (erts_fun_table_sz,
     // erts_fun_entries_sz) and beam_load.c (erts_total_code_size), OTP-29.1.1, for these
     // tables' own layout.
-    pub(crate) fn table_bytes(&self) -> CodeTableBytes {
+    pub(crate) fn table_bytes(&self, ranges_size: usize) -> CodeTableBytes {
         use std::mem::size_of;
         // One `Arc` header: strong and weak counts.
         const ARC: usize = 2 * size_of::<usize>();
@@ -470,7 +469,6 @@ impl CodeTables {
         let fun_table =
             self.funs.capacity() * (size_of::<FunKey>() + size_of::<Arc<FunEntry>>() + 1);
         let fun_list = self.funs.len() * (ARC + size_of::<FunEntry>());
-        let module_refs = self.code_meta.capacity() * size_of::<Option<Arc<CodeMeta>>>();
         let loaded_code: usize = self
             .modules
             .iter()
@@ -485,7 +483,7 @@ impl CodeTables {
             export_list: export_list as u64,
             fun_table: fun_table as u64,
             fun_list: fun_list as u64,
-            module_refs: module_refs as u64,
+            module_refs: ranges_size as u64,
             loaded_code: loaded_code as u64,
         }
     }
@@ -918,10 +916,11 @@ mod purge_free_tests {
         let id = vm.load_bytes(&beam).unwrap();
         let released = crate::code_ix::global().update_active(|tables| tables.release(id));
         let native = released.expect("native code of the old version");
-        native.unpublish();
-        crate::natives::code::erts_purge_state().hold_stage_permission_for_test(true);
+        let literals = native.unpublish();
+        let staging = crate::code_ix::global().start_staging(0);
         drop(native);
-        crate::natives::code::erts_purge_state().hold_stage_permission_for_test(false);
+        staging.abort();
+        drop(literals);
     }
 
     // erts_internal:purge_module/2 `complete` queues the old code's literals for release when
@@ -940,7 +939,7 @@ mod purge_free_tests {
         let released = crate::code_ix::global().update_active(|tables| tables.release(id));
         let native = released.expect("native code of the old version");
         let before = store.retired_generation();
-        native.unpublish();
+        store.retire_module_area(native.unpublish().expect("native literal area"));
         similar_asserts::assert_eq!(store.retired_generation(), before + 1);
         drop(native);
         similar_asserts::assert_eq!(store.retired_generation(), before + 1);
@@ -1003,7 +1002,7 @@ mod purge_free_tests {
             fun_count
         );
         assert!(code_tables(erts_active_code_ix()).code_meta[id].is_none());
-        native.unpublish();
+        drop(native.unpublish());
         drop(native);
     }
 }

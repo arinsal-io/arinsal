@@ -31,6 +31,11 @@ run(V1, V2) ->
     erts_code_purger ! {test_purge, pp_target, self(), true, Ref},
     receive {started, Ref} -> ok end,
     Self = self(),
+    Prepared = erlang:prepare_loading(pp_target, V2),
+    Loader = spawn_link(fun() ->
+                                Self ! {self(), erlang:finish_loading([Prepared])}
+                        end),
+    LoaderWait = wait_suspended(Loader, 50),
     P = spawn(fun() ->
                       R = try F(1) catch error:{badfun, _} -> badfun end,
                       Self ! {self(), R}
@@ -42,12 +47,13 @@ run(V1, V2) ->
     receive {continued, Ref} -> ok end,
     erts_code_purger ! {complete, Ref},
     Purge = receive {test_purge, Res, Ref} -> Res end,
+    Loaded = receive {Loader, L} -> L after 5000 -> timeout end,
     Called = receive {P, R} -> R after 5000 -> timeout end,
     After = erlang:fun_info(F, name),
     catch erlang:purge_module(pp_target),
     catch erlang:delete_module(pp_target),
     catch erlang:purge_module(pp_target),
-    {Before, Suspended, Current, Pending, Purge, Called, After}.
+    {Before, LoaderWait, Suspended, Current, Pending, Purge, Loaded, Called, After}.
 
 %% A bare VM without a boot script has no purger process yet.
 ensure_purger() ->

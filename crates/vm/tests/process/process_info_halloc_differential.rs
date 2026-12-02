@@ -14,7 +14,7 @@ use arinsal_etf::OwnedTerm;
 const MODULE: &str = "process_info_halloc_differential";
 const SOURCE: &str = r#"
 -module(process_info_halloc_differential).
--export([probe/0, run/3]).
+-export([probe/0, run/3, remote/0, remote_live/3]).
 
 probe() ->
     [{Mode, K, one(Mode, K)}
@@ -64,6 +64,95 @@ keep(L, R) ->
         -1 -> ok;
         _ -> ok
     end.
+
+remote() ->
+    [remote(Mode, Count) || Mode <- [on_heap, off_heap], Count <- [1, 128]].
+
+remote(Mode, Count) ->
+    {Pid, Mon} = spawn_opt(process_info_halloc_differential, remote_live, [self(), Count, Mode],
+                          [monitor, {message_queue_data, Mode}, {min_heap_size, 1598}]),
+    receive {ready, Pid} -> ok end,
+    Bin = binary:copy(<<1, 2, 3, 4>>, 256),
+    ExpectedMessages = [{queued, I, [<<I:16>>, Bin]} || I <- lists:seq(1, Count)],
+    [Pid ! Msg || Msg <- ExpectedMessages],
+    Key = {key, Bin},
+    KeyItem = {dictionary, Key},
+    Keys = [registered_name, current_function, initial_call, status, messages, message_queue_len,
+            links, monitors, monitored_by, dictionary, trap_exit, error_handler, heap_size,
+            stack_size, memory, garbage_collection, group_leader, reductions, priority, trace,
+            binary, sequential_trace_token, catchlevel, backtrace, last_calls, total_heap_size,
+            suspending, min_heap_size, min_bin_vheap_size, max_heap_size, current_location,
+            current_stacktrace, message_queue_data, garbage_collection_info, magic_ref,
+            fullsweep_after, parent, async_dist, KeyItem, label, priority_messages, KeyItem],
+    Info = process_info(Pid, Keys),
+    Keys = [K || {K, _} <- Info],
+    {KeyItem, Value} = process_info(Pid, KeyItem),
+    {messages, ExpectedMessages} = process_info(Pid, messages),
+    {memory, Memory} = lists:keyfind(memory, 1, Info),
+    {memory, Memory} = process_info(Pid, memory),
+    {heap_size, HeapSize} = lists:keyfind(heap_size, 1, Info),
+    {heap_size, HeapSize} = process_info(Pid, heap_size),
+    {total_heap_size, TotalHeapSize} = lists:keyfind(total_heap_size, 1, Info),
+    {total_heap_size, TotalHeapSize} = process_info(Pid, total_heap_size),
+    {binary, Binaries} = lists:keyfind(binary, 1, Info),
+    true = lists:any(fun({Id, Size, Refs}) ->
+                         is_integer(Id) andalso Size =:= byte_size(Bin) andalso Refs > 0
+                     end, Binaries),
+    Parent = self(),
+    {links, [Parent]} = lists:keyfind(links, 1, Info),
+    {monitors, [{process, Parent}]} = lists:keyfind(monitors, 1, Info),
+    {monitored_by, [Parent]} = lists:keyfind(monitored_by, 1, Info),
+    {parent, Parent} = lists:keyfind(parent, 1, Info),
+    GL = group_leader(),
+    {group_leader, GL} = lists:keyfind(group_leader, 1, Info),
+    unlink(Pid),
+    exit(Pid, kill),
+    receive {'DOWN', Mon, process, Pid, killed} -> ok end,
+    true = garbage_collect(),
+    {messages, ExpectedMessages} = lists:keyfind(messages, 1, Info),
+    [Value, Value] = [V || {K, V} <- Info, K =:= KeyItem],
+    Value = [{I, Bin} || I <- lists:seq(1, Count)],
+    {label, {reply_label, Bin}} = lists:keyfind(label, 1, Info),
+    {dictionary, Dictionary} = lists:keyfind(dictionary, 1, Info),
+    true = lists:sort(Dictionary) =:=
+        lists:sort([{Key, Value}, {'$process_label', {reply_label, Bin}}]),
+    [{K, comparable(K, V)} || {K, V} <- Info].
+
+remote_live(Parent, Count, Mode) ->
+    register(process_info_reply_fixture, self()),
+    process_flag(trap_exit, true),
+    link(Parent),
+    monitor(process, Parent),
+    Bin = binary:copy(<<1, 2, 3, 4>>, 256),
+    put({key, Bin}, [{I, Bin} || I <- lists:seq(1, Count)]),
+    put('$process_label', {reply_label, Bin}),
+    Table = ets:new(reply_info, [set]),
+    Parent ! {ready, self()},
+    try remote_wait(Table, Mode) catch _:_ -> ok end.
+
+remote_wait(Table, Mode) ->
+    receive {stop, Mode} -> ets:delete(Table) end.
+
+comparable(K, _V) when K =:= parent; K =:= links; K =:= monitors; K =:= monitored_by;
+                       K =:= group_leader ->
+    true;
+comparable(K, V) when K =:= binary; K =:= magic_ref ->
+    true = V =/= [],
+    true = lists:all(fun({Id, Bytes, Refc}) ->
+                         is_integer(Id) andalso is_integer(Bytes) andalso Refc > 0
+                     end, V);
+comparable(backtrace, V) -> is_binary(V) andalso byte_size(V) > 0;
+comparable(K, V) when K =:= memory; K =:= heap_size; K =:= total_heap_size;
+                       K =:= stack_size; K =:= reductions ->
+    is_integer(V) andalso V > 0;
+comparable(garbage_collection_info, V) ->
+    [{K, is_integer(N) andalso N >= 0} || {K, N} <- V];
+comparable(garbage_collection, V) ->
+    [{K, case K of minor_gcs -> is_integer(N) andalso N >= 0; _ -> N end} || {K, N} <- V];
+comparable(messages, V) -> length(V);
+comparable(dictionary, V) -> length(V);
+comparable({dictionary, _}, V) -> length(V);
+comparable(_, V) -> V.
 "#;
 
 fn render(term: &OwnedTerm) -> String {
@@ -108,4 +197,22 @@ fn process_info_result_placement_matches_otp() {
         expected.len(),
         differing.join("\n")
     );
+}
+
+#[test]
+fn process_info_remote_reply_owns_all_items_matches_otp() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping remote process_info differential test");
+        return;
+    };
+    let beam = reference
+        .compile_named(MODULE, SOURCE, &[])
+        .expect("compile remote process_info probe");
+    reference.load(MODULE, &beam).expect("load probe");
+    let expected = match reference.call(MODULE, "remote", &[]) {
+        CallResult::Ok(term) => term,
+        other => panic!("reference probe failed: {other:?}"),
+    };
+    let actual = crate::common::peer_eval(&[], &[&beam], &format!("{MODULE}:remote()"));
+    similar_asserts::assert_eq!(actual, expected);
 }

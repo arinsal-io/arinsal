@@ -27,11 +27,14 @@ run() ->
     DeadRef = monitor(process, Dead),
     dead = receive {'DOWN', DeadRef, process, _, _} -> dead end,
     Alias = alias(),
+    Ref = make_ref(),
     Cases = [
         {bang_pid, Self ! a, got()},
         {bang_name, send_bif_name ! b, got()},
         {bang_name_node, {send_bif_name, node()} ! c, got()},
         {bang_alias, Alias ! d, got()},
+        {bang_ref, Ref ! ordinary_ref},
+        {send3_ref, erlang:send(Ref, ordinary_ref, [priority])},
         {bang_dead, Dead ! e},
         {apply_bang, M:'!'(Self, f), got()},
         {send2, erlang:send(Self, g), got()},
@@ -53,7 +56,83 @@ run() ->
         {remote3_not_alive, catching(fun() -> M:send({a, other@host}, o, [noconnect]) end)}
     ],
     unregister(send_bif_name),
-    {Cases, receive Any -> {leftover, Any} after 50 -> clean end}.
+    {Cases, receive Any -> {leftover, Any} after 50 -> clean end,
+     traced_sends(Dead), seq_sends(Dead), port_sends(),
+     seq_alias_send(on_heap), seq_alias_send(off_heap)}.
+
+traced_sends(Dead) ->
+    Parent = self(),
+    {Pid, Mon} = spawn_monitor(fun() ->
+        receive go -> ok end,
+        process_flag(save_calls, 16),
+        _ = erlang:send(Dead, dead_pid),
+        _ = erlang:send(make_ref(), ordinary_ref),
+        _ = catch erlang:send(missing_send_name, missing_atom),
+        _ = erlang:send({missing_send_name, node()}, missing_tuple),
+        _ = catch erlang:send({bad, tuple, size}, malformed_tuple),
+        _ = catch erlang:send(42, invalid),
+        {last_calls, Last} = process_info(self(), last_calls),
+        exit({saved, length([S || S <- Last, S =:= send])})
+    end),
+    1 = erlang:trace(Pid, true, [send, {tracer, Parent}]),
+    Pid ! go,
+    collect_sends(Pid, Mon, Dead, []).
+
+collect_sends(Pid, Mon, Dead, Acc) ->
+    receive
+        {trace, Pid, Kind, Msg, To} ->
+            Target = case To of
+                Dead -> dead_pid;
+                R when is_reference(R) -> ordinary_ref;
+                {Name, _Node} -> {Name, this_node};
+                _ -> To
+            end,
+            collect_sends(Pid, Mon, Dead, [{Kind, Msg, Target} | Acc]);
+        {'DOWN', Mon, process, Pid, Saved} -> {lists:reverse(Acc), Saved}
+    after 1000 -> {send_trace_timeout, Acc}
+    end.
+
+seq_sends(Dead) ->
+    seq_trace:set_token(label, send_probe),
+    seq_trace:set_token(send, true),
+    Before = seq_trace:get_token(serial),
+    Dead ! seq_dead,
+    make_ref() ! seq_ref,
+    AfterDrops = seq_trace:get_token(serial),
+    self() ! seq_live,
+    AfterLive = seq_trace:get_token(serial),
+    seq_trace:reset_trace(),
+    receive seq_live -> ok end,
+    seq_trace:reset_trace(),
+    {Before, AfterDrops, AfterLive}.
+
+seq_alias_send(Mode) ->
+    Parent = self(),
+    Receiver = spawn_opt(fun() ->
+        A = alias([priority]),
+        Parent ! {alias, A},
+        receive {payload, Payload} ->
+            Label = seq_trace:get_token(label),
+            seq_trace:reset_trace(),
+            Parent ! {alias_result, length(Payload), Label}
+        end
+    end, [{message_queue_data, Mode}]),
+    A = receive {alias, Alias} -> Alias after 1000 -> exit({no_alias, Receiver}) end,
+    seq_trace:set_token(label, alias_probe),
+    seq_trace:set_token(send, true),
+    ok = erlang:send(A, {payload, lists:seq(1, 2000)}, [priority]),
+    seq_trace:reset_trace(),
+    receive {alias_result, N, Label} -> {N, Label} after 1000 -> no_alias_result end.
+
+port_sends() ->
+    P = open_port({spawn, "cat"}, [binary]),
+    register(send_probe_port, P),
+    A = erlang:send(send_probe_port, {self(), {command, <<"a">>}}, [nosuspend]),
+    AData = receive {P, {data, A0}} -> A0 after 1000 -> timeout end,
+    B = erlang:send({send_probe_port, node()}, {self(), {command, <<"b">>}}),
+    BData = receive {P, {data, B0}} -> B0 after 1000 -> timeout end,
+    true = port_close(P),
+    {A, AData, element(2, element(2, B)), BData}.
 "#;
 
 #[test]
@@ -79,4 +158,30 @@ fn send_bifs_match_otp() {
     };
     compare(&expected, &actual, CompareMode::Exact)
         .unwrap_or_else(|diff| panic!("send BIFs differ: {diff}"));
+}
+
+#[test]
+fn port_send_modes_match_otp() {
+    let otp = arinsal_difftest::reference::otp_root().expect("OTP root");
+    let erl = otp.join("bin/erl");
+    let arinsal = crate::common::arinsal_binary().expect("Arinsal CLI");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let expr = r#"begin
+        process_flag(trap_exit, true),
+        P = open_port({spawn, "cat"}, [binary]),
+        P ! invalid_command,
+        Bad = receive {'EXIT', P, Reason} -> Reason after 2000 -> timeout end,
+        Sent = erlang:send(P, {self(), {command, <<"a">>}}, [nosuspend]),
+        Echo = receive {P, {data, Data}} -> Data after 2000 -> timeout end,
+        P ! {self(), close},
+        Closed = receive {P, closed} -> closed after 2000 -> timeout end,
+        {Bad, Sent, Echo, Closed}
+    end"#;
+    for mode in ["a", "s"] {
+        let flags = ["+n", mode];
+        let expected = crate::common::eval_once(&erl, &flags, dir, expr).expect("OTP port mode");
+        let actual =
+            crate::common::eval_once(&arinsal, &flags, dir, expr).expect("Arinsal port mode");
+        similar_asserts::assert_eq!(expected, actual, "+n {mode}");
+    }
 }

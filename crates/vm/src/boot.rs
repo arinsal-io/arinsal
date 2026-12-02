@@ -189,7 +189,7 @@ fn early_init(workers: usize) -> Result<(), VmError> {
 // `erts_end_staging_code_ix(); erts_commit_staging_code_ix();`, OTP-29.1.1: modules load in
 // the generated preload.c order, each name interned first.
 fn load_preloaded(vm: &Vm, erts_ebin: &Path) -> Result<(), VmError> {
-    let staging = crate::code_ix::global().start_staging();
+    let staging = crate::code_ix::global().start_staging(PRELOADED.len());
     for module in PRELOADED {
         let path = erts_ebin.join(format!("{module}.beam"));
         if crate::calls::trace_boot_enabled() {

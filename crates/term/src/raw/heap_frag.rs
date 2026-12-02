@@ -409,16 +409,19 @@ pub(crate) fn iter(head: *mut ErlHeapFragment) -> HeapFragIter {
     HeapFragIter(head)
 }
 
-/// `free_message_buffer(bp)`: free every fragment of the list starting at `bp`, with the
-/// off-heap objects of each (`erts_cleanup_offheap(&bp->off_heap)`).
+/// Release the off-heap references before freeing the fragments that store their headers.
 ///
 /// Contract: `bp` is the head of a list nothing else refers to any more.
-// Port of erts/emulator/beam/erl_message.c:195 (free_message_buffer), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_message.c (erts_factory_undo, free_message_buffer), OTP-29.1.1.
 pub(crate) fn free_message_buffer(bp: HeapFrag) {
+    // A message factory keeps its off-heap anchor in the initial fragment while prepending
+    // new fragments. Its list can therefore refer to headers in any fragment in the chain.
+    for frag in iter(bp.as_ptr()) {
+        crate::gc::release_off_heap_chain(frag.off_heap_first());
+    }
     let mut bp = Some(bp);
     while let Some(frag) = bp {
         bp = HeapFrag::from_ptr(frag.next());
-        crate::gc::release_off_heap_chain(frag.load(OFF_HEAP_FIRST) as usize);
         arinsal_alloc::typed::heap_frag_free(frag.0.cast());
     }
 }

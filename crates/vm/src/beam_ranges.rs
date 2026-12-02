@@ -36,17 +36,16 @@ pub(crate) struct Range {
     end: AtomicUsize,
 }
 
-impl Clone for Range {
-    // Port of erts/emulator/beam/beam_ranges.c:137-180 (`erts_end_staging_ranges`), OTP-29.1.1.
-    fn clone(&self) -> Self {
+impl Range {
+    /// Initializes a code range for the staging array.
+    // Port of erts/emulator/beam/beam_ranges.c:156-158,215-218, OTP-29.1.1.
+    pub(crate) const fn new(start: usize, end: usize) -> Self {
         Self {
-            start: self.start,
-            end: AtomicUsize::new(self.end()),
+            start,
+            end: AtomicUsize::new(end),
         }
     }
-}
 
-impl Range {
     /// `RANGE_END(R)`.
     pub(crate) fn end(&self) -> usize {
         self.end.load(Ordering::Relaxed)
@@ -99,23 +98,24 @@ impl FunctionInfo {
 
 /// `erts_update_ranges(code, size)`: adds the module image at `code_hdr` to the staging index.
 // Port of erts/emulator/beam/beam_ranges.c:194-219, OTP-29.1.1.
-pub(crate) fn erts_update_ranges(code_hdr: usize, size: usize) {
-    let indexes = crate::code_ix::existing()
-        .cloned()
-        .unwrap_or_else(|| std::sync::Arc::clone(crate::code_ix::global()));
-    indexes.add_staging_code_range(Range {
-        start: code_hdr,
-        end: AtomicUsize::new(code_hdr + size),
-    });
+pub(crate) fn erts_update_ranges(staging: &crate::code_ix::Staging, code_hdr: usize, size: usize) {
+    staging.add_code_range(Range::new(code_hdr, code_hdr + size));
 }
 
 /// `erts_remove_from_ranges(code)`: ends the range of a purged module at its start.
 // Port of erts/emulator/beam/beam_ranges.c:221-227, OTP-29.1.1.
 pub(crate) fn erts_remove_from_ranges(code_hdr: usize) {
-    let indexes = crate::code_ix::existing()
-        .cloned()
-        .unwrap_or_else(|| std::sync::Arc::clone(crate::code_ix::global()));
-    indexes.remove_code_range(code_hdr);
+    hdr::RANGES
+        .active()
+        .find_range(code_hdr)
+        .expect("range of purged code")
+        .retire();
+}
+
+/// Bytes reserved by the range arrays across all code indexes.
+// Port of erts/emulator/beam/beam_ranges.c:231-234 (erts_ranges_sz), OTP-29.1.1.
+pub(crate) fn erts_ranges_sz() -> usize {
+    hdr::RANGES.size()
 }
 
 impl Range {
@@ -135,18 +135,16 @@ pub(crate) fn erts_lookup_function_info(
     full_info: bool,
 ) -> &mut FunctionInfo {
     let fi = erts_set_current_function(fi, std::ptr::null());
-    crate::code_ix::global().with_active_code_ranges(|ranges| {
-        let Some(rp) = ranges.find_range(pc) else {
-            return;
-        };
-        let code_hdr = rp.start;
-        if let Some((mfa, index)) = hdr::lookup_function(code_hdr, pc) {
-            fi.mfa = mfa;
-            if full_info {
-                lookup_loc(fi, pc, code_hdr, index);
-            }
+    let Some(rp) = hdr::RANGES.active().find_range(pc) else {
+        return fi;
+    };
+    let code_hdr = rp.start;
+    if let Some((mfa, index)) = hdr::lookup_function(code_hdr, pc) {
+        fi.mfa = mfa;
+        if full_info {
+            lookup_loc(fi, pc, code_hdr, index);
         }
-    });
+    }
     fi
 }
 
@@ -230,13 +228,6 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    fn range(start: usize, end: usize) -> Range {
-        Range {
-            start,
-            end: AtomicUsize::new(end),
-        }
-    }
-
     #[test]
     fn native_range_becomes_visible_when_its_code_index_commits() {
         arinsal_difftest::start_test_allocators();
@@ -244,63 +235,70 @@ mod tests {
         let start = 0x2000;
 
         // The initial code-index pair is equal during single-threaded startup.
-        indexes.start_staging().end().commit();
-        let staging = indexes.start_staging();
-        indexes.add_staging_code_range(range(start + 32, start + 48));
-        indexes.add_staging_code_range(range(start, start + 16));
-        indexes.with_active_code_ranges(|ranges| {
-            assert!(ranges.find_range(start).is_none());
-        });
+        indexes.start_staging(0).end().commit();
+        let staging = indexes.start_staging(2);
+        staging.add_code_range(Range::new(start + 32, start + 48));
+        staging.add_code_range(Range::new(start, start + 16));
+        assert!(hdr::RANGES.active().find_range(start).is_none());
 
+        let ended = staging.end();
+        assert!(hdr::RANGES.active().find_range(start).is_none());
+        ended.commit();
+        let ranges = hdr::RANGES.active();
+        similar_asserts::assert_eq!(ranges.find_range(start).map(Range::start), Some(start));
+        similar_asserts::assert_eq!(
+            ranges.find_range(start + 47).map(Range::start),
+            Some(start + 32)
+        );
+        assert!(ranges.find_range(start + 16).is_none());
+
+        let discarded = start + 64;
+        let staging = indexes.start_staging(1);
+        staging.add_code_range(Range::new(discarded, discarded + 16));
+        staging.abort();
+
+        let staged = start + 24;
+        let staging = indexes.start_staging(1);
+        staging.add_code_range(Range::new(staged, staged + 4));
         staging.end().commit();
-        indexes.with_active_code_ranges(|ranges| {
-            similar_asserts::assert_eq!(ranges.find_range(start).map(Range::start), Some(start));
+        let ranges = hdr::RANGES.active();
+        ranges.with(|entries| {
             similar_asserts::assert_eq!(
-                ranges.find_range(start + 47).map(Range::start),
-                Some(start + 32)
+                entries.iter().map(Range::start).collect::<Vec<_>>(),
+                vec![start, staged, start + 32]
             );
-            assert!(ranges.find_range(start + 16).is_none());
         });
+        assert!(ranges.find_range(discarded).is_none());
     }
 
-    // A load can snapshot the active range while purge retires that version. The next load
-    // may then reuse the same executable span; it must replace the retired staging entry.
+    // A new code image can occupy the span of a retired range. End-staging copies only the
+    // live ranges, keeping just the new image at that address.
     #[test]
-    fn purge_reload_replaces_ranges_after_a_staging_snapshot() {
+    fn purge_reload_omits_retired_ranges_at_end_staging() {
         arinsal_difftest::start_test_allocators();
-        // A private instance: the test replaces the whole range table.
         let indexes = Arc::new(crate::code_ix::CodeIndexes::new());
         let (start, end) = (0x1000, 0x1100);
-        let initial = indexes.start_staging();
-        indexes.add_staging_code_range(range(start, end));
+        let initial = indexes.start_staging(1);
+        initial.add_code_range(Range::new(start, end));
         initial.end().commit();
 
         for _ in 0..32 {
             // Starting a code load prepares staging; end-staging copies live active ranges.
-            let staging = indexes.start_staging();
-            indexes.with_active_code_ranges(|ranges| {
-                similar_asserts::assert_eq!(
-                    ranges.find_range(start).map(Range::start),
-                    Some(start)
-                );
-            });
+            let staging = indexes.start_staging(1);
+            similar_asserts::assert_eq!(
+                hdr::RANGES.active().find_range(start).map(Range::start),
+                Some(start)
+            );
             // Purge removes it before executable memory can be returned to the allocator.
-            indexes.remove_code_range(start);
-            indexes.with_active_code_ranges(|ranges| {
-                assert!(ranges.find_range(start).is_none());
-            });
+            erts_remove_from_ranges(start);
+            assert!(hdr::RANGES.active().find_range(start).is_none());
             // The allocator reuses that span for a reload before this staging commit.
-            indexes.add_staging_code_range(range(start, end));
+            staging.add_code_range(Range::new(start, end));
             staging.end().commit();
 
-            indexes.with_active_code_ranges(|ranges| {
-                ranges.with(|entries| {
-                    similar_asserts::assert_eq!(entries.len(), 1);
-                    similar_asserts::assert_eq!(
-                        (entries[0].start(), entries[0].end()),
-                        (start, end)
-                    );
-                })
+            hdr::RANGES.active().with(|entries| {
+                similar_asserts::assert_eq!(entries.len(), 1);
+                similar_asserts::assert_eq!((entries[0].start(), entries[0].end()), (start, end));
             });
         }
     }

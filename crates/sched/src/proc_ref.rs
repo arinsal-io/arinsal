@@ -267,47 +267,6 @@ impl<M: SignalMessage> SignalProbe<M> {
         }
     }
 
-    /// Sets the user priority for the next enqueue and returns the previous priority.
-    // Port of erts/emulator/beam/erl_process.c (erts_set_process_priority on `c_p`),
-    // OTP-29.1.1.
-    ///
-    /// `delayed_qmask` is the `qmask` of the process's `ERTS_PSD_DELAYED_GC_TASK_QS`, which `c_p`
-    /// reads under its main lock, as `erts_set_process_priority` does.
-    pub fn set_user_priority(
-        &self,
-        priority: crate::Priority,
-        delayed_qmask: u8,
-    ) -> crate::Priority {
-        self.field(self.shared)
-            .set_user_priority(priority, delayed_qmask)
-    }
-
-    /// Binds the process to the one-based scheduler `scheduler_id` (zero unbinds) and returns
-    /// the previous binding, and whether the process runs on another scheduler than the new
-    /// binding (the BIF then yields so the process moves).
-    // Port of erts/emulator/beam/bif.c (process_flag_2: am_scheduler, erts_bind_runq_proc /
-    // erts_set_runq_proc, `erts_proc_sched_data(BIF_P)->run_queue`), OTP-29.1.1.
-    pub fn bind_scheduler(&self, scheduler_id: usize) -> (usize, bool) {
-        let shared = self.field(self.shared);
-        // `curr = erts_proc_sched_data(BIF_P)->run_queue`: the running process is on its own
-        // run queue (`p->run_queue`) until erts_set_runq_proc moves it.
-        let curr = shared.get_runq_proc().0;
-        shared.bind_scheduler(scheduler_id, Some(curr))
-    }
-
-    /// Remove sender buffers and publish the private on-heap mode with MSGQ held.
-    // Port of erts/emulator/beam/erl_message.c (erts_change_message_queue_management),
-    // OTP-29.1.1.
-    pub fn set_on_heap_msgq<S: Task>(&self, scheduler: &crate::Scheduler<S>, flags: &mut u32) {
-        use arinsal_term::ErtsSignalPrivQueues as SigQs;
-        let input = self.input();
-        let mut queue = input.erts_proc_lock_msgq();
-        if let Some(args) = input.uninstall_buffers_locked(&mut queue) {
-            scheduler.schedule_later_op_args(args);
-        }
-        *flags = (*flags & !SigQs::FS_OFF_HEAP_MSGQ) | SigQs::FS_ON_HEAP_MSGQ;
-    }
-
     fn field<U>(&self, field: NonNull<U>) -> &U {
         // SAFETY: every pointer of the probe is to a field of the process that holds the probe,
         // which is alive while the probe is reachable through it, or to the progress domain of

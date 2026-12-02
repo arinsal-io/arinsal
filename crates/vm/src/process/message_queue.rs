@@ -41,7 +41,7 @@ pub(crate) type MessageNodePtr =
     std::ptr::NonNull<arinsal_term::message::SignalNode<Event<Message>>>;
 
 /// The term of a message node.
-pub(crate) fn queued_term(node: &MessageNode) -> Term {
+pub(crate) fn queued_term(node: &Event<Message>) -> Term {
     queued(node).term
 }
 
@@ -61,8 +61,10 @@ pub(crate) fn queued_mut(event: &mut Event<Message>) -> &mut Message {
 }
 
 /// A message node outside the queue.
+#[cfg(test)]
 struct QueuedMessage;
 
+#[cfg(test)]
 impl QueuedMessage {
     fn node(term: Term, data: Option<MessageData>, seq_nil: bool) -> MessageNode {
         let mut message = Message::immediate(term);
@@ -182,12 +184,6 @@ impl MessageQueue {
         self.entries.init_in_place();
     }
 
-    /// `erts_msgq_peek_msg`: the message at the save pointer.
-    #[inline(always)]
-    pub(crate) fn peek(&self) -> Option<&Term> {
-        self.entries.peek().map(|entry| &queued(entry).term)
-    }
-
     /// `erts_msgq_set_save_next`.
     #[inline(always)]
     pub(crate) fn set_save_next(&mut self) {
@@ -204,7 +200,8 @@ impl MessageQueue {
         self.entries.is_empty()
     }
 
-    /// Append a process-owned term, such as a locally generated control message.
+    /// Append a process-owned term to the inner queue in a receive test.
+    #[cfg(test)]
     pub(crate) fn push_back(&mut self, term: Term) {
         self.entries
             .push_back(QueuedMessage::node(term, None, false));
@@ -434,16 +431,35 @@ impl MessageQueue {
     /// queue (`remove_innerq_m_sig`) and freed (`erts_cleanup_messages`).
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_prep_msgq_for_inspection),
     // OTP-29.1.1.
-    pub(crate) fn prep_msgq_for_inspection(&mut self, runtime: &Runtime) {
+    pub(crate) fn prep_msgq_for_inspection(
+        &mut self,
+        runtime: &Runtime,
+        self_on_heap: bool,
+    ) -> (raw::MessageInfoArray, usize) {
+        let mut messages = raw::MessageInfoArray::new(self.len());
+        let mut heap_need = 0;
         let mut field = self.entries.first_field();
-        loop {
-            let bad = match self.entries.at_mut(field) {
-                None => break,
-                Some(None) => false,
-                Some(Some(event)) => {
+        while let Some(node) = self.entries.node_at(field) {
+            let bad = match MessageNode::value_mut_of(node) {
+                None => false,
+                Some(event) => {
                     let message = queued_mut(event);
-                    message.is_external()
+                    if message.is_external()
                         && !super::message::erts_proc_sig_decode_dist(Some(runtime), message, true)
+                    {
+                        true
+                    } else {
+                        let term = message.term;
+                        let size =
+                            if term.is_pointer() && (!self_on_heap || message.data_attached()) {
+                                arinsal_term::size_object(term)
+                            } else {
+                                0
+                            };
+                        heap_need += size;
+                        messages.push(node, size);
+                        false
+                    }
                 }
             };
             if bad {
@@ -455,14 +471,7 @@ impl MessageQueue {
                 None => break,
             }
         }
-    }
-
-    /// Terms in arrival order after `erts_proc_sig_prep_msgq_for_inspection`.
-    pub(crate) fn terms_for_inspection(&self) -> Vec<Term> {
-        self.entries
-            .iter()
-            .map(|entry| queued(entry).term)
-            .collect()
+        (messages, heap_need)
     }
 }
 

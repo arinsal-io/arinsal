@@ -119,10 +119,7 @@ fn report_max_heap(process: &mut Process, limit: MaxHeap, used: u64, gc_info: Te
         format.push_str("on node ~p");
     }
     format.push_str("~n     Context:            maximum heap size reached~n     Max Heap Size:      ~p~n     Total Heap Size:    ~p~n     Kill:               ~p~n     Error Logger:       ~p~n     Message Queue Len:  ~p~n     GC Info:            ~p~n     Stacktrace:         ~p~n");
-    let group_leader = process
-        .group_leader
-        .and_then(Pid::to_term)
-        .unwrap_or(Term::NIL);
+    let group_leader = process.heap.abi.group_leader;
     let bool_atom = |on: bool| {
         Term::atom(if on {
             arinsal_term::atoms::TRUE

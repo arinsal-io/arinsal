@@ -376,6 +376,10 @@ pub struct EmulatorFlags {
     pub process_limit: Option<Limit>,
     /// `+Q`.
     pub port_limit: Option<Limit>,
+    /// `+n s`: scheduled port operations return a reply reference.
+    pub port_synchronous_ops: bool,
+    /// `+n a`: force port operations to run as port tasks.
+    pub port_schedule_all_ops: bool,
     /// `+t`.
     pub atom_limit: Option<u64>,
     /// `+T`: the modified timing profile, `0..=9`.
@@ -1383,6 +1387,15 @@ fn parse_emulator_flag(
         }
     };
     match name {
+        // Port of erts/emulator/beam/erl_init.c (erl_start, -n), OTP-29.1.1.
+        "+n" => {
+            let mode = value(true, &mut consumed)?.unwrap();
+            if !matches!(mode.as_str(), "s" | "a" | "d") {
+                return Err(invalid(token, &mode));
+            }
+            out.port_synchronous_ops = mode == "s";
+            out.port_schedule_all_ops = mode == "a";
+        }
         // Port of erts/emulator/beam/erl_init.c:1935-2038 (scheduler option parsing), OTP-29.1.1.
         "+scl" | "+sub" | "+spp" => {
             let v = value(true, &mut consumed)?.unwrap();
@@ -1905,7 +1918,6 @@ fn ignored_kind(name: &str) -> Option<bool> {
         "+A",
         "+e",
         "+i",
-        "+n",
         "+T",
         "+R",
         "+W",

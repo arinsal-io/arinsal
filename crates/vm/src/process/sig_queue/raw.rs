@@ -149,15 +149,10 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     crate::port::owner_exit(runtime, ctx.pid(), noproc, &[port])
                 }
                 Payload::Signal(Signal::ProcessInfo(request)) => {
-                    crate::signals::reply_request_failure(ctx, request.requester, request.id);
+                    crate::signals::reply_request_failure(ctx, &request);
                 }
                 Payload::Signal(Signal::GroupLeader(request)) => {
-                    crate::signals::group_leader_reply(
-                        runtime,
-                        request.requester,
-                        request.id,
-                        false,
-                    );
+                    crate::signals::handle_group_leader(&mut *c_p, ctx, request);
                 }
                 Payload::Signal(Signal::Rpc(request)) => {
                     cnt += (*c_p).handle_rpc(ctx, *request, cnt, limit, &mut yield_);
@@ -283,16 +278,9 @@ pub(crate) unsafe fn handle_cont_signals(
                     0
                 }
                 sigtag::OP_PROCESS_INFO => {
-                    let event = (*c_p)
-                        .inbox
-                        .entries
-                        .at(next)
-                        .flatten()
-                        .expect("queued process info");
-                    let Payload::Signal(Signal::ProcessInfo(request)) = &event.payload else {
-                        unreachable!("process info signal");
-                    };
-                    if request.flags & crate::natives::proc::ERTS_PI_FLAG_NEED_MSGQ != 0 {
+                    // SAFETY: this live node is the ErtsProcessInfoSig selected by its tag.
+                    let flags = arinsal_sched::ProcessInfoRequest::queued_flags(signal);
+                    if flags & crate::natives::proc::ERTS_PI_FLAG_NEED_MSGQ != 0 {
                         sig_cont(c_p).splice_to_inner(None);
                         if tracing == Some(next) {
                             tracing = Some(cont);
@@ -478,6 +466,75 @@ pub(crate) unsafe fn handle_cont_signals(
                         break;
                     }
                     cost
+                }
+                sigtag::OP_PERSISTENT_MON_MSG => {
+                    // Port of erts/emulator/beam/erl_proc_sig_queue.c:5170,6516
+                    // (handle_persistent_mon_msg, ERTS_SIG_Q_OP_PERSISTENT_MON_MSG).
+                    let (term, count) = (*c_p).inbox.entries.with_signal_at(next, |event, _| {
+                        let Payload::Signal(Signal::PersistentMonitorMessage { key, message }) =
+                            event.payload
+                        else {
+                            unreachable!("persistent monitor message");
+                        };
+                        let count = (*c_p)
+                            .monitors
+                            .get(key)
+                            .map_or(0, |mon| mon.nodes_monitor_count());
+                        if count != 0 {
+                            event.payload = Payload::Message(
+                                Message::combined_message(message),
+                                Term::atom(arinsal_term::atoms::SYSTEM),
+                            );
+                        }
+                        (message, count)
+                    });
+                    if count == 0 {
+                        drop(sig_cont(c_p).remove_nm_sig(signal, None));
+                        2
+                    } else {
+                        let traced = tracing.is_some();
+                        sig_cont(c_p).convert_prepared_sig_to_msg(signal, traced);
+                        let field = (*c_p)
+                            .inbox
+                            .entries
+                            .next_of(next)
+                            .expect("converted message");
+                        let words = arinsal_term::size_object(term);
+                        let state = ctx.proc_state().load(Ordering::Relaxed);
+                        let from = Term::atom(arinsal_term::atoms::SYSTEM);
+                        for _ in 1..count {
+                            let copy = |heap: &mut arinsal_term::message::FragmentMut<'_>| {
+                                arinsal_term::copy_struct(term, heap, words)
+                                    .expect("monitor message size")
+                            };
+                            let node = if super::super::erts_try_alloc_message_on_heap(
+                                &*c_p, state, words,
+                            ) {
+                                let mut heap = arinsal_term::ProcessHeapHandle(&mut (*c_p).heap);
+                                let message = arinsal_term::copy_struct(term, &mut heap, words)
+                                    .expect("monitor message size");
+                                arinsal_sched::plain_message_node(from, Message::immediate(message))
+                            } else {
+                                Message::alloc_message_fragment(
+                                    from,
+                                    words,
+                                    state & psflg::OFF_HEAP_MSGQ != 0,
+                                    copy,
+                                )
+                            };
+                            sig_cont(c_p).insert_converted_message(field, node, traced);
+                        }
+                        if !traced {
+                            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
+                                &mut (*c_p).psd,
+                                &mut (*c_p).inbox,
+                                (*c_p).runtime,
+                                (*c_p).heap.abi.self_pid,
+                            );
+                        }
+                        Process::erts_proc_notify_new_message(ctx);
+                        1
+                    }
                 }
                 sigtag::OP_NIF_SELECT => {
                     // erl_proc_sig_queue.c:6949-6968 (OP_NIF_SELECT).

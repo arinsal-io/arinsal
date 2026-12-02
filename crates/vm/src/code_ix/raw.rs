@@ -4,12 +4,85 @@
 //! erl_process.c (`erts_schedule_thr_prgr_later_cleanup_op`), OTP-29.1.1.
 
 use std::cell::UnsafeCell;
+use std::mem::size_of;
+use std::ptr::{self, NonNull};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_sched::{ErtsThrPrgrLaterOp, Scheduler};
 
 use crate::{Process, beam_ranges::Range};
+
+// Port of erts/emulator/beam/code_ix.c:52-79 (code_permission_queue_item), OTP-29.1.1.
+struct CodePermissionQueueItem {
+    waiter: super::CodePermissionWaiter,
+    next: *mut Self,
+}
+
+#[derive(Default)]
+pub(super) struct CodePermissionQueue {
+    first: *mut CodePermissionQueueItem,
+    last: *mut CodePermissionQueueItem,
+}
+
+// SAFETY: the queue owns the boxes and is touched only under the permission mutex.
+unsafe impl Send for CodePermissionQueue {}
+
+impl CodePermissionQueue {
+    pub(super) fn push(&mut self, waiter: super::CodePermissionWaiter) {
+        let item = Box::into_raw(Box::new(CodePermissionQueueItem {
+            waiter,
+            next: std::ptr::null_mut(),
+        }));
+        if self.last.is_null() {
+            self.first = item;
+        } else {
+            // SAFETY: last points to the final node owned by this locked queue.
+            unsafe { (*self.last).next = item };
+        }
+        self.last = item;
+    }
+
+    pub(super) fn pop(&mut self) -> Option<super::CodePermissionWaiter> {
+        if self.first.is_null() {
+            return None;
+        }
+        // SAFETY: first is an owned Box pointer and this queue removes it exactly once.
+        let item = unsafe { Box::from_raw(self.first) };
+        self.first = item.next;
+        if self.first.is_null() {
+            self.last = std::ptr::null_mut();
+        }
+        Some(item.waiter)
+    }
+}
+
+impl Drop for CodePermissionQueue {
+    fn drop(&mut self) {
+        while self.pop().is_some() {}
+    }
+}
+
+impl super::CodeIndexes {
+    /// Save the reference taken by the stager, until the publication callback.
+    // Port of erts/emulator/beam/beam_bif_load.c:550-562 (staging_epilogue), OTP-29.1.1.
+    pub(crate) fn save_stager(&self, stager: arinsal_sched::ProcRef<Process>) {
+        debug_assert!(self.commit_stager.load(Ordering::Relaxed).is_null());
+        self.commit_stager
+            .store(stager.into_raw(), Ordering::Relaxed);
+    }
+
+    /// Take the stager's reference back before releasing the load permissions.
+    // Port of erts/emulator/beam/beam_bif_load.c:301-320 (commit_code_ix), OTP-29.1.1.
+    pub(crate) fn take_stager(&self) -> arinsal_sched::ProcRef<Process> {
+        let stager = self
+            .commit_stager
+            .swap(std::ptr::null_mut(), Ordering::Relaxed);
+        // SAFETY: save_stager retained this Process and only the publication callback takes it.
+        unsafe { arinsal_sched::ProcRef::from_raw(stager) }
+    }
+}
 
 // SAFETY: erts treats `ErtsCodeBarrier` as a plain C struct. The later-op node is enqueued
 // only while the code-modification permission (or the NIF load) serializes reuse of the same
@@ -60,56 +133,196 @@ impl Drop for RetireOp {
     }
 }
 
-/// The mutable `Range*` array of one code index (`r[code_ix].modules`).
-// Port of erts/emulator/beam/beam_ranges.c (`struct ranges`), OTP-29.1.1.
+/// Range arrays of all code indexes and the staging writer's cursor.
+// Port of erts/emulator/beam/beam_ranges.c (`r`, `mem_used`, `write_ptr`), OTP-29.1.1.
 pub(crate) struct CodeRanges {
-    entries: UnsafeCell<Vec<Range>>,
+    slots: [CodeRangeSlot; super::ERTS_NUM_CODE_IX],
+    mem_used: AtomicUsize,
+    write_ptr: UnsafeCell<*mut Range>,
+}
+
+// SAFETY: the code staging permission serializes structural writes. Readers use only the
+// active slot, until a thread-progress point. Startup before the first rotation is single-threaded.
+unsafe impl Sync for CodeRanges {}
+
+/// Statically owned module ranges, selected by the active code index.
+// Port of erts/emulator/beam/beam_ranges.c:59-61 (r, mem_used, write_ptr), OTP-29.1.1.
+pub(crate) static RANGES: CodeRanges = CodeRanges::new();
+
+/// The mutable `Range*` array of one code index (`r[code_ix]`).
+// Port of erts/emulator/beam/beam_ranges.c (`struct ranges`), OTP-29.1.1.
+#[repr(C)]
+pub(crate) struct CodeRangeSlot {
+    modules: UnsafeCell<RangeArray>,
     mid: AtomicPtr<Range>,
 }
 
+#[repr(C)]
+struct RangeArray {
+    base: *mut Range,
+    n: usize,
+    allocated: usize,
+}
+
 impl CodeRanges {
-    /// Creates an empty range array with capacity for active entries.
-    pub(crate) fn new(capacity: usize) -> Self {
+    /// Initializes the per-index arrays before loading preloaded modules.
+    // Port of erts/emulator/beam/beam_ranges.c:98-114 (erts_init_ranges), OTP-29.1.1.
+    const fn new() -> Self {
         Self {
-            entries: UnsafeCell::new(Vec::with_capacity(capacity)),
-            mid: AtomicPtr::new(std::ptr::null_mut()),
+            slots: [const {
+                CodeRangeSlot {
+                    modules: UnsafeCell::new(RangeArray {
+                        base: ptr::null_mut(),
+                        n: 0,
+                        allocated: 0,
+                    }),
+                    mid: AtomicPtr::new(ptr::null_mut()),
+                }
+            }; super::ERTS_NUM_CODE_IX],
+            mem_used: AtomicUsize::new(0),
+            write_ptr: UnsafeCell::new(ptr::null_mut()),
         }
     }
 
-    /// Borrows the active array for a lock-free range lookup.
+    /// The published range array. The borrow must end before a thread-progress point.
+    // Port of erts/emulator/beam/beam_ranges.c:307-327 (find_range), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn active(&self) -> &CodeRangeSlot {
+        let index = super::erts_active_code_ix();
+        // SAFETY: the initial index and each index published by commit are in bounds.
+        unsafe { self.slots.get_unchecked(index) }
+    }
+
+    /// Reserved bytes across the indexes, as reported by the allocator statistics BIFs.
+    // Port of erts/emulator/beam/beam_ranges.c:231-234 (erts_ranges_sz), OTP-29.1.1.
+    pub(crate) fn size(&self) -> usize {
+        self.mem_used.load(Ordering::Relaxed) * size_of::<Range>()
+    }
+
+    /// Reclaims the staging slot's previous allocation and allocates its new range array.
+    // Port of erts/emulator/beam/beam_ranges.c:118-134 (erts_start_staging_ranges), OTP-29.1.1.
+    pub(super) fn start_staging(&self, active: usize, staging: usize, num_new: usize) {
+        debug_assert_ne!(active, staging);
+        // SAFETY: the contiguous slots have distinct indices. The staging permission grants
+        // exclusive access to the cursor and destination. The preceding code barrier completed
+        // thread progress for readers of the destination's last active generation.
+        unsafe {
+            let src = &*self.slots[active].modules.get();
+            let dst = &mut *self.slots[staging].modules.get();
+            if let Some(base) = NonNull::new(dst.base) {
+                self.mem_used.fetch_sub(dst.allocated, Ordering::Relaxed);
+                erts_free(ErtsAlcType::MODULE_REFS, base.cast());
+            }
+            dst.allocated = src.n + num_new;
+            self.mem_used.fetch_add(dst.allocated, Ordering::Relaxed);
+            dst.base = alloc_ranges(dst.allocated);
+            *self.write_ptr.get() = dst.base;
+        }
+    }
+
+    /// Writes the next range using the capacity reserved by start-staging or preloading.
+    // Port of erts/emulator/beam/beam_ranges.c:194-219 (erts_update_ranges), OTP-29.1.1.
+    pub(super) fn push_staging(&self, staging: usize, preloading: bool, range: Range) {
+        // SAFETY: this is the staging writer, or the sole startup thread. start_staging or
+        // the first preloaded module allocated at least one slot for each new module.
+        unsafe {
+            let dst = &mut *self.slots[staging].modules.get();
+            let cursor = &mut *self.write_ptr.get();
+            if preloading && dst.base.is_null() {
+                dst.allocated = 128;
+                self.mem_used.fetch_add(dst.allocated, Ordering::Relaxed);
+                dst.base = alloc_ranges(dst.allocated);
+                *cursor = dst.base;
+            }
+            debug_assert!(!dst.base.is_null() && *cursor < dst.base.add(dst.allocated));
+            cursor.write(range);
+            *cursor = cursor.add(1);
+        }
+    }
+
+    /// Copies the live active ranges, orders the array and sets its initial search midpoint.
+    // Port of erts/emulator/beam/beam_ranges.c:137-180 (erts_end_staging_ranges), OTP-29.1.1.
+    pub(super) fn end_staging(&self, active: usize, staging: usize) {
+        let slot = &self.slots[staging];
+        // SAFETY: the staging writer owns the destination allocation and cursor. The source
+        // has `n` initialized entries. At startup both indices are equal and the source count
+        // is zero, so the destination is never simultaneously read through the source pointer.
+        unsafe {
+            let src = self.slots[active].modules.get();
+            let (src_base, src_n) = ((*src).base, (*src).n);
+            let dst = &mut *slot.modules.get();
+            let cursor = &mut *self.write_ptr.get();
+            let base = dst.base;
+            let num_inserted = cursor.offset_from_unsigned(base);
+            for index in 0..src_n {
+                let range = &*src_base.add(index);
+                if range.start() < range.end() {
+                    cursor.write(Range::new(range.start(), range.end()));
+                    *cursor = cursor.add(1);
+                }
+            }
+            dst.n = cursor.offset_from_unsigned(base);
+            if num_inserted > 1 {
+                libc::qsort(base.cast(), dst.n, size_of::<Range>(), Some(range_compare));
+            } else if num_inserted == 1 {
+                let first = base.read();
+                let mut dest = base;
+                let mut next = dest.add(1);
+                while next < *cursor && first.start() > (*next).start() {
+                    dest.write(next.read());
+                    dest = next;
+                    next = next.add(1);
+                }
+                dest.write(first);
+            }
+            slot.mid
+                .store(base.wrapping_add(dst.n / 2), Ordering::Relaxed);
+        }
+    }
+}
+
+// Port of erts/emulator/beam/beam_ranges.c:129-134 (erts_start_staging_ranges), OTP-29.1.1.
+fn alloc_ranges(count: usize) -> *mut Range {
+    let bytes = count * size_of::<Range>();
+    erts_alloc_fnf(ErtsAlcType::MODULE_REFS, bytes)
+        .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::MODULE_REFS, bytes))
+        .cast::<Range>()
+        .as_ptr()
+}
+
+// Port of erts/emulator/beam/beam_ranges.c:86-95 (rangecompare), OTP-29.1.1.
+extern "C" fn range_compare(a: *const libc::c_void, b: *const libc::c_void) -> libc::c_int {
+    // SAFETY: qsort calls this with two aligned, initialized Range entries.
+    unsafe {
+        (*a.cast::<Range>())
+            .start()
+            .cmp(&(*b.cast::<Range>()).start()) as libc::c_int
+    }
+}
+
+impl CodeRangeSlot {
+    /// Borrows the initialized ranges for inspecting the order of the published array.
+    #[cfg(test)]
     pub(crate) fn with<R>(&self, read: impl FnOnce(&[Range]) -> R) -> R {
-        // SAFETY: active-index readers only borrow this array. Structural writes target the
-        // inactive staging index; when active and staging coincide, code loading is single-
-        // threaded boot work. Purge changes only each range's atomic end.
-        read(unsafe { &*self.entries.get() })
-    }
-
-    /// Mutates the staging array while code modification owns its staging permission.
-    pub(crate) fn with_staging_mut<R>(&self, change: impl FnOnce(&mut Vec<Range>) -> R) -> R {
-        // SAFETY: CodeIndexes calls this only while holding code modification permission; the
-        // staging index has no readers. The active/staging-equal startup path is single-threaded.
-        change(unsafe { &mut *self.entries.get() })
-    }
-
-    /// Set the cached search start before the sorted staging array becomes active.
-    // Port of erts/emulator/beam/beam_ranges.c:169-174 (erts_end_staging_ranges), OTP-29.1.1.
-    pub(crate) fn set_midpoint(&self) {
-        self.with(|entries| {
-            let mid = entries.as_ptr().wrapping_add(entries.len() / 2);
-            self.mid.store(mid.cast_mut(), Ordering::Relaxed);
-        });
+        // SAFETY: the active array stays published until this reader reaches a progress point.
+        // An empty array before the first rotation can have a null base.
+        unsafe {
+            let modules = &*self.modules.get();
+            let base = NonNull::new(modules.base).unwrap_or_else(NonNull::dangling);
+            read(std::slice::from_raw_parts(base.as_ptr(), modules.n))
+        }
     }
 
     /// Find a PC in the sorted module array using its last successful midpoint.
     // Port of erts/emulator/beam/beam_ranges.c:307-327 (find_range), OTP-29.1.1.
     #[inline(always)]
     pub(crate) fn find_range(&self, pc: usize) -> Option<&Range> {
-        // SAFETY: this is the published array borrowed under the same contract as `with`.
-        // Its midpoint is initialized before publication and only updated with hits in this array.
+        // SAFETY: the published array stays alive until this reader reaches a progress point.
+        // Its midpoint is initialized before publication and only updated with hits in the array.
         unsafe {
-            let entries = &*self.entries.get();
-            let mut low = entries.as_ptr();
-            let mut high = low.add(entries.len());
+            let modules = &*self.modules.get();
+            let mut low = modules.base.cast_const();
+            let mut high = low.wrapping_add(modules.n);
             let mut mid = self.mid.load(Ordering::Relaxed).cast_const();
             while low < high {
                 let range = &*mid;
@@ -127,10 +340,6 @@ impl CodeRanges {
         None
     }
 }
-
-// SAFETY: CodeRanges is shared through code-index slots; its methods separate active reads from
-// exclusive staging writes, with the sole active/staging overlap confined to single-threaded boot.
-unsafe impl Sync for CodeRanges {}
 
 /// An immutable `Arc` value published through one atomic code-index slot.
 pub(crate) struct RawSlot<T> {
@@ -266,82 +475,52 @@ fn schedule_code_barrier_later_op(barrier: &super::ErtsCodeBarrier) {
 }
 
 /// Port of erts/emulator/beam/code_ix.c:547 (`issue_instruction_barrier`), OTP-29.1.1.
-fn issue_instruction_barrier(barrier: *mut super::ErtsCodeBarrier) {
+fn issue_instruction_barrier(barrier: &super::ErtsCodeBarrier) {
     arinsal_sched::erts_thr_instruction_barrier();
-    debug_assert!(!barrier.is_null());
-    // SAFETY: `barrier` is the live `ErtsCodeBarrier` of this code-mod permission / NIF load;
-    // `pending_schedulers` is the erts refc of remaining managed threads including this one.
-    let pending = unsafe { &*barrier }
-        .pending_schedulers
-        .fetch_sub(1, Ordering::AcqRel)
-        - 1;
+    let pending = barrier.pending_schedulers.fetch_sub(1, Ordering::AcqRel) - 1;
     if pending == 0 {
-        // SAFETY: last decrement; this thread schedules the later op as erts does.
-        schedule_code_barrier_later_op(unsafe { &*barrier });
+        schedule_code_barrier_later_op(barrier);
     }
 }
 
 fn issue_instruction_barrier_addr(barrier_addr: usize) {
-    issue_instruction_barrier(barrier_addr as *mut super::ErtsCodeBarrier);
+    // SAFETY: the owner keeps the barrier alive until the later op runs, after every
+    // instruction-barrier request has completed.
+    issue_instruction_barrier(unsafe { &*(barrier_addr as *const super::ErtsCodeBarrier) });
 }
 
 /// Port of erts/emulator/beam/code_ix.c:564 (`erts_schedule_code_barrier_cleanup`), OTP-29.1.1.
-pub(super) fn erts_schedule_code_barrier_cleanup_on_scheduler(
-    scheduler: &arinsal_sched::Scheduler<crate::Process>,
+pub(super) fn erts_schedule_code_barrier_cleanup(
     barrier: &super::ErtsCodeBarrier,
     later_function: fn(*mut ()),
     later_data: *mut (),
     size: usize,
 ) {
-    fill_code_barrier(barrier, later_function, later_data, size);
-    let no_schedulers = scheduler.scheduler_count() as i32;
-    barrier
-        .pending_schedulers
-        .store(no_schedulers, Ordering::Release);
-    let barrier_addr = barrier as *const super::ErtsCodeBarrier as usize;
-    scheduler.erts_schedule_multi_misc_aux_work_tids(
-        true,
-        1,
-        scheduler.scheduler_count(),
-        move || issue_instruction_barrier_addr(barrier_addr),
-    );
-    issue_instruction_barrier_addr(barrier_addr);
-}
-
-/// [`erts_schedule_code_barrier_cleanup_on_scheduler`] from `RunCtx`.
-pub(super) fn erts_schedule_code_barrier_cleanup_from_ctx(
-    ctx: &mut arinsal_sched::RunCtx<'_, crate::Process>,
-    barrier: &super::ErtsCodeBarrier,
-    later_function: fn(*mut ()),
-    later_data: *mut (),
-    size: usize,
-) {
-    fill_code_barrier(barrier, later_function, later_data, size);
-    let no_schedulers = ctx.esdp().scheduler_count();
-    barrier
-        .pending_schedulers
-        .store(no_schedulers as i32, Ordering::Release);
-    let barrier_addr = barrier as *const super::ErtsCodeBarrier as usize;
-    ctx.erts_schedule_multi_misc_aux_work_tids(true, 1, no_schedulers, move || {
-        issue_instruction_barrier_addr(barrier_addr)
-    });
-    issue_instruction_barrier_addr(barrier_addr);
-}
-
-fn fill_code_barrier(
-    barrier: &super::ErtsCodeBarrier,
-    later_function: fn(*mut ()),
-    later_data: *mut (),
-    size: usize,
-) {
-    let ptr = barrier as *const super::ErtsCodeBarrier as *mut super::ErtsCodeBarrier;
-    // SAFETY: the caller owns `barrier` for the duration of this later op; erts writes the
-    // same fields from `erts_schedule_code_barrier_cleanup` before enqueue.
+    // SAFETY: the caller owns this barrier until the later op runs. The request to each
+    // scheduler publishes these arguments, and the final acknowledgement reads them.
     unsafe {
-        (*ptr).later_function = Some(later_function);
-        (*ptr).later_data = later_data;
-        (*ptr).size = size;
+        *barrier.args.get() = super::CodeBarrierArgs {
+            size,
+            later_function: Some(later_function),
+            later_data,
+        };
     }
+    arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
+        let no_schedulers = esdp.scheduler_count();
+        barrier
+            .pending_schedulers
+            .store(no_schedulers as i32, Ordering::Release);
+        let barrier_addr = barrier as *const super::ErtsCodeBarrier as usize;
+        arinsal_sched::erts_schedule_multi_misc_aux_work_tids(
+            esdp,
+            true,
+            1,
+            no_schedulers,
+            move || issue_instruction_barrier_addr(barrier_addr),
+        );
+    })
+    .expect("code barriers are scheduled on a normal scheduler");
+    issue_instruction_barrier(barrier);
 }
 
 fn barrier_enqueue_args(
@@ -352,13 +531,14 @@ fn barrier_enqueue_args(
     *mut arinsal_sched::ErtsThrPrgrLaterOp,
     usize,
 ) {
+    // SAFETY: the final acknowledgement owns these published arguments until it queues
+    // the later op. Its owner cannot reuse the barrier before that callback.
+    let args = unsafe { &*barrier.args.get() };
     (
-        barrier
-            .later_function
-            .expect("fill_code_barrier stored later_function"),
-        barrier.later_data,
+        args.later_function.expect("the barrier has a callback"),
+        args.later_data,
         barrier.later_op.as_list_node(),
-        barrier.size,
+        args.size,
     )
 }
 
