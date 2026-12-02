@@ -49,7 +49,7 @@ impl Task for Probe {
                 }
             }
             {
-                ctx.erts_proc_exit_free(this);
+                ctx.erts_proc_exit_free(&mut 0);
             }
         })
     }

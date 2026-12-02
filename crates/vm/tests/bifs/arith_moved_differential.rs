@@ -6,7 +6,7 @@ const MODULE: &str = "arith_moved_differential";
 const SOURCE: &str = r#"
 -module(arith_moved_differential).
 -export([run/0, large_integer_text/0, overflow/0, static_div/2,
-         binary_integer_inputs/0, list_integer_inputs/0]).
+         binary_integer_inputs/0, list_integer_inputs/0, bignum_multiplication/0]).
 
 top([{M, F, Args, Location} | _]) ->
     {M, F, frame_arity(Args), proplists:get_value(error_info, Location)};
@@ -72,6 +72,32 @@ overflow() ->
      static_attempt(fun() -> Huge + Huge end)].
 
 static_div(A, B) -> static_attempt(fun() -> A / B end).
+
+bignum_multiplication() ->
+    S0 = rand:seed_s(exsss, {3049, 6143, 9127}),
+    {RandomSizes, S1} = lists:mapfoldl(fun(_, State0) ->
+        {NX, State1} = rand:uniform_s(128, State0),
+        {NY, State2} = rand:uniform_s(128, State1),
+        {{NX, NY}, State2}
+    end, S0, lists:seq(1, 12)),
+    Edges = [{1, 1}, {1, 9}, {4, 3}, {15, 15}, {16, 15}, {16, 16}, {17, 16},
+             {17, 17}, {32, 16}, {40, 16}, {65, 33}, {96, 95}],
+    {Results, _} = lists:mapfoldl(fun multiplication_case/2, S1, Edges ++ RandomSizes),
+    Sparse = (1 bsl 1024) + (2 bsl 192) + (1 bsl 64),
+    Results ++ [square(Sparse), square(-Sparse),
+                [products(Sparse, Small) || Small <- [-3, -2, -1, 0, 1, 2, 3]],
+                [products(Small, Sparse) || Small <- [-3, -2, -1, 0, 1, 2, 3]]].
+
+multiplication_case({NX, NY}, S0) ->
+    {XBytes, S1} = rand:bytes_s(NX * 8, S0),
+    {YBytes, S2} = rand:bytes_s(NY * 8, S1),
+    X = binary:decode_unsigned(XBytes, little) bor (1 bsl (NX * 64 - 4)),
+    Y = binary:decode_unsigned(YBytes, little) bor (1 bsl (NY * 64 - 4)),
+    {[square(X), square(-X), products(X, -Y), products(-Y, X), products(-X, -Y)], S2}.
+
+square(X) -> X * X.
+
+products(X, Y) -> {X * Y, attempt(erlang, '*', [X, Y])}.
 
 large_integer_text() ->
     Big = (1 bsl 511) + 16#deadbeef,
@@ -154,6 +180,11 @@ fn compare(function: &str) {
 #[test]
 fn arithmetic_exports_match_otp_values_and_error_info() {
     compare("run");
+}
+
+#[test]
+fn bignum_multiplication_matches_otp_for_random_digits_and_signs() {
+    compare("bignum_multiplication");
 }
 
 #[test]

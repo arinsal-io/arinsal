@@ -1168,7 +1168,7 @@ pub(crate) extern "C" fn ets_safe_fixtable_2(
                     if x[1] != Term::atom(atoms::FALSE) {
                         return Err(EtsError::BadArg);
                     }
-                    ets::with_current_fixed_tables(process, |process_fixations, _| {
+                    ets::with_current_fixed_tables(&process.psd, |process_fixations| {
                         ets::unfix_table_locked(table, caller, process_fixations)
                     })
                 },

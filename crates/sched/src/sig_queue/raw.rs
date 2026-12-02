@@ -7,7 +7,22 @@ use std::ptr::NonNull;
 
 use arinsal_term::ErtsSignalPrivQueues;
 
-use super::{OwnedSignal, RecvMarker, SignalHost, SignalNode};
+use super::{OwnedSignal, RecvMarker, SigCont, SigContToken, SignalHost, SignalNode};
+
+impl<'a, T: SignalHost> SigCont<'a, T> {
+    /// Project the middle queue from the live `c_p->sig_qs` address.
+    ///
+    /// # Safety
+    /// `qs` must point to a live private signal queue, and `token` must be its MAIN-owned
+    /// middle-queue token. The middle queue must stay accessible and exclusively borrowed
+    /// for the lifetime of the token borrow.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_incoming), OTP-29.1.1.
+    #[inline(always)]
+    pub unsafe fn from_raw(qs: *mut ErtsSignalPrivQueues, token: &'a mut SigContToken) -> Self {
+        // SAFETY: the live `c_p->sig_qs` field address cannot be null.
+        Self::from_bound(unsafe { NonNull::new_unchecked(qs) }, token)
+    }
+}
 
 /// The signal-owned allocation of `ErtsYieldAdjMsgQ`.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (create_yield_adj_msgq_data,
@@ -219,6 +234,22 @@ pub(super) fn set_marker_prev_next<T: SignalHost>(
     if let Some(mut marker) = node.and_then(RecvMarker::of) {
         // SAFETY: this marker has just been linked at field and is exclusively queue-owned.
         unsafe { marker.as_mut().prev_next = field };
+    }
+}
+
+impl<T: SignalHost> RecvMarker<T> {
+    /// Repair a successor receive marker's `prev_next` after unlinking a message.
+    ///
+    /// # Safety
+    ///
+    /// The caller holds MAIN and has just linked this live node at `field`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.h:2378-2379, OTP-29.1.1.
+    #[inline(always)]
+    pub unsafe fn set_prev_next_at(
+        node: NonNull<SignalNode<T>>,
+        field: *mut Option<NonNull<SignalNode<T>>>,
+    ) {
+        set_marker_prev_next(Some(node), field);
     }
 }
 

@@ -304,6 +304,7 @@ fn differential_200_000() {
 
 #[test]
 fn all_base_round_trips() {
+    arinsal_difftest::start_test_allocators();
     let mut heap = VecHeap::new();
     for base in 2..=36 {
         let base = Term::small(base).unwrap();

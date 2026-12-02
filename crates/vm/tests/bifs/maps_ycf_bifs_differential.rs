@@ -14,11 +14,18 @@ r(F) -> try F() catch C:R -> {C, R} end.
 
 cases() ->
     Kv = fun(N) -> [{I, I * 10} || I <- lists:seq(1, N)] end,
+    Key = fun(I) -> case I rem 3 of 0 -> {I}; 1 -> I; 2 -> float(I) end end,
+    WithDuplicate = fun(N) ->
+        Pairs = [{Key(I), I} || I <- lists:seq(N, 1, -1)],
+        Map = maps:from_list(Pairs ++ [{Key(3), last}]),
+        {Map, lists:sort(maps:to_list(Map))}
+    end,
     Big = maps:from_list(Kv(100000)),
     [r(F) || F <- [
         fun() -> maps:from_list([]) end,
         fun() -> maps:from_list(Kv(32)) end,
         fun() -> maps:from_list(Kv(33)) end,
+        fun() -> [WithDuplicate(N) || N <- [30, 31, 32, 33]] end,
         fun() -> maps:from_list([{a, 1}, {a, 2}, {b, 3}]) end,
         fun() -> maps:from_list([{I rem 40, I} || I <- lists:seq(1, 1000)]) end,
         fun() -> map_size(maps:from_list(Kv(100000))) end,
@@ -76,7 +83,7 @@ fn ycf_map_bifs_match_otp() {
     else {
         panic!("cases/0 did not return a list: {actual:?}");
     };
-    assert_eq!(want.len(), got.len());
+    similar_asserts::assert_eq!(want.len(), got.len());
     let mismatches: Vec<String> = want
         .iter()
         .zip(got)

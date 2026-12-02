@@ -260,8 +260,11 @@ pub(crate) fn resume_remote(process: &mut Process, me: Pid, target: Pid) -> Opti
 
 /// Handle the target half of an exiting suspendee.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_MONITOR_DOWN), OTP-29.1.1.
-pub(crate) fn suspendee_down(process: &mut Process, target: ProcessMonitor) {
-    if let Some(origin) = process.monitors.remove_suspend_origin_of(&target) {
+pub(crate) fn suspendee_down(
+    monitors: &mut crate::proc_create::MonitorTree,
+    target: ProcessMonitor,
+) {
+    if let Some(origin) = monitors.remove_suspend_origin_of(&target) {
         ProcessMonitor::release_both(origin, target);
     }
 }

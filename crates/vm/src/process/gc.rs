@@ -81,23 +81,6 @@ impl Process {
         crate::trace::emit_process(self, pid, crate::trace::GC, tag, &[info]);
     }
 
-    /// Collect live registers together with only on-heap mailbox message roots.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:8257 (message queue GC scan), OTP-29.1.1.
-    /// A collection of a process that is not running Erlang code: its roots are the saved
-    /// `c_p->arg_reg` up to `live` (`c_p->arity`), as erts' system tasks, switch-out and
-    /// dirty collections root them.
-    // Port of erts/emulator/beam/erl_gc.c (garbage_collect with `p->arg_reg`, `p->arity`),
-    // OTP-29.1.1.
-    pub(crate) fn collect_arg_reg(
-        &mut self,
-        live_x: usize,
-        extra: &mut [Term],
-        min_free: usize,
-    ) -> arinsal_term::GcStats {
-        crate::proc_create::raw::fetch_outer_queue_for_gc(self);
-        self.collect_arg_reg_with_fcalls(live_x, extra, min_free, self.heap.abi.fcalls)
-    }
-
     /// Collect saved registers after the literal collector has fetched the private queues.
     // Port of erts/emulator/beam/erl_gc.c:1189 (garbage_collect with p->arg_reg), OTP-29.1.1.
     pub(crate) fn collect_arg_reg_with_fcalls(
@@ -107,15 +90,7 @@ impl Process {
         min_free: usize,
         fcalls: i32,
     ) -> arinsal_term::GcStats {
-        self.with_arg_reg_roots(live_x, |process, roots| {
-            process.garbage_collect(
-                arinsal_term::raw::INVALID_HFRAG_PTR,
-                roots,
-                extra,
-                min_free,
-                fcalls,
-            )
-        })
+        crate::proc_create::raw::garbage_collect_arg_reg(self, live_x, extra, min_free, fcalls)
     }
 
     /// `garbage_collect` with the root array the caller holds.
@@ -128,7 +103,13 @@ impl Process {
         min_free: usize,
     ) -> arinsal_term::GcStats {
         crate::proc_create::raw::fetch_outer_queue_for_gc(self);
-        self.garbage_collect(live_hf_end, objv, extra, min_free, self.heap.abi.fcalls)
+        self.garbage_collect(
+            live_hf_end,
+            arinsal_term::GcRootRange::from_slice(objv),
+            extra,
+            min_free,
+            self.heap.abi.fcalls,
+        )
     }
 
     /// `garbage_collect` with the reduction budget supplied by its caller.
@@ -136,7 +117,7 @@ impl Process {
     pub(crate) fn garbage_collect(
         &mut self,
         live_hf_end: usize,
-        objv: &mut [Term],
+        objv: arinsal_term::GcRootRange<'_>,
         extra: &mut [Term],
         min_free: usize,
         fcalls: i32,
@@ -162,7 +143,7 @@ impl Process {
         crate::proc_create::raw::fetch_outer_queue_for_gc(self);
         let stats = self.garbage_collect(
             arinsal_term::raw::INVALID_HFRAG_PTR,
-            objv,
+            arinsal_term::GcRootRange::from_slice(objv),
             &mut [],
             need,
             fcalls,
@@ -174,16 +155,7 @@ impl Process {
     // Port of erts/emulator/beam/erl_gc.c:1004 (garbage_collect_hibernate), OTP-29.1.1.
     pub(crate) fn garbage_collect_hibernate(&mut self, live_x: usize) -> arinsal_term::GcStats {
         crate::proc_create::raw::fetch_outer_queue_for_gc(self);
-        let stats = self.with_arg_reg_roots(live_x, |process, roots| {
-            process.collect_roots(
-                arinsal_term::raw::INVALID_HFRAG_PTR,
-                roots,
-                &mut [],
-                0,
-                true,
-                process.heap.abi.fcalls,
-            )
-        });
+        let stats = crate::proc_create::raw::garbage_collect_hibernate_arg_reg(self, live_x);
         self.set_hibernated(true);
         stats
     }

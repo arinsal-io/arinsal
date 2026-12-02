@@ -3010,17 +3010,18 @@ impl MonLnkTree<Link> {
     }
 
     /// `erts_link_tree_lookup` then `erts_link_tree_delete` of the node it found: the link
-    /// keyed by `other` is deleted when `delete` accepts it, with one tree walk.
+    /// keyed by `other` is deleted when `delete` accepts it, with one tree walk. The callback
+    /// can clear priority flags or mark an unlink in progress on the node it found.
     // Port of erts/emulator/beam/erl_monitor_link.c (erts_link_tree_lookup,
     // erts_link_tree_delete), OTP-29.1.1, as used by erl_proc_sig_queue.c
     // (handle_unlink / handle_unlink_ack).
     pub fn delete_if(
         &mut self,
         other: Term,
-        delete: impl FnOnce(LinkRef<'_>) -> bool,
+        delete: impl FnOnce(LinkMut<'_>) -> bool,
     ) -> Option<Link> {
         let node = self.lookup_node(other)?;
-        if !delete(LinkRef {
+        if !delete(LinkMut {
             node,
             _link: PhantomData,
         }) {

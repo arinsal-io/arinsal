@@ -734,19 +734,13 @@ fn b2t_run(process: &mut Process, ctx: &mut B2tContext) -> B2tExit {
                 if ctx.state == B2tState::SizeInit {
                     ctx.size_init();
                 }
-                let before = ctx.reds;
-                let sized = ctx.decoded_size();
-                match sized {
+                match ctx.decoded_size() {
                     Ok(Some(words)) => {
                         ctx.set_heap_words(words);
                         ctx.state = B2tState::DecodeInit;
                     }
                     Ok(None) => {}
-                    Err(error) => {
-                        // The reductions of a failed `decoded_size` stay in `ctx->reds`.
-                        ctx.reds = before;
-                        return B2tExit::Fail(error);
-                    }
+                    Err(error) => return B2tExit::Fail(error),
                 }
             }
             B2tState::DecodeInit => {

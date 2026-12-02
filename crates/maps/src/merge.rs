@@ -6,6 +6,7 @@
 use super::{LIMIT, MAP, MAP_HEADER_FLATMAP, MapError, MapResult, bits, boxed, key_cmp, term};
 use crate::raw::{HamtCursor, HashmapMergeFrame, merge_collision_node};
 use arinsal_alloc::typed::ErtsAlcType;
+use arinsal_term::raw::HxNodeArray;
 use arinsal_term::raw::pstack::{PStack, SavedPStack};
 use arinsal_term::{HeapAlloc, Term, TermBuilder, TermError, WStack, exact_eq};
 use std::cmp::Ordering;
@@ -725,7 +726,7 @@ fn hashmap_from_validated_list<H: HeapAlloc + ?Sized>(
 ///
 /// Port of erts/emulator/beam/erl_map.c:555-588 (tail of hashmap_from_validated_list),
 /// OTP-29.1.1.
-fn flatmap_if_small<H: HeapAlloc + ?Sized>(res: Term, heap: &mut H) -> Term {
+pub fn flatmap_if_small<H: HeapAlloc + ?Sized>(res: Term, heap: &mut H) -> Term {
     if hashmap_size(res) > LIMIT {
         return res;
     }
@@ -743,7 +744,7 @@ fn flatmap_if_small<H: HeapAlloc + ?Sized>(res: Term, heap: &mut H) -> Term {
     let (before_values, values) = block.split_at_mut(4 + size);
     let keys = &mut before_values[1..1 + size];
     let values = &mut values[..size];
-    let mut iter = arinsal_term::MapReverseIter::new(res).expect("hashmap result");
+    let mut iter = arinsal_term::hashmap_pairs(res).expect("hashmap result");
     for (key, value) in keys.iter_mut().zip(values.iter_mut()) {
         let (next_key, next_value) = iter.next().expect("hashmap size matches iterator");
         *key = next_key;
@@ -762,14 +763,12 @@ fn flatmap_if_small<H: HeapAlloc + ?Sized>(res: Term, heap: &mut H) -> Term {
     boxed(ptr.wrapping_add(map_at))
 }
 
-/// Yielding `hashmap_from_validated_list` from the point where the input list has been walked
-/// into hashed entries.
+/// Leaf allocation and setup in yielding `hashmap_from_validated_list`.
 ///
 /// Port of erts/emulator/beam/erl_map.c:482-591 as transformed by YCF, OTP-29.1.1.
 pub struct HashmapFromPairs {
-    leaves: Option<arinsal_term::ConsListBuilder>,
-    entries: Vec<arinsal_term::HxNode>,
-    build: Option<arinsal_term::HashmapBuild>,
+    leaves: arinsal_term::ConsListBuilder,
+    entries: HxNodeArray,
 }
 
 impl HashmapFromPairs {
@@ -782,9 +781,8 @@ impl HashmapFromPairs {
             .reserve_cons_list(size)
             .map_err(|_| MapError::Allocation)?;
         Ok(Self {
-            leaves: Some(leaves),
-            entries: Vec::with_capacity(size),
-            build: None,
+            leaves,
+            entries: HxNodeArray::new(size, ErtsAlcType::MAP_TRAP),
         })
     }
 
@@ -793,8 +791,8 @@ impl HashmapFromPairs {
     #[inline(always)]
     pub fn push(&mut self, key: Term, value: Term) -> MapResult<()> {
         let hx = arinsal_term::hashmap_key_hash(key);
-        let leaves = self.leaves.as_mut().expect("leaf phase is active");
-        let val = leaves
+        let val = self
+            .leaves
             .cons_cell(key, value)
             .map_err(|_| MapError::Allocation)?;
         let index = self.entries.len();
@@ -807,55 +805,13 @@ impl HashmapFromPairs {
         Ok(())
     }
 
-    /// Fill several leaves while the caller's validated input cursor advances.
-    /// Port of the `while (is_list(item))` leaf loop at erl_map.c:513-531,
-    /// OTP-29.1.1.
-    #[inline(always)]
-    pub fn push_chunk(
-        &mut self,
-        count: usize,
-        pairs: impl Iterator<Item = (Term, Term)>,
-    ) -> MapResult<()> {
-        let entries = &mut self.entries;
-        self.leaves
-            .as_mut()
-            .expect("leaf phase is active")
-            .fill_cons_cells_with(count, pairs, |index, key, _, leaf| {
-                entries.push(arinsal_term::HxNode::new(key, leaf, index));
-            })
-            .map_err(|_| MapError::Allocation)
-    }
-
     /// Finish leaf setup and begin the structural HAMT build.
     #[inline(always)]
-    pub fn finish_leaves(&mut self) {
+    pub fn finish_leaves(self, heap: &mut arinsal_term::ProcessHeap) -> arinsal_term::HashmapBuild {
         self.leaves
-            .take()
-            .expect("leaf phase is active")
             .finish_cells()
             .expect("all reserved hashmap leaves were filled");
-        self.build = Some(arinsal_term::HashmapBuild::new(std::mem::take(
-            &mut self.entries,
-        )));
-    }
-
-    /// Continue with `reds` reductions left; the finished map, or `None` after a yield.
-    pub fn step<H: HeapAlloc + ?Sized>(
-        &mut self,
-        reds: &mut i64,
-        heap: &mut H,
-        random: &mut impl FnMut() -> u32,
-    ) -> MapResult<Option<Term>> {
-        let Some(res) = self
-            .build
-            .as_mut()
-            .expect("leaf setup finished")
-            .step(reds, heap, random)
-            .map_err(|_| MapError::Allocation)?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(flatmap_if_small(res, heap)))
+        arinsal_term::HashmapBuild::new(self.entries, heap)
     }
 }
 

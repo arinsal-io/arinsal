@@ -297,15 +297,3 @@ impl<'a, T: Task> RqHold<'a, T> {
         self.guard.as_mut().expect("run queue is locked")
     }
 }
-
-impl<T: Task> crate::thr_progress::RunQueueHold for RqHold<'_, T> {
-    fn is_held(&self) -> bool {
-        self.guard.is_some()
-    }
-    fn release(&mut self) {
-        self.unlock();
-    }
-    fn reacquire(&mut self) {
-        self.guard = Some(self.rq.lock());
-    }
-}

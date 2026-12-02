@@ -72,9 +72,8 @@ impl Task for Idle {
         _: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |c_p, ctx| {
-            let this = c_p.task();
-            ctx.erts_proc_exit_free(this);
+        esdp.with_ctx(c_p, |_c_p, ctx| {
+            ctx.erts_proc_exit_free(&mut 0);
         })
     }
 }
@@ -99,7 +98,7 @@ impl Task for Busy {
             let this = c_p.task();
             if this.0.load(Ordering::Relaxed) {
                 return {
-                    ctx.erts_proc_exit_free(this);
+                    ctx.erts_proc_exit_free(&mut 0);
                 };
             }
             this.1

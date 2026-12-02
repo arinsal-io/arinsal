@@ -3,11 +3,13 @@
 //! Port of erts/emulator/beam/erl_bif_info.c (`statistics_1`, `system_info_1`)
 //! and erl_proc_sig_queue.c (`handle_cla`), OTP-29.1.1.
 
-use crate::process::{Message, MessageNode, MessageNodePtr, SaveField};
+use crate::process::{Message, MessageNode, MessageNodePtr, MessageQueue, SaveField};
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_pterm::RetiredArea;
-use arinsal_sched::{Event, Payload, RunCtx, SavedNMSignals, Signal, YieldAdjMsgQOwner};
+use arinsal_sched::{
+    Event, MessageQueueList, Payload, RunCtx, SavedNMSignals, SigCont, Signal, YieldAdjMsgQOwner,
+};
 use arinsal_term::{
     FragmentIndex, HeapReservation, SharedCopyCache, Term, TermBuilder, TermKind, copy_term,
     copy_term_preserving_sharing_with_cache, global_atoms, pflags,
@@ -142,7 +144,7 @@ pub(crate) extern "C" fn await_exit_trap_0(c_p: *mut ProcessHeader, reg: *mut u6
         crate::proc_create::raw::handle_incoming(
             process, ctx, &mut state, &mut reds, max_reds, true,
         );
-        crate::process::bump_fcalls(process, reds);
+        crate::process::bump_fcalls(&mut process.heap.abi.fcalls, reds);
         Process::erts_bif_chk_exited(process)?;
         crate::bif_traps::vbump_all_reds(process);
         Err(VmError::TrapExport(crate::ExportTrap::new(
@@ -338,7 +340,15 @@ pub(crate) fn handle_cla(
         arinsal_term::atoms::CHECK_GC
     } else if stretch_yield_limit || cnt + reds * REDS_FACTOR <= limit {
         let (has_roots, scan_reds) = if process.heap.gc_enabled() {
-            check_copy_literal_area_gc_need(process, &area)
+            check_copy_literal_area_gc_need(
+                &mut process.heap,
+                process.dictionary.as_deref(),
+                process
+                    .persistent_get_all
+                    .as_ref()
+                    .map(|state| state.result),
+                &area,
+            )
         } else {
             // erts_check_copy_literals_gc_need defers the scan while GC is disabled.
             (true, crate::process::CONTEXT_REDS)
@@ -358,7 +368,7 @@ pub(crate) fn handle_cla(
         save_delayed_cla(delayed, node, progress);
         return cnt;
     };
-    destroy_adj_msgq_yield_markers(process, &mut progress);
+    destroy_adj_msgq_yield_markers(&mut process.inbox.entries, &mut progress);
     send_cla_reply(ctx, node, Term::atom(result));
     cnt.min(REDS_FACTOR * crate::process::CONTEXT_REDS)
 }
@@ -379,40 +389,35 @@ fn save_delayed_cla(
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_move_msgq_off_heap),
 // OTP-29.1.1.
 pub(crate) fn handle_move_msgq_off_heap(
-    process: &mut Process,
+    entries: &mut MessageQueueList<Event<Message>>,
+    mut middle: SigCont<'_, Event<Message>>,
+    state: &AtomicU32,
     signal: SaveField,
     node: MessageNodePtr,
     limit: i32,
     delayed: &mut SavedNMSignals<Event<Message>>,
 ) -> i32 {
     use arinsal_term::ErtsSignalPrivQueues as SigQs;
-    debug_assert_ne!(
-        process.heap.abi.sig_qs.flags & SigQs::FS_OFF_HEAP_MSGQ_CHNG,
-        0
-    );
-    let mut progress = process.inbox.entries.with_signal_at(signal, |event, _| {
+    debug_assert_ne!(entries.flags() & SigQs::FS_OFF_HEAP_MSGQ_CHNG, 0);
+    let mut progress = entries.with_signal_at(signal, |event, _| {
         let Payload::Signal(Signal::MoveMsgqOffHeap(progress)) = &mut event.payload else {
             unreachable!("off-heap queue adjustment");
         };
         progress.take()
     });
     let mut cnt = 1;
-    if process.heap.abi.sig_qs.flags & SigQs::FS_OFF_HEAP_MSGQ == 0 {
-        process
-            .heap
-            .abi
-            .state
-            .fetch_and(!arinsal_sched::psflg::OFF_HEAP_MSGQ, Ordering::Relaxed);
+    if entries.flags() & SigQs::FS_OFF_HEAP_MSGQ == 0 {
+        state.fetch_and(!arinsal_sched::psflg::OFF_HEAP_MSGQ, Ordering::Relaxed);
     } else {
-        let mut field = process.inbox.entries.first_field();
-        let cont = process.sig_cont_mut().first_field();
-        if process.inbox.entries.tag_at(field).is_none() {
+        let mut field = entries.first_field();
+        let cont = middle.first_field();
+        if entries.tag_at(field).is_none() {
             field = cont;
         }
         let mut end = signal;
         if let Some(markers) = progress.as_mut() {
             field = markers.next.prev_next();
-            process.inbox.entries.remove_yield_marker(&mut markers.next);
+            entries.remove_yield_marker(&mut markers.next);
             end = markers.last.prev_next();
         }
 
@@ -423,14 +428,12 @@ pub(crate) fn handle_move_msgq_off_heap(
                 cnt += 1;
                 nmsgs = 0;
             }
-            let entries = &mut process.inbox.entries;
             let tag = entries
                 .tag_at(field)
                 .expect("node before off-heap adjustment");
             if !arinsal_term::message::sigtag::is_signal(tag) {
-                cnt += (process.inbox.move_message_off_heap(field) / 16) as i32;
+                cnt += (MessageQueue::move_message_off_heap(entries, field) / 16) as i32;
             }
-            let entries = &mut process.inbox.entries;
             let next = entries
                 .next_of(field)
                 .expect("node before off-heap adjustment");
@@ -443,7 +446,7 @@ pub(crate) fn handle_move_msgq_off_heap(
                 let markers = progress.get_or_insert_with(YieldAdjMsgQOwner::default);
                 entries.insert_yield_marker_at(field, &mut markers.next);
                 let last = (markers.last.in_msgq == 0).then_some(&mut markers.last);
-                let mut node = process.sig_cont_mut().remove_nm_sig(node, last);
+                let mut node = middle.remove_nm_sig(node, last);
                 let Payload::Signal(Signal::MoveMsgqOffHeap(saved)) = &mut node.payload else {
                     unreachable!("off-heap queue adjustment");
                 };
@@ -453,34 +456,37 @@ pub(crate) fn handle_move_msgq_off_heap(
             }
         }
     }
-    let node = process.sig_cont_mut().remove_nm_sig(node, None);
-    destroy_adj_msgq_yield_markers(process, &mut progress);
+    let node = middle.remove_nm_sig(node, None);
+    destroy_adj_msgq_yield_markers(entries, &mut progress);
     drop(node);
-    process.heap.abi.sig_qs.flags &= !SigQs::FS_OFF_HEAP_MSGQ_CHNG;
+    *entries.flags_mut() &= !SigQs::FS_OFF_HEAP_MSGQ_CHNG;
     cnt.min(4 * crate::process::CONTEXT_REDS)
 }
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_move_msgq_off_heap: exiting),
 // OTP-29.1.1.
-pub(crate) fn handle_move_msgq_off_heap_exiting(process: &mut Process, mut node: MessageNode) {
+pub(crate) fn handle_move_msgq_off_heap_exiting(
+    entries: &mut MessageQueueList<Event<Message>>,
+    mut node: MessageNode,
+) {
     let Payload::Signal(Signal::MoveMsgqOffHeap(progress)) = &mut node.payload else {
         unreachable!("off-heap queue adjustment");
     };
-    destroy_adj_msgq_yield_markers(process, progress);
+    destroy_adj_msgq_yield_markers(entries, progress);
     drop(node);
-    process.heap.abi.sig_qs.flags &= !arinsal_term::ErtsSignalPrivQueues::FS_OFF_HEAP_MSGQ_CHNG;
+    *entries.flags_mut() &= !arinsal_term::ErtsSignalPrivQueues::FS_OFF_HEAP_MSGQ_CHNG;
 }
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (destroy_adj_msgq_yield_markers), OTP-29.1.1.
 fn destroy_adj_msgq_yield_markers(
-    process: &mut Process,
+    entries: &mut MessageQueueList<Event<Message>>,
     progress: &mut Option<YieldAdjMsgQOwner<Event<Message>>>,
 ) {
     if let Some(mut yp) = progress.take() {
         let yp = &mut *yp;
         for marker in [&mut yp.next, &mut yp.last] {
             if marker.in_msgq != 0 {
-                process.inbox.entries.remove_yield_marker(marker);
+                entries.remove_yield_marker(marker);
             }
         }
     }
@@ -505,24 +511,15 @@ fn send_cla_reply(ctx: &mut RunCtx<'_, Process>, mut node: MessageNode, result: 
 /// Handle an already unlinked CLA while exiting.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_cla: exiting), OTP-29.1.1.
 pub(crate) fn handle_cla_exiting(
-    process: &mut Process,
+    entries: &mut MessageQueueList<Event<Message>>,
     ctx: &mut RunCtx<'_, Process>,
     mut node: MessageNode,
 ) {
     let Payload::Signal(Signal::LiteralAreaCopy(copy)) = &mut node.payload else {
         unreachable!("CLA exit handling consumes the request");
     };
-    destroy_adj_msgq_yield_markers(process, &mut copy.yield_data);
+    destroy_adj_msgq_yield_markers(entries, &mut copy.yield_data);
     send_cla_reply(ctx, node, Term::atom(arinsal_term::atoms::OK));
-}
-
-/// Check the active literal area in the `F_DIRTY_CHECK_CLA` phase.
-// Port of erts/emulator/beam/erl_process.c:11144-11170 (erts_execute_dirty_system_task), OTP-29.1.1.
-pub(crate) fn check_dirty_literal_area(process: &mut Process, area_id: u64) -> bool {
-    process
-        .persistent_terms()
-        .retired_area(area_id)
-        .is_some_and(|area| check_copy_literal_area_gc_need(process, &area).0)
 }
 
 /// Collect the active literal area and return the system task's reduction cost.
@@ -559,43 +556,42 @@ pub(crate) fn copy_literal_area(
 
 // Return whether the scan found a literal root and the reductions charged by erts.
 // Port of erts/emulator/beam/beam_bif_load.c:1012-1113 (`erts_check_copy_literals_gc_need`), OTP-29.1.1.
-fn check_copy_literal_area_gc_need(process: &mut Process, area: &RetiredArea) -> (bool, i32) {
-    let exception_value = crate::native_hooks::from_raw(process.heap.abi.exc.fvalue);
+/// Scan the fields that can still reference the retiring area after checking the queues.
+// Port of erts/emulator/beam/beam_bif_load.c:1006 (erts_check_copy_literals_gc_need), OTP-29.1.1.
+pub(crate) fn check_copy_literal_area_gc_need(
+    heap: &mut arinsal_term::ProcessHeap,
+    dictionary: Option<&crate::proc_create::ProcDict>,
+    persistent_result: Option<Term>,
+    area: &RetiredArea,
+) -> (bool, i32) {
+    let exception_value = crate::native_hooks::from_raw(heap.abi.exc.fvalue);
     if area.contains(exception_value) {
-        process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_NULL;
-        process.heap.abi.exc.fvalue = 0;
-        process.heap.abi.ftrace = 0;
+        heap.abi.exc.freason = arinsal_beamasm::exc::EXC_NULL;
+        heap.abi.exc.fvalue = 0;
+        heap.abi.ftrace = 0;
     }
     let mut scanned = 1_usize;
-    let (found, words) = process
-        .heap
-        .copy_literal_stack_reference(|term| area.contains(term));
+    let (found, words) = heap.copy_literal_stack_reference(|term| area.contains(term));
     scanned = scanned.saturating_add(words);
     if found {
         return (true, literal_scan_reds(scanned));
     }
-    let (found, words) = process
-        .heap
-        .copy_literal_young_heap_reference(|term| area.contains(term));
+    let (found, words) = heap.copy_literal_young_heap_reference(|term| area.contains(term));
     scanned = scanned.saturating_add(words);
     if found {
         return (true, literal_scan_reds(scanned));
     }
-    let (found, words) = process
-        .heap
-        .copy_literal_abandoned_heap_reference(|term| area.contains(term));
+    let (found, words) = heap.copy_literal_abandoned_heap_reference(|term| area.contains(term));
     scanned = scanned.saturating_add(words);
     if found {
         return (true, literal_scan_reds(scanned));
     }
-    let (found, words) = process
-        .heap
-        .copy_literal_old_heap_reference(|term| area.contains(term));
+    let (found, words) = heap.copy_literal_old_heap_reference(|term| area.contains(term));
     scanned = scanned.saturating_add(words);
     if found {
         return (true, literal_scan_reds(scanned));
     }
-    if let Some(dictionary) = process.dictionary.as_ref() {
+    if let Some(dictionary) = dictionary {
         let words = dictionary.literal_scan_words();
         scanned = scanned.saturating_add(words);
         if dictionary
@@ -605,33 +601,25 @@ fn check_copy_literal_area_gc_need(process: &mut Process, area: &RetiredArea) ->
             return (true, literal_scan_reds(scanned));
         }
     }
-    let (found, words) = process
-        .heap
-        .copy_literal_heap_fragments_reference(|term| area.contains(term));
+    let (found, words) = heap.copy_literal_heap_fragments_reference(|term| area.contains(term));
     scanned = scanned.saturating_add(words);
     if found {
         return (true, literal_scan_reds(scanned));
     }
     let (found, words) =
-        process.copy_literal_message_fragments_reference(|term| area.contains(term));
+        Process::copy_literal_message_fragments_reference(heap, |term| area.contains(term));
     scanned = scanned.saturating_add(words);
     if found {
         return (true, literal_scan_reds(scanned));
     }
-    let live = crate::process::switched_out_live(process);
-    scanned = scanned.saturating_add(live);
-    if process.arg_reg()[..live]
-        .iter()
-        .copied()
-        .any(|term| area.contains(term))
-    {
+    let abi = &heap.abi;
+    let roots =
+        crate::proc_create::raw::arg_reg(abi.arity, abi.max_arg_reg, abi.arg_reg, &abi.def_arg_reg);
+    scanned = scanned.saturating_add(roots.len());
+    if roots.iter().copied().any(|term| area.contains(term)) {
         return (true, literal_scan_reds(scanned));
     }
-    if let Some(result) = process
-        .persistent_get_all
-        .as_ref()
-        .map(|state| state.result)
-    {
+    if let Some(result) = persistent_result {
         scanned = scanned.saturating_add(1);
         if area.contains(result) {
             return (true, literal_scan_reds(scanned));

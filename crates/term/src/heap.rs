@@ -1094,6 +1094,49 @@ impl HeapFactory {
         extra: usize,
         build: impl FnOnce(&mut TermBuilder<'_, HeapFactoryBuilder<'_>>) -> R,
     ) -> R {
+        let start = self.produce_heap(heap, words, extra);
+        let mut allocator = HeapFactoryBuilder {
+            heap,
+            cur: start,
+            end: start.wrapping_add(words),
+        };
+        let mut builder = TermBuilder::new(&mut allocator);
+        build(&mut builder)
+    }
+
+    /// Produce the three words of a `TUPLE2` at the factory cursor.
+    // Port of erts/emulator/beam/erl_bif_info.c:2332-2333 (process_info_aux), OTP-29.1.1.
+    #[inline]
+    pub fn produce_tuple2(
+        &mut self,
+        heap: &mut ProcessHeap,
+        extra: usize,
+        key: Term,
+        value: Term,
+    ) -> Term {
+        tuple2_at(self.produce_heap(heap, 3, extra), key, value)
+    }
+
+    // Port of `erts_produce_heap` for HAMT nodes in erl_map.c:857-1158, OTP-29.1.1.
+    #[inline]
+    pub(crate) fn produce_boxed_words(
+        &mut self,
+        heap: &mut ProcessHeap,
+        words: usize,
+        extra: usize,
+    ) -> HeapBlockBuilder {
+        let start = self.produce_heap(heap, words, extra);
+        HeapBlockBuilder {
+            start: start as usize,
+            words,
+            written: 0,
+            slot_base: heap.term_slot(start),
+        }
+    }
+
+    // Port of erts/emulator/beam/erl_message.h (erts_produce_heap), OTP-29.1.1.
+    #[inline]
+    fn produce_heap(&mut self, heap: &mut ProcessHeap, words: usize, extra: usize) -> *mut u64 {
         let block = self.block.as_mut().expect("factory is closed");
         assert_eq!(block.allocator, heap.allocator_identity());
         let available = (block.end - block.cur) / std::mem::size_of::<u64>();
@@ -1115,14 +1158,7 @@ impl HeapFactory {
             });
             start
         };
-        let start = start as *mut u64;
-        let mut allocator = HeapFactoryBuilder {
-            heap,
-            cur: start,
-            end: start.wrapping_add(words),
-        };
-        let mut builder = TermBuilder::new(&mut allocator);
-        build(&mut builder)
+        start as *mut u64
     }
 
     /// Take the `hp`/`hp_end` block out of the factory to produce heap from it.
@@ -1958,23 +1994,7 @@ impl ProcessHeap {
     /// Release process-owned storage, including the saved messages of the process.
     // Port of erts/emulator/beam/erl_process.c (delete_process), OTP-29.1.1.
     pub fn clear_for_exit_with_messages(&mut self, messages: &mut dyn crate::GcMessageQueue) {
-        debug_assert!(self.abi.static_flags & ERTS_STC_FLG_SHADOW_PROC == 0);
-        // The off-heap lists link objects in the heap and its fragments: release them first.
-        crate::gc::release_off_heap_chain(self.abi.off_heap.first);
-        self.abi.off_heap = ErlOffHeap::default();
-        self.owners = LazyOwners::default();
-        let heap = std::mem::replace(&mut self.abi.heap, std::ptr::null_mut());
-        let abandoned = std::mem::replace(&mut self.abi.abandoned_heap, std::ptr::null_mut());
-        let mbuf = self.abi.mbuf.take();
-        crate::gc::deallocate_young_generation(heap, abandoned, mbuf, self, messages);
-        self.abi.heap_sz = 0;
-        self.abi.hend = std::ptr::null_mut();
-        self.abi.htop = std::ptr::null_mut();
-        self.abi.stop = std::ptr::null_mut();
-        self.abi.high_water = std::ptr::null_mut();
-        self.set_flag(pflags::F_ABANDONED_HEAP_USE, false);
-        crate::raw::heap_words::heap_free(ErtsAlcType::OLD_HEAP, self.take_old_heap());
-        self.abi.live_hf_end = INVALID_HFRAG;
+        crate::raw::clear_for_exit_with_messages(self, messages);
     }
 
     /// Byte offset of `c_p->mbuf` in the heap, which starts `c_p`.
@@ -2279,9 +2299,7 @@ impl ProcessHeap {
     /// `c_p->htop` and `c_p->stop` so the HAlloc fast path stays in the erts process prefix.
     #[inline(always)]
     pub fn heap_limit_addr(&self) -> usize {
-        let top = self.abi.htop as usize;
-        let red = (self.abi.stop as usize).wrapping_sub(crate::S_REDZONE << 3);
-        if red < top { top } else { red }
+        crate::raw::heap_limit_addr(self.abi.htop, self.abi.stop)
     }
     /// Runtime heap allocation boundary, leaving the stack redzone unused.
     // Port of erts/emulator/beam/erl_process.h:990-998, OTP-29.1.1.
@@ -2407,23 +2425,6 @@ impl ProcessHeap {
         store(hp.wrapping_add(2), second.bits());
         Term::from_ptr(hp, 2)
     }
-    /// The tail of `setelement/3` after its argument checks: one `HAlloc` of `arity + 1`
-    /// words, the copy of the tuple, then `resp[ix] = value` (`ix` is 1-based, `<= arity`).
-    // Port of erts/emulator/beam/bif.c (setelement_3), OTP-29.1.1.
-    #[inline(always)]
-    pub fn setelement(&mut self, source: crate::raw::Tuple<'_>, ix: usize, value: Term) -> Term {
-        let size = source.arity() + 1;
-        let hp = self.alloc_halloc(size);
-        // sys_memcpy(hp, ptr, sizeof(Eterm) * size): the header and every element.
-        crate::raw::copy_words(
-            (source.term().bits() as usize).wrapping_sub(2),
-            hp as usize,
-            size,
-        );
-        store(hp.wrapping_add(ix), value.bits());
-        Term::from_ptr(hp, 2)
-    }
-
     /// Port `append_element_2`'s one allocation and forward element copy.
     // Port of erts/emulator/beam/bif.c:3083-3108 (append_element_2), OTP-29.1.1.
     pub fn append_element(&mut self, source: crate::raw::Tuple<'_>, value: Term) -> Term {
@@ -2547,41 +2548,6 @@ impl ProcessHeap {
         Ok(tuple)
     }
 
-    /// Allocate `words` while keeping `extra` words available for native stores.
-    ///
-    /// Port of `HAllocX` in erts/emulator/beam/erl_vm.h:154-160, OTP-29.1.1: the young-heap
-    /// test is `HeapWordsLeft(p) < sz`; `xtra` is only the extra fragment capacity of
-    /// `erts_heap_alloc`. Never fails.
-    #[inline(always)]
-    pub fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
-        let top = self.abi.htop as usize;
-        // `!HEAP_START(p) || HeapWordsLeft(p) < (sz)` then `erts_heap_alloc((p),(sz),(xtra))`.
-        if self.detached
-            || self.abi.heap.is_null()
-            || (self.heap_limit_addr().wrapping_sub(top) >> 3) < words
-        {
-            return self.alloc_halloc_slow(words, extra);
-        }
-        self.abi.htop = top.wrapping_add(words << 3) as *mut u64;
-        top as *mut u64
-    }
-
-    /// Port of `erts_heap_alloc` in erts/emulator/beam/utils.c:135-192, OTP-29.1.1, as the
-    /// `HAllocX` slow arm. A detached heap (Arinsal tests) stays on its `VecHeap`.
-    #[cold]
-    #[inline(never)]
-    fn alloc_halloc_slow(&mut self, words: usize, extra: usize) -> *mut u64 {
-        if self.detached
-            && let Some(ptr) = self
-                .owners
-                .detached
-                .as_deref_mut()
-                .and_then(|heap| heap.alloc_with_extra(words, extra))
-        {
-            return ptr;
-        }
-        self.heap_fragment_with_extra(words, extra)
-    }
     /// Return the current heap top and stack boundary for a VM-local bump cursor.
     /// The pointers remain valid until this heap collects or grows.
     pub fn heap_cursor(&self) -> (*mut u64, *mut u64) {
@@ -2750,34 +2716,6 @@ impl ProcessHeap {
     /// Allocate a side fragment when a BIF cannot collect at this point.
     pub fn heap_fragment(&mut self, words: usize) -> *mut u64 {
         self.heap_fragment_with_extra(words, 0)
-    }
-
-    /// `erts_heap_alloc`: extend the newest heap fragment when `words` fit in it, else link a
-    /// new one of `words + extra` words in front of `c_p->mbuf`.
-    // Port of erts/emulator/beam/utils.c:135-192 (erts_heap_alloc), OTP-29.1.1.
-    pub fn heap_fragment_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
-        if self.detached
-            && let Some(ptr) = self
-                .owners
-                .detached
-                .as_deref_mut()
-                .and_then(|heap| heap.alloc_with_extra(words, extra))
-        {
-            return ptr;
-        }
-        if let Some(bp) = self.abi.mbuf.head() {
-            let used = bp.used_size();
-            if words <= bp.alloc_size() - used {
-                bp.set_used_size(used + words);
-                self.abi.mbuf_sz += words;
-                return bp.mem().wrapping_add(used);
-            }
-        }
-        let n = words.checked_add(extra).unwrap_or(words);
-        let bp = crate::raw::heap_frag::HeapFrag::new_message_buffer(n, words);
-        self.abi.mbuf.push(bp);
-        self.abi.mbuf_sz += words;
-        bp.mem()
     }
 
     /// The heap fragments of `c_p->mbuf`, newest first, as `(mem, used_size)`.
@@ -3918,11 +3856,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     /// OTP-29.1.1.
     #[inline(always)]
     pub fn tuple2(&mut self, first: Term, second: Term) -> Term {
-        let start = self.words(3);
-        store(start, (2 << 6) | ARITY);
-        store(start.wrapping_add(1), first.bits());
-        store(start.wrapping_add(2), second.bits());
-        Term::from_ptr(start, 2)
+        tuple2_at(self.words(3), first, second)
     }
 
     /// Build a 3-tuple with the fixed `HAlloc(4)` layout of `TUPLE3`.

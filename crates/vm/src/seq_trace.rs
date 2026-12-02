@@ -350,14 +350,14 @@ pub(crate) fn on_send(
 }
 
 /// Adopt a message token at the successful receive boundary.
-// Port of erts/emulator/beam/emu/msg_instrs.tab:161-203 (remove_message), OTP-29.1.1.
-pub(crate) fn on_receive(
-    process: &mut Process,
-    ctx: Option<&mut RunCtx<'_, crate::Process>>,
-    pid: Pid,
-    state: SeqState,
-    message: OwnedTerm,
-) {
+// Port of erts/emulator/beam/jit/beam_jit_common.cpp:1092-1146 (beam_jit_remove_message),
+// OTP-29.1.1.
+#[cold]
+#[inline(never)]
+pub(crate) fn on_receive(process: &mut Process, state: SeqState, message: Term) {
+    let Some(pid) = process.self_pid() else {
+        return;
+    };
     let token = match state {
         // A message from a port leaves the token alone (msg_instrs.tab:177).
         SeqState::Undefined => return,
@@ -367,6 +367,7 @@ pub(crate) fn on_receive(
         }
         SeqState::Token(token) => *token,
     };
+    let message = to_owned(message).unwrap_or_else(|_| OwnedTerm::atom("undefined"));
     process.heap.abi.seq_trace_lastcnt = token.serial;
     process.heap.abi.seq_trace_clock = process.heap.abi.seq_trace_clock.max(token.serial);
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp (beam_jit_remove_message), OTP-29.1.1:
@@ -380,7 +381,7 @@ pub(crate) fn on_receive(
         .unwrap_or_else(|| OwnedTerm::atom("undefined"));
     emit(
         process,
-        ctx,
+        None,
         pid,
         &token,
         SeqEvent {

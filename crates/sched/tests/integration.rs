@@ -221,7 +221,7 @@ impl Task for SchedulingProbe {
             this.active.fetch_sub(1, Ordering::AcqRel);
             this.complete.fetch_add(1, Ordering::Release);
             {
-                ctx.erts_proc_exit_free(this);
+                ctx.erts_proc_exit_free(&mut 0);
             }
         })
     }
@@ -249,7 +249,7 @@ impl Task for PriorityCounter {
             let this = c_p.task();
             if this.stop.load(Ordering::Acquire) {
                 return {
-                    ctx.erts_proc_exit_free(this);
+                    ctx.erts_proc_exit_free(&mut 0);
                 };
             }
             this.count.fetch_add(1, Ordering::Relaxed);
@@ -446,7 +446,7 @@ fn worker_blocks_preserve_sender_message_signal_order() {
                         }
                     }
                     {
-                        ctx.erts_proc_exit_free(c_p.task());
+                        ctx.erts_proc_exit_free(&mut 0);
                     }
                 }
                 WorkKind::Sink(output) => {
@@ -546,7 +546,7 @@ fn ping_pong_gives_external_work_a_turn() {
                 WorkKind::Observe(count, observed) => {
                     observed.store(count.load(Ordering::Relaxed), Ordering::Release);
                     {
-                        ctx.erts_proc_exit_free(c_p.task());
+                        ctx.erts_proc_exit_free(&mut 0);
                     }
                 }
             })
@@ -615,9 +615,8 @@ fn pid_generation() {
             _: u32,
             _calls: &mut u32,
         ) {
-            esdp.with_ctx(c_p, |c_p, ctx| {
-                let this = c_p.task();
-                ctx.erts_proc_exit_free(this);
+            esdp.with_ctx(c_p, |_c_p, ctx| {
+                ctx.erts_proc_exit_free(&mut 0);
             })
         }
     }
@@ -728,7 +727,7 @@ impl Task for ProgressRacer {
                 }
             }
             if this.rounds.fetch_add(1, Ordering::AcqRel) + 1 >= 400 {
-                ctx.erts_proc_exit_free(this);
+                ctx.erts_proc_exit_free(&mut 0);
             }
         })
     }
@@ -814,7 +813,7 @@ impl Task for LaterWaiter {
                     std::thread::yield_now();
                 }
                 return {
-                    ctx.erts_proc_exit_free(this);
+                    ctx.erts_proc_exit_free(&mut 0);
                 };
             }
             if !this.spinning.load(Ordering::Acquire) {
@@ -828,7 +827,7 @@ impl Task for LaterWaiter {
             );
             this.scheduled.store(true, Ordering::Release);
             {
-                ctx.erts_proc_exit_free(this);
+                ctx.erts_proc_exit_free(&mut 0);
             }
         })
     }
@@ -1164,7 +1163,7 @@ fn wait_timer_keeps_its_position_across_reentry() {
                 if arinsal_sched::monotonic_now_ms() >= pos {
                     *this.fired.lock().unwrap() = Some(Instant::now());
                     return {
-                        ctx.erts_proc_exit_free(this);
+                        ctx.erts_proc_exit_free(&mut 0);
                     };
                 }
                 {

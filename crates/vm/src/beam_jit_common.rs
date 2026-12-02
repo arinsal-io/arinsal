@@ -323,37 +323,35 @@ pub extern "C" fn beam_jit_wait_timeout(
     // not access the process heap or stack cursors.
     let process = crate::native_hooks::enter_runtime(header)
         .expect("the wait instruction runs on its own process");
-    match process.wait_timeout(crate::native_hooks::from_raw(timeout)) {
-        Ok(Some(0)) => {
-            // RET_next: the receive times out now, without waiting.
+    use arinsal_term::pflags::{F_INSLPQUEUE, F_TIMO};
+
+    if process.heap.abi.flags & (F_INSLPQUEUE | F_TIMO) == 0 {
+        let value = crate::native_hooks::from_raw(timeout);
+        if value == Term::small(0).expect("small zero") {
             receive_probe(process).release_receive_lock();
-            0
-        }
-        Ok(remaining) => {
-            if let Some(pos) = remaining {
-                // `c_p->def_arg_reg[0] = next`: the timeout label a timed-out schedule-in
-                // continues at.
-                process.receive_timeout_next = next;
-                // erts_set_proc_timer_term(c_p, timeout_value) while the process runs: the
-                // timer is `c_p->common.timer`, the wheel is `esdp->timer_wheel`. A timer
-                // already set for this receive stays as it is.
-                arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-                    let probe = *receive_probe(process);
-                    esdp.with_c_p(&probe, process, |_, ctx| ctx.erts_set_proc_timer_term(pos));
-                })
-                .expect(
-                    "native code runs inside an executor slice, which publishes its scheduler data",
-                );
-            }
-            1
-        }
-        Err(_) => {
-            receive_probe(process).release_receive_lock();
-            crate::native_hooks::set_error(process, "timeout_value");
-            // RET_badarg (RET_next=0, RET_wait=1, RET_badarg=2), as in instr_msg.cpp.
-            2
+            return 0; // RET_next
+        } else if value == Term::atom(arinsal_term::atoms::INFINITY) {
+            process.heap.abi.flags |= F_TIMO;
+        } else {
+            // Port of erts/emulator/beam/erl_hl_timer.c:2786-2806 (erts_set_proc_timer_term).
+            let Some(ms) = value.as_small().and_then(|ms| u32::try_from(ms).ok()) else {
+                receive_probe(process).release_receive_lock();
+                crate::native_hooks::set_error(process, "timeout_value");
+                process.msgq_set_save_first();
+                return 2; // RET_badarg
+            };
+            let pos = arinsal_sched::receive_timeout_pos(u64::from(ms));
+            process.heap.abi.flags |= F_INSLPQUEUE;
+            arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+                let probe = *receive_probe(process);
+                esdp.with_c_p(&probe, process, |_, ctx| ctx.erts_set_proc_timer_term(pos));
+            })
+            .expect("native code runs on its scheduler");
+            // No X register is live while the process waits in receive.
+            crate::proc_create::raw::set_receive_timeout_next(process, next);
         }
     }
+    1 // RET_wait
 }
 
 /// Clears the receive timeout state.

@@ -416,6 +416,27 @@ impl FragmentMut<'_> {
         store(data.addr(), message.word());
         store(data.wrapping_add(1).addr(), fd as u32 as u64);
     }
+
+    /// Read the NIF select data while its message is still linked in the queue.
+    ///
+    /// # Safety
+    ///
+    /// This fragment's tail was initialized with `set_nif_select_data`.
+    // Port of erts/emulator/sys/common/erl_check_io.c (erts_io_handle_nif_select), OTP-29.1.1.
+    pub unsafe fn nif_select_data(&self) -> (Term, RawFd) {
+        // SAFETY: the caller identified this fragment as a prepared select.
+        unsafe { nif_select_data(self.header) }
+    }
+}
+
+// Port of erts/emulator/sys/common/erl_check_io.c (erts_io_handle_nif_select), OTP-29.1.1.
+unsafe fn nif_select_data(header: NonNull<HeapFragment>) -> (Term, RawFd) {
+    let used = message_fragment_used_size(header.as_ptr());
+    let data = message_fragment_mem(header.as_ptr()).wrapping_add(used);
+    // SAFETY: the prepared select's tail has both initialized words.
+    let message = term_from_bits(load(data.addr()));
+    let fd = load(data.wrapping_add(1).addr()) as RawFd;
+    (message, fd)
 }
 
 impl<T: SignalHost> OwnedSignal<T> {
@@ -453,11 +474,7 @@ impl<T: SignalHost> OwnedSignal<T> {
     /// allocating the message term. Its used size must still name the same tail.
     pub unsafe fn nif_select_data(&self) -> (Term, RawFd) {
         let header = self.header().expect("a prepared select has a fragment");
-        let used = message_fragment_used_size(header.as_ptr());
-        let data = message_fragment_mem(header.as_ptr()).wrapping_add(used);
-        // SAFETY: The caller guarantees the tail has both initialized words.
-        let message = term_from_bits(load(data.addr()));
-        let fd = load(data.wrapping_add(1).addr()) as RawFd;
-        (message, fd)
+        // SAFETY: the caller identified this node as a prepared select.
+        unsafe { nif_select_data(header) }
     }
 }

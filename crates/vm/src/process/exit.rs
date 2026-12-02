@@ -1,8 +1,7 @@
 //! Port of erts/emulator/beam/erl_process.c (process exit), OTP-29.1.1.
 
 use super::*;
-use crate::proc_create::raw::ContinueExitTrap;
-use crate::proc_create::{ExitCont, ExitPhase};
+use crate::proc_create::raw::ErtsPSD;
 
 pub(super) fn exit_reason_from(process: &mut Process, error: &VmError) -> Term {
     // Port of erts/emulator/beam/beam_common.c (`handle_error`), OTP-29.1.1: the expanded
@@ -124,8 +123,9 @@ impl Process {
     /// whether all of them are released; otherwise the process yields and calls again.
     ///
     /// Port of erts/emulator/beam/erl_db.c:5031 (erts_db_process_exiting), OTP-29.1.1.
-    fn exit_ets(
-        &mut self,
+    pub(crate) fn exit_ets(
+        runtime: &Runtime,
+        psd: &std::sync::atomic::AtomicPtr<ErtsPSD>,
         ctx: &mut RunCtx<'_, crate::Process>,
         reds: &mut isize,
         interrupted: &mut Option<(arinsal_ets::DeletingTable, arinsal_ets::Garbage)>,
@@ -134,7 +134,6 @@ impl Process {
         if ctx.exit_flags().load(Ordering::Acquire) & proc_flags::USING_DB == 0 {
             return true;
         }
-        let runtime = self.runtime;
         let Some(owner) = ctx.pid().to_term() else {
             return true;
         };
@@ -186,7 +185,7 @@ impl Process {
                     crate::natives::erl_db::delete_sched_table(ctx.esdp(), deleting);
                 });
             let fixation_work =
-                crate::natives::ets::free_table_fixations(self, ctx, me, fixation_nodes)
+                crate::natives::ets::free_table_fixations(psd, ctx, me, fixation_nodes)
                     .expect("ETS fixation system task scheduling");
             debug_assert_eq!(fixation_work, fixations);
             // FREE_OWNED_TABLE
@@ -204,7 +203,7 @@ impl Process {
             );
         }
         // UNFIX_TABLES
-        let fixation_work = crate::natives::ets::with_current_fixed_tables(self, |fixations, _| {
+        let fixation_work = crate::natives::ets::with_current_fixed_tables(psd, |fixations| {
             runtime.ets.release_fixations(fixations)
         });
         *reds -= fixation_work as isize;
@@ -214,7 +213,7 @@ impl Process {
     /// Process exit after its tables are released: names, links and monitors.
     /// Returns the pending-spawn monitors the MONITORS phase moved aside
     /// (`ErtsProcExitContext.pend_spawn_monitors`).
-    fn exit_stage3(
+    pub(crate) fn exit_stage3(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
         reason: Term,
@@ -573,9 +572,7 @@ impl Process {
         // EXITING from here on, as erts_do_exit_process leaves it for the rest of the exit.
         self.heap.abi.exc.fvalue = reason.tagged_word();
         // erl_process.c:14209 cancels the receive timer before releasing the minor locks.
-        ctx.erts_set_self_exiting(|| {
-            arinsal_sched::erts_cancel_proc_timer::<Self>(ctx.receive_timer())
-        });
+        ctx.erts_set_self_exiting(|| self.cancel_receive_timer());
         // erts finishes a parked fragmented send in ERTS_CONTINUE_EXIT_DIST_SEND, before the
         // distribution links and monitors are signalled; here that is before any exit work.
         crate::bif_traps::finish_parked_dsend(self, ctx.pid());
@@ -583,142 +580,10 @@ impl Process {
         // erl_process.c:14227 (`p->u.terminate = NULL`): the continuation state starts on the
         // stack and is allocated only when the exit yields.
         self.set_exit_cont(None);
-        let mut state = ExitCont {
-            reason,
-            timers_done: false,
-            timer_yield_state: None,
-            free_table: None,
-            phase: ExitPhase::Timers,
-            pend_spawn_monitors: Default::default(),
-        };
         // Port of erts/emulator/beam/erl_process.c:14229 (erts_do_exit_process:
         // `BUMP_REDS(p, 100)`), OTP-29.1.1: the rest of the exit runs on what is left, and the
         // schedulers' wakeup_other, check_balance and check_time counters see this cost.
-        crate::process::bump_fcalls(self, 100);
-        if self.continue_exit(ctx, &mut state) {
-            self.exit_done(vm, ctx);
-        } else {
-            crate::proc_create::raw::yield_exit(self, ContinueExitTrap::new(state));
-        }
-    }
-
-    /// The interruptible part of process exit: yields, keeping the continuation in
-    /// `p->u.terminate`, when the reductions run out, and finishes FREE (ptab delete, state
-    /// bit, delete_process). The `in_exiting` / `out_exiting` events of a resumed exit are
-    /// the scheduler's (`trace_schedule_in` / `trace_schedule_out`).
-    ///
-    /// Port of erts/emulator/beam/erl_process.c:14270-14830 (erts_continue_exit_process),
-    /// OTP-29.1.1.
-    pub(crate) fn continue_exit(
-        &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
-        state: &mut ExitCont,
-    ) -> bool {
-        let runtime = self.runtime;
-        if state.phase == ExitPhase::Timers {
-            let initial = self.heap.abi.fcalls.max(0) as isize;
-            let mut reds = initial;
-            if !state.timers_done {
-                if ctx.exit_flags().load(Ordering::Acquire) & proc_flags::BIF_TIMERS != 0 {
-                    state.timers_done = ctx.cancel_target_timers(
-                        ctx.pid(),
-                        &mut reds,
-                        &mut state.timer_yield_state,
-                    );
-                } else {
-                    state.timers_done = true;
-                }
-                if !state.timers_done || reds <= 0 {
-                    crate::process::bump_fcalls(
-                        self,
-                        (initial - reds).clamp(i32::MIN as isize, i32::MAX as isize) as i32,
-                    );
-                    return false;
-                }
-            }
-            if reds <= 0 {
-                return false;
-            }
-            // Port of erts/emulator/beam/erl_process.c (erts_continue_exit_process: `reds =
-            // ERTS_BIF_REDS_LEFT(p)` ... `BUMP_REDS(p, reds_used)`), OTP-29.1.1.
-            let done = self.exit_ets(ctx, &mut reds, &mut state.free_table);
-            crate::process::bump_fcalls(
-                self,
-                (initial - reds).clamp(i32::MIN as isize, i32::MAX as isize) as i32,
-            );
-            if !done {
-                return false;
-            }
-            state.pend_spawn_monitors = self.exit_stage3(ctx, state.reason);
-            state.phase = ExitPhase::HandleProcSig;
-        }
-        // Port of erts/emulator/beam/erl_process.c:14589
-        // (ERTS_CONTINUE_EXIT_HANDLE_PROC_SIG), OTP-29.1.1.
-        if state.phase == ExitPhase::HandleProcSig {
-            let mut reds = self.heap.abi.fcalls.max(0);
-            let done = self.erts_proc_sig_handle_exit(ctx, &mut reds, state);
-            if !done {
-                return false;
-            }
-            crate::process::bump_fcalls(self, reds);
-            state.phase = ExitPhase::DistPendSpawnMonitors;
-        }
-        // Port of erts/emulator/beam/erl_process.c:14674-14697
-        // (ERTS_CONTINUE_EXIT_DIST_PEND_SPAWN_MONITORS), OTP-29.1.1.
-        if !state.pend_spawn_monitors.is_empty() {
-            let pid = ctx.pid();
-            let wait = matches!(
-                crate::dist::pend_spawn_exit(
-                    runtime,
-                    pid,
-                    state.reason,
-                    Some(&mut || ctx.erts_suspend(self)),
-                    &mut state.pend_spawn_monitors,
-                ),
-                crate::dist::PendSpawnExit::Wait
-            );
-            if wait {
-                // dist.c:758-790 (erts_dist_pend_spawn_exit_parent_wait suspended the process
-                // under `dist->mtx`; the exit yields at this phase, erl_process.c:14800). The
-                // process stays active: ERTS_PSFLG_SUSPENDED keeps it out of the run queues
-                // until the one erts_resume of the spawn reply or the connection loss.
-                return false;
-            }
-        }
-        // erts finishes a suspended updater's table_updater even when the process is killed,
-        // which releases the permission; the update is already published here.
-        self.persistent_terms()
-            .release_update_permission(crate::natives::sys::persistent_owner(ctx.pid()));
-        true
-    }
-
-    // Port of erts/emulator/beam/erl_process.c:14747-14793 (ERTS_CONTINUE_EXIT_DONE),
-    // OTP-29.1.1. A dirty native call still uses the heap and its literal area references.
-    pub(crate) fn exit_done(&mut self, vm: &mut Vm, ctx: &mut RunCtx<'_, crate::Process>) {
-        use arinsal_sched::psflg;
-
-        if ctx.proc_state().load(Ordering::Relaxed)
-            & (psflg::DIRTY_RUNNING | psflg::DIRTY_RUNNING_SYS)
-            != 0
-        {
-            self.heap
-                .set_flag(arinsal_term::pflags::F_DELAYED_DEL_PROC, true);
-        }
-        if ctx.erts_trace_flags() != 0 {
-            crate::trace::emit(
-                Some(vm),
-                self,
-                ctx,
-                ctx.pid(),
-                crate::trace::EXITING,
-                "out_exited",
-                &[Term::small(0).expect("small zero")],
-            );
-        }
-        ctx.flush_trace_messages();
-        if ctx.erts_trace_flags() != 0 {
-            crate::trace::clear(ctx);
-        }
-        ctx.erts_proc_exit_free(self);
+        crate::process::bump_fcalls(&mut self.heap.abi.fcalls, 100);
+        crate::proc_create::raw::continue_exit_process(self, vm, ctx);
     }
 }

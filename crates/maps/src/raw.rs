@@ -2,7 +2,7 @@
 
 use crate::{
     FLATMAP_HEADER_WORDS, MAP, MAP_HEADER_FLATMAP, MapError, MapResult, bits, boxed,
-    hashmap_insert, key_cmp, term,
+    cmp_flatmap_keys, hashmap_insert, term,
 };
 use arinsal_term::{HeapAlloc, Term, TermError, exact_eq, internal_hash};
 use std::cmp::Ordering;
@@ -412,8 +412,8 @@ pub(crate) fn flatmap_from_validated_list<H: HeapAlloc + ?Sized>(
     }
 
     let words = 3 + 1 + 2 * allocated;
-    let (_block, ptr) = arinsal_term::alloc_terms(heap, words);
-    // SAFETY: alloc_terms reserved the complete flatmap block, and the iterator and comparator
+    let ptr = heap.alloc_halloc(words);
+    // SAFETY: HAlloc reserved the complete flatmap block, and the iterator and comparator
     // do not allocate or move this heap block until construction completes.
     unsafe {
         let tuple_arity = ptr;
@@ -433,18 +433,18 @@ pub(crate) fn flatmap_from_validated_list<H: HeapAlloc + ?Sized>(
         vs.write(bits(value));
         let mut size = 1usize;
         let mut unused_size = 0usize;
+        let mut comparison = 0;
 
         for (key, value) in pairs {
             let mut idx = size;
-            let mut ordering = Ordering::Less;
             while idx > 0 {
-                ordering = key_cmp(key, term(*ks.add(idx - 1)));
-                if ordering != Ordering::Less {
+                comparison = cmp_flatmap_keys(key, term(*ks.add(idx - 1)));
+                if comparison >= 0 {
                     break;
                 }
                 idx -= 1;
             }
-            if ordering == Ordering::Equal {
+            if comparison == 0 {
                 ks.add(idx - 1).write(bits(key));
                 vs.add(idx - 1).write(bits(value));
                 unused_size += 1;

@@ -177,7 +177,7 @@ pub(crate) fn dirty_process_handle_signals(
         target.handle_dirty_signals(target_ctx, &mut used)
     });
     if used != 0 {
-        crate::process::bump_fcalls(process, used);
+        crate::process::bump_fcalls(&mut process.heap.abi.fcalls, used);
     }
     Ok(Term::atom(match result {
         arinsal_sched::DirtySignals::NoProc => arinsal_term::atoms::NOPROC,
@@ -196,7 +196,12 @@ pub(crate) fn unalias_origin(process: &mut Process, id: Term) -> bool {
         return false;
     };
     if prio {
-        process.prio_item_deleted(crate::receive::PrioItemType::Alias);
+        Process::prio_item_deleted(
+            &mut process.inbox,
+            &mut process.psd,
+            &mut process.heap.abi.sig_qs.recv_mrk_blk,
+            crate::receive::PrioItemType::Alias,
+        );
     }
     true
 }
@@ -309,7 +314,12 @@ fn finish_demonitor_origin(
     }
     // bif.c demonitor: `erts_proc_sig_prio_item_deleted` only for a priority monitor.
     if entry.view().prio_ml() {
-        process.prio_item_deleted(crate::receive::PrioItemType::Monitor);
+        Process::prio_item_deleted(
+            &mut process.inbox,
+            &mut process.psd,
+            &mut process.heap.abi.sig_qs.recv_mrk_blk,
+            crate::receive::PrioItemType::Monitor,
+        );
     }
     // The type of the deleted node (`ERTS_ML_GET_TYPE(mon)`), read in place.
     enum Kind {
@@ -823,8 +833,10 @@ fn run_request(
     minor_gc: &mut bool,
     major_gc: &mut bool,
 ) -> i32 {
+    use crate::proc_create::raw;
     use arinsal_term::pflags::{
-        F_DIRTY_CHECK_CLA, F_DIRTY_CLA, F_DIRTY_MAJOR_GC, F_DIRTY_MINOR_GC,
+        F_DIRTY_CHECK_CLA, F_DIRTY_CLA, F_DIRTY_MAJOR_GC, F_DIRTY_MINOR_GC, F_DISABLE_GC,
+        F_HIBERNATED, F_NEED_FULLSWEEP,
     };
 
     if matches!(pending.op, RemoteOp::FlushTraceMessages) {
@@ -832,19 +844,13 @@ fn run_request(
     }
     if let RemoteOp::PrioSig { fetched } = &mut pending.op {
         if !*fetched {
-            crate::proc_create::raw::fetch_signals(c_p.as_ptr(), ctx);
+            raw::fetch_signals(c_p.as_ptr(), ctx);
             *fetched = true;
         }
         let mut sig_reds = in_reds;
         let mut state = ctx.proc_state().load(std::sync::atomic::Ordering::Acquire);
-        let done = crate::proc_create::raw::handle_incoming(
-            c_p.as_ptr(),
-            ctx,
-            &mut state,
-            &mut sig_reds,
-            in_reds,
-            true,
-        );
+        let done =
+            raw::handle_incoming(c_p.as_ptr(), ctx, &mut state, &mut sig_reds, in_reds, true);
         if state & arinsal_sched::psflg::EXITING != 0 {
             ctx.exit_permanent_sys_task_priority(SYS_PRIORITIES[index]);
         } else if !done {
@@ -864,17 +870,13 @@ fn run_request(
         }
         return sig_reds;
     }
-    let process = c_p.task();
     if let RemoteOp::FreeEtsFixation { address } = &pending.op {
-        crate::natives::ets::with_current_fixed_tables(process, |fixations, _| {
-            fixations.remove_address(*address);
-        });
-        return 1;
+        return crate::natives::ets::erts_db_execute_free_fixation(raw::psd(c_p), *address);
     }
     // Port of erts/emulator/beam/erl_process.c:10829-10833 and 10878-10895 (execute_sys_tasks,
     // F_DISABLE_GC with ERTS_PSTT_GC_MAJOR/MINOR/CLA), OTP-29.1.1: the task waits (reply
     // included) in the delayed queue until `erts_set_gc_state(1)` moves it back.
-    if !process.heap.gc_enabled()
+    if raw::process_flags(c_p) & F_DISABLE_GC != 0
         && matches!(
             pending.op,
             RemoteOp::Collect { .. } | RemoteOp::CopyLiteralArea { .. }
@@ -882,21 +884,22 @@ fn run_request(
     {
         // Only ERTS_PSTT_GC_MAJOR/MINOR charge a reduction for saving the task.
         let cost = i32::from(matches!(pending.op, RemoteOp::Collect { .. }));
-        save_gc_task(process, ctx, pending, index);
+        save_gc_task(raw::psd_mut(c_p), ctx, pending, index);
         return cost;
     }
     if let RemoteOp::Collect { major, .. } = &pending.op
         && (!*minor_gc || (!*major_gc && *major))
-        && !process.hibernated()
+        && raw::process_flags(c_p) & F_HIBERNATED == 0
     {
         if *major {
-            process.heap.request_full_sweep();
+            *raw::process_flags_mut(c_p) |= F_NEED_FULLSWEEP;
         }
-        crate::natives::code::code_mod_permission_before_gc(process, ctx.pid());
-        let gc_reds = crate::proc_create::raw::scheduler_gc_proc(process, in_reds);
-        crate::natives::code::code_mod_permission_after_gc(process, ctx.pid());
-        if process.heap.has_flag(F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC) {
-            process.dirty_sys_tasks.push(pending);
+        let runtime = raw::runtime(c_p);
+        crate::natives::code::code_mod_permission_before_gc(runtime, ctx.pid());
+        let gc_reds = raw::scheduler_gc_proc(c_p.as_ptr(), in_reds);
+        crate::natives::code::code_mod_permission_after_gc(runtime, ctx.pid());
+        if raw::process_flags(c_p) & (F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC) != 0 {
+            raw::dirty_sys_tasks(c_p).push(pending);
             ctx.set_dirty_active_sys();
             return gc_reds;
         }
@@ -904,7 +907,7 @@ fn run_request(
         if *major {
             *major_gc = true;
         }
-        return gc_reds + reply_request(process, ctx, pending);
+        return gc_reds + reply_sys_task(c_p, ctx, pending);
     }
     // `ERTS_PSTT_CLA` with the check flag is only queued when the signal handler
     // already estimated that a normal-scheduler scan is too expensive. erts moves it
@@ -912,27 +915,27 @@ fn run_request(
     // second maximum-reductions check.
     if let RemoteOp::CopyLiteralArea { area_id, how, .. } = &pending.op {
         if *how == arinsal_sched::LiteralCopyHow::CheckGc {
-            process.heap.set_flag(F_DIRTY_CHECK_CLA, true);
-            process.dirty_sys_tasks.push(pending);
+            *raw::process_flags_mut(c_p) |= F_DIRTY_CHECK_CLA;
+            raw::dirty_sys_tasks(c_p).push(pending);
             ctx.set_dirty_active_sys();
             return 0;
         }
-        let fcalls = if crate::trace::saves_calls(&process.psd) {
+        let fcalls = if crate::trace::saves_calls(raw::psd(c_p)) {
             in_reds - crate::process::CONTEXT_REDS
         } else {
             in_reds
         };
-        let gc_reds = crate::natives::sys::copy_literal_area(process, *area_id, fcalls)
+        let gc_reds = crate::natives::sys::copy_literal_area(c_p.task(), *area_id, fcalls)
             .expect("literal-copy system tasks have no failure result in erts");
-        if process.heap.has_flag(F_DIRTY_CLA) {
-            process.dirty_sys_tasks.push(pending);
+        if raw::process_flags(c_p) & F_DIRTY_CLA != 0 {
+            raw::dirty_sys_tasks(c_p).push(pending);
             return gc_reds;
         }
         *minor_gc = true;
         *major_gc = true;
-        return gc_reds.saturating_add(reply_request(process, ctx, pending));
+        return gc_reds.saturating_add(reply_sys_task(c_p, ctx, pending));
     }
-    reply_request(process, ctx, pending)
+    reply_sys_task(c_p, ctx, pending)
 }
 
 /// Execute dirty collections before answering the tasks that requested them.
@@ -945,29 +948,31 @@ pub(crate) fn execute_dirty_sys_tasks(
     use arinsal_term::pflags::{F_DIRTY_CHECK_CLA, F_DIRTY_CLA};
 
     if raw::process_flags(c_p) & (F_DIRTY_CHECK_CLA | F_DIRTY_CLA) != 0 {
-        let process = c_p.task();
-        let area_id = process
-            .dirty_sys_tasks
+        let area_id = raw::dirty_sys_tasks(c_p)
             .iter()
             .find_map(|task| match task.op {
                 RemoteOp::CopyLiteralArea { area_id, .. } => Some(area_id),
                 _ => None,
             })
             .expect("dirty CLA flags have a queued CLA task");
-        if process.heap.has_flag(F_DIRTY_CHECK_CLA) {
-            process.heap.set_flag(F_DIRTY_CHECK_CLA, false);
-            let need_gc = crate::natives::sys::check_dirty_literal_area(process, area_id);
-            process.heap.set_flag(F_DIRTY_CLA, need_gc);
+        if raw::process_flags(c_p) & F_DIRTY_CHECK_CLA != 0 {
+            *raw::process_flags_mut(c_p) &= !F_DIRTY_CHECK_CLA;
+            if raw::check_dirty_literal_area(c_p, area_id) {
+                *raw::process_flags_mut(c_p) |= F_DIRTY_CLA;
+            } else {
+                *raw::process_flags_mut(c_p) &= !F_DIRTY_CLA;
+            }
         }
-        if process.heap.has_flag(F_DIRTY_CLA) {
+        if raw::process_flags(c_p) & F_DIRTY_CLA != 0 {
+            let process = c_p.task();
             crate::natives::sys::copy_literal_area(process, area_id, process.heap.abi.fcalls)
                 .expect("dirty literal-copy system tasks have no failure result in erts");
         }
     }
-    c_p.task().run_dirty_gc();
-    let tasks = raw::take_dirty_sys_tasks(c_p);
+    Process::run_dirty_gc(c_p);
+    let tasks = std::mem::take(raw::dirty_sys_tasks(c_p));
     for pending in tasks.into_iter().rev() {
-        reply_request(c_p.task(), ctx, pending);
+        reply_sys_task(c_p, ctx, pending);
     }
     // erl_process.c:11238 (erts_execute_dirty_system_task), OTP-29.1.1:
     // leave DIRTY_ACTIVE_SYS set if schedule-in migrated before executing this task.
@@ -982,13 +987,13 @@ pub(crate) fn execute_dirty_sys_tasks(
 /// priority elevated meanwhile.
 // Port of erts/emulator/beam/erl_process.c:11758 (save_gc_task), OTP-29.1.1.
 fn save_gc_task(
-    process: &mut Process,
+    psd: &mut std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
     ctx: &RunCtx<'_, crate::Process>,
     task: Pending,
     prio: usize,
 ) {
     let qs = crate::proc_create::raw::erts_psd_get_mut::<SysTaskQueues>(
-        &mut process.psd,
+        psd,
         crate::proc_create::raw::ERTS_PSD_DELAYED_GC_TASK_QS,
     );
     match qs {
@@ -997,7 +1002,7 @@ fn save_gc_task(
             let mut qs = SysTaskQueues::default();
             qs.enqueue(prio, task);
             crate::proc_create::raw::erts_psd_set(
-                &mut process.psd,
+                psd,
                 crate::proc_create::raw::ERTS_PSD_DELAYED_GC_TASK_QS,
                 Some(Box::new(qs)),
             );
@@ -1058,6 +1063,52 @@ pub(crate) fn execute_sys_tasks(
     }
 }
 
+/// Send a system task result, using the request-owned terms for fixed replies.
+// Port of erts/emulator/beam/erl_process.c (execute_sys_tasks, erts_execute_dirty_system_task,
+// notify_sys_task_executed), OTP-29.1.1.
+fn reply_sys_task(
+    c_p: &mut crate::process::CP<'_>,
+    ctx: &mut RunCtx<'_, crate::Process>,
+    pending: Pending,
+) -> i32 {
+    let tag = match &pending.op {
+        RemoteOp::Collect { .. } => Term::atom(arinsal_term::atoms::GARBAGE_COLLECT),
+        RemoteOp::SystemTaskTest { .. } => crate::atom_cache::put("system_task_test"),
+        _ => Term::NIL,
+    };
+    let Pending { id, from, op } = pending;
+    match op {
+        RemoteOp::Collect { request_id, .. } | RemoteOp::SystemTaskTest { request_id } => {
+            let esdp = ctx.scheduler_data();
+            let sender = ctx.pid();
+            arinsal_sched::erts_proc_lookup_raw(esdp, from, |recipient| {
+                let id = request_id.term();
+                let id_words = arinsal_term::size_object(id);
+                let node =
+                    Message::alloc_message_fragment(sender.into(), id_words + 4, false, |heap| {
+                        let id = arinsal_term::copy_struct(id, heap, id_words)
+                            .expect("system task request id size");
+                        TermBuilder::new(heap).tuple3(
+                            tag,
+                            id,
+                            Term::atom(arinsal_term::atoms::TRUE),
+                        )
+                    });
+                let _ = arinsal_sched::erts_queue_message(esdp, recipient, sender, node);
+                1
+            })
+            .unwrap_or(0)
+        }
+        RemoteOp::CopyLiteralArea { request, .. } => crate::natives::sys::reply_literal_area_copy(
+            ctx,
+            request,
+            from,
+            Term::atom(arinsal_term::atoms::OK),
+        ),
+        op => reply_request(c_p.task(), ctx, Pending { id, from, op }),
+    }
+}
+
 /// Run a queued request and send its reply.
 pub(crate) fn reply_request(
     process: &mut Process,
@@ -1072,14 +1123,6 @@ pub(crate) fn reply_request(
     if matches!(op, RemoteOp::PrioSig { .. }) {
         return 0;
     }
-    if let RemoteOp::CopyLiteralArea { request, .. } = op {
-        return crate::natives::sys::reply_literal_area_copy(
-            ctx,
-            request,
-            from,
-            Term::atom(arinsal_term::atoms::OK),
-        );
-    }
     if let RemoteOp::GroupLeader { leader } = op {
         let success = match crate::natives::proc::set_group_leader(process, leader) {
             Ok(()) => true,
@@ -1091,12 +1134,8 @@ pub(crate) fn reply_request(
             }
             Err(error) => panic!("erts_set_group_leader has only a badarg failure: {error}"),
         };
-        group_leader_reply(process, from, id, success);
+        group_leader_reply(process.runtime, from, id, success);
         return 0;
-    }
-    if let RemoteOp::Collect { request_id, .. } = op {
-        let message = crate::natives::proc::fulfill_collect(process, request_id);
-        return notify_sys_task_executed(ctx, from, message);
     }
     let process_info = matches!(op, RemoteOp::Info { .. });
     if process_info {
@@ -1147,7 +1186,12 @@ fn send_process_info_reply(ctx: &mut RunCtx<'_, crate::Process>, requester: Pid,
 
 /// Send the `{Ref, Result}` reply from `group_leader/3` to its requester.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:5261-5292 (group_leader_reply), OTP-29.1.1.
-pub(crate) fn group_leader_reply(process: &mut Process, requester: Pid, id: u64, success: bool) {
+pub(crate) fn group_leader_reply(
+    runtime: &crate::process::Runtime,
+    requester: Pid,
+    id: u64,
+    success: bool,
+) {
     let mut heap = arinsal_term::message::MessageHeapBlock::with_words(6);
     let reference = Term::local_ref(&mut heap, arinsal_sched::unique::ordinary_ref_words(id));
     let reply = TermBuilder::new(&mut heap)
@@ -1162,8 +1206,7 @@ pub(crate) fn group_leader_reply(process: &mut Process, requester: Pid, id: u64,
         .expect("group_leader_reply has an infallible message heap in erts");
     let message = crate::process::Message::from_heap_block(reply, heap);
     // Port of erl_proc_sig_queue.c (group_leader_reply): the result is queued from `am_system`.
-    let scheduler = process
-        .runtime
+    let scheduler = runtime
         .scheduler()
         .expect("running process has its scheduler");
     match scheduler.send(Term::atom(arinsal_term::atoms::SYSTEM), requester, message) {
@@ -1173,34 +1216,37 @@ pub(crate) fn group_leader_reply(process: &mut Process, requester: Pid, id: u64,
 }
 
 /// `{Ref, undefined}` to the requester of a `process_info` signal the exiting target never ran.
-pub(crate) fn reply_request_failure(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    requester: Pid,
-    id: u64,
-) {
-    reply_failure(process, ctx, requester, id, RemoteOp::Info { items: None })
-}
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:5376-5415 (handle_process_info), OTP-29.1.1.
+pub(crate) fn reply_request_failure(ctx: &RunCtx<'_, crate::Process>, requester: Pid, id: u64) {
+    use arinsal_sched::OnHeapSend;
 
-/// The failure reply of request `op` to the requester of a signal the exiting target never ran.
-pub(crate) fn reply_failure(
-    process: &mut Process,
-    _ctx: &mut RunCtx<'_, crate::Process>,
-    requester: Pid,
-    id: u64,
-    op: RemoteOp,
-) {
-    if matches!(&op, RemoteOp::GroupLeader { .. }) {
-        group_leader_reply(process, requester, id, false);
-        return;
-    }
-    let reply = crate::natives::proc::failure_reply(process, id, op)
-        .and_then(Message::copy_from)
-        .expect("cleanup_sys_tasks has an infallible failure reply in erts");
-    match _ctx.send(requester, reply) {
-        Ok(()) | Err(arinsal_sched::Error::NoProcess) => {}
-        Err(error) => panic!("cleanup_sys_tasks reply send failed: {error}"),
-    }
+    let esdp = ctx.esdp();
+    let from = ctx.pid();
+    arinsal_sched::erts_proc_lookup_raw(esdp, requester, |rp| {
+        let ids = arinsal_sched::unique::ordinary_ref_words(id);
+        let result = Term::atom(arinsal_term::atoms::UNDEFINED);
+        let sent = arinsal_sched::erts_try_alloc_message_on_heap(esdp, rp, from, |receiver| {
+            if !crate::process::erts_try_alloc_message_on_heap(receiver, 0, 6) {
+                return None;
+            }
+            let mut heap = arinsal_term::HeapReservation::new(&mut receiver.heap, 6);
+            let reference = Term::local_ref(&mut heap, ids);
+            let reply = TermBuilder::new(&mut heap).tuple2(reference, result);
+            Some(Message::immediate(reply))
+        });
+        if sent != OnHeapSend::Queued {
+            let node = Message::alloc_message_fragment(
+                from.into(),
+                6,
+                sent == OnHeapSend::OffHeapMsgq,
+                |heap| {
+                    let reference = Term::local_ref(heap, ids);
+                    TermBuilder::new(heap).tuple2(reference, result)
+                },
+            );
+            let _ = arinsal_sched::erts_queue_message(esdp, rp, from, node);
+        }
+    });
 }
 
 /// Port of erts/emulator/beam/erl_process.c:11039 (cleanup_sys_tasks), OTP-29.1.1: the failure
@@ -1208,7 +1254,7 @@ pub(crate) fn reply_failure(
 fn fail_sys_task(process: &mut Process, ctx: &mut RunCtx<'_, crate::Process>, task: Pending) {
     match task.op {
         RemoteOp::FlushTraceMessages => {
-            crate::process::bump_fcalls(process, ctx.flush_trace_messages());
+            crate::process::bump_fcalls(&mut process.heap.abi.fcalls, ctx.flush_trace_messages());
         }
         RemoteOp::PrioSig { .. } => {}
         RemoteOp::FreeEtsFixation { .. } => {}

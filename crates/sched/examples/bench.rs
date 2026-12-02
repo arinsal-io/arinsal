@@ -75,7 +75,7 @@ impl Task for Dummy {
                         }
                     }
                     return {
-                        ctx.erts_proc_exit_free(this);
+                        ctx.erts_proc_exit_free(&mut 0);
                     };
                 }
                 Mode::Fanout {
@@ -93,7 +93,7 @@ impl Task for Dummy {
                         }
                     }
                     return {
-                        ctx.erts_proc_exit_free(this);
+                        ctx.erts_proc_exit_free(&mut 0);
                     };
                 }
                 Mode::Idle(started) => {
