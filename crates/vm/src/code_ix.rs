@@ -1,8 +1,8 @@
 //! Code indexes: the active and staging generations of a node's code tables.
 //!
 //! Port of erts/emulator/beam/code_ix.c and code_ix.h, OTP-29.1.1. Every table erts keeps per
-//! code index (module.c `module_tables`, export.c export tables, beam_ranges.c ranges) is a
-//! [`CodeTables`] here, one per code index. Readers use the tables of
+//! code index has a slot here. [`CodeTables`] holds the module, export and fun tables.
+//! Readers use the tables of
 //! `erts_active_code_ix()`; a loader holding the code modification permission copies the
 //! active tables into the staging index, changes them there, and a commit makes them active,
 //! so a running process sees either the old or the new generation of every table, never a mix.
@@ -10,16 +10,17 @@
 //! runs with `ERTS_SAVE_CALLS_CODE_IX`, whose address of every export is the save_calls
 //! dispatch fragment.
 
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub(crate) mod raw;
-use raw::{CodeRanges, RawSlot, RetireOp};
+use raw::{RANGES, RawSlot, RetireOp};
 pub(crate) use raw::{later_data, magic_from_later_data, magic_payload as raw_magic_payload};
 
 use crate::Process;
 use crate::load::CodeTables;
-use arinsal_sched::{ErtsThrPrgrLaterOp, RunCtx, Scheduler};
+use crate::process::Runtime;
+use arinsal_sched::{ErtsThrPrgrLaterOp, ProcRef, psflg, pxsflg};
 use arinsal_term::FunEntry;
 
 pub(crate) use arinsal_term::{ERTS_NUM_CODE_IX, ERTS_SAVE_CALLS_CODE_IX};
@@ -46,13 +47,203 @@ struct Permission {
     ended: bool,
 }
 
+/// One of the independent staging and modification permissions in code_ix.c.
+// Port of erts/emulator/beam/code_ix.c:52-82 (struct code_permission), OTP-29.1.1.
+pub(crate) struct CodePermission {
+    lock: Mutex<CodePermissionState>,
+    handover_flag: u32,
+}
+
+#[derive(Default)]
+struct CodePermissionState {
+    seized: bool,
+    owner: Option<usize>,
+    aux_owner: Option<usize>,
+    queue: raw::CodePermissionQueue,
+}
+
+enum CodePermissionWaiter {
+    Process(ProcRef<Process>),
+    Auxiliary {
+        key: usize,
+        work: Arc<dyn Fn() + Send + Sync>,
+    },
+}
+
+impl CodePermission {
+    fn new(handover_flag: u32) -> Self {
+        Self {
+            lock: Mutex::default(),
+            handover_flag,
+        }
+    }
+
+    // Port of erts/emulator/beam/code_ix.c:215-290 (try_seize_code_permission), OTP-29.1.1.
+    fn try_seize(&self, c_p: &mut Process) -> bool {
+        let probe = c_p.signal_probe().expect("code permission has a caller");
+        let xstate = probe.proc_xstate();
+        if xstate.load(Ordering::Relaxed) & self.handover_flag != 0 {
+            xstate.fetch_and(!self.handover_flag, Ordering::Relaxed);
+            return true;
+        }
+        let mut perm = self.lock.lock().unwrap();
+        let owner = c_p as *const Process as usize;
+        if !perm.seized {
+            perm.seized = true;
+            perm.owner = Some(owner);
+            return true;
+        }
+        debug_assert_ne!(perm.owner, Some(owner));
+        let waiter = probe.erts_proc_inc_refc::<Process>();
+        probe.erts_suspend_self();
+        perm.queue.push(CodePermissionWaiter::Process(waiter));
+        false
+    }
+
+    // Port of erts/emulator/beam/code_ix.c:215-290 (try_seize_code_permission), OTP-29.1.1.
+    fn try_seize_aux(&self, key: usize, work: Arc<dyn Fn() + Send + Sync>) -> bool {
+        let mut perm = self.lock.lock().unwrap();
+        if perm.seized {
+            if perm.aux_owner == Some(key) {
+                return true;
+            }
+            perm.queue
+                .push(CodePermissionWaiter::Auxiliary { key, work });
+            return false;
+        }
+        perm.seized = true;
+        perm.aux_owner = Some(key);
+        true
+    }
+
+    // Port of erts/emulator/beam/code_ix.c:292-360 (release_code_permission), OTP-29.1.1.
+    fn release(&self, runtime: &Runtime) {
+        let mut perm = self.lock.lock().unwrap();
+        debug_assert!(perm.seized);
+        perm.seized = false;
+        perm.owner = None;
+        perm.aux_owner = None;
+        let scheduler = runtime
+            .scheduler()
+            .expect("code permission has a scheduler");
+        while !perm.seized
+            && let Some(waiter) = perm.queue.pop()
+        {
+            match waiter {
+                CodePermissionWaiter::Process(waiter) => {
+                    let mut status = waiter.lock_status();
+                    if waiter.proc_state().load(Ordering::Relaxed) & psflg::EXITING == 0 {
+                        if waiter
+                            .proc_xstate()
+                            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |xstate| {
+                                (xstate & pxsflg::GC == 0).then_some(xstate | self.handover_flag)
+                            })
+                            .is_ok()
+                        {
+                            perm.seized = true;
+                            perm.owner =
+                                Some((&*waiter as *const arinsal_sched::Process<Process>) as usize);
+                        }
+                        scheduler.erts_resume_process_locked(&waiter, &mut status);
+                    }
+                }
+                CodePermissionWaiter::Auxiliary { key, work } => {
+                    perm.seized = true;
+                    perm.aux_owner = Some(key);
+                    let scheduler_id =
+                        arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
+                            esdp.scheduler_id()
+                                .expect("permission release runs on a normal scheduler")
+                        })
+                        .expect("permission release runs on a scheduler");
+                    scheduler.erts_schedule_misc_aux_work(scheduler_id, move || work());
+                }
+            }
+        }
+    }
+}
+
+/// Seize code modification permission or suspend the caller in its FIFO.
+// Port of erts/emulator/beam/code_ix.c:378 (erts_try_seize_code_mod_permission), OTP-29.1.1.
+pub(crate) fn try_seize_code_mod_permission(c_p: &mut Process) -> bool {
+    c_p.runtime.code.code_mod_permission.try_seize(c_p)
+}
+
+/// Seize code modification permission from an auxiliary job.
+// Port of erts/emulator/beam/code_ix.c:363 (erts_try_seize_code_mod_permission_aux), OTP-29.1.1.
+pub(crate) fn try_seize_code_mod_permission_aux(
+    runtime: &Runtime,
+    key: usize,
+    work: Arc<dyn Fn() + Send + Sync>,
+) -> bool {
+    runtime.code.code_mod_permission.try_seize_aux(key, work)
+}
+
+/// Release code modification permission and hand it to the next eligible waiter.
+// Port of erts/emulator/beam/code_ix.c:388 (erts_release_code_mod_permission), OTP-29.1.1.
+pub(crate) fn release_code_mod_permission(runtime: &Runtime) {
+    runtime.code.code_mod_permission.release(runtime);
+}
+
+/// Seize code staging permission or suspend the caller in its FIFO.
+// Port of erts/emulator/beam/code_ix.c:393 (erts_try_seize_code_stage_permission), OTP-29.1.1.
+pub(crate) fn try_seize_code_stage_permission(c_p: &mut Process) -> bool {
+    c_p.runtime.code.code_stage_permission.try_seize(c_p)
+}
+
+/// Release code staging permission and hand it to the next eligible waiter.
+// Port of erts/emulator/beam/code_ix.c:403 (erts_release_code_stage_permission), OTP-29.1.1.
+pub(crate) fn release_code_stage_permission(runtime: &Runtime) {
+    runtime.code.code_stage_permission.release(runtime);
+}
+
+/// Seize staging and modification permissions before starting a load.
+// Port of erts/emulator/beam/code_ix.c:407 (erts_try_seize_code_load_permission), OTP-29.1.1.
+pub(crate) fn try_seize_code_load_permission(c_p: &mut Process) -> bool {
+    if !try_seize_code_stage_permission(c_p) {
+        return false;
+    }
+    if try_seize_code_mod_permission(c_p) {
+        return true;
+    }
+    release_code_stage_permission(c_p.runtime);
+    false
+}
+
+/// Release both load permissions after abort or publication.
+// Port of erts/emulator/beam/code_ix.c:425 (erts_release_code_load_permission), OTP-29.1.1.
+pub(crate) fn release_code_load_permission(runtime: &Runtime) {
+    release_code_mod_permission(runtime);
+    release_code_stage_permission(runtime);
+}
+
+/// Reject a handoff before running GC or exiting. A process already holding a permission
+/// keeps it until its operation finishes.
+// Port of erts/emulator/beam/code_ix.c:430 (erts_reject_code_permissions), OTP-29.1.1.
+pub(crate) fn reject_code_permissions(runtime: &Runtime, xstate: &AtomicU32, flags: u32) {
+    if flags & pxsflg::HANDOVER_CODE_MOD_PERM != 0 {
+        release_code_mod_permission(runtime);
+        xstate.fetch_and(!pxsflg::HANDOVER_CODE_MOD_PERM, Ordering::Relaxed);
+    }
+    if flags & pxsflg::HANDOVER_CODE_STAGE_PERM != 0 {
+        release_code_stage_permission(runtime);
+        xstate.fetch_and(!pxsflg::HANDOVER_CODE_STAGE_PERM, Ordering::Relaxed);
+    }
+}
+
 /// Port of erts/emulator/beam/code_ix.h (`ErtsCodeBarrier`), OTP-29.1.1.
+#[repr(C)]
 pub(crate) struct ErtsCodeBarrier {
-    pub(crate) pending_schedulers: AtomicI32,
-    pub(crate) later_op: ErtsThrPrgrLaterOp,
-    pub(crate) size: usize,
-    pub(crate) later_function: Option<fn(*mut ())>,
-    pub(crate) later_data: *mut (),
+    pending_schedulers: AtomicI32,
+    later_op: ErtsThrPrgrLaterOp,
+    args: std::cell::UnsafeCell<CodeBarrierArgs>,
+}
+
+#[repr(C)]
+struct CodeBarrierArgs {
+    size: usize,
+    later_function: Option<fn(*mut ())>,
+    later_data: *mut (),
 }
 
 impl ErtsCodeBarrier {
@@ -60,9 +251,11 @@ impl ErtsCodeBarrier {
         Self {
             pending_schedulers: AtomicI32::new(0),
             later_op: ErtsThrPrgrLaterOp::new(),
-            size: 0,
-            later_function: None,
-            later_data: std::ptr::null_mut(),
+            args: std::cell::UnsafeCell::new(CodeBarrierArgs {
+                size: 0,
+                later_function: None,
+                later_data: std::ptr::null_mut(),
+            }),
         }
     }
 }
@@ -70,56 +263,21 @@ impl ErtsCodeBarrier {
 /// Port of erts/emulator/beam/code_ix.c:558 (`erts_schedule_code_barrier`) on the
 /// `CODE_IX_ISSUE_INSTRUCTION_BARRIERS` path, OTP-29.1.1.
 pub(crate) fn erts_schedule_code_barrier(
-    scheduler: &Scheduler<Process>,
     barrier: &ErtsCodeBarrier,
     later_function: fn(*mut ()),
     later_data: *mut (),
 ) {
-    erts_schedule_code_barrier_cleanup(scheduler, barrier, later_function, later_data, 0);
+    erts_schedule_code_barrier_cleanup(barrier, later_function, later_data, 0);
 }
 
 /// Port of erts/emulator/beam/code_ix.c:564 (`erts_schedule_code_barrier_cleanup`), OTP-29.1.1.
 pub(crate) fn erts_schedule_code_barrier_cleanup(
-    scheduler: &Scheduler<Process>,
     barrier: &ErtsCodeBarrier,
     later_function: fn(*mut ()),
     later_data: *mut (),
     size: usize,
 ) {
-    raw::erts_schedule_code_barrier_cleanup_on_scheduler(
-        scheduler,
-        barrier,
-        later_function,
-        later_data,
-        size,
-    );
-}
-
-/// [`erts_schedule_code_barrier`] from a running process (`esdp` of `RunCtx`).
-pub(crate) fn erts_schedule_code_barrier_from_ctx(
-    ctx: &mut RunCtx<'_, Process>,
-    barrier: &ErtsCodeBarrier,
-    later_function: fn(*mut ()),
-    later_data: *mut (),
-) {
-    erts_schedule_code_barrier_cleanup_from_ctx(ctx, barrier, later_function, later_data, 0);
-}
-
-/// [`erts_schedule_code_barrier_cleanup`] from a running process (`esdp` of `RunCtx`).
-pub(crate) fn erts_schedule_code_barrier_cleanup_from_ctx(
-    ctx: &mut RunCtx<'_, Process>,
-    barrier: &ErtsCodeBarrier,
-    later_function: fn(*mut ()),
-    later_data: *mut (),
-    size: usize,
-) {
-    raw::erts_schedule_code_barrier_cleanup_from_ctx(
-        ctx,
-        barrier,
-        later_function,
-        later_data,
-        size,
-    );
+    raw::erts_schedule_code_barrier_cleanup(barrier, later_function, later_data, size);
 }
 
 /// Port of erts/emulator/beam/code_ix.c:629 (`erts_blocking_code_barrier`), OTP-29.1.1.
@@ -143,23 +301,23 @@ static the_staging_code_index: AtomicU32 = AtomicU32::new(0);
 /// The node's code index state; the active and staging indexes are the globals
 /// [`the_active_code_index`] and `the_staging_code_index`, as in code_ix.c.
 pub(crate) struct CodeIndexes {
-    /// `module_tables[ERTS_NUM_CODE_IX]`, the export tables and the ranges of each code index.
+    /// `module_tables[ERTS_NUM_CODE_IX]` and the export and fun tables of each code index.
     tables: [RawSlot<CodeTables>; ERTS_NUM_CODE_IX],
-    /// `r[ERTS_NUM_CODE_IX]` in beam_ranges.c: sorted module ranges.
-    ranges: [RawSlot<CodeRanges>; ERTS_NUM_CODE_IX],
     /// Installed when the owning runtime creates its scheduler; boot-time replacements wait here.
     retire_hook: OnceLock<Box<dyn Fn(RetireOp) + Send + Sync>>,
     /// Boot and no-progress replacements stay owned here until scheduler progress resumes or the
     /// code indexes shut down; before scheduler creation there can be no concurrent table reader.
     pending_retired: Mutex<Vec<RetireOp>>,
+    code_mod_permission: CodePermission,
+    code_stage_permission: CodePermission,
     permission: Mutex<Permission>,
     released: Condvar,
     /// `erts_coverage_mode`: applies to modules loaded after it is set.
     coverage_mode: Mutex<arinsal_loader::CoverageMode>,
     /// `committer_state.barrier` of beam_bif_load.c: the later-op node of a staged commit.
     pub(crate) barrier: ErtsCodeBarrier,
-    /// Pid of the stager `commit_code_ix` resumes (`updater_process` analogue).
-    pub(crate) commit_pid: AtomicU64,
+    /// `committer_state.stager`; owns one process reference until commit.
+    commit_stager: AtomicPtr<()>,
 }
 
 impl CodeIndexes {
@@ -170,14 +328,15 @@ impl CodeIndexes {
         crate::beam_catches::beam_catches_init();
         Self {
             tables: std::array::from_fn(|_| RawSlot::new(Arc::clone(&initial))),
-            ranges: std::array::from_fn(|_| RawSlot::new(Arc::new(CodeRanges::new(0)))),
             retire_hook: OnceLock::new(),
             pending_retired: Mutex::new(Vec::new()),
+            code_mod_permission: CodePermission::new(pxsflg::HANDOVER_CODE_MOD_PERM),
+            code_stage_permission: CodePermission::new(pxsflg::HANDOVER_CODE_STAGE_PERM),
             permission: Mutex::default(),
             released: Condvar::new(),
             coverage_mode: Mutex::new(arinsal_loader::CoverageMode::None),
             barrier: ErtsCodeBarrier::new(),
-            commit_pid: AtomicU64::new(0),
+            commit_stager: AtomicPtr::new(std::ptr::null_mut()),
         }
     }
 
@@ -244,27 +403,6 @@ impl CodeIndexes {
         }
     }
 
-    /// Read ranges and module tables from one active code index without cloning their `Arc`s.
-    // Port of erts/emulator/beam/beam_ranges.c:307-327 and code_ix.c:51-79, OTP-29.1.1.
-    pub(crate) fn with_active_code<R>(
-        &self,
-        read: impl FnOnce(&[crate::beam_ranges::Range], &CodeTables) -> R,
-    ) -> R {
-        let index = self.active();
-        self.ranges[index].read(|ranges| {
-            ranges.with(|entries| self.tables[index].read(|tables| read(entries, tables)))
-        })
-    }
-
-    /// Read the active code index's module ranges: `r[erts_active_code_ix()]`, a plain pointer
-    /// load with no lock and no reference count.
-    // Port of erts/emulator/beam/beam_ranges.c:307-327 (find_range:
-    // `r[erts_active_code_ix()]`), OTP-29.1.1.
-    #[inline(always)]
-    pub(crate) fn with_active_code_ranges<R>(&self, read: impl FnOnce(&CodeRanges) -> R) -> R {
-        self.ranges[self.active()].read(read)
-    }
-
     /// Read the active export table without loading the unrelated module-range table.
     // Port of erts/emulator/beam/code_ix.h (`erts_active_code_ix`) and export.c
     // (`erts_find_export_entry` reads only the active export table), OTP-29.1.1.
@@ -276,61 +414,13 @@ impl CodeIndexes {
 
     /// Prepares the staging range array; active ranges are copied at end-staging.
     // Port of erts/emulator/beam/beam_ranges.c:118-137 (`erts_start_staging_ranges`), OTP-29.1.1.
-    fn stage_code_ranges(&self) {
+    fn stage_code_ranges(&self, num_new: usize) {
         let active = self.active();
         let staging = self.staging();
+        // Preloaded code creates its array on the first update, before index rotation.
         if active != staging {
-            let capacity = self.ranges[active].read(|ranges| ranges.with(<[_]>::len));
-            self.store_raw_slot(&self.ranges[staging], Arc::new(CodeRanges::new(capacity)));
+            RANGES.start_staging(active, staging, num_new);
         }
-    }
-
-    /// Appends active ranges that remain live and sorts the staging array.
-    // Port of erts/emulator/beam/beam_ranges.c:137-180 (`erts_end_staging_ranges`), OTP-29.1.1.
-    fn end_staging_code_ranges(&self) {
-        let index = self.staging();
-        let active = self.active();
-        self.ranges[index].read(|staging| {
-            staging.with_staging_mut(|ranges| {
-                if active != index {
-                    self.ranges[active].read(|active_ranges| {
-                        active_ranges.with(|active_entries| {
-                            ranges.extend(
-                                active_entries
-                                    .iter()
-                                    .filter(|range| range.end() > range.start())
-                                    .cloned(),
-                            );
-                        });
-                    });
-                }
-                ranges.retain(|range| range.end() > range.start());
-                ranges.sort_unstable_by_key(crate::beam_ranges::Range::start);
-            });
-            staging.set_midpoint();
-        });
-    }
-
-    /// Adds a compiled module range to the index being staged by the code loader.
-    // Port of erts/emulator/beam/beam_ranges.c:194-219 (erts_update_ranges), OTP-29.1.1.
-    pub(crate) fn add_staging_code_range(&self, range: crate::beam_ranges::Range) {
-        self.seize(true);
-        let index = self.staging();
-        self.ranges[index].read(|ranges| ranges.with_staging_mut(|entries| entries.push(range)));
-        self.release();
-    }
-
-    /// Removes a purged module range from the active range array.
-    // Port of erts/emulator/beam/beam_ranges.c:221-227 (erts_remove_from_ranges), OTP-29.1.1.
-    pub(crate) fn remove_code_range(&self, start: usize) {
-        self.seize(true);
-        let active = self.active();
-        self.ranges[active].read(|ranges| {
-            if let Some(range) = ranges.find_range(start) {
-                range.retire();
-            }
-        });
-        self.release();
     }
 
     /// Takes the staging tables for this thread, waiting while another thread holds them.
@@ -411,17 +501,10 @@ impl CodeIndexes {
     /// committed. Staging areas do not nest, as in erts.
     // Port of erts/emulator/beam/code_ix.c:120-129 (erts_start_staging_code_ix), module.c
     // (module_start_staging) and export.c:277-280 (export_start_staging), OTP-29.1.1.
-    // Purge markers also hold erts' stage permission (beam_bif_load.c:2112-2118).
-    pub(crate) fn start_staging(self: &Arc<Self>) -> Staging {
-        loop {
-            let nested = self.seize(false);
-            debug_assert!(!nested, "erts_start_staging_code_ix does not nest");
-            if !crate::natives::code::erts_purge_state().stage_permission_held() {
-                break;
-            }
-            self.release();
-            crate::natives::code::erts_purge_state().wait_for_stage_permission();
-        }
+    pub(crate) fn start_staging(self: &Arc<Self>, num_new: usize) -> Staging {
+        let nested = self.seize(false);
+        debug_assert!(!nested, "erts_start_staging_code_ix does not nest");
+        crate::beam_catches::beam_catches_start_staging();
         let mut copy = CodeTables::clone(&self.active_tables());
         // Port of erts/emulator/beam/module.c:270-308 (`copy_module` /
         // `module_start_staging`), OTP-29.1.1: each code index has its own `Module`
@@ -430,11 +513,11 @@ impl CodeIndexes {
         copy.stage_fun_entries(self.active(), self.staging());
         crate::export::export_start_staging(&copy, self.active(), self.staging());
         self.lock_permission().work = Some(copy);
-        self.stage_code_ranges();
-        crate::beam_catches::beam_catches_start_staging();
+        self.stage_code_ranges(num_new);
         Staging {
             code: Arc::clone(self),
             ended: false,
+            _owner: std::marker::PhantomData,
         }
     }
 
@@ -468,7 +551,6 @@ impl CodeIndexes {
     /// Publishes `tables` as the staging code index's tables and makes that index active.
     // Port of erts/emulator/beam/code_ix.c:142-171 (erts_commit_staging_code_ix), OTP-29.1.1.
     fn commit_tables(&self, mut tables: CodeTables) {
-        self.end_staging_code_ranges();
         tables.generation = next_generation();
         let tables = Arc::new(tables);
         self.store_slot(self.staging(), Arc::clone(&tables));
@@ -634,6 +716,8 @@ pub(crate) fn process_code_ix(saves_calls: bool) -> usize {
 pub(crate) struct Staging {
     code: Arc<CodeIndexes>,
     ended: bool,
+    /// The open stage can only be written by the thread that seized it.
+    _owner: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 /// A staging area after `erts_end_staging_code_ix`. The staging code index stays inactive until
@@ -652,6 +736,13 @@ impl EndedStaging {
 }
 
 impl Staging {
+    /// Appends a module image to the ranges of the staging index.
+    // Port of erts/emulator/beam/beam_ranges.c:194-219 (erts_update_ranges), OTP-29.1.1.
+    pub(crate) fn add_code_range(&self, range: crate::beam_ranges::Range) {
+        let index = self.ix();
+        RANGES.push_staging(index, index == self.code.active(), range);
+    }
+
     /// Changes the staging code index's tables.
     pub(crate) fn with<R>(&self, change: impl FnOnce(&mut CodeTables) -> R) -> R {
         // Only the permission holder touches the staging tables, so they are taken out while
@@ -679,6 +770,7 @@ impl Staging {
     // Port of erts/emulator/beam/code_ix.c:131-140 (erts_end_staging_code_ix), OTP-29.1.1.
     pub(crate) fn end(mut self) -> EndedStaging {
         crate::beam_catches::beam_catches_end_staging(true);
+        RANGES.end_staging(self.code.active(), self.ix());
         {
             let mut permission = self.code.lock_permission();
             debug_assert!(permission.depth == 1 && permission.work.is_some());
@@ -741,11 +833,6 @@ pub(crate) fn code_tables(code_ix: usize) -> &'static CodeTables {
 
 static CODE_IX: OnceLock<Arc<CodeIndexes>> = OnceLock::new();
 
-/// The code indexes once initialized.
-pub(crate) fn existing() -> Option<&'static Arc<CodeIndexes>> {
-    CODE_IX.get()
-}
-
 /// The process's code indexes. Port of erts/emulator/beam/code_ix.c (the_active_code_index,
 /// the_staging_code_index, and the per-index tables): one set per OS process.
 pub(crate) fn global() -> &'static Arc<CodeIndexes> {
@@ -796,7 +883,7 @@ mod tests {
         let code = private_indexes();
         let before = code.active_tables();
         let (active, staging_ix) = (code.active(), code.staging());
-        let staging = code.start_staging();
+        let staging = code.start_staging(0);
         assert_eq!(staging.ix(), staging_ix);
         staging.with(|tables| {
             tables.loaded.insert("staged_mod", 7);
@@ -812,7 +899,7 @@ mod tests {
         // A reader holding the previous generation keeps its consistent view.
         assert!(!before.loaded.contains_key("staged_mod"));
         // The next staging area starts from the new active tables.
-        let next = code.start_staging();
+        let next = code.start_staging(0);
         assert_eq!(
             next.with(|tables| tables.loaded.get("staged_mod").copied()),
             Some(7)
@@ -850,7 +937,7 @@ mod tests {
     #[test]
     fn only_a_commit_rotates_the_code_indexes() {
         let code = private_indexes();
-        let staging = code.start_staging();
+        let staging = code.start_staging(0);
         staging.with(|tables| {
             tables.loaded.insert("barrier_mod", 11);
         });
@@ -861,7 +948,7 @@ mod tests {
         ended.commit();
         assert!(code.active_tables().loaded.contains_key("barrier_mod"));
         let active = code.active();
-        drop(code.start_staging());
+        drop(code.start_staging(0));
         assert_eq!(code.active(), active);
     }
 
@@ -870,7 +957,7 @@ mod tests {
         let code = private_indexes();
         let before = code.active_tables();
         let (active, staging_ix) = (code.active(), code.staging());
-        let staging = code.start_staging();
+        let staging = code.start_staging(0);
         staging.with(|tables| {
             tables.loaded.insert("aborted_mod", 1);
         });
@@ -879,7 +966,7 @@ mod tests {
         assert_eq!(code.active_tables().generation, before.generation);
         assert!(!code.active_tables().loaded.contains_key("aborted_mod"));
         // A later staging area does not see the aborted change either.
-        let staging = code.start_staging();
+        let staging = code.start_staging(0);
         assert!(!staging.with(|tables| tables.loaded.contains_key("aborted_mod")));
         drop(staging);
     }
@@ -887,11 +974,11 @@ mod tests {
     #[test]
     fn staging_holds_the_code_modification_permission() {
         let code = private_indexes();
-        let staging = code.start_staging();
+        let staging = code.start_staging(0);
         let other = Arc::clone(&code);
         let (sender, receiver) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
-            let staging = other.start_staging();
+            let staging = other.start_staging(0);
             let seen = staging.with(|tables| tables.loaded.get("first_mod").copied());
             sender.send(seen).unwrap();
         });
@@ -927,7 +1014,7 @@ mod tests {
         assert_eq!(after.loaded.old("purged_mod"), Some(4));
         assert_ne!(after.generation, before.generation);
         // Inside a staging area the update lands in the staging tables.
-        let staging = code.start_staging();
+        let staging = code.start_staging(0);
         code.update_active(|tables| {
             tables.loaded.set_old("staged_purge", 5);
         });

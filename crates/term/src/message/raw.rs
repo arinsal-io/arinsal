@@ -14,6 +14,10 @@ use std::os::fd::RawFd;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+// SAFETY: mutable access to the factory is required to produce heap or release its fragments.
+// Shared references expose neither its unfinished words nor the off-heap cursor.
+unsafe impl Sync for super::MessageHeapFactory {}
+
 /// Byte offset of `ErlHeapFragment.mem`.
 pub const HFRAG_MEM_OFFSET: usize = crate::raw::heap_frag::HEAP_FRAG_MEM_OFFSET;
 
@@ -38,6 +42,43 @@ pub unsafe fn from_message_buffer(header: NonNull<HeapFragment>) -> NodeFragment
         memory: header.cast(),
         header,
     }
+}
+
+/// Initialize an `ErlHeapFragment` that occupies trailing storage in a signal.
+///
+/// # Safety
+///
+/// The caller owns an unpublished block covering the header and `words` additional words.
+// Port of erts/emulator/beam/erl_message.h (ERTS_INIT_HEAP_FRAG), OTP-29.1.1.
+pub unsafe fn init_inline_message_fragment<'a>(
+    header: NonNull<HeapFragment>,
+    words: usize,
+) -> FragmentMut<'a> {
+    // SAFETY: the caller provided aligned, writable storage for the header.
+    unsafe {
+        header.as_ptr().write(HeapFragment {
+            next: std::ptr::null_mut(),
+            off_heap: Default::default(),
+            alloc_size: words,
+            used_size: 0,
+            mem: [],
+        });
+    }
+    FragmentMut {
+        header,
+        _node: std::marker::PhantomData,
+    }
+}
+
+/// Release a signal's embedded fragment's off-heap owners before freeing the signal.
+///
+/// # Safety
+///
+/// The caller uniquely owns the initialized fragment and will release the enclosing allocation.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (destroy_process_info_sig), OTP-29.1.1.
+pub unsafe fn cleanup_inline_message_fragment(header: NonNull<HeapFragment>) {
+    // SAFETY: the fragment and its linked off-heap list are owned by the caller.
+    unsafe { crate::raw::cleanup_off_heap(header.as_ref().off_heap.first) };
 }
 
 /// Prefix shared by standalone message references and combined messages.

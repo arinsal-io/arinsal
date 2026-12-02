@@ -7,7 +7,6 @@
 //! sweep copies both heaps into a new young heap. Stack frame pointers into the
 //! current stack block are rebased; code pointers and CATCH words remain intact.
 
-use crate::VecHeap;
 use crate::bits::writable_gc_visit;
 use crate::hamt::{boxed_object_words, boxed_term_range};
 use crate::raw::heap_frag::{HeapFrag, MbufList};
@@ -962,10 +961,7 @@ impl ProcessHeap {
         let in_fragment = self
             .heap_frag_areas()
             .any(|(start, used)| first >= start && last < start + used * 8);
-        assert!(
-            in_young || in_fragment || self.detached,
-            "filler outside the heap"
-        );
+        assert!(in_young || in_fragment, "filler outside the heap");
         crate::heap::store(ptr, ((words as u64 - 1) << 6) | crate::POS_BIG);
     }
 
@@ -1005,28 +1001,6 @@ impl ProcessHeap {
     /// Allocate a heap fragment and return its pointer after it enters the owner list.
     pub fn gc_fragment(&mut self, words: usize) -> *mut u64 {
         self.heap_fragment(words)
-    }
-
-    /// Send every allocation to a separate growable heap until [`ProcessHeap::end_detached`].
-    ///
-    /// Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_process_info), OTP-29.1.1: erts
-    /// builds the answer to a signal request in the reply message's own heap fragment, so the
-    /// target's young heap, fragments and off-heap lists never see it. Terms built meanwhile
-    /// live only until `end_detached`.
-    pub fn begin_detached(&mut self) {
-        self.owners.detached = Some(Box::new(VecHeap::new()));
-        self.detached = true;
-    }
-
-    /// Whether allocations currently go to the detached heap.
-    pub fn is_detached(&self) -> bool {
-        self.detached
-    }
-
-    /// Drop the detached heap and everything built in it.
-    pub fn end_detached(&mut self) {
-        self.detached = false;
-        self.owners.detached = None;
     }
 
     /// Total words in the contiguous young heap and stack allocation.
@@ -1524,7 +1498,6 @@ impl ProcessHeap {
         // box when a previous collection left only default values behind.
         let old_vheap = self.owners.has_collection_state().then(|| {
             (
-                self.owners.vheap_min(),
                 self.owners.vheap_old_size(),
                 if major { 0 } else { self.owners.vheap_old() },
             )
@@ -1557,13 +1530,11 @@ impl ProcessHeap {
         }
         self.abi.gen_gcs = if major { 0 } else { self.abi.gen_gcs + 1 };
         self.bin_vheap = 0;
-        self.detached = false;
         self.set_gc_enabled(true);
         // Port of erts/emulator/beam/erl_gc.c:934 and 1100 (`FLAGS(p) &= ~F_FORCE_GC`),
         // OTP-29.1.1.
         self.set_force_gc(false);
-        if let Some((min, old_size, old)) = old_vheap {
-            self.owners.vheap.min = min;
+        if let Some((old_size, old)) = old_vheap {
             self.owners.vheap.old_size = old_size;
             self.owners.vheap.old = old;
         }
@@ -1727,7 +1698,7 @@ impl ProcessHeap {
         self.abi.bin_vheap_sz = next_vheap_size(
             self.abi.off_heap.overhead,
             self.abi.bin_vheap_sz,
-            self.owners.vheap_min(),
+            self.abi.min_vheap_size,
         );
         if on_heap_msgq {
             let pre_overhead = self.abi.off_heap.overhead;
@@ -1737,7 +1708,7 @@ impl ProcessHeap {
                 self.abi.bin_vheap_sz = next_vheap_size(
                     post_overhead,
                     self.abi.bin_vheap_sz,
-                    self.owners.vheap_min(),
+                    self.abi.min_vheap_size,
                 );
             }
         }
@@ -1776,7 +1747,7 @@ impl ProcessHeap {
             self.owners.vheap.old_size = next_vheap_size(
                 off_heap_overhead,
                 self.owners.vheap_old_size(),
-                self.owners.vheap_min(),
+                self.abi.min_vheap_size,
             );
         }
         crate::validate::check_heap_bits_if_active(self, msgq, "after collection");

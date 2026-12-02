@@ -439,12 +439,9 @@ fn lock_debug_bp() -> std::sync::MutexGuard<'static, FinishDebugBpInner> {
 
 fn schedule_barrier(runtime: &'static Runtime, barrier: &ErtsCodeBarrier, finisher: fn(*mut ())) {
     match runtime.scheduler() {
-        Ok(scheduler) => crate::code_ix::erts_schedule_code_barrier(
-            scheduler,
-            barrier,
-            finisher,
-            std::ptr::null_mut(),
-        ),
+        Ok(_) => {
+            crate::code_ix::erts_schedule_code_barrier(barrier, finisher, std::ptr::null_mut())
+        }
         Err(_) => finisher(std::ptr::null_mut()),
     }
 }
@@ -474,7 +471,7 @@ fn line_breakpoint_finisher(_ignored: *mut ()) {
     let (runtime, pid) = (inner.runtime.take(), inner.pid.take());
     drop(inner);
     if let Some(runtime) = runtime {
-        crate::natives::code::release_code_mod_permission(runtime);
+        crate::code_ix::release_code_mod_permission(runtime);
         if let Some(pid) = pid {
             crate::natives::code::resume_suspended(runtime, pid);
         }
@@ -536,7 +533,7 @@ fn debug_bp_finisher(_ignored: *mut ()) {
                 (inner.runtime.take(), inner.pid.take())
             };
             if let Some(runtime) = runtime {
-                crate::natives::code::release_code_mod_permission(runtime);
+                crate::code_ix::release_code_mod_permission(runtime);
                 if let Some(pid) = pid {
                     crate::natives::code::resume_suspended(runtime, pid);
                 }
@@ -569,14 +566,14 @@ fn breakpoint(
     let enable = enable == Term::atom(arinsal_term::atoms::TRUE);
     let pid = ctx.pid();
     let runtime = process.runtime;
-    if !crate::natives::code::try_seize_code_mod_permission(runtime, process, pid) {
+    if !crate::code_ix::try_seize_code_mod_permission(process) {
         return Err(crate::natives::bif::erts_bif_yield(
             process,
             crate::bif_table::bif_index("erl_debugger", "breakpoint", 3),
             &trap_args,
         ));
     }
-    let release_on_error = || crate::natives::code::release_code_mod_permission(runtime);
+    let release_on_error = || crate::code_ix::release_code_mod_permission(runtime);
     let Some(&id) = code_tables(erts_active_code_ix()).loaded.get(&module) else {
         release_on_error();
         return result_error(
@@ -630,8 +627,7 @@ fn breakpoint(
         inner.enable = enable;
         inner.stage = 0;
     }
-    crate::code_ix::erts_schedule_code_barrier_from_ctx(
-        ctx,
+    crate::code_ix::erts_schedule_code_barrier(
         &FINISH_LINE_BP.barrier,
         line_breakpoint_finisher,
         std::ptr::null_mut(),
@@ -1091,7 +1087,13 @@ fn notify_breakpoint_hit(
         event,
     ]);
     let message = from_owned_term(process, &envelope)?;
-    process.send_message(registration.pid.to_term().ok_or_else(badarg)?, message)?;
+    // erts_send_debugger_event queues from the debugger with an undefined token.
+    let message = crate::process::Message::copy_from(message)?;
+    process
+        .runtime
+        .scheduler()?
+        .send(registration.pid, registration.pid, message)
+        .map_err(|error| VmError::Unsupported(format!("debugger event: {error}")))?;
     Ok(Term::atom(arinsal_term::atoms::OK))
 }
 
@@ -1136,7 +1138,7 @@ fn debug_breakpoint(
     }
     let pid = ctx.pid();
     let runtime = process.runtime;
-    if !crate::natives::code::try_seize_code_mod_permission(runtime, process, pid) {
+    if !crate::code_ix::try_seize_code_mod_permission(process) {
         return Err(crate::natives::bif::erts_bif_yield(
             process,
             crate::bif_table::bif_index("erts_debug", "breakpoint", 2),
@@ -1165,8 +1167,7 @@ fn debug_breakpoint(
         inner.enabled = enabled;
         inner.stage = 0;
     }
-    crate::code_ix::erts_schedule_code_barrier_from_ctx(
-        ctx,
+    crate::code_ix::erts_schedule_code_barrier(
         &FINISH_DEBUG_BP.barrier,
         debug_bp_finisher,
         std::ptr::null_mut(),

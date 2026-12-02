@@ -1,13 +1,14 @@
 //! A second `load_module` of the same module is visible only after the code barrier
 //! commits (`erts_schedule_code_barrier` then `erts_commit_staging_code_ix`). Callers
-//! then see the new export, and `check_old_code` is true until purge.
+//! then see the new export and the source locations of the active code.
 
 use arinsal_difftest::{CallResult, RefErl};
 
 const TARGET_V1: &str = r#"
 -module(hot_load_target).
--export([value/0, caught/1]).
+-export([value/0, caught/1, fail/0]).
 value() -> one.
+fail() -> erlang:error(one).
 caught(Fun) ->
     try Fun()
     catch throw:Reason -> {one, Reason}
@@ -16,8 +17,10 @@ caught(Fun) ->
 
 const TARGET_V2: &str = r#"
 -module(hot_load_target).
--export([value/0, caught/1]).
+-export([value/0, caught/1, fail/0]).
 value() -> two.
+
+fail() -> erlang:error(two).
 caught(Fun) ->
     try Fun()
     catch throw:Reason -> {two, Reason}
@@ -33,17 +36,28 @@ run() -> run(?V1, ?V2).
 run(V1, V2) ->
     {module, hot_load_target} = erlang:load_module(hot_load_target, V1),
     One = hot_load_target:value(),
+    FirstFrame = frame(),
     OldCatch = hot_load_target:caught(fun() ->
         {module, hot_load_target} = erlang:load_module(hot_load_target, V2),
         throw(old_catch)
     end),
     Two = hot_load_target:value(),
+    SecondFrame = frame(),
     NewCatch = hot_load_target:caught(fun() -> throw(new_catch) end),
     Old = erlang:check_old_code(hot_load_target),
     Deleted = code:delete(hot_load_target),
     Purged = code:purge(hot_load_target),
     After = catch hot_load_target:value(),
-    {One, Two, OldCatch, NewCatch, Old, Deleted, Purged, After}.
+    {module, hot_load_target} = erlang:load_module(hot_load_target, V1),
+    {One, Two, OldCatch, NewCatch, Old, Deleted, Purged, After,
+     FirstFrame, SecondFrame, frame()}.
+
+frame() ->
+    try hot_load_target:fail()
+    catch error:Reason:Stack ->
+        [Frame | _] = Stack,
+        {Reason, Frame}
+    end.
 "#;
 
 #[test]

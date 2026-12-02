@@ -75,6 +75,8 @@ impl ErtsAlcType {
     pub(crate) const UNDEF: Self = Self::named("UNDEF");
     /// Process young heap (`ERTS_ALC_T_HEAP`).
     pub const HEAP: Self = Self::named("HEAP");
+    /// Saved X registers beyond a process's inline array (`ERTS_ALC_T_ARG_REG`).
+    pub const ARG_REG: Self = Self::named("ARG_REG");
     /// Process old heap (`ERTS_ALC_T_OLD_HEAP`).
     pub const OLD_HEAP: Self = Self::named("OLD_HEAP");
     /// Process dictionary (`ERTS_ALC_T_PROC_DICT`).
@@ -105,6 +107,8 @@ impl ErtsAlcType {
     pub const DRV_BINARY: Self = Self::named("DRV_BINARY");
     /// Loaded module entries (`ERTS_ALC_T_MODULE`).
     pub const MODULE: Self = Self::named("MODULE");
+    /// Per-index module address ranges (`ERTS_ALC_T_MODULE_REFS`).
+    pub const MODULE_REFS: Self = Self::named("MODULE_REFS");
     /// Atom entries (`ERTS_ALC_T_ATOM`).
     pub const ATOM: Self = Self::named("ATOM");
     /// Atom text (`ERTS_ALC_T_ATOM_TXT`).

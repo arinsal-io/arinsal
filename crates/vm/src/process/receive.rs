@@ -4,6 +4,8 @@ use super::*;
 use arinsal_sched::psflg;
 use arinsal_term::ErtsSignalPrivQueues as SigQs;
 
+mod raw;
+
 /// Allocation policy for messages currently entering a process mailbox.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum MessageQueueData {
@@ -62,6 +64,7 @@ impl Process {
     // OTP-29.1.1.
     pub(crate) fn erts_change_message_queue_management(
         &mut self,
+        c_p: &arinsal_sched::Process<Self>,
         new_state: Term,
     ) -> Result<Term, VmError> {
         let old = self.message_queue_data().to_term();
@@ -87,11 +90,8 @@ impl Process {
             }
             Some(arinsal_term::atoms::ON_HEAP) => {
                 let scheduler = self.runtime.scheduler()?;
-                let probe = *self
-                    .signal_probe()
-                    .expect("process changing its message queue");
                 let flags = &mut self.heap.abi.sig_qs.flags;
-                probe.set_on_heap_msgq(scheduler, flags);
+                c_p.set_on_heap_msgq(scheduler, flags);
                 if *flags & SigQs::FS_OFF_HEAP_MSGQ_CHNG == 0 {
                     self.heap
                         .abi
@@ -112,11 +112,11 @@ impl Process {
 /// Outcome of [`Process::receive_helper`] (`*msgpp` / `*get_outp`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReceiveHelper {
-    /// A message is available at the save pointer.
-    Message,
-    /// No message in any queue: continue to the wait instruction.
+    /// The message node at the save pointer.
+    Message(MessageNodePtr),
+    /// No message at save or signal to handle. Continue to wait with MSGQ held.
     Wait,
-    /// Out of reductions: yield and rerun `loop_rec`.
+    /// Suspended or out of reductions. Schedule out and resume at `loop_rec`.
     Yield,
     /// A handled exit signal made the process exiting: it schedules out to terminate at
     /// `c_p->i = beam_exit`.
@@ -160,107 +160,6 @@ impl Process {
             }
         }
         false
-    }
-
-    /// The receive helper `loop_rec` runs at the end of the message queue: fetch the outer
-    /// queue and handle signals until a message is available at the save pointer, the queues
-    /// are empty, or `fcalls` run out. Returns the reductions consumed. An exit signal that
-    /// makes the process exiting ends it with `Exiting`.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:7729-7860
-    // (erts_proc_sig_receive_helper), OTP-29.1.1.
-    pub(crate) fn receive_helper(&mut self, fcalls: i32) -> (i32, ReceiveHelper) {
-        match self.receive_helper_signals(fcalls) {
-            Ok(result) => result,
-            // erts' signal handling cannot fail; here a handler's failure (a heap term it
-            // could not build) is the reason the process exits with, through the one exit
-            // path an incoming signal takes: erts_set_self_exiting, then `jmp c_p->i`
-            // (beam_exit) once the process schedules out.
-            // A dirty system task or a yield asked for by a handler leaves the process
-            // runnable: its state bits send it on at schedule-out.
-            Err(VmError::Dirty(_) | VmError::Yield) => (0, ReceiveHelper::Yield),
-            Err(error) => {
-                let reason = super::exit::exit_reason_from(self, &error);
-                Self::with_current_ctx(self, |process, ctx| {
-                    process.erts_set_self_exiting(ctx, reason);
-                });
-                self.heap.abi.flags &= !arinsal_term::pflags::F_DELAY_GC;
-                self.heap.abi.arity = 0;
-                self.heap.abi.current = std::ptr::null();
-                (0, ReceiveHelper::Exiting)
-            }
-        }
-    }
-
-    /// `f` on `c_p` and the run context of the scheduler it runs on (`erts_proc_sched_data`),
-    /// for the parts of the helper that handle signals.
-    #[inline(never)]
-    fn with_current_ctx<R>(
-        c_p: &mut Self,
-        f: impl FnOnce(&mut Self, &mut arinsal_sched::RunCtx<'_, crate::Process>) -> R,
-    ) -> R {
-        arinsal_sched::erts_proc_sched_data(c_p, |c_p, esdp| {
-            arinsal_sched::RunCtx::with_current(esdp, |ctx| f(c_p, ctx))
-        })
-        .flatten()
-        .expect("the helper runs on the scheduler's current process")
-    }
-
-    fn receive_helper_signals(&mut self, fcalls: i32) -> Result<(i32, ReceiveHelper), VmError> {
-        // `neg_o_reds` is nonzero only while saving calls (`save_calls`).
-        let mut left_reds = fcalls;
-        let mut consumed_reds = 0;
-        loop {
-            if self.sig_cont_empty() {
-                consumed_reds += 4;
-                left_reds -= 4;
-                // No signal was queued: the msgq lock stays held for the wait instruction
-                // the receive continues at (ERTS_PROC_LOCKS_MSG_RECEIVE).
-                if self.probe_fetch_signals_receive() {
-                    return Ok((consumed_reds, ReceiveHelper::Wait));
-                }
-                // Messages may have been moved directly to the message queue.
-                if self.inbox.peek().is_some() {
-                    return Ok((consumed_reds, ReceiveHelper::Message));
-                }
-                if left_reds <= 0 {
-                    break;
-                }
-                // The fetched signals all went away while moved (messages to an inactive
-                // alias): fetch again, under the lock.
-                if self.sig_cont_empty() {
-                    continue;
-                }
-            }
-            // At least the preferred amount of reductions.
-            let mut reds = SIG_HANDLE_REDS_MAX_PREFERED;
-            let max_reds = left_reds.max(reds);
-            // The run context the signal handlers take is built only here, where signals are
-            // handled (erts passes `c_p` and reads `esdp` through it).
-            let exiting = Self::with_current_ctx(self, |process, ctx| {
-                let mut state = ctx.proc_state().load(Ordering::Relaxed);
-                crate::proc_create::raw::handle_incoming(
-                    process, ctx, &mut state, &mut reds, max_reds, true,
-                );
-                state & arinsal_sched::psflg::EXITING != 0
-            });
-            consumed_reds += reds;
-            left_reds -= reds;
-            // erl_proc_sig_queue.c:7826-7846: exited by an incoming signal, the process must
-            // schedule out in order to terminate.
-            if exiting {
-                self.heap.abi.flags &= !arinsal_term::pflags::F_DELAY_GC;
-                self.heap.abi.arity = 0;
-                self.heap.abi.current = std::ptr::null();
-                return Ok((consumed_reds, ReceiveHelper::Exiting));
-            }
-            if self.inbox.peek().is_some() {
-                return Ok((consumed_reds, ReceiveHelper::Message));
-            }
-            if left_reds <= 0 {
-                break;
-            }
-        }
-        Ok((consumed_reds, ReceiveHelper::Yield))
     }
 
     /// A message sent through an alias is handled only while the alias is active, and a
@@ -346,12 +245,38 @@ impl Process {
         next: SaveField,
         traced: bool,
     ) -> i32 {
+        use arinsal_term::message::sigtag;
+
+        let tag = MessageNode::tag_of(signal);
         let event = MessageNode::value_of(signal).expect("queued alternative-action message");
         let Payload::Message(message, _) = &event.payload else {
             unreachable!("the alternative-action signal holds a message");
         };
-        let alias = message.alias;
-        let priority = message.is_priority();
+        // erl_proc_sig_queue.c (get_altact_msg_data): the local signal carries the
+        // sender, message, optional alias and optional token in its info tuple.
+        let local = sigtag::is_local_altact(tag).then(|| {
+            let extra = sigtag::xtra(tag);
+            let mut fields = arinsal_term::raw::Tuple::try_from(message.term)
+                .expect("local alternative-action info tuple")
+                .elements();
+            let _from = fields.next().expect("alternative-action sender");
+            let term = fields.next().expect("alternative-action message");
+            let alias = if extra & sigtag::ALTACT_ALIAS != 0 {
+                fields.next().expect("alternative-action alias")
+            } else {
+                Term::NIL
+            };
+            let token = if extra & sigtag::ALTACT_TOKEN != 0 && !message.seq_nil {
+                fields.next().expect("alternative-action token")
+            } else {
+                Term::NIL
+            };
+            (term, alias, token, extra & sigtag::ALTACT_PRIO != 0)
+        });
+        let (alias, priority) = local.map_or_else(
+            || (message.alias, message.is_priority()),
+            |(_, alias, _, priority)| (alias, priority),
+        );
         let Some((alias_priority, prio_alias_deactivated)) =
             self.alias_message_accepted(ctx, alias)
         else {
@@ -361,7 +286,21 @@ impl Process {
 
         let mut cnt = 1;
         let event = MessageNode::value_mut_of(signal).expect("queued alternative-action message");
-        queued_mut(event).alias = Term::NIL;
+        let message = queued_mut(event);
+        message.alias = Term::NIL;
+        if let Some((term, _, token_term, _)) = local {
+            message.term = term;
+            if token_term == Term::NIL {
+                message.seq_nil = true;
+            } else {
+                let owned = arinsal_term::to_owned(token_term).expect("local sequential token");
+                let mut token = crate::seq_trace::Token::from_dist(&owned)
+                    .expect("well-formed local sequential token")
+                    .expect("non-nil sequential token");
+                *token.heap_ref_mut() = token_term;
+                message.attach_seq_token(token);
+            }
+        }
         if priority && alias_priority {
             let mut node = self.sig_cont_mut().remove_nm_sig(signal, None);
             let message = queued_mut(&mut node);

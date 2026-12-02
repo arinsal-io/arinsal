@@ -66,9 +66,13 @@ impl Process {
     /// process has that resource.
     fn exit_stage1(&mut self, vm: &mut Vm, ctx: &mut RunCtx<'_, crate::Process>, reason: Term) {
         let resources = proc_flags::resources_to_clean(ctx.exit_flags());
-        if resources & proc_flags::CODE_PERM != 0 {
-            crate::natives::code::code_mod_permission_process_exit(self, ctx.pid());
-        }
+        let probe = self.signal_probe().expect("the exiting process holds MAIN");
+        let xstate = probe.proc_xstate();
+        crate::code_ix::reject_code_permissions(
+            self.runtime,
+            xstate,
+            xstate.load(Ordering::Relaxed),
+        );
         crate::natives::proc::trace_finish_process_exit(self);
         // erl_process.c:14221: the exit trace is emitted only when F_TRACE_PROCS is set.
         if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::PROCS) {
@@ -304,6 +308,10 @@ impl Process {
         // halves, of remote origins in the monitor tree and of local ones in the list.
         let monitors = self.monitors.drain();
         for monitor in monitors {
+            if monitor.view().kind() == crate::monitor_link::node_type::MONITOR_NODES {
+                crate::node_tables::erts_monitor_nodes_delete(monitor);
+                continue;
+            }
             if monitor.view().kind() == crate::monitor_link::node_type::MONITOR_SUSPEND {
                 crate::signals::erts_proc_sig_send_demonitor(ctx.esdp(), ctx.pid(), monitor);
                 continue;
@@ -473,10 +481,7 @@ pub(super) fn report_process_error(
             .list_from_iter(values)
             .map_err(|error| VmError::Unsupported(format!("process error args: {error:?}")))
     })();
-    let group_leader = process
-        .group_leader
-        .and_then(Pid::to_term)
-        .unwrap_or(Term::NIL);
+    let group_leader = process.heap.abi.group_leader;
     if let Ok(args) = built {
         crate::utils::send_error_term_to_logger(runtime, ctx.pid(), group_leader, format, args);
     }

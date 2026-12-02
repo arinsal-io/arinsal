@@ -125,8 +125,12 @@ impl Task for Probe {
         })
     }
 
-    fn finish_dirty_job(&mut self, _result: Box<dyn std::any::Any>, _esdp: &Self::SchedulerData) {
-        self.dirty_done = true;
+    fn finish_dirty_job(
+        c_p: &mut arinsal_sched::CP<'_, Self>,
+        _result: Box<dyn std::any::Any>,
+        _esdp: &Self::SchedulerData,
+    ) {
+        c_p.task().dirty_done = true;
     }
 }
 

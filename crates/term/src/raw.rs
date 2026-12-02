@@ -59,8 +59,7 @@ pub unsafe fn halloc(p: *mut ProcessHeap, words: usize, extra: usize) -> *mut u6
     // SAFETY: the owner holds MAIN and can advance HTOP and use the fragments exclusively.
     unsafe {
         let top = (*p).abi.htop;
-        if (*p).detached
-            || (*p).abi.heap.is_null()
+        if (*p).abi.heap.is_null()
             || (heap_limit_addr(top, (*p).abi.stop).wrapping_sub(top as usize) >> 3) < words
         {
             return erts_heap_alloc(p, words, extra);
@@ -70,22 +69,102 @@ pub unsafe fn halloc(p: *mut ProcessHeap, words: usize, extra: usize) -> *mut u6
     }
 }
 
+// Port of erts/emulator/beam/erl_bif_info.c (erts_bld_bin_list, bld_magic_ref_bin_list),
+// OTP-29.1.1. Each BinRef and magic reference keeps its binary alive through both passes.
+pub(crate) fn process_info_bin_list(
+    process: &ProcessHeap,
+    magic: bool,
+    mut builder: Option<&mut crate::TermBuilder<'_, BlockHeap<'_>>>,
+) -> (usize, Term) {
+    let mut words = 0;
+    let mut list = Term::NIL;
+    for_each_process_info_binary(process, magic, |binary, size| {
+        words += 6
+            + 2 * usize::from(binary > crate::MAX_SMALL as usize)
+            + 2 * usize::from(size > crate::MAX_SMALL as usize);
+        if let Some(builder) = builder.as_deref_mut() {
+            let count = Term::make_small(process_info_binary_refcount(binary, magic) as i64);
+            let address = builder.int_from_u64(binary as u64);
+            let size = builder.int_from_u64(size as u64);
+            let row = builder.tuple3(address, size, count);
+            list = builder.cons(row, list);
+        }
+    });
+    (words, list)
+}
+
+pub(crate) fn for_each_process_info_binary(
+    process: &ProcessHeap,
+    magic: bool,
+    mut visit: impl FnMut(usize, usize),
+) {
+    let ordinary_heads = [process.abi.off_heap.first, process.owners.wrt_bins]
+        .into_iter()
+        .chain(
+            heap_frag::iter(process.abi.mbuf.as_ptr()).map(|fragment| fragment.off_heap_first()),
+        );
+    let heads = ordinary_heads.take(if magic { 1 } else { usize::MAX });
+    for mut head in heads {
+        while head != 0 {
+            use crate::heap::{OffHeapKind, off_heap_node_kind};
+            let kind = off_heap_node_kind(head);
+            if (magic && kind == OffHeapKind::Magic) || (!magic && kind == OffHeapKind::BinRef) {
+                let address = load(head + 8) as usize;
+                let size = if magic {
+                    // SAFETY: this live magic reference holds the count for the binary header.
+                    let binary =
+                        unsafe { &*std::ptr::with_exposed_provenance::<crate::MagicRef>(address) };
+                    binary.orig_size()
+                } else {
+                    load(address + 24) as usize
+                };
+                visit(address, size);
+            }
+            head = load(head + 16) as usize;
+        }
+    }
+}
+
+pub(crate) fn process_info_binary_refcount(address: usize, magic: bool) -> usize {
+    if magic {
+        // SAFETY: called during a live process off-heap walk, which holds this magic binary.
+        unsafe { &*std::ptr::with_exposed_provenance::<crate::MagicRef>(address) }.refc()
+    } else {
+        // SAFETY: the live BinRef retains an aligned Binary.intern.refc word.
+        unsafe {
+            &*std::ptr::with_exposed_provenance::<std::sync::atomic::AtomicUsize>(address + 16)
+        }
+        .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl crate::HeapFactoryBuilder<'_> {
+    /// Build the sized list of binary references or magic references in this factory block.
+    // Port of erts/emulator/beam/erl_bif_info.c (process_info_aux), OTP-29.1.1.
+    pub fn build_process_info_bin_list(&mut self, magic: bool) -> Term {
+        let words = self.words_left().expect("bounded factory block");
+        if words == 0 {
+            return Term::NIL;
+        }
+        let start = self
+            .alloc_halloc(words)
+            .cast::<std::mem::MaybeUninit<u64>>();
+        // SAFETY: the factory reserved exactly this block and no other reader uses its words.
+        let memory = unsafe { std::slice::from_raw_parts_mut(start, words) };
+        let mut block = BlockHeap::over_uninit(memory);
+        let mut builder = crate::TermBuilder::new(&mut block);
+        let (used, list) = process_info_bin_list(self.process_heap(), magic, Some(&mut builder));
+        debug_assert_eq!(used, words);
+        list
+    }
+}
+
 // Port of erts/emulator/beam/utils.c:135-192 (erts_heap_alloc), OTP-29.1.1.
 #[cold]
 #[inline(never)]
 unsafe fn erts_heap_alloc(p: *mut ProcessHeap, words: usize, extra: usize) -> *mut u64 {
     // SAFETY: the owner holds MAIN and owns the fragment list and its used-word count.
     unsafe {
-        if (*p).detached
-            && let Some(ptr) = (*p)
-                .owners
-                .0
-                .detached
-                .as_deref_mut()
-                .and_then(|heap| heap.alloc_with_extra(words, extra))
-        {
-            return ptr;
-        }
         if let Some(bp) = (*p).abi.mbuf.head() {
             let used = bp.used_size();
             if words <= bp.alloc_size() - used {

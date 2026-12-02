@@ -378,7 +378,15 @@ pub(crate) fn erl_create_process(
         )?;
     }
     if so.r#async && !so.no_smsg {
-        erts_send_local_spawn_reply(parent, parent_pid, pid, so.tag, spawn_ref, seq_reply_token)?;
+        erts_send_local_spawn_reply(
+            parent,
+            Some(pid),
+            so.tag,
+            spawn_ref,
+            pid.to_term()
+                .ok_or_else(|| VmError::Unsupported("pid limit".into()))?,
+            seq_reply_token,
+        )?;
     }
     // add2runq on the parent's run queue: `erts_proc_sched_data(parent)`.
     arinsal_sched::erts_proc_sched_data(parent, |_, esdp| {
@@ -439,10 +447,7 @@ fn seq_spawn_events(
     let owned = |term: Term| {
         arinsal_term::to_owned(term).unwrap_or_else(|_| arinsal_etf::OwnedTerm::atom("undefined"))
     };
-    let group_leader = parent
-        .group_leader_pid(parent_pid)
-        .to_term()
-        .unwrap_or(Term::NIL);
+    let group_leader = parent.heap.abi.group_leader;
     let arity = Term::small(arity as i64).unwrap_or(Term::NIL);
     let request_message = arinsal_etf::OwnedTerm::tuple(vec![
         arinsal_etf::OwnedTerm::atom("spawn_request"),
@@ -473,35 +478,43 @@ fn seq_spawn_events(
     })
 }
 
-/// `erts_send_local_spawn_reply(parent, ..., child, tag, ref, result, token)`: `{Tag, Ref, ok,
-/// Pid}` queued from the child to the parent before the child can run, so the parent sees it
-/// ahead of anything the child sends.
+/// Queue `{Tag, Ref, ok, Pid}` from the child, or an error reply from the local node.
 // Port of erts/emulator/beam/erl_process.c:13146 (erts_send_local_spawn_reply), OTP-29.1.1.
-fn erts_send_local_spawn_reply(
+pub(crate) fn erts_send_local_spawn_reply(
     parent: &mut Process,
-    parent_pid: Pid,
-    child: Pid,
+    child: Option<Pid>,
     tag: Term,
     reference: Term,
+    result: Term,
     token: Option<crate::seq_trace::Token>,
 ) -> Result<(), VmError> {
-    let pid_term = child
-        .to_term()
-        .ok_or_else(|| VmError::Unsupported("pid limit".into()))?;
+    let parent_pid = parent.self_pid().expect("spawn request has a parent");
+    let status = Term::atom(if child.is_some() {
+        atoms::OK
+    } else {
+        atoms::ERROR
+    });
     let message = {
         let mut heap = arinsal_term::ProcessHeapHandle(&mut parent.heap);
         TermBuilder::new(&mut heap)
-            .tuple(&[tag, reference, Term::atom(atoms::OK), pid_term])
+            .tuple(&[tag, reference, status, result])
             .map_err(|error| VmError::Unsupported(format!("spawn reply: {error:?}")))?
     };
     let mut envelope = Message::copy_from(message)?;
-    if let Some(token) = token {
-        envelope.attach_seq_token(Box::new(token));
-    }
     let scheduler = parent.runtime.scheduler()?;
-    scheduler
-        .send(child, parent_pid, envelope)
-        .map_err(|error| VmError::Unsupported(format!("spawn_reply: {error}")))
+    let sent = if let Some(child) = child {
+        if let Some(token) = token {
+            envelope.attach_seq_token(Box::new(token));
+        }
+        scheduler.send(child, parent_pid, envelope)
+    } else {
+        let node = Term::atom(arinsal_term::this_node().0);
+        scheduler.send_node(
+            parent_pid,
+            arinsal_sched::plain_message_node(node, envelope),
+        )
+    };
+    sent.map_err(|error| VmError::Unsupported(format!("spawn_reply: {error}")))
 }
 
 /// `erl_create_process` up to the point where the child is linked and ready to be queued: the
@@ -547,7 +560,12 @@ fn create_child(
     let literals = arinsal_term::copy_literal_areas();
     let arg_size = std::cell::Cell::new(0);
     let parent_alloc_ix = parent.heap.alloc_ix();
-    let group_leader = parent.group_leader_pid(parent_pid);
+    let group_leader = parent.heap.abi.group_leader;
+    let group_leader_words = if group_leader.is_immed() {
+        0
+    } else {
+        arinsal_term::size_object(group_leader)
+    };
     // Port of erts/emulator/beam/erl_process.c (erl_create_process), OTP-29.1.1: alloc_process
     // takes the process struct and its table entry first, and the fields are then initialized
     // in place.
@@ -573,7 +591,17 @@ fn create_child(
             arity,
         };
         child.heap.abi.current = std::ptr::from_mut(initial).cast();
-        child.group_leader = Some(group_leader);
+        // Port of erts/emulator/beam/erl_process.c:12656 (erl_create_process, STORE_NC).
+        child.heap.abi.group_leader = if group_leader_words == 0 {
+            group_leader
+        } else {
+            arinsal_term::copy_struct(
+                group_leader,
+                &mut arinsal_term::ProcessHeapHandle(&mut child.heap),
+                group_leader_words,
+            )
+            .expect("sized child group leader")
+        };
         child.parent = Some(parent_pid);
         // `args` is copied with copy_struct_litopt and the three arg registers take mod, func
         // and the copy.
@@ -625,7 +653,9 @@ fn create_child(
             // allocating its initial heap.
             let size = arinsal_term::size_object_litopt(args, &literals);
             arg_size.set(size);
-            let heap_need = size.saturating_add(arinsal_term::S_RESERVED);
+            let heap_need = size
+                .saturating_add(arinsal_term::S_RESERVED)
+                .saturating_add(group_leader_words);
             Ok(arinsal_term::spawned_heap_words(heap_need, min_heap))
         },
         |heap_words, slot| {
@@ -659,10 +689,7 @@ fn create_child(
             crate::utils::send_error_to_logger_str(
                 runtime,
                 parent_pid,
-                parent
-                    .group_leader_pid(parent_pid)
-                    .to_term()
-                    .unwrap_or(Term::NIL),
+                group_leader,
                 "Too many processes\n",
             );
             return Err(CreateError::SystemLimit);

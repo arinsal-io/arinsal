@@ -31,12 +31,12 @@
     "packet": 0,
     "pterm": 3,
     "re": 18,
-    "sched": 339,
+    "sched": 361,
     "spec": 0,
-    "term": 504,
+    "term": 513,
     "term_test_symbols": 6,
     "thr_progress": 74,
-    "vm": 864,
+    "vm": 893,
     "x64": 15,
     "zlib-sys": 3
   }

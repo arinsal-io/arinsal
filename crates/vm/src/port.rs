@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 mod drv_sig;
+pub(crate) use drv_sig::PortOp;
 mod drv_term;
 mod raw;
 
@@ -122,22 +123,6 @@ fn child_setup_payload(
     request.extend_from_slice(&size.to_ne_bytes());
     request.extend_from_slice(&payload);
     Ok(request)
-}
-
-/// `Port ! Message` from a running process: `erts_port_command` of `do_send`'s `port_common`.
-/// `suspend` off is `ERTS_PORT_SIG_FLG_NOSUSPEND`. The result is the `ERTS_PORT_OP_*` code
-/// `do_send` maps to its send result; a busy port with `suspend` on has already suspended the
-/// sender (`erts_suspend` on the port's busy waiter list).
-// Port of erts/emulator/beam/bif.c (do_send: port_common) and io.c (erts_port_command,
-// erts_port_output), OTP-29.1.1.
-pub(crate) fn process_send(
-    process: &mut Process,
-    ctx: Option<&mut RunCtx<'_, crate::Process>>,
-    port: Term,
-    message: Term,
-    suspend: bool,
-) -> Result<PortSend, VmError> {
-    send_from_process(process, port, message, !suspend, ctx)
 }
 
 /// Output-queue and message-queue busy limits from `open_port` options.
@@ -1305,12 +1290,12 @@ fn term_data(heap: &mut ProcessHeap, bytes: &[u8], binary: bool) -> Result<Term,
     }
     .map_err(|e| VmError::Unsupported(format!("port data allocation: {e:?}")))
 }
+// Port of erts/emulator/beam/io.c (deliver_port_data), OTP-29.1.1.
 fn publish(scheduler: &Scheduler<Process>, owner: Pid, port: Term, msg: Term) {
     let Ok(envelope) = Message::copy_from(msg) else {
         return;
     };
-    let _ = scheduler.send(owner, owner, envelope);
-    let _ = port;
+    let _ = scheduler.send(port, owner, envelope);
 }
 fn output_message(
     scheduler: &Scheduler<Process>,
@@ -2778,7 +2763,7 @@ fn make_driver_handle(
         data: raw::PortDataCell::new(PORT_DATA_UNDEFINED),
         driver: driver.map(|(driver, runtime)| {
             let owner_ref: std::sync::Weak<dyn arinsal_drv::PortOwner> = me.clone();
-            arinsal_drv::DriverPort::new(
+            let port = arinsal_drv::DriverPort::new(
                 driver,
                 id,
                 Box::new(DrvHost {
@@ -2786,7 +2771,11 @@ fn make_driver_handle(
                     own: me.clone(),
                 }),
                 arinsal_drv::WeakPortRef::new(owner_ref),
-            )
+            );
+            if runtime.port_schedule_all_ops {
+                port.force_schedule_port_ops();
+            }
+            port
         }),
         cold: Mutex::new(None),
         reg_closing: AtomicBool::new(false),
@@ -2942,6 +2931,25 @@ pub(crate) fn resolved_port_term(process: &Process, term: Term) -> Option<Term> 
 
 pub(crate) fn is_live(process: &Process, id: Term) -> bool {
     runtime_port_live(process.runtime, id)
+}
+
+/// Look up the internal port for `do_send` with its synchronous or asynchronous state mask.
+// Port of erts/emulator/beam/bif.c (do_send) and erl_port.h (erts_port_lookup), OTP-29.1.1.
+pub(crate) fn erts_port_lookup(process: &Process, id: Term) -> Option<Arc<PortHandle>> {
+    process
+        .runtime
+        .ports
+        .get_from(id, process.on_normal_scheduler())
+        .filter(|handle| {
+            if process.runtime.port_synchronous_ops {
+                handle
+                    .driver
+                    .as_ref()
+                    .map_or_else(|| handle.is_alive(), |drv| drv.live())
+            } else {
+                handle.is_alive()
+            }
+        })
 }
 
 /// Whether local port `id` of `runtime` exists and has not finished exiting.
@@ -3344,8 +3352,12 @@ fn trace_command_received_data(process: &Process, caller: Pid, id: Term, data: T
     crate::trace::emit_port_event(runtime, id, crate::trace::RECEIVE, "receive", &[event]);
 }
 
-fn trace_port_receive_term(process: &Process, caller: Pid, id: Term, message: Term) {
-    let runtime = process.runtime;
+fn trace_port_receive_term(
+    runtime: &crate::process::Runtime,
+    caller: Pid,
+    id: Term,
+    message: Term,
+) {
     if !crate::trace::port_trace_enabled(runtime, id, crate::trace::RECEIVE) {
         return;
     }
@@ -3592,12 +3604,16 @@ pub(crate) fn port_close(
         return match drv_sig::exit(
             process, ctx, caller, &handle, &drv, false, caller, normal, true,
         ) {
-            Ok(Some(reference)) => Ok(drv_sig::reference_term(process, reference)),
-            Ok(None) => Ok(Term::atom(arinsal_term::atoms::TRUE)),
+            Ok(PortOp::Scheduled(Some(reference))) => {
+                Ok(drv_sig::reference_term(process, reference))
+            }
+            Ok(PortOp::Done) => Ok(Term::atom(arinsal_term::atoms::TRUE)),
             // The light BIF has no scheduler context to schedule the signal with.
             Err(error @ VmError::Unsupported(_)) => Err(error),
             // erl_bif_port.c:405: a dropped close answers `badarg`.
-            Err(_) => Ok(Term::atom(arinsal_term::atoms::BADARG)),
+            Ok(PortOp::Dropped | PortOp::Badarg) => Ok(Term::atom(arinsal_term::atoms::BADARG)),
+            Ok(_) => unreachable!("port exit cannot be busy or schedule without a reference"),
+            Err(error) => Err(error),
         };
     }
     close(process, port)
@@ -3703,7 +3719,7 @@ pub(crate) fn connect(
         if let Ok(message) =
             TermBuilder::new(&mut heap).tuple(&[Term::atom(arinsal_term::atoms::CONNECT), target])
         {
-            trace_port_receive_term(process, from, id, message);
+            trace_port_receive_term(process.runtime, from, id, message);
         }
     }
     let scheduler = runtime.scheduler()?;
@@ -3816,12 +3832,17 @@ pub(crate) fn link(process: &mut Process, port: Term, pid: Pid) -> Result<bool, 
 
 /// Start a process-originated port unlink and keep its id in the process link.
 // Port of erts/emulator/beam/bif.c (unlink_1, internal port), OTP-29.1.1.
-pub(crate) fn unlink(process: &mut Process, port: Term, pid: Pid) {
+pub(crate) fn unlink(
+    process: &mut Process,
+    reg: *mut u64,
+    port: Term,
+    pid: Pid,
+) -> Result<Option<Term>, VmError> {
     let Some(mut link) = process.links.get_mut(port) else {
-        return;
+        return Ok(None);
     };
     if link.view().unlinking() != 0 {
-        return;
+        return Ok(None);
     }
     if link.view().is_priority() {
         link.set_priority(false);
@@ -3839,25 +3860,21 @@ pub(crate) fn unlink(process: &mut Process, port: Term, pid: Pid) {
             .is_none_or(arinsal_drv::DriverPort::live)
     }) else {
         process.links.remove(port);
-        return;
+        return Ok(None);
     };
     let id = crate::process::erts_proc_sig_new_unlink_id(&mut process.heap.abi.uniq);
     let operation = UnlinkOp::new(pid.into(), id);
-    process
-        .links
-        .get_mut(port)
-        .expect("the port link is still held")
-        .set_unlinking(id);
+    link.set_unlinking(id);
     if let Some(drv) = handle.driver.as_ref() {
-        drv_sig::unlink(process, &handle, drv, operation);
-    } else {
-        port_unlink(&handle, operation);
-        crate::natives::bif::bump_reds(
-            &mut process.heap.abi.fcalls,
-            &process.psd,
-            drv_sig::REDS_UNLINK,
-        );
+        return drv_sig::unlink(process, reg, &handle, drv, operation);
     }
+    port_unlink(&handle, operation);
+    crate::natives::bif::bump_reds(
+        &mut process.heap.abi.fcalls,
+        &process.psd,
+        drv_sig::REDS_UNLINK,
+    );
+    Ok(None)
 }
 
 // Port of erts/emulator/beam/io.c (port_unlink), OTP-29.1.1.
@@ -4153,242 +4170,137 @@ pub(crate) fn nif_port_command(
     true
 }
 
-pub(crate) fn send_message(
-    process: &mut Process,
-    port: Term,
-    message: Term,
-) -> Result<(), VmError> {
-    send_message_inner(process, port, message, false, None).map(|_| ())
-}
-
-/// Outcome of `Port ! Message` from a process (erts_send to a port, bif.c:2560).
-pub(crate) enum PortSend {
-    /// Sent or dropped: the send is complete.
-    Sent,
-    /// Sent, and the sender is now suspended on the busy port (`SEND_YIELD_RETURN`).
-    SentSuspended,
-    /// Nothing was sent: the port is busy (`SEND_YIELD`). The sender is suspended
-    /// unless `nosuspend` was given.
-    Busy,
-}
-
-/// `Port ! Message` from process code; `nosuspend` is `erlang:send/3` with `[nosuspend]`.
-pub(crate) fn send_from_process(
-    process: &mut Process,
-    port: Term,
-    message: Term,
-    nosuspend: bool,
-    mut ctx: Option<&mut RunCtx<'_, crate::Process>>,
-) -> Result<PortSend, VmError> {
-    loop {
-        match send_message_inner(process, port, message, nosuspend, ctx.as_deref_mut())? {
-            (PortSend::Busy, Some((handle, drv))) if !nosuspend => {
-                let pid = process.self_pid().ok_or_else(badarg)?;
-                if suspend_on_busy(process, &handle, &drv, pid) {
-                    return Ok(PortSend::Busy);
-                }
-            }
-            // ERTS_PORT_OP_BUSY_SCHEDULED: sent; only a suspending send waits on the port.
-            (PortSend::SentSuspended, Some((handle, drv))) if !nosuspend => {
-                let pid = process.self_pid().ok_or_else(badarg)?;
-                if suspend_on_busy(process, &handle, &drv, pid) {
-                    return Ok(PortSend::SentSuspended);
-                }
-                return Ok(PortSend::Sent);
-            }
-            (PortSend::SentSuspended, _) if nosuspend => return Ok(PortSend::Sent),
-            (outcome, _) => return Ok(outcome),
-        }
-    }
-}
-
-type DrvTarget = Option<(Arc<PortHandle>, arinsal_drv::PortRef)>;
-
-fn send_message_inner(
-    process: &mut Process,
-    port: Term,
-    message: Term,
-    nosuspend: bool,
-    mut ctx: Option<&mut RunCtx<'_, crate::Process>>,
-) -> Result<(PortSend, DrvTarget), VmError> {
-    let id = port.is_port().then_some(port).ok_or_else(badarg)?;
-    let runtime = process.runtime;
-    // A message to a dead local port is dropped (erts_port_command DROPPED).
-    let Some(handle) = runtime.ports.get(id) else {
-        return Ok(sent());
-    };
-    let Some(parts) = tuple(message) else {
-        signal_badsig(&handle, id);
-        return Ok(sent());
-    };
-    // Port of erts/emulator/beam/io.c:3991 (erts_port_command): the first element names the
-    // connected process (checked per operation), not necessarily the sender.
-    let from = if parts.len() == 2 {
-        Pid::from_term(parts[0])
+/// Suspend `process` on the busy port if it is still busy.
+// Port of erts/emulator/beam/erl_process.c (erts_suspend), OTP-29.1.1.
+pub(crate) fn erts_suspend_on_port(process: &mut Process, handle: &PortHandle, pid: Pid) {
+    if let Some(drv) = handle.drv_port() {
+        suspend_on_busy(process, handle, &drv, pid);
     } else {
-        None
-    };
-    let Some(from) = from else {
-        signal_badsig(&handle, id);
-        return Ok(sent());
-    };
-    let from_connected = handle.owner.get() == from;
-    let drv = handle.drv_port();
-    if let Some(drv) = &drv
-        && (parts[1] == Term::atom(arinsal_term::atoms::CLOSE)
-            || tuple(parts[1]).is_some_and(|command| {
-                command.len() == 2
-                    && command[0] == Term::atom(arinsal_term::atoms::CONNECT)
-                    && command[1].as_pid().is_some()
-            }))
-    {
-        // Port of erts/emulator/beam/io.c:3975 (erts_port_command): `close` and `connect`
-        // are port signals checked against the connected process when they execute.
-        let sender = process.self_pid().unwrap_or(from);
-        if from_connected {
-            trace_port_receive_term(process, from, id, parts[1]);
-        }
-        if parts[1] == Term::atom(arinsal_term::atoms::CLOSE) {
-            let normal = OwnedTerm::Atom("normal".into());
-            let _ = drv_sig::exit(
-                process,
-                ctx.as_deref_mut(),
-                sender,
-                &handle,
-                drv,
-                true,
-                from,
-                normal,
-                false,
-            );
-        } else {
-            let command = tuple(parts[1]).unwrap_or_default();
-            let pid = Pid::from_term(command[1]).ok_or_else(badarg)?;
-            drv_sig::connect(process, sender, &handle, drv, from, pid);
-        }
-        return Ok(sent());
-    }
-    if parts[1] == Term::atom(arinsal_term::atoms::CLOSE) {
-        if !from_connected {
-            signal_badsig(&handle, id);
-            return Ok(sent());
-        }
-        trace_port_receive_term(process, from, id, parts[1]);
-        // Only ram_file_drv ports have no driver record; their close is immediate.
-        event_message(
-            &handle.scheduler,
-            from,
-            id,
-            &handle,
-            Term::atom(arinsal_term::atoms::CLOSED),
-        );
-        let _ = close_inner(process, port, false);
-        return Ok(sent());
-    }
-    let Some(command) = tuple(parts[1]) else {
-        signal_badsig(&handle, id);
-        return Ok(sent());
-    };
-    if command.len() == 2
-        && command[0] == Term::atom(arinsal_term::atoms::COMMAND)
-        && !from_connected
-        && drv.is_none()
-    {
-        // io.c:1887 (erts_port_output, bang op): only the connected process may command.
-        signal_badsig(&handle, id);
-        return Ok(sent());
-    }
-    if command.len() == 2
-        && command[0] == Term::atom(arinsal_term::atoms::COMMAND)
-        && let Some(drv_port) = drv
-    {
-        // Port of erts/emulator/beam/io.c:1715 (erts_port_output) for `Port ! {Pid, {command, D}}`.
-        let flags = drv_sig::OutputFlags {
-            bang: true,
-            nosuspend,
-            force: false,
-        };
-        let sender = process.self_pid().unwrap_or(from);
-        return Ok(
-            match drv_sig::output(
-                process, ctx, sender, &handle, &drv_port, from, command[1], flags, false,
-            ) {
-                drv_sig::PortOp::Busy => (PortSend::Busy, Some((handle, drv_port))),
-                drv_sig::PortOp::BusyScheduled(_) => {
-                    (PortSend::SentSuspended, Some((handle, drv_port)))
-                }
-                _ => sent(),
-            },
-        );
-    }
-    if command.len() == 2 && command[0] == Term::atom(arinsal_term::atoms::COMMAND) {
-        // Port of erts/emulator/beam/io.c:1715-1754 (erts_port_output), OTP-29.1.1.
-        // `SEND_YIELD` leaves an already-busy port command unsent and retries it after resume.
-        if drv.is_none() {
-            let mut state = handle.state.lock();
-            if state.busy_port || state.busy_msgq {
-                if !nosuspend {
-                    // erts_suspend(c_p, ERTS_PROC_LOCK_MAIN, prt): the sender, not the
-                    // connected process the message names.
-                    let pid = process.self_pid().ok_or_else(badarg)?;
-                    crate::suspend::suspend_self(process);
-                    state.suspended.push(pid);
-                    let busy_port = state.busy_port;
-                    drop(state);
-                    if busy_port {
-                        crate::natives::erts_debug::notify_busy_port(process, pid, id);
-                    }
-                }
-                return Ok((PortSend::Busy, None));
+        let mut state = handle.state.lock();
+        if state.busy_port || state.busy_msgq {
+            crate::suspend::suspend_self(process);
+            state.suspended.push(pid);
+            let busy_port = state.busy_port;
+            drop(state);
+            if busy_port {
+                crate::natives::erts_debug::notify_busy_port(process, pid, handle.id);
             }
         }
-        output_command(runtime, &handle, id, from, command[1], Some(process));
-        return Ok(sent());
     }
-    if command.len() == 2 && command[0] == Term::atom(arinsal_term::atoms::CONNECT) {
-        if !from_connected || command[1].as_pid().is_none() {
-            signal_badsig(&handle, id);
-            return Ok(sent());
-        }
-        trace_port_receive_term(process, from, id, parts[1]);
-        if connect(process, port, command[1], Some(from)).is_err() && runtime.ports.contains(id) {
-            signal_badsig(&handle, id);
-        }
-        return Ok(sent());
-    }
-    signal_badsig(&handle, id);
-    Ok(sent())
 }
 
-fn sent() -> (PortSend, DrvTarget) {
-    (PortSend::Sent, None)
+/// Send a bang command to the port already looked up by `do_send`.
+// Port of erts/emulator/beam/io.c (erts_port_command), OTP-29.1.1.
+pub(crate) fn erts_port_command(
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, crate::Process>,
+    handle: &Arc<PortHandle>,
+    message: Term,
+    nosuspend: bool,
+) -> PortOp {
+    use arinsal_term::{atoms, raw::Tuple2};
+
+    let id = handle.id;
+    let drv = handle.drv_port();
+    let want_ref = process.runtime.port_synchronous_ops;
+    if let Ok(outer) = Tuple2::try_from(message) {
+        let (from, command) = outer.pair();
+        if let Some(from) = Pid::from_term(from) {
+            let sender = ctx.pid();
+            if command == Term::atom(atoms::CLOSE) {
+                if let Some(drv) = &drv {
+                    return drv_sig::exit(
+                        process,
+                        Some(ctx),
+                        sender,
+                        handle,
+                        drv,
+                        true,
+                        from,
+                        OwnedTerm::Atom("normal".into()),
+                        want_ref,
+                    )
+                    .expect("bang exit has a scheduler context");
+                }
+                if from != handle.owner_pid() {
+                    signal_badsig(handle, id);
+                    return PortOp::Dropped;
+                }
+                trace_port_receive_term(process.runtime, from, id, command);
+                erts_deliver_port_exit(handle, from, Term::atom(atoms::NORMAL), true, false);
+                return PortOp::Done;
+            }
+            if let Ok(inner) = Tuple2::try_from(command) {
+                let (op, argument) = inner.pair();
+                if op == Term::atom(atoms::COMMAND) {
+                    if let Some(drv) = &drv {
+                        let flags = drv_sig::OutputFlags {
+                            bang: true,
+                            nosuspend,
+                            force: false,
+                        };
+                        return drv_sig::output(
+                            process,
+                            Some(ctx),
+                            sender,
+                            handle,
+                            drv,
+                            from,
+                            argument,
+                            flags,
+                            want_ref,
+                        );
+                    }
+                    if from != handle.owner_pid() {
+                        signal_badsig(handle, id);
+                        return PortOp::Dropped;
+                    }
+                    let state = handle.state.lock();
+                    if state.busy_port || state.busy_msgq {
+                        return PortOp::Busy;
+                    }
+                    drop(state);
+                    output_command(process.runtime, handle, id, from, argument, Some(process));
+                    return PortOp::Done;
+                }
+                if op == Term::atom(atoms::CONNECT) {
+                    let to = Pid::from_term(argument);
+                    if let Some(drv) = &drv {
+                        return drv_sig::connect(process, ctx, handle, drv, from, to, want_ref);
+                    }
+                    if let Some(to) = to.filter(|_| from == handle.owner_pid()) {
+                        trace_port_receive_term(process.runtime, from, id, command);
+                        handle.owner.set(to);
+                        connected_message(&handle.scheduler, from, id, handle, true);
+                        return PortOp::Done;
+                    }
+                    signal_badsig(handle, id);
+                    return PortOp::Dropped;
+                }
+            }
+        }
+    }
+    if let Some(drv) = &drv {
+        drv_sig::bad_port_signal(process, Some(ctx), handle, drv, true, false, want_ref)
+    } else {
+        signal_badsig(handle, id);
+        PortOp::Badarg
+    }
 }
 
 /// Send an ETF encoded trace event through the tracer port's command channel.
 // Port of erts/emulator/nifs/common/erl_tracer_nif.c:251-260 (enif_port_command), OTP-29.1.1.
 pub(crate) fn trace_command(process: &mut Process, port: Term, event: Term) -> Result<(), VmError> {
-    let id = port.is_port().then_some(port).ok_or_else(badarg)?;
-    let owner = process
-        .runtime
-        .ports
-        .get(id)
-        .map(|handle| handle.owner_pid())
-        .ok_or_else(badarg)?;
-    // enif_term_to_binary: erts_encode_ext_size + erts_encode_ext of the event, then the bytes
-    // become the binary of the `{command, Bin}` message. The tracer's terms are not built on
-    // the tracee's heap (erl_tracer_nif.c uses its own environment).
+    let caller = process.self_pid().ok_or_else(badarg)?;
+    // erl_tracer_nif.c encodes the event in its own environment, then calls enif_port_command.
     let bytes = arinsal_external::encode_term_to_binary(event).map_err(|_| badarg())?;
     let mut heap = VecHeap::new();
     let encoded = TermBuilder::new(&mut heap)
         .binary(&bytes)
         .map_err(|_| badarg())?;
-    let command = TermBuilder::new(&mut heap)
-        .tuple(&[Term::atom(arinsal_term::atoms::COMMAND), encoded])
-        .map_err(|_| badarg())?;
-    let envelope = TermBuilder::new(&mut heap)
-        .tuple(&[owner.to_term().ok_or_else(badarg)?, command])
-        .map_err(|_| badarg())?;
-    send_message(process, port, envelope)
+    nif_port_command(process.runtime, port, caller, encoded)
+        .then_some(())
+        .ok_or_else(badarg)
 }
 
 fn port_counter_term(heap: &mut impl HeapAlloc, counter: u64) -> Result<Term, VmError> {

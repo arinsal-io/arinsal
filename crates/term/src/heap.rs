@@ -1010,13 +1010,23 @@ impl<'a, H: HeapAlloc + ?Sized> HeapReservation<'a, H> {
 /// in erl_message.h, OTP-29.1.1. The process heap stays live and GC disabled while it is
 /// parked, as for the BIF argument roots erts holds across a trap.
 pub struct HeapFactory {
-    mark: HeapFactoryMark,
-    block: Option<HeapReservationState>,
+    mode: HeapFactoryMode,
 }
 
-/// The exact word block being filled by `erts_produce_heap` on a process heap factory.
+// ErtsHeapFactory.mode in erl_message.h, OTP-29.1.1.
+enum HeapFactoryMode {
+    Halloc {
+        mark: HeapFactoryMark,
+        block: Option<HeapReservationState>,
+    },
+    Message(crate::message::MessageHeapFactory),
+    Closed,
+}
+
+/// The exact word block and off-heap list being filled by `erts_produce_heap`.
 pub struct HeapFactoryBuilder<'a> {
     heap: &'a mut ProcessHeap,
+    off_heap: Option<crate::message::FragmentMut<'a>>,
     cur: *mut u64,
     end: *mut u64,
 }
@@ -1041,35 +1051,34 @@ impl HeapFactory {
             heap.abi.htop = end as *mut u64;
         }
         Self {
-            mark,
-            block: Some(HeapReservationState {
-                start,
-                cur: start,
-                end,
-                allocator,
-            }),
+            mode: HeapFactoryMode::Halloc {
+                mark,
+                block: Some(HeapReservationState {
+                    start,
+                    cur: start,
+                    end,
+                    allocator,
+                }),
+            },
         }
     }
 
-    /// `erts_factory_selfcontained_message_init` over `new_message_buffer(reserve)`: the
-    /// factory's `hp`/`hp_end` block is `reserve` words taken whole from the heap the process
-    /// currently allocates on (a detached heap while a signal request is answered), so a
-    /// result built for a reply message never touches the young heap.
+    /// Initialize a message factory with its standalone buffer and that buffer's off-heap list.
     // Port of erts/emulator/beam/erl_message.c (`erts_factory_selfcontained_message_init`) and
     // erl_proc_sig_queue.c (`handle_process_info`, `new_message_buffer`), OTP-29.1.1.
-    pub fn selfcontained_message_init(heap: &mut ProcessHeap, reserve: usize) -> Self {
-        let mark = heap.factory_mark();
-        let allocator = heap.allocator_identity();
-        let start = heap.alloc_halloc_with_extra(reserve, 0) as usize;
+    pub fn selfcontained_message_init(reserve: usize) -> Self {
         Self {
-            mark,
-            block: Some(HeapReservationState {
-                start,
-                cur: start,
-                end: start + reserve * std::mem::size_of::<u64>(),
-                allocator,
-            }),
+            mode: HeapFactoryMode::Message(crate::message::MessageHeapFactory::new(reserve)),
         }
+    }
+
+    /// Close a message factory and shrink a single fragment, rebasing the result if it moved.
+    // Port of erts/emulator/beam/erl_message.c (erts_factory_trim_and_close), OTP-29.1.1.
+    pub fn trim_and_close(self, root: &mut Term) -> crate::message::NodeFragment {
+        let HeapFactoryMode::Message(factory) = self.mode else {
+            panic!("expected a message heap factory");
+        };
+        factory.trim_and_close(root)
     }
 
     /// `erts_factory_proc_prealloc_init(&factory, p, size)`: save the allocation state and
@@ -1078,8 +1087,10 @@ impl HeapFactory {
         let mark = heap.factory_mark();
         let block = HeapReservation::new(heap, size).suspend();
         Self {
-            mark,
-            block: Some(block),
+            mode: HeapFactoryMode::Halloc {
+                mark,
+                block: Some(block),
+            },
         }
     }
 
@@ -1094,9 +1105,19 @@ impl HeapFactory {
         extra: usize,
         build: impl FnOnce(&mut TermBuilder<'_, HeapFactoryBuilder<'_>>) -> R,
     ) -> R {
-        let start = self.produce_heap(heap, words, extra);
+        let (start, off_heap) = match &mut self.mode {
+            HeapFactoryMode::Message(factory) => {
+                let (start, off_heap) = factory.produce(words, extra);
+                (start, Some(off_heap))
+            }
+            HeapFactoryMode::Halloc { block, .. } => {
+                (Self::produce_halloc(block, heap, words, extra), None)
+            }
+            HeapFactoryMode::Closed => panic!("factory is closed"),
+        };
         let mut allocator = HeapFactoryBuilder {
             heap,
+            off_heap,
             cur: start,
             end: start.wrapping_add(words),
         };
@@ -1114,7 +1135,12 @@ impl HeapFactory {
         key: Term,
         value: Term,
     ) -> Term {
-        tuple2_at(self.produce_heap(heap, 3, extra), key, value)
+        let start = match &mut self.mode {
+            HeapFactoryMode::Message(factory) => factory.produce(3, extra).0,
+            HeapFactoryMode::Halloc { block, .. } => Self::produce_halloc(block, heap, 3, extra),
+            HeapFactoryMode::Closed => panic!("factory is closed"),
+        };
+        tuple2_at(start, key, value)
     }
 
     // Port of `erts_produce_heap` for HAMT nodes in erl_map.c:857-1158, OTP-29.1.1.
@@ -1125,7 +1151,7 @@ impl HeapFactory {
         words: usize,
         extra: usize,
     ) -> HeapBlockBuilder {
-        let start = self.produce_heap(heap, words, extra);
+        let start = Self::produce_halloc(self.halloc_block(), heap, words, extra);
         HeapBlockBuilder {
             start: start as usize,
             words,
@@ -1136,8 +1162,13 @@ impl HeapFactory {
 
     // Port of erts/emulator/beam/erl_message.h (erts_produce_heap), OTP-29.1.1.
     #[inline]
-    fn produce_heap(&mut self, heap: &mut ProcessHeap, words: usize, extra: usize) -> *mut u64 {
-        let block = self.block.as_mut().expect("factory is closed");
+    fn produce_halloc(
+        slot: &mut Option<HeapReservationState>,
+        heap: &mut ProcessHeap,
+        words: usize,
+        extra: usize,
+    ) -> *mut u64 {
+        let block = slot.as_mut().expect("factory block is parked");
         assert_eq!(block.allocator, heap.allocator_identity());
         let available = (block.end - block.cur) / std::mem::size_of::<u64>();
         let start = if words <= available {
@@ -1150,7 +1181,7 @@ impl HeapFactory {
             release_halloc_tail(heap, block.end as *mut u64, block.cur as *mut u64);
             let start = heap.alloc_halloc_with_extra(words, extra) as usize;
             let end = start + words * std::mem::size_of::<u64>();
-            self.block = Some(HeapReservationState {
+            *slot = Some(HeapReservationState {
                 start,
                 cur: end,
                 end,
@@ -1161,23 +1192,38 @@ impl HeapFactory {
         start as *mut u64
     }
 
+    fn halloc_block(&mut self) -> &mut Option<HeapReservationState> {
+        let HeapFactoryMode::Halloc { block, .. } = &mut self.mode else {
+            panic!("expected a process heap factory");
+        };
+        block
+    }
+
     /// Take the `hp`/`hp_end` block out of the factory to produce heap from it.
     ///
     /// # Panics
     /// When the block is already taken or was closed.
     pub fn open<'a>(&mut self, heap: &'a mut ProcessHeap) -> HeapReservation<'a, ProcessHeap> {
-        HeapReservation::resume(heap, self.block.take().expect("factory block is parked"))
+        HeapReservation::resume(
+            heap,
+            self.halloc_block().take().expect("factory block is parked"),
+        )
     }
 
     /// Park the block after a slice that has not finished (`ctx->u.dc.factory` stays).
     pub fn park(&mut self, block: HeapReservation<'_, ProcessHeap>) {
-        assert!(self.block.is_none(), "factory block is already parked");
-        self.block = Some(block.suspend());
+        let slot = self.halloc_block();
+        assert!(slot.is_none(), "factory block is already parked");
+        *slot = Some(block.suspend());
     }
 
     /// `erts_factory_close`: `HRelease(p, hp_end, hp)` on a parked block.
     pub fn close(&mut self, heap: &mut ProcessHeap) {
-        if let Some(block) = self.block.take() {
+        let mode = std::mem::replace(&mut self.mode, HeapFactoryMode::Closed);
+        if let HeapFactoryMode::Halloc {
+            block: Some(block), ..
+        } = mode
+        {
             release_halloc_tail(heap, block.end as *mut u64, block.cur as *mut u64);
         }
     }
@@ -1185,14 +1231,20 @@ impl HeapFactory {
     /// `erts_factory_undo`: release the tail, then drop the off-heap entries and fragments
     /// allocated since `proc_prealloc_init` and restore the heap top.
     pub fn undo(&mut self, heap: &mut ProcessHeap) {
+        let HeapFactoryMode::Halloc { mark, .. } = self.mode else {
+            panic!("expected a process heap factory");
+        };
         self.close(heap);
-        heap.factory_undo(self.mark);
+        heap.factory_undo(mark);
     }
 }
 
 impl HeapAlloc for HeapFactoryBuilder<'_> {
     fn allocator_identity(&self) -> usize {
-        self.heap.allocator_identity()
+        self.off_heap.as_ref().map_or_else(
+            || self.heap.allocator_identity(),
+            HeapAlloc::allocator_identity,
+        )
     }
 
     #[inline]
@@ -1221,7 +1273,10 @@ impl HeapAlloc for HeapFactoryBuilder<'_> {
     }
 
     fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
-        HeapAlloc::retain_binary(self.heap, binary);
+        match &mut self.off_heap {
+            Some(fragment) => fragment.retain_binary(binary),
+            None => self.heap.retain_binary(binary),
+        }
     }
 
     fn link_bin_ref(
@@ -1231,15 +1286,26 @@ impl HeapAlloc for HeapFactoryBuilder<'_> {
         overhead_words: u64,
         owner: Option<arinsal_alloc::raw::OwnedBinaryRef>,
     ) {
-        HeapAlloc::link_bin_ref(self.heap, bin_ref, writable, overhead_words, owner);
+        match &mut self.off_heap {
+            Some(fragment) => fragment.link_bin_ref(bin_ref, writable, overhead_words, owner),
+            None => self
+                .heap
+                .link_bin_ref(bin_ref, writable, overhead_words, owner),
+        }
     }
 
     fn add_bin_vheap(&mut self, words: u64) {
-        HeapAlloc::add_bin_vheap(self.heap, words);
+        match &mut self.off_heap {
+            Some(fragment) => fragment.add_bin_vheap(words),
+            None => self.heap.add_bin_vheap(words),
+        }
     }
 
     fn retain_writable_binary(&mut self, binary: Arc<WritableBinary>) {
-        HeapAlloc::retain_writable_binary(self.heap, binary);
+        match &mut self.off_heap {
+            Some(fragment) => fragment.retain_writable_binary(binary),
+            None => self.heap.retain_writable_binary(binary),
+        }
     }
 
     fn retain_writable_binary_with_apparent_size(
@@ -1247,7 +1313,14 @@ impl HeapAlloc for HeapFactoryBuilder<'_> {
         binary: Arc<WritableBinary>,
         apparent_size_bits: usize,
     ) {
-        HeapAlloc::retain_writable_binary_with_apparent_size(self.heap, binary, apparent_size_bits);
+        match &mut self.off_heap {
+            Some(fragment) => {
+                fragment.retain_writable_binary_with_apparent_size(binary, apparent_size_bits)
+            }
+            None => self
+                .heap
+                .retain_writable_binary_with_apparent_size(binary, apparent_size_bits),
+        }
     }
 
     fn update_writable_binary_overhead(
@@ -1256,7 +1329,14 @@ impl HeapAlloc for HeapFactoryBuilder<'_> {
         old_size_bits: usize,
         new_size_bits: usize,
     ) {
-        HeapAlloc::update_writable_binary_overhead(self.heap, source, old_size_bits, new_size_bits);
+        match &mut self.off_heap {
+            Some(fragment) => {
+                fragment.update_writable_binary_overhead(source, old_size_bits, new_size_bits)
+            }
+            None => self
+                .heap
+                .update_writable_binary_overhead(source, old_size_bits, new_size_bits),
+        }
     }
 
     fn update_writable_binary_overhead_at(
@@ -1266,39 +1346,57 @@ impl HeapAlloc for HeapFactoryBuilder<'_> {
         old_size_bits: usize,
         new_size_bits: usize,
     ) {
-        HeapAlloc::update_writable_binary_overhead_at(
-            self.heap,
-            source,
-            bin_ref,
-            old_size_bits,
-            new_size_bits,
-        );
+        match &mut self.off_heap {
+            Some(fragment) => fragment.update_writable_binary_overhead_at(
+                source,
+                bin_ref,
+                old_size_bits,
+                new_size_bits,
+            ),
+            None => self.heap.update_writable_binary_overhead_at(
+                source,
+                bin_ref,
+                old_size_bits,
+                new_size_bits,
+            ),
+        }
     }
 
     fn supports_writable_binary(&self) -> bool {
-        HeapAlloc::supports_writable_binary(self.heap)
+        true
     }
 
     fn link_node(&mut self, thing: *mut u64, node: Node) {
-        HeapAlloc::link_node(self.heap, thing, node);
+        match &mut self.off_heap {
+            Some(fragment) => fragment.link_node(thing, node),
+            None => self.heap.link_node(thing, node),
+        }
     }
 
     // Port of erts/emulator/beam/erl_bif_info.c (erts_process_info, ERTS_PI_IX_MONITORED_BY),
     // OTP-29.1.1. The resource reference belongs to the factory's destination off-heap list.
     fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
-        HeapAlloc::link_magic_ref(self.heap, thing, owner);
+        match &mut self.off_heap {
+            Some(fragment) => fragment.link_magic_ref(thing, owner),
+            None => self.heap.link_magic_ref(thing, owner),
+        }
     }
 
     fn supports_magic(&self) -> bool {
-        HeapAlloc::supports_magic(self.heap)
+        true
     }
 
     fn release_needs_filler(&self, end: *mut u64, start: *mut u64) -> bool {
-        HeapAlloc::release_needs_filler(self.heap, end, start)
+        match &self.off_heap {
+            Some(fragment) => fragment.release_needs_filler(end, start),
+            None => self.heap.release_needs_filler(end, start),
+        }
     }
 
     fn release(&mut self, end: *mut u64, start: *mut u64) {
-        HeapAlloc::release(self.heap, end, start);
+        if self.off_heap.is_none() {
+            self.heap.release(end, start);
+        }
     }
 }
 
@@ -1595,8 +1693,8 @@ pub struct NativeAbi {
     /// `c_p->flags`: the [`pflags`] `F_*` bits. Written only by the thread that holds the
     /// process (erts changes `p->flags` with the main lock held).
     pub flags: u32,
-    /// Active suspends of the process (`Process.rcount`).
-    pub rcount: u32,
+    /// Padding in the native prefix. `Process.rcount` is protected by STATUS.
+    pub _pad_128_132: u32,
     /// `schedule_count`.
     pub _pad_132_133: u8,
     /// Current function arity.
@@ -1619,8 +1717,8 @@ pub struct NativeAbi {
     pub heap_sz: usize,
     /// Minimum young heap size in words.
     pub min_heap_size: usize,
-    /// `min_vheap_size`.
-    pub _pad_232_240: [u8; 8],
+    /// Minimum virtual binary heap size in words (`p->min_vheap_size`).
+    pub min_vheap_size: u64,
     /// Maximum heap size in machine words with the three `MAX_HEAP_SIZE_*` flags.
     // Port of erts/emulator/beam/erl_process.h (`Process.max_heap_size`), OTP-29.1.1.
     pub max_heap_size: u64,
@@ -1634,8 +1732,8 @@ pub struct NativeAbi {
     /// Reductions executed by this process across scheduler slices.
     // Port of erts/emulator/beam/erl_process.h (`Process.reds`), OTP-29.1.1.
     pub reds: u64,
-    /// `group_leader`.
-    pub _pad_280_288: [u8; 8],
+    /// `p->group_leader`, a local pid or a boxed pid on the process heap.
+    pub group_leader: Term,
     /// Saved stacktrace term word (`c_p->ftrace`).
     pub ftrace: u64,
     /// `next`.
@@ -1717,7 +1815,7 @@ impl Default for NativeAbi {
             exc: crate::exc::ExcFields::default(),
             fcalls: 0,
             flags: 0,
-            rcount: 0,
+            _pad_128_132: 0,
             _pad_132_133: 0,
             arity: 0,
             max_arg_reg: 6,
@@ -1729,13 +1827,13 @@ impl Default for NativeAbi {
             abandoned_heap: std::ptr::null_mut(),
             heap_sz: 0,
             min_heap_size: 233,
-            _pad_232_240: [0; 8],
+            min_vheap_size: 46_422,
             max_heap_size: 0,
             i: std::ptr::null(),
             catches: 0,
             return_trace_frames: 0,
             reds: 0,
-            _pad_280_288: [0; 8],
+            group_leader: Term::NIL,
             ftrace: 0,
             _pad_296_304: [0; 8],
             uniq: 0,
@@ -1781,7 +1879,7 @@ const _: () = assert!(std::mem::offset_of!(NativeAbi, frame_pointer) == 96);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, exc) == 104);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, fcalls) == 120);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, flags) == 124);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, rcount) == 128);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, _pad_128_132) == 128);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, arity) == 133);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, heap) == 192);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, hend) == 200);
@@ -1834,8 +1932,6 @@ pub struct ProcessHeap {
     /// continuation the executor pushed before it ran a native BIF. HAlloc and the post-BIF
     /// collection test see `E` above them.
     pub(crate) bif_hidden_words: usize,
-    /// Allocations go to `owners.detached` (see [`ProcessHeap::begin_detached`]).
-    pub(crate) detached: bool,
 }
 
 /// `ERTS_INVALID_HFRAG_PTR` (erl_gc.h) as the address the marks hold.
@@ -1898,7 +1994,6 @@ pub const S_RESERVED: usize = CP_WORDS + S_REDZONE;
 pub(crate) struct VheapCold {
     pub(crate) old: u64,
     pub(crate) old_size: u64,
-    pub(crate) min: u64,
 }
 
 impl Default for VheapCold {
@@ -1906,7 +2001,6 @@ impl Default for VheapCold {
         Self {
             old: 0,
             old_size: 46_422,
-            min: 46_422,
         }
     }
 }
@@ -1915,8 +2009,6 @@ impl Default for VheapCold {
 pub(crate) struct HeapOwners {
     pub(crate) vheap: VheapCold,
     pub(crate) wrt_bins: usize,
-    /// Heap that receives all allocations while the heap is detached.
-    pub(crate) detached: Option<Box<VecHeap>>,
 }
 
 /// Off-heap owners of temporary inline storage.
@@ -1949,20 +2041,12 @@ impl LazyOwners {
 
     /// Whether this process has owner-box state that needs off-heap collection work.
     pub(crate) fn is_allocated(&self) -> bool {
-        self.0.wrt_bins != 0
-            || self.0.vheap.min != 46_422
-            || self.0.vheap.old != 0
-            || self.0.vheap.old_size != 46_422
-            || self.0.detached.is_some()
+        self.0.wrt_bins != 0 || self.0.vheap.old != 0 || self.0.vheap.old_size != 46_422
     }
 
     /// The writable off-heap list head.
     pub(crate) fn chain_heads(&self) -> (usize, usize) {
         (0, self.0.wrt_bins)
-    }
-
-    pub(crate) fn vheap_min(&self) -> u64 {
-        self.0.vheap.min
     }
 
     pub(crate) fn vheap_old(&self) -> u64 {
@@ -1974,7 +2058,7 @@ impl LazyOwners {
     }
 
     pub(crate) fn has_collection_state(&self) -> bool {
-        self.0.vheap.min != 46_422 || self.0.vheap.old != 0 || self.0.vheap.old_size != 46_422
+        self.0.vheap.old != 0 || self.0.vheap.old_size != 46_422
     }
 }
 
@@ -2131,6 +2215,7 @@ impl ProcessHeap {
                 arity,
                 // erl_process.c:12562 (erl_create_process), OTP-29.1.1.
                 min_heap_size,
+                min_vheap_size,
                 // erl_process.c:12606 (`p->bin_vheap_sz = p->min_vheap_size`).
                 bin_vheap_sz: min_vheap_size,
                 ..NativeAbi::default()
@@ -2138,17 +2223,14 @@ impl ProcessHeap {
             alloc_ix: NO_ALLOC_IX,
             bin_vheap: 0,
             bif_hidden_words: 0,
-            detached: false,
             // erl_process.c:12563/12569 (`p->min_vheap_size`, the spawn option or
             // BIN_VH_MIN_SIZE, normalized when parsed) and :12607 (`p->bin_old_vheap_sz`).
             owners: LazyOwners(HeapOwners {
                 vheap: VheapCold {
                     old: 0,
                     old_size: min_vheap_size,
-                    min: min_vheap_size,
                 },
                 wrt_bins: 0,
-                detached: None,
             }),
         }
     }
@@ -2161,7 +2243,6 @@ impl ProcessHeap {
             alloc_ix: NO_ALLOC_IX,
             bin_vheap: 0,
             bif_hidden_words: 0,
-            detached: false,
             owners: LazyOwners::default(),
         }
     }
@@ -2276,10 +2357,9 @@ impl ProcessHeap {
         store(self.abi.heap.wrapping_add(index), word);
         true
     }
-    /// Young-heap words `alloc` will accept, or `None` when allocations are
-    /// redirected to a detached heap.
+    /// Young-heap words `alloc` will accept, or `None` when the heap has no allocated block.
     pub fn alloc_words_left(&self) -> Option<usize> {
-        if self.detached || self.abi.heap.is_null() {
+        if self.abi.heap.is_null() {
             None
         } else {
             Some(self.words_left())
@@ -2288,7 +2368,7 @@ impl ProcessHeap {
     /// erts `HeapWordsLeft`: `HEAP_LIMIT - HTOP`.
     // Port of erts/emulator/beam/erl_vm.h:175 (HeapWordsLeft), OTP-29.1.1.
     pub fn words_left(&self) -> usize {
-        if self.detached || self.abi.heap.is_null() {
+        if self.abi.heap.is_null() {
             return 0;
         }
         self.heap_limit_addr()
@@ -2351,7 +2431,7 @@ impl ProcessHeap {
     // Port of erts/emulator/beam/erl_vm.h:150-175 (HAllocX/HeapWordsLeft), OTP-29.1.1.
     #[inline(always)]
     pub fn halloc_words_left(&self) -> Option<usize> {
-        (!self.detached && !self.abi.heap.is_null())
+        (!self.abi.heap.is_null())
             .then(|| self.heap_limit_addr().wrapping_sub(self.abi.htop as usize) >> 3)
     }
     /// Check `HeapWordsLeft` once and reserve object words plus a following-store allowance.
@@ -2361,7 +2441,7 @@ impl ProcessHeap {
         used_words: usize,
         extra_words: usize,
     ) -> Option<HAllocReservation<'_>> {
-        if self.detached || self.abi.heap.is_null() {
+        if self.abi.heap.is_null() {
             return None;
         }
         let required = used_words.wrapping_add(extra_words);
@@ -2404,7 +2484,6 @@ impl ProcessHeap {
         overhead_words: u64,
         owner: arinsal_alloc::raw::OwnedBinaryRef,
     ) {
-        debug_assert!(!self.detached);
         let owners = &mut self.owners.0;
         crate::raw::store(bin_ref.wrapping_add(2) as usize, owners.wrt_bins as u64);
         owners.wrt_bins = bin_ref as usize;
@@ -2868,33 +2947,29 @@ impl ProcessHeap {
         bytes
     }
 
-    /// Return one `(identity, byte length, refcount)` per retained refc binary reference.
-    ///
-    /// Port of erts/emulator/beam/erl_bif_info.c:179 (erts_bld_bin_list), OTP-29.1.1: every
-    /// reference in the off-heap list is reported separately, newest first.
+    /// Size the process-info list of binary references or magic references.
+    // Port of erts/emulator/beam/erl_bif_info.c (erts_bld_bin_list, bld_magic_ref_bin_list),
+    // OTP-29.1.1.
+    pub fn process_info_bin_list_words(&self, magic: bool) -> usize {
+        crate::raw::process_info_bin_list(self, magic, None).0
+    }
+
+    /// Return one `(identity, byte length, refcount)` per retained binary reference.
     pub fn off_heap_binary_info(&self) -> Vec<(usize, usize, usize)> {
-        let mut out = Vec::new();
-        for mut head in [self.abi.off_heap.first, self.owners.wrt_bins] {
-            while head != 0 {
-                let bin_ref = head as *const u64;
-                if off_heap_node_is_bin_ref(head) {
-                    let val = load(bin_ref.wrapping_add(1));
-                    let binary = val as *const u64;
-                    out.push((
-                        binary as usize,
-                        load(binary.wrapping_add(3)) as usize,
-                        load(binary.wrapping_add(2)) as usize,
-                    ));
-                }
-                head = load(bin_ref.wrapping_add(2)) as usize;
-            }
-        }
-        out
+        let mut info = Vec::new();
+        crate::raw::for_each_process_info_binary(self, false, |binary, size| {
+            info.push((
+                binary,
+                size,
+                crate::raw::process_info_binary_refcount(binary, false),
+            ));
+        });
+        info
     }
 
     /// Minimum virtual binary heap capacity, in machine words.
     pub fn min_bin_vheap_size(&self) -> u64 {
-        self.owners.vheap.min
+        self.abi.min_vheap_size
     }
 
     /// Current young virtual binary heap usage, in machine words.
@@ -2923,19 +2998,12 @@ impl ProcessHeap {
         self.owners.vheap.old_size
     }
 
-    /// Set the process minimum used by virtual binary heap growth.
-    pub fn set_min_bin_vheap_size(&mut self, words: u64) {
-        // Port of bif.c (`process_flag_2`, min_bin_vheap_size), OTP-29.1.1.
-        let requested = usize::try_from(words).unwrap_or(usize::MAX);
-        let min = crate::gc::erts_next_heap_size(requested, 0) as u64;
-        self.abi.bin_vheap_sz = self.abi.bin_vheap_sz.max(min);
-        // erts keeps `min_vheap_size` in the process; the owner box is created only when the
-        // value differs from what it already holds (the default for a new process).
-        if min == self.owners.vheap_min() && self.owners.vheap_old_size() >= min {
-            return;
-        }
-        self.owners.vheap.min = min;
-        self.owners.vheap.old_size = self.owners.vheap.old_size.max(min);
+    /// Initialize the binary virtual heap at the process's normalized minimum.
+    // Port of erts/emulator/beam/erl_process.c:12563,12606 (erl_create_process), OTP-29.1.1.
+    pub fn init_bin_vheap_size(&mut self, words: u64) {
+        self.abi.min_vheap_size = words;
+        self.abi.bin_vheap_sz = words;
+        self.owners.vheap.old_size = words;
     }
 
     /// Account `words` of virtual binary heap to the young or old counter.
@@ -3012,8 +3080,8 @@ impl HeapAlloc for ProcessHeap {
     // Port of erts/emulator/beam/erl_vm.h:164-173 (HRelease) and erl_process.h:1586-1598
     // (erts_heap_frag_shrink), OTP-29.1.1.
     fn release_needs_filler(&self, end: *mut u64, start: *mut u64) -> bool {
-        if start == end || self.detached {
-            return start != end;
+        if start == end {
+            return false;
         }
         let base = self.abi.heap as usize;
         let top = base + self.htop_index() * 8;
@@ -3033,12 +3101,6 @@ impl HeapAlloc for ProcessHeap {
         }
     }
     fn release(&mut self, end: *mut u64, start: *mut u64) {
-        if self.detached {
-            if let Some(heap) = self.owners.detached.as_deref_mut() {
-                heap.release(end, start);
-            }
-            return;
-        }
         // Port of erts/emulator/beam/erl_vm.h:164-173 (HRelease): on the heap the top moves
         // back, else the newest fragment shrinks (erts_heap_frag_shrink).
         let base = self.abi.heap as usize;
@@ -3066,9 +3128,6 @@ impl HeapAlloc for ProcessHeap {
     }
     #[inline]
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
-        if self.detached {
-            return self.owners.detached.as_deref_mut()?.alloc(words);
-        }
         let top = self.abi.htop as usize;
         let end = top.wrapping_add(words << 3);
         // Port of erts/emulator/beam/erl_process.h:997-999 (HEAP_LIMIT), OTP-29.1.1.
@@ -3089,13 +3148,6 @@ impl HeapAlloc for ProcessHeap {
     }
     #[inline]
     fn alloc_with_extra(&mut self, words: usize, extra: usize) -> Option<*mut u64> {
-        if self.detached {
-            return self
-                .owners
-                .detached
-                .as_deref_mut()?
-                .alloc_with_extra(words, extra);
-        }
         Some(ProcessHeap::alloc_halloc_with_extra(self, words, extra))
     }
     fn alloc_fragment_only(&mut self, words: usize) -> Option<*mut u64> {
@@ -3103,13 +3155,7 @@ impl HeapAlloc for ProcessHeap {
         Some(self.heap_fragment_with_extra(words, 512))
     }
     #[inline(always)]
-    fn shrink_fragment_tail(&mut self, start: *mut u64, allocated: usize, used: usize) {
-        if self.detached {
-            if let Some(heap) = self.owners.detached.as_deref_mut() {
-                heap.shrink_fragment_tail(start, allocated, used);
-            }
-            return;
-        }
+    fn shrink_fragment_tail(&mut self, _start: *mut u64, allocated: usize, used: usize) {
         // erts_heap_frag_shrink on the newest fragment.
         let released = allocated - used;
         let bp = self
@@ -3121,11 +3167,6 @@ impl HeapAlloc for ProcessHeap {
         self.abi.mbuf_sz -= released;
     }
     fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
-        if self.detached
-            && let Some(heap) = self.owners.detached.as_deref_mut()
-        {
-            return heap.retain_binary(binary);
-        }
         // Port of erts/emulator/beam/erl_message.h:85 (OH_OVERHEAD), OTP-29.1.1.
         self.bin_vheap = self.bin_vheap.saturating_add((binary.len() / 8) as u64);
         drop(binary);
@@ -3137,11 +3178,6 @@ impl HeapAlloc for ProcessHeap {
         overhead_words: u64,
         owner: Option<arinsal_alloc::raw::OwnedBinaryRef>,
     ) {
-        if self.detached
-            && let Some(heap) = self.owners.0.detached.as_deref_mut()
-        {
-            return heap.link_bin_ref(bin_ref, writable, overhead_words, owner);
-        }
         let head = if writable {
             &mut self.owners.0.wrt_bins
         } else {
@@ -3155,19 +3191,9 @@ impl HeapAlloc for ProcessHeap {
         self.abi.off_heap.overhead = self.abi.off_heap.overhead.saturating_add(overhead_words);
     }
     fn add_bin_vheap(&mut self, words: u64) {
-        if self.detached
-            && let Some(heap) = self.owners.detached.as_deref_mut()
-        {
-            return heap.add_bin_vheap(words);
-        }
         self.bin_vheap = self.bin_vheap.saturating_add(words);
     }
     fn retain_writable_binary(&mut self, binary: Arc<WritableBinary>) {
-        if self.detached
-            && let Some(heap) = self.owners.detached.as_deref_mut()
-        {
-            return heap.retain_writable_binary(binary);
-        }
         self.bin_vheap = self
             .bin_vheap
             .saturating_add((binary.capacity() / 8) as u64);
@@ -3178,11 +3204,6 @@ impl HeapAlloc for ProcessHeap {
         binary: Arc<WritableBinary>,
         apparent_size_bits: usize,
     ) {
-        if self.detached
-            && let Some(heap) = self.owners.detached.as_deref_mut()
-        {
-            return heap.retain_writable_binary_with_apparent_size(binary, apparent_size_bits);
-        }
         // Port of erl_bits.c:1691 (`build_writable_bitstring`), OTP-29.1.1.
         self.bin_vheap = self
             .bin_vheap
@@ -3201,17 +3222,11 @@ impl HeapAlloc for ProcessHeap {
     #[inline(always)]
     fn update_writable_binary_overhead_at(
         &mut self,
-        source: Term,
+        _source: Term,
         bin_ref: usize,
         old_size_bits: usize,
         new_size_bits: usize,
     ) {
-        if self.detached {
-            if let Some(heap) = self.owners.0.detached.as_deref_mut() {
-                heap.update_writable_binary_overhead(source, old_size_bits, new_size_bits);
-            }
-            return;
-        }
         // Port of erl_bits.c:1660-1670 (`update_wb_overhead`), OTP-29.1.1.
         let increase = if new_size_bits > old_size_bits {
             (new_size_bits.div_ceil(8) / 8 - old_size_bits.div_ceil(8) / 8) as u64
@@ -3231,19 +3246,9 @@ impl HeapAlloc for ProcessHeap {
         true
     }
     fn link_node(&mut self, thing: *mut u64, node: Node) {
-        if self.detached
-            && let Some(heap) = self.owners.detached.as_deref_mut()
-        {
-            return heap.link_node(thing, node);
-        }
         link_node_thing(&mut self.abi.off_heap.first, thing, node);
     }
     fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
-        if self.detached
-            && let Some(heap) = self.owners.detached.as_deref_mut()
-        {
-            return heap.link_magic_ref(thing, owner);
-        }
         let off = &mut self.abi.off_heap;
         link_magic_thing(&mut off.first, &mut off.overhead, thing, owner);
     }

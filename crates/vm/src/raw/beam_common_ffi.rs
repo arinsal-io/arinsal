@@ -64,21 +64,10 @@ pub(crate) fn printable_return_address(p: *const ProcessHeader, e: *const u64) -
 // Port of erts/emulator/beam/beam_common.c:336 (copy_in_registers), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn copy_in_registers(c_p: *mut ProcessHeader, reg: *mut u64) {
-    assert!(
-        !c_p.is_null() && !reg.is_null(),
-        "copy_in_registers requires the running process and its X registers"
-    );
-    // SAFETY: the scheduler holds MAIN for c_p, and reg names its X register array. Only
-    // the saved-register fields and the X registers being restored are borrowed.
+    // SAFETY: the running process holds MAIN, its arg_reg points to at least arity
+    // initialized words, and the scheduler's X register array is disjoint.
     unsafe {
-        let arity = (*c_p).arity;
-        crate::proc_create::raw::copy_in_registers(
-            arity,
-            (*c_p).max_arg_reg,
-            (*c_p).arg_reg,
-            &(*c_p).def_arg_reg,
-            std::slice::from_raw_parts_mut(reg.cast::<Term>(), usize::from(arity)),
-        );
+        std::ptr::copy_nonoverlapping((*c_p).arg_reg, reg, usize::from((*c_p).arity));
     }
 }
 
@@ -87,19 +76,15 @@ pub(crate) extern "C" fn copy_in_registers(c_p: *mut ProcessHeader, reg: *mut u6
 // Port of erts/emulator/beam/beam_common.c:306-334 (copy_out_registers), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn copy_out_registers(c_p: *mut ProcessHeader, reg: *mut u64) {
-    if c_p.is_null() {
-        return;
-    }
     // SAFETY: the scheduler holds MAIN, which gives exclusive access to these saved-register
     // fields. The scheduler owns reg, with at least arity initialized X registers.
     unsafe {
-        let arity = (*c_p).arity;
         crate::proc_create::raw::copy_out_registers(
-            arity,
+            (*c_p).arity,
             &mut (*c_p).max_arg_reg,
             &mut (*c_p).arg_reg,
-            &mut (*c_p).def_arg_reg,
-            std::slice::from_raw_parts(reg.cast::<Term>(), usize::from(arity)),
+            (&raw mut (*c_p).def_arg_reg).cast(),
+            reg,
         );
     }
 }
@@ -275,4 +260,43 @@ pub(crate) fn fun_ref(term: arinsal_term::Term) -> Option<arinsal_term::FunRef<'
     // SAFETY: the term comes from a live process heap (registers, stack or message) that is
     // not collected while the runtime function borrowing the view runs.
     unsafe { term.fun_ref() }
+}
+
+#[cfg(test)]
+mod saved_register_abi_tests {
+    use super::*;
+    use similar_asserts::assert_eq;
+
+    #[test]
+    fn native_register_copy_uses_inline_then_grown_storage() {
+        let mut process = crate::Process::new(crate::boot::test_runtime());
+        arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+        let c_p = (&raw mut process).cast::<ProcessHeader>();
+        let source: [u64; 12] =
+            std::array::from_fn(|i| Term::small(i as i64).unwrap().tagged_word());
+        let dead = Term::NIL.tagged_word();
+        // SAFETY: this test is the sole owner of the in-place process and both register arrays.
+        unsafe {
+            let inline = (&raw mut (*c_p).def_arg_reg).cast::<u64>();
+            for (arity, capacity) in [(0, 6), (6, 6), (7, 7), (12, 12), (2, 12), (0, 12)] {
+                (*c_p).arity = arity;
+                let mut dest = [dead; 12];
+                copy_out_registers(c_p, source.as_ptr().cast_mut());
+                copy_in_registers(c_p, dest.as_mut_ptr());
+                let live = usize::from(arity);
+                assert_eq!((*c_p).arity, arity);
+                assert_eq!((*c_p).max_arg_reg, capacity);
+                if capacity == 6 {
+                    assert_eq!((*c_p).arg_reg, inline);
+                } else {
+                    assert!((*c_p).arg_reg != inline);
+                }
+                assert_eq!(dest[..live], source[..live]);
+                assert_eq!(dest[live..], [dead; 12][live..]);
+                if arity >= 6 {
+                    assert_eq!((*c_p).def_arg_reg[5].tagged_word(), source[5]);
+                }
+            }
+        }
+    }
 }

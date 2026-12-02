@@ -107,7 +107,7 @@ impl Process {
     // Port of erts/emulator/beam/beam_common.c:306-334 (copy_out_registers), OTP-29.1.1.
     #[inline]
     pub fn copy_out_registers(&mut self, reg: &[Term]) {
-        raw::copy_out_registers(
+        raw::save_arg_reg(
             self.heap.abi.arity,
             &mut self.heap.abi.max_arg_reg,
             &mut self.heap.abi.arg_reg,
@@ -134,13 +134,8 @@ impl Process {
     // Port of erts/emulator/beam/beam_common.c:336-345 (copy_in_registers), OTP-29.1.1.
     #[inline]
     pub fn copy_in_registers(&self, reg: &mut [Term]) {
-        raw::copy_in_registers(
-            self.heap.abi.arity,
-            self.heap.abi.max_arg_reg,
-            self.heap.abi.arg_reg,
-            &self.heap.abi.def_arg_reg,
-            reg,
-        );
+        let saved = self.arg_reg();
+        reg[..saved.len()].copy_from_slice(saved);
     }
 
     /// Bytes `erts_process_memory` adds for the saved registers: `arity` words, only when
@@ -236,8 +231,6 @@ pub struct Process {
     pub(crate) rla_block: Option<arinsal_pterm::RlaBlock>,
     /// Receive-timeout pause for the active suspends (`ErtsPausedProcTimer`).
     pub(crate) timer_pause: Option<crate::process::TimerPause>,
-    /// `p->group_leader`.
-    pub(crate) group_leader: Option<arinsal_sched::Pid>,
     /// `p->parent` (erl_process.c:12756): the spawning process, `None` (`undefined`) for the
     /// first process; a remote parent's external pid is `parent_external`.
     pub(crate) parent: Option<arinsal_sched::Pid>,
@@ -438,7 +431,7 @@ impl Process {
     // OTP-29.1.1.
     pub(crate) fn bind_erts_prefix(&mut self) {
         if usize::from(self.heap.abi.max_arg_reg) <= DEF_ARG_REG {
-            self.heap.abi.arg_reg = self.heap.abi.def_arg_reg.as_mut_ptr().cast();
+            self.heap.abi.arg_reg = (&raw mut self.heap.abi.def_arg_reg).cast();
         }
         self.inbox.entries.bind(&mut self.heap.abi.sig_qs);
     }
@@ -626,39 +619,6 @@ impl Process {
     ) -> arinsal_sched::SigCont<'_, arinsal_sched::Event<crate::process::Message>> {
         arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.inbox.cont_token)
     }
-    /// The receive helper's `erts_proc_sig_queue_lock` + `erts_proc_sig_fetch` into the empty
-    /// middle queue. `true` when nothing is queued: the msgq lock stays held for the wait
-    /// instruction.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:7767-7795 (erts_proc_sig_receive_helper)
-    // and :1370-1379 (erts_proc_sig_fetch__: erts_chk_sys_mon_long_msgq_on after the splice
-    // onto the message queue), OTP-29.1.1.
-    #[inline(always)]
-    pub(crate) fn probe_fetch_signals_receive(&mut self) -> bool {
-        let probe = self
-            .signal_probe
-            .as_ref()
-            .expect("a running process has its signal probe from schedule-in");
-        // `ERTS_MSG_RECV_TRACED(c_p)`, from `c_p->common.trace_flags`.
-        let (locked, spliced) = probe.fetch_signals_receive::<Process>(
-            &mut arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.inbox.cont_token),
-            &mut self.inbox.entries,
-            |flags| crate::trace::is_traced_word(flags, crate::trace::RECEIVE),
-        );
-        if spliced {
-            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                &mut self.psd,
-                &mut self.inbox,
-                self.runtime,
-                self.heap.abi.self_pid,
-            );
-        }
-        locked
-    }
-    /// Group leader, or `fallback` when spawn did not record one (`p->group_leader`).
-    pub(crate) fn group_leader_pid(&self, fallback: arinsal_sched::Pid) -> arinsal_sched::Pid {
-        self.group_leader.unwrap_or(fallback)
-    }
-
     /// Construct a process of `runtime` with the erts minimum heap size.
     pub(crate) fn new(runtime: &'static crate::process::Runtime) -> Self {
         Self::with_min_heap(runtime, 233)
@@ -730,7 +690,7 @@ impl Process {
         let min_heap = heap.min_heap_size_words();
         let mut heap = heap;
         let defaults = crate::natives::sys::gc_spawn_defaults(runtime);
-        heap.set_min_bin_vheap_size(defaults.min_bin_vheap_size as u64);
+        heap.init_bin_vheap_size(defaults.min_bin_vheap_size as u64);
         // Port of erts/emulator/beam/erl_process.c (erl_create_process), OTP-29.1.1.
         heap.abi.max_heap_size = defaults.max_heap_size.word();
         // `c_p->fcalls` starts at a full slice; there is no separate counter to refill it.
@@ -762,7 +722,6 @@ impl Process {
             parent_external: None,
             rla_block: None,
             timer_pause: None,
-            group_leader: None,
             parent: None,
             exit_cont: None,
             apply_inline: [Term::NIL, Term::NIL, Term::NIL],
@@ -991,10 +950,6 @@ mod layout_report {
             size_of_val(&process.native_resume_after_call)
         );
         eprintln!("  Process.inbox {}", size_of_val(&process.inbox));
-        eprintln!(
-            "  Process.group_leader {}",
-            size_of_val(&process.group_leader)
-        );
         eprintln!("  Process.parent {}", size_of_val(&process.parent));
         eprintln!("  Process.exit_cont {}", size_of_val(&process.exit_cont));
         eprintln!(
