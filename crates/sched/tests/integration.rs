@@ -28,7 +28,8 @@ impl Task for Collector {
         _: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |this, ctx| {
+        esdp.with_ctx(c_p, |c_p, ctx| {
+            let this = c_p.task();
             while let Some(node) = ctx.receive() {
                 let entry = match node.into_value().payload {
                     Payload::Message(n, from) => (
@@ -144,7 +145,8 @@ impl Task for CountTask {
         _: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |this, ctx| {
+        esdp.with_ctx(c_p, |c_p, ctx| {
+            let this = c_p.task();
             while ctx.receive().is_some() {
                 this.0.fetch_add(1, Ordering::Relaxed);
             }
@@ -209,7 +211,8 @@ impl Task for SchedulingProbe {
         _budget: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |this, ctx| {
+        esdp.with_ctx(c_p, |c_p, ctx| {
+            let this = c_p.task();
             let active = this.active.fetch_add(1, Ordering::AcqRel) + 1;
             this.peak.fetch_max(active, Ordering::AcqRel);
             while !this.release.load(Ordering::Acquire) {
@@ -242,7 +245,8 @@ impl Task for PriorityCounter {
         _budget: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |this, ctx| {
+        esdp.with_ctx(c_p, |c_p, ctx| {
+            let this = c_p.task();
             if this.stop.load(Ordering::Acquire) {
                 return {
                     ctx.erts_proc_exit_free(this);
@@ -367,7 +371,8 @@ fn hot_mailbox_repeated_waits_do_not_lose_wakes() {
             _: u32,
             _calls: &mut u32,
         ) {
-            esdp.with_ctx(c_p, |this, ctx| {
+            esdp.with_ctx(c_p, |c_p, ctx| {
+                let this = c_p.task();
                 if ctx.receive().is_some() {
                     this.0.fetch_add(1, Ordering::Relaxed);
                 }
@@ -424,7 +429,7 @@ fn worker_blocks_preserve_sender_message_signal_order() {
             _: u32,
             _calls: &mut u32,
         ) {
-            esdp.with_ctx(c_p, |this, ctx| match &mut this.kind {
+            esdp.with_ctx(c_p, |c_p, ctx| match &mut c_p.task().kind {
                 WorkKind::Producer(to) => {
                     for sequence in 0..1_000 {
                         if sequence % 2 == 0 {
@@ -441,7 +446,7 @@ fn worker_blocks_preserve_sender_message_signal_order() {
                         }
                     }
                     {
-                        ctx.erts_proc_exit_free(this);
+                        ctx.erts_proc_exit_free(c_p.task());
                     }
                 }
                 WorkKind::Sink(output) => {
@@ -526,7 +531,7 @@ fn ping_pong_gives_external_work_a_turn() {
             _: u32,
             _calls: &mut u32,
         ) {
-            esdp.with_ctx(c_p, |this, ctx| match &mut this.kind {
+            esdp.with_ctx(c_p, |c_p, ctx| match &mut c_p.task().kind {
                 WorkKind::Ping(to, count) => {
                     if ctx.receive().is_some() {
                         let value = count.fetch_add(1, Ordering::Relaxed) + 1;
@@ -541,7 +546,7 @@ fn ping_pong_gives_external_work_a_turn() {
                 WorkKind::Observe(count, observed) => {
                     observed.store(count.load(Ordering::Relaxed), Ordering::Release);
                     {
-                        ctx.erts_proc_exit_free(this);
+                        ctx.erts_proc_exit_free(c_p.task());
                     }
                 }
             })
@@ -610,7 +615,8 @@ fn pid_generation() {
             _: u32,
             _calls: &mut u32,
         ) {
-            esdp.with_ctx(c_p, |this, ctx| {
+            esdp.with_ctx(c_p, |c_p, ctx| {
+                let this = c_p.task();
                 ctx.erts_proc_exit_free(this);
             })
         }
@@ -707,7 +713,8 @@ impl Task for ProgressRacer {
         _: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |this, ctx| {
+        esdp.with_ctx(c_p, |c_p, ctx| {
+            let this = c_p.task();
             if !this.bound {
                 this.bound = true;
                 ctx.bind_scheduler(if this.blocker { 1 } else { 2 });
@@ -794,7 +801,8 @@ impl Task for LaterWaiter {
         _: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |this, ctx| {
+        esdp.with_ctx(c_p, |c_p, ctx| {
+            let this = c_p.task();
             if !this.bound {
                 this.bound = true;
                 ctx.bind_scheduler(if this.spinner { 1 } else { 2 });
@@ -924,7 +932,8 @@ impl Task for NestedCleanup {
         _: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |this, ctx| {
+        esdp.with_ctx(c_p, |c_p, ctx| {
+            let this = c_p.task();
             if !this.scheduled {
                 this.scheduled = true;
                 ctx.erts_schedule_thr_prgr_later_op(
@@ -1146,7 +1155,8 @@ fn wait_timer_keeps_its_position_across_reentry() {
             _: u32,
             _calls: &mut u32,
         ) {
-            esdp.with_ctx(c_p, |this, ctx| {
+            esdp.with_ctx(c_p, |c_p, ctx| {
+                let this = c_p.task();
                 while ctx.receive().is_some() {}
                 let pos = *this
                     .pos

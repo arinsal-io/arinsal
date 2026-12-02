@@ -32,6 +32,41 @@ run() ->
 }
 
 #[test]
+fn list_to_bitstring_matches_otp_for_unaligned_output_boundaries() {
+    let reference = RefErl::start().expect("OTP 29 reference");
+    let source = r#"
+-module(iolist_bit_boundaries).
+-export([run/0]).
+
+run() ->
+    Bs = binary:copy(<<16#a6, 16#d3, 16#79>>, 50),
+    Cuts = [copy(Bs, Source, Target, Count) ||
+        Source <- lists:seq(0, 7), Target <- lists:seq(0, 7),
+        Count <- [1, 7, 8, 9, 15, 16, 503, 504, 511, 512]],
+    Long = binary:copy(Bs, 8001),
+    <<_:3, Part:1200000/binary, _/bitstring>> = Long,
+    <<P:1, Body:1200000/binary, Tail:10>> =
+        erlang:list_to_bitstring([<<1:1>>, [Part, 16#db], <<3:2>>]),
+    {Cuts, P, erlang:crc32(Body), Tail}.
+
+copy(Bs, Source, Target, Count) ->
+    <<_:Source, Part:Count/bitstring, _/bitstring>> = Bs,
+    erlang:list_to_bitstring([[<<16#ff:Target>>, Part], 16#db, <<3:2>>]).
+"#;
+    let beam = reference
+        .compile_named("iolist_bit_boundaries", source, &[])
+        .unwrap();
+    reference.load("iolist_bit_boundaries", &beam).unwrap();
+    let expected = reference.call("iolist_bit_boundaries", "run", &[]);
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam).unwrap();
+    let actual = vm
+        .eval_scheduled("iolist_bit_boundaries", "run", &[], 1)
+        .unwrap();
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
+}
+
+#[test]
 fn large_iolist_conversion_and_size_match_otp_after_yields() {
     let Ok(reference) = RefErl::start() else {
         eprintln!("erl unavailable; skipping large iolist differential test");

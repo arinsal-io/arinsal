@@ -6,7 +6,7 @@ mod atom;
 mod bignum;
 mod bignum_div;
 mod bits;
-mod copy;
+use raw::copy;
 pub mod erl_bits;
 mod erl_init;
 mod erl_init_nif_atoms;
@@ -265,9 +265,10 @@ impl Term {
             Some(Self::make_small(value))
         }
     }
+    /// Tag a signed value already known to fit in a small integer.
     // Port of erts/emulator/beam/erl_term.h:271 (make_small), OTP-29.1.1.
     #[inline]
-    const fn make_small(value: i64) -> Self {
+    pub const fn make_small(value: i64) -> Self {
         Self(((value as u64) << 4) + 0x0f)
     }
     /// Tagged atom index.
@@ -445,10 +446,22 @@ impl Term {
     pub const fn is_pointer(self) -> bool {
         self.0 & 3 == 1 || self.0 & 3 == 2
     }
-    /// Whether this is a hashmap head (reserved for the HAMT task).
+    /// Whether this is a hashmap head or an internal HAMT bitmap node.
     pub fn is_hashmap(self) -> bool {
         self.header()
             .is_some_and(|h| h & 63 == MAP && h & 0xc0 != 0)
+    }
+    /// Whether this is a hashmap head, as required by the map BIFs' HAMT entry paths.
+    // Port of erts/emulator/beam/erl_term.h:1305-1307 (is_hashmap), OTP-29.1.1.
+    #[inline]
+    pub fn is_hashmap_head(self) -> bool {
+        self.header().is_some_and(|h| h & 0xbc == MAP | 0x80)
+    }
+    /// Whether this has a map header, including internal bitmap nodes.
+    // Port of erts/emulator/beam/erl_term.h:1316-1317 (is_map), OTP-29.1.1.
+    #[inline]
+    pub fn is_map(self) -> bool {
+        self.header().is_some_and(|h| h & 63 == MAP)
     }
     /// Whether this is a flatmap head (`is_flatmap`).
     pub fn is_flatmap(self) -> bool {

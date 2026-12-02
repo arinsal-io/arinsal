@@ -9,9 +9,14 @@ use arinsal_term::erl_term::BIG_ARITY_MAX;
 // Port of erts/emulator/beam/external.c (B2TContext.u.sc), OTP-29.1.1.
 #[derive(Default)]
 pub(crate) struct B2tSizeState {
+    walk: Option<B2tSizeWalk>,
+    pub(super) validation: Option<B2tValidation>,
+}
+
+/// Fields saved by `decoded_size` only when the size pass yields.
+struct B2tSizeWalk {
     /// `lext_state`: the block hash of a `LOCAL_EXT` term that yielded.
     lext_state: Option<arinsal_external::BlockHashWalk>,
-    started: bool,
     ep: usize,
     atom_extra_skip: usize,
     heap_size: usize,
@@ -19,7 +24,11 @@ pub(crate) struct B2tSizeState {
     lext_hash: Option<(u32, usize)>,
     lext_term_end: u32,
     terms: u32,
-    complete: bool,
+}
+
+/// The byte range accepted by the size pass, for the unchecked reads of `dec_term`.
+#[derive(Clone, Copy)]
+pub(super) struct B2tValidation {
     input_ptr: usize,
     input_len: usize,
 }
@@ -37,10 +46,14 @@ impl<'a> ValidatedBytes<'a> {
 
 impl B2tSizeState {
     pub(crate) fn validated_bytes<'a>(&self, bytes: &'a [u8]) -> Option<ValidatedBytes<'a>> {
-        (self.complete
-            && self.input_ptr == bytes.as_ptr() as usize
-            && self.input_len == bytes.len())
-        .then_some(ValidatedBytes(bytes))
+        self.validation?.validated_bytes(bytes)
+    }
+}
+
+impl B2tValidation {
+    pub(super) fn validated_bytes(self, bytes: &[u8]) -> Option<ValidatedBytes<'_>> {
+        (self.input_ptr == bytes.as_ptr() as usize && self.input_len == bytes.len())
+            .then_some(ValidatedBytes(bytes))
     }
 }
 
@@ -56,23 +69,26 @@ pub(crate) fn decoded_size(
     const SMALL_MAP_LIMIT: usize = 32;
     const ERL_ONHEAP_BIN_LIMIT: usize = 64;
     const EXTERNAL_THING_HEAD_SIZE: usize = 3;
-    if !sc.started {
-        *sc = B2tSizeState {
-            started: true,
-            terms: 1,
-            lext_term_end: u32::MAX,
-            ..B2tSizeState::default()
-        };
-    }
+    let B2tSizeWalk {
+        mut lext_state,
+        ep,
+        mut atom_extra_skip,
+        mut heap_size,
+        mut lext_hash,
+        mut lext_term_end,
+        mut terms,
+    } = sc.walk.take().unwrap_or(B2tSizeWalk {
+        lext_state: None,
+        ep: 0,
+        atom_extra_skip: 0,
+        heap_size: 0,
+        lext_hash: None,
+        lext_term_end: u32::MAX,
+        terms: 1,
+    });
     // `ep`..`endp` as one slice: a length check and the read behind it are one test, as the
     // `CHKSIZE` + read of erts compile to.
-    let mut rest: &[u8] = bytes.get(sc.ep..).ok_or(TermError::BadArg)?;
-    let mut atom_extra_skip = sc.atom_extra_skip;
-    let mut lext_state = sc.lext_state.take();
-    let mut heap_size = sc.heap_size;
-    let mut lext_hash = sc.lext_hash;
-    let mut lext_term_end = sc.lext_term_end;
-    let mut terms = sc.terms;
+    let mut rest: &[u8] = bytes.get(ep..).ok_or(TermError::BadArg)?;
     let error = || TermError::BadArg;
     macro_rules! ep {
         () => {
@@ -352,26 +368,22 @@ pub(crate) fn decoded_size(
         }
         *reds -= 1;
         if *reds <= 0 && terms != 0 {
-            *sc = B2tSizeState {
+            sc.walk = Some(B2tSizeWalk {
                 lext_state,
-                started: true,
-                complete: false,
-                input_ptr: 0,
-                input_len: 0,
                 ep: ep!(),
                 atom_extra_skip,
                 heap_size,
                 lext_hash,
                 lext_term_end,
                 terms,
-            };
+            });
             return Ok(None);
         }
         if terms == 0 {
-            sc.ep = ep!();
-            sc.complete = true;
-            sc.input_ptr = bytes.as_ptr() as usize;
-            sc.input_len = bytes.len();
+            sc.validation = Some(B2tValidation {
+                input_ptr: bytes.as_ptr() as usize,
+                input_len: bytes.len(),
+            });
             return Ok(Some(heap_size));
         }
     }

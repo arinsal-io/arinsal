@@ -41,7 +41,8 @@ impl Task for Dummy {
         budget: u32,
         calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |this, ctx| {
+        esdp.with_ctx(c_p, |c_p, ctx| {
+            let this = c_p.task();
             match &mut this.mode {
                 Mode::Forward(to) => {
                     while ctx.receive().is_some() {

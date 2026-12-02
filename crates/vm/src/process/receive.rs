@@ -107,12 +107,6 @@ impl Process {
     pub(super) fn sender_off_heap_msgq(&self) -> bool {
         self.heap.abi.state.load(Ordering::Relaxed) & psflg::OFF_HEAP_MSGQ != 0
     }
-
-    /// Whether the process queue flags require signal fetching before GC.
-    // Port of erts/emulator/beam/erl_gc.c:967-976, OTP-29.1.1.
-    pub(crate) fn gc_must_fetch_signals(&self) -> bool {
-        self.heap.abi.sig_qs.flags & (SigQs::FS_ON_HEAP_MSGQ | SigQs::FS_OFF_HEAP_MSGQ_CHNG) != 0
-    }
 }
 
 /// Outcome of [`Process::receive_helper`] (`*msgpp` / `*get_outp`).
@@ -244,7 +238,9 @@ impl Process {
             // handled (erts passes `c_p` and reads `esdp` through it).
             let exiting = Self::with_current_ctx(self, |process, ctx| {
                 let mut state = ctx.proc_state().load(Ordering::Relaxed);
-                process.handle_incoming(ctx, &mut state, &mut reds, max_reds, true);
+                crate::proc_create::raw::handle_incoming(
+                    process, ctx, &mut state, &mut reds, max_reds, true,
+                );
                 state & arinsal_sched::psflg::EXITING != 0
             });
             consumed_reds += reds;
@@ -385,7 +381,12 @@ impl Process {
             self.sig_cont_mut()
                 .convert_prepared_sig_to_msg(signal, traced);
             if !traced {
-                crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
+                crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
+                    &mut self.psd,
+                    &mut self.inbox,
+                    self.runtime,
+                    self.heap.abi.self_pid,
+                );
             }
         }
         // The queue stays installed until the message has been inserted.

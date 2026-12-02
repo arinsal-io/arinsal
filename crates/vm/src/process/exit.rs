@@ -293,7 +293,12 @@ impl Process {
             |flags| crate::trace::is_traced_word(flags, crate::trace::RECEIVE),
         );
         if spliced {
-            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
+            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
+                &mut self.psd,
+                &mut self.inbox,
+                self.runtime,
+                self.heap.abi.self_pid,
+            );
         }
         let links = self.links.drain();
         for node in links {
@@ -593,39 +598,8 @@ impl Process {
         if self.continue_exit(ctx, &mut state) {
             self.exit_done(vm, ctx);
         } else {
-            self.yield_exit(ContinueExitTrap::new(state));
+            crate::proc_create::raw::yield_exit(self, ContinueExitTrap::new(state));
         }
-    }
-
-    /// Resume a yielded exit from its continuation in `p->u.terminate`.
-    ///
-    /// Port of erts/emulator/beam/erl_process.c:14270 (erts_continue_exit_process: `trap_state
-    /// = p->u.terminate`), OTP-29.1.1.
-    pub(crate) fn erts_continue_exit_process(
-        &mut self,
-        vm: &mut Vm,
-        ctx: &mut RunCtx<'_, crate::Process>,
-    ) {
-        let mut state = self
-            .take_exit_cont()
-            .expect("a continued exit has its p->u.terminate");
-        // erl_process.c:14283 reloads the reason from fvalue after a possible GC.
-        let continuation = state.state_mut();
-        continuation.reason = crate::native_hooks::from_raw(self.heap.abi.exc.fvalue);
-        if self.continue_exit(ctx, continuation) {
-            drop(state);
-            self.exit_done(vm, ctx);
-        } else {
-            self.yield_exit(state);
-        }
-    }
-
-    // Port of erts/emulator/beam/erl_process.c:14800-14819 (yield), OTP-29.1.1.
-    fn yield_exit(&mut self, state: ContinueExitTrap) {
-        self.set_exit_cont(Some(state));
-        self.heap.abi.i = crate::beam_jit_main::beam_continue_exit() as *const _;
-        let reds = self.heap.abi.fcalls.max(0);
-        crate::process::bump_fcalls(self, reds);
     }
 
     /// The interruptible part of process exit: yields, keeping the continuation in
@@ -635,7 +609,7 @@ impl Process {
     ///
     /// Port of erts/emulator/beam/erl_process.c:14270-14830 (erts_continue_exit_process),
     /// OTP-29.1.1.
-    fn continue_exit(
+    pub(crate) fn continue_exit(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
         state: &mut ExitCont,
@@ -720,7 +694,7 @@ impl Process {
 
     // Port of erts/emulator/beam/erl_process.c:14747-14793 (ERTS_CONTINUE_EXIT_DONE),
     // OTP-29.1.1. A dirty native call still uses the heap and its literal area references.
-    fn exit_done(&mut self, vm: &mut Vm, ctx: &mut RunCtx<'_, crate::Process>) {
+    pub(crate) fn exit_done(&mut self, vm: &mut Vm, ctx: &mut RunCtx<'_, crate::Process>) {
         use arinsal_sched::psflg;
 
         if ctx.proc_state().load(Ordering::Relaxed)

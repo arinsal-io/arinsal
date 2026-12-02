@@ -2864,7 +2864,7 @@ fn wake_suspended(scheduler: &Scheduler<Process>, pids: Vec<Pid>) {
 // Port of erts/emulator/beam/erl_proc_sig_queue.h:2397 (erts_msgq_set_save_end), OTP-29.1.1.
 pub(crate) fn set_save_end(process: &mut Process, ctx: &mut RunCtx<'_, crate::Process>) {
     // Port of erts_proc_sig_fetch(c_p): fetching only links queued messages.
-    process.fetch_signals(ctx);
+    crate::proc_create::raw::fetch_signals(process, ctx);
     process.msgq_set_save_end();
 }
 

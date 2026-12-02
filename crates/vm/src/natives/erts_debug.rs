@@ -4,7 +4,8 @@
 // (erts_debug_get_internal_state_1, erts_debug_set_internal_state_2), and erl_bif_trace.c
 // (erts_internal_system_monitor_1/3), OTP-29.1.1.
 
-use crate::process::Message;
+use crate::proc_create::raw::ErtsPSD;
+use crate::process::{Message, MessageQueue, Runtime};
 use crate::receive::{FS_MON_MSGQ_LEN_HIGH, FS_MON_MSGQ_LEN_LOW};
 use crate::{Process, Vm, VmError};
 use arinsal_beamasm::ProcessHeader;
@@ -14,7 +15,7 @@ use arinsal_term::{
     ProcessHeap, Term, TermBuilder, copy_term, from_owned, global_atoms, term_sequence, to_owned,
 };
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::time::{Duration, Instant};
 
 static INTERNAL_STATE: AtomicBool = AtomicBool::new(false);
@@ -24,12 +25,6 @@ static TEST_LONG_GC_SLEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 static UNIQUE_MONOTONIC_INTEGER_STATE: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(u64::MAX);
 static BINARY_LOOP_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static UNICODE_LOOP_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(40_000);
-
-/// The `unicode_loop_limit` debug state (`max_loop_limit` of erl_unicode.c).
-pub(crate) fn unicode_loop_limit() -> u64 {
-    UNICODE_LOOP_LIMIT.load(Ordering::Relaxed)
-}
 
 /// The `binary_loop_limit` debug state: zero means no limit.
 pub(crate) fn binary_loop_limit() -> u64 {
@@ -313,15 +308,6 @@ fn send_system_monitor_event(
 /// The `{in, MFA}` / `{out, MFA}` of a long_schedule event: `undefined` without a function.
 type ScheduleMfas = [Option<(&'static str, &'static str, u8)>; 2];
 
-// Port of erts/emulator/beam/erl_trace.c:1528-1538 (monitor_long_schedule_proc: every
-// session whose limit the time exceeds), OTP-29.1.1.
-fn after_schedule_mfa(process: &mut Process, elapsed_nanoseconds: u64, mfas: ScheduleMfas) {
-    let runtime = process.runtime;
-    for state in monitor_states(runtime) {
-        after_schedule_one(process, elapsed_nanoseconds, &state, mfas);
-    }
-}
-
 /// `erts_timestamp_millis()`: milliseconds of the OS monotonic clock, without time correction.
 // Port of erts/emulator/beam/utils.c:3372 (erts_timestamp_millis with
 // ERTS_HAVE_OS_MONOTONIC_TIME_SUPPORT: ERTS_MONOTONIC_TO_MSEC(erts_os_monotonic_time())),
@@ -331,50 +317,39 @@ pub(crate) fn erts_timestamp_millis() -> u64 {
     (now.tv_sec as u64) * 1000 + (now.tv_nsec as u64) / 1_000_000
 }
 
-/// `check_monitor_long_schedule(c_p, start_time, start_time_i)`: report a slice that ran
-/// longer than the lowest `long_schedule` limit; each session then tests its own limit.
-// Port of erts/emulator/beam/beam_common.c:347-356 (check_monitor_long_schedule), OTP-29.1.1.
-pub(crate) fn check_monitor_long_schedule(
-    process: &mut Process,
-    start_time: u64,
-    start_time_i: usize,
-    i: usize,
+/// Report a slice to each monitor session whose limit it exceeded.
+// Port of erts/emulator/beam/erl_trace.c:1528-1538 (monitor_long_schedule_proc), OTP-29.1.1.
+pub(crate) fn monitor_long_schedule_proc(
+    runtime: &'static Runtime,
+    pid: Pid,
+    elapsed_ms: u64,
+    pcs: [usize; 2],
 ) {
-    let diff = erts_timestamp_millis() as i64 - start_time as i64;
-    if diff > 0
-        && diff as u64
-            > crate::raw::erl_process_ffi::erts_system_monitor_long_schedule.load(Ordering::Relaxed)
-    {
-        // `erts_find_function_from_pc(start_time_i)` and `erts_find_function_from_pc(c_p->i)`.
-        let mfa = |pc: usize| {
-            crate::beam_ranges::erts_find_function_from_pc(pc).map(|mfa| {
-                let (module, function, arity) = crate::native_bridge::mfa_names(mfa);
-                (module, function, arity as u8)
-            })
-        };
-        let mfas = [mfa(start_time_i), mfa(i)];
-        after_schedule_mfa(process, diff as u64 * 1_000_000, mfas);
+    let mfas = pcs.map(|pc| {
+        crate::beam_ranges::erts_find_function_from_pc(pc).map(|mfa| {
+            let (module, function, arity) = crate::native_bridge::mfa_names(mfa);
+            (module, function, arity as u8)
+        })
+    });
+    for state in monitor_states(runtime) {
+        after_schedule_one(runtime, pid, elapsed_ms, &state, mfas);
     }
 }
 
 fn after_schedule_one(
-    process: &mut Process,
-    elapsed_nanoseconds: u64,
+    runtime: &'static Runtime,
+    pid: Pid,
+    elapsed_ms: u64,
     state: &SystemMonitorState,
     [mfa_in, mfa_out]: ScheduleMfas,
 ) {
-    let runtime = process.runtime;
     let flags = runtime.system_monitor_flags.load(Ordering::Relaxed);
     if flags & MONITOR_LONG_SCHEDULE == 0 {
         return;
     }
-    let Some(pid) = process.self_pid() else {
-        return;
-    };
     let Some(MonitorOption::Limit(limit)) = state.options.get("long_schedule") else {
         return;
     };
-    let elapsed_ms = elapsed_nanoseconds / 1_000_000;
     if elapsed_ms <= *limit {
         return;
     }
@@ -511,12 +486,17 @@ pub(crate) fn after_port_task(
 // Port of erts/emulator/beam/erl_proc_sig_queue.h:1978-1985 (erts_chk_sys_mon_long_msgq_on),
 // OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn erts_chk_sys_mon_long_msgq_on(process: &mut Process) {
-    if process.inbox.flags() & FS_MON_MSGQ_LEN_HIGH != 0
-        && process.inbox.len() as u64
+pub(crate) fn erts_chk_sys_mon_long_msgq_on(
+    psd: &mut AtomicPtr<ErtsPSD>,
+    inbox: &mut MessageQueue,
+    runtime: &'static Runtime,
+    id: u64,
+) {
+    if inbox.flags() & FS_MON_MSGQ_LEN_HIGH != 0
+        && inbox.len() as u64
             >= crate::raw::erl_process_ffi::erts_system_monitor_long_msgq_on.load(Ordering::Relaxed)
     {
-        monitor_long_msgq_on(process);
+        monitor_long_msgq_on(psd, inbox, runtime, id);
     }
 }
 
@@ -524,13 +504,18 @@ pub(crate) fn erts_chk_sys_mon_long_msgq_on(process: &mut Process) {
 // Port of erts/emulator/beam/erl_proc_sig_queue.h:1987-1994 (erts_chk_sys_mon_long_msgq_off),
 // OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn erts_chk_sys_mon_long_msgq_off(process: &mut Process) {
-    if process.inbox.flags() & FS_MON_MSGQ_LEN_LOW != 0
-        && process.inbox.len() as i64
+pub(crate) fn erts_chk_sys_mon_long_msgq_off(
+    psd: &mut AtomicPtr<ErtsPSD>,
+    inbox: &mut MessageQueue,
+    runtime: &'static Runtime,
+    id: u64,
+) {
+    if inbox.flags() & FS_MON_MSGQ_LEN_LOW != 0
+        && inbox.len() as i64
             <= crate::raw::erl_process_ffi::erts_system_monitor_long_msgq_off
                 .load(Ordering::Relaxed)
     {
-        monitor_long_msgq_off(process);
+        monitor_long_msgq_off(psd, inbox, runtime, id);
     }
 }
 
@@ -539,15 +524,19 @@ pub(crate) fn erts_chk_sys_mon_long_msgq_off(process: &mut Process) {
 /// check the upper limits again at the next growth of the queue.
 // Port of erts/emulator/beam/erl_process.c:10195-10204 (erts_schedule), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn schedule_in_long_msgq(process: &mut Process) {
+pub(crate) fn schedule_in_long_msgq(
+    psd: &mut AtomicPtr<ErtsPSD>,
+    flags: &mut u32,
+    runtime: &Runtime,
+) {
     if crate::raw::erl_process_ffi::erts_system_monitor_long_msgq_on.load(Ordering::Relaxed) == 0 {
-        erts_clear_all_msgq_low_sessions(process);
-        *process.inbox.flags_mut() &= !FS_MON_MSGQ_LEN_HIGH;
+        erts_clear_all_msgq_low_sessions(psd, flags);
+        *flags &= !FS_MON_MSGQ_LEN_HIGH;
     } else {
-        if process.inbox.flags() & FS_MON_MSGQ_LEN_LOW != 0 {
-            erts_consolidate_all_msgq_low_sessions(process);
+        if *flags & FS_MON_MSGQ_LEN_LOW != 0 {
+            erts_consolidate_all_msgq_low_sessions(psd, flags, runtime);
         }
-        *process.inbox.flags_mut() |= FS_MON_MSGQ_LEN_HIGH;
+        *flags |= FS_MON_MSGQ_LEN_HIGH;
     }
 }
 
@@ -560,28 +549,25 @@ pub(crate) struct ErtsSysMonMsgqLow {
 }
 
 // Port of erts/emulator/beam/erl_trace.c:1774-1789 (get_msgq_low_session), OTP-29.1.1.
-fn get_msgq_low_session(process: &Process, session: Option<u64>) -> bool {
+fn get_msgq_low_session(psd: &AtomicPtr<ErtsPSD>, flags: u32, session: Option<u64>) -> bool {
     let that: Option<&ErtsSysMonMsgqLow> = crate::proc_create::raw::erts_psd_get(
-        &process.psd,
+        psd,
         crate::proc_create::raw::ERTS_PSD_SYSMON_MSGQ_LEN_LOW,
     );
-    debug_assert_eq!(
-        that.is_some(),
-        process.inbox.flags() & FS_MON_MSGQ_LEN_LOW != 0
-    );
+    debug_assert_eq!(that.is_some(), flags & FS_MON_MSGQ_LEN_LOW != 0);
     that.is_some_and(|that| that.session_weak_ids.contains(&session))
 }
 
 // Port of erts/emulator/beam/erl_trace.c:1791-1809 (add_msgq_low_session), OTP-29.1.1.
-fn add_msgq_low_session(process: &mut Process, session: Option<u64>) {
+fn add_msgq_low_session(psd: &mut AtomicPtr<ErtsPSD>, flags: &mut u32, session: Option<u64>) {
     match crate::proc_create::raw::erts_psd_get_mut::<ErtsSysMonMsgqLow>(
-        &mut process.psd,
+        psd,
         crate::proc_create::raw::ERTS_PSD_SYSMON_MSGQ_LEN_LOW,
     ) {
         Some(that) => that.session_weak_ids.insert(0, session),
         None => {
             crate::proc_create::raw::erts_psd_set(
-                &mut process.psd,
+                psd,
                 crate::proc_create::raw::ERTS_PSD_SYSMON_MSGQ_LEN_LOW,
                 Some(Box::new(ErtsSysMonMsgqLow {
                     session_weak_ids: vec![session],
@@ -589,32 +575,32 @@ fn add_msgq_low_session(process: &mut Process, session: Option<u64>) {
             );
         }
     }
-    *process.inbox.flags_mut() |= FS_MON_MSGQ_LEN_LOW;
+    *flags |= FS_MON_MSGQ_LEN_LOW;
 }
 
 // Port of erts/emulator/beam/erl_trace.c:1811-1835 (remove_msgq_low_session), OTP-29.1.1.
-fn remove_msgq_low_session(process: &mut Process, session: Option<u64>) {
+fn remove_msgq_low_session(psd: &mut AtomicPtr<ErtsPSD>, flags: &mut u32, session: Option<u64>) {
     let that = crate::proc_create::raw::erts_psd_get_mut::<ErtsSysMonMsgqLow>(
-        &mut process.psd,
+        psd,
         crate::proc_create::raw::ERTS_PSD_SYSMON_MSGQ_LEN_LOW,
     )
     .expect("a low session is in the list");
     that.session_weak_ids.retain(|id| *id != session);
     if that.session_weak_ids.is_empty() {
-        erts_clear_all_msgq_low_sessions(process);
+        erts_clear_all_msgq_low_sessions(psd, flags);
     }
 }
 
 /// `erts_clear_all_msgq_low_sessions`.
 // Port of erts/emulator/beam/erl_trace.c:1837-1848 (erts_clear_all_msgq_low_sessions),
 // OTP-29.1.1.
-fn erts_clear_all_msgq_low_sessions(process: &mut Process) {
+fn erts_clear_all_msgq_low_sessions(psd: &mut AtomicPtr<ErtsPSD>, flags: &mut u32) {
     drop(crate::proc_create::raw::erts_psd_set::<ErtsSysMonMsgqLow>(
-        &mut process.psd,
+        psd,
         crate::proc_create::raw::ERTS_PSD_SYSMON_MSGQ_LEN_LOW,
         None,
     ));
-    *process.inbox.flags_mut() &= !FS_MON_MSGQ_LEN_LOW;
+    *flags &= !FS_MON_MSGQ_LEN_LOW;
 }
 
 /// Drop the low sessions whose session is gone or no longer monitors long message queues.
@@ -622,15 +608,19 @@ fn erts_clear_all_msgq_low_sessions(process: &mut Process) {
 // OTP-29.1.1.
 #[cold]
 #[inline(never)]
-fn erts_consolidate_all_msgq_low_sessions(process: &mut Process) {
+fn erts_consolidate_all_msgq_low_sessions(
+    psd: &mut AtomicPtr<ErtsPSD>,
+    flags: &mut u32,
+    runtime: &Runtime,
+) {
     let Some(that) = crate::proc_create::raw::erts_psd_get::<ErtsSysMonMsgqLow>(
-        &process.psd,
+        psd,
         crate::proc_create::raw::ERTS_PSD_SYSMON_MSGQ_LEN_LOW,
     ) else {
         return;
     };
     let sessions = that.session_weak_ids.clone();
-    let states = monitor_states(process.runtime);
+    let states = monitor_states(runtime);
     for session in sessions {
         let enabled = states.iter().any(|state| {
             state.key == session
@@ -640,7 +630,7 @@ fn erts_consolidate_all_msgq_low_sessions(process: &mut Process) {
                 )
         });
         if !enabled {
-            remove_msgq_low_session(process, session);
+            remove_msgq_low_session(psd, flags, session);
         }
     }
 }
@@ -650,22 +640,29 @@ fn erts_consolidate_all_msgq_low_sessions(process: &mut Process) {
 // Port of erts/emulator/beam/erl_trace.c:1878-1902 (monitor_long_msgq_on), OTP-29.1.1.
 #[cold]
 #[inline(never)]
-fn monitor_long_msgq_on(process: &mut Process) {
-    *process.inbox.flags_mut() &= !FS_MON_MSGQ_LEN_HIGH;
-    for state in monitor_states(process.runtime) {
+fn monitor_long_msgq_on(
+    psd: &mut AtomicPtr<ErtsPSD>,
+    inbox: &mut MessageQueue,
+    runtime: &'static Runtime,
+    id: u64,
+) {
+    let len = inbox.len() as u64;
+    let flags = inbox.flags_mut();
+    *flags &= !FS_MON_MSGQ_LEN_HIGH;
+    for state in monitor_states(runtime) {
         let Some(&MonitorOption::Queue(_, on)) = state.options.get("long_message_queue") else {
             continue;
         };
-        if get_msgq_low_session(process, state.key) {
+        if get_msgq_low_session(psd, *flags, state.key) {
             // The upper limit of this session is already reached.
             continue;
         }
-        if process.inbox.len() as u64 >= on {
-            monitor_long_msgq_event(process, &state, true);
-            add_msgq_low_session(process, state.key);
+        if len >= on {
+            monitor_long_msgq_event(runtime, id, &state, true);
+            add_msgq_low_session(psd, flags, state.key);
         } else {
             // Still a session with a limit not reached.
-            *process.inbox.flags_mut() |= FS_MON_MSGQ_LEN_HIGH;
+            *flags |= FS_MON_MSGQ_LEN_HIGH;
         }
     }
 }
@@ -675,31 +672,43 @@ fn monitor_long_msgq_on(process: &mut Process) {
 // Port of erts/emulator/beam/erl_trace.c:1904-1928 (monitor_long_msgq_off), OTP-29.1.1.
 #[cold]
 #[inline(never)]
-fn monitor_long_msgq_off(process: &mut Process) {
-    for state in monitor_states(process.runtime) {
-        if !get_msgq_low_session(process, state.key) {
+fn monitor_long_msgq_off(
+    psd: &mut AtomicPtr<ErtsPSD>,
+    inbox: &mut MessageQueue,
+    runtime: &'static Runtime,
+    id: u64,
+) {
+    let len = inbox.len() as u64;
+    let flags = inbox.flags_mut();
+    for state in monitor_states(runtime) {
+        if !get_msgq_low_session(psd, *flags, state.key) {
             // The upper limit of this session is not reached.
             continue;
         }
         match state.options.get("long_message_queue") {
             Some(&MonitorOption::Queue(off, _)) => {
-                if process.inbox.len() as u64 <= off {
-                    monitor_long_msgq_event(process, &state, false);
-                    remove_msgq_low_session(process, state.key);
-                    *process.inbox.flags_mut() |= FS_MON_MSGQ_LEN_HIGH;
+                if len <= off {
+                    monitor_long_msgq_event(runtime, id, &state, false);
+                    remove_msgq_low_session(psd, flags, state.key);
+                    *flags |= FS_MON_MSGQ_LEN_HIGH;
                 }
             }
             // Disabled.
-            _ => remove_msgq_low_session(process, state.key),
+            _ => remove_msgq_low_session(psd, flags, state.key),
         }
     }
 }
 
 /// `monitor_generic(p, am_long_message_queue, value, session)`.
 // Port of erts/emulator/beam/erl_trace.c (monitor_generic), OTP-29.1.1.
-fn monitor_long_msgq_event(process: &mut Process, state: &SystemMonitorState, value: bool) {
-    let runtime = process.runtime;
-    let Some(pid) = process.self_pid() else {
+fn monitor_long_msgq_event(
+    runtime: &'static Runtime,
+    id: u64,
+    state: &SystemMonitorState,
+    value: bool,
+) {
+    let id = crate::native_hooks::from_raw(id);
+    let Some(pid) = Pid::from_term(id) else {
         return;
     };
     let OwnedTerm::Pid {
@@ -715,24 +724,20 @@ fn monitor_long_msgq_event(process: &mut Process, state: &SystemMonitorState, va
         return;
     }
     let receiver = arinsal_sched::Pid::new(*receiver_id, *receiver_generation);
-    let event = OwnedTerm::Tuple(vec![
-        OwnedTerm::atom("monitor"),
-        OwnedTerm::Pid {
-            node: "nonode@nohost".into(),
-            id: pid.number(),
-            serial: pid.serial(),
-            creation: 0,
-        },
-        OwnedTerm::atom("long_message_queue"),
-        OwnedTerm::atom(if value { "true" } else { "false" }),
-    ]);
-    if let Ok(term) = from_owned(
-        &event,
-        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
-    ) && let Ok(message) = Message::copy_from(term)
-    {
-        enqueue_sysmon(runtime, pid, receiver, message);
-    }
+    let mut heap = arinsal_term::message::MessageHeapBlock::with_words(5);
+    let term = TermBuilder::new(&mut heap)
+        .tuple(&[
+            crate::atom_cache::put("monitor"),
+            id,
+            crate::atom_cache::put("long_message_queue"),
+            Term::atom(if value {
+                arinsal_term::atoms::TRUE
+            } else {
+                arinsal_term::atoms::FALSE
+            }),
+        ])
+        .expect("monitor_generic allocated the four-tuple");
+    enqueue_sysmon(runtime, pid, receiver, Message::from_heap_block(term, heap));
 }
 
 /// Emit the event when a sender is suspended on a busy local port.
@@ -1917,10 +1922,11 @@ fn remote_relations(
             // it has no relations to report, and its exit is not the caller's failure.
             let mut state = target_ctx.proc_state().load(Ordering::Acquire);
             if state & arinsal_sched::psflg::EXITING == 0 {
-                target.fetch_signals(target_ctx);
+                crate::proc_create::raw::fetch_signals(target, target_ctx);
                 loop {
                     let mut reds = crate::process::CONTEXT_REDS;
-                    let done = target.handle_incoming(
+                    let done = crate::proc_create::raw::handle_incoming(
+                        target,
                         target_ctx,
                         &mut state,
                         &mut reds,
@@ -1964,10 +1970,11 @@ fn current_relations(
 ) -> Result<Option<Relations>, VmError> {
     let mut state = ctx.proc_state().load(Ordering::Acquire);
     if state & arinsal_sched::psflg::EXITING == 0 {
-        process.fetch_signals(ctx);
+        crate::proc_create::raw::fetch_signals(process, ctx);
         loop {
             let mut reds = crate::process::CONTEXT_REDS;
-            let done = process.handle_incoming(
+            let done = crate::proc_create::raw::handle_incoming(
+                process,
                 ctx,
                 &mut state,
                 &mut reds,
@@ -2372,12 +2379,10 @@ pub(crate) fn internal_state_set(
             return Ok(Term::atom(arinsal_term::atoms::TRUE));
         }
         crate::bif_traps::vbump_all_reds(process);
-        let trap = crate::ExportTrap::new(
-            crate::bif_table::trap_export(crate::bif_table::BIF_ERTS_DEBUG_SET_INTERNAL_STATE_2),
-            vec![selector, value],
-        );
+        let trap =
+            crate::bif_table::trap_export(crate::bif_table::BIF_ERTS_DEBUG_SET_INTERNAL_STATE_2);
         let reg = crate::beam_common::erts_proc_sched_x_reg_array(process);
-        crate::natives::bif::erts_bif_prep_trap(process, reg, &trap);
+        crate::natives::bif::erts_bif_prep_trap(process, reg, trap, &[selector, value]);
         return Err(VmError::Freason(arinsal_term::exc::TRAP));
     }
     if arg_name(selector).as_deref() == Some("wait") {
@@ -2516,22 +2521,28 @@ pub(crate) fn internal_state_set(
             let previous = arinsal_re::set_max_loop_limit(next);
             return Ok(int(process, previous as usize));
         }
-        Some("binary_loop_limit" | "unicode_loop_limit") => {
-            let (limit, default) = if arg_name(selector).as_deref() == Some("binary_loop_limit") {
-                (&BINARY_LOOP_LIMIT, 0)
-            } else {
-                (&UNICODE_LOOP_LIMIT, 40_000)
-            };
+        Some("binary_loop_limit") => {
             let next = if value == Term::atom(arinsal_term::atoms::DEFAULT) {
-                default
+                0
             } else {
                 let Some(value) = to_owned(value).ok().and_then(|term| owned_uint(&term)) else {
                     return Err(badarg());
                 };
                 value
             };
-            let previous = limit.swap(next, Ordering::Relaxed);
+            let previous = BINARY_LOOP_LIMIT.swap(next, Ordering::Relaxed);
             return Ok(int(process, previous as usize));
+        }
+        Some("unicode_loop_limit") => {
+            // Port of erts/emulator/beam/erl_bif_info.c:5217-5227
+            // (erts_debug_set_internal_state_2), OTP-29.1.1.
+            let next = if value == Term::atom(arinsal_term::atoms::DEFAULT) {
+                -1
+            } else {
+                super::erl_bif_binary::term_to_uint(value).ok_or_else(badarg)? as i64
+            };
+            let previous = super::erl_unicode::erts_unicode_set_loop_limit(next);
+            return Ok(Term::make_small(previous));
         }
         Some("gc_state")
             if value == Term::atom(arinsal_term::atoms::TRUE)

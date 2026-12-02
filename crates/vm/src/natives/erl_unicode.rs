@@ -4,19 +4,23 @@
 //! do_build_utf8, copy_utf8_bin, build_utf8_return, characters_to_utf8_trap), OTP-29.1.1.
 //! Each BIF is `bif_table[].f` with `(c_p, reg, I)`. A conversion that runs out of loop
 //! iterations traps with `BIF_TRAP4` to the hidden `erlang:characters_to_utf8_trap/4` export,
-//! the binary being filled (a private writer) and the rest of the input in its arguments.
+//! the binary being filled and the rest of the input in its arguments.
+
+mod raw;
 
 use crate::Process;
 use crate::natives::bif::bif_badarg;
 use crate::natives::bif::bif_ret;
+use crate::natives::bif::erts_bif_prep_trap;
 use crate::natives::erl_bif_lists::bif_trap;
-use crate::natives::erl_iolist::charge;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
-use arinsal_term::raw::{
-    BinRef, Cons, allocate_iolist_binary, finish_iolist_binary_output, with_iolist_binary_output,
-};
-use arinsal_term::{EStack, HeapBinaryWriter, Term, TermBuilder, atoms};
+use arinsal_term::erl_bits::with_aligned_bytes;
+use arinsal_term::raw::estack::ErtsEStack;
+use arinsal_term::raw::{BinRef, Cons, bitstring_extent, cons_at};
+use arinsal_term::{Term, TermBuilder, atoms};
+use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 static CHARACTERS_TO_UTF8_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
@@ -130,28 +134,42 @@ fn characters_to_list_int_export() -> &'static arinsal_term::ExportEntry {
 }
 
 /// `LOOP_FACTOR` and `LOOP_FACTOR_SIMPLE`.
-const LOOP_FACTOR: i64 = 10;
-const LOOP_FACTOR_SIMPLE: i64 = 50;
+const LOOP_FACTOR: i32 = 10;
+const LOOP_FACTOR_SIMPLE: i32 = 50;
+const DEFAULT_LOOP_LIMIT: u64 = (crate::process::CONTEXT_REDS * LOOP_FACTOR) as u64;
+static MAX_LOOP_LIMIT: AtomicU64 = AtomicU64::new(DEFAULT_LOOP_LIMIT);
 /// `ERL_ONHEAP_BINARY_LIMIT`.
 const ERL_ONHEAP_BINARY_LIMIT: i64 = 64;
+
+/// Set the Unicode work limit for erts_debug, returning its previous value.
+// Port of erts/emulator/beam/erl_unicode.c (erts_unicode_set_loop_limit), OTP-29.1.1.
+pub(super) fn erts_unicode_set_loop_limit(limit: i64) -> i64 {
+    let limit = if limit <= 0 {
+        DEFAULT_LOOP_LIMIT
+    } else {
+        limit as u64
+    };
+    MAX_LOOP_LIMIT.swap(limit, Ordering::Relaxed) as i64
+}
 
 /// `allowed_iterations`.
 // Port of erts/emulator/beam/erl_unicode.c (allowed_iterations), OTP-29.1.1.
 fn allowed_iterations(process: &Process) -> i64 {
-    let tmp = i64::from(process.heap.abi.fcalls.max(0)) * LOOP_FACTOR;
-    let max_loop_limit = crate::natives::erts_debug::unicode_loop_limit() as i64;
-    max_loop_limit.min(tmp)
+    let tmp = process.heap.abi.fcalls.wrapping_mul(LOOP_FACTOR);
+    let max_loop_limit = MAX_LOOP_LIMIT.load(Ordering::Relaxed) as i32;
+    i64::from(max_loop_limit.min(tmp))
 }
 
 /// `cost_to_proc`.
 // Port of erts/emulator/beam/erl_unicode.c (cost_to_proc), OTP-29.1.1.
 fn cost_to_proc(process: &mut Process, cost: i64) {
-    charge(process, (cost / LOOP_FACTOR).max(0) as usize);
+    let reds = (cost / i64::from(LOOP_FACTOR)) as i32;
+    process.heap.abi.fcalls = process.heap.abi.fcalls.wrapping_sub(reds).max(0);
 }
 
 /// `simple_loops_to_common`.
 fn simple_loops_to_common(cost: i64) -> i64 {
-    cost / (LOOP_FACTOR_SIMPLE / LOOP_FACTOR)
+    i64::from(cost as i32 / (LOOP_FACTOR_SIMPLE / LOOP_FACTOR))
 }
 
 /// The bytes of a byte-sized bitstring (`erts_get_aligned_binary_bytes`), copying when the
@@ -171,27 +189,29 @@ fn aligned_bytes(term: Term) -> Option<std::borrow::Cow<'static, [u8]>> {
     Some(std::borrow::Cow::Owned(copy))
 }
 
-/// `aligned_binary_size`: the size of a byte-sized bitstring, -1 otherwise.
+/// Return the bit count of a byte-sized bitstring, or -1 for an invalid size.
+/// The UTF-8 sizing walk uses this count directly.
+// Port of erts/emulator/beam/erl_unicode.c (aligned_binary_size), OTP-29.1.1.
 fn aligned_binary_size(term: Term) -> i64 {
-    match BinRef::try_from(term) {
-        Ok(view) if view.bit_len().is_multiple_of(8) => (view.bit_len() / 8) as i64,
+    match bitstring_extent(term) {
+        Some((_, size)) if size.is_multiple_of(8) => i64::try_from(size).unwrap_or(-1),
         _ => -1,
     }
 }
 
 /// `latin1_binary_need`.
 fn latin1_binary_need(term: Term) -> i64 {
-    let Some(bytes) = aligned_bytes(term) else {
-        return -1;
-    };
-    bytes
-        .iter()
-        .map(|&byte| if byte & 0x80 != 0 { 2 } else { 1 })
-        .sum()
+    with_aligned_bytes(term, |bytes| {
+        bytes
+            .iter()
+            .map(|&byte| if byte & 0x80 != 0 { 2 } else { 1 })
+            .sum()
+    })
+    .unwrap_or(-1)
 }
 
 fn is_bitstring(term: Term) -> bool {
-    BinRef::try_from(term).is_ok()
+    bitstring_extent(term).is_some()
 }
 
 /// `utf8_len`.
@@ -220,7 +240,7 @@ struct CopyResult {
 /// character at the end in `leftover` when one is given.
 // Port of erts/emulator/beam/erl_unicode.c (copy_utf8_bin), OTP-29.1.1.
 fn copy_utf8_bin(
-    target: &mut [u8],
+    target: &mut [MaybeUninit<u8>],
     source: &[u8],
     mut leftover: Option<(&mut [u8; 4], &mut usize)>,
     characters: &mut usize,
@@ -242,10 +262,9 @@ fn copy_utf8_bin(
             };
         }
         buffer[**count..**count + from_source].copy_from_slice(&source[..from_source]);
-        let assembled: [u8; 4] = **buffer;
         let result = copy_utf8_bin(
             &mut target[..need as usize],
-            &assembled[..need as usize],
+            &buffer[..need as usize],
             None,
             characters,
         );
@@ -274,7 +293,7 @@ fn copy_utf8_bin(
     while size > 0 {
         let byte = source[s];
         if byte & 0x80 == 0 {
-            target[t] = byte;
+            target[t].write(byte);
             t += 1;
             s += 1;
             size -= 1;
@@ -289,7 +308,7 @@ fn copy_utf8_bin(
             if size < 2 || source[s + 1] & 0xC0 != 0x80 || byte < 0xC2 {
                 stop!();
             }
-            target[t..t + 2].copy_from_slice(&source[s..s + 2]);
+            target[t..t + 2].write_copy_of_slice(&source[s..s + 2]);
             t += 2;
             s += 2;
             size -= 2;
@@ -311,7 +330,7 @@ fn copy_utf8_bin(
             if byte & 0xF == 0xD && source[s + 1] & 0x20 != 0 {
                 stop!();
             }
-            target[t..t + 3].copy_from_slice(&source[s..s + 3]);
+            target[t..t + 3].write_copy_of_slice(&source[s..s + 3]);
             t += 3;
             s += 3;
             size -= 3;
@@ -334,7 +353,7 @@ fn copy_utf8_bin(
             if byte & 0x7 > 0x4 || (byte & 0x7 == 0x4 && source[s + 1] & 0x3F > 0xF) {
                 stop!();
             }
-            target[t..t + 4].copy_from_slice(&source[s..s + 4]);
+            target[t..t + 4].write_copy_of_slice(&source[s..s + 4]);
             t += 4;
             s += 4;
             size -= 4;
@@ -364,25 +383,26 @@ fn utf8_need(ioterm: Term, latin1: bool) -> (i64, i64) {
             (aligned_binary_size(ioterm), 1)
         };
     }
-    if Cons::try_from(ioterm).is_err() {
+    if Cons::list_val(ioterm).is_none() {
         return (-1, 0);
     }
-    let mut stack = EStack::<8>::new();
+    let mut default = [MaybeUninit::uninit(); 16];
+    let mut stack = ErtsEStack::new(&mut default);
     let mut need = 0i64;
     let mut cost = 0i64;
     stack.push(ioterm);
-    while let Some(mut ioterm) = stack.pop() {
+    while !stack.is_empty() {
+        let mut ioterm = stack.pop();
         if ioterm == Term::NIL {
             continue;
         }
-        if Cons::try_from(ioterm).is_ok() {
+        if let Some(mut cell) = Cons::list_val(ioterm) {
             'again: loop {
-                let mut cell = Cons::try_from(ioterm).expect("a list cell");
                 let mut obj = cell.head();
                 loop {
-                    if obj.as_small().is_some() {
+                    if is_small(obj) {
                         loop {
-                            let x = small_value(obj);
+                            let x = unsigned_val(obj);
                             need += if x < 0x80 {
                                 1
                             } else if x < 0x800 {
@@ -394,25 +414,25 @@ fn utf8_need(ioterm: Term, latin1: bool) -> (i64, i64) {
                             };
                             cost += 1;
                             ioterm = cell.tail();
-                            let Ok(next) = Cons::try_from(ioterm) else {
+                            let Some(next) = Cons::list_val(ioterm) else {
                                 break;
                             };
                             cell = next;
                             obj = cell.head();
-                            if obj.as_small().is_none() {
+                            if !is_small(obj) {
                                 break;
                             }
                         }
                     } else if obj == Term::NIL {
                         ioterm = cell.tail();
-                        let Ok(next) = Cons::try_from(ioterm) else {
+                        let Some(next) = Cons::list_val(ioterm) else {
                             break;
                         };
                         cell = next;
                         obj = cell.head();
-                    } else if Cons::try_from(obj).is_ok() {
+                    } else if let Some(next) = Cons::list_val(obj) {
                         stack.push(cell.tail());
-                        ioterm = obj;
+                        cell = next;
                         continue 'again;
                     } else if is_bitstring(obj) {
                         let x = if latin1 {
@@ -432,7 +452,7 @@ fn utf8_need(ioterm: Term, latin1: bool) -> (i64, i64) {
                         };
                         need += x;
                         ioterm = cell.tail();
-                        if let Ok(next) = Cons::try_from(ioterm) {
+                        if let Some(next) = Cons::list_val(ioterm) {
                             cell = next;
                             obj = cell.head();
                         }
@@ -442,14 +462,14 @@ fn utf8_need(ioterm: Term, latin1: bool) -> (i64, i64) {
                     } else {
                         return (-1, cost);
                     }
-                    if ioterm == Term::NIL || Cons::try_from(ioterm).is_err() {
+                    if Cons::list_val(ioterm).is_none() {
                         break;
                     }
                 }
                 break;
             }
         }
-        if Cons::try_from(ioterm).is_err() && ioterm != Term::NIL {
+        if Cons::list_val(ioterm).is_none() && ioterm != Term::NIL {
             // Improper list end.
             if is_bitstring(ioterm) {
                 let x = if latin1 {
@@ -476,10 +496,16 @@ fn utf8_need(ioterm: Term, latin1: bool) -> (i64, i64) {
     (need, cost)
 }
 
-/// `unsigned_val` of a small integer; the caller checked the tag (a negative one becomes a
-/// huge value that fails like any other invalid code point).
-fn small_value(obj: Term) -> u64 {
-    obj.as_small().unwrap_or(0) as u64
+// Port of erts/emulator/beam/erl_term.h (is_small, unsigned_val), OTP-29.1.1.
+#[inline(always)]
+fn is_small(obj: Term) -> bool {
+    obj.tagged_word() & 15 == 15
+}
+
+/// Extract the payload after `is_small`; negative terms are outside the code point range.
+#[inline(always)]
+fn unsigned_val(obj: Term) -> u64 {
+    obj.tagged_word() >> 4
 }
 
 /// `is_big`.
@@ -488,16 +514,28 @@ fn is_bignum(term: Term) -> bool {
         .is_some_and(|header| matches!(header & 63, 0x10 | 0x14))
 }
 
-/// The state `do_build_utf8` threads through its recursion (`target`, `pos`, `characters`,
+/// The state `do_build_utf8` threads through its recursion (`pos`, `characters`,
 /// `left`, `err`, `leftover`, `num_leftovers`).
-struct BuildState<'t> {
-    target: &'t mut [u8],
+struct BuildState {
     pos: usize,
     characters: usize,
     left: i64,
     err: bool,
     leftover: [u8; 4],
     num_leftovers: usize,
+}
+
+impl BuildState {
+    fn new(pos: usize, characters: usize, left: i64) -> Self {
+        Self {
+            pos,
+            characters,
+            left,
+            err: false,
+            leftover: [0; 4],
+            num_leftovers: 0,
+        }
+    }
 }
 
 /// `CONS(hp, head, tail)` on the process heap.
@@ -511,7 +549,8 @@ fn cons(process: &mut Process, head: Term, tail: Term) -> Term {
 fn do_build_utf8(
     process: &mut Process,
     ioterm: Term,
-    state: &mut BuildState<'_>,
+    state: &mut BuildState,
+    target: &mut [MaybeUninit<u8>],
     latin1: bool,
 ) -> Term {
     let mut ioterm = ioterm;
@@ -520,83 +559,81 @@ fn do_build_utf8(
         return ioterm;
     }
     if is_bitstring(ioterm) {
-        let Some(bytes) = aligned_bytes(ioterm) else {
-            state.err = true;
-            return ioterm;
-        };
-        let orig_size = bytes.len();
-        let mut size = orig_size;
-        let mut res_term = Term::NIL;
-        // Do not split a binary in the middle of a character.
-        if !latin1 {
-            while size as i64 > state.left
-                && bytes
-                    .get(state.left as usize)
-                    .is_some_and(|byte| byte & 0xC0 == 0x80)
-            {
-                state.left += 1;
-            }
-        }
-        if size as i64 > state.left {
-            let left = state.left as usize;
-            res_term = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-                .sub_binary(ioterm, left * 8, (size - left) * 8)
-                .expect("HAlloc");
-            size = left;
-        }
-        if !latin1 {
-            let leftover = Some((&mut state.leftover, &mut state.num_leftovers));
-            let result = copy_utf8_bin(
-                &mut state.target[state.pos..],
-                &bytes[..size],
-                leftover,
-                &mut state.characters,
-            );
-            state.pos += result.copied;
-            if let Some(err_pos) = result.err_pos {
-                state.err = true;
-                // The rest of the binary from the first invalid byte.
-                let rest_offset = err_pos;
-                return TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-                    .sub_binary(ioterm, rest_offset * 8, (orig_size - rest_offset) * 8)
-                    .expect("HAlloc");
-            }
-        } else {
-            for &byte in &bytes[..size] {
-                if byte < 0x80 {
-                    state.target[state.pos] = byte;
-                    state.pos += 1;
-                } else {
-                    state.target[state.pos] = (byte >> 6) | 0xC0;
-                    state.target[state.pos + 1] = (byte & 0x3F) | 0x80;
-                    state.pos += 2;
+        return match with_aligned_bytes(ioterm, |bytes| {
+            let orig_size = bytes.len();
+            let mut size = orig_size;
+            let mut res_term = Term::NIL;
+            // Do not split a binary in the middle of a character.
+            if !latin1 {
+                while size as i64 > state.left && bytes[state.left as usize] & 0xC0 == 0x80 {
+                    state.left += 1;
                 }
-                state.characters += 1;
             }
-        }
-        state.left -= size as i64;
-        return res_term;
-    }
-    if Cons::try_from(ioterm).is_err() {
-        state.err = true;
-        return finish_stack(process, &mut EStack::<8>::new(), ioterm);
-    }
-    let mut stack = EStack::<8>::new();
-    stack.push(ioterm);
-    'outer: while state.left != 0 {
-        let Some(popped) = stack.pop() else {
-            break;
+            if size as i64 > state.left {
+                let left = state.left as usize;
+                res_term = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
+                    .extracted_sub_binary(ioterm, left * 8, (size - left) * 8)
+                    .expect("a range within the source binary");
+                size = left;
+            }
+            if !latin1 {
+                let leftover = Some((&mut state.leftover, &mut state.num_leftovers));
+                let result = copy_utf8_bin(
+                    &mut target[state.pos..],
+                    &bytes[..size],
+                    leftover,
+                    &mut state.characters,
+                );
+                state.pos += result.copied;
+                if let Some(rest_offset) = result.err_pos {
+                    state.err = true;
+                    return Err((rest_offset, orig_size - rest_offset));
+                }
+            } else {
+                for &byte in &bytes[..size] {
+                    if byte < 0x80 {
+                        target[state.pos].write(byte);
+                        state.pos += 1;
+                    } else {
+                        target[state.pos].write((byte >> 6) | 0xC0);
+                        target[state.pos + 1].write((byte & 0x3F) | 0x80);
+                        state.pos += 2;
+                    }
+                    state.characters += 1;
+                }
+            }
+            state.left -= size as i64;
+            Ok(res_term)
+        }) {
+            Some(Ok(rest)) => rest,
+            Some(Err((offset, size))) => {
+                TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
+                    .extracted_sub_binary(ioterm, offset * 8, size * 8)
+                    .expect("a range within the source binary")
+            }
+            None => {
+                state.err = true;
+                ioterm
+            }
         };
-        ioterm = popped;
+    }
+    if Cons::list_val(ioterm).is_none() {
+        state.err = true;
+        return ioterm;
+    }
+    let mut default = [MaybeUninit::uninit(); 16];
+    let mut stack = ErtsEStack::new(&mut default);
+    stack.push(ioterm);
+    'outer: while !stack.is_empty() && state.left != 0 {
+        ioterm = stack.pop();
         if ioterm == Term::NIL {
             continue;
         }
-        if Cons::try_from(ioterm).is_ok() {
+        if let Some(mut cell) = Cons::list_val(ioterm) {
             'again: loop {
-                let mut cell = Cons::try_from(ioterm).expect("a list cell");
                 let mut obj = cell.head();
                 loop {
-                    if obj.as_small().is_some() {
+                    if is_small(obj) {
                         if state.num_leftovers != 0 {
                             // Rest from a previous binary and now an integer: not allowed.
                             state.err = true;
@@ -607,53 +644,21 @@ fn do_build_utf8(
                         let mut pos = state.pos;
                         let mut characters = state.characters;
                         let mut left = state.left;
-                        let target = &mut *state.target;
-                        macro_rules! sync {
-                            () => {{
+                        loop {
+                            let x = unsigned_val(obj);
+                            let written = raw::put_utf8_codepoint(target, pos, x, latin1);
+                            if written == 0 {
                                 state.pos = pos;
                                 state.characters = characters;
                                 state.left = left;
-                            }};
-                        }
-                        loop {
-                            let x = small_value(obj);
-                            if latin1 && x > 255 {
-                                sync!();
                                 state.err = true;
                                 break 'outer;
                             }
-                            if x < 0x80 {
-                                target[pos] = x as u8;
-                                pos += 1;
-                            } else if x < 0x800 {
-                                target[pos] = (x >> 6) as u8 | 0xC0;
-                                target[pos + 1] = (x & 0x3F) as u8 | 0x80;
-                                pos += 2;
-                            } else if x < 0x10000 {
-                                if (0xD800..=0xDFFF).contains(&x) {
-                                    sync!();
-                                    state.err = true;
-                                    break 'outer;
-                                }
-                                target[pos] = (x >> 12) as u8 | 0xE0;
-                                target[pos + 1] = ((x >> 6) & 0x3F) as u8 | 0x80;
-                                target[pos + 2] = (x & 0x3F) as u8 | 0x80;
-                                pos += 3;
-                            } else if x < 0x110000 {
-                                target[pos] = (x >> 18) as u8 | 0xF0;
-                                target[pos + 1] = ((x >> 12) & 0x3F) as u8 | 0x80;
-                                target[pos + 2] = ((x >> 6) & 0x3F) as u8 | 0x80;
-                                target[pos + 3] = (x & 0x3F) as u8 | 0x80;
-                                pos += 4;
-                            } else {
-                                sync!();
-                                state.err = true;
-                                break 'outer;
-                            }
+                            pos += written;
                             characters += 1;
                             left -= 1;
                             ioterm = cell.tail();
-                            let Ok(next) = Cons::try_from(ioterm) else {
+                            let Some(next) = Cons::list_val(ioterm) else {
                                 break;
                             };
                             if left == 0 {
@@ -661,24 +666,27 @@ fn do_build_utf8(
                             }
                             cell = next;
                             obj = cell.head();
-                            if obj.as_small().is_none() {
+                            if !is_small(obj) {
                                 break;
                             }
                         }
-                        sync!();
+                        state.pos = pos;
+                        state.characters = characters;
+                        state.left = left;
                     } else if obj == Term::NIL {
                         ioterm = cell.tail();
-                        let Ok(next) = Cons::try_from(ioterm) else {
+                        let Some(next) = Cons::list_val(ioterm) else {
                             break;
                         };
                         cell = next;
                         obj = cell.head();
-                    } else if Cons::try_from(obj).is_ok() {
+                    } else if let Some(next) = Cons::list_val(obj) {
                         stack.push(cell.tail());
                         ioterm = obj;
+                        cell = next;
                         continue 'again;
                     } else if is_bitstring(obj) {
-                        let rest_term = do_build_utf8(process, obj, state, latin1);
+                        let rest_term = do_build_utf8(process, obj, state, target, latin1);
                         if state.err {
                             ioterm = cons(process, rest_term, cell.tail());
                             break 'outer;
@@ -689,7 +697,7 @@ fn do_build_utf8(
                             break;
                         }
                         ioterm = cell.tail();
-                        if let Ok(next) = Cons::try_from(ioterm) {
+                        if let Some(next) = Cons::list_val(ioterm) {
                             cell = next;
                             obj = cell.head();
                         }
@@ -697,17 +705,17 @@ fn do_build_utf8(
                         state.err = true;
                         break 'outer;
                     }
-                    if state.left == 0 || ioterm == Term::NIL || Cons::try_from(ioterm).is_err() {
+                    if state.left == 0 || Cons::list_val(ioterm).is_none() {
                         break;
                     }
                 }
                 break;
             }
         }
-        if state.left != 0 && Cons::try_from(ioterm).is_err() && ioterm != Term::NIL {
+        if state.left != 0 && Cons::list_val(ioterm).is_none() && ioterm != Term::NIL {
             // Improper list end.
             if is_bitstring(ioterm) {
-                ioterm = do_build_utf8(process, ioterm, state, latin1);
+                ioterm = do_build_utf8(process, ioterm, state, target, latin1);
                 if state.err {
                     break;
                 }
@@ -722,9 +730,17 @@ fn do_build_utf8(
 
 /// The `done:` label of `do_build_utf8`: what is left of the stack becomes the tail of the
 /// rest term.
-fn finish_stack(process: &mut Process, stack: &mut EStack<8>, mut ioterm: Term) -> Term {
-    while let Some(st) = stack.pop() {
-        ioterm = cons(process, ioterm, st);
+fn finish_stack(
+    process: &mut Process,
+    stack: &mut ErtsEStack<'_, Term, 16>,
+    mut ioterm: Term,
+) -> Term {
+    if !stack.is_empty() {
+        let mut hp = process.heap.alloc_halloc(2 * stack.len());
+        while !stack.is_empty() {
+            ioterm = cons_at(hp, ioterm, stack.pop());
+            hp = hp.wrapping_add(2);
+        }
     }
     ioterm
 }
@@ -749,40 +765,12 @@ fn check_leftovers(source: &[u8]) -> i32 {
     -1
 }
 
-/// The result binary of a conversion: an on-heap binary for a result of at most 64 bytes
-/// (`erts_new_binary`), else a private writer.
-enum Output {
-    Heap(HeapBinaryWriter),
-    Writer(Term),
-}
-
-/// `mk_utf8_result_bin`: shrink the result to `pos` bytes and share it.
-// Port of erts/emulator/beam/erl_unicode.c (mk_utf8_result_bin), OTP-29.1.1.
-fn mk_utf8_result_bin(process: &mut Process, output: &mut Output, pos: usize) -> Term {
-    match output {
-        Output::Heap(writer) => {
-            writer.shrink_to(pos);
-            writer
-                .finish(&mut process.heap)
-                .expect("the heap binary was reserved")
-        }
-        Output::Writer(bin) => {
-            let _ = arinsal_term::writable_resize_private(*bin, pos * 8);
-            finish_iolist_binary_output(*bin);
-            *bin
-        }
-    }
-}
-
 /// `build_utf8_return`.
 // Port of erts/emulator/beam/erl_unicode.c (build_utf8_return), OTP-29.1.1.
-#[allow(clippy::too_many_arguments)]
 fn build_utf8_return(
-    c_p: *mut ProcessHeader,
-    i: u64,
     process: &mut Process,
-    mut output: Output,
-    state: &BuildState<'_>,
+    bin: Term,
+    state: &BuildState,
     rest_term: Term,
     encoding: Term,
 ) -> u64 {
@@ -790,32 +778,31 @@ fn build_utf8_return(
     let leftover = &state.leftover[..num_leftovers];
     let mut rest_term = rest_term;
     let result = if !err && rest_term == Term::NIL && num_leftovers == 0 {
-        mk_utf8_result_bin(process, &mut output, pos)
+        raw::mk_utf8_result_bin(bin, pos)
     } else if !err && rest_term != Term::NIL {
         // Trap.
         if num_leftovers > 0 {
             let leftover_bin = binary(process, leftover);
             rest_term = cons(process, leftover_bin, rest_term);
         }
-        let Output::Writer(bin) = output else {
-            // A result that fits an on-heap binary never traps.
-            return bif_badarg(c_p);
-        };
         process.heap.abi.fcalls = 0;
         let pos_term =
             TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).int_from_u64(pos as u64);
-        let trap = bif_trap(
+        erts_bif_prep_trap(
+            process,
+            crate::beam_common::erts_proc_sched_x_reg_array(process),
             characters_to_utf8_trap_export(),
-            vec![bin, pos_term, rest_term, encoding],
+            &[bin, pos_term, rest_term, encoding],
         );
-        return bif_ret(c_p, i, Err(trap));
+        return arinsal_term::THE_NON_VALUE;
     } else {
         let mut reason = Term::atom(atoms::ERROR);
         if err {
             if num_leftovers > 0 {
                 let leftover_bin = binary(process, leftover);
-                rest_term = cons(process, rest_term, Term::NIL);
-                rest_term = cons(process, leftover_bin, rest_term);
+                let hp = process.heap.alloc_halloc(4);
+                rest_term = cons_at(hp, rest_term, Term::NIL);
+                rest_term = cons_at(hp.wrapping_add(2), leftover_bin, rest_term);
             }
         } else {
             rest_term = binary(process, leftover);
@@ -823,19 +810,16 @@ fn build_utf8_return(
                 reason = Term::atom(atoms::INCOMPLETE);
             }
         }
-        let bin = mk_utf8_result_bin(process, &mut output, pos);
-        TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-            .tuple(&[reason, bin, rest_term])
-            .expect("HAlloc")
+        let hp = process.heap.alloc_halloc(4);
+        let bin = raw::mk_utf8_result_bin(bin, pos);
+        arinsal_term::tuple3_at(hp, reason, bin, rest_term)
     };
     crate::native_hooks::raw(result)
 }
 
 /// `erts_new_binary_from_data`.
 fn binary(process: &mut Process, bytes: &[u8]) -> Term {
-    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-        .binary(bytes)
-        .expect("HAlloc")
+    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).new_binary_from_data(bytes)
 }
 
 /// `unicode:characters_to_binary/2`.
@@ -843,7 +827,7 @@ fn binary(process: &mut Process, bytes: &[u8]) -> Term {
 pub(crate) extern "C" fn unicode_characters_to_binary_2(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
@@ -854,11 +838,16 @@ pub(crate) extern "C" fn unicode_characters_to_binary_2(
     } else if arg2 == Term::atom(atoms::UNICODE) || arg2 == Term::atom(atoms::UTF8) {
         false
     } else {
-        let trap = bif_trap(characters_to_binary_int_export(), vec![arg1, arg2]);
-        return bif_ret(c_p, i, Err(trap));
+        erts_bif_prep_trap(
+            process,
+            crate::beam_common::erts_proc_sched_x_reg_array(process),
+            characters_to_binary_int_export(),
+            &[arg1, arg2],
+        );
+        return arinsal_term::THE_NON_VALUE;
     };
-    let subject = match Cons::try_from(arg1) {
-        Ok(cell) if is_bitstring(cell.head()) && cell.tail() == Term::NIL => cell.head(),
+    let subject = match Cons::list_val(arg1) {
+        Some(cell) if is_bitstring(cell.head()) && cell.tail() == Term::NIL => cell.head(),
         _ => arg1,
     };
     let (need, cost_of_utf8_need) = utf8_need(subject, latin1);
@@ -868,71 +857,26 @@ pub(crate) extern "C" fn unicode_characters_to_binary_2(
     if is_bitstring(subject)
         && aligned_binary_size(subject) == need
         && (latin1
-            || aligned_bytes(subject).is_some_and(|bytes| std::str::from_utf8(&bytes).is_ok()))
+            || with_aligned_bytes(subject, |bytes| analyze_utf8(bytes, None).0 == ERTS_UTF8_OK)
+                == Some(true))
     {
         cost_to_proc(process, simple_loops_to_common(cost_of_utf8_need));
         return crate::native_hooks::raw(subject);
     }
     let need = need as usize;
+    let (bin, address) = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
+        .bitstring_with_address(need * 8)
+        .expect("erts_new_binary");
     cost_to_proc(process, simple_loops_to_common(cost_of_utf8_need));
     let mut left = allowed_iterations(process) - simple_loops_to_common(cost_of_utf8_need);
-    // Ensure that we do not trap when the result is a heap binary.
+    // Give the first slice enough iterations to fill a heap binary.
     if left <= ERL_ONHEAP_BINARY_LIMIT {
         left = ERL_ONHEAP_BINARY_LIMIT;
     }
-    let sleft = left;
-    let mut leftover = [0u8; 4];
-    let mut build = |process: &mut Process, target: &mut [u8]| {
-        let mut state = BuildState {
-            target,
-            pos: 0,
-            characters: 0,
-            left,
-            err: false,
-            leftover: [0; 4],
-            num_leftovers: 0,
-        };
-        let rest_term = do_build_utf8(process, subject, &mut state, latin1);
-        leftover = state.leftover;
-        (
-            rest_term,
-            state.pos,
-            state.left,
-            state.err,
-            state.num_leftovers,
-        )
-    };
-    let (output, rest_term, pos, left_after, err, num_leftovers);
-    if need as i64 <= ERL_ONHEAP_BINARY_LIMIT {
-        let Ok(mut writer) = HeapBinaryWriter::new(&mut process.heap, need) else {
-            return bif_badarg(c_p);
-        };
-        // The writer owns the reserved words; the bytes are filled in place.
-        (rest_term, pos, left_after, err, num_leftovers) = build(process, writer.bytes_mut());
-        output = Output::Heap(writer);
-    } else {
-        let Ok(bin) = allocate_iolist_binary(&mut ProcessHeapHandle(&mut process.heap), need)
-        else {
-            return bif_badarg(c_p);
-        };
-        let result = with_iolist_binary_output(bin, |target| build(process, target));
-        let Some(result) = result else {
-            return bif_badarg(c_p);
-        };
-        (rest_term, pos, left_after, err, num_leftovers) = result;
-        output = Output::Writer(bin);
-    }
-    cost_to_proc(process, sleft - left_after);
-    let state = BuildState {
-        target: &mut [],
-        pos,
-        characters: 0,
-        left: left_after,
-        err,
-        leftover,
-        num_leftovers,
-    };
-    build_utf8_return(c_p, i, process, output, &state, rest_term, arg2)
+    let mut state = BuildState::new(0, 0, left);
+    let rest_term = raw::build_utf8(process, subject, address, need, &mut state, latin1);
+    cost_to_proc(process, left - state.left);
+    build_utf8_return(process, bin, &state, rest_term, arg2)
 }
 
 /// `characters_to_utf8_trap/4`.
@@ -940,63 +884,20 @@ pub(crate) extern "C" fn unicode_characters_to_binary_2(
 pub(crate) extern "C" fn characters_to_utf8_trap(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
     let [bin, pos_term, rest, encoding] = crate::bif_table::bif_args::<4>(reg);
-    let Some(pos) = pos_term
-        .as_small()
-        .and_then(|pos| usize::try_from(pos).ok())
-    else {
-        return bif_badarg(c_p);
-    };
+    let pos = crate::natives::erl_bif_binary::term_to_uint(pos_term).expect("trap byte offset");
     let latin1 = encoding == Term::atom(atoms::LATIN1);
-    let sleft = allowed_iterations(process);
-    let mut leftover = [0u8; 4];
-    let result = with_iolist_binary_output(bin, |target| {
-        let mut state = BuildState {
-            target,
-            pos,
-            characters: 0,
-            left: sleft,
-            err: false,
-            leftover: [0; 4],
-            num_leftovers: 0,
-        };
-        let rest_term = do_build_utf8(process, rest, &mut state, latin1);
-        leftover = state.leftover;
-        (
-            rest_term,
-            state.pos,
-            state.left,
-            state.err,
-            state.num_leftovers,
-        )
-    });
-    let Some((rest_term, pos, left, err, num_leftovers)) = result else {
-        return bif_badarg(c_p);
-    };
-    cost_to_proc(process, sleft - left);
-    let state = BuildState {
-        target: &mut [],
-        pos,
-        characters: 0,
-        left,
-        err,
-        leftover,
-        num_leftovers,
-    };
-    build_utf8_return(
-        c_p,
-        i,
-        process,
-        Output::Writer(bin),
-        &state,
-        rest_term,
-        encoding,
-    )
+    let (address, need) = raw::trap_binary_payload(bin);
+    let left = allowed_iterations(process);
+    let mut state = BuildState::new(pos, 0, left);
+    let rest_term = raw::build_utf8(process, rest, address, need, &mut state, latin1);
+    cost_to_proc(process, left - state.left);
+    build_utf8_return(process, bin, &state, rest_term, encoding)
 }
 
 // ---- unicode:characters_to_list/2 ---------------------------------------------------------
@@ -1242,7 +1143,7 @@ fn build_list_return(
     i: u64,
     process: &mut Process,
     bytes: Vec<u8>,
-    state: &BuildState<'_>,
+    state: &BuildState,
     rest_term: Term,
     latin1: Term,
     left: i64,
@@ -1377,35 +1278,17 @@ pub(crate) extern "C" fn unicode_characters_to_list_2(
         left = 1;
     }
     let sleft = left;
-    let mut state = BuildState {
-        target: &mut bytes,
-        pos: 0,
-        characters: 0,
-        left,
-        err: false,
-        leftover: [0; 4],
-        num_leftovers: 0,
-    };
-    let rest_term = do_build_utf8(process, arg1, &mut state, latin1);
-    cost_to_proc(process, sleft - state.left);
-    let (pos, characters, left_after, err, leftover, num_leftovers) = (
-        state.pos,
-        state.characters,
-        state.left,
-        state.err,
-        state.leftover,
-        state.num_leftovers,
+    let mut state = BuildState::new(0, 0, left);
+    let rest_term = raw::build_utf8(
+        process,
+        arg1,
+        bytes.as_mut_ptr() as usize,
+        bytes.len(),
+        &mut state,
+        latin1,
     );
-    let state = BuildState {
-        target: &mut [],
-        pos,
-        characters,
-        left: left_after,
-        err,
-        leftover,
-        num_leftovers,
-    };
-    build_list_return(c_p, i, process, bytes, &state, rest_term, arg2, left_after)
+    cost_to_proc(process, sleft - state.left);
+    build_list_return(c_p, i, process, bytes, &state, rest_term, arg2, state.left)
 }
 
 /// `do_bif_utf8_to_list`: a plain UTF-8 binary is analyzed from its start while the result is
@@ -1531,35 +1414,19 @@ pub(crate) extern "C" fn characters_to_list_trap_1(
         return bif_badarg(c_p);
     };
     let sleft = allowed_iterations(process);
-    let mut state = BuildState {
-        target: &mut bytes,
-        pos,
-        characters,
-        left: sleft,
-        err: false,
-        leftover: [0; 4],
-        num_leftovers: 0,
-    };
-    let rest_term = do_build_utf8(process, rest, &mut state, latin1);
-    cost_to_proc(process, sleft - state.left);
-    let (pos, characters, left, err, leftover, num_leftovers) = (
-        state.pos,
-        state.characters,
-        state.left,
-        state.err,
-        state.leftover,
-        state.num_leftovers,
+    let mut state = BuildState::new(pos, characters, sleft);
+    let rest_term = raw::build_utf8(
+        process,
+        rest,
+        bytes.as_mut_ptr() as usize,
+        bytes.len(),
+        &mut state,
+        latin1,
     );
-    let state = BuildState {
-        target: &mut [],
-        pos,
-        characters,
-        left,
-        err,
-        leftover,
-        num_leftovers,
-    };
-    build_list_return(c_p, i, process, bytes, &state, rest_term, encoding, left)
+    cost_to_proc(process, sleft - state.left);
+    build_list_return(
+        c_p, i, process, bytes, &state, rest_term, encoding, state.left,
+    )
 }
 
 /// `characters_to_list_trap_2/3`.

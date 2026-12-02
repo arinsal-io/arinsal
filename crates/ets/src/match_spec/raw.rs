@@ -10,7 +10,7 @@ pub(super) fn make_match_program(header: MatchProg, text: &[u64]) -> MagicBin {
     let word_align = std::mem::align_of::<u64>();
     let bytes = std::mem::size_of_val(text);
     let orig_size = arinsal_term::MAGIC_BIN_DATA_OFFSET + std::mem::size_of::<MatchProg>() + bytes;
-    let owner = MagicBin::with_trailing_and_refn(
+    let owner = MagicBin::with_uninit_trailing_and_refn(
         header,
         bytes,
         word_align,
@@ -20,7 +20,7 @@ pub(super) fn make_match_program(header: MatchProg, text: &[u64]) -> MagicBin {
     let address = owner
         .trailing_ptr::<MatchProg>(word_align)
         .expect("match program words");
-    // SAFETY: the unpublished binary owns this aligned, zeroed span of bytes, sized for text.
+    // SAFETY: the unpublished binary owns this aligned span of bytes, sized for all the text.
     unsafe {
         address
             .cast::<u64>()

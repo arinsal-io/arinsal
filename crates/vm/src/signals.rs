@@ -815,7 +815,7 @@ pub(crate) fn elevate_for_signal_request(
 /// a dirty scheduler first.
 // Port of erts/emulator/beam/erl_process.c (execute_sys_tasks), OTP-29.1.1.
 fn run_request(
-    process: &mut Process,
+    c_p: &mut crate::process::CP<'_>,
     ctx: &mut RunCtx<'_, crate::Process>,
     index: usize,
     mut pending: Pending,
@@ -832,12 +832,19 @@ fn run_request(
     }
     if let RemoteOp::PrioSig { fetched } = &mut pending.op {
         if !*fetched {
-            process.fetch_signals(ctx);
+            crate::proc_create::raw::fetch_signals(c_p.as_ptr(), ctx);
             *fetched = true;
         }
         let mut sig_reds = in_reds;
         let mut state = ctx.proc_state().load(std::sync::atomic::Ordering::Acquire);
-        let done = process.handle_incoming(ctx, &mut state, &mut sig_reds, in_reds, true);
+        let done = crate::proc_create::raw::handle_incoming(
+            c_p.as_ptr(),
+            ctx,
+            &mut state,
+            &mut sig_reds,
+            in_reds,
+            true,
+        );
         if state & arinsal_sched::psflg::EXITING != 0 {
             ctx.exit_permanent_sys_task_priority(SYS_PRIORITIES[index]);
         } else if !done {
@@ -857,6 +864,7 @@ fn run_request(
         }
         return sig_reds;
     }
+    let process = c_p.task();
     if let RemoteOp::FreeEtsFixation { address } = &pending.op {
         crate::natives::ets::with_current_fixed_tables(process, |fixations, _| {
             fixations.remove_address(*address);
@@ -885,7 +893,7 @@ fn run_request(
             process.heap.request_full_sweep();
         }
         crate::natives::code::code_mod_permission_before_gc(process, ctx.pid());
-        let gc_reds = process.scheduler_gc_proc(in_reds);
+        let gc_reds = crate::proc_create::raw::scheduler_gc_proc(process, in_reds);
         crate::natives::code::code_mod_permission_after_gc(process, ctx.pid());
         if process.heap.has_flag(F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC) {
             process.dirty_sys_tasks.push(pending);
@@ -909,7 +917,7 @@ fn run_request(
             ctx.set_dirty_active_sys();
             return 0;
         }
-        let fcalls = if crate::trace::saves_calls(process) {
+        let fcalls = if crate::trace::saves_calls(&process.psd) {
             in_reds - crate::process::CONTEXT_REDS
         } else {
             in_reds
@@ -929,10 +937,15 @@ fn run_request(
 
 /// Execute dirty collections before answering the tasks that requested them.
 // Port of erts/emulator/beam/erl_process.c:11094 (erts_execute_dirty_system_task), OTP-29.1.1.
-pub(crate) fn execute_dirty_sys_tasks(process: &mut Process, ctx: &mut RunCtx<'_, crate::Process>) {
+pub(crate) fn execute_dirty_sys_tasks(
+    c_p: &mut crate::process::CP<'_>,
+    ctx: &mut RunCtx<'_, crate::Process>,
+) {
+    use crate::proc_create::raw;
     use arinsal_term::pflags::{F_DIRTY_CHECK_CLA, F_DIRTY_CLA};
 
-    if process.heap.has_flag(F_DIRTY_CHECK_CLA | F_DIRTY_CLA) {
+    if raw::process_flags(c_p) & (F_DIRTY_CHECK_CLA | F_DIRTY_CLA) != 0 {
+        let process = c_p.task();
         let area_id = process
             .dirty_sys_tasks
             .iter()
@@ -951,10 +964,10 @@ pub(crate) fn execute_dirty_sys_tasks(process: &mut Process, ctx: &mut RunCtx<'_
                 .expect("dirty literal-copy system tasks have no failure result in erts");
         }
     }
-    process.run_dirty_gc();
-    let tasks = std::mem::take(&mut process.dirty_sys_tasks);
+    c_p.task().run_dirty_gc();
+    let tasks = raw::take_dirty_sys_tasks(c_p);
     for pending in tasks.into_iter().rev() {
-        reply_request(process, ctx, pending);
+        reply_request(c_p.task(), ctx, pending);
     }
     // erl_process.c:11238 (erts_execute_dirty_system_task), OTP-29.1.1:
     // leave DIRTY_ACTIVE_SYS set if schedule-in migrated before executing this task.
@@ -995,9 +1008,11 @@ fn save_gc_task(
 
 /// `qmask` of `ERTS_PSD_DELAYED_GC_TASK_QS`, which `fetch_sys_task` and
 /// `erts_set_process_priority` take into account while `ERTS_PSFLG_DELAYED_SYS` is set.
-pub(crate) fn delayed_gc_qmask(process: &Process) -> u8 {
+pub(crate) fn delayed_gc_qmask(
+    psd: &std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
+) -> u8 {
     crate::proc_create::raw::erts_psd_get::<SysTaskQueues>(
-        &process.psd,
+        psd,
         crate::proc_create::raw::ERTS_PSD_DELAYED_GC_TASK_QS,
     )
     .map_or(0, SysTaskQueues::qmask)
@@ -1006,7 +1021,7 @@ pub(crate) fn delayed_gc_qmask(process: &Process) -> u8 {
 /// Port of erts/emulator/beam/erl_process.c:10803 (execute_sys_tasks), OTP-29.1.1: run the
 /// system tasks queued for the process at its scheduling point.
 pub(crate) fn execute_sys_tasks(
-    process: &mut Process,
+    c_p: &mut crate::process::CP<'_>,
     ctx: &mut RunCtx<'_, crate::Process>,
     in_reds: i32,
 ) -> i32 {
@@ -1018,12 +1033,13 @@ pub(crate) fn execute_sys_tasks(
         if state & arinsal_sched::psflg::EXITING != 0 {
             break;
         }
-        let (task, qmask) = ctx.fetch_sys_task(state, delayed_gc_qmask(process));
+        let (task, qmask) =
+            ctx.fetch_sys_task(state, delayed_gc_qmask(crate::proc_create::raw::psd(c_p)));
         let Some((priority, pending)) = task else {
             break;
         };
         reds -= run_request(
-            process,
+            c_p,
             ctx,
             sys_index(priority),
             pending,
@@ -1238,7 +1254,7 @@ pub(crate) fn cleanup_sys_tasks(process: &mut Process, ctx: &mut RunCtx<'_, crat
         let pending = match process.dirty_sys_tasks.pop() {
             Some(dirty) => dirty,
             None => {
-                let (task, remaining) = ctx.fetch_sys_task(state, delayed_gc_qmask(process));
+                let (task, remaining) = ctx.fetch_sys_task(state, delayed_gc_qmask(&process.psd));
                 qmask = remaining;
                 let Some((priority, pending)) = task else {
                     break;

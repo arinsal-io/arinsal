@@ -825,7 +825,18 @@ fn schedule_locked(
         crate::bif_traps::vbump_all_reds(c_p);
     }
     let saved = crate::erl_nfunc_sched::nfunc_argv(nep);
-    let abi = shadow.map_or(&mut c_p.heap.abi, |heap| &mut heap.abi);
+    let used_proc = match shadow {
+        Some(shadow) => crate::erl_nfunc_sched::UsedProc {
+            i: &mut shadow.abi.i,
+            arity: &mut shadow.abi.arity,
+            freason: &mut shadow.abi.exc.freason,
+        },
+        None => crate::erl_nfunc_sched::UsedProc {
+            i: &mut c_p.heap.abi.i,
+            arity: &mut c_p.heap.abi.arity,
+            freason: &mut c_p.heap.abi.exc.freason,
+        },
+    };
     crate::erl_nfunc_sched::erts_nfunc_schedule(
         crate::erl_nfunc_sched::nfunc_at(nep),
         Some((
@@ -834,11 +845,7 @@ fn schedule_locked(
             caller,
             mfa,
         )),
-        crate::erl_nfunc_sched::UsedProc {
-            i: &mut abi.i,
-            arity: &mut abi.arity,
-            freason: &mut abi.exc.freason,
-        },
+        used_proc,
         reg,
         (instr, direct_fp, indirect_fp),
         (
@@ -1137,13 +1144,12 @@ pub(crate) fn erts_call_dirty_nif_finish(
         .expect("the running NIF has a native trampoline")
         .as_ptr();
     let mut shadow_freason = 0;
-    let abi = &mut c_p.heap.abi;
     crate::erl_nfunc_sched::erts_nfunc_schedule(
         crate::erl_nfunc_sched::nfunc_at(nep),
         None,
         crate::erl_nfunc_sched::UsedProc {
-            i: &mut abi.i,
-            arity: &mut abi.arity,
+            i: &mut c_p.heap.abi.i,
+            arity: &mut c_p.heap.abi.arity,
             // `env.proc` is the shadow process: its TRAP stays there; only `i` and `arity`
             // move to `c_p`.
             freason: &mut shadow_freason,

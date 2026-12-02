@@ -206,6 +206,8 @@ cases() ->
                                         [{x, 1}, {y, [2, 3]}], #{is_exported => true})),
     <<Head:6/binary, _Flag, Tail/binary>> = Rec,
     BadFlag = <<Head/binary, 2, Tail/binary>>,
+    Payload = binary:copy(<<7>>, 8000000),
+    <<131, 121, LocalHash:32, Body/binary>> = term_to_binary(Payload, [local]),
     Bins = [<<131, 104, 2, 97, 1>>, <<131, 108, 0, 0, 0, 5, 97, 1>>, <<131, 255>>,
             <<131, 97, 1, 97, 2>>, <<131, 109, 0, 0, 0, 9, 1, 2>>, <<131, 100, 0, 3, 97, 98>>,
             <<131, 77, 0, 0, 0, 1, 9, 1>>, <<131, 116, 0, 0, 0, 2, 97, 1, 97, 2>>,
@@ -224,7 +226,12 @@ cases() ->
                 V = binary_to_term(Bad),
                 is_list(V) orelse is_binary(V)
             end)
-     || T <- [[1, 2, 3], lists:seq(1, 1500000), binary:copy(<<7>>, 8000000)]].
+     || T <- [[1, 2, 3], lists:seq(1, 1500000), binary:copy(<<7>>, 8000000)]] ++
+    %% With a sibling still to decode, the same large hash resumes and must be checked.
+    [r(fun() ->
+           binary_to_term(<<131, 104, 2, 121, Hash:32, Body/binary, 97, 42>>)
+               =:= {Payload, 42}
+       end) || Hash <- [LocalHash, LocalHash bxor 1]].
 "#;
 
 #[test]

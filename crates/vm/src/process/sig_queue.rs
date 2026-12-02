@@ -82,7 +82,7 @@ impl Process {
             ERTS_PROC_SIG_FLUSH_FLG_FROM_ID => (from, false, None),
             _ => {
                 self.set_gc_enabled(false);
-                self.fetch_signals(ctx);
+                crate::proc_create::raw::fetch_signals(self, ctx);
                 *self.inbox.flags_mut() |= crate::receive::FS_FLUSHING_SIGS;
                 return;
             }
@@ -90,7 +90,7 @@ impl Process {
         ctx.queue_self_flush(from_id, force_flush, slot)
             .expect("Failed to send flush signal to ourselves");
         self.set_gc_enabled(false);
-        self.fetch_signals(ctx);
+        crate::proc_create::raw::fetch_signals(self, ctx);
         *self.inbox.flags_mut() |= crate::receive::FS_FLUSHING_SIGS;
     }
 
@@ -114,7 +114,7 @@ impl Process {
         let start_flush = flags & FS_FLUSHING_SIGS == 0;
         if start_flush && !probe.maybe_self_sigs() {
             if state & arinsal_sched::psflg::MSG_SIG_IN_Q != 0 {
-                c_p.probe_fetch_signals();
+                crate::proc_create::raw::probe_fetch_signals(c_p);
             }
             return Ok(FlushSignals::Done);
         }
@@ -150,7 +150,7 @@ impl Process {
         loop {
             let mut sreds = reds_left;
             let max = sreds;
-            self.handle_incoming(ctx, &mut state, &mut sreds, max, true);
+            crate::proc_create::raw::handle_incoming(self, ctx, &mut state, &mut sreds, max, true);
             super::executor::bump_fcalls(self, sreds);
             if state & arinsal_sched::psflg::EXITING != 0 {
                 return Ok(FlushSignals::Exiting);
@@ -201,7 +201,7 @@ impl Process {
         while reds_left > 0 {
             let mut sreds = reds_left;
             let max = sreds;
-            self.handle_incoming(ctx, &mut state, &mut sreds, max, true);
+            crate::proc_create::raw::handle_incoming(self, ctx, &mut state, &mut sreds, max, true);
             super::executor::bump_fcalls(self, sreds);
             Self::erts_bif_chk_exited(self)?;
             if *self.inbox.flags_mut() & FS_FLUSHED_SIGS != 0 {
@@ -257,13 +257,23 @@ impl Process {
             if traced {
                 crate::trace::receive_event(None, self, ctx, term, from);
             }
-            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
+            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
+                &mut self.psd,
+                &mut self.inbox,
+                self.runtime,
+                self.heap.abi.self_pid,
+            );
             (field, cnt)
         } else {
             self.sig_cont_mut()
                 .insert_converted_message(next, node, traced);
             if !traced {
-                crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
+                crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
+                    &mut self.psd,
+                    &mut self.inbox,
+                    self.runtime,
+                    self.heap.abi.self_pid,
+                );
             }
             (next, 0)
         }
@@ -287,7 +297,12 @@ impl Process {
             self.sig_cont_mut()
                 .convert_prepared_sig_to_msg(signal, traced);
             if !traced {
-                crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
+                crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
+                    &mut self.psd,
+                    &mut self.inbox,
+                    self.runtime,
+                    self.heap.abi.self_pid,
+                );
             }
             (next, 0)
         }
@@ -327,7 +342,12 @@ impl Process {
             });
             if let Some((term, from)) = term {
                 self.sig_cont_mut().account_traced_message();
-                crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
+                crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
+                    &mut self.psd,
+                    &mut self.inbox,
+                    self.runtime,
+                    self.heap.abi.self_pid,
+                );
                 crate::trace::receive_event(None, self, ctx, term, from);
                 *cursor = self.inbox.entries.next_of(*cursor).expect("queued message");
                 cnt += 1;
@@ -351,43 +371,21 @@ impl Process {
         }
     }
 
-    /// Handle the signals of the middle queue (`sig_cont`) for at most `*reds` reductions
-    /// (and `max_reds` when the limit is stretched), after fetching the outer queue unless
-    /// `local_only`. Messages before the next unhandled signal move to the message queue; the
-    /// rest stays in the middle queue. `*reds` returns the reductions used. Returns whether
-    /// every signal was handled. An exit signal that terminates the process makes it exiting
-    /// (erts_set_self_exiting) and stops the handling; callers read ERTS_PROC_IS_EXITING.
+    /// Handle the nonempty middle queue of a process that is still live.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:6229-7178
     // (erts_proc_sig_handle_incoming), OTP-29.1.1.
-    pub(crate) fn handle_incoming(
+    // Keep dispatch in the prologue's frame, as in erts_proc_sig_handle_incoming.
+    #[inline(always)]
+    pub(crate) fn handle_cont_signals(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
         statep: &mut u32,
         reds: &mut i32,
+        limit_in: i32,
         max_reds: i32,
-        local_only: bool,
     ) -> bool {
         use arinsal_sched::psflg;
 
-        let state = *statep;
-        if !local_only
-            && self.inbox.flags() & crate::receive::FS_FLUSHING_SIGS == 0
-            && state & psflg::SIG_IN_Q != 0
-        {
-            self.fetch_signals(ctx);
-        }
-        let limit_in = *reds;
-        *reds = 0;
-        if self.sig_cont_empty() {
-            return true;
-        }
-        // Port of erts/emulator/beam/erl_proc_sig_queue.c:6275-6283 (erts_proc_sig_handle_incoming:
-        // `if (state & ERTS_PSFLG_EXITING) return 0`), OTP-29.1.1: an exiting process handles
-        // nothing here; its remaining signals, an `is alive` request included, are answered by
-        // erts_proc_exit_handle_signal while it terminates.
-        if state & psflg::EXITING != 0 {
-            return false;
-        }
         let mut limit = limit_in * SIG_REDS_CNT_FACTOR;
         let mut abs_lim = SIG_REDS_CNT_FACTOR * max_reds;
         if limit > abs_lim {
@@ -411,7 +409,12 @@ impl Process {
             let Some((mut next, signal, tag)) = self.sig_cont_mut().account_next_nm_sig() else {
                 break;
             };
-            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
+            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
+                &mut self.psd,
+                &mut self.inbox,
+                self.runtime,
+                self.heap.abi.self_pid,
+            );
             let op = sigtag::op(tag);
             let cost = match op {
                 sigtag::OP_ADJ_MSGQ => {
@@ -645,7 +648,12 @@ impl Process {
             }
         } else {
             self.sig_cont_mut().account_message_run();
-            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
+            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
+                &mut self.psd,
+                &mut self.inbox,
+                self.runtime,
+                self.heap.abi.self_pid,
+            );
         }
         let no_non_messages = self.sig_cont_mut().finish_non_messages();
         self.sig_cont_mut().splice_to_inner(tracing);
@@ -1525,7 +1533,8 @@ impl Process {
         let gc = self.set_gc_enabled(false);
         let max_reds = *reds;
         let mut state = ctx.proc_state().load(Ordering::Acquire);
-        let done = self.handle_incoming(ctx, &mut state, reds, max_reds, false);
+        let done =
+            crate::proc_create::raw::handle_incoming(self, ctx, &mut state, reds, max_reds, false);
         self.set_gc_enabled(gc);
         done || state & arinsal_sched::psflg::EXITING != 0
     }

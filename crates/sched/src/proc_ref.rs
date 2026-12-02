@@ -360,10 +360,7 @@ impl<'a, T: Task> CP<'a, T> {
         process: &'a ProcRef<T>,
         locked: &'a mut ProcLockGuard<'_, TaskCell<T>>,
     ) -> Self {
-        debug_assert!(std::ptr::eq(
-            &**locked,
-            process.cell.data_ptr().cast_const()
-        ));
+        debug_assert!(std::ptr::eq(locked.data_ptr(), process.cell.data_ptr()));
         Self {
             p: process,
             _locked: PhantomData,

@@ -1,4 +1,5 @@
-//! Iterative deep copy into one destination allocation.
+//! Port of erts/emulator/beam/copy.c, OTP-29.1.1.
+use crate::heap::{ErlOffHeap, link_magic_thing, link_node_thing, load, store};
 use crate::literal::LiteralAreas;
 use crate::ops::{LiteralSkip, size_object_inner, size_object_with_prior};
 use crate::{
@@ -6,6 +7,177 @@ use crate::{
     MAP, Node, RECORD, REF, SUB_BITS, Term, TermError, size_object,
 };
 use std::collections::{HashMap, VecDeque};
+use std::marker::PhantomData;
+use std::mem::MaybeUninit;
+use std::sync::Arc;
+
+/// The destination heap cursor and off-heap list of a caller-reserved copy.
+pub struct BlockHeap<'h> {
+    top: *mut u64,
+    end: *mut u64,
+    off_heap: ErlOffHeap,
+    words: PhantomData<&'h mut [MaybeUninit<u64>]>,
+}
+
+impl<'h> BlockHeap<'h> {
+    /// Use the fresh trailing words of an unpublished allocation.
+    pub fn over_uninit(words: &'h mut [MaybeUninit<u64>]) -> Self {
+        Self::new(words.as_mut_ptr().cast(), words.len())
+    }
+
+    fn new(top: *mut u64, size: usize) -> Self {
+        Self {
+            top,
+            end: top.wrapping_add(size),
+            off_heap: ErlOffHeap::default(),
+            words: PhantomData,
+        }
+    }
+
+    /// The words remaining before the end of the reserved allocation.
+    fn remaining_words(&self) -> usize {
+        (self.end as usize - self.top as usize) / std::mem::size_of::<u64>()
+    }
+
+    /// Transfer the off-heap list head to the enclosing allocation.
+    pub fn into_off_heap(mut self) -> usize {
+        std::mem::take(&mut self.off_heap.first)
+    }
+
+    /// Write the tuple header and copy each sized field in order after the tuple.
+    ///
+    /// # Safety
+    /// Each field is live and its size matches `size_object`. The tuple and all fields fit
+    /// in the destination, and the field iterator yields exactly `arity` entries.
+    // Port of erts/emulator/beam/erl_db_util.c (db_store_term), OTP-29.1.1.
+    pub unsafe fn copy_ets_tuple(
+        &mut self,
+        arity: usize,
+        fields: impl Iterator<Item = (Term, usize)>,
+    ) -> Result<(), TermError> {
+        let mut top = self.top;
+        store(top, ((arity as u64) << 6) | ARITY);
+        top = top.wrapping_add(1);
+        let mut hpp = top.wrapping_add(arity);
+        for (element, size) in fields {
+            // SAFETY: the caller provided live fields and their reserved copy space.
+            let copied = unsafe { copy_ets_element_into(element, size, &mut hpp, self) }?;
+            store(top, copied.0);
+            top = top.wrapping_add(1);
+        }
+        debug_assert_eq!(hpp, self.end);
+        self.top = hpp;
+        Ok(())
+    }
+}
+
+impl Drop for BlockHeap<'_> {
+    fn drop(&mut self) {
+        crate::gc::release_off_heap_chain(self.off_heap.first);
+    }
+}
+
+impl HeapAlloc for BlockHeap<'_> {
+    fn alloc(&mut self, words: usize) -> Option<*mut u64> {
+        if words > self.remaining_words() {
+            return None;
+        }
+        let top = self.top;
+        self.top = top.wrapping_add(words);
+        Some(top)
+    }
+
+    fn retain_binary(&mut self, binary: Arc<crate::RefcBinary>) {
+        drop(binary);
+    }
+
+    fn supports_writable_binary(&self) -> bool {
+        true
+    }
+
+    fn link_bin_ref(
+        &mut self,
+        bin_ref: *mut u64,
+        _writable: bool,
+        overhead_words: u64,
+        owner: Option<crate::OwnedBinaryRef>,
+    ) {
+        store(bin_ref.wrapping_add(2), self.off_heap.first as u64);
+        self.off_heap.first = bin_ref as usize;
+        if let Some(owner) = owner {
+            owner.transfer_to_bin_ref(bin_ref);
+        }
+        self.off_heap.overhead += overhead_words;
+    }
+
+    fn link_node(&mut self, thing: *mut u64, node: Node) {
+        link_node_thing(&mut self.off_heap.first, thing, node);
+    }
+
+    fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
+        link_magic_thing(
+            &mut self.off_heap.first,
+            &mut self.off_heap.overhead,
+            thing,
+            owner,
+        );
+    }
+
+    fn supports_magic(&self) -> bool {
+        true
+    }
+}
+
+/// Release the counted references held by the entries in a copied object's off-heap list.
+///
+/// # Safety
+/// All list entries are live and the caller owns the chain.
+// Port of erts/emulator/beam/erl_message.c (erts_cleanup_offheap_list), OTP-29.1.1.
+#[inline(never)]
+pub unsafe fn cleanup_off_heap(head: usize) {
+    crate::gc::release_off_heap_chain(head);
+}
+
+/// Visit the binary allocation, capacity and reference count of each BinRef in chain order.
+///
+/// # Safety
+/// All entries and the referenced binaries must stay live for the traversal.
+// Port of erts/emulator/beam/erl_db_util.c (db_foreach_offheap), OTP-29.1.1.
+pub unsafe fn for_each_off_heap_binary(
+    mut head: usize,
+    mut visit: impl FnMut(usize, usize, usize),
+) {
+    while head != 0 {
+        let thing = head as *const u64;
+        if crate::heap::off_heap_node_is_bin_ref(head) {
+            let binary = load(thing.wrapping_add(1)) as *const u64;
+            let capacity = load(binary.wrapping_add(3)) as usize;
+            // SAFETY: this chain owns the Binary and the length comes from its header.
+            let binary = unsafe {
+                arinsal_alloc::raw::BinaryView::from_header(binary, 4 + capacity.div_ceil(8))
+            };
+            let refs = binary.load(2, std::sync::atomic::Ordering::Relaxed);
+            visit(
+                binary.header_ptr() as usize,
+                capacity,
+                refs.expect("live Binary") as usize,
+            );
+        }
+        head = load(thing.wrapping_add(2)) as usize;
+    }
+}
+
+#[inline]
+fn immediate_head(term: Term) -> Option<(Term, Term)> {
+    if term.0 & 3 == 1 {
+        let cell = (term.0 & !7) as *const u64;
+        let head = Term(load(cell));
+        if head.is_immed() {
+            return Some((head, Term(load(cell.wrapping_add(1)))));
+        }
+    }
+    None
+}
 
 const COPY_QUEUE_INLINE: usize = 16;
 
@@ -71,7 +243,7 @@ pub fn copy_term<H: HeapAlloc + ?Sized>(root: Term, dst: &mut H) -> Result<Term,
         return Ok(root);
     }
     let size = size_object(root);
-    copy_struct_x(root, size, dst, None)
+    copy_struct_alloc(root, size, dst, None)
 }
 
 /// Copy a valid live term into an erts-style HAlloc destination.
@@ -93,7 +265,7 @@ pub fn copy_struct<H: HeapAlloc + ?Sized>(
     if root.is_immed() || size == 0 {
         return Ok(root);
     }
-    copy_struct_x(root, size, dst, None)
+    copy_struct_alloc(root, size, dst, None)
 }
 
 /// Copy one ETS tuple element into its sized destination block.
@@ -104,11 +276,42 @@ pub fn copy_ets_element<H: HeapAlloc + ?Sized>(
     dst: &mut H,
     size: usize,
 ) -> Result<Term, TermError> {
-    if root.is_immed() || size == 0 {
+    if size == 0 {
         return Ok(root);
     }
-    let base = dst.alloc_halloc(size);
-    copy_struct_into(root, base, size, dst, None, true)
+    let mut hpp = dst.alloc_halloc(size);
+    // SAFETY: hpp points to the reservation for the live, previously sized term.
+    unsafe { copy_ets_element_into(root, size, &mut hpp, dst) }
+}
+
+/// Copy a sized ETS field at the destination cursor, keeping its root at the front.
+///
+/// # Safety
+/// The live source must remain independent of and valid throughout the copy. The cursor
+/// must have space for `size_object(root)` words and the caller must supply that size.
+// Port of erts/emulator/beam/erl_db_util.c (copy_ets_element), OTP-29.1.1.
+#[inline]
+pub unsafe fn copy_ets_element_into<H: HeapAlloc + ?Sized>(
+    root: Term,
+    size: usize,
+    hpp: &mut *mut u64,
+    off_heap: &mut H,
+) -> Result<Term, TermError> {
+    if size == 0 {
+        return Ok(root);
+    }
+    let start = *hpp;
+    let copy = if let Some((head, tail)) = immediate_head(root) {
+        crate::heap::store(start, head.0);
+        *hpp = start.wrapping_add(2);
+        let tail = copy_struct_x(tail, hpp, size - 2, off_heap, None)?;
+        crate::heap::store(start.wrapping_add(1), tail.0);
+        Term::from_ptr(start, 1)
+    } else {
+        copy_struct_x(root, hpp, size, off_heap, None)?
+    };
+    debug_assert_eq!(copy.0 & !7, start as u64);
+    Ok(copy)
 }
 
 /// Whether `block` is a self-contained heap block that [`copy_shallow`] can copy word by word:
@@ -187,8 +390,8 @@ pub fn copy_shallow<H: HeapAlloc + ?Sized>(
     block: &[u64],
     dst: &mut H,
 ) -> Result<Term, TermError> {
-    let base = dst.alloc_halloc(block.len());
-    crate::raw::copy_shallow(root, block, base, dst)
+    let mut hpp = dst.alloc_halloc(block.len());
+    crate::raw::copy_shallow(root, block, &mut hpp, dst)
 }
 
 /// Copy a nonempty tuple whose elements are all immediates in one pass, without sizing it first.
@@ -224,7 +427,7 @@ pub fn copy_term_litopt<H: HeapAlloc + ?Sized>(
         return Ok(root);
     }
     let size = crate::size_object_litopt(root, literals);
-    copy_struct_x(root, size, dst, Some(literals))
+    copy_struct_alloc(root, size, dst, Some(literals))
 }
 
 /// Copy a valid live term while retaining literals outside the purge area.
@@ -251,7 +454,7 @@ pub fn copy_struct_litopt<H: HeapAlloc + ?Sized>(
     if root.is_immed() || size == 0 {
         return Ok(root);
     }
-    copy_struct_x(root, size, dst, Some(literals))
+    copy_struct_alloc(root, size, dst, Some(literals))
 }
 
 /// Copy a valid live term into an HAlloc destination using a previously computed size.
@@ -330,10 +533,7 @@ pub fn copy_term_preserving_sharing_with_cache<H: HeapAlloc + ?Sized>(
     copy_term_body(root, dst, true, size, cache, LiteralSkip::None, None)
 }
 
-/// Cheney copy into one pre-sized heap block. Constant cons cells and leaf
-/// objects grow down from the end; objects with children grow up from the start.
-/// Port of erts/emulator/beam/copy.c:647 (`copy_struct_x`), OTP-29.1.1.
-fn copy_struct_x<H: HeapAlloc + ?Sized>(
+fn copy_struct_alloc<H: HeapAlloc + ?Sized>(
     root: Term,
     size: usize,
     dst: &mut H,
@@ -342,20 +542,26 @@ fn copy_struct_x<H: HeapAlloc + ?Sized>(
     if root.is_immed() || size == 0 {
         return Ok(root);
     }
-    let base = dst.alloc_halloc(size);
-    copy_struct_into(root, base, size, dst, litopt, false)
+    let mut hpp = dst.alloc_halloc(size);
+    copy_struct_x(root, &mut hpp, size, dst, litopt)
 }
 
-fn copy_struct_into<H: HeapAlloc + ?Sized>(
+/// Cheney copy into one pre-sized heap block. Constant cons cells and leaf
+/// objects grow down from the end; objects with children grow up from the start.
+/// Port of erts/emulator/beam/copy.c:647 (`copy_struct_x`), OTP-29.1.1.
+fn copy_struct_x<H: HeapAlloc + ?Sized>(
     root: Term,
-    base: *mut u64,
+    hpp: &mut *mut u64,
     size: usize,
     dst: &mut H,
     litopt: Option<&LiteralAreas>,
-    ets_element: bool,
 ) -> Result<Term, TermError> {
-    copy_struct_into_layout(root, base, size, dst, litopt, ets_element, true)
-        .map(|layout| layout.root)
+    if root.is_immed() || size == 0 {
+        return Ok(root);
+    }
+    let layout = copy_struct_into_layout(root, *hpp, size, dst, litopt, true)?;
+    *hpp = hpp.wrapping_add(size);
+    Ok(layout.root)
 }
 
 struct CopyLayout {
@@ -371,7 +577,7 @@ fn copy_struct_into_partial<H: HeapAlloc + ?Sized>(
     dst: &mut H,
     litopt: Option<&LiteralAreas>,
 ) -> Result<CopyLayout, TermError> {
-    copy_struct_into_layout(root, base, available, dst, litopt, false, false)
+    copy_struct_into_layout(root, base, available, dst, litopt, false)
 }
 
 fn copy_struct_into_layout<H: HeapAlloc + ?Sized>(
@@ -380,7 +586,6 @@ fn copy_struct_into_layout<H: HeapAlloc + ?Sized>(
     size: usize,
     dst: &mut H,
     litopt: Option<&LiteralAreas>,
-    ets_element: bool,
     require_full: bool,
 ) -> Result<CopyLayout, TermError> {
     // Port of copy.c:674-675: `copy_struct_x` snapshots the literal range before copying.
@@ -415,31 +620,6 @@ fn copy_struct_into_layout<H: HeapAlloc + ?Sized>(
     // source pointer is a live cons or boxed object. Off-heap owners are
     // retained on `dst` the way copy_struct links them into `off_heap`.
     unsafe {
-        if ets_element && root.0 & 3 == 1 {
-            let source = root.raw_ptr();
-            let head = Term(*source);
-            if head.is_immed() {
-                if size < 2 {
-                    return Err(TermError::BadArg);
-                }
-                *base = head.0;
-                let tail = Term(*source.add(1));
-                let tail_size = size - 2;
-                let copied_tail = if tail.is_immed() || tail_size == 0 {
-                    tail
-                } else {
-                    copy_struct_into(tail, base.add(2), tail_size, dst, litopt, false)?
-                };
-                *base.add(1) = copied_tail.0;
-                let copied = Term::from_ptr(base, 1);
-                debug_assert_eq!(copied.0 & !7, base as u64);
-                return Ok(CopyLayout {
-                    root: copied,
-                    front_words: size,
-                    back_words: 0,
-                });
-            }
-        }
         // Port of copy.c:676-1010 (copy_struct_x): `L_copy` handles one pointer, then the
         // scan of `hp..htop` finds the next uncopied pointer and jumps back (`goto L_copy`).
         'copy: loop {

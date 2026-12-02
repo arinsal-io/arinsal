@@ -5,7 +5,8 @@ use arinsal_difftest::{CallResult, RefErl};
 const MODULE: &str = "arith_moved_differential";
 const SOURCE: &str = r#"
 -module(arith_moved_differential).
--export([run/0, large_integer_text/0, overflow/0, static_div/2]).
+-export([run/0, large_integer_text/0, overflow/0, static_div/2,
+         binary_integer_inputs/0, list_integer_inputs/0]).
 
 top([{M, F, Args, Location} | _]) ->
     {M, F, frame_arity(Args), proplists:get_value(error_info, Location)};
@@ -84,6 +85,52 @@ large_integer_text() ->
      attempt(erts_internal, list_to_integer, [<<>>, 10]),
      attempt(erts_internal, binary_to_integer, [<<"-0012">>, 10]),
      attempt(erts_internal, binary_to_integer, [<<"x">>, 10])].
+
+binary_integer_inputs() ->
+    Zeros = binary:copy(<<"0">>, 80),
+    Large = <<"1000000000000000000000000000000000000000000001">>,
+    Slices = [binary_slice(Bin, Offset)
+              || Offset <- lists:seq(0, 15),
+                 Bin <- [<<"+000001234567">>, <<"-", Zeros/binary, "123">>,
+                         <<"-", Zeros/binary>>, <<Zeros/binary, "/">>, Large]],
+    Cases = [{Bin, 10}
+             || Bin <- Slices ++ [<<>>, <<"+">>, <<"-">>, <<"+0">>, <<"-0">>,
+                                  <<0>>, <<255>>, <<"-+1">>, <<" 1">>, <<"1 ">>,
+                                  <<"x000000000000000000">>, <<49, 0:1>>, [49], invalid]]
+        ++ [{<<"10">>, Base} || Base <- [-1, 0, 1, 37, 10.0, 1 bsl 64, invalid]]
+        ++ [{erlang:integer_to_binary(Int, Base), Base}
+            || Base <- lists:seq(2, 36),
+               Int <- [1, Base - 1, Base, (1 bsl 59) - 1, 1 bsl 59, -(1 bsl 59),
+                       -(1 bsl 59) - 1, (1 bsl 160) + 35]]
+        ++ [{<<"aF">>, 16}, {<<"/">>, 10}, {<<":">>, 10}, {<<"2">>, 2},
+            {<<"g">>, 16}, {<<"G">>, 16}, {<<"Zz">>, 36}, {<<"Z">>, 35}],
+    [{erts_internal:binary_to_integer(Bin, Base),
+      attempt(erlang, binary_to_integer, [Bin, Base])}
+     || {Bin, Base} <- Cases].
+
+binary_slice(Bin, Offset) ->
+    Size = byte_size(Bin),
+    Pad = 0,
+    Source = <<Pad:Offset, Bin/binary, 0:520>>,
+    <<_:Offset, Slice:Size/binary, _/bits>> = Source,
+    Slice.
+
+list_integer_inputs() ->
+    Cases = [{List, 10}
+             || List <- [[], invalid, "+", "-", "-00", "+0012x", [45|tail],
+                         [304, 305|tail], [48, 308|tail], [48, a|tail],
+                         [48, 256|tail], [48|tail], [-207|tail],
+                         [49, 1 bsl 100|tail], [48, 1 bsl 100|tail],
+                         [48, 49, 256|tail], "12345678901234567x",
+                         "123456789012345678x"]]
+        ++ [{List, 16} || List <- ["-aF", "+000Ff~", [48, 48, 71|tail]]]
+        ++ [{List, invalid} || List <- [[], [49], invalid]]
+        ++ [{erlang:integer_to_list(Int, Base), Base}
+            || Base <- lists:seq(2, 36),
+               Int <- [(1 bsl 59) - 1, 1 bsl 59, -(1 bsl 59), (1 bsl 160) + 35]],
+    [{erts_internal:list_to_integer(List, Base),
+      attempt(erlang, list_to_integer, [List, Base])}
+     || {List, Base} <- Cases].
 "#;
 
 fn compare(function: &str) {
@@ -112,6 +159,16 @@ fn arithmetic_exports_match_otp_values_and_error_info() {
 #[test]
 fn bignum_integer_text_matches_otp_for_each_base() {
     compare("large_integer_text");
+}
+
+#[test]
+fn binary_to_integer_matches_otp_for_aligned_and_unaligned_inputs() {
+    compare("binary_integer_inputs");
+}
+
+#[test]
+fn list_to_integer_matches_otp_for_byte_narrowing_and_list_tails() {
+    compare("list_integer_inputs");
 }
 
 #[test]

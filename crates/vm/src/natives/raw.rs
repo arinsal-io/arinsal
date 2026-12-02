@@ -103,10 +103,12 @@ pub(crate) fn integer(term: Term) -> Option<BigInt> {
     })
 }
 
-/// The IEEE 754 value of a live float term.
-pub(crate) fn float(term: Term) -> Option<f64> {
+/// Check the float header before the caller reads the double.
+// Port of erts/emulator/beam/erl_term.h (is_float, GET_DOUBLE), OTP-29.1.1.
+#[inline]
+pub(crate) fn float_ref(term: &Term) -> Option<arinsal_term::FloatRef<'_>> {
     // SAFETY: BIF arguments are rooted in the running process heap for the whole call.
-    unsafe { term.float_ref() }.map(|value| value.get())
+    unsafe { term.float_ref() }
 }
 
 /// Arity of a local or exported function term.

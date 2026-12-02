@@ -977,7 +977,7 @@ impl MatchRunner<'_> {
                 let copy = if result == object
                     && let Some(stored) = stored
                 {
-                    stored.copy_uncompressed(result, dst)
+                    stored.copy_uncompressed(dst)
                 } else {
                     copy_term(result, dst).map_err(EtsError::from)
                 };

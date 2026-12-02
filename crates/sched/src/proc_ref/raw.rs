@@ -644,6 +644,11 @@ pub(crate) struct HeldMainLock {
 }
 
 impl<C> ProcLockGuard<'_, C> {
+    /// Check the address protected by the guard without borrowing the protected data.
+    pub(crate) fn data_ptr(&self) -> *mut C {
+        self.cell.data_ptr()
+    }
+
     /// End this guard without unlocking: the caller releases its locks together with other
     /// locks of the same process in one `erts_proc_unlock(p, locks)`; returns its locks.
     #[inline(always)]

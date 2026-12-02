@@ -11,10 +11,11 @@
 use crate::natives::erl_iolist::charge;
 mod raw;
 use arinsal_alloc::typed::ErtsAlcType;
-use arinsal_term::ProcessHeapHandle;
+use arinsal_term::raw::Cons;
 use arinsal_term::raw::estack::{ErtsEStack, ErtsSavedEStack};
-use arinsal_term::raw::{BinRef, Cons, UninitBitstring};
-use arinsal_term::{ConsHeapChain, Term, TermBuilder};
+use arinsal_term::{ConsHeapChain, Term};
+
+pub(crate) use raw::copy_bits;
 
 /// `ERTS_IOLIST_SIZE_YIELDS_COUNT_PER_RED`.
 pub(crate) const YIELDS_PER_RED: i64 = 8;
@@ -83,8 +84,9 @@ impl IolistState {
 }
 
 /// A binary leaf copied in several yields: `from_base`, `from_offset` and `from_size`.
+#[derive(Default)]
 struct PartialLeaf {
-    leaf: Term,
+    base: usize,
     offset: usize,
     size: usize,
 }
@@ -100,8 +102,9 @@ struct Vec2 {
 pub(crate) struct CopyState {
     pub(crate) iolist: IolistState,
     vec: Vec2,
-    from: Option<PartialLeaf>,
-    pub(crate) to_base: Option<UninitBitstring>,
+    from: PartialLeaf,
+    /// The allocation's payload address. The result term keeps it alive while GC is disabled.
+    pub(crate) to_base: usize,
     to_offset: usize,
 }
 
@@ -115,17 +118,17 @@ impl CopyState {
                 vec_start: 0,
                 vec_tail: ConsHeapChain::new(),
             },
-            from: None,
-            to_base: None,
+            from: PartialLeaf::default(),
+            to_base: 0,
             to_offset: 0,
         }
     }
 
     /// The common off-heap binary that `iolist_to_iovec` copies into: `state->copy.bin_ref` and
     /// `to_base`.
-    pub(crate) fn set_vec_output(&mut self, output: UninitBitstring) {
-        self.vec.bin_ref = output.term();
-        self.to_base = Some(output);
+    pub(crate) fn set_vec_output(&mut self, bin_ref: Term, to_base: usize) {
+        self.vec.bin_ref = bin_ref;
+        self.to_base = to_base;
     }
 
     /// `state->copy.vec_tail = &state->result`.
@@ -143,12 +146,6 @@ impl CopyState {
 #[inline(always)]
 fn as_byte(term: Term) -> Option<u8> {
     term.as_small().and_then(|n| u8::try_from(n).ok())
-}
-
-/// `(offset, size)` of a bitstring term (`ERTS_GET_BITSTRING`).
-#[inline(always)]
-fn bitstring_geometry(term: Term) -> Option<(usize, usize)> {
-    arinsal_term::raw::bitstring_extent(term)
 }
 
 /// `IOL_SHOULD_COPY(VecThreshold, Unit, offset, size)`.
@@ -268,115 +265,6 @@ pub(crate) fn generic_iolist_size<const UNIT: usize>(
             state.yield_pass(process, obj)
         }
     }
-}
-
-/// `generic_iolist_copy_vec_enqueue`.
-fn vec_enqueue(vec: &mut Vec2, to_offset: usize, process: &mut crate::Process, obj: Term) {
-    if vec.vec_start < to_offset {
-        let sub = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-            .sub_binary(vec.bin_ref, vec.vec_start, to_offset - vec.vec_start)
-            .expect("HAlloc");
-        vec.vec_start = to_offset;
-        vec_enqueue(vec, to_offset, process, sub);
-    }
-    if obj != Term::NIL {
-        vec.vec_tail
-            .push(&mut ProcessHeapHandle(&mut process.heap), obj, 0)
-            .expect("HAlloc");
-    }
-}
-
-#[inline(always)]
-/// `copy_binary_to_buffer`: `bits` bits of `window` from bit `source_bit` to bit `target_bit` of
-/// `target`, leaving the other bits of the touched bytes.
-// Port of erts/emulator/beam/erl_bits.h (copy_binary_to_buffer, erts_copy_bits), OTP-29.1.1.
-pub(crate) fn copy_bits(
-    target: &mut [u8],
-    target_bit: usize,
-    window: &[u8],
-    source_bit: usize,
-    bits: usize,
-) {
-    if bits == 0 {
-        return;
-    }
-    if (target_bit | source_bit | bits) & 7 == 0 {
-        let target_byte = target_bit / 8;
-        let source_byte = source_bit / 8;
-        let byte_count = bits / 8;
-        target[target_byte..target_byte + byte_count]
-            .copy_from_slice(&window[source_byte..source_byte + byte_count]);
-        return;
-    }
-    if target_bit.is_multiple_of(8) && bits.is_multiple_of(8) {
-        crate::natives::erl_bif_binary::copy_binary_to_buffer(
-            &mut target[target_bit / 8..],
-            window,
-            source_bit,
-            bits / 8,
-        );
-        return;
-    }
-    let mut done = 0;
-    while done < bits {
-        let at = target_bit + done;
-        let from = source_bit + done;
-        // Up to the end of the target byte, so one write touches a single byte.
-        let count = (bits - done).min(8 - at % 8);
-        let first = window[from / 8];
-        let chunk = if from % 8 + count <= 8 {
-            first << (from % 8)
-        } else {
-            (first << (from % 8)) | (window[from / 8 + 1] >> (8 - from % 8))
-        };
-        let mask = (0xff_u8 << (8 - count)) >> (at % 8);
-        let value = (chunk >> (at % 8)) & mask;
-        target[at / 8] = (target[at / 8] & !mask) | value;
-        done += count;
-    }
-}
-
-/// `generic_iolist_copy_bitstring`: whether the leaf was copied only in part.
-#[inline(always)]
-// Port of erts/emulator/beam/erl_iolist.c (generic_iolist_copy_bitstring), OTP-29.1.1.
-fn copy_bitstring(
-    from: &mut Option<PartialLeaf>,
-    base: &mut [u8],
-    to_offset: &mut usize,
-    leaf: Term,
-    yield_count: &mut i64,
-) -> bool {
-    let (leaf, offset, size) = match from.take() {
-        Some(partial) => (partial.leaf, partial.offset, partial.size),
-        None => {
-            let bits = bitstring_geometry(leaf).map_or(0, |(_, bits)| bits);
-            (leaf, 0, bits)
-        }
-    };
-    let copy_limit = (*yield_count as usize + 1) * COPY_BITS_PER_YIELD;
-    let copy_size = size.min(copy_limit);
-    if copy_size > 0 {
-        let view = BinRef::try_from(leaf).expect("a bitstring leaf");
-        copy_bits(
-            base,
-            *to_offset,
-            view.window(),
-            view.start_bit() + offset,
-            copy_size,
-        );
-    }
-    *to_offset += copy_size;
-    if copy_size < size {
-        *from = Some(PartialLeaf {
-            leaf,
-            offset: offset + copy_size,
-            size: size - copy_size,
-        });
-        *yield_count = 0;
-        return true;
-    }
-    *yield_count -= (copy_size / COPY_BITS_PER_YIELD) as i64;
-    false
 }
 
 /// `generic_iolist_copy(copy_state, VecThreshold, Unit, 0, 1)`.
