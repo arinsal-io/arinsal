@@ -1,23 +1,6 @@
 use arinsal_sched::{Scheduler, Task};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
-
-static PORT_TIMEOUT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
-
-pub fn reset_port_timeout() {
-    *PORT_TIMEOUT.lock().unwrap() = None;
-}
-
-pub fn take_port_timeout() -> Option<(usize, u64)> {
-    PORT_TIMEOUT.lock().unwrap().take()
-}
-
-#[unsafe(no_mangle)]
-pub extern "Rust" fn erts_port_timeout_proc(port: *mut (), epoch: u64, _tmr: u64) -> bool {
-    *PORT_TIMEOUT.lock().unwrap() = Some((port.addr(), epoch));
-    // The test port never cancels its timer: the timeout always wins `prt->common.timer`.
-    true
-}
 
 /// Runs `f` on normal scheduler `sched_id` from its misc aux work: erts creates a timer only on
 /// the calling scheduler's wheel (setup_bif_timer, erl_hl_timer.c).

@@ -29,6 +29,7 @@ pub(crate) const fn loc_line(loc: u32) -> u32 {
 
 /// One module's code: `start` is its `BeamCodeHeader`, `end` one past its last byte.
 // Port of erts/emulator/beam/beam_ranges.c:33-36 (`Range`), OTP-29.1.1.
+#[repr(C)]
 pub(crate) struct Range {
     start: usize,
     /// Atomic: a purge sets `end = start` in the active code index (`erts_remove_from_ranges`).
@@ -124,64 +125,25 @@ impl Range {
     }
 }
 
-/// `find_range(pc)` over `r[active]`: the search begins at the cached midpoint, narrows the
-/// interval, and stores a hit as the next midpoint.
-// Port of erts/emulator/beam/beam_ranges.c:307-327, OTP-29.1.1.
-pub(crate) fn find_range_with<'a>(
-    ranges: &'a [Range],
-    address: usize,
-    hint: &AtomicUsize,
-) -> Option<&'a Range> {
-    let len = ranges.len();
-    if len == 0 {
-        return None;
-    }
-    let (mut low, mut high) = (0usize, len);
-    let mut mid = hint.load(Ordering::Relaxed).min(len - 1);
-    while low < high {
-        let range = &ranges[mid];
-        if address < range.start {
-            high = mid;
-        } else if address >= range.end() {
-            low = mid + 1;
-        } else {
-            hint.store(mid, Ordering::Relaxed);
-            return Some(range);
-        }
-        mid = low + (high - low) / 2;
-    }
-    None
-}
-
 /// `erts_lookup_function_info(fi, pc, full_info)`: the function containing `pc` in the active
 /// code index, with its source location when `full_info`.
 // Port of erts/emulator/beam/beam_ranges.c:245-289, OTP-29.1.1.
+#[inline]
 pub(crate) fn erts_lookup_function_info(
     fi: &mut MaybeUninit<FunctionInfo>,
     pc: usize,
     full_info: bool,
 ) -> &mut FunctionInfo {
     let fi = erts_set_current_function(fi, std::ptr::null());
-    crate::code_ix::global().with_active_code_ranges(|ranges, hint| {
-        let Some(rp) = find_range_with(ranges, pc, hint) else {
+    crate::code_ix::global().with_active_code_ranges(|ranges| {
+        let Some(rp) = ranges.find_range(pc) else {
             return;
         };
         let code_hdr = rp.start;
-        let functions = hdr::code_header_functions(code_hdr);
-        let (mut low, mut high) = (0usize, functions.len() - 1);
-        while low < high {
-            let mid = low + (high - low) / 2;
-            if pc < functions[mid] {
-                high = mid;
-            } else if pc < functions[mid + 1] {
-                fi.mfa = (functions[mid] + std::mem::offset_of!(arinsal_term::ErtsCodeInfo, mfa))
-                    as *const ErtsCodeMfa;
-                if full_info {
-                    lookup_loc(fi, pc, code_hdr, mid);
-                }
-                return;
-            } else {
-                low = mid + 1;
+        if let Some((mfa, index)) = hdr::lookup_function(code_hdr, pc) {
+            fi.mfa = mfa;
+            if full_info {
+                lookup_loc(fi, pc, code_hdr, index);
             }
         }
     });
@@ -232,6 +194,7 @@ pub(crate) fn erts_set_current_function(
 /// `erts_find_function_from_pc(pc)`: `{module, function, arity}` of the function containing
 /// `pc`, or `None`.
 // Port of erts/emulator/beam/beam_ranges.c:301-308, OTP-29.1.1.
+#[inline(never)]
 pub(crate) fn erts_find_function_from_pc(pc: usize) -> Option<&'static ErtsCodeMfa> {
     let mut fi = MaybeUninit::uninit();
     let fi = erts_lookup_function_info(&mut fi, pc, false);
@@ -283,17 +246,20 @@ mod tests {
         // The initial code-index pair is equal during single-threaded startup.
         indexes.start_staging().end().commit();
         let staging = indexes.start_staging();
+        indexes.add_staging_code_range(range(start + 32, start + 48));
         indexes.add_staging_code_range(range(start, start + 16));
-        indexes.with_active_code_ranges(|ranges, hint| {
-            assert!(find_range_with(ranges, start, hint).is_none());
+        indexes.with_active_code_ranges(|ranges| {
+            assert!(ranges.find_range(start).is_none());
         });
 
         staging.end().commit();
-        indexes.with_active_code_ranges(|ranges, hint| {
+        indexes.with_active_code_ranges(|ranges| {
+            similar_asserts::assert_eq!(ranges.find_range(start).map(Range::start), Some(start));
             similar_asserts::assert_eq!(
-                find_range_with(ranges, start, hint).map(Range::start),
-                Some(start)
+                ranges.find_range(start + 47).map(Range::start),
+                Some(start + 32)
             );
+            assert!(ranges.find_range(start + 16).is_none());
         });
     }
 
@@ -305,20 +271,36 @@ mod tests {
         // A private instance: the test replaces the whole range table.
         let indexes = Arc::new(crate::code_ix::CodeIndexes::new());
         let (start, end) = (0x1000, 0x1100);
+        let initial = indexes.start_staging();
         indexes.add_staging_code_range(range(start, end));
+        initial.end().commit();
 
         for _ in 0..32 {
             // Starting a code load prepares staging; end-staging copies live active ranges.
             let staging = indexes.start_staging();
+            indexes.with_active_code_ranges(|ranges| {
+                similar_asserts::assert_eq!(
+                    ranges.find_range(start).map(Range::start),
+                    Some(start)
+                );
+            });
             // Purge removes it before executable memory can be returned to the allocator.
             indexes.remove_code_range(start);
+            indexes.with_active_code_ranges(|ranges| {
+                assert!(ranges.find_range(start).is_none());
+            });
             // The allocator reuses that span for a reload before this staging commit.
             indexes.add_staging_code_range(range(start, end));
             staging.end().commit();
 
-            indexes.with_active_code_ranges(|ranges, _hint| {
-                similar_asserts::assert_eq!(ranges.len(), 1);
-                similar_asserts::assert_eq!((ranges[0].start(), ranges[0].end()), (start, end));
+            indexes.with_active_code_ranges(|ranges| {
+                ranges.with(|entries| {
+                    similar_asserts::assert_eq!(entries.len(), 1);
+                    similar_asserts::assert_eq!(
+                        (entries[0].start(), entries[0].end()),
+                        (start, end)
+                    );
+                })
             });
         }
     }

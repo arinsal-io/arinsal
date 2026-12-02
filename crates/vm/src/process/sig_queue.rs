@@ -888,7 +888,7 @@ impl Process {
         use crate::monitor_link::raw;
         use crate::proc_create::raw::{init_pending_suspend, pending_suspend};
         if ctx.proc_state().load(Ordering::Relaxed) & arinsal_sched::psflg::DIRTY_RUNNING == 0 {
-            crate::suspend::activate(self, ctx.pid(), raw::suspend_state(monitor));
+            crate::suspend::activate(self, ctx, raw::suspend_state(monitor));
             *yield_ = true;
         } else {
             if pending_suspend(&mut self.psd).is_none() {
@@ -901,20 +901,19 @@ impl Process {
 
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_pending_suspend),
     // OTP-29.1.1. Runs under MAIN before the dirty scheduler gives up the process.
-    pub(crate) fn erts_proc_sig_handle_pending_suspend(&mut self) {
+    pub(crate) fn erts_proc_sig_handle_pending_suspend(&mut self, ctx: &RunCtx<'_, Process>) {
         use crate::monitor_link::raw::pop_pending_suspend;
         use crate::proc_create::raw::{free_pending_suspend, pending_suspend};
         if pending_suspend(&mut self.psd).is_none() {
             return;
         }
-        let pid = self.self_pid().expect("dirty process has a PID");
         let exiting =
             self.heap.abi.state.load(Ordering::Relaxed) & arinsal_sched::psflg::EXITING != 0;
         while let Some(monitor) =
             pending_suspend(&mut self.psd).and_then(|pending| pop_pending_suspend(&mut pending.mon))
         {
             if !exiting && monitor.in_table() {
-                crate::suspend::activate(self, pid, monitor.view().suspend_state());
+                crate::suspend::activate(self, ctx, monitor.view().suspend_state());
             }
         }
         let state = self.heap.abi.state.load(Ordering::Relaxed);

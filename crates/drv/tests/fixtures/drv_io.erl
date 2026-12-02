@@ -150,8 +150,14 @@ body(Dir) ->
         ctl(Q, 11),
         ctl(Q, 10, "100"),
         R5 = flush(Q, 1, 300),
+        CancelQueued = ctl(Q, 13),
+        NoTimeout = flush(Q, 50),
+        ReplaceQueued = ctl(Q, 14),
+        Replacement = flush(Q, 1, 200),
+        NoDuplicate = flush(Q, 50),
         port_close(Q),
-        {T1, R1, T2, Left, Cancel, None, R2, R3, R4, R5}
+        {T1, R1, T2, Left, Cancel, None, R2, R3, R4, R5,
+         CancelQueued, NoTimeout, ReplaceQueued, Replacement, NoDuplicate}
     end)(),
     %% a pending timer is gone with the port
     S11 = (fun() ->

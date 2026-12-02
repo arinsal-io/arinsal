@@ -292,41 +292,38 @@ const fn insert_bif_number(insert_new: bool) -> usize {
 /// `ets:insert/2`.
 // Port of erts/emulator/beam/erl_db.c (ets_insert_2), OTP-29.1.1.
 pub(crate) extern "C" fn ets_insert_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
-    let x = bif_args::<2>(reg);
-    let group = scheduler_reader_group(process);
-    if x[1].is_magic_ref() || ets::is_list_insert(x[1]) {
-        return ets_insert_2_list_driver::<false>(c_p, reg, i, process, x, group);
-    }
-    let result = ets::ets_insert_2(process, x[0], x[1], group);
-    finish(
-        c_p,
-        reg,
-        i,
-        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_INSERT_2),
-        result,
-    )
+    ets_insert::<false>(c_p, reg, i)
 }
 
 /// `ets:insert_new/2`.
 // Port of erts/emulator/beam/erl_db.c (ets_insert_new_2), OTP-29.1.1.
 pub(crate) extern "C" fn ets_insert_new_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+    ets_insert::<true>(c_p, reg, i)
+}
+
+// Port of erts/emulator/beam/erl_db.c (ets_insert_2, ets_insert_new_2), OTP-29.1.1.
+#[inline(always)]
+fn ets_insert<const NEW: bool>(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let x = bif_args::<2>(reg);
+    let [tid, objects] = bif_args::<2>(reg);
     let group = scheduler_reader_group(process);
-    if x[1].is_magic_ref() || ets::is_list_insert(x[1]) {
-        return ets_insert_2_list_driver::<true>(c_p, reg, i, process, x, group);
-    }
-    let result = ets::ets_insert_new_2(process, x[0], x[1], group);
+    let object = if objects == Term::NIL {
+        None
+    } else {
+        let cons = ets::list_next(objects);
+        if cons.is_some_and(|(_, tail)| tail != Term::NIL) || objects.is_magic_ref() {
+            return ets_insert_2_list_driver::<NEW>(c_p, reg, i, process, [tid, objects], group);
+        }
+        Some(cons.map_or(objects, |(head, _)| head))
+    };
+    let result = ets::insert_object::<NEW>(process, tid, object, group);
     finish(
         c_p,
         reg,
         i,
-        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_INSERT_NEW_2),
+        || crate::bif_table::trap_export(insert_bif_number(NEW && object.is_some())),
         result,
     )
 }

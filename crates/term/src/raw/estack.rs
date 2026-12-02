@@ -364,6 +364,20 @@ impl<T, const N: usize> WStack<T, N> {
         self.sp = sp + 1;
     }
 
+    // Port of WSTACK_PUSH2/3/4 in erts/emulator/beam/global.h, OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn push_words<const WORDS: usize>(&mut self, values: [T; WORDS]) {
+        let sp = self.sp;
+        if self.end - sp < WORDS {
+            self.grow(WORDS);
+        }
+        // SAFETY: the active array has WORDS free entries above the old stack pointer.
+        unsafe {
+            self.start_mut().add(sp).cast::<[T; WORDS]>().write(values);
+        }
+        self.sp = sp + WORDS;
+    }
+
     /// The top entry pointer used by `PSTACK_TOP`; callers retain it while walking the stack.
     ///
     /// Port of erts/emulator/beam/global.h (`PSTACK_TOP`), OTP-29.1.1.

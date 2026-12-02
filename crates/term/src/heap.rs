@@ -1329,7 +1329,14 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for HeapReservation<'_, H> {
             self.cur = ptr.wrapping_add(words);
             ptr
         } else {
-            self.heap.alloc_halloc_with_extra(words, extra)
+            // Port of erts/emulator/beam/erl_message.c:1385-1388
+            // (erts_reserve_heap__, FACTORY_HALLOC), OTP-29.1.1.
+            self.release_tail();
+            let start = self.heap.alloc_halloc_with_extra(words, extra);
+            self.start = start;
+            self.end = start.wrapping_add(words);
+            self.cur = self.end;
+            start
         }
     }
     #[inline]

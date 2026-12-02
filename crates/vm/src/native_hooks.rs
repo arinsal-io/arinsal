@@ -1,9 +1,10 @@
 //! Runtime callbacks used by BeamAsm slow paths.
+// Ports of erts/emulator/beam/utils.c and beam_common.c, OTP-29.1.1.
 
 use crate::Process;
 use arinsal_arith::ArithError;
 use arinsal_beamasm::{ProcessHeader, SchedulerRegisters};
-use arinsal_term::{Term, cmp, cmp_exact};
+use arinsal_term::{Term, cmp, cmp_compound};
 use std::cmp::Ordering;
 
 /// The process of a helper called from native code that reads no X register.
@@ -120,18 +121,16 @@ pub extern "C" fn erts_cmp_atoms(a: u64, b: u64) -> i32 {
     order_bits(cmp(from_raw(a), from_raw(b)))
 }
 
-/// Arithmetic term order (`exact == 0`) or exact term order. `eq_only` does not change the sign.
+/// Arithmetic term order (`exact == 0`) or exact term order, with an equality-only mode.
 // Port of erts/emulator/beam/utils.c:1658 (erts_cmp_compound), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn erts_cmp_compound(a: u64, b: u64, exact: i32, _eq_only: i32) -> isize {
-    let left = from_raw(a);
-    let right = from_raw(b);
-    let order = if exact == 0 {
-        cmp(left, right)
-    } else {
-        cmp_exact(left, right)
-    };
-    order_bits(order) as isize
+pub extern "C" fn erts_cmp_compound(a: u64, b: u64, exact: i32, eq_only: i32) -> isize {
+    order_bits(cmp_compound(
+        from_raw(a),
+        from_raw(b),
+        exact != 0,
+        eq_only != 0,
+    )) as isize
 }
 
 /// Resolves a `bif.tab` utility BIF function to its stable export MFA.

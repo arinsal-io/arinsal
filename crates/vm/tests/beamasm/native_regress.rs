@@ -22,6 +22,7 @@ eq0(X) -> X =:= 0.
 ne0(X) -> X =/= 0.
 eqa(X) -> X =:= ok.
 eqg(X, Y) -> X =:= Y.
+eql(X, Y) -> X == Y.
 neg(X, Y) -> X =/= Y.
 lt(X, Y) -> X < Y.
 ge(X, Y) -> X >= Y.
@@ -43,6 +44,18 @@ atom_ne(X, Y) when is_atom(Y) -> X =/= Y.
 guard_atom(X, Y) when is_atom(X), X =:= Y -> eq;
 guard_atom(X, Y) when is_atom(X), X =/= Y -> ne;
 guard_atom(_, _) -> other.
+read_map(#{a := A, {boxed, key} := B, [key] := C}) ->
+    {eq0(A), B, C};
+read_map(_) -> missing.
+map_cases() ->
+    Flat = #{a => 0, {boxed, key} => tuple, [key] => list},
+    Hash = maps:merge(maps:from_list([{I, I} || I <- lists:seq(1, 40)]), Flat),
+    {read_map(Flat), read_map(Hash), read_map(maps:remove([key], Flat)),
+     read_map(maps:remove([key], Hash)), read_map(#{}), read_map([]),
+     eqg(Flat, binary_to_term(term_to_binary(Flat))),
+     eqg(Hash, binary_to_term(term_to_binary(Hash))),
+     eql(Hash, Hash#{a := 0.0}), eql(Hash, Hash#{a := 1}),
+     eql({<<1:2>>, a}, {<<0:1>>, a}), eql({1, <<1:2>>}, {1.0, <<1:2>>})}.
 run() ->
     Vs = [0, 1, -1, 5, 4, 6, 1 bsl 70, -(1 bsl 70), 0.0, 5.0, 4.9, ok, [], [1], {}, {1}, <<>>, self(), #{}, "a"],
     R = [{eq0(A), ne0(A), eqa(A), ge5(A), lt5(A),
@@ -50,7 +63,7 @@ run() ->
     I = [gei(A) || A <- [0, 5, 4, 6, 1 bsl 70, -(1 bsl 70)]],
     S = [gesm(A, B) || A <- [-9, 0, 5, 9], B <- [-9, 0, 5, 9, 1 bsl 70, -(1 bsl 70)]],
     B = [geib(A, T) || A <- [0, 1 bsl 70], T <- [{}, {1}]],
-    {R, I, S, B, boxed(),
+    {R, I, S, B, boxed(), map_cases(),
      atom_eq(ok, ok), atom_eq(ok, 1), atom_eq(ok, {1}),
      atom_ne(1, ok), atom_ne(ok, ok),
      guard_atom(ok, ok), guard_atom(ok, error), guard_atom(1, 1)}.

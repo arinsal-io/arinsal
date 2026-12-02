@@ -354,6 +354,64 @@ fn differential_mixed_hamt_comparison_sizes() {
 }
 
 #[test]
+#[cfg(not(miri))]
+fn nested_map_comparison_resumes_the_outer_scan_like_otp() {
+    arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_term::init_global_literals();
+    let expression = r#"
+        Base=maps:from_list([{I,I}||I<-lists:seq(1,34)]),
+        H=fun(V)->Base#{0=>V} end,
+        A=H(H(#{a=>1,z=>{1}})), B=H(H(#{a=>1.0,z=>{1.0}})),
+        C=H(H(#{a=>2,z=>{1.0}})), D=H(H(#{b=>1,z=>{1.0}})),
+        Cmp=fun(X,Y)->if X<Y->0; X>Y->2; true->1 end end,
+        io:format("~B ~B ~B ~B ~B~n",[Cmp(A,B),Cmp({A,3},{B,2}),Cmp(A,C),Cmp(A,D),Cmp(D,A)]),
+        halt().
+    "#;
+    let output = Command::new("timeout")
+        .args(["45", "erl", "+S", "1", "-noshell", "-eval", expression])
+        .output()
+        .expect("run reference OTP");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut heap = VecHeap::new();
+    let mut builder = TermBuilder::new(&mut heap);
+    let atom = |name| Term::atom(arinsal_term::global_atoms().intern(name).unwrap());
+    let small = |value| Term::small(value).unwrap();
+    let one_float = builder.float(1.0);
+    let int_tuple = builder.tuple(&[small(1)]).unwrap();
+    let float_tuple = builder.tuple(&[one_float]).unwrap();
+    let [a, b, c, d] = [
+        (atom("a"), small(1), int_tuple),
+        (atom("a"), one_float, float_tuple),
+        (atom("a"), small(2), float_tuple),
+        (atom("b"), small(1), float_tuple),
+    ]
+    .map(|(key, value, tuple)| {
+        let mut inner = builder
+            .flatmap_from_pairs(&[(key, value), (atom("z"), tuple)])
+            .unwrap();
+        for _ in 0..2 {
+            let pairs: Vec<_> = (1..=34)
+                .map(|i| (small(i), small(i)))
+                .chain([(small(0), inner)])
+                .collect();
+            inner = builder.flatmap_from_pairs(&pairs).unwrap();
+        }
+        inner
+    });
+    let tuple_a = builder.tuple(&[a, small(3)]).unwrap();
+    let tuple_b = builder.tuple(&[b, small(2)]).unwrap();
+    let actual = [(a, b), (tuple_a, tuple_b), (a, c), (a, d), (d, a)]
+        .map(|(left, right)| (cmp(left, right) as i32 + 1).to_string())
+        .join(" ");
+    similar_asserts::assert_eq!(actual, String::from_utf8(output.stdout).unwrap().trim());
+}
+
+#[test]
 fn nested_hamt_key_and_value() {
     arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();

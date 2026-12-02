@@ -112,29 +112,32 @@ fn gather_stacktrace(p: &Process, trace: crate::raw::stacktrace::StackTrace) {
     };
     let mut ptr = p.heap.abi.stop;
     let stack_start = p.heap.abi.hend;
-    while ptr < stack_start {
+    // beamasm_init publishes these continuations before schedulers start. As in erts,
+    // the frame comparisons use those same addresses for the entire walk.
+    let return_trace = beam_return_trace();
+    let exception_trace = beam_exception_trace();
+    let call_trace_return = beam_call_trace_return();
+    let return_to_trace = beam_return_to_trace();
+    while ptr < stack_start && trace.depth() < max_depth {
         let word = crate::raw::beam_common_ffi::read_word(ptr, 0);
-        if !arinsal_term::is_cp(word) {
-            ptr = ptr.wrapping_add(1);
-            continue;
-        }
-        let return_address = word as usize;
-        if return_address == beam_return_trace() || return_address == beam_exception_trace() {
-            ptr = ptr.wrapping_add(CP_WORDS + BEAM_RETURN_TRACE_FRAME_SZ);
-        } else if return_address == beam_call_trace_return() {
-            ptr = ptr.wrapping_add(CP_WORDS + BEAM_RETURN_CALL_ACC_TRACE_FRAME_SZ);
-        } else if return_address == beam_return_to_trace() {
-            ptr = ptr.wrapping_add(CP_WORDS + BEAM_RETURN_TO_TRACE_FRAME_SZ);
-        } else {
-            if return_address != prev {
-                prev = return_address;
-                // BEAMASM return addresses point after the call. Save a PC inside it.
-                trace.push(return_address.wrapping_sub(1));
-                if trace.depth() == max_depth {
-                    break;
+        if arinsal_term::is_cp(word) {
+            let return_address = word as usize;
+            if return_address == return_trace || return_address == exception_trace {
+                ptr = ptr.wrapping_add(CP_WORDS + BEAM_RETURN_TRACE_FRAME_SZ);
+            } else if return_address == call_trace_return {
+                ptr = ptr.wrapping_add(CP_WORDS + BEAM_RETURN_CALL_ACC_TRACE_FRAME_SZ);
+            } else if return_address == return_to_trace {
+                ptr = ptr.wrapping_add(CP_WORDS + BEAM_RETURN_TO_TRACE_FRAME_SZ);
+            } else {
+                if return_address != prev {
+                    prev = return_address;
+                    // BEAMASM return addresses point after the call. Save a PC inside it.
+                    trace.push(return_address.wrapping_sub(1));
                 }
+                ptr = ptr.wrapping_add(CP_WORDS);
             }
-            ptr = ptr.wrapping_add(CP_WORDS);
+        } else {
+            ptr = ptr.wrapping_add(1);
         }
     }
 }

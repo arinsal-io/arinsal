@@ -6,6 +6,7 @@
 //! [`Tuple`], [`boxed_header`]); it is public so that BIF loops outside this crate can walk
 //! lists and tuples with erts-shaped code while staying in safe Rust.
 //! Ports of erts/emulator/beam/erl_term.h and binary.c, OTP-29.1.1.
+//! The `eq` array reads port erts/emulator/beam/utils.c.
 
 use crate::{ARITY, BIN_REF, HEAP_BITS, HeapAlloc, ProcessHeap, SUB_BITS, Term, TermError};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_fnf, erts_free, erts_realloc};
@@ -20,7 +21,8 @@ mod erl_bits;
 mod erl_map;
 pub use erl_bits::copy_binary_to_buffer;
 pub(crate) use erl_bits::{copy_bits_fwd, with_unaligned_binary_bytes};
-pub use erl_map::HxNodeArray;
+pub use erl_map::{HxNodeArray, hashmap_from_array};
+pub(crate) use erl_map::{hashmap_iterator_init, hashmap_iterator_next};
 
 impl ProcessHeap {
     /// Allocate `words`, with `extra` available if allocation needs a new fragment.
@@ -2054,6 +2056,54 @@ pub(crate) fn external_ref_identity(term: Term) -> Option<(usize, [u32; 5], usiz
 
 /// `DEF_WSTACK_SIZE` (global.h): the `DECLARE_WSTACK` default array length.
 pub const DEF_WSTACK_SIZE: usize = 16;
+
+/// Recovers the two unfinished arrays from `eq`'s WSTACK continuation.
+// Port of erts/emulator/beam/utils.c:1511-1519 (eq, pop_next), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn eq_array_words<'a>(left: u64, right: u64, count: usize) -> (&'a [u64], &'a [u64]) {
+    // SAFETY: eq only saves suffixes of live term arrays; neither heap moves during the walk.
+    unsafe {
+        (
+            std::slice::from_raw_parts(left as *const u64, count),
+            std::slice::from_raw_parts(right as *const u64, count),
+        )
+    }
+}
+
+/// Selects the term array of two map objects after matching their headers and sizes.
+// Port of erts/emulator/beam/utils.c:1446-1486 (eq, MAP_SUBTAG), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn eq_map_arrays<'a>(left: Term, right: Term) -> Option<(&'a [u64], &'a [u64])> {
+    let header = left.header()?;
+    if right.header() != Some(header) {
+        return None;
+    }
+    // SAFETY: the headers and size fields describe initialized words of live map objects.
+    unsafe {
+        let left = left.raw_ptr();
+        let right = right.raw_ptr();
+        let layout = header & 0xc0;
+        let (offset, words) = if layout == 0x40 {
+            (1, ((header >> 16) as u16).count_ones() as usize)
+        } else {
+            let size = left.add(1).read();
+            if size != right.add(1).read() {
+                return None;
+            }
+            let words = match layout {
+                0 if size == 0 => 0,
+                0 => size as usize + 1,
+                0x80 => 16,
+                _ => ((header >> 16) as u16).count_ones() as usize,
+            };
+            (2, words)
+        };
+        Some((
+            std::slice::from_raw_parts(left.add(offset), words),
+            std::slice::from_raw_parts(right.add(offset), words),
+        ))
+    }
+}
 
 /// The `UWord WSTK_DEF_STACK(s)[DEF_WSTACK_SIZE]` array of `DECLARE_WSTACK`.
 pub struct WStackDefault<const N: usize = DEF_WSTACK_SIZE> {

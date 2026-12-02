@@ -139,7 +139,6 @@ pub(super) struct SourceInsertOptions {
     pub(super) keypos: usize,
     pub(super) compressed: bool,
     pub(super) prefix_words: usize,
-    pub(super) fixed: bool,
     pub(super) new_only: bool,
 }
 
@@ -266,12 +265,9 @@ fn db_lookup_dbterm_hash<'b, H: HeapAlloc>(
         };
         with_update_default(heap, keypos, key, default, |object| {
             if let Some(node) = link.as_mut() {
-                let old_words = node.db_size_words();
-                StoredTerm::replace_from_input(node, object, options.compressed, keypos, 2)?;
-                counters.add(
-                    MEM_COUNTER_ID,
-                    node.db_size_words() as isize - old_words as isize,
-                );
+                let delta =
+                    StoredTerm::replace_from_input(node, object, options.compressed, keypos, 2)?;
+                counters.add(MEM_COUNTER_ID, delta);
                 node.prefix.set_pseudo_deleted(false);
                 add_nitems(counters, locks, hash, 1);
                 return Ok(HashNewObject::Revived);
@@ -914,16 +910,19 @@ impl HashStorage {
         (fixed, resize_state): (&AtomicUsize, Option<&AtomicUsize>),
         new_only: bool,
     ) -> bool {
+        self.add_object_memory(object.db_size_words() as isize);
         object.prefix.set_hvalue(hash);
         let (accepted, nitems) =
             self.with_hash_bucket_mut(hash, fixed, resize_state, |_slot, bucket| {
-                let (accepted, added, memory_delta, _) =
-                    put_in_bucket(bucket, object, table_type, keypos, new_only);
-                self.add_object_memory(memory_delta);
-                let nitems = added.then(|| {
-                    self.add_items(hash, 1);
-                    self.estimated_items(hash)
-                });
+                let (accepted, nitems, _) = put_in_bucket(
+                    bucket,
+                    object,
+                    table_type,
+                    keypos,
+                    new_only,
+                    &self.counters,
+                    &self.locks,
+                );
                 (accepted, nitems)
             });
         if let Some(nitems) = nitems {
@@ -946,14 +945,15 @@ impl HashStorage {
     ) -> Result<bool, EtsError> {
         let (accepted, nitems) =
             self.with_hash_bucket_mut(hash, fixed, resize_state, |_slot, bucket| {
-                let (accepted, added, memory_delta, _) =
-                    put_term_in_bucket(bucket, term, key, hash, options)?;
-                self.add_object_memory(memory_delta);
-                let nitems = added.then(|| {
-                    self.add_items(hash, 1);
-                    self.estimated_items(hash)
-                });
-                Ok::<_, EtsError>((accepted, nitems))
+                put_term_in_bucket(
+                    bucket,
+                    term,
+                    key,
+                    hash,
+                    options,
+                    &self.counters,
+                    &self.locks,
+                )
             })?;
         if let Some(nitems) = nitems {
             self.grow_after_insert(nitems, fixed, resize_state);
@@ -969,15 +969,21 @@ impl HashStorage {
         key: Term,
         hash: u64,
         options: SourceInsertOptions,
+        fixed: &AtomicUsize,
     ) -> Result<bool, EtsError> {
         let slot = self.slot_index(hash);
         let bucket = self.segtab.bucket_exclusive(slot);
-        let (accepted, added, memory_delta, _) =
-            put_term_in_bucket(bucket, term, key, hash, options)?;
-        self.add_object_memory(memory_delta);
-        if added {
-            self.add_items(hash, 1);
-            self.maybe_grow(options.fixed, options.keypos);
+        let (accepted, nitems) = put_term_in_bucket(
+            bucket,
+            term,
+            key,
+            hash,
+            options,
+            &self.counters,
+            &self.locks,
+        )?;
+        if let Some(nitems) = nitems {
+            self.grow_exclusive(nitems, || fixed.load(Ordering::Acquire) != 0);
         }
         Ok(accepted)
     }
@@ -986,28 +992,15 @@ impl HashStorage {
     // Port of erts/emulator/beam/erl_db_hash.c (db_put_hash), OTP-29.1.1.
     pub(super) fn insert_exclusive(
         &mut self,
-        mut object: HashDbTerm,
+        object: HashDbTerm,
         hash: u64,
         table_type: TableType,
         keypos: usize,
         fixed: bool,
         new_only: bool,
     ) -> bool {
-        object.prefix.set_hvalue(hash);
-        let slot = self.slot_index(hash);
-        let (accepted, added, memory_delta, _) = put_in_bucket(
-            self.segment_bucket_mut(slot),
-            object,
-            table_type,
-            keypos,
-            new_only,
-        );
-        self.add_object_memory(memory_delta);
-        if added {
-            self.add_items(hash, 1);
-            self.maybe_grow(fixed, keypos);
-        }
-        accepted
+        self.insert_exclusive_counted(object, hash, table_type, keypos, fixed, new_only)
+            .0
     }
 
     /// `insert_exclusive` with the extra hash-bag comparison reductions reported by erts.
@@ -1020,19 +1013,20 @@ impl HashStorage {
         fixed: bool,
         new_only: bool,
     ) -> (bool, usize) {
+        self.add_object_memory(object.db_size_words() as isize);
         object.prefix.set_hvalue(hash);
         let slot = self.slot_index(hash);
-        let (accepted, added, memory_delta, extra_reds) = put_in_bucket(
-            self.segment_bucket_mut(slot),
+        let (accepted, nitems, extra_reds) = put_in_bucket(
+            self.segtab.bucket_exclusive(slot),
             object,
             table_type,
             keypos,
             new_only,
+            &self.counters,
+            &self.locks,
         );
-        self.add_object_memory(memory_delta);
-        if added {
-            self.add_items(hash, 1);
-            self.maybe_grow(fixed, keypos);
+        if let Some(nitems) = nitems {
+            self.grow_exclusive(nitems, || fixed);
         }
         (accepted, extra_reds)
     }
@@ -1280,7 +1274,7 @@ impl HashStorage {
         fixed: &AtomicUsize,
         resize_state: Option<&AtomicUsize>,
     ) {
-        if fixed.load(Ordering::Acquire) != 0 {
+        if nitems <= self.nactive() as isize || fixed.load(Ordering::Acquire) != 0 {
             return;
         }
         // Port of erts/emulator/beam/erl_db_hash.c (db_finalize_dbterm_hash and the
@@ -1953,10 +1947,15 @@ impl HashStorage {
     /// Port of erts/emulator/beam/erl_db_hash.c (grow), OTP-29.1.1.
     #[inline]
     pub(super) fn maybe_grow(&mut self, fixed: bool, _keypos: usize) {
-        if fixed {
+        self.grow_exclusive(self.size() as isize, || fixed);
+    }
+
+    // Port of erts/emulator/beam/erl_db_hash.c (db_put_hash, grow), OTP-29.1.1.
+    fn grow_exclusive(&mut self, nitems: isize, fixed: impl FnOnce() -> bool) {
+        if nitems <= self.nactive() as isize || fixed() {
             return;
         }
-        let nitems = self.size();
+        let nitems = nitems as usize;
         for _ in 0..5 {
             let old_active = self.nactive();
             if nitems <= old_active {
@@ -2058,16 +2057,17 @@ impl Drop for HashStorage {
     }
 }
 
-/// The bucket walk of `db_put_hash`: whether the object was accepted and whether it added an
-/// item to the count.
-// Port of erts/emulator/beam/erl_db_hash.c (db_put_hash), OTP-29.1.1.
+/// Insert a preallocated row, returning the growth estimate only for `Lnew`.
+// Port of erts/emulator/beam/erl_db_hash.c (db_put_dbterm_hash), OTP-29.1.1.
 fn put_in_bucket(
     bucket: &mut HashBucket,
     mut object: HashDbTerm,
     table_type: TableType,
     keypos: usize,
     new_only: bool,
-) -> (bool, bool, isize, usize) {
+    counters: &FlxCtr,
+    locks: &HashLocks,
+) -> (bool, Option<isize>, usize) {
     let hvalue = object.prefix.hvalue();
     let key = object.key(keypos);
     let has_key =
@@ -2078,21 +2078,19 @@ fn put_in_bucket(
         link = &mut link.as_mut().unwrap().prefix.next;
     }
     if table_type == TableType::Set
-        && let Some(node) = link.as_mut()
+        && let Some(mut node) = link.take()
     {
-        if new_only && !node.prefix.pseudo_deleted() {
-            return (false, false, 0, 0);
+        if node.prefix.pseudo_deleted() {
+            add_nitems(counters, locks, hvalue, 1);
+        } else if new_only {
+            *link = Some(node);
+            free_term(counters, object);
+            return (false, None, 0);
         }
-        let revived = node.prefix.pseudo_deleted();
-        let memory_delta = object.db_size_words() as isize
-            - if revived {
-                0
-            } else {
-                node.db_size_words() as isize
-            };
         object.prefix.next = node.prefix.next.take();
+        free_term(counters, node);
         *link = Some(object);
-        return (true, revived, memory_delta, 0);
+        return (true, None, 0);
     }
     if new_only {
         // key_clash_fail: only pseudo-deleted nodes of the key may be present; the new object
@@ -2100,7 +2098,8 @@ fn put_in_bucket(
         let mut node = link.as_deref();
         while let Some(current) = node.filter(|node| has_key(node)) {
             if !current.prefix.pseudo_deleted() {
-                return (false, false, 0, 0);
+                free_term(counters, object);
+                return (false, None, 0);
             }
             node = current.prefix.next.as_deref();
         }
@@ -2108,16 +2107,17 @@ fn put_in_bucket(
         let mut cursor = &mut *link;
         let mut at_group_head = true;
         let mut revived = None;
-        let mut memory_delta = 0;
         while let Some(node) = cursor.as_deref_mut().filter(|node| has_key(node)) {
             if node.exact_eq_stored(&object) {
                 if !node.prefix.pseudo_deleted() {
-                    return (true, false, 0, extra_reds);
+                    free_term(counters, object);
+                    return (true, None, extra_reds);
                 }
-                memory_delta = object.db_size_words() as isize;
+                add_nitems(counters, locks, hvalue, 1);
                 node.prefix.set_pseudo_deleted(false);
                 if at_group_head {
-                    return (true, true, memory_delta, extra_reds);
+                    free_term(counters, object);
+                    return (true, None, extra_reds);
                 }
                 // Move to the head of the key's run to preserve key insertion order.
                 let mut node = cursor.take().unwrap();
@@ -2132,13 +2132,18 @@ fn put_in_bucket(
         if let Some(mut node) = revived {
             node.prefix.next = link.take();
             *link = Some(node);
-            return (true, true, memory_delta, extra_reds);
+            free_term(counters, object);
+            return (true, None, extra_reds);
         }
     }
-    let memory_delta = object.db_size_words() as isize;
     object.prefix.next = link.take();
     *link = Some(object);
-    (true, true, memory_delta, extra_reds)
+    add_nitems(counters, locks, hvalue, 1);
+    (
+        true,
+        Some(nitems_estimate(counters, locks, hvalue)),
+        extra_reds,
+    )
 }
 
 /// Insert a source term at the point where erts receives the caller's heap object.
@@ -2149,7 +2154,9 @@ fn put_term_in_bucket(
     key: Term,
     hvalue: u64,
     options: SourceInsertOptions,
-) -> Result<(bool, bool, isize, usize), EtsError> {
+    counters: &FlxCtr,
+    locks: &HashLocks,
+) -> Result<(bool, Option<isize>), EtsError> {
     let has_key = |node: &HashNode| {
         node.prefix.hvalue() == hvalue && exact_key(node.key(options.keypos), key)
     };
@@ -2161,24 +2168,36 @@ fn put_term_in_bucket(
     if options.table_type == TableType::Set
         && let Some(node) = link.as_mut()
     {
-        if options.new_only && !node.prefix.pseudo_deleted() {
-            return Ok((false, false, 0, 0));
-        }
         let revived = node.prefix.pseudo_deleted();
-        let old_words = node.db_size_words();
+        if revived {
+            add_nitems(counters, locks, hvalue, 1);
+            node.prefix.set_pseudo_deleted(false);
+        } else if options.new_only {
+            return Ok((false, None));
+        }
         // replace_dbterm: the stored term is rewritten in the existing block.
-        StoredTerm::replace_from_input(
+        let result = StoredTerm::replace_from_input(
             node,
             term,
             options.compressed,
             options.keypos,
             options.prefix_words,
-        )?;
-        node.prefix.set_hvalue(hvalue);
-        node.prefix.set_pseudo_deleted(false);
-        let memory_delta =
-            node.db_size_words() as isize - if revived { 0 } else { old_words as isize };
-        return Ok((true, revived, memory_delta, 0));
+        );
+        match result {
+            Ok(delta) => {
+                if delta != 0 {
+                    counters.add(MEM_COUNTER_ID, delta);
+                }
+                return Ok((true, None));
+            }
+            Err(error) => {
+                if revived {
+                    node.prefix.set_pseudo_deleted(true);
+                    add_nitems(counters, locks, hvalue, -1);
+                }
+                return Err(error);
+            }
+        }
     }
 
     if options.new_only {
@@ -2186,7 +2205,7 @@ fn put_term_in_bucket(
         let mut node = link.as_deref();
         while let Some(current) = node.filter(|node| has_key(node)) {
             if !current.prefix.pseudo_deleted() {
-                return Ok((false, false, 0, 0));
+                return Ok((false, None));
             }
             node = current.prefix.next.as_deref();
         }
@@ -2194,16 +2213,15 @@ fn put_term_in_bucket(
         let mut cursor = &mut *link;
         let mut at_group_head = true;
         let mut revived = None;
-        let mut memory_delta = 0;
         while let Some(node) = cursor.as_deref_mut().filter(|node| has_key(node)) {
             if node.exact_eq_input(term) {
                 if !node.prefix.pseudo_deleted() {
-                    return Ok((true, false, 0, 0));
+                    return Ok((true, None));
                 }
-                memory_delta = node.db_size_words() as isize;
+                add_nitems(counters, locks, hvalue, 1);
                 node.prefix.set_pseudo_deleted(false);
                 if at_group_head {
-                    return Ok((true, true, memory_delta, 0));
+                    return Ok((true, None));
                 }
                 let mut node = cursor.take().unwrap();
                 *cursor = node.prefix.next.take();
@@ -2216,7 +2234,7 @@ fn put_term_in_bucket(
         if let Some(mut node) = revived {
             node.prefix.next = link.take();
             *link = Some(node);
-            return Ok((true, true, memory_delta, 0));
+            return Ok((true, None));
         }
     }
 
@@ -2227,10 +2245,11 @@ fn put_term_in_bucket(
         options.prefix_words,
     )?;
     object.prefix.set_hvalue(hvalue);
-    let memory_delta = object.db_size_words() as isize;
+    counters.add(MEM_COUNTER_ID, object.db_size_words() as isize);
     object.prefix.next = link.take();
     *link = Some(object);
-    Ok((true, true, memory_delta, 0))
+    add_nitems(counters, locks, hvalue, 1);
+    Ok((true, Some(nitems_estimate(counters, locks, hvalue))))
 }
 
 /// The bucket walk of `db_erase_hash`; returns the number of items removed from the count.

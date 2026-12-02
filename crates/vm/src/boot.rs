@@ -141,6 +141,9 @@ pub fn erl_start(
 fn early_init(workers: usize) -> Result<(), VmError> {
     let workers = workers.max(1);
     let flags = arinsal_args::active_emulator_flags();
+    if let Some(size) = flags.initial_process_dictionary_size {
+        crate::natives::erl_process_dict::erts_pd_set_initial_size(size);
+    }
     let (cpus, cpus_online) = arinsal_alloc::cpuinfo::default_schedulers();
     let dirty_cpu_workers =
         arinsal_args::resolve_scheduler_count_online(flags.dirty_cpu_schedulers, cpus, cpus_online)

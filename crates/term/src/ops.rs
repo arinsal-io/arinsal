@@ -1,7 +1,12 @@
 //! Iterative comparison and object sizing.
+// Port of erts/emulator/beam/utils.c, OTP-29.1.1.
 use crate::FunRef;
 use crate::identity::node_order;
 use crate::raw::estack::{ErtsEStack, read_size_word};
+use crate::raw::{
+    WStackDefault, WordStack, eq_array_words, eq_map_arrays, hashmap_iterator_init,
+    hashmap_iterator_next,
+};
 use crate::stack::{EStack, WStack};
 use crate::{
     ARITY, BIN_REF, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, FLOAT, FUN, HEAP_BITS, Identity,
@@ -319,7 +324,7 @@ fn bignum_cmp(a: Term, b: Term, a_negative: bool, b_negative: bool) -> Option<Or
     })
 }
 
-fn bits_cmp(a: Term, b: Term) -> Ordering {
+fn bits_cmp(a: Term, b: Term, eq_only: bool) -> Ordering {
     // Port of erts/emulator/beam/erl_bits.h:560 and erl_bits.c:2293-2372,
     // OTP-29.1.1. The offsets belong to the compared bitstrings, including
     // SUB_BITS views over a byte-aligned literal or reference binary.
@@ -327,6 +332,10 @@ fn bits_cmp(a: Term, b: Term) -> Ordering {
     let a = unsafe { a.binary_ref().unwrap() };
     // SAFETY: comparison requires both owning heaps to remain live.
     let b = unsafe { b.binary_ref().unwrap() };
+    let length_order = a.bit_len().cmp(&b.bit_len());
+    if eq_only && length_order != Ordering::Equal {
+        return length_order;
+    }
     let common_bits = a.bit_len().min(b.bit_len());
     let (a_start, b_start) = (a.start_bit(), b.start_bit());
     if (a_start | b_start | common_bits).is_multiple_of(8) {
@@ -346,7 +355,7 @@ fn bits_cmp(a: Term, b: Term) -> Ordering {
             }
         }
     }
-    a.bit_len().cmp(&b.bit_len())
+    length_order
 }
 /// Bitstring equality: the sizes first, then the bits.
 // Port of erts/emulator/beam/utils.c (eq: HEAP_BITS_SUBTAG / SUB_BITS_SUBTAG, `a_size == b_size`
@@ -363,7 +372,7 @@ fn bits_eq(a: Term, b: Term) -> bool {
         return a_ref.bytes()[a_start / 8..][..size / 8]
             == b_ref.bytes()[b_start / 8..][..size / 8];
     }
-    bits_cmp(a, b) == Ordering::Equal
+    bits_cmp(a, b, true) == Ordering::Equal
 }
 pub(crate) struct Children {
     ptr: *const u64,
@@ -946,7 +955,7 @@ pub fn cmp(a: Term, b: Term) -> Ordering {
     if let (Some(x), Some(y)) = (a.as_small(), b.as_small()) {
         return x.cmp(&y);
     }
-    cmp_impl(a, b, false)
+    cmp_compound(a, b, false, false)
 }
 /// Compare Erlang terms using exact numeric ordering, including nested terms.
 ///
@@ -962,7 +971,7 @@ pub fn cmp_exact(a: Term, b: Term) -> Ordering {
     if let Some(order) = cmp_tuple_immediates(a, b) {
         return order;
     }
-    cmp_impl(a, b, true)
+    cmp_compound(a, b, true, false)
 }
 
 // Port of utils.c:2466-2491 (erts_cmp_compound, term_array), OTP-29.1.1.
@@ -1004,14 +1013,15 @@ fn cmp_tuple_immediates(a: Term, b: Term) -> Option<Ordering> {
     Some(Ordering::Equal)
 }
 
-fn cmp_impl(a: Term, b: Term, exact: bool) -> Ordering {
+/// Compares compound terms. In equality mode, only the distinction from `Equal` matters.
+pub fn cmp_compound(a: Term, b: Term, exact: bool, eq_only: bool) -> Ordering {
     // Port of erts/emulator/beam/utils.c:1658-2735 (erts_cmp_compound), OTP-29.1.1.
     let mut pending = CmpStack::new();
     let (mut a, mut b, mut exact) = (a, b, exact);
     'term: loop {
         macro_rules! resolve_order {
             ($order:expr) => {{
-                match pending.resume_result($order) {
+                match pending.resume_result($order, exact, eq_only) {
                     CmpAction::Compare(left, right, next_exact) => {
                         a = left;
                         b = right;
@@ -1023,7 +1033,7 @@ fn cmp_impl(a: Term, b: Term, exact: bool) -> Ordering {
             }};
         }
         if a == b {
-            match pending.resume_result(Ordering::Equal) {
+            match pending.resume_result(Ordering::Equal, exact, eq_only) {
                 CmpAction::Compare(left, right, next_exact) => {
                     a = left;
                     b = right;
@@ -1054,7 +1064,9 @@ fn cmp_impl(a: Term, b: Term, exact: bool) -> Ordering {
             // SAFETY: both list cells remain live on their owning heaps for this comparison.
             let (right_head, right_tail) = unsafe { b.cons_ref().unwrap() };
             if left_head != right_head {
-                pending.push_terms(left_tail, right_tail, exact);
+                pending
+                    .work
+                    .push_words([right_tail.bits(), left_tail.bits()]);
                 a = left_head;
                 b = right_head;
             } else {
@@ -1087,7 +1099,7 @@ fn cmp_impl(a: Term, b: Term, exact: bool) -> Ordering {
                 Ok(Some((index, left_term, right_term))) => {
                     let next = index + 1;
                     if next < av.len() {
-                        pending.push_array(CmpArray::Tuple(av), CmpArray::Tuple(bv), next, exact);
+                        pending.push_array(&av.words()[next..], &bv.words()[next..]);
                     }
                     a = left_term;
                     b = right_term;
@@ -1102,11 +1114,17 @@ fn cmp_impl(a: Term, b: Term, exact: bool) -> Ordering {
             resolve_order!(c);
         }
         if ak == TermKind::Map {
+            let a_hashmap = a.is_hashmap();
+            let b_hashmap = b.is_hashmap();
+            let layout_order = a_hashmap.cmp(&b_hashmap);
+            if layout_order != Ordering::Equal {
+                resolve_order!(layout_order);
+            }
             let size_order = crate::hamt::len(a).cmp(&crate::hamt::len(b));
             if size_order != Ordering::Equal {
                 resolve_order!(size_order);
             }
-            if a.is_hashmap() && b.is_hashmap() {
+            if a_hashmap {
                 match pending.start_hashmap(a, b, exact) {
                     CmpAction::Compare(left, right, next_exact) => {
                         a = left;
@@ -1117,14 +1135,8 @@ fn cmp_impl(a: Term, b: Term, exact: bool) -> Ordering {
                     CmpAction::Return(order) => resolve_order!(order),
                 }
             } else {
-                if let Some((left_keys, right_keys)) = pending.start_flatmap(a, b, exact) {
-                    a = left_keys;
-                    b = right_keys;
-                    exact = true;
-                } else {
-                    a = b;
-                }
-                continue 'term;
+                pending.start_flatmap(a, b, &mut exact);
+                resolve_order!(Ordering::Equal);
             }
         }
         let c = match ak {
@@ -1136,7 +1148,7 @@ fn cmp_impl(a: Term, b: Term, exact: bool) -> Ordering {
             }
             TermKind::List => unreachable!("list terms use the primary-tag fast path"),
             TermKind::Tuple => unreachable!("tuples use the primary-tag path"),
-            TermKind::Bitstring => bits_cmp(a, b),
+            TermKind::Bitstring => bits_cmp(a, b, eq_only),
             TermKind::Record => {
                 // SAFETY: both record definitions and instances remain live.
                 let av = unsafe { a.record_ref().unwrap() };
@@ -1161,7 +1173,15 @@ fn cmp_impl(a: Term, b: Term, exact: bool) -> Ordering {
                 for i in (0..av.len()).rev() {
                     let ai = av.sorted_index(i).unwrap();
                     let bi = bv.sorted_index(i).unwrap();
-                    pending.push_terms(av.value(ai).unwrap(), bv.value(bi).unwrap(), exact);
+                    let left = av.value(ai).unwrap();
+                    let right = bv.value(bi).unwrap();
+                    if left != right {
+                        pending.work.push_words([
+                            right.bits(),
+                            left.bits(),
+                            op_word(RECORD_VALUE_PAIR),
+                        ]);
+                    }
                 }
                 Ordering::Equal
             }
@@ -1188,15 +1208,13 @@ fn cmp_impl(a: Term, b: Term, exact: bool) -> Ordering {
                         if c != Ordering::Equal {
                             resolve_order!(c);
                         }
-                        let left = CmpArray::Words(af);
-                        let right = CmpArray::Words(bf);
-                        match first_cmp_unequal(&left, &right, 0) {
+                        match first_cmp_words(af, bf, 0) {
                             Err(order) => resolve_order!(order),
                             Ok(None) => Ordering::Equal,
                             Ok(Some((index, left_term, right_term))) => {
                                 let next = index + 1;
-                                if next < left.len() {
-                                    pending.push_array(left, right, next, exact);
+                                if next < af.len() {
+                                    pending.push_array(&af[next..], &bf[next..]);
                                 }
                                 a = left_term;
                                 b = right_term;
@@ -1223,87 +1241,15 @@ fn cmp_impl(a: Term, b: Term, exact: bool) -> Ordering {
     }
 }
 
-enum CmpArray<'a> {
-    Tuple(crate::TupleRef<'a>),
-    Words(&'a [u64]),
-    FlatmapKeys { map: Term, start: usize, len: usize },
-}
-
-impl CmpArray<'_> {
-    fn len(&self) -> usize {
-        match self {
-            Self::Tuple(tuple) => tuple.len(),
-            Self::Words(words) => words.len(),
-            Self::FlatmapKeys { len, .. } => *len,
-        }
-    }
-
-    fn get(&self, index: usize) -> Option<Term> {
-        match self {
-            Self::Tuple(tuple) => tuple.get(index),
-            Self::Words(words) => words.get(index).copied().map(Term),
-            Self::FlatmapKeys { map, start, len } => {
-                if index >= *len {
-                    return None;
-                }
-                crate::hamt::with_flatmap_arrays(*map, |keys, _| Term(keys[*start + index]))
-            }
-        }
-    }
-
-    fn words(&self) -> Option<&[u64]> {
-        match self {
-            Self::Tuple(tuple) => Some(tuple.words()),
-            Self::Words(words) => Some(words),
-            Self::FlatmapKeys { .. } => None,
-        }
-    }
-}
-
-struct CmpArrayPair<'a> {
-    left: CmpArray<'a>,
-    right: CmpArray<'a>,
-}
-
-enum CmpWork<'a> {
-    Word(u64),
-    Array {
-        pair: CmpArrayPair<'a>,
-        start: usize,
-        exact: bool,
-    },
-}
-
-struct CmpHashmapState {
-    left: crate::hamt::PairIter,
-    right: crate::hamt::PairIter,
-    ap: Option<(Term, Term)>,
-    bp: Option<(Term, Term)>,
-    cmp_res: Ordering,
-    min_key: Option<Term>,
+// Port of erts/emulator/beam/utils.c:1661-1671 (cmp_map_state), OTP-29.1.1.
+struct CmpMapState {
+    rollback: usize,
     was_exact: bool,
-    rollback: usize,
-}
-
-struct CmpFlatmapAtomValuesState {
-    left_map: Term,
-    right_map: Term,
-    start: usize,
-    count: usize,
-    next_index: usize,
-    current_key: Option<Term>,
-    min_key: Option<Term>,
+    atom_keys: u64,
+    ap: u64,
+    bp: u64,
+    min_key: Term,
     cmp_res: Ordering,
-    exact: bool,
-    rollback: usize,
-}
-
-// Map frames are held in a Vec so this large iterator state stays off the hot comparison frame;
-// boxing the hashmap variant would add a second allocation to the existing hashmap path.
-#[allow(clippy::large_enum_variant)]
-enum CmpMapFrame {
-    Hashmap(CmpHashmapState),
-    FlatmapAtomValues(CmpFlatmapAtomValuesState),
 }
 
 enum CmpAction {
@@ -1315,211 +1261,103 @@ enum CmpAction {
 // erts/emulator/beam/utils.c:1688-1701, OTP-29.1.1. Tagged continuation entries and terms share
 // one WSTACK; map iterator frames stay in the separate PSTACK.
 // Port of WSTACK_DECLARE/PSTACK_DECLARE in global.h:493-517, OTP-29.1.1.
-struct CmpStack<'a> {
-    work: WStack<CmpWork<'a>, 16>,
-    map_frames: WStack<CmpMapFrame, 1>,
+struct CmpStack {
+    work: WStack<u64, 16>,
+    b_stack: WStack<u64, 16>,
+    map_frames: WStack<CmpMapState, 1>,
 }
 
-const WORK_OP_MASK: u64 = 0xF;
-const CMP_EXACT_BIT: u64 = 1 << 6;
-const CMP_TERM_OP: u64 = 2;
-const CMP_FLATMAP_VALUES_OP: u64 = 4;
-const CMP_FLATMAP_ATOM_KEYS_OP: u64 = 5;
-const CMP_FLATMAP_ATOM_VALUES_START_OP: u64 = 6;
-const CMP_FLATMAP_ATOM_VALUES_RESULT_OP: u64 = 7;
-const CMP_HASHMAP_PHASE1_KEYS_OP: u64 = 8;
-const CMP_HASHMAP_PHASE1_MIN_KEY_OP: u64 = 9;
-const CMP_HASHMAP_PHASE1_VALUES_OP: u64 = 10;
-const CMP_HASHMAP_PHASE2_KEYS_OP: u64 = 11;
-const CMP_HASHMAP_PHASE2_MIN_LEFT_OP: u64 = 12;
-const CMP_HASHMAP_PHASE2_MIN_RIGHT_OP: u64 = 13;
+const TERM_ARRAY_OP: u64 = 0;
+const SWITCH_EXACT_OFF: u64 = 1;
+const CMP_HASHMAP_PHASE1_KEYS_OP: u64 = 2;
+const CMP_HASHMAP_PHASE1_MIN_KEY_OP: u64 = 3;
+const CMP_HASHMAP_PHASE1_VALUES_OP: u64 = 4;
+const CMP_HASHMAP_PHASE2_KEYS_OP: u64 = 5;
+const CMP_HASHMAP_PHASE2_MIN_LEFT_OP: u64 = 6;
+const CMP_HASHMAP_PHASE2_MIN_RIGHT_OP: u64 = 7;
+const CMP_FLATMAP_ATOM_KEYS_OP: u64 = 8;
+const CMP_FLATMAP_ATOM_VALUES_START_OP: u64 = 9;
+const CMP_FLATMAP_ATOM_VALUES_RESULT_OP: u64 = 10;
+const RECORD_VALUE_PAIR: u64 = 11;
 
-impl<'a> CmpStack<'a> {
+// Port of OP_WORD and OP_ARG_WORD in erts/emulator/beam/utils.c:1688-1706, OTP-29.1.1.
+#[inline(always)]
+fn op_word(operation: u64) -> u64 {
+    operation << 2
+}
+
+#[inline(always)]
+fn op_arg_word(operation: u64, count: usize) -> u64 {
+    op_word((count as u64) << 4 | operation)
+}
+
+impl CmpStack {
     fn new() -> Self {
         Self {
             work: WStack::new(),
+            b_stack: WStack::new(),
             map_frames: WStack::new(),
         }
     }
 
     #[inline]
-    fn hashmap_state(&self) -> &CmpHashmapState {
-        let Some(CmpMapFrame::Hashmap(state)) = self.map_frames.last() else {
-            unreachable!("hashmap state is present");
-        };
-        state
+    fn map_state(&self) -> &CmpMapState {
+        self.map_frames.last().expect("map state is present")
     }
 
     #[inline]
-    fn hashmap_state_mut(&mut self) -> &mut CmpHashmapState {
-        let Some(CmpMapFrame::Hashmap(state)) = self.map_frames.last_mut() else {
-            unreachable!("hashmap state is present");
-        };
-        state
-    }
-
-    #[inline]
-    fn flatmap_atom_values_state(&self) -> &CmpFlatmapAtomValuesState {
-        let Some(CmpMapFrame::FlatmapAtomValues(state)) = self.map_frames.last() else {
-            unreachable!("flatmap atom value state is present");
-        };
-        state
-    }
-
-    #[inline]
-    fn flatmap_atom_values_state_mut(&mut self) -> &mut CmpFlatmapAtomValuesState {
-        let Some(CmpMapFrame::FlatmapAtomValues(state)) = self.map_frames.last_mut() else {
-            unreachable!("flatmap atom value state is present");
-        };
-        state
+    fn map_state_mut(&mut self) -> &mut CmpMapState {
+        self.map_frames.last_mut().expect("map state is present")
     }
 
     #[inline(always)]
-    fn op_word(operation: u64, exact: bool) -> u64 {
-        (operation << WORK_OP_SHIFT) | if exact { CMP_EXACT_BIT } else { 0 }
+    fn push_array(&mut self, left: &[u64], right: &[u64]) {
+        self.work.push_words([
+            right.as_ptr() as u64,
+            left.as_ptr() as u64,
+            op_arg_word(TERM_ARRAY_OP, left.len()),
+        ]);
     }
 
     #[inline(always)]
-    fn push_terms(&mut self, left: Term, right: Term, exact: bool) {
-        self.work.push(CmpWork::Word(right.bits()));
-        self.work.push(CmpWork::Word(left.bits()));
-        self.work
-            .push(CmpWork::Word(Self::op_word(CMP_TERM_OP, exact)));
-    }
-
-    #[inline(always)]
-    fn push_array(&mut self, left: CmpArray<'a>, right: CmpArray<'a>, start: usize, exact: bool) {
-        self.work.push(CmpWork::Array {
-            pair: CmpArrayPair { left, right },
-            start,
-            exact,
-        });
-    }
-
-    #[inline(always)]
-    fn push_flatmap_values(
-        &mut self,
-        left_map: Term,
-        right_map: Term,
-        start: usize,
-        end: usize,
-        exact: bool,
-    ) {
-        self.work.push(CmpWork::Word(right_map.bits()));
-        self.work.push(CmpWork::Word(left_map.bits()));
-        self.work.push(CmpWork::Word(start as u64));
-        self.work.push(CmpWork::Word(end as u64));
-        self.work
-            .push(CmpWork::Word(Self::op_word(CMP_FLATMAP_VALUES_OP, exact)));
-    }
-
-    #[inline(always)]
-    fn push_flatmap_atom_values(
-        &mut self,
-        left_map: Term,
-        right_map: Term,
-        start: usize,
-        remaining: usize,
-        exact: bool,
-    ) {
-        if remaining == 0 {
-            return;
-        }
-        self.work.push(CmpWork::Word(right_map.bits()));
-        self.work.push(CmpWork::Word(left_map.bits()));
-        self.work.push(CmpWork::Word(start as u64));
-        self.work.push(CmpWork::Word(remaining as u64));
-        self.work.push(CmpWork::Word(Self::op_word(
-            CMP_FLATMAP_ATOM_VALUES_START_OP,
-            exact,
-        )));
-    }
-
-    #[inline(always)]
-    fn push_flatmap_atom_keys(
-        &mut self,
-        left_map: Term,
-        right_map: Term,
-        start: usize,
-        count: usize,
-    ) {
-        if count == 0 {
-            return;
-        }
-        self.work.push(CmpWork::Word(right_map.bits()));
-        self.work.push(CmpWork::Word(left_map.bits()));
-        self.work.push(CmpWork::Word(start as u64));
-        self.work.push(CmpWork::Word(count as u64));
-        self.work
-            .push(CmpWork::Word(Self::op_word(CMP_FLATMAP_ATOM_KEYS_OP, true)));
-    }
-
-    #[inline(always)]
-    fn push_map_operation(&mut self, operation: u64, exact: bool) {
-        self.work
-            .push(CmpWork::Word(Self::op_word(operation, exact)));
+    fn push_map_operation(&mut self, word: u64) {
+        self.work.push(word);
         let rollback = self.work.len();
-        match self
-            .map_frames
-            .last_mut()
-            .expect("map work state is present")
-        {
-            CmpMapFrame::Hashmap(state) => {
-                state.rollback = rollback;
-            }
-            CmpMapFrame::FlatmapAtomValues(state) => {
-                state.rollback = rollback;
-            }
-        }
+        self.map_state_mut().rollback = rollback;
     }
 
     // Port of erts/emulator/beam/utils.c:2080-2122 (hashmap compare setup), OTP-29.1.1.
     fn start_hashmap(&mut self, left_map: Term, right_map: Term, exact: bool) -> CmpAction {
-        let mut left = crate::hamt::PairIter::new(left_map);
-        let mut right = crate::hamt::PairIter::new(right_map);
-        let ap = left.next();
-        let bp = right.next();
-        let (Some((left_key, _)), Some((right_key, _))) = (ap, bp) else {
-            return CmpAction::Return(Ordering::Equal);
-        };
-        self.map_frames.push(CmpMapFrame::Hashmap(CmpHashmapState {
-            left,
-            right,
-            ap,
-            bp,
+        hashmap_iterator_init(&mut self.work, left_map);
+        hashmap_iterator_init(&mut self.b_stack, right_map);
+        let ap = hashmap_iterator_next(&mut self.work);
+        let bp = hashmap_iterator_next(&mut self.b_stack);
+        self.map_frames.push(CmpMapState {
+            ap: ap.bits(),
+            bp: bp.bits(),
             cmp_res: Ordering::Equal,
-            min_key: None,
+            min_key: Term::NON_VALUE,
+            atom_keys: 0,
             was_exact: exact,
             rollback: 0,
-        }));
-        self.push_map_operation(CMP_HASHMAP_PHASE1_KEYS_OP, true);
-        CmpAction::Compare(left_key, right_key, true)
+        });
+        self.push_map_operation(op_word(CMP_HASHMAP_PHASE1_KEYS_OP));
+        CmpAction::Compare(crate::hamt::leaf_key(ap), crate::hamt::leaf_key(bp), true)
     }
 
     // Port of erts/emulator/beam/utils.c:1989-2104 (flatmap compare phases), OTP-29.1.1.
-    fn start_flatmap(
-        &mut self,
-        left_map: Term,
-        right_map: Term,
-        exact: bool,
-    ) -> Option<(Term, Term)> {
-        if exact {
-            let len = crate::hamt::len(left_map);
-            if len != 0 {
-                self.push_flatmap_values(left_map, right_map, 0, len, true);
-            }
-            return Some((
-                left_map
-                    .flatmap_keys_tuple()
-                    .expect("left flatmap keys tuple"),
-                right_map
-                    .flatmap_keys_tuple()
-                    .expect("right flatmap keys tuple"),
-            ));
+    fn start_flatmap(&mut self, left_map: Term, right_map: Term, exact: &mut bool) {
+        let len = crate::hamt::len(left_map);
+        if len == 0 {
+            return;
         }
-        crate::hamt::with_flatmap_arrays(left_map, |left_keys, _| {
-            crate::hamt::with_flatmap_arrays(right_map, |right_keys, _| {
-                let len = left_keys.len();
+        if *exact {
+            let (left, right) = eq_map_arrays(left_map, right_map).expect("equal-sized flatmaps");
+            self.push_array(left, right);
+            return;
+        }
+        crate::hamt::with_flatmap_arrays(left_map, |left_keys, left_vals| {
+            crate::hamt::with_flatmap_arrays(right_map, |right_keys, right_vals| {
                 let mut split = 0;
                 while split < len
                     && !(Term(left_keys[split]).as_atom().is_some()
@@ -1538,47 +1376,35 @@ impl<'a> CmpStack<'a> {
                 let atom_count = atom_end - number_end;
 
                 if atom_end < len {
-                    self.push_flatmap_values(left_map, right_map, atom_end, len, exact);
+                    self.push_array(&left_vals[atom_end..], &right_vals[atom_end..]);
                 }
-                self.push_flatmap_atom_values(left_map, right_map, number_end, atom_count, exact);
+                if atom_count != 0 {
+                    self.work.push_words([
+                        right_vals[number_end..].as_ptr() as u64,
+                        left_vals[number_end..].as_ptr() as u64,
+                        left_keys[number_end..].as_ptr() as u64,
+                        op_arg_word(CMP_FLATMAP_ATOM_VALUES_START_OP, atom_count),
+                    ]);
+                }
                 if number_end != 0 {
-                    self.push_flatmap_values(left_map, right_map, 0, number_end, exact);
+                    self.push_array(&left_vals[..number_end], &right_vals[..number_end]);
                 }
 
+                self.work.push(op_word(SWITCH_EXACT_OFF));
+                *exact = true;
                 if atom_end < len {
-                    self.push_array(
-                        CmpArray::FlatmapKeys {
-                            map: left_map,
-                            start: atom_end,
-                            len: len - atom_end,
-                        },
-                        CmpArray::FlatmapKeys {
-                            map: right_map,
-                            start: atom_end,
-                            len: len - atom_end,
-                        },
-                        0,
-                        true,
-                    );
+                    self.push_array(&left_keys[atom_end..], &right_keys[atom_end..]);
                 }
-                self.push_flatmap_atom_keys(left_map, right_map, number_end, atom_count);
+                if atom_count != 0 {
+                    self.work.push_words([
+                        right_keys[number_end..].as_ptr() as u64,
+                        left_keys[number_end..].as_ptr() as u64,
+                        op_arg_word(CMP_FLATMAP_ATOM_KEYS_OP, atom_count),
+                    ]);
+                }
                 if number_end != 0 {
-                    self.push_array(
-                        CmpArray::FlatmapKeys {
-                            map: left_map,
-                            start: 0,
-                            len: number_end,
-                        },
-                        CmpArray::FlatmapKeys {
-                            map: right_map,
-                            start: 0,
-                            len: number_end,
-                        },
-                        0,
-                        true,
-                    );
+                    self.push_array(&left_keys[..number_end], &right_keys[..number_end]);
                 }
-                None
             })
             .expect("right map is a live flatmap")
         })
@@ -1587,55 +1413,56 @@ impl<'a> CmpStack<'a> {
 
     // Port of pop_next and not_equal rollback in utils.c:2493-2745, OTP-29.1.1.
     #[inline(always)]
-    fn resume_result(&mut self, mut result: Ordering) -> CmpAction {
+    fn resume_result(&mut self, mut result: Ordering, mut exact: bool, eq_only: bool) -> CmpAction {
         loop {
             if result != Ordering::Equal {
+                if eq_only {
+                    return CmpAction::Return(result);
+                }
                 let Some(state) = self.map_frames.last() else {
                     return CmpAction::Return(result);
                 };
-                let rollback = match state {
-                    CmpMapFrame::Hashmap(state) => state.rollback,
-                    CmpMapFrame::FlatmapAtomValues(state) => state.rollback,
-                };
-                self.work.truncate(rollback);
+                self.work.truncate(state.rollback);
             }
 
-            let Some(entry) = self.work.pop() else {
+            let Some(word) = self.work.pop() else {
                 return CmpAction::Return(result);
             };
-            let word = match entry {
-                CmpWork::Array { pair, start, exact } => {
-                    let action = self.resume_array(pair, start, exact);
-                    match action {
-                        CmpAction::Compare(left, right, next_exact) => {
-                            return CmpAction::Compare(left, right, next_exact);
-                        }
-                        CmpAction::Return(next_result) => {
-                            result = next_result;
-                            continue;
-                        }
-                    }
-                }
-                CmpWork::Word(word) => word,
-            };
-            let operation = (word >> WORK_OP_SHIFT) & WORK_OP_MASK;
-            let exact = word & CMP_EXACT_BIT != 0;
+            if word & 3 != 0 {
+                return CmpAction::Compare(Term(word), Term(self.pop_word()), exact);
+            }
+            let operation = (word >> 2) & 0xF;
+            let count = (word >> 6) as usize;
             let action = match operation {
-                CMP_TERM_OP => {
+                TERM_ARRAY_OP => self.resume_array(count, exact),
+                SWITCH_EXACT_OFF => {
+                    debug_assert!(exact);
+                    exact = false;
+                    continue;
+                }
+                RECORD_VALUE_PAIR => {
                     let left = Term(self.pop_word());
                     let right = Term(self.pop_word());
                     return CmpAction::Compare(left, right, exact);
                 }
-                CMP_FLATMAP_VALUES_OP => self.resume_flatmap_values(exact),
-                CMP_FLATMAP_ATOM_KEYS_OP => self.resume_flatmap_atom_keys(),
-                CMP_FLATMAP_ATOM_VALUES_START_OP => self.start_flatmap_atom_values(exact),
-                CMP_FLATMAP_ATOM_VALUES_RESULT_OP => self.resume_flatmap_atom_values(result),
+                CMP_FLATMAP_ATOM_KEYS_OP => {
+                    let left = self.pop_word();
+                    let right = self.pop_word();
+                    let (left, right) = eq_array_words(left, right, count);
+                    CmpAction::Return(flatmap_atom_key_cmp(left, right, 0, count))
+                }
+                CMP_FLATMAP_ATOM_VALUES_START_OP => self.start_flatmap_atom_values(count, exact),
+                CMP_FLATMAP_ATOM_VALUES_RESULT_OP => {
+                    self.resume_flatmap_atom_values(count, result, exact)
+                }
                 CMP_HASHMAP_PHASE1_KEYS_OP
                 | CMP_HASHMAP_PHASE1_MIN_KEY_OP
                 | CMP_HASHMAP_PHASE1_VALUES_OP
                 | CMP_HASHMAP_PHASE2_KEYS_OP
                 | CMP_HASHMAP_PHASE2_MIN_LEFT_OP
-                | CMP_HASHMAP_PHASE2_MIN_RIGHT_OP => self.resume_hashmap(operation, result),
+                | CMP_HASHMAP_PHASE2_MIN_RIGHT_OP => {
+                    self.resume_hashmap(operation, result, &mut exact)
+                }
                 _ => unreachable!("invalid comparison work word"),
             };
             match action {
@@ -1648,184 +1475,126 @@ impl<'a> CmpStack<'a> {
     }
 
     fn pop_word(&mut self) -> u64 {
-        match self.work.pop().expect("comparison work word is present") {
-            CmpWork::Word(word) => word,
-            CmpWork::Array { .. } => unreachable!("array continuation is a work entry"),
-        }
+        self.work.pop().expect("comparison work word is present")
     }
 
-    fn resume_array(&mut self, pair: CmpArrayPair<'a>, start: usize, exact: bool) -> CmpAction {
-        let len = pair.left.len();
-        let result = first_cmp_unequal(&pair.left, &pair.right, start);
+    fn resume_array(&mut self, count: usize, exact: bool) -> CmpAction {
+        let left = self.pop_word();
+        let right = self.pop_word();
+        let (left, right) = eq_array_words(left, right, count);
+        let result = first_cmp_words(left, right, 0);
         match result {
             Err(order) => CmpAction::Return(order),
             Ok(None) => CmpAction::Return(Ordering::Equal),
-            Ok(Some((index, left, right))) => {
+            Ok(Some((index, left_term, right_term))) => {
                 let next = index + 1;
-                if next < len {
-                    self.push_array(pair.left, pair.right, next, exact);
+                if next < count {
+                    self.push_array(&left[next..], &right[next..]);
                 }
-                CmpAction::Compare(left, right, exact)
+                CmpAction::Compare(left_term, right_term, exact)
             }
         }
-    }
-
-    fn resume_flatmap_values(&mut self, exact: bool) -> CmpAction {
-        let end = self.pop_word() as usize;
-        let start = self.pop_word() as usize;
-        let left_map = Term(self.pop_word());
-        let right_map = Term(self.pop_word());
-        match first_cmp_flatmap_values(left_map, right_map, start, end, exact, self) {
-            Err(order) => CmpAction::Return(order),
-            Ok(None) => CmpAction::Return(Ordering::Equal),
-            Ok(Some((left, right))) => CmpAction::Compare(left, right, exact),
-        }
-    }
-
-    fn resume_flatmap_atom_keys(&mut self) -> CmpAction {
-        let count = self.pop_word() as usize;
-        let start = self.pop_word() as usize;
-        let left_map = Term(self.pop_word());
-        let right_map = Term(self.pop_word());
-        let order = crate::hamt::with_flatmap_arrays(left_map, |left_keys, _| {
-            crate::hamt::with_flatmap_arrays(right_map, |right_keys, _| {
-                flatmap_atom_key_cmp(left_keys, right_keys, start, count)
-            })
-            .expect("right map is a live flatmap")
-        })
-        .expect("left map is a live flatmap");
-        CmpAction::Return(order)
-    }
-
-    fn start_flatmap_atom_values(&mut self, exact: bool) -> CmpAction {
-        let count = self.pop_word() as usize;
-        let start = self.pop_word() as usize;
-        let left_map = Term(self.pop_word());
-        let right_map = Term(self.pop_word());
-        self.map_frames
-            .push(CmpMapFrame::FlatmapAtomValues(CmpFlatmapAtomValuesState {
-                left_map,
-                right_map,
-                start,
-                count,
-                next_index: start,
-                current_key: None,
-                min_key: None,
-                cmp_res: Ordering::Equal,
-                exact,
-                rollback: 0,
-            }));
-        self.start_next_flatmap_atom_value()
-    }
-
-    fn resume_flatmap_atom_values(&mut self, result: Ordering) -> CmpAction {
-        if result != Ordering::Equal {
-            if !matches!(
-                self.map_frames.last(),
-                Some(CmpMapFrame::FlatmapAtomValues(_))
-            ) {
-                unreachable!("flatmap atom value state is present");
-            }
-            let state = self.flatmap_atom_values_state_mut();
-            state.min_key = state.current_key;
-            state.cmp_res = result;
-        }
-        self.start_next_flatmap_atom_value()
     }
 
     // Port of FLATMAP_ATOM_VALUES in utils.c:2672-2717, OTP-29.1.1.
-    fn start_next_flatmap_atom_value(&mut self) -> CmpAction {
-        let (left_map, right_map, end, mut index, min_key, exact) = {
-            let state = self.flatmap_atom_values_state();
-            (
-                state.left_map,
-                state.right_map,
-                state.start + state.count,
-                state.next_index,
-                state.min_key,
-                state.exact,
-            )
-        };
-        let mut found = None;
-        crate::hamt::with_flatmap_arrays(left_map, |keys, _| {
-            while index < end {
-                let key = Term(keys[index]);
-                let atom = key.as_atom().expect("atom partition contains atoms");
-                let eligible = min_key.is_none_or(|current| {
-                    global_atoms().cmp_atoms(atom, current.as_atom().unwrap()) == Ordering::Less
-                });
-                let current = index;
-                index += 1;
-                if eligible {
-                    found = Some((current, key));
-                    break;
-                }
+    fn start_flatmap_atom_values(&mut self, count: usize, exact: bool) -> CmpAction {
+        let atom_keys = self.pop_word();
+        let ap = self.pop_word();
+        let bp = self.pop_word();
+        self.map_frames.push(CmpMapState {
+            atom_keys,
+            ap,
+            bp,
+            min_key: Term::NON_VALUE,
+            cmp_res: Ordering::Equal,
+            was_exact: exact,
+            rollback: 0,
+        });
+        self.start_next_flatmap_atom_value(count, exact)
+    }
+
+    fn resume_flatmap_atom_values(
+        &mut self,
+        count: usize,
+        result: Ordering,
+        exact: bool,
+    ) -> CmpAction {
+        let state = self.map_state_mut();
+        if result != Ordering::Equal {
+            state.min_key = Term(read_size_word(state.atom_keys as *const u64));
+            state.cmp_res = result;
+        }
+        state.atom_keys += 8;
+        self.start_next_flatmap_atom_value(count, exact)
+    }
+
+    // Port of FLATMAP_ATOM_VALUES in utils.c:2672-2717, OTP-29.1.1.
+    fn start_next_flatmap_atom_value(&mut self, count: usize, exact: bool) -> CmpAction {
+        let state = self.map_state_mut();
+        for remaining in (0..count).rev() {
+            let key = Term(read_size_word(state.atom_keys as *const u64));
+            let left = state.ap;
+            let right = state.bp;
+            state.ap += 8;
+            state.bp += 8;
+            if state.min_key.is_non_value()
+                || node_order(key.as_atom().unwrap(), state.min_key.as_atom().unwrap())
+                    == Ordering::Less
+            {
+                let left = Term(read_size_word(left as *const u64));
+                let right = Term(read_size_word(right as *const u64));
+                self.push_map_operation(op_arg_word(CMP_FLATMAP_ATOM_VALUES_RESULT_OP, remaining));
+                return CmpAction::Compare(left, right, exact);
             }
-        })
-        .expect("left map is a live flatmap");
-        let Some((value_index, key)) = found else {
-            let Some(CmpMapFrame::FlatmapAtomValues(state)) = self.map_frames.pop() else {
-                unreachable!("flatmap atom value state is present");
-            };
-            return CmpAction::Return(state.cmp_res);
-        };
-        let (left_value, right_value) =
-            crate::hamt::with_flatmap_arrays(left_map, |_, left_values| {
-                crate::hamt::with_flatmap_arrays(right_map, |_, right_values| {
-                    (
-                        Term(left_values[value_index]),
-                        Term(right_values[value_index]),
-                    )
-                })
-                .expect("right map is a live flatmap")
-            })
-            .expect("left map is a live flatmap");
-        let state = self.flatmap_atom_values_state_mut();
-        state.next_index = index;
-        state.current_key = Some(key);
-        self.push_map_operation(CMP_FLATMAP_ATOM_VALUES_RESULT_OP, exact);
-        CmpAction::Compare(left_value, right_value, exact)
+            state.atom_keys += 8;
+        }
+        let state = self
+            .map_frames
+            .pop()
+            .expect("flatmap comparison state is present");
+        CmpAction::Return(state.cmp_res)
     }
 
     // Port of the HASHMAP_PHASE1/2 operations in utils.c:2511-2665, OTP-29.1.1.
-    fn resume_hashmap(&mut self, operation: u64, result: Ordering) -> CmpAction {
+    fn resume_hashmap(&mut self, operation: u64, result: Ordering, exact: &mut bool) -> CmpAction {
         match operation {
             CMP_HASHMAP_PHASE1_KEYS_OP => {
                 if result != Ordering::Equal {
-                    let state = self.hashmap_state();
+                    let state = self.map_state();
                     let hash_order = hashmap_key_hash_order(
-                        state.ap.map(|pair| pair.0),
-                        state.bp.map(|pair| pair.0),
+                        Some(crate::hamt::leaf_key(Term(state.ap))),
+                        Some(crate::hamt::leaf_key(Term(state.bp))),
                     );
                     let side = if hash_order == Ordering::Equal {
                         result
                     } else {
                         hash_order
                     };
-                    let state = self.hashmap_state_mut();
                     if side == Ordering::Less {
-                        state.min_key = state.ap.map(|pair| pair.0);
+                        let ap = hashmap_iterator_next(&mut self.work);
+                        let state = self.map_state_mut();
+                        state.min_key = crate::hamt::leaf_key(Term(state.ap));
                         state.cmp_res = Ordering::Less;
-                        state.ap = state.left.next();
+                        state.ap = ap.bits();
                     } else {
-                        state.min_key = state.bp.map(|pair| pair.0);
+                        let bp = hashmap_iterator_next(&mut self.b_stack);
+                        let state = self.map_state_mut();
+                        state.min_key = crate::hamt::leaf_key(Term(state.bp));
                         state.cmp_res = Ordering::Greater;
-                        state.bp = state.right.next();
+                        state.bp = bp.bits();
                     }
-                    self.start_hashmap_phase2()
+                    self.start_hashmap_phase2(exact)
                 } else {
-                    let state = self.hashmap_state();
-                    let candidate = (state.cmp_res != Ordering::Equal)
-                        .then_some(state.min_key)
-                        .flatten();
+                    let state = self.map_state();
+                    let min_key = state.min_key;
                     let was_exact = state.was_exact;
-                    if let Some(min_key) = candidate {
+                    if state.cmp_res != Ordering::Equal {
                         let ap_key = self.hashmap_current_left_key();
-                        self.push_map_operation(CMP_HASHMAP_PHASE1_MIN_KEY_OP, true);
+                        self.push_map_operation(op_word(CMP_HASHMAP_PHASE1_MIN_KEY_OP));
                         CmpAction::Compare(ap_key, min_key, true)
                     } else {
                         let (left_value, right_value) = self.hashmap_current_values();
-                        self.push_map_operation(CMP_HASHMAP_PHASE1_VALUES_OP, was_exact);
+                        self.push_map_operation(op_word(CMP_HASHMAP_PHASE1_VALUES_OP));
                         CmpAction::Compare(left_value, right_value, was_exact)
                     }
                 }
@@ -1833,230 +1602,134 @@ impl<'a> CmpStack<'a> {
             CMP_HASHMAP_PHASE1_MIN_KEY_OP => {
                 if result == Ordering::Less {
                     let (left_value, right_value) = self.hashmap_current_values();
-                    let was_exact = self.hashmap_was_exact();
-                    self.push_map_operation(CMP_HASHMAP_PHASE1_VALUES_OP, was_exact);
+                    let was_exact = self.map_state().was_exact;
+                    self.push_map_operation(op_word(CMP_HASHMAP_PHASE1_VALUES_OP));
                     CmpAction::Compare(left_value, right_value, was_exact)
                 } else {
-                    self.advance_hashmap_phase1()
+                    self.advance_hashmap_phase1(exact)
                 }
             }
             CMP_HASHMAP_PHASE1_VALUES_OP => {
                 if result != Ordering::Equal {
                     let left_key = self.hashmap_current_left_key();
-                    let state = self.hashmap_state_mut();
+                    let state = self.map_state_mut();
                     state.cmp_res = result;
-                    state.min_key = Some(left_key);
+                    state.min_key = left_key;
                 }
-                let state = self.hashmap_state_mut();
-                state.ap = state.left.next();
-                state.bp = state.right.next();
-                self.start_hashmap_phase1()
+                self.advance_hashmap_phase1(exact)
             }
             CMP_HASHMAP_PHASE2_KEYS_OP => {
                 if result == Ordering::Equal {
-                    let state = self.hashmap_state_mut();
-                    state.ap = state.left.next();
-                    state.bp = state.right.next();
-                    self.start_hashmap_phase2()
+                    let ap = hashmap_iterator_next(&mut self.work);
+                    let bp = hashmap_iterator_next(&mut self.b_stack);
+                    let state = self.map_state_mut();
+                    state.ap = ap.bits();
+                    state.bp = bp.bits();
+                    self.start_hashmap_phase2(exact)
                 } else {
-                    self.hashmap_phase2_next(result)
+                    self.hashmap_phase2_next(result, exact)
                 }
             }
             CMP_HASHMAP_PHASE2_MIN_LEFT_OP => {
                 if result == Ordering::Less {
                     let left_key = self.hashmap_current_left_key();
-                    let state = self.hashmap_state_mut();
+                    let state = self.map_state_mut();
                     state.cmp_res = Ordering::Less;
-                    state.min_key = Some(left_key);
+                    state.min_key = left_key;
                 }
-                let state = self.hashmap_state_mut();
-                state.ap = state.left.next();
-                self.start_hashmap_phase2()
+                let ap = hashmap_iterator_next(&mut self.work);
+                self.map_state_mut().ap = ap.bits();
+                self.start_hashmap_phase2(exact)
             }
             CMP_HASHMAP_PHASE2_MIN_RIGHT_OP => {
                 if result == Ordering::Less {
                     let right_key = self.hashmap_current_right_key();
-                    let state = self.hashmap_state_mut();
+                    let state = self.map_state_mut();
                     state.cmp_res = Ordering::Greater;
-                    state.min_key = Some(right_key);
+                    state.min_key = right_key;
                 }
-                let state = self.hashmap_state_mut();
-                state.bp = state.right.next();
-                self.start_hashmap_phase2()
+                let bp = hashmap_iterator_next(&mut self.b_stack);
+                self.map_state_mut().bp = bp.bits();
+                self.start_hashmap_phase2(exact)
             }
             _ => unreachable!("invalid hashmap comparison operation"),
         }
     }
 
     fn hashmap_current_left_key(&self) -> Term {
-        let Some(pair) = self.hashmap_state().ap else {
-            unreachable!("left hashmap entry is present");
-        };
-        pair.0
+        crate::hamt::leaf_key(Term(self.map_state().ap))
     }
 
     fn hashmap_current_right_key(&self) -> Term {
-        let Some(pair) = self.hashmap_state().bp else {
-            unreachable!("right hashmap entry is present");
-        };
-        pair.0
+        crate::hamt::leaf_key(Term(self.map_state().bp))
     }
 
     fn hashmap_current_values(&self) -> (Term, Term) {
-        let Some((left, right)) = self.hashmap_state().ap.zip(self.hashmap_state().bp) else {
-            unreachable!("both hashmap entries are present");
-        };
+        let state = self.map_state();
+        let left = crate::hashmap_leaf_pair(Term(state.ap)).expect("live left HAMT leaf");
+        let right = crate::hashmap_leaf_pair(Term(state.bp)).expect("live right HAMT leaf");
         (left.1, right.1)
     }
 
-    fn hashmap_was_exact(&self) -> bool {
-        self.hashmap_state().was_exact
-    }
-
     #[inline(always)]
-    fn start_hashmap_phase1(&mut self) -> CmpAction {
-        let state = self.hashmap_state();
-        let (left_key, right_key) = match (state.ap, state.bp) {
-            (Some(left), Some(right)) => (left.0, right.0),
-            (None, None) => {
-                let order = state.cmp_res;
-                let Some(CmpMapFrame::Hashmap(_)) = self.map_frames.pop() else {
-                    unreachable!("hashmap state is present");
-                };
-                return CmpAction::Return(order);
-            }
-            _ => unreachable!("hashmap iterators advance together in phase one"),
-        };
-        self.push_map_operation(CMP_HASHMAP_PHASE1_KEYS_OP, true);
-        CmpAction::Compare(left_key, right_key, true)
-    }
-
-    #[inline(always)]
-    fn advance_hashmap_phase1(&mut self) -> CmpAction {
-        let state = self.hashmap_state_mut();
-        state.ap = state.left.next();
-        state.bp = state.right.next();
-        self.start_hashmap_phase1()
-    }
-
-    fn start_hashmap_phase2(&mut self) -> CmpAction {
-        let pair = self.hashmap_state().ap.zip(self.hashmap_state().bp);
-        if let Some((left, right)) = pair {
-            self.push_map_operation(CMP_HASHMAP_PHASE2_KEYS_OP, true);
-            CmpAction::Compare(left.0, right.0, true)
-        } else {
-            self.hashmap_phase2_next(Ordering::Equal)
-        }
-    }
-
-    fn hashmap_phase2_next(&mut self, key_order: Ordering) -> CmpAction {
-        let (left_pair, right_pair, min_key) = {
-            let state = self.hashmap_state();
-            (state.ap, state.bp, state.min_key)
-        };
-        if left_pair.is_none() && right_pair.is_none() {
-            let Some(CmpMapFrame::Hashmap(state)) = self.map_frames.pop() else {
-                unreachable!("hashmap state is present");
-            };
+    fn advance_hashmap_phase1(&mut self, exact: &mut bool) -> CmpAction {
+        let ap = hashmap_iterator_next(&mut self.work);
+        let bp = hashmap_iterator_next(&mut self.b_stack);
+        if ap.is_non_value() {
+            debug_assert!(bp.is_non_value());
+            let state = self
+                .map_frames
+                .pop()
+                .expect("hashmap comparison state is present");
+            *exact = state.was_exact;
             return CmpAction::Return(state.cmp_res);
         }
-        let hash_order =
-            hashmap_key_hash_order(left_pair.map(|pair| pair.0), right_pair.map(|pair| pair.0));
+        let state = self.map_state_mut();
+        state.ap = ap.bits();
+        state.bp = bp.bits();
+        self.push_map_operation(op_word(CMP_HASHMAP_PHASE1_KEYS_OP));
+        CmpAction::Compare(crate::hamt::leaf_key(ap), crate::hamt::leaf_key(bp), true)
+    }
+
+    fn start_hashmap_phase2(&mut self, exact: &mut bool) -> CmpAction {
+        let state = self.map_state();
+        let (ap, bp) = (Term(state.ap), Term(state.bp));
+        if !ap.is_non_value() && !bp.is_non_value() {
+            self.push_map_operation(op_word(CMP_HASHMAP_PHASE2_KEYS_OP));
+            CmpAction::Compare(crate::hamt::leaf_key(ap), crate::hamt::leaf_key(bp), true)
+        } else {
+            self.hashmap_phase2_next(Ordering::Equal, exact)
+        }
+    }
+
+    fn hashmap_phase2_next(&mut self, key_order: Ordering, exact: &mut bool) -> CmpAction {
+        let state = self.map_state();
+        let (ap, bp, min_key) = (Term(state.ap), Term(state.bp), state.min_key);
+        if ap.is_non_value() && bp.is_non_value() {
+            let state = self
+                .map_frames
+                .pop()
+                .expect("hashmap comparison state is present");
+            *exact = state.was_exact;
+            return CmpAction::Return(state.cmp_res);
+        }
+        let hash_order = hashmap_key_hash_order(
+            (!ap.is_non_value()).then(|| crate::hamt::leaf_key(ap)),
+            (!bp.is_non_value()).then(|| crate::hamt::leaf_key(bp)),
+        );
         let side = if hash_order == Ordering::Equal {
-            match (left_pair, right_pair) {
-                (Some(_), Some(_)) => key_order,
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (None, None) => unreachable!(),
-            }
+            key_order
         } else {
             hash_order
         };
         if side == Ordering::Less {
-            let (Some((left_key, _)), Some(min_key)) = (left_pair, min_key) else {
-                unreachable!("left key and minimum key are present");
-            };
-            self.push_map_operation(CMP_HASHMAP_PHASE2_MIN_LEFT_OP, true);
-            CmpAction::Compare(left_key, min_key, true)
+            self.push_map_operation(op_word(CMP_HASHMAP_PHASE2_MIN_LEFT_OP));
+            CmpAction::Compare(crate::hamt::leaf_key(ap), min_key, true)
         } else {
-            let (Some((right_key, _)), Some(min_key)) = (right_pair, min_key) else {
-                unreachable!("right key and minimum key are present");
-            };
-            self.push_map_operation(CMP_HASHMAP_PHASE2_MIN_RIGHT_OP, true);
-            CmpAction::Compare(right_key, min_key, true)
+            self.push_map_operation(op_word(CMP_HASHMAP_PHASE2_MIN_RIGHT_OP));
+            CmpAction::Compare(crate::hamt::leaf_key(bp), min_key, true)
         }
     }
-}
-
-// Port of erts/emulator/beam/utils.c:2468-2486 (TERM_ARRAY_OP), OTP-29.1.1.
-fn first_cmp_unequal(
-    left: &CmpArray<'_>,
-    right: &CmpArray<'_>,
-    start: usize,
-) -> Result<Option<(usize, Term, Term)>, Ordering> {
-    if let (
-        CmpArray::FlatmapKeys {
-            map: left_map,
-            start: left_start,
-            len: left_len,
-        },
-        CmpArray::FlatmapKeys {
-            map: right_map,
-            start: right_start,
-            len: right_len,
-        },
-    ) = (left, right)
-    {
-        debug_assert_eq!(left_len, right_len);
-        return crate::hamt::with_flatmap_arrays(*left_map, |left_keys, _| {
-            crate::hamt::with_flatmap_arrays(*right_map, |right_keys, _| {
-                first_cmp_words(
-                    &left_keys[*left_start..*left_start + *left_len],
-                    &right_keys[*right_start..*right_start + *right_len],
-                    start,
-                )
-            })
-            .expect("right map is a live flatmap")
-        })
-        .expect("left map is a live flatmap");
-    }
-    first_cmp_words_from_arrays(left, right, start)
-}
-
-#[inline]
-fn first_cmp_words_from_arrays(
-    left: &CmpArray<'_>,
-    right: &CmpArray<'_>,
-    start: usize,
-) -> Result<Option<(usize, Term, Term)>, Ordering> {
-    if let (Some(left), Some(right)) = (left.words(), right.words()) {
-        return first_cmp_words(left, right, start);
-    }
-    for index in start..left.len() {
-        let a = left.get(index).expect("array index is in range");
-        let b = right
-            .get(index)
-            .expect("equal-length array index is in range");
-        if a == b {
-            continue;
-        }
-        if let (Some(a), Some(b)) = (a.as_small(), b.as_small()) {
-            let order = a.cmp(&b);
-            if order != Ordering::Equal {
-                return Err(order);
-            }
-            continue;
-        }
-        if let (Some(a), Some(b)) = (a.as_atom(), b.as_atom()) {
-            let order = global_atoms().cmp_atoms(a, b);
-            if order != Ordering::Equal {
-                return Err(order);
-            }
-            continue;
-        }
-        return Ok(Some((index, a, b)));
-    }
-    Ok(None)
 }
 
 // Port of the direct pointer walk in utils.c:2468-2486 (TERM_ARRAY_OP), OTP-29.1.1.
@@ -2092,37 +1765,6 @@ fn first_cmp_words(
         return Ok(Some((index, a, b)));
     }
     Ok(None)
-}
-
-// Port of the flatmap value-array continuation in erts_cmp_compound
-// (erts/emulator/beam/utils.c:2046-2066), OTP-29.1.1.
-fn first_cmp_flatmap_values(
-    left_map: Term,
-    right_map: Term,
-    start: usize,
-    end: usize,
-    exact: bool,
-    pending: &mut CmpStack<'_>,
-) -> Result<Option<(Term, Term)>, Ordering> {
-    let result = crate::hamt::with_flatmap_arrays(left_map, |_, left_values| {
-        crate::hamt::with_flatmap_arrays(right_map, |_, right_values| {
-            first_cmp_unequal(
-                &CmpArray::Words(&left_values[..end]),
-                &CmpArray::Words(&right_values[..end]),
-                start,
-            )
-        })
-        .expect("right map is a live flatmap")
-    })
-    .expect("left map is a live flatmap")?;
-    let Some((index, left_term, right_term)) = result else {
-        return Ok(None);
-    };
-    let next = index + 1;
-    if next < end {
-        pending.push_flatmap_values(left_map, right_map, next, end, exact);
-    }
-    Ok(Some((left_term, right_term)))
 }
 
 // Port of erts/emulator/beam/utils.c:1536-1625 (compare_flatmap_atom_keys), OTP-29.1.1.
@@ -2317,85 +1959,11 @@ fn exact_eq_mixed_map_layouts(left: Term, right: Term) -> Option<Vec<(Term, Term
     let mut values = Vec::with_capacity(crate::hamt::len(left));
     for (key, value) in crate::hamt::PairIter::new(left) {
         let (_, right_value) = crate::hamt::PairIter::new(right)
-            .find(|(right_key, _)| cmp_impl(key, *right_key, true) == Ordering::Equal)?;
+            .find(|(right_key, _)| cmp_compound(key, *right_key, true, true) == Ordering::Equal)?;
         values.push((value, right_value));
     }
     Some(values)
 }
-
-// Port of erts/emulator/beam/utils.c:1125-1523 (eq), OTP-29.1.1. Array continuation entries
-// share one WSTACK with tagged terms; hashmap iterators remain on their separate PSTACK.
-struct EqHashmapIterPair {
-    left: crate::hamt::PairIter,
-    right: crate::hamt::PairIter,
-}
-
-struct EqStack<'a> {
-    work: WStack<EqWork<'a>, 16>,
-    // PSTACK of one entry in erts: a hashmap comparison is rare and walks a whole HAMT.
-    hashmaps: WStack<EqHashmapIterPair, 1>,
-}
-
-enum EqWork<'a> {
-    Word(u64),
-    Array(EqArrayCont<'a>),
-}
-
-/// Where the elements of a `term_array` come from; this is the safe tagged equivalent of erts'
-/// `aa+1|TAG_PRIMARY_HEADER` continuation word and its two following stack words.
-#[derive(Clone, Copy)]
-enum EqArrayCont<'a> {
-    Slices {
-        left: &'a [u64],
-        right: &'a [u64],
-        start: usize,
-    },
-    FlatmapValues {
-        left: Term,
-        right: Term,
-        start: usize,
-    },
-}
-
-impl<'a> EqStack<'a> {
-    #[inline(always)]
-    fn new() -> Self {
-        Self {
-            work: WStack::new(),
-            hashmaps: WStack::new(),
-        }
-    }
-
-    #[inline(always)]
-    fn push_terms(&mut self, left: Term, right: Term) {
-        self.work.push(EqWork::Word(right.bits()));
-        self.work.push(EqWork::Word(left.bits()));
-    }
-
-    #[inline(always)]
-    fn push_array(&mut self, continuation: EqArrayCont<'a>) {
-        self.work.push(EqWork::Array(continuation));
-    }
-
-    #[inline(always)]
-    fn push_hashmap(&mut self, left: Term, right: Term) {
-        let index = self.hashmaps.len();
-        self.hashmaps.push(EqHashmapIterPair {
-            left: crate::hamt::PairIter::new(left),
-            right: crate::hamt::PairIter::new(right),
-        });
-        self.push_hashmap_index(index);
-    }
-
-    #[inline(always)]
-    fn push_hashmap_index(&mut self, index: usize) {
-        self.work.push(EqWork::Word(index as u64));
-        self.work.push(EqWork::Word(eq_hashmap_op()));
-    }
-}
-
-const WORK_OP_SHIFT: u32 = 2;
-const EQ_HASHMAP_OP: u64 = 3;
 
 // Port of `primary_tag` and boxed-header dispatch in utils.c:1133-1190,
 // OTP-29.1.1. Matching the peer header here avoids classifying both terms.
@@ -2432,17 +2000,6 @@ fn eq_compound_kind(a: Term, b: Term) -> Option<TermKind> {
     }
 }
 
-// Port of the operation words tagged as TAG_PRIMARY_HEADER in utils.c:1488-1510.
-#[inline(always)]
-const fn eq_hashmap_op() -> u64 {
-    EQ_HASHMAP_OP << WORK_OP_SHIFT
-}
-
-#[inline(always)]
-const fn is_work_op(word: u64) -> bool {
-    word & 3 == 0
-}
-
 /// What `term_array:` of `eq` decided about a pair of equally long arrays.
 enum EqScan {
     /// Every element is the same word: `goto pop_next`.
@@ -2453,15 +2010,13 @@ enum EqScan {
     Next(Term, Term),
 }
 
-// Port of erts/emulator/beam/utils.c:1488-1523 (eq, label term_array), OTP-29.1.1.
-// `left` and `right` are the whole arrays of `owner_left` and `owner_right`; the scan starts at
-// `start`.
+// Port of erts/emulator/beam/utils.c:1488-1509 (eq, label term_array), OTP-29.1.1.
 #[inline(always)]
-fn eq_term_array(left: &[u64], right: &[u64], start: usize, mut push: impl FnMut(usize)) -> EqScan {
+fn eq_term_array(left: &[u64], right: &[u64], pending: &mut WordStack<'_>) -> EqScan {
     debug_assert_eq!(left.len(), right.len());
-    let Some((offset, (&x, &y))) = left[start..]
+    let Some((offset, (&x, &y))) = left
         .iter()
-        .zip(right[start..].iter())
+        .zip(right)
         .enumerate()
         .find(|(_, (x, y))| x != y)
     else {
@@ -2471,9 +2026,14 @@ fn eq_term_array(left: &[u64], right: &[u64], start: usize, mut push: impl FnMut
     if both_immed(x, y) {
         return EqScan::NotEqual;
     }
-    let next = start + offset + 1;
+    let next = offset + 1;
     if next < left.len() {
-        push(next);
+        // A word-aligned address has TAG_PRIMARY_HEADER, so pop_next recognizes the array.
+        pending.push3(
+            (left.len() - next) as u64,
+            right.as_ptr().wrapping_add(next) as u64,
+            left.as_ptr().wrapping_add(next) as u64,
+        );
     }
     EqScan::Next(x, y)
 }
@@ -2481,7 +2041,8 @@ fn eq_term_array(left: &[u64], right: &[u64], start: usize, mut push: impl FnMut
 /// Port of erts/emulator/beam/utils.c:1125-1530 (eq), OTP-29.1.1.
 #[inline(never)]
 fn eq(a: Term, b: Term) -> bool {
-    let mut pending = EqStack::new();
+    let mut default = WStackDefault::new();
+    let mut pending = WordStack::declare(&mut default);
     let (mut a, mut b) = (a, b);
     // `tailrecur:` compares first; `tailrecur_ne:` is the top of the inner loop.
     let mut unequal = a != b;
@@ -2502,7 +2063,7 @@ fn eq(a: Term, b: Term) -> bool {
                             // SAFETY: the caller keeps both list cells live and stable.
                             let (bh, bt) = unsafe { b.cons_ref().unwrap() };
                             if ah != bh {
-                                pending.push_terms(at, bt);
+                                pending.push2(bt.bits(), at.bits());
                                 a = ah;
                                 b = bh;
                                 continue 'ne;
@@ -2532,13 +2093,7 @@ fn eq(a: Term, b: Term) -> bool {
                     }
                     // SAFETY: both tuple payloads remain live and stable.
                     let (av, bv) = unsafe { (a.tuple_ref().unwrap(), b.tuple_ref().unwrap()) };
-                    match eq_term_array(av.words(), bv.words(), 0, |start| {
-                        pending.push_array(EqArrayCont::Slices {
-                            left: av.words(),
-                            right: bv.words(),
-                            start,
-                        })
-                    }) {
+                    match eq_term_array(av.words(), bv.words(), &mut pending) {
                         EqScan::Equal => break 'ne,
                         EqScan::NotEqual => return false,
                         EqScan::Next(x, y) => {
@@ -2573,48 +2128,32 @@ fn eq(a: Term, b: Term) -> bool {
                         }
                     }
                     TermKind::Map => {
-                        let len = crate::hamt::len(a);
-                        if len != crate::hamt::len(b) {
-                            return false;
-                        }
-                        if a.is_hashmap() != b.is_hashmap() {
+                        if (a.is_flatmap() && b.is_hashmap_head())
+                            || (a.is_hashmap_head() && b.is_flatmap())
+                        {
+                            if crate::hamt::len(a) != crate::hamt::len(b) {
+                                return false;
+                            }
                             let Some(values) = exact_eq_mixed_map_layouts(a, b) else {
                                 return false;
                             };
                             for (left_value, right_value) in values {
-                                pending.push_terms(left_value, right_value);
+                                pending.push2(right_value.bits(), left_value.bits());
                             }
                             break 'ne;
                         }
-                        if a.is_hashmap() {
-                            pending.push_hashmap(a, b);
-                            break 'ne;
+                        let Some((left, right)) = eq_map_arrays(a, b) else {
+                            return false;
+                        };
+                        match eq_term_array(left, right, &mut pending) {
+                            EqScan::Equal => break 'ne,
+                            EqScan::NotEqual => return false,
+                            EqScan::Next(x, y) => {
+                                a = x;
+                                b = y;
+                                continue 'ne;
+                            }
                         }
-                        // Port of utils.c:1452-1463: a flatmap is the array of its key tuple
-                        // followed by its values.
-                        let left_keys = a.flatmap_keys_tuple().expect("left map is a live flatmap");
-                        let right_keys =
-                            b.flatmap_keys_tuple().expect("right map is a live flatmap");
-                        if len != 0 {
-                            // SAFETY: both maps remain live and stable.
-                            let (left, right) =
-                                unsafe { (a.flatmap_ref().unwrap(), b.flatmap_ref().unwrap()) };
-                            let (_, left_values) = left.arrays();
-                            let (_, right_values) = right.arrays();
-                            pending.push_array(EqArrayCont::FlatmapValues {
-                                left: a,
-                                right: b,
-                                start: 0,
-                            });
-                            debug_assert_eq!(left_values.len(), right_values.len());
-                        }
-                        a = left_keys;
-                        b = right_keys;
-                        // Equal keys tuples (shared by maps of one shape) cost nothing.
-                        if a == b {
-                            break 'ne;
-                        }
-                        continue 'ne;
                     }
                     TermKind::Record => {
                         // SAFETY: both record definitions and instances remain live.
@@ -2635,7 +2174,8 @@ fn eq(a: Term, b: Term) -> bool {
                             {
                                 return false;
                             }
-                            pending.push_terms(av.value(ai).unwrap(), bv.value(bi).unwrap());
+                            pending
+                                .push2(bv.value(bi).unwrap().bits(), av.value(ai).unwrap().bits());
                         }
                     }
                     TermKind::Fun => {
@@ -2659,13 +2199,7 @@ fn eq(a: Term, b: Term) -> bool {
                                 {
                                     return false;
                                 }
-                                match eq_term_array(af, bf, 0, |start| {
-                                    pending.push_array(EqArrayCont::Slices {
-                                        left: af,
-                                        right: bf,
-                                        start,
-                                    })
-                                }) {
+                                match eq_term_array(af, bf, &mut pending) {
                                     EqScan::Equal => {}
                                     EqScan::NotEqual => return false,
                                     EqScan::Next(x, y) => {
@@ -2697,37 +2231,14 @@ fn eq(a: Term, b: Term) -> bool {
         }
         // `pop_next:`
         loop {
-            let Some(entry) = pending.work.pop() else {
+            let Some(word) = pending.pop() else {
                 return true;
             };
-            if let EqWork::Array(continuation) = entry {
-                let result = match continuation {
-                    EqArrayCont::Slices { left, right, start } => {
-                        eq_term_array(left, right, start, |next| {
-                            pending.push_array(EqArrayCont::Slices {
-                                left,
-                                right,
-                                start: next,
-                            })
-                        })
-                    }
-                    EqArrayCont::FlatmapValues { left, right, start } => {
-                        crate::hamt::with_flatmap_arrays(left, |_, left_values| {
-                            crate::hamt::with_flatmap_arrays(right, |_, right_values| {
-                                eq_term_array(left_values, right_values, start, |next| {
-                                    pending.push_array(EqArrayCont::FlatmapValues {
-                                        left,
-                                        right,
-                                        start: next,
-                                    })
-                                })
-                            })
-                            .expect("right map is a live flatmap")
-                        })
-                        .expect("left map is a live flatmap")
-                    }
-                };
-                match result {
+            if word & 3 == 0 {
+                let right = pending.pop_word();
+                let count = pending.pop_word() as usize;
+                let (left, right) = eq_array_words(word, right, count);
+                match eq_term_array(left, right, &mut pending) {
                     EqScan::Equal => continue,
                     EqScan::NotEqual => return false,
                     EqScan::Next(x, y) => {
@@ -2736,48 +2247,13 @@ fn eq(a: Term, b: Term) -> bool {
                         break;
                     }
                 }
-            }
-            let EqWork::Word(word) = entry else {
-                unreachable!("array continuation was handled above")
-            };
-            if !is_work_op(word) {
+            } else {
                 a = Term(word);
-                let EqWork::Word(right) = pending.work.pop().expect("term pair is complete") else {
-                    unreachable!("term pair consists of words")
-                };
-                b = Term(right);
+                b = Term(pending.pop_word());
                 if a == b {
                     continue;
                 }
                 break;
-            }
-            match word >> WORK_OP_SHIFT {
-                EQ_HASHMAP_OP => {
-                    let EqWork::Word(index) = pending
-                        .work
-                        .pop()
-                        .expect("hashmap iterator handle is present")
-                    else {
-                        unreachable!("hashmap iterator handle is a word")
-                    };
-                    let index = index as usize;
-                    let (left_pair, right_pair) = {
-                        let iterators = &mut pending.hashmaps[index];
-                        (iterators.left.next(), iterators.right.next())
-                    };
-                    match (left_pair, right_pair) {
-                        (None, None) => {
-                            pending.hashmaps.truncate(index);
-                        }
-                        (Some((left_key, left_value)), Some((right_key, right_value))) => {
-                            pending.push_hashmap_index(index);
-                            pending.push_terms(left_value, right_value);
-                            pending.push_terms(left_key, right_key);
-                        }
-                        _ => return false,
-                    }
-                }
-                _ => unreachable!("invalid equality work word"),
             }
         }
         unequal = true;
@@ -2785,18 +2261,18 @@ fn eq(a: Term, b: Term) -> bool {
 }
 /// Erlang `==` for implemented types.
 pub fn loose_eq(a: Term, b: Term) -> bool {
-    cmp_impl(a, b, false) == Ordering::Equal
+    a == b || cmp_compound(a, b, false, true) == Ordering::Equal
 }
 
 #[cfg(test)]
 mod hashmap_oracle_tests {
-    use super::{cmp_impl, hashmap_key_hash_order};
+    use super::{cmp_compound, hashmap_key_hash_order};
     use crate::{Term, TermBuilder, VecHeap};
     use std::cmp::Ordering;
     use std::process::Command;
 
     fn old_cmp_map_key(left: Term, right: Term) -> Ordering {
-        cmp_impl(left, right, true)
+        cmp_compound(left, right, true, false)
     }
 
     // Test-only copy of the main-branch hashmap loop, retained as a small regression oracle.
@@ -2816,7 +2292,7 @@ mod hashmap_oracle_tests {
             let is_new_minimum =
                 min_key.is_none_or(|current| old_cmp_map_key(left_key, current) == Ordering::Less);
             if is_new_minimum {
-                let j = cmp_impl(left_value, right_value, exact);
+                let j = cmp_compound(left_value, right_value, exact, false);
                 if j != Ordering::Equal {
                     min_key = Some(left_key);
                     cmp_res = j;
@@ -2891,6 +2367,7 @@ mod hashmap_oracle_tests {
 
     #[test]
     fn minimum_size_mixed_hamt_matches_main_and_erl() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
         let expression = r#"F=fun(I)->case I rem 6 of 0->I+100000; 1->I+0.5; 2->{I}; 3->[I]; 4->binary:copy(<<I:32>>); 5->-I-1 end end, P=[{F((I*37+4*977) rem 5000),I*3-4}||I<-lists:seq(0,30)], M=maps:from_list([{1,17},{1.0,19}]++P), M2=maps:put(1.0,4,M), M3=maps:remove(1.0,maps:put(2.0,4,M)), C=fun(A,B)->if A<B->0; A>B->2; true->1 end end, io:format("~B ~B~n",[C(M,M2),C(M,M3)]),halt()."#;
         let output = Command::new("erl")
             .args(["-noshell", "-eval", expression])
@@ -2940,7 +2417,7 @@ mod hashmap_oracle_tests {
             (changed_key, Ordering::Less),
         ] {
             let old = old_main_hashmap_cmp(map, right, false);
-            let new = cmp_impl(map, right, false);
+            let new = cmp_compound(map, right, false, false);
             similar_asserts::assert_eq!(old, expected);
             similar_asserts::assert_eq!(new, expected);
         }

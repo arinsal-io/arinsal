@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 
 use arinsal_sched::{ErtsThrPrgrLaterOp, Scheduler};
 
-use crate::Process;
+use crate::{Process, beam_ranges::Range};
 
 // SAFETY: erts treats `ErtsCodeBarrier` as a plain C struct. The later-op node is enqueued
 // only while the code-modification permission (or the NIF load) serializes reuse of the same
@@ -63,7 +63,8 @@ impl Drop for RetireOp {
 /// The mutable `Range*` array of one code index (`r[code_ix].modules`).
 // Port of erts/emulator/beam/beam_ranges.c (`struct ranges`), OTP-29.1.1.
 pub(crate) struct CodeRanges {
-    entries: UnsafeCell<Vec<crate::beam_ranges::Range>>,
+    entries: UnsafeCell<Vec<Range>>,
+    mid: AtomicPtr<Range>,
 }
 
 impl CodeRanges {
@@ -71,11 +72,12 @@ impl CodeRanges {
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
             entries: UnsafeCell::new(Vec::with_capacity(capacity)),
+            mid: AtomicPtr::new(std::ptr::null_mut()),
         }
     }
 
     /// Borrows the active array for a lock-free range lookup.
-    pub(crate) fn with<R>(&self, read: impl FnOnce(&[crate::beam_ranges::Range]) -> R) -> R {
+    pub(crate) fn with<R>(&self, read: impl FnOnce(&[Range]) -> R) -> R {
         // SAFETY: active-index readers only borrow this array. Structural writes target the
         // inactive staging index; when active and staging coincide, code loading is single-
         // threaded boot work. Purge changes only each range's atomic end.
@@ -83,13 +85,46 @@ impl CodeRanges {
     }
 
     /// Mutates the staging array while code modification owns its staging permission.
-    pub(crate) fn with_staging_mut<R>(
-        &self,
-        change: impl FnOnce(&mut Vec<crate::beam_ranges::Range>) -> R,
-    ) -> R {
+    pub(crate) fn with_staging_mut<R>(&self, change: impl FnOnce(&mut Vec<Range>) -> R) -> R {
         // SAFETY: CodeIndexes calls this only while holding code modification permission; the
         // staging index has no readers. The active/staging-equal startup path is single-threaded.
         change(unsafe { &mut *self.entries.get() })
+    }
+
+    /// Set the cached search start before the sorted staging array becomes active.
+    // Port of erts/emulator/beam/beam_ranges.c:169-174 (erts_end_staging_ranges), OTP-29.1.1.
+    pub(crate) fn set_midpoint(&self) {
+        self.with(|entries| {
+            let mid = entries.as_ptr().wrapping_add(entries.len() / 2);
+            self.mid.store(mid.cast_mut(), Ordering::Relaxed);
+        });
+    }
+
+    /// Find a PC in the sorted module array using its last successful midpoint.
+    // Port of erts/emulator/beam/beam_ranges.c:307-327 (find_range), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn find_range(&self, pc: usize) -> Option<&Range> {
+        // SAFETY: this is the published array borrowed under the same contract as `with`.
+        // Its midpoint is initialized before publication and only updated with hits in this array.
+        unsafe {
+            let entries = &*self.entries.get();
+            let mut low = entries.as_ptr();
+            let mut high = low.add(entries.len());
+            let mut mid = self.mid.load(Ordering::Relaxed).cast_const();
+            while low < high {
+                let range = &*mid;
+                if pc < range.start() {
+                    high = mid;
+                } else if pc >= range.end() {
+                    low = mid.add(1);
+                } else {
+                    self.mid.store(mid.cast_mut(), Ordering::Relaxed);
+                    return Some(range);
+                }
+                mid = low.add(high.offset_from_unsigned(low) / 2);
+            }
+        }
+        None
     }
 }
 
@@ -387,6 +422,37 @@ pub(crate) fn code_header_functions<'a>(hdr: usize) -> &'a [usize] {
         let functions = (&raw const (*header).functions).cast::<usize>();
         std::slice::from_raw_parts(functions, (*header).num_functions as usize + 1)
     }
+}
+
+/// Find the CodeInfo interval containing `pc` and return its MFA and function index.
+// Port of erts/emulator/beam/beam_ranges.c:258-278 (erts_lookup_function_info), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn lookup_function(
+    hdr: usize,
+    pc: usize,
+) -> Option<(*const arinsal_term::ErtsCodeMfa, usize)> {
+    // SAFETY: `hdr` is a live module image from `find_range`. The function array has
+    // `num_functions` entries followed by its end sentinel, so both `mid` and `mid + 1`
+    // stay within that allocation for every interval visited by the search.
+    unsafe {
+        let header = hdr as *const BeamCodeHeader;
+        let functions = (&raw const (*header).functions).cast::<usize>();
+        let mut low = functions;
+        let mut high = functions.add((*header).num_functions as usize);
+        while low < high {
+            let mid = low.add(high.offset_from_unsigned(low) / 2);
+            let info = *mid;
+            if pc < info {
+                high = mid;
+            } else if pc < *mid.add(1) {
+                let mfa = &raw const (*(info as *const arinsal_term::ErtsCodeInfo)).mfa;
+                return Some((mfa, mid.offset_from_unsigned(functions)));
+            } else {
+                low = mid.add(1);
+            }
+        }
+    }
+    None
 }
 
 /// `hdr->line_table`: the address of the `BeamCodeLineTab`, or 0.

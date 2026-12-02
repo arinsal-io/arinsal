@@ -123,11 +123,19 @@ pub extern "C" fn beam_catches_cons(cp: usize, cdr: u32, cdrpp: *mut *mut usize)
 fn beam_catches_car(i: u32) -> usize {
     let pool = raw::active_pool(&BCCIX);
     if i >= pool.tabsize.load(Relaxed) {
-        crate::natives::node::erts_exit_dump(&format!(
-            "beam_catches_delmod: index {i:#x} is out of range"
-        ));
+        catch_index_out_of_range(i);
     }
     raw::cp(pool.beam_catches.load(Relaxed), i)
+}
+
+// Port of the out-of-range erts_exit call in erts/emulator/beam/beam_catches.c:151,
+// OTP-29.1.1. Build the diagnostic after entering the fatal path.
+#[cold]
+#[inline(never)]
+fn catch_index_out_of_range(i: u32) -> ! {
+    crate::natives::node::erts_exit_dump(&format!(
+        "beam_catches_delmod: index {i:#x} is out of range"
+    ));
 }
 
 /// Moves a purged module's catch list to the free list of `code_ix`.
@@ -138,9 +146,7 @@ pub(crate) fn beam_catches_delmod(head: u32, code_start: usize, code_bytes: usiz
     let mut i = head;
     while i != BEAM_CATCHES_NIL {
         if i >= pool.tabsize.load(Relaxed) {
-            crate::natives::node::erts_exit_dump(&format!(
-                "beam_catches_delmod: index {i:#x} is out of range"
-            ));
+            catch_index_out_of_range(i);
         }
         let catch_addr = raw::cp(table, i);
         if !(code_start..code_start + code_bytes).contains(&catch_addr) {

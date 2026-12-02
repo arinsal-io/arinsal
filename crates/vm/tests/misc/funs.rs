@@ -3,7 +3,8 @@
 use arinsal_difftest::{CallResult, CompareMode, RefErl, Vm as _, compare, pretty};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::Term;
-use arinsal_vm::{Vm, VmError};
+use arinsal_vm::VmError;
+use similar_asserts::assert_eq;
 
 #[test]
 fn closures_and_dynamic_calls_match_otp() {

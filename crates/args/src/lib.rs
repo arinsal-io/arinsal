@@ -382,6 +382,8 @@ pub struct EmulatorFlags {
     pub modified_timing_level: Option<u8>,
     /// `+hms`.
     pub min_heap_size: Option<u64>,
+    /// Initial process dictionary size requested by `+hpds`.
+    pub initial_process_dictionary_size: Option<u32>,
     /// `+hmbs`.
     pub min_binary_heap_size: Option<u64>,
     /// `+zdbbl` in kilobytes.
@@ -1620,6 +1622,17 @@ fn parse_emulator_flag(
                 out.min_binary_heap_size = Some(words as u64);
             }
         }
+        "+hpds" => {
+            // Port of erts/emulator/beam/erl_init.c (erl_start -hpds), OTP-29.1.1.
+            let v = require_plus_value(args, i, token, &mut consumed)?;
+            let size = c_atoi(&v);
+            if size <= 0 {
+                return Err(ArgsError::ErlDiagnostic(format!(
+                    "bad initial process dictionary size {v}"
+                )));
+            }
+            out.initial_process_dictionary_size = Some(size as u32);
+        }
         "+zdbbl" => {
             let v = value(true, &mut consumed)?.unwrap();
             // Port of erts/emulator/beam/erl_init.c:2376 (erl_start -zdbbl), OTP-29.1.1.
@@ -1862,9 +1875,9 @@ fn split_emulator_flag(token: &str) -> (&str, Option<&str>) {
         }
     }
     const PREFIXES: &[&str] = &[
-        "+SDPcpu", "+SDcpu", "+SDio", "+Spool", "+zhft", "+zdbbl", "+hmbs", "+hms", "+Dibpl",
-        "+JDdump", "+D", "+T", "+s", "+h", "+M", "+JP", "+fn", "+pc", "+pa", "+SP", "+S", "+P",
-        "+Q", "+t", "+C", "+c",
+        "+SDPcpu", "+SDcpu", "+SDio", "+Spool", "+zhft", "+zdbbl", "+hmbs", "+hms", "+hpds",
+        "+Dibpl", "+JDdump", "+D", "+T", "+s", "+h", "+M", "+JP", "+fn", "+pc", "+pa", "+SP", "+S",
+        "+P", "+Q", "+t", "+C", "+c",
     ];
     for prefix in PREFIXES {
         if let Some(rest) = token.strip_prefix(prefix) {
@@ -1910,7 +1923,6 @@ fn ignored_kind(name: &str) -> Option<bool> {
         "+zosrl",
         "+zhft",
         "+h",
-        "+hpds",
         "+hmax",
         "+hmaxk",
         "+hmaxel",

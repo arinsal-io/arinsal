@@ -8,7 +8,8 @@ const SOURCE: &str = r#"
          tail_delete/0, tail_delete_in_fun/0, catree_update_counter/0,
          insert_list_trap_cursor/0, overwrite_memory/0, overwrite_binary_refc/0,
          overwrite_readers/0, delete_race_badarg/0, named_rename_race/0,
-         named_insert_continuation/0, ordered_counter_resize_memory/0]).
+         named_insert_continuation/0, ordered_counter_resize_memory/0,
+         fixed_set_reinsert/0]).
 
 sample_terms() ->
     [{"abc", abc, 42, -7, 1.5, <<1,2,3>>, [a|b], {nested, {deep, [1,2,3]}}},
@@ -296,6 +297,29 @@ overwrite_memory_case(Type, Extra) ->
     {Type, Extra, [Empty, First, EqualSizeOverwrite, FailedInsertNew, DifferentSize],
      ets:info(T, size), ets:lookup(T, key)}.
 
+fixed_set_reinsert() ->
+    [fixed_set_reinsert_case(Options) || Options <-
+       [[], [compressed], [{write_concurrency, true}]]].
+
+fixed_set_reinsert_case(Options) ->
+    T = ets:new(t, [set, public | Options]),
+    true = ets:insert(T, [{key, one}, {other, b}]),
+    Initial = ets:info(T, memory),
+    true = ets:safe_fixtable(T, true),
+    true = ets:delete(T, key),
+    Deleted = ets:info(T, memory),
+    true = ets:insert(T, {key, two}),
+    Revived = ets:info(T, memory),
+    true = ets:delete(T, key),
+    DeletedAgain = ets:info(T, memory),
+    Rows = lists:duplicate(32768, {other, b}),
+    true = ets:insert(T, [{key, three} | Rows]),
+    RevivedFromList = ets:info(T, memory),
+    true = ets:safe_fixtable(T, false),
+    {[M - Initial || M <- [Deleted, Revived, DeletedAgain, RevivedFromList,
+                           ets:info(T, memory)]],
+     ets:info(T, size), ets:lookup(T, key)}.
+
 overwrite_binary_refc() ->
     [overwrite_binary_refc_case([]),
      overwrite_binary_refc_case([compressed])].
@@ -413,6 +437,11 @@ fn same_size_and_resized_overwrites_match_otp_29() {
     assert_same_with_default_schedulers("overwrite_memory");
     assert_same_with_default_schedulers("overwrite_binary_refc");
     assert_same_with_default_schedulers("overwrite_readers");
+}
+
+#[test]
+fn fixed_set_reinsertion_accounting_matches_otp_29() {
+    assert_same_with_default_schedulers("fixed_set_reinsert");
 }
 
 fn assert_same(function: &str) {

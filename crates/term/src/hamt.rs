@@ -1,5 +1,9 @@
 //! Read-only HAMT traversal and the shared term-level bulk constructor.
+// Port of erts/emulator/beam/erl_map.c, OTP-29.1.1.
+use crate::raw::{hashmap_iterator_init, hashmap_iterator_next};
+use crate::stack::WStack;
 use crate::{HeapAlloc, MAP, Term, TermKind, internal_hash};
+use arinsal_alloc::typed::ErtsAlcType;
 use smallvec::SmallVec;
 use std::mem::MaybeUninit;
 
@@ -97,51 +101,21 @@ pub(crate) fn child_range(header: u64, words: usize) -> std::ops::Range<usize> {
 pub(crate) struct PairIter {
     map: Term,
     flat_index: usize,
-    // Port of the sentinel/index/node words in hashmap_iterator_init/next,
-    // erts/emulator/beam/erl_map.c:2320-2376, OTP-29.1.1.
-    nodes: SmallVec<[u64; 16]>,
-    mode: PairIterMode,
+    nodes: WStack<u64, 16>,
 }
-// OTP's release THE_NON_VALUE is TAG_PRIMARY_HEADER (zero).
-const PAIR_ITER_END: u64 = 0;
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PairIterMode {
-    Pairs,
-    RootChildren,
-}
+
 impl PairIter {
     // Port of erts/emulator/beam/erl_map.c:2320-2410, OTP-29.1.1.
     pub(crate) fn new(map: Term) -> Self {
         let mut result = Self {
             map,
             flat_index: 0,
-            nodes: SmallVec::new(),
-            mode: PairIterMode::Pairs,
+            nodes: WStack::new(),
         };
         if map.is_hashmap() {
-            result.push_root(map);
+            hashmap_iterator_init(&mut result.nodes, map);
         }
         result
-    }
-    fn root_children(map: Term) -> Self {
-        let mut result = Self {
-            map,
-            flat_index: 0,
-            nodes: SmallVec::new(),
-            mode: PairIterMode::RootChildren,
-        };
-        result.push_root(map);
-        result
-    }
-    fn push_root(&mut self, node: Term) {
-        let header = node.header().unwrap();
-        let first = iterator_child_start(header);
-        self.nodes.push(PAIR_ITER_END);
-        self.push_frame(node, first - 1);
-    }
-    fn push_frame(&mut self, node: Term, index: usize) {
-        self.nodes.push(index as u64);
-        self.nodes.push(node.bits());
     }
 }
 
@@ -160,7 +134,7 @@ impl Iterator for PairIter {
     type Item = (Term, Term);
     // Port of erts/emulator/beam/erl_map.c:2337-2376 (hashmap_iterator_next), OTP-29.1.1.
     fn next(&mut self) -> Option<Self::Item> {
-        if !self.map.is_hashmap() && self.mode == PairIterMode::Pairs {
+        if !self.map.is_hashmap() {
             let index = self.flat_index;
             let pair = with_flatmap_arrays(self.map, |keys, values| {
                 (index < keys.len()).then(|| (Term(keys[index]), Term(values[index])))
@@ -169,46 +143,10 @@ impl Iterator for PairIter {
             self.flat_index += 1;
             return Some(pair);
         }
-        loop {
-            let node_word = *self.nodes.last()?;
-            if node_word == PAIR_ITER_END {
-                return None;
-            }
-            let index_slot = self.nodes.len() - 2;
-            let node = Term(node_word);
-            let index = self.nodes[index_slot] as usize;
-            let header = node.header().unwrap();
-            // SAFETY: node is a live HAMT branch or collision tuple.
-            let ptr = unsafe { node.raw_ptr() };
-            // SAFETY: the node header describes all initialized child slots.
-            let end = unsafe { boxed_object_words(header, ptr) };
-            let next = index + 1;
-            if next >= end {
-                self.nodes.truncate(index_slot);
-                continue;
-            }
-            self.nodes[index_slot] = next as u64;
-            // SAFETY: next is an initialized child slot below end.
-            let child = Term(unsafe { *ptr.add(next) });
-            if self.mode == PairIterMode::RootChildren && node == self.map {
-                return Some((child, Term::NIL));
-            }
-            if child.bits() & 3 == 1 {
-                // SAFETY: HAMT leaves are two-word cons cells.
-                return unsafe { child.cons_ref() };
-            }
-            let child_header = child.header().unwrap();
-            self.push_frame(child, iterator_child_start(child_header) - 1);
+        if self.nodes.is_empty() {
+            return None;
         }
-    }
-}
-
-#[inline]
-fn iterator_child_start(header: u64) -> usize {
-    if header & 63 == MAP {
-        child_range(header, 0).start
-    } else {
-        1
+        crate::hashmap_leaf_pair(hashmap_iterator_next(&mut self.nodes))
     }
 }
 
@@ -246,8 +184,9 @@ pub fn hashmap_node_children(node: Term) -> Option<Vec<Term>> {
         return None;
     }
     Some(
-        PairIter::root_children(node)
-            .map(|(child, _)| child)
+        crate::MapNodeChildren::new(node)
+            .expect("validated HAMT node or collision tuple")
+            .rev()
             .collect(),
     )
 }
@@ -322,8 +261,9 @@ pub(crate) fn maskval(v: u64, level: usize) -> u64 {
 fn alloc_words<'a, T, H: HeapAlloc + ?Sized>(
     heap: &mut H,
     words: usize,
+    extra: usize,
 ) -> (&'a mut [T], *mut u64) {
-    let ptr = heap.alloc_halloc(words);
+    let ptr = heap.alloc_halloc_with_extra(words, extra);
     const {
         assert!(std::mem::size_of::<T>() == 8);
         assert!(std::mem::align_of::<T>() == 8);
@@ -339,8 +279,9 @@ fn alloc_words<'a, T, H: HeapAlloc + ?Sized>(
 fn produce<'a, H: HeapAlloc + ?Sized>(
     heap: &mut H,
     words: usize,
+    extra: usize,
 ) -> (&'a mut [MaybeUninit<u64>], *mut u64) {
-    alloc_words(heap, words)
+    alloc_words(heap, words, extra)
 }
 
 /// `HAlloc` `words` machine words and view them as `Eterm` slots.
@@ -352,12 +293,12 @@ pub fn alloc_terms<'a, H: HeapAlloc + ?Sized>(
     heap: &mut H,
     words: usize,
 ) -> (&'a mut [Term], *mut u64) {
-    alloc_words(heap, words)
+    alloc_words(heap, words, 0)
 }
 
 /// Allocate one node holding exactly `words`.
-pub(crate) fn produce_words<H: HeapAlloc + ?Sized>(heap: &mut H, words: &[u64]) -> Term {
-    let (slice, ptr) = produce(heap, words.len());
+fn produce_words<H: HeapAlloc + ?Sized>(heap: &mut H, words: &[u64], extra: usize) -> Term {
+    let (slice, ptr) = produce(heap, words.len(), extra);
     for (slot, word) in slice.iter_mut().zip(words) {
         slot.write(*word);
     }
@@ -381,10 +322,10 @@ pub fn hashmap_key_hash(key: Term) -> u64 {
 pub fn hashmap_leaves<H: HeapAlloc + ?Sized>(
     pairs: impl ExactSizeIterator<Item = (Term, Term)>,
     heap: &mut H,
-) -> Vec<HxNode> {
+) -> crate::raw::HxNodeArray {
     let n = pairs.len();
-    let (slice, ptr) = produce(heap, 2 * n);
-    let mut hxns = Vec::with_capacity(n);
+    let (slice, ptr) = produce(heap, 2 * n, 0);
+    let mut hxns = crate::raw::HxNodeArray::new(n, ErtsAlcType::TMP);
     for (i, (key, value)) in pairs.enumerate() {
         let hx = hashmap_key_hash(key);
         slice[2 * i].write(key.bits());
@@ -409,8 +350,8 @@ pub fn hashmap_leaves_hashed<H: HeapAlloc + ?Sized>(
     heap: &mut H,
 ) -> crate::raw::HxNodeArray {
     let n = entries.len();
-    let (slice, ptr) = produce(heap, 2 * n);
-    let mut hxns = crate::raw::HxNodeArray::new(n, arinsal_alloc::typed::ErtsAlcType::MAP_TRAP);
+    let (slice, ptr) = produce(heap, 2 * n, 0);
+    let mut hxns = crate::raw::HxNodeArray::new(n, ErtsAlcType::MAP_TRAP);
     for (i, &(hx, key, value)) in entries.iter().enumerate() {
         slice[2 * i].write(key.bits());
         slice[2 * i + 1].write(value.bits());
@@ -504,8 +445,12 @@ pub fn hashmap_from_unsorted_array_with_random<H: HeapAlloc + ?Sized>(
     Some(produce_words(
         heap,
         &[head_bitmap_header(1 << slot), 1, hxns[0].val.bits()],
+        0,
     ))
 }
+
+// Port of erts/emulator/beam/erl_map.c:112 (HALLOC_EXTRA), OTP-29.1.1.
+const HALLOC_EXTRA: usize = 200;
 
 // Port of erts/emulator/beam/erl_map.c:857-911 (hashmap_from_sorted_unique_array), OTP-29.1.1.
 fn hashmap_from_sorted_unique_array<H: HeapAlloc + ?Sized>(
@@ -522,7 +467,7 @@ fn hashmap_from_sorted_unique_array<H: HeapAlloc + ?Sized>(
                 jx += 1;
             }
             let n_colliders = jx - ix;
-            let (words, ptr) = produce(heap, 1 + n_colliders);
+            let (words, ptr) = produce(heap, 1 + n_colliders, HALLOC_EXTRA);
             words[0].write((n_colliders as u64) << 6);
             for (word, node) in words[1..].iter_mut().zip(&hxns[ix..jx]) {
                 word.write(node.val.bits());
@@ -551,7 +496,11 @@ fn collision_chain<H: HeapAlloc + ?Sized>(
 ) -> Term {
     let mut dc = HAMT_MAX_LEVEL - 1;
     while dc > stop {
-        res = produce_words(heap, &[node_bitmap_header(1 << maskval(v, dc)), res.bits()]);
+        res = produce_words(
+            heap,
+            &[node_bitmap_header(1 << maskval(v, dc)), res.bits()],
+            HALLOC_EXTRA,
+        );
         dc -= 1;
     }
     res
@@ -567,7 +516,8 @@ fn stack_node<H: HeapAlloc + ?Sized>(
     heap: &mut H,
 ) -> Term {
     let word_count = header.len() + sz;
-    let (words, ptr) = produce(heap, word_count);
+    let extra = if header.len() == 1 { HALLOC_EXTRA } else { 0 };
+    let (words, ptr) = produce(heap, word_count, extra);
     for (word, value) in words.iter_mut().zip(header) {
         word.write(*value);
     }
@@ -594,6 +544,7 @@ fn hashmap_from_chunked_array<H: HeapAlloc + ?Sized>(
         return produce_words(
             heap,
             &[head_bitmap_header(1 << slot), size as u64, res.bits()],
+            0,
         );
     }
 

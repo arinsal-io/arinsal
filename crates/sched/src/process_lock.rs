@@ -119,6 +119,7 @@ impl<'p, T: Task> ProcLocksHeld<'p, T> {
 
     /// `erts_proc_unlock(p, locks)`: every held lock in one operation on the lock word.
     // Port of erts/emulator/beam/erl_process_lock.h:735-822 (erts_proc_unlock__), OTP-29.1.1.
+    #[inline]
     fn unlock(&mut self, locks: ErtsProcLocks) {
         let mut held = 0;
         if locks & ERTS_PROC_LOCK_TRACE != 0 {
@@ -228,7 +229,7 @@ impl<T: Task> Scheduler<T> {
         let task = held.main.as_mut().expect("MAIN held").task_mut();
         pause_receive_timer(task);
         let btm = held.btm.as_mut().expect("BTM held");
-        crate::erts_get_scheduler_data::<T, _>(|esdp| self.inner.pause_bif_timers(esdp, &p, btm))
+        crate::erts_get_scheduler_data::<T, _>(|esdp| self.inner.pause_bif_timers(esdp, btm))
             .expect("suspend runs on a scheduler thread");
         activate_monitor(task);
         held.unlock(keep);
@@ -423,65 +424,123 @@ pub fn erts_pid2proc_opt<T: Task, R>(
     flags: u32,
     body: impl FnOnce(Option<&mut T>, &ProcRef<T>, ErtsProcLocks) -> R,
 ) -> Result<R, Pid2ProcError> {
+    pid2proc_opt(
+        esdp,
+        Some(c_p),
+        c_p_have_locks,
+        pid,
+        pid_need_locks,
+        flags,
+        |proc, held, locks| body(held.main.as_mut().map(|cell| cell.task_mut()), proc, locks),
+    )
+}
+
+/// Look up a BIF timer receiver with BTM locked and retain its process reference.
+// Port of erts/emulator/beam/erl_process_lock.c (erts_pid2proc_opt:
+// ERTS_PROC_LOCK_BTM, ERTS_P2P_FLG_INC_REFC), OTP-29.1.1.
+pub(crate) fn pid2proc_btm<T: Task, R>(
+    esdp: &ErtsSchedulerData<T>,
+    c_p: Option<&ProcRef<T>>,
+    pid: Pid,
+    body: impl FnOnce(ProcRef<T>, &mut ProcBtm<T>) -> R,
+) -> Result<R, Pid2ProcError> {
+    let c_p_locks = if c_p.is_some() {
+        ERTS_PROC_LOCK_MAIN
+    } else {
+        0
+    };
+    pid2proc_opt(
+        esdp,
+        c_p,
+        c_p_locks,
+        pid,
+        ERTS_PROC_LOCK_BTM,
+        0,
+        |proc, held, _| body(proc.clone(), held.btm.as_mut().expect("BTM held")),
+    )
+}
+
+// Port of erts/emulator/beam/erl_process_lock.c (erts_pid2proc_opt), OTP-29.1.1.
+fn pid2proc_opt<T: Task, R>(
+    esdp: &ErtsSchedulerData<T>,
+    c_p: Option<&ProcRef<T>>,
+    c_p_have_locks: ErtsProcLocks,
+    pid: Pid,
+    pid_need_locks: ErtsProcLocks,
+    flags: u32,
+    body: impl FnOnce(&ProcRef<T>, &mut ProcLocksHeld<'_, T>, ErtsProcLocks) -> R,
+) -> Result<R, Pid2ProcError> {
     // `erts_proc_lc_might_unlock`: the caller must hold the locks safelock can release.
     #[cfg(debug_assertions)]
     if c_p_have_locks & ERTS_PROC_LOCK_MAIN != 0 {
-        assert!(c_p.cell.is_owned(), "c_p MAIN must be held by this thread");
+        assert!(
+            c_p.is_some_and(|p| p.cell.is_owned()),
+            "c_p MAIN must be held by this thread"
+        );
     }
     #[cfg(debug_assertions)]
     if c_p_have_locks & ERTS_PROC_LOCK_STATUS != 0 {
         assert!(
-            c_p.status.is_owned(),
+            c_p.is_some_and(|p| p.status.is_owned()),
             "c_p STATUS must be held by this thread"
         );
     }
     assert_eq!(pid_need_locks & ERTS_PROC_LOCKS_ALL, pid_need_locks);
-    let need_locks = pid_need_locks;
-    if c_p.pid() == pid {
+    let self_proc = c_p.filter(|p| p.pid() == pid);
+    let need_locks = if let Some(c_p) = self_proc {
         if flags & ERTS_P2P_FLG_ALLOW_OTHER_X == 0 && erts_proc_is_exiting(c_p) {
             return Err(Pid2ProcError::NoProcess);
         }
-        let need_locks = need_locks & !c_p_have_locks;
-        let mut held = ProcLocksHeld::new(c_p);
-        held.lock(need_locks);
-        let task = held.main.as_mut().map(|cell| cell.task_mut());
-        let result = body(task, c_p, c_p_have_locks | need_locks);
-        held.unlock(need_locks);
-        return Ok(result);
-    }
-    // erts_ptab_pix2intptr_ddrb + `proc->common.id != pid`: the reference keeps the
-    // struct while the locks are waited for (erts_proc_inc_refc around proc_safelock).
-    let proc: ProcRef<T> = esdp
-        .run_queue
-        .table
-        .lookup(pid)
-        .ok_or(Pid2ProcError::NoProcess)?;
-    let mut held = ProcLocksHeld::new(&proc);
-    // Try a quick trylock to grab all the locks we need.
-    if !held.try_lock(need_locks) {
-        if flags & ERTS_P2P_FLG_TRY_LOCK != 0 {
-            return Err(Pid2ProcError::Busy);
+        let need_locks = pid_need_locks & !c_p_have_locks;
+        if need_locks == 0 {
+            return Ok(body(c_p, &mut ProcLocksHeld::new(c_p), c_p_have_locks));
         }
-        let have = (c_p_have_locks != 0).then_some(&**c_p);
-        proc_safelock(have, c_p_have_locks, &mut held, need_locks);
-    }
-    let gone = if flags & ERTS_P2P_FLG_ALLOW_OTHER_X == 0 {
-        erts_proc_is_exiting(&proc)
+        need_locks
     } else {
-        // `proc != erts_ptab_pix2intptr_nob(&erts_proc, pix)`.
-        esdp.run_queue
-            .table
-            .with_live(pid, |live| !std::ptr::eq::<Process<T>>(&**live, &*proc))
-            .unwrap_or(true)
+        pid_need_locks
     };
-    if gone {
+    let table = &esdp.run_queue.table;
+    let lock_and_use = |proc: &ProcRef<T>| {
+        let mut held = ProcLocksHeld::new(proc);
+        // Try a quick trylock to grab all the locks we need.
+        if !held.try_lock(need_locks) {
+            if flags & ERTS_P2P_FLG_TRY_LOCK != 0 {
+                return Err(Pid2ProcError::Busy);
+            }
+            let have = c_p.filter(|_| c_p_have_locks != 0).map(|p| &**p);
+            proc_safelock(have, c_p_have_locks, &mut held, need_locks);
+        }
+        let gone = if flags & ERTS_P2P_FLG_ALLOW_OTHER_X == 0 {
+            erts_proc_is_exiting(proc)
+        } else {
+            // `proc != erts_ptab_pix2intptr_nob(&erts_proc, pix)`.
+            table
+                .with_live(pid, |live| !std::ptr::eq::<Process<T>>(&**live, &**proc))
+                .unwrap_or(true)
+        };
+        let result = if gone {
+            Err(Pid2ProcError::NoProcess)
+        } else {
+            let locks = need_locks
+                | if self_proc.is_some() {
+                    c_p_have_locks
+                } else {
+                    0
+                };
+            Ok(body(proc, &mut held, locks))
+        };
         held.unlock(need_locks);
-        return Err(Pid2ProcError::NoProcess);
+        result
+    };
+    if esdp.worker.is_some() {
+        table
+            .with_live_managed(pid, lock_and_use)
+            .ok_or(Pid2ProcError::NoProcess)?
+    } else {
+        // A counted reference replaces the unmanaged thread-progress delay while waiting.
+        let proc = table.lookup(pid).ok_or(Pid2ProcError::NoProcess)?;
+        lock_and_use(&proc)
     }
-    let task = held.main.as_mut().map(|cell| cell.task_mut());
-    let result = body(task, &proc, need_locks);
-    held.unlock(need_locks);
-    Ok(result)
 }
 
 impl<T: Task> RunCtx<'_, T> {

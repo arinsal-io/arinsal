@@ -77,6 +77,8 @@ impl ErtsAlcType {
     pub const HEAP: Self = Self::named("HEAP");
     /// Process old heap (`ERTS_ALC_T_OLD_HEAP`).
     pub const OLD_HEAP: Self = Self::named("OLD_HEAP");
+    /// Process dictionary (`ERTS_ALC_T_PROC_DICT`).
+    pub const PROC_DICT: Self = Self::named("PROC_DICT");
     /// Heap fragments (`ERTS_ALC_T_HEAP_FRAG`).
     pub const HEAP_FRAG: Self = Self::named("HEAP_FRAG");
     /// Reference counted binaries (`ERTS_ALC_T_BINARY`).

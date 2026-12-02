@@ -128,10 +128,10 @@ pub use node_table::{
 };
 pub use node_table::{node_tab_delete_delay, set_node_tab_delete_delay};
 pub use ops::{
-    cmp, cmp_exact, exact_eq, exact_eq_after_word_mismatch, flat_size, integer_magnitude_cmp,
-    loose_eq, size_object, size_object_litopt, size_object_preserving_sharing,
-    size_object_preserving_sharing_after, size_shared, small_add, small_mul, small_sub,
-    term_contains,
+    cmp, cmp_compound, cmp_exact, exact_eq, exact_eq_after_word_mismatch, flat_size,
+    integer_magnitude_cmp, loose_eq, size_object, size_object_litopt,
+    size_object_preserving_sharing, size_object_preserving_sharing_after, size_shared, small_add,
+    small_mul, small_sub, term_contains,
 };
 pub use owned::{from_owned, to_owned};
 pub use process_heap::{ProcessHeapCursor, ProcessHeapHandle};

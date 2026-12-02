@@ -540,6 +540,7 @@ fn lazy_stacktraces_match_otp_at_handler_and_rethrow() {
     let source = r#"
 -module(vm_exc_lazy).
 -export([caught/2, catch_expr/2, rethrow/2, limited/3, nested/0,
+         traced_stacktrace/2,
          after_nested/1, after_nested_badarg/0, after_nested_clause/0,
          after_nested_explicit/0]).
 caught(Class, Depth) ->
@@ -558,6 +559,16 @@ limited(Limit, Class, Depth) ->
     Old = erlang:system_flag(backtrace_depth, Limit),
     try caught(Class, Depth)
     after erlang:system_flag(backtrace_depth, Old)
+    end.
+traced_stacktrace(Class, Depth) ->
+    Tracer = spawn(fun() -> receive after infinity -> ok end end),
+    1 = erlang:trace_pattern({vm_exc_lazy, even, 2}, [{'_', [], [{exception_trace}]}], [local]),
+    1 = erlang:trace(self(), true, [call, return_to, {tracer, Tracer}]),
+    try caught(Class, Depth)
+    after
+        erlang:trace(self(), false, [call, return_to]),
+        erlang:trace_pattern({vm_exc_lazy, even, 2}, false, [local]),
+        exit(Tracer, kill)
     end.
 nested() ->
     try
@@ -617,7 +628,7 @@ trigger(exit) -> erlang:exit(mark).
     for class in ["throw", "error", "exit"] {
         for depth in [0, 1, 2, 4, 10] {
             let args = [OwnedTerm::Atom(class.into()), OwnedTerm::Int(depth)];
-            for function in ["caught", "catch_expr", "rethrow"] {
+            for function in ["caught", "catch_expr", "rethrow", "traced_stacktrace"] {
                 let expected = trim_result(reference.call("vm_exc_lazy", function, &args));
                 let actual = trim_result(vm_call(&mut vm, function, &args, "vm_exc_lazy"));
                 assert!(

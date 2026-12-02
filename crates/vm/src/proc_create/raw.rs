@@ -561,7 +561,7 @@ pub(crate) fn check_dirty_literal_area(c_p: &mut crate::process::CP<'_>, area_id
     unsafe {
         crate::natives::sys::check_copy_literal_area_gc_need(
             &mut (*process).heap,
-            (*process).dictionary.as_deref(),
+            (*process).dictionary.as_ref(),
             (*process)
                 .persistent_get_all
                 .as_ref()
@@ -864,7 +864,6 @@ pub(crate) fn continue_exit_process(
         None => {
             let mut initial = ExitCont {
                 reason,
-                timers_done: false,
                 timer_yield_state: None,
                 free_table: None,
                 phase: ExitPhase::Timers,
@@ -890,36 +889,30 @@ unsafe fn continue_exit(
     state: &mut ExitCont,
 ) -> bool {
     use crate::process::bump_fcalls;
-    use arinsal_sched::proc_flags;
 
     // SAFETY: MAIN covers FCALLS, PSD and the fields visited by the exit callbacks.
+    // EXITING was published under the minor locks before this continuation began.
     // Each phase's process-field references end before calling the next phase.
     unsafe {
         let runtime = (*c_p).runtime;
-        if state.phase == ExitPhase::Timers {
+        if matches!(state.phase, ExitPhase::Timers | ExitPhase::UsingDb) {
             let initial = (*c_p).heap.abi.fcalls.max(0) as isize;
             let mut reds = initial;
-            if !state.timers_done {
-                if ctx.exit_flags().load(Ordering::Acquire) & proc_flags::BIF_TIMERS != 0 {
-                    state.timers_done = ctx.cancel_target_timers(
-                        ctx.pid(),
-                        &mut reds,
-                        &mut state.timer_yield_state,
-                    );
-                } else {
-                    state.timers_done = true;
-                }
-                if !state.timers_done || reds <= 0 {
+            // erl_process.c:14300 (ERTS_CONTINUE_EXIT_TIMERS).
+            if state.phase == ExitPhase::Timers {
+                if !ctx.continue_exit_timers(&mut reds, &mut state.timer_yield_state) {
                     bump_fcalls(
                         &mut (*c_p).heap.abi.fcalls,
                         (initial - reds).clamp(i32::MIN as isize, i32::MAX as isize) as i32,
                     );
                     return false;
                 }
+                state.phase = ExitPhase::UsingDb;
             }
             if reds <= 0 {
                 return false;
             }
+            // erl_process.c:14359 (ERTS_CONTINUE_EXIT_USING_DB).
             let done =
                 Process::exit_ets(runtime, &(*c_p).psd, ctx, &mut reds, &mut state.free_table);
             bump_fcalls(
