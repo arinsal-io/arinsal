@@ -15,5 +15,6 @@ mod ets_rest;
 mod ets_select;
 mod ets_select_gc;
 mod ets_select_trap_differential;
+mod ets_storage_differential;
 mod ets_sweep;
 mod ets_yield;

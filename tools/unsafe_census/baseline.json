@@ -16,7 +16,7 @@
     "erts_etc": 244,
     "erts_process": 92,
     "etf": 0,
-    "ets": 196,
+    "ets": 198,
     "external": 25,
     "float": 35,
     "loader": 0,
@@ -36,7 +36,7 @@
     "term": 504,
     "term_test_symbols": 6,
     "thr_progress": 74,
-    "vm": 862,
+    "vm": 864,
     "x64": 15,
     "zlib-sys": 3
   }

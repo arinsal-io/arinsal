@@ -126,8 +126,12 @@ run_ordered(WriteConcurrency, Ops) ->
 
 run_with_options(Options, Ops) ->
     Table = ets:new(ets_ops, Options),
-    lists:map(fun(Op) -> Result = apply_op(Table, Op),
-                         {Result, ets:info(Table, size)} end, Ops).
+    try
+        lists:map(fun(Op) -> Result = apply_op(Table, Op),
+                             {Result, ets:info(Table, size)} end, Ops)
+    after
+        true = ets:delete(Table)
+    end.
 
 apply_op(Table, {insert, Object}) -> ets:insert(Table, Object);
 apply_op(Table, {insert_new, Object}) -> ets:insert_new(Table, Object);

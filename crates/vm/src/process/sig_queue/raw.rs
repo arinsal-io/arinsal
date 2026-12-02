@@ -598,7 +598,10 @@ pub(crate) unsafe fn handle_cont_signals(
         if yield_ {
             let remaining = max_reds - *reds;
             if remaining > 0 {
-                ctx.add_virtual_reds(remaining as u32);
+                arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
+                    esdp.add_virtual_reds(remaining as u32);
+                })
+                .expect("signal handling runs on a scheduler");
             }
             *reds = max_reds;
         }

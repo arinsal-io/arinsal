@@ -1,11 +1,85 @@
 //! `DbFixation` intrusive table tree and process list.
 // Port of erts/emulator/beam/erl_db.c (fix_table_locked, unfix_table_locked), OTP-29.1.1.
 
+use std::cell::UnsafeCell;
+use std::mem::MaybeUninit;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use arinsal_term::{MagicBin, Term, cmp};
 
-use crate::Tid;
+use crate::{FixationState, Tid, db_lock_free};
+
+/// `DbTableCommon.fixlock` and the state protected by it during a shared table operation.
+// Port of erts/emulator/beam/erl_db.c (db_init_lock, free_dbtable, fix_table_locked),
+// OTP-29.1.1.
+pub(crate) struct FixationLock {
+    mutex: MaybeUninit<Mutex<()>>,
+    state: UnsafeCell<FixationState>,
+}
+
+// SAFETY: shared table operations serialize fixation state with the initialized mutex, or
+// run on the only normal scheduler when erts_no_schedulers is one.
+unsafe impl Sync for FixationLock {}
+
+pub(crate) struct FixationGuard<'a> {
+    state: &'a mut FixationState,
+    _lock: Option<MutexGuard<'a, ()>>,
+}
+
+impl FixationLock {
+    pub(crate) fn new(state: FixationState) -> Self {
+        let mutex = if db_lock_free() {
+            MaybeUninit::uninit()
+        } else {
+            MaybeUninit::new(Mutex::new(()))
+        };
+        Self {
+            mutex,
+            state: UnsafeCell::new(state),
+        }
+    }
+
+    pub(crate) fn lock(&self) -> FixationGuard<'_> {
+        let lock = if db_lock_free() {
+            None
+        } else {
+            // SAFETY: the configured scheduler count is fixed before creating a table.
+            Some(unsafe { self.mutex.assume_init_ref() }.lock().unwrap())
+        };
+        // SAFETY: the mutex or the single normal scheduler serializes accesses until guard drop.
+        let state = unsafe { &mut *self.state.get() };
+        FixationGuard { state, _lock: lock }
+    }
+
+    pub(crate) fn get_mut(&mut self) -> &mut FixationState {
+        self.state.get_mut()
+    }
+}
+
+impl Drop for FixationLock {
+    fn drop(&mut self) {
+        if !db_lock_free() {
+            // SAFETY: db_init_lock initialized this mutex for the fixed scheduler count.
+            unsafe { self.mutex.assume_init_drop() };
+        }
+    }
+}
+
+impl std::ops::Deref for FixationGuard<'_> {
+    type Target = FixationState;
+
+    fn deref(&self) -> &FixationState {
+        self.state
+    }
+}
+
+impl std::ops::DerefMut for FixationGuard<'_> {
+    fn deref_mut(&mut self) -> &mut FixationState {
+        self.state
+    }
+}
 
 /// One `DbFixation`, linked in a table's `fixing_procs` tree and a process's PSD list.
 pub(crate) struct DbFixation {
@@ -60,6 +134,13 @@ impl ProcessFixations {
                 (*first).tabs_prev = node;
             }
         }
+    }
+
+    // Port of erts/emulator/beam/erl_db.c (unfix_table_locked), OTP-29.1.1.
+    pub(crate) fn unfix(&mut self, node: NonNull<DbFixation>) {
+        // SAFETY: the table tree unlinked this live node. The current process main lock
+        // protects its process list, where it stays linked until this call.
+        unsafe { self.remove_node(node.as_ptr()) };
     }
 
     /// Remove and free one node by its table identity; a concurrent exit may already have done it.
@@ -186,10 +267,8 @@ pub(crate) struct FixingProcs {
     root: *mut DbFixation,
 }
 
-// SAFETY: the only owner is one table, and every tree access is under that table's rwlock.
+// SAFETY: the tree and all of its nodes are owned by one table.
 unsafe impl Send for FixingProcs {}
-// SAFETY: shared references expose no tree operations; callers need the table write guard.
-unsafe impl Sync for FixingProcs {}
 
 impl FixingProcs {
     /// Whether no process owns a fixation node.
@@ -230,18 +309,18 @@ impl FixingProcs {
     }
 
     /// Decrement one fixation and unlink the process node when its count reaches zero.
-    pub(crate) fn unfix(&mut self, pid: Term, process: &mut ProcessFixations) -> Option<bool> {
+    pub(crate) fn unfix(&mut self, pid: Term, fixed: &AtomicUsize) -> Option<NonNull<DbFixation>> {
         let node = self.lookup(pid)?;
-        // SAFETY: the table lock protects the tree and the process main lock protects its list.
+        fixed.fetch_sub(1, Ordering::AcqRel);
+        // SAFETY: the fixation lock (or the sole normal scheduler) protects the tree and count.
         unsafe {
             (*node).count -= 1;
             if (*node).count == 0 {
                 self.delete_node(node);
-                process.remove_node(node);
-                return Some(true);
+                return NonNull::new(node);
             }
         }
-        Some(false)
+        None
     }
 
     /// Drop every table-side node while leaving zero-count nodes for their process cleanup.
@@ -279,15 +358,14 @@ impl FixingProcs {
     }
 
     /// Remove a process-exit node from the tree after its PSD link was cleared.
-    pub(crate) fn cleanup_exit(&mut self, address: usize) -> usize {
+    pub(crate) fn cleanup_exit(&mut self, address: usize, fixed: &AtomicUsize) {
         // SAFETY: the caller holds the table lock; a live tree node remains allocated until this
         // operation removes it.
         unsafe {
             let node = address as *mut DbFixation;
-            let count = (*node).count;
+            fixed.fetch_sub((*node).count, Ordering::AcqRel);
+            (*node).count = 0;
             self.delete_node(node);
-            drop(Box::from_raw(node));
-            count
         }
     }
 

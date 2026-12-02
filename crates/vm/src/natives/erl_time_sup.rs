@@ -147,15 +147,6 @@ fn convert_native(
     ))
 }
 
-// Port of erts/emulator/beam/erl_time_sup.c (get_time), OTP-29.1.1.
-fn monotonic_nanos() -> i128 {
-    erl_time_sup::monotonic_time_nanos()
-}
-
-fn raw_monotonic_nanos() -> i128 {
-    i128::from(erl_time_sup::monotonic_time_raw_nanos())
-}
-
 fn raw_time_offset_nanos() -> Result<i128, VmError> {
     erl_time_sup::time_offset_raw_nanos().ok_or_else(system_limit)
 }
@@ -185,7 +176,11 @@ pub(crate) extern "C" fn monotonic_time_0(c_p: *mut ProcessHeader, _reg: *mut u6
     let Some(process) = process(c_p) else {
         return 0;
     };
-    let value = monotonic_nanos();
+    let value = arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
+        i128::from(erl_time_sup::erts_get_monotonic_time(esdp))
+            + i128::from(erl_time_sup::MONOTONIC_TIME_START_EXTERNAL)
+    })
+    .expect("monotonic_time runs on a scheduler");
     if let Ok(value) = i64::try_from(value)
         && let Some(term) = Term::small(value)
     {
@@ -199,8 +194,11 @@ pub(crate) extern "C" fn monotonic_time_0(c_p: *mut ProcessHeader, _reg: *mut u6
 pub(crate) extern "C" fn monotonic_time_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     let [unit] = bif_args::<1>(reg);
     call(c_p, i, |process| {
-        let raw = i128::from(erl_time_sup::monotonic_time_raw_nanos());
-        convert_native(process, raw, unit, 1)
+        let raw = arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
+            erl_time_sup::erts_get_monotonic_time(esdp)
+        })
+        .expect("monotonic_time runs on a scheduler");
+        convert_native(process, i128::from(raw), unit, 1)
     })
 }
 
@@ -208,10 +206,8 @@ pub(crate) extern "C" fn monotonic_time_1(c_p: *mut ProcessHeader, reg: *mut u64
 // Port of erts/emulator/beam/erl_time_sup.c (system_time_0), OTP-29.1.1.
 pub(crate) extern "C" fn system_time_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
     call(c_p, i, |process| {
-        Ok(integer(
-            process,
-            raw_monotonic_nanos() + raw_time_offset_nanos()?,
-        ))
+        let value = get_system_time(process)?;
+        Ok(integer(process, value))
     })
 }
 
@@ -220,9 +216,21 @@ pub(crate) extern "C" fn system_time_0(c_p: *mut ProcessHeader, _reg: *mut u64, 
 pub(crate) extern "C" fn system_time_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     let [unit] = bif_args::<1>(reg);
     call(c_p, i, |process| {
-        let value = raw_monotonic_nanos() + raw_time_offset_nanos()?;
+        let value = get_system_time(process)?;
         convert_native(process, value, unit, 0)
     })
+}
+
+// Port of erts/emulator/beam/erl_time_sup.c (system_time_0, system_time_1, timestamp_0),
+// OTP-29.1.1: get_time, get_time_offset, then update_last_mtime.
+fn get_system_time(c_p: &Process) -> Result<i128, VmError> {
+    arinsal_sched::erts_proc_sched_data_ref(c_p, |esdp| {
+        let mtime = erl_time_sup::monotonic_time_raw_nanos();
+        let offset = raw_time_offset_nanos()?;
+        erl_time_sup::update_last_mtime(esdp, mtime as u64);
+        Ok(i128::from(mtime) + offset)
+    })
+    .expect("system time runs on a scheduler")
 }
 
 /// `os:system_time/0`.
@@ -308,10 +316,8 @@ fn timestamp_tuple(process: &mut Process, micros: i128) -> Result<Term, VmError>
 // Port of erts/emulator/beam/erl_time_sup.c (timestamp_0, make_timestamp_value), OTP-29.1.1.
 pub(crate) extern "C" fn timestamp_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
     call(c_p, i, |process| {
-        timestamp_tuple(
-            process,
-            (raw_monotonic_nanos() + raw_time_offset_nanos()?) / 1_000,
-        )
+        let value = get_system_time(process)?;
+        timestamp_tuple(process, value / 1_000)
     })
 }
 

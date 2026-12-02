@@ -24,18 +24,20 @@ pub(crate) const XREG_POISON: Term = Term::catch(u64::MAX >> 6);
 /// Run the collection and answer the pending dirty system tasks with MAIN held.
 // Port of erts/emulator/beam/erl_process.c:11094-11238 (erts_execute_dirty_system_task),
 // OTP-29.1.1.
-pub(super) fn erts_execute_dirty_system_task(
-    c_p: &mut CP<'_>,
-    ctx: &mut RunCtx<'_, crate::Process>,
-) {
+pub(super) fn erts_execute_dirty_system_task(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData) {
     use arinsal_sched::psflg;
-    debug_assert_eq!(ctx.scheduler_type(), arinsal_sched::SchedulerType::DirtyCpu);
-    debug_assert_ne!(
-        ctx.proc_state().load(Ordering::Relaxed) & psflg::DIRTY_RUNNING_SYS,
-        0
+    debug_assert_eq!(
+        esdp.scheduler_type(),
+        arinsal_sched::SchedulerType::DirtyCpu
     );
-    // erl_process.c:11127-11139 orders literal copying before hibernate, major and minor GC.
-    crate::signals::execute_dirty_sys_tasks(c_p, ctx);
+    esdp.with_ctx(c_p, |c_p, ctx| {
+        debug_assert_ne!(
+            ctx.proc_state().load(Ordering::Relaxed) & psflg::DIRTY_RUNNING_SYS,
+            0
+        );
+        // erl_process.c:11127-11139 orders literal copying before hibernate, major and minor GC.
+        crate::signals::execute_dirty_sys_tasks(c_p, ctx);
+    });
 }
 
 /// `schedule_next` after `erts_schedule` returned, up to `jmp c_p->i`: `esdp->registers`
@@ -44,8 +46,8 @@ pub(super) fn erts_execute_dirty_system_task(
 // jit/arm/process_main.cpp:223-247 (schedule_next: copy_in_registers, the code-index
 // sequence), OTP-29.1.1.
 #[inline(always)]
-fn schedule_next(c_p: &CP<'_>, ctx: &mut RunCtx<'_, crate::Process>, reg: &mut SchedulerRegisters) {
-    let data = arinsal_sched::erts_sched_registers(ctx.esdp());
+fn schedule_next(c_p: &CP<'_>, esdp: &ErtsSchedulerData, reg: &mut SchedulerRegisters) {
+    let data = arinsal_sched::erts_sched_registers(esdp);
     // `esdp->registers` of this scheduler: the VM paths the slice runs reach `reg` here.
     data.registers_addr
         .set(std::ptr::from_mut(&mut *reg) as usize);
@@ -69,10 +71,10 @@ fn schedule_next(c_p: &CP<'_>, ctx: &mut RunCtx<'_, crate::Process>, reg: &mut S
 // copy_in_registers, REDS_IN, `br c_p->i`), OTP-29.1.1.
 pub(super) fn schedule_in_native(
     c_p: &CP<'_>,
-    ctx: &mut RunCtx<'_, crate::Process>,
+    esdp: &ErtsSchedulerData,
     reg: &mut SchedulerRegisters,
 ) {
-    schedule_next(c_p, ctx, reg);
+    schedule_next(c_p, esdp, reg);
     crate::native_bridge::native_schedule_in(reg);
 }
 

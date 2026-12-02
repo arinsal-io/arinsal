@@ -251,6 +251,25 @@ impl<'a, 'p> RootIterator<'a, 'p> {
         }
     }
 
+    fn find_map<R>(
+        &mut self,
+        reverse: bool,
+        mut visit: impl FnMut(&BaseNode, &TreeRoot) -> Option<R>,
+    ) -> Option<R> {
+        loop {
+            let base = self
+                .locked
+                .as_ref()
+                .expect("root iterator holds a base")
+                .0
+                .base;
+            let result = visit(base, self.root());
+            if result.is_some() || !self.advance(reverse) {
+                return result;
+            }
+        }
+    }
+
     fn write_root(&mut self) -> (&mut TreeRoot, &mut Option<SavedKey>) {
         match &mut self.locked.as_mut().expect("root iterator holds a base").1 {
             BaseRoot::Write(root) => (root, &mut self.search_key),
@@ -850,7 +869,8 @@ impl CATree {
         self.debug_random_split_join.store(on, Relaxed);
     }
 
-    pub(crate) fn adjust_contention(&self, key: Term, amount: i64) {
+    #[cfg(test)]
+    fn adjust_contention(&self, key: Term, amount: i64) {
         let progress = erts_thr_progress_unmanaged_delay();
         let (found, root) = self.find_wlock_valid_base_node(key, &progress);
         found.base.adjust_stat(amount);
@@ -910,23 +930,12 @@ impl CATree {
         route_key: Option<Term>,
         partial: Option<Term>,
         reverse: bool,
-        mut visit: impl FnMut(&BaseNode, &TreeRoot) -> Option<R>,
+        visit: impl FnMut(&BaseNode, &TreeRoot) -> Option<R>,
     ) -> Option<R> {
         let progress = erts_thr_progress_unmanaged_delay();
         let mut iter = RootIterator::new(self, &progress, true);
         iter.seek(route_key, partial, reverse);
-        loop {
-            let base = iter
-                .locked
-                .as_ref()
-                .expect("root iterator holds a base")
-                .0
-                .base;
-            let result = visit(base, iter.root());
-            if result.is_some() || !iter.advance(reverse) {
-                return result;
-            }
-        }
+        iter.find_map(reverse, visit)
     }
 
     // Port of erl_db_catree.c (db_first_catree_common and db_last_catree_common), OTP-29.1.1.
@@ -976,10 +985,24 @@ impl CATree {
         index: usize,
         dst: &mut H,
     ) -> Result<Option<Term>, EtsError> {
+        let progress = erts_thr_progress_unmanaged_delay();
+        let mut iter = RootIterator::new(self, &progress, true);
+        iter.seek(None, None, false);
+        // db_slot_tree_common: only a centralized item count can resolve a boundary slot.
+        if !self.counters.is_decentralized() {
+            let count = self.count();
+            if index >= count {
+                return if index == count {
+                    Ok(None)
+                } else {
+                    Err(EtsError::BadArg)
+                };
+            }
+        }
         let mut slots = DbTreeStack::inline_storage();
         let mut stack = DbTreeStack::with_inline(&mut slots);
         let mut search: Option<SavedKey> = None;
-        self.with_roots(None, None, false, |_, root| {
+        let result = iter.find_map(false, |_, root| {
             let visited = stack.slot();
             let found = if let Some(last) = &search {
                 stack
@@ -1004,8 +1027,13 @@ impl CATree {
                 },
                 Err(None) => None,
             }
-        })
-        .transpose()
+        });
+        match result {
+            Some(object) => object.map(Some),
+            // slot_search can report EOT only after visiting a nonempty root.
+            None if search.is_some() && stack.slot() == index => Ok(None),
+            None => Err(EtsError::BadArg),
+        }
     }
 
     // Port of erl_db_catree.c (db_select_catree) and erl_db_tree.c (db_select_tree_common),
@@ -1080,11 +1108,8 @@ impl CATree {
         (bases, depth)
     }
 
-    pub(crate) fn base_count(&self) -> usize {
-        self.stats().0
-    }
-
-    pub(crate) fn validate(&self) -> bool {
+    #[cfg(test)]
+    fn validate(&self) -> bool {
         self.with_roots(None, None, false, |_, root| {
             (!Node::validate(root)).then_some(())
         })
@@ -1140,7 +1165,28 @@ mod tests {
         let tree = CATree::new(1, false, false);
         let key = Term::small(0).unwrap();
         tree.adjust_contention(key, 30_000);
-        assert_eq!(tree.base_count(), 1);
+        assert_eq!(tree.stats().0, 1);
         assert!(tree.validate());
+    }
+
+    #[test]
+    fn contention_splits_and_quiet_writes_join_base_trees() {
+        let _registration = arinsal_difftest::register_ets_test_thread();
+        let tree = CATree::new(1, false, false);
+        let mut heap = arinsal_term::VecHeap::new();
+        for value in 0..3000 {
+            let key = Term::small(value).unwrap();
+            let row = arinsal_term::TermBuilder::new(&mut heap).tuple2(key, key);
+            assert!(tree.insert_term(row, key, false, false).unwrap());
+        }
+        assert_eq!(tree.stats().0, 1);
+        let key = Term::small(0).unwrap();
+        tree.adjust_contention(key, 30_000);
+        assert_eq!(tree.stats().0, 2);
+        assert!(tree.validate());
+        tree.adjust_contention(key, -1500);
+        assert_eq!(tree.stats().0, 1);
+        assert!(tree.validate());
+        assert_eq!(tree.count(), 3000);
     }
 }

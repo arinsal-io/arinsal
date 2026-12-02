@@ -144,7 +144,40 @@ impl DbTablePtr {
 // Port of erts/emulator/beam/erl_db.c (tid2tab, btid2tab), OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn tid2tab(term: arinsal_term::Term) -> Result<DbTablePtr, arinsal_ets::EtsError> {
+    debug_assert_ne!(arinsal_sched::erts_get_scheduler_id(), 0);
     arinsal_ets::Tid::term_table(term).map(DbTablePtr)
+}
+
+/// Resolve the magic binary retained by a trapping ETS BIF.
+// Port of erts/emulator/beam/erl_db.c (btid2tab), OTP-29.1.1.
+pub(crate) fn btid2tab(tid: &arinsal_ets::Tid) -> Option<DbTablePtr> {
+    debug_assert_ne!(arinsal_sched::erts_get_scheduler_id(), 0);
+    tid.table_pointer().map(DbTablePtr)
+}
+
+/// Create and link a table on the scheduler of its owner.
+// Port of erts/emulator/beam/erl_db.c (ets_new_2, db_create_table), OTP-29.1.1.
+pub(crate) fn db_create_table(
+    db: &arinsal_ets::Db,
+    tables: &arinsal_ets::SchedulerTables,
+    cursor: &mut arinsal_ets::EtsAllCursor,
+    options: arinsal_ets::TableOptions,
+    refn: [u32; 3],
+    owner_tables: impl FnMut(&arinsal_ets::TableLock, bool) -> Result<(), arinsal_ets::EtsError>,
+) -> Result<arinsal_ets::Tid, arinsal_ets::EtsError> {
+    // SAFETY: ets_new_2 runs on a normal scheduler. It links the table under the owner's
+    // STATUS lock; only ETS work on normal schedulers can reach the table.
+    unsafe { db.create_with_magic_ref_numbers(tables, cursor, options, refn, owner_tables) }
+}
+
+/// Take the name-bucket locks in the order required by `ets_rename_2`.
+// Port of erts/emulator/beam/erl_db.c (ets_rename_2), OTP-29.1.1.
+pub(crate) fn lock_rename_names(
+    old: Option<arinsal_term::Atom>,
+    new: arinsal_term::Atom,
+) -> arinsal_ets::raw::RenameNameLocks {
+    // SAFETY: only the scheduled rename BIF takes these locks before resolving its table.
+    unsafe { arinsal_ets::raw::RenameNameLocks::lock(old, new) }
 }
 
 /// Resolve an atom through its thread-progress-protected name bucket.

@@ -317,12 +317,12 @@ pub(super) fn erts_schedule_code_barrier_cleanup_from_ctx(
     size: usize,
 ) {
     fill_code_barrier(barrier, later_function, later_data, size);
-    let no_schedulers = ctx.scheduler_count() as i32;
+    let no_schedulers = ctx.esdp().scheduler_count();
     barrier
         .pending_schedulers
-        .store(no_schedulers, Ordering::Release);
+        .store(no_schedulers as i32, Ordering::Release);
     let barrier_addr = barrier as *const super::ErtsCodeBarrier as usize;
-    ctx.erts_schedule_multi_misc_aux_work_tids(true, 1, ctx.scheduler_count(), move || {
+    ctx.erts_schedule_multi_misc_aux_work_tids(true, 1, no_schedulers, move || {
         issue_instruction_barrier_addr(barrier_addr)
     });
     issue_instruction_barrier_addr(barrier_addr);
