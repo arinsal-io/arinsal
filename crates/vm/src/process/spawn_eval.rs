@@ -209,24 +209,13 @@ impl Vm {
         self.eval_scheduled_reductions(module, function, args, workers, 4_000)
     }
 
-    /// Executes one exported function in a fresh process: BIFs and the `erlang` fun builtins
-    /// in place ([`Vm::eval`]), Erlang code natively under the scheduler. The result term
-    /// lives in a process heap the result retains.
+    /// Execute an export in a scheduled process and retain the result's heap.
     pub fn eval_exported(
         &mut self,
         module: &str,
         function: &str,
         args: &[Term],
     ) -> Result<crate::EvalResult, VmError> {
-        // erts runs every call, BIFs included, in a process under a scheduler.
-        let direct = module == "erlang"
-            && matches!(
-                (function, args.len()),
-                ("apply", 2 | 3) | ("make_fun", 3) | ("fun_info", 1 | 2)
-            );
-        if direct {
-            return self.eval(module, function, args);
-        }
         self.eval_in_scheduled_process(module, function, args)
     }
 
@@ -247,12 +236,10 @@ impl Vm {
             arinsal_term::from_owned(&scheduled.term, &mut heap)
                 .map_err(|error| VmError::Unsupported(format!("eval result: {error:?}")))?
         };
+        process.stats.heap_words = scheduled.heap_words;
         Ok(crate::EvalResult {
             term,
-            stats: crate::Stats {
-                heap_words: scheduled.heap_words,
-                ..crate::Stats::default()
-            },
+            stats: process.stats.snapshot(),
             _process: process,
         })
     }
@@ -707,101 +694,13 @@ fn mfa_atoms(
 }
 
 impl Vm {
-    /// Execute one exported function in a fresh process, in the interpreter. The JIT flavor
-    /// has no interpreter: it evaluates only BIFs and the `erlang` fun builtins here, and
-    /// [`Vm::eval_exported`] runs the rest natively.
+    /// Execute one exported function in a scheduled process.
     pub fn eval(
         &mut self,
         module: &str,
         function: &str,
         args: &[Term],
     ) -> Result<crate::EvalResult, VmError> {
-        // ---- vm_funs ----
-        if module == "erlang"
-            && let Some(result) = self.eval_erlang_fun_builtin(function, args)
-        {
-            return result;
-        }
-        if args.len() > 1024 {
-            return Err(VmError::Unsupported("more than 1024 arguments".into()));
-        }
-        let mut process = Process::new(
-            crate::erl_init::erts_runtime().expect("erl_init built the runtime before eval"),
-        );
-        let frame = format!("{module}:{function}/{}", args.len());
-        let bif_number = u8::try_from(args.len())
-            .ok()
-            .and_then(|arity| arinsal_spec::bif_lookup(module, function, arity))
-            .map(|bif| i32::from(bif.index));
-        let bif_body = bif_number.map_or(0, crate::bif_table::function);
-        let atoms = arinsal_term::global_atoms();
-        let active_bif_export = atoms
-            .get(module)
-            .zip(atoms.get(function))
-            .and_then(|(module, function)| {
-                crate::export::active_export_entry((module, function, args.len() as u32))
-            })
-            .filter(|export| export.bif_number() >= 0);
-        let result = if let Some(export) = active_bif_export {
-            if bif_body == 0 {
-                return Err(VmError::Unsupported(format!("BIF {frame}")));
-            }
-            // A BIF reads its arguments from the scheduler's register file (`esdp->registers`,
-            // cache-line aligned) and may write the scratch words beside the X registers.
-            let mut registers = Box::<arinsal_beamasm::SchedulerRegisters>::default();
-            registers.x_reg_array[..args.len()].copy_from_slice(args);
-            process.heap.abi.current = std::ptr::from_ref(&export.info.mfa).cast();
-            let reg_ptr = registers.x_reg_array.as_mut_ptr().cast::<u64>();
-            if let Some(scheduler_registers) = crate::native_hooks::registers_at(
-                arinsal_beamasm::SchedulerRegisters::from_reg(reg_ptr),
-            ) {
-                scheduler_registers.extra_tmp[1] = process.native_call_pc as u64;
-            }
-            let bif = crate::bif_table::bif_at(bif_body);
-            let c_p = std::ptr::from_mut(&mut process).cast::<arinsal_beamasm::ProcessHeader>();
-            let raw = crate::beam_jit_common::beam_jit_call_bif(c_p, reg_ptr, 0, bif, args.len());
-            let result = if raw != arinsal_term::THE_NON_VALUE {
-                Ok(crate::native_hooks::from_raw(raw))
-            } else {
-                let named =
-                    crate::raw::beam_common_ffi::code_mfa(process.heap.abi.current as usize as u64)
-                        .and_then(|(module, function, arity)| {
-                            let atoms = arinsal_term::global_atoms();
-                            Some((atoms.text(module)?, atoms.text(function)?, arity as usize))
-                        });
-                let (module, function, arity) = named.unwrap_or((module, function, args.len()));
-                let freason = process.heap.abi.exc.freason;
-                if freason != 0 && freason != arinsal_term::exc::TRAP {
-                    Err(VmError::Freason(freason))
-                } else {
-                    match crate::bif_traps::take_export_trap(
-                        &mut process,
-                        &registers.x_reg_array[..],
-                    ) {
-                        Some(trap) => Err(VmError::TrapExport(trap)),
-                        None => Err(VmError::Unsupported(format!(
-                            "{module}:{function}/{arity}: BIF_TRAP from eval"
-                        ))),
-                    }
-                }
-            };
-            Some(result?)
-        } else {
-            None
-        };
-        if let Some(term) = result {
-            process.stats.heap_words = process.heap.capacity_words();
-            return Ok(crate::EvalResult {
-                term,
-                stats: process.stats.snapshot(),
-                _process: process,
-            });
-        }
-        if bif_number.is_some() {
-            return Err(VmError::Unsupported(format!("BIF {frame}")));
-        }
-        Err(VmError::Unsupported(format!(
-            "Vm::eval runs only BIFs and the erlang fun builtins, not {frame}; use Vm::eval_exported"
-        )))
+        self.eval_exported(module, function, args)
     }
 }

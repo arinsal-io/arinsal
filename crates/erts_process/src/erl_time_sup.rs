@@ -51,10 +51,17 @@ pub fn monotonic_time_raw_nanos() -> i64 {
 #[inline]
 pub fn erts_get_monotonic_time(esdp: &crate::ErtsSchedulerData) -> u64 {
     let mtime = monotonic_time_raw_nanos() as u64;
+    update_last_mtime(esdp, mtime);
+    mtime
+}
+
+/// Record the scheduler's latest clock reading and reset its clock-check reduction count.
+// Port of erts/emulator/beam/erl_time_sup.c (update_last_mtime), OTP-29.1.1.
+#[inline]
+pub fn update_last_mtime(esdp: &crate::ErtsSchedulerData, mtime: u64) {
     debug_assert!(esdp.last_monotonic_time.get() <= mtime);
     esdp.last_monotonic_time.set(mtime);
     esdp.check_time_reds.set(0);
-    mtime
 }
 
 /// Next strictly increasing microsecond timestamp, shared with the NIF time API.

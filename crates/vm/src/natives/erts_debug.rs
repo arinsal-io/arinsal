@@ -2616,15 +2616,19 @@ pub(crate) fn internal_state_set(
             else {
                 return Err(badarg());
             };
-            let Some(tid) = arinsal_ets::Tid::from_term(table) else {
-                return Err(badarg());
-            };
+            let table = crate::raw::ets::tid2tab(table).map_err(|_| badarg())?;
             let random = arg_name(selector).as_deref() == Some("ets_debug_random_split_join");
             let enabled = on == Term::atom(arinsal_term::atoms::TRUE);
-            let changed = process
-                .runtime
-                .ets
-                .debug_set_catree_mode(&tid, random, enabled);
+            // Port of erts/emulator/beam/erl_db.c (erts_ets_force_split,
+            // erts_ets_debug_random_split_join), OTP-29.1.1.
+            let changed = table.with(|table| {
+                let table = table.write();
+                if random {
+                    table.debug_random_split_join(enabled)
+                } else {
+                    table.debug_force_split(enabled)
+                }
+            });
             return if changed {
                 Ok(Term::atom(arinsal_term::atoms::OK))
             } else {

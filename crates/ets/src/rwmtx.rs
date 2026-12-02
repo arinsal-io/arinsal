@@ -15,11 +15,7 @@
 //! a per-lock wait queue and spin on their own event before they park. Wakers hand the lock
 //! over: a woken writer owns it, and a woken reader group is granted its read locks by the
 //! waker.
-//!
-//! The protected value lives in an `UnsafeCell` that is only reached through a guard the flag
-//! protocol granted.
 
-use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -996,159 +992,8 @@ impl RwMtx {
     }
 }
 
-/// A value protected by a [`RwMtx`].
-// Keep common.rwlock in front of the table payload, as in erl_db_util.h (DbTableCommon).
-#[repr(C)]
-pub struct RwMtxLock<T, H = ()> {
-    mtx: RwMtx,
-    header: H,
-    data: UnsafeCell<T>,
-}
-
-// SAFETY: the value is reached only through a read guard (shared access while no writer holds
-// the mutex) or the write guard (exclusive access), which the mutex hands out as an
-// `std::sync::RwLock` would.
-unsafe impl<T: Send + Sync, H: Sync> Sync for RwMtxLock<T, H> {}
-
-/// Shared access.
-pub struct RwMtxReadGuard<'a, T, H = ()> {
-    lock: &'a RwMtxLock<T, H>,
-    group: usize,
-}
-
-/// Exclusive access.
-pub struct RwMtxWriteGuard<'a, T, H = ()> {
-    lock: &'a RwMtxLock<T, H>,
-}
-
-impl<T> RwMtxLock<T> {
-    /// Create an unlocked lock of the normal type around `value`.
-    pub fn new(value: T) -> Self {
-        Self::with_header(value, (), false)
-    }
-
-    /// Create an unlocked frequent-read lock around `value`.
-    pub fn new_freq_read(value: T) -> Self {
-        Self::with_header(value, (), true)
-    }
-}
-
-impl<T, H> RwMtxLock<T, H> {
-    pub(crate) fn with_header(value: T, header: H, frequent_read: bool) -> Self {
-        Self {
-            mtx: if frequent_read {
-                RwMtx::new_freq_read()
-            } else {
-                RwMtx::new()
-            },
-            header,
-            data: UnsafeCell::new(value),
-        }
-    }
-
-    pub(crate) fn header(&self) -> &H {
-        &self.header
-    }
-
-    /// Access the value of a lock nobody else holds.
-    pub fn get_mut(&mut self) -> &mut T {
-        self.data.get_mut()
-    }
-
-    /// Lock for reading (`ethr_rwmutex_rlock`) as the calling thread's reader group.
-    pub fn read(&self) -> RwMtxReadGuard<'_, T, H> {
-        self.read_at(self.mtx.calling_reader_group())
-    }
-
-    /// Lock for reading in reader group `group`, the scheduler id of the caller.
-    #[inline]
-    pub fn read_at(&self, group: usize) -> RwMtxReadGuard<'_, T, H> {
-        self.mtx.read_lock(group);
-        RwMtxReadGuard { lock: self, group }
-    }
-
-    /// Try to lock for reading in reader group `group` (`ethr_rwmutex_tryrlock`).
-    pub fn try_read_at(&self, group: usize) -> Option<RwMtxReadGuard<'_, T, H>> {
-        self.mtx
-            .try_read_lock(group)
-            .then(|| RwMtxReadGuard { lock: self, group })
-    }
-
-    /// Lock for writing (`ethr_rwmutex_rwlock`).
-    #[inline]
-    pub fn write(&self) -> RwMtxWriteGuard<'_, T, H> {
-        self.mtx.write_lock();
-        RwMtxWriteGuard { lock: self }
-    }
-
-    /// Try to lock for writing (`ethr_rwmutex_tryrwlock`).
-    pub fn try_write(&self) -> Option<RwMtxWriteGuard<'_, T, H>> {
-        self.mtx
-            .try_write_lock()
-            .then(|| RwMtxWriteGuard { lock: self })
-    }
-}
-
-impl<T, H> std::ops::Deref for RwMtxReadGuard<'_, T, H> {
-    type Target = T;
-
-    #[inline]
-    fn deref(&self) -> &T {
-        // SAFETY: this guard holds a read lock, so no writer holds the value.
-        unsafe { &*self.lock.data.get() }
-    }
-}
-
-impl<T, H> Drop for RwMtxReadGuard<'_, T, H> {
-    #[inline]
-    fn drop(&mut self) {
-        self.lock.mtx.read_unlock(self.group);
-    }
-}
-
-impl<'a, T, H> RwMtxReadGuard<'a, T, H> {
-    pub(crate) fn header(&self) -> &'a H {
-        self.lock.header()
-    }
-
-    // Port of erts/emulator/beam/erl_db.c:5231 (unfix_table_locked), OTP-29.1.1.
-    pub(crate) fn unlock_and_write(self) -> RwMtxWriteGuard<'a, T, H> {
-        let lock = self.lock;
-        drop(self);
-        lock.write()
-    }
-}
-
-impl<'a, T, H> RwMtxWriteGuard<'a, T, H> {
-    pub(crate) fn header(&self) -> &'a H {
-        self.lock.header()
-    }
-}
-
-impl<T, H> std::ops::Deref for RwMtxWriteGuard<'_, T, H> {
-    type Target = T;
-
-    #[inline]
-    fn deref(&self) -> &T {
-        // SAFETY: this guard holds the write lock.
-        unsafe { &*self.lock.data.get() }
-    }
-}
-
-impl<T, H> std::ops::DerefMut for RwMtxWriteGuard<'_, T, H> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: this guard holds the write lock, so it is the only access to the value.
-        unsafe { &mut *self.lock.data.get() }
-    }
-}
-
-impl<T, H> Drop for RwMtxWriteGuard<'_, T, H> {
-    #[inline]
-    fn drop(&mut self) {
-        self.lock.mtx.write_unlock();
-    }
-}
+mod raw;
+pub use raw::{RwMtxLock, RwMtxReadGuard, RwMtxWriteGuard};
 
 #[cfg(test)]
 mod tests {
@@ -1234,7 +1079,7 @@ mod tests {
                         })
                     };
                     // Let the writer queue behind the read lock.
-                    while lock.mtx.flgs.load(Ordering::Acquire) & W_WAIT_FLG == 0 {
+                    while lock.mutex().unwrap().flgs.load(Ordering::Acquire) & W_WAIT_FLG == 0 {
                         std::thread::yield_now();
                     }
                     assert!(
@@ -1255,7 +1100,7 @@ mod tests {
                         let lock = Arc::clone(&lock);
                         threads.push(std::thread::spawn(move || *lock.read_at(id)));
                     }
-                    while lock.mtx.flgs.load(Ordering::Acquire) & R_WAIT_FLG == 0 {
+                    while lock.mutex().unwrap().flgs.load(Ordering::Acquire) & R_WAIT_FLG == 0 {
                         std::thread::yield_now();
                     }
                     drop(writing);
@@ -1324,7 +1169,9 @@ mod tests {
                     let lock = make(0_u32);
                     {
                         let _read = lock.try_read_at(0).expect("free lock");
-                        assert!(lock.try_write().is_none() || lock.mtx.readers.is_some());
+                        assert!(
+                            lock.try_write().is_none() || lock.mutex().unwrap().is_frequent_read()
+                        );
                     }
                     let write = lock.try_write().expect("free lock");
                     assert!(lock.try_read_at(0).is_none());

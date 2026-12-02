@@ -160,6 +160,7 @@ pub(crate) fn pending_export_trap(process: &Process) -> Option<&'static ExportEn
 /// `c_p->current` and its arguments in the X registers, as `beam_bif_export_trap` dispatches it.
 // Port of erts/emulator/beam/bif.h:316-326 (BIF_TRAP*) and jit/arm/beam_asm_global.cpp
 // (emit_bif_export_trap), OTP-29.1.1.
+#[cfg(test)]
 pub(crate) fn take_export_trap(process: &mut Process, reg: &[Term]) -> Option<crate::ExportTrap> {
     let export = pending_export_trap(process)?;
     // The process leaves `beam_bif_export_trap` for the export call.

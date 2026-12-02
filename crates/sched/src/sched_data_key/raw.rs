@@ -146,7 +146,7 @@ impl<T: Task> ProcSchedData<T> {
     }
 }
 
-/// A value read from `p->scheduler_data` (possibly null).
+/// The address of a scheduler's data (possibly null).
 pub struct SchedDataAddr<T: Task>(*const ErtsSchedulerData<T>);
 
 impl<T: Task> Clone for SchedDataAddr<T> {
@@ -166,46 +166,20 @@ pub(super) fn with_addr<T: Task, R>(
     if data.0.is_null() {
         return None;
     }
-    // SAFETY: a `SchedDataAddr` is only read from `p->scheduler_data` (`ProcSchedData::addr`),
-    // which `set` stores at the schedule-in of a slice (erts_schedule) and clears at its
-    // schedule-out; the process is reached only by the code of its slice on that scheduler
-    // thread, which keeps its data in place, reached only by shared reference, for its whole
-    // life. The reference cannot outlive `f`.
+    // SAFETY: a non-null address comes from the current thread's typed TSD or from
+    // `p->scheduler_data`, which is set for a normal slice and cleared at schedule-out.
+    // Both name the calling scheduler's live, shared data. The reference cannot outlive `f`.
     Some(f(unsafe { &*data.0 }))
 }
 
-/// Runs `f` on `c_p` and the scheduler data `c_p->scheduler_data` points to, or returns
-/// `None` when it is null.
+/// Select the scheduler of a running process before entering the caller's operation.
+// Port of erts/emulator/beam/erl_process.h:2595 (erts_proc_sched_data), OTP-29.1.1.
 #[inline]
-pub(super) fn with_proc<T: Task, R, F>(c_p: &mut T, f: F) -> Result<R, F>
-where
-    F: for<'a> FnOnce(&mut T, &'a ErtsSchedulerData<T>) -> R,
-{
-    let data = c_p
-        .scheduler_data()
-        .map_or(std::ptr::null(), |slot| slot.0.get());
-    if data.is_null() {
-        return Err(f);
-    }
-    // SAFETY: `set` stored the address of the scheduler data of the normal scheduler that
-    // runs the process, at schedule-in of its slice (erts_schedule), and clears it at the
-    // schedule-out of that slice. The scheduler thread keeps that data in place, reached only
-    // by shared reference, for its whole life; the process is reached here only by the code
-    // of its slice on that thread, so the data is live. The reference cannot outlive `f`.
-    Ok(f(c_p, unsafe { &*data }))
-}
-
-/// The shared-access form of `erts_proc_sched_data(c_p)`.
-#[inline]
-pub(super) fn with_proc_ref<T: Task, R, F>(c_p: &T, f: F) -> Result<R, F>
-where
-    F: for<'a> FnOnce(&'a ErtsSchedulerData<T>) -> R,
-{
-    let data = c_p
-        .scheduler_data()
-        .map_or(SchedDataAddr(std::ptr::null()), ProcSchedData::addr);
+pub(super) fn proc_sched_data<T: Task>(field: Option<&ProcSchedData<T>>) -> SchedDataAddr<T> {
+    let data = field.map_or(SchedDataAddr(std::ptr::null()), ProcSchedData::addr);
     if data.0.is_null() {
-        return Err(f);
+        SchedDataAddr(sched_data_key::typed_data(TypeId::of::<T>()).cast())
+    } else {
+        data
     }
-    Ok(with_addr(data, f).expect("p->scheduler_data is set"))
 }

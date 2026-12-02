@@ -224,10 +224,7 @@ impl Process {
         // through system task replies while the reason or a dirty-running process can access it.
         if (!reason.is_immed() || ctx.dirty_running()) && self.rla_block.is_none() {
             // `erts_block_release_literal_area` uses the current normal scheduler's index.
-            let sched_ix = ctx
-                .scheduler_id()
-                .expect("literal release runs on a normal scheduler")
-                - 1;
+            let sched_ix = arinsal_sched::erts_get_scheduler_id() - 1;
             let block = self.persistent_terms().block_release(sched_ix);
             self.rla_block = Some(block);
         }

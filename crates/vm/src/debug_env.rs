@@ -6,15 +6,8 @@
 
 #[cfg(target_arch = "aarch64")]
 use std::ffi::{OsStr, OsString};
-#[cfg(any(target_arch = "aarch64", feature = "difftest"))]
+#[cfg(target_arch = "aarch64")]
 use std::sync::OnceLock;
-
-/// `ARINSAL_DIFFTEST_UNSCHEDULED`: run difftest calls without the scheduler.
-#[cfg(feature = "difftest")]
-pub(crate) fn difftest_unscheduled() -> bool {
-    static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var_os("ARINSAL_DIFFTEST_UNSCHEDULED").is_some())
-}
 
 /// `ARINSAL_BEAMASM_DUMP`: directory for native assembly dumps.
 #[cfg(target_arch = "aarch64")]

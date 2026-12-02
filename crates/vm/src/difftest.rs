@@ -2,7 +2,7 @@
 use crate::{Vm, VmError};
 use arinsal_difftest::{CallResult, Error};
 use arinsal_etf::OwnedTerm;
-use arinsal_term::{VecHeap, from_owned, to_owned};
+use arinsal_term::{VecHeap, from_owned};
 
 impl arinsal_difftest::Vm for Vm {
     fn call(&mut self, module: &str, function: &str, args: &[OwnedTerm]) -> CallResult {
@@ -14,31 +14,9 @@ impl arinsal_difftest::Vm for Vm {
                 Err(error) => return CallResult::TransportError(format!("argument: {error:?}")),
             }
         }
-        let atoms = arinsal_term::global_atoms();
-        let direct_bif = atoms
-            .get(module)
-            .zip(atoms.get(function))
-            .and_then(|(module, function)| {
-                crate::export::active_export_entry((module, function, args.len() as u32))
-            })
-            .is_some_and(|export| {
-                let index = export.bif_number();
-                index >= 0 && crate::bif_table::function(index) != 0
-            });
-        let direct_vm_fun = module == "erlang"
-            && matches!(
-                (function, args.len()),
-                ("apply", 2 | 3) | ("make_fun", 3) | ("fun_info", 1 | 2)
-            );
-        let result = if direct_bif || direct_vm_fun || crate::debug_env::difftest_unscheduled() {
-            self.eval(module, function, &terms).and_then(|outcome| {
-                to_owned(outcome.term)
-                    .map_err(|error| VmError::Unsupported(format!("result: {error:?}")))
-            })
-        } else {
-            self.eval_scheduled(module, function, &terms, 1)
-                .map(|outcome| outcome.term)
-        };
+        let result = self
+            .eval_scheduled(module, function, &terms, 1)
+            .map(|outcome| outcome.term);
         match result {
             Ok(term) => CallResult::Ok(term),
             Err(VmError::Exception { reason, .. }) => CallResult::Exception {

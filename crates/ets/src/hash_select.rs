@@ -97,59 +97,6 @@ pub struct HashScanEnd {
     pub chunk_slot: Option<usize>,
 }
 
-/// Results of earlier cycles of a trapped `select`: terms on the calling process' heap, which
-/// the collector treats as roots of the trapped call while it waits.
-// Port of the match_list a trapped call carries in its continuation (erl_db_hash.c,
-// select_chunk_on_trap), OTP-29.1.1: the partial list is a term of the process heap, copied
-// once from the table.
-pub struct SavedMatches {
-    terms: Vec<Term>,
-}
-
-impl SavedMatches {
-    /// No results yet.
-    pub fn new() -> Self {
-        Self { terms: Vec::new() }
-    }
-
-    /// Keep the results of a cycle, oldest first. They are already on the process heap.
-    pub fn extend(&mut self, results: &[Term]) -> Result<(), EtsError> {
-        self.terms.extend_from_slice(results);
-        Ok(())
-    }
-
-    /// Whether no result was kept.
-    pub fn is_empty(&self) -> bool {
-        self.terms.is_empty()
-    }
-
-    /// How many results were kept.
-    pub fn len(&self) -> usize {
-        self.terms.len()
-    }
-
-    /// The saved results, oldest first.
-    pub fn into_terms(self) -> Vec<Term> {
-        self.terms
-    }
-
-    /// The saved results, oldest first.
-    pub fn terms(&self) -> &[Term] {
-        &self.terms
-    }
-
-    /// The saved results as collector roots.
-    pub fn roots_mut(&mut self) -> &mut [Term] {
-        &mut self.terms
-    }
-}
-
-impl Default for SavedMatches {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Table {
     /// Whether the table is a hash table (set, bag or duplicate_bag).
     pub fn is_hash(&self) -> bool {
@@ -175,7 +122,7 @@ impl Table {
     // match_traverse, next_slot_w), OTP-29.1.1.
     pub fn hash_modify_cycle(
         &mut self,
-        program: &MatchProgram,
+        matcher: (&MatchProgram, &impl match_spec::MatchContext),
         operation: SelectModify,
         from: Option<usize>,
         fixated_by_me: usize,
@@ -188,7 +135,7 @@ impl Table {
         Self::db_select_hash_modify(
             HashTableWrite::Exclusive(storage),
             (&self.options, &self.fixed, scheduler_reductions),
-            program,
+            matcher,
             operation,
             from,
             fixated_by_me,
@@ -203,7 +150,7 @@ impl crate::TableReadGuard<'_, Table> {
     // match_traverse, next_slot_w), OTP-29.1.1.
     pub fn hash_modify_cycle_shared(
         &self,
-        program: &MatchProgram,
+        matcher: (&MatchProgram, &impl match_spec::MatchContext),
         operation: SelectModify,
         from: Option<usize>,
         fixated_by_me: usize,
@@ -216,7 +163,7 @@ impl crate::TableReadGuard<'_, Table> {
         Table::db_select_hash_modify(
             HashTableWrite::FineLocked(storage, self.hash_resize_state()),
             (&self.options, &self.fixed, scheduler_reductions),
-            program,
+            matcher,
             operation,
             from,
             fixated_by_me,
@@ -235,7 +182,7 @@ impl Table {
             &std::sync::atomic::AtomicUsize,
             u64,
         ),
-        program: &MatchProgram,
+        (program, context): (&MatchProgram, &impl match_spec::MatchContext),
         operation: SelectModify,
         from: Option<usize>,
         fixated_by_me: usize,
@@ -265,7 +212,7 @@ impl Table {
             fixated_by_me,
             |object| {
                 object.with_term_for_filter(keypos, |term, _| {
-                    runner.run_temporary(term, |result| {
+                    runner.run_temporary(term, context, |result| {
                         Ok(match (operation, result) {
                             (SelectModify::Delete, Some(result)) if result == true_atom => {
                                 crate::hash::HashModifyAction::Delete
@@ -320,25 +267,7 @@ impl Table {
     /// `match_traverse` with `select_chunk_on_match_res` for a hash table.
     // Port of erts/emulator/beam/erl_db_hash.c:1835-1960 (match_traverse) and :2176-2200
     // (select_chunk_on_match_res), OTP-29.1.1.
-    pub fn db_select_hash<H: HeapAlloc>(
-        &self,
-        program: &MatchProgram,
-        from: Option<usize>,
-        chunk: Chunk,
-        match_list: Term,
-        dst: &mut H,
-    ) -> Result<(HashScanEnd, Term, usize), EtsError> {
-        self.db_select_hash_with_context(
-            program,
-            from,
-            chunk,
-            match_list,
-            dst,
-            &match_spec::EmptyContext,
-        )
-    }
-
-    pub(crate) fn db_select_hash_with_context<H: HeapAlloc, C: match_spec::MatchContext>(
+    pub fn db_select_hash<H: HeapAlloc, C: match_spec::MatchContext>(
         &self,
         program: &MatchProgram,
         from: Option<usize>,
@@ -399,15 +328,7 @@ impl Table {
         &self,
         program: &MatchProgram,
         from: Option<usize>,
-    ) -> Result<(HashScanEnd, usize), EtsError> {
-        self.db_select_count_hash_budget(program, from, HASH_SELECT_ITERATIONS)
-    }
-
-    pub(crate) fn db_select_count_hash_budget(
-        &self,
-        program: &MatchProgram,
-        from: Option<usize>,
-        budget: isize,
+        context: &impl match_spec::MatchContext,
     ) -> Result<(HashScanEnd, usize), EtsError> {
         let true_atom = Term::atom(global_true());
         let mut runner = program.runner();
@@ -415,7 +336,7 @@ impl Table {
         let end = self.hash_scan(
             program,
             from,
-            budget,
+            HASH_SELECT_ITERATIONS,
             || false,
             |object| {
                 let on_match = |result| {
@@ -424,10 +345,10 @@ impl Table {
                 };
                 if self.options.compressed {
                     object.with_term_for_filter(self.options.keypos, |term, _| {
-                        runner.run_temporary(term, on_match)
+                        runner.run_temporary(term, context, on_match)
                     })
                 } else {
-                    runner.run_temporary(uncompressed_dbterm_tuple(object), on_match)
+                    runner.run_temporary(uncompressed_dbterm_tuple(object), context, on_match)
                 }
             },
         )?;

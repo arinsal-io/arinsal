@@ -60,6 +60,16 @@ impl<T: Task> ProcSchedData<T> {
         self.is_set()
     }
 
+    /// Resolve `erts_proc_sched_data(c_p)` using just the process's scheduler-data field.
+    // Port of erts/emulator/beam/erl_process.h:2595 (erts_proc_sched_data), OTP-29.1.1.
+    #[inline]
+    pub fn erts_proc_sched_data<R>(
+        &self,
+        f: impl for<'a> FnOnce(&'a ErtsSchedulerData<T>) -> R,
+    ) -> Option<R> {
+        raw::with_addr(raw::proc_sched_data(Some(self)), f)
+    }
+
     /// `p->scheduler_data = esdp` when a normal scheduler selects the process to run, `NULL`
     /// at its schedule-out.
     // Port of erts/emulator/beam/erl_process.c:10232 and :9756 (erts_schedule), OTP-29.1.1.
@@ -82,10 +92,8 @@ pub fn erts_proc_sched_data<T: Task, R>(
     c_p: &mut T,
     f: impl for<'a> FnOnce(&mut T, &'a ErtsSchedulerData<T>) -> R,
 ) -> Option<R> {
-    match raw::with_proc(c_p, f) {
-        Ok(result) => Some(result),
-        Err(f) => raw::with::<T, R>(|esdp| f(c_p, esdp)),
-    }
+    let esdp = raw::proc_sched_data(c_p.scheduler_data());
+    raw::with_addr(esdp, |esdp| f(c_p, esdp))
 }
 
 /// `erts_proc_sched_data(p)` for the `Process *` of a C caller on a normal scheduler: `f` on
@@ -107,8 +115,5 @@ pub fn erts_proc_sched_data_ref<T: Task, R>(
     c_p: &T,
     f: impl for<'a> FnOnce(&'a ErtsSchedulerData<T>) -> R,
 ) -> Option<R> {
-    match raw::with_proc_ref(c_p, f) {
-        Ok(result) => Some(result),
-        Err(f) => raw::with::<T, R>(f),
-    }
+    raw::with_addr(raw::proc_sched_data(c_p.scheduler_data()), f)
 }

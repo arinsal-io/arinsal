@@ -359,7 +359,8 @@ impl Task for Victim {
             let this = c_p.task();
             if !this.started {
                 this.started = true;
-                this.own.send(ctx.start_timer(60_000, 1).unwrap()).unwrap();
+                let timer = arinsal_sched::erts_start_timer(esdp, ctx.pid(), 60_000, 1).unwrap();
+                this.own.send(timer).unwrap();
             }
             if ctx.receive().is_some() {
                 ctx.erts_set_self_exiting(|| {});

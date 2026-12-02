@@ -102,7 +102,7 @@ impl Task for Busy {
                 };
             }
             this.1
-                .store(ctx.scheduler_id().unwrap_or(usize::MAX), Ordering::Relaxed);
+                .store(esdp.scheduler_id().unwrap_or(usize::MAX), Ordering::Relaxed);
             *calls = budget;
         })
     }

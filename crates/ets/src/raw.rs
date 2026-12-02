@@ -1,6 +1,9 @@
 //! Raw ETS table-pointer access, kept at the boundary where erts stores `DbTable *` values.
 
-use crate::{OwnedTable, StoredTerm, TableLock};
+use crate::{
+    Db, EtsAllCursor, EtsError, OwnedTable, SchedulerTables, SharedTable, StoredTerm, TableLock,
+    TableOptions, Tid,
+};
 use arinsal_term::Term;
 use arinsal_thr_progress::ErtsThrPrgrLaterOp;
 use std::sync::Arc;
@@ -13,13 +16,47 @@ pub(crate) mod hash_table;
 mod named_table;
 pub(crate) use counter::update_counter_record;
 pub use fixation::DetachedFixation;
-pub(crate) use fixation::FixingProcs;
 pub use fixation::ProcessFixations;
+pub(crate) use fixation::{FixationLock, FixingProcs};
 pub(crate) use fixdel::{FixedDeletionState, FixedDeletions};
-#[cfg(test)]
-pub(crate) use named_table::META_NAME_TAB_BUCKET_COUNT;
 pub use named_table::{RenameNameLocks, init_db, meta_name_tab_lookup};
 pub(crate) use named_table::{insert_named_tab, meta_name_tab_lock, remove_named_tab};
+
+impl Db {
+    /// Create a table with scheduler reference numbers and link it into its owner's list before
+    /// publishing its name. The owner callback unlinks the table when name publication fails.
+    ///
+    /// # Safety
+    /// The caller must be a normal scheduler. The callback must maintain the owner's list
+    /// under its status lock and confine all access to this table to normal schedulers.
+    // Port of erts/emulator/beam/erl_db.c (db_create_table) and erl_binary.h
+    // (erts_create_magic_binary_x), OTP-29.1.1.
+    pub unsafe fn create_with_magic_ref_numbers(
+        &self,
+        tables: &SchedulerTables,
+        cursor: &mut EtsAllCursor,
+        options: TableOptions,
+        refn: [u32; 3],
+        mut owner_tables: impl FnMut(&TableLock, bool) -> Result<(), EtsError>,
+    ) -> Result<Tid, EtsError> {
+        debug_assert_ne!(arinsal_erts_process::erts_get_scheduler_id(), 0);
+        let (shared, table_lock) = SharedTable::new(options, Some(refn))?;
+        tables.save_sched_table(&table_lock);
+        let tid = Tid(shared.clone());
+        if let Err(error) = owner_tables(&table_lock, true) {
+            shared.clear_table_pointer();
+            tables.remove_sched_table(&table_lock, cursor);
+            return Err(error);
+        }
+        if options.named_table && !insert_named_tab(options.name, &table_lock, false) {
+            shared.clear_table_pointer();
+            tables.remove_sched_table(&table_lock, cursor);
+            owner_tables(&table_lock, false)?;
+            return Err(EtsError::NameTaken);
+        }
+        Ok(tid)
+    }
+}
 
 impl StoredTerm {
     /// The validated key field of a stored table object.

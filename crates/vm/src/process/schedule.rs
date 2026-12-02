@@ -109,7 +109,7 @@ impl Task for Process {
                 crate::process::PROCESS_STATE_OFFSET
             );
             let exiting = state & (psflg::EXITING | psflg::FREE) != 0;
-            let dirty = ctx.scheduler_type().is_dirty();
+            let dirty = esdp.scheduler_type().is_dirty();
             crate::proc_create::raw::receive_timeout_schedule_in(c_p, state);
             // Port of erts/emulator/beam/erl_process.c:10183 and 10435, OTP-29.1.1:
             // schedule-in charges local reds until a slice is ready to enter process_main.
@@ -142,7 +142,7 @@ impl Task for Process {
             if !dirty {
                 arinsal_sched::erts_sched_registers(esdp)
                     .registers
-                    .with(|reg| super::executor_run::schedule_in_native(c_p, ctx, reg));
+                    .with(|reg| super::executor_run::schedule_in_native(c_p, esdp, reg));
             }
             true
         })
@@ -152,7 +152,7 @@ impl Task for Process {
     // OTP-29.1.1. Native calls are dispatched by take_dirty_job.
     #[inline(always)]
     fn run(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData, _budget: u32, _calls: &mut u32) {
-        esdp.with_ctx(c_p, super::executor_run::erts_execute_dirty_system_task)
+        super::executor_run::erts_execute_dirty_system_task(c_p, esdp)
     }
 
     // Port of erts/emulator/beam/erl_process.c (sched_thread_func: `process_main(esdp)`) and

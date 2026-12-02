@@ -144,7 +144,7 @@ impl Table {
     // traverse_update_backwards, doit_select_delete, doit_select_replace), OTP-29.1.1.
     pub fn tree_modify_cycle(
         &mut self,
-        program: &MatchProgram,
+        matcher: (&MatchProgram, &impl match_spec::MatchContext),
         operation: SelectModify,
         continuation: Option<(Term, Term)>,
     ) -> Result<(TreeModifyEnd, Term), EtsError> {
@@ -153,7 +153,7 @@ impl Table {
             Storage::CATree(tree) => (None, Some(&*tree)),
             Storage::Hash(_) => return Err(EtsError::BadArg),
         };
-        Self::db_select_modify_tree_common(roots, self.options, program, operation, continuation)
+        Self::db_select_modify_tree_common(roots, self.options, matcher, operation, continuation)
     }
 
     /// Run one ordered mutation cycle using CA-tree base write locks under LCK_WRITE_REC.
@@ -161,7 +161,7 @@ impl Table {
     // db_select_replace_catree), OTP-29.1.1.
     pub fn tree_modify_cycle_shared(
         &self,
-        program: &MatchProgram,
+        matcher: (&MatchProgram, &impl match_spec::MatchContext),
         operation: SelectModify,
         continuation: Option<(Term, Term)>,
     ) -> Result<(TreeModifyEnd, Term), EtsError> {
@@ -171,7 +171,7 @@ impl Table {
         Self::db_select_modify_tree_common(
             (None, Some(tree)),
             self.options,
-            program,
+            matcher,
             operation,
             continuation,
         )
@@ -182,7 +182,7 @@ impl Table {
     fn db_select_modify_tree_common(
         (root, catree): (Option<&mut TreeRoot>, Option<&CATree>),
         options: TableOptions,
-        program: &MatchProgram,
+        (program, context): (&MatchProgram, &impl match_spec::MatchContext),
         operation: SelectModify,
         continuation: Option<(Term, Term)>,
     ) -> Result<(TreeModifyEnd, Term), EtsError> {
@@ -214,7 +214,7 @@ impl Table {
         let true_atom = Term::atom(global_true());
         let mut evaluate = |object: &StoredTerm| {
             object.with_term_for_filter(keypos, |term, _| {
-                runner.run_temporary(term, |result| {
+                runner.run_temporary(term, context, |result| {
                     Ok(match (operation, result) {
                         (SelectModify::Delete, Some(result)) if result == true_atom => {
                             catree::SelectModifyAction::Delete
@@ -326,25 +326,7 @@ impl Table {
 
     /// Run the ordered match traversal, consing each result onto its accumulator.
     // Port of erts/emulator/beam/erl_db_tree.c (doit_select, doit_select_chunk), OTP-29.1.1.
-    pub fn db_select_tree<H: HeapAlloc>(
-        &self,
-        program: &MatchProgram,
-        backwards: bool,
-        after: Option<Term>,
-        chunk: (usize, usize, Term),
-        dst: &mut H,
-    ) -> Result<(TreeScanEnd, Term, usize), EtsError> {
-        self.db_select_tree_with_context(
-            program,
-            backwards,
-            after,
-            chunk,
-            dst,
-            &match_spec::EmptyContext,
-        )
-    }
-
-    pub(crate) fn db_select_tree_with_context<H: HeapAlloc, C: match_spec::MatchContext>(
+    pub fn db_select_tree<H: HeapAlloc, C: match_spec::MatchContext>(
         &self,
         program: &MatchProgram,
         backwards: bool,
@@ -382,22 +364,14 @@ impl Table {
         &self,
         program: &MatchProgram,
         after: Option<Term>,
-    ) -> Result<(TreeScanEnd, usize), EtsError> {
-        self.db_select_count_tree_budget(program, after, TREE_SELECT_ITERATIONS)
-    }
-
-    pub(crate) fn db_select_count_tree_budget(
-        &self,
-        program: &MatchProgram,
-        after: Option<Term>,
-        budget: isize,
+        context: &impl match_spec::MatchContext,
     ) -> Result<(TreeScanEnd, usize), EtsError> {
         let true_atom = Term::atom(global_true());
         let mut runner = program.runner();
         let mut count = 0;
-        let end = self.tree_scan(program, true, after, budget, |object| {
+        let end = self.tree_scan(program, true, after, TREE_SELECT_ITERATIONS, |object| {
             object.with_term_for_filter(self.options.keypos, |term, _| {
-                runner.run_temporary(term, |result| {
+                runner.run_temporary(term, context, |result| {
                     count += usize::from(result == Some(true_atom));
                     Ok(false)
                 })
