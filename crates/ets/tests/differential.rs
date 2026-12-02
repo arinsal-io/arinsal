@@ -3139,7 +3139,7 @@ fn empty_trace_body_against_otp_29() {
 
 #[test]
 fn counter_record_updates_and_errors_match_otp_29() {
-    arinsal_difftest::start_nif_test_scheduler();
+    let _registration = arinsal_difftest::register_ets_test_thread();
     let reference = RefErl::start().expect("OTP 29 reference runtime");
     let beam = reference
         .compile_named(
@@ -3147,8 +3147,8 @@ fn counter_record_updates_and_errors_match_otp_29() {
             r#"
 -module(ets_counter_record).
 -export([run/3]).
-run(Type, Rows, Ops) ->
-    T = ets:new(ets_counter_record, [Type]),
+run(Options, Rows, Ops) ->
+    T = ets:new(ets_counter_record, Options),
     true = ets:insert(T, Rows),
     Result = try ets:update_counter(T, k, Ops) catch error:badarg -> badarg end,
     Sizes = case Result of badarg -> []; _ -> [erts_debug:flat_size(N) || N <- Result] end,
@@ -3178,6 +3178,8 @@ run(Type, Rows, Ops) ->
         vec![op(5, near_max, None)],
         vec![op(5, near_max, None), op(5, -near_max, None)],
         vec![op(5, i64::MAX, None)],
+        vec![op(6, 1, None), op(9, 1, None)],
+        vec![op(10, near_max, None)],
     ];
     let rows = [
         vec![],
@@ -3188,16 +3190,42 @@ run(Type, Rows, Ops) ->
             int(40),
             OwnedTerm::Binary(b"bin".to_vec()),
             int(near_max - 1),
+            int(i64::MAX),
+        ])],
+        vec![tuple(vec![
+            atom("k"),
+            int(1),
+            int(40),
+            OwnedTerm::Binary(b"bin".to_vec()),
+            int(near_max - 1),
+            int(i64::MAX),
+            list(vec![int(7), int(8)]),
+            tuple(vec![atom("nested"), int(9)]),
+            atom("end"),
+            int(near_max),
         ])],
     ];
     let mut registry = Registry::new();
     let mut input = VecHeap::new();
     let key = from_owned(&atom("k"), &mut input).unwrap();
-    for (kind, name) in [
-        (TableType::Set, "set"),
-        (TableType::OrderedSet, "ordered_set"),
-        (TableType::Bag, "bag"),
+    for (kind, name, compressed, concurrent) in [
+        (TableType::Set, "set", false, false),
+        (TableType::OrderedSet, "ordered_set", false, false),
+        (TableType::OrderedSet, "ordered_set", true, false),
+        (TableType::OrderedSet, "ordered_set", true, true),
+        (TableType::Bag, "bag", false, false),
     ] {
+        let mut table_options = options(kind);
+        table_options.compressed = compressed;
+        let mut reference_options = vec![atom(name)];
+        if compressed {
+            reference_options.push(atom("compressed"));
+        }
+        if concurrent {
+            table_options.write_concurrency = WriteConcurrency::Enabled;
+            reference_options.push(tuple(vec![atom("write_concurrency"), atom("true")]));
+        }
+        let reference_options = list(reference_options);
         for objects in &rows {
             for operations in &cases {
                 let specification = operations
@@ -3213,9 +3241,13 @@ run(Type, Rows, Ops) ->
                 let expected = reference.call(
                     "ets_counter_record",
                     "run",
-                    &[atom(name), list(objects.clone()), list(specification)],
+                    &[
+                        reference_options.clone(),
+                        list(objects.clone()),
+                        list(specification),
+                    ],
                 );
-                let tid = registry.create(options(kind)).unwrap();
+                let tid = registry.create(table_options).unwrap();
                 let mut table = registry.get_mut(&tid).unwrap();
                 let input_rows = objects
                     .iter()
@@ -3246,7 +3278,7 @@ run(Type, Rows, Ops) ->
                 assert_eq!(
                     expected,
                     CallResult::Ok(tuple(vec![result, sizes, owned_list(&lookup)])),
-                    "{kind:?} {objects:?} {operations:?}"
+                    "{reference_options:?} {objects:?} {operations:?}"
                 );
             }
         }

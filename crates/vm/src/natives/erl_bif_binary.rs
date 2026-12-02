@@ -6,8 +6,6 @@
 //! search that runs out of loop iterations keeps its context in a magic binary, disables
 //! collection and `BIF_TRAP3`s to the hidden `erlang:binary_find_trap/3` export.
 
-use std::ops::Deref;
-
 use crate::bif_traps::TrapContext;
 use crate::natives::bif::{badarg, bif_badarg, bif_ret, bif_system_limit, bump_reds};
 use crate::natives::erl_bif_lists::bif_trap;
@@ -16,9 +14,12 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::raw::{BinRef, Cons};
 use arinsal_term::{
-    HeapAlloc, HeapFactory, MagicBin, ProcessHeap, Term, TermBuilder, TermError, TermKind,
-    global_atoms,
+    HeapAlloc, HeapFactory, MagicBin, MagicRef, ProcessHeap, Term, TermBuilder, TermError,
+    TermKind, global_atoms,
 };
+
+mod raw;
+use raw::{AhoCorasick, BoyerMoore, NodePtr};
 
 static BINARY_FIND_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
@@ -119,167 +120,28 @@ fn proper_list(term: Term) -> Result<Vec<Term>, TermError> {
 // Boyer–Moore and Aho–Corasick search used by the `binary` BIFs.
 
 const ALPHABET_SIZE: usize = 256;
-const NO_NODE: usize = usize::MAX;
 const MC_LOOP_FACTOR: usize = 8;
 
 /// Compiled search data shared by `binary:compile_pattern/1` and search calls.
-#[derive(Clone)]
-pub(crate) enum SearchPattern {
-    BoyerMoore(BoyerMoore),
-    AhoCorasick(AhoCorasick),
+#[derive(Clone, Copy)]
+enum SearchPattern<'a> {
+    BoyerMoore(&'a BoyerMoore),
+    AhoCorasick(&'a AhoCorasick),
 }
 
-/// Temporary search data belongs to one BIF call; compiled patterns retain their magic owner.
-pub(crate) enum SearchPatternHandle {
-    Owned(SearchPattern),
-    /// The compiled pattern's magic binary (`erts_magic_ref2bin` of the `{bm | ac, Ref}`).
-    Shared(arinsal_term::MagicBin),
-}
-
-impl Deref for SearchPatternHandle {
-    type Target = SearchPattern;
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Owned(pattern) => pattern,
-            Self::Shared(magic) => magic
-                .downcast_ref::<SearchPattern>()
-                .expect("a shared pattern handle holds a compiled pattern"),
-        }
-    }
-}
-
-// erl_bif_binary.c: cleanup_my_data_bm / cleanup_my_data_ac are the destructors of the
-// compiled pattern binaries.
-arinsal_term::magic_payload!(SearchPattern => cleanup_my_data);
-
-impl SearchPattern {
-    /// Build the search data selected by OTP from the number of patterns.
-    // Port of erts/emulator/beam/erl_bif_binary.c:470-615 (create_bmdata,
-    // ac_add_one_pattern, ac_compute_failure_functions), OTP-29.1.1.
-    pub(crate) fn compile_single(pattern: &[u8]) -> Result<Self, TermError> {
-        if pattern.is_empty() {
-            return Err(TermError::BadArg);
-        }
-        Ok(Self::BoyerMoore(BoyerMoore::new(pattern)?))
+impl<'a> SearchPattern<'a> {
+    // Port of erts/emulator/beam/erl_bif_binary.c (maybe_binary_match_compile), OTP-29.1.1.
+    fn from_binary(bin: &'a MagicRef) -> Option<Self> {
+        bin.downcast_ref::<BoyerMoore>()
+            .map(Self::BoyerMoore)
+            .or_else(|| bin.downcast_ref::<AhoCorasick>().map(Self::AhoCorasick))
     }
 
-    pub(crate) fn compile(patterns: Vec<Vec<u8>>) -> Result<Self, TermError> {
-        if patterns.len() == 1 {
-            return Self::compile_single(&patterns[0]);
-        }
-        Ok(Self::AhoCorasick(AhoCorasick::new(&patterns)?))
-    }
-
-    pub(crate) fn tag(&self) -> &'static str {
+    fn tag(self) -> &'static str {
         match self {
             Self::BoyerMoore(_) => "bm",
             Self::AhoCorasick(_) => "ac",
         }
-    }
-
-    /// Payload bytes allocated by OTP's `create_bmdata` or `create_acdata`.
-    pub(crate) fn erts_payload_size(&self) -> usize {
-        match self {
-            Self::BoyerMoore(pattern) => pattern.erts_payload_size,
-            Self::AhoCorasick(trie) => trie.erts_payload_size,
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct BoyerMoore {
-    data: Vec<[u8; 8]>,
-    width: usize,
-    pattern_offset: usize,
-    good_shift_offset: usize,
-    bad_shift_offset: usize,
-    erts_payload_size: usize,
-}
-
-impl BoyerMoore {
-    // Port of erts/emulator/beam/erl_bif_binary.c:385-515 (compute shifts and
-    // create_bmdata), OTP-29.1.1.
-    fn new(pattern: &[u8]) -> Result<Self, TermError> {
-        let width = pattern.len();
-        if width == 0 {
-            return Err(TermError::BadArg);
-        }
-        // BMData and its aligned arrays share one magic-binary allocation in ERTS.
-        let pattern_offset: usize = 4;
-        let pattern_words = width.div_ceil(8);
-        let good_shift_offset = pattern_offset
-            .checked_add(pattern_words)
-            .ok_or(TermError::SystemLimit)?;
-        let bad_shift_offset = good_shift_offset
-            .checked_add(if width > 1 { width } else { 0 })
-            .ok_or(TermError::SystemLimit)?;
-        let data_words = bad_shift_offset
-            .checked_add(if width > 1 { ALPHABET_SIZE } else { 0 })
-            .ok_or(TermError::SystemLimit)?;
-        let erts_payload_size = data_words.checked_mul(8).ok_or(TermError::SystemLimit)?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(data_words)
-            .map_err(|_| TermError::SystemLimit)?;
-        data.resize(data_words, [0; 8]);
-        data[0] = (width as u64).to_ne_bytes();
-        data[1] = (pattern_offset as u64).to_ne_bytes();
-        data[2] = (good_shift_offset as u64).to_ne_bytes();
-        data[3] = (bad_shift_offset as u64).to_ne_bytes();
-        for (index, byte) in pattern.iter().copied().enumerate() {
-            data[pattern_offset + index / 8][index % 8] = byte;
-        }
-
-        if width > 1 {
-            for index in 0..width {
-                data[good_shift_offset + index] = (width as u64).to_ne_bytes();
-            }
-            for index in 0..ALPHABET_SIZE {
-                data[bad_shift_offset + index] = (width as u64).to_ne_bytes();
-            }
-            for index in 0..width - 1 {
-                data[bad_shift_offset + pattern[index] as usize] =
-                    ((width - index - 1) as u64).to_ne_bytes();
-            }
-            let suffixes = suffixes(pattern)?;
-            let mut j = 0;
-            for i in (-1_isize..=(width as isize - 1)).rev() {
-                if i == -1 || suffixes[i as usize] == i + 1 {
-                    while j < width as isize - 1 - i {
-                        let slot = good_shift_offset + j as usize;
-                        if u64::from_ne_bytes(data[slot]) == width as u64 {
-                            data[slot] = ((width as isize - 1 - i) as u64).to_ne_bytes();
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            for i in 0..=(width as isize - 2) {
-                data[good_shift_offset + width - 1 - suffixes[i as usize] as usize] =
-                    ((width as isize - 1 - i) as u64).to_ne_bytes();
-            }
-        }
-
-        Ok(Self {
-            data,
-            width,
-            pattern_offset,
-            good_shift_offset,
-            bad_shift_offset,
-            erts_payload_size,
-        })
-    }
-
-    fn pattern_byte(&self, index: usize) -> u8 {
-        self.data[self.pattern_offset + index / 8][index % 8]
-    }
-
-    fn good_shift(&self, index: usize) -> usize {
-        u64::from_ne_bytes(self.data[self.good_shift_offset + index]) as usize
-    }
-
-    fn bad_shift(&self, index: usize) -> usize {
-        u64::from_ne_bytes(self.data[self.bad_shift_offset + index]) as usize
     }
 }
 
@@ -313,123 +175,6 @@ fn suffixes(pattern: &[u8]) -> Result<Vec<isize>, TermError> {
     Ok(suffixes)
 }
 
-#[derive(Clone)]
-pub(crate) struct AhoCorasick {
-    nodes: Vec<Node>,
-    erts_payload_size: usize,
-}
-
-#[derive(Clone)]
-struct Node {
-    depth: u32,
-    final_pattern: i32,
-    failure: usize,
-    edges: [usize; ALPHABET_SIZE],
-}
-
-impl Node {
-    fn new(depth: u32) -> Self {
-        Self {
-            depth,
-            final_pattern: 0,
-            failure: NO_NODE,
-            edges: [NO_NODE; ALPHABET_SIZE],
-        }
-    }
-}
-
-impl AhoCorasick {
-    // Port of erts/emulator/beam/erl_bif_binary.c:518-615
-    // (ac_add_one_pattern, ac_compute_failure_functions), OTP-29.1.1.
-    fn new(patterns: &[Vec<u8>]) -> Result<Self, TermError> {
-        let max_nodes = patterns
-            .iter()
-            .try_fold(1_usize, |sum, pattern| sum.checked_add(pattern.len()))
-            .ok_or(TermError::SystemLimit)?;
-        // Port of AC_SIZE: reserve one C ACNode per input byte plus the root and one ACTrie.
-        const C_AC_NODE_SIZE: usize = 2064;
-        const C_AC_TRIE_SIZE: usize = 16;
-        let erts_payload_size = max_nodes
-            .checked_mul(C_AC_NODE_SIZE)
-            .and_then(|nodes| nodes.checked_add(C_AC_TRIE_SIZE))
-            .ok_or(TermError::SystemLimit)?;
-        let mut nodes = Vec::new();
-        nodes
-            .try_reserve_exact(max_nodes)
-            .map_err(|_| TermError::SystemLimit)?;
-        nodes.push(Node::new(0));
-
-        for (pattern_index, pattern) in patterns.iter().enumerate() {
-            let final_pattern =
-                i32::try_from(pattern_index + 1).map_err(|_| TermError::SystemLimit)?;
-            let mut state = 0;
-            for (offset, &byte) in pattern.iter().enumerate() {
-                let next = nodes[state].edges[byte as usize];
-                if next == NO_NODE {
-                    let next = nodes.len();
-                    let depth = u32::try_from(offset + 1).map_err(|_| TermError::SystemLimit)?;
-                    nodes.push(Node::new(depth));
-                    nodes[state].edges[byte as usize] = next;
-                    state = next;
-                } else {
-                    state = next;
-                }
-            }
-            if nodes[state].final_pattern == 0 {
-                nodes[state].final_pattern = final_pattern;
-            }
-        }
-
-        let mut queue = Vec::new();
-        queue
-            .try_reserve_exact(nodes.len().saturating_sub(1))
-            .map_err(|_| TermError::SystemLimit)?;
-        for byte in 0..ALPHABET_SIZE {
-            let child = nodes[0].edges[byte];
-            if child != NO_NODE {
-                nodes[child].failure = 0;
-                queue.push(child);
-            }
-        }
-
-        let mut queue_head = 0;
-        while queue_head < queue.len() {
-            let parent = queue[queue_head];
-            queue_head += 1;
-            for byte in 0..ALPHABET_SIZE {
-                let child = nodes[parent].edges[byte];
-                if child == NO_NODE {
-                    continue;
-                }
-                queue.push(child);
-                let mut failure = nodes[parent].failure;
-                while failure != NO_NODE && nodes[failure].edges[byte] == NO_NODE {
-                    failure = nodes[failure].failure;
-                }
-                let target = if failure == NO_NODE {
-                    let root_target = nodes[0].edges[byte];
-                    if root_target == NO_NODE {
-                        0
-                    } else {
-                        root_target
-                    }
-                } else {
-                    nodes[failure].edges[byte]
-                };
-                nodes[child].failure = target;
-                if nodes[child].final_pattern == 0 && nodes[target].final_pattern != 0 {
-                    nodes[child].final_pattern = -1;
-                }
-            }
-        }
-        nodes[0].failure = 0;
-        Ok(Self {
-            nodes,
-            erts_payload_size,
-        })
-    }
-}
-
 enum SearchState {
     BoyerMooreFirst {
         position: usize,
@@ -442,13 +187,13 @@ enum SearchState {
         done: bool,
     },
     AhoCorasickFirst {
-        state: usize,
+        state: NodePtr,
         position: usize,
-        candidate: Option<(usize, usize)>,
+        candidate: Option<(NodePtr, usize)>,
         done: bool,
     },
     AhoCorasickAll {
-        state: usize,
+        state: NodePtr,
         position: usize,
         found: Vec<(usize, usize)>,
         done: bool,
@@ -456,110 +201,67 @@ enum SearchState {
 }
 
 /// Resumable OTP binary search state.
-pub(crate) struct SearchWalk {
+struct SearchWalk {
     len: usize,
     scope: (usize, usize),
-    pattern: SearchPatternHandle,
     state: SearchState,
 }
 
 impl SearchWalk {
-    fn pattern_payload_size(&self) -> usize {
-        self.pattern.erts_payload_size()
-    }
-
-    /// `bf_context_export` of the pattern: the compiled data lives in a magic binary that the
-    /// trap's third argument names (`ctx->pat_term`); a pattern that is already compiled
-    /// (`{bm | ac, Ref}`) is that binary.
-    pub(crate) fn export_pattern(&mut self, orig_size: usize) -> MagicBin {
-        if let SearchPatternHandle::Shared(owner) = &self.pattern {
-            return owner.clone();
-        }
-        let bin = MagicBin::with_orig_size_and_refn(
-            (*self.pattern).clone(),
-            orig_size,
-            arinsal_sched::unique::next_ref_words(),
-        );
-        self.pattern = SearchPatternHandle::Shared(bin.clone());
-        bin
-    }
-
-    /// `ctx->pat_bin = pat_bin`: the pattern of the trap's third argument.
-    pub(crate) fn set_pattern(&mut self, owner: MagicBin) {
-        self.pattern = SearchPatternHandle::Shared(owner);
-    }
-
     /// Start searching at `scope.0` and stop at `scope.1`.
     // Port of erts/emulator/beam/erl_bif_binary.c:624-635, 827-833,
     // 892-900 (search-state initialization), OTP-29.1.1.
-    pub(crate) fn new(
+    fn new(
         len: usize,
-        pattern: SearchPatternHandle,
+        pattern: SearchPattern<'_>,
         scope: (usize, usize),
         first_only: bool,
     ) -> Self {
-        let too_short = match &*pattern {
-            SearchPattern::BoyerMoore(bm) => bm.width > scope.1 - scope.0,
-            SearchPattern::AhoCorasick(_) => false,
-        };
-        let state = match (&*pattern, first_only) {
-            (SearchPattern::BoyerMoore(_), true) => SearchState::BoyerMooreFirst {
+        let state = match (pattern, first_only) {
+            (SearchPattern::BoyerMoore(bm), true) => SearchState::BoyerMooreFirst {
                 position: scope.0,
                 found: None,
-                done: too_short,
+                done: bm.width > scope.1 - scope.0,
             },
-            (SearchPattern::BoyerMoore(_), false) => SearchState::BoyerMooreAll {
+            (SearchPattern::BoyerMoore(bm), false) => SearchState::BoyerMooreAll {
                 position: scope.0,
                 found: Vec::new(),
-                done: too_short,
+                done: bm.width > scope.1 - scope.0,
             },
-            (SearchPattern::AhoCorasick(_), true) => SearchState::AhoCorasickFirst {
-                state: 0,
+            (SearchPattern::AhoCorasick(ac), true) => SearchState::AhoCorasickFirst {
+                state: ac.root(),
                 position: scope.0,
                 candidate: None,
                 done: scope.0 == scope.1,
             },
-            (SearchPattern::AhoCorasick(_), false) => SearchState::AhoCorasickAll {
-                state: 0,
+            (SearchPattern::AhoCorasick(ac), false) => SearchState::AhoCorasickAll {
+                state: ac.root(),
                 position: scope.0,
                 found: Vec::new(),
                 done: scope.0 == scope.1,
             },
         };
-        Self {
-            len,
-            scope,
-            pattern,
-            state,
-        }
+        Self { len, scope, state }
     }
 
     /// Scan at most `budget` internal OTP search reductions.
     // Port of erts/emulator/beam/erl_bif_binary.c:637-699, 729-824,
     // 834-890, 918-1000 (incremental search loops), OTP-29.1.1.
-    pub(crate) fn step(&mut self, bytes: &[u8], budget: usize) -> (bool, usize) {
+    fn step(&mut self, pattern: SearchPattern<'_>, bytes: &[u8], budget: usize) -> (bool, usize) {
         if budget == 0 {
             return (self.is_done(), 0);
         }
-        match &*self.pattern {
+        match pattern {
             SearchPattern::BoyerMoore(pattern) => {
                 Self::step_boyer_moore(pattern, bytes, self.scope.1, budget, &mut self.state)
             }
-            SearchPattern::AhoCorasick(pattern) => match &mut self.state {
-                SearchState::AhoCorasickFirst { .. } => Self::step_aho_corasick_first(
-                    pattern,
-                    bytes,
-                    self.scope,
-                    budget,
-                    &mut self.state,
-                ),
-                SearchState::AhoCorasickAll { .. } => Self::step_aho_corasick_all(
-                    pattern,
-                    bytes,
-                    self.scope.1,
-                    budget,
-                    &mut self.state,
-                ),
+            SearchPattern::AhoCorasick(_) => match &mut self.state {
+                SearchState::AhoCorasickFirst { .. } => {
+                    Self::step_aho_corasick_first(bytes, self.scope, budget, &mut self.state)
+                }
+                SearchState::AhoCorasickAll { .. } => {
+                    Self::step_aho_corasick_all(bytes, self.scope.1, budget, &mut self.state)
+                }
                 _ => unreachable!("pattern and search state are constructed together"),
             },
         }
@@ -582,10 +284,7 @@ impl SearchWalk {
                     return None;
                 }
                 let (node, start) = (*candidate)?;
-                let SearchPattern::AhoCorasick(pattern) = &*self.pattern else {
-                    unreachable!("Aho–Corasick state uses an Aho–Corasick pattern")
-                };
-                Some((start, pattern.nodes[node].depth as usize))
+                Some((start, node.depth()))
             }
         }
     }
@@ -787,7 +486,6 @@ impl SearchWalk {
     // Port of erts/emulator/beam/erl_bif_binary.c:637-699 (ac_find_first_match),
     // OTP-29.1.1.
     fn step_aho_corasick_first(
-        pattern: &AhoCorasick,
         bytes: &[u8],
         scope: (usize, usize),
         budget: usize,
@@ -808,34 +506,29 @@ impl SearchWalk {
         let mut done = *saved_done;
         let mut work = 0;
         while !done && position < scope.1 && work < budget {
-            let byte = bytes[position] as usize;
-            while pattern.nodes[current].edges[byte] == NO_NODE
-                && pattern.nodes[current].failure != current
-            {
-                current = pattern.nodes[current].failure;
+            let byte = bytes[position];
+            while current.edge(byte).is_none() && current.failure() != current {
+                current = current.failure();
             }
-            let next = pattern.nodes[current].edges[byte];
-            if next != NO_NODE {
+            if let Some(next) = current.edge(byte) {
                 current = next;
             }
             position += 1;
             work += 1;
             if let Some((_, candidate_start)) = candidate
-                && (position - pattern.nodes[current].depth as usize) > candidate_start
+                && (position - current.depth()) > candidate_start
             {
                 done = true;
                 break;
             }
-            if pattern.nodes[current].final_pattern != 0 {
+            if current.final_pattern() != 0 {
                 let mut result_node = current;
-                while pattern.nodes[result_node].final_pattern < 0 {
-                    result_node = pattern.nodes[result_node].failure;
+                while result_node.final_pattern() < 0 {
+                    result_node = result_node.failure();
                 }
-                let start = position - pattern.nodes[result_node].depth as usize;
+                let start = position - result_node.depth();
                 let replace = candidate.is_none_or(|(old_node, old_start)| {
-                    start < old_start
-                        || (start == old_start
-                            && pattern.nodes[old_node].depth < pattern.nodes[current].depth)
+                    start < old_start || (start == old_start && old_node.depth() < current.depth())
                 });
                 if replace {
                     candidate = Some((result_node, start));
@@ -853,7 +546,6 @@ impl SearchWalk {
     // Port of erts/emulator/beam/erl_bif_binary.c:729-824
     // (ac_find_all_non_overlapping), OTP-29.1.1.
     fn step_aho_corasick_all(
-        pattern: &AhoCorasick,
         bytes: &[u8],
         end: usize,
         budget: usize,
@@ -875,31 +567,27 @@ impl SearchWalk {
         let mut work = 0;
         // `if (--reds == 0)` before each byte: a call with `budget` left scans `budget - 1`.
         while !done && position < end && work + 1 < budget {
-            let byte = bytes[position] as usize;
-            while pattern.nodes[current].edges[byte] == NO_NODE
-                && pattern.nodes[current].failure != current
-            {
-                current = pattern.nodes[current].failure;
+            let byte = bytes[position];
+            while current.edge(byte).is_none() && current.failure() != current {
+                current = current.failure();
             }
-            let next = pattern.nodes[current].edges[byte];
-            if next != NO_NODE {
+            if let Some(next) = current.edge(byte) {
                 current = next;
             }
             position += 1;
             work += 1;
-            if pattern.nodes[current].final_pattern != 0 {
+            if current.final_pattern() != 0 {
                 let mut result_node = current;
-                while pattern.nodes[result_node].final_pattern != 0 {
-                    while pattern.nodes[result_node].final_pattern < 0 {
-                        result_node = pattern.nodes[result_node].failure;
+                while result_node.final_pattern() != 0 {
+                    while result_node.final_pattern() < 0 {
+                        result_node = result_node.failure();
                     }
-                    let result_start = position - pattern.nodes[result_node].depth as usize;
+                    let result_start = position - result_node.depth();
                     let mut retained = found.len();
                     while retained > 0
                         && (found[retained - 1].0 > result_start
                             || (found[retained - 1].0 == result_start
-                                && found[retained - 1].1
-                                    < pattern.nodes[result_node].depth as usize))
+                                && found[retained - 1].1 < result_node.depth()))
                     {
                         retained -= 1;
                     }
@@ -916,9 +604,9 @@ impl SearchWalk {
                             };
                             found.reserve_exact(additional);
                         }
-                        found.push((result_start, pattern.nodes[result_node].depth as usize));
+                        found.push((result_start, result_node.depth()));
                     }
-                    result_node = pattern.nodes[result_node].failure;
+                    result_node = result_node.failure();
                 }
             }
         }
@@ -942,11 +630,12 @@ mod tests {
         scope: (usize, usize),
         first_only: bool,
     ) -> Vec<(usize, usize)> {
-        let pattern =
-            SearchPatternHandle::Owned(SearchPattern::compile(vec![needle.to_vec()]).unwrap());
+        arinsal_difftest::start_test_allocators();
+        let bin = BoyerMoore::create(needle).unwrap();
+        let pattern = SearchPattern::from_binary(&bin).unwrap();
         let mut walk = SearchWalk::new(bytes.len(), pattern, scope, first_only);
         let mut steps = 0;
-        while !walk.step(bytes, 10).0 {
+        while !walk.step(pattern, bytes, 10).0 {
             steps += 1;
             assert!(steps < bytes.len() + 2, "search made no progress");
         }
@@ -976,55 +665,50 @@ mod tests {
     }
 }
 
-fn compile_search_pattern(term: Term) -> Result<SearchPattern, TermError> {
+// Port of erts/emulator/beam/erl_bif_binary.c (do_binary_match_compile), OTP-29.1.1.
+fn compile_search_pattern(term: Term) -> Result<MagicBin, TermError> {
     match term.classify() {
-        TermKind::Bitstring => with_binary_input(term, SearchPattern::compile_single),
+        TermKind::Bitstring => with_binary_input(term, BoyerMoore::create),
         TermKind::List => {
-            let (head, tail) =
-                arinsal_term::erl_iolist::iolist_cons(term).ok_or(TermError::BadArg)?;
-            if tail == Term::NIL && head.classify() == TermKind::Bitstring {
-                return with_binary_input(head, SearchPattern::compile_single);
-            }
-            let mut patterns = Vec::new();
+            let mut characters = 0_usize;
             let mut remaining = term;
             while remaining != Term::NIL {
                 let Some((candidate, tail)) = cons_cell(remaining) else {
                     return Err(TermError::BadArg);
                 };
-                let bytes =
-                    arinsal_term::erl_bits::binary_bytes(candidate).ok_or(TermError::BadArg)?;
-                if bytes.is_empty() {
+                let binary = BinRef::try_from(candidate).map_err(|_| TermError::BadArg)?;
+                let bits = binary.bit_len();
+                if bits == 0 || !bits.is_multiple_of(8) {
                     return Err(TermError::BadArg);
                 }
-                patterns.push(bytes);
+                characters = characters
+                    .checked_add(bits / 8)
+                    .ok_or(TermError::SystemLimit)?;
                 remaining = tail;
             }
-            SearchPattern::compile(patterns)
+            let (head, tail) = cons_cell(term).ok_or(TermError::BadArg)?;
+            if tail == Term::NIL {
+                return with_binary_input(head, BoyerMoore::create);
+            }
+            let mut remaining = term;
+            AhoCorasick::create(
+                characters,
+                std::iter::from_fn(|| {
+                    let (head, tail) = cons_cell(remaining)?;
+                    remaining = tail;
+                    Some(head)
+                }),
+            )
         }
         _ => Err(TermError::BadArg),
     }
 }
 
 // Port of erts/emulator/beam/erl_bif_binary.c:1004-1113, 1230-1270 (pattern extraction), OTP-29.1.1.
-fn pattern(term: Term) -> Result<SearchPatternHandle, TermError> {
-    if arinsal_term::erl_term::tuple_arity(term) == Some(2) {
-        let tag =
-            atom_name(arinsal_term::erl_term::tuple_element(term, 0).ok_or(TermError::BadArg)?)
-                .filter(|tag| matches!(tag.as_str(), "bm" | "ac"));
-        if let Some(tag) = tag {
-            let reference =
-                arinsal_term::erl_term::tuple_element(term, 1).ok_or(TermError::BadArg)?;
-            let owner = reference.magic_owner().ok_or(TermError::BadArg)?;
-            if owner
-                .downcast_ref::<SearchPattern>()
-                .is_none_or(|compiled| compiled.tag() != tag.as_str())
-            {
-                return Err(TermError::BadArg);
-            }
-            return Ok(SearchPatternHandle::Shared(owner));
-        }
-    }
-    Ok(SearchPatternHandle::Owned(compile_search_pattern(term)?))
+fn compiled_pattern(term: Term) -> Option<(Term, SearchPattern<'static>)> {
+    let (tag, reference) = arinsal_term::raw::Tuple2::try_from(term).ok()?.pair();
+    let pattern = SearchPattern::from_binary(raw::magic_ref(reference)?)?;
+    (global_atoms().text(tag.as_atom()?)? == pattern.tag()).then_some((reference, pattern))
 }
 
 // Port of erts/emulator/beam/erl_bif_binary.c:1004-1113 (binary_compile_pattern_1), OTP-29.1.1.
@@ -1033,13 +717,9 @@ fn compile_pattern_result<H: HeapAlloc + ?Sized>(
     arg: Term,
 ) -> Result<Term, TermError> {
     let compiled = compile_search_pattern(arg)?;
-    let orig_size = arinsal_term::MAGIC_BIN_DATA_OFFSET + compiled.erts_payload_size();
-    let tag = Term::atom(global_atoms().intern(compiled.tag()).expect("atom"));
-    let reference = TermBuilder::new(heap).magic_ref(MagicBin::with_orig_size_and_refn(
-        compiled,
-        orig_size,
-        arinsal_sched::unique::next_ref_words(),
-    ));
+    let pattern = SearchPattern::from_binary(&compiled).expect("compiled search pattern");
+    let tag = Term::atom(global_atoms().intern(pattern.tag()).expect("atom"));
+    let reference = TermBuilder::new(heap).magic_ref(compiled);
     TermBuilder::new(heap)
         .tuple(&[tag, reference])
         .map_err(|_| TermError::SystemLimit)
@@ -1099,7 +779,7 @@ pub(crate) enum BinarySearchKind {
 }
 
 /// Resumable state for `binary:match/2,3`, `matches/2,3`, and `split/2,3`.
-pub(crate) struct BinarySearchWalk {
+struct BinarySearchWalk {
     subject: Term,
     walk: SearchWalk,
     kind: BinarySearchKind,
@@ -1110,67 +790,17 @@ pub(crate) struct BinarySearchWalk {
 }
 
 impl BinarySearchWalk {
-    /// `ctx->pat_bin = pat_bin` of `binary_find_trap`.
-    fn set_pattern(&mut self, owner: MagicBin) {
-        self.walk.set_pattern(owner);
-    }
-
-    /// `bf_context_export`'s pattern: see [`SearchWalk::export_pattern`].
-    fn export_pattern(&mut self) -> MagicBin {
-        let size = arinsal_term::MAGIC_BIN_DATA_OFFSET + self.walk.pattern_payload_size();
-        self.walk.export_pattern(size)
-    }
-
-    /// Parse BIF options and prepare a Boyer–Moore or Aho–Corasick walk.
-    pub fn new(kind: BinarySearchKind, args: &[Term]) -> Result<Self, TermError> {
-        let compiled = pattern(args[1])?;
-        let (walk, split_trim, split_trim_all, first_only) = with_binary_input(args[0], |bytes| {
-            let (scope, first_only, split_trim, split_trim_all) = match kind {
-                BinarySearchKind::Match => (
-                    if args.len() == 3 {
-                        match_scope(bytes.len(), args[2])?
-                    } else {
-                        (0, bytes.len())
-                    },
-                    true,
-                    false,
-                    false,
-                ),
-                BinarySearchKind::Matches => (
-                    if args.len() == 3 {
-                        match_scope(bytes.len(), args[2])?
-                    } else {
-                        (0, bytes.len())
-                    },
-                    false,
-                    false,
-                    false,
-                ),
-                BinarySearchKind::Split => {
-                    let (global, trim, trim_all, scope) = if args.len() == 3 {
-                        split_options(bytes.len(), args[2])?
-                    } else {
-                        (false, false, false, (0, bytes.len()))
-                    };
-                    (scope, !global, trim, trim_all)
-                }
-            };
-            Ok((
-                SearchWalk::new(bytes.len(), compiled, scope, first_only),
-                split_trim,
-                split_trim_all,
-                first_only,
-            ))
-        })?;
-        let global = !first_only;
-        Ok(Self {
-            subject: args[0],
-            walk,
-            kind,
-            split_trim,
-            split_trim_all,
-            global,
-            result: None,
+    // Port of erts/emulator/beam/erl_bif_binary.c (do_binary_find, BFSearch), OTP-29.1.1.
+    fn search(
+        &mut self,
+        pattern: SearchPattern<'_>,
+        budget: usize,
+    ) -> Result<(bool, usize), TermError> {
+        if self.walk.is_done() {
+            return Ok((true, 0));
+        }
+        with_binary_input(self.subject, |bytes| {
+            Ok(self.walk.step(pattern, bytes, budget))
         })
     }
 
@@ -1179,21 +809,25 @@ impl BinarySearchWalk {
     /// until the result is built or `budget` loop iterations are used.
     // Port of erts/emulator/beam/erl_bif_binary.c (do_binary_find, do_match_global_result,
     // do_split_global_result), OTP-29.1.1.
-    pub fn step(
+    fn step(
         &mut self,
+        pattern: SearchPattern<'_>,
         heap: &mut ProcessHeap,
         budget: usize,
     ) -> Result<(Option<Term>, usize), TermError> {
-        let mut work = 0;
-        if !self.walk.is_done() {
-            let (done, used) =
-                with_binary_input(self.subject, |bytes| Ok(self.walk.step(bytes, budget)))
-                    .expect("search subject remains a live binary");
-            if !done {
-                return Ok((None, used));
-            }
-            work = used;
+        let (done, work) = self.search(pattern, budget)?;
+        if !done {
+            return Ok((None, work));
         }
+        self.build_result(heap, budget, work)
+    }
+
+    fn build_result(
+        &mut self,
+        heap: &mut ProcessHeap,
+        budget: usize,
+        work: usize,
+    ) -> Result<(Option<Term>, usize), TermError> {
         if self.global && self.walk.match_count() > 0 {
             return self.global_result(heap, budget, work);
         }
@@ -1493,7 +1127,7 @@ const ERTS_BINARY_FIND_CONTEXT_SIZE: usize = 312;
 /// The search loop's iterations per reduction (`ctx->loop_factor`).
 const SEARCH_LOOP_FACTOR: usize = 10;
 
-type FindHolder = TrapContext<BinarySearchWalk>;
+type FindHolder = TrapContext<Option<BinarySearchWalk>>;
 
 arinsal_term::magic_payload!(FindHolder => bf_context_destructor);
 
@@ -1547,40 +1181,123 @@ fn binary_find(
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let args = crate::bif_table::bif_arg_vec(reg, arity);
-    let mut search = match BinarySearchWalk::new(kind, &args) {
-        Ok(search) => search,
-        Err(error) => return find_error(c_p, error),
+    let (subject, pattern_arg, options) = if arity == 3 {
+        let [subject, pattern, options] = crate::bif_table::bif_args::<3>(reg);
+        (subject, pattern, options)
+    } else {
+        let [subject, pattern] = crate::bif_table::bif_args::<2>(reg);
+        (subject, pattern, Term::NIL)
+    };
+    let Ok(subject_bin) = BinRef::try_from(subject) else {
+        return bif_badarg(c_p);
+    };
+    let bits = subject_bin.bit_len();
+    if !bits.is_multiple_of(8) {
+        return bif_badarg(c_p);
+    }
+    let len = bits / 8;
+    let (global, split_trim, split_trim_all, scope) = match kind {
+        BinarySearchKind::Match | BinarySearchKind::Matches => {
+            let Ok(scope) = match_scope(len, options) else {
+                return bif_badarg(c_p);
+            };
+            (
+                matches!(kind, BinarySearchKind::Matches),
+                false,
+                false,
+                scope,
+            )
+        }
+        BinarySearchKind::Split => match split_options(len, options) {
+            Ok(options) => options,
+            Err(error) => return find_error(c_p, error),
+        },
+    };
+    let mut owned_pattern = None;
+    let (pat_term, pattern) = if pattern_arg.classify() == TermKind::Tuple {
+        let Some(compiled) = compiled_pattern(pattern_arg) else {
+            return bif_badarg(c_p);
+        };
+        compiled
+    } else {
+        let compiled = match compile_search_pattern(pattern_arg) {
+            Ok(compiled) => owned_pattern.insert(compiled),
+            Err(error) => return find_error(c_p, error),
+        };
+        (
+            Term::NON_VALUE,
+            SearchPattern::from_binary(compiled).expect("compiled search pattern"),
+        )
+    };
+    let mut search = BinarySearchWalk {
+        subject,
+        walk: SearchWalk::new(len, pattern, scope, !global),
+        kind,
+        split_trim,
+        split_trim_all,
+        global,
+        result: None,
     };
     let initial = get_reds(process);
-    let stepped = search.step(&mut process.heap, initial);
-    let (result, work) = match stepped {
+    let (done, work) = match search.search(pattern, initial) {
         Ok(stepped) => stepped,
         Err(error) => return find_error(c_p, error),
     };
-    let Some(result) = result else {
-        // The context leaves the stack for a magic binary and collection is disabled while
-        // the call is parked.
-        // `bf_context_export`: the context and the compiled pattern each get a magic binary,
-        // and the trap carries both references (`ctx->trap_term`, `ctx->pat_term`).
-        let pat_bin = search.export_pattern();
-        let bin = MagicBin::with_erts_payload_size_and_refn(
-            FindHolder::new(search),
-            ERTS_BINARY_FIND_CONTEXT_SIZE,
-            arinsal_sched::unique::next_ref_words(),
-        );
-        let (mref, pat_term) = {
-            let mut heap = ProcessHeapHandle(&mut process.heap);
-            let mut builder = TermBuilder::new(&mut heap);
-            (builder.magic_ref(bin), builder.magic_ref(pat_bin))
-        };
-        process.set_gc_enabled(false);
-        process.heap.abi.fcalls = 0;
-        let trap = bif_trap(binary_find_trap_export(), vec![args[0], mref, pat_term]);
-        return bif_ret(c_p, i, Err(trap));
+    // do_match_global_result / do_split_global_result export before reserving the
+    // result heap when the remaining budget cannot cover the result.
+    let matches = search.walk.match_count();
+    let result_factor = if matches!(kind, BinarySearchKind::Split) {
+        1
+    } else {
+        2
     };
-    charge(process, work / SEARCH_LOOP_FACTOR);
-    crate::native_hooks::raw(result)
+    let result_can_trap = global && matches != 0 && matches * result_factor >= initial - work;
+    if done && !result_can_trap {
+        return match search.build_result(&mut process.heap, initial, work) {
+            Ok((Some(result), work)) => {
+                charge(process, work / SEARCH_LOOP_FACTOR);
+                crate::native_hooks::raw(result)
+            }
+            Ok((None, _)) => unreachable!("result fit the remaining reductions"),
+            Err(error) => find_error(c_p, error),
+        };
+    }
+    // `bf_context_export`: only a temporary pattern needs a new heap reference.
+    let bin = MagicBin::with_erts_payload_size_and_refn(
+        FindHolder::new(Some(search)),
+        ERTS_BINARY_FIND_CONTEXT_SIZE,
+        arinsal_sched::unique::next_ref_words(),
+    );
+    let (mref, pat_term) = {
+        let mut heap = ProcessHeapHandle(&mut process.heap);
+        let mut builder = TermBuilder::new(&mut heap);
+        let pat_term = owned_pattern.map_or(pat_term, |bin| builder.magic_ref(bin));
+        (builder.magic_ref(bin), pat_term)
+    };
+    if done {
+        let result = mref
+            .with_magic_payload_mut::<FindHolder, _>(|holder| {
+                let search = holder.0.as_mut().expect("active binary find context");
+                let result = search.build_result(&mut process.heap, initial, work);
+                if !matches!(result, Ok((None, _))) {
+                    holder.0 = None;
+                }
+                result
+            })
+            .expect("binary find magic binary");
+        match result {
+            Ok((Some(result), work)) => {
+                charge(process, work / SEARCH_LOOP_FACTOR);
+                return crate::native_hooks::raw(result);
+            }
+            Ok((None, _)) => {}
+            Err(error) => return find_error(c_p, error),
+        }
+    }
+    process.set_gc_enabled(false);
+    process.heap.abi.fcalls = 0;
+    let trap = bif_trap(binary_find_trap_export(), vec![subject, mref, pat_term]);
+    bif_ret(c_p, i, Err(trap))
 }
 
 /// `binary:match/2`.
@@ -1619,17 +1336,22 @@ pub(crate) extern "C" fn binary_find_trap(c_p: *mut ProcessHeader, reg: *mut u64
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let [subject, mref, pattern] = crate::bif_table::bif_args::<3>(reg);
+    let [subject, mref, pat_term] = crate::bif_table::bif_args::<3>(reg);
     let initial = get_reds(process);
-    let Some(pat_bin) = pattern.magic_owner() else {
+    let Some(pattern) = raw::magic_ref(pat_term).and_then(SearchPattern::from_binary) else {
         return bif_badarg(c_p);
     };
-    let stepped = mref.with_magic_payload_mut::<FindHolder, _>(|holder| {
-        let search = &mut holder.0;
-        // `ctx->pat_bin = pat_bin`.
-        search.set_pattern(pat_bin);
-        search.step(&mut process.heap, initial)
-    });
+    let stepped = mref
+        .with_magic_payload_mut::<FindHolder, _>(|holder| {
+            let search = holder.0.as_mut()?;
+            // `ctx->pat_bin = pat_bin`.
+            let result = search.step(pattern, &mut process.heap, initial);
+            if !matches!(result, Ok((None, _))) {
+                holder.0 = None;
+            }
+            Some(result)
+        })
+        .flatten();
     match stepped {
         Some(Ok((Some(value), work))) => {
             process.set_gc_enabled(true);
@@ -1641,7 +1363,7 @@ pub(crate) extern "C" fn binary_find_trap(c_p: *mut ProcessHeader, reg: *mut u64
             find_error(c_p, error)
         }
         Some(Ok((None, _))) => {
-            let trap = bif_trap(binary_find_trap_export(), vec![subject, mref, pattern]);
+            let trap = bif_trap(binary_find_trap_export(), vec![subject, mref, pat_term]);
             bif_ret(c_p, i, Err(trap))
         }
         None => bif_badarg(c_p),
@@ -1719,7 +1441,7 @@ pub(crate) extern "C" fn binary_at_2(c_p: *mut ProcessHeader, reg: *mut u64, _i:
 }
 
 /// `term_to_Uint`: a non-negative small or big integer that fits a word.
-fn term_to_uint(term: Term) -> Option<usize> {
+pub(super) fn term_to_uint(term: Term) -> Option<usize> {
     match term.as_small() {
         Some(n) => usize::try_from(n).ok(),
         None => arinsal_arith::big::to_u64(term).and_then(|n| usize::try_from(n).ok()),
@@ -2060,26 +1782,6 @@ pub(crate) extern "C" fn binary_decode_unsigned_2(
 
 /// Bits copied per reduction: a cache line (`ERTS_CACHE_LINE_SIZE * 8`).
 const BITSTRING_COPY_LOOP_FACTOR: usize = 64 * 8;
-
-/// `copy_binary_to_buffer` for a byte-aligned destination: `count` source bytes starting at bit
-/// `source_bit` of `window`, shifted when the source starts inside a byte.
-// Port of erts/emulator/beam/erl_bits.h (copy_binary_to_buffer), OTP-29.1.1.
-pub(crate) fn copy_binary_to_buffer(
-    target: &mut [u8],
-    window: &[u8],
-    source_bit: usize,
-    count: usize,
-) {
-    let from = source_bit / 8;
-    let shift = source_bit % 8;
-    if shift == 0 {
-        target[..count].copy_from_slice(&window[from..from + count]);
-        return;
-    }
-    for (index, byte) in target[..count].iter_mut().enumerate() {
-        *byte = (window[from + index] << shift) | (window[from + index + 1] >> (8 - shift));
-    }
-}
 
 /// `binary_copy_loop`: repeat the source into `target` from `copied_bits` up to `trap_offset`;
 /// the bits copied so far.

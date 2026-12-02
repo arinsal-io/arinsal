@@ -26,7 +26,8 @@ impl Task for Sink {
         _: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |this, ctx| {
+        esdp.with_ctx(c_p, |c_p, ctx| {
+            let this = c_p.task();
             while let Some(event) = ctx.receive() {
                 match event.into_value().payload {
                     Payload::Message(message, _) => this.0.lock().unwrap().push(message),
@@ -165,7 +166,8 @@ impl Task for ReentrantTimerTask {
         _: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |this, ctx| {
+        esdp.with_ctx(c_p, |c_p, ctx| {
+            let this = c_p.task();
             let Some(scheduler) = this.scheduler.get().and_then(Weak::upgrade) else {
                 return {
                     ctx.erts_proc_exit_free(this);
@@ -249,7 +251,8 @@ impl Task for CrossCancelTask {
         _: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |this, ctx| {
+        esdp.with_ctx(c_p, |c_p, ctx| {
+            let this = c_p.task();
             let Some(scheduler) = this.scheduler.get().and_then(Weak::upgrade) else {
                 return {
                     ctx.erts_proc_exit_free(this);
@@ -352,7 +355,8 @@ impl Task for Victim {
         _: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |this, ctx| {
+        esdp.with_ctx(c_p, |c_p, ctx| {
+            let this = c_p.task();
             if !this.started {
                 this.started = true;
                 this.own.send(ctx.start_timer(60_000, 1).unwrap()).unwrap();

@@ -3,24 +3,21 @@
 //! reduction-bounded yielding, and hash-sorted bulk HAMT construction.
 // Port of erts/emulator/beam/erl_map.c, OTP-29.1.1.
 
-use super::{
-    LIMIT, MAP, MAP_HEADER_FLATMAP, MapError, MapResult, bits, boxed, exact_cmp, key_cmp, term,
-};
-use crate::raw::{HamtCursor, HashmapMergeFrame};
+use super::{LIMIT, MAP, MAP_HEADER_FLATMAP, MapError, MapResult, bits, boxed, key_cmp, term};
+use crate::raw::{HamtCursor, HashmapMergeFrame, merge_collision_node};
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_term::raw::pstack::{PStack, SavedPStack};
-use arinsal_term::{HeapAlloc, Term, TermBuilder, TermError, exact_eq};
-use smallvec::SmallVec;
+use arinsal_term::{HeapAlloc, Term, TermBuilder, TermError, WStack, exact_eq};
 use std::cmp::Ordering;
 use std::mem::MaybeUninit;
 
 // Port of erts/emulator/beam/erl_map.h:220 (HAMT_MAX_LEVEL), OTP-29.1.1.
 const HAMT_MAX_LEVEL: usize = 16;
-const HEAD_ARRAY: u64 = 2;
-const HEAD_BITMAP: u64 = 3;
-const NODE_BITMAP: u64 = 1;
+pub(crate) const HEAD_ARRAY: u64 = 2;
+pub(crate) const HEAD_BITMAP: u64 = 3;
+pub(crate) const NODE_BITMAP: u64 = 1;
 // Port of erts/emulator/beam/erl_map.c:112 (HALLOC_EXTRA), OTP-29.1.1.
-const HALLOC_EXTRA: usize = 200;
+pub(crate) const HALLOC_EXTRA: usize = 200;
 
 // Port of erts_write_heap_filler (erl_term.h:1500), OTP-29.1.1.
 fn heap_filler_header(words: usize) -> u64 {
@@ -35,16 +32,6 @@ pub(crate) fn produce<'a, H: HeapAlloc + ?Sized>(
     words: usize,
 ) -> (&'a mut [MaybeUninit<u64>], *mut u64) {
     let ptr = heap.alloc_halloc(words);
-    (uninitialized_words(ptr, words), ptr)
-}
-
-/// Fresh words allocated with ERTS's merge-node fragment reserve.
-fn produce_with_extra<'a, H: HeapAlloc + ?Sized>(
-    heap: &mut H,
-    words: usize,
-    extra: usize,
-) -> (&'a mut [MaybeUninit<u64>], *mut u64) {
-    let ptr = heap.alloc_halloc_with_extra(words, extra);
     (uninitialized_words(ptr, words), ptr)
 }
 
@@ -119,27 +106,36 @@ pub(crate) fn flatmap_kv_with_size<'a>(map: Term, n: usize) -> (&'a [u64], &'a [
 }
 
 // Port of erts/emulator/beam/erl_map.c:1858-1865 (hashmap_subtree_size), OTP-29.1.1.
+// The iterator uses the index and node words from hashmap_iterator_init / hashmap_iterator_next.
 fn hashmap_subtree_size(node: Term) -> usize {
-    let mut stack: SmallVec<[(Term, usize); 8]> = SmallVec::new();
-    stack.push((node, 0));
+    let mut stack = WStack::<u64, 16>::new();
+    stack.push(bits(Term::NON_VALUE));
+    stack.push(0);
+    stack.push(bits(node));
     let mut size = 0;
-    while let Some((parent, index)) = stack.last().copied() {
-        let children = match node_view(parent) {
-            NodeView::Bitmap(children) | NodeView::Collision(children) => children,
-        };
-        if index == children.len() {
-            stack.pop();
-            continue;
+    loop {
+        let mut node = term(stack.pop().expect("subtree iterator end marker"));
+        if node.is_non_value() {
+            return size;
         }
-        stack.last_mut().expect("subtree stack").1 += 1;
-        let child = term(children[index]);
-        if is_leaf(child) {
-            size += 1;
-        } else {
-            stack.push((child, 0));
+        let mut index = stack.pop().expect("subtree iterator node index") as usize;
+        loop {
+            let children = match node_view(node) {
+                NodeView::Bitmap(children) | NodeView::Collision(children) => children,
+            };
+            let Some(&child) = children.get(index) else {
+                break;
+            };
+            stack.push((index + 1) as u64);
+            stack.push(bits(node));
+            node = term(child);
+            if is_leaf(node) {
+                size += 1;
+                break;
+            }
+            index = 0;
         }
     }
-    size
 }
 
 /// Map a fallible heap construction to the public map error type. Runtime BIFs
@@ -372,12 +368,36 @@ pub fn flatmap_merge<H: HeapAlloc + ?Sized>(
 /// Port of erts/emulator/beam/erl_map.c:1478-1486, OTP-29.1.1. It holds heap
 /// terms, so the owning process must not collect garbage while it is saved
 /// (erts clears the GC state while trapped).
-#[derive(Default)]
+#[repr(C)]
 pub struct HashmapMergeContext {
     size: usize,
-    lvl: usize,
+    lvl: u32,
+    /// Magic reference for the saved context, initialized on the first trap.
+    pub trap_bin: Term,
     pstack: SavedPStack<HashmapMergeFrame>,
 }
+
+impl Default for HashmapMergeContext {
+    fn default() -> Self {
+        Self {
+            size: 0,
+            lvl: 0,
+            trap_bin: Term::NON_VALUE,
+            pstack: SavedPStack::default(),
+        }
+    }
+}
+
+impl HashmapMergeContext {
+    /// `PSTACK_SAVE` at the merge's trap label, after the process has disabled GC.
+    pub fn save_stack(&mut self, stack: HashmapMergePStack<'_>) {
+        stack.save(&mut self.pstack);
+    }
+}
+
+/// `PSTACK_DECLARE(s, 4)` for the two-HAMT merge.
+pub type HashmapMergePStack<'a> = PStack<'a, HashmapMergeFrame, 4>;
+
 impl std::fmt::Debug for HashmapMergeContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HashmapMergeContext")
@@ -387,87 +407,106 @@ impl std::fmt::Debug for HashmapMergeContext {
     }
 }
 
-// Port of erts/emulator/beam/erl_map.c:1510-1555 (merge_collision_node), OTP-29.1.1.
-fn merge_collision_node<H: HeapAlloc + ?Sized>(
-    src_a: HamtCursor,
-    sz_a: usize,
-    src_b: HamtCursor,
-    sz_b: usize,
-    map_size: &mut usize,
-    heap: &mut H,
-) -> Term {
-    debug_assert!(sz_a >= 1 && sz_b >= 1);
-    let capacity = 1 + sz_a + sz_b;
-    let (words, ptr) = produce(heap, capacity);
-    let mut out = 1;
-    let (mut ia, mut ib) = (0, 0);
-    while ia < sz_a && ib < sz_b {
-        let a = src_a.get_at(ia);
-        let b = src_b.get_at(ib);
-        let key_a = leaf(a).0;
-        let key_b = leaf(b).0;
-        match exact_cmp(key_a, key_b, false) {
-            Ordering::Less => {
-                words[out].write(bits(a));
-                out += 1;
-                ia += 1;
-            }
-            order => {
-                words[out].write(bits(b));
-                out += 1;
-                ib += 1;
-                if order == Ordering::Equal {
-                    ia += 1;
-                    *map_size -= 1;
-                }
-            }
-        }
-    }
-    while ia < sz_a {
-        words[out].write(bits(src_a.get_at(ia)));
-        out += 1;
-        ia += 1;
-    }
-    while ib < sz_b {
-        words[out].write(bits(src_b.get_at(ib)));
-        out += 1;
-        ib += 1;
-    }
-    let arity = out - 1;
-    debug_assert!(arity >= 2);
-    words[0].write((arity as u64) << 6);
-    if out < capacity {
-        let start = ptr.wrapping_add(out);
-        let end = ptr.wrapping_add(capacity);
-        if heap.release_needs_filler(end, start) {
-            words[out].write(heap_filler_header(capacity - out));
-        }
-        heap.release(end, start);
-    }
-    boxed(ptr)
-}
-
 /// Reductions-to-work factor of the HAMT merge.
 ///
 /// Port of erts/emulator/beam/erl_map.c:1508 (MAP_MERGE_LOOP_FACTOR), OTP-29.1.1.
 pub const MAP_MERGE_LOOP_FACTOR: isize = 8;
 
-#[derive(Clone, Copy, Debug)]
-enum MergeLabel {
-    Recurse,
-    MergeNodes,
-    ResumeFromTrap,
+// Port of erts/emulator/beam/erl_map.c:1640-1699 (hashmap_merge, boxed input), OTP-29.1.1.
+#[inline(always)]
+fn open_merge_node(
+    src: &mut HamtCursor,
+    node: Term,
+    bitmap: &mut MaybeUninit<u32>,
+    collision_size: &mut usize,
+    level: usize,
+) {
+    const SUBTAG_MASK: u64 = 0xfc;
+    const HEAD_ARRAY_SUBTAG: u64 = MAP | (HEAD_ARRAY << 6);
+    const HEAD_BITMAP_SUBTAG: u64 = MAP | (HEAD_BITMAP << 6);
+    const NODE_BITMAP_SUBTAG: u64 = MAP | (NODE_BITMAP << 6);
+
+    let header = src.open_node(node);
+    match header & SUBTAG_MASK {
+        HEAD_ARRAY_SUBTAG => {
+            debug_assert!(level < HAMT_MAX_LEVEL);
+            src.advance();
+            bitmap.write(0xffff);
+        }
+        HEAD_BITMAP_SUBTAG | NODE_BITMAP_SUBTAG => {
+            debug_assert!(level < HAMT_MAX_LEVEL);
+            if header & SUBTAG_MASK == HEAD_BITMAP_SUBTAG {
+                src.advance();
+            }
+            bitmap.write(u32::from((header >> 16) as u16));
+        }
+        _ => {
+            debug_assert_eq!(level, HAMT_MAX_LEVEL);
+            debug_assert_eq!(header & 63, 0);
+            *collision_size = (header >> 6) as usize;
+            debug_assert!(*collision_size >= 2);
+        }
+    }
 }
 
-/// Continue a HAMT merge with `reds` loop iterations of budget. Returns the
-/// merged map, or `None` when the budget ran out and the call must trap.
-/// The initial call passes the input maps. A resumed call takes its inputs from the saved stack.
-///
-/// Port of erts/emulator/beam/erl_map.c:1558-1861 (hashmap_merge), OTP-29.1.1.
-/// Runtime callers use the process heap factory, which grows a heap fragment when
-/// the young heap cannot hold the allocation.
+// Port of erts/emulator/beam/erl_map.c:1608-1702 (hashmap_merge, recurse), OTP-29.1.1.
+#[inline(always)]
+fn merge_recurse(
+    sp: &mut HashmapMergeFrame,
+    ctx: &mut HashmapMergeContext,
+    coll_sz_a: &mut usize,
+    coll_sz_b: &mut usize,
+) -> Term {
+    let node_a = sp.src_a.current();
+    let node_b = sp.src_b.current();
+    sp.set_nodes(node_a, node_b);
+
+    if node_a == node_b {
+        ctx.size -= if is_leaf(node_b) {
+            1
+        } else {
+            hashmap_subtree_size(node_b)
+        };
+        return node_a;
+    }
+
+    let level = ctx.lvl as usize;
+    if is_leaf(node_a) {
+        let key_a = leaf(node_a).0;
+        if is_leaf(node_b) && exact_eq(key_a, leaf(node_b).0) {
+            ctx.size -= 1;
+            // Assume the values differ to avoid comparing possibly large subterms.
+            sp.mix = 2;
+            return node_b;
+        }
+        if level < HAMT_MAX_LEVEL {
+            let hash = arinsal_term::internal_hash(key_a) >> (4 * level);
+            sp.abm.write(1 << (hash & 0xf));
+        } else {
+            *coll_sz_a = 1;
+        }
+    } else {
+        open_merge_node(&mut sp.src_a, node_a, &mut sp.abm, coll_sz_a, level);
+    }
+
+    if is_leaf(node_b) {
+        let key_b = leaf(node_b).0;
+        if level < HAMT_MAX_LEVEL {
+            let hash = arinsal_term::internal_hash(key_b) >> (4 * level);
+            sp.bbm.write(1 << (hash & 0xf));
+        } else {
+            *coll_sz_b = 1;
+        }
+    } else {
+        open_merge_node(&mut sp.src_b, node_b, &mut sp.bbm, coll_sz_b, level);
+    }
+    Term::NON_VALUE
+}
+
+/// Run a HAMT merge slice on a standalone heap and save its stack when it yields.
+// Port of erts/emulator/beam/erl_map.c:1558-1850 (hashmap_merge), OTP-29.1.1.
 pub fn hashmap_merge<H: HeapAlloc + ?Sized>(
-    [map_a, map_b]: [Term; 2],
+    maps: [Term; 2],
     swap_args: bool,
     ctx: &mut HashmapMergeContext,
     reds: &mut isize,
@@ -475,170 +514,108 @@ pub fn hashmap_merge<H: HeapAlloc + ?Sized>(
 ) -> Option<Term> {
     let mut default = [const { MaybeUninit::uninit() }; 4];
     let mut stack = PStack::declare(&mut default);
-    // Port of erts/emulator/beam/erl_map.c:1578 (hashmap_merge), OTP-29.1.1.
     stack.change_allocator(ErtsAlcType::SAVED_ESTACK);
-    let (mut sp, mut label) = if stack.restore(&mut ctx.pstack) {
-        (
-            stack.top_mut().expect("saved merge frame"),
-            MergeLabel::ResumeFromTrap,
-        )
-    } else {
-        let (src_a, src_b) = if swap_args {
-            (map_b, map_a)
-        } else {
-            (map_a, map_b)
-        };
-        let root = stack.push(HashmapMergeFrame::new(
-            HamtCursor::empty(),
-            HamtCursor::empty(),
-        ));
-        root.set_nodes(src_a, src_b);
-        ctx.size = hashmap_size(map_a) + hashmap_size(map_b);
-        ctx.lvl = 0;
-        (root, MergeLabel::Recurse)
-    };
-    let mut res = Term::NON_VALUE;
+    let result = hashmap_merge_walk(maps, swap_args, ctx, reds, &mut stack, heap);
+    if result.is_none() {
+        ctx.save_stack(stack);
+    }
+    result
+}
+
+/// Walk both HAMTs until done or out of reductions. On a yield, the BIF saves the live PSTACK
+/// after creating the magic reference and disabling collection.
+// Port of erts/emulator/beam/erl_map.c:1558-1804 (hashmap_merge), OTP-29.1.1.
+pub fn hashmap_merge_walk<H: HeapAlloc + ?Sized>(
+    [map_a, map_b]: [Term; 2],
+    swap_args: bool,
+    ctx: &mut HashmapMergeContext,
+    reds: &mut isize,
+    stack: &mut HashmapMergePStack<'_>,
+    heap: &mut H,
+) -> Option<Term> {
+    let root_a = bits(map_a);
+    let root_b = bits(map_b);
     let (mut coll_sz_a, mut coll_sz_b) = (0, 0);
     let mut loop_reds = *reds;
-    'traverse: loop {
-        match label {
-            MergeLabel::Recurse => {
-                // Port of the `recurse` label in erl_map.c:1608-1679, OTP-29.1.1.
-                let lvl = ctx.lvl;
-                if lvl != 0 {
-                    sp.set_nodes(sp.src_a.current(), sp.src_b.current());
-                }
-                let [node_a, node_b] = sp.nodes();
-                if node_a == node_b {
-                    res = node_a;
-                    ctx.size -= if is_leaf(node_b) {
-                        1
-                    } else {
-                        hashmap_subtree_size(node_b)
-                    };
-                } else {
-                    if is_leaf(node_a) {
-                        let key_a = leaf(node_a).0;
-                        if is_leaf(node_b) {
-                            let key_b = leaf(node_b).0;
-                            if exact_eq(key_a, key_b) {
-                                ctx.size -= 1;
-                                res = node_b;
-                                // Values are assumed to differ; comparing them could be costly.
-                                sp.mix = 2;
-                                label = MergeLabel::MergeNodes;
-                                continue 'traverse;
-                            }
-                        }
-                        if lvl < HAMT_MAX_LEVEL {
-                            let hash = arinsal_term::internal_hash(key_a) >> (4 * lvl);
-                            sp.abm.write(1 << (hash & 0xf));
-                        } else {
-                            coll_sz_a = 1;
-                        }
-                    } else {
-                        let header = node_a.header().expect("HAMT node");
-                        if header & 63 == MAP {
-                            match (header >> 6) & 3 {
-                                HEAD_ARRAY => {
-                                    debug_assert!(lvl < HAMT_MAX_LEVEL);
-                                    sp.src_a =
-                                        HamtCursor::from_words(&boxed_words(node_a, 18)[2..]);
-                                    sp.abm.write(0xffff);
-                                }
-                                HEAD_BITMAP => {
-                                    debug_assert!(lvl < HAMT_MAX_LEVEL);
-                                    let abm = ((header >> 16) & 0xffff) as u32;
-                                    sp.abm.write(abm);
-                                    sp.src_a = HamtCursor::from_words(
-                                        &boxed_words(node_a, 2 + abm.count_ones() as usize)[2..],
-                                    );
-                                }
-                                _ => {
-                                    debug_assert!(lvl < HAMT_MAX_LEVEL);
-                                    let abm = ((header >> 16) & 0xffff) as u32;
-                                    sp.abm.write(abm);
-                                    sp.src_a = HamtCursor::from_words(
-                                        &boxed_words(node_a, 1 + abm.count_ones() as usize)[1..],
-                                    );
-                                }
-                            }
-                        } else {
-                            debug_assert_eq!(lvl, HAMT_MAX_LEVEL);
-                            coll_sz_a = (header >> 6) as usize;
-                            sp.src_a =
-                                HamtCursor::from_words(&boxed_words(node_a, 1 + coll_sz_a)[1..]);
-                            debug_assert!(coll_sz_a >= 2);
-                        }
-                    }
-
-                    if is_leaf(node_b) {
-                        let key_b = leaf(node_b).0;
-                        if lvl < HAMT_MAX_LEVEL {
-                            let hash = arinsal_term::internal_hash(key_b) >> (4 * lvl);
-                            sp.bbm.write(1 << (hash & 0xf));
-                        } else {
-                            coll_sz_b = 1;
-                        }
-                    } else {
-                        let header = node_b.header().expect("HAMT node");
-                        if header & 63 == MAP {
-                            match (header >> 6) & 3 {
-                                HEAD_ARRAY => {
-                                    debug_assert!(lvl < HAMT_MAX_LEVEL);
-                                    sp.src_b =
-                                        HamtCursor::from_words(&boxed_words(node_b, 18)[2..]);
-                                    sp.bbm.write(0xffff);
-                                }
-                                HEAD_BITMAP => {
-                                    debug_assert!(lvl < HAMT_MAX_LEVEL);
-                                    let bbm = ((header >> 16) & 0xffff) as u32;
-                                    sp.bbm.write(bbm);
-                                    sp.src_b = HamtCursor::from_words(
-                                        &boxed_words(node_b, 2 + bbm.count_ones() as usize)[2..],
-                                    );
-                                }
-                                _ => {
-                                    debug_assert!(lvl < HAMT_MAX_LEVEL);
-                                    let bbm = ((header >> 16) & 0xffff) as u32;
-                                    sp.bbm.write(bbm);
-                                    sp.src_b = HamtCursor::from_words(
-                                        &boxed_words(node_b, 1 + bbm.count_ones() as usize)[1..],
-                                    );
-                                }
-                            }
-                        } else {
-                            debug_assert_eq!(lvl, HAMT_MAX_LEVEL);
-                            coll_sz_b = (header >> 6) as usize;
-                            sp.src_b =
-                                HamtCursor::from_words(&boxed_words(node_b, 1 + coll_sz_b)[1..]);
-                            debug_assert!(coll_sz_b >= 2);
-                        }
-                    }
-                }
-                label = MergeLabel::MergeNodes;
+    let result = 'walk: {
+        let mut sp = if stack.restore(&mut ctx.pstack) {
+            stack.top_mut().expect("saved merge frame")
+        } else {
+            let (src_a, src_b) = if swap_args {
+                (&root_b, &root_a)
+            } else {
+                (&root_a, &root_b)
+            };
+            let sp = stack.push(HashmapMergeFrame::new(
+                HamtCursor::from_root(src_a),
+                HamtCursor::from_root(src_b),
+            ));
+            ctx.size = hashmap_size(map_a) + hashmap_size(map_b);
+            ctx.lvl = 0;
+            let res = merge_recurse(sp, ctx, &mut coll_sz_a, &mut coll_sz_b);
+            if !res.is_non_value() {
+                break 'walk Some(res);
             }
-            MergeLabel::MergeNodes => {
-                // Port of the `merge_nodes` label in erl_map.c:1682-1724, OTP-29.1.1.
+            sp.start_children();
+            loop_reds -= 1;
+            if loop_reds <= 0 {
+                break 'walk None;
+            }
+            sp
+        };
+
+        loop {
+            // resume_from_trap: both bitmaps are open and the next step is a child scan.
+            let mut res = 'scan: {
+                let (abm, bbm) = sp.bitmaps();
+                while sp.pending() != 0 {
+                    let rbm = sp.pending();
+                    let next = rbm & (rbm - 1);
+                    let bit = rbm ^ next;
+                    sp.rbm.write(next);
+                    if abm & bit != 0 {
+                        if bbm & bit != 0 {
+                            let (src_a, src_b) = (sp.src_a, sp.src_b);
+                            ctx.lvl += 1;
+                            sp = stack.push(HashmapMergeFrame::new(src_a, src_b));
+                            break 'scan merge_recurse(sp, ctx, &mut coll_sz_a, &mut coll_sz_b);
+                        }
+                        let child = sp.src_a.next();
+                        sp.append_child(bits(child));
+                        sp.mix |= 1;
+                    } else {
+                        debug_assert!(bbm & bit != 0);
+                        let child = sp.src_b.next();
+                        sp.append_child(bits(child));
+                        sp.mix |= 2;
+                    }
+                }
+                match sp.mix {
+                    0 | 1 => sp.nodes()[0],
+                    2 => sp.nodes()[1],
+                    3 => sp.alloc_node(ctx.lvl as usize, ctx.size, heap),
+                    mix => unreachable!("strange mix {mix}"),
+                }
+            };
+
+            // merge_nodes: finish this subtree or open the next pair of bitmaps.
+            loop {
                 if !res.is_non_value() {
                     if ctx.lvl == 0 {
-                        debug_assert_eq!(hashmap_size(res), ctx.size);
-                        *reds = loop_reds;
-                        return Some(res);
+                        break 'walk Some(res);
                     }
                     ctx.lvl -= 1;
                     let child_mix = sp.mix;
                     sp = stack.pop().expect("parent merge frame");
                     sp.append_child(bits(res));
                     sp.mix |= child_mix;
-                    res = Term::NON_VALUE;
                     if sp.pending() != 0 {
                         sp.src_a.advance();
                         sp.src_b.advance();
                     }
-                } else if ctx.lvl < HAMT_MAX_LEVEL {
+                } else if (ctx.lvl as usize) < HAMT_MAX_LEVEL {
                     sp.start_children();
-                    debug_assert!(!(sp.pending() == 0 && ctx.lvl > 0));
+                    debug_assert_ne!(sp.pending(), 0);
                 } else {
                     res = merge_collision_node(
                         sp.src_a,
@@ -651,77 +628,26 @@ pub fn hashmap_merge<H: HeapAlloc + ?Sized>(
                     sp.mix = 3;
                     coll_sz_a = 0;
                     coll_sz_b = 0;
-                    continue 'traverse;
+                    continue;
                 }
-                loop_reds -= 1;
-                if loop_reds <= 0 {
-                    debug_assert!(coll_sz_a == 0 && coll_sz_b == 0);
-                    *reds = loop_reds;
-                    stack.save(&mut ctx.pstack);
-                    return None;
-                }
-                label = MergeLabel::ResumeFromTrap;
+                break;
             }
-            MergeLabel::ResumeFromTrap => {
-                // Port of the `resume_from_trap` label in erl_map.c:1727-1804.
-                let lvl = ctx.lvl;
-                let (abm, bbm) = sp.bitmaps();
-                while sp.pending() != 0 {
-                    let rbm = sp.pending();
-                    let next = rbm & (rbm - 1);
-                    let bit = rbm ^ next;
-                    sp.rbm.write(next);
-                    if abm & bit != 0 {
-                        if bbm & bit != 0 {
-                            let (src_a, src_b) = (sp.src_a, sp.src_b);
-                            ctx.lvl += 1;
-                            sp = stack.push(HashmapMergeFrame::new(src_a, src_b));
-                            label = MergeLabel::Recurse;
-                            continue 'traverse;
-                        }
-                        let child = sp.src_a.next();
-                        sp.append_child(bits(child));
-                        sp.mix |= 1;
-                    } else {
-                        debug_assert!(bbm & bit != 0);
-                        let child = sp.src_b.next();
-                        sp.append_child(bits(child));
-                        sp.mix |= 2;
-                    }
-                }
-                res = match sp.mix {
-                    0 | 1 => sp.nodes()[0],
-                    2 => sp.nodes()[1],
-                    3 => {
-                        let children = sp.children();
-                        let count = children.len();
-                        debug_assert_eq!(count, (abm | bbm).count_ones() as usize);
-                        let bitmap = u64::from(abm | bbm);
-                        let header_words = if lvl == 0 { 2 } else { 1 };
-                        // Port of HAllocX(..., HALLOC_EXTRA) in erl_map.c:1783-1790.
-                        let (words, ptr) =
-                            produce_with_extra(heap, header_words + count, HALLOC_EXTRA);
-                        if lvl == 0 {
-                            words[0].write(if count == 16 {
-                                super::header(HEAD_ARRAY, 0xffff)
-                            } else {
-                                super::header(HEAD_BITMAP, bitmap as u16)
-                            });
-                            words[1].write(ctx.size as u64);
-                        } else {
-                            words[0].write(super::header(NODE_BITMAP, bitmap as u16));
-                        }
-                        // Port of sys_memcpy(hp, sp->array, sp->ix * sizeof(Eterm)),
-                        // erl_map.c:1793, OTP-29.1.1.
-                        words[header_words..header_words + count].write_copy_of_slice(children);
-                        boxed(ptr)
-                    }
-                    mix => unreachable!("strange mix {mix}"),
-                };
-                label = MergeLabel::MergeNodes;
+
+            loop_reds -= 1;
+            if loop_reds <= 0 {
+                break 'walk None;
             }
         }
+    };
+
+    *reds = loop_reds;
+    if let Some(res) = result {
+        debug_assert_eq!(hashmap_size(res), ctx.size);
+        debug_assert_eq!(hashmap_subtree_size(res), ctx.size);
+    } else {
+        debug_assert!(coll_sz_a == 0 && coll_sz_b == 0);
     }
+    result
 }
 
 /// The `hashmap_from_unsorted_array` half of `map_merge_mixed`: the flatmap `flat` as a HAMT, or
@@ -745,15 +671,18 @@ pub fn map_merge_mixed_hashmap<H: HeapAlloc + ?Sized>(
 // Port of erts/emulator/beam/erl_map.c:1257-1284 (maps_merge_2), OTP-29.1.1.
 pub fn merge<H: HeapAlloc + ?Sized>(left: Term, right: Term, heap: &mut H) -> MapResult<Term> {
     fn kind(map: Term) -> MapResult<bool> {
-        match map.header() {
-            Some(header) if header & 63 == MAP => Ok(header & 0xc0 != 0),
-            _ => Err(MapError::Badmap(map)),
+        if map.is_flatmap() {
+            Ok(false)
+        } else if map.is_hashmap_head() {
+            Ok(true)
+        } else {
+            Err(MapError::Badmap(map))
         }
     }
-    let (left_hashmap, right_hashmap) = (kind(left)?, kind(right)?);
-    if left == right {
+    if left == right && left.is_map() {
         return Ok(left);
     }
+    let (left_hashmap, right_hashmap) = (kind(left)?, kind(right)?);
     let (a, b, swap) = match (left_hashmap, right_hashmap) {
         (false, false) => return allocation_result(flatmap_merge(left, right, heap)),
         (true, true) => (left, right, false),

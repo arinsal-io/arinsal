@@ -132,12 +132,19 @@ pub(crate) fn update_counter_record<P: Prefix, H: HeapAlloc>(
                 // values are immediate, so the write leaves the row's size and roots intact.
                 unsafe { tuple.add(index + 1).write(result.tagged_word()) };
             } else if !options.compressed
-                && old
-                    .bignum_digit_count()
-                    .is_some_and(|size| result.bignum_digit_count() == Some(size))
+                && let Some(digits) = old.bignum_digit_count()
+                && result.bignum_digit_count() == Some(digits)
             {
-                let written = object.overwrite_boxed_element(index, result);
-                debug_assert!(written);
+                // Port of erl_db_util.c (db_do_update_element), OTP-29.1.1.
+                // SAFETY: the bignums have the same header-plus-digits width. The old one
+                // belongs to the exclusively held row and the new one to the result heap.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        result.raw_ptr(),
+                        old.raw_ptr().cast_mut(),
+                        digits + 1,
+                    )
+                };
             } else {
                 let (scratch, mut fields) = db_update_tuple(object)?;
                 fields[index] = result;

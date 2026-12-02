@@ -9,7 +9,6 @@ use arinsal_sched::{
     RECV_MARKER_TYPE_YIELD, RecvMarker,
 };
 use arinsal_term::{Term, TermBuilder};
-use std::sync::atomic::Ordering;
 
 pub(crate) mod raw;
 
@@ -899,7 +898,12 @@ impl Process {
             .entries
             .unlink_at_save()
             .expect("the matched message is at save");
-        crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_off(self);
+        crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_off(
+            &mut self.psd,
+            &mut self.inbox,
+            self.runtime,
+            self.heap.abi.self_pid,
+        );
         self.msgq_set_save_first();
         self.cancel_receive_timer();
         self.erts_save_message_in_proc(node);
@@ -935,27 +939,6 @@ impl Process {
     pub(crate) fn receive_timer_timed_out(&self) -> bool {
         self.signal_probe()
             .is_some_and(|probe| probe.receive_timer().timed_out())
-    }
-
-    /// Schedule-in of a process whose receive timer fired: it continues at the `timeout`
-    /// instruction of its receive (`p->i = def_arg_reg[0]`), whatever it was doing in the
-    /// receive loop, and the timer word is cleared.
-    // Port of erts/emulator/beam/erl_process.c:10451-10459 (erts_schedule), OTP-29.1.1.
-    pub(crate) fn receive_timeout_schedule_in(&mut self) {
-        let next = self.receive_timeout_next;
-        let Some(probe) = self.signal_probe() else {
-            return;
-        };
-        if next == 0
-            || probe.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::EXITING != 0
-            || !probe.receive_timer().timed_out()
-        {
-            return;
-        }
-        // ERTS_PTMR_CLEAR; F_INSLPQUEUE becomes F_TIMO (`receive_timeout_pos` stays set until
-        // `timeout` runs).
-        probe.receive_timer().clear();
-        self.heap.abi.i = next as *const _;
     }
 
     /// `i_wait_timeout`: sets the receive timer once per receive. `Some(0)` takes the
@@ -1021,7 +1004,9 @@ pub extern "C" fn erts_msgq_recv_marker_insert(header: *mut arinsal_beamasm::Pro
         return 0;
     };
     arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-        arinsal_sched::RunCtx::with_current(esdp, |ctx| process.fetch_signals(ctx))
+        arinsal_sched::RunCtx::with_current(esdp, |ctx| {
+            crate::proc_create::raw::fetch_signals(process, ctx)
+        })
     })
     .expect("native code runs inside an executor slice, which publishes its scheduler data");
     match process.reserve_receive_marker() {

@@ -4,7 +4,7 @@
 #[allow(unsafe_code)]
 mod raw;
 
-use arinsal_term::{HeapAlloc, Term};
+use arinsal_term::{HeapAlloc, MAX_SMALL, MIN_SMALL, Term, atoms};
 use std::cmp::Ordering;
 
 use crate::{ArithError, ArithResult};
@@ -66,25 +66,30 @@ pub(super) const LOG2_BASE: [f64; 35] = [
     5.16993,
 ];
 
-/// Return OTP's maximum small integer digit count for an ASCII base.
-pub fn digits_per_small(base: usize) -> Option<usize> {
-    (2..=36)
-        .contains(&base)
-        .then(|| DIGITS_PER_SMALL[base - 2] as usize)
+/// Return OTP's maximum small integer digit count for a validated base (2 through 36).
+// Port of erts/emulator/beam/big.c (get_digits_per_small), OTP-29.1.1.
+#[inline]
+pub fn digits_per_small(base: usize) -> usize {
+    DIGITS_PER_SMALL[base - 2] as usize
 }
 
 /// Return whether an ASCII byte is a valid digit in `base`.
+// Port of erts/emulator/beam/big.c:4065 (c2int_is_valid_char), OTP-29.1.1.
+#[inline]
 pub fn c2int_is_valid_char(ch: u8, base: usize) -> bool {
+    let ch = usize::from(ch);
     if base <= 10 {
-        ch >= b'0' && usize::from(ch - b'0') < base
+        ch >= usize::from(b'0') && ch < usize::from(b'0') + base
     } else {
-        ch.is_ascii_digit()
-            || (ch >= b'A' && usize::from(ch - b'A') < base - 10)
-            || (ch >= b'a' && usize::from(ch - b'a') < base - 10)
+        (usize::from(b'0')..=usize::from(b'9')).contains(&ch)
+            || (ch >= usize::from(b'A') && ch < usize::from(b'A') + base - 10)
+            || (ch >= usize::from(b'a') && ch < usize::from(b'a') + base - 10)
     }
 }
 
 /// Convert an ASCII digit byte to its numeric value after validation.
+// Port of erts/emulator/beam/big.c:4078 (c2int_digit_from_base), OTP-29.1.1.
+#[inline]
 pub fn c2int_digit_from_base(ch: u8) -> u8 {
     if ch <= b'9' {
         ch - b'0'
@@ -95,50 +100,54 @@ pub fn c2int_digit_from_base(ch: u8) -> u8 {
     }
 }
 
-/// Parse OTP's small integer prefix from text; `Ok(None)` is OTP's `am_big` result.
-// Port of erts/emulator/beam/big.c (chars_to_integer / c2int_*), OTP-29.1.1.
-pub fn chars_to_integer(bytes: &[u8], base: usize) -> Result<Option<i64>, ArithError> {
-    if !(2..=36).contains(&base) || bytes.is_empty() {
-        return Err(ArithError::Badarg);
-    }
-    let (negative, mut digits) = match bytes[0] {
-        b'-' => (true, &bytes[1..]),
-        b'+' => (false, &bytes[1..]),
-        _ => (false, bytes),
+/// Parse a byte string in a validated base (2 through 36), returning a small, `big`, or `badarg`.
+// Port of erts/emulator/beam/big.c:4162 (chars_to_integer), OTP-29.1.1.
+#[inline(always)]
+pub fn chars_to_integer(mut bytes: &[u8], base: usize) -> Term {
+    let Some((&first, rest)) = bytes.split_first() else {
+        return Term::atom(atoms::BADARG);
     };
-    if digits.is_empty() {
-        return Err(ArithError::Badarg);
+    let negative = first == b'-';
+    if negative || first == b'+' {
+        bytes = rest;
     }
-    while digits.first() == Some(&b'0') {
-        digits = &digits[1..];
-        if digits.is_empty() {
-            return Ok(Some(0));
+    if bytes.is_empty() {
+        return Term::atom(atoms::BADARG);
+    }
+
+    while let Some((b'0', rest)) = bytes.split_first() {
+        bytes = rest;
+        if bytes.is_empty() {
+            return Term::make_small(0);
         }
     }
-    if digits.len() > DIGITS_PER_SMALL[base - 2] as usize {
-        return Ok(None);
+    if bytes.len() > digits_per_small(base) {
+        return Term::atom(atoms::BIG);
     }
-    let mut value = 0_i64;
+
+    let mut value = 0_usize;
     if base <= 10 {
-        for byte in digits {
-            let digit = byte.wrapping_sub(b'0');
-            if usize::from(digit) >= base {
-                return Err(ArithError::Badarg);
+        for &byte in bytes {
+            let digit = usize::from(byte).wrapping_sub(usize::from(b'0'));
+            if digit >= base {
+                return Term::atom(atoms::BADARG);
             }
-            value = value * base as i64 + i64::from(digit);
+            value = value * base + digit;
         }
     } else {
-        for byte in digits {
-            if !c2int_is_valid_char(*byte, base) {
-                return Err(ArithError::Badarg);
+        for &byte in bytes {
+            if !c2int_is_valid_char(byte, base) {
+                return Term::atom(atoms::BADARG);
             }
-            value = value * base as i64 + i64::from(c2int_digit_from_base(*byte));
+            value = value * base + usize::from(c2int_digit_from_base(byte));
         }
     }
+    let mut value = value as i64;
     if negative {
         value = -value;
     }
-    Ok(Some(value))
+    debug_assert!((MIN_SMALL..=MAX_SMALL).contains(&value));
+    Term::make_small(value)
 }
 
 /// Add two integer terms using OTP's bignum digit representation.
@@ -309,8 +318,16 @@ pub fn from_digits<H: HeapAlloc + ?Sized>(
 /// Parse an integer's ASCII digits in bases 2 through 36.
 // Port of erts/emulator/beam/big.c (chars_to_integer), OTP-29.1.1.
 pub fn parse_bytes<H: HeapAlloc + ?Sized>(bytes: &[u8], base: usize, heap: &mut H) -> ArithResult {
-    if let Some(value) = chars_to_integer(bytes, base)? {
-        return from_i64(value, heap);
+    if !(2..=36).contains(&base) {
+        return Err(ArithError::Badarg);
+    }
+    let small = chars_to_integer(bytes, base);
+    if small != Term::atom(atoms::BIG) {
+        return if small == Term::atom(atoms::BADARG) {
+            Err(ArithError::Badarg)
+        } else {
+            Ok(small)
+        };
     }
     let Some((&sign, rest)) = bytes.split_first() else {
         return Err(ArithError::Badarg);

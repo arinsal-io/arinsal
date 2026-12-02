@@ -151,7 +151,7 @@ use proc_ref::{ErasedProcPtr, ProcPtr, TaskCell};
 use sched_data_key::SchedulerSlot;
 pub use sched_data_key::{
     ProcSchedData, SchedDataAddr, erts_get_scheduler_data, erts_get_scheduler_id,
-    erts_proc_sched_data, erts_proc_sched_data_ref,
+    erts_proc_sched_data, erts_proc_sched_data_addr, erts_proc_sched_data_ref,
 };
 use scheduler_proc_list::{SchedulerProcList, SchedulerProcListEntry};
 use ssi::{ERTS_SSI_FLG_SUSPENDED, ErtsSchedulerSleepInfo};
@@ -1676,7 +1676,11 @@ pub trait Task: Send + 'static {
     }
     /// Refresh the long-message-queue monitor flags while MAIN and STATUS are held.
     // Port of erts/emulator/beam/erl_process.c:10195-10204 (erts_schedule), OTP-29.1.1.
-    fn schedule_in_long_msgq(&mut self) {}
+    fn schedule_in_long_msgq(_c_p: &mut CP<'_, Self>)
+    where
+        Self: Sized,
+    {
+    }
 
     /// Emit the schedule-in trace after releasing STATUS.
     // Port of erts/emulator/beam/erl_process.c:10287-10293 (erts_schedule), OTP-29.1.1.
@@ -7486,18 +7490,20 @@ impl<T: Task> ErtsSchedulerData<T> {
         self.ref_unique.erts_sched_make_ref_in_array()
     }
 
-    /// Run `f` on the task of `c_p` and a [`RunCtx`] over `c_p` and `esdp`.
+    /// Run `f` with the MAIN-locked process address and its scheduler context.
+    // Port of erts/emulator/beam/erl_process.c (erts_schedule passes Process * back to
+    // process_main with MAIN held), OTP-29.1.1.
     #[inline(always)]
     pub fn with_ctx<R>(
         &self,
         c_p: &mut CP<'_, T>,
-        f: impl FnOnce(&mut T, &mut RunCtx<'_, T>) -> R,
+        f: impl FnOnce(&mut CP<'_, T>, &mut RunCtx<'_, T>) -> R,
     ) -> R {
         let mut ctx = RunCtx {
             proc: ProcPtr::of(c_p.process_ref()),
             esdp: self,
         };
-        f(c_p.task(), &mut ctx)
+        f(c_p, &mut ctx)
     }
 
     /// `c_p` plus `esdp`, as `erts_proc_sched_data(c_p)` plus the `Process *` already in hand.
@@ -11417,7 +11423,8 @@ mod spawn_request_tests {
             _: u32,
             _calls: &mut u32,
         ) {
-            esdp.with_ctx(c_p, |this, ctx| {
+            esdp.with_ctx(c_p, |c_p, ctx| {
+                let this = c_p.task();
                 while let Some(event) = ctx.receive() {
                     if matches!(event.into_value().payload, Payload::Signal(Signal::Link)) {
                         this.0.fetch_add(1, Ordering::Relaxed);
@@ -11859,7 +11866,8 @@ mod proc_timer_cancel_tests {
             _budget: u32,
             _calls: &mut u32,
         ) {
-            esdp.with_ctx(c_p, |this, ctx| {
+            esdp.with_ctx(c_p, |c_p, ctx| {
+                let this = c_p.task();
                 let esdp = ctx.esdp();
                 let wheel = esdp.timer_wheel().expect("normal scheduler");
                 ctx.erts_set_proc_timer_term(crate::receive_timeout_pos(60_000));
@@ -11913,7 +11921,8 @@ mod proc_timer_cancel_tests {
             _budget: u32,
             _calls: &mut u32,
         ) {
-            esdp.with_ctx(c_p, |this, ctx| {
+            esdp.with_ctx(c_p, |c_p, ctx| {
+                let this = c_p.task();
                 let esdp = ctx.esdp();
                 let wheel = esdp.timer_wheel().expect("normal scheduler");
                 let first = crate::receive_timeout_pos(60_000);
@@ -11966,7 +11975,8 @@ mod proc_timer_cancel_tests {
             _budget: u32,
             _calls: &mut u32,
         ) {
-            esdp.with_ctx(c_p, |this, ctx| {
+            esdp.with_ctx(c_p, |c_p, ctx| {
+                let this = c_p.task();
                 let esdp = ctx.esdp();
                 let wheel = esdp.timer_wheel().expect("normal scheduler");
                 ctx.erts_set_proc_timer_term(crate::receive_timeout_pos(60_000));
@@ -12085,7 +12095,8 @@ mod proxy_requeue_tests {
             _budget: u32,
             _calls: &mut u32,
         ) {
-            esdp.with_ctx(c_p, |this, ctx| {
+            esdp.with_ctx(c_p, |c_p, ctx| {
+                let this = c_p.task();
                 match &mut this.kind {
                     ProbeKind::Blocker(release) => {
                         while !release.load(Ordering::Acquire) {
@@ -12719,7 +12730,7 @@ fn schedule_in<T: Task>(
 ) -> (HeldMainLock, bool) {
     crate::msacc::erts_msacc_set_state(MsaccState::Emulator);
     let (mut cell, status) = process.lock_main_status();
-    cell.task_mut().schedule_in_long_msgq();
+    T::schedule_in_long_msgq(&mut CP::new(process, &mut cell));
     let state = process.proc_state().load(Ordering::Relaxed);
     let context_reds = if esdp.sched_type.is_dirty() {
         CONTEXT_REDS_SYS
@@ -14580,7 +14591,8 @@ mod worker_drop_tests {
             _budget: u32,
             _calls: &mut u32,
         ) {
-            esdp.with_ctx(c_p, |this, ctx| {
+            esdp.with_ctx(c_p, |c_p, ctx| {
+                let this = c_p.task();
                 // The last scheduler handle drops on this worker while its cell is locked.
                 match &this.slot {
                     Some(slot) => {

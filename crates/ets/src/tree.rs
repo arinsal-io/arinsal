@@ -37,7 +37,7 @@ impl<T> TreeStack<T> {
 /// The root of an AVL tree of `TreeDbTerm` blocks (`DbTableTree.root`) with the item count and
 /// the static slot stack (`DbTableTree.static_stack`) the `ets:slot/2` walk keeps between calls.
 pub(super) struct TreeRoot {
-    root: Link,
+    pub(super) root: Link,
     /// `DbTableTree.common.counters`. CA-tree base nodes keep none: the CA-tree table counts.
     counters: Option<FlxCtr>,
     /// Bumped when the tree's nodes move; the static stack keeps pointers to the nodes.
@@ -249,27 +249,24 @@ impl TreeRoot {
         Ok((result, new_words))
     }
 
-    /// Locate the update slot in the root protected by the table or base write lock.
+    /// Locate the update slot in the root protected by the table write lock.
     // Port of erts/emulator/beam/erl_db_tree.c (db_lookup_dbterm_tree), OTP-29.1.1.
     pub(super) fn db_lookup_dbterm<'a, H: arinsal_term::HeapAlloc>(
         &'a mut self,
         key: Term,
         default: Option<Term>,
         options: &super::TableOptions,
-        base_counters: Option<&'a FlxCtr>,
         heap: &mut H,
     ) -> Result<Option<TreeDbHandle<'a>>, EtsError> {
-        let counters = base_counters
-            .or(self.counters.as_ref())
-            .expect("the enclosing ETS table owns the counters");
-        let stack = self.counters.is_some().then(|| self.stack.get_mut());
         TreeDbHandle::lookup(
             &mut self.root,
             key,
             default,
             options,
-            counters,
-            (&mut self.version, stack),
+            self.counters
+                .as_ref()
+                .expect("plain ordered table counters"),
+            (&mut self.version, self.stack.get_mut()),
             heap,
         )
     }

@@ -6,6 +6,7 @@ use std::mem::{MaybeUninit, align_of, size_of};
 use std::ptr::NonNull;
 
 /// Saved `ErtsPStack` fields owned by a continuation.
+#[repr(C)]
 pub struct SavedPStack<T: Copy> {
     pstart: *mut T,
     offs: MaybeUninit<isize>,

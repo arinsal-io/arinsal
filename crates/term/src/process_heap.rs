@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use crate::{HeapAlloc, MagicBin, NativeAbi, Node, ProcessHeap, Term};
+use crate::{HeapAlloc, MagicBin, Node, ProcessHeap, Term};
 
 mod raw;
 
@@ -58,14 +58,6 @@ impl ProcessHeapCursor<'_> {
 }
 
 impl HeapAlloc for ProcessHeapHandle<'_> {
-    #[inline(always)]
-    fn native_abi(&self) -> Option<&NativeAbi> {
-        Some(&self.0.abi)
-    }
-    #[inline(always)]
-    fn native_abi_mut(&mut self) -> Option<&mut NativeAbi> {
-        Some(&mut self.0.abi)
-    }
     fn allocator_identity(&self) -> usize {
         self.0.allocator_identity()
     }

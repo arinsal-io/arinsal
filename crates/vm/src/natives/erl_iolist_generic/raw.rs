@@ -2,6 +2,27 @@
 // Port of erts/emulator/beam/erl_iolist.c (generic_iolist_copy), OTP-29.1.1.
 
 use super::*;
+use arinsal_term::ProcessHeapHandle;
+use arinsal_term::raw::{BinRef, copy_binary_to_buffer};
+
+/// Append bits to a binary result at the next write position.
+#[inline]
+pub(crate) fn copy_bits(
+    target: &mut [u8],
+    target_bit: usize,
+    source: &[u8],
+    source_bit: usize,
+    bits: usize,
+) {
+    assert!(
+        target_bit
+            .checked_add(bits)
+            .is_some_and(|end| end.div_ceil(8) <= target.len())
+    );
+    // SAFETY: the target has sufficient space, the prefix is initialized, and the borrows
+    // guarantee disjoint ranges.
+    unsafe { copy_binary_to_buffer(target.as_mut_ptr(), target_bit, source, source_bit, bits) };
+}
 
 /// `generic_iolist_copy(copy_state, VecThreshold, Unit, 0, 1)`.
 #[inline(always)]
@@ -20,33 +41,19 @@ pub(super) fn generic_iolist_copy<const UNIT: usize>(
     // Port of erts/emulator/beam/erl_iolist.c:454 (generic_iolist_copy), OTP-29.1.1.
     estack.change_allocator(ErtsAlcType::SAVED_ESTACK);
     estack.restore(&mut copy.iolist.estack);
-    // erts passes `base` directly to generic_iolist_copy; retain that data flow rather than
-    // calling through UninitBitstring's byte-slice callback for each copy pass.
-    let output = copy.to_base.as_mut().map(|writer| {
-        // SAFETY: this pass uniquely owns the allocated writer and does not move the heap.
-        unsafe { arinsal_term::raw::iolist_binary_output_ptr(writer) }.expect("a sized copy pass")
-    });
-    // Empty leaves have no target. The iovec target is off-heap and remains stable if enqueueing
-    // allocates; list_to_bitstring uses a heap writer only in its non-allocating copy pass.
-    let (stopped, yield_count) = match output {
-        Some((ptr, len)) => {
-            // SAFETY: the writer stays unique and alive for this pass; generic_iolist_size
-            // reserved the exact payload extent before copying begins.
-            let base = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
-            copy_pass::<UNIT>(copy, process, threshold, init, start, base, &mut estack)
-        }
-        None => copy_pass::<UNIT>(copy, process, threshold, init, start, &mut [], &mut estack),
-    };
+    let (stopped, yield_count) =
+        copy_pass::<UNIT>(copy, process, threshold, init, start, &mut estack);
     let CopyState {
         iolist,
         vec,
+        to_base,
         to_offset,
         ..
     } = copy;
     match stopped {
         None => {
             if threshold < NO_VEC {
-                vec_enqueue(vec, *to_offset, process, Term::NIL);
+                vec_enqueue(vec, *to_base, *to_offset, process, Term::NIL);
             }
             iolist.finish_reds(process, init, yield_count);
             IolistAction::Ok
@@ -66,12 +73,12 @@ fn copy_pass<const UNIT: usize>(
     threshold: usize,
     init: i64,
     start: Term,
-    base: &mut [u8],
     estack: &mut ErtsEStack<'_, Term, 16>,
 ) -> (Option<Term>, i64) {
     let CopyState {
         vec,
         from,
+        to_base,
         to_offset,
         ..
     } = copy;
@@ -79,7 +86,7 @@ fn copy_pass<const UNIT: usize>(
     let mut obj = start;
     let mut resume = true;
     let mut offset = *to_offset;
-    let base_ptr = base.as_mut_ptr();
+    let base = *to_base as *mut u8;
     let stopped = 'pass: loop {
         if !resume {
             if estack.is_empty() {
@@ -101,12 +108,12 @@ fn copy_pass<const UNIT: usize>(
                 if shift == 0 {
                     // SAFETY: generic_iolist_size reserved this exact output extent; `offset`
                     // advances only after this byte is stored.
-                    unsafe { base_ptr.add(byte_offset).write(byte) };
+                    unsafe { base.add(byte_offset).write(byte) };
                 } else {
                     // SAFETY: generic_iolist_size reserved the extent, and a byte-aligned
                     // iolist element in a non-byte unit spans these two adjacent bytes.
                     unsafe {
-                        let current = base_ptr.add(byte_offset);
+                        let current = base.add(byte_offset);
                         let leading_bits = current.read();
                         current.write(
                             (byte >> shift) | ((leading_bits >> (8 - shift)) << (8 - shift)),
@@ -117,14 +124,14 @@ fn copy_pass<const UNIT: usize>(
                 offset += 8;
                 obj = tail;
                 continue;
-            } else if let Some((start, bits)) = bitstring_geometry(obj) {
-                if should_copy::<UNIT>(threshold, start, bits) {
-                    if copy_bitstring(from, base, &mut offset, obj, &mut yield_count) {
+            } else if let Ok(source) = BinRef::try_from(obj) {
+                if should_copy::<UNIT>(threshold, source.start_bit(), source.bit_len()) {
+                    if copy_bitstring(from, base, &mut offset, source, &mut yield_count) {
                         estack.push(tail);
                         break 'pass Some(obj);
                     }
                 } else {
-                    vec_enqueue(vec, offset, process, obj);
+                    vec_enqueue(vec, *to_base, offset, process, obj);
                 }
             } else if Cons::try_from(obj).is_ok() {
                 estack.push(tail);
@@ -135,16 +142,88 @@ fn copy_pass<const UNIT: usize>(
         yield_count -= 1;
         if yield_count <= 0 {
             break 'pass Some(obj);
-        } else if let Some((start, bits)) = bitstring_geometry(obj) {
-            if should_copy::<UNIT>(threshold, start, bits) {
-                if copy_bitstring(from, base, &mut offset, obj, &mut yield_count) {
+        } else if let Ok(source) = BinRef::try_from(obj) {
+            if should_copy::<UNIT>(threshold, source.start_bit(), source.bit_len()) {
+                if copy_bitstring(from, base, &mut offset, source, &mut yield_count) {
                     break 'pass Some(obj);
                 }
             } else {
-                vec_enqueue(vec, offset, process, obj);
+                vec_enqueue(vec, *to_base, offset, process, obj);
             }
         }
     };
     *to_offset = offset;
     (stopped, yield_count)
+}
+
+// Port of erts/emulator/beam/erl_iolist.c (generic_iolist_copy_vec_enqueue), OTP-29.1.1.
+fn vec_enqueue(
+    vec: &mut Vec2,
+    to_base: usize,
+    to_offset: usize,
+    process: &mut crate::Process,
+    obj: Term,
+) {
+    if vec.vec_start < to_offset {
+        // SAFETY: the BinRef owns the common copy buffer, and the walk has initialized the
+        // pending interval before publishing it as a vector element.
+        let sub = unsafe {
+            arinsal_term::raw::iolist_iovec_sub_bits(
+                &mut ProcessHeapHandle(&mut process.heap),
+                vec.bin_ref,
+                to_base,
+                vec.vec_start,
+                to_offset - vec.vec_start,
+            )
+        };
+        vec.vec_start = to_offset;
+        vec_enqueue(vec, to_base, to_offset, process, sub);
+    }
+    if obj != Term::NIL {
+        vec.vec_tail
+            .push(&mut ProcessHeapHandle(&mut process.heap), obj, 0)
+            .expect("HAlloc");
+    }
+}
+
+/// `generic_iolist_copy_bitstring`: whether the leaf was copied only in part.
+// Port of erts/emulator/beam/erl_iolist.c (generic_iolist_copy_bitstring), OTP-29.1.1.
+#[inline(always)]
+fn copy_bitstring(
+    from: &mut PartialLeaf,
+    base: *mut u8,
+    to_offset: &mut usize,
+    source: BinRef<'_>,
+    yield_count: &mut i64,
+) -> bool {
+    let (bytes, offset, size) = if from.base == 0 {
+        (source.window(), source.start_bit(), source.bit_len())
+    } else {
+        let address = std::mem::take(&mut from.base);
+        let offset = from.offset;
+        let size = from.size;
+        // SAFETY: the saved interval belongs to the original argument. Collection was disabled
+        // before trapping, and the argument and its backing binary stay live until completion.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(address as *const u8, (offset + size).div_ceil(8))
+        };
+        (bytes, offset, size)
+    };
+    let copy_limit = (*yield_count as usize + 1) * COPY_BITS_PER_YIELD;
+    let copy_size = size.min(copy_limit);
+    // SAFETY: sizing reserved this range. The walk writes the output sequentially, and the
+    // leaf and newly allocated output are disjoint. A zero-size copy leaves a null base alone.
+    unsafe { copy_binary_to_buffer(base, *to_offset, bytes, offset, copy_size) };
+    *to_offset += copy_size;
+    if copy_size < size {
+        *from = PartialLeaf {
+            base: bytes.as_ptr() as usize,
+            offset: offset + copy_size,
+            size: size - copy_size,
+        };
+        *yield_count = 0;
+        return true;
+    }
+    *yield_count -= (copy_size / COPY_BITS_PER_YIELD) as i64;
+    false
 }

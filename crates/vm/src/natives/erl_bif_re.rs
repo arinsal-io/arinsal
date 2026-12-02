@@ -7,15 +7,13 @@
 //! ordinary `erlang:re_run_trap/3` bif_table export.
 
 use crate::bif_table::bif_args;
-use crate::bif_traps::TrapContext;
 use crate::natives::bif::{bif_badarg, bif_badarg_with_cause, bif_ret, bif_system_limit};
 use crate::{ExportTrap, Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
-use arinsal_term::{MagicBin, Term, TermBuilder, TermError, atoms};
+use arinsal_term::{Term, TermError, atoms};
 
 const CONTEXT_REDS: i32 = 4_000;
-const ERTS_REGEX_RESTART_CONTEXT_SIZE: usize = 64;
 
 static RE_RUN_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
@@ -68,10 +66,6 @@ fn re_ucompile_export() -> &'static arinsal_term::ExportEntry {
         .expect("re:ucompile/2 initialized by erl_init")
 }
 
-type RestartContext = TrapContext<Option<Box<arinsal_re::RunState>>>;
-
-arinsal_term::magic_payload!(RestartContext => cleanup_restart_context_bin);
-
 /// `re:run/2`.
 // Port of erts/emulator/beam/erl_bif_re.c (re_run_2), OTP-29.1.1.
 pub(crate) extern "C" fn re_run_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
@@ -103,38 +97,20 @@ pub(crate) extern "C" fn re_internal_run_4(c_p: *mut ProcessHeader, reg: *mut u6
 // Port of erts/emulator/beam/erl_bif_re.c (re_match_trap), OTP-29.1.1.
 pub(crate) extern "C" fn re_run_trap_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     let [subject, pattern, restart] = bif_args::<3>(reg);
-    let prior = restart.with_magic_payload_mut::<RestartContext, _>(|context| context.0.take());
-    let Some(Some(prior)) = prior else {
-        return bif_badarg(c_p);
-    };
-    run(
-        c_p,
-        i,
-        "run",
-        &[subject, pattern, restart],
-        Some((restart, prior)),
-    )
+    run(c_p, i, "run", &[subject, pattern, restart], Some(restart))
 }
 
 /// Runs the PCRE2 slice and reports its BIF result through the ordinary native ABI.
 // Port of erts/emulator/beam/erl_bif_re.c (re_run), OTP-29.1.1.
-fn run(
-    c_p: *mut ProcessHeader,
-    i: u64,
-    name: &str,
-    args: &[Term],
-    resume: Option<(Term, Box<arinsal_re::RunState>)>,
-) -> u64 {
+fn run(c_p: *mut ProcessHeader, i: u64, name: &str, args: &[Term], restart: Option<Term>) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
     let reds_initial = process.heap.abi.fcalls.clamp(1, CONTEXT_REDS);
     let loop_limit = arinsal_re::loop_limit_for_reductions(reds_initial);
-    let restart_term = resume.as_ref().map(|(restart, _)| *restart);
-    let prior = resume.map(|(_, prior)| prior);
     let result = {
         let mut heap = ProcessHeapHandle(&mut process.heap);
-        let options = if prior.is_none() {
+        let options = if restart.is_none() {
             match arinsal_re::parse_options_term(args.get(2).copied().unwrap_or(Term::NIL)) {
                 Ok(options) => Some(options),
                 Err(TermError::SystemLimit) => return bif_system_limit(c_p),
@@ -143,7 +119,7 @@ fn run(
         } else {
             None
         };
-        arinsal_re::run_slice_or_global(&mut heap, name, args, prior, loop_limit, options)
+        arinsal_re::run_slice_or_global(&mut heap, name, args, restart, loop_limit, options)
     };
     let dispatch = match result {
         Ok(dispatch) => dispatch,
@@ -159,30 +135,8 @@ fn run(
             bump_reds(process, reductions);
             match progress {
                 arinsal_re::Progress::Done(value) => crate::native_hooks::raw(value),
-                arinsal_re::Progress::Yield(run) => {
-                    let restart = if let Some(restart) = restart_term {
-                        if restart
-                            .with_magic_payload_mut::<RestartContext, _>(|context| {
-                                let context = &mut context.0;
-                                *context = Some(run);
-                                Some(())
-                            })
-                            .flatten()
-                            .is_none()
-                        {
-                            return bif_badarg(c_p);
-                        }
-                        crate::bif_traps::vbump_all_reds(process);
-                        restart
-                    } else {
-                        let state = MagicBin::with_erts_payload_size_and_refn(
-                            TrapContext::new(Some(run)),
-                            ERTS_REGEX_RESTART_CONTEXT_SIZE,
-                            arinsal_sched::unique::next_ref_words(),
-                        );
-                        crate::bif_traps::vbump_all_reds(process);
-                        TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).magic_ref(state)
-                    };
+                arinsal_re::Progress::Yield(restart) => {
+                    crate::bif_traps::vbump_all_reds(process);
                     let trap =
                         ExportTrap::new(re_run_trap_export(), vec![args[0], args[1], restart]);
                     bif_ret(c_p, i, Err(VmError::TrapExport(trap)))

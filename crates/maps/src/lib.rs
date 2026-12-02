@@ -7,6 +7,8 @@
 //! later atom indices depend on first intern order. Normal OTP 29.1.1 uses
 //! unsalted `erts_internal_hash` for HAMT keys. Trie iteration visits slots
 //! from 0 to 15 at each depth, independently of insertion order.
+// Port of erts/emulator/beam/erl_map.c, OTP-29.1.1.
+
 #[cfg(test)]
 use arinsal_term_test_symbols as _;
 
@@ -19,8 +21,9 @@ use std::cmp::Ordering;
 mod merge;
 mod raw;
 pub use merge::{
-    HashmapFromPairs, HashmapMergeContext, MAP_MERGE_LOOP_FACTOR, flatmap_merge, from_keys,
-    from_list, from_small_pairs, hashmap_merge, map_merge_mixed_hashmap, merge,
+    HashmapFromPairs, HashmapMergeContext, HashmapMergePStack, MAP_MERGE_LOOP_FACTOR,
+    flatmap_merge, from_keys, from_list, from_small_pairs, hashmap_merge, hashmap_merge_walk,
+    map_merge_mixed_hashmap, merge,
 };
 pub use raw::update;
 

@@ -46,10 +46,13 @@ impl Process {
         // Port of erts/emulator/beam/beam_common.c (erts_dirty_process_main:
         // `BeamIsOpCode(*c_p->i, op_call_nif_WWW)` -> erts_call_dirty_nif), OTP-29.1.1.
         // beam_common.c:279-285: the only alternatives are a dirty BIF or a dirty NIF.
-        if crate::erl_nfunc_sched::i_is_call_bif(self) {
+        if crate::erl_nfunc_sched::i_is_call_bif(&self.psd, self.heap.abi.i as usize) {
             crate::natives::bif::erts_call_dirty_bif(self, state, esdp)
         } else {
-            assert!(crate::erl_nfunc_sched::i_is_call_nif(self));
+            assert!(crate::erl_nfunc_sched::i_is_call_nif(
+                &self.psd,
+                self.heap.abi.i as usize
+            ));
             crate::natives::nif::DirtyNifJob::new(self).prepare(self, state, esdp)
         }
     }

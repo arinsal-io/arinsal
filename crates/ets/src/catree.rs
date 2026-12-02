@@ -1,6 +1,6 @@
 //! Port of erts/emulator/beam/erl_db_catree.c, OTP-29.1.1.
 
-use super::{EtsError, HeapAlloc, StoredTerm, Term, TreeDbTerm, cmp};
+use super::{EtsError, HeapAlloc, StoredTerm, TableOptions, Term, TreeDbTerm, cmp};
 use crate::dbterm::{DbTreeStack, TreeDbHandle};
 use crate::flxctr::FlxCtr;
 use crate::match_spec::cmp_partly_bound;
@@ -108,7 +108,7 @@ impl RouteNode {
 
 struct RouteKey {
     term: Term,
-    _off_heap: Option<Box<crate::OffHeap>>,
+    first_oh: usize,
     size: usize,
 }
 
@@ -138,6 +138,9 @@ pub(super) struct FindBaseNode<'a> {
 /// Base-node write lock and the CA-tree fields of `DbUpdateHandle`.
 // Port of erts/emulator/beam/erl_db_util.h (DbUpdateHandle.u.catree), OTP-29.1.1.
 pub(super) type CATreeDbLock<'a> = (FindBaseNode<'a>, RwMtxWriteGuard<'a, TreeRoot>);
+
+/// A held AVL slot and the base-node fields needed to adapt and unlock it.
+pub(super) type CATreeDbHandle<'a> = TreeDbHandle<'a, CATreeDbLock<'a>>;
 
 /// The base lock owned by the root iterator's read or write mode.
 enum BaseRoot<'a> {
@@ -411,25 +414,35 @@ impl CATree {
     }
 
     // Port of erts/emulator/beam/erl_db_catree.c (db_lookup_dbterm_catree), OTP-29.1.1.
-    pub(super) fn db_lookup_dbterm<'a: 'b, 'b, H: HeapAlloc>(
+    pub(super) fn db_lookup_dbterm<'a, H: HeapAlloc>(
         &'a self,
-        lock: &'b mut Option<CATreeDbLock<'a>>,
-        (key, default): (Term, Option<Term>),
-        options: &super::TableOptions,
+        key: Term,
+        default: Option<Term>,
+        options: &TableOptions,
         progress: &'a UnmanagedDelay<'_>,
         heap: &mut H,
-    ) -> Result<Option<TreeDbHandle<'b>>, EtsError> {
-        let (_, root) = lock.insert(self.find_wlock_valid_base_node(key, progress));
-        root.db_lookup_dbterm(key, default, options, Some(&self.counters), heap)
+    ) -> Result<Option<CATreeDbHandle<'a>>, EtsError> {
+        let lock = self.find_wlock_valid_base_node(key, progress);
+        match TreeDbHandle::lookup_base(lock, key, default, options, &self.counters, heap) {
+            Ok(handle) => Ok(Some(handle)),
+            Err(((found, root), error)) => {
+                self.adapt(found, root, progress);
+                error.map_or(Ok(None), Err)
+            }
+        }
     }
 
     // Port of erts/emulator/beam/erl_db_catree.c (db_finalize_dbterm_catree), OTP-29.1.1.
     pub(super) fn db_finalize_dbterm(
         &self,
-        (found, root): CATreeDbLock<'_>,
+        handle: CATreeDbHandle<'_>,
+        ok: bool,
+        options: &TableOptions,
         progress: &UnmanagedDelay<'_>,
-    ) {
+    ) -> Result<(), EtsError> {
+        let ((found, root), result) = handle.finalize_common(ok, options);
         self.adapt(found, root, progress);
+        result
     }
 
     // Port of erl_db_catree.c (db_get_binary_info_catree), OTP-29.1.1.

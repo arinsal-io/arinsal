@@ -119,8 +119,11 @@ pub(crate) fn bif_trap(c_p: *mut ProcessHeader, trap: crate::ExportTrap) -> u64 
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
+    if trap.gc_disabled {
+        process.set_gc_enabled(false);
+    }
     let reg = crate::beam_common::erts_proc_sched_x_reg_array(process);
-    erts_bif_prep_trap(process, reg, &trap);
+    erts_bif_prep_trap(process, reg, trap.entry, &trap.args);
     arinsal_term::THE_NON_VALUE
 }
 
@@ -133,22 +136,17 @@ pub(crate) fn bif_trap(c_p: *mut ProcessHeader, trap: crate::ExportTrap) -> u64 
 pub(crate) fn erts_bif_prep_trap(
     process: &mut Process,
     reg: &mut [Term],
-    trap: &crate::ExportTrap,
+    entry: &'static arinsal_term::ExportEntry,
+    args: &[Term],
 ) {
-    let arity = trap.args.len();
+    let arity = args.len();
     debug_assert!(arity <= 4, "BIF_TRAP passes at most four arguments");
-    // `erts_set_gc_state(c_p, 0)` of a body whose trap state holds heap terms (bif.c
-    // erts_dsend_export_trap_context). The call fragment's erts_gc_after_bif_call_lhf saves
-    // live_hf_end on the first trap with F_DISABLE_GC.
-    if trap.gc_disabled {
-        process.set_gc_enabled(false);
-    }
-    reg[..arity].copy_from_slice(&trap.args);
+    reg[..arity].copy_from_slice(args);
     process.gc_live = arity;
     process.heap.abi.i = crate::beam_jit_main::beam_bif_export_trap() as *const _;
     process.heap.abi.arity = arity as u8;
     process.heap.abi.exc.freason = arinsal_term::exc::TRAP;
-    process.heap.abi.current = std::ptr::from_ref(&trap.entry.info.mfa).cast();
+    process.heap.abi.current = std::ptr::from_ref(&entry.info.mfa).cast();
 }
 
 /// `ERTS_BIF_YIELDn(BIF_TRAP_EXPORT(bif), p, args..)`: `ERTS_VBUMP_ALL_REDS`, then `BIF_TRAPn`
@@ -217,8 +215,8 @@ pub(crate) extern "C" fn hibernate_3(c_p: *mut ProcessHeader, reg: *mut u64, _i:
 #[cold]
 #[inline(never)]
 pub(crate) fn bif_error(c_p: *mut ProcessHeader, freason: u64) -> u64 {
-    if let Some(process) = crate::native_hooks::process_from_header(c_p) {
-        process.heap.abi.exc.freason = freason;
+    if let Some(exc) = crate::raw::beam_common_ffi::exception_fields(c_p) {
+        exc.freason = freason;
     }
     arinsal_term::THE_NON_VALUE
 }
@@ -254,10 +252,9 @@ pub(crate) fn bif_badarg(c_p: *mut ProcessHeader) -> u64 {
 #[cold]
 #[inline(never)]
 pub(crate) fn bif_badarg_with_cause(c_p: *mut ProcessHeader, cause: Term) -> u64 {
-    if let Some(process) = crate::native_hooks::process_from_header(c_p) {
-        process.heap.abi.exc.freason =
-            arinsal_term::exc::EXC_BADARG | arinsal_term::exc::EXF_HAS_EXT_INFO;
-        process.heap.abi.exc.fvalue = crate::native_hooks::raw(cause);
+    if let Some(exc) = crate::raw::beam_common_ffi::exception_fields(c_p) {
+        exc.freason = arinsal_term::exc::EXC_BADARG | arinsal_term::exc::EXF_HAS_EXT_INFO;
+        exc.fvalue = crate::native_hooks::raw(cause);
     }
     arinsal_term::THE_NON_VALUE
 }
@@ -277,7 +274,7 @@ pub(crate) fn bump_reds(process: &mut Process, gc: i32) {
     let fcalls = process.heap.abi.fcalls.saturating_sub(gc);
     process.heap.abi.fcalls = if fcalls >= 0 {
         fcalls
-    } else if !crate::trace::saves_calls(process) {
+    } else if !crate::trace::saves_calls(&process.psd) {
         0
     } else {
         fcalls.max(-crate::process::CONTEXT_REDS)
@@ -725,7 +722,7 @@ fn process_flag(
         let probe = process
             .signal_probe()
             .expect("process_flag runs in a published process");
-        let old = probe.set_user_priority(priority, crate::signals::delayed_gc_qmask(process));
+        let old = probe.set_user_priority(priority, crate::signals::delayed_gc_qmask(&process.psd));
         return Ok(crate::natives::proc::priority_term(old));
     }
     if flag == Term::atom(atoms::TRAP_EXIT) {
@@ -1119,7 +1116,7 @@ fn do_send_hooked(
     refp: &mut Term,
     ctxp: &mut Option<crate::dist::DsigSendContext>,
 ) -> Result<isize, VmError> {
-    if crate::trace::saves_calls(process) {
+    if crate::trace::saves_calls(&process.psd) {
         crate::trace::save_call(process, crate::trace::SavedCall::Send);
     }
     if crate::dist::is_remote_target(to)? {
@@ -1816,7 +1813,7 @@ fn send_exit_signal_bif(
             // Port of erts/emulator/beam/bif.c:1763-1771: fetch the self-signal before trapping
             // to the hidden erts_internal:await_exit/0 export.
             return with_sched(process, reg, |_vm, process, ctx| {
-                process.fetch_signals(ctx);
+                crate::proc_create::raw::fetch_signals(process, ctx);
                 Err(VmError::TrapExport(crate::ExportTrap::new(
                     crate::natives::sys::await_exit_trap_export(),
                     Vec::new(),
@@ -2255,10 +2252,9 @@ fn error_with_value(
     else {
         return bif_system_limit(c_p);
     };
-    let abi = &mut process.heap.abi;
-    abi.exc.freason = freason;
-    abi.exc.fvalue = value.word();
-    abi.ftrace = 0;
+    process.heap.abi.exc.freason = freason;
+    process.heap.abi.exc.fvalue = value.word();
+    process.heap.abi.ftrace = 0;
     arinsal_term::THE_NON_VALUE
 }
 
@@ -2425,20 +2421,16 @@ fn float_to_charbuf(
 ) -> Option<&[u8]> {
     use arinsal_float::{FloatFormatOpts, FloatNotation};
 
-    let value = crate::natives::raw::float(value)?;
+    let value = crate::natives::raw::float_ref(&value)?;
     let mut options = FloatFormatOpts::default();
     let mut tail = option_list;
     while let Ok(cons) = arinsal_term::raw::Cons::try_from(tail) {
         let option = cons.head();
         if option == Term::atom(atoms::COMPACT) {
             options.compact = true;
-        } else if option == Term::atom(atoms::SHORT) {
-            options.notation = FloatNotation::Short;
-        } else if let Ok(tuple) = arinsal_term::raw::Tuple::try_from(option)
-            && tuple.arity() == 2
-        {
-            let name = tuple.get(0)?;
-            let digits = tuple.get(1)?.as_small()? as i32;
+        } else if let Ok(tuple) = arinsal_term::raw::Tuple2::try_from(option) {
+            let (name, digits) = tuple.pair();
+            let digits = digits.as_small()? as i32;
             options.notation = if name == Term::atom(atoms::DECIMALS) {
                 FloatNotation::Decimals(digits)
             } else if name == Term::atom(atoms::SCIENTIFIC) {
@@ -2446,6 +2438,8 @@ fn float_to_charbuf(
             } else {
                 return None;
             };
+        } else if option == Term::atom(atoms::SHORT) {
+            options.notation = FloatNotation::Short;
         } else {
             return None;
         }
@@ -2454,7 +2448,7 @@ fn float_to_charbuf(
     if tail != Term::NIL {
         return None;
     }
-    arinsal_float::float_to_raw_buffer(value, &options, buffer).ok()
+    arinsal_float::float_to_raw_buffer(value.get(), &options, buffer).ok()
 }
 
 /// `float_to_list/1` and `/2`.
@@ -2488,17 +2482,12 @@ pub(crate) extern "C" fn float_to_binary_2(c_p: *mut ProcessHeader, reg: *mut u6
 /// `do_float_to_list`.
 // Port of erts/emulator/beam/bif.c (do_float_to_list), OTP-29.1.1.
 fn float_to_list_output(c_p: *mut ProcessHeader, value: Term, options: Term) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
     let mut buffer = arinsal_float::FloatBuffer::uninit();
     let Some(bytes) = float_to_charbuf(value, options, &mut buffer) else {
         return bif_badarg(c_p);
     };
-    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    let result = TermBuilder::new(&mut heap)
-        .reserve_cons_list(bytes.len())
-        .and_then(|list| list.prepend_bytes_with_tail(bytes, Term::NIL));
+    let process = crate::raw::beam_common_ffi::process_mut(c_p);
+    let result = TermBuilder::new(&mut process.heap).bytes_to_list(bytes);
     match result {
         Ok(result) => crate::native_hooks::raw(result),
         Err(_) => bif_system_limit(c_p),
@@ -2508,19 +2497,13 @@ fn float_to_list_output(c_p: *mut ProcessHeader, value: Term, options: Term) -> 
 /// `do_float_to_binary`.
 // Port of erts/emulator/beam/bif.c (do_float_to_binary), OTP-29.1.1.
 fn float_to_binary_output(c_p: *mut ProcessHeader, value: Term, options: Term) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
     let mut buffer = arinsal_float::FloatBuffer::uninit();
     let Some(bytes) = float_to_charbuf(value, options, &mut buffer) else {
         return bif_badarg(c_p);
     };
-    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    let result = TermBuilder::new(&mut heap).binary(bytes);
-    match result {
-        Ok(result) => crate::native_hooks::raw(result),
-        Err(_) => bif_system_limit(c_p),
-    }
+    let process = crate::raw::beam_common_ffi::process_mut(c_p);
+    let result = TermBuilder::new(&mut process.heap).new_binary_from_data(bytes);
+    crate::native_hooks::raw(result)
 }
 
 /// `list_to_float/1`.
@@ -3178,15 +3161,14 @@ pub(crate) fn erts_schedule_bif(
                     current,
                 )
             });
-            let abi = &mut proc.heap.abi;
             with_bif_reg(reg, len, |reg| {
                 schedule(
                     crate::erl_nfunc_sched::nfunc_at(nep),
                     first,
                     crate::erl_nfunc_sched::UsedProc {
-                        i: &mut abi.i,
-                        arity: &mut abi.arity,
-                        freason: &mut abi.exc.freason,
+                        i: &mut proc.heap.abi.i,
+                        arity: &mut proc.heap.abi.arity,
+                        freason: &mut proc.heap.abi.exc.freason,
                     },
                     reg,
                     (dbif, ibif),
@@ -3210,15 +3192,14 @@ pub(crate) fn erts_schedule_bif(
                 current,
             )
         });
-        let abi = &mut proc.heap.abi;
         with_bif_reg(reg, len, |reg| {
             schedule(
                 crate::erl_nfunc_sched::nfunc_at(nep),
                 first,
                 crate::erl_nfunc_sched::UsedProc {
-                    i: &mut abi.i,
-                    arity: &mut abi.arity,
-                    freason: &mut abi.exc.freason,
+                    i: &mut proc.heap.abi.i,
+                    arity: &mut proc.heap.abi.arity,
+                    freason: &mut proc.heap.abi.exc.freason,
                 },
                 reg,
                 (dbif, ibif),
@@ -3393,12 +3374,11 @@ pub(crate) fn erts_call_dirty_bif_finish(c_p: &mut Process, done: DirtyBifDone, 
         );
     }
     // else: BIF rescheduled itself using erts_schedule_bif().
-    let abi = &mut c_p.heap.abi;
-    abi.exc.freason = freason;
-    abi.exc.fvalue = crate::native_hooks::raw(done.fvalue);
-    abi.ftrace = crate::native_hooks::raw(done.ftrace);
-    abi.i = i;
-    abi.arity = arity;
+    c_p.heap.abi.exc.freason = freason;
+    c_p.heap.abi.exc.fvalue = crate::native_hooks::raw(done.fvalue);
+    c_p.heap.abi.ftrace = crate::native_hooks::raw(done.ftrace);
+    c_p.heap.abi.i = i;
+    c_p.heap.abi.arity = arity;
 }
 
 #[cfg(test)]

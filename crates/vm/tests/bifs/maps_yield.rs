@@ -6,7 +6,7 @@ use arinsal_etf::OwnedTerm;
 
 const SOURCE: &str = r#"
 -module(maps_yield_diff).
--export([build/0, merge/0, trap_count/0]).
+-export([build/0, merge/0, merge_internal_node/0, trap_count/0]).
 %% Keys of several shapes so that many hash prefixes occur (atoms are left out: their
 %% internal hash differs from erts, which changes only the entry order).
 keys(N) ->
@@ -35,6 +35,13 @@ merge() ->
   B = maps:from_list([{K, -K} || K <- lists:seq(30001, 90000)]),
   M = maps:merge(A, B),
   {map_size(M), erlang:phash2(M), maps:get(1, M), maps:get(30001, M), maps:get(90000, M)}.
+merge_internal_node() ->
+  Map = maps:from_list([{K,K} || K <- lists:seq(1, 100)]),
+  [Node|_] = [T || T <- erts_internal:map_hashmap_children(Map), is_map(T)],
+  Same = erts_debug:same(Node, maps:merge(Node, Node)),
+  Left = try maps:merge(Node, #{}) of _ -> accepted catch error:{badmap,Node} -> badmap end,
+  Right = try maps:merge(#{}, Node) of _ -> accepted catch error:{badmap,Node} -> badmap end,
+  {Same, Left, Right}.
 %% Number of schedule-outs inside the five BIFs for a 60000 element input.
 trap_count() ->
   Ks = lists:seq(1, 60000),
@@ -82,7 +89,7 @@ fn yielding_map_bifs_match_otp_29() {
         .compile_named("maps_yield_diff", SOURCE, &[])
         .unwrap();
     reference.load("maps_yield_diff", &beam).unwrap();
-    for function in ["build", "merge"] {
+    for function in ["build", "merge", "merge_internal_node"] {
         let expected = reference.call("maps_yield_diff", function, &[]);
         let mut vm = crate::common::node();
         vm.load_bytes(&beam).unwrap();

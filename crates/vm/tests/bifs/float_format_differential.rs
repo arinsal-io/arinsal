@@ -15,6 +15,15 @@ capture(Fun) ->
         error:Reason -> {error, Reason}
     end.
 
+round_trip(F) when is_float(F) ->
+    Encoded = term_to_binary(F),
+    lists:foreach(fun(Opts) ->
+        Encoded = term_to_binary(binary_to_float(float_to_binary(F, Opts))),
+        Encoded = term_to_binary(list_to_float(float_to_list(F, Opts)))
+    end, [[], [short], [{scientific,20}]]);
+round_trip(_) ->
+    ok.
+
 formats(Values) ->
     Options = [[], [short], [compact], [compact,short],
                [{scientific,0}], [{scientific,20},compact], [{scientific,-1}],
@@ -23,7 +32,8 @@ formats(Values) ->
                [{decimals,0}], [{decimals,0},compact],
                [{decimals,4}], [compact,{decimals,4}],
                [{decimals,18}], [{decimals,19},compact],
-               [{decimals,64}], [{decimals,253},compact], [{decimals,254}],
+               [{decimals,62}], [{decimals,63}], [{decimals,64}],
+               [{decimals,253},compact], [{decimals,254}],
                [{decimals,1024},compact],
                [{decimals,-1}], [{decimals,-1},short],
                [short,{scientific,1}], [{scientific,255},{decimals,3}],
@@ -31,7 +41,7 @@ formats(Values) ->
                [{decimals,4294967296}], [{scientific,-4294967294}],
                [{decimals,1 bsl 80}], [{decimals,1.0}], [{short,1}],
                [unknown], [{unknown,2}], [short|improper], short],
-    [{capture(fun() -> float_to_binary(F) end),
+    [{round_trip(F), capture(fun() -> float_to_binary(F) end),
       capture(fun() -> float_to_list(F) end),
       [{capture(fun() -> float_to_binary(F, O) end),
         capture(fun() -> float_to_list(F, O) end)} || O <- Options]} || F <- Values].

@@ -862,6 +862,8 @@ mod tests {
             tried: AtomicBool::new(false),
         });
         let spawn = || {
+            // End the creation lock scope before messages can make the child runnable.
+            // Port of erts/emulator/beam/erl_process.c (erl_create_process), OTP-29.1.1.
             scheduler
                 .spawn_unscheduled_handle(
                     Probe {
@@ -872,29 +874,32 @@ mod tests {
                     crate::Priority::Normal,
                 )
                 .unwrap()
+                .pid()
         };
-        let tracee = spawn();
-        let receiver = spawn();
-        let tracee_proc = scheduler.inner.table.lookup(tracee.pid()).unwrap();
-        let receiver_proc = scheduler.inner.table.lookup(receiver.pid()).unwrap();
+        let tracee_pid = spawn();
+        let receiver_pid = spawn();
+        let tracee_proc = scheduler.inner.table.lookup(tracee_pid).unwrap();
+        let receiver_proc = scheduler.inner.table.lookup(receiver_pid).unwrap();
 
         let msgq = receiver_proc.input.erts_proc_lock_msgq();
-        assert!(scheduler.enif_send_trace(
-            &tracee_proc,
-            Some(tracee.pid()),
-            receiver.pid(),
-            || Some(())
-        ));
+        assert!(
+            scheduler.enif_send_trace(&tracee_proc, Some(tracee_pid), receiver_pid, || Some(()))
+        );
         assert!(msgq.is_empty());
         drop(msgq);
-        assert!(scheduler.enif_send_trace(&tracee_proc, None, receiver.pid(), || Some(())));
+        assert!(scheduler.enif_send_trace(&tracee_proc, None, receiver_pid, || Some(())));
         assert!(receiver_proc.input.erts_proc_lock_msgq().is_empty());
 
-        assert_eq!(scheduler.inner.flush_trace_messages(&tracee_proc, None), 3);
+        let flushed = {
+            // Take the tracee's MAIN for the flush, as flush_dirty_trace_messages does.
+            let _main = tracee_proc.lock_main();
+            scheduler.inner.flush_trace_messages(&tracee_proc, None)
+        };
+        assert_eq!(flushed, 3);
         let mut msgq = receiver_proc.input.erts_proc_lock_msgq();
         assert_eq!(
             msgq.pop_front_signal().unwrap().message_from(),
-            tracee.pid().into()
+            tracee_pid.into()
         );
         assert_eq!(
             msgq.pop_front_signal().unwrap().message_from(),
@@ -904,8 +909,6 @@ mod tests {
         assert!(tracee_proc.lock_trace().is_empty());
         drop(msgq);
 
-        let tracee_pid = tracee.pid();
-        let receiver_pid = receiver.pid();
         let sending_scheduler = Arc::clone(&scheduler);
         let (result, received) = channel();
         scheduler.erts_schedule_misc_aux_work(1, move || {

@@ -371,7 +371,7 @@ impl Process {
     // Port of erts/emulator/beam/erl_gc.c:1155-1188 (erts_garbage_collect_literals), OTP-29.1.1.
     pub(crate) fn prepare_literal_gc(&mut self, literal_words: usize, hibernated: bool) -> bool {
         self.heap.request_full_sweep();
-        self.fetch_outer_queue_for_gc();
+        crate::proc_create::raw::fetch_outer_queue_for_gc(self);
         if arinsal_sched::current_scheduler_type().is_dirty() {
             self.heap.set_flag(F_DIRTY_CLA, false);
             return false;

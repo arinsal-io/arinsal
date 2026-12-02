@@ -256,7 +256,6 @@ fn decode_term<H: arinsal_term::HeapAlloc + ?Sized>(
     let mut flags = DecFlags {
         safe: false,
         internal_nc: false,
-        this_node: arinsal_term::this_node(),
         attab: (edep.flags & ERTS_DIST_EXT_ATOM_TRANS_TAB != 0).then_some(&edep.attab[..]),
         // `ep` of the term bytes is `extp + magic` in `binp`.
         binp: edep

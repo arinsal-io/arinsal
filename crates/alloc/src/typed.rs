@@ -107,6 +107,8 @@ impl ErtsAlcType {
     pub const ATOM: Self = Self::named("ATOM");
     /// Atom text (`ERTS_ALC_T_ATOM_TXT`).
     pub const ATOM_TXT: Self = Self::named("ATOM_TXT");
+    /// External term data (`ERTS_ALC_T_EXT_TERM_DATA`).
+    pub const EXT_TERM_DATA: Self = Self::named("EXT_TERM_DATA");
     /// Function entries (`ERTS_ALC_T_FUN_ENTRY`).
     pub const FUN_ENTRY: Self = Self::named("FUN_ENTRY");
     /// Short-lived scratch (`ERTS_ALC_T_TMP`), the temporary allocator.
@@ -2066,15 +2068,6 @@ pub fn driver_free(ptr: *mut u8) {
     }
 }
 
-#[inline]
-fn ets_handle(user: *mut u64, words: usize) -> Result<InstanceAllocation, AllocError> {
-    let bytes = words
-        .checked_mul(std::mem::size_of::<u64>())
-        .ok_or(AllocError::OutOfBounds)?;
-    let (instance, id, _) = crate::alloc_util::used_block_from_payload(user as usize);
-    Ok(InstanceAllocation::from_parts(instance, id, bytes))
-}
-
 /// Allocate `words` machine words in `ets_alloc` (`ERTS_ALC_T_DB_TERM`) without a heap prefix.
 // Port of erts/emulator/beam/erl_db.h:191 (`erts_db_alloc`), OTP-29.1.1.
 pub fn ets_alloc_words(words: usize) -> Result<*mut u64, AllocError> {
@@ -2087,46 +2080,6 @@ pub fn ets_alloc_words(words: usize) -> Result<*mut u64, AllocError> {
     let allocators = allocator_for(ErtsAlcType::DB_TERM)?;
     let base = allocators.alloc_thr_spec(NOT_FIX, crate::instances::thread_alloc_ix(), bytes)?;
     Ok(base)
-}
-
-/// Resize an `ets_alloc` block from `old_words` to `new_words` machine words.
-// Port of erts/emulator/beam/erl_db.h:248 (`erts_db_realloc`), OTP-29.1.1.
-pub fn ets_realloc_words(
-    user: *mut u64,
-    old_words: usize,
-    new_words: usize,
-) -> Result<*mut u64, AllocError> {
-    if user.is_null() {
-        return ets_alloc_words(new_words);
-    }
-    if new_words == 0 {
-        ets_free_words(user, old_words);
-        return Ok(std::ptr::null_mut());
-    }
-    let new_bytes = new_words
-        .checked_mul(std::mem::size_of::<u64>())
-        .ok_or(AllocError::OutOfBounds)?;
-    let allocators = allocator_for(ErtsAlcType::DB_TERM)?;
-    let handle = ets_handle(user, old_words)?;
-    let (_, new_base) = allocators.realloc_with_ptr_for(ErtsAlcType::DB_TERM, handle, new_bytes)?;
-    Ok(new_base)
-}
-
-/// Free an `ets_alloc` block of `words` machine words; null is ignored.
-// Port of erts/emulator/beam/erl_db.h:290 (`erts_db_free`), OTP-29.1.1.
-pub fn ets_free_words(user: *mut u64, words: usize) {
-    if user.is_null() {
-        return;
-    }
-    if let (Ok(allocators), Ok(handle)) =
-        (allocator_for(ErtsAlcType::DB_TERM), ets_handle(user, words))
-    {
-        let _ = allocators.free_at_for(
-            crate::instances::thread_alloc_ix(),
-            ErtsAlcType::DB_TERM,
-            handle,
-        );
-    }
 }
 
 /// Resize a non-fixed [`erts_alloc_fnf`] block of `old_bytes` with the same allocation type.
@@ -2688,11 +2641,13 @@ mod tests {
     fn ets_and_driver_blocks_round_trip_without_prefix() {
         configure(1, 0).unwrap();
         use super::{
-            driver_alloc, driver_free, driver_realloc, ets_alloc_words, ets_free_words,
-            ets_realloc_words,
+            driver_alloc, driver_free, driver_realloc, erts_free, erts_realloc, ets_alloc_words,
         };
         use crate::raw::WordView;
+        use std::ptr::NonNull;
 
+        const SMALL_BYTES: usize = size_of::<[u64; 8]>();
+        const LARGE_BYTES: usize = size_of::<[u64; 96 * 1024]>();
         let mut ets_ptrs = Vec::new();
         for i in 0..80_u64 {
             let p = ets_alloc_words(8).unwrap();
@@ -2700,22 +2655,24 @@ mod tests {
             for w in 0..8 {
                 v.write_word(w, i * 100 + w as u64);
             }
-            ets_ptrs.push(p);
+            ets_ptrs.push(NonNull::new(p.cast::<u8>()).unwrap());
         }
-        let grown = ets_realloc_words(ets_ptrs[0], 8, 96 * 1024).unwrap();
+        let grown =
+            erts_realloc(ErtsAlcType::DB_TERM, ets_ptrs[0], SMALL_BYTES, LARGE_BYTES).unwrap();
         ets_ptrs[0] = grown;
-        let v0 = WordView::new(grown, 8);
+        let v0 = WordView::new(grown.as_ptr().cast(), 8);
         for w in 0..8 {
             similar_asserts::assert_eq!(v0.read_word(w), Some(w as u64));
         }
-        let shrunk = ets_realloc_words(ets_ptrs[0], 96 * 1024, 8).unwrap();
+        let shrunk =
+            erts_realloc(ErtsAlcType::DB_TERM, ets_ptrs[0], LARGE_BYTES, SMALL_BYTES).unwrap();
         ets_ptrs[0] = shrunk;
-        let v0 = WordView::new(shrunk, 8);
+        let v0 = WordView::new(shrunk.as_ptr().cast(), 8);
         for w in 0..8 {
             similar_asserts::assert_eq!(v0.read_word(w), Some(w as u64));
         }
-        for p in ets_ptrs {
-            ets_free_words(p, 8);
+        for block in ets_ptrs {
+            erts_free(ErtsAlcType::DB_TERM, block);
         }
 
         let drv = driver_alloc(24);

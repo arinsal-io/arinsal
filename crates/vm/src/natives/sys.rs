@@ -139,7 +139,9 @@ pub(crate) extern "C" fn await_exit_trap_0(c_p: *mut ProcessHeader, reg: *mut u6
         let mut reds = process.heap.abi.fcalls;
         let max_reds = reds;
         let mut state = ctx.proc_state().load(Ordering::Acquire);
-        process.handle_incoming(ctx, &mut state, &mut reds, max_reds, true);
+        crate::proc_create::raw::handle_incoming(
+            process, ctx, &mut state, &mut reds, max_reds, true,
+        );
         crate::process::bump_fcalls(process, reds);
         Process::erts_bif_chk_exited(process)?;
         crate::bif_traps::vbump_all_reds(process);

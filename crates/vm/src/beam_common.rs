@@ -7,13 +7,6 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_maps::MapError;
 use arinsal_term::{Term, TermBuilder, exc};
 
-/// Load the `c_p->arity` saved argument registers into `reg`, the scheduler's register array
-/// the slice runs on.
-// Port of erts/emulator/beam/beam_common.c:336 (copy_in_registers), OTP-29.1.1.
-pub(crate) fn copy_in_registers(c_p: &Process, reg: &mut [Term]) {
-    c_p.copy_in_registers(reg);
-}
-
 /// `erts_proc_sched_data(c_p)->registers->x_reg_array`: the X register array of the scheduler
 /// running `c_p`, which `BIF_TRAPn` and `ERTS_BIF_PREP_TRAPn` write while the process runs.
 // Port of erts/emulator/beam/bif.h:343-434 (ERTS_BIF_PREP_TRAP1..4, BIF_TRAP1..4: `Eterm* reg =
@@ -28,13 +21,6 @@ pub(crate) fn erts_proc_sched_x_reg_array<'a>(c_p: &Process) -> &'a mut [Term] {
     &mut crate::native_hooks::registers_at(registers as *mut arinsal_beamasm::SchedulerRegisters)
         .expect("a running process has esdp->registers")
         .x_reg_array[..]
-}
-
-/// Save the `c_p->arity` live registers from `reg` (the scheduler's `x_reg_array`) into the
-/// process (`arg_reg`, growing it past `def_arg_reg` when needed) and give the array back.
-// Port of erts/emulator/beam/beam_common.c:306 (copy_out_registers), OTP-29.1.1.
-pub(crate) fn copy_out_registers(c_p: &mut Process, reg: &[Term]) {
-    c_p.copy_out_registers(reg);
 }
 
 /// Copy live X registers into `arg_reg`, fetch, maybe hibernate-GC, maybe clear ACTIVE, set
@@ -66,7 +52,7 @@ pub(crate) fn erts_hibernate(c_p: &mut Process, regs: &mut [Term], arity: usize)
 fn hibernate_mq_empty_after_fetch(c_p: &mut Process) -> bool {
     arinsal_sched::erts_proc_sched_data(c_p, |process, esdp| {
         arinsal_sched::RunCtx::with_current(esdp, |ctx| {
-            process.fetch_signals(ctx);
+            crate::proc_create::raw::fetch_signals(process, ctx);
             process.inbox.is_empty()
         })
     })
@@ -326,10 +312,10 @@ pub extern "C" fn add_stacktrace(c_p: *mut ProcessHeader, value: u64, exception:
 // Port of erts/emulator/beam/beam_common.c:1089-1097 (erts_sanitize_freason), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_sanitize_freason(c_p: *mut ProcessHeader, exception: u64) {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+    let Some(exc) = crate::raw::beam_common_ffi::exception_fields(c_p) else {
         return;
     };
-    process.heap.abi.exc.freason = crate::stacktrace::raw_freason(term(exception))
+    exc.freason = crate::stacktrace::raw_freason(term(exception))
         .map(arinsal_term::exc::primary_exception)
         .unwrap_or(arinsal_beamasm::exc::EXC_ERROR);
 }
