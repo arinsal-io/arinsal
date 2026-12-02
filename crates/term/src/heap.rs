@@ -253,28 +253,9 @@ pub trait HeapAlloc {
     fn shrink_fragment_tail(&mut self, start: *mut u64, allocated: usize, used: usize) {
         self.release(start.wrapping_add(allocated), start.wrapping_add(used));
     }
-    /// The process' native ABI words (`c_p->htop`, `fcalls`, `freason`) when this allocator is
-    /// a process heap; BIF contexts reach FCALLS and the failure words through it.
-    #[inline(always)]
-    fn native_abi(&self) -> Option<&NativeAbi> {
-        None
-    }
-    /// Mutable form of [`native_abi`](Self::native_abi).
-    #[inline(always)]
-    fn native_abi_mut(&mut self) -> Option<&mut NativeAbi> {
-        None
-    }
 }
 
 impl<H: HeapAlloc + ?Sized> HeapAlloc for &mut H {
-    #[inline(always)]
-    fn native_abi(&self) -> Option<&NativeAbi> {
-        (**self).native_abi()
-    }
-    #[inline(always)]
-    fn native_abi_mut(&mut self) -> Option<&mut NativeAbi> {
-        (**self).native_abi_mut()
-    }
     fn allocator_identity(&self) -> usize {
         (**self).allocator_identity()
     }
@@ -476,16 +457,22 @@ pub fn heap_bits_size(num_bits: usize) -> usize {
     2 + num_bytes.div_ceil(8)
 }
 
+// Port of erts/emulator/beam/erl_bits.c (erts_new_bitstring_refc), OTP-29.1.1.
+#[inline(always)]
+fn init_heap_bits(hp: *mut u64, size: usize) {
+    let words = heap_bits_size(size);
+    store(hp, (((words - 1) as u64) << 6) | HEAP_BITS);
+    store(hp.wrapping_add(1), size as u64);
+}
+
 /// `HEAP_BITSTRING(hp, data, offset, size)`: write an on-heap bitstring at `hp`.
 ///
 /// The caller advances `hp` by [`heap_bits_size`]`(size)`. `size` is at most
 /// `ERL_ONHEAP_BITS_LIMIT` (512 bits), as in `bitstring_to_list_1`'s trailing cell.
 // Port of erts/emulator/beam/erl_bits.h:171-176 (HEAP_BITSTRING), OTP-29.1.1.
 pub fn write_heap_bitstring(hp: *mut u64, src: &[u8], offset: usize, size: usize) -> Term {
-    let words = heap_bits_size(size);
     let nbytes = size.div_ceil(8);
-    store(hp, (((words - 1) as u64) << 6) | HEAP_BITS);
-    store(hp.wrapping_add(1), size as u64);
+    init_heap_bits(hp, size);
     let mut buf = [0u8; 64];
     if size != 0 {
         crate::copy::copy_binary_to_buffer(&mut buf[..nbytes], src, offset, size);
@@ -1828,9 +1815,10 @@ impl<'a> HAllocReservation<'a> {
     /// Advance HTOP and return the same process heap for ProcBin linking.
     #[inline(always)]
     pub fn allocate_with_heap(self) -> (*mut u64, &'a mut ProcessHeap) {
-        let top = self.heap.abi.htop;
-        self.heap.abi.htop = top.wrapping_add(self.used_words);
-        (top, self.heap)
+        (
+            crate::raw::heap_only_alloc(&mut self.heap.abi.htop, self.used_words),
+            self.heap,
+        )
     }
 }
 
@@ -2310,21 +2298,6 @@ impl ProcessHeap {
     // `(STop) - (HTop)`), OTP-29.1.1.
     pub fn bif_free_words(&self) -> usize {
         (self.abi.stop as usize).wrapping_sub(self.abi.htop as usize) >> 3
-    }
-    /// `ERTS_IS_GC_DESIRED_INTERNAL(c_p, HTop, STop, XtraFlags)` for a caller that holds the
-    /// heap and stack cursors in registers (`c_p->htop` / `c_p->stop` are not current).
-    // Port of erts/emulator/beam/erl_gc.h:132-135 (ERTS_IS_GC_DESIRED_INTERNAL), OTP-29.1.1.
-    #[inline(always)]
-    pub fn is_gc_desired_internal(
-        &self,
-        htop: *const u64,
-        stop: *const u64,
-        xtra_flags: u32,
-    ) -> bool {
-        let free = ((stop as isize).wrapping_sub(htop as isize)) >> 3;
-        (free < self.abi.mbuf_sz as isize)
-            | self.bin_vheap_gc_due()
-            | (self.abi.flags & (pflags::F_FORCE_GC | xtra_flags) != 0)
     }
     /// Run a native BIF body as erts runs it: the `words` the executor already pushed for the
     /// caller's return are not part of the stack the body allocates against. Pass 0 to end it.
@@ -3034,26 +3007,6 @@ impl ProcessHeap {
     #[inline(always)]
     pub fn bin_vheap_gc_due(&self) -> bool {
         self.abi.off_heap.overhead > self.abi.bin_vheap_sz
-    }
-
-    /// Whether the epilogue of a BIF call enters `erts_gc_after_bif_call_lhf`: heap fragments
-    /// outgrew the free young area, the off-heap binary overhead passed its limit, or
-    /// `F_FORCE_GC`/`F_DISABLE_GC` is set (disabled collection still books `live_hf_end`
-    /// there on the first trap).
-    // Port of erts/emulator/beam/erl_gc.h:131-142 (ERTS_IS_GC_AFTER_BIF_DESIRED), OTP-29.1.1.
-    #[inline(always)]
-    pub fn gc_after_bif_desired(&self) -> bool {
-        self.gc_desired()
-            | self.bin_vheap_gc_due()
-            | (self.abi.flags & (pflags::F_FORCE_GC | pflags::F_DISABLE_GC) != 0)
-    }
-
-    /// `c_p->mbuf` as an address: the `live_hf_end` a BIF call spills before the BIF runs.
-    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:598 (beam_jit_call_bif:
-    // `live_hf_end = c_p->mbuf`), OTP-29.1.1.
-    #[inline(always)]
-    pub fn mbuf_addr(&self) -> usize {
-        self.abi.mbuf.as_ptr() as usize
     }
 
     /// A BIF disables collection to trap: keep its `live_hf_end` as `c_p->live_hf_end`.
@@ -4525,18 +4478,13 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             return Ok(Term::NIL);
         }
         let words = bytes.len().checked_mul(2).ok_or(TermError::SystemLimit)?;
-        let run = self.words(words);
+        let mut hp = self.words(words);
         let mut tail = Term::NIL;
-        for (index, byte) in bytes.iter().enumerate().rev() {
-            let cell = run.wrapping_add(2 * index);
-            store(
-                cell,
-                Term::small(i64::from(*byte))
-                    .ok_or(TermError::BadArg)?
-                    .bits(),
-            );
-            store(cell.wrapping_add(1), tail.bits());
-            tail = Term::from_ptr(cell, 1);
+        for &byte in bytes.iter().rev() {
+            store(hp, Term::make_small(i64::from(byte)).bits());
+            store(hp.wrapping_add(1), tail.bits());
+            tail = Term::from_ptr(hp, 1);
+            hp = hp.wrapping_add(2);
         }
         Ok(tail)
     }
@@ -4993,14 +4941,32 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     // Port of erts/emulator/beam/erl_bits.c:2874-2878 (`erts_new_binary_from_data`), OTP-29.1.1.
     pub fn binary(&mut self, bytes: &[u8]) -> Result<Term, TermError> {
         let bit_len = bytes.len().checked_mul(8).ok_or(TermError::SystemLimit)?;
-        if bytes.len() <= 64 {
-            return self.heap_bitstring_with_data(bit_len, false, |destination| {
-                destination.copy_from_slice(bytes);
-            });
+        Ok(self.new_bitstring_from_data(bytes, bit_len))
+    }
+
+    /// Allocate the final binary and copy in the payload. The size must fit in bits.
+    // Port of erts/emulator/beam/erl_bits.c:2874-2878 (erts_new_binary_from_data), OTP-29.1.1.
+    pub fn new_binary_from_data(&mut self, bytes: &[u8]) -> Term {
+        let bit_len = bytes.len().checked_mul(8).expect("binary size in bits");
+        self.new_bitstring_from_data(bytes, bit_len)
+    }
+
+    // Port of erts/emulator/beam/erl_bits.c:2820-2858 (erts_new_bitstring_refc,
+    // erts_new_bitstring_from_data), OTP-29.1.1.
+    fn new_bitstring_from_data(&mut self, bytes: &[u8], bit_len: usize) -> Term {
+        let (term, payload) = if bytes.len() <= 64 {
+            let hp = self.heap.alloc_halloc(heap_bits_size(bit_len));
+            init_heap_bits(hp, bit_len);
+            (Term::from_ptr(hp, 2), hp.wrapping_add(2) as usize)
+        } else {
+            let binary = RefcBinary::new_uninit(bytes.len());
+            let payload = binary.as_ptr() as usize;
+            (self.install_refc_binary(binary, bit_len), payload)
+        };
+        if !bytes.is_empty() {
+            crate::raw::copy_to_binary_payload(payload, bytes);
         }
-        self.binary_from_fn(bytes.len(), |destination| {
-            destination.copy_from_slice(bytes);
-        })
+        term
     }
 
     /// Allocate a binary in its final heap or Binary storage before filling it.
@@ -5041,32 +5007,18 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             written.checked_mul(8).ok_or(TermError::SystemLimit)?,
         ))
     }
-    /// A heap bitstring of `bit_len` bits with an unspecified payload; fill it through
-    /// [`Term::with_heap_bits_mut`] before the BIF returns.
-    // Port of erts/emulator/beam/erl_bits.c (erts_new_bitstring_heap), OTP-29.1.1.
-    pub fn heap_bitstring_uninit(&mut self, bit_len: usize) -> Result<Term, TermError> {
-        self.heap_bitstring_with_data_len(bit_len, false, |payload| {
-            // The unused tail bits of a bitstring are zero.
-            if !bit_len.is_multiple_of(8)
-                && let Some(last) = payload.last_mut()
-            {
-                *last = 0;
-            }
-            Ok(bit_len)
-        })
-    }
-
-    /// A whole-byte off-heap binary of `size` bytes (`size > 0`) that the caller fills while it
-    /// still holds the only reference (`erts_bin_nrml_alloc` plus
-    /// its `BinRef`, as `iolist_to_iovec` does for its copied components). The payload is not
-    /// initialized.
+    /// Reserve the BinRef that owns the common copy buffer for an iovec.
     // Port of erts/emulator/beam/erl_iolist.c (iolist_to_iovec_engine), OTP-29.1.1.
-    pub fn refc_binary_uninit(&mut self, size: usize, bit_len: usize) -> Result<Term, TermError> {
-        if bit_len.div_ceil(8) != size {
-            return Err(TermError::BadArg);
-        }
+    pub fn iolist_iovec_bin_ref(&mut self, size: usize) -> (Term, usize) {
+        let hp = self.heap.alloc_halloc(3);
+        store(hp, (2 << 6) | BIN_REF);
         let binary = RefcBinary::new_uninit(size);
-        Ok(self.install_refc_binary(binary, bit_len))
+        let address = binary.as_ptr() as usize;
+        let owner = binary.into_reference();
+        store(hp.wrapping_add(1), owner.header_ptr() as u64);
+        self.heap
+            .link_bin_ref(hp, false, (size / 8) as u64, Some(owner));
+        (Term::from_ptr(hp, 2), address)
     }
     /// Build a bitstring with high bits significant in its final byte.
     pub fn bitstring(&mut self, bytes: &[u8], bit_len: usize) -> Result<Term, TermError> {
@@ -5094,17 +5046,16 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     ///
     /// The returned address remains valid while the term is rooted and the heap is not moved.
     // Port of erts/emulator/beam/erl_bits.c (`erts_new_bitstring`), OTP-29.1.1.
+    #[inline]
     pub fn bitstring_with_address(&mut self, bit_len: usize) -> Result<(Term, usize), TermError> {
         let count = bit_len.div_ceil(8);
-        let mut address = 0;
         if count <= 64 {
-            let term = self.heap_bitstring_with_data(bit_len, false, |destination| {
-                address = destination.as_mut_ptr() as usize;
-            })?;
-            return Ok((term, address));
+            let hp = self.heap.alloc_halloc(heap_bits_size(bit_len));
+            init_heap_bits(hp, bit_len);
+            return Ok((Term::from_ptr(hp, 2), hp.wrapping_add(2) as usize));
         }
         let binary = RefcBinary::new_uninit(count);
-        address = binary.as_ptr() as usize;
+        let address = binary.as_ptr() as usize;
         let term = self.install_refc_binary(binary, bit_len);
         Ok((term, address))
     }
@@ -5279,25 +5230,22 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         bit_len: usize,
     ) -> Term {
         let binary_header = binary_owner.header_ptr();
-        let adjustment = bytes as usize & 3;
         // erts_term_to_binary_int reserves the BinRef with HAlloc before
         // erts_wrap_refc_bitstring; the heap-fragment path is needed when young space is full.
         let ref_ptr = self.heap.alloc_halloc(8);
-        // SAFETY: the same allocation reserves three BinRef and five SubBits words.
-        let sub_ptr = unsafe { ref_ptr.add(3) };
-        // SAFETY: both word ranges are reserved; the BinRef token owns the Binary.
-        unsafe {
-            *ref_ptr = (2 << 6) | BIN_REF;
-            *ref_ptr.add(1) = binary_header as u64;
-            *sub_ptr = (4 << 6) | SUB_BITS;
-            *sub_ptr.add(1) = bytes as u64 & !3;
-            *sub_ptr.add(2) = (adjustment * 8 + start_bit) as u64;
-            *sub_ptr.add(3) = (adjustment * 8 + start_bit + bit_len) as u64;
-            *sub_ptr.add(4) = Term::from_ptr(ref_ptr, 2).bits();
-        }
+        let sub_ptr = ref_ptr.wrapping_add(3);
+        store(ref_ptr, (2 << 6) | BIN_REF);
+        store(ref_ptr.wrapping_add(1), binary_header as u64);
+        let sub = crate::raw::init_refc_sub_bits(
+            sub_ptr,
+            Term::from_ptr(ref_ptr, 2),
+            bytes as usize,
+            start_bit,
+            bit_len,
+        );
         self.heap
             .link_bin_ref(ref_ptr, false, size_words, Some(binary_owner));
-        Term::from_ptr(sub_ptr, 2)
+        sub
     }
 
     /// A BinRef that only keeps `owner` alive until the next collection sweeps it, linked
@@ -5440,7 +5388,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         fill: impl FnOnce(&mut [u8]) -> Result<usize, TermError>,
     ) -> Result<Term, TermError> {
         let count = bit_len.div_ceil(8);
-        let words = 2 + count.div_ceil(8);
+        let words = heap_bits_size(bit_len);
         let p = if fragment_only {
             self.heap
                 .alloc_fragment_only(words)
@@ -5449,10 +5397,9 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             // Port of erts/emulator/beam/erl_bits.c (erts_new_bitstring_refc), OTP-29.1.1.
             self.heap.alloc_halloc(words)
         };
+        init_heap_bits(p, bit_len);
         // SAFETY: the allocation covers the complete heap-bitstring header and rounded payload.
         let written_bits = unsafe {
-            *p = (((words - 1) as u64) << 6) | HEAP_BITS;
-            *p.add(1) = bit_len as u64;
             let destination = std::slice::from_raw_parts_mut(p.add(2).cast::<u8>(), count);
             let written_bits = fill(destination)?;
             if written_bits > bit_len {
@@ -6325,26 +6272,6 @@ impl ConsListBuilder {
         valid &= values.next().is_none();
         if !valid {
             return Err(TermError::BadArg);
-        }
-        Ok(head)
-    }
-
-    /// Build an integer character list directly from its ASCII byte buffer.
-    ///
-    /// Port of `buf_to_intlist` in erts/emulator/beam/utils.c, OTP-29.1.1.
-    #[inline(always)]
-    pub fn prepend_bytes_with_tail(self, bytes: &[u8], tail: Term) -> Result<Term, TermError> {
-        if self.written != 0 || bytes.len() != self.len {
-            return Err(TermError::BadArg);
-        }
-        let mut head = tail;
-        let mut cell = self.start as *mut u64;
-        for &byte in bytes.iter().rev() {
-            let value = Term::small(i64::from(byte)).ok_or(TermError::BadArg)?;
-            store(cell, value.bits());
-            store(cell.wrapping_add(1), head.bits());
-            head = Term::from_ptr(cell, 1);
-            cell = cell.wrapping_add(2);
         }
         Ok(head)
     }

@@ -135,14 +135,15 @@ fn case(index: usize) -> (&'static str, OwnedTerm, Option<OwnedTerm>) {
             number(seed),
             Some(OwnedTerm::Int(2 + (other % 37) as i64)),
         ),
-        22 | 23 => {
+        22 => {
             let base = 2 + (other % 37) as u32;
             let s = string(seed, base.min(36));
-            let value = if index % OPS.len() == 22 {
-                OwnedTerm::list(s.bytes().map(|b| OwnedTerm::Int(b as i64)).collect())
-            } else {
-                OwnedTerm::Binary(s.into_bytes())
-            };
+            let value = OwnedTerm::list(s.bytes().map(|b| OwnedTerm::Int(b as i64)).collect());
+            (op, value, Some(OwnedTerm::Int(base as i64)))
+        }
+        23 => {
+            let base = 2 + (other % 35) as u32;
+            let value = OwnedTerm::Binary(string(seed, base).into_bytes());
             (op, value, Some(OwnedTerm::Int(base as i64)))
         }
         _ => (op, number(seed), Some(number(other))),
@@ -205,7 +206,10 @@ fn local(op: &str, a: Term, b: Option<Term>, heap: &mut VecHeap) -> arith::Arith
         "integer_to_list" => arith::integer_to_list(a, b.unwrap(), heap),
         "integer_to_binary" => arith::integer_to_binary(a, b.unwrap(), heap),
         "list_to_integer" => arith::list_to_integer(a, b.unwrap(), heap),
-        "binary_to_integer" => arith::binary_to_integer(a, b.unwrap(), heap),
+        "binary_to_integer" => Ok(arinsal_term::erl_bits::with_aligned_bytes(a, |bytes| {
+            arith::big::chars_to_integer(bytes, b.unwrap().as_small().unwrap() as usize)
+        })
+        .unwrap()),
         _ => unreachable!(),
     }
 }

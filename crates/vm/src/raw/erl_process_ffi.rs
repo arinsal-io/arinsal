@@ -5,7 +5,7 @@
 // erts_continue_exit_process), OTP-29.1.1.
 
 use arinsal_beamasm::ProcessHeader;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// `Process *erts_schedule(ErtsSchedulerData *esdp, Process *p, int calls)`: schedule out `p`
 /// (its slice used `calls` reductions; NULL in the first call) and return the next process to
@@ -80,15 +80,22 @@ pub extern "C" fn erts_do_exit_process(c_p: *mut ProcessHeader, reason: u64) {
 // Port of erts/emulator/beam/erl_process.c:14270 (erts_continue_exit_process), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_continue_exit_process(c_p: *mut ProcessHeader) {
-    let process = crate::native_hooks::process_from_header(c_p)
-        .expect("erts_continue_exit_process: c_p is the running process");
-    arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+    let process = c_p.cast::<crate::Process>();
+    assert!(
+        !process.is_null(),
+        "erts_continue_exit_process: c_p is the running process"
+    );
+    // SAFETY: the JIT passed the live process with MAIN held.
+    let scheduler = unsafe { (*process).scheduler_data.addr() };
+    let resume = |esdp: &crate::process::ErtsSchedulerData| {
         arinsal_sched::RunCtx::with_current(esdp, |ctx| {
-            process.erts_continue_exit_process(&mut crate::Vm {}, ctx)
+            crate::proc_create::raw::continue_exit_process(process, &mut crate::Vm {}, ctx)
         })
-    })
-    .flatten()
-    .expect("erts_continue_exit_process: called from the process's native slice");
+    };
+    arinsal_sched::erts_proc_sched_data_addr(scheduler, resume)
+        .or_else(|| arinsal_sched::erts_get_scheduler_data(resume))
+        .flatten()
+        .expect("erts_continue_exit_process: called from the process's native slice");
 }
 
 /// `Uint64 erts_timestamp_millis(void)`, called by the generated `schedule_next` to take the
@@ -104,15 +111,32 @@ pub extern "C" fn erts_timestamp_millis() -> u64 {
 /// slice took a `start_time`.
 // Port of erts/emulator/beam/beam_common.c:347 (check_monitor_long_schedule), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn check_monitor_long_schedule(
+pub(crate) extern "C" fn check_monitor_long_schedule(
     c_p: *mut ProcessHeader,
     start_time: u64,
     start_time_i: usize,
 ) {
-    let process = crate::native_hooks::process_from_header(c_p)
-        .expect("check_monitor_long_schedule: c_p is the process scheduled out");
-    let i = process.native_header().i as usize;
-    crate::natives::erts_debug::check_monitor_long_schedule(process, start_time, start_time_i, i);
+    assert!(!c_p.is_null(), "c_p is the process scheduled out");
+    let elapsed = erts_timestamp_millis() as i64 - start_time as i64;
+    if elapsed > 0 && elapsed as u64 > erts_system_monitor_long_schedule.load(Ordering::Relaxed) {
+        // SAFETY: the generated scheduler holds MAIN for this live process. The event needs
+        // only its current PC, immutable common.id and runtime.
+        let (i, id, runtime) = unsafe {
+            (
+                (*c_p).i as usize,
+                (*c_p).self_pid,
+                (*c_p.cast::<crate::Process>()).runtime,
+            )
+        };
+        if let Some(pid) = arinsal_sched::Pid::from_term(crate::native_hooks::from_raw(id)) {
+            crate::natives::erts_debug::monitor_long_schedule_proc(
+                runtime,
+                pid,
+                elapsed as u64,
+                [start_time_i, i],
+            );
+        }
+    }
 }
 
 /// `Uint erts_system_monitor_long_schedule`: the lowest `long_schedule` limit (ms) of the

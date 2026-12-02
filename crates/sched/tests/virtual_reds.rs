@@ -29,7 +29,8 @@ impl Task for Slice {
         _: u32,
         calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |this, ctx| {
+        esdp.with_ctx(c_p, |c_p, ctx| {
+            let this = c_p.task();
             *calls = this.consumed;
             ctx.add_virtual_reds(this.virtual_reds);
             let _ = this.done.send(());

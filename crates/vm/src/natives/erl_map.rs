@@ -14,7 +14,7 @@ use crate::VmError;
 use crate::bif_traps::TrapContext;
 use crate::natives::bif::{bif_badarg, bif_ret, bif_system_limit};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_maps::{HashmapMergeContext, MAP_MERGE_LOOP_FACTOR, MapError};
+use arinsal_maps::{HashmapMergeContext, HashmapMergePStack, MAP_MERGE_LOOP_FACTOR, MapError};
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{MagicBin, Term, TermBuilder, TermKind, atoms, hashmap_node_children};
 
@@ -512,10 +512,11 @@ fn projection_resume(
 
 /// `sizeof(HashmapMergeContext)` on a 64-bit build: the magic binary's `orig_size`.
 // Port of erts/emulator/beam/erl_map.c (HashmapMergeContext), OTP-29.1.1.
-const ERTS_HASHMAP_MERGE_CONTEXT_SIZE: usize = 56;
+const ERTS_HASHMAP_MERGE_CONTEXT_SIZE: usize = size_of::<HashmapMergeContext>();
+const _: () = assert!(ERTS_HASHMAP_MERGE_CONTEXT_SIZE == 56);
 
 /// The trap state of `hashmap_merge`: the `HashmapMergeContext` of its magic binary.
-type MergeState = TrapContext<Option<HashmapMergeContext>>;
+type MergeState = TrapContext<HashmapMergeContext>;
 
 /// `BIF_P->fvalue = value; BIF_ERROR(BIF_P, BADMAP | BADKEY)`: the BIF allocates nothing.
 /// `handle_error` builds `{badmap, Value}` / `{badkey, Value}` (`expand_error_value`) after
@@ -539,14 +540,14 @@ fn bif_error_fvalue(c_p: *mut ProcessHeader, freason: u64, value: Term) -> u64 {
 /// `maps:merge/2`.
 // Port of erts/emulator/beam/erl_map.c (maps_merge_2, flatmap_merge, map_merge_mixed),
 // OTP-29.1.1.
-pub(crate) extern "C" fn maps_merge_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn maps_merge_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
     let [map_a, map_b] = crate::bif_table::bif_args::<2>(reg);
     if map_a == map_b {
         // Merging upon itself always returns itself.
-        if map_a.is_flatmap() || map_a.is_hashmap() {
+        if map_a.is_map() {
             return crate::native_hooks::raw(map_a);
         }
         return bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, map_a);
@@ -559,18 +560,18 @@ pub(crate) extern "C" fn maps_merge_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
                 Err(_) => bif_system_limit(c_p),
             };
         }
-        if map_b.is_hashmap() {
+        if map_b.is_hashmap_head() {
             // Will always become a tree.
-            return map_merge_mixed(c_p, i, process, map_a, map_b, false);
+            return map_merge_mixed(c_p, process, map_a, map_b, false);
         }
         return bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, map_b);
     }
-    if map_a.is_hashmap() {
-        if map_b.is_hashmap() {
-            return hashmap_merge(c_p, i, process, [map_a, map_b], false, None);
+    if map_a.is_hashmap_head() {
+        if map_b.is_hashmap_head() {
+            return hashmap_merge(process, [map_a, map_b], false, None);
         }
         if map_b.is_flatmap() {
-            return map_merge_mixed(c_p, i, process, map_b, map_a, true);
+            return map_merge_mixed(c_p, process, map_b, map_a, true);
         }
         return bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, map_b);
     }
@@ -581,7 +582,6 @@ pub(crate) extern "C" fn maps_merge_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
 // Port of erts/emulator/beam/erl_map.c (map_merge_mixed), OTP-29.1.1.
 fn map_merge_mixed(
     c_p: *mut ProcessHeader,
-    i: u64,
     process: &mut crate::Process,
     flat: Term,
     tree: Term,
@@ -593,33 +593,24 @@ fn map_merge_mixed(
     };
     match converted {
         Ok(None) => crate::native_hooks::raw(tree),
-        Ok(Some(res)) => hashmap_merge(c_p, i, process, [res, tree], swap_args, None),
+        Ok(Some(res)) => hashmap_merge(process, [res, tree], swap_args, None),
         Err(_) => bif_system_limit(c_p),
     }
 }
 
 /// `maps:merge_trap/1`, `hashmap_merge_trap_export`.
 // Port of erts/emulator/beam/erl_map.c (maps_merge_trap_1), OTP-29.1.1.
-pub(crate) extern "C" fn maps_merge_trap_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn maps_merge_trap_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
     let [state_mref] = crate::bif_table::bif_args::<1>(reg);
     // `erts_magic_ref2bin(BIF_ARG_1)`: only `hashmap_merge` traps here, with its own state.
-    let merge = state_mref
-        .with_magic_payload_mut::<MergeState, _>(|state| state.0.take())
-        .flatten();
-    match merge {
-        Some(merge) => hashmap_merge(
-            c_p,
-            i,
-            process,
-            [Term::NIL; 2],
-            false,
-            Some((merge, state_mref)),
-        ),
-        None => bif_badarg(c_p),
-    }
+    state_mref
+        .with_magic_payload_mut::<MergeState, _>(|state| {
+            hashmap_merge(process, [Term::NIL; 2], false, Some(&mut state.0))
+        })
+        .unwrap_or_else(|| bif_badarg(c_p))
 }
 
 /// `hashmap_merge`: runs the merge for `MAP_MERGE_LOOP_FACTOR * ERTS_BIF_REDS_LEFT(p)` loop
@@ -628,56 +619,64 @@ pub(crate) extern "C" fn maps_merge_trap_1(c_p: *mut ProcessHeader, reg: *mut u6
 // Port of erts/emulator/beam/erl_map.c (hashmap_merge: the ctx == NULL / resume_from_trap
 // entries, `BUMP_REDS`, and the `trap:` label), OTP-29.1.1.
 fn hashmap_merge(
-    c_p: *mut ProcessHeader,
-    i: u64,
     process: &mut crate::Process,
     maps: [Term; 2],
     swap_args: bool,
-    context: Option<(HashmapMergeContext, Term)>,
+    context: Option<&mut HashmapMergeContext>,
 ) -> u64 {
-    let (mut merge, trap_bin) = match context {
-        Some((ctx, state_mref)) => (ctx, Some(state_mref)),
-        None => (HashmapMergeContext::default(), None),
-    };
+    let mut default = [const { std::mem::MaybeUninit::uninit() }; 4];
+    let mut stack = HashmapMergePStack::declare(&mut default);
+    stack.change_allocator(arinsal_alloc::typed::ErtsAlcType::SAVED_ESTACK);
+    let mut local = HashmapMergeContext::default();
+    let resumed = context.is_some();
+    let ctx = context.unwrap_or(&mut local);
     let factor = MAP_MERGE_LOOP_FACTOR;
     let initial_reds = (process.heap.abi.fcalls.max(0) as isize).saturating_mul(factor);
     let mut reds = initial_reds;
     let merged = {
         let mut heap = ProcessHeapHandle(&mut process.heap);
-        arinsal_maps::hashmap_merge(maps, swap_args, &mut merge, &mut reds, &mut heap)
+        arinsal_maps::hashmap_merge_walk(maps, swap_args, ctx, &mut reds, &mut stack, &mut heap)
     };
     match merged {
         Some(value) => {
-            if trap_bin.is_some() {
+            if resumed {
                 // erts_set_gc_state(p, 1)
                 process.set_gc_enabled(true);
             }
+            drop(stack);
             ycf_bump_reds(process, initial_reds as i64, reds as i64, factor as i64);
             crate::native_hooks::raw(value)
         }
         None => {
-            let state_mref = match trap_bin {
-                Some(state_mref) => {
-                    let _ = state_mref.with_magic_payload_mut::<MergeState, _>(|state| {
-                        state.0 = Some(merge);
-                    });
-                    state_mref
-                }
-                None => {
-                    let created = create_state_mref::<MergeState>(
-                        process,
-                        TrapContext::new(Some(merge)),
-                        ERTS_HASHMAP_MERGE_CONTEXT_SIZE,
-                    );
-                    process.set_gc_enabled(false);
-                    created
-                }
+            let state_mref = if resumed {
+                let state_mref = ctx.trap_bin;
+                ctx.save_stack(stack);
+                state_mref
+            } else {
+                let created = create_state_mref::<MergeState>(
+                    process,
+                    TrapContext::new(local),
+                    ERTS_HASHMAP_MERGE_CONTEXT_SIZE,
+                );
+                created
+                    .with_magic_payload_mut::<MergeState, _>(|state| {
+                        state.trap_bin = created;
+                        process.set_gc_enabled(false);
+                        state.save_stack(stack);
+                    })
+                    .expect("hashmap_merge_ctx_destructor identifies this context");
+                created
             };
-            // BUMP_ALL_REDS(p); BIF_TRAP1(&hashmap_merge_trap_export, p, ctx->trap_bin)
+            // BUMP_ALL_REDS(p); ERTS_BIF_PREP_TRAP1(..., ctx->trap_bin).
             crate::natives::erl_bif_chksum::bump_all_reds(process);
-            let trap =
-                crate::natives::erl_bif_lists::bif_trap(maps_merge_trap_export(), vec![state_mref]);
-            bif_ret(c_p, i, Err(trap))
+            let reg = crate::beam_common::erts_proc_sched_x_reg_array(process);
+            crate::natives::bif::erts_bif_prep_trap(
+                process,
+                reg,
+                maps_merge_trap_export(),
+                &[state_mref],
+            );
+            arinsal_term::THE_NON_VALUE
         }
     }
 }

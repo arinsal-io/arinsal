@@ -14,8 +14,9 @@ evaluate(Line) ->
     Op = binary_to_atom(OpBin),
     A = parse(ABin),
     Args = case BBin of <<>> -> [A]; _ -> [A, parse(BBin)] end,
+    Module = case Op of binary_to_integer -> erts_internal; _ -> erlang end,
     try
-        V = erlang:apply(erlang, Op, Args),
+        V = erlang:apply(Module, Op, Args),
         [<<"O\t">>, binary:encode_hex(term_to_binary(V)), <<"\n">>]
     catch
         error:Reason -> [<<"E\t">>, atom_to_binary(Reason), <<"\n">>]

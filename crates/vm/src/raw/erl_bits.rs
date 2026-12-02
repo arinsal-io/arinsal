@@ -387,13 +387,9 @@ pub extern "C" fn erts_bs_put_string(ebs: *mut u64, source: *const u8, num_bytes
 // Port of erts/emulator/beam/erl_bits.c:81-101 (erts_bs_start_match_3), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_bs_start_match_3(c_p: *mut ProcessHeader, value: u64) -> *mut u64 {
-    // SAFETY: the BeamAsm helper receives the active process's first-member ProcessHeader.
-    let process = unsafe { &mut *c_p.cast::<crate::Process>() };
-
-    // `emit_i_bs_start_match3` checked the current native HTOP against E. `eHeapOnlyAlloc`
-    // publishes HTOP but not E, so do not recheck the stale `c_p->stop` here.
-    // SAFETY: the JIT heap test reserved five words and runtime entry published its HTOP.
-    let hp = unsafe { arinsal_term::raw::reserve_heap_only_alloc(&mut process.heap, 5).allocate() };
+    // SAFETY: MAIN covers htop. The JIT heap test reserved five words against the live E
+    // and eHeapOnlyAlloc published HTOP in the process.
+    let hp = unsafe { arinsal_term::raw::heap_only_alloc(&mut (*c_p).htop, 5) };
 
     // `bitstring_val` is the boxed pointer; the tag is not part of the address.
     let bits = (value & !7) as *mut u64;
@@ -440,7 +436,7 @@ pub extern "C" fn erts_bs_start_match_3(c_p: *mut ProcessHeader, value: u64) -> 
     // Port of erl_sub_bits_init in erts/emulator/beam/erl_bits.h:490-506, OTP-29.1.1.
     let adjustment = (base as usize & 3) as u64;
     let start = offset.wrapping_add(adjustment * 8);
-    // SAFETY: `hp` is the five-word HAllocReservation; `orig` is the rooted input or its BinRef.
+    // SAFETY: `hp` spans five reserved words; `orig` is the rooted input or its BinRef.
     unsafe {
         hp.write(ERTS_SUB_BITS_HEADER);
         hp.add(1)

@@ -754,36 +754,6 @@ fn list_bytes(list: Term) -> Result<Vec<u8>, ArithError> {
         }
     }
 }
-/// `binary_to_integer(Bin, Base)`.
-pub fn binary_to_integer<H: HeapAlloc + ?Sized>(
-    bin: Term,
-    base: Term,
-    heap: &mut H,
-) -> ArithResult {
-    let radix = base_value(base)?;
-    let Some(view) = arinsal_term::raw::bif_arg_binary_ref(bin) else {
-        return Err(ArithError::Badarg);
-    };
-    if !view.bit_len().is_multiple_of(8) {
-        return Err(ArithError::Badarg);
-    }
-    let length = view.bit_len() / 8;
-    let start = view.start_bit();
-    if start.is_multiple_of(8) {
-        let start = start / 8;
-        big::parse_bytes(&view.bytes()[start..start + length], radix as usize, heap)
-    } else {
-        let mut aligned = Vec::with_capacity(length);
-        for index in 0..length {
-            let bit = start + index * 8;
-            let first = view.bytes()[bit / 8];
-            let next = view.bytes().get(bit / 8 + 1).copied().unwrap_or(0);
-            aligned.push((first << (bit % 8)) | (next >> (8 - bit % 8)));
-        }
-        big::parse_bytes(&aligned, radix as usize, heap)
-    }
-}
-
 /// `integer_to_list(Int)` in decimal.
 pub fn integer_to_list_decimal<H: HeapAlloc + ?Sized>(int: Term, heap: &mut H) -> ArithResult {
     integer_to_list_radix(int, 10, heap)
@@ -804,10 +774,6 @@ pub fn integer_to_binary_decimal<H: HeapAlloc + ?Sized>(int: Term, heap: &mut H)
 /// `list_to_integer(List)` in decimal.
 pub fn list_to_integer_decimal<H: HeapAlloc + ?Sized>(list: Term, heap: &mut H) -> ArithResult {
     list_to_integer(list, Term::small(10).unwrap(), heap)
-}
-/// `binary_to_integer(Bin)` in decimal.
-pub fn binary_to_integer_decimal<H: HeapAlloc + ?Sized>(bin: Term, heap: &mut H) -> ArithResult {
-    binary_to_integer(bin, Term::small(10).unwrap(), heap)
 }
 
 #[cfg(test)]

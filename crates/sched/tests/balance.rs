@@ -28,7 +28,8 @@ impl Task for Busy {
         budget: u32,
         calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |this, ctx| {
+        esdp.with_ctx(c_p, |c_p, ctx| {
+            let this = c_p.task();
             if this.stop.load(Ordering::Relaxed) {
                 return {
                     ctx.erts_proc_exit_free(this);

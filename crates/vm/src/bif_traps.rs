@@ -236,7 +236,7 @@ mod export_trap_tests {
             vec![tuple, false_atom, true_atom],
         );
         let mut reg = vec![Term::NIL; 8];
-        crate::natives::bif::erts_bif_prep_trap(&mut process, &mut reg, &trap);
+        crate::natives::bif::erts_bif_prep_trap(&mut process, &mut reg, trap.entry, &trap.args);
         assert!(process.heap.gc_enabled(), "export traps keep GC enabled");
 
         // A collection while the process is scheduled out (copy_out_registers, then

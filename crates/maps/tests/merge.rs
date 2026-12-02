@@ -167,6 +167,83 @@ fn erl_cases() -> String {
 }
 
 #[test]
+fn merge_deep_hash_prefix_matches_otp() {
+    arinsal_difftest::start_test_allocators();
+    arinsal_term::init_global_literals();
+    // OTP map_SUITE's maps:merge/2 case uses these two keys for a deep collision.
+    let left_key = 764_492_191;
+    let right_key = 2_361_333_849;
+    let eval = format!(
+        "A=maps:from_list([{{K,K}} || K <- [{left_key}|lists:seq(1,40)]]), \
+         B=maps:from_list([{{K,-K}} || K <- [{right_key}|lists:seq(21,60)]]), \
+         io:format(\"~s~n\",[lists:join(\" \",[io_lib:format(\"~B:~B\",[K,V]) || \
+         {{K,V}} <- maps:to_list(maps:merge(A,B))])]), halt()."
+    );
+    let Some(expected) = erl_lines(&eval) else {
+        return;
+    };
+    let mut heap = VecHeap::new();
+    let left = int_map(&mut heap, (1..=40).chain([left_key]), 0);
+    let right = from_list(
+        &(21..=60)
+            .chain([right_key])
+            .map(|key| (small(key), small(-key)))
+            .collect::<Vec<_>>(),
+        &mut heap,
+    )
+    .unwrap();
+    assert_eq!(
+        keys_line(merge(left, right, &mut heap).unwrap()),
+        expected[0]
+    );
+}
+
+#[test]
+fn yielding_merge_collision_tuples_matches_otp_values() {
+    arinsal_difftest::start_test_allocators();
+    arinsal_term::init_global_literals();
+    let Some(expected) = erl_lines(
+        "A=[{1,10},{3,30},{5,50}], B=[{2,20},{3,300},{4,40}], C=[{3,3000}], \
+         lists:foreach(fun({L,R}) -> M=maps:merge(maps:from_list(L),maps:from_list(R)), \
+         io:format(\"~s~n\",[lists:join(\" \",[io_lib:format(\"~B:~B\",[K,V]) || \
+         {K,V} <- lists:sort(maps:to_list(M))])]) end,[{A,B},{A,C},{C,A}]), halt().",
+    ) else {
+        return;
+    };
+    let hash = arinsal_term::swizzle_map_hash(arinsal_term::internal_hash(small(3)));
+    let make = |pairs: &[(i64, i64)], heap: &mut VecHeap| {
+        // Supply a full hash clash with the normal bulk builder. The singleton's real
+        // hash lets its leaf descend all the way to the collision tuple on the other side.
+        let entries = pairs
+            .iter()
+            .map(|&(key, value)| (hash, small(key), small(value)))
+            .collect::<Vec<_>>();
+        let mut leaves = arinsal_term::hashmap_leaves_hashed(&entries, heap);
+        arinsal_term::hashmap_from_unsorted_array(&mut leaves, false, heap).unwrap()
+    };
+    let mut heap = VecHeap::new();
+    let a = make(&[(1, 10), (3, 30), (5, 50)], &mut heap);
+    let b = make(&[(2, 20), (3, 300), (4, 40)], &mut heap);
+    let c = make(&[(3, 3000)], &mut heap);
+    for (maps, expected) in [
+        ([a, b], &expected[0]),
+        ([a, c], &expected[1]),
+        ([c, a], &expected[2]),
+    ] {
+        let mut ctx = HashmapMergeContext::default();
+        let mut maps = maps;
+        let result = loop {
+            let mut reds = 2;
+            if let Some(result) = hashmap_merge(maps, false, &mut ctx, &mut reds, &mut heap) {
+                break result;
+            }
+            maps = [Term::NIL; 2];
+        };
+        assert_eq!(&keys_line(result), expected);
+    }
+}
+
+#[test]
 fn yielding_merge_matches_unbounded_merge() {
     arinsal_difftest::start_test_allocators();
     arinsal_term::init_global_literals();

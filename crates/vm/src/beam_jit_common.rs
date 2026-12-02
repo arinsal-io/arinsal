@@ -3,6 +3,7 @@
 //! Port of erts/emulator/beam/jit/beam_jit_common.cpp, OTP-29.1.1: the functions generated
 //! native code calls by address, under their erts names and C signatures.
 
+use crate::proc_create::raw::beam_jit_wait_locked;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::Term;
 
@@ -19,17 +20,14 @@ pub extern "C" fn beam_jit_call_bif(
     vbf: ErtsBifFunc,
     arity: usize,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+    if c_p.is_null() {
         return arinsal_term::THE_NON_VALUE;
-    };
-    let live_hf_end = process.heap.mbuf_addr();
+    }
+    let live_hf_end = crate::raw::gc_ffi::mbuf(c_p);
 
     let result = vbf(c_p, reg, instruction as u64);
 
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return result;
-    };
-    if process.heap.gc_after_bif_desired() {
+    if crate::raw::gc_ffi::gc_after_bif_desired(c_p) {
         return crate::raw::gc_ffi::erts_gc_after_bif_call_lhf(
             c_p,
             live_hf_end,
@@ -280,36 +278,13 @@ fn remove_message_leave_reds(
     e: *mut u64,
 ) -> i32 {
     const REDS_LEFT_BEFORE_GC: i32 = 5;
-    if process.heap.is_gc_desired_internal(htop, e, 0) && fcalls > REDS_LEFT_BEFORE_GC {
+    if crate::raw::gc_ffi::is_gc_desired_at(process.native_header(), htop, e)
+        && fcalls > REDS_LEFT_BEFORE_GC
+    {
         process.add_sched_virtual_reds((fcalls - REDS_LEFT_BEFORE_GC) as u32);
         return REDS_LEFT_BEFORE_GC;
     }
     fcalls
-}
-
-/// The process waits for a message: no live X registers (`c_p->arity = 0`), and
-/// `ERTS_PSFLG_ACTIVE` cleared in `p->state` unless its receive timer already fired, so
-/// schedule_out_process leaves it out of the run queues. The caller holds
-/// `ERTS_PROC_LOCKS_MSG_RECEIVE` (the receive helper's final fetch or
-/// beam_jit_take_receive_lock kept it), which every sender holds while it enqueues, and this
-/// releases it, then clears `c_p->current` and sets `c_p->i = cp`. The generated code then
-/// jumps to do_schedule; the process resumes at `cp`.
-// Port of erts/emulator/beam/jit/beam_jit_common.cpp:1192-1201 (beam_jit_wait_locked) and
-// emu/msg_instrs.tab:110 (wait clears F_DELAY_GC), OTP-29.1.1.
-#[unsafe(no_mangle)]
-pub extern "C" fn beam_jit_wait_locked(header: *mut ProcessHeader, cp: usize) {
-    let process = crate::native_hooks::enter_runtime(header)
-        .expect("the wait instruction runs on its own process");
-    process.set_delay_gc(false);
-    process.gc_live = 0;
-    process.set_native_resume_arity(0);
-    let probe = receive_probe(process);
-    if !process.receive_timer_timed_out() {
-        arinsal_sched::erts_wait_clear_active(probe.proc_state());
-    }
-    probe.release_receive_lock();
-    process.heap.abi.current = std::ptr::null();
-    process.heap.abi.i = cp as *const std::ffi::c_void;
 }
 
 /// The process's signal queue handle, set when the process was created.
@@ -325,9 +300,7 @@ fn receive_probe(process: &crate::Process) -> &arinsal_sched::SignalProbe<crate:
 // OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn beam_jit_take_receive_lock(header: *mut ProcessHeader) {
-    let process = crate::native_hooks::enter_runtime(header)
-        .expect("the wait instruction runs on its own process");
-    receive_probe(process).take_receive_lock();
+    crate::proc_create::raw::receive_probe_from_header(header).take_receive_lock();
 }
 
 /// `beam_jit_wait_locked` after taking the receive lock.
@@ -392,7 +365,7 @@ pub extern "C" fn beam_jit_timeout(header: *mut ProcessHeader) {
         process.timeout();
         // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1246-1248 (beam_jit_timeout),
         // OTP-29.1.1.
-        if crate::trace::saves_calls(process) {
+        if crate::trace::saves_calls(&process.psd) {
             crate::trace::save_call(process, crate::trace::SavedCall::Timeout);
         }
         // `if (IS_TRACED_FL(c_p, F_TRACE_RECEIVE)) trace_receive(c_p, am_clock_service,
@@ -416,9 +389,7 @@ pub extern "C" fn beam_jit_timeout(header: *mut ProcessHeader) {
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1253-1256, OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn beam_jit_timeout_locked(header: *mut ProcessHeader) {
-    let process = crate::native_hooks::process_from_header(header)
-        .expect("the timeout instruction runs on its own process");
-    receive_probe(process).release_receive_lock();
+    crate::proc_create::raw::receive_probe_from_header(header).release_receive_lock();
     beam_jit_timeout(header);
 }
 
@@ -523,7 +494,7 @@ mod tests {
         let instruction = 0x1234_5678;
 
         let result = super::beam_jit_call_bif(
-            std::ptr::from_mut(process.native_header()),
+            process.native_header(),
             registers.x_reg_array.as_mut_ptr().cast(),
             instruction,
             return_first_argument,

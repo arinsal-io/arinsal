@@ -165,13 +165,12 @@ pub(crate) struct B2tDecodeContext {
     pub(crate) map_array: SavedPStack<DecTermMap>,
 }
 
-/// `flags` of `dec_term`: `ERTS_DIST_EXT_BTT_SAFE`, `ERTS_DIST_EXT_INTERNAL_NC`, and this node
-/// for `dec_is_this_node`; `attab` is `edep->attab` when `edep` has
+/// `flags` of `dec_term`: `ERTS_DIST_EXT_BTT_SAFE` and `ERTS_DIST_EXT_INTERNAL_NC`;
+/// `attab` is `edep->attab` when `edep` has
 /// `ERTS_DIST_EXT_ATOM_TRANS_TAB` (a distribution payload), `None` for `edep == NULL`.
 pub(crate) struct DecFlags<'e> {
     pub(crate) safe: bool,
     pub(crate) internal_nc: bool,
-    pub(crate) this_node: (Atom, u32),
     pub(crate) attab: Option<&'e [Atom]>,
     /// `edep->data->binp` and the offset in its bytes of the input's first byte; `None` for
     /// `edep == NULL` or a NULL `binp`.
@@ -228,20 +227,22 @@ fn alloc_from_hp(hp: &mut HeapSlotPtr, words: usize) -> HeapSlotPtr {
 
 /// `dec_sysname`: a node name atom, or `NIL_EXT` for this node under `LOCAL_EXT`.
 // Port of erts/emulator/beam/external.c (dec_sysname), OTP-29.1.1.
-fn dec_sysname(r: &mut Reader<'_>, flags: &DecFlags<'_>) -> Result<(Atom, bool), TermError> {
+fn dec_sysname(r: &mut Reader<'_>, flags: &DecFlags<'_>) -> Result<Term, TermError> {
     if flags.internal_nc && r.at() < r.validated.as_slice().len() && r.cur_peek() == 106 {
         r.cur_skip(1);
-        return Ok((flags.this_node.0, true));
+        return Ok(Term::NIL);
     }
-    let node = r.dec_atom(flags)?.as_atom().ok_or(TermError::BadArg)?;
-    Ok((node, false))
+    r.dec_atom(flags)
 }
 
 /// `dec_is_this_node`.
 // Port of erts/emulator/beam/external.c (dec_is_this_node), OTP-29.1.1.
 #[inline]
-fn dec_is_this_node(flags: &DecFlags<'_>, sysname: (Atom, bool), creation: u32) -> bool {
-    sysname.1 || (sysname.0 == flags.this_node.0 && creation == flags.this_node.1)
+fn dec_is_this_node(sysname: Term, creation: u32) -> bool {
+    sysname == Term::NIL || {
+        let (node, node_creation) = arinsal_term::this_node();
+        sysname == Term::atom(node) && creation == node_creation
+    }
 }
 
 /// `dec_pid`.
@@ -264,10 +265,11 @@ fn dec_pid<H: HeapAlloc + ?Sized>(
     } else {
         r.u32()?
     };
-    if dec_is_this_node(flags, sysname, cre) {
+    if dec_is_this_node(sysname, cre) {
         Term::pid(num, ser).ok_or(TermError::BadArg)
     } else {
-        Ok(TermBuilder::new(fac).external_pid(Node::new(sysname.0, cre), num, ser))
+        let node = sysname.as_atom().ok_or(TermError::BadArg)?;
+        Ok(TermBuilder::new(fac).external_pid(Node::new(node, cre), num, ser))
     }
 }
 
@@ -904,10 +906,11 @@ fn dec_port_or_ref<H: HeapAlloc + ?Sized>(
         } else {
             r.u32()?
         };
-        return if dec_is_this_node(flags, sysname, cre) {
+        return if dec_is_this_node(sysname, cre) {
             Term::port(num).ok_or(TermError::BadArg)
         } else {
-            Ok(TermBuilder::new(fac).external_port(Node::new(sysname.0, cre), num))
+            let node = sysname.as_atom().ok_or(TermError::BadArg)?;
+            Ok(TermBuilder::new(fac).external_port(Node::new(node, cre), num))
         };
     }
     let (sysname, cre, ref_words, r0) = match tag {
@@ -952,9 +955,10 @@ fn dec_port_or_ref<H: HeapAlloc + ?Sized>(
     for slot in ref_num.iter_mut().take(ref_words).skip(1) {
         *slot = r.u32()?;
     }
-    if !dec_is_this_node(flags, sysname, cre) {
+    if !dec_is_this_node(sysname, cre) {
+        let node = sysname.as_atom().ok_or(TermError::BadArg)?;
         return TermBuilder::new(fac)
-            .external_ref(Node::new(sysname.0, cre), &ref_num[..ref_words])
+            .external_ref(Node::new(node, cre), &ref_num[..ref_words])
             .map_err(map_term_build_error);
     }
     if r0 >= MAX_REFERENCE {

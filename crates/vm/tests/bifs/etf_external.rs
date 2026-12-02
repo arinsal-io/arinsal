@@ -196,18 +196,33 @@ const COPIED_INPUT_SOURCE: &str = r#"
 -export([run/0]).
 writable(Bin) ->
     lists:foldl(fun(Byte, Acc) -> <<Acc/binary, Byte>> end, <<>>, binary_to_list(Bin)).
-%% An appended-to binary is writable, so binary_to_term copies it instead of borrowing.
+%% Exercise an active writable binary with a suffix beyond the term.
 writable_tail(<<131, Rest/binary>>) ->
     W0 = <<131>>,
     W1 = <<W0/binary, Rest/binary>>,
     <<W1/binary, 9>>.
+unaligned(Bin) ->
+    Size = byte_size(Bin),
+    <<_:1, Shifted:Size/binary, _:7>> = <<0:1, Bin/binary, 0:7>>,
+    Shifted.
+compressed(Body, Size) ->
+    <<131, 80, Size:32, (zlib:compress(Body))/binary>>.
 run() ->
     Small = {ok, 42, [a, b]},
+    SmallBin = term_to_binary(Small),
+    <<131, Body/binary>> = SmallBin,
+    WithTail = <<Body/binary, 255>>,
+    Compressed = compressed(WithTail, byte_size(WithTail)),
+    WrongSize = compressed(Body, byte_size(Body) + 1),
     Big = {<<0:(8 * 2000000)>>, lists:seq(1, 3000), "text"},
     Enc = term_to_binary(Big),
-    [binary_to_term(term_to_binary(Small)) =:= Small,
-     binary_to_term(writable(term_to_binary(Small))) =:= Small,
+    [binary_to_term(SmallBin) =:= Small,
+     binary_to_term(writable(SmallBin)) =:= Small,
+     binary_to_term(unaligned(SmallBin), [used]) =:= {Small, byte_size(SmallBin)},
+     binary_to_term(<<Compressed/binary, 255>>, [used]) =:= {Small, byte_size(Compressed)},
+     try binary_to_term(WrongSize) catch error:Reason1 -> Reason1 end,
      binary_to_term(Enc) =:= Big,
+     binary_to_term(unaligned(Enc), [used]) =:= {Big, byte_size(Enc)},
      binary_to_term(writable_tail(Enc), [used]) =:= {Big, byte_size(Enc)},
      try binary_to_term(<<131, 104, 2, 97, 1>>) catch error:Reason -> Reason end].
 "#;

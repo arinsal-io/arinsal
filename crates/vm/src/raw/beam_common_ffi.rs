@@ -13,6 +13,21 @@ pub(crate) fn process_mut<'a>(header: *mut ProcessHeader) -> &'a mut crate::Proc
     unsafe { &mut *header.cast::<crate::Process>() }
 }
 
+/// The `freason` and `fvalue` fields updated by BIF_ERROR and erts_sanitize_freason.
+// Port of erts/emulator/beam/bif.h (BIF_ERROR) and beam_common.c (erts_sanitize_freason),
+// OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn exception_fields<'a>(
+    c_p: *mut ProcessHeader,
+) -> Option<&'a mut arinsal_term::exc::ExcFields> {
+    if c_p.is_null() {
+        return None;
+    }
+    // SAFETY: the runtime entry holds MAIN on the live process and exclusively uses its
+    // exception fields for the call.
+    Some(unsafe { &mut (*c_p).exc })
+}
+
 /// Scans the RA-layout Erlang stack from `E` to `STACK_START(p)` and returns the first
 /// continuation address outside a trace frame.
 // Port of erts/emulator/beam/beam_common.c:413-435 (`erts_printable_return_address`),
@@ -48,27 +63,45 @@ pub(crate) fn printable_return_address(p: *const ProcessHeader, e: *const u64) -
 /// the saved argument registers into the scheduler's register array (`schedule_next`).
 // Port of erts/emulator/beam/beam_common.c:336 (copy_in_registers), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn copy_in_registers(c_p: *mut ProcessHeader, reg: *mut u64) {
-    let process = crate::native_hooks::process_from_header(c_p)
-        .expect("copy_in_registers: c_p is the process erts_schedule returned");
-    let registers =
-        crate::native_hooks::registers_at(arinsal_beamasm::SchedulerRegisters::from_reg(reg))
-            .expect("copy_in_registers: reg is esdp->registers->x_reg_array");
-    crate::beam_common::copy_in_registers(process, &mut registers.x_reg_array);
+pub(crate) extern "C" fn copy_in_registers(c_p: *mut ProcessHeader, reg: *mut u64) {
+    assert!(
+        !c_p.is_null() && !reg.is_null(),
+        "copy_in_registers requires the running process and its X registers"
+    );
+    // SAFETY: the scheduler holds MAIN for c_p, and reg names its X register array. Only
+    // the saved-register fields and the X registers being restored are borrowed.
+    unsafe {
+        let arity = (*c_p).arity;
+        crate::proc_create::raw::copy_in_registers(
+            arity,
+            (*c_p).max_arg_reg,
+            (*c_p).arg_reg,
+            &(*c_p).def_arg_reg,
+            std::slice::from_raw_parts_mut(reg.cast::<Term>(), usize::from(arity)),
+        );
+    }
 }
 
 /// `void copy_out_registers(Process *c_p, Eterm *reg)`: process_main's schedule-out save of
 /// the `c_p->arity` live registers (`context_switch_simplified`).
 // Port of erts/emulator/beam/beam_common.c:306-334 (copy_out_registers), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn copy_out_registers(c_p: *mut ProcessHeader, reg: *mut u64) {
-    let (Some(process), Some(registers)) = (
-        crate::native_hooks::process_from_header(c_p),
-        crate::native_hooks::registers_at(arinsal_beamasm::SchedulerRegisters::from_reg(reg)),
-    ) else {
+pub(crate) extern "C" fn copy_out_registers(c_p: *mut ProcessHeader, reg: *mut u64) {
+    if c_p.is_null() {
         return;
-    };
-    crate::beam_common::copy_out_registers(process, &registers.x_reg_array);
+    }
+    // SAFETY: the scheduler holds MAIN, which gives exclusive access to these saved-register
+    // fields. The scheduler owns reg, with at least arity initialized X registers.
+    unsafe {
+        let arity = (*c_p).arity;
+        crate::proc_create::raw::copy_out_registers(
+            arity,
+            &mut (*c_p).max_arg_reg,
+            &mut (*c_p).arg_reg,
+            &mut (*c_p).def_arg_reg,
+            std::slice::from_raw_parts(reg.cast::<Term>(), usize::from(arity)),
+        );
+    }
 }
 
 /// `void erts_hibernate(Process *c_p, Eterm *regs, int arity)`.

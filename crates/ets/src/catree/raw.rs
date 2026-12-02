@@ -2,10 +2,10 @@
 //! Port of erts/emulator/beam/erl_db_catree.c, OTP-29.1.1.
 
 use super::{BaseNode, RouteKey, RouteNode, TreeDbTerm};
-use crate::dbterm::BlockHeap;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_drv::misc_aux_work::erts_schedule_thr_prgr_later_cleanup_op_from_thread;
 use arinsal_term::Term;
+use arinsal_term::raw::BlockHeap;
 use arinsal_thr_progress::{ErtsThrPrgrLaterOp, UnmanagedDelay};
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
@@ -13,6 +13,14 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 const _: () = assert!(align_of::<RouteNode>() <= align_of::<u64>());
+
+impl Drop for RouteKey {
+    // Port of erl_db_catree.c (destroy_route_key), OTP-29.1.1.
+    fn drop(&mut self) {
+        // SAFETY: the enclosing route allocation still owns the chain when it drops the key.
+        unsafe { arinsal_term::raw::cleanup_off_heap(self.first_oh) };
+    }
+}
 
 pub(super) struct Link(AtomicPtr<bool>);
 
@@ -46,7 +54,7 @@ impl Link {
             right,
             key: RouteKey {
                 term,
-                _off_heap: heap.into_off_heap(),
+                first_oh: heap.into_off_heap(),
                 size,
             },
         };

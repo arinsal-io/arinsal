@@ -1,7 +1,7 @@
 //! Port of the erts system float formatters and Ryu buffer entry points.
 
 use crate::{FLOAT_BUFFER_SIZE, FloatBuffer, FloatFormatError, FloatFormatOpts, FloatNotation};
-use std::ffi::{CStr, c_char, c_int};
+use std::ffi::{CStr, c_char, c_int, c_long};
 use std::mem::MaybeUninit;
 use std::{ptr, slice};
 
@@ -14,6 +14,31 @@ mod ryu_to_chars;
 unsafe extern "C" {
     #[link_name = "snprintf"]
     fn c_snprintf(buffer: *mut c_char, size: usize, format: *const c_char, ...) -> c_int;
+}
+
+// OTP uses libm here. On glibc an unversioned reference can bind to Rust's
+// compiler-builtins when another crate uses the corresponding Rust intrinsic.
+#[link(name = "m")]
+unsafe extern "C" {
+    #[cfg_attr(
+        all(target_env = "gnu", target_arch = "x86_64"),
+        link_name = "floor@GLIBC_2.2.5"
+    )]
+    #[cfg_attr(
+        all(target_env = "gnu", target_arch = "aarch64"),
+        link_name = "floor@GLIBC_2.17"
+    )]
+    fn floor(value: f64) -> f64;
+    #[cfg_attr(
+        all(target_env = "gnu", target_arch = "x86_64"),
+        link_name = "round@GLIBC_2.2.5"
+    )]
+    #[cfg_attr(
+        all(target_env = "gnu", target_arch = "aarch64"),
+        link_name = "round@GLIBC_2.17"
+    )]
+    fn round(value: f64) -> f64;
+    fn lround(value: f64) -> c_long;
 }
 
 pub(crate) fn format_raw<'a>(
@@ -189,11 +214,12 @@ unsafe fn sys_double_to_chars_fast(
 
         let mut int_part;
         if has_decimals {
-            let int_f = abs.floor();
+            let int_f = floor(abs);
             let scale = *POW10.get_unchecked(decimals as usize);
-            let frac_f = ((abs - int_f) * scale).round();
-            int_part = int_f.to_int_unchecked::<u64>();
-            let mut frac_part = frac_f.to_int_unchecked::<u64>();
+            let frac_f = round((abs - int_f) * scale);
+            // MAX_FLOAT and pow10v bound both conversions below INT64_MAX.
+            int_part = int_f.to_int_unchecked::<i64>() as u64;
+            let mut frac_part = frac_f.to_int_unchecked::<i64>() as u64;
             if frac_f >= scale {
                 int_part += 1;
                 frac_part = 0;
@@ -223,7 +249,7 @@ unsafe fn sys_double_to_chars_fast(
             *cursor = b'.';
             cursor = cursor.add(1);
         } else {
-            int_part = abs.round().to_int_unchecked::<u64>();
+            int_part = lround(abs) as u64;
         }
 
         if int_part == 0 {

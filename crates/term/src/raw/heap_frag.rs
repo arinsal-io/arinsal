@@ -447,6 +447,13 @@ impl MbufList {
         self.0
     }
 
+    /// The head address saved in `c_p->live_hf_end` across a BIF call.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:598, OTP-29.1.1.
+    #[inline(always)]
+    pub fn head_addr(&self) -> usize {
+        self.0.addr()
+    }
+
     /// Whether `c_p->mbuf` is null.
     #[inline(always)]
     pub fn is_empty(&self) -> bool {

@@ -51,9 +51,8 @@ pub use tree_select::{
 
 use arinsal_arith::{ArithError, big};
 use arinsal_term::{
-    Atom, HeapAlloc, HeapReservation, Identity, MagicBin, Node as TermNode, Term, TermBuilder,
-    TermError, TermKind, VecHeap, binary_owner, cmp, copy_term, exact_eq, global_atoms,
-    term_sequence,
+    Atom, HeapAlloc, HeapReservation, Identity, MagicBin, Term, TermBuilder, TermError, TermKind,
+    VecHeap, binary_owner, cmp, copy_term, exact_eq, global_atoms, term_sequence,
 };
 use raw::update_counter_record;
 use std::collections::HashMap;
@@ -1071,21 +1070,17 @@ fn ets_external_atoms(bytes: &[u8], compress: bool) -> Result<Vec<u8>, EtsError>
 
 pub(crate) struct Compressed {
     pub(crate) elements: Vec<Option<Vec<u8>>>,
-    pub(crate) magic_refs: Vec<Option<MagicBin>>,
-}
-
-#[derive(Default)]
-pub(crate) struct OffHeap {
-    // Per-object DbTerm.first_oh; dropping its tokens ports db_free_term cleanup.
-    pub(crate) first_oh: usize,
-    pub(crate) binary_refs: Vec<arinsal_term::OwnedBinaryRef>,
-    pub(crate) nodes: Vec<TermNode>,
-    pub(crate) magic: Vec<MagicBin>,
+    pub(crate) alloc_words: usize,
+    pub(crate) db_size_words: usize,
 }
 
 impl StoredTerm {
     fn copy(term: Term) -> Result<PlainDbTerm, EtsError> {
-        Self::copy_heap(term)
+        let size = arinsal_term::size_object(term);
+        let block = dbterm::build_block(size + 2, |heap| {
+            dbterm::copy_ets_tuple(heap, 1, std::iter::once((term, size)))
+        })?;
+        Ok(PlainDbTerm(block))
     }
 
     fn copy_for_table<P: Prefix>(
@@ -1128,7 +1123,6 @@ impl StoredTerm {
     fn copy_resized_values<P: Prefix>(
         old: &DbTerm<P>,
         values: &[Term],
-        prefix_words: usize,
     ) -> Result<DbTerm<P>, EtsError> {
         if values.len() != old.arity() {
             return Err(EtsError::BadArg);
@@ -1146,34 +1140,17 @@ impl StoredTerm {
             }
         }
 
-        let mut replacement = dbterm::build_block::<P>(nwords, |heap| {
-            let mut copy_error = None;
-            let tuple = TermBuilder::new(heap).tuple_from_fn(values.len(), |index, heap| {
-                if copy_error.is_some() {
-                    return Term::NIL;
-                }
-                let value = values[index];
+        dbterm::build_block::<P>(nwords, |heap| {
+            let fields = values.iter().copied().enumerate().map(|(index, value)| {
                 let size = if value.tagged_word() == original[index].tagged_word() {
-                    db_element_size(old, &original, index)
+                    db_element_size(old, value, original[index + 1..].iter().copied())
                 } else {
                     arinsal_term::size_object(value)
                 };
-                match arinsal_term::copy_ets_element(value, heap, size) {
-                    Ok(copy) => copy,
-                    Err(error) => {
-                        copy_error = Some(error);
-                        Term::NIL
-                    }
-                }
-            })?;
-            if let Some(error) = copy_error {
-                return Err(EtsError::from(error));
-            }
-            Ok(tuple)
-        })?;
-        let shallow = arinsal_term::shallow_copyable(replacement.term(), replacement.words());
-        replacement.set_uncompressed_meta(prefix_words, nwords, shallow);
-        Ok(replacement)
+                (value, size)
+            });
+            dbterm::copy_ets_tuple(heap, values.len(), fields)
+        })
     }
 
     // Port of erts/emulator/beam/erl_db_util.c (db_store_term and db_store_term_comp),
@@ -1187,11 +1164,26 @@ impl StoredTerm {
         keypos: usize,
         prefix_words: usize,
     ) -> Result<(), EtsError> {
+        if compressed {
+            Self::store_term_comp(old, fresh, term, keypos, prefix_words)
+        } else {
+            dbterm::store_term(old, fresh, term)
+        }
+    }
+
+    // Port of erts/emulator/beam/erl_db_util.c (db_store_term_comp), OTP-29.1.1.
+    fn store_term_comp<P: Prefix>(
+        old: Option<&mut DbTerm<P>>,
+        fresh: &mut Option<DbTerm<P>>,
+        term: Term,
+        keypos: usize,
+        prefix_words: usize,
+    ) -> Result<(), EtsError> {
         fn store<'a, P: Prefix>(
             old: Option<&'a mut DbTerm<P>>,
             fresh: &'a mut Option<DbTerm<P>>,
             nwords: usize,
-            fill: impl FnOnce(&mut dbterm::BlockHeap) -> Result<Term, EtsError>,
+            fill: impl FnOnce(&mut arinsal_term::raw::BlockHeap<'_>) -> Result<(), EtsError>,
         ) -> Result<&'a mut DbTerm<P>, EtsError> {
             match old {
                 Some(old) => {
@@ -1201,37 +1193,10 @@ impl StoredTerm {
                 None => Ok(fresh.insert(dbterm::build_block(nwords, fill)?)),
             }
         }
-        let object = term;
-        if !compressed {
-            // Port of erts/emulator/beam/erl_db_util.c (db_store_term, a tuple of immediates):
-            // the block is exactly the tuple, so it is neither sized nor scanned.
-            // SAFETY: the caller holds the source heap live for this call.
-            let flat = unsafe { term.tuple_ref() }
-                .filter(|tuple| !tuple.is_empty() && tuple.iter().all(|e| !e.is_pointer()))
-                .map(|tuple| tuple.len() + 1);
-            if let Some(size) = flat {
-                let block = store(old, fresh, size, |heap| {
-                    arinsal_term::copy_flat_tuple(term, heap)
-                        .ok_or(EtsError::from(TermError::BadArg))
-                })?;
-                block.set_uncompressed_meta(prefix_words, size, true);
-                return Ok(());
-            }
-            // The object is sized once; the same size serves the accounting and the copy.
-            let size = arinsal_term::size_object(term);
-            let block = store(old, fresh, size, |heap| {
-                arinsal_term::copy_struct(term, heap, size).map_err(EtsError::from)
-            })?;
-            let shallow = arinsal_term::shallow_copyable(block.term(), block.words());
-            block.set_uncompressed_meta(prefix_words, size, shallow);
-            return Ok(());
-        }
         // Port of erts/emulator/beam/erl_db_util.c (copy_to_comp), OTP-29.1.1. Everything that
         // can fail is done before the old block is touched.
         let tuple = term_sequence(term).ok_or(EtsError::BadArg)?;
         let mut compressed_elements = Vec::with_capacity(tuple.len());
-        let mut compressed_magic_refs = Vec::with_capacity(tuple.len());
-        let mut compressed_magic_copies = Vec::with_capacity(tuple.len());
         let mut compressed_bytes = 0;
         // The block holds the stored tuple and the copies of the uncompressed elements; a
         // magic reference is copied once more for the owner link.
@@ -1257,88 +1222,59 @@ impl StoredTerm {
                         1 + std::mem::size_of::<usize>() * (3 + if whole_binary { 0 } else { 5 });
                     nwords += arinsal_term::size_object(element);
                     compressed_elements.push(None);
-                    compressed_magic_refs.push(None);
-                    compressed_magic_copies.push(false);
                 } else {
                     // Keep the expanded size in DbTerm.size for db_alloc_tmp_uncompressed.
                     nwords += arinsal_term::size_object(element);
-                    let magic = element.is_magic_ref();
-                    if magic {
-                        // Compressed bytes carry the reference identity, while ETS retains
-                        // its magic owner until the stored row is deleted.
-                        compressed_magic_refs.push(element.magic_owner());
-                    } else {
-                        compressed_magic_refs.push(None);
-                    }
                     let owned = arinsal_term::to_owned(element)?;
                     let ext = arinsal_etf::encode(&owned, arinsal_etf::EncodeOptions::default());
                     let mut ext = ets_external_atoms(&ext, true)?;
                     ext.remove(0);
                     compressed_bytes += ext.len();
                     compressed_elements.push(Some(ext));
-                    compressed_magic_copies.push(magic);
                 }
             } else {
                 nwords += arinsal_term::size_object(element);
                 compressed_elements.push(None);
-                compressed_magic_refs.push(None);
-                compressed_magic_copies.push(false);
             }
         }
-        let block = store(old, fresh, nwords, |heap| {
+        let block = store(old, fresh, nwords + 1, |heap| {
             // copy_to_comp leaves tpl at the start of the record and copies the key
             // after it. The update methods can then write tpl[position] in place.
             let mut stored = TermBuilder::new(heap).reserve_tuple_block(tuple.len())?;
+            // The compressed row's descriptor slot follows the inline tuple.
+            heap.alloc_halloc(1);
             let key = copy_term(tuple[keypos - 1], heap)?;
             for (index, &element) in tuple.iter().enumerate() {
                 let value = if index + 1 == keypos {
                     key
-                } else if compressed_elements[index].is_some() {
-                    if compressed_magic_copies[index] {
-                        copy_term(element, heap)?;
-                    }
+                } else if compressed_elements[index].is_some() && !element.is_magic_ref() {
                     Term::NIL
                 } else {
                     copy_term(element, heap)?
                 };
                 stored.write_term(value)?;
             }
-            Ok(stored.finish()?)
+            stored.finish()?;
+            Ok(())
         })?;
         // A compressed object stores a placeholder tuple; its copy size is that of the stored
         // term, not of the uncompressed source.
         let term_size_words = arinsal_term::size_object(block.term());
-        let shallow = nwords == term_size_words
-            && arinsal_term::shallow_copyable(block.term(), block.words());
         let db_size_words =
-            Self::accounted_words(object, keypos, true, prefix_words, compressed_bytes);
+            Self::accounted_words(term, keypos, true, prefix_words, compressed_bytes);
         block.set_compressed_meta(
             term_size_words,
-            nwords,
-            db_size_words,
-            shallow,
             Compressed {
                 elements: compressed_elements,
-                magic_refs: compressed_magic_refs,
+                alloc_words: nwords,
+                db_size_words,
             },
         );
         Ok(())
     }
 
-    fn copy_heap<P: Prefix>(term: Term) -> Result<DbTerm<P>, EtsError> {
-        Self::copy_heap_for_table(term, false, 1, 1)
-    }
-
     pub(crate) fn exact_eq_input(&self, other: Term) -> bool {
         self.exact_eq_term(other)
-    }
-
-    fn raw_term(&self) -> Option<Term> {
-        if self.compressed_elements().iter().any(Option::is_some) {
-            None
-        } else {
-            Some(self.term())
-        }
     }
 
     fn arity(&self) -> usize {
@@ -1349,68 +1285,20 @@ impl StoredTerm {
         self.compressed().map_or(&[], |c| &c.elements)
     }
 
-    fn compressed_magic_refs(&self) -> &[Option<MagicBin>] {
-        self.compressed().map_or(&[], |c| &c.magic_refs)
-    }
-
     /// Overwrite the immediate element at zero-based `index` with another immediate, as
     /// erts writes a counter into the stored tuple when its size does not change.
     ///
     /// Port of erts/emulator/beam/erl_db_util.c (db_do_update_element, the immediate
     /// case), OTP-29.1.1.
     fn set_immediate_element(&mut self, index: usize, value: Term) -> bool {
-        if value.is_pointer() || self.tuple_element(index).is_none_or(Term::is_pointer) {
+        if self.compressed().is_some()
+            || value.is_pointer()
+            || self.tuple_element(index).is_none_or(Term::is_pointer)
+        {
             return false;
         }
-        let term = self.term();
-        if !self.compressed_elements().is_empty() || !term.is_pointer() {
-            return false;
-        }
-        let words = self.words_mut();
-        // The tuple heads this object's own block, so element `index` is word `index + 1`.
-        if term.tagged_word() & !7 != words.as_ptr() as u64 || index + 1 >= words.len() {
-            return false;
-        }
-        words[index + 1] = value.tagged_word();
+        self.words_mut()[index + 1] = value.tagged_word();
         true
-    }
-
-    /// Replace an equal-sized boxed counter in its existing DbTerm words.
-    // Port of erts/emulator/beam/erl_db_util.c (db_do_update_element's self-contained case),
-    // OTP-29.1.1: erts memcpys the new bignum over the old one; the value is written there
-    // directly.
-    fn overwrite_boxed_element(&mut self, index: usize, value: Term) -> bool {
-        if !self.compressed_elements().is_empty() {
-            return false;
-        }
-        let Some(old) = self.tuple_element(index) else {
-            return false;
-        };
-        if !old.is_pointer() {
-            return false;
-        }
-        let old_words = arinsal_term::size_object(old);
-        let address = (old.tagged_word() & !7) as usize;
-        let words = self.words_mut();
-        let base = words.as_ptr() as usize;
-        let Some(offset) = address
-            .checked_sub(base)
-            .filter(|offset| offset % 8 == 0)
-            .map(|offset| offset / 8)
-        else {
-            return false;
-        };
-        let Some(destination) = words.get_mut(offset..offset + old_words) else {
-            return false;
-        };
-        let mut slot = dbterm::BlockHeap::over(destination);
-        arinsal_term::raw::with_bignum_digits(value, |digits, negative| {
-            match TermBuilder::new(&mut slot).int_from_digits(digits, negative) {
-                Ok(term) => term.is_pointer() && slot.used_words() == old_words,
-                Err(_) => false,
-            }
-        })
-        .expect("counter replacement is a bignum")
     }
 
     fn tuple_element(&self, index: usize) -> Option<Term> {
@@ -1423,17 +1311,30 @@ impl StoredTerm {
         index: usize,
         dst: &mut H,
     ) -> Result<Term, EtsError> {
+        let tuple =
+            arinsal_term::raw::Tuple::try_from(self.term()).map_err(|_| EtsError::BadArg)?;
+        let element = tuple.get(index).ok_or(EtsError::BadArg)?;
+        if self.compressed().is_none() {
+            if !element.is_pointer() || element.is_literal() {
+                return Ok(element);
+            }
+            // erl_db_util.c (db_copy_element_from_ets) copies the contiguous field block.
+            let words = self.words();
+            let start = ((element.tagged_word() & !7) as usize - words.as_ptr() as usize) / 8;
+            let size = db_element_size(self, element, tuple.elements().skip(index + 1));
+            return Ok(arinsal_term::copy_shallow(
+                element,
+                &words[start..][..size],
+                dst,
+            )?);
+        }
         if let Some(bytes) = self
             .compressed_elements()
             .get(index)
             .and_then(Option::as_ref)
         {
-            if let Some(owner) = self
-                .compressed_magic_refs()
-                .get(index)
-                .and_then(Option::as_ref)
-            {
-                return Ok(TermBuilder::new(dst).magic_ref(owner.clone()));
+            if element.is_magic_ref() {
+                return Ok(copy_term(element, dst)?);
             }
             let mut ext = Vec::with_capacity(bytes.len() + 1);
             ext.push(131);
@@ -1442,10 +1343,7 @@ impl StoredTerm {
             let owned = arinsal_etf::decode(&ext).map_err(|_| EtsError::BadArg)?;
             return Ok(arinsal_term::from_owned(&owned, dst)?);
         }
-        Ok(copy_term(
-            self.tuple_element(index).ok_or(EtsError::BadArg)?,
-            dst,
-        )?)
+        Ok(copy_term(element, dst)?)
     }
 
     fn exact_eq_term(&self, other: Term) -> bool {
@@ -1527,8 +1425,8 @@ impl StoredTerm {
     }
 
     fn copy_out<H: HeapAlloc>(&self, dst: &mut H) -> Result<Term, EtsError> {
-        if !self.compressed_elements().iter().any(Option::is_some) {
-            return self.copy_uncompressed(self.term(), dst);
+        if self.compressed().is_none() {
+            return self.copy_uncompressed(dst);
         }
         // SAFETY: this object owns the heap containing its tuple.
         let tuple = term_sequence(self.term()).ok_or(EtsError::BadArg)?;
@@ -1550,12 +1448,8 @@ impl StoredTerm {
             .get(index)
             .and_then(Option::as_ref)
         {
-            if let Some(owner) = self
-                .compressed_magic_refs()
-                .get(index)
-                .and_then(Option::as_ref)
-            {
-                return Ok(TermBuilder::new(dst).magic_ref(owner.clone()));
+            if element.is_magic_ref() {
+                return Ok(copy_term(element, dst)?);
             }
             if ets_fast_supported(bytes) {
                 return decode_ets_fast(bytes, dst);
@@ -1585,20 +1479,13 @@ impl StoredTerm {
                 |index, dst| self.copy_compressed_element(index, tuple[index], dst),
             );
         }
-        self.copy_uncompressed(self.term(), dst)
+        self.copy_uncompressed(dst)
     }
 
     // Port of erts/emulator/beam/erl_db_util.h (db_copy_object_from_ets), OTP-29.1.1.
     #[inline]
-    fn copy_uncompressed<H: HeapAlloc>(&self, term: Term, dst: &mut H) -> Result<Term, EtsError> {
-        if self.shallow() {
-            return Ok(arinsal_term::copy_shallow(term, self.words(), dst)?);
-        }
-        Ok(arinsal_term::copy_struct(
-            term,
-            dst,
-            self.term_size_words(),
-        )?)
+    fn copy_uncompressed<H: HeapAlloc>(&self, dst: &mut H) -> Result<Term, EtsError> {
+        Ok(arinsal_term::copy_shallow(self.term(), self.words(), dst)?)
     }
 
     /// Copy one compressed ETS object directly into its contiguous temporary `DbTerm` words.
@@ -1645,18 +1532,15 @@ impl StoredTerm {
     pub(crate) fn refc_binaries<H: HeapAlloc>(&self, dst: &mut H) -> Result<Vec<Term>, EtsError> {
         // Port of erts/emulator/beam/erl_bif_info.c (`erts_bld_bin_list`),
         // OTP-29.1.1: report each BinRef from this DbTerm's first_oh chain.
-        let Some(off_heap) = self.off_heap() else {
-            return Ok(Vec::new());
-        };
-        let mut terms = Vec::with_capacity(off_heap.binary_refs.len());
-        for binary in off_heap.binary_refs.iter().rev() {
+        let mut terms = Vec::new();
+        self.for_each_binary(|address, size, refc| {
             let mut builder = TermBuilder::new(dst);
-            let address = builder.int_from_i128(binary.header_ptr() as usize as i128);
-            let size = builder.int_from_i128(binary.capacity().ok_or(EtsError::BadArg)? as i128);
-            let refc = builder.int_from_i128(binary.ref_count().ok_or(EtsError::BadArg)? as i128);
-            terms.push(builder.tuple(&[address, size, refc])?);
-        }
-        Ok(terms)
+            let address = builder.int_from_i128(address as i128);
+            let size = builder.int_from_i128(size as i128);
+            let refc = builder.int_from_i128(refc as i128);
+            terms.push(builder.tuple(&[address, size, refc]));
+        });
+        Ok(terms.into_iter().collect::<Result<_, _>>()?)
     }
 
     fn term_for_match<H: HeapAlloc>(&self, scratch: &mut H) -> Result<Term, EtsError> {
@@ -1735,7 +1619,7 @@ fn db_finalize_resize<P: Prefix>(
         let tuple = TermBuilder::new(&mut scratch).tuple(&fields)?;
         StoredTerm::copy_for_table(tuple, true, options.keypos, prefix_words)?
     } else {
-        StoredTerm::copy_resized_values(object, &fields, prefix_words)?
+        StoredTerm::copy_resized_values(object, &fields)?
     };
     Ok(object.replace_row(replacement))
 }
@@ -1791,20 +1675,13 @@ fn update_element_catree<H: HeapAlloc>(
     heap: &mut H,
 ) -> Result<bool, EtsError> {
     let progress = arinsal_thr_progress::erts_thr_progress_unmanaged_delay();
-    let mut lock = None;
-    let result = match tree.db_lookup_dbterm(&mut lock, (key, default), &options, &progress, heap) {
-        Ok(Some(mut handle)) => {
-            let result = update_element_record(handle.record(), updates, options);
-            handle
-                .finalize(result.is_ok(), &options)
-                .and(result)
-                .map(|()| true)
-        }
-        Ok(None) => Ok(false),
-        Err(error) => Err(error),
+    let Some(mut handle) = tree.db_lookup_dbterm(key, default, &options, &progress, heap)? else {
+        return Ok(false);
     };
-    tree.db_finalize_dbterm(lock.expect("the lookup locked its base"), &progress);
-    result
+    let result = update_element_record(handle.record(), updates, options);
+    tree.db_finalize_dbterm(handle, result.is_ok(), &options, &progress)
+        .and(result)
+        .map(|()| true)
 }
 
 // Port of erts/emulator/beam/erl_db.c (do_update_counter) and erl_db_catree.c
@@ -1819,35 +1696,29 @@ fn update_counter_catree<H: HeapAlloc>(
     heap: &mut H,
 ) -> Result<Term, EtsError> {
     let progress = arinsal_thr_progress::erts_thr_progress_unmanaged_delay();
-    let mut lock = None;
-    let result = match tree.db_lookup_dbterm(&mut lock, (key, default), options, &progress, heap) {
-        Ok(Some(mut handle)) => {
-            let result =
-                update_counter_record(handle.record(), options, operations, return_list, heap);
-            handle.finalize(result.is_ok(), options).and(result)
-        }
-        Ok(None) => Err(EtsError::BadArgCause("badkey")),
-        Err(error) => Err(error),
-    };
-    tree.db_finalize_dbterm(lock.expect("the lookup locked its base"), &progress);
-    result
+    let mut handle = tree
+        .db_lookup_dbterm(key, default, options, &progress, heap)?
+        .ok_or(EtsError::BadArgCause("badkey"))?;
+    let result = update_counter_record(handle.record(), options, operations, return_list, heap);
+    tree.db_finalize_dbterm(handle, result.is_ok(), options, &progress)
+        .and(result)
 }
 
 /// Size one uncompressed ETS tuple element from its start to the next top-level element.
 // Port of erts/emulator/beam/erl_db_util.c:db_element_size, OTP-29.1.1.
-fn db_element_size<P: Prefix>(object: &DbTerm<P>, tuple: &[Term], index: usize) -> usize {
-    let element = tuple[index];
+fn db_element_size(
+    object: &StoredTerm,
+    element: Term,
+    mut following: impl Iterator<Item = Term>,
+) -> usize {
     if !element.is_pointer() || element.is_literal() {
         return 0;
     }
     let words = object.words();
     let start = (element.tagged_word() & !7) as usize;
-    let end = tuple
-        .iter()
-        .skip(index + 1)
-        .filter(|next| next.is_pointer() && !next.is_literal())
+    let end = following
+        .find(|next| next.is_pointer() && !next.is_literal())
         .map(|next| (next.tagged_word() & !7) as usize)
-        .next()
         .unwrap_or_else(|| words.as_ptr() as usize + words.len() * 8);
     debug_assert!(end >= start);
     (end - start) / 8
@@ -2347,10 +2218,10 @@ impl Table {
         };
         let heir_data = options
             .heir
-            .map(|heir| StoredTerm::copy_heap(heir.data))
+            .map(|heir| StoredTerm::copy(heir.data))
             .transpose()?;
         if let (Some(heir), Some(data)) = (&mut options.heir, &heir_data) {
-            heir.data = data.raw_term().unwrap();
+            heir.data = data.term();
         }
         // Port of erts/emulator/beam/erl_db.c (make_btid), OTP-29.1.1.
         let magic = MagicBin::create_magic_indirection(
@@ -4419,13 +4290,12 @@ impl Table {
                 result.map(|_| true)
             }
             Storage::Ordered(root) => {
-                let Some(mut handle) = root.db_lookup_dbterm(key, default, &options, None, heap)?
-                else {
+                let Some(mut handle) = root.db_lookup_dbterm(key, default, &options, heap)? else {
                     return Ok(false);
                 };
                 let result = update_element_record(handle.record(), updates, options);
                 handle
-                    .finalize(result.is_ok(), &options)
+                    .db_finalize_dbterm(result.is_ok(), &options)
                     .and(result)
                     .map(|()| true)
             }
@@ -4592,11 +4462,13 @@ impl Table {
             }
             Storage::Ordered(root) => {
                 let mut handle = root
-                    .db_lookup_dbterm(key, default, options, None, dst)?
+                    .db_lookup_dbterm(key, default, options, dst)?
                     .ok_or(EtsError::BadArgCause("badkey"))?;
                 let result =
                     update_counter_record(handle.record(), options, operations, return_list, dst);
-                handle.finalize(result.is_ok(), options).and(result)
+                handle
+                    .db_finalize_dbterm(result.is_ok(), options)
+                    .and(result)
             }
             Storage::CATree(tree) => {
                 update_counter_catree(tree, key, operations, return_list, default, options, dst)
@@ -6205,7 +6077,11 @@ mod stored_size_tests {
         });
         for (name, object, shallow) in cases {
             let stored = StoredTerm::copy_for_table::<()>(object, false, 1, 1).unwrap();
-            assert_eq!(stored.shallow(), shallow, "{name}: shallow flag");
+            similar_asserts::assert_eq!(
+                arinsal_term::shallow_copyable(stored.term(), stored.words()),
+                shallow,
+                "{name}: self-contained row"
+            );
             let mut out = VecHeap::new();
             let copy = stored.copy_out(&mut out).unwrap();
             assert_eq!(
@@ -6229,6 +6105,7 @@ mod stored_size_tests {
     #[test]
     fn dbterm_layout_matches_erts_word_sizes() {
         use std::mem::size_of;
+        use std::sync::mpsc::{Sender, channel};
         let _registration = arinsal_difftest::register_ets_test_thread();
         similar_asserts::assert_eq!(size_of::<StoredTerm>(), 16);
         similar_asserts::assert_eq!(size_of::<HashPrefix>(), 16);
@@ -6249,18 +6126,32 @@ mod stored_size_tests {
         similar_asserts::assert_eq!(prefix.hvalue(), (1u64 << 63) - 1);
         assert!(!prefix.pseudo_deleted());
 
-        let mut heap = VecHeap::new();
-        let pair = TermBuilder::new(&mut heap)
-            .tuple(&[Term::small(1).unwrap(), Term::small(2).unwrap()])
-            .unwrap();
-        let before = arinsal_alloc::typed::ets_allocation_bytes();
-        let hash_row = StoredTerm::copy_for_table::<HashPrefix>(pair, false, 1, 2).unwrap();
-        let after_hash = arinsal_alloc::typed::ets_allocation_bytes();
+        // erl_alloc.c::reply_alloc_info samples active allocator instances on their owner.
+        // Scheduler 1 is the only owner in the standalone test scheduler.
+        let (send, receive) = channel::<[u64; 4]>();
+        arinsal_drv::misc_aux_work::erts_schedule_misc_aux_work(
+            1,
+            |arg| {
+                let send = arg.downcast::<Sender<[u64; 4]>>().unwrap();
+                let mut heap = VecHeap::new();
+                let pair = TermBuilder::new(&mut heap)
+                    .tuple(&[Term::small(1).unwrap(), Term::small(2).unwrap()])
+                    .unwrap();
+                let before = arinsal_alloc::typed::ets_allocation_bytes();
+                let hash_row = StoredTerm::copy_for_table::<HashPrefix>(pair, false, 1, 2).unwrap();
+                let after_hash = arinsal_alloc::typed::ets_allocation_bytes();
+                let tree_row = StoredTerm::copy_for_table::<TreePrefix>(pair, false, 1, 3).unwrap();
+                let after_tree = arinsal_alloc::typed::ets_allocation_bytes();
+                drop((hash_row, tree_row));
+                let after_drop = arinsal_alloc::typed::ets_allocation_bytes();
+                send.send([before, after_hash, after_tree, after_drop])
+                    .unwrap();
+            },
+            Box::new(send),
+        );
+        let [before, after_hash, after_tree, after_drop] = receive.recv().unwrap();
         similar_asserts::assert_eq!(after_hash - before, 64);
-        let tree_row = StoredTerm::copy_for_table::<TreePrefix>(pair, false, 1, 3).unwrap();
-        let after_tree = arinsal_alloc::typed::ets_allocation_bytes();
         similar_asserts::assert_eq!(after_tree - after_hash, 72);
-        drop((hash_row, tree_row));
-        similar_asserts::assert_eq!(arinsal_alloc::typed::ets_allocation_bytes(), before);
+        similar_asserts::assert_eq!(after_drop, before);
     }
 }

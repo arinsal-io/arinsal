@@ -174,31 +174,39 @@ pub(crate) struct HamtCursor {
     at: *const u64,
 }
 
-// SAFETY: cursors point only into process-owned, non-moving HAMT nodes. A trapped merge disables
-// GC until it resumes or is destroyed, and the owning trap context serializes scheduler access.
+// SAFETY: once a stack can be saved, its cursors point only into process-owned, non-moving HAMT
+// nodes. A trapped merge disables GC until it resumes or is destroyed.
 unsafe impl Send for HamtCursor {}
 // SAFETY: shared cursors only read immutable map words; cursor advancement requires `&mut self`.
 unsafe impl Sync for HamtCursor {}
 
 impl HamtCursor {
-    /// Cursor used only until `open_node` replaces it with a live node cursor.
-    pub(crate) const fn empty() -> Self {
+    /// Root source word. Recurse opens both heads before the stack can be saved.
+    #[inline(always)]
+    pub(crate) fn from_root(word: &u64) -> Self {
         Self {
-            at: std::ptr::NonNull::<u64>::dangling().as_ptr(),
+            at: std::ptr::from_ref(word),
         }
     }
 
-    /// Start at the first child word in a live, non-moving map node.
+    /// Read the boxed header and put the cursor on the first child word.
+    // Port of erts/emulator/beam/erl_map.c:1640-1662 (hashmap_merge), OTP-29.1.1.
     #[inline(always)]
-    pub(crate) fn from_words(words: &'static [u64]) -> Self {
-        Self { at: words.as_ptr() }
+    pub(crate) fn open_node(&mut self, node: Term) -> u64 {
+        // SAFETY: recurse distinguishes leaves before opening a live boxed HAMT node.
+        // The header can be followed by the head's size word and its children.
+        unsafe {
+            let header = node.raw_ptr();
+            self.at = header.add(1);
+            header.read()
+        }
     }
 
     /// Read the current child without a per-step slice bounds check.
     #[inline(always)]
     pub(crate) fn current(self) -> Term {
-        // SAFETY: `open_node` initializes this cursor into a live HAMT node, and the process
-        // heap does not move that node while the merge runs or while its trap state is saved.
+        // SAFETY: the source points to a root argument or a child slot in a live HAMT node.
+        // The process heap does not move those nodes until the merge completes.
         term(unsafe { self.at.read() })
     }
 
@@ -215,13 +223,61 @@ impl HamtCursor {
     pub(crate) fn advance(&mut self) {
         self.at = self.at.wrapping_add(1);
     }
+}
 
-    /// Read a collision-node child at an offset from this cursor.
-    #[inline(always)]
-    pub(crate) fn get_at(self, offset: usize) -> Term {
-        // SAFETY: collision-node sizes and the paired source ranges are established by
-        // `hashmap_merge` before `merge_collision_node` reads these offsets.
-        term(unsafe { self.at.wrapping_add(offset).read() })
+/// Merge exactly ordered leaves after all hash bits have been used.
+// Port of erts/emulator/beam/erl_map.c:1510-1555 (merge_collision_node), OTP-29.1.1.
+pub(crate) fn merge_collision_node<H: HeapAlloc + ?Sized>(
+    mut src_a: HamtCursor,
+    mut sz_a: usize,
+    mut src_b: HamtCursor,
+    mut sz_b: usize,
+    map_size: &mut usize,
+    heap: &mut H,
+) -> Term {
+    debug_assert!(sz_a >= 1 && sz_b >= 1);
+    let mut arity = sz_a + sz_b;
+    let node = heap.alloc_halloc(1 + arity);
+    // SAFETY: both sources have the requested number of live leaf slots. Every store is
+    // inside the reserved tuple, and the unused tail is released before returning it.
+    unsafe {
+        let mut hp = node.add(1);
+        let end = hp.add(arity);
+        while sz_a != 0 && sz_b != 0 {
+            let a = src_a.current();
+            let b = src_b.current();
+            let key_a = term(a.raw_ptr().read());
+            let key_b = term(b.raw_ptr().read());
+            let order = arinsal_term::cmp_exact(key_a, key_b);
+            if order == Ordering::Less {
+                hp.write(bits(a));
+                src_a.advance();
+                sz_a -= 1;
+            } else {
+                hp.write(bits(b));
+                src_b.advance();
+                sz_b -= 1;
+                if order == Ordering::Equal {
+                    src_a.advance();
+                    sz_a -= 1;
+                    arity -= 1;
+                    *map_size -= 1;
+                }
+            }
+            hp = hp.add(1);
+        }
+        debug_assert!(arity >= 2);
+        for _ in 0..sz_a {
+            hp.write(bits(src_a.next()));
+            hp = hp.add(1);
+        }
+        for _ in 0..sz_b {
+            hp.write(bits(src_b.next()));
+            hp = hp.add(1);
+        }
+        heap.release_halloc_tail(end, hp);
+        node.write((arity as u64) << 6);
+        boxed(node)
     }
 }
 
@@ -229,7 +285,7 @@ impl HamtCursor {
 // Port of erts/emulator/beam/erl_map.c:1467-1476 (HashmapMergePStackType), OTP-29.1.1.
 #[derive(Clone, Copy)]
 #[repr(C)]
-pub(crate) struct HashmapMergeFrame {
+pub struct HashmapMergeFrame {
     nodes: [MaybeUninit<Term>; 2],
     pub(crate) src_a: HamtCursor,
     pub(crate) src_b: HamtCursor,
@@ -309,15 +365,38 @@ impl HashmapMergeFrame {
         }
     }
 
-    /// Borrow the initialized prefix copied into a newly allocated HAMT node.
+    /// Allocate the mixed node and copy the initialized child words once.
+    // Port of erts/emulator/beam/erl_map.c:1779-1794 (hashmap_merge), OTP-29.1.1.
     #[inline(always)]
-    pub(crate) fn children(&self) -> &[u64] {
-        // SAFETY: ix counts the slots written by append_child and is bounded by the bitmap.
+    pub(crate) fn alloc_node<H: HeapAlloc + ?Sized>(
+        &self,
+        level: usize,
+        size: usize,
+        heap: &mut H,
+    ) -> Term {
+        use crate::merge::{HALLOC_EXTRA, HEAD_ARRAY, HEAD_BITMAP, NODE_BITMAP};
+
+        let (abm, bbm) = self.bitmaps();
+        let bitmap = (abm | bbm) as u16;
+        // SAFETY: merge_nodes initializes ix and appends exactly ix children in bitmap order.
+        // HAllocX reserves a disjoint destination with room for its header, optional size,
+        // and all ix children, without moving the process heap.
         unsafe {
-            std::slice::from_raw_parts(
-                self.children.as_ptr().cast::<u64>(),
-                self.ix.assume_init() as usize,
-            )
+            let count = self.ix.assume_init() as usize;
+            debug_assert_eq!(count, bitmap.count_ones() as usize);
+            let (node, children) = if level == 0 {
+                let node = heap.alloc_halloc_with_extra(2 + count, HALLOC_EXTRA);
+                let header_type = if count == 16 { HEAD_ARRAY } else { HEAD_BITMAP };
+                node.write(crate::header(header_type, bitmap));
+                node.add(1).write(size as u64);
+                (node, node.add(2))
+            } else {
+                let node = heap.alloc_halloc_with_extra(1 + count, HALLOC_EXTRA);
+                node.write(crate::header(NODE_BITMAP, bitmap));
+                (node, node.add(1))
+            };
+            std::ptr::copy_nonoverlapping(self.children.as_ptr().cast::<u64>(), children, count);
+            boxed(node)
         }
     }
 }

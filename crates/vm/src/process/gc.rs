@@ -10,20 +10,18 @@ use super::*;
 // Port of erts/emulator/beam/erl_process.c:10415-10418 and 9558 (`scheduler_gc_proc`),
 // OTP-29.1.1.
 #[inline]
-pub(super) fn collect_on_schedule_in(process: &mut Process, reds: &mut i32) -> bool {
+pub(super) fn collect_on_schedule_in(c_p: &mut CP<'_>, reds: &mut i32) -> bool {
+    use crate::proc_create::raw;
     use arinsal_term::pflags::{F_DELAY_GC, F_DIRTY_MAJOR_GC, F_DIRTY_MINOR_GC, F_DISABLE_GC};
     // A trapping BIF can leave dirty collection pending while it disables GC.
-    let heap = &process.heap;
-    if !heap.is_gc_desired_internal(heap.abi.htop, heap.abi.stop, 0)
-        || heap.has_flag(F_DELAY_GC | F_DISABLE_GC)
-    {
+    if !raw::is_gc_desired(c_p) || raw::process_flags(c_p) & (F_DELAY_GC | F_DISABLE_GC) != 0 {
         return false;
     }
-    *reds -= process.scheduler_gc_proc(*reds);
+    *reds -= raw::scheduler_gc_proc(c_p.as_ptr(), *reds);
     // `calls += cost; reds -= cost; if (reds <= 0) goto sched_out_proc;` and
     // `if (p->flags & (F_DIRTY_MAJOR_GC|F_DIRTY_MINOR_GC)) goto sched_out_proc;`: a delayed
     // collection leaves at once, before the process runs an instruction on this scheduler.
-    *reds <= 0 || process.heap.has_flag(F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC)
+    *reds <= 0 || raw::process_flags(c_p) & (F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC) != 0
 }
 
 impl Process {
@@ -62,20 +60,6 @@ impl Process {
         true
     }
 
-    /// Collect from the switched-out process and return the normal scheduler's debit.
-    // Port of erts/emulator/beam/erl_process.c:9558 (scheduler_gc_proc), OTP-29.1.1.
-    pub(crate) fn scheduler_gc_proc(&mut self, reds_left: i32) -> i32 {
-        let fcalls = if crate::trace::saves_calls(self) {
-            reds_left - CONTEXT_REDS
-        } else {
-            reds_left
-        };
-        let live = switched_out_live(self);
-        self.with_arg_reg_roots(live, |process, roots| {
-            process.garbage_collect_nobump(roots, 0, fcalls)
-        })
-    }
-
     /// Emit a `garbage_collection` trace event with the GC info list and `{wordsize, Size}`.
     /// Port of erts/emulator/beam/erl_trace.c:1439 (`trace_gc`), OTP-29.1.1.
     pub(super) fn trace_gc(&mut self, pid: arinsal_sched::Pid, tag: &str, size: usize) {
@@ -110,7 +94,7 @@ impl Process {
         extra: &mut [Term],
         min_free: usize,
     ) -> arinsal_term::GcStats {
-        self.fetch_outer_queue_for_gc();
+        crate::proc_create::raw::fetch_outer_queue_for_gc(self);
         self.collect_arg_reg_with_fcalls(live_x, extra, min_free, self.heap.abi.fcalls)
     }
 
@@ -143,13 +127,13 @@ impl Process {
         extra: &mut [Term],
         min_free: usize,
     ) -> arinsal_term::GcStats {
-        self.fetch_outer_queue_for_gc();
+        crate::proc_create::raw::fetch_outer_queue_for_gc(self);
         self.garbage_collect(live_hf_end, objv, extra, min_free, self.heap.abi.fcalls)
     }
 
     /// `garbage_collect` with the reduction budget supplied by its caller.
     // Port of erts/emulator/beam/erl_gc.c:763 (garbage_collect), OTP-29.1.1.
-    fn garbage_collect(
+    pub(crate) fn garbage_collect(
         &mut self,
         live_hf_end: usize,
         objv: &mut [Term],
@@ -175,7 +159,7 @@ impl Process {
         need: usize,
         fcalls: i32,
     ) -> i32 {
-        self.fetch_outer_queue_for_gc();
+        crate::proc_create::raw::fetch_outer_queue_for_gc(self);
         let stats = self.garbage_collect(
             arinsal_term::raw::INVALID_HFRAG_PTR,
             objv,
@@ -189,7 +173,7 @@ impl Process {
     /// Shrink the heap to the live data of `x[..live_x]` and the mailbox.
     // Port of erts/emulator/beam/erl_gc.c:1004 (garbage_collect_hibernate), OTP-29.1.1.
     pub(crate) fn garbage_collect_hibernate(&mut self, live_x: usize) -> arinsal_term::GcStats {
-        self.fetch_outer_queue_for_gc();
+        crate::proc_create::raw::fetch_outer_queue_for_gc(self);
         let stats = self.with_arg_reg_roots(live_x, |process, roots| {
             process.collect_roots(
                 arinsal_term::raw::INVALID_HFRAG_PTR,
@@ -202,23 +186,5 @@ impl Process {
         });
         self.set_hibernated(true);
         stats
-    }
-
-    /// Fetch the outer signal queue before an on-heap collection: messages a sender
-    /// installed on this heap while the process was not running are queued there and must
-    /// be roots, and an attached message the fetch puts on the message queue is moved onto
-    /// the heap by the collection (`move_msgs_to_heap`). The fetch is `erts_proc_sig_fetch`,
-    /// the same as a receive's: an outer queue of ordinary messages joins the message queue
-    /// when the middle queue is empty and receive tracing is off, otherwise the middle queue;
-    /// no signal is handled.
-    // Port of erts/emulator/beam/erl_gc.c:967-976 / 987-990 (erts_garbage_collect_nobump,
-    // erts_garbage_collect: erts_proc_sig_fetch when `FS_ON_HEAP_MSGQ`) and
-    // erl_proc_sig_queue.h:1997 / .c:1332 (erts_proc_sig_fetch, erts_proc_sig_fetch__),
-    // OTP-29.1.1.
-    pub(super) fn fetch_outer_queue_for_gc(&mut self) {
-        if !self.gc_must_fetch_signals() {
-            return;
-        }
-        self.probe_fetch_signals();
     }
 }

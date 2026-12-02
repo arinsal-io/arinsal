@@ -1,6 +1,7 @@
 //! Iterative comparison and object sizing.
 use crate::FunRef;
 use crate::identity::node_order;
+use crate::raw::estack::{ErtsEStack, read_size_word};
 use crate::stack::{EStack, WStack};
 use crate::{
     ARITY, BIN_REF, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, FLOAT, FUN, HEAP_BITS, Identity,
@@ -8,8 +9,7 @@ use crate::{
 };
 use smallvec::SmallVec;
 use std::cmp::Ordering;
-
-const SIZE_WSTACK_INLINE: usize = 16;
+use std::mem::MaybeUninit;
 
 /// Add two small integers, preserving their tag and detecting 60-bit overflow.
 #[inline]
@@ -455,186 +455,150 @@ pub fn size_object_litopt(root: Term, literals: &crate::LiteralAreas) -> usize {
 /// contribute nothing when `litopt` is set.
 /// Port of erts/emulator/beam/copy.c:88 (`size_object_x`), OTP-29.1.1.
 pub(crate) fn size_object_x(mut obj: Term, litopt: Option<&crate::LiteralAreas>) -> usize {
-    // Port of copy.c:98-100: `size_object_x` snapshots the literal range before walking.
-    let (literal_start, literal_end) = litopt.map_or((0, 0), |_| crate::literal::literal_area());
-    let literal_size = literal_end - literal_start;
-    // `DECLARE_ESTACK` starts at DEF_ESTACK_SIZE (global.h:322).
-    let mut stack = WStack::new();
     let mut sum = 0usize;
-    // SAFETY: `obj` and every child pushed below are live terms owned by the caller.
-    // Each raw read is the word `size_object_x` reads for that primary tag or header.
-    unsafe {
-        loop {
-            match obj.0 & 3 {
-                1 => {
-                    let ptr = obj.raw_ptr();
-                    if litopt.is_some_and(|areas| {
-                        let address = ptr as usize;
-                        address.wrapping_sub(literal_start) < literal_size
-                            && !areas.in_purge_area(address)
-                    }) {
-                        pop_size(&mut stack, &mut obj);
-                        if obj.0 == u64::MAX {
-                            return sum;
-                        }
-                        continue;
-                    }
-                    sum += 2;
-                    let head = Term(*ptr);
-                    if !head.is_immed() {
-                        stack.push(head.0);
-                    }
-                    obj = Term(*ptr.add(1));
+    // DECLARE_ESTACK uses DEF_ESTACK_SIZE (global.h:322).
+    let mut default = [MaybeUninit::uninit(); 16];
+    let mut stack = ErtsEStack::new(&mut default);
+
+    'walk: loop {
+        'pop_next: {
+            if obj.0 & 1 == 0 {
+                if obj.0 & 2 == 0 {
+                    size_object_bad_tag(obj);
                 }
-                2 => {
-                    let ptr = obj.raw_ptr();
-                    if litopt.is_some_and(|areas| {
-                        let address = ptr as usize;
-                        address.wrapping_sub(literal_start) < literal_size
-                            && !areas.in_purge_area(address)
-                    }) {
-                        pop_size(&mut stack, &mut obj);
-                        if obj.0 == u64::MAX {
-                            return sum;
+                let mut ptr = (obj.0 & !7) as *const u64;
+                if litopt.is_some_and(|areas| {
+                    let address = ptr as usize;
+                    crate::literal::is_literal_address(address) && !areas.in_purge_area(address)
+                }) {
+                    break 'pop_next;
+                }
+                let hdr = read_size_word(ptr);
+                debug_assert_eq!(hdr & 3, 0);
+                match hdr & 63 {
+                    crate::ARITY | crate::RECORD => {
+                        let mut arity = (hdr >> 6) as usize;
+                        debug_assert!(arity > 0 || hdr & 63 != crate::RECORD);
+                        // Empty tuple is the global literal and adds no words (copy.c:130).
+                        if arity == 0 {
+                            debug_assert!(litopt.is_none() && obj == crate::global_empty_tuple());
+                            break 'pop_next;
                         }
-                        continue;
+                        sum += arity + 1;
+                        while arity > 1 {
+                            arity -= 1;
+                            ptr = ptr.wrapping_add(1);
+                            obj = Term(read_size_word(ptr));
+                            if !obj.is_immed() {
+                                stack.push(obj);
+                            }
+                        }
+                        obj = Term(read_size_word(ptr.wrapping_add(1)));
                     }
-                    let hdr = *ptr;
-                    match hdr & 63 {
-                        crate::ARITY | crate::RECORD => {
-                            let arity = (hdr >> 6) as usize;
-                            // Empty tuple is the global literal and adds no words (copy.c:130).
-                            if arity == 0 {
-                                pop_size(&mut stack, &mut obj);
-                                if obj.0 == u64::MAX {
-                                    return sum;
-                                }
-                                continue;
-                            }
-                            sum += arity + 1;
-                            for i in 1..arity {
-                                let child = Term(*ptr.add(i));
-                                if !child.is_immed() {
-                                    stack.push(child.0);
-                                }
-                            }
-                            obj = Term(*ptr.add(arity));
-                        }
-                        crate::FUN => {
-                            // ERL_FUN_SIZE is 2 (thing word + entry); env is the flexible tail.
-                            let nfree = ((hdr >> 16) & 255) as usize;
-                            sum += 2 + nfree;
-                            if nfree == 0 {
-                                pop_size(&mut stack, &mut obj);
-                                if obj.0 == u64::MAX {
-                                    return sum;
-                                }
-                                continue;
-                            }
-                            for i in 1..nfree {
-                                let env = Term(*ptr.add(2 + i));
-                                if !env.is_immed() {
-                                    stack.push(env.0);
-                                }
-                            }
-                            obj = Term(*ptr.add(2));
-                        }
-                        crate::MAP => match (hdr >> 6) & 3 {
-                            0 => {
-                                let n = (*ptr.add(1) as usize) + 1;
-                                sum += n + 2;
-                                let mut child = ptr.add(2);
-                                for _ in 0..n {
-                                    let term = Term(*child);
-                                    child = child.add(1);
-                                    if !term.is_immed() {
-                                        stack.push(term.0);
-                                    }
-                                }
-                                pop_size(&mut stack, &mut obj);
-                                if obj.0 == u64::MAX {
-                                    return sum;
-                                }
-                            }
-                            1..=3 => {
-                                let sz = ((hdr >> 16) as u16).count_ones() as usize;
-                                let hdr_arity = if (hdr >> 6) & 3 == 1 {
-                                    0
-                                } else {
-                                    ((hdr >> 8) & 0xff) as usize
-                                };
-                                sum += 1 + sz + hdr_arity;
-                                if sz == 0 {
-                                    pop_size(&mut stack, &mut obj);
-                                    if obj.0 == u64::MAX {
-                                        return sum;
-                                    }
-                                    continue;
-                                }
-                                let head = ptr.add(1 + hdr_arity);
-                                let mut left = sz;
-                                while left > 1 {
-                                    left -= 1;
-                                    let term = Term(*head.add(left));
-                                    if !term.is_immed() {
-                                        stack.push(term.0);
-                                    }
-                                }
-                                obj = Term(*head);
-                            }
-                            _ => unreachable!(),
-                        },
-                        crate::SUB_BITS => {
-                            let orig = Term(*ptr.add(4));
-                            let underlying = *orig.raw_ptr();
-                            if underlying == (2 << 6) | crate::BIN_REF {
-                                // Sub-bits and its BinRef are one unit (copy.c:224-230).
-                                sum += 8;
-                            } else {
-                                // Match context over a heap bitstring: the copy is a
-                                // heap bitstring of the window, not the context (copy.c:233-238).
-                                let bits =
-                                    (*ptr.add(3) as usize).wrapping_sub(*ptr.add(2) as usize);
-                                sum += heap_bits_words(bits);
-                            }
-                            pop_size(&mut stack, &mut obj);
-                            if obj.0 == u64::MAX {
-                                return sum;
+                    crate::FUN => {
+                        // ERL_FUN_SIZE is 2 (thing word + entry); env is the flexible tail.
+                        let nfree = ((hdr >> 16) & 255) as usize;
+                        sum += 2 + nfree;
+                        let env = ptr.wrapping_add(2);
+                        for i in 1..nfree {
+                            obj = Term(read_size_word(env.wrapping_add(i)));
+                            if !obj.is_immed() {
+                                stack.push(obj);
                             }
                         }
-                        _ => {
-                            sum += ((hdr >> 6) as usize) + 1;
-                            pop_size(&mut stack, &mut obj);
-                            if obj.0 == u64::MAX {
-                                return sum;
-                            }
+                        if nfree > 0 {
+                            obj = Term(read_size_word(env));
+                        } else {
+                            break 'pop_next;
                         }
+                    }
+                    crate::MAP => match (hdr >> 6) & 3 {
+                        0 => {
+                            let n = read_size_word(ptr.wrapping_add(1)) as usize + 1;
+                            sum += n + 2;
+                            ptr = ptr.wrapping_add(2);
+                            for _ in 0..n {
+                                obj = Term(read_size_word(ptr));
+                                ptr = ptr.wrapping_add(1);
+                                if !obj.is_immed() {
+                                    stack.push(obj);
+                                }
+                            }
+                            break 'pop_next;
+                        }
+                        1..=3 => {
+                            let mut sz = ((hdr >> 16) as u16).count_ones() as usize;
+                            let hdr_arity = ((hdr >> 8) & 0xff) as usize;
+                            sum += 1 + sz + hdr_arity;
+                            let head = ptr.wrapping_add(1 + hdr_arity);
+                            if sz == 0 {
+                                break 'pop_next;
+                            }
+                            while sz > 1 {
+                                sz -= 1;
+                                obj = Term(read_size_word(head.wrapping_add(sz)));
+                                if !obj.is_immed() {
+                                    stack.push(obj);
+                                }
+                            }
+                            obj = Term(read_size_word(head));
+                        }
+                        _ => unreachable!(),
+                    },
+                    crate::SUB_BITS => {
+                        let orig = read_size_word(ptr.wrapping_add(4));
+                        let underlying = (orig & !7) as *const u64;
+                        if read_size_word(underlying) == (2 << 6) | crate::BIN_REF {
+                            // Sub-bits and its BinRef are one unit (copy.c:224-230).
+                            sum += 8;
+                        } else {
+                            // Match context over a heap bitstring: the copy is a
+                            // heap bitstring of the window, not the context (copy.c:233-238).
+                            debug_assert!(crate::is_match_context(obj));
+                            let end = read_size_word(ptr.wrapping_add(3)) as usize;
+                            let start = read_size_word(ptr.wrapping_add(2)) as usize;
+                            sum += heap_bits_words(end - start);
+                        }
+                        break 'pop_next;
+                    }
+                    _ => {
+                        sum += ((hdr >> 6) as usize) + 1;
+                        break 'pop_next;
                     }
                 }
-                3 => {
-                    pop_size(&mut stack, &mut obj);
-                    if obj.0 == u64::MAX {
-                        return sum;
-                    }
+            } else if obj.0 & 2 != 0 {
+                break 'pop_next;
+            } else {
+                let ptr = (obj.0 & !7) as *const u64;
+                if litopt.is_some_and(|areas| {
+                    let address = ptr as usize;
+                    crate::literal::is_literal_address(address) && !areas.in_purge_area(address)
+                }) {
+                    break 'pop_next;
                 }
-                _ => {
-                    debug_assert!(false, "size_object: bad tag {:#x}", obj.0);
-                    pop_size(&mut stack, &mut obj);
-                    if obj.0 == u64::MAX {
-                        return sum;
-                    }
+                sum += 2;
+                obj = Term(read_size_word(ptr));
+                if !obj.is_immed() {
+                    stack.push(obj);
                 }
+                obj = Term(read_size_word(ptr.wrapping_add(1)));
             }
+            continue 'walk;
         }
+        if stack.is_empty() {
+            return sum;
+        }
+        obj = stack.pop();
     }
 }
 
-#[inline]
-fn pop_size(stack: &mut WStack<u64, SIZE_WSTACK_INLINE>, obj: &mut Term) {
-    match stack.pop() {
-        Some(next) => *obj = Term(next),
-        None => *obj = Term(u64::MAX),
-    }
+#[cold]
+#[inline(never)]
+fn size_object_bad_tag(obj: Term) -> ! {
+    crate::erl_init::erts_exit(
+        crate::erl_init::ExitMode::Abort,
+        &format!("size_object: bad tag for {:#x}", obj.0),
+    )
 }
 
 #[inline]
@@ -642,6 +606,61 @@ fn heap_bits_words(num_bits: usize) -> usize {
     // Port of erl_bits.h:156-161 (`heap_bits_size`).
     let nbytes = num_bits.div_ceil(8);
     2 + nbytes.div_ceil(8)
+}
+
+#[cfg(test)]
+#[test]
+fn size_object_estack_growth_matches_erts() {
+    use crate::{TermBuilder, VecHeap};
+    use std::io::ErrorKind;
+    use std::process::Command;
+
+    let output = match Command::new("timeout")
+        .args([
+            "30",
+            "erl",
+            "+S",
+            "1:1",
+            "-noshell",
+            "-eval",
+            r#"Leaf = [{7}|{8}], lists:foreach(fun(N) ->
+                io:format("~B~n", [erts_debug:flat_size(erlang:make_tuple(N, Leaf))])
+            end, [0, 1, 17, 18, 257, 258]), halt()."#,
+        ])
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            eprintln!("skipping: timeout unavailable");
+            return;
+        }
+        Err(error) => panic!("could not run reference erl: {error}"),
+    };
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    arinsal_alloc::typed::configure(1, 0).unwrap();
+    crate::init_global_literals();
+    let mut source = VecHeap::new();
+    let mut builder = TermBuilder::new(&mut source);
+    let head = builder.tuple(&[Term::small(7).unwrap()]).unwrap();
+    let tail = builder.tuple(&[Term::small(8).unwrap()]).unwrap();
+    let leaf = builder.cons(head, tail);
+
+    let mut sizes = std::str::from_utf8(&output.stdout).unwrap().lines();
+    for width in [0, 1, 17, 18, 257, 258] {
+        let term = builder.tuple(&vec![leaf; width]).unwrap();
+        let expected = sizes.next().unwrap().parse::<usize>().unwrap();
+        similar_asserts::assert_eq!(size_object(term), expected, "tuple width {width}");
+
+        let mut destination = VecHeap::new();
+        let copy = crate::copy_term(term, &mut destination).unwrap();
+        assert!(exact_eq(term, copy), "tuple width {width}");
+        similar_asserts::assert_eq!(destination.used_words(), expected, "tuple width {width}");
+    }
+    assert!(sizes.next().is_none());
 }
 
 /// `erts_debug:size_shared/1`: words with sharing preserved, ignoring every literal.

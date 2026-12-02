@@ -64,13 +64,23 @@ impl Process {
     /// schedule-in and `copy_out_registers` saves back at schedule-out.
     #[inline]
     pub fn arg_reg(&self) -> &[Term] {
-        raw::arg_reg(&self.heap.abi)
+        raw::arg_reg(
+            self.heap.abi.arity,
+            self.heap.abi.max_arg_reg,
+            self.heap.abi.arg_reg,
+            &self.heap.abi.def_arg_reg,
+        )
     }
 
     /// `c_p->arg_reg[0..c_p->arity]`, mutably.
     #[inline]
     pub fn arg_reg_mut(&mut self) -> &mut [Term] {
-        raw::arg_reg_mut(&mut self.heap.abi)
+        raw::arg_reg_mut(
+            self.heap.abi.arity,
+            self.heap.abi.max_arg_reg,
+            &mut self.heap.abi.arg_reg,
+            &mut self.heap.abi.def_arg_reg,
+        )
     }
 
     /// `c_p->arity = arity` with room for `arity` saved registers: the `arity > max_arg_reg`
@@ -81,7 +91,12 @@ impl Process {
     pub fn set_arity_arg_reg(&mut self, arity: usize) {
         let arity = u8::try_from(arity).expect("arity fits c_p->arity");
         if arity > self.heap.abi.max_arg_reg {
-            raw::arg_reg_grow(&mut self.heap.abi, arity);
+            raw::arg_reg_grow(
+                &mut self.heap.abi.max_arg_reg,
+                &mut self.heap.abi.arg_reg,
+                &mut self.heap.abi.def_arg_reg,
+                arity,
+            );
         }
         self.heap.abi.arity = arity;
     }
@@ -91,12 +106,13 @@ impl Process {
     // Port of erts/emulator/beam/beam_common.c:306-334 (copy_out_registers), OTP-29.1.1.
     #[inline]
     pub fn copy_out_registers(&mut self, reg: &[Term]) {
-        let arity = self.heap.abi.arity;
-        if arity > self.heap.abi.max_arg_reg {
-            raw::arg_reg_grow(&mut self.heap.abi, arity);
-        }
-        let arity = usize::from(arity);
-        raw::arg_reg_mut(&mut self.heap.abi).copy_from_slice(&reg[..arity]);
+        raw::copy_out_registers(
+            self.heap.abi.arity,
+            &mut self.heap.abi.max_arg_reg,
+            &mut self.heap.abi.arg_reg,
+            &mut self.heap.abi.def_arg_reg,
+            reg,
+        );
     }
 
     /// `erts_hibernate`'s memory saving: with `arity` registers fitting `def_arg_reg`, an
@@ -105,7 +121,11 @@ impl Process {
     #[inline]
     pub(crate) fn hibernate_shrink_arg_reg(&mut self, arity: usize) {
         if arity <= DEF_ARG_REG {
-            raw::arg_reg_free(&mut self.heap.abi);
+            raw::arg_reg_free(
+                &mut self.heap.abi.max_arg_reg,
+                &mut self.heap.abi.arg_reg,
+                &mut self.heap.abi.def_arg_reg,
+            );
         }
     }
 
@@ -113,8 +133,13 @@ impl Process {
     // Port of erts/emulator/beam/beam_common.c:336-345 (copy_in_registers), OTP-29.1.1.
     #[inline]
     pub fn copy_in_registers(&self, reg: &mut [Term]) {
-        let saved = self.arg_reg();
-        reg[..saved.len()].copy_from_slice(saved);
+        raw::copy_in_registers(
+            self.heap.abi.arity,
+            self.heap.abi.max_arg_reg,
+            self.heap.abi.arg_reg,
+            &self.heap.abi.def_arg_reg,
+            reg,
+        );
     }
 
     /// Bytes `erts_process_memory` adds for the saved registers: `arity` words, only when
@@ -933,13 +958,6 @@ impl Process {
     pub(crate) fn set_trap_exit(&mut self, on: bool) {
         self.heap.set_flag(arinsal_term::pflags::F_TRAP_EXIT, on);
     }
-    /// `c_p->flags & F_DELAY_GC`: set from `loop_rec` until `remove_message` or the wait,
-    /// while x0 may refer to a queued message whose data is still in its heap fragment.
-    // Port of erts/emulator/beam/erl_process.h:1643, 1728-1736 (F_DELAY_GC), OTP-29.1.1.
-    #[inline(always)]
-    pub(crate) fn delay_gc(&self) -> bool {
-        self.heap.has_flag(arinsal_term::pflags::F_DELAY_GC)
-    }
     /// `c_p->scheduler_data != NULL`: this process is scheduled in on a normal scheduler, a
     /// managed thread (its table lookups need no thread-progress delay).
     #[inline(always)]
@@ -970,9 +988,10 @@ impl Process {
         self.heap
             .set_flag(arinsal_term::pflags::F_HIBERNATE_SCHED, on);
     }
-    /// Returns the BeamAsm ABI prefix for direct native entry and runtime hooks.
-    pub fn native_header(&mut self) -> &mut ProcessHeader {
-        &mut self.heap.abi
+    /// The `Process *` address passed to native runtime functions.
+    #[inline(always)]
+    pub fn native_header(&mut self) -> *mut ProcessHeader {
+        std::ptr::from_mut(self).cast()
     }
 
     /// Push a native return address onto the Erlang stack. Like any CP push in erts
@@ -1016,15 +1035,6 @@ impl Process {
         self.heap.abi.i = std::ptr::null();
         self.heap.abi.arity = 0;
         self.heap.abi.current = std::ptr::null();
-    }
-
-    /// Records the live X register count a native continuation resumes with.
-    // Port of erts/emulator/beam/erl_process.h (`Process.arity`), OTP-29.1.1: the producer of
-    // a saved register file states how many registers are live, and every reader of a
-    // switched-out process takes that count.
-    pub(crate) fn set_native_resume_arity(&mut self, live: u8) {
-        self.heap.abi.arity = live;
-        self.native_arity_set = true;
     }
 
     /// Live X register count of a switched-out process (`c_p->arity`), bounded by the
@@ -1073,19 +1083,9 @@ impl Process {
     pub(crate) fn set_native_pc(&mut self, pc: Option<usize>) {
         self.heap.abi.i = pc.unwrap_or(0) as *const std::ffi::c_void;
     }
-    /// Whether a yielded exit waits (ERTS_CONTINUE_EXIT_DIST_PEND_SPAWN_MONITORS suspends the
-    /// process) rather than yields with reductions used up: the phase in `p->u.terminate`.
-    #[inline(always)]
-    pub(crate) fn has_exit_cont(&self) -> bool {
-        self.exit_cont.is_some()
-    }
     #[inline(always)]
     pub(crate) fn set_exit_cont(&mut self, state: Option<raw::ContinueExitTrap>) {
         self.exit_cont = state;
-    }
-    #[inline(always)]
-    pub(crate) fn take_exit_cont(&mut self) -> Option<raw::ContinueExitTrap> {
-        self.exit_cont.take()
     }
     #[inline(always)]
     pub(crate) fn signal_probe(
@@ -1119,27 +1119,6 @@ impl Process {
     ) -> arinsal_sched::SigCont<'_, arinsal_sched::Event<crate::process::Message>> {
         arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.inbox.cont_token)
     }
-    /// `erts_proc_sig_fetch` of the outer queue through the signal probe, without a run context
-    /// or a local process-info flush): onto the message queue or the middle queue.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.h:1997 (erts_proc_sig_fetch), OTP-29.1.1.
-    #[inline(always)]
-    pub(crate) fn probe_fetch_signals(&mut self) {
-        let Some(probe) = self.signal_probe.as_ref() else {
-            return;
-        };
-        let Some(scheduler) = self.runtime.scheduler_if_started() else {
-            return;
-        };
-        let spliced = probe.fetch_signals(
-            scheduler,
-            &mut arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.inbox.cont_token),
-            &mut self.inbox.entries,
-            |flags| crate::trace::is_traced_word(flags, crate::trace::RECEIVE),
-        );
-        if spliced {
-            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
-        }
-    }
     /// The receive helper's `erts_proc_sig_queue_lock` + `erts_proc_sig_fetch` into the empty
     /// middle queue. `true` when nothing is queued: the msgq lock stays held for the wait
     /// instruction.
@@ -1159,23 +1138,14 @@ impl Process {
             |flags| crate::trace::is_traced_word(flags, crate::trace::RECEIVE),
         );
         if spliced {
-            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
+            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
+                &mut self.psd,
+                &mut self.inbox,
+                self.runtime,
+                self.heap.abi.self_pid,
+            );
         }
         locked
-    }
-    /// `erts_proc_sig_fetch` on the running process: the outer queue goes onto the message queue
-    /// or the middle queue.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.h:1997 (erts_proc_sig_fetch), OTP-29.1.1.
-    #[inline(always)]
-    pub(crate) fn fetch_signals(&mut self, ctx: &mut arinsal_sched::RunCtx<'_, Process>) {
-        let spliced = ctx.fetch_signals(
-            &mut arinsal_sched::SigCont::new(&mut self.heap.abi.sig_qs, &mut self.inbox.cont_token),
-            &mut self.inbox.entries,
-            |flags| crate::trace::is_traced_word(flags, crate::trace::RECEIVE),
-        );
-        if spliced {
-            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
-        }
     }
     /// Group leader, or `fallback` when spawn did not record one (`p->group_leader`).
     pub(crate) fn group_leader_pid(&self, fallback: arinsal_sched::Pid) -> arinsal_sched::Pid {

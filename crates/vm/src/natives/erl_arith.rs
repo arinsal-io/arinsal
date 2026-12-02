@@ -4,9 +4,11 @@
 //! OTP-29.1.1. Each body uses `(c_p, reg, I)` and allocates through the active process heap.
 
 use super::bif::bif_ret;
+use arinsal_arith::big;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
-use arinsal_term::{Term, TermBuilder, global_atoms};
+use arinsal_term::raw::Cons;
+use arinsal_term::{Term, atoms};
 
 fn arith_freason(error: arinsal_arith::ArithError) -> u64 {
     match error {
@@ -130,151 +132,108 @@ pub(crate) extern "C" fn integer_to_list_2(c_p: *mut ProcessHeader, reg: *mut u6
     integer_to_list(c_p, i, result)
 }
 
-fn status(name: &'static str) -> Result<Term, u64> {
-    global_atoms()
-        .intern(name)
-        .map(Term::atom)
-        .map_err(|_| arinsal_term::exc::EXC_SYSTEM_LIMIT)
-}
-
-fn valid_base(term: Term) -> Option<u32> {
-    let base = term.as_small()?;
-    (2..=36).contains(&base).then_some(base as u32)
-}
-
-fn digit(value: i64, base: u32) -> Option<u32> {
-    let value = u8::try_from(value).ok()?;
-    arinsal_arith::big::c2int_is_valid_char(value, base as usize)
-        .then(|| u32::from(arinsal_arith::big::c2int_digit_from_base(value)))
-}
-
-fn tuple_result(process: &mut crate::Process, value: Term, rest: Term) -> Result<Term, u64> {
-    let mut heap = ProcessHeapHandle(&mut process.heap);
-    TermBuilder::new(&mut heap)
-        .tuple(&[value, rest])
-        .map_err(|_| arinsal_term::exc::EXC_SYSTEM_LIMIT)
-}
-
 /// `erts_internal:list_to_integer/2`.
-// Port of erts/emulator/beam/big.c (erts_internal_list_to_integer_2), OTP-29.1.1.
-pub(crate) extern "C" fn list_to_integer_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+// Port of erts/emulator/beam/big.c:4258 (erts_internal_list_to_integer_2), OTP-29.1.1.
+pub(crate) extern "C" fn list_to_integer_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let [cursor, base_term] = crate::bif_table::bif_args::<2>(reg);
-    let result = if cursor == Term::NIL {
-        status("no_integer")
-    } else if arinsal_term::raw::Cons::try_from(cursor).is_err() {
-        status("not_a_list")
-    } else if let Some(base) = valid_base(base_term) {
-        list_integer_result(process, cursor, base)
-    } else {
-        status("badarg")
+    let [mut list, base] = crate::bif_table::bif_args::<2>(reg);
+    if list == Term::NIL {
+        return Term::atom(atoms::NO_INTEGER).word();
+    }
+    let Ok(first) = Cons::try_from(list) else {
+        return Term::atom(atoms::NOT_A_LIST).word();
     };
-    match result {
-        Ok(value) => crate::native_hooks::raw(value),
-        Err(error) => finish(c_p, i, Err(error)),
+    let Some(base) = base.as_small() else {
+        return Term::atom(atoms::BADARG).word();
+    };
+    let base = base as usize;
+    if !(2..=36).contains(&base) {
+        return Term::atom(atoms::BADARG).word();
     }
-}
 
-fn list_integer_result(
-    process: &mut crate::Process,
-    mut cursor: Term,
-    base: u32,
-) -> Result<Term, u64> {
-    let (first, _) = arinsal_term::raw::Cons::try_from(cursor)
-        .map_err(|_| arinsal_term::exc::EXC_BADARG)?
-        .pair();
-    let negative = first.as_small() == Some(45);
-    if negative || first.as_small() == Some(43) {
-        cursor = arinsal_term::raw::Cons::try_from(cursor)
-            .map_err(|_| arinsal_term::exc::EXC_BADARG)?
-            .pair()
-            .1;
+    let (head, tail) = first.pair();
+    let negative = head == Term::make_small(i64::from(b'-'));
+    if negative || head == Term::make_small(i64::from(b'+')) {
+        list = tail;
     }
+
     let mut zeros = 0;
-    while let Ok(cons) = arinsal_term::raw::Cons::try_from(cursor) {
+    while let Ok(cons) = Cons::try_from(list) {
         let (head, tail) = cons.pair();
-        if head.as_small() != Some(48) {
+        let Some(ch) = head.as_small() else {
+            break;
+        };
+        let ch = ch as u8;
+        if ch != b'0' {
+            if !big::c2int_is_valid_char(ch, base) {
+                if zeros == 0 {
+                    return Term::atom(atoms::NO_INTEGER).word();
+                }
+                return process.heap.halloc_tuple2(Term::make_small(0), list).word();
+            }
             break;
         }
         zeros += 1;
-        cursor = tail;
+        list = tail;
     }
-    let limit = arinsal_arith::big::digits_per_small(base as usize).unwrap();
-    let mut value = 0_i64;
+    let Ok(mut cons) = Cons::try_from(list) else {
+        if zeros == 0 {
+            return Term::atom(atoms::NO_INTEGER).word();
+        }
+        return process.heap.halloc_tuple2(Term::make_small(0), list).word();
+    };
+
+    let limit = big::digits_per_small(base);
+    let mut value = 0_usize;
     let mut digits = 0;
     while digits <= limit {
-        let Ok(cons) = arinsal_term::raw::Cons::try_from(cursor) else {
-            break;
-        };
         let (head, tail) = cons.pair();
-        let Some(digit) = head.as_small().and_then(|number| digit(number, base)) else {
+        let Some(ch) = head.as_small() else {
             break;
         };
-        value = value * i64::from(base) + i64::from(digit);
+        let ch = ch as u8;
+        if !big::c2int_is_valid_char(ch, base) {
+            break;
+        }
+        value = value * base + usize::from(big::c2int_digit_from_base(ch));
         digits += 1;
-        cursor = tail;
+        list = tail;
+        let Ok(next) = Cons::try_from(list) else {
+            break;
+        };
+        cons = next;
     }
+    if digits == 0 {
+        return Term::atom(atoms::NO_INTEGER).word();
+    }
+
     if digits > limit {
-        return status("big");
+        return Term::atom(atoms::BIG).word();
     }
-    if digits == 0 && zeros == 0 {
-        return status("no_integer");
-    }
-    let integer =
-        Term::small(if negative { -value } else { value }).ok_or(arinsal_term::exc::EXC_BADARG)?;
-    tuple_result(process, integer, cursor)
+
+    let value = value as i64;
+    let integer = Term::make_small(if negative { -value } else { value });
+    process.heap.halloc_tuple2(integer, list).word()
 }
 
 /// `erts_internal:binary_to_integer/2`.
-// Port of erts/emulator/beam/big.c (erts_internal_binary_to_integer_2), OTP-29.1.1.
+// Port of erts/emulator/beam/big.c:4231 (erts_internal_binary_to_integer_2), OTP-29.1.1.
 pub(crate) extern "C" fn binary_to_integer_2(
-    c_p: *mut ProcessHeader,
+    _c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
-    let [input, base_term] = crate::bif_table::bif_args::<2>(reg);
-    let result = if let Some(base) = valid_base(base_term) {
-        parse_binary_integer(input, base)
-    } else {
-        status("badarg")
+    let [input, base] = crate::bif_table::bif_args::<2>(reg);
+    let Some(base) = base.as_small() else {
+        return Term::atom(atoms::BADARG).word();
     };
-    match result {
-        Ok(value) => crate::native_hooks::raw(value),
-        Err(error) => finish(c_p, i, Err(error)),
+    let base = base as usize;
+    if !(2..=36).contains(&base) {
+        return Term::atom(atoms::BADARG).word();
     }
-}
-
-fn parse_binary_integer(input: Term, base: u32) -> Result<Term, u64> {
-    let Some(view) = arinsal_term::raw::bif_arg_binary_ref(input) else {
-        return status("badarg");
-    };
-    if !view.bit_len().is_multiple_of(8) {
-        return status("badarg");
-    }
-    let len = view.bit_len() / 8;
-    let start = view.start_bit();
-    let bytes = if start.is_multiple_of(8) {
-        let start = start / 8;
-        &view.bytes()[start..start + len]
-    } else {
-        let mut aligned = vec![0; len];
-        for (index, byte) in aligned.iter_mut().enumerate() {
-            let bit = start + index * 8;
-            let first = view.bytes()[bit / 8];
-            let next = view.bytes().get(bit / 8 + 1).copied().unwrap_or(0);
-            *byte = (first << (bit % 8)) | (next >> (8 - bit % 8));
-        }
-        return parse_binary_digits(&aligned, base);
-    };
-    parse_binary_digits(bytes, base)
-}
-
-fn parse_binary_digits(bytes: &[u8], base: u32) -> Result<Term, u64> {
-    match arinsal_arith::big::chars_to_integer(bytes, base as usize) {
-        Ok(Some(value)) => Ok(Term::small(value).unwrap()),
-        Ok(None) => status("big"),
-        Err(_) => status("badarg"),
-    }
+    arinsal_term::erl_bits::with_aligned_bytes(input, |bytes| big::chars_to_integer(bytes, base))
+        .unwrap_or(Term::atom(atoms::BADARG))
+        .word()
 }

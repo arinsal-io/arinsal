@@ -9,6 +9,9 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod raw;
+use raw::RestartContext;
+
 use arinsal_etf::OwnedTerm as O;
 use arinsal_term::erl_bits::with_binary_bytes;
 use arinsal_term::erl_iolist::{IolistCopyWalk, IolistError, IolistSizeWalk};
@@ -1207,10 +1210,6 @@ impl Subject {
             Self::Binary { .. } => None,
         }
     }
-
-    fn empty() -> Self {
-        Self::Bytes(Vec::new())
-    }
 }
 
 // Port of erts/emulator/beam/erl_bif_re.c:1660-1687 (pin bitstring subjects), OTP-29.1.1.
@@ -1265,7 +1264,7 @@ fn subject_byte_at(state: &RunState, subject: Option<Term>, index: usize) -> Opt
 /// Port of erts/emulator/beam/erl_bif_re.c:1660-1680 (`RestartContext`), OTP-29.1.1. The
 /// compiled code, subject storage and PCRE2 match state are retained here; addresses are plain
 /// integers so the state can sit in a magic reference.
-pub struct RunState {
+struct RunState {
     code: usize,
     code_owner: Option<MagicBin>,
     capture_count: usize,
@@ -1422,41 +1421,6 @@ const PCRE2_ERROR_LOOP_LIMIT: i32 = -76;
 enum Step {
     Done(O),
     Yield,
-}
-
-// Keep the non-trapping RestartContext inline, as re_run does on the C stack.
-#[allow(clippy::large_enum_variant)]
-enum RunExecState {
-    Inline(RunState),
-    Trapped(Box<RunState>),
-}
-
-impl RunExecState {
-    fn as_ref(&self) -> &RunState {
-        match self {
-            Self::Inline(state) => state,
-            Self::Trapped(state) => state,
-        }
-    }
-
-    fn as_mut(&mut self) -> &mut RunState {
-        match self {
-            Self::Inline(state) => state,
-            Self::Trapped(state) => state,
-        }
-    }
-
-    // Port of erts/emulator/beam/erl_bif_re.c:1730-1743, OTP-29.1.1.
-    fn into_trap_state(self) -> Box<RunState> {
-        match self {
-            Self::Inline(state) => {
-                let mut trapped = Box::new(state);
-                trapped.rebind_restart();
-                trapped
-            }
-            Self::Trapped(state) => state,
-        }
-    }
 }
 
 /// Port of lib/stdlib/src/re.erl:1823-1906 (do_grun/loopexec), OTP-29.1.1, as a state machine
@@ -1624,8 +1588,8 @@ fn push_match(
 pub enum Progress {
     /// The finished result.
     Done(Term),
-    /// The loop budget ran out; resume with this state.
-    Yield(Box<RunState>),
+    /// The loop budget ran out; resume with this magic reference.
+    Yield(Term),
 }
 
 /// The result of preparing the `re:grun/3` continuation for a global run.
@@ -1749,7 +1713,7 @@ pub fn run_slice(
     heap: &mut ProcessHeapHandle<'_>,
     name: &str,
     args: &[Term],
-    state: Option<Box<RunState>>,
+    state: Option<Term>,
     loop_budget: i32,
 ) -> Result<(Progress, u64), TermError> {
     run_slice_inner(heap, name, args, state, loop_budget, None)
@@ -1762,7 +1726,7 @@ pub fn run_slice_or_global(
     heap: &mut ProcessHeapHandle<'_>,
     name: &str,
     args: &[Term],
-    state: Option<Box<RunState>>,
+    state: Option<Term>,
     loop_budget: i32,
     initial_options: Option<Options>,
 ) -> Result<RunDispatch, TermError> {
@@ -1784,59 +1748,67 @@ fn run_slice_inner(
     heap: &mut ProcessHeapHandle<'_>,
     name: &str,
     args: &[Term],
-    state: Option<Box<RunState>>,
+    state: Option<Term>,
     loop_budget: i32,
     initial_options: Option<Options>,
 ) -> Result<(Progress, u64), TermError> {
-    let compiled = if state.is_none() {
-        args.get(1)
-            .map(|pattern| magic_code(*pattern))
-            .transpose()?
-            .flatten()
-    } else {
-        None
+    if let Some(restart) = state {
+        // Port of erts/emulator/beam/erl_bif_re.c (re_match_trap), OTP-29.1.1.
+        return restart
+            .with_magic_payload_mut::<RestartContext, _>(|slot| {
+                let state = slot.0.as_mut().ok_or(TermError::BadArg)?;
+                let result = execute_slice(heap, state, args.first().copied(), loop_budget);
+                match result {
+                    Ok((None, loops)) => Ok((Progress::Yield(restart), loops)),
+                    result => {
+                        // cleanup_restart_context releases the PCRE2 state at completion.
+                        slot.0 = None;
+                        result.map(|(term, loops)| {
+                            (Progress::Done(term.expect("finished run")), loops)
+                        })
+                    }
+                }
+            })
+            .ok_or(TermError::BadArg)?;
+    }
+
+    let compiled = args
+        .get(1)
+        .map(|pattern| magic_code(*pattern))
+        .transpose()?
+        .flatten();
+    let parsed_options = match initial_options {
+        Some(options) => options,
+        None => parse_options_term(args.get(2).copied().unwrap_or(Term::NIL))?,
     };
-    let (owned, first, parsed_options, subject) = if state.is_some() {
-        // A trapped call continues from its restart state alone.
-        (Vec::new(), false, None, None)
-    } else {
-        let parsed_options = match initial_options {
-            Some(options) => options,
-            None => parse_options_term(args.get(2).copied().unwrap_or(Term::NIL))?,
-        };
-        let subject = match (compiled.is_some(), args.first()) {
-            (true, Some(term)) => prepared_subject(*term)?,
-            _ => None,
-        };
-        let first = match (name, args.len()) {
-            ("run", 2 | 3) => true,
-            ("internal_run", 4) => match term_atom_name(args[3]) {
-                Some("true") => true,
-                Some("false") => false,
-                _ => return Err(TermError::BadArg),
-            },
+    let subject = match (compiled.is_some(), args.first()) {
+        (true, Some(term)) => prepared_subject(*term)?,
+        _ => None,
+    };
+    let first = match (name, args.len()) {
+        ("run", 2 | 3) => true,
+        ("internal_run", 4) => match term_atom_name(args[3]) {
+            Some("true") => true,
+            Some("false") => false,
             _ => return Err(TermError::BadArg),
-        };
-        let owned = if compiled.is_some() {
-            if subject.is_some() {
-                Vec::new()
-            } else {
-                vec![
-                    to_owned(*args.first().ok_or(TermError::BadArg)?)
-                        .map_err(|_| TermError::BadArg)?,
-                ]
-            }
-        } else {
-            args.iter()
-                .map(|term| to_owned(*term).map_err(|_| TermError::BadArg))
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        (owned, first, Some(parsed_options), subject)
+        },
+        _ => return Err(TermError::BadArg),
     };
-    let (step, loops) = run_owned_slice(
+    let owned = if compiled.is_some() {
+        if subject.is_some() {
+            Vec::new()
+        } else {
+            vec![to_owned(*args.first().ok_or(TermError::BadArg)?).map_err(|_| TermError::BadArg)?]
+        }
+    } else {
+        args.iter()
+            .map(|term| to_owned(*term).map_err(|_| TermError::BadArg))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    run_owned_slice(
+        heap,
         &owned,
         first,
-        state,
         loop_budget,
         compiled,
         parsed_options,
@@ -1844,18 +1816,25 @@ fn run_slice_inner(
             prepared: subject,
             original: args.first().copied(),
         },
-    )?;
-    match step {
-        (Step::Done(result), state) => {
-            let value = match atom_name(&result) {
-                Some("match") => build_exec_return(state.as_ref(), args.first().copied(), heap)?,
-                Some("nomatch") => atom_term("nomatch")?,
-                _ => from_owned(&result, heap).map_err(|_| TermError::SystemLimit)?,
-            };
-            Ok((Progress::Done(value), loops))
-        }
-        (Step::Yield, state) => Ok((Progress::Yield(state.into_trap_state()), loops)),
-    }
+    )
+}
+
+fn execute_slice(
+    heap: &mut ProcessHeapHandle<'_>,
+    state: &mut RunState,
+    subject: Option<Term>,
+    budget: i32,
+) -> Result<(Option<Term>, u64), TermError> {
+    let mut loops = 0;
+    let Step::Done(result) = advance(state, subject, budget, &mut loops)? else {
+        return Ok((None, loops));
+    };
+    let term = match atom_name(&result) {
+        Some("match") => build_exec_return(state, subject, heap)?,
+        Some("nomatch") => atom_term("nomatch")?,
+        _ => from_owned(&result, heap).map_err(|_| TermError::SystemLimit)?,
+    };
+    Ok((Some(term), loops))
 }
 
 fn atom_term(name: &str) -> Result<Term, TermError> {
@@ -2070,155 +2049,142 @@ fn build_charlist<H: HeapAlloc + ?Sized>(text: &str, heap: &mut H) -> Result<Ter
 
 // Port of erts/emulator/beam/erl_bif_re.c:1495-1795 (re_run), OTP-29.1.1.
 fn run_owned_slice(
+    heap: &mut ProcessHeapHandle<'_>,
     args: &[O],
     first: bool,
-    state: Option<Box<RunState>>,
     loop_budget: i32,
     compiled_code: Option<CompiledCode>,
-    parsed_options: Option<Options>,
+    opts: Options,
     run_subject: RunSubject,
-) -> Result<((Step, RunExecState), u64), TermError> {
+) -> Result<(Progress, u64), TermError> {
     let RunSubject {
         prepared: prepared_subject,
         original: subject_term,
     } = run_subject;
-    let mut state = match state {
-        Some(state) => RunExecState::Trapped(state),
-        None => {
-            let opts = parsed_options.ok_or(TermError::BadArg)?;
-            if opts.export {
-                return Err(badopt_error());
-            }
-            let compiled = compiled_code.is_none()
-                && matches!(args.get(1), Some(O::Tuple(fields)) if fields.len() == 5);
-            let (code, capture_count, code_owner, unicode) = if let Some(compiled) = compiled_code {
-                if opts.unique_compile {
-                    return Err(TermError::BadArg);
-                }
-                let CompiledCode {
-                    code,
-                    capture_count,
-                    unicode,
-                    owner,
-                } = compiled;
-                let code_info = std::mem::ManuallyDrop::new(Code(code as *mut c_void));
-                if opts.newline != 0 && opts.newline != code_info.info(INFO_NEWLINE) {
-                    return Err(TermError::BadArg);
-                }
-                if opts.bsr != 0 && opts.bsr != code_info.info(INFO_BSR) {
-                    return Err(TermError::BadArg);
-                }
-                (code, capture_count as usize, Some(owner), unicode)
-            } else if compiled {
-                if opts.unique_compile {
-                    return Err(TermError::BadArg);
-                }
-                let (code, unicode) = decode(&args[1])?;
-                if opts.newline != 0 && opts.newline != code.info(INFO_NEWLINE) {
-                    return Err(TermError::BadArg);
-                }
-                if opts.bsr != 0 && opts.bsr != code.info(INFO_BSR) {
-                    return Err(TermError::BadArg);
-                }
-                let capture_count = code.info(INFO_CAPTURES) as usize;
-                (code.into_raw(), capture_count, None, unicode)
-            } else {
-                let pattern = iodata(&args[1], opts.unicode)?;
-                match compile_code(&pattern, &opts) {
-                    Ok(code) => {
-                        let capture_count = code.info(INFO_CAPTURES) as usize;
-                        (code.into_raw(), capture_count, None, opts.unicode)
-                    }
-                    Err((err, pos)) if opts.report_errors => {
-                        return Ok((
-                            (
-                                Step::Done(compile_error(err, pos, true)),
-                                RunExecState::Inline(RunState::empty()),
-                            ),
-                            0,
-                        ));
-                    }
-                    Err(_) => return Err(TermError::BadArg),
-                }
-            };
-            let subject = match prepared_subject {
-                Some(subject) => subject,
-                None => match iodata(&args[0], unicode) {
-                    Ok(subject) => Subject::Bytes(subject),
-                    Err(error) => {
-                        if code_owner.is_none() {
-                            drop(Code(code as *mut c_void));
-                        }
-                        return Err(error);
-                    }
-                },
-            };
-            if opts.offset > subject.len() && !opts.global {
-                if code_owner.is_none() {
-                    drop(Code(code as *mut c_void));
-                }
+    let mut state = {
+        if opts.export {
+            return Err(badopt_error());
+        }
+        let compiled = compiled_code.is_none()
+            && matches!(args.get(1), Some(O::Tuple(fields)) if fields.len() == 5);
+        let (code, capture_count, code_owner, unicode) = if let Some(compiled) = compiled_code {
+            if opts.unique_compile {
                 return Err(TermError::BadArg);
             }
+            let CompiledCode {
+                code,
+                capture_count,
+                unicode,
+                owner,
+            } = compiled;
             let code_info = std::mem::ManuallyDrop::new(Code(code as *mut c_void));
-            let (selection, capture_type) = match selection(&code_info, opts.capture.as_ref()) {
-                Ok(selection) => selection,
+            if opts.newline != 0 && opts.newline != code_info.info(INFO_NEWLINE) {
+                return Err(TermError::BadArg);
+            }
+            if opts.bsr != 0 && opts.bsr != code_info.info(INFO_BSR) {
+                return Err(TermError::BadArg);
+            }
+            (code, capture_count as usize, Some(owner), unicode)
+        } else if compiled {
+            if opts.unique_compile {
+                return Err(TermError::BadArg);
+            }
+            let (code, unicode) = decode(&args[1])?;
+            if opts.newline != 0 && opts.newline != code.info(INFO_NEWLINE) {
+                return Err(TermError::BadArg);
+            }
+            if opts.bsr != 0 && opts.bsr != code.info(INFO_BSR) {
+                return Err(TermError::BadArg);
+            }
+            let capture_count = code.info(INFO_CAPTURES) as usize;
+            (code.into_raw(), capture_count, None, unicode)
+        } else {
+            let pattern = iodata(&args[1], opts.unicode)?;
+            match compile_code(&pattern, &opts) {
+                Ok(code) => {
+                    let capture_count = code.info(INFO_CAPTURES) as usize;
+                    (code.into_raw(), capture_count, None, opts.unicode)
+                }
+                Err((err, pos)) if opts.report_errors => {
+                    let term = from_owned(&compile_error(err, pos, true), heap)
+                        .map_err(|_| TermError::SystemLimit)?;
+                    return Ok((Progress::Done(term), 0));
+                }
+                Err(_) => return Err(TermError::BadArg),
+            }
+        };
+        let subject = match prepared_subject {
+            Some(subject) => subject,
+            None => match iodata(&args[0], unicode) {
+                Ok(subject) => Subject::Bytes(subject),
                 Err(error) => {
                     if code_owner.is_none() {
                         drop(Code(code as *mut c_void));
                     }
                     return Err(error);
                 }
-            };
-            RunExecState::Inline(RunState {
-                code,
-                code_owner,
-                capture_count,
-                subject,
-                suppress_duplicate: None,
-                session: MatchSession::default(),
-                matched: false,
-                match_rc: 0,
-                ovector: vec![UNSET; (capture_count + 1) * 2],
-                unicode,
-                selection,
-                capture_type,
-                flags: if first {
-                    opts.match_flags
-                } else {
-                    opts.match_flags | NO_UTF_CHECK
-                },
-                offset: opts.offset,
-                matches: Vec::new(),
-                phase: Phase::Main,
-                opts,
-            })
+            },
+        };
+        if opts.offset > subject.len() && !opts.global {
+            if code_owner.is_none() {
+                drop(Code(code as *mut c_void));
+            }
+            return Err(TermError::BadArg);
         }
-    };
-    let mut loops = 0;
-    let step = advance(state.as_mut(), subject_term, loop_budget, &mut loops)?;
-    Ok(((step, state), loops))
-}
-impl RunState {
-    /// A state that owns nothing, for results that need no match.
-    fn empty() -> Self {
+        let code_info = std::mem::ManuallyDrop::new(Code(code as *mut c_void));
+        let (selection, capture_type) = match selection(&code_info, opts.capture.as_ref()) {
+            Ok(selection) => selection,
+            Err(error) => {
+                if code_owner.is_none() {
+                    drop(Code(code as *mut c_void));
+                }
+                return Err(error);
+            }
+        };
         RunState {
-            code: 0,
-            code_owner: None,
-            capture_count: 0,
-            subject: Subject::empty(),
+            code,
+            code_owner,
+            capture_count,
+            subject,
             suppress_duplicate: None,
             session: MatchSession::default(),
             matched: false,
             match_rc: 0,
-            ovector: Vec::new(),
-            unicode: false,
-            selection: Selection::None,
-            capture_type: CaptureType::Index,
-            flags: 0,
-            offset: 0,
+            ovector: vec![UNSET; (capture_count + 1) * 2],
+            unicode,
+            selection,
+            capture_type,
+            flags: if first {
+                opts.match_flags
+            } else {
+                opts.match_flags | NO_UTF_CHECK
+            },
+            offset: opts.offset,
             matches: Vec::new(),
             phase: Phase::Main,
-            opts: Options::default(),
+            opts,
         }
+    };
+    let (result, loops) = execute_slice(heap, &mut state, subject_term, loop_budget)?;
+    if let Some(term) = result {
+        return Ok((Progress::Done(term), loops));
     }
+    // Port of erts/emulator/beam/erl_bif_re.c (re_run): rebind PCRE2 after the move into
+    // `ERTS_MAGIC_BIN_DATA` and before publishing the reference.
+    const ERTS_REGEX_RESTART_CONTEXT_SIZE: usize = 64;
+    let context = MagicBin::with_erts_payload_size_and_refn(
+        RestartContext(Some(state)),
+        ERTS_REGEX_RESTART_CONTEXT_SIZE,
+        arinsal_erts_process::unique::next_ref_words(),
+    );
+    context
+        .with_payload_mut::<RestartContext, _>(|slot| {
+            slot.0
+                .as_mut()
+                .expect("live restart context")
+                .rebind_restart();
+        })
+        .expect("regex restart magic binary");
+    let restart = TermBuilder::new(heap).magic_ref(context);
+    Ok((Progress::Yield(restart), loops))
 }

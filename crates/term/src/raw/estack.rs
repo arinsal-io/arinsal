@@ -6,10 +6,21 @@
 //! default array and keeps `start/sp/end` pointers. `WStack` owns a movable default
 //! array and keeps offsets. Both spill to a block of the stack's allocation type.
 
-use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_fnf, erts_free, erts_realloc};
+use arinsal_alloc::typed::{
+    ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc, erts_realloc_enomem,
+};
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
+
+/// Load a live heap word selected by the `size_object_x` tag or header walk.
+// Port of erts/emulator/beam/copy.c (size_object_x), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn read_size_word(ptr: *const u64) -> u64 {
+    // SAFETY: each caller selects an initialized word of a live cons, boxed object, or its
+    // underlying bitstring. The source heap stays live and stable for the whole walk.
+    unsafe { ptr.read() }
+}
 
 /// Saved `ErtsEStack` pointers for a yielding traversal.
 // Port of erts/emulator/beam/global.h (ErtsEStack / ESTACK_SAVE), OTP-29.1.1.
@@ -130,6 +141,12 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
         self.sp == self.start
     }
 
+    /// `ESTACK_COUNT`.
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        (self.sp as usize - self.start as usize) / std::mem::size_of::<T>()
+    }
+
     /// `ESTACK_PUSH`.
     #[inline(always)]
     pub fn push(&mut self, value: T) {
@@ -184,8 +201,8 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
         }
     }
 
-    #[cold]
-    #[inline(never)]
+    // Port of erts/emulator/beam/utils.c (erl_grow_estack), OTP-29.1.1.
+    #[inline(always)]
     fn grow(&mut self, need: usize) {
         let old_size = (self.end as usize - self.start as usize) / std::mem::size_of::<T>();
         let new_size = if need < old_size {
@@ -199,19 +216,12 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
         let start = if self.start != self.default {
             let old = NonNull::new(self.start.cast::<u8>()).expect("grown estack pointer");
             erts_realloc(self.alloc_type, old, old_bytes, new_bytes)
-                .unwrap_or_else(|_| {
-                    std::alloc::handle_alloc_error(
-                        std::alloc::Layout::array::<T>(new_size).expect("estack size fits"),
-                    )
-                })
+                .unwrap_or_else(|_| erts_realloc_enomem(self.alloc_type, new_bytes))
                 .as_ptr()
                 .cast::<T>()
         } else {
-            let block = erts_alloc_fnf(self.alloc_type, new_bytes).unwrap_or_else(|_| {
-                std::alloc::handle_alloc_error(
-                    std::alloc::Layout::array::<T>(new_size).expect("estack size fits"),
-                )
-            });
+            let block = erts_alloc_fnf(self.alloc_type, new_bytes)
+                .unwrap_or_else(|_| erts_alloc_enomem(self.alloc_type, new_bytes));
             let start = block.as_ptr().cast::<T>();
             // SAFETY: the C grow helper copies the complete default array, including unused
             // words. `MaybeUninit<T>` permits copying those bytes without reading `T` values.
@@ -225,20 +235,30 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
             start
         };
         self.start = start;
-        // SAFETY: `used <= new_size`, and the allocator returned `new_size` entries.
-        self.sp = unsafe { start.add(used) };
         // SAFETY: the allocator returned `new_size` entries.
         self.end = unsafe { start.add(new_size) };
+        // SAFETY: `used <= new_size`, and the allocator returned `new_size` entries.
+        self.sp = unsafe { start.add(used) };
     }
 }
 
 impl<T: Copy, const N: usize> Drop for ErtsEStack<'_, T, N> {
+    #[inline(always)]
     fn drop(&mut self) {
         if self.start != self.default {
-            let start = NonNull::new(self.start.cast::<u8>()).expect("grown estack pointer");
-            erts_free(self.alloc_type, start);
+            free_grown_estack(self.alloc_type, self.start.cast());
         }
     }
+}
+
+// Port of erts/emulator/beam/global.h (DESTROY_ESTACK), OTP-29.1.1.
+#[cold]
+#[inline(never)]
+fn free_grown_estack(alloc_type: ErtsAlcType, start: *mut u8) {
+    erts_free(
+        alloc_type,
+        NonNull::new(start).expect("grown estack pointer"),
+    );
 }
 
 /// A work stack of `T` with a default array of `N` entries (DEF_ESTACK_SIZE for `N = 16`).

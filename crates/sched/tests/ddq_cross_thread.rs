@@ -33,7 +33,8 @@ impl Task for Idle {
         _: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |this, ctx| {
+        esdp.with_ctx(c_p, |c_p, ctx| {
+            let this = c_p.task();
             ctx.erts_proc_exit_free(this);
         })
     }

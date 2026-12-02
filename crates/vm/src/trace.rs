@@ -761,11 +761,13 @@ pub(crate) fn saved_calls_bytes(process: &Process) -> usize {
     })
 }
 
-/// Whether `process` has a `save_calls` buffer (`ERTS_PROC_GET_SAVED_CALLS_BUF`).
+/// Whether the process's PSD has a `save_calls` buffer (`ERTS_PROC_GET_SAVED_CALLS_BUF`).
 #[inline(always)]
-pub(crate) fn saves_calls(process: &Process) -> bool {
+pub(crate) fn saves_calls(
+    psd: &std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
+) -> bool {
     crate::proc_create::raw::erts_psd_get::<SavedCalls>(
-        &process.psd,
+        psd,
         crate::proc_create::raw::ERTS_PSD_SAVED_CALLS_BUF,
     )
     .is_some()
@@ -3569,7 +3571,7 @@ pub(crate) fn timeout_event(
 #[inline(always)]
 pub(crate) fn send_hooks_idle(process: &Process) -> bool {
     process.seq_trace_token.is_none()
-        && !saves_calls(process)
+        && !saves_calls(&process.psd)
         && process
             .signal_probe()
             .is_some_and(|probe| probe.erts_trace_flags() == 0)

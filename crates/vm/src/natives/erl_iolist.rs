@@ -17,7 +17,7 @@ use crate::natives::erl_iolist_generic::{
 };
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
-use arinsal_term::raw::{BinRef, Cons, UninitBitstring};
+use arinsal_term::raw::{BinRef, Cons};
 use arinsal_term::{MagicBin, Term, TermBuilder};
 
 static IOLIST_SIZE_CONTINUE_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
@@ -488,16 +488,12 @@ fn list_to_bitstring_engine(sp: &mut L2bState, process: &mut crate::Process) -> 
         if action != IolistAction::Ok {
             return action;
         }
-        let output = UninitBitstring::allocate_bits(
-            &mut ProcessHeapHandle(&mut process.heap),
-            sp.copy.iolist.size,
-        )
-        .expect("HAlloc");
-        sp.result = output.term();
+        (sp.result, sp.copy.to_base) = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
+            .bitstring_with_address(sp.copy.iolist.size)
+            .expect("HAlloc");
         if sp.copy.iolist.size == 0 {
             return IolistAction::Ok;
         }
-        sp.copy.to_base = Some(output);
         sp.copy.iolist.obj = sp.arg;
         if sp.copy.iolist.reds_left <= 0 {
             process.heap.abi.fcalls = 0;
@@ -658,12 +654,9 @@ fn iolist_to_iovec_engine(state: &mut VecState, process: &mut crate::Process) ->
         // We cannot fail from here on. Allocate a common off-heap binary for all copied
         // components if need be.
         if state.copy.iolist.size > 0 {
-            let output = UninitBitstring::allocate(
-                &mut ProcessHeapHandle(&mut process.heap),
-                state.copy.iolist.size / 8,
-            )
-            .expect("HAlloc");
-            state.copy.set_vec_output(output);
+            let (bin_ref, to_base) = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
+                .iolist_iovec_bin_ref(state.copy.iolist.size / 8);
+            state.copy.set_vec_output(bin_ref, to_base);
         }
         state.copy.iolist.obj = state.arg;
         if state.copy.iolist.reds_left <= 0 {

@@ -380,13 +380,14 @@ impl MagicBin {
             1,
             MAGIC_BIN_DATA_OFFSET + size_of::<T>(),
             refn,
+            false,
         )
     }
 
     // Port of erts/emulator/beam/erl_binary.h (erts_create_magic_binary_x), OTP-29.1.1: one
     // allocation, header then aligned payload; the creator holds the first count.
     fn create<T: MagicPayload>(payload: T, orig_size: usize, refn: [u32; 3]) -> Self {
-        Self::create_x(ErtsAlcType::BINARY, payload, 0, 1, orig_size, refn)
+        Self::create_x(ErtsAlcType::BINARY, payload, 0, 1, orig_size, refn, false)
     }
 
     /// `erts_create_magic_binary_x(size, ...)` for a payload followed by `trailing` zeroed bytes
@@ -406,6 +407,28 @@ impl MagicBin {
             trailing_align,
             orig_size,
             refn,
+            true,
+        )
+    }
+
+    /// `erts_create_magic_binary(size, ...)` with trailing data initialized by its owner.
+    // Port of erts/emulator/beam/erl_binary.h (erts_create_magic_binary_x), OTP-29.1.1.
+    pub fn with_uninit_trailing_and_refn<T: MagicPayload>(
+        payload: T,
+        trailing: usize,
+        trailing_align: usize,
+        orig_size: usize,
+        mut refn: [u32; 3],
+    ) -> Self {
+        refn[1] |= 1 << 17;
+        Self::create_x(
+            ErtsAlcType::BINARY,
+            payload,
+            trailing,
+            trailing_align,
+            orig_size,
+            refn,
+            false,
         )
     }
 
@@ -432,6 +455,7 @@ impl MagicBin {
         trailing_align: usize,
         orig_size: usize,
         refn: [u32; 3],
+        zero_trailing: bool,
     ) -> Self {
         const { assert!(align_of::<T>() <= MAGIC_BIN_ALIGN) };
         assert!(
@@ -460,7 +484,9 @@ impl MagicBin {
                 .add(data_offset::<T>())
                 .cast::<T>()
                 .write(payload);
-            raw.as_ptr().add(tail).write_bytes(0, size - tail);
+            if zero_trailing {
+                raw.as_ptr().add(tail).write_bytes(0, size - tail);
+            }
             block.as_ref().refc.fetch_add(1, Ordering::Relaxed);
         }
         Self(block.as_ptr() as usize)

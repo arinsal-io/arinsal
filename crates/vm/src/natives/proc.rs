@@ -2978,7 +2978,7 @@ fn suspend_core(
     let reference = if outcome.sync {
         let id = arinsal_sched::unique::next_ref_id();
         let reference = crate::signals::reference(process, id);
-        process.probe_fetch_signals();
+        crate::proc_create::raw::probe_fetch_signals(process);
         process.msgq_set_save_end();
         Some(reference)
     } else {

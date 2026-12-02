@@ -1750,14 +1750,9 @@ pub(crate) struct ProcBpTrace {
 
 // Port of erts/emulator/beam/beam_bp.c:2410-2442 (get_time_break, get_memory_break,
 // check_break), OTP-29.1.1.
-fn timem_break(
-    process: &Process,
-    session: u64,
-    ci: usize,
-    memory: bool,
-) -> Option<Arc<TimemTrace>> {
-    let ix = bp_node(process).active_bp_ix();
-    let runtime = runtime_id(process);
+fn timem_break(node: &BpNode, session: u64, ci: usize, memory: bool) -> Option<Arc<TimemTrace>> {
+    let ix = node.active_bp_ix();
+    let runtime = node_id(node);
     let g = raw::chain(ci).find(|g| g.runtime == runtime && g.session == session)?;
     let bp = g.data(ix);
     if memory {
@@ -1836,7 +1831,7 @@ pub(crate) fn trace_call_acc(
     let mut counted = false;
     if let Some(previous) = previous {
         // Add time/allocation to the previous code; none if its breakpoint was removed.
-        if let Some(previous_bdt) = timem_break(process, session, previous, memory) {
+        if let Some(previous_bdt) = timem_break(bp_node(process), session, previous, memory) {
             if std::ptr::eq(&*previous_bdt, bdt) {
                 // Recursion: one bucket update takes the call and the time.
                 previous_bdt.accum(pid, 1, accum - accumulator);
@@ -1875,7 +1870,7 @@ pub(crate) fn call_trace_return(
             };
             let time = arinsal_erts_process::erl_time_sup::monotonic_time_raw_nanos();
             // Might have been removed by trace_pattern(false).
-            if let Some(bdt) = ci.and_then(|ci| timem_break(process, session, ci, false)) {
+            if let Some(bdt) = ci.and_then(|ci| timem_break(bp_node(process), session, ci, false)) {
                 bdt.accum(pid, 0, time - accumulator);
             }
             let pbt = &mut pbt_list(process, false).expect("call time slot initialized")[pbt_index];
@@ -1893,7 +1888,7 @@ pub(crate) fn call_trace_return(
                 (pbt.ci, pbt.accumulator, pbt.allocated)
             };
             let words = process.allocated_words(allocated);
-            if let Some(bdt) = ci.and_then(|ci| timem_break(process, session, ci, true)) {
+            if let Some(bdt) = ci.and_then(|ci| timem_break(bp_node(process), session, ci, true)) {
                 bdt.accum(pid, 0, words - accumulator);
             }
             let pbt =
@@ -1907,22 +1902,33 @@ pub(crate) fn call_trace_return(
 /// A process is scheduled in or out: restart or close the running time slice of its call_time
 /// accounting.
 // Port of erts/emulator/beam/beam_bp.c:2017-2073 (erts_schedule_time_break), OTP-29.1.1.
-pub(crate) fn schedule_time_break(process: &mut Process, pid: Pid, out: bool) {
-    let now = arinsal_erts_process::erl_time_sup::monotonic_time_raw_nanos();
-    let entries = pbt_list(process, false).map_or_else(Vec::new, |entries| entries.clone());
+pub(crate) fn schedule_time_break(
+    psd: &mut std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
+    node: &BpNode,
+    pid: Pid,
+    out: bool,
+) {
+    let Some(entries) = crate::proc_create::raw::erts_psd_get_mut::<Vec<ProcBpTrace>>(
+        psd,
+        crate::proc_create::raw::ERTS_PSD_CALL_TIME_BP,
+    ) else {
+        return;
+    };
     if out {
         // When a process is scheduled out, add its delta to the previous breakpoint.
-        for pbt in &entries {
+        for pbt in entries {
             if let Some(ci) = pbt.ci
-                && let Some(bdt) = timem_break(process, pbt.session, ci, false)
+                && let Some(bdt) = timem_break(node, pbt.session, ci, false)
             {
+                let now = arinsal_erts_process::erl_time_sup::monotonic_time_raw_nanos();
                 bdt.accum(pid, 0, now - pbt.accumulator);
             }
         }
     } else {
         // When a process is scheduled in, remove the previous timestamp.
-        if let Some(entries) = pbt_list(process, false) {
-            for pbt in entries.iter_mut() {
+        if !entries.is_empty() {
+            let now = arinsal_erts_process::erl_time_sup::monotonic_time_raw_nanos();
+            for pbt in entries {
                 pbt.accumulator = now;
             }
         }

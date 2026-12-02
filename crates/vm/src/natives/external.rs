@@ -13,7 +13,7 @@ use crate::Process;
 use crate::bif_traps::TrapContext;
 use crate::natives::bif::{badarg, bif_badarg, bif_badarg_with_cause, bif_ret, bif_system_limit};
 use crate::natives::erl_bif_lists::bif_trap;
-use crate::natives::erl_iolist::{charge, create_holder, gc_enable};
+use crate::natives::erl_iolist::{charge, gc_enable};
 use crate::natives::external_dec::{B2tContext, B2tState};
 use crate::natives::external_dec_size::B2tSizeState;
 use crate::natives::external_dist::{
@@ -465,7 +465,7 @@ const ERTS_B2T_CONTEXT_SIZE: usize = 296;
 const BINARY_TO_TERM_BIF_1: usize = crate::bif_table::bif_index("erlang", "binary_to_term", 1);
 const BINARY_TO_TERM_BIF_2: usize = crate::bif_table::bif_index("erlang", "binary_to_term", 2);
 
-pub(crate) type B2tHolder = TrapContext<Option<Box<B2tContext<'static>>>>;
+type B2tHolder = TrapContext<Option<B2tContext>>;
 
 /// Why `b2t_run` left the loop.
 enum B2tExit {
@@ -483,13 +483,13 @@ enum B2tExit {
 /// `erlang:binary_to_term/1`.
 // Port of erts/emulator/beam/external.c (binary_to_term_1), OTP-29.1.1.
 pub(crate) extern "C" fn binary_to_term_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    binary_to_term_start(c_p, reg, i, 1)
+    binary_to_term_start::<1>(c_p, reg, i)
 }
 
 /// `erlang:binary_to_term/2`.
 // Port of erts/emulator/beam/external.c (binary_to_term_2), OTP-29.1.1.
 pub(crate) extern "C" fn binary_to_term_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    binary_to_term_start(c_p, reg, i, 2)
+    binary_to_term_start::<2>(c_p, reg, i)
 }
 
 /// The BADARG of `binary_to_term_N` / `binary_to_term_int` with the reductions done so far
@@ -534,24 +534,20 @@ fn b2t_error(
 
 /// `binary_to_term_1/2`: the context on the stack, then `binary_to_term_int`.
 // Port of erts/emulator/beam/external.c (binary_to_term_1, binary_to_term_2), OTP-29.1.1.
-fn binary_to_term_start(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, arity: usize) -> u64 {
+fn binary_to_term_start<const ARITY: usize>(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let call_args = crate::bif_table::bif_args::<2>(reg);
-    let args = &call_args[..arity];
-    let bif_number = match arity {
+    let args = crate::bif_table::bif_args::<ARITY>(reg);
+    let bif_number = match ARITY {
         1 => BINARY_TO_TERM_BIF_1,
         2 => BINARY_TO_TERM_BIF_2,
         _ => unreachable!("binary_to_term has arity one or two"),
     };
-    let mut ctx = match B2tContext::new(args, arity, crate::bif_table::trap_export(bif_number)) {
+    let ctx = match B2tContext::new(&args, crate::bif_table::trap_export(bif_number)) {
         Ok(ctx) => ctx,
-        Err(error) => return b2t_error(c_p, reg, process, args, error, 0, None),
+        Err(error) => return b2t_error(c_p, reg, process, &args, error, 0, None),
     };
-    // `dec_is_this_node`.
-    let local_node = arinsal_term::this_node();
-    ctx.set_local_node(local_node.0, local_node.1);
     binary_to_term_int(c_p, reg, i, process, ctx)
 }
 
@@ -566,19 +562,18 @@ pub(crate) extern "C" fn binary_to_term_trap_1(
         return 0;
     };
     let [mref] = crate::bif_table::bif_args::<1>(reg);
-    let context = mref
-        .with_magic_payload_mut::<B2tHolder, _>(|holder| holder.0.take())
-        .flatten();
-    let Some(mut ctx) = context else {
-        return bif_badarg(c_p);
-    };
-    b2t_init_reds(process, &mut ctx);
-    let exit = b2t_run(process, &mut ctx);
-    b2t_exit_exported(c_p, reg, i, process, ctx, exit)
+    mref.with_magic_payload_mut::<B2tHolder, _>(|holder| {
+        let ctx = holder.0.as_mut()?;
+        b2t_init_reds(process, ctx);
+        let exit = b2t_run(process, ctx);
+        Some(b2t_exit_exported(c_p, reg, i, process, holder, exit, false))
+    })
+    .flatten()
+    .unwrap_or_else(|| bif_badarg(c_p))
 }
 
 /// `initial_reds = ERTS_BIF_REDS_LEFT(p) * B2T_BYTES_PER_REDUCTION`, `ctx->reds = initial_reds`.
-fn b2t_init_reds(process: &Process, ctx: &mut B2tContext<'_>) {
+fn b2t_init_reds(process: &Process, ctx: &mut B2tContext) {
     ctx.initial_reds = process.heap.abi.fcalls.max(0) as i64 * B2T_BYTES_PER_REDUCTION;
     ctx.reds = ctx.initial_reds;
 }
@@ -593,24 +588,33 @@ fn binary_to_term_int(
     reg: *mut u64,
     i: u64,
     process: &mut Process,
-    mut ctx: B2tContext<'_>,
+    mut ctx: B2tContext,
 ) -> u64 {
     b2t_init_reds(process, &mut ctx);
     let exit = b2t_run(process, &mut ctx);
     if let B2tExit::Done | B2tExit::Fail(_) = exit {
-        return b2t_finish(c_p, reg, process, &mut ctx, exit);
+        return b2t_finish(c_p, reg, process, &mut ctx, exit, true);
     }
     // `b2t_export_context` (`ASSERT(ctx->state < B2TDecode)`): the rest of the call runs on the
     // exported context, which stays at its address in the magic binary.
-    let mut exported = match b2t_export_context(process, ctx) {
-        Ok(owned) => owned,
-        Err((args, error)) => return b2t_error(c_p, reg, process, &args, error, 0, None),
-    };
-    let exit = match exit {
-        B2tExit::Export => b2t_run(process, &mut exported),
-        exit => exit,
-    };
-    b2t_exit_exported(c_p, reg, i, process, exported, exit)
+    let mref = b2t_export_context(process, ctx);
+    mref.with_magic_payload_mut::<B2tHolder, _>(|holder| {
+        let ctx = holder.0.as_mut().expect("exported context");
+        let exit = if matches!(exit, B2tExit::Export) {
+            if ctx.state == B2tState::UncompressChunk {
+                ctx.uncompress_init();
+            }
+            if ctx.reds > 0 {
+                b2t_run(process, ctx)
+            } else {
+                B2tExit::Yield
+            }
+        } else {
+            exit
+        };
+        b2t_exit_exported(c_p, reg, i, process, holder, exit, true)
+    })
+    .expect("binary_to_term magic binary")
 }
 
 /// What `binary_to_term_int` does after its loop on an exported context: the result, the
@@ -620,16 +624,21 @@ fn b2t_exit_exported(
     reg: *mut u64,
     i: u64,
     process: &mut Process,
-    mut ctx: Box<B2tContext<'static>>,
+    holder: &mut B2tHolder,
     exit: B2tExit,
+    first_call: bool,
 ) -> u64 {
+    let ctx = holder.0.as_mut().expect("active binary_to_term context");
     if let B2tExit::Done | B2tExit::Fail(_) = exit {
-        return b2t_finish(c_p, reg, process, &mut ctx, exit);
+        let result = b2t_finish(c_p, reg, process, ctx, exit, first_call);
+        // b2t_destroy_context: release the decode allocations when the call completes.
+        holder.0 = None;
+        return result;
     }
     let mref = ctx.trap_bin.expect("exported context has a trap_bin");
-    let _ = mref.with_magic_payload_mut::<B2tHolder, _>(|holder| {
-        holder.0 = Some(ctx);
-    });
+    if first_call {
+        process.set_gc_enabled(false);
+    }
     process.heap.abi.fcalls = 0;
     let trap = bif_trap(binary_to_term_trap_export(), vec![mref]);
     bif_ret(c_p, i, Err(trap))
@@ -640,17 +649,18 @@ fn b2t_finish(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
     process: &mut Process,
-    ctx: &mut B2tContext<'_>,
+    ctx: &mut B2tContext,
     exit: B2tExit,
+    first_call: bool,
 ) -> u64 {
     match exit {
         B2tExit::Fail(error) => {
             ctx.undo_factory(&mut process.heap);
-            if ctx.trap_bin.is_some() {
+            if !first_call {
                 gc_enable(process);
             }
             let consumed = ctx.initial_reds - ctx.reds;
-            let trapped_bif = ctx.trap_bin.map(|_| ctx.bif);
+            let trapped_bif = (!first_call).then_some(ctx.bif);
             let (arity, arg) = (ctx.arity, ctx.arg);
             b2t_error(
                 c_p,
@@ -664,7 +674,7 @@ fn b2t_finish(
         }
         _ => {
             // erts_set_gc_state(p, 1) when a magic binary disabled it; BUMP_REDS.
-            if ctx.trap_bin.is_some() {
+            if !first_call {
                 gc_enable(process);
             }
             charge(
@@ -676,44 +686,40 @@ fn b2t_finish(
     }
 }
 
-/// `b2t_export_context`: the context moves into a new magic binary (owned input, so nothing
-/// borrows the caller's argument) and `trap_bin` names it.
+/// `b2t_export_context`: move the active context into a new magic binary. Its input keeps the
+/// same address, held live by the BIF's argument and the GC state over a trap.
 // Port of erts/emulator/beam/external.c (b2t_export_context), OTP-29.1.1.
-#[allow(clippy::result_large_err)]
-fn b2t_export_context(
-    process: &mut Process,
-    ctx: B2tContext<'_>,
-) -> Result<Box<B2tContext<'static>>, ([Term; 2], TermError)> {
-    let arg = ctx.arg;
+#[inline(never)]
+fn b2t_export_context(process: &mut Process, ctx: B2tContext) -> Term {
     debug_assert!(ctx.trap_bin.is_none());
     debug_assert!(ctx.state < B2tState::Decode);
-    let mut owned = Box::new(ctx.into_owned().map_err(|error| (arg, error))?);
-    owned.trap_bin = Some(create_holder(
-        process,
-        B2tHolder::new(None),
+    let bin = MagicBin::with_erts_payload_size_and_refn(
+        B2tHolder::new(Some(ctx)),
         ERTS_B2T_CONTEXT_SIZE,
-    ));
-    Ok(owned)
+        arinsal_sched::unique::next_ref_words(),
+    );
+    let mref = TermBuilder::new(&mut process.heap).magic_ref(bin);
+    mref.with_magic_payload_mut::<B2tHolder, _>(|holder| {
+        holder.0.as_mut().expect("exported context").trap_bin = Some(mref);
+    })
+    .expect("binary_to_term magic binary");
+    mref
 }
 
 /// The `do { switch (ctx->state) ... } while (ctx->reds > 0 || ctx->state >= B2TDone)` loop.
 // Port of erts/emulator/beam/external.c (binary_to_term_int), OTP-29.1.1.
-fn b2t_run(process: &mut Process, ctx: &mut B2tContext<'_>) -> B2tExit {
+fn b2t_run(process: &mut Process, ctx: &mut B2tContext) -> B2tExit {
     loop {
         match ctx.state {
             B2tState::Prepare => {
-                // binary2term_prepare: compressed input exports the context first.
-                ctx.reds -= ctx.prepare_reds_charge() as i64;
-                if ctx.is_compressed() {
-                    ctx.state = B2tState::UncompressChunk;
-                    if ctx.trap_bin.is_none() {
-                        return B2tExit::Export;
-                    }
-                } else {
-                    ctx.state = B2tState::SizeInit;
+                if let Err(error) = ctx.prepare() {
+                    return B2tExit::Fail(error);
+                }
+                if ctx.state == B2tState::UncompressChunk {
+                    return B2tExit::Export;
                 }
             }
-            B2tState::UncompressChunk => match ctx.uncompress_chunk(ctx.reds.max(1) as usize) {
+            B2tState::UncompressChunk => match ctx.uncompress_chunk(ctx.reds as usize) {
                 Ok((done, consumed)) => {
                     ctx.reds -= consumed as i64;
                     if done {
@@ -722,13 +728,12 @@ fn b2t_run(process: &mut Process, ctx: &mut B2tContext<'_>) -> B2tExit {
                         ctx.reds = 0;
                     }
                 }
-                Err((error, consumed)) => {
-                    ctx.reds -= consumed as i64;
-                    return B2tExit::Fail(error);
-                }
+                Err(error) => return B2tExit::Fail(error),
             },
             B2tState::SizeInit | B2tState::Size => {
-                ctx.state = B2tState::Size;
+                if ctx.state == B2tState::SizeInit {
+                    ctx.size_init();
+                }
                 let before = ctx.reds;
                 let sized = ctx.decoded_size();
                 match sized {
@@ -757,9 +762,7 @@ fn b2t_run(process: &mut Process, ctx: &mut B2tContext<'_>) -> B2tExit {
                     ctx.reds = i32::MAX as i64 / B2T_MEMCPY_FACTOR;
                     ctx.initial_reds = ctx.reds + consumed;
                 }
-                if let Err(error) = ctx.decode_init(&mut process.heap) {
-                    return B2tExit::Fail(error);
-                }
+                ctx.decode_init(&mut process.heap);
             }
             B2tState::Decode
             | B2tState::DecodeList

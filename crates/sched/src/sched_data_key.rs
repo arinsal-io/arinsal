@@ -93,7 +93,7 @@ pub fn erts_proc_sched_data<T: Task, R>(
 // Port of erts/emulator/beam/erl_process.c:9630-9640 (erts_schedule: `esdp =
 // p->scheduler_data` when `p` is non-NULL), OTP-29.1.1.
 #[inline]
-pub(crate) fn erts_proc_sched_data_addr<T: Task, R>(
+pub fn erts_proc_sched_data_addr<T: Task, R>(
     esdp: raw::SchedDataAddr<T>,
     f: impl for<'a> FnOnce(&'a ErtsSchedulerData<T>) -> R,
 ) -> Option<R> {

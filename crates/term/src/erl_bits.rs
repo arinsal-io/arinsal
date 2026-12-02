@@ -92,7 +92,7 @@ pub fn copy_binary_to_buffer(
         );
         return Ok(());
     }
-    erts_copy_bits_fwd(
+    raw::copy_bits_fwd(
         destination,
         destination_start,
         destination_end,
@@ -102,148 +102,23 @@ pub fn copy_binary_to_buffer(
     )
 }
 
-// Port of erts/emulator/beam/erl_bits.c (erts_copy_bits_fwd), OTP-29.1.1.
-fn erts_copy_bits_fwd(
-    destination: &mut [u8],
-    destination_start: usize,
-    destination_end: usize,
-    source: &[u8],
-    source_start: usize,
-    bit_count: usize,
-) -> Result<(), BadRange> {
-    let source = source.get(source_start / 8..).ok_or(BadRange)?;
-    let destination = destination
-        .get_mut(destination_start / 8..)
-        .ok_or(BadRange)?;
-    let mut source_index = 0;
-    let mut destination_index = 0;
-    let source_offset = source_start % 8;
-    let destination_offset = destination_start % 8;
-    let destination_end_offset = destination_end % 8;
-    let left_mask = if destination_offset == 0 {
-        0
-    } else {
-        0xff >> destination_offset
-    };
-    let right_mask = if destination_end_offset == 0 {
-        0
-    } else {
-        (((1_u16 << destination_end_offset) - 1) << (8 - destination_end_offset)) as u8
-    };
-
-    if destination_offset + bit_count < 8 {
-        let mask = if left_mask & right_mask != 0 {
-            left_mask & right_mask
-        } else {
-            left_mask | right_mask
-        };
-        let mut bits = if source_offset == destination_offset {
-            u16::from(source[source_index])
-        } else if source_offset > destination_offset {
-            let shift = source_offset - destination_offset;
-            let mut bits = u16::from(source[source_index]) << shift;
-            if source_offset + bit_count > 8 {
-                let next = source.get(source_index + 1).ok_or(BadRange)?;
-                bits |= u16::from(*next) >> (8 - shift);
-            }
-            bits
-        } else {
-            u16::from(source[source_index]) >> (destination_offset - source_offset)
-        };
-        bits &= 0xff;
-        destination[destination_index] =
-            (bits as u8 & mask) | (destination[destination_index] & !mask);
-        return Ok(());
-    }
-
-    let mut count = if left_mask == 0 {
-        bit_count >> 3
-    } else {
-        (bit_count - (8 - destination_offset)) >> 3
-    };
-
-    if source_offset == destination_offset {
-        if left_mask != 0 {
-            destination[destination_index] =
-                (source[source_index] & left_mask) | (destination[destination_index] & !left_mask);
-            destination_index += 1;
-            source_index += 1;
-        }
-        if count != 0 {
-            let source_end = source_index + count;
-            let destination_end = destination_index + count;
-            destination[destination_index..destination_end]
-                .copy_from_slice(&source[source_index..source_end]);
-            destination_index = destination_end;
-            source_index = source_end;
-        }
-        if right_mask != 0 {
-            destination[destination_index] = (source[source_index] & right_mask)
-                | (destination[destination_index] & !right_mask);
-        }
-        return Ok(());
-    }
-
-    let (mut bits, left_shift, right_shift) = if source_offset > destination_offset {
-        let left_shift = source_offset - destination_offset;
-        let right_shift = 8 - left_shift;
-        let bits = u16::from(source[source_index]);
-        if source_offset + bit_count > 8 {
-            source_index += 1;
-        }
-        (bits, left_shift, right_shift)
-    } else {
-        let right_shift = destination_offset - source_offset;
-        (0, 8 - right_shift, right_shift)
-    };
-
-    if left_mask != 0 {
-        let first = bits << left_shift;
-        bits = u16::from(source[source_index]);
-        source_index += 1;
-        let first = (first | (bits >> right_shift)) as u8;
-        destination[destination_index] =
-            (first & left_mask) | (destination[destination_index] & !left_mask);
-        destination_index += 1;
-    }
-
-    while count != 0 {
-        let high = bits << left_shift;
-        bits = u16::from(source[source_index]);
-        source_index += 1;
-        destination[destination_index] = (high | (bits >> right_shift)) as u8;
-        destination_index += 1;
-        count -= 1;
-    }
-
-    if right_mask != 0 {
-        let mut last = bits << left_shift;
-        if (u16::from(right_mask) << right_shift) & 0xff != 0 {
-            bits = u16::from(*source.get(source_index).ok_or(BadRange)?);
-            last |= bits >> right_shift;
-        }
-        let last = last as u8;
-        destination[destination_index] =
-            (last & right_mask) | (destination[destination_index] & !right_mask);
-    }
-    Ok(())
-}
-
 /// The bytes of a byte-sized binary, copied to an aligned buffer when the binary starts
 /// inside a byte; `None` for a bitstring with tail bits or any other term.
 // Port of erts/emulator/beam/erl_bits.h (erts_get_aligned_binary_bytes_extra), OTP-29.1.1.
+#[inline]
 pub fn with_aligned_bytes<R>(term: Term, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-    let view = BinRef::try_from(term).ok()?;
-    if let Some(bytes) = view.bytes() {
-        return Some(f(bytes));
-    }
+    let view = raw::bif_arg_binary_ref(term)?;
     let bits = view.bit_len();
     if !bits.is_multiple_of(8) {
         return None;
     }
-    let mut copy = vec![0u8; bits / 8];
-    copy_bitstring_range(term, 0, &mut copy, bits).ok()?;
-    Some(f(&copy))
+    let offset = view.start_bit();
+    let bytes = view.bytes();
+    if !offset.is_multiple_of(8) {
+        return Some(raw::with_unaligned_binary_bytes(bytes, offset, bits, f));
+    }
+    let start = offset / 8;
+    Some(f(&bytes[start..start + bits / 8]))
 }
 
 /// Copy `bit_count` bits of `term` from bit `start` into `output`, most significant bit first,
