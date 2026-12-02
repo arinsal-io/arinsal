@@ -82,15 +82,19 @@ identities() ->
     Positive = [erlang:unique_integer([positive]) || _ <- lists:seq(1, N)],
     Monotonic = [erlang:unique_integer([positive, monotonic]) || _ <- lists:seq(1, N)],
     Negative = [erlang:unique_integer() || _ <- lists:seq(1, N)],
+    Default = [erlang:unique_integer([]) || _ <- lists:seq(1, N)],
+    SignedMonotonic = [erlang:unique_integer([monotonic]) || _ <- lists:seq(1, N)],
     {lists:all(fun erlang:is_reference/1, Refs),
      length(lists:usort(Refs)) =:= N,
-     lists:all(fun(X) -> X > 0 end, Positive),
+     lists:all(fun(X) -> is_integer(X) andalso X > 0 end, Positive),
      length(lists:usort(Positive)) =:= N,
-     lists:all(fun(X) -> X > 0 end, Monotonic),
+     lists:all(fun(X) -> is_integer(X) andalso X > 0 end, Monotonic),
      lists:all(fun({A, B}) -> A < B end,
               lists:zip(lists:sublist(Monotonic, N - 1), tl(Monotonic))),
-     lists:all(fun(X) -> X < 0 end, Negative),
-     length(lists:usort(Negative)) =:= N}.
+     lists:all(fun(X) -> is_integer(X) andalso X < 0 end, Negative ++ Default),
+     length(lists:usort(Negative ++ Default)) =:= 2 * N,
+     lists:all(fun(X) -> is_integer(X) andalso X < 0 end, SignedMonotonic),
+     lists:usort(SignedMonotonic) =:= SignedMonotonic}.
 
 concurrent_identities() ->
     Parent = self(),
@@ -341,15 +345,19 @@ fn unique_bifs_match_otp_and_remain_unique_across_schedulers() {
         eprintln!("erl unavailable; skipping unique BIF differential test");
         return;
     };
+    arinsal_vm::Vm::request_eval_plus_s(4);
     let expected = run(&reference, "identities");
-    assert_eq!(expected, OwnedTerm::Tuple(vec![OwnedTerm::atom("true"); 8]));
+    assert_eq!(
+        expected,
+        OwnedTerm::Tuple(vec![OwnedTerm::atom("true"); 10])
+    );
     let beam = reference.compile_named(MODULE, SOURCE, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
     let expected = reference.call(MODULE, "concurrent_identities", &[]);
     let mut vm = crate::common::node();
     vm.load_bytes(&beam).unwrap();
     let actual = vm
-        .eval_scheduled(MODULE, "concurrent_identities", &[], 1)
+        .eval_scheduled(MODULE, "concurrent_identities", &[], 4)
         .unwrap()
         .term;
     assert_eq!(expected, CallResult::Ok(actual.clone()));

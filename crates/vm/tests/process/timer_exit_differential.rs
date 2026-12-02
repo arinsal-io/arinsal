@@ -3,7 +3,7 @@ use arinsal_etf::OwnedTerm;
 
 const SOURCE: &str = r#"
 -module(timer_exit_diff).
--export([run/0, remote_cancel/0]).
+-export([run/0, remote_cancel/0, exit_paused/0, dirty_suspend/0]).
 
 run() ->
     Pid = spawn(fun() -> receive stop -> ok end end),
@@ -26,6 +26,35 @@ remote_cancel() ->
         Parent ! {remote_cancel, Down, erlang:read_timer(Timer)}
     end, [{scheduler, 1}]),
     receive Result -> Result after 6000 -> timeout end.
+
+exit_paused() ->
+    Pid = spawn(fun() -> receive stop -> ok end end),
+    Monitor = erlang:monitor(process, Pid),
+    Before = erlang:send_after(60000, Pid, before_suspend),
+    true = erlang:suspend_process(Pid),
+    During = erlang:send_after(60000, Pid, during_suspend),
+    false = erlang:read_timer(Before),
+    false = erlang:read_timer(During),
+    exit(Pid, kill),
+    receive {'DOWN', Monitor, process, Pid, killed} -> ok after 5000 -> timeout end.
+
+dirty_suspend() ->
+    Parent = self(),
+    Pid = spawn(fun() ->
+        receive go ->
+            Parent ! ready,
+            erts_debug:dirty_cpu(wait, 800),
+            Parent ! continued
+        end
+    end),
+    Timer = erlang:send_after(60000, Pid, late),
+    Pid ! go,
+    receive ready -> ok end,
+    receive after 50 -> ok end,
+    true = erlang:suspend_process(Pid),
+    false = erlang:read_timer(Timer),
+    true = erlang:resume_process(Pid),
+    receive continued -> ok after 5000 -> timeout end.
 "#;
 
 #[test]
@@ -88,6 +117,62 @@ fn remote_scheduler_exit_cancels_timer_owned_by_another_scheduler() {
         CallResult::Ok(actual),
         "remote timer cancellation"
     );
+}
+
+// erl_process.c (erts_continue_exit_process): the paused root is destroyed even when the
+// active tree is empty.
+#[test]
+fn process_exit_destroys_paused_bif_timers() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping paused process-exit timer differential");
+        return;
+    };
+    let beam = reference
+        .compile_named("timer_exit_diff", SOURCE, &[])
+        .expect("compile paused process-exit timer differential");
+    reference
+        .load("timer_exit_diff", &beam)
+        .expect("load paused process-exit timer differential");
+    let expected = reference.call("timer_exit_diff", "exit_paused", &[]);
+
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam)
+        .expect("load paused process-exit timer differential");
+    let actual = vm
+        .eval_scheduled("timer_exit_diff", "exit_paused", &[], 2)
+        .expect("run paused process-exit timer differential")
+        .term;
+
+    similar_asserts::assert_eq!(CallResult::Ok(OwnedTerm::atom("ok")), expected);
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
+}
+
+// erl_hl_timer.c (queue_canceled_timer): a dirty scheduler queues BIF timer cancellation
+// with esdp->no == 0 when it applies a suspend deferred during the dirty BIF.
+#[test]
+fn dirty_suspend_queues_bif_timer_cancellation() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping dirty suspend timer differential");
+        return;
+    };
+    let beam = reference
+        .compile_named("timer_exit_diff", SOURCE, &[])
+        .expect("compile dirty suspend timer differential");
+    reference
+        .load("timer_exit_diff", &beam)
+        .expect("load dirty suspend timer differential");
+    let expected = reference.call("timer_exit_diff", "dirty_suspend", &[]);
+
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam)
+        .expect("load dirty suspend timer differential");
+    let actual = vm
+        .eval_scheduled("timer_exit_diff", "dirty_suspend", &[], 2)
+        .expect("run dirty suspend timer differential")
+        .term;
+
+    similar_asserts::assert_eq!(CallResult::Ok(OwnedTerm::atom("ok")), expected);
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
 }
 
 const RESUME_SOURCE: &str = r#"

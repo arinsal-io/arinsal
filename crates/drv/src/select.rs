@@ -325,7 +325,7 @@ fn arm_dir(state: &mut FdSel, dir: usize) {
 fn disarm(state: &mut FdSel, dir: usize) {
     // erl_check_io.c (abort_tasks): abort through ErtsIoTask.task before clearing selection.
     let slot = &mut state.dirs[dir];
-    if slot.task.as_ref().is_none_or(TaskHandle::abort_io) {
+    if slot.task.as_ref().is_none_or(TaskHandle::abort_non_signal) {
         slot.task = None;
         slot.reg = None;
     }

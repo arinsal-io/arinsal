@@ -1025,7 +1025,7 @@ fn process_info_aux(
         // Port of erts/emulator/beam/erl_bif_info.c:1692 (ERTS_PI_IX_MESSAGES), OTP-29.1.1.
         4 => process_info_item_messages(factory, process, msgq_len, reserve)?,
         // Port of erts/emulator/beam/erl_bif_info.c:1964 (ERTS_PI_IX_DICTIONARY), OTP-29.1.1.
-        9 => process_info_item_dictionary(factory, process, reserve)?,
+        9 => process_info_item_dictionary(factory, process, *reserve, info_reds)?,
         // Port of erts/emulator/beam/erl_bif_info.c:1974 (ERTS_PI_IX_TRAP_EXIT), OTP-29.1.1.
         10 => Term::atom(if src.read(process).trap_exit() {
             arinsal_term::atoms::TRUE
@@ -1274,35 +1274,23 @@ fn process_info_item_messages(
 fn process_info_item_dictionary(
     factory: &mut HeapFactory,
     process: &mut Process,
-    reserve: &mut usize,
+    reserve: usize,
+    info_reds: &mut i32,
 ) -> Result<Term, VmError> {
     let sensitive = process
         .self_pid()
         .is_some_and(|pid| crate::trace::is_sensitive(process, pid));
-    let entries = process
-        .dictionary
-        .as_ref()
-        .filter(|_| !sensitive)
-        // erts_dictionary_copy scans ascending buckets and conses each copied entry.
-        .map(|dictionary| dictionary.entries_reversed())
-        .unwrap_or_default();
-    let mut result = Term::NIL;
-    for (key, value) in entries.into_iter().rev() {
-        let key_words = arinsal_term::size_object(key);
-        let value_words = arinsal_term::size_object(value);
-        let words = key_words
-            .checked_add(value_words)
-            .and_then(|words| words.checked_add(5))
-            .ok_or_else(badarg)?;
-        info_unreserve(reserve, words);
-        result = info_produce(factory, process, *reserve, words, |block| {
-            let key = block.copy_struct(key, key_words)?;
-            let value = block.copy_struct(value, value_words)?;
-            let tuple = block.tuple2(key, value);
-            Ok(block.cons(tuple, result))
-        })
-        .map_err(process_info_term_error)?;
-    }
+    let Some(dictionary) = process.dictionary.as_ref().filter(|_| !sensitive) else {
+        return Ok(Term::NIL);
+    };
+    let result = super::erl_process_dict::erts_dictionary_copy(
+        factory,
+        &mut process.heap,
+        dictionary,
+        reserve,
+    )
+    .map_err(process_info_term_error)?;
+    *info_reds = info_reds.saturating_add((dictionary.len() / 4) as i32);
     Ok(result)
 }
 

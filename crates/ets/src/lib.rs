@@ -1114,7 +1114,7 @@ impl StoredTerm {
         compressed: bool,
         keypos: usize,
         prefix_words: usize,
-    ) -> Result<(), EtsError> {
+    ) -> Result<isize, EtsError> {
         Self::store_term(Some(old), &mut None, term, compressed, keypos, prefix_words)
     }
 
@@ -1163,9 +1163,16 @@ impl StoredTerm {
         compressed: bool,
         keypos: usize,
         prefix_words: usize,
-    ) -> Result<(), EtsError> {
+    ) -> Result<isize, EtsError> {
         if compressed {
-            Self::store_term_comp(old, fresh, term, keypos, prefix_words)
+            if let Some(old) = old {
+                let old_words = old.db_size_words();
+                Self::store_term_comp(Some(old), fresh, term, keypos, prefix_words)?;
+                Ok(old.db_size_words() as isize - old_words as isize)
+            } else {
+                Self::store_term_comp(None, fresh, term, keypos, prefix_words)?;
+                Ok(0)
+            }
         } else {
             dbterm::store_term(old, fresh, term)
         }
@@ -2691,7 +2698,6 @@ impl Table {
             keypos: self.options.keypos,
             compressed: self.options.compressed,
             prefix_words: 2,
-            fixed: self.is_fixed(),
             new_only,
         }
     }
@@ -2737,7 +2743,7 @@ impl Table {
         let compressed = self.options.compressed;
         match &mut self.storage {
             Storage::Hash(storage) => {
-                storage.insert_term_exclusive(object, key, ets_hash(key), options)
+                storage.insert_term_exclusive(object, key, ets_hash(key), options, &self.fixed)
             }
             Storage::Ordered(root) => {
                 let (result, _) = root.put_term(object, key, keypos, compressed, new_only)?;

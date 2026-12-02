@@ -342,7 +342,7 @@ pub(crate) fn handle_cla(
         let (has_roots, scan_reds) = if process.heap.gc_enabled() {
             check_copy_literal_area_gc_need(
                 &mut process.heap,
-                process.dictionary.as_deref(),
+                process.dictionary.as_ref(),
                 process
                     .persistent_get_all
                     .as_ref()
@@ -560,7 +560,7 @@ pub(crate) fn copy_literal_area(
 // Port of erts/emulator/beam/beam_bif_load.c:1006 (erts_check_copy_literals_gc_need), OTP-29.1.1.
 pub(crate) fn check_copy_literal_area_gc_need(
     heap: &mut arinsal_term::ProcessHeap,
-    dictionary: Option<&crate::proc_create::ProcDict>,
+    dictionary: Option<&super::erl_process_dict::ProcDict>,
     persistent_result: Option<Term>,
     area: &RetiredArea,
 ) -> (bool, i32) {
@@ -592,12 +592,9 @@ pub(crate) fn check_copy_literal_area_gc_need(
         return (true, literal_scan_reds(scanned));
     }
     if let Some(dictionary) = dictionary {
-        let words = dictionary.literal_scan_words();
-        scanned = scanned.saturating_add(words);
-        if dictionary
-            .entries()
-            .any(|(key, value)| area.contains(key) || area.contains(value))
-        {
+        let buckets = dictionary.buckets();
+        scanned = scanned.saturating_add(buckets.len());
+        if buckets.iter().copied().any(|bucket| area.contains(bucket)) {
             return (true, literal_scan_reds(scanned));
         }
     }
@@ -645,7 +642,7 @@ fn erts_check_copy_literals_gc_need_max_reds(process: &Process) -> i32 {
             process
                 .dictionary
                 .as_ref()
-                .map_or(0, |dictionary| dictionary.literal_scan_words()),
+                .map_or(0, |dictionary| dictionary.buckets().len()),
         );
     words
         .div_ceil(512)
@@ -4632,20 +4629,17 @@ fn rewrite_roots(
         process.heap.stack_set(index, term);
         copied += u32::from(did);
     }
-    if let Some(dictionary) = process.dictionary.as_ref() {
-        let entries = dictionary.entries().collect::<Vec<_>>();
-        let mut rewritten = Vec::with_capacity(entries.len());
-        for (key, value) in entries {
-            let (key, key_copied) =
-                rewrite_root(process, key, areas, &mut shared_copy, &mut frag_index)?;
-            let (value, value_copied) =
-                rewrite_root(process, value, areas, &mut shared_copy, &mut frag_index)?;
-            rewritten.push((key, value));
-            copied += u32::from(key_copied) + u32::from(value_copied);
-        }
-        if let Some(dictionary) = process.dictionary.as_mut() {
-            dictionary.assign_entries(&rewritten);
-        }
+    // Port of erl_gc.c (offset_rootset, ProcDict range), OTP-29.1.1.
+    let bucket_count = process
+        .dictionary
+        .as_ref()
+        .map_or(0, |dict| dict.buckets().len());
+    for slot in 0..bucket_count {
+        let bucket = process.dictionary.as_ref().unwrap().buckets()[slot];
+        let (updated, did) =
+            rewrite_root(process, bucket, areas, &mut shared_copy, &mut frag_index)?;
+        process.dictionary.as_mut().unwrap().buckets_mut()[slot] = updated;
+        copied += u32::from(did);
     }
     if let Some(result) = process
         .persistent_get_all

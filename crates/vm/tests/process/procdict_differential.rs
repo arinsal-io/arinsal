@@ -1,6 +1,7 @@
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use arinsal_vm::Vm;
+use similar_asserts::assert_eq;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant};
 const MODULE: &str = "procdict_differential";
 const SOURCE: &str = r#"
 -module(procdict_differential).
--export([atom_count/0, pad_to/1, run0/0, run1/0, run10/0, run5000/0, run_aligned/2, run_aligned_info/2, run_aligned_digest/2, run_aligned_preview/2, run_aligned_checkpoints/2, run_ints/0, run_nonatoms/0, bench/0]).
+-export([atom_count/0, pad_to/1, run0/0, run1/0, run10/0, run5000/0, run_aligned/2, run_aligned_info/2, run_aligned_digest/2, run_aligned_preview/2, run_aligned_checkpoints/2, run_ints/0, run_nonatoms/0, order_1_to_200/0, retired_literal/0, bench/0]).
 
 atom_count() -> erlang:system_info(atom_count).
 pad_to(Target) -> pad_to(erlang:system_info(atom_count), Target, 1).
@@ -86,6 +87,68 @@ run(N) ->
     After = {get(), get_keys(), get_keys({updated, 1}), process_info(self(), dictionary)},
     All = erase(),
     {Put, Old, Gets, Before, Erased, After, All, get(), get_keys()}.
+
+order_1_to_200() ->
+    lists:foreach(fun(N) -> io:format("~w~n", [{N, order_scenario(N)}]) end,
+                  lists:seq(1, 200)).
+
+collision_key(I) -> 32 * I - 16384.
+
+order_scenario(N) ->
+    Parent = self(), Ref = make_ref(),
+    spawn(fun() ->
+        Is = lists:seq(1, N),
+        [begin
+             put(collision_key(I), case I rem 2 of 0 -> {value, even}; _ -> odd end),
+             case I rem 5 of
+                 0 -> erase(collision_key(I - 2));
+                 _ -> ok
+             end
+         end || I <- Is],
+        Snapshot = get(),
+        true = erlang:garbage_collect(),
+        Replaced = [put(collision_key(I), case I rem 2 of
+                         0 -> even;
+                         _ -> {value, odd}
+                     end) || I <- Is, I rem 3 =:= 0],
+        Before = {get(), get_keys(), get_keys({value, even}), process_info(self(), dictionary)},
+        Erased = [erase(collision_key(I)) || I <- Is, I rem 4 =/= 0],
+        true = erlang:garbage_collect(),
+        After = {get(), get_keys(), get_keys({value, even}), process_info(self(), dictionary)},
+        All = erase(),
+        Parent ! {Ref, {Snapshot, Replaced, Before, Erased, After, All, get()}}
+    end),
+    receive {Ref, Result} -> Result end.
+
+retired_literal() ->
+    Key = {procdict_differential, self()},
+    persistent_term:put(Key, {lists:seq(1, 64), binary:copy(<<1, 2, 3>>, 32)}),
+    [Collector] = [P || P <- processes(),
+                        {current_function, {erts_literal_area_collector, _, _}}
+                            <- [process_info(P, current_function)]],
+    1 = erlang:trace(Collector, true, ['receive']),
+    Parent = self(),
+    Pid = spawn(fun() ->
+        put(1, persistent_term:get(Key)),
+        put(9, other),
+        Parent ! ready,
+        receive finish -> Parent ! {result, erase()} end
+    end),
+    receive ready -> ok end,
+    true = persistent_term:erase(Key),
+    Area = receive
+        {trace, Collector, 'receive', {copy_literals, {AreaId, init, Pid}, need_gc}} ->
+            AreaId
+    after 10000 ->
+        exit(dictionary_literal_scan_timeout)
+    end,
+    receive
+        {trace, Collector, 'receive', {copy_literals, {Area, need_gc, Pid}, ok}} ->
+            Pid ! finish
+    after 10000 ->
+        exit(dictionary_literal_copy_timeout)
+    end,
+    receive {result, Result} -> Result end.
 
 bench() ->
     N = 2000,
@@ -232,6 +295,39 @@ fn process_dictionary_bucket_order_matches_one_shot_otp() {
             mismatch.map(|at| &expected[at.saturating_sub(1000)..(at + 1000).min(expected.len())]),
         );
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn process_dictionary_order_for_every_size_through_200_matches_otp() {
+    let dir = compile_fixture();
+    let arinsal = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/arinsal");
+    let eval = format!("{MODULE}:order_1_to_200(), halt().");
+    let args = one_shot_args(&dir, &eval);
+    for (flags, name) in [(&[][..], "default"), (&["+hpds17"][..], "+hpds17")] {
+        let args = flags.iter().copied().chain(args.iter().map(String::as_str));
+        let args = args.collect::<Vec<_>>();
+        let expected = timed_output(Path::new("erl"), &args);
+        let actual = timed_output(&arinsal, &args);
+        assert_eq!(expected.lines().count(), 200, "{name}");
+        assert_eq!(actual.lines().count(), 200, "{name}");
+        for (index, (expected, actual)) in expected.lines().zip(actual.lines()).enumerate() {
+            assert_eq!(expected, actual, "{name}, {} keys", index + 1);
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn process_dictionary_keeps_retired_literal_through_gc() {
+    let dir = compile_fixture();
+    let arinsal = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/arinsal");
+    let eval = format!("io:format(\"~w~n\", [{MODULE}:retired_literal()]), halt().");
+    let args = one_shot_args(&dir, &eval);
+    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    let expected = timed_output(Path::new("erl"), &args);
+    let actual = timed_output(&arinsal, &args);
+    assert_eq!(expected, actual);
     let _ = std::fs::remove_dir_all(dir);
 }
 

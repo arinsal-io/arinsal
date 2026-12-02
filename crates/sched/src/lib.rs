@@ -165,33 +165,6 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-#[cfg(test)]
-pub(crate) mod timer_test_support {
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-
-    static LAST_PORT: AtomicUsize = AtomicUsize::new(0);
-    static LAST_EPOCH: AtomicU64 = AtomicU64::new(0);
-
-    pub(crate) fn reset_port_timeout() {
-        LAST_PORT.store(0, Ordering::SeqCst);
-        LAST_EPOCH.store(0, Ordering::SeqCst);
-    }
-
-    pub(crate) fn port_timeout() -> (usize, u64) {
-        (
-            LAST_PORT.load(Ordering::SeqCst),
-            LAST_EPOCH.load(Ordering::SeqCst),
-        )
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "Rust" fn erts_port_timeout_proc(port: *mut (), epoch: u64, _tmr: u64) -> bool {
-        LAST_PORT.store(port.addr(), Ordering::SeqCst);
-        LAST_EPOCH.store(epoch, Ordering::SeqCst);
-        // The test port never cancels its timer: the timeout always wins its word.
-        true
-    }
-}
 use timer::{BifTimerTree, CanceledTimerQueue, TimerPtr, Wheel};
 
 /// `doing_sys_schedule`: one scheduler at a time owns the scheduler pollset.
@@ -1902,7 +1875,11 @@ pub trait Task: Send + 'static {
     fn finish_dirty_job(&mut self, _result: Box<dyn std::any::Any>, _esdp: &Self::SchedulerData) {}
     /// Apply suspend signals deferred while the process was executing dirty.
     // Port of erts/emulator/beam/beam_common.c:176 (erts_dirty_process_main), OTP-29.1.1.
-    fn erts_proc_sig_handle_pending_suspend(&mut self) {}
+    fn erts_proc_sig_handle_pending_suspend(&mut self, _ctx: &RunCtx<'_, Self>)
+    where
+        Self: Sized,
+    {
+    }
     /// The [`Task::SchedulerData`] of a dirty scheduler.
     ///
     /// Port of erts/emulator/beam/erl_process.c:6032 (init_scheduler_data: a dirty
@@ -2556,16 +2533,15 @@ impl<M: SignalMessage> std::fmt::Debug for SignalProbe<M> {
 
 /// Process-local words `erts_continue_exit_process` tests before taking a global table lock.
 ///
-/// Low 16 bits are "this process has the resource" (`p->reg`, `F_USING_DB`, `p->bif_timers`,
+/// Low 16 bits are "this process has the resource" (`p->reg`, `F_USING_DB`,
 /// …). High 16 bits are "exit has finished that resource", so a late registration
-/// can see the process is already gone and roll back. Port of erl_process.c:14301 (`bif_timers`),
-/// 14362 (`F_USING_DB`), 14424 (`p->common.u.alive.reg`), 14215 (code-permission xstate) and
+/// can see the process is already gone and roll back. Port of
+/// erl_process.c:14362 (`F_USING_DB`), 14424 (`p->common.u.alive.reg`), 14215 (code-permission xstate) and
 /// OTP-29.1.1. Trace flags are not here: exit reads `ERTS_P_ALL_TRACE_FLAGS` (erl_ptab.h).
 pub mod proc_flags {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     pub const USING_DB: u32 = 1 << 0;
-    pub const BIF_TIMERS: u32 = 1 << 1;
     pub const PORTS: u32 = 1 << 2;
     pub const DDLL: u32 = 1 << 3;
     pub const CODE_PERM: u32 = 1 << 4;
@@ -2573,7 +2549,8 @@ pub mod proc_flags {
     pub const NODE_MON: u32 = 1 << 6;
     pub const REG: u32 = 1 << 7;
     pub const OWNED_TIMERS: u32 = 1 << 11;
-    pub const ALL: u32 = (1 << 12) - 1;
+    pub const ALL: u32 =
+        USING_DB | PORTS | DDLL | CODE_PERM | SYS_MON | NODE_MON | REG | OWNED_TIMERS;
     const DONE_SHIFT: u32 = 16;
 
     /// Bits whose global tables exit must still visit.
@@ -5048,7 +5025,8 @@ impl<T: Task> Inner<T> {
         rsched_id: usize,
         timer: TimerPtr<T>,
     ) {
-        let source_scheduler_no = esdp.worker.expect("timer cancellation runs on a scheduler") + 1;
+        // erl_process.c (init_scheduler_data): dirty schedulers have esdp->no == 0.
+        let source_scheduler_no = esdp.scheduler_id().unwrap_or(0);
         if timer::queue_canceled_timer(
             &self.scheduler_data[rsched_id - 1],
             source_scheduler_no,
@@ -6410,27 +6388,13 @@ impl<T: Task> Inner<T> {
             .store(rq.waiting.load(Ordering::Relaxed) - 1, Ordering::Relaxed);
     }
 
-    fn destroy_paused_bif_timers(&self, pid: Pid) {
-        // Port of erts/emulator/beam/erl_hl_timer.c:2988 (erts_destroy_paused_bif_timers).
-        let _ = self.table.with_live(pid, |process| {
-            process.lock_btm().paused.take();
-        });
-    }
-
     /// Pause (`erts_pause_bif_timers`) or resume (`erts_resume_paused_bif_timers`) the BIF
     /// timers aimed at `pid`. The pause cancels each timer through the receiver's own tree
     /// under its BTM lock, whichever scheduler's wheel holds it, and keeps its message and time
     /// left in the receiver's paused list; nested pauses only count.
     // Port of erts/emulator/beam/erl_hl_timer.c:2874 (erts_pause_bif_timers) and :2949
     // (erts_resume_paused_bif_timers), OTP-29.1.1.
-    fn pause_bif_timers(
-        &self,
-        esdp: &ErtsSchedulerData<T>,
-        process: &Process<T>,
-        btm: &mut ProcBtm<T>,
-    ) {
-        // Exit has to destroy the paused list (erts_destroy_paused_bif_timers).
-        proc_flags::publish(&process.exit_flags, proc_flags::BIF_TIMERS);
+    fn pause_bif_timers(&self, esdp: &ErtsSchedulerData<T>, btm: &mut ProcBtm<T>) {
         if let Some(paused) = btm.paused.as_mut() {
             paused.count += 1;
             return;
@@ -6456,29 +6420,26 @@ impl<T: Task> Inner<T> {
 
     /// The last resume re-arms the held timers with the time they had left, each with a fresh
     /// identity, on the resuming scheduler's wheel.
-    fn resume_bif_timers(&self, esdp: &ErtsSchedulerData<T>, process: &Process<T>) {
-        let list = {
-            let mut btm = process.lock_btm();
-            let Some(held) = btm.paused.as_mut() else {
-                return;
-            };
-            held.count -= 1;
-            if held.count > 0 {
-                return;
-            }
-            btm.paused.take().map(|held| held.list).unwrap_or_default()
-        };
-        // create_paused_bif_timer on erts_proc_sched_data(c_p): the resuming process's
-        // scheduler.
-        // erts_resume_paused_bif_timers makes a new reference for each re-created timer: the
-        // reference the timer was started with no longer reaches it.
-        let Some(receiver) = process.pid().to_term() else {
+    // Port of erts/emulator/beam/erl_hl_timer.c (erts_resume_paused_bif_timers), OTP-29.1.1.
+    fn resume_bif_timers(&self, esdp: &ErtsSchedulerData<T>, process: ProcPtr<T>) {
+        let mut btm = process.lock_btm();
+        let ProcBtm { tree, paused } = &mut *btm;
+        let held = paused.as_mut().expect("BIF timers were paused");
+        held.count -= 1;
+        if held.count > 0 {
             return;
-        };
-        for (remaining, message) in list {
-            let pos = self.relative_bif_timeout(esdp, remaining);
-            self.setup_bif_timer(esdp, receiver, pos, message, self.btm_refn(esdp));
         }
+        // OTP prepends paused timers and consumes the list from its head.
+        while let Some((remaining, message)) = held.list.pop() {
+            let wheel = &esdp
+                .timer_wheel()
+                .expect("normal scheduler timer service")
+                .wheel;
+            let pos = self.relative_bif_timeout(esdp, remaining);
+            let timer = wheel.insert_bif_timer(pos, None, self.btm_refn(esdp), message);
+            Wheel::link_bif_target(timer, process.inc_refc(), tree);
+        }
+        *paused = None;
     }
 
     /// `esdp->timer_wheel` of the calling thread when it is scheduler `worker` of this
@@ -6967,19 +6928,24 @@ impl<T: Task> Inner<T> {
     // Port of erts/emulator/beam/erl_hl_timer.c:3031 (erts_set_port_timer ->
     // create_tw_timer / create_hl_timer with erts_get_scheduler_data()), OTP-29.1.1.
     /// Returns the `ErtsTimer *` word for `prt->common.timer`; its reference is the handle's.
-    fn start_port_timer(&self, ms: u64, receiver: PortTimerReceiver) -> u64 {
-        debug_assert!(
-            ms > 0,
-            "a zero port timeout creates no timer (erts_set_port_timer)"
-        );
-        let worker = self
-            .current_worker()
-            .expect("a port timer is set by the scheduler executing the port");
-        let deadline = self.clock.timeout_pos(ms);
-        self.with_owner_timer_service(worker, |service| {
-            service.wheel.insert_port(deadline, receiver)
+    fn start_port_timer(&self, ms: i64, receiver: PortTimerReceiver) -> u64 {
+        debug_assert_ne!(ms, 0, "a zero port timeout creates no timer");
+        erts_get_scheduler_data::<T, _>(|esdp| {
+            let now = erl_time_sup::erts_get_monotonic_time(esdp);
+            let (deadline, hlt) = if ms < 0 {
+                (now / 1_000_000, false)
+            } else {
+                (
+                    now.div_ceil(1_000_000) + ms as u64,
+                    ms >= twheel::TIMER_WHEEL_MSEC,
+                )
+            };
+            esdp.timer_wheel()
+                .expect("a port timer is created on a normal scheduler")
+                .wheel
+                .insert_port(hlt, deadline, receiver)
         })
-        .expect("the current scheduler owns its timer service")
+        .expect("a port timer is set by the scheduler executing the port")
     }
 
     /// A callback timer on `esdp->timer_wheel` of the calling scheduler.
@@ -7009,6 +6975,7 @@ impl<T: Task> Inner<T> {
     fn setup_bif_timer(
         &self,
         esdp: &ErtsSchedulerData<T>,
+        caller: Option<&ProcRef<T>>,
         rcvr: arinsal_term::Term,
         position: TimeoutPos,
         message: T::Message,
@@ -7024,31 +6991,19 @@ impl<T: Task> Inner<T> {
             let Some(pid) = pid else {
                 return true;
             };
-            let linked = self
-                .table
-                .with_live_managed(pid, |process| {
-                    let receiver = process.clone();
-                    let mut btm = process.lock_btm();
-                    if !proc_flags::publish(&process.exit_flags, proc_flags::BIF_TIMERS)
-                        || process.input.state().load(Ordering::Acquire) & psflg::EXITING != 0
-                    {
-                        return None;
-                    }
-                    if let Some(paused) = btm.paused.as_mut() {
-                        Wheel::create_paused_bif_timer(timer, paused, || {
-                            self.time_left_now_ms(esdp)
-                        });
-                        Some(false)
-                    } else {
-                        Wheel::link_bif_target(timer, receiver, &mut btm.tree);
-                        Some(true)
-                    }
-                })
-                .flatten();
-            if linked != Some(true) {
+            let linked = process_lock::pid2proc_btm(esdp, caller, pid, |receiver, btm| {
+                if let Some(paused) = btm.paused.as_mut() {
+                    Wheel::create_paused_bif_timer(timer, paused, || self.time_left_now_ms(esdp));
+                    false
+                } else {
+                    Wheel::link_bif_target(timer, receiver, &mut btm.tree);
+                    true
+                }
+            });
+            if linked != Ok(true) {
                 wheel.discard_unlinked_bif_timer(timer);
             }
-            linked.is_some()
+            linked.is_ok()
         }
     }
 
@@ -7629,7 +7584,7 @@ impl<T: Task> RunCtx<'_, T> {
 }
 
 impl<T: Task> Process<T> {
-    /// Process-local exit words (`p->flags`, `p->reg`, `p->bif_timers`, trace flags).
+    /// Process-local exit words (`p->flags`, `p->reg`).
     // Port of erts/emulator/beam/erl_process.h (Process.flags), OTP-29.1.1.
     pub fn exit_flags(&self) -> &AtomicU32 {
         &self.exit_flags
@@ -7708,15 +7663,6 @@ impl<T: Task> Process<T> {
 }
 
 impl<T: Task> RunCtx<'_, T> {
-    /// Cancel pending BIF timers aimed at a terminating process.
-    pub fn cancel_target_timers(
-        &mut self,
-        pid: Pid,
-        reds: &mut isize,
-        yield_state: &mut Option<BifTimerYieldState>,
-    ) -> bool {
-        erts_cancel_bif_timers(self.esdp, pid, reds, yield_state)
-    }
     /// Release the main lock of a child returned by `Scheduler::spawn_unscheduled_*` and
     /// schedule it on this scheduler's run queue (no table lookup). A worker-local child runs
     /// before this worker parks.
@@ -7893,7 +7839,14 @@ impl<T: Task> RunCtx<'_, T> {
         message: T::Message,
         refn: [u32; 3],
     ) {
-        erts_schedule_timer(self.esdp, rcvr, timeout_pos, message, refn);
+        self.esdp.run_queue.setup_bif_timer(
+            self.esdp,
+            Some(&self.proc),
+            rcvr,
+            timeout_pos,
+            message,
+            refn,
+        );
     }
 
     /// `access_sched_local_btm`'s `access_btm` of a timer on this scheduler: the time left,
@@ -7982,7 +7935,7 @@ impl<T: Task> Process<T> {
     /// Access a remote scheduler's timer through this process's BIF-timer tree.
     // Port of erts/emulator/beam/erl_hl_timer.c (try_access_sched_remote_btm, access_btm),
     // OTP-29.1.1.
-    pub fn try_access_sched_remote_btm(
+    fn try_access_sched_remote_btm(
         &self,
         esdp: &ErtsSchedulerData<T>,
         refn: [u32; 3],
@@ -7990,7 +7943,12 @@ impl<T: Task> Process<T> {
     ) -> Option<Option<u64>> {
         let rq = &*esdp.run_queue;
         // Thread progress keeps the timer readable after releasing BTM.
-        let timer = self.lock_btm().tree.lookup_timer(refn)?;
+        let btm = self.lock_btm();
+        if self.proc_state().load(Ordering::Acquire) & psflg::EXITING != 0 {
+            return None;
+        }
+        let timer = btm.tree.lookup_timer(refn)?;
+        drop(btm);
         let Some((remaining, unlinked)) = timer.access_btm(cancel, || rq.time_left_now_ms(esdp))
         else {
             return Some(None);
@@ -8721,7 +8679,9 @@ pub fn erts_schedule_thr_prgr_later_op_current<T: Task>(
     .is_some()
 }
 
-/// Port of erl_process.c:2361 (`erts_schedule_thr_prgr_later_cleanup_op`) using this thread's `esdp`.
+/// Schedule cleanup on the current normal scheduler.
+// Port of erts/emulator/beam/erl_process.c:2361
+// (erts_schedule_thr_prgr_later_cleanup_op), OTP-29.1.1.
 pub fn erts_schedule_thr_prgr_later_cleanup_op_current<T: Task>(
     later_func: fn(*mut ()),
     later_data: *mut (),
@@ -8729,7 +8689,14 @@ pub fn erts_schedule_thr_prgr_later_cleanup_op_current<T: Task>(
     size: usize,
 ) -> bool {
     erts_get_scheduler_data::<T, _>(|esdp| {
-        erts_schedule_thr_prgr_later_cleanup_op(esdp, later_func, later_data, lop, size);
+        debug_assert!(!esdp.sched_type.is_dirty());
+        esdp.aux_work_data
+            .enqueue_later_op(thr_progress::raw::LaterOpArgs {
+                func: later_func,
+                data: later_data,
+                lop,
+                size: Some(size),
+            });
     })
     .is_some()
 }
@@ -9069,50 +9036,38 @@ pub fn erts_msacc_gather<T: Task>(
 
 /// Cancel the exiting process's BIF timers by destroying its intrusive tree in place.
 // Port of erts/emulator/beam/erl_hl_timer.c (exit_cancel_bif_timer, erts_cancel_bif_timers),
-// and erl_process.c (erts_continue_exit_process: `ERTS_CONTINUE_EXIT_TIMERS`), OTP-29.1.1.
-pub fn erts_cancel_bif_timers<T: Task>(
+// OTP-29.1.1.
+fn erts_cancel_bif_timers<T: Task>(
     esdp: &ErtsSchedulerData<T>,
-    pid: Pid,
+    tree: &mut BifTimerTree<T>,
     reds: &mut isize,
     yield_state: &mut Option<BifTimerYieldState>,
 ) -> bool {
     const BTM_CANCEL_REDS: isize = 80;
-    let rq = &*esdp.run_queue;
-    rq.destroy_paused_bif_timers(pid);
     let mut cursor = yield_state
         .as_ref()
         .map_or_else(BifTimerYieldCursor::default, BifTimerYieldState::cursor);
-    let result = rq.table.with_live(pid, |process| {
-        let mut btm = process.lock_btm();
-        btm.tree
-            .foreach_destroy_yielding(&mut cursor, *reds, |mut node, _reds| {
-                let (timer, sid, canceled) = node.as_mut().exit_cancel();
-                if canceled {
-                    // The process tree's reference goes with the timer to its owner's cleanup.
-                    if esdp.worker == Some(sid - 1) {
-                        let service = esdp
-                            .timer_wheel()
-                            .expect("the current scheduler owns a timer service");
-                        service.wheel.cleanup_canceled(timer);
-                    } else {
-                        rq.queue_canceled_timer(esdp, sid, timer);
-                    }
-                } else if node.as_ref().release_timer_btm_reference() {
-                    // The wheel already let the timer go (it timed out, or it left the wheel
-                    // after a cancel): `tw_timer_dec_refc` / `hl_timer_dec_refc` reaching zero
-                    // on this scheduler schedules the destroy on this scheduler.
-                    node.destroy_released_timer(
-                        erts_schedule_thr_prgr_later_cleanup_op_current::<T>,
-                    );
-                }
-                BTM_CANCEL_REDS
-            })
+    *reds = tree.foreach_destroy_yielding(&mut cursor, *reds, |timer, _reds| {
+        let sid = timer.sid();
+        if timer.exit_cancel_bif_timer() {
+            // The process tree's reference goes with the timer to its owner's cleanup.
+            if esdp.worker == Some(sid - 1) {
+                let service = esdp
+                    .timer_wheel()
+                    .expect("the current scheduler owns a timer service");
+                service.wheel.cleanup_canceled(timer);
+            } else {
+                esdp.run_queue.queue_canceled_timer(esdp, sid, timer);
+            }
+        } else {
+            // The wheel already let the timer go (it timed out, or it left the wheel
+            // after a cancel): `tw_timer_dec_refc` / `hl_timer_dec_refc` reaching zero
+            // on this scheduler schedules the destroy on this scheduler.
+            timer.release_exiting_bif_timer(erts_schedule_thr_prgr_later_cleanup_op_current::<T>);
+        }
+        BTM_CANCEL_REDS
     });
-    let Some(reds_left) = result else {
-        return true;
-    };
-    *reds = reds_left;
-    if reds_left > 0 {
+    if *reds > 0 {
         yield_state.take();
         true
     } else {
@@ -9523,7 +9478,8 @@ pub(crate) fn setup_bif_timer_self<T: Task>(
     let pos = rq.relative_bif_timeout(esdp, ms);
     let rcvr = pid.to_term().ok_or(Error::NoProcess)?;
     let refn = rq.btm_refn(esdp);
-    rq.setup_bif_timer(esdp, rcvr, pos, msg, refn)
+    let caller = current_main_holder(esdp);
+    rq.setup_bif_timer(esdp, caller.as_deref(), rcvr, pos, msg, refn)
         .then(|| unique::ordinary_ref_key(refn))
         .ok_or(Error::NoProcess)
 }
@@ -9562,19 +9518,6 @@ pub fn erts_parse_bif_timer_timeout<T: Task>(
         hlt: delay >= twheel::TIMER_WHEEL_MSEC as u64,
         short_time,
     })
-}
-
-/// Schedule a message timer at a previously parsed timeout position.
-// Port of erts/emulator/beam/erl_hl_timer.c (`setup_bif_timer`), OTP-29.1.1.
-pub fn erts_schedule_timer<T: Task>(
-    esdp: &ErtsSchedulerData<T>,
-    rcvr: arinsal_term::Term,
-    timeout_pos: TimeoutPos,
-    message: T::Message,
-    refn: [u32; 3],
-) {
-    esdp.run_queue
-        .setup_bif_timer(esdp, rcvr, timeout_pos, message, refn);
 }
 
 /// `access_btm` of the timer `refn` in this scheduler's `btm_tree`.
@@ -11287,14 +11230,13 @@ impl<T: Task> Scheduler<T> {
             .is_ok()
     }
 
-    /// Start a port timer (`ms > 0`) on the timer wheel of the scheduler executing the port.
+    /// Start a port timer (`ms != 0`) on the timer wheel of the scheduler executing the port.
     /// Returns the `ErtsTimer *` word the port keeps in `prt->common.timer`: it holds one of
-    /// the timer's two references until the receiver's timeout wins the word
-    /// (`erts_port_timeout_proc` returns `true`) or the port passes it to
-    /// [`Scheduler::cancel_port_timer`].
+    /// the timer's two references until the receiver's timeout wins the word or the port
+    /// passes it to [`Scheduler::cancel_port_timer`].
     ///
     /// Port of erts/emulator/beam/erl_hl_timer.c:3031 (erts_set_port_timer), OTP-29.1.1.
-    pub fn start_port_timer(&self, ms: u64, receiver: PortTimerReceiver) -> u64 {
+    pub fn start_port_timer(&self, ms: i64, receiver: PortTimerReceiver) -> u64 {
         self.inner.start_port_timer(ms, receiver)
     }
 
@@ -11318,33 +11260,14 @@ impl<T: Task> Scheduler<T> {
     pub fn bif_timers_of(&self, pid: Pid) -> usize {
         self.inner
             .table
-            .with_live(pid, |process| process.lock_btm().tree.len())
+            .with_live(pid, |process| {
+                let btm = process.lock_btm();
+                if process.proc_state().load(Ordering::Acquire) & psflg::EXITING != 0 {
+                    return 0;
+                }
+                btm.tree.len()
+            })
             .unwrap_or(0)
-    }
-
-    /// Hold every BIF timer aimed at `pid` until [`Scheduler::resume_target_timers`]; used
-    /// while the process is suspended.
-    ///
-    /// Port of erts/emulator/beam/erl_hl_timer.c:2874 (erts_pause_bif_timers), OTP-29.1.1.
-    pub fn pause_target_timers(&self, pid: Pid) {
-        erts_get_scheduler_data::<T, _>(|esdp| {
-            if let Some(process) = self.inner.table.lookup(pid) {
-                self.inner
-                    .pause_bif_timers(esdp, &process, &mut process.lock_btm());
-            }
-        })
-        .expect("BIF timers are paused on a scheduler thread");
-    }
-    /// Re-arm the timers held by [`Scheduler::pause_target_timers`] with their remaining time.
-    ///
-    /// Port of erts/emulator/beam/erl_hl_timer.c:2949 (erts_resume_paused_bif_timers), OTP-29.1.1.
-    pub fn resume_target_timers(&self, pid: Pid) {
-        erts_get_scheduler_data::<T, _>(|esdp| {
-            if let Some(process) = self.inner.table.lookup(pid) {
-                self.inner.resume_bif_timers(esdp, &process);
-            }
-        })
-        .expect("BIF timers are resumed on a scheduler thread");
     }
 }
 
@@ -12710,7 +12633,9 @@ fn run_slice<T: Task>(
         }
         None => virtual_reds + 1,
     };
-    cell.task_mut().erts_proc_sig_handle_pending_suspend();
+    esdp.with_ctx(&mut CP::new(process, &mut cell), |c_p, ctx| {
+        c_p.task().erts_proc_sig_handle_pending_suspend(ctx);
+    });
     erts_proc_sig_send_pending(esdp);
     (cell.keep_locked(), calls)
 }

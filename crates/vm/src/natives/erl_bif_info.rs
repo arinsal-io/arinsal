@@ -740,15 +740,17 @@ pub(crate) extern "C" fn fun_info_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
         return crate::natives::bif::bif_badarg(c_p);
     }
     let funp = crate::natives::raw::fun_val(fun);
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+    let process = crate::raw::beam_common_ffi::process_mut(c_p);
     let local = crate::natives::raw::is_local_fun(funp);
-    let local_entry = local.then(|| crate::natives::raw::local_fun_entry(funp));
-    let mfa = if let Some(entry) = local_entry {
-        crate::erl_fun::erts_get_fun_mfa(entry)
+    let (entry, mfa) = if local {
+        let entry = crate::natives::raw::local_fun_entry(funp);
+        let mfa = crate::erl_fun::erts_get_fun_mfa(entry, crate::code_ix::erts_active_code_ix());
+        (Some(entry), mfa)
     } else {
-        Some(&crate::natives::raw::export_fun_entry(funp).info.mfa)
+        (
+            None,
+            Some(&crate::natives::raw::export_fun_entry(funp).info.mfa),
+        )
     };
     const KEY_TYPE: Term = Term::atom(atoms::TYPE);
     const KEY_PID: Term = Term::atom(atoms::PID);
@@ -765,87 +767,60 @@ pub(crate) extern "C" fn fun_info_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
     let value = match what {
         KEY_TYPE => Term::atom(if local { atoms::LOCAL } else { atoms::EXTERNAL }),
         // erts_init_process_id is set by erl_first_process_otp before any process runs.
-        KEY_PID => {
-            let value = if local {
-                process
-                    .runtime
-                    .init_process_id
-                    .get()
-                    .copied()
-                    .and_then(|pid| pid.to_term())
-                    .expect("erts_init_process_id is set before any process runs")
-            } else {
-                undefined
-            };
-            return process.heap.halloc_tuple2(what, value).tagged_word();
-        }
-        KEY_MODULE => {
-            let module = if let Some(entry) = local_entry {
-                if let Some(mfa) = mfa {
-                    crate::native_hooks::from_raw(mfa.module).as_atom().unwrap()
-                } else {
-                    entry.module
-                }
-            } else {
-                crate::natives::raw::export_fun_entry(funp).module()
-            };
-            Term::atom(module)
-        }
-        KEY_NEW_INDEX => match local_entry {
-            Some(entry) => Term::small(i64::from(entry.index)).unwrap(),
-            None => undefined,
+        KEY_PID if local => process
+            .runtime
+            .init_process_id
+            .get()
+            .copied()
+            .and_then(|pid| pid.to_term())
+            .expect("erts_init_process_id is set before any process runs"),
+        KEY_PID => undefined,
+        // An unloaded local fun still retains its module in its fun entry.
+        KEY_MODULE => match mfa {
+            Some(mfa) => crate::native_hooks::from_raw(mfa.module),
+            None => Term::atom(entry.expect("unloaded local fun entry").module),
         },
-        KEY_NEW_UNIQ => {
-            let value = if let Some(entry) = local_entry {
-                TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-                    .binary(&entry.uniq)
-                    .expect("HAlloc")
-            } else {
-                undefined
-            };
-            return process.heap.halloc_tuple2(what, value).tagged_word();
-        }
-        KEY_INDEX => match local_entry {
-            Some(entry) => Term::small(i64::from(entry.old_index)).unwrap(),
-            None => undefined,
-        },
-        KEY_UNIQ => match local_entry {
-            Some(entry) => Term::small(i64::from(entry.old_uniq)).unwrap(),
-            None => undefined,
-        },
+        KEY_NEW_INDEX => entry.map_or(undefined, |entry| Term::make_small(i64::from(entry.index))),
+        KEY_NEW_UNIQ => entry.map_or(undefined, |entry| {
+            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
+                .new_binary_from_data(&entry.uniq)
+        }),
+        KEY_INDEX => entry.map_or(undefined, |entry| {
+            Term::make_small(i64::from(entry.old_index))
+        }),
+        KEY_UNIQ => entry.map_or(undefined, |entry| {
+            Term::make_small(i64::from(entry.old_uniq))
+        }),
         KEY_ENV => {
             let num_free = if local {
                 crate::natives::raw::fun_num_free(funp)
             } else {
                 0
             };
-            let hp = process.heap.alloc_halloc(3 + 2 * num_free);
+            let mut hp = process.heap.alloc_halloc(3 + 2 * num_free);
             let mut list = Term::NIL;
             for index in (0..num_free).rev() {
-                list = arinsal_term::cons_at(
-                    hp.wrapping_add(index * 2),
-                    crate::natives::raw::fun_env_at(funp, index),
-                    list,
-                );
+                list =
+                    arinsal_term::cons_at(hp, crate::natives::raw::fun_env_at(funp, index), list);
+                hp = hp.wrapping_add(2);
             }
-            return arinsal_term::tuple2_at(hp.wrapping_add(2 * num_free), what, list)
-                .tagged_word();
+            return arinsal_term::tuple2_at(hp, what, list).tagged_word();
         }
         KEY_REFC => {
             if local {
-                Term::small(1).unwrap()
+                Term::make_small(1)
             } else {
                 undefined
             }
         }
-        KEY_ARITY => Term::small(i64::from(crate::natives::raw::fun_arity_from(funp))).unwrap(),
+        KEY_ARITY => Term::make_small(i64::from(crate::natives::raw::fun_arity_from(funp))),
         KEY_NAME => match mfa {
             Some(mfa) => crate::native_hooks::from_raw(mfa.function),
             None => Term::NIL,
         },
         _ => return crate::natives::bif::bif_badarg(c_p),
     };
-    crate::native_hooks::raw(process.heap.halloc_tuple2(what, value))
+    process.heap.halloc_tuple2(what, value).tagged_word()
 }
 
 /// `fun_info_mfa/1`: `{Module, Function, Arity}` of a fun.
@@ -862,7 +837,7 @@ pub(crate) extern "C" fn fun_info_mfa_1(c_p: *mut ProcessHeader, reg: *mut u64, 
     let hp = process.heap.alloc_halloc(4);
     let (module, name) = if crate::natives::raw::is_local_fun(funp) {
         let entry = crate::natives::raw::local_fun_entry(funp);
-        match crate::erl_fun::erts_get_fun_mfa(entry) {
+        match crate::erl_fun::erts_get_fun_mfa(entry, crate::code_ix::erts_active_code_ix()) {
             // An unloaded fun reports its module and `[]` as its name.
             Some(mfa) => (
                 crate::native_hooks::from_raw(mfa.module),

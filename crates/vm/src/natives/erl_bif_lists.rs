@@ -5,13 +5,13 @@
 
 use crate::VmError;
 use crate::bif_traps::TrapContext;
-use crate::natives::bif::{bif_badarg, bif_ret, bif_system_limit};
+use crate::natives::bif::{bif_badarg, bif_ret};
 use crate::natives::raw::{cons, link_cell, set_result_cdr};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::raw::{Cons, SubtractUnion, Tuple};
 use arinsal_term::{
-    MagicBin, MagicRef, Term, TermBuilder, TermError, atoms, exact_eq_after_word_mismatch, loose_eq,
+    MagicBin, MagicRef, Term, TermBuilder, atoms, exact_eq_after_word_mismatch, loose_eq,
 };
 use std::cell::Cell;
 
@@ -25,7 +25,7 @@ const APPEND_EMPTY_PER_RED: usize = 32;
 const APPEND_ONHEAP_PER_RED: usize = 60;
 const APPEND_ALLOC_PER_RED: usize = 40;
 const MEMBER_PER_RED: i32 = 16;
-const KEYFIND_MAX_ITER: usize = 10 * 4_000;
+const KEYFIND_MAX_ITER: i32 = 10 * crate::process::CONTEXT_REDS;
 const REVERSE_ONHEAP_PER_RED: usize = 60;
 const REVERSE_ALLOC_PER_RED: usize = 40;
 
@@ -1014,134 +1014,123 @@ fn lists_reverse_trap(c_p: *mut ProcessHeader, i: u64, list: Term, tail: Term) -
 
 /// `lists:keymember/3`.
 // Port of erts/emulator/beam/erl_bif_lists.c (lists_keymember_3), OTP-29.1.1.
-pub(crate) extern "C" fn lists_keymember_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    keyfind(
-        c_p,
-        reg,
-        i,
-        KeyOp::Member,
-        crate::bif_table::BIF_LISTS_KEYMEMBER_3,
-    )
+pub(crate) extern "C" fn lists_keymember_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+    let [key, pos, list] = crate::bif_table::bif_args::<3>(reg);
+    let result = keyfind(c_p, crate::bif_table::BIF_LISTS_KEYMEMBER_3, key, pos, list);
+    if Tuple::try_from(result).is_ok() {
+        Term::atom(atoms::TRUE).tagged_word()
+    } else {
+        result.tagged_word()
+    }
 }
 
 /// `lists:keysearch/3`.
 // Port of erts/emulator/beam/erl_bif_lists.c (lists_keysearch_3), OTP-29.1.1.
-pub(crate) extern "C" fn lists_keysearch_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    keyfind(
-        c_p,
-        reg,
-        i,
-        KeyOp::Search,
-        crate::bif_table::BIF_LISTS_KEYSEARCH_3,
-    )
+pub(crate) extern "C" fn lists_keysearch_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+    let [key, pos, list] = crate::bif_table::bif_args::<3>(reg);
+    let result = keyfind(c_p, crate::bif_table::BIF_LISTS_KEYSEARCH_3, key, pos, list);
+    if Tuple::try_from(result).is_ok() {
+        let process = crate::raw::beam_common_ffi::process_mut(c_p);
+        process
+            .heap
+            .halloc_tuple2(Term::atom(atoms::VALUE), result)
+            .tagged_word()
+    } else {
+        result.tagged_word()
+    }
 }
 
 /// `lists:keyfind/3`.
 // Port of erts/emulator/beam/erl_bif_lists.c (lists_keyfind_3), OTP-29.1.1.
-pub(crate) extern "C" fn lists_keyfind_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    keyfind(
-        c_p,
-        reg,
-        i,
-        KeyOp::Find,
-        crate::bif_table::BIF_LISTS_KEYFIND_3,
-    )
-}
-
-#[derive(Clone, Copy)]
-enum KeyOp {
-    Find,
-    Member,
-    Search,
-}
-
-enum KeyOutcome {
-    Done(Option<Term>),
-    Trap(Term, Term, Term),
-}
-
-/// `keyfind` and the three export result wrappers.
-// Port of erts/emulator/beam/erl_bif_lists.c (keyfind, lists_keymember_3, lists_keysearch_3), OTP-29.1.1.
-fn keyfind(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, op: KeyOp, bif_number: usize) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
+pub(crate) extern "C" fn lists_keyfind_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let [key, pos, list] = crate::bif_table::bif_args::<3>(reg);
-    match keyfind_slice(process, key, pos, list) {
-        Err(TermError::BadArg) => bif_badarg(c_p),
-        Err(_) => bif_system_limit(c_p),
-        Ok(KeyOutcome::Trap(key, pos, list)) => {
-            let trap = bif_trap(
-                crate::bif_table::trap_export(bif_number),
-                vec![key, pos, list],
-            );
-            bif_ret(c_p, i, Err(trap))
-        }
-        Ok(KeyOutcome::Done(found)) => {
-            let result = match op {
-                KeyOp::Find => found.unwrap_or(Term::atom(atoms::FALSE)),
-                KeyOp::Member => Term::atom(if found.is_some() {
-                    atoms::TRUE
-                } else {
-                    atoms::FALSE
-                }),
-                KeyOp::Search => match found {
-                    Some(tuple) => TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-                        .tuple2(Term::atom(atoms::VALUE), tuple),
-                    None => Term::atom(atoms::FALSE),
-                },
-            };
-            crate::native_hooks::raw(result)
-        }
-    }
+    keyfind(c_p, crate::bif_table::BIF_LISTS_KEYFIND_3, key, pos, list).tagged_word()
 }
 
-/// `keyfind`: small keys also match numerically equal floats; other immediates use word equality.
-// Port of erts/emulator/beam/erl_bif_lists.c (keyfind), OTP-29.1.1.
-fn keyfind_slice(
-    process: &mut crate::Process,
+// Port of erts/emulator/beam/erl_bif_lists.c:1302-1395 (keyfind), OTP-29.1.1.
+fn keyfind(
+    c_p: *mut ProcessHeader,
+    bif_number: usize,
     key: Term,
     pos_term: Term,
     mut list: Term,
-) -> Result<KeyOutcome, TermError> {
-    let pos = pos_term
-        .as_small()
-        .filter(|position| *position >= 1)
-        .ok_or(TermError::BadArg)?;
+) -> Term {
+    let Some(pos) = pos_term.as_small().filter(|pos| *pos >= 1) else {
+        bif_badarg(c_p);
+        return Term::NON_VALUE;
+    };
+    let index = pos as usize - 1;
     let mut remaining = KEYFIND_MAX_ITER;
-    let small_key = key.as_small();
-    while let Some(cell) = Cons::list_val(list) {
-        if remaining == 0 {
-            bump_all_reds(process);
-            return Ok(KeyOutcome::Trap(key, pos_term, list));
+
+    if let Some(small) = key.as_small() {
+        let float_key = small as f64;
+        while let Some(cell) = Cons::list_val(list) {
+            remaining -= 1;
+            if remaining < 0 {
+                return keyfind_trap(c_p, bif_number, key, pos_term, list);
+            }
+            let term = cell.head();
+            list = cell.tail();
+            if let Ok(tuple) = Tuple::try_from(term)
+                && let Some(element) = tuple.get(index)
+                && (key == element || element.float_value() == Some(float_key))
+            {
+                return term;
+            }
         }
-        remaining -= 1;
-        let tuple_term = cell.head();
-        list = cell.tail();
-        let Ok(tuple) = Tuple::try_from(tuple_term) else {
-            continue;
-        };
-        let Some(element) = tuple.get(pos as usize - 1) else {
-            continue;
-        };
-        let matched = if let Some(small) = small_key {
-            element == key
-                || element
-                    .float_value()
-                    .is_some_and(|value| value == small as f64)
-        } else if key.is_immed() {
-            element == key
-        } else {
-            loose_eq(key, element)
-        };
-        if matched {
-            return Ok(KeyOutcome::Done(Some(tuple_term)));
+    } else if key.is_immed() {
+        while let Some(cell) = Cons::list_val(list) {
+            remaining -= 1;
+            if remaining < 0 {
+                return keyfind_trap(c_p, bif_number, key, pos_term, list);
+            }
+            let term = cell.head();
+            list = cell.tail();
+            if let Ok(tuple) = Tuple::try_from(term)
+                && let Some(element) = tuple.get(index)
+                && key == element
+            {
+                return term;
+            }
+        }
+    } else {
+        while let Some(cell) = Cons::list_val(list) {
+            remaining -= 1;
+            if remaining < 0 {
+                return keyfind_trap(c_p, bif_number, key, pos_term, list);
+            }
+            let term = cell.head();
+            list = cell.tail();
+            if let Ok(tuple) = Tuple::try_from(term)
+                && let Some(element) = tuple.get(index)
+                && loose_eq(key, element)
+            {
+                return term;
+            }
         }
     }
     if list != Term::NIL {
-        return Err(TermError::BadArg);
+        bif_badarg(c_p);
+        return Term::NON_VALUE;
     }
-    Ok(KeyOutcome::Done(None))
+    Term::atom(atoms::FALSE)
+}
+
+// Port of erts/emulator/beam/erl_bif_lists.c:1315-1380 (keyfind's BIF_TRAP3), OTP-29.1.1.
+#[cold]
+fn keyfind_trap(
+    c_p: *mut ProcessHeader,
+    bif_number: usize,
+    key: Term,
+    pos: Term,
+    list: Term,
+) -> Term {
+    let process = crate::raw::beam_common_ffi::process_mut(c_p);
+    bump_all_reds(process);
+    let reg = crate::beam_common::erts_proc_sched_x_reg_array(process);
+    let export = crate::bif_table::trap_export(bif_number);
+    crate::natives::bif::erts_bif_prep_trap(process, reg, export, &[key, pos, list]);
+    Term::NON_VALUE
 }
 
 mod subtract_tree {

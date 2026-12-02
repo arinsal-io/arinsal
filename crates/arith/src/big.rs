@@ -3,6 +3,7 @@
 
 #[allow(unsafe_code)]
 mod raw;
+pub(crate) use raw::sint_to_buf;
 
 use arinsal_term::{HeapAlloc, MAX_SMALL, MIN_SMALL, Term, atoms};
 use std::cmp::Ordering;

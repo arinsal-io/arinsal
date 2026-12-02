@@ -187,7 +187,6 @@ fn access_bif_timer(
         }
         return no_timer_result(process, tref, cancel, asynchronous, info);
     };
-    let me = process.self_pid().ok_or_else(badarg)?;
     // The sid and what this scheduler can answer at once: its own wheel, or a timer aimed
     // at the caller.
     let found = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
@@ -216,7 +215,7 @@ fn access_bif_timer(
         return Ok(return_info(time_left));
     }
     let mut request = Box::new(BifTimerRequest {
-        pid: me,
+        pid: process.self_pid().ok_or_else(badarg)?,
         trefn: refn,
         rrefn: [0; 3],
         flags: (u32::from(asynchronous) * BTM_REQ_FLG_ASYNC)

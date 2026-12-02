@@ -274,8 +274,8 @@ impl Task for Process {
     }
 
     // Port of erts/emulator/beam/beam_common.c:176 (erts_dirty_process_main), OTP-29.1.1.
-    fn erts_proc_sig_handle_pending_suspend(&mut self) {
-        Process::erts_proc_sig_handle_pending_suspend(self);
+    fn erts_proc_sig_handle_pending_suspend(&mut self, ctx: &arinsal_sched::RunCtx<'_, Self>) {
+        Process::erts_proc_sig_handle_pending_suspend(self, ctx);
     }
 
     // Port of erts/emulator/beam/erl_process.c:6030-6032 (init_scheduler_data:

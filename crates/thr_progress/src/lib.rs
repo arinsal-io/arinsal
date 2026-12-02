@@ -1764,7 +1764,7 @@ mod tests {
                 };
                 AUX_WORK_FLAGS.store(0, Ordering::SeqCst);
                 schedule_flag(&progress, &mut awdp, &mut op);
-                let later = op.later_op.later;
+                let later = op.later_op.later.load(Ordering::Relaxed);
                 let before = current_value();
                 assert!(!has_reached_this(before, later));
                 let handled = handle_thr_prgr_later_op(
@@ -1815,7 +1815,9 @@ mod tests {
             scope.spawn(|| {
                 let managed = register_managed_thread(&progress, 0);
                 let mut awdp = AuxWorkLater::new();
-                let mut nodes = vec![ErtsThrPrgrLaterOp::new(); 403];
+                let mut nodes: Vec<_> = std::iter::repeat_with(ErtsThrPrgrLaterOp::new)
+                    .take(403)
+                    .collect();
                 schedule_cleanup(&progress, &mut awdp, &mut nodes[0], 1024);
                 let first = awdp.latest_wakeup;
                 similar_asserts::assert_eq!(awdp.later_op.size, LATER_CLEANUP_OP_THRESHOLD);
@@ -2068,7 +2070,9 @@ mod tests {
                     awdp: awdp.get(),
                     ran: AtomicUsize::new(0),
                 };
-                let mut parents = vec![ErtsThrPrgrLaterOp::new(); 8];
+                let mut parents: Vec<_> = std::iter::repeat_with(ErtsThrPrgrLaterOp::new)
+                    .take(8)
+                    .collect();
                 for parent in &mut parents {
                     erts_schedule_thr_prgr_later_op(
                         &progress,

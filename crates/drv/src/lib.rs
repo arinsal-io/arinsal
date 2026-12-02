@@ -61,6 +61,7 @@ use arinsal_erts_process::ssi;
 use arinsal_thr_progress as thr_progress;
 pub use halt::HaltProgress;
 pub use msacc::raw::erts_msacc_init_thread;
+pub use timer::PortTimerReceiver;
 mod msacc {
     pub(super) mod raw;
 }
@@ -691,13 +692,15 @@ pub trait PortHost: Send + Sync {
         trace: bool,
     ) -> c_int;
     /// Start a port timer on the scheduler timer wheel (`erts_set_port_timer`): the retained
-    /// port header and `epoch` identify the receiver. The result is the `ErtsTimer *` word of
+    /// port header identifies the receiver. The result is the `ErtsTimer *` word of
     /// `prt->common.timer`, holding a reference that goes either to the expiry that wins the
     /// word or to [`PortHost::cancel_port_timer`].
-    fn start_port_timer(&self, ms: u64, request: PortTimerRequest) -> u64;
+    fn start_port_timer(&self, ms: i64, port: PortRef) -> u64;
     /// Cancel a timer started by [`PortHost::start_port_timer`] whose expiry has not won it
     /// (`erts_cancel_port_timer -> continue_cancel_ptimer`).
     fn cancel_port_timer(&self, handle: u64);
+    /// Read the time left on the port's scheduler timer (`erts_read_port_timer`).
+    fn read_port_timer(&self, handle: u64) -> i64;
     /// Trace `timeout` immediately before the driver callback runs.
     fn trace_timeout(&self, _port: &DriverPort) {}
     /// Process-table data of the connected process (`ERTS_PORT_GET_CONNECTED`).
@@ -773,8 +776,10 @@ pub struct DriverPort {
     name: Mutex<Option<Box<str>>>,
     /// `prt->reds`: reductions used by the running task (`erl_drv_consume_timeslice`).
     reds: AtomicI32,
-    timer: Mutex<timer::PortTimer>,
-    timer_epoch: AtomicU64,
+    /// `prt->common.timer`.
+    timer: AtomicU64,
+    /// `prt->timeout_task`.
+    timeout_task: port_task::TimeoutTaskHandle,
     /// `prt->ioq`.
     queue: Mutex<Option<Box<queue::IoQueue>>>,
     /// `prt->port_data_lock` (a `threads::PortDataLock`), zero when none.
@@ -856,26 +861,6 @@ impl PortRef {
     /// A reference that does not keep the port alive.
     pub fn downgrade(&self) -> WeakPortRef {
         WeakPortRef(Arc::downgrade(&self.0))
-    }
-}
-
-/// The port header and timeout generation transferred to a scheduler timer.
-///
-/// The strong owner has the same lifetime role as `erts_port_inc_refc` on `Port *`.
-pub struct PortTimerRequest {
-    port: *mut (),
-    epoch: u64,
-    owner: PortRef,
-}
-
-impl PortTimerRequest {
-    pub(crate) fn new(port: *mut (), epoch: u64, owner: PortRef) -> Self {
-        Self { port, epoch, owner }
-    }
-
-    /// Transfer the port header, timer generation, and owning reference to the scheduler.
-    pub fn into_parts(self) -> (*mut (), u64, PortRef) {
-        (self.port, self.epoch, self.owner)
     }
 }
 
@@ -1026,8 +1011,8 @@ impl DriverPort {
             lock,
             name: Mutex::new(None),
             reds: AtomicI32::new(0),
-            timer: Mutex::new(timer::PortTimer::None),
-            timer_epoch: AtomicU64::new(0),
+            timer: AtomicU64::new(timer::PTMR_NONE),
+            timeout_task: port_task::TimeoutTaskHandle::default(),
             queue: Mutex::new(None),
             pdl: AtomicUsize::new(0),
             cold: Mutex::new(None),
@@ -1665,11 +1650,11 @@ mod layout_tests {
     fn reports_driver_port_layout() {
         use std::mem::size_of;
         eprintln!(
-            "DriverPort={} Mutex<Option<Box<str>>>={} Mutex<PortTimer>={} Mutex<Option<Box<IoQueue>>>={} Mutex<Option<Box<DrvCold>>>={} \
+            "DriverPort={} Mutex<Option<Box<str>>>={} AtomicU64={} Mutex<Option<Box<IoQueue>>>={} Mutex<Option<Box<DrvCold>>>={} \
              PortSched={} WeakPortRef={} OnceLock<Arc<dyn Any>>={} Box<dyn PortHost>={}",
             size_of::<DriverPort>(),
             size_of::<Mutex<Option<Box<str>>>>(),
-            size_of::<Mutex<timer::PortTimer>>(),
+            size_of::<AtomicU64>(),
             size_of::<Mutex<Option<Box<queue::IoQueue>>>>(),
             size_of::<Mutex<Option<Box<DrvCold>>>>(),
             size_of::<port_task::PortSched>(),

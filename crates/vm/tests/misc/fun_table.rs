@@ -1,8 +1,6 @@
-#![cfg(feature = "difftest")]
-
-use arinsal_difftest::{CallResult, CompareMode, RefErl, Vm as _, compare};
+use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
 use arinsal_etf::OwnedTerm;
-use arinsal_term::{Term, VecHeap, exact_eq, from_owned, phash2};
+use arinsal_term::{Term, VecHeap, exact_eq, from_owned, global_atoms, phash2};
 use arinsal_vm::Vm;
 use similar_asserts::assert_eq;
 use std::sync::{Arc, Barrier};
@@ -12,6 +10,20 @@ fn call_vm(vm: &mut Vm, module: &str, function: &str, args: &[Term]) -> CallResu
         Ok(result) => CallResult::Ok(result.term),
         Err(error) => CallResult::TransportError(error.to_string()),
     }
+}
+
+fn reload(vm: &mut Vm, module: &str, beam: &[u8]) {
+    let mut heap = VecHeap::new();
+    let module_atom = Term::atom(global_atoms().get(module).unwrap());
+    let binary = from_owned(&OwnedTerm::Binary(beam.to_vec()), &mut heap).unwrap();
+    let result = call_vm(vm, "erlang", "load_module", &[module_atom, binary]);
+    assert_eq!(
+        result,
+        CallResult::Ok(OwnedTerm::Tuple(vec![
+            OwnedTerm::Atom("module".into()),
+            OwnedTerm::Atom(module.into()),
+        ])),
+    );
 }
 
 #[test]
@@ -52,6 +64,49 @@ fn fun_info_and_export_literals_match_otp() {
         compare(&expected, &actual, CompareMode::Exact)
             .unwrap_or_else(|error| panic!("{function}: {error}; {expected:?} != {actual:?}"));
     }
+}
+
+#[test]
+fn fun_info_items_match_otp() {
+    let reference = RefErl::start().expect("OTP 29.1.1 is required for the fun_info differential");
+    let module = "vm_fun_info_items";
+    let source = r#"
+        -module(vm_fun_info_items).
+        -export([run/2]).
+
+        run(A, B) ->
+            Local = fun named/2,
+            External = fun erlang:abs/1,
+            Closure = fun() -> {A, B} end,
+            {info(Local), info(External), info(Closure),
+             item(Local, unsupported_item), item(Local, 0), item({not_a, fun_term}, arity)}.
+
+        named(A, B) -> {A, B}.
+
+        info(Fun) ->
+            [item(Fun, Key) || Key <- [type, pid, module, new_index, new_uniq,
+                                      index, uniq, env, refc, arity, name]].
+
+        item(Fun, Key) ->
+            try erlang:fun_info(Fun, Key)
+            catch error:Reason -> {error, Reason}
+            end.
+    "#;
+    let beam = reference.compile_named(module, source, &[]).unwrap();
+    reference.load(module, &beam).unwrap();
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam).unwrap();
+
+    let expected = reference.call(module, "run", &[OwnedTerm::Int(11), OwnedTerm::Int(23)]);
+    let actual = call_vm(
+        &mut vm,
+        module,
+        "run",
+        &[Term::make_small(11), Term::make_small(23)],
+    );
+    assert!(matches!(expected, CallResult::Ok(_)), "{expected:?}");
+    compare(&expected, &actual, CompareMode::Exact)
+        .unwrap_or_else(|error| panic!("{error}; {expected:?} != {actual:?}"));
 }
 
 #[test]
@@ -135,7 +190,7 @@ fn local_funs_survive_same_code_reload_and_keep_equality_hash() {
         .unwrap();
 
     reference.load(module, &beam).unwrap();
-    vm.load_next_version(&beam).unwrap();
+    reload(&mut vm, module, &beam);
     let new_ref = match reference.call(module, "make", &[OwnedTerm::Int(17)]) {
         CallResult::Ok(fun) => fun,
         other => panic!("make after reload failed: {other:?}"),
@@ -193,15 +248,16 @@ fn local_fun_from_purged_old_code_raises_badfun() {
         CallResult::Ok(fun) => fun,
         other => panic!("make before purge failed: {other:?}"),
     };
-    let old_external = match reference.call("erlang", "term_to_binary", &[old_ref.clone()]) {
-        CallResult::Ok(term) if matches!(term, OwnedTerm::Binary(_)) => {
-            let OwnedTerm::Binary(bytes) = &term else {
-                unreachable!()
-            };
-            OwnedTerm::Binary(bytes.clone())
-        }
-        other => panic!("term_to_binary before purge failed: {other:?}"),
-    };
+    let old_external =
+        match reference.call("erlang", "term_to_binary", std::slice::from_ref(&old_ref)) {
+            CallResult::Ok(term) if matches!(term, OwnedTerm::Binary(_)) => {
+                let OwnedTerm::Binary(bytes) = &term else {
+                    unreachable!()
+                };
+                OwnedTerm::Binary(bytes.clone())
+            }
+            other => panic!("term_to_binary before purge failed: {other:?}"),
+        };
     reference.load(module, &new_beam).unwrap();
     reference.load(purge_module, &purge_beam).unwrap();
     let purge_expected = reference.call(purge_module, "run", &[]);
@@ -218,9 +274,9 @@ fn local_fun_from_purged_old_code_raises_badfun() {
     let mut input_heap = VecHeap::new();
     let encoded = from_owned(&old_external, &mut input_heap).unwrap();
     let decoded_vm = vm.eval_exported(module, "decode", &[encoded]).unwrap();
-    vm.load_next_version(&new_beam).unwrap();
+    reload(&mut vm, module, &new_beam);
     vm.load_bytes(&purge_beam).unwrap();
-    let purge_actual = vm.call(purge_module, "run", &[]);
+    let purge_actual = call_vm(&mut vm, purge_module, "run", &[]);
     compare(&purge_expected, &purge_actual, CompareMode::Exact)
         .unwrap_or_else(|error| panic!("VM purge setup: {error}"));
 

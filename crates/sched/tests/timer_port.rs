@@ -362,10 +362,11 @@ impl Task for Victim {
                 this.own.send(ctx.start_timer(60_000, 1).unwrap()).unwrap();
             }
             if ctx.receive().is_some() {
+                ctx.erts_set_self_exiting(|| {});
                 let mut reds = isize::MAX;
                 let mut yield_state = None;
-                assert!(ctx.cancel_target_timers(ctx.pid(), &mut reds, &mut yield_state));
-                this.done.send(()).unwrap();
+                assert!(c_p.continue_exit_timers(esdp, &mut reds, &mut yield_state));
+                c_p.task().done.send(()).unwrap();
                 return {
                     ctx.erts_proc_exit_free(&mut 0);
                 };

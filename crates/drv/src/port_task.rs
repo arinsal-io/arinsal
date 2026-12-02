@@ -16,7 +16,9 @@ use crate::ports::{PortExecution, PortRunQueue, RunPort};
 use crate::{CALLBACK_VREDS, CONTEXT_REDS, DriverPort, REDS_EXECUTE};
 
 mod intrusive;
+mod raw;
 use intrusive::{BusyCallerTable, Link, Queue};
+pub(crate) use raw::TimeoutTaskHandle;
 
 // Port of erts/emulator/beam/erl_port_task.h:77-82 (ERTS_PT_FLG_*), OTP-29.1.1.
 /// The task waits while the port is busy (`ERTS_PT_FLG_WAIT_BUSY`).
@@ -106,7 +108,7 @@ pub struct ProcSig {
 }
 
 enum TaskKind {
-    Timeout(u64),
+    Timeout,
     /// `ERTS_PORT_TASK_INPUT` (`dir` 0) or `ERTS_PORT_TASK_OUTPUT` (`dir` 1) for poll
     /// registration `reg` of `fd`.
     Io {
@@ -170,14 +172,14 @@ impl PortTask {
     fn caller(&self) -> u64 {
         match &self.kind {
             TaskKind::ProcSig { caller, .. } => *caller,
-            TaskKind::Timeout(_) | TaskKind::Io { .. } | TaskKind::DistCmd => INVALID_CALLER,
+            TaskKind::Timeout | TaskKind::Io { .. } | TaskKind::DistCmd => INVALID_CALLER,
         }
     }
 
     fn size(&self) -> usize {
         match &self.kind {
             TaskKind::ProcSig { size, .. } => *size,
-            TaskKind::Timeout(_) | TaskKind::Io { .. } | TaskKind::DistCmd => 0,
+            TaskKind::Timeout | TaskKind::Io { .. } | TaskKind::DistCmd => 0,
         }
     }
 
@@ -191,7 +193,7 @@ impl PortTask {
     fn take_callback(&self) -> Option<SigCallback> {
         match &self.kind {
             TaskKind::ProcSig { callback, .. } => callback.lock().take(),
-            TaskKind::Timeout(_) | TaskKind::Io { .. } | TaskKind::DistCmd => None,
+            TaskKind::Timeout | TaskKind::Io { .. } | TaskKind::DistCmd => None,
         }
     }
 
@@ -215,8 +217,8 @@ impl TaskHandle {
         self.0.is_scheduled()
     }
 
-    // erl_port_task.c (erts_port_task_abort): I/O cancellation has no signal callback.
-    pub(crate) fn abort_io(&self) -> bool {
+    // erl_port_task.c (erts_port_task_abort): these tasks have no signal callback.
+    pub(crate) fn abort_non_signal(&self) -> bool {
         self.0.claim(STATE_ABORTED)
     }
 
@@ -637,16 +639,18 @@ impl DriverPort {
     }
 
     /// Queue a timeout task (`ERTS_PORT_TASK_TIMEOUT`).
-    pub(crate) fn schedule_timeout(&self, epoch: u64) {
+    pub(crate) fn schedule_timeout(&self) {
         let task = Arc::new(PortTask {
             state: AtomicU32::new(STATE_SCHEDULED),
             flags: 0,
-            kind: TaskKind::Timeout(epoch),
+            kind: TaskKind::Timeout,
             queue_link: Link::default(),
             nosuspend_link: Link::default(),
         });
-        if let Ok(act) = self.enqueue_task(&task, false) {
-            self.activate(act);
+        self.timeout_task.publish(&task);
+        match self.enqueue_task(&task, false) {
+            Ok(act) => self.activate(act),
+            Err(_) => self.timeout_task.reset(&task),
         }
     }
 
@@ -904,7 +908,8 @@ impl DriverPort {
                 TaskKind::ProcSig { .. } => {
                     self.abort_signal_task(task, SigOp::AbortClosed, bpq);
                 }
-                TaskKind::Timeout(_) | TaskKind::DistCmd => {}
+                TaskKind::Timeout => self.timeout_task.reset(task),
+                TaskKind::DistCmd => {}
             }
         }
         self.sched
@@ -1179,7 +1184,7 @@ fn execute(port: &DriverPort, scheduler_id: usize) -> PortExecution {
         let task = &handle.0;
         let started = std::time::Instant::now();
         let (reds, op) = match &task.kind {
-            TaskKind::Timeout(epoch) => (port.run_timeout_task(*epoch), Some("timeout")),
+            TaskKind::Timeout => (port.run_timeout_task(), Some("timeout")),
             // The I/O callback reports its own long schedule (select.rs run_io).
             TaskKind::Io { fd, dir, reg } => (crate::select::ready(port, *fd, *dir, *reg), None),
             TaskKind::DistCmd => {

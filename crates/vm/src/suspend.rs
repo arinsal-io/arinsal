@@ -17,6 +17,9 @@ use crate::proc_create::{ProcessMonitor, ProcessMonitorData};
 use crate::process::{Message, MessageNode, Runtime};
 use crate::{Process, VmError};
 
+mod raw;
+pub(crate) use raw::{activate, release};
+
 /// Set by the suspendee once it applied the suspends (`ERTS_MSUSPEND_STATE_FLG_ACTIVE`).
 const ACTIVE: usize = 1 << (usize::BITS - 1);
 const COUNT_MASK: usize = ACTIVE - 1;
@@ -297,30 +300,6 @@ pub(crate) fn suspending_of(process: &Process) -> Vec<(Pid, usize, usize)> {
             }
         })
         .collect()
-}
-
-/// Applies a suspend monitor on this process (erl_proc_sig_queue.c handle_suspend, erl_process.c:9140
-/// activate_suspend_monitor): the process counts one more active suspend, and its timers pause.
-pub(crate) fn activate(process: &mut Process, pid: Pid, state: &AtomicUsize) {
-    process.runtime.erts_pause_proc_timer(process);
-    if let Ok(scheduler) = process.runtime.scheduler() {
-        scheduler.pause_target_timers(pid);
-    }
-    let old = state.fetch_or(ACTIVE, Ordering::Acquire);
-    debug_assert_eq!(old & ACTIVE, 0);
-    suspend_self(process);
-}
-
-/// Releases a suspend monitor on this process (erl_proc_sig_queue.c:6609): its ACTIVE bit clears and
-/// the count drops; the last release clears `SUSPENDED` and resumes the timers.
-pub(crate) fn release(process: &mut Process, pid: Pid, state: &AtomicUsize) {
-    if state.fetch_and(!ACTIVE, Ordering::Acquire) & ACTIVE != 0 {
-        resume_self(process);
-        process.runtime.erts_resume_proc_timer(process);
-        if let Ok(scheduler) = process.runtime.scheduler() {
-            scheduler.resume_target_timers(pid);
-        }
-    }
 }
 
 /// Runtime-internal suspend of the calling process (erl_process.c:9369, erts_suspend): one suspend
