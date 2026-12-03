@@ -12,9 +12,7 @@ pub(crate) type CP<'a> = arinsal_sched::CP<'a, Process>;
 // Port of erts/emulator/beam/erl_process.h:687 (struct ErtsSchedulerData_), OTP-29.1.1.
 pub(crate) type ErtsSchedulerData = arinsal_sched::ErtsSchedulerData<Process>;
 use arinsal_term::ptab::PtabIdRing;
-use arinsal_term::{
-    Atom, ProcessHeap, Term, TermBuilder, copy_struct_litopt, copy_term, size_object,
-};
+use arinsal_term::{Atom, ProcessHeap, Term, TermBuilder, copy_term, size_object};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 

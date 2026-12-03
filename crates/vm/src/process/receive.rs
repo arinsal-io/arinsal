@@ -231,6 +231,19 @@ impl Process {
         Some(flags & node_flag::PRIO_ALIAS != 0)
     }
 
+    /// Free a fragmented distributed alternative-action signal whose `hfrag.next` went to its
+    /// message: `ERL_MESSAGE_TERM(sig) = NIL`, `data.attached = ERTS_MSG_COMBINED_HFRAG`, then
+    /// `erts_cleanup_messages(sig)`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:6182-6186 (handle_altact_msg), OTP-29.1.1.
+    fn cleanup_dist_frag_altact(mut sig: MessageNode) {
+        sig.convert_to_message(MessageWords {
+            data: Some(MessageData::combined()),
+            term: Term::NIL,
+            token: Term::NIL,
+        });
+        drop(sig);
+    }
+
     /// Resolve the alias and turn the queued alternative-action signal into a message.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:6020-6220 (handle_altact_msg), OTP-29.1.1.
     pub(super) fn handle_altact_msg(
@@ -310,20 +323,37 @@ impl Process {
                 }
             }
         } else {
-            // erl_proc_sig_queue.c:6136-6198 (ERTS_SIG_Q_TYPE_DIST, ERTS_SIG_Q_TYPE_DIST_FRAG):
-            // the message data is a buffer of its own, so the signal is replaced by a message
-            // reference that takes it over (the fragmented case of erts).
-            let words = MessageWords {
-                data: MessageNode::take_dist_altact_data_of(signal),
-                term: Term::NON_VALUE,
-                token,
-            };
-            let mut message = MessageNode::new_message(words, 0);
-            message.set_from(MessageNode::from_of(signal));
+            // erl_proc_sig_queue.c:6136-6198 (ERTS_SIG_Q_TYPE_DIST, ERTS_SIG_Q_TYPE_DIST_FRAG).
+            let fragmented = sigtag::ty(tag) == sigtag::TYPE_DIST_FRAG;
+            // Fragmented message: a message reference takes over `sig->hfrag.next`.
+            let message = fragmented.then(|| {
+                let words = MessageWords {
+                    data: Some(MessageNode::take_dist_altact_frag_of(signal)),
+                    term: Term::NON_VALUE,
+                    token,
+                };
+                let mut message = MessageNode::new_message(words, 0);
+                message.set_from(MessageNode::from_of(signal));
+                message
+            });
             if priority && alias_priority {
-                drop(self.sig_cont_mut().remove_nm_sig(signal, None));
+                let sig = self.sig_cont_mut().remove_nm_sig(signal, None);
+                let mut message = match message {
+                    Some(message) => {
+                        Self::cleanup_dist_frag_altact(sig);
+                        cnt = 8;
+                        message
+                    }
+                    None => {
+                        let mut sig = sig;
+                        let words = MessageNode::dist_altact_external_words_of(signal, token);
+                        sig.convert_to_message(words);
+                        cnt = 0;
+                        sig
+                    }
+                };
                 // erl_proc_sig_queue.c:6191-6196: decode a priority message before insertion.
-                cnt = 50;
+                cnt += 50;
                 if !erts_proc_sig_decode_dist(Some(self.runtime), message.message_words_mut(), true)
                 {
                     if prio_alias_deactivated {
@@ -339,13 +369,19 @@ impl Process {
                 let (_, cost) = self.convert_prepared_signal(next, message, true, traced);
                 cnt += cost;
             } else {
-                let sig = self.sig_cont_mut().convert_to_msg(signal, message, traced);
-                drop(sig);
-                cnt += if sigtag::ty(tag) == sigtag::TYPE_DIST_FRAG {
-                    8
-                } else {
-                    1
-                };
+                match message {
+                    Some(message) => {
+                        let sig = self.sig_cont_mut().convert_to_msg(signal, message, traced);
+                        Self::cleanup_dist_frag_altact(sig);
+                        cnt += 8;
+                    }
+                    None => {
+                        // convert_prepared_sig_to_external_msg: the signal is the message.
+                        let words = MessageNode::dist_altact_external_words_of(signal, token);
+                        self.sig_cont_mut()
+                            .convert_prepared_sig_to_msg(signal, words, traced);
+                    }
+                }
                 if !traced {
                     crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                         &mut self.psd,

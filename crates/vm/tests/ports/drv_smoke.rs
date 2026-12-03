@@ -7,6 +7,7 @@ use std::process::Command;
 
 use arinsal_difftest::{CallOptions, CallResult, RefErl, pretty};
 use arinsal_etf::OwnedTerm;
+use similar_asserts::assert_eq;
 
 use crate::common;
 
@@ -46,6 +47,37 @@ fn compile_driver(dir: &Path, name: &str, defines: &[&str]) {
         .status()
         .expect("cc");
     assert!(status.success(), "compile {name}.so");
+}
+
+#[test]
+fn scheduled_port_replies_match_erts() {
+    if !common::isolate_dyld_environment("scheduled_port_replies_match_erts") {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("arinsal-port-reply-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    compile_driver(&dir, "smoke_drv", &[]);
+    let erl = RefErl::start_with_erl_args(&["+n", "a"]).expect("erl reference node");
+    let source = std::fs::read_to_string(fixtures().join("drv_smoke.erl")).unwrap();
+    let beam = erl.compile_named("drv_smoke", &source, &[]).unwrap();
+    std::fs::write(dir.join("drv_smoke.beam"), &beam).unwrap();
+    erl.load("drv_smoke", &beam).unwrap();
+    let args = [OwnedTerm::list(
+        dir.to_str()
+            .unwrap()
+            .bytes()
+            .map(|byte| OwnedTerm::Int(i64::from(byte)))
+            .collect(),
+    )];
+    let expected = match erl.call("drv_smoke", "scheduled_replies", &args) {
+        CallResult::Ok(term) => term,
+        other => panic!("scheduled replies on erl: {other:?}"),
+    };
+    drop(erl);
+    let expr = format!("drv_smoke:scheduled_replies({:?})", dir.to_str().unwrap());
+    let actual = common::peer_eval_dir(&["+n", "a"], &dir, &expr);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(actual, expected);
 }
 
 #[test]

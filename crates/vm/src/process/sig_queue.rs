@@ -44,10 +44,6 @@ pub(crate) fn clear_seq_trace_token(node: MessageNodePtr) {
     };
     let message = match &mut event.payload {
         Payload::Message(message) => message,
-        Payload::Signal(Signal::Exit { reason, .. } | Signal::MonitorDown { reason, .. }) => {
-            reason.as_mut()
-        }
-        Payload::Signal(Signal::DistExit(exit)) => &mut exit.reason,
         Payload::Signal(Signal::DistSpawnReply(_, token)) => {
             *token = Term::NIL;
             return;
@@ -382,15 +378,12 @@ impl Process {
 
     /// Handle one non-message signal; returns its reduction count (`cnt`) in units of
     /// 1/`ERTS_SIG_REDS_CNT_FACTOR` reduction, without the `cnt++` every signal costs.
-    /// `*exited` is set when an exit signal made the process exiting (handle_exit_signal's
-    /// `*exited`).
     // Port of the signal cases of erts/emulator/beam/erl_proc_sig_queue.c:6336-6968
     // (erts_proc_sig_handle_incoming), OTP-29.1.1.
     fn handle_signal(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
         payload: Payload<Message>,
-        exited: &mut bool,
         next: SaveField,
         traced: bool,
     ) -> i32 {
@@ -465,91 +458,6 @@ impl Process {
                     origin,
                     kind,
                 )
-            }
-            arinsal_sched::Signal::Exit {
-                from: from_term,
-                reason: mut message,
-            } => {
-                // Port of erts/emulator/beam/erl_proc_sig_queue.c:4632-4815
-                // (handle_exit_signal), OTP-29.1.1: an exit through an alias checks active state
-                // without consuming a reply-once alias.
-                let mut priority = false;
-                if message.alias != Term::NIL {
-                    let Some(alias_priority) = self.alias_exit_accepted(message.alias) else {
-                        return 2;
-                    };
-                    priority = alias_priority && message.is_priority();
-                }
-                // erl_proc_sig_queue.c:4724-4736 (handle_exit_signal): an exit reason received
-                // from another node is decoded now; one that does not decode removes the signal.
-                if message.is_external()
-                    && !super::message::erts_proc_sig_decode_dist(
-                        Some(self.runtime),
-                        &mut message,
-                        true,
-                    )
-                {
-                    return 2;
-                }
-                'exit: {
-                    let normal_kills = message.normal_kills;
-                    let token = message.exit_signal_token();
-                    let reason = message.into_receiver(self);
-                    if reason == Term::atom(arinsal_term::atoms::KILL) {
-                        // Port of erts/emulator/beam/erl_proc_sig_queue.c:4766-4782
-                        // (handle_exit_signal), OTP-29.1.1: an untrappable `kill` terminates
-                        // with `killed` through erts_set_self_exiting; `cnt++`.
-                        self.erts_set_self_exiting(ctx, Term::atom(arinsal_term::atoms::KILLED));
-                        *exited = true;
-                        break 'exit 1;
-                    }
-                    if self.trap_exit() {
-                        let tuple = self.trapped_exit_tuple(4, |_| from_term, reason);
-                        let mut message = Message::immediate(tuple);
-                        message.token = token;
-                        self.push_converted_message(next, from_term, message, priority, traced);
-                        // handle_exit_signal (erl_proc_sig_queue.c:4633-4800): converted, `cnt = 1`.
-                        break 'exit 1;
-                    }
-                    if reason != Term::atom(arinsal_term::atoms::NORMAL) || normal_kills {
-                        // Port of erts/emulator/beam/erl_proc_sig_queue.c:4781-4800
-                        // (handle_exit_signal): ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS makes a normal
-                        // exit terminate through erts_set_self_exiting; `cnt++`.
-                        self.erts_set_self_exiting(ctx, reason);
-                        *exited = true;
-                        break 'exit 1;
-                    }
-                    // Ignored: `cnt = 1` plus one for destroying the signal.
-                    2
-                }
-            }
-            arinsal_sched::Signal::MonitorDown {
-                from,
-                reference,
-                mut reason,
-            } => {
-                // erl_proc_sig_queue.c:6381-6386 (ERTS_SIG_Q_TYPE_GEN_EXIT of a monitor-down):
-                // a reason received from another node is decoded before the monitor lookup; a
-                // failed decode just removes the signal.
-                let control = if reason.is_external() {
-                    let control = reason
-                        .fragment_mut()
-                        .and_then(|fragment| fragment.heap.take());
-                    if !super::message::erts_proc_sig_decode_dist(
-                        Some(self.runtime),
-                        &mut reason,
-                        true,
-                    ) {
-                        return 8;
-                    }
-                    control
-                } else {
-                    None
-                };
-                let reason = reason.into_receiver(self);
-                self.deliver_monitor_down(ctx, next, Some(from), reference, reason, traced);
-                drop(control);
-                8
             }
             arinsal_sched::Signal::MonitorDownHalf { half, .. } => {
                 self.handle_monitor_down_half(ctx, next, half, traced)
@@ -641,9 +549,6 @@ impl Process {
                 } else {
                     0
                 }
-            }
-            arinsal_sched::Signal::DistExit(exit) => {
-                self.handle_dist_exit_signal(ctx, *exit, exited, next, traced)
             }
             arinsal_sched::Signal::Unlink { .. }
             | arinsal_sched::Signal::UnlinkAckSignal { .. } => {
@@ -881,210 +786,156 @@ impl Process {
 }
 
 impl Process {
-    /// Handle a linked EXIT whose tuple and reason are in the queued message's fragment.
+    /// Handle an exit signal (`ERTS_SIG_Q_TYPE_GEN_EXIT` with `ERTS_SIG_Q_OP_EXIT` or
+    /// `ERTS_SIG_Q_OP_EXIT_LINKED`) whose prepared tuple and reason are in its fragment.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_exit_signal), OTP-29.1.1.
-    fn handle_link_exit_signal(
+    fn handle_exit_signal(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
         next: SaveField,
         signal: MessageNodePtr,
+        tag: usize,
         traced: bool,
     ) -> (i32, bool) {
+        use arinsal_term::message::sigtag;
+        let op = sigtag::op(tag);
+        let extra = sigtag::xtra(tag);
         let data = self.inbox.entries.with_signal_at(next, |_, fragment| {
-            super::message::exit_signal_data(fragment)
+            super::message::exit_signal_data(fragment.as_ref())
         });
-        let link = if data.from.is_pointer() {
-            if let Some(id) = data.connection_id()
-                && self.links.get_external(data.from).is_some_and(|link| {
-                    link.external_dist()
-                        .expect("external link connection")
-                        .connection_id
-                        != id
-                })
-            {
-                drop(self.sig_cont_mut().remove_nm_sig(signal, None));
-                return (2, false);
-            }
-            self.links.remove_external(data.from)
-        } else {
-            self.links.remove(data.from)
-        };
-        let Some(link) = link else {
-            drop(self.sig_cont_mut().remove_nm_sig(signal, None));
-            return (2, false);
-        };
-        let view = link.view();
-        let linked = view.unlinking() == 0;
-        let prio_link_removed = view.is_priority();
-        if view.is_external() {
-            let deleted = link.dist_delete_other();
-            link.release_external(deleted);
-        } else {
-            drop(link);
-        }
-
-        let mut cnt = 1;
-        let mut exited = false;
-        if linked {
-            if self.trap_exit() {
-                self.inbox.entries.with_signal_at(next, |event, _| {
-                    prepared_mut(event).term = data.message;
-                });
-                let (_, cost) =
-                    self.convert_prepared_exit_signal(next, signal, prio_link_removed, traced);
-                cnt += cost;
-                Self::erts_proc_notify_new_message(&self.heap.abi.state);
-            } else if data.reason != Term::atom(arinsal_term::atoms::NORMAL) {
-                // erl_proc_sig_queue.c:4776-4779 (handle_exit_signal): `data.attached =
-                // ERTS_MSG_COMBINED_HFRAG`, `ERL_MESSAGE_TERM(sig) = xsigd->message`.
-                let mut node = self.sig_cont_mut().remove_nm_sig(signal, None);
-                prepared_mut(&mut node).term = data.message;
-                self.erts_save_message_in_proc(prepared_into_message(node));
-                self.erts_set_self_exiting(ctx, data.reason);
-                cnt += 1;
-                exited = true;
-            }
-            if !exited {
-                self.trace_getting_unlinked(ctx, data.from);
-            }
-        }
-        if !linked || !exited && !self.trap_exit() {
-            drop(self.sig_cont_mut().remove_nm_sig(signal, None));
-            cnt += 1;
-        }
-        if prio_link_removed {
-            Self::prio_item_deleted(
-                &mut self.inbox,
-                &mut self.psd,
-                &mut self.heap.abi.sig_qs.recv_mrk_blk,
-                crate::receive::PrioItemType::Link,
-            );
-        }
-        (cnt, exited)
-    }
-
-    /// `handle_exit_signal` for an exit received over distribution.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_exit_signal), OTP-29.1.1.
-    fn handle_dist_exit_signal(
-        &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
-        exit: arinsal_sched::DistExitSignal<Message>,
-        exited: &mut bool,
-        next: SaveField,
-        traced: bool,
-    ) -> i32 {
-        let arinsal_sched::DistExitSignal {
-            from,
-            linked,
-            reason,
-        } = exit;
-        let from_term = from.term();
-        let sender = Term::atom(from.node_name());
+        let from = data.from;
         let mut prio = false;
-        let mut was_linked = false;
         let mut prio_link_removed = false;
-        if reason.alias != Term::NIL {
-            let Some(alias_priority) = self.alias_exit_accepted(reason.alias) else {
-                return 2;
-            };
-            prio = alias_priority && reason.is_priority();
-        } else if linked {
-            let Some(link) = self.links.remove_external(from_term) else {
-                // No longer active.
-                return 2;
-            };
-            let unlinking = link.view().unlinking() != 0;
-            prio_link_removed = link.view().is_priority();
-            let deleted = link.dist_delete_other();
-            link.release_external(deleted);
-            if unlinking {
-                if prio_link_removed {
-                    Self::prio_item_deleted(
-                        &mut self.inbox,
-                        &mut self.psd,
-                        &mut self.heap.abi.sig_qs.recv_mrk_blk,
-                        crate::receive::PrioItemType::Link,
-                    );
-                }
-                return 2;
+        let mut ignore = false;
+        let mut linked = false;
+        if extra & sigtag::ALTACT_ALIAS != 0 {
+            match self.alias_exit_accepted(data.reference) {
+                // Not an active alias...
+                None => ignore = true,
+                Some(prio_alias) => prio = extra & sigtag::ALTACT_PRIO != 0 && prio_alias,
             }
-            was_linked = true;
-            prio = prio_link_removed;
+        } else if op == sigtag::OP_EXIT_LINKED {
+            let link = if from.is_pointer() {
+                if let Some(id) = data.connection_id()
+                    && self.links.get_external(from).is_some_and(|link| {
+                        link.external_dist()
+                            .expect("external link connection")
+                            .connection_id
+                            != id
+                    })
+                {
+                    // The exit is due to the loss of a connection the current link was not
+                    // set up on: the link is left unaffected and the signal dropped.
+                    None
+                } else {
+                    self.links.remove_external(from)
+                }
+            } else {
+                self.links.remove(from)
+            };
+            match link {
+                // No longer active.
+                None => ignore = true,
+                Some(link) => {
+                    let view = link.view();
+                    linked = view.unlinking() == 0;
+                    ignore = !linked;
+                    if view.is_priority() {
+                        prio_link_removed = true;
+                        prio = linked;
+                    }
+                    if view.is_external() {
+                        let deleted = link.dist_delete_other();
+                        link.release_external(deleted);
+                    } else {
+                        drop(link);
+                    }
+                }
+            }
         }
-        let result = self.convert_dist_exit_signal(
-            ctx, sender, from_term, linked, was_linked, prio, reason, exited, next, traced,
-        );
-        // handle_exit_signal: deleted after the message is inserted, so the prio queue is
-        // still installed for it.
-        if prio_link_removed {
-            Self::prio_item_deleted(
-                &mut self.inbox,
-                &mut self.psd,
-                &mut self.heap.abi.sig_qs.recv_mrk_blk,
-                crate::receive::PrioItemType::Link,
-            );
-        }
-        result
-    }
 
-    /// The `'EXIT'` message or the exit of a remote exit signal whose link (if any) is gone.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_exit_signal), OTP-29.1.1.
-    #[allow(clippy::too_many_arguments)]
-    fn convert_dist_exit_signal(
-        &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
-        sender: Term,
-        from: Term,
-        linked: bool,
-        was_linked: bool,
-        prio: bool,
-        reason: Message,
-        exited: &mut bool,
-        next: SaveField,
-        traced: bool,
-    ) -> i32 {
-        let mut message = reason;
-        // erl_proc_sig_queue.c:4724-4736 (handle_exit_signal): the reason of an exit received
-        // from another node is decoded once the link checks passed; a bad one removes the
-        // signal.
-        if message.is_external()
-            && !super::message::erts_proc_sig_decode_dist(Some(self.runtime), &mut message, true)
-        {
-            return 2;
+        let mut reason = data.reason;
+        let mut message = data.message;
+        if !ignore && reason.is_non_value() {
+            // This GEN_EXIT was received from another node, decode the exit reason.
+            let runtime = self.runtime;
+            let decoded = self.inbox.entries.with_signal_at(next, |_, fragment| {
+                super::message::erts_proc_sig_decode_dist_exit(
+                    Some(runtime),
+                    op,
+                    fragment.expect("GEN_EXIT has a fragment"),
+                )
+            });
+            if decoded {
+                let data = self.inbox.entries.with_signal_at(next, |_, fragment| {
+                    super::message::exit_signal_data(fragment.as_ref())
+                });
+                (reason, message) = (data.reason, data.message);
+            } else {
+                // Bad distribution message; remove it from queue...
+                ignore = true;
+            }
         }
-        let token = message.exit_signal_token();
-        let reason = message.into_receiver(self);
-        if self.trap_exit() && (linked || reason != Term::atom(arinsal_term::atoms::KILL)) {
-            let tuple = self.trapped_exit_tuple(
-                8,
-                |heap| arinsal_term::copy_term_infallible(from, heap),
-                reason,
-            );
-            let mut message = Message::immediate(tuple);
-            message.token = token;
-            self.push_converted_message(next, sender, message, prio, traced);
-            if was_linked {
+
+        let kill = Term::atom(arinsal_term::atoms::KILL);
+        let mut cnt = 1;
+        let mut exit = false;
+        let mut converted = false;
+        if !ignore {
+            if (op != sigtag::OP_EXIT || reason != kill) && self.trap_exit() {
+                self.inbox.entries.with_signal_at(next, |event, _| {
+                    prepared_mut(event).term = message;
+                });
+                let (_, cost) = self.convert_prepared_exit_signal(next, signal, prio, traced);
+                cnt += cost;
+                converted = true;
+            } else if reason == Term::atom(arinsal_term::atoms::NORMAL) && !data.normal_kills() {
+                // Ignore it...
+                ignore = true;
+            } else {
+                // Terminate...
+                exit = true;
+                if op == sigtag::OP_EXIT && reason == kill {
+                    reason = Term::atom(arinsal_term::atoms::KILLED);
+                }
+            }
+        }
+
+        if ignore || exit {
+            let mut node = self.sig_cont_mut().remove_nm_sig(signal, None);
+            if exit {
+                // `data.attached = ERTS_MSG_COMBINED_HFRAG`, `ERL_MESSAGE_TERM(sig) =
+                // xsigd->message`, erts_save_message_in_proc.
+                prepared_mut(&mut node).term = message;
+                self.erts_save_message_in_proc(prepared_into_message(node));
+                self.erts_set_self_exiting(ctx, reason);
+                cnt += 1;
+            } else {
+                // destroy
+                drop(node);
+                cnt += 1;
+            }
+        }
+
+        if !exit {
+            if converted {
+                Self::erts_proc_notify_new_message(&self.heap.abi.state);
+            }
+            if linked {
                 self.trace_getting_unlinked(ctx, from);
             }
-            return 1;
         }
-        // handle_exit_signal (erl_proc_sig_queue.c:4763-4784): an untrappable `kill`
-        // terminates with `killed`, any other abnormal reason with itself, through
-        // erts_set_self_exiting; `cnt++`.
-        if !linked && reason == Term::atom(arinsal_term::atoms::KILL) {
-            self.erts_set_self_exiting(ctx, Term::atom(arinsal_term::atoms::KILLED));
-            *exited = true;
-            return 1;
+
+        if prio_link_removed {
+            // After the message is inserted, so that the prio queue is still installed for it.
+            Self::prio_item_deleted(
+                &mut self.inbox,
+                &mut self.psd,
+                &mut self.heap.abi.sig_qs.recv_mrk_blk,
+                crate::receive::PrioItemType::Link,
+            );
         }
-        if reason != Term::atom(arinsal_term::atoms::NORMAL) {
-            self.erts_set_self_exiting(ctx, reason);
-            *exited = true;
-            return 1;
-        }
-        if was_linked {
-            self.trace_getting_unlinked(ctx, from);
-        }
-        2
+        (cnt, exit)
     }
 
     /// `getting_linked` with an external linker.
@@ -1119,27 +970,6 @@ impl Process {
                 &[unlinker],
             );
         }
-    }
-}
-
-impl Process {
-    /// Build the `{'EXIT', From, Reason}` message attached to a handled exit signal.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:3856-3879 (convert_prepared_sig_to_msg),
-    // OTP-29.1.1: converted signal terms stay in a message heap fragment while the signal is
-    // linked into the process queue; this also keeps dirty signal handling off c_p's HAlloc.
-    fn trapped_exit_tuple<F>(&mut self, words: usize, make_from: F, reason: Term) -> Term
-    where
-        F: FnOnce(&mut arinsal_term::message::MessageHeapBlock) -> Term,
-    {
-        let mut heap = arinsal_term::message::MessageHeapBlock::with_words(words);
-        let from = make_from(&mut heap);
-        let tuple = TermBuilder::new(&mut heap).tuple3(
-            Term::atom(arinsal_term::atoms::EXIT_2),
-            from,
-            reason,
-        );
-        self.heap.link_message_buffer(heap.into_fragment());
-        tuple
     }
 }
 

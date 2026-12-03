@@ -43,6 +43,7 @@ pub(super) struct TreeRoot {
     /// Bumped when the tree's nodes move; the static stack keeps pointers to the nodes.
     version: u64,
     stack: parking_lot::Mutex<DbTreeStack>,
+    deletion: bool,
 }
 
 impl Default for TreeRoot {
@@ -71,6 +72,7 @@ impl TreeRoot {
             counters: None,
             version: 0,
             stack: parking_lot::Mutex::new(DbTreeStack::new()),
+            deletion: false,
         }
     }
 
@@ -160,15 +162,52 @@ impl TreeRoot {
             .map_or(0, |counters| counters.read_centralized(MEM_COUNTER_ID))
     }
 
-    /// Detach the whole tree.
-    pub(super) fn take(&mut self) -> (Link, usize) {
-        self.version += 1;
-        let nitems = self.count();
-        if let Some(counters) = &self.counters {
-            counters.reset(MEM_COUNTER_ID);
-            counters.reset(NITEMS_COUNTER_ID);
+    // Port of erts/emulator/beam/erl_db_tree.c (db_free_table_continue_tree,
+    // do_free_tree_continue), OTP-29.1.1.
+    pub(super) fn free_table_continue(&mut self, reds: &mut isize) {
+        self.stack.get_mut().free_table_continue(
+            &mut self.root,
+            &mut self.deletion,
+            self.counters.as_ref().expect("plain tree counters"),
+            reds,
+        );
+    }
+
+    // Port of erts/emulator/beam/erl_db_tree.c (db_delete_all_objects_tree), OTP-29.1.1.
+    pub(super) fn delete_all_objects_continue(&mut self, reds: &mut isize) {
+        self.free_table_continue(reds);
+        if *reds >= 0 {
+            self.deletion = false;
+            self.counters().reset(NITEMS_COUNTER_ID);
         }
-        (self.root.take(), nitems)
+    }
+
+    // Port of erts/emulator/beam/erl_db_catree.c (do_delete_base_node_cont), OTP-29.1.1.
+    pub(super) fn free_base_continue(
+        &mut self,
+        reds: &mut isize,
+        mut free: impl FnMut(TreeDbTerm),
+    ) {
+        fn release(
+            link: &mut Link,
+            root: bool,
+            reds: &mut isize,
+            free: &mut impl FnMut(TreeDbTerm),
+        ) {
+            if let Some(node) = link.as_mut() {
+                release(&mut node.prefix.left, false, reds, free);
+                if *reds < 0 {
+                    return;
+                }
+                release(&mut node.prefix.right, false, reds, free);
+                if *reds < 0 {
+                    return;
+                }
+                free(link.take().expect("visited a linked CA-tree object"));
+                *reds -= isize::from(!root);
+            }
+        }
+        release(&mut self.root, true, reds, &mut free);
     }
 
     /// Port of erts/emulator/beam/erl_db_tree.c (db_put_dbterm_tree_common), OTP-29.1.1.
@@ -391,8 +430,17 @@ impl TreeRoot {
     }
 
     /// Port of erts/emulator/beam/erl_db_catree.c (join_trees), OTP-29.1.1.
-    pub(super) fn join_ordered(left: Self, right: Self) -> Self {
-        Self::from_link(join_trees(left.root, right.root))
+    pub(super) fn join_ordered(mut left: Self, mut right: Self) -> Self {
+        Self::from_link(join_trees(left.root.take(), right.root.take()))
+    }
+}
+
+impl Drop for TreeRoot {
+    fn drop(&mut self) {
+        if self.deletion {
+            let mut reds = isize::MAX;
+            self.free_table_continue(&mut reds);
+        }
     }
 }
 

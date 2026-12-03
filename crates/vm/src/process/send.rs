@@ -350,7 +350,7 @@ impl Process {
                 let mut node = if receiver_off_heap {
                     Message::node_counted(sender, value, words, &literals)
                 } else {
-                    Message::node_heap_frag(sender, value, words, Term::NIL, &literals)
+                    Message::node_heap_frag(sender, value, words, &literals)
                 };
                 node.message_words_mut().set_token(Term::NIL);
                 node

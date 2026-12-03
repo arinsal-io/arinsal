@@ -17,6 +17,34 @@ use arinsal_term::{HeapFactory, ProcessHeap, Term, TermBuilder, TermError, atoms
 use flate2::{Decompress, FlushDecompress, Status};
 use raw::ExtTermData;
 
+/// Size a driver reply and retain the validated ETF body for `erts_decode_ext`.
+// Port of erts/emulator/beam/external.c:1252 (erts_decode_ext_size), OTP-29.1.1.
+pub(crate) fn erts_decode_ext_size(bytes: &[u8]) -> Option<(usize, ValidatedBytes<'_>)> {
+    let body = bytes.strip_prefix(&[131])?;
+    let mut state = B2tSizeState::default();
+    let mut reds = i64::MAX;
+    let words = decoded_size(body, &mut state, &mut reds).ok()??;
+    Some((words, ValidatedBytes::of(state.validation, body)?))
+}
+
+/// Decode a sized driver reply on the supplied heap factory.
+// Port of erts/emulator/beam/external.c:1313 (erts_decode_ext), OTP-29.1.1.
+pub(crate) fn erts_decode_ext<H: arinsal_term::HeapAlloc + ?Sized>(
+    heap: &mut arinsal_term::HeapReservation<'_, H>,
+    body: ValidatedBytes<'_>,
+) -> Option<Term> {
+    let mut result = 0;
+    let slot = arinsal_term::raw::HeapSlotPtr::from_ptr(&mut result)?;
+    let mut flags = DecFlags {
+        safe: false,
+        internal_nc: false,
+        attab: None,
+        binp: None,
+    };
+    dec_term(heap, body, 0, Some(slot), None, &mut flags).ok()??;
+    Some(arinsal_term::raw::term_from_bits(result))
+}
+
 /// `B2T_MAX_DIRECT_UNCOMPRESSED_SIZE`.
 // Port of erts/emulator/beam/external.c:1768-1769, OTP-29.1.1.
 const B2T_MAX_DIRECT_UNCOMPRESSED_SIZE: usize = 32 * 1024 * 1024;

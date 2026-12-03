@@ -130,88 +130,58 @@ impl Process {
     pub(crate) fn exit_ets(
         runtime: &Runtime,
         psd: &std::sync::atomic::AtomicPtr<ErtsPSD>,
-        ctx: &mut RunCtx<'_, crate::Process>,
+        c_p: &arinsal_sched::Process<crate::Process>,
+        esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
         reds: &mut isize,
-        interrupted: &mut Option<(arinsal_ets::DeletingTable, arinsal_ets::Garbage)>,
+        interrupted: &mut Option<arinsal_ets::OwnedTable>,
     ) -> bool {
         // erl_process.c:14362: erts_db_process_exiting runs only when F_USING_DB is set.
-        if ctx.exit_flags().load(Ordering::Acquire) & proc_flags::USING_DB == 0 {
+        if c_p.exit_flags().load(Ordering::Acquire) & proc_flags::USING_DB == 0 {
             return true;
         }
-        let Some(owner) = ctx.pid().to_term() else {
-            return true;
-        };
-        // FREE_OWNED_TABLE: finish the table whose release was interrupted.
-        if let Some((deleting, mut garbage)) = interrupted.take() {
-            if !garbage.step(reds) {
-                *interrupted = Some((deleting, garbage));
-                return false;
+        let me = c_p.pid();
+        let owner = me.to_term().expect("an exiting process has a local pid");
+        while *reds > 0 {
+            // FREE_OWNED_TABLE
+            if let Some(table) = interrupted.as_ref() {
+                crate::natives::ets::free_table_continue(c_p, esdp, table, reds);
+                if *reds < 0 {
+                    return false;
+                }
+                *interrupted = None;
+                continue;
             }
-            let owner = ctx.pid();
-            crate::natives::ets::finish_free_table(
-                ctx,
-                arinsal_sched::ERTS_PROC_LOCK_MAIN,
-                deleting,
-                owner,
-                arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X,
-            );
-        }
-        // GET_OWNED_TABLE
-        loop {
-            if *reds <= 0 {
-                return false;
-            }
-            let me = ctx.pid();
-            let Some(owned_table) = crate::natives::ets::with_owned_tables(
-                ctx,
-                arinsal_sched::ERTS_PROC_LOCK_MAIN,
-                me,
-                arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X,
-                |first| first.clone(),
-            )
-            .expect("an exiting process is in the process table until its ptab delete") else {
-                break;
+            // GET_OWNED_TABLE, then UNFIX_TABLES once the owner list is empty.
+            let Some(owned_table) =
+                crate::natives::ets::with_owned_tables(c_p, |first| first.clone())
+            else {
+                let work = crate::natives::ets::with_current_fixed_tables(psd, |fixations| {
+                    runtime.ets.release_fixation(fixations)
+                });
+                let Some(work) = work else {
+                    return true;
+                };
+                *reds -= work as isize;
+                continue;
             };
             let shared = owned_table.table();
             let table = shared.write();
             if table.options.owner != owner {
                 continue;
             }
-            let Some(mut table) =
-                crate::natives::ets::give_away_to_heir(runtime, ctx, shared, table)
+            let Some(mut table) = crate::natives::ets::give_away_to_heir(esdp, c_p, shared, table)
             else {
                 continue;
             };
             table.mark_deleted();
-            // FREE_OWNED_TABLE: release storage, then delete_owned_table under STATUS.
-            let (mut garbage, fixations, fixation_nodes, deleting) =
-                runtime.ets.detach_locked(shared, table, |deleting| {
-                    crate::natives::erl_db::delete_sched_table(ctx.esdp(), deleting);
-                });
-            let fixation_work =
-                crate::natives::ets::free_table_fixations(psd, ctx, me, fixation_nodes)
-                    .expect("ETS fixation system task scheduling");
-            debug_assert_eq!(fixation_work, fixations);
-            // FREE_OWNED_TABLE
-            *reds -= fixation_work as isize;
-            if !garbage.step(reds) {
-                *interrupted = Some((deleting, garbage));
-                return false;
-            }
-            crate::natives::ets::finish_free_table(
-                ctx,
-                arinsal_sched::ERTS_PROC_LOCK_MAIN,
-                deleting,
-                me,
-                arinsal_sched::ERTS_P2P_FLG_ALLOW_OTHER_X,
-            );
+            let mut table = arinsal_ets::Db::remove_named_tab(shared, table);
+            table.free_heir_data();
+            *reds -= crate::natives::ets::free_table_fixations(psd, esdp, me, &mut table) as isize;
+            crate::natives::erl_db::tid_clear(esdp, shared);
+            drop(table);
+            *interrupted = Some(owned_table);
         }
-        // UNFIX_TABLES
-        let fixation_work = crate::natives::ets::with_current_fixed_tables(psd, |fixations| {
-            runtime.ets.release_fixations(fixations)
-        });
-        *reds -= fixation_work as isize;
-        true
+        false
     }
 
     /// Process exit after its tables are released: names, links and monitors.

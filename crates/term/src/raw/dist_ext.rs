@@ -6,7 +6,7 @@
 //! OTP-29.1.1. All `unsafe` for the descriptor in its buffer lives here.
 
 use crate::dist_ext::{ErtsDistExternal, ErtsDistExternalData};
-use crate::message::NodeFragment;
+use crate::message::{HeapFragment, MessageData, NodeFragment};
 use std::mem::{ManuallyDrop, align_of, size_of};
 use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
@@ -105,6 +105,109 @@ impl ExternalHeader {
     pub fn set_fragment(&mut self, frag_id: u64, data: ErtsDistExternalData) -> bool {
         self.fragments.set(frag_id, data)
     }
+
+    /// Join and release the stored input binaries at the receiver's payload size pass.
+    // Port of erts/emulator/beam/external.c (erts_decode_dist_ext_size, payload), OTP-29.1.1.
+    pub fn join_payload_fragments(&mut self) {
+        self.edep.join_payload_fragments(&self.fragments);
+        self.fragments.clear();
+    }
+}
+
+impl Deref for ExternalHeader {
+    type Target = ErtsDistExternal;
+
+    fn deref(&self) -> &Self::Target {
+        &self.edep
+    }
+}
+
+impl DerefMut for ExternalHeader {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.edep
+    }
+}
+
+/// `erts_get_dist_ext(hfrag)`: `&hfrag->mem[hfrag->used_size]`.
+fn dist_ext_ptr(header: NonNull<HeapFragment>) -> NonNull<ExternalHeader> {
+    dist_ext_ptr_at(header, 0)
+}
+
+/// `&hfrag->mem[hfrag->used_size + skip]`: the descriptor of an exit signal follows its
+/// `ErtsExitSignalData` (erl_proc_sig_queue.c get_external_non_msg_signal).
+fn dist_ext_ptr_at(header: NonNull<HeapFragment>, skip: usize) -> NonNull<ExternalHeader> {
+    let header = header.as_ptr();
+    let used = crate::raw::message_fragment_used_size(header);
+    NonNull::new(
+        crate::raw::message_fragment_mem(header)
+            .wrapping_add(used + skip)
+            .cast(),
+    )
+    .expect("fragment words")
+}
+
+/// `erts_make_dist_ext_copy(edep, erts_get_dist_ext(hfrag))`: place `edep` after the used
+/// words of the fragment at `header`, which reserved [`dist_ext_words`]`(0)` words for it.
+/// The fragment's owner then owns the descriptor and frees it with
+/// [`free_dist_ext_copy`].
+// Port of erts/emulator/beam/external.c (erts_make_dist_ext_copy), OTP-29.1.1.
+pub(crate) fn place_dist_ext(header: NonNull<HeapFragment>, edep: ErtsDistExternal) {
+    place_dist_ext_at(header, 0, edep);
+}
+
+/// [`place_dist_ext`] `skip` words after the used words (`ErtsExitSignalData` of
+/// erl_proc_sig_queue.c send_gen_exit_signal sits between).
+pub(crate) fn place_dist_ext_at(
+    header: NonNull<HeapFragment>,
+    skip: usize,
+    edep: ErtsDistExternal,
+) {
+    let raw = header.as_ptr();
+    let free =
+        crate::raw::message_fragment_alloc_size(raw) - crate::raw::message_fragment_used_size(raw);
+    assert!(
+        free >= skip + EXT_WORDS,
+        "the fragment reserves the descriptor's words"
+    );
+    // SAFETY: the reserved words after `used_size + skip` are uninitialized and inside the
+    // fragment.
+    unsafe { ExternalHeader::place(dist_ext_ptr_at(header, skip), 0, edep) };
+}
+
+/// `erts_get_dist_ext(hfrag)` of an undecoded message's data.
+///
+/// Contract: the fragment at `header` holds a descriptor at its used size (placed by
+/// [`place_dist_ext`] or a [`DistExtFragment`] given to a message) that is not yet freed, and
+/// the caller borrows it exclusively.
+pub(crate) fn get_dist_ext<'a>(header: NonNull<HeapFragment>) -> &'a mut ExternalHeader {
+    get_dist_ext_at(header, 0)
+}
+
+/// [`get_dist_ext`] of a descriptor placed by [`place_dist_ext_at`] with the same `skip`.
+///
+/// Contract: as [`get_dist_ext`], at `used_size + skip`.
+pub(crate) fn get_dist_ext_at<'a>(
+    header: NonNull<HeapFragment>,
+    skip: usize,
+) -> &'a mut ExternalHeader {
+    // SAFETY: the contract above.
+    unsafe { dist_ext_ptr_at(header, skip).as_mut() }
+}
+
+/// `erts_free_dist_ext_copy(erts_get_dist_ext(hfrag))`.
+///
+/// Contract: as [`get_dist_ext`]; the descriptor is not used again.
+// Port of erts/emulator/beam/external.c (erts_free_dist_ext_copy), OTP-29.1.1.
+pub(crate) fn free_dist_ext_copy(header: NonNull<HeapFragment>) {
+    free_dist_ext_copy_at(header, 0);
+}
+
+/// [`free_dist_ext_copy`] of a descriptor placed by [`place_dist_ext_at`] with `skip`.
+///
+/// Contract: as [`get_dist_ext_at`]; the descriptor is not used again.
+pub(crate) fn free_dist_ext_copy_at(header: NonNull<HeapFragment>, skip: usize) {
+    // SAFETY: the contract above: drop the initialized descriptor exactly once.
+    unsafe { dist_ext_ptr_at(header, skip).as_ptr().drop_in_place() };
 }
 
 /// `erts_dist_ext_size`: words of the descriptor with `continuations` `data[]` slots.
@@ -126,19 +229,6 @@ pub struct DistExtFragment {
 unsafe impl Send for DistExtFragment {}
 
 impl DistExtFragment {
-    /// Keep a copied external descriptor in a message heap buffer.
-    // Port of erts/emulator/beam/erl_message.c (erts_queue_dist_message), OTP-29.1.1.
-    pub fn new(edep: ErtsDistExternal) -> Self {
-        let fragment = NodeFragment::new_message_buffer(EXT_WORDS);
-        let edep_ptr = NonNull::new(fragment.head_bounds().0.cast()).expect("message buffer");
-        // SAFETY: the new buffer reserves exactly the descriptor's words at its start.
-        unsafe { ExternalHeader::place(edep_ptr, 0, edep) };
-        Self {
-            fragment: ManuallyDrop::new(fragment),
-            edep: edep_ptr,
-        }
-    }
-
     /// The owner of `fragment` and the descriptor placed in it at `edep`.
     ///
     /// # Safety
@@ -172,25 +262,23 @@ impl DistExtFragment {
     // Port of erts/emulator/beam/external.c (erts_decode_dist_ext_size, payload), OTP-29.1.1.
     pub fn join_payload_fragments(&mut self) {
         // SAFETY: the owner keeps the initialized external header and its tail live and unique.
-        let header = unsafe { self.edep.as_mut() };
-        header.edep.join_payload_fragments(&header.fragments);
-        header.fragments.clear();
+        unsafe { self.edep.as_mut() }.join_payload_fragments();
     }
 
-    /// Words of decoded control retained by this fragment.
-    pub fn heap_words(&self) -> usize {
-        self.fragment.len()
-    }
-
-    /// `erts_free_dist_ext_copy`, then the buffer's control heap goes to the decoded message.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_decode_dist), OTP-29.1.1.
-    pub fn into_control_fragment(self) -> NodeFragment {
+    /// `mp->data.heap_frag = hfrag` of `erts_queue_dist_message` for a fragmented message:
+    /// the buffer becomes the message's data, which owns the descriptor at
+    /// `erts_get_dist_ext(hfrag)` from now on.
+    // Port of erts/emulator/beam/erl_message.c (erts_queue_dist_message), OTP-29.1.1.
+    pub fn into_message_data(self) -> MessageData {
         let mut this = ManuallyDrop::new(self);
-        // SAFETY: this owner is suppressed, so release the descriptor before moving its buffer.
-        unsafe {
-            this.edep.as_ptr().drop_in_place();
-            ManuallyDrop::take(&mut this.fragment)
-        }
+        // SAFETY: this owner is suppressed; the buffer moves to the message data once.
+        let fragment = unsafe { ManuallyDrop::take(&mut this.fragment) };
+        assert_eq!(
+            dist_ext_ptr(fragment.header_ptr()),
+            this.edep,
+            "the descriptor follows the used words"
+        );
+        MessageData::heap_frag(fragment)
     }
 }
 

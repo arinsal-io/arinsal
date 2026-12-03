@@ -102,8 +102,26 @@ impl Process {
         signal: MessageNodePtr,
         traced: bool,
     ) -> i32 {
+        // erl_proc_sig_queue.c:6381-6386: a reason received from another node is decoded
+        // before the monitor lookup; a failed decode just removes the signal.
+        let runtime = self.runtime;
+        let decoded = self.inbox.entries.with_signal_at(next, |_, fragment| {
+            let fragment = fragment.expect("GEN_EXIT has a fragment");
+            !super::message::exit_signal_data(Some(&fragment))
+                .reason
+                .is_non_value()
+                || super::message::erts_proc_sig_decode_dist_exit(
+                    Some(runtime),
+                    arinsal_term::message::sigtag::OP_MONITOR_DOWN,
+                    fragment,
+                )
+        });
+        if !decoded {
+            drop(self.sig_cont_mut().remove_nm_sig(signal, None));
+            return 0;
+        }
         let data = self.inbox.entries.with_signal_at(next, |_, fragment| {
-            super::message::exit_signal_data(fragment)
+            super::message::exit_signal_data(fragment.as_ref())
         });
         let reference = data.reference;
         let Some(origin) = self.monitors.get(reference) else {
@@ -113,6 +131,13 @@ impl Process {
         if origin.kind() == crate::monitor_link::node_type::MONITOR_ALIAS {
             drop(self.sig_cont_mut().remove_nm_sig(signal, None));
             return 0;
+        }
+        if origin.spawn_pending() {
+            // erl_proc_sig_queue.c:6396-6405 (handle_missing_spawn_reply): the pending spawn
+            // monitor is left as is, so that the connection loss triggers the error spawn
+            // reply; `cnt += 4`.
+            drop(self.sig_cont_mut().remove_nm_sig(signal, None));
+            return 4;
         }
         let priority = origin.prio_ml();
         let tagged = origin.flags() & crate::monitor_link::node_flag::TAG != 0;
@@ -138,7 +163,7 @@ impl Process {
                 if let Some(buffer) = buffer {
                     fragment.attach_message_buffer(buffer);
                 }
-                fragment.set_down_tag(tag);
+                fragment.set_down_tag(data.message, tag);
             });
         }
         let origin = self
@@ -160,60 +185,6 @@ impl Process {
             );
         }
         cnt + i32::from(!priority)
-    }
-
-    /// Convert a monitor exit with an immediate reason, or with one already kept with this
-    /// process, into the `DOWN` message. `state` is `c_p->state`.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:4838 (convert_to_down_message),
-    // OTP-29.1.1.
-    pub(super) fn deliver_monitor_down(
-        &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
-        next: SaveField,
-        from: Option<Term>,
-        reference: Term,
-        reason: Term,
-        traced: bool,
-    ) {
-        #[cfg(feature = "pf-mem-counters")]
-        {
-            let count = PF_MONITOR_DOWN.fetch_add(1, Ordering::Relaxed) + 1;
-            if count.is_multiple_of(1024) {
-                let markers = self.recv_marker_block().map_or(0, |markers| markers.len());
-                eprintln!("PF_MEM down={count} markers={markers}");
-            }
-        }
-        // Port of erts/emulator/beam/erl_proc_sig_queue.c:6355 (ERTS_SIG_Q_OP_MONITOR_DOWN),
-        // OTP-29.1.1: a DOWN whose origin monitor is no longer in the table (a demonitor
-        // raced with the target's exit) is dropped instead of becoming a message.
-        // erl_proc_sig_queue.c:6396-6405: a monitor exit from the peer for a pending spawn
-        // request (handle_missing_spawn_reply) leaves the monitor as is, so that the
-        // connection loss triggers the error spawn reply.
-        if reason != Term::atom(arinsal_term::atoms::NOCONNECTION)
-            && self
-                .monitors
-                .get(reference)
-                .is_some_and(|omon| !omon.is_target() && omon.spawn_pending())
-        {
-            return;
-        }
-        let Some(entry) = crate::signals::take_origin_monitor_down(self, reference) else {
-            return;
-        };
-        let origin = entry.view();
-        let sender = from.unwrap_or_else(|| origin.other());
-        let (_, priority) = self.convert_to_down_message(ctx, next, sender, origin, reason, traced);
-        if origin.info().dist_target().is_some() {
-            crate::dist::release_origin(entry);
-        }
-        if priority {
-            Self::prio_item_deleted(
-                &mut self.inbox,
-                &mut self.psd,
-                &mut self.heap.abi.sig_qs.recv_mrk_blk,
-                crate::receive::PrioItemType::Monitor,
-            );
-        }
     }
 
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (convert_to_down_message), OTP-29.1.1.

@@ -6,14 +6,15 @@
 //! erts_port_link, erts_port_unlink, erts_port_control), OTP-29.1.1.
 
 use super::*;
+use crate::natives::external_dec::{erts_decode_ext, erts_decode_ext_size};
 use arinsal_drv::port_task::{
     INVALID_CALLER, ImmFail, PT_FLG_ASYNC_NOSUSPEND, PT_FLG_NOSUSPEND, PT_FLG_WAIT_BUSY,
     PTS_FLG_BUSY_PORT, PTS_FLG_EXIT, PTS_FLG_PARALLELISM, PTS_FLGS_BUSY,
     PTS_FLGS_FORCE_SCHEDULE_OP, ProcSig, SigOp,
 };
-use arinsal_drv::{DriverPort, SFLGS_DEAD, SFLGS_INVALID_LOOKUP};
-use arinsal_sched::RunCtx;
-use arinsal_term::{Atom, atoms};
+use arinsal_drv::{ControlReply, DriverPort, SFLGS_DEAD, SFLGS_INVALID_LOOKUP};
+use arinsal_sched::{ProcRef, RunCtx};
+use arinsal_term::{Atom, HeapReservation, atoms};
 
 // Port of erts/emulator/beam/erl_port.h:362-381 (ERTS_PORT_REDS_*), OTP-29.1.1.
 const CONTEXT_REDS: i32 = 4000;
@@ -26,7 +27,10 @@ pub(super) const REDS_UNLINK: i32 = CONTEXT_REDS / 200;
 pub(super) const REDS_UNLINK_ACK: i32 = CONTEXT_REDS / 200;
 const REDS_DEMONITOR: i32 = CONTEXT_REDS / 200;
 const REDS_CONTROL: i32 = CONTEXT_REDS / 100;
+const REDS_CALL: i32 = CONTEXT_REDS / 50;
 const REDS_INFO: i32 = CONTEXT_REDS / 100;
+// io.c (ERTS_QUEUE_PORT_SCHED_OP_REPLY_SIZE): an ordinary reference and a two-tuple.
+const REPLY_WORDS: usize = 6;
 
 /// `ErtsPortOpResult`.
 pub(crate) enum PortOp {
@@ -86,43 +90,20 @@ impl Reply {
         )
     }
 
-    // Port of erts/emulator/beam/io.c (port_sched_op_reply, port_sig_control),
-    // OTP-29.1.1. The raw lookup deliberately includes a process that is exiting.
-    fn send_sized(self, words: usize, build: impl FnOnce(&mut dyn HeapAlloc) -> Term) {
-        self.scheduler.with_proc_lookup_raw(self.to, |receiver| {
-            queue_port_sched_op_reply(
-                &self.scheduler,
-                receiver,
-                self.from,
-                self.reference,
-                words,
-                build,
-            );
-        });
-    }
-
-    // Port of erts/emulator/beam/io.c (port_sig_info), OTP-29.1.1.
-    fn send_info(self, handle: &PortHandle, item: Option<Term>) {
-        let Reply {
-            to,
-            from,
-            reference,
-            scheduler,
-        } = self;
-        scheduler.with_proc_lookup_raw(to, |receiver| {
-            let mut heap = ProcessHeap::with_words(128);
-            let value = make_port_info_term(&mut heap, handle, item)
-                .unwrap_or(Term::atom(arinsal_term::atoms::BADARG));
-            let words = arinsal_term::size_object(value);
-            let node = Message::alloc_message_fragment(from, 6 + words, false, |heap| {
-                let value =
-                    arinsal_term::copy_struct(value, heap, words).expect("measured port info");
-                let reference =
-                    Term::local_ref(heap, arinsal_sched::unique::ordinary_ref_words(reference));
-                TermBuilder::new(heap).tuple2(reference, value)
-            });
-            let _ = scheduler.erts_queue_message(receiver, node);
-        });
+    fn build(
+        &self,
+        receiver: &ProcRef<Process>,
+        value_words: usize,
+        build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> Option<Term>,
+    ) -> bool {
+        queue_port_sched_op_reply(
+            &self.scheduler,
+            receiver,
+            self.from,
+            self.reference,
+            value_words,
+            build,
+        )
     }
 
     fn atom(self, atom: Atom) {
@@ -136,7 +117,7 @@ impl Reply {
     }
 }
 
-// Port of erts/emulator/beam/io.c (port_sched_op_reply), OTP-29.1.1.
+// Port of erts/emulator/beam/io.c:1132 (port_sched_op_reply), OTP-29.1.1.
 pub(super) fn port_sched_op_reply(
     scheduler: &Scheduler<Process>,
     to: Pid,
@@ -145,37 +126,46 @@ pub(super) fn port_sched_op_reply(
     value: Term,
 ) {
     scheduler.with_proc_lookup_raw(to, |receiver| {
-        let words = arinsal_term::size_object(value);
+        let words = if value.is_immed() {
+            0
+        } else {
+            arinsal_term::size_object(value)
+        };
         queue_port_sched_op_reply(scheduler, receiver, from, reference, words, |heap| {
-            arinsal_term::copy_struct(value, heap, words).expect("measured port reply")
+            if value.is_immed() {
+                Some(value)
+            } else {
+                Some(arinsal_term::copy_struct(value, heap, words).expect("sized reply term"))
+            }
         });
     });
 }
 
-// Port of erts/emulator/beam/io.c (queue_port_sched_op_reply), OTP-29.1.1.
+// Port of erts/emulator/beam/io.c:1109 (queue_port_sched_op_reply), OTP-29.1.1.
 fn queue_port_sched_op_reply(
     scheduler: &Scheduler<Process>,
-    receiver: &arinsal_sched::ProcRef<Process>,
+    receiver: &ProcRef<Process>,
     from: Term,
     reference: u64,
     words: usize,
-    build: impl FnOnce(&mut dyn HeapAlloc) -> Term,
-) {
-    Message::alloc_message_heap(
+    build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> Option<Term>,
+) -> bool {
+    Message::factory_message_create(
         receiver,
-        None,
         from,
-        6 + words,
-        |heap| {
-            let value = build(heap);
-            let reference =
-                Term::local_ref(heap, arinsal_sched::unique::ordinary_ref_words(reference));
-            TermBuilder::new(heap).tuple2(reference, value)
-        },
+        REPLY_WORDS + words,
+        |heap| build(heap).map(|value| wrap_port_reply(heap, reference, value)),
         |node| {
             let _ = scheduler.erts_queue_message(receiver, node);
         },
-    );
+    )
+}
+
+// Port of erts/emulator/beam/io.c:1109 (queue_port_sched_op_reply), OTP-29.1.1.
+fn wrap_port_reply(heap: &mut MessageHeapBuilder<'_>, reference: u64, value: Term) -> Term {
+    let mut builder = TermBuilder::new(heap);
+    let reference = builder.local_ref(arinsal_sched::unique::ordinary_ref_words(reference));
+    builder.tuple2(reference, value)
 }
 
 fn caller_data(pid: Pid) -> u64 {
@@ -486,8 +476,17 @@ pub(crate) fn control(
                 let Some(reply) = reply else {
                     return Ok(Term::atom(arinsal_term::atoms::BADARG));
                 };
-                let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-                return control_term(&mut heap, reply).map_err(|_| badarg());
+                let words = port_control_result_size(&reply);
+                let result =
+                    MessageHeapBuilder::with_process_heap(&mut process.heap, words, |heap| {
+                        write_port_control_result(heap, reply).map_err(|_| badarg())
+                    });
+                crate::natives::bif::bump_reds(
+                    &mut process.heap.abi.fcalls,
+                    &process.psd,
+                    REDS_CONTROL,
+                );
+                return result;
             }
             Err(ImmFail::InvalidPort) => return Ok(Term::atom(arinsal_term::atoms::BADARG)),
             Err(_) => {}
@@ -506,20 +505,16 @@ pub(crate) fn control(
             let result = port
                 .filter(|port| port.accepts_signals())
                 .and_then(|port| call_driver_control(runtime, port, caller, op, &bytes));
-            let words = match &result {
-                Some(arinsal_drv::ControlReply::List(bytes)) => bytes.len() * 2,
-                Some(arinsal_drv::ControlReply::Binary(bytes))
-                    if bytes.len() <= arinsal_drv::ERL_ONHEAP_BINARY_LIMIT =>
-                {
-                    arinsal_term::heap_bits_size(bytes.len() * 8)
-                }
-                Some(arinsal_drv::ControlReply::Binary(_)) => crate::dist::ERL_REFC_BITS_SIZE,
-                _ => 0,
-            };
-            reply.send_sized(words, |heap| match result {
-                Some(result) => control_term(heap, result).expect("measured port control result"),
-                None => Term::atom(arinsal_term::atoms::BADARG),
-            });
+            if let Some(result) = result {
+                reply.scheduler.with_proc_lookup_raw(reply.to, |receiver| {
+                    let words = port_control_result_size(&result);
+                    reply.build(receiver, words, |heap| {
+                        write_port_control_result(heap, result).ok()
+                    });
+                });
+            } else {
+                reply.atom(atoms::BADARG);
+            }
             REDS_CONTROL
         }),
     });
@@ -554,6 +549,10 @@ fn call_driver_control(
             arinsal_drv::ControlReply::Binary(bytes) | arinsal_drv::ControlReply::List(bytes) => {
                 bytes.as_slice()
             }
+            ControlReply::DriverBinary(binary) => {
+                let len = binary.capacity().expect("driver binary size");
+                binary.payload(0, len).expect("driver binary payload")
+            }
         };
         let mut trace_heap = VecHeap::new();
         if let Ok(binary) = TermBuilder::new(&mut trace_heap).binary(response)
@@ -561,22 +560,165 @@ fn call_driver_control(
                 .tuple(&[Term::atom(arinsal_term::atoms::CONTROL), binary])
             && let Ok(message) = TermBuilder::new(&mut trace_heap).tuple(&[id, control])
         {
-            trace_port_send(&handle.scheduler, handle, caller, message);
+            trace_port_send(&handle.scheduler, handle, caller, message, true);
         }
     }
     Some(reply)
 }
 
-fn control_term<H: arinsal_term::HeapAlloc + ?Sized>(
-    heap: &mut H,
-    reply: arinsal_drv::ControlReply,
+// Port of erts/emulator/beam/io.c:4093 (port_control_result_size), OTP-29.1.1.
+fn port_control_result_size(reply: &ControlReply) -> usize {
+    match reply {
+        ControlReply::Nil => 0,
+        ControlReply::Binary(bytes) if bytes.len() > arinsal_drv::ERL_ONHEAP_BINARY_LIMIT => 8,
+        ControlReply::Binary(bytes) => arinsal_term::heap_bits_size(bytes.len() * 8),
+        ControlReply::DriverBinary(binary) => {
+            let len = binary.capacity().expect("driver binary size");
+            if len > arinsal_drv::ERL_ONHEAP_BINARY_LIMIT {
+                8
+            } else {
+                arinsal_term::heap_bits_size(len * 8)
+            }
+        }
+        ControlReply::List(bytes) => bytes.len() * 2,
+    }
+}
+
+// Port of erts/emulator/beam/io.c:4120 (write_port_control_result), OTP-29.1.1.
+fn write_port_control_result(
+    heap: &mut MessageHeapBuilder<'_>,
+    reply: ControlReply,
 ) -> Result<Term, arinsal_term::TermError> {
     let mut builder = TermBuilder::new(heap);
     match reply {
-        arinsal_drv::ControlReply::Nil => Ok(Term::NIL),
-        arinsal_drv::ControlReply::Binary(bytes) => builder.binary(&bytes),
-        arinsal_drv::ControlReply::List(bytes) => builder.bytes_to_list(&bytes),
+        ControlReply::Nil => Ok(Term::NIL),
+        ControlReply::Binary(bytes) => builder.binary(&bytes),
+        ControlReply::List(bytes) => builder.bytes_to_list(&bytes),
+        ControlReply::DriverBinary(binary) => {
+            let len = binary.capacity().expect("driver binary size");
+            let bytes = binary.payload(0, len).expect("driver binary payload");
+            if len > arinsal_drv::ERL_ONHEAP_BINARY_LIMIT {
+                let payload = bytes.as_ptr();
+                Ok(builder.wrap_refc_bitstring(binary, payload, 0, len * 8))
+            } else {
+                builder.binary(bytes)
+            }
+        }
     }
+}
+
+/// Execute or schedule a driver `call` and decode its external term on the result heap.
+// Port of erts/emulator/beam/io.c:4618 (erts_port_call), OTP-29.1.1.
+pub(super) fn call(
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, Process>,
+    handle: &PortHandle,
+    drv: &DriverPort,
+    op: u32,
+    data: Term,
+) -> Term {
+    let badarg = Term::atom(arinsal_term::atoms::BADARG);
+    let flags = drv.sched_flags();
+    if flags & PTS_FLG_EXIT != 0 {
+        return badarg;
+    }
+    let Ok(bytes) = arinsal_external::encode_term_to_binary(data) else {
+        return badarg;
+    };
+    let caller = ctx.pid();
+    if flags & PTS_FLGS_FORCE_SCHEDULE_OP == 0 {
+        match drv.try_imm_call(
+            SFLGS_INVALID_LOOKUP,
+            0,
+            false,
+            "call",
+            process.heap.abi.fcalls.max(0) as u32,
+        ) {
+            Ok(imm) => {
+                let result = call_driver_call(handle, drv, caller, op, &bytes);
+                drop(imm);
+                let result = result.as_deref().and_then(|bytes| {
+                    let (words, body) = erts_decode_ext_size(bytes)?;
+                    let mark = process.heap.factory_mark();
+                    let term = MessageHeapBuilder::with_process_heap(
+                        &mut process.heap,
+                        words + 3,
+                        |heap| decode_port_call_result(heap, words, body),
+                    );
+                    if term.is_none() {
+                        process.heap.factory_undo(mark);
+                    }
+                    term
+                });
+                crate::natives::bif::bump_reds(
+                    &mut process.heap.abi.fcalls,
+                    &process.psd,
+                    REDS_CALL,
+                );
+                return result.unwrap_or(badarg);
+            }
+            Err(ImmFail::InvalidPort) => return badarg,
+            Err(_) => {}
+        }
+    }
+    let (reply, reference) = prepare_port_reply(process, ctx, handle);
+    schedule(drv, caller, move |port, _| {
+        // Port of erts/emulator/beam/io.c:4537 (port_sig_call), OTP-29.1.1.
+        if let Some(port) = port
+            && let Some(bytes) = call_driver_call(raw::port_handle(port), port, caller, op, &bytes)
+        {
+            let sent = reply.scheduler.with_proc_lookup_raw(reply.to, |receiver| {
+                let Some((words, body)) = erts_decode_ext_size(&bytes) else {
+                    return false;
+                };
+                reply.build(receiver, words + 3, |heap| {
+                    decode_port_call_result(heap, words, body)
+                })
+            });
+            if sent != Some(false) {
+                return REDS_CALL;
+            }
+        }
+        reply.atom(atoms::BADARG);
+        REDS_CALL
+    });
+    reference_term(process, reference)
+}
+
+// Port of erts/emulator/beam/io.c:4460 (call_driver_call), OTP-29.1.1.
+fn call_driver_call(
+    handle: &PortHandle,
+    drv: &DriverPort,
+    caller: Pid,
+    op: u32,
+    bytes: &[u8],
+) -> Option<Vec<u8>> {
+    trace_port_receive_indexed_rt(handle.runtime, caller, handle.id, "call", op, bytes);
+    let reply = drv.call(op, bytes, caller_data(caller))?;
+    if crate::trace::is_port_handle_traced_fl(handle, crate::trace::SEND) {
+        let mut heap = VecHeap::new();
+        let mut builder = TermBuilder::new(&mut heap);
+        let binary = builder.new_binary_from_data(&reply);
+        let call = builder.tuple2(Term::atom(arinsal_term::atoms::CALL), binary);
+        trace_port_send(
+            &handle.scheduler,
+            handle,
+            caller,
+            builder.tuple2(handle.id, call),
+            true,
+        );
+    }
+    Some(reply)
+}
+
+// Port of erts/emulator/beam/io.c (port_sig_call and erts_port_call), OTP-29.1.1.
+fn decode_port_call_result(
+    heap: &mut MessageHeapBuilder<'_>,
+    words: usize,
+    body: crate::natives::external_dec_size::ValidatedBytes<'_>,
+) -> Option<Term> {
+    let term = erts_decode_ext(&mut HeapReservation::new(heap, words), body)?;
+    Some(TermBuilder::new(heap).tuple2(Term::atom(arinsal_term::atoms::OK), term))
 }
 
 // Port of erts/emulator/beam/io.c:4872 (erts_port_info) and :4826 (port_sig_info), OTP-29.1.1.
@@ -591,11 +733,33 @@ pub(super) fn info(
         .expect("info signal to a driver port");
     let reductions_left = process.heap.abi.fcalls.max(0) as u32;
     match drv.try_imm_call(SFLGS_INVALID_LOOKUP, 0, false, "info", reductions_left) {
-        Ok(_imm) => {
-            let heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-            let result = make_port_info_term(heap, handle, item);
-            process.heap.abi.fcalls = process.heap.abi.fcalls.saturating_sub(REDS_INFO);
-            return result;
+        Ok(imm) => {
+            let registered_name = handle.registered_atom();
+            let mut words = 0;
+            let value = make_port_info_term::<MessageHeapBuilder<'_>>(
+                None,
+                &mut words,
+                handle,
+                item,
+                registered_name,
+            )?;
+            let result = if words == 0 {
+                drop(imm);
+                value
+            } else {
+                let mut fragment = arinsal_term::message::NodeFragment::new_message_buffer(words);
+                let mut fragment_heap = fragment.fragment_mut();
+                let value = fragment_heap.build_message_heap(|heap| {
+                    make_port_info_term(Some(heap), &mut 0, handle, item, registered_name)
+                })?;
+                let used = fragment_heap.used();
+                drop(imm);
+                MessageHeapBuilder::with_process_heap(&mut process.heap, used, |heap| {
+                    arinsal_term::copy_struct(value, heap, used).expect("sized port info")
+                })
+            };
+            crate::natives::bif::bump_reds(&mut process.heap.abi.fcalls, &process.psd, REDS_INFO);
+            return Ok(result);
         }
         Err(ImmFail::InvalidPort) => return Ok(Term::atom(arinsal_term::atoms::UNDEFINED)),
         Err(_) => {}
@@ -603,11 +767,37 @@ pub(super) fn info(
     let caller = ctx.pid();
     let (reply, reference) = prepare_port_reply(process, ctx, handle);
     schedule(drv, caller, move |port, _| {
-        if let Some(port) = port {
-            reply.send_info(raw::port_handle(port), item);
-        } else {
+        let Some(port) = port else {
             reply.atom(atoms::UNDEFINED);
-        }
+            return REDS_INFO;
+        };
+        let handle = raw::port_handle(port);
+        reply.scheduler.with_proc_lookup_raw(reply.to, |receiver| {
+            let registered_name = handle.registered_atom();
+            let mut words = REPLY_WORDS;
+            if make_port_info_term::<MessageHeapBuilder<'_>>(
+                None,
+                &mut words,
+                handle,
+                item,
+                registered_name,
+            )
+            .is_err()
+            {
+                return;
+            }
+            // port_sig_info attaches the sized buffer to a separate message reference.
+            let mut node = Message::alloc_message_fragment(reply.from, words, false, |fragment| {
+                fragment.build_message_heap(|heap| {
+                    let value =
+                        make_port_info_term(Some(heap), &mut 0, handle, item, registered_name)
+                            .expect("sized port info item");
+                    wrap_port_reply(heap, reply.reference, value)
+                })
+            });
+            Message::factory_trim_and_close(&mut node);
+            let _ = reply.scheduler.erts_queue_message(receiver, node);
+        });
         REDS_INFO
     });
     Ok(reference_term(process, reference))
@@ -774,29 +964,11 @@ pub(crate) fn connect(
     ctx: &mut RunCtx<'_, crate::Process>,
     handle: &PortHandle,
     drv: &DriverPort,
+    bang: bool,
     from: Pid,
     to: Option<Pid>,
     want_ref: bool,
 ) -> PortOp {
-    let set_connected = move |handle: &PortHandle| {
-        if !handle.is_alive() {
-            return false;
-        }
-        if let Some(to) = to.filter(|_| from == handle.owner_pid()) {
-            if crate::trace::is_port_handle_traced_fl(handle, crate::trace::RECEIVE) {
-                let mut heap = VecHeap::new();
-                let command = TermBuilder::new(&mut heap)
-                    .tuple2(Term::atom(arinsal_term::atoms::CONNECT), to.into());
-                trace_port_receive_term(handle.runtime, from, handle.id, command);
-            }
-            handle.owner.set(to);
-            connected_message(&handle.scheduler, from, handle.id, handle, true);
-            true
-        } else {
-            signal_badsig(handle, handle.id);
-            false
-        }
-    };
     let caller = ctx.pid();
     match drv.try_imm_call(
         SFLGS_INVALID_LOOKUP,
@@ -806,7 +978,7 @@ pub(crate) fn connect(
         (CONTEXT_REDS / 10) as u32,
     ) {
         Ok(imm) => {
-            let done = set_connected(handle);
+            let done = set_port_connected(handle, bang, from, to);
             drop(imm);
             if done {
                 crate::natives::bif::bump_reds(
@@ -824,7 +996,8 @@ pub(crate) fn connect(
     let reply = want_ref.then(|| prepare_port_reply(process, ctx, handle));
     let reference = reply.as_ref().map(|(_, reference)| *reference);
     schedule(drv, caller, move |port, _| {
-        let done = port.is_some_and(|port| set_connected(raw::port_handle(port)));
+        let done =
+            port.is_some_and(|port| set_port_connected(raw::port_handle(port), bang, from, to));
         if let Some((reply, _)) = reply {
             reply.atom(if done { atoms::TRUE } else { atoms::BADARG });
         }

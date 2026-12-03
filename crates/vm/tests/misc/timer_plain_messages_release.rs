@@ -8,7 +8,8 @@ const SOURCE: &str = r#"
 -export([run/0]).
 
 run() ->
-    {send_after_receive(), send_after_outer_queue(), start_timer_receive(), cancel_after_fire()}.
+    {send_after_receive(), send_after_outer_queue(), start_timer_receive(),
+     cancel_after_fire(), message_buffer_after_sender_exit()}.
 
 send_after_receive() ->
     _ = erlang:send_after(2, self(), tick),
@@ -35,6 +36,20 @@ cancel_after_fire() ->
     Canceled = erlang:cancel_timer(Ref),
     Message = receive cancel_tick -> received after 0 -> missing end,
     {Canceled, Message}.
+
+message_buffer_after_sender_exit() ->
+    Parent = self(),
+    {Pid, Mon} = spawn_monitor(fun() ->
+        Payload = {nested, [make_ref(), binary:copy(<<43>>, 512)], {literal, tuple}},
+        _ = erlang:send_after(20, Parent, Payload)
+    end),
+    receive {'DOWN', Mon, process, Pid, normal} -> ok end,
+    receive
+        {nested, [Ref, Bin], {literal, tuple}} ->
+            {is_reference(Ref), Bin =:= binary:copy(<<43>>, 512)}
+    after 1000 ->
+        timeout
+    end.
 "#;
 
 fn timed(program: &str, args: &[&str], cwd: &std::path::Path) -> Output {

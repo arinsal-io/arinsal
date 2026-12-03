@@ -6,6 +6,7 @@ use crate::process::Message;
 use crate::{Process, Vm, VmError};
 use arinsal_etf::OwnedTerm;
 use arinsal_sched::{HaltProgress, Pid, RunCtx, Scheduler};
+use arinsal_term::message::MessageHeapBuilder;
 use arinsal_term::{
     HeapAlloc, ProcessHeap, Term, TermBuilder, TermKind, VecHeap, copy_term, from_owned,
     global_atoms, to_owned,
@@ -1345,7 +1346,7 @@ fn output_message(
     let Ok(msg) = TermBuilder::new(&mut heap).tuple(&[port, data]) else {
         return;
     };
-    trace_port_send(scheduler, trace_scope, owner, msg);
+    trace_port_send(scheduler, trace_scope, owner, msg, true);
     publish(scheduler, owner, port, msg);
 }
 
@@ -1390,7 +1391,7 @@ pub(crate) fn static_driver_output_binary(
         TermBuilder::new(heap).tuple(&[port, message])
     };
     if let Ok(message) = build(&mut heap) {
-        trace_port_send(&handle.scheduler, handle, handle.owner_pid(), message);
+        trace_port_send(&handle.scheduler, handle, handle.owner_pid(), message, true);
         publish(&handle.scheduler, handle.owner_pid(), port, message);
     }
 }
@@ -1403,44 +1404,58 @@ fn output_heap_words(byte_len: usize, binary: bool, overhead: usize) -> usize {
         byte_len.saturating_mul(2).saturating_add(overhead)
     }
 }
-fn event_message(
+// Port of erts/emulator/beam/io.c:3304 (deliver_result), OTP-29.1.1.
+fn deliver_result(
     scheduler: &Scheduler<Process>,
-    owner: Pid,
     port: Term,
-    trace_scope: &PortHandle,
-    event: Term,
+    to: Pid,
+    result: arinsal_term::Atom,
+    trace_scope: Option<&PortHandle>,
 ) {
-    let mut heap = ProcessHeap::with_words(24);
-    if let Ok(msg) = TermBuilder::new(&mut heap).tuple(&[port, event]) {
-        trace_port_send(scheduler, trace_scope, owner, msg);
-        publish(scheduler, owner, port, msg);
+    let result = Term::atom(result);
+    let deliver = |receiver: Option<&arinsal_sched::ProcRef<Process>>| {
+        if let Some(scope) = trace_scope
+            && crate::trace::is_port_handle_traced_fl(scope, crate::trace::SEND)
+        {
+            let mut hp = [0; 3];
+            let message = arinsal_term::tuple2_at(hp.as_mut_ptr(), port, result);
+            trace_port_send(scheduler, scope, to, message, receiver.is_some());
+        }
+        if let Some(receiver) = receiver {
+            Message::alloc_message_heap(
+                receiver,
+                None,
+                port,
+                3,
+                |heap| TermBuilder::new(heap).tuple2(port, result),
+                |node| {
+                    let _ = scheduler.erts_queue_message(receiver, node);
+                },
+            );
+        }
+    };
+    if scheduler
+        .with_proc_lookup_raw(to, |receiver| {
+            let state = receiver.proc_state().load(Ordering::Acquire);
+            deliver((state & arinsal_sched::psflg::EXITING == 0).then_some(receiver));
+        })
+        .is_none()
+    {
+        deliver(None);
     }
 }
 
-fn connected_message(
-    scheduler: &Scheduler<Process>,
-    owner: Pid,
-    port: Term,
-    trace_scope: &PortHandle,
-    deliver: bool,
-) {
-    // Port of erts/emulator/beam/io.c:2324-2410 (set_port_connected), OTP-29.1.1.
-    let mut heap = ProcessHeap::with_words(24);
-    let Ok(message) =
-        TermBuilder::new(&mut heap).tuple(&[port, Term::atom(arinsal_term::atoms::CONNECTED)])
-    else {
-        return;
-    };
-    trace_port_send(scheduler, trace_scope, owner, message);
-    if !deliver {
-        return;
+// Port of erts/emulator/beam/io.c:2324 (set_port_connected), OTP-29.1.1.
+fn connected_message(handle: &PortHandle, to: Pid, deliver: bool) {
+    let scheduler = &handle.scheduler;
+    let connected = arinsal_term::atoms::CONNECTED;
+    if deliver {
+        deliver_result(scheduler, handle.id, to, connected, Some(handle));
+    } else if crate::trace::is_port_handle_traced_fl(handle, crate::trace::SEND) {
+        let mut hp = [0; 3];
+        let message = arinsal_term::tuple2_at(hp.as_mut_ptr(), handle.id, Term::atom(connected));
+        trace_port_send(scheduler, handle, to, message, true);
     }
-    // The receiver traces `receive` when it moves the message into its queue
-    // (erl_proc_sig_queue.c handle_msg_tracing).
-    let Ok(envelope) = Message::copy_from(message) else {
-        return;
-    };
-    let _ = scheduler.send(owner, owner, envelope);
 }
 
 fn trace_port_send(
@@ -1448,6 +1463,7 @@ fn trace_port_send(
     trace_scope: &PortHandle,
     receiver: Pid,
     message: Term,
+    exists: bool,
 ) {
     // Port of erts/emulator/beam/erl_trace.c:2221 (trace_port_send), OTP-29.1.1.
     if let Some(receiver) = receiver.to_term() {
@@ -1455,7 +1471,11 @@ fn trace_port_send(
             trace_scope,
             scheduler,
             crate::trace::SEND,
-            "send",
+            if exists {
+                "send"
+            } else {
+                "send_to_non_existing_process"
+            },
             &[message, receiver],
         );
     }
@@ -2021,19 +2041,19 @@ impl arinsal_drv::PortHost for DrvHost {
             TermBuilder::new(heap).tuple(&[port_term, data])
         };
         if let Ok(message) = build(&mut heap) {
-            trace_port_send(&handle.scheduler, &handle, owner, message);
+            trace_port_send(&handle.scheduler, &handle, owner, message, true);
             publish(&handle.scheduler, owner, port_term, message);
         }
     }
 
     fn deliver_eof(&self, port: &arinsal_drv::DriverPort) {
         if let Some(handle) = self.handle() {
-            event_message(
+            deliver_result(
                 &handle.scheduler,
-                handle.owner_pid(),
                 port.id(),
-                &handle,
-                Term::atom(arinsal_term::atoms::EOF),
+                handle.owner_pid(),
+                arinsal_term::atoms::EOF,
+                Some(&handle),
             );
         }
     }
@@ -2133,7 +2153,7 @@ impl arinsal_drv::PortHost for DrvHost {
         };
         if let Ok(message) = build(&mut heap) {
             let owner = handle.owner_pid();
-            trace_port_send(&handle.scheduler, &handle, owner, message);
+            trace_port_send(&handle.scheduler, &handle, owner, message, true);
             publish(&handle.scheduler, owner, port_term, message);
         }
     }
@@ -2636,15 +2656,25 @@ fn notify_links_monitors(
 
 // Port of erts/emulator/beam/io.c (send_badsig), OTP-29.1.1.
 fn signal_badsig(handle: &PortHandle, id: Term) {
-    let reason = Message::immediate(Term::atom(arinsal_term::atoms::BADSIG));
-    let _ = handle.scheduler.signal(
+    // erts_proc_sig_send_exit(&prt->common, id, ERTS_PORT_GET_CONNECTED(prt), am_badsig,
+    // NIL, 0, 0).
+    let node = Message::gen_exit_signal(
+        arinsal_term::message::sigtag::OP_EXIT,
         id,
-        handle.owner.get(),
-        arinsal_sched::Signal::Exit {
-            from: id,
-            reason: Box::new(reason),
-        },
+        id,
+        Term::atom(arinsal_term::atoms::PORT),
+        false,
+        Term::NIL,
+        Term::atom(arinsal_term::atoms::BADSIG),
+        None,
+        Term::NIL,
+        false,
+        None,
+        false,
     );
+    handle
+        .scheduler
+        .proc_queue_signal(id, handle.owner.get(), node);
 }
 
 /// `SET_CLOEXEC(fd)`.
@@ -2878,26 +2908,36 @@ fn suspend_on_busy(
     true
 }
 
-fn exit_status_message(
-    scheduler: &Scheduler<Process>,
-    owner: Pid,
-    id: Term,
-    trace_scope: &PortHandle,
-    code: i64,
-) {
-    let mut heap = ProcessHeap::with_words(16);
-    if let Ok(event) = TermBuilder::new(&mut heap).tuple(&[
-        Term::atom(arinsal_term::atoms::EXIT_STATUS),
-        Term::small(code).unwrap(),
-    ]) {
-        event_message(scheduler, owner, id, trace_scope, event);
-    }
-}
-
-/// Port of erts/emulator/beam/io.c:5181 (driver_report_exit): `{Port, {exit_status, Status}}`
+/// Port of erts/emulator/beam/io.c:5527 (driver_report_exit): `{Port, {exit_status, Status}}`
 /// to the connected process.
 pub(crate) fn driver_report_exit(handle: &PortHandle, id: Term, status: i64) {
-    exit_status_message(&handle.scheduler, handle.owner_pid(), id, handle, status);
+    let scheduler = &handle.scheduler;
+    let to = handle.owner_pid();
+    scheduler.with_proc_lookup_raw(to, |receiver| {
+        if receiver.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::EXITING != 0 {
+            return;
+        }
+        let build = |heap: &mut MessageHeapBuilder<'_>| {
+            let mut builder = TermBuilder::new(heap);
+            let event = builder.tuple2(
+                Term::atom(arinsal_term::atoms::EXIT_STATUS),
+                Term::make_small(status),
+            );
+            builder.tuple2(id, event)
+        };
+        let queue = |node| {
+            let _ = scheduler.erts_queue_message(receiver, node);
+        };
+        if crate::trace::is_port_handle_traced_fl(handle, crate::trace::SEND) {
+            let node = Message::alloc_message_fragment(id, 6, false, |fragment| {
+                fragment.build_message_heap(build)
+            });
+            trace_port_send(scheduler, handle, to, node.message_words().term, true);
+            queue(node);
+        } else {
+            Message::alloc_message_heap(receiver, None, id, 6, build, queue);
+        }
+    });
 }
 
 /// Resolve a port identifier or its registered name as `erts_whereis_name_to_id` does.
@@ -3031,7 +3071,7 @@ pub(crate) fn port_control(
 // Port of erts/emulator/beam/erl_bif_port.c:263 (erts_internal_port_call_3), OTP-29.1.1.
 pub(crate) fn port_call(
     process: &mut Process,
-    caller: Pid,
+    ctx: &mut RunCtx<'_, Process>,
     port: Term,
     op: Term,
     data: Term,
@@ -3040,43 +3080,15 @@ pub(crate) fn port_call(
         return Ok(Term::atom(arinsal_term::atoms::BADARG));
     };
     let runtime = process.runtime;
-    runtime
+    let result = runtime
         .ports
         .lookup_raw(id, |handle| {
-            let Some(op) = op.as_small().and_then(|n| u32::try_from(n).ok()) else {
-                return Ok(Term::atom(arinsal_term::atoms::BADARG));
-            };
-            if let Some(drv_port) = handle.driver.as_ref() {
-                // Port of erts/emulator/beam/io.c:4618 (erts_port_call).
-                let Ok(owned) = to_owned(data) else {
-                    return Ok(Term::atom(arinsal_term::atoms::BADARG));
-                };
-                let encoded = arinsal_etf::encode(&owned, arinsal_etf::EncodeOptions::default());
-                trace_port_receive_indexed(process, caller, id, "call", op, &encoded);
-                let Some(reply) = drv_port.call(op, &encoded, packed_pid(caller)) else {
-                    return Ok(Term::atom(arinsal_term::atoms::BADARG));
-                };
-                let mut trace_heap = VecHeap::new();
-                if let Ok(binary) = TermBuilder::new(&mut trace_heap).binary(&reply)
-                    && let Ok(call) = TermBuilder::new(&mut trace_heap)
-                        .tuple(&[Term::atom(arinsal_term::atoms::CALL), binary])
-                    && let Ok(message) = TermBuilder::new(&mut trace_heap).tuple(&[id, call])
-                {
-                    trace_port_send(&handle.scheduler, handle, caller, message);
-                }
-                let Ok((term, _)) = arinsal_etf::decode_prefix(&reply) else {
-                    return Ok(Term::atom(arinsal_term::atoms::BADARG));
-                };
-                let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-                let term = from_owned(&term, &mut heap).map_err(|_| badarg())?;
-                return TermBuilder::new(&mut heap)
-                    .tuple(&[Term::atom(arinsal_term::atoms::OK), term])
-                    .map_err(|_| badarg());
-            }
-            // No driver currently implements call; match OTP spawn/inet ports on this machine.
-            Ok(Term::atom(arinsal_term::atoms::BADARG))
+            let op = op.as_small().and_then(|n| u32::try_from(n).ok())?;
+            let drv = handle.drv_port_state()?;
+            Some(drv_sig::call(process, ctx, handle, drv, op, data))
         })
-        .unwrap_or(Ok(Term::atom(arinsal_term::atoms::BADARG)))
+        .flatten();
+    Ok(result.unwrap_or(Term::atom(arinsal_term::atoms::BADARG)))
 }
 
 const ERL_DRV_FLAG_SOFT_BUSY: i32 = 1 << 1;
@@ -3369,18 +3381,6 @@ fn trace_port_receive_term(
     crate::trace::emit_port_event(runtime, id, crate::trace::RECEIVE, "receive", &[event]);
 }
 
-fn trace_port_receive_indexed(
-    process: &Process,
-    caller: Pid,
-    id: Term,
-    name: &str,
-    index: u32,
-    data: &[u8],
-) {
-    let runtime = process.runtime;
-    trace_port_receive_indexed_rt(runtime, caller, id, name, index, data);
-}
-
 /// `trace_port_receive(prt, caller, Name, Index, Data)` (erl_trace.c) without a process.
 fn trace_port_receive_indexed_rt(
     runtime: &crate::process::Runtime,
@@ -3446,7 +3446,7 @@ fn terminate_port(handle: &PortHandle) {
         handle.take_ram_file_data();
     }
     if send_closed {
-        trace_port_send(&handle.scheduler, handle, connected, closed);
+        trace_port_send(&handle.scheduler, handle, connected, closed, true);
     }
     if let Some(drv) = drv {
         if !drv.driver().is_native() {
@@ -3462,10 +3462,13 @@ fn terminate_port(handle: &PortHandle) {
         handle.finish_halt();
     }
     if send_closed {
-        let mut heap = ProcessHeap::with_words(24);
-        if let Ok(msg) = TermBuilder::new(&mut heap).tuple(&[handle.id, closed]) {
-            publish(&handle.scheduler, connected, handle.id, msg);
-        }
+        deliver_result(
+            &handle.scheduler,
+            handle.id,
+            connected,
+            arinsal_term::atoms::CLOSED,
+            None,
+        );
     }
 }
 
@@ -3677,65 +3680,84 @@ pub(crate) fn halt_reap_ports(runtime: &'static crate::process::Runtime, progres
 }
 
 pub(crate) fn connect(
-    process: &Process,
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, Process>,
     port: Term,
     pid: Term,
-    notify: Option<Pid>,
 ) -> Result<Term, VmError> {
     let id = port_id(process, port).ok_or_else(badarg)?;
-    let pid = Pid::from_term(pid).ok_or_else(badarg)?;
+    let from = ctx.pid();
+    let to = Pid::from_term(pid);
     let runtime = process.runtime;
     runtime
         .ports
         .lookup_raw(id, |handle| {
-            if !runtime.scheduler()?.lookup(pid) {
-                return Err(badarg());
+            if let Some(drv) = handle.drv_port_state() {
+                return match drv_sig::connect(process, ctx, handle, drv, false, from, to, true) {
+                    PortOp::Done => Ok(Term::atom(arinsal_term::atoms::TRUE)),
+                    PortOp::Scheduled(Some(reference)) => {
+                        Ok(drv_sig::reference_term(process, reference))
+                    }
+                    _ => Err(badarg()),
+                };
             }
-            // Port of erts/emulator/beam/io.c (set_port_connected), OTP-29.1.1: only `port_connect/2`
-            // links the new owner; a new link sends it the link signal (the receiver traces
-            // getting_linked when it handles it) and the port traces getting_linked.
-            if notify.is_none()
-                && handle
-                    .links
-                    .lock()
-                    .lookup_insert(crate::proc_create::port_peer_link(pid))
-                    .is_ok()
-            {
-                let _ = runtime
-                    .scheduler()?
-                    .signal(pid, pid, arinsal_sched::Signal::PortLink(id));
-                if let Some(pid_term) = pid.to_term() {
-                    crate::trace::emit_port_event(
-                        runtime,
-                        id,
-                        crate::trace::PORTS,
-                        "getting_linked",
-                        &[pid_term],
-                    );
-                }
+            if set_port_connected(handle, false, from, to) {
+                Ok(Term::atom(arinsal_term::atoms::TRUE))
+            } else {
+                Err(badarg())
             }
-            handle.owner.set(pid);
-            if notify.is_none()
-                && let Some(from) = process.self_pid()
-                && let Some(target) = pid.to_term()
-            {
-                let mut heap = VecHeap::new();
-                if let Ok(message) = TermBuilder::new(&mut heap)
-                    .tuple(&[Term::atom(arinsal_term::atoms::CONNECT), target])
-                {
-                    trace_port_receive_term(process.runtime, from, id, message);
-                }
-            }
-            let scheduler = runtime.scheduler()?;
-            if let Some(from) = notify.or(process.self_pid()) {
-                // Port of erts/emulator/beam/io.c:2324-2351 and 3304-3332 (set_port_connected,
-                // deliver_result), OTP-29.1.1. `port_connect/2` traces the result but only
-                // `! {connect, ...}` queues it.
-                connected_message(scheduler, from, id, handle, notify.is_some());
-            }
-            Ok(Term::atom(arinsal_term::atoms::TRUE))
         })
         .ok_or_else(badarg)?
+}
+
+// Port of erts/emulator/beam/io.c:2324 (set_port_connected), OTP-29.1.1.
+fn set_port_connected(handle: &PortHandle, bang: bool, from: Pid, to: Option<Pid>) -> bool {
+    if !handle.is_alive() {
+        return false;
+    }
+    let id = handle.id;
+    if bang && (to.is_none() || from != handle.owner_pid()) {
+        signal_badsig(handle, id);
+        return false;
+    }
+    let Some(to) = to else { return false };
+    if !bang {
+        let mut links = handle.links.lock();
+        if links
+            .lookup_insert(crate::proc_create::port_peer_link(to))
+            .is_ok()
+        {
+            if handle
+                .scheduler
+                .signal_null_sender(id, to, arinsal_sched::Signal::PortLink(id))
+                .is_err()
+            {
+                links.remove(to.into());
+                return false;
+            }
+            crate::trace::emit_port_event_scoped(
+                handle,
+                &handle.scheduler,
+                crate::trace::PORTS,
+                "getting_linked",
+                &[to.into()],
+            );
+        }
+    }
+    if !bang {
+        handle.owner.set(to);
+    }
+    if crate::trace::is_port_handle_traced_fl(handle, crate::trace::RECEIVE) {
+        let mut heap = VecHeap::new();
+        let message =
+            TermBuilder::new(&mut heap).tuple2(Term::atom(arinsal_term::atoms::CONNECT), to.into());
+        trace_port_receive_term(handle.runtime, from, id, message);
+    }
+    if bang {
+        handle.owner.set(to);
+    }
+    connected_message(handle, from, bang);
+    true
 }
 
 /// Exit the ports linked to a process when it terminates: the process walks its own links and
@@ -4258,15 +4280,13 @@ pub(crate) fn erts_port_command(
                 if op == Term::atom(atoms::CONNECT) {
                     let to = Pid::from_term(argument);
                     if let Some(drv) = drv {
-                        return drv_sig::connect(process, ctx, handle, drv, from, to, want_ref);
+                        return drv_sig::connect(
+                            process, ctx, handle, drv, true, from, to, want_ref,
+                        );
                     }
-                    if let Some(to) = to.filter(|_| from == handle.owner_pid()) {
-                        trace_port_receive_term(process.runtime, from, id, command);
-                        handle.owner.set(to);
-                        connected_message(&handle.scheduler, from, id, handle, true);
+                    if set_port_connected(handle, true, from, to) {
                         return PortOp::Done;
                     }
-                    signal_badsig(handle, id);
                     return PortOp::Dropped;
                 }
             }
@@ -4293,10 +4313,6 @@ pub(crate) fn trace_command(process: &mut Process, port: Term, event: Term) -> R
     nif_port_command(process.runtime, port, caller, encoded)
         .then_some(())
         .ok_or_else(badarg)
-}
-
-fn port_counter_term(heap: &mut impl HeapAlloc, counter: u64) -> Result<Term, VmError> {
-    Ok(TermBuilder::new(heap).int_from_u64(counter))
 }
 
 pub(crate) fn port_info(
@@ -4327,163 +4343,204 @@ pub(crate) fn port_info(
                 return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
             }
             make_port_info_term(
-                arinsal_term::ProcessHeapHandle(&mut process.heap),
+                Some(&mut process.heap),
+                &mut 0,
                 handle,
                 item,
+                handle.registered_atom(),
             )
         })
         .unwrap_or(Ok(Term::atom(arinsal_term::atoms::UNDEFINED)))
 }
 
 // Port of erts/emulator/beam/io.c:4768 (make_port_info_term), OTP-29.1.1.
-fn make_port_info_term(
-    mut heap: impl HeapAlloc,
+fn make_port_info_term<H: HeapAlloc + ?Sized>(
+    mut heap: Option<&mut H>,
+    words: &mut usize,
     handle: &PortHandle,
     item: Option<Term>,
+    registered_name: Option<arinsal_term::Atom>,
 ) -> Result<Term, VmError> {
-    let id = handle.id;
-    let name = TermBuilder::new(&mut heap)
-        .string_to_list(&handle.name)
-        .map_err(|e| VmError::Unsupported(format!("port info name: {e:?}")))?;
-    let connected = handle.owner.get().to_term().ok_or_else(badarg)?;
-    let links = TermBuilder::new(&mut heap)
-        .list_from_iter(handle.links.lock().iter().map(|link| link.other()))
-        .map_err(|e| VmError::Unsupported(format!("port info links: {e:?}")))?;
-    let mut monitored_pids = handle
-        .lt_monitors
-        .lock()
-        .iter()
-        .map(|monitor| monitor.other())
-        .collect::<Vec<_>>();
-    monitored_pids.reverse();
-    let drv_port = handle.driver.as_ref();
-    let mut process_monitors = handle
-        .monitors
-        .lock()
-        .iter()
-        .map(|monitor| {
-            let pid = Pid::from_internal(monitor.other())
-                .to_term()
-                .ok_or_else(badarg)?;
-            TermBuilder::new(&mut heap)
-                .tuple(&[Term::atom(arinsal_term::atoms::PROCESS), pid])
-                .map_err(|e| VmError::Unsupported(format!("port info monitors: {e:?}")))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    process_monitors.reverse();
-    let port_monitors = !process_monitors.is_empty();
-    let monitors = TermBuilder::new(&mut heap)
-        .list_from_iter(process_monitors)
-        .map_err(|e| VmError::Unsupported(format!("port info monitors: {e:?}")))?;
-    // Port of erts/emulator/beam/erl_bif_info.c:3825 (port_info memory): link_size and
-    // monitor_size *assign* the element size, so the walk of ERTS_P_LINKS, ERTS_P_MONITORS
-    // and ERTS_P_LT_MONITORS leaves the size of the last element visited: a local link is
-    // `sizeof(ErtsLink)`, a local monitor half `sizeof(ErtsMonitorDataHeap) / refc`.
-    const LINK_SIZE: usize = 48;
-    const MONITOR_HALF_SIZE: usize = 72;
-    let memory = if !monitored_pids.is_empty() || port_monitors {
-        MONITOR_HALF_SIZE
-    } else if handle.links.lock().iter().next().is_some() {
-        LINK_SIZE
-    } else {
-        0
-    };
-    let (input_count, output_count) = {
-        let state = handle.state.lock();
-        (state.bytes_in, state.bytes_out)
-    };
-    let input = port_counter_term(&mut heap, input_count)?;
-    let output = port_counter_term(&mut heap, output_count)?;
-    let queue_size = match handle.tcp_driver_data() {
-        Some(sock) => sock.out_queue_size(),
-        None => drv_port.map_or(0, |drv| drv.queue_size()),
-    };
-    // Port of erts/emulator/beam/io.c (port_info os_pid): a driver that never
-    // called `erl_drv_set_os_pid` reports `undefined`.
-    let os_pid = match drv_port.map(|drv| drv.os_pid()) {
-        Some(pid) if pid < 0 => Term::atom(arinsal_term::atoms::UNDEFINED),
-        Some(pid) => Term::small(pid).unwrap(),
-        None => Term::atom(arinsal_term::atoms::UNDEFINED),
-    };
-    let monitored_by = TermBuilder::new(&mut heap)
-        .list_from_iter(monitored_pids)
-        .map_err(|error| VmError::Unsupported(format!("port monitored_by: {error:?}")))?;
-    let registered_atom = handle.registered_atom();
-    let has_registered_name = registered_atom.is_some();
-    let registered_name = registered_atom
-        .map(Term::atom)
-        .unwrap_or_else(|| Term::atom(arinsal_term::atoms::UNDEFINED));
-    let fields = [
-        ("registered_name", registered_name),
-        ("name", name),
-        ("links", links),
-        // erl_bif_info.c:3668 (erts_port_info, am_id): `internal_port_index(prt->common.id)`.
-        (
-            "id",
-            Term::small(i64::from(internal_port_index(id))).unwrap(),
-        ),
-        ("connected", connected),
-        ("input", input),
-        ("output", output),
-        ("os_pid", os_pid),
-        ("monitors", monitors),
-        ("monitored_by", monitored_by),
-        ("memory", Term::small(memory as i64).unwrap()),
-        ("queue_size", Term::small(queue_size as i64).unwrap()),
-        // Port of erl_bif_info.c:3862 (port_info locking): ERTS_PORT_SFLG_PORT_SPECIFIC_LOCK
-        // is set for drivers with ERL_DRV_FLAG_USE_PORT_LOCKING.
-        (
-            "locking",
-            crate::atom_cache::put(
-                if drv_port
-                    .is_none_or(|drv| drv.driver().flags() & ERL_DRV_FLAG_USE_PORT_LOCKING != 0)
-                {
-                    "port_level"
-                } else {
-                    "driver_level"
-                },
-            ),
-        ),
-        (
-            "parallelism",
-            Term::atom(if handle.parallelism {
-                arinsal_term::atoms::TRUE
-            } else {
-                arinsal_term::atoms::FALSE
-            }),
-        ),
-    ];
     if let Some(item) = item {
         let key = global_atoms()
             .text(item.as_atom().ok_or_else(badarg)?)
             .ok_or_else(badarg)?;
-        let value = fields
-            .iter()
-            .find_map(|(name, value)| (*name == key).then_some(*value))
-            .ok_or_else(badarg)?;
-        if key == "registered_name" && value == Term::atom(arinsal_term::atoms::UNDEFINED) {
-            return Ok(Term::NIL);
-        }
-        return TermBuilder::new(&mut heap)
-            .tuple(&[item, value])
-            .map_err(|e| VmError::Unsupported(format!("port info: {e:?}")));
+        return bld_port_info(heap, words, handle, key, registered_name);
     }
-    let tuples: Vec<Term> = fields
-        .into_iter()
-        .filter(|(key, value)| {
-            *key != "registered_name" || *value != Term::atom(arinsal_term::atoms::UNDEFINED)
-        })
-        .take(if has_registered_name { 8 } else { 7 })
-        .map(|(key, value)| {
-            let key = crate::atom_cache::put(key);
-            TermBuilder::new(&mut heap)
-                .tuple(&[key, value])
-                .map_err(|e| VmError::Unsupported(format!("port info: {e:?}")))
-        })
-        .collect::<Result<_, _>>()?;
-    TermBuilder::new(&mut heap)
-        .list_from_iter(tuples)
-        .map_err(|e| VmError::Unsupported(format!("port info: {e:?}")))
+    // erl_port.h (ERTS_PORT_INFO_1_ITEMS): registered_name must come first.
+    const ITEMS: [&str; 8] = [
+        "registered_name",
+        "name",
+        "links",
+        "id",
+        "connected",
+        "input",
+        "output",
+        "os_pid",
+    ];
+    let start = usize::from(registered_name.is_none());
+    let mut values = [Term::NIL; ITEMS.len()];
+    for (value, key) in values[start..].iter_mut().zip(&ITEMS[start..]) {
+        *value = bld_port_info(heap.as_deref_mut(), words, handle, key, registered_name)?;
+    }
+    if let Some(heap) = heap {
+        TermBuilder::new(heap)
+            .list_from_slice(&values[start..])
+            .map_err(|_| badarg())
+    } else {
+        *words += 2 * (ITEMS.len() - start);
+        Ok(Term::NIL)
+    }
+}
+
+// Port of erts/emulator/beam/erl_bif_info.c:3661 (erts_bld_port_info), OTP-29.1.1.
+fn bld_port_info<H: HeapAlloc + ?Sized>(
+    mut heap: Option<&mut H>,
+    words: &mut usize,
+    handle: &PortHandle,
+    key: &str,
+    registered_name: Option<arinsal_term::Atom>,
+) -> Result<Term, VmError> {
+    use arinsal_term::atoms;
+
+    let drv = handle.driver.as_ref();
+    let value = match key {
+        "id" => Term::make_small(i64::from(internal_port_index(handle.id))),
+        "links" => {
+            let links = handle.links.lock();
+            let links = links
+                .iter()
+                .filter(|link| link.unlinking() == 0)
+                .map(|link| link.other());
+            bld_port_info_list(heap.as_deref_mut(), words, links, false)?
+        }
+        "monitors" => {
+            let monitors = handle.monitors.lock();
+            bld_port_info_list(
+                heap.as_deref_mut(),
+                words,
+                monitors.iter().map(|mon| mon.other()),
+                true,
+            )?
+        }
+        "monitored_by" => {
+            let monitors = handle.lt_monitors.lock();
+            bld_port_info_list(
+                heap.as_deref_mut(),
+                words,
+                monitors.iter().map(|mon| mon.other()),
+                false,
+            )?
+        }
+        "name" => {
+            if let Some(heap) = heap.as_deref_mut() {
+                TermBuilder::new(heap)
+                    .bytes_to_list(handle.name.as_bytes())
+                    .map_err(|_| badarg())?
+            } else {
+                *words += 2 * handle.name.len();
+                Term::NIL
+            }
+        }
+        "connected" => handle.owner_pid().into(),
+        "input" => bld_port_info_uint(heap.as_deref_mut(), words, handle.state.lock().bytes_in),
+        "output" => bld_port_info_uint(heap.as_deref_mut(), words, handle.state.lock().bytes_out),
+        "os_pid" => match drv.map(|drv| drv.os_pid()) {
+            Some(pid) if pid >= 0 => bld_port_info_uint(heap.as_deref_mut(), words, pid as u64),
+            _ => Term::atom(atoms::UNDEFINED),
+        },
+        "registered_name" => match registered_name {
+            Some(name) => Term::atom(name),
+            None => return Ok(Term::NIL),
+        },
+        "memory" => {
+            // link_size and monitor_size assign the size of the last element visited.
+            const LINK_SIZE: u64 = 48;
+            const MONITOR_HALF_SIZE: u64 = 72;
+            let memory = if handle.lt_monitors.lock().iter().next().is_some()
+                || handle.monitors.lock().iter().next().is_some()
+            {
+                MONITOR_HALF_SIZE
+            } else if handle.links.lock().iter().next().is_some() {
+                LINK_SIZE
+            } else {
+                0
+            };
+            bld_port_info_uint(heap.as_deref_mut(), words, memory)
+        }
+        "queue_size" => {
+            let size = match handle.tcp_driver_data() {
+                Some(sock) => sock.out_queue_size(),
+                None => drv.map_or(0, |drv| drv.queue_size()),
+            };
+            bld_port_info_uint(heap.as_deref_mut(), words, size as u64)
+        }
+        "locking" => crate::atom_cache::put(
+            if drv.is_none_or(|drv| drv.driver().flags() & ERL_DRV_FLAG_USE_PORT_LOCKING != 0) {
+                "port_level"
+            } else {
+                "driver_level"
+            },
+        ),
+        "parallelism" => Term::atom(if handle.parallelism {
+            atoms::TRUE
+        } else {
+            atoms::FALSE
+        }),
+        _ => return Err(badarg()),
+    };
+    if let Some(heap) = heap {
+        Ok(TermBuilder::new(heap).tuple2(crate::atom_cache::put(key), value))
+    } else {
+        *words += 3;
+        Ok(Term::NIL)
+    }
+}
+
+// Port of erts/emulator/beam/erl_bif_info.c:3676-3743 (collect and cons port links/monitors), OTP-29.1.1.
+fn bld_port_info_list<H: HeapAlloc + ?Sized>(
+    heap: Option<&mut H>,
+    words: &mut usize,
+    entries: impl Iterator<Item = Term>,
+    origin_monitor: bool,
+) -> Result<Term, VmError> {
+    let mut list = Term::NIL;
+    if let Some(heap) = heap {
+        for entry in entries {
+            let entry = if origin_monitor {
+                TermBuilder::new(heap).tuple2(Term::atom(arinsal_term::atoms::PROCESS), entry)
+            } else {
+                let size = arinsal_term::size_object(entry);
+                arinsal_term::copy_struct(entry, heap, size).map_err(|_| badarg())?
+            };
+            list = TermBuilder::new(heap).cons(entry, list);
+        }
+    } else {
+        for entry in entries {
+            *words += 2 + if origin_monitor {
+                3
+            } else {
+                arinsal_term::size_object(entry)
+            };
+        }
+    }
+    Ok(list)
+}
+
+// Port of erts/emulator/beam/utils.c (erts_bld_uint), OTP-29.1.1.
+fn bld_port_info_uint<H: HeapAlloc + ?Sized>(
+    heap: Option<&mut H>,
+    words: &mut usize,
+    value: u64,
+) -> Term {
+    if let Some(heap) = heap {
+        TermBuilder::new(heap).int_from_u64(value)
+    } else {
+        if value > arinsal_term::MAX_SMALL as u64 {
+            *words += 2;
+        }
+        Term::NIL
+    }
 }
 
 /// Sizes of the `PortHandle` fields, for the layout test in `inet_drv`.

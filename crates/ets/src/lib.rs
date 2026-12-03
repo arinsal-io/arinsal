@@ -65,7 +65,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-use hash::{HashGarbage, HashStorage, SourceInsertOptions, ets_hash};
+use hash::{HashStorage, SourceInsertOptions, ets_hash};
 
 /// A strong handle to a table's magic binary, which is the table identity in erts.
 #[derive(Clone)]
@@ -169,6 +169,12 @@ impl OwnedTable {
     /// The table allocation retained by the owner list (erl_db.c `GET_OWNED_TABLE`).
     pub fn table(&self) -> &TableLock {
         &self.0
+    }
+
+    /// Transfer the retained table to its `free_dbtable` later-op.
+    // Port of erts/emulator/beam/erl_db.c (table_dec_refc, schedule_free_dbtable), OTP-29.1.1.
+    pub fn into_later_op(self) -> (*mut (), *mut arinsal_thr_progress::ErtsThrPrgrLaterOp) {
+        raw::defer_table_drop(self.0)
     }
 }
 
@@ -1780,6 +1786,16 @@ enum Storage {
     CATree(CATree),
 }
 
+impl Storage {
+    fn counters(&self) -> &flxctr::FlxCtr {
+        match self {
+            Self::Ordered(root) => root.counters(),
+            Self::CATree(tree) => tree.counters(),
+            Self::Hash(storage) => storage.counters(),
+        }
+    }
+}
+
 /// An object already copied into table-owned storage, ready for `Table::insert_prepared`.
 pub struct PreparedObject {
     stored: StoredObject,
@@ -1862,25 +1878,14 @@ pub struct Table {
     /// callers hold the table read lock, as in `fix_table_locked` and `unfix_table_locked`.
     fixlock: raw::FixationLock,
     _heir_data: Option<PlainDbTerm>,
-    /// The operation other processes must help finish before they may use the table
-    /// (erts `DB_BUSY` with `continuation_ctx`, or a trapping `delete_all_objects`).
-    busy: Option<BusyOp>,
+    /// `DbTableCommon.continuation_ctx` holds a list insertion while `DB_BUSY` is set.
+    continuation_ctx: Option<InsertListCtx>,
 }
 
 struct FixationState {
     system_time: Option<PlainDbTerm>,
     monotonic_time: Option<PlainDbTerm>,
     fixing_procs: raw::FixingProcs,
-}
-
-/// The work a busy table is waiting for helpers to complete.
-// Port of erts/emulator/beam/erl_db.c (DB_BUSY in ets_internal_delete_all_2) and
-// :2315 (DB_BUSY with the insert_2_list continuation), OTP-29.1.1.
-enum BusyOp {
-    /// `ets:delete_all_objects/1` released the objects a slice at a time.
-    DeleteAll(Garbage),
-    /// A list insert whose remaining objects are already copied into table form.
-    InsertList(InsertListCtx),
 }
 
 /// The remaining objects of a trapping `ets:insert/2` list insert, shared with the process
@@ -1929,6 +1934,7 @@ impl Table {
     // Port of erts/emulator/beam/erl_db.c (ets_delete_1), OTP-29.1.1.
     pub fn mark_deleted(&mut self) {
         self.status = (self.status & !(DB_PROTECTION | DB_BUSY)) | DB_DELETE;
+        self.continuation_ctx = None;
     }
 
     /// Check `DB_WRITE` or `DB_READ` before inspecting the caller or transition state.
@@ -2000,7 +2006,7 @@ impl Table {
                 fixing_procs: raw::FixingProcs::new(),
             }),
             _heir_data: heir_data,
-            busy: None,
+            continuation_ctx: None,
         };
         Ok((table, magic))
     }
@@ -2058,11 +2064,7 @@ impl Table {
 
     /// The table's `common.counters` (`DbTable.common.counters`).
     pub fn counters(&self) -> &flxctr::FlxCtr {
-        match &self.storage {
-            Storage::Ordered(root) => root.counters(),
-            Storage::CATree(tree) => tree.counters(),
-            Storage::Hash(storage) => storage.counters(),
-        }
+        self.storage.counters()
     }
 
     /// Heap and table allocations, reported in machine words.
@@ -2749,23 +2751,24 @@ impl Table {
     /// Whether this table still owns the calling process's list-insert continuation.
     // Port of erts/emulator/beam/erl_db.c (ets_insert_2_list_driver), OTP-29.1.1.
     pub fn has_insert_continuation(&self, outcome: &InsertOutcome) -> bool {
-        matches!(&self.busy, Some(BusyOp::InsertList(ctx)) if Arc::ptr_eq(&ctx.outcome, outcome))
+        self.continuation_ctx
+            .as_ref()
+            .is_some_and(|ctx| Arc::ptr_eq(&ctx.outcome, outcome))
     }
 
-    fn set_busy(&mut self, busy: Option<BusyOp>) {
+    fn set_busy(&mut self, busy: bool) {
         self.status &= !(DB_BUSY | DB_PROTECTION);
-        if busy.is_some() {
+        if busy {
             self.status |= DB_BUSY;
         } else if !self.is_detached() {
             self.status |= self.options.protection.status_bits();
         }
-        self.busy = busy;
     }
 
-    /// Mark the table busy while `garbage` is released by whoever uses it next.
+    /// Make the next caller continue releasing the table's objects.
     // Port of erts/emulator/beam/erl_db.c (ets_internal_delete_all_2), OTP-29.1.1.
-    pub fn begin_busy_delete_all(&mut self, garbage: Garbage) {
-        self.set_busy(Some(BusyOp::DeleteAll(garbage)));
+    pub fn begin_busy_delete_all(&mut self) {
+        self.set_busy(true);
     }
 
     /// Install the remaining objects of a trapping list insert, which other processes then help
@@ -2779,12 +2782,13 @@ impl Table {
         destroy_copied: bool,
         outcome: InsertOutcome,
     ) {
-        self.set_busy(Some(BusyOp::InsertList(InsertListCtx {
+        self.set_busy(true);
+        self.continuation_ctx = Some(InsertListCtx {
             pending,
             member_cursor,
             destroy_copied,
             outcome,
-        })));
+        });
     }
 }
 
@@ -2794,84 +2798,78 @@ impl TableWriteGuard<'_, Table> {
     // Port of erts/emulator/beam/erl_db.c (delete_all_objects_continue) and
     // :2161-2200 (ets_insert_2_list_continuation), OTP-29.1.1.
     pub fn continue_busy(&mut self, reds: &mut isize, group: usize) -> bool {
-        let Some(op) = self.busy.take() else {
+        if self.status & (DB_DELETE | DB_BUSY) != DB_BUSY {
             return true;
+        }
+        let Some(mut ctx) = self.continuation_ctx.take() else {
+            self.delete_all_objects_continue(reds);
+            if *reds >= 0 {
+                self.set_busy(false);
+            }
+            return *reds >= 0;
         };
-        match op {
-            BusyOp::DeleteAll(mut garbage) => {
-                if self.free_garbage(&mut garbage, reds) {
-                    self.set_busy(None);
-                    true
-                } else {
-                    self.busy = Some(BusyOp::DeleteAll(garbage));
-                    false
-                }
-            }
-            BusyOp::InsertList(mut ctx) => {
-                const ITERATIONS_PER_RED: isize = 8;
-                let mut loops = (*reds).max(0) * ITERATIONS_PER_RED;
-                if let Some(mut index) = ctx.member_cursor {
-                    while index < ctx.pending.len() {
-                        loops -= 1;
-                        if loops <= 0 {
-                            ctx.member_cursor = Some(index);
-                            *reds = loops / ITERATIONS_PER_RED;
-                            self.busy = Some(BusyOp::InsertList(ctx));
-                            return false;
-                        }
-                        if self.member_prepared_at(&ctx.pending[index], group) {
-                            ctx.member_cursor = None;
-                            ctx.destroy_copied = true;
-                            break;
-                        }
-                        index += 1;
-                    }
-                    if index == ctx.pending.len() {
-                        ctx.member_cursor = None;
-                    }
-                }
-                if ctx.destroy_copied {
-                    while !ctx.pending.is_empty() {
-                        loops -= 1;
-                        if loops <= 0 {
-                            *reds = loops / ITERATIONS_PER_RED;
-                            self.busy = Some(BusyOp::InsertList(ctx));
-                            return false;
-                        }
-                        drop(ctx.pending.pop_front());
-                    }
+        const ITERATIONS_PER_RED: isize = 8;
+        let mut loops = (*reds).max(0) * ITERATIONS_PER_RED;
+        if let Some(mut index) = ctx.member_cursor {
+            while index < ctx.pending.len() {
+                loops -= 1;
+                if loops <= 0 {
+                    ctx.member_cursor = Some(index);
                     *reds = loops / ITERATIONS_PER_RED;
-                    ctx.outcome.store(2, AtomicOrdering::Release);
-                    self.set_busy(None);
-                    return true;
+                    self.continuation_ctx = Some(ctx);
+                    return false;
                 }
-                while !ctx.pending.is_empty() {
-                    loops -= 1;
-                    if loops <= 0 {
-                        *reds = loops / ITERATIONS_PER_RED;
-                        self.busy = Some(BusyOp::InsertList(ctx));
-                        return false;
-                    }
-                    let prepared = ctx.pending.pop_front().unwrap();
-                    let extra_reds = self.insert_prepared_counted(prepared);
-                    loops -= 1 + extra_reds as isize;
-                    if loops <= 0 {
-                        *reds = loops / ITERATIONS_PER_RED;
-                        self.busy = Some(BusyOp::InsertList(ctx));
-                        return false;
-                    }
+                if self.member_prepared_at(&ctx.pending[index], group) {
+                    ctx.member_cursor = None;
+                    ctx.destroy_copied = true;
+                    break;
                 }
-                *reds = loops / ITERATIONS_PER_RED;
-                if ctx.pending.is_empty() {
-                    ctx.outcome.store(1, AtomicOrdering::Release);
-                    self.set_busy(None);
-                    true
-                } else {
-                    *reds = -1;
-                    self.busy = Some(BusyOp::InsertList(ctx));
-                    false
-                }
+                index += 1;
             }
+            if index == ctx.pending.len() {
+                ctx.member_cursor = None;
+            }
+        }
+        if ctx.destroy_copied {
+            while !ctx.pending.is_empty() {
+                loops -= 1;
+                if loops <= 0 {
+                    *reds = loops / ITERATIONS_PER_RED;
+                    self.continuation_ctx = Some(ctx);
+                    return false;
+                }
+                drop(ctx.pending.pop_front());
+            }
+            *reds = loops / ITERATIONS_PER_RED;
+            ctx.outcome.store(2, AtomicOrdering::Release);
+            self.set_busy(false);
+            return true;
+        }
+        while !ctx.pending.is_empty() {
+            loops -= 1;
+            if loops <= 0 {
+                *reds = loops / ITERATIONS_PER_RED;
+                self.continuation_ctx = Some(ctx);
+                return false;
+            }
+            let prepared = ctx.pending.pop_front().unwrap();
+            let extra_reds = self.insert_prepared_counted(prepared);
+            loops -= 1 + extra_reds as isize;
+            if loops <= 0 {
+                *reds = loops / ITERATIONS_PER_RED;
+                self.continuation_ctx = Some(ctx);
+                return false;
+            }
+        }
+        *reds = loops / ITERATIONS_PER_RED;
+        if ctx.pending.is_empty() {
+            ctx.outcome.store(1, AtomicOrdering::Release);
+            self.set_busy(false);
+            true
+        } else {
+            *reds = -1;
+            self.continuation_ctx = Some(ctx);
+            false
         }
     }
 }
@@ -3392,82 +3390,65 @@ impl<'a> TableWriteGuard<'a, Table> {
         (self.options.write_concurrency == WriteConcurrency::Auto).then(|| self.header())
     }
 
-    /// Detach every object for incremental release, leaving the table empty. `whole` also
-    /// takes the pseudo-deleted objects of a table that is being deleted.
-    ///
-    /// Port of erts/emulator/beam/erl_db_hash.c (db_delete_all_objects_hash) and
-    /// erl_db_tree.c (db_free_table_continue_tree), OTP-29.1.1.
-    pub fn take_garbage(&mut self, whole: bool) -> Garbage {
-        let fixed = self.is_fixed();
-        let read_concurrency = self.options.read_concurrency;
-        let resize_state = self.hash_resize_state();
+    /// Continue releasing the table's backend, without recreating it.
+    // Port of erts/emulator/beam/erl_db.c (free_table_continue), OTP-29.1.1.
+    pub fn free_table_continue(&mut self, reds: &mut isize) {
         match &mut self.storage {
-            Storage::Ordered(root) => {
-                Garbage(GarbageKind::Tree(root.take().0.into_iter().collect()))
-            }
-            Storage::CATree(tree) => Garbage(GarbageKind::Tree(tree.take_all())),
-            Storage::Hash(storage) => {
-                // A fixed table keeps its objects pseudo-deleted in place: `free_garbage` marks
-                // them a slice at a time (db_mark_all_deleted_hash).
-                if !whole && fixed {
-                    return Garbage(GarbageKind::Mark);
-                }
-                let garbage = storage.take_garbage(read_concurrency, resize_state);
-                storage.reset_nitems();
-                storage.reset_object_memory();
-                Garbage(GarbageKind::Hash(garbage))
-            }
+            Storage::Ordered(root) => root.free_table_continue(reds),
+            Storage::CATree(tree) => tree.free_table_continue(reds),
+            Storage::Hash(storage) => storage.free_table_continue(reds),
         }
     }
 
-    /// Release `garbage` taken from this table within `reds` reductions. Returns whether all of
-    /// it is released.
-    pub fn free_garbage(&mut self, garbage: &mut Garbage, reds: &mut isize) -> bool {
-        // Port of erts/emulator/beam/erl_db_hash.c (db_delete_all_objects_hash): the
-        // mark-or-free decision is retaken on every continuation, so an unfix in between turns
-        // the rest into a plain release.
+    /// Create the count holder before the first deletion slice, while holding LCK_WRITE.
+    // Port of erts/emulator/beam/erl_db_{hash,tree,catree}.c (db_delete_all_objects_*), OTP-29.1.1.
+    pub fn delete_all_objects_holder(&mut self, heap: &mut impl HeapAlloc) -> Term {
+        let count = match &mut self.storage {
+            Storage::Ordered(root) => root.count(),
+            Storage::CATree(tree) => return tree.delete_all_objects_holder(heap),
+            Storage::Hash(storage) => storage.count_items_exclusive(),
+        };
+        TermBuilder::new(heap).int_from_i128(count as i128)
+    }
+
+    /// Read the result after the shared deletion has finished.
+    // Port of erts/emulator/beam/erl_db.c (ets_internal_delete_all_2), OTP-29.1.1.
+    pub fn delete_all_objects_count(
+        &self,
+        holder: Term,
+        heap: &mut impl HeapAlloc,
+    ) -> Result<Term, EtsError> {
+        match self.storage {
+            Storage::CATree(_) => {
+                CATree::delete_all_objects_count(holder, heap).ok_or(EtsError::BadArg)
+            }
+            Storage::Ordered(_) | Storage::Hash(_) => Ok(holder),
+        }
+    }
+
+    /// Continue releasing objects, recreating the backend before restoring access.
+    // Port of erts/emulator/beam/erl_db.c (delete_all_objects_continue), OTP-29.1.1.
+    pub fn delete_all_objects_continue(&mut self, reds: &mut isize) {
         let fixed = self.is_fixed();
+        let write_concurrency = self.options.write_concurrency;
         let read_concurrency = self.options.read_concurrency;
         let resize_state = self.hash_resize_state();
-        if let GarbageKind::Mark = &mut garbage.0
-            && let Storage::Hash(storage) = &mut self.storage
-        {
-            if fixed {
-                const LOOPS_PER_REDUCTION: isize = 8;
-                let mut loops = (*reds).max(0) * LOOPS_PER_REDUCTION;
-                if !storage.mark_deleted_from(&mut loops) {
-                    *reds = -1;
-                    return false;
-                }
-                *reds = loops.max(0) / LOOPS_PER_REDUCTION;
-                return true;
-            }
-            let released = storage.take_garbage(read_concurrency, resize_state);
-            storage.reset_nitems();
-            garbage.0 = GarbageKind::Hash(released);
+        match &mut self.storage {
+            Storage::Ordered(root) => root.delete_all_objects_continue(reds),
+            Storage::CATree(tree) => tree.delete_all_objects_continue(reds),
+            Storage::Hash(storage) => storage.delete_all_objects_continue(
+                reds,
+                fixed,
+                write_concurrency,
+                read_concurrency,
+                resize_state,
+            ),
         }
-        garbage.step(reds)
     }
 
     /// Remove every object.
     pub fn delete_all_objects(&mut self) {
-        let fixed = self.is_fixed();
-        let read_concurrency = self.options.read_concurrency;
-        let resize_state = self.hash_resize_state();
-        match &mut self.storage {
-            Storage::Ordered(root) => drop(root.take()),
-            Storage::CATree(tree) => tree.clear(),
-            Storage::Hash(storage) => {
-                if fixed {
-                    storage.mark_all_deleted();
-                    storage.reset_nitems();
-                } else {
-                    storage.clear_buckets(read_concurrency, resize_state);
-                    storage.reset_nitems();
-                    storage.reset_object_memory();
-                }
-            }
-        }
+        self.delete_all_objects_continue(&mut (isize::MAX / 8));
     }
 }
 
@@ -3931,26 +3912,28 @@ impl Table {
         Ok(!self.is_fixed())
     }
 
-    /// Release the node one exiting process owns on this table.
-    /// Unlink all table-side fixation nodes and leave their process nodes for cleanup.
-    fn detach_fixations(&mut self) -> Vec<raw::DetachedFixation> {
-        // Port of erl_db.c (free_fixations_locked): whole-table write access protects the tree.
-        let detached = self.fixlock.get_mut().fixing_procs.detach_all();
-        self.counters().add(
-            MEM_COUNTER_ID,
-            -(detached.len() as isize) * FIXATION_SIZE_WORDS,
-        );
-        let count = self.fixed.swap(0, AtomicOrdering::AcqRel);
-        if count > 0 {
-            if let Storage::Hash(storage) = &mut self.storage {
-                let fixed_count = &self.fixed;
-                storage.unfix(|| fixed_count.load(AtomicOrdering::Acquire) != 0);
-            }
-            let state = self.fixlock.get_mut();
-            state.system_time = None;
-            state.monotonic_time = None;
-        }
-        detached
+    /// Remove every table-side fixation and visit its process node for cleanup.
+    // Port of erts/emulator/beam/erl_db.c (free_fixations_locked), OTP-29.1.1.
+    pub fn free_fixations_locked(&mut self, mut visit: impl FnMut(raw::DetachedFixation)) -> usize {
+        let state = self.fixlock.get_mut();
+        let counters = self.storage.counters();
+        let mut count = 0;
+        state.fixing_procs.foreach_destroy(&self.fixed, |fixation| {
+            counters.add(MEM_COUNTER_ID, -FIXATION_SIZE_WORDS);
+            visit(fixation);
+            count += 1;
+        });
+        debug_assert_eq!(self.fixed.load(AtomicOrdering::Relaxed), 0);
+        state.system_time = None;
+        state.monotonic_time = None;
+        count
+    }
+
+    /// Drop the inheritance data before deletion clears the table's identity.
+    // Port of erts/emulator/beam/erl_db.c (free_heir_data), OTP-29.1.1.
+    pub fn free_heir_data(&mut self) {
+        self._heir_data = None;
+        self.options.heir = None;
     }
 
     /// Finish process-exit cleanup after the process PSD node was unlinked.
@@ -4202,50 +4185,6 @@ impl Table {
     }
 }
 
-/// Storage detached from a table, released a slice of reductions at a time.
-pub struct Garbage(GarbageKind);
-
-enum GarbageKind {
-    /// Hash buckets.
-    Hash(HashGarbage),
-    /// A fixed hash table whose objects are being pseudo-deleted; resume state lives in `tb->fixdel`.
-    Mark,
-    /// Tree nodes still to be freed.
-    Tree(Vec<TreeDbTerm>),
-}
-
-impl Garbage {
-    /// Nothing left to release.
-    pub fn empty() -> Self {
-        Self(GarbageKind::Tree(Vec::new()))
-    }
-
-    /// Release up to `reds` reductions of work, counting down below zero when it ran out.
-    /// Returns whether everything is released.
-    ///
-    /// Port of erts/emulator/beam/erl_db_tree.c (do_free_tree_continue) and
-    /// erl_db_hash.c (db_free_table_continue_hash), OTP-29.1.1.
-    pub fn step(&mut self, reds: &mut isize) -> bool {
-        match &mut self.0 {
-            GarbageKind::Hash(garbage) => garbage.step(reds),
-            // Marked by `Table::free_garbage`, which owns the table.
-            GarbageKind::Mark => true,
-            GarbageKind::Tree(stack) => {
-                while let Some(mut node) = stack.pop() {
-                    stack.extend(node.prefix.left.take());
-                    stack.extend(node.prefix.right.take());
-                    drop(node);
-                    *reds -= 1;
-                    if *reds < 0 {
-                        return false;
-                    }
-                }
-                true
-            }
-        }
-    }
-}
-
 /// Access to the process-global ETS metadata and scheduler table lists.
 #[derive(Default)]
 pub struct Db;
@@ -4280,38 +4219,6 @@ struct SharedTable(arinsal_term::MagicBin);
 #[repr(transparent)]
 struct TableReference {
     table: raw::TablePointer,
-}
-
-/// A detached table retained until its incremental storage release is complete.
-///
-/// The magic binary is only the table identity; this retained allocation is handed to the
-/// scheduler's thread-progress later-op after `free_table_continue` unlinks the owner list.
-pub struct DeletingTable {
-    tid: Tid,
-    table: Arc<TableLock>,
-}
-
-impl DeletingTable {
-    /// The magic table identity passed through `free_table_continue`.
-    pub fn tid(&self) -> &Tid {
-        &self.tid
-    }
-
-    /// The scheduler that holds the list reference and the table to unlink.
-    // Port of erts/emulator/beam/erl_db.c (delete_sched_table), OTP-29.1.1.
-    pub fn scheduler_table(&self) -> (usize, Arc<TableLock>) {
-        (
-            arinsal_erts_process::unique::ref_numbers_thr_id(self.table.btid.id()),
-            Arc::clone(&self.table),
-        )
-    }
-
-    /// Transfer the final table reference to its `free_dbtable` later-op.
-    // Port of erts/emulator/beam/erl_db.c (`table_dec_refc`, `schedule_free_dbtable`), OTP-29.1.1.
-    pub fn into_later_op(self) -> (*mut (), *mut arinsal_thr_progress::ErtsThrPrgrLaterOp) {
-        let Self { tid: _, table } = self;
-        raw::defer_table_drop(table)
-    }
 }
 
 fn finalize_table_tid(_: &arinsal_term::MagicRef, reference: &mut TableReference) -> bool {
@@ -4428,10 +4335,31 @@ pub type TableReadGuard<'a, T> = rwmtx::RwMtxReadGuard<'a, T, AtomicUsize, true>
 pub type TableWriteGuard<'a, T> = rwmtx::RwMtxWriteGuard<'a, T, AtomicUsize, true>;
 
 impl TableLock {
+    /// Retain the table allocation while its deletion continuation runs.
+    // Port of erts/emulator/beam/erl_db.c (ets_delete_1), OTP-29.1.1.
+    pub fn retain_owned_table(&self) -> OwnedTable {
+        OwnedTable::from_arc(raw::retain_table(self))
+    }
+
     /// Retain `DbTable.common.btid` for a list insert that can yield before locking the table.
     // Port of erts/emulator/beam/erl_db.c (ets_insert_2_list_driver), OTP-29.1.1.
     pub fn tid(&self) -> Tid {
         Tid::from_magic(self.btid.clone())
+    }
+
+    /// Clear the indirection, returning the scheduler list entry only on the first unlink.
+    // Port of erts/emulator/beam/erl_db.c (tid_clear, delete_sched_table), OTP-29.1.1.
+    pub fn tid_clear(&self) -> Option<(usize, Arc<TableLock>)> {
+        let reference = self
+            .btid
+            .downcast_ref::<TableReference>()
+            .expect("ETS tid indirection");
+        reference.table.clear(self).then(|| {
+            (
+                arinsal_erts_process::unique::ref_numbers_thr_id(self.btid.id()),
+                raw::retain_table(self),
+            )
+        })
     }
 
     /// The creation options (see the field note for which of them may be stale).
@@ -4560,19 +4488,12 @@ impl Db {
         Ok(table)
     }
 
-    /// Clear a table's identity and detach its storage while the deleting process holds LCK_WRITE.
-    // Port of erts/emulator/beam/erl_db.c (ets_delete_1, tid_clear), OTP-29.1.1.
-    pub fn detach_locked<'a>(
-        &self,
+    /// Remove a named-table entry while retaining or reacquiring LCK_WRITE.
+    // Port of erts/emulator/beam/erl_db.c (remove_named_tab), OTP-29.1.1.
+    pub fn remove_named_tab<'a>(
         table_lock: &'a TableLock,
         mut table: TableWriteGuard<'a, Table>,
-        delete_sched_table: impl FnOnce(&DeletingTable),
-    ) -> (Garbage, usize, Vec<raw::DetachedFixation>, DeletingTable) {
-        let tid = table_lock.tid();
-        let deleting = DeletingTable {
-            tid,
-            table: raw::retain_table(table_lock),
-        };
+    ) -> TableWriteGuard<'a, Table> {
         if table.options.named_table {
             // Port of erl_db.c (remove_named_tab), OTP-29.1.1. A rename takes the name
             // lock first, so release the table lock before waiting on a busy name lock.
@@ -4591,17 +4512,9 @@ impl Db {
                     }
                 })
             };
-            assert!(raw::remove_named_tab(name));
+            raw::remove_named_tab(name);
         }
-        table._heir_data = None;
-        table.options.heir = None;
-        let fixations = table.detach_fixations();
-        let fixation_nodes = fixations.len();
-        deleting.tid.0.clear_table_pointer();
-        delete_sched_table(&deleting);
-        let garbage = table.take_garbage(true);
-        drop(table);
-        (garbage, fixation_nodes, fixations, deleting)
+        table
     }
 
     /// `save_owned_table(p, tb)`: link `tb` last into the circular list of the process whose
@@ -4639,15 +4552,6 @@ impl Db {
         Self::delete_owned_table_for_table(first, table)
     }
 
-    /// Unlink the deleting `DbTable` after its tid pointer has been cleared.
-    // Port of erts/emulator/beam/erl_db.c (`free_table_continue`, `delete_owned_table`), OTP-29.1.1.
-    pub fn delete_deleting_table(
-        first: &mut Option<OwnedTable>,
-        deleting: &DeletingTable,
-    ) -> Result<(), EtsError> {
-        Self::delete_owned_table(first, &deleting.table)
-    }
-
     fn delete_owned_table_for_table(
         first: &mut Option<OwnedTable>,
         table: &TableLock,
@@ -4676,21 +4580,19 @@ impl Db {
         Ok(())
     }
 
-    /// Release every fixation in the exiting process's `ERTS_PSD_ETS_FIXED_TABLES` list.
+    /// Release the first fixation in the exiting process's `ERTS_PSD_ETS_FIXED_TABLES` list.
     // Port of erts/emulator/beam/erl_db.c (`free_fixations_op`, `erts_db_process_exiting`).
-    pub fn release_fixations(&self, process: &mut raw::ProcessFixations) -> usize {
+    pub fn release_fixation(&self, process: &mut raw::ProcessFixations) -> Option<usize> {
         debug_assert_ne!(arinsal_erts_process::erts_get_scheduler_id(), 0);
-        let mut work = 0;
-        while let Some(fixation) = process.take_first() {
-            let tid = Tid::from_magic(fixation.table.clone());
-            if let Ok(mut table) = self.get_for_exit_fixation(&tid) {
-                work += table.release_exit_fixation(fixation.address);
-            } else {
-                raw::FixingProcs::free_detached(fixation.address);
-                work += 1;
-            }
-        }
-        work
+        let fixation = process.take_first()?;
+        let tid = Tid::from_magic(fixation.table.clone());
+        let work = if let Ok(mut table) = self.get_for_exit_fixation(&tid) {
+            table.release_exit_fixation(fixation.address)
+        } else {
+            raw::FixingProcs::free_detached(fixation.address);
+            1
+        };
+        Some(work)
     }
 }
 

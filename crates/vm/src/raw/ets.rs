@@ -2,9 +2,159 @@
 // Port of erts/emulator/beam/erl_db.c, OTP-29.1.1.
 
 use crate::Process;
-use arinsal_sched::ProcRef;
-use std::cell::Cell;
+use arinsal_ets::flxctr::{ATOMICS_PER_CACHE_LINE, BegunSnapshot};
+use arinsal_sched::{ErtsSchedulerData, ErtsThrPrgrLaterOp, ProcRef, psflg};
+use arinsal_term::{MagicBin, Term};
+use std::cell::{Cell, UnsafeCell};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+// Port of erts/emulator/beam/erl_flxctr.c (DecentralizedReadSnapshotInfo), OTP-29.1.1.
+struct DecentralizedReadSnapshotInfo {
+    later_op: ErtsThrPrgrLaterOp,
+    process: usize,
+    work: Cell<Option<BegunSnapshot>>,
+    result: UnsafeCell<[isize; ATOMICS_PER_CACHE_LINE]>,
+    structure_words: usize,
+}
+
+// SAFETY: the aux callback alone takes work and writes result. Only the requesting
+// process has the magic reference, and STATUS prevents it from reading until resume.
+unsafe impl Sync for DecentralizedReadSnapshotInfo {}
+
+arinsal_term::magic_payload!(DecentralizedReadSnapshotInfo => erts_flxctr_read_ctx_bin_dtor);
+
+// Port of erts/emulator/beam/erl_flxctr.c (ErtsFlxCtrWakeUpLaterInfo), OTP-29.1.1.
+struct ErtsFlxCtrWakeUpLaterInfo {
+    later_op: ErtsThrPrgrLaterOp,
+    process: usize,
+}
+
+arinsal_term::magic_payload!(ErtsFlxCtrWakeUpLaterInfo => erts_flxctr_wait_dtor);
+
+/// Read the counters from a snapshot reference returned by an info trap.
+// Port of erts/emulator/beam/erl_flxctr.c (erts_flxctr_get_snapshot_result_after_trap), OTP-29.1.1.
+pub(crate) fn snapshot_result_of(term: Term) -> Option<arinsal_ets::CounterValues> {
+    term.with_magic_payload::<DecentralizedReadSnapshotInfo, _>(|info| {
+        // SAFETY: the reference is private to the trap, which resumes only after aux work
+        // has published the result and released STATUS.
+        let result = unsafe { &*info.result.get() };
+        arinsal_ets::CounterValues {
+            size: result[arinsal_ets::NITEMS_COUNTER_ID],
+            memory_words: info.structure_words
+                + result[arinsal_ets::MEM_COUNTER_ID].max(0) as usize,
+        }
+    })
+}
+
+/// Suspend the caller and publish the result through its magic reference after thread progress.
+// Port of erts/emulator/beam/erl_flxctr.c (erts_flxctr_snapshot), OTP-29.1.1.
+pub(crate) fn schedule_snapshot(
+    process: &mut Process,
+    esdp: &ErtsSchedulerData<Process>,
+    work: BegunSnapshot,
+    structure_words: usize,
+) -> Term {
+    let refn = esdp.erts_sched_make_ref_in_array();
+    let bin = MagicBin::with_erts_payload_size_and_refn(
+        DecentralizedReadSnapshotInfo {
+            later_op: ErtsThrPrgrLaterOp::new(),
+            process: retain_snapshot_requester(process),
+            work: Cell::new(Some(work)),
+            result: UnsafeCell::new([0; ATOMICS_PER_CACHE_LINE]),
+            structure_words,
+        },
+        std::mem::size_of::<DecentralizedReadSnapshotInfo>(),
+        refn,
+    );
+    let reference =
+        arinsal_term::TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
+            .magic_ref(bin.clone());
+    let info = crate::code_ix::raw_magic_payload::<DecentralizedReadSnapshotInfo>(&bin);
+    schedule_snapshot_later_op(
+        process,
+        esdp,
+        thr_prg_wake_up_and_count,
+        &bin,
+        &info.later_op,
+    );
+    reference
+}
+
+/// Suspend a caller that lost the counter-array exchange until it can try again.
+// Port of erts/emulator/beam/erl_flxctr.c (suspend_until_thr_prg), OTP-29.1.1.
+pub(crate) fn suspend_until_thr_prg(process: &mut Process, esdp: &ErtsSchedulerData<Process>) {
+    let bin = MagicBin::with_erts_payload_size_and_refn(
+        ErtsFlxCtrWakeUpLaterInfo {
+            later_op: ErtsThrPrgrLaterOp::new(),
+            process: retain_snapshot_requester(process),
+        },
+        std::mem::size_of::<ErtsFlxCtrWakeUpLaterInfo>(),
+        esdp.erts_sched_make_ref_in_array(),
+    );
+    let info = crate::code_ix::raw_magic_payload::<ErtsFlxCtrWakeUpLaterInfo>(&bin);
+    schedule_snapshot_later_op(process, esdp, thr_prg_wake_up_later, &bin, &info.later_op);
+}
+
+fn retain_snapshot_requester(process: &Process) -> usize {
+    process
+        .signal_probe()
+        .expect("snapshot caller holds MAIN")
+        .erts_proc_inc_refc::<Process>()
+        .into_raw() as usize
+}
+
+// Port of erts/emulator/beam/erl_flxctr.c (erts_flxctr_snapshot, suspend_until_thr_prg),
+// OTP-29.1.1.
+fn schedule_snapshot_later_op(
+    process: &mut Process,
+    esdp: &ErtsSchedulerData<Process>,
+    callback: fn(*mut ()),
+    bin: &MagicBin,
+    later_op: &ErtsThrPrgrLaterOp,
+) {
+    crate::suspend::suspend_self(process);
+    if process.heap.abi.fcalls > 0 {
+        esdp.add_virtual_reds(process.heap.abi.fcalls as u32);
+    }
+    process.heap.abi.fcalls = 0;
+    let data = MagicBin::as_ptr(bin) as *mut ();
+    std::mem::forget(bin.clone());
+    arinsal_sched::erts_schedule_thr_prgr_later_op(esdp, callback, data, later_op.as_list_node());
+}
+
+// Port of erts/emulator/beam/erl_flxctr.c (thr_prg_wake_up_and_count), OTP-29.1.1.
+fn thr_prg_wake_up_and_count(data: *mut ()) {
+    let bin = crate::code_ix::magic_from_later_data(data);
+    let info = crate::code_ix::raw_magic_payload::<DecentralizedReadSnapshotInfo>(&bin);
+    let work = info.work.take().expect("a snapshot has one aux callback");
+    // SAFETY: the suspended caller cannot read this result until STATUS has been released.
+    let result = unsafe { &mut *info.result.get() };
+    let old = work.complete(result);
+    resume_snapshot_requester(info.process, old);
+}
+
+// Port of erts/emulator/beam/erl_flxctr.c (thr_prg_wake_up_later), OTP-29.1.1.
+fn thr_prg_wake_up_later(data: *mut ()) {
+    let bin = crate::code_ix::magic_from_later_data(data);
+    let info = crate::code_ix::raw_magic_payload::<ErtsFlxCtrWakeUpLaterInfo>(&bin);
+    resume_snapshot_requester(info.process, ());
+}
+
+// Port of erts/emulator/beam/erl_flxctr.c (thr_prg_wake_up_and_count, thr_prg_wake_up_later),
+// OTP-29.1.1.
+fn resume_snapshot_requester(process: usize, old_array: impl Sized) {
+    // SAFETY: the aux callback runs once and consumes the reference retained by its request.
+    let process = unsafe { ProcRef::<Process>::from_raw(process as *mut ()) };
+    let mut status = process.lock_status();
+    if process.proc_state().load(Ordering::Relaxed) & (psflg::EXITING | psflg::FREE) == 0 {
+        arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
+            arinsal_sched::erts_resume_process_locked(esdp, &process, &mut status);
+        })
+        .expect("snapshot aux work runs on a scheduler");
+    }
+    drop(old_array);
+}
 
 /// `ErtsEtsAllReq` retains one process reference for each scheduler's reply.
 pub(crate) struct EtsAllRequest {
@@ -199,6 +349,22 @@ pub(crate) fn owned_table_from_word(word: usize) -> Option<arinsal_ets::OwnedTab
     // SAFETY: callers read this word while holding ERTS_PROC_LOCK_STATUS. Its owner-list links
     // keep the table allocation live until the owner unlinks it under the same lock.
     unsafe { arinsal_ets::raw::owned_table_from_address(word) }
+}
+
+// Port of erts/emulator/beam/erl_db.c (ets_delete_trap), OTP-29.1.1.
+pub(crate) fn delete_trap_table(continuation: Term) -> arinsal_ets::OwnedTable {
+    let word = arinsal_term::raw::with_bignum_digits(continuation, |digits, negative| {
+        assert!(!negative);
+        let &[word] = digits else {
+            unreachable!("ets:delete packs one pointer word")
+        };
+        word as usize
+    })
+    .expect("ets:delete packs its table pointer into the trap bignum");
+    // SAFETY: this hidden trap is entered only by the deleting process. Its MAIN lock keeps
+    // the same process from entering exit, and its owned-table link retains the allocation.
+    unsafe { arinsal_ets::raw::owned_table_from_address(word) }
+        .expect("a live delete continuation points to its owned table")
 }
 
 /// Reconstitute the current `ERTS_PSD_ETS_FIXED_TABLES` circular-list head.

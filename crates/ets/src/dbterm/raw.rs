@@ -7,6 +7,50 @@ use arinsal_term::size_object;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 
+impl super::DbTreeStack {
+    // Port of erts/emulator/beam/erl_db_tree.c (db_free_table_continue_tree,
+    // do_free_tree_continue), OTP-29.1.1.
+    pub(crate) fn free_table_continue(
+        &mut self,
+        root: &mut super::Link,
+        deletion: &mut bool,
+        counters: &crate::flxctr::FlxCtr,
+        reds: &mut isize,
+    ) {
+        if !*deletion {
+            self.clear();
+            *deletion = true;
+            if let Some(root) = root.take() {
+                self.push_owned(root);
+            }
+        }
+        while let Some(ptr) = self.pop() {
+            // SAFETY: during deletion the static stack owns each node pushed by push_owned.
+            let mut node = super::TreeDbTerm { ptr };
+            loop {
+                if let Some(child) = node.prefix.left.take().or_else(|| node.prefix.right.take()) {
+                    self.push_owned(node);
+                    node = child;
+                } else {
+                    counters.add(crate::MEM_COUNTER_ID, -(node.db_size_words() as isize));
+                    drop(node);
+                    *reds -= 1;
+                    if *reds < 0 {
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
+        *self = Self::new();
+    }
+
+    fn push_owned(&mut self, node: super::TreeDbTerm) {
+        self.push(&node);
+        std::mem::forget(node);
+    }
+}
+
 impl StoredTerm {
     #[inline]
     pub(super) fn tuple_term(&self) -> Term {
