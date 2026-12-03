@@ -264,7 +264,7 @@ pub(crate) extern "C" fn bitstring_to_list_1(
 
 /// `erlang:split_binary/2`.
 // Port of erts/emulator/beam/binary.c (split_binary_2), OTP-29.1.1.
-pub(crate) extern "C" fn split_binary_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn split_binary_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
@@ -299,7 +299,7 @@ pub(crate) extern "C" fn split_binary_2(c_p: *mut ProcessHeader, reg: *mut u64, 
         .and_then(|(left, right)| builder.tuple(&[left, right]));
     match built {
         Ok(tuple) => crate::native_hooks::raw(tuple),
-        Err(_) => bif_ret(c_p, i, Err(system_limit())),
+        Err(_) => crate::natives::bif::bif_system_limit(c_p),
     }
 }
 
@@ -400,12 +400,6 @@ fn binary_to_list_chunk(
         }
         None => bif_ret(c_p, i, Err(crate::natives::bif::badarg())),
     }
-}
-
-fn system_limit() -> crate::VmError {
-    crate::VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-        arinsal_term::atoms::SYSTEM_LIMIT,
-    )))
 }
 
 arinsal_term::magic_payload!(

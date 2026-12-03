@@ -19,8 +19,9 @@
 //! `ml_cmp_keys` compares internal references (memcmp of the reference number words), pids by
 //! value.
 
+use arinsal_erts_process::unique;
 use arinsal_term::Term;
-use arinsal_term::message::sigtag;
+use arinsal_term::message::{OwnedSignal, sigtag};
 use std::cell::UnsafeCell;
 use std::cmp::Ordering;
 use std::marker::PhantomData;
@@ -1313,45 +1314,6 @@ pub trait HalfSignal<I: MonitorDataPart, O: MonitorDataPart, S = ()>:
     fn from_unlink_signal(from: Term, id: u64, ack: bool) -> Self;
 }
 
-impl<I, O, S, M> HalfSignal<I, O, S> for crate::Event<M>
-where
-    I: MonitorDataPart,
-    O: MonitorDataPart,
-    M: crate::SignalMessage<MonitorHalf = Monitor<I, O, S>>,
-{
-    fn from_half(half: Monitor<I, O, S>, down: bool) -> Self {
-        let signal = if down {
-            let reason = half.view().other();
-            crate::Signal::MonitorDownHalf { half, reason }
-        } else if half.view().is_target() {
-            crate::Signal::Monitor { half }
-        } else {
-            crate::Signal::DemonitorOrigin(half)
-        };
-        Self {
-            payload: crate::Payload::Signal(signal),
-        }
-    }
-
-    fn from_link_signal(header: NonNull<u8>) -> Self {
-        drop(Link::from_signal_header(header));
-        Self {
-            payload: crate::Payload::Signal(crate::Signal::Link),
-        }
-    }
-
-    fn from_unlink_signal(from: Term, id: u64, ack: bool) -> Self {
-        let signal = if ack {
-            crate::Signal::UnlinkAckSignal { from, id }
-        } else {
-            crate::Signal::Unlink { from, id }
-        };
-        Self {
-            payload: crate::Payload::Signal(signal),
-        }
-    }
-}
-
 /// `ErtsSigUnlinkOp`: the node header, the endpoint sending this operation, and its id.
 // Port of erts/emulator/beam/erl_proc_sig_queue.h (ErtsNonMsgSignal, ErtsSigUnlinkOp), OTP-29.1.1.
 #[repr(C)]
@@ -1386,7 +1348,7 @@ impl UnlinkOp {
 
     /// Take an unlink operation from its popped queue node and its decoded tag.
     pub fn take_signal<S: arinsal_term::message::SignalHost>(
-        signal: crate::OwnedSignal<S>,
+        signal: OwnedSignal<S>,
         tag: usize,
     ) -> Option<(Self, Term, u64, bool)> {
         let ack = match sigtag::op(tag) {
@@ -1407,7 +1369,7 @@ impl UnlinkOp {
     pub fn into_ack_signal<I: MonitorDataPart, O: MonitorDataPart, S>(
         mut self,
         from: Term,
-    ) -> crate::OwnedSignal<S>
+    ) -> OwnedSignal<S>
     where
         S: HalfSignal<I, O>,
     {
@@ -1416,10 +1378,7 @@ impl UnlinkOp {
     }
 
     /// Queue the same allocation as the unlink request or acknowledgment.
-    pub fn into_signal<I: MonitorDataPart, O: MonitorDataPart, S>(
-        self,
-        ack: bool,
-    ) -> crate::OwnedSignal<S>
+    pub fn into_signal<I: MonitorDataPart, O: MonitorDataPart, S>(self, ack: bool) -> OwnedSignal<S>
     where
         S: HalfSignal<I, O>,
     {
@@ -1435,7 +1394,7 @@ impl UnlinkOp {
         } else {
             sigtag::TYPE_LNK_PROC
         };
-        crate::OwnedSignal::host_node(header, sigtag::make_tag(op, ty, 0))
+        OwnedSignal::host_node(header, sigtag::make_tag(op, ty, 0))
     }
 
     /// The signal of a queued unlink operation of `tag` sent by `from`, made when it is taken
@@ -1977,7 +1936,7 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorRef<'a, I, O, S> {
     }
 
     pub fn reference(self) -> u64 {
-        crate::unique::ordinary_ref_key(
+        unique::ordinary_ref_key(
             self.reference_term()
                 .local_ref_numbers()
                 .expect("local reference"),
@@ -2081,13 +2040,6 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorRef<'a, I, O, S> {
 
     pub fn set_item(self, result: Term) {
         raw::set_spawn_result::<I, O, S>(self.node, result);
-    }
-
-    pub fn swap_waiter<T: crate::Task>(
-        self,
-        waiter: Option<crate::SuspendedProcess<T>>,
-    ) -> Option<crate::ProcRef<T>> {
-        raw::swap_spawn_waiter::<I, O, S, T>(self.node, waiter)
     }
 
     pub fn reset_waiter(self) {
@@ -3583,12 +3535,8 @@ mod tests {
             let (origin, target) = TestMonitor::create(
                 node_type::MONITOR_PROC,
                 MonitorReference::ordinary(
-                    InlineReference::ordinary(crate::unique::ordinary_ref_key([
-                        reference as u32,
-                        1,
-                        0,
-                    ]))
-                    .term(),
+                    InlineReference::ordinary(unique::ordinary_ref_key([reference as u32, 1, 0]))
+                        .term(),
                 ),
                 pid(1),
                 pid(2),
@@ -3598,7 +3546,7 @@ mod tests {
             );
             origins.insert(origin);
             targets.insert(target);
-            sent.push(crate::unique::ordinary_ref_key([reference as u32, 1, 0]));
+            sent.push(unique::ordinary_ref_key([reference as u32, 1, 0]));
         }
         check_tree(&origins);
         assert_eq!(targets.iter().count(), 64);
@@ -3671,8 +3619,8 @@ mod tests {
 
     #[test]
     fn reference_order_is_memcmp_of_the_reference_words() {
-        let low = InlineReference::ordinary(crate::unique::ordinary_ref_key([0x0100, 0, 0]));
-        let high = InlineReference::ordinary(crate::unique::ordinary_ref_key([0x0001, 0, 0]));
+        let low = InlineReference::ordinary(unique::ordinary_ref_key([0x0100, 0, 0]));
+        let high = InlineReference::ordinary(unique::ordinary_ref_key([0x0001, 0, 0]));
         // Little-endian memcmp: the low byte of the first word decides first.
         assert_eq!(
             ReferenceOrder::compare(low.term(), high.term()),

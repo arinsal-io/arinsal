@@ -1226,7 +1226,7 @@ mod tests {
             } else {
                 let mut cont = SigCont::new(&mut self.qs, &mut self.token);
                 let flags = AtomicU32::new(if recv_traced {
-                    crate::erl_trace::F_TRACE_RECEIVE
+                    crate::erl_process::erl_trace::F_TRACE_RECEIVE
                 } else {
                     0
                 });

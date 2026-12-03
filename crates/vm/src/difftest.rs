@@ -19,11 +19,6 @@ impl arinsal_difftest::Vm for Vm {
             .map(|outcome| outcome.term);
         match result {
             Ok(term) => CallResult::Ok(term),
-            Err(VmError::Exception { reason, .. }) => CallResult::Exception {
-                class: "error".into(),
-                reason: OwnedTerm::Atom(reason),
-                stack_top: None,
-            },
             Err(VmError::Raised(raised)) => CallResult::Exception {
                 class: format!("{:?}", raised.class).to_lowercase(),
                 reason: raised.reason,

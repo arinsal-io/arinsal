@@ -8,7 +8,6 @@
 //! Port of `erts/emulator/drivers/common/inet_drv.c` (`tcp_inet_ctl`,
 //! `tcp_inet_command`, `tcp_message`, `tcp_closed_message`), OTP-29.1.1.
 
-use crate::VmError;
 use crate::port::PortHandle;
 use crate::process::{Message, MessageNode, Runtime};
 use arinsal_drv::port_task::{PT_FLG_WAIT_BUSY, ProcSig, SigOp};
@@ -181,12 +180,6 @@ pub(crate) fn am() -> &'static InetAtoms {
         empty_out_q: crate::atom_cache::put("empty_out_q"),
         sendfile: crate::atom_cache::put("sendfile"),
     })
-}
-
-fn badarg() -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-        arinsal_term::atoms::BADARG,
-    )))
 }
 
 /// `driver_flags` of `tcp_inet_driver_entry`: `ERL_DRV_FLAG_USE_PORT_LOCKING |
@@ -521,23 +514,14 @@ fn finish_command(sock: &Arc<Sock>, outcome: SendOutcome, reply: Option<(Pid, [u
 ///
 /// Port of dist.c (`dist_port_commandv`) calling `tcp_inet_commandv` with
 /// `prt->caller = NIL`, so `init_caller` skips the ref header, OTP-29.1.1.
-pub(crate) fn dist_outputv(
-    sock: &Arc<Sock>,
-    eiov: arinsal_drv::CommandVector,
-) -> Result<(), VmError> {
-    let (Some(port), Some(_handle)) = (sock.port(), sock.handle.upgrade()) else {
-        return Err(badarg());
+pub(crate) fn dist_outputv(sock: &Arc<Sock>, eiov: arinsal_drv::CommandVector) {
+    let outcome = {
+        let mut inner = sock.inner.lock();
+        accept_send(&mut inner, SendData::Pieces(eiov, 0))
     };
-    port.serialized(|| {
-        let outcome = {
-            let mut inner = sock.inner.lock();
-            accept_send(&mut inner, SendData::Pieces(eiov, 0))
-        };
-        finish_command(sock, outcome, None);
-        // tcp_sendv: set_busy_port(desc->inet.port, 1) at the high watermark.
-        settle(sock);
-        Ok(())
-    })
+    finish_command(sock, outcome, None);
+    // tcp_sendv: set_busy_port(desc->inet.port, 1) at the high watermark.
+    settle(sock);
 }
 
 enum SendOutcome {
@@ -3171,7 +3155,6 @@ impl Sock {
     /// The `DriverPort` this socket is the driver data of.
     fn port(&self) -> Option<arinsal_drv::PortRef> {
         let handle = self.handle.upgrade()?;
-        handle.drv_port_state()?;
         Some(arinsal_drv::PortRef::new(handle))
     }
 }

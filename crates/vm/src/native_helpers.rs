@@ -45,54 +45,6 @@ pub(crate) fn vbump_reds(process: &mut crate::Process, reds: i32) {
     }
 }
 
-/// `BIF_ERROR` of a `bif_table[].f` body: writes `freason` / `fvalue` / `ftrace` and returns
-/// THE_NON_VALUE. The raise path names the BIF from the call fragment, the guard BIF table,
-/// or the current MFA already installed by the call.
-// Port of erts/emulator/beam/bif.h (BIF_ERROR), OTP-29.1.1.
-#[cold]
-#[inline(never)]
-pub(crate) fn bif_error_trap(header: *mut ProcessHeader, trap: crate::exceptions::Trap) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(header) else {
-        return 0;
-    };
-    bif_error(process, trap)
-}
-
-/// `BIF_ERROR` from a native BIF body: writes only `freason`, `fvalue` and `ftrace` and
-/// returns THE_NON_VALUE. `handle_error` → `save_stacktrace` builds the top frame from
-/// `bif_mfa` (`c_p->current`) and the argument registers; an `error_info` cause travels in
-/// `fvalue` with `EXF_HAS_EXT_INFO`. An exception the process cannot catch (an exit signal
-/// to itself) kills its catches first.
-// Port of erts/emulator/beam/bif.h (BIF_ERROR, ERTS_BIF_EXITED: KILL_CATCHES), bif.c
-// (raise_3: `c_p->ftrace`) and beam_common.c (save_stacktrace, EXF_HAS_EXT_INFO), OTP-29.1.1.
-pub(crate) fn bif_error(process: &mut crate::Process, trap: crate::exceptions::Trap) -> u64 {
-    if trap.untrappable {
-        // `KILL_CATCHES(p)`: `handle_error` finds no catch, on either resolver.
-        process.heap.abi.catches = 0;
-    }
-    let (freason, fvalue, ftrace) = match (trap.cause, trap.trace) {
-        (Some(cause), _) => (
-            arinsal_beamasm::exc::EXC_BADARG | arinsal_beamasm::exc::EXF_HAS_EXT_INFO,
-            cause,
-            0,
-        ),
-        (_, Some(trace)) => (
-            crate::stacktrace::class_to_freason(Some(trap.class)),
-            trap.reason,
-            crate::native_hooks::raw(trace),
-        ),
-        (_, None) => (
-            crate::stacktrace::class_to_freason(Some(trap.class)),
-            trap.reason,
-            0,
-        ),
-    };
-    process.heap.abi.exc.freason = freason;
-    process.heap.abi.exc.fvalue = crate::native_hooks::raw(fvalue);
-    process.heap.abi.ftrace = ftrace;
-    0
-}
-
 /// Store a bit-syntax error and its extended map in the process failure words.
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:911-1010 (`beam_jit_bs_construct_fail_info`), OTP-29.1.1.
 pub(crate) fn set_native_error_info(

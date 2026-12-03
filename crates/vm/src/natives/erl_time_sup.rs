@@ -3,8 +3,7 @@
 //! Port of erts/emulator/beam/erl_time_sup.c, bif.c, and erl_bif_os.c, OTP-29.1.1.
 
 use crate::bif_table::bif_args;
-use crate::natives::bif::{badarg, bif_ret};
-use crate::natives::erl_bif_lists::bif_trap;
+use crate::natives::bif::{badarg, bif_ret, erts_bif_prep_error, erts_bif_prep_trap};
 use crate::{Process, VmError};
 
 static CONVERT_TIME_UNIT_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
@@ -24,7 +23,7 @@ fn convert_time_unit_export() -> &'static arinsal_term::ExportEntry {
 use arinsal_beamasm::ProcessHeader;
 use arinsal_erts_process::erl_time_sup;
 use arinsal_term::ProcessHeapHandle;
-use arinsal_term::{Term, TermBuilder, atoms, global_atoms, tuple2_at, tuple3_at};
+use arinsal_term::{Term, TermBuilder, global_atoms, tuple2_at, tuple3_at};
 use libc::{time_t, tm};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -34,9 +33,7 @@ mod raw;
 const NATIVE: i128 = 1_000_000_000;
 
 fn system_limit() -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-        atoms::SYSTEM_LIMIT,
-    )))
+    VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT)
 }
 
 fn process<'a>(c_p: *mut ProcessHeader) -> Option<&'a mut Process> {
@@ -98,53 +95,39 @@ fn known_unit(term: Term) -> Option<i128> {
 /// `time_unit_conversion`: standard units stay in the BIF; the other cases trap to the
 /// preloaded `erlang:convert_time_unit/3`, preserving its floor arithmetic and error info.
 // Port of erts/emulator/beam/erl_time_sup.c (time_unit_conversion), OTP-29.1.1.
-fn convert_native(
-    process: &mut Process,
-    value: i128,
-    unit: Term,
-    offset_multiplier: i8,
-) -> Result<Term, VmError> {
+fn convert_native(process: &mut Process, value: i128, unit: Term, offset_multiplier: i8) -> Term {
     let external_value = value
         + i128::from(offset_multiplier) * i128::from(erl_time_sup::MONOTONIC_TIME_START_EXTERNAL);
-    if value < 0 || atom_name(unit) == Some("perf_counter") {
-        let native = Term::small(NATIVE as i64).ok_or_else(system_limit)?;
-        let value = integer(process, external_value);
-        return Err(bif_trap(
-            convert_time_unit_export(),
-            vec![value, native, unit],
-        ));
-    }
-    if let Some(frequency) = known_unit(unit) {
-        let result = value * frequency / NATIVE;
-        let offset = i128::from(offset_multiplier)
-            * i128::from(erl_time_sup::MONOTONIC_TIME_START_EXTERNAL)
-            * frequency
-            / NATIVE;
-        return Ok(integer(process, result + offset));
-    }
-    let Some(frequency) = positive_integer(unit) else {
-        return Err(badarg());
-    };
-    if frequency == arinsal_etf::BigInt::from(1)
-        || frequency == arinsal_etf::BigInt::from(1_000)
-        || frequency == arinsal_etf::BigInt::from(1_000_000)
-        || frequency == arinsal_etf::BigInt::from(NATIVE)
-    {
-        let frequency = frequency.to_i128().ok_or_else(badarg)?;
-        let result = value * frequency / NATIVE;
-        let offset = i128::from(offset_multiplier)
-            * i128::from(erl_time_sup::MONOTONIC_TIME_START_EXTERNAL)
-            * frequency
-            / NATIVE;
-        return Ok(integer(process, result + offset));
+    if value >= 0 && atom_name(unit) != Some("perf_counter") {
+        let frequency = known_unit(unit).or_else(|| match unit.as_small() {
+            Some(frequency @ (1 | 1_000 | 1_000_000 | 1_000_000_000)) => {
+                Some(i128::from(frequency))
+            }
+            _ => None,
+        });
+        if let Some(frequency) = frequency {
+            let result = value * frequency / NATIVE;
+            let offset = i128::from(offset_multiplier)
+                * i128::from(erl_time_sup::MONOTONIC_TIME_START_EXTERNAL)
+                * frequency
+                / NATIVE;
+            return integer(process, result + offset);
+        }
+        if positive_integer(unit).is_none() {
+            return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+        }
     }
     // trap_to_erlang_code: `val + muloff*ERTS_MONOTONIC_OFFSET_NATIVE`.
-    let native = Term::small(NATIVE as i64).ok_or_else(system_limit)?;
+    let native = Term::make_small(NATIVE as i64);
     let value = integer(process, external_value);
-    Err(bif_trap(
+    let reg = crate::beam_common::erts_proc_sched_x_reg_array(process);
+    erts_bif_prep_trap(
+        process,
+        reg,
         convert_time_unit_export(),
-        vec![value, native, unit],
-    ))
+        &[value, native, unit],
+    );
+    Term::NON_VALUE
 }
 
 fn raw_time_offset_nanos() -> Result<i128, VmError> {
@@ -172,7 +155,7 @@ fn call(
 
 /// `erlang:monotonic_time/0`.
 // Port of erts/emulator/beam/erl_time_sup.c (monotonic_time_0), OTP-29.1.1.
-pub(crate) extern "C" fn monotonic_time_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn monotonic_time_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
     let Some(process) = process(c_p) else {
         return 0;
     };
@@ -186,7 +169,7 @@ pub(crate) extern "C" fn monotonic_time_0(c_p: *mut ProcessHeader, _reg: *mut u6
     {
         return crate::native_hooks::raw(term);
     }
-    bif_ret(c_p, i, Ok(integer(process, value)))
+    integer(process, value).word()
 }
 
 /// `erlang:monotonic_time/1`.
@@ -198,7 +181,7 @@ pub(crate) extern "C" fn monotonic_time_1(c_p: *mut ProcessHeader, reg: *mut u64
             erl_time_sup::erts_get_monotonic_time(esdp)
         })
         .expect("monotonic_time runs on a scheduler");
-        convert_native(process, i128::from(raw), unit, 1)
+        Ok(convert_native(process, i128::from(raw), unit, 1))
     })
 }
 
@@ -217,7 +200,7 @@ pub(crate) extern "C" fn system_time_1(c_p: *mut ProcessHeader, reg: *mut u64, i
     let [unit] = bif_args::<1>(reg);
     call(c_p, i, |process| {
         let value = get_system_time(process)?;
-        convert_native(process, value, unit, 0)
+        Ok(convert_native(process, value, unit, 0))
     })
 }
 
@@ -244,7 +227,7 @@ pub(crate) extern "C" fn os_system_time_0(c_p: *mut ProcessHeader, _reg: *mut u6
 pub(crate) extern "C" fn os_system_time_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     let [unit] = bif_args::<1>(reg);
     call(c_p, i, |process| {
-        convert_native(process, system_nanos(), unit, 0)
+        Ok(convert_native(process, system_nanos(), unit, 0))
     })
 }
 
@@ -295,7 +278,7 @@ pub(crate) extern "C" fn time_offset_0(c_p: *mut ProcessHeader, _reg: *mut u64, 
 pub(crate) extern "C" fn time_offset_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     let [unit] = bif_args::<1>(reg);
     call(c_p, i, |process| {
-        convert_native(process, raw_time_offset_nanos()?, unit, -1)
+        Ok(convert_native(process, raw_time_offset_nanos()?, unit, -1))
     })
 }
 

@@ -2616,7 +2616,7 @@ mod tests {
         assert_eq!(dirty_shadow.htop_index(), heap.htop_index());
         dirty_shadow.set_htop_index(heap.htop_index() + 9);
         dirty_shadow.gc_fragment(5);
-        heap.flush_dirty_shadow(dirty_shadow);
+        heap.flush_dirty_shadow(&mut dirty_shadow);
         assert_eq!(heap.used_words(), 9);
         assert_eq!(heap.fragment_words(), 141);
     }

@@ -6,7 +6,6 @@
 //!
 //! Ignored by default: it is a stress test, run with
 //! `DDQ_STRESS_SECS=20 cargo test -p arinsal_sched --test ddq_cross_thread -- --ignored`.
-use arinsal_term_test_symbols as _;
 
 pub mod common;
 

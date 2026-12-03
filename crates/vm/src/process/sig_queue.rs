@@ -46,16 +46,11 @@ pub(crate) fn clear_seq_trace_token(node: MessageNodePtr) {
         MessageNode::clear_altact_seq_token_of(node);
         return;
     };
-    let message = match &mut event.payload {
-        Payload::Message(message) => message,
-        Payload::Signal(Signal::DistSpawnReply(_, token)) => {
-            *token = Term::NIL;
-            return;
-        }
-        Payload::Signal(_) => return,
-    };
-    // ERTS_CLEAR_SEQ_TOKEN: the token words stay in the message's data.
-    message.token = Term::NIL;
+    // A prepared signal (persistent monitor message, NIF select, sync suspend reply) has no
+    // token to clear.
+    if let Payload::Signal(Signal::DistSpawnReply(_, token)) = &mut event.payload {
+        *token = Term::NIL;
+    }
 }
 
 /// `data.attached = ERTS_MSG_COMBINED_HFRAG`, `ERL_MESSAGE_TERM(sig) = msg` and
@@ -223,7 +218,9 @@ impl Process {
             let max = sreds;
             crate::proc_create::raw::handle_incoming(self, &mut state, &mut sreds, max, true);
             super::executor::bump_fcalls(&mut self.heap.abi.fcalls, sreds);
-            Self::erts_bif_chk_exited(self)?;
+            if state & arinsal_sched::psflg::EXITING != 0 {
+                return Ok(Self::erts_bif_exited(self));
+            }
             if *self.inbox.flags_mut() & FS_FLUSHED_SIGS != 0 {
                 *self.inbox.flags_mut() &= !(FS_FLUSHED_SIGS | FS_FLUSHING_SIGS);
                 self.set_gc_enabled(true);
@@ -238,24 +235,12 @@ impl Process {
         )))
     }
 
-    /// `ERTS_BIF_CHK_EXITED(c_p)` of a BIF that handled its own signals: a process an exit
-    /// signal made exiting fails with its catches killed and `freason = EXTAG_EXIT |
-    /// EXF_PANIC`, `fvalue` the reason erts_set_self_exiting stored.
-    // Port of erts/emulator/beam/bif.h (ERTS_BIF_CHK_EXITED, ERTS_BIF_EXITED), OTP-29.1.1.
-    pub(crate) fn erts_bif_chk_exited(c_p: &mut Process) -> Result<(), VmError> {
-        let exiting = c_p.signal_probe().is_some_and(|probe| {
-            probe.proc_state().load(Ordering::Acquire)
-                & (arinsal_sched::psflg::EXITING | arinsal_sched::psflg::FREE)
-                != 0
-        });
-        if !exiting {
-            return Ok(());
-        }
+    /// `ERTS_BIF_EXITED(c_p)`: leave the exit value installed by `erts_set_self_exiting`.
+    // Port of erts/emulator/beam/bif.h (ERTS_BIF_EXITED), OTP-29.1.1.
+    pub(crate) fn erts_bif_exited(c_p: &mut Process) -> Term {
         c_p.heap.abi.catches = 0;
-        let reason = crate::native_hooks::from_raw(c_p.heap.abi.exc.fvalue);
-        Err(VmError::Trap(crate::exceptions::Trap::untrappable_exit(
-            reason,
-        )))
+        c_p.heap.abi.exc.freason = arinsal_term::exc::EXTAG_EXIT | arinsal_term::exc::EXF_PANIC;
+        Term::NON_VALUE
     }
 
     /// Keep a converted ordinary message at its signal position, or put a priority message

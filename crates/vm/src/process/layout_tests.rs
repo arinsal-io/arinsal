@@ -1,7 +1,7 @@
 use super::{Message, Process, ProcessHeap, Term, TermBuilder};
 use similar_asserts::assert_eq;
 
-fn envelope() -> Message {
+fn envelope() -> super::MessageNode {
     let mut source = ProcessHeap::with_words(8);
     let term = TermBuilder::new(&mut source)
         .tuple(&[Term::small(17).unwrap()])
@@ -377,9 +377,9 @@ fn message_node_prefix_matches_erl_message_h() {
     assert_eq!(super::ERTS_MESSAGE_TERM_OFFSET, 16);
     let from = Term::pid(77, 0).expect("local pid");
     let term = Term::small(5).expect("small");
-    let mut message = Message::immediate(term);
-    message.token = Term::NIL;
-    let node = arinsal_sched::plain_message_node(from, message);
+    let mut node: super::MessageNode = arinsal_sched::erts_alloc_message_term(term);
+    node.message_words_mut().token = Term::NIL;
+    node.set_from(from);
     assert_eq!(node.from(), from);
     let base = node.raw_header().as_ptr() as usize;
     let words = node.message_words();

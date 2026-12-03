@@ -14,7 +14,7 @@ use arinsal_drv::port_task::{
 };
 use arinsal_drv::{ControlReply, DriverPort, SFLGS_DEAD, SFLGS_INVALID_LOOKUP};
 use arinsal_sched::{ProcRef, RunCtx};
-use arinsal_term::{Atom, HeapReservation, atoms};
+use arinsal_term::{Atom, HeapReservation, atoms, from_owned};
 
 // Port of erts/emulator/beam/erl_port.h:362-381 (ERTS_PORT_REDS_*), OTP-29.1.1.
 const CONTEXT_REDS: i32 = 4000;
@@ -728,9 +728,7 @@ pub(super) fn info(
     handle: &PortHandle,
     item: Option<Term>,
 ) -> Result<Term, VmError> {
-    let drv = handle
-        .drv_port_state()
-        .expect("info signal to a driver port");
+    let drv = handle.drv_port_state();
     let reductions_left = process.heap.abi.fcalls.max(0) as u32;
     match drv.try_imm_call(SFLGS_INVALID_LOOKUP, 0, false, "info", reductions_left) {
         Ok(imm) => {
@@ -830,7 +828,7 @@ fn deliver_exit(
     }
     // io.c:3841 (erts_deliver_port_exit): links and monitors first, then
     // terminate_port runs `stop`, whose output still reaches the connected process.
-    erts_deliver_port_exit(handle, from, reason, bang, broken_link)
+    erts_deliver_port_exit(handle, from.into(), reason, bang, broken_link)
 }
 
 /// `trace_port_receive(prt, from, am_close)` (io.c:2196).
@@ -908,36 +906,6 @@ pub(crate) fn exit(
         REDS_EXIT
     });
     Ok(PortOp::Scheduled(reference))
-}
-
-/// Deliver the system's halt exit to a loaded driver, scheduling the callback if busy.
-///
-/// Port of erts/emulator/beam/erl_process.c:2570-2576 and io.c:2164-2198, OTP-29.1.1.
-pub(crate) fn exit_for_halt(handle: &PortHandle, from: Pid, reason: OwnedTerm) {
-    let Some(drv) = handle.drv_port_state() else {
-        return;
-    };
-    match drv.try_imm_call(SFLGS_INVALID_LOOKUP, 0, true, "close", REDS_EXIT as u32) {
-        Ok(imm) => {
-            let mut heap = ProcessHeap::with_words(64);
-            let reason = from_owned(&reason, &mut heap)
-                .unwrap_or_else(|_| Term::atom(arinsal_term::atoms::KILLED));
-            deliver_exit(handle, false, from, reason, false, false);
-            drop(imm);
-        }
-        Err(ImmFail::InvalidPort) => {}
-        Err(_) => {
-            schedule(drv, from, move |port, _| {
-                if let Some(port) = port {
-                    let mut heap = ProcessHeap::with_words(64);
-                    let reason = from_owned(&reason, &mut heap)
-                        .unwrap_or_else(|_| Term::atom(arinsal_term::atoms::KILLED));
-                    deliver_exit(raw::port_handle(port), false, from, reason, false, false);
-                }
-                REDS_EXIT
-            });
-        }
-    }
 }
 
 /// Queue the forced port exit used when a process exits while linked to a driver port.
@@ -1164,7 +1132,7 @@ pub(super) fn unlink(
             }
             REDS_UNLINK
         };
-        if let Some(task_driver) = task_port.and_then(PortHandle::drv_port_state) {
+        if let Some(task_driver) = task_port.map(PortHandle::drv_port_state) {
             schedule(task_driver, caller, callback);
         } else {
             callback(None, SigOp::Abort);

@@ -62,10 +62,10 @@ pub(crate) fn erts_flush_dirty_shadow_proc(
 ) {
     debug_assert!(is_dirty_shadow_proc(&sproc));
     debug_assert!(shadow_next(&sproc).is_some_and(|next| next.as_ptr() == c_p.as_ptr()));
-    let heap = std::mem::replace(&mut sproc.heap, ProcessHeap::empty_dirty_shadow());
     crate::proc_create::raw::with_process_heap(c_p, |process_heap| {
-        debug_assert_eq!(heap.abi.self_pid, process_heap.abi.self_pid);
-        process_heap.flush_dirty_shadow(heap);
+        debug_assert_eq!(sproc.heap.abi.self_pid, process_heap.abi.self_pid);
+        process_heap.flush_dirty_shadow(&mut sproc.heap);
     });
+    sproc.heap = ProcessHeap::empty_dirty_shadow();
     esdp.dirty_shadow_process.set(Some(sproc));
 }

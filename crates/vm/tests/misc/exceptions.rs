@@ -213,7 +213,21 @@ trigger(41, A) -> erlang:crc32(A);
 trigger(42, A) -> erlang:unique_integer(A);
 trigger(43, A) -> erlang:port_info(A);
 trigger(44, A) -> erlang:open_port(A, []);
-trigger(45, A) -> re:run(A, "a").
+trigger(45, A) -> re:run(A, "a");
+trigger(46, A) -> math:acos(A);
+trigger(47, A) -> math:log(A);
+trigger(48, A) -> erlang:send(receiver, msg, A);
+trigger(49, A) -> erlang:decode_packet(raw, <<1>>, A);
+trigger(50, A) -> erlang:module_loaded(A);
+trigger(51, A) -> code:get_coverage_mode(A);
+trigger(52, A) -> erlang:read_timer(A, A);
+trigger(53, A) -> erlang:start_timer(1, receiver, msg, A);
+trigger(54, A) -> erlang:spawn_opt(vm_exc_bif_families, run, [1, A], A);
+trigger(55, _) ->
+    Previous = process_flag(trap_exit, false),
+    try erlang:link(list_to_pid("<0.32000.0>"))
+    after process_flag(trap_exit, Previous)
+    end.
 "#;
     let beam = reference
         .compile_named("vm_exc_bif_families", source, &[])
@@ -221,10 +235,12 @@ trigger(45, A) -> re:run(A, "a").
     reference.load("vm_exc_bif_families", &beam).unwrap();
     let mut vm = crate::common::node();
     vm.load_bytes(&beam).unwrap();
-    for n in 1..=45 {
+    for n in 1..=55 {
         let arg = match n {
             1 | 3 | 12 | 13 | 19 | 29 | 30 | 34 | 35 | 39 | 40 => OwnedTerm::Int(-1),
             21 | 37 | 42 | 44 => OwnedTerm::Int(1),
+            46 => OwnedTerm::Int(2),
+            47 => OwnedTerm::Int(-1),
             _ => OwnedTerm::Tuple(vec![OwnedTerm::Atom("bad".into())]),
         };
         let args = [OwnedTerm::Int(n), arg];

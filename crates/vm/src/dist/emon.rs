@@ -266,7 +266,7 @@ fn dist_pend_spawn_exit_connection_down(
 ) {
     if let Some(target) = monitor.view().info().dist_target()
         && target.target() == Term::atom(arinsal_term::atoms::PENDING)
-        && let Some(proc) = target.swap_waiter(None)
+        && let Some(proc) = super::raw::swap_spawn_waiter(target, None)
     {
         scheduler.erts_resume_process(proc);
     }

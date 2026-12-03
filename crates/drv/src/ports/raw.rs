@@ -1,8 +1,134 @@
 //! Port of erts/emulator/beam/erl_port_task.c (enqueue_port, pop_port), OTP-29.1.1.
 
-use crate::DriverPort;
+use crate::{DriverPort, PortRef};
+use arinsal_alloc::sspa::SspaPool;
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use std::cell::UnsafeCell;
 use std::ptr::NonNull;
+use std::sync::OnceLock;
+
+/// `prt->xports`, owned by the creator while its driver callback runs.
+// Port of erts/emulator/beam/io.c (driver_create_port, erts_port_handle_xports), OTP-29.1.1.
+#[derive(Default)]
+pub(crate) struct XPorts(UnsafeCell<Option<NonNull<XPort>>>);
+
+struct XPort {
+    port: PortRef,
+    next: Option<NonNull<XPort>>,
+}
+
+// SAFETY: the creating port's callback retains the children until it drains the list.
+unsafe impl Send for XPorts {}
+// SAFETY: the creating port's callback lock protects the list.
+unsafe impl Sync for XPorts {}
+
+static XPORTS_LIST_PRE: OnceLock<SspaPool> = OnceLock::new();
+
+/// Initialize the scheduler-preferred storage for `ErtsXPortsList`.
+// Port of erts/emulator/beam/io.c (init_xports_list_alloc), OTP-29.1.1.
+pub fn init_xports_list_alloc(schedulers: usize) {
+    let prealloc = if cfg!(debug_assertions) {
+        50 / 10 + 10
+    } else {
+        50
+    };
+    let pool = SspaPool::new(std::mem::size_of::<XPort>(), prealloc, schedulers)
+        .expect("erts_init_io initializes the extra port pool");
+    assert!(XPORTS_LIST_PRE.set(pool).is_ok());
+}
+
+// Port of erts/emulator/beam/io.c (xports_list_alloc), OTP-29.1.1.
+fn xports_list_alloc(node: XPort) -> NonNull<XPort> {
+    let scheduler = arinsal_erts_process::erts_get_scheduler_id();
+    let pool = XPORTS_LIST_PRE
+        .get()
+        .expect("erts_init_io initialized the pool");
+    let size = std::mem::size_of::<XPort>();
+    let block = pool.alloc(scheduler - 1).unwrap_or_else(|| {
+        erts_alloc_fnf(ErtsAlcType::XPORTS_LIST, size)
+            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::XPORTS_LIST, size))
+    });
+    let block = block.cast::<XPort>();
+    // SAFETY: This scheduler owns the aligned storage for one XPort.
+    unsafe { block.as_ptr().write(node) };
+    block
+}
+
+// Port of erts/emulator/beam/io.c (xports_list_free), OTP-29.1.1.
+fn xports_list_free(block: NonNull<XPort>) {
+    let ix = arinsal_erts_process::erts_get_scheduler_id() as isize - 1;
+    let pool = XPORTS_LIST_PRE
+        .get()
+        .expect("erts_init_io initialized the pool");
+    if !pool.free(ix, block.cast()) {
+        erts_free(ErtsAlcType::XPORTS_LIST, block.cast());
+    }
+}
+
+impl DriverPort {
+    /// Publish a port from the creator's driver callback, retaining the child's individual
+    /// lock until `erts_port_handle_xports`.
+    ///
+    /// # Safety
+    /// The caller holds the creator's lock, and the child has the same driver as the creator.
+    // Port of erts/emulator/beam/io.c:781 (driver_create_port), OTP-29.1.1.
+    pub unsafe fn publish_created_port(
+        &self,
+        port: &PortRef,
+        publish: impl FnOnce() -> Option<PortRef>,
+    ) -> Option<PortRef> {
+        let guard = port.lock.as_ref().map(|lock| lock.lock());
+        let published = publish()?;
+        if let Some(guard) = guard {
+            // SAFETY: this callback holds the creator's mutex exclusively.
+            let list = unsafe { &mut *self.xports.0.get() };
+            *list = Some(xports_list_alloc(XPort {
+                port: port.clone(),
+                next: list.take(),
+            }));
+            std::mem::forget(guard);
+        }
+        Some(published)
+    }
+
+    // Port of erts/emulator/beam/io.c:867 (erts_port_handle_xports), OTP-29.1.1.
+    pub(crate) fn erts_port_handle_xports(&self) -> i32 {
+        let mut reds = 0;
+        loop {
+            // SAFETY: every callback epilogue owns the creator's mutex.
+            let child = unsafe {
+                let list = &mut *self.xports.0.get();
+                list.take().map(|block| {
+                    let child = block.as_ptr().read();
+                    *list = child.next;
+                    (block, child.port)
+                })
+            };
+            let Some((block, port)) = child else {
+                return reds;
+            };
+            reds += port.erts_port_handle_xports();
+            if port.closing() && port.queue_len() == 0 {
+                port.host.terminate_port(&port);
+                reds += crate::CONTEXT_REDS / 50;
+            }
+            // SAFETY: this child entered xports with its own mutex locked by this thread.
+            unsafe { port.callback_lock().force_unlock() };
+            xports_list_free(block);
+            reds += 1;
+        }
+    }
+}
+
+/// Release the last halting port before flushing the runtime.
+// Port of erts/emulator/beam/io.c:3784 (terminate_port), OTP-29.1.1.
+///
+/// # Safety
+/// The caller owns the port lock and must exit without returning or unwinding to its guard.
+pub unsafe fn release_for_exit(port: &DriverPort) {
+    // SAFETY: The caller owns the lock and will never reach the guard that acquired it.
+    unsafe { port.callback_lock().force_unlock() };
+}
 
 /// `Port *` on a run queue. The port's table reference is retained until task cleanup.
 #[repr(transparent)]

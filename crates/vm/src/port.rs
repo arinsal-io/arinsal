@@ -5,11 +5,10 @@ use crate::proc_create::{MonitorInfo, OriginMonitor};
 use crate::process::Message;
 use crate::{Process, Vm, VmError};
 use arinsal_etf::OwnedTerm;
-use arinsal_sched::{HaltProgress, Pid, RunCtx, Scheduler};
+use arinsal_sched::{Pid, RunCtx, Scheduler};
 use arinsal_term::message::MessageHeapBuilder;
 use arinsal_term::{
-    HeapAlloc, ProcessHeap, Term, TermBuilder, TermKind, VecHeap, copy_term, from_owned,
-    global_atoms, to_owned,
+    HeapAlloc, ProcessHeap, Term, TermBuilder, TermKind, VecHeap, copy_term, global_atoms, to_owned,
 };
 use parking_lot::Mutex;
 use std::ffi::{CStr, OsStr, OsString};
@@ -140,27 +139,7 @@ struct BusyLimits {
 struct PortState {
     bytes_in: u64,
     bytes_out: u64,
-    busy_port: bool,
-    busy_msgq: bool,
-    exit_complete: bool,
-    suspended: Suspended,
     send_closed: bool,
-}
-
-/// Processes suspended on a busy port: none until the port is busy.
-// Boxed on purpose: the pointer is 8 bytes where an empty `Vec` is 24.
-#[allow(clippy::box_collection)]
-#[derive(Default)]
-struct Suspended(Option<Box<Vec<Pid>>>);
-
-impl Suspended {
-    fn push(&mut self, pid: Pid) {
-        self.0.get_or_insert_with(Default::default).push(pid);
-    }
-
-    fn take(&mut self) -> Vec<Pid> {
-        self.0.take().map(|pids| *pids).unwrap_or_default()
-    }
 }
 
 // An `Arc<PortHandle>` (16 bytes of counts plus the handle) should stay within the 640-byte size
@@ -191,7 +170,6 @@ struct HandleCold {
     async_open: Option<(u64, Pid)>,
     /// `port->common.u.alive.reg->name`, shared with the register table entry.
     reg_word: Option<Arc<AtomicU32>>,
-    halt_progress: Option<HaltProgress>,
     /// `erts_prtsd_get(prt, ERTS_PRTSD_DIST_ENTRY)`: the distribution entry this port controls,
     /// set by `setnode/3` and cleared when the port terminates (dist.c:5299, io.c:3917). erts
     /// keeps it in the separately allocated port-specific data, so it lives in the cold part.
@@ -226,15 +204,12 @@ pub(crate) struct PortHandle {
     data: raw::PortDataCell,
     /// `tcp_inet` / `tcp_inet6` port. I/O is owned by `inet_drv`, not a stdio worker.
     /// Dynamically loaded (`erl_ddll`) driver port.
-    driver: Option<arinsal_drv::DriverPort>,
+    driver: arinsal_drv::DriverPort,
     /// State most ports never need, allocated on first use (erts keeps these as null pointers
     /// in the port or its common part).
     cold: Mutex<Option<Box<HandleCold>>>,
     /// Set at exit delivery, before the name is erased.
     reg_closing: AtomicBool,
-    /// The driver's own state (`prt->drv_data`): the tcp or udp socket, or the ram_file data
-    /// from `rfile_start` until `rfile_stop`.
-    drv_data: Mutex<Option<Arc<crate::ram_file_drv::RamPort>>>,
 }
 
 /// Inspect or move the next local port id for `erts_debug` table tests.
@@ -310,12 +285,6 @@ impl PortTable {
         self.list.write()
     }
 
-    /// Shared access that excludes `lock()` holders: a port cannot be inserted or removed
-    /// while it is held.
-    pub(crate) fn read(&self) -> std::sync::LockResult<std::sync::RwLockReadGuard<'_, ()>> {
-        self.list.read()
-    }
-
     fn slot_at(&self, pix: usize) -> Option<&raw::PortSlot> {
         self.slots.get(pix)
     }
@@ -369,11 +338,7 @@ impl PortTable {
     ) -> Option<R> {
         self.lookup_with_unmanaged_refc(id, |handle| {
             let run = || handle.valid_state(invalid_state).then(|| f(handle));
-            if let Some(drv) = handle.drv_port_state() {
-                drv.serialized(run)
-            } else {
-                run()
-            }
+            handle.driver.serialized(run)
         })
         .flatten()
     }
@@ -618,11 +583,10 @@ fn reserve_port_id(runtime: &crate::process::Runtime) -> Result<PortIdReservatio
     let _ports = runtime.ports.lock();
     // Port exhaustion is the `driver_create_port` failure mapped to `system_limit` in
     // erts/emulator/drivers/common/inet_drv.c:11834-11837, OTP-29.1.1.
-    let data = runtime.port_ids.reserve().ok_or_else(|| {
-        VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-            arinsal_term::atoms::SYSTEM_LIMIT,
-        )))
-    })?;
+    let data = runtime
+        .port_ids
+        .reserve()
+        .ok_or(VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
     // erts_ptab_new_element: `id = make_internal_port(data)`; the ring holds only table data.
     let id = Term::port(data).expect("the port id ring yields identifier data");
     Ok(PortIdReservation {
@@ -659,10 +623,8 @@ fn release_port_name(runtime: &crate::process::Runtime, handle: &PortHandle) {
 // driver handle dereferenced, which may complete a pending unload.
 impl Drop for PortHandle {
     fn drop(&mut self) {
-        if let Some(drv_port) = &self.driver
-            && !drv_port.driver().is_native()
-        {
-            crate::ddll::port_freed(&self.scheduler, drv_port.driver());
+        if !self.driver.driver().is_native() {
+            crate::ddll::port_freed(&self.scheduler, self.driver.driver());
         }
     }
 }
@@ -673,14 +635,9 @@ impl PortHandle {
         Some(self.runtime)
     }
 
-    /// The driver port of a port made by a driver (everything but ram_file and spawn ports).
-    pub(crate) fn drv_port(&self) -> Option<arinsal_drv::PortRef> {
-        self.driver.as_ref().map(arinsal_drv::DriverPort::arc)
-    }
-
-    /// The embedded driver state, when this port has one.
-    pub(crate) fn drv_port_state(&self) -> Option<&arinsal_drv::DriverPort> {
-        self.driver.as_ref()
+    /// The driver's fields embedded in `Port`.
+    pub(crate) fn drv_port_state(&self) -> &arinsal_drv::DriverPort {
+        &self.driver
     }
 
     pub(crate) fn owner_pid(&self) -> Pid {
@@ -703,24 +660,10 @@ impl PortHandle {
         state.bytes_out = state.bytes_out.wrapping_add(count as u64);
     }
 
-    /// The ram_file data (`prt->drv_data` of `ram_file_drv`).
-    fn ram_file_data(&self) -> Option<Arc<crate::ram_file_drv::RamPort>> {
-        self.drv_data.lock().clone()
-    }
-
-    fn set_ram_file_data(&self, data: Arc<crate::ram_file_drv::RamPort>) {
-        *self.drv_data.lock() = Some(data);
-    }
-
-    fn take_ram_file_data(&self) -> Option<Arc<crate::ram_file_drv::RamPort>> {
-        self.drv_data.lock().take()
-    }
-
     /// The tcp socket of a `tcp_inet` port (`prt->drv_data`, the one copy kept with the driver
     /// state) until `tcp_inet_stop`.
     pub(crate) fn tcp_driver_data(&self) -> Option<Arc<crate::inet_drv::Sock>> {
         self.driver
-            .as_ref()?
             .native_data::<crate::inet_drv::Sock>()
             .filter(|sock| !sock.stopped())
     }
@@ -806,25 +749,7 @@ impl PortHandle {
     }
 
     fn valid_state(&self, invalid_state: u32) -> bool {
-        self.driver
-            .as_ref()
-            .map_or_else(|| !self.reg_closing(), |drv| drv.valid_state(invalid_state))
-    }
-
-    fn track_halt(&self, progress: HaltProgress) {
-        progress.port_started();
-        let mut cold = self.cold.lock();
-        if self.state.lock().exit_complete {
-            progress.port_finished();
-        } else {
-            cold.get_or_insert_with(Default::default).halt_progress = Some(progress);
-        }
-    }
-
-    fn finish_halt(&self) {
-        if let Some(progress) = self.peek_cold(|cold| cold.halt_progress.take()).flatten() {
-            progress.port_finished();
-        }
+        self.driver.valid_state(invalid_state)
     }
 }
 
@@ -832,9 +757,7 @@ fn atom_dyn(s: &str) -> Term {
     Term::atom(global_atoms().intern(s).expect("built-in atom"))
 }
 fn badarg() -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-        arinsal_term::atoms::BADARG,
-    )))
+    VmError::Freason(arinsal_term::exc::EXC_BADARG)
 }
 fn list(t: Term) -> Option<Vec<Term>> {
     let mut out = Vec::new();
@@ -1110,6 +1033,7 @@ fn iodata(t: Term) -> Option<Vec<u8>> {
     })?;
     Some(out)
 }
+
 fn tuple(t: Term) -> Option<Vec<Term>> {
     // SAFETY: The borrowed tuple is collected while the caller heap remains live.
     unsafe { t.tuple_ref() }.map(|v| v.iter().collect())
@@ -1304,15 +1228,6 @@ fn options(t: Term) -> Option<PortOptions> {
     }
     Some(opts)
 }
-fn term_data(heap: &mut ProcessHeap, bytes: &[u8], binary: bool) -> Result<Term, VmError> {
-    let mut b = TermBuilder::new(heap);
-    if binary {
-        b.binary(bytes)
-    } else {
-        b.list_from_iter(bytes.iter().map(|x| Term::small(*x as i64).unwrap()))
-    }
-    .map_err(|e| VmError::Unsupported(format!("port data allocation: {e:?}")))
-}
 // Port of erts/emulator/beam/io.c (deliver_port_data), OTP-29.1.1.
 fn publish(scheduler: &Scheduler<Process>, owner: Pid, port: Term, msg: Term) {
     let Ok(envelope) = Message::copy_from(msg) else {
@@ -1320,73 +1235,6 @@ fn publish(scheduler: &Scheduler<Process>, owner: Pid, port: Term, msg: Term) {
     };
     let _ = scheduler.send(port, owner, envelope);
 }
-fn output_message(
-    scheduler: &Scheduler<Process>,
-    owner: Pid,
-    port: Term,
-    bytes: &[u8],
-    binary: bool,
-    trace_scope: &PortHandle,
-) {
-    let mut heap = ProcessHeap::with_words(output_heap_words(bytes.len(), binary, 24));
-    let Ok(data) = term_data(&mut heap, bytes, binary) else {
-        return;
-    };
-    let data = TermBuilder::new(&mut heap).tuple(&[Term::atom(arinsal_term::atoms::DATA), data]);
-    let Ok(data) = data else { return };
-    let Ok(msg) = TermBuilder::new(&mut heap).tuple(&[port, data]) else {
-        return;
-    };
-    trace_port_send(scheduler, trace_scope, owner, msg, true);
-    publish(scheduler, owner, port, msg);
-}
-
-// Port of erts/emulator/drivers/common/ram_file_drv.c:217-229 (driver_output2 replies).
-pub(crate) fn static_driver_output(handle: &PortHandle, bytes: &[u8]) {
-    handle.add_bytes_in(bytes.len());
-    output_message(
-        &handle.scheduler,
-        handle.owner_pid(),
-        handle.id,
-        bytes,
-        false,
-        handle,
-    );
-}
-
-// Port of erts/emulator/drivers/common/ram_file_drv.c:465-470, :479-484 and :506-510.
-pub(crate) fn static_driver_output_binary(
-    handle: &PortHandle,
-    header: &[u8],
-    bytes: &[u8],
-    binary: bool,
-) {
-    if !binary {
-        let mut reply = Vec::with_capacity(header.len() + bytes.len());
-        reply.extend_from_slice(header);
-        reply.extend_from_slice(bytes);
-        static_driver_output(handle, &reply);
-        return;
-    }
-    handle.add_bytes_in(header.len() + bytes.len());
-    let port = handle.id;
-    let mut heap =
-        ProcessHeap::with_words(output_heap_words(header.len() + bytes.len(), false, 32));
-    let build = |heap: &mut ProcessHeap| -> Result<Term, arinsal_term::TermError> {
-        let mut data = TermBuilder::new(heap).binary(bytes)?;
-        for byte in header.iter().rev() {
-            data = TermBuilder::new(heap).cons(Term::small(i64::from(*byte)).unwrap(), data);
-        }
-        let message =
-            TermBuilder::new(heap).tuple(&[Term::atom(arinsal_term::atoms::DATA), data])?;
-        TermBuilder::new(heap).tuple(&[port, message])
-    };
-    if let Ok(message) = build(&mut heap) {
-        trace_port_send(&handle.scheduler, handle, handle.owner_pid(), message, true);
-        publish(&handle.scheduler, handle.owner_pid(), port, message);
-    }
-}
-
 fn output_heap_words(byte_len: usize, binary: bool, overhead: usize) -> usize {
     if binary {
         byte_len / 4 + overhead
@@ -1548,9 +1396,6 @@ pub(crate) fn start(
                 handle.reference();
             }
             drop(list);
-            if Arc::ptr_eq(&driver, &arinsal_drv::Driver::ram_file_entry()) {
-                return start_ram_file(process, ctx, name, binary);
-            }
             return start_dyn_driver(
                 process,
                 ctx,
@@ -1696,26 +1541,6 @@ pub(crate) fn start(
     )
 }
 
-// Port of erts/emulator/drivers/common/ram_file_drv.c (ram_file_start), OTP-29.1.1.
-fn start_ram_file(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    name: String,
-    binary: bool,
-) -> Result<Term, VmError> {
-    let runtime = process.runtime;
-    let scheduler = runtime.scheduler_arc()?;
-    let reservation = reserve_port_id(runtime)?;
-    let port_id = reservation.id();
-    let handle = make_driver_handle(port_id, ctx.pid(), name, false, scheduler, runtime, None)?;
-    runtime.ports.insert(Arc::clone(&handle));
-    link_opener(process, port_id);
-    crate::trace::port_opened(runtime, port_id);
-    reservation.commit();
-    handle.set_ram_file_data(crate::ram_file_drv::start(binary));
-    Ok(port_id)
-}
-
 /// `open_port` options that become driver port state flags.
 struct DriverIoFlags {
     /// `{busy_limits_msgq, {Low, High}}`, `None` when disabled.
@@ -1778,11 +1603,11 @@ pub(crate) fn open_sys_driver_port(
         parallelism,
         Arc::clone(scheduler),
         runtime,
-        Some((driver, runtime)),
+        driver,
     )?;
     // erl_bif_port.c links the opener of open_port; erts_open_driver itself links nobody.
     *handle.links.lock() = crate::proc_create::LinkTree::default();
-    let drv_port = handle.drv_port().expect("driver state embedded");
+    let drv_port = handle.driver.arc();
     drv_port.init_run_queue(scheduler.current_run_queue());
     drv_port.set_parallelism(parallelism);
     start(&drv_port)?;
@@ -1826,13 +1651,13 @@ fn open_driver_port(
         io.parallelism,
         Arc::clone(scheduler),
         runtime,
-        Some((Arc::clone(&driver), runtime)),
+        Arc::clone(&driver),
     )
     .inspect_err(|_| {
         crate::ddll::port_closed(&driver);
         crate::ddll::port_freed(scheduler, &driver);
     })?;
-    let drv_port = handle.drv_port().expect("driver state embedded");
+    let drv_port = handle.driver.arc();
     drv_port.init_run_queue(scheduler.current_run_queue());
     // Port of io.c:318 and io.c:683: drivers without ERL_DRV_FLAG_NO_BUSY_MSGQ have a busy
     // port_id message queue; open_port limits are set before `start`.
@@ -1850,7 +1675,7 @@ fn open_driver_port(
             start.attach(&handle, &drv_port);
         } else if driver.name_bytes() == b"udp_inet" {
             crate::inet_udp::attach(&handle, &drv_port);
-        } else {
+        } else if matches!(driver.name_bytes(), b"tcp_inet" | b"tcp_inet6") {
             crate::inet_drv::attach(runtime, &handle, &drv_port);
         }
     }
@@ -1951,7 +1776,7 @@ impl DrvHost {
 impl arinsal_drv::PortHost for DrvHost {
     // Port of erts/emulator/beam/erl_port_task.c (erts_port_task_execute), OTP-29.1.1.
     fn dist_command(&self, port: &arinsal_drv::DriverPort, initial_reds: i32) -> i32 {
-        crate::dist::dist_cmd(self.runtime, port.id(), initial_reds)
+        crate::dist::dist_cmd(self.runtime, raw::port_handle(port), initial_reds)
     }
 
     // Port of erts/emulator/beam/erl_trace.c:2299-2324 (trace_sched_ports_where), OTP-29.1.1.
@@ -2049,20 +1874,21 @@ impl arinsal_drv::PortHost for DrvHost {
         }
     }
 
+    // Port of erts/emulator/beam/io.c:7191 (driver_failure_term), OTP-29.1.1.
     fn exit(&self, port: &arinsal_drv::DriverPort, reason: arinsal_drv::ExitReason) {
-        let runtime = self.runtime;
         let reason = match reason {
             arinsal_drv::ExitReason::Normal => Term::atom(arinsal_term::atoms::NORMAL),
             arinsal_drv::ExitReason::Code(code) => Term::small(i64::from(code))
                 .unwrap_or_else(|| Term::atom(arinsal_term::atoms::NORMAL)),
             arinsal_drv::ExitReason::Atom(name) => atom_dyn(&name),
         };
-        driver_port_exit(runtime, port.id(), reason);
+        let handle = raw::port_handle(port);
+        erts_deliver_port_exit(handle, handle.id, reason, false, false);
     }
 
     // Port of erts/emulator/beam/io.c:3792 (erts_terminate_port), OTP-29.1.1.
-    fn terminate_port(&self, _port: &arinsal_drv::DriverPort) {
-        terminate_port(&self.handle().expect("the driver callback holds the port"));
+    fn terminate_port(&self, port: &arinsal_drv::DriverPort) {
+        terminate_port(raw::port_handle(port));
     }
 
     fn unlink_connected(&self, _port: &arinsal_drv::DriverPort) {
@@ -2222,7 +2048,6 @@ impl arinsal_drv::PortHost for DrvHost {
         let Some(handle) = self.handle() else {
             return;
         };
-        handle.state.lock().busy_port = on;
         // Processes suspended on distribution ports are normally queued on the dist entry.
         if !on && handle.dist_entry().is_some() {
             crate::dist::erts_dist_port_not_busy(self.runtime, port.id());
@@ -2380,26 +2205,28 @@ impl arinsal_drv::PortHost for DrvHost {
             })
             .ok()?;
         let port_id = reservation.id();
+        let parallelism = creator.sched_flags() & arinsal_drv::port_task::PTS_FLG_PARALLELISM != 0;
         let handle = make_driver_handle(
             port_id,
             owner,
             name.to_owned(),
-            false,
+            parallelism,
             Arc::clone(scheduler),
             runtime,
-            Some((Arc::clone(&driver), runtime)),
+            Arc::clone(&driver),
         )
         .inspect_err(|_| {
             crate::ddll::port_closed(&driver);
             crate::ddll::port_freed(scheduler, &driver);
         })
         .ok()?;
-        let drv_port = handle.drv_port().expect("driver state embedded");
-        drv_port.serialized(|| {
+        let drv_port = handle.driver.arc();
+        raw::publish_created_port(creator, &drv_port, || {
             drv_port.init_run_queue(scheduler.current_run_queue());
-            drv_port.adopt(drv_data);
+            drv_port.set_parallelism(parallelism);
             runtime.ports.insert(Arc::clone(&handle));
             reservation.commit();
+            drv_port.adopt(drv_data);
             // io.c (driver_create_port): a failed link still releases the port's
             // driver reference through the normal erts_port_free path.
             if scheduler
@@ -2484,7 +2311,7 @@ pub(crate) fn erts_init_io() {
     arinsal_drv::io::init_static_drivers([
         crate::inet_drv::driver(),
         crate::inet_udp::driver(),
-        arinsal_drv::Driver::ram_file_entry(),
+        crate::ram_file_drv::driver(),
     ]);
     arinsal_drv::check_io::erts_init_check_io(
         arinsal_args::active_emulator_flags()
@@ -2511,21 +2338,6 @@ pub(crate) fn install_hooks() {
         arinsal_drv::set_system_hooks(Arc::new(VmHooks {
             offset: OnceLock::new(),
         }));
-    });
-}
-
-/// A driver that fails (`driver_failure*`, `driver_exit`): the port exits with `reason`
-/// from itself.
-// Port of erts/emulator/beam/io.c (driver_failure_term → erts_deliver_port_exit(prt,
-// prt->common.id, reason, 0, 0)), OTP-29.1.1.
-pub(crate) fn driver_port_exit(runtime: &crate::process::Runtime, id: Term, reason: Term) {
-    runtime.ports.lookup_raw(id, |handle| {
-        let deliver = || erts_deliver_port_exit(handle, handle.owner_pid(), reason, false, false);
-        if let Some(drv) = handle.drv_port_state() {
-            drv.serialized(deliver);
-        } else {
-            deliver();
-        }
     });
 }
 
@@ -2587,10 +2399,10 @@ pub(crate) fn alloc_inet_port(
         false,
         Arc::clone(scheduler),
         runtime,
-        Some((driver, runtime)),
+        driver,
     )
     .map_err(|_| InetPortAllocError::NoMemory)?;
-    let drv_port = handle.drv_port().expect("driver state embedded");
+    let drv_port = handle.driver.arc();
     drv_port.init_run_queue(scheduler.current_run_queue());
     attach(&handle, &drv_port);
     runtime.ports.insert(Arc::clone(&handle));
@@ -2730,7 +2542,7 @@ pub(crate) fn duplicate_fd(fd: RawFd) -> std::io::Result<OwnedFd> {
 
 impl arinsal_drv::PortOwner for PortHandle {
     fn driver_port(&self) -> &arinsal_drv::DriverPort {
-        self.driver.as_ref().expect("a PortOwner has driver state")
+        &self.driver
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -2748,7 +2560,7 @@ fn make_driver_handle(
     parallelism: bool,
     scheduler: Arc<Scheduler<Process>>,
     runtime: &'static crate::process::Runtime,
-    driver: Option<(Arc<arinsal_drv::Driver>, &'static crate::process::Runtime)>,
+    driver: Arc<arinsal_drv::Driver>,
 ) -> Result<Arc<PortHandle>, VmError> {
     let handle = Arc::new_cyclic(|me: &std::sync::Weak<PortHandle>| PortHandle {
         id,
@@ -2767,10 +2579,6 @@ fn make_driver_handle(
         state: Mutex::new(PortState {
             bytes_in: 0,
             bytes_out: 0,
-            busy_port: false,
-            busy_msgq: false,
-            exit_complete: false,
-            suspended: Suspended::default(),
             send_closed: false,
         }),
         scheduler,
@@ -2778,7 +2586,7 @@ fn make_driver_handle(
         tracee: Mutex::new(crate::trace::TracerRefs::default()),
         trace_flags: std::sync::atomic::AtomicU32::new(0),
         data: raw::PortDataCell::new(PORT_DATA_UNDEFINED),
-        driver: driver.map(|(driver, runtime)| {
+        driver: {
             let owner_ref: std::sync::Weak<dyn arinsal_drv::PortOwner> = me.clone();
             let port = arinsal_drv::DriverPort::new(
                 driver,
@@ -2793,10 +2601,9 @@ fn make_driver_handle(
                 port.force_schedule_port_ops();
             }
             port
-        }),
+        },
         cold: Mutex::new(None),
         reg_closing: AtomicBool::new(false),
-        drv_data: Mutex::new(None),
     });
     Ok(handle)
 }
@@ -2855,16 +2662,6 @@ fn start_fd(
         },
         Some(crate::spawn_drv::SysStart::Fd(start)),
     )
-}
-
-fn wake_suspended(scheduler: &Scheduler<Process>, pids: Vec<Pid>) {
-    for pid in pids {
-        // A busy-port sender owns one internal suspend until the port falls below its low
-        // watermark. The port task releases it before making the retried send runnable.
-        let _ = scheduler.signal(pid, pid, arinsal_sched::Signal::SuspendResume);
-        // Wakes a waiting process without entering its mailbox.
-        let _ = scheduler.wake(pid);
-    }
 }
 
 /// Port of erts/emulator/beam/io.c:1203 (erts_schedule_proc2port_signal, the caller side of a
@@ -2997,23 +2794,33 @@ struct PortDataBlock {
 }
 
 // Port of erts/emulator/beam/erl_bif_port.c:734 (port_get_data_1), OTP-29.1.1.
-pub(crate) fn port_get_data(process: &mut Process, port: Term) -> Result<Term, VmError> {
-    let id = port_id(process, port).ok_or_else(badarg)?;
+pub(crate) fn port_get_data(process: &mut Process, port: Term) -> Term {
+    let Some(id) = port_id(process, port) else {
+        process.heap.abi.exc.freason = arinsal_term::exc::EXC_BADARG;
+        return Term::NON_VALUE;
+    };
     let runtime = process.runtime;
     let heap = &mut process.heap;
-    runtime
+    let value = runtime
         .ports
         .lookup(id, arinsal_drv::SFLGS_INVALID_LOOKUP, |handle| {
             let mut heap = arinsal_term::ProcessHeapHandle(heap);
-            handle.data.copy_term(&mut heap).map_err(|_| badarg())
+            handle.data.copy_term(&mut heap).ok()
         })
-        .ok_or_else(badarg)?
+        .flatten();
+    value.unwrap_or_else(|| {
+        process.heap.abi.exc.freason = arinsal_term::exc::EXC_BADARG;
+        Term::NON_VALUE
+    })
 }
 
 // Port of erts/emulator/beam/erl_bif_port.c:687 (port_set_data_2), OTP-29.1.1.
-pub(crate) fn port_set_data(process: &Process, port: Term, data: Term) -> Result<Term, VmError> {
-    let id = port_id(process, port).ok_or_else(badarg)?;
-    process
+pub(crate) fn port_set_data(process: &mut Process, port: Term, data: Term) -> Term {
+    let Some(id) = port_id(process, port) else {
+        process.heap.abi.exc.freason = arinsal_term::exc::EXC_BADARG;
+        return Term::NON_VALUE;
+    };
+    let value = process
         .runtime
         .ports
         .lookup(id, arinsal_drv::SFLGS_INVALID_LOOKUP, |handle| {
@@ -3021,17 +2828,21 @@ pub(crate) fn port_set_data(process: &Process, port: Term, data: Term) -> Result
                 word
             } else {
                 let size = arinsal_term::size_object(data);
-                raw::new_data_word(data, size).map_err(|_| badarg())?
+                raw::new_data_word(data, size).ok()?
             };
             let old_data = handle.data.swap(new_data);
             if old_data == 0 {
                 raw::retire_data(handle.data.swap(0), &handle.scheduler);
-                return Err(badarg());
+                return None;
             }
             raw::retire_data(old_data, &handle.scheduler);
-            Ok(Term::atom(arinsal_term::atoms::TRUE))
+            Some(Term::atom(arinsal_term::atoms::TRUE))
         })
-        .ok_or_else(badarg)?
+        .flatten();
+    value.unwrap_or_else(|| {
+        process.heap.abi.exc.freason = arinsal_term::exc::EXC_BADARG;
+        Term::NON_VALUE
+    })
 }
 
 // Port of erts/emulator/beam/erl_bif_port.c:322 (erts_internal_port_control_3), OTP-29.1.1.
@@ -3051,11 +2862,8 @@ pub(crate) fn port_control(
     runtime
         .ports
         .lookup_raw(id, |handle| {
-            handle
-                .drv_port_state()
-                .map(|drv_port| driver_control(process, caller, drv_port, op, data))
+            driver_control(process, caller, &handle.driver, op, data)
         })
-        .flatten()
         .unwrap_or(Ok(Term::atom(arinsal_term::atoms::BADARG)))
 }
 
@@ -3075,7 +2883,7 @@ pub(crate) fn port_call(
         .ports
         .lookup_raw(id, |handle| {
             let op = op.as_small().and_then(|n| u32::try_from(n).ok())?;
-            let drv = handle.drv_port_state()?;
+            let drv = handle.drv_port_state();
             Some(drv_sig::call(process, ctx, handle, drv, op, data))
         })
         .flatten();
@@ -3170,10 +2978,7 @@ pub(crate) fn port_command(
         if force {
             // tcp_inet sets ERL_DRV_FLAG_SOFT_BUSY (inet_drv.c driver flags).
             // spawn/fd drivers do not, so `force` is `notsup` there.
-            let soft_busy = handle
-                .driver
-                .as_ref()
-                .is_some_and(|d| d.driver().flags() & ERL_DRV_FLAG_SOFT_BUSY != 0);
+            let soft_busy = handle.driver.driver().flags() & ERL_DRV_FLAG_SOFT_BUSY != 0;
             if !soft_busy {
                 return crate::natives::erl_bif_port::after_port_return(
                     process,
@@ -3185,7 +2990,8 @@ pub(crate) fn port_command(
                 );
             }
         }
-        let retval = if let Some(drv_port) = handle.drv_port_state() {
+        let retval = {
+            let drv_port = &handle.driver;
             // Port of erts/emulator/beam/erl_bif_port.c:168 (erts_internal_port_command_3).
             let flags = drv_sig::OutputFlags {
                 bang: false,
@@ -3226,28 +3032,6 @@ pub(crate) fn port_command(
                     }
                 }
             }
-        } else {
-            // Every other port is a driver port; ram_file_drv is the one port without a driver
-            // record.
-            Ok(
-                if let (Some(framed), Some(ram_file)) = (iodata(data), handle.ram_file_data()) {
-                    let bytes_out = framed.len();
-                    if !handle.is_alive() {
-                        Term::atom(arinsal_term::atoms::BADARG)
-                    } else {
-                        trace_command_received_data(process, ctx.pid(), id, data, &framed);
-                        match crate::ram_file_drv::command(&ram_file, handle, &framed) {
-                            Ok(()) => {
-                                handle.add_bytes_out(bytes_out);
-                                Term::atom(arinsal_term::atoms::TRUE)
-                            }
-                            Err(()) => Term::atom(arinsal_term::atoms::BADARG),
-                        }
-                    }
-                } else {
-                    Term::atom(arinsal_term::atoms::BADARG)
-                },
-            )
         };
         let retval = retval?;
         crate::natives::erl_bif_port::after_port_return(
@@ -3302,41 +3086,6 @@ fn trace_command_received(
             return;
         };
         binary
-    };
-    let Ok(command) =
-        TermBuilder::new(&mut heap).tuple(&[Term::atom(arinsal_term::atoms::COMMAND), data])
-    else {
-        return;
-    };
-    let Ok(event) = TermBuilder::new(&mut heap).tuple(&[caller, command]) else {
-        return;
-    };
-    crate::trace::emit_port_event(runtime, id, crate::trace::RECEIVE, "receive", &[event]);
-}
-
-fn trace_command_received_data(process: &Process, caller: Pid, id: Term, data: Term, bytes: &[u8]) {
-    let runtime = process.runtime;
-    if !crate::trace::port_trace_enabled(runtime, id, crate::trace::RECEIVE) {
-        return;
-    }
-    let Some(caller) = caller.to_term() else {
-        return;
-    };
-    let mut heap = VecHeap::new();
-    let binary_list = to_owned(data).ok().is_some_and(|owned| {
-        matches!(&owned, arinsal_etf::OwnedTerm::List { elems, tail }
-            if **tail == arinsal_etf::OwnedTerm::Nil
-                && !elems.is_empty()
-                && elems.iter().all(|item| matches!(item, arinsal_etf::OwnedTerm::Binary(_)))
-        )
-    });
-    let data = if binary_list {
-        copy_term(data, &mut heap)
-    } else {
-        TermBuilder::new(&mut heap).binary(bytes)
-    };
-    let (Ok(caller), Ok(data)) = (copy_term(caller, &mut heap), data) else {
-        return;
     };
     let Ok(command) =
         TermBuilder::new(&mut heap).tuple(&[Term::atom(arinsal_term::atoms::COMMAND), data])
@@ -3414,12 +3163,7 @@ fn kill_port(handle: &PortHandle) {
         runtime.ports.remove_locked(handle);
         runtime.port_ids.release(internal_port_data(handle.id));
     }
-    if let Some(drv) = handle.drv_port_state() {
-        handle.scheduler.free_port(drv);
-    } else {
-        raw::schedule_release_port(handle);
-    }
-    handle.state.lock().exit_complete = true;
+    handle.scheduler.free_port(&handle.driver);
 }
 
 // Port of erts/emulator/beam/io.c:3698 (terminate_port), OTP-29.1.1.
@@ -3430,27 +3174,19 @@ fn terminate_port(handle: &PortHandle) {
     };
     let connected = handle.owner_pid();
     let closed = Term::atom(arinsal_term::atoms::CLOSED);
-    let drv = handle.drv_port_state();
-    if let Some(drv) = drv {
-        drv.stop();
-    } else {
-        handle.take_ram_file_data();
-    }
+    let drv = &handle.driver;
+    drv.stop();
     if send_closed {
         trace_port_send(&handle.scheduler, handle, connected, closed, true);
     }
-    if let Some(drv) = drv {
-        if !drv.driver().is_native() {
-            crate::ddll::port_closed(drv.driver());
-        }
-        drv.cleanup_io();
+    if !drv.driver().is_native() {
+        crate::ddll::port_closed(drv.driver());
     }
+    drv.cleanup_io();
     raw::retire_data(handle.data.swap(0), &handle.scheduler);
     kill_port(handle);
-    if let Some(drv) = drv {
-        drv.finish_halt();
-    } else {
-        handle.finish_halt();
+    if drv.is_halting() && arinsal_drv::halt::port_finished() {
+        raw::release_and_flush_exit(drv);
     }
     if send_closed {
         deliver_result(
@@ -3468,7 +3204,7 @@ fn terminate_port(handle: &PortHandle) {
 // Port of erts/emulator/beam/io.c:3841 (erts_deliver_port_exit), OTP-29.1.1.
 pub(crate) fn erts_deliver_port_exit(
     handle: &PortHandle,
-    from: Pid,
+    from: Term,
     reason: Term,
     send_closed: bool,
     drop_normal: bool,
@@ -3480,24 +3216,16 @@ pub(crate) fn erts_deliver_port_exit(
     } else {
         reason
     };
-    // `from` is a process here; a port exiting itself passes its connected process.
     if !handle.is_alive()
         || (drop_normal
             && reason == Term::atom(arinsal_term::atoms::NORMAL)
-            && handle.owner_pid() != from)
+            && Term::from(handle.owner_pid()) != from
+            && id != from)
     {
         return false;
     }
-    let drv = handle.drv_port_state();
-    if let Some(drv) = drv {
-        drv.enter_exiting_state();
-    } else {
-        // The in-tree ram_file port uses the table lock for link and monitor updates.
-        let _ports = runtime.ports.lock().unwrap();
-        if handle.reg_closing.swap(true, Ordering::AcqRel) {
-            return false;
-        }
-    }
+    let drv = &handle.driver;
+    drv.enter_exiting_state();
     handle.state.lock().send_closed = send_closed;
     crate::trace::emit_port_event_scoped(
         handle,
@@ -3508,16 +3236,7 @@ pub(crate) fn erts_deliver_port_exit(
     );
     // io.c:3887: set_busy_port(prt, 0) resumes the processes suspended on the busy port before
     // the port is flushed; a port that stays CLOSING with queued data must not keep them.
-    if let Some(drv) = drv {
-        drv.set_busy_port(false);
-    }
-    let waiters = {
-        let mut state = handle.state.lock();
-        state.busy_port = false;
-        state.busy_msgq = false;
-        state.suspended.take()
-    };
-    wake_suspended(&handle.scheduler, waiters);
+    drv.set_busy_port(false);
     // io.c:3894: detach all three containers before sending exit signals.
     let links = handle.links.lock().drain();
     let monitors = handle.monitors.lock().drain();
@@ -3532,50 +3251,12 @@ pub(crate) fn erts_deliver_port_exit(
         );
     }
     notify_links_monitors(handle, modified_reason, links, monitors, lt_monitors);
-    if reason != Term::atom(arinsal_term::atoms::KILL)
-        && let Some(drv) = drv
-        && drv.queue_size() != 0
-    {
+    if reason != Term::atom(arinsal_term::atoms::KILL) && drv.queue_size() != 0 {
         drv.flush_port();
     } else {
         terminate_port(handle);
     }
     true
-}
-
-fn close(process: &Process, term: Term) -> Result<Term, VmError> {
-    close_inner(process, term, true)
-}
-
-fn close_inner(process: &Process, term: Term, trace_receive: bool) -> Result<Term, VmError> {
-    let sender = process.self_pid().ok_or_else(badarg)?;
-    let runtime = process.runtime;
-    let id = port_id(process, term).ok_or_else(badarg)?;
-    if trace_receive && let Some(caller) = sender.to_term() {
-        let mut heap = VecHeap::new();
-        if let Ok(event) =
-            TermBuilder::new(&mut heap).tuple(&[caller, Term::atom(arinsal_term::atoms::CLOSE)])
-        {
-            crate::trace::emit_port_event(runtime, id, crate::trace::RECEIVE, "receive", &[event]);
-        }
-    }
-    if runtime
-        .ports
-        .lookup_raw(id, |handle| {
-            erts_deliver_port_exit(
-                handle,
-                sender,
-                Term::atom(arinsal_term::atoms::NORMAL),
-                false,
-                false,
-            )
-        })
-        .unwrap_or(false)
-    {
-        Ok(Term::atom(arinsal_term::atoms::TRUE))
-    } else {
-        Err(badarg())
-    }
 }
 
 // Port of erts/emulator/beam/erl_bif_port.c:233 (erts_internal_port_close_1), OTP-29.1.1.
@@ -3587,37 +3268,30 @@ pub(crate) fn port_close(
 ) -> Result<Term, VmError> {
     let runtime = process.runtime;
     let result = port_id(process, port).and_then(|id| {
-        runtime
-            .ports
-            .lookup_raw(id, |handle| {
-                let drv = handle.drv_port_state()?;
-                // The `{Caller, close}` receive trace is emitted when the exit signal executes
-                // (drv_sig::exit, io.c:2196 call_deliver_port_exit).
-                let normal = OwnedTerm::Atom("normal".into());
-                Some(
-                    match drv_sig::exit(
-                        process, ctx, caller, handle, drv, false, caller, normal, true,
-                    ) {
-                        Ok(PortOp::Scheduled(Some(reference))) => {
-                            Ok(drv_sig::reference_term(process, reference))
-                        }
-                        Ok(PortOp::Done) => Ok(Term::atom(arinsal_term::atoms::TRUE)),
-                        // The light BIF has no scheduler context to schedule the signal with.
-                        Err(error @ VmError::Unsupported(_)) => Err(error),
-                        // erl_bif_port.c:405: a dropped close answers `badarg`.
-                        Ok(PortOp::Dropped | PortOp::Badarg) => {
-                            Ok(Term::atom(arinsal_term::atoms::BADARG))
-                        }
-                        Ok(_) => {
-                            unreachable!("port exit cannot be busy or schedule without a reference")
-                        }
-                        Err(error) => Err(error),
-                    },
-                )
-            })
-            .flatten()
+        runtime.ports.lookup_raw(id, |handle| {
+            let drv = &handle.driver;
+            // The `{Caller, close}` receive trace is emitted when the exit signal executes
+            // (drv_sig::exit, io.c:2196 call_deliver_port_exit).
+            let normal = OwnedTerm::Atom("normal".into());
+            match drv_sig::exit(
+                process, ctx, caller, handle, drv, false, caller, normal, true,
+            ) {
+                Ok(PortOp::Scheduled(Some(reference))) => {
+                    Ok(drv_sig::reference_term(process, reference))
+                }
+                Ok(PortOp::Done) => Ok(Term::atom(arinsal_term::atoms::TRUE)),
+                // The light BIF has no scheduler context to schedule the signal with.
+                Err(error @ VmError::Unsupported(_)) => Err(error),
+                // erl_bif_port.c:405: a dropped close answers `badarg`.
+                Ok(PortOp::Dropped | PortOp::Badarg) => Ok(Term::atom(arinsal_term::atoms::BADARG)),
+                Ok(_) => {
+                    unreachable!("port exit cannot be busy or schedule without a reference")
+                }
+                Err(error) => Err(error),
+            }
+        })
     });
-    result.unwrap_or_else(|| close(process, port))
+    result.unwrap_or(Ok(Term::atom(arinsal_term::atoms::BADARG)))
 }
 
 /// Apply an exit signal to a port and deliver its reason to linked processes.
@@ -3627,47 +3301,22 @@ pub(crate) fn exit_port(process: &mut Process, port: Term, reason: Term) -> Resu
     let runtime = process.runtime;
     erts_port_lookup(runtime, id, |handle| {
         let caller = process.self_pid().ok_or_else(badarg)?;
-        if let Some(drv) = handle.drv_port_state() {
-            let reason = to_owned(reason).map_err(|_| badarg())?;
-            // An exit signal to a port that is gone is dropped (bif.c:1794).
-            let _ = drv_sig::exit(
-                process, None, caller, handle, drv, false, caller, reason, false,
-            );
-        } else {
-            erts_deliver_port_exit(handle, caller, reason, false, false);
-        }
+        let reason = to_owned(reason).map_err(|_| badarg())?;
+        // An exit signal to a port that is gone is dropped (bif.c:1794).
+        let _ = drv_sig::exit(
+            process,
+            None,
+            caller,
+            handle,
+            &handle.driver,
+            false,
+            caller,
+            reason,
+            false,
+        );
         Ok(())
     })
     .unwrap_or(Ok(()))
-}
-
-/// Reap every live port during an orderly halt, leaving `heart_port` alive.
-///
-/// Port of erts/emulator/beam/erl_process.c:2537-2581 (`handle_reap_ports`), OTP-29.1.1.
-pub(crate) fn halt_reap_ports(runtime: &'static crate::process::Runtime, progress: HaltProgress) {
-    let heart = global_atoms().intern("heart_port").ok();
-    runtime.ports.for_each(|handle| {
-        if heart.is_some() && handle.registered_atom() == heart {
-            return;
-        }
-        // A driver port's halt flag and count live on the port; its terminate_port ends them
-        // (io.c:3782), so a port left flushing keeps the halt waiting.
-        if let Some(drv_port) = handle.driver.as_ref() {
-            if !drv_port.set_halt(&progress) {
-                return;
-            }
-            drv_sig::exit_for_halt(handle, handle.owner_pid(), OwnedTerm::Atom("killed".into()));
-            return;
-        }
-        handle.track_halt(progress.clone());
-        erts_deliver_port_exit(
-            handle,
-            handle.owner_pid(),
-            Term::atom(arinsal_term::atoms::KILLED),
-            false,
-            true,
-        );
-    });
 }
 
 pub(crate) fn connect(
@@ -3683,19 +3332,13 @@ pub(crate) fn connect(
     runtime
         .ports
         .lookup_raw(id, |handle| {
-            if let Some(drv) = handle.drv_port_state() {
-                return match drv_sig::connect(process, ctx, handle, drv, false, from, to, true) {
-                    PortOp::Done => Ok(Term::atom(arinsal_term::atoms::TRUE)),
-                    PortOp::Scheduled(Some(reference)) => {
-                        Ok(drv_sig::reference_term(process, reference))
-                    }
-                    _ => Err(badarg()),
-                };
-            }
-            if set_port_connected(handle, false, from, to) {
-                Ok(Term::atom(arinsal_term::atoms::TRUE))
-            } else {
-                Err(badarg())
+            let drv = handle.drv_port_state();
+            match drv_sig::connect(process, ctx, handle, drv, false, from, to, true) {
+                PortOp::Done => Ok(Term::atom(arinsal_term::atoms::TRUE)),
+                PortOp::Scheduled(Some(reference)) => {
+                    Ok(drv_sig::reference_term(process, reference))
+                }
+                _ => Err(badarg()),
             }
         })
         .ok_or_else(badarg)?
@@ -3767,13 +3410,8 @@ pub(crate) fn owner_exit(
     // the port's connected process (erts_deliver_port_exit with `drop_normal`).
     for &id in port_links {
         runtime.ports.lookup(id, arinsal_drv::SFLGS_DEAD, |handle| {
-            if let Some(drv) = handle.drv_port_state() {
-                let exit_reason =
-                    to_owned(reason).unwrap_or_else(|_| OwnedTerm::Atom("normal".into()));
-                drv_sig::exit_for_process_termination(drv, owner, exit_reason);
-            } else if handle.links.lock().remove(owner.into()).is_some() {
-                erts_deliver_port_exit(handle, owner, reason, false, true);
-            }
+            let exit_reason = to_owned(reason).unwrap_or_else(|_| OwnedTerm::Atom("normal".into()));
+            drv_sig::exit_for_process_termination(&handle.driver, owner, exit_reason);
         });
     }
 }
@@ -3792,14 +3430,13 @@ pub(crate) fn fire_port_monitor(
     runtime
         .ports
         .id2port_sflgs(port, arinsal_drv::SFLGS_INVALID_LOOKUP, |handle| {
-            let Some(drv_port) = handle.driver.as_ref() else {
-                return;
-            };
             if handle.monitors.lock().remove(monitor).is_some() {
                 let words = monitor
                     .local_ref_numbers()
                     .expect("driver monitor reference");
-                drv_port.process_exit(arinsal_sched::unique::ordinary_ref_key(words));
+                handle
+                    .driver
+                    .process_exit(arinsal_sched::unique::ordinary_ref_key(words));
             }
         });
     ctx.erts_proc_lock_main();
@@ -3818,36 +3455,12 @@ fn link_opener(process: &mut Process, id: Term) {
 ///
 /// Port of erts/emulator/beam/bif.c (link_1 for a port): the calling process updates
 /// its own link tree first, then the port gets the signal.
-pub(crate) fn link(process: &mut Process, port: Term, pid: Pid) -> Result<bool, VmError> {
-    let id = port.is_port().then_some(port).ok_or_else(badarg)?;
+pub(crate) fn link(process: &mut Process, id: Term, pid: Pid) -> bool {
     let runtime: &'static crate::process::Runtime = process.runtime;
     runtime
         .ports
-        .lookup_raw(id, |handle| {
-            if let Some(drv) = handle.drv_port_state() {
-                return Ok(drv_sig::link(runtime, drv, pid));
-            }
-            // The in-tree ram_file port enters EXITING under the table lock before draining links.
-            let ports = runtime.ports.read().unwrap();
-            if !runtime.ports.contains(id) {
-                return Ok(false);
-            }
-            let mut links = handle.links.lock();
-            let _ = links.lookup_insert(crate::proc_create::process_link(pid, false));
-            drop(links);
-            drop(ports);
-            if let Some(pid_term) = pid.to_term() {
-                crate::trace::emit_port_event(
-                    runtime,
-                    id,
-                    crate::trace::PORTS,
-                    "getting_linked",
-                    &[pid_term],
-                );
-            }
-            Ok(true)
-        })
-        .unwrap_or(Ok(false))
+        .lookup_raw(id, |handle| drv_sig::link(runtime, &handle.driver, pid))
+        .unwrap_or(false)
 }
 
 /// Start a process-originated port unlink and keep its id in the process link.
@@ -3870,28 +3483,14 @@ pub(crate) fn unlink(process: &mut Process, port: Term, pid: Pid) -> Result<Opti
                 crate::receive::PrioItemType::Link,
             );
         }
-        let Some(handle) = handle.filter(|handle| {
-            handle
-                .driver
-                .as_ref()
-                .is_none_or(arinsal_drv::DriverPort::live)
-        }) else {
+        let Some(handle) = handle.filter(|handle| handle.driver.live()) else {
             process.links.remove(port);
             return Ok(None);
         };
         let id = crate::process::erts_proc_sig_new_unlink_id(&mut process.heap.abi.uniq);
         let operation = UnlinkOp::new(pid.into(), id);
         link.set_unlinking(id);
-        if let Some(drv) = handle.driver.as_ref() {
-            return drv_sig::unlink(process, handle, drv, operation);
-        }
-        port_unlink(handle, operation);
-        crate::natives::bif::bump_reds(
-            &mut process.heap.abi.fcalls,
-            &process.psd,
-            drv_sig::REDS_UNLINK,
-        );
-        Ok(None)
+        drv_sig::unlink(process, handle, &handle.driver, operation)
     })
 }
 
@@ -3962,20 +3561,11 @@ pub(crate) fn unlink_ack(
 ) {
     let (port, _) = operation.fields();
     runtime.ports.lookup_raw(port, |handle| {
-        if !handle
-            .driver
-            .as_ref()
-            .is_none_or(arinsal_drv::DriverPort::live)
-        {
+        if !handle.driver.live() {
             return;
         }
         operation.set_from(pid.into());
-        if let Some(drv) = handle.driver.as_ref() {
-            drv_sig::unlink_ack(psd, fcalls, handle, drv, operation);
-        } else {
-            port_unlink_ack(handle, operation);
-            crate::natives::bif::bump_reds(fcalls, psd, drv_sig::REDS_UNLINK_ACK);
-        }
+        drv_sig::unlink_ack(psd, fcalls, handle, &handle.driver, operation);
     });
 }
 
@@ -3994,30 +3584,17 @@ fn port_unlink_ack(handle: &PortHandle, operation: UnlinkOp) {
 /// (`erts_port_lookup` in bif.c monitor, then `erts_port_monitor`). A port that vanished
 /// in between is refused and the caller sends DOWN noproc.
 pub(crate) fn monitor(
-    process: &Process,
     handle: &PortHandle,
     target: crate::proc_create::ProcessMonitor,
 ) -> Result<(), crate::proc_create::ProcessMonitor> {
-    if let Some(drv_port) = handle.driver.as_ref() {
-        // Port of erts/emulator/beam/io.c:6787 (erts_port_monitor): the request is a port
-        // signal, handled once the callback holding the port lock has returned.
-        return drv_port.serialized(|| register_monitor(process, handle, target));
-    }
-    register_monitor(process, handle, target)
-}
-
-fn register_monitor(
-    process: &Process,
-    handle: &PortHandle,
-    target: crate::proc_create::ProcessMonitor,
-) -> Result<(), crate::proc_create::ProcessMonitor> {
-    // See `link`: a ram_file port uses the table lock when it enters EXITING.
-    let _ports = process.runtime.ports.read().unwrap();
-    if !handle.is_alive() {
-        return Err(target);
-    }
-    handle.lt_monitors.lock().insert(target);
-    Ok(())
+    // Port of erts/emulator/beam/io.c:6787 (erts_port_monitor).
+    handle.driver.serialized(|| {
+        if !handle.is_alive() {
+            return Err(target);
+        }
+        handle.lt_monitors.lock().insert(target);
+        Ok(())
+    })
 }
 
 /// Demonitor one port. The caller already removed the origin from its monitor tree.
@@ -4036,102 +3613,8 @@ pub(crate) fn demonitor_port(
     runtime
         .ports
         .lookup(port_id, arinsal_drv::SFLGS_DEAD, |handle| {
-            match handle.driver.as_ref() {
-                Some(drv) => drv_sig::demonitor(handle, drv, caller, origin),
-                None => {
-                    let _ = handle.lt_monitors.lock().remove_target_of(&origin);
-                }
-            }
+            drv_sig::demonitor(handle, &handle.driver, caller, origin);
         });
-}
-
-/// Port of erts/emulator/beam/io.c:1715 (erts_port_output) for `{command, Data}`; also
-/// the body of `erts_port_output_async` (`enif_port_command`). Failures signal the port.
-fn output_command(
-    runtime: &'static crate::process::Runtime,
-    handle: &PortHandle,
-    id: Term,
-    from: Pid,
-    data: Term,
-    tracer: Option<&Process>,
-) {
-    if let Some(drv_port) = handle.driver.as_ref() {
-        // Port of erts/emulator/beam/io.c:1715 (erts_port_output) for `Port ! {Pid, {command, D}}`:
-        // the ErlIOVec for a driver with outputv, else the flattened buffer.
-        let caller = packed_pid(from);
-        let output = if drv_port.driver().has_outputv() {
-            let Some(pieces) = command_pieces(data) else {
-                signal_badsig(handle, id);
-                return;
-            };
-            let bytes_out = pieces.iter().map(|piece| piece.bytes().len()).sum();
-            if let Some(process) = tracer {
-                let views = command_views(&pieces);
-                trace_command_received(
-                    process,
-                    from,
-                    id,
-                    &views,
-                    drv_port.outputv_trace_segments(&pieces),
-                );
-            }
-            drv_port.outputv_owned(pieces, caller).then_some(bytes_out)
-        } else {
-            let Some(bytes) = iodata(data) else {
-                signal_badsig(handle, id);
-                return;
-            };
-            let bytes_out = bytes.len();
-            if let Some(process) = tracer {
-                trace_command_received(
-                    process,
-                    from,
-                    id,
-                    &[arinsal_drv::IoPiece::Copied(&bytes)],
-                    None,
-                );
-            }
-            drv_port.output_owned(bytes, caller).then_some(bytes_out)
-        };
-        if let Some(bytes_out) = output {
-            handle.add_bytes_out(bytes_out);
-        } else if runtime.ports.contains(id) {
-            signal_badsig(handle, id);
-        }
-        return;
-    }
-    let Some(data) = iodata(data) else {
-        // io.c:2160 bad_port_signal with ERTS_PORT_SIG_FLG_BAD_OUTPUT: badsig_received logs
-        // the bad value before the badsig exit signal.
-        crate::utils::send_error_to_logger_nogl(
-            runtime,
-            tracer.and_then(|process| process.self_pid()),
-            &format!("Bad value on output port '{}'\n", handle.port_name()),
-        );
-        signal_badsig(handle, id);
-        return;
-    };
-    let bytes_out = data.len();
-    if let Some(process) = tracer {
-        trace_command_received(
-            process,
-            from,
-            id,
-            &[arinsal_drv::IoPiece::Copied(&data)],
-            None,
-        );
-    }
-    // Every other port is a driver port; ram_file_drv is the one port without a driver
-    // record.
-    let Some(ram_file) = handle.ram_file_data() else {
-        signal_badsig(handle, id);
-        return;
-    };
-    if crate::ram_file_drv::command(&ram_file, handle, &data).is_err() {
-        signal_badsig(handle, id);
-    } else {
-        handle.add_bytes_out(bytes_out);
-    }
 }
 
 /// Port of erts/emulator/beam/erl_nif.c:1097 (enif_port_command): `erts_port_output_async`
@@ -4148,29 +3631,15 @@ pub(crate) fn nif_port_command(
             if !handle.valid_state(send_invalid_state(runtime)) {
                 return false;
             }
-            if let Some(drv_port) = handle.drv_port_state() {
-                if drv_sig::output_async(from, drv_port, data).is_some() {
-                    return true;
-                }
-                crate::utils::send_error_to_logger_nogl(
-                    runtime,
-                    None,
-                    &format!("Bad value on output port '{}'\n", handle.port_name()),
-                );
-                return false;
+            if drv_sig::output_async(from, &handle.driver, data).is_some() {
+                return true;
             }
-            // The in-tree ram_file port has no driver record; validate the iodata before its port
-            // command, as erts_port_output_async does before creating the output task.
-            if iodata(data).is_none() {
-                crate::utils::send_error_to_logger_nogl(
-                    runtime,
-                    None,
-                    &format!("Bad value on output port '{}'\n", handle.port_name()),
-                );
-                return false;
-            }
-            output_command(runtime, handle, port, from, data, None);
-            true
+            crate::utils::send_error_to_logger_nogl(
+                runtime,
+                None,
+                &format!("Bad value on output port '{}'\n", handle.port_name()),
+            );
+            false
         })
         .unwrap_or(false)
 }
@@ -4178,20 +3647,7 @@ pub(crate) fn nif_port_command(
 /// Suspend `process` on the busy port if it is still busy.
 // Port of erts/emulator/beam/erl_process.c (erts_suspend), OTP-29.1.1.
 pub(crate) fn erts_suspend_on_port(process: &mut Process, handle: &PortHandle, pid: Pid) {
-    if let Some(drv) = handle.drv_port_state() {
-        suspend_on_busy(process, handle, drv, pid);
-    } else {
-        let mut state = handle.state.lock();
-        if state.busy_port || state.busy_msgq {
-            crate::suspend::suspend_self(process);
-            state.suspended.push(pid);
-            let busy_port = state.busy_port;
-            drop(state);
-            if busy_port {
-                crate::natives::erts_debug::notify_busy_port(process, pid, handle.id);
-            }
-        }
-    }
+    suspend_on_busy(process, handle, &handle.driver, pid);
 }
 
 /// Send a bang command to the port already looked up by `do_send`.
@@ -4205,7 +3661,6 @@ pub(crate) fn erts_port_command(
 ) -> PortOp {
     use arinsal_term::{atoms, raw::Tuple2};
 
-    let id = handle.id;
     let drv = handle.drv_port_state();
     let want_ref = process.runtime.port_synchronous_ops;
     if let Ok(outer) = Tuple2::try_from(message) {
@@ -4213,82 +3668,47 @@ pub(crate) fn erts_port_command(
         if let Some(from) = Pid::from_term(from) {
             let sender = ctx.pid();
             if command == Term::atom(atoms::CLOSE) {
-                if let Some(drv) = drv {
-                    return drv_sig::exit(
+                return drv_sig::exit(
+                    process,
+                    Some(ctx),
+                    sender,
+                    handle,
+                    drv,
+                    true,
+                    from,
+                    OwnedTerm::Atom("normal".into()),
+                    want_ref,
+                )
+                .expect("bang exit has a scheduler context");
+            }
+            if let Ok(inner) = Tuple2::try_from(command) {
+                let (op, argument) = inner.pair();
+                if op == Term::atom(atoms::COMMAND) {
+                    let flags = drv_sig::OutputFlags {
+                        bang: true,
+                        nosuspend,
+                        force: false,
+                    };
+                    return drv_sig::output(
                         process,
                         Some(ctx),
                         sender,
                         handle,
                         drv,
-                        true,
                         from,
-                        OwnedTerm::Atom("normal".into()),
+                        argument,
+                        flags,
                         want_ref,
-                    )
-                    .expect("bang exit has a scheduler context");
-                }
-                if from != handle.owner_pid() {
-                    signal_badsig(handle, id);
-                    return PortOp::Dropped;
-                }
-                trace_port_receive_term(process.runtime, from, id, command);
-                erts_deliver_port_exit(handle, from, Term::atom(atoms::NORMAL), true, false);
-                return PortOp::Done;
-            }
-            if let Ok(inner) = Tuple2::try_from(command) {
-                let (op, argument) = inner.pair();
-                if op == Term::atom(atoms::COMMAND) {
-                    if let Some(drv) = drv {
-                        let flags = drv_sig::OutputFlags {
-                            bang: true,
-                            nosuspend,
-                            force: false,
-                        };
-                        return drv_sig::output(
-                            process,
-                            Some(ctx),
-                            sender,
-                            handle,
-                            drv,
-                            from,
-                            argument,
-                            flags,
-                            want_ref,
-                        );
-                    }
-                    if from != handle.owner_pid() {
-                        signal_badsig(handle, id);
-                        return PortOp::Dropped;
-                    }
-                    let state = handle.state.lock();
-                    if state.busy_port || state.busy_msgq {
-                        return PortOp::Busy;
-                    }
-                    drop(state);
-                    output_command(process.runtime, handle, id, from, argument, Some(process));
-                    return PortOp::Done;
+                    );
                 }
                 if op == Term::atom(atoms::CONNECT) {
                     let to = Pid::from_term(argument);
-                    if let Some(drv) = drv {
-                        return drv_sig::connect(
-                            process, ctx, handle, drv, true, from, to, want_ref,
-                        );
-                    }
-                    if set_port_connected(handle, true, from, to) {
-                        return PortOp::Done;
-                    }
-                    return PortOp::Dropped;
+                    return drv_sig::connect(process, ctx, handle, drv, true, from, to, want_ref);
                 }
             }
         }
     }
-    if let Some(drv) = drv {
-        drv_sig::bad_port_signal(process, Some(ctx), handle, drv, true, false, want_ref)
-    } else {
-        signal_badsig(handle, id);
-        PortOp::Badarg
-    }
+    drv_sig::bad_port_signal(process, Some(ctx), handle, drv, true, false, want_ref)
 }
 
 pub(crate) fn port_info(
@@ -4310,22 +3730,7 @@ pub(crate) fn port_info(
     let runtime = process.runtime;
     runtime
         .ports
-        .lookup_raw(id, |handle| {
-            if handle.driver.is_some() {
-                return drv_sig::info(process, ctx, handle, item);
-            }
-            let _ports = handle.runtime.ports.read().unwrap();
-            if !handle.is_alive() {
-                return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
-            }
-            make_port_info_term(
-                Some(&mut process.heap),
-                &mut 0,
-                handle,
-                item,
-                handle.registered_atom(),
-            )
-        })
+        .lookup_raw(id, |handle| drv_sig::info(process, ctx, handle, item))
         .unwrap_or(Ok(Term::atom(arinsal_term::atoms::UNDEFINED)))
 }
 
@@ -4379,7 +3784,7 @@ fn bld_port_info<H: HeapAlloc + ?Sized>(
 ) -> Result<Term, VmError> {
     use arinsal_term::atoms;
 
-    let drv = handle.driver.as_ref();
+    let drv = handle.drv_port_state();
     let value = match key {
         "id" => Term::make_small(i64::from(internal_port_index(handle.id))),
         "links" => {
@@ -4421,8 +3826,8 @@ fn bld_port_info<H: HeapAlloc + ?Sized>(
         "connected" => handle.owner_pid().into(),
         "input" => bld_port_info_uint(heap.as_deref_mut(), words, handle.state.lock().bytes_in),
         "output" => bld_port_info_uint(heap.as_deref_mut(), words, handle.state.lock().bytes_out),
-        "os_pid" => match drv.map(|drv| drv.os_pid()) {
-            Some(pid) if pid >= 0 => bld_port_info_uint(heap.as_deref_mut(), words, pid as u64),
+        "os_pid" => match drv.os_pid() {
+            pid if pid >= 0 => bld_port_info_uint(heap.as_deref_mut(), words, pid as u64),
             _ => Term::atom(atoms::UNDEFINED),
         },
         "registered_name" => match registered_name {
@@ -4447,12 +3852,12 @@ fn bld_port_info<H: HeapAlloc + ?Sized>(
         "queue_size" => {
             let size = match handle.tcp_driver_data() {
                 Some(sock) => sock.out_queue_size(),
-                None => drv.map_or(0, |drv| drv.queue_size()),
+                None => drv.queue_size(),
             };
             bld_port_info_uint(heap.as_deref_mut(), words, size as u64)
         }
         "locking" => crate::atom_cache::put(
-            if drv.is_none_or(|drv| drv.driver().flags() & ERL_DRV_FLAG_USE_PORT_LOCKING != 0) {
+            if drv.driver().flags() & ERL_DRV_FLAG_USE_PORT_LOCKING != 0 {
                 "port_level"
             } else {
                 "driver_level"
@@ -4534,6 +3939,5 @@ pub(crate) fn layout_sizes() -> Vec<String> {
             "MonitorList={}",
             size_of::<crate::proc_create::TargetMonitorList>()
         ),
-        format!("Option<HaltProgress>={}", size_of::<Option<HaltProgress>>()),
     ]
 }

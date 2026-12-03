@@ -55,7 +55,7 @@ impl<T: Task> crate::RunCtx<'_, T> {
         unsafe {
             let tree = &mut (*btm).tree;
             if !tree.is_empty()
-                && !crate::erts_cancel_bif_timers(self.esdp, tree, reds, yield_state)
+                && !crate::erl_process::erts_cancel_bif_timers(self.esdp, tree, reds, yield_state)
             {
                 return false;
             }

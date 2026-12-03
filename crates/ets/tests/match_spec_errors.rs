@@ -1,7 +1,6 @@
 //! Differential tests of the match-spec compiler's error reporting against OTP 29.1.1:
 //! `erlang:match_spec_test/3` results, error lists included, for valid and invalid
 //! specifications of both dialects.
-use arinsal_term_test_symbols as _;
 
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
@@ -123,7 +122,7 @@ fn canon(term: &OwnedTerm) -> OwnedTerm {
 }
 
 fn run_arinsal(against: &OwnedTerm, spec: &OwnedTerm, dialect: MatchDialect) -> OwnedTerm {
-    arinsal_difftest::start_nif_test_scheduler();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let mut heap = VecHeap::new();
     let against = from_owned(against, &mut heap).unwrap();
     let spec = from_owned(spec, &mut heap).unwrap();

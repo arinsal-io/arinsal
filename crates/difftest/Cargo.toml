@@ -18,7 +18,6 @@ full-etf = []
 arinsal_alloc = { path = "../alloc" }
 arinsal_arith.workspace = true
 arinsal_etf.workspace = true
-arinsal_sched.workspace = true
 arinsal_term.workspace = true
 libc = "0.2.189"
 proptest.workspace = true

@@ -4,15 +4,18 @@
 // (erts_debug_get_internal_state_1, erts_debug_set_internal_state_2), and erl_bif_trace.c
 // (erts_internal_system_monitor_1/3), OTP-29.1.1.
 
+use crate::natives::bif::erts_bif_prep_error;
 use crate::proc_create::raw::ErtsPSD;
 use crate::process::{Message, MessageQueue, Runtime};
 use crate::receive::{FS_MON_MSGQ_LEN_HIGH, FS_MON_MSGQ_LEN_LOW};
-use crate::{Process, Vm, VmError};
+use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::{BigInt, OwnedTerm};
 use arinsal_sched::{Pid, RunCtx, SchedulerType};
 use arinsal_term::{
-    ProcessHeap, Term, TermBuilder, copy_term, from_owned, global_atoms, term_sequence, to_owned,
+    ProcessHeap, Term, TermBuilder, copy_term,
+    exc::{EXC_BADARG, EXC_SYSTEM_LIMIT, EXC_UNDEF},
+    from_owned, global_atoms, term_sequence, to_owned,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -299,9 +302,8 @@ fn send_system_monitor_event(
     if let Ok(term) = from_owned(
         &event,
         &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
-    ) && let Ok(message) = Message::copy_from(term)
-    {
-        enqueue_sysmon(runtime, pid, receiver, message);
+    ) {
+        enqueue_sysmon(runtime, pid, receiver, Message::system_message(term));
     }
 }
 
@@ -377,7 +379,7 @@ fn long_schedule_message(
     pid: arinsal_sched::Pid,
     elapsed_ms: u64,
     [mfa_in, mfa_out]: ScheduleMfas,
-) -> Option<Message> {
+) -> Option<crate::erl_trace::SysMsg> {
     let words = 20
         + usize::from(mfa_in.is_some()) * 4
         + usize::from(mfa_out.is_some()) * 4
@@ -417,7 +419,10 @@ fn long_schedule_message(
         ])
         .ok()?;
     debug_assert_eq!(heap.len(), words);
-    Some(Message::from_heap_block(message, heap))
+    Some((
+        message,
+        Some(arinsal_term::message::MessageHeap::Heap(heap)),
+    ))
 }
 
 /// Emit a long-schedule event for a port task that ran longer than the monitor limit.
@@ -474,10 +479,8 @@ pub(crate) fn after_port_task(
             ]),
         ]);
         let mut heap = ProcessHeap::with_words(64);
-        if let Ok(term) = from_owned(&event, &mut heap)
-            && let Ok(message) = Message::copy_from(term)
-        {
-            enqueue_sysmon(runtime, from, receiver, message);
+        if let Ok(term) = from_owned(&event, &mut heap) {
+            enqueue_sysmon(runtime, from, receiver, Message::system_message(term));
         }
     }
 }
@@ -732,7 +735,12 @@ fn monitor_long_msgq_event(
             }),
         ])
         .expect("monitor_generic allocated the four-tuple");
-    enqueue_sysmon(runtime, pid, receiver, Message::from_heap_block(term, heap));
+    enqueue_sysmon(
+        runtime,
+        pid,
+        receiver,
+        (term, Some(arinsal_term::message::MessageHeap::Heap(heap))),
+    );
 }
 
 /// Emit the event when a sender is suspended on a busy local port.
@@ -782,9 +790,7 @@ fn notify_busy_port_one(
     ]) else {
         return;
     };
-    if let Ok(message) = Message::copy_from(event) {
-        enqueue_sysmon(runtime, sender, receiver, message);
-    }
+    enqueue_sysmon(runtime, sender, receiver, Message::system_message(event));
 }
 
 /// The controller of a busy distribution entry, the `spec` of a `busy_dist_port` event: a port
@@ -857,10 +863,8 @@ fn monitor_busy_dist_port_one(
             },
         },
     ]);
-    if let Ok(term) = from_owned(&event, &mut arinsal_term::ProcessHeapHandle(&mut heap))
-        && let Ok(message) = Message::copy_from(term)
-    {
-        enqueue_sysmon(runtime, sender, receiver, message);
+    if let Ok(term) = from_owned(&event, &mut arinsal_term::ProcessHeapHandle(&mut heap)) {
+        enqueue_sysmon(runtime, sender, receiver, Message::system_message(term));
     }
 }
 
@@ -868,12 +872,6 @@ fn badarg() -> VmError {
     // Port of erts/emulator/beam/erl_bif_info.c (erts_debug_get_internal_state_1,
     // erts_debug_set_internal_state_2), OTP-29.1.1: BIF_ERROR(p, BADARG).
     VmError::Freason(arinsal_term::exc::EXC_BADARG)
-}
-
-fn undef() -> VmError {
-    // Port of erts/emulator/beam/erl_bif_info.c (erts_debug_get_internal_state_1,
-    // erts_debug_set_internal_state_2), OTP-29.1.1: BIF_ERROR(p, EXC_UNDEF).
-    VmError::Freason(arinsal_term::exc::EXC_UNDEF)
 }
 
 fn arg_name(term: Term) -> Option<String> {
@@ -887,16 +885,16 @@ fn int(process: &mut Process, value: usize) -> Term {
         .int_from_i128(value as i128)
 }
 
-fn list(process: &mut Process, values: &[Term]) -> Result<Term, VmError> {
+fn list(process: &mut Process, values: &[Term]) -> Term {
     TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-        .list_from_iter(values.iter().copied())
-        .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
+        .list_from_slice(values)
+        .expect("a term slice length fits the list heap word count")
 }
 
-fn tuple(process: &mut Process, values: &[Term]) -> Result<Term, VmError> {
+fn tuple(process: &mut Process, values: &[Term]) -> Term {
     TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
         .tuple(values)
-        .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
+        .expect("the internal-state tuple arity fits a tuple header")
 }
 
 fn scheduler_type_atom(kind: SchedulerType) -> Term {
@@ -1280,9 +1278,9 @@ pub(crate) fn gather_allocator_info(
     .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
     let message = if carrier {
         // OTP's default ETS allocator has no carrier records on this host.
-        tuple(process, &[reference, Term::NIL])?
+        tuple(process, &[reference, Term::NIL])
     } else {
-        tuple(process, &[reference, Term::small(0).unwrap(), Term::NIL])?
+        tuple(process, &[reference, Term::small(0).unwrap(), Term::NIL])
     };
     // erl_alloc_util.c (gather_cinfo_reply and gather_ahist_reply): queue from am_system.
     let _ = process.runtime.scheduler()?.send(
@@ -1302,11 +1300,10 @@ fn owned_signed(value: &OwnedTerm) -> Option<i64> {
 }
 
 fn internal_state_tuple_get(
-    _vm: &mut Vm,
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     selector: Term,
-) -> Result<Option<Term>, VmError> {
+) -> Option<Term> {
     if let Some(fields) = term_sequence(selector)
         && let [name, value] = fields.as_slice()
         && name.as_atom().and_then(|name| global_atoms().text(name)) == Some("atom")
@@ -1317,45 +1314,41 @@ fn internal_state_tuple_get(
             .and_then(|value| value.to_u64())
             .and_then(|value| usize::try_from(value).ok())
         else {
-            return Err(badarg());
+            return Some(erts_bif_prep_error(process, EXC_BADARG));
         };
         let table = global_atoms();
         while index >= table.len() {
             let size = table.len();
             let name = format!("am{size:x}");
-            table
-                .intern(&name)
-                .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
+            if table.intern(&name).is_err() {
+                return Some(erts_bif_prep_error(process, EXC_SYSTEM_LIMIT));
+            }
         }
-        let index = u32::try_from(index).map_err(|_| badarg())?;
-        return Ok(Some(Term::atom(arinsal_term::Atom(index))));
+        return Some(Term::atom(arinsal_term::Atom(index as u32)));
     }
     if let Some(fields) = term_sequence(selector)
         && let [name, value] = fields.as_slice()
         && name.as_atom().and_then(|name| global_atoms().text(name)) == Some("internal_hash")
     {
         // Port of erts/emulator/beam/erl_bif_info.c:4834-4835, OTP-29.1.1.
-        let hash = OwnedTerm::BigInt(BigInt::from(arinsal_term::internal_hash(*value)));
-        return from_owned(
-            &hash,
-            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
-        )
-        .map(Some)
-        .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT));
+        let hash = arinsal_term::internal_hash(*value);
+        return Some(
+            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
+                .int_from_u64(hash),
+        );
     }
     if let Some(fields) = term_sequence(selector)
         && let [name, term, opts] = fields.as_slice()
         && name.as_atom().and_then(|name| global_atoms().text(name)) == Some("term_to_binary")
     {
         // Port of erts/emulator/beam/erl_bif_info.c:4920-4921, OTP-29.1.1.
-        return crate::natives::external::erts_debug_term_to_binary(process, *term, *opts)
-            .map(Some);
+        return Some(crate::natives::external::erts_debug_term_to_binary(
+            process, *term, *opts,
+        ));
     }
-    let Ok(owned) = to_owned(selector) else {
-        return Ok(None);
-    };
+    let owned = to_owned(selector).ok()?;
     let OwnedTerm::Tuple(fields) = &owned else {
-        return Ok(None);
+        return None;
     };
     if let [
         OwnedTerm::Atom(name),
@@ -1369,96 +1362,55 @@ fn internal_state_tuple_get(
             mode.as_str(),
             "no_time_warp" | "single_time_warp" | "multi_time_warp"
         );
-        return Ok((valid_correction && valid_mode).then(|| Term::atom(arinsal_term::atoms::TRUE)));
+        return (valid_correction && valid_mode).then(|| Term::atom(arinsal_term::atoms::TRUE));
     }
     if let [OwnedTerm::Atom(name), first, second] = fields.as_slice()
         && name == "make_unique_integer"
     {
         let (Some(first), Some(second)) = (owned_uint(first), owned_uint(second)) else {
-            return Err(badarg());
+            return Some(erts_bif_prep_error(process, EXC_BADARG));
         };
-        let value = BigInt::from(arinsal_sched::unique::debug_make_unique_integer(
-            first, second,
-        ));
-        return from_owned(
-            &OwnedTerm::BigInt(value),
-            &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
-        )
-        .map(Some)
-        .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT));
+        let value = arinsal_sched::unique::debug_make_unique_integer(first, second);
+        return Some(
+            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
+                .int_from_i128(value),
+        );
     }
     if let [OwnedTerm::Atom(name), OwnedTerm::Atom(node)] = fields.as_slice()
         && name == "connection_id"
     {
         let Some(dep) = crate::node_tables::find_dist_entry(node) else {
-            return Err(badarg());
+            return Some(erts_bif_prep_error(process, EXC_BADARG));
         };
         let entry = dep.lock();
         if !entry.connected {
-            return Err(badarg());
+            return Some(erts_bif_prep_error(process, EXC_BADARG));
         }
-        return Ok(Some(int(process, entry.connection_id as usize)));
+        return Some(int(process, entry.connection_id as usize));
     }
     if let [OwnedTerm::Atom(name), _] = fields.as_slice()
         && name == "native_record_def"
     {
-        return Ok(arinsal_term::term_sequence(selector)
+        return arinsal_term::term_sequence(selector)
             .and_then(|parts| parts.get(1).copied())
             .and_then(Term::record_snapshot)
-            .map(|record| record.definition));
+            .map(|record| record.definition);
     }
     if let [OwnedTerm::Atom(name), OwnedTerm::Atom(mode)] = fields.as_slice()
         && name == "node_and_dist_references"
         && mode == "blocked"
     {
         if !crate::natives::sys::multi_scheduling_blocked(process) {
-            return Err(badarg());
+            return Some(erts_bif_prep_error(process, EXC_BADARG));
         }
-        return node_and_dist_references(process).map(Some);
+        return Some(node_and_dist_references(process));
     }
     let [OwnedTerm::Atom(name), value] = fields.as_slice() else {
-        return Ok(None);
+        return None;
     };
     let selector_value =
         arinsal_term::term_sequence(selector).and_then(|parts| parts.get(1).copied());
     match (name.as_str(), value) {
-        ("internal_hash", value) => {
-            let value = from_owned(
-                value,
-                &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
-            )
-            .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
-            let hash = arinsal_term::internal_hash(value);
-            let result = OwnedTerm::BigInt(hash.into());
-            from_owned(
-                &result,
-                &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
-            )
-            .map(Some)
-            .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
-        }
-        ("atom", index) => {
-            let Some(index) = owned_uint(index).and_then(|index| usize::try_from(index).ok())
-            else {
-                return Err(badarg());
-            };
-            if index >= 1_048_576 {
-                return Err(VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT));
-            }
-            while global_atoms().len() <= index {
-                let name = format!("am{:x}", global_atoms().len());
-                if global_atoms().intern(&name).is_err() {
-                    return Err(VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT));
-                }
-            }
-            let Some(name) = u32::try_from(index)
-                .ok()
-                .and_then(|index| global_atoms().text(arinsal_term::Atom(index)))
-            else {
-                return Ok(None);
-            };
-            Ok(global_atoms().intern(name).ok().map(Term::atom))
-        }
         (
             "process_status",
             OwnedTerm::Pid {
@@ -1470,7 +1422,7 @@ fn internal_state_tuple_get(
         ) if node == "nonode@nohost" => {
             let pid = arinsal_sched::Pid::new(*id, *serial);
             if pid == ctx.pid() {
-                return Ok(Some(Term::atom(arinsal_term::atoms::RUNNING)));
+                return Some(Term::atom(arinsal_term::atoms::RUNNING));
             }
             // Port of erts/emulator/beam/erl_process.c:9304 (erts_process_status), OTP-29.1.1.
             let status = if process.runtime.process_alive(pid) {
@@ -1478,7 +1430,7 @@ fn internal_state_tuple_get(
             } else {
                 Term::atom(arinsal_term::atoms::UNDEFINED)
             };
-            Ok(Some(status))
+            Some(status)
         }
         (
             "link_list",
@@ -1491,14 +1443,14 @@ fn internal_state_tuple_get(
         ) if node == "nonode@nohost" => {
             let pid = arinsal_sched::Pid::new(*id, *serial);
             if pid != ctx.pid() {
-                return match remote_relations(ctx, pid)? {
-                    Some(relations) => internal_link_list_from(process, &relations.links).map(Some),
-                    None => Ok(Some(Term::atom(arinsal_term::atoms::UNDEFINED))),
+                return match remote_relations(ctx, pid) {
+                    Some(relations) => Some(internal_link_list_from(process, &relations.links)),
+                    None => Some(Term::atom(arinsal_term::atoms::UNDEFINED)),
                 };
             }
-            match current_relations(process, ctx)? {
-                Some(relations) => internal_link_list_from(process, &relations.links).map(Some),
-                None => Ok(Some(Term::atom(arinsal_term::atoms::UNDEFINED))),
+            match current_relations(process, ctx) {
+                Some(relations) => Some(internal_link_list_from(process, &relations.links)),
+                None => Some(Process::erts_bif_exited(process)),
             }
         }
         (
@@ -1512,28 +1464,26 @@ fn internal_state_tuple_get(
         ) if node == "nonode@nohost" => {
             let pid = arinsal_sched::Pid::new(*id, *serial);
             if pid != ctx.pid() {
-                return match remote_relations(ctx, pid)? {
-                    Some(relations) => internal_monitor_list_from(
+                return match remote_relations(ctx, pid) {
+                    Some(relations) => Some(internal_monitor_list_from(
                         process,
                         &relations.monitors,
                         &relations.monitored_by,
-                    )
-                    .map(Some),
-                    None => Ok(Some(Term::atom(arinsal_term::atoms::UNDEFINED))),
+                    )),
+                    None => Some(Term::atom(arinsal_term::atoms::UNDEFINED)),
                 };
             }
-            match current_relations(process, ctx)? {
-                Some(relations) => internal_monitor_list_from(
+            match current_relations(process, ctx) {
+                Some(relations) => Some(internal_monitor_list_from(
                     process,
                     &relations.monitors,
                     &relations.monitored_by,
-                )
-                .map(Some),
-                None => Ok(Some(Term::atom(arinsal_term::atoms::UNDEFINED))),
+                )),
+                None => Some(Process::erts_bif_exited(process)),
             }
         }
         ("channel_number", OwnedTerm::Atom(node)) if node == "nonode@nohost" => {
-            Ok(Some(Term::small(0).unwrap()))
+            Some(Term::small(0).unwrap())
         }
         ("channel_number", OwnedTerm::Atom(node)) => {
             let channel = crate::node_tables::find_dist_entry(node).and_then(|dep| {
@@ -1541,11 +1491,11 @@ fn internal_state_tuple_get(
                 entry.connected.then_some(entry.connection_id)
             });
             match channel {
-                Some(channel) => Ok(Some(int(process, channel as usize))),
-                None => Ok(Some(Term::atom(arinsal_term::atoms::UNDEFINED))),
+                Some(channel) => Some(int(process, channel as usize)),
+                None => Some(Term::atom(arinsal_term::atoms::UNDEFINED)),
             }
         }
-        ("channel_number", _) => Ok(Some(Term::atom(arinsal_term::atoms::UNDEFINED))),
+        ("channel_number", _) => Some(Term::atom(arinsal_term::atoms::UNDEFINED)),
         ("dist_ctrl", OwnedTerm::Atom(node)) => {
             let controller = crate::node_tables::find_dist_entry(node).and_then(|dep| {
                 let entry = dep.lock();
@@ -1556,24 +1506,20 @@ fn internal_state_tuple_get(
                         .and_then(|state| state.port_id.or_else(|| state.owner.to_term()))
                 })?
             });
-            Ok(Some(controller.unwrap_or_else(|| {
-                Term::atom(arinsal_term::atoms::UNDEFINED)
-            })))
+            Some(controller.unwrap_or_else(|| Term::atom(arinsal_term::atoms::UNDEFINED)))
         }
-        ("dist_ctrl", _) => Ok(Some(Term::atom(arinsal_term::atoms::UNDEFINED))),
+        ("dist_ctrl", _) => Some(Term::atom(arinsal_term::atoms::UNDEFINED)),
         ("reader_groups_map", OwnedTerm::Int(groups))
-            if *groups > 0 && Term::small(*groups).is_some() =>
+            if (1..=i64::from(i32::MAX)).contains(groups) =>
         {
-            crate::natives::sys::reader_groups_map(process, *groups).map(Some)
+            Some(crate::natives::sys::reader_groups_map(process, *groups))
         }
         ("fake_scheduler_bindings", OwnedTerm::Atom(mode)) => {
-            crate::natives::sys::fake_scheduler_bindings(process, mode).map(Some)
+            Some(crate::natives::sys::fake_scheduler_bindings(process, mode))
         }
         ("atom_out_cache_index", OwnedTerm::Atom(name)) => {
-            let Some(index) = global_atoms().get(name).map(|atom| atom.0) else {
-                return Ok(None);
-            };
-            Ok(Some(int(process, index as usize % 2039)))
+            let index = global_atoms().get(name)?.0;
+            Some(int(process, index as usize % 2039))
         }
         ("binary_info", OwnedTerm::Binary(bytes))
             if selector_value.is_some_and(|term| {
@@ -1581,8 +1527,8 @@ fn internal_state_tuple_get(
             }) =>
         {
             let size = int(process, bytes.len());
-            let binary_info = tuple(process, &[Term::atom(arinsal_term::atoms::BINARY), size])?;
-            tuple(
+            let binary_info = tuple(process, &[Term::atom(arinsal_term::atoms::BINARY), size]);
+            Some(tuple(
                 process,
                 &[
                     crate::atom_cache::put("refc_binary"),
@@ -1590,85 +1536,77 @@ fn internal_state_tuple_get(
                     binary_info,
                     Term::small(0).unwrap(),
                 ],
-            )
-            .map(Some)
+            ))
         }
         ("binary_info", OwnedTerm::Binary(_) | OwnedTerm::BitString { .. }) => {
-            Ok(Some(crate::atom_cache::put("heap_binary")))
+            Some(crate::atom_cache::put("heap_binary"))
         }
         ("magic_ref", _) => {
             let Some(reference) = selector_value.filter(|term| term.is_magic_ref()) else {
-                return Ok(Some(Term::atom(arinsal_term::atoms::FALSE)));
+                return Some(Term::atom(arinsal_term::atoms::FALSE));
             };
             let Some(owner) = reference.magic_owner() else {
-                return Ok(Some(Term::atom(arinsal_term::atoms::FALSE)));
+                return Some(Term::atom(arinsal_term::atoms::FALSE));
             };
             let address = arinsal_term::MagicBin::as_ptr(&owner) as usize;
             let references = owner.refc().saturating_sub(1);
             let address = int(process, address);
             let references = int(process, references);
-            tuple(
+            Some(tuple(
                 process,
                 &[address, references, Term::atom(arinsal_term::atoms::TRUE)],
-            )
-            .map(Some)
+            ))
         }
-        _ => Ok(None),
+        _ => None,
     }
 }
 
 /// Port of erts/emulator/beam/erl_db.c:5765-5784 (`erts_ets_colliding_names`), OTP-29.1.1.
-fn colliding_names(process: &mut Process, name: &str, count: u64) -> Result<Term, VmError> {
+fn colliding_names(process: &mut Process, name: &str, count: u64) -> Term {
     const META_NAME_TAB_MASK: u64 = 8191;
     let Some(atom_index) = global_atoms().get(name).map(|atom| atom.0 as u64) else {
-        return Err(badarg());
+        return erts_bif_prep_error(process, EXC_BADARG);
     };
-    let count = usize::try_from(count)
-        .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
+    let Ok(count) = usize::try_from(count) else {
+        return erts_bif_prep_error(process, EXC_SYSTEM_LIMIT);
+    };
     let mut terms = Vec::new();
-    terms
-        .try_reserve_exact(count)
-        .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
+    if terms.try_reserve_exact(count).is_err() {
+        return erts_bif_prep_error(process, EXC_SYSTEM_LIMIT);
+    }
     let mut index = atom_index & META_NAME_TAB_MASK;
     while terms.len() < count {
         if index != atom_index {
             while global_atoms().len() as u64 <= index {
                 let next = global_atoms().len();
                 let text = format!("am{next:x}");
-                global_atoms()
-                    .intern(&text)
-                    .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
+                if global_atoms().intern(&text).is_err() {
+                    return erts_bif_prep_error(process, EXC_SYSTEM_LIMIT);
+                }
             }
-            let atom = u32::try_from(index)
-                .ok()
-                .map(arinsal_term::Atom)
-                .and_then(|atom| Term::atom(atom).as_atom().map(Term::atom))
-                .ok_or_else(badarg)?;
-            terms.push(atom);
+            terms.push(Term::atom(arinsal_term::Atom(index as u32)));
         }
-        index = index
-            .checked_add(META_NAME_TAB_MASK + 1)
-            .ok_or_else(|| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
+        index += META_NAME_TAB_MASK + 1;
     }
     terms.reverse();
     list(process, &terms)
 }
 
 /// Port of erts_get_node_and_dist_references called by erl_bif_info.c:4354, OTP-29.1.1.
-fn node_and_dist_references(process: &mut Process) -> Result<Term, VmError> {
+fn node_and_dist_references(process: &mut Process) -> Term {
     let local_node = Term::atom(arinsal_term::atoms::NONAME);
     let system = Term::atom(arinsal_term::atoms::SYSTEM);
     let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
-    let system_reference = tuple(process, &[system, Term::small(1).unwrap()])?;
-    let system_owner = tuple(process, &[system, undefined])?;
-    let system_references = list(process, &[system_reference])?;
-    let system_entry = tuple(process, &[system_owner, system_references])?;
-    let local_reference = tuple(process, &[local_node, Term::small(0).unwrap()])?;
-    let local_owners = list(process, &[system_entry])?;
+    let system_reference = tuple(process, &[system, Term::small(1).unwrap()]);
+    let system_owner = tuple(process, &[system, undefined]);
+    let system_references = list(process, &[system_reference]);
+    let system_entry = tuple(process, &[system_owner, system_references]);
+    let local_reference = tuple(process, &[local_node, Term::small(0).unwrap()]);
+    let local_owners = list(process, &[system_entry]);
     let node_ref_entry = tuple(
         process,
         &[local_reference, Term::small(1).unwrap(), local_owners],
-    )?;
+    );
     let mut node_reference_entries = vec![node_ref_entry];
     let (ets_identity_counts, timer_identity_counts) = {
         let runtime = process.runtime;
@@ -1707,68 +1645,68 @@ fn node_and_dist_references(process: &mut Process) -> Result<Term, VmError> {
         let node_id = tuple(
             process,
             &[Term::atom(node), Term::small(i64::from(creation)).unwrap()],
-        )?;
+        );
         let mut categories = Vec::new();
         if ets_count > 0 {
             let count_term = int(process, ets_count);
             categories.push(tuple(
                 process,
                 &[Term::atom(arinsal_term::atoms::ETS), count_term],
-            )?);
+            ));
         }
         if binary_count > 0 {
             let count_term = int(process, binary_count);
             categories.push(tuple(
                 process,
                 &[Term::atom(arinsal_term::atoms::BINARY), count_term],
-            )?);
+            ));
         }
         if timer_count > 0 {
             let count_term = int(process, timer_count);
             categories.push(tuple(
                 process,
                 &[crate::atom_cache::put("timer"), count_term],
-            )?);
+            ));
         }
         let count = ets_count + binary_count + timer_count;
         let count_term = int(process, count);
-        let categories = list(process, &categories)?;
+        let categories = list(process, &categories);
         let owner_id = tuple(
             process,
             &[Term::atom(arinsal_term::atoms::SYSTEM), undefined],
-        )?;
-        let owner = tuple(process, &[owner_id, categories])?;
-        let owners = list(process, &[owner])?;
-        node_reference_entries.push(tuple(process, &[node_id, count_term, owners])?);
+        );
+        let owner = tuple(process, &[owner_id, categories]);
+        let owners = list(process, &[owner]);
+        node_reference_entries.push(tuple(process, &[node_id, count_term, owners]));
     }
-    let node_references = list(process, &node_reference_entries)?;
+    let node_references = list(process, &node_reference_entries);
     let node_owner = tuple(
         process,
         &[Term::atom(arinsal_term::atoms::NODE), local_reference],
-    )?;
+    );
     let node_reference = tuple(
         process,
         &[
             Term::atom(arinsal_term::atoms::NODE),
             Term::small(1).unwrap(),
         ],
-    )?;
-    let node_owners = list(process, &[node_reference])?;
-    let node_entry = tuple(process, &[node_owner, node_owners])?;
-    let dist_references = list(process, &[system_entry, node_entry])?;
+    );
+    let node_owners = list(process, &[node_reference]);
+    let node_entry = tuple(process, &[node_owner, node_owners]);
+    let dist_references = list(process, &[system_entry, node_entry]);
     let dist_entry = tuple(
         process,
         &[local_node, Term::small(2).unwrap(), dist_references],
-    )?;
-    let dist_entries = list(process, &[dist_entry])?;
+    );
+    let dist_entries = list(process, &[dist_entry]);
     let node_pair = tuple(
         process,
         &[crate::atom_cache::put("node_references"), node_references],
-    )?;
+    );
     let dist_pair = tuple(
         process,
         &[crate::atom_cache::put("dist_references"), dist_entries],
-    )?;
+    );
     tuple(process, &[node_pair, dist_pair])
 }
 
@@ -1801,10 +1739,7 @@ fn count_owned_external_identities(
     }
 }
 
-fn internal_link_list_from(
-    process: &mut Process,
-    links: &[(arinsal_sched::Pid, bool)],
-) -> Result<Term, VmError> {
+fn internal_link_list_from(process: &mut Process, links: &[(arinsal_sched::Pid, bool)]) -> Term {
     let mut records = Vec::with_capacity(links.len());
     for &(pid, unlinking) in links {
         let Some(pid_term) = pid.to_term() else {
@@ -1825,7 +1760,7 @@ fn internal_link_list_from(
                 state,
                 id,
             ],
-        )?);
+        ));
     }
     list(process, &records)
 }
@@ -1904,9 +1839,8 @@ impl Relations {
 fn remote_relations(
     ctx: &mut RunCtx<'_, crate::Process>,
     pid: arinsal_sched::Pid,
-) -> Result<Option<Relations>, VmError> {
+) -> Option<Relations> {
     let mut relations = None;
-    let mut signal_error = None;
     let locked = ctx.erts_pid2proc_opt(
         arinsal_sched::ERTS_PROC_LOCK_MAIN,
         pid,
@@ -1930,30 +1864,20 @@ fn remote_relations(
                         crate::process::CONTEXT_REDS,
                         true,
                     );
-                    if let Err(error) = Process::erts_bif_chk_exited(target) {
-                        if state & arinsal_sched::psflg::EXITING == 0 {
-                            signal_error = Some(error);
-                        }
-                        break;
-                    }
                     if done || state & arinsal_sched::psflg::EXITING != 0 {
                         break;
                     }
                 }
             }
-            if signal_error.is_none() && !Process::erts_proc_is_exiting(target_ctx) {
+            if state & arinsal_sched::psflg::EXITING == 0 {
                 relations = Some(Relations::of(target));
             }
         },
     );
     match locked {
-        Ok(()) => {}
-        Err(arinsal_sched::Pid2ProcError::NoProcess) => return Ok(None),
+        Ok(()) => relations,
+        Err(arinsal_sched::Pid2ProcError::NoProcess) => None,
         Err(arinsal_sched::Pid2ProcError::Busy) => unreachable!("no ERTS_P2P_FLG_TRY_LOCK"),
-    }
-    match signal_error {
-        Some(error) => Err(error),
-        None => Ok(relations),
     }
 }
 
@@ -1964,7 +1888,7 @@ fn remote_relations(
 fn current_relations(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
-) -> Result<Option<Relations>, VmError> {
+) -> Option<Relations> {
     let mut state = ctx.proc_state().load(Ordering::Acquire);
     if state & arinsal_sched::psflg::EXITING == 0 {
         crate::proc_create::raw::fetch_signals(process);
@@ -1977,27 +1901,28 @@ fn current_relations(
                 crate::process::CONTEXT_REDS,
                 true,
             );
-            Process::erts_bif_chk_exited(process)?;
             if done || state & arinsal_sched::psflg::EXITING != 0 {
                 break;
             }
         }
     }
-    Ok((state & arinsal_sched::psflg::EXITING == 0).then(|| Relations::of(process)))
+    (state & arinsal_sched::psflg::EXITING == 0).then(|| Relations::of(process))
 }
 
 fn internal_monitor_list_from(
     process: &mut Process,
     origins: &[(u64, arinsal_sched::Pid, Option<OwnedTerm>)],
     targets: &[(u64, MonitorEntity, Option<OwnedTerm>)],
-) -> Result<Term, VmError> {
+) -> Term {
     let mut records = Vec::with_capacity(origins.len() + targets.len());
     for &(id, pid, ref tag) in origins {
         let Some(pid) = pid.to_term() else {
             continue;
         };
         let reference = crate::signals::reference(process, id);
-        let tag = monitor_extra_term(process, tag.as_ref())?;
+        let Ok(tag) = monitor_extra_term(process, tag.as_ref()) else {
+            return erts_bif_prep_error(process, EXC_SYSTEM_LIMIT);
+        };
         records.push(tuple(
             process,
             &[
@@ -2008,7 +1933,7 @@ fn internal_monitor_list_from(
                 pid,
                 tag,
             ],
-        )?);
+        ));
     }
     for (id, entity, extra) in targets {
         let (kind, term) = match entity {
@@ -2024,7 +1949,9 @@ fn internal_monitor_list_from(
             }
         };
         let reference = crate::signals::reference(process, *id);
-        let extra = monitor_extra_term(process, extra.as_ref())?;
+        let Ok(extra) = monitor_extra_term(process, extra.as_ref()) else {
+            return erts_bif_prep_error(process, EXC_SYSTEM_LIMIT);
+        };
         records.push(tuple(
             process,
             &[
@@ -2035,7 +1962,7 @@ fn internal_monitor_list_from(
                 term,
                 extra,
             ],
-        )?);
+        ));
     }
     list(process, &records)
 }
@@ -2045,14 +1972,16 @@ fn monitor_extra(data: crate::proc_create::ProcessMonitorRef<'_>) -> Option<Owne
     data.name().map(|name| OwnedTerm::Atom(name.to_owned()))
 }
 
-fn monitor_extra_term(process: &mut Process, extra: Option<&OwnedTerm>) -> Result<Term, VmError> {
+fn monitor_extra_term(
+    process: &mut Process,
+    extra: Option<&OwnedTerm>,
+) -> Result<Term, arinsal_term::TermError> {
     extra
         .map(|extra| {
             from_owned(
                 extra,
                 &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
             )
-            .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
         })
         .transpose()
         .map(|extra| extra.unwrap_or(Term::NIL))
@@ -2060,15 +1989,16 @@ fn monitor_extra_term(process: &mut Process, extra: Option<&OwnedTerm>) -> Resul
 
 /// Port of erts/emulator/beam/erl_bif_info.c:4339-4947, OTP-29.1.1.
 pub(crate) fn internal_state_get(
-    vm: &mut Vm,
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     selector: Term,
 ) -> Result<Term, VmError> {
     if !INTERNAL_STATE.load(Ordering::Relaxed) {
-        return Err(undef());
+        return Ok(erts_bif_prep_error(process, EXC_UNDEF));
     }
-    if let Some(result) = internal_state_tuple_get(vm, process, ctx, selector)? {
+    if selector.classify() == arinsal_term::TermKind::Tuple
+        && let Some(result) = internal_state_tuple_get(process, ctx, selector)
+    {
         return Ok(result);
     }
     match arg_name(selector).as_deref() {
@@ -2140,15 +2070,15 @@ pub(crate) fn internal_state_get(
                 .iter()
                 .map(|name| crate::atom_cache::put(name))
                 .collect::<Vec<_>>();
-            list(process, &names)
+            Ok(list(process, &names))
         }
-        Some("DbTable_words") => tuple(
+        Some("DbTable_words") => Ok(tuple(
             process,
             &[Term::small(56).unwrap(), Term::small(7).unwrap()],
-        ),
+        )),
         Some("check_io_debug") => {
             let stats = crate::check_io::debug_info();
-            tuple(
+            Ok(tuple(
                 process,
                 &[
                     Term::small(0).unwrap(),
@@ -2156,7 +2086,7 @@ pub(crate) fn internal_state_get(
                     Term::small(stats.driver_selects as i64).unwrap(),
                     Term::small(stats.nif_selects as i64).unwrap(),
                 ],
-            )
+            ))
         }
         Some("mmap") => Ok(Term::atom(arinsal_term::atoms::UNDEFINED)),
         // Port of erts/emulator/beam/erl_bif_info.c (erts_debug_get_internal_state_1,
@@ -2180,11 +2110,11 @@ pub(crate) fn internal_state_get(
         .int_from_i128(UNIQUE_MONOTONIC_INTEGER_STATE.load(Ordering::Relaxed) as i128)),
         Some("persistent_term") => {
             let map = OwnedTerm::Map(vec![(OwnedTerm::atom("table"), OwnedTerm::Int(64))]);
-            from_owned(
+            let result = from_owned(
                 &map,
                 &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
-            )
-            .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
+            );
+            Ok(result.unwrap_or_else(|_| erts_bif_prep_error(process, EXC_SYSTEM_LIMIT)))
         }
         Some("min_unique_monotonic_integer" | "min_unique_integer") => Ok(TermBuilder::new(
             &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
@@ -2224,12 +2154,12 @@ pub(crate) fn internal_state_get(
             let mut entries = Vec::with_capacity(by_pid.len());
             for (pid, nodes) in by_pid {
                 let Some(pid) = pid.to_term() else { continue };
-                let nodes = list(process, &nodes)?;
-                entries.push(tuple(process, &[pid, nodes])?);
+                let nodes = list(process, &nodes);
+                entries.push(tuple(process, &[pid, nodes]));
             }
-            list(process, &entries)
+            Ok(list(process, &entries))
         }
-        Some("node_and_dist_references") => node_and_dist_references(process),
+        Some("node_and_dist_references") => Ok(node_and_dist_references(process)),
         Some("memory") => {
             // Port of erts/emulator/beam/erl_bif_info.c (get_internal_state_1), OTP-29.1.1.
             let mut result = None;
@@ -2237,17 +2167,15 @@ pub(crate) fn internal_state_get(
                 .runtime
                 .scheduler()?
                 .with_thread_progress_blocked(|| {
-                    result = Some((|| {
-                        let values = crate::natives::sys::memory_values(process);
-                        let mut entries = Vec::with_capacity(values.len());
-                        for (name, value) in values {
-                            let value = int(process, value as usize);
-                            entries.push(tuple(process, &[crate::atom_cache::put(name), value])?);
-                        }
-                        list(process, &entries)
-                    })());
+                    let values = crate::natives::sys::memory_values(process);
+                    let mut entries = Vec::with_capacity(values.len());
+                    for (name, value) in values {
+                        let value = int(process, value as usize);
+                        entries.push(tuple(process, &[crate::atom_cache::put(name), value]));
+                    }
+                    result = Some(list(process, &entries));
                 });
-            result.expect("thread progress block runs the memory request")
+            Ok(result.expect("thread progress block runs the memory request"))
         }
         Some("processes") => {
             let processes = // Port of erts/emulator/beam/erl_ptab.c (erts_debug_ptab_list), OTP-29.1.1:
@@ -2258,9 +2186,9 @@ pub(crate) fn internal_state_get(
                     .iter()
                     .filter_map(|pid| pid.to_term())
                     .collect::<Vec<_>>();
-            list(process, &processes)
+            Ok(list(process, &processes))
         }
-        Some("processes_bif_info") => tuple(
+        Some("processes_bif_info") => Ok(tuple(
             process,
             &[
                 crate::atom_cache::put("ptab_list_bif_info"),
@@ -2274,7 +2202,7 @@ pub(crate) fn internal_state_get(
                 Term::small(75).unwrap(),
                 Term::small(0).unwrap(),
             ],
-        ),
+        )),
         Some("next_pid") => {
             let next = process
                 .runtime
@@ -2299,7 +2227,7 @@ pub(crate) fn internal_state_get(
                 None => Ok(Term::atom(arinsal_term::atoms::FALSE)),
             }
         }
-        _ => Err(badarg()),
+        _ => Ok(erts_bif_prep_error(process, EXC_BADARG)),
     }
 }
 
@@ -2310,12 +2238,12 @@ pub(crate) fn internal_state_set(
     selector: Term,
     value: Term,
 ) -> Result<Term, VmError> {
-    if selector == crate::atom_cache::put("available_internal_state") {
-        if value != Term::atom(arinsal_term::atoms::TRUE)
-            && value != Term::atom(arinsal_term::atoms::FALSE)
-        {
-            return Err(badarg());
-        }
+    if selector == crate::atom_cache::put("available_internal_state")
+        && matches!(
+            value.as_atom(),
+            Some(arinsal_term::atoms::TRUE | arinsal_term::atoms::FALSE)
+        )
+    {
         let previous = INTERNAL_STATE.swap(
             value == Term::atom(arinsal_term::atoms::TRUE),
             Ordering::Relaxed,
@@ -2353,7 +2281,7 @@ pub(crate) fn internal_state_set(
         }));
     }
     if !INTERNAL_STATE.load(Ordering::Relaxed) {
-        return Err(undef());
+        return Ok(erts_bif_prep_error(process, EXC_UNDEF));
     }
     // Port of erts/emulator/beam/erl_bif_info.c:5385-5400 (erts_debug_set_internal_state_2,
     // code_mod_permission), OTP-29.1.1: a busy permission suspends the caller in
@@ -2366,7 +2294,7 @@ pub(crate) fn internal_state_set(
             return Ok(Term::atom(arinsal_term::atoms::TRUE));
         }
         if value != Term::atom(arinsal_term::atoms::TRUE) {
-            return Err(badarg());
+            return Ok(erts_bif_prep_error(process, EXC_BADARG));
         }
         if crate::code_ix::try_seize_code_mod_permission(process) {
             return Ok(Term::atom(arinsal_term::atoms::TRUE));
@@ -2376,41 +2304,39 @@ pub(crate) fn internal_state_set(
             crate::bif_table::trap_export(crate::bif_table::BIF_ERTS_DEBUG_SET_INTERNAL_STATE_2);
         let reg = crate::beam_common::erts_proc_sched_x_reg_array(process);
         crate::natives::bif::erts_bif_prep_trap(process, reg, trap, &[selector, value]);
-        return Err(VmError::Freason(arinsal_term::exc::TRAP));
+        return Ok(Term::NON_VALUE);
     }
     if arg_name(selector).as_deref() == Some("wait") {
-        let kind = arg_name(value).ok_or_else(badarg)?;
-        if !matches!(
-            kind.as_str(),
-            "deallocations" | "timer_cancellations" | "aux_work" | "thread_progress"
-        ) {
-            return Err(badarg());
-        }
         // Port of erts/emulator/beam/erl_bif_info.c:5260 and erl_process.c:2499
         // (erts_debug_wait_completed), OTP-29.1.1: only one process at a time can wait; the
         // caller is suspended and the last thread to finish its wait resumes it, so `ok` is
         // returned to a process that schedule_out_process leaves out of the run queue.
-        let flags = match kind.as_str() {
-            "deallocations" => {
+        let flags = match arg_name(value).as_deref() {
+            Some("deallocations") => {
                 arinsal_sched::debug_wait_flags::ERTS_DEBUG_WAIT_COMPLETED_DEALLOCATIONS
             }
-            "timer_cancellations" => {
+            Some("timer_cancellations") => {
                 arinsal_sched::debug_wait_flags::ERTS_DEBUG_WAIT_COMPLETED_TIMER_CANCELLATIONS
             }
-            "aux_work" => arinsal_sched::debug_wait_flags::ERTS_DEBUG_WAIT_COMPLETED_AUX_WORK,
-            _ => arinsal_sched::debug_wait_flags::ERTS_DEBUG_WAIT_COMPLETED_THREAD_PROGRESS,
+            Some("aux_work") => arinsal_sched::debug_wait_flags::ERTS_DEBUG_WAIT_COMPLETED_AUX_WORK,
+            Some("thread_progress") => {
+                arinsal_sched::debug_wait_flags::ERTS_DEBUG_WAIT_COMPLETED_THREAD_PROGRESS
+            }
+            _ => return Ok(erts_bif_prep_error(process, EXC_BADARG)),
         };
         if !ctx.erts_debug_wait_completed(process, flags) {
-            return Err(VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT));
+            return Ok(erts_bif_prep_error(process, EXC_SYSTEM_LIMIT));
         }
         // erl_bif_info.c:5260-5261: ERTS_BIF_YIELD_RETURN (ERTS_VBUMP_ALL_REDS).
-        crate::bif_traps::vbump_all_reds(process);
-        return Ok(Term::atom(arinsal_term::atoms::OK));
+        return Ok(crate::natives::bif::erts_bif_prep_yield_return(
+            process,
+            Term::atom(arinsal_term::atoms::OK),
+        ));
     }
     match arg_name(selector).as_deref() {
         Some("reds_left") => {
             let Some(reductions) = to_owned(value).ok().and_then(|term| owned_signed(&term)) else {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             };
             if (0..=4000).contains(&reductions) {
                 process.heap.abi.fcalls = reductions as i32;
@@ -2420,7 +2346,7 @@ pub(crate) fn internal_state_set(
         Some("block" | "sleep" | "block_scheduler") => {
             let Some(milliseconds) = to_owned(value).ok().and_then(|term| owned_signed(&term))
             else {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             };
             if milliseconds > 0 {
                 let duration = std::time::Duration::from_millis(milliseconds as u64);
@@ -2434,14 +2360,14 @@ pub(crate) fn internal_state_set(
         }
         Some("test_long_gc_sleep") => {
             let Some(milliseconds) = to_owned(value).ok().and_then(|term| owned_uint(&term)) else {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             };
             TEST_LONG_GC_SLEEP.store(milliseconds, Ordering::Relaxed);
             return Ok(Term::atom(arinsal_term::atoms::TRUE));
         }
         Some("multizero_timeout_in_timeout") => {
             let Some(timeout) = to_owned(value).ok().and_then(|term| owned_signed(&term)) else {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             };
             // Port of erts/emulator/beam/erl_bif_info.c:4976-4996,5402-5412, OTP-29.1.1: a
             // timer callback that starts a zero timer callback from within a timer callback.
@@ -2455,7 +2381,7 @@ pub(crate) fn internal_state_set(
         }
         Some("next_pid") | Some("next_port") => {
             let Some(next) = to_owned(value).ok().and_then(|term| owned_uint(&term)) else {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             };
             let result = match arg_name(selector).as_deref() {
                 Some("next_pid") => process
@@ -2495,7 +2421,7 @@ pub(crate) fn internal_state_set(
                     .map(|value| value as u64)
                     .or_else(|| owned_uint(&term))
             }) else {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             };
             UNIQUE_MONOTONIC_INTEGER_STATE.store(state, Ordering::Relaxed);
             return Ok(Term::atom(arinsal_term::atoms::TRUE));
@@ -2505,7 +2431,7 @@ pub(crate) fn internal_state_set(
                 0
             } else {
                 let Some(value) = to_owned(value).ok().and_then(|term| owned_uint(&term)) else {
-                    return Err(badarg());
+                    return Ok(erts_bif_prep_error(process, EXC_BADARG));
                 };
                 value
             };
@@ -2519,7 +2445,7 @@ pub(crate) fn internal_state_set(
                 0
             } else {
                 let Some(value) = to_owned(value).ok().and_then(|term| owned_uint(&term)) else {
-                    return Err(badarg());
+                    return Ok(erts_bif_prep_error(process, EXC_BADARG));
                 };
                 value
             };
@@ -2532,7 +2458,10 @@ pub(crate) fn internal_state_set(
             let next = if value == Term::atom(arinsal_term::atoms::DEFAULT) {
                 -1
             } else {
-                super::erl_bif_binary::term_to_uint(value).ok_or_else(badarg)? as i64
+                let Some(limit) = super::erl_bif_binary::term_to_uint(value) else {
+                    return Ok(erts_bif_prep_error(process, EXC_BADARG));
+                };
+                limit as i64
             };
             let previous = super::erl_unicode::erts_unicode_set_loop_limit(next);
             return Ok(Term::make_small(previous));
@@ -2551,20 +2480,20 @@ pub(crate) fn internal_state_set(
         Some("inconsistent_heap") if value == Term::atom(arinsal_term::atoms::START) => {
             process.set_gc_enabled(false);
             let index = process.heap.used_words();
-            let broken = tuple(process, &[Term::atom(arinsal_term::atoms::OK)])?;
+            let broken = tuple(process, &[Term::atom(arinsal_term::atoms::OK)]);
             let base = process.heap.heap_bounds().0 as usize;
             let address = broken.tagged_word() & !7;
             let Some(word_index) = address
                 .checked_sub(base as u64)
                 .and_then(|offset| usize::try_from(offset / 8).ok())
             else {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             };
             if word_index != index
                 || !process.heap.debug_write_heap_word(word_index, 1234 << 6)
                 || !process.heap.debug_write_heap_word(word_index + 1, u64::MAX)
             {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             }
             return Ok(broken);
         }
@@ -2575,7 +2504,7 @@ pub(crate) fn internal_state_set(
                 .checked_sub(base as u64)
                 .and_then(|offset| usize::try_from(offset / 8).ok())
             else {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             };
             if !process.heap.debug_write_heap_word(word_index, 1 << 6)
                 || !process.heap.debug_write_heap_word(
@@ -2583,7 +2512,7 @@ pub(crate) fn internal_state_set(
                     Term::atom(arinsal_term::atoms::OK).tagged_word(),
                 )
             {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             }
             process.set_gc_enabled(true);
             return Ok(Term::atom(arinsal_term::atoms::OK));
@@ -2612,9 +2541,11 @@ pub(crate) fn internal_state_set(
                 .as_deref()
                 .and_then(|items| <&[Term; 2]>::try_from(items).ok().copied())
             else {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             };
-            let table = crate::raw::ets::tid2tab(table).map_err(|_| badarg())?;
+            let Ok(table) = crate::raw::ets::tid2tab(table) else {
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
+            };
             let random = arg_name(selector).as_deref() == Some("ets_debug_random_split_join");
             let enabled = on == Term::atom(arinsal_term::atoms::TRUE);
             // Port of erts/emulator/beam/erl_db.c (erts_ets_force_split,
@@ -2627,11 +2558,11 @@ pub(crate) fn internal_state_set(
                     table.debug_force_split(enabled)
                 }
             });
-            return if changed {
-                Ok(Term::atom(arinsal_term::atoms::OK))
+            return Ok(if changed {
+                Term::atom(arinsal_term::atoms::OK)
             } else {
-                Err(badarg())
-            };
+                erts_bif_prep_error(process, EXC_BADARG)
+            });
         }
         Some("ets_force_trap") => return Ok(Term::atom(arinsal_term::atoms::NOTSUP)),
         Some("proc_sig_buffers") if value == Term::atom(arinsal_term::atoms::TRUE) => {
@@ -2647,12 +2578,16 @@ pub(crate) fn internal_state_set(
         }
         Some("proc_sig_buffers") => return Ok(Term::atom(arinsal_term::atoms::NOTSUP)),
         Some("abort") => {
-            let reason = to_owned(value).map_err(|_| badarg())?;
+            let Ok(reason) = to_owned(value) else {
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
+            };
             eprintln!("{reason}");
             std::process::abort();
         }
         Some("broken_halt") => {
-            let reason = to_owned(value).map_err(|_| badarg())?;
+            let Ok(reason) = to_owned(value) else {
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
+            };
             eprintln!("{reason}");
             std::process::exit(1);
         }
@@ -2693,18 +2628,18 @@ pub(crate) fn internal_state_set(
         }
         Some("colliding_names") => {
             let Ok(owned) = to_owned(value) else {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             };
             let OwnedTerm::Tuple(parts) = &owned else {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             };
             let [OwnedTerm::Atom(name), count] = parts.as_slice() else {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             };
             let Some(count) = owned_uint(count) else {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             };
-            return colliding_names(process, name, count);
+            return Ok(colliding_names(process, name, count));
         }
         Some("fill_heap") => {
             let Some(fill_fullsweep) = to_owned(value).ok().and_then(|term| match &term {
@@ -2712,7 +2647,7 @@ pub(crate) fn internal_state_set(
                 OwnedTerm::Atom(name) if name == "false" => Some(false),
                 _ => None,
             }) else {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             };
             // Port of erts/emulator/beam/erl_bif_info.c (fill_heap): HeapWordsLeft is bounded
             // by HEAP_LIMIT, which leaves the redzone free.
@@ -2721,8 +2656,9 @@ pub(crate) fn internal_state_set(
                 let mut digits = vec![0; left - 1];
                 digits[left - 2] = 1;
                 let filler = BigInt::from_digits(digits, false);
-                from_owned(&OwnedTerm::BigInt(filler), &mut process.heap)
-                    .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
+                if from_owned(&OwnedTerm::BigInt(filler), &mut process.heap).is_err() {
+                    return Ok(erts_bif_prep_error(process, EXC_SYSTEM_LIMIT));
+                }
             }
             if fill_fullsweep {
                 process.heap.set_fullsweep_after(0);
@@ -2730,11 +2666,11 @@ pub(crate) fn internal_state_set(
             return Ok(Term::atom(arinsal_term::atoms::OK));
         }
         Some("mbuf") => {
-            return arinsal_term::copy_term(
+            let result = arinsal_term::copy_term(
                 value,
                 &mut arinsal_term::FragmentAlloc::new(&mut process.heap),
-            )
-            .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT));
+            );
+            return Ok(result.unwrap_or_else(|_| erts_bif_prep_error(process, EXC_SYSTEM_LIMIT)));
         }
         Some("make") if value == Term::atom(arinsal_term::atoms::MAGIC_REF) => {
             // Port of erts/emulator/beam/erl_bif_info.c (erts_debug_get_internal_state):
@@ -2748,11 +2684,11 @@ pub(crate) fn internal_state_set(
             let reference = TermBuilder::new(&mut process.heap).magic_ref(owner);
             let address = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
                 .int_from_i128(address as i128);
-            return tuple(process, &[reference, address]);
+            return Ok(tuple(process, &[reference, address]));
         }
         Some("binary") => {
             let Some(size) = to_owned(value).ok().and_then(|term| owned_signed(&term)) else {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             };
             let Ok(size) = usize::try_from(size) else {
                 return Ok(Term::atom(arinsal_term::atoms::FALSE));
@@ -2762,13 +2698,13 @@ pub(crate) fn internal_state_set(
                 return Ok(Term::atom(arinsal_term::atoms::FALSE));
             }
             bytes.resize(size, 0);
-            return TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-                .binary(&bytes)
-                .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT));
+            let result = TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
+                .binary(&bytes);
+            return Ok(result.unwrap_or_else(|_| erts_bif_prep_error(process, EXC_SYSTEM_LIMIT)));
         }
         Some("node_tab_delayed_delete") => {
             let Some(timeout) = to_owned(value).ok().and_then(|term| owned_signed(&term)) else {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             };
             ctx.block_thread_progress(std::time::Duration::ZERO);
             crate::node_tables::test_node_tab_delayed_delete(timeout);
@@ -2776,44 +2712,27 @@ pub(crate) fn internal_state_set(
         }
         Some("remove_dflags") => {
             let Some(flags) = to_owned(value).ok().and_then(|term| owned_uint(&term)) else {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             };
             if flags & crate::node_tables::DFLAG_DIST_MANDATORY != 0 {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             }
             crate::node_tables::test_remove_dflags(Some(flags));
             return Ok(Term::atom(arinsal_term::atoms::OK));
         }
-        Some("code_mod_permission") => {
-            let acquire = match arg_name(value).as_deref() {
-                Some("true") => true,
-                Some("false") => false,
-                _ => return Err(badarg()),
-            };
-            // Port of erts/emulator/beam/erl_bif_info.c:5385-5400, OTP-29.1.1: a failed seize
-            // yields through the BIF continuation (bif_traps.rs), so only a release gets here.
-            if acquire {
-                return Err(VmError::Unsupported(
-                    "code_mod_permission must resume through its BIF continuation".into(),
-                ));
-            }
-            let runtime = process.runtime;
-            crate::code_ix::release_code_mod_permission(runtime);
-            return Ok(Term::atom(arinsal_term::atoms::TRUE));
-        }
         Some("process_uniq_counter") => {
             let Some(counter) = to_owned(value).ok().and_then(|term| owned_signed(&term)) else {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             };
             process.heap.abi.uniq = counter;
             return Ok(Term::atom(arinsal_term::atoms::OK));
         }
         Some("proc_sig_block") => {
             let Ok(owned) = to_owned(value) else {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             };
             let OwnedTerm::Tuple(parts) = &owned else {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             };
             let [
                 OwnedTerm::Pid {
@@ -2825,13 +2744,13 @@ pub(crate) fn internal_state_set(
                 time,
             ] = parts.as_slice()
             else {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             };
             let Some(milliseconds) = owned_signed(time) else {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             };
             if node != "nonode@nohost" {
-                return Err(badarg());
+                return Ok(erts_bif_prep_error(process, EXC_BADARG));
             }
             let pid = arinsal_sched::Pid::new(*id, *serial);
             let runtime = process.runtime;
@@ -2851,7 +2770,7 @@ pub(crate) fn internal_state_set(
         }
         _ => {}
     }
-    Err(badarg())
+    Ok(erts_bif_prep_error(process, EXC_BADARG))
 }
 
 /// Port of erts/emulator/beam/erl_bif_trace.c:3276-3388, OTP-29.1.1.
@@ -3169,7 +3088,7 @@ fn enqueue_sysmon(
     runtime: &'static crate::process::Runtime,
     from: arinsal_sched::Pid,
     receiver: arinsal_sched::Pid,
-    message: Message,
+    message: crate::erl_trace::SysMsg,
 ) {
     if runtime.scheduler().is_ok()
         && let Some(to) = receiver.to_term()

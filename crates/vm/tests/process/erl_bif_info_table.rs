@@ -57,8 +57,19 @@ run(warning_map) ->
     error_logger:warning_map();
 run(internal_state) ->
     {err(fun() -> erts_debug:get_internal_state(reds_left) end),
+     err(fun() -> erts_debug:set_internal_state(available_internal_state, invalid) end),
      erts_debug:set_internal_state(available_internal_state, true),
      erts_debug:get_internal_state(available_internal_state),
+     err(fun() -> erts_debug:get_internal_state(unknown_selector) end),
+     err(fun() -> erts_debug:get_internal_state({atom, -1}) end),
+     err(fun() -> erts_debug:get_internal_state([internal_hash, x]) end),
+     err(fun() -> erts_debug:get_internal_state({make_unique_integer, -1, 0}) end),
+     err(fun() -> erts_debug:get_internal_state({fake_scheduler_bindings, invalid}) end),
+     err(fun() -> erts_debug:get_internal_state({reader_groups_map, 1 bsl 32}) end),
+     err(fun() -> erts_debug:get_internal_state({term_to_binary, x, [invalid]}) end),
+     erts_debug:get_internal_state({term_to_binary, x, []}),
+     err(fun() -> erts_debug:set_internal_state(wait, invalid) end),
+     erts_debug:set_internal_state(wait, thread_progress),
      erts_debug:set_internal_state(available_internal_state, false)};
 run(statistics) ->
     err(fun() -> erlang:statistics(not_a_key) end).

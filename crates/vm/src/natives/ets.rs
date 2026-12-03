@@ -16,7 +16,6 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
 use std::sync::atomic::Ordering as AtomicOrdering;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 static ETS_REVERSE_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
@@ -285,14 +284,14 @@ pub(crate) fn ets_new_2(
 // Port of erts/emulator/beam/erl_db.c (ets_give_away_3), OTP-29.1.1.
 pub(crate) fn ets_give_away(
     caller_header: *mut arinsal_beamasm::ProcessHeader,
-    c_p: &arinsal_sched::Process<Process>,
+    c_p: &crate::erl_process::Process<Process>,
     esdp: &ErtsSchedulerData<Process>,
     target: Term,
     new_owner: Term,
     gift: Term,
 ) -> Result<Term, VmError> {
     let group = esdp.no() - 1;
-    let give = |recipient: Option<&arinsal_sched::Process<Process>>| {
+    let give = |recipient: Option<&crate::erl_process::Process<Process>>| {
         let process = crate::native_hooks::process_from_header(caller_header)
             .expect("the give-away caller holds MAIN after target lookup");
         let caller = direct_caller(process).ok_or_else(badarg)?;
@@ -338,7 +337,7 @@ pub(crate) fn ets_give_away(
 // Port of erts/emulator/beam/erl_db.c (send_ets_transfer_message), OTP-29.1.1.
 fn send_ets_transfer_message(
     esdp: &ErtsSchedulerData<Process>,
-    recipient: &arinsal_sched::Process<Process>,
+    recipient: &crate::erl_process::Process<Process>,
     table: &arinsal_ets::TableLock,
     caller: Term,
     gift: Term,
@@ -452,7 +451,7 @@ pub(crate) fn err(heap: &mut ProcessHeap, error: EtsError) -> VmError {
 // Port of erts/emulator/beam/erl_db.c:628-680 (save_owned_table, delete_owned_table:
 // erts_proc_lock(p, ERTS_PROC_LOCK_STATUS), erts_psd_get/erts_psd_set), OTP-29.1.1.
 pub(crate) fn with_owned_tables<R>(
-    owner: &arinsal_sched::Process<Process>,
+    owner: &crate::erl_process::Process<Process>,
     body: impl FnOnce(&mut Option<arinsal_ets::OwnedTable>) -> R,
 ) -> R {
     use crate::proc_create::raw::{
@@ -477,7 +476,7 @@ pub(crate) fn with_owned_tables<R>(
 // Port of erts/emulator/beam/erl_db.c (`free_table_continue`, `delete_owned_table`,
 // `table_dec_refc`, `schedule_free_dbtable`), OTP-29.1.1.
 pub(crate) fn free_table_continue(
-    owner: &arinsal_sched::Process<Process>,
+    owner: &crate::erl_process::Process<Process>,
     esdp: &ErtsSchedulerData<Process>,
     deleting: &arinsal_ets::OwnedTable,
     reds: &mut isize,
@@ -555,7 +554,7 @@ pub(crate) fn free_table_fixations(
 // Port of erts/emulator/beam/erl_db.c (give_away_to_heir), OTP-29.1.1.
 pub(crate) fn give_away_to_heir<'a>(
     esdp: &ErtsSchedulerData<Process>,
-    c_p: &arinsal_sched::Process<Process>,
+    c_p: &crate::erl_process::Process<Process>,
     shared: &'a arinsal_ets::TableLock,
     mut table: arinsal_ets::TableWriteGuard<'a, Table>,
 ) -> Option<arinsal_ets::TableWriteGuard<'a, Table>> {
@@ -625,8 +624,8 @@ pub(crate) fn give_away_to_heir<'a>(
 // Port of erts/emulator/beam/erl_db.c (give_away_to_heir), OTP-29.1.1.
 fn transfer_to_heir<'a>(
     esdp: &ErtsSchedulerData<Process>,
-    c_p: &arinsal_sched::Process<Process>,
-    recipient: &arinsal_sched::Process<Process>,
+    c_p: &crate::erl_process::Process<Process>,
+    recipient: &crate::erl_process::Process<Process>,
     shared: &'a arinsal_ets::TableLock,
     mut table: arinsal_ets::TableWriteGuard<'a, Table>,
     owner: Term,
@@ -647,8 +646,8 @@ fn transfer_to_heir<'a>(
 /// Transfer one table while its write lock and the recipient MAIN lock are held.
 // Port of erts/emulator/beam/erl_db.c::ets_give_away_3 and ::give_away_to_heir, OTP-29.1.1.
 fn transfer_owned_table_locked(
-    from: &arinsal_sched::Process<Process>,
-    to: &arinsal_sched::Process<Process>,
+    from: &crate::erl_process::Process<Process>,
+    to: &crate::erl_process::Process<Process>,
     table_lock: &arinsal_ets::TableLock,
     table: &mut Table,
     to_term: Term,
@@ -1564,7 +1563,7 @@ fn continue_busy_table(
 // Port of erts/emulator/beam/erl_db.c (ets_delete_1, free_table_continue), OTP-29.1.1.
 pub(crate) fn ets_delete_1(
     process: &mut Process,
-    c_p: &arinsal_sched::Process<Process>,
+    c_p: &crate::erl_process::Process<Process>,
     esdp: &ErtsSchedulerData<Process>,
     target: Term,
 ) -> Result<Term, VmError> {
@@ -1672,33 +1671,21 @@ pub(crate) fn ets_internal_delete_all_2(
 ///
 /// Port of erts/emulator/beam/erl_db.c, fix_table_locked, OTP-29.1.1.
 pub(crate) fn fix_table(process: &mut Process, table: &Table, caller: Term) -> Result<(), VmError> {
-    let micros = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| badarg())?
-        .as_micros();
-    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    let system_time = TermBuilder::new(&mut heap)
-        .tuple(&[
-            Term::small((micros / 1_000_000_000_000) as i64).ok_or_else(badarg)?,
-            Term::small(((micros / 1_000_000) % 1_000_000) as i64).ok_or_else(badarg)?,
-            Term::small((micros % 1_000_000) as i64).ok_or_else(badarg)?,
-        ])
-        .map_err(|_| system_limit())?;
-    let monotonic_time = TermBuilder::new(&mut heap)
-        .int_from_i128(arinsal_erts_process::erl_time_sup::monotonic_time_nanos());
-    let probe = process.signal_probe().copied();
-    with_current_fixed_tables(&process.psd, |fixations| {
-        let inserted = table
-            .fix_table_for_at(caller, system_time, monotonic_time, fixations)
-            .map_err(|error| err(&mut process.heap, error))?;
-        if inserted {
-            probe
-                .expect("ETS fixation runs on the current process")
-                .proc_flags()
-                .fetch_or(arinsal_sched::proc_flags::USING_DB, AtomicOrdering::Relaxed);
-        }
-        Ok(())
+    let inserted = with_current_fixed_tables(&process.psd, |fixations| {
+        arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
+            table.fix_table_locked(caller, esdp, fixations)
+        })
+        .expect("ETS fixation runs on a scheduler")
     })
+    .map_err(|error| err(&mut process.heap, error))?;
+    if inserted {
+        process
+            .signal_probe()
+            .expect("ETS fixation runs on the current process")
+            .proc_flags()
+            .fetch_or(arinsal_sched::proc_flags::USING_DB, AtomicOrdering::Relaxed);
+    }
+    Ok(())
 }
 
 mod select_chunk;
@@ -2330,9 +2317,7 @@ pub(crate) fn unfix_table_locked(
 ) -> Result<(), EtsError> {
     match table {
         TableGuard::Read(table) => table.unfix_table_for_shared(caller, process),
-        TableGuard::Write(table) => {
-            table.safe_fixtable_for_at(caller, false, Term::NIL, Term::NIL, process)
-        }
+        TableGuard::Write(table) => table.unfix_table_write_locked(caller, process),
     }
 }
 

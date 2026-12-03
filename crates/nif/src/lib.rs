@@ -46,8 +46,8 @@ pub use res_monitor::{
 pub use resources::{
     LibraryRefs, enif_alloc_resource, enif_get_resource, enif_init_resource_type,
     enif_keep_resource, enif_make_resource, enif_open_resource_type, enif_open_resource_type_x,
-    enif_release_resource, resource_data_for_type, resource_down, resource_magic_orig_size,
-    resource_stop, resource_stop_data, resource_term, resource_type_name,
+    enif_release_resource, enif_sizeof_resource, resource_data_for_type, resource_down,
+    resource_magic_orig_size, resource_stop, resource_stop_data, resource_term, resource_type_name,
 };
 
 // C ABI entry points implemented by shim.c and resolved by dynamically loaded NIFs.
@@ -648,11 +648,13 @@ impl ErlNifEnv {
     ///
     /// Port of erts/emulator/beam/erl_nif.c:249-282 (erts_pre_nif), OTP-29.1.1.
     pub fn pre_nif(p: &mut ProcessHeap) -> Self {
-        let hp = p.abi.htop;
-        let hp_end = p.heap_limit();
+        raw::pre_nif(std::ptr::from_mut(p))
+    }
+
+    fn with_process_heap(proc: *mut ProcessHeap, hp: *mut u64, hp_end: *mut u64) -> Self {
         Self::with_heap(
             EnvHeap::Proc(ProcEnv {
-                proc: p,
+                proc,
                 hp,
                 hp_end,
                 heap_frag: ptr::null_mut(),
@@ -695,15 +697,14 @@ impl ErlNifEnv {
 
     /// Change `env->proc` to the dirty shadow that uses the cached heap cursors.
     // Port of erts/emulator/beam/erl_nif.c:453 (erts_call_dirty_nif), OTP-29.1.1.
-    pub fn bind_dirty_shadow(&mut self, shadow: &mut ProcessHeap) -> *mut ProcessHeap {
+    fn bind_dirty_shadow_heap(&mut self, shadow: *mut ProcessHeap, hp: *mut u64, hp_end: *mut u64) {
         let p = self
             .heap
             .proc_env()
             .expect("a dirty NIF uses a process environment");
-        debug_assert_eq!(p.hp, shadow.abi.htop);
-        debug_assert_eq!(p.hp_end, shadow.heap_limit());
+        debug_assert_eq!(p.hp, hp);
+        debug_assert_eq!(p.hp_end, hp_end);
         p.proc = shadow;
-        p.proc
     }
 }
 
@@ -724,6 +725,20 @@ pub fn env_tracee(env: *mut ErlNifEnv) -> *const c_void {
 /// Whether a live NIF environment is bound to an active process heap.
 pub fn env_is_process_bound(env: *mut ErlNifEnv) -> bool {
     raw::environment_is_process_bound(env)
+}
+
+/// Publish the environment's heap cursors before a process-bound runtime operation.
+// Port of erts/emulator/beam/erl_nif.c:571-590 (flush_env), OTP-29.1.1.
+pub fn flush_env(env: *mut ErlNifEnv) {
+    raw::deref_mut(env).flush_env();
+}
+
+/// Reload the environment's heap cursors after a process-bound runtime operation.
+// Port of erts/emulator/beam/erl_nif.c:592-607 (cache_env), OTP-29.1.1.
+pub fn cache_env(env: *mut ErlNifEnv) {
+    if let Some(proc) = raw::deref_mut(env).heap.proc_env() {
+        proc.cache_env();
+    }
 }
 
 /// Take the message heap chain from a process-independent environment.
@@ -992,33 +1007,10 @@ impl NifLibrary {
     pub fn function(&self, index: usize) -> Option<&NifFunction> {
         self.functions.get(index)
     }
-    /// Invoke `fptr`, a function of this library or a function a wrapper scheduled. `dirty`
-    /// marks a call of a dirty NIF, which the on-halt callback waits for. An exception or a
-    /// TRAP (`enif_schedule_nif`) returns `THE_NON_VALUE` with `p`'s `freason` set.
-    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:623-677 (beam_jit_call_nif with
-    // `NifMod`: the environment takes `priv_data` from the library), OTP-29.1.1.
-    pub fn call(
-        &self,
-        p: &mut ProcessHeap,
-        (fptr, argv, argc): (NifFn, *const Term, usize),
-        dirty: bool,
-        tracee: *const c_void,
-    ) -> Term {
-        step(
-            (&self.priv_data, &self.halt_calls, dirty),
-            p,
-            tracee,
-            fptr,
-            (argv, argc),
-        )
-    }
-
-    /// Prepare a dirty call's environment while the real process still holds MAIN.
-    // Port of erts/emulator/beam/erl_nif.c:451-460 (erts_call_dirty_nif), OTP-29.1.1.
-    pub fn pre_dirty_nif(&self, p: &mut ProcessHeap) -> ErlNifEnv {
-        let mut env = ErlNifEnv::pre_nif(p);
-        env.priv_data = self.priv_data.load(Ordering::Acquire);
-        env
+    /// Invoke a function of this library or a scheduled function in its prepared environment.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:653 (beam_jit_call_nif), OTP-29.1.1.
+    pub fn call(&self, env: &mut ErlNifEnv, fptr: NifFn, args: (*const Term, usize)) -> Term {
+        call_fptr(env, fptr, args)
     }
 
     /// Invoke a dirty callback between release and reacquisition of the real process's MAIN.
@@ -1030,7 +1022,7 @@ impl NifLibrary {
         args: (*const Term, usize),
     ) -> Term {
         let _call = self.halt_calls.enter();
-        call_fptr(env, fptr, args)
+        self.call(env, fptr, args)
     }
     /// One call of `fptr` without a process context: the environment is process independent
     /// (the "phony" one), so nothing the call allocates is on a process heap and only an

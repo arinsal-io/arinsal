@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 mod raw;
 pub(crate) use raw::TraceMessageQueues;
 
+use super::{Inner, Local, Pid, Process, RunCtx, Scheduler, Task, mailbox::psflg, misc_aux_work};
 use crate::sig_queue::SignalQueue;
-use crate::{Inner, Pid, Process, RunCtx, Scheduler, Task, mailbox::psflg, misc_aux_work};
 use arinsal_term::Term;
 
 /// `F_SENSITIVE` in the all-trace-flags word.
@@ -101,7 +101,7 @@ impl<T: Task> Scheduler<T> {
         tracee: &Process<T>,
         sender: Option<Pid>,
         receiver: Pid,
-        prepare: impl FnOnce() -> Option<T::Message>,
+        prepare: impl FnOnce() -> Option<crate::MessageNode<T::Message>>,
     ) -> bool {
         self.with_proc_lookup_raw(receiver, |target| {
             if target.input.state().load(Ordering::Relaxed) & psflg::EXITING != 0 {
@@ -111,7 +111,8 @@ impl<T: Task> Scheduler<T> {
             let Some(message) = prepare() else {
                 return false;
             };
-            let mut message = crate::plain_message_node(from, message);
+            let mut message = message;
+            message.set_from(from);
             let mut queue = tracee.lock_trace();
             let pending = queue.for_receiver(receiver);
             if pending.is_none()
@@ -177,13 +178,13 @@ impl<T: Task> Inner<T> {
         messages: &mut SignalQueue<crate::Event<T::Message>>,
         num_msgs: usize,
         msgq: Option<crate::ProcLockGuard<'a, SignalQueue<crate::Event<T::Message>>>>,
-        local: Option<&crate::Local<T>>,
+        local: Option<&Local<T>>,
     ) {
         if sender == Some(target.pid()) {
             target.set_maybe_self_sigs();
         }
         let pending = if msgq.is_some() && sender.is_some() {
-            crate::with_pending_slot(local, |slot| slot.take_for(target.id())).flatten()
+            super::with_pending_slot(local, |slot| slot.take_for(target.id())).flatten()
         } else {
             local.and_then(|local| local.pending_signal.take_for(target.id()))
         };
@@ -212,7 +213,7 @@ impl<T: Task> Inner<T> {
                     .pop_front_signal()
                     .expect("prepended pending signal");
                 let previous =
-                    crate::with_pending_slot(local, |slot| slot.replace(target.pid(), pending))
+                    super::with_pending_slot(local, |slot| slot.replace(target.pid(), pending))
                         .expect("a pending signal belongs to a normal scheduler");
                 debug_assert!(previous.is_none());
             }
@@ -223,7 +224,7 @@ impl<T: Task> Inner<T> {
     pub(crate) fn flush_trace_messages(
         &self,
         tracee: &Process<T>,
-        local: Option<&crate::Local<T>>,
+        local: Option<&Local<T>>,
     ) -> i32 {
         raw::flush(tracee, |receiver, messages, num_msgs| {
             let queue = |target: &crate::ProcRef<T>| {

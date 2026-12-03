@@ -478,7 +478,6 @@ fn halt(
         crate::erts_exit(status);
     }
 
-    let runtime = process.runtime;
     let timeout = combined_flush_timeout(flush_timeout);
     let timeout = timeout.map(|ms| {
         (
@@ -486,19 +485,7 @@ fn halt(
             halt_flush_timeout_callback as arinsal_sched::TimerCallback,
         )
     });
-    let _ = ctx.begin_halt_with_start(
-        status,
-        timeout,
-        super::nif::notify_halt,
-        move |progress| crate::port::halt_reap_ports(runtime, progress),
-        move |status| {
-            super::nif::execute_late_on_halt();
-            arinsal_drv::flush_async_exit();
-            super::nif::wait_for_halt_calls();
-            flush_stdio();
-            crate::erts_exit(status);
-        },
-    );
+    ctx.begin_halt(status, timeout);
     // bif.c:4355-4359: this process waits for the halt to terminate the runtime, suspended,
     // with a dummy trap to its own trap export.
     crate::suspend::suspend_self(process);
@@ -610,11 +597,6 @@ fn write_halt_crash_dump(message: &str) -> std::io::Result<std::path::PathBuf> {
 
 fn owned(term: Term) -> Result<OwnedTerm, VmError> {
     arinsal_term::to_owned(term).map_err(|_| badarg())
-}
-
-fn flush_stdio() {
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
 }
 
 fn badarg() -> VmError {

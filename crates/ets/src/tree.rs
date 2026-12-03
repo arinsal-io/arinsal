@@ -639,7 +639,7 @@ mod tests {
     /// the in-order sequence, and `slot_search` agrees with the sequence from any stack state.
     #[test]
     fn avl_operations_match_a_sorted_set() {
-        let _registration = arinsal_difftest::register_ets_test_thread();
+        let _registration = arinsal_vm::nif_test_support::register_ets_test_thread();
         let mut heap = VecHeap::new();
         let mut rng = Lcg(7);
         let mut tree = TreeRoot::new();
@@ -683,7 +683,7 @@ mod tests {
     /// Splitting a tree and joining the halves again gives back the same sequence in a valid tree.
     #[test]
     fn split_and_join_round_trip() {
-        let _registration = arinsal_difftest::register_ets_test_thread();
+        let _registration = arinsal_vm::nif_test_support::register_ets_test_thread();
         let mut heap = VecHeap::new();
         for size in [2_i64, 3, 10, 100, 777] {
             let mut tree = TreeRoot::new();

@@ -3,7 +3,6 @@ use arinsal_sched::{
     Config, ErtsThrPrgrLaterOp, Payload, Pid, Scheduler, Signal, Task,
     erts_schedule_thr_prgr_later_cleanup_op_current,
 };
-use arinsal_term_test_symbols as _;
 use similar_asserts::assert_eq;
 pub mod common;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -111,7 +110,13 @@ fn per_pair_ordering_across_messages_and_signals() {
                     .unwrap();
             } else {
                 sched
-                    .send(senders[s], receivers[r], sequence as u32)
+                    .send(
+                        senders[s],
+                        receivers[r],
+                        arinsal_sched::erts_alloc_message_term(arinsal_term::Term::make_small(
+                            sequence as i64,
+                        )),
+                    )
                     .unwrap();
             }
             expected[r][s].push((sequence as u32, signal));
@@ -186,7 +191,13 @@ fn million_tasks_ten_workers_no_lost_wakeup() {
                 for _ in 0..sends / 10 {
                     x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
                     let to = pids[(x as usize) % pids.len()];
-                    sched.send(pids[worker], to, ()).unwrap();
+                    sched
+                        .send(
+                            pids[worker],
+                            to,
+                            arinsal_sched::erts_alloc_message_term(arinsal_term::Term::NIL),
+                        )
+                        .unwrap();
                 }
             });
         }
@@ -401,7 +412,13 @@ fn hot_mailbox_repeated_waits_do_not_lose_wakes() {
             let sched = &sched;
             scope.spawn(move || {
                 for _ in 0..25_000 {
-                    sched.send(pid, pid, ()).unwrap();
+                    sched
+                        .send(
+                            pid,
+                            pid,
+                            arinsal_sched::erts_alloc_message_term(arinsal_term::Term::NIL),
+                        )
+                        .unwrap();
                 }
             });
         }
@@ -440,7 +457,13 @@ fn worker_blocks_preserve_sender_message_signal_order() {
                 WorkKind::Producer(to) => {
                     for sequence in 0..1_000 {
                         if sequence % 2 == 0 {
-                            ctx.send(*to, sequence).unwrap();
+                            ctx.send(
+                                *to,
+                                arinsal_sched::erts_alloc_message_term(
+                                    arinsal_term::Term::make_small(sequence as i64),
+                                ),
+                            )
+                            .unwrap();
                         } else {
                             ctx.signal(
                                 *to,
@@ -548,7 +571,11 @@ fn ping_pong_gives_external_work_a_turn() {
                     if ctx.receive().is_some() {
                         let value = count.fetch_add(1, Ordering::Relaxed) + 1;
                         if value < LIMIT {
-                            ctx.send(*to, ()).unwrap();
+                            ctx.send(
+                                *to,
+                                arinsal_sched::erts_alloc_message_term(arinsal_term::Term::NIL),
+                            )
+                            .unwrap();
                         }
                     }
                     {
@@ -591,7 +618,13 @@ fn ping_pong_gives_external_work_a_turn() {
             .unwrap(),
         second
     );
-    sched.send(first, first, ()).unwrap();
+    sched
+        .send(
+            first,
+            first,
+            arinsal_sched::erts_alloc_message_term(arinsal_term::Term::NIL),
+        )
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while count.load(Ordering::Relaxed) < 100 && Instant::now() < deadline {
         std::thread::yield_now();
@@ -1111,7 +1144,13 @@ fn wait_timer_keeps_its_position_across_reentry() {
         })
         .unwrap();
     std::thread::sleep(Duration::from_millis(100));
-    sched.send(pid, pid, ()).unwrap();
+    sched
+        .send(
+            pid,
+            pid,
+            arinsal_sched::erts_alloc_message_term(arinsal_term::Term::NIL),
+        )
+        .unwrap();
     let deadline = start + Duration::from_secs(5);
     while fired.lock().unwrap().is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));

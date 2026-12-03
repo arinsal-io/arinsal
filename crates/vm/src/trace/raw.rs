@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 /// Walk the running process's tracer refs under MAIN.
 // Port of erts/emulator/beam/erl_trace.c:704-714 (trace_sched), OTP-29.1.1.
 pub(crate) fn for_each_tracer_ref(
-    tracee: &arinsal_sched::Process<crate::Process>,
+    tracee: &crate::erl_process::Process<crate::Process>,
     remove: impl FnMut(&super::TracerRef) -> bool,
 ) {
     // SAFETY: schedule and send tracing hold tracee MAIN throughout, and the callback only

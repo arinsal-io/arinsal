@@ -11,8 +11,8 @@ use crate::Process;
 
 /// What a dirty job hands back to its process.
 pub(crate) enum DirtyDone {
-    Nif(arinsal_term::Term, arinsal_nif::ErlNifEnv),
-    Bif(crate::natives::bif::DirtyBifDone),
+    Nif(arinsal_term::Term, arinsal_nif::ErlNifEnv, *mut Process),
+    Bif(crate::natives::bif::DirtyBifDone, Box<Process>),
 }
 
 /// Whether the process whose NIF is running is exiting.
@@ -36,30 +36,36 @@ impl Process {
         esdp: &crate::process::SchedulerData,
     ) {
         let done = result
-            .downcast::<(DirtyDone, Box<Process>)>()
+            .downcast::<DirtyDone>()
             .expect("dirty call returns its result and shadow");
-        let (done, sproc) = *done;
         // erl_nif.c:529 and bif.c:5815: a shadow still flushes when its real process is
         // EXITING, but leaves the exit PC and registers belonging to the normal scheduler.
-        let exiting = c_p.state().load(Ordering::Acquire) & arinsal_sched::psflg::EXITING != 0;
-        let env = match done {
-            DirtyDone::Nif(result, mut env) => {
-                assert!(esdp.current_nif.take().is_some());
-                if !exiting {
+        let exiting = |c_p: &crate::process::CP<'_>| {
+            c_p.state().load(Ordering::Acquire) & arinsal_sched::psflg::EXITING != 0
+        };
+        let (sproc, env) = match *done {
+            DirtyDone::Nif(result, mut env, shadow) => {
+                crate::natives::nif::clear_dirty_nif(esdp, c_p, shadow);
+                if !exiting(c_p) {
                     crate::process::erts_dirty_sched_x_reg_array(|reg| {
-                        crate::natives::nif::erts_call_dirty_nif_finish(c_p, &env, result, reg)
+                        crate::natives::nif::erts_call_dirty_nif_finish(
+                            c_p, shadow, &mut env, result, reg,
+                        )
                     });
                 }
                 env.flush_env();
-                Some(env)
+                (
+                    crate::raw::dirty_shadow::reclaim_dirty_nif_shadow(shadow),
+                    Some(env),
+                )
             }
-            DirtyDone::Bif(done) => {
-                if !exiting {
+            DirtyDone::Bif(done, shadow) => {
+                if !exiting(c_p) {
                     crate::process::erts_dirty_sched_x_reg_array(|reg| {
                         crate::natives::bif::erts_call_dirty_bif_finish(c_p, done, reg)
                     });
                 }
-                None
+                (shadow, None)
             }
         };
         // Port of erts/emulator/beam/erl_process.c (erts_dirty_process_main: the process

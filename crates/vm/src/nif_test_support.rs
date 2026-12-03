@@ -2,7 +2,7 @@
 //! Port of erts/emulator/beam/erl_process.c (erts_init_scheduling, erts_start_schedulers).
 
 use arinsal_sched::{CP, Config, ErtsSchedulerData, Scheduler, Task, UnmanagedRegistration};
-use std::sync::{Once, OnceLock, mpsc};
+use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 
 #[allow(unsafe_code)]
@@ -24,19 +24,11 @@ impl Task for TestProcess {
     }
 }
 
-/// Run the allocator portion of `erl_init.c::early_init` for a standalone test process.
-pub fn start_test_allocators() {
-    static START: Once = Once::new();
-    START.call_once(|| {
-        arinsal_alloc::typed::configure(1, 0).expect("start emulator allocators");
-    });
-}
-
 /// Start the real scheduler aux queues before a standalone test loads a NIF library.
 pub fn start_nif_test_scheduler() {
     static SCHEDULER: OnceLock<Scheduler<TestProcess>> = OnceLock::new();
     SCHEDULER.get_or_init(|| {
-        start_test_allocators();
+        arinsal_alloc::typed::start_test_allocators();
         let scheduler = Scheduler::erts_init_scheduling(
             Config {
                 workers: 1,

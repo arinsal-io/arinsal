@@ -274,15 +274,11 @@ pub(crate) extern "C" fn erts_debug_breakpoint_2(
 }
 
 fn badarg() -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-        arinsal_term::atoms::BADARG,
-    )))
+    VmError::Freason(arinsal_term::exc::EXC_BADARG)
 }
 
 fn undef() -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-        arinsal_term::atoms::UNDEF,
-    )))
+    VmError::Freason(arinsal_term::exc::EXC_UNDEF)
 }
 
 fn integer(value: usize) -> O {
@@ -298,11 +294,7 @@ fn from_owned_term(process: &mut Process, value: &O) -> Result<Term, VmError> {
         value,
         &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
     )
-    .map_err(|_| {
-        VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-            arinsal_term::atoms::SYSTEM_LIMIT,
-        )))
-    })
+    .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
 }
 
 fn bool_term(value: bool) -> O {

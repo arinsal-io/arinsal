@@ -64,10 +64,9 @@ struct QueuedMessage;
 #[cfg(test)]
 impl QueuedMessage {
     fn node(term: Term, data: Option<MessageData>, token: Term) -> MessageNode {
-        let mut message = Message::immediate(term);
-        message.data = data;
-        message.token = token;
-        arinsal_sched::plain_message_node(Pid::from_data(0).into(), message)
+        let mut node = MessageNode::new_message(MessageWords { data, term, token }, 0);
+        node.set_from(Pid::from_data(0).into());
+        node
     }
 }
 
@@ -204,12 +203,8 @@ impl MessageQueue {
     #[cfg(test)]
     /// Append a scheduler message while applying the active queue policy.
     // Port of erts/emulator/beam/erl_message.c:698 (erts_send_message), OTP-29.1.1.
-    pub(crate) fn push_message(&mut self, message: Message) -> Result<(), VmError> {
-        debug_assert!(
-            !message.combined(),
-            "a message with inline data stays in its node"
-        );
-        let node = arinsal_sched::plain_message_node(Pid::from_data(0).into(), message);
+    pub(crate) fn push_message(&mut self, mut node: MessageNode) -> Result<(), VmError> {
+        node.set_from(Pid::from_data(0).into());
         self.entries.push_back(node);
         Ok(())
     }

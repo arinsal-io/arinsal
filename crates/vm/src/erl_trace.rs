@@ -79,9 +79,11 @@ pub(crate) fn init_sys_msg_dispatcher(runtime: &'static Runtime) -> Result<(), c
     Ok(())
 }
 
+/// `msg` and `bp` of an `ErtsSysMsgQ`: the term and the message buffer it was built in.
+pub(crate) type SysMsg = (Term, Option<arinsal_term::message::MessageHeap>);
+
 /// Port of erl_trace.c `enqueue_sys_msg`: append to the queue and wake the dispatcher.
-pub(crate) fn enqueue_sys_msg(ty: SysMsgType, from: Option<Pid>, to: Term, msg: Message) {
-    let (term, heap) = msg.into_system_message();
+pub(crate) fn enqueue_sys_msg(ty: SysMsgType, from: Option<Pid>, to: Term, (term, heap): SysMsg) {
     arinsal_drv::erl_trace::enqueue_sys_msg(SysMsgQ {
         ty,
         from: from.and_then(Pid::to_term).unwrap_or(Term::NIL),
@@ -93,7 +95,7 @@ pub(crate) fn enqueue_sys_msg(ty: SysMsgType, from: Option<Pid>, to: Term, msg: 
 
 /// Port of erl_trace.c `erts_send_sys_msg_proc`: `SYS_MSG_TYPE_PROC_MSG` to a pid, delivered by
 /// the dispatcher thread.
-pub(crate) fn send_sys_msg_proc(from: Pid, to: Pid, msg: Message) {
+pub(crate) fn send_sys_msg_proc(from: Pid, to: Pid, msg: SysMsg) {
     let Some(to) = to.to_term() else {
         return;
     };

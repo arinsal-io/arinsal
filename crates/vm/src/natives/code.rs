@@ -16,7 +16,7 @@ use crate::module::{
     Module, erts_get_module, erts_put_module, erts_rlock_old_code, erts_rwlock_old_code,
 };
 use crate::process::Runtime;
-use crate::{Process, Vm, VmError, exceptions};
+use crate::{Process, Vm, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::OwnedTerm;
 use arinsal_sched::Pid;
@@ -243,10 +243,13 @@ use raw::Prepared;
 pub(crate) extern "C" fn has_prepared_code_on_load_1(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     let [prepared] = crate::bif_table::bif_args::<1>(reg);
-    crate::natives::bif::bif_ret(c_p, i, has_prepared_code_on_load(prepared))
+    match has_prepared_code_on_load(prepared) {
+        Some(value) => value.word(),
+        None => crate::natives::bif::bif_badarg(c_p),
+    }
 }
 
 /// `ERTS_BIF_YIELDn(BIF_TRAP_EXPORT(BIF_x))`: bump remaining reds, then trap to the BIF's
@@ -412,11 +415,9 @@ pub(crate) extern "C" fn erts_literal_area_collector_release_area_switch_0(
     crate::natives::bif::bif_process::<0>(c_p, reg, i, |process, _| release_area_switch(process))
 }
 
-fn has_prepared_code_on_load(term: Term) -> Result<Term, VmError> {
-    let has_on_load = term
-        .with_magic_payload::<Prepared, _>(Prepared::has_on_load)
-        .ok_or_else(badarg)?;
-    Ok(Term::atom(if has_on_load {
+fn has_prepared_code_on_load(term: Term) -> Option<Term> {
+    let has_on_load = term.with_magic_payload::<Prepared, _>(Prepared::has_on_load)?;
+    Some(Term::atom(if has_on_load {
         atoms::TRUE
     } else {
         atoms::FALSE
@@ -424,13 +425,11 @@ fn has_prepared_code_on_load(term: Term) -> Result<Term, VmError> {
 }
 
 fn badarg() -> VmError {
-    VmError::Trap(exceptions::Trap::error(Term::atom(atoms::BADARG)))
+    VmError::Freason(arinsal_term::exc::EXC_BADARG)
 }
 
 fn system_limit() -> VmError {
-    VmError::Trap(exceptions::Trap::error(Term::atom(
-        arinsal_term::atoms::SYSTEM_LIMIT,
-    )))
+    VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT)
 }
 
 fn list(term: Term) -> Option<Vec<Term>> {
@@ -447,21 +446,13 @@ fn make_list(
 ) -> Result<Term, VmError> {
     TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
         .list_from_iter(values)
-        .map_err(|_| {
-            VmError::Trap(exceptions::Trap::error(Term::atom(
-                arinsal_term::atoms::SYSTEM_LIMIT,
-            )))
-        })
+        .map_err(|_| system_limit())
 }
 
 fn make_tuple(process: &mut Process, values: &[Term]) -> Result<Term, VmError> {
     TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
         .tuple(values)
-        .map_err(|_| {
-            VmError::Trap(exceptions::Trap::error(Term::atom(
-                arinsal_term::atoms::SYSTEM_LIMIT,
-            )))
-        })
+        .map_err(|_| system_limit())
 }
 
 fn info_list(
@@ -1314,9 +1305,7 @@ fn finish_after_on_load_2_body(process: &mut Process, args: &[Term]) -> Result<T
 }
 
 fn notsup() -> VmError {
-    VmError::Trap(exceptions::Trap::error(Term::atom(
-        arinsal_term::atoms::NOTSUP,
-    )))
+    VmError::Freason(arinsal_term::exc::EXC_NOTSUP)
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:1804 (`BIF_P != erts_literal_area_collector`),
@@ -1405,7 +1394,7 @@ fn wakeup_literal_area_collector(runtime: &Runtime) {
         .literal_collector
         .get()
         .expect("the system collector");
-    let message = crate::process::Message::immediate(Term::atom(atoms::COPY_LITERALS));
+    let message = arinsal_sched::erts_alloc_message_term(Term::atom(atoms::COPY_LITERALS));
     arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
         let _ = arinsal_sched::erts_queue_system_message(esdp, collector, message);
     })
@@ -1492,7 +1481,7 @@ fn dirty_signal_handler(process: &Process, pid: Pid) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::natives::erl_bif_coverage::{coverage_mode_from, get_coverage, reset_coverage};
+    use crate::natives::erl_bif_coverage::coverage_mode_from;
     use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
     use arinsal_loader::CoverageMode;
 
@@ -1609,18 +1598,18 @@ mod tests {
         crate::code_ix::global().set_coverage_mode(CoverageMode::FunctionCounters);
         loaded(&mut vm, &beam);
         vm.eval_exported(module, "run", &[]).unwrap();
-        let mut process = Process::new(crate::boot::test_runtime());
-        let actual = to_owned(
-            get_coverage(
-                &mut process,
+        let actual = vm
+            .eval_scheduled(
+                "code",
+                "get_coverage",
                 &[
                     Term::atom(arinsal_term::atoms::FUNCTION),
                     crate::atom_cache::put(module),
                 ],
+                1,
             )
-            .unwrap(),
-        )
-        .unwrap();
+            .unwrap()
+            .term;
         similar_asserts::assert_eq!(actual, expected);
     }
 
@@ -1651,27 +1640,31 @@ mod tests {
         crate::code_ix::global().set_coverage_mode(CoverageMode::LineCounters);
         loaded(&mut vm, &beam);
         vm.eval_exported(module, "run", &[]).unwrap();
-        let mut process = Process::new(crate::boot::test_runtime());
-        let line = get_coverage(
-            &mut process,
-            &[
-                Term::atom(arinsal_term::atoms::LINE),
-                crate::atom_cache::put(module),
-            ],
-        )
-        .unwrap();
-        let cover_id = get_coverage(
-            &mut process,
-            &[
-                crate::atom_cache::put("cover_id_line"),
-                crate::atom_cache::put(module),
-            ],
-        )
-        .unwrap();
-        let actual = to_owned(make_tuple(&mut process, &[line, cover_id]).unwrap()).unwrap();
+        let module = crate::atom_cache::put(module);
+        let line = vm
+            .eval_scheduled(
+                "code",
+                "get_coverage",
+                &[Term::atom(atoms::LINE), module],
+                1,
+            )
+            .unwrap()
+            .term;
+        let cover_id = vm
+            .eval_scheduled(
+                "code",
+                "get_coverage",
+                &[crate::atom_cache::put("cover_id_line"), module],
+                1,
+            )
+            .unwrap()
+            .term;
+        let actual = OwnedTerm::Tuple(vec![line, cover_id]);
         similar_asserts::assert_eq!(actual, expected);
-        assert_eq!(
-            to_owned(reset_coverage(crate::atom_cache::put(module)).unwrap()).unwrap(),
+        similar_asserts::assert_eq!(
+            vm.eval_scheduled("code", "reset_coverage", &[module], 1)
+                .unwrap()
+                .term,
             OwnedTerm::Atom("ok".into())
         );
     }
@@ -1760,18 +1753,18 @@ mod tests {
         crate::code_ix::global().set_coverage_mode(CoverageMode::Function);
         loaded(&mut vm, &beam);
         vm.eval_exported(module, "run", &[]).unwrap();
-        let mut process = Process::new(crate::boot::test_runtime());
-        let actual = to_owned(
-            get_coverage(
-                &mut process,
+        let actual = vm
+            .eval_scheduled(
+                "code",
+                "get_coverage",
                 &[
                     Term::atom(arinsal_term::atoms::FUNCTION),
                     crate::atom_cache::put(module),
                 ],
+                1,
             )
-            .unwrap(),
-        )
-        .unwrap();
+            .unwrap()
+            .term;
         similar_asserts::assert_eq!(actual, expected);
         assert!(coverage_mode_from(crate::atom_cache::put("unknown_mode")).is_none());
     }

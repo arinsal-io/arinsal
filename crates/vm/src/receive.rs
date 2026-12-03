@@ -1064,7 +1064,7 @@ pub extern "C" fn erts_msgq_set_save_next(header: *mut arinsal_beamasm::ProcessH
 
 #[cfg(test)]
 mod tests {
-    use super::{MARKER_SLOTS, Message, Process, Term};
+    use super::{MARKER_SLOTS, Process, Term};
 
     #[test]
     fn marker_block_is_allocated_only_for_a_nonempty_mailbox() {
@@ -1139,10 +1139,9 @@ mod tests {
         let exit = Term::small(2).unwrap();
         process.inbox.push_back(first);
         process.prio_item_added(super::PrioItemType::Link);
-        process.insert_prio_message(arinsal_sched::plain_message_node(
-            Term::atom(arinsal_term::atoms::SYSTEM),
-            Message::immediate(exit),
-        ));
+        let mut node = arinsal_sched::erts_alloc_message_term(exit);
+        node.set_from(Term::atom(arinsal_term::atoms::SYSTEM));
+        process.insert_prio_message(node);
         Process::prio_item_deleted(
             &mut process.inbox,
             &mut process.psd,
@@ -1178,10 +1177,9 @@ mod tests {
         process.remove_message();
         process.inbox.push_back(first);
         process.prio_item_added(super::PrioItemType::Link);
-        process.insert_prio_message(arinsal_sched::plain_message_node(
-            Term::atom(arinsal_term::atoms::SYSTEM),
-            Message::immediate(exit),
-        ));
+        let mut node = arinsal_sched::erts_alloc_message_term(exit);
+        node.set_from(Term::atom(arinsal_term::atoms::SYSTEM));
+        process.insert_prio_message(node);
         Process::prio_item_deleted(
             &mut process.inbox,
             &mut process.psd,

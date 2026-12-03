@@ -4,7 +4,8 @@
          lookup_order/0, key_position/0, fixed_timestamps/0, concurrent_insert_lookup/1,
          concurrent_readers/0, concurrent_tree_updates/0, catree_contents/0,
          catree_boxed_keys/0, memory_options/0, fixed_memory/0, fixed_lock_count/0,
-         fixed_info/0, concurrent_memory/0, lock_options/0, lock_options_single_online/0,
+         fixed_info/0, fixed_deletion_info/0, concurrent_memory/0, lock_options/0,
+         lock_options_single_online/0,
          ordered_walks/0, deterministic_info_keys/0, counter_records/3, select_order/2,
          match_context/0, start_host_table/0, stop_host_table/0]).
 
@@ -305,6 +306,52 @@ fixed_info() ->
     {Time,[{Me,1}]} = ets:info(T,safe_fixed),
     true = ets:safe_fixtable(T,false),
     {ets:info(T,fixed), ets:info(T,safe_fixed), ets:info(T,safe_fixed_monotonic_time)}.
+
+fixed_deletion_info() ->
+    [fixed_deletion_sample() || _ <- lists:seq(1, 16)].
+
+fixed_deletion_sample() ->
+    T = ets:new(t, [public, set]),
+    Me = self(),
+    true = ets:insert(T, {key, value}),
+    Before = memory(T),
+    false = ets:info(T, safe_fixed),
+    false = ets:info(T, safe_fixed_monotonic_time),
+    FirstBefore = erlang:monotonic_time(),
+    true = ets:safe_fixtable(T, true),
+    FirstAfter = erlang:monotonic_time(),
+    {Mono, [{Me, 1}]} = ets:info(T, safe_fixed_monotonic_time),
+    {Time, [{Me, 1}]} = ets:info(T, safe_fixed),
+    Fixed = memory(T),
+    true = ets:delete(T, key),
+    Deleted = memory(T),
+    [] = ets:lookup(T, key),
+    true = ets:safe_fixtable(T, true),
+    {Mono, [{Me, 2}]} = ets:info(T, safe_fixed_monotonic_time),
+    {Time, [{Me, 2}]} = ets:info(T, safe_fixed),
+    true = ets:safe_fixtable(T, false),
+    {Mono, [{Me, 1}]} = ets:info(T, safe_fixed_monotonic_time),
+    {Time, [{Me, 1}]} = ets:info(T, safe_fixed),
+    StillFixed = memory(T),
+    true = ets:safe_fixtable(T, false),
+    Unfixed = memory(T),
+    false = ets:info(T, safe_fixed),
+    false = ets:info(T, safe_fixed_monotonic_time),
+
+    NextBefore = erlang:monotonic_time(),
+    true = ets:safe_fixtable(T, true),
+    NextAfter = erlang:monotonic_time(),
+    {NextMono, [{Me, 1}]} = ets:info(T, safe_fixed_monotonic_time),
+    {NextTime, [{Me, 1}]} = ets:info(T, safe_fixed),
+    true = ets:delete(T),
+    {{Before, Fixed, Deleted, StillFixed, Unfixed},
+     {FirstBefore =< Mono, Mono =< FirstAfter, fixation_timestamp_matches(Mono, Time)},
+     {NextBefore =< NextMono, NextMono =< NextAfter, fixation_timestamp_matches(NextMono, NextTime)}}.
+
+fixation_timestamp_matches(Monotonic, {MegaSeconds, Seconds, MicroSeconds}) ->
+    System = Monotonic + erlang:time_offset(),
+    erlang:convert_time_unit(System, native, microsecond) =:=
+        MegaSeconds * 1000000000000 + Seconds * 1000000 + MicroSeconds.
 
 concurrent_memory() ->
     erts_debug:set_internal_state(available_internal_state, true),

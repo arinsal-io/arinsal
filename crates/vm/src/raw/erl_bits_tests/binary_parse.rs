@@ -3,7 +3,6 @@
 use super::{invoke_erts_bs_start_match_3, process_with_heap};
 use arinsal_bits::{MatchOps, SegFlags};
 use arinsal_term::{TermBuilder, VecHeap};
-use arinsal_term_test_symbols as _;
 use similar_asserts::assert_eq;
 use std::hint::black_box;
 use std::time::Instant;

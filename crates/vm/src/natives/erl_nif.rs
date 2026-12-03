@@ -89,23 +89,51 @@ pub extern "C" fn enif_send(
     let Some(target) = crate::natives::raw::nif_term(pid) else {
         return 0;
     };
-    let caller = arinsal_nif::env_pid(env);
-    let tracee = arinsal_nif::env_tracee(env);
-    let scheduler = enif_thread_type();
-    if caller.is_some()
-        && scheduler != ERL_NIF_THR_NORMAL_SCHEDULER
-        && crate::dirty::current_process_exiting()
-    {
-        return 0;
+    let current = if arinsal_nif::env_is_process_bound(env) {
+        super::nif::current_nif()
+    } else {
+        None
+    };
+    let proc = current.map_or(std::ptr::null_mut(), super::nif::CurrentNif::proc);
+    if let Some(real) = current.and_then(super::nif::CurrentNif::shadow_next) {
+        if real.is_exiting() {
+            return 0;
+        }
+        return crate::raw::dirty_shadow::with_main_lock(real, |c_p| {
+            enif_send_locked(c_p, proc, env, target, msg_env, msg)
+        });
     }
+    let c_p = current.map_or(
+        std::ptr::null_mut(),
+        super::nif::CurrentNif::execution_state,
+    );
+    enif_send_locked(c_p, proc, env, target, msg_env, msg)
+}
+
+// Port of erts/emulator/beam/erl_nif.c:901-1093 (enif_send with caller MAIN held), OTP-29.1.1.
+fn enif_send_locked(
+    c_p: *mut crate::Process,
+    proc: *mut crate::Process,
+    env: *mut arinsal_nif::ErlNifEnv,
+    target: Term,
+    msg_env: *mut arinsal_nif::ErlNifEnv,
+    msg: Term,
+) -> c_int {
+    let caller = if c_p.is_null() {
+        arinsal_nif::env_pid(env)
+    } else {
+        Some(crate::natives::raw::nif_process_id(c_p))
+    };
+    let tracee = arinsal_nif::env_tracee(env);
     let sent = if tracee.is_null() {
-        super::nif::send_message(caller, target, msg, msg_env)
+        super::nif::send_message(c_p, proc, caller, target, msg, env, msg_env)
     } else {
         let Some(target) = arinsal_sched::Pid::from_term(target) else {
             return 0;
         };
         crate::natives::raw::with_nif_tracee(tracee, |tracee| {
             send_trace_message(
+                c_p,
                 tracee,
                 caller.and_then(arinsal_sched::Pid::from_term),
                 target,
@@ -119,8 +147,11 @@ pub extern "C" fn enif_send(
     }
     if !msg_env.is_null() {
         arinsal_nif::enif_clear_env(msg_env);
-    } else if tracee.is_null() && caller.is_some() && !env.is_null() && scheduler > 0 {
-        super::nif::charge_send_copy(size_object(msg));
+    } else if tracee.is_null()
+        && !c_p.is_null()
+        && enif_thread_type() == ERL_NIF_THR_NORMAL_SCHEDULER
+    {
+        super::nif::charge_send_copy(c_p, size_object(msg));
     }
     1
 }
@@ -128,7 +159,8 @@ pub extern "C" fn enif_send(
 /// The tracee path of `enif_send`, also used by the built-in tracer.
 // Port of erts/emulator/beam/erl_nif.c:969-1080 (enif_send), OTP-29.1.1.
 pub(crate) fn send_trace_message(
-    tracee: &arinsal_sched::Process<crate::Process>,
+    c_p: *mut crate::Process,
+    tracee: &crate::erl_process::Process<crate::Process>,
     caller: Option<arinsal_sched::Pid>,
     target: arinsal_sched::Pid,
     msg: Term,
@@ -141,7 +173,7 @@ pub(crate) fn send_trace_message(
         return false;
     };
     scheduler.enif_send_trace(tracee, caller, target, || {
-        super::nif::prepare_send_message(caller, target, msg, msg_env).ok()
+        super::nif::prepare_send_message(c_p, target, msg, msg_env).ok()
     })
 }
 

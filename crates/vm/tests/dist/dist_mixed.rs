@@ -857,6 +857,31 @@ fn dist_mixed_spawn_and_monitor() {
     );
 }
 
+#[test]
+fn dist_mixed_spawn_request_resumes_send_like_otp() {
+    let _serial = serial_test();
+    let expression = r#"
+        Parent = self(),
+        Payload = lists:seq(1, 200000),
+        Sender = spawn(fun() ->
+            receive send -> ok end,
+            Ref = spawn_request(N, erlang, send, [Parent, {payload, Payload}], []),
+            receive {spawn_reply, Ref, ok, Pid} when is_pid(Pid) -> Parent ! spawn_ok
+            after 15000 -> exit(no_spawn_reply) end
+        end),
+        1 = erlang:trace(Sender, true, [running]),
+        Sender ! send,
+        receive {payload, Payload} -> ok after 15000 -> exit(no_payload) end,
+        receive spawn_ok -> ok after 15000 -> exit(no_spawn_ok) end,
+        Resumed = receive {trace, Sender, out, {erts_internal,spawn_request_yield,3}} -> true
+                  after 2000 -> false end,
+        io:format("SPAWN_RESUME ~p~nDIST_MIXED_OK~n", [Resumed])
+    "#;
+    let expected = emon_run(false, false, expression, "SPAWN_RESUME");
+    assert_eq!(expected, "SPAWN_RESUME true");
+    assert_eq!(emon_run(false, true, expression, "SPAWN_RESUME"), expected);
+}
+
 /// The remote parent is already in the child's link tree when its entry function runs.
 #[test]
 fn dist_mixed_spawn_request_child_links_match_otp() {

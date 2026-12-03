@@ -45,16 +45,22 @@ exception_run() ->
     receive {exception, Pid, Result} -> Result after 5000 -> timeout end.
 
 info_worker(Parent) ->
-    Parent ! {ready, self()},
-    erts_debug:dirty_cpu(wait, 500),
-    Parent ! done.
+    %% beam_debug.c:dirty_test sends alive from inside the dirty BIF and waits for exit.
+    erts_debug:dirty_cpu(alive_waitexitingonly, Parent).
 
 current_info() ->
-    Pid = spawn(dirty_bif_continuation, info_worker, [self()]),
-    receive {ready, Pid} -> timer:sleep(50) end,
-    Info = {process_info(Pid, current_function),
-            process_info(Pid, current_stacktrace)},
-    receive done -> Info end.
+    {Pid, Ref} = spawn_monitor(dirty_bif_continuation, info_worker, [self()]),
+    receive
+        {alive, Pid} -> ok;
+        {'DOWN', Ref, process, Pid, Reason} -> error({dirty_worker_exited, Reason})
+    end,
+    Info = try
+        {process_info(Pid, current_function), process_info(Pid, current_stacktrace)}
+    after
+        exit(Pid, kill)
+    end,
+    {{current_function, {erts_debug, dirty_cpu, 2}}, {current_stacktrace, [_ | _]}} = Info,
+    receive {'DOWN', Ref, process, Pid, killed} -> Info end.
 
 %% Heap arguments of a scheduled dirty BIF stay GC roots: a collection after the schedule
 %% (more likely with some heap sizes) must not leave them stale in the exception trace.

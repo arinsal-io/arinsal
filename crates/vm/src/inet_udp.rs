@@ -1995,7 +1995,6 @@ impl Sock {
 
     fn port(&self) -> Option<arinsal_drv::PortRef> {
         let handle = self.handle.upgrade()?;
-        handle.drv_port_state()?;
         Some(arinsal_drv::PortRef::new(handle))
     }
 }

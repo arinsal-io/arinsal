@@ -1,4 +1,3 @@
-use arinsal_term_test_symbols as _;
 pub mod common;
 
 use common::on_scheduler;
@@ -424,7 +423,13 @@ fn exit_cancels_target_timers_on_every_wheel() {
     );
     assert!(read_timer(&scheduler, own).is_some());
     assert!(read_timer(&scheduler, remote).is_some());
-    scheduler.send(pid, pid, 0).unwrap();
+    scheduler
+        .send(
+            pid,
+            pid,
+            arinsal_sched::erts_alloc_message_term(arinsal_term::Term::make_small(0)),
+        )
+        .unwrap();
     done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while read_timer(&scheduler, own).is_some() || read_timer(&scheduler, remote).is_some() {

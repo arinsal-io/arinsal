@@ -134,24 +134,26 @@ pub(crate) fn await_exit_trap_export() -> &'static arinsal_term::ExportEntry {
 
 /// Handle incoming signals after `exit/2` sent a terminating signal to its own process.
 // Port of erts/emulator/beam/bif.c:1699-1715 (`erts_internal_await_exit_trap`), OTP-29.1.1.
-pub(crate) extern "C" fn await_exit_trap_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn await_exit_trap_0(
+    c_p: *mut ProcessHeader,
+    _reg: *mut u64,
+    _i: u64,
+) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let result = (|| {
-        let mut reds = process.heap.abi.fcalls;
-        let max_reds = reds;
-        let mut state = process.heap.abi.state.load(Ordering::Relaxed);
-        crate::proc_create::raw::handle_incoming(process, &mut state, &mut reds, max_reds, true);
-        crate::process::bump_fcalls(&mut process.heap.abi.fcalls, reds);
-        Process::erts_bif_chk_exited(process)?;
-        crate::bif_traps::vbump_all_reds(process);
-        Err(VmError::TrapExport(crate::ExportTrap::new(
-            await_exit_trap_export(),
-            Vec::new(),
-        )))
-    })();
-    crate::natives::bif::bif_ret(c_p, i, result)
+    let mut reds = process.heap.abi.fcalls;
+    let max_reds = reds;
+    let mut state = process.heap.abi.state.load(Ordering::Relaxed);
+    crate::proc_create::raw::handle_incoming(process, &mut state, &mut reds, max_reds, true);
+    crate::process::bump_fcalls(&mut process.heap.abi.fcalls, reds);
+    if state & arinsal_sched::psflg::EXITING != 0 {
+        return Process::erts_bif_exited(process).word();
+    }
+    crate::bif_traps::vbump_all_reds(process);
+    let regs = crate::beam_common::erts_proc_sched_x_reg_array(process);
+    crate::natives::bif::erts_bif_prep_trap(process, regs, await_exit_trap_export(), &[]);
+    arinsal_term::THE_NON_VALUE
 }
 
 pub(crate) fn system_flag_scheduler_wall_time_export() -> &'static arinsal_term::ExportEntry {
@@ -779,13 +781,26 @@ pub(crate) extern "C" fn display_string_2(c_p: *mut ProcessHeader, reg: *mut u64
 
 /// `erts_internal:term_to_string/2`.
 // Port of erts/emulator/beam/bif.c:4156 (erts_internal_term_to_string_2), OTP-29.1.1.
-pub(crate) extern "C" fn term_to_string_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let args = crate::bif_table::bif_args::<2>(reg);
+pub(crate) extern "C" fn term_to_string_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+    let [term, precision] = crate::bif_table::bif_args::<2>(reg);
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let result = term_to_string(process, &args);
-    crate::natives::bif::bif_ret(c_p, i, result)
+    let limit = if precision == Term::atom(arinsal_term::atoms::UNDEFINED) {
+        i32::MAX
+    } else if let Some(limit) = precision
+        .as_small()
+        .filter(|&n| n > 1 && n < i64::from(i32::MAX))
+    {
+        limit as i32
+    } else {
+        return crate::natives::bif::bif_badarg(c_p);
+    };
+    let rendered = printf_t(term, limit);
+    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
+        .bytes_to_list(&rendered)
+        .expect("the process heap can hold the formatted term")
+        .word()
 }
 
 /// `erlang:system_flag/2`; the scheduler-data items reach `esdp` through
@@ -965,9 +980,7 @@ fn persistent_table_updater(data: *mut ()) {
 }
 
 fn persistent_system_limit() -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-        arinsal_term::atoms::SYSTEM_LIMIT,
-    )))
+    VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT)
 }
 
 /// `persistent_term:put/2`.
@@ -1056,7 +1069,7 @@ pub(crate) extern "C" fn persistent_term_get_0(
 pub(crate) extern "C" fn persistent_term_get_1(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     let [key] = crate::bif_table::bif_args::<1>(reg);
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
@@ -1064,7 +1077,7 @@ pub(crate) extern "C" fn persistent_term_get_1(
     };
     match process.persistent_terms().get(key) {
         Some(value) => crate::native_hooks::raw(value),
-        None => crate::natives::bif::bif_ret(c_p, i, Err(badarg())),
+        None => crate::natives::bif::bif_badarg(c_p),
     }
 }
 
@@ -1200,10 +1213,9 @@ pub(crate) fn wake_literal_collector(
         return;
     };
     if let Some(from) = process.self_pid() {
-        let node = arinsal_sched::plain_message_node(
-            from.into(),
-            Message::immediate(Term::atom(arinsal_term::atoms::COPY_LITERALS)),
-        );
+        let mut node =
+            arinsal_sched::erts_alloc_message_term(Term::atom(arinsal_term::atoms::COPY_LITERALS));
+        node.set_from(from.into());
         let _ = arinsal_sched::erts_queue_proc_message(esdp, collector, node);
     }
 }
@@ -1243,20 +1255,10 @@ fn get_all_step(process: &mut Process) -> Result<Term, VmError> {
         }
         let (next_cursor, (key, value)) = next_entry
             .ok_or_else(|| VmError::Unsupported("persistent get/0 snapshot entry".into()))?;
-        let result = (|| {
+        let result = (|| -> Result<Term, arinsal_term::TermError> {
             let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-            let key = copy_term(key, &mut heap).map_err(|_| {
-                VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-                    arinsal_term::atoms::SYSTEM_LIMIT,
-                )))
-            })?;
-            let pair = TermBuilder::new(&mut heap)
-                .tuple(&[key, value])
-                .map_err(|_| {
-                    VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-                        arinsal_term::atoms::SYSTEM_LIMIT,
-                    )))
-                })?;
+            let key = copy_term(key, &mut heap)?;
+            let pair = TermBuilder::new(&mut heap).tuple(&[key, value])?;
             Ok(TermBuilder::new(&mut heap).cons(pair, tail))
         })();
         match result {
@@ -1267,9 +1269,10 @@ fn get_all_step(process: &mut Process) -> Result<Term, VmError> {
                     .expect("persistent get/0 continuation remains live")
                     .result = list;
             }
-            Err(error) => {
+            Err(_) => {
                 process.persistent_get_all = None;
-                return Err(error);
+                process.heap.abi.exc.freason = arinsal_term::exc::EXC_SYSTEM_LIMIT;
+                return Ok(Term::NON_VALUE);
             }
         }
         process
@@ -1331,24 +1334,6 @@ pub(crate) fn display_match_spec(term: Term) -> Result<(), VmError> {
         .lock()
         .write_all(&rendered)
         .map_err(|error| VmError::Unsupported(format!("display write: {error}")))
-}
-
-fn term_to_string(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
-    let limit = if atom_name(args[1]) == Some("undefined") {
-        i32::MAX
-    } else {
-        i32::try_from(args[1].as_small().ok_or_else(badarg)?)
-            .ok()
-            .filter(|limit| *limit > 1 && *limit < i32::MAX)
-            .ok_or_else(badarg)?
-    };
-    let rendered = printf_t(args[0], limit);
-    let bytes = rendered
-        .iter()
-        .map(|byte| Term::small(i64::from(*byte)).unwrap());
-    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(&mut process.heap))
-        .list_from_iter(bytes)
-        .map_err(|error| VmError::Unsupported(format!("term_to_string allocation: {error:?}")))
 }
 
 // Port of erts/emulator/beam/bif.c:4192 (display_string_2), OTP-29.1.1.
@@ -2891,7 +2876,10 @@ pub(crate) fn memory_areas(process: &mut Process) -> Result<Term, VmError> {
         ("bif_timer", &[0]),
         ("process_table", &[sources.process_table]),
         ("port_table", &[sources.port_table]),
-        ("ets_misc", &[0]),
+        (
+            "ets_misc",
+            &[arinsal_ets::erts_get_ets_misc_mem_size() as u64],
+        ),
         ("external_alloc", &[code.loaded_code]),
     ];
     let mut entries = Vec::with_capacity(areas.len());
@@ -3040,7 +3028,8 @@ pub(crate) fn persistent_owner(pid: arinsal_sched::Pid) -> u64 {
 
 // Port of erts/emulator/beam/erl_bif_info.c (erts_memory: ERTS_ALC_A_ETS), OTP-29.1.1: the table
 // and segment structures Arinsal keeps outside the `ets_alloc` allocator; the object blocks
-// (`DbTerm`s) are real `ets_alloc` blocks and counted by the allocator itself.
+// (`DbTerm`s) are real `ets_alloc` blocks and counted by the allocator itself. The
+// miscellaneous counter includes the fixed-deletion records served by `sl_alloc`.
 fn ets_structure_bytes(process: &Process) -> u64 {
     let Some(scheduler) = process.runtime.scheduler().ok() else {
         return 0;
@@ -3054,6 +3043,7 @@ fn ets_structure_bytes(process: &Process) -> u64 {
         });
     });
     words as u64 * std::mem::size_of::<usize>() as u64
+        + arinsal_ets::erts_get_ets_misc_mem_size() as u64
 }
 
 pub(crate) fn statistics(
@@ -3252,9 +3242,9 @@ pub(crate) fn system_info_topology_item(
 
 /// `erts_fake_scheduler_bindings`: bind-order sort of the used topology, as a tuple of logical ids.
 // Port of erts/emulator/beam/erl_cpu_topology.c:840 (erts_fake_scheduler_bindings), OTP-29.1.1.
-pub(crate) fn fake_scheduler_bindings(process: &mut Process, how: &str) -> Result<Term, VmError> {
+pub(crate) fn fake_scheduler_bindings(process: &mut Process, how: &str) -> Term {
     if how == "unbound" {
-        return Ok(Term::atom(arinsal_term::atoms::FALSE));
+        return Term::atom(arinsal_term::atoms::FALSE);
     }
     let entries = {
         #[cfg(target_os = "linux")]
@@ -3266,20 +3256,18 @@ pub(crate) fn fake_scheduler_bindings(process: &mut Process, how: &str) -> Resul
             process.runtime().cpu_topology.system_cpudata()
         }
     };
-    if entries.is_empty() {
-        return Ok(Term::atom(arinsal_term::atoms::FALSE));
-    }
     let Some(sorted) = arinsal_alloc::cpuinfo::cpu_bind_ordered_entries(&entries, how) else {
-        return Err(badarg());
+        return super::bif::erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
     };
     if sorted.is_empty() {
-        return tuple(process, &[]);
+        return Term::atom(arinsal_term::atoms::FALSE);
     }
     let logicals = sorted
         .iter()
-        .map(|entry| Term::small(i64::from(entry.logical)).ok_or_else(badarg))
-        .collect::<Result<Vec<_>, _>>()?;
-    tuple(process, &logicals)
+        .map(|entry| Term::make_small(i64::from(entry.logical)));
+    TermBuilder::new(&mut process.heap)
+        .tuple_iter(sorted.len(), logicals)
+        .expect("the supported topology fits a tuple")
 }
 
 /// Which CPU-groups map `system_info` is building.
@@ -3296,7 +3284,7 @@ fn cpu_groups_map_info(process: &mut Process, kind: CpuGroupsKind) -> Result<Ter
     if groups <= 0 {
         return Ok(Term::NIL);
     }
-    reader_groups_map(process, groups)
+    Ok(reader_groups_map(process, groups))
 }
 
 /// Group count from `erts_early_init_cpu_topology` with the default max (`+rg` / flxctr caps).
@@ -3336,12 +3324,9 @@ fn default_cpu_groups(process: &Process, kind: CpuGroupsKind) -> i64 {
 
 /// Build OTP's test reader-group assignment for the currently defined topology.
 // Port of erts/emulator/beam/erl_cpu_topology.c:1834-1848 and :1918-2256, OTP-29.1.1.
-pub(crate) fn reader_groups_map(process: &mut Process, groups: i64) -> Result<Term, VmError> {
+pub(crate) fn reader_groups_map(process: &mut Process, groups: i64) -> Term {
     use arinsal_etf::OwnedTerm as O;
 
-    if groups <= 0 {
-        return Err(badarg());
-    }
     let topology = process.runtime().cpu_topology.user_cpudata();
 
     // The group builder only needs the ordered hierarchy levels associated with
@@ -3462,24 +3447,34 @@ pub(crate) fn reader_groups_map(process: &mut Process, groups: i64) -> Result<Te
             let mut root_ids = [0_i32; 6];
             for term in elems {
                 let O::Tuple(fields) = term else {
-                    return Err(badarg());
+                    return super::bif::erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
                 };
                 let tag = match fields.first() {
                     Some(O::Atom(tag)) => tag.as_str(),
-                    _ => return Err(badarg()),
+                    _ => {
+                        return super::bif::erts_bif_prep_error(
+                            process,
+                            arinsal_term::exc::EXC_BADARG,
+                        );
+                    }
                 };
                 let field = match tag {
                     "node" => 0,
                     "processor" => 1,
                     "core" => 3,
                     "thread" => 4,
-                    _ => return Err(badarg()),
+                    _ => {
+                        return super::bif::erts_bif_prep_error(
+                            process,
+                            arinsal_term::exc::EXC_BADARG,
+                        );
+                    }
                 };
                 let mut parent = root;
                 parent[field] = root_ids[field];
                 root_ids[field] += 1;
                 if !visit(term, parent, "root", &mut rows) {
-                    return Err(badarg());
+                    return super::bif::erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
                 }
             }
         }
@@ -3501,7 +3496,7 @@ pub(crate) fn reader_groups_map(process: &mut Process, groups: i64) -> Result<Te
         }
     }
     if rows.is_empty() {
-        return Ok(Term::NIL);
+        return Term::NIL;
     }
 
     // Port of make_available_cpu_topology: count changes at each level.
@@ -3601,7 +3596,7 @@ pub(crate) fn reader_groups_map(process: &mut Process, groups: i64) -> Result<Te
                 }
                 // The C loop spins forever here; no group can be placed, so it is badarg.
                 if !progressed {
-                    return Err(badarg());
+                    return super::bif::erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
                 }
             }
             counts.sort_by_key(|entry| entry.0);
@@ -3616,7 +3611,7 @@ pub(crate) fn reader_groups_map(process: &mut Process, groups: i64) -> Result<Te
                 sub_levels.checked_div(cpu_groups),
                 sub_levels.checked_rem(cpu_groups),
             ) else {
-                return Err(badarg());
+                return super::bif::erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
             };
             let xsl_cg_lim = (cpu_groups - xsl) as i32 + cg + 1;
             let mut sls = 0;
@@ -3648,18 +3643,16 @@ pub(crate) fn reader_groups_map(process: &mut Process, groups: i64) -> Result<Te
         .map(|(row, group)| (row.level[5], group))
         .collect::<Vec<_>>();
     pairs.sort_unstable_by_key(|(logical, _)| *logical);
-    owned_system_info(
-        process,
-        O::List {
-            elems: pairs
-                .into_iter()
-                .map(|(logical, group)| {
-                    O::Tuple(vec![O::Int(logical.into()), O::Int(i64::from(group + 1))])
-                })
-                .collect(),
-            tail: Box::new(O::Nil),
-        },
-    )
+    // get_cpu_groups_map: walk backwards and write each tuple and cons in the same HAlloc.
+    let pairs = pairs.into_iter().rev().map(|(logical, group)| {
+        (
+            Term::make_small(i64::from(logical)),
+            Term::make_small(i64::from(group + 1)),
+        )
+    });
+    TermBuilder::new(&mut process.heap)
+        .tuple2_list_from_iter_reversed(pairs.len(), pairs)
+        .expect("the topology supplies one tuple per logical processor")
 }
 
 // Port of erts/emulator/beam/bif.c (system_flag_2: `erts_send_warning_to_logger_str` with
@@ -3815,7 +3808,7 @@ fn reply_sched_wall_time(
         };
         arinsal_etf::OwnedTerm::Tuple(vec![request.reference.clone(), result])
     };
-    let message = crate::process::Message::from_owned(&message)
+    let message = crate::process::Message::system_message_owned(&message)
         .expect("scheduler wall-time reply fits its message heap");
     crate::erl_trace::send_sys_msg_proc(request.proc, request.proc, message);
 }
@@ -5202,9 +5195,7 @@ fn int_tuple(process: &mut Process, values: &[u64]) -> Result<Term, VmError> {
 }
 
 pub(crate) fn badarg() -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-        arinsal_term::atoms::BADARG,
-    )))
+    VmError::Freason(arinsal_term::exc::EXC_BADARG)
 }
 
 #[cfg(test)]

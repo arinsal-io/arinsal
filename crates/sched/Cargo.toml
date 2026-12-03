@@ -5,7 +5,13 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[lib]
+path = "src/erl_process.rs"
+
 [dependencies]
+arinsal_vm = { path = "../vm" }
+
+[dev-dependencies]
 arinsal_alloc = { path = "../alloc" }
 arinsal_drv.workspace = true
 arinsal_erts_process = { path = "../erts_process" }
@@ -13,11 +19,6 @@ arinsal_term.workspace = true
 arinsal_thr_progress.workspace = true
 libc = "0.2.189"
 parking_lot = "0.12.5"
-rustix = { version = "1.1.5", features = ["thread"] }
-smallvec = { version = "1.15.1", features = ["union"] }
-
-[dev-dependencies]
-arinsal_term_test_symbols = { path = "../term_test_symbols" }
 similar-asserts = "2"
 
 [lints]

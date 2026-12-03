@@ -6,7 +6,8 @@ use arinsal_erts_process::sched_data_key;
 use std::any::TypeId;
 use std::cell::{Cell, UnsafeCell};
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 pub(super) use arinsal_erts_process::sched_data_key::Previous;
 
@@ -19,11 +20,41 @@ pub(crate) struct SchedulerSlot<T: Task> {
     initialized: AtomicBool,
 }
 
+// Port of erts/emulator/beam/erl_process.c (erts_aligned_scheduler_data), OTP-29.1.1.
+static ALIGNED_SCHEDULER_DATA: OnceLock<(TypeId, AtomicPtr<()>, usize)> = OnceLock::new();
+
 // SAFETY: the slot has permanent storage and is initialized once at boot. Cross-thread
 // reads use the immutable SSI pointer, atomics or thread-progress-protected fields.
 unsafe impl<T: Task> Sync for SchedulerSlot<T> {}
 
 impl<T: Task> SchedulerSlot<T> {
+    /// Publish the permanent array allocated for the normal schedulers.
+    pub(crate) fn init_normal(count: usize) -> &'static [Self] {
+        let slots = Self::allocate(count);
+        assert!(
+            ALIGNED_SCHEDULER_DATA
+                .set((
+                    TypeId::of::<T>(),
+                    AtomicPtr::new(slots.as_ptr().cast_mut().cast()),
+                    count,
+                ))
+                .is_ok(),
+            "normal scheduler data is initialized once per OS process"
+        );
+        slots
+    }
+
+    /// The process-wide array used by `ERTS_SCHEDULER_IX`.
+    pub(crate) fn normal_schedulers() -> &'static [Self] {
+        let (task, data, count) = ALIGNED_SCHEDULER_DATA
+            .get()
+            .expect("normal scheduler data is initialized");
+        assert_eq!(*task, TypeId::of::<T>());
+        // SAFETY: init_normal published count slots of the checked task type. The array
+        // has process lifetime and each slot synchronizes access to its scheduler data.
+        unsafe { std::slice::from_raw_parts(data.load(Ordering::Relaxed).cast::<Self>(), *count) }
+    }
+
     pub(crate) fn allocate(count: usize) -> &'static [Self] {
         Box::leak(
             (0..count)
@@ -70,26 +101,28 @@ impl<T: Task> SchedulerSlot<T> {
     }
 
     /// `read_dirty_sched_wall_time` reads only the dirty scheduler's atomic counters.
-    pub(crate) fn dirty_wall_time(&self) -> &crate::DirtySchedulerWallTime {
+    pub(crate) fn dirty_wall_time(&self) -> &crate::erl_process::DirtySchedulerWallTime {
         match &self
             .data()
             .expect("initialized scheduler data")
             .sched_wall_time
         {
-            crate::SchedulerWallTimeData::Dirty(wall_time) => wall_time,
-            crate::SchedulerWallTimeData::Normal(_) => unreachable!("dirty scheduler data"),
+            crate::erl_process::SchedulerWallTimeData::Dirty(wall_time) => wall_time,
+            crate::erl_process::SchedulerWallTimeData::Normal(_) => {
+                unreachable!("dirty scheduler data")
+            }
         }
     }
 
     /// Entry of the thread created with this scheduler data in `erts_start_schedulers`.
     pub(crate) fn run_normal(&'static self) {
         let esdp = self.data().expect("initialized scheduler data");
-        crate::worker_loop(esdp, esdp.worker.unwrap());
+        crate::erl_process::worker_loop(esdp, esdp.worker.unwrap());
     }
 
     /// Entry of the dirty thread created with this scheduler data in `erts_start_schedulers`.
     pub(crate) fn run_dirty(&'static self) {
-        crate::dirty_scheduler_loop(self.data().expect("initialized scheduler data"));
+        crate::erl_process::dirty_scheduler_loop(self.data().expect("initialized scheduler data"));
     }
 
     pub(crate) fn data(&self) -> Option<&ErtsSchedulerData<T>> {

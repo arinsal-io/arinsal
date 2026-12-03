@@ -29,16 +29,16 @@ pub(crate) fn install_boot_signals(runtime: &'static Runtime) -> Result<(), VmEr
 }
 
 /// Port of `erts_set_signal` in erts/emulator/sys/unix/sys.c, OTP-29.1.1.
-pub(crate) fn set_signal(
+pub(crate) fn erts_set_signal(
     process: &mut Process,
     signal: Term,
     action: Term,
-) -> Result<Term, VmError> {
+) -> Result<bool, VmError> {
     let Some(name) = signal.as_atom().and_then(|atom| global_atoms().text(atom)) else {
-        return Err(badarg());
+        return Ok(false);
     };
     let Some(signum) = signal_name_to_signum(name) else {
-        return Err(badarg());
+        return Ok(false);
     };
     if action != Term::atom(arinsal_term::atoms::DEFAULT)
         && action != Term::atom(arinsal_term::atoms::IGNORE)
@@ -53,7 +53,7 @@ pub(crate) fn set_signal(
         raw::signal_handler()
     };
     raw::set_disposition(signum, handler);
-    Ok(Term::atom(arinsal_term::atoms::OK))
+    Ok(true)
 }
 
 /// Port of `erts_set_ignore_break` in erts/emulator/sys/unix/sys.c, OTP-29.1.1.
@@ -61,12 +61,6 @@ fn set_ignore_break() {
     for signum in [libc::SIGINT, libc::SIGQUIT, libc::SIGTSTP] {
         raw::set_disposition(signum, libc::SIG_IGN);
     }
-}
-
-fn badarg() -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-        arinsal_term::atoms::BADARG,
-    )))
 }
 
 // Port of `signalterm_to_signum` in erts/emulator/sys/unix/sys.c, OTP-29.1.1.
