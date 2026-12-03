@@ -74,7 +74,7 @@ fn erts_register_name(
         ctx.erts_proc_unlock_main();
         let result = rt
             .ports
-            .id2port_sflgs(id, arinsal_drv::SFLGS_INVALID_LOOKUP, |handle| {
+            .id2port_sflgs(id, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
                 let mut table = rt.reg.write();
                 if handle.registered_atom().is_some() {
                     return Err(registered_name());

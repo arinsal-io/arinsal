@@ -49,20 +49,21 @@ static ErlDrvSSizeT reply(char **rbuf) {
 static int init(void) { return 0; }
 
 #ifdef ACK_DRV
-#include <unistd.h>
-typedef struct { ErlDrvPort port; int fail; ErlDrvData data; } AckArg;
-static void *ack_thread(void *arg) {
-    AckArg *a = arg;
-    usleep(100000);
-    if (a->fail) {
+/* erl_drv_init_ack is not thread-safe (erl_driver docs): the delayed acknowledgment runs
+   from the driver's timeout callback, on an emulator thread with the port locked. */
+static int ack_fail;
+static void ack_timeout(ErlDrvData data) {
+    State *st = (State *)data;
+    if (ack_fail) {
         errno = EACCES;
-        erl_drv_init_ack(a->port, ERL_DRV_ERROR_ERRNO);
+        erl_drv_init_ack(st->port, ERL_DRV_ERROR_ERRNO);
     } else {
-        erl_drv_init_ack(a->port, a->data);
+        erl_drv_init_ack(st->port, data);
     }
-    driver_free(a);
-    return NULL;
 }
+#define TIMEOUT ack_timeout
+#else
+#define TIMEOUT NULL
 #endif
 
 static ErlDrvData start(ErlDrvPort port, char *command) {
@@ -71,12 +72,8 @@ static ErlDrvData start(ErlDrvPort port, char *command) {
     st->port = port;
     st->stash = driver_mk_term_nil();
 #ifdef ACK_DRV
-    AckArg *a = driver_alloc(sizeof(AckArg));
-    a->port = port;
-    a->fail = strstr(command, "fail") != NULL;
-    a->data = (ErlDrvData)st;
-    ErlDrvTid tid;
-    erl_drv_thread_create("ack", &tid, ack_thread, a, NULL);
+    ack_fail = strstr(command, "fail") != NULL;
+    driver_set_timer(port, 100);
 #endif
     return (ErlDrvData)st;
 }
@@ -484,8 +481,12 @@ static void op_pdl(ErlDrvPort port) {
     say("unlocked=%ld;", (long)driver_pdl_get_refc(pdl));
     say("inc=%ld;", (long)driver_pdl_inc_refc(pdl));
     say("dec=%ld;", (long)driver_pdl_dec_refc(pdl));
+    /* A port with a data lock has its queue under that lock (erl_port.h
+       erts_thr_drvport2port lock check). */
+    driver_pdl_lock(pdl);
     say("enq=%d;", driver_enq(port, "pdl", 3));
     driver_deq(port, 3);
+    driver_pdl_unlock(pdl);
 }
 
 static void op_env_time(void) {
@@ -628,7 +629,7 @@ static ErlDrvSSizeT control(ErlDrvData data, unsigned int cmd, char *buf, ErlDrv
 #endif
 
 static ErlDrvEntry entry = {
-    init, start, stop, output, NULL, NULL, DRV_NAME, NULL, NULL, control, NULL, NULL, NULL,
+    init, start, stop, output, NULL, NULL, DRV_NAME, NULL, NULL, control, TIMEOUT, NULL, NULL,
     NULL, NULL, NULL, ERL_DRV_EXTENDED_MARKER, ERL_DRV_EXTENDED_MAJOR_VERSION,
     ERL_DRV_EXTENDED_MINOR_VERSION, DRV_FLAGS, NULL, PROCESS_EXIT, NULL, NULL};
 

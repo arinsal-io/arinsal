@@ -9,11 +9,11 @@ pub(crate) fn erts_flush_exit() -> ! {
     use std::io::Write;
 
     crate::natives::nif::execute_late_on_halt();
-    arinsal_drv::flush_async_exit();
+    crate::drv::flush_async_exit();
     crate::natives::nif::wait_for_halt_calls();
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
-    crate::erts_exit(arinsal_drv::halt::code())
+    crate::erts_exit(crate::drv::halt::code())
 }
 
 /// `DEFAULT_BACKTRACE_SIZE` (error.h).
@@ -182,10 +182,10 @@ pub(crate) fn erl_init(
     // erts_init_scheduling: run queues and scheduler data; the threads start in erl_start.
     runtime.erts_init_scheduling(workers.max(1))?;
     // Port of erts/emulator/beam/io.c (erts_init_io, init_xports_list_alloc), OTP-29.1.1.
-    arinsal_drv::ports::raw::init_xports_list_alloc(no_schedulers);
+    crate::drv::ports::raw::init_xports_list_alloc(no_schedulers);
     // Port of erts/emulator/beam/erl_init.c:306 (erts_init_async, after erts_init_scheduling),
     // OTP-29.1.1: async ready queues snapshot the initialized thread-progress value.
-    arinsal_drv::erts_init_async(workers.max(1));
+    crate::drv::erts_init_async(workers.max(1));
     // Port of erl_init.c (erl_start -> erl_init -> erts_init_trace), OTP-29.1.1.
     crate::erl_trace::init_sys_msg_dispatcher(runtime)?;
     // Must be after erts_init_scheduling (erl_init.c:275).

@@ -13,17 +13,16 @@
 //! `open_port({spawn_driver, "sctp_inet"}, …)` is `badarg` and `prim_inet`
 //! turns that into `{error, eprotonosupport}`.
 
+use crate::drv::{ControlReply, NativeDriver, Port};
 use crate::inet_drv::{
     self, err_bytes, errno_name, last_errno, ok_bytes, set_nonblock, set_nosigpipe, split_caller,
     zeroed,
 };
-use crate::port::PortHandle;
 use crate::process::Message;
-use arinsal_drv::{ControlReply, DriverPort, NativeDriver};
 use arinsal_sched::Pid;
 use arinsal_term::{ProcessHeap, Term, TermBuilder};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const REQ_OPEN: i64 = 1;
@@ -100,11 +99,11 @@ const DRIVER_FLAGS: i32 = 1 << 0;
 /// The linked-in `udp_inet` driver; see [`inet_drv::driver`].
 ///
 /// Port of erts/emulator/drivers/common/inet_drv.c (`udp_inet_driver_entry`), OTP-29.1.1.
-pub(crate) fn driver() -> Arc<arinsal_drv::Driver> {
-    static DRIVER: OnceLock<Arc<arinsal_drv::Driver>> = OnceLock::new();
+pub(crate) fn driver() -> Arc<crate::drv::Driver> {
+    static DRIVER: OnceLock<Arc<crate::drv::Driver>> = OnceLock::new();
     Arc::clone(
         DRIVER.get_or_init(|| {
-            arinsal_drv::Driver::native("udp_inet", DRIVER_FLAGS, Arc::new(UdpInet))
+            crate::drv::Driver::native("udp_inet", DRIVER_FLAGS, Arc::new(UdpInet))
         }),
     )
 }
@@ -114,7 +113,7 @@ struct UdpInet;
 
 /// The socket of a port together with its port handle, which stays alive for the whole
 /// callback: the callback may close the port and still emits after that.
-fn sock_of(port: &DriverPort) -> Option<(Arc<Sock>, Arc<PortHandle>)> {
+fn sock_of(port: &Port) -> Option<(Arc<Sock>, crate::drv::PortRef)> {
     let sock = port.native_data::<Sock>()?;
     let handle = sock.handle.upgrade()?;
     Some((sock, handle))
@@ -122,21 +121,21 @@ fn sock_of(port: &DriverPort) -> Option<(Arc<Sock>, Arc<PortHandle>)> {
 
 impl NativeDriver for UdpInet {
     // Port of inet_drv.c (packet_inet_stop).
-    fn stop(&self, port: &DriverPort) {
+    fn stop(&self, port: &Port) {
         if let Some((sock, _handle)) = sock_of(port) {
             udp_inet_stop(&sock);
         }
     }
 
     // Port of inet_drv.c (packet_inet_command).
-    fn output(&self, port: &DriverPort, data: &[u8]) {
+    fn output(&self, port: &Port, data: &[u8]) {
         if let Some((sock, _handle)) = sock_of(port) {
             command(&sock, Pid::from_data(port.caller()), data);
         }
     }
 
     // Port of inet_drv.c (packet_inet_ctl).
-    fn control(&self, port: &DriverPort, op: u32, data: &[u8]) -> Option<ControlReply> {
+    fn control(&self, port: &Port, op: u32, data: &[u8]) -> Option<ControlReply> {
         let (sock, _handle) = sock_of(port)?;
         // Port of inet_drv.c:14574 (packet_inet_ctl subtracts the magic), OTP-29.1.1.
         let cmd = i64::from(op).wrapping_sub(inet_drv::MAGIC);
@@ -146,7 +145,7 @@ impl NativeDriver for UdpInet {
     }
 
     // Port of inet_drv.c (packet_inet_input).
-    fn ready_input(&self, port: &DriverPort, _fd: i32) {
+    fn ready_input(&self, port: &Port, _fd: i32) {
         if let Some((sock, _handle)) = sock_of(port) {
             pump(&sock);
             settle(&sock);
@@ -154,7 +153,7 @@ impl NativeDriver for UdpInet {
     }
 
     // Port of inet_drv.c (packet_inet_timeout).
-    fn timeout(&self, port: &DriverPort) {
+    fn timeout(&self, port: &Port) {
         if let Some((sock, _handle)) = sock_of(port) {
             sock.inner.lock().unwrap().timer_at = None;
             expire(&sock);
@@ -172,8 +171,8 @@ fn settle(sock: &Arc<Sock>) {
 }
 
 /// Install the driver state of a `udp_inet` port.
-pub(crate) fn attach(handle: &Arc<PortHandle>, port: &DriverPort) {
-    let sock = Arc::new(Sock::new(handle.id(), handle, port));
+pub(crate) fn attach(port: &crate::drv::PortRef) {
+    let sock = Arc::new(Sock::new(port.id(), port));
     port.start_native(sock);
 }
 
@@ -182,7 +181,7 @@ pub(crate) fn attach(handle: &Arc<PortHandle>, port: &DriverPort) {
 fn udp_inet_stop(sock: &Arc<Sock>) {
     let (fd, pending) = {
         let mut inner = sock.inner.lock().unwrap();
-        let fd = inner.fd.take();
+        let fd = inner.take_fd(sock.port().as_deref());
         inner.open = false;
         inner.connected = false;
         (fd, inner.recv.take())
@@ -218,7 +217,7 @@ fn dispatch(sock: &Arc<Sock>, caller: Pid, cmd: i64, data: &[u8]) -> Vec<u8> {
             REQ_FDOPEN => (fdopen_socket(&mut inner, data), None),
             2 => {
                 // INET_REQ_CLOSE. Port of inet_drv.c:14701 (packet_inet_ctl CLOSE).
-                let fd = inner.fd.take();
+                let fd = inner.take_fd(sock.port().as_deref());
                 inner.fd_external = None;
                 inner.open = false;
                 inner.connected = false;
@@ -228,7 +227,7 @@ fn dispatch(sock: &Arc<Sock>, caller: Pid, cmd: i64, data: &[u8]) -> Vec<u8> {
             REQ_CONNECT => (connect_socket(&mut inner, data), None),
             REQ_NAME => (name_of(&inner, true), None),
             REQ_PEER => (name_of(&inner, false), None),
-            REQ_SETOPTS => (setopts(&mut inner, data), None),
+            REQ_SETOPTS => (setopts(sock.port().as_deref(), &mut inner, data), None),
             REQ_GETOPTS => (getopts(&inner, data), None),
             REQ_GETSTAT => (getstat(&inner, data), None),
             REQ_GETHOSTNAME => (gethostname(data), None),
@@ -307,7 +306,7 @@ fn open_socket(inner: &mut Inner, data: &[u8]) -> Vec<u8> {
     };
     set_nonblock(fd.as_raw_fd());
     set_nosigpipe(fd.as_raw_fd());
-    inner.fd = Some(UdpFd::new(fd, inner.port.clone()));
+    inner.fd = Some(UdpFd::new(fd));
     inner.domain = domain;
     inner.family_code = data[0];
     inner.open = true;
@@ -353,7 +352,7 @@ fn fdopen_socket(inner: &mut Inner, data: &[u8]) -> Vec<u8> {
     }
     set_nonblock(fd.as_raw_fd());
     set_nosigpipe(fd.as_raw_fd());
-    inner.fd = Some(UdpFd::new(fd, inner.port.clone()));
+    inner.fd = Some(UdpFd::new(fd));
     // Port of inet_drv.c:5269 (inet_fdopen, `prebound`): the port selects on the descriptor
     // number it was given, so a later port on it steals the selection from the earlier one.
     if let Some(fd) = inner.fd.as_mut() {
@@ -518,7 +517,7 @@ fn sock_port(inner: &Inner) -> Result<u16, &'static str> {
     }
 }
 
-fn setopts(inner: &mut Inner, data: &[u8]) -> Vec<u8> {
+fn setopts(port: Option<&Port>, inner: &mut Inner, data: &[u8]) -> Vec<u8> {
     // Port of inet_drv.c:6871 (inet_set_opts) and the UDP cases, OTP-29.1.1.
     let mut i = 0;
     while i < data.len() {
@@ -529,14 +528,21 @@ fn setopts(inner: &mut Inner, data: &[u8]) -> Vec<u8> {
         }
         let val = i32::from_be_bytes(data[i..i + 4].try_into().unwrap());
         i += 4;
-        if !apply_opt(inner, code, val, data, &mut i) {
+        if !apply_opt(port, inner, code, val, data, &mut i) {
             return err_bytes("einval");
         }
     }
     ok_bytes(&[])
 }
 
-fn apply_opt(inner: &mut Inner, code: u8, val: i32, data: &[u8], i: &mut usize) -> bool {
+fn apply_opt(
+    port: Option<&Port>,
+    inner: &mut Inner,
+    code: u8,
+    val: i32,
+    data: &[u8],
+    i: &mut usize,
+) -> bool {
     match code {
         OPT_REUSEADDR => sock_bool(inner, libc::SOL_SOCKET, libc::SO_REUSEADDR, val != 0, false),
         OPT_DONTROUTE => sock_bool(inner, libc::SOL_SOCKET, libc::SO_DONTROUTE, val != 0, false),
@@ -569,7 +575,7 @@ fn apply_opt(inner: &mut Inner, code: u8, val: i32, data: &[u8], i: &mut usize) 
                 }
                 inner.msgq_low = val;
             }
-            apply_msgq_limits(inner);
+            apply_msgq_limits(port, inner);
             true
         }
         OPT_SNDBUF => sock_int(inner, libc::SOL_SOCKET, libc::SO_SNDBUF, val, false),
@@ -889,8 +895,8 @@ fn sock_get_int(inner: &Inner, level: i32, name: i32) -> Option<i32> {
     inet_drv::sock_getopt_int(inner.fd.as_ref()?.as_raw_fd(), level, name)
 }
 
-fn apply_msgq_limits(inner: &Inner) {
-    let Some(port) = inner.port.as_ref().and_then(|port| port.upgrade()) else {
+fn apply_msgq_limits(port: Option<&Port>, inner: &Inner) {
+    let Some(port) = port else {
         return;
     };
     port.set_msgq_limits(inner.msgq_low as usize, inner.msgq_high as usize);
@@ -1307,7 +1313,7 @@ fn timeout_if_empty(inner: &mut Inner, outs: &mut Vec<Out>) {
     }
 }
 
-fn pull(handle: &PortHandle, inner: &mut Inner, outs: &mut Vec<Out>) {
+fn pull(handle: &Port, inner: &mut Inner, outs: &mut Vec<Out>) {
     if inner.fd.is_none() || !inner.open {
         return;
     }
@@ -1357,7 +1363,7 @@ fn pull(handle: &PortHandle, inner: &mut Inner, outs: &mut Vec<Out>) {
     }
 }
 
-fn deliver(handle: &PortHandle, inner: &mut Inner, packet: Packet, outs: &mut Vec<Out>) {
+fn deliver(handle: &Port, inner: &mut Inner, packet: Packet, outs: &mut Vec<Out>) {
     // Port of inet_drv.c:4334 (packet_reply_binary_data), OTP-29.1.1.
     let owner = handle.owner_pid();
     if let Some(recv) = inner.recv.take() {
@@ -1973,29 +1979,50 @@ fn anc_term(heap: &mut ProcessHeap, anc: &[Anc]) -> Option<Term> {
 
 pub(crate) struct Sock {
     id: Term,
-    handle: Weak<PortHandle>,
+    handle: crate::drv::WeakPortRef,
     inner: Mutex<Inner>,
 }
 
 impl Sock {
-    fn new(id: Term, handle: &Arc<PortHandle>, port: &DriverPort) -> Self {
+    fn new(id: Term, port: &crate::drv::PortRef) -> Self {
         Self {
             id,
-            handle: Arc::downgrade(handle),
-            inner: Mutex::new(Inner {
-                port: Some(port.weak()),
-                ..Inner::default()
-            }),
+            handle: port.downgrade(),
+            inner: Mutex::new(Inner::default()),
         }
     }
 
-    fn handle(&self) -> Arc<PortHandle> {
+    fn handle(&self) -> crate::drv::PortRef {
         self.handle.upgrade().expect("live udp inet port handle")
     }
 
-    fn port(&self) -> Option<arinsal_drv::PortRef> {
-        let handle = self.handle.upgrade()?;
-        Some(arinsal_drv::PortRef::new(handle))
+    fn port(&self) -> Option<crate::drv::PortRef> {
+        self.handle.upgrade()
+    }
+}
+
+impl Drop for Sock {
+    fn drop(&mut self) {
+        let port = self.handle.upgrade();
+        let inner = self
+            .inner
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drop(inner.take_fd(port.as_deref()));
+    }
+}
+
+impl Inner {
+    /// Take the descriptor out of the socket, deselecting it first: erts reaches
+    /// `inet_stop_select` only after `driver_select(..., ERL_DRV_USE, 0)` took the
+    /// descriptor out of the poll set (inet_drv.c, OTP-29.1.1). `port` is `desc->inet.port`.
+    fn take_fd(&mut self, port: Option<&Port>) -> Option<UdpFd> {
+        let fd = self.fd.take()?;
+        if let Some(port) = port {
+            use crate::drv::{SELECT_READ, SELECT_USE, SELECT_WRITE};
+            port.select(fd.select_fd, SELECT_READ | SELECT_WRITE | SELECT_USE, false);
+        }
+        Some(fd)
     }
 }
 
@@ -2017,8 +2044,6 @@ struct Recv {
 struct Inner {
     /// `{udp_passive, S}` is due after `setopts` (the `{active,N}` count reached zero).
     emit_passive: bool,
-    /// The `DriverPort` of this socket (`desc->inet.port`).
-    port: Option<arinsal_drv::WeakPortRef>,
     /// The deadline the port timer is armed for.
     timer_at: Option<Instant>,
     fd: Option<UdpFd>,
@@ -2070,7 +2095,6 @@ impl Default for Inner {
     fn default() -> Self {
         // Port of inet_drv.c:10891 (inet_start) and :14508 (read_packets), OTP-29.1.1.
         Self {
-            port: None,
             timer_at: None,
             fd: None,
             fd_external: None,
@@ -2123,7 +2147,7 @@ impl Default for Inner {
 /// Port of the `sock_select` calls of inet_drv.c, OTP-29.1.1: FD_READ while active or a
 /// receive is pending.
 fn sock_select(sock: &Arc<Sock>) {
-    use arinsal_drv::{SELECT_READ, SELECT_USE};
+    use crate::drv::{SELECT_READ, SELECT_USE};
     let Some(port) = sock.port() else {
         return;
     };
@@ -2145,26 +2169,20 @@ fn sock_select(sock: &Arc<Sock>) {
     fd.selected = readable;
 }
 
-/// The socket of a `udp_inet` port.
-///
-/// Dropping it deselects the descriptor before closing it, as `inet_stop_select` is
-/// reached in erts only after `driver_select(..., ERL_DRV_USE, 0)` has taken the
-/// descriptor out of the poll set (inet_drv.c, OTP-29.1.1).
+/// The socket of a `udp_inet` port. `Inner::take_fd` deselects it before it closes.
 struct UdpFd {
     fd: OwnedFd,
     /// The descriptor number given to `driver_select` (the caller's one for `{fd, Fd}`).
     select_fd: RawFd,
-    port: Option<arinsal_drv::WeakPortRef>,
     /// FD_READ is selected through `driver_select`.
     selected: bool,
 }
 
 impl UdpFd {
-    fn new(fd: OwnedFd, port: Option<arinsal_drv::WeakPortRef>) -> Self {
+    fn new(fd: OwnedFd) -> Self {
         Self {
             select_fd: fd.as_raw_fd(),
             fd,
-            port,
             selected: false,
         }
     }
@@ -2173,19 +2191,6 @@ impl UdpFd {
 impl AsRawFd for UdpFd {
     fn as_raw_fd(&self) -> RawFd {
         self.fd.as_raw_fd()
-    }
-}
-
-impl Drop for UdpFd {
-    fn drop(&mut self) {
-        if let Some(port) = self.port.as_ref().and_then(|port| port.upgrade()) {
-            use arinsal_drv::{SELECT_READ, SELECT_USE, SELECT_WRITE};
-            port.select(
-                self.select_fd,
-                SELECT_READ | SELECT_WRITE | SELECT_USE,
-                false,
-            );
-        }
     }
 }
 

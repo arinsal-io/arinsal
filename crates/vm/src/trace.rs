@@ -641,20 +641,12 @@ fn change_own_tracee<R>(
     ctx.erts_change_tracee(F_SENSITIVE, change)
 }
 
-/// `get_tracer_ref` list of a port (`prt->common.tracee.first_ref`), read under its trace lock.
+/// `get_tracer_ref` list of a port (`prt->common.tracee.first_ref`), read under `prt->lock`.
 // Port of erts/emulator/beam/erl_trace.c:3637 (get_tracer_ref on `&prt->common`), OTP-29.1.1.
-fn port_tracee_refs(runtime: &crate::process::Runtime, port: Term) -> Vec<TracerRefSnapshot> {
-    runtime
-        .ports
-        .lookup_raw(port, |handle| {
-            handle
-                .tracee
-                .lock()
-                .iter()
-                .filter_map(snapshot_tracee_ref)
-                .collect()
-        })
-        .unwrap_or_default()
+fn port_handle_tracee_refs(handle: &crate::port::Port) -> Vec<TracerRefSnapshot> {
+    handle.tracee.with(handle, |refs| {
+        refs.iter().filter_map(snapshot_tracee_ref).collect()
+    })
 }
 
 /// Take a counted session reference while a process or port tracee lock protects the raw link.
@@ -666,29 +658,20 @@ fn snapshot_tracee_ref(reference: &TracerRef) -> Option<TracerRefSnapshot> {
 /// summary word; `None` when no port has that id.
 // Port of erts/emulator/beam/erl_trace.c:3680-3830 (new_tracer_ref, delete_tracer_ref,
 // erts_sum_all_trace_flags on a port common part), OTP-29.1.1.
-fn change_port_tracee<R>(
-    runtime: &crate::process::Runtime,
-    port: Term,
-    change: impl FnOnce(&mut TracerRefs) -> R,
-) -> Option<R> {
-    runtime
-        .ports
-        .lookup_raw(port, |handle| change_port_tracer_refs(handle, change))
-}
-
 fn change_port_tracer_refs<R>(
-    port: &crate::port::PortHandle,
+    port: &crate::port::Port,
     change: impl FnOnce(&mut TracerRefs) -> R,
 ) -> R {
-    let mut refs = port.tracee.lock();
-    let out = change(&mut refs);
-    refs.retain(|tracer_ref| tracer_ref.flags() != 0);
-    let all = refs.iter().fold(0u64, |all, r| all | r.flags());
-    port.trace_flags.store(
-        u32::try_from(all).expect("trace flags are F_TRACE_FLAG bits below 32"),
-        Ordering::Release,
-    );
-    out
+    port.tracee.with(port, |refs| {
+        let out = change(refs);
+        refs.retain(|tracer_ref| tracer_ref.flags() != 0);
+        let all = refs.iter().fold(0u64, |all, r| all | r.flags());
+        port.trace_flags.store(
+            u32::try_from(all).expect("trace flags are F_TRACE_FLAG bits below 32"),
+            Ordering::Release,
+        );
+        out
+    })
 }
 
 /// `F_SENSITIVE` (`F_TRACE_FLAG(0)`): kept in the trace flags summary word of the process.
@@ -840,7 +823,7 @@ pub(crate) fn is_self_traced_fl(process: &Process, class: u64) -> bool {
 
 /// `IS_TRACED_FL(prt, class)` on a port's summary word.
 // Port of erts/emulator/beam/io.c (IS_TRACED_FL(port, ...)), OTP-29.1.1.
-pub(crate) fn is_port_handle_traced_fl(handle: &crate::port::PortHandle, class: u64) -> bool {
+pub(crate) fn is_port_handle_traced_fl(handle: &crate::port::Port, class: u64) -> bool {
     u64::from(handle.trace_flags.load(Ordering::Acquire)) & class != 0
 }
 
@@ -1053,10 +1036,10 @@ pub(crate) fn handle_trace_clean_rpc(
     Term::NIL
 }
 
-/// Delete clearing-session refs from one port. Ports are handled synchronously by the cleaner.
+/// Delete clearing-session refs from one port, under its `prt->lock`.
 // Port of erts/emulator/beam/erl_trace.c:3746-3765 (delete_unalive_trace_refs), OTP-29.1.1.
-pub(crate) fn delete_unalive_port_refs(runtime: &crate::process::Runtime, port: Term) {
-    change_port_tracee(runtime, port, |refs| {
+pub(crate) fn delete_unalive_port_refs(port: &crate::port::Port) {
+    change_port_tracer_refs(port, |refs| {
         refs.retain(|reference| reference.session.is_alive());
     });
 }
@@ -1258,7 +1241,7 @@ fn apply_session_change(
 pub(crate) fn start_port_trace(
     runtime: &crate::process::Runtime,
     session: &raw::SessionRef,
-    port: &crate::port::PortHandle,
+    port: &crate::port::Port,
     how_on: bool,
     flags: u64,
     tracer: &Tracer,
@@ -1299,12 +1282,13 @@ pub(crate) fn configure_new_ports(
 
 /// Apply the session defaults to a newly registered port.
 // Port of erts/emulator/beam/erl_trace.c:615-639 (new port trace flags), OTP-29.1.1.
-pub(crate) fn port_opened(runtime: &crate::process::Runtime, port: Term) {
+/// The caller holds the new port's lock (`create_port` returns it locked).
+pub(crate) fn port_opened(runtime: &crate::process::Runtime, port: &crate::port::Port) {
     // io.c:422: `if (erts_refc_read(&erts_new_ports_trace_cnt, 0))`.
     if runtime.erts_new_ports_trace_cnt.load(Ordering::Relaxed) == 0 {
         return;
     }
-    change_port_tracee(runtime, port, |refs| {
+    change_port_tracer_refs(port, |refs| {
         walk_sessions(runtime, |session| {
             let (flags, tracer) = {
                 let new_ports = session.new_ports.read().unwrap();
@@ -1324,32 +1308,39 @@ pub(crate) fn port_opened(runtime: &crate::process::Runtime, port: Term) {
 /// The closed port's tracer references go with it (`delete_all_trace_refs` on its common part);
 /// references of other tracees it traced with are dropped lazily by the enabled-checks.
 // Port of erts/emulator/beam/io.c (terminate_port: delete_all_trace_refs), OTP-29.1.1.
-pub(crate) fn port_closed(handle: &crate::port::PortHandle) {
-    let mut refs = handle.tracee.lock();
-    if !refs.is_empty() {
-        refs.clear();
-        handle.trace_flags.store(0, Ordering::Release);
-    }
+pub(crate) fn port_closed(handle: &crate::port::Port) {
+    handle.tracee.with(handle, |refs| {
+        if !refs.is_empty() {
+            refs.clear();
+            handle.trace_flags.store(0, Ordering::Release);
+        }
+    });
 }
 
 /// The tracer entry of `port` in `session`, dropped first when its tracer is gone.
 // Port of erts/emulator/beam/erl_trace.c:3322-3376 (is_tracer_ref_enabled: an enabled-check
 // that finds the tracer dead deletes the tracer ref of a port), OTP-29.1.1.
+// erl_bif_trace.c:1688 (trace_info_tracee): `erts_id2port_sflgs(.., INVALID_LOOKUP)`.
 fn live_port_entry(process: &Process, session: u64, port: Term) -> Option<Entry> {
     let runtime = process.runtime;
-    let found = port_tracee_refs(runtime, port)
-        .into_iter()
-        .find(|tracer_ref| trace_ref_session_key(tracer_ref) == session)?;
-    if trace_session_alive(&found) && tracer_exists(process.runtime, &found.tracer) {
-        return Some(Entry {
-            flags: found.flags,
-            tracer: found.tracer,
-        });
-    }
-    change_port_tracee(runtime, port, |refs| {
-        refs.retain(|tracer_ref| tracer_ref.session.key() != session);
-    });
-    None
+    runtime
+        .ports
+        .id2port_sflgs(port, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
+            let found = port_handle_tracee_refs(handle)
+                .into_iter()
+                .find(|tracer_ref| trace_ref_session_key(tracer_ref) == session)?;
+            if trace_session_alive(&found) && tracer_exists(runtime, &found.tracer) {
+                return Some(Entry {
+                    flags: found.flags,
+                    tracer: found.tracer,
+                });
+            }
+            change_port_tracer_refs(handle, |refs| {
+                refs.retain(|tracer_ref| tracer_ref.session.key() != session);
+            });
+            None
+        })
+        .flatten()
 }
 
 pub(crate) fn port_flags(process: &Process, session: u64, port: Term) -> u64 {
@@ -1395,7 +1386,7 @@ pub(crate) fn emit_port_event(
 /// `trace_port(prt, ...)`: the tracee is the port itself, which may already be out of the port
 /// table while it terminates.
 pub(crate) fn emit_port_event_scoped(
-    port_handle: &crate::port::PortHandle,
+    port_handle: &crate::port::Port,
     scheduler: &arinsal_sched::Scheduler<Process>,
     class: u64,
     name: &str,
@@ -1405,14 +1396,9 @@ pub(crate) fn emit_port_event_scoped(
         return;
     }
     let port = port_handle.id();
-    let runtime = port_handle.runtime().expect("a port has its runtime");
-    delete_unalive_port_refs(runtime, port);
-    let entries = port_handle
-        .tracee
-        .lock()
-        .iter()
-        .filter_map(snapshot_tracee_ref)
-        .collect::<Vec<_>>()
+    let runtime = port_handle.runtime();
+    delete_unalive_port_refs(port_handle);
+    let entries = port_handle_tracee_refs(port_handle)
         .into_iter()
         .filter(|tracer_ref| tracer_ref.flags & class != 0)
         .map(|tracer_ref| {
@@ -1541,7 +1527,15 @@ fn new_session_refs(
 }
 
 pub(crate) fn port_session_refs(process: &Process, port: Term) -> Vec<(String, i64)> {
-    let port_refs = port_tracee_refs(process.runtime, port);
+    let port_refs = process
+        .runtime
+        .ports
+        .id2port_sflgs(
+            port,
+            crate::drv::SFLGS_INVALID_LOOKUP,
+            port_handle_tracee_refs,
+        )
+        .unwrap_or_default();
     let mut refs = port_refs
         .iter()
         .filter(|tracer_ref| tracer_ref.flags != 0 && trace_session_alive(tracer_ref))

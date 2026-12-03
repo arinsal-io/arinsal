@@ -295,7 +295,7 @@ struct SelectedResource {
     runtime: &'static crate::process::Runtime,
 }
 
-impl arinsal_drv::NifSelectResource for SelectedResource {
+impl crate::drv::NifSelectResource for SelectedResource {
     fn id(&self) -> usize {
         self.data
     }
@@ -328,7 +328,7 @@ struct SelectEvent {
 }
 
 // Port of erts/emulator/sys/common/erl_check_io.c:835 (send_select_msg), OTP-29.1.1.
-impl arinsal_drv::NifSelectMessage for SelectEvent {
+impl crate::drv::NifSelectMessage for SelectEvent {
     fn deliver(self: Box<Self>) {
         let scheduler = crate::erl_init::erts_runtime()
             .and_then(crate::process::Runtime::scheduler_if_started)
@@ -371,7 +371,7 @@ pub extern "C" fn enif_select_x(
     let Some(runtime) = crate::erl_init::erts_runtime() else {
         return i32::MIN | 8;
     };
-    let mut messages: [Option<Box<dyn arinsal_drv::NifSelectMessage>>; 2] = [None, None];
+    let mut messages: [Option<Box<dyn crate::drv::NifSelectMessage>>; 2] = [None, None];
     if flags & (SELECT_STOP | SELECT_CANCEL) == 0 {
         let recipient = if pid.is_null() {
             arinsal_nif::env_pid(env)
@@ -397,7 +397,7 @@ pub extern "C" fn enif_select_x(
         data: obj as usize,
         runtime,
     });
-    arinsal_drv::nif_select(resource, event, flags, messages)
+    crate::drv::nif_select(resource, event, flags, messages)
 }
 
 /// Select an event without an independent message environment.

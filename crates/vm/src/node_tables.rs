@@ -99,6 +99,9 @@ pub(crate) struct DistEntry {
     refc: AtomicIsize,
     /// `dep->sysname`: atom identity is the key of `erts_dist_table`.
     pub(crate) sysname: arinsal_term::Atom,
+    /// `dep->dist_cmd`: the handle of the scheduled dist command task, read and reset
+    /// without the entry lock.
+    pub(crate) dist_cmd: crate::drv::port_task::ErtsPortTaskHandle,
     /// `dep->rwmtx`: state, connection id, `mld`, the controller's queues and caches.
     rwmtx: parking_lot::Mutex<NodeEntry>,
 }
@@ -126,6 +129,7 @@ impl HashFunctions for DistTableFunctions {
             hash_bucket: HashBucket::new(),
             refc: AtomicIsize::new(-1),
             sysname: *sysname,
+            dist_cmd: crate::drv::port_task::ErtsPortTaskHandle::new(),
             rwmtx: parking_lot::Mutex::new(fresh_entry(name)),
         })
     }
@@ -221,8 +225,6 @@ pub(crate) struct DistState {
     pub(crate) finalized_out_queue: VecDeque<ErtsDistOutputBuf>,
     /// `dep->dist_cmd_scheduled`: a dist command task is scheduled or running.
     pub(crate) flushing_output: bool,
-    /// `dep->dist_cmd`: the handle of the scheduled dist command task.
-    pub(crate) dist_cmd: Option<arinsal_drv::port_task::TaskHandle>,
     pub(crate) incoming_cache: AtomCache,
     pub(crate) outgoing_cache: ErtsAtomCache,
     /// The atom cache map reused by every signal encoded for this connection; erts keeps it
@@ -250,7 +252,6 @@ impl DistState {
             output: VecDeque::new(),
             finalized_out_queue: VecDeque::new(),
             flushing_output: false,
-            dist_cmd: None,
             incoming_cache: AtomCache::new(),
             outgoing_cache: ErtsAtomCache::default(),
             acmp: ErtsAtomCacheMap::default(),

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use arinsal_drv::io::DeHandle;
+use crate::drv::io::DeHandle;
 use arinsal_sched::Scheduler;
 
 use crate::Process;

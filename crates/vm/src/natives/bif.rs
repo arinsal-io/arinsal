@@ -1350,12 +1350,12 @@ fn do_send(
         match command {
             Ok(PortOp::Busy) => {
                 if !opts.nosuspend {
-                    crate::port::erts_suspend_on_port(process, port, sender);
+                    crate::port::erts_suspend_on_port(process, port);
                 }
                 return Err(SEND_YIELD);
             }
             Ok(PortOp::BusyScheduled(_)) if !opts.nosuspend => {
-                crate::port::erts_suspend_on_port(process, port, sender);
+                crate::port::erts_suspend_on_port(process, port);
                 result = SEND_YIELD_RETURN;
             }
             Ok(PortOp::BusyScheduled(reference) | PortOp::Scheduled(reference)) => {

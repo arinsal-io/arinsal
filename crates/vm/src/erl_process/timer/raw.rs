@@ -14,9 +14,9 @@ use std::ptr::NonNull;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering, fence};
 
+use crate::drv::{Port, PortTimerReceiver};
 use arinsal_alloc::sspa::SspaPool;
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, fix_alloc_payload_at, fix_free_payload_at};
-use arinsal_drv::{DriverPort, PortTimerReceiver};
 use arinsal_term::message::{HeapFragment, NodeFragment, from_message_buffer, into_message_buffer};
 use arinsal_term::{Atom, Term};
 
@@ -228,7 +228,7 @@ union TimerReceiver {
     /// `Process *`, holding one reference (`ProcRef::into_raw`).
     proc_: *mut (),
     /// `Port *`, holding one reference (`PortTimerReceiver::into_raw`).
-    port: NonNull<DriverPort>,
+    port: NonNull<Port>,
     /// The registered name of a BIF timer (`ERTS_TMR_ROFLG_REG_NAME`).
     name: Term,
     /// `void (*callback)(void *)`, called with `u.arg`.
@@ -284,7 +284,7 @@ impl TimerHead {
         self.receiver.set(TimerReceiver { proc_ });
     }
 
-    fn receiver_port(&self) -> NonNull<DriverPort> {
+    fn receiver_port(&self) -> NonNull<Port> {
         debug_assert!(self.has(ERTS_TMR_ROFLG_PORT));
         // SAFETY: `ERTS_TMR_ROFLG_PORT` names the `port` member, written with the head.
         unsafe { self.receiver.get().port }
@@ -454,161 +454,6 @@ impl<T: Task> BifTimerNode<T> {
 impl<T: Task> Drop for BifTimerNode<T> {
     fn drop(&mut self) {
         drop(self.take_buffer());
-    }
-}
-
-/// A driver port with a controlled wheel and observable run-queue admission.
-#[cfg(test)]
-pub(crate) mod port_timer_receiver_tests {
-    use super::PortTimerReceiver;
-    use arinsal_drv::{
-        Driver, DriverPort, ExitReason, InitAck, NativeDriver, PortHost, PortOwner, PortRef,
-        VecPart, WeakPortRef,
-    };
-    use arinsal_term::Term;
-    use std::sync::{
-        Arc, Weak,
-        atomic::{AtomicU64, Ordering},
-        mpsc,
-    };
-
-    pub(crate) struct TestPort(DriverPort);
-
-    impl PortOwner for TestPort {
-        fn driver_port(&self) -> &DriverPort {
-            &self.0
-        }
-
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-    }
-
-    struct TimerDriver(mpsc::Sender<Term>);
-
-    impl NativeDriver for TimerDriver {
-        fn timeout(&self, port: &DriverPort) {
-            self.0.send(port.id()).unwrap();
-        }
-    }
-
-    impl TestPort {
-        pub(crate) fn new(
-            id: Term,
-            wheel_handle: Arc<AtomicU64>,
-            runnable: mpsc::Sender<PortRef>,
-            timeout: mpsc::Sender<Term>,
-        ) -> Arc<Self> {
-            let port = Arc::new_cyclic(|this: &Weak<Self>| {
-                Self(DriverPort::new(
-                    Driver::native("timer_test", 0, Arc::new(TimerDriver(timeout))),
-                    id,
-                    "timer_test".into(),
-                    0,
-                    Box::new(TestHost {
-                        wheel_handle,
-                        runnable,
-                    }),
-                    WeakPortRef::new(this.clone()),
-                ))
-            });
-            port.0.start_native(Arc::new(()));
-            port
-        }
-
-        pub(crate) fn receiver(self: &Arc<Self>) -> PortTimerReceiver {
-            let owner = PortRef::new(Arc::clone(self) as Arc<dyn PortOwner>);
-            // SAFETY: the driver is embedded in this port and its weak owner names this Arc.
-            unsafe { PortTimerReceiver::new(owner) }
-        }
-    }
-
-    struct TestHost {
-        wheel_handle: Arc<AtomicU64>,
-        runnable: mpsc::Sender<PortRef>,
-    }
-
-    impl PortHost for TestHost {
-        fn start_port_timer(&self, _: i64, _: PortRef) -> u64 {
-            self.wheel_handle.swap(0, Ordering::Relaxed)
-        }
-
-        fn cancel_port_timer(&self, timer: u64) {
-            self.wheel_handle.store(timer, Ordering::Relaxed);
-        }
-
-        fn enqueue_port(&self, port: &DriverPort) {
-            self.runnable.send(port.arc()).unwrap();
-        }
-
-        fn release_port(&self, _: &DriverPort) {
-            unreachable!()
-        }
-
-        fn dist_command(&self, _: &DriverPort, _: i32) -> i32 {
-            unreachable!()
-        }
-        fn deliver_data(
-            &self,
-            _: &DriverPort,
-            _: &[u8],
-            _: Option<&[u8]>,
-            _: bool,
-            _: Option<bool>,
-        ) {
-            unreachable!()
-        }
-        fn deliver_eof(&self, _: &DriverPort) {
-            unreachable!()
-        }
-        fn exit(&self, _: &DriverPort, _: ExitReason) {
-            unreachable!()
-        }
-        fn terminate_port(&self, _: &DriverPort) {
-            unreachable!()
-        }
-        fn unlink_connected(&self, _: &DriverPort) {
-            unreachable!()
-        }
-        fn log_error(&self, _: &str) {
-            unreachable!()
-        }
-        fn ddll_reference(&self, _: &DriverPort) {
-            unreachable!()
-        }
-        fn ddll_dereference(&self, _: &DriverPort) {
-            unreachable!()
-        }
-        fn deliver_vec(&self, _: &DriverPort, _: &[u8], _: &[VecPart<'_>], _: usize, _: bool) {
-            unreachable!()
-        }
-        fn deliver_term(&self, _: &DriverPort, _: Option<usize>, _: &[usize], _: bool) -> i32 {
-            unreachable!()
-        }
-        fn read_port_timer(&self, _: u64) -> i64 {
-            unreachable!()
-        }
-        fn set_busy(&self, _: &DriverPort, _: bool) {
-            unreachable!()
-        }
-        fn resume_processes(&self, _: &DriverPort, _: Vec<u64>) {
-            unreachable!()
-        }
-        fn monitor_process(&self, _: &DriverPort, _: u64, _: u64) -> bool {
-            unreachable!()
-        }
-        fn demonitor_process(&self, _: &DriverPort, _: u64) {
-            unreachable!()
-        }
-        fn lock_driver(&self, _: &DriverPort) -> bool {
-            unreachable!()
-        }
-        fn init_ack(&self, _: &DriverPort, _: InitAck) {
-            unreachable!()
-        }
-        fn create_port(&self, _: &DriverPort, _: u64, _: &str, _: usize) -> Option<PortRef> {
-            unreachable!()
-        }
     }
 }
 

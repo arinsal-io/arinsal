@@ -366,7 +366,8 @@ fn whereis(process: &Process) -> Result<Term, VmError> {
 
 /// Port of erts/emulator/beam/erl_debugger.c:256-274 (`finish_line_bp`).
 struct FinishLineBpInner {
-    pid: Option<Pid>,
+    /// `finish_line_bp.process`.
+    process: Option<arinsal_sched::ProcRef<crate::Process>>,
     runtime: Option<&'static Runtime>,
     instance: Option<&'static ModuleInstance>,
     line: u32,
@@ -382,7 +383,7 @@ struct FinishLineBp {
 static FINISH_LINE_BP: FinishLineBp = FinishLineBp {
     barrier: ErtsCodeBarrier::new(),
     inner: Mutex::new(FinishLineBpInner {
-        pid: None,
+        process: None,
         runtime: None,
         instance: None,
         line: 0,
@@ -393,7 +394,8 @@ static FINISH_LINE_BP: FinishLineBp = FinishLineBp {
 
 /// Port of erts/emulator/beam/beam_debug.c:197-204 (`finish_debug_bp`).
 struct FinishDebugBpInner {
-    pid: Option<Pid>,
+    /// `finish_debug_bp.process`.
+    process: Option<arinsal_sched::ProcRef<crate::Process>>,
     runtime: Option<&'static Runtime>,
     functions: Vec<crate::trace_bp::BpFunction>,
     enabled: bool,
@@ -408,7 +410,7 @@ struct FinishDebugBp {
 static FINISH_DEBUG_BP: FinishDebugBp = FinishDebugBp {
     barrier: ErtsCodeBarrier::new(),
     inner: Mutex::new(FinishDebugBpInner {
-        pid: None,
+        process: None,
         runtime: None,
         functions: Vec::new(),
         enabled: false,
@@ -462,12 +464,12 @@ fn line_breakpoint_finisher(_ignored: *mut ()) {
         }
         return;
     }
-    let (runtime, pid) = (inner.runtime.take(), inner.pid.take());
+    let (runtime, kept) = (inner.runtime.take(), inner.process.take());
     drop(inner);
     if let Some(runtime) = runtime {
         crate::code_ix::release_code_mod_permission(runtime);
-        if let Some(pid) = pid {
-            crate::natives::code::resume_suspended(runtime, pid);
+        if let Some(p) = kept {
+            crate::suspend::erts_resume_kept(runtime, p);
         }
     }
 }
@@ -512,17 +514,17 @@ fn debug_bp_finisher(_ignored: *mut ()) {
             }
         }
         _ => {
-            let (runtime, pid) = {
+            let (runtime, kept) = {
                 let mut inner = lock_debug_bp();
                 inner.functions.clear();
                 inner.stage = 0;
                 inner.enabled = false;
-                (inner.runtime.take(), inner.pid.take())
+                (inner.runtime.take(), inner.process.take())
             };
             if let Some(runtime) = runtime {
                 crate::code_ix::release_code_mod_permission(runtime);
-                if let Some(pid) = pid {
-                    crate::natives::code::resume_suspended(runtime, pid);
+                if let Some(p) = kept {
+                    crate::suspend::erts_resume_kept(runtime, p);
                 }
             }
         }
@@ -532,7 +534,7 @@ fn debug_bp_finisher(_ignored: *mut ()) {
 // Port of erts/emulator/beam/erl_debugger.c:318-403, OTP-29.1.1.
 fn breakpoint(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
+    _ctx: &mut RunCtx<'_, crate::Process>,
     module: Term,
     line: Term,
     enable: Term,
@@ -551,7 +553,6 @@ fn breakpoint(
         return Err(badarg());
     }
     let enable = enable == Term::atom(arinsal_term::atoms::TRUE);
-    let pid = ctx.pid();
     let runtime = process.runtime;
     if !crate::code_ix::try_seize_code_mod_permission(process) {
         return Err(crate::natives::bif::erts_bif_yield(
@@ -603,7 +604,12 @@ fn breakpoint(
     }
     {
         let mut inner = lock_line_bp();
-        inner.pid = Some(pid);
+        inner.process = Some(
+            process
+                .signal_probe()
+                .expect("a running caller")
+                .erts_proc_inc_refc::<crate::Process>(),
+        );
         inner.runtime = Some(runtime);
         inner.instance = Some(instance);
         inner.line = line;
@@ -1080,7 +1086,7 @@ fn notify_breakpoint_hit(
 // Port of erts/emulator/beam/beam_debug.c:269-335, OTP-29.1.1.
 fn debug_breakpoint(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
+    _ctx: &mut RunCtx<'_, crate::Process>,
     pattern: Term,
     enable: Term,
 ) -> Result<Term, VmError> {
@@ -1091,7 +1097,6 @@ fn debug_breakpoint(
         return Err(badarg());
     }
     let (mfa, specified) = crate::trace_bp::get_bp_mfa(pattern).ok_or_else(badarg)?;
-    let pid = ctx.pid();
     let runtime = process.runtime;
     if !crate::code_ix::try_seize_code_mod_permission(process) {
         return Err(crate::natives::bif::erts_bif_yield(
@@ -1107,7 +1112,12 @@ fn debug_breakpoint(
     let result = Term::small(matches as i64).ok_or_else(badarg)?;
     {
         let mut inner = lock_debug_bp();
-        inner.pid = Some(pid);
+        inner.process = Some(
+            process
+                .signal_probe()
+                .expect("a running caller")
+                .erts_proc_inc_refc::<crate::Process>(),
+        );
         inner.runtime = Some(runtime);
         inner.functions = functions;
         inner.enabled = enabled;

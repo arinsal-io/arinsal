@@ -2,6 +2,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod drv_api_table;
 mod drv_io;
 mod drv_lib;
 mod drv_smoke;
@@ -17,6 +18,7 @@ mod port_life;
 mod port_link_trees_differential;
 mod port_monitor_differential;
 mod port_opts;
+mod port_runq;
 mod port_sig_flush_differential;
 mod port_tasks;
 mod port_trace_differential;

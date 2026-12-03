@@ -379,7 +379,7 @@ pub(crate) fn monitor_port(
     let registered = port_id.and_then(|id| {
         runtime
             .ports
-            .lookup(id, arinsal_drv::SFLGS_INVALID_LOOKUP, |handle| {
+            .lookup(id, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
                 crate::port::monitor(handle, target_half.take().expect("unregistered monitor"))
             })
     });

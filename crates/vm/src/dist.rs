@@ -1880,22 +1880,18 @@ pub(crate) fn erts_do_net_exits_ctrl(
     if let DistCid::Port(port_id) = cid {
         // A scheduled dist command task is aborted (erts_port_task_abort(&dep->dist_cmd));
         // `dist_cmd_scheduled` stays set so none is scheduled again.
-        let task = {
+        let current = {
             let mut entry = dep.lock();
             entry
                 .dist
                 .as_mut()
                 .filter(|state| state.port_id == Some(port_id))
-                .and_then(|state| {
-                    state.flushing_output = true;
-                    state.dist_cmd.take()
-                })
+                .map(|state| state.flushing_output = true)
+                .is_some()
         };
-        if let Some(task) = task
-            && task.is_scheduled()
-        {
+        if current && dep.dist_cmd.is_scheduled() {
             runtime.ports.lookup_raw(port_id, |port| {
-                port.drv_port_state().abort_task(&task);
+                port.abort_task(&dep.dist_cmd);
             });
         }
     }
@@ -3691,7 +3687,7 @@ fn flush_port_output(runtime: &crate::process::Runtime, port_id: Term) {
     // Port of erts/emulator/beam/dist.c (erts_schedule_dist_command), OTP-29.1.1.
     if !std::mem::replace(&mut state.flushing_output, true) {
         runtime.ports.lookup_raw(port_id, |port| {
-            port.drv_port_state().schedule_dist_cmd(&mut state.dist_cmd);
+            port.schedule_dist_cmd(&dep.dist_cmd);
         });
     }
 }
@@ -3715,16 +3711,13 @@ fn erts_port_reds_dist_cmd_data(size: usize) -> i64 {
 /// vector, the binaries referenced. Returns the bytes written, whether the port is busy
 /// now (`ERTS_PTS_FLG_BUSY_PORT`) and whether it is gone (`ERTS_PTS_FLG_EXIT`).
 // Port of erts/emulator/beam/dist.c (dist_port_commandv), OTP-29.1.1.
-fn dist_port_commandv(
-    port: &crate::port::PortHandle,
-    obuf: ErtsDistOutputBuf,
-) -> (usize, bool, bool) {
+fn dist_port_commandv(port: &crate::port::Port, obuf: ErtsDistOutputBuf) -> (usize, bool, bool) {
     let size = obuf.size();
-    let mut eiov = arinsal_drv::CommandVector::new();
+    let mut eiov = crate::drv::CommandVector::new();
     eiov.extend(obuf.into_iov().into_iter().map(|iov| {
         let (bin, offset, len) = iov.into_parts();
-        arinsal_drv::CommandPiece::Refc(
-            arinsal_drv::RefcSegment::new(bin, offset, len)
+        crate::drv::CommandPiece::Refc(
+            crate::drv::RefcSegment::new(bin, offset, len)
                 .expect("an I/O vector element lies inside its Binary"),
         )
     }));
@@ -3732,17 +3725,17 @@ fn dist_port_commandv(
         return (size, false, true);
     };
     crate::inet_drv::dist_outputv(&sock, eiov);
-    let flags = port.drv_port_state().sched_flags();
+    let flags = port.sched_flags();
     (
         size,
-        flags & arinsal_drv::port_task::PTS_FLG_BUSY_PORT != 0,
-        flags & arinsal_drv::port_task::PTS_FLG_EXIT != 0,
+        flags & crate::drv::port_task::PTS_FLG_BUSY_PORT != 0,
+        flags & crate::drv::port_task::PTS_FLG_EXIT != 0,
     )
 }
 
 /// `erts_atomic32_read_nob(&prt->sched.flags) & ERTS_PTS_FLG_BUSY_PORT`.
-fn port_is_busy(handle: &crate::port::PortHandle) -> bool {
-    handle.drv_port_state().sched_flags() & arinsal_drv::port_task::PTS_FLG_BUSY_PORT != 0
+fn port_is_busy(handle: &crate::port::Port) -> bool {
+    handle.sched_flags() & crate::drv::port_task::PTS_FLG_BUSY_PORT != 0
 }
 
 /// `erts_dist_command(prt, initial_reds)`: the connection port's task. An exiting entry
@@ -3755,7 +3748,7 @@ fn port_is_busy(handle: &crate::port::PortHandle) -> bool {
 // Port of erts/emulator/beam/dist.c (erts_dist_command), OTP-29.1.1.
 pub(crate) fn dist_cmd(
     runtime: &crate::process::Runtime,
-    port: &crate::port::PortHandle,
+    port: &crate::port::Port,
     initial_reds: i32,
 ) -> i32 {
     let port_id = port.id();
@@ -3780,7 +3773,6 @@ pub(crate) fn dist_cmd(
         };
         // erts_atomic_set_mb(&dep->dist_cmd_scheduled, 0).
         state.flushing_output = false;
-        state.dist_cmd = None;
         if exiting {
             drop(entry);
             crate::port::erts_deliver_port_exit(

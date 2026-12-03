@@ -11,46 +11,46 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::drv::ports::raw::ptab::PortSlot;
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
-use arinsal_drv::ports::raw::ptab::PortSlot;
 use arinsal_sched::Scheduler;
 use arinsal_term::{HeapAlloc, Term, TermError, copy_struct};
 
 use crate::Process;
 
-use super::{PortDataBlock, PortHandle};
+use super::{Port, PortDataBlock};
 
 // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_new_element), OTP-29.1.1.
-pub(super) fn publish_port(slot: &PortSlot, port: Arc<PortHandle>) {
+pub(super) fn publish_port(slot: &PortSlot, port: crate::drv::PortRef) {
     // SAFETY: The caller holds the table write lock, and the next line gives
     // the table the reference that its cleanup later releases.
-    unsafe { slot.publish(&port.driver) };
-    let _ = Arc::into_raw(port);
+    unsafe { slot.publish(&port) };
+    let _ = port.into_raw();
 }
 
 // Port of erts/emulator/beam/erl_ptab.h (erts_ptab_pix2intptr_ddrb), OTP-29.1.1.
-pub(super) fn with_port_slot<R>(slot: &PortSlot, f: impl FnOnce(Option<&PortHandle>) -> R) -> R {
+pub(super) fn with_port_slot<R>(slot: &PortSlot, f: impl FnOnce(Option<&Port>) -> R) -> R {
     // SAFETY: Callers hold the table lock or delay thread progress.
-    unsafe { slot.with_port(|port| f(port.map(port_handle))) }
+    unsafe { slot.with_port(f) }
 }
 
 // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_delete_element), OTP-29.1.1.
-pub(super) fn unpublish_port(slot: &PortSlot, port: &PortHandle) {
+pub(super) fn unpublish_port(slot: &PortSlot, port: &Port) {
     // SAFETY: The caller owns deletion under the table write lock.
     // begin_port_cleanup hands the table reference to release_port.
-    unsafe { slot.unpublish(&port.driver) };
+    unsafe { slot.unpublish(port) };
 }
 
 /// `Port.common.u.release`, used after the port has been removed from the table.
 #[derive(Default)]
-pub(super) struct PortRelease(UnsafeCell<arinsal_sched::ErtsThrPrgrLaterOp>);
+pub(crate) struct PortRelease(UnsafeCell<arinsal_sched::ErtsThrPrgrLaterOp>);
 
 // SAFETY: The port task's exit state gives one caller ownership of its release node.
 unsafe impl Sync for PortRelease {}
 
 // Port of erts/emulator/beam/erl_port_task.c (begin_port_cleanup), OTP-29.1.1.
-pub(super) fn schedule_release_port(port: &PortHandle) {
-    port.scheduler.erts_schedule_thr_prgr_later_op(
+pub(super) fn schedule_release_port(port: &Port) {
+    port.scheduler().erts_schedule_thr_prgr_later_op(
         release_port,
         std::ptr::from_ref(port).cast_mut().cast(),
         port.release.0.get(),
@@ -60,51 +60,33 @@ pub(super) fn schedule_release_port(port: &PortHandle) {
 // Port of erts/emulator/beam/erl_port_task.c (release_port), OTP-29.1.1.
 fn release_port(port: *mut ()) {
     // SAFETY: The table's reference was transferred to this later op exactly once.
-    unsafe { Arc::decrement_strong_count(port.cast::<PortHandle>()) };
+    unsafe { Arc::decrement_strong_count(port.cast::<Port>()) };
 }
 
 // Port of erts/emulator/beam/erl_port_task.c (erts_port_task_schedule), OTP-29.1.1.
-pub(super) fn enqueue_port(scheduler: &Scheduler<Process>, port: &arinsal_drv::DriverPort) {
-    // SAFETY: DriverPort::activate claimed IN_RUNQ. sched_free leaves the table's
+pub(super) fn enqueue_port(scheduler: &Scheduler<Process>, port: &crate::drv::Port) {
+    // SAFETY: Port::activate claimed IN_RUNQ. sched_free leaves the table's
     // reference live while IN_RUNQ or EXEC is set, even after the slot is cleared.
-    scheduler.enqueue_port(unsafe { arinsal_drv::ports::raw::PortPtr::scheduled(port) });
-}
-
-/// The `Port` which contains `port`. Driver callbacks already borrow that allocation.
-pub(super) fn port_handle(port: &arinsal_drv::DriverPort) -> &PortHandle {
-    // SAFETY: All VM driver ports are constructed in make_driver_handle. The driver
-    // half and PortHandle remain live together; only VM callbacks use this projection.
-    unsafe { &*port.owner_ptr().cast::<PortHandle>() }
+    scheduler.enqueue_port(unsafe { crate::drv::ports::raw::PortPtr::scheduled(port) });
 }
 
 // Port of erts/emulator/beam/io.c:3784 (terminate_port), OTP-29.1.1.
-pub(super) extern "C" fn release_and_flush_exit(port: &arinsal_drv::DriverPort) -> ! {
+pub(super) extern "C" fn release_and_flush_exit(port: &crate::drv::Port) -> ! {
     // SAFETY: terminate_port owns the port lock. The VM exits here, and the C ABI
     // prevents unwinding back to the outstanding guard.
-    unsafe { arinsal_drv::ports::raw::release_for_exit(port) };
+    unsafe { crate::drv::ports::raw::release_for_exit(port) };
     crate::erl_init::erts_flush_exit()
 }
 
 // Port of erts/emulator/beam/io.c:781 (driver_create_port), OTP-29.1.1.
 pub(super) fn publish_created_port(
-    creator: &arinsal_drv::DriverPort,
-    port: &arinsal_drv::PortRef,
-    publish: impl FnOnce() -> Option<arinsal_drv::PortRef>,
-) -> Option<arinsal_drv::PortRef> {
+    creator: &crate::drv::Port,
+    port: &crate::drv::PortRef,
+    publish: impl FnOnce() -> Option<crate::drv::PortRef>,
+) -> Option<crate::drv::PortRef> {
     // SAFETY: Called by driver_create_port inside the creator's locked callback, with
     // a child just allocated from the creator's driver.
     unsafe { creator.publish_created_port(port, publish) }
-}
-
-/// `erts_port_inc_refc` for callers which retain a port beyond the lookup or callback.
-pub(super) fn inc_refc(port: &PortHandle) -> Arc<PortHandle> {
-    let ptr = std::ptr::from_ref(port);
-    // SAFETY: All PortHandles are allocated by Arc::new_cyclic. The caller already
-    // borrows the live port, so its reference count stays live until this increment.
-    unsafe {
-        Arc::increment_strong_count(ptr);
-        Arc::from_raw(ptr)
-    }
 }
 
 /// Create an OTP-shaped port timer whose head retains the port receiver.
@@ -112,14 +94,12 @@ pub(super) fn inc_refc(port: &PortHandle) -> Arc<PortHandle> {
 pub(super) fn start_port_timer(
     runtime: &'static crate::process::Runtime,
     ms: i64,
-    owner: arinsal_drv::PortRef,
+    owner: crate::drv::PortRef,
 ) -> u64 {
     let scheduler = runtime
         .scheduler()
         .expect("VM ports are created after scheduler startup");
-    // SAFETY: make_driver_handle embeds DriverPort in its Arc<PortHandle> and initializes
-    // DriverPort's self weak reference from that same allocation.
-    let receiver = unsafe { arinsal_drv::PortTimerReceiver::new(owner) };
+    let receiver = crate::drv::PortTimerReceiver::new(owner);
     scheduler.start_port_timer(ms, receiver)
 }
 
@@ -128,7 +108,7 @@ pub(super) fn read_port_timer(runtime: &crate::process::Runtime, timer: u64) -> 
     let scheduler = runtime
         .scheduler()
         .expect("VM ports are created after scheduler startup");
-    // SAFETY: DriverPort::read_timer loads this pointer while holding its progress delay.
+    // SAFETY: Port::read_timer loads this pointer while holding its progress delay.
     unsafe { scheduler.read_port_timer(timer) }
 }
 
@@ -301,11 +281,11 @@ pub(super) fn duplicate_fd_cloexec(fd: RawFd) -> io::Result<OwnedFd> {
 }
 
 /// The atomic `prt->data` word: an immediate term or a pointer to its heap block.
-pub(super) struct PortDataCell(AtomicU64);
+pub(crate) struct PortDataCell(AtomicU64);
 
 impl PortDataCell {
     /// Create the cell with the port's initial immediate term.
-    pub(super) const fn new(initial: u64) -> Self {
+    pub(crate) const fn new(initial: u64) -> Self {
         Self(AtomicU64::new(initial))
     }
 

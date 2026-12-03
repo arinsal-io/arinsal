@@ -404,10 +404,6 @@ impl Process {
                 }
                 0
             }
-            arinsal_sched::Signal::SuspendResume => {
-                crate::suspend::resume_self(self);
-                2
-            }
             arinsal_sched::Signal::SyncSuspend => {
                 unreachable!("sync suspend is handled with its owning fragment")
             }

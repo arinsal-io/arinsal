@@ -146,11 +146,7 @@ dependencies = [
  "arinsal_term_test_symbols",
  "arinsal_thr_progress",
  "cc",
- "libc",
- "libloading",
- "parking_lot",
  "similar-asserts",
- "smallvec",
 ]
 
 [[package]]
@@ -427,7 +423,6 @@ name = "arinsal_sched"
 version = "0.0.1"
 dependencies = [
  "arinsal_alloc",
- "arinsal_drv",
  "arinsal_erts_process",
  "arinsal_term",
  "arinsal_thr_progress",
@@ -506,8 +501,10 @@ dependencies = [
  "arinsal_term",
  "arinsal_thr_progress",
  "arinsal_zlib_sys",
+ "cc",
  "flate2",
  "libc",
+ "libloading",
  "memchr",
  "nix",
  "num-bigint",

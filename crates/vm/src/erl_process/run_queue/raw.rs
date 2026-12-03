@@ -15,6 +15,8 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
+use crate::drv::Port;
+use crate::drv::ports::raw::{PortList, PortPtr};
 use crate::erl_process::{
     Inner, PROC_QUEUES, Process, Task, process_state_offset, psflg, queue_index,
     try_change_runq_proc,
@@ -23,11 +25,9 @@ use crate::proc_ref::ProcPtr;
 use arinsal_alloc::typed::{
     ErtsAlcType, erts_alloc_enomem, fix_alloc_payload_at, fix_free_payload_at,
 };
-use arinsal_drv::DriverPort;
-use arinsal_drv::ports::raw::{PortList, PortPtr};
 
 /// A port on its run queue, being migrated, or executing on this scheduler.
-pub(crate) fn port_ref(port: &PortPtr) -> &DriverPort {
+pub(crate) fn port_ref(port: &PortPtr) -> &Port {
     // SAFETY: The port task's IN_RUNQ/EXEC transition defers release of the table's
     // reference, and its later op cannot run during this scheduler's execution.
     unsafe { port.as_ref() }

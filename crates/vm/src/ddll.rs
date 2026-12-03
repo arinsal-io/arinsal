@@ -10,8 +10,8 @@ mod raw;
 
 use std::sync::{Arc, Mutex, OnceLock};
 
-use arinsal_drv::Driver;
-use arinsal_drv::io::{
+use crate::drv::Driver;
+use crate::drv::io::{
     Awaiting, DeHandle, DriverListWrite, HandleState, ProcEntry, Status, driver_list_read,
     driver_list_write, driver_name_atom,
 };
@@ -329,29 +329,29 @@ fn ddll_no_more_references(handle: &Arc<DeHandle>) {
 
 // Port of erl_bif_ddll.c:1757-1793 (errcode_tab, build_load_error_hp).
 const ERRCODE_TAB: [(&str, i32); 9] = [
-    ("no_error", arinsal_drv::ERL_DE_NO_ERROR),
-    ("no_driver_init", arinsal_drv::ERL_DE_LOAD_ERROR_NO_INIT),
+    ("no_error", crate::drv::ERL_DE_NO_ERROR),
+    ("no_driver_init", crate::drv::ERL_DE_LOAD_ERROR_NO_INIT),
     (
         "driver_init_failed",
-        arinsal_drv::ERL_DE_LOAD_ERROR_FAILED_INIT,
+        crate::drv::ERL_DE_LOAD_ERROR_FAILED_INIT,
     ),
-    ("bad_driver_name", arinsal_drv::ERL_DE_LOAD_ERROR_BAD_NAME),
+    ("bad_driver_name", crate::drv::ERL_DE_LOAD_ERROR_BAD_NAME),
     (
         "driver_name_to_long",
-        arinsal_drv::ERL_DE_LOAD_ERROR_NAME_TO_LONG,
+        crate::drv::ERL_DE_LOAD_ERROR_NAME_TO_LONG,
     ),
     (
         "driver_incorrect_version",
-        arinsal_drv::ERL_DE_LOAD_ERROR_INCORRECT_VERSION,
+        crate::drv::ERL_DE_LOAD_ERROR_INCORRECT_VERSION,
     ),
     (
         "no_ddll_available",
-        arinsal_drv::ERL_DE_ERROR_NO_DDLL_FUNCTIONALITY,
+        crate::drv::ERL_DE_ERROR_NO_DDLL_FUNCTIONALITY,
     ),
-    ("unspecified_error", arinsal_drv::ERL_DE_ERROR_UNSPECIFIED),
+    ("unspecified_error", crate::drv::ERL_DE_ERROR_UNSPECIFIED),
     (
         "symbol_not_found",
-        arinsal_drv::ERL_DE_LOOKUP_ERROR_NOT_FOUND,
+        crate::drv::ERL_DE_LOOKUP_ERROR_NOT_FOUND,
     ),
 ];
 
@@ -426,7 +426,6 @@ fn notify_proc(
 /// Port of erl_bif_ddll.c:123 (kill_ports_driver_unloaded).
 fn kill_ports(runtime: &crate::process::Runtime, handle: &Arc<DeHandle>) {
     runtime.ports.for_each(|port| {
-        let port = port.drv_port_state();
         if port
             .driver()
             .handle()
@@ -443,7 +442,6 @@ pub(crate) fn try_load(
     ctx: &RunCtx<'_, crate::Process>,
     [path, name, options]: [Term; 3],
 ) -> Result<Term, VmError> {
-    crate::port::install_hooks();
     let options = to_owned(options).map_err(|_| badarg())?;
     let mut flags = 0;
     let mut monitor = 0u8;
@@ -1037,12 +1035,12 @@ pub(crate) fn format_error(process: &mut Process, code: Term) -> Result<Term, Vm
                     .find(|(name, _)| *name == other)
                     .map(|(_, code)| *code)
                     .ok_or_else(badarg)?;
-                arinsal_drv::ddll_error(code)
+                crate::drv::ddll_error(code)
             }
         },
         O::Tuple(items) => match items.as_slice() {
             [O::Atom(tag), O::Int(code)] if tag == "open_error" => {
-                arinsal_drv::ddll_error(i32::try_from(*code).map_err(|_| badarg())?)
+                crate::drv::ddll_error(i32::try_from(*code).map_err(|_| badarg())?)
             }
             _ => return Err(badarg()),
         },
