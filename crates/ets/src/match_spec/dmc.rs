@@ -257,8 +257,24 @@ static GUARD_TAB: &[GuardBif] = &[
     bif!("=/=", 2, DBIF_ALL),
     bif!("not", 1, DBIF_ALL),
     bif!("xor", 2, DBIF_ALL),
-    bif!("get_tcw", 0, DBIF_TRACE_GUARD | DBIF_TRACE_BODY),
-    bif!("set_tcw", 1, DBIF_TRACE_BODY),
+    GuardBif {
+        name: "get_tcw",
+        arity: 0,
+        flags: DBIF_TRACE_GUARD | DBIF_TRACE_BODY,
+        function: |_, _| super::trace_control_word(),
+    },
+    GuardBif {
+        name: "set_tcw",
+        arity: 1,
+        flags: DBIF_TRACE_BODY,
+        function: |args, _| super::set_trace_control_word(args[0]).unwrap_or(Term::NON_VALUE),
+    },
+    GuardBif {
+        name: "set_tcw_fake",
+        arity: 1,
+        flags: DBIF_TRACE_BODY,
+        function: |args, _| super::set_trace_control_word_fake(args[0]).unwrap_or(Term::NON_VALUE),
+    },
 ];
 
 /// Port of erts/emulator/beam/erl_db_util.c:5720 (dmc_lookup_bif), OTP-29.1.1.
@@ -360,9 +376,9 @@ struct Dmc<'a> {
     stack_need: isize,
     num_match: usize,
     current_match: usize,
-    matchexpr: Vec<Term>,
-    guardexpr: Vec<Term>,
-    bodyexpr: Vec<Term>,
+    matchexpr: &'a mut [Term],
+    guardexpr: &'a mut [Term],
+    bodyexpr: &'a mut [Term],
     is_prefix: &'a [bool],
     /// `erts_get_stacklimit()` of the compiling thread.
     stack_limit: usize,
@@ -493,14 +509,15 @@ impl Dmc<'_> {
         let all: Vec<Term> = self
             .matchexpr
             .iter()
-            .chain(&self.guardexpr)
-            .chain(&self.bodyexpr)
+            .chain(self.guardexpr.iter())
+            .chain(self.bodyexpr.iter())
             .copied()
             .collect();
         let (compacted, size) = match_compact(&all, self.heap, self.err_info.as_deref_mut())?;
-        self.matchexpr = compacted[..num_match].to_vec();
-        self.guardexpr = compacted[num_match..2 * num_match].to_vec();
-        self.bodyexpr = compacted[2 * num_match..].to_vec();
+        self.matchexpr.copy_from_slice(&compacted[..num_match]);
+        self.guardexpr
+            .copy_from_slice(&compacted[num_match..2 * num_match]);
+        self.bodyexpr.copy_from_slice(&compacted[2 * num_match..]);
         self.vars = vec![DmcVariable::default(); size];
         stack.clear();
         self.text.clear();
@@ -1194,7 +1211,12 @@ impl Dmc<'_> {
             }
             _ => {}
         }
-        let Some(b) = dmc_lookup_bif(name, a - 1) else {
+        let lookup_name = if name == "set_tcw" && self.cflags & DCOMP_FAKE_DESTRUCTIVE != 0 {
+            "set_tcw_fake"
+        } else {
+            name
+        };
+        let Some(b) = dmc_lookup_bif(lookup_name, a - 1) else {
             return self.return_term_error(
                 "Function ",
                 p[0],
@@ -1222,7 +1244,7 @@ impl Dmc<'_> {
         };
         let function = match opcode {
             MATCH_CALL2 | MATCH_CALL3 => b.function as usize,
-            // Context for node/0, node/1 and trace control is supplied by the caller.
+            // Context for node/0 and node/1 is supplied by the caller.
             _ => b as *const GuardBif as usize,
         };
         self.emit1(opcode, function as u64);
@@ -1487,14 +1509,14 @@ fn match_compact(
 
 /// Port of erts/emulator/beam/erl_db_util.c:1717 (db_match_compile), OTP-29.1.1.
 ///
-/// `matchexpr`, `guards` and `body` hold one entry per clause and live in `heap`, which also
-/// receives the constants of the program. With `err_info` the compilation records the errors
+/// The caller's clause arrays are updated in place if variable numbering is compacted.
+/// `heap` receives the program constants. With `err_info` compilation records the errors
 /// of the clause it stops at, as `db_match_set_lint` wants them.
 pub(super) fn db_match_compile(
     heap: &mut VecHeap,
-    matchexpr: &[Term],
-    guards: &[Term],
-    body: &[Term],
+    matchexpr: &mut [Term],
+    guards: &mut [Term],
+    body: &mut [Term],
     cflags: u32,
     is_prefix: &[bool],
     err_info: Option<&mut DmcErrInfo>,
@@ -1512,9 +1534,9 @@ pub(super) fn db_match_compile(
         stack_need: 0,
         num_match: num_progs,
         current_match: 0,
-        matchexpr: matchexpr.to_vec(),
-        guardexpr: guards.to_vec(),
-        bodyexpr: body.to_vec(),
+        matchexpr,
+        guardexpr: guards,
+        bodyexpr: body,
         is_prefix,
         stack_limit: arinsal_alloc::ethr::erts_get_stacklimit(),
         err_info,

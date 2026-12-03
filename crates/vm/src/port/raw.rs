@@ -9,9 +9,10 @@ use std::ffi::CStr;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
+use arinsal_drv::ports::raw::ptab::PortSlot;
 use arinsal_sched::Scheduler;
 use arinsal_term::{HeapAlloc, Term, TermError, copy_struct};
 
@@ -19,51 +20,25 @@ use crate::Process;
 
 use super::{PortDataBlock, PortHandle};
 
-/// A port table slot holds the address of the port, and owns its initial reference.
-// Port of erts/emulator/beam/erl_ptab.h (erts_ptab_pix2intptr_ddrb), OTP-29.1.1.
-#[derive(Default)]
-pub(super) struct PortSlot(AtomicPtr<PortHandle>);
-
-impl PortSlot {
-    pub(super) fn occupied(&self) -> bool {
-        !self.0.load(Ordering::Acquire).is_null()
-    }
-
-    pub(super) fn publish(&self, port: Arc<PortHandle>) {
-        let ptr = Arc::into_raw(port).cast_mut();
-        debug_assert!(!self.occupied());
-        self.0.store(ptr, Ordering::Release);
-    }
-
-    pub(super) fn with<R>(&self, f: impl FnOnce(&PortHandle) -> R) -> Option<R> {
-        self.with_ptr(|port| port.map(f))
-    }
-
-    pub(super) fn with_ptr<R>(&self, f: impl FnOnce(Option<&PortHandle>) -> R) -> R {
-        let ptr = self.0.load(Ordering::Acquire);
-        // SAFETY: Each caller either holds the table lock or delays thread progress.
-        // Port task cleanup hands the slot's reference to a later op after unpublishing it.
-        f(unsafe { ptr.as_ref() })
-    }
-
-    pub(super) fn unpublish(&self, port: &PortHandle) {
-        debug_assert_eq!(
-            self.0.load(Ordering::Relaxed).cast_const(),
-            std::ptr::from_ref(port)
-        );
-        // The reference survives unpublication; begin_port_cleanup hands it to release_port.
-        self.0.store(std::ptr::null_mut(), Ordering::Release);
-    }
+// Port of erts/emulator/beam/erl_ptab.c (erts_ptab_new_element), OTP-29.1.1.
+pub(super) fn publish_port(slot: &PortSlot, port: Arc<PortHandle>) {
+    // SAFETY: The caller holds the table write lock, and the next line gives
+    // the table the reference that its cleanup later releases.
+    unsafe { slot.publish(&port.driver) };
+    let _ = Arc::into_raw(port);
 }
 
-impl Drop for PortSlot {
-    fn drop(&mut self) {
-        let ptr = *self.0.get_mut();
-        if !ptr.is_null() {
-            // SAFETY: The slot is exclusively owned and still holds its published reference.
-            unsafe { Arc::decrement_strong_count(ptr) };
-        }
-    }
+// Port of erts/emulator/beam/erl_ptab.h (erts_ptab_pix2intptr_ddrb), OTP-29.1.1.
+pub(super) fn with_port_slot<R>(slot: &PortSlot, f: impl FnOnce(Option<&PortHandle>) -> R) -> R {
+    // SAFETY: Callers hold the table lock or delay thread progress.
+    unsafe { slot.with_port(|port| f(port.map(port_handle))) }
+}
+
+// Port of erts/emulator/beam/erl_ptab.c (erts_ptab_delete_element), OTP-29.1.1.
+pub(super) fn unpublish_port(slot: &PortSlot, port: &PortHandle) {
+    // SAFETY: The caller owns deletion under the table write lock.
+    // begin_port_cleanup hands the table reference to release_port.
+    unsafe { slot.unpublish(&port.driver) };
 }
 
 /// `Port.common.u.release`, used after the port has been removed from the table.

@@ -295,6 +295,18 @@ impl MessageWords {
         }
     }
 
+    /// The words a prepared signal is converted to: `ERL_MESSAGE_TERM(sig) = msg` built in the
+    /// signal's inline fragment, `data.attached = ERTS_MSG_COMBINED_HFRAG`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (convert_prepared_sig_to_msg_attached),
+    // OTP-29.1.1.
+    pub fn prepared(msg: Term) -> Self {
+        Self {
+            data: Some(MessageData::combined()),
+            term: msg,
+            token: Term::atom(crate::atoms::UNDEFINED),
+        }
+    }
+
     /// `data.attached == ERTS_MSG_COMBINED_HFRAG`: the data is the heap fragment inline in the
     /// message's own node.
     pub fn combined(&self) -> bool {
@@ -926,6 +938,19 @@ impl<T: SignalHost> OwnedSignal<T> {
     #[inline(always)]
     pub fn message_mut_of<'a>(node: NonNull<SignalNode<T>>) -> Option<&'a mut MessageWords> {
         Self::is_message_of(node).then(|| crate::raw::node_message_words_mut(node))
+    }
+
+    /// Used words of an internal message's attached heap-fragment chain.
+    ///
+    /// Contract: as [`OwnedSignal::message_words_of`].
+    // Port of erts/emulator/beam/erl_message.h (erts_msg_attached_data_size), OTP-29.1.1.
+    pub fn attached_heap_frag_size_of(node: NonNull<SignalNode<T>>) -> usize {
+        let message = Self::message_words_of(node);
+        if message.combined() {
+            used_frag_size(erts_msg_hfrag(node).as_ptr())
+        } else {
+            message.heap_frag_size()
+        }
     }
 
     /// [`OwnedSignal::message_mut_of`] with the node's `ERL_MESSAGE_FROM` root (erl_gc.c
@@ -1782,6 +1807,16 @@ fn erts_msg_hfrag<T>(mp: NonNull<SignalNode<T>>) -> NonNull<HeapFragment> {
         .cast()
 }
 
+// Port of erts/emulator/beam/erl_message.h (erts_used_frag_sz), OTP-29.1.1.
+fn used_frag_size(mut header: *mut HeapFragment) -> usize {
+    let mut words = 0usize;
+    while !header.is_null() {
+        words = words.saturating_add(crate::raw::message_fragment_used_size(header));
+        header = crate::raw::message_fragment_next(header);
+    }
+    words
+}
+
 /// Visit the used heap-fragment areas of each message in `p->msg_frag` until `visit` returns
 /// `true`: the inline fragment of a combined message, else the `data.heap_frag` chain.
 // Port of erts/emulator/beam/erl_message.h (erts_message_to_heap_frag) and beam_bif_load.c
@@ -1886,13 +1921,7 @@ impl MessageData {
 
     /// Total initialized words in the heap-fragment chain.
     pub fn heap_frag_size(&self) -> Option<usize> {
-        let mut header = self.header()?.as_ptr();
-        let mut words = 0usize;
-        while !header.is_null() {
-            words = words.saturating_add(crate::raw::message_fragment_used_size(header));
-            header = crate::raw::message_fragment_next(header);
-        }
-        Some(words)
+        self.header().map(|header| used_frag_size(header.as_ptr()))
     }
 
     /// Whether any fragment in the chain points into `area`.
@@ -2906,6 +2935,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(node.fragment_words().map(<[u64]>::len), Some(3));
+        assert_eq!(OwnedSignal::attached_heap_frag_size_of(node.node.get()), 3);
         assert_eq!(node.message_words().term, Term::NIL);
         assert_eq!(
             to_owned(term).unwrap(),
@@ -3020,7 +3050,21 @@ mod tests {
         let fragments = factory.trim_and_close(&mut reply);
         assert!(fragments.has_next());
         assert_eq!(witness.ref_count(), Some(4));
-        drop(fragments);
+        let mut words = 0;
+        fragments.for_each_fragment(|fragment| words += fragment.len());
+        let message = OwnedSignal::<V>::new_message(
+            MessageWords {
+                data: Some(MessageData::heap_frag(fragments)),
+                term: reply,
+                token: Term::NIL,
+            },
+            0,
+        );
+        assert_eq!(
+            OwnedSignal::attached_heap_frag_size_of(message.node.get()),
+            words
+        );
+        drop(message);
         assert_eq!(witness.ref_count(), Some(2));
     }
 }

@@ -12,7 +12,7 @@ use arinsal_external::dist::{
     DistHeaderFinalize, DsigEncode, DsigEncodeResult, ErtsDistOutputBuf,
     erts_encode_ext_dist_header_finalize,
 };
-use arinsal_sched::{Payload, Pid, RunCtx, Signal, plain_event_node};
+use arinsal_sched::{Pid, RunCtx, Signal, plain_event_node};
 use arinsal_term::message::NodeFragment;
 use arinsal_term::{Atom, Term, TermBuilder, TermKind, from_owned, global_atoms, to_owned};
 use std::collections::VecDeque;
@@ -23,11 +23,13 @@ mod elink;
 mod emon;
 pub(crate) mod raw;
 pub(crate) use elink::{
-    DistLinkHalf, proc_exit_handle_link, reply_dist_unlink_ack, send_link_exit_noconnection,
+    DistLinkHalf, proc_exit_handle_dist_link, proc_exit_handle_link, reply_dist_unlink_ack,
+    send_link_exit_noconnection,
 };
 pub(crate) use emon::{
     RemoteObject, demonitor_remote, handle_dist_demonitor, insert_spawn_child_monitor,
-    proc_exit_handle_target, release_origin, remote_object, send_monitor_down_noconnection,
+    proc_exit_handle_dist_monitor, proc_exit_handle_target, release_origin, remote_object,
+    send_monitor_down_noconnection,
 };
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1 << 40);
@@ -571,9 +573,9 @@ pub(crate) fn get_data(
         state.written = state.written.saturating_add(1);
         let resume = if state.busy && state.pending_bytes < state.busy_limit / 2 {
             state.busy = false;
-            std::mem::take(&mut state.suspended_senders)
+            std::mem::take(&mut state.suspended)
         } else {
-            Vec::new()
+            Default::default()
         };
         Ok(Some(Some((
             packet,
@@ -1415,7 +1417,9 @@ pub(crate) enum DistSendResult {
     Continue(DsigSendContext),
 }
 
-// Port of erts/emulator/beam/dist.c (erts_dsig_send), OTP-29.1.1.
+// Port of erts/emulator/beam/dist.c (erts_dsig_send), OTP-29.1.1: `ctx->reds` starts at
+// `ERTS_BIF_REDS_LEFT(c_p) * TERM_TO_BINARY_LOOP_FACTOR` (erts_dsig_prepare) and what the
+// send used is bumped on the sender at `done`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn queue_outgoing_with_options(
     process: &mut Process,
@@ -1426,6 +1430,31 @@ pub(crate) fn queue_outgoing_with_options(
     message: Option<Term>,
     suspend: bool,
     trap: bool,
+) -> Result<DistSendResult, VmError> {
+    let initial_reds = dsig_initial_reds(process);
+    let mut reds = initial_reds;
+    let result = erts_dsig_send_init(
+        process, ctx, dep, conn_id, control, message, suspend, trap, &mut reds,
+    );
+    dsig_bump_reds(process, initial_reds, reds);
+    result
+}
+
+/// `erts_dsig_send` of a context `erts_dsig_prepare` made with the sending process, from
+/// `ERTS_DSIG_SEND_PHASE_INIT`, on the caller's `ctx->reds` (`reds`, loop units). The caller
+/// bumps the reductions used (`done: BUMP_REDS(ctx->c_p, ...)`).
+// Port of erts/emulator/beam/dist.c:3339-3790 (erts_dsig_send), OTP-29.1.1.
+#[allow(clippy::too_many_arguments)]
+fn erts_dsig_send_init(
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, crate::Process>,
+    dep: &node_tables::DistEntryRef,
+    conn_id: u32,
+    control: Term,
+    message: Option<Term>,
+    suspend: bool,
+    trap: bool,
+    reds: &mut i64,
 ) -> Result<DistSendResult, VmError> {
     let mut entry = dep.lock();
     if entry.connection_id != conn_id
@@ -1448,36 +1477,28 @@ pub(crate) fn queue_outgoing_with_options(
         // port or a process controller alike: the encode phases run on the sender's
         // reductions and a trapping send continues in dsend_continue_trap/1.
         let mut encode = DsigEncode::new(control, message, state.flags, dsig_from(Some(ctx.pid())));
-        let initial_reds = dsig_initial_reds(process);
-        let mut reds = initial_reds;
-        let res = encode.step(Some(&state.acmp), &mut reds, !trap);
+        let res = encode.step(Some(&state.acmp), reds, !trap);
         let mut send_ctx = DsigSendContext {
             dep: dep.clone(),
             connection_id: conn_id,
             encode: None,
             fragments: VecDeque::new(),
             no_suspend: !suspend,
+            no_trap: !trap,
             return_term: Term::NIL,
         };
         match res.map_err(|_| badarg())? {
-            DsigEncodeResult::TooLarge => {
-                drop(entry);
-                dsig_bump_reds(process, initial_reds, reds);
-                return Ok(DistSendResult::TooLarge);
-            }
+            DsigEncodeResult::TooLarge => return Ok(DistSendResult::TooLarge),
             DsigEncodeResult::Continue => {
                 // erts_dsend_export_trap_context.
                 encode.export(Some(&state.acmp));
                 send_ctx.encode = Some(Box::new(encode));
-                drop(entry);
-                dsig_bump_reds(process, initial_reds, reds);
                 return Ok(DistSendResult::Continue(send_ctx));
             }
             DsigEncodeResult::Send => send_ctx.fragments = encode.take_obufs().into(),
         }
         drop(entry);
-        dsig_bump_reds(process, initial_reds, reds);
-        return Ok(match dsig_send(process, &mut send_ctx, ctx.pid(), !trap) {
+        return Ok(match dsig_send(process, &mut send_ctx, ctx.pid(), reds) {
             DsigSend::Continue => DistSendResult::Continue(send_ctx),
             DsigSend::Ok => DistSendResult::Queued,
             DsigSend::Yield => DistSendResult::Yield,
@@ -1490,6 +1511,89 @@ pub(crate) fn queue_outgoing_with_options(
         .map_err(|_| badarg())?;
     entry.pending_out.push_back(signal);
     Ok(DistSendResult::Queued)
+}
+
+/// The deferred exit state of `ErtsProcExitContext` that the dist exit handlers write:
+/// `dist_state` (the magic reference of a send that continues in `ERTS_CONTINUE_EXIT_DIST_SEND`,
+/// or NIL) and `yield`.
+// Port of erts/emulator/beam/erl_process.h (ErtsProcExitContext: dist_state, yield), OTP-29.1.1.
+pub(crate) struct ProcExitDistYield<'a> {
+    pub(crate) dist_state: &'a mut Term,
+    pub(crate) yield_: &'a mut bool,
+}
+
+/// The `switch (code)` after `erts_dsig_send_exit_tt` / `erts_dsig_send_m_exit` in the dist
+/// exit handlers: a yield or a continuation forces the exit to yield (`reds_consumed = reds`),
+/// a continuation keeps its context in `dist_state`, a too large signal kills the connection.
+// Port of erts/emulator/beam/erl_process.c:13606-13627 and 14040-14059
+// (erts_proc_exit_handle_dist_monitor, erts_proc_exit_handle_dist_link), OTP-29.1.1.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn proc_exit_dist_send(
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, crate::Process>,
+    dep: &node_tables::DistEntryRef,
+    connection_id: u32,
+    control: Term,
+    message: Option<Term>,
+    reds: i32,
+    pectxt: &mut ProcExitDistYield<'_>,
+) -> i32 {
+    let runtime = process.runtime;
+    match dsig_send_exit_from_proc(process, ctx, dep, connection_id, control, message, reds) {
+        Ok((DistSendResult::Queued | DistSendResult::NotConnected, consumed)) => consumed,
+        Ok((DistSendResult::Yield, _)) => {
+            *pectxt.yield_ = true;
+            reds
+        }
+        Ok((DistSendResult::WouldSuspend, _)) => {
+            unreachable!("an exit signal is prepared with no_suspend = 0")
+        }
+        Ok((DistSendResult::Continue(send), _)) => {
+            *pectxt.dist_state = erts_dsend_export_trap_context(process, send);
+            *pectxt.yield_ = true;
+            reds
+        }
+        // ERTS_DSIG_SEND_TOO_LRG; the encoder's only failure on a heap term is the size limit.
+        Ok((DistSendResult::TooLarge, _)) | Err(_) => {
+            let name = dep.lock().name.clone();
+            let _ = kill_connection(runtime, &name, connection_id);
+            reds
+        }
+    }
+}
+
+/// `erts_dsig_send` of an exit signal from the exit continuation of the exiting process
+/// (erts_proc_exit_handle_dist_link / erts_proc_exit_handle_dist_monitor): `ctx.reds =
+/// reds * TERM_TO_BINARY_LOOP_FACTOR`, the reductions used are bumped on the process, and
+/// the result comes with `reds_consumed = reds - ctx.reds / TERM_TO_BINARY_LOOP_FACTOR`.
+// Port of erts/emulator/beam/erl_process.c:13581-13628 and 14018-14058
+// (erts_proc_exit_handle_dist_monitor, erts_proc_exit_handle_dist_link), OTP-29.1.1.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dsig_send_exit_from_proc(
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, crate::Process>,
+    dep: &node_tables::DistEntryRef,
+    connection_id: u32,
+    control: Term,
+    message: Option<Term>,
+    reds: i32,
+) -> Result<(DistSendResult, i32), VmError> {
+    let initial_reds = i64::from(reds) * DSIG_LOOP_FACTOR;
+    let mut ctx_reds = initial_reds;
+    let result = erts_dsig_send_init(
+        process,
+        ctx,
+        dep,
+        connection_id,
+        control,
+        message,
+        true,
+        true,
+        &mut ctx_reds,
+    );
+    dsig_bump_reds(process, initial_reds, ctx_reds);
+    let consumed = i64::from(reds) - ctx_reds / DSIG_LOOP_FACTOR;
+    Ok((result?, consumed.clamp(0, i64::from(i32::MAX)) as i32))
 }
 
 /// Port of erts/emulator/beam/dist.c:5713 (erts_auto_connect), OTP-29.1.1. Without a
@@ -2043,10 +2147,7 @@ pub(crate) fn send_nodes_monitor_events(
             key: event.key,
             message: Term::NIL,
         };
-        let mut node = arinsal_sched::plain_event_node_with_fragment(
-            arinsal_sched::Payload::Signal(signal),
-            words,
-        );
+        let mut node = arinsal_sched::plain_event_node_with_fragment(signal, words);
         // erl_proc_sig_queue.c (erts_proc_sig_send_monitor_nodes_msg):
         // `ERL_MESSAGE_FROM(mp) = from`, the `am_system` sender.
         node.set_from(Term::atom(arinsal_term::atoms::SYSTEM));
@@ -2056,11 +2157,10 @@ pub(crate) fn send_nodes_monitor_events(
             words,
         )
         .expect("node monitor message size");
-        node.payload =
-            arinsal_sched::Payload::Signal(arinsal_sched::Signal::PersistentMonitorMessage {
-                key: event.key,
-                message,
-            });
+        node.payload = arinsal_sched::Signal::PersistentMonitorMessage {
+            key: event.key,
+            message,
+        };
         scheduler.proc_queue_signal(Term::atom(arinsal_term::atoms::SYSTEM), event.pid, node);
     }
     Ok(())
@@ -2197,10 +2297,10 @@ fn dist_spawn_reply(
         .signal_ordered_node(
             ordered_from,
             parent,
-            plain_event_node(Payload::Signal(Signal::DistSpawnReply(
+            plain_event_node(Signal::DistSpawnReply(
                 arinsal_sched::SharedPayload(payload),
                 token,
-            ))),
+            )),
         )
         .is_ok();
     if !sent {
@@ -3276,6 +3376,8 @@ pub(crate) struct DsigSendContext {
     fragments: VecDeque<ErtsDistOutputBuf>,
     /// `ctx->no_suspend`.
     no_suspend: bool,
+    /// `ctx->no_trap`: every fragment is queued whatever the reductions.
+    no_trap: bool,
     /// `ctx->return_term`: a process-heap term, kept valid by disabling garbage collection
     /// while the send is parked.
     return_term: Term,
@@ -3311,20 +3413,12 @@ impl DsigSendContext {
     pub(crate) fn return_term(&self) -> Term {
         self.return_term
     }
-}
 
-/// Finish the fragmented send a process left parked in `dsend_continue_trap/1` when it exits,
-/// so that no incomplete fragmented signal stays queued at the receiver. The remaining
-/// fragments are queued at once without suspending the exiting process.
-// Port of erts/emulator/beam/erl_process.c:14525-14532, 14602-14633
-// (erts_continue_exit_process, F_FRAGMENTED_SEND / ERTS_CONTINUE_EXIT_DIST_SEND), OTP-29.1.1.
-pub(crate) fn dsend_exit(process: &mut Process, ctx: &mut DsigSendContext, sender: Pid) {
-    ctx.no_suspend = true;
-    debug_assert!(
-        ctx.encode.is_none(),
-        "fragmented send reached its send phase"
-    );
-    let _ = dsig_send(process, ctx, sender, true);
+    /// `erts_kill_dist_connection(ctx->dep, ctx->connection_id)` of a send that is too large.
+    pub(crate) fn kill_connection(&self, runtime: &crate::process::Runtime) {
+        let name = self.dep.lock().name.clone();
+        let _ = kill_connection(runtime, &name, self.connection_id);
+    }
 }
 
 /// `ctx->reds = ERTS_BIF_REDS_LEFT(c_p) * TERM_TO_BINARY_LOOP_FACTOR`.
@@ -3362,17 +3456,15 @@ enum DsigSend {
 /// fragments as the reductions and the busy limit allow, suspend the sender when the queue
 /// is busy, and tell the controller (dist command of a port, `dist_data` of a process).
 // Port of erts/emulator/beam/dist.c:3594-3760 (erts_dsig_send, ERTS_DSIG_SEND_PHASE_SEND),
-// OTP-29.1.1. `no_trap` is `ctx->no_trap`: every fragment is queued whatever the reductions.
+// OTP-29.1.1. `reds` is `ctx->reds` in loop units; the caller bumps what was used.
 fn dsig_send(
     process: &mut Process,
     ctx: &mut DsigSendContext,
     sender: Pid,
-    no_trap: bool,
+    reds: &mut i64,
 ) -> DsigSend {
     use arinsal_term::pflags::F_FRAGMENTED_SEND;
 
-    let initial_reds = dsig_initial_reds(process);
-    let mut reds = initial_reds;
     let dep = ctx.dep.clone();
     let mut entry = dep.lock();
     let connection_ok = entry.state != node_tables::ConnState::Exiting
@@ -3384,45 +3476,48 @@ fn dsig_send(
         process.heap.abi.flags &= !F_FRAGMENTED_SEND;
         return DsigSend::Ok;
     };
-    let kick = dsig_send_enqueue_locked(
-        state,
-        &mut ctx.fragments,
-        &mut reds,
-        no_trap,
-        ctx.no_suspend,
-    );
+    let kick =
+        dsig_send_enqueue_locked(state, &mut ctx.fragments, reds, ctx.no_trap, ctx.no_suspend);
     let busy = state.busy && !ctx.no_suspend;
     let cid = match state.port_id {
         Some(port_id) => crate::natives::erts_debug::DistCid::Port(port_id),
         None => crate::natives::erts_debug::DistCid::Pid(state.owner),
     };
     let mut suspended = false;
-    let mut resume = false;
+    let mut resume = None;
     if busy {
         // The queue lock is released around erts_suspend, then the busy flag is read again.
         drop(entry);
-        suspended = suspend_dist_sender(process, sender);
-        if suspended {
-            // erts_suspend + ERTS_BIF_PREP_YIELD on a busy distribution entry (dist.c
-            // erts_dsig_send, ERTS_DSIG_SEND_YIELD): ERTS_VBUMP_ALL_REDS.
-            crate::bif_traps::vbump_all_reds(process);
-            let mut entry = dep.lock();
-            match entry.dist.as_mut() {
-                // Enqueue suspended process on dist entry (erts_proclist_store_last).
-                Some(state) if state.busy => state.suspended_senders.push(sender),
-                // was busy, but isn't now
-                _ => resume = true,
-            }
+        let probe = process
+            .signal_probe()
+            .expect("erts_dsig_send runs in ctx->c_p");
+        let scheduler = process
+            .runtime
+            .scheduler()
+            .expect("a running sender has a scheduler");
+        let plp = scheduler.erts_proclist_create(probe.erts_proc_inc_refc::<crate::Process>());
+        // erts_suspend only: the BIF that gets ERTS_DSIG_SEND_YIELD gives up its slice
+        // (ERTS_BIF_YIELD_RETURN), the exit continuation yields with BUMP_ALL_REDS.
+        crate::suspend::suspend_self(process);
+        suspended = true;
+        let mut entry = dep.lock();
+        match entry.dist.as_mut() {
+            // Enqueue suspended process on dist entry (erts_proclist_store_last).
+            Some(state) if state.busy => state.suspended.store_last(plp),
+            // was busy, but isn't now
+            _ => resume = Some(plp),
         }
     } else {
         drop(entry);
     }
-    dsig_bump_reds(process, initial_reds, reds);
     dist_cmd_kick(process.runtime, kick);
-    if resume {
-        // The caller still yields as if it suspended (erts_resume after the unlock).
-        resume_dist_senders(process.runtime, vec![sender]);
-    }
+    let resume = resume.is_some_and(|plp| {
+        // erts_resume(ctx->c_p, ERTS_PROC_LOCK_MAIN); erts_proclist_destroy(plp). The caller
+        // still yields as if it suspended.
+        crate::suspend::resume_self(process);
+        drop(plp);
+        true
+    });
     // monitor_busy_dist_port(ctx->c_p, cid), with fragments left (ERTS_DSIG_SEND_CONTINUE) or
     // after suspending (ERTS_DSIG_SEND_YIELD), unless the entry was no longer busy.
     if !resume && (suspended || !ctx.fragments.is_empty()) {
@@ -3567,13 +3662,24 @@ pub(crate) fn dsend_continue(
     ctx: &mut DsigSendContext,
     sender: Pid,
 ) -> Result<DsendContinue, VmError> {
-    // The encode phases first, on this slice's reductions (erts_dsig_send from ctx->phase).
+    // erts_dsig_send from ctx->phase on `ctx->reds = ERTS_BIF_REDS_LEFT(c_p) *
+    // TERM_TO_BINARY_LOOP_FACTOR`, bumped on the process at `done`.
+    let initial_reds = dsig_initial_reds(process);
+    let mut reds = initial_reds;
+    let result = dsend_continue_phases(process, ctx, sender, &mut reds);
+    dsig_bump_reds(process, initial_reds, reds);
+    result
+}
+
+// Port of erts/emulator/beam/dist.c:3339-3790 (erts_dsig_send from ctx->phase), OTP-29.1.1.
+fn dsend_continue_phases(
+    process: &mut Process,
+    ctx: &mut DsigSendContext,
+    sender: Pid,
+    reds: &mut i64,
+) -> Result<DsendContinue, VmError> {
     if let Some(encode) = ctx.encode.as_mut() {
-        let initial_reds = dsig_initial_reds(process);
-        let mut reds = initial_reds;
-        let res = encode.step(None, &mut reds, false);
-        dsig_bump_reds(process, initial_reds, reds);
-        match res.map_err(|_| badarg())? {
+        match encode.step(None, reds, ctx.no_trap).map_err(|_| badarg())? {
             DsigEncodeResult::Continue => return Ok(DsendContinue::Continue),
             DsigEncodeResult::TooLarge => return Ok(DsendContinue::TooLarge),
             DsigEncodeResult::Send => {
@@ -3582,7 +3688,7 @@ pub(crate) fn dsend_continue(
             }
         }
     }
-    Ok(match dsig_send(process, ctx, sender, false) {
+    Ok(match dsig_send(process, ctx, sender, reds) {
         DsigSend::Ok => DsendContinue::Done,
         DsigSend::Yield => DsendContinue::Yield {
             no_suspend: ctx.no_suspend,
@@ -3816,7 +3922,7 @@ pub(crate) fn dist_cmd(
             .as_mut()
             .filter(|state| state.port_id == Some(port_id))
         {
-            None => Vec::new(),
+            None => Default::default(),
             Some(state) => {
                 state.pending_bytes = state.pending_bytes.saturating_add_signed(-obufsize);
                 if preempted && exited {
@@ -3840,9 +3946,9 @@ pub(crate) fn dist_cmd(
                     && state.pending_bytes < state.busy_limit
                 {
                     state.busy = false;
-                    std::mem::take(&mut state.suspended_senders)
+                    std::mem::take(&mut state.suspended)
                 } else {
-                    Vec::new()
+                    Default::default()
                 }
             }
         }
@@ -3855,42 +3961,35 @@ pub(crate) fn dist_cmd(
     ret(reds)
 }
 
-/// Suspends a dist sender: the running process takes it on itself, another process receives it as a
-/// signal (erts_suspend on a busy sender). True when the suspend was taken or sent.
-fn suspend_dist_sender(process: &mut Process, sender: Pid) -> bool {
-    if process.self_pid() == Some(sender) {
-        return crate::suspend::suspend_self_true(process);
-    }
-    process.runtime.suspend_internal_remote(sender)
-}
-
 /// `get_suspended_on_de(dep, ERTS_DE_QFLGS_ALL)` of a connection going down: the processes
 /// suspended on the busy entry, resumed once the entry is unlocked (`erts_do_net_exits`).
 // Port of erts/emulator/beam/dist.c (get_suspended_on_de; erts_do_net_exits), OTP-29.1.1.
-fn get_suspended_on_de(entry: &mut node_tables::NodeEntry) -> Vec<Pid> {
+fn get_suspended_on_de(
+    entry: &mut node_tables::NodeEntry,
+) -> arinsal_sched::ErtsProcList<crate::Process> {
     entry
         .dist
         .as_mut()
         .map(|state| {
             state.busy = false;
-            std::mem::take(&mut state.suspended_senders)
+            std::mem::take(&mut state.suspended)
         })
         .unwrap_or_default()
 }
 
 /// `erts_resume_processes`: returns how many were resumed.
-fn resume_dist_senders(runtime: &crate::process::Runtime, senders: Vec<Pid>) -> usize {
-    let Ok(scheduler) = runtime.scheduler() else {
+// Port of erts/emulator/beam/erl_process.c:9413 (erts_resume_processes), OTP-29.1.1.
+fn resume_dist_senders(
+    runtime: &crate::process::Runtime,
+    senders: arinsal_sched::ErtsProcList<crate::Process>,
+) -> usize {
+    if senders.is_empty() {
         return 0;
-    };
-    let mut resumed = 0;
-    for sender in senders {
-        if runtime.resume_internal(sender) {
-            resumed += 1;
-            let _ = scheduler.wake(sender);
-        }
     }
-    resumed
+    runtime
+        .scheduler()
+        .expect("a dist entry outlives the scheduler")
+        .erts_resume_processes(senders)
 }
 
 /// `erts_dist_port_not_busy`: the connection's port left the busy state (io.c set_busy_port);

@@ -5,11 +5,15 @@
 //! task, `fetch_sys_task` choosing a queue, `save_gc_task`, `erts_set_gc_state` splicing the
 //! delayed queues in front), OTP-29.1.1.
 //!
-//! erts keeps a circular list per priority; a `VecDeque` is the same FIFO. `p->sys_task_qs` is
+//! Each priority is a circular list of `ErtsProcSysTask` blocks ([`raw`]). `p->sys_task_qs` is
 //! guarded by `ERTS_PROC_LOCK_STATUS`; `ERTS_PSD_DELAYED_GC_TASK_QS` holds a second set of
 //! the same type, guarded by the main lock.
 
-use std::collections::VecDeque;
+mod raw;
+
+use raw::TaskLists;
+pub(crate) use raw::init_proc_sys_task_queues_alloc;
+pub use raw::{DirtySysTasks, ERTS_MAX_PROC_SYS_TASK_ARGS, ErtsProcSysTask, SysTask, SysTaskQsRef};
 
 /// `MAX_BIT`, `HIGH_BIT`, `NORMAL_BIT`, `LOW_BIT`: bit `1 << prio` of a `qmask`.
 pub const MAX_BIT: u8 = 1 << 0;
@@ -26,24 +30,23 @@ const PRIORITY_NORMAL: usize = 2;
 const PRIORITY_LOW: usize = 3;
 
 /// `ErtsProcSysTaskQs`: one queue per priority, the mask of the non-empty ones and the count of
-/// normal-priority tasks fetched since the last low-priority one.
-pub struct ErtsProcSysTaskQs<S> {
+/// normal-priority tasks fetched since the last low-priority one. It lives in a
+/// `PROC_SYS_TSK_QS` block owned by a [`SysTaskQsRef`].
+pub struct ErtsProcSysTaskQs {
     qmask: u8,
     ncount: u8,
-    q: [VecDeque<S>; 4],
+    q: TaskLists,
 }
 
-impl<S> Default for ErtsProcSysTaskQs<S> {
-    fn default() -> Self {
+impl ErtsProcSysTaskQs {
+    fn empty() -> Self {
         Self {
             qmask: 0,
             ncount: 0,
-            q: std::array::from_fn(|_| VecDeque::new()),
+            q: TaskLists::default(),
         }
     }
-}
 
-impl<S> ErtsProcSysTaskQs<S> {
     /// `qs->qmask`: bit `1 << prio` set for each non-empty queue.
     pub fn qmask(&self) -> u8 {
         self.qmask
@@ -55,13 +58,13 @@ impl<S> ErtsProcSysTaskQs<S> {
     }
 
     /// The task queue `prio`'s tasks, front first.
-    pub fn queue(&self, prio: usize) -> impl Iterator<Item = &S> {
-        self.q[prio].iter()
+    pub fn queue(&self, prio: usize) -> impl Iterator<Item = &ErtsProcSysTask> {
+        self.q.iter(prio)
     }
 
     /// Link `task` last in the queue of `prio` (`active_sys_enqueue`, `save_gc_task`).
-    pub fn enqueue(&mut self, prio: usize, task: S) {
-        self.q[prio].push_back(task);
+    pub fn enqueue(&mut self, prio: usize, task: SysTask) {
+        self.q.link_last(prio, task);
         self.qmask |= 1 << prio;
     }
 
@@ -88,10 +91,10 @@ impl<S> ErtsProcSysTaskQs<S> {
 
     /// Unlink the first task of the queue `fetch_sys_task` serves next. Returns its priority
     /// and the task; the mask loses the queue's bit when the queue empties.
-    pub fn fetch(&mut self) -> Option<(usize, S)> {
+    pub fn fetch(&mut self) -> Option<(usize, SysTask)> {
         let prio = self.fetch_queue()?;
-        let task = self.q[prio].pop_front()?;
-        if self.q[prio].is_empty() {
+        let task = self.q.unlink_first(prio)?;
+        if self.q.is_empty(prio) {
             self.qmask &= !(1 << prio);
         }
         Some((prio, task))
@@ -100,24 +103,14 @@ impl<S> ErtsProcSysTaskQs<S> {
     /// Move the delayed tasks `delayed` in front of the queued ones, priority by priority.
     // Port of erts/emulator/beam/erl_process.c:11843-11925 (erts_set_gc_state, "We push delayed
     // tasks to the front of the queue since they have already made it to the front once").
-    pub fn push_delayed_front(&mut self, delayed: Self) {
-        for (prio, mut tasks) in delayed.q.into_iter().enumerate() {
-            if tasks.is_empty() {
+    pub fn push_delayed_front(&mut self, delayed: &mut Self) {
+        for prio in 0..4 {
+            if delayed.q.is_empty(prio) {
                 continue;
             }
-            tasks.append(&mut self.q[prio]);
-            self.q[prio] = tasks;
+            self.q.splice_front(prio, &mut delayed.q);
             self.qmask |= 1 << prio;
         }
-    }
-
-    /// Unlink every task, highest priority first, as `cleanup_sys_tasks` fetches them.
-    pub fn drain(&mut self) -> impl Iterator<Item = (usize, S)> + '_ {
-        self.qmask = 0;
-        self.ncount = 0;
-        self.q
-            .iter_mut()
-            .enumerate()
-            .flat_map(|(prio, queue)| queue.drain(..).map(move |task| (prio, task)))
+        delayed.qmask = 0;
     }
 }

@@ -225,7 +225,7 @@ pub struct Process {
     /// Stable snapshot and cursor for a trapped `persistent_term:get/0` call.
     pub(crate) persistent_get_all: Option<Box<PersistentGetAll>>,
     /// `p->dirty_sys_tasks`: replies pending dirty system execution.
-    pub(crate) dirty_sys_tasks: Vec<crate::signals::Pending>,
+    pub(crate) dirty_sys_tasks: arinsal_sched::DirtySysTasks,
     /// `p->parent` when the spawning process is external.
     pub(crate) parent_external: Option<Box<arinsal_etf::OwnedTerm>>,
     /// Receive-timeout pause for the active suspends (`ErtsPausedProcTimer`).
@@ -236,8 +236,6 @@ pub struct Process {
     /// Outermost `apply` operands that must stay GC roots.
     pub(crate) apply_inline: [Term; 3],
     pub(crate) apply_inline_len: u8,
-    /// The next native entry resumes a raw continuation already on the stack.
-    pub(crate) native_continuation_resume: bool,
     /// `header.arity` already holds the live X register count of the resumed native
     /// continuation. Unset, the next native entry is a call and takes the function's arity.
     pub(crate) native_arity_set: bool,
@@ -701,13 +699,12 @@ impl Process {
             lt_monitors: TargetMonitorList::default(),
             next: None,
             persistent_get_all: None,
-            dirty_sys_tasks: Vec::new(),
+            dirty_sys_tasks: Default::default(),
             parent_external: None,
             timer_pause: None,
             parent: None,
             apply_inline: [Term::NIL, Term::NIL, Term::NIL],
             apply_inline_len: 0,
-            native_continuation_resume: false,
             native_arity_set: false,
         };
         process.clear_native_resume();
@@ -819,9 +816,33 @@ pub(crate) struct ExitCont {
     pub(crate) free_table: Option<arinsal_ets::OwnedTable>,
     /// The exit phase to resume after a reduction or distribution yield.
     pub(crate) phase: ExitPhase,
+    /// `trap_state->dep`: the `DistEntry` a distribution process held, taken at FREE and
+    /// used by the net exits after `CLEAN_SYS_TASKS_AFTER`.
+    pub(crate) dep: Option<crate::node_tables::DistEntryRef>,
+    /// `trap_state->links`, detached at FREE; the drain is the LINKS phase's yield state.
+    pub(crate) links: crate::monitor_link::TreeDrain<crate::monitor_link::Link>,
+    /// `trap_state->monitors`, detached at FREE; walked by the MONITORS phase.
+    pub(crate) monitors: crate::monitor_link::TreeDrain<ProcessMonitor>,
+    /// `trap_state->lt_monitors`, detached at FREE; walked by the LT_MONITORS phase.
+    pub(crate) lt_monitors: crate::monitor_link::ListDrain<MonitorInfo, OriginMonitor>,
     /// `pend_spawn_monitors` of `ErtsProcExitContext`: the pending-spawn origin monitors the
     /// MONITORS phase moved aside (erl_process.c erts_proc_exit_handle_monitor).
     pub(crate) pend_spawn_monitors: MonitorTree,
+    /// `pectxt.dist_links`: the dist links the LINKS phase left for `DIST_LINKS` (a
+    /// non-immediate reason is sent from process context).
+    pub(crate) dist_links: LinkTree,
+    /// `pectxt.dist_monitors`: the dist target monitors left for `DIST_MONITORS`.
+    pub(crate) dist_monitors: MonitorTree,
+    /// `trap_state->yield_state` of `DIST_LINKS`: the walk of the detached `dist_links`,
+    /// `None` until the phase starts it.
+    pub(crate) dist_links_walk: Option<crate::monitor_link::TreeDrain<crate::monitor_link::Link>>,
+    /// `trap_state->yield_state` of `DIST_MONITORS`.
+    pub(crate) dist_monitors_walk: Option<crate::monitor_link::TreeDrain<ProcessMonitor>>,
+    /// `pectxt.dist_state`: the magic reference of a send continued in `DIST_SEND`, or NIL.
+    /// The process heap holds it; GC is disabled from `CLEAN_SYS_TASKS_AFTER` on.
+    pub(crate) dist_state: arinsal_term::Term,
+    /// `pectxt.yield`: a dist exit handler forced the exit to yield.
+    pub(crate) dist_yield: bool,
 }
 
 // Port of erts/emulator/beam/erl_process.c:14233 (ErtsContinueExitPhase), OTP-29.1.1.
@@ -829,7 +850,15 @@ pub(crate) struct ExitCont {
 pub(crate) enum ExitPhase {
     Timers,
     UsingDb,
+    CleanSysTasks,
+    CleanSysTasksAfter,
+    Links,
+    Monitors,
+    LtMonitors,
     HandleProcSig,
+    DistSend,
+    DistLinks,
+    DistMonitors,
     DistPendSpawnMonitors,
 }
 
@@ -945,10 +974,6 @@ mod layout_report {
             size_of_val(&process.apply_inline_len)
         );
         eprintln!(
-            "  Process.native_continuation_resume {}",
-            size_of_val(&process.native_continuation_resume)
-        );
-        eprintln!(
             "  Process.native_arity_set {}",
             size_of_val(&process.native_arity_set)
         );
@@ -957,11 +982,6 @@ mod layout_report {
         eprintln!("Option<ProcDict> {}", size_of::<Option<ProcDict>>());
         eprintln!("ProcessStats {}", size_of::<ProcessStats>());
         eprintln!("MessageQueue {}", size_of::<crate::process::MessageQueue>());
-        eprintln!("Message {}", size_of::<crate::process::Message>());
-        eprintln!(
-            "Payload<Message> {}",
-            size_of::<arinsal_sched::Payload<crate::process::Message>>()
-        );
         eprintln!(
             "Signal<Message> {}",
             size_of::<arinsal_sched::Signal<crate::process::Message>>()

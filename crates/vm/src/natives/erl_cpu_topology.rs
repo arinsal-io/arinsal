@@ -7,6 +7,79 @@ use arinsal_term::{Term, global_atoms};
 use std::collections::HashSet;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+// Port of erts/emulator/beam/erl_cpu_topology.c (erts_early_init_cpu_topology), OTP-29.1.1.
+pub(crate) fn decentralized_counter_groups(no_schedulers: usize) -> usize {
+    let configured = arinsal_alloc::cpuinfo::cpu_info().configured;
+    let max_main_threads = if configured == 0 {
+        no_schedulers
+    } else {
+        configured.min(no_schedulers)
+    };
+    let limit = arinsal_args::active_emulator_flags()
+        .decentralized_counter_groups_limit
+        .unwrap_or(arinsal_ets::flxctr::MAX_FLXCTR_GROUPS);
+    max_main_threads.max(1).min(limit)
+}
+
+/// `erts_cpu_groups_map_t.array`, with empty buckets marked by logical CPU -1.
+// Port of erts/emulator/beam/erl_cpu_topology.c (cpu_group_insert, cpu_groups_lookup), OTP-29.1.1.
+#[derive(Default)]
+pub(crate) struct CpuGroupsMap {
+    array: Vec<(i32, i32)>,
+}
+
+impl CpuGroupsMap {
+    fn new(rows: Vec<(i32, i32)>) -> Self {
+        let size = 2 * rows.len() + 1;
+        let mut array = vec![(-1, -1); size];
+        for (logical, group) in rows {
+            let mut ix = logical as usize % size;
+            while array[ix].0 >= 0 {
+                ix = (ix + 1) % size;
+            }
+            array[ix] = (logical, group);
+        }
+        Self { array }
+    }
+
+    /// Resolve a bound logical CPU in the map.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn lookup(&self, logical: usize) -> usize {
+        let size = self.array.len();
+        let start = logical % size;
+        let mut ix = start;
+        loop {
+            let (cpu, group) = self.array[ix];
+            if cpu == logical as i32 {
+                return group as usize;
+            }
+            ix = (ix + 1) % size;
+            assert_ne!(
+                ix, start,
+                "logical CPU {logical} not found in CPU groups map"
+            );
+        }
+    }
+
+    /// The nonempty buckets in the order returned by `get_cpu_groups_map`.
+    pub(crate) fn pairs(&self) -> Vec<(i32, i32)> {
+        self.array
+            .iter()
+            .copied()
+            .filter(|(cpu, _)| *cpu >= 0)
+            .collect()
+    }
+}
+
+// Port of erts/emulator/beam/erl_cpu_topology.c (get_cpu_groups_map), OTP-29.1.1.
+pub(super) fn decentralized_counter_groups_map(process: &mut Process) -> Result<Term, VmError> {
+    let pairs = process
+        .runtime()
+        .scheduler()?
+        .decentralized_counter_groups_map();
+    Ok(super::sys::cpu_groups_term(process, pairs))
+}
+
 /// The per-runtime `cpuinfo_rwmtx` and data protected by it.
 // Port of erts/emulator/beam/erl_cpu_topology.c (cpuinfo_rwmtx, user_cpudata, system_cpudata,
 // cpu_bind_order), OTP-29.1.1.
@@ -99,16 +172,22 @@ impl CpuTopologyState {
     // Port of erts/emulator/beam/erl_cpu_topology.c:1725 (erts_init_cpu_topology: with a bind
     // order other than NONE, `write_schedulers_bind_change` and
     // `erts_sched_notify_check_cpu_bind`), OTP-29.1.1.
-    pub(crate) fn erts_init_cpu_topology(&self, scheduler: &arinsal_sched::Scheduler<Process>) {
+    pub(crate) fn erts_init_cpu_topology(
+        &self,
+        scheduler: &arinsal_sched::Scheduler<Process>,
+    ) -> Result<(), VmError> {
         let data = self.write();
-        if data.cpu_bind_order.is_unbound() {
-            return;
-        }
-        if let Some(bindings) =
+        let groups_map = make_decentralized_counter_groups_map(
+            data.user_cpudata.as_ref(),
+            &data.system_cpudata,
+        )?;
+        let bindings = if data.cpu_bind_order.is_unbound() {
+            None
+        } else {
             scheduler_bindings_for_order(&data, data.cpu_bind_order, scheduler.worker_count())
-        {
-            scheduler.set_cpu_bindings(&bindings);
-        }
+        };
+        scheduler.write_schedulers_bind_change(bindings.as_deref(), Some(groups_map));
+        Ok(())
     }
 
     fn read(&self) -> RwLockReadGuard<'_, CpuTopologyData> {
@@ -316,9 +395,10 @@ pub(crate) fn set_cpu_topology(process: &mut Process, value: Term) -> Result<Ter
         }
         Some(canonical_cpu_topology(owned))
     };
+    let groups_map = make_decentralized_counter_groups_map(new.as_ref(), &data.system_cpudata)?;
     data.user_cpudata = new;
     let bindings = scheduler_bindings(&data, scheduler.worker_count());
-    if !scheduler.set_cpu_bindings(&bindings) {
+    if !scheduler.write_schedulers_bind_change(Some(&bindings), Some(groups_map)) {
         drop(data);
         return Err(super::sys::badarg());
     }
@@ -377,6 +457,48 @@ fn scheduler_bindings(data: &CpuTopologyData, workers: usize) -> Vec<Option<usiz
         .expect("stored cpu_bind_order and topology produce a scheduler map")
 }
 
+// Port of erts/emulator/beam/erl_cpu_topology.c (make_cpu_groups_map), OTP-29.1.1.
+fn make_decentralized_counter_groups_map(
+    user_cpudata: Option<&arinsal_etf::OwnedTerm>,
+    system_cpudata: &[arinsal_alloc::cpuinfo::CpuTopologyEntry],
+) -> Result<CpuGroupsMap, VmError> {
+    let groups = arinsal_ets::flxctr::decentralized_counter_groups();
+    if groups == 0 {
+        return Ok(CpuGroupsMap::default());
+    }
+    let entries = user_cpudata.map(topology_bind_entries);
+    let sorted = arinsal_alloc::cpuinfo::cpu_bind_ordered_entries(
+        entries.as_deref().unwrap_or(system_cpudata),
+        "no_spread",
+    )
+    .expect("no_spread is a CPU bind order");
+    let rows = sorted
+        .into_iter()
+        .filter(|entry| {
+            #[cfg(target_os = "linux")]
+            {
+                arinsal_alloc::cpuinfo::available_cpu_ids().contains(&(entry.logical as usize))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = entry;
+                true
+            }
+        })
+        .map(|entry| super::sys::AvailableCpu {
+            level: [
+                entry.node,
+                entry.processor,
+                entry.processor_node,
+                entry.core,
+                entry.thread,
+                entry.logical,
+            ],
+        })
+        .collect();
+    super::sys::assign_cpu_groups(rows, groups).map(CpuGroupsMap::new)
+}
+
 fn scheduler_bindings_for_order(
     data: &CpuTopologyData,
     order: CpuBindOrder,
@@ -411,7 +533,6 @@ fn scheduler_bindings_for_order(
     )
 }
 
-#[cfg(target_os = "linux")]
 fn topology_bind_entries(
     topology: &arinsal_etf::OwnedTerm,
 ) -> Vec<arinsal_alloc::cpuinfo::CpuTopologyEntry> {

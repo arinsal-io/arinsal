@@ -366,6 +366,8 @@ pub struct EmulatorFlags {
     pub async_threads: Option<u32>,
     /// `+S` and `+SP`.
     pub schedulers: Option<SchedulerCount>,
+    /// `+dcg`: maximum number of decentralized counter groups.
+    pub decentralized_counter_groups_limit: Option<usize>,
     /// `+SDcpu`.
     pub dirty_cpu_schedulers: Option<SchedulerCount>,
     /// `+SDio`.
@@ -1387,6 +1389,19 @@ fn parse_emulator_flag(
         }
     };
     match name {
+        // Port of erts/emulator/beam/erl_init.c (erl_start, -dcg), OTP-29.1.1.
+        "+dcg" => {
+            // erlexec forwards +dcg as one switch; a separate number goes to init.
+            let arg = inline.unwrap_or("--");
+            let limit = scan_i32(arg)
+                .and_then(|(limit, _)| usize::try_from(limit).ok())
+                .ok_or_else(|| {
+                    ArgsError::ErlDiagnostic(format!(
+                        "bad decentralized counter groups limit: {arg}"
+                    ))
+                })?;
+            out.decentralized_counter_groups_limit = Some(limit);
+        }
         // Port of erts/emulator/beam/erl_init.c (erl_start, -n), OTP-29.1.1.
         "+n" => {
             let mode = value(true, &mut consumed)?.unwrap();
@@ -1889,8 +1904,8 @@ fn split_emulator_flag(token: &str) -> (&str, Option<&str>) {
     }
     const PREFIXES: &[&str] = &[
         "+SDPcpu", "+SDcpu", "+SDio", "+Spool", "+zhft", "+zdbbl", "+hmbs", "+hms", "+hpds",
-        "+Dibpl", "+JDdump", "+D", "+T", "+s", "+h", "+M", "+JP", "+fn", "+pc", "+pa", "+SP", "+S",
-        "+P", "+Q", "+t", "+C", "+c",
+        "+Dibpl", "+JDdump", "+dcg", "+D", "+T", "+s", "+h", "+M", "+JP", "+fn", "+pc", "+pa",
+        "+SP", "+S", "+P", "+Q", "+t", "+C", "+c",
     ];
     for prefix in PREFIXES {
         if let Some(rest) = token.strip_prefix(prefix) {

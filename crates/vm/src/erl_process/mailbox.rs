@@ -1080,43 +1080,6 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         SigNotify::default()
     }
 
-    /// Take the whole in-queue when `accept` takes every queued signal; otherwise leave it.
-    /// Returns the number of signals taken.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:1332 (erts_proc_sig_fetch__: an outer
-    // queue without non-message signals is spliced onto the message queue), OTP-29.1.1.
-    pub(crate) fn take_all_if(
-        &self,
-        _accept: impl Fn(&T) -> bool,
-        into: impl FnOnce(&mut SignalQueue<T>),
-    ) -> (usize, Fetched) {
-        if !self.has_pending() {
-            return (0, Fetched::default());
-        }
-        let mut queue = self.lock_msgq();
-        let later_op = self
-            .buffers
-            .is_occupied()
-            .then(|| self.flush_buffers_locked(&mut queue))
-            .flatten();
-        if queue.has_non_messages() {
-            return (
-                0,
-                Fetched {
-                    later_op,
-                    ..Fetched::default()
-                },
-            );
-        }
-        // Without non-message signals every queued signal is one of the trailing messages.
-        let count = usize::try_from(queue.mlenoffs()).expect("mlenoffs is not negative");
-        into(&mut queue);
-        debug_assert!(queue.is_empty(), "the target took the whole queue");
-        // `accept` took only messages.
-        let notify = self.dequeued(&queue, 0);
-        drop(queue);
-        (count, Fetched { later_op, notify })
-    }
-
     /// Fetch the oldest signal, for a receiver whose inner queue is empty. The receiver
     /// handles it in place, like erts' receive helper fetching the outer queue before
     /// matching.
@@ -1278,12 +1241,7 @@ mod tests {
         assert_eq!(bits(&input), 0);
         run_later_op(input.push_block(vec![Val(3), Val(4)]));
         assert_eq!(bits(&input), psflg::MSG_SIG_IN_Q);
-        assert_eq!(
-            input
-                .take_all_if(|value| value.0 >= 0, |queue| inner.append(queue))
-                .0,
-            2
-        );
+        run_later_op(fetch_all(&input, &mut inner));
         assert_eq!(bits(&input), 0);
         assert_eq!(
             inner.nodes().map(|n| node_val(n).0).collect::<Vec<_>>(),

@@ -503,6 +503,8 @@ pub(crate) mod port_timer_receiver_tests {
                 Self(DriverPort::new(
                     Driver::native("timer_test", 0, Arc::new(TimerDriver(timeout))),
                     id,
+                    "timer_test".into(),
+                    0,
                     Box::new(TestHost {
                         wheel_handle,
                         runnable,
@@ -577,16 +579,13 @@ pub(crate) mod port_timer_receiver_tests {
         fn ddll_dereference(&self, _: &DriverPort) {
             unreachable!()
         }
-        fn deliver_vec(&self, _: &DriverPort, _: &[u8], _: &[VecPart<'_>], _: bool) {
+        fn deliver_vec(&self, _: &DriverPort, _: &[u8], _: &[VecPart<'_>], _: usize, _: bool) {
             unreachable!()
         }
         fn deliver_term(&self, _: &DriverPort, _: Option<usize>, _: &[usize], _: bool) -> i32 {
             unreachable!()
         }
         fn read_port_timer(&self, _: u64) -> i64 {
-            unreachable!()
-        }
-        fn connected(&self, _: &DriverPort) -> u64 {
             unreachable!()
         }
         fn set_busy(&self, _: &DriverPort, _: bool) {

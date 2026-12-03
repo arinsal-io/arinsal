@@ -4,9 +4,10 @@ use arinsal_term::{Term, VecHeap, from_owned, to_owned};
 
 const SOURCE: &str = r#"
 -module(raise_stacktrace_differential).
+-compile(nowarn_deprecated_catch).
 -export([explicit/0, explicit_classes/0, explicit_fun_frames/0,
          reraise_after_bif_trap/0, limited/1, invalid_frame/0,
-         error3_none/2, error3_list/2, error3_empty/2, error_none/0]).
+         error3_none/2, error3_list/2, error3_empty/2, error_none/0, raise_catch_state/0]).
 
 explicit() ->
     try erlang:raise(error, reason,
@@ -75,6 +76,30 @@ error3_empty(_Left, _Right) ->
 error_none() ->
     try erlang:error(reason, none, [{error_info, #{module => exception}}])
     catch Class:Reason:Stack -> {Class, Reason, hd(Stack)}
+    end.
+
+raise_catch_state() ->
+    {catchlevel, Level} = process_info(self(), catchlevel),
+    Results = [raise_catch_state(Class) || Class <- [error, exit, throw]],
+    {catchlevel, Level} = process_info(self(), catchlevel),
+    Results.
+
+raise_catch_state(Class) ->
+    First = try
+        try erlang:raise(Class, {first, Class}, [{first_module, first_function, 1, []}])
+        catch C1:R1:S1 -> erlang:raise(C1, R1, S1)
+        end
+    catch C2:R2:S2 -> {C2, R2, S2}
+    end,
+    Caught = catch erlang:raise(Class, {second, Class}, [{second_module, second_function, 2, []}]),
+    Fresh = try erlang:error(fresh, [Class], [{error_info, #{cause => Class}}])
+            catch C3:R3:S3 -> {C3, R3, hd(S3)}
+            end,
+    {Pid, Ref} = spawn_monitor(fun() ->
+        erlang:raise(Class, {uncaught, Class}, [{last_module, last_function, 0, []}])
+    end),
+    receive
+        {'DOWN', Ref, process, Pid, Down} -> {First, Caught, Fresh, Down}
     end.
 "#;
 
@@ -183,4 +208,25 @@ fn error_three_argument_frames_match_otp() {
         let actual = vm_call(&mut vm, function, &args);
         similar_asserts::assert_eq!(actual, expected, "{function}");
     }
+}
+
+#[test]
+fn raise_to_catch_state_matches_otp() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping raise-to-catch state test");
+        return;
+    };
+    let beam = reference
+        .compile_named("raise_stacktrace_differential", SOURCE, &[])
+        .expect("compile raise-to-catch state test");
+    reference
+        .load("raise_stacktrace_differential", &beam)
+        .expect("load reference module");
+    let expected = reference.call("raise_stacktrace_differential", "raise_catch_state", &[]);
+    assert!(matches!(expected, CallResult::Ok(OwnedTerm::List { .. })));
+
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam).expect("load test module");
+    let actual = vm_call(&mut vm, "raise_catch_state", &[]);
+    similar_asserts::assert_eq!(actual, expected);
 }

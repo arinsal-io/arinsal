@@ -11,7 +11,7 @@ use crate::monitor_link::{Link, node_type};
 use crate::node_tables;
 use crate::process::Message;
 use arinsal_etf::OwnedTerm;
-use arinsal_sched::{Payload, Pid, Signal, plain_event_node};
+use arinsal_sched::{Pid, Signal, plain_event_node};
 use arinsal_term::{Term, global_atoms};
 use std::sync::Arc;
 
@@ -200,7 +200,7 @@ pub(super) fn incoming_link(
         ))));
         if runtime
             .scheduler()?
-            .signal_ordered_node(remote, to, plain_event_node(Payload::Signal(signal)))
+            .signal_ordered_node(remote, to, plain_event_node(signal))
             .is_ok()
         {
             if let Some(dist_half) = not_inserted {
@@ -328,11 +328,11 @@ pub(super) fn incoming_unlink(
     } else {
         Signal::DistUnlink(op)
     };
-    if let Err(error) = runtime.scheduler()?.signal_ordered_node(
-        remote,
-        to,
-        plain_event_node(Payload::Signal(signal)),
-    ) && let Signal::DistUnlink(op) = error.into_parts().1
+    if let Err(error) =
+        runtime
+            .scheduler()?
+            .signal_ordered_node(remote, to, plain_event_node(signal))
+        && let Signal::DistUnlink(op) = error.into_parts().1
     {
         reply_dist_unlink_ack(runtime, &op);
     }
@@ -380,6 +380,55 @@ pub(crate) fn proc_exit_handle_link(
         send_exit(runtime, nodename, connection_id, local, remote, reason);
     }
     link.release_external(deleted);
+}
+
+/// The `ERTS_LNK_TYPE_DIST_PROC` link of an exiting process with a non-immediate reason, sent
+/// from the `ERTS_CONTINUE_EXIT_DIST_LINKS` phase: `erts_dsig_prepare` with the process
+/// (no connect, may suspend and trap), `erts_dsig_send_exit_tt` on `reds` reductions; returns
+/// the reductions it used.
+// Port of erts/emulator/beam/erl_process.c:13981-14066 (erts_proc_exit_handle_dist_link),
+// OTP-29.1.1.
+pub(crate) fn proc_exit_handle_dist_link(
+    process: &mut crate::Process,
+    ctx: &mut arinsal_sched::RunCtx<'_, crate::Process>,
+    link: Link,
+    reason: Term,
+    reds: i32,
+    pectxt: &mut super::ProcExitDistYield<'_>,
+) -> i32 {
+    let view = link.view();
+    let remote = view
+        .external_pid()
+        .expect("a dist proc link names an external pid");
+    let connection_id = view
+        .external_dist()
+        .expect("a dist proc link has its connection")
+        .connection_id;
+    let deleted = link.dist_delete_other();
+    let mut reds_consumed = 0;
+    if let Some(dep) = super::monitor_dist_entry(remote)
+        && let Ok(super::DsigPrepare::Connected {
+            connection_id: cid,
+            dflags,
+            ..
+        }) = super::dsig_prepare(process, ctx, &dep, false, true)
+        && cid == connection_id
+    {
+        // erts_dsig_send_exit_tt: DOP_PAYLOAD_EXIT with the reason as payload, or DOP_EXIT.
+        let mut ctl = CtlHeap::new();
+        let local = local_pid_term(ctx.pid());
+        let built = if dflags & node_tables::DFLAG_EXIT_PAYLOAD != 0 {
+            ctl.control(24, &[local, remote]).map(|c| (c, Some(reason)))
+        } else {
+            ctl.control(3, &[local, remote, reason]).map(|c| (c, None))
+        };
+        if let Ok((control, payload)) = built {
+            reds_consumed =
+                super::proc_exit_dist_send(process, ctx, &dep, cid, control, payload, reds, pectxt);
+        }
+    }
+    link.release_external(deleted);
+    reds_consumed
 }
 
 /// `link(Pid, Options)` for an external pid.

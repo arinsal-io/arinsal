@@ -156,19 +156,25 @@ impl DriverPort {
 
     /// Port of io.c:3496/6333 (deliver_vec_message, driver_output_binary): deliver
     /// the segments as one message; `0` when the port is closing.
-    pub(crate) fn output_vec(&self, header: &[u8], parts: &[crate::VecPart<'_>]) -> c_int {
+    pub(crate) fn output_vec(
+        &self,
+        header: &[u8],
+        parts: &[crate::VecPart<'_>],
+        size: usize,
+    ) -> c_int {
         let state = self.state.load(Ordering::Acquire);
         if state & SFLG_CLOSING != 0 {
             return 0;
         }
+        self.add_bytes_in(header.len() + size);
         self.host
-            .deliver_vec(self, header, parts, state & SFLG_BINARY_IO != 0);
+            .deliver_vec(self, header, parts, size, state & SFLG_BINARY_IO != 0);
         0
     }
 
     /// The pid word of the connected process (`driver_connected`).
     pub(crate) fn connected_word(&self) -> usize {
-        termspec::mk_pid(self.host.connected(self))
+        termspec::mk_pid(self.connected())
     }
 
     /// The pid word of the caller (`driver_caller`), NIL outside a callback.

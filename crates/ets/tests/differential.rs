@@ -449,7 +449,6 @@ fn trace_operations_are_validated_and_dispatched() {
         ("get_seq_token", 0),
         ("silent", 1),
         ("is_seq_trace", 0),
-        ("set_tcw", 1),
     ];
     let tracer = Tracer(std::sync::Mutex::new(Vec::new()));
     for &(name, arity) in forms {

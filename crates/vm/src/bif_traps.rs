@@ -100,14 +100,6 @@ pub(crate) fn dsend_continue_export() -> &'static ExportEntry {
         .expect("dsend_continue_trap_export initialized by erl_init")
 }
 
-/// `beam_bif_export_trap`. `BIF_TRAP` points `c_p->i` here; it is not a BEAM function, so a
-/// backtrace names it "unknown function".
-// Port of erts/emulator/beam/bif.h:316-326 (ERTS_BIF_PREP_TRAP under BEAMASM) and
-// jit/beam_jit_main.cpp:393 (beam_bif_export_trap), OTP-29.1.1.
-pub(crate) fn bif_export_trap_pc() -> usize {
-    crate::beam_jit_main::beam_bif_export_trap()
-}
-
 /// `ERTS_VBUMP_ALL_REDS`: the rest of the slice is given up without being the process's own
 /// work. The scheduler leaves the process at the next reduction check, and `virtual_reds`
 /// keeps the given-up amount out of the process's reduction count.
@@ -149,7 +141,10 @@ mod export_trap_tests {
         reg.fill(Term::NIL);
         process.copy_in_registers(&mut reg);
 
-        similar_asserts::assert_eq!(process.heap.abi.i as usize, bif_export_trap_pc());
+        similar_asserts::assert_eq!(
+            process.heap.abi.i as usize,
+            crate::beam_jit_main::beam_bif_export_trap()
+        );
         similar_asserts::assert_eq!(
             process.heap.abi.current,
             std::ptr::from_ref(&trap.entry.info.mfa).cast()

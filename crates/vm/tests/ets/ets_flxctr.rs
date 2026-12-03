@@ -1,5 +1,5 @@
-//! `ets:info` size and memory of tables with centralized and decentralized counters, after
-//! concurrent inserts and deletes: the snapshot protocol of erl_flxctr.c, against `erl`.
+//! `ets:info` size and memory during concurrent writes, against the snapshot protocol of
+//! erl_flxctr.c in `erl`.
 
 use arinsal_difftest::{CallOptions, CallResult, RefErl};
 use similar_asserts::assert_eq;
@@ -7,7 +7,7 @@ use similar_asserts::assert_eq;
 const SOURCE: &str = r#"
 -module(ets_flxctr_diff).
 -export([quiet/0, concurrent/0, repeated/0, info_list/0, trap_args/0, info_deleted/0,
-         requester_exit/0]).
+         requester_exit/0, grouped_snapshots/0]).
 kinds() ->
   [{set, [set, public]},
    {set_decentralized, [set, public, {write_concurrency, true}, {decentralized_counters, true}]},
@@ -60,6 +60,30 @@ poll(T, Ps, Acc) ->
   end.
 monotonic([A, B | Rest]) -> A =< B andalso monotonic([B | Rest]);
 monotonic(_) -> true.
+grouped_snapshots() ->
+  T = ets:new(t, [set, public, {write_concurrency, true}, {decentralized_counters, true}]),
+  Empty = ets:info(T, memory),
+  Me = self(),
+  Ps = [spawn_link(fun() ->
+                       true = ets:insert(T, {{W, 0}, 0}),
+                       Me ! {ready, self()},
+                       receive go -> ok end,
+                       [begin true = ets:insert(T, {{W, I}, I}), erlang:yield() end
+                        || I <- lists:seq(1, 31)],
+                       Me ! {done, self()}
+                   end) || W <- lists:seq(1, 4)],
+  [receive {ready, P} -> ok end || P <- Ps],
+  Ready = {ets:info(T, size), ets:info(T, memory)},
+  [P ! go || P <- Ps],
+  Reads = [{ets:info(T, size), ets:info(T, memory)} || _ <- lists:seq(1, 16)],
+  [receive {done, P} -> ok end || P <- Ps],
+  FinalSize = ets:info(T, size),
+  FinalMemory = ets:info(T, memory),
+  {Empty, Ready, FinalSize, FinalMemory,
+   monotonic([S || {S, _} <- Reads]),
+   monotonic([M || {_, M} <- Reads]),
+   lists:all(fun({S, M}) -> S >= 4 andalso S =< FinalSize andalso
+                            M >= element(2, Ready) andalso M =< FinalMemory end, Reads)}.
 info_list() ->
   [begin
      T = ets:new(t, Opts),
@@ -139,5 +163,26 @@ fn ets_flxctr_matches_otp_29() {
             .eval_scheduled("ets_flxctr_diff", function, &[], 4)
             .unwrap_or_else(|error| panic!("{function}: {error}"));
         assert_eq!(expected, CallResult::Ok(actual.term), "{function}");
+    }
+}
+
+#[test]
+fn ets_flxctr_group_limits_and_concurrent_info_match_otp_29() {
+    let cases: &[&[&str]] = &[
+        &["+S", "4", "+dcg0"],
+        &["+S", "4", "+dcg2"],
+        #[cfg(target_os = "linux")]
+        &["+S", "4", "+dcg2", "+sbt", "ns"],
+    ];
+    for &flags in cases {
+        let reference = RefErl::start_with_erl_args(flags).expect("OTP 29.1.1 reference runtime");
+        let beam = reference
+            .compile_named("ets_flxctr_diff", SOURCE, &[])
+            .unwrap();
+        reference.load("ets_flxctr_diff", &beam).unwrap();
+        let expected = reference.call("ets_flxctr_diff", "grouped_snapshots", &[]);
+        let actual =
+            crate::common::peer_eval(flags, &[&beam], "ets_flxctr_diff:grouped_snapshots()");
+        assert_eq!(expected, CallResult::Ok(actual), "{flags:?}");
     }
 }

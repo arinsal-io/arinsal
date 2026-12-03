@@ -214,10 +214,6 @@ impl Task for Process {
         }
     }
 
-    fn trace_flush_task(pid: Pid) -> Option<crate::signals::Pending> {
-        Some(crate::signals::Pending::flush_trace_messages(pid))
-    }
-
     // Port of erts/emulator/beam/erl_trace.c (erts_system_profile_flags.runnable_procs), OTP-29.1.1.
     fn runnable_procs_profiled() -> bool {
         crate::natives::misc::profile_runnable_procs()
@@ -345,24 +341,6 @@ impl Process {
     pub(crate) fn add_sched_virtual_reds(&self, reds: u32) {
         arinsal_sched::erts_proc_sched_data_ref(self, |esdp| esdp.add_virtual_reds(reds))
             .expect("erts_proc_sched_data: called on a scheduler thread")
-    }
-
-    /// Terminates the process with the exception `error` found no catch for: `{Value,
-    /// Stacktrace}` for an error (add_stacktrace), the EXF_LOG message, then
-    /// `erts_do_exit_process`.
-    // Port of erts/emulator/beam/beam_common.c:685-725 (terminate_proc), OTP-29.1.1.
-    pub(crate) fn terminate_proc(&mut self, ctx: &mut RunCtx<'_, crate::Process>, error: VmError) {
-        let reason = exit_reason_from(self, &error);
-        if matches!(&error, VmError::Raised(raised) if raised.class == arinsal_term::exc::Class::Error)
-        {
-            report_process_error(self, ctx, reason);
-        }
-        crate::signals::process_exiting(self);
-        if trace_boot_enabled() {
-            eprintln!("arinsal boot: process {:?} exited: {error}", ctx.pid());
-        }
-        // erl_process.c:14173 (erts_do_exit_process: `p->arity = 0`) runs inside.
-        self.erts_do_exit_process(ctx, reason);
     }
 }
 

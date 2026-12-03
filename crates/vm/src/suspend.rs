@@ -8,7 +8,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use arinsal_sched::{Payload, Pid, RunCtx, Signal, psflg};
+use arinsal_sched::{Pid, RunCtx, Signal, psflg};
 
 use arinsal_term::{Term, TermBuilder, size_object};
 
@@ -151,10 +151,8 @@ pub(crate) fn send_sync_suspend(
     asynchronous: bool,
 ) -> Result<bool, VmError> {
     let tag_words = size_object(tag);
-    let mut node = arinsal_sched::plain_event_node_with_fragment(
-        Payload::Signal(Signal::SyncSuspend),
-        3 + tag_words + 3,
-    );
+    let mut node =
+        arinsal_sched::plain_event_node_with_fragment(Signal::SyncSuspend, 3 + tag_words + 3);
     let mut heap = node.heap_fragment().expect("sync suspend fragment");
     let tag = arinsal_term::copy_struct(tag, &mut heap, tag_words).expect("sync suspend tag");
     let message = TermBuilder::new(&mut heap).tuple2(tag, reply);
@@ -210,9 +208,11 @@ fn prepare_sync_reply(
     let (message, requester) = Message::sync_suspend_data(&mut node, result);
     // erl_proc_sig_queue.c (handle_sync_suspend): `ERL_MESSAGE_TERM(mp) = ssusp->message`,
     // the signal node becomes the reply message.
-    node.payload = Payload::Message(Message::combined_message(message));
     node.set_from(from);
-    (requester, crate::process::prepared_into_message(node))
+    (
+        requester,
+        crate::process::prepared_into_message(node, message),
+    )
 }
 
 /// `resume_process_1` (erl_process.c:9181): drops one suspend of `target` this process holds.
@@ -286,12 +286,6 @@ pub(crate) fn suspend_self(process: &mut Process) {
         .erts_suspend_self();
 }
 
-/// [`suspend_self`] as a condition: always true, so it can sit in an `&&` chain.
-pub(crate) fn suspend_self_true(process: &mut Process) -> bool {
-    suspend_self(process);
-    true
-}
-
 /// Undoes one [`suspend_self`] of the calling process (erl_process.c:9402, erts_resume).
 pub(crate) fn resume_self(process: &mut Process) -> bool {
     process
@@ -306,13 +300,6 @@ impl Runtime {
     pub(crate) fn resume_internal(&self, pid: Pid) -> bool {
         self.scheduler()
             .is_ok_and(|scheduler| scheduler.signal(pid, pid, Signal::SuspendResume).is_ok())
-    }
-
-    /// Internal suspend of `pid` from another thread: the receiver takes the suspend when it
-    /// handles the signal, as erts applies a suspend signal to a busy process.
-    pub(crate) fn suspend_internal_remote(&self, pid: Pid) -> bool {
-        self.scheduler()
-            .is_ok_and(|scheduler| scheduler.signal(pid, pid, Signal::SuspendInternal).is_ok())
     }
 
     /// Whether `pid` is suspended (its state bit).

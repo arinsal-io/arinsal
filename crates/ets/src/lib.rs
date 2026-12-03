@@ -2094,11 +2094,12 @@ impl Table {
     pub fn structure_memory_words_for_schedulers(&self, schedulers: usize) -> usize {
         // Port of erl_db_hash.c and erl_db_tree.c, OTP-29.1.1.
         // OTP's frequent-read rwlocks reserve one cache line per reader group plus
-        // two bookkeeping lines. Its decentralized counter array reserves one
-        // cache-line counter slot per scheduler plus one spare slot.
+        // two bookkeeping lines.
         let schedulers = schedulers.max(1);
         let concurrent = schedulers > 1 && self.options.protection != Protection::Private;
         let rwlock_words = 8 * (schedulers + 2);
+        // Port of erl_db.c (ets_new_2): charge the counter allocation once.
+        let decentralized = self.counters().nr_of_allocated_bytes() / size_of::<usize>();
         match &self.storage {
             Storage::Ordered(_) => {
                 (146 - TABLE_HEADER_SHRINK)
@@ -2111,11 +2112,7 @@ impl Table {
                     // and (when enabled) the decentralized counter allocation.
                     (93 - TABLE_HEADER_SHRINK - CATREE_BASE_SHRINK)
                         + 8 * schedulers
-                        + if self.options.decentralized_counters {
-                            18 + 8 * schedulers
-                        } else {
-                            0
-                        }
+                        + decentralized
                         + usize::from(self.options.read_concurrency) * rwlock_words
                 } else {
                     146 - TABLE_HEADER_SHRINK
@@ -2147,14 +2144,6 @@ impl Table {
                     && self.options.write_concurrency == WriteConcurrency::Disabled
                 {
                     rwlock_words
-                } else {
-                    0
-                };
-                let decentralized = if self.options.decentralized_counters
-                    && self.options.write_concurrency != WriteConcurrency::Disabled
-                    && concurrent
-                {
-                    18 + 8 * schedulers
                 } else {
                     0
                 };

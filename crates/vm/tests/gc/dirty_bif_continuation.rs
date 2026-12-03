@@ -6,7 +6,7 @@ use arinsal_etf::OwnedTerm;
 const SOURCE: &str = r#"
 -module(dirty_bif_continuation).
 -export([run/0, worker/1, caller/0, reschedule/1, current_info/0, info_worker/1, exception/0,
-         exception_run/0, exception_worker/1, heap_args_run/0]).
+         exception_run/0, exception_worker/1, heap_args_run/0, dirty_backtrace/0]).
 
 run() ->
     Parent = self(),
@@ -61,6 +61,21 @@ current_info() ->
     end,
     {{current_function, {erts_debug, dirty_cpu, 2}}, {current_stacktrace, [_ | _]}} = Info,
     receive {'DOWN', Ref, process, Pid, killed} -> Info end.
+
+dirty_backtrace() ->
+    {Pid, Ref} = spawn_monitor(dirty_bif_continuation, info_worker, [self()]),
+    receive
+        {alive, Pid} -> ok;
+        {'DOWN', Ref, process, Pid, Why} -> error({dirty_worker_exited, Why})
+    end,
+    Trace = try process_info(Pid, backtrace) after exit(Pid, kill) end,
+    receive {'DOWN', Ref, process, Pid, killed} -> ok end,
+    {backtrace, Text} = Trace,
+    [Counter, Arity, Operation, Parent | _] = binary:split(Text, <<"\n">>, [global]),
+    [<<"Program counter: 0x", Address/binary>>, Description] = binary:split(Counter, <<" (">>),
+    %% ASLR changes the address and each node assigns its own parent pid.
+    {binary_to_integer(Address, 16) > 0, Description, Arity, Operation,
+     Parent =:= list_to_binary(["   ", pid_to_list(self())])}.
 
 %% Heap arguments of a scheduled dirty BIF stay GC roots: a collection after the schedule
 %% (more likely with some heap sizes) must not leave them stale in the exception trace.
@@ -188,6 +203,32 @@ fn dirty_bif_inflight_process_info_matches_erts() {
         .eval_scheduled("dirty_bif_continuation", "current_info", &[], 2)
         .expect("run dirty BIF process info test");
     similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
+}
+
+#[test]
+fn dirty_bif_backtrace_matches_erts() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping dirty BIF backtrace test");
+        return;
+    };
+    let beam = reference
+        .compile_named("dirty_bif_continuation", SOURCE, &[])
+        .expect("compile dirty BIF backtrace test");
+    reference
+        .load("dirty_bif_continuation", &beam)
+        .expect("load reference module");
+    let expected = reference.call("dirty_bif_continuation", "dirty_backtrace", &[]);
+    let CallResult::Ok(OwnedTerm::Tuple(fields)) = &expected else {
+        panic!("OTP did not produce a dirty BIF backtrace: {expected:?}");
+    };
+    similar_asserts::assert_eq!(fields[0], OwnedTerm::Atom("true".into()));
+
+    let mut vm = crate::common::node();
+    crate::common::load_fresh(&mut vm, &beam);
+    let actual = vm
+        .eval_scheduled("dirty_bif_continuation", "dirty_backtrace", &[], 2)
+        .expect("run dirty BIF backtrace test");
+    similar_asserts::assert_eq!(CallResult::Ok(actual.term), expected);
 }
 
 #[test]

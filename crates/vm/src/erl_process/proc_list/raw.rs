@@ -1,28 +1,37 @@
 //! Raw `ErtsProcList` node ownership and link updates.
 // Port of erts/emulator/beam/erl_process.c (`ErtsProcList` operations), OTP-29.1.1.
 
-use super::SchedulerProcListEntry;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
-struct Node {
-    entry: SchedulerProcListEntry,
-    previous: Option<NonNull<Node>>,
-    next: Option<NonNull<Node>>,
+struct Node<E> {
+    entry: E,
+    previous: Option<NonNull<Node<E>>>,
+    next: Option<NonNull<Node<E>>>,
 }
 
-#[derive(Default)]
-pub(super) struct ErtsProcList {
-    first: Option<NonNull<Node>>,
-    last: Option<NonNull<Node>>,
+pub(super) struct ErtsProcList<E> {
+    first: Option<NonNull<Node<E>>>,
+    last: Option<NonNull<Node<E>>>,
     len: usize,
 }
 
-// SAFETY: the list uniquely owns every linked Box node. Its links are accessed only while the
-// enclosing scheduler suspend mutex is held, and moving the list transfers that ownership.
-unsafe impl Send for ErtsProcList {}
+impl<E> Default for ErtsProcList<E> {
+    fn default() -> Self {
+        Self {
+            first: None,
+            last: None,
+            len: 0,
+        }
+    }
+}
 
-impl ErtsProcList {
+// SAFETY: the list uniquely owns every linked Box node and its entry. Its links are accessed
+// only through `&mut self` or a shared borrow of the list (under the lock that protects the
+// list, `schdlr_sspnd.mtx` or `dep->qlock`), and moving the list transfers that ownership.
+unsafe impl<E: Send> Send for ErtsProcList<E> {}
+
+impl<E> ErtsProcList<E> {
     pub(super) fn is_empty(&self) -> bool {
         self.first.is_none()
     }
@@ -31,14 +40,14 @@ impl ErtsProcList {
         self.len
     }
 
-    pub(super) fn iter(&self) -> Iter<'_> {
+    pub(super) fn iter(&self) -> Iter<'_, E> {
         Iter {
             next: self.first,
             _list: PhantomData,
         }
     }
 
-    pub(super) fn pop_first(&mut self) -> Option<SchedulerProcListEntry> {
+    pub(super) fn pop_first(&mut self) -> Option<E> {
         let first = self.first?;
         // SAFETY: `first` is the live head node uniquely owned by this list.
         let next = unsafe { first.as_ref().next };
@@ -50,14 +59,12 @@ impl ErtsProcList {
         }
         self.first = next;
         self.len -= 1;
-        // SAFETY: `first` is still live and is no longer linked in this list.
-        let entry = unsafe { first.as_ref().entry };
         // SAFETY: `first` originated from `Box::leak` in `push_last` and is no longer linked.
-        unsafe { drop(Box::from_raw(first.as_ptr())) };
-        Some(entry)
+        let node = unsafe { Box::from_raw(first.as_ptr()) };
+        Some(node.entry)
     }
 
-    pub(super) fn push_last(&mut self, entry: SchedulerProcListEntry) {
+    pub(super) fn push_last(&mut self, entry: E) {
         let node = NonNull::from(Box::leak(Box::new(Node {
             entry,
             previous: self.last,
@@ -73,15 +80,16 @@ impl ErtsProcList {
         self.len += 1;
     }
 
-    pub(super) fn remove(&mut self, pid: crate::Pid, all: bool) {
+    /// Unlink and destroy the first entry matching `same`, or every one when `all`.
+    pub(super) fn remove(&mut self, mut same: impl FnMut(&E) -> bool, all: bool) {
         let mut found = false;
         let mut current = self.first;
         while let Some(node) = current {
             // SAFETY: every linked node remains live until it is unlinked below.
-            let entry = unsafe { node.as_ref().entry };
+            let matches = (all || !found) && same(unsafe { &node.as_ref().entry });
             // SAFETY: `node` remains live until after its successor is saved.
             let next = unsafe { node.as_ref().next };
-            if entry.pid == pid && (all || !found) {
+            if matches {
                 found = true;
                 // SAFETY: `node` is still live and linked in this list.
                 let previous = unsafe { node.as_ref().previous };
@@ -126,7 +134,7 @@ impl ErtsProcList {
     }
 }
 
-impl Drop for ErtsProcList {
+impl<E> Drop for ErtsProcList<E> {
     fn drop(&mut self) {
         let mut current = self.first;
         while let Some(node) = current {
@@ -138,19 +146,19 @@ impl Drop for ErtsProcList {
     }
 }
 
-pub(super) struct Iter<'a> {
-    next: Option<NonNull<Node>>,
-    _list: PhantomData<&'a ErtsProcList>,
+pub(super) struct Iter<'a, E> {
+    next: Option<NonNull<Node<E>>>,
+    _list: PhantomData<&'a ErtsProcList<E>>,
 }
 
-impl Iterator for Iter<'_> {
-    type Item = SchedulerProcListEntry;
+impl<'a, E> Iterator for Iter<'a, E> {
+    type Item = &'a E;
 
     fn next(&mut self) -> Option<Self::Item> {
         let node = self.next?;
         // SAFETY: the iterator borrows its list immutably, so linked nodes remain live.
-        let node_ref = unsafe { node.as_ref() };
+        let node_ref: &'a Node<E> = unsafe { node.as_ref() };
         self.next = node_ref.next;
-        Some(node_ref.entry)
+        Some(&node_ref.entry)
     }
 }

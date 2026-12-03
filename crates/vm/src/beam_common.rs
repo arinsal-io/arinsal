@@ -108,6 +108,10 @@ pub extern "C" fn handle_error(
     bif_mfa: *const arinsal_term::ErtsCodeMfa,
 ) -> usize {
     let process = crate::raw::beam_common_ffi::process_mut(c_p);
+    let mut value = term(process.heap.abi.exc.fvalue);
+    let mut args = Term::atom(atoms::TRUE);
+    debug_assert_ne!(process.heap.abi.exc.freason, exc::TRAP);
+
     let (mut pc, mut bif_info) = (pc, bif_mfa as usize as u64);
     // Port of erts/emulator/beam/beam_common.c:458-459 (handle_error), OTP-29.1.1.
     if process.heap.abi.exc.freason & arinsal_term::exc::EXF_RESTORE_NFUNC != 0 {
@@ -116,18 +120,22 @@ pub extern "C" fn handle_error(
     process.heap.abi.i = pc as *const core::ffi::c_void;
     // Port of erts/emulator/beam/beam_common.c:470-495 (handle_error: an EXF_ARGLIST Value
     // is `{Reason, Args[, ErrorInfo]}`), OTP-29.1.1.
-    let mut args = Term::atom(arinsal_term::atoms::TRUE);
-    let mut value = if process.heap.abi.exc.freason & arinsal_beamasm::exc::EXF_ARGLIST != 0 {
-        let (reason, unpacked) = crate::native_helpers::unpack_error_arglist(process);
-        args = unpacked;
-        reason
-    } else {
-        crate::native_hooks::from_raw(process.heap.abi.exc.fvalue)
-    };
+    if process.heap.abi.exc.freason & exc::EXF_ARGLIST != 0 {
+        let tuple = arinsal_term::raw::Tuple::try_from(value).expect("EXF_ARGLIST tuple");
+        value = tuple.get(0).expect("EXF_ARGLIST reason");
+        args = tuple.get(1).expect("EXF_ARGLIST arguments");
+        match tuple.arity() {
+            2 => {}
+            3 => {
+                debug_assert_ne!(process.heap.abi.exc.freason & exc::EXF_HAS_EXT_INFO, 0);
+                process.heap.abi.exc.fvalue = raw(tuple.get(2).expect("error/3 information"));
+            }
+            arity => unreachable!("EXF_ARGLIST tuple arity {arity}"),
+        }
+    }
     // Port of erts/emulator/beam/beam_common.c:505-507 (handle_error: save_stacktrace when
     // EXF_SAVETRACE is set), OTP-29.1.1.
-    let freason = process.heap.abi.exc.freason;
-    if freason & arinsal_beamasm::exc::EXF_SAVETRACE != 0 {
+    if process.heap.abi.exc.freason & exc::EXF_SAVETRACE != 0 {
         // `save_stacktrace(c_p, pc, reg, bif_mfa, Args)`.
         crate::stacktrace::save_stacktrace(
             process,
@@ -147,21 +155,19 @@ pub extern "C" fn handle_error(
     }
     // Port of erts/emulator/beam/beam_common.c:517-525 (handle_error: expand the error term,
     // stabilize the flags with PRIMARY_EXCEPTION, clear fvalue), OTP-29.1.1.
-    let reason =
-        crate::native_helpers::expand_error_value(process, process.heap.abi.exc.freason, value);
-    let freason = exc::primary_exception(process.heap.abi.exc.freason);
-    process.heap.abi.exc.freason = freason;
-    process.heap.abi.exc.fvalue = Term::NIL.tagged_word();
-    if (process.heap.abi.catches != 0 || process.heap.abi.return_trace_frames > 0)
-        && freason & exc::EXF_PANIC == 0
+    value = crate::native_helpers::expand_error_value(process, process.heap.abi.exc.freason, value);
+    process.heap.abi.exc.freason = exc::primary_exception(process.heap.abi.exc.freason);
+    process.heap.abi.exc.fvalue = Term::NIL.word();
+    if (process.heap.abi.catches > 0 || process.heap.abi.return_trace_frames > 0)
+        && process.heap.abi.exc.freason & exc::EXF_PANIC == 0
     {
         // `handle_error` publishes the exception registers before `next_catch` can trace a
         // frame, so every exception event reads the same class and reason as the handler.
         crate::raw::beam_common_ffi::write_error_registers(
             reg,
-            reason,
-            crate::native_hooks::from_raw(process.heap.abi.ftrace),
-            freason,
+            value,
+            term(process.heap.abi.ftrace),
+            process.heap.abi.exc.freason,
         );
         let handler = crate::native_bridge::next_catch(process, reg);
         if handler != 0 {
@@ -171,7 +177,7 @@ pub extern "C" fn handle_error(
         }
         assert_eq!(process.heap.abi.catches, 0, "Catch not found");
     }
-    terminate_proc(process, reason);
+    terminate_proc(process, value);
     0
 }
 
@@ -180,28 +186,45 @@ pub extern "C" fn handle_error(
 /// generated code goes to `do_schedule` once `handle_error` returns NULL.
 // Port of erts/emulator/beam/beam_common.c:685-725 (terminate_proc), OTP-29.1.1.
 #[inline(never)]
-fn terminate_proc(process: &mut Process, value: Term) {
-    let class = crate::native_helpers::get_exc_class(process.heap.abi.exc.freason);
-    process.heap.abi.exc.fvalue = raw(value);
-    let stack = if class == arinsal_term::exc::Class::Error {
-        let trace = crate::stacktrace::build_stacktrace(
-            process,
-            crate::native_hooks::from_raw(process.heap.abi.ftrace),
-        );
-        arinsal_term::to_owned(trace).unwrap_or(arinsal_etf::OwnedTerm::Nil)
-    } else {
-        arinsal_etf::OwnedTerm::Nil
-    };
-    let value = crate::native_hooks::from_raw(process.heap.abi.exc.fvalue);
-    let reason = arinsal_term::to_owned(value)
-        .unwrap_or(arinsal_etf::OwnedTerm::Atom("system_limit".into()));
-    let raised = crate::VmError::Raised(Box::new(crate::exceptions::Raised {
-        class,
-        reason,
-        stack,
-    }));
+fn terminate_proc(process: &mut Process, mut value: Term) {
+    let freason = process.heap.abi.exc.freason;
+    if crate::native_helpers::get_exc_class(freason) == exc::Class::Error {
+        value = add_stacktrace_term(process, value, term(process.heap.abi.ftrace));
+    }
+    process.heap.abi.ftrace = Term::NIL.word();
+
     arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-        arinsal_sched::RunCtx::with_current(esdp, |ctx| process.terminate_proc(ctx, raised))
+        arinsal_sched::RunCtx::with_current(esdp, |ctx| {
+            if freason & exc::EXF_LOG != 0 {
+                let mut args =
+                    arinsal_term::raw::cons_at(process.heap.alloc_halloc(2), value, Term::NIL);
+                let format = if crate::node_tables::is_alive() {
+                    let node = Term::atom(arinsal_term::this_node().0);
+                    args = arinsal_term::raw::cons_at(process.heap.alloc_halloc(2), node, args);
+                    "Error in process ~p on node ~p with exit value:~n~p~n"
+                } else {
+                    "Error in process ~p with exit value:~n~p~n"
+                };
+                args = arinsal_term::raw::cons_at(
+                    process.heap.alloc_halloc(2),
+                    Term::from(ctx.pid()),
+                    args,
+                );
+                crate::utils::send_error_term_to_logger(
+                    process.runtime,
+                    ctx.pid(),
+                    process.heap.abi.group_leader,
+                    format,
+                    args,
+                );
+            }
+            crate::signals::process_exiting(process);
+            if crate::calls::trace_boot_enabled() {
+                eprintln!("arinsal boot: process {:?} exited: {value:?}", ctx.pid());
+            }
+            process.heap.abi.arity = 0;
+            process.erts_do_exit_process(ctx, value);
+        })
     })
     .flatten()
     .expect("terminate_proc runs in the process's slice");
@@ -294,17 +317,19 @@ pub(crate) fn erts_is_builtin(module: Term, function: Term, arity: i32) -> bool 
         .is_some_and(|export| export.bif_number() != -1)
 }
 
-/// Adds the symbolic stacktrace to an error value.
 // Port of erts/emulator/beam/beam_common.c:731-735 (add_stacktrace), OTP-29.1.1.
+fn add_stacktrace_term(process: &mut Process, value: Term, exception: Term) -> Term {
+    let trace = crate::stacktrace::build_stacktrace(process, exception);
+    process.heap.halloc_tuple2(value, trace)
+}
+
+/// Adds the symbolic stacktrace to an error value.
 #[unsafe(no_mangle)]
 pub extern "C" fn add_stacktrace(c_p: *mut ProcessHeader, value: u64, exception: u64) -> u64 {
     let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
         return Term::NON_VALUE.tagged_word();
     };
-    let value = term(value);
-    let exception = term(exception);
-    let trace = crate::stacktrace::build_stacktrace(process, exception);
-    raw(process.heap.halloc_tuple2(value, trace))
+    raw(add_stacktrace_term(process, term(value), term(exception)))
 }
 
 /// Restores the primary exception bits from a saved stacktrace.

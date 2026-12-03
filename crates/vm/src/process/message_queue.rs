@@ -40,21 +40,11 @@ pub(crate) type MessageNode = arinsal_sched::OwnedSignal<Event<Message>>;
 pub(crate) type MessageNodePtr =
     std::ptr::NonNull<arinsal_term::message::SignalNode<Event<Message>>>;
 
-/// Convert a prepared signal node taken out of its queue into a message node in place
-/// (erl_proc_sig_queue.c, convert_prepared_sig_to_msg_attached).
-pub(crate) fn prepared_into_message(mut node: MessageNode) -> MessageNode {
-    let words = prepared_mut(&mut node).take_prepared_words();
-    node.convert_to_message(words);
+/// Convert a prepared signal node taken out of its queue into the message `msg` built in its
+/// inline fragment, in place (erl_proc_sig_queue.c, convert_prepared_sig_to_msg_attached).
+pub(crate) fn prepared_into_message(mut node: MessageNode, msg: Term) -> MessageNode {
+    node.convert_to_message(MessageWords::prepared(msg));
     node
-}
-
-/// The message a signal node carries as its data (an exit, alternative-action or reply
-/// signal not yet converted into a message).
-pub(crate) fn prepared_mut(event: &mut Event<Message>) -> &mut Message {
-    match &mut event.payload {
-        Payload::Message(message) => message,
-        _ => unreachable!("a message-carrying signal"),
-    }
 }
 
 /// A message node outside the queue.
@@ -131,17 +121,6 @@ impl MessageQueue {
                 .filter_map(MessageNode::message_mut_of)
                 .map(|message| gc_attached_words(message, runtime))
                 .sum::<usize>()
-    }
-
-    /// Bytes the queued messages occupy: each node and its on-heap data.
-    // Port of erts/emulator/beam/erl_process_dump.c:117 (erts_process_memory, the message
-    // queue loop: `sizeof(ErtsMessage)` plus `erts_msg_attached_data_size`), OTP-29.1.1.
-    pub(crate) fn memory_bytes(&self) -> usize {
-        let node = MessageNode::ERTS_MESSAGE_BYTES;
-        self.entries
-            .iter_with_fragments()
-            .map(|(_, words)| node + words.map_or(0, std::mem::size_of_val))
-            .sum()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -436,7 +415,10 @@ fn gc_attached_words(message: &mut MessageWords, runtime: &Runtime) -> usize {
 /// (sized once into `edep->heap_size`), plus the token's words when it has a token.
 // Port of erts/emulator/beam/erl_message.c:593-619 (erts_msg_attached_data_size_aux),
 // OTP-29.1.1.
-fn erts_msg_attached_data_size_aux(message: &mut MessageWords, runtime: &Runtime) -> usize {
+pub(crate) fn erts_msg_attached_data_size_aux(
+    message: &mut MessageWords,
+    runtime: &Runtime,
+) -> usize {
     let this = message;
     // erl_message.c (erts_msg_attached_data_size_aux): `is_not_nil(ERL_MESSAGE_TOKEN(msg))`.
     let has_token = this.token != Term::NIL;

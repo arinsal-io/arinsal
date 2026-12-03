@@ -70,7 +70,6 @@ mod inet_drv_raw;
 mod inet_udp;
 pub(crate) mod node_tables;
 mod port;
-mod ram_file_drv;
 mod receive;
 mod seq_trace;
 mod signals;

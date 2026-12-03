@@ -2,9 +2,9 @@
 //!
 //! Port of `erts/emulator/drivers/common/ram_file_drv.c`, OTP-29.1.1.
 
-use std::sync::Arc;
+use crate::DrvPortPtr;
 
-mod raw;
+pub(super) mod raw;
 
 const RAM_FILE_OPEN: u8 = 1;
 const RAM_FILE_READ: u8 = 2;
@@ -35,54 +35,11 @@ const BFILE_BLOCK: i64 = 1024;
 const BUFFER_SLACK: i64 = BFILE_BLOCK + (BFILE_BLOCK >> 1);
 
 struct RamFile {
+    port: DrvPortPtr,
     flags: i32,
     buffer: Vec<u8>,
     position: i64,
     end: i64,
-}
-
-struct RamFileDriver;
-
-// Port of erts/emulator/drivers/common/ram_file_drv.c (ram_file_driver_entry), OTP-29.1.1.
-pub(crate) fn driver() -> Arc<arinsal_drv::Driver> {
-    static ENTRY: std::sync::OnceLock<Arc<arinsal_drv::Driver>> = std::sync::OnceLock::new();
-    Arc::clone(
-        ENTRY.get_or_init(|| {
-            arinsal_drv::Driver::native("ram_file_drv", 0, Arc::new(RamFileDriver))
-        }),
-    )
-}
-
-impl arinsal_drv::NativeDriver for RamFileDriver {
-    // Port of erts/emulator/drivers/common/ram_file_drv.c:173 (rfile_start), OTP-29.1.1.
-    fn start(
-        &self,
-        _: &arinsal_drv::DriverPort,
-        _: &str,
-    ) -> Result<usize, arinsal_drv::StartError> {
-        raw::start()
-    }
-
-    // Port of erts/emulator/drivers/common/ram_file_drv.c:189 (rfile_stop), OTP-29.1.1.
-    fn stop(&self, port: &arinsal_drv::DriverPort) {
-        raw::stop(port);
-    }
-
-    // Port of erts/emulator/drivers/common/ram_file_drv.c:397 (rfile_command), OTP-29.1.1.
-    fn output(&self, port: &arinsal_drv::DriverPort, bytes: &[u8]) {
-        let Some((&op, args)) = bytes.split_first() else {
-            return;
-        };
-        if let Some(reply) = raw::command(port, op, args) {
-            if matches!(op, RAM_FILE_READ | RAM_FILE_PREAD | RAM_FILE_GET)
-                && reply.first() == Some(&RAM_FILE_RESP_DATA)
-            {
-                port.driver_output2(&reply[..5], Some(&reply[5..]));
-            } else {
-                port.driver_output2(&reply, None);
-            }
-        }
-    }
 }
 
 // Port of erts/emulator/drivers/common/ram_file_drv.c:397-531 (rfile_command), OTP-29.1.1.
@@ -334,7 +291,7 @@ fn ok_reply() -> Vec<u8> {
 
 // Port of erts/emulator/drivers/common/ram_file_drv.c:208-218 (error_reply), OTP-29.1.1.
 fn error_reply(error: i32) -> Vec<u8> {
-    let name = crate::inet_drv::errno_name(error);
+    let name = crate::errno_id(error);
     let mut reply = Vec::with_capacity(name.len() + 1);
     reply.push(RAM_FILE_RESP_ERROR);
     reply.extend_from_slice(name.as_bytes());

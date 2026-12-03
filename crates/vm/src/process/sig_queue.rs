@@ -48,7 +48,7 @@ pub(crate) fn clear_seq_trace_token(node: MessageNodePtr) {
     };
     // A prepared signal (persistent monitor message, NIF select, sync suspend reply) has no
     // token to clear.
-    if let Payload::Signal(Signal::DistSpawnReply(_, token)) = &mut event.payload {
+    if let Signal::DistSpawnReply(_, token) = &mut event.payload {
         *token = Term::NIL;
     }
 }
@@ -380,13 +380,10 @@ impl Process {
     fn handle_signal(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
-        payload: Payload<Message>,
+        signal: Signal<Message>,
         next: SaveField,
         traced: bool,
     ) -> i32 {
-        let Payload::Signal(signal) = payload else {
-            unreachable!("message signals are moved to the message queue before this");
-        };
         match signal {
             arinsal_sched::Signal::TraceChangeState(shared) => {
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c:8524-8565
@@ -419,10 +416,6 @@ impl Process {
             }
             arinsal_sched::Signal::SuspendResume => {
                 crate::suspend::resume_self(self);
-                2
-            }
-            arinsal_sched::Signal::SuspendInternal => {
-                crate::suspend::suspend_self(self);
                 2
             }
             arinsal_sched::Signal::SyncSuspend => {
@@ -952,8 +945,8 @@ pub(crate) enum RpcArg {
     SetupConnDistCtrl(crate::dist::SetupConnDistCtrl),
     /// `ErtsProcessFlag3Args` of `exec_process_flag_3` (bif.c).
     ProcessFlag3(crate::natives::proc::ProcessFlag3Args),
-    /// The `ErtsProcSysTask` of `sched_sig_sys_task` (erl_process.c) and its `st->prio`.
-    SysTask(Box<crate::signals::Pending>, arinsal_sched::Priority),
+    /// The `ErtsProcSysTask` of `sched_sig_sys_task` (erl_process.c).
+    SysTask(arinsal_sched::SysTask),
     /// `ErtsTraceInfoProcReq` of `trace_info_tracee` (erl_bif_trace.c).
     TraceInfo(crate::natives::erl_bif_trace::ErtsTraceInfoProcReq),
 }
@@ -976,11 +969,13 @@ pub(crate) fn erts_proc_sig_send_rpc_request(
     func: RpcFunc,
     arg: Option<RpcArg>,
 ) -> Result<Option<Term>, VmError> {
-    erts_proc_sig_send_rpc_request_prio(c_p, to, reply, func, arg, None)
+    let mut arg = arg;
+    erts_proc_sig_send_rpc_request_prio(c_p, to, reply, func, &mut arg, None)
 }
 
 /// [`erts_proc_sig_send_rpc_request`] elevating the target's signal handling to `prio` (`None`:
-/// the caller's user priority, `prio == -1`).
+/// the caller's user priority, `prio == -1`). The signal takes `arg`; when `to` is gone the
+/// signal is destroyed and `arg` is back with the caller, which still owns it in erts.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:3378 (erts_proc_sig_send_rpc_request_prio),
 // OTP-29.1.1.
 pub(crate) fn erts_proc_sig_send_rpc_request_prio(
@@ -988,7 +983,7 @@ pub(crate) fn erts_proc_sig_send_rpc_request_prio(
     to: Pid,
     reply: bool,
     func: RpcFunc,
-    arg: Option<RpcArg>,
+    arg: &mut Option<RpcArg>,
     prio: Option<arinsal_sched::Priority>,
 ) -> Result<Option<Term>, VmError> {
     let (id, res) = if reply {
@@ -999,10 +994,11 @@ pub(crate) fn erts_proc_sig_send_rpc_request_prio(
     } else {
         (None, Term::atom(arinsal_term::atoms::OK))
     };
-    let call = arinsal_sched::SharedPayload(Arc::new(ProcSigRpc {
+    let rpc = Arc::new(ProcSigRpc {
         func,
-        arg: Mutex::new(arg),
-    }));
+        arg: Mutex::new(arg.take()),
+    });
+    let call = arinsal_sched::SharedPayload(rpc.clone());
     let from = c_p.self_pid().expect("RPC sender is the current process");
     let signal = arinsal_sched::Signal::Rpc(Box::new(arinsal_sched::RpcRequest {
         requester: from,
@@ -1018,6 +1014,8 @@ pub(crate) fn erts_proc_sig_send_rpc_request_prio(
     match sent {
         Ok(()) => Ok(Some(res)),
         Err(error) if error.error() == arinsal_sched::Error::NoProcess => {
+            drop(error);
+            *arg = rpc.arg.lock().unwrap_or_else(|e| e.into_inner()).take();
             if reply {
                 c_p.msgq_set_save_first();
             }
