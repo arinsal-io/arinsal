@@ -2487,7 +2487,7 @@ pub mod proc_flags {
 /// next to the pointer the emulator passes around as `c_p`), OTP-29.1.1.
 /// `p->sys_task_qs`: the queue set, allocated with the first task and freed with the last.
 /// The task `fetch_sys_task` unlinked with its priority, and the mask of the queues left.
-pub type FetchedSysTask = (Option<(Priority, SysTask)>, u8);
+pub type FetchedSysTask = (Option<(Priority, SysTask)>, u32);
 
 /// The system task queues, present while the process has tasks queued.
 pub type ProcSysTaskQs = Option<SysTaskQsRef>;
@@ -2861,7 +2861,7 @@ impl<M: SignalMessage> ProcShared<M> {
     /// `ERTS_PSD_DELAYED_GC_TASK_QS`, which only the process itself (main lock) reads. Returns
     /// the task with its priority, and the mask of the queues that still hold tasks.
     // Port of erts/emulator/beam/erl_process.c:10646-10786 (fetch_sys_task), OTP-29.1.1.
-    pub(crate) fn fetch_sys_task(&self, state: u32, delayed_qmask: u8) -> FetchedSysTask {
+    pub fn fetch_sys_task(&self, state: u32, delayed_qmask: u32) -> FetchedSysTask {
         let mut slot = self.lock_status();
         let mut qmask = 0;
         let mut found = None;
@@ -2963,7 +2963,7 @@ impl<M: SignalMessage> ProcShared<M> {
     /// of `ERTS_PSD_DELAYED_GC_TASK_QS`, which the process itself (main lock) reads.
     // Port of erts/emulator/beam/erl_process.c:9456-9545 (erts_set_process_priority),
     // OTP-29.1.1.
-    fn set_user_priority(&self, nprio: Priority, delayed_qmask: u8) -> Priority {
+    fn set_user_priority(&self, nprio: Priority, delayed_qmask: u32) -> Priority {
         let nprio = nprio.index() as u32;
         let mut a = self.input.state().load(Ordering::Relaxed);
         if psflg::usr_prio(a) == nprio {
@@ -3887,8 +3887,8 @@ pub(crate) struct Inner<T: Task> {
     /// (no `schdlr_sspnd.mtx` in msb_scheduler_type_switch).
     // Port of erts/emulator/beam/erl_process.c:208 (schdlr_sspnd.last_msb_dirty_type), OTP-29.1.1.
     last_msb_dirty_type: AtomicU8,
-    /// The `erts_dirty_process_signal_handler` processes and their notification message.
-    dirty_signal_handlers: OnceLock<DirtySignalHandlers<T::Message>>,
+    /// The retained `erts_dirty_process_signal_handler` processes.
+    dirty_signal_handlers: OnceLock<DirtySignalHandlers<T>>,
     /// Run queue balancing statistics and migration paths.
     balance: Arc<balance::Balance<T>>,
 }
@@ -3957,12 +3957,20 @@ impl ContendedRunQueues {
 ///
 /// Port of erts/emulator/beam/erl_proc_sig_queue.c:84-86
 /// (`erts_dirty_process_signal_handler`, `_high`, `_max`), OTP-29.1.1.
-struct DirtySignalHandlers<M: SignalMessage> {
-    normal: Pid,
-    high: Pid,
-    max: Pid,
-    /// Builds the message telling a handler which process needs its signals handled.
-    message: Box<dyn Fn(Pid) -> Option<MessageNode<M>> + Send + Sync>,
+struct DirtySignalHandlers<T: Task> {
+    normal: ProcRef<T>,
+    high: ProcRef<T>,
+    max: ProcRef<T>,
+}
+
+impl<T: Task> DirtySignalHandlers<T> {
+    fn for_priority(&self, priority: Priority) -> &ProcRef<T> {
+        match priority {
+            Priority::Max => &self.max,
+            Priority::High => &self.high,
+            Priority::Normal | Priority::Low => &self.normal,
+        }
+    }
 }
 
 const SCHDLR_SSPND_CHNG_NMSB: u32 = 1 << 0;
@@ -4145,7 +4153,7 @@ impl<T: Task> DirtyPool<T> {
         );
         let scheduler_data = SchedulerSlot::allocate(threads);
         let pool = Self {
-            procs: run_queue::ProcQueues::new(None, &scheduler_data[0], ix, false),
+            procs: run_queue::ProcQueues::new(&scheduler_data[0], ix, false),
             online: AtomicUsize::new(online),
             active: AtomicUsize::new(0),
             scheduler_data,
@@ -4746,19 +4754,18 @@ impl<T: Task> Inner<T> {
     ///
     /// Port of erts/emulator/beam/erl_proc_sig_queue.c:979 (notify_dirty_signal_handler),
     /// OTP-29.1.1.
-    fn notify_dirty_signal_handler(&self, pid: Pid, priority: Priority) {
+    fn notify_dirty_signal_handler(&self, pid: Pid, state: u32, priority: Option<Priority>) {
+        debug_assert_ne!(state & (psflg::DIRTY_WORK | psflg::DIRTY_RUNNING), 0);
         let Some(handlers) = self.dirty_signal_handlers.get() else {
             return;
         };
-        let handler = match priority {
-            Priority::Max => handlers.max,
-            Priority::High => handlers.high,
-            Priority::Normal | Priority::Low => handlers.normal,
-        };
-        if let Some(mut message) = (handlers.message)(pid) {
-            message.set_from(pid.into());
-            let _ = self.erts_queue_message(handler, message, None);
-        }
+        let priority =
+            priority.unwrap_or_else(|| Priority::from_index(psflg::usr_prio(state) as u8));
+        let handler = handlers.for_priority(priority);
+        let from = arinsal_term::Term::atom(arinsal_term::atoms::SYSTEM);
+        let mut message = erts_alloc_message_term(pid.into());
+        message.set_from(from);
+        let _ = self.queue_messages(handler, 0, from, message, None);
     }
 
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:1039
@@ -4772,9 +4779,7 @@ impl<T: Task> Inner<T> {
     ) {
         let pid = process.pid();
         if locks & process_lock::ERTS_PROC_LOCKS_ALL_MINOR == 0 {
-            let priority =
-                priority.unwrap_or_else(|| Priority::from_index(psflg::usr_prio(state) as u8));
-            self.notify_dirty_signal_handler(pid, priority);
+            self.notify_dirty_signal_handler(pid, state, priority);
         } else {
             let tid = sched_data_key::erts_get_scheduler_id().max(1);
             misc_aux_work::erts_schedule_misc_aux_work(
@@ -6605,37 +6610,28 @@ impl<T: Task> Inner<T> {
         }
     }
 
-    /// `schedule_process_sys_task(erts_proc_lookup_raw(to), ...)`: the receiver is found like
-    /// `erts_queue_message` finds it; no process refuses with [`psflg::FREE`].
-    // Port of erts/emulator/beam/erl_process.c:11425-11460 (request_system_task) and
-    // erl_message.c (erts_proc_lookup_raw by a managed or an unmanaged thread), OTP-29.1.1.
-    fn erts_schedule_process_sys_task(
+    // Port of erts/emulator/beam/erl_process.c:11634 (schedule_generic_sys_task), OTP-29.1.1.
+    fn schedule_generic_sys_task(
         &self,
-        to: Pid,
-        prio: Priority,
-        task: SysTask,
-        fail_state: u32,
-        local: Option<&Local<T>>,
-    ) -> Result<(), SysTaskRefused> {
-        let managed = local.is_some() || thr_progress::is_managed_thread_of(&self.progress);
-        let mut task = Some(task);
-        let mut schedule = |process: &ProcRef<T>| {
-            let task = task.take().expect("task is queued once");
-            self.schedule_process_sys_task(process, prio, task, fail_state)
+        pid: Pid,
+        priority: Option<Priority>,
+        new: impl FnOnce() -> SysTask,
+    ) -> bool {
+        let queue = |rp: &ProcRef<T>| {
+            let task = new();
+            let (prio, fail_state) = match priority {
+                Some(prio) => (prio, psflg::FREE),
+                None => (rp.user_priority(), psflg::EXITING),
+            };
+            self.schedule_process_sys_task(rp, prio, task, fail_state)
+                .is_ok()
         };
-        let queued = if managed {
-            self.table.with_live_managed(to, &mut schedule)
+        if thr_progress::is_managed_thread_of(&self.progress) {
+            self.table.with_live_managed(pid, queue)
         } else {
-            self.table.with_live(to, &mut schedule)
-        };
-        queued.unwrap_or_else(|| {
-            Err(SysTaskRefused {
-                fail_state: psflg::FREE,
-                task: task
-                    .take()
-                    .expect("task is returned when no process exists"),
-            })
-        })
+            self.table.with_live(pid, queue)
+        }
+        .unwrap_or(false)
     }
 
     /// `add2runq(enqueue, prio, proc, state)`: the entry a state change decided joins the run
@@ -7685,7 +7681,7 @@ impl<T: Task> Process<T> {
 
     /// Set the process state word's user priority, taking STATUS if system tasks need it.
     // Port of erts/emulator/beam/erl_process.c:9456 (erts_set_process_priority), OTP-29.1.1.
-    pub fn set_user_priority(&self, priority: Priority, delayed_qmask: u8) -> Priority {
+    pub fn set_user_priority(&self, priority: Priority, delayed_qmask: u32) -> Priority {
         self.shared.set_user_priority(priority, delayed_qmask)
     }
 
@@ -7942,74 +7938,6 @@ impl<T: Task> RunCtx<'_, T> {
         self.proc.has_incoming_signals()
     }
 
-    /// See [`Process::exit_permanent_sys_task_priority`].
-    pub fn exit_permanent_sys_task_priority(&self, priority: Priority) {
-        self.proc.exit_permanent_sys_task_priority(priority);
-    }
-    /// See [`Process::save_gc_task_state`].
-    pub fn save_gc_task_state(&self, prio: Priority) {
-        self.proc.save_gc_task_state(prio);
-    }
-    /// See [`Process::move_delayed_gc_tasks`].
-    pub fn move_delayed_gc_tasks(&self, delayed: SysTaskQsRef) {
-        self.proc.move_delayed_gc_tasks(delayed);
-    }
-    /// `fetch_sys_task(c_p, state, &qmask, &prio)`: see [`ProcShared`]'s method of that name.
-    pub fn fetch_sys_task(&self, state: u32, delayed_qmask: u8) -> FetchedSysTask {
-        self.proc.fetch_sys_task(state, delayed_qmask)
-    }
-    /// Take `ERTS_PROC_LOCK_STATUS` to inspect the process's system task queues.
-    // Port of erts/emulator/beam/erl_process.c:7169 (erts_have_non_prio_elev_sys_tasks),
-    // OTP-29.1.1.
-    pub fn lock_sys_task_qs(&self) -> ProcLockGuard<'_, ProcStatus> {
-        self.proc.lock_status()
-    }
-    /// `schedule_process_sys_task(rp, prio, st, &fail_state)` on process `to`, which may be the
-    /// running process itself: the task is linked into `to`'s `sys_task_qs` under
-    /// `ERTS_PROC_LOCK_STATUS` and the process is scheduled. `Err` returns the task with the
-    /// `fail_state` bits it hit, [`psflg::FREE`] when there is no such process.
-    pub fn schedule_process_sys_task(
-        &mut self,
-        to: Pid,
-        prio: Priority,
-        task: SysTask,
-        fail_state: u32,
-    ) -> Result<(), SysTaskRefused> {
-        self.esdp
-            .erts_schedule_process_sys_task(to, prio, task, fail_state)
-    }
-    /// `erts_ensure_dirty_proc_signals_handled(rp, state, prio, 0)` for `to` when it executes
-    /// dirty, as `maybe_elevate_sig_handling_prio` does after `erts_sig_prio`.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:1300-1318 (maybe_elevate_sig_handling_prio),
-    // OTP-29.1.1.
-    pub fn ensure_dirty_signals_handled(&self, to: Pid, prio: Priority) {
-        self.esdp.erts_ensure_dirty_proc_signals_handled(to, prio);
-    }
-    /// User priority of a live process.
-    pub fn process_priority(&self, pid: Pid) -> Option<Priority> {
-        erts_proc_priority(self.esdp, pid)
-    }
-    /// `erts_atomic32_read_acqb(&rp->state)` of the process `pid`, `None` when there is none
-    /// (`erts_proc_lookup_raw`).
-    pub fn process_state_of(&self, pid: Pid) -> Option<u32> {
-        let inner = &self.esdp.run_queue;
-        let read = |process: &ProcRef<T>| process.input.state().load(Ordering::Acquire);
-        if self.esdp.local().is_some() || thr_progress::is_managed_thread_of(&inner.progress) {
-            inner.table.with_live_managed(pid, read)
-        } else {
-            inner.table.with_live(pid, read)
-        }
-    }
-    /// The dirty process signal handler of priority `prio` (`erts_dirty_process_signal_handler`,
-    /// `_high`, `_max`), when they are set.
-    pub fn dirty_signal_handler(&self, prio: Priority) -> Option<Pid> {
-        let handlers = self.esdp.run_queue.dirty_signal_handlers.get()?;
-        Some(match prio {
-            Priority::Max => handlers.max,
-            Priority::High => handlers.high,
-            Priority::Normal | Priority::Low => handlers.normal,
-        })
-    }
     /// Send an ordered control signal.
     pub fn signal(
         &mut self,
@@ -8114,30 +8042,19 @@ pub fn erts_current_process_state<T: Task>() -> Option<u32> {
 
 /// The scheduler-data operations BIFs reach through `erts_proc_sched_data(c_p)`.
 impl<T: Task> ErtsSchedulerData<T> {
-    /// Link a system task under the target's STATUS lock and schedule it.
-    // Port of erts/emulator/beam/erl_process.c (schedule_process_sys_task), OTP-29.1.1.
-    pub fn erts_schedule_process_sys_task(
-        &self,
-        to: Pid,
-        prio: Priority,
-        task: SysTask,
-        fail_state: u32,
-    ) -> Result<(), SysTaskRefused> {
-        self.run_queue
-            .erts_schedule_process_sys_task(to, prio, task, fail_state, self.local())
-    }
-
-    /// Notify the dirty signal handler when the target executes dirty code.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:1300 (maybe_elevate_sig_handling_prio),
+    /// Whether the current process is one of the retained dirty signal handlers.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_internal_dirty_process_handle_signals_1),
     // OTP-29.1.1.
-    pub fn erts_ensure_dirty_proc_signals_handled(&self, to: Pid, prio: Priority) {
-        let inner = &self.run_queue;
-        if let Some(process) = inner.table.lookup(to) {
-            let state = process.input.state().load(Ordering::Relaxed);
-            if Inner::<T>::need_dirty_sig_handling(state) {
-                inner.erts_ensure_dirty_proc_signals_handled(&process, state, Some(prio), 0);
-            }
-        }
+    pub fn is_dirty_signal_handler(&self) -> bool {
+        let Some(current) = self.current_process.get() else {
+            return false;
+        };
+        let Some(handlers) = self.run_queue.dirty_signal_handlers.get() else {
+            return false;
+        };
+        [&handlers.normal, &handlers.high, &handlers.max]
+            .into_iter()
+            .any(|handler| std::ptr::eq(&**handler, &**current))
     }
 
     /// Scheduler-wide reductions committed before this process turn.
@@ -8851,8 +8768,28 @@ impl<T: Task> RawProc<'_, T> {
 
     /// Try the target's MAIN lock without scheduling it or changing its scheduler data.
     // Port of erts/emulator/beam/beam_bif_load.c:634 (erts_internal_check_dirty_process_code_2).
-    pub fn try_lock_main<R>(&self, body: impl FnOnce(&mut T, u32) -> R) -> Option<R> {
+    pub fn try_lock_main<R>(&self, body: impl FnOnce(&mut CP<'_, T>, u32) -> R) -> Option<R> {
         erts_proc_trylock_main(self.process, body)
+    }
+}
+
+impl<T: Task> ErtsSchedulerData<T> {
+    /// The dirty process signal handler of the requested priority.
+    // Port of erts/emulator/beam/erl_process.c (dispatch_system_task), OTP-29.1.1.
+    pub fn dirty_signal_handler(&self, prio: Priority) -> Option<&ProcRef<T>> {
+        let handlers = self.run_queue.dirty_signal_handlers.get()?;
+        Some(handlers.for_priority(prio))
+    }
+
+    /// Ensure incoming signals of a dirty process are handled at the raised priority.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (maybe_elevate_sig_handling_prio),
+    // OTP-29.1.1.
+    pub fn erts_ensure_dirty_proc_signals_handled(&self, rp: &RawProc<'_, T>, prio: Priority) {
+        let state = rp.state();
+        if Inner::<T>::need_dirty_sig_handling(state) {
+            self.run_queue
+                .erts_ensure_dirty_proc_signals_handled(rp.process, state, Some(prio), 0);
+        }
     }
 }
 
@@ -8869,23 +8806,6 @@ pub fn erts_schedule_cla_gc<T: Task>(
         task,
         psflg::FREE,
     )
-}
-
-/// Queue `ERTS_PSTT_ETS_FREE_FIXATION` at the receiver's user priority.
-// Port of erts/emulator/beam/erl_process.c (erts_schedule_ets_free_fixation), OTP-29.1.1.
-pub fn erts_schedule_ets_free_fixation<T: Task>(
-    esdp: &ErtsSchedulerData<T>,
-    pid: Pid,
-    task: SysTask,
-) {
-    erts_proc_lookup_raw(esdp, pid, |rp| {
-        let _ = esdp.run_queue.schedule_process_sys_task(
-            rp.process,
-            rp.process.user_priority(),
-            task,
-            psflg::EXITING,
-        );
-    });
 }
 
 /// `erts_proc_lookup_raw(pid)` by a thread with scheduler data `esdp`, and `f` on the found
@@ -8919,6 +8839,30 @@ pub fn erts_proc_lookup<T: Task, R>(
     .flatten()
 }
 
+/// Read the dirty running bits of a live process through the process table.
+// Port of erts/emulator/beam/erl_process.c:9216 (erts_internal_is_process_executing_dirty_1),
+// OTP-29.1.1.
+pub fn erts_internal_is_process_executing_dirty_1<T: Task>(
+    esdp: &ErtsSchedulerData<T>,
+    pid: Pid,
+) -> bool {
+    erts_proc_lookup(esdp, pid, |process| {
+        process.state() & (psflg::DIRTY_RUNNING | psflg::DIRTY_RUNNING_SYS) != 0
+    })
+    .unwrap_or(false)
+}
+
+/// Queue a generic system task. An omitted priority uses the target's user priority.
+// Port of erts/emulator/beam/erl_process.c:11634 (schedule_generic_sys_task), OTP-29.1.1.
+pub fn schedule_generic_sys_task<T: Task>(
+    esdp: &ErtsSchedulerData<T>,
+    pid: Pid,
+    priority: Option<Priority>,
+    new: impl FnOnce() -> SysTask,
+) -> bool {
+    esdp.run_queue.schedule_generic_sys_task(pid, priority, new)
+}
+
 /// Notify a receiver with the process locks already held by the caller.
 // Port of erts/emulator/beam/erl_proc_sig_queue.h:2080 (erts_proc_notify_new_message), OTP-29.1.1.
 pub fn erts_proc_notify_new_message<T: Task>(
@@ -8945,11 +8889,11 @@ fn delayed_notify_dirty_signal_handler<T: Task>(arg: misc_aux_work::Argument) {
         erts_proc_lookup(esdp, notification.pid, |proc| {
             let state = proc.process.proc_state().load(Ordering::Acquire);
             if Inner::<T>::need_dirty_sig_handling(state) {
-                let priority = notification
-                    .priority
-                    .unwrap_or_else(|| Priority::from_index(psflg::usr_prio(state) as u8));
-                esdp.run_queue
-                    .notify_dirty_signal_handler(notification.pid, priority);
+                esdp.run_queue.notify_dirty_signal_handler(
+                    notification.pid,
+                    state,
+                    notification.priority,
+                );
             }
         });
     });
@@ -9004,11 +8948,11 @@ pub fn erts_queue_proc_message<T: Task>(
 // Port of erts/emulator/beam/erl_message.c:662-666 (erts_try_alloc_message_on_heap), OTP-29.1.1.
 pub fn erts_proc_trylock_main<T: Task, R>(
     process: &ProcRef<T>,
-    body: impl FnOnce(&mut T, u32) -> R,
+    body: impl FnOnce(&mut CP<'_, T>, u32) -> R,
 ) -> Option<R> {
     let mut cell = process.try_lock_main()?;
     let state = process.proc_state().load(Ordering::Relaxed);
-    Some(body(cell.task_mut(), state))
+    Some(body(&mut CP::new(process, &mut cell), state))
 }
 /// `erts_send_message` of `msg` from `from` to `to` by a thread with scheduler data `esdp`.
 // Port of erts/emulator/beam/erl_message.c (erts_send_message -> erts_queue_proc_message),
@@ -9545,7 +9489,7 @@ impl<T: Task> Scheduler<T> {
             workers,
             config.compact_load,
             config.utilization_balancing,
-            config.forced_wakeup_interval.is_some_and(|ms| ms > 0),
+            config.forced_wakeup_interval.unwrap_or(0),
             Arc::clone(&progress),
         ));
         let (cpu_pool, dirty_cpu_ssi) = DirtyPool::new(dirty_cpu, dirty_cpu_online, workers);
@@ -9627,6 +9571,7 @@ impl<T: Task> Scheduler<T> {
         // The run-queue supervisor exists only when `+sfwi` (`erts_runq_supervision_interval`)
         // is non-zero; erl_process.c gives it a 16 kilo word stack.
         if let Some(interval) = inner.config.forced_wakeup_interval.filter(|&ms| ms > 0) {
+            balance::init_runq_supervision();
             let inner = inner.clone();
             threads.push(
                 arinsal_alloc::ethr::ethr_thr_create(
@@ -10308,39 +10253,20 @@ impl<T: Task> Scheduler<T> {
     pub fn wake(&self, pid: Pid) -> bool {
         self.inner.wake_waiting(pid)
     }
-    /// Register the dirty signal handler processes for normal (and low), high and max
-    /// priority processes. `message` builds the notification naming a process in a dirty
-    /// state with signals to handle. Returns `false` when handlers are already set.
+    /// Retain the dirty signal handler processes for normal (and low), high and max priority.
     ///
     /// Port of erts/emulator/beam/erl_init.c:2570-2597 (dirty signal handler startup),
     /// OTP-29.1.1.
     pub fn set_dirty_signal_handlers(
         &self,
-        normal: Pid,
-        high: Pid,
-        max: Pid,
-        message: impl Fn(Pid) -> Option<MessageNode<T::Message>> + Send + Sync + 'static,
+        normal: ProcRef<T>,
+        high: ProcRef<T>,
+        max: ProcRef<T>,
     ) -> bool {
         self.inner
             .dirty_signal_handlers
-            .set(DirtySignalHandlers {
-                normal,
-                high,
-                max,
-                message: Box::new(message),
-            })
+            .set(DirtySignalHandlers { normal, high, max })
             .is_ok()
-    }
-    /// Whether the task is currently executing on a dirty scheduler.
-    ///
-    /// Port of erts/emulator/beam/erl_process.c:9216
-    /// (`erts_internal_is_process_executing_dirty_1`), OTP-29.1.1.
-    pub fn is_executing_dirty(&self, pid: Pid) -> bool {
-        self.inner.table.lookup(pid).is_some_and(|process| {
-            process.input.state().load(Ordering::Acquire)
-                & (psflg::DIRTY_RUNNING | psflg::DIRTY_RUNNING_SYS)
-                != 0
-        })
     }
     /// Number of dirty CPU and dirty I/O scheduler threads.
     pub fn dirty_scheduler_counts(&self) -> (usize, usize) {
@@ -11213,36 +11139,45 @@ mod dirty_state_tests {
     }
 
     #[test]
-    fn executing_dirty_excludes_queued_dirty_work() {
+    fn executing_dirty_requires_live_running_process() {
         let scheduler = crate::start_scheduler::<Idle>(Config::default());
-        let pid = scheduler.spawn(Idle { id: 0 }).unwrap();
+        let child = scheduler
+            .spawn_unscheduled_handle(Idle { id: 0 }, Priority::Normal)
+            .unwrap();
+        let pid = child.pid();
         let process = scheduler.inner.table.lookup(pid).unwrap();
-        process
-            .input
-            .state()
-            .fetch_or(psflg::DIRTY_CPU_PROC, Ordering::Release);
+        let state = process.input.state();
+        let esdp = scheduler.inner.scheduler_data[0]
+            .data()
+            .expect("initialized scheduler data");
 
-        assert!(!scheduler.is_executing_dirty(pid));
+        state.fetch_or(psflg::DIRTY_CPU_PROC, Ordering::Relaxed);
+        assert!(!erts_internal_is_process_executing_dirty_1(esdp, pid));
 
-        process
-            .input
-            .state()
-            .fetch_or(psflg::DIRTY_RUNNING, Ordering::Release);
-        assert!(scheduler.is_executing_dirty(pid));
+        state.fetch_or(psflg::DIRTY_RUNNING, Ordering::Relaxed);
+        assert!(erts_internal_is_process_executing_dirty_1(esdp, pid));
+
+        state.fetch_and(!psflg::DIRTY_RUNNING, Ordering::Relaxed);
+        state.fetch_or(psflg::DIRTY_RUNNING_SYS, Ordering::Relaxed);
+        assert!(erts_internal_is_process_executing_dirty_1(esdp, pid));
+
+        state.fetch_or(psflg::EXITING, Ordering::Relaxed);
+        assert!(!erts_internal_is_process_executing_dirty_1(esdp, pid));
     }
 
     /// Every entry, a proxy too, counts in `rq->len` and `prio_info[prio].len` from
     /// enqueue_process to dequeue_process (erl_process.c:3951-4030).
     #[test]
     fn run_queue_lengths_count_every_entry() {
-        let scheduler = crate::start_scheduler::<Idle>(Config::default());
+        let config = Config::default();
+        arinsal_alloc::typed::configure(config.workers, 0).expect("start emulator allocators");
+        let scheduler = Scheduler::<Idle>::erts_init_scheduling(config, 1);
         let child = scheduler
             .spawn_unscheduled_handle(Idle { id: 0 }, Priority::Low)
             .unwrap();
         let pid = child.pid();
         let process = scheduler.inner.table.lookup(pid).unwrap();
-        let rq =
-            run_queue::ProcQueues::<Idle>::new(None, &scheduler.inner.scheduler_data[0], 0, false);
+        let rq = &scheduler.inner.balance.rqs[0];
         let low = Priority::Low.index();
         let high = Priority::High.index();
         let mut state = psflg::initial(low as u32) | psflg::ACTIVE;
@@ -12390,7 +12325,8 @@ fn schedule_out_dirty<T: Task>(
     // OTP-29.1.1.
     if Inner::<T>::need_dirty_sig_handling(state) {
         rq.unlock();
-        inner.notify_dirty_signal_handler(pid, Priority::from_index(psflg::act_prio(state) as u8));
+        let priority = Priority::from_index(psflg::act_prio(state) as u8);
+        inner.notify_dirty_signal_handler(pid, state, Some(priority));
         rq.lock();
     }
     crate::msacc::erts_msacc_set_state(MsaccState::Other);
@@ -12600,10 +12536,9 @@ fn sched_out_proc<T: Task>(
     p.unlock_schedule_out(cell);
     if Inner::<T>::need_dirty_sig_handling(state) {
         rq.unlock();
-        esdp.run_queue.notify_dirty_signal_handler(
-            p.pid(),
-            Priority::from_index(psflg::act_prio(state) as u8),
-        );
+        let priority = Priority::from_index(psflg::act_prio(state) as u8);
+        esdp.run_queue
+            .erts_ensure_dirty_proc_signals_handled(p, state, Some(priority), 0);
         rq.lock();
     }
     // erl_process.c:9770 (ERTS_MSACC_SET_STATE_CACHED(ERTS_MSACC_STATE_OTHER) after the unlock).

@@ -26,7 +26,7 @@ fn reply_heap_allocation_uses_main_lock_and_queue_mode() {
                 let mut storage = None;
                 Message::alloc_message_heap(
                     receiver,
-                    current,
+                    current.map(std::ptr::from_mut),
                     Term::atom(arinsal_term::atoms::SYSTEM),
                     3,
                     |heap| TermBuilder::new(heap).tuple2(Term::NIL, Term::NIL),
@@ -72,7 +72,9 @@ fn off_heap_message_fragment_stays_outside_gc_roots_until_removed() {
     let heap_words = process.heap.total_heap_size_words();
     process.inbox.push_message(envelope()).unwrap();
 
-    assert!(process.inbox.gc_root_snapshot().1.is_empty());
+    let message = process.inbox.entries.peek().unwrap();
+    assert!(message.data.is_some());
+    assert!(!process.heap.owns_term(message.term));
     assert_eq!(process.heap.total_heap_size_words(), heap_words);
     process.collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, &mut [], &mut [], 0);
     let term = process.inbox.entries.peek().unwrap().term;
@@ -91,13 +93,15 @@ fn on_heap_message_is_a_gc_root_in_the_process_heap() {
     process.inbox.push_message(envelope()).unwrap();
 
     // The fetched message keeps its fragment until a collection moves it onto the heap.
-    assert!(process.inbox.gc_root_snapshot().1.is_empty());
     // `data.attached != NULL`: the message is not on the heap yet.
-    assert!(process.inbox.entries.peek().unwrap().data.is_some());
+    let message = process.inbox.entries.peek().unwrap();
+    assert!(message.data.is_some());
+    assert!(!process.heap.owns_term(message.term));
     process.collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, &mut [], &mut [], 0);
-    assert_eq!(process.inbox.gc_root_snapshot().1.len(), 1);
     assert_eq!(process.inbox.entries.len(), 1);
-    assert!(process.inbox.entries.peek().unwrap().data.is_none());
+    let message = process.inbox.entries.peek().unwrap();
+    assert!(message.data.is_none());
+    assert!(process.heap.owns_term(message.term));
     process.collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, &mut [], &mut [], 0);
     let term = process.inbox.entries.peek().unwrap().term;
     process.remove_message();
@@ -207,9 +211,13 @@ fn check_process_code_sees_the_function_of_a_return_trace_frame() {
     for (index, word) in words.into_iter().enumerate() {
         process.heap.stack_set(index, word);
     }
-    assert!(process.references_code(|address| { range.0 <= address && address < range.1 }));
-    assert!(!process.references_code(|address| (0x8000..0x9000).contains(&address)));
-    assert!(!process.references_code(|_| false));
+    assert!(Process::check_code_roots(&mut process.heap, |address| {
+        range.0 <= address && address < range.1
+    }));
+    assert!(!Process::check_code_roots(&mut process.heap, |address| {
+        (0x8000..0x9000).contains(&address)
+    }));
+    assert!(!Process::check_code_roots(&mut process.heap, |_| false));
 }
 
 /// `check_process_code` drops a saved exception trace that names the module and still
@@ -237,23 +245,35 @@ fn check_process_code_clears_ftrace_that_names_the_module() {
     let mut process = Process::new(crate::boot::test_runtime());
     arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
     install(&mut process, 0x4500, 0, &[]);
-    assert!(!process.references_code(|address| address == 0x4500));
+    assert!(!Process::check_code_roots(
+        &mut process.heap,
+        |address| address == 0x4500
+    ));
     assert_eq!(process.heap.abi.exc.freason, 0);
     assert_eq!(process.heap.abi.exc.fvalue, 0);
     assert_eq!(process.heap.abi.ftrace, 0);
 
     install(&mut process, 0, 0x4600, &[]);
-    assert!(!process.references_code(|address| address == 0x4600));
+    assert!(!Process::check_code_roots(
+        &mut process.heap,
+        |address| address == 0x4600
+    ));
     assert_eq!(process.heap.abi.ftrace, 0);
 
     install(&mut process, 0, 0, &[0x4700]);
-    assert!(!process.references_code(|address| address == 0x4700));
+    assert!(!Process::check_code_roots(
+        &mut process.heap,
+        |address| address == 0x4700
+    ));
     assert_eq!(process.heap.abi.ftrace, 0);
 
     // A BIF `ErtsCodeMFA*` in `current` lives in the export table, not the purged module.
     install(&mut process, 0x4500, 0x100, &[0x4501]);
     let other = process.heap.abi.ftrace;
-    assert!(!process.references_code(|address| address == 0x9999));
+    assert!(!Process::check_code_roots(
+        &mut process.heap,
+        |address| address == 0x9999
+    ));
     assert_eq!(process.heap.abi.ftrace, other);
     assert_eq!(
         process.heap.abi.exc.freason,
@@ -264,13 +284,16 @@ fn check_process_code_clears_ftrace_that_names_the_module() {
     process.set_native_pc(Some(0x7000));
     install(&mut process, 0x4500, 0, &[]);
     let live = process.heap.abi.ftrace;
-    assert!(process.references_code(|address| address == 0x7000));
+    assert!(Process::check_code_roots(
+        &mut process.heap,
+        |address| address == 0x7000
+    ));
     assert_eq!(process.heap.abi.ftrace, live);
 
     process.set_native_pc(None);
     process.heap.abi.ftrace = 0;
     process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_ERROR;
-    assert!(!process.references_code(|_| false));
+    assert!(!Process::check_code_roots(&mut process.heap, |_| false));
     assert_eq!(
         process.heap.abi.exc.freason,
         arinsal_beamasm::exc::EXC_ERROR

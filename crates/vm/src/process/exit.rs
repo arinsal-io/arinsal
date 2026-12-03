@@ -123,153 +123,14 @@ impl Process {
         false
     }
 
-    /// `ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS`: hold the literal area while the reason or a
-    /// dirty-running process can access it, enable GC again (it can produce more system
-    /// tasks) and answer the queued system tasks while `reds` lasts. Returns false to yield.
-    // Port of erts/emulator/beam/erl_process.c:14374-14404 (ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS),
-    // OTP-29.1.1.
-    pub(crate) fn exit_clean_sys_tasks(
-        &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
-        reason: Term,
-        block_rla_ref: &mut u32,
-        reds: &mut i32,
-    ) -> bool {
-        if *block_rla_ref == 0 && (!reason.is_immed() || ctx.dirty_running()) {
-            // `erts_block_release_literal_area` uses the current normal scheduler's index.
-            let sched_ix = arinsal_sched::erts_get_scheduler_id() - 1;
-            *block_rla_ref = self.persistent_terms().block_release(sched_ix);
-        }
-        // We enable GC again as it can produce more sys-tasks.
-        self.set_gc_enabled(true);
-        self.exit_cleanup_sys_tasks(ctx, reds)
-    }
-
-    /// `state = erts_atomic32_read_acqb(&p->state); if ((state & ERTS_PSFLG_SYS_TASKS) ||
-    /// p->dirty_sys_tasks) { reds = cleanup_sys_tasks(p, state, reds); if (reds <= 0) goto
-    /// yield; }`. Returns false to yield.
-    // Port of erts/emulator/beam/erl_process.c:14399-14402 and 14487-14490, OTP-29.1.1.
-    fn exit_cleanup_sys_tasks(
-        &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
-        reds: &mut i32,
-    ) -> bool {
-        let state = ctx.proc_state().load(Ordering::Acquire);
-        if state & arinsal_sched::psflg::SYS_TASKS != 0 || !self.dirty_sys_tasks.is_empty() {
-            *reds = crate::signals::cleanup_sys_tasks(self, ctx, state, *reds);
-            if *reds <= 0 {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// `ERTS_CONTINUE_EXIT_FREE`: the last Erlang resources (driver users, registered name),
-    /// then the links and monitors are detached into the trap state, the process leaves the
-    /// process table and becomes FREE, and the `ERTS_PSD_DIST_ENTRY` a distribution process
-    /// held is taken (`trap_state->dep`).
-    // Port of erts/emulator/beam/erl_process.c:14406-14470 (ERTS_CONTINUE_EXIT_FREE),
-    // OTP-29.1.1.
-    pub(crate) fn exit_free(
-        &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
-        trap_state: &mut crate::proc_create::ExitCont,
-    ) {
-        let resources = proc_flags::resources_to_clean(ctx.exit_flags());
-        if resources & proc_flags::DDLL != 0
-            && let Ok(scheduler) = self.runtime.scheduler_arc()
-        {
-            // Port of erts/emulator/beam/erl_process.c:14415-14417
-            // (ERTS_CONTINUE_EXIT_FREE), OTP-29.1.1.
-            crate::ddll::proc_dead(self.runtime, &scheduler, ctx);
-        }
-        // ERTS_CONTINUE_EXIT_FREE releases the registered name before removing the pid from
-        // the process table. The name index is stored on the process-table entry.
-        if ctx.exit_flags().load(Ordering::Acquire) & proc_flags::REG != 0
-            && let Ok(scheduler) = self.runtime.scheduler()
-            && let Some(index) = scheduler.registered_atom_index(ctx.pid())
-        {
-            // Port of erts/emulator/beam/erl_process.c:14424-14426
-            // (`erts_unregister_name` with `THE_NON_VALUE`), OTP-29.1.1.
-            // The registered name is the last Erlang resource released, and only when
-            // p->common.u.alive.reg != NULL.
-            let name = Atom(index);
-            let mut table = self.runtime.reg.write();
-            if matches!(table.fetch(name), Some(crate::register::RegId::Proc(pid)) if pid == ctx.pid())
-            {
-                table.erase(name);
-                scheduler.clear_registered_atom_index(ctx.pid(), index);
-            }
-        }
-        // `trap_state->links = ERTS_P_LINKS(p)` etc.: erts_ptab_delete_element overwrites
-        // the fields, so the trees are detached first.
-        trap_state.links = self.links.drain();
-        trap_state.monitors = self.monitors.drain();
-        trap_state.lt_monitors = self.lt_monitors.drain();
-        ctx.begin_exit(crate::trace::F_SENSITIVE, crate::trace::delete_unalive_refs);
-        trap_state.dep = if self.heap.has_flag(arinsal_term::pflags::F_DISTRIBUTION) {
-            crate::proc_create::raw::erts_psd_set_dist_entry(
-                &mut self.psd,
-                crate::proc_create::raw::ERTS_PSD_DIST_ENTRY,
-                None,
-            )
-        } else {
-            None
-        };
-    }
-
-    /// `ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS_AFTER`: priority-elevation tasks may have arrived
-    /// before FREE closed the queue. Returns false to yield.
-    // Port of erts/emulator/beam/erl_process.c:14480-14490
-    // (ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS_AFTER), OTP-29.1.1.
-    pub(crate) fn exit_clean_sys_tasks_after(
-        &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
-        reds: &mut i32,
-    ) -> bool {
-        self.exit_cleanup_sys_tasks(ctx, reds)
-    }
-
-    /// The rest of `ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS_AFTER` once its sys tasks are done:
-    /// net exits of a distribution process, GC disabled so the reason does not move, and the
-    /// signal queue fetched under MSGQ before the LINKS phase.
-    // Port of erts/emulator/beam/erl_process.c:14492-14538
-    // (ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS_AFTER), OTP-29.1.1.
-    pub(crate) fn exit_net_exits_and_fetch(
-        &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
-        reason: Term,
-        dep: Option<crate::node_tables::DistEntryRef>,
-        dist_state: &mut Term,
-    ) {
-        if let Some(dep) = dep {
-            let runtime = self.runtime;
-            let reason = if reason == Term::atom(arinsal_term::atoms::KILL) {
-                Term::atom(arinsal_term::atoms::KILLED)
-            } else {
-                reason
-            };
-            let _ = crate::dist::erts_do_net_exits(self, runtime, &dep, ctx.pid(), reason);
-        }
-        self.set_gc_enabled(false);
-        // erl_process.c:14520-14532: a process rescheduled in the middle of a fragmented
-        // distributed send finishes it in DIST_SEND, or the receiver keeps an incomplete
-        // fragmented message. The context is the `dsend_continue_trap/1` argument.
-        *dist_state = if self.heap.has_flag(arinsal_term::pflags::F_FRAGMENTED_SEND) {
-            self.saved_arg_reg(0)
-        } else {
-            Term::NIL
-        };
-        crate::proc_create::raw::fetch_exit_signals(self, ctx.process());
-    }
-
     /// `ERTS_CONTINUE_EXIT_LINKS`, `_MONITORS` and `_LT_MONITORS` from the phase in
     /// `trap_state`: each detached tree or list is deleted with `*reds` as the budget.
     /// Returns false to yield, with the phase and its drain kept in `trap_state`.
     // Port of erts/emulator/beam/erl_process.c:14540-14587 (erts_continue_exit_process,
     // ERTS_CONTINUE_EXIT_LINKS .. ERTS_CONTINUE_EXIT_LT_MONITORS), OTP-29.1.1.
     pub(crate) fn exit_links_and_monitors(
-        &mut self,
+        c_p: *mut Process,
+        runtime: &'static Runtime,
         ctx: &mut RunCtx<'_, crate::Process>,
         trap_state: &mut crate::proc_create::ExitCont,
         reds: &mut i32,
@@ -280,7 +141,7 @@ impl Process {
             // erl_monitor_link.c (erts_link_tree_foreach_delete_yielding).
             let dist_links = &mut trap_state.dist_links;
             if !rbt_foreach_delete_yielding(&mut trap_state.links, reds, |link, _| {
-                self.erts_proc_exit_handle_link(ctx, link, reason, dist_links)
+                Self::erts_proc_exit_handle_link(c_p, runtime, ctx, link, reason, dist_links)
             }) {
                 return false;
             }
@@ -291,7 +152,8 @@ impl Process {
             let dist_monitors = &mut trap_state.dist_monitors;
             // erl_monitor_link.c (erts_monitor_tree_foreach_delete_yielding).
             if !rbt_foreach_delete_yielding(&mut trap_state.monitors, reds, |monitor, _| {
-                self.erts_proc_exit_handle_monitor(
+                Self::erts_proc_exit_handle_monitor(
+                    runtime,
                     ctx,
                     monitor,
                     reason,
@@ -308,7 +170,8 @@ impl Process {
         let pend_spawn_monitors = &mut trap_state.pend_spawn_monitors;
         let dist_monitors = &mut trap_state.dist_monitors;
         while let Some(monitor) = trap_state.lt_monitors.next() {
-            *reds -= self.erts_proc_exit_handle_monitor(
+            *reds -= Self::erts_proc_exit_handle_monitor(
+                runtime,
                 ctx,
                 monitor,
                 reason,
@@ -441,8 +304,8 @@ impl Process {
     /// reductions it cost. A pending-spawn origin moves to `pend_spawn_monitors`, a dist
     /// target with a non-immediate reason to `dist_monitors`.
     // Port of erts/emulator/beam/erl_process.c:13798 (erts_proc_exit_handle_monitor), OTP-29.1.1.
-    fn erts_proc_exit_handle_monitor(
-        &mut self,
+    pub(super) fn erts_proc_exit_handle_monitor(
+        runtime: &'static Runtime,
         ctx: &mut RunCtx<'_, crate::Process>,
         monitor: crate::proc_create::ProcessMonitor,
         reason: Term,
@@ -467,7 +330,6 @@ impl Process {
             }
             if kind == node_type::MONITOR_PORT {
                 let reference = half.reference_term();
-                let runtime = self.runtime;
                 crate::port::fire_port_monitor(runtime, ctx, half.other(), reference);
                 return 1;
             }
@@ -475,7 +337,7 @@ impl Process {
             // (erts_dsig_prepare(.., NULL, ..)); any other waits for DIST_MONITORS.
             if half.info().external_origin().is_some() {
                 if reason.is_immed() {
-                    crate::dist::proc_exit_handle_target(self.runtime, ctx.pid(), monitor, reason);
+                    crate::dist::proc_exit_handle_target(runtime, ctx.pid(), monitor, reason);
                 } else {
                     dist_monitors.insert(monitor);
                 }
@@ -496,7 +358,7 @@ impl Process {
                 port_id: Some(port_id),
                 ..
             }) => {
-                crate::port::demonitor_port(self, ctx.pid(), port_id, monitor);
+                crate::port::demonitor_port(runtime, ctx.pid(), port_id, monitor);
             }
             // Port of erts/emulator/beam/erl_process.c:13931-13935
             // (erts_proc_exit_handle_monitor, ERTS_ML_FLG_SPAWN_PENDING) with dist.c:665
@@ -519,7 +381,7 @@ impl Process {
                 } else {
                     1
                 };
-                crate::dist::demonitor_remote(self.runtime, ctx.pid(), monitor);
+                crate::dist::demonitor_remote(runtime, ctx.pid(), monitor);
                 return cost;
             }
             _ => {}
@@ -528,7 +390,7 @@ impl Process {
     }
 
     // Port of erts/emulator/beam/erl_process.c:13829 (erts_proc_exit_handle_monitor), OTP-29.1.1.
-    pub(super) fn erts_proc_exit_resource_monitor(
+    fn erts_proc_exit_resource_monitor(
         ctx: &RunCtx<'_, crate::Process>,
         target: crate::proc_create::ProcessMonitor,
     ) {
@@ -566,7 +428,8 @@ impl Process {
     /// returns the reductions it cost.
     // Port of erts/emulator/beam/erl_process.c:14068 (erts_proc_exit_handle_link), OTP-29.1.1.
     pub(super) fn erts_proc_exit_handle_link(
-        &mut self,
+        c_p: *mut Process,
+        runtime: &'static Runtime,
         ctx: &mut RunCtx<'_, crate::Process>,
         node: crate::monitor_link::Link,
         reason: Term,
@@ -579,7 +442,7 @@ impl Process {
             {
                 dist_links.insert(node);
             } else {
-                crate::dist::proc_exit_handle_link(self.runtime, ctx.pid(), node, reason);
+                crate::dist::proc_exit_handle_link(runtime, ctx.pid(), node, reason);
             }
             return 1;
         }
@@ -587,17 +450,12 @@ impl Process {
             return 1;
         }
         if node.view().kind() == crate::monitor_link::node_type::LINK_PORT {
-            let runtime = self.runtime;
             crate::port::owner_exit(runtime, ctx.pid(), reason, &[node.view().other()]);
             return 1;
         }
         let pid = Pid::from_internal(node.view().other());
         let from = Term::from(ctx.pid());
-        let token = if crate::seq_trace::has_token(self) {
-            crate::seq_trace::on_exit_signal(self, pid, reason)
-        } else {
-            Term::NIL
-        };
+        let token = crate::proc_create::raw::exit_seq_trace(c_p, pid, reason);
         let signal = Message::link_exit_signal(from, from, reason, None, token);
         ctx.proc_queue_signal(pid, signal);
         drop(node);

@@ -945,15 +945,16 @@ pub(crate) extern "C" fn erts_internal_process_display_2(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
     let [target, display] = crate::bif_table::bif_args::<2>(reg);
-    let result = crate::natives::bif::with_sched(process, reg, |_vm, process, ctx| {
-        crate::natives::proc::process_display_call("erts_internal", process, ctx, target, display)
-    })
-    .flatten();
-    bif_ret(c_p, i, result)
+    bif_ret(
+        c_p,
+        i,
+        Ok(crate::natives::proc::process_display_call(
+            c_p.cast(),
+            target,
+            display,
+        )),
+    )
 }
 
 /// `erts_internal:system_check/1`.

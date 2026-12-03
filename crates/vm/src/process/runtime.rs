@@ -6,7 +6,6 @@ pub(crate) struct Runtime {
     pub(crate) cpu_topology: crate::natives::erl_cpu_topology::CpuTopologyState,
     /// The node's code indexes and their code tables.
     pub(crate) code: Arc<crate::code_ix::CodeIndexes>,
-    pub(crate) dirty_signal_handlers: Mutex<std::collections::HashSet<Pid>>,
     /// The system process `erts_literal_area_collector`.
     pub(crate) literal_collector: OnceLock<arinsal_sched::ProcRef<Process>>,
     /// The system process `erts_code_purger`.

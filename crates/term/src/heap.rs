@@ -3418,6 +3418,26 @@ impl VecHeap {
             })
             .collect()
     }
+
+    /// Move the loader's staging heap into one `ErtsLiteralArea`, relocating its table entries.
+    // Port of erts/emulator/beam/beam_file.c (beamfile_move_literals), OTP-29.1.1.
+    pub fn move_literals<'a>(
+        mut self,
+        roots: impl Iterator<Item = &'a mut Term>,
+    ) -> Option<crate::ErtsLiteralArea> {
+        assert!(!self.is_literal_area());
+        assert_eq!(self.wrt_bins, 0);
+        let mut fragments = self.chunks.iter().map(|chunk| match chunk {
+            HeapChunk::Ordinary(words) => (words.as_ptr() as usize, words.len()),
+            HeapChunk::Literal(_) => unreachable!("loader fragments use ordinary heap storage"),
+        });
+        crate::gc::move_literals(
+            self.total_used,
+            &mut fragments,
+            &mut self.off_heap_first,
+            roots,
+        )
+    }
 }
 
 impl Default for VecHeap {
@@ -3753,6 +3773,21 @@ impl LiteralArea {
     /// Address ranges used by the literal-reference collector's pointer checks.
     pub fn pointer_ranges(&self) -> Vec<(usize, usize)> {
         self.heap.pointer_ranges()
+    }
+
+    /// Finish an area built with a single, pre-sized allocation.
+    // Port of erts/emulator/beam/erl_bif_persistent.c (persistent_term_put), OTP-29.1.1.
+    pub fn finish(mut self) -> crate::ErtsLiteralArea {
+        assert_eq!(self.heap.chunks.len(), 1);
+        assert_eq!(self.heap.wrt_bins, 0);
+        let Some(HeapChunk::Literal(chunk)) = self.heap.chunks.pop() else {
+            unreachable!("literal allocation has a literal-area header");
+        };
+        crate::ErtsLiteralArea::from_chunk(
+            chunk,
+            self.heap.total_used,
+            std::mem::take(&mut self.heap.off_heap_first),
+        )
     }
 }
 impl Default for LiteralArea {

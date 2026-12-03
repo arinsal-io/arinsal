@@ -767,12 +767,14 @@ pub(crate) extern "C" fn erts_internal_is_process_executing_dirty_1(
 
 /// Whether the target is currently running on a dirty scheduler.
 // Port of erts/emulator/beam/erl_process.c:9216 (erts_internal_is_process_executing_dirty_1), OTP-29.1.1.
-fn is_process_executing_dirty(process: &Process, pid: Term) -> Result<Term, VmError> {
+fn is_process_executing_dirty(process: &mut Process, pid: Term) -> Result<Term, VmError> {
     let Some(pid) = Pid::from_term(pid) else {
         return Err(badarg());
     };
-    let runtime = process.runtime;
-    let dirty = runtime.scheduler()?.is_executing_dirty(pid);
+    let dirty = arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
+        arinsal_sched::erts_internal_is_process_executing_dirty_1(esdp, pid)
+    })
+    .expect("dirty execution query runs on a scheduler");
     Ok(Term::atom(if dirty { atoms::TRUE } else { atoms::FALSE }))
 }
 
@@ -798,15 +800,15 @@ pub(crate) extern "C" fn erts_internal_request_system_task_3(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
     let [target, priority, operation] = crate::bif_table::bif_args::<3>(reg);
-    let args = [target, priority, operation];
-    let result = with_sched(process, reg, |_, process, ctx| {
-        request_system_task(process, ctx, &args)
-    });
-    bif_ret(c_p, i, result.and_then(|r| r))
+    let requester = crate::proc_create::raw::bif_process_fields(c_p)
+        .pid()
+        .into();
+    bif_ret(
+        c_p,
+        i,
+        request_system_task(c_p.cast(), requester, target, priority, operation),
+    )
 }
 
 /// `erts_internal:request_system_task/4`.
@@ -816,43 +818,43 @@ pub(crate) extern "C" fn erts_internal_request_system_task_4(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
     let [requester, target, priority, operation] = crate::bif_table::bif_args::<4>(reg);
-    let args = [requester, target, priority, operation];
-    let result = with_sched(process, reg, |_, process, ctx| {
-        request_system_task(process, ctx, &args)
-    });
-    bif_ret(c_p, i, result.and_then(|r| r))
+    bif_ret(
+        c_p,
+        i,
+        request_system_task(c_p.cast(), requester, target, priority, operation),
+    )
 }
 
-/// Build one `ErtsProcSysTask` from the request and queue it; its result goes to `requester`.
+/// Queue one `ErtsProcSysTask` request and send its result to `requester`.
 // Port of erts/emulator/beam/erl_process.c:11309 (request_system_task), OTP-29.1.1.
 fn request_system_task(
-    process: &mut Process,
-    ctx: &mut arinsal_sched::RunCtx<'_, crate::Process>,
-    args: &[Term],
+    c_p: *mut Process,
+    requester: Term,
+    target: Term,
+    priority: Term,
+    operation: Term,
 ) -> Result<Term, VmError> {
-    let (requester, target, priority_req, operation) = if args.len() == 3 {
-        (ctx.pid(), args[0], args[1], args[2])
-    } else {
-        let requester = Pid::from_term(args[0]).ok_or_else(badarg)?;
-        (requester, args[1], args[2], args[3])
-    };
-    let Some(target_pid) = Pid::from_term(target) else {
+    let process = crate::proc_create::raw::bif_process_fields(c_p.cast());
+    let target_pid = Pid::from_term(target);
+    if target_pid.is_none()
+        && !crate::dist::ctl_external_pid(target)
+            .is_some_and(|node| node == arinsal_term::this_node().0)
+    {
         return Err(badarg());
-    };
-    let alive = crate::natives::proc::live(process, target_pid)?;
-    let (prio, priority) = match priority_req.as_atom() {
-        Some(atoms::MAX) => (Priority::Max, priority_req),
-        Some(atoms::HIGH) => (Priority::High, priority_req),
-        Some(atoms::NORMAL) => (Priority::Normal, priority_req),
-        Some(atoms::LOW) => (Priority::Low, priority_req),
-        Some(atoms::INHERIT) if args.len() == 3 => {
-            let prio = crate::natives::proc::user_priority(process);
-            (prio, crate::signals::priority_atom(prio))
+    }
+    let priority = match priority.as_atom() {
+        Some(atoms::INHERIT) => {
+            arinsal_sched::Priority::from_index(arinsal_sched::psflg::usr_prio(
+                process
+                    .proc_state()
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ) as u8)
         }
+        Some(atoms::MAX) => arinsal_sched::Priority::Max,
+        Some(atoms::HIGH) => arinsal_sched::Priority::High,
+        Some(atoms::NORMAL) => arinsal_sched::Priority::Normal,
+        Some(atoms::LOW) => arinsal_sched::Priority::Low,
         _ => return Err(badarg()),
     };
     let Some((arity, [req_type, req_id, arg0, arg1])) =
@@ -863,17 +865,13 @@ fn request_system_task(
     if !(2..=2 + arinsal_sched::ERTS_MAX_PROC_SYS_TASK_ARGS).contains(&arity) {
         return Err(badarg());
     }
-    let arg = [
-        if arity >= 3 { arg0 } else { Term::NON_VALUE },
-        if arity >= 4 { arg1 } else { Term::NON_VALUE },
-    ];
-    let ty = match req_type.as_atom() {
-        Some(atoms::GARBAGE_COLLECT) => match arg[0].as_atom() {
-            Some(atoms::MINOR) => crate::signals::RemoteOp::Collect { major: false },
-            Some(atoms::MAJOR) => crate::signals::RemoteOp::Collect { major: true },
+    let op = match req_type.as_atom() {
+        Some(atoms::GARBAGE_COLLECT) => match arg0.as_atom() {
+            Some(atoms::MAJOR) => crate::signals::RemoteOp::CollectMajor,
+            Some(atoms::MINOR) => crate::signals::RemoteOp::CollectMinor,
             _ => return Err(badarg()),
         },
-        Some(atoms::CHECK_PROCESS_CODE) if arg[0].as_atom().is_some() => {
+        Some(atoms::CHECK_PROCESS_CODE) if arg0.as_atom().is_some() => {
             crate::signals::RemoteOp::CheckProcessCode
         }
         Some(_) if req_type == crate::atom_cache::put("system_task_test") => {
@@ -881,6 +879,19 @@ fn request_system_task(
         }
         _ => return Err(badarg()),
     };
-    let st = arinsal_sched::SysTask::new(ty, priority, requester.into(), req_type, req_id, arg);
-    crate::signals::request_system_task(process, ctx, st, alive, target_pid, prio, operation)
+    let arg = [
+        if arity >= 3 { arg0 } else { Term::NON_VALUE },
+        if arity == 4 { arg1 } else { Term::NON_VALUE },
+    ];
+    let task = arinsal_sched::SysTask::new(
+        op,
+        crate::natives::proc::priority_term(priority),
+        requester,
+        req_type,
+        req_id,
+        arg,
+    );
+    Ok(crate::signals::submit_sys_task(
+        c_p, target_pid, priority, task, operation,
+    ))
 }

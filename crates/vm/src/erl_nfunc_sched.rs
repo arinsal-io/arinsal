@@ -171,8 +171,11 @@ pub(crate) fn erts_setup_nfunc_rootset(wrapper: Option<&mut NativeFuncBox>) -> O
 }
 
 /// Port of erts/emulator/beam/erl_nfunc_sched.h (erts_check_nfunc_in_area), OTP-29.1.1.
-pub(crate) fn erts_check_nfunc_in_area(p: &mut Process, in_area: impl Fn(usize) -> bool) -> bool {
-    let Some(nep) = get_nfunc_trap_wrapper(&mut p.psd) else {
+pub(crate) fn erts_check_nfunc_in_area(
+    psd: &AtomicPtr<ErtsPSD>,
+    in_area: impl Fn(usize) -> bool,
+) -> bool {
+    let Some(nep) = nfunc_trap_wrapper(psd) else {
         return false;
     };
     let nep = nep.get();

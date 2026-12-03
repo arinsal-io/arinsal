@@ -598,7 +598,7 @@ fn demonitor(
         // ERTS_MON_TYPE_PORT: `erts_port_demonitor`; ERTS_MON_TYPE_DIST_PORT: released.
         OriginDemonitor::Port(port_id, origin) => {
             if let (Some(port_id), Some(origin)) = (port_id, origin) {
-                crate::port::demonitor_port(process, me, port_id, origin);
+                crate::port::demonitor_port(process.runtime, me, port_id, origin);
             }
             true
         }
@@ -947,18 +947,14 @@ fn process_flag(
         let options = tuple.get(1).expect("2-tuple");
         return crate::node_tables::erts_monitor_nodes(process, value, options);
     }
-    // process_flag_aux: `c_p->fvalue = am_none` for save_calls, else `am_badopt`.
-    if flag == Term::atom(atoms::SAVE_CALLS) {
-        let old = crate::natives::proc::save_calls_flag(process, value);
-        if old == Term::atom(atoms::BADARG) {
-            return Ok(erts_bif_prep_error(
-                process,
-                arinsal_term::exc::EXC_BADARG | arinsal_term::exc::EXF_HAS_EXT_INFO,
-            ));
-        }
-        return Ok(old);
+    let old = crate::natives::proc::process_flag_aux(process, None, flag, value);
+    if old == Term::atom(atoms::BADARG) {
+        return Ok(erts_bif_prep_error(
+            process,
+            arinsal_term::exc::EXC_BADARG | arinsal_term::exc::EXF_HAS_EXT_INFO,
+        ));
     }
-    Ok(badarg_ext(process, Term::atom(atoms::BADOPT)))
+    Ok(old)
 }
 
 /// `CONTEXT_REDS`.
@@ -3229,9 +3225,12 @@ pub(crate) extern "C" fn erts_internal_process_flag_3(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    bif_sched::<3>(c_p, reg, i, |_vm, process, ctx, [target, name, value]| {
-        crate::natives::proc::process_flag_3(process, ctx, target, name, value)
-    })
+    let [target, name, value] = crate::bif_table::bif_args::<3>(reg);
+    bif_ret(
+        c_p,
+        i,
+        crate::natives::proc::process_flag_3(c_p.cast(), target, name, value),
+    )
 }
 
 /// `erts_internal:group_leader/3`.

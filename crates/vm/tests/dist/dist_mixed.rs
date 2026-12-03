@@ -1522,3 +1522,43 @@ fn dist_mixed_received_binaries_reference_payload_like_otp() {
     let expected = run(&erl_node);
     assert_eq!(run(&arinsal_node), expected);
 }
+
+#[test]
+fn dist_mixed_queued_payloads_decode_after_disconnect() {
+    let _serial = serial_test();
+    let (_erl, node, cookie, host) = start_erl();
+    let expression = r#"
+        N = @N@,
+        Self = self(),
+        Pid = spawn_opt(fun() ->
+            Self ! ready,
+            Small = receive {small, V} -> V after 10000 -> timeout end,
+            Large = receive {large, B} -> {byte_size(B), binary:last(B)}
+                    after 10000 -> timeout end,
+            Self ! {decoded, Small, Large}
+        end, [{message_queue_data, off_heap}]),
+        receive ready -> ok after 10000 -> error(receiver_not_ready) end,
+        true = erlang:suspend_process(Pid),
+        true = register(distref_receiver, Pid),
+        To = {distref_receiver, node()},
+        ok = erpc:call(N, erlang, send, [To, {small, 7}, []]),
+        Large = binary:copy(<<8>>, 262144),
+        ok = erpc:call(N, erlang, send, [To, {large, Large}, []]),
+        true = net_kernel:disconnect(N),
+        true = erlang:resume_process(Pid),
+        receive {decoded, 7, {262144, 8}} ->
+            io:format("DIST_MIXED_OK queued_payloads_after_disconnect~n");
+            Other -> error({unexpected_payloads, Other})
+        after 10000 -> error(receiver_timeout)
+        end"#
+        .replace("@N@", &node_literal(&node));
+    let outcome = |output: String| {
+        output
+            .lines()
+            .find(|line| line.starts_with("DIST_MIXED_OK"))
+            .unwrap_or_else(|| panic!("{output}"))
+            .to_owned()
+    };
+    let expected = outcome(otp_eval(&cookie, &expression));
+    assert_eq!(outcome(arinsal_eval(&cookie, &host, &expression)), expected);
+}

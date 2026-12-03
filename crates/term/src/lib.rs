@@ -78,9 +78,8 @@ pub use fun::{
     beam_unloaded_fun, export_get_or_make_stub, export_lambda, set_fun_dispatch_fragments,
 };
 pub use gc::{
-    FragmentAlloc, FragmentIndex, GcRootRange, GcRootSet, GcStats, MaxHeapCollectionCheck,
-    erts_next_heap_size, gc_cost, heap_sizes, normalize_heap_minimum, set_gc_clock_for_long_gc,
-    spawned_heap_words,
+    FragmentAlloc, GcRootRange, GcRootSet, GcStats, MaxHeapCollectionCheck, erts_next_heap_size,
+    gc_cost, heap_sizes, normalize_heap_minimum, set_gc_clock_for_long_gc, spawned_heap_words,
 };
 pub use global_literals::{
     GlobalLiteralBuild, global_dflags_record, global_empty_tuple, global_erl_file_suffix,
@@ -117,7 +116,8 @@ pub use index_table::{
 };
 pub use internal_hash::{immediate_internal_hash, internal_hash, internal_salted_hash};
 pub use literal::{
-    LiteralAreas, clear_copy_literal_areas, copy_literal_areas, publish_copy_literal_areas,
+    ErtsLiteralArea, LiteralAreas, clear_copy_literal_area, copy_literal_areas,
+    publish_copy_literal_area,
 };
 pub use literal_decode::decode_literal;
 pub use magic::{magic_handle, magic_handle_owner};

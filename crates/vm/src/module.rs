@@ -136,7 +136,7 @@ impl Module {
         &self,
         saved_old: Option<ModuleInstance>,
         code_ix: usize,
-    ) -> Option<std::sync::Arc<arinsal_term::VecHeap>> {
+    ) -> Option<std::sync::Arc<arinsal_term::ErtsLiteralArea>> {
         let literals = self.old().and_then(|old| raw::purge(old, code_ix));
         self.old
             .copy_from(&saved_old.unwrap_or_else(ModuleInstance::empty));

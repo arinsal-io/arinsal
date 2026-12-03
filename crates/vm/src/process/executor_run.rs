@@ -30,14 +30,11 @@ pub(super) fn erts_execute_dirty_system_task(c_p: &mut CP<'_>, esdp: &ErtsSchedu
         esdp.scheduler_type(),
         arinsal_sched::SchedulerType::DirtyCpu
     );
-    esdp.with_ctx(c_p, |c_p, ctx| {
-        debug_assert_ne!(
-            ctx.proc_state().load(Ordering::Relaxed) & psflg::DIRTY_RUNNING_SYS,
-            0
-        );
-        // erl_process.c:11127-11139 orders literal copying before hibernate, major and minor GC.
-        crate::signals::execute_dirty_sys_tasks(c_p, ctx);
-    });
+    debug_assert_ne!(
+        c_p.process().proc_state().load(Ordering::Relaxed) & psflg::DIRTY_RUNNING_SYS,
+        0
+    );
+    crate::signals::execute_dirty_sys_tasks(c_p.as_ptr(), esdp);
 }
 
 /// Prepare the native call on the scheduler's dirty shadow while the real process holds MAIN.
@@ -113,7 +110,7 @@ pub(super) fn schedule_in_running_sys(
             && raw::process_flags(c_p) & arinsal_term::pflags::F_DELAY_GC == 0
             && raw::signal_flags(c_p.as_ptr()) & crate::receive::FS_FLUSHING_SIGS == 0
         {
-            *reds -= crate::signals::execute_sys_tasks(c_p, ctx, *reds);
+            *reds -= crate::signals::execute_sys_tasks(c_p.as_ptr(), ctx.esdp(), state, *reds);
         }
         // `if (reds <= 0 || (state & ERTS_PSFLGS_DIRTY_WORK)) goto sched_out_proc;`
         if *reds <= 0 || ctx.proc_state().load(Ordering::Acquire) & psflg::DIRTY_WORK != 0 {

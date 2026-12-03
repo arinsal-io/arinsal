@@ -7,7 +7,7 @@ use arinsal_term::message::NODE_HEADER_BYTES;
 use std::mem::{MaybeUninit, size_of};
 use std::ptr::NonNull;
 
-const OREF_WORDS: usize = 3;
+pub(super) const OREF_WORDS: usize = 3;
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:212 (ErtsProcSigRPC), OTP-29.1.1.
 #[repr(C)]
@@ -50,7 +50,24 @@ impl ProcSigRpc {
         Self(block)
     }
 
-    pub(super) fn set_reference(&mut self, reference: Term) {
+    // Port of erl_proc_sig_queue.c (erts_proc_sig_send_rpc_request_prio), OTP-29.1.1.
+    pub(super) fn prepare_reply(&mut self, c_p: *mut Process) -> Term {
+        // SAFETY: the RPC sender holds MAIN and the heap borrow ends before setting SAVE.
+        unsafe {
+            let words =
+                arinsal_sched::unique::ordinary_ref_words(arinsal_sched::unique::next_ref_id());
+            let reference = Term::local_ref(
+                &mut arinsal_term::ProcessHeapHandle(&mut (*c_p).heap),
+                words,
+            );
+            self.set_reference(reference);
+            crate::proc_create::raw::fetch_signals(c_p);
+            (*c_p).msgq_set_save_end();
+            reference
+        }
+    }
+
+    fn set_reference(&mut self, reference: Term) {
         // SAFETY: the sender owns both the new ordinary reference and the unpublished block.
         unsafe {
             let rpc = self.0.as_mut();
@@ -90,13 +107,12 @@ impl ProcSigRpc {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:3585 (handle_rpc), OTP-29.1.1.
     pub(super) fn run(
         &mut self,
-        process: &mut Process,
-        ctx: &mut RunCtx<'_, Process>,
+        c_p: *mut Process,
         reds: &mut i32,
         bp: &mut Option<arinsal_term::message::MessageHeapBlock>,
     ) -> Term {
         let func = self.fields().func;
-        func(process, ctx, self.take_arg(), Some(reds), Some(bp))
+        func(c_p, self.take_arg(), Some(reds), Some(bp))
     }
 
     pub(super) fn requester(&self) -> Option<Pid> {
@@ -122,6 +138,11 @@ impl Drop for ProcSigRpc {
         unsafe { self.0.as_ptr().drop_in_place() };
         erts_free(ErtsAlcType::SIG_DATA, self.0.cast());
     }
+}
+
+pub(super) fn restore_rpc_save(c_p: *mut Process) {
+    // SAFETY: the caller holds MAIN and the failed RPC was not queued.
+    unsafe { (*c_p).msgq_set_save_first() };
 }
 
 /// Handle incoming signals for a dirty process with the signal handler's reductions.
@@ -160,7 +181,6 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
     reds: &mut i32,
     exit: &mut crate::proc_create::ExitCont,
 ) -> bool {
-    use crate::monitor_link::node_type;
     use arinsal_term::atoms::NOPROC;
 
     // SAFETY: the exit continuation holds MAIN. Each field projection ends before a callback
@@ -222,7 +242,15 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                 sigtag::OP_LINK if sigtag::is_host(tag) => {
                     let link =
                         crate::monitor_link::Link::from_signal_header(signal.into_raw().cast());
-                    (*c_p).erts_proc_exit_handle_link(ctx, link, noproc, &mut exit.dist_links);
+                    // erl_proc_sig_queue.c:7364 uses a local exit context with am_noproc.
+                    Process::erts_proc_exit_handle_link(
+                        c_p,
+                        runtime,
+                        ctx,
+                        link,
+                        noproc,
+                        &mut Default::default(),
+                    );
                     continue;
                 }
                 // The in-flight unlink node becomes the acknowledgement, or is freed as-is.
@@ -254,37 +282,26 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
             match signal.into_value().payload {
                 Signal::Monitor { half } => {
                     // The exit callback runs with noproc as its reason (erl_proc_sig_queue.c:7351).
+                    Process::erts_proc_exit_handle_monitor(
+                        runtime,
+                        ctx,
+                        half,
+                        noproc,
+                        &mut Default::default(),
+                        &mut Default::default(),
+                    );
                     cnt += 4;
-                    let monitor = half.view();
-                    match monitor.kind() {
-                        node_type::MONITOR_RESOURCE => {
-                            Process::erts_proc_exit_resource_monitor(ctx, half)
-                        }
-                        node_type::MONITOR_SUSPEND => crate::suspend::send_suspend_down(ctx, half),
-                        node_type::MONITOR_PORT => crate::port::fire_port_monitor(
-                            runtime,
-                            ctx,
-                            monitor.other(),
-                            monitor.reference_term(),
-                        ),
-                        _ if monitor.info().external_origin().is_some() => {
-                            crate::dist::proc_exit_handle_target(runtime, ctx.pid(), half, noproc);
-                        }
-                        _ => {
-                            let origin = Pid::from_internal(monitor.other());
-                            let _ = ctx.signal(
-                                origin,
-                                Signal::MonitorDownHalf {
-                                    half,
-                                    reason: noproc,
-                                },
-                            );
-                        }
-                    }
                 }
                 Signal::DistLink(shared) => {
                     if let Some(link) = crate::dist::DistLinkHalf::take(&shared) {
-                        crate::dist::proc_exit_handle_link(runtime, ctx.pid(), link, noproc);
+                        Process::erts_proc_exit_handle_link(
+                            c_p,
+                            runtime,
+                            ctx,
+                            link,
+                            noproc,
+                            &mut Default::default(),
+                        );
                     }
                 }
                 Signal::DistUnlink(op) => crate::dist::reply_dist_unlink_ack(runtime, &op),
@@ -298,7 +315,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     crate::signals::handle_group_leader(&mut *c_p, ctx, request);
                 }
                 Signal::Rpc(request) => {
-                    cnt += (*c_p).handle_rpc(ctx, request, cnt, limit, &mut yield_);
+                    cnt += handle_rpc(c_p, request, cnt, limit, &mut yield_);
                 }
                 Signal::IsAlive { requester, id } => {
                     crate::signals::alive_response(ctx, requester, id, false);
@@ -839,15 +856,15 @@ pub(crate) unsafe fn handle_cont_signals(
                 }
                 _ => {
                     let event = sig_cont(c_p).remove_nm_sig(signal, None).into_value();
-                    arinsal_sched::erts_get_scheduler_data(|esdp| {
-                        esdp.with_c_p(&probe, c_p, |c_p, ctx| match event.payload {
-                            Signal::Rpc(rpc) => {
-                                (*c_p).handle_rpc(ctx, rpc, cnt, limit, &mut yield_)
-                            }
-                            payload => (*c_p).handle_signal(ctx, payload, next, tracing.is_some()),
+                    match event.payload {
+                        Signal::Rpc(rpc) => handle_rpc(c_p, rpc, cnt, limit, &mut yield_),
+                        payload => arinsal_sched::erts_get_scheduler_data(|esdp| {
+                            esdp.with_c_p(&probe, c_p, |c_p, ctx| {
+                                (*c_p).handle_signal(ctx, payload, next, tracing.is_some())
+                            })
                         })
-                    })
-                    .expect("signal handling runs on a scheduler")
+                        .expect("signal handling runs on a scheduler"),
+                    }
                 }
             };
             cnt += cost + 1;

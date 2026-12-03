@@ -6,13 +6,6 @@ mod raw;
 
 pub(crate) use self::raw::MESSAGE_TERM_OFFSET;
 
-/// Which part of a queued message a collection root stands for.
-#[derive(Clone, Copy)]
-pub(crate) struct RootSlot {
-    entry: usize,
-    token: bool,
-}
-
 /// The message queue (the inner queue of erts `ErtsSignalPrivQueues`): message nodes in
 /// arrival order, each owning its data when that is not on the process heap.
 ///
@@ -214,62 +207,6 @@ impl MessageQueue {
             .fold(external, usize::saturating_add)
     }
 
-    /// Obtain and later rewrite only the mailbox entries scanned by process GC: the message
-    /// terms that live on the heap and, like erts' `ERL_MESSAGE_TOKEN` roots, the copies of
-    /// sequential trace tokens that live there.
-    pub(crate) fn gc_root_snapshot(&self) -> (Vec<RootSlot>, Vec<Term>) {
-        let mut roots = Vec::new();
-        let slots = self.gc_root_slots();
-        // The slots are in queue order, one walk reaches them all.
-        let mut entries = self.entries.iter().enumerate().peekable();
-        for slot in &slots {
-            while entries.next_if(|(index, _)| *index < slot.entry).is_some() {}
-            let &(_, entry) = entries.peek().expect("root index");
-            roots.push(if slot.token { entry.token } else { entry.term });
-        }
-        (slots, roots)
-    }
-
-    /// Describe only message terms that already live on the process heap.
-    fn gc_root_slots(&self) -> Vec<RootSlot> {
-        let mut slots = Vec::new();
-        for (index, entry) in self.entries.iter().enumerate() {
-            let on_heap = entry.data.is_none();
-            if !on_heap {
-                continue;
-            }
-            if entry.term.is_pointer() {
-                slots.push(RootSlot {
-                    entry: index,
-                    token: false,
-                });
-            }
-            if entry.token.is_pointer() {
-                slots.push(RootSlot {
-                    entry: index,
-                    token: true,
-                });
-            }
-        }
-        slots
-    }
-
-    /// Rewrite mailbox terms after an operation that explicitly snapshots and transforms them.
-    pub(crate) fn update_gc_roots(&mut self, slots: &[RootSlot], roots: &[Term]) {
-        // The slots are in queue order, one walk reaches them all.
-        let mut entries = self.entries.iter_mut().enumerate().peekable();
-        for (slot, &term) in slots.iter().zip(roots) {
-            while entries.next_if(|(index, _)| *index < slot.entry).is_some() {}
-            let (_, entry) = entries.peek_mut().expect("root index");
-            if slot.token {
-                entry.token = term;
-            } else {
-                entry.term = term;
-            }
-        }
-    }
-
-    /// Whether a message's data refers to the retiring `area`.
     /// Size and copy the retiring literals in one queued message. Their copies stay in
     /// the message's fragment chain, including when the process runs on a dirty scheduler.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:8128 (handle_cla), OTP-29.1.1.

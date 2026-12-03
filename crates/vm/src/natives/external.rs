@@ -816,12 +816,12 @@ pub(crate) extern "C" fn erts_debug_dist_ext_to_term_2(
     if bytes.is_empty() {
         return bif_badarg(c_p);
     }
-    let mut ede = ErtsDistExternal {
+    let mut ede: ErtsDistExternal = ErtsDistExternal {
         data: ErtsDistExternalData::input(bytes.into()),
         flags: ERTS_DIST_EXT_ATOM_TRANS_TAB,
         connection_id: 0,
         heap_size: -1,
-        dep: atoms::NONAME,
+        dep: None,
         attab: attab.into_boxed_slice(),
         validation: None,
     };

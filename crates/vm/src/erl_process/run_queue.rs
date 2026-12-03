@@ -48,16 +48,15 @@ impl<T: Task> std::ops::Deref for ProcQueues<T> {
 }
 
 impl<T: Task> ProcQueues<T> {
-    /// `no_empty_run_queues`: the global count of a normal run queue, `None` for a dirty one.
+    /// Initialize the lists and balance state of `ErtsRunQueue`.
     pub(crate) fn new(
-        no_empty_run_queues: Option<std::sync::Arc<crate::balance::NoEmptyRunQueues>>,
         scheduler: &'static crate::SchedulerSlot<T>,
         ix: usize,
         utilization_balancing: bool,
     ) -> Self {
         Self {
-            lists: raw::RqMutex::new(raw::Lists::new(no_empty_run_queues.is_none())),
-            info: crate::balance::RunQueueBalance::new(no_empty_run_queues, utilization_balancing),
+            lists: raw::RqMutex::new(raw::Lists::new(crate::balance::runq_ix_is_dirty(ix))),
+            info: crate::balance::RunQueueBalance::new(utilization_balancing),
             scheduler,
             ix,
             sleepers: Default::default(),
@@ -166,7 +165,7 @@ impl<T: Task> LockedRunQueue<'_, T> {
     // Port of erts/emulator/beam/erl_process.c:3957 (enqueue_process), OTP-29.1.1.
     #[inline]
     pub(crate) fn enqueue_process(&mut self, prio: usize, p: ProcPtr<T>) {
-        self.owner.info.add_len(prio, 1);
+        self.owner.add_len(prio, 1);
         self.lists.enqueue_process(prio, p);
     }
 
@@ -226,7 +225,7 @@ impl<T: Task> LockedRunQueue<'_, T> {
     pub(crate) fn append_chain(&mut self, chain: raw::ProcessChain<T>) {
         for (prio, count) in chain.counts().iter().copied().enumerate() {
             if count != 0 {
-                self.owner.info.add_len(prio, count as i32);
+                self.owner.add_len(prio, count as i32);
             }
         }
         self.lists.append_chain(chain);
@@ -236,9 +235,9 @@ impl<T: Task> LockedRunQueue<'_, T> {
     // Port of erts/emulator/beam/erl_port_task.c:941-961 (enqueue_port), OTP-29.1.1.
     pub(crate) fn enqueue_port(&mut self, port: PortPtr) {
         self.lists.enqueue_port(port);
-        self.owner.info.add_len(crate::balance::PORT_PRIO_LEVEL, 1);
+        self.owner.add_len(crate::balance::PORT_PRIO_LEVEL, 1);
         if self.owner.info.flags.load(Ordering::Relaxed) & crate::balance::FLG_HALTING != 0 {
-            self.owner.info.non_empty_runq();
+            self.owner.non_empty_runq();
         }
     }
 
@@ -251,7 +250,7 @@ impl<T: Task> LockedRunQueue<'_, T> {
     pub(crate) fn schedule_misc_op(&mut self, op: Box<raw::MiscOp>) {
         self.lists.enqueue_misc_op(op);
         self.owner.info.set_rq_flag(crate::balance::FLG_MISC_OP);
-        self.owner.info.non_empty_runq();
+        self.owner.non_empty_runq();
     }
 
     pub(crate) fn detach_misc_ops(&mut self, max: usize) -> Option<Box<raw::MiscOp>> {

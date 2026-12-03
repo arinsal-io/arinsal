@@ -94,8 +94,8 @@ run(9) ->
     R1 = make_ref(),
     ok = erts_internal:request_system_task(self(), normal, {garbage_collect, R1, major}),
     Gc = receive {garbage_collect, R1, V1} -> V1 after 2000 -> timeout end,
-    R2 = make_ref(),
-    ok = erts_internal:request_system_task(self(), max, {system_task_test, R2}),
+    R2 = {make_ref(), [binary:copy(<<42>>, 256)]},
+    ok = erts_internal:request_system_task(self(), max, {system_task_test, R2, {unused, R2}}),
     Test = receive {system_task_test, R2, V2} -> V2 after 2000 -> timeout end,
     R3 = make_ref(),
     ok = erts_internal:request_system_task(self(), low, {check_process_code, R3, lists}),
@@ -198,7 +198,7 @@ fn missing_bifs_match_otp_29() {
 }
 
 #[test]
-fn request_system_task_3_4_matches_otp_29() {
+fn request_sys_task_3_4_matches_otp_29() {
     let Ok(reference) = RefErl::start() else {
         eprintln!("erl unavailable; skipping request_system_task differential test");
         return;

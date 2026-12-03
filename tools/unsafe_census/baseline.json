@@ -29,14 +29,14 @@
     "nif-tty": 64,
     "nif-zlib": 79,
     "packet": 0,
-    "pterm": 44,
+    "pterm": 45,
     "re": 18,
     "sched": 11,
     "spec": 0,
     "term": 619,
     "term_test_symbols": 7,
     "thr_progress": 111,
-    "vm": 1279,
+    "vm": 1305,
     "x64": 15,
     "zlib-sys": 3
   }

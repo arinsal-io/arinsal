@@ -196,6 +196,40 @@ impl ErasedProcPtr {
     }
 }
 
+impl<T: Task> Process<T> {
+    /// Queue the task on this live process under STATUS, after testing its failure mask.
+    // Port of erts/emulator/beam/erl_process.c:7221 (schedule_process_sys_task), OTP-29.1.1.
+    pub fn schedule_process_sys_task(
+        &self,
+        esdp: &crate::ErtsSchedulerData<T>,
+        prio: crate::Priority,
+        task: crate::SysTask,
+        fail_state: u32,
+    ) -> Result<(), crate::SysTaskRefused> {
+        let process = std::ptr::from_ref(self).cast_mut().cast();
+        // SAFETY: the live process borrow covers the call and the scheduler takes its own
+        // reference if the state change enqueues the process.
+        unsafe {
+            ProcRef::with_borrowed(process, |rp| {
+                esdp.run_queue
+                    .schedule_process_sys_task(rp, prio, task, fail_state)
+            })
+        }
+    }
+
+    /// Flush postponed trace messages with MAIN held.
+    // Port of erts/emulator/beam/erl_trace.c (erts_flush_trace_messages), OTP-29.1.1.
+    pub fn erts_flush_trace_messages(&self, esdp: &crate::ErtsSchedulerData<T>) -> i32 {
+        let process = std::ptr::from_ref(self).cast_mut().cast();
+        // SAFETY: the process stays live and MAIN is held by the caller.
+        unsafe {
+            ProcRef::with_borrowed(process, |p| {
+                esdp.run_queue.flush_trace_messages(p, esdp.local())
+            })
+        }
+    }
+}
+
 /// Port of erts/emulator/beam/erl_process.c:12143 (erts_free_proc), OTP-29.1.1.
 /// The final reference releases a dirty-exited process's heap and then its allocation.
 pub(super) fn erts_free_proc<T: Task>(reference: &mut ProcRef<T>) {

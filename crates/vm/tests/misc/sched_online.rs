@@ -103,6 +103,7 @@ fn balance_busy_run_queues_matches_erts() {
         (&["+S", "1:1"][..], "false"),
         (&["+S", "4:4"][..], "true"),
         (&["+S", "4:4", "+sub", "true"][..], "true"),
+        (&["+S", "4:4", "+sfwi", "1"][..], "true"),
     ] {
         let reference = RefErl::start_with_erl_args(flags).expect("OTP 29.1.1 reference");
         let beam = reference

@@ -6,6 +6,7 @@
 //! `erts_decode_dist_ext`, `bad_dist_ext`, `erts_make_dist_ext_copy`, `erts_dist_ext_frag`),
 //! OTP-29.1.1.
 
+use crate::node_tables::{DistEntry, raw::retain_dist_ext_entry};
 use arinsal_external::external_dec_size::{B2tSizeState, ValidatedBytes, decoded_size};
 use arinsal_external::external_dec_term::{DecFlags, dec_term};
 use arinsal_term::raw::{HeapSlotPtr, term_from_bits};
@@ -21,7 +22,8 @@ pub(crate) use arinsal_term::dist_ext::{
 /// can reference it when it is decoded (`dec_term`, `BINARY_EXT`).
 // Port of erts/emulator/beam/external.c (erts_make_dist_ext_copy, erts_dist_ext_frag),
 // OTP-29.1.1.
-pub(crate) fn erts_make_dist_ext_copy(edep: &mut ErtsDistExternal) -> ErtsDistExternal {
+pub(crate) fn erts_make_dist_ext_copy(edep: &mut ErtsDistExternal<&DistEntry>) -> ErtsDistExternal {
+    let dep = retain_dist_ext_entry(edep.dep.expect("distribution input has an entry"));
     let (data, heap_size, validation) = match &edep.data.binp {
         // The bytes stay where `heap_size` and its `decoded_size` walk saw them.
         Some(binp) => (
@@ -58,7 +60,7 @@ pub(crate) fn erts_make_dist_ext_copy(edep: &mut ErtsDistExternal) -> ErtsDistEx
         flags: edep.flags,
         connection_id: edep.connection_id,
         heap_size,
-        dep: edep.dep,
+        dep: Some(dep),
         attab: edep.attab.clone(),
         validation,
     }
@@ -66,12 +68,12 @@ pub(crate) fn erts_make_dist_ext_copy(edep: &mut ErtsDistExternal) -> ErtsDistEx
 
 /// `bad_dist_ext`: a payload that does not decode takes the connection down.
 // Port of erts/emulator/beam/external.c (bad_dist_ext), OTP-29.1.1.
-fn bad_dist_ext(runtime: Option<&crate::process::Runtime>, edep: &ErtsDistExternal) {
-    let Some(runtime) = runtime else {
-        return;
-    };
-    if let Some(node) = arinsal_term::global_atoms().text(edep.dep) {
-        let _ = crate::dist::kill_connection(runtime, node, edep.connection_id);
+fn bad_dist_ext(
+    runtime: Option<&crate::process::Runtime>,
+    edep: &ErtsDistExternal<impl AsRef<DistEntry>>,
+) {
+    if let (Some(runtime), Some(dep)) = (runtime, edep.dep.as_ref()) {
+        let _ = crate::dist::kill_connection(runtime, dep.as_ref(), edep.connection_id);
     }
 }
 
@@ -82,7 +84,7 @@ fn bad_dist_ext(runtime: Option<&crate::process::Runtime>, edep: &ErtsDistExtern
 // Port of erts/emulator/beam/external.c (erts_decode_dist_ext_size), OTP-29.1.1.
 pub(crate) fn erts_decode_dist_ext_size(
     runtime: Option<&crate::process::Runtime>,
-    edep: &mut ErtsDistExternal,
+    edep: &mut ErtsDistExternal<impl AsRef<DistEntry>>,
     kill_connection: bool,
 ) -> isize {
     let mut sc = B2tSizeState::default();
@@ -109,7 +111,7 @@ pub(crate) fn erts_decode_dist_ext_size(
 pub(crate) fn erts_decode_dist_ext<H: arinsal_term::HeapAlloc + ?Sized>(
     runtime: Option<&crate::process::Runtime>,
     fac: &mut HeapReservation<'_, H>,
-    edep: &mut ErtsDistExternal,
+    edep: &mut ErtsDistExternal<impl AsRef<DistEntry>>,
     kill_connection: bool,
 ) -> Option<Term> {
     let decoded = decode_term(fac, edep);
@@ -131,7 +133,7 @@ pub(crate) fn erts_decode_dist_ext<H: arinsal_term::HeapAlloc + ?Sized>(
 /// consumed, counting the `VERSION_MAGIC`.
 fn decode_term<H: arinsal_term::HeapAlloc + ?Sized>(
     fac: &mut HeapReservation<'_, H>,
-    edep: &ErtsDistExternal,
+    edep: &ErtsDistExternal<impl AsRef<DistEntry>>,
 ) -> Option<(Term, usize)> {
     let (magic, bytes) = edep.term_bytes()?;
     // dec_term reads only a payload `erts_decode_dist_ext_size` accepted.
@@ -161,13 +163,13 @@ mod tests {
     use arinsal_term::Atom;
     use similar_asserts::assert_eq;
 
-    fn edep(payload: &[u8], attab: &[Atom]) -> ErtsDistExternal {
+    fn edep<Dep>(payload: &[u8], attab: &[Atom], dep: Option<Dep>) -> ErtsDistExternal<Dep> {
         ErtsDistExternal {
             data: ErtsDistExternalData::input(payload.into()),
             flags: ERTS_DIST_EXT_DFLAG_HDR | ERTS_DIST_EXT_ATOM_TRANS_TAB,
             connection_id: 0,
             heap_size: -1,
-            dep: arinsal_term::atoms::NONAME,
+            dep,
             attab: attab.into(),
             validation: None,
         }
@@ -188,14 +190,58 @@ mod tests {
     }
 
     #[test]
+    fn queued_dist_external_retains_entry_until_decode_or_discard() {
+        arinsal_difftest::start_test_allocators();
+        crate::node_tables::test_node_tab_delayed_delete(0);
+        let sysname = arinsal_term::global_atoms()
+            .intern("queued_dist_external@localhost")
+            .unwrap();
+        for decode_payload in [true, false] {
+            let dep = crate::node_tables::find_or_insert_dist_entry_atom(sysname);
+            let addr = std::ptr::from_ref(&*dep);
+            let mut input = edep(&[97, 7], &[], Some(&*dep));
+            let copy = erts_make_dist_ext_copy(&mut input);
+            let mut msg =
+                crate::process::MessageNode::new_dist_message(Term::atom(sysname), Term::NIL, copy);
+            drop(dep);
+            let retained = crate::node_tables::find_dist_entry_atom(sysname).unwrap();
+            assert_eq!(std::ptr::from_ref(&*retained), addr);
+            drop(retained);
+            if decode_payload {
+                assert!(crate::process::erts_proc_sig_decode_dist(
+                    None,
+                    msg.as_ptr(),
+                    true
+                ));
+                assert_eq!(msg.message_words_mut().term, Term::small(7).unwrap());
+                assert!(crate::node_tables::find_dist_entry_atom(sysname).is_none());
+            }
+            drop(msg);
+            assert!(crate::node_tables::find_dist_entry_atom(sysname).is_none());
+        }
+    }
+
+    #[test]
     fn fragmented_dist_payload_is_joined_after_control_decode() {
         arinsal_difftest::start_test_allocators();
+        crate::node_tables::test_node_tab_delayed_delete(0);
+        let sysname = arinsal_term::global_atoms()
+            .intern("fragmented_dist_external@localhost")
+            .unwrap();
+        let dep = crate::node_tables::find_or_insert_dist_entry_atom(sysname);
         // The first fragment has the control tuple and the first two bytes of a binary.
-        let mut external = edep(&[104, 1, 97, 2, 109, 0, 0, 0, 5, 11, 12], &[]);
+        let mut external = edep(&[104, 1, 97, 2, 109, 0, 0, 0, 5, 11, 12], &[], Some(&*dep));
         external.data.retain_binary();
         let words = usize::try_from(erts_decode_dist_ext_size(None, &mut external, false)).unwrap();
         let mut sequences = crate::dist::raw::DistSeqTree::default();
-        assert!(sequences.start(9, 2, words, external).unwrap().is_none());
+        assert!(
+            sequences
+                .start(9, 2, words, &mut external)
+                .unwrap()
+                .is_none()
+        );
+        drop(dep);
+        assert!(crate::node_tables::find_dist_entry_atom(sysname).is_some());
         let continuation = ErtsDistExternalData::input(Box::new([13, 14, 15]));
         let crate::dist::DistInput::Fragmented { mut external, .. } = sequences
             .finish_fragment(9, 1, Some(continuation))
@@ -213,6 +259,8 @@ mod tests {
             arinsal_term::to_owned(payload).unwrap(),
             arinsal_etf::OwnedTerm::Binary(vec![11, 12, 13, 14, 15])
         );
+        drop(external);
+        assert!(crate::node_tables::find_dist_entry_atom(sysname).is_none());
     }
 
     /// `{ATOM_CACHE_REF 0, 1}` with `attab = [ok]` decodes to `{ok, 1}` and `extp` moves past
@@ -220,7 +268,7 @@ mod tests {
     #[test]
     fn atom_cache_ref_translates_through_attab() {
         arinsal_difftest::start_test_allocators();
-        let mut edep = edep(&[104, 2, 82, 0, 97, 1], &[arinsal_term::atoms::OK]);
+        let mut edep = edep(&[104, 2, 82, 0, 97, 1], &[arinsal_term::atoms::OK], None);
         let (term, _hfrag) = decode(&mut edep).expect("decodes");
         let tuple = arinsal_term::to_owned(term).unwrap();
         assert_eq!(
@@ -238,8 +286,8 @@ mod tests {
     #[test]
     fn bad_payloads_do_not_decode() {
         arinsal_difftest::start_test_allocators();
-        assert!(decode(&mut edep(&[82, 1], &[arinsal_term::atoms::OK])).is_none());
-        assert!(decode(&mut edep(&[131, 97, 1], &[])).is_none());
-        assert!(decode(&mut edep(&[104, 2, 97], &[])).is_none());
+        assert!(decode(&mut edep(&[82, 1], &[arinsal_term::atoms::OK], None)).is_none());
+        assert!(decode(&mut edep(&[131, 97, 1], &[], None)).is_none());
+        assert!(decode(&mut edep(&[104, 2, 97], &[], None)).is_none());
     }
 }

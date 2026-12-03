@@ -320,7 +320,7 @@ pub(crate) extern "C" fn erts_internal_check_process_code_1(
 ) -> u64 {
     crate::natives::bif::bif_process::<1>(c_p, reg, i, |process, [module]| {
         let name = module_name(module).ok_or_else(badarg)?;
-        let (references, reds) = check_process_code(process, &name);
+        let (references, reds) = check_process_code(&mut process.heap, &process.psd, &name);
         process.heap.abi.fcalls = process.heap.abi.fcalls.saturating_sub(reds);
         Ok(Term::atom(if references {
             atoms::TRUE
@@ -399,9 +399,8 @@ pub(crate) extern "C" fn erts_literal_area_collector_send_copy_request_3(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    crate::natives::bif::bif_process::<3>(c_p, reg, i, |process, args| {
-        send_copy_request(process, &args)
-    })
+    let args = crate::bif_table::bif_args::<3>(reg);
+    crate::natives::bif::bif_ret(c_p, i, send_copy_request(c_p.cast(), args))
 }
 
 /// `erts_literal_area_collector:release_area_switch/0`.
@@ -866,7 +865,8 @@ fn staging_epilogue(
 /// Port of erts/emulator/beam/beam_bif_load.c:593-613 (`erts_check_process_code`):
 /// `Module.old` of `erts_get_module(module, erts_active_code_ix())` at check time.
 pub(crate) fn check_process_code(
-    process: &mut Process,
+    heap: &mut arinsal_term::ProcessHeap,
+    psd: &std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
     name: &(impl crate::module::ModuleKey + ?Sized),
 ) -> (bool, i32) {
     let code_ix = erts_active_code_ix();
@@ -881,16 +881,16 @@ pub(crate) fn check_process_code(
     let in_native = |address| native.contains_code(address);
     // Port of erts/emulator/beam/beam_bif_load.c:1160-1166, OTP-29.1.1:
     // the current instruction pointer is checked after the two fixed reductions.
-    if process.native_pc().is_some_and(in_native) {
+    if !heap.abi.i.is_null() && in_native(heap.abi.i as usize) {
         return (true, 2);
     }
     // Port of erts/emulator/beam/beam_bif_load.c (check_process_code:
     // erts_check_nfunc_in_area), OTP-29.1.1.
-    if crate::erl_nfunc_sched::erts_check_nfunc_in_area(process, in_native) {
+    if crate::erl_nfunc_sched::erts_check_nfunc_in_area(psd, in_native) {
         return (true, 2);
     }
-    let stack_words = process.heap.stack_words();
-    let references = process.references_code(in_native);
+    let stack_words = heap.stack_words();
+    let references = Process::check_code_roots(heap, in_native);
     let stack_reds = (stack_words / 32).min((i32::MAX - 3) as usize) as i32;
     (references, 3 + stack_reds)
 }
@@ -1248,11 +1248,13 @@ fn check_dirty_process_code_2_body(process: &mut Process, args: &[Term]) -> Resu
     // notsup is raised before argument checks when the caller is not a
     // dirty-process signal handler.
     let caller = process.self_pid().expect("a running signal handler");
-    if !dirty_signal_handler(process, caller) {
+    if arinsal_sched::erts_proc_sched_data_ref(process, |esdp| esdp.is_dirty_signal_handler())
+        != Some(true)
+    {
         return Err(notsup());
     }
     let pid = Pid::from_term(args[0]).ok_or_else(badarg)?;
-    let name = module_name(args[1]).ok_or_else(badarg)?;
+    let module = args[1].as_atom().ok_or_else(badarg)?;
     if pid == caller {
         return Ok(Term::atom(arinsal_term::atoms::NORMAL));
     }
@@ -1266,7 +1268,7 @@ fn check_dirty_process_code_2_body(process: &mut Process, args: &[Term]) -> Resu
                     let (references, reds) = if state & psflg::EXITING != 0 {
                         (false, 0)
                     } else {
-                        check_process_code(target, &name)
+                        crate::proc_create::raw::check_process_code(target.as_ptr(), module)
                     };
                     (
                         Term::atom(if references {
@@ -1406,75 +1408,58 @@ fn wakeup_literal_area_collector(runtime: &Runtime) {
 
 // Port of erts/emulator/beam/beam_bif_load.c:1750
 // (erts_literal_area_collector_send_copy_request_3), OTP-29.1.1.
-fn send_copy_request(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
-    if !literal_collector(process) {
+fn send_copy_request(c_p: *mut Process, [to, area, how]: [Term; 3]) -> Result<Term, VmError> {
+    use crate::proc_create::raw;
+    let runtime = raw::process_runtime(c_p);
+    let process = raw::bif_process_fields(c_p.cast());
+    let requester = process.pid();
+    if !runtime
+        .literal_collector
+        .get()
+        .is_some_and(|collector| collector.pid() == requester)
+    {
         return Err(notsup());
     }
-    let target = Pid::from_term(args[0]).ok_or_else(badarg)?;
-    let how = args[2].as_atom();
-    if ![atoms::INIT, atoms::CHECK_GC, atoms::NEED_GC]
-        .into_iter()
-        .any(|atom| how == Some(atom))
-    {
-        return Err(badarg());
-    }
-    let requester = process.self_pid().expect("a running collector");
-    let runtime = process.runtime;
-    // `req_id = TUPLE3(&tmp_heap[0], BIF_ARG_2, BIF_ARG_3, BIF_ARG_1)`.
-    let mut tmp_heap = [0_u64; 4];
-    let req_id = arinsal_term::tuple3_at(tmp_heap.as_mut_ptr(), args[1], args[2], args[0]);
-    // Port of erts/emulator/beam/beam_bif_load.c:1750 (erts_literal_area_collector_send_copy_request_3):
-    // `init` is the ERTS_SIG_Q_OP_CLA signal, `check_gc` / `need_gc` schedule a system task
-    // (erts_schedule_cla_gc) at the target's user priority.
-    arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
+    let target = Pid::from_term(to).ok_or_else(badarg)?;
+    let mut tmp_heap = [0; 4];
+    let req_id = arinsal_term::tuple3_at(tmp_heap.as_mut_ptr(), area, how, to);
+    raw::with_proc_sched_data(c_p, |esdp| {
+        let how = how.as_atom();
         if how == Some(atoms::INIT) {
-            let c_p = process
-                .signal_probe()
-                .expect("literal collector holds MAIN");
             crate::natives::sys::erts_proc_sig_send_cla_request(
-                esdp,
-                runtime,
-                c_p.process::<Process>(),
-                target,
-                req_id,
+                esdp, runtime, process, target, req_id,
             );
-            return;
-        }
-        // Port of erts/emulator/beam/erl_process.c (erts_schedule_cla_gc), OTP-29.1.1.
-        // `st->arg[0] = check ? am_true : am_false`.
-        let check = Term::atom(if how == Some(atoms::CHECK_GC) {
-            atoms::TRUE
+        } else if matches!(how, Some(atoms::CHECK_GC | atoms::NEED_GC)) {
+            // Port of erts/emulator/beam/erl_process.c (erts_schedule_cla_gc), OTP-29.1.1.
+            let check = Term::atom(if how == Some(atoms::CHECK_GC) {
+                atoms::TRUE
+            } else {
+                atoms::FALSE
+            });
+            let mut task = Some(arinsal_sched::SysTask::new(
+                crate::signals::RemoteOp::CopyLiteralArea,
+                Term::NIL,
+                requester.into(),
+                Term::atom(atoms::COPY_LITERALS),
+                req_id,
+                [check, Term::NON_VALUE],
+            ));
+            let rejected = arinsal_sched::erts_proc_lookup_raw(esdp, target, |target| {
+                arinsal_sched::erts_schedule_cla_gc(esdp, target, task.take().unwrap())
+            });
+            let task = match rejected {
+                Some(Ok(())) => None,
+                Some(Err(refused)) => Some(refused.task),
+                None => task,
+            };
+            if let Some(task) = task {
+                crate::signals::notify_sys_task_executed(c_p, esdp, task, Term::atom(atoms::OK));
+            }
         } else {
-            atoms::FALSE
-        });
-        let mut task = Some(arinsal_sched::SysTask::new(
-            crate::signals::RemoteOp::CopyLiteralArea,
-            Term::NIL,
-            requester.into(),
-            Term::atom(atoms::COPY_LITERALS),
-            req_id,
-            [check, Term::NON_VALUE],
-        ));
-        let rejected = arinsal_sched::erts_proc_lookup_raw(esdp, target, |target| {
-            arinsal_sched::erts_schedule_cla_gc(esdp, target, task.take().unwrap())
-        });
-        let failed = match rejected {
-            Some(Ok(())) => None,
-            Some(Err(refused)) => Some(refused.task),
-            None => task,
-        };
-        if let Some(st) = failed {
-            // `noproc: notify_sys_task_executed(c_p, st, am_ok, 1)`.
-            crate::signals::notify_sys_task_executed(process, esdp, st, Term::atom(atoms::OK));
+            return Err(badarg());
         }
+        Ok(Term::atom(atoms::OK))
     })
-    .expect("a running literal collector has scheduler data");
-    Ok(Term::atom(arinsal_term::atoms::OK))
-}
-
-fn dirty_signal_handler(process: &Process, pid: Pid) -> bool {
-    let runtime = process.runtime;
-    runtime.dirty_signal_handlers.lock().unwrap().contains(&pid)
 }
 
 #[cfg(test)]

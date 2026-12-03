@@ -6,7 +6,43 @@ use similar_asserts::assert_eq;
 
 const SOURCE: &str = r#"
 -module(literal_gc_diff).
--export([applied_get_all/0, shared_literals/0, dirty_results/0, queued_literals/0]).
+-export([applied_get_all/0, shared_literals/0, dirty_results/0, queued_literals/0,
+         retired_module_literals/1]).
+
+retired_module_literals(Beam) ->
+    {module, retired_module_literal_target} =
+        code:load_binary(retired_module_literal_target, "retired_module_literal_target.beam", Beam),
+    Parent = self(),
+    Holder = spawn(fun() -> hold_module_literals(Parent) end),
+    receive {ready, Holder} -> ok end,
+    [Collector] = [P || P <- processes(),
+                        {current_function, {erts_literal_area_collector, _, _}}
+                            <- [process_info(P, current_function)]],
+    1 = erlang:trace(Collector, true, ['receive']),
+    true = code:delete(retired_module_literal_target),
+    _ = code:purge(retired_module_literal_target),
+    receive
+        {trace, Collector, 'receive', {copy_literals, {_, _, Holder}, ok}} -> ok
+    after 5000 -> exit(literal_copy_timeout)
+    end,
+    Holder ! report,
+    receive {report, Holder, Result} -> Result end.
+
+hold_module_literals(Parent) ->
+    First = retired_module_literal_target:first(),
+    Second = retired_module_literal_target:second(),
+    put(second, Second),
+    Nested = {make_ref(), [First, Second, First]},
+    Parent ! {ready, self()},
+    receive
+        report ->
+            {garbage_collection_info, Info} = process_info(self(), garbage_collection_info),
+            Old = proplists:get_value(old_heap_size, Info),
+            {_, [First, Second, First]} = Nested,
+            {Numbers, Binary} = get(second),
+            Parent ! {report, self(), {Old > 0, length(First), length(Numbers),
+                                       byte_size(Binary), erlang:md5(Binary)}}
+    end.
 
 applied_get_all() ->
     Keys = lists:seq(1, 5000),
@@ -181,6 +217,46 @@ fn queued_literal_copy_resumes_before_replying_to_the_collector() {
     crate::common::load_fresh(&mut vm, &beam);
     let actual = vm
         .eval_scheduled("literal_gc_diff", "queued_literals", &[], 1)
+        .unwrap();
+    assert_eq!(expected, CallResult::Ok(actual.term));
+}
+
+#[test]
+fn purged_module_literal_interval_moves_live_graph_to_old_heap() {
+    let reference = RefErl::start().expect("OTP 29.1.1 erl is required");
+    let numbers = (1..=700)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let bytes = (0..4096)
+        .map(|n| (n % 251).to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let target = format!(
+        "-module(retired_module_literal_target). -export([first/0, second/0]). \
+         first() -> [{numbers}]. second() -> {{[{numbers}], <<{bytes}>>}}."
+    );
+    let target = reference
+        .compile_named("retired_module_literal_target", &target, &[])
+        .unwrap();
+    let driver = reference
+        .compile_named("literal_gc_diff", SOURCE, &[])
+        .unwrap();
+    reference.load("literal_gc_diff", &driver).unwrap();
+    let args = [OwnedTerm::Binary(target)];
+    let expected = reference.call("literal_gc_diff", "retired_module_literals", &args);
+    assert!(
+        matches!(expected, CallResult::Ok(OwnedTerm::Tuple(ref values))
+        if values[0] == OwnedTerm::Atom("true".into())),
+        "{expected:?}"
+    );
+
+    let mut vm = crate::common::node();
+    crate::common::load_fresh(&mut vm, &driver);
+    let mut args_heap = arinsal_term::VecHeap::new();
+    let beam = arinsal_term::from_owned(&args[0], &mut args_heap).unwrap();
+    let actual = vm
+        .eval_scheduled("literal_gc_diff", "retired_module_literals", &[beam], 2)
         .unwrap();
     assert_eq!(expected, CallResult::Ok(actual.term));
 }

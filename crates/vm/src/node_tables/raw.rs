@@ -5,12 +5,28 @@ use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use arinsal_term::Term;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::num::NonZeroUsize;
 use std::sync::atomic::Ordering;
 
 /// Borrow the entry for no longer than its counted reference.
 pub(super) fn dist_entry_ref(dep: &DistEntryRef) -> &DistEntry {
     // SAFETY: a `DistEntryRef` owns one erts reference, so the table cannot remove this entry.
     unsafe { &*(dep.0 as *const DistEntry) }
+}
+
+/// Take the reference owned by a copied `ErtsDistExternal`.
+// Port of erts/emulator/beam/external.c (erts_make_dist_ext_copy), OTP-29.1.1.
+pub(crate) fn retain_dist_ext_entry(dep: &DistEntry) -> arinsal_term::dist_ext::DistEntryRef {
+    let addr = NonZeroUsize::new(std::ptr::from_ref(dep) as usize).expect("live DistEntry pointer");
+    // SAFETY: `dep` is live through the borrow while the descriptor takes its own reference.
+    unsafe { arinsal_term::dist_ext::DistEntryRef::retain(addr) }
+}
+
+impl AsRef<DistEntry> for arinsal_term::dist_ext::DistEntryRef {
+    fn as_ref(&self) -> &DistEntry {
+        // SAFETY: the descriptor owns one erts reference, so the entry stays live.
+        unsafe { &*(self.addr().get() as *const DistEntry) }
+    }
 }
 
 /// Access an entry while the caller's table lock or timer callback keeps its allocation live.
@@ -84,13 +100,13 @@ pub extern "Rust" fn erts_find_or_insert_dist_entry(sysname: u64) -> *mut c_void
     dist_entry_into_raw(dep).cast()
 }
 
-/// `erts_deref_dist_entry`: release a reference owned by an `ErlNode`.
+/// `erts_deref_dist_entry`: release a reference owned by an `ErlNode` or external descriptor.
 #[unsafe(no_mangle)]
 pub extern "Rust" fn erts_deref_dist_entry(dep: *mut c_void) {
     drop(dist_entry_from_raw(dep.cast()));
 }
 
-/// `erts_ref_dist_entry`: take the additional `erts_this_dist_entry` reference.
+/// `erts_ref_dist_entry`: retain a distribution entry.
 #[unsafe(no_mangle)]
 pub extern "Rust" fn erts_ref_dist_entry(dep: *mut c_void) {
     with_dist_entry(dep.cast(), |entry| {

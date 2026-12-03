@@ -124,13 +124,11 @@ pub(crate) fn pi_item(item_ix: *const i32, ix: usize) -> usize {
     unsafe { item_ix.add(ix).read() as usize }
 }
 
-/// Read an extra selector term, returning the C null-array sentinel when there is no extra array.
+/// Read a selector's initialized extra term.
 // Port of erts/emulator/beam/erl_bif_info.c (erts_process_info), OTP-29.1.1.
-pub(crate) fn pi_extra(item_extra: *const Term, ix: usize) -> Term {
-    if item_extra.is_null() {
-        return Term::NON_VALUE;
-    }
-    // SAFETY: each extra slot is initialized before its selector is appended to the item array.
+pub(super) fn pi_extra(item_extra: *const Term, ix: usize) -> Term {
+    // SAFETY: the caller passes a non-null extra array and an index for a selector with an
+    // extra term. Setup allocates the array and initializes that slot before appending the item.
     unsafe { item_extra.add(ix).read() }
 }
 

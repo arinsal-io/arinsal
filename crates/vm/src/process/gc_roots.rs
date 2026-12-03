@@ -2,35 +2,10 @@
 
 use super::*;
 use arinsal_term::pflags::{
-    F_DELAY_GC, F_DIRTY_CLA, F_DIRTY_GC_HIBERNATE, F_DIRTY_MAJOR_GC, F_DIRTY_MINOR_GC, F_DISABLE_GC,
+    F_DELAY_GC, F_DIRTY_GC_HIBERNATE, F_DIRTY_MAJOR_GC, F_DIRTY_MINOR_GC, F_DISABLE_GC,
 };
 
 impl Process {
-    // Port of erts/emulator/beam/erl_gc.c:718-748 (set_proc_state_gc), OTP-29.1.1.
-    fn set_proc_state_gc(&self, collecting: bool) {
-        let state = &self.heap.abi.state;
-        if collecting {
-            let handover = self.signal_probe().map(|probe| {
-                let xstate = probe.proc_xstate();
-                (
-                    xstate,
-                    xstate.fetch_or(arinsal_sched::pxsflg::GC, Ordering::Relaxed),
-                )
-            });
-            state.fetch_or(arinsal_sched::psflg::GC, Ordering::Relaxed);
-            if let Some((xstate, flags)) = handover {
-                crate::code_ix::reject_code_permissions(self.runtime, xstate, flags);
-            }
-        } else {
-            if let Some(probe) = self.signal_probe() {
-                probe
-                    .proc_xstate()
-                    .fetch_and(!arinsal_sched::pxsflg::GC, Ordering::Relaxed);
-            }
-            state.fetch_and(!arinsal_sched::psflg::GC, Ordering::Relaxed);
-        }
-    }
-
     /// Read an Erlang stack slot relative to `p->stop`.
     // Port of erts/emulator/beam/beam_common.h (E), OTP-29.1.1.
     #[inline]
@@ -116,7 +91,7 @@ impl Process {
         // Port of erts/emulator/beam/erl_gc.c:800-937 (garbage_collect switches to GC before
         // collection setup and restores the saved state after the collection), OTP-29.1.1.
         let _msacc = arinsal_sched::erts_msacc_push_and_set_state(arinsal_sched::MsaccState::Gc);
-        self.set_proc_state_gc(true);
+        crate::proc_create::raw::set_proc_state_gc(self, true);
         // Port of erl_gc.c:2616 (`setup_rootset` with no dictionary and an empty message
         // queue): the stack is scanned in place and `extra` is rooted directly, as in
         // `erts_garbage_collect(p, 0, &result, 1)` after a BIF. Building and rewriting
@@ -158,7 +133,7 @@ impl Process {
             self.stats.gc.collections += stats.collections;
             self.stats.gc.nanoseconds += stats.nanoseconds;
             crate::natives::erts_debug::after_collection(self, stats.nanoseconds);
-            self.set_proc_state_gc(false);
+            crate::proc_create::raw::set_proc_state_gc(self, false);
             return stats;
         }
         // Port of erts/emulator/beam/erl_gc.c:790 (`garbage_collect`:
@@ -209,7 +184,7 @@ impl Process {
         .is_some_and(|entries| !entries.is_empty())
         {
             let allocated = self.allocated_words(0);
-            crate::trace_bp::adjust_memory_break(self, allocated);
+            crate::trace_bp::adjust_memory_break(&mut self.psd, allocated);
         }
         if self.max_heap_limited() {
             if hibernate {
@@ -237,7 +212,7 @@ impl Process {
                 && reached_max_heap_size(self, limit, check)
             {
                 self.erts_set_self_exiting_c_p(Term::atom(arinsal_term::atoms::KILLED));
-                self.set_proc_state_gc(false);
+                crate::proc_create::raw::set_proc_state_gc(self, false);
                 return arinsal_term::GcStats {
                     reductions: self.delay_garbage_collection(min_free, fcalls),
                     ..arinsal_term::GcStats::default()
@@ -317,7 +292,7 @@ impl Process {
         self.stats.gc.collections += stats.collections;
         self.stats.gc.nanoseconds += stats.nanoseconds;
         crate::natives::erts_debug::after_collection(self, stats.nanoseconds);
-        self.set_proc_state_gc(false);
+        crate::proc_create::raw::set_proc_state_gc(self, false);
         stats
     }
 
@@ -332,14 +307,15 @@ impl Process {
         if arinsal_sched::current_scheduler_type().is_dirty() {
             return None;
         }
-        let size = self.young_gen_usage();
+        let process = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(self).cast());
+        let size = Self::young_gen_usage(&self.heap, &mut self.inbox, self.runtime);
         let major = self.heap.collection_is_major();
-        if self.check_for_possibly_long_gc(size, major) {
+        if Self::check_for_possibly_long_gc(process, &mut self.heap, size, major) {
             return Some(self.delay_garbage_collection(need, fcalls));
         }
         if !major
             && self.heap.minor_falls_back_to_major()
-            && self.check_for_possibly_long_gc(size, true)
+            && Self::check_for_possibly_long_gc(process, &mut self.heap, size, true)
         {
             let traced = self
                 .self_pid()
@@ -354,17 +330,27 @@ impl Process {
     }
 
     // Port of erts/emulator/beam/erl_gc.c:606 (young_gen_usage), OTP-29.1.1.
-    fn young_gen_usage(&mut self) -> usize {
-        let msg_words = if self.message_queue_data() == MessageQueueData::OnHeap {
-            self.inbox.gc_attached_words(self.runtime)
-        } else {
-            0
-        };
-        self.heap.young_gen_usage() + msg_words
+    pub(crate) fn young_gen_usage(
+        heap: &ProcessHeap,
+        inbox: &mut MessageQueue,
+        runtime: &Runtime,
+    ) -> usize {
+        let msg_words =
+            if heap.abi.sig_qs.flags & arinsal_term::ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ != 0 {
+                inbox.gc_attached_words(runtime)
+            } else {
+                0
+            };
+        heap.young_gen_usage() + msg_words
     }
 
     // Port of erts/emulator/beam/erl_gc.c:688 (check_for_possibly_long_gc), OTP-29.1.1.
-    fn check_for_possibly_long_gc(&mut self, young_words: usize, major: bool) -> bool {
+    pub(crate) fn check_for_possibly_long_gc(
+        process: &crate::erl_process::Process<Self>,
+        heap: &mut ProcessHeap,
+        young_words: usize,
+        major: bool,
+    ) -> bool {
         // erl_gc.h:26 (ERTS_POTENTIALLY_LONG_GC_HSIZE).
         const DEFAULT_LIMIT: usize = 128 * 1024;
         const ERTS_LONG_GC_MAX_NMSIGS: usize = 1000;
@@ -375,17 +361,17 @@ impl Process {
             .unwrap_or(DEFAULT_LIMIT);
         #[cfg(not(debug_assertions))]
         let limit = DEFAULT_LIMIT;
-        let mut size = young_words + self.heap.stack_words();
+        let mut size = young_words + heap.stack_words();
         if major {
-            size += self.heap.old_used_words();
+            size += heap.old_used_words();
         }
         if size < limit {
-            if self.message_queue_data() != MessageQueueData::OnHeap {
+            if heap.abi.sig_qs.flags & arinsal_term::ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ == 0 {
                 return false;
             }
-            if let Some(len) = self
-                .sig_cont()
-                .private_queue_len(limit - size, ERTS_LONG_GC_MAX_NMSIGS)
+            let sig_cont =
+                arinsal_sched::SigContRef::<arinsal_sched::Event<Message>>::new(&heap.abi.sig_qs);
+            if let Some(len) = sig_cont.private_queue_len(limit - size, ERTS_LONG_GC_MAX_NMSIGS)
                 && size + len < limit
             {
                 return false;
@@ -396,33 +382,11 @@ impl Process {
         } else {
             F_DIRTY_MINOR_GC
         };
-        self.heap.set_flag(flag, true);
+        heap.set_flag(flag, true);
         // erts_schedule_dirty_sys_execution publishes the work directly in p->state; schedule-out
         // will route the process from that bit to a dirty CPU scheduler.
-        crate::natives::nif::schedule_dirty_sys_execution(self);
+        process.set_dirty_active_sys();
         true
-    }
-
-    /// Prepare a literal collection, returning whether it was sent to the dirty scheduler.
-    // Port of erts/emulator/beam/erl_gc.c:1155-1188 (erts_garbage_collect_literals), OTP-29.1.1.
-    pub(crate) fn prepare_literal_gc(&mut self, literal_words: usize, hibernated: bool) -> bool {
-        self.heap.request_full_sweep();
-        crate::proc_create::raw::fetch_outer_queue_for_gc(self);
-        if arinsal_sched::current_scheduler_type().is_dirty() {
-            self.heap.set_flag(F_DIRTY_CLA, false);
-            return false;
-        }
-        let young_words = self.young_gen_usage();
-        let size = if hibernated {
-            2 * literal_words + 3 * young_words
-        } else {
-            literal_words + 2 * young_words
-        };
-        let deferred = self.check_for_possibly_long_gc(size, true);
-        if deferred {
-            self.heap.set_flag(F_DIRTY_CLA, true);
-        }
-        deferred
     }
 
     /// Delay collection, satisfying any allocation and returning its reduction cost.
@@ -445,34 +409,36 @@ impl Process {
     /// Run the collection a normal scheduler delayed, on the dirty CPU scheduler.
     // Port of erts/emulator/beam/erl_process.c:11196-11201 (erts_execute_dirty_system_task),
     // OTP-29.1.1: the roots are the `arity` registers the process was scheduled out with.
-    pub(crate) fn run_dirty_gc(c_p: &mut CP<'_>) {
+    pub(crate) fn run_dirty_gc(c_p: *mut Process) {
         use crate::proc_create::raw;
 
-        let flags = raw::process_flags(c_p);
+        let flags = raw::process_flags_word(c_p);
         if flags & (F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC) == 0 {
             return;
         }
         if flags & F_DIRTY_MAJOR_GC != 0 {
             // F_NEED_FULLSWEEP.
-            *raw::process_flags_mut(c_p) |= arinsal_term::pflags::F_NEED_FULLSWEEP;
+            raw::set_process_flag(c_p, arinsal_term::pflags::F_NEED_FULLSWEEP, true);
         }
-        let live = usize::from(raw::saved_arity(c_p));
-        let process = c_p.as_ptr();
-        raw::verify_dirty_gc_roots(process, live, "before dirty GC");
-        raw::collect_arg_reg(process, live);
-        raw::verify_dirty_gc_roots(process, live, "after dirty GC");
+        let live = raw::process_arity(c_p);
+        raw::verify_dirty_gc_roots(c_p, live, "before dirty GC");
+        raw::collect_arg_reg(c_p, live);
+        raw::verify_dirty_gc_roots(c_p, live, "after dirty GC");
     }
 
     // Port of erts/emulator/beam/beam_bif_load.c:1149 (check_process_code), OTP-29.1.1.
     // A process is checked by its code address (`rp->i`) and the native continuation pointers
     // on its stack.
-    pub(crate) fn references_code(&mut self, in_native: impl Fn(usize) -> bool) -> bool {
+    pub(crate) fn check_code_roots(
+        heap: &mut ProcessHeap,
+        in_native: impl Fn(usize) -> bool,
+    ) -> bool {
         // Port of beam_bif_load.c:1164 (`ErtsInArea(rp->i, mod_start, mod_size)`), OTP-29.1.1.
-        if self.native_pc().is_some_and(&in_native) {
+        if !heap.abi.i.is_null() && in_native(heap.abi.i as usize) {
             return true;
         }
-        for index in 0..self.heap.stack_words() {
-            let Some(term) = self.stack_get(index) else {
+        for index in 0..heap.stack_words() {
+            let Some(term) = heap.stack_get(index) else {
                 continue;
             };
             let word = term.tagged_word() as usize;
@@ -482,7 +448,7 @@ impl Process {
             // A return or exception trace frame names its traced function by `make_cp(&mfa)`
             // (beam_bp.c:1253); `function_pc` is the entry that follows that MFA.
             if let Some((crate::trace::TraceFrame::Return { function_pc, .. }, _)) =
-                crate::trace::trace_frame_at(self, index)
+                crate::trace::trace_frame_at(heap, index)
                 && in_native(function_pc)
             {
                 return true;
@@ -492,14 +458,14 @@ impl Process {
         // Reached only when `i`, the native function and the stack do not use this module.
         // A saved exception dump that names the module is discarded; the process is still
         // not using the code, so the check returns false and a later purge may free it.
-        self.discard_ftrace_in_code(&in_native);
+        Self::discard_ftrace_in_code(heap, &in_native);
         false
     }
 
     /// Drop `freason`, `fvalue` and `ftrace` when the saved stacktrace names `module`.
     // Port of erts/emulator/beam/beam_bif_load.c:1191-1213 (check_process_code), OTP-29.1.1.
-    fn discard_ftrace_in_code(&mut self, in_native: &impl Fn(usize) -> bool) {
-        let word = self.heap.abi.ftrace;
+    fn discard_ftrace_in_code(heap: &mut ProcessHeap, in_native: &impl Fn(usize) -> bool) {
+        let word = heap.abi.ftrace;
         // erts compares with `NIL`. This ABI stores "no trace" as 0 (every other clear of
         // the slot); `NIL` is `0x3b` and would pass the `!= 0` tests that stand in for `!= NIL`.
         if word == 0 || word == Term::NIL.tagged_word() {
@@ -509,8 +475,8 @@ impl Process {
         if !crate::stacktrace::saved_trace_names_code(term, in_native) {
             return;
         }
-        self.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_NULL;
-        self.heap.abi.exc.fvalue = 0;
-        self.heap.abi.ftrace = 0;
+        heap.abi.exc.freason = arinsal_beamasm::exc::EXC_NULL;
+        heap.abi.exc.fvalue = 0;
+        heap.abi.ftrace = 0;
     }
 }

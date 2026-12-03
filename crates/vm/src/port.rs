@@ -3524,12 +3524,11 @@ pub(crate) fn monitor(
 /// Port of erts/emulator/beam/bif.c:504-510 and io.c:2850 (`erts_port_demonitor`),
 /// OTP-29.1.1.
 pub(crate) fn demonitor_port(
-    process: &Process,
+    runtime: &crate::process::Runtime,
     caller: Pid,
     port_id: Term,
     origin: crate::proc_create::ProcessMonitor,
 ) {
-    let runtime = process.runtime;
     runtime
         .ports
         .lookup(port_id, arinsal_drv::SFLGS_DEAD, |handle| {

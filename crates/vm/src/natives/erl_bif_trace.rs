@@ -60,14 +60,30 @@ pub(crate) extern "C" fn erts_trace_cleaner_check_0(
 pub(crate) extern "C" fn erts_trace_cleaner_send_trace_clean_signal_1(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return arinsal_term::THE_NON_VALUE;
-    };
     let [to] = bif_args::<1>(reg);
-    let result = crate::signals::trace_cleaner_send(process, to);
-    bif_ret(c_p, i, result)
+    let runtime = crate::proc_create::raw::process_runtime(c_p.cast());
+    let pid = crate::proc_create::raw::bif_process_fields(c_p).pid();
+    if runtime.reg.whereis_proc_str("erts_trace_cleaner") != Some(pid) {
+        return crate::natives::bif::bif_error(c_p, arinsal_term::exc::EXC_NOTSUP);
+    }
+    if let Some(pid) = Pid::from_term(to) {
+        let sent = crate::process::erts_proc_sig_send_rpc_request(
+            c_p.cast(),
+            pid,
+            false,
+            crate::trace::handle_trace_clean_rpc,
+            None,
+        )
+        .is_some();
+        return crate::native_hooks::raw(Term::atom(if sent { atoms::TRUE } else { atoms::FALSE }));
+    }
+    if to.is_port() {
+        crate::trace::delete_unalive_port_refs(runtime, to);
+        return crate::native_hooks::raw(Term::atom(atoms::FALSE));
+    }
+    crate::natives::bif::bif_error(c_p, arinsal_term::exc::EXC_BADARG)
 }
 
 /// `erts_internal:trace_session_create/3`.
@@ -1322,7 +1338,7 @@ fn trace_info_pid(
         true,
         trace_info_tracee,
         Some(crate::process::RpcArg::TraceInfo(request)),
-    )?;
+    );
     let Some(reference) = reference else {
         return Ok(Term::atom(atoms::UNDEFINED));
     };
@@ -1338,8 +1354,7 @@ fn trace_info_pid(
 
 // Port of erts/emulator/beam/erl_bif_trace.c:1586 (trace_info_tracee), OTP-29.1.1.
 fn trace_info_tracee(
-    c_p: &mut Process,
-    _ctx: &mut arinsal_sched::RunCtx<'_, Process>,
+    c_p: *mut Process,
     arg: Option<crate::process::RpcArg>,
     reds: Option<&mut i32>,
     heap: Option<&mut Option<arinsal_term::message::MessageHeapBlock>>,
@@ -1348,10 +1363,13 @@ fn trace_info_tracee(
     let Some(crate::process::RpcArg::TraceInfo(ErtsTraceInfoProcReq { key, session })) = arg else {
         unreachable!("trace-info RPC owns its request");
     };
-    let probe = c_p.signal_probe().expect("RPC is running in its receiver");
-    if probe.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::EXITING != 0 {
+    *reds.expect("trace-info RPC counts reductions") = 1;
+    let tracee = crate::proc_create::raw::bif_process_fields(c_p.cast());
+    if tracee.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::EXITING != 0 {
         return Term::atom(atoms::UNDEFINED);
     }
+    let c_p = crate::native_hooks::process_from_header(c_p.cast())
+        .expect("trace-info RPC runs in its receiver");
     let (mut fragment, value) = if let Some(session) = session {
         let (flags, tracer) = crate::trace::trace_info_tracee(c_p, session.key());
         if key == Term::atom(atoms::FLAGS) {
@@ -1398,7 +1416,6 @@ fn trace_info_tracee(
         (fragment, list)
     };
     let result = TermBuilder::new(&mut fragment).tuple2(key, value);
-    *reds.expect("trace-info RPC counts reductions") += 2;
     *heap.expect("trace-info RPC returns a fragment") = Some(fragment);
     result
 }

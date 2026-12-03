@@ -722,7 +722,12 @@ fn process_info_with_factory(
     let mut msgq_len = -1;
     let mut reserve = reserve_size;
     if flags & ERTS_PI_FLAG_SINGELTON != 0 {
-        let extra = process_info_extra(factory, process, item_extra, 0, flags, &mut reserve)?;
+        // Port of erts/emulator/beam/erl_bif_info.c:1091 (erts_process_info), OTP-29.1.1.
+        let extra = if item_extra.is_null() {
+            Term::NON_VALUE
+        } else {
+            process_info_extra(factory, process, item_extra, 0, flags, &mut reserve)?
+        };
         return process_info_aux(
             factory,
             src,
@@ -2099,7 +2104,9 @@ fn backtrace_text(process: &mut Process) -> Result<Vec<u8>, VmError> {
     Ok(backtrace_with(process))
 }
 
-fn backtrace_with(process: &Process) -> Vec<u8> {
+/// Format the stack dump from its live heap and code fields.
+// Port of erts/emulator/beam/erl_process.c (erts_stack_dump), OTP-29.1.1.
+pub(crate) fn backtrace_with(process: &Process) -> Vec<u8> {
     use arinsal_sched::psflg;
     use std::io::Write as _;
     use std::sync::atomic::Ordering;
@@ -2177,10 +2184,6 @@ fn current_stacktrace(
     // erts reads the runtime-wide limit, shared by every scheduler.
     let depth = crate::erl_init::erts_backtrace_depth();
     crate::stacktrace::build_for_process_info(factory, process, depth, include_i, reserve)
-}
-
-pub(crate) fn live(process: &Process, pid: Pid) -> Result<bool, VmError> {
-    Ok(process.runtime.scheduler()?.lookup(pid))
 }
 
 /// Charge the reductions of one `process_info` call (erl_bif_info.c:1601 and :1424, BUMP_REDS),
@@ -2345,7 +2348,7 @@ pub(crate) fn process_info_call(
         esdp.with_c_p(&probe, process, |process, ctx| {
             match ctx.signal(pid, signal) {
                 Ok(()) => {
-                    crate::signals::maybe_elevate_sig_handling_prio(process, ctx.esdp(), pid, None);
+                    crate::signals::elevate_sig_handling_prio(process, pid, None);
                     Err(VmError::TrapExport(crate::ExportTrap::new(
                         crate::natives::sys::await_result_export(),
                         vec![reference],
@@ -2432,7 +2435,7 @@ fn request_status(ctx: &RunCtx<'_, Process>) -> Term {
         atoms::RUNNABLE
     } else if state & psflg::RUNNING_SYS != 0
         && state & (psflg::ACTIVE | psflg::SIG_Q | psflg::NMSG_SIG_IN_Q) == 0
-        && (state & psflg::SYS_TASKS == 0 || !erts_have_non_prio_elev_sys_tasks(ctx))
+        && (state & psflg::SYS_TASKS == 0 || !erts_have_non_prio_elev_sys_tasks(ctx.process()))
     {
         // The final process-info request clears SIG_Q before this read. Plain
         // messages still in the middle queue do not make this process runnable.
@@ -2444,8 +2447,8 @@ fn request_status(ctx: &RunCtx<'_, Process>) -> Term {
 }
 
 // Port of erts/emulator/beam/erl_process.c:7169 (erts_have_non_prio_elev_sys_tasks), OTP-29.1.1.
-fn erts_have_non_prio_elev_sys_tasks(ctx: &RunCtx<'_, Process>) -> bool {
-    let tasks = ctx.lock_sys_task_qs();
+fn erts_have_non_prio_elev_sys_tasks(process: &crate::erl_process::Process<Process>) -> bool {
+    let tasks = process.lock_status();
     tasks.sys_task_qs.as_ref().is_some_and(|queues| {
         let mut qmask = queues.qmask();
         while qmask != 0 {
@@ -2465,14 +2468,14 @@ fn erts_have_non_prio_elev_sys_tasks(ctx: &RunCtx<'_, Process>) -> bool {
 /// `erts_internal:process_flag/3`.
 // Port of erts/emulator/beam/bif.c:2262 (erts_internal_process_flag_3), OTP-29.1.1.
 pub(crate) fn process_flag_3(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
+    c_p: *mut Process,
     target: Term,
     flag: Term,
     value: Term,
 ) -> Result<Term, VmError> {
-    if Pid::from_term(target) == Some(ctx.pid()) {
-        return Ok(process_flag_aux(process, flag, value));
+    if Pid::from_term(target) == Some(crate::proc_create::raw::bif_process_fields(c_p.cast()).pid())
+    {
+        return Ok(process_flag_aux(c_p, None, flag, value));
     }
     let Some(pid) = Pid::from_term(target) else {
         return Ok(Term::atom(arinsal_term::atoms::BADTYPE));
@@ -2481,12 +2484,12 @@ pub(crate) fn process_flag_3(
     let ([flag, value], heap) = crate::process::copy_struct_own_heap([flag, value]);
     let args = ProcessFlag3Args { flag, value, heap };
     match crate::process::erts_proc_sig_send_rpc_request(
-        process,
+        c_p,
         pid,
         true,
         exec_process_flag_3,
         Some(crate::process::RpcArg::ProcessFlag3(args)),
-    )? {
+    ) {
         Some(res) => Ok(res),
         None => Ok(Term::atom(arinsal_term::atoms::BADTYPE)),
     }
@@ -2501,108 +2504,90 @@ pub(crate) struct ProcessFlag3Args {
     heap: Option<arinsal_term::message::NodeFragment>,
 }
 
+/// Handles the flags shared by `process_flag/2` and `process_flag/3` under MAIN.
 // Port of erts/emulator/beam/bif.c:1897 (process_flag_aux), OTP-29.1.1.
-fn process_flag_aux(process: &mut Process, flag: Term, value: Term) -> Term {
-    // Port of erts/emulator/beam/bif.c:1908 (`flag == am_save_calls`), OTP-29.1.1.
-    if flag == Term::atom(arinsal_term::atoms::SAVE_CALLS) {
-        save_calls_flag(process, value)
-    } else {
-        Term::atom(arinsal_term::atoms::BADARG)
+pub(super) fn process_flag_aux(
+    c_p: *mut Process,
+    mut redsp: Option<&mut i32>,
+    flag: Term,
+    value: Term,
+) -> Term {
+    crate::proc_create::raw::set_process_fvalue(c_p, Term::atom(arinsal_term::atoms::BADOPT));
+    if let Some(reds) = redsp.as_deref_mut() {
+        *reds = 1;
     }
+    if flag != Term::atom(arinsal_term::atoms::SAVE_CALLS) {
+        return Term::atom(arinsal_term::atoms::BADARG);
+    }
+
+    crate::proc_create::raw::set_process_fvalue(c_p, Term::atom(arinsal_term::atoms::NONE));
+    let Some(n) = value.as_small().filter(|n| (0..=10_000).contains(n)) else {
+        return Term::atom(arinsal_term::atoms::BADARG);
+    };
+    let old = crate::proc_create::raw::set_saved_calls(c_p, redsp, n as usize);
+    Term::make_small(old as i64)
 }
 
 // Port of erts/emulator/beam/erl_bif_info.c:4133 (erts_internal_process_display_2),
 // OTP-29.1.1.
-pub(crate) fn process_display_call(
-    module: &str,
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    target: Term,
-    display: Term,
-) -> Result<Term, VmError> {
-    let internal = module == "erts_internal";
+pub(crate) fn process_display_call(c_p: *mut Process, target: Term, display: Term) -> Term {
     if display != Term::atom(arinsal_term::atoms::BACKTRACE) {
-        return if internal {
-            Ok(Term::atom(arinsal_term::atoms::BADOPT))
-        } else {
-            Err(badarg())
-        };
+        return Term::atom(arinsal_term::atoms::BADOPT);
     }
     let Some(pid) = Pid::from_term(target) else {
-        return if internal {
-            Ok(Term::atom(arinsal_term::atoms::BADARG))
-        } else {
-            Err(badarg())
-        };
+        return Term::atom(arinsal_term::atoms::BADARG);
     };
-    if pid == ctx.pid() {
-        return Ok(process_display(process, ctx, None, None, None));
+    if pid == crate::proc_create::raw::bif_process_fields(c_p.cast()).pid() {
+        return process_display(c_p, None, None, None);
     }
-    match crate::process::erts_proc_sig_send_rpc_request(process, pid, true, process_display, None)?
-    {
-        Some(res) => Ok(res),
-        None if internal => Ok(Term::atom(arinsal_term::atoms::BADARG)),
-        None => Err(badarg()),
-    }
+    crate::process::erts_proc_sig_send_rpc_request(c_p, pid, true, process_display, None)
+        .unwrap_or(Term::atom(arinsal_term::atoms::BADARG))
 }
 
 /// Whether `c_p` is exiting (`ERTS_PROC_IS_EXITING`).
-fn proc_is_exiting(ctx: &mut RunCtx<'_, crate::Process>) -> bool {
-    ctx.proc_state().load(std::sync::atomic::Ordering::Acquire) & arinsal_sched::psflg::EXITING != 0
+fn proc_is_exiting(c_p: *mut Process) -> bool {
+    crate::proc_create::raw::bif_process_fields(c_p.cast())
+        .proc_state()
+        .load(std::sync::atomic::Ordering::Acquire)
+        & arinsal_sched::psflg::EXITING
+        != 0
 }
 
 // Port of erts/emulator/beam/erl_bif_info.c:4116 (process_display), OTP-29.1.1.
 fn process_display(
-    c_p: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
+    c_p: *mut Process,
     _arg: Option<crate::process::RpcArg>,
     redsp: Option<&mut i32>,
     _bpp: Option<&mut Option<arinsal_term::message::MessageHeapBlock>>,
 ) -> Term {
-    let _ = c_p;
     if let Some(redsp) = redsp {
         *redsp = 1;
     }
-    if proc_is_exiting(ctx) {
+    if proc_is_exiting(c_p) {
         return Term::atom(arinsal_term::atoms::BADARG);
     }
-    // erts_stack_dump(ERTS_PRINT_STDERR, NULL, c_p)
-    eprintln!("process {:?}: backtrace", ctx.pid());
+    crate::proc_create::raw::stack_dump_stderr(c_p);
     Term::atom(arinsal_term::atoms::TRUE)
 }
 
 // Port of erts/emulator/beam/bif.c:2245 (exec_process_flag_3), OTP-29.1.1: `arg` is
 // `ErtsProcessFlag3Args`.
 fn exec_process_flag_3(
-    c_p: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
+    c_p: *mut Process,
     arg: Option<crate::process::RpcArg>,
-    _redsp: Option<&mut i32>,
+    redsp: Option<&mut i32>,
     _bpp: Option<&mut Option<arinsal_term::message::MessageHeapBlock>>,
 ) -> Term {
     let Some(crate::process::RpcArg::ProcessFlag3(args)) = arg else {
         unreachable!("process_flag/3 rpc carries ErtsProcessFlag3Args");
     };
-    if proc_is_exiting(ctx) {
+    if proc_is_exiting(c_p) {
         return Term::atom(arinsal_term::atoms::BADARG);
     }
-    let res = process_flag_aux(c_p, args.flag, args.value);
+    let res = process_flag_aux(c_p, redsp, args.flag, args.value);
     // `erts_cleanup_offheap(&pf3a->oh)`, `erts_free(ERTS_ALC_T_PF3_ARGS, arg)`.
     drop(args.heap);
     res
-}
-
-/// Replaces the saved-call buffer and returns the previous size.
-// Port of erts/emulator/beam/bif.c:1907-1950 (process_flag save_calls), OTP-29.1.1.
-pub(crate) fn save_calls_flag(process: &mut Process, value: Term) -> Term {
-    // `process_flag_aux` sets this before validating `save_calls`; process_flag/2 then raises
-    // BADARG with the value as error_info.
-    process.heap.abi.exc.fvalue = crate::native_hooks::raw(Term::atom(arinsal_term::atoms::NONE));
-    let Some(n) = value.as_small().filter(|n| (0..=10_000).contains(n)) else {
-        return Term::atom(arinsal_term::atoms::BADARG);
-    };
-    let old = crate::trace::set_save_calls(process, n as usize);
-    Term::make_small(old as i64)
 }
 
 // Port of erts/emulator/beam/erl_process.c:9013
@@ -2618,7 +2603,7 @@ pub(crate) fn suspend_process(
         // Port of erts/emulator/beam/erl_proc_sig_queue.c:3192-3233
         // (`erts_proc_sig_send_sync_suspend`), OTP-29.1.1: prioritize the target after queuing
         // the synchronous or tagged suspend reply request.
-        crate::signals::maybe_elevate_sig_handling_prio(process, ctx.esdp(), target_pid, None);
+        crate::signals::elevate_sig_handling_prio(process, target_pid, None);
     }
     Ok(result)
 }

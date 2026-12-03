@@ -1,12 +1,55 @@
 //! Port of erts/emulator/sys/common/erl_check_io.c (erts_io_handle_nif_select), OTP-29.1.1.
 //! Port of erts/emulator/beam/erl_message.c (change_off_heap_msgq), OTP-29.1.1.
 
-use super::MessageNode;
+use super::{MessageNode, erts_try_alloc_message_on_heap_fields};
+use crate::Process;
+use crate::proc_create::raw::ErtsPSD;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_fnf, erts_free};
-use arinsal_sched::{ErtsThrPrgrLaterOp, Pid, Scheduler, Signal};
-use arinsal_term::Term;
+use arinsal_sched::{ErtsThrPrgrLaterOp, Pid, ProcRef, Scheduler, Signal, psflg};
+use arinsal_term::{ProcessHeap, Term};
 use std::os::fd::RawFd;
 use std::ptr::NonNull;
+use std::sync::atomic::AtomicPtr;
+
+/// Run the on-heap allocation under MAIN. Preserve the state read that selects
+/// the fragment layout when the receiver's heap is unavailable.
+// Port of erts/emulator/beam/erl_process.h:2879 (erts_alloc_message_heap_state) and
+// erl_message.c:622 (erts_try_alloc_message_on_heap), OTP-29.1.1.
+#[inline]
+pub(in crate::process) fn erts_alloc_message_heap_state(
+    receiver: &ProcRef<Process>,
+    current: Option<*mut Process>,
+    state: &mut u32,
+    words: usize,
+    on_heap: impl FnOnce(&mut ProcessHeap, &mut AtomicPtr<ErtsPSD>),
+) -> bool {
+    let initial_state = *state;
+    if initial_state & (psflg::OFF_HEAP_MSGQ | psflg::VOLATILE_HEAP) != 0 {
+        return false;
+    }
+    let try_on_heap = |c_p: *mut Process, locked_state| {
+        *state = locked_state;
+        // SAFETY: the caller holds MAIN for a self-send and the try-lock holds it otherwise.
+        // Neither field borrow can outlive the allocation.
+        unsafe {
+            if !erts_try_alloc_message_on_heap_fields(
+                &(*c_p).heap,
+                locked_state & !psflg::OFF_HEAP_MSGQ,
+                words,
+            ) {
+                return false;
+            }
+            on_heap(&mut (*c_p).heap, &mut (*c_p).psd);
+        }
+        true
+    };
+    if let Some(c_p) = current {
+        try_on_heap(c_p, initial_state)
+    } else {
+        arinsal_sched::erts_proc_trylock_main(receiver, |p, state| try_on_heap(p.as_ptr(), state))
+            .unwrap_or(false)
+    }
+}
 
 impl super::Message {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (sync_suspend_reply), OTP-29.1.1.
