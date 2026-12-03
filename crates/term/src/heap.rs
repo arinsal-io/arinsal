@@ -1762,8 +1762,11 @@ pub struct NativeAbi {
     pub seq_trace_clock: u64,
     /// `seq_trace_lastcnt`: serial of the last sequential trace token received.
     pub seq_trace_lastcnt: u64,
-    /// `seq_trace_token` and `u`.
-    pub _pad_432_464: [u8; 32],
+    /// `seq_trace_token`: `SEQ_TRACE_TOKEN(p)`, `NIL` or the token five-tuple on this heap
+    /// (erl_process.h), a GC root.
+    pub seq_trace_token: Term,
+    /// `u`.
+    pub _pad_440_464: [u8; 24],
     /// Current function metadata pointer.
     pub current: *const core::ffi::c_void,
     /// `parent`.
@@ -1855,7 +1858,8 @@ impl Default for NativeAbi {
             _pad_400_416: [0; 16],
             seq_trace_clock: 0,
             seq_trace_lastcnt: 0,
-            _pad_432_464: [0; 32],
+            seq_trace_token: Term::NIL,
+            _pad_440_464: [0; 24],
             current: std::ptr::null(),
             _pad_472_480: [0; 8],
             static_flags: 0,
@@ -1927,6 +1931,7 @@ const _: () = assert!(std::mem::offset_of!(NativeAbi, bin_vheap_sz) == 584);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, live_hf_end) == 552);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, seq_trace_clock) == 416);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, seq_trace_lastcnt) == 424);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, seq_trace_token) == 432);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, state) == 624);
 const _: () = assert!(pflags::F_DISABLE_GC == 0x800 && pflags::F_FORCE_GC == 0x400);
 const _: () = assert!(pflags::F_DELAY_GC == 0x2000 && pflags::F_TRAP_EXIT == 0x40_0000);

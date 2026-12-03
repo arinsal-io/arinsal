@@ -15,7 +15,6 @@ use crate::natives::bif::{badarg, bif_badarg, bif_badarg_with_cause, bif_ret, bi
 use crate::natives::erl_bif_lists::bif_trap;
 use crate::natives::erl_iolist::{charge, gc_enable};
 use crate::natives::external_dec::{B2tContext, B2tState};
-use crate::natives::external_dec_size::B2tSizeState;
 use crate::natives::external_dist::{
     ERTS_DIST_EXT_ATOM_TRANS_TAB, ErtsDistExternal, ErtsDistExternalData, erts_decode_dist_ext,
     erts_decode_dist_ext_size,
@@ -822,7 +821,7 @@ pub(crate) extern "C" fn erts_debug_dist_ext_to_term_2(
         heap_size: -1,
         dep: atoms::NONAME,
         attab: attab.into_boxed_slice(),
-        size_state: B2tSizeState::default(),
+        validation: None,
     };
     let hsz = erts_decode_dist_ext_size(None, &mut ede, true);
     if hsz < 0 {

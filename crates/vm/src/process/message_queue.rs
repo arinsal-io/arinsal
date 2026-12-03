@@ -32,7 +32,7 @@ pub(crate) struct MessageQueue {
 /// signals onto the message queue as they are), or a node allocated for a message the process
 /// built itself.
 /// A `next` field of the message queue.
-pub(crate) type SaveField = arinsal_sched::NextField<Event<Message>>;
+pub(crate) type SaveField = arinsal_sched::NextField;
 
 pub(crate) type MessageNode = arinsal_sched::OwnedSignal<Event<Message>>;
 
@@ -40,23 +40,20 @@ pub(crate) type MessageNode = arinsal_sched::OwnedSignal<Event<Message>>;
 pub(crate) type MessageNodePtr =
     std::ptr::NonNull<arinsal_term::message::SignalNode<Event<Message>>>;
 
-/// The term of a message node.
-pub(crate) fn queued_term(node: &Event<Message>) -> Term {
-    queued(node).term
+/// Convert a prepared signal node taken out of its queue into a message node in place
+/// (erl_proc_sig_queue.c, convert_prepared_sig_to_msg_attached).
+pub(crate) fn prepared_into_message(mut node: MessageNode) -> MessageNode {
+    let words = prepared_mut(&mut node).take_prepared_words();
+    node.convert_to_message(words);
+    node
 }
 
-/// The message of a message-queue node.
-pub(super) fn queued(event: &Event<Message>) -> &Message {
-    match &event.payload {
-        Payload::Message(message, _) => message,
-        _ => unreachable!("the message queue holds message nodes only"),
-    }
-}
-
-pub(crate) fn queued_mut(event: &mut Event<Message>) -> &mut Message {
+/// The message a signal node carries as its data (an exit, alternative-action or reply
+/// signal not yet converted into a message).
+pub(crate) fn prepared_mut(event: &mut Event<Message>) -> &mut Message {
     match &mut event.payload {
-        Payload::Message(message, _) => message,
-        _ => unreachable!("the message queue holds message nodes only"),
+        Payload::Message(message) => message,
+        _ => unreachable!("a message-carrying signal"),
     }
 }
 
@@ -66,10 +63,10 @@ struct QueuedMessage;
 
 #[cfg(test)]
 impl QueuedMessage {
-    fn node(term: Term, data: Option<MessageData>, seq_nil: bool) -> MessageNode {
+    fn node(term: Term, data: Option<MessageData>, token: Term) -> MessageNode {
         let mut message = Message::immediate(term);
         message.data = data;
-        message.seq_nil = seq_nil;
+        message.token = token;
         arinsal_sched::plain_message_node(Pid::from_data(0).into(), message)
     }
 }
@@ -83,12 +80,12 @@ impl Process {
     // Port of erts/emulator/beam/erl_message.c:965 (erts_save_message_in_proc), OTP-29.1.1.
     #[inline]
     pub(crate) fn erts_save_message_in_proc(&mut self, mut msgp: MessageNode) {
-        if queued(&msgp).combined {
+        if msgp.message_words().combined() {
             msgp.heap_fragment()
                 .expect("combined message has an inline heap fragment")
                 .save_in_process(&mut self.heap);
         } else {
-            let message = queued_mut(&mut msgp);
+            let message = msgp.message_words_mut();
             if let Some(attached) = message.fragment_mut() {
                 message.data = attached
                     .heap
@@ -132,14 +129,14 @@ impl MessageQueue {
         let inner = self
             .entries
             .iter_mut()
-            .map(|event| queued_mut(event).gc_attached_words(runtime))
+            .map(|message| gc_attached_words(message, runtime))
             .sum::<usize>();
         inner
             + self
                 .middle_queue()
-                .into_iter_mut()
-                .filter_map(internal_middle_message)
-                .map(|(message, _)| message.gc_attached_words(runtime))
+                .nodes()
+                .filter_map(MessageNode::message_mut_of)
+                .map(|message| gc_attached_words(message, runtime))
                 .sum::<usize>()
     }
 
@@ -147,7 +144,7 @@ impl MessageQueue {
     // Port of erts/emulator/beam/erl_process_dump.c:117 (erts_process_memory, the message
     // queue loop: `sizeof(ErtsMessage)` plus `erts_msg_attached_data_size`), OTP-29.1.1.
     pub(crate) fn memory_bytes(&self) -> usize {
-        let node = MessageNode::NODE_BYTES;
+        let node = MessageNode::ERTS_MESSAGE_BYTES;
         self.entries
             .iter_with_fragments()
             .map(|(_, words)| node + words.map_or(0, std::mem::size_of_val))
@@ -203,8 +200,11 @@ impl MessageQueue {
     /// Append a process-owned term to the inner queue in a receive test.
     #[cfg(test)]
     pub(crate) fn push_back(&mut self, term: Term) {
-        self.entries
-            .push_back(QueuedMessage::node(term, None, false));
+        self.entries.push_back(QueuedMessage::node(
+            term,
+            None,
+            Term::atom(arinsal_term::atoms::UNDEFINED),
+        ));
     }
 
     #[cfg(test)]
@@ -212,20 +212,20 @@ impl MessageQueue {
     // Port of erts/emulator/beam/erl_message.c:698 (erts_send_message), OTP-29.1.1.
     pub(crate) fn push_message(&mut self, message: Message) -> Result<(), VmError> {
         debug_assert!(
-            !message.combined,
+            !message.combined(),
             "a message with inline data stays in its node"
         );
-        let node = QueuedMessage::node(message.term, message.data, message.seq_nil);
+        let words = message.m;
+        let node = QueuedMessage::node(words.term, words.data, words.token);
         self.entries.push_back(node);
         Ok(())
     }
 
     /// The fragment words of messages whose data is inline in their node, with the message.
-    fn with_inline_words(&self) -> impl Iterator<Item = (&Message, Option<&[u64]>)> {
-        self.entries.iter_with_fragments().map(|(entry, words)| {
-            let message = queued(entry);
-            (message, words.filter(|_| message.combined))
-        })
+    fn with_inline_words(&self) -> impl Iterator<Item = (&MessageWords, Option<&[u64]>)> {
+        self.entries
+            .iter_with_fragments()
+            .map(|(message, words)| (message, words.filter(|_| message.combined())))
     }
 
     /// Words in message fragments that `process_info(total_heap_size)` counts for on-heap queues.
@@ -243,7 +243,7 @@ impl MessageQueue {
                             + fragment
                                 .dist_ext
                                 .as_ref()
-                                .map_or(0, crate::dist::raw::DistExtFragment::heap_words)
+                                .map_or(0, arinsal_term::dist_ext::DistExtFragment::heap_words)
                     })
             })
             .fold(0, usize::saturating_add)
@@ -256,21 +256,11 @@ impl MessageQueue {
         let mut roots = Vec::new();
         let slots = self.gc_root_slots();
         // The slots are in queue order, one walk reaches them all.
-        let mut entries = self.entries.iter().map(queued).enumerate().peekable();
+        let mut entries = self.entries.iter().enumerate().peekable();
         for slot in &slots {
             while entries.next_if(|(index, _)| *index < slot.entry).is_some() {}
             let &(_, entry) = entries.peek().expect("root index");
-            roots.push(if slot.token {
-                entry
-                    .fragment()
-                    .unwrap()
-                    .seq_token
-                    .as_ref()
-                    .unwrap()
-                    .heap_ref()
-            } else {
-                entry.term
-            });
+            roots.push(if slot.token { entry.token } else { entry.term });
         }
         (slots, roots)
     }
@@ -278,8 +268,8 @@ impl MessageQueue {
     /// Describe only message terms that already live on the process heap.
     fn gc_root_slots(&self) -> Vec<RootSlot> {
         let mut slots = Vec::new();
-        for (index, entry) in self.entries.iter().map(queued).enumerate() {
-            let on_heap = !entry.combined
+        for (index, entry) in self.entries.iter().enumerate() {
+            let on_heap = !entry.combined()
                 && !entry.has_heap_frag()
                 && entry
                     .fragment()
@@ -293,11 +283,7 @@ impl MessageQueue {
                     token: false,
                 });
             }
-            if let Some(token) = entry
-                .fragment()
-                .and_then(|fragment| fragment.seq_token.as_ref())
-                && token.heap_ref().is_pointer()
-            {
+            if entry.token.is_pointer() {
                 slots.push(RootSlot {
                     entry: index,
                     token: true,
@@ -313,15 +299,9 @@ impl MessageQueue {
         let mut entries = self.entries.iter_mut().enumerate().peekable();
         for (slot, &term) in slots.iter().zip(roots) {
             while entries.next_if(|(index, _)| *index < slot.entry).is_some() {}
-            let (_, event) = entries.peek_mut().expect("root index");
-            let entry = queued_mut(event);
+            let (_, entry) = entries.peek_mut().expect("root index");
             if slot.token {
-                if let Some(token) = entry
-                    .fragment_mut()
-                    .and_then(|fragment| fragment.seq_token.as_mut())
-                {
-                    *token.heap_ref_mut() = term;
-                }
+                entry.token = term;
             } else {
                 entry.term = term;
             }
@@ -337,12 +317,11 @@ impl MessageQueue {
         field: SaveField,
         area: &RetiredArea,
     ) -> (usize, usize) {
-        self.entries.with_signal_at(field, |event, inline| {
-            let message = queued_mut(event);
+        self.entries.with_message_at(field, |message, inline| {
             if message.is_external() {
                 return (0, 0);
             }
-            let fragment = if message.combined {
+            let fragment = if message.combined() {
                 inline
             } else {
                 message.data.as_mut().and_then(|data| {
@@ -377,9 +356,8 @@ impl MessageQueue {
         entries: &mut arinsal_sched::MessageQueueList<Event<Message>>,
         field: SaveField,
     ) -> usize {
-        entries.with_signal_at(field, |event, _| {
-            let message = queued_mut(event);
-            if message.data_attached() || message.is_external() {
+        entries.with_message_at(field, |message, _| {
+            if data_attached(message) || message.is_external() {
                 return 0;
             }
             let literals = arinsal_term::copy_literal_areas();
@@ -388,10 +366,7 @@ impl MessageQueue {
             } else {
                 0
             };
-            let token = message
-                .fragment()
-                .and_then(|data| data.seq_token.as_ref())
-                .map_or(Term::NIL, |token| token.heap_ref());
+            let token = message.token;
             let token_words = if token.is_pointer() {
                 size_object(token)
             } else {
@@ -412,16 +387,11 @@ impl MessageQueue {
                     &literals,
                 );
             }
-            if let Some(data) = message.fragment_mut() {
-                if token_words != 0 {
-                    let copied = arinsal_term::copy_struct(token, &mut heap, token_words)
-                        .expect("sized message token copy");
-                    *data.seq_token.as_mut().expect("token").heap_ref_mut() = copied;
-                }
-                data.heap = Some(arinsal_term::message::MessageHeap::Node(buffer));
-            } else {
-                message.data = Some(MessageData::heap_frag(buffer));
+            if token_words != 0 {
+                message.token = arinsal_term::copy_struct(token, &mut heap, token_words)
+                    .expect("sized message token copy");
             }
+            message.data = Some(MessageData::heap_frag(buffer));
             words
         })
     }
@@ -440,22 +410,21 @@ impl MessageQueue {
         let mut heap_need = 0;
         let mut field = self.entries.first_field();
         while let Some(node) = self.entries.node_at(field) {
-            let bad = match MessageNode::value_mut_of(node) {
+            let bad = match MessageNode::message_mut_of(node) {
                 None => false,
-                Some(event) => {
-                    let message = queued_mut(event);
+                Some(message) => {
                     if message.is_external()
                         && !super::message::erts_proc_sig_decode_dist(Some(runtime), message, true)
                     {
                         true
                     } else {
                         let term = message.term;
-                        let size =
-                            if term.is_pointer() && (!self_on_heap || message.data_attached()) {
-                                arinsal_term::size_object(term)
-                            } else {
-                                0
-                            };
+                        let size = if term.is_pointer() && (!self_on_heap || data_attached(message))
+                        {
+                            arinsal_term::size_object(term)
+                        } else {
+                            0
+                        };
                         heap_need += size;
                         messages.push(node, size);
                         false
@@ -475,32 +444,35 @@ impl MessageQueue {
     }
 }
 
-impl Message {
-    /// Whether the message data is still attached to the message (`mp->data.attached`): in
-    /// the node's inline fragment or a heap fragment of its own.
-    fn data_attached(&self) -> bool {
-        self.combined
-            || self.has_heap_frag()
-            || self
-                .fragment()
-                .is_some_and(|fragment| fragment.heap.is_some())
-    }
+/// Whether the message data is still attached to the message (`mp->data.attached`): in
+/// the node's inline fragment or a heap fragment of its own.
+fn data_attached(message: &MessageWords) -> bool {
+    message.combined()
+        || message.has_heap_frag()
+        || message
+            .fragment()
+            .is_some_and(|fragment| fragment.heap.is_some())
+}
 
-    // Port of erts/emulator/beam/erl_message.c:593-615 (erts_msg_attached_data_size_aux)
-    // and erl_message.h (erts_msg_attached_data_size), OTP-29.1.1.
-    fn gc_attached_words(&mut self, runtime: &Runtime) -> usize {
-        if self.combined || self.data.is_none() {
+// Port of erts/emulator/beam/erl_message.c:593-615 (erts_msg_attached_data_size_aux)
+// and erl_message.h (erts_msg_attached_data_size), OTP-29.1.1.
+fn gc_attached_words(message: &mut MessageWords, runtime: &Runtime) -> usize {
+    {
+        let this = &mut *message;
+        if this.combined() || this.data.is_none() {
             return 0;
         }
-        if !self.is_external() {
-            return self.heap_frag_size()
-                + self
+        if !this.is_external() {
+            return this.heap_frag_size()
+                + this
                     .fragment()
                     .and_then(|fragment| fragment.heap.as_ref())
                     .map_or(0, arinsal_term::message::MessageHeap::message_data_size);
         }
 
-        let fragment = self.fragment_mut().expect("external message data");
+        // erl_message.c (erts_msg_attached_data_size_aux): `is_not_nil(ERL_MESSAGE_TOKEN(msg))`.
+        let has_token = this.token != Term::NIL;
+        let fragment = this.fragment_mut().expect("external message data");
         let external = fragment.dist_ext.as_mut().expect("external term");
         if external.heap_size < 0 {
             external.join_payload_fragments();
@@ -513,7 +485,7 @@ impl Message {
         if external.heap_size < 0 {
             return 0;
         }
-        let token_words = if fragment.seq_token.is_some() {
+        let token_words = if has_token {
             fragment
                 .heap
                 .as_ref()
@@ -526,18 +498,10 @@ impl Message {
     }
 }
 
-// Port of erts/emulator/beam/erl_gc.c (young_gen_usage) and erl_proc_sig_queue.c
-// (erts_proc_sig_move_msgs_to_heap), OTP-29.1.1.
-fn internal_middle_message(
-    (tag, event): (usize, &mut Event<Message>),
-) -> Option<(&mut Message, &mut Term)> {
-    if arinsal_term::message::sigtag::is_signal(tag) {
-        return None;
-    }
-    let Payload::Message(message, from) = &mut event.payload else {
-        unreachable!("message tag on a control signal");
-    };
-    Some((message, from))
+/// `m[0]` and `m[1]` of a message whose data is on the heap: roots of erl_gc.c setup_rootset.
+fn visit_message_roots(message: &mut MessageWords, visit: &mut dyn FnMut(&mut Term)) {
+    visit(&mut message.term);
+    visit(&mut message.token);
 }
 
 // Port of erts/emulator/beam/erl_gc.c (young_gen_usage, setup_rootset, offset_mqueue) and
@@ -562,19 +526,26 @@ impl arinsal_term::GcMessageQueue for MessageQueue {
         {
             return;
         }
-        for event in self.entries.iter_mut() {
-            let Payload::Message(message, from) = &mut event.payload else {
-                unreachable!("the message queue holds message nodes only");
-            };
-            if !message.is_external() && !message.data_attached() {
-                message.visit_heap_roots(visit);
+        for (from, message) in self.entries.iter_mut_from() {
+            if !message.is_external() && !data_attached(message) {
+                visit_message_roots(message, visit);
                 visit(from);
             }
         }
-        for (_, event) in self.middle_queue().into_iter_mut() {
-            if let Payload::Message(message, from) = &mut event.payload
+        for node in self.middle_queue().nodes() {
+            if let Some((from, message)) = MessageNode::from_message_mut_of(node) {
+                if !message.is_external() && !data_attached(message) {
+                    visit_message_roots(message, visit);
+                    visit(from);
+                }
+            } else if arinsal_term::message::sigtag::is_heap_altact(MessageNode::tag_of(node)) {
+                // ERTS_SIG_IS_HEAP_ALTACT_MSG: the info tuple at `ERL_MESSAGE_FROM` lives on
+                // the heap (erl_gc.c setup_rootset).
+                visit(MessageNode::from_mut_of(node));
+            } else if let Some((from, event)) = MessageNode::from_value_mut_of(node)
+                && let Payload::Message(message) = &mut event.payload
                 && !message.is_external()
-                && !message.data_attached()
+                && !data_attached(message)
             {
                 message.visit_heap_roots(visit);
                 visit(from);
@@ -583,16 +554,13 @@ impl arinsal_term::GcMessageQueue for MessageQueue {
     }
 
     fn move_msgs_to_heap(&mut self, heap: &mut arinsal_term::ProcessHeap) {
-        for event in self.entries.iter_mut() {
-            let Payload::Message(message, from) = &mut event.payload else {
-                unreachable!("the message queue holds message nodes only");
-            };
+        for (from, message) in self.entries.iter_mut_from() {
             move_msg_to_heap(heap, message, from);
         }
-        for (message, from) in self
+        for (from, message) in self
             .middle_queue()
-            .into_iter_mut()
-            .filter_map(internal_middle_message)
+            .nodes()
+            .filter_map(MessageNode::from_message_mut_of)
         {
             move_msg_to_heap(heap, message, from);
         }
@@ -600,14 +568,11 @@ impl arinsal_term::GcMessageQueue for MessageQueue {
 }
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:8851-8880 (move_msg_to_heap), OTP-29.1.1.
-fn move_msg_to_heap(heap: &mut ProcessHeap, message: &mut Message, from: &mut Term) {
-    if message.is_external() || message.combined || !message.data_attached() {
+fn move_msg_to_heap(heap: &mut ProcessHeap, message: &mut MessageWords, from: &mut Term) {
+    if message.is_external() || message.combined() || !data_attached(message) {
         return;
     }
-    let token = message
-        .fragment()
-        .and_then(|fragment| fragment.seq_token.as_ref())
-        .map_or(Term::NIL, |token| token.heap_ref());
+    let token = message.token;
     let mut refs = [message.term, token, *from];
     if let Some(heap_frag) = message.take_heap_frag() {
         heap.move_message_heap(
@@ -622,18 +587,10 @@ fn move_msg_to_heap(heap: &mut ProcessHeap, message: &mut Message, from: &mut Te
         heap.move_message_heap(data, &mut refs);
     }
     message.term = refs[0];
+    message.token = refs[1];
     *from = refs[2];
-    let mut clear = false;
-    if let Some(fragment) = message.fragment_mut() {
-        if let Some(token) = fragment.seq_token.as_mut() {
-            *token.heap_ref_mut() = refs[1];
-        }
-        // mp->data.heap_frag = NULL
-        clear = fragment.seq_token.is_none();
-    }
-    if clear {
-        message.data = None;
-    }
+    // mp->data.heap_frag = NULL
+    message.data = None;
 }
 
 #[cfg(test)]
@@ -652,7 +609,7 @@ mod tests {
             Some((Pid::from_data(0), term))
         })
         .unwrap();
-        let combined_term = queued_term(&combined);
+        let combined_term = combined.message_words().term;
         let combined_node = combined.raw_header();
         process.erts_save_message_in_proc(combined);
         assert_eq!(process.heap.abi.msg_frag, Some(combined_node));
@@ -663,7 +620,7 @@ mod tests {
             Term::NIL,
             &arinsal_term::copy_literal_areas(),
         );
-        let separate_term = queued_term(&separate);
+        let separate_term = separate.message_words().term;
         let separate_node = separate.raw_header();
         process.erts_save_message_in_proc(separate);
         assert_eq!(process.heap.abi.msg_frag, Some(separate_node));

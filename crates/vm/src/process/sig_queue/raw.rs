@@ -617,10 +617,7 @@ pub(crate) unsafe fn handle_cont_signals(
                             .get(key)
                             .map_or(0, |mon| mon.nodes_monitor_count());
                         if count != 0 {
-                            event.payload = Payload::Message(
-                                Message::combined_message(message),
-                                Term::atom(arinsal_term::atoms::SYSTEM),
-                            );
+                            event.payload = Payload::Message(Message::combined_message(message));
                         }
                         (message, count)
                     });
@@ -629,7 +626,9 @@ pub(crate) unsafe fn handle_cont_signals(
                         2
                     } else {
                         let traced = tracing.is_some();
-                        sig_cont(c_p).convert_prepared_sig_to_msg(signal, traced);
+                        let event = MessageNode::value_mut_of(signal).expect("prepared message");
+                        let message_words = prepared_mut(event).take_prepared_words();
+                        sig_cont(c_p).convert_prepared_sig_to_msg(signal, message_words, traced);
                         let field = (*c_p)
                             .inbox
                             .entries
@@ -682,12 +681,15 @@ pub(crate) unsafe fn handle_cont_signals(
                                 .expect("prepared NIF select fragment")
                                 .nif_select_data();
                             crate::check_io::erts_io_handle_nif_select(fd);
-                            event.payload = Payload::Message(
-                                Message::combined_message(term),
-                                Term::atom(arinsal_term::atoms::SYSTEM),
-                            );
+                            event.payload = Payload::Message(Message::combined_message(term));
                         });
-                    sig_cont(c_p).convert_prepared_sig_to_msg(signal, tracing.is_some());
+                    let event = MessageNode::value_mut_of(signal).expect("prepared message");
+                    let message_words = prepared_mut(event).take_prepared_words();
+                    sig_cont(c_p).convert_prepared_sig_to_msg(
+                        signal,
+                        message_words,
+                        tracing.is_some(),
+                    );
                     if tracing.is_none() {
                         crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                             &mut (*c_p).psd,

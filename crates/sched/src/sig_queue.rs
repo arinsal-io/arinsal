@@ -32,34 +32,109 @@ pub(crate) mod test_value {
         }
     }
 
-    const MSG: usize = arinsal_term::message::sigtag::msg_tag(false);
     const SIGNAL: usize = arinsal_term::message::sigtag::make_tag(
         arinsal_term::message::sigtag::OP_FLUSH,
         arinsal_term::message::sigtag::TYPE_UNDEFINED,
         0,
     );
 
-    impl InSignal for Val<i32> {
-        fn tag(&self) -> usize {
-            if self.0 >= 0 { MSG } else { SIGNAL }
+    /// A test value as a message term (`m[0]`), and back.
+    pub(crate) trait TestTerm: Sized {
+        fn to_term(&self) -> arinsal_term::Term;
+        fn from_term(term: arinsal_term::Term) -> Self;
+        /// A negative number stands in for a non-message signal, which keeps its value.
+        fn is_signal(&self) -> bool {
+            false
         }
     }
 
-    impl InSignal for Val<i64> {
-        fn tag(&self) -> usize {
-            if self.0 >= 0 { MSG } else { SIGNAL }
+    impl TestTerm for i32 {
+        fn to_term(&self) -> arinsal_term::Term {
+            arinsal_term::Term::make_small(i64::from(*self))
+        }
+        fn from_term(term: arinsal_term::Term) -> Self {
+            term.as_small().expect("small") as i32
+        }
+        fn is_signal(&self) -> bool {
+            *self < 0
         }
     }
 
-    impl InSignal for Val<u32> {
-        fn tag(&self) -> usize {
-            MSG
+    impl TestTerm for i64 {
+        fn to_term(&self) -> arinsal_term::Term {
+            arinsal_term::Term::make_small(*self)
+        }
+        fn from_term(term: arinsal_term::Term) -> Self {
+            term.as_small().expect("small")
+        }
+        fn is_signal(&self) -> bool {
+            *self < 0
         }
     }
 
-    impl InSignal for Val<(usize, usize)> {
+    impl TestTerm for u32 {
+        fn to_term(&self) -> arinsal_term::Term {
+            arinsal_term::Term::make_small(i64::from(*self))
+        }
+        fn from_term(term: arinsal_term::Term) -> Self {
+            term.as_small().expect("small") as u32
+        }
+    }
+
+    impl TestTerm for (usize, usize) {
+        fn to_term(&self) -> arinsal_term::Term {
+            arinsal_term::Term::make_small(((self.0 << 32) | self.1) as i64)
+        }
+        fn from_term(term: arinsal_term::Term) -> Self {
+            let word = term.as_small().expect("small") as usize;
+            (word >> 32, word & 0xffff_ffff)
+        }
+    }
+
+    impl<T: TestTerm> Val<T> {
+        /// The value a message node carries in `m[0]`.
+        pub(crate) fn of(message: &arinsal_term::message::MessageWords) -> Self {
+            Val(T::from_term(message.term))
+        }
+    }
+
+    /// The value of a node a queue holds: `m[0]` of a message, the value of a signal.
+    pub(crate) fn node_val<T: TestTerm + Copy>(node: NonNull<SignalNode<Val<T>>>) -> Val<T> {
+        match OwnedSignal::message_of(node) {
+            Some(message) => Val::of(message),
+            None => *OwnedSignal::value_of(node).expect("a signal value"),
+        }
+    }
+
+    /// The value of a node taken out of a queue: `m[0]` of a message, the value of a signal.
+    pub(crate) fn val<T: TestTerm>(node: OwnedSignal<Val<T>>) -> Val<T> {
+        if node.is_message() {
+            let (words, fragment) = node.split_message();
+            debug_assert!(fragment.is_none());
+            Val::of(&words)
+        } else {
+            node.into_value()
+        }
+    }
+
+    impl<T: TestTerm> InSignal for Val<T> {
         fn tag(&self) -> usize {
-            MSG
+            if self.0.is_signal() {
+                SIGNAL
+            } else {
+                self.0.to_term().word() as usize
+            }
+        }
+
+        fn into_node(self) -> OwnedSignal<Self> {
+            if self.0.is_signal() {
+                OwnedSignal::new(SIGNAL, self)
+            } else {
+                OwnedSignal::new_message(
+                    arinsal_term::message::MessageWords::immediate(self.0.to_term()),
+                    0,
+                )
+            }
         }
     }
 }
@@ -75,11 +150,15 @@ pub use msgq::{
 };
 pub use raw::YieldAdjMsgQOwner;
 
-/// A link to a node of a queue (`ErtsMessage *`).
-pub(crate) type NodePtr<T> = NonNull<SignalNode<T>>;
+/// A link to a node of a queue (`ErtsMessage *`): the queues walk and relink nodes through
+/// the `ERL_MESSAGE_REF_FIELDS__`/`ErtsSignalCommon` words and tell them apart by tag.
+pub type NodePtr = NonNull<arinsal_term::message::ErtsMessageRef>;
 
 /// An `ErtsMessage **`: the slot that links to a signal.
-pub(crate) type InqField<T> = *mut Option<NodePtr<T>>;
+pub(crate) type InqField = *mut Option<NodePtr>;
+
+/// `ErtsSignalCommon` words of a linked node.
+pub(crate) use arinsal_term::message::ErtsMessageRef as Sig;
 
 /// An in-queue (`ErtsSignalInQueue`, also the queue of a sender buffer): `first`, `last`, the
 /// messages after the last non-message signal (`mlenoffs`) and the links to the first and the
@@ -88,14 +167,16 @@ pub(crate) type InqField<T> = *mut Option<NodePtr<T>>;
 // Port of erts/emulator/beam/erl_message.h (ErtsSignalInQueue, ErtsMsgQNMSigs), OTP-29.1.1.
 #[repr(C)]
 pub struct SignalQueue<T: SignalHost> {
-    first: UnsafeCell<Option<NodePtr<T>>>,
-    last: InqField<T>,
+    first: UnsafeCell<Option<NodePtr>>,
+    last: InqField,
     /// `mlenoffs`: messages after the last non-message signal.
     mlenoffs: isize,
     /// `nmsigs.next`: the field that points at the first non-message signal.
-    nmsigs_next: InqField<T>,
+    nmsigs_next: InqField,
     /// `nmsigs.last`: the field that points at the last non-message signal.
-    nmsigs_last: InqField<T>,
+    nmsigs_last: InqField,
+    /// The queue owns the signals of its nodes.
+    _signals: PhantomData<T>,
 }
 
 // SAFETY: the queue owns its nodes like a `Vec` owns its values.
@@ -109,6 +190,7 @@ impl<T: SignalHost> SignalQueue<T> {
             mlenoffs: 0,
             nmsigs_next: null_mut(),
             nmsigs_last: null_mut(),
+            _signals: PhantomData,
         }
     }
 }
@@ -122,15 +204,16 @@ impl<T: SignalHost> Drop for SignalQueue<T> {
             if RecvMarker::is_marker_node(current) {
                 continue;
             }
-            // SAFETY: the queue owned the node, which came from `OwnedSignal::into_raw`.
-            drop(unsafe { OwnedSignal::from_raw(current) });
+            drop(raw::owned_signal::<T>(current));
         }
     }
 }
 
 impl<T: SignalHost + std::fmt::Debug> std::fmt::Debug for SignalQueue<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.iter()).finish()
+        f.debug_struct("SignalQueue")
+            .field("mlenoffs", &self.mlenoffs)
+            .finish_non_exhaustive()
     }
 }
 
@@ -143,11 +226,11 @@ impl<T: SignalHost> SignalQueue<T> {
         self.last = self.first_field();
     }
 
-    fn first_field(&self) -> InqField<T> {
+    fn first_field(&self) -> InqField {
         self.first.get()
     }
 
-    fn first_node(&self) -> Option<NodePtr<T>> {
+    fn first_node(&self) -> Option<NodePtr> {
         raw::load_next(self.first_field())
     }
 
@@ -182,10 +265,10 @@ impl<T: SignalHost> SignalQueue<T> {
         let mut next = self.nmsigs_next;
         while !next.is_null() {
             let nmsig = raw::load_next(next).expect("nmsigs.next names a signal");
-            if OwnedSignal::mlenoffs_of(nmsig) != 0 {
+            if Sig::mlenoffs(nmsig) != 0 {
                 return true;
             }
-            next = OwnedSignal::specific_of(nmsig);
+            next = Sig::specific(nmsig);
         }
         false
     }
@@ -194,18 +277,18 @@ impl<T: SignalHost> SignalQueue<T> {
     /// half queued as the signal itself, which has no value to lend before it is taken out).
     pub fn front(&self) -> Option<&T> {
         // The queue owns its nodes; the borrow of the queue covers the node.
-        OwnedSignal::value_of(self.first_node()?)
+        raw::value_of(self.first_node()?)
     }
 
     /// [`SignalQueue::front`], mutably.
     pub fn front_mut(&mut self) -> Option<&mut T> {
         // As in `front`, with the queue borrowed exclusively.
-        OwnedSignal::value_mut_of(self.first_node()?)
+        raw::value_mut_of(self.first_node()?)
     }
 
     /// `*last = first; last = &last_node->next` in `enqueue_signals` and `LINK_MESSAGE`.
     #[inline]
-    fn link_tail(&mut self, first: NodePtr<T>, last: NodePtr<T>) {
+    fn link_tail(&mut self, first: NodePtr, last: NodePtr) {
         raw::store_next(self.last, Some(first));
         self.last = raw::next_field(last);
     }
@@ -214,7 +297,7 @@ impl<T: SignalHost> SignalQueue<T> {
     // Port of erts/emulator/beam/erl_message.h (LINK_MESSAGE), OTP-29.1.1.
     #[inline]
     pub(crate) fn link_message(&mut self, message: OwnedSignal<T>) {
-        let node = message.into_raw();
+        let node = raw::into_node(message);
         self.link_tail(node, node);
         self.mlenoffs += 1;
     }
@@ -222,13 +305,8 @@ impl<T: SignalHost> SignalQueue<T> {
     /// Attach a detached message-only run. `first` owns the head and `last` is the final node's
     /// null `next` field. Ownership of all nodes in the run passes to the queue.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:898 (enqueue_signals), OTP-29.1.1.
-    pub(crate) fn link_message_run(
-        &mut self,
-        first: OwnedSignal<T>,
-        last: InqField<T>,
-        len: usize,
-    ) {
-        raw::store_next(self.last, Some(first.into_raw()));
+    pub(crate) fn link_message_run(&mut self, first: OwnedSignal<T>, last: InqField, len: usize) {
+        raw::store_next(self.last, Some(raw::into_node(first)));
         self.last = last;
         self.mlenoffs += len as isize;
     }
@@ -240,11 +318,11 @@ impl<T: SignalHost> SignalQueue<T> {
         first: &mut OwnedSignal<T>,
         last: Option<&mut OwnedSignal<T>>,
         num_msgs: usize,
-    ) -> InqField<T> {
+    ) -> InqField {
         let Some(last) = last else {
             if num_msgs == 0 {
                 first.clear_next();
-                OwnedSignal::<T>::set_specific_of(first.raw_header().cast(), std::ptr::null_mut());
+                Sig::set_specific(first.raw_header().cast(), std::ptr::null_mut());
             }
             return null_mut();
         };
@@ -255,12 +333,12 @@ impl<T: SignalHost> SignalQueue<T> {
         let next = raw::next_field(first);
         raw::store_next(next, Some(last));
         if num_msgs == 0 {
-            OwnedSignal::set_mlenoffs_of(last, 0);
-            OwnedSignal::set_specific_of(last, std::ptr::null_mut());
-            OwnedSignal::set_specific_of(first, next);
+            Sig::set_mlenoffs(last, 0);
+            Sig::set_specific(last, std::ptr::null_mut());
+            Sig::set_specific(first, next);
             next
         } else {
-            OwnedSignal::set_specific_of(first, std::ptr::null_mut());
+            Sig::set_specific(first, std::ptr::null_mut());
             null_mut()
         }
     }
@@ -272,15 +350,15 @@ impl<T: SignalHost> SignalQueue<T> {
         &mut self,
         first: OwnedSignal<T>,
         last: Option<OwnedSignal<T>>,
-        last_next: InqField<T>,
+        last_next: InqField,
         num_msgs: usize,
     ) -> u32 {
         use crate::mailbox::psflg;
 
         let nmsig = non_message_signal(&first);
-        let first = first.into_raw();
+        let first = raw::into_node(first);
         let this = self.last;
-        let last = last.map_or(first, OwnedSignal::into_raw);
+        let last = last.map_or(first, raw::into_node);
         self.link_tail(first, last);
 
         let mut set = if num_msgs != 0 {
@@ -291,13 +369,13 @@ impl<T: SignalHost> SignalQueue<T> {
         if nmsig {
             if !self.nmsigs_next.is_null() {
                 let sig = raw::load_next(self.nmsigs_last).expect("nmsigs.last names a signal");
-                debug_assert!(OwnedSignal::specific_of(sig).is_null());
-                OwnedSignal::set_specific_of(sig, this);
+                debug_assert!(Sig::specific(sig).is_null());
+                Sig::set_specific(sig, this);
             } else {
                 self.nmsigs_next = this;
                 set |= psflg::NMSG_SIG_IN_Q;
             }
-            OwnedSignal::set_mlenoffs_of(first, self.mlenoffs);
+            Sig::set_mlenoffs(first, self.mlenoffs);
             self.mlenoffs = 0;
             self.nmsigs_last = if last_next.is_null() { this } else { last_next };
         }
@@ -306,14 +384,14 @@ impl<T: SignalHost> SignalQueue<T> {
     }
 
     /// Unlink the first node, keeping `nmsigs` and the message offsets.
-    fn pop_front_node(&mut self) -> Option<NonNull<SignalNode<T>>> {
+    fn pop_front_node(&mut self) -> Option<NodePtr> {
         let first = self.first_node()?;
         let head = self.first_field();
         let next_field = raw::next_field(first);
-        if arinsal_term::message::sigtag::is_signal(OwnedSignal::tag_of(first)) {
+        if arinsal_term::message::sigtag::is_signal(Sig::tag(first)) {
             debug_assert_eq!(self.nmsigs_next, head);
-            debug_assert_eq!(OwnedSignal::mlenoffs_of(first), 0);
-            self.nmsigs_next = OwnedSignal::specific_of(first);
+            debug_assert_eq!(Sig::mlenoffs(first), 0);
+            self.nmsigs_next = Sig::specific(first);
             if self.nmsigs_next.is_null() {
                 self.nmsigs_last = null_mut();
             }
@@ -321,7 +399,7 @@ impl<T: SignalHost> SignalQueue<T> {
             self.mlenoffs -= 1;
         } else {
             let nmsig = raw::load_next(self.nmsigs_next).expect("nmsigs.next names a signal");
-            OwnedSignal::set_mlenoffs_of(nmsig, OwnedSignal::mlenoffs_of(nmsig) - 1);
+            Sig::set_mlenoffs(nmsig, Sig::mlenoffs(nmsig) - 1);
         }
         if self.nmsigs_next == next_field {
             self.nmsigs_next = head;
@@ -352,11 +430,11 @@ impl<T: SignalHost> SignalQueue<T> {
                 self.nmsigs_next = next;
             } else {
                 let sig = raw::load_next(self.nmsigs_last).expect("nmsigs.last names a signal");
-                debug_assert!(OwnedSignal::specific_of(sig).is_null());
-                OwnedSignal::set_specific_of(sig, next);
+                debug_assert!(Sig::specific(sig).is_null());
+                Sig::set_specific(sig, next);
             }
             self.nmsigs_last = other.relink_head(other.nmsigs_last, first_queue_last);
-            OwnedSignal::set_mlenoffs_of(nmsig, OwnedSignal::mlenoffs_of(nmsig) + self.mlenoffs);
+            Sig::set_mlenoffs(nmsig, Sig::mlenoffs(nmsig) + self.mlenoffs);
             self.mlenoffs = other.mlenoffs;
         }
         raw::store_next(first_queue_last, Some(first));
@@ -365,7 +443,7 @@ impl<T: SignalHost> SignalQueue<T> {
     }
 
     /// Translate a link into this queue's head to the slot at the splice point.
-    fn relink_head(&self, field: InqField<T>, splice: InqField<T>) -> InqField<T> {
+    fn relink_head(&self, field: InqField, splice: InqField) -> InqField {
         if field == self.first_field() {
             splice
         } else {
@@ -373,18 +451,15 @@ impl<T: SignalHost> SignalQueue<T> {
         }
     }
 
-    pub fn iter(&self) -> Iter<'_, T> {
-        Iter {
-            node: self.first_node(),
-            _queue: PhantomData,
-        }
-    }
-
-    pub fn iter_mut(&mut self) -> IterMut<'_, T> {
-        IterMut {
-            node: self.first_node(),
-            _queue: PhantomData,
-        }
+    /// The nodes first to last (`ErtsMessage *`), for a walk that switches on each node's
+    /// tag (`ERTS_SIG_IS_MSG`); a node is not unlinked while the walk lends it.
+    pub fn nodes(&mut self) -> impl Iterator<Item = NonNull<SignalNode<T>>> + use<T> {
+        let mut next = self.first_node();
+        std::iter::from_fn(move || {
+            let node = next?;
+            next = raw::load_next(raw::next_field(node));
+            Some(raw::typed(node))
+        })
     }
 }
 
@@ -398,83 +473,13 @@ impl<T: InSignal> SignalQueue<T> {
 
     /// Allocate a node for `value` and link it at the end.
     pub fn push_back(&mut self, value: T) {
-        self.push_back_node(OwnedSignal::new(value.tag(), value));
+        self.push_back_node(value.into_node());
     }
 
     /// Take the first node out.
     pub fn pop_front_signal(&mut self) -> Option<OwnedSignal<T>> {
         let node = self.pop_front_node()?;
-        // SAFETY: the queue owned the node, which came from `OwnedSignal::into_raw`.
-        Some(unsafe { OwnedSignal::from_raw(node) })
-    }
-
-    /// Take the first signal out and free its node.
-    pub fn pop_front(&mut self) -> Option<T> {
-        self.pop_front_signal().map(OwnedSignal::into_value)
-    }
-}
-
-/// Signals of a queue, first to last.
-pub struct Iter<'a, T: SignalHost> {
-    node: Option<NonNull<SignalNode<T>>>,
-    _queue: PhantomData<&'a SignalQueue<T>>,
-}
-
-impl<'a, T: SignalHost> Iterator for Iter<'a, T> {
-    type Item = &'a T;
-
-    fn next(&mut self) -> Option<&'a T> {
-        // Lazy nodes have no value to lend and are skipped.
-        loop {
-            let node = self.node?;
-            // SAFETY: the iterator borrows the queue, which owns the node.
-            let (value, next) = unsafe { (OwnedSignal::value_of(node), (*node.as_ptr()).next) };
-            self.node = next;
-            if value.is_some() {
-                return value;
-            }
-        }
-    }
-}
-
-/// Signals of a queue, first to last, mutably.
-pub struct IterMut<'a, T: SignalHost> {
-    node: Option<NonNull<SignalNode<T>>>,
-    _queue: PhantomData<&'a mut SignalQueue<T>>,
-}
-
-impl<'a, T: SignalHost> Iterator for IterMut<'a, T> {
-    type Item = &'a mut T;
-
-    fn next(&mut self) -> Option<&'a mut T> {
-        // Lazy nodes have no value to lend and are skipped.
-        loop {
-            let node = self.node?;
-            // SAFETY: the iterator borrows the queue exclusively, and yields each node once.
-            let (value, next) = unsafe { (OwnedSignal::value_mut_of(node), (*node.as_ptr()).next) };
-            self.node = next;
-            if value.is_some() {
-                return value;
-            }
-        }
-    }
-}
-
-impl<'a, T: SignalHost> IntoIterator for &'a SignalQueue<T> {
-    type Item = &'a T;
-    type IntoIter = Iter<'a, T>;
-
-    fn into_iter(self) -> Iter<'a, T> {
-        self.iter()
-    }
-}
-
-impl<'a, T: SignalHost> IntoIterator for &'a mut SignalQueue<T> {
-    type Item = &'a mut T;
-    type IntoIter = IterMut<'a, T>;
-
-    fn into_iter(self) -> IterMut<'a, T> {
-        self.iter_mut()
+        Some(raw::owned_signal(node))
     }
 }
 
@@ -483,7 +488,7 @@ mod tests {
     use super::*;
     use similar_asserts::assert_eq;
 
-    use super::test_value::Val;
+    use super::test_value::{Val, node_val, val};
 
     /// The non-message chain from `nmsigs.next` through `specific.next`: each signal's value and
     /// `mlenoffs`, then the queue's trailing `mlenoffs`. Checks that `nmsigs.last` names the
@@ -495,11 +500,11 @@ mod tests {
         while !field.is_null() {
             let node = raw::load_next(field).expect("non-message signal");
             out.push((
-                OwnedSignal::value_of(node).unwrap().0,
-                OwnedSignal::mlenoffs_of(node),
+                raw::value_of::<Val<i64>>(node).unwrap().0,
+                Sig::mlenoffs(node),
             ));
             last = Some(field);
-            field = OwnedSignal::specific_of(node);
+            field = Sig::specific(node);
         }
         assert_eq!(NonNull::new(queue.nmsigs_last).map(NonNull::as_ptr), last);
         assert_eq!(raw::load_next(queue.last), None);
@@ -528,19 +533,25 @@ mod tests {
         assert!(second.is_empty());
         assert_eq!(chain(&first), (vec![(-2, 1), (-5, 2), (-6, 0)], 1));
         assert_eq!(
-            first.iter().map(|v| v.0).collect::<Vec<_>>(),
+            first.nodes().map(|n| node_val(n).0).collect::<Vec<_>>(),
             [1, -2, 3, 4, -5, -6, 7]
         );
-        for value in first.iter_mut() {
-            value.0 *= 10;
+        for node in first.nodes() {
+            match OwnedSignal::message_mut_of(node) {
+                Some(message) => {
+                    message.term =
+                        arinsal_term::Term::make_small(message.term.as_small().unwrap() * 10);
+                }
+                None => OwnedSignal::value_mut_of(node).unwrap().0 *= 10,
+            }
         }
-        assert_eq!(first.pop_front(), Some(Val(10)));
+        assert_eq!(first.pop_front_signal().map(val), Some(Val(10)));
         assert_eq!(chain(&first), (vec![(-20, 0), (-50, 2), (-60, 0)], 1));
-        assert_eq!(first.pop_front(), Some(Val(-20)));
+        assert_eq!(first.pop_front_signal().map(val), Some(Val(-20)));
         assert_eq!(chain(&first), (vec![(-50, 2), (-60, 0)], 1));
-        assert_eq!(first.pop_front(), Some(Val(30)));
-        assert_eq!(first.pop_front(), Some(Val(40)));
-        assert_eq!(first.pop_front(), Some(Val(-50)));
+        assert_eq!(first.pop_front_signal().map(val), Some(Val(30)));
+        assert_eq!(first.pop_front_signal().map(val), Some(Val(40)));
+        assert_eq!(first.pop_front_signal().map(val), Some(Val(-50)));
         assert_eq!(chain(&first), (vec![(-60, 0)], 1));
         // A queue starting with a non-message signal appended to one without any.
         second.push_back(Val(-8));
@@ -553,15 +564,22 @@ mod tests {
         first.append(&mut third);
         assert_eq!(chain(&first), (vec![(-60, 0), (-8, 2)], 1));
         assert_eq!(
-            first.iter().map(|v| v.0).collect::<Vec<_>>(),
+            first.nodes().map(|n| node_val(n).0).collect::<Vec<_>>(),
             [-60, 70, 11, -8, 9]
         );
         assert!(first.has_messages() && first.has_non_messages());
-        while first.pop_front().is_some() {}
+        while first.pop_front_signal().map(val).is_some() {}
         assert!(first.is_empty());
         assert_eq!(chain(&first), (vec![], 0));
         first.push_back(Val(7));
-        assert_eq!(first.front(), Some(&Val(7)));
+        assert_eq!(
+            first
+                .nodes()
+                .next()
+                .and_then(OwnedSignal::message_of)
+                .map(Val::of),
+            Some(Val(7))
+        );
         assert!(first.has_messages() && !first.has_non_messages());
     }
 
@@ -577,7 +595,11 @@ mod tests {
         }
         impl InSignal for Counted {
             fn tag(&self) -> usize {
-                arinsal_term::message::sigtag::msg_tag(false)
+                arinsal_term::message::sigtag::make_tag(
+                    arinsal_term::message::sigtag::OP_FLUSH,
+                    arinsal_term::message::sigtag::TYPE_UNDEFINED,
+                    0,
+                )
             }
         }
         let mut queue = SignalQueue::new_unbound();

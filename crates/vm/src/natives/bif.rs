@@ -1718,8 +1718,13 @@ fn link_opt(
             Err((arinsal_sched::Error::NoProcess, node)) => {
                 let link = crate::monitor_link::Link::from_signal_header(node.into_raw().cast());
                 let from = Term::from(pid);
-                let signal =
-                    Message::link_exit_signal(from, from, Term::atom(atoms::NOPROC), None, None);
+                let signal = Message::link_exit_signal(
+                    from,
+                    from,
+                    Term::atom(atoms::NOPROC),
+                    None,
+                    Term::NIL,
+                );
                 scheduler.proc_queue_signal(from, me, signal);
                 drop(link);
             }
@@ -1758,7 +1763,7 @@ fn link_opt(
             // trapping exits, converts it with insert_prepared_prio_msg if the link is
             // ERTS_ML_FLG_PRIO_ML.
             let signal =
-                Message::link_exit_signal(other, other, Term::atom(atoms::NOPROC), None, None);
+                Message::link_exit_signal(other, other, Term::atom(atoms::NOPROC), None, Term::NIL);
             process
                 .runtime
                 .scheduler()?
@@ -1811,7 +1816,7 @@ fn link_old_local_pid(
         other,
         Term::atom(atoms::NOPROC),
         None,
-        None,
+        Term::NIL,
     );
     scheduler.proc_queue_signal(other, me, signal);
     link_prio_item_change(process, before, priority);
@@ -2273,7 +2278,7 @@ fn spawn_request(
             tag,
             reference,
             Term::atom(error),
-            None,
+            Term::NIL,
         )?;
     }
     Ok(reference)

@@ -242,35 +242,37 @@ impl Process {
         use arinsal_term::message::sigtag;
 
         let tag = MessageNode::tag_of(signal);
-        let event = MessageNode::value_of(signal).expect("queued alternative-action message");
-        let Payload::Message(message, _) = &event.payload else {
-            unreachable!("the alternative-action signal holds a message");
-        };
-        // erl_proc_sig_queue.c (get_altact_msg_data): the local signal carries the
-        // sender, message, optional alias and optional token in its info tuple.
+        // erl_proc_sig_queue.c (get_altact_msg_data): a local signal carries the sender, the
+        // message, the optional alias, the optional token and, for a heap-fragment signal, the
+        // fragment's address in the info tuple its `ERL_MESSAGE_FROM` refers to.
         let local = sigtag::is_local_altact(tag).then(|| {
             let extra = sigtag::xtra(tag);
-            let mut fields = arinsal_term::raw::Tuple::try_from(message.term)
+            let mut fields = arinsal_term::raw::Tuple::try_from(MessageNode::from_of(signal))
                 .expect("local alternative-action info tuple")
                 .elements();
-            let _from = fields.next().expect("alternative-action sender");
+            let from = fields.next().expect("alternative-action sender");
             let term = fields.next().expect("alternative-action message");
             let alias = if extra & sigtag::ALTACT_ALIAS != 0 {
                 fields.next().expect("alternative-action alias")
             } else {
                 Term::NIL
             };
-            let token = if extra & sigtag::ALTACT_TOKEN != 0 && !message.seq_nil {
+            let token = if extra & sigtag::ALTACT_TOKEN != 0 {
                 fields.next().expect("alternative-action token")
             } else {
                 Term::NIL
             };
-            (term, alias, token, extra & sigtag::ALTACT_PRIO != 0)
+            (from, term, alias, token, extra & sigtag::ALTACT_PRIO != 0)
         });
-        let (alias, priority) = local.map_or_else(
-            || (message.alias, message.is_priority()),
-            |(_, alias, _, priority)| (alias, priority),
-        );
+        // erl_proc_sig_queue.c (get_altact_msg_data): a distribution signal carries the
+        // sender, the optional alias and the optional token in its combined fragment.
+        let (alias, token, priority) = match local {
+            Some((_, _, alias, token, priority)) => (alias, token, priority),
+            None => {
+                let (_, alias, token) = MessageNode::dist_altact_data_of(signal);
+                (alias, token, sigtag::xtra(tag) & sigtag::ALTACT_PRIO != 0)
+            }
+        };
         let Some((alias_priority, prio_alias_deactivated)) = self.alias_message_accepted(alias)
         else {
             drop(self.sig_cont_mut().remove_nm_sig(signal, None));
@@ -278,29 +280,52 @@ impl Process {
         };
 
         let mut cnt = 1;
-        let event = MessageNode::value_mut_of(signal).expect("queued alternative-action message");
-        let message = queued_mut(event);
-        message.alias = Term::NIL;
-        if let Some((term, _, token_term, _)) = local {
-            message.term = term;
-            if token_term == Term::NIL {
-                message.seq_nil = true;
+        if let Some((from, term, _, token, _)) = local {
+            // erl_proc_sig_queue.c:6115-6131 (handle_altact_msg): `ERL_MESSAGE_FROM(sig) =
+            // from`, then the signal becomes the message with the data of its type.
+            let data = match sigtag::ty(tag) {
+                sigtag::TYPE_HEAP => None,
+                sigtag::TYPE_OFF_HEAP => Some(MessageData::combined()),
+                _ => Some(MessageData::heap_frag(
+                    MessageNode::take_altact_heap_frag_of(signal),
+                )),
+            };
+            *MessageNode::from_mut_of(signal) = from;
+            let words = MessageWords { data, term, token };
+            if priority && alias_priority {
+                let mut node = self.sig_cont_mut().remove_nm_sig(signal, None);
+                node.convert_to_message(words);
+                let (_, cost) = self.convert_prepared_signal(next, node, true, traced);
+                cnt += cost;
             } else {
-                let owned = arinsal_term::to_owned(token_term).expect("local sequential token");
-                let mut token = crate::seq_trace::Token::from_dist(&owned)
-                    .expect("well-formed local sequential token")
-                    .expect("non-nil sequential token");
-                *token.heap_ref_mut() = token_term;
-                message.attach_seq_token(token);
+                self.sig_cont_mut()
+                    .convert_prepared_sig_to_msg(signal, words, traced);
+                if !traced {
+                    crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
+                        &mut self.psd,
+                        &mut self.inbox,
+                        self.runtime,
+                        self.heap.abi.self_pid,
+                    );
+                }
             }
-        }
-        if priority && alias_priority {
-            let mut node = self.sig_cont_mut().remove_nm_sig(signal, None);
-            let message = queued_mut(&mut node);
-            // erl_proc_sig_queue.c:6191-6196: decode a priority message before insertion.
-            if message.is_external() {
+        } else {
+            // erl_proc_sig_queue.c:6136-6198 (ERTS_SIG_Q_TYPE_DIST, ERTS_SIG_Q_TYPE_DIST_FRAG):
+            // the message data is a buffer of its own, so the signal is replaced by a message
+            // reference that takes it over (the fragmented case of erts).
+            let words = MessageWords {
+                data: MessageNode::take_dist_altact_data_of(signal),
+                term: Term::NON_VALUE,
+                token,
+            };
+            let mut message = MessageNode::new_message(words, 0);
+            message.set_from(MessageNode::from_of(signal));
+            if priority && alias_priority {
+                drop(self.sig_cont_mut().remove_nm_sig(signal, None));
+                // erl_proc_sig_queue.c:6191-6196: decode a priority message before insertion.
                 cnt = 50;
-                if !erts_proc_sig_decode_dist(Some(self.runtime), message, true) {
+                if !erts_proc_sig_decode_dist(Some(self.runtime), message.message_words_mut(), true)
+                {
                     if prio_alias_deactivated {
                         Self::prio_item_deleted(
                             &mut self.inbox,
@@ -311,24 +336,24 @@ impl Process {
                     }
                     return cnt;
                 }
-            }
-            let (_, cost) = self.convert_prepared_signal(next, node, true, traced);
-            cnt += cost;
-        } else {
-            if priority {
-                let event =
-                    MessageNode::value_mut_of(signal).expect("queued alternative-action message");
-                queued_mut(event).priority = false;
-            }
-            self.sig_cont_mut()
-                .convert_prepared_sig_to_msg(signal, traced);
-            if !traced {
-                crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                    &mut self.psd,
-                    &mut self.inbox,
-                    self.runtime,
-                    self.heap.abi.self_pid,
-                );
+                let (_, cost) = self.convert_prepared_signal(next, message, true, traced);
+                cnt += cost;
+            } else {
+                let sig = self.sig_cont_mut().convert_to_msg(signal, message, traced);
+                drop(sig);
+                cnt += if sigtag::ty(tag) == sigtag::TYPE_DIST_FRAG {
+                    8
+                } else {
+                    1
+                };
+                if !traced {
+                    crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
+                        &mut self.psd,
+                        &mut self.inbox,
+                        self.runtime,
+                        self.heap.abi.self_pid,
+                    );
+                }
             }
         }
         // The queue stays installed until the message has been inserted.

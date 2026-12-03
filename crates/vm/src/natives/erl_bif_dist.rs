@@ -350,7 +350,14 @@ fn send_spawn_error(
     if no_error_msg {
         return Ok(());
     }
-    super::erl_process::erts_send_local_spawn_reply(process, None, tag, reference, reason, None)
+    super::erl_process::erts_send_local_spawn_reply(
+        process,
+        None,
+        tag,
+        reference,
+        reason,
+        Term::NIL,
+    )
 }
 
 fn badarg() -> VmError {

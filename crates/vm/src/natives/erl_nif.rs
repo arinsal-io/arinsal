@@ -144,11 +144,10 @@ pub(crate) fn send_trace_message(
         if msg_env.is_null() {
             crate::process::Message::copy_from(msg).ok()
         } else {
-            let token = caller.map(|sender| super::nif::message_env_seq_token(sender, target, msg));
             let mut message =
                 crate::process::Message::from_nif_env(msg, arinsal_nif::take_message_heap(msg_env));
-            if let Some(token) = token {
-                message.apply_seq_state(token);
+            if let Some(sender) = caller {
+                super::nif::message_env_seq_token(sender, target, &mut message);
             }
             Some(message)
         }
@@ -312,10 +311,9 @@ impl arinsal_drv::NifSelectMessage for SelectEvent {
             .and_then(crate::process::Runtime::scheduler_if_started)
             .expect("readiness delivery follows scheduler initialization");
         let SelectEvent { recipient, message } = *self;
-        if matches!(
-            message.payload,
-            arinsal_sched::Payload::Signal(arinsal_sched::Signal::NifSelect)
-        ) {
+        // erl_check_io.c (send_select_msg): `ERL_MESSAGE_TERM(e->mp) == THE_NON_VALUE`, word
+        // 2 of the node, tells a select signal from a message.
+        if !message.is_message() {
             if let Err(undelivered) = scheduler.erts_proc_sig_send_nif_select(recipient, message) {
                 let (_, fd) = crate::process::nif_select_signal_data(&undelivered);
                 crate::check_io::erts_io_clear_nif_select(fd);

@@ -9,7 +9,7 @@
 
 mod raw;
 
-use super::external_dec_size::{B2tSizeState, B2tValidation, decoded_size};
+use super::external_dec_size::{B2tSizeState, B2tValidation, ValidatedBytes, decoded_size};
 use super::external_dec_term::{
     B2tDecodeContext, DecCtx, DecFlags, dec_term, map_term_build_error,
 };
@@ -324,7 +324,7 @@ impl B2tContext {
         let B2tPhase::Decode(dc, validation) = &mut self.phase else {
             unreachable!("B2TDecode requires the decode context");
         };
-        let validated = validation.validated_bytes(bytes).ok_or(TermError::BadArg)?;
+        let validated = ValidatedBytes::of(Some(*validation), bytes).ok_or(TermError::BadArg)?;
         let mut factory = dc.factory.take().expect("initialized decode factory");
         let mut fac = factory.open(heap);
         let mut flags = DecFlags {
