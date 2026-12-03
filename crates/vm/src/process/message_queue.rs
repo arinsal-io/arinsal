@@ -215,8 +215,8 @@ impl MessageQueue {
             !message.combined(),
             "a message with inline data stays in its node"
         );
-        let words = message.m;
-        let node = QueuedMessage::node(words.term, words.data, words.token);
+        let mut words = message.m;
+        let node = QueuedMessage::node(words.term, words.data.take(), words.token);
         self.entries.push_back(node);
         Ok(())
     }
@@ -228,10 +228,21 @@ impl MessageQueue {
             .map(|(message, words)| (message, words.filter(|_| message.combined())))
     }
 
-    /// Words in message fragments that `process_info(total_heap_size)` counts for on-heap queues.
-    // Port of erts/emulator/beam/erl_message.h (erts_msg_attached_data_size), OTP-29.1.1.
-    pub(crate) fn attached_message_words(&self) -> usize {
+    /// Words in message fragments that `process_info(total_heap_size)` counts for on-heap
+    /// queues: `erts_msg_attached_data_size` of every message with attached data. An
+    /// undecoded distribution message counts the heap its payload decodes to, which is
+    /// cached in its `edep->heap_size`.
+    // Port of erts/emulator/beam/erl_bif_info.c:2032-2041 (total_heap_size) and
+    // erl_message.h (erts_msg_attached_data_size), OTP-29.1.1.
+    pub(crate) fn attached_message_words(&mut self, runtime: &Runtime) -> usize {
+        let external = self
+            .entries
+            .iter_mut()
+            .filter(|message| message.is_external() && message.data.is_some())
+            .map(|message| erts_msg_attached_data_size_aux(message, runtime))
+            .fold(0, usize::saturating_add);
         self.with_inline_words()
+            .filter(|(entry, _)| !entry.is_external())
             .map(|(entry, inline)| {
                 inline.map_or(0, <[u64]>::len)
                     + entry.heap_frag_size()
@@ -240,13 +251,9 @@ impl MessageQueue {
                             .heap
                             .as_ref()
                             .map_or(0, arinsal_term::message::MessageHeap::message_data_size)
-                            + fragment
-                                .dist_ext
-                                .as_ref()
-                                .map_or(0, arinsal_term::dist_ext::DistExtFragment::heap_words)
                     })
             })
-            .fold(0, usize::saturating_add)
+            .fold(external, usize::saturating_add)
     }
 
     /// Obtain and later rewrite only the mailbox entries scanned by process GC: the message
@@ -454,48 +461,46 @@ fn data_attached(message: &MessageWords) -> bool {
             .is_some_and(|fragment| fragment.heap.is_some())
 }
 
-// Port of erts/emulator/beam/erl_message.c:593-615 (erts_msg_attached_data_size_aux)
-// and erl_message.h (erts_msg_attached_data_size), OTP-29.1.1.
+/// `erts_msg_attached_data_size` of a message whose data is attached and not the node's
+/// combined fragment (the messages erl_gc.c young_gen_usage counts).
+// Port of erts/emulator/beam/erl_message.h (erts_msg_attached_data_size), OTP-29.1.1.
 fn gc_attached_words(message: &mut MessageWords, runtime: &Runtime) -> usize {
-    {
-        let this = &mut *message;
-        if this.combined() || this.data.is_none() {
-            return 0;
-        }
-        if !this.is_external() {
-            return this.heap_frag_size()
-                + this
-                    .fragment()
-                    .and_then(|fragment| fragment.heap.as_ref())
-                    .map_or(0, arinsal_term::message::MessageHeap::message_data_size);
-        }
-
-        // erl_message.c (erts_msg_attached_data_size_aux): `is_not_nil(ERL_MESSAGE_TOKEN(msg))`.
-        let has_token = this.token != Term::NIL;
-        let fragment = this.fragment_mut().expect("external message data");
-        let external = fragment.dist_ext.as_mut().expect("external term");
-        if external.heap_size < 0 {
-            external.join_payload_fragments();
-            external.heap_size = crate::natives::external_dist::erts_decode_dist_ext_size(
-                Some(runtime),
-                external,
-                true,
-            );
-        }
-        if external.heap_size < 0 {
-            return 0;
-        }
-        let token_words = if has_token {
-            fragment
-                .heap
-                .as_ref()
-                .map_or(0, arinsal_term::message::MessageHeap::message_data_size)
-                + external.heap_words()
-        } else {
-            0
-        };
-        external.heap_size as usize + token_words
+    if message.combined() || message.data.is_none() {
+        return 0;
     }
+    if !message.is_external() {
+        return message.heap_frag_size()
+            + message
+                .fragment()
+                .and_then(|fragment| fragment.heap.as_ref())
+                .map_or(0, arinsal_term::message::MessageHeap::message_data_size);
+    }
+    erts_msg_attached_data_size_aux(message, runtime)
+}
+
+/// The attached size of an undecoded distribution message: the heap its payload decodes to
+/// (sized once into `edep->heap_size`), plus the token's words when it has a token.
+// Port of erts/emulator/beam/erl_message.c:593-619 (erts_msg_attached_data_size_aux),
+// OTP-29.1.1.
+fn erts_msg_attached_data_size_aux(message: &mut MessageWords, runtime: &Runtime) -> usize {
+    let this = message;
+    // erl_message.c (erts_msg_attached_data_size_aux): `is_not_nil(ERL_MESSAGE_TOKEN(msg))`.
+    let has_token = this.token != Term::NIL;
+    let token_words = if has_token {
+        this.heap_frag_words().map_or(0, <[u64]>::len)
+    } else {
+        0
+    };
+    let external = this.dist_ext_mut().expect("external term");
+    if external.heap_size < 0 {
+        external.join_payload_fragments();
+        external.heap_size =
+            crate::natives::external_dist::erts_decode_dist_ext_size(Some(runtime), external, true);
+    }
+    if external.heap_size < 0 {
+        return 0;
+    }
+    external.heap_size as usize + token_words
 }
 
 /// `m[0]` and `m[1]` of a message whose data is on the heap: roots of erl_gc.c setup_rootset.
@@ -617,7 +622,6 @@ mod tests {
             Pid::from_data(0),
             combined_term,
             arinsal_term::size_object(combined_term),
-            Term::NIL,
             &arinsal_term::copy_literal_areas(),
         );
         let separate_term = separate.message_words().term;

@@ -138,12 +138,9 @@ pub(crate) extern "C" fn erts_internal_port_call_3(
         return 0;
     };
     let [port, op, data] = crate::bif_table::bif_args::<3>(reg);
-    let Some(caller) = process.self_pid() else {
-        return bif_ret(c_p, i, Ok(Term::atom(atoms::BADARG)));
-    };
     let result = with_sched(process, reg, |_, process, ctx| {
         let prt = crate::port::resolved_port_term(process, port);
-        let result = crate::port::port_call(process, caller, port, op, data);
+        let result = crate::port::port_call(process, ctx, port, op, data);
         finish_port_op(process, ctx, port, prt, result, PortExiting::Exited)
     })
     .flatten();
@@ -204,7 +201,7 @@ pub(crate) extern "C" fn erts_internal_port_connect_2(
     let [port, pid] = crate::bif_table::bif_args::<2>(reg);
     let result = with_sched(process, reg, |_, process, ctx| {
         let prt = crate::port::resolved_port_term(process, port);
-        let result = crate::port::connect(process, port, pid, None);
+        let result = crate::port::connect(process, ctx, port, pid);
         finish_port_op(process, ctx, port, prt, result, PortExiting::Ignore)
     })
     .flatten();

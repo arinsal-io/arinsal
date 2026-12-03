@@ -6,7 +6,8 @@ use similar_asserts::assert_eq;
 
 const SOURCE: &str = r#"
 -module(ets_flxctr_diff).
--export([quiet/0, concurrent/0, repeated/0, info_list/0, trap_args/0, info_deleted/0]).
+-export([quiet/0, concurrent/0, repeated/0, info_list/0, trap_args/0, info_deleted/0,
+         requester_exit/0]).
 kinds() ->
   [{set, [set, public]},
    {set_decentralized, [set, public, {write_concurrency, true}, {decentralized_counters, true}]},
@@ -76,6 +77,28 @@ info_deleted() ->
   T = ets:new(t, [set, public, {write_concurrency, true}, {decentralized_counters, true}]),
   ets:delete(T),
   {ets:info(T), ets:info(T, size), ets:info(T, memory)}.
+requester_exit() ->
+  T = ets:new(t, [set, public, {write_concurrency, true}, {decentralized_counters, true}]),
+  true = ets:insert(T, [{I, I} || I <- lists:seq(1, 200)]),
+  Parent = self(),
+  Readers = [spawn_monitor(fun() ->
+                               200 = ets:info(T, size),
+                               Parent ! {reading, self()},
+                               read_until_killed(T)
+                           end) || _ <- lists:seq(1, 32)],
+  [begin
+     receive {reading, Pid} -> ok end,
+     true = exit(Pid, kill),
+     receive {'DOWN', Ref, process, Pid, killed} -> ok end
+   end || {Pid, Ref} <- Readers],
+  %% The surviving table must publish its counters even when the requester is gone.
+  Info = ets:info(T),
+  {proplists:get_value(size, Info), ets:info(T, size),
+   proplists:get_value(memory, Info) =:= ets:info(T, memory)}.
+read_until_killed(T) ->
+  200 = ets:info(T, size),
+  200 = proplists:get_value(size, ets:info(T)),
+  read_until_killed(T).
 "#;
 
 #[test]
@@ -95,6 +118,7 @@ fn ets_flxctr_matches_otp_29() {
         "info_list",
         "trap_args",
         "info_deleted",
+        "requester_exit",
     ] {
         // Reference call budget: the concurrent scenarios take far longer than the default
         // under machine load.

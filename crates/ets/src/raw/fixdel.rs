@@ -151,12 +151,6 @@ impl FixedDeletions {
             }
         }
     }
-
-    /// Number of records, for table teardown accounting.
-    pub(crate) fn clear(&mut self) -> usize {
-        let detached = self.detach();
-        detached.len()
-    }
 }
 
 impl Default for FixedDeletions {
@@ -200,17 +194,6 @@ impl DetachedFixedDeletions {
         // SAFETY: the former head is no longer linked from the detached list.
         drop(unsafe { Box::from_raw(record) });
         Some(state)
-    }
-
-    fn len(&self) -> usize {
-        let mut count = 0;
-        let mut record = self.head;
-        while !record.is_null() {
-            count += 1;
-            // SAFETY: the detached chain owns every node reachable from its head.
-            record = unsafe { (*record).next };
-        }
-        count
     }
 }
 

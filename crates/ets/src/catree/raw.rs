@@ -89,11 +89,18 @@ impl Link {
         self.0.store(node.ptr(), Ordering::Release);
     }
 
-    // The table write lock excludes every route reader during a whole-table release.
-    pub(super) fn take_all(&mut self, roots: &mut Vec<TreeDbTerm>) {
-        // SAFETY: the root uniquely owns the currently linked subtree. Retired nodes are
-        // out of that subtree and have independent later ops.
-        unsafe { destroy(*self.0.get_mut(), roots) };
+    // Port of erts/emulator/beam/erl_db_catree.c (db_free_table_continue_catree), OTP-29.1.1.
+    pub(super) fn free_table_continue(
+        &mut self,
+        reds: &mut isize,
+        base_words: isize,
+        counters: &crate::flxctr::FlxCtr,
+        deleted: &mut usize,
+    ) {
+        let ptr = self.0.get_mut();
+        // SAFETY: the exclusive table borrow owns the linked subtree, and previously retired
+        // nodes are outside it. Each collapsed route is replaced before its allocation is freed.
+        unsafe { free_subtree(ptr, reds, base_words, counters, deleted) };
     }
 }
 
@@ -170,20 +177,84 @@ unsafe fn release<T>(ptr: *mut T) {
 }
 
 // Port of erl_db_catree.c (db_free_table_continue_catree), OTP-29.1.1.
-unsafe fn destroy(ptr: *mut bool, roots: &mut Vec<TreeDbTerm>) {
+unsafe fn free_subtree(
+    link: &mut *mut bool,
+    reds: &mut isize,
+    base_words: isize,
+    counters: &crate::flxctr::FlxCtr,
+    deleted: &mut usize,
+) {
+    use crate::{MEM_COUNTER_ID, NITEMS_COUNTER_ID};
+    if link.is_null() {
+        return;
+    }
     // SAFETY: the exclusive table owner owns each still-linked node and its descendants.
     unsafe {
-        if *ptr {
-            let base = ptr.cast::<BaseNode>();
-            if let Some(root) = (*base).root.get_mut().take().0 {
-                roots.push(root);
+        let mut free_objects = |base: *mut bool, reds: &mut isize| {
+            (*base.cast::<BaseNode>())
+                .root
+                .get_mut()
+                .free_base_continue(reds, |object: TreeDbTerm| {
+                    counters.add(NITEMS_COUNTER_ID, -1);
+                    counters.add(MEM_COUNTER_ID, -(object.db_size_words() as isize));
+                    *deleted += 1;
+                });
+        };
+
+        if **link {
+            free_objects(*link, reds);
+            if *reds < 0 {
+                return;
             }
-            release(base);
         } else {
-            let route = ptr.cast::<RouteNode>();
-            destroy(*(*route).left.0.get_mut(), roots);
-            destroy(*(*route).right.0.get_mut(), roots);
-            release(route);
+            let mut routes = [std::ptr::null_mut::<*mut bool>(); crate::dbterm::STACK_NEED];
+            let mut depth = 0;
+            let mut node = std::ptr::from_mut(link);
+            loop {
+                let route = (*node).cast::<RouteNode>();
+                let left = std::ptr::from_mut((*route).left.0.get_mut());
+                let right = std::ptr::from_mut((*route).right.0.get_mut());
+                if !**left {
+                    routes[depth] = node;
+                    depth += 1;
+                    node = left;
+                    continue;
+                }
+                if !**right {
+                    routes[depth] = node;
+                    depth += 1;
+                    node = right;
+                    continue;
+                }
+
+                free_objects(*left, reds);
+                if *reds < 0 {
+                    return;
+                }
+                free_objects(*right, reds);
+                if *reds < 0 {
+                    return;
+                }
+
+                *node = *left;
+                let words = super::CATree::route_memory_words((*route).key.size);
+                release((*right).cast::<BaseNode>());
+                release(route);
+                counters.add(MEM_COUNTER_ID, -words - base_words);
+                if depth == 0 {
+                    break;
+                }
+
+                *reds -= 2;
+                if *reds < 0 {
+                    return;
+                }
+                depth -= 1;
+                node = routes[depth];
+            }
         }
+        release(link.cast::<BaseNode>());
+        *link = std::ptr::null_mut();
+        counters.add(MEM_COUNTER_ID, -base_words);
     }
 }

@@ -16,7 +16,7 @@ use std::sync::Arc;
 mod raw;
 
 pub use raw::{
-    ErtsMessageRef, ExitSignalData, HFRAG_MEM_OFFSET, HeapFragmentTerm,
+    ErtsMessageRef, ExitSignalData, HFRAG_MEM_OFFSET, HeapFragmentTerm, MessageHeapBuilder,
     cleanup_inline_message_fragment, clear_altact_seq_token, from_message_buffer,
     init_inline_message_fragment, into_message_buffer,
 };
@@ -172,9 +172,16 @@ pub mod sigtag {
         is_signal(tag) && op(tag) == OP_ALTACT_MSG && ty(tag) == TYPE_HEAP
     }
 
+    /// `ERTS_SIG_IS_GEN_EXIT`: an exit or DOWN signal built by `send_gen_exit_signal`, always
+    /// one combined block with its fragment; its extra bits are `ERTS_SIG_ALTACT_SIG_X_*`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_IS_GEN_EXIT), OTP-29.1.1.
+    pub const fn is_gen_exit(tag: usize) -> bool {
+        is_signal(tag) && ty(tag) == TYPE_GEN_EXIT
+    }
+
     /// Whether the node of `tag` is the header of its host structure.
     pub const fn is_host(tag: usize) -> bool {
-        is_signal(tag) && !is_altact(tag) && xtra(tag) & XTRA_HOST != 0
+        is_signal(tag) && !is_altact(tag) && !is_gen_exit(tag) && xtra(tag) & XTRA_HOST != 0
     }
 
     /// Whether the signal node of `tag` is followed by an inline heap fragment. A message
@@ -183,6 +190,8 @@ pub mod sigtag {
         debug_assert!(is_signal(tag));
         if is_altact(tag) {
             matches!(ty(tag), TYPE_OFF_HEAP | TYPE_DIST | TYPE_DIST_FRAG)
+        } else if is_gen_exit(tag) {
+            true
         } else {
             xtra(tag) & XTRA_HFRAG != 0
         }
@@ -206,7 +215,7 @@ pub mod sigtag {
     /// `tag` with the inline-fragment bit of its kind set.
     pub const fn with_hfrag(tag: usize) -> usize {
         debug_assert!(is_signal(tag));
-        if is_altact(tag) {
+        if is_altact(tag) || is_gen_exit(tag) {
             tag
         } else {
             tag | ((XTRA_HFRAG << XTRA_SHIFT << HEADER_ARITY_OFFS) as usize)
@@ -267,6 +276,19 @@ pub struct MessageWords {
     pub term: Term,
     /// `ERL_MESSAGE_TOKEN`.
     pub token: Term,
+}
+
+impl Drop for MessageWords {
+    /// The external part of `erts_cleanup_message`: an undecoded distribution message frees
+    /// its `ErtsDistExternal` before its data goes.
+    // Port of erts/emulator/beam/erl_message.c (erts_cleanup_message), OTP-29.1.1.
+    fn drop(&mut self) {
+        if self.is_external()
+            && let Some(header) = self.data.as_ref().and_then(MessageData::header)
+        {
+            crate::raw::dist_ext::free_dist_ext_copy(header);
+        }
+    }
 }
 
 const _: () = {
@@ -338,6 +360,89 @@ impl MessageWords {
     /// `ERTS_SIG_IS_EXTERNAL_MSG`: the term is `THE_NON_VALUE` until the payload is decoded.
     pub fn is_external(&self) -> bool {
         self.term.is_non_value()
+    }
+
+    /// Whether the node of these words carries an inline fragment: `data ==
+    /// ERTS_MSG_COMBINED_HFRAG` or `data.heap_frag == &mp->hfrag`.
+    #[inline(always)]
+    pub fn has_inline_hfrag(&self) -> bool {
+        self.data
+            .as_ref()
+            .is_some_and(|data| data.is_combined() || data.is_own_hfrag())
+    }
+
+    /// An undecoded distribution message of the sender-built `ErtsDistExternal` copy in the
+    /// heap buffer of a fragmented message, whose control already holds `token`
+    /// (`mp->data.heap_frag = hfrag`).
+    // Port of erts/emulator/beam/erl_message.c (erts_queue_dist_message), OTP-29.1.1.
+    pub fn dist_external_fragmented(
+        external: crate::dist_ext::DistExtFragment,
+        token: Term,
+    ) -> Self {
+        Self {
+            data: Some(external.into_message_data()),
+            term: Term::NON_VALUE,
+            token,
+        }
+    }
+
+    /// An undecoded distribution message whose data is a new heap buffer holding a copy of
+    /// `token` as its used words and the `ErtsDistExternal` copy `edep` after them
+    /// (`erts_get_dist_ext(data.heap_frag)`), as the combined message of
+    /// `erts_queue_dist_message` lays out its own fragment.
+    // Port of erts/emulator/beam/erl_message.c (erts_queue_dist_message, unfragmented),
+    // OTP-29.1.1.
+    pub fn dist_external(token: Term, edep: crate::dist_ext::ErtsDistExternal) -> Self {
+        let token_sz = crate::size_object(token);
+        let dist_ext_sz = crate::dist_ext::dist_ext_words(0).expect("descriptor size");
+        let mut hfrag = NodeFragment::new_message_buffer(token_sz + dist_ext_sz);
+        let token = crate::copy_struct(token, &mut hfrag.fragment_mut(), token_sz)
+            .expect("fragment sized for the token");
+        hfrag.set_head_used(token_sz);
+        crate::raw::dist_ext::place_dist_ext(hfrag.header, edep);
+        Self {
+            data: Some(MessageData::heap_frag(hfrag)),
+            term: Term::NON_VALUE,
+            token,
+        }
+    }
+
+    /// `erts_proc_sig_get_external`: the `ErtsDistExternal` of an undecoded distribution
+    /// message, `erts_get_dist_ext(data.heap_frag)`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_get_external),
+    // OTP-29.1.1.
+    pub fn dist_ext_mut(&mut self) -> Option<&mut crate::dist_ext::ExternalHeader> {
+        if !self.is_external() {
+            return None;
+        }
+        let header = self.data.as_ref()?.header()?;
+        Some(crate::raw::dist_ext::get_dist_ext(header))
+    }
+
+    /// The decoded payload `msg` of an undecoded distribution message, built in `hfrag`:
+    /// `erts_free_dist_ext_copy`, `ERL_MESSAGE_TERM(msgp) = msg` (`data.heap_frag ==
+    /// &msgp->hfrag` becoming `ERTS_MSG_COMBINED_HFRAG`), and `hfrag` chained into the data.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_decode_dist), OTP-29.1.1.
+    pub fn set_decoded_dist(&mut self, msg: Term, hfrag: NodeFragment) {
+        assert!(self.is_external() && !msg.is_non_value());
+        let data = self.data.as_mut().expect("external message data");
+        let header = data.header().expect("external data is a heap fragment");
+        crate::raw::dist_ext::free_dist_ext_copy(header);
+        self.term = msg;
+        if data.is_own_hfrag() {
+            *data = MessageData::combined();
+            FragmentMut {
+                header,
+                _node: PhantomData,
+            }
+            .attach_message_buffer(hfrag);
+        } else {
+            let mut heap = self
+                .take_heap_frag()
+                .expect("external data is a heap fragment");
+            heap.prepend(hfrag);
+            self.data = Some(MessageData::heap_frag(heap));
+        }
     }
 
     /// `ERL_MESSAGE_TOKEN(msgp)`.
@@ -742,12 +847,52 @@ impl<T: SignalHost> OwnedSignal<T> {
     #[inline]
     pub fn new_message(words: MessageWords, frag_words: usize) -> Self {
         debug_assert!(!sigtag::is_signal(words.term.0 as usize));
+        debug_assert!(!words.data.as_ref().is_some_and(MessageData::is_own_hfrag));
         debug_assert_eq!(words.combined(), frag_words != 0);
         let node = Self::alloc_node(message_node_layout(frag_words), frag_words == 0);
         crate::raw::node_write_prefix(node, words.term.word() as usize, frag_words);
         crate::raw::node_write_message_words(node, words);
         Self {
             node: Cell::new(node),
+            _value: PhantomData,
+        }
+    }
+
+    /// `erts_queue_dist_message` of an unfragmented message from `node`: an `ErtsMessage`
+    /// whose inline fragment holds a copy of `token` as its used words and the
+    /// `ErtsDistExternal` copy `edep` after them (`erts_get_dist_ext(&mp->hfrag)`), with
+    /// `data.heap_frag = &mp->hfrag` and `ERL_MESSAGE_TERM = THE_NON_VALUE`.
+    // Port of erts/emulator/beam/erl_message.c (erts_queue_dist_message), OTP-29.1.1.
+    pub fn new_dist_message(
+        node: Term,
+        token: Term,
+        edep: crate::dist_ext::ErtsDistExternal,
+    ) -> Self {
+        let token_sz = crate::size_object(token);
+        let dist_ext_sz = crate::dist_ext::dist_ext_words(0).expect("descriptor size");
+        let alloc = token_sz + dist_ext_sz;
+        let block = Self::alloc_node(message_node_layout(alloc), false);
+        crate::raw::node_write_prefix(block, Term::NIL.word() as usize, alloc);
+        crate::raw::node_set_from(block, node);
+        let header = NonNull::new(Self::dist_altact_header(block)).expect("inline fragment");
+        let mut fragment = FragmentMut {
+            header,
+            _node: PhantomData,
+        };
+        let token = crate::copy_struct(token, &mut fragment, token_sz)
+            .expect("fragment sized for the token");
+        crate::raw::message_fragment_set_used_size(header.as_ptr(), token_sz);
+        crate::raw::dist_ext::place_dist_ext(header, edep);
+        crate::raw::node_write_message_words(
+            block,
+            MessageWords {
+                data: Some(MessageData::own_hfrag(header)),
+                term: Term::NON_VALUE,
+                token,
+            },
+        );
+        Self {
+            node: Cell::new(block),
             _value: PhantomData,
         }
     }
@@ -772,7 +917,7 @@ impl<T: SignalHost> OwnedSignal<T> {
         if sigtag::is_signal(tag) {
             !sigtag::is_host(tag) && sigtag::has_hfrag(tag)
         } else {
-            crate::raw::node_message_words(node).combined()
+            crate::raw::node_message_words(node).has_inline_hfrag()
         }
     }
 
@@ -860,7 +1005,7 @@ impl<T: SignalHost> OwnedSignal<T> {
         // signal is either a combined block or a local ALTACT signal allocated as a message.
         assert!(
             if sigtag::has_hfrag(tag) {
-                words.combined()
+                words.has_inline_hfrag()
             } else {
                 !words.combined() && sigtag::is_local_altact(tag)
             },
@@ -1067,56 +1212,135 @@ impl<T: SignalHost> OwnedSignal<T> {
         raw::altact_heap_frag(crate::raw::node_from(node))
     }
 
-    /// A distributed alternative-action signal of `tag` from `node` (`ERL_MESSAGE_FROM`, the
-    /// node name): a combined block whose fragment holds `words` (the sender with
-    /// `ERTS_SIG_ALTACT_SIG_X_PRIO`, the alias, the token, as `tag` says) as its used words
-    /// and, after them, the message data the signal becomes, where erts keeps the
-    /// `ErtsDistExternal` (`erts_get_dist_ext(&mp->hfrag)`). The terms of `words` live in
-    /// `data`.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_altact_msg),
-    // OTP-29.1.1.
-    pub fn new_dist_altact(tag: usize, node: Term, words: &[Term], data: MessageData) -> Self {
-        debug_assert!(sigtag::is_dist_altact(tag));
-        let alloc = words.len() + 1;
-        let block = Self::alloc_node(message_node_layout(alloc), false);
-        crate::raw::node_write_prefix(block, tag, alloc);
-        crate::raw::node_set_from(block, node);
+    /// The words of a distributed alternative-action signal at `hfrag.mem[0]`: the sender (with
+    /// `ERTS_SIG_ALTACT_SIG_X_PRIO`), the alias and the token, as `tag` says.
+    fn write_dist_altact_words(block: NonNull<SignalNode<T>>, words: &[Term]) {
         let mem = Self::dist_altact_mem(block);
         for (ix, word) in words.iter().enumerate() {
             crate::raw::store(mem + ix * std::mem::size_of::<u64>(), word.word());
         }
+    }
+
+    /// The `ERTS_SIG_Q_TYPE_DIST_FRAG` alternative-action signal of `tag` from `node`
+    /// (`ERL_MESSAGE_FROM`, the node name) of a fragmented message: `words` (sender, alias,
+    /// token, whose terms live in the control of `hfrag`) in its fragment, and
+    /// `mp->hfrag.next = hfrag`, the buffer with the `ErtsDistExternal`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_altact_msg,
+    // fragmented), OTP-29.1.1.
+    pub fn new_dist_altact_frag(
+        tag: usize,
+        node: Term,
+        words: &[Term],
+        hfrag: crate::dist_ext::DistExtFragment,
+    ) -> Self {
+        debug_assert!(sigtag::is_dist_altact(tag) && sigtag::ty(tag) == sigtag::TYPE_DIST_FRAG);
+        // erts_alloc_message(extra_hsz) without words is a message reference, which has no
+        // `hfrag` to hold `hfrag.next`; this node keeps the fragment header for it.
+        let alloc = words.len().max(1);
+        let block = Self::alloc_node(message_node_layout(alloc), false);
+        crate::raw::node_write_prefix(block, tag, alloc);
+        crate::raw::node_set_from(block, node);
+        Self::write_dist_altact_words(block, words);
         let header = Self::dist_altact_header(block);
         crate::raw::message_fragment_set_used_size(header, words.len());
-        crate::raw::store(
-            mem + words.len() * std::mem::size_of::<u64>(),
-            data.tagged.as_ptr().expose_provenance() as u64,
-        );
+        let data = hfrag.into_message_data();
+        let next = data.header().expect("the dist ext buffer");
         std::mem::forget(data);
+        crate::raw::message_fragment_set_next(header, next.as_ptr());
         Self {
             node: Cell::new(block),
             _value: PhantomData,
         }
     }
 
-    /// Take the message data out of a distributed alternative-action signal (erts moves
-    /// `sig->hfrag.next` to the message, erl_proc_sig_queue.c handle_altact_msg); `None` once
-    /// taken.
+    /// The `ERTS_SIG_Q_TYPE_DIST` alternative-action signal of `tag` from `node` of an
+    /// unfragmented message: one combined block whose fragment holds the `from`, `alias` and
+    /// `token` words present in `tag` at `mem[0..extra_hsz]`, the copies of those terms after
+    /// them as its used words, and the `ErtsDistExternal` copy `edep` at
+    /// `erts_get_dist_ext(&mp->hfrag)`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_altact_msg,
+    // un-fragmented), OTP-29.1.1.
+    pub fn new_dist_altact(
+        tag: usize,
+        node: Term,
+        terms: &[Term],
+        edep: crate::dist_ext::ErtsDistExternal,
+    ) -> Self {
+        debug_assert!(sigtag::is_dist_altact(tag) && sigtag::ty(tag) == sigtag::TYPE_DIST);
+        let extra_hsz = terms.len();
+        let sizes: Vec<usize> = terms.iter().map(|&term| crate::size_object(term)).collect();
+        let usz = extra_hsz + sizes.iter().sum::<usize>();
+        let alloc = usz + crate::dist_ext::dist_ext_words(0).expect("descriptor size");
+        let block = Self::alloc_node(message_node_layout(alloc), false);
+        crate::raw::node_write_prefix(block, tag, alloc);
+        crate::raw::node_set_from(block, node);
+        let header = NonNull::new(Self::dist_altact_header(block)).expect("inline fragment");
+        crate::raw::message_fragment_set_used_size(header.as_ptr(), extra_hsz);
+        let mut fragment = FragmentMut {
+            header,
+            _node: PhantomData,
+        };
+        let mut words = [Term::NIL; 3];
+        for (ix, (&term, &size)) in terms.iter().zip(&sizes).enumerate() {
+            words[ix] = crate::copy_struct(term, &mut fragment, size)
+                .expect("fragment sized for the alternative-action data");
+        }
+        debug_assert_eq!(crate::raw::message_fragment_used_size(header.as_ptr()), usz);
+        crate::raw::message_fragment_set_used_size(header.as_ptr(), usz);
+        Self::write_dist_altact_words(block, &words[..extra_hsz]);
+        crate::raw::dist_ext::place_dist_ext(header, edep);
+        Self {
+            node: Cell::new(block),
+            _value: PhantomData,
+        }
+    }
+
+    /// `ERTS_SIG_Q_TYPE_DIST_FRAG` in handle_altact_msg: `mp->data.heap_frag =
+    /// sig->hfrag.next; sig->hfrag.next = NULL`, the buffer with the `ErtsDistExternal` the
+    /// message takes over.
     ///
-    /// Contract: `node` is a live distributed alternative-action signal node owned by the
-    /// caller or its queue.
-    pub fn take_dist_altact_data_of(node: NonNull<SignalNode<T>>) -> Option<MessageData> {
+    /// Contract: `node` is a live fragmented distributed alternative-action signal node owned
+    /// by the caller or its queue.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_altact_msg), OTP-29.1.1.
+    pub fn take_dist_altact_frag_of(node: NonNull<SignalNode<T>>) -> MessageData {
+        let tag = Self::tag_word(node);
+        assert!(
+            sigtag::is_dist_altact(tag) && sigtag::ty(tag) == sigtag::TYPE_DIST_FRAG,
+            "a fragmented distributed alternative-action signal"
+        );
         let header = Self::dist_altact_header(node);
-        let slot = Self::dist_altact_mem(node)
-            + crate::raw::message_fragment_used_size(header) * std::mem::size_of::<u64>();
-        let word = crate::raw::load(slot);
-        crate::raw::store(slot, 0);
-        NonNull::new(std::ptr::with_exposed_provenance_mut::<MessageFragment>(
-            word as usize,
-        ))
-        .map(|tagged| MessageData {
-            tagged,
-            _owns: PhantomData,
+        let next =
+            NonNull::new(crate::raw::message_fragment_next(header)).expect("the dist ext buffer");
+        crate::raw::message_fragment_set_next(header, std::ptr::null_mut());
+        MessageData::heap_frag(NodeFragment {
+            memory: next.cast(),
+            header: next,
         })
+    }
+
+    /// `ERTS_SIG_Q_TYPE_DIST` in handle_altact_msg: everything is in the node already; the
+    /// signal becomes the external message in place (`data.attached = &sig->hfrag`,
+    /// `ERL_MESSAGE_TERM = THE_NON_VALUE`, `ERL_MESSAGE_TOKEN = token`).
+    ///
+    /// Contract: as [`OwnedSignal::convert_to_message_of`], and `node` is an unfragmented
+    /// distributed alternative-action signal.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (convert_prepared_sig_to_external_msg),
+    // OTP-29.1.1.
+    pub fn dist_altact_external_words_of(
+        node: NonNull<SignalNode<T>>,
+        token: Term,
+    ) -> MessageWords {
+        let tag = Self::tag_word(node);
+        assert!(
+            sigtag::is_dist_altact(tag) && sigtag::ty(tag) == sigtag::TYPE_DIST,
+            "an unfragmented distributed alternative-action signal"
+        );
+        let header = NonNull::new(Self::dist_altact_header(node)).expect("inline fragment");
+        MessageWords {
+            data: Some(MessageData::own_hfrag(header)),
+            term: Term::NON_VALUE,
+            token,
+        }
     }
 
     fn dist_altact_header(node: NonNull<SignalNode<T>>) -> *mut HeapFragment {
@@ -1439,10 +1663,28 @@ impl<T: SignalHost> Drop for OwnedSignal<T> {
             drop(crate::raw::node_read_message_words(node));
         } else if sigtag::has_value(tag) {
             crate::raw::node_drop_value(node);
+            // erts_proc_sig_cleanup_non_msg_signal: the `ErtsDistExternal` of an exit signal
+            // from another node whose reason was never decoded goes with the signal.
+            if sigtag::is_gen_exit(tag)
+                && let Some(header) = header
+                && raw::gen_exit_is_external(header)
+            {
+                raw::free_exit_dist_ext(header);
+            }
         } else if sigtag::is_dist_altact(tag) {
             // erts_proc_sig_cleanup_non_msg_signal: the message data of a distributed ALTACT
             // signal (its `ErtsDistExternal`) goes with the signal.
-            drop(Self::take_dist_altact_data_of(node));
+            // `get_external_non_msg_signal`: `erts_get_dist_ext(&sig->hfrag)` or of
+            // `sig->hfrag.next`; the fragment chain is freed with the node.
+            let header = Self::dist_altact_header(node);
+            let hfrag = if sigtag::ty(tag) == sigtag::TYPE_DIST {
+                header
+            } else {
+                crate::raw::message_fragment_next(header)
+            };
+            crate::raw::dist_ext::free_dist_ext_copy(
+                NonNull::new(hfrag).expect("the dist ext buffer"),
+            );
         } else if sigtag::ty(tag) == sigtag::TYPE_HEAP_FRAG {
             // erts_proc_sig_cleanup_non_msg_signal: the heap fragment of a local ALTACT
             // signal is named by the last two elements of its info tuple.
@@ -1469,14 +1711,11 @@ pub fn erts_init_message<T: SignalHost>(schedulers: usize) {
     );
 }
 
-/// The attached data of a message (`data.attached`): the heap fragments of its term and the
-/// `ErtsDistExternal` of a distribution message not yet decoded (the term is
-/// `THE_NON_VALUE`).
+/// The attached data of a message (`data.attached`): the heap fragments of its term.
 // Port of erts/emulator/beam/erl_message.h (ErtsMessageData) and erl_message.c
-// (erts_cleanup_messages: erts_free_dist_ext_copy, free_message_buffer), OTP-29.1.1.
+// (erts_cleanup_messages: free_message_buffer), OTP-29.1.1.
 pub struct MessageFragment {
     pub heap: Option<MessageHeap>,
-    pub dist_ext: Option<crate::dist_ext::DistExtFragment>,
 }
 
 impl MessageFragment {
@@ -1515,6 +1754,9 @@ unsafe impl Send for MessageData {}
 const HEAP_FRAG_TAG: usize = 2;
 /// `ERTS_MSG_COMBINED_HFRAG` (erl_message.h, OTP-29.1.1).
 const ERTS_MSG_COMBINED_HFRAG: usize = 1;
+/// With [`HEAP_FRAG_TAG`]: `data.heap_frag == &mp->hfrag`, the inline fragment of the
+/// message's own node, which owns it (erl_message.c erts_queue_dist_message).
+const OWN_HFRAG_TAG: usize = 1;
 
 impl MessageData {
     /// Attached data.
@@ -1539,6 +1781,25 @@ impl MessageData {
             tagged: header.map_addr(|address| address | HEAP_FRAG_TAG).cast(),
             _owns: PhantomData,
         }
+    }
+
+    /// `data.heap_frag = &mp->hfrag`: the inline fragment at `header` of the message's own
+    /// node, which owns it; an undecoded distribution message keeps its token and its
+    /// `ErtsDistExternal` there.
+    // Port of erts/emulator/beam/erl_message.c (erts_queue_dist_message), OTP-29.1.1.
+    fn own_hfrag(header: NonNull<HeapFragment>) -> Self {
+        Self {
+            tagged: header
+                .map_addr(|address| address | HEAP_FRAG_TAG | OWN_HFRAG_TAG)
+                .cast(),
+            _owns: PhantomData,
+        }
+    }
+
+    /// `data.heap_frag == &mp->hfrag`.
+    pub fn is_own_hfrag(&self) -> bool {
+        self.tagged.as_ptr() as usize & (HEAP_FRAG_TAG | OWN_HFRAG_TAG)
+            == HEAP_FRAG_TAG | OWN_HFRAG_TAG
     }
 
     /// `data.attached = ERTS_MSG_COMBINED_HFRAG`: the data is the heap fragment inline in the
@@ -1569,7 +1830,8 @@ impl MessageData {
         self.is_heap_frag().then(|| {
             self.tagged
                 .map_addr(|address| {
-                    NonZeroUsize::new(address.get() & !HEAP_FRAG_TAG).expect("aligned header")
+                    NonZeroUsize::new(address.get() & !(HEAP_FRAG_TAG | OWN_HFRAG_TAG))
+                        .expect("aligned header")
                 })
                 .cast()
         })
@@ -1647,21 +1909,21 @@ impl MessageData {
     /// The heap fragment as an owned buffer, or the attached data back.
     pub fn into_heap_frag(self) -> Result<NodeFragment, Self> {
         match self.header() {
-            Some(header) => {
+            Some(header) if !self.is_own_hfrag() => {
                 std::mem::forget(self);
                 Ok(NodeFragment {
                     memory: header.cast(),
                     header,
                 })
             }
-            None => Err(self),
+            _ => Err(self),
         }
     }
 }
 
 impl Drop for MessageData {
     fn drop(&mut self) {
-        if self.is_combined() {
+        if self.is_combined() || self.is_own_hfrag() {
             // The node frees its inline fragment with itself.
             return;
         }
@@ -1727,6 +1989,11 @@ impl NodeFragment {
     /// of a combined message node.
     fn is_message_buffer(&self) -> bool {
         self.memory == self.header.cast()
+    }
+
+    /// The `ErlHeapFragment` header.
+    pub(crate) fn header_ptr(&self) -> NonNull<HeapFragment> {
+        self.header
     }
 
     /// The first word (`mem`).
@@ -1812,6 +2079,12 @@ impl NodeFragment {
     /// Set the head fragment's `used_size` to the environment's current heap pointer.
     pub fn set_head_used(&mut self, used: usize) {
         crate::raw::message_fragment_set_used_size(self.header.as_ptr(), used);
+    }
+
+    /// Trim a standalone message buffer and adjust the root if the buffer moves.
+    // Port of erts/emulator/beam/erl_message.c (erts_resize_message_buffer), OTP-29.1.1.
+    pub fn resize_to_used(&mut self, root: &mut Term) {
+        raw::resize_message_buffer(self, root);
     }
 
     /// Cover the unused part of the allocated control area with a heap filler.
@@ -2190,6 +2463,20 @@ impl HeapAlloc for FragmentMut<'_> {
         Some(fragment_words_ptr(header).wrapping_add(at))
     }
 
+    // Port of erts/emulator/beam/erl_message.c (factory hp before trim_and_close), OTP-29.1.1.
+    fn release_needs_filler(&self, end: *mut u64, _start: *mut u64) -> bool {
+        let used = crate::raw::message_fragment_used_size(self.header.as_ptr());
+        end != self.as_ptr().wrapping_add(used)
+    }
+
+    fn release(&mut self, end: *mut u64, start: *mut u64) {
+        let base = self.as_ptr();
+        let fragment = self.fragment();
+        if end == base.wrapping_add(fragment.used_size) {
+            fragment.used_size = (start.addr() - base.addr()) / size_of::<u64>();
+        }
+    }
+
     fn retain_binary(&mut self, _binary: Arc<RefcBinary>) {}
 
     fn link_bin_ref(
@@ -2431,12 +2718,16 @@ mod tests {
     fn a_dist_altact_signal_keeps_its_words_and_message_data_in_its_fragment() {
         arinsal_alloc::typed::configure(1, 0).unwrap();
         let (alias, token) = (Term::small(7).unwrap(), Term::small(9).unwrap());
-        let data = || MessageData::heap_frag(MessageHeapBlock::with_words(2).into_fragment());
         let extra = sigtag::ALTACT_ALIAS | sigtag::ALTACT_TOKEN;
         let tag = sigtag::make_tag(sigtag::OP_ALTACT_MSG, sigtag::TYPE_DIST, extra);
         assert!(sigtag::is_dist_altact(tag) && sigtag::has_hfrag(tag));
         assert!(!sigtag::has_value(tag) && !sigtag::is_host(tag));
-        let node = OwnedSignal::<V>::new_dist_altact(tag, Term::NIL, &[alias, token], data());
+        let mut node = OwnedSignal::<V>::new_dist_altact(
+            tag,
+            Term::NIL,
+            &[alias, token],
+            dist_ext(&[131, 97, 1]),
+        );
         let raw = node.raw_header().cast();
         assert_eq!(
             OwnedSignal::<V>::dist_altact_data_of(raw),
@@ -2448,22 +2739,93 @@ mod tests {
             OwnedSignal::<V>::dist_altact_data_of(raw),
             (Term::NIL, alias, Term::NIL)
         );
-        assert!(OwnedSignal::<V>::take_dist_altact_data_of(raw).is_some());
-        assert!(OwnedSignal::<V>::take_dist_altact_data_of(raw).is_none());
+        // convert_prepared_sig_to_external_msg: the node becomes the external message.
+        let words = OwnedSignal::<V>::dist_altact_external_words_of(raw, Term::NIL);
+        node.convert_to_message(words);
+        assert!(node.message_words().is_external());
+        assert_eq!(
+            node.message_words_mut().dist_ext_mut().unwrap().ext(),
+            &[131, 97, 1]
+        );
         drop(node);
-        // A signal dropped before conversion releases its message data with it.
+        // A signal dropped before conversion releases its dist ext with it.
         let prio = sigtag::make_tag(
             sigtag::OP_ALTACT_MSG,
-            sigtag::TYPE_DIST_FRAG,
+            sigtag::TYPE_DIST,
             sigtag::ALTACT_PRIO | sigtag::ALTACT_ALIAS,
         );
         let sender = Term::small(3).unwrap();
-        let node = OwnedSignal::<V>::new_dist_altact(prio, Term::NIL, &[sender, alias], data());
+        let node = OwnedSignal::<V>::new_dist_altact(
+            prio,
+            Term::NIL,
+            &[sender, alias],
+            dist_ext(&[131, 97, 2]),
+        );
         assert_eq!(
             OwnedSignal::<V>::dist_altact_data_of(node.raw_header().cast()),
             (sender, alias, Term::NIL)
         );
         drop(node);
+    }
+
+    /// An `ErtsDistExternal` of the encoded `bytes`, its decoded size not yet known.
+    fn dist_ext(bytes: &[u8]) -> crate::dist_ext::ErtsDistExternal {
+        crate::dist_ext::ErtsDistExternal {
+            data: crate::dist_ext::ErtsDistExternalData::input(bytes.into()),
+            flags: 0,
+            connection_id: 0,
+            heap_size: -1,
+            dep: crate::Atom(0),
+            attab: Box::default(),
+            validation: None,
+        }
+    }
+
+    #[test]
+    fn an_unfragmented_dist_message_keeps_token_and_dist_ext_in_its_own_fragment() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
+        let mut token_heap = MessageHeapBlock::with_words(3);
+        let token = TermBuilder::new(&mut token_heap)
+            .tuple(&[Term::small(1).unwrap(), Term::small(2).unwrap()])
+            .unwrap();
+        // erl_message.c (erts_queue_dist_message): `data.heap_frag = &mp->hfrag`, the token as
+        // the used words, the dist ext at `erts_get_dist_ext`.
+        let mut node =
+            OwnedSignal::<V>::new_dist_message(Term::NIL, token, dist_ext(&[131, 97, 7]));
+        assert!(node.message_words().is_external());
+        assert!(node.message_words().data.as_ref().unwrap().is_own_hfrag());
+        assert_eq!(node.fragment_words().map(<[u64]>::len), Some(3));
+        assert_eq!(
+            to_owned(node.message_words().token).unwrap(),
+            to_owned(token).unwrap()
+        );
+        assert_eq!(
+            node.message_words_mut().dist_ext_mut().unwrap().ext(),
+            &[131, 97, 7]
+        );
+        // erts_proc_sig_decode_dist: the own fragment becomes `ERTS_MSG_COMBINED_HFRAG` and
+        // the decoded buffer follows it.
+        let hfrag = NodeFragment::new_message_buffer(0);
+        node.message_words_mut()
+            .set_decoded_dist(Term::small(7).unwrap(), hfrag);
+        assert!(node.message_words().combined());
+        assert!(node.message_words_mut().dist_ext_mut().is_none());
+        drop(node);
+        // erts_cleanup_message of an undecoded message frees its dist ext.
+        drop(OwnedSignal::<V>::new_dist_message(
+            Term::NIL,
+            Term::NIL,
+            dist_ext(&[131, 97, 1]),
+        ));
+        let mut words = MessageWords::dist_external(token, dist_ext(&[131, 97, 2]));
+        assert_eq!(words.heap_frag_words().map(<[u64]>::len), Some(3));
+        words.set_decoded_dist(Term::small(2).unwrap(), NodeFragment::new_message_buffer(0));
+        assert_eq!(words.heap_frag_size(), 3);
+        drop(words);
+        drop(MessageWords::dist_external(
+            Term::NIL,
+            dist_ext(&[131, 97, 3]),
+        ));
     }
 
     #[test]

@@ -105,13 +105,12 @@ pub(crate) fn bytes_ptr(bin: *mut ErlDrvBinary) -> *mut u8 {
     bin.cast::<u8>().wrapping_add(DATA_OFFSET)
 }
 
-/// Copy of the binary's bytes.
-pub(crate) fn bytes(bin: *mut ErlDrvBinary) -> Vec<u8> {
-    // SAFETY: `bin` is a live driver binary; orig_size bytes follow its header.
-    unsafe {
-        let len = usize::try_from((*bin).orig_size).unwrap_or(0);
-        std::slice::from_raw_parts(bytes_ptr(bin), len).to_vec()
-    }
+/// Transfer the driver callback's binary reference to the port control result.
+// Port of erts/emulator/beam/io.c:4120 (write_port_control_result), OTP-29.1.1.
+pub(crate) fn take_binary(bin: *mut ErlDrvBinary) -> arinsal_alloc::raw::OwnedBinaryRef {
+    BinaryBlock::borrow_from_view(view(bin))
+        .expect("driver binary has allocator metadata")
+        .into_reference()
 }
 
 /// New driver binary holding `data`.

@@ -423,13 +423,7 @@ pub(crate) unsafe fn handle_cont_signals(
                     // The dispatch at erl_proc_sig_queue.c:6796 charges the base iteration.
                     arinsal_sched::erts_get_scheduler_data(|esdp| {
                         esdp.with_c_p(&probe, c_p, |c_p, ctx| {
-                            (*c_p).handle_signal(
-                                ctx,
-                                event.payload,
-                                &mut false,
-                                next,
-                                tracing.is_some(),
-                            );
+                            (*c_p).handle_signal(ctx, event.payload, next, tracing.is_some());
                         })
                     })
                     .expect("process info signal handling runs on a scheduler");
@@ -590,13 +584,13 @@ pub(crate) unsafe fn handle_cont_signals(
                 sigtag::OP_MONITOR_DOWN if sigtag::ty(tag) == sigtag::TYPE_GEN_EXIT => {
                     (*c_p).convert_prepared_down_message(next, signal, tracing.is_some())
                 }
-                sigtag::OP_EXIT_LINKED if sigtag::ty(tag) == sigtag::TYPE_GEN_EXIT => {
+                sigtag::OP_EXIT | sigtag::OP_EXIT_LINKED if sigtag::is_gen_exit(tag) => {
                     let (cost, exited) = arinsal_sched::erts_get_scheduler_data(|esdp| {
                         esdp.with_c_p(&probe, c_p, |c_p, ctx| {
-                            (*c_p).handle_link_exit_signal(ctx, next, signal, tracing.is_some())
+                            (*c_p).handle_exit_signal(ctx, next, signal, tag, tracing.is_some())
                         })
                     })
-                    .expect("linked exit signal handling runs on a scheduler");
+                    .expect("exit signal handling runs on a scheduler");
                     if exited {
                         cnt += cost + 1;
                         break;
@@ -703,19 +697,12 @@ pub(crate) unsafe fn handle_cont_signals(
                 }
                 _ => {
                     let event = sig_cont(c_p).remove_nm_sig(signal, None).into_value();
-                    let mut exited = false;
                     let cost = arinsal_sched::erts_get_scheduler_data(|esdp| {
                         esdp.with_c_p(&probe, c_p, |c_p, ctx| match event.payload {
                             Payload::Signal(Signal::Rpc(rpc)) => {
                                 (*c_p).handle_rpc(ctx, *rpc, cnt, limit, &mut yield_)
                             }
-                            payload => (*c_p).handle_signal(
-                                ctx,
-                                payload,
-                                &mut exited,
-                                next,
-                                tracing.is_some(),
-                            ),
+                            payload => (*c_p).handle_signal(ctx, payload, next, tracing.is_some()),
                         })
                     })
                     .expect("signal handling runs on a scheduler");
@@ -728,11 +715,6 @@ pub(crate) unsafe fn handle_cont_signals(
                         } else {
                             tracing = None;
                         }
-                    }
-                    if exited {
-                        // erl_proc_sig_queue.c:6349: go to stop on a terminating signal.
-                        cnt += cost + 1;
-                        break;
                     }
                     cost
                 }

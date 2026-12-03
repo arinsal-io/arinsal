@@ -2083,23 +2083,23 @@ fn send_exit_signal_bif(
             && pid == me
             && (reason == Term::atom(atoms::KILL) || !process.trap_exit());
         // erts_proc_sig_send_exit(&c_p->common, c_p->common.id, id, reason, NIL,
-        // exit2_suicide, prio).
-        let mut message = Message::copy_with_alias(reason, alias);
-        if exit2_suicide {
-            message = message.with_normal_kills();
-        }
-        if alias != Term::NIL && prio {
-            message = message.with_priority();
-        }
-        let scheduler = process.runtime.scheduler()?;
-        let _ = scheduler.signal_ordered(
-            me,
-            pid,
-            arinsal_sched::Signal::Exit {
-                from: me.into(),
-                reason: Box::new(message),
-            },
+        // exit2_suicide, prio): send_gen_exit_signal with ERTS_SIG_Q_OP_EXIT.
+        let node = Message::gen_exit_signal(
+            arinsal_term::message::sigtag::OP_EXIT,
+            me.into(),
+            me.into(),
+            Term::atom(atoms::PROCESS),
+            alias != Term::NIL,
+            alias,
+            reason,
+            None,
+            Term::NIL,
+            exit2_suicide,
+            None,
+            prio,
         );
+        let scheduler = process.runtime.scheduler()?;
+        let _ = scheduler.signal_ordered_node(me.into(), pid, node);
         if exit2_suicide {
             // Port of erts/emulator/beam/bif.c:1763-1771: fetch the self-signal before trapping
             // to the hidden erts_internal:await_exit/0 export.

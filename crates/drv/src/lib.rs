@@ -626,7 +626,6 @@ impl CommandPiece {
 pub type CommandVector = smallvec::SmallVec<[CommandPiece; 15]>;
 
 /// Result of a `control` callback (io.c:4100 write_port_control_result).
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlReply {
     /// NULL result buffer: `[]`.
     Nil,
@@ -634,6 +633,8 @@ pub enum ControlReply {
     List(ControlBytes),
     /// Binary (`PORT_CONTROL_FLAG_BINARY`).
     Binary(ControlBytes),
+    /// An `ErlDrvBinary` returned in place of the preallocated buffer.
+    DriverBinary(arinsal_alloc::raw::OwnedBinaryRef),
 }
 
 /// The reply bytes of a control call, inline up to `ERL_ONHEAP_BINARY_LIMIT` as erts keeps them
@@ -1427,10 +1428,7 @@ impl DriverPort {
                     &resp_buf[..size.min(resp_buf.len())],
                 ))
             } else {
-                let bin = rbuf.cast::<ErlDrvBinary>();
-                let bytes = binary::bytes(bin);
-                binary::free_binary(bin);
-                ControlReply::Binary(bytes.into())
+                ControlReply::DriverBinary(binary::take_binary(rbuf.cast()))
             }
         } else if rbuf == pre {
             ControlReply::List(ControlBytes::from_slice(

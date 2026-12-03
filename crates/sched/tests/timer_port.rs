@@ -5,6 +5,7 @@ use common::on_scheduler;
 
 use arinsal_sched::unique::ordinary_ref_words;
 use arinsal_sched::{Config, Priority, Scheduler, Task};
+use arinsal_term::Term;
 use similar_asserts::assert_eq;
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::thread;
@@ -70,9 +71,9 @@ fn wait_for_len(output: &Mutex<Vec<u64>>, len: usize) {
 fn soon_wheel_expiry_order() {
     let (scheduler, pid, output) = sink();
     on_scheduler(&scheduler, 1, move |scheduler| {
-        scheduler.start_timer(pid, 90, 3).unwrap();
-        scheduler.start_timer(pid, 30, 1).unwrap();
-        scheduler.start_timer(pid, 60, 2).unwrap();
+        scheduler.start_timer(pid, 90, Term::make_small(3)).unwrap();
+        scheduler.start_timer(pid, 30, Term::make_small(1)).unwrap();
+        scheduler.start_timer(pid, 60, Term::make_small(2)).unwrap();
     });
     wait_for_len(&output, 3);
     assert_eq!(*output.lock().unwrap(), [1, 2, 3]);
@@ -82,7 +83,9 @@ fn soon_wheel_expiry_order() {
 fn cancel_returns_remaining_ms_like_erts() {
     let (scheduler, pid, _) = sink();
     let timer = on_scheduler(&scheduler, 1, move |scheduler| {
-        scheduler.start_timer(pid, 60_000, 1).unwrap()
+        scheduler
+            .start_timer(pid, 60_000, Term::make_small(1))
+            .unwrap()
     });
     assert!(matches!(read_timer(&scheduler, timer), Some(ms) if (59_000..=60_000).contains(&ms)));
     assert!(matches!(cancel_timer(&scheduler, timer), Some(ms) if (59_000..=60_000).contains(&ms)));
@@ -94,7 +97,9 @@ fn bump_yields_after_limit() {
     let (scheduler, pid, output) = sink();
     on_scheduler(&scheduler, 1, move |scheduler| {
         for value in 0..20_050 {
-            scheduler.start_timer(pid, 1, value).unwrap();
+            scheduler
+                .start_timer(pid, 1, Term::make_small(value))
+                .unwrap();
         }
     });
     wait_for_len(&output, 20_050);
@@ -108,7 +113,9 @@ fn one_million_timers_insert_cancel() {
     let ns_per_op = on_scheduler(&scheduler, 1, move |scheduler| {
         let start = Instant::now();
         for _ in 0..1_000_000 {
-            let timer = scheduler.start_timer(pid, 60_000, 1).unwrap();
+            let timer = scheduler
+                .start_timer(pid, 60_000, Term::make_small(1))
+                .unwrap();
             let left = arinsal_sched::erts_get_scheduler_data::<Sink, _>(|esdp| {
                 arinsal_sched::erts_access_sched_local_btm(esdp, ordinary_ref_words(timer), true)
             })
@@ -137,7 +144,9 @@ fn cross_scheduler_cancel_via_owner_queue() {
     let owner_one_pid = scheduler.spawn(Sink(output, 0)).unwrap();
     assert_eq!(owner_one_pid.number(), 1);
     let timer = on_scheduler(&scheduler, 2, move |scheduler| {
-        scheduler.start_timer(owner_one_pid, 30_000, 17).unwrap()
+        scheduler
+            .start_timer(owner_one_pid, 30_000, Term::make_small(17))
+            .unwrap()
     });
 
     thread::scope(|scope| {
@@ -174,7 +183,7 @@ impl Task for ReentrantTimerTask {
                     ctx.erts_proc_exit_free(&mut 0);
                 };
             };
-            let Ok(timer) = scheduler.start_timer(ctx.pid(), 60_000, 1) else {
+            let Ok(timer) = scheduler.start_timer(ctx.pid(), 60_000, Term::make_small(1)) else {
                 return {
                     ctx.erts_proc_exit_free(&mut 0);
                 };
@@ -259,7 +268,7 @@ impl Task for CrossCancelTask {
                     ctx.erts_proc_exit_free(&mut 0);
                 };
             };
-            let Ok(timer) = scheduler.start_timer(ctx.pid(), 60_000, 1) else {
+            let Ok(timer) = scheduler.start_timer(ctx.pid(), 60_000, Term::make_small(1)) else {
                 return {
                     ctx.erts_proc_exit_free(&mut 0);
                 };
@@ -360,7 +369,9 @@ impl Task for Victim {
             let this = c_p.task();
             if !this.started {
                 this.started = true;
-                let timer = arinsal_sched::erts_start_timer(esdp, ctx.pid(), 60_000, 1).unwrap();
+                let timer =
+                    arinsal_sched::erts_start_timer(esdp, ctx.pid(), 60_000, Term::make_small(1))
+                        .unwrap();
                 this.own.send(timer).unwrap();
             }
             if ctx.receive().is_some() {
@@ -402,7 +413,9 @@ fn exit_cancels_target_timers_on_every_wheel() {
     let own = own_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let other = if (own >> 48) == 1 { 2 } else { 1 };
     let remote = on_scheduler(&scheduler, other, move |scheduler| {
-        scheduler.start_timer(pid, 60_000, 2).unwrap()
+        scheduler
+            .start_timer(pid, 60_000, Term::make_small(2))
+            .unwrap()
     });
     assert_eq!(
         (own >> 48) != (remote >> 48),

@@ -149,6 +149,23 @@ static ErlDrvSSizeT smoke_call(ErlDrvData data, unsigned int cmd, char *buf,
         (*rbuf)[0] = 100;
         return 1;
     }
+    if (cmd == 2) { /* Valid size pass, invalid atom bytes during decode. */
+        const unsigned char invalid[] = {131, 104, 2, 109, 0, 0, 0, 1, 'a', 119, 1, 255};
+        memcpy(*rbuf, invalid, sizeof(invalid));
+        return sizeof(invalid);
+    }
+    if (cmd == 3) { /* The ETF size pass reserves a bignum that decodes to a small integer. */
+        const unsigned char tuple[] = {131, 104, 2, 110, 200, 0};
+        const unsigned char binary[] = {109, 0, 0, 0, 100};
+        const ErlDrvSizeT size = sizeof(tuple) + 200 + sizeof(binary) + 100;
+        char *out = driver_alloc(size);
+        memcpy(out, tuple, sizeof(tuple));
+        memset(out + sizeof(tuple), 0, 200);
+        memcpy(out + sizeof(tuple) + 200, binary, sizeof(binary));
+        memset(out + sizeof(tuple) + 200 + sizeof(binary), 'x', 100);
+        *rbuf = out;
+        return size;
+    }
     ErlDrvSizeT need = 1 + 2 + 2 + (len - 1);
     char *out = need <= rlen ? *rbuf : driver_alloc(need);
     out[0] = (char)131;

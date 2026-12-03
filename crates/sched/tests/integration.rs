@@ -659,7 +659,9 @@ fn timer_firing() {
     }));
     let pid = sched.spawn(CountTask(counter.clone(), 0)).unwrap();
     let cancelled = common::on_scheduler(&sched, 1, move |sched| {
-        sched.start_timer(pid, 60_000, ()).unwrap()
+        sched
+            .start_timer(pid, 60_000, arinsal_term::Term::NIL)
+            .unwrap()
     });
     // The owning scheduler accesses its timer (`access_sched_local_btm`).
     let remaining = common::on_scheduler(&sched, 1, move |_| {
@@ -670,7 +672,7 @@ fn timer_firing() {
     });
     assert!(matches!(remaining, Some(ms) if ms <= 60_000));
     common::on_scheduler(&sched, 1, move |sched| {
-        sched.start_timer(pid, 10, ()).unwrap();
+        sched.start_timer(pid, 10, arinsal_term::Term::NIL).unwrap();
     });
     let deadline = Instant::now() + Duration::from_secs(10);
     while counter.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
@@ -692,7 +694,9 @@ fn threaded_timer_wakes_its_assigned_worker() {
         .collect();
     let target = pids[3];
     common::on_scheduler(&sched, 4, move |sched| {
-        sched.start_timer(target, 20, ()).unwrap();
+        sched
+            .start_timer(target, 20, arinsal_term::Term::NIL)
+            .unwrap();
     });
     let deadline = Instant::now() + Duration::from_secs(5);
     while count.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
