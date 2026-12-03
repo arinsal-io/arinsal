@@ -4,6 +4,16 @@ use crate::Term;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
+// Port of erts/emulator/beam/erl_gc.c (erts_garbage_collect_literals, BIN_REF_SUBTAG), OTP-29.1.1.
+pub(super) fn retain_literal_bin_ref(node: usize) {
+    // SAFETY: literal GC has just copied this BinRef. The published literal area
+    // still holds its Binary reference and the copy has the same owner pointer.
+    let (_, _, _, owner) = unsafe { crate::bits::clone_binary_owner(Term(node as u64 | 2)) }
+        .expect("literal BinRef has a live Binary");
+    debug_assert!(!owner.is_writable());
+    owner.transfer_to_bin_ref(node as *mut u64);
+}
+
 /// One root descriptor: the address and number of words that the collector rewrites.
 pub struct GcRootRange<'a> {
     range: NonNull<[Term]>,

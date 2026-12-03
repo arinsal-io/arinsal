@@ -6,7 +6,7 @@
 use super::*;
 use arinsal_beam::BeamFile;
 use arinsal_beamasm::{beam_asm_global::BeamGlobalAssembler, guard::CompareShared};
-use arinsal_beamjit::{ModuleEnv, compile_parsed_module_with_options};
+use arinsal_beamjit::{ModuleEnv, emit_parsed_module};
 use arinsal_etf::BigInt;
 use arinsal_term::{Term, TermBuilder, VecHeap, from_owned, global_atoms};
 use std::collections::HashMap;
@@ -471,7 +471,7 @@ impl CompiledVersion {
     /// erts.
     // Port of erts/emulator/beam/beam_bif_load.c (erts_internal_purge_module_2 complete:
     // erts_queue_release_literals after the code is freed), OTP-29.1.1.
-    pub(crate) fn unpublish(&self) -> Option<Arc<VecHeap>> {
+    pub(crate) fn unpublish(&self) -> Option<Arc<arinsal_term::ErtsLiteralArea>> {
         crate::native_bridge::unregister_native_module(self.code_hdr);
         self.literal_area.take()
     }
@@ -1040,11 +1040,11 @@ pub(crate) fn compile(
         2,
     ))?) as usize;
     let literal_area = module.literal_area();
-    let mut literal_heap = literal_area.take().expect("prepared literal heap");
+    let mut literal_heap = module.take_literal_fragments();
     let env = VmModuleEnv::new(
         beam,
         module,
-        Arc::get_mut(&mut literal_heap).expect("loader owns its literals"),
+        &mut literal_heap,
         bif_imports,
         send_export,
         fragments,
@@ -1054,13 +1054,64 @@ pub(crate) fn compile(
     if trace {
         eprintln!("arinsal boot: beamasm compiling {}", beam.module);
     }
-    let compiled = match compile_parsed_module_with_options(beam, &env, line_breakpoints) {
+    let mut compiled = match emit_parsed_module(beam, &env, line_breakpoints) {
         Ok(compiled) => compiled,
         Err(error) => {
             *failure = Some(error);
             return None;
         }
     };
+    // Port of erts/emulator/beam/jit/asm_load.c:1030-1067 (beam_load_finish_emit), OTP-29.1.1.
+    let mut literals: Vec<_> = (0..env.literal_count(beam))
+        .map(|index| {
+            env.literal(beam, index as i64)
+                .map(crate::native_hooks::from_raw)
+        })
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let mut dynamic_literals: Vec<_> = env
+        .dynamic_integer_literals
+        .take()
+        .into_iter()
+        .map(crate::native_hooks::from_raw)
+        .collect();
+    let mut lambda_literals: Vec<_> = env
+        .lambda_literals
+        .take()
+        .into_iter()
+        .map(|literal| literal.map(crate::native_hooks::from_raw))
+        .collect();
+    drop(env);
+    let literal_area_address = module.finish_literals(
+        literal_heap,
+        literals
+            .iter_mut()
+            .chain(&mut dynamic_literals)
+            .chain(lambda_literals.iter_mut().flatten()),
+    )?;
+    let patches = literals
+        .into_iter()
+        .enumerate()
+        .map(|(index, term)| (index as i64, term))
+        .chain(
+            dynamic_literals
+                .into_iter()
+                .enumerate()
+                .map(|(index, term)| (!(index as i64), term)),
+        );
+    for (index, term) in patches {
+        if let Err(error) = compiled.native.patch_literal(index, raw_word(term)) {
+            *failure = Some(arinsal_beamjit::CompileError::Assemble(format!(
+                "{}: literal {index}: {error:?}",
+                beam.module
+            )));
+            return None;
+        }
+    }
+    let lambda_literals = lambda_literals
+        .into_iter()
+        .map(|literal| literal.map(raw_word))
+        .collect();
     // Port of erts/emulator/beam/jit/asm_load.c:1177-1260 (beam_load_finalize_code): the
     // function table and the exports of a module that was not decoded come from what the
     // emitter found.
@@ -1110,8 +1161,6 @@ pub(crate) fn compile(
             );
         }
     }
-    let lambda_literals = env.lambda_literals.replace(Vec::new());
-    drop(env);
     MODULES.fetch_add(1, Ordering::Relaxed);
     NATIVE.fetch_add(runtime_functions.len() as u64, Ordering::Relaxed);
     let code_start = compiled.native.memory.as_ptr() as usize;
@@ -1181,6 +1230,7 @@ pub(crate) fn compile(
     };
     let hdr = arinsal_beamasm::common::beam_code::BeamCodeHeader {
         num_functions: function_infos.len() as u64,
+        literal_area: literal_area_address,
         on_load: compiled
             .on_load
             .and_then(|index| compiled.functions.get(index))
@@ -1310,7 +1360,6 @@ pub(crate) fn compile(
     let (line_coverage_valid_owner, loc_index_to_cover_id_owner) = coverage_load_state
         .map(|state| (state.line_coverage_valid, state.loc_index_to_cover_id))
         .unwrap_or_default();
-    literal_area.install(literal_heap);
     let version = Arc::new(CompiledVersion {
         import_patches: compiled.native.import_patches,
         memory: std::sync::Mutex::new(compiled.native.memory),

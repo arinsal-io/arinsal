@@ -686,16 +686,16 @@ pub fn size_shared(root: Term) -> usize {
 
 /// Which literal objects a sizing or copying traversal leaves in place.
 #[derive(Clone, Copy)]
-pub(crate) enum LiteralSkip<'a> {
+pub(crate) enum LiteralSkip {
     /// Copy literals like ordinary heap objects (`size_object`, `copy_struct`).
     None,
     /// Keep literals outside the collector's purge area (`litopt`).
-    Kept(crate::LiteralAreas<'a>),
+    Kept(crate::LiteralAreas),
     /// Keep every literal (`size_shared`).
     All,
 }
 
-impl LiteralSkip<'_> {
+impl LiteralSkip {
     // erts expands erts_is_literal inline (global.h:1572 macro), OTP-29.1.1.
     #[inline]
     pub(crate) fn skips(self, address: u64) -> bool {
@@ -731,7 +731,7 @@ pub(crate) fn size_object_inner(
     root: Term,
     preserve_sharing: bool,
     mut visited: std::collections::HashSet<u64>,
-    skip: LiteralSkip<'_>,
+    skip: LiteralSkip,
     unshared_literals: Option<&crate::LiteralAreas>,
 ) -> usize {
     // Sharing preservation is `copy_shared_calculate`. The default copier is
@@ -763,7 +763,7 @@ pub(crate) fn size_object_with_prior(
     preserve_sharing: bool,
     visited: &mut std::collections::HashSet<u64>,
     prior: Option<&std::collections::HashMap<u64, Term>>,
-    skip: LiteralSkip<'_>,
+    skip: LiteralSkip,
     unshared_literals: Option<&crate::LiteralAreas>,
 ) -> usize {
     let seen_before = |address: u64| prior.is_some_and(|p| p.contains_key(&address));

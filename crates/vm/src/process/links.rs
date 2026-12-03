@@ -270,11 +270,12 @@ impl Process {
                 self.heap.link_message_buffer(buffer);
             }
             let mut heap = arinsal_term::HeapReservation::new(&mut self.heap, hsz);
+            let mut mp = arinsal_sched::erts_alloc_message(0);
+            crate::trace_bp::adjust_memory_break(&mut self.psd, -(hsz as i64));
             let from = arinsal_term::copy_term_infallible(from, &mut heap);
-            let term = down_tuple(&mut heap, tag, reference, from_type, from, reason);
+            mp.message_words_mut().term =
+                down_tuple(&mut heap, tag, reference, from_type, from, reason);
             drop(heap);
-            crate::trace_bp::adjust_memory_break(self, -(hsz as i64));
-            let mut mp = arinsal_sched::erts_alloc_message_term(term);
             mp.set_from(sender);
             mp
         } else {

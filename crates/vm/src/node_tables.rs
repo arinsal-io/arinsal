@@ -142,6 +142,12 @@ impl DistEntry {
     }
 }
 
+impl AsRef<DistEntry> for DistEntry {
+    fn as_ref(&self) -> &DistEntry {
+        self
+    }
+}
+
 /// A counted `DistEntry *` reference, separate from the hash table's owning allocation.
 pub(crate) struct DistEntryRef(usize);
 

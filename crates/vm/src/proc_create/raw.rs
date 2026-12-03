@@ -4,6 +4,7 @@ use super::*;
 use arinsal_alloc::typed::{
     ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc, erts_realloc_enomem,
 };
+use arinsal_term::{Atom, TermBuilder};
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
@@ -18,6 +19,107 @@ pub(crate) fn bif_process_fields(
     // prefix. The scheduler struct places that prefix in its first field's UnsafeCell, so the
     // shared fields can be read while the BIF uses its exclusive borrow of the VM fields.
     unsafe { &*c_p.cast::<crate::erl_process::Process<Process>>() }
+}
+
+/// Resolve the scheduler data from the live process or the current scheduler thread.
+// Port of erts/emulator/beam/erl_process.h (erts_proc_sched_data), OTP-29.1.1.
+pub(crate) fn with_proc_sched_data<R>(
+    c_p: *const Process,
+    f: impl for<'a> FnOnce(&'a crate::process::ErtsSchedulerData) -> R,
+) -> R {
+    // SAFETY: MAIN covers the live process's scheduler-data field.
+    unsafe { &(*c_p).scheduler_data }
+        .erts_proc_sched_data(f)
+        .expect("a process callback runs on a scheduler")
+}
+
+/// Read the immutable runtime of the live process.
+pub(crate) fn process_runtime(c_p: *const Process) -> &'static crate::process::Runtime {
+    // SAFETY: the live process has an immutable runtime pointer.
+    unsafe { (*c_p).runtime }
+}
+
+/// Write the process's exception value under MAIN.
+pub(crate) fn set_process_fvalue(c_p: *mut Process, value: Term) {
+    // SAFETY: MAIN covers the exception fields.
+    unsafe { (*c_p).heap.abi.exc.fvalue = crate::native_hooks::raw(value) };
+}
+
+/// Print the live process's stack with its minor locks held.
+// Port of erts/emulator/beam/erl_bif_info.c:4116 (process_display), OTP-29.1.1.
+pub(crate) fn stack_dump_stderr(c_p: *mut Process) {
+    use std::io::Write as _;
+    let process = bif_process_fields(c_p.cast());
+    process.with_minor_locks(|| {
+        if process.erts_trace_flags() & crate::trace::F_SENSITIVE != 0 {
+            return;
+        }
+        // SAFETY: MAIN covers the process and the callback holds the minor locks.
+        let text = unsafe { crate::natives::proc::backtrace_with(&*c_p) };
+        let _ = std::io::stderr().lock().write_all(&text);
+    });
+}
+
+/// Store the saved-call buffer and charge the BIF or signal handler that changed it.
+// Port of erts/emulator/beam/bif.c:1897-2017 (process_flag_aux), OTP-29.1.1.
+pub(crate) fn set_saved_calls(c_p: *mut Process, redsp: Option<&mut i32>, len: usize) -> usize {
+    // SAFETY: MAIN covers the saved-call slot and the reductions and flag words.
+    unsafe {
+        let old = crate::trace::set_save_calls(&mut (*c_p).psd, len);
+        if (old != 0) != (len != 0) {
+            if let Some(reds) = redsp {
+                let state = bif_process_fields(c_p.cast())
+                    .proc_state()
+                    .load(Ordering::Relaxed);
+                if state & arinsal_sched::psflg::RUNNING != 0 {
+                    if (*c_p).heap.abi.flags & arinsal_term::pflags::F_DELAY_GC != 0 {
+                        *reds = -1;
+                    } else {
+                        (*c_p).heap.abi.fcalls = 0;
+                    }
+                }
+            } else {
+                (*c_p).heap.abi.fcalls = 0;
+            }
+        }
+        old
+    }
+}
+
+/// Whether `ERTS_PROC_GET_DIST_ENTRY(c_p)` has a value, with MAIN held.
+// Port of erts/emulator/beam/dist.c (setup_connection_distctrl), OTP-29.1.1.
+pub(crate) fn has_process_dist_entry(c_p: *const Process) -> bool {
+    // SAFETY: MAIN covers this read of the distribution PSD slot.
+    unsafe {
+        erts_psd_get::<crate::node_tables::DistEntry>(&(*c_p).psd, ERTS_PSD_DIST_ENTRY).is_some()
+    }
+}
+
+/// Install the distribution entry and its process flag together under MAIN.
+// Port of erts/emulator/beam/dist.c (setup_connection_distctrl), OTP-29.1.1.
+pub(crate) fn set_process_dist_entry(
+    c_p: *mut Process,
+    entry: Option<crate::node_tables::DistEntryRef>,
+) {
+    // SAFETY: MAIN covers the flags word and this update to the PSD slot.
+    unsafe {
+        (*c_p)
+            .heap
+            .set_flag(arinsal_term::pflags::F_DISTRIBUTION, entry.is_some());
+        erts_psd_set_dist_entry(&mut (*c_p).psd, ERTS_PSD_DIST_ENTRY, entry);
+    }
+}
+
+/// Create the direct distribution-controller reply on the caller's heap.
+// Port of erts/emulator/beam/dist.c (setup_connection_distctrl, erts_make_dhandle), OTP-29.1.1.
+pub(crate) fn make_dhandle_term(c_p: *mut Process, conn_id: u32, entry_ref: u64) -> Term {
+    // SAFETY: MAIN covers the caller's heap and the allocation has no external callbacks.
+    let mut heap = arinsal_term::ProcessHeapHandle(unsafe { &mut (*c_p).heap });
+    let reference = Term::local_ref(
+        &mut heap,
+        arinsal_sched::unique::ordinary_ref_words(entry_ref),
+    );
+    TermBuilder::new(&mut heap).tuple2(Term::small(i64::from(conn_id)).unwrap(), reference)
 }
 
 /// The owned continuation saved in `p->u.terminate` when an exit yields.
@@ -564,26 +666,93 @@ pub(crate) fn set_current(c_p: &mut crate::process::CP<'_>, mfa: *const arinsal_
 // Port of erts/emulator/beam/erl_process.c:10352-10372 (erts_schedule), OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn process_flags(c_p: &crate::process::CP<'_>) -> u32 {
-    // SAFETY: MAIN covers the process flags.
-    unsafe { (*c_p.as_ptr()).heap.abi.flags }
+    process_flags_word(c_p.as_ptr())
 }
 
-/// MAIN-owned process flags, updated between system task operations.
+/// The live process flags under MAIN.
 // Port of erts/emulator/beam/erl_process.c (execute_sys_tasks), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn process_flags_mut<'a>(c_p: &'a mut crate::process::CP<'_>) -> &'a mut u32 {
-    // SAFETY: MAIN covers flags, and the exclusive CP borrow prevents another projection.
-    unsafe { &mut (*c_p.as_ptr()).heap.abi.flags }
+pub(crate) fn process_flags_word(c_p: *const Process) -> u32 {
+    // SAFETY: MAIN covers the live process's flags.
+    unsafe { (*c_p).heap.abi.flags }
 }
 
-/// The pending dirty system tasks under MAIN.
+/// Update the process's flags under MAIN.
+// Port of erts/emulator/beam/erl_process.c (execute_sys_tasks), OTP-29.1.1.
+pub(crate) fn set_process_flag(c_p: *mut Process, flag: u32, on: bool) {
+    // SAFETY: MAIN covers the flags word.
+    unsafe { (*c_p).heap.set_flag(flag, on) };
+}
+
+/// Push a task onto the MAIN-owned dirty system tasks.
 // Port of erts/emulator/beam/erl_process.c (save_dirty_task, erts_execute_dirty_system_task),
 // OTP-29.1.1.
-pub(crate) fn dirty_sys_tasks<'a>(
-    c_p: &'a mut crate::process::CP<'_>,
-) -> &'a mut arinsal_sched::DirtySysTasks {
-    // SAFETY: MAIN covers the tasks, and the exclusive CP borrow prevents another projection.
-    unsafe { &mut (*c_p.as_ptr()).dirty_sys_tasks }
+pub(crate) fn save_dirty_task(c_p: *mut Process, task: arinsal_sched::SysTask) {
+    // SAFETY: MAIN covers the live process's dirty system tasks.
+    unsafe { (*c_p).dirty_sys_tasks.push(task) };
+}
+
+/// Detach the dirty system tasks under MAIN before replying.
+pub(crate) fn take_dirty_tasks(c_p: *mut Process) -> arinsal_sched::DirtySysTasks {
+    // SAFETY: MAIN covers the live process's dirty system tasks.
+    unsafe { std::mem::take(&mut (*c_p).dirty_sys_tasks) }
+}
+
+/// Pop a dirty task for exit cleanup, before inspecting the STATUS queues.
+pub(crate) fn pop_dirty_task(c_p: *mut Process) -> Option<arinsal_sched::SysTask> {
+    // SAFETY: MAIN covers the live process's dirty system tasks.
+    unsafe { (*c_p).dirty_sys_tasks.pop() }
+}
+
+/// Read the reductions for dirty system work under MAIN.
+pub(crate) fn process_fcalls(c_p: *const Process) -> i32 {
+    // SAFETY: MAIN covers fcalls.
+    unsafe { (*c_p).heap.abi.fcalls }
+}
+
+/// Saved register count for a system task.
+pub(crate) fn process_arity(c_p: *const Process) -> usize {
+    // SAFETY: MAIN covers the saved registers and arity.
+    unsafe { usize::from((*c_p).heap.abi.arity) }
+}
+
+/// Whether the process's PSD has a saved calls buffer.
+pub(crate) fn process_saves_calls(c_p: *const Process) -> bool {
+    // SAFETY: MAIN covers the saved calls slot.
+    unsafe { crate::trace::saves_calls(&(*c_p).psd) }
+}
+
+/// Read the delayed-GC queue mask while MAIN is held.
+pub(crate) fn delayed_sys_task_mask(c_p: *const Process) -> u32 {
+    // SAFETY: MAIN covers the delayed-GC queue slot.
+    unsafe { crate::signals::delayed_gc_qmask(&(*c_p).psd) }
+}
+
+/// Queue a delayed GC task and publish its effect on the process state.
+// Port of erts/emulator/beam/erl_process.c:11758 (save_gc_task), OTP-29.1.1.
+pub(crate) fn save_gc_task(
+    c_p: *mut Process,
+    task: arinsal_sched::SysTask,
+    prio: arinsal_sched::Priority,
+) {
+    // SAFETY: MAIN covers writes to the delayed-GC queue slot.
+    unsafe {
+        crate::signals::save_gc_task_queue(&mut (*c_p).psd, task, crate::signals::sys_index(prio))
+    };
+    bif_process_fields(c_p.cast()).save_gc_task_state(prio);
+}
+
+/// Execute the fixation cleanup with only the PSD projected.
+pub(crate) fn execute_free_fixation(c_p: *const Process, address: usize) -> i32 {
+    // SAFETY: MAIN covers the process's fixation list slot.
+    unsafe { crate::natives::ets::erts_db_execute_free_fixation(&(*c_p).psd, address) }
+}
+
+/// Check the process's code roots under MAIN.
+// Port of erts/emulator/beam/beam_bif_load.c (erts_check_process_code), OTP-29.1.1.
+pub(crate) fn check_process_code(c_p: *mut Process, module: Atom) -> (bool, i32) {
+    // SAFETY: MAIN covers the code roots and the native trampoline PSD slot.
+    unsafe { crate::natives::code::check_process_code(&mut (*c_p).heap, &(*c_p).psd, &module) }
 }
 
 /// `ERTS_IS_GC_DESIRED(p)` with the current cursors stored in the process.
@@ -603,37 +772,194 @@ pub(crate) fn psd<'a>(c_p: &'a crate::process::CP<'_>) -> &'a AtomicPtr<ErtsPSD>
     unsafe { &(*c_p.as_ptr()).psd }
 }
 
-/// The process-specific data pointer for changes to a MAIN-owned slot.
-// Port of erts/emulator/beam/erl_process.c (save_gc_task), OTP-29.1.1.
-pub(crate) fn psd_mut<'a>(c_p: &'a mut crate::process::CP<'_>) -> &'a mut AtomicPtr<ErtsPSD> {
-    // SAFETY: the caller holds MAIN and exclusively borrows CP for the PSD update.
-    unsafe { &mut (*c_p.as_ptr()).psd }
+/// Prepare the MAIN-owned heap for a literal collection.
+// Port of erts/emulator/beam/erl_gc.c (erts_garbage_collect_literals), OTP-29.1.1.
+fn prepare_literal_gc(c_p: *mut Process, literal_words: usize, hibernated: bool) -> bool {
+    use arinsal_term::pflags::{F_DELAY_GC, F_DIRTY_CLA, F_DIRTY_MAJOR_GC, F_DISABLE_GC};
+
+    assert_eq!(process_flags_word(c_p) & (F_DISABLE_GC | F_DELAY_GC), 0);
+    // SAFETY: MAIN covers the flag; end the heap access before taking MSGQ.
+    unsafe { (*c_p).heap.request_full_sweep() };
+    fetch_outer_queue_for_gc(c_p);
+    if arinsal_sched::current_scheduler_type().is_dirty() {
+        set_process_flag(c_p, F_DIRTY_CLA, false);
+        return false;
+    }
+
+    let process = bif_process_fields(c_p.cast());
+    // SAFETY: MAIN covers the heap and private queues used to size the collection.
+    unsafe {
+        let heap = &mut (*c_p).heap;
+        let young_words = Process::young_gen_usage(heap, &mut (*c_p).inbox, (*c_p).runtime);
+        let size = if hibernated {
+            2 * literal_words + 3 * young_words
+        } else {
+            literal_words + 2 * young_words
+        };
+        Process::check_for_possibly_long_gc(process, heap, size, true);
+    };
+    let deferred = process_flags_word(c_p) & F_DIRTY_MAJOR_GC != 0;
+    if deferred {
+        set_process_flag(c_p, F_DIRTY_CLA, true);
+    }
+    deferred
 }
 
-/// Runtime shared by the process and its scheduler.
-pub(crate) fn runtime(c_p: &crate::process::CP<'_>) -> &'static crate::process::Runtime {
-    // SAFETY: the live process has an immutable runtime pointer.
-    unsafe { (*c_p.as_ptr()).runtime }
+/// Publish or clear the process's GC state while its MAIN lock is held.
+// Port of erts/emulator/beam/erl_gc.c:718-748 (set_proc_state_gc), OTP-29.1.1.
+pub(crate) fn set_proc_state_gc(c_p: *mut Process, collecting: bool) {
+    // SAFETY: MAIN keeps the live process and its signal probe stable for these field reads.
+    let (state, xstate, runtime) = unsafe {
+        (
+            &(*c_p).heap.abi.state,
+            (*c_p)
+                .signal_probe
+                .as_ref()
+                .map(|probe| probe.proc_xstate()),
+            (*c_p).runtime,
+        )
+    };
+    if collecting {
+        let handover = xstate.map(|state| {
+            (
+                state,
+                state.fetch_or(arinsal_sched::pxsflg::GC, Ordering::Relaxed),
+            )
+        });
+        state.fetch_or(arinsal_sched::psflg::GC, Ordering::Relaxed);
+        if let Some((xstate, flags)) = handover {
+            crate::code_ix::reject_code_permissions(runtime, xstate, flags);
+        }
+    } else {
+        if let Some(xstate) = xstate {
+            xstate.fetch_and(!arinsal_sched::pxsflg::GC, Ordering::Relaxed);
+        }
+        state.fetch_and(!arinsal_sched::psflg::GC, Ordering::Relaxed);
+    }
+}
+
+/// Run the major collection, then move the live literal interval into the old generation.
+// Port of erts/emulator/beam/erl_gc.c (erts_garbage_collect_literals), OTP-29.1.1.
+pub(crate) fn garbage_collect_literals(
+    c_p: *mut Process,
+    area: &arinsal_term::ErtsLiteralArea,
+    fcalls: i32,
+) -> i32 {
+    use arinsal_term::pflags::{F_DIRTY_MAJOR_GC, F_DIRTY_MINOR_GC, F_HIBERNATED};
+
+    let hibernated = process_flags_word(c_p) & F_HIBERNATED != 0;
+    let literal_words = area.used_words();
+    if prepare_literal_gc(c_p, literal_words, hibernated) {
+        return 10;
+    }
+    let live = process_arity(c_p);
+    let stats = garbage_collect_arg_reg(c_p, live, &mut [], 0, fcalls);
+    if bif_process_fields(c_p.cast())
+        .proc_state()
+        .load(Ordering::Relaxed)
+        & arinsal_sched::psflg::EXITING
+        != 0
+    {
+        return 0;
+    }
+    debug_assert_eq!(
+        process_flags_word(c_p) & (F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC),
+        0
+    );
+
+    let old_words = arinsal_term::erts_next_heap_size(literal_words, 0);
+    // SAFETY: MAIN covers the heap fields and the max-heap reporting and exit paths.
+    unsafe {
+        let heap = &(*c_p).heap;
+        let limit = crate::process::MaxHeap::from_word(heap.abi.max_heap_size);
+        if limit.size != 0 {
+            let new_words = heap.heap_size_words();
+            let total_words = new_words + old_words;
+            let binary_words = if limit.include_shared_binaries {
+                heap.max_heap_off_heap_words()
+            } else {
+                0
+            };
+            if total_words as u64 + binary_words > limit.size
+                && crate::process::reached_max_heap_size(
+                    &mut *c_p,
+                    limit,
+                    arinsal_term::MaxHeapCollectionCheck {
+                        total_heap_size: total_words,
+                        extra_heap_size: new_words,
+                        extra_old_heap_size: old_words,
+                    },
+                )
+            {
+                (*c_p).erts_set_self_exiting_c_p(Term::atom(arinsal_term::atoms::KILLED));
+                return 0;
+            }
+        }
+    }
+
+    set_proc_state_gc(c_p, true);
+    // SAFETY: MAIN covers the disjoint roots, heap and private message queue. The argument
+    // range resolves any inline slots through this heap, and all descriptors die here.
+    let young_words = unsafe {
+        let objv = arg_reg_gc_root(c_p, live);
+        let heap = &mut (*c_p).heap;
+        let mut fvalue = crate::native_hooks::from_raw(heap.abi.exc.fvalue);
+        let mut ftrace = crate::native_hooks::from_raw(heap.abi.ftrace);
+        let mut group_leader = heap.abi.group_leader;
+        let mut seq_trace_token = heap.abi.seq_trace_token;
+        let mut roots = arinsal_term::GcRootSet::new();
+        if let Some(dictionary) = &mut (*c_p).dictionary {
+            roots.push(dictionary.buckets_mut());
+        }
+        roots.push_range(objv);
+        if seq_trace_token.is_pointer() {
+            roots.push_term(&mut seq_trace_token);
+        }
+        roots.push_term(&mut group_leader);
+        roots.push_term(&mut fvalue);
+        roots.push_term(&mut ftrace);
+        crate::receive::raw::put_recv_marker_refs(heap.abi.sig_qs.recv_mrk_blk, &mut roots);
+        if let Some(argv) = crate::erl_nfunc_sched::erts_setup_nfunc_rootset(erts_psd_get_mut(
+            &mut (*c_p).psd,
+            ERTS_PSD_NFUNC_TRAP_WRAPPER,
+        )) {
+            roots.push(argv);
+        }
+        roots.push(&mut (&mut (*c_p).apply_inline)[..usize::from((*c_p).apply_inline_len)]);
+        heap.garbage_collect_literals(area, old_words, &mut roots);
+        drop(roots);
+        heap.abi.exc.fvalue = fvalue.word();
+        heap.abi.ftrace = ftrace.word();
+        heap.abi.group_leader = group_leader;
+        heap.abi.seq_trace_token = seq_trace_token;
+        heap.used_words()
+    };
+    set_proc_state_gc(c_p, false);
+
+    let mut reds = i64::from(stats.reductions)
+        + i64::from(arinsal_term::gc_cost(young_words + literal_words, 0));
+    if hibernated {
+        reds += i64::from(garbage_collect_hibernate_arg_reg(c_p, live, false).reductions);
+    }
+    reds.min(i64::from(i32::MAX)) as i32
 }
 
 /// Scan the active literal area for the dirty system task under MAIN.
 // Port of erts/emulator/beam/erl_process.c:11144-11170 (erts_execute_dirty_system_task), OTP-29.1.1.
-pub(crate) fn check_dirty_literal_area(c_p: &mut crate::process::CP<'_>) -> Option<bool> {
-    // `la = ERTS_COPY_LITERAL_AREA(); if (!la) cla_res = am_ok;`.
-    let store = &runtime(c_p).persistent_terms;
-    let area = store
-        .collector_area()
-        .and_then(|id| store.retired_area(id))?;
-    let process = c_p.as_ptr();
+pub(crate) fn check_dirty_literal_area(c_p: *mut Process) -> bool {
+    let store = &process_runtime(c_p).persistent_terms;
+    let Some(area) = store.collector_area().and_then(|id| store.retired_area(id)) else {
+        return false;
+    };
     // SAFETY: MAIN covers the heap and dictionary.
-    Some(unsafe {
+    unsafe {
         crate::natives::sys::check_copy_literal_area_gc_need(
-            &mut (*process).heap,
-            (*process).dictionary.as_ref(),
+            &mut (*c_p).heap,
+            (*c_p).dictionary.as_ref(),
             &area,
         )
         .0
-    })
+    }
 }
 
 /// The probe of the running process, for access to its `common.tracee` list.
@@ -726,6 +1052,64 @@ pub(crate) fn fetch_signals(c_p: *mut Process) {
                 &mut queue,
             );
         }
+    }
+}
+
+/// Fetch hibernation wakeups with MSGQ and STATUS held together under MAIN.
+// Port of erts/emulator/beam/beam_common.c:1588-1601 (erts_hibernate) and
+// erl_process.c:11181-11194 (erts_execute_dirty_system_task), OTP-29.1.1.
+pub(crate) fn hibernate_mq_empty_after_fetch(c_p: *mut Process, clear_active: bool) -> bool {
+    let process = bif_process_fields(c_p.cast());
+    process.with_msgq_status(|queue| {
+        let empty = fetch_hibernate_messages(c_p, queue);
+        if empty && clear_active {
+            arinsal_sched::erts_wait_clear_active(process.proc_state());
+        }
+        empty
+    })
+}
+
+fn fetch_hibernate_messages(
+    c_p: *mut Process,
+    queue: &mut arinsal_sched::ProcLockGuard<
+        '_,
+        arinsal_sched::SignalQueue<arinsal_sched::Event<crate::process::Message>>,
+    >,
+) -> bool {
+    // SAFETY: MAIN covers the probe and private queue. The caller holds MSGQ and STATUS.
+    unsafe {
+        let probe = signal_probe(c_p);
+        crate::process::sig_queue::raw::erts_proc_sig_fetch(
+            c_p,
+            probe.input(),
+            probe.trace_flags_word(),
+            queue,
+        );
+        (*c_p).heap.abi.sig_qs.mq_len == 0
+    }
+}
+
+/// Complete or abort the pending dirty hibernation under MAIN.
+// Port of erts/emulator/beam/erl_process.c:11181-11194 (erts_execute_dirty_system_task),
+// OTP-29.1.1.
+pub(crate) fn execute_dirty_hibernate(c_p: *mut Process) {
+    let process = bif_process_fields(c_p.cast());
+    let collect = process.with_msgq_status(|queue| {
+        let empty = fetch_hibernate_messages(c_p, queue);
+        if !empty {
+            set_process_flag(c_p, arinsal_term::pflags::F_DIRTY_GC_HIBERNATE, false);
+        }
+        empty
+    });
+    if collect {
+        set_process_fvalue(c_p, Term::NIL);
+        garbage_collect_hibernate_arg_reg(c_p, process_arity(c_p), true);
+        process.with_msgq_status(|_| {
+            debug_assert_eq!(
+                process.proc_state().load(Ordering::Relaxed) & arinsal_sched::psflg::EXITING,
+                0
+            );
+        });
     }
 }
 
@@ -862,7 +1246,35 @@ pub(crate) fn garbage_collect_arg_reg(
 pub(crate) fn garbage_collect_hibernate_arg_reg(
     c_p: *mut Process,
     live: usize,
+    check_long_gc: bool,
 ) -> arinsal_term::GcStats {
+    use arinsal_term::ErtsSignalPrivQueues;
+    use arinsal_term::pflags::{F_DIRTY_GC_HIBERNATE, F_HIBERNATED};
+
+    set_process_flag(c_p, F_HIBERNATED, true);
+    if signal_flags(c_p) & ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ != 0 {
+        fetch_signals(c_p);
+    }
+    if check_long_gc && !arinsal_sched::current_scheduler_type().is_dirty() {
+        let process = bif_process_fields(c_p.cast());
+        // SAFETY: MAIN covers the heap. The possible deferral updates the scheduler-visible
+        // state through its atomic flag and keeps the original heap in place.
+        unsafe {
+            let heap = &mut (*c_p).heap;
+            let flags = heap.abi.flags;
+            heap.request_full_sweep();
+            let words = heap.used_words() + heap.mbuf_size() + arinsal_term::S_RESERVED;
+            let deferred = Process::check_for_possibly_long_gc(process, heap, words, true);
+            heap.abi.flags = flags;
+            if deferred {
+                heap.abi.flags |= F_DIRTY_GC_HIBERNATE;
+                return arinsal_term::GcStats {
+                    reductions: 1,
+                    ..arinsal_term::GcStats::default()
+                };
+            }
+        }
+    }
     // SAFETY: MAIN covers the collector and its saved register descriptor, as in
     // garbage_collect_arg_reg.
     unsafe {
@@ -981,6 +1393,90 @@ pub(crate) fn continue_exit_process(
     }
 }
 
+// Port of erts/emulator/beam/erl_process.c:14405-14486 (ERTS_CONTINUE_EXIT_FREE), OTP-29.1.1.
+fn exit_free(
+    c_p: *mut Process,
+    ctx: &mut arinsal_sched::RunCtx<'_, Process>,
+    state: &mut ExitCont,
+) {
+    use arinsal_sched::proc_flags;
+
+    let runtime = process_runtime(c_p);
+    let pid = ctx.pid();
+    let resources = proc_flags::resources_to_clean(ctx.exit_flags());
+    if resources & proc_flags::DDLL != 0
+        && let Ok(scheduler) = runtime.scheduler_arc()
+    {
+        crate::ddll::proc_dead(runtime, &scheduler, ctx);
+    }
+    if resources & proc_flags::REG != 0
+        && let Ok(scheduler) = runtime.scheduler()
+        && let Some(index) = scheduler.registered_atom_index(pid)
+    {
+        let name = Atom(index);
+        let mut table = runtime.reg.write();
+        if matches!(table.fetch(name), Some(crate::register::RegId::Proc(owner)) if owner == pid) {
+            table.erase(name);
+            scheduler.clear_registered_atom_index(pid, index);
+        }
+    }
+    // SAFETY: MAIN covers detaching these collections before process table deletion.
+    unsafe {
+        state.links = (*c_p).links.drain();
+        state.monitors = (*c_p).monitors.drain();
+        state.lt_monitors = (*c_p).lt_monitors.drain();
+    }
+    ctx.begin_exit(crate::trace::F_SENSITIVE, crate::trace::delete_unalive_refs);
+    if process_flags_word(c_p) & arinsal_term::pflags::F_DISTRIBUTION != 0 {
+        // SAFETY: MAIN covers the distribution slot, now detached from the exiting process.
+        state.dep = unsafe { erts_psd_set_dist_entry(&mut (*c_p).psd, ERTS_PSD_DIST_ENTRY, None) };
+    }
+}
+
+/// Copy the exit signal's sequential trace token before releasing the process fields.
+// Port of erts/emulator/beam/erl_process.c (erts_proc_exit_handle_link), OTP-29.1.1.
+pub(crate) fn exit_seq_trace(c_p: *mut Process, to: arinsal_sched::Pid, reason: Term) -> Term {
+    // SAFETY: MAIN covers the token. Its trace output completes before the link signal is sent.
+    unsafe {
+        if crate::seq_trace::has_token(&*c_p) {
+            crate::seq_trace::on_exit_signal(&mut *c_p, to, reason)
+        } else {
+            Term::NIL
+        }
+    }
+}
+
+// Port of erts/emulator/beam/erl_process.c (erts_set_gc_state), OTP-29.1.1.
+pub(crate) fn erts_set_gc_state_enable(c_p: *mut Process) -> bool {
+    // SAFETY: MAIN covers the process's flags and delayed-GC slot.
+    let delayed = unsafe {
+        (*c_p).heap.set_gc_enabled(true);
+        erts_psd_set_delayed_gc_task_qs(&mut (*c_p).psd, None)
+    };
+    if let Some(delayed) = delayed {
+        bif_process_fields(c_p.cast()).move_delayed_gc_tasks(delayed);
+        return true;
+    }
+    false
+}
+
+// Port of erts/emulator/beam/erl_process.c:14398,14487 (exit calls to cleanup_sys_tasks).
+fn exit_cleanup_sys_tasks(c_p: *mut Process, esdp: &crate::process::ErtsSchedulerData) -> bool {
+    let state = bif_process_fields(c_p.cast())
+        .proc_state()
+        .load(Ordering::Acquire);
+    // SAFETY: MAIN covers the dirty tasks and fcalls; no reference spans task execution.
+    unsafe {
+        if state & arinsal_sched::psflg::SYS_TASKS == 0 && (*c_p).dirty_sys_tasks.is_empty() {
+            return true;
+        }
+        let in_reds = (*c_p).heap.abi.fcalls.max(0);
+        let reds = crate::signals::cleanup_sys_tasks(c_p, esdp, in_reds);
+        crate::process::bump_fcalls(&mut (*c_p).heap.abi.fcalls, in_reds - reds);
+        reds > 0
+    }
+}
+
 // Port of erts/emulator/beam/erl_process.c:14270-14830 (erts_continue_exit_process), OTP-29.1.1.
 unsafe fn continue_exit(
     c_p: *mut Process,
@@ -1029,36 +1525,43 @@ unsafe fn continue_exit(
             }
             state.phase = ExitPhase::CleanSysTasks;
         }
-        // erl_process.c:14374 (ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS) and 14406
-        // (ERTS_CONTINUE_EXIT_FREE).
         if state.phase == ExitPhase::CleanSysTasks {
-            let mut reds = (*c_p).heap.abi.fcalls.max(0);
-            let initial = reds;
-            let done =
-                (*c_p).exit_clean_sys_tasks(ctx, state.reason, &mut state.block_rla_ref, &mut reds);
-            bump_fcalls(&mut (*c_p).heap.abi.fcalls, initial - reds);
-            if !done {
+            // ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS may reply to the literal collector.
+            if state.block_rla_ref == 0 && (!state.reason.is_immed() || ctx.dirty_running()) {
+                let sched_ix = arinsal_sched::erts_get_scheduler_id() - 1;
+                state.block_rla_ref = runtime.persistent_terms.block_release(sched_ix);
+            }
+            erts_set_gc_state_enable(c_p);
+            if !exit_cleanup_sys_tasks(c_p, ctx.esdp()) {
                 return false;
             }
-            (*c_p).exit_free(ctx, state);
+            exit_free(c_p, ctx, state);
             state.phase = ExitPhase::CleanSysTasksAfter;
         }
         // erl_process.c:14480 (ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS_AFTER).
         if state.phase == ExitPhase::CleanSysTasksAfter {
-            let mut reds = (*c_p).heap.abi.fcalls.max(0);
-            let initial = reds;
-            let done = (*c_p).exit_clean_sys_tasks_after(ctx, &mut reds);
-            if done {
-                (*c_p).exit_net_exits_and_fetch(
-                    ctx,
-                    state.reason,
-                    state.dep.take(),
-                    &mut state.dist_state,
-                );
-                state.phase = ExitPhase::Links;
+            if !exit_cleanup_sys_tasks(c_p, ctx.esdp()) {
+                return false;
             }
-            bump_fcalls(&mut (*c_p).heap.abi.fcalls, initial - reds);
-            if !done || reds <= 0 {
+            if let Some(dep) = state.dep.take() {
+                use arinsal_term::atoms::{KILL, KILLED};
+                let reason = if state.reason == Term::atom(KILL) {
+                    Term::atom(KILLED)
+                } else {
+                    state.reason
+                };
+                let _ = crate::dist::erts_do_net_exits(&mut *c_p, runtime, &dep, ctx.pid(), reason);
+            }
+            (*c_p).heap.set_gc_enabled(false);
+            if (*c_p)
+                .heap
+                .has_flag(arinsal_term::pflags::F_FRAGMENTED_SEND)
+            {
+                state.dist_state = (*c_p).saved_arg_reg(0);
+            }
+            fetch_exit_signals(c_p, ctx.process());
+            state.phase = ExitPhase::Links;
+            if (*c_p).heap.abi.fcalls <= 0 {
                 return false;
             }
         }
@@ -1071,7 +1574,7 @@ unsafe fn continue_exit(
         ) {
             let mut reds = (*c_p).heap.abi.fcalls.max(0);
             let initial = reds;
-            let done = (*c_p).exit_links_and_monitors(ctx, state, &mut reds);
+            let done = Process::exit_links_and_monitors(c_p, runtime, ctx, state, &mut reds);
             bump_fcalls(&mut (*c_p).heap.abi.fcalls, initial - reds);
             if !done {
                 return false;
@@ -1293,7 +1796,7 @@ pub(super) fn arg_reg_storage(
 }
 
 /// `p->arg_reg[0..p->arity]`, mutably.
-pub(super) fn arg_reg_mut<'a>(
+pub(crate) fn arg_reg_mut<'a>(
     arity: u8,
     max_arg_reg: u8,
     arg_reg: &'a mut *mut u64,

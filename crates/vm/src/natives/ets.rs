@@ -545,7 +545,7 @@ pub(crate) fn free_table_fixations(
                 assert!(process_fixations.remove_address(fixation.address));
             });
         } else {
-            crate::signals::submit_ets_free_fixation(esdp, pid, fixation.address);
+            crate::signals::erts_schedule_ets_free_fixation(esdp, pid, fixation.address);
         }
     })
 }

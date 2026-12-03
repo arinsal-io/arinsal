@@ -65,7 +65,7 @@ fn reply_gc_info(
     let from = Term::atom(atoms::SYSTEM);
     Message::alloc_message_heap(
         receiver,
-        requester,
+        requester.map(std::ptr::from_mut),
         from,
         words,
         |heap| build_gc_info_reply(heap, request.reference, esdp.no(), collections, reclaimed),

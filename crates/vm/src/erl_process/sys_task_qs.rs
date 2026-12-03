@@ -16,25 +16,26 @@ pub(crate) use raw::init_proc_sys_task_queues_alloc;
 pub use raw::{DirtySysTasks, ERTS_MAX_PROC_SYS_TASK_ARGS, ErtsProcSysTask, SysTask, SysTaskQsRef};
 
 /// `MAX_BIT`, `HIGH_BIT`, `NORMAL_BIT`, `LOW_BIT`: bit `1 << prio` of a `qmask`.
-pub const MAX_BIT: u8 = 1 << 0;
+pub const MAX_BIT: u32 = 1 << 0;
 /// See [`MAX_BIT`].
-pub const HIGH_BIT: u8 = 1 << 1;
+pub const HIGH_BIT: u32 = 1 << 1;
 /// See [`MAX_BIT`].
-pub const NORMAL_BIT: u8 = 1 << 2;
+pub const NORMAL_BIT: u32 = 1 << 2;
 /// See [`MAX_BIT`].
-pub const LOW_BIT: u8 = 1 << 3;
+pub const LOW_BIT: u32 = 1 << 3;
 
 /// `RESCHEDULE_LOW`: normal-priority tasks fetched before a waiting low-priority one.
-const RESCHEDULE_LOW: u8 = 8;
+const RESCHEDULE_LOW: u32 = 8;
 const PRIORITY_NORMAL: usize = 2;
 const PRIORITY_LOW: usize = 3;
 
 /// `ErtsProcSysTaskQs`: one queue per priority, the mask of the non-empty ones and the count of
 /// normal-priority tasks fetched since the last low-priority one. It lives in a
 /// `PROC_SYS_TSK_QS` block owned by a [`SysTaskQsRef`].
+#[repr(C)]
 pub struct ErtsProcSysTaskQs {
-    qmask: u8,
-    ncount: u8,
+    qmask: u32,
+    ncount: u32,
     q: TaskLists,
 }
 
@@ -48,7 +49,7 @@ impl ErtsProcSysTaskQs {
     }
 
     /// `qs->qmask`: bit `1 << prio` set for each non-empty queue.
-    pub fn qmask(&self) -> u8 {
+    pub fn qmask(&self) -> u32 {
         self.qmask
     }
 
@@ -70,7 +71,7 @@ impl ErtsProcSysTaskQs {
 
     /// The priority of the lowest bit of `qmask`, as `fetch_sys_task` and `erts_set_process_priority`
     /// derive it; `None` for an empty mask.
-    pub fn highest_priority(qmask: u8) -> Option<usize> {
+    pub fn highest_priority(qmask: u32) -> Option<usize> {
         (qmask != 0).then(|| qmask.trailing_zeros() as usize)
     }
 

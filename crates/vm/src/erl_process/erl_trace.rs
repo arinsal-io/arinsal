@@ -190,14 +190,7 @@ impl<T: Task> Inner<T> {
         let state = tracee.input.state();
         const DIRTY_RUNNING: u32 = psflg::DIRTY_RUNNING | psflg::DIRTY_RUNNING_SYS;
         if force_on_proc || state.load(Ordering::Relaxed) & DIRTY_RUNNING == 0 {
-            // `schedule_generic_sys_task(pid, ERTS_PSTT_FTMQ, -1, NIL, NIL)`.
-            let _ = self.erts_schedule_process_sys_task(
-                pid,
-                tracee.user_priority(),
-                crate::signals::flush_trace_messages_task(),
-                psflg::EXITING,
-                None,
-            );
+            self.schedule_generic_sys_task(pid, None, crate::signals::flush_trace_messages_task);
             if force_on_proc || state.load(Ordering::SeqCst) & DIRTY_RUNNING == 0 {
                 return;
             }

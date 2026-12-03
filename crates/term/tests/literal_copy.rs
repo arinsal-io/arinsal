@@ -77,7 +77,7 @@ fn purge_area_literals_are_copied() {
     let mut source = VecHeap::new();
     let (literal, outer) = fixture(&mut area, &mut source);
     let ranges = area.pointer_ranges();
-    let literals = LiteralAreas::from_purge_ranges(&ranges);
+    let literals = LiteralAreas::from_purge_range(ranges.first().copied());
     similar_asserts::assert_eq!(size_object_litopt(outer, &literals), size_object(outer));
     let mut target = VecHeap::new();
     let copy = copy_term_litopt(outer, &mut target, &literals).unwrap();
@@ -120,8 +120,7 @@ fn literal_membership_uses_reserved_range_after_drop() {
     assert!(LiteralAreas::empty().is_literal(address));
 }
 
-/// Port of the per-root copy in erl_gc.c:1136 (erts_garbage_collect_literals): roots copied
-/// in one collection reuse earlier copies and must not be resized against a rebuilt set.
+/// Copying multiple roots through the same shared-copy traversal preserves their aliases.
 #[test]
 fn shared_copy_cache_reuses_earlier_roots() {
     arinsal_alloc::typed::configure(1, 0).unwrap();
@@ -148,33 +147,25 @@ fn shared_copy_cache_reuses_earlier_roots() {
 }
 
 #[test]
-fn indexed_ownership_matches_linear_scan() {
+fn literal_collection_forwards_aliases_into_the_old_heap() {
     arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
-    use arinsal_term::{FragmentAlloc, FragmentIndex, ProcessHeap};
+    use arinsal_term::{GcRootSet, ProcessHeap, erts_next_heap_size};
+    let mut fragments = VecHeap::with_initial_chunk_words(4);
+    let mut builder = TermBuilder::new(&mut fragments);
+    let shared = builder.list_from_slice(&[small(1), small(2)]).unwrap();
+    let first = builder.tuple(&[shared, small(3)]).unwrap();
+    let second = builder.tuple(&[shared, small(4)]).unwrap();
+    let mut literal_roots = [first, second];
+    let area = fragments.move_literals(literal_roots.iter_mut()).unwrap();
     let mut heap = ProcessHeap::with_words(64);
-    let mut index = FragmentIndex::default();
-    let mut terms = Vec::new();
-    for round in 0..200 {
-        let term = {
-            let mut alloc = FragmentAlloc::new(&mut heap);
-            let mut builder = TermBuilder::new(&mut alloc);
-            builder.tuple(&[small(round), small(1)]).unwrap()
-        };
-        terms.push(term);
-        // The index follows fragments appended after its last use.
-        for t in &terms {
-            assert!(heap.owns_term(*t));
-            assert!(heap.owns_term_indexed(*t, &mut index));
-        }
-    }
-    let foreign = {
-        let mut other = VecHeap::new();
-        TermBuilder::new(&mut other).tuple(&[small(9)]).unwrap()
-    };
-    similar_asserts::assert_eq!(
-        heap.owns_term(foreign),
-        heap.owns_term_indexed(foreign, &mut index)
-    );
-    assert!(!heap.owns_term_indexed(small(3), &mut index));
+    let mut roots = GcRootSet::new();
+    roots.push(&mut literal_roots);
+    heap.garbage_collect_literals(&area, erts_next_heap_size(area.used_words(), 0), &mut roots);
+    drop((roots, area));
+    let [first, second] = literal_roots;
+    assert!(heap.owns_term(first) && heap.owns_term(second));
+    similar_asserts::assert_eq!(element(first, 1), element(second, 1));
+    similar_asserts::assert_eq!(heap.used_words(), 0);
+    similar_asserts::assert_eq!(heap.old_used_words(), 10);
 }

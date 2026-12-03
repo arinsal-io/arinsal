@@ -10,17 +10,16 @@ use super::ErtsProcSysTaskQs;
 use crate::signals::RemoteOp;
 use arinsal_alloc::sspa::SspaPool;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
-use arinsal_term::message::HeapFragment;
-use arinsal_term::{Term, copy_struct, size_object};
+use arinsal_term::{ErlOffHeap, Term, copy_struct, raw::BlockHeap, size_object};
+use std::mem::MaybeUninit;
 use std::ptr::{NonNull, null_mut};
 use std::sync::OnceLock;
 
 /// `ERTS_MAX_PROC_SYS_TASK_ARGS`.
 pub const ERTS_MAX_PROC_SYS_TASK_ARGS: usize = 2;
 
-/// `struct ErtsProcSysTask_`: one `ERTS_ALC_T_PROC_SYS_TSK` block. `off_heap` and `heap[]` are
-/// the inline `hfrag` (its `off_heap` and trailing words), which holds the copies of `req_id`
-/// and `arg[]`.
+/// `struct ErtsProcSysTask_`: one `ERTS_ALC_T_PROC_SYS_TSK` block with its off-heap list
+/// and trailing words for the copies of `req_id` and `arg[]`.
 #[repr(C)]
 pub struct ErtsProcSysTask {
     next: *mut ErtsProcSysTask,
@@ -32,7 +31,8 @@ pub struct ErtsProcSysTask {
     req_id: Term,
     req_id_sz: usize,
     arg: [Term; ERTS_MAX_PROC_SYS_TASK_ARGS],
-    hfrag: HeapFragment,
+    off_heap: ErlOffHeap,
+    heap: [MaybeUninit<u64>; 0],
 }
 
 impl ErtsProcSysTask {
@@ -104,25 +104,28 @@ impl SysTask {
         let req_id_sz = sz(req_id);
         let arg_sz = arg.map(sz);
         let tot_sz = req_id_sz + arg_sz.iter().sum::<usize>();
-        let bytes = size_of::<ErtsProcSysTask>() + tot_sz * size_of::<Term>();
-        let block = erts_alloc_fnf(ErtsAlcType::PROC_SYS_TSK, bytes)
-            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::PROC_SYS_TSK, bytes))
-            .cast::<ErtsProcSysTask>();
-        let st = block.as_ptr();
+        let task = Self::alloc(
+            ErtsProcSysTask {
+                next: null_mut(),
+                prev: null_mut(),
+                ty,
+                prio,
+                requester,
+                reply_tag,
+                req_id,
+                req_id_sz,
+                arg,
+                off_heap: ErlOffHeap::default(),
+                heap: [],
+            },
+            tot_sz,
+        );
+        let st = task.0.as_ptr();
         // SAFETY: the new aligned block covers the header and `tot_sz` trailing words; it is
         // unpublished, so it is written in place before anyone reads it.
         unsafe {
-            std::ptr::addr_of_mut!((*st).next).write(null_mut());
-            std::ptr::addr_of_mut!((*st).prev).write(null_mut());
-            std::ptr::addr_of_mut!((*st).ty).write(ty);
-            std::ptr::addr_of_mut!((*st).prio).write(prio);
-            std::ptr::addr_of_mut!((*st).requester).write(requester);
-            std::ptr::addr_of_mut!((*st).reply_tag).write(reply_tag);
-            std::ptr::addr_of_mut!((*st).req_id_sz).write(req_id_sz);
-            let mut hp = arinsal_term::message::init_inline_message_fragment(
-                NonNull::new_unchecked(std::ptr::addr_of_mut!((*st).hfrag)),
-                tot_sz,
-            );
+            let words = (&raw mut (*st).heap).cast::<MaybeUninit<u64>>();
+            let mut hp = BlockHeap::over_uninit(std::slice::from_raw_parts_mut(words, tot_sz));
             let mut copy = |term: Term, words: usize| {
                 if words == 0 {
                     term
@@ -130,14 +133,13 @@ impl SysTask {
                     copy_struct(term, &mut hp, words).expect("a task heap sized for its terms")
                 }
             };
-            std::ptr::addr_of_mut!((*st).req_id).write(copy(req_id, req_id_sz));
-            let mut copied = [Term::NON_VALUE; ERTS_MAX_PROC_SYS_TASK_ARGS];
+            (*st).req_id = copy(req_id, req_id_sz);
             for ix in 0..ERTS_MAX_PROC_SYS_TASK_ARGS {
-                copied[ix] = copy(arg[ix], arg_sz[ix]);
+                (*st).arg[ix] = copy(arg[ix], arg_sz[ix]);
             }
-            std::ptr::addr_of_mut!((*st).arg).write(copied);
+            (*st).off_heap = hp.into_off_heap_header();
         }
-        Self(block)
+        task
     }
 
     /// `schedule_generic_sys_task`'s task: `erts_alloc(ERTS_ALC_T_PROC_SYS_TSK,
@@ -145,29 +147,33 @@ impl SysTask {
     /// `arg1` stored as they are (immediates, or a pointer word from [`Self::pointer_arg`]).
     // Port of erts/emulator/beam/erl_process.c:11634 (schedule_generic_sys_task), OTP-29.1.1.
     pub fn new_generic(ty: RemoteOp, arg: [Term; ERTS_MAX_PROC_SYS_TASK_ARGS]) -> Self {
-        let bytes = size_of::<ErtsProcSysTask>();
+        Self::alloc(
+            ErtsProcSysTask {
+                next: null_mut(),
+                prev: null_mut(),
+                ty,
+                prio: Term::NIL,
+                requester: Term::NIL,
+                reply_tag: Term::NIL,
+                req_id: Term::NIL,
+                req_id_sz: 0,
+                arg,
+                off_heap: ErlOffHeap::default(),
+                heap: [],
+            },
+            0,
+        )
+    }
+
+    // Port of erts/emulator/beam/erl_process.c (ERTS_PROC_SYS_TASK_SIZE), OTP-29.1.1.
+    fn alloc(task: ErtsProcSysTask, words: usize) -> Self {
+        const { assert!(align_of::<ErtsProcSysTask>() <= align_of::<u64>()) };
+        let bytes = size_of::<ErtsProcSysTask>() + words * size_of::<u64>();
         let block = erts_alloc_fnf(ErtsAlcType::PROC_SYS_TSK, bytes)
             .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::PROC_SYS_TSK, bytes))
             .cast::<ErtsProcSysTask>();
-        let st = block.as_ptr();
-        // SAFETY: the new aligned block covers the header; it is unpublished, so it is written
-        // in place before anyone reads it.
-        unsafe {
-            std::ptr::addr_of_mut!((*st).next).write(null_mut());
-            std::ptr::addr_of_mut!((*st).prev).write(null_mut());
-            std::ptr::addr_of_mut!((*st).ty).write(ty);
-            std::ptr::addr_of_mut!((*st).prio).write(Term::NIL);
-            std::ptr::addr_of_mut!((*st).requester).write(Term::NIL);
-            std::ptr::addr_of_mut!((*st).reply_tag).write(Term::NIL);
-            std::ptr::addr_of_mut!((*st).req_id).write(Term::NIL);
-            std::ptr::addr_of_mut!((*st).req_id_sz).write(0);
-            std::ptr::addr_of_mut!((*st).arg).write(arg);
-            // `ERTS_INIT_OFF_HEAP(&st->off_heap)`.
-            arinsal_term::message::init_inline_message_fragment(
-                NonNull::new_unchecked(std::ptr::addr_of_mut!((*st).hfrag)),
-                0,
-            );
-        }
+        // SAFETY: the aligned and unpublished block covers the entire header.
+        unsafe { block.as_ptr().write(task) };
         Self(block)
     }
 
@@ -203,17 +209,16 @@ impl SysTask {
 impl Drop for SysTask {
     /// `erts_cleanup_offheap(&st->off_heap)`, `erts_free(ERTS_ALC_T_PROC_SYS_TSK, st)`.
     fn drop(&mut self) {
-        // SAFETY: the block and its inline fragment are owned here and freed once.
+        // SAFETY: this owner releases the block and its off-heap list exactly once.
         unsafe {
-            arinsal_term::message::cleanup_inline_message_fragment(NonNull::new_unchecked(
-                std::ptr::addr_of_mut!((*self.0.as_ptr()).hfrag),
-            ));
+            arinsal_term::raw::cleanup_off_heap(self.0.as_ref().off_heap.first);
         }
         erts_free(ErtsAlcType::PROC_SYS_TSK, self.0.cast());
     }
 }
 
 /// `ErtsProcSysTaskQs.q[]`: the first task of each priority's circular list, `NULL` when empty.
+#[repr(transparent)]
 pub struct TaskLists([*mut ErtsProcSysTask; 4]);
 
 // SAFETY: the lists own their blocks; see [`SysTask`].

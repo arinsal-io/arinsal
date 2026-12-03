@@ -1,16 +1,27 @@
 //! An exiting process with more links and monitors than one reduction slice: the LINKS,
 //! MONITORS and LT_MONITORS exit phases yield and resume (erl_process.c
-//! erts_continue_exit_process), and every link, watcher and watched process is reached.
+//! erts_continue_exit_process), and links and monitors still queued at exit get `noproc`
+//! (erl_proc_sig_queue.c erts_proc_sig_handle_exit).
 
 use arinsal_difftest::{CallResult, RefErl};
 
 const SOURCE: &str = r#"
 -module(exit_lm_diff).
--export([tuple_reason/0, atom_reason/0]).
+-export([tuple_reason/0, atom_reason/0, queued_after_exit/0]).
 
 tuple_reason() -> run({reason, lists:seq(1, 10)}).
 
 atom_reason() -> run(shutdown).
+
+queued_after_exit() ->
+    process_flag(trap_exit, true),
+    Victim = spawn(fun() -> receive stop -> ok end end),
+    true = exit(Victim, kill),
+    Ref = monitor(process, Victim),
+    true = link(Victim),
+    Down = receive {'DOWN', Ref, process, Victim, DownReason} -> DownReason end,
+    Exit = receive {'EXIT', Victim, ExitReason} -> ExitReason end,
+    {Down, Exit}.
 
 run(Reason) ->
     N = 3000,
@@ -55,8 +66,8 @@ cleared(Targets, Tries) ->
     end.
 "#;
 
-fn compare(function: &str) {
-    let Ok(reference) = RefErl::start() else {
+fn compare(function: &str, erl_args: &[&str], schedulers: usize) {
+    let Ok(reference) = RefErl::start_with_erl_args(erl_args) else {
         eprintln!("erl unavailable; skipping exit links/monitors differential");
         return;
     };
@@ -72,7 +83,7 @@ fn compare(function: &str) {
     vm.load_bytes(&beam)
         .expect("load exit links/monitors differential");
     let actual = vm
-        .eval_scheduled("exit_lm_diff", function, &[], 2)
+        .eval_scheduled("exit_lm_diff", function, &[], schedulers)
         .expect("run exit links/monitors differential")
         .term;
     similar_asserts::assert_eq!(expected, CallResult::Ok(actual), "{function}");
@@ -80,10 +91,15 @@ fn compare(function: &str) {
 
 #[test]
 fn exit_with_many_links_and_monitors_tuple_reason() {
-    compare("tuple_reason");
+    compare("tuple_reason", &[], 2);
 }
 
 #[test]
 fn exit_with_many_links_and_monitors_atom_reason() {
-    compare("atom_reason");
+    compare("atom_reason", &[], 2);
+}
+
+#[test]
+fn exit_handles_queued_monitor_and_link_with_noproc() {
+    compare("queued_after_exit", &["+S", "1"], 1);
 }

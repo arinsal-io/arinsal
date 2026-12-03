@@ -2598,17 +2598,17 @@ pub(crate) fn internal_state_set(
                 return Ok(Term::atom(arinsal_term::atoms::FALSE));
             };
             let runtime = process.runtime;
+            let Some(dep) = crate::node_tables::find_dist_entry(&node) else {
+                return Ok(Term::atom(arinsal_term::atoms::FALSE));
+            };
             let connection_id = {
-                let Some(dep) = crate::node_tables::find_dist_entry(&node) else {
-                    return Ok(Term::atom(arinsal_term::atoms::FALSE));
-                };
                 let entry = dep.lock();
                 if !entry.connected {
                     return Ok(Term::atom(arinsal_term::atoms::FALSE));
                 }
                 entry.connection_id
             };
-            crate::dist::kill_connection(runtime, &node, connection_id)?;
+            crate::dist::kill_connection(runtime, &dep, connection_id)?;
             return Ok(Term::atom(arinsal_term::atoms::TRUE));
         }
         Some("wait")

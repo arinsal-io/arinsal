@@ -6,24 +6,23 @@ use arinsal_term::message::sigtag;
 
 /// A term already measured by `size_object_litopt` against `literals`.
 #[derive(Clone, Copy)]
-struct CountedSend<'a> {
+struct CountedSend {
     value: Term,
     words: usize,
     /// Words of the sequential trace token copied after the message, 0 without a token.
     token_words: usize,
     alias_words: usize,
-    literals: arinsal_term::LiteralAreas<'a>,
+    literals: arinsal_term::LiteralAreas,
 }
 
 /// Copy the message and token into the space reserved on the receiver's young heap.
 // Port of erts/emulator/beam/erl_message.c:621 (`erts_try_alloc_message_on_heap`), OTP-29.1.1.
 fn message_on_receiver_heap(
-    receiver: &mut Process,
-    counted: CountedSend<'_>,
+    heap: &mut ProcessHeap,
+    psd: &mut std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
+    counted: CountedSend,
     token: Term,
 ) -> MessageNode {
-    // `mp = erts_alloc_message(0, NULL)`, then `hp = HAlloc(receiver, sz)`.
-    let mut mp = arinsal_sched::erts_alloc_message(0);
     let CountedSend {
         value,
         words,
@@ -31,7 +30,9 @@ fn message_on_receiver_heap(
         literals,
         ..
     } = counted;
-    let mut heap = arinsal_term::HeapReservation::new(&mut receiver.heap, words + token_words);
+    let mut heap = arinsal_term::HeapReservation::new(heap, words + token_words);
+    let mut mp = arinsal_sched::erts_alloc_message(0);
+    crate::trace_bp::adjust_memory_break(psd, -((words + token_words) as i64));
     let term = if words == 0 {
         value
     } else {
@@ -45,7 +46,6 @@ fn message_on_receiver_heap(
         arinsal_term::copy_struct(token, &mut heap, token_words).expect("measured token")
     };
     drop(heap);
-    crate::trace_bp::adjust_memory_break(receiver, -((words + token_words) as i64));
     let message = mp.message_words_mut();
     message.term = term;
     message.set_token(token);
@@ -57,7 +57,7 @@ fn message_on_receiver_heap(
 fn altact_info(
     heap: &mut impl arinsal_term::HeapAlloc,
     sender: Term,
-    counted: CountedSend<'_>,
+    counted: CountedSend,
     alias: Term,
     token: Term,
     fragment: Option<usize>,
@@ -176,7 +176,7 @@ impl Process {
                 let mut state = receiver.state();
                 let off_heap = state & arinsal_sched::psflg::OFF_HEAP_MSGQ != 0;
                 let current = if std::ptr::eq(c_p, &**receiver.proc_ref()) {
-                    Some(&mut *process)
+                    Some(std::ptr::from_mut(&mut *process))
                 } else {
                     None
                 };
@@ -185,13 +185,14 @@ impl Process {
                     current,
                     &mut state,
                     hsz + 2,
-                    |receiver| {
-                        let mut heap =
-                            arinsal_term::HeapReservation::new(&mut receiver.heap, hsz + 2);
-                        let info = altact_info(&mut heap, from, counted, alias, token, None);
+                    |heap, psd| {
+                        let mut heap = arinsal_term::HeapReservation::new(heap, hsz + 2);
+                        let mut node = arinsal_sched::erts_alloc_message(0);
+                        crate::trace_bp::adjust_memory_break(psd, -((hsz + 2) as i64));
+                        node.message_words_mut().term =
+                            altact_info(&mut heap, from, counted, alias, token, None);
                         drop(heap);
-                        crate::trace_bp::adjust_memory_break(receiver, -((hsz + 2) as i64));
-                        queue(Self::message_node(sender, info), sigtag::TYPE_HEAP);
+                        queue(node, sigtag::TYPE_HEAP);
                     },
                 );
                 if allocated {
@@ -203,6 +204,7 @@ impl Process {
                     queue(node, sigtag::TYPE_OFF_HEAP);
                     process.bump_send_reds(hsz);
                 } else {
+                    let mut node = arinsal_sched::erts_alloc_message(0);
                     let mut fragment =
                         arinsal_term::message::NodeFragment::new_message_buffer(hsz + 2);
                     let address = fragment.header_address();
@@ -214,7 +216,7 @@ impl Process {
                         token,
                         Some(address),
                     );
-                    let mut node = Self::message_node(sender, info);
+                    node.message_words_mut().term = info;
                     node.message_words_mut().data = Some(MessageData::heap_frag(fragment));
                     queue(node, sigtag::TYPE_HEAP_FRAG);
                     process.bump_send_reds(hsz + 2);
@@ -279,7 +281,7 @@ impl Process {
                 literals,
             };
             let current = if receiver_locks & ERTS_PROC_LOCK_MAIN != 0 {
-                Some(&mut *self)
+                Some(std::ptr::from_mut(&mut *self))
             } else {
                 None
             };
@@ -288,8 +290,8 @@ impl Process {
                 current,
                 &mut state,
                 words + token_words,
-                |process| {
-                    let node = message_on_receiver_heap(process, counted, token);
+                |heap, psd| {
+                    let node = message_on_receiver_heap(heap, psd, counted, token);
                     let _ = arinsal_sched::erts_queue_proc_message(
                         esdp,
                         c_p,

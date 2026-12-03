@@ -15,7 +15,7 @@ use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::num::NonZeroUsize;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::Ordering;
 
 mod erl_bits;
 mod erl_map;
@@ -301,34 +301,38 @@ pub(crate) fn index_lookup_published<'a, E>(
     }
 }
 
-static COPY_LITERAL_AREAS: AtomicPtr<std::sync::Arc<[(usize, usize)]>> =
-    AtomicPtr::new(std::ptr::null_mut());
+static COPY_LITERAL_AREA: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Publish the collector's copy view, mirroring `ERTS_SET_COPY_LITERAL_AREA`.
-pub(crate) fn publish_copy_literal_areas(areas: Option<&std::sync::Arc<[(usize, usize)]>>) {
-    let pointer = areas.map_or(std::ptr::null_mut(), |areas| {
-        std::ptr::from_ref(areas).cast_mut()
-    });
-    COPY_LITERAL_AREAS.store(pointer, Ordering::Release);
+/// Take ownership of a published literal allocation when it leaves its table.
+///
+/// # Safety
+/// `area` must be the uniquely owned, initialized `ERTS_ALC_T_LITERAL` block.
+// Port of erts/emulator/beam/erl_bif_persistent.c (delete_tuple), OTP-29.1.1.
+pub unsafe fn take_literal_area(area: usize) -> crate::ErtsLiteralArea {
+    crate::literal::take_area(area)
 }
 
-/// The purge ranges the literal-area collector published, or none: `ERTS_COPY_LITERAL_AREA()`,
-/// a plain pointer read with no reference count.
-pub(crate) fn copy_literal_areas() -> &'static [(usize, usize)] {
-    // SAFETY: the collector retains a published view until its release handshake has passed
-    // every process that can be copying from it. Runtime callers read it without yielding.
-    unsafe { COPY_LITERAL_AREAS.load(Ordering::Acquire).as_ref() }.map_or(&[], |areas| &areas[..])
+/// Publish the collector's copy view, mirroring `ERTS_SET_COPY_LITERAL_AREA`.
+pub(crate) fn publish_copy_literal_area(area: usize) {
+    COPY_LITERAL_AREA.store(area, Ordering::Release);
+}
+
+/// Read the published area's start and byte size, or two zero words when inactive.
+pub(crate) fn copy_literal_area() -> (usize, usize) {
+    let area = COPY_LITERAL_AREA.load(Ordering::Acquire);
+    // The collector retains the published area until its release handshake has passed
+    // every process that can be copying from it.
+    if area == 0 {
+        return (0, 0);
+    }
+    let start = area + 2 * size_of::<u64>();
+    let end = load(area + size_of::<u64>()) as usize;
+    (start, end - start)
 }
 
 /// Clear the published view only if it still belongs to `areas`.
-pub(crate) fn clear_copy_literal_areas(areas: &std::sync::Arc<[(usize, usize)]>) {
-    let pointer = std::ptr::from_ref(areas).cast_mut();
-    let _ = COPY_LITERAL_AREAS.compare_exchange(
-        pointer,
-        std::ptr::null_mut(),
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    );
+pub(crate) fn clear_copy_literal_area(area: usize) {
+    let _ = COPY_LITERAL_AREA.compare_exchange(area, 0, Ordering::AcqRel, Ordering::Acquire);
 }
 
 unsafe extern "Rust" {
@@ -355,16 +359,15 @@ pub(crate) fn find_or_insert_dist_entry(sysname: Atom) -> usize {
     unsafe { find_or_insert_dist_entry_ffi(crate::Term::atom(sysname).tagged_word()) as usize }
 }
 
-/// Release the `DistEntry` reference owned by an `ErlNode`.
+/// Release a `DistEntry` reference held by an `ErlNode` or an external descriptor.
 pub(crate) fn deref_dist_entry(dep: usize) {
-    // SAFETY: `dep` was returned by `erts_find_or_insert_dist_entry` and remains owned by this
-    // `ErlNode` until `node_table_free`.
+    // SAFETY: the owner acquired one reference and calls this once when disposing of it.
     unsafe { deref_dist_entry_ffi(dep as *mut std::ffi::c_void) }
 }
 
-/// Take the `erts_this_dist_entry` reference for the current ErlNode.
+/// Take a reference to a distribution entry the caller keeps live.
 pub(crate) fn ref_dist_entry(dep: usize) {
-    // SAFETY: `dep` is the live DistEntry pointer stored in the counted current ErlNode.
+    // SAFETY: `dep` is borrowed from a live ErlNode or distribution controller.
     unsafe { ref_dist_entry_ffi(dep as *mut std::ffi::c_void) }
 }
 
@@ -806,24 +809,6 @@ pub(crate) fn message_fragment_words<'a>(header: *mut crate::message::HeapFragme
             message_fragment_used_size(header),
         )
     }
-}
-
-/// Copy heap words as `move_one_frag` does before installing source forwarding words.
-///
-/// Contract: both ranges are live, word-aligned, non-overlapping, and owned by the collector.
-#[inline]
-pub(crate) fn copy_heap_words(source: *const u64, target: *mut u64, words: usize) {
-    // SAFETY: guaranteed by the collector's fragment and destination ownership.
-    unsafe { std::ptr::copy_nonoverlapping(source, target, words) }
-}
-
-/// Number of words in a boxed object at `pointer`.
-///
-/// Contract: `pointer` names a complete, initialized object in a live fragment.
-#[inline(always)]
-pub(crate) fn boxed_object_words(header: u64, pointer: *const u64) -> usize {
-    // SAFETY: guaranteed by the fragment stream walk that calls this helper.
-    unsafe { crate::hamt::boxed_object_words(header, pointer) }
 }
 
 /// Sorts evaluated flatmap keys and their values in place, keeping the last duplicate.

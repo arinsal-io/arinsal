@@ -212,7 +212,7 @@ impl Process {
             }
             node_type::MONITOR_PORT => {
                 let port = origin.view().other();
-                crate::port::demonitor_port(self, pid, port, origin);
+                crate::port::demonitor_port(self.runtime, pid, port, origin);
             }
             node_type::MONITOR_DIST_PROC => {
                 crate::dist::demonitor_remote(self.runtime, pid, origin);

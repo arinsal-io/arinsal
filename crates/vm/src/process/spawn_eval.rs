@@ -358,8 +358,8 @@ impl Vm {
                 )
                 .is_ok()
         );
-        let mut handlers = Vec::with_capacity(3);
-        for priority in [Priority::Normal, Priority::High, Priority::Max] {
+        // Port of erts/emulator/beam/erl_init.c (erl_start), OTP-29.1.1.
+        let mut spawn_handler = |priority| {
             let pid = self.erl_spawn_system_process(
                 runtime,
                 "erts_dirty_process_signal_handler",
@@ -367,15 +367,17 @@ impl Vm {
                 &[],
                 priority,
             )?;
-            runtime.dirty_signal_handlers.lock().unwrap().insert(pid);
-            handlers.push(pid);
-        }
-        runtime.scheduler()?.set_dirty_signal_handlers(
-            handlers[0],
-            handlers[1],
-            handlers[2],
-            |pid| pid.to_term().and_then(|term| Message::copy_from(term).ok()),
-        );
+            Ok::<_, VmError>(
+                scheduler
+                    .erts_proc_lookup_ref(pid)
+                    .expect("just spawned the dirty signal handler"),
+            )
+        };
+        assert!(scheduler.set_dirty_signal_handlers(
+            spawn_handler(Priority::Normal)?,
+            spawn_handler(Priority::High)?,
+            spawn_handler(Priority::Max)?,
+        ));
         self.erl_spawn_system_process(
             runtime,
             "erts_trace_cleaner",
@@ -416,7 +418,6 @@ impl Runtime {
             ),
             cpu_topology: crate::natives::erl_cpu_topology::CpuTopologyState::new(),
             code,
-            dirty_signal_handlers: Mutex::new(std::collections::HashSet::new()),
             literal_collector: OnceLock::new(),
             code_purger: OnceLock::new(),
             purger_later_op: arinsal_sched::ErtsThrPrgrLaterOp::new(),

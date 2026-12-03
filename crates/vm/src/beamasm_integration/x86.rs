@@ -442,7 +442,7 @@ impl CompiledVersion {
     /// Removes the version's code range and returns its literal area.
     // Port of erts/emulator/beam/beam_bif_load.c:2269-2341 (purge complete:
     // beam_catches_delmod, erts_queue_release_literals), OTP-29.1.1.
-    pub(crate) fn unpublish(&self) -> Option<Arc<VecHeap>> {
+    pub(crate) fn unpublish(&self) -> Option<Arc<arinsal_term::ErtsLiteralArea>> {
         crate::native_bridge::unregister_native_module(self.code_hdr);
         self.literal_area.take()
     }
@@ -787,14 +787,8 @@ pub(crate) fn compile(
     arinsal_loader::file_atoms(beam).ok()?;
     let bif_imports = bif_imports(module);
     let literal_area = module.literal_area();
-    let mut literal_heap = literal_area.take().expect("prepared literal heap");
-    let env = X86LoaderEnv::new(
-        beam,
-        module,
-        Arc::get_mut(&mut literal_heap).expect("loader owns its literals"),
-        bif_imports,
-    )
-    .ok()?;
+    let mut literal_heap = module.take_literal_fragments();
+    let env = X86LoaderEnv::new(beam, module, &mut literal_heap, bif_imports).ok()?;
     let debugger_flags = if line_breakpoints {
         ERTS_DEBUGGER_LINE_BREAKPOINTS
     } else {
@@ -924,6 +918,51 @@ pub(crate) fn compile(
     };
     let code_start = arinsal_beamjit::beamasm_get_base(&ba)?;
     let code_end = code_start + arinsal_beamjit::beamasm_get_offset(&ba);
+    // Port of erts/emulator/beam/jit/asm_load.c:1030-1067 (beam_load_finish_emit), OTP-29.1.1.
+    let mut literals: Vec<_> = (0..env.literal_count(beam))
+        .map(|index| {
+            env.literal(beam, index as i64)
+                .map(crate::native_hooks::from_raw)
+        })
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let mut dynamic_literals: Vec<_> = env
+        .dynamic_integer_literals
+        .take()
+        .into_iter()
+        .map(crate::native_hooks::from_raw)
+        .collect();
+    let mut lambda_literals: Vec<_> = env
+        .lambda_literals
+        .take()
+        .into_iter()
+        .map(|literal| literal.map(crate::native_hooks::from_raw))
+        .collect();
+    drop(env);
+    let literal_area_address = module.finish_literals(
+        literal_heap,
+        literals
+            .iter_mut()
+            .chain(&mut dynamic_literals)
+            .chain(lambda_literals.iter_mut().flatten()),
+    )?;
+    for (index, literal) in literals.into_iter().enumerate() {
+        arinsal_beamjit::beamasm_patch_literal(&ba, &mut memory, index as i64, raw_word(literal))
+            .ok()?;
+    }
+    for (index, literal) in dynamic_literals.into_iter().enumerate() {
+        arinsal_beamjit::beamasm_patch_literal(
+            &ba,
+            &mut memory,
+            !(index as i64),
+            raw_word(literal),
+        )
+        .ok()?;
+    }
+    let lambda_literals = lambda_literals
+        .into_iter()
+        .map(|literal| literal.map(raw_word))
+        .collect();
     // Port of erts/emulator/beam/jit/asm_load.c:1081-1122: fill chunk pointers after codegen,
     // then use the embedded string table for its instruction patches.
     let code_hdr_offset = code_hdr.checked_sub(code_start)?;
@@ -939,6 +978,10 @@ pub(crate) fn compile(
         (
             core::mem::offset_of!(BeamCodeHeader, md5_ptr),
             ba.get_rodata("md5")?,
+        ),
+        (
+            core::mem::offset_of!(BeamCodeHeader, literal_area),
+            literal_area_address,
         ),
     ] {
         if let Err(error) = memory.write(
@@ -982,23 +1025,10 @@ pub(crate) fn compile(
         fail(failure, format!("writing module line table: {error}"));
         return None;
     }
-    // `beam_load_finalize_code`: patch each static and dynamic literal index once.
-    for index in 0..env.literal_count(beam) {
-        let index = index as i64;
-        let literal = env.literal(beam, index).ok()?;
-        arinsal_beamjit::beamasm_patch_literal(&ba, &mut memory, index, literal).ok()?;
-    }
-    for dynamic_index in 0..env.dynamic_literal_count() {
-        let index = !(dynamic_index as i64);
-        let literal = env.literal(beam, index).ok()?;
-        arinsal_beamjit::beamasm_patch_literal(&ba, &mut memory, index, literal).ok()?;
-    }
     if !beam.strings.is_empty() {
         let string_table = ba.get_rodata("str")?;
         arinsal_beamjit::beamasm_patch_strings(&ba, &mut memory, string_table).ok()?;
     }
-    let lambda_literals = env.lambda_literals.replace(Vec::new());
-    drop(env);
     if module.awaits_native_functions()
         && let Err(error) = module.finish_native(beam, &functions)
     {
@@ -1020,7 +1050,6 @@ pub(crate) fn compile(
             arinsal_beamjit::beamasm_get_code(&ba, export.label)?,
         ));
     }
-    literal_area.install(literal_heap);
     Some(Arc::new(CompiledVersion {
         ba: Some(ba),
         memory: Mutex::new(memory),

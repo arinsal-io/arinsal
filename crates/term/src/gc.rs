@@ -703,6 +703,108 @@ fn off_heap_node_overhead_words(node: usize) -> u64 {
 }
 
 impl ProcessHeap {
+    /// Move the retiring literal interval into the old generation after a major collection.
+    // Port of erts/emulator/beam/erl_gc.c (erts_garbage_collect_literals), OTP-29.1.1.
+    pub fn garbage_collect_literals(
+        &mut self,
+        literal_area: &crate::ErtsLiteralArea,
+        old_words: usize,
+        roots: &mut GcRootSet<'_>,
+    ) {
+        assert!(self.abi.old_heap.is_null());
+        self.init_old_heap(old_words);
+
+        let literal_words = literal_area.used_words();
+        let (old_start, old_end) = literal_area.range();
+        let mut temporary = arinsal_alloc::typed::AllocBlock::new(ErtsAlcType::TMP, literal_words)
+            .expect("temporary literal GC area");
+        let temp = temporary.as_mut_ptr();
+        let new_start = temp as usize;
+        let range = MoveRange {
+            old_start,
+            old_end,
+            new_start,
+        };
+        let source = Area {
+            start: new_start,
+            end: new_start + old_end - old_start,
+        };
+        copy_words(old_start, new_start, literal_words);
+        offset_heap(temp, literal_words, range);
+
+        offset_heap(self.abi.heap, self.used_words(), range);
+        let stack = self.abi.stop as usize;
+        let stack_end = self.abi.hend as usize;
+        for slot in (stack..stack_end).step_by(size_of::<u64>()) {
+            if let Some(word) = offset_word(load(slot), range) {
+                store(slot, word);
+            }
+        }
+        let mut offset_root = |term: &mut Term| {
+            if let Some(word) = offset_word(term.word(), range) {
+                *term = Term(word);
+            }
+        };
+        roots.for_each_mut(&mut self.abi.def_arg_reg, &mut offset_root);
+        offset_mqueue(&self.abi.sig_qs, range);
+        offset_off_heap_head(&mut self.abi.off_heap.first, range);
+        let mut literal_off_heap = literal_area.off_heap();
+        offset_off_heap_head(&mut literal_off_heap, range);
+
+        let old_heap = self.abi.old_heap as usize;
+        let mut top = HeapTop {
+            at: old_heap,
+            end: self.abi.old_hend as usize,
+        };
+        for slot in (stack..stack_end).step_by(size_of::<u64>()) {
+            if let Some(word) = evacuate_literal(load(slot), source, &mut top) {
+                store(slot, word);
+            }
+        }
+        let mut move_root = |term: &mut Term| {
+            if let Some(word) = evacuate_literal(term.word(), source, &mut top) {
+                *term = Term(word);
+            }
+        };
+        roots.for_each_mut(&mut self.abi.def_arg_reg, &mut move_root);
+        setup_rootset_mqueue(&self.abi.sig_qs, move_root);
+
+        sweep_literals(
+            self.abi.heap as usize,
+            Some(self.abi.htop as usize),
+            source,
+            &mut top,
+        );
+        sweep_literals(old_heap, None, source, &mut top);
+        self.abi.old_htop = top.at as *mut u64;
+
+        if literal_off_heap != 0 {
+            let mut last = 0;
+            let mut node = self.abi.off_heap.first;
+            while node != 0 {
+                last = node;
+                node = load(node + 16) as usize;
+            }
+            while literal_off_heap != 0 {
+                let header = load(literal_off_heap);
+                if header & 3 != 0 {
+                    let moved = (header & !7) as usize;
+                    retain_literal_off_heap_node(moved);
+                    if last == 0 {
+                        self.abi.off_heap.first = moved;
+                    } else {
+                        store(last + 16, moved as u64);
+                    }
+                    last = moved;
+                }
+                literal_off_heap = load(literal_off_heap + 16) as usize;
+            }
+            if last != 0 {
+                store(last + 16, 0);
+            }
+        }
+    }
+
     /// Maximum stack, heap, and process fragment words in the CLA slice estimate.
     // Port of erts/emulator/beam/beam_bif_load.c:976 (`erts_check_copy_literals_gc_need_max_reds`), OTP-29.1.1.
     pub fn literal_scan_words(&self) -> usize {
@@ -919,25 +1021,6 @@ impl ProcessHeap {
         }
         let address = (term.bits() & !7) as usize;
         self.in_young_or_old_heap(address) || self.in_heap_frag_area(address)
-    }
-
-    /// Like `owns_term`, but resolves fragment ownership through `index`, which
-    /// is brought up to date first. Avoids a linear fragment scan per term when
-    /// a root scan visits many terms of a heap with many fragments.
-    pub fn owns_term_indexed(&self, term: Term, index: &mut FragmentIndex) -> bool {
-        if !term.is_pointer() {
-            return false;
-        }
-        let address = (term.bits() & !7) as usize;
-        if self.in_young_or_old_heap(address) {
-            return true;
-        }
-        index.sync(self);
-        index
-            .ranges
-            .range(..=address)
-            .next_back()
-            .is_some_and(|(_, end)| address < *end)
     }
 
     fn in_young_or_old_heap(&self, address: usize) -> bool {
@@ -1919,47 +2002,25 @@ impl ProcessHeap {
         }
         let at = self.htop_index();
         let destination = self.abi.htop;
-        let mut copied = 0usize;
+        let mut top = HeapTop {
+            at: destination as usize,
+            end: destination as usize + words * size_of::<u64>(),
+        };
         fragment.for_each_fragment_mut(|source| {
-            let source_base = source.as_ptr();
-            let source_words = source.used();
-            let mut offset = 0usize;
-            while offset < source_words {
-                let source_word = source_base.wrapping_add(offset);
-                let header = crate::raw::load(source_word as usize);
-                let boxed = header & 3 == 0;
-                let object_words = if boxed {
-                    crate::raw::boxed_object_words(header, source_word)
-                } else {
-                    2
-                };
-                assert!(
-                    offset + object_words <= source_words,
-                    "message fragment ends inside a heap object"
-                );
-                let target = destination.wrapping_add(copied + offset);
-                crate::raw::copy_heap_words(source_word, target, object_words);
-                let moved = Term::from_ptr(target, if boxed { 2 } else { 1 });
-                if boxed {
-                    if message_off_heap_header(header, target as usize) {
-                        self.link_moved_message_owner(target as usize);
-                    }
-                    crate::raw::store(source_word as usize, moved.word());
-                } else {
-                    crate::raw::store(source_word as usize, Term::NON_VALUE.word());
-                    crate::raw::store(source_word.wrapping_add(1) as usize, moved.word());
-                }
-                offset += object_words;
-            }
-            copied += source_words;
+            move_one_frag(
+                source.as_ptr() as usize,
+                source.used(),
+                &mut top,
+                &mut self.abi.off_heap.first,
+            );
             self.abi.off_heap.overhead += source.take_data().overhead;
         });
-        debug_assert_eq!(copied, words);
+        debug_assert_eq!(top.at, top.end);
         self.set_htop_index(at + words);
 
-        follow_moved_message_objects(destination, words);
+        follow_moved_objects(destination, words);
         for term in refs {
-            *term = follow_moved_message_term(*term);
+            *term = follow_moved_term(*term);
         }
     }
 
@@ -2117,9 +2178,76 @@ impl ProcessHeap {
     }
 }
 
+// Port of erts/emulator/beam/erl_gc.c (erts_garbage_collect_literals, root loop), OTP-29.1.1.
+fn evacuate_literal(word: u64, source: Area, top: &mut HeapTop) -> Option<u64> {
+    let address = (word & !7) as usize;
+    match word & 3 {
+        1 => {
+            let car = load(address);
+            if car == crate::THE_NON_VALUE {
+                Some(load(address + 8))
+            } else {
+                source
+                    .contains(address)
+                    .then(|| move_cons(address, car, top))
+            }
+        }
+        2 => {
+            let header = load(address);
+            if header & 3 != 0 {
+                Some(header)
+            } else {
+                source
+                    .contains(address)
+                    .then(|| move_boxed(address, header, top).0)
+            }
+        }
+        _ => None,
+    }
+}
+
+// Port of erts/emulator/beam/erl_gc.c (sweep_literals_to_old_heap, sweep_literal_area), OTP-29.1.1.
+fn sweep_literals(mut slot: usize, heap_end: Option<usize>, source: Area, top: &mut HeapTop) {
+    while slot < heap_end.unwrap_or(top.at) {
+        let word = load(slot);
+        match word & 3 {
+            1 | 2 => {
+                if let Some(moved) = evacuate_literal(word, source, top) {
+                    store(slot, moved);
+                }
+            }
+            0 if !matches!(word & 63, ARITY | RECORD) => {
+                if word == (4 << 6) | SUB_BITS
+                    && let Some(moved) = evacuate_literal(load(slot + 32), source, top)
+                {
+                    store(slot + 32, moved);
+                    sub_bits_update_moved(slot, moved);
+                }
+                slot += thing_arityval(word) * size_of::<u64>();
+            }
+            _ => {}
+        }
+        slot += size_of::<u64>();
+    }
+}
+
+// Port of erts/emulator/beam/erl_gc.c (erts_garbage_collect_literals, MSO sweep), OTP-29.1.1.
+fn retain_literal_off_heap_node(node: usize) {
+    let owner = load(node + size_of::<u64>());
+    match crate::heap::off_heap_node_kind(node) {
+        crate::heap::OffHeapKind::BinRef => raw::retain_literal_bin_ref(node),
+        crate::heap::OffHeapKind::Magic => {
+            MagicBin::into_raw(MagicBin::thing_owner(owner, true));
+        }
+        crate::heap::OffHeapKind::Node => {
+            Node::ref_raw(owner).into_raw();
+        }
+    }
+}
+
 /// Resolve one tagged pointer after a source fragment object was moved.
 // Port of erts/emulator/beam/erl_gc.h:101-119 (`follow_moved`), OTP-29.1.1.
-fn follow_moved_message_term(term: Term) -> Term {
+fn follow_moved_term(term: Term) -> Term {
     let word = term.word();
     let pointer = (word & !7) as usize;
     match word & 3 {
@@ -2136,14 +2264,14 @@ fn follow_moved_message_term(term: Term) -> Term {
 
 /// Resolve pointers in copied words after every source fragment has forwarding words.
 // Port of erts/emulator/beam/copy.c:2057-2110 (`erts_move_multi_frags`), OTP-29.1.1.
-fn follow_moved_message_objects(base: *mut u64, words: usize) {
+fn follow_moved_objects(base: *mut u64, words: usize) {
     let mut index = 0usize;
     while index < words {
         let slot = base.wrapping_add(index);
         let word = crate::raw::load(slot as usize);
         match word & 3 {
             1 | 2 => {
-                let moved = follow_moved_message_term(Term(word));
+                let moved = follow_moved_term(Term(word));
                 if moved.word() != word {
                     crate::raw::store(slot as usize, moved.word());
                 }
@@ -2153,7 +2281,15 @@ fn follow_moved_message_objects(base: *mut u64, words: usize) {
             _ => {
                 index += match word & 63 {
                     ARITY | RECORD => 1,
-                    SUB_BITS => thing_arityval(word), // Leave the final orig term to the next step.
+                    SUB_BITS => {
+                        let orig = slot as usize + 32;
+                        let moved = follow_moved_term(Term(load(orig))).word();
+                        if moved != load(orig) {
+                            store(orig, moved);
+                            sub_bits_update_moved(slot as usize, moved);
+                        }
+                        1 + thing_arityval(word)
+                    }
                     _ => 1 + thing_arityval(word),
                 }
             }
@@ -2171,11 +2307,58 @@ fn message_off_heap_header(header: u64, address: usize) -> bool {
     }
 }
 
+// Port of erts/emulator/beam/copy.c (move_one_frag), OTP-29.1.1.
+fn move_one_frag(mut source: usize, words: usize, top: &mut HeapTop, off_heap: &mut usize) {
+    let end = source + words * size_of::<u64>();
+    while source < end {
+        let header = load(source);
+        if header & 3 == 0 {
+            let dest = top.at;
+            let (_, words) = move_boxed(source, header, top);
+            if message_off_heap_header(header, dest) {
+                store(dest + 16, *off_heap as u64);
+                *off_heap = dest;
+            }
+            source += words * size_of::<u64>();
+        } else {
+            move_cons(source, header, top);
+            source += 2 * size_of::<u64>();
+        }
+    }
+    debug_assert_eq!(source, end);
+}
+
 #[derive(Clone, Copy)]
 struct MoveRange {
     old_start: usize,
     old_end: usize,
     new_start: usize,
+}
+
+// Port of erts/emulator/beam/beam_file.c (beamfile_move_literals) and erl_gc.c
+// (erts_copy_one_frag), OTP-29.1.1. The loader's fragments can contain references
+// to earlier fragments, so offset the complete destination for each source interval.
+pub(crate) fn move_literals<'a>(
+    words: usize,
+    fragments: impl Iterator<Item = (usize, usize)>,
+    off_heap: &mut usize,
+    roots: impl Iterator<Item = &'a mut Term>,
+) -> Option<crate::ErtsLiteralArea> {
+    let mut area = crate::ErtsLiteralArea::new(words)?;
+    let (start, end) = area.range();
+    let mut top = HeapTop { at: start, end };
+    let mut destination_off_heap = 0;
+    for (source, words) in fragments {
+        move_one_frag(source, words, &mut top, &mut destination_off_heap);
+    }
+    *off_heap = 0;
+    area.set_off_heap(destination_off_heap);
+    debug_assert_eq!(top.at, end);
+    follow_moved_objects(start as *mut u64, words);
+    for root in roots {
+        *root = follow_moved_term(*root);
+    }
+    Some(area)
 }
 
 /// Rebase a resized message fragment and the root that points into it.
@@ -2713,29 +2896,4 @@ pub struct MaxHeapCollectionCheck {
     pub extra_heap_size: usize,
     /// Proposed old heap capacity added to `old_heap_block_size` in GC info.
     pub extra_old_heap_size: usize,
-}
-
-/// Address index over a heap's fragments for repeated ownership queries.
-#[derive(Default)]
-pub struct FragmentIndex {
-    synced: usize,
-    ranges: std::collections::BTreeMap<usize, usize>,
-}
-
-impl FragmentIndex {
-    /// Fragments are only ever added between collections; a different count means a
-    /// fragment was added or a collection ran, and the index is rebuilt. The newest `mbuf`
-    /// fragment grows in place (`erts_heap_alloc`), so its range is refreshed every time.
-    fn sync(&mut self, heap: &ProcessHeap) {
-        let count = heap.heap_frag_areas().count();
-        if count != self.synced {
-            self.ranges.clear();
-            for (start, used) in heap.heap_frag_areas() {
-                self.ranges.insert(start, start.saturating_add(used * 8));
-            }
-            self.synced = count;
-        } else if let Some((start, used)) = heap.mbufs().next() {
-            self.ranges.insert(start, start.saturating_add(used * 8));
-        }
-    }
 }

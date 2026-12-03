@@ -1393,9 +1393,30 @@ pub fn compile_parsed_module_with_options(
     env: &impl ModuleEnv,
     line_breakpoints: bool,
 ) -> Result<CompiledModule, CompileError> {
-    with_transform_arena(|arena| {
-        compile_parsed_module_with_options_in_arena(beam, env, line_breakpoints, arena)
-    })
+    let mut compiled = emit_parsed_module(beam, env, line_breakpoints)?;
+    let fail = |error: String| CompileError::Assemble(format!("{}: {error}", beam.module));
+    let indices = (0..env.literal_count(beam))
+        .map(|index| index as i64)
+        .chain((0..env.dynamic_literal_count()).map(|index| !(index as i64)));
+    for index in indices {
+        let word = env.literal(beam, index).map_err(&fail)?;
+        compiled
+            .native
+            .patch_literal(index, word)
+            .map_err(|error| fail(format!("literal {index}: {error:?}")))?;
+    }
+    Ok(compiled)
+}
+
+/// Emit the module and its literal patch sites before the loader moves the literals.
+// Port of erts/emulator/beam/jit/asm_load.c (beam_load_emit_op and beamasm_codegen in
+// beam_load_finish_emit), OTP-29.1.1.
+pub fn emit_parsed_module(
+    beam: &BeamFile,
+    env: &impl ModuleEnv,
+    line_breakpoints: bool,
+) -> Result<CompiledModule, CompileError> {
+    with_transform_arena(|arena| emit_parsed_module_in_arena(beam, env, line_breakpoints, arena))
 }
 
 /// The operation of `beamasm_emit`: a generic operation number with its operands.
@@ -1546,7 +1567,7 @@ fn describe(op: &OpView<'_>, error: &EmitError) -> String {
     format!("{}: {error}; operands {:?}", op.name(), op.operands())
 }
 
-fn compile_parsed_module_with_options_in_arena(
+fn emit_parsed_module_in_arena(
     beam: &BeamFile,
     env: &impl ModuleEnv,
     line_breakpoints: bool,
@@ -1619,23 +1640,9 @@ fn compile_parsed_module_with_options_in_arena(
     assembler
         .emit_missing_lambda_trampolines()
         .map_err(|error| fail(format!("{error:?}")))?;
-    let mut native = assembler
+    let native = assembler
         .finalize()
         .map_err(|error| fail(format!("{error:?}")))?;
-    for index in 0..env.literal_count(beam) {
-        let index = index as i64;
-        let word = env.literal(beam, index).map_err(&fail)?;
-        native
-            .patch_literal(index, word)
-            .map_err(|error| fail(format!("literal {index}: {error:?}")))?;
-    }
-    for dynamic_index in 0..env.dynamic_literal_count() {
-        let index = !(dynamic_index as i64);
-        let word = env.literal(beam, index).map_err(&fail)?;
-        native
-            .patch_literal(index, word)
-            .map_err(|error| fail(format!("literal {index}: {error:?}")))?;
-    }
     for function in &compiled {
         if !native.entries.contains_key(&function.label) {
             return Err(fail(format!(

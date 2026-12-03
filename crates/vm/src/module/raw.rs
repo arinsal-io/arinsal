@@ -109,7 +109,7 @@ pub(super) fn unload_nif(instance: &ModuleInstance) {
 pub(super) fn purge(
     instance: &ModuleInstance,
     code_ix: usize,
-) -> Option<Arc<arinsal_term::VecHeap>> {
+) -> Option<Arc<arinsal_term::ErtsLiteralArea>> {
     let header = instance.code_hdr.load(Ordering::Relaxed);
     // SAFETY: the purger holds code modification permission and the active old-code write lock.
     // Its preceding process-code checks and barrier exclude uses of this code.
