@@ -321,8 +321,20 @@ pub struct ExitSignalData {
 }
 
 impl ExitSignalData {
-    /// Number of words following the heap terms.
+    /// Number of words following the heap terms (`sizeof(ErtsExitSignalData)`).
     pub const WORDS: usize = 4;
+
+    /// Words of the signal data of a GEN_EXIT signal of `tag`: `ErtsSeqTokenExitSignalData`
+    /// (the token after `ErtsExitSignalData`) with `ERTS_SIG_ALTACT_SIG_X_TOKEN`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (send_gen_exit_signal,
+    // get_external_non_msg_signal), OTP-29.1.1.
+    pub const fn words(tag: usize) -> usize {
+        if super::sigtag::xtra(tag) & super::sigtag::ALTACT_TOKEN != 0 {
+            Self::WORDS + 1
+        } else {
+            Self::WORDS
+        }
+    }
     /// `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS`.
     const NORMAL_KILLS: u64 = 1;
     /// `ERTS_SIG_LNK_X_FLAG_CONNECTION_LOST`.
@@ -349,18 +361,49 @@ impl ExitSignalData {
 }
 
 impl FragmentMut<'_> {
-    /// Write `ErtsExitSignalData` after the used words, outside the GC term area.
-    pub fn set_exit_signal_data(&mut self, data: ExitSignalData) {
+    /// Write `ErtsExitSignalData` after the used words, outside the GC term area; with a
+    /// `token` (`ERTS_SIG_ALTACT_SIG_X_TOKEN`), `ErtsSeqTokenExitSignalData`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (send_gen_exit_signal), OTP-29.1.1.
+    pub fn set_exit_signal_data(&mut self, data: ExitSignalData, token: Option<Term>) {
         let header = self.header.as_ptr();
         let used = message_fragment_used_size(header);
-        assert!(message_fragment_alloc_size(header) >= used + ExitSignalData::WORDS);
+        let words = ExitSignalData::WORDS + usize::from(token.is_some());
+        assert!(message_fragment_alloc_size(header) >= used + words);
         let tail = message_fragment_mem(header).wrapping_add(used);
         for (index, word) in [data.message, data.from, data.reason, data.reference]
             .into_iter()
+            .chain(token)
             .enumerate()
         {
             store(tail.wrapping_add(index).addr(), word.word());
         }
+    }
+
+    /// `((ErtsSeqTokenExitSignalData *) xsigd)->token` of a GEN_EXIT signal of `tag`, `NIL`
+    /// without `ERTS_SIG_ALTACT_SIG_X_TOKEN`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_exit_signal), OTP-29.1.1.
+    pub fn exit_signal_token(&self, tag: usize) -> Term {
+        if ExitSignalData::words(tag) == ExitSignalData::WORDS {
+            return Term::NIL;
+        }
+        let header = self.header.as_ptr();
+        let tail = message_fragment_mem(header).wrapping_add(message_fragment_used_size(header));
+        term_from_bits(load(tail.wrapping_add(ExitSignalData::WORDS).addr()))
+    }
+
+    /// `clear_seq_token_gen_exit`: `datap->token = NIL` of a GEN_EXIT signal of `tag` that
+    /// carries a token.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (clear_seq_token_gen_exit), OTP-29.1.1.
+    pub fn clear_exit_signal_token(&mut self, tag: usize) {
+        if ExitSignalData::words(tag) == ExitSignalData::WORDS {
+            return;
+        }
+        let header = self.header.as_ptr();
+        let tail = message_fragment_mem(header).wrapping_add(message_fragment_used_size(header));
+        store(
+            tail.wrapping_add(ExitSignalData::WORDS).addr(),
+            Term::NIL.word(),
+        );
     }
 
     /// Read the exit signal before converting or destroying its message node.
@@ -399,8 +442,8 @@ impl FragmentMut<'_> {
     /// `erts_make_dist_ext_copy(dist_ext, hp)` after `ErtsExitSignalData` of a combined exit
     /// signal from another node whose message was not fragmented.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (send_gen_exit_signal), OTP-29.1.1.
-    pub fn place_exit_dist_ext(&mut self, edep: crate::dist_ext::ErtsDistExternal) {
-        crate::raw::dist_ext::place_dist_ext_at(self.header, ExitSignalData::WORDS, edep);
+    pub fn place_exit_dist_ext(&mut self, tag: usize, edep: crate::dist_ext::ErtsDistExternal) {
+        crate::raw::dist_ext::place_dist_ext_at(self.header, ExitSignalData::words(tag), edep);
     }
 
     /// `hfrag->next = dist_ext_hfrag` of a combined exit signal from another node whose message
@@ -409,21 +452,22 @@ impl FragmentMut<'_> {
     pub fn set_exit_dist_ext_hfrag(&mut self, hfrag: crate::dist_ext::DistExtFragment) {
         let header = self.header.as_ptr();
         assert!(crate::raw::message_fragment_next(header).is_null());
-        let data = hfrag.into_message_data();
-        let next = data.header().expect("the dist ext buffer");
-        std::mem::forget(data);
+        let next = hfrag
+            .into_message_data()
+            .header()
+            .expect("the dist ext buffer");
         crate::raw::message_fragment_set_next(header, next.as_ptr());
     }
 
     /// `get_external_non_msg_signal` of an exit signal whose reason is not yet decoded.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (get_external_non_msg_signal),
     // OTP-29.1.1.
-    pub fn exit_dist_ext(&mut self) -> &mut crate::dist_ext::ExternalHeader {
+    pub fn exit_dist_ext(&mut self, tag: usize) -> &mut crate::dist_ext::ExternalHeader {
         // The contract of get_dist_ext_at: send_gen_exit_signal placed the descriptor and only
         // the decode or the cleanup frees it; this handle borrows the node exclusively.
         let next = crate::raw::message_fragment_next(self.header.as_ptr());
         match NonNull::new(next) {
-            None => crate::raw::dist_ext::get_dist_ext_at(self.header, ExitSignalData::WORDS),
+            None => crate::raw::dist_ext::get_dist_ext_at(self.header, ExitSignalData::words(tag)),
             Some(next) => crate::raw::dist_ext::get_dist_ext(next),
         }
     }
@@ -433,8 +477,14 @@ impl FragmentMut<'_> {
     /// `hfrag` chained after the inline fragment.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_decode_dist, non-message
     // signal), OTP-29.1.1.
-    pub fn set_decoded_exit(&mut self, message: Term, reason: Term, hfrag: NodeFragment) {
-        free_exit_dist_ext(self.header);
+    pub fn set_decoded_exit(
+        &mut self,
+        tag: usize,
+        message: Term,
+        reason: Term,
+        hfrag: NodeFragment,
+    ) {
+        free_exit_dist_ext(self.header, tag);
         let header = self.header.as_ptr();
         let tail = message_fragment_mem(header).wrapping_add(message_fragment_used_size(header));
         store(tail.addr(), message.word());
@@ -568,7 +618,7 @@ impl<T: SignalHost> OwnedSignal<T> {
         node: std::ptr::NonNull<super::SignalNode<T>>,
         f: impl FnOnce(&mut T, Option<FragmentMut<'_>>) -> R,
     ) -> R {
-        assert!(!super::sigtag::is_host(OwnedSignal::tag_of(node)));
+        assert!(super::sigtag::has_value(OwnedSignal::tag_of(node)));
         let header = OwnedSignal::has_hfrag_of(node).then(|| FragmentMut {
             header: std::ptr::NonNull::new(
                 node.as_ptr()
@@ -869,9 +919,9 @@ pub(crate) fn altact_heap_frag(info: Term) -> NodeFragment {
 /// whose inline fragment is at `header`.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_cleanup_non_msg_signal,
 // get_external_non_msg_signal), OTP-29.1.1.
-pub(super) fn free_exit_dist_ext(header: NonNull<HeapFragment>) {
+pub(super) fn free_exit_dist_ext(header: NonNull<HeapFragment>, tag: usize) {
     match NonNull::new(crate::raw::message_fragment_next(header.as_ptr())) {
-        None => crate::raw::dist_ext::free_dist_ext_copy_at(header, ExitSignalData::WORDS),
+        None => crate::raw::dist_ext::free_dist_ext_copy_at(header, ExitSignalData::words(tag)),
         Some(next) => crate::raw::dist_ext::free_dist_ext_copy(next),
     }
 }

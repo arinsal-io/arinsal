@@ -55,9 +55,12 @@ pub(crate) struct Runtime {
     /// Asynchronous suspends of a running process that it has not yet acted on.
     // Port of erts/emulator/beam/erl_process.c:9013 (`erts_internal_suspend_process_2` pending suspend), OTP-29.1.1.
     /// Replies owed to suspenders once their suspend is active (erts sync-suspend signal).
-    /// The in-flight node-wide trace finisher (`trace_info_state` / `finish_bp` in
-    /// `erl_bif_trace.c`). Code modification permission permits only one finisher at a time.
-    pub(crate) trace_finish: Mutex<Option<Box<crate::trace_bp::TraceFinish>>>,
+    /// The node's `finish_bp` of erl_bif_trace.c, under code modification permission.
+    pub(crate) finish_bp: Mutex<Option<crate::natives::erl_bif_trace::FinishBp>>,
+    pub(crate) finish_bp_barrier: crate::code_ix::ErtsCodeBarrier,
+    /// The node's `trace_info_state` of erl_bif_trace.c.
+    pub(crate) trace_info_state: Mutex<Option<crate::natives::erl_bif_trace::TraceInfoState>>,
+    pub(crate) trace_info_barrier: crate::code_ix::ErtsCodeBarrier,
     /// This node's breakpoint tables and active breakpoint index.
     pub(crate) breakpoints: Arc<crate::trace_bp::BpNode>,
     /// `erlang:system_flag/2` settings of this runtime.

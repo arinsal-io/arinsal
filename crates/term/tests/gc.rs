@@ -100,12 +100,21 @@ impl arinsal_term::message::SignalHost for NoHost {
     }
 }
 
+type QueuedNode = arinsal_term::message::OwnedSignal<NoHost>;
+
+/// Link `node` as the only message of the inner queue of `heap` (`sig_qs.first`), on-heap
+/// message queue (`FS_ON_HEAP_MSGQ`). The caller keeps owning the node.
+fn queue_one_message(heap: &mut ProcessHeap, node: &QueuedNode) {
+    heap.abi.sig_qs.first = node.raw_header().as_ptr() as usize;
+    heap.abi.sig_qs.flags = arinsal_term::ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ;
+}
+
 #[test]
-fn gc_moves_a_message_built_in_its_node_fragment() {
+fn gc_leaves_a_combined_message_in_its_node_fragment() {
     arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let payload = vec![0x5a; 100];
-    let mut node = arinsal_term::message::OwnedSignal::<NoHost>::new_message(
+    let mut node = QueuedNode::new_message(
         arinsal_term::message::MessageWords {
             data: Some(arinsal_term::message::MessageData::combined()),
             term: Term::NIL,
@@ -118,28 +127,24 @@ fn gc_moves_a_message_built_in_its_node_fragment() {
         let binary = TermBuilder::new(&mut fragment).binary(&payload).unwrap();
         TermBuilder::new(&mut fragment).tuple(&[binary]).unwrap()
     };
+    node.message_words_mut().term = message;
     let expected = to_owned(message).unwrap();
-    let fragment = node.into_fragment().unwrap();
 
+    // erl_proc_sig_queue.c move_msg_to_heap leaves combined messages as they are, and
+    // erl_gc.c setup_rootset does not root a message whose data is attached.
     let mut receiver = ProcessHeap::with_words(256);
-    let mut messages = [(
-        message,
-        Term::NIL,
-        Some(arinsal_term::message::MessageHeap::Node(fragment)),
-    )];
-    receiver.collect_with_messages(&mut [], &mut [], 0, &mut messages);
-    assert!(messages[0].2.is_none());
-    assert_eq!(receiver.off_heap_count(), 1);
-    assert_eq!(to_owned(messages[0].0).unwrap(), expected);
-
-    let mut roots = [messages[0].0];
-    receiver.collect(&mut roots, &mut [], 0);
-    assert_eq!(receiver.off_heap_count(), 1);
-    assert_eq!(to_owned(roots[0]).unwrap(), expected);
+    queue_one_message(&mut receiver, &node);
+    receiver.collect(&mut [], &mut [], 0);
+    let words = node.message_words();
+    assert!(words.combined());
+    assert_eq!(words.term, message);
+    assert_eq!(receiver.off_heap_count(), 0);
+    assert_eq!(to_owned(words.term).unwrap(), expected);
+    receiver.abi.sig_qs.first = 0;
 }
 
 #[test]
-fn gc_rebases_message_binary_chains_before_releasing_fragments() {
+fn gc_moves_a_heap_frag_message_onto_the_heap_and_roots_it() {
     arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let mut message_heap = arinsal_term::message::MessageHeapBlock::with_words(128);
@@ -151,22 +156,34 @@ fn gc_rebases_message_binary_chains_before_releasing_fragments() {
         .tuple(&[binary])
         .unwrap();
     let expected = to_owned(message).unwrap();
+    let node = QueuedNode::new_message(
+        arinsal_term::message::MessageWords {
+            data: Some(arinsal_term::message::MessageData::heap_frag(
+                message_heap.into_fragment(),
+            )),
+            term: message,
+            token: Term::NIL,
+        },
+        0,
+    );
 
     let mut receiver = ProcessHeap::with_words(256);
-    let mut messages = [(
-        message,
-        Term::NIL,
-        Some(arinsal_term::message::MessageHeap::Heap(message_heap)),
-    )];
-    receiver.collect_with_messages(&mut [], &mut [], 0, &mut messages);
-    assert!(messages[0].2.is_none());
+    queue_one_message(&mut receiver, &node);
+    receiver.collect(&mut [], &mut [], 0);
+    let moved = node.message_words().term;
+    assert!(node.message_words().data.is_none());
+    assert!(receiver.owns_term(moved));
     assert_eq!(receiver.off_heap_count(), 1);
-    assert_eq!(to_owned(messages[0].0).unwrap(), expected);
+    assert_eq!(to_owned(moved).unwrap(), expected);
 
-    let mut roots = [messages[0].0];
-    receiver.collect(&mut roots, &mut [], 0);
+    // The message is now on the heap: the queue roots it through the next collections.
+    receiver.collect(&mut [], &mut [], 0);
+    receiver.collect(&mut [], &mut [], 512);
+    let rooted = node.message_words().term;
     assert_eq!(receiver.off_heap_count(), 1);
-    assert_eq!(to_owned(roots[0]).unwrap(), expected);
+    assert!(receiver.owns_term(rooted));
+    assert_eq!(to_owned(rooted).unwrap(), expected);
+    receiver.abi.sig_qs.first = 0;
 }
 
 #[test]

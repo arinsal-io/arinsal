@@ -104,25 +104,20 @@ impl Process {
     ) -> i32 {
         // erl_proc_sig_queue.c:6381-6386: a reason received from another node is decoded
         // before the monitor lookup; a failed decode just removes the signal.
-        let runtime = self.runtime;
-        let decoded = self.inbox.entries.with_signal_at(next, |_, fragment| {
-            let fragment = fragment.expect("GEN_EXIT has a fragment");
-            !super::message::exit_signal_data(Some(&fragment))
-                .reason
-                .is_non_value()
-                || super::message::erts_proc_sig_decode_dist_exit(
-                    Some(runtime),
-                    arinsal_term::message::sigtag::OP_MONITOR_DOWN,
-                    fragment,
-                )
-        });
+        let tag = MessageNode::tag_of(signal);
+        let decoded = !super::message::exit_signal_data(&MessageNode::gen_exit_fragment_of(signal))
+            .reason
+            .is_non_value()
+            || super::message::erts_proc_sig_decode_dist_exit(
+                Some(self.runtime),
+                tag,
+                MessageNode::gen_exit_fragment_of(signal),
+            );
         if !decoded {
             drop(self.sig_cont_mut().remove_nm_sig(signal, None));
             return 0;
         }
-        let data = self.inbox.entries.with_signal_at(next, |_, fragment| {
-            super::message::exit_signal_data(fragment.as_ref())
-        });
+        let data = super::message::exit_signal_data(&MessageNode::gen_exit_fragment_of(signal));
         let reference = data.reference;
         let Some(origin) = self.monitors.get(reference) else {
             drop(self.sig_cont_mut().remove_nm_sig(signal, None));
@@ -141,13 +136,13 @@ impl Process {
         }
         let priority = origin.prio_ml();
         let tagged = origin.flags() & crate::monitor_link::node_flag::TAG != 0;
-        self.inbox.entries.with_signal_at(next, |event, _| {
-            let message = prepared_mut(event);
-            message.term = data.message;
-            // erl_proc_sig_queue.c (convert_prepared_down_message): token `am_undefined`.
-            message.token = Term::atom(arinsal_term::atoms::UNDEFINED);
-        });
-        let (field, cnt) = self.convert_prepared_exit_signal(next, signal, priority, traced);
+        // erl_proc_sig_queue.c (convert_prepared_down_message): token `am_undefined`.
+        let words = MessageWords {
+            data: Some(MessageData::combined()),
+            term: data.message,
+            token: Term::atom(arinsal_term::atoms::UNDEFINED),
+        };
+        let (field, cnt) = self.convert_prepared_exit_signal(next, signal, words, priority, traced);
         Self::erts_proc_notify_new_message(&self.heap.abi.state);
         if tagged {
             let (tag, buffer) = self

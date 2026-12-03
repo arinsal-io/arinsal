@@ -21,11 +21,11 @@ pub(crate) fn bif_process_fields(
 }
 
 /// The owned continuation saved in `p->u.terminate` when an exit yields.
-pub(crate) struct ContinueExitTrap(NonNull<ExitCont>);
+struct ContinueExitTrap(NonNull<ExitCont>);
 
 impl ContinueExitTrap {
     // Port of erts/emulator/beam/erl_process.c:14804 (erts_continue_exit_process), OTP-29.1.1.
-    pub(crate) fn new(state: ExitCont) -> Self {
+    fn new(state: ExitCont) -> Self {
         const { assert!(std::mem::align_of::<ExitCont>() <= std::mem::align_of::<u64>()) };
         let ty = ErtsAlcType::CONT_EXIT_TRAP;
         let size = std::mem::size_of::<ExitCont>();
@@ -35,11 +35,6 @@ impl ContinueExitTrap {
         // SAFETY: the short-lived allocator returned a fresh, aligned block for ExitCont.
         unsafe { block.as_ptr().write(state) };
         Self(block)
-    }
-
-    pub(crate) fn state_mut(&mut self) -> &mut ExitCont {
-        // SAFETY: the trap owns the initialized state and its caller borrows it exclusively.
-        unsafe { self.0.as_mut() }
     }
 }
 
@@ -329,6 +324,10 @@ unsafe fn delete_process(p: *mut Process) {
     // SAFETY: MAIN or the final ref covers the exiting process's private fields. Each
     // heap free projects only its fields, leaving the process header untouched.
     unsafe {
+        let block_rla_ref = signal_probe(p)
+            .process::<Process>()
+            .termination_data()
+            .addr() as u32;
         erts_proc_sig_cleanup_queues(&raw mut (*p).heap.abi.sig_qs, &mut (*p).inbox);
         destroy_psd(&mut (*p).psd);
         arinsal_term::raw::cleanup_process_off_heap(&raw mut (*p).heap);
@@ -337,26 +336,22 @@ unsafe fn delete_process(p: *mut Process) {
             &mut (*p).heap.abi.arg_reg,
             &mut (*p).heap.abi.def_arg_reg,
         );
-        arinsal_term::raw::deallocate_process_heap(&raw mut (*p).heap, &mut (*p).inbox);
+        arinsal_term::raw::deallocate_process_heap(&raw mut (*p).heap);
         (*p).signal_probe = None;
         (*p).dictionary = None;
         (*p).heap.abi.exc.fvalue = Term::NIL.tagged_word();
-        (*p).exit_cont = None;
         (*p).heap.abi.seq_trace_token = Term::NIL;
         (*p).persistent_get_all = None;
         (*p).dirty_sys_tasks = Vec::new();
         (*p).parent_external = None;
         (*p).timer_pause = None;
-        if let Some(block) = (*p).rla_block.take()
-            && arinsal_pterm::global_store().unblock_release(block)
-        {
-            crate::natives::code::unblock_release_literal_area((*p).runtime);
-        }
+        unblock_release_literal_area((*p).runtime, block_rla_ref);
     }
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
+        discard_exit_continuation(self);
         // SAFETY: drop owns the process and its private queues.
         unsafe { erts_proc_sig_cleanup_queues(&raw mut self.heap.abi.sig_qs, &mut self.inbox) };
         arg_reg_free(
@@ -366,7 +361,7 @@ impl Drop for Process {
         );
         destroy_psd(&mut self.psd);
         if self.heap.abi.msg_frag.is_some() {
-            self.heap.clear_for_exit_with_messages(&mut self.inbox);
+            self.heap.clear_for_exit();
         }
     }
 }
@@ -431,10 +426,8 @@ pub(crate) fn initialize_spawned<'a>(
         std::ptr::addr_of_mut!((*process).persistent_get_all).write(None);
         std::ptr::addr_of_mut!((*process).dirty_sys_tasks).write(Vec::new());
         std::ptr::addr_of_mut!((*process).parent_external).write(None);
-        std::ptr::addr_of_mut!((*process).rla_block).write(None);
         std::ptr::addr_of_mut!((*process).timer_pause).write(None);
         std::ptr::addr_of_mut!((*process).parent).write(None);
-        std::ptr::addr_of_mut!((*process).exit_cont).write(None);
         std::ptr::addr_of_mut!((*process).apply_inline).write(apply_inline);
         std::ptr::addr_of_mut!((*process).apply_inline_len).write(0);
         std::ptr::addr_of_mut!((*process).native_continuation_resume).write(false);
@@ -631,18 +624,14 @@ pub(crate) unsafe fn signal_probe(
 
 /// Update the call-time breakpoint state of the process under MAIN.
 // Port of erts/emulator/beam/beam_bp.c:2017-2068 (erts_schedule_time_break), OTP-29.1.1.
-pub(crate) fn schedule_time_break(
-    c_p: &mut crate::process::CP<'_>,
-    pid: arinsal_sched::Pid,
-    out: bool,
-) {
+pub(crate) fn schedule_time_break(c_p: &crate::process::CP<'_>, out: bool) {
     let process = c_p.as_ptr();
     // SAFETY: MAIN covers the PSD slot, and the breakpoint state has node lifetime.
     unsafe {
         crate::trace_bp::schedule_time_break(
             &mut (*process).psd,
             &(*process).runtime.breakpoints,
-            pid,
+            c_p.pid(),
             out,
         );
     }
@@ -794,7 +783,7 @@ pub(crate) fn verify_dirty_gc_roots(c_p: *const Process, live: usize, when: &str
         let abi = &heap.abi;
         let saved = arg_reg(abi.arity, abi.max_arg_reg, abi.arg_reg, &abi.def_arg_reg);
         let roots = &saved[..live.min(saved.len())];
-        arinsal_term::validate::check_roots_if_active(heap, &(*c_p).inbox, roots, &[], when);
+        arinsal_term::validate::check_roots_if_active(heap, roots, &[], when);
     }
 }
 
@@ -860,53 +849,95 @@ pub(crate) fn garbage_collect_hibernate_arg_reg(
     }
 }
 
-/// Inspect `p->u.terminate` before tracing or continuing a yielded exit.
-// Port of erts/emulator/beam/erl_process.c:14804 (erts_continue_exit_process), OTP-29.1.1.
-#[inline(always)]
-pub(crate) fn has_exit_cont(c_p: &crate::process::CP<'_>) -> bool {
-    // SAFETY: MAIN covers the saved exit context.
-    unsafe { (*c_p.as_ptr()).exit_cont.is_some() }
+/// Copy the entry MFA for a process whose MAIN lock the caller holds.
+// Port of erts/emulator/beam/erl_bif_info.c (process_info_aux, INITIAL_CALL), OTP-29.1.1.
+pub(super) fn initial_mfa(
+    probe: &arinsal_sched::SignalProbe<process::Message>,
+) -> arinsal_term::ErtsCodeMfa {
+    // SAFETY: the VM accesses the initial call under the real process's MAIN lock.
+    unsafe { probe.initial_mfa::<Process>() }
+}
+
+/// Retire the entry MFA as exit processing takes ownership of `p->u`.
+// Port of erts/emulator/beam/erl_process.c:14224-14227 (erts_do_exit_process), OTP-29.1.1.
+pub(crate) fn clear_termination_data(p: &Process) {
+    let process = p
+        .signal_probe()
+        .expect("process exit holds MAIN")
+        .process::<Process>();
+    // SAFETY: process exit holds MAIN and has finished using the entry MFA.
+    unsafe { process.set_termination_data(std::ptr::null_mut()) };
+}
+
+// Port of erts/emulator/beam/erl_process.c (delete_process), OTP-29.1.1.
+fn unblock_release_literal_area(runtime: &'static process::Runtime, block_rla_ref: u32) {
+    if block_rla_ref != 0 && arinsal_pterm::global_store().unblock_release(block_rla_ref) {
+        crate::natives::code::unblock_release_literal_area(runtime);
+    }
+}
+
+/// Release a suspended exit's allocation when the runtime destroys its process table.
+pub(crate) fn discard_exit_continuation(p: &Process) {
+    let Some(probe) = p.signal_probe() else {
+        return;
+    };
+    let process = probe.process::<Process>();
+    if p.native_pc() == Some(crate::beam_jit_main::beam_continue_exit())
+        && process.proc_state().load(Ordering::Relaxed) & arinsal_sched::psflg::FREE == 0
+    {
+        // SAFETY: shutdown holds MAIN or owns the allocation after its final reference. A
+        // suspended exit with this entry owns the initialized continuation in `p->u`.
+        unsafe {
+            let saved = ContinueExitTrap(NonNull::new_unchecked(process.termination_data().cast()));
+            let block_rla_ref = saved.0.as_ref().block_rla_ref;
+            process.set_termination_data(std::ptr::null_mut());
+            drop(saved);
+            unblock_release_literal_area(p.runtime, block_rla_ref);
+        }
+    }
 }
 
 /// Start process exit on the stack, or resume a yielded exit under MAIN.
 // Port of erts/emulator/beam/erl_process.c:14270-14285 (erts_continue_exit_process), OTP-29.1.1.
 pub(crate) fn continue_exit_process(
     c_p: *mut Process,
-    vm: &mut crate::Vm,
     ctx: &mut arinsal_sched::RunCtx<'_, Process>,
 ) {
-    // SAFETY: MAIN covers the saved exit context and fvalue.
-    let (saved, reason) = unsafe {
-        (
-            (*c_p).exit_cont.take(),
-            crate::native_hooks::from_raw((*c_p).heap.abi.exc.fvalue),
-        )
+    // SAFETY: MAIN covers the live allocation and its probe.
+    let probe = unsafe { signal_probe(c_p) };
+    let process = probe.process::<Process>();
+    let saved = NonNull::<ExitCont>::new(process.termination_data().cast());
+    // SAFETY: MAIN covers fvalue even on a resumed exit where GC may have moved the reason.
+    let reason = unsafe { crate::native_hooks::from_raw((*c_p).heap.abi.exc.fvalue) };
+    let mut initial = None;
+    let state = match saved {
+        // SAFETY: the saved state has its own allocation, exclusively owned under MAIN.
+        Some(mut saved) => unsafe { saved.as_mut() },
+        None => initial.insert(ExitCont {
+            reason,
+            block_rla_ref: 0,
+            timer_yield_state: None,
+            free_table: None,
+            phase: ExitPhase::Timers,
+            pend_spawn_monitors: Default::default(),
+        }),
     };
-    let pending = match saved {
-        Some(mut saved) => {
-            let state = saved.state_mut();
-            state.reason = reason;
-            // SAFETY: MAIN covers teardown and the saved state has its own allocation.
-            (!unsafe { continue_exit(c_p, ctx, state) }).then_some(saved)
-        }
-        None => {
-            let mut initial = ExitCont {
-                reason,
-                timer_yield_state: None,
-                free_table: None,
-                phase: ExitPhase::Timers,
-                pend_spawn_monitors: Default::default(),
-            };
-            // SAFETY: MAIN covers teardown and the initial state is on this stack.
-            (!unsafe { continue_exit(c_p, ctx, &mut initial) })
-                .then(|| ContinueExitTrap::new(initial))
-        }
-    };
-    if let Some(state) = pending {
-        yield_exit(c_p, state);
+    state.reason = reason;
+    // SAFETY: MAIN covers teardown and the exit state is exclusively owned by this invocation.
+    if unsafe { continue_exit(c_p, ctx, state) } {
+        let block = std::ptr::without_provenance_mut(state.block_rla_ref as usize);
+        // SAFETY: the continuation no longer runs; delete_process consumes the block reference.
+        unsafe { process.set_termination_data(block) };
+        drop(saved.map(ContinueExitTrap));
+        // SAFETY: exit is complete and MAIN remains held.
+        unsafe { exit_done(c_p, ctx) };
     } else {
-        // SAFETY: the exit no longer yields and MAIN is still held.
-        unsafe { exit_done(c_p, vm, ctx) };
+        if let Some(initial) = initial {
+            let saved = std::mem::ManuallyDrop::new(ContinueExitTrap::new(initial));
+            // SAFETY: the first yield transfers the initialized continuation to p->u under MAIN.
+            unsafe { process.set_termination_data(saved.0.as_ptr().cast()) };
+        }
+        yield_exit(c_p);
     }
 }
 
@@ -956,7 +987,8 @@ unsafe fn continue_exit(
             if !done {
                 return false;
             }
-            state.pend_spawn_monitors = (*c_p).exit_stage3(ctx, state.reason);
+            state.pend_spawn_monitors =
+                (*c_p).exit_stage3(ctx, state.reason, &mut state.block_rla_ref);
             state.phase = ExitPhase::HandleProcSig;
         }
         // erl_process.c:14589 (ERTS_CONTINUE_EXIT_HANDLE_PROC_SIG).
@@ -993,28 +1025,18 @@ unsafe fn continue_exit(
 }
 
 // Port of erts/emulator/beam/erl_process.c:14747-14793 (ERTS_CONTINUE_EXIT_DONE), OTP-29.1.1.
-unsafe fn exit_done(
-    c_p: *mut Process,
-    vm: &mut crate::Vm,
-    ctx: &mut arinsal_sched::RunCtx<'_, Process>,
-) {
+unsafe fn exit_done(c_p: *mut Process, ctx: &mut arinsal_sched::RunCtx<'_, Process>) {
     use arinsal_term::pflags::F_DELAYED_DEL_PROC;
 
     // SAFETY: MAIN covers flags, the tracee and deletion of process-owned resources.
     unsafe {
         ctx.erts_proc_exit_free(&mut (*c_p).heap.abi.flags);
-        if ctx.erts_trace_flags() != 0 {
-            crate::trace::emit(
-                Some(vm),
-                &mut *c_p,
-                ctx,
-                ctx.pid(),
-                crate::trace::EXITING,
-                "out_exited",
-                &[Term::small(0).expect("small zero")],
-            );
+        let probe = signal_probe(c_p);
+        let tracee = probe.process::<Process>();
+        if crate::trace::is_traced_word(tracee.erts_trace_flags(), crate::trace::EXITING) {
+            crate::trace::trace_sched(tracee, crate::trace::EXITING, "out_exited");
         }
-        ctx.flush_trace_messages();
+        tracee.flush_trace_messages(ctx.esdp());
         if ctx.erts_trace_flags() != 0 {
             crate::trace::clear(ctx);
         }
@@ -1026,10 +1048,9 @@ unsafe fn exit_done(
 
 /// Save the exit continuation before yielding to the scheduler.
 // Port of erts/emulator/beam/erl_process.c:14800-14819 (yield), OTP-29.1.1.
-fn yield_exit(c_p: *mut Process, state: ContinueExitTrap) {
-    // SAFETY: MAIN covers the continuation, instruction pointer and FCALLS.
+fn yield_exit(c_p: *mut Process) {
+    // SAFETY: MAIN covers the instruction pointer and FCALLS.
     unsafe {
-        (*c_p).exit_cont = Some(state);
         (*c_p).heap.abi.i = crate::beam_jit_main::beam_continue_exit() as *const _;
         (*c_p).heap.abi.fcalls = 0;
     }

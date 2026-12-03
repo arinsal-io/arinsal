@@ -1134,7 +1134,7 @@ fn do_send(
     };
     if let Some(pid) = Pid::from_term(to) {
         if trace::is_c_p_traced_fl(process, trace::SEND) {
-            trace::trace_send(process, reg, sender, to, msg);
+            trace::trace_send(process, to, msg);
         }
         if trace::saves_calls(&process.psd) {
             trace::save_call(process, trace::SavedCall::Send);
@@ -1154,7 +1154,7 @@ fn do_send(
     let kind = to.classify();
     if kind == TermKind::Ref && (to.local_ref_numbers().is_some() || to.is_magic_ref()) {
         if trace::is_c_p_traced_fl(process, trace::SEND) {
-            trace::trace_send(process, reg, sender, to, msg);
+            trace::trace_send(process, to, msg);
         }
         if trace::saves_calls(&process.psd) {
             trace::save_call(process, trace::SavedCall::Send);
@@ -1185,7 +1185,7 @@ fn do_send(
                 return 0;
             }
             if trace::is_c_p_traced_fl(process, trace::SEND) {
-                trace::trace_send(process, reg, sender, to, msg);
+                trace::trace_send(process, to, msg);
             }
             if trace::saves_calls(&process.psd) {
                 trace::save_call(process, trace::SavedCall::Send);
@@ -1201,7 +1201,7 @@ fn do_send(
                 return remote_send(process, reg, &dep, Term::atom(name), to, msg, opts, ctxp);
             }
             if trace::is_c_p_traced_fl(process, trace::SEND) {
-                trace::trace_send(process, reg, sender, to, msg);
+                trace::trace_send(process, to, msg);
             }
             if trace::saves_calls(&process.psd) {
                 trace::save_call(process, trace::SavedCall::Send);
@@ -1209,7 +1209,7 @@ fn do_send(
             (name, true)
         } else {
             if trace::is_c_p_traced_fl(process, trace::SEND) {
-                trace::trace_send(process, reg, sender, to, msg);
+                trace::trace_send(process, to, msg);
             }
             if trace::saves_calls(&process.psd) {
                 trace::save_call(process, trace::SavedCall::Send);
@@ -1223,7 +1223,7 @@ fn do_send(
                     arinsal_sched::erts_proc_lookup_raw(esdp, pid, |receiver| {
                         if !local_tuple {
                             if trace::is_c_p_traced_fl(process, trace::SEND) {
-                                trace::trace_send(process, reg, sender, to, msg);
+                                trace::trace_send(process, to, msg);
                             }
                             if trace::saves_calls(&process.psd) {
                                 trace::save_call(process, trace::SavedCall::Send);
@@ -1255,7 +1255,7 @@ fn do_send(
             return 0;
         }
         if trace::is_c_p_traced_fl(process, trace::SEND) {
-            trace::trace_send(process, reg, sender, to, msg);
+            trace::trace_send(process, to, msg);
         }
         if trace::saves_calls(&process.psd) {
             trace::save_call(process, trace::SavedCall::Send);
@@ -1269,10 +1269,10 @@ fn do_send(
         // bif.c (do_send, port_common) initializes the reply reference only for a port.
         let mut reply_ref = Term::NIL;
         if trace::is_c_p_traced_fl(process, trace::SEND) {
-            trace::trace_send(process, reg, sender, port_id, msg);
+            trace::trace_send(process, port_id, msg);
         }
         if crate::seq_trace::has_token(process) {
-            crate::seq_trace::on_send(process, None, sender, port_id, msg);
+            crate::seq_trace::on_send(process, port_id, msg);
         }
         use crate::port::PortOp;
         let command = with_sched(process, reg, |_, process, ctx| {
@@ -1309,7 +1309,7 @@ fn do_send(
         (None, Some(true)) => return 0,
         (None, Some(false)) => {
             if trace::is_c_p_traced_fl(process, trace::SEND) {
-                trace::trace_send(process, reg, sender, to, msg);
+                trace::trace_send(process, to, msg);
             }
             if trace::saves_calls(&process.psd) {
                 trace::save_call(process, trace::SavedCall::Send);
@@ -1389,8 +1389,7 @@ fn remote_send(
     match result.and_then(|outcome| outcome) {
         Ok(DistSendResult::Queued) => {
             if crate::trace::is_c_p_traced_fl(process, crate::trace::SEND) {
-                let sender = process.self_pid().expect("send has a process");
-                crate::trace::trace_send(process, reg, sender, full_to, msg);
+                crate::trace::trace_send(process, full_to, msg);
             }
             if crate::trace::saves_calls(&process.psd) {
                 crate::trace::save_call(process, crate::trace::SavedCall::Send);
@@ -1675,7 +1674,7 @@ fn link_opt(
 ) -> Result<Term, VmError> {
     let me = process.self_pid().ok_or_else(badarg)?;
     if crate::trace::is_c_p_traced_fl(process, crate::trace::PROCS) {
-        trace_procs(process, reg, me, "link", other);
+        trace_procs(process, "link", other);
     }
     let Some(priority) = erts_link_opts(opts) else {
         return Err(badarg_ext(Term::atom(atoms::BADOPT)));
@@ -1873,18 +1872,12 @@ fn link_prio_item_change(process: &mut Process, before: bool, priority: bool) {
 // OTP-29.1.1.
 #[cold]
 #[inline(never)]
-fn trace_procs(process: &mut Process, reg: *mut u64, me: Pid, event: &str, other: Term) {
-    let _ = with_sched(process, reg, |vm, process, ctx| {
-        crate::trace::emit(
-            Some(vm),
-            process,
-            ctx,
-            me,
-            crate::trace::PROCS,
-            event,
-            &[other],
-        );
-    });
+fn trace_procs(process: &Process, event: &str, other: Term) {
+    let tracee = process
+        .signal_probe()
+        .expect("link holds MAIN")
+        .process::<Process>();
+    crate::trace::trace_proc(tracee, event, &[other]);
 }
 
 /// The `set_on_link` / `set_on_first_link` trace flags the new link passes to the target.
@@ -1921,7 +1914,7 @@ pub(crate) extern "C" fn unlink_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64
     };
     // `unlink_1` traces before testing the identifier type.
     if crate::trace::is_c_p_traced_fl(process, crate::trace::PROCS) {
-        trace_procs(process, reg, me, "unlink", other);
+        trace_procs(process, "unlink", other);
     }
     if let Some(pid) = Pid::from_term(other) {
         return unlink_local_pid(c_p, i, process, me, pid);

@@ -64,7 +64,7 @@ impl Process {
     /// Port of erts/emulator/beam/erl_process.c:14290-14430 (`erts_continue_exit_process`),
     /// OTP-29.1.1: each global table is touched only when the process-local word says this
     /// process has that resource.
-    fn exit_stage1(&mut self, vm: &mut Vm, ctx: &mut RunCtx<'_, crate::Process>, reason: Term) {
+    fn exit_stage1(&mut self, ctx: &mut RunCtx<'_, crate::Process>, reason: Term) {
         let resources = proc_flags::resources_to_clean(ctx.exit_flags());
         let probe = self.signal_probe().expect("the exiting process holds MAIN");
         let xstate = probe.proc_xstate();
@@ -73,18 +73,9 @@ impl Process {
             xstate,
             xstate.load(Ordering::Relaxed),
         );
-        crate::natives::proc::trace_finish_process_exit(self);
         // erl_process.c:14221: the exit trace is emitted only when F_TRACE_PROCS is set.
         if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::PROCS) {
-            crate::trace::emit(
-                Some(vm),
-                self,
-                ctx,
-                ctx.pid(),
-                crate::trace::PROCS,
-                "exit",
-                &[reason],
-            );
+            crate::trace::trace_proc(probe.process::<Process>(), "exit", &[reason]);
         }
         // Port of erts/emulator/beam/erl_process.c:14421-14464, OTP-29.1.1: releasing the
         // registered name is traced after the exit event, and only when p->reg != NULL.
@@ -97,12 +88,8 @@ impl Process {
                 .ok()
                 .and_then(|scheduler| scheduler.registered_atom_index(ctx.pid()))
         {
-            crate::trace::emit(
-                Some(vm),
-                self,
-                ctx,
-                ctx.pid(),
-                crate::trace::PROCS,
+            crate::trace::trace_proc(
+                probe.process::<Process>(),
                 "unregister",
                 &[Term::atom(Atom(index))],
             );
@@ -191,16 +178,16 @@ impl Process {
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
         reason: Term,
+        block_rla_ref: &mut u32,
     ) -> crate::proc_create::MonitorTree {
         let mut pend_spawn_monitors = crate::proc_create::MonitorTree::default();
         // Port of erts/emulator/beam/erl_process.c:14374-14392
         // (ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS), OTP-29.1.1. Keep the literal area alive
         // through system task replies while the reason or a dirty-running process can access it.
-        if (!reason.is_immed() || ctx.dirty_running()) && self.rla_block.is_none() {
+        if *block_rla_ref == 0 && (!reason.is_immed() || ctx.dirty_running()) {
             // `erts_block_release_literal_area` uses the current normal scheduler's index.
             let sched_ix = arinsal_sched::erts_get_scheduler_id() - 1;
-            let block = self.persistent_terms().block_release(sched_ix);
-            self.rla_block = Some(block);
+            *block_rla_ref = self.persistent_terms().block_release(sched_ix);
         }
         // Requeue delayed GC tasks before the initial system-task cleanup.
         self.set_gc_enabled(true);
@@ -398,7 +385,7 @@ impl Process {
         let pid = Pid::from_internal(node.view().other());
         let from = Term::from(ctx.pid());
         let token = if crate::seq_trace::has_token(self) {
-            crate::seq_trace::on_exit_signal(self, ctx, pid, reason)
+            crate::seq_trace::on_exit_signal(self, pid, reason)
         } else {
             Term::NIL
         };
@@ -510,7 +497,6 @@ impl Process {
     /// Port of erts/emulator/beam/erl_process.c:14171 (erts_do_exit_process), OTP-29.1.1.
     pub(crate) fn erts_do_exit_process(
         &mut self,
-        vm: &mut Vm,
         ctx: &mut RunCtx<'_, crate::Process>,
         reason: Term,
     ) {
@@ -538,14 +524,14 @@ impl Process {
         // erts finishes a parked fragmented send in ERTS_CONTINUE_EXIT_DIST_SEND, before the
         // distribution links and monitors are signalled; here that is before any exit work.
         crate::bif_traps::finish_parked_dsend(self, ctx.pid());
-        self.exit_stage1(vm, ctx, reason);
+        self.exit_stage1(ctx, reason);
         // erl_process.c:14227 (`p->u.terminate = NULL`): the continuation state starts on the
         // stack and is allocated only when the exit yields.
-        self.set_exit_cont(None);
+        crate::proc_create::raw::clear_termination_data(self);
         // Port of erts/emulator/beam/erl_process.c:14229 (erts_do_exit_process:
         // `BUMP_REDS(p, 100)`), OTP-29.1.1: the rest of the exit runs on what is left, and the
         // schedulers' wakeup_other, check_balance and check_time counters see this cost.
         crate::process::bump_fcalls(&mut self.heap.abi.fcalls, 100);
-        crate::proc_create::raw::continue_exit_process(self, vm, ctx);
+        crate::proc_create::raw::continue_exit_process(self, ctx);
     }
 }

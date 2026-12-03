@@ -13,7 +13,7 @@ pub(crate) mod flags;
 
 use crate::mailbox::psflg;
 use crate::proc_ref::raw::ProcLockGuard;
-use crate::proc_ref::{ProcRef, TaskCell};
+use crate::proc_ref::{ProcRef, SignalProbe, TaskCell};
 use crate::sig_queue::SignalQueue;
 use crate::{
     ErtsSchedulerData, Event, Pid, ProcBtm, Process, RunCtx, Scheduler, SignalFreeError, Task,
@@ -37,7 +37,8 @@ pub const ERTS_PROC_LOCK_TRACE: ErtsProcLocks = 1 << ERTS_PROC_LOCK_MAX_BIT;
 pub(crate) const ERTS_PROC_LOCK_MAX_BIT: u32 = 4;
 /// `ERTS_PROC_LOCKS_ALL`.
 pub const ERTS_PROC_LOCKS_ALL: ErtsProcLocks = (1 << (ERTS_PROC_LOCK_MAX_BIT + 1)) - 1;
-const ERTS_PROC_LOCKS_ALL_MINOR: ErtsProcLocks = ERTS_PROC_LOCKS_ALL & !ERTS_PROC_LOCK_MAIN;
+pub(crate) const ERTS_PROC_LOCKS_ALL_MINOR: ErtsProcLocks =
+    ERTS_PROC_LOCKS_ALL & !ERTS_PROC_LOCK_MAIN;
 pub(crate) const ERTS_PROC_LOCKS_SCHEDULE_OUT: ErtsProcLocks =
     ERTS_PROC_LOCK_STATUS | ERTS_PROC_LOCK_TRACE;
 
@@ -613,6 +614,61 @@ fn pid2proc_opt<T: Task, R>(
     }
 }
 
+impl<M: crate::SignalMessage> SignalProbe<M> {
+    /// Change the running process's tracer references while holding its MAIN lock.
+    // Port of erts/emulator/beam/erl_trace.c (delete_tracer_ref), OTP-29.1.1.
+    pub fn erts_change_own_tracee<T: Task<Message = M>, R>(
+        &self,
+        sensitive: u32,
+        change: impl FnOnce(&mut crate::ErtsTracerRefs<M>) -> R,
+    ) -> R {
+        self.process::<T>().change_own_tracee(sensitive, change)
+    }
+
+    /// Change a tracee's refs with MAIN on the caller and ALL on the tracee.
+    // Port of erts/emulator/beam/erl_bif_trace.c:853 (start_trace), OTP-29.1.1.
+    pub fn erts_change_proc_tracee<T: Task<Message = M>, R>(
+        &self,
+        esdp: &ErtsSchedulerData<T>,
+        pid: Pid,
+        sensitive: u32,
+        change: impl FnOnce(&ProcRef<T>, ErtsProcLocks, &mut crate::ErtsTracerRefs<M>) -> R,
+    ) -> Result<R, Pid2ProcError> {
+        let current = self.process_ptr::<T>();
+        pid2proc_opt(
+            esdp,
+            Some(&current),
+            ERTS_PROC_LOCK_MAIN,
+            pid,
+            ERTS_PROC_LOCKS_ALL,
+            0,
+            |target, _, locks| {
+                target.change_tracee_locked(sensitive, |refs| change(target, locks, refs))
+            },
+        )
+    }
+
+    /// `erts_pid2proc(c_p, MAIN, pid, MAIN)` when the caller uses only the target's shared fields.
+    // Port of erts/emulator/beam/erl_process_lock.c:824 (erts_pid2proc_opt), OTP-29.1.1.
+    pub fn erts_pid2proc<T: Task<Message = M>, R>(
+        &self,
+        esdp: &ErtsSchedulerData<T>,
+        pid: Pid,
+        body: impl FnOnce(&Process<T>) -> R,
+    ) -> Result<R, Pid2ProcError> {
+        let current = self.process_ptr::<T>();
+        pid2proc_opt(
+            esdp,
+            Some(&current),
+            ERTS_PROC_LOCK_MAIN,
+            pid,
+            ERTS_PROC_LOCK_MAIN,
+            0,
+            |process, _, _| body(process),
+        )
+    }
+}
+
 impl<T: Task> RunCtx<'_, T> {
     /// Look up a process with the caller's `c_p` lock mask and lend its context.
     pub fn erts_pid2proc_opt<R>(
@@ -795,6 +851,26 @@ impl<T: Task> Process<T> {
         let result = self.change_tracee_locked(sensitive, change);
         held.unlock(ERTS_PROC_LOCKS_ALL_MINOR);
         result
+    }
+
+    /// Change a live reference's silent mark and publish the summary under the minor locks.
+    // Port of erts/emulator/beam/erl_db_util.c:3004 (matchSilent), OTP-29.1.1.
+    pub fn erts_set_trace_silent(
+        &self,
+        reference: &crate::ErtsTracerRef<
+            <T::Message as crate::SignalMessage>::Tracer,
+            <T::Message as crate::SignalMessage>::TraceSession,
+        >,
+        flag: u32,
+        silent: bool,
+    ) {
+        #[cfg(debug_assertions)]
+        assert!(self.cell.is_owned(), "written under the main lock");
+        let mut held = ProcLocksHeld::new(self);
+        held.lock(ERTS_PROC_LOCKS_ALL_MINOR);
+        reference.set_mark(flag, silent);
+        self.publish_trace_flags();
+        held.unlock(ERTS_PROC_LOCKS_ALL_MINOR);
     }
 }
 

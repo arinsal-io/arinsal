@@ -2860,7 +2860,8 @@ pub(crate) fn system_monitor_get(process: &mut Process, session: Term) -> Result
     let state = if session == Term::atom(arinsal_term::atoms::LEGACY) {
         runtime.system_monitor.lock().unwrap().clone()
     } else {
-        let key = crate::natives::proc::trace_session_id(process, session).ok_or_else(badarg)?;
+        let key =
+            crate::natives::erl_bif_trace::trace_session_id(process, session).ok_or_else(badarg)?;
         runtime
             .session_monitors
             .lock()
@@ -2998,7 +2999,7 @@ pub(crate) fn system_monitor_set(process: &mut Process, args: &[Term]) -> Result
     let key = if args[0] == Term::atom(arinsal_term::atoms::LEGACY) {
         None
     } else {
-        Some(crate::natives::proc::trace_session_id(process, args[0]).ok_or_else(badarg)?)
+        Some(crate::natives::erl_bif_trace::trace_session_id(process, args[0]).ok_or_else(badarg)?)
     };
     // `ERTS_TRACER_IS_NIL(session->tracer)` selects the old erlang:system_monitor API.
     let session_tracer = match key {

@@ -487,31 +487,24 @@ fn debug_bp_finisher(_ignored: *mut ()) {
         let stage = inner.stage;
         inner.stage += 1;
         match stage {
-            0 if inner.enabled => crate::Vm {}.refresh_trace_functions(
-                &inner
-                    .runtime
-                    .expect("debug breakpoint finisher runtime")
-                    .breakpoints,
-                &inner.functions,
-                true,
-            ),
+            0 if inner.enabled => crate::trace_bp::erts_install_breakpoints(&inner.functions),
             0 => crate::trace_bp::commit_staged_runtime(
                 inner.runtime.expect("debug breakpoint finisher runtime"),
             ),
             1 if inner.enabled => crate::trace_bp::commit_staged_runtime(
                 inner.runtime.expect("debug breakpoint finisher runtime"),
             ),
-            1 => crate::Vm {}.refresh_trace_functions(
+            1 => crate::trace_bp::erts_uninstall_breakpoints(
                 &inner
                     .runtime
                     .expect("debug breakpoint finisher runtime")
                     .breakpoints,
                 &inner.functions,
-                false,
             ),
             2 => crate::trace_bp::consolidate_staged_runtime(
                 inner.runtime.expect("debug breakpoint finisher runtime"),
                 &inner.functions,
+                &[],
             ),
             3 => crate::trace_bp::free_breakpoints_runtime(
                 inner.runtime.expect("debug breakpoint finisher runtime"),
@@ -1105,32 +1098,7 @@ fn debug_breakpoint(
     {
         return Err(badarg());
     }
-    let owned_pattern = to_owned(pattern).map_err(|_| badarg())?;
-    let O::Tuple(fields) = &owned_pattern else {
-        return Err(badarg());
-    };
-    if fields.len() != 3 {
-        return Err(badarg());
-    }
-    let Some(O::Atom(module)) = fields.first() else {
-        return Err(badarg());
-    };
-    let Some(O::Atom(function)) = fields.get(1) else {
-        return Err(badarg());
-    };
-    let arity = match fields.get(2) {
-        Some(O::Int(value)) => Some(*value),
-        Some(O::Atom(value)) if value == "_" => None,
-        _ => return Err(badarg()),
-    };
-    let mut wildcard_seen = false;
-    for wildcard in [module == "_", function == "_", arity.is_none()] {
-        if wildcard {
-            wildcard_seen = true;
-        } else if wildcard_seen {
-            return Err(badarg());
-        }
-    }
+    let (mfa, specified) = crate::trace_bp::get_bp_mfa(pattern).ok_or_else(badarg)?;
     let pid = ctx.pid();
     let runtime = process.runtime;
     if !crate::code_ix::try_seize_code_mod_permission(process) {
@@ -1140,16 +1108,7 @@ fn debug_breakpoint(
             &trap_args,
         ));
     }
-    let mut functions = match arity {
-        Some(arity) => u8::try_from(arity)
-            .ok()
-            .map(|arity| crate::natives::proc::bp_functions(module, function, Some(arity)))
-            .unwrap_or_default(),
-        None => crate::natives::proc::bp_functions(module, function, None),
-    };
-    functions.retain(|candidate| {
-        arinsal_spec::bif_lookup(&candidate.module, &candidate.function, candidate.arity).is_none()
-    });
+    let functions = crate::trace_bp::erts_bp_match_functions(&mfa, specified, true);
     let matches = functions.len();
     let enabled = enable == Term::atom(arinsal_term::atoms::TRUE);
     crate::trace_bp::stage_debug_breakpoints(process, &functions, enabled);

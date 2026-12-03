@@ -117,7 +117,7 @@ impl Process {
     ) {
         let token = if crate::seq_trace::has_token(self) {
             let to = pid.to_term().expect("local receiver has an internal pid");
-            crate::seq_trace::on_send(self, None, sender, to, value)
+            crate::seq_trace::on_send(self, to, value)
         } else {
             Term::NIL
         };
@@ -145,7 +145,7 @@ impl Process {
         arinsal_sched::erts_proc_sched_data(self, |process, esdp| {
             arinsal_sched::erts_proc_lookup(esdp, pid, |receiver| {
                 let token = if crate::seq_trace::has_token(process) {
-                    crate::seq_trace::on_send(process, None, sender, to, value)
+                    crate::seq_trace::on_send(process, to, value)
                 } else {
                     Term::NIL
                 };
@@ -178,16 +178,11 @@ impl Process {
                     // tuple, referred from `ERL_MESSAGE_FROM`, is all of the signal's data
                     // (erl_proc_sig_queue.c, erts_proc_sig_send_altact_msg).
                     let info = node.message_words().term;
-                    let mut words = node.convert_to_altact(
+                    // ERTS_SIG_Q_TYPE_HEAP_FRAG: the info tuple names the fragment now.
+                    node.convert_to_altact(
                         sigtag::make_tag(sigtag::OP_ALTACT_MSG, ty, extra),
                         info,
                     );
-                    if let Some(fragment) = words.take_heap_frag() {
-                        // ERTS_SIG_Q_TYPE_HEAP_FRAG: the info tuple names the fragment now.
-                        let _ = arinsal_term::message::into_message_buffer(fragment);
-                    }
-                    debug_assert!(words.data.as_ref().is_none_or(MessageData::is_combined));
-                    drop(words);
                     let _ = arinsal_sched::erts_proc_sig_send_signal_node(
                         esdp,
                         sender,
@@ -262,17 +257,11 @@ impl Process {
         if arinsal_term::validate::active() {
             arinsal_term::validate::check_roots_if_active(
                 &self.heap,
-                &self.inbox,
                 &[value],
                 &[],
                 "send_counted value",
             );
-            arinsal_term::validate::check_deep_if_active(
-                &self.heap,
-                &self.inbox,
-                value,
-                "send_counted value",
-            );
+            arinsal_term::validate::check_deep_if_active(&self.heap, value, "send_counted value");
         }
         // Port of erts/emulator/beam/erl_message.c (erts_send_message), OTP-29.1.1: a process
         // that sends to itself, with no sequential trace token and an on-heap message queue,

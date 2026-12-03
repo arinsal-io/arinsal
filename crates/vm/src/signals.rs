@@ -590,7 +590,6 @@ pub(crate) fn submit_sys_task(
             // Send rpc request signal without reply, and reply from the system task.
             return match crate::process::erts_proc_sig_send_rpc_request_prio(
                 process,
-                ctx,
                 target,
                 false,
                 sched_sig_sys_task,
@@ -748,42 +747,32 @@ pub(crate) fn submit_ets_free_fixation(
 /// erl_process.c:11678 (erts_sig_prio), OTP-29.1.1. The elevation is a reply-less system task
 /// at the priority; the scheduler notifies a dirty signal handler when the target executes
 /// dirty.
-fn elevate_sig_handling_prio(
+pub(crate) fn maybe_elevate_sig_handling_prio(
     process: &Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
+    esdp: &arinsal_sched::ErtsSchedulerData<Process>,
     target: Pid,
     prio: Option<Priority>,
 ) -> bool {
     let min_prio = prio.unwrap_or_else(|| crate::natives::proc::user_priority(process));
-    match ctx.process_priority(target) {
+    match arinsal_sched::erts_proc_priority(esdp, target) {
         Some(other) if sys_index(other) > sys_index(min_prio) => {}
         Some(_) => return true,
         None => return false,
     }
     let task = Pending {
-        from: ctx.pid(),
+        from: process.self_pid().expect("signal request has a sender"),
         op: RemoteOp::PrioSig { fetched: false },
     };
-    if ctx
-        .schedule_process_sys_task(target, min_prio, task, arinsal_sched::psflg::FREE)
+    if esdp
+        .erts_schedule_process_sys_task(target, min_prio, task, arinsal_sched::psflg::FREE)
         .is_ok()
     {
         // Ensure handled if dirty executing.
-        ctx.ensure_dirty_signals_handled(target, min_prio);
+        esdp.erts_ensure_dirty_proc_signals_handled(target, min_prio);
         true
     } else {
         false
     }
-}
-
-/// `maybe_elevate_sig_handling_prio(c_p, prio, to)` from outside this module.
-pub(crate) fn elevate_for_signal_request(
-    process: &Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    target: Pid,
-    prio: Option<Priority>,
-) -> bool {
-    elevate_sig_handling_prio(process, ctx, target, prio)
 }
 
 /// Run one fetched system task of priority queue `index`: a GC task may be saved or moved to
@@ -1153,7 +1142,12 @@ pub(crate) fn erts_proc_sig_send_group_leader(
     let sender = sender.expect("group leader signal has a sender");
     let op = arinsal_term::message::sigtag::OP_GROUP_LEADER;
     let failed = match ctx.signal_node(to, node, op) {
-        Ok(()) => sender.finish(elevate_sig_handling_prio(process, ctx, to, None)),
+        Ok(()) => sender.finish(maybe_elevate_sig_handling_prio(
+            process,
+            ctx.esdp(),
+            to,
+            None,
+        )),
         Err(_) => {
             drop(sender);
             true
@@ -1590,7 +1584,7 @@ pub(crate) fn is_process_alive_2(
         },
     ) {
         Ok(()) => {
-            elevate_sig_handling_prio(process, ctx, pid, None);
+            maybe_elevate_sig_handling_prio(process, ctx.esdp(), pid, None);
             Ok(Term::atom(arinsal_term::atoms::OK))
         }
         Err(error) if error.error() == arinsal_sched::Error::NoProcess => {
@@ -1662,11 +1656,7 @@ pub(crate) fn trace_delivered(
 
 // Port of erts/emulator/beam/erl_bif_trace.c:650
 // (erts_trace_cleaner_send_trace_clean_signal_1), OTP-29.1.1.
-pub(crate) fn trace_cleaner_send(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    to: Term,
-) -> Result<Term, VmError> {
+pub(crate) fn trace_cleaner_send(process: &mut Process, to: Term) -> Result<Term, VmError> {
     let runtime = process.runtime;
     let is_cleaner = runtime.reg.whereis_proc_str("erts_trace_cleaner") == process.self_pid();
     if !is_cleaner {
@@ -1677,7 +1667,6 @@ pub(crate) fn trace_cleaner_send(
     if let Some(pid) = Pid::from_term(to) {
         let sent = crate::process::erts_proc_sig_send_rpc_request(
             process,
-            ctx,
             pid,
             false,
             crate::trace::handle_trace_clean_rpc,

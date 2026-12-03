@@ -72,6 +72,7 @@ pub(crate) fn init_trap_exports() {
     erl_bif_chksum::init_trap_exports();
     erl_bif_guard::init_trap_exports();
     erl_bif_info::init_trap_exports();
+    erl_bif_trace::init_trap_exports();
     sys::alloc_info::init_trap_exports();
     erl_bif_re::init_trap_exports();
     erl_ptab::init_trap_exports();

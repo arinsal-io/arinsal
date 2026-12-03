@@ -443,15 +443,6 @@ impl PortTable {
         self.count.load(Ordering::Relaxed)
     }
 
-    /// Ids of the live ports in table order.
-    pub(crate) fn ids(&self) -> Vec<Term> {
-        let _list = self.read().unwrap();
-        self.slots
-            .iter()
-            .filter_map(|slot| slot.with(|port| port.id))
-            .collect()
-    }
-
     /// Live ports in table order (`erts_ptab_processes` scan order).
     pub(crate) fn for_each(&self, mut f: impl FnMut(&PortHandle)) {
         let Some(progress) = self.progress.get() else {
@@ -4298,21 +4289,6 @@ pub(crate) fn erts_port_command(
         signal_badsig(handle, id);
         PortOp::Badarg
     }
-}
-
-/// Send an ETF encoded trace event through the tracer port's command channel.
-// Port of erts/emulator/nifs/common/erl_tracer_nif.c:251-260 (enif_port_command), OTP-29.1.1.
-pub(crate) fn trace_command(process: &mut Process, port: Term, event: Term) -> Result<(), VmError> {
-    let caller = process.self_pid().ok_or_else(badarg)?;
-    // erl_tracer_nif.c encodes the event in its own environment, then calls enif_port_command.
-    let bytes = arinsal_external::encode_term_to_binary(event).map_err(|_| badarg())?;
-    let mut heap = VecHeap::new();
-    let encoded = TermBuilder::new(&mut heap)
-        .binary(&bytes)
-        .map_err(|_| badarg())?;
-    nif_port_command(process.runtime, port, caller, encoded)
-        .then_some(())
-        .ok_or_else(badarg)
 }
 
 pub(crate) fn port_info(

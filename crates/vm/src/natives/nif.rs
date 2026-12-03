@@ -1831,15 +1831,7 @@ pub(super) fn send_message(
         return false;
     }
     let trace_message = message;
-    let message = if msg_env.is_null() {
-        Message::copy_from(message)
-    } else {
-        Ok(Message::from_nif_env(
-            message,
-            arinsal_nif::take_message_heap(msg_env),
-        ))
-    };
-    let Ok(message) = message else {
+    let Ok(message) = prepare_send_message(sender_pid, pid, message, msg_env) else {
         return false;
     };
     if let Some(sender_pid) = sender_pid
@@ -1867,37 +1859,44 @@ pub(super) fn charge_send_copy(words: usize) {
     }
 }
 
-/// `ERL_MESSAGE_TOKEN` of a message sent from an independent `msg_env`: `am_undefined`
-/// without a calling process, otherwise `SEQ_TRACE_TOKEN(c_p)` (after its send event) copied
-/// into the message (`make_copy(msg_env, stoken)`).
-// Port of erts/emulator/beam/erl_nif.c:904-943 (enif_send: token for independent msg_env),
-// OTP-29.1.1.
-pub(super) fn message_env_seq_token(
-    sender: Pid,
+/// Build the message and its token before either delivery branch of `enif_send`.
+// Port of erts/emulator/beam/erl_nif.c:904-996 (enif_send), OTP-29.1.1.
+pub(super) fn prepare_send_message(
+    caller: Option<Pid>,
     target: Pid,
-    message: &mut crate::process::Message,
-) {
+    term: Term,
+    msg_env: *mut arinsal_nif::ErlNifEnv,
+) -> Result<Message, VmError> {
     let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
-    let Some(current) = current_nif() else {
-        message.set_token(undefined);
-        return;
-    };
-    let term = message.term();
-    let mut update = |process: &mut Process| {
-        let token = if crate::seq_trace::has_token(process) {
-            crate::seq_trace::on_send(process, None, sender, target.into(), term)
-        } else {
-            Term::NIL
-        };
-        message.copy_token(token);
-    };
-    if let Some(dirty) = current.dirty {
-        crate::raw::dirty_shadow::with_main_lock(dirty.process, update)
-    } else if let Some(process) = crate::natives::raw::current_nif_proc(current.c_p) {
-        update(process)
+    let (mut message, token) = if msg_env.is_null() {
+        (Message::copy_from(term)?, undefined)
     } else {
-        message.set_token(undefined);
-    }
+        let token = if caller.is_some()
+            && let Some(current) = current_nif()
+        {
+            let copy = |process: &mut Process| {
+                let token = if crate::seq_trace::has_token(process) {
+                    crate::seq_trace::on_send(process, target.into(), term)
+                } else {
+                    Term::NIL
+                };
+                arinsal_nif::enif_make_copy(msg_env, token)
+            };
+            if let Some(dirty) = current.dirty {
+                crate::raw::dirty_shadow::with_main_lock(dirty.process, copy)
+            } else {
+                crate::natives::raw::current_nif_proc(current.c_p).map_or(undefined, copy)
+            }
+        } else {
+            undefined
+        };
+        (
+            Message::from_nif_env(term, arinsal_nif::take_message_heap(msg_env)),
+            token,
+        )
+    };
+    message.set_token(token);
+    Ok(message)
 }
 
 // Port of erts/emulator/beam/erl_nif.c:1149 (call_whereis): the process or port a name

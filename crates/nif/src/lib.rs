@@ -329,13 +329,10 @@ pub(crate) struct ProcEnv {
     heap_frag: *mut u64,
 }
 impl ProcEnv {
+    // Port of erts/emulator/beam/erl_nif.c (enif_self), OTP-29.1.1.
     fn process_pid(&self) -> Option<Term> {
-        let word = self.proc_ref().abi.self_pid;
-        if word & 15 != 3 {
-            return None;
-        }
-        // erl_nif.c (enif_self): `c_p->common.id`, the tagged word as is.
-        Some(Term::pid_from_pixdata(word >> 4))
+        let id = term(self.proc_ref().abi.self_pid);
+        id.is_pid().then_some(id)
     }
 
     pub(crate) fn proc_mut(&mut self) -> &mut ProcessHeap {
