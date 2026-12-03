@@ -7,6 +7,7 @@ use arinsal_term::{
     Atom, LiteralArea, ProcessHeap, Term, TermBuilder, delete_module_record_definitions,
     global_atoms, put_record_definition,
 };
+use similar_asserts::assert_eq;
 
 fn atom(name: &str) -> Atom {
     global_atoms().intern(name).unwrap()
@@ -32,20 +33,8 @@ fn register(
         .builder()
         .native_record_literal(module, name, exported, &fields)
         .unwrap();
-    // The definition tuple is the head of the literal; read it back through a record built
-    // from the same layout while no definition is registered.
-    let values: Vec<(Atom, Term)> = fields
-        .iter()
-        .map(|(field, _)| (*field, Term::NIL))
-        .collect();
-    let definition = area
-        .builder()
-        .native_record(module, name, exported, &values)
-        .unwrap()
-        .record_snapshot()
-        .unwrap()
-        .definition;
-    put_record_definition(module, name, cons, definition);
+    let definition = arinsal_term::raw::Cons::try_from(cons).unwrap().head();
+    put_record_definition(module, name, cons);
     definition.tagged_word()
 }
 
@@ -89,7 +78,7 @@ fn records_reuse_the_registered_definition() {
         .native_record(module, name, true, &[(x, Term::NIL)])
         .unwrap();
     for record in [reordered, private, other] {
-        assert_ne!(definition_of(record), registered);
+        assert!(definition_of(record) != registered);
     }
 
     // A deleted module has no canonical definition.
@@ -97,5 +86,5 @@ fn records_reuse_the_registered_definition() {
     let deleted = TermBuilder::new(&mut heap)
         .native_record(module, name, true, &[(x, Term::NIL), (y, Term::NIL)])
         .unwrap();
-    assert_ne!(definition_of(deleted), registered);
+    assert!(definition_of(deleted) != registered);
 }

@@ -2,8 +2,8 @@
 //! dispatch targets every backend shares. The backend's own module environment lives in
 //! `arm` (jit/arm); the code pointers of the global code in [`crate::beam_jit_main`].
 //! Port of erts/emulator/beam/jit/asm_load.c, OTP-29.1.1.
+use crate::load::CodeHeader;
 use arinsal_term::global_atoms;
-use std::sync::Arc;
 
 // Port of erts/emulator/beam/export.c:59-72 (export_hash, export_cmp), OTP-29.1.1: exports
 // are keyed by their module and function atoms.
@@ -16,15 +16,11 @@ type Mfa = (arinsal_term::Atom, arinsal_term::Atom, u32);
 /// `Export.info`, which is always writable).
 // Port of erts/emulator/beam/beam_bp.c (erts_writable_code_ptr), OTP-29.1.1.
 pub(crate) fn write_gen_bp(ci: usize, value: usize) -> bool {
-    let tables = crate::code_ix::code_tables(crate::code_ix::erts_active_code_ix());
-    for module_id in 0..tables.modules.len() {
-        let Some(module) = tables.loaded.module_code(module_id) else {
-            continue;
-        };
-        for id in [module.curr, module.old].into_iter().flatten() {
-            if let Some(version) = crate::load::native_code_version(&tables.code_meta, id)
-                && version.contains_code(ci)
-            {
+    let ix = crate::code_ix::erts_active_code_ix();
+    for module in crate::module::modules(ix) {
+        for instance in [module.curr(), module.old()].into_iter().flatten() {
+            let version = instance.code().native();
+            if version.contains_code(ci) {
                 version.write_gen_bp(ci, value);
                 return true;
             }
@@ -38,19 +34,18 @@ pub(crate) fn existing_mfa(module: &str, function: &str, arity: u32) -> Option<M
     Some((atoms.get(module)?, atoms.get(function)?, arity))
 }
 
-/// `code_hdr->functions[index]` of the module in slot `module_id` of the active code index: the
+/// `code_hdr->functions[index]` of the loaded module: the
 /// `ErtsCodeInfo` of the function entered at its interpreted entry `target`. erts reaches a
 /// function's code through the module's loaded code header, with no cache of its own. Only a
 /// function entry enters native code; any other target (an export breakpoint stub, a label
 /// inside a function) has no native function.
 // Port of erts/emulator/beam/module.h (erl_module_instance.code_hdr) and beam_code.h
 // (BeamCodeHeader.functions), OTP-29.1.1.
-pub(crate) fn erts_code_hdr_function(module_id: usize, target: usize) -> Option<usize> {
-    let tables = crate::code_ix::code_tables(crate::code_ix::erts_active_code_ix());
-    let module = tables.modules.get(module_id)?;
+pub(crate) fn erts_code_hdr_function(code: &CodeHeader, target: usize) -> Option<usize> {
+    let module = &code.module;
     let index = module.function_by_entry(target)?;
     let (_, function, arity) = module.functions.get(index)?;
-    let ci = crate::load::native_code_version(&tables.code_meta, module_id)?.function(index)?;
+    let ci = code.native().function(index)?;
     debug_assert!(
         {
             let (_, name, found_arity) =
@@ -62,167 +57,35 @@ pub(crate) fn erts_code_hdr_function(module_id: usize, target: usize) -> Option<
     Some(ci)
 }
 
-fn native_version(
-    runtime: Option<&crate::process::Runtime>,
-    module_id: usize,
-) -> Option<Arc<CompiledVersion>> {
-    let find = |tables: &crate::load::CodeTables| {
-        crate::load::native_code_version(&tables.code_meta, module_id).cloned()
-    };
-    runtime.map_or_else(
-        || {
-            let tables = crate::code_ix::code_tables(crate::code_ix::erts_active_code_ix());
-            find(tables)
-        },
-        |runtime| runtime.code.with_active_tables(find),
-    )
-}
-
-/// Whether the selected code instance contains a source-line breakpoint site.
-// Port of erts/emulator/beam/beam_ranges.c (erts_find_next_code_for_line), OTP-29.1.1.
-pub(crate) fn native_code_has_line(
-    runtime: Option<&crate::process::Runtime>,
-    module_id: usize,
-    line: u32,
-) -> bool {
-    native_version(runtime, module_id).is_some_and(|version| version.has_line(line))
-}
-
-/// Whether the selected code instance's line site is enabled in its instructions.
-// Port of erts/emulator/beam/beam_bp.c (erts_is_line_breakpoint_code), OTP-29.1.1.
-pub(crate) fn native_line_breakpoint_enabled(
-    runtime: &crate::process::Runtime,
-    module_id: usize,
-    line: u32,
-) -> bool {
-    native_version(Some(runtime), module_id)
-        .is_some_and(|version| version.line_breakpoint_enabled(line))
-}
-
-/// Patch every site for `line` in the selected code instance.
-// Port of erts/emulator/beam/beam_bp.c:1757-1790 (erts_install_line_breakpoint /
-// erts_uninstall_line_breakpoint), OTP-29.1.1.
-pub(crate) fn patch_native_line_breakpoint(
-    runtime: Option<&crate::process::Runtime>,
-    module_id: usize,
-    line: u32,
-    enabled: bool,
-) {
-    if let Some(version) = native_version(runtime, module_id) {
-        version.set_line_breakpoint(line, enabled);
-    }
-}
-
-// Port of erts/emulator/beam/export.c:73-98 (export_init), OTP-29.1.1.
-// The entry is never freed: it lives as long as the export table, like erts' export entries.
-fn new_export_slot(
-    mfa: Mfa,
-    address: usize,
-    save_calls: usize,
-) -> &'static Arc<arinsal_term::ExportEntry> {
-    let export = Box::leak(Box::new(Arc::new(
-        arinsal_term::ExportEntry::with_addresses(mfa.0, mfa.1, mfa.2, address, save_calls),
-    )));
-    // `export_init` installs the shared lambda while the stable export object is created.
-    export.initialize_shared_lambda();
-    // Port of erts/emulator/beam/jit/beam_jit_main.cpp (install_bifs: `ep->bif_number = i`
-    // for every BIF table entry), OTP-29.1.1.
-    if let (Some(module), Some(function)) = (global_atoms().text(mfa.0), global_atoms().text(mfa.1))
-        && let Ok(arity) = u8::try_from(mfa.2)
-        && let Some(bif) = arinsal_spec::bif_lookup(module, function, arity)
-    {
-        export.set_bif_number(i32::from(bif.index));
-    }
-    export
-}
-
 #[cfg(test)]
 mod export_entry_tests {
-    use super::new_export_slot;
     use arinsal_term::global_atoms;
 
     #[test]
     fn export_object_has_its_shared_lambda_before_publication() {
         arinsal_difftest::start_test_allocators();
+        crate::beam_jit_main::beamasm_init();
         let module = global_atoms()
             .intern("export_lambda_creation_test")
             .unwrap();
         let function = global_atoms().intern("target").unwrap();
-        let export = new_export_slot((module, function, 1), 0, 0);
+        let export = crate::export::erts_export_get_or_make_stub(module, function, 1);
 
         let lambda = export.lambda.load(std::sync::atomic::Ordering::Acquire);
         assert!(lambda != 0);
     }
 }
 
-/// Hashes an export key like erts' export table.
-#[derive(Default, Clone, Copy)]
-pub(crate) struct ExportHasher;
-
-impl std::hash::BuildHasher for ExportHasher {
-    type Hasher = ExportHashState;
-    fn build_hasher(&self) -> ExportHashState {
-        ExportHashState::default()
-    }
-}
-
-/// Folds the module atom, function atom and arity of an [`Mfa`] in the order it hashes them.
-#[derive(Default)]
-pub(crate) struct ExportHashState {
-    words: [u64; 3],
-    count: usize,
-}
-
-impl ExportHashState {
-    fn push(&mut self, value: u64) {
-        if let Some(word) = self.words.get_mut(self.count) {
-            *word = value;
-        } else {
-            self.words[2] = self.words[2].rotate_left(8) ^ value;
-        }
-        self.count += 1;
-    }
-}
-
-impl std::hash::Hasher for ExportHashState {
-    // Port of erts/emulator/beam/export.c:59-64 (export_hash), OTP-29.1.1:
-    // atom_val(module) * atom_val(function) ^ arity. The product is small, so it is spread
-    // over the high bits the hash table's control bytes are taken from.
-    fn finish(&self) -> u64 {
-        (self.words[0].wrapping_mul(self.words[1]) ^ self.words[2])
-            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.push(u64::from(byte));
-        }
-    }
-    fn write_u8(&mut self, value: u8) {
-        self.push(u64::from(value));
-    }
-    fn write_u32(&mut self, value: u32) {
-        self.push(u64::from(value));
-    }
-}
-
-/// Allocates a fresh export object for the code-index export table.
-// Port of erts/emulator/beam/export.c:73-98 (export_init), OTP-29.1.1.
-pub(crate) fn new_export(mfa: Mfa) -> &'static Arc<arinsal_term::ExportEntry> {
-    let trampoline = crate::beam_jit_main::beam_export_trampoline();
-    let save_calls = crate::beam_jit_main::beam_save_calls_export();
-    new_export_slot(mfa, trampoline, save_calls)
-}
-
 /// Export descriptor returned by the native line-breakpoint prepare helper.
 // Port of erts/emulator/beam/beam_bp.c:1828-1830
 // (erts_line_breakpoint_hit__prepare_call), OTP-29.1.1.
-pub(crate) fn line_breakpoint_export(code_ix: usize) -> Option<&'static arinsal_term::ExportEntry> {
-    let mfa = (
+pub(crate) fn line_breakpoint_export() -> Option<&'static arinsal_term::ExportEntry> {
+    let mfa = crate::export::export_template((
         arinsal_term::atoms::ERTS_INTERNAL,
         arinsal_term::atoms::BREAKPOINT,
         4,
-    );
-    crate::export::find_export_entry(crate::code_ix::global(), mfa, code_ix)
+    ));
+    crate::export::find_function(&mfa, crate::code_ix::erts_active_code_ix())
 }
 
 /// `stp->bif_imports[i]->f` of every import of the module being prepared: the BIF function of
@@ -279,13 +142,12 @@ pub(crate) fn bif_export_number(module: u32, function: u32, arity: u32) -> Resul
 
 // Port of erts/emulator/beam/erl_fun.c:270-296 (erts_fun_entry_put), OTP-29.1.1.
 fn put_lambda(
-    tables: &mut crate::load::CodeTables,
     module: arinsal_term::Atom,
     uniq: [u8; 16],
     index: u32,
     lambda: &arinsal_beam::Lambda,
-) -> Arc<arinsal_term::FunEntry> {
-    tables.put_fun_entry(arinsal_term::FunEntry {
+) -> &'static arinsal_term::FunEntry {
+    crate::erl_fun::table().upsert(&arinsal_term::FunEntry {
         dispatch_target: Default::default(),
         pend_purge_address: Default::default(),
         module,

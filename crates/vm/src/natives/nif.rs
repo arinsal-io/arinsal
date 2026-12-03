@@ -5,7 +5,7 @@
 //! Dirty NIFs and dirty `enif_schedule_nif` continuations move the calling process
 //! to the dirty scheduler pools (see [`DirtyNifJob`]).
 
-use crate::code_ix::{code_tables, erts_active_code_ix};
+use crate::code_ix::erts_active_code_ix;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -18,6 +18,7 @@ use arinsal_sched::{Pid, Scheduler, SchedulerType};
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, TermKind, VecHeap, from_owned};
 
+use crate::module::ModuleInstance;
 use crate::process::Message;
 use crate::{Process, VmError};
 
@@ -62,7 +63,6 @@ pub(crate) fn invalidate_tracer_callbacks() {
 }
 
 fn tracer_callback(module_name: &str, function: &str, arity: u8) -> Option<NifBinding> {
-    let code = crate::code_ix::global().active_tables();
     let key = module_name.to_owned();
     {
         let cache = tracer_callbacks()
@@ -77,8 +77,9 @@ fn tracer_callback(module_name: &str, function: &str, arity: u8) -> Option<NifBi
     // callbacks are the `ErlNifFunc`s of the library loaded into the module's current instance
     // (`erts_nif_get_funcs(instance->nif)`), matched by name and arity.
     let mut callbacks = HashMap::new();
-    let current = code.loaded.get(module_name).copied();
-    if let Some(lib) = current.and_then(instance_nif) {
+    let current = crate::module::erts_get_module(module_name, erts_active_code_ix())
+        .and_then(crate::module::Module::curr);
+    if let Some(lib) = current.and_then(ModuleInstance::nif) {
         for (name, arity, fptr, _) in lib.library.functions() {
             if !TRACER_FUNCTIONS
                 .iter()
@@ -115,13 +116,11 @@ fn tracer_callback(module_name: &str, function: &str, arity: u8) -> Option<NifBi
 /// A NIF library bound to one module instance by `load_nif`.
 // Port of erts/emulator/beam/erl_nif.c:93-124 (struct erl_module_nif), OTP-29.1.1. The `Arc`
 // count plays `refc`: the code patched with the library's [`NifBinding`]s and the module
-// instance (its [`MODULE_NIFS`] entry) refer to the struct. `dynlib_refc` counts the module
+// instance refer to the struct. `dynlib_refc` counts the module
 // instance and every ongoing dirty call or scheduled continuation; when it reaches zero the
 // library is closed (`unload` runs), whatever still refers to the struct.
 pub(crate) struct ModuleNif {
     library: arinsal_nif::NifLibrary,
-    /// `mod` and `mi_copy`: the module instance the library is loaded into.
-    owner: usize,
     dynlib_refc: std::sync::atomic::AtomicUsize,
     /// `ERTS_MOD_NIF_FLG_LOADING` until every function is published: callers then wait for
     /// the publication, as `call_nif_early` does.
@@ -387,51 +386,26 @@ pub(crate) fn beam_jit_call_nif(
     })
 }
 
-/// Unload the NIF library bound to module instance `id`.
+/// Unload the NIF library bound to the old module instance.
 // Port of erts/emulator/beam/beam_bif_load.c:2254-2258 (purge complete) and
 // erts/emulator/beam/erl_nif.c:5334-5373 (erts_unload_nif), OTP-29.1.1: purging a code
 // instance drops its `dynlib_refc` reference; the library closes once no dirty call or
 // scheduled continuation of it is left.
-pub(crate) fn unload_instance(id: usize) {
-    let released = {
-        let mut libs = MODULE_NIFS
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let (released, kept) = std::mem::take(&mut *libs)
-            .into_iter()
-            .partition::<Vec<_>, _>(|lib| lib.owner == id);
-        *libs = kept;
-        released
-    };
-    if !released.is_empty() {
-        // Port of erts/emulator/beam/erl_nif.c:5345 (erts_unload_nif), OTP-29.1.1:
-        // clear the per-module tracer callback pointers before releasing NIF stubs or refs.
-        invalidate_tracer_callbacks();
-    }
-    for lib in released {
-        // Port of erts/emulator/beam/erl_nif.c:5352 (erts_unload_nif: release_beam_stubs),
-        // OTP-29.1.1.
-        release_beam_stubs(&lib);
-        lib.library.unload_resource_types();
-        lib.dynlib_deref();
-    }
-}
-
-/// The library loaded into module instance `id` (`erl_module_instance.nif`).
-fn instance_nif(id: usize) -> Option<Arc<ModuleNif>> {
-    MODULE_NIFS
+pub(crate) fn unload_nif(lib: Arc<ModuleNif>) {
+    HALT_LIBRARIES
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
-        .iter()
-        .find(|lib| lib.owner == id)
-        .cloned()
+        .retain(|registered| !Arc::ptr_eq(registered, &lib));
+    invalidate_tracer_callbacks();
+    release_beam_stubs(&lib);
+    lib.library.unload_resource_types();
+    lib.dynlib_deref();
 }
 
-/// Name and arity of the functions of the library loaded into module instance `id` of
-/// `scope`, in the order of its entry.
+/// Name and arity of the module instance's NIFs, in the order of its library entry.
 // Port of erts/emulator/beam/erl_nif.c:5406-5411 (erts_nif_get_funcs), OTP-29.1.1.
-pub(crate) fn instance_nif_functions(id: usize) -> Option<Vec<(String, u32)>> {
-    let lib = instance_nif(id)?;
+pub(crate) fn instance_nif_functions(instance: &ModuleInstance) -> Option<Vec<(String, u32)>> {
+    let lib = instance.nif()?;
     Some(
         lib.library
             .functions()
@@ -441,13 +415,13 @@ pub(crate) fn instance_nif_functions(id: usize) -> Option<Vec<(String, u32)>> {
     )
 }
 
-/// `erl_module_instance.nif` of every module instance with a loaded library. Only loading,
-/// purging and halting read it; a NIF call reaches its library through its [`NifBinding`].
-static MODULE_NIFS: Mutex<Vec<Arc<ModuleNif>>> = Mutex::new(Vec::new());
+/// Libraries to notify and wait for during the NIF halt protocol.
+// Port of erl_nif.c (on_halt_requests, erts_nif_wait_calls), OTP-29.1.1.
+static HALT_LIBRARIES: Mutex<Vec<Arc<ModuleNif>>> = Mutex::new(Vec::new());
 static SOCKET_REACTOR: OnceLock<Arc<NifSelectReactor>> = OnceLock::new();
 
 fn halt_libraries() -> Vec<Arc<ModuleNif>> {
-    MODULE_NIFS
+    HALT_LIBRARIES
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .clone()
@@ -1190,14 +1164,6 @@ pub(crate) fn has_tracer_nifs(module_name: &str) -> bool {
         && tracer_callback(module_name, "trace", 5).is_some()
 }
 
-/// Binds the NIF library `key` to its module instance in the active code index.
-// Port of erts/emulator/beam/erl_nif.c:4748 (load_nif: `module_p->curr.nif`), OTP-29.1.1.
-fn publish(key: &str) {
-    crate::code_ix::global().update_active(|tables| {
-        tables.loaded_nifs.insert(key.to_owned());
-    });
-}
-
 fn nif_open_error(
     process: &mut Process,
     path: &[u8],
@@ -1251,12 +1217,11 @@ fn nif_open_error(
 // Port of erts/emulator/beam/erl_nif.c:4840-4899 (erts_load_nif: resolve the stubs
 // through this_mi->code_hdr->functions), OTP-29.1.1.
 fn validate_image(
-    module_id: usize,
+    module: &arinsal_loader::Module,
     version: &crate::beamasm_integration::CompiledVersion,
     caller: &str,
     image: &arinsal_nif::NifImage,
 ) -> Result<Vec<usize>, String> {
-    let module = &code_tables(erts_active_code_ix()).modules[module_id];
     let declared = declared_nifs(module);
     let mut seen = HashSet::new();
     let mut code_infos = Vec::with_capacity(image.functions().len());
@@ -1303,14 +1268,14 @@ fn validate_image(
     Ok(code_infos)
 }
 
-/// Bind the functions of `library`, loaded for module instance `module_id`, to the code they
+/// Bind the functions of `library`, loaded for this module instance, to the code they
 /// replace and make them callable.
 // Port of erts/emulator/beam/erl_nif.c:4840-4942 (the ErtsNifBeamStub of every function, built
 // by beamasm_emit_call_nif and hashed in erts_nif_call_tab) and 4993-5011 (`this_mi->nif =
 // lib`, patch_call_nif_early under erts_nif_call_tab_lock, then the code barrier to
 // load_nif_1st_finisher), OTP-29.1.1.
 fn install_stubs(
-    module_id: usize,
+    instance: &ModuleInstance,
     library: arinsal_nif::NifLibrary,
     version: Arc<crate::beamasm_integration::CompiledVersion>,
     code_infos: &[usize],
@@ -1320,7 +1285,6 @@ fn install_stubs(
     std::hint::black_box(enif_schedule_nif as *const () as usize);
     let lib = Arc::new(ModuleNif {
         library,
-        owner: module_id,
         dynlib_refc: std::sync::atomic::AtomicUsize::new(1),
         publishing: std::sync::atomic::AtomicBool::new(true),
         scheduler,
@@ -1334,7 +1298,8 @@ fn install_stubs(
             // types the load callback opened become live and reference the library.
             lib.library
                 .commit_resource_types(&(Arc::new(ModuleRefs(Arc::clone(&lib))) as Arc<_>));
-            MODULE_NIFS
+            instance.bind_nif(Arc::clone(&lib));
+            HALT_LIBRARIES
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
                 .push(Arc::clone(&lib));
@@ -1574,15 +1539,6 @@ pub extern "C" fn erts_call_nif_early(
     stub.map_or(0, ErtsNifBeamStub::code_at)
 }
 
-/// The native code of `module_id`, when the module was compiled by BeamAsm.
-fn native_version(module_id: usize) -> Option<Arc<crate::beamasm_integration::CompiledVersion>> {
-    code_tables(erts_active_code_ix())
-        .code_meta
-        .get(module_id)
-        .and_then(|meta| meta.as_ref())
-        .and_then(|meta| meta.beamasm.clone())
-}
-
 /// `ErtsStaticNif`: a NIF library linked into the executable.
 // Port of erts/emulator/beam/erl_nif.c:5311-5331 (static_nifs_init, is_static_nif_module) and
 // the `erts_static_nif_tab` the build generates (erts/emulator/utils/make_driver_tab),
@@ -1639,7 +1595,7 @@ fn is_static_nif_module(module: &str) -> Option<&'static ErtsStaticNif> {
 
 fn load_dynamic(
     process: &mut Process,
-    ids: (usize, Option<usize>),
+    instances: (&ModuleInstance, Option<&ModuleInstance>),
     caller: &str,
     path: &[u8],
     info: Term,
@@ -1649,22 +1605,23 @@ fn load_dynamic(
         Ok(image) => image,
         Err(error) => return nif_open_error(process, path, error),
     };
-    load_image(process, ids, caller, path, image, info)
+    load_image(process, instances, caller, path, image, info)
 }
 
-/// Binds the library `image` to the module instance `caller_id`.
+/// Binds the library `image` to the calling module instance.
 // Port of erts/emulator/beam/erl_nif.c:4800-5031 (erts_load_nif after the library entry is
 // known, the same for a static and a dynamic library), OTP-29.1.1.
 fn load_image(
     process: &mut Process,
-    (caller_id, prev_id): (usize, Option<usize>),
+    (instance, previous): (&ModuleInstance, Option<&ModuleInstance>),
     caller: &str,
     path: &[u8],
     image: arinsal_nif::NifImage,
     info: Term,
 ) -> Result<Term, VmError> {
-    let version = native_version(caller_id).expect("load_nif target has native code");
-    let code_infos = match validate_image(caller_id, &version, caller, &image) {
+    let code = instance.code();
+    let version = Arc::clone(code.native());
+    let code_infos = match validate_image(&code.module, &version, caller, &image) {
         Ok(code_infos) => code_infos,
         Err(message) => return error_reason(process, "bad_lib", &message),
     };
@@ -1673,7 +1630,7 @@ fn load_image(
     // loaded. erts runs the upgrade with thread progress blocked; Arinsal does not block the
     // other schedulers.
     let pid = process.self_pid().and_then(|pid| pid.to_term());
-    let prev = prev_id.and_then(instance_nif);
+    let prev = previous.and_then(ModuleInstance::nif);
     let committed = match &prev {
         Some(prev) => image.upgrade(info, &prev.library, pid),
         None => image.commit_for(info, pid),
@@ -1687,7 +1644,7 @@ fn load_image(
         .scheduler()
         .ok()
         .map_or_else(Weak::new, Arc::downgrade);
-    install_stubs(caller_id, library, version, &code_infos, scheduler)?;
+    install_stubs(instance, library, version, &code_infos, scheduler)?;
     Ok(Term::atom(arinsal_term::atoms::OK))
 }
 
@@ -1714,58 +1671,28 @@ pub(crate) fn erts_load_nif(
     let function = crate::beam_ranges::erts_find_function_from_pc(pc)
         .ok_or_else(|| VmError::Unsupported("load_nif without a call site".into()))?;
     let function_module = crate::native_bridge::mfa_names(function).0;
-    let caller_instance = [
-        code_tables(erts_active_code_ix())
-            .loaded
-            .on_load(function_module),
-        code_tables(erts_active_code_ix())
-            .loaded
-            .get(function_module)
-            .copied(),
-        code_tables(erts_active_code_ix())
-            .loaded
-            .old(function_module),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|&id| {
-        crate::load::native_code_range(&code_tables(erts_active_code_ix()).code_meta, id)
-            .is_some_and(|(start, end)| (start..end).contains(&pc))
-    });
+    let ix = erts_active_code_ix();
+    let entry = crate::module::erts_get_module(function_module, ix)
+        .ok_or_else(|| VmError::Unsupported("load_nif caller".into()))?;
     let caller = function_module.to_owned();
-    if caller_instance.is_some()
-        && caller_instance == code_tables(erts_active_code_ix()).loaded.old(&caller)
-    {
+    let old = entry.old();
+    if old.is_some_and(|old| old.code().native().contains_code(pc)) {
         return error_reason(
             process,
             "old_code",
             &format!("Calling load_nif from old module '{caller}' not allowed"),
         );
     }
-    let caller_id = code_tables(erts_active_code_ix())
-        .loaded
-        .on_load(&caller)
-        .or_else(|| {
-            code_tables(erts_active_code_ix())
-                .loaded
-                .get(&caller)
-                .copied()
-        })
-        .or(caller_instance)
-        .ok_or_else(|| VmError::Unsupported("load_nif caller".into()))?;
     // Port of erts/emulator/beam/erl_nif.c:4758-4772 (erts_load_nif), OTP-29.1.1: `prev_mi` is
     // the old code, or for a pending on_load instance the current code when there is one.
-    let prev_id =
-        if code_tables(erts_active_code_ix()).loaded.on_load(&caller) == Some(caller_id) {
-            code_tables(erts_active_code_ix())
-                .loaded
-                .get(&caller)
-                .copied()
-                .or_else(|| code_tables(erts_active_code_ix()).loaded.old(&caller))
-        } else {
-            code_tables(erts_active_code_ix()).loaded.old(&caller)
-        }
-        .filter(|&id| id != caller_id);
+    let (instance, previous) = if let Some(pending) = entry.on_load() {
+        (pending, entry.curr().or(old))
+    } else {
+        (
+            entry.curr().expect("load_nif caller is in current code"),
+            old,
+        )
+    };
     if caller == "erlang" {
         return error_reason(
             process,
@@ -1773,10 +1700,7 @@ pub(crate) fn erts_load_nif(
             "load_nif/2 must be explicitly called from the NIF module. It cannot be called through apply/3.",
         );
     }
-    if code_tables(erts_active_code_ix())
-        .loaded_nifs
-        .contains(&crate::load::nif_key(&caller, caller_id))
-    {
+    if instance.nif().is_some() {
         return error_reason(
             process,
             "reload",
@@ -1790,24 +1714,17 @@ pub(crate) fn erts_load_nif(
             Ok(image) => image,
             Err(error) => return nif_open_error(process, &bytes, error),
         };
-        let term = load_image(process, (caller_id, prev_id), &caller, &bytes, image, info)?;
-        if term == Term::atom(arinsal_term::atoms::OK) {
-            if sne.taint {
-                crate::ddll::add_taint(&caller);
-            }
-            publish(&crate::load::nif_key(&caller, caller_id));
+        let term = load_image(process, (instance, previous), &caller, &bytes, image, info)?;
+        if term == Term::atom(arinsal_term::atoms::OK) && sne.taint {
+            crate::ddll::add_taint(&caller);
         }
         return Ok(term);
     }
-    let loaded = load_dynamic(process, (caller_id, prev_id), &caller, &bytes, info)?;
+    let loaded = load_dynamic(process, (instance, previous), &caller, &bytes, info)?;
     if loaded != Term::atom(arinsal_term::atoms::OK) {
         return Ok(loaded);
     }
     crate::ddll::add_taint(&caller);
-    if loaded == Term::atom(arinsal_term::atoms::OK) {
-        let key = crate::load::nif_key(&caller, caller_id);
-        publish(&key);
-    }
     Ok(loaded)
 }
 

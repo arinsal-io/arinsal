@@ -725,7 +725,10 @@ pub(crate) fn port_dist_entry(
     runtime: &crate::process::Runtime,
     port_id: Term,
 ) -> Option<DistEntryRef> {
-    runtime.ports.get(port_id)?.dist_entry()
+    runtime
+        .ports
+        .lookup_raw(port_id, |port| port.dist_entry())
+        .flatten()
 }
 
 /// `dep->cid == port`: `port_id` is the controller of the entry's current connection.

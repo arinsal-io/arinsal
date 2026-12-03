@@ -6,8 +6,10 @@ mod atom;
 mod bignum;
 mod bignum_div;
 mod bits;
+pub mod code_ix;
 use raw::copy;
 pub mod erl_bits;
+pub mod erl_code_staged;
 mod erl_init;
 mod erl_init_nif_atoms;
 pub mod erl_iolist;
@@ -35,7 +37,7 @@ mod process_heap;
 pub mod ptab;
 pub mod raw;
 mod record;
-mod record_table;
+pub mod record_table;
 mod rwmutex;
 pub mod stack;
 #[cfg(test)]
@@ -108,7 +110,9 @@ pub use heap::{
     release_halloc_tail, tuple2_at, tuple3_at, tuple4_at, write_heap_bitstring,
 };
 pub use identity::Identity;
-pub use index_table::{Hash, HashBucket, HashEntry, HashFunctions, HashValue};
+pub use index_table::{
+    Hash, HashBucket, HashEntry, HashFunctions, HashValue, IndexEntry, IndexSlot, IndexTable,
+};
 pub use internal_hash::{immediate_internal_hash, internal_hash, internal_salted_hash};
 pub use literal::{
     LiteralAreas, clear_copy_literal_areas, copy_literal_areas, publish_copy_literal_areas,
@@ -396,11 +400,17 @@ impl Term {
     /// Extract an atom index.
     #[inline]
     pub const fn as_atom(self) -> Option<Atom> {
-        if self.0 & 63 == 11 {
+        if self.is_atom() {
             Some(Atom((self.0 >> 6) as u32))
         } else {
             None
         }
+    }
+
+    /// Tests the immediate atom tag without decoding its index.
+    #[inline]
+    pub const fn is_atom(self) -> bool {
+        self.0 & 63 == 11
     }
     /// Extract a local pid's number and serial.
     ///

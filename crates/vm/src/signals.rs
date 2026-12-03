@@ -410,7 +410,7 @@ pub(crate) fn monitor_port(
     let registered = port_id.and_then(|id| {
         runtime
             .ports
-            .with_from(id, process.on_normal_scheduler(), |handle| {
+            .lookup(id, arinsal_drv::SFLGS_INVALID_LOOKUP, |handle| {
                 crate::port::monitor(
                     process,
                     handle,

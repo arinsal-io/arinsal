@@ -17,7 +17,6 @@ use arinsal_term::{
     hashmap_from_unsorted_array_with_random, hashmap_key_hash,
 };
 use smallvec::SmallVec;
-use std::sync::Arc;
 
 /// `ATOM_CACHE_REF` (external.h).
 const ATOM_CACHE_REF: u8 = 82;
@@ -380,7 +379,7 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
             if pid.classify() != TermKind::Pid {
                 return Err(TermError::BadArg);
             }
-            let entry = Arc::new(FunEntry {
+            let entry = FunEntry {
                 dispatch_target: Default::default(),
                 pend_purge_address: Default::default(),
                 module,
@@ -392,9 +391,9 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
                 pid,
                 dispatch: Default::default(),
                 dispatch_epoch: Default::default(),
-            });
+            };
             let fun =
-                TermBuilder::<HeapReservation<'_, H>>::init_decoded_fun(funp, entry, num_free)
+                TermBuilder::<HeapReservation<'_, H>>::init_decoded_fun(funp, &entry, num_free)
                     .map_err(map_term_build_error)?;
             objp.store(fun.word());
             for i in (0..num_free).rev() {

@@ -4,14 +4,14 @@
 //! Port of erts/emulator/beam/erl_port_task.c and erl_port_task.h, OTP-29.1.1. Process to
 //! port signals that cannot run immediately on the caller's thread are queued as tasks of
 //! the port; the port is put on its run queue and a normal scheduler runs its tasks with
-//! the port lock held (the scheduler executes [`RunPort`] entries between processes).
+//! the port lock held (the scheduler executes port entries between processes).
 
 use parking_lot::{Mutex, MutexGuard};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use crate::ports::{PortExecution, PortRunQueue, RunPort};
+use crate::ports::{PortExecution, PortRunQueue};
 
 use crate::{CALLBACK_VREDS, CONTEXT_REDS, DriverPort, REDS_EXECUTE};
 
@@ -90,7 +90,7 @@ pub enum SigOp {
 }
 
 /// `ErtsProc2PortSigCallback`: runs the operation or its abort; returns reductions.
-pub type SigCallback = Box<dyn FnOnce(SigOp) -> i32 + Send>;
+pub type SigCallback = Box<dyn FnOnce(Option<&DriverPort>, SigOp) -> i32 + Send>;
 
 /// A process to port signal to schedule (`ErtsProc2PortSigData`).
 pub struct ProcSig {
@@ -332,6 +332,8 @@ struct PortTaskQueues {
 /// `ErtsPortTaskSched` of one port.
 #[derive(Default)]
 pub(crate) struct PortSched {
+    /// `Port.sched.next`, owned by its run queue while IN_RUNQ is set.
+    pub(crate) next: crate::ports::raw::PortLink,
     flags: AtomicU32,
     /// `taskq.in`, `taskq.local`, and `prt->suspended`, under `sched.mtx`.
     queues: Mutex<PortTaskQueues>,
@@ -360,7 +362,7 @@ impl PortSched {
 // Port of erts/emulator/beam/erl_port_task.c:1576-1598 (enqueue port on run-queue),
 // OTP-29.1.1.
 fn enqueue_port(port: &DriverPort) {
-    port.host.enqueue_port(port.arc());
+    port.host.enqueue_port(port);
 }
 
 impl DriverPort {
@@ -501,7 +503,7 @@ impl DriverPort {
 
     fn abort_signal_task(&self, task: &PortTask, op: SigOp, bpq_data: bool) {
         if let Some(callback) = task.take_callback() {
-            callback(op);
+            callback(None, op);
         }
         if bpq_data {
             self.aborted_proc2port_data(task.size());
@@ -867,8 +869,9 @@ impl DriverPort {
     }
 
     /// Port of erts/emulator/beam/erl_port_task.c:1643 (erts_port_task_free_port): the
-    /// port terminated; abort its tasks unless a scheduler executing the port does that.
-    pub fn sched_free(&self) {
+    /// port terminated. Write EXIT and FREE under the port's run-queue lock, and
+    /// return whether cleanup belongs to this caller or to the port task executor.
+    pub fn sched_free(&self) -> bool {
         let flags = {
             let _inq = self.sched.queues();
             self.sched.or(PTS_FLG_EXIT)
@@ -878,13 +881,11 @@ impl DriverPort {
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                 Some((state & !(crate::SFLG_EXITING | crate::SFLG_CLOSING)) | crate::SFLG_FREE)
             });
-        if flags & (PTS_FLG_IN_RUNQ | PTS_FLG_EXEC) == 0 {
-            self.begin_port_cleanup();
-        }
+        flags & (PTS_FLG_IN_RUNQ | PTS_FLG_EXEC) == 0
     }
 
-    // Port of erts/emulator/beam/erl_port_task.c:1937 (begin_port_cleanup), OTP-29.1.1.
-    fn begin_port_cleanup(&self) {
+    /// Port of erts/emulator/beam/erl_port_task.c:1937 (begin_port_cleanup), OTP-29.1.1.
+    pub fn begin_port_cleanup(&self) {
         let mut tasks: Vec<Arc<PortTask>> = Vec::new();
         {
             let mut local = self.sched.queues();
@@ -924,6 +925,7 @@ impl DriverPort {
         if !suspended.is_empty() {
             self.host.resume_processes(self, suspended);
         }
+        self.host.release_port(self);
     }
 }
 
@@ -1141,12 +1143,14 @@ fn select_task_for_exec(port: &DriverPort) -> Option<Arc<PortTask>> {
     }
 }
 
-impl RunPort for DriverPort {
-    fn run_queue(&self) -> &PortRunQueue {
+impl DriverPort {
+    /// `prt->run_queue`, the run queue this port belongs to.
+    pub fn run_queue(&self) -> &PortRunQueue {
         &self.run_queue
     }
 
-    fn execute(&self, scheduler_id: usize) -> PortExecution {
+    /// Execute queued tasks on the normal scheduler until its reduction budget runs out.
+    pub fn execute(&self, scheduler_id: usize) -> PortExecution {
         execute(self, scheduler_id)
     }
 }
@@ -1202,7 +1206,7 @@ fn execute(port: &DriverPort, scheduler_id: usize) -> PortExecution {
             TaskKind::ProcSig { size, .. } => {
                 let reds = task
                     .take_callback()
-                    .map_or(0, |callback| callback(SigOp::Exec));
+                    .map_or(0, |callback| callback(Some(port), SigOp::Exec));
                 port.dequeued_proc2port_data(*size);
                 (reds, Some("proc_sig"))
             }

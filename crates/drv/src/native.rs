@@ -233,15 +233,14 @@ impl DriverPort {
     /// `port_sig_control`). The driver's `control` runs under this port's lock as a port
     /// task and its reply is dropped. `false` when the port takes no more signals.
     pub fn port_control_async(&self, command: u32, data: Vec<u8>) -> bool {
-        let target = self.arc();
         self.schedule_signal(crate::port_task::ProcSig {
             caller: crate::port_task::INVALID_CALLER,
             flags: 0,
             size: 0,
             deadline: None,
-            callback: Box::new(move |op| {
-                if op == crate::port_task::SigOp::Exec {
-                    let _ = target.control(command, &data, crate::port_task::INVALID_CALLER);
+            callback: Box::new(move |port, _| {
+                if let Some(port) = port {
+                    let _ = port.control(command, &data, crate::port_task::INVALID_CALLER);
                 }
                 0
             }),

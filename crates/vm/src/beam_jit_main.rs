@@ -97,7 +97,7 @@ pub(crate) fn publish(ptrs: &BeamCodePtrs) {
     BEAM_RETURN_TRACE.store(ptrs.return_trace, Ordering::Relaxed);
     BEAM_RETURN_TO_TRACE.store(ptrs.return_to_trace, Ordering::Relaxed);
     BEAM_CALL_TRACE_RETURN.store(ptrs.call_trace_return, Ordering::Relaxed);
-    crate::fun_dispatch::init(ptrs.unloaded_fun, ptrs.save_calls_fun);
+    arinsal_term::set_fun_dispatch_fragments(ptrs.unloaded_fun, ptrs.save_calls_fun);
 }
 
 /// `beam_run_process`: where a process scheduled in for the first time enters `apply/3`.

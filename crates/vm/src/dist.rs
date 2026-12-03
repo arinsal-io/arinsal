@@ -264,8 +264,8 @@ fn create_channel(
             // Port DistCtrlr: a live inet port with ERL_DRV_FLAG_SOFT_BUSY.
             let owns_tcp_port = runtime
                 .ports
-                .get(port_id)
-                .is_some_and(|handle| handle.tcp_driver_data().is_some());
+                .lookup_raw(port_id, |handle| handle.tcp_driver_data().is_some())
+                .unwrap_or(false);
             if !owns_tcp_port || entry.dist.is_some() {
                 return badarg_res;
             }
@@ -273,9 +273,9 @@ fn create_channel(
                 return suspend_nodeup(process, ctx, &mut entry, args);
             }
             // erts_prtsd_set(pp, ERTS_PRTSD_DIST_ENTRY, dep)
-            if let Some(port) = runtime.ports.get(port_id) {
+            runtime.ports.lookup_raw(port_id, |port| {
                 port.set_dist_entry(Some(dep.clone()));
-            }
+            });
             let conn_id = entry.connection_id;
             let entry_ref = entry.entry_ref;
             if !setup_connection_epiloge_rwunlock(
@@ -290,9 +290,9 @@ fn create_channel(
                 ctx.pid(),
                 busy_limit,
             )? {
-                if let Some(port) = runtime.ports.get(port_id) {
+                runtime.ports.lookup_raw(port_id, |port| {
                     port.set_dist_entry(None);
-                }
+                });
                 return badarg_res;
             }
             (
@@ -1790,9 +1790,12 @@ pub(crate) fn erts_do_net_exits_ctrl(
         };
         if let Some(task) = task
             && task.is_scheduled()
-            && let Some(drv) = runtime.ports.get(port_id).and_then(|port| port.drv_port())
         {
-            drv.abort_task(&task);
+            runtime.ports.lookup_raw(port_id, |port| {
+                if let Some(drv) = port.drv_port_state() {
+                    drv.abort_task(&task);
+                }
+            });
         }
     }
     let (cleanup, suspendees) = {
@@ -3547,13 +3550,12 @@ fn flush_port_output(runtime: &crate::process::Runtime, port_id: Term) -> Result
         return Ok(());
     };
     // Port of erts/emulator/beam/dist.c (erts_schedule_dist_command), OTP-29.1.1.
-    if !std::mem::replace(&mut state.flushing_output, true)
-        && let Some(drv) = runtime
-            .ports
-            .get(port_id)
-            .and_then(|handle| handle.drv_port())
-    {
-        drv.schedule_dist_cmd(&mut state.dist_cmd);
+    if !std::mem::replace(&mut state.flushing_output, true) {
+        runtime.ports.lookup_raw(port_id, |port| {
+            if let Some(drv) = port.drv_port_state() {
+                drv.schedule_dist_cmd(&mut state.dist_cmd);
+            }
+        });
     }
     Ok(())
 }
@@ -3591,18 +3593,24 @@ fn dist_port_commandv(
                 .expect("an I/O vector element lies inside its Binary"),
         )
     }));
-    let handle = runtime.ports.get(port_id);
-    let sock = handle.as_ref().and_then(|handle| handle.tcp_driver_data());
-    match sock.map(|sock| crate::inet_drv::dist_outputv(&sock, eiov)) {
-        Some(Ok(())) => (size, port_is_busy(handle.as_deref()), false),
-        _ => (size, false, true),
-    }
+    runtime
+        .ports
+        .lookup_raw(port_id, |port| {
+            match port
+                .tcp_driver_data()
+                .map(|sock| crate::inet_drv::dist_outputv(&sock, eiov))
+            {
+                Some(Ok(())) => (size, port_is_busy(port), false),
+                _ => (size, false, true),
+            }
+        })
+        .unwrap_or((size, false, true))
 }
 
 /// `erts_atomic32_read_nob(&prt->sched.flags) & ERTS_PTS_FLG_BUSY_PORT`.
-fn port_is_busy(handle: Option<&crate::port::PortHandle>) -> bool {
+fn port_is_busy(handle: &crate::port::PortHandle) -> bool {
     handle
-        .and_then(|handle| handle.drv_port())
+        .drv_port_state()
         .is_some_and(|port| port.sched_flags() & arinsal_drv::port_task::PTS_FLG_BUSY_PORT != 0)
 }
 
@@ -3623,7 +3631,10 @@ pub(crate) fn dist_cmd(runtime: &crate::process::Runtime, port_id: Term, initial
     let Some(dep) = node_tables::port_dist_entry(runtime, port_id) else {
         return ret(reds);
     };
-    let mut port_busy = port_is_busy(runtime.ports.get(port_id).as_deref());
+    let mut port_busy = runtime
+        .ports
+        .lookup_raw(port_id, port_is_busy)
+        .unwrap_or(false);
     let (mut oq, mut foq, flags, conn_handle) = {
         let mut entry = dep.lock();
         let exiting = entry.state == node_tables::ConnState::Exiting;

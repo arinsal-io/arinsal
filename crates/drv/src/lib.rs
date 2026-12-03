@@ -712,7 +712,9 @@ pub trait PortHost: Send + Sync {
     fn resume_processes(&self, port: &DriverPort, pids: Vec<u64>);
     /// Put the port, which has scheduled tasks now, on its run queue so a normal
     /// scheduler executes it (erl_port_task.c:1576-1598, erts_port_task_schedule).
-    fn enqueue_port(&self, port: PortRef);
+    fn enqueue_port(&self, port: &DriverPort);
+    /// Hand the port table's reference to the `release_port` thread-progress later op.
+    fn release_port(&self, port: &DriverPort);
     /// `profile_runnable_port`: the port became runnable (`active`) or inactive.
     fn profile_runnable_port(&self, _port: &DriverPort, _active: bool) {}
     /// `trace_sched_ports`: the port is scheduled in or out.
@@ -831,7 +833,7 @@ impl PortSpecificData {
 /// The allocation a [`DriverPort`] lives in. erts embeds the driver state in the one `Port`
 /// struct; here the VM's port record owns the `DriverPort` by value and implements this so
 /// the driver side can hold the whole port as a counted reference ([`PortRef`]).
-pub trait PortOwner: ports::RunPort {
+pub trait PortOwner: Send + Sync + 'static {
     /// The driver state embedded in this port.
     fn driver_port(&self) -> &DriverPort;
     /// The concrete port record, for the VM to get back to its own state.
@@ -851,11 +853,6 @@ impl PortRef {
     /// The port record behind the reference.
     pub fn owner(&self) -> &dyn PortOwner {
         &*self.0
-    }
-
-    /// The reference as a run-queue entry (`erts_port_task_schedule`).
-    pub fn into_run(self) -> Arc<dyn ports::RunPort> {
-        self.0
     }
 
     /// A reference that does not keep the port alive.
@@ -906,6 +903,11 @@ struct DrvCold {
 }
 
 impl DriverPort {
+    /// Address of the `Port` that embeds this driver state.
+    pub fn owner_ptr(&self) -> *const () {
+        self.me.0.as_ptr().cast()
+    }
+
     /// Runs `f` on the cold state, allocating it first.
     fn with_cold<R>(&self, f: impl FnOnce(&mut DrvCold) -> R) -> R {
         f(self.cold.lock().get_or_insert_with(Default::default))
@@ -1158,7 +1160,8 @@ impl DriverPort {
         self.valid_state(SFLGS_INVALID_LOOKUP)
     }
 
-    fn valid_state(&self, invalid_state: u32) -> bool {
+    /// Whether none of the caller's invalid lookup flags is set.
+    pub fn valid_state(&self, invalid_state: u32) -> bool {
         (self.state.load(Ordering::Acquire) ^ SFLG_STARTED) & invalid_state == 0
     }
 

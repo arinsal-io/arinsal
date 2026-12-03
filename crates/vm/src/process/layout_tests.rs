@@ -215,11 +215,9 @@ fn check_process_code_sees_the_function_of_a_return_trace_frame() {
     for (index, word) in words.into_iter().enumerate() {
         process.heap.stack_set(index, word);
     }
-    assert!(process.references_code(usize::MAX, |address| {
-        range.0 <= address && address < range.1
-    }));
-    assert!(!process.references_code(usize::MAX, |address| (0x8000..0x9000).contains(&address)));
-    assert!(!process.references_code(usize::MAX, |_| false));
+    assert!(process.references_code(|address| { range.0 <= address && address < range.1 }));
+    assert!(!process.references_code(|address| (0x8000..0x9000).contains(&address)));
+    assert!(!process.references_code(|_| false));
 }
 
 /// `check_process_code` drops a saved exception trace that names the module and still
@@ -247,23 +245,23 @@ fn check_process_code_clears_ftrace_that_names_the_module() {
     let mut process = Process::new(crate::boot::test_runtime());
     arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
     install(&mut process, 0x4500, 0, &[]);
-    assert!(!process.references_code(7, |address| address == 0x4500));
+    assert!(!process.references_code(|address| address == 0x4500));
     assert_eq!(process.heap.abi.exc.freason, 0);
     assert_eq!(process.heap.abi.exc.fvalue, 0);
     assert_eq!(process.heap.abi.ftrace, 0);
 
     install(&mut process, 0, 0x4600, &[]);
-    assert!(!process.references_code(7, |address| address == 0x4600));
+    assert!(!process.references_code(|address| address == 0x4600));
     assert_eq!(process.heap.abi.ftrace, 0);
 
     install(&mut process, 0, 0, &[0x4700]);
-    assert!(!process.references_code(7, |address| address == 0x4700));
+    assert!(!process.references_code(|address| address == 0x4700));
     assert_eq!(process.heap.abi.ftrace, 0);
 
     // A BIF `ErtsCodeMFA*` in `current` lives in the export table, not the purged module.
     install(&mut process, 0x4500, 0x100, &[0x4501]);
     let other = process.heap.abi.ftrace;
-    assert!(!process.references_code(7, |address| address == 0x9999));
+    assert!(!process.references_code(|address| address == 0x9999));
     assert_eq!(process.heap.abi.ftrace, other);
     assert_eq!(
         process.heap.abi.exc.freason,
@@ -274,13 +272,13 @@ fn check_process_code_clears_ftrace_that_names_the_module() {
     process.set_native_pc(Some(0x7000));
     install(&mut process, 0x4500, 0, &[]);
     let live = process.heap.abi.ftrace;
-    assert!(process.references_code(7, |address| address == 0x7000));
+    assert!(process.references_code(|address| address == 0x7000));
     assert_eq!(process.heap.abi.ftrace, live);
 
     process.set_native_pc(None);
     process.heap.abi.ftrace = 0;
     process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_ERROR;
-    assert!(!process.references_code(7, |_| false));
+    assert!(!process.references_code(|_| false));
     assert_eq!(
         process.heap.abi.exc.freason,
         arinsal_beamasm::exc::EXC_ERROR
