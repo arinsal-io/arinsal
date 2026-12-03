@@ -4049,33 +4049,6 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         Ok(Term::from_ptr(p, 2))
     }
 
-    /// Build a tuple with the key first, then its remaining elements in reverse order.
-    ///
-    /// Port of `db_copy_from_comp` in `erts/emulator/beam/erl_db_util.c`, OTP-29.1.1.
-    pub fn tuple_from_fn_key_first<E: From<TermError>>(
-        &mut self,
-        len: usize,
-        keypos: usize,
-        mut value_at: impl FnMut(usize, &mut H) -> Result<Term, E>,
-    ) -> Result<Term, E> {
-        let key_index = keypos
-            .checked_sub(1)
-            .filter(|&index| index < len)
-            .ok_or_else(|| E::from(TermError::BadArg))?;
-        if len > (1 << 24) - 1 {
-            return Err(TermError::SystemLimit.into());
-        }
-        let words = len.checked_add(1).ok_or(TermError::SystemLimit)?;
-        let heap = &mut *self.heap;
-        let start = heap.alloc_halloc(words);
-        store(start, ((len as u64) << 6) | ARITY);
-        for index in std::iter::once(key_index).chain((0..len).rev().filter(|&i| i != key_index)) {
-            let value = value_at(index, heap)?;
-            store(start.wrapping_add(index + 1), value.bits());
-        }
-        Ok(Term::from_ptr(start, 2))
-    }
-
     /// Copy a tuple and append one element in the same allocation.
     ///
     /// Port of `append_element_2`, erts/emulator/beam/bif.c:3083-3108, OTP-29.1.1.

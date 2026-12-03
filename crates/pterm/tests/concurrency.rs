@@ -76,10 +76,16 @@ fn eight_readers_and_one_hundred_thousand_updates() {
         }
         similar_asserts::assert_eq!(
             store.retired_count(),
-            100_000,
-            "retired areas stay queued until the collector selects them"
+            0,
+            "old values stay readable until thread progress"
         );
     });
+    store.reclaim_old_tables();
+    similar_asserts::assert_eq!(
+        store.retired_count(),
+        100_000,
+        "retired areas stay queued until the collector selects them"
+    );
     // The collector releases one area per pass over the processes.
     finish_unblocked_areas(&store);
     similar_asserts::assert_eq!(store.retired_count(), 0);
@@ -127,6 +133,7 @@ fn vm_test_double_copies_then_acknowledges_each_area() {
     store.put(key, old).unwrap();
     let borrowed = store.get(key).unwrap();
     store.put(key, Term::small(99).unwrap()).unwrap();
+    store.reclaim_old_tables();
     similar_asserts::assert_eq!(store.retired_count(), 1);
     similar_asserts::assert_eq!(
         store.collector_switch(),

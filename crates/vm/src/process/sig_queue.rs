@@ -385,16 +385,6 @@ impl Process {
         traced: bool,
     ) -> i32 {
         match signal {
-            arinsal_sched::Signal::TraceChangeState(shared) => {
-                // Port of erts/emulator/beam/erl_proc_sig_queue.c:8524-8565
-                // (handle_trace_change_state), OTP-29.1.1.
-                let change = shared
-                    .0
-                    .downcast_ref::<crate::trace::LinkedTraceChange>()
-                    .expect("trace-change signal carries its trace state");
-                crate::trace::apply_linked_trace_change(self, ctx, ctx.pid(), change);
-                0
-            }
             // Port of erts/emulator/beam/erl_proc_sig_queue.c:6636-6646 (ERTS_SIG_Q_OP_LINK) for a
             // link whose origin is a port.
             arinsal_sched::Signal::PortLink(id) => {
@@ -442,7 +432,7 @@ impl Process {
                 )
             }
             arinsal_sched::Signal::MonitorDownHalf { half, .. } => {
-                self.handle_monitor_down_half(ctx, next, half, traced)
+                self.handle_monitor_down_half(next, half, traced)
             }
             arinsal_sched::Signal::ProcessInfo(request) => {
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c:6794
@@ -541,8 +531,8 @@ impl Process {
             arinsal_sched::Signal::DistSpawnReply(shared, token) => {
                 self.handle_dist_spawn_reply(ctx, &shared, token, next, traced) - 1
             }
-            arinsal_sched::Signal::Link => {
-                unreachable!("a local link signal is its ErtsLink node, handled by its tag")
+            arinsal_sched::Signal::Link | arinsal_sched::Signal::TraceChangeState(_) => {
+                unreachable!("local links and tracer changes are handled from their signal nodes")
             }
             arinsal_sched::Signal::LiteralAreaCopy(_)
             | arinsal_sched::Signal::MoveMsgqOffHeap(_) => {
@@ -680,10 +670,11 @@ impl Process {
         runtime: &'static Runtime,
         psd: &std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
         fcalls: &mut i32,
-        sender: Pid,
+        c_p: &crate::erl_process::Process<Process>,
         from: Term,
         operation: crate::monitor_link::UnlinkOp,
     ) {
+        let sender = c_p.pid();
         if from.is_pid() {
             let ack = operation.into_ack_signal::<
                 crate::proc_create::MonitorInfo,
@@ -693,7 +684,7 @@ impl Process {
             arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
                 let _ = arinsal_sched::erts_proc_sig_send_signal_node(
                     esdp,
-                    sender,
+                    c_p,
                     Pid::from_internal(from),
                     ack,
                     sigtag::OP_UNLINK_ACK,
@@ -951,13 +942,6 @@ pub(crate) enum RpcArg {
     TraceInfo(crate::natives::erl_bif_trace::ErtsTraceInfoProcReq),
 }
 
-/// The `func` and `arg` of an `ErtsProcSigRPC`, carried by [`arinsal_sched::RpcRequest::call`].
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:213 (ErtsProcSigRPC), OTP-29.1.1.
-pub(crate) struct ProcSigRpc {
-    func: RpcFunc,
-    arg: Mutex<Option<RpcArg>>,
-}
-
 /// Send `func(arg)` to run in process `to`. With `reply` the result is the reference the caller
 /// receives `{Ref, Result}` on, else `ok`; `None` (`THE_NON_VALUE`) when `to` is gone.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:3368 (erts_proc_sig_send_rpc_request,
@@ -986,36 +970,35 @@ pub(crate) fn erts_proc_sig_send_rpc_request_prio(
     arg: &mut Option<RpcArg>,
     prio: Option<arinsal_sched::Priority>,
 ) -> Result<Option<Term>, VmError> {
-    let (id, res) = if reply {
+    let from = c_p.self_pid().expect("RPC sender is the current process");
+    let requester = if reply { from.into() } else { Term::NIL };
+    let mut rpc = raw::ProcSigRpc::new(requester, func, arg.take());
+    let res = if reply {
         let id = c_p.next_ref();
         let res = crate::signals::reference(c_p, id);
+        rpc.set_reference(res);
         crate::port::set_save_end(c_p);
-        (Some(id), res)
+        res
     } else {
-        (None, Term::atom(arinsal_term::atoms::OK))
+        Term::atom(arinsal_term::atoms::OK)
     };
-    let rpc = Arc::new(ProcSigRpc {
-        func,
-        arg: Mutex::new(arg.take()),
-    });
-    let call = arinsal_sched::SharedPayload(rpc.clone());
-    let from = c_p.self_pid().expect("RPC sender is the current process");
-    let signal = arinsal_sched::Signal::Rpc(Box::new(arinsal_sched::RpcRequest {
-        requester: from,
-        id,
-        call,
-    }));
+    let signal = Signal::Rpc(rpc);
     let sent = arinsal_sched::erts_proc_sched_data_ref(c_p, |esdp| {
-        arinsal_sched::erts_proc_sig_send_signal(esdp, from, to, signal).inspect(|_| {
-            crate::signals::maybe_elevate_sig_handling_prio(c_p, esdp, to, prio);
-        })
+        let caller = c_p.signal_probe().expect("RPC sender holds MAIN");
+        arinsal_sched::erts_proc_sig_send_signal(esdp, caller.process::<Process>(), to, signal)
+            .inspect(|_| {
+                crate::signals::maybe_elevate_sig_handling_prio(c_p, esdp, to, prio);
+            })
     })
     .expect("RPC sender has scheduler data");
     match sent {
         Ok(()) => Ok(Some(res)),
         Err(error) if error.error() == arinsal_sched::Error::NoProcess => {
-            drop(error);
-            *arg = rpc.arg.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let (_, Signal::Rpc(mut rpc)) = error.into_parts() else {
+                unreachable!("rejected RPC send returns its RPC block");
+            };
+            *arg = rpc.take_arg();
+            drop(rpc);
             if reply {
                 c_p.msgq_set_save_first();
             }
@@ -1034,50 +1017,51 @@ impl Process {
     pub(crate) fn handle_rpc(
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
-        rpc: arinsal_sched::RpcRequest,
+        mut rpc: raw::ProcSigRpc,
         cnt: i32,
         limit: i32,
         yield_: &mut bool,
     ) -> i32 {
-        let arinsal_sched::RpcRequest {
-            requester,
-            id,
-            call,
-        } = rpc;
-        let call = call
-            .0
-            .downcast_ref::<ProcSigRpc>()
-            .expect("rpc signal carries ProcSigRpc");
-        let arg = call.arg.lock().unwrap_or_else(|e| e.into_inner()).take();
         let mut reds = (limit - cnt) / SIG_REDS_CNT_FACTOR;
         if reds <= 0 {
             reds = 1;
         }
         let mut bp = None;
-        let res = (call.func)(self, ctx, arg, Some(&mut reds), Some(&mut bp));
+        let res = rpc.run(self, ctx, &mut reds, &mut bp);
         if reds < 0 {
             // Force yield...
             *yield_ = true;
             reds = -reds;
         }
         let out_cnt = reds * SIG_REDS_CNT_FACTOR;
-        if let Some(id) = id {
+        if let Some(requester) = rpc.requester() {
             let esdp = ctx.esdp();
             let from = ctx.pid();
             arinsal_sched::erts_proc_lookup(esdp, requester, |rp| {
                 let mut node = Message::alloc_message_fragment(from.into(), 6, true, |heap| {
-                    let reference =
-                        Term::local_ref(heap, arinsal_sched::unique::ordinary_ref_words(id));
-                    TermBuilder::new(heap).tuple2(reference, res)
+                    rpc.reply(heap, res)
                 });
-                if let Some(bp) = bp {
+                if let Some(bp) = bp.take() {
                     node.heap_fragment()
                         .expect("combined RPC reply")
                         .attach_message_buffer(bp.into_fragment());
                 }
-                let _ = arinsal_sched::erts_queue_proc_message(esdp, rp.proc_ref(), node);
+                let locks = if requester == from {
+                    arinsal_sched::ERTS_PROC_LOCK_MAIN
+                } else {
+                    0
+                };
+                let _ = arinsal_sched::erts_queue_proc_message(
+                    esdp,
+                    ctx.tracee(),
+                    rp.proc_ref(),
+                    locks,
+                    node,
+                );
             });
         }
+        drop(bp);
+        drop(rpc);
         out_cnt
     }
 }

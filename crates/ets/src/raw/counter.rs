@@ -1,12 +1,11 @@
 // Port of erts/emulator/beam/erl_db.c (do_update_counter), OTP-29.1.1.
 
 use crate::{
-    DbTerm, DbUpdateTuple, EtsError, Prefix, TableOptions, db_add_counter, db_update_tuple,
-    integer_is_negative,
+    DbTerm, DbUpdateHandle, EtsError, Prefix, TableOptions, db_add_counter, integer_is_negative,
 };
 use arinsal_arith::big;
 use arinsal_term::raw::{Cons, Tuple};
-use arinsal_term::{HeapAlloc, HeapReservation, Term, TermBuilder, copy_term};
+use arinsal_term::{HeapAlloc, HeapReservation, Term, TermBuilder};
 use std::cmp::Ordering;
 
 /// The operation list after the first `do_update_counter` pass validated its cells and tuples.
@@ -17,7 +16,7 @@ struct CounterOps {
 }
 
 struct CounterOp {
-    index: usize,
+    position: usize,
     increment: Term,
     threshold: Option<(Term, Term)>,
 }
@@ -53,7 +52,7 @@ impl CounterOps {
             if position < 1 || position as usize > arity {
                 return Err(EtsError::BadArgCause("position"));
             }
-            heap_words += counter_integer_words(read(position as usize - 1)?)?;
+            heap_words += counter_integer_words(read(position as usize)?)?;
             count += 1;
             iter = cell.tail();
         }
@@ -70,28 +69,18 @@ impl CounterOps {
 // (db_do_read_element, db_do_update_element, db_finalize_resize), OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn update_counter_record<P: Prefix, H: HeapAlloc>(
-    (object, expanded): (&mut DbTerm<P>, &mut Option<DbUpdateTuple>),
+    (object, handle): (&mut DbTerm<P>, &mut DbUpdateHandle),
     options: &TableOptions,
     operations: Term,
     return_list: bool,
     heap: &mut H,
 ) -> Result<Term, EtsError> {
-    let tuple = object.tpl_ptr();
-    debug_assert_eq!(object.term().tagged_word() & !7, tuple as u64);
-    // SAFETY: a table record's allocation starts its term payload with the tuple header.
-    let arity = (unsafe { tuple.read() } >> 6) as usize;
     let operations = CounterOps::verify(
         operations,
         options.keypos,
-        arity,
+        object.arity(),
         #[inline(always)]
-        |index| {
-            if options.compressed {
-                return compressed_counter_field(object, expanded, index);
-            }
-            // SAFETY: verify checked this position against the tuple header before the read.
-            Ok(unsafe { Term::from_raw_bits(tuple.add(index + 1).read()) })
-        },
+        |position| handle.read_element(object, options, position),
     )?;
 
     let result = {
@@ -105,13 +94,9 @@ pub(crate) fn update_counter_record<P: Prefix, H: HeapAlloc>(
         };
         let mut result = Term::NIL;
         for operation in operations {
-            let index = operation.index;
+            let position = operation.position;
             let increment = operation.increment;
-            let old = match &*expanded {
-                Some((_, fields)) => fields[index],
-                // SAFETY: the same verified position is in the held, still-live tuple.
-                None => unsafe { Term::from_raw_bits(tuple.add(index + 1).read()) },
-            };
+            let old = handle.read_element(object, options, position)?;
             result = db_add_counter(old, increment, &mut result_heap)?;
             if let Some((threshold, reset)) = operation.threshold {
                 let order = big::compare(result, threshold).expect("verified integer operands");
@@ -121,35 +106,10 @@ pub(crate) fn update_counter_record<P: Prefix, H: HeapAlloc>(
                     Ordering::Greater
                 };
                 if order == limit {
-                    result = copy_term(reset, &mut result_heap)?;
+                    result = reset;
                 }
             }
-
-            if let Some((_, fields)) = expanded {
-                fields[index] = result;
-            } else if old.word() & result.word() & 3 == 3 {
-                // SAFETY: the verified field belongs to the exclusively held tuple. Both
-                // values are immediate, so the write leaves the row's size and roots intact.
-                unsafe { tuple.add(index + 1).write(result.tagged_word()) };
-            } else if !options.compressed
-                && let Some(digits) = old.bignum_digit_count()
-                && result.bignum_digit_count() == Some(digits)
-            {
-                // Port of erl_db_util.c (db_do_update_element), OTP-29.1.1.
-                // SAFETY: the bignums have the same header-plus-digits width. The old one
-                // belongs to the exclusively held row and the new one to the result heap.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        result.raw_ptr(),
-                        old.raw_ptr().cast_mut(),
-                        digits + 1,
-                    )
-                };
-            } else {
-                let (scratch, mut fields) = db_update_tuple(object)?;
-                fields[index] = result;
-                *expanded = Some((scratch, fields));
-            }
+            handle.update_element(object, options, position, result)?;
 
             if let Some(results) = &mut results {
                 results.append(result)?;
@@ -165,29 +125,6 @@ pub(crate) fn update_counter_record<P: Prefix, H: HeapAlloc>(
         result
     };
     Ok(result)
-}
-
-/// `db_do_read_element` of a compressed record: the first compressed field expands the row.
-// Port of erts/emulator/beam/erl_db_util.c (db_do_read_element), OTP-29.1.1.
-#[cold]
-fn compressed_counter_field<P: Prefix>(
-    object: &mut DbTerm<P>,
-    expanded: &mut Option<DbUpdateTuple>,
-    index: usize,
-) -> Result<Term, EtsError> {
-    if expanded.is_none()
-        && object
-            .compressed_elements()
-            .get(index)
-            .is_some_and(Option::is_some)
-    {
-        *expanded = Some(db_update_tuple(object)?);
-    }
-    Ok(match expanded {
-        Some((_, fields)) => fields[index],
-        // SAFETY: verify checked this position against the record's tuple header.
-        None => unsafe { Term::from_raw_bits(object.tpl_ptr().add(index + 1).read()) },
-    })
 }
 
 fn counter_integer_words(term: Term) -> Result<usize, EtsError> {
@@ -223,7 +160,7 @@ impl Iterator for CounterOps {
                 )
             });
             Some(CounterOp {
-                index: position as usize - 1,
+                position: position as usize,
                 increment,
                 threshold,
             })

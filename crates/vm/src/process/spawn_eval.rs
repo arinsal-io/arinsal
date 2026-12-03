@@ -448,8 +448,7 @@ impl Runtime {
             gc_defaults: crate::natives::sys::GcDefaults::boot(),
             persistent_terms: arinsal_pterm::init_global_store(schedulers),
             persistent_term_later_op: arinsal_sched::ErtsThrPrgrLaterOp::new(),
-            persistent_term_resume_pid: AtomicU64::new(0),
-            persistent_term_resume_owner: AtomicU64::new(0),
+            persistent_term_permission: Default::default(),
         }))
     }
 

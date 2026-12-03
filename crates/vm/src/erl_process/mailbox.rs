@@ -745,8 +745,9 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
             .flatten()
     }
 
-    /// Publish an already linked message chain, with MSGQ optionally held by `enif_send`.
-    // Port of erts/emulator/beam/erl_message.c:372 (queue_messages), OTP-29.1.1.
+    /// Publish an already linked run, with MSGQ optionally held by `enif_send`.
+    // Port of erts/emulator/beam/erl_message.c:372 (queue_messages) and
+    // erl_proc_sig_queue.c:1192-1240 (proc_queue_signal), OTP-29.1.1.
     pub(crate) fn queue_messages(
         &self,
         progress: &Progress,
@@ -774,7 +775,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         }
         let mut queue = msgq.unwrap_or_else(|| self.lock_msgq());
         let state = self.state().load(Ordering::Relaxed);
-        if state & (psflg::EXITING | psflg::FREE) != 0 {
+        if state & psflg::FREE != 0 || (num_msgs != 0 && state & psflg::EXITING != 0) {
             return None;
         }
         self.maybe_install_buffers_locked(state);

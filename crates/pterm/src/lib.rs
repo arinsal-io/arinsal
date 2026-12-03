@@ -5,19 +5,22 @@
 //! process a copy request and, once every process answered, switches to the next area, which
 //! releases the previous one. As in erts, no process is registered with the store: the
 //! collector walks the process table.
+// Port of erts/emulator/beam/erl_bif_persistent.c and beam_bif_load.c, OTP-29.1.1.
+mod raw;
+
 #[cfg(test)]
 use arinsal_term_test_symbols as _;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::task::Poll;
 
 #[cfg(test)]
 use arinsal_term::TermBuilder;
-use arinsal_term::{
-    HeapAlloc, LiteralArea, Term, TermError, VecHeap, copy_term, exact_eq, internal_hash,
-    size_object,
-};
+use arinsal_term::{HeapAlloc, Term, TermError, VecHeap, copy_term, exact_eq, internal_hash};
+pub use raw::{Bucket, TableRef};
+use raw::{CopyTableCtx, CopyType, DeleteOp, DeleteQueue, FastUpdate, HashTable, Stored, Table};
 
 static GLOBAL: OnceLock<Store> = OnceLock::new();
 
@@ -38,146 +41,23 @@ pub fn init_global_store(schedulers: usize) -> &'static Store {
     store
 }
 
-/// A stable table view held across a yielding `persistent_term:get/0` call.
-pub struct Snapshot {
-    allocated: usize,
-    num_entries: usize,
-    term: Arc<Vec<Arc<BucketChunk>>>,
-}
-
-impl Snapshot {
-    /// Number of key/value pairs in the captured table.
-    pub fn len(&self) -> usize {
-        self.num_entries
-    }
-
-    /// Whether the captured table was empty.
-    pub fn is_empty(&self) -> bool {
-        self.num_entries == 0
-    }
-
-    /// Find the next occupied bucket from a persistent hash-table cursor.
-    pub fn entry_from(&self, cursor: usize) -> Option<(usize, (Term, Term))> {
-        (cursor..self.allocated).find_map(|index| {
-            self.term[index / BUCKET_CHUNK_SIZE][index % BUCKET_CHUNK_SIZE]
-                .as_ref()
-                .map(|item| (index + 1, (item.key, item.value)))
-        })
-    }
-}
-
-struct Stored {
-    area: LiteralArea,
-    key: Term,
-    value: Term,
-}
-#[allow(dead_code)]
-fn assert_stored_send_sync() {
-    fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<Stored>();
-}
-
-fn deref_table<'a>(ptr: *const Table) -> &'a Table {
-    assert!(
-        !ptr.is_null(),
-        "persistent-term tables are installed before any load"
-    );
-    // SAFETY: Store::new and publish store a non-null Box with Release.
-    // The table is not freed until reclaim_old_tables (after thread progress)
-    // or Drop. Callers do not hold this reference across that reclaim.
-    // Acquire loads synchronize with that publication.
-    unsafe { &*ptr }
-}
-
 // Port of erts/emulator/beam/erl_bif_persistent.c:42 (Parameters for the hash table), OTP-29.1.1
 const INITIAL_SIZE: usize = 8;
 const LOAD_FACTOR: usize = 50;
-const BUCKET_CHUNK_SIZE: usize = 256;
-
-type BucketChunk = Vec<Option<Arc<Stored>>>;
-
-#[derive(Clone)]
-struct Table {
-    allocated: usize,
-    num_entries: usize,
-    // Port of erts/emulator/beam/erl_bif_persistent.c:58 (hash_table), OTP-29.1.1
-    term: Arc<Vec<Arc<BucketChunk>>>,
-}
-
-impl Table {
-    fn bytes(&self) -> usize {
-        // Size of the ERTS hash table including its inline term array.
-        96 + (self.allocated - 1) * 8
-    }
-
-    fn new() -> Self {
-        // Port of erts/emulator/beam/erl_bif_persistent.c:786 (create_initial_table), OTP-29.1.1
-        Self {
-            allocated: INITIAL_SIZE,
-            num_entries: 0,
-            term: Self::empty_buckets(INITIAL_SIZE),
-        }
-    }
-
-    fn empty_buckets(allocated: usize) -> Arc<Vec<Arc<BucketChunk>>> {
-        let chunks = allocated.div_ceil(BUCKET_CHUNK_SIZE);
-        Arc::new(
-            (0..chunks)
-                .map(|chunk| {
-                    let len = (allocated - chunk * BUCKET_CHUNK_SIZE).min(BUCKET_CHUNK_SIZE);
-                    Arc::new(vec![None; len])
-                })
-                .collect(),
-        )
-    }
-
-    fn bucket(&self, index: usize) -> &Option<Arc<Stored>> {
-        &self.term[index / BUCKET_CHUNK_SIZE][index % BUCKET_CHUNK_SIZE]
-    }
-
-    fn bucket_mut(&mut self, index: usize) -> &mut Option<Arc<Stored>> {
-        let chunks = Arc::make_mut(&mut self.term);
-        Arc::make_mut(&mut chunks[index / BUCKET_CHUNK_SIZE])
-            .get_mut(index % BUCKET_CHUNK_SIZE)
-            .expect("bucket index is within the allocated table")
-    }
-
-    fn entries(&self) -> impl Iterator<Item = (usize, &Arc<Stored>)> {
-        self.term
-            .iter()
-            .flat_map(|chunk| chunk.iter())
-            .enumerate()
-            .filter_map(|(index, item)| item.as_ref().map(|item| (index, item)))
+impl TableRef {
+    fn entries(self) -> impl Iterator<Item = (usize, Bucket)> {
+        (0..self.allocated()).filter_map(move |index| self.bucket(index).map(|item| (index, item)))
     }
 
     // Port of erts/emulator/beam/erl_bif_persistent.c:46 (MUST_GROW), OTP-29.1.1
-    fn must_grow(&self) -> bool {
-        100 * self.num_entries >= LOAD_FACTOR * self.allocated
+    fn must_grow(self) -> bool {
+        100 * self.len() >= LOAD_FACTOR * self.allocated()
     }
 
     // Port of erts/emulator/beam/erl_bif_persistent.c:47 (MUST_SHRINK), OTP-29.1.1
     // Port of erts/emulator/beam/erl_bif_persistent.c:47 (MUST_SHRINK), OTP-29.1.1
-    fn must_shrink(&self) -> bool {
-        200 * self.num_entries <= LOAD_FACTOR * self.allocated && self.allocated > INITIAL_SIZE
-    }
-
-    // Port of erts/emulator/beam/erl_bif_persistent.c:1005 (lookup), OTP-29.1.1
-    fn lookup(&self, key: Term, hash: u64) -> usize {
-        let mask = self.allocated - 1;
-        let mut idx = hash as usize;
-        loop {
-            let i = idx & mask;
-            let bucket = self.bucket(i);
-            match bucket {
-                None => return i,
-                Some(stored) => {
-                    if exact_eq(stored.key, key) {
-                        return i;
-                    }
-                }
-            }
-            idx = idx.wrapping_add(1);
-        }
+    fn must_shrink(self) -> bool {
+        200 * self.len() <= LOAD_FACTOR * self.allocated() && self.allocated() > INITIAL_SIZE
     }
 }
 
@@ -185,6 +65,144 @@ impl Table {
 #[inline]
 fn lookup_hash(term: Term) -> u64 {
     internal_hash(term)
+}
+
+/// The per-call iteration allowance in `TRAPPING_COPY_TABLE`.
+// Port of erts/emulator/beam/erl_bif_persistent.c (TRAPPING_COPY_TABLE), OTP-29.1.1.
+pub struct CopyBudget {
+    max_iterations: usize,
+    iterations_done: usize,
+}
+
+impl CopyBudget {
+    const ITERATIONS_PER_RED: usize = 32;
+
+    /// Convert the running process's available reductions to bucket iterations.
+    pub fn from_reds(reds: usize) -> Self {
+        Self {
+            max_iterations: reds * Self::ITERATIONS_PER_RED,
+            iterations_done: 0,
+        }
+    }
+
+    /// Reductions used by the copies in this call.
+    pub fn reductions(&self) -> usize {
+        self.iterations_done / Self::ITERATIONS_PER_RED
+    }
+
+    fn copy_table(&mut self, context: &mut CopyTableCtx) -> Option<Table> {
+        let table = context.copy_table(self.max_iterations.max(1));
+        self.iterations_done += context.total_iterations_done;
+        table
+    }
+}
+
+/// One call to `put_common`, including the state needed to resume a growing table.
+// Port of erts/emulator/beam/erl_bif_persistent.c (ErtsPersistentTermPutCommonContext), OTP-29.1.1.
+pub struct PutContext {
+    hash_table: TableRef,
+    key: Term,
+    term: Term,
+    entry_index: usize,
+    copy: Option<CopyTableCtx>,
+}
+
+/// An existing unequal value rejected by `put_new/2`.
+pub struct PutNewConflict;
+
+impl PutContext {
+    /// Continue the copy and prepare the literal for publication.
+    // Port of erts/emulator/beam/erl_bif_persistent.c (put_common), OTP-29.1.1.
+    pub fn step(&mut self, budget: &mut CopyBudget) -> Poll<Result<TableUpdate, TermError>> {
+        let mut next = None;
+        if let Some(copy) = &mut self.copy {
+            let Some(table) = budget.copy_table(copy) else {
+                return Poll::Pending;
+            };
+            self.hash_table = table.as_ref();
+            self.entry_index = self.hash_table.lookup(self.key).0;
+            next = Some(table);
+        }
+        let entry = Stored::copy_tuple(self.key, self.term)?;
+
+        if let Some(table) = next {
+            self.hash_table.add_entry();
+            self.hash_table.install(self.entry_index, entry);
+            Poll::Ready(Ok(TableUpdate::copied(table)))
+        } else {
+            if self.hash_table.bucket(self.entry_index).is_none() {
+                self.hash_table.add_entry();
+            }
+            Poll::Ready(Ok(TableUpdate::fast(self.entry_index, Some(entry))))
+        }
+    }
+}
+
+/// One call to `persistent_term_erase_1`, including its temporary table and final rehash.
+// Port of erts/emulator/beam/erl_bif_persistent.c (ErtsPersistentTermErase1Context), OTP-29.1.1.
+pub struct EraseContext {
+    old_table: TableRef,
+    entry_index: usize,
+    must_shrink: bool,
+    tmp_table: Option<Table>,
+    copy: Option<CopyTableCtx>,
+}
+
+impl EraseContext {
+    /// Finish the exact temporary copy, then rehash the remaining entries.
+    // Port of erts/emulator/beam/erl_bif_persistent.c (persistent_term_erase_1), OTP-29.1.1.
+    pub fn step(&mut self, budget: &mut CopyBudget) -> Poll<TableUpdate> {
+        let Some(copy) = &mut self.copy else {
+            self.old_table.remove_entry();
+            return Poll::Ready(TableUpdate::fast(self.entry_index, None));
+        };
+        if self.tmp_table.is_none() {
+            let Some(tmp_table) = budget.copy_table(copy) else {
+                return Poll::Pending;
+            };
+            let tmp = tmp_table.as_ref();
+            tmp.clear_bucket(self.entry_index);
+            tmp.remove_entry();
+            let new_size = if self.must_shrink {
+                tmp.allocated() / 2
+            } else {
+                tmp.allocated()
+            };
+            *copy = CopyTableCtx::new(tmp, new_size, CopyType::Rehash);
+            self.tmp_table = Some(tmp_table);
+        }
+        let Some(new_table) = budget.copy_table(copy) else {
+            return Poll::Pending;
+        };
+        drop(self.tmp_table.take());
+        self.old_table.mark_for_deletion(self.entry_index, 1);
+        Poll::Ready(TableUpdate::copied(new_table))
+    }
+}
+
+/// Table or bucket staged for `table_updater`.
+pub struct TableUpdate {
+    new_table: Option<Table>,
+    fast_update_index: usize,
+    fast_update_term: Option<Stored>,
+}
+
+impl TableUpdate {
+    fn fast(index: usize, term: Option<Stored>) -> Self {
+        Self {
+            new_table: None,
+            fast_update_index: index,
+            fast_update_term: term,
+        }
+    }
+
+    fn copied(new_table: Table) -> Self {
+        Self {
+            new_table: Some(new_table),
+            fast_update_index: 0,
+            fast_update_term: None,
+        }
+    }
 }
 
 struct Pending {
@@ -198,7 +216,7 @@ enum RetiredStorage {
 impl RetiredStorage {
     fn pointer_ranges(&self) -> Vec<(usize, usize)> {
         match self {
-            Self::Persistent(stored) => stored.area.pointer_ranges(),
+            Self::Persistent(stored) => stored.pointer_ranges(),
             Self::Module(area) => area.pointer_ranges(),
         }
     }
@@ -269,9 +287,9 @@ struct ActiveArea {
 /// `erts_schedule_thr_prgr_later_op`. Term pointers returned by reads stay
 /// valid through the VM protocol described in this module.
 pub struct Store {
-    table: AtomicPtr<Table>,
-    /// Tables replaced by `publish`, freed by [`Store::reclaim_old_tables`].
-    old_tables: Mutex<Vec<usize>>,
+    table: AtomicPtr<HashTable>,
+    fast_update: FastUpdate,
+    delete_queue: DeleteQueue,
     writer: Mutex<Writer>,
     /// `release_literal_areas.bc`: one aligned counter pair per normal scheduler.
     block_counters: Box<[AlignedReleaseLiteralAreaBlockCounters]>,
@@ -287,10 +305,6 @@ pub struct Store {
     retired_generation: AtomicU64,
     /// Areas whose last waiter has acknowledged them.
     freed: AtomicU64,
-    /// Published table updates; a change tells the caller to wait for thread progress.
-    updates: AtomicU64,
-    /// `updater_process`: the process holding the update permission, 0 when free.
-    updater: AtomicU64,
 }
 
 impl Store {
@@ -306,8 +320,9 @@ impl Store {
     pub fn new_with_schedulers(schedulers: usize) -> Self {
         assert!(schedulers > 0);
         Self {
-            table: AtomicPtr::new(Box::into_raw(Box::new(Table::new()))),
-            old_tables: Mutex::new(Vec::new()),
+            table: AtomicPtr::new(Table::initial(INITIAL_SIZE).into_raw()),
+            fast_update: FastUpdate::default(),
+            delete_queue: DeleteQueue::default(),
             writer: Mutex::new(Writer {
                 block_state: RlaBlockState::None,
                 wait_sched_ix: 0,
@@ -325,8 +340,6 @@ impl Store {
             retired_len: AtomicUsize::new(0),
             retired_generation: AtomicU64::new(0),
             freed: AtomicU64::new(0),
-            updates: AtomicU64::new(0),
-            updater: AtomicU64::new(0),
         }
     }
     /// Whether any literal area is waiting for a process collection.
@@ -337,10 +350,6 @@ impl Store {
     pub fn retired_generation(&self) -> u64 {
         self.retired_generation.load(Ordering::Acquire)
     }
-    /// Monotonic count of published table updates (`put`, `erase`, `clear`).
-    pub fn table_updates(&self) -> u64 {
-        self.updates.load(Ordering::Acquire)
-    }
     /// Areas released after their last process acknowledged them.
     pub fn freed_literal_areas(&self) -> u64 {
         self.freed.load(Ordering::Relaxed)
@@ -349,16 +358,21 @@ impl Store {
     #[inline]
     // Port of erts/emulator/beam/erl_bif_persistent.c:358 (persistent_term_get), OTP-29.1.1
     pub fn get(&self, key: Term) -> Option<Term> {
-        let hash = lookup_hash(key);
         // Port of erts/emulator/beam/erl_bif_persistent.c:358 (`erts_atomic_read_nob`
         // of `the_hash_table`), OTP-29.1.1. The load is not pinned: `publish` does
         // not destroy the previous table until `reclaim_old_tables`, which runs
         // only after thread progress or when this `Store` is dropped. `get` does
         // not yield, so it cannot overlap that reclaim.
-        let table = deref_table(self.table.load(Ordering::Acquire));
-        let idx = table.lookup(key, hash);
-        table.bucket(idx).as_ref().map(|item| item.value)
+        self.active_table()
+            .lookup(key)
+            .1
+            .map(|tuple| tuple.pair().1)
     }
+
+    fn active_table(&self) -> TableRef {
+        TableRef::from_ptr(self.table.load(Ordering::Acquire))
+    }
+
     /// Insert or replace a value. An exactly equal value is a no-op.
     // Port of erts/emulator/beam/erl_bif_persistent.c:314 (persistent_term_put_2), OTP-29.1.1
     pub fn put(&self, key: Term, value: Term) -> Result<(), TermError> {
@@ -371,124 +385,99 @@ impl Store {
         self.put_inner(key, value, true)
     }
     fn put_inner(&self, key: Term, value: Term, only_new: bool) -> Result<bool, TermError> {
-        let hash = lookup_hash(key);
-        let mut writer = self.lock_writer();
-        let current = self.table.load(Ordering::Acquire);
-        let current_table = deref_table(current);
+        let _writer = self.lock_writer();
+        match self.prepare_put(key, value, only_new) {
+            Ok(Some(mut context)) => {
+                let Poll::Ready(update) = context.step(&mut CopyBudget::from_reds(usize::MAX / 64))
+                else {
+                    unreachable!("whole-table copy fits an unlimited budget");
+                };
+                self.publish_synchronously(update?);
+                Ok(true)
+            }
+            Ok(None) => Ok(true),
+            Err(PutNewConflict) => Ok(false),
+        }
+    }
 
-        let idx = current_table.lookup(key, hash);
-        if let Some(old) = current_table.bucket(idx) {
-            if exact_eq(old.value, value) {
-                // Port of erts/emulator/beam/erl_bif_persistent.c:726 (same value), OTP-29.1.1
-                return Ok(true);
+    fn prepare_put(
+        &self,
+        key: Term,
+        value: Term,
+        only_new: bool,
+    ) -> Result<Option<PutContext>, PutNewConflict> {
+        let table = self.active_table();
+        let (entry_index, old) = table.lookup(key);
+        if let Some(old) = old {
+            if exact_eq(old.pair().1, value) {
+                return Ok(None);
             }
             if only_new {
-                return Ok(false);
+                return Err(PutNewConflict);
             }
         }
-
-        let mut area = LiteralArea::with_capacity_words(size_object(key) + size_object(value) + 3);
-        let key = area.copy_from(key)?;
-        let value = area.copy_from(value)?;
-        area.builder().tuple(&[key, value])?;
-        let entry = Arc::new(Stored { area, key, value });
-
-        // Port of erts/emulator/beam/erl_bif_persistent.c:275 (TRAPPING_COPY_TABLE), OTP-29.1.1
-        let mut next = if current_table.bucket(idx).is_none() && current_table.must_grow() {
-            let mut new_table = Table {
-                allocated: current_table.allocated * 2,
-                num_entries: current_table.num_entries,
-                term: Table::empty_buckets(current_table.allocated * 2),
-            };
-            // Port of erts/emulator/beam/erl_bif_persistent.c:1100 (copy_table_place_3), OTP-29.1.1
-            for (_, item) in current_table.entries() {
-                let new_idx = new_table.lookup(item.key, lookup_hash(item.key));
-                *new_table.bucket_mut(new_idx) = Some(Arc::clone(item));
-            }
-            new_table
-        } else {
-            current_table.clone()
-        };
-
-        let new_idx = next.lookup(key, hash);
-        if let Some(old) = next.bucket_mut(new_idx).replace(entry) {
-            self.retire(&mut writer, old);
-        } else {
-            next.num_entries += 1;
-        }
-
-        // Port of erts/emulator/beam/erl_bif_persistent.c:275 (TRAPPING_COPY_TABLE), OTP-29.1.1
-        // Table copying is completed before publication; the frozen BIF ABI has no trap result.
-        self.publish(next, current);
-        Ok(true)
+        let copy = (old.is_none() && table.must_grow())
+            .then(|| CopyTableCtx::new(table, table.allocated() * 2, CopyType::NoRehash));
+        Ok(Some(PutContext {
+            hash_table: table,
+            key,
+            term: value,
+            entry_index,
+            copy,
+        }))
     }
     /// Remove a key; return whether it existed.
     // Port of erts/emulator/beam/erl_bif_persistent.c:417 (persistent_term_erase_1), OTP-29.1.1
     pub fn erase(&self, key: Term) -> bool {
-        let hash = lookup_hash(key);
-        let mut writer = self.lock_writer();
-        let current = self.table.load(Ordering::Acquire);
-        let current_table = deref_table(current);
-
-        let idx = current_table.lookup(key, hash);
-        if current_table.bucket(idx).is_none() {
+        let _writer = self.lock_writer();
+        let Some(mut context) = self.prepare_erase(key) else {
             return false;
-        }
-
-        // Port of erts/emulator/beam/erl_bif_persistent.c:1025 (is_erasable), OTP-29.1.1
-        let is_erasable = current_table
-            .bucket((idx + 1) & (current_table.allocated - 1))
-            .is_none();
-
-        let mut next;
-        let old;
-
-        if !current_table.must_shrink() && is_erasable {
-            // Port of erts/emulator/beam/erl_bif_persistent.c:478 (fast erase), OTP-29.1.1
-            next = current_table.clone();
-            old = next.bucket_mut(idx).take().unwrap();
-            next.num_entries -= 1;
-        } else {
-            // Rehash
-            let new_size = if current_table.must_shrink() {
-                current_table.allocated / 2
-            } else {
-                current_table.allocated
-            };
-            next = Table {
-                allocated: new_size,
-                num_entries: current_table.num_entries - 1,
-                term: Table::empty_buckets(new_size),
-            };
-            old = current_table.bucket(idx).clone().unwrap();
-
-            for (i, stored) in current_table.entries() {
-                if i != idx {
-                    let new_idx = next.lookup(stored.key, lookup_hash(stored.key));
-                    *next.bucket_mut(new_idx) = Some(Arc::clone(stored));
-                }
-            }
-        }
-        self.retire(&mut writer, old);
-        self.publish(next, current);
+        };
+        let Poll::Ready(update) = context.step(&mut CopyBudget::from_reds(usize::MAX / 64)) else {
+            unreachable!("whole-table copy fits an unlimited budget");
+        };
+        self.publish_synchronously(update);
         true
     }
+
+    fn prepare_erase(&self, key: Term) -> Option<EraseContext> {
+        let table = self.active_table();
+        let (entry_index, bucket) = table.lookup(key);
+        bucket?;
+        let must_shrink = table.must_shrink();
+        // Port of erts/emulator/beam/erl_bif_persistent.c (is_erasable), OTP-29.1.1.
+        let is_erasable = table
+            .bucket((entry_index + 1) & (table.allocated() - 1))
+            .is_none();
+        let copy = (must_shrink || !is_erasable)
+            .then(|| CopyTableCtx::new(table, table.allocated(), CopyType::Temp));
+        Some(EraseContext {
+            old_table: table,
+            entry_index,
+            must_shrink,
+            tmp_table: None,
+            copy,
+        })
+    }
+
     /// Atomically erase all persistent terms, as `erts_internal:erase_persistent_terms/0`.
     // Port of erts/emulator/beam/erl_bif_persistent.c:1142 (mark_for_deletion), OTP-29.1.1
     pub fn clear(&self) {
-        let mut writer = self.lock_writer();
-        let current = self.table.load(Ordering::Acquire);
-        for (_, stored) in deref_table(current).entries() {
-            self.retire(&mut writer, Arc::clone(stored));
-        }
-        self.publish(Table::new(), current);
+        let _writer = self.lock_writer();
+        self.publish_synchronously(self.prepare_clear());
     }
-    fn retire(&self, writer: &mut Writer, old: Arc<Stored>) {
+
+    fn prepare_clear(&self) -> TableUpdate {
+        let old = self.active_table();
+        old.mark_for_deletion(0, old.allocated());
+        TableUpdate::copied(Table::initial(INITIAL_SIZE))
+    }
+    fn retire(&self, writer: &mut Writer, old: Stored) {
         // Port of erts/emulator/beam/erl_bif_persistent.c:1229 (delete_tuple), OTP-29.1.1
-        if old.value.is_pointer() {
+        if old.value().is_pointer() {
             // Port of erts/emulator/beam/erl_bif_persistent.c (delete_tuple queues the
             // literal area with erts_queue_release_literals), OTP-29.1.1.
-            self.queue_release(writer, RetiredStorage::Persistent(old));
+            self.queue_release(writer, RetiredStorage::Persistent(Arc::new(old)));
         }
     }
 
@@ -509,68 +498,48 @@ impl Store {
         writer.retired_order.push_back(id);
         self.retired_generation.fetch_add(1, Ordering::Release);
     }
-    fn publish(&self, next: Table, current: *mut Table) {
-        self.table
-            .store(Box::into_raw(Box::new(next)), Ordering::Release);
-        self.updates.fetch_add(1, Ordering::Release);
-        // Port of erts/emulator/beam/erl_bif_persistent.c:1175 (`table_updater` frees
-        // the old table from a thread-progress later op, not from the publisher),
-        // OTP-29.1.1. The pointer stays live for any `get` that already loaded it.
-        self.old_tables
-            .lock()
-            .expect("persistent-term old tables poisoned")
-            .push(current as usize);
+    fn publish_synchronously(&self, update: TableUpdate) {
+        let next = self.stage_update(update);
+        if let Some(old) = self.apply_update(next) {
+            self.delete_queue.append(old);
+        }
     }
 
-    /// Drop tables queued by [`Store::publish`].
+    /// Drop old allocations queued by synchronous calls on a standalone store.
     ///
     /// Call only after thread progress (every scheduler has left `get`) or from
     /// `Drop`, when no reader can still hold a queued pointer.
     pub fn reclaim_old_tables(&self) {
-        let pending = std::mem::take(
-            &mut *self
-                .old_tables
-                .lock()
-                .expect("persistent-term old tables poisoned"),
-        );
-        for bits in pending {
-            // SAFETY: `bits` is a Box `publish` replaced. No `get` still holds it:
-            // the caller waited for thread progress, or this `Store` is being dropped.
-            unsafe { drop(Box::from_raw(bits as *mut Table)) };
+        let pending = self.delete_queue.drain();
+        let mut writer = self.lock_writer();
+        for op in pending {
+            op.delete(|literal| self.retire(&mut writer, literal));
         }
     }
     /// Snapshot count and allocated bytes, including the table and live areas.
     // Port of erts/emulator/beam/erl_bif_persistent.c:569 (persistent_term_info_0), OTP-29.1.1
     pub fn info(&self) -> (usize, usize) {
-        let table = deref_table(self.table.load(Ordering::Acquire));
+        let table = self.active_table();
         // Port of erts/emulator/beam/erl_bif_persistent.c:970 (memory), OTP-29.1.1
         let bytes = table.bytes()
             + table
                 .entries()
-                .map(|(_, item)| 16 + item.area.used_words() * 8) // size of literal area struct + words
+                .map(|(_, tuple)| tuple.bytes())
                 .sum::<usize>();
-        (table.num_entries, bytes)
+        (table.len(), bytes)
     }
 
     /// Bytes attributed to the hash table itself (`ERTS_ALC_T_PERSISTENT_TERM`).
     // Port of erts/emulator/beam/erl_bif_persistent.c (memory), OTP-29.1.1.
     pub fn table_bytes(&self) -> usize {
-        deref_table(self.table.load(Ordering::Acquire)).bytes()
+        self.active_table().bytes()
     }
     /// Visit a consistent snapshot of all key/value pairs.
     pub fn for_each(&self, mut visit: impl FnMut(Term, Term)) {
-        let table = deref_table(self.table.load(Ordering::Acquire));
-        for (_, item) in table.entries() {
-            visit(item.key, item.value);
-        }
-    }
-    /// Capture the current table without retaining the table epoch guard.
-    pub fn snapshot(&self) -> Snapshot {
-        let table = deref_table(self.table.load(Ordering::Acquire));
-        Snapshot {
-            allocated: table.allocated,
-            num_entries: table.num_entries,
-            term: Arc::clone(&table.term),
+        let table = self.active_table();
+        for (_, tuple) in table.entries() {
+            let (key, value) = tuple.pair();
+            visit(key, value);
         }
     }
     /// Advance `erts_literal_area_collector_release_area_switch_0` to its next yield, trap, or
@@ -769,31 +738,6 @@ impl Store {
         }
         true
     }
-    /// Take the global update permission for process `owner` (a nonzero process
-    /// identifier); `true` when it already holds it.
-    // Port of erts/emulator/beam/erl_bif_persistent.c (try_seize_update_permission),
-    // OTP-29.1.1. A process that fails yields and retries instead of joining a wait queue.
-    pub fn try_seize_update_permission(&self, owner: u64) -> bool {
-        match self
-            .updater
-            .compare_exchange(0, owner, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) => true,
-            Err(current) => current == owner,
-        }
-    }
-    /// Release the update permission if process `owner` holds it.
-    // Port of erts/emulator/beam/erl_bif_persistent.c (release_update_permission), OTP-29.1.1.
-    pub fn release_update_permission(&self, owner: u64) {
-        // Only the updater clears the word; every other process reads it and leaves its
-        // cache line shared.
-        if self.updater.load(Ordering::Acquire) != owner {
-            return;
-        }
-        let _ = self
-            .updater
-            .compare_exchange(owner, 0, Ordering::AcqRel, Ordering::Acquire);
-    }
     /// Number of retained areas queued for or awaiting collector release.
     pub fn retired_count(&self) -> usize {
         self.lock_writer().retired.len()
@@ -812,9 +756,9 @@ impl Drop for Store {
             arinsal_term::clear_copy_literal_areas(&active.pointer_ranges);
         }
         self.reclaim_old_tables();
-        let current = self.table.load(Ordering::Relaxed);
-        // SAFETY: dropping Store requires exclusive ownership; no reader can still use it.
-        unsafe { drop(Box::from_raw(current)) };
+        let current = self.active_table();
+        current.mark_for_deletion(0, current.allocated());
+        DeleteOp::table(Table::from_raw(current.as_ptr())).delete(drop);
     }
 }
 
@@ -833,7 +777,7 @@ impl RetiredArea {
     // Port of erts/emulator/beam/beam_bif_load.c:1129 (erts_copy_literals_gc), OTP-29.1.1.
     pub fn used_words(&self) -> usize {
         match &self._area {
-            RetiredStorage::Persistent(stored) => stored.area.used_words(),
+            RetiredStorage::Persistent(stored) => stored.used_words(),
             RetiredStorage::Module(area) => area.used_words(),
         }
     }
@@ -871,6 +815,7 @@ mod tests {
         let value = TermBuilder::new(&mut heap).tuple(&[key]).unwrap();
         store.put(key, value).unwrap();
         store.put(key, key).unwrap();
+        store.reclaim_old_tables();
         let mut area = VecHeap::new_literal();
         let literal = TermBuilder::new(&mut area)
             .tuple(&[Term::small(23).unwrap()])
@@ -930,20 +875,9 @@ mod tests {
         let key = Term::small(1).unwrap();
         store.put(key, Term::small(5).unwrap()).unwrap();
         assert!(store.erase(key));
+        store.reclaim_old_tables();
         assert!(!store.has_retired());
         similar_asserts::assert_eq!(store.collector_switch(), RlaSwitch::Done);
-    }
-
-    #[test]
-    fn update_permission_belongs_to_one_process() {
-        let store = Store::new();
-        assert!(store.try_seize_update_permission(7));
-        assert!(store.try_seize_update_permission(7));
-        assert!(!store.try_seize_update_permission(8));
-        store.release_update_permission(8);
-        assert!(!store.try_seize_update_permission(8));
-        store.release_update_permission(7);
-        assert!(store.try_seize_update_permission(8));
     }
 
     #[test]
@@ -955,6 +889,11 @@ mod tests {
         let value = TermBuilder::new(&mut heap).tuple(&[key]).unwrap();
         store.put(key, value).unwrap();
         store.put(key, Term::small(2).unwrap()).unwrap();
+        assert!(
+            !store.has_retired(),
+            "publication precedes thread-progress deletion"
+        );
+        store.reclaim_old_tables();
         similar_asserts::assert_eq!(
             store.collector_switch(),
             RlaSwitch::Publish { new_area: true }
@@ -973,11 +912,9 @@ mod tests {
             RlaSwitch::Publish { new_area: false }
         );
         similar_asserts::assert_eq!(store.collector_switch(), RlaSwitch::Done);
-        // This test has no concurrent reader, so the thread-progress callback can run here.
-        store.reclaim_old_tables();
         assert!(
             weak.upgrade().is_none(),
-            "thread-progress reclamation kept the replaced table's old area"
+            "literal collection kept the replaced term's old area"
         );
     }
 }

@@ -1,0 +1,751 @@
+// Port of erts/emulator/beam/erl_bif_persistent.c (hash_table, copy_table), OTP-29.1.1.
+
+use super::{EraseContext, PutContext, PutNewConflict, Store, TableUpdate, lookup_hash};
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
+use arinsal_term::{
+    Term, TermError, copy_term_preserving_sharing, exact_eq,
+    raw::{BlockHeap, cleanup_off_heap},
+    size_object_preserving_sharing,
+};
+use arinsal_thr_progress::raw::ErtsThrPrgrLaterOp;
+use std::mem::{MaybeUninit, size_of};
+use std::ptr::{self, NonNull};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+};
+
+// Port of erl_bif_persistent.c (term_to_area, put_common) and global.h (ErtsLiteralArea).
+#[repr(C)]
+struct LiteralArea {
+    off_heap: usize,
+    end: *mut u64,
+}
+
+/// One occupied bucket, pointing at the tuple at the head of its literal area.
+#[derive(Clone, Copy)]
+pub struct Bucket(Term);
+
+impl Bucket {
+    /// Read the persistent key and value from the live tuple.
+    pub fn pair(self) -> (Term, Term) {
+        // SAFETY: every occupied bucket holds a live two-tuple by construction.
+        unsafe { arinsal_term::raw::Tuple2::from_validated(self.0) }.pair()
+    }
+
+    fn area(self) -> NonNull<LiteralArea> {
+        // SAFETY: a bucket's tuple is the first object just after its literal-area header.
+        let tuple = unsafe { self.0.raw_ptr() };
+        let area = tuple.cast_mut().cast::<LiteralArea>().wrapping_sub(1);
+        NonNull::new(area).expect("persistent tuple area")
+    }
+
+    /// The allocated size of the tuple's literal area.
+    pub fn bytes(self) -> usize {
+        self.range().1 - self.area().as_ptr().addr()
+    }
+
+    fn range(self) -> (usize, usize) {
+        let area = self.area().as_ptr();
+        // SAFETY: the live bucket keeps its literal area allocated.
+        let end = unsafe { (*area).end };
+        (area.wrapping_add(1).addr(), end.addr())
+    }
+}
+
+/// Unique owner of the bucket's area before publication and after deletion.
+pub(super) struct Stored(Bucket);
+
+impl Stored {
+    // Port of erl_bif_persistent.c (put_common, copy_shared_calculate/copy_shared_perform).
+    pub(super) fn copy_tuple(key: Term, value: Term) -> Result<Self, TermError> {
+        let heap = [2 << 6, key.tagged_word(), value.tagged_word()];
+        // SAFETY: the local array is a live two-tuple for sizing and copying.
+        let tuple = unsafe { Term::from_raw_bits(heap.as_ptr().addr() as u64 | 2) };
+        let words = size_object_preserving_sharing(tuple);
+        let bytes = size_of::<LiteralArea>() + words * size_of::<u64>();
+        let area = allocate(ErtsAlcType::LITERAL, bytes).cast::<LiteralArea>();
+        let start = area.as_ptr().wrapping_add(1).cast::<u64>();
+        // SAFETY: the new area has exactly `words` fresh writable words after its header.
+        let destination =
+            unsafe { std::slice::from_raw_parts_mut(start.cast::<MaybeUninit<u64>>(), words) };
+        let mut copy = BlockHeap::over_uninit(destination);
+        let term = match copy_term_preserving_sharing(tuple, &mut copy) {
+            Ok(term) => term,
+            Err(error) => {
+                drop(copy);
+                erts_free(ErtsAlcType::LITERAL, area.cast());
+                return Err(error);
+            }
+        };
+        // SAFETY: the header belongs to the allocation just filled with the literal tuple.
+        unsafe {
+            area.as_ptr().write(LiteralArea {
+                off_heap: copy.into_off_heap(),
+                end: start.add(words),
+            });
+        }
+        debug_assert_eq!(term.tagged_word(), start.addr() as u64 | 2);
+        arinsal_term::validate::note_stable_range(start.addr(), words * size_of::<u64>());
+        Ok(Self(Bucket(term)))
+    }
+
+    fn into_bucket(self) -> Bucket {
+        let bucket = self.0;
+        std::mem::forget(self);
+        bucket
+    }
+
+    pub(super) fn value(&self) -> Term {
+        self.0.pair().1
+    }
+
+    pub(super) fn pointer_ranges(&self) -> Vec<(usize, usize)> {
+        vec![self.0.range()]
+    }
+
+    pub(super) fn used_words(&self) -> usize {
+        let (start, end) = self.0.range();
+        (end - start) / size_of::<u64>()
+    }
+}
+
+impl Drop for Stored {
+    fn drop(&mut self) {
+        let area = self.0.area();
+        // SAFETY: this is the unique owner of the live literal area and its off-heap chain.
+        unsafe { cleanup_off_heap(area.as_ref().off_heap) };
+        arinsal_term::validate::forget_stable_range(area.as_ptr().wrapping_add(1).addr());
+        erts_free(ErtsAlcType::LITERAL, area.cast());
+    }
+}
+
+fn allocate(ty: ErtsAlcType, bytes: usize) -> NonNull<u8> {
+    erts_alloc_fnf(ty, bytes).unwrap_or_else(|_| erts_alloc_enomem(ty, bytes))
+}
+
+impl Store {
+    /// Load the hash table for a trapped enumeration.
+    ///
+    /// # Safety
+    /// The caller holds update permission until every use of the snapshot has finished.
+    pub unsafe fn trap_table(&self) -> TableRef {
+        self.active_table()
+    }
+
+    /// Save a put operation's state while the process holds update permission.
+    ///
+    /// # Safety
+    /// The caller holds update permission throughout the lifetime of the copy context,
+    /// and keeps its input terms live (with GC disabled while the context is parked).
+    pub unsafe fn put_context(
+        &self,
+        key: Term,
+        value: Term,
+        only_new: bool,
+    ) -> Result<Option<PutContext>, PutNewConflict> {
+        self.prepare_put(key, value, only_new)
+    }
+
+    /// Save an erase operation's state while the process holds update permission.
+    ///
+    /// # Safety
+    /// The caller holds update permission throughout the lifetime of the copy context.
+    pub unsafe fn erase_context(&self, key: Term) -> Option<EraseContext> {
+        self.prepare_erase(key)
+    }
+
+    /// Prepare a replacement for the complete table.
+    ///
+    /// # Safety
+    /// The caller holds update permission until the prepared table is published.
+    pub unsafe fn clear_context(&self) -> TableUpdate {
+        self.prepare_clear()
+    }
+
+    /// Install the fast update fields or transfer the new table into the later op.
+    ///
+    /// # Safety
+    /// The caller owns update permission and schedules the returned table for publication.
+    pub unsafe fn schedule_update(&self, update: TableUpdate) -> *mut () {
+        self.stage_update(update).cast()
+    }
+
+    pub(super) fn stage_update(&self, update: TableUpdate) -> *mut HashTable {
+        if let Some(table) = update.new_table {
+            return table.into_raw();
+        }
+        let term = update
+            .fast_update_term
+            .map_or(Term::NIL, |stored| stored.into_bucket().0);
+        self.fast_update
+            .index
+            .store(update.fast_update_index, Ordering::Relaxed);
+        self.fast_update
+            .term
+            .store(term.tagged_word(), Ordering::Relaxed);
+        self.active_table().as_ptr()
+    }
+
+    // Port of erl_bif_persistent.c (table_updater).
+    pub(super) fn apply_update(&self, next: *mut HashTable) -> Option<DeleteOp> {
+        let current = self.active_table();
+        if next == current.as_ptr() {
+            let index = self.fast_update.index.load(Ordering::Relaxed);
+            let term = self.fast_update.term.load(Ordering::Relaxed);
+            // SAFETY: stage_update transferred ownership of the new literal to this store.
+            let term = unsafe { Term::from_raw_bits(term) };
+            current.replace(index, term).map(DeleteOp::tuple)
+        } else {
+            self.table.store(next, Ordering::Release);
+            Some(DeleteOp::table(Table::from_raw(current.as_ptr())))
+        }
+    }
+
+    /// Publish the staged table change and return the delete operation to schedule.
+    ///
+    /// # Safety
+    /// The caller holds update permission for this change and has reached the publication
+    /// thread-progress point. It schedules any returned deletion on the same thread.
+    pub unsafe fn table_updater(
+        &self,
+        data: *mut (),
+    ) -> Option<(*mut (), *mut ErtsThrPrgrLaterOp, Option<usize>)> {
+        self.apply_update(data.cast())
+            .map(|op| self.delete_queue.append(op))
+    }
+
+    /// Delete the ready prefix and return the number of literal areas queued for release.
+    ///
+    /// # Safety
+    /// `data` is this store's scheduled delete op and its thread-progress point has passed.
+    pub unsafe fn scheduled_deleter(&self, data: *mut ()) -> usize {
+        let list = self.delete_queue.ready(data);
+        let mut writer = self.lock_writer();
+        let before = self.retired_generation();
+        for op in list {
+            op.delete(|literal| self.retire(&mut writer, literal));
+        }
+        (self.retired_generation() - before) as usize
+    }
+}
+
+// Port of erl_bif_persistent.c (fast_update_index, fast_update_term).
+#[derive(Default)]
+pub(super) struct FastUpdate {
+    index: AtomicUsize,
+    term: AtomicU64,
+}
+
+/// The header preceding the inline array of atomic bucket words.
+#[repr(C)]
+pub(super) struct HashTable {
+    pub(super) allocated: usize,
+    pub(super) num_entries: AtomicUsize,
+    pub(super) mask: usize,
+    pub(super) first_to_delete: usize,
+    pub(super) num_to_delete: usize,
+    delete_op: DeleteNode,
+}
+
+#[repr(C)]
+enum DeleteType {
+    Tuple,
+    Table,
+}
+
+// Port of erl_bif_persistent.c (DeleteOp and OldLiteral).
+#[repr(C)]
+struct DeleteNode {
+    kind: DeleteType,
+    next: *mut DeleteNode,
+    later_op: ErtsThrPrgrLaterOp,
+    is_scheduled: i32,
+}
+
+impl DeleteNode {
+    fn new(kind: DeleteType) -> Self {
+        Self {
+            kind,
+            next: ptr::null_mut(),
+            later_op: ErtsThrPrgrLaterOp::new(),
+            is_scheduled: 1,
+        }
+    }
+}
+
+#[repr(C)]
+struct OldLiteral {
+    term: Term,
+    area: NonNull<LiteralArea>,
+    delete_op: DeleteNode,
+}
+
+/// A retired literal or table, with its embedded thread-progress operation.
+pub struct DeleteOp(NonNull<DeleteNode>);
+
+// SAFETY: this handle owns the node and its object until it is transferred to the locked queue.
+unsafe impl Send for DeleteOp {}
+
+impl DeleteOp {
+    pub(super) fn table(table: Table) -> Self {
+        let table = table.into_raw();
+        // SAFETY: the former table allocation is now owned by this deletion operation.
+        let op = unsafe { &raw mut (*table).delete_op };
+        Self(NonNull::new(op).expect("table delete op"))
+    }
+
+    pub(super) fn tuple(stored: Stored) -> Self {
+        let bucket = stored.into_bucket();
+        let old =
+            allocate(ErtsAlcType::RELEASE_LAREA, size_of::<OldLiteral>()).cast::<OldLiteral>();
+        // SAFETY: the aligned block is fresh and large enough for OldLiteral.
+        let op = unsafe {
+            old.as_ptr().write(OldLiteral {
+                term: bucket.0,
+                area: bucket.area(),
+                delete_op: DeleteNode::new(DeleteType::Tuple),
+            });
+            &raw mut (*old.as_ptr()).delete_op
+        };
+        Self(NonNull::new(op).expect("literal delete op"))
+    }
+
+    fn table_ref(&self) -> TableRef {
+        // SAFETY: called for the Table variant, whose node is embedded in the HashTable header.
+        let ptr = unsafe {
+            self.0
+                .as_ptr()
+                .byte_sub(std::mem::offset_of!(HashTable, delete_op))
+                .cast()
+        };
+        TableRef::from_ptr(ptr)
+    }
+
+    fn old_literal(&self) -> *mut OldLiteral {
+        // SAFETY: called for the Tuple variant, whose node is embedded in an OldLiteral.
+        unsafe {
+            self.0
+                .as_ptr()
+                .byte_sub(std::mem::offset_of!(OldLiteral, delete_op))
+                .cast()
+        }
+    }
+
+    pub(super) fn delete(self, mut visit: impl FnMut(Stored)) {
+        // SAFETY: neither the delete queue nor thread progress holds the detached node.
+        match unsafe { &self.0.as_ref().kind } {
+            DeleteType::Table => {
+                let old = Table::from_raw(self.table_ref().as_ptr());
+                old.as_ref().literals_to_delete().for_each(visit);
+            }
+            DeleteType::Tuple => {
+                let old = self.old_literal();
+                // SAFETY: this DeleteOp owns the old literal and its detached wrapper.
+                let bucket = Bucket(unsafe { (*old).term });
+                visit(Stored(bucket));
+                erts_free(
+                    ErtsAlcType::RELEASE_LAREA,
+                    NonNull::new(old).unwrap().cast(),
+                );
+            }
+        }
+    }
+
+    pub(super) fn cleanup_bytes(&self) -> Option<usize> {
+        // SAFETY: cleanup size is computed before scheduling, while the object is owned here.
+        match unsafe { &self.0.as_ref().kind } {
+            DeleteType::Table => {
+                let table = self.table_ref();
+                let (first, count) = table.deletion_range();
+                match count {
+                    0 => Some(table.bytes()),
+                    1 => Some(table.bytes() + table.bucket(first).expect("deleted bucket").bytes()),
+                    _ => None,
+                }
+            }
+            DeleteType::Tuple => {
+                // SAFETY: this is a Tuple node in a live OldLiteral.
+                let area = unsafe { (*self.old_literal()).area };
+                // SAFETY: the OldLiteral owns this area until the delete op runs.
+                let end = unsafe { area.as_ref().end };
+                Some(end.addr() - area.as_ptr().addr() + size_of::<OldLiteral>())
+            }
+        }
+    }
+}
+
+/// The pending deletion list of erl_bif_persistent.c.
+#[derive(Default)]
+pub(super) struct DeleteQueue(Mutex<DeleteQueueState>);
+
+#[derive(Default)]
+struct DeleteQueueState {
+    head: Option<NonNull<DeleteNode>>,
+    tail: Option<NonNull<DeleteNode>>,
+}
+
+// SAFETY: the list owns all its nodes and only traverses or mutates them under its mutex.
+unsafe impl Send for DeleteQueueState {}
+
+impl DeleteQueue {
+    // Port of erl_bif_persistent.c (append_to_delete_queue).
+    pub(super) fn append(&self, op: DeleteOp) -> (*mut (), *mut ErtsThrPrgrLaterOp, Option<usize>) {
+        let bytes = op.cleanup_bytes();
+        let mut queue = self.0.lock().unwrap();
+        if let Some(tail) = queue.tail {
+            // SAFETY: the tail belongs to the queue locked above and is still linked.
+            unsafe { (*tail.as_ptr()).next = op.0.as_ptr() };
+        } else {
+            queue.head = Some(op.0);
+        }
+        queue.tail = Some(op.0);
+        // SAFETY: the just-linked node cannot be freed before its own later op runs.
+        let later_op = unsafe { &raw mut (*op.0.as_ptr()).later_op };
+        (op.0.as_ptr().cast(), later_op, bytes)
+    }
+
+    // Port of erl_bif_persistent.c (list_to_delete).
+    pub(super) fn ready(&self, data: *mut ()) -> DeleteList {
+        let mut queue = self.0.lock().unwrap();
+        let mut current = NonNull::new(data.cast::<DeleteNode>()).expect("scheduled delete op");
+        // SAFETY: the scheduler holds this node live until its callback runs, and the queue
+        // lock protects all is_scheduled and next fields.
+        unsafe {
+            debug_assert_ne!((*current.as_ptr()).is_scheduled, 0);
+            (*current.as_ptr()).is_scheduled = 0;
+            if queue.head != Some(current) {
+                return DeleteList(None);
+            }
+            let first = current;
+            while let Some(next) = NonNull::new((*current.as_ptr()).next) {
+                if (*next.as_ptr()).is_scheduled != 0 {
+                    break;
+                }
+                current = next;
+            }
+            queue.head = NonNull::new((*current.as_ptr()).next);
+            (*current.as_ptr()).next = ptr::null_mut();
+            if queue.head.is_none() {
+                queue.tail = None;
+            }
+            DeleteList(Some(first))
+        }
+    }
+
+    /// Standalone stores supply reader quiescence explicitly and have no registered later ops.
+    pub(super) fn drain(&self) -> DeleteList {
+        let mut queue = self.0.lock().unwrap();
+        DeleteList(std::mem::take(&mut *queue).head)
+    }
+}
+
+pub(super) struct DeleteList(Option<NonNull<DeleteNode>>);
+
+impl Iterator for DeleteList {
+    type Item = DeleteOp;
+
+    fn next(&mut self) -> Option<DeleteOp> {
+        let op = self.0?;
+        // SAFETY: this iterator owns the detached nodes that have finished thread progress.
+        self.0 = NonNull::new(unsafe { op.as_ref().next });
+        Some(DeleteOp(op))
+    }
+}
+
+/// The active or temporary table address protected by update permission and thread progress.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TableRef(NonNull<HashTable>);
+
+// SAFETY: the owner keeps the allocation live through update permission or thread progress.
+// Shared reads access immutable header fields and atomic bucket words.
+unsafe impl Send for TableRef {}
+// SAFETY: the same shared read invariants apply on every scheduler.
+unsafe impl Sync for TableRef {}
+
+impl TableRef {
+    pub(super) fn from_ptr(ptr: *mut HashTable) -> Self {
+        Self(NonNull::new(ptr).expect("persistent-term table"))
+    }
+
+    pub(super) fn as_ptr(self) -> *mut HashTable {
+        self.0.as_ptr()
+    }
+
+    pub(super) fn allocated(self) -> usize {
+        // SAFETY: the active or temporary table is live and allocated is immutable.
+        unsafe { (*self.as_ptr()).allocated }
+    }
+
+    // Port of erl_bif_persistent.c (sizeof_HashTable).
+    /// Bytes in the live table header and inline bucket array.
+    pub fn bytes(self) -> usize {
+        size_of::<HashTable>() + self.allocated() * size_of::<AtomicU64>()
+    }
+
+    /// Number of occupied buckets.
+    pub fn len(self) -> usize {
+        // SAFETY: the active or temporary table is live and its count is atomic.
+        unsafe { (*self.as_ptr()).num_entries.load(Ordering::Relaxed) }
+    }
+
+    /// Whether the table contains any buckets with terms.
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    /// The next occupied bucket and the index at which to resume scanning.
+    pub fn entry_from(self, idx: usize) -> Option<(usize, Bucket)> {
+        (idx..self.allocated())
+            .find_map(|index| self.bucket(index).map(|bucket| (index + 1, bucket)))
+    }
+
+    pub(super) fn add_entry(self) {
+        // SAFETY: the caller holds update permission for this live table.
+        unsafe { (*self.as_ptr()).num_entries.fetch_add(1, Ordering::Relaxed) };
+    }
+
+    pub(super) fn remove_entry(self) {
+        // SAFETY: the caller holds update permission for this live table.
+        unsafe { (*self.as_ptr()).num_entries.fetch_sub(1, Ordering::Relaxed) };
+    }
+
+    fn bucket_ptr(self, index: usize) -> *mut AtomicU64 {
+        debug_assert!(index < self.allocated());
+        // SAFETY: index addresses one of the trailing bucket words in this live allocation.
+        unsafe { self.as_ptr().add(1).cast::<AtomicU64>().add(index) }
+    }
+
+    // Port of erl_bif_persistent.c (set_bucket/get_bucket).
+    fn init_bucket(self, index: usize, value: Term) {
+        // SAFETY: copy_table initializes each bucket before any atomic access to that word.
+        unsafe {
+            self.bucket_ptr(index)
+                .write(AtomicU64::new(value.tagged_word()))
+        };
+    }
+
+    fn get_bucket(self, index: usize) -> Term {
+        // SAFETY: the bucket has been initialized and the table is live.
+        unsafe { Term::from_raw_bits((*self.bucket_ptr(index)).load(Ordering::Acquire)) }
+    }
+
+    fn set_bucket(self, index: usize, value: Term) {
+        // SAFETY: the bucket has been initialized and the table is live.
+        unsafe { (*self.bucket_ptr(index)).store(value.tagged_word(), Ordering::Release) };
+    }
+
+    pub(super) fn bucket(self, index: usize) -> Option<Bucket> {
+        let term = self.get_bucket(index);
+        (term != Term::NIL).then_some(Bucket(term))
+    }
+
+    pub(super) fn install(self, index: usize, value: Stored) {
+        self.set_bucket(index, value.into_bucket().0);
+    }
+
+    pub(super) fn clear_bucket(self, index: usize) {
+        self.set_bucket(index, Term::NIL);
+    }
+
+    pub(super) fn replace(self, index: usize, value: Term) -> Option<Stored> {
+        let old = self.get_bucket(index);
+        self.set_bucket(index, value);
+        (old != Term::NIL).then(|| Stored(Bucket(old)))
+    }
+
+    // Port of erl_bif_persistent.c (lookup).
+    pub(super) fn lookup(self, key: Term) -> (usize, Option<Bucket>) {
+        // SAFETY: mask is immutable and the table is live.
+        let mask = unsafe { (*self.as_ptr()).mask };
+        let mut index = lookup_hash(key) as usize & mask;
+        loop {
+            let bucket = self.bucket(index);
+            if bucket.is_none_or(|tuple| exact_eq(tuple.pair().0, key)) {
+                return (index, bucket);
+            }
+            index = (index + 1) & mask;
+        }
+    }
+
+    pub(super) fn mark_for_deletion(self, first: usize, count: usize) {
+        // SAFETY: only the updater changes deletion metadata, before handing it to the deleter.
+        unsafe {
+            ptr::addr_of_mut!((*self.as_ptr()).first_to_delete).write(first);
+            ptr::addr_of_mut!((*self.as_ptr()).num_to_delete).write(count);
+        }
+    }
+
+    pub(super) fn deletion_range(self) -> (usize, usize) {
+        // SAFETY: only the deleter reads the metadata after the updater hands it off.
+        unsafe {
+            let table = self.as_ptr();
+            ((*table).first_to_delete, (*table).num_to_delete)
+        }
+    }
+
+    pub(super) fn literals_to_delete(self) -> impl Iterator<Item = Stored> {
+        let (first, count) = self.deletion_range();
+        (first..first + count).filter_map(move |index| self.bucket(index).map(Stored))
+    }
+}
+
+/// Owns the table allocation. The persistent literals have their own deletion lifetime.
+pub(super) struct Table(TableRef, ErtsAlcType);
+
+impl Table {
+    fn allocate(allocated: usize, num_entries: usize, ty: ErtsAlcType) -> Self {
+        let bytes = size_of::<HashTable>() + allocated * size_of::<AtomicU64>();
+        let ptr = allocate(ty, bytes).cast::<HashTable>().as_ptr();
+        // SAFETY: this is a fresh allocation with room for the header.
+        unsafe {
+            ptr.write(HashTable {
+                allocated,
+                num_entries: AtomicUsize::new(num_entries),
+                mask: allocated - 1,
+                first_to_delete: 0,
+                num_to_delete: 0,
+                delete_op: DeleteNode::new(DeleteType::Table),
+            });
+        }
+        Self(TableRef::from_ptr(ptr), ty)
+    }
+
+    // Port of erl_bif_persistent.c (create_initial_table).
+    pub(super) fn initial(allocated: usize) -> Self {
+        let table = Self::allocate(allocated, 0, ErtsAlcType::PERSISTENT_TERM);
+        for index in 0..allocated {
+            table.0.init_bucket(index, Term::NIL);
+        }
+        table
+    }
+
+    pub(super) fn as_ref(&self) -> TableRef {
+        self.0
+    }
+
+    pub(super) fn into_raw(self) -> *mut HashTable {
+        let ptr = self.0.as_ptr();
+        std::mem::forget(self);
+        ptr
+    }
+
+    pub(super) fn from_raw(ptr: *mut HashTable) -> Self {
+        Self(TableRef::from_ptr(ptr), ErtsAlcType::PERSISTENT_TERM)
+    }
+}
+
+impl Drop for Table {
+    fn drop(&mut self) {
+        erts_free(self.1, self.0.0.cast());
+    }
+}
+
+// Port of erl_bif_persistent.c (ErtsPersistentTermCpyTableLocation).
+#[derive(Clone, Copy)]
+enum CopyLocation {
+    Start,
+    Exact,
+    Initialize,
+    Rehash,
+}
+
+// Port of erl_bif_persistent.c (ErtsPersistentTermCpyTableType).
+#[derive(Clone, Copy)]
+pub(super) enum CopyType {
+    NoRehash,
+    Rehash,
+    Temp,
+}
+
+// Port of erl_bif_persistent.c (ErtsPersistentTermCpyTableCtx).
+pub(super) struct CopyTableCtx {
+    old_table: TableRef,
+    new_size: usize,
+    copy_type: CopyType,
+    max_iterations: usize,
+    location: CopyLocation,
+    iterations_done: usize,
+    pub(super) total_iterations_done: usize,
+    new_table: Option<Table>,
+}
+
+impl CopyTableCtx {
+    pub(super) fn new(old_table: TableRef, new_size: usize, copy_type: CopyType) -> Self {
+        Self {
+            old_table,
+            new_size,
+            copy_type,
+            max_iterations: 0,
+            location: CopyLocation::Start,
+            iterations_done: 0,
+            total_iterations_done: 0,
+            new_table: None,
+        }
+    }
+
+    // Port of erl_bif_persistent.c (copy_table).
+    pub(super) fn copy_table(&mut self, max_iterations: usize) -> Option<Table> {
+        self.max_iterations = max_iterations;
+        self.total_iterations_done = 0;
+        let old_size = self.old_table.allocated();
+        if matches!(self.location, CopyLocation::Start) {
+            let ty = match self.copy_type {
+                CopyType::Temp => ErtsAlcType::PERSISTENT_TERM_TMP,
+                _ => ErtsAlcType::PERSISTENT_TERM,
+            };
+            self.new_table = Some(Table::allocate(self.new_size, self.old_table.len(), ty));
+            self.location =
+                if old_size == self.new_size && !matches!(self.copy_type, CopyType::Rehash) {
+                    CopyLocation::Exact
+                } else {
+                    CopyLocation::Initialize
+                };
+        }
+        let new = self
+            .new_table
+            .as_ref()
+            .expect("copy table allocated")
+            .as_ref();
+        if matches!(self.location, CopyLocation::Exact) {
+            let end = (self.iterations_done + self.max_iterations).min(self.new_size);
+            for index in self.iterations_done..end {
+                new.init_bucket(index, self.old_table.get_bucket(index));
+            }
+            self.total_iterations_done = end - self.iterations_done;
+            if end < self.new_size {
+                self.iterations_done = end;
+                return None;
+            }
+            self.iterations_done = 0;
+            return self.new_table.take();
+        }
+        if matches!(self.location, CopyLocation::Initialize) {
+            let end = (self.iterations_done + self.max_iterations).min(self.new_size);
+            for index in self.iterations_done..end {
+                new.init_bucket(index, Term::NIL);
+            }
+            self.total_iterations_done = end - self.iterations_done;
+            self.max_iterations -= self.total_iterations_done;
+            if end < self.new_size {
+                self.iterations_done = end;
+                return None;
+            }
+            self.iterations_done = 0;
+            self.location = CopyLocation::Rehash;
+        }
+        let end = (self.iterations_done + self.max_iterations).min(old_size);
+        for index in self.iterations_done..end {
+            if let Some(bucket) = self.old_table.bucket(index) {
+                new.set_bucket(new.lookup(bucket.pair().0).0, bucket.0);
+            }
+        }
+        self.total_iterations_done += end - self.iterations_done;
+        if end < old_size {
+            self.iterations_done = end;
+            return None;
+        }
+        self.iterations_done = 0;
+        self.new_table.take()
+    }
+}

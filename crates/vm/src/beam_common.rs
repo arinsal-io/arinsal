@@ -218,7 +218,6 @@ fn terminate_proc(process: &mut Process, mut value: Term) {
                     args,
                 );
             }
-            crate::signals::process_exiting(process);
             if crate::calls::trace_boot_enabled() {
                 eprintln!("arinsal boot: process {:?} exited: {value:?}", ctx.pid());
             }

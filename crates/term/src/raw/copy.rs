@@ -138,6 +138,47 @@ pub unsafe fn cleanup_off_heap(head: usize) {
     crate::gc::release_off_heap_chain(head);
 }
 
+// Port of erts/emulator/beam/erl_db_util.h (erts_align_offheap), OTP-29.1.1.
+fn align_offheap(head: usize, temporary: &mut [u64; 3]) -> usize {
+    if head.is_multiple_of(align_of::<u64>()) {
+        return head;
+    }
+    // SAFETY: the compressed row keeps a complete unaligned BinRef or ErtsMRefThing live.
+    *temporary = unsafe { (head as *const [u64; 3]).read_unaligned() };
+    temporary.as_ptr() as usize
+}
+
+/// Release a compressed DbTerm's off-heap chain, including unaligned list entries.
+///
+/// # Safety
+/// The caller owns the live compressed row and the list entries it links.
+// Port of erts/emulator/beam/erl_db_util.c (db_cleanup_offheap_comp), OTP-29.1.1.
+pub unsafe fn cleanup_off_heap_comp(mut head: usize) {
+    while head != 0 {
+        let mut temporary = [0; 3];
+        let aligned = align_offheap(head, &mut temporary);
+        head = load((aligned as *const u64).wrapping_add(2)) as usize;
+        crate::gc::release_off_heap_node(aligned);
+    }
+}
+
+/// Visit each BinRef in a live, potentially unaligned compressed DbTerm list.
+///
+/// # Safety
+/// The row and every list entry must stay live for the traversal.
+// Port of erts/emulator/beam/erl_db_util.h (erts_align_offheap), OTP-29.1.1.
+pub unsafe fn for_each_off_heap_binary_comp(
+    mut head: usize,
+    mut visit: impl FnMut(usize, usize, usize),
+) {
+    while head != 0 {
+        let mut temporary = [0; 3];
+        let aligned = align_offheap(head, &mut temporary);
+        visit_off_heap_binary(aligned, &mut visit);
+        head = load((aligned as *const u64).wrapping_add(2)) as usize;
+    }
+}
+
 /// Visit the binary allocation, capacity and reference count of each BinRef in chain order.
 ///
 /// # Safety
@@ -148,22 +189,25 @@ pub unsafe fn for_each_off_heap_binary(
     mut visit: impl FnMut(usize, usize, usize),
 ) {
     while head != 0 {
-        let thing = head as *const u64;
-        if crate::heap::off_heap_node_is_bin_ref(head) {
-            let binary = load(thing.wrapping_add(1)) as *const u64;
-            let capacity = load(binary.wrapping_add(3)) as usize;
-            // SAFETY: this chain owns the Binary and the length comes from its header.
-            let binary = unsafe {
-                arinsal_alloc::raw::BinaryView::from_header(binary, 4 + capacity.div_ceil(8))
-            };
-            let refs = binary.load(2, std::sync::atomic::Ordering::Relaxed);
-            visit(
-                binary.header_ptr() as usize,
-                capacity,
-                refs.expect("live Binary") as usize,
-            );
-        }
-        head = load(thing.wrapping_add(2)) as usize;
+        visit_off_heap_binary(head, &mut visit);
+        head = load((head as *const u64).wrapping_add(2)) as usize;
+    }
+}
+
+fn visit_off_heap_binary(head: usize, visit: &mut impl FnMut(usize, usize, usize)) {
+    if crate::heap::off_heap_node_is_bin_ref(head) {
+        let binary = load((head as *const u64).wrapping_add(1)) as *const u64;
+        let capacity = load(binary.wrapping_add(3)) as usize;
+        // SAFETY: this chain owns the Binary and the length comes from its header.
+        let binary = unsafe {
+            arinsal_alloc::raw::BinaryView::from_header(binary, 4 + capacity.div_ceil(8))
+        };
+        let refs = binary.load(2, std::sync::atomic::Ordering::Relaxed);
+        visit(
+            binary.header_ptr() as usize,
+            capacity,
+            refs.expect("live Binary") as usize,
+        );
     }
 }
 

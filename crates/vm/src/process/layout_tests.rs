@@ -30,7 +30,7 @@ fn reply_heap_allocation_uses_main_lock_and_queue_mode() {
                     Term::atom(arinsal_term::atoms::SYSTEM),
                     3,
                     |heap| TermBuilder::new(heap).tuple2(Term::NIL, Term::NIL),
-                    |mut node| {
+                    |mut node, _| {
                         storage = Some((
                             node.heap_fragment().is_some(),
                             node.message_words().has_heap_frag(),

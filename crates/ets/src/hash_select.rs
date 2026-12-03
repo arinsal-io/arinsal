@@ -211,7 +211,7 @@ impl Table {
             fixed_count,
             fixated_by_me,
             |object| {
-                object.with_term_for_filter(keypos, |term, _| {
+                object.with_term_for_filter(keypos, crate::HASH_DBTERM_OFFSET, |term, _| {
                     runner.run_temporary(term, context, |result| {
                         Ok(match (operation, result) {
                             (SelectModify::Delete, Some(result)) if result == true_atom => {
@@ -219,7 +219,7 @@ impl Table {
                             }
                             (SelectModify::Replace, Some(result)) => {
                                 let replacement =
-                                    StoredTerm::copy_for_table(result, compressed, keypos, 2)?;
+                                    StoredTerm::copy_for_table(result, compressed, keypos)?;
                                 crate::hash::HashModifyAction::Replace(replacement)
                             }
                             _ => crate::hash::HashModifyAction::Keep,
@@ -300,12 +300,16 @@ impl Table {
             || chunk > 0 && held.get() >= chunk,
             |object| {
                 if compressed {
-                    return object.with_term_for_filter(keypos, |term, stored| {
-                        let result =
-                            runner.run_with_context_sized(term, dst, context, stored, None)?;
-                        select_chunk_on_match_res(result, dst, &matches, &held);
-                        Ok(())
-                    });
+                    return object.with_term_for_filter(
+                        keypos,
+                        crate::HASH_DBTERM_OFFSET,
+                        |term, stored| {
+                            let result =
+                                runner.run_with_context_sized(term, dst, context, stored, None)?;
+                            select_chunk_on_match_res(result, dst, &matches, &held);
+                            Ok(())
+                        },
+                    );
                 }
                 let result = runner.run_with_context_sized(
                     uncompressed_dbterm_tuple(object),
@@ -344,9 +348,11 @@ impl Table {
                     Ok(())
                 };
                 if self.options.compressed {
-                    object.with_term_for_filter(self.options.keypos, |term, _| {
-                        runner.run_temporary(term, context, on_match)
-                    })
+                    object.with_term_for_filter(
+                        self.options.keypos,
+                        crate::HASH_DBTERM_OFFSET,
+                        |term, _| runner.run_temporary(term, context, on_match),
+                    )
                 } else {
                     runner.run_temporary(uncompressed_dbterm_tuple(object), context, on_match)
                 }

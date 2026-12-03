@@ -227,6 +227,12 @@ impl SessionPointer {
         try_reference(unsafe { self.ptr.as_ref() })
     }
 
+    // Port of erts/emulator/beam/erl_trace.c:3621 (erts_ref_trace_session), OTP-29.1.1.
+    pub(crate) fn erts_ref_trace_session(&self) -> SessionRef {
+        // SAFETY: the tracee's locks keep its tracer reference and session pinned.
+        reference(unsafe { self.ptr.as_ref() })
+    }
+
     pub(crate) fn key(&self) -> u64 {
         // SAFETY: Callers inspect stored links under their tracee lock or use an owning snapshot.
         unsafe { self.ptr.as_ref().key() }

@@ -577,6 +577,7 @@ fn erts_encode_dist_ext(
         base.add(*ext),
         dflags,
         Some(&mut iov),
+        None,
         cold,
         (*reds).max(1),
     )?;

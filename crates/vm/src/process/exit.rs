@@ -485,12 +485,12 @@ impl Process {
             return 1;
         }
         if kind == node_type::MONITOR_SUSPEND {
-            crate::signals::erts_proc_sig_send_demonitor(ctx.esdp(), ctx.pid(), monitor);
+            crate::signals::erts_proc_sig_send_demonitor(ctx.esdp(), ctx.tracee(), monitor);
             return 1;
         }
         match monitor.state() {
             Some(crate::proc_create::OriginMonitor::Process(_)) => {
-                crate::signals::erts_proc_sig_send_demonitor(ctx.esdp(), ctx.pid(), monitor);
+                crate::signals::erts_proc_sig_send_demonitor(ctx.esdp(), ctx.tracee(), monitor);
             }
             Some(crate::proc_create::OriginMonitor::Port {
                 port_id: Some(port_id),

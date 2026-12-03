@@ -65,6 +65,29 @@ fn compare(erl: &RefErl, module: &str, function: &str, args: &[OwnedTerm], sched
         args.len()
     );
 }
+
+#[test]
+fn compressed_updates_and_memory_match_otp_29() {
+    let erl = fixture(STORAGE, 8);
+    for kind in ["set", "ordered_set"] {
+        compare(&erl, STORAGE, "compressed_updates", &[atom(kind)], 8);
+    }
+}
+
+#[test]
+fn compressed_nested_binaries_and_memory_match_otp_29() {
+    let erl = fixture(STORAGE, 8);
+    for kind in ["set", "ordered_set"] {
+        compare(
+            &erl,
+            STORAGE,
+            "compressed_nested_binaries",
+            &[atom(kind)],
+            8,
+        );
+    }
+}
+
 fn key(seed: u64) -> OwnedTerm {
     let n = ((seed >> 16) % 40) as i64;
     if seed & 8 == 0 {

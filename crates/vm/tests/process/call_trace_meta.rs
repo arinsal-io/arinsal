@@ -7,7 +7,7 @@ use arinsal_etf::OwnedTerm;
 const SOURCE: &str = r#"
 -module(call_trace_meta_diff).
 -export([meta_calls/0, meta_info/0, call_time_info/0, timem_all_snapshot/0, bif_local/0, on_load_info/0,
-         call_memory_info/0, timestamps/0, set_on_link_ordering/0,
+         call_memory_info/0, timestamps/0, set_on_link_ordering/0, set_on_first_link_sessions/0,
          trace_info_killed/0]).
 -export([tik_foo/0]).
 -export([outer/1, inner/1]).
@@ -174,6 +174,27 @@ set_on_link_ordering() ->
 trace_relay(Parent) ->
     receive Event -> Parent ! Event, trace_relay(Parent) end.
 
+set_on_first_link_sessions() ->
+    Parent = self(),
+    Tracer = spawn(fun() -> trace_relay(Parent) end),
+    First = trace:session_create(first_link, Tracer, []),
+    Every = trace:session_create(every_link, Tracer, []),
+    1 = trace:process(First, Parent, true, [procs, set_on_first_link]),
+    1 = trace:process(Every, Parent, true, [procs, set_on_link]),
+    C1 = spawn(fun() -> receive stop -> ok end end),
+    C2 = spawn(fun() -> receive stop -> ok end end),
+    M = monitor(process, C1),
+    true = link(C1),
+    true = link(C2),
+    Flags = [trace:info(S, P, flags) || S <- [First, Every], P <- [Parent, C1, C2]],
+    true = demonitor(M, [flush]),
+    true = trace:session_destroy(First),
+    true = trace:session_destroy(Every),
+    C1 ! stop,
+    C2 ! stop,
+    exit(Tracer, kill),
+    Flags.
+
 link_event(Parent, Child, {trace, Parent, link, Child}) -> parent_link;
 link_event(Parent, Child, {trace, Child, getting_linked, Parent}) -> child_linked;
 link_event(_, _, _) -> unexpected.
@@ -282,6 +303,11 @@ fn on_load_pattern_flags() {
 #[test]
 fn set_on_link_trace_state_precedes_the_link_signal() {
     check("set_on_link_ordering");
+}
+
+#[test]
+fn trace_first_link_with_a_pending_monitor_and_multiple_sessions() {
+    check("set_on_first_link_sessions");
 }
 
 #[test]

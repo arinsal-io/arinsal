@@ -71,10 +71,8 @@ pub(crate) struct Runtime {
     pub(crate) persistent_terms: &'static arinsal_pterm::Store,
     /// `thr_prog_op` of erl_bif_persistent.c: the later-op node of a table update.
     pub(crate) persistent_term_later_op: arinsal_sched::ErtsThrPrgrLaterOp,
-    /// Pid `table_updater` resumes after thread progress.
-    pub(crate) persistent_term_resume_pid: std::sync::atomic::AtomicU64,
-    /// Owner word `table_updater` passes to `release_update_permission`.
-    pub(crate) persistent_term_resume_owner: std::sync::atomic::AtomicU64,
+    /// Persistent-term update permission and its wait queue.
+    pub(crate) persistent_term_permission: crate::natives::erl_bif_persistent::UpdatePermission,
 }
 
 /// Suspend-monitor pause of one process's receive timeout (erts `ErtsPausedProcTimer`): the

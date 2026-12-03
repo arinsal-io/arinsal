@@ -66,11 +66,9 @@ fn tracking() -> bool {
     cfg!(test) || active()
 }
 
-/// Record a live `VecHeap` chunk. Literal areas, persistent terms, and the
-/// process dictionary are all `VecHeap`s; module literals are private, so the
-/// checker recognizes them by this table instead of a back-pointer.
-#[cfg(any(feature = "validate-terms", debug_assertions, test))]
-pub(crate) fn note_stable_range(start: usize, bytes: usize) {
+/// Record the address and size of a live, stable heap or literal allocation.
+/// The allocation owner removes the range before freeing or moving it.
+pub fn note_stable_range(start: usize, bytes: usize) {
     if !tracking() || bytes == 0 {
         return;
     }
@@ -81,9 +79,8 @@ pub(crate) fn note_stable_range(start: usize, bytes: usize) {
     });
 }
 
-/// Drop a chunk previously passed to [`note_stable_range`].
-#[cfg(any(feature = "validate-terms", debug_assertions, test))]
-pub(crate) fn forget_stable_range(start: usize) {
+/// Remove the live heap or literal range recorded by [`note_stable_range`].
+pub fn forget_stable_range(start: usize) {
     if !tracking() {
         return;
     }

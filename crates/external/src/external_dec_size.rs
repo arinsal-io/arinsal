@@ -8,15 +8,16 @@ use arinsal_term::erl_term::BIG_ARITY_MAX;
 /// `ctx->u.sc`: the state of `decoded_size` between slices.
 // Port of erts/emulator/beam/external.c (B2TContext.u.sc), OTP-29.1.1.
 #[derive(Default)]
-pub(crate) struct B2tSizeState {
+pub struct B2tSizeState {
     walk: Option<B2tSizeWalk>,
-    pub(crate) validation: Option<B2tValidation>,
+    /// Proof for resuming decoding over the same byte buffer.
+    pub validation: Option<B2tValidation>,
 }
 
 /// Fields saved by `decoded_size` only when the size pass yields.
 struct B2tSizeWalk {
     /// `lext_state`: the block hash of a `LOCAL_EXT` term that yielded.
-    lext_state: Option<arinsal_external::BlockHashWalk>,
+    lext_state: Option<crate::BlockHashWalk>,
     ep: usize,
     atom_extra_skip: usize,
     heap_size: usize,
@@ -31,18 +32,26 @@ pub(super) use arinsal_term::dist_ext::B2tValidation;
 /// Input whose lengths and encoded term structure completed the `decoded_size` pass.
 // Port of erts/emulator/beam/external.c (`decoded_size` before `dec_term`), OTP-29.1.1.
 #[derive(Clone, Copy)]
-pub(crate) struct ValidatedBytes<'a>(&'a [u8]);
+pub struct ValidatedBytes<'a>(&'a [u8], bool);
 
 impl<'a> ValidatedBytes<'a> {
-    pub(crate) fn as_slice(self) -> &'a [u8] {
+    pub(super) fn as_slice(self) -> &'a [u8] {
         self.0
+    }
+
+    pub(super) fn ets(bytes: &'a [u8]) -> Self {
+        Self(bytes, true)
+    }
+
+    pub(super) fn internal_tags(self) -> bool {
+        self.1
     }
 }
 
 impl<'a> ValidatedBytes<'a> {
     /// `bytes`, when the size pass accepted exactly them.
-    pub(crate) fn of(validation: Option<B2tValidation>, bytes: &'a [u8]) -> Option<Self> {
-        validation?.covers(bytes).then_some(Self(bytes))
+    pub fn of(validation: Option<B2tValidation>, bytes: &'a [u8]) -> Option<Self> {
+        validation?.covers(bytes).then_some(Self(bytes, false))
     }
 }
 
@@ -50,10 +59,26 @@ impl<'a> ValidatedBytes<'a> {
 /// words once every term was walked, `None` when `reds` ran out first. Every length is
 /// checked against `endp` here; `dec_term` relies on it.
 // Port of erts/emulator/beam/external.c (decoded_size), OTP-29.1.1.
-pub(crate) fn decoded_size(
+pub fn decoded_size(
     bytes: &[u8],
     sc: &mut B2tSizeState,
     reds: &mut i64,
+) -> Result<Option<usize>, TermError> {
+    decoded_size_int(bytes, sc, reds, false)
+}
+
+/// Count the words needed to decode the first stored ETS field.
+// Port of erts/emulator/beam/external.c (erts_decode_ext_size_ets), OTP-29.1.1.
+pub fn erts_decode_ext_size_ets(bytes: &[u8]) -> Result<usize, TermError> {
+    let mut reds = i64::MAX;
+    decoded_size_int(bytes, &mut B2tSizeState::default(), &mut reds, true)?.ok_or(TermError::BadArg)
+}
+
+fn decoded_size_int(
+    bytes: &[u8],
+    sc: &mut B2tSizeState,
+    reds: &mut i64,
+    internal_tags: bool,
 ) -> Result<Option<usize>, TermError> {
     const SMALL_MAP_LIMIT: usize = 32;
     const ERL_ONHEAP_BIN_LIMIT: usize = 64;
@@ -152,8 +177,7 @@ pub(crate) fn decoded_size(
             if ep <= start {
                 return Err(error());
             }
-            let walk = lext_state
-                .get_or_insert_with(|| arinsal_external::BlockHashWalk::local(ep - start));
+            let walk = lext_state.get_or_insert_with(|| crate::BlockHashWalk::local(ep - start));
             let (done, hashed) = walk.step(&bytes[start..ep], remaining_reds.max(0) as usize);
             if !done {
                 remaining_reds = 0;
@@ -219,11 +243,11 @@ pub(crate) fn decoded_size(
                     skip2!(1, atom_extra_skip);
                     atom_extra_skip = 0;
                 }
-                73 => {
+                crate::ATOM_INTERNAL_REF2 => {
                     skip2!(2, atom_extra_skip);
                     atom_extra_skip = 0;
                 }
-                75 => {
+                crate::ATOM_INTERNAL_REF3 => {
                     skip2!(3, atom_extra_skip);
                     atom_extra_skip = 0;
                 }
@@ -254,7 +278,7 @@ pub(crate) fn decoded_size(
                 }
                 106 => {
                     if atom_extra_skip != 0 {
-                        if lext_hash.is_none() {
+                        if !internal_tags && lext_hash.is_none() {
                             return Err(error());
                         }
                         skip!(atom_extra_skip);
@@ -326,6 +350,17 @@ pub(crate) fn decoded_size(
                     let n = peek32!() as usize;
                     skip!(n + 5);
                     words!(binary_words(n));
+                }
+                crate::BINARY_INTERNAL_REF | crate::BITSTRING_INTERNAL_REF if internal_tags => {
+                    if tag == crate::BITSTRING_INTERNAL_REF {
+                        skip!(crate::SUB_BITS_BYTES);
+                    }
+                    skip!(crate::BIN_REF_BYTES);
+                    words!((crate::SUB_BITS_BYTES + crate::BIN_REF_BYTES) / size_of::<u64>());
+                }
+                crate::MAGIC_REF_INTERNAL_REF if internal_tags => {
+                    skip!(crate::MAGIC_REF_BYTES);
+                    words!(crate::MAGIC_REF_BYTES / size_of::<u64>());
                 }
                 113 => addterms!(3usize),
                 112 => {

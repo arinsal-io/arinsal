@@ -1428,8 +1428,15 @@ fn send_copy_request(process: &mut Process, args: &[Term]) -> Result<Term, VmErr
     // (erts_schedule_cla_gc) at the target's user priority.
     arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
         if how == Some(atoms::INIT) {
+            let c_p = process
+                .signal_probe()
+                .expect("literal collector holds MAIN");
             crate::natives::sys::erts_proc_sig_send_cla_request(
-                esdp, runtime, requester, target, req_id,
+                esdp,
+                runtime,
+                c_p.process::<Process>(),
+                target,
+                req_id,
             );
             return;
         }

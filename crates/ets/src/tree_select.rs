@@ -213,7 +213,7 @@ impl Table {
         let mut runner = program.runner();
         let true_atom = Term::atom(global_true());
         let mut evaluate = |object: &StoredTerm| {
-            object.with_term_for_filter(keypos, |term, _| {
+            object.with_term_for_filter(keypos, crate::TREE_DBTERM_OFFSET, |term, _| {
                 runner.run_temporary(term, context, |result| {
                     Ok(match (operation, result) {
                         (SelectModify::Delete, Some(result)) if result == true_atom => {
@@ -221,7 +221,7 @@ impl Table {
                         }
                         (SelectModify::Replace, Some(result)) => {
                             catree::SelectModifyAction::Replace(StoredTerm::copy_for_table(
-                                result, compressed, keypos, 3,
+                                result, compressed, keypos,
                             )?)
                         }
                         _ => catree::SelectModifyAction::Keep,
@@ -342,17 +342,21 @@ impl Table {
             after,
             TREE_SELECT_ITERATIONS,
             |object| {
-                object.with_term_for_filter(self.options.keypos, |term, stored| {
-                    if let Some(result) =
-                        runner.run_with_context_sized(term, dst, context, stored, None)?
-                    {
-                        accum = TermBuilder::new(dst).cons(result, accum);
-                        if chunk_size != 0 {
-                            got += 1;
+                object.with_term_for_filter(
+                    self.options.keypos,
+                    crate::TREE_DBTERM_OFFSET,
+                    |term, stored| {
+                        if let Some(result) =
+                            runner.run_with_context_sized(term, dst, context, stored, None)?
+                        {
+                            accum = TermBuilder::new(dst).cons(result, accum);
+                            if chunk_size != 0 {
+                                got += 1;
+                            }
                         }
-                    }
-                    Ok(chunk_size != 0 && got == chunk_size)
-                })
+                        Ok(chunk_size != 0 && got == chunk_size)
+                    },
+                )
             },
         )?;
         Ok((end, accum, got))
@@ -370,12 +374,16 @@ impl Table {
         let mut runner = program.runner();
         let mut count = 0;
         let end = self.tree_scan(program, true, after, TREE_SELECT_ITERATIONS, |object| {
-            object.with_term_for_filter(self.options.keypos, |term, _| {
-                runner.run_temporary(term, context, |result| {
-                    count += usize::from(result == Some(true_atom));
-                    Ok(false)
-                })
-            })
+            object.with_term_for_filter(
+                self.options.keypos,
+                crate::TREE_DBTERM_OFFSET,
+                |term, _| {
+                    runner.run_temporary(term, context, |result| {
+                        count += usize::from(result == Some(true_atom));
+                        Ok(false)
+                    })
+                },
+            )
         })?;
         Ok((end, count))
     }
