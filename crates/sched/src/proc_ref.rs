@@ -253,11 +253,6 @@ impl<M: SignalMessage> SignalProbe<M> {
         self.field(self.process_ptr::<T>().process)
     }
 
-    /// The immutable `p->u.initial` of the real process.
-    pub fn initial_mfa<T: Task<Message = M>>(&self) -> &arinsal_term::ErtsCodeMfa {
-        self.process::<T>().initial_mfa()
-    }
-
     /// The process named by this probe, borrowed without taking a reference.
     #[inline(always)]
     pub(crate) fn process_ptr<T: Task<Message = M>>(&self) -> ProcPtr<T> {

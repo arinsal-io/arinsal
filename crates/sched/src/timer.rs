@@ -961,7 +961,7 @@ fn proc_timeout_common<T: crate::Task>(
             let state = process.shared.input.state().load(Ordering::Acquire);
             process.shared.input.release_receive_lock();
             if state & (crate::psflg::ACTIVE | crate::psflg::EXITING) == 0 {
-                esdp.run_queue.schedule_process(process, Some(state));
+                esdp.run_queue.schedule_process(process, Some(state), 0);
             }
             true
         })
@@ -1675,8 +1675,8 @@ mod tests {
         wheel.bump_timers(10);
         let node = process.input.fetch_first().0.expect("timer message");
         similar_asserts::assert_eq!(node.from(), Term::atom(atoms::CLOCK_SERVICE));
-        let (words, inline) = node.split_message();
-        assert!(inline.is_none());
+        assert!(node.fragment_words().is_none());
+        let words = node.message_words();
         similar_asserts::assert_eq!(words.token, Term::atom(atoms::UNDEFINED));
         similar_asserts::assert_eq!(words.term, copied);
         assert!(words.has_heap_frag());

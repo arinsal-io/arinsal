@@ -90,14 +90,12 @@ impl Task for Process {
     }
 
     // Port of erts/emulator/beam/erl_process.c:10287-10293 (erts_schedule), OTP-29.1.1.
-    fn trace_schedule_in(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData, state: u32) {
-        esdp.with_ctx(c_p, |c_p, ctx| {
-            let exiting = state & arinsal_sched::psflg::EXITING != 0;
-            let trace_flags = ctx.erts_trace_flags();
-            if trace_flags != 0 || exiting {
-                trace_schedule_in_procs(c_p, ctx, trace_flags, exiting);
-            }
-        });
+    #[inline]
+    fn trace_schedule_in(c_p: &CP<'_>, state: u32) {
+        let flags = c_p.process().erts_trace_flags();
+        if flags & !crate::trace::F_SENSITIVE != 0 {
+            trace_schedule_in(c_p, state);
+        }
     }
 
     // Port of erts/emulator/beam/erl_process.c:10293-10470 (erts_schedule, schedule-in of the
@@ -205,15 +203,15 @@ impl Task for Process {
     // (ERTS_IS_P_TRACED_FL(p, F_TRACE_CALLS | F_TRACE_SCHED_EXIT | F_TRACE_SCHED |
     // F_TRACE_SCHED_PROCS)) trace_schedule_out(p, state)`), OTP-29.1.1: a process that
     // finished its exit is freed (ERTS_PSFLG_FREE) and has reported `out_exited` itself.
-    fn trace_schedule_out(c_p: &mut CP<'_>, esdp: &ErtsSchedulerData) {
-        esdp.with_ctx(c_p, |c_p, ctx| {
-            // `ERTS_TRACE_FLAGS(p)` is read once, from the process struct.
-            let trace_flags = ctx.erts_trace_flags();
-            let exiting = crate::proc_create::raw::has_exit_cont(c_p);
-            if trace_flags != 0 || exiting {
-                trace_schedule_out_procs(c_p, ctx, trace_flags, exiting);
-            }
-        })
+    #[inline]
+    fn trace_schedule_out(c_p: &CP<'_>, state: u32) {
+        let flags = c_p.process().erts_trace_flags();
+        if crate::trace::is_traced_word(
+            flags,
+            crate::trace::CALL | crate::trace::EXITING | crate::trace::SCHED_PROCS,
+        ) {
+            trace_schedule_out(c_p, state, flags);
+        }
     }
 
     fn trace_flush_task(pid: Pid) -> Option<crate::signals::Pending> {
@@ -249,6 +247,7 @@ impl Task for Process {
     }
 
     fn scheduler_shutdown(&mut self) {
+        crate::proc_create::raw::discard_exit_continuation(self);
         // The probe holds a reference to this process's own struct.
         self.set_signal_probe(None);
         if let Some(pid) = self.self_pid() {
@@ -348,49 +347,6 @@ impl Process {
             .expect("erts_proc_sched_data: called on a scheduler thread")
     }
 
-    // Port of erts/emulator/beam/erl_process.c:10508-10546 (trace_schedule_in), OTP-29.1.1: an
-    // exiting process that resumes its exit (`p->u.terminate` set) reports `in_exiting`,
-    // any other `in`; a call-time traced process starts its schedule-in time break.
-    // The caller tests the trace flags first (erl_process.c:10292: `if (ERTS_IS_P_TRACED_FL(p,
-    // ...) || p->u.terminate)`).
-    #[cold]
-    #[inline(never)]
-    fn trace_schedule_in(c_p: &mut CP<'_>, ctx: &mut RunCtx<'_, crate::Process>, exiting: bool) {
-        let zero = Term::small(0).expect("small zero");
-        let (class, name, mfa) = if exiting {
-            (crate::trace::EXITING, "in_exiting", zero)
-        } else {
-            (
-                crate::trace::RUNNING,
-                "in",
-                crate::trace::raw::running_mfa(c_p).unwrap_or(zero),
-            )
-        };
-        crate::trace::trace_sched(c_p, ctx, class, name, &[mfa]);
-    }
-
-    // Port of erts/emulator/beam/erl_process.c:10548-10570 (trace_schedule_out), OTP-29.1.1: a
-    // process that yields in its exit reports `out_exiting`, any other `out`. A process that
-    // finished its exit is freed (ERTS_PSFLG_FREE in `p->state`) and has reported `out_exited`
-    // itself.
-    // The caller tests the trace flags first (erl_process.c:9715: `if (ERTS_IS_P_TRACED_FL(p,
-    // ...))`).
-    #[cold]
-    #[inline(never)]
-    fn trace_schedule_out(c_p: &mut CP<'_>, ctx: &mut RunCtx<'_, crate::Process>, exiting: bool) {
-        let zero = Term::small(0).expect("small zero");
-        let (class, name, mfa) = if exiting {
-            (crate::trace::EXITING, "out_exiting", zero)
-        } else {
-            (
-                crate::trace::RUNNING,
-                "out",
-                crate::trace::raw::running_mfa(c_p).unwrap_or(zero),
-            )
-        };
-        crate::trace::trace_sched(c_p, ctx, class, name, &[mfa]);
-    }
-
     /// Terminates the process with the exception `error` found no catch for: `{Value,
     /// Stacktrace}` for an error (add_stacktrace), the EXF_LOG message, then
     /// `erts_do_exit_process`.
@@ -406,70 +362,46 @@ impl Process {
             eprintln!("arinsal boot: process {:?} exited: {error}", ctx.pid());
         }
         // erl_process.c:14173 (erts_do_exit_process: `p->arity = 0`) runs inside.
-        self.erts_do_exit_process(&mut Vm {}, ctx, reason);
+        self.erts_do_exit_process(ctx, reason);
     }
 }
 
-/// The schedule-in trace events of a process whose `ERTS_TRACE_FLAGS(p)` is `trace_flags`
-/// (nonzero) or that resumes its exit: `in`/`in_exiting` and the `running_procs` event.
-// Port of erts/emulator/beam/erl_process.c:10292 (erts_schedule: `if (ERTS_IS_P_TRACED_FL(p,
-// ...)) trace_schedule_in(p, state)`) and erl_trace.c:704-716 (trace_sched), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_process.c:10508 (trace_schedule_in), OTP-29.1.1.
 #[cold]
-#[inline(never)]
-fn trace_schedule_in_procs(
-    c_p: &mut CP<'_>,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    trace_flags: u32,
-    exiting: bool,
-) {
-    let event_flag = if exiting {
-        crate::trace::EXITING
+fn trace_schedule_in(c_p: &CP<'_>, state: u32) {
+    let delay = arinsal_sched::erts_thr_progress_unmanaged_delay();
+    let (flags, name) = if state & arinsal_sched::psflg::EXITING != 0
+        && !c_p.process().termination_data().is_null()
+    {
+        (crate::trace::EXITING, "in_exiting")
     } else {
-        crate::trace::RUNNING
+        (crate::trace::SCHED_PROCS, "in")
     };
-    if crate::trace::is_traced_word(trace_flags, event_flag) {
-        Process::trace_schedule_in(c_p, ctx, exiting);
+    crate::trace::trace_sched_in(c_p.process(), flags, name);
+    if crate::trace::is_traced_word(c_p.process().erts_trace_flags(), crate::trace::CALL) {
+        crate::proc_create::raw::schedule_time_break(c_p, false);
     }
-    if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::CALL) {
-        crate::proc_create::raw::schedule_time_break(c_p, ctx.pid(), false);
-    }
-    if trace_flags & crate::trace::F_SENSITIVE == 0
-        && u64::from(trace_flags) & crate::trace::RUNNING_PROCS != 0
-    {
-        crate::trace::trace_sched(c_p, ctx, crate::trace::RUNNING_PROCS, "in", &[]);
-    }
+    delay.continue_();
 }
 
-/// The schedule-out trace events of a process whose `ERTS_TRACE_FLAGS(p)` is `trace_flags`
-/// (nonzero) or that yields in its exit: the `running_procs` event, then `out`/`out_exiting`
-/// unless the process finished its exit (ERTS_PSFLG_FREE: it reported `out_exited` itself).
-// Port of erts/emulator/beam/erl_process.c:9715-9718 (erts_schedule: `if
-// (ERTS_IS_P_TRACED_FL(p, F_TRACE_CALLS | F_TRACE_SCHED_EXIT | F_TRACE_SCHED |
-// F_TRACE_SCHED_PROCS)) trace_schedule_out(p, state)`), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_process.c:10550 (trace_schedule_out), OTP-29.1.1.
 #[cold]
-#[inline(never)]
-fn trace_schedule_out_procs(
-    c_p: &mut CP<'_>,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    trace_flags: u32,
-    exiting: bool,
-) {
-    if trace_flags & crate::trace::F_SENSITIVE == 0
-        && u64::from(trace_flags) & crate::trace::RUNNING_PROCS != 0
+fn trace_schedule_out(c_p: &CP<'_>, state: u32, flags: u32) {
+    let delay = arinsal_sched::erts_thr_progress_unmanaged_delay();
+    if crate::trace::is_traced_word(flags, crate::trace::CALL)
+        && state & arinsal_sched::psflg::FREE == 0
     {
-        crate::trace::trace_sched(c_p, ctx, crate::trace::RUNNING_PROCS, "out", &[]);
+        crate::proc_create::raw::schedule_time_break(c_p, true);
     }
-    if ctx.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::FREE == 0 {
-        if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::CALL) {
-            crate::proc_create::raw::schedule_time_break(c_p, ctx.pid(), true);
-        }
-        let event_flag = if exiting {
-            crate::trace::EXITING
-        } else {
-            crate::trace::RUNNING
-        };
-        if crate::trace::is_traced_word(ctx.erts_trace_flags(), event_flag) {
-            Process::trace_schedule_out(c_p, ctx, exiting);
-        }
+    let (class, name) = if state & arinsal_sched::psflg::EXITING != 0
+        && !c_p.process().termination_data().is_null()
+    {
+        (crate::trace::EXITING, "out_exiting")
+    } else {
+        (crate::trace::SCHED_PROCS, "out")
+    };
+    if crate::trace::is_traced_word(flags, class) {
+        crate::trace::trace_sched(c_p.process(), class, name);
     }
+    delay.continue_();
 }

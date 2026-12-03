@@ -77,9 +77,8 @@ pub(crate) fn nif_select_signal_data(node: &MessageNode) -> (Term, RawFd) {
 /// Read the fragment tail of a prepared GEN_EXIT.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (get_exit_signal_data), OTP-29.1.1.
 pub(in crate::process) fn exit_signal_data(
-    fragment: Option<&arinsal_term::message::FragmentMut<'_>>,
+    fragment: &arinsal_term::message::FragmentMut<'_>,
 ) -> arinsal_term::message::ExitSignalData {
-    let fragment = fragment.expect("GEN_EXIT has a fragment");
     // SAFETY: GEN_EXIT is published only after constructing ErtsExitSignalData in the tail.
     unsafe { fragment.exit_signal_data() }
 }

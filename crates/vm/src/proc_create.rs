@@ -218,15 +218,11 @@ pub struct Process {
     pub(crate) dirty_sys_tasks: Vec<crate::signals::Pending>,
     /// `p->parent` when the spawning process is external.
     pub(crate) parent_external: Option<Box<arinsal_etf::OwnedTerm>>,
-    /// Literal-area release hold while an exiting process is still running dirty.
-    pub(crate) rla_block: Option<arinsal_pterm::RlaBlock>,
     /// Receive-timeout pause for the active suspends (`ErtsPausedProcTimer`).
     pub(crate) timer_pause: Option<crate::process::TimerPause>,
     /// `p->parent` (erl_process.c:12756): the spawning process, `None` (`undefined`) for the
     /// first process; a remote parent's external pid is `parent_external`.
     pub(crate) parent: Option<arinsal_sched::Pid>,
-    /// `p->u.terminate`. erts reuses the initial-call union.
-    exit_cont: Option<raw::ContinueExitTrap>,
     /// Outermost `apply` operands that must stay GC roots.
     pub(crate) apply_inline: [Term; 3],
     pub(crate) apply_inline_len: u8,
@@ -432,8 +428,7 @@ impl Process {
     // Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon.id) and erl_process.c
     // (erl_create_process: `p->common.id` from erts_ptab_new_element), OTP-29.1.1.
     pub(crate) fn self_pid(&self) -> Option<arinsal_sched::Pid> {
-        let word = self.heap.abi.self_pid;
-        (word & 15 == 3).then(|| arinsal_sched::Pid::from_pixdata(word >> 4))
+        arinsal_sched::Pid::from_term(arinsal_term::raw::term_from_bits(self.heap.abi.self_pid))
     }
 
     /// Words of the Erlang stack as erts counts them, with the frames of a trapped call.
@@ -569,10 +564,6 @@ impl Process {
         self.heap.abi.i = pc.unwrap_or(0) as *const std::ffi::c_void;
     }
     #[inline(always)]
-    pub(crate) fn set_exit_cont(&mut self, state: Option<raw::ContinueExitTrap>) {
-        self.exit_cont = state;
-    }
-    #[inline(always)]
     pub(crate) fn signal_probe(
         &self,
     ) -> Option<&arinsal_sched::SignalProbe<crate::process::Message>> {
@@ -587,8 +578,8 @@ impl Process {
     }
     /// `p->u.initial` in the allocated process block.
     // Port of erts/emulator/beam/erl_process.h:1116 (struct process.u), OTP-29.1.1.
-    pub(crate) fn initial_mfa(&self) -> Option<&arinsal_term::ErtsCodeMfa> {
-        self.signal_probe().map(|probe| probe.initial_mfa::<Self>())
+    pub(crate) fn initial_mfa(&self) -> Option<arinsal_term::ErtsCodeMfa> {
+        self.signal_probe().map(raw::initial_mfa)
     }
     /// The middle signal queue.
     #[inline(always)]
@@ -702,10 +693,8 @@ impl Process {
             persistent_get_all: None,
             dirty_sys_tasks: Vec::new(),
             parent_external: None,
-            rla_block: None,
             timer_pause: None,
             parent: None,
-            exit_cont: None,
             apply_inline: [Term::NIL, Term::NIL, Term::NIL],
             apply_inline_len: 0,
             native_continuation_resume: false,
@@ -811,6 +800,8 @@ pub(crate) enum EtsInsert {
 /// Port of erts/emulator/beam/erl_process.c:14160 (erts_continue_exit_process trap state),
 /// OTP-29.1.1: the part of process exit that is resumed after a yield.
 pub(crate) struct ExitCont {
+    /// Literal-area release hold carried from exit cleanup to `delete_process`.
+    pub(crate) block_rla_ref: u32,
     pub(crate) reason: arinsal_term::Term,
     /// `proc_btm_rbt_yield_state_t` for a suspended timer-tree destruction.
     pub(crate) timer_yield_state: Option<arinsal_sched::BifTimerYieldState>,
@@ -921,7 +912,6 @@ mod layout_report {
         );
         eprintln!("  Process.inbox {}", size_of_val(&process.inbox));
         eprintln!("  Process.parent {}", size_of_val(&process.parent));
-        eprintln!("  Process.exit_cont {}", size_of_val(&process.exit_cont));
         eprintln!(
             "  Process.apply_inline {}",
             size_of_val(&process.apply_inline)

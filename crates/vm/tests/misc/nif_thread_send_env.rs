@@ -354,13 +354,16 @@ fn nif_thread_send_null_and_alloc_env_match_erts() {
             %% erts_queue_message forces the token to am_undefined, so the label survives.
             Label = seq_trace:get_token(label),
             seq_trace:set_token([]),
+            seq_trace:set_token(label, 7),
             ok = send_from_proc(Parent),
             ProcMsgs = drain([]),
+            ProcLabel = seq_trace:get_token(label),
+            seq_trace:set_token([]),
             erlang:trace(Parent, false, [send, 'receive']),
             erlang:trace_pattern('receive', false, []),
             Tracer ! {{stop, self()}},
             Events = receive {{events, E}} -> E after 2000 -> timeout end,
-            norm({{ThreadMsgs, Label, ProcMsgs, lists:sort(Events)}}, Parent)."#,
+            norm({{ThreadMsgs, Label, ProcMsgs, ProcLabel, lists:sort(Events)}}, Parent)."#,
         dir.join("nifthr_env").display()
     );
     compile_beam(&erl, &dir, "nifthr_env", &source);

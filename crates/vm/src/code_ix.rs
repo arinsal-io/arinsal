@@ -19,7 +19,7 @@ pub(crate) use raw::{later_data, magic_from_later_data, magic_payload as raw_mag
 
 use crate::Process;
 use crate::process::Runtime;
-use arinsal_sched::{ErtsThrPrgrLaterOp, ProcRef, psflg, pxsflg};
+use arinsal_sched::{ErtsMiscAuxWorkFunction, ErtsThrPrgrLaterOp, ProcRef, psflg, pxsflg};
 pub(crate) use arinsal_term::code_ix::{erts_active_code_ix, erts_staging_code_ix};
 use arinsal_term::code_ix::{set_active_code_ix, the_staging_code_index};
 
@@ -36,15 +36,15 @@ pub(crate) struct CodePermission {
 struct CodePermissionState {
     seized: bool,
     owner: Option<usize>,
-    aux_owner: Option<usize>,
+    aux_owner: Option<(ErtsMiscAuxWorkFunction, usize)>,
     queue: raw::CodePermissionQueue,
 }
 
 enum CodePermissionWaiter {
     Process(ProcRef<Process>),
     Auxiliary {
-        key: usize,
-        work: Arc<dyn Fn() + Send + Sync>,
+        func: ErtsMiscAuxWorkFunction,
+        arg: usize,
     },
 }
 
@@ -57,7 +57,7 @@ impl CodePermission {
     }
 
     // Port of erts/emulator/beam/code_ix.c:215-290 (try_seize_code_permission), OTP-29.1.1.
-    fn try_seize(&self, c_p: &mut Process) -> bool {
+    fn try_seize(&self, c_p: &Process) -> bool {
         let probe = c_p.signal_probe().expect("code permission has a caller");
         let xstate = probe.proc_xstate();
         if xstate.load(Ordering::Relaxed) & self.handover_flag != 0 {
@@ -79,18 +79,20 @@ impl CodePermission {
     }
 
     // Port of erts/emulator/beam/code_ix.c:215-290 (try_seize_code_permission), OTP-29.1.1.
-    fn try_seize_aux(&self, key: usize, work: Arc<dyn Fn() + Send + Sync>) -> bool {
+    fn try_seize_aux(&self, func: ErtsMiscAuxWorkFunction, arg: usize) -> bool {
         let mut perm = self.lock.lock().unwrap();
         if perm.seized {
-            if perm.aux_owner == Some(key) {
+            if perm.aux_owner.is_some_and(|(owner, owner_arg)| {
+                std::ptr::fn_addr_eq(owner, func) && owner_arg == arg
+            }) {
                 return true;
             }
             perm.queue
-                .push(CodePermissionWaiter::Auxiliary { key, work });
+                .push(CodePermissionWaiter::Auxiliary { func, arg });
             return false;
         }
         perm.seized = true;
-        perm.aux_owner = Some(key);
+        perm.aux_owner = Some((func, arg));
         true
     }
 
@@ -125,16 +127,16 @@ impl CodePermission {
                         scheduler.erts_resume_process_locked(&waiter, &mut status);
                     }
                 }
-                CodePermissionWaiter::Auxiliary { key, work } => {
+                CodePermissionWaiter::Auxiliary { func, arg } => {
                     perm.seized = true;
-                    perm.aux_owner = Some(key);
+                    perm.aux_owner = Some((func, arg));
                     let scheduler_id =
                         arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
                             esdp.scheduler_id()
                                 .expect("permission release runs on a normal scheduler")
                         })
                         .expect("permission release runs on a scheduler");
-                    scheduler.erts_schedule_misc_aux_work(scheduler_id, move || work());
+                    arinsal_sched::erts_schedule_misc_aux_work(scheduler_id, func, Box::new(arg));
                 }
             }
         }
@@ -143,7 +145,7 @@ impl CodePermission {
 
 /// Seize code modification permission or suspend the caller in its FIFO.
 // Port of erts/emulator/beam/code_ix.c:378 (erts_try_seize_code_mod_permission), OTP-29.1.1.
-pub(crate) fn try_seize_code_mod_permission(c_p: &mut Process) -> bool {
+pub(crate) fn try_seize_code_mod_permission(c_p: &Process) -> bool {
     c_p.runtime.code.code_mod_permission.try_seize(c_p)
 }
 
@@ -151,10 +153,10 @@ pub(crate) fn try_seize_code_mod_permission(c_p: &mut Process) -> bool {
 // Port of erts/emulator/beam/code_ix.c:363 (erts_try_seize_code_mod_permission_aux), OTP-29.1.1.
 pub(crate) fn try_seize_code_mod_permission_aux(
     runtime: &Runtime,
-    key: usize,
-    work: Arc<dyn Fn() + Send + Sync>,
+    func: ErtsMiscAuxWorkFunction,
+    arg: usize,
 ) -> bool {
-    runtime.code.code_mod_permission.try_seize_aux(key, work)
+    runtime.code.code_mod_permission.try_seize_aux(func, arg)
 }
 
 /// Release code modification permission and hand it to the next eligible waiter.

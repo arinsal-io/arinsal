@@ -141,16 +141,7 @@ pub(crate) fn send_trace_message(
         return false;
     };
     scheduler.enif_send_trace(tracee, caller, target, || {
-        if msg_env.is_null() {
-            crate::process::Message::copy_from(msg).ok()
-        } else {
-            let mut message =
-                crate::process::Message::from_nif_env(msg, arinsal_nif::take_message_heap(msg_env));
-            if let Some(sender) = caller {
-                super::nif::message_env_seq_token(sender, target, &mut message);
-            }
-            Some(message)
-        }
+        super::nif::prepare_send_message(caller, target, msg, msg_env).ok()
     })
 }
 

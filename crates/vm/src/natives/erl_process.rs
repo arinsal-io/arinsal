@@ -363,13 +363,12 @@ pub(crate) fn erl_create_process(
         );
     })?;
     if crate::trace::spawn_interested(parent, parent_pid, &spawned) {
-        trace_spawn(parent, reg, pid, (module, function, args), so.link)?;
+        trace_spawn(parent, &spawned, (module, function, args), so.link)?;
     }
     let mut seq_reply_token = Term::NIL;
     if seq_spawn {
         seq_reply_token = seq_spawn_events(
             parent,
-            reg,
             parent_pid,
             &mut spawned,
             (module, function, args, arity),
@@ -402,25 +401,24 @@ pub(crate) fn erl_create_process(
 #[cold]
 #[inline(never)]
 fn trace_spawn(
-    parent: &mut Process,
-    reg: *mut u64,
-    child: Pid,
+    parent: &Process,
+    child: &arinsal_sched::SpawnedProcess<crate::process::Message>,
     mfa: (Term, Term, Term),
     linked: bool,
 ) -> Result<(), VmError> {
     let (module, function, args) = mfa;
-    let mfa = {
-        let mut heap = arinsal_term::ProcessHeapHandle(&mut parent.heap);
-        let arg_list = TermBuilder::new(&mut heap)
-            .list_from_iter(crate::signals::list(args).unwrap_or_default())
-            .map_err(|error| VmError::Unsupported(format!("spawn trace args: {error:?}")))?;
-        TermBuilder::new(&mut heap)
-            .tuple(&[module, function, arg_list])
-            .map_err(|error| VmError::Unsupported(format!("spawn trace MFA: {error:?}")))?
-    };
-    with_sched(parent, reg, |vm, parent, ctx| {
-        crate::trace::spawned(vm, parent, ctx, child, mfa, linked);
-    })
+    let mut heap = arinsal_term::VecHeap::new();
+    let mfa = TermBuilder::new(&mut heap)
+        .tuple(&[module, function, args])
+        .map_err(|error| VmError::Unsupported(format!("spawn trace MFA: {error:?}")))?;
+    let parent = parent
+        .signal_probe()
+        .expect("parent holds MAIN")
+        .process::<Process>();
+    child
+        .with_process(|child| crate::trace::spawned(parent, child, mfa, linked))
+        .expect("child uses the VM process type");
+    Ok(())
 }
 
 /// The seq_trace part of a spawn after the child got its token: the spawn_request message
@@ -433,7 +431,6 @@ fn trace_spawn(
 #[inline(never)]
 fn seq_spawn_events(
     parent: &mut Process,
-    reg: *mut u64,
     parent_pid: Pid,
     spawned: &mut arinsal_sched::SpawnedProcess<Message>,
     call: (Term, Term, Term, usize),
@@ -471,19 +468,15 @@ fn seq_spawn_events(
     let request = spawned
         .with_task(|child: &mut Process| crate::seq_trace::token_of(child))
         .unwrap_or(Term::NIL);
-    with_sched(parent, reg, |_vm, parent, ctx| {
-        crate::seq_trace::spawn_request_events(parent, ctx, request, child, request_message);
-    })?;
+    crate::seq_trace::spawn_request_events(parent, request, child, request_message);
     let reply = spawned
         .with_task(|p: &mut Process| {
-            crate::seq_trace::update_serial(p, child);
+            crate::seq_trace::update_serial(p);
             crate::seq_trace::token_of(p)
         })
         .unwrap_or(Term::NIL);
     if !so.r#async {
-        with_sched(parent, reg, |_vm, parent, ctx| {
-            crate::seq_trace::spawn_reply_events(parent, ctx, reply, reply_message);
-        })?;
+        crate::seq_trace::spawn_reply_events(parent, reply, reply_message);
     }
     Ok(reply)
 }
@@ -712,9 +705,7 @@ fn create_child(
     };
     let seq_spawn = crate::seq_trace::has_token(parent)
         && spawned
-            .with_task(|child: &mut Process| {
-                crate::seq_trace::spawn_prepare(parent, parent_pid, child)
-            })
+            .with_task(|child: &mut Process| crate::seq_trace::spawn_prepare(parent, child))
             .is_some();
     if so.link {
         // `erts_link_tree_lookup_insert(&ERTS_P_LINKS(parent), lnk)` with `so->link_oflags`.

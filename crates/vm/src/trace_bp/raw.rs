@@ -8,6 +8,7 @@
 //! `erts_install_additional_session_bp`, `consolidate_bp_data` and `erts_free_breakpoints` do.
 
 use super::{BpNode, GenericBpData};
+use crate::module::ModuleInstance;
 use arinsal_term::ErtsCodeInfo;
 use std::cell::UnsafeCell;
 use std::sync::MutexGuard;
@@ -47,9 +48,12 @@ fn deref(chain: *mut GenericBp) -> Option<&'static GenericBp> {
 
 /// `ci_rw->gen_bp = value`: a function's code info is written through the module's writable
 /// alias, an export's directly.
-fn set_head(ci: usize, value: usize) {
-    if !crate::beamasm_integration::write_gen_bp(ci, value) {
-        info(ci).gen_bp.store(value, Ordering::Release);
+// Port of erts/emulator/beam/beam_bp.c (set_break, erts_install_additional_session_bp,
+// consolidate_bp_data), OTP-29.1.1.
+fn set_head(ci: usize, instance: Option<&ModuleInstance>, value: usize) {
+    match instance {
+        Some(mi) => mi.code().native().write_gen_bp(ci, value),
+        None => info(ci).gen_bp.store(value, Ordering::Release),
     }
 }
 
@@ -85,6 +89,7 @@ pub(super) fn staging_session(
 // linked first (`to_insert`), which `install_additional_session` does after thread progress.
 pub(super) fn insert_session(
     ci: usize,
+    instance: Option<&ModuleInstance>,
     runtime: usize,
     session: u64,
     orig_instr: usize,
@@ -103,7 +108,7 @@ pub(super) fn insert_session(
     // SAFETY: `g` was just allocated, and `old` is a live chain head (see `deref`).
     unsafe {
         match old.as_ref() {
-            None => set_head(ci, g as usize),
+            None => set_head(ci, instance, g as usize),
             Some(first) => {
                 (*g).next.store(old, Ordering::Release);
                 first.to_insert.store(g, Ordering::Release);
@@ -117,7 +122,11 @@ pub(super) fn insert_session(
 /// Link the prepared additional session first, once every scheduler can see its data.
 // Port of erts/emulator/beam/beam_bp.c:565-580 (erts_install_additional_session_bp),
 // OTP-29.1.1.
-pub(super) fn install_additional_session(ci: usize, orig_instr: Option<usize>) {
+pub(super) fn install_additional_session(
+    ci: usize,
+    instance: Option<&ModuleInstance>,
+    orig_instr: Option<usize>,
+) {
     let Some(first) = head(ci) else {
         return;
     };
@@ -126,7 +135,7 @@ pub(super) fn install_additional_session(ci: usize, orig_instr: Option<usize>) {
         if let Some(orig_instr) = orig_instr {
             g.orig_instr.store(orig_instr, Ordering::Relaxed);
         }
-        set_head(ci, to_insert as usize);
+        set_head(ci, instance, to_insert as usize);
         first
             .to_insert
             .store(std::ptr::null_mut(), Ordering::Release);
@@ -170,6 +179,7 @@ impl GenericBp {
 // OTP-29.1.1.
 pub(super) fn consolidate(
     ci: usize,
+    instance: Option<&ModuleInstance>,
     node: &BpNode,
     runtime: usize,
     _permission: &MutexGuard<'_, ()>,
@@ -188,7 +198,7 @@ pub(super) fn consolidate(
                 let link = next.map_or(std::ptr::null_mut(), |n| std::ptr::from_ref(n).cast_mut());
                 match prev {
                     Some(p) => p.next.store(link, Ordering::Release),
-                    None => set_head(ci, link as usize),
+                    None => set_head(ci, instance, link as usize),
                 }
                 let free = node
                     .breakpoint_free_list

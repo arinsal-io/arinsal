@@ -1,8 +1,8 @@
 // Port of erts/emulator/beam/erl_process.c (erts_schedule), OTP-29.1.1.
-use super::{CP, ErasedProcPtr, ProcPtr, ProcRef, TaskCell};
+use super::{CP, ErasedProcPtr, ProcPtr, ProcRef, SignalProbe, TaskCell};
 use crate::process_lock::ErtsProcLocks;
 use crate::process_lock::flags::{self, ErtsProcLock};
-use crate::{Pid, ProcBtm, ProcShared, Process, Task};
+use crate::{Pid, ProcBtm, ProcShared, Process, ProcessU, SignalMessage, Task};
 use arinsal_alloc::typed::{ErtsAlcType, fix_alloc_payload_at, fix_free_payload_at};
 use arinsal_term::ErtsCodeMfa;
 use std::any::TypeId;
@@ -22,15 +22,46 @@ impl<T: Task> Process<T> {
     ) -> R {
         // SAFETY: the real process's constructor initialized u.initial. The allocation
         // has not been published, so the task and its initial MFA are exclusively owned.
-        unsafe { init(pid, self.cell.get_mut(), &mut self.u.initial) }
+        unsafe { init(pid, self.cell.get_mut(), &mut self.u.get_mut().initial) }
     }
 
-    pub(crate) fn initial_mfa(&self) -> &ErtsCodeMfa {
-        // SAFETY: only fully initialized real processes are reached via &Process.
-        // u.initial is immutable after publication.
-        unsafe { &self.u.initial }
+    /// Read the first word of `p->u` as `p->u.terminate`.
+    // Port of erts/emulator/beam/erl_process.c (trace_schedule_in, erts_continue_exit_process),
+    // OTP-29.1.1.
+    pub fn termination_data(&self) -> *mut () {
+        // SAFETY: the initialized union starts with a pointer-sized word. Its writes after
+        // publication use an atomic store, paired with the lockless runnable-profile MFA read.
+        unsafe { AtomicPtr::from_ptr(&raw mut (*self.u.get()).terminate).load(Ordering::Relaxed) }
+    }
+
+    /// Replace the first word of `p->u` with a continuation or a literal-area block reference.
+    ///
+    /// # Safety
+    /// Hold MAIN, or own the allocation after its last reference.
+    // Port of erts/emulator/beam/erl_process.c (erts_do_exit_process, erts_continue_exit_process),
+    // OTP-29.1.1.
+    pub unsafe fn set_termination_data(&self, data: *mut ()) {
+        // SAFETY: the caller owns writes to the union and only its first word is replaced.
+        unsafe {
+            AtomicPtr::from_ptr(&raw mut (*self.u.get()).terminate).store(data, Ordering::Relaxed);
+        }
     }
 }
+
+impl<M: SignalMessage> SignalProbe<M> {
+    /// Copy the `p->u.initial` words while MAIN protects them.
+    ///
+    /// # Safety
+    /// Hold the real process's MAIN lock.
+    // Port of erts/emulator/beam/erl_bif_info.c (process_info_aux, INITIAL_CALL), OTP-29.1.1.
+    pub unsafe fn initial_mfa<T: Task<Message = M>>(&self) -> ErtsCodeMfa {
+        // SAFETY: MAIN excludes writes; all three initialized words have integer representation.
+        unsafe { (*self.process::<T>().u.get()).initial }
+    }
+}
+
+// SAFETY: a published union's pointer is owned by the process under MAIN, like its heap pointers.
+unsafe impl<T: Task> Send for ProcessU<T> {}
 
 // SAFETY: `release` is written only by the scheduler after the process table entry is
 // removed. Only the scheduler's later-op list reads it, before dropping the table reference.
@@ -440,6 +471,13 @@ impl<M: crate::SignalMessage> crate::SignalProbe<M> {
 }
 
 impl<T: Task> crate::Process<T> {
+    /// The native address of this process. Access to the returned pointer obeys the field locks.
+    // Port of erts/emulator/beam/erl_process.c (erts_schedule returns p), OTP-29.1.1.
+    pub fn as_ptr(&self) -> *mut T {
+        const { assert!(TaskCell::<T>::TASK_OFFSET == 0) };
+        self.cell.data_ptr().cast()
+    }
+
     // Port of erts/emulator/beam/erl_process.c:9726-9735 (erts_schedule), OTP-29.1.1.
     #[inline]
     pub(crate) fn schedule_out_locks(&self, esdp: &crate::ErtsSchedulerData<T>) {

@@ -4454,11 +4454,21 @@ fn trace_control_word(process: &Process, value: Term) -> Result<Term, VmError> {
 }
 
 pub(crate) fn trace_control_word_value(process: &Process) -> i64 {
-    with_flags(process, |flags| flags.trace_word)
+    trace_control_word_runtime(process.runtime)
 }
 
 pub(crate) fn set_trace_control_word_value(process: &Process, value: i64) {
-    with_flags(process, |flags| flags.trace_word = value);
+    set_trace_control_word_runtime(process.runtime, value);
+}
+
+/// Read the emulator trace control word for a match program with no current process.
+pub(crate) fn trace_control_word_runtime(runtime: &crate::process::Runtime) -> i64 {
+    with_runtime_flags(runtime, |flags| flags.trace_word)
+}
+
+/// Apply a trace match program's trace control word.
+pub(crate) fn set_trace_control_word_runtime(runtime: &crate::process::Runtime, value: i64) {
+    with_runtime_flags(runtime, |flags| flags.trace_word = value);
 }
 
 fn outstanding_limit(process: &Process, value: Term) -> Result<Term, VmError> {
@@ -4770,14 +4780,10 @@ fn references_retired_from_roots(
             return true;
         }
         if !process.heap.owns_term_indexed(term, index)
-            && !arinsal_term::GcMessageQueue::for_each_saved_fragment(
-                &process.inbox,
-                &process.heap,
-                &mut |words| {
-                    let start = words.as_ptr() as usize;
-                    (start..start + std::mem::size_of_val(words)).contains(&addr)
-                },
-            )
+            && !process.heap.for_each_saved_message_fragment(|words| {
+                let start = words.as_ptr() as usize;
+                (start..start + std::mem::size_of_val(words)).contains(&addr)
+            })
         {
             continue;
         }

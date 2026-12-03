@@ -10,17 +10,21 @@ use std::ptr::NonNull;
 use std::sync::RwLock;
 use std::sync::atomic::Ordering;
 
-/// Snapshot the running process's tracer references through its own tracee.
+/// Walk the running process's tracer refs under MAIN.
 // Port of erts/emulator/beam/erl_trace.c:704-714 (trace_sched), OTP-29.1.1.
-pub(super) fn schedule_tracee_refs(c_p: &crate::process::CP<'_>) -> Vec<super::TracerRefSnapshot> {
-    // SAFETY: the live process holds MAIN and its probe owns the trace-lock protocol.
-    unsafe { crate::proc_create::raw::signal_probe(c_p.as_ptr()) }.erts_tracee()
+pub(crate) fn for_each_tracer_ref(
+    tracee: &arinsal_sched::Process<crate::Process>,
+    remove: impl FnMut(&super::TracerRef) -> bool,
+) {
+    // SAFETY: schedule and send tracing hold tracee MAIN throughout, and the callback only
+    // marks flags or asks the traversal to unlink its current ref.
+    unsafe { tracee.erts_for_each_tracer_ref(remove) }
 }
 
 /// The current MFA tuple built by `trace_sched_session` under MAIN.
 // Port of erts/emulator/beam/erl_trace.c:745-760 (trace_sched_session), OTP-29.1.1.
-pub(crate) fn running_mfa(c_p: &mut crate::process::CP<'_>) -> Option<Term> {
-    let p = c_p.as_ptr();
+pub(super) fn running_mfa(p: NonNull<crate::Process>) -> Option<Term> {
+    let p = p.as_ptr();
     // SAFETY: the scheduled process holds MAIN for the instruction pointer, current MFA,
     // NIF trap-wrapper slot and heap allocator fields used here.
     unsafe {
@@ -236,6 +240,16 @@ impl SessionPointer {
     pub(crate) fn is_alive(&self) -> bool {
         // SAFETY: Callers inspect stored links under their tracee lock or use an owning snapshot.
         unsafe { self.ptr.as_ref().state.load(Ordering::Acquire) == super::TRACE_SESSION_ALIVE }
+    }
+
+    pub(super) fn event_pattern(
+        &self,
+        runtime: &crate::process::Runtime,
+        event: &str,
+    ) -> super::EventPattern {
+        // SAFETY: the tracee's lock pins this session until its stored ref is removed.
+        let session = unsafe { self.ptr.as_ref() };
+        super::event_pattern_for_session(runtime, session, event).expect("send or receive event")
     }
 
     pub(crate) fn same(&self, session: &ErtsTraceSession) -> bool {

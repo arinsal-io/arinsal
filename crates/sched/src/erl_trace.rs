@@ -1,5 +1,6 @@
 //! Port of erts/emulator/beam/erl_trace.c (ErtsTracerRef list), OTP-29.1.1.
 
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering};
 mod raw;
 pub(crate) use raw::TraceMessageQueues;
@@ -18,7 +19,7 @@ pub const F_TRACE_RECEIVE: u32 = 1 << 5;
 
 /// One `ErtsTracerRef` linked from a tracee.
 pub struct ErtsTracerRef<Tr, S> {
-    next: Option<Box<Self>>,
+    next: Option<NonNull<Self>>,
     /// The trace session referenced by this node.
     pub session: S,
     flags: AtomicU32,
@@ -71,66 +72,12 @@ pub struct TracerRefSnapshot<Tr, S> {
 
 /// `ErtsTracee.first_ref`, a singly linked list in newest-first order.
 pub struct ErtsTracee<Tr, S> {
-    first_ref: Option<Box<ErtsTracerRef<Tr, S>>>,
+    first_ref: Option<NonNull<ErtsTracerRef<Tr, S>>>,
 }
 
 impl<Tr, S> Default for ErtsTracee<Tr, S> {
     fn default() -> Self {
         Self { first_ref: None }
-    }
-}
-
-impl<Tr, S> ErtsTracee<Tr, S> {
-    /// Whether `first_ref` is NULL.
-    pub fn is_empty(&self) -> bool {
-        self.first_ref.is_none()
-    }
-
-    /// Walk the live tracer references with the tracee locked.
-    pub fn iter(&self) -> impl Iterator<Item = &ErtsTracerRef<Tr, S>> {
-        std::iter::successors(self.first_ref.as_deref(), |r| r.next.as_deref())
-    }
-
-    /// Find a tracer reference while holding all locks needed for a write.
-    pub fn find_mut(
-        &mut self,
-        mut matches: impl FnMut(&ErtsTracerRef<Tr, S>) -> bool,
-    ) -> Option<&mut ErtsTracerRef<Tr, S>> {
-        let mut next = self.first_ref.as_deref_mut();
-        while let Some(reference) = next {
-            if matches(reference) {
-                return Some(reference);
-            }
-            next = reference.next.as_deref_mut();
-        }
-        None
-    }
-
-    /// Allocate a tracer reference and link it at the head (`new_tracer_ref`).
-    pub fn insert(&mut self, session: S, flags: u64, tracer: Tr) {
-        self.first_ref = Some(Box::new(ErtsTracerRef {
-            next: self.first_ref.take(),
-            session,
-            flags: AtomicU32::new(flags.try_into().expect("32-bit trace flags")),
-            tracer,
-        }));
-    }
-
-    /// Unlink and free refs that no longer belong to the tracee.
-    pub fn retain(&mut self, mut keep: impl FnMut(&ErtsTracerRef<Tr, S>) -> bool) {
-        let mut link = &mut self.first_ref;
-        while let Some(reference) = link {
-            if keep(reference) {
-                link = &mut link.as_mut().expect("current tracee link").next;
-            } else {
-                *link = link.take().and_then(|mut reference| reference.next.take());
-            }
-        }
-    }
-
-    /// Free all tracer refs (`delete_all_trace_refs`).
-    pub fn clear(&mut self) {
-        self.retain(|_| false);
     }
 }
 
@@ -257,7 +204,7 @@ impl<T: Task> Inner<T> {
             .queue_messages(&self.progress_domain, from, messages, num_msgs, msgq)
         {
             Some(state) if nonmsg => self.erts_proc_notify_new_sig(target, state, psflg::ACTIVE),
-            Some(_) => self.erts_proc_notify_new_message(target),
+            Some(_) => self.erts_proc_notify_new_message(target, 0),
             None if nonmsg => {
                 // erl_message.c::queue_messages restores the prepended pending signal
                 // before cleaning up the messages to an exiting receiver.
@@ -326,8 +273,14 @@ impl<T: Task> RunCtx<'_, T> {
 
     /// Drain trace messages as `ERTS_PSTT_FTMQ` or at process exit, holding MAIN.
     pub fn flush_trace_messages(&self) -> i32 {
-        self.esdp
-            .run_queue
-            .flush_trace_messages(&self.proc, self.esdp.local())
+        self.proc.flush_trace_messages(self.esdp)
+    }
+}
+
+impl<T: Task> Process<T> {
+    /// Drain `p->trace_msg_q` with MAIN held.
+    // Port of erts/emulator/beam/erl_nif.c (erts_flush_trace_messages), OTP-29.1.1.
+    pub fn flush_trace_messages(&self, esdp: &crate::ErtsSchedulerData<T>) -> i32 {
+        esdp.run_queue.flush_trace_messages(self, esdp.local())
     }
 }

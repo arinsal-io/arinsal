@@ -13,14 +13,53 @@ const SOURCE: &str = r#"
          call_match_self/0, seq_receive_states/0, call_match_set_seq_token/0,
          alias_reply_once/0, alias_reply_once_two_senders/0, big_call_message_tracer/0, new_tracing_dies_with_tracer/0,
          nocatch_stack_with_trace_frames/0, bif_session_global_destroyed/0,
-         link_events_in_signal_order/0, native_badmatch_location/0]).
+         link_events_in_signal_order/0, native_badmatch_location/0,
+         scheduler_trace_events/0, schedule_in_drops_tracer/0, send_receive_order/0]).
 -export([d1/1, d2/1, id/1]).
 -export([k/1, f/1, g/1, w/1]).
+-export([trace_control_yields/0]).
+-export([receive_trace_pending/0, local_breakpoint_chain/0]).
+-export([receive_trace_preserves_seq_token/0]).
 
 k(X) -> [X].
 f(X) -> g(X).
 g(X) -> [X].
 w(L) -> L ++ [a].
+
+trace_control_yields() ->
+    erts_debug:set_internal_state(available_internal_state, true),
+    Self = self(),
+    S = trace:session_create(r9_yield, Self, []),
+    MFA = {trace_compat_diff, k, 1},
+    [
+        contended(fun() -> erlang:trace(self(), true, [call]) end),
+        contended(fun() -> trace:process(S, self(), true, [procs]) end),
+        contended(fun() -> erlang:trace_pattern(MFA, true, [call_count]) end),
+        contended(fun() -> trace:function(S, MFA, true, [call_count]) end),
+        contended(fun() -> erlang:trace_info(MFA, call_count) end),
+        contended(fun() -> trace:info(S, MFA, call_count) end),
+        contended(fun() -> trace:session_destroy(S) end),
+        trace:session_destroy(S)
+    ].
+
+contended(Fun) ->
+    Parent = self(),
+    Job = spawn_link(fun() ->
+        receive go -> Parent ! {self(), Fun()} end
+    end),
+    true = erts_debug:set_internal_state(code_mod_permission, true),
+    Job ! go,
+    try wait_for_trace_yield(Job, 1000)
+    after true = erts_debug:set_internal_state(code_mod_permission, false)
+    end,
+    receive {Job, Result} -> Result after 5000 -> error(trace_bif_did_not_resume) end.
+
+wait_for_trace_yield(_, 0) -> error(trace_bif_did_not_suspend);
+wait_for_trace_yield(Job, Remaining) ->
+    case process_info(Job, status) of
+        {status, suspended} -> ok;
+        _ -> receive after 1 -> wait_for_trace_yield(Job, Remaining - 1) end
+    end.
 
 %% The final case clause raises at its own line even when its return PC shares an offset with the
 %% following line marker.
@@ -361,6 +400,109 @@ link_events_in_signal_order() ->
          {trace_ts, _, Event, _, _} -> Event
      end || M <- collect([]), element(3, M) =/= exit].
 
+scheduler_trace_events() ->
+    Parent = self(),
+    {Pid, Mon} = spawn_monitor(fun() ->
+        Tab = ets:new(exit_trace, []),
+        [ets:insert(Tab, {N, N}) || N <- lists:seq(1, 100000)],
+        1 = erlang:trace(self(), true, [running_procs, exiting, {tracer, Parent}]),
+        erlang:yield()
+    end),
+    receive {'DOWN', Mon, process, Pid, normal} -> ok end,
+    Ref = erlang:trace_delivered(Pid),
+    receive {trace_delivered, Pid, Ref} -> ok end,
+    Events = [{Tag, Mfa} || {trace, P, Tag, Mfa} <- collect([]), P =:= Pid],
+    Runnings = [{Tag, Mfa} || {Tag, Mfa} <- Events, Tag =:= in orelse Tag =:= out],
+    ExitEvents = [{Tag, Mfa} || {Tag, Mfa} <- Events, Tag =/= in, Tag =/= out],
+    {lists:any(fun({in, {_, _, _}}) -> true; (_) -> false end, Runnings),
+     lists:any(fun({out, {_, _, _}}) -> true; (_) -> false end, Runnings),
+     lists:member({in_exiting, 0}, ExitEvents),
+     lists:member({out_exiting, 0}, ExitEvents),
+     lists:last(ExitEvents)}.
+
+schedule_in_drops_tracer() ->
+    {Tracer, Mon} = spawn_monitor(fun() -> receive stop -> ok end end),
+    Dead = trace:session_create(dead, Tracer, []),
+    Live = trace:session_create(live, self(), []),
+    1 = trace:process(Dead, self(), true, [call]),
+    1 = trace:process(Live, self(), true, [procs]),
+    Tracer ! stop,
+    receive {'DOWN', Mon, process, Tracer, normal} -> ok end,
+    erlang:yield(),
+    Sessions = [Name || {Name, _} <- trace:session_info(self())],
+    trace:session_destroy(Dead),
+    trace:session_destroy(Live),
+    lists:sort(Sessions).
+
+send_receive_order() ->
+    {Dead, Ref} = spawn_monitor(fun() -> ok end),
+    receive {'DOWN', Ref, process, Dead, normal} -> ok end,
+    Parent = self(),
+    {Pid, Mon} = spawn_monitor(fun() ->
+        1 = erlang:trace(self(), true, [send, 'receive', {tracer, Parent}]),
+        self() ! first,
+        receive first -> ok end,
+        Dead ! second,
+        self() ! third,
+        receive third -> ok end
+    end),
+    receive {'DOWN', Mon, process, Pid, normal} -> ok end,
+    Barrier = erlang:trace_delivered(Pid),
+    receive {trace_delivered, Pid, Barrier} -> ok end,
+    [{element(3, M), element(4, M)} || M <- collect([]), element(2, M) =:= Pid].
+
+receive_trace_pending() ->
+    [receive_trace_pending(Selector) || Selector <- [pid, existing]].
+
+receive_trace_pending(Selector) ->
+    Parent = self(),
+    S = trace:session_create(receive_pending, Parent, []),
+    {Pid, Mon} = spawn_monitor(fun() ->
+        Parent ! {self(), ready},
+        receive pending -> ok end
+    end),
+    receive {Pid, ready} -> ok end,
+    true = erlang:suspend_process(Pid),
+    Pid ! pending,
+    Tracee = case Selector of pid -> Pid; existing -> existing end,
+    true = trace:process(S, Tracee, true, ['receive']) > 0,
+    true = erlang:resume_process(Pid),
+    receive {'DOWN', Mon, process, Pid, normal} -> ok end,
+    Ref = erlang:trace_delivered(Pid),
+    receive {trace_delivered, Pid, Ref} -> ok end,
+    true = trace:session_destroy(S),
+    [Msg || {trace, From, 'receive', Msg} <- collect([]), From =:= Pid].
+
+receive_trace_preserves_seq_token() ->
+    Parent = self(),
+    Child = spawn(fun() -> receive ping -> receive stop -> ok end end end),
+    1 = erlang:trace(Child, true, ['receive', {tracer, Parent}]),
+    seq_trace:set_token(label, retained),
+    Child ! ping,
+    Result = receive
+        {trace, Child, 'receive', ping} -> seq_trace:get_token(label)
+    after 5000 -> timed_out
+    end,
+    Child ! stop,
+    Result.
+
+local_breakpoint_chain() ->
+    First = trace:session_create(first_counter, self(), []),
+    Second = trace:session_create(second_counter, self(), []),
+    MFA = {trace_compat_diff, k, 1},
+    1 = trace:function(First, MFA, true, [call_count]),
+    1 = trace:function(Second, MFA, true, [call_count]),
+    [first] = k(first),
+    A = trace:info(First, MFA, call_count),
+    B = trace:info(Second, MFA, call_count),
+    true = trace:session_destroy(Second),
+    [second] = k(second),
+    C = trace:info(First, MFA, call_count),
+    1 = trace:function(First, MFA, false, [call_count]),
+    D = trace:info(First, MFA, call_count),
+    true = trace:session_destroy(First),
+    {A, B, C, D}.
+
 %% Tracing of new processes ends when its tracer exits.
 new_tracing_dies_with_tracer() ->
     Tracer = spawn(fun() -> receive stop -> ok end end),
@@ -403,6 +545,11 @@ fn check(function: &str) {
     };
     let (expected, actual) = run(&reference, function);
     similar_asserts::assert_eq!(expected, CallResult::Ok(actual), "{function}");
+}
+
+#[test]
+fn trace_control_bifs_resume_after_code_permission_handoff() {
+    check("trace_control_yields");
 }
 
 #[test]
@@ -493,6 +640,36 @@ fn bif_stays_traced_when_only_the_global_session_is_destroyed() {
 #[test]
 fn link_events_follow_message_order() {
     check("link_events_in_signal_order");
+}
+
+#[test]
+fn running_procs_reports_mfa_and_exit_trace_events() {
+    check("scheduler_trace_events");
+}
+
+#[test]
+fn schedule_in_drops_a_dead_call_only_tracer() {
+    check("schedule_in_drops_tracer");
+}
+
+#[test]
+fn trace_send_precedes_receive_and_classifies_missing_destination() {
+    check("send_receive_order");
+}
+
+#[test]
+fn trace_receive_can_be_enabled_with_a_pending_message() {
+    check("receive_trace_pending");
+}
+
+#[test]
+fn trace_local_breakpoint_chain_survives_removal_of_its_head() {
+    check("local_breakpoint_chain");
+}
+
+#[test]
+fn trace_receive_event_preserves_the_receivers_seq_trace_token() {
+    check("receive_trace_preserves_seq_token");
 }
 
 #[test]

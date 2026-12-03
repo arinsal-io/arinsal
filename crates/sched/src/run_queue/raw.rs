@@ -427,7 +427,8 @@ pub(crate) fn make_proxy_proc<T: Task>(
     // are written directly without creating a reference to the partial Process.
     unsafe {
         raw.byte_add(T::COMMON_ID_OFFSET).cast::<u64>().write(id);
-        (&raw mut (*raw).u.real_proc).write(process);
+        let u = std::cell::UnsafeCell::raw_get(&raw const (*raw).u);
+        (&raw mut (*u).real_proc).write(process);
     }
     std::mem::forget(process.inc_refc());
     proxy
@@ -466,7 +467,10 @@ impl<T: Task> ProcPtr<T> {
     pub(crate) fn proxy_real_proc(&self) -> Self {
         // SAFETY: a proxy initializes this field before it becomes reachable and
         // retains the referenced process until its detached allocation is freed.
-        unsafe { (&raw const (*self.process.as_ptr()).u.real_proc).read() }
+        unsafe {
+            let u = std::cell::UnsafeCell::raw_get(&raw const (*self.process.as_ptr()).u);
+            (&raw const (*u).real_proc).read()
+        }
     }
 
     #[inline(always)]

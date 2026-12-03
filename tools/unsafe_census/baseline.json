@@ -33,10 +33,10 @@
     "re": 18,
     "sched": 358,
     "spec": 0,
-    "term": 551,
+    "term": 548,
     "term_test_symbols": 6,
     "thr_progress": 74,
-    "vm": 909,
+    "vm": 910,
     "x64": 15,
     "zlib-sys": 3
   }

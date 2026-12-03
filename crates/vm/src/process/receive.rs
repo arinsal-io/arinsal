@@ -338,7 +338,7 @@ impl Process {
             });
             if priority && alias_priority {
                 let sig = self.sig_cont_mut().remove_nm_sig(signal, None);
-                let mut message = match message {
+                let message = match message {
                     Some(message) => {
                         Self::cleanup_dist_frag_altact(sig);
                         cnt = 8;
@@ -354,8 +354,7 @@ impl Process {
                 };
                 // erl_proc_sig_queue.c:6191-6196: decode a priority message before insertion.
                 cnt += 50;
-                if !erts_proc_sig_decode_dist(Some(self.runtime), message.message_words_mut(), true)
-                {
+                if !erts_proc_sig_decode_dist(Some(self.runtime), message.as_ptr(), true) {
                     if prio_alias_deactivated {
                         Self::prio_item_deleted(
                             &mut self.inbox,

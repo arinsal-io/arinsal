@@ -6,9 +6,10 @@
 use crate::Process;
 use arinsal_etf::OwnedTerm;
 use arinsal_sched::Pid;
+use arinsal_term::{ErtsCodeMfa, Term};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 mod raw;
 
@@ -49,30 +50,132 @@ pub(crate) struct TracePatternFlags {
 /// A function matched by a trace pattern (erts BpFunction).
 #[derive(Clone)]
 pub(crate) struct BpFunction {
-    pub(crate) module: String,
-    pub(crate) function: String,
-    pub(crate) arity: u8,
-    /// Interpreted entry whose breakpoint data this MFA owns; zero for an export-only BIF.
-    pub(crate) entry: usize,
-    /// Has an export entry, which is where global call tracing lives.
-    pub(crate) exported: bool,
-    /// `ErtsCodeInfo` of the function in the current code of its module, zero without one
-    /// (`BpFunction.code_info` of `erts_bp_match_functions`).
-    pub(crate) local_ci: usize,
-    /// `Export.info` of the export entry, zero without one (`erts_bp_match_export`).
-    pub(crate) export_ci: usize,
+    /// Function code info or the info in its export entry.
+    code_info: usize,
+    /// Current module entry. A native export can have no module entry.
+    module: Option<&'static crate::module::Module>,
 }
 
 impl BpFunction {
-    /// The code infos whose `gen_bp` chains hold this function's breakpoints.
-    pub(crate) fn code_infos(&self) -> impl Iterator<Item = usize> {
-        [self.local_ci, self.export_ci]
-            .into_iter()
-            .filter(|&ci| ci != 0)
+    /// `&fs[i].mod->curr` of a matched local function.
+    // Port of erts/emulator/beam/beam_bp.c:2087 (set_break), OTP-29.1.1.
+    fn local_instance(&self) -> &'static crate::module::ModuleInstance {
+        self.module
+            .and_then(crate::module::Module::curr)
+            .expect("matched local function still has current code")
     }
 }
 
-/// A trace match specification with its compiled program, built on first use.
+fn mfa_matches(template: &ErtsCodeMfa, specified: usize, mfa: &ErtsCodeMfa) -> bool {
+    (specified < 1 || template.module == mfa.module)
+        && (specified < 2 || template.function == mfa.function)
+        && (specified < 3 || template.arity == mfa.arity)
+}
+
+/// Parse a breakpoint MFA whose wildcard components form a suffix.
+// Port of erts/emulator/beam/erl_bif_trace.c:476-490 (trace_pattern), OTP-29.1.1.
+pub(crate) fn get_bp_mfa(spec: Term) -> Option<(ErtsCodeMfa, usize)> {
+    let (3, fields @ [module, function, arity]) = crate::natives::raw::tuple_prefix::<3>(spec)?
+    else {
+        return None;
+    };
+    let wildcard = crate::atom_cache::put("_");
+    module.as_atom()?;
+    function.as_atom()?;
+    let specified = fields.iter().take_while(|&&term| term != wildcard).count();
+    if fields[specified..].iter().any(|&term| term != wildcard) {
+        return None;
+    }
+    let arity = if specified == 3 {
+        arity.as_small()? as usize
+    } else {
+        0
+    };
+    Some((
+        ErtsCodeMfa {
+            module: crate::native_hooks::raw(module),
+            function: crate::native_hooks::raw(function),
+            arity,
+        },
+        specified,
+    ))
+}
+
+/// Match current functions by MFA in the module code headers.
+// Port of erts/emulator/beam/beam_bp.c:183 (erts_bp_match_functions), OTP-29.1.1.
+pub(crate) fn erts_bp_match_functions(
+    mfa: &ErtsCodeMfa,
+    specified: usize,
+    ignore_bifs: bool,
+) -> Vec<BpFunction> {
+    let ix = crate::code_ix::erts_active_code_ix();
+    let modules = crate::module::modules(ix)
+        .filter_map(|module| Some((module, code_infos(module.curr()?))))
+        .collect::<Vec<_>>();
+    let mut matching = Vec::with_capacity(modules.iter().map(|(_, infos)| infos.len()).sum());
+    for (module, infos) in modules {
+        if specified > 0 && crate::native_hooks::raw(Term::atom(module.module)) != mfa.module {
+            continue;
+        }
+        for &code_info in infos {
+            let current = &crate::natives::raw::code_info(code_info).mfa;
+            if !mfa_matches(mfa, specified, current)
+                || (ignore_bifs
+                    && crate::export::find_export_entry(current, ix)
+                        .is_some_and(|export| export.bif_number() >= 0))
+            {
+                continue;
+            }
+            matching.push(BpFunction {
+                code_info,
+                module: Some(module),
+            });
+        }
+    }
+    matching
+}
+
+/// Match callable entries by MFA in the active export table.
+// Port of erts/emulator/beam/beam_bp.c:262 (erts_bp_match_export), OTP-29.1.1.
+pub(crate) fn erts_bp_match_export(mfa: &ErtsCodeMfa, specified: usize) -> Vec<BpFunction> {
+    let ix = crate::code_ix::erts_active_code_ix();
+    let exports = crate::export::table().objects(ix);
+    let mut matching = Vec::with_capacity(exports.size_hint().0);
+    for export in exports {
+        if !mfa_matches(mfa, specified, &export.info.mfa) {
+            continue;
+        }
+        if crate::export::is_export_trampoline_active(export, ix)
+            && !crate::export::has_export_breakpoint(export)
+        {
+            continue;
+        }
+        matching.push(BpFunction {
+            code_info: std::ptr::from_ref(&export.info) as usize,
+            module: crate::module::erts_get_module(&export.module(), ix),
+        });
+    }
+    matching
+}
+
+fn code_infos(instance: &crate::module::ModuleInstance) -> &[usize] {
+    let functions =
+        crate::code_ix::raw::code_header_functions(instance.code().native().code_header());
+    &functions[..functions.len() - 1]
+}
+
+/// Find the local code info of an exact MFA in the current module.
+// Port of erts/emulator/beam/beam_bp.c:1885 (erts_find_local_func), OTP-29.1.1.
+pub(crate) fn erts_find_local_func(mfa: &ErtsCodeMfa) -> Option<usize> {
+    let module = crate::native_hooks::from_raw(mfa.module).as_atom()?;
+    let module = crate::module::erts_get_module(&module, crate::code_ix::erts_active_code_ix())?;
+    code_infos(module.curr()?).iter().copied().find(|&ci| {
+        let current = &crate::natives::raw::code_info(ci).mfa;
+        current.function == mfa.function && current.arity == mfa.arity
+    })
+}
+
+/// A trace match specification and the program compiled by `trace_pattern`.
 // Port of erts/emulator/beam/beam_bp.c (MatchSetRef / erts_match_set_compile), OTP-29.1.1: erts
 // compiles the match set once in `trace_pattern` and every call runs the stored Binary.
 pub(crate) struct MatchSpec {
@@ -83,11 +186,11 @@ pub(crate) struct MatchSpec {
     pub(crate) uses_caller: bool,
     /// The spec calls `{current_stacktrace}`.
     pub(crate) uses_current_stacktrace: bool,
-    program: OnceLock<Result<arinsal_ets::match_spec::MatchProgram, ()>>,
+    pub(crate) program: arinsal_ets::match_spec::MatchProgram,
 }
 
 impl MatchSpec {
-    fn new(source: OwnedTerm) -> Self {
+    pub(crate) fn new(source: OwnedTerm, program: arinsal_ets::match_spec::MatchProgram) -> Self {
         fn uses(term: &OwnedTerm, name: &str) -> bool {
             match term {
                 OwnedTerm::Tuple(fields) => {
@@ -108,19 +211,8 @@ impl MatchSpec {
             uses_caller: uses(&source, "caller") || uses(&source, "caller_line"),
             uses_current_stacktrace: uses(&source, "current_stacktrace"),
             source,
-            program: OnceLock::new(),
+            program,
         }
-    }
-
-    /// The compiled program; `compile` builds it from the source on first use.
-    pub(crate) fn program(
-        &self,
-        compile: impl FnOnce(&OwnedTerm) -> Result<arinsal_ets::match_spec::MatchProgram, ()>,
-    ) -> Result<&arinsal_ets::match_spec::MatchProgram, ()> {
-        self.program
-            .get_or_init(|| compile(&self.source))
-            .as_ref()
-            .map_err(|_| ())
     }
 }
 
@@ -384,11 +476,11 @@ impl BpNode {
         }
     }
 
-    fn active_bp_ix(&self) -> usize {
+    pub(crate) fn active_bp_ix(&self) -> usize {
         self.active_ix.load(Ordering::Acquire)
     }
 
-    fn staging_bp_ix(&self) -> usize {
+    pub(crate) fn staging_bp_ix(&self) -> usize {
         self.active_bp_ix() ^ 1
     }
 
@@ -405,13 +497,14 @@ impl Drop for BpNode {
         // every function, as the module purge does for one module.
         let permission = self.lock();
         let runtime = node_id(self);
-        for ci in all_code_infos() {
+        let infos = all_code_infos();
+        for &(ci, _) in &infos {
             clear_all_sessions_function_break(ci, self, &permission);
         }
         self.active_ix
             .store(self.staging_bp_ix(), Ordering::Release);
-        for ci in all_code_infos() {
-            raw::consolidate(ci, self, runtime, &permission);
+        for (ci, instance) in infos {
+            raw::consolidate(ci, instance, self, runtime, &permission);
         }
         raw::free_breakpoints(self, &permission);
     }
@@ -443,17 +536,17 @@ fn export_code_infos(module: &str, ix: usize) -> Vec<usize> {
         .collect()
 }
 
-/// Every function and export code info of the active code.
-fn all_code_infos() -> Vec<usize> {
+/// Every function and export code info of the active code, with the owner of its writable alias.
+fn all_code_infos() -> Vec<(usize, Option<&'static crate::module::ModuleInstance>)> {
     let ix = crate::code_ix::erts_active_code_ix();
     let mut infos = Vec::new();
     for instance in crate::module::modules(ix).filter_map(crate::module::Module::curr) {
-        infos.extend(local_code_infos(instance));
+        infos.extend(code_infos(instance).iter().map(|&ci| (ci, Some(instance))));
     }
     infos.extend(
         crate::export::table()
             .objects(ix)
-            .map(|export| std::ptr::from_ref(&export.info) as usize),
+            .map(|export| (std::ptr::from_ref(&export.info) as usize, None)),
     );
     infos
 }
@@ -505,9 +598,12 @@ pub(crate) fn module_code_changed(process: &Process, module: &str) {
     let flags = locals.iter().map(|&ci| (ci, false)).collect::<Vec<_>>();
     if let Some(instance) = instance {
         crate::beamasm_integration::patch_native_breakpoints(instance.code().native(), &flags);
+        for ci in locals {
+            raw::consolidate(ci, Some(instance), node, runtime, &permission);
+        }
     }
-    for &ci in locals.iter().chain(&exports) {
-        raw::consolidate(ci, node, runtime, &permission);
+    for ci in exports {
+        raw::consolidate(ci, None, node, runtime, &permission);
     }
     raw::free_breakpoints(node, &permission);
 }
@@ -535,6 +631,7 @@ fn clear_all_sessions_function_break(ci: usize, node: &BpNode, permission: &Mute
 #[allow(clippy::too_many_arguments)] // The arguments of set_function_break.
 fn set_function_break(
     ci: usize,
+    instance: Option<&crate::module::ModuleInstance>,
     node: &BpNode,
     permission: &MutexGuard<'_, ()>,
     session: u64,
@@ -556,6 +653,7 @@ fn set_function_break(
             // trampoline is stored when the trampoline is installed).
             raw::insert_session(
                 ci,
+                instance,
                 runtime,
                 session,
                 ci + std::mem::size_of::<arinsal_term::ErtsCodeInfo>(),
@@ -662,13 +760,8 @@ fn clear_function_break_session(
     });
 }
 
-/// Make the staged breakpoint data active: only the node's index flips, no function is touched.
-// Port of erts/emulator/beam/beam_bp.c:562-569 (erts_commit_staged_bp), OTP-29.1.1.
-pub(crate) fn commit_staged(process: &Process) {
-    commit_staged_runtime_node(bp_node(process));
-}
-
-/// [`commit_staged`] from `smp_bp_finisher` (`finish_bp` is node-global, not the stager).
+/// Make the staged breakpoint data active by advancing the node's breakpoint index.
+// Port of erts/emulator/beam/beam_bp.c (erts_commit_staged_bp), OTP-29.1.1.
 pub(crate) fn commit_staged_runtime(runtime: &crate::process::Runtime) {
     commit_staged_runtime_node(&runtime.breakpoints);
 }
@@ -683,29 +776,18 @@ fn commit_staged_node(node: &BpNode, _permission: &MutexGuard<'_, ()>) {
         .store(node.staging_bp_ix(), Ordering::Release);
 }
 
-/// Copy the active data of `functions` to the staging area and unlink disabled breakpoints.
-// Port of erts/emulator/beam/erl_bif_trace.c (erts_finish_breakpointing case 3,
-// erts_consolidate_all_bp_data), OTP-29.1.1.
-pub(crate) fn consolidate_staged(process: &Process, functions: &[BpFunction]) {
-    consolidate_staged_node(bp_node(process), functions);
-}
-
-/// [`consolidate_staged`] from `smp_bp_finisher`.
+/// Copy the active data to the staging slot, unlinking disabled breakpoints.
+// Port of erts/emulator/beam/beam_bp.c (erts_consolidate_all_bp_data), OTP-29.1.1.
 pub(crate) fn consolidate_staged_runtime(
     runtime: &crate::process::Runtime,
     functions: &[BpFunction],
+    exports: &[BpFunction],
 ) {
-    consolidate_staged_node(&runtime.breakpoints, functions);
+    consolidate_staged_node(&runtime.breakpoints, functions, exports);
 }
 
-/// Free the `GenericBp`s unlinked by the consolidation, after the last code barrier.
-// Port of erts/emulator/beam/erl_bif_trace.c:2931-2935 (erts_finish_breakpointing case 4),
-// beam_bp.c:430-441 (erts_free_breakpoints), OTP-29.1.1.
-pub(crate) fn free_breakpoints(process: &Process) {
-    free_breakpoints_node(bp_node(process));
-}
-
-/// [`free_breakpoints`] from `smp_bp_finisher`.
+/// Free the detached breakpoint chains after the last code barrier.
+// Port of erts/emulator/beam/beam_bp.c (erts_free_breakpoints), OTP-29.1.1.
 pub(crate) fn free_breakpoints_runtime(runtime: &crate::process::Runtime) {
     free_breakpoints_node(&runtime.breakpoints);
 }
@@ -715,291 +797,112 @@ fn free_breakpoints_node(node: &BpNode) {
     raw::free_breakpoints(node, &permission);
 }
 
-/// Clear one session's staged breakpoints from every function that currently owns them.
-// Port of erts/emulator/beam/erl_bif_trace.c:2740-2778 (prepare_clear_all_trace_pattern), OTP-29.1.1.
-pub(crate) fn stage_clear_session(
-    process: &Process,
-    session: u64,
-    functions: &[BpFunction],
-) -> Vec<BpFunction> {
-    stage_clear_session_node(bp_node(process), session, functions)
-}
-
-/// [`stage_clear_session`] from `trace_session_destroy_aux` after aux permission is seized.
+/// Clear the staging slots of the session's matched exports and local functions.
+// Port of erts/emulator/beam/erl_bif_trace.c:2740 (prepare_clear_all_trace_pattern), OTP-29.1.1.
 pub(crate) fn stage_clear_session_runtime(
     runtime: &crate::process::Runtime,
     session: u64,
+    exports: &[BpFunction],
     functions: &[BpFunction],
-) -> Vec<BpFunction> {
-    stage_clear_session_node(&runtime.breakpoints, session, functions)
+) {
+    let node = &runtime.breakpoints;
+    let permission = node.lock();
+    for ci in exports.iter().map(|m| m.code_info) {
+        clear_function_break(ci, node, &permission, session, BPF_GLOBAL_TRACE);
+    }
+    for ci in functions.iter().map(|m| m.code_info) {
+        clear_function_break(ci, node, &permission, session, BPF_ALL);
+    }
 }
 
-fn stage_clear_session_node(
-    node: &BpNode,
-    session: u64,
-    functions: &[BpFunction],
-) -> Vec<BpFunction> {
-    let runtime = node_id(node);
-    let (active, staging) = (node.active_bp_ix(), node.staging_bp_ix());
+fn consolidate_staged_node(node: &BpNode, functions: &[BpFunction], exports: &[BpFunction]) {
     let permission = node.lock();
-    let mut cleared = Vec::new();
+    let runtime = node_id(node);
+    for ci in exports.iter().map(|m| m.code_info) {
+        crate::export::clean_export_entry(crate::natives::raw::export_of_info(ci));
+    }
     for function in functions {
-        let owned = function.code_infos().any(|ci| {
-            raw::chain(ci).any(|g| {
-                g.runtime == runtime
-                    && g.session == session
-                    && (g.data(active).flags != 0 || g.data(staging).flags != 0)
-            })
-        });
-        if !owned {
+        raw::consolidate(
+            function.code_info,
+            Some(function.local_instance()),
+            node,
+            runtime,
+            &permission,
+        );
+    }
+    for ci in exports.iter().map(|m| m.code_info) {
+        raw::consolidate(ci, None, node, runtime, &permission);
+        let export = crate::natives::raw::export_of_info(ci);
+        export.set_bif_traced(erts_export_is_bif_traced(export, runtime));
+    }
+}
+
+// Port of erts/emulator/beam/beam_bp.c:321-330 (erts_export_is_bif_traced), OTP-29.1.1.
+fn erts_export_is_bif_traced(export: &arinsal_term::ExportEntry, runtime: usize) -> bool {
+    if export.bif_number() < 0 {
+        return false;
+    }
+    let ci = std::ptr::from_ref(&export.info) as usize;
+    if raw::chain(ci).any(|bp| bp.runtime == runtime) {
+        return true;
+    }
+    erts_find_local_func(&export.info.mfa)
+        .is_some_and(|ci| raw::chain(ci).any(|bp| bp.runtime == runtime))
+}
+
+/// Install the breakpoint instruction and link the staged session for each local function.
+// Port of erts/emulator/beam/beam_bp.c (erts_install_breakpoints), OTP-29.1.1.
+pub(crate) fn erts_install_breakpoints(functions: &[BpFunction]) {
+    for function in functions {
+        if raw::head(function.code_info).is_none() {
             continue;
         }
-        for ci in function.code_infos() {
-            clear_function_break(ci, node, &permission, session, BPF_ALL);
-        }
-        cleared.push(function.clone());
+        let instance = function.local_instance();
+        crate::beamasm_integration::patch_native_breakpoints(
+            instance.code().native(),
+            &[(function.code_info, true)],
+        );
+        raw::install_additional_session(function.code_info, Some(instance), None);
     }
-    cleared
 }
 
-fn consolidate_staged_node(node: &BpNode, functions: &[BpFunction]) {
-    let permission = node.lock();
-    let runtime = node_id(node);
-    // The code first, then the export entries, once the code's breakpoints are gone and
-    // `Export.is_bif_traced` can be updated.
-    for function in functions.iter().filter(|function| function.local_ci != 0) {
-        raw::consolidate(function.local_ci, node, runtime, &permission);
-    }
-    // `clean_export_entries` before the export breakpoint data is consolidated.
+/// Remove the breakpoint instruction wherever every active session has disabled it.
+// Port of erts/emulator/beam/beam_bp.c (erts_uninstall_breakpoints), OTP-29.1.1.
+pub(crate) fn erts_uninstall_breakpoints(node: &BpNode, functions: &[BpFunction]) {
     for function in functions {
-        if function.export_ci != 0 {
-            crate::export::clean_export_entry(crate::natives::raw::export_of_info(
-                function.export_ci,
-            ));
-            raw::consolidate(function.export_ci, node, runtime, &permission);
-        }
-        if function.exported {
-            // Port of erts/emulator/beam/beam_bp.c:374 (ep->is_bif_traced), OTP-29.1.1.
-            let traced = function_has_breakpoint(function, runtime, node.active_bp_ix());
-            crate::beamasm_integration::set_bif_traced(
-                &function.module,
-                &function.function,
-                u32::from(function.arity),
-                traced,
+        if sum_all_session_flags(node, function.code_info) == 0 {
+            let code = function.local_instance().code();
+            crate::beamasm_integration::patch_native_breakpoints(
+                code.native(),
+                &[(function.code_info, false)],
             );
         }
     }
 }
 
-/// Whether some session of `runtime` has a breakpoint flag in the function's code or export
-/// in breakpoint slot `bp_ix`.
-// Port of erts/emulator/beam/beam_bp.c:321-330 (erts_export_is_bif_traced), OTP-29.1.1.
-fn function_has_breakpoint(function: &BpFunction, runtime: usize, bp_ix: usize) -> bool {
-    function
-        .code_infos()
-        .any(|ci| raw::chain(ci).any(|g| g.runtime == runtime && g.data(bp_ix).flags != 0))
-}
-
-/// Link the sessions prepared by `set_function_break` into the functions' chains.
-// Port of erts/emulator/beam/beam_bp.c:565-580 (erts_install_additional_session_bp),
-// erl_bif_trace.c:2942-2960 (install_exp_breakpoints), OTP-29.1.1.
-pub(crate) fn install_additional_session_bp(function: &BpFunction) {
-    if function.local_ci != 0 {
-        raw::install_additional_session(function.local_ci, None);
-    }
-    if function.export_ci != 0 {
-        // An export continues with the address its trampoline saved.
-        let orig = crate::natives::raw::export_of_info(function.export_ci)
-            .trampoline
-            .address
-            .load(Ordering::Acquire);
-        raw::install_additional_session(function.export_ci, Some(orig));
+/// Activate each export trampoline and link its staged breakpoint session.
+// Port of erts/emulator/beam/erl_bif_trace.c:2942 (install_exp_breakpoints), OTP-29.1.1.
+pub(crate) fn install_exp_breakpoints(exports: &[BpFunction]) {
+    for function in exports {
+        let export = crate::natives::raw::export_of_info(function.code_info);
+        crate::export::install_exp_breakpoint(export);
+        raw::install_additional_session(
+            function.code_info,
+            None,
+            Some(export.trampoline_address()),
+        );
     }
 }
 
-/// A stage of erts_finish_breakpointing; each one runs after a code barrier.
-// Port of erts/emulator/beam/erl_bif_trace.c:2842-2935 (erts_finish_breakpointing), OTP-29.1.1.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FinishStage {
-    /// Stage 0: code for the new breakpoints, which are still disabled.
-    Install,
-    /// Stage 1: switch the active breakpoint data.
-    Commit,
-    /// Stage 2: remove the code of disabled breakpoints.
-    Uninstall,
-    /// Stage 3: make the staged data equal to the active one.
-    Consolidate,
-    /// Stage 4: free the unlinked breakpoints once every scheduler passed a code barrier.
-    Free,
-    /// A phase that only waits for the barrier (event patterns, trace_info_finisher).
-    Wait,
-    /// Commit temporary call counters after the first trace-info barrier.
-    TimemCommitBack,
-    /// Consolidate the temporary counters after the final trace-info barrier.
-    TimemConsolidate,
-}
-
-/// A breakpoint update that a trace BIF caller, suspended between code barriers, finishes
-/// stage by stage (erts `finish_bp` and `trace_info_state`).
-pub(crate) struct TraceFinish {
-    /// `finish_bp.barrier` of erl_bif_trace.c.
-    pub(crate) barrier: crate::code_ix::ErtsCodeBarrier,
-    pub(crate) resume_pid: Option<arinsal_sched::Pid>,
-    /// `trace_info_trap_destructor` sets its active marker false when the caller exits.
-    pub(crate) caller_exiting: bool,
-    pub(crate) functions: Vec<BpFunction>,
-    pub(crate) stages: std::collections::VecDeque<FinishStage>,
-    /// Session whose active call counters are being collected by a trace-info barrier.
-    pub(crate) timem_session: Option<u64>,
-    pub(crate) timem_time_base: Option<TimemSnapshot>,
-    pub(crate) timem_memory_base: Option<TimemSnapshot>,
-    pub(crate) timem_time: Option<TimemSnapshot>,
-    pub(crate) timem_memory: Option<TimemSnapshot>,
-    /// The BIF result once every stage ran; `None` when the BIF builds it again
-    /// (bif_trace_info_finish_trap).
-    pub(crate) result: Option<i64>,
-    /// Non-integer BIF result for `ERTS_BIF_YIELD_RETURN`.
-    pub(crate) result_term: Option<crate::Term>,
-    /// Session whose destructor or destroy BIF owns this finisher.
-    pub(crate) destroy_session: Option<crate::trace::raw::SessionRef>,
-}
-
-impl TraceFinish {
-    /// The stages of erts_finish_breakpointing for a staged trace pattern.
-    pub(crate) fn breakpoints(functions: Vec<BpFunction>, install: bool, result: i64) -> Self {
-        let mut stages = std::collections::VecDeque::new();
-        if install {
-            stages.push_back(FinishStage::Install);
-        }
-        stages.extend([
-            FinishStage::Commit,
-            FinishStage::Uninstall,
-            FinishStage::Consolidate,
-            FinishStage::Free,
-        ]);
-        TraceFinish {
-            barrier: crate::code_ix::ErtsCodeBarrier::new(),
-            resume_pid: None,
-            caller_exiting: false,
-            functions,
-            stages,
-            timem_session: None,
-            timem_time_base: None,
-            timem_memory_base: None,
-            timem_time: None,
-            timem_memory: None,
-            result: Some(result),
-            result_term: None,
-            destroy_session: None,
-        }
+/// Restore the dispatch address wherever every active session disabled export tracing.
+// Port of erts/emulator/beam/erl_bif_trace.c:2961 (uninstall_exp_breakpoints), OTP-29.1.1.
+pub(crate) fn uninstall_exp_breakpoints(node: &BpNode, exports: &[BpFunction]) {
+    for function in exports {
+        crate::export::uninstall_exp_breakpoint(
+            crate::natives::raw::export_of_info(function.code_info),
+            sum_all_session_flags(node, function.code_info) != 0,
+        );
     }
-
-    /// Only waits for `barriers` code barriers.
-    pub(crate) fn wait(barriers: usize, result: Option<i64>) -> Self {
-        TraceFinish {
-            barrier: crate::code_ix::ErtsCodeBarrier::new(),
-            resume_pid: None,
-            caller_exiting: false,
-            functions: Vec::new(),
-            stages: std::iter::repeat_n(FinishStage::Wait, barriers.saturating_sub(1)).collect(),
-            timem_session: None,
-            timem_time_base: None,
-            timem_memory_base: None,
-            timem_time: None,
-            timem_memory: None,
-            result,
-            result_term: None,
-            destroy_session: None,
-        }
-    }
-
-    /// The three barrier phases of `trace_info_finisher` for active call counters.
-    pub(crate) fn timem(function: BpFunction, session: u64) -> Self {
-        TraceFinish {
-            barrier: crate::code_ix::ErtsCodeBarrier::new(),
-            resume_pid: None,
-            caller_exiting: false,
-            functions: vec![function],
-            stages: [
-                FinishStage::Commit,
-                FinishStage::TimemCommitBack,
-                FinishStage::TimemConsolidate,
-            ]
-            .into(),
-            timem_session: Some(session),
-            timem_time_base: None,
-            timem_memory_base: None,
-            timem_time: None,
-            timem_memory: None,
-            result: None,
-            result_term: None,
-            destroy_session: None,
-        }
-    }
-
-    /// The breakpoint clear and post-barrier cleaner publication of session destruction.
-    // Port of erts/emulator/beam/erl_bif_trace.c (trace_session_destroy / smp_bp_finisher), OTP-29.1.1.
-    pub(crate) fn destroy_session(
-        functions: Vec<BpFunction>,
-        session: crate::trace::raw::SessionRef,
-    ) -> Self {
-        Self {
-            barrier: crate::code_ix::ErtsCodeBarrier::new(),
-            resume_pid: None,
-            caller_exiting: false,
-            functions,
-            stages: [
-                FinishStage::Commit,
-                FinishStage::Uninstall,
-                FinishStage::Consolidate,
-                FinishStage::Free,
-            ]
-            .into(),
-            timem_session: None,
-            timem_time_base: None,
-            timem_memory_base: None,
-            timem_time: None,
-            timem_memory: None,
-            result: None,
-            result_term: None,
-            destroy_session: Some(session),
-        }
-    }
-}
-
-/// Set or clear the breakpoints of one session in the matched functions.
-// Port of erts/emulator/beam/erl_bif_trace.c:2621-2725 (erts_set_trace_pattern), OTP-29.1.1.
-#[allow(clippy::too_many_arguments)] // The arguments of erts_set_trace_pattern.
-pub(crate) fn set_trace_pattern(
-    process: &Process,
-    session: u64,
-    functions: &[BpFunction],
-    match_spec: Option<OwnedTerm>,
-    meta_match_spec: Option<OwnedTerm>,
-    on: BreakOp,
-    flags: TracePatternFlags,
-    meta_tracer: &crate::trace::Tracer,
-) {
-    stage_trace_pattern(
-        process,
-        session,
-        functions,
-        match_spec,
-        meta_match_spec,
-        on,
-        flags,
-        meta_tracer,
-    );
-    // Every stage of `erts_finish_breakpointing`: the caller blocks thread progress, so no
-    // code barrier separates them (`is_blocking`).
-    let node = bp_node(process);
-    if on != BreakOp::Nop {
-        crate::Vm {}.refresh_trace_functions(node, functions, true);
-    }
-    commit_staged(process);
-    crate::Vm {}.refresh_trace_functions(node, functions, false);
-    consolidate_staged(process, functions);
-    free_breakpoints(process);
 }
 
 /// Stage the breakpoints of one session in the matched functions; nothing is active until
@@ -1009,23 +912,23 @@ pub(crate) fn stage_trace_pattern(
     process: &Process,
     session: u64,
     functions: &[BpFunction],
-    match_spec: Option<OwnedTerm>,
-    meta_match_spec: Option<OwnedTerm>,
+    exports: &[BpFunction],
+    match_spec: Option<&Arc<MatchSpec>>,
+    meta_match_spec: Option<&Arc<MatchSpec>>,
     on: BreakOp,
     flags: TracePatternFlags,
     meta_tracer: &crate::trace::Tracer,
 ) {
-    let match_spec = match_spec.map(|source| Arc::new(MatchSpec::new(source)));
-    let meta_match_spec = meta_match_spec.map(|source| Arc::new(MatchSpec::new(source)));
     let node = bp_node(process);
     let permission = node.lock();
     // First the code breakpoints ("local" tracing), each in the staging slot of the matched
     // function's own chain.
-    for function in functions.iter().filter(|function| function.local_ci != 0) {
-        let ci = function.local_ci;
+    for function in functions {
+        let ci = function.code_info;
         let set = |break_flags, match_spec, count_op, tracer| {
             set_function_break(
                 ci,
+                Some(function.local_instance()),
                 node,
                 &permission,
                 session,
@@ -1041,12 +944,12 @@ pub(crate) fn stage_trace_pattern(
                 clear(BPF_ALL);
             } else {
                 if flags.local {
-                    set(BPF_LOCAL_TRACE, match_spec.as_ref(), BreakOp::Nop, None);
+                    set(BPF_LOCAL_TRACE, match_spec, BreakOp::Nop, None);
                 }
                 if flags.meta {
                     set(
                         BPF_META_TRACE,
-                        meta_match_spec.as_ref(),
+                        meta_match_spec,
                         BreakOp::Nop,
                         Some(meta_tracer),
                     );
@@ -1082,17 +985,18 @@ pub(crate) fn stage_trace_pattern(
     // Then the export entries, once the code breakpoints are set and `Export.is_bif_traced`
     // can be updated.
     let runtime = node_id(node);
-    for function in functions.iter().filter(|function| function.export_ci != 0) {
-        let ci = function.export_ci;
+    for function in exports {
+        let ci = function.code_info;
         let export = crate::natives::raw::export_of_info(ci);
         if on != BreakOp::Nop && !flags.breakpoint {
             crate::export::set_export_trace_breakpoint(export);
             set_function_break(
                 ci,
+                None,
                 node,
                 &permission,
                 session,
-                match_spec.as_ref(),
+                match_spec,
                 BPF_GLOBAL_TRACE,
                 BreakOp::Nop,
                 None,
@@ -1103,11 +1007,7 @@ pub(crate) fn stage_trace_pattern(
             // Turn off global tracing, explicitly or before turning on breakpoint tracing.
             clear_function_break(ci, node, &permission, session, BPF_GLOBAL_TRACE);
         }
-        // `erts_export_is_bif_traced`: some session's breakpoint data is still linked.
-        export.set_bif_traced(
-            function_has_breakpoint(function, runtime, node.active_bp_ix())
-                || function_has_breakpoint(function, runtime, node.staging_bp_ix()),
-        );
+        export.set_bif_traced(erts_export_is_bif_traced(export, runtime));
     }
 }
 
@@ -1117,10 +1017,11 @@ pub(crate) fn stage_trace_pattern(
 pub(crate) fn stage_debug_breakpoints(process: &Process, functions: &[BpFunction], enabled: bool) {
     let node = bp_node(process);
     let permission = node.lock();
-    for function in functions.iter().filter(|function| function.local_ci != 0) {
+    for function in functions {
         if enabled {
             set_function_break(
-                function.local_ci,
+                function.code_info,
+                Some(function.local_instance()),
                 node,
                 &permission,
                 0,
@@ -1130,7 +1031,7 @@ pub(crate) fn stage_debug_breakpoints(process: &Process, functions: &[BpFunction
                 None,
             );
         } else {
-            clear_function_break(function.local_ci, node, &permission, 0, BPF_DEBUG);
+            clear_function_break(function.code_info, node, &permission, 0, BPF_DEBUG);
         }
     }
 }
@@ -1265,20 +1166,6 @@ pub extern "C" fn erts_generic_breakpoint(
     } else {
         function_pc
     }
-}
-
-/// The functions among `functions` that have a breakpoint of any session: clearing, pausing or
-/// restarting a breakpoint only concerns them.
-pub(crate) fn with_breakpoints(process: &Process, functions: Vec<BpFunction>) -> Vec<BpFunction> {
-    let runtime = runtime_id(process);
-    functions
-        .into_iter()
-        .filter(|function| {
-            function
-                .code_infos()
-                .any(|ci| raw::chain(ci).any(|g| g.runtime == runtime))
-        })
-        .collect()
 }
 
 /// What `trace_info` reports about one function of one session.
@@ -1439,25 +1326,23 @@ fn consolidate_timem_info_on(
 pub(crate) fn function_info(
     process: &Process,
     session: u64,
-    function: &BpFunction,
+    local_ci: Option<usize>,
+    export_ci: Option<usize>,
     want: u32,
-    snapshot_active: bool,
 ) -> FunctionInfo {
     let ix = bp_node(process).active_bp_ix();
     let runtime = runtime_id(process);
-    let data_of = |ci: usize| {
-        (ci != 0)
-            .then(|| {
-                raw::chain(ci)
-                    .find(|g| g.runtime == runtime && g.session == session)
-                    .map(|g| g.data(ix).clone())
-            })
-            .flatten()
-            .unwrap_or_default()
+    let data_of = |ci: Option<usize>| {
+        ci.and_then(|ci| {
+            raw::chain(ci)
+                .find(|g| g.runtime == runtime && g.session == session)
+                .map(|g| g.data(ix).clone())
+        })
+        .unwrap_or_default()
     };
     // The code's breakpoint data, with the global call trace of the export entry on top.
-    let mut bp = data_of(function.local_ci);
-    let global = data_of(function.export_ci);
+    let mut bp = data_of(local_ci);
+    let global = data_of(export_ci);
     if global.flags & BPF_GLOBAL_TRACE != 0 {
         bp.flags |= global.flags;
         bp.local_ms = global.local_ms;
@@ -1467,12 +1352,10 @@ pub(crate) fn function_info(
         got = BPF_GLOBAL_TRACE;
     }
     let source = |spec: &Option<Arc<MatchSpec>>| spec.as_deref().map(|spec| spec.source.clone());
-    let time = (got & BPF_TIME_TRACE != 0
-        && (snapshot_active || bp.flags & BPF_TIME_TRACE_ACTIVE == 0))
+    let time = (got & BPF_TIME_TRACE != 0 && bp.flags & BPF_TIME_TRACE_ACTIVE == 0)
         .then(|| bp.time.as_ref().map(|bdt| bdt.snapshot()))
         .flatten();
-    let memory = (got & BPF_MEM_TRACE != 0
-        && (snapshot_active || bp.flags & BPF_MEM_TRACE_ACTIVE == 0))
+    let memory = (got & BPF_MEM_TRACE != 0 && bp.flags & BPF_MEM_TRACE_ACTIVE == 0)
         .then(|| bp.memory.as_ref().map(|bdt| bdt.snapshot()))
         .flatten();
     FunctionInfo {
@@ -1499,11 +1382,16 @@ pub(crate) fn function_info(
 
 /// Trace sessions with an active pattern on the specified function.
 // Port of erts/emulator/beam/erl_bif_trace.c:2427-2468 (trace_info_sessions), OTP-29.1.1.
-pub(crate) fn sessions_for_function(process: &Process, function: &BpFunction) -> Vec<u64> {
+pub(crate) fn sessions_for_function(
+    process: &Process,
+    local_ci: usize,
+    export_ci: Option<usize>,
+) -> Vec<u64> {
     let ix = bp_node(process).active_bp_ix();
     let runtime = runtime_id(process);
-    let mut sessions = function
-        .code_infos()
+    let mut sessions = export_ci
+        .into_iter()
+        .chain([local_ci])
         .flat_map(|ci| {
             raw::chain(ci)
                 .filter(|g| g.runtime == runtime && g.data(ix).flags != 0)
@@ -1515,25 +1403,13 @@ pub(crate) fn sessions_for_function(process: &Process, function: &BpFunction) ->
     sessions
 }
 
-/// Whether the function's code needs the breakpoint (`local`) and its export the global one
-/// (`global`), in the active or the staging breakpoint data.
-// Port of erts/emulator/beam/beam_bp.c:585-760 (erts_install_breakpoints,
-// erts_uninstall_breakpoints, erts_sum_all_session_flags) and
-// erts/emulator/beam/erl_bif_trace.c:2690-2715, OTP-29.1.1.
-pub(crate) fn breakpoint_kinds(node: &BpNode, function: &BpFunction, staged: bool) -> (bool, bool) {
+// Port of erts/emulator/beam/beam_bp.c (erts_sum_all_session_flags), OTP-29.1.1.
+fn sum_all_session_flags(node: &BpNode, code_info: usize) -> u32 {
     let runtime = node_id(node);
-    let bp_ix = if staged {
-        node.staging_bp_ix()
-    } else {
-        node.active_bp_ix()
-    };
-    // Only the GenericBp flags (and the debugger) decide what is installed; the `return_to`
-    // process flag is read when a breakpoint is hit (beam_bp.c do_call_trace, erl_trace.c
-    // erts_call_trace), never when breakpoints are installed.
-    let any = |ci: usize| {
-        ci != 0 && raw::chain(ci).any(|g| g.runtime == runtime && g.data(bp_ix).flags != 0)
-    };
-    (any(function.local_ci), any(function.export_ci))
+    let ix = node.active_bp_ix();
+    raw::chain(code_info)
+        .filter(|bp| bp.runtime == runtime)
+        .fold(0, |flags, bp| flags | bp.data(ix).flags)
 }
 
 pub(crate) fn runtime_id(process: &Process) -> usize {
@@ -1557,23 +1433,19 @@ impl Drop for crate::process::Runtime {
 pub(crate) struct OnLoadPattern {
     pub is_on: bool,
     pub flags: TracePatternFlags,
-    pub match_spec: Option<OwnedTerm>,
-    pub meta_match_spec: Option<OwnedTerm>,
+    pub match_spec: Option<Arc<MatchSpec>>,
+    pub meta_match_spec: Option<Arc<MatchSpec>>,
     pub meta_tracer: crate::trace::Tracer,
 }
 
 /// Apply `trace_pattern(on_load, ...)` to a session.
 pub(crate) fn change_on_load(
-    process: &Process,
-    session: u64,
+    session: &crate::trace::raw::SessionRef,
     on: BreakOp,
     mut flags: TracePatternFlags,
-    match_spec: Option<OwnedTerm>,
+    match_spec: Option<Arc<MatchSpec>>,
     meta_tracer: &crate::trace::Tracer,
 ) {
-    let Some(session) = crate::trace::session_object_for_process(process, session) else {
-        return;
-    };
     let mut s = session.get().on_load.write().unwrap();
     if flags.local || !flags.breakpoint {
         s.match_spec = match_spec.clone();

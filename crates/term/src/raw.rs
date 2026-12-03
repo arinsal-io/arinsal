@@ -181,14 +181,11 @@ unsafe fn erts_heap_alloc(p: *mut ProcessHeap, words: usize, extra: usize) -> *m
     }
 }
 
-pub(crate) fn clear_for_exit_with_messages(
-    p: &mut ProcessHeap,
-    messages: &mut dyn crate::GcMessageQueue,
-) {
+pub(crate) fn clear_for_exit(p: &mut ProcessHeap) {
     // SAFETY: the unique heap borrow covers all fields used to release the heap.
     unsafe {
         cleanup_process_off_heap(p);
-        deallocate_process_heap(p, messages);
+        deallocate_process_heap(p);
     }
 }
 
@@ -212,10 +209,7 @@ pub unsafe fn cleanup_process_off_heap(p: *mut ProcessHeap) {
 ///
 /// # Safety
 /// The caller owns the heap fields of `p`, and its off-heap owners have been released.
-pub unsafe fn deallocate_process_heap(
-    p: *mut ProcessHeap,
-    messages: &mut dyn crate::GcMessageQueue,
-) {
+pub unsafe fn deallocate_process_heap(p: *mut ProcessHeap) {
     // SAFETY: the generations and the saved-message head are exclusively owned by the caller.
     unsafe {
         let null = std::ptr::null_mut();
@@ -228,7 +222,6 @@ pub unsafe fn deallocate_process_heap(
             (*p).abi.mbuf.take(),
             &mut (*p).abi.msg_frag,
             &mut (*p).abi.mbuf_sz,
-            messages,
         );
         (*p).abi.heap_sz = 0;
         (*p).abi.hend = null;
@@ -589,15 +582,13 @@ fn write_local_ref(ptr: *mut u64, ids: [u32; 3]) -> Term {
     Term::from_ptr(ptr, 2)
 }
 
-/// Rebuilds a term from its tagged word after it has been held by the ETF work stack.
+/// Reads a term from its stored tagged word, such as a process's `common.id`.
 ///
 /// # Safety contract
-/// `bits` must come from [`Term::word`] for a live term in the same encode walk. The walk must
-/// not run GC or release a heap fragment between saving and restoring the word.
+/// If `bits` encodes a pointer, its storage must stay live and unmoved while the term is used.
 #[inline(always)]
 pub fn term_from_bits(bits: u64) -> Term {
-    // SAFETY: callers only restore tagged words previously obtained from a live `Term` in
-    // the same walk, which keeps the owning heap stable until the word is consumed.
+    // SAFETY: callers keep the storage of pointer-bearing terms live and unmoved.
     unsafe { Term::from_raw_bits(bits) }
 }
 
@@ -1173,22 +1164,6 @@ pub(crate) fn node_write_message_words<T>(
             .add(crate::message::ErtsMessageRef::DATA_OFFSET)
             .cast::<crate::message::MessageWords>()
             .write(words);
-    }
-}
-
-/// Move `data`, `m[0]` and `m[1]` out of a message node; the words are rewritten before
-/// the node is used again.
-#[inline(always)]
-pub(crate) fn node_read_message_words<T>(
-    node: NonNull<SignalNode<T>>,
-) -> crate::message::MessageWords {
-    // SAFETY: the caller owns the message node and gives up its words.
-    unsafe {
-        node.cast::<u8>()
-            .as_ptr()
-            .add(crate::message::ErtsMessageRef::DATA_OFFSET)
-            .cast::<crate::message::MessageWords>()
-            .read()
     }
 }
 
@@ -2150,6 +2125,16 @@ pub fn external_dist_entry_addr(term: Term) -> Option<usize> {
     // SAFETY: this header delimits a live ExternalThing whose second word references ErlNode.
     let node = unsafe { *term.raw_ptr().add(1) };
     Some(node_entry(node as usize).dist_entry_addr())
+}
+
+/// The node name of a local or external PID (`pid_node_name`).
+// Port of erts/emulator/beam/erl_node_container_utils.h (pid_node_name), OTP-29.1.1.
+pub fn pid_node_name(term: Term) -> Option<crate::Atom> {
+    if term.is_pid() {
+        return Some(crate::node_table::this_node().0);
+    }
+    let (header, node, _) = external_thing_identity(term)?;
+    (header & 63 == crate::EXTERNAL_PID).then(|| node_entry(node).sysname())
 }
 
 /// An external PID copied into the inline heap of a link or distribution signal.

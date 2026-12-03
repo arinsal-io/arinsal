@@ -86,6 +86,14 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     Process::recv_marker_exit(&mut (*c_p).heap.abi.sig_qs.recv_mrk_blk, signal);
                     continue;
                 }
+                // erl_proc_sig_queue.c (erts_proc_sig_handle_exit): a GEN_EXIT signal is
+                // `erts_cleanup_messages(sig)`.
+                sigtag::OP_EXIT | sigtag::OP_EXIT_LINKED | sigtag::OP_MONITOR_DOWN
+                    if sigtag::is_gen_exit(tag) =>
+                {
+                    drop(signal);
+                    continue;
+                }
                 sigtag::OP_SYNC_SUSPEND
                     if matches!(signal.payload, Payload::Signal(Signal::SyncSuspend)) =>
                 {
@@ -341,12 +349,7 @@ pub(crate) unsafe fn handle_cont_signals(
         let mut delayed = arinsal_sched::SavedNMSignals::default();
         loop {
             if let Some(cursor) = &mut tracing
-                && arinsal_sched::erts_get_scheduler_data(|esdp| {
-                    esdp.with_c_p(&probe, c_p, |c_p, ctx| {
-                        (*c_p).handle_msg_tracing(ctx, cursor)
-                    })
-                })
-                .expect("receive tracing runs on a scheduler")
+                && (*c_p).handle_msg_tracing(cursor)
             {
                 yield_ = true;
                 break;
@@ -459,7 +462,11 @@ pub(crate) unsafe fn handle_cont_signals(
                                 probe.erts_trace_flags(),
                                 crate::trace::PROCS,
                             ) {
-                                crate::trace::trace_proc(probe, "getting_unlinked", &[from]);
+                                crate::trace::trace_proc(
+                                    probe.process::<Process>(),
+                                    "getting_unlinked",
+                                    &[from],
+                                );
                             }
                             true
                         });
@@ -489,7 +496,11 @@ pub(crate) unsafe fn handle_cont_signals(
                         crate::trace::PROCS,
                     ) && let Some(from) = from.to_term()
                     {
-                        crate::trace::trace_proc(probe, "getting_linked", &[from]);
+                        crate::trace::trace_proc(
+                            probe.process::<Process>(),
+                            "getting_linked",
+                            &[from],
+                        );
                     }
                     0
                 }
