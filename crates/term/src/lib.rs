@@ -30,6 +30,7 @@ mod literal;
 mod literal_decode;
 mod magic;
 pub mod message;
+pub mod monitor_link;
 mod node_table;
 mod ops;
 mod owned;

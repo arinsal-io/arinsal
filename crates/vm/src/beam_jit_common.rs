@@ -481,6 +481,7 @@ mod tests {
 /// Calls the NIF of a `call_nif` sequence: `fp` of library `nif_mod`, for the function whose
 /// code (or `ErtsNifBeamStub` code) `I` is.
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:623-677 (beam_jit_call_nif), OTP-29.1.1.
+// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:870-911, OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn beam_jit_call_nif(
     c_p: *mut ProcessHeader,
@@ -489,25 +490,27 @@ pub extern "C" fn beam_jit_call_nif(
     fp: usize,
     nif_mod: usize,
 ) -> u64 {
-    let Some((process, registers)) = crate::native_hooks::enter_runtime_reg(c_p, reg) else {
-        return arinsal_term::THE_NON_VALUE;
-    };
-    // erts_code_to_codemfa(I); `current` is set to please handle_error.
-    let codemfa = i - std::mem::size_of::<arinsal_term::ErtsCodeMfa>();
-    process.heap.abi.current = codemfa as *const std::ffi::c_void;
-    let arity = crate::natives::raw::code_mfa(codemfa).arity as usize;
-    let value = crate::natives::nif::beam_jit_call_nif(
-        process,
-        (fp, nif_mod),
-        &mut registers.x_reg_array,
-        arity,
-    );
-    // THE_NON_VALUE leaves `c_p->freason`: an exception for handle_error, or TRAP with
-    // `c_p->i` at the trampoline erts_nfunc_schedule set up.
-    if value.is_non_value() {
+    if c_p.is_null() || reg.is_null() {
         return arinsal_term::THE_NON_VALUE;
     }
-    crate::native_hooks::raw(value)
+    // erts_code_to_codemfa(I); `current` is set to please handle_error.
+    let codemfa = i - std::mem::size_of::<arinsal_term::ErtsCodeMfa>();
+    crate::natives::raw::set_nif_current(c_p, codemfa as *const arinsal_term::ErtsCodeMfa);
+    let arity = crate::natives::raw::code_mfa(codemfa).arity as usize;
+    let live_hf_end = crate::raw::gc_ffi::mbuf(c_p);
+    let value =
+        crate::natives::nif::beam_jit_call_nif(c_p.cast(), (fp, nif_mod), reg.cast(), arity);
+    let result = crate::native_hooks::raw(value);
+    if crate::raw::gc_ffi::gc_after_bif_desired(c_p) {
+        return crate::raw::gc_ffi::erts_gc_after_bif_call_lhf(
+            c_p,
+            live_hf_end,
+            result,
+            reg,
+            arity as u64,
+        );
+    }
+    result
 }
 
 /// `enum beam_jit_nif_load_ret`.
@@ -532,7 +535,10 @@ pub extern "C" fn beam_jit_load_nif(
     i: usize,
     reg: *mut u64,
 ) -> BeamJitNifLoadRet {
-    let Some((process, registers)) = crate::native_hooks::enter_runtime_reg(c_p, reg) else {
+    if reg.is_null() {
+        return BeamJitNifLoadRet::Error;
+    }
+    let Some(process) = crate::native_hooks::enter_runtime(c_p) else {
         return BeamJitNifLoadRet::Error;
     };
     let runtime = process.runtime;
@@ -542,19 +548,19 @@ pub extern "C" fn beam_jit_load_nif(
         process.heap.abi.arity = 2;
         return BeamJitNifLoadRet::Yield;
     }
-    let (path, info) = (registers.x_reg_array[0], registers.x_reg_array[1]);
-    let result = arinsal_sched::erts_proc_sched_data(process, |process, _esdp| {
-        crate::natives::nif::erts_load_nif(process, i, path, info)
-    })
-    .expect("native code runs inside an executor slice, which publishes its scheduler data");
+    let path = crate::native_hooks::from_raw(crate::raw::beam_common_ffi::read_word(reg, 0));
+    let info = crate::native_hooks::from_raw(crate::raw::beam_common_ffi::read_word(reg, 1));
+    let result = crate::natives::nif::erts_load_nif(c_p.cast(), i, path, info);
     crate::code_ix::release_code_mod_permission(runtime);
     match result {
-        Ok(value) => {
-            registers.x_reg_array[0] = value;
+        Ok(value) if !value.is_non_value() => {
+            crate::raw::beam_common_ffi::write_word(reg, crate::native_hooks::raw(value));
             BeamJitNifLoadRet::Success
         }
-        Err(_) => {
-            process.heap.abi.exc.freason = arinsal_term::exc::EXC_BADARG;
+        _ => {
+            crate::raw::beam_common_ffi::exception_fields(c_p)
+                .expect("load_nif received a running process")
+                .freason = arinsal_term::exc::EXC_BADARG;
             BeamJitNifLoadRet::Error
         }
     }

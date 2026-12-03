@@ -15,9 +15,6 @@ use crate::{
 use arinsal_term::{HeapAlloc, Term, global_atoms, internal_hash};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-// `sizeof(FixedDeletion)` in erl_db_hash.h is two machine words on supported 64-bit targets.
-const FIXDEL_SIZE_WORDS: isize = 2;
-
 // Slot state in erl_db_hash.c (match_traverse, match_traverse_continue), OTP-29.1.1.
 struct MatchTraverse<'a> {
     slot: usize,
@@ -469,7 +466,7 @@ impl HashTableWrite<'_> {
     pub(super) fn unfix(&mut self, mut is_fixed: impl FnMut() -> bool) {
         self.with_slots(|mut slots, nactive, locks, fixdel, counters| {
             'restart: loop {
-                let mut detached = fixdel.detach();
+                let mut detached = fixdel.detach(counters);
                 while let Some(mut entry) = detached.head() {
                     loop {
                         let mut buckets = slots.lock(locks, entry.slot, &mut is_fixed);
@@ -505,7 +502,6 @@ impl HashTableWrite<'_> {
                         entry.slot -= 1;
                     }
                     detached.pop_head();
-                    counters.add(MEM_COUNTER_ID, -FIXDEL_SIZE_WORDS);
                 }
                 return;
             }
@@ -566,8 +562,8 @@ fn add_fixed_deletion(
     fixed_count: impl Fn() -> usize,
     fixated_by_me: usize,
 ) -> bool {
-    counters.add(MEM_COUNTER_ID, FIXDEL_SIZE_WORDS);
-    if !fixdel.link(
+    fixdel.link(
+        counters,
         FixedDeletionState {
             slot,
             all: false,
@@ -575,11 +571,7 @@ fn add_fixed_deletion(
         },
         fixed_count,
         fixated_by_me,
-    ) {
-        counters.add(MEM_COUNTER_ID, -FIXDEL_SIZE_WORDS);
-        return false;
-    }
-    true
+    )
 }
 
 /// Port of erts/emulator/beam/erl_db_hash.c, OTP-29.1.1.
@@ -1543,8 +1535,8 @@ impl HashStorage {
     pub(super) fn mark_deleted_from(&mut self, loops: &mut isize) -> bool {
         let mut state = self.fixdel.head_mut();
         if !state.is_some_and(|state| state.all && state.trap) {
-            self.counters.add(MEM_COUNTER_ID, FIXDEL_SIZE_WORDS);
             let linked = self.fixdel.link(
+                &self.counters,
                 FixedDeletionState {
                     slot: 0,
                     all: true,
@@ -1597,9 +1589,8 @@ impl HashStorage {
 
     // Port of erts/emulator/beam/erl_db_hash.c (db_free_table_continue_hash), OTP-29.1.1.
     pub(super) fn free_table_continue(&mut self, reds: &mut isize) {
-        let mut fixdel = self.fixdel.detach();
+        let mut fixdel = self.fixdel.detach(&self.counters);
         while fixdel.pop_head().is_some() {
-            self.add_object_memory(-FIXDEL_SIZE_WORDS);
             *reds -= 1;
             if *reds < 0 {
                 self.fixdel.restore(fixdel);
@@ -2034,6 +2025,7 @@ impl HashStorage {
 
 impl Drop for HashStorage {
     fn drop(&mut self) {
+        drop(self.fixdel.detach(&self.counters));
         let mut nslots = *self.nslots.get_mut();
         while nslots > FIRST_SEGMENT {
             self.segtab.remove_seg(nslots).dealloc(false);
@@ -2443,6 +2435,10 @@ mod concurrent_tests {
     fn unfix_restores_and_restarts_a_fixdel_tail() {
         arinsal_difftest::start_test_allocators();
         let mut storage = HashStorage::new(WriteConcurrency::Disabled, false, false);
+        let misc_before = crate::erts_get_ets_misc_mem_size();
+        let short_lived_bytes =
+            || arinsal_alloc::typed::allocator_blocks_bytes("sl_alloc").unwrap();
+        let short_lived_before = short_lived_bytes();
         assert!(!add_fixed_deletion(
             &storage.fixdel,
             &storage.counters,
@@ -2450,7 +2446,9 @@ mod concurrent_tests {
             || 1,
             1,
         ));
-        assert_eq!(storage.object_memory_words(), 0);
+        similar_asserts::assert_eq!(storage.object_memory_words(), 0);
+        similar_asserts::assert_eq!(crate::erts_get_ets_misc_mem_size(), misc_before);
+        similar_asserts::assert_eq!(short_lived_bytes(), short_lived_before);
 
         assert!(add_fixed_deletion(
             &storage.fixdel,
@@ -2460,14 +2458,18 @@ mod concurrent_tests {
             0,
         ));
         storage.unfix(|| true);
-        assert_eq!(storage.object_memory_words(), FIXDEL_SIZE_WORDS);
+        similar_asserts::assert_eq!(storage.object_memory_words(), 2);
+        similar_asserts::assert_eq!(crate::erts_get_ets_misc_mem_size() - misc_before, 16);
+        assert!(short_lived_bytes() >= short_lived_before + 16);
 
         let mut checks = 0;
         storage.unfix(|| {
             checks += 1;
             checks == 1
         });
-        assert_eq!(storage.object_memory_words(), 0);
+        similar_asserts::assert_eq!(storage.object_memory_words(), 0);
+        similar_asserts::assert_eq!(crate::erts_get_ets_misc_mem_size(), misc_before);
+        similar_asserts::assert_eq!(short_lived_bytes(), short_lived_before);
         assert!(storage.fixdel.head_mut().is_none());
     }
 }

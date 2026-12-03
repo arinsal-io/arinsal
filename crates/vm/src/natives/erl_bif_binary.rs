@@ -7,7 +7,7 @@
 //! collection and `BIF_TRAP3`s to the hidden `erlang:binary_find_trap/3` export.
 
 use crate::bif_traps::TrapContext;
-use crate::natives::bif::{badarg, bif_badarg, bif_ret, bif_system_limit, bump_reds};
+use crate::natives::bif::{bif_badarg, bif_ret, bif_system_limit, bump_reds};
 use crate::natives::erl_bif_lists::bif_trap;
 use crate::natives::erl_iolist::charge;
 use arinsal_beamasm::ProcessHeader;
@@ -1383,34 +1383,43 @@ fn small_term(value: usize) -> Term {
     Term::small(value as i64).expect("a byte or a small length is a small integer")
 }
 
-/// A `bitstring`-checked binary's bytes for the one-argument BIFs.
-macro_rules! byte_bif {
-    ($c_p:ident, $reg:ident, $i:ident, |$bytes:ident, $process:ident| $body:expr) => {{
-        let Some($process) = crate::native_hooks::process_from_header($c_p) else {
-            return 0;
-        };
-        let [bin] = crate::bif_table::bif_args::<1>($reg);
-        match with_binary_input(bin, |$bytes| Ok($body)) {
-            Ok(Some(value)) => crate::native_hooks::raw(value),
-            _ => bif_ret($c_p, $i, Err(badarg())),
-        }
-    }};
-}
-
 /// `binary:first/1`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_first_1), OTP-29.1.1.
-pub(crate) extern "C" fn binary_first_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    byte_bif!(c_p, reg, i, |bytes, _process| bytes
-        .first()
-        .map(|&byte| small_term(usize::from(byte))))
+pub(crate) extern "C" fn binary_first_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+    let [bin] = crate::bif_table::bif_args::<1>(reg);
+    if let Ok(view) = BinRef::try_from(bin)
+        && view.bit_len() >= 8
+        && view.bit_len().is_multiple_of(8)
+    {
+        let mut byte = [0];
+        arinsal_term::erl_bits::copy_binary_to_buffer(
+            &mut byte,
+            0,
+            view.window(),
+            view.start_bit(),
+            8,
+        )
+        .expect("the bitstring contains its first byte");
+        return Term::make_small(i64::from(byte[0])).word();
+    }
+    bif_badarg(c_p)
 }
 
 /// `binary:last/1`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_last_1), OTP-29.1.1.
-pub(crate) extern "C" fn binary_last_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    byte_bif!(c_p, reg, i, |bytes, _process| bytes
-        .last()
-        .map(|&byte| small_term(usize::from(byte))))
+pub(crate) extern "C" fn binary_last_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+    let [bin] = crate::bif_table::bif_args::<1>(reg);
+    if let Ok(view) = BinRef::try_from(bin)
+        && view.bit_len() >= 8
+        && view.bit_len().is_multiple_of(8)
+    {
+        let mut byte = [0];
+        let offset = view.start_bit() + view.bit_len() - 8;
+        arinsal_term::erl_bits::copy_binary_to_buffer(&mut byte, 0, view.window(), offset, 8)
+            .expect("the bitstring contains its last byte");
+        return Term::make_small(i64::from(byte[0])).word();
+    }
+    bif_badarg(c_p)
 }
 
 /// `binary:at/2`.

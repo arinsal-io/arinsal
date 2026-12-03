@@ -398,24 +398,40 @@ impl FixingProcs {
         unsafe { drop(Box::from_raw(address as *mut DbFixation)) };
     }
 
-    /// List `(pid, count)` entries in process-key order for `ets:info/2`.
-    pub(crate) fn snapshot(&self) -> Vec<(Term, usize)> {
-        let mut pending = Vec::new();
-        let mut rows = Vec::new();
+    /// Visit each process fixation while the caller holds the fixation lock.
+    // Port of erts/emulator/beam/erl_rbtree.h (foreach_unordered__), OTP-29.1.1.
+    pub(crate) fn foreach(&self, mut visit: impl FnMut(Term, usize)) {
         let mut node = self.root;
-        // SAFETY: the table lock protects the tree during this in-order walk.
+        if node.is_null() {
+            return;
+        }
+        // SAFETY: the fixation lock keeps every node and all its links live throughout the walk.
         unsafe {
-            while !node.is_null() || !pending.is_empty() {
-                while !node.is_null() {
-                    pending.push(node);
-                    node = (*node).left;
+            loop {
+                loop {
+                    while !(*node).left.is_null() {
+                        node = (*node).left;
+                    }
+                    if (*node).right.is_null() {
+                        break;
+                    }
+                    node = (*node).right;
                 }
-                node = pending.pop().expect("non-empty fixation walk");
-                rows.push(((*node).pid, (*node).count));
-                node = (*node).right;
+                loop {
+                    let parent = (*node).parent;
+                    visit((*node).pid, (*node).count);
+                    if parent.is_null() {
+                        return;
+                    }
+                    let right = (*parent).right;
+                    if !right.is_null() && right != node {
+                        node = right;
+                        break;
+                    }
+                    node = parent;
+                }
             }
         }
-        rows
     }
 
     fn insert_node(&mut self, node: *mut DbFixation) {

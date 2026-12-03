@@ -245,7 +245,9 @@ impl Process {
             let term = down_tuple(&mut heap, tag, reference, from_type, from, reason);
             drop(heap);
             crate::trace_bp::adjust_memory_break(self, -(hsz as i64));
-            arinsal_sched::plain_message_node(sender, Message::immediate(term))
+            let mut mp = arinsal_sched::erts_alloc_message_term(term);
+            mp.set_from(sender);
+            mp
         } else {
             let off_heap = state & arinsal_sched::psflg::OFF_HEAP_MSGQ != 0;
             let mut node = Message::alloc_message_fragment(

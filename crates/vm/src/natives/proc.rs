@@ -2264,8 +2264,7 @@ pub(crate) fn process_info_call(
                 });
             }
             crate::process::FlushSignals::Exiting => {
-                return Process::erts_bif_chk_exited(process)
-                    .map(|()| Term::atom(arinsal_term::atoms::UNDEFINED));
+                return Ok(Process::erts_bif_exited(process));
             }
         }
         locks |= ERTS_PROC_LOCK_MAIN;
@@ -2403,8 +2402,9 @@ pub(crate) fn handle_process_info(
     let esdp = ctx.esdp();
     let from = ctx.pid();
     arinsal_sched::erts_proc_lookup(esdp, request.requester(), |recipient| {
-        let mut node =
-            arinsal_sched::plain_message_node(from.into(), Message::immediate(Term::NIL));
+        // `mp = erts_alloc_message(0, NULL)`.
+        let mut node = arinsal_sched::erts_alloc_message(0);
+        node.set_from(from.into());
         let reserve_size = 6 + request.reserve_size();
         let mut factory = HeapFactory::selfcontained_message_init(reserve_size);
         let items = request.items();
@@ -2431,8 +2431,9 @@ pub(crate) fn handle_process_info(
         let fragment = factory.trim_and_close(&mut reply);
         // `ERL_MESSAGE_TERM(mp) = reply`, `mp->data.heap_frag = hfrag`
         // (erl_proc_sig_queue.c, handle_process_info).
-        let mut message = Message::from_message_buffer(reply, fragment);
-        *node.message_words_mut() = message.take_prepared_words();
+        let message = node.message_words_mut();
+        message.term = reply;
+        message.data = Some(arinsal_term::message::MessageData::heap_frag(fragment));
         let _ = arinsal_sched::erts_queue_proc_message(esdp, recipient.proc_ref(), node);
     });
     reds.min(i32::MAX / 8) * 4 + 8
@@ -2496,8 +2497,8 @@ pub(crate) fn process_flag_3(
         return Ok(Term::atom(arinsal_term::atoms::BADTYPE));
     };
     let args = ProcessFlag3Args {
-        flag: Message::copy_from(flag)?,
-        value: Message::copy_from(value)?,
+        flag: Message::copy_term(flag),
+        value: Message::copy_term(value),
     };
     match crate::process::erts_proc_sig_send_rpc_request(
         process,
@@ -2521,7 +2522,7 @@ pub(crate) struct ProcessFlag3Args {
 fn process_flag_aux(process: &mut Process, flag: Term, value: Term) -> Term {
     // Port of erts/emulator/beam/bif.c:1908 (`flag == am_save_calls`), OTP-29.1.1.
     if flag == Term::atom(arinsal_term::atoms::SAVE_CALLS) {
-        save_calls_flag(process, value).unwrap_or_else(|_| Term::atom(arinsal_term::atoms::BADARG))
+        save_calls_flag(process, value)
     } else {
         Term::atom(arinsal_term::atoms::BADARG)
     }
@@ -2615,18 +2616,15 @@ fn exec_process_flag_3(
 
 /// Replaces the saved-call buffer and returns the previous size.
 // Port of erts/emulator/beam/bif.c:1907-1950 (process_flag save_calls), OTP-29.1.1.
-pub(crate) fn save_calls_flag(process: &mut Process, value: Term) -> Result<Term, VmError> {
+pub(crate) fn save_calls_flag(process: &mut Process, value: Term) -> Term {
     // `process_flag_aux` sets this before validating `save_calls`; process_flag/2 then raises
     // BADARG with the value as error_info.
     process.heap.abi.exc.fvalue = crate::native_hooks::raw(Term::atom(arinsal_term::atoms::NONE));
-    let n = value
-        .as_small()
-        .filter(|n| (0..=10_000).contains(n))
-        .ok_or(VmError::Freason(
-            arinsal_term::exc::EXC_BADARG | arinsal_term::exc::EXF_HAS_EXT_INFO,
-        ))?;
+    let Some(n) = value.as_small().filter(|n| (0..=10_000).contains(n)) else {
+        return Term::atom(arinsal_term::atoms::BADARG);
+    };
     let old = crate::trace::set_save_calls(process, n as usize);
-    Ok(Term::small(old as i64).expect("bounded old save_calls size"))
+    Term::make_small(old as i64)
 }
 
 // Port of erts/emulator/beam/erl_process.c:9013
@@ -2772,11 +2770,19 @@ pub(crate) fn tuple2(term: Term) -> Option<(Term, Term)> {
 // erl_gc.c:3807 (`erts_max_heap_size_map`), OTP-29.1.1.
 pub(crate) fn max_heap_flag(process: &mut Process, value: Term) -> Result<Term, VmError> {
     let defaults = crate::natives::sys::system_max_heap(process.runtime());
-    let limit = parse_max_heap_from(value, defaults).map_err(|()| badarg())?;
+    let Ok(limit) = parse_max_heap_from(value, defaults) else {
+        return Ok(crate::natives::bif::erts_bif_prep_error(
+            process,
+            arinsal_term::exc::EXC_BADARG,
+        ));
+    };
     // The floor is the process's own min_heap_size (erts p->min_heap_size).
     let floor = process.heap.min_heap_size_words() as u64;
     if limit.size != 0 && limit.size < floor {
-        return Err(badarg());
+        return Ok(crate::natives::bif::erts_bif_prep_error(
+            process,
+            arinsal_term::exc::EXC_BADARG,
+        ));
     }
     let previous = process.max_heap();
     let mut factory = HeapFactory::proc_init(&mut process.heap);

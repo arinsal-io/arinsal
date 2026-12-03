@@ -10,7 +10,7 @@ use arinsal_term::{ProcessHeap, Term, from_owned, to_owned};
 
 fn load(entry: &'static ErlNifEntry, module: &str) -> NifLibrary {
     arinsal_vm::ensure_nif_exports();
-    arinsal_difftest::start_nif_test_scheduler();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let image = arinsal_nif::static_nif_image(entry, module).unwrap();
     let library = image.commit(Term::NIL).unwrap();
     library.commit_standalone_types();
@@ -32,7 +32,7 @@ pub fn zstd_library() -> &'static NifLibrary {
 pub fn process_heap(words: usize) -> ProcessHeap {
     // erl_start initializes the allocators and sizes the process table before
     // creating a process heap or encoding its pid.
-    arinsal_difftest::start_nif_test_scheduler();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     ProcessHeap::with_words(words)
 }
 

@@ -15,7 +15,6 @@ arinsal_erts_process = { path = "../erts_process" }
 arinsal_term.workspace = true
 arinsal_external = { path = "../external" }
 arinsal_maps.workspace = true
-arinsal_sched.workspace = true
 arinsal_alloc = { path = "../alloc" }
 arinsal_etf.workspace = true
 libloading = "0.8.9"
@@ -26,5 +25,7 @@ num-traits.workspace = true
 cc = "1.4.7"
 
 [dev-dependencies]
+arinsal_vm = { path = "../vm" }
+similar-asserts = "2"
 arinsal_difftest.workspace = true
 arinsal_term_test_symbols = { path = "../term_test_symbols" }

@@ -3,13 +3,15 @@
 //! Port of erts/emulator/beam/beam_common.c (`save_stacktrace`, `gather_stacktrace`,
 //! `build_stacktrace`, `expand_error_value`) and error.h (`struct StackTrace`), OTP-29.1.1.
 
-use crate::{Process, VmError};
+use crate::Process;
+#[cfg(test)]
+use crate::VmError;
 #[cfg(test)]
 use arinsal_term::TermBuilder;
 use arinsal_term::exc::Class;
 use arinsal_term::{
     Atom, ErtsCodeMfa, HeapAlloc, HeapFactory, TemporaryHeapFactory, Term, TermKind, atoms,
-    cons_at, global_atoms, tuple2_at, tuple4_at,
+    cons_at, tuple2_at, tuple4_at,
 };
 
 /// `struct StackTrace` words after the bignum header: `freason`, `pc`, `current`, and `depth`
@@ -534,17 +536,6 @@ pub(super) fn build_for_process_info(
 pub(crate) fn native_catch_address(term: Term) -> Option<usize> {
     let word = term.tagged_word();
     crate::beam_catches::is_catch(word).then(|| crate::beam_catches::catch_pc(word))
-}
-
-fn atom(name: &str) -> Result<Term, VmError> {
-    global_atoms()
-        .intern(name)
-        .map(Term::atom)
-        .map_err(|_| VmError::Unsupported(format!("atom {name}")))
-}
-
-pub(super) fn atom_term(name: &str) -> Result<Term, VmError> {
-    atom(name)
 }
 
 #[cfg(test)]

@@ -1,3 +1,5 @@
+// Port of erts/emulator/beam/erl_nfunc_sched.h and erl_nif.c, OTP-29.1.1.
+
 use crate::Process;
 use crate::process::CP;
 use std::ptr::NonNull;
@@ -37,6 +39,63 @@ impl ProcessLink {
         let word = unsafe { (*self.as_ptr()).heap.abi.self_pid };
         arinsal_sched::Pid::from_term(crate::native_hooks::from_raw(word))
     }
+}
+
+/// Follow `env->proc->next` when the callback uses a dirty shadow.
+// Port of erts/emulator/beam/erl_nif.c:180-203 (execution_state), OTP-29.1.1.
+pub(crate) fn shadow_process_link(proc: *mut Process) -> Option<ProcessLink> {
+    if proc.is_null() {
+        return None;
+    }
+    // SAFETY: the live NIF context retains its real or scheduler-owned shadow process.
+    // The shadow flag is fixed throughout the call and only a shadow has a process link.
+    unsafe {
+        ((*proc).heap.abi.static_flags & arinsal_term::ERTS_STC_FLG_SHADOW_PROC != 0).then(|| {
+            (*proc)
+                .next
+                .expect("the active shadow links to its process")
+        })
+    }
+}
+
+/// Bind the prepared dirty environment to the scheduler's shadow heap.
+// Port of erts/emulator/beam/erl_nif.c:453-458 (erts_call_dirty_nif), OTP-29.1.1.
+pub(crate) fn bind_dirty_nif(
+    shadow: *mut Process,
+    env: &mut arinsal_nif::ErlNifEnv,
+    i: *const core::ffi::c_void,
+) {
+    // SAFETY: the dirty scheduler owns its shadow, whose address remains live until completion.
+    unsafe {
+        let heap = &raw mut (*shadow).heap;
+        env.bind_dirty_shadow(heap);
+        (*heap).abi.exc.freason = 0;
+        (*heap).abi.exc.fvalue = crate::native_hooks::raw(arinsal_term::Term::NIL);
+        (*heap).abi.ftrace = crate::native_hooks::raw(arinsal_term::Term::NIL);
+        (*heap).abi.i = i;
+    }
+}
+
+/// Recover the scheduler's shadow after the dirty environment has flushed its heap cursors.
+// Port of erts/emulator/beam/erl_nif.c:551 (full_flush_env), OTP-29.1.1.
+pub(crate) fn reclaim_dirty_nif_shadow(shadow: *mut Process) -> Box<Process> {
+    // SAFETY: the scheduler transferred ownership with Box::into_raw for this call and no
+    // callback or environment accesses the shadow heap after the transfer back.
+    unsafe { Box::from_raw(shadow) }
+}
+
+/// Transfer the dirty shadow allocations while the real MAIN lock is held for NIF re-entry.
+// Port of erts/emulator/beam/erl_nif.c:546-554 (full_flush_env), OTP-29.1.1.
+pub(crate) fn flush_shadow_heap(c_p: *mut Process, shadow: *mut Process) {
+    // SAFETY: MAIN covers the real heap and the dirty scheduler alone owns the distinct shadow.
+    unsafe { (*c_p).heap.flush_dirty_shadow(&mut (*shadow).heap) };
+}
+
+/// Refresh the dirty shadow's heap cursors under MAIN after re-entry.
+// Port of erts/emulator/beam/erl_nif.c:556-569 (full_cache_env), OTP-29.1.1.
+pub(crate) fn cache_shadow_heap(c_p: *mut Process, shadow: *mut Process) {
+    // SAFETY: as for flush_shadow_heap, the real and shadow heaps are distinct and live.
+    unsafe { (*shadow).heap.cache_dirty_shadow(&(*c_p).heap) };
 }
 
 /// Copy the live process's heap cursors and backing blocks to the dirty shadow under MAIN.
@@ -100,10 +159,10 @@ pub(crate) fn process_is_exiting(process: *const Process) -> bool {
 
 /// Run under the main lock of the process linked by a dirty shadow.
 // Port of erts/emulator/beam/erl_nif.c (erts_schedule_bif and schedule), OTP-29.1.1.
-pub(crate) fn with_main_lock<R>(link: ProcessLink, f: impl FnOnce(&mut Process) -> R) -> R {
+pub(crate) fn with_main_lock<R>(link: ProcessLink, f: impl FnOnce(*mut Process) -> R) -> R {
     // SAFETY: `ProcessLink` is created while the linked process is locked; the dirty scheduler
     // retains its process reference across the unlocked job, and this caller does not hold its
     // main lock. The scheduler acquires the same embedded process lock that normal scheduling
     // uses.
-    unsafe { arinsal_sched::raw::with_task_main_lock(link.as_ptr(), f) }
+    unsafe { crate::erl_process::raw::with_task_main_lock(link.as_ptr(), f) }
 }

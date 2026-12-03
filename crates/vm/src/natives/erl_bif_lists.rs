@@ -191,10 +191,7 @@ fn append_trap(
     context: &AppendContext,
     bif_number: usize,
 ) -> u64 {
-    let state_mref = match create_append_trap_state(process, context) {
-        Ok(state_mref) => state_mref,
-        Err(error) => return bif_ret(c_p, i, Err(error)),
-    };
+    let state_mref = create_append_trap_state(process, context);
     process.set_gc_enabled(false);
     let trap = bif_trap(
         crate::bif_table::trap_export(bif_number),
@@ -205,22 +202,16 @@ fn append_trap(
 
 /// Copy `ErtsAppendContext` into the magic binary and rebase its self-referential result slot.
 // Port of erts/emulator/beam/erl_bif_lists.c (append_create_trap_state), OTP-29.1.1.
-fn create_append_trap_state(
-    process: &mut crate::Process,
-    context: &AppendContext,
-) -> Result<Term, VmError> {
+fn create_append_trap_state(process: &mut crate::Process, context: &AppendContext) -> Term {
     let state = create_trap_state(process, context.clone(), ERTS_APPEND_CONTEXT_SIZE);
-    let rebased = state.with_magic_payload_mut::<TrapContext<AppendContext>, _>(|payload| {
-        if context.result_cdr.get() == context.result.as_ptr() as usize {
-            payload.0.result_cdr.set(payload.0.result.as_ptr() as usize);
-        }
-    });
-    if rebased.is_none() {
-        return Err(VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-            atoms::SYSTEM_LIMIT,
-        ))));
-    }
-    Ok(state)
+    state
+        .with_magic_payload_mut::<TrapContext<AppendContext>, _>(|payload| {
+            if context.result_cdr.get() == context.result.as_ptr() as usize {
+                payload.0.result_cdr.set(payload.0.result.as_ptr() as usize);
+            }
+        })
+        .expect("append trap state contains its new context");
+    state
 }
 
 /// `append_continue`: nil-RHS scan, young-heap copy, or exact alloc chunk.

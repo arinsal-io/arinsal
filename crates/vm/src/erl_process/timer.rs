@@ -77,7 +77,7 @@ impl crate::ReceiveTimer {
     pub fn time_left_for_proc_timer<T: crate::Task>(&self) -> Option<u64> {
         crate::erts_get_scheduler_data::<T, _>(|esdp| {
             let word = self.word.load(Ordering::Acquire);
-            if !crate::is_wheel_timer(word) {
+            if !super::is_wheel_timer(word) {
                 return None;
             }
             // Thread progress keeps the allocation live even if the timer fires
@@ -949,7 +949,7 @@ fn proc_timeout_common<T: crate::Task>(
                 .word
                 .compare_exchange(
                     index.to_word(),
-                    crate::PTMR_TIMEDOUT,
+                    super::PTMR_TIMEDOUT,
                     Ordering::SeqCst,
                     Ordering::Relaxed,
                 )
@@ -1094,7 +1094,7 @@ impl<T: crate::Task> TimerService<T> {
     // Port of erts/emulator/beam/erl_hl_timer.c (create_paused_bif_timer), OTP-29.1.1.
     pub(crate) fn create_paused_bif_timer(
         index: TimerPtr<T>,
-        paused: &mut crate::PausedBifTimers,
+        paused: &mut super::PausedBifTimers,
         now: impl FnOnce() -> u64,
     ) {
         paused.list.push(PausedBifTimer::new(index, now));
@@ -1740,7 +1740,7 @@ mod tests {
         wheel.bump_timers(10);
         similar_asserts::assert_eq!(
             process.rtimer.word.load(Ordering::Relaxed),
-            crate::PTMR_TIMEDOUT
+            crate::erl_process::PTMR_TIMEDOUT
         );
         similar_asserts::assert_eq!(thread_progress(), 1);
 

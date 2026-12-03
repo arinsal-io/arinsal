@@ -5,7 +5,6 @@ use arinsal_bits::{
 use arinsal_difftest::RefErl;
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{Term, TermBuilder, VecHeap};
-use arinsal_term_test_symbols as _;
 
 fn bytes_and_bits(term: Term) -> (Vec<u8>, usize) {
     let owned = arinsal_term::to_owned(term).unwrap();

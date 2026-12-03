@@ -7,7 +7,6 @@ pub(super) fn exit_reason_from(process: &mut Process, error: &VmError) -> Term {
     // Port of erts/emulator/beam/beam_common.c (`handle_error`), OTP-29.1.1: the expanded
     // exception value is the value passed to `terminate_proc`; errors carry it in `fvalue`.
     let value = match error {
-        VmError::Trap(trap) => trap.reason,
         VmError::Raised(raised) => {
             // Both Raised constructors keep the original process term in `fvalue`. Prefer it to
             // the detached snapshot so sub-binary sharing survives the DOWN message copy.
@@ -117,7 +116,7 @@ impl Process {
     pub(crate) fn exit_ets(
         runtime: &Runtime,
         psd: &std::sync::atomic::AtomicPtr<ErtsPSD>,
-        c_p: &arinsal_sched::Process<crate::Process>,
+        c_p: &crate::erl_process::Process<crate::Process>,
         esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
         reds: &mut isize,
         interrupted: &mut Option<arinsal_ets::OwnedTable>,
@@ -521,9 +520,17 @@ impl Process {
         self.heap.abi.exc.fvalue = reason.tagged_word();
         // erl_process.c:14209 cancels the receive timer before releasing the minor locks.
         ctx.erts_set_self_exiting(|| self.cancel_receive_timer());
-        // erts finishes a parked fragmented send in ERTS_CONTINUE_EXIT_DIST_SEND, before the
-        // distribution links and monitors are signalled; here that is before any exit work.
-        crate::bif_traps::finish_parked_dsend(self, ctx.pid());
+        // Port of erts/emulator/beam/erl_process.c:14522-14532
+        // (erts_continue_exit_process, F_FRAGMENTED_SEND), OTP-29.1.1. The parked trap's
+        // argument remains in the saved slot after erts_do_exit_process clears the arity.
+        if self.heap.has_flag(arinsal_term::pflags::F_FRAGMENTED_SEND) {
+            let context = self.saved_arg_reg(0);
+            context
+                .with_magic_payload_mut::<crate::bif_traps::TrapContext<crate::dist::DsigSendContext>, _>(
+                    |send| crate::dist::dsend_exit(self, &mut send.0, ctx.pid()),
+                )
+                .expect("a fragmented send has a saved distribution context");
+        }
         self.exit_stage1(ctx, reason);
         // erl_process.c:14227 (`p->u.terminate = NULL`): the continuation state starts on the
         // stack and is allocated only when the exit yields.

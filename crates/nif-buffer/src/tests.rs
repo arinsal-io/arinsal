@@ -18,7 +18,7 @@ fn library() -> &'static NifLibrary {
     arinsal_vm::ensure_nif_exports();
     static LIBRARY: OnceLock<NifLibrary> = OnceLock::new();
     LIBRARY.get_or_init(|| {
-        arinsal_difftest::start_nif_test_scheduler();
+        arinsal_vm::nif_test_support::start_nif_test_scheduler();
         let image = arinsal_nif::static_nif_image(prim_buffer_nif_init(), "prim_buffer").unwrap();
         let library = image.commit(Term::NIL).unwrap();
         library.commit_standalone_types();

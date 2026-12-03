@@ -653,7 +653,9 @@ pub(crate) unsafe fn handle_cont_signals(
                                 let mut heap = arinsal_term::ProcessHeapHandle(&mut (*c_p).heap);
                                 let message = arinsal_term::copy_struct(term, &mut heap, words)
                                     .expect("monitor message size");
-                                arinsal_sched::plain_message_node(from, Message::immediate(message))
+                                let mut mp = arinsal_sched::erts_alloc_message_term(message);
+                                mp.set_from(from);
+                                mp
                             } else {
                                 Message::alloc_message_fragment(
                                     from,

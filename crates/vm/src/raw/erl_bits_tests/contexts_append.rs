@@ -8,7 +8,6 @@ use arinsal_term::{
     ProcessHeap, Term, TermBuilder, VecHeap, copy_term, is_match_context, is_writable_binary,
     sub_bits_flags, to_owned, writable_capacity, writable_gc_visit,
 };
-use arinsal_term_test_symbols as _;
 use similar_asserts::assert_eq;
 
 fn payload(term: Term) -> (Vec<u8>, usize) {

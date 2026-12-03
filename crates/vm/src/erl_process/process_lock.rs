@@ -11,13 +11,13 @@
 
 pub(crate) mod flags;
 
+use super::{
+    ErtsSchedulerData, Event, Pid, ProcBtm, Process, RunCtx, Scheduler, SignalFreeError, Task,
+};
 use crate::mailbox::psflg;
 use crate::proc_ref::raw::ProcLockGuard;
 use crate::proc_ref::{ProcRef, SignalProbe, TaskCell};
 use crate::sig_queue::SignalQueue;
-use crate::{
-    ErtsSchedulerData, Event, Pid, ProcBtm, Process, RunCtx, Scheduler, SignalFreeError, Task,
-};
 use std::sync::atomic::Ordering;
 
 /// `ErtsProcLocks`.
@@ -63,7 +63,7 @@ pub(crate) struct ProcLocksHeld<'p, T: Task> {
     msgq: Option<ProcLockGuard<'p, SignalQueue<Event<T::Message>>>>,
     btm: Option<ProcLockGuard<'p, ProcBtm<T>>>,
     status: Option<ProcLockGuard<'p, crate::ProcStatus<T::Message>>>,
-    trace: Option<ProcLockGuard<'p, crate::TraceMessageQueues<T::Message>>>,
+    trace: Option<ProcLockGuard<'p, super::TraceMessageQueues<T::Message>>>,
 }
 
 impl<'p, T: Task> ProcLocksHeld<'p, T> {
@@ -1090,11 +1090,17 @@ mod tests {
 
         let msgq = receiver_proc.input.erts_proc_lock_msgq();
         assert!(
-            scheduler.enif_send_trace(&tracee_proc, Some(tracee_pid), receiver_pid, || Some(()))
+            scheduler.enif_send_trace(&tracee_proc, Some(tracee_pid), receiver_pid, || Some(
+                crate::erts_alloc_message_term(arinsal_term::Term::NIL)
+            ))
         );
         assert!(msgq.is_empty());
         drop(msgq);
-        assert!(scheduler.enif_send_trace(&tracee_proc, None, receiver_pid, || Some(())));
+        assert!(
+            scheduler.enif_send_trace(&tracee_proc, None, receiver_pid, || Some(
+                crate::erts_alloc_message_term(arinsal_term::Term::NIL)
+            ))
+        );
         assert!(receiver_proc.input.erts_proc_lock_msgq().is_empty());
 
         let flushed = {
@@ -1134,10 +1140,10 @@ mod tests {
                         .input
                         .state()
                         .fetch_or(psflg::EXITING, Ordering::Relaxed);
-                    Some(())
+                    Some(crate::erts_alloc_message_term(arinsal_term::Term::NIL))
                 },
             ));
-            let pending = crate::with_pending_slot::<Probe, _>(None, |slot| {
+            let pending = crate::erl_process::with_pending_slot::<Probe, _>(None, |slot| {
                 slot.take_for(receiver_pid.word())
             })
             .flatten();

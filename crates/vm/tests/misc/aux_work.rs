@@ -2,25 +2,27 @@ use arinsal_difftest::{CallOptions, CallResult, RefErl};
 use arinsal_etf::{EncodeOptions, OwnedTerm, decode, encode};
 use similar_asserts::assert_eq;
 
-#[test]
-fn aux_work_debug_wait_returns_after_scheduler_auxiliary_work() {
-    let Ok(reference) = RefErl::start() else {
-        eprintln!("erl unavailable; skipping aux_work debug-wait differential test");
-        return;
-    };
-    let source = r#"-module(aux_work_debug_wait).
+const DEBUG_WAIT_SOURCE: &str = r#"-module(aux_work_debug_wait).
         -export([run/0]).
         run() ->
             erts_debug:set_internal_state(available_internal_state, true),
             Parent = self(),
             _ = spawn(fun() ->
                 Results = [erts_debug:set_internal_state(wait, Kind)
-                           || Kind <- [deallocations, timer_cancellations, thread_progress]],
+                           || Kind <- [aux_work, deallocations, timer_cancellations,
+                                       thread_progress, aux_work]],
                 Parent ! {wait_completed, Results}
             end),
             receive {wait_completed, Results} -> Results after 5000 -> timeout end."#;
+
+#[test]
+fn aux_work_debug_wait_returns_after_scheduler_auxiliary_work() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping aux_work debug-wait differential test");
+        return;
+    };
     let beam = reference
-        .compile_named("aux_work_debug_wait", source, &[])
+        .compile_named("aux_work_debug_wait", DEBUG_WAIT_SOURCE, &[])
         .unwrap();
     reference.load("aux_work_debug_wait", &beam).unwrap();
     let expected = reference.call("aux_work_debug_wait", "run", &[]);
@@ -31,6 +33,21 @@ fn aux_work_debug_wait_returns_after_scheduler_auxiliary_work() {
         .unwrap();
     let canonical = decode(&encode(&actual.term, EncodeOptions::default())).unwrap();
     assert_eq!(expected, CallResult::Ok(canonical));
+}
+
+#[test]
+fn aux_work_debug_wait_includes_dirty_allocator_threads() {
+    let flags = ["+S", "2:2", "+SDcpu", "1", "+Mdai", "2"];
+    let reference = RefErl::start_with_erl_args(&flags).expect("start OTP reference node");
+    let beam = reference
+        .compile_named("aux_work_debug_wait", DEBUG_WAIT_SOURCE, &[])
+        .unwrap();
+    reference.load("aux_work_debug_wait", &beam).unwrap();
+    let expected = reference.call("aux_work_debug_wait", "run", &[]);
+    let completed = OwnedTerm::list(vec![OwnedTerm::Atom("ok".into()); 5]);
+    assert_eq!(expected, CallResult::Ok(completed));
+    let actual = crate::common::peer_eval(&flags, &[&beam], "aux_work_debug_wait:run()");
+    assert_eq!(expected, CallResult::Ok(actual));
 }
 
 #[test]

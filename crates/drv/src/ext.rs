@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::PortRef;
 use crate::queue::IoQueue;
+use crate::termspec;
 use crate::{
     DriverPort, ExitReason, SFLG_BINARY_IO, SFLG_CLOSING, SFLG_LINEBUF_IO, SFLG_STARTED,
     StartError, layout, threads,
 };
-use crate::{lock, termspec};
 
 /// `ErlDrvMonitor`: here the first word is the monitor id, the rest zero, so
 /// `driver_compare_monitors` is a plain byte comparison as in erts.
@@ -186,16 +186,10 @@ impl DriverPort {
         self.host.deliver_term(self, to, spec, self.trace_deliver())
     }
 
-    /// Port of io.c:6044-6077 (deliver_term_check_port): a send is traced only from a
-    /// thread that runs a callback of the port with the port locked, never from a
-    /// driver thread.
+    /// Port of io.c:6208 (deliver_term_check_port): managed threads call with the port
+    /// already locked and carry the port into send tracing.
     fn trace_deliver(&self) -> bool {
-        self.caller_data().is_some()
-            && self
-                .lock
-                .as_deref()
-                .or(self.driver.lock.as_ref())
-                .is_some_and(lock::ReentrantLock::held_here)
+        arinsal_thr_progress::is_managed_thread()
     }
 
     /// Port of io.c:7006 (do_driver_monitor_process): `-1` without a
@@ -254,13 +248,13 @@ impl DriverPort {
 
     /// Port of io.c:7143 (erts_fire_port_monitor): the process behind
     /// `monitor` exited. The VM calls this on the port's behalf; the
-    /// `process_exit` callback runs once and the monitor is dropped after it.
+    /// `process_exit` callback runs once under the caller's port lock.
     pub fn process_exit(&self, monitor: u64) {
-        let _guard = self.guard();
         if let Some(native) = &self.driver.native {
             if self.has_monitor(monitor) && self.live() {
                 native.process_exit(self, monitor);
                 self.with_cold(|cold| cold.monitors.remove(&monitor));
+                self.driver_callback_epilogue();
             }
             return;
         }
@@ -273,6 +267,7 @@ impl DriverPort {
         let mut drv_monitor = ErlDrvMonitor::new(monitor);
         callback(self.data(), &mut drv_monitor);
         self.with_cold(|cold| cold.monitors.remove(&monitor));
+        self.driver_callback_epilogue();
     }
 
     /// Port of erl_port_task.c:772 (erl_drv_busy_msgq_limits). `low` and `high`
@@ -398,6 +393,9 @@ impl DriverPort {
 
     /// Port of io.c:781 (driver_create_port) after the VM made the port.
     pub(crate) fn create_port(&self, owner: u64, name: &str, drv_data: usize) -> Option<PortRef> {
+        if arinsal_erts_process::erts_get_scheduler_id() == 0 {
+            return None;
+        }
         self.host.create_port(self, owner, name, drv_data)
     }
 

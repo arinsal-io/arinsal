@@ -215,10 +215,6 @@ impl PlainDbTerm {
     pub(crate) fn term(&self) -> Term {
         self.0.tuple_element(0).expect("wrapped stored term")
     }
-
-    pub(crate) fn copy_out<H: HeapAlloc>(&self, dst: &mut H) -> Result<Term, EtsError> {
-        Ok(arinsal_term::copy_term(self.term(), dst)?)
-    }
 }
 /// The block of a tree node as the tree code sees it.
 pub(crate) type TreeNode = Node<TreePrefix>;

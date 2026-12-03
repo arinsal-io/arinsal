@@ -102,6 +102,25 @@ pub(super) fn port_handle(port: &arinsal_drv::DriverPort) -> &PortHandle {
     unsafe { &*port.owner_ptr().cast::<PortHandle>() }
 }
 
+// Port of erts/emulator/beam/io.c:3784 (terminate_port), OTP-29.1.1.
+pub(super) extern "C" fn release_and_flush_exit(port: &arinsal_drv::DriverPort) -> ! {
+    // SAFETY: terminate_port owns the port lock. The VM exits here, and the C ABI
+    // prevents unwinding back to the outstanding guard.
+    unsafe { arinsal_drv::ports::raw::release_for_exit(port) };
+    crate::erl_init::erts_flush_exit()
+}
+
+// Port of erts/emulator/beam/io.c:781 (driver_create_port), OTP-29.1.1.
+pub(super) fn publish_created_port(
+    creator: &arinsal_drv::DriverPort,
+    port: &arinsal_drv::PortRef,
+    publish: impl FnOnce() -> Option<arinsal_drv::PortRef>,
+) -> Option<arinsal_drv::PortRef> {
+    // SAFETY: Called by driver_create_port inside the creator's locked callback, with
+    // a child just allocated from the creator's driver.
+    unsafe { creator.publish_created_port(port, publish) }
+}
+
 /// `erts_port_inc_refc` for callers which retain a port beyond the lookup or callback.
 pub(super) fn inc_refc(port: &PortHandle) -> Arc<PortHandle> {
     let ptr = std::ptr::from_ref(port);

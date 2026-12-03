@@ -350,10 +350,9 @@ fn closures_and_dynamic_calls_match_otp() {
     assert_eq!(reason, "{badfun,7}");
 }
 
-/// Reason text of an uncaught exception, in either VM error form.
+/// Reason text of an uncaught exception.
 fn vm_reason<T>(result: Result<T, VmError>) -> Option<String> {
     match result {
-        Err(VmError::Exception { reason, .. }) => Some(reason),
         Err(VmError::Raised(raised)) => Some(pretty(&raised.reason)),
         _ => None,
     }

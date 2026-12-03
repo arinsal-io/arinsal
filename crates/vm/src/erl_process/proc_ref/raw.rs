@@ -1,8 +1,8 @@
 // Port of erts/emulator/beam/erl_process.c (erts_schedule), OTP-29.1.1.
 use super::{CP, ErasedProcPtr, ProcPtr, ProcRef, SignalProbe, TaskCell};
+use crate::erl_process::{Pid, ProcBtm, ProcShared, Process, ProcessU, SignalMessage, Task};
 use crate::process_lock::ErtsProcLocks;
 use crate::process_lock::flags::{self, ErtsProcLock};
-use crate::{Pid, ProcBtm, ProcShared, Process, ProcessU, SignalMessage, Task};
 use arinsal_alloc::typed::{ErtsAlcType, fix_alloc_payload_at, fix_free_payload_at};
 use arinsal_term::ErtsCodeMfa;
 use std::any::TypeId;
@@ -263,13 +263,11 @@ pub(crate) fn with_slot_managed_word<T: Task, R>(
 ///
 /// `task` is the address of the initialized task at offset zero of a live process block. The
 /// caller holds no main lock for it, and the process block remains allocated until `f` returns.
-pub unsafe fn with_task_main_lock<T: Task, R>(task: *mut T, f: impl FnOnce(&mut T) -> R) -> R {
-    const { assert!(crate::Process::<T>::TASK_OFFSET == 0) };
+pub unsafe fn with_task_main_lock<T: Task, R>(task: *mut T, f: impl FnOnce(*mut T) -> R) -> R {
+    const { assert!(Process::<T>::TASK_OFFSET == 0) };
     // SAFETY: the caller guarantees the task is the first member of a live process block.
-    let process = unsafe { &*task.cast::<crate::Process<T>>() };
-    let mut cell = process.lock_main();
-    let task = cell.task_mut();
-    debug_assert!(std::ptr::eq(task, process as *const _ as *mut T));
+    let process = unsafe { &*task.cast::<Process<T>>() };
+    let _main = process.lock_main();
     f(task)
 }
 
@@ -316,8 +314,8 @@ pub(crate) fn set_common_id<T: Task>(task: &mut T, pid: crate::Pid) {
 ///
 /// Port of erts/emulator/beam/erl_ptab.h (`ErtsPTabElementCommon.id`, read by
 /// erts_ptab_pix2intptr_* lookups without the process lock), OTP-29.1.1.
-pub(crate) fn common_id<T: Task>(process: &crate::Process<T>) -> u64 {
-    const { assert!(crate::Process::<T>::TASK_OFFSET == 0) };
+pub(crate) fn common_id<T: Task>(process: &Process<T>) -> u64 {
+    const { assert!(Process::<T>::TASK_OFFSET == 0) };
     let id = std::ptr::from_ref(process)
         .cast::<u8>()
         .wrapping_add(T::COMMON_ID_OFFSET)
@@ -337,8 +335,8 @@ pub(crate) fn common_id<T: Task>(process: &crate::Process<T>) -> u64 {
 /// Port of erts/emulator/beam/erl_trace.c:2357 (profile_runnable_proc: "We possibly don't have
 /// the MAIN_LOCK for the process p here. We assume that we can read from p->current and p->i
 /// atomically"), OTP-29.1.1.
-pub(crate) fn code_location<T: Task>(process: &crate::Process<T>) -> (usize, usize) {
-    const { assert!(crate::Process::<T>::TASK_OFFSET == 0) };
+pub(crate) fn code_location<T: Task>(process: &Process<T>) -> (usize, usize) {
+    const { assert!(Process::<T>::TASK_OFFSET == 0) };
     let read = |offset: Option<usize>| {
         offset.map_or(0, |offset| {
             let word = std::ptr::from_ref(process)
@@ -366,9 +364,9 @@ pub(crate) fn code_location<T: Task>(process: &crate::Process<T>) -> (usize, usi
 ///
 /// Port of erts/emulator/beam/erl_process.h:2307-2325 (erts_psd_get: `p->psd`), OTP-29.1.1.
 pub(crate) fn psd<T: Task>(
-    process: &crate::Process<T>,
+    process: &Process<T>,
 ) -> Option<&std::sync::atomic::AtomicPtr<crate::erl_process_psd::ErtsPSD>> {
-    const { assert!(crate::Process::<T>::TASK_OFFSET == 0) };
+    const { assert!(Process::<T>::TASK_OFFSET == 0) };
     let offset = T::PSD_OFFSET?;
     let psd = std::ptr::from_ref(process)
         .cast::<u8>()
@@ -470,7 +468,7 @@ impl<M: crate::SignalMessage> crate::SignalProbe<M> {
     }
 }
 
-impl<T: Task> crate::Process<T> {
+impl<T: Task> Process<T> {
     /// The native address of this process. Access to the returned pointer obeys the field locks.
     // Port of erts/emulator/beam/erl_process.c (erts_schedule returns p), OTP-29.1.1.
     pub fn as_ptr(&self) -> *mut T {

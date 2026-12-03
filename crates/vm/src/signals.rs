@@ -47,15 +47,11 @@ pub(crate) fn atom_name(term: Term) -> Option<String> {
 }
 
 fn badarg(_name: &str) -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-        arinsal_term::atoms::BADARG,
-    )))
+    VmError::Freason(arinsal_term::exc::EXC_BADARG)
 }
 
 fn system_limit() -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-        arinsal_term::atoms::SYSTEM_LIMIT,
-    )))
+    VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT)
 }
 
 pub(crate) fn each_list_item(term: Term, mut visit: impl FnMut(Term)) -> Option<()> {
@@ -162,9 +158,8 @@ pub(crate) fn dirty_process_handle_signals(
         .unwrap()
         .contains(&ctx.pid())
     {
-        return Err(VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-            arinsal_term::atoms::NOTSUP,
-        ))));
+        process.heap.abi.exc.freason = arinsal_term::exc::EXC_NOTSUP;
+        return Ok(Term::NON_VALUE);
     }
     let Some(pid) = Pid::from_term(target) else {
         return Ok(Term::atom(arinsal_term::atoms::FALSE));
@@ -396,11 +391,7 @@ pub(crate) fn monitor_port(
         runtime
             .ports
             .lookup(id, arinsal_drv::SFLGS_INVALID_LOOKUP, |handle| {
-                crate::port::monitor(
-                    process,
-                    handle,
-                    target_half.take().expect("unregistered monitor"),
-                )
+                crate::port::monitor(handle, target_half.take().expect("unregistered monitor"))
             })
     });
     // `!prt || erts_port_monitor(..) == ERTS_PORT_OP_DROPPED`: the origin half stays in the
@@ -1645,7 +1636,7 @@ pub(crate) fn trace_delivered(
         if refc.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) != 1 {
             return;
         }
-        let Ok(message) = Message::from_owned(&reply) else {
+        let Ok(message) = Message::system_message_owned(&reply) else {
             return;
         };
         // erts_send_sys_msg_proc(rp->common.id, rp->common.id, msg, bp).
@@ -1660,9 +1651,8 @@ pub(crate) fn trace_cleaner_send(process: &mut Process, to: Term) -> Result<Term
     let runtime = process.runtime;
     let is_cleaner = runtime.reg.whereis_proc_str("erts_trace_cleaner") == process.self_pid();
     if !is_cleaner {
-        return Err(VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-            arinsal_term::atoms::NOTSUP,
-        ))));
+        process.heap.abi.exc.freason = arinsal_term::exc::EXC_NOTSUP;
+        return Ok(Term::NON_VALUE);
     }
     if let Some(pid) = Pid::from_term(to) {
         let sent = crate::process::erts_proc_sig_send_rpc_request(

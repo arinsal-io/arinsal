@@ -8,30 +8,71 @@ use super::erl_bif_lists::{AppendContext, SubtractContext};
 use arinsal_etf::BigInt;
 use arinsal_term::Term;
 
-/// Run a tracer callback and discard its transient heap allocations.
-// Port of erts/emulator/beam/erl_nif.c:5417-5474 (erts_nif_call_function), OTP-29.1.1.
-pub(super) fn erts_nif_call_function<R>(
+/// Save and clear the heap fragment and off-heap lists of a process-bound tracer callback.
+// Port of erts/emulator/beam/erl_nif.c:5431-5450 (erts_nif_call_function), OTP-29.1.1.
+pub(super) fn save_nif_heap(c_p: *mut crate::Process) -> arinsal_term::NifCallSaved {
+    // SAFETY: the trace caller holds MAIN and the borrow ends before entering the callback.
+    unsafe { (*c_p).heap.begin_nif_call() }
+}
+
+/// Discard the callback's transient heap allocations and restore the caller's heap state.
+// Port of erts/emulator/beam/erl_nif.c:5461-5473 (erts_nif_call_function), OTP-29.1.1.
+pub(super) fn restore_nif_heap(c_p: *mut crate::Process, saved: arinsal_term::NifCallSaved) {
+    // SAFETY: the trace caller holds MAIN and the callback has flushed its environment.
+    unsafe { (*c_p).heap.end_nif_call(saved) }
+}
+
+/// Cache heap cursors for a callback on a MAIN-locked process.
+// Port of erts/emulator/beam/erl_nif.c:249-282 (erts_pre_nif), OTP-29.1.1.
+pub(super) fn erts_pre_nif(
     c_p: *mut crate::Process,
-    call: impl FnOnce(&mut arinsal_term::ProcessHeap) -> R,
-) -> R {
-    // SAFETY: the live caller holds MAIN and the NIF uses this process's heap for the call.
-    unsafe {
-        let saved = (*c_p).heap.begin_nif_call();
-        let result = call(&mut (*c_p).heap);
-        (*c_p).heap.end_nif_call(saved);
-        result
-    }
+    library: &arinsal_nif::NifLibrary,
+    tracee: *const std::ffi::c_void,
+) -> arinsal_nif::ErlNifEnv {
+    // SAFETY: MAIN covers construction of the env, and only its raw heap pointer survives it.
+    unsafe { library.pre_nif(&raw mut (*c_p).heap, tracee) }
+}
+
+/// Set the MFA for error handling before calling the NIF.
+// Port of erts/emulator/beam/jit/beam_jit_common.cpp:634 (beam_jit_call_nif), OTP-29.1.1.
+pub(crate) fn set_nif_current(
+    c_p: *mut arinsal_beamasm::ProcessHeader,
+    codemfa: *const arinsal_term::ErtsCodeMfa,
+) {
+    // SAFETY: BeamAsm passes the live, MAIN-locked process with its register state spilled.
+    unsafe { (*c_p).current = codemfa.cast() };
+}
+
+/// MAIN-protected heap used to build the load error term after the NIF callback returns.
+// Port of erts/emulator/beam/erl_nif.c (load_nif_error), OTP-29.1.1.
+pub(super) fn load_nif_heap<'a>(c_p: *mut crate::Process) -> &'a mut arinsal_term::ProcessHeap {
+    // SAFETY: the live caller holds MAIN and the load error builder is the sole heap borrower.
+    unsafe { &mut (*c_p).heap }
+}
+
+/// Read `c_p->common.id`, initialized before the process was published.
+// Port of erts/emulator/beam/erl_nif.c (execution_state, enif_self), OTP-29.1.1.
+pub(super) fn nif_process_id(c_p: *const crate::Process) -> Term {
+    // SAFETY: the caller keeps the process alive and common.id is immutable.
+    crate::native_hooks::from_raw(unsafe { (*c_p).heap.abi.self_pid })
+}
+
+/// Read the live calling process's runtime for NIF code publication.
+// Port of erts/emulator/beam/erl_nif.c (erts_load_nif), OTP-29.1.1.
+pub(super) fn load_nif_runtime(c_p: *const crate::Process) -> &'static crate::process::Runtime {
+    // SAFETY: the caller holds MAIN on the live process and runtime is immutable.
+    unsafe { (*c_p).runtime }
 }
 
 // Port of erts/emulator/beam/erl_nif.c:1023 (enif_send, env->tracee), OTP-29.1.1.
 pub(super) fn with_nif_tracee<R>(
     tracee: *const std::ffi::c_void,
-    f: impl FnOnce(&arinsal_sched::Process<crate::Process>) -> R,
+    f: impl FnOnce(&crate::erl_process::Process<crate::Process>) -> R,
 ) -> R {
     assert!(!tracee.is_null());
     // SAFETY: only the synchronous tracer call initializes env->tracee, from a live process
     // borrowed until the NIF returns. enif_send does not let the reference escape the call.
-    f(unsafe { &*tracee.cast::<arinsal_sched::Process<crate::Process>>() })
+    f(unsafe { &*tracee.cast::<crate::erl_process::Process<crate::Process>>() })
 }
 
 // SAFETY: a context lives on the BIF's stack or in the magic binary of its trap state, which only
@@ -260,11 +301,11 @@ pub(crate) fn nif_mod_from_code_barrier(
 
 /// `erts_atomic32_read_bset_nob(&proc->state, DIRTY_CPU_PROC | DIRTY_IO_PROC, flag)`.
 // Port of erts/emulator/beam/erl_nif.c:3466 (static_schedule_dirty_nif), OTP-29.1.1.
-pub(crate) fn bset_proc_dirty_psflg(c_p: &mut crate::Process, flag: u32) {
+pub(crate) fn bset_proc_dirty_psflg(c_p: *mut crate::Process, flag: u32) {
     use arinsal_sched::psflg;
     // SAFETY: `PROCESS_STATE_OFFSET` is `offsetof(Process, state)`; `c_p` is a live process.
     let state = unsafe {
-        &*std::ptr::from_mut(c_p)
+        &*c_p
             .cast::<u8>()
             .add(crate::PROCESS_STATE_OFFSET)
             .cast::<std::sync::atomic::AtomicU32>()
@@ -276,25 +317,92 @@ pub(crate) fn bset_proc_dirty_psflg(c_p: &mut crate::Process, flag: u32) {
     );
 }
 
-/// `c_p` of `esdp->current_nif` on a normal scheduler.
-pub(crate) fn current_nif_proc<'a>(c_p: *mut crate::Process) -> Option<&'a mut crate::Process> {
-    // SAFETY: `beam_jit_call_nif` sets `c_p` to the process it runs for the span of the NIF
-    // call on this thread; the NIF code runs inside that call.
-    unsafe { c_p.as_mut() }
+/// `c_p->current` while MAIN is held.
+// Port of erts/emulator/beam/erl_nif.c:386 (schedule), OTP-29.1.1.
+pub(crate) fn nfunc_current(c_p: *const crate::Process) -> *const arinsal_term::ErtsCodeMfa {
+    // SAFETY: the live caller holds MAIN and reads only the current MFA.
+    unsafe { (*c_p).heap.abi.current.cast() }
 }
 
-/// `esdp->registers->x_reg_array` of the running NIF call.
-pub(crate) fn current_nif_reg<'a>(reg: *mut Term, len: usize) -> &'a mut [Term] {
-    // SAFETY: the register array the NIF call was entered with, live for the call.
-    unsafe { std::slice::from_raw_parts_mut(reg, len) }
+/// `ERTS_PSD_NFUNC_TRAP_WRAPPER` is part of the real process's specific data.
+// Port of erts/emulator/beam/erl_nfunc_sched.h (erts_get_proc_nfunc), OTP-29.1.1.
+pub(crate) fn nfunc_psd<'a>(
+    c_p: *mut crate::Process,
+) -> &'a mut std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD> {
+    // SAFETY: the caller holds MAIN and exclusively accesses this process's PSD slot.
+    unsafe { &mut (*c_p).psd }
+}
+
+/// The continuation in the RA-layout Erlang stack frame above the scheduled NIF.
+// Port of erts/emulator/beam/erl_nif.c:383 (schedule, erts_inspect_frame), OTP-29.1.1.
+pub(super) fn nfunc_caller(c_p: *mut crate::Process) -> usize {
+    // SAFETY: the normal or dirty caller holds real MAIN and the current frame is live.
+    unsafe {
+        let abi = &raw const (*c_p).heap.abi;
+        if (*abi).stop < (*abi).hend {
+            (*abi).stop.read() as usize
+        } else {
+            0
+        }
+    }
+}
+
+/// Project the fields written by `erts_nfunc_schedule` on its used process.
+// Port of erts/emulator/beam/erl_nfunc_sched.c (erts_nfunc_schedule), OTP-29.1.1.
+pub(super) fn used_proc<'a>(proc: *mut crate::Process) -> crate::erl_nfunc_sched::UsedProc<'a> {
+    // SAFETY: the caller owns the dirty shadow or holds MAIN on the real process.
+    unsafe {
+        crate::erl_nfunc_sched::UsedProc {
+            i: &mut (*proc).heap.abi.i,
+            arity: &mut (*proc).heap.abi.arity,
+            freason: &mut (*proc).heap.abi.exc.freason,
+        }
+    }
+}
+
+/// Restore the current MFA saved in the process's native trampoline.
+// Port of erts/emulator/beam/erl_nfunc_sched.h (erts_nfunc_restore), OTP-29.1.1.
+pub(super) fn nfunc_restore_current(
+    c_p: *mut crate::Process,
+    ep: &mut crate::erl_nfunc_sched::ErtsNativeFunc,
+) {
+    // SAFETY: the caller holds MAIN and the wrapper is disjoint from the MFA field.
+    crate::erl_nfunc_sched::erts_nfunc_restore(unsafe { &mut (*c_p).heap.abi.current }, ep);
+}
+
+/// Give up the rest of the slice without charging it as executed Erlang work.
+// Port of erts/emulator/beam/bif.h:99-104 (ERTS_VBUMP_ALL_REDS), OTP-29.1.1.
+pub(crate) fn erts_vbump_all_reds(c_p: *mut crate::Process) {
+    // SAFETY: the live caller owns the reduction budget and scheduler assignment under MAIN.
+    unsafe {
+        let fcalls = &mut (*c_p).heap.abi.fcalls;
+        if *fcalls > 0 {
+            (*c_p)
+                .scheduler_data
+                .erts_proc_sched_data(|esdp| esdp.add_virtual_reds(*fcalls as u32))
+                .expect("erts_proc_sched_data: called on a scheduler thread");
+        }
+        *fcalls = 0;
+    }
+}
+
+/// Charge the bounded message copy against the process's current reduction budget.
+// Port of erts/emulator/beam/erl_nif.c:1007-1012 (enif_send), OTP-29.1.1.
+pub(super) fn enif_send_bump_reds(c_p: *mut crate::Process, words: usize) {
+    // SAFETY: the normal scheduler owns MAIN and the reduction and PSD fields are disjoint.
+    unsafe {
+        super::bif::bump_reds(
+            &mut (*c_p).heap.abi.fcalls,
+            &(*c_p).psd,
+            (words / 64).min(4000) as i32,
+        );
+    }
 }
 
 /// The dirty shadow process of the running dirty NIF call.
-pub(crate) fn shadow_heap<'a>(
-    shadow: *mut arinsal_term::ProcessHeap,
-) -> &'a mut arinsal_term::ProcessHeap {
+pub(crate) fn shadow_heap<'a>(shadow: *mut crate::Process) -> &'a mut arinsal_term::ProcessHeap {
     // SAFETY: the dirty job's shadow heap, live for the span of the dirty NIF call.
-    unsafe { &mut *shadow }
+    unsafe { &mut (*shadow).heap }
 }
 
 /// `(*fp)(env, argc, argv)` for the function word of an `ErtsNativeFunc`.

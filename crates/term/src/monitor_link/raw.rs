@@ -376,7 +376,7 @@ impl InlineReference {
         Self {
             header: (2 << 6) | 0x10,
             marker: u32::MAX,
-            numbers: crate::unique::ordinary_ref_words(id),
+            numbers: arinsal_erts_process::unique::ordinary_ref_words(id),
             pid: [0; 2],
         }
     }
@@ -626,22 +626,21 @@ pub(super) fn set_spawn_result<I: MonitorDataPart, O: MonitorDataPart, S>(
     }
 }
 
-// Port of erts/emulator/beam/dist.c (erts_dist_pend_spawn_exit_parent_wait), OTP-29.1.1.
-pub(super) fn swap_spawn_waiter<I: MonitorDataPart, O: MonitorDataPart, S, T: crate::Task>(
-    node: NodePtr,
-    waiter: Option<crate::SuspendedProcess<T>>,
-) -> Option<crate::ProcRef<T>> {
-    let target = target_node(monitor_data::<I, O, S>(node));
-    let waiter = waiter.map_or(std::ptr::null_mut(), |waiter| {
-        waiter.into_process().into_raw()
-    });
-    // SAFETY: the pending-spawn target stores a live process reference in its aligned
-    // other.ptr, transferred once to the task performing the resume.
-    unsafe {
-        let word = std::ptr::addr_of_mut!((*target.as_ptr()).other).cast::<u64>();
-        let old =
-            std::sync::atomic::AtomicU64::from_ptr(word).swap(waiter as u64, Ordering::AcqRel);
-        (old != 0).then(|| crate::ProcRef::from_raw(old as *mut ()))
+impl<I: MonitorDataPart, O: MonitorDataPart, S> super::MonitorRef<'_, I, O, S> {
+    /// Swap the pending spawn target's `other.ptr`.
+    ///
+    /// # Safety
+    /// The caller holds the distribution lock or owns the detached monitor. Both the old
+    /// and new pointers are null or owned references to the waiting process.
+    // Port of erts/emulator/beam/dist.c (erts_dist_pend_spawn_exit_parent_wait), OTP-29.1.1.
+    pub unsafe fn swap_waiter(self, waiter: *mut ()) -> *mut () {
+        let target = target_node(monitor_data::<I, O, S>(self.node));
+        // SAFETY: the distribution owner transfers the reference stored in the aligned other.ptr.
+        unsafe {
+            let word = std::ptr::addr_of_mut!((*target.as_ptr()).other).cast::<u64>();
+            std::sync::atomic::AtomicU64::from_ptr(word).swap(waiter as u64, Ordering::AcqRel)
+                as *mut ()
+        }
     }
 }
 

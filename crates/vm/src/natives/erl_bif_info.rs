@@ -686,9 +686,7 @@ fn tagged_integer<H: HeapAlloc + ?Sized>(
 }
 
 fn system_limit() -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-        atoms::SYSTEM_LIMIT,
-    )))
+    VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT)
 }
 
 fn monotonic_clock_id() -> &'static str {
@@ -1072,8 +1070,8 @@ pub(crate) extern "C" fn erts_debug_get_internal_state_1(
         return 0;
     };
     let [selector] = crate::bif_table::bif_args::<1>(reg);
-    let result = crate::natives::bif::with_sched(process, reg, |vm, process, ctx| {
-        crate::natives::erts_debug::internal_state_get(vm, process, ctx, selector)
+    let result = crate::natives::bif::with_sched(process, reg, |_vm, process, ctx| {
+        crate::natives::erts_debug::internal_state_get(process, ctx, selector)
     })
     .flatten();
     bif_ret(c_p, i, result)

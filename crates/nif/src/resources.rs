@@ -699,10 +699,6 @@ pub(crate) fn call_down(bin: &MagicBin, pid: Term, monitor: &[u8; 32]) -> bool {
 #[cfg(test)]
 mod orig_size_tests {
     use super::*;
-    use arinsal_drv as _;
-    use std::sync::atomic::Ordering;
-    use std::sync::mpsc;
-    use std::time::Duration;
 
     #[test]
     fn orig_size_follows_enif_alloc_resource() {
@@ -713,60 +709,5 @@ mod orig_size_tests {
         const MONITORS: usize = size_of::<libc::pthread_mutex_t>() + 3 * size_of::<usize>();
         assert_eq!(resource_magic_orig_size(4, true), 40 + 8 + MONITORS);
         assert_eq!(resource_magic_orig_size(16, true), 40 + 16 + MONITORS);
-    }
-
-    #[test]
-    fn zero_binary_count_waits_for_the_resource_monitor_target() {
-        static DESTROYED: OnceLock<mpsc::Sender<usize>> = OnceLock::new();
-        static KIND: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
-        static ENTRY: crate::ErlNifEntry =
-            crate::ErlNifEntry::new(c"monitor_test", &[], Some(load), None, None);
-        extern "C" fn dtor(_: *mut ErlNifEnv, data: *mut c_void) {
-            DESTROYED
-                .get()
-                .unwrap()
-                .send(enif_sizeof_resource(data))
-                .unwrap();
-        }
-        extern "C" fn down(_: *mut ErlNifEnv, _: *mut c_void, _: *mut c_void, _: *mut c_void) {
-            panic!("a demonitor target does not call down");
-        }
-        extern "C" fn load(env: *mut ErlNifEnv, _: *mut *mut c_void, _: Term) -> c_int {
-            let callbacks =
-                ErlNifResourceTypeInit::with_stop_and_down(Some(dtor), None, Some(down));
-            let kind = enif_open_resource_type_x(
-                env,
-                c"monitored".as_ptr(),
-                &callbacks,
-                crate::ERL_NIF_RT_CREATE,
-                ptr::null_mut(),
-            );
-            KIND.store(kind, Ordering::Relaxed);
-            i32::from(kind.is_null())
-        }
-        arinsal_difftest::start_nif_test_scheduler();
-        let (destroyed, callback) = mpsc::channel();
-        DESTROYED.set(destroyed).unwrap();
-        let library = crate::static_nif_image(&ENTRY, "monitor_test")
-            .unwrap()
-            .commit(Term::NIL)
-            .unwrap();
-        library.commit_standalone_types();
-        let mut env = ErlNifEnv::independent();
-        let data = enif_alloc_resource(KIND.load(Ordering::Relaxed), 13);
-        assert_eq!(enif_sizeof_resource(data), 13);
-        let reference = enif_make_resource(&mut env, data);
-        let bin = reference.magic_owner().unwrap();
-        let monitor = crate::res_monitor::resource_monitor(&bin, Term::pid(1, 0).unwrap(), 1);
-        enif_release_resource(data);
-        drop(bin);
-        drop(env);
-        // The last count is gone; the monitor keeps the block allocated for its destructor.
-        assert!(crate::res_monitor::monitored_resource_ref(monitor.view()).is_none());
-        arinsal_difftest::wait_for_nif_test_aux_work();
-        assert_eq!(callback.try_recv(), Err(mpsc::TryRecvError::Empty));
-        crate::res_monitor::erts_fire_nif_monitor(monitor);
-        assert_eq!(callback.recv_timeout(Duration::from_secs(5)).unwrap(), 13);
-        assert_eq!(callback.try_recv(), Err(mpsc::TryRecvError::Empty));
     }
 }

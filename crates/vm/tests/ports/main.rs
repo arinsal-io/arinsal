@@ -5,6 +5,7 @@ mod common;
 mod drv_io;
 mod drv_lib;
 mod drv_smoke;
+mod halt_reap_differential;
 mod msgq_port;
 mod open_port_filename_differential;
 mod pid_port_follow_differential;

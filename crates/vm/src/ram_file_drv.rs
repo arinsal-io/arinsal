@@ -2,9 +2,9 @@
 //!
 //! Port of `erts/emulator/drivers/common/ram_file_drv.c`, OTP-29.1.1.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use crate::port::PortHandle;
+mod raw;
 
 const RAM_FILE_OPEN: u8 = 1;
 const RAM_FILE_READ: u8 = 2;
@@ -41,44 +41,48 @@ struct RamFile {
     end: i64,
 }
 
-/// Per-port driver data, stored in the owning [`PortHandle`].
-// erts keeps this in the `RamFile` that `rfile_start` allocates as the port's `drv_data`.
-pub(crate) struct RamPort {
-    file: Mutex<RamFile>,
-    binary: bool,
-}
+struct RamFileDriver;
 
-/// Create the state allocated by `rfile_start`.
-// Port of erts/emulator/drivers/common/ram_file_drv.c:173-187 (rfile_start), OTP-29.1.1.
-pub(crate) fn start(binary: bool) -> Arc<RamPort> {
-    Arc::new(RamPort {
-        file: Mutex::new(RamFile {
-            flags: 0,
-            buffer: Vec::new(),
-            position: 0,
-            end: 0,
+// Port of erts/emulator/drivers/common/ram_file_drv.c (ram_file_driver_entry), OTP-29.1.1.
+pub(crate) fn driver() -> Arc<arinsal_drv::Driver> {
+    static ENTRY: std::sync::OnceLock<Arc<arinsal_drv::Driver>> = std::sync::OnceLock::new();
+    Arc::clone(
+        ENTRY.get_or_init(|| {
+            arinsal_drv::Driver::native("ram_file_drv", 0, Arc::new(RamFileDriver))
         }),
-        binary,
-    })
+    )
 }
 
-/// Run one `rfile_command` and deliver its encoded driver reply to the connected process.
-// Port of erts/emulator/drivers/common/ram_file_drv.c:397-531 (rfile_command), OTP-29.1.1.
-pub(crate) fn command(port: &RamPort, handle: &PortHandle, bytes: &[u8]) -> Result<(), ()> {
-    let Some((&op, args)) = bytes.split_first() else {
-        return Ok(());
-    };
-    let mut file = port.file.lock().unwrap();
-    if let Some(reply) = command_file(&mut file, op, args) {
-        if matches!(op, RAM_FILE_READ | RAM_FILE_PREAD | RAM_FILE_GET)
-            && reply.first() == Some(&RAM_FILE_RESP_DATA)
-        {
-            crate::port::static_driver_output_binary(handle, &reply[..5], &reply[5..], port.binary);
-        } else {
-            crate::port::static_driver_output(handle, &reply);
+impl arinsal_drv::NativeDriver for RamFileDriver {
+    // Port of erts/emulator/drivers/common/ram_file_drv.c:173 (rfile_start), OTP-29.1.1.
+    fn start(
+        &self,
+        _: &arinsal_drv::DriverPort,
+        _: &str,
+    ) -> Result<usize, arinsal_drv::StartError> {
+        raw::start()
+    }
+
+    // Port of erts/emulator/drivers/common/ram_file_drv.c:189 (rfile_stop), OTP-29.1.1.
+    fn stop(&self, port: &arinsal_drv::DriverPort) {
+        raw::stop(port);
+    }
+
+    // Port of erts/emulator/drivers/common/ram_file_drv.c:397 (rfile_command), OTP-29.1.1.
+    fn output(&self, port: &arinsal_drv::DriverPort, bytes: &[u8]) {
+        let Some((&op, args)) = bytes.split_first() else {
+            return;
+        };
+        if let Some(reply) = raw::command(port, op, args) {
+            if matches!(op, RAM_FILE_READ | RAM_FILE_PREAD | RAM_FILE_GET)
+                && reply.first() == Some(&RAM_FILE_RESP_DATA)
+            {
+                port.driver_output2(&reply[..5], Some(&reply[5..]));
+            } else {
+                port.driver_output2(&reply, None);
+            }
         }
     }
-    Ok(())
 }
 
 // Port of erts/emulator/drivers/common/ram_file_drv.c:397-531 (rfile_command), OTP-29.1.1.

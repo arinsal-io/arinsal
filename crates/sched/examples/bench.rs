@@ -1,5 +1,4 @@
 //! Release-mode dummy-task benchmarks: `cargo run -r -p arinsal_sched --example bench -- all`.
-use arinsal_term_test_symbols as _;
 
 #[path = "../tests/common/mod.rs"]
 pub mod common;
@@ -48,7 +47,11 @@ impl Task for Dummy {
                     while ctx.receive().is_some() {
                         let n = this.count.fetch_add(1, Ordering::Relaxed) + 1;
                         if n < this.limit {
-                            ctx.send(*to, ()).unwrap();
+                            ctx.send(
+                                *to,
+                                arinsal_sched::erts_alloc_message_term(arinsal_term::Term::NIL),
+                            )
+                            .unwrap();
                         }
                         *calls += 4;
                         if *calls >= budget {
@@ -67,7 +70,11 @@ impl Task for Dummy {
                 }
                 Mode::Burst(to, count) => {
                     while *count > 0 {
-                        ctx.send(*to, ()).unwrap();
+                        ctx.send(
+                            *to,
+                            arinsal_sched::erts_alloc_message_term(arinsal_term::Term::NIL),
+                        )
+                        .unwrap();
                         *count -= 1;
                         *calls += 4;
                         if *calls >= budget {
@@ -84,7 +91,11 @@ impl Task for Dummy {
                     next,
                 } => {
                     while *remaining > 0 {
-                        ctx.send(receivers[*next], ()).unwrap();
+                        ctx.send(
+                            receivers[*next],
+                            arinsal_sched::erts_alloc_message_term(arinsal_term::Term::NIL),
+                        )
+                        .unwrap();
                         *remaining -= 1;
                         *next = (*next + 1) % receivers.len();
                         *calls += 4;
@@ -153,7 +164,13 @@ fn pingpong(workers: usize) {
     );
     let cpu_before = usage().0;
     let start = Instant::now();
-    sched.send(a, a, ()).unwrap();
+    sched
+        .send(
+            a,
+            a,
+            arinsal_sched::erts_alloc_message_term(arinsal_term::Term::NIL),
+        )
+        .unwrap();
     wait_for(&count, limit);
     let (cpu_after, rss) = usage();
     println!(
@@ -183,7 +200,13 @@ fn ring(workers: usize) {
     let first = Pid::new(0, 0);
     let cpu_before = usage().0;
     let start = Instant::now();
-    sched.send(first, first, ()).unwrap();
+    sched
+        .send(
+            first,
+            first,
+            arinsal_sched::erts_alloc_message_term(arinsal_term::Term::NIL),
+        )
+        .unwrap();
     wait_for(&count, limit);
     println!(
         "ring: {:.1} ns/hop, {:.1} ms total, {:.1} ms CPU, {:.2} MiB RSS",

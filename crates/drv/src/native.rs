@@ -13,12 +13,17 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use crate::PortRef;
-use crate::lock::ReentrantLock;
 use crate::{Callbacks, ControlReply, Driver, DriverPort, ERL_DRV_FLAG_USE_PORT_LOCKING};
+use parking_lot::Mutex;
 
 /// The callbacks of a native driver. Every method runs with the port lock held, like
 /// the C callbacks of `erts_driver_t`.
 pub trait NativeDriver: Send + Sync + 'static {
+    /// `start`: initialize the driver data while the new port is locked.
+    fn start(&self, _port: &DriverPort, _command: &str) -> Result<usize, crate::StartError> {
+        Ok(0)
+    }
+
     /// Whether this driver supplies `outputv` in its `ErlDrvEntry`.
     ///
     /// Port of erts/emulator/beam/io.c:7554 (`init_driver`), OTP-29.1.1.
@@ -75,7 +80,7 @@ impl Driver {
             flags,
             callbacks: Callbacks::default(),
             handle: None,
-            lock: (flags & ERL_DRV_FLAG_USE_PORT_LOCKING == 0).then(ReentrantLock::default),
+            lock: (flags & ERL_DRV_FLAG_USE_PORT_LOCKING == 0).then(Mutex::default),
             entry_addr: 0,
             native: Some(native),
         })
@@ -173,6 +178,11 @@ impl DriverPort {
     /// `driver_output(port, buf, len)` (io.c:6427).
     pub fn driver_output(&self, data: &[u8]) {
         self.output2(&[], Some(data));
+    }
+
+    /// `driver_output2` (io.c:6381). The header is prepended as a list to the payload.
+    pub fn driver_output2(&self, header: &[u8], data: Option<&[u8]>) {
+        self.output2(header, data);
     }
 
     /// `driver_failure_eof(port)` (io.c:7272).

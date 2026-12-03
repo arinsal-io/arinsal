@@ -5,7 +5,6 @@ use arinsal_bits::{
 use arinsal_difftest::RefErl;
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{HeapAlloc, Term, TermBuilder, VecHeap, to_owned, writable_capacity};
-use arinsal_term_test_symbols as _;
 use num_bigint::{BigInt, Sign};
 use num_traits::One;
 

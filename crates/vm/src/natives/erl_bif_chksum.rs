@@ -6,12 +6,12 @@
 //! their own `/2` export with `(Sum, Rest)`, `md5_update/2` to itself with `(Context, Rest)`,
 //! and `md5/1` to the hidden `erlang:md5_trap/2` (`chksum_md5_2_exp`).
 
-use super::bif::{badarg, bif_ret};
-use super::erl_bif_lists::{bif_reds_left, bif_trap};
-use crate::{Process, VmError};
+use super::bif::{bif_badarg, erts_bif_prep_trap};
+use super::erl_bif_lists::bif_reds_left;
+use crate::Process;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
-use arinsal_term::{Term, TermBuilder, TermKind, atoms};
+use arinsal_term::{Term, TermBuilder, TermKind, exc};
 
 mod raw;
 
@@ -48,16 +48,7 @@ struct Chksum {
     failed: bool,
 }
 
-enum WalkError {
-    Invalid(usize),
-    SystemLimit,
-}
-
-fn system_limit() -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-        atoms::SYSTEM_LIMIT,
-    )))
-}
+struct WalkError(usize);
 
 /// `BUMP_REDS(c_p, reds)`.
 fn bump_reds(process: &mut Process, reds: usize) {
@@ -79,27 +70,26 @@ fn sum_term(sum: u32) -> Term {
     Term::small(i64::from(sum)).expect("a 32-bit sum is a small integer")
 }
 
-fn binary(process: &mut Process, bytes: &[u8]) -> Result<Term, VmError> {
+fn binary<const N: usize>(process: &mut Process, bytes: &[u8; N]) -> Term {
     let mut heap = ProcessHeapHandle(&mut process.heap);
     TermBuilder::new(&mut heap)
         .binary(bytes)
-        .map_err(|_| system_limit())
+        .expect("MD5 context and digest fit an Erlang binary")
 }
 
 fn integer(term: Term) -> Option<arinsal_etf::BigInt> {
     crate::natives::raw::integer(term)
 }
 
-fn term_to_u32(term: Term) -> Result<u32, VmError> {
+fn term_to_u32(term: Term) -> Option<u32> {
     integer(term)
         .and_then(|value| value.to_u64())
         .and_then(|value| u32::try_from(value).ok())
-        .ok_or_else(badarg)
 }
 
-fn md5_state_arg(term: Term) -> Result<Md5State, VmError> {
-    let bytes = arinsal_term::erl_bits::binary_bytes(term).ok_or_else(badarg)?;
-    Md5State::from_bytes(&bytes).map_err(|_| badarg())
+fn md5_state_arg(term: Term) -> Option<Md5State> {
+    let bytes = arinsal_term::erl_bits::binary_bytes(term)?;
+    Md5State::from_bytes(&bytes).ok()
 }
 
 fn is_bitstring(term: Term) -> bool {
@@ -129,8 +119,7 @@ fn binary_prefix(term: Term, count: usize, sum: &mut dyn FnMut(&[u8])) -> Result
         return Ok(());
     }
     let mut bytes = vec![0_u8; count];
-    arinsal_term::erl_bits::copy_binary_range(term, 0, &mut bytes)
-        .map_err(|_| WalkError::Invalid(0))?;
+    arinsal_term::erl_bits::copy_binary_range(term, 0, &mut bytes).map_err(|_| WalkError(0))?;
     sum(&bytes);
     Ok(())
 }
@@ -147,10 +136,9 @@ fn do_chksum(
         return Ok((ioterm, 0));
     }
     if is_bitstring(ioterm) {
-        let bits =
-            arinsal_term::erl_bits::bitstring_bit_len(ioterm).ok_or(WalkError::Invalid(0))?;
+        let bits = arinsal_term::erl_bits::bitstring_bit_len(ioterm).ok_or(WalkError(0))?;
         if !bits.is_multiple_of(8) {
-            return Err(WalkError::Invalid(0));
+            return Err(WalkError(0));
         }
         let mut size = bits / 8;
         let mut rest = Term::NIL;
@@ -158,14 +146,14 @@ fn do_chksum(
             let mut heap = ProcessHeapHandle(&mut process.heap);
             rest = TermBuilder::new(&mut heap)
                 .sub_binary(ioterm, left * 8, (size - left) * 8)
-                .map_err(|_| WalkError::SystemLimit)?;
+                .expect("checksum split lies within the bitstring");
             size = left;
         }
         binary_prefix(ioterm, size, sum)?;
         return Ok((rest, size));
     }
     if raw::cons_cell(ioterm).is_none() {
-        return Err(WalkError::Invalid(0));
+        return Err(WalkError(0));
     }
     let mut consumed = 0_usize;
     let mut stack = vec![ioterm];
@@ -207,10 +195,9 @@ fn do_chksum(
                     continue;
                 } else if is_bitstring(object) {
                     match do_chksum(process, sum, object, left) {
-                        Err(WalkError::Invalid(n)) => {
-                            return Err(WalkError::Invalid(consumed + n));
+                        Err(WalkError(n)) => {
+                            return Err(WalkError(consumed + n));
                         }
-                        Err(WalkError::SystemLimit) => return Err(WalkError::SystemLimit),
                         Ok((rest, size)) => {
                             consumed += size;
                             left -= size;
@@ -228,7 +215,7 @@ fn do_chksum(
                         }
                     }
                 } else {
-                    return Err(WalkError::Invalid(consumed));
+                    return Err(WalkError(consumed));
                 }
                 if left == 0 || ioterm == Term::NIL || raw::cons_cell(ioterm).is_none() {
                     break;
@@ -238,10 +225,9 @@ fn do_chksum(
         if left != 0 && raw::cons_cell(ioterm).is_none() && ioterm != Term::NIL {
             if is_bitstring(ioterm) {
                 match do_chksum(process, sum, ioterm, left) {
-                    Err(WalkError::Invalid(n)) => {
-                        return Err(WalkError::Invalid(consumed + n));
+                    Err(WalkError(n)) => {
+                        return Err(WalkError(consumed + n));
                     }
-                    Err(WalkError::SystemLimit) => return Err(WalkError::SystemLimit),
                     Ok((rest, size)) => {
                         ioterm = rest;
                         consumed += size;
@@ -249,7 +235,7 @@ fn do_chksum(
                     }
                 }
             } else {
-                return Err(WalkError::Invalid(consumed));
+                return Err(WalkError(consumed));
             }
         }
     }
@@ -260,24 +246,18 @@ fn do_chksum(
     Ok((ioterm, consumed))
 }
 
-fn run(
-    process: &mut Process,
-    sum: &mut dyn FnMut(&[u8]),
-    input: Term,
-    left: usize,
-) -> Result<Chksum, VmError> {
+fn run(process: &mut Process, sum: &mut dyn FnMut(&[u8]), input: Term, left: usize) -> Chksum {
     match do_chksum(process, sum, input, left) {
-        Ok((rest, consumed)) => Ok(Chksum {
+        Ok((rest, consumed)) => Chksum {
             rest,
             consumed,
             failed: false,
-        }),
-        Err(WalkError::Invalid(consumed)) => Ok(Chksum {
+        },
+        Err(WalkError(consumed)) => Chksum {
             rest: Term::NIL,
             consumed,
             failed: true,
-        }),
-        Err(WalkError::SystemLimit) => Err(system_limit()),
+        },
     }
 }
 
@@ -287,22 +267,17 @@ fn do_chksum_zlib(
     sum: &mut u32,
     input: Term,
     left: usize,
-) -> Result<Chksum, VmError> {
+) -> Chksum {
     let mut value = std::ffi::c_ulong::from(*sum);
     let outcome = {
         let mut feed = |bytes: &[u8]| value = raw::zlib_sum(adler, value, bytes);
-        run(process, &mut feed, input, left)?
+        run(process, &mut feed, input, left)
     };
     *sum = value as u32;
-    Ok(outcome)
+    outcome
 }
 
-fn do_chksum_md5(
-    process: &mut Process,
-    state: &mut Md5State,
-    input: Term,
-    left: usize,
-) -> Result<Chksum, VmError> {
+fn do_chksum_md5(process: &mut Process, state: &mut Md5State, input: Term, left: usize) -> Chksum {
     let mut feed = |bytes: &[u8]| state.update(bytes);
     run(process, &mut feed, input, left)
 }
@@ -318,114 +293,107 @@ fn combine_sum(adler: bool, a: u32, b: u32, length: u32) -> u32 {
 /// The shared tail of `crc32_1/2` and `adler32_1/2`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (crc32_1, crc32_2, adler32_1, adler32_2),
 // OTP-29.1.1.
-fn zlib_sum(
-    process: &mut Process,
-    adler: bool,
-    seed: u32,
-    data: Term,
-    bif_number: usize,
-) -> Result<Term, VmError> {
+fn zlib_sum(process: &mut Process, adler: bool, seed: u32, data: Term, bif_number: usize) -> Term {
     let mut sum = seed;
     let Chksum {
         rest,
         consumed,
         failed,
-    } = do_chksum_zlib(process, adler, &mut sum, data, CHUNK_PER_SCHEDULE)?;
+    } = do_chksum_zlib(process, adler, &mut sum, data, CHUNK_PER_SCHEDULE);
     bump_reds(process, consumed / BYTES_PER_REDUCTION);
     if failed {
-        return Err(badarg());
+        process.heap.abi.exc.freason = exc::EXC_BADARG;
+        return Term::NON_VALUE;
     }
     let res_sum = sum_term(sum);
     if rest != Term::NIL {
         bump_all_reds(process);
-        return Err(bif_trap(
+        let regs = crate::beam_common::erts_proc_sched_x_reg_array(process);
+        erts_bif_prep_trap(
+            process,
+            regs,
             crate::bif_table::trap_export(bif_number),
-            vec![res_sum, rest],
-        ));
+            &[res_sum, rest],
+        );
+        return Term::NON_VALUE;
     }
-    Ok(res_sum)
+    res_sum
 }
 
-fn zlib_1(
-    process: &mut Process,
-    reg: *mut u64,
-    adler: bool,
-    bif_number: usize,
-) -> Result<Term, VmError> {
+fn zlib_1(process: &mut Process, reg: *mut u64, adler: bool, bif_number: usize) -> Term {
     let [data] = crate::bif_table::bif_args::<1>(reg);
     zlib_sum(process, adler, zlib_initial(adler), data, bif_number)
 }
 
-fn zlib_2(
-    process: &mut Process,
-    reg: *mut u64,
-    adler: bool,
-    bif_number: usize,
-) -> Result<Term, VmError> {
+fn zlib_2(process: &mut Process, reg: *mut u64, adler: bool, bif_number: usize) -> Term {
     let [seed, data] = crate::bif_table::bif_args::<2>(reg);
-    let seed = term_to_u32(seed)?;
+    let Some(seed) = term_to_u32(seed) else {
+        process.heap.abi.exc.freason = exc::EXC_BADARG;
+        return Term::NON_VALUE;
+    };
     zlib_sum(process, adler, seed, data, bif_number)
 }
 
 /// `erlang:crc32/1`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (crc32_1), OTP-29.1.1.
-pub(crate) extern "C" fn crc32_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn crc32_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let result = zlib_1(process, reg, false, crate::bif_table::BIF_ERLANG_CRC32_2);
-    bif_ret(c_p, i, result)
+    zlib_1(process, reg, false, crate::bif_table::BIF_ERLANG_CRC32_2).word()
 }
 
 /// `erlang:crc32/2`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (crc32_2), OTP-29.1.1.
-pub(crate) extern "C" fn crc32_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn crc32_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let result = zlib_2(process, reg, false, crate::bif_table::BIF_ERLANG_CRC32_2);
-    bif_ret(c_p, i, result)
+    zlib_2(process, reg, false, crate::bif_table::BIF_ERLANG_CRC32_2).word()
 }
 
 /// `erlang:adler32/1`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (adler32_1), OTP-29.1.1.
-pub(crate) extern "C" fn adler32_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn adler32_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let result = zlib_1(process, reg, true, crate::bif_table::BIF_ERLANG_ADLER32_2);
-    bif_ret(c_p, i, result)
+    zlib_1(process, reg, true, crate::bif_table::BIF_ERLANG_ADLER32_2).word()
 }
 
 /// `erlang:adler32/2`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (adler32_2), OTP-29.1.1.
-pub(crate) extern "C" fn adler32_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn adler32_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let result = zlib_2(process, reg, true, crate::bif_table::BIF_ERLANG_ADLER32_2);
-    bif_ret(c_p, i, result)
+    zlib_2(process, reg, true, crate::bif_table::BIF_ERLANG_ADLER32_2).word()
 }
 
-fn combine(reg: *mut u64, adler: bool) -> Result<Term, VmError> {
-    let args = crate::bif_table::bif_args::<3>(reg);
-    let arg = |index: usize| term_to_u32(args[index]);
-    let (a, b, length) = (arg(0)?, arg(1)?, arg(2)?);
-    Ok(sum_term(combine_sum(adler, a, b, length)))
+fn combine(c_p: *mut ProcessHeader, reg: *mut u64, adler: bool) -> u64 {
+    let [a, b, length] = crate::bif_table::bif_args::<3>(reg);
+    let Some(a) = term_to_u32(a) else {
+        return bif_badarg(c_p);
+    };
+    let Some(b) = term_to_u32(b) else {
+        return bif_badarg(c_p);
+    };
+    let Some(length) = term_to_u32(length) else {
+        return bif_badarg(c_p);
+    };
+    sum_term(combine_sum(adler, a, b, length)).word()
 }
 
 /// `erlang:crc32_combine/3`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (crc32_combine_3), OTP-29.1.1.
-pub(crate) extern "C" fn crc32_combine_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let result = combine(reg, false);
-    bif_ret(c_p, i, result)
+pub(crate) extern "C" fn crc32_combine_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+    combine(c_p, reg, false)
 }
 
 /// `erlang:adler32_combine/3`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (adler32_combine_3), OTP-29.1.1.
-pub(crate) extern "C" fn adler32_combine_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    let result = combine(reg, true);
-    bif_ret(c_p, i, result)
+pub(crate) extern "C" fn adler32_combine_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+    combine(c_p, reg, true)
 }
 
 /// `(4 * ERTS_BIF_REDS_LEFT(c_p)) & ~0x3f`: each reduction does one round of MD5 (4 bytes),
@@ -438,24 +406,24 @@ fn md5_reds(process: &Process) -> usize {
 /// The tail shared by `md5_1` and `md5_2`: `BIF_TRAP2(chksum_md5_2_exp, bin, rest)` with the
 /// state so far, or the digest.
 // Port of erts/emulator/beam/erl_bif_chksum.c (md5_1, md5_2), OTP-29.1.1.
-fn md5_run(process: &mut Process, mut context: Md5State, data: Term) -> Result<Term, VmError> {
+fn md5_run(process: &mut Process, mut context: Md5State, data: Term) -> Term {
     let left = md5_reds(process);
     let Chksum {
         rest,
         consumed,
         failed,
-    } = do_chksum_md5(process, &mut context, data, left)?;
+    } = do_chksum_md5(process, &mut context, data, left);
     if failed {
         bump_reds(process, consumed);
-        return Err(badarg());
+        process.heap.abi.exc.freason = exc::EXC_BADARG;
+        return Term::NON_VALUE;
     }
     if rest != Term::NIL {
         bump_all_reds(process);
-        let bin = binary(process, &context.bytes())?;
-        return Err(VmError::TrapExport(crate::ExportTrap::new(
-            md5_trap_export(),
-            vec![bin, rest],
-        )));
+        let bin = binary(process, &context.bytes());
+        let regs = crate::beam_common::erts_proc_sched_x_reg_array(process);
+        erts_bif_prep_trap(process, regs, md5_trap_export(), &[bin, rest]);
+        return Term::NON_VALUE;
     }
     bump_reds(process, consumed);
     binary(process, &context.final_digest())
@@ -463,86 +431,91 @@ fn md5_run(process: &mut Process, mut context: Md5State, data: Term) -> Result<T
 
 /// `erlang:md5/1`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (md5_1), OTP-29.1.1.
-pub(crate) extern "C" fn md5_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn md5_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
     let [data] = crate::bif_table::bif_args::<1>(reg);
-    let result = md5_run(process, Md5State::new(), data);
-    bif_ret(c_p, i, result)
+    md5_run(process, Md5State::new(), data).word()
 }
 
 /// `erlang:md5_trap/2`, the hidden trap target of `md5_1`, installed by `erts_init_trap_export`
 /// (`chksum_md5_2_exp`). The context is always a binary of `sizeof(erts_md5_state)` bytes because
 /// only `md5_1` and this function trap to it.
 // Port of erts/emulator/beam/erl_bif_chksum.c (md5_2), OTP-29.1.1.
-pub(crate) extern "C" fn md5_trap_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn md5_trap_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
     let [context, data] = crate::bif_table::bif_args::<2>(reg);
-    let result = md5_state_arg(context)
-        .map_err(|_| badarg())
-        .and_then(|state| md5_run(process, state, data));
-    bif_ret(c_p, i, result)
+    let Some(state) = md5_state_arg(context) else {
+        return bif_badarg(c_p);
+    };
+    md5_run(process, state, data).word()
 }
 
 /// `erlang:md5_init/0`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (md5_init_0), OTP-29.1.1.
-pub(crate) extern "C" fn md5_init_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn md5_init_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let result = binary(process, &Md5State::new().bytes());
-    bif_ret(c_p, i, result)
+    binary(process, &Md5State::new().bytes()).word()
 }
 
 /// `erlang:md5_update/2`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (md5_update_2), OTP-29.1.1.
-pub(crate) extern "C" fn md5_update_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn md5_update_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
     let [context, data] = crate::bif_table::bif_args::<2>(reg);
-    let result = md5_update(process, context, data);
-    bif_ret(c_p, i, result)
+    md5_update(process, context, data).word()
 }
 
-fn md5_update(process: &mut Process, context: Term, data: Term) -> Result<Term, VmError> {
-    let mut context = md5_state_arg(context)?;
+fn md5_update(process: &mut Process, context: Term, data: Term) -> Term {
+    let Some(mut context) = md5_state_arg(context) else {
+        process.heap.abi.exc.freason = exc::EXC_BADARG;
+        return Term::NON_VALUE;
+    };
     let left = md5_reds(process);
     let Chksum {
         rest,
         consumed,
         failed,
-    } = do_chksum_md5(process, &mut context, data, left)?;
+    } = do_chksum_md5(process, &mut context, data, left);
     if failed {
         bump_reds(process, consumed);
-        return Err(badarg());
+        process.heap.abi.exc.freason = exc::EXC_BADARG;
+        return Term::NON_VALUE;
     }
-    let bin = binary(process, &context.bytes())?;
+    let bin = binary(process, &context.bytes());
     if rest != Term::NIL {
         bump_all_reds(process);
-        return Err(bif_trap(
+        let regs = crate::beam_common::erts_proc_sched_x_reg_array(process);
+        erts_bif_prep_trap(
+            process,
+            regs,
             crate::bif_table::trap_export(crate::bif_table::BIF_ERLANG_MD5_UPDATE_2),
-            vec![bin, rest],
-        ));
+            &[bin, rest],
+        );
+        return Term::NON_VALUE;
     }
     bump_reds(process, consumed);
-    Ok(bin)
+    bin
 }
 
 /// `erlang:md5_final/1`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (md5_final_1), OTP-29.1.1.
-pub(crate) extern "C" fn md5_final_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn md5_final_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
     let [context] = crate::bif_table::bif_args::<1>(reg);
-    let result = md5_state_arg(context)
-        .map_err(|_| badarg())
-        .and_then(|state| binary(process, &state.final_digest()));
-    bif_ret(c_p, i, result)
+    let Some(state) = md5_state_arg(context) else {
+        return bif_badarg(c_p);
+    };
+    binary(process, &state.final_digest()).word()
 }
 
 /// The 96-byte `erts_md5_state` copied between `md5_update/2` trap entries.

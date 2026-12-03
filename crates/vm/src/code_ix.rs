@@ -121,8 +121,9 @@ impl CodePermission {
                             .is_ok()
                         {
                             perm.seized = true;
-                            perm.owner =
-                                Some((&*waiter as *const arinsal_sched::Process<Process>) as usize);
+                            perm.owner = Some(
+                                (&*waiter as *const crate::erl_process::Process<Process>) as usize,
+                            );
                         }
                         scheduler.erts_resume_process_locked(&waiter, &mut status);
                     }

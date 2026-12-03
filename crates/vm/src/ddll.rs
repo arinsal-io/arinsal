@@ -27,9 +27,7 @@ const FL_KILL_PORTS: u32 = 1;
 const FL_CONSISTENT_MASK: u32 = FL_KILL_PORTS;
 
 fn badarg() -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-        arinsal_term::atoms::BADARG,
-    )))
+    VmError::Freason(arinsal_term::exc::EXC_BADARG)
 }
 
 fn build(process: &mut Process, value: &O) -> Result<Term, VmError> {
@@ -428,11 +426,11 @@ fn notify_proc(
 /// Port of erl_bif_ddll.c:123 (kill_ports_driver_unloaded).
 fn kill_ports(runtime: &crate::process::Runtime, handle: &Arc<DeHandle>) {
     runtime.ports.for_each(|port| {
-        if let Some(port) = port.drv_port_state()
-            && port
-                .driver()
-                .handle()
-                .is_some_and(|dh| Arc::ptr_eq(dh, handle))
+        let port = port.drv_port_state();
+        if port
+            .driver()
+            .handle()
+            .is_some_and(|dh| Arc::ptr_eq(dh, handle))
         {
             port.fail_atom("driver_unloaded");
         }

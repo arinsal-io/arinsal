@@ -36,7 +36,7 @@ fn benchmark_nif_callbacks() {
         .status()
         .unwrap();
     assert!(status.success());
-    arinsal_difftest::start_nif_test_scheduler();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let lib = load_nif(
         &output,
         LoadInfo {

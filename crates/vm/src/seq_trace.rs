@@ -92,9 +92,7 @@ struct SeqEvent {
 }
 
 fn badarg() -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-        arinsal_term::atoms::BADARG,
-    )))
+    VmError::Freason(arinsal_term::exc::EXC_BADARG)
 }
 
 // Port of erts/emulator/beam/erl_trace.c (erts_get_system_seq_tracer), OTP-29.1.1.
@@ -106,16 +104,23 @@ fn system_tracer() -> Option<crate::trace::Tracer> {
 
 /// `seq_trace_update_serial(p)`: the token's sender, serial and lastcnt are written in place.
 // Port of erts/emulator/beam/erl_trace.c:918-940 (seq_trace_update_serial), OTP-29.1.1.
-pub(crate) fn update_serial(process: &mut Process) {
-    let pid = crate::native_hooks::from_raw(process.heap.abi.self_pid);
-    if !has_token(process)
-        || system_tracer().is_some_and(|tracer| {
-            crate::trace::call_enabled_tracer(&tracer, pid, 0, "seq_trace")
-                != Term::atom(arinsal_term::atoms::TRACE)
-        })
-    {
+pub(crate) fn update_serial(c_p: *mut Process) {
+    let pid = {
+        let process = crate::native_hooks::process_from_header(c_p.cast())
+            .expect("sequential tracing holds process MAIN");
+        if !has_token(process) {
+            return;
+        }
+        crate::native_hooks::from_raw(process.heap.abi.self_pid)
+    };
+    if system_tracer().is_some_and(|tracer| {
+        crate::trace::call_enabled_tracer(&tracer, pid, 0, "seq_trace")
+            != Term::atom(arinsal_term::atoms::TRACE)
+    }) {
         return;
     }
+    let process = crate::native_hooks::process_from_header(c_p.cast())
+        .expect("sequential tracing holds process MAIN");
     let token = t_tuple(token_of(process));
     token.set(T_SENDER, pid);
     process.heap.abi.seq_trace_clock += 1;
@@ -203,12 +208,24 @@ pub(crate) fn get_token_term(process: &mut Process, _pid: Pid) -> Result<Term, V
 /// `seq_trace_update_serial(sender)` and the send event of `erts_send_message`: the token the
 /// message then carries (`SEQ_TRACE_TOKEN(sender)`, copied by the caller).
 // Port of erts/emulator/beam/erl_message.c:739-757 (erts_send_message, seq trace), OTP-29.1.1.
-pub(crate) fn on_send(process: &mut Process, receiver: Term, message: Term) -> Term {
-    update_serial(process);
-    let token = token_of(process);
+pub(crate) fn on_send(c_p: *mut Process, receiver: Term, message: Term) -> Term {
+    let (probe, token) = {
+        let process = crate::native_hooks::process_from_header(c_p.cast())
+            .expect("sequential send tracing holds sender MAIN");
+        if !has_token(process) {
+            return Term::NIL;
+        }
+        (
+            *process
+                .signal_probe()
+                .expect("sequential tracing references a live process"),
+            token_of(process),
+        )
+    };
+    update_serial(c_p);
     if let (Ok(receiver), Ok(message)) = (to_owned(receiver), to_owned(message)) {
         emit(
-            tracee(process),
+            probe.process::<Process>(),
             token,
             SeqEvent {
                 kind: "send",
@@ -261,7 +278,7 @@ fn on_receive(process: &mut Process, token: Term, message: Term) {
 // (send_gen_exit_signal, do_seq_trace_output), OTP-29.1.1.
 pub(crate) fn on_exit_signal(process: &mut Process, to: Pid, reason: Term) -> Term {
     let from = crate::native_hooks::from_raw(process.heap.abi.self_pid);
-    update_serial(process);
+    update_serial(&raw mut *process);
     let token = token_of(process);
     let owned = |term: Option<Term>| {
         term.and_then(|term| to_owned(term).ok())
@@ -303,7 +320,7 @@ pub(crate) fn on_exit_signal(process: &mut Process, to: Pid, reason: Term) -> Te
 // Port of erts/emulator/beam/erl_process.c:12786-12833 (erl_create_process, seq trace),
 // OTP-29.1.1.
 pub(crate) fn spawn_prepare(parent: &mut Process, child: &mut Process) {
-    update_serial(parent);
+    update_serial(&raw mut *parent);
     let token = token_of(parent);
     let words = arinsal_term::size_object(token);
     child.heap.abi.seq_trace_token =
@@ -406,14 +423,14 @@ pub(crate) fn clear_all(esdp: &arinsal_sched::ErtsSchedulerData<Process>) {
     );
 }
 
-fn tracee(process: &Process) -> &arinsal_sched::Process<Process> {
+fn tracee(process: &Process) -> &crate::erl_process::Process<Process> {
     process
         .signal_probe()
         .expect("sequential tracing references a live process")
         .process::<Process>()
 }
 
-fn emit(tracee: &arinsal_sched::Process<Process>, token: Term, event: SeqEvent) {
+fn emit(tracee: &crate::erl_process::Process<Process>, token: Term, event: SeqEvent) {
     // Port of erts/emulator/beam/erl_trace.c:964-1024 (seq_trace_output_generic), OTP-29.1.1.
     // The event is built in a local heap (erts' `local_heap`), never on the process heap:
     // the receive event is emitted inside remove_message, after a test_heap reserved space.
@@ -806,7 +823,7 @@ pub(crate) fn print(
         return Ok(Term::atom(arinsal_term::atoms::FALSE));
     }
     let msg = to_owned(message).map_err(|_| badarg())?;
-    update_serial(process);
+    update_serial(&raw mut *process);
     emit(
         tracee(process),
         token_of(process),

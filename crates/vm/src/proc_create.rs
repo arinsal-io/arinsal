@@ -73,6 +73,16 @@ impl Process {
         )
     }
 
+    /// Read a saved `p->arg_reg` slot independently of the live-register count.
+    // Port of erts/emulator/beam/erl_process.c (erts_continue_exit_process), OTP-29.1.1.
+    pub(crate) fn saved_arg_reg(&self, index: usize) -> Term {
+        raw::arg_reg_storage(
+            self.heap.abi.max_arg_reg,
+            self.heap.abi.arg_reg,
+            &self.heap.abi.def_arg_reg,
+        )[index]
+    }
+
     /// `c_p->arg_reg[0..c_p->arity]`, mutably.
     #[inline]
     pub fn arg_reg_mut(&mut self) -> &mut [Term] {
@@ -828,6 +838,20 @@ mod saved_register_tests {
     use super::*;
     use arinsal_term::TermBuilder;
     use similar_asserts::assert_eq;
+
+    #[test]
+    fn exit_arity_leaves_saved_arg_reg_slot_available() {
+        let mut process = Process::new(crate::boot::test_runtime());
+        arinsal_sched::Task::init_in_place(&mut process, arinsal_sched::Pid::from_data(0));
+        let saved = Term::small(42).unwrap();
+        for live in [1, DEF_ARG_REG + 1] {
+            process.set_arity_arg_reg(live);
+            process.copy_out_registers(&[saved; DEF_ARG_REG + 1]);
+            process.heap.abi.arity = 0;
+            assert!(process.arg_reg().is_empty());
+            assert_eq!(process.saved_arg_reg(0), saved);
+        }
+    }
 
     #[test]
     fn garbage_collection_rewrites_inline_and_grown_saved_registers() {

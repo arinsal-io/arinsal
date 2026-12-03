@@ -7,20 +7,11 @@
 
 mod raw;
 
-use super::bif::bif_ret;
-use crate::{Process, VmError};
+use crate::Process;
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::{Term, TermBuilder, TermKind, atoms};
+use arinsal_term::{Term, TermBuilder, TermKind, exc};
 
-fn badarg() -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(atoms::BADARG)))
-}
-
-fn badarith() -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(atoms::BADARITH)))
-}
-
-fn number_to_double(term: Term) -> Result<f64, VmError> {
+fn number_to_double(term: Term) -> Result<f64, u64> {
     if let Some(value) = term.as_small() {
         return Ok(value as f64);
     }
@@ -28,51 +19,60 @@ fn number_to_double(term: Term) -> Result<f64, VmError> {
         return Ok(value);
     }
     if term.classify() != TermKind::Number {
-        return Err(badarg());
+        return Err(exc::EXC_BADARG);
     }
-    arinsal_arith::number_to_f64(term).map_err(|_| badarith())
+    arinsal_arith::number_to_f64(term).map_err(|_| exc::EXC_BADARITH)
 }
 
-fn float_result(process: &mut Process, value: f64) -> Result<Term, VmError> {
+fn float_result(process: &mut Process, value: f64) -> Term {
     // Port of erts/emulator/sys/unix/erl_unix_sys.h (`ERTS_FP_ERROR_THOROUGH`): `!isfinite`.
     if !value.is_finite() {
-        return Err(badarith());
+        process.heap.abi.exc.freason = exc::EXC_BADARITH;
+        return Term::NON_VALUE;
     }
     // erts HAlloc: the process heap, or a heap fragment when it is full.
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    Ok(TermBuilder::new(&mut heap).float(value))
+    TermBuilder::new(&mut heap).float(value)
 }
 
-fn math_call_1(
-    process: &mut Process,
-    function: fn(f64) -> f64,
-    argument: Term,
-) -> Result<Term, VmError> {
+// Port of erts/emulator/beam/erl_math.c (math_call_1), OTP-29.1.1.
+fn math_call_1(process: &mut Process, function: fn(f64) -> f64, argument: Term) -> Term {
     // Port of erts/emulator/sys/unix/erl_unix_sys.h (`ERTS_FP_CHECK_INIT`): a no-op on Unix.
-    let value = number_to_double(argument)?;
+    let value = match number_to_double(argument) {
+        Ok(value) => value,
+        Err(freason) => {
+            process.heap.abi.exc.freason = freason;
+            return Term::NON_VALUE;
+        }
+    };
     float_result(process, function(value))
 }
 
-fn math_call_errno_1(
-    process: &mut Process,
-    function: fn(f64) -> f64,
-    argument: Term,
-) -> Result<Term, VmError> {
+// Port of erts/emulator/beam/erl_math.c (math_call_errno_1), OTP-29.1.1.
+fn math_call_errno_1(process: &mut Process, function: fn(f64) -> f64, argument: Term) -> Term {
     let (result, errno_error) = raw::with_errno(|| math_call_1(process, function, argument));
-    if result.is_ok() && errno_error {
-        return Err(badarith());
+    if !result.is_non_value() && errno_error {
+        process.heap.abi.exc.freason = exc::EXC_BADARITH;
+        return Term::NON_VALUE;
     }
     result
 }
 
+// Port of erts/emulator/beam/erl_math.c (math_call_2), OTP-29.1.1.
 fn math_call_2(
     process: &mut Process,
     function: fn(f64, f64) -> f64,
     first: Term,
     second: Term,
-) -> Result<Term, VmError> {
-    let first = number_to_double(first)?;
-    let second = number_to_double(second)?;
+) -> Term {
+    let (first, second) =
+        match number_to_double(first).and_then(|first| Ok((first, number_to_double(second)?))) {
+            Ok(values) => values,
+            Err(freason) => {
+                process.heap.abi.exc.freason = freason;
+                return Term::NON_VALUE;
+            }
+        };
     float_result(process, function(first, second))
 }
 
@@ -87,13 +87,13 @@ macro_rules! unary_bifs {
             pub(crate) extern "C" fn $rust_name(
                 c_p: *mut ProcessHeader,
                 reg: *mut u64,
-                i: u64,
+                _i: u64,
             ) -> u64 {
                 let Some(process) = crate::native_hooks::process_from_header(c_p) else {
                     return 0;
                 };
                 let [argument] = crate::bif_table::bif_args::<1>(reg);
-                bif_ret(c_p, i, math_call_1(process, $function, argument))
+                math_call_1(process, $function, argument).word()
             }
         )+
     };
@@ -132,13 +132,13 @@ macro_rules! unary_errno_bifs {
             pub(crate) extern "C" fn $rust_name(
                 c_p: *mut ProcessHeader,
                 reg: *mut u64,
-                i: u64,
+                _i: u64,
             ) -> u64 {
                 let Some(process) = crate::native_hooks::process_from_header(c_p) else {
                     return 0;
                 };
                 let [argument] = crate::bif_table::bif_args::<1>(reg);
-                bif_ret(c_p, i, math_call_errno_1(process, $function, argument))
+                math_call_errno_1(process, $function, argument).word()
             }
         )+
     };
@@ -160,13 +160,13 @@ macro_rules! binary_bifs {
             pub(crate) extern "C" fn $rust_name(
                 c_p: *mut ProcessHeader,
                 reg: *mut u64,
-                i: u64,
+                _i: u64,
             ) -> u64 {
                 let Some(process) = crate::native_hooks::process_from_header(c_p) else {
                     return 0;
                 };
                 let [first, second] = crate::bif_table::bif_args::<2>(reg);
-                bif_ret(c_p, i, math_call_2(process, $function, first, second))
+                math_call_2(process, $function, first, second).word()
             }
         )+
     };

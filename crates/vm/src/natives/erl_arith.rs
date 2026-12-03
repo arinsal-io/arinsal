@@ -3,7 +3,6 @@
 //! Port of erts/emulator/beam/erl_arith.c and big.c (arithmetic BIF bodies and integer parsers),
 //! OTP-29.1.1. Each body uses `(c_p, reg, I)` and allocates through the active process heap.
 
-use super::bif::bif_ret;
 use arinsal_arith::big;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
@@ -18,18 +17,8 @@ fn arith_freason(error: arinsal_arith::ArithError) -> u64 {
     }
 }
 
-fn finish(c_p: *mut ProcessHeader, i: u64, result: Result<Term, u64>) -> u64 {
-    match result {
-        Ok(value) => crate::native_hooks::raw(value),
-        Err(freason) => bif_ret(c_p, i, Err(crate::VmError::Freason(freason))),
-    }
-}
-
-fn run_arith(
-    process: &mut crate::Process,
-    operation: &'static str,
-    args: &[Term],
-) -> Result<Term, u64> {
+// Port of erts/emulator/beam/erl_arith.c (erts_mixed_plus and peer arithmetic helpers), OTP-29.1.1.
+fn run_arith(process: &mut crate::Process, operation: &'static str, args: &[Term]) -> Term {
     let mut heap = ProcessHeapHandle(&mut process.heap);
     let result = match operation {
         "+" => arinsal_arith::add(args[0], args[1], &mut heap),
@@ -54,20 +43,25 @@ fn run_arith(
         .fcalls
         .saturating_sub(i32::try_from(charge).unwrap_or(i32::MAX))
         .max(0);
-    result.map_err(arith_freason)
+    match result {
+        Ok(value) => value,
+        Err(error) => {
+            process.heap.abi.exc.freason = arith_freason(error);
+            Term::NON_VALUE
+        }
+    }
 }
 
 macro_rules! arithmetic_bif {
     ($name:ident, $function:literal, $arity:literal, $operation:literal, $source:literal) => {
         #[doc = concat!("`erlang:", $function, "/", stringify!($arity), "`.")]
         #[doc = concat!("Port of erts/emulator/beam/erl_arith.c (", $source, "), OTP-29.1.1.")]
-        pub(crate) extern "C" fn $name(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+        pub(crate) extern "C" fn $name(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
             let Some(process) = crate::native_hooks::process_from_header(c_p) else {
                 return 0;
             };
             let args = crate::bif_table::bif_args::<$arity>(reg);
-            let result = run_arith(process, $operation, &args);
-            finish(c_p, i, result)
+            run_arith(process, $operation, &args).word()
         }
     };
 }
@@ -99,37 +93,36 @@ pub(crate) extern "C" fn mul_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) 
 #[inline(always)]
 fn integer_to_list(
     c_p: *mut ProcessHeader,
-    i: u64,
     result: Result<Term, arinsal_arith::ArithError>,
 ) -> u64 {
     match result {
         Ok(value) => crate::native_hooks::raw(value),
-        Err(error) => finish(c_p, i, Err(arith_freason(error))),
+        Err(error) => super::bif::bif_error(c_p, arith_freason(error)),
     }
 }
 
 /// `erlang:integer_to_list/1`.
 // Port of erts/emulator/beam/bif.c (integer_to_list_1), OTP-29.1.1.
-pub(crate) extern "C" fn integer_to_list_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn integer_to_list_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
     let [num] = crate::bif_table::bif_args::<1>(reg);
     let result =
         arinsal_arith::integer_to_list_decimal(num, &mut ProcessHeapHandle(&mut process.heap));
-    integer_to_list(c_p, i, result)
+    integer_to_list(c_p, result)
 }
 
 /// `erlang:integer_to_list/2`.
 // Port of erts/emulator/beam/bif.c (integer_to_list_2), OTP-29.1.1.
-pub(crate) extern "C" fn integer_to_list_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn integer_to_list_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
     let [num, base] = crate::bif_table::bif_args::<2>(reg);
     let result =
         arinsal_arith::integer_to_list(num, base, &mut ProcessHeapHandle(&mut process.heap));
-    integer_to_list(c_p, i, result)
+    integer_to_list(c_p, result)
 }
 
 /// `erts_internal:list_to_integer/2`.
