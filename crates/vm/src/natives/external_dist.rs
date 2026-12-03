@@ -6,131 +6,14 @@
 //! `erts_decode_dist_ext`, `bad_dist_ext`, `erts_make_dist_ext_copy`, `erts_dist_ext_frag`),
 //! OTP-29.1.1.
 
-use super::external_dec_size::{B2tSizeState, decoded_size};
+use super::external_dec_size::{B2tSizeState, ValidatedBytes, decoded_size};
 use super::external_dec_term::{DecFlags, dec_term};
 use arinsal_term::raw::{HeapSlotPtr, term_from_bits};
-use arinsal_term::{Atom, HeapReservation, RefcBinary, Term};
+use arinsal_term::{HeapReservation, RefcBinary, Term};
 
-/// `ERTS_DIST_EXT_DFLAG_HDR`: the payload follows a distribution header, without a
-/// `VERSION_MAGIC` byte.
-pub(crate) const ERTS_DIST_EXT_DFLAG_HDR: u32 = 0x1;
-/// `ERTS_DIST_EXT_ATOM_TRANS_TAB`: `attab` translates `ATOM_CACHE_REF`s.
-pub(crate) const ERTS_DIST_EXT_ATOM_TRANS_TAB: u32 = 0x2;
-
-/// `VERSION_MAGIC`.
-const VERSION_MAGIC: u8 = 131;
-
-/// `ErtsDistExternalData`: the bytes and the part not yet decoded (`extp`..`ext_endp`, as
-/// offsets into them). `binp` is the Binary the bytes live in; it is NULL (`None`) for an
-/// `ErtsDistExternal` on the stack over the input buffer, whose bytes are then `input`. A
-/// queued message always has a `binp` (`erts_make_dist_ext_copy`).
-pub(crate) struct ErtsDistExternalData {
-    pub(crate) extp: usize,
-    pub(crate) ext_endp: usize,
-    pub(crate) binp: Option<RefcBinary>,
-    /// The input buffer a NULL `binp` stands for; empty when `binp` is set.
-    pub(crate) input: Box<[u8]>,
-}
-
-impl ErtsDistExternalData {
-    /// The stack data over the input buffer `input` (`binp = NULL`).
-    pub(crate) fn input(input: Box<[u8]>) -> Self {
-        Self {
-            extp: 0,
-            ext_endp: input.len(),
-            binp: None,
-            input,
-        }
-    }
-
-    fn bytes(&self) -> &[u8] {
-        match &self.binp {
-            Some(binp) => binp.bytes(),
-            None => &self.input,
-        }
-    }
-
-    /// Keep a fragment in its own Binary (`erts_dist_ext_frag`).
-    pub(crate) fn retain_binary(&mut self) {
-        if self.binp.is_none() {
-            let bytes = &self.input[self.extp..self.ext_endp];
-            let mut binp = RefcBinary::new_uninit(bytes.len());
-            binp.bytes_mut_unique()
-                .expect("a new Binary is unique")
-                .copy_from_slice(bytes);
-            self.extp = 0;
-            self.ext_endp = bytes.len();
-            self.binp = Some(binp);
-            self.input = Box::default();
-        }
-    }
-}
-
-/// `ErtsDistExternal` (external.h): what `erts_queue_dist_message` attaches to a message whose
-/// term is `THE_NON_VALUE` until the receiver decodes it.
-pub(crate) struct ErtsDistExternal {
-    pub(crate) data: ErtsDistExternalData,
-    pub(crate) flags: u32,
-    pub(crate) connection_id: u32,
-    /// `heap_size`: the decoded size in words, `-1` until `erts_decode_dist_ext_size` ran.
-    pub(crate) heap_size: isize,
-    /// `dep->sysname`.
-    pub(crate) dep: Atom,
-    /// `attab.atom[0..attab.size]`.
-    pub(crate) attab: Box<[Atom]>,
-    /// The completed `decoded_size` walk behind `heap_size`, which lets `dec_term` read the
-    /// bytes it checked without walking them again.
-    pub(crate) size_state: B2tSizeState,
-}
-
-impl ErtsDistExternal {
-    /// The bytes not yet decoded (`extp`..`ext_endp`).
-    fn ext(&self) -> &[u8] {
-        &self.data.bytes()[self.data.extp..self.data.ext_endp]
-    }
-
-    /// The term bytes after the optional `VERSION_MAGIC`: with `ERTS_DIST_EXT_DFLAG_HDR` the
-    /// payload must not start with it, without it the payload must.
-    fn term_bytes(&self) -> Option<(usize, &[u8])> {
-        let ext = self.ext();
-        let first = *ext.first()?;
-        if self.flags & ERTS_DIST_EXT_DFLAG_HDR != 0 {
-            (first != VERSION_MAGIC).then_some((0, ext))
-        } else {
-            (first == VERSION_MAGIC).then_some((1, &ext[1..]))
-        }
-    }
-
-    /// Join the completed fragments once their receiver sizes the payload.
-    // Port of erts/emulator/beam/external.c (erts_decode_dist_ext_size), OTP-29.1.1.
-    pub(crate) fn join_payload_fragments(&mut self, fragments: &[Option<ErtsDistExternalData>]) {
-        if fragments.is_empty() {
-            return;
-        }
-        let fragments = fragments
-            .iter()
-            .map(|data| data.as_ref().expect("completed distribution sequence"));
-        let size = self.ext().len()
-            + fragments
-                .clone()
-                .map(|data| data.ext_endp - data.extp)
-                .sum::<usize>();
-        let mut binp = RefcBinary::new_uninit(size);
-        let bytes = binp.bytes_mut_unique().expect("a new Binary is unique");
-        let mut pos = 0;
-        for data in std::iter::once(&self.data).chain(fragments) {
-            let source = &data.bytes()[data.extp..data.ext_endp];
-            bytes[pos..pos + source.len()].copy_from_slice(source);
-            pos += source.len();
-        }
-        self.data = ErtsDistExternalData {
-            extp: 0,
-            ext_endp: size,
-            binp: Some(binp),
-            input: Box::default(),
-        };
-    }
-}
+pub(crate) use arinsal_term::dist_ext::{
+    ERTS_DIST_EXT_ATOM_TRANS_TAB, ERTS_DIST_EXT_DFLAG_HDR, ErtsDistExternal, ErtsDistExternalData,
+};
 
 /// `erts_make_dist_ext_copy(edep, new_edep)`: the `ErtsDistExternal` a queued signal carries.
 /// Its data keeps the Binary of `edep` (`erts_refc_inc`) or, for a NULL `binp`, a new Binary
@@ -139,7 +22,7 @@ impl ErtsDistExternal {
 // Port of erts/emulator/beam/external.c (erts_make_dist_ext_copy, erts_dist_ext_frag),
 // OTP-29.1.1.
 pub(crate) fn erts_make_dist_ext_copy(edep: &mut ErtsDistExternal) -> ErtsDistExternal {
-    let (data, heap_size, size_state) = match &edep.data.binp {
+    let (data, heap_size, validation) = match &edep.data.binp {
         // The bytes stay where `heap_size` and its `decoded_size` walk saw them.
         Some(binp) => (
             ErtsDistExternalData {
@@ -149,7 +32,7 @@ pub(crate) fn erts_make_dist_ext_copy(edep: &mut ErtsDistExternal) -> ErtsDistEx
                 input: Box::default(),
             },
             edep.heap_size,
-            std::mem::take(&mut edep.size_state),
+            edep.validation.take(),
         ),
         // The bytes move to the new Binary, so they are sized there again.
         None => {
@@ -166,7 +49,7 @@ pub(crate) fn erts_make_dist_ext_copy(edep: &mut ErtsDistExternal) -> ErtsDistEx
                     input: Box::default(),
                 },
                 -1,
-                B2tSizeState::default(),
+                None,
             )
         }
     };
@@ -177,7 +60,7 @@ pub(crate) fn erts_make_dist_ext_copy(edep: &mut ErtsDistExternal) -> ErtsDistEx
         heap_size,
         dep: edep.dep,
         attab: edep.attab.clone(),
-        size_state,
+        validation,
     }
 }
 
@@ -207,7 +90,7 @@ pub(crate) fn erts_decode_dist_ext_size(
         let mut reds = i64::MAX;
         decoded_size(bytes, &mut sc, &mut reds).ok().flatten()
     });
-    edep.size_state = sc;
+    edep.validation = sc.validation;
     match size {
         Some(words) => words as isize,
         None => {
@@ -252,7 +135,7 @@ fn decode_term<H: arinsal_term::HeapAlloc + ?Sized>(
 ) -> Option<(Term, usize)> {
     let (magic, bytes) = edep.term_bytes()?;
     // dec_term reads only a payload `erts_decode_dist_ext_size` accepted.
-    let validated = edep.size_state.validated_bytes(bytes)?;
+    let validated = ValidatedBytes::of(edep.validation, bytes)?;
     let mut flags = DecFlags {
         safe: false,
         internal_nc: false,
@@ -275,6 +158,7 @@ fn decode_term<H: arinsal_term::HeapAlloc + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arinsal_term::Atom;
     use similar_asserts::assert_eq;
 
     fn edep(payload: &[u8], attab: &[Atom]) -> ErtsDistExternal {
@@ -285,7 +169,7 @@ mod tests {
             heap_size: -1,
             dep: arinsal_term::atoms::NONAME,
             attab: attab.into(),
-            size_state: B2tSizeState::default(),
+            validation: None,
         }
     }
 
@@ -320,7 +204,7 @@ mod tests {
         else {
             panic!("fragmented input");
         };
-        let control = external.decode_control(words).unwrap();
+        let control = crate::dist::raw::decode_control(&mut external, words).unwrap();
         let control = arinsal_term::raw::Tuple::try_from(control).unwrap();
         assert_eq!(control.get(0).and_then(Term::as_small), Some(2));
         external.join_payload_fragments();

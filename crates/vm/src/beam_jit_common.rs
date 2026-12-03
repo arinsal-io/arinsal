@@ -589,16 +589,9 @@ pub extern "C" fn beam_jit_decode_dist(
         "loop_rec decodes the message at the save pointer"
     );
     let runtime = process.runtime;
-    let decoded = process
-        .inbox
-        .entries
-        .peek_mut()
-        .is_some_and(|event| match &mut event.payload {
-            arinsal_sched::Payload::Message(message, _) => {
-                crate::process::erts_proc_sig_decode_dist(Some(runtime), message, false)
-            }
-            _ => false,
-        });
+    let decoded = process.inbox.entries.peek_mut().is_some_and(|message| {
+        crate::process::erts_proc_sig_decode_dist(Some(runtime), message, false)
+    });
     if !decoded {
         // A corrupt distribution message that we weren't able to decode; remove it...
         // (erts_msgq_unlink_msg, then erts_cleanup_messages).

@@ -712,23 +712,16 @@ pub(crate) fn put_data(
 }
 
 /// The seq_trace token `term` of a `*_TT` control tuple (`None`: the operation has none,
-/// `ERL_MESSAGE_TOKEN == NIL`). A token that is not `[]` or a token tuple is an invalid
-/// control message.
+/// `NIL`). A token that is not `[]` or a token tuple is an invalid control message. The
+/// token stays in the decoded control message.
 // Port of erts/emulator/beam/dist.c (erts_net_message, `token = tuple[N]` / `token = NIL`),
 // OTP-29.1.1.
-fn dist_token(
-    term: Option<Term>,
-    in_fragment: bool,
-) -> Result<Option<Box<crate::seq_trace::Token>>, VmError> {
-    let Some(term) = term else {
-        return Ok(None);
-    };
-    let owned = to_owned(term).map_err(|_| badarg())?;
-    let mut token = crate::seq_trace::Token::from_dist(&owned).map_err(|()| badarg())?;
-    if in_fragment && let Some(token) = &mut token {
-        *token.heap_ref_mut() = term;
+fn dist_token(term: Option<Term>) -> Result<Term, VmError> {
+    match term {
+        None => Ok(Term::NIL),
+        Some(term) if term == Term::NIL || crate::seq_trace::is_token(term) => Ok(term),
+        Some(_) => Err(badarg()),
     }
-    Ok(token)
 }
 
 /// `is_external_pid(term)`: the stored external pid (`STORE_NC`).
@@ -830,7 +823,7 @@ fn dist_ext(
         heap_size: -1,
         dep: sysname,
         attab,
-        size_state: Default::default(),
+        validation: None,
     }
 }
 
@@ -871,7 +864,7 @@ fn net_message(
             let mut factory = arinsal_term::HeapReservation::new(&mut target, ctl_len);
             erts_decode_dist_ext(None, &mut factory, edep, false)
         }
-        DistInput::Fragmented { ctl_len, external } => external.decode_control(*ctl_len),
+        DistInput::Fragmented { ctl_len, external } => raw::decode_control(external, *ctl_len),
     }
     .ok_or_else(badarg)?;
     // The payload is sized by its receiver (`erts_decode_dist_ext_size(edep, 1, 1)`).
@@ -980,7 +973,7 @@ fn net_message_dispatch(
             }
             let name = to.as_atom().ok_or_else(badarg)?;
             if let Some(rp) = runtime.reg.whereis_proc(name) {
-                let token = dist_token((op == 16).then(|| parts[4]), fragmented)?;
+                let token = dist_token((op == 16).then(|| parts[4]))?;
                 crate::process::erts_queue_dist_message(sched, rp, edep, token, from);
             }
         }
@@ -991,7 +984,7 @@ fn net_message_dispatch(
             if arity != if tt { 4 } else { 3 } {
                 return Err(badarg());
             }
-            let token = dist_token(tt.then(|| parts[3]), fragmented)?;
+            let token = dist_token(tt.then(|| parts[3]))?;
             let to = parts[2];
             if !ctl_is_pid(to) {
                 return Err(badarg());
@@ -1006,7 +999,7 @@ fn net_message_dispatch(
             if arity != if op == 34 { 4 } else { 3 } {
                 return Err(badarg());
             }
-            let token = dist_token((op == 34).then(|| parts[3]), fragmented)?;
+            let token = dist_token((op == 34).then(|| parts[3]))?;
             let to = parts[2];
             if !ctl_is_ref(to) {
                 return Err(badarg());
@@ -1016,7 +1009,7 @@ fn net_message_dispatch(
                 Term::atom(edep.dep),
                 parts[1],
                 to,
-                Message::dist_external(edep, token),
+                Message::dist_external(edep, token, fragmented),
                 false,
                 fragmented,
             )?;
@@ -1033,11 +1026,11 @@ fn net_message_dispatch(
             }
             let mut to = parts[3];
             let token = if flags & FLG_TOKEN == 0 {
-                None
+                Term::NIL
             } else if arity < 5 {
                 return Err(badarg());
             } else {
-                dist_token(Some(parts[4]), fragmented && flags & FLG_EXIT == 0)?
+                dist_token(Some(parts[4]))?
             };
             if flags & FLG_ALIAS != 0 {
                 if !ctl_is_ref(to) || flags & FLG_NAME != 0 {
@@ -1055,7 +1048,7 @@ fn net_message_dispatch(
             }
             let prio = flags & FLG_PRIO != 0;
             let node = Term::atom(edep.dep);
-            let message = Message::dist_external(edep, token);
+            let message = Message::dist_external(edep, token, fragmented && flags & FLG_EXIT == 0);
             if flags & FLG_EXIT != 0 {
                 // erts_proc_sig_send_dist_exit with the reason still encoded.
                 erts_proc_sig_send_dist_altact_exit(sched, from, to, message, prio)?;
@@ -1093,7 +1086,7 @@ fn net_message_dispatch(
             let (reason, reference) = if op == 21 {
                 Message::copy_with_reference(parts[4], reference)
             } else {
-                let mut reason = Message::dist_external(edep, None);
+                let mut reason = Message::dist_external(edep, Term::NIL, false);
                 let reference = reason.store_dist_ref(reference);
                 (reason, reference)
             };
@@ -1122,7 +1115,7 @@ fn net_message_dispatch(
             if arity != expected {
                 return Err(badarg());
             }
-            let token = dist_token(matches!(op, 13 | 25).then(|| parts[3]), false)?;
+            let token = dist_token(matches!(op, 13 | 25).then(|| parts[3]))?;
             dep_pid(parts[1]).ok_or_else(badarg)?;
             let to = ctl_internal_pid(parts[2]).ok_or_else(badarg)?;
             let reason = dist_exit_reason(op < 24, parts, edep, token)?;
@@ -1140,7 +1133,7 @@ fn net_message_dispatch(
             if arity != expected {
                 return Err(badarg());
             }
-            let token = dist_token(matches!(op, 18 | 27).then(|| parts[3]), false)?;
+            let token = dist_token(matches!(op, 18 | 27).then(|| parts[3]))?;
             let from = parts[1];
             dep_pid(from).ok_or_else(badarg)?;
             let to = parts[2];
@@ -1168,7 +1161,7 @@ fn net_message_dispatch(
             if arity != if op == 32 { 6 } else { 5 } {
                 return Err(badarg());
             }
-            let token = dist_token(parts.get(5).copied(), false)?;
+            let token = dist_token(parts.get(5).copied())?;
             dist_spawn_reply(runtime, handle, parts, token)?;
         }
         _ => return Err(badarg()),
@@ -1185,20 +1178,21 @@ fn dist_exit_reason(
     in_control: bool,
     parts: &[Term],
     edep: DistInput,
-    token: Option<Box<crate::seq_trace::Token>>,
+    token: Term,
 ) -> Result<Message, VmError> {
     if !in_control {
-        return Ok(Message::dist_external(edep, token));
+        return Ok(Message::dist_external(edep, token, false));
     }
     let mut reason = Message::copy_from(parts[parts.len() - 1])?;
-    if let Some(token) = token {
-        reason.attach_seq_token(token);
-    }
+    reason.copy_token(token);
     Ok(reason)
 }
 
 /// `erts_proc_sig_send_dist_altact_msg(from, to, edep, hfrag, token, prio)`: a message to a
 /// pid or an alias, its payload still encoded. A target that names no local process drops it.
+/// The signal is a combined block with the sender (with priority), the alias and the token
+/// words in its fragment; their terms live in the message's data, as erts keeps them in the
+/// fragmented message's `hfrag`, since that data is always a buffer of its own here.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_altact_msg),
 // OTP-29.1.1.
 fn erts_proc_sig_send_dist_altact_msg(
@@ -1210,30 +1204,60 @@ fn erts_proc_sig_send_dist_altact_msg(
     prio: bool,
     fragmented: bool,
 ) -> Result<(), VmError> {
-    let target = if ctl_is_ref(to) {
-        if fragmented {
-            message.set_fragmented_dist_alias(to);
-        } else {
-            message.set_dist_alias(to);
-        }
-        ctl_alias_pid(to)
+    use arinsal_term::message::sigtag;
+    let mut extra = 0;
+    if prio {
+        extra |= sigtag::ALTACT_PRIO;
+    }
+    let (pid, has_alias) = if ctl_is_ref(to) {
+        extra |= sigtag::ALTACT_ALIAS;
+        (ctl_alias_pid(to), true)
     } else {
-        ctl_internal_pid(to)
+        (ctl_internal_pid(to), false)
     };
-    let Some(target) = target else {
+    let Some(pid) = pid else {
         return Ok(());
     };
-    if prio {
-        message = message.with_priority();
+    let token = message.token();
+    let has_token = token != Term::NIL;
+    if has_token {
+        extra |= sigtag::ALTACT_TOKEN;
     }
-    let mut signal = arinsal_sched::plain_message_node(node, message);
-    use arinsal_term::message::sigtag;
-    signal.set_tag(sigtag::make_tag(
-        sigtag::OP_ALTACT_MSG,
-        sigtag::TYPE_UNDEFINED,
-        0,
-    ));
-    let _ = sched.signal_ordered_node(from, target, signal);
+    // A fragmented message has `from`, the alias and the token in its control fragment
+    // already; an unfragmented one gets copies in its data.
+    let mut copy = |term: Term| {
+        if fragmented {
+            term
+        } else {
+            message.store_dist_ref(term)
+        }
+    };
+    let mut words = [Term::NIL; 3];
+    let mut extra_hsz = 0;
+    for word in [prio.then(|| copy(from)), has_alias.then(|| copy(to))]
+        .into_iter()
+        .chain([has_token.then_some(token)])
+        .flatten()
+    {
+        words[extra_hsz] = word;
+        extra_hsz += 1;
+    }
+    let ty = if fragmented {
+        sigtag::TYPE_DIST_FRAG
+    } else {
+        sigtag::TYPE_DIST
+    };
+    let data = message
+        .take_prepared_words()
+        .data
+        .expect("an external message has its dist ext");
+    let signal = crate::process::MessageNode::new_dist_altact(
+        sigtag::make_tag(sigtag::OP_ALTACT_MSG, ty, extra),
+        node,
+        &words[..extra_hsz],
+        data,
+    );
+    let _ = sched.signal_ordered_node(from, pid, signal);
     Ok(())
 }
 
@@ -1635,7 +1659,7 @@ pub(crate) enum DistInput {
     Stack(ErtsDistExternal),
     Fragmented {
         ctl_len: usize,
-        external: raw::DistExtFragment,
+        external: arinsal_term::dist_ext::DistExtFragment,
     },
 }
 
@@ -2016,6 +2040,9 @@ pub(crate) fn send_nodes_monitor_events(
             arinsal_sched::Payload::Signal(signal),
             words,
         );
+        // erl_proc_sig_queue.c (erts_proc_sig_send_monitor_nodes_msg):
+        // `ERL_MESSAGE_FROM(mp) = from`, the `am_system` sender.
+        node.set_from(Term::atom(arinsal_term::atoms::SYSTEM));
         let message = arinsal_term::copy_struct(
             term,
             &mut node.heap_fragment().expect("node monitor fragment"),
@@ -2052,7 +2079,7 @@ pub(crate) struct DistSpawnReplyData {
     parent: Pid,
     /// `datap->result`: the child pid in `heap`, or the error atom of a failed spawn.
     result: Term,
-    /// `mp->hfrag`: the copies of `reference` and `result`.
+    /// `mp->hfrag`: the copies of `reference`, `result` and the signal's token.
     _heap: crate::proc_create::HeapFrag,
     /// The DOP_SPAWN_REPLY flags.
     flags: u64,
@@ -2096,7 +2123,7 @@ fn dist_spawn_reply(
     runtime: &crate::process::Runtime,
     handle: u64,
     parts: &[Term],
-    token: Option<Box<crate::seq_trace::Token>>,
+    token: Term,
 ) -> Result<(), VmError> {
     if node_tables::lock().dep_by_handle(handle).is_none() {
         // The connection went down while the reply was routed.
@@ -2137,9 +2164,10 @@ fn dist_spawn_reply(
         }
         _ => None,
     };
-    // erl_proc_sig_queue.c erts_proc_sig_send_dist_spawn_reply: ref and result copied into
-    // the signal's heap fragment.
-    let (heap, [reference, result]) = crate::proc_create::HeapFrag::copy([reference, result]);
+    // erl_proc_sig_queue.c erts_proc_sig_send_dist_spawn_reply: ref, result and token copied
+    // into the signal's heap fragment.
+    let (heap, [reference, result, token]) =
+        crate::proc_create::HeapFrag::copy([reference, result, token]);
     let data = std::sync::Arc::new(DistSpawnReplyData {
         handle,
         reference,
@@ -2192,7 +2220,7 @@ fn transcode_spawn_notsup(runtime: &crate::process::Runtime, handle: u64, ctl: &
         heap_size: -1,
         dep: arinsal_term::atoms::NONAME,
         attab: Box::default(),
-        size_state: Default::default(),
+        validation: None,
     };
     // This node encoded the control message, so it decodes.
     let Ok(hsz) = usize::try_from(erts_decode_dist_ext_size(None, &mut edep, false)) else {
@@ -2221,7 +2249,7 @@ fn transcode_spawn_notsup(runtime: &crate::process::Runtime, handle: u64, ctl: &
         Term::small(0).unwrap_or(Term::NIL),
         notsup,
     ];
-    let Ok(token) = dist_token(tuple.get(6), false) else {
+    let Ok(token) = dist_token(tuple.get(6)) else {
         return;
     };
     let _ = dist_spawn_reply(runtime, handle, &parts, token);
@@ -2384,14 +2412,14 @@ pub(crate) fn spawn_reply_tag_of(info: crate::proc_create::ProcessMonitorRef<'_>
 pub(crate) fn spawn_reply_fragment(
     tag: Term,
     data: &DistSpawnReplyData,
-    token: Option<&crate::seq_trace::Token>,
+    token: Term,
 ) -> (Term, arinsal_term::message::MessageHeapBlock) {
     // 4-tuple, the request reference, the tag and the result.
     let words = 5
         + arinsal_term::size_object(data.reference)
         + arinsal_term::size_object(tag)
         + arinsal_term::size_object(data.result)
-        + token.map_or(0, crate::seq_trace::Token::heap_words);
+        + arinsal_term::size_object(token);
     let mut heap = arinsal_term::message::MessageHeapBlock::with_words(words);
     let tag = arinsal_term::copy_term_infallible(tag, &mut heap);
     (tag, heap)
@@ -2403,22 +2431,18 @@ pub(crate) fn spawn_reply_message(
     mut heap: arinsal_term::message::MessageHeapBlock,
     tag: Term,
     data: &DistSpawnReplyData,
-    token: Option<Box<crate::seq_trace::Token>>,
+    token: Term,
 ) -> crate::process::Message {
     let status = if data.is_success() { "ok" } else { "error" };
     let reference = arinsal_term::copy_term_infallible(data.reference, &mut heap);
     let result = arinsal_term::copy_term_infallible(data.result, &mut heap);
     let tuple =
         TermBuilder::new(&mut heap).tuple4(tag, reference, crate::atom_cache::put(status), result);
-    let state = match token {
-        Some(mut token) => {
-            *token.heap_ref_mut() = token.build_on(&mut heap);
-            crate::seq_trace::SeqState::Token(token)
-        }
-        None => crate::seq_trace::SeqState::Nil,
-    };
+    // erl_proc_sig_queue.c (erts_proc_sig_send_dist_spawn_reply): `ERL_MESSAGE_TOKEN(mp)`
+    // is the token copied into the message's fragment.
+    let token = arinsal_term::copy_term_infallible(token, &mut heap);
     let mut message = crate::process::Message::from_heap_block(tuple, heap);
-    message.apply_seq_state(state);
+    message.set_token(token);
     message
 }
 
@@ -3105,11 +3129,13 @@ fn dsig_send_msg_token(
     dflags: u64,
     full_remote: Term,
     message: Term,
-) -> Option<OwnedTerm> {
+) -> Option<Term> {
+    if !crate::seq_trace::has_token(process) {
+        return None;
+    }
     let sender = ctx.pid();
-    crate::seq_trace::on_send(process, Some(ctx), sender, full_remote, message)
-        .filter(|token| token.can_send_to(dflags & node_tables::DFLAG_BIG_SEQTRACE_LABELS != 0))
-        .map(|token| token.to_dist())
+    let token = crate::seq_trace::on_send(process, Some(ctx), sender, full_remote, message);
+    crate::seq_trace::dist_token_for(token, dflags & node_tables::DFLAG_BIG_SEQTRACE_LABELS != 0)
 }
 
 /// Send to `remote` over the connection selected by `erts_dsig_prepare`.
@@ -3129,7 +3155,6 @@ pub(crate) fn erts_dsig_send_msg(
 ) -> Result<DistSendResult, VmError> {
     let token = dsig_send_msg_token(process, ctx, dflags, full_to, message);
     let mut ctl = CtlHeap::new();
-    let token = token.map(|token| ctl.owned(&token)).transpose()?;
     let control = dsig_send_msg_ctl(
         &mut ctl,
         dflags,

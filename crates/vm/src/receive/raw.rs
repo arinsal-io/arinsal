@@ -2,10 +2,11 @@
 
 use super::{Marker, ReceiveMarkers};
 use crate::Process;
-use crate::process::{MessageNodePtr, queued_mut};
+use crate::process::{MessageNode, MessageNodePtr};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_fnf, erts_free};
-use arinsal_sched::OwnedSignal;
+use arinsal_sched::{NodePtr, OwnedSignal};
 use arinsal_term::GcRootSet;
+use arinsal_term::message::ErtsMessageRef;
 use std::ffi::c_void;
 use std::ptr::{NonNull, null_mut};
 
@@ -25,20 +26,17 @@ impl Process {
     // and erl_proc_sig_queue.h:2366-2382 (erts_msgq_unlink_msg_set_save_first), OTP-29.1.1.
     #[inline]
     pub(crate) fn remove_message(&mut self) {
-        let save = std::ptr::with_exposed_provenance_mut::<Option<MessageNodePtr>>(
-            self.heap.abi.sig_qs.save,
-        );
+        let save =
+            std::ptr::with_exposed_provenance_mut::<Option<NodePtr>>(self.heap.abi.sig_qs.save);
         // SAFETY: MAIN covers the private queue. The instruction matched the message at save.
         let node = unsafe { *save }.expect("the matched message is at save");
-        let message = queued_mut(OwnedSignal::value_mut_of(node).expect("matched message node"));
-        let state = message.take_received_token();
-        if crate::seq_trace::needs_receive(&state, self) {
-            crate::seq_trace::on_receive(self, state, message.term());
-        }
+        let typed: MessageNodePtr = node.cast();
+        let message = MessageNode::message_words_of(typed);
+        crate::seq_trace::remove_message_token(self, message.token, message.term);
 
         // SAFETY: save is still the next field naming node. MAIN keeps these links exclusive.
         let next = unsafe {
-            let next = (*node.as_ptr()).next;
+            let next = *ErtsMessageRef::next_field(node);
             *save = next;
             next
         };
@@ -53,7 +51,7 @@ impl Process {
         self.msgq_set_save_first();
         self.cancel_receive_timer();
         // SAFETY: the queue owned node and it is now fully unlinked.
-        let node = unsafe { OwnedSignal::from_raw(node) };
+        let node = unsafe { OwnedSignal::from_raw(typed) };
         self.erts_save_message_in_proc(node);
         self.set_delay_gc(false);
     }

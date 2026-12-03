@@ -208,9 +208,11 @@ fn prepare_sync_reply(
     result: impl FnOnce(bool) -> Option<Term>,
 ) -> (Pid, MessageNode) {
     let (message, requester) = Message::sync_suspend_data(&mut node, result);
-    node.payload = Payload::Message(Message::combined_message(message), from);
-    arinsal_sched::event_node_set_tag(&mut node);
-    (requester, node)
+    // erl_proc_sig_queue.c (handle_sync_suspend): `ERL_MESSAGE_TERM(mp) = ssusp->message`,
+    // the signal node becomes the reply message.
+    node.payload = Payload::Message(Message::combined_message(message));
+    node.set_from(from);
+    (requester, crate::process::prepared_into_message(node))
 }
 
 /// `resume_process_1` (erl_process.c:9181): drops one suspend of `target` this process holds.

@@ -930,7 +930,7 @@ pub(crate) fn link(runtime: &'static crate::process::Runtime, drv: &DriverPort, 
                 id,
                 Term::atom(arinsal_term::atoms::NOPROC),
                 None,
-                None,
+                Term::NIL,
             );
             scheduler.proc_queue_signal(id, pid, node);
         }

@@ -6,12 +6,11 @@
 //! so such a driver runs on exactly that machinery without a C ABI in between. The
 //! driver's state is the port's native data ([`DriverPort::native_data`]) instead of an
 //! `ErlDrvData` pointer.
+//! Port of erts/emulator/beam/io.c, OTP-29.1.1.
 
 use std::any::Any;
 use std::ffi::c_void;
 use std::sync::Arc;
-
-use parking_lot::Mutex;
 
 use crate::PortRef;
 use crate::lock::ReentrantLock;
@@ -71,10 +70,11 @@ impl Driver {
     /// that never lived in a library).
     pub fn native(name: &str, flags: i32, native: Arc<dyn NativeDriver>) -> Arc<Driver> {
         Arc::new(Driver {
-            name: name.to_owned(),
+            links: crate::io::ListCell::new(crate::io::DriverLinks::default()),
+            name: name.as_bytes().into(),
             flags,
             callbacks: Callbacks::default(),
-            library: Mutex::new(0),
+            handle: None,
             lock: (flags & ERL_DRV_FLAG_USE_PORT_LOCKING == 0).then(ReentrantLock::default),
             entry_addr: 0,
             native: Some(native),

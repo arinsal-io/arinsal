@@ -5,9 +5,7 @@ mod raw;
 pub(crate) use raw::TraceMessageQueues;
 
 use crate::sig_queue::SignalQueue;
-use crate::{
-    Inner, Pid, Process, RunCtx, Scheduler, SignalMessage, Task, mailbox::psflg, misc_aux_work,
-};
+use crate::{Inner, Pid, Process, RunCtx, Scheduler, Task, mailbox::psflg, misc_aux_work};
 use arinsal_term::Term;
 
 /// `F_SENSITIVE` in the all-trace-flags word.
@@ -180,10 +178,9 @@ impl<T: Task> Scheduler<T> {
                     .queue_trace_messages(sender, target, &mut messages, 1, Some(msgq), None);
                 return true;
             }
-            let crate::Payload::Message(payload, _) = &mut message.payload else {
-                unreachable!()
-            };
-            payload.clear_trace_message_token();
+            // erl_nif.c (enif_send): `ERL_MESSAGE_TOKEN(mp) = am_undefined`.
+            message.message_words_mut().token =
+                arinsal_term::Term::atom(arinsal_term::atoms::UNDEFINED);
             if let Some(messages) = pending {
                 messages.push_back_node(message);
             } else {

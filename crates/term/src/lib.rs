@@ -7,6 +7,7 @@ mod bignum;
 mod bignum_div;
 mod bits;
 pub mod code_ix;
+pub mod dist_ext;
 use raw::copy;
 pub mod erl_bits;
 pub mod erl_code_staged;

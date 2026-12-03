@@ -177,15 +177,6 @@ pub struct Process {
     pub(crate) psd: std::sync::atomic::AtomicPtr<raw::ErtsPSD>,
     /// The erts process dictionary pointer is part of the hot process structure.
     pub(crate) dictionary: Option<ProcDict>,
-    /// Per-process sequential trace token; `None` is the no-token fast path.
-    pub(crate) seq_trace_token: Option<Box<crate::seq_trace::Token>>,
-    /// The token tuple that `SEQ_TRACE_TOKEN(p)` names on the young heap: a collection roots
-    /// it like erts' `setup_rootset`, so its words stay live. `NIL` when the token has no
-    /// heap copy.
-    pub(crate) seq_token_root: Term,
-    /// A spawned child whose first action is the spawn reply: the token update of
-    /// erl_process.c:12960-12965 happens when it first runs.
-    pub(crate) seq_trace_spawn_pending: bool,
     /// The arm Rust process_main's next native entry: its `c_p->i` until arm's process_main is
     /// generated. On x86 the one word is `c_p->i` itself (`heap.abi.i`), written by the yield
     /// sites and context_switch* as in erts.
@@ -694,9 +685,6 @@ impl Process {
             heap,
             psd: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             dictionary: None,
-            seq_trace_token: None,
-            seq_token_root: Term::NIL,
-            seq_trace_spawn_pending: false,
             gc_live: 0,
             gc_deferred: false,
             stats: ProcessStats::default(),
@@ -895,24 +883,12 @@ mod layout_report {
         eprintln!("  Process.heap {}", size_of_val(&process.heap));
         eprintln!("  Process.dictionary {}", size_of_val(&process.dictionary));
         eprintln!(
-            "  Process.seq_trace_token {}",
-            size_of_val(&process.seq_trace_token)
-        );
-        eprintln!(
-            "  Process.seq_token_root {}",
-            size_of_val(&process.seq_token_root)
-        );
-        eprintln!(
             "  Process.heap.abi.seq_trace_clock {}",
             size_of_val(&process.heap.abi.seq_trace_clock)
         );
         eprintln!(
             "  Process.heap.abi.seq_trace_lastcnt {}",
             size_of_val(&process.heap.abi.seq_trace_lastcnt)
-        );
-        eprintln!(
-            "  Process.seq_trace_spawn_pending {}",
-            size_of_val(&process.seq_trace_spawn_pending)
         );
         eprintln!("  Process.gc_live {}", size_of_val(&process.gc_live));
         eprintln!(

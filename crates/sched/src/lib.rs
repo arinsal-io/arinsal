@@ -57,7 +57,10 @@
 //!     ) {
 //!         esdp.with_ctx(c_p, |_, ctx| {
 //!             if let Some(event) = ctx.receive() {
-//!                 if let arinsal_sched::Payload::Message(value, from) = event.into_value().payload {
+//!                 let from = event.from();
+//!                 if event.is_message() {
+//!                     let (message, _) = event.split_message();
+//!                     let value = message.term.as_small().unwrap_or(0) as u64;
 //!                     if let Some(from) = Pid::from_term(from) {
 //!                         let _ = ctx.send(from, value);
 //!                     }
@@ -128,7 +131,7 @@ pub use msacc::{
 pub use ptab_slot::Progress;
 use run_queue::raw::port_ref;
 pub use sig_queue::{
-    MessageQueueList, NextField, OwnedSignal, RECV_MARKER_TYPE_PRIO_Q_CONT,
+    MessageQueueList, NextField, NodePtr, OwnedSignal, RECV_MARKER_TYPE_PRIO_Q_CONT,
     RECV_MARKER_TYPE_PRIO_Q_END, RECV_MARKER_TYPE_RECV, RECV_MARKER_TYPE_YIELD, RecvMarker,
     SavedNMSignals, SigCont, SigContRef, SigContToken, SignalQueue, YieldAdjMsgQ,
     YieldAdjMsgQOwner,
@@ -1002,9 +1005,9 @@ pub enum Signal<M: SignalMessage> {
     },
     /// Ask a process to copy terms from a retiring literal area.
     /// Boxed: the request is rare and would otherwise widen every queued event.
-    LiteralAreaCopy(Box<LiteralAreaCopyRequest<M>>),
+    LiteralAreaCopy(Box<LiteralAreaCopyRequest>),
     /// `ERTS_SIG_Q_OP_ADJ_MSGQ / ERTS_SIG_Q_TYPE_OFF_HEAP` and its yield markers.
-    MoveMsgqOffHeap(Option<YieldAdjMsgQOwner<Event<M>>>),
+    MoveMsgqOffHeap(Option<YieldAdjMsgQOwner>),
     /// Execute the process-signal blocking callback on the target process.
     ProcSigBlock(i64),
     /// Reply to a distributed `spawn_request`: the receiver creates the link, adjusts the
@@ -1014,7 +1017,9 @@ pub enum Signal<M: SignalMessage> {
     /// monitor-down signal of the spawn-pending monitor).
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:3247 (erts_proc_sig_send_dist_spawn_reply,
     // ERTS_SIG_Q_OP_DIST_SPAWN_REPLY), OTP-29.1.1.
-    DistSpawnReply(SharedPayload, Option<Box<M::SeqTraceToken>>),
+    /// The `Term` is `ERL_MESSAGE_TOKEN` of the signal: `NIL` or the token in the payload's
+    /// heap fragment.
+    DistSpawnReply(SharedPayload, arinsal_term::Term),
     /// A prepared NIF select message with `ErtsNifSelectSignalData` in its fragment.
     NifSelect,
     /// `ERTS_SIG_Q_OP_FLUSH`: a non-message marker the process inserts in its own outer
@@ -1068,15 +1073,19 @@ pub struct RpcRequest {
 mod process_info_raw;
 pub use process_info_raw::ProcessInfoRequest;
 
-/// The fields of [`Signal::LiteralAreaCopy`].
+/// The fields of [`Signal::LiteralAreaCopy`] (`ErtsCLAData`), kept after the words of the
+/// signal's combined heap fragment, which holds the request id.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (ErtsCLAData,
+// erts_proc_sig_send_cla_request), OTP-29.1.1.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct LiteralAreaCopyRequest<M: SignalMessage> {
+pub struct LiteralAreaCopyRequest {
     pub area_id: u64,
-    pub request: M,
+    /// `ErtsCLAData.request_id`, in the signal's heap fragment.
+    pub request_id: arinsal_term::Term,
     pub how: LiteralCopyHow,
     pub requester: Pid,
     /// `ErtsCLAData.yield`, allocated only after a normal signal-handler yield.
-    pub yield_data: Option<YieldAdjMsgQOwner<Event<M>>>,
+    pub yield_data: Option<YieldAdjMsgQOwner>,
 }
 
 /// Phase of a literal-area copy request.
@@ -1092,7 +1101,8 @@ pub enum LiteralCopyHow {
 
 /// Ordered contents of a process mailbox.
 pub enum Payload<M: SignalMessage> {
-    Message(M, arinsal_term::Term),
+    /// A message; its `ERL_MESSAGE_FROM` is word 4 of the node (`OwnedSignal::from`).
+    Message(M),
     Signal(Signal<M>),
 }
 
@@ -1105,22 +1115,18 @@ pub struct Event<M: SignalMessage> {
 }
 
 impl<M: SignalMessage> Payload<M> {
-    /// The tag word of the node that carries this value (`ERTS_PROC_SIG_MAKE_TAG`; a message
-    /// tag for a message or timer). A priority message or a message sent through an alias is
-    /// an `ERTS_SIG_Q_OP_ALTACT_MSG` signal (erl_proc_sig_queue.c, handle_altact_msg).
+    /// The tag word of the signal node that carries this value (`ERTS_PROC_SIG_MAKE_TAG`), or
+    /// `None` for a message, whose word 2 is its term (`ERL_MESSAGE_TERM`).
     // Port of erts/emulator/beam/erl_proc_sig_queue.h (ERTS_SIG_IS_MSG,
     // ERTS_SIG_Q_OP_*), OTP-29.1.1.
     #[inline]
-    pub fn tag(&self) -> usize {
-        use arinsal_term::message::sigtag::{self, *};
+    pub fn signal_tag(&self) -> Option<usize> {
+        use arinsal_term::message::sigtag;
         match self {
-            Self::Message(message, _) if message.is_altact_msg() => {
-                make_tag(OP_ALTACT_MSG, TYPE_UNDEFINED, 0)
-            }
-            Self::Message(..) => msg_tag(false),
+            Self::Message(..) => None,
             Self::Signal(signal) => {
                 let (op, ty) = signal.op_type();
-                sigtag::make_tag(op, ty, 0)
+                Some(sigtag::make_tag(op, ty, 0))
             }
         }
     }
@@ -1217,8 +1223,6 @@ pub trait SignalMessage: Send + 'static {
     type MonitorHalf: Send + 'static;
     /// `ErtsProcSysTask`: a system task, queued on `p->sys_task_qs` under `ERTS_PROC_LOCK_STATUS`.
     type SysTask: Send + 'static;
-    /// The token of `ErtsDistSeqTokenSpawnReplySigData`.
-    type SeqTraceToken: Send + 'static;
     /// `ErtsTracer`: the tracer a tracer reference (`ErtsTracerRef.tracer`) names.
     type Tracer: Clone + Send + Sync + 'static;
     /// The non-owning session pointer stored in `ErtsTracerRef.session`.
@@ -1233,13 +1237,11 @@ pub trait SignalMessage: Send + 'static {
     fn monitor_reference(half: &Self::MonitorHalf) -> u64;
     /// Take an owning reference while the stored pointer is protected by `tracee`.
     fn trace_session_owner(session: &Self::TraceSession) -> Option<Self::TraceSessionOwner>;
-    /// Set `ERL_MESSAGE_TOKEN(mp) = am_undefined` when deferring a tracer NIF message.
-    fn clear_trace_message_token(&mut self) {}
-    /// A priority message or a message sent through an alias: erts sends it as an
-    /// `ERTS_SIG_Q_OP_ALTACT_MSG` non-message signal (erl_proc_sig_queue.c, handle_altact_msg),
-    /// OTP-29.1.1.
-    fn is_altact_msg(&self) -> bool {
-        false
+    /// Move `data`, `m[0]` and `m[1]` out of the message for the words 1-3 of its message node
+    /// (erl_message.h ERL_MESSAGE_REF_FIELDS__). A message type that keeps everything in its
+    /// value gives `m[0] = []`.
+    fn take_message_words(&mut self) -> arinsal_term::message::MessageWords {
+        arinsal_term::message::MessageWords::immediate(arinsal_term::Term::NIL)
     }
     /// The queue node of a non-message signal sent by `from`. A signal may live in storage of
     /// its own, as erts queues a monitor's own node as the monitor signal
@@ -1295,28 +1297,39 @@ fn event_node<M: SignalMessage>(
     }
 }
 
-/// Give the message in `node` the tag its attributes (priority, alias) decide, after the sender
-/// set them on the allocated node.
-// Port of erts/emulator/beam/erl_message.c (erts_send_message: the message becomes an
-// ERTS_SIG_Q_OP_ALTACT_MSG signal when it is sent through an alias or with priority),
-// OTP-29.1.1.
-pub fn event_node_set_tag<M: SignalMessage>(node: &mut OwnedSignal<Event<M>>) {
-    let tag = node.payload.tag();
-    node.set_tag(tag);
-}
-
 /// The ordinary node of `payload`, with an inline heap fragment of `words`
-/// (`erts_alloc_message(sz, &hp)`).
+/// (`erts_alloc_message(sz, &hp)`): a message node with `data`, `m[0]` and `m[1]` in its
+/// words 1-3, or a signal node of its tag.
 pub fn plain_event_node_with_fragment<M: SignalMessage>(
     payload: Payload<M>,
     words: usize,
 ) -> OwnedSignal<Event<M>> {
-    OwnedSignal::with_heap_fragment(payload.tag(), Event { payload }, words)
+    match payload.signal_tag() {
+        Some(tag) => OwnedSignal::with_heap_fragment(tag, Event { payload }, words),
+        None => {
+            let Payload::Message(mut message) = payload else {
+                unreachable!("only a message has no signal tag")
+            };
+            // The message node has no value: `data`, `m[0]` and `m[1]` are all of it
+            // (erl_message.h ERL_MESSAGE_REF_FIELDS__).
+            OwnedSignal::new_message(message.take_message_words(), words)
+        }
+    }
+}
+
+/// The signal node of tag `tag` whose value is `payload`, with an inline heap fragment of
+/// `words`: a message-carrying signal keeps the message as its signal data.
+pub fn signal_event_node_with_fragment<M: SignalMessage>(
+    tag: usize,
+    payload: Payload<M>,
+    words: usize,
+) -> OwnedSignal<Event<M>> {
+    OwnedSignal::with_heap_fragment(tag, Event { payload }, words)
 }
 
 /// The ordinary (allocated, value-carrying) node of `payload`.
 pub fn plain_event_node<M: SignalMessage>(payload: Payload<M>) -> OwnedSignal<Event<M>> {
-    OwnedSignal::new(payload.tag(), Event { payload })
+    plain_event_node_with_fragment(payload, 0)
 }
 
 /// Allocate a message with its `ERL_MESSAGE_FROM` reference.
@@ -1324,17 +1337,9 @@ pub fn plain_message_node<M: SignalMessage>(
     from: arinsal_term::Term,
     message: M,
 ) -> OwnedSignal<Event<M>> {
-    plain_event_node(Payload::Message(message, from))
-}
-
-impl<M: SignalMessage> Event<M> {
-    /// `ERL_MESSAGE_FROM` of a message.
-    pub fn message_from(&self) -> arinsal_term::Term {
-        match &self.payload {
-            Payload::Message(_, from) => *from,
-            Payload::Signal(_) => unreachable!("a message node"),
-        }
-    }
+    let mut node = plain_event_node(Payload::Message(message));
+    node.set_from(from);
+    node
 }
 
 /// Zero-content monitor data for scheduler tests and marker message types.
@@ -1350,7 +1355,6 @@ impl arinsal_alloc::typed::FixAllocRefCount for EmptyMonitorData {
 }
 
 impl SignalMessage for () {
-    type SeqTraceToken = ();
     type MonitorData = EmptyMonitorData;
     type Tracer = ();
     type TraceSession = std::sync::Arc<dyn std::any::Any + Send + Sync>;
@@ -1367,7 +1371,10 @@ impl SignalMessage for () {
     }
 }
 impl SignalMessage for u32 {
-    type SeqTraceToken = ();
+    /// The number is the message term, a small integer in `m[0]`.
+    fn take_message_words(&mut self) -> arinsal_term::message::MessageWords {
+        arinsal_term::message::MessageWords::immediate(arinsal_term::Term::make_small(*self as i64))
+    }
     type MonitorData = EmptyMonitorData;
     type Tracer = ();
     type TraceSession = std::sync::Arc<dyn std::any::Any + Send + Sync>;
@@ -1384,7 +1391,10 @@ impl SignalMessage for u32 {
     }
 }
 impl SignalMessage for u64 {
-    type SeqTraceToken = ();
+    /// The number is the message term, a small integer in `m[0]`.
+    fn take_message_words(&mut self) -> arinsal_term::message::MessageWords {
+        arinsal_term::message::MessageWords::immediate(arinsal_term::Term::make_small(*self as i64))
+    }
     type MonitorData = EmptyMonitorData;
     type Tracer = ();
     type TraceSession = std::sync::Arc<dyn std::any::Any + Send + Sync>;
@@ -1401,7 +1411,10 @@ impl SignalMessage for u64 {
     }
 }
 impl SignalMessage for usize {
-    type SeqTraceToken = ();
+    /// The number is the message term, a small integer in `m[0]`.
+    fn take_message_words(&mut self) -> arinsal_term::message::MessageWords {
+        arinsal_term::message::MessageWords::immediate(arinsal_term::Term::make_small(*self as i64))
+    }
     type MonitorData = EmptyMonitorData;
     type Tracer = ();
     type TraceSession = std::sync::Arc<dyn std::any::Any + Send + Sync>;
@@ -1422,7 +1435,13 @@ impl SignalMessage for usize {
 // timer timeouts, versus non-message signals), OTP-29.1.1.
 impl<M: SignalMessage> InSignal for Event<M> {
     fn tag(&self) -> usize {
-        self.payload.tag()
+        self.payload
+            .signal_tag()
+            .unwrap_or(arinsal_term::Term::NIL.word() as usize)
+    }
+
+    fn into_node(self) -> OwnedSignal<Self> {
+        plain_event_node(self.payload)
     }
 }
 
@@ -2484,7 +2503,7 @@ impl<M: SignalMessage> SignalProbe<M> {
         into: &mut MessageQueueList<Event<M>>,
     ) -> usize {
         let (count, fetched) = self.input().take_all_if(
-            |event| matches!(&event.payload, Payload::Message(message, _) if accept(message)),
+            |event| matches!(&event.payload, Payload::Message(message) if accept(message)),
             |queue| into.append(queue),
         );
         if let Some(args) = fetched.later_op {
@@ -6428,7 +6447,7 @@ impl<T: Task> Inner<T> {
     ) -> Result<(), Error> {
         // erl_message.c:536 (`sender == receiver`): the sender's id is the receiver's.
         let to = process.id();
-        debug_assert_eq!(from, signal.message_from());
+        debug_assert_eq!(from, signal.from());
         if from.word() == to {
             process.set_maybe_self_sigs();
         }
@@ -6488,7 +6507,7 @@ impl<T: Task> Inner<T> {
         let mut signal = Some(signal);
         let queue = |process: &ProcRef<T>| {
             let signal = signal.take().expect("message is queued once");
-            self.erts_queue_proc_message(process, signal.message_from(), signal, local)
+            self.erts_queue_proc_message(process, signal.from(), signal, local)
         };
         let queued = if managed {
             self.table.with_live_managed(to, queue)
@@ -6517,7 +6536,7 @@ impl<T: Task> Inner<T> {
         if process
             .input
             .push_block_routed(&self.progress_domain, events, |event| {
-                signal_buffer_slot(event.message_from())
+                signal_buffer_slot(event.from())
             })
             .is_err()
         {
@@ -7840,7 +7859,7 @@ impl<T: Task> Process<T> {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_receive_helper),
     // OTP-29.1.1.
     pub fn receive(&self, esdp: &ErtsSchedulerData<T>) -> Option<OwnedSignal<Event<T::Message>>> {
-        let (signal, fetched) = self.input.fetch_first_if(|_| true);
+        let (signal, fetched) = self.input.fetch_first();
         if let Some(args) = fetched.later_op {
             esdp.schedule_later_op_args(args);
         }
@@ -8579,7 +8598,7 @@ pub fn erts_reset_seq_trace<T: Task>(
     esdp: &ErtsSchedulerData<T>,
     mut reset: impl FnMut(&mut T),
     mut clear_private: impl FnMut(&mut T),
-    mut clear_token: impl FnMut(&mut Event<T::Message>),
+    mut clear_token: impl FnMut(std::ptr::NonNull<arinsal_term::message::SignalNode<Event<T::Message>>>),
 ) {
     let c_p = current_main_holder(esdp);
     unlock_current_main(c_p.as_ref());
@@ -8990,7 +9009,7 @@ pub fn erts_queue_message<T: Task>(
     message: OwnedSignal<Event<T::Message>>,
 ) -> Result<(), Error> {
     esdp.run_queue
-        .erts_queue_proc_message(receiver, message.message_from(), message, None)
+        .erts_queue_proc_message(receiver, message.from(), message, None)
 }
 
 /// Queue a system message on a process already retained by the auxiliary request.
@@ -9018,7 +9037,7 @@ pub fn erts_queue_proc_message<T: Task>(
     message: OwnedSignal<Event<T::Message>>,
 ) -> Result<(), Error> {
     esdp.run_queue
-        .erts_queue_proc_message(process, message.message_from(), message, esdp.local())
+        .erts_queue_proc_message(process, message.from(), message, esdp.local())
 }
 
 /// Attempt `ERTS_PROC_LOCK_MAIN` on a retained process and read its state under the lock.
@@ -10045,7 +10064,7 @@ impl<T: Task> Scheduler<T> {
         message: OwnedSignal<Event<T::Message>>,
     ) -> Result<(), Error> {
         self.inner
-            .erts_queue_proc_message(receiver, message.message_from(), message, None)
+            .erts_queue_proc_message(receiver, message.from(), message, None)
     }
 
     /// Queue a prepared NIF select message as `OP_NIF_SELECT`. A dead recipient
@@ -10998,9 +11017,8 @@ impl<T: Task> Scheduler<T> {
 mod in_signal_tests {
     use super::*;
 
-    struct Envelope(bool);
+    struct Envelope;
     impl SignalMessage for Envelope {
-        type SeqTraceToken = ();
         type MonitorData = EmptyMonitorData;
         type Tracer = ();
         type TraceSession = Arc<dyn std::any::Any + Send + Sync>;
@@ -11015,26 +11033,22 @@ mod in_signal_tests {
         fn trace_session_owner(session: &Self::TraceSession) -> Option<Self::TraceSessionOwner> {
             Some(Arc::clone(session))
         }
-
-        fn is_altact_msg(&self) -> bool {
-            self.0
-        }
     }
 
     #[test]
-    fn priority_message_sets_nmsg_sig_in_q() {
+    fn non_message_signal_sets_sig_in_q() {
         arinsal_alloc::typed::configure(1, 0).unwrap();
         let mut input: Incoming<Event<Envelope>> = Incoming::default();
         input.init_queue();
         input.push(Event {
-            payload: Payload::Message(Envelope(false), arinsal_term::Term::NIL),
+            payload: Payload::Message(Envelope),
         });
         assert_eq!(
             input.state().load(Ordering::SeqCst) & psflg::SIG_IN_Q,
             psflg::MSG_SIG_IN_Q
         );
         input.push(Event {
-            payload: Payload::Message(Envelope(true), arinsal_term::Term::NIL),
+            payload: Payload::Signal(Signal::Flush),
         });
         assert_eq!(
             input.state().load(Ordering::SeqCst) & psflg::SIG_IN_Q,
@@ -11073,7 +11087,9 @@ mod spawn_request_tests {
             esdp.with_ctx(c_p, |c_p, ctx| {
                 let this = c_p.task();
                 while let Some(event) = ctx.receive() {
-                    if matches!(event.into_value().payload, Payload::Signal(Signal::Link)) {
+                    if !event.is_message()
+                        && matches!(event.into_value().payload, Payload::Signal(Signal::Link))
+                    {
                         this.0.fetch_add(1, Ordering::Relaxed);
                     }
                 }

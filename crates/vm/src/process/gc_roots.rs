@@ -127,7 +127,7 @@ impl Process {
             && self.heap.abi.sig_qs.recv_mrk_blk.is_null()
             && self.dictionary.is_none()
             && self.heap.abi.group_leader.is_immed()
-            && !self.seq_token_root.is_pointer()
+            && !self.heap.abi.seq_trace_token.is_pointer()
             // `fvalue` and `ftrace` are roots (erl_gc.c:2678-2690); a BIF that failed before
             // `erts_gc_after_bif_call_lhf` collects keeps its exception there.
             && !matches!(self.heap.abi.exc.fvalue & 3, 1 | 2)
@@ -280,7 +280,12 @@ impl Process {
         if let Some(state) = self.persistent_get_all.as_mut() {
             roots.push_term(&mut state.result);
         }
-        roots.push_term(&mut self.seq_token_root);
+        // Port of erts/emulator/beam/erl_gc.c (setup_rootset: `&p->seq_trace_token`),
+        // OTP-29.1.1.
+        let mut seq_trace_token = self.heap.abi.seq_trace_token;
+        if seq_trace_token.is_pointer() {
+            roots.push_term(&mut seq_trace_token);
+        }
         let mut group_leader = self.heap.abi.group_leader;
         if !group_leader.is_immed() {
             // Port of erts/emulator/beam/erl_gc.c:2661 (setup_rootset), OTP-29.1.1.
@@ -306,6 +311,7 @@ impl Process {
         };
         drop((roots, extra_rootset));
         self.heap.abi.group_leader = group_leader;
+        self.heap.abi.seq_trace_token = seq_trace_token;
         if exc_rooted[0] {
             self.heap.abi.exc.fvalue = exc_roots[0].tagged_word();
         }

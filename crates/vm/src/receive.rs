@@ -3,7 +3,7 @@
 //! save pointer operations of the message queue.
 
 use crate::proc_create::raw::ErtsPSD;
-use crate::process::{Message, MessageNode, MessageNodePtr, MessageQueue, SaveField, queued_term};
+use crate::process::{Message, MessageNode, MessageNodePtr, MessageQueue, SaveField};
 use crate::{Process, VmError};
 use arinsal_sched::{
     Event, RECV_MARKER_TYPE_PRIO_Q_CONT, RECV_MARKER_TYPE_PRIO_Q_END, RECV_MARKER_TYPE_RECV,
@@ -21,7 +21,7 @@ pub(crate) mod raw;
 const MARKER_SLOTS: usize = 8;
 const MARKER_PASS_MAX: i8 = 4;
 
-type Marker = RecvMarker<Event<Message>>;
+type Marker = RecvMarker;
 
 /// Decode the small or bignum integer held in `ErtsRecvMarkerBlock.ref`.
 // Port of erts/emulator/beam/erl_proc_sig_queue.h (erts_msgq_eq_recv_mark_id__), OTP-29.1.1.
@@ -482,7 +482,7 @@ impl Process {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:9300
     // (insert_prepared_prio_msg_attached), OTP-29.1.1.
     pub(crate) fn insert_prio_message(&mut self, node: MessageNode) -> (SaveField, Term, i32) {
-        let message = queued_term(&node);
+        let message = node.message_words().term;
         let mut cnt = 1;
         let empty_prio_q = *self.inbox.flags_mut() & FS_PRIO_MQ_END_MARK == 0;
         let slot = &mut self.heap.abi.sig_qs.recv_mrk_blk;
@@ -721,7 +721,7 @@ impl Process {
         marker.in_prioq = 0;
         if !cont {
             marker.in_msgq = 1;
-            self.inbox.entries.push_back(marker.signal());
+            self.inbox.entries.push_back_marker(marker.signal());
             if !setting && self.inbox.entries.save_field() == marker.prev_next() {
                 // A marker that just entered the message queue through the middle queue.
                 marker.pass += 1;
@@ -731,7 +731,7 @@ impl Process {
         } else {
             marker.in_msgq = 0;
             let signal = marker.signal();
-            self.sig_cont_mut().push_back_node(signal);
+            self.sig_cont_mut().push_back_marker(signal);
         }
     }
 
@@ -1064,7 +1064,7 @@ pub extern "C" fn erts_msgq_set_save_next(header: *mut arinsal_beamasm::ProcessH
 
 #[cfg(test)]
 mod tests {
-    use super::{MARKER_SLOTS, Message, Process, Term, queued_term};
+    use super::{MARKER_SLOTS, Message, Process, Term};
 
     #[test]
     fn marker_block_is_allocated_only_for_a_nonempty_mailbox() {
@@ -1149,9 +1149,15 @@ mod tests {
             &mut process.heap.abi.sig_qs.recv_mrk_blk,
             super::PrioItemType::Link,
         );
-        similar_asserts::assert_eq!(process.inbox.entries.peek().map(queued_term), Some(exit));
+        similar_asserts::assert_eq!(
+            process.inbox.entries.peek().map(|message| message.term),
+            Some(exit)
+        );
         process.remove_message();
-        similar_asserts::assert_eq!(process.inbox.entries.peek().map(queued_term), Some(first));
+        similar_asserts::assert_eq!(
+            process.inbox.entries.peek().map(|message| message.term),
+            Some(first)
+        );
         process.remove_message();
         assert!(process.inbox.entries.peek().is_none());
     }
@@ -1182,9 +1188,15 @@ mod tests {
             &mut process.heap.abi.sig_qs.recv_mrk_blk,
             super::PrioItemType::Link,
         );
-        similar_asserts::assert_eq!(process.inbox.entries.peek().map(queued_term), Some(exit));
+        similar_asserts::assert_eq!(
+            process.inbox.entries.peek().map(|message| message.term),
+            Some(exit)
+        );
         process.remove_message();
-        similar_asserts::assert_eq!(process.inbox.entries.peek().map(queued_term), Some(first));
+        similar_asserts::assert_eq!(
+            process.inbox.entries.peek().map(|message| message.term),
+            Some(first)
+        );
         process.remove_message();
         assert!(process.inbox.entries.peek().is_none());
     }

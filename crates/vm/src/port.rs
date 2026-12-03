@@ -452,7 +452,7 @@ impl PortTable {
     }
 
     /// Live ports in table order (`erts_ptab_processes` scan order).
-    fn for_each(&self, mut f: impl FnMut(&PortHandle)) {
+    pub(crate) fn for_each(&self, mut f: impl FnMut(&PortHandle)) {
         let Some(progress) = self.progress.get() else {
             return;
         };
@@ -1144,6 +1144,8 @@ struct PortOptions {
     rw: u8,
     parallelism: bool,
     limits: BusyLimits,
+    port_watermarks_set: bool,
+    msgq_watermarks_set: bool,
 }
 fn options(t: Term) -> Option<PortOptions> {
     let mut opts = PortOptions {
@@ -1168,6 +1170,8 @@ fn options(t: Term) -> Option<PortOptions> {
             msgq_high: DEFAULT_HIGH,
             msgq_enabled: true,
         },
+        port_watermarks_set: false,
+        msgq_watermarks_set: false,
     };
     for item in list(t)? {
         if item == Term::atom(arinsal_term::atoms::BINARY) {
@@ -1284,10 +1288,12 @@ fn options(t: Term) -> Option<PortOptions> {
                     (low, high, true)
                 };
                 if port_limit {
+                    opts.port_watermarks_set = true;
                     opts.limits.port_low = low;
                     opts.limits.port_high = high;
                     opts.limits.port_enabled = enabled;
                 } else {
+                    opts.msgq_watermarks_set = true;
                     opts.limits.msgq_low = low;
                     opts.limits.msgq_high = high;
                     opts.limits.msgq_enabled = enabled;
@@ -1498,6 +1504,8 @@ pub(crate) fn start(
         rw,
         parallelism,
         limits,
+        port_watermarks_set,
+        msgq_watermarks_set,
         ..
     } = parsed_opts;
     if let [kind, cmd] = spec.as_slice()
@@ -1515,51 +1523,40 @@ pub(crate) fn start(
         // Port of erts/emulator/beam/io.c:579-620 (erts_open_driver): the first word of
         // the command names the driver; `spawn` falls back to the spawn driver.
         let first = name.split(' ').next().unwrap_or_default();
-        match crate::ddll::find_driver(first) {
-            Some(crate::ddll::Found::Static) => {
-                let line = framing.and_then(|(mode, n)| (mode == 1).then_some(n));
-                return start_driver(
-                    process,
-                    ctx,
-                    name,
+        let list = arinsal_drv::io::driver_list_read();
+        if let Some(driver) = list.find_driver(first) {
+            let no_busy_msgq = driver.flags() & ERL_DRV_FLAG_NO_BUSY_MSGQ != 0;
+            if want_status
+                || port_watermarks_set
+                || (msgq_watermarks_set && no_busy_msgq && limits.msgq_enabled)
+            {
+                return Err(badarg());
+            }
+            if let Some(handle) = driver.handle() {
+                handle.increment_port_count();
+                handle.reference();
+            }
+            drop(list);
+            if Arc::ptr_eq(&driver, &arinsal_drv::Driver::ram_file_entry()) {
+                return start_ram_file(process, ctx, name, binary);
+            }
+            return start_dyn_driver(
+                process,
+                ctx,
+                driver,
+                name,
+                DriverIoFlags {
+                    msgq: (limits.msgq_enabled && !no_busy_msgq)
+                        .then_some((limits.msgq_low, limits.msgq_high)),
                     binary,
-                    DriverIoFlags {
-                        msgq: limits
-                            .msgq_enabled
-                            .then_some((limits.msgq_low, limits.msgq_high)),
-                        binary,
-                        eof: want_eof,
-                        line,
-                        parallelism,
-                    },
-                );
-            }
-            None if *kind == Term::atom(arinsal_term::atoms::SPAWN_DRIVER) => return Err(badarg()),
-            Some(found) => {
-                if let Some((handle_id, driver)) = found.into_loaded() {
-                    if want_status {
-                        return Err(badarg());
-                    }
-                    let line = framing.and_then(|(mode, n)| (mode == 1).then_some(n));
-                    return start_dyn_driver(
-                        process,
-                        ctx,
-                        handle_id,
-                        driver,
-                        name,
-                        DriverIoFlags {
-                            msgq: limits
-                                .msgq_enabled
-                                .then_some((limits.msgq_low, limits.msgq_high)),
-                            binary,
-                            eof: want_eof,
-                            line,
-                            parallelism,
-                        },
-                    );
-                }
-            }
-            None => {}
+                    eof: want_eof,
+                    line: framing.and_then(|(mode, n)| (mode == 1).then_some(n)),
+                    parallelism,
+                },
+            );
+        }
+        if *kind == Term::atom(arinsal_term::atoms::SPAWN_DRIVER) {
+            return Err(badarg());
         }
     }
     let (name, executable, child_program, child_args) = match spec.as_slice() {
@@ -1673,7 +1670,6 @@ pub(crate) fn start(
         process,
         ctx,
         reservation,
-        None,
         crate::spawn_drv::driver(),
         name,
         DriverIoFlags {
@@ -1689,33 +1685,13 @@ pub(crate) fn start(
     )
 }
 
-// Port of erts/emulator/drivers/common/inet_drv.c:1361 (tcp_inet driver entry), OTP-29.1.1.
-// `tcp_inet6` is the same driver; OPEN carries the address family.
-// g_inet_udp: `udp_inet` is the only datagram driver erts registers.
-// `udp_inet6` and `sctp_inet` are absent, so `open_port` stays `badarg`
-// and `prim_inet` maps that onto `{error, eprotonosupport}`.
-fn start_driver(
+// Port of erts/emulator/drivers/common/ram_file_drv.c (ram_file_start), OTP-29.1.1.
+fn start_ram_file(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     name: String,
-    _binary: bool,
-    io: DriverIoFlags,
+    binary: bool,
 ) -> Result<Term, VmError> {
-    let udp = name == "udp_inet";
-    let ram_file = name == "ram_file_drv";
-    if name != "tcp_inet" && name != "tcp_inet6" && !udp && !ram_file {
-        return Err(badarg());
-    }
-    if !ram_file {
-        // Port of erts/emulator/beam/io.c:542 (erts_open_driver) for the linked-in
-        // tcp_inet and udp_inet drivers: ports on the generic port machinery.
-        let driver = if udp {
-            crate::inet_udp::driver()
-        } else {
-            crate::inet_drv::driver()
-        };
-        return start_dyn_driver(process, ctx, None, driver, name, io);
-    }
     let runtime = process.runtime;
     let scheduler = runtime.scheduler_arc()?;
     let reservation = reserve_port_id(runtime)?;
@@ -1725,7 +1701,7 @@ fn start_driver(
     link_opener(process, port_id);
     crate::trace::port_opened(runtime, port_id);
     reservation.commit();
-    handle.set_ram_file_data(crate::ram_file_drv::start(_binary));
+    handle.set_ram_file_data(crate::ram_file_drv::start(binary));
     Ok(port_id)
 }
 
@@ -1750,14 +1726,17 @@ const ERL_DRV_FLAG_USE_PORT_LOCKING: i32 = 1 << 0;
 fn start_dyn_driver(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
-    handle_id: Option<u64>,
     driver: Arc<arinsal_drv::Driver>,
     name: String,
     io: DriverIoFlags,
 ) -> Result<Term, VmError> {
     let runtime = process.runtime;
-    let reservation = reserve_port_id(runtime)?;
-    open_driver_port(process, ctx, reservation, handle_id, driver, name, io, None)
+    let scheduler = runtime.scheduler()?;
+    let reservation = reserve_port_id(runtime).inspect_err(|_| {
+        crate::ddll::port_closed(&driver);
+        crate::ddll::port_freed(scheduler, &driver);
+    })?;
+    open_driver_port(process, ctx, reservation, driver, name, io, None)
 }
 
 /// Port of erts/emulator/beam/io.c:542 (erts_open_driver) once the port id is taken;
@@ -1820,7 +1799,6 @@ fn open_driver_port(
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     reservation: PortIdReservation<'_>,
-    handle_id: Option<u64>,
     driver: Arc<arinsal_drv::Driver>,
     name: String,
     io: DriverIoFlags,
@@ -1838,17 +1816,18 @@ fn open_driver_port(
         Arc::clone(scheduler),
         runtime,
         Some((Arc::clone(&driver), runtime)),
-    )?;
+    )
+    .inspect_err(|_| {
+        crate::ddll::port_closed(&driver);
+        crate::ddll::port_freed(scheduler, &driver);
+    })?;
     let drv_port = handle.drv_port().expect("driver state embedded");
     drv_port.init_run_queue(scheduler.current_run_queue());
-    if let Some(handle_id) = handle_id {
-        crate::ddll::port_opened(handle_id, &drv_port);
-    }
     // Port of io.c:318 and io.c:683: drivers without ERL_DRV_FLAG_NO_BUSY_MSGQ have a busy
     // port_id message queue; open_port limits are set before `start`.
     if let Some((low, high)) = io.msgq {
         drv_port.set_msgq_limits(low, high);
-    } else if driver.flags() & ERL_DRV_FLAG_NO_BUSY_MSGQ != 0 {
+    } else {
         drv_port.set_msgq_limits(
             arinsal_drv::BUSY_MSGQ_DISABLED,
             arinsal_drv::BUSY_MSGQ_DISABLED,
@@ -1858,44 +1837,41 @@ fn open_driver_port(
     if driver.is_native() {
         if let Some(start) = &sys {
             start.attach(&handle, &drv_port);
-        } else if driver.name() == "udp_inet" {
+        } else if driver.name_bytes() == b"udp_inet" {
             crate::inet_udp::attach(&handle, &drv_port);
         } else {
             crate::inet_drv::attach(runtime, &handle, &drv_port);
         }
-    }
-    runtime.ports.insert(Arc::clone(&handle));
-    crate::trace::port_opened(runtime, port_id);
-    reservation.commit();
-    // Port of erts/emulator/beam/io.c:673-680 (erts_open_driver): the open trace and its
-    // driver-name atom put happen after port_id creation and before the driver's start callback.
-    if crate::trace::port_trace_enabled(runtime, port_id, crate::trace::PORTS)
-        && let Some(caller) = ctx.pid().to_term()
-    {
-        crate::trace::emit_port_event(
-            runtime,
-            port_id,
-            crate::trace::PORTS,
-            "open",
-            &[
-                caller,
-                global_atoms()
-                    .put(name.as_bytes(), arinsal_term::AtomEncoding::Latin1, true)
-                    .map_or(Term::NIL, Term::atom),
-            ],
-        );
     }
     // Port of erts/emulator/beam/io.c (erts_open_driver, create_port): the port is created
     // locked, and erts_internal_open_port_2 releases it only after the opener is linked,
     // `async_open_port` is set and the opener's save pointer is at the end of its queue. No
     // port task runs in between, so the init-ack reply is never queued behind the save pointer.
     drv_port.serialized(|| {
+        runtime.ports.insert(Arc::clone(&handle));
+        crate::trace::port_opened(runtime, port_id);
+        reservation.commit();
+        // Port of io.c (erts_open_driver): the open trace follows publication and precedes start.
+        if crate::trace::port_trace_enabled(runtime, port_id, crate::trace::PORTS)
+            && let Some(caller) = ctx.pid().to_term()
+        {
+            crate::trace::emit_port_event(
+                runtime,
+                port_id,
+                crate::trace::PORTS,
+                "open",
+                &[
+                    caller,
+                    global_atoms()
+                        .put(name.as_bytes(), arinsal_term::AtomEncoding::Latin1, true)
+                        .map_or(Term::NIL, Term::atom),
+                ],
+            );
+        }
         let caller = packed_pid(ctx.pid());
         if let Err(error) = drv_port.start(&name, caller) {
             drv_port.cleanup_failed_start();
-            if handle_id.is_some() {
-                crate::ddll::port_closed(&driver);
-            }
+            crate::ddll::port_closed(&driver);
             release_port_name(runtime, &handle);
             kill_port(&handle);
             // Port of erts/emulator/beam/erl_bif_port.c:69-89 (open_port error atoms).
@@ -2376,7 +2352,22 @@ impl arinsal_drv::PortHost for DrvHost {
         if !scheduler.lookup(owner) {
             return None;
         }
-        let reservation = reserve_port_id(runtime).ok()?;
+        let driver = Arc::clone(creator.driver());
+        let list = arinsal_drv::io::driver_list_read();
+        if !list.driver_ok(&driver) {
+            return None;
+        }
+        if let Some(handle) = driver.handle() {
+            handle.increment_port_count();
+            handle.reference_referenced();
+        }
+        drop(list);
+        let reservation = reserve_port_id(runtime)
+            .inspect_err(|_| {
+                crate::ddll::port_closed(&driver);
+                crate::ddll::port_freed(scheduler, &driver);
+            })
+            .ok()?;
         let port_id = reservation.id();
         let handle = make_driver_handle(
             port_id,
@@ -2385,21 +2376,32 @@ impl arinsal_drv::PortHost for DrvHost {
             false,
             Arc::clone(scheduler),
             runtime,
-            Some((Arc::clone(creator.driver()), runtime)),
+            Some((Arc::clone(&driver), runtime)),
         )
+        .inspect_err(|_| {
+            crate::ddll::port_closed(&driver);
+            crate::ddll::port_freed(scheduler, &driver);
+        })
         .ok()?;
-        let driver = Arc::clone(creator.driver());
         let drv_port = handle.drv_port().expect("driver state embedded");
-        drv_port.init_run_queue(scheduler.current_run_queue());
-        drv_port.adopt(drv_data);
-        crate::ddll::port_opened_for(&driver, &drv_port);
-        runtime.ports.insert(handle);
-        // The owner holds its half of the link to the new port (`erts_port_link` of the
-        // creator's owner): inserted when the signal is handled.
-        let _ = scheduler.signal(owner, owner, arinsal_sched::Signal::PortLink(port_id));
-        crate::trace::port_opened(runtime, port_id);
-        reservation.commit();
-        Some(drv_port)
+        drv_port.serialized(|| {
+            drv_port.init_run_queue(scheduler.current_run_queue());
+            drv_port.adopt(drv_data);
+            runtime.ports.insert(Arc::clone(&handle));
+            reservation.commit();
+            // io.c (driver_create_port): a failed link still releases the port's
+            // driver reference through the normal erts_port_free path.
+            if scheduler
+                .signal(owner, owner, arinsal_sched::Signal::PortLink(port_id))
+                .is_err()
+            {
+                crate::ddll::port_closed(&driver);
+                kill_port(&handle);
+                return None;
+            }
+            crate::trace::port_opened(runtime, port_id);
+            Some(drv_port.clone())
+        })
     }
 }
 
@@ -2463,19 +2465,16 @@ impl arinsal_drv::SystemHooks for VmHooks {
             .expect("driver system information follows runtime initialization");
         crate::natives::sys::schedulers_total(runtime)
     }
-
-    fn add_driver(&self, driver: Arc<arinsal_drv::Driver>) {
-        crate::ddll::add_linked(driver);
-    }
-
-    fn remove_driver(&self, entry: usize) -> i32 {
-        crate::ddll::remove_linked(entry)
-    }
 }
 
 /// Initialize the fd table used by `driver_select` and `enif_select`.
 // Port of erl_init.c (erl_start -> erts_init_check_io), OTP-29.1.1.
 pub(crate) fn erts_init_io() {
+    arinsal_drv::io::init_static_drivers([
+        crate::inet_drv::driver(),
+        crate::inet_udp::driver(),
+        arinsal_drv::Driver::ram_file_entry(),
+    ]);
     arinsal_drv::check_io::erts_init_check_io(
         arinsal_args::active_emulator_flags()
             .scheduler_polling
@@ -2605,7 +2604,7 @@ fn notify_links_monitors(
             continue;
         }
         let linked = Pid::from_internal(link.view().other());
-        let node = Message::link_exit_signal(id, id, reason, None, None);
+        let node = Message::link_exit_signal(id, id, reason, None, Term::NIL);
         scheduler.proc_queue_signal(id, linked, node);
         drop(link);
     }
@@ -2822,7 +2821,6 @@ fn start_fd(
         process,
         ctx,
         reservation,
-        None,
         crate::spawn_drv::fd_driver(),
         format!("{input_fd}/{output_fd}"),
         DriverIoFlags {

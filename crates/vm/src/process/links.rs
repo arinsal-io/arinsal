@@ -117,7 +117,10 @@ impl Process {
         let priority = origin.prio_ml();
         let tagged = origin.flags() & crate::monitor_link::node_flag::TAG != 0;
         self.inbox.entries.with_signal_at(next, |event, _| {
-            queued_mut(event).term = data.message;
+            let message = prepared_mut(event);
+            message.term = data.message;
+            // erl_proc_sig_queue.c (convert_prepared_down_message): token `am_undefined`.
+            message.token = Term::atom(arinsal_term::atoms::UNDEFINED);
         });
         let (field, cnt) = self.convert_prepared_exit_signal(next, signal, priority, traced);
         Self::erts_proc_notify_new_message(&self.heap.abi.state);
@@ -130,7 +133,7 @@ impl Process {
                 .take_down_tag();
             // Port of erl_proc_sig_queue.c:6414-6426, OTP-29.1.1. Priority receive
             // markers and tracing inspect the original DOWN tuple before this store.
-            self.inbox.entries.with_signal_at(field, |_, fragment| {
+            self.inbox.entries.with_message_at(field, |_, fragment| {
                 let mut fragment = fragment.expect("prepared DOWN fragment");
                 if let Some(buffer) = buffer {
                     fragment.attach_message_buffer(buffer);
@@ -295,7 +298,7 @@ impl Process {
                         .expect("combined DOWN message")
                         .attach_message_buffer(buffer);
                 } else {
-                    let message = super::queued_mut(&mut node);
+                    let message = node.message_words_mut();
                     let fragment = message.take_heap_frag().expect("DOWN message fragment");
                     buffer.fragment_mut().attach_message_buffer(fragment);
                     message.data = Some(super::MessageData::heap_frag(buffer));

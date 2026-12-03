@@ -85,7 +85,7 @@ pub unsafe fn cleanup_inline_message_fragment(header: NonNull<HeapFragment>) {
 // Port of erts/emulator/beam/erl_message.h (ERL_MESSAGE_REF_FIELDS__), OTP-29.1.1.
 #[repr(C)]
 pub struct ErtsMessageRef {
-    next: *mut ErtsMessageRef,
+    next: Option<NonNull<ErtsMessageRef>>,
     data: *mut HeapFragment,
     m: [Term; 3],
 }
@@ -109,6 +109,82 @@ impl ErtsMessageRef {
     pub const DATA_OFFSET: usize = std::mem::offset_of!(Self, data);
     /// `ErtsMessage.hfrag`, present only for a combined message allocation.
     pub const HFRAG_OFFSET: usize = std::mem::offset_of!(ErtsMessage, hfrag);
+}
+
+/// The queue words of a linked `ErtsMessage *`: `next`, the `specific`/`data` overlay, the
+/// `tag`/`m[0]` overlay, and `ErtsNonMsgSignal.mlenoffs`/`m[1]` of a non-message signal. The
+/// signal queues link and walk nodes through these words only; what follows them is read by
+/// the handler of the node's tag.
+///
+/// Contract of every accessor: `node` is a live node of a queue or an owned handle, and a
+/// writer has exclusive use of the word it writes.
+// Port of erts/emulator/beam/erl_message.h (ERL_MESSAGE_REF_FIELDS__) and
+// erl_proc_sig_queue.h (ErtsSignalCommon, ErtsNonMsgSignal), OTP-29.1.1.
+impl ErtsMessageRef {
+    /// `&sig->next`: `next` is the first word of every node.
+    #[inline(always)]
+    pub fn next_field(node: NonNull<Self>) -> *mut Option<NonNull<Self>> {
+        node.as_ptr().cast()
+    }
+
+    /// `ErtsSignalCommon.tag` (`ERL_MESSAGE_TERM` of a message).
+    #[inline(always)]
+    pub fn tag(node: NonNull<Self>) -> usize {
+        crate::raw::node_tag(node.cast())
+    }
+
+    /// Replace the tag of a signal, keeping the inline-fragment bit of the node's allocation.
+    #[inline(always)]
+    pub fn set_tag(node: NonNull<Self>, tag: usize) {
+        let previous = Self::tag(node);
+        debug_assert!(
+            !super::sigtag::is_host(previous),
+            "a host node keeps its tag"
+        );
+        debug_assert!(super::sigtag::is_signal(previous) && super::sigtag::is_signal(tag));
+        let tag = if super::sigtag::has_hfrag(previous) {
+            super::sigtag::with_hfrag(tag)
+        } else {
+            tag
+        };
+        crate::raw::node_set_tag(node.cast(), tag);
+    }
+
+    /// Write the queue header of a signal that is the start of its host structure
+    /// (`markp->sig.common.tag = ERTS_RECV_MARKER_TAG`), with the host bit set.
+    ///
+    /// Contract: `header` is word aligned and addresses [`super::NODE_HEADER_BYTES`] bytes
+    /// that nothing else uses while the node is queued.
+    #[inline(always)]
+    pub fn write_host_header(header: NonNull<u8>, tag: usize) -> NonNull<Self> {
+        debug_assert!(super::sigtag::is_signal(tag));
+        crate::raw::node_header_write::<()>(header, super::sigtag::with_host(tag, true));
+        header.cast()
+    }
+
+    /// `ErtsSignalCommon.specific.next`.
+    #[inline(always)]
+    pub fn specific(node: NonNull<Self>) -> *mut Option<NonNull<Self>> {
+        load(node.as_ptr().addr() + Self::DATA_OFFSET) as usize as *mut Option<NonNull<Self>>
+    }
+
+    /// Set `ErtsSignalCommon.specific.next`.
+    #[inline(always)]
+    pub fn set_specific(node: NonNull<Self>, specific: *mut Option<NonNull<Self>>) {
+        store(node.as_ptr().addr() + Self::DATA_OFFSET, specific as u64);
+    }
+
+    /// `ErtsNonMsgSignal.mlenoffs`.
+    #[inline(always)]
+    pub fn mlenoffs(node: NonNull<Self>) -> isize {
+        load(node.as_ptr().addr() + Self::TOKEN_OFFSET) as isize
+    }
+
+    /// Set `ErtsNonMsgSignal.mlenoffs`.
+    #[inline(always)]
+    pub fn set_mlenoffs(node: NonNull<Self>, mlenoffs: isize) {
+        store(node.as_ptr().addr() + Self::TOKEN_OFFSET, mlenoffs as u64);
+    }
 }
 
 const _: () = {
@@ -328,19 +404,40 @@ impl<T: SignalHost> OwnedSignal<T> {
         node: std::ptr::NonNull<super::SignalNode<T>>,
         f: impl FnOnce(&mut T, Option<FragmentMut<'_>>) -> R,
     ) -> R {
-        let tag = OwnedSignal::tag_of(node);
-        assert!(!super::sigtag::is_host(tag));
-        let header = super::sigtag::has_hfrag(tag).then(|| FragmentMut {
+        assert!(!super::sigtag::is_host(OwnedSignal::tag_of(node)));
+        let header = OwnedSignal::has_hfrag_of(node).then(|| FragmentMut {
             header: std::ptr::NonNull::new(
                 node.as_ptr()
                     .cast::<u8>()
-                    .wrapping_add(super::fragment_header_offset::<T>())
+                    .wrapping_add(ErtsMessageRef::HFRAG_OFFSET)
                     .cast(),
             )
             .expect("inline fragment address"),
             _node: std::marker::PhantomData,
         });
         f(crate::raw::node_value_mut(node), header)
+    }
+
+    /// [`OwnedSignal::with_parts_mut`] of a message node: its `data`, `m[0]` and `m[1]` and
+    /// its inline fragment (`ERTS_MSG_COMBINED_HFRAG`).
+    ///
+    /// Contract: the caller exclusively owns the live message node for the duration of `f`.
+    pub fn with_message_parts_mut<R>(
+        node: std::ptr::NonNull<super::SignalNode<T>>,
+        f: impl FnOnce(&mut super::MessageWords, Option<FragmentMut<'_>>) -> R,
+    ) -> R {
+        assert!(OwnedSignal::is_message_of(node));
+        let header = OwnedSignal::has_hfrag_of(node).then(|| FragmentMut {
+            header: std::ptr::NonNull::new(
+                node.as_ptr()
+                    .cast::<u8>()
+                    .wrapping_add(ErtsMessageRef::HFRAG_OFFSET)
+                    .cast(),
+            )
+            .expect("inline fragment address"),
+            _node: std::marker::PhantomData,
+        });
+        f(crate::raw::node_message_words_mut(node), header)
     }
 }
 
@@ -518,4 +615,47 @@ impl<T: SignalHost> OwnedSignal<T> {
         // SAFETY: the caller identified this node as a prepared select.
         unsafe { nif_select_data(header) }
     }
+}
+
+/// `clear_seq_token_altact_msg` of a local alternative-action signal of `tag`: the token
+/// element of its info tuple `info` becomes `NIL`, so the message the signal turns into carries
+/// no token. A signal without a token element is left alone.
+///
+/// Contract: `info` is the live info tuple of the signal, writable by the caller (the signal's
+/// queue is locked or owned).
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (clear_seq_token_altact_msg), OTP-29.1.1.
+pub fn clear_altact_seq_token(tag: usize, info: Term) {
+    if !super::sigtag::is_local_altact(tag)
+        || super::sigtag::xtra(tag) & super::sigtag::ALTACT_TOKEN == 0
+    {
+        return;
+    }
+    let ix = if super::sigtag::xtra(tag) & super::sigtag::ALTACT_ALIAS != 0 {
+        4
+    } else {
+        3
+    };
+    debug_assert!(crate::raw::Tuple::try_from(info).is_ok_and(|tuple| tuple.arity() >= ix));
+    // Word `ix` of the boxed info tuple is its token element.
+    let tuple = (info.word() as usize) & !7;
+    crate::raw::store(tuple + ix * std::mem::size_of::<u64>(), Term::NIL.word());
+}
+
+/// The heap fragment of a local `ERTS_SIG_Q_TYPE_HEAP_FRAG` alternative-action signal: its
+/// address is split into the low and high halves at the end of the signal's info tuple
+/// (`ERL_MESSAGE_FROM`), which lives in that fragment.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (get_altact_msg_data,
+// erts_proc_sig_cleanup_non_msg_signal), OTP-29.1.1.
+pub(crate) fn altact_heap_frag(info: Term) -> NodeFragment {
+    let tuple = crate::raw::Tuple::try_from(info).expect("alternative-action info tuple");
+    let (mut low, mut high) = (Term::NIL, Term::NIL);
+    for element in tuple.elements() {
+        (low, high) = (high, element);
+    }
+    let address = (high.as_small().expect("high address half") as usize) << 32
+        | low.as_small().expect("low address half") as usize;
+    let header = NonNull::new(address as *mut HeapFragment).expect("heap fragment address");
+    // SAFETY: the info tuple names the message buffer the sender handed over with the signal
+    // (`into_message_buffer`), owned by the signal until it is converted or cleaned up.
+    unsafe { from_message_buffer(header) }
 }

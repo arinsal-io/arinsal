@@ -11,20 +11,22 @@ use std::ptr::NonNull;
 pub(super) struct ErlTraceMessageQueue<M: SignalMessage> {
     next: Option<NonNull<Self>>,
     receiver: Pid,
-    first: UnsafeCell<Option<NodePtr<Event<M>>>>,
-    last: Cell<InqField<Event<M>>>,
+    first: UnsafeCell<Option<NodePtr>>,
+    last: Cell<InqField>,
+    _messages: std::marker::PhantomData<Event<M>>,
     len: Cell<usize>,
 }
 
 impl<M: SignalMessage> ErlTraceMessageQueue<M> {
     // Port of erts/emulator/beam/erl_nif.c (enif_send), OTP-29.1.1.
     pub(super) fn push_back_node(&self, message: OwnedSignal<Event<M>>) {
-        let node = message.into_raw();
+        let node: NodePtr = message.into_raw().cast();
         // SAFETY: TRACE protects the run. `last` names its final link or the entry's `first`.
         unsafe {
             *self.last.get() = Some(node);
-            self.last.set(&raw mut (*node.as_ptr()).next);
         }
+        self.last
+            .set(arinsal_term::message::ErtsMessageRef::next_field(node));
         self.len.set(self.len.get() + 1);
     }
 
@@ -36,7 +38,7 @@ impl<M: SignalMessage> ErlTraceMessageQueue<M> {
         let len = self.len.replace(0);
         if let Some(first) = first {
             // SAFETY: the entry owned the entire run until it was detached above.
-            messages.link_message_run(unsafe { OwnedSignal::from_raw(first) }, last, len);
+            messages.link_message_run(unsafe { OwnedSignal::from_raw(first.cast()) }, last, len);
         }
         len
     }
@@ -88,14 +90,15 @@ impl<M: SignalMessage> TraceMessageQueues<M> {
         let entry = erts_alloc_fnf(ty, size)
             .unwrap_or_else(|_| erts_alloc_enomem(ty, size))
             .cast();
-        let node = message.into_raw();
+        let node: NodePtr = message.into_raw().cast();
         // SAFETY: the allocator returned uninitialized storage for one aligned node.
         unsafe {
             entry.write(ErlTraceMessageQueue {
                 next: self.first,
                 receiver,
                 first: UnsafeCell::new(Some(node)),
-                last: Cell::new(&raw mut (*node.as_ptr()).next),
+                last: Cell::new(arinsal_term::message::ErtsMessageRef::next_field(node)),
+                _messages: std::marker::PhantomData,
                 len: Cell::new(1),
             })
         };

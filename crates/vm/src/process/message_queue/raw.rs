@@ -52,30 +52,19 @@ impl MessageInfoArray {
         // inspected nodes linked until after the build pass.
         let entries = unsafe { std::slice::from_raw_parts(self.entries.as_mut_ptr(), self.len) };
         entries.iter().map(|entry| {
-            let event = MessageNode::value_of(entry.message).expect("inspected message node");
-            (queued(event).term, entry.size)
+            (
+                MessageNode::message_words_of(entry.message).term,
+                entry.size,
+            )
         })
     }
 }
 
 /// `offsetof(ErtsMessage, m[0])`: byte offset of the term of a message in its queue node, which
-/// generated code loads after peeking the node at `sig_qs.save`. The variant's place in
-/// `Payload` is a property of the type, measured on a value built at compile time.
+/// generated code loads after peeking the node at `sig_qs.save`.
 // Port of erts/emulator/beam/erl_message.h (`ErtsMessage`: `m[0]` is ERL_MESSAGE_TERM),
 // OTP-29.1.1.
-pub(crate) const MESSAGE_TERM_OFFSET: usize = {
-    let event = Event {
-        payload: Payload::Message(Message::immediate(Term::NIL), Term::NIL),
-    };
-    let term = match &event.payload {
-        Payload::Message(message, _) => std::ptr::addr_of!(message.term),
-        _ => unreachable!(),
-    };
-    // SAFETY: both pointers are into `event`, which is alive here.
-    let offset = unsafe { term.byte_offset_from(&raw const event) };
-    std::mem::forget(event);
-    MessageNode::VALUE_OFFSET + offset as usize
-};
+pub(crate) const MESSAGE_TERM_OFFSET: usize = arinsal_term::message::ErtsMessageRef::TERM_OFFSET;
 
 // Port of erts/emulator/beam/erl_message.c:998-999 (erts_save_message_in_proc), OTP-29.1.1.
 pub(super) fn save_message(heap: &mut ProcessHeap, message: MessageNode) {
@@ -108,8 +97,8 @@ pub(super) fn saved_fragments(heap: &ProcessHeap, mut visit: impl FnMut(&[u64]) 
             next = (*node.as_ptr()).next;
             MessageNode::from_raw(node)
         });
-        let message_data = queued(&message);
-        let done = if message_data.combined {
+        let message_data = message.message_words();
+        let done = if message_data.combined() {
             message.for_each_inline_fragment(&mut visit)
         } else {
             message_data

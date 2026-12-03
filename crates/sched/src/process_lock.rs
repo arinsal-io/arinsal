@@ -1005,12 +1005,9 @@ mod tests {
         };
         assert_eq!(flushed, 3);
         let mut msgq = receiver_proc.input.erts_proc_lock_msgq();
+        assert_eq!(msgq.pop_front_signal().unwrap().from(), tracee_pid.into());
         assert_eq!(
-            msgq.pop_front_signal().unwrap().message_from(),
-            tracee_pid.into()
-        );
-        assert_eq!(
-            msgq.pop_front_signal().unwrap().message_from(),
+            msgq.pop_front_signal().unwrap().from(),
             arinsal_term::Term::atom(arinsal_term::atoms::UNDEFINED)
         );
         assert!(msgq.is_empty());
