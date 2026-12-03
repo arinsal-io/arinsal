@@ -172,7 +172,7 @@ pub fn bad_fd_in_pollset(slot: &mut SelSlot, fd: i32) {
         let name = if name.is_empty() { "<unknown>" } else { &name };
         (
             format!("#Port<0.{}>", port.number()),
-            port.driver.name().to_owned(),
+            port.driver.name().into_owned(),
             name.to_owned(),
         )
     };

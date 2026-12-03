@@ -1109,7 +1109,6 @@ mod tests {
     }
 
     impl crate::SignalMessage for DropMessage {
-        type SeqTraceToken = ();
         type MonitorData = crate::EmptyMonitorData;
         type Tracer = ();
         type TraceSession = std::sync::Arc<dyn std::any::Any + Send + Sync>;
@@ -1129,7 +1128,6 @@ mod tests {
     struct ObservedMessage(u64);
 
     impl crate::SignalMessage for ObservedMessage {
-        type SeqTraceToken = ();
         type MonitorData = crate::EmptyMonitorData;
         type Tracer = ();
         type TraceSession = Arc<dyn std::any::Any + Send + Sync>;

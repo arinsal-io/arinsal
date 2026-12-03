@@ -4,7 +4,7 @@ pub mod common;
 use common::on_scheduler;
 
 use arinsal_sched::unique::ordinary_ref_words;
-use arinsal_sched::{Config, Payload, Priority, Scheduler, Task};
+use arinsal_sched::{Config, Priority, Scheduler, Task};
 use similar_asserts::assert_eq;
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::thread;
@@ -29,10 +29,11 @@ impl Task for Sink {
         esdp.with_ctx(c_p, |c_p, ctx| {
             let this = c_p.task();
             while let Some(event) = ctx.receive() {
-                match event.into_value().payload {
-                    Payload::Message(message, _) => this.0.lock().unwrap().push(message),
-                    _ => unreachable!(),
-                }
+                // A message node holds its term in `m[0]` (`ERL_MESSAGE_TERM`).
+                assert!(event.is_message());
+                let (message, _) = event.split_message();
+                let value = message.term.as_small().expect("a small message") as u64;
+                this.0.lock().unwrap().push(value);
             }
             {
                 let _ = ctx.clear_active_unless_queued();

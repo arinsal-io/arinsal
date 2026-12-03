@@ -1,7 +1,6 @@
 //! Port of erts/emulator/beam/erl_message.c and erl_proc_sig_queue.c, OTP-29.1.1.
 
 use super::*;
-use crate::seq_trace::SeqState;
 use arinsal_term::message::sigtag;
 
 /// A term already measured by `size_object_litopt` against `literals`.
@@ -26,7 +25,7 @@ type Found<'a, 'b> = (
 fn message_on_receiver_heap(
     receiver: &mut Process,
     counted: CountedSend<'_>,
-    seq_token: &mut SeqState,
+    token: Term,
 ) -> Message {
     let CountedSend {
         value,
@@ -41,13 +40,17 @@ fn message_on_receiver_heap(
     } else {
         arinsal_term::copy_struct_litopt_infallible(value, &mut heap, words, &literals)
     };
-    if let SeqState::Token(token) = seq_token {
-        *token.heap_ref_mut() = token.build_on(&mut heap);
-    }
+    // erl_message.c (erts_send_message): `ERL_MESSAGE_TOKEN(mp) = token`, the token tuple
+    // copied by `copy_struct(stoken, seq_trace_size, &hp, ohp)`.
+    let token = if token_words == 0 {
+        token
+    } else {
+        arinsal_term::copy_struct(token, &mut heap, token_words).expect("measured token")
+    };
     drop(heap);
     crate::trace_bp::adjust_memory_break(receiver, -((words + token_words) as i64));
     let mut envelope = Message::immediate(term);
-    envelope.apply_seq_state(std::mem::take(seq_token));
+    envelope.set_token(token);
     envelope
 }
 
@@ -58,7 +61,7 @@ fn altact_info(
     sender: Term,
     counted: CountedSend<'_>,
     alias: Term,
-    token: Option<&crate::seq_trace::Token>,
+    token: Term,
     fragment: Option<usize>,
 ) -> Term {
     let msg = arinsal_term::copy_struct_litopt_infallible(
@@ -73,8 +76,10 @@ fn altact_info(
             arinsal_term::copy_struct(alias, heap, counted.alias_words).expect("measured alias");
         fields.push(alias);
     }
-    if let Some(token) = token {
-        fields.push(token.build_on(heap));
+    if token != Term::NIL {
+        fields.push(
+            arinsal_term::copy_struct(token, heap, counted.token_words).expect("measured token"),
+        );
     }
     if let Some(fragment) = fragment {
         fields.push(Term::make_small((fragment & 0xffff_ffff) as i64));
@@ -110,14 +115,13 @@ impl Process {
         pid: Pid,
         value: Term,
     ) {
-        let mut token = SeqState::Nil;
-        if crate::seq_trace::has_token(self) {
+        let token = if crate::seq_trace::has_token(self) {
             let to = pid.to_term().expect("local receiver has an internal pid");
-            if let Some(next) = crate::seq_trace::on_send(self, None, sender, to, value) {
-                token = SeqState::Token(next);
-            }
-        }
-        self.erts_send_message_to((esdp, receiver), sender, pid, value, &mut token);
+            crate::seq_trace::on_send(self, None, sender, to, value)
+        } else {
+            Term::NIL
+        };
+        self.erts_send_message_to((esdp, receiver), sender, pid, value, token);
     }
 
     /// Send an alternative-action signal for an internal reference or a priority send.
@@ -143,7 +147,7 @@ impl Process {
                 let token = if crate::seq_trace::has_token(process) {
                     crate::seq_trace::on_send(process, None, sender, to, value)
                 } else {
-                    None
+                    Term::NIL
                 };
                 let literals = arinsal_term::copy_literal_areas();
                 let words = if value.is_pointer() {
@@ -151,9 +155,7 @@ impl Process {
                 } else {
                     0
                 };
-                let token_words = token
-                    .as_deref()
-                    .map_or(0, crate::seq_trace::Token::heap_words);
+                let token_words = size_object(token);
                 let counted = CountedSend {
                     value,
                     words,
@@ -166,13 +168,26 @@ impl Process {
                     + alias_words
                     + usize::from(alias != Term::NIL)
                     + token_words
-                    + usize::from(token.is_some());
+                    + usize::from(token != Term::NIL);
                 let extra = (u32::from(priority) * sigtag::ALTACT_PRIO)
                     | (u32::from(alias != Term::NIL) * sigtag::ALTACT_ALIAS)
-                    | (u32::from(token.is_some()) * sigtag::ALTACT_TOKEN);
+                    | (u32::from(token != Term::NIL) * sigtag::ALTACT_TOKEN);
                 let from = Term::from(sender);
                 let queue = |mut node: MessageNode, ty| {
-                    node.set_tag(sigtag::make_tag(sigtag::OP_ALTACT_MSG, ty, extra));
+                    // The message node becomes the ERTS_SIG_Q_OP_ALTACT_MSG signal; its info
+                    // tuple, referred from `ERL_MESSAGE_FROM`, is all of the signal's data
+                    // (erl_proc_sig_queue.c, erts_proc_sig_send_altact_msg).
+                    let info = node.message_words().term;
+                    let mut words = node.convert_to_altact(
+                        sigtag::make_tag(sigtag::OP_ALTACT_MSG, ty, extra),
+                        info,
+                    );
+                    if let Some(fragment) = words.take_heap_frag() {
+                        // ERTS_SIG_Q_TYPE_HEAP_FRAG: the info tuple names the fragment now.
+                        let _ = arinsal_term::message::into_message_buffer(fragment);
+                    }
+                    debug_assert!(words.data.as_ref().is_none_or(MessageData::is_combined));
+                    drop(words);
                     let _ = arinsal_sched::erts_proc_sig_send_signal_node(
                         esdp,
                         sender,
@@ -196,8 +211,7 @@ impl Process {
                     |receiver| {
                         let mut heap =
                             arinsal_term::HeapReservation::new(&mut receiver.heap, hsz + 2);
-                        let info =
-                            altact_info(&mut heap, from, counted, alias, token.as_deref(), None);
+                        let info = altact_info(&mut heap, from, counted, alias, token, None);
                         drop(heap);
                         crate::trace_bp::adjust_memory_break(receiver, -((hsz + 2) as i64));
                         queue(
@@ -210,7 +224,7 @@ impl Process {
                     process.bump_send_reds(hsz);
                 } else if off_heap {
                     let node = Message::alloc_message_fragment(from, hsz, true, |heap| {
-                        altact_info(heap, from, counted, alias, token.as_deref(), None)
+                        altact_info(heap, from, counted, alias, token, None)
                     });
                     queue(node, sigtag::TYPE_OFF_HEAP);
                     process.bump_send_reds(hsz);
@@ -223,7 +237,7 @@ impl Process {
                         from,
                         counted,
                         alias,
-                        token.as_deref(),
+                        token,
                         Some(address),
                     );
                     let mut message = Message::immediate(info);
@@ -243,7 +257,7 @@ impl Process {
         sender: Pid,
         pid: Pid,
         value: Term,
-        seq_token: &mut SeqState,
+        token: Term,
     ) {
         if arinsal_term::validate::active() {
             arinsal_term::validate::check_roots_if_active(
@@ -266,12 +280,11 @@ impl Process {
         // for its size.
         let (esdp, receiver) = found;
         let mut state = receiver.state();
-        let shares_own_term = pid == sender
-            && matches!(seq_token, SeqState::Nil)
-            && state & arinsal_sched::psflg::OFF_HEAP_MSGQ == 0;
+        let shares_own_term =
+            pid == sender && token == Term::NIL && state & arinsal_sched::psflg::OFF_HEAP_MSGQ == 0;
         let (envelope, words) = if shares_own_term {
             let mut envelope = Message::immediate(value);
-            envelope.apply_seq_state(std::mem::take(seq_token));
+            envelope.set_token(Term::NIL);
             (Self::message_node(sender, envelope), 0)
         } else {
             // Size once. The on-heap attempt and the fragment fallback both consume it
@@ -283,10 +296,7 @@ impl Process {
                 0
             };
             // erts_send_message tests `SEQ_TRACE_TOKEN(sender) == NIL` once.
-            let token_words = match seq_token {
-                SeqState::Token(token) => token.heap_words(),
-                _ => 0,
-            };
+            let token_words = size_object(token);
             let counted = CountedSend {
                 value,
                 words,
@@ -305,7 +315,7 @@ impl Process {
                 &mut state,
                 words + token_words,
                 |process| {
-                    let message = message_on_receiver_heap(process, counted, seq_token);
+                    let message = message_on_receiver_heap(process, counted, token);
                     let node = Self::message_node(sender, message);
                     let _ = arinsal_sched::erts_queue_proc_message(esdp, receiver.proc_ref(), node);
                 },
@@ -314,7 +324,8 @@ impl Process {
                 return;
             }
             let receiver_off_heap = state & arinsal_sched::psflg::OFF_HEAP_MSGQ != 0;
-            let node = if let SeqState::Token(token) = seq_token {
+            let node = if token_words != 0 {
+                let mut token_copy = Term::NIL;
                 let mut node = Message::alloc_message_fragment(
                     sender.into(),
                     words + token_words,
@@ -323,11 +334,12 @@ impl Process {
                         let term = arinsal_term::copy_struct_litopt_infallible(
                             value, heap, words, &literals,
                         );
-                        *token.heap_ref_mut() = token.build_on(heap);
+                        token_copy = arinsal_term::copy_struct(token, heap, token_words)
+                            .expect("measured token");
                         term
                     },
                 );
-                queued_mut(&mut node).apply_seq_state(std::mem::take(seq_token));
+                node.message_words_mut().set_token(token_copy);
                 node
             } else {
                 // Port of erts/emulator/beam/erl_message.c (erts_send_message ->
@@ -336,13 +348,11 @@ impl Process {
                 // receiver that did not take the data on its heap gets a message reference with
                 // a heap fragment of its own (`in_message_fragment`).
                 let mut node = if receiver_off_heap {
-                    Message::node_counted(sender, value, words, Term::NIL, &literals)
+                    Message::node_counted(sender, value, words, &literals)
                 } else {
                     Message::node_heap_frag(sender, value, words, Term::NIL, &literals)
                 };
-                if let Payload::Message(envelope, _) = &mut node.payload {
-                    envelope.apply_seq_state(std::mem::take(seq_token));
-                }
+                node.message_words_mut().set_token(Term::NIL);
                 node
             };
             (node, words)

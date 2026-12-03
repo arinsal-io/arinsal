@@ -241,7 +241,7 @@ impl Process {
         {
             // Port of erts/emulator/beam/erl_process.c:14415-14417
             // (ERTS_CONTINUE_EXIT_FREE), OTP-29.1.1.
-            crate::ddll::proc_dead(&scheduler, ctx.pid());
+            crate::ddll::proc_dead(self.runtime, &scheduler, ctx);
         }
         // ERTS_CONTINUE_EXIT_FREE releases the registered name before removing the pid from
         // the process table. The name index is stored on the process-table entry.
@@ -427,9 +427,11 @@ impl Process {
         }
         let pid = Pid::from_internal(node.view().other());
         let from = Term::from(ctx.pid());
-        let token = crate::seq_trace::has_token(self)
-            .then(|| crate::seq_trace::on_exit_signal(self, ctx, pid, reason))
-            .flatten();
+        let token = if crate::seq_trace::has_token(self) {
+            crate::seq_trace::on_exit_signal(self, ctx, pid, reason)
+        } else {
+            Term::NIL
+        };
         let signal = Message::link_exit_signal(from, from, reason, None, token);
         ctx.proc_queue_signal(pid, signal);
         drop(node);

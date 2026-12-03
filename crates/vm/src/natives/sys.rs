@@ -379,7 +379,7 @@ pub(crate) fn handle_cla(
 fn save_delayed_cla(
     delayed: &mut SavedNMSignals<Event<Message>>,
     mut node: MessageNode,
-    progress: Option<YieldAdjMsgQOwner<Event<Message>>>,
+    progress: Option<YieldAdjMsgQOwner>,
 ) {
     let Payload::Signal(Signal::LiteralAreaCopy(request)) = &mut node.payload else {
         unreachable!("a delayed CLA keeps its request");
@@ -482,7 +482,7 @@ pub(crate) fn handle_move_msgq_off_heap_exiting(
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (destroy_adj_msgq_yield_markers), OTP-29.1.1.
 fn destroy_adj_msgq_yield_markers(
     entries: &mut MessageQueueList<Event<Message>>,
-    progress: &mut Option<YieldAdjMsgQOwner<Event<Message>>>,
+    progress: &mut Option<YieldAdjMsgQOwner>,
 ) {
     if let Some(mut yp) = progress.take() {
         let yp = &mut *yp;
@@ -494,6 +494,69 @@ fn destroy_adj_msgq_yield_markers(
     }
 }
 
+/// `erts_proc_sig_send_cla_request(c_p, to, req_id)` with the request id `{Area, init, To}`:
+/// one combined block holds the request id in its heap fragment, room for the reply 3-tuple
+/// after it, and `ErtsCLAData` as the signal data. A target that is gone gets the signal back
+/// at once as the reply (`send_cla_reply(c_p, sig, c_p->common.id, req_id_cpy, am_ok)`).
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_cla_request) and
+// beam_bif_load.c (erts_literal_area_collector_send_copy_request_3), OTP-29.1.1.
+pub(crate) fn erts_proc_sig_send_cla_request(
+    esdp: &arinsal_sched::ErtsSchedulerData<Process>,
+    runtime: &crate::process::Runtime,
+    requester: Pid,
+    to: Pid,
+    area: Term,
+    area_id: u64,
+) {
+    use arinsal_term::message::sigtag;
+    let area_sz = arinsal_term::size_object(area);
+    // The request id 3-tuple, then the room to overwrite with the reply 3-tuple.
+    let hsz = area_sz + 4 + 4;
+    let mut node = arinsal_sched::signal_event_node_with_fragment(
+        sigtag::make_tag(sigtag::OP_ADJ_MSGQ, sigtag::TYPE_CLA, 0),
+        Payload::Signal(Signal::LiteralAreaCopy(Box::new(
+            arinsal_sched::LiteralAreaCopyRequest {
+                area_id,
+                request_id: Term::NIL,
+                how: arinsal_sched::LiteralCopyHow::Init,
+                requester,
+                yield_data: None,
+            },
+        ))),
+        hsz,
+    );
+    let request_id = {
+        let mut hp = node.heap_fragment().expect("a combined CLA signal");
+        let area = arinsal_term::copy_struct(area, &mut hp, area_sz).expect("sized request id");
+        arinsal_term::TermBuilder::new(&mut hp).tuple3(
+            area,
+            Term::atom(arinsal_term::atoms::INIT),
+            Term::from(to),
+        )
+    };
+    let Payload::Signal(Signal::LiteralAreaCopy(cla)) = &mut node.payload else {
+        unreachable!("the node was built as a CLA request");
+    };
+    cla.request_id = request_id;
+    node.set_from(requester.into());
+    if let Err(error) = arinsal_sched::erts_proc_sig_send_signal_node(
+        esdp,
+        requester,
+        to,
+        node,
+        sigtag::OP_ADJ_MSGQ,
+    ) {
+        send_cla_reply(
+            runtime,
+            requester,
+            error.into_node(),
+            Term::atom(arinsal_term::atoms::OK),
+        );
+    }
+}
+
+/// The CLA signal becomes the reply `{copy_literals, ReqId, Result}` to its requester: the
+/// tuple is built in the room left in its heap fragment, and the node is the message.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (send_cla_reply), OTP-29.1.1.
 fn send_cla_reply(
     runtime: &crate::process::Runtime,
@@ -501,14 +564,26 @@ fn send_cla_reply(
     mut node: MessageNode,
     result: Term,
 ) {
+    debug_assert!(result.is_immed());
     node.clear_next();
-    let Payload::Signal(Signal::LiteralAreaCopy(copy)) = &mut node.payload else {
+    let Payload::Signal(Signal::LiteralAreaCopy(cla)) = &node.payload else {
         unreachable!("CLA reply reuses the request node");
     };
-    let requester = copy.requester;
-    let request = std::mem::replace(&mut copy.request, Message::immediate(Term::NIL));
-    node.payload = Payload::Message(request.literal_copy_reply(result), sender.into());
-    arinsal_sched::event_node_set_tag(&mut node);
+    let (requester, request_id) = (cla.requester, cla.request_id);
+    let reply = {
+        let mut hp = node.heap_fragment().expect("a combined CLA signal");
+        arinsal_term::TermBuilder::new(&mut hp).tuple3(
+            Term::atom(arinsal_term::atoms::COPY_LITERALS),
+            request_id,
+            result,
+        )
+    };
+    node.convert_to_message(arinsal_term::message::MessageWords {
+        data: Some(arinsal_term::message::MessageData::combined()),
+        term: reply,
+        token: Term::atom(arinsal_term::atoms::UNDEFINED),
+    });
+    node.set_from(sender.into());
     let scheduler = runtime
         .scheduler()
         .expect("a running process has a scheduler");

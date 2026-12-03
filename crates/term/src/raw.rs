@@ -436,6 +436,7 @@ pub(crate) fn export_get_or_make_stub(
 }
 
 pub(crate) mod copy;
+pub(crate) mod dist_ext;
 pub use copy::{BlockHeap, cleanup_off_heap, copy_ets_element_into, for_each_off_heap_binary};
 pub mod estack;
 pub(crate) mod heap_frag;
@@ -907,9 +908,13 @@ struct NodeHeader<T> {
     mlenoffs: isize,
 }
 
+/// An allocated node: the `ErtsMessageRef` prefix (`next`, `data`/`specific`, `m[0]`/`tag`,
+/// `m[1]`/`mlenoffs`, `m[2]` = `ERL_MESSAGE_FROM`), then the node's value.
+// Port of erts/emulator/beam/erl_message.h (ERL_MESSAGE_REF_FIELDS__), OTP-29.1.1.
 #[repr(C)]
 pub(crate) struct AllocatedSignal<T> {
     header: NodeHeader<T>,
+    from: Term,
     pub(crate) value: T,
 }
 
@@ -922,6 +927,8 @@ const _: () = {
     assert!(std::mem::offset_of!(SignalNode<()>, specific) == 8);
     assert!(std::mem::offset_of!(SignalNode<()>, tag) == 16);
     assert!(std::mem::offset_of!(NodeHeader<()>, mlenoffs) == 24);
+    assert!(std::mem::offset_of!(AllocatedSignal<()>, from) == 32);
+    assert!(std::mem::offset_of!(AllocatedSignal<()>, value) == 40);
 };
 
 impl<T> NodeHeader<T> {
@@ -953,29 +960,28 @@ pub(crate) fn node_header_write<T>(header: NonNull<u8>, tag: usize) {
     }
 }
 
-/// Initialize a freshly allocated node and its optional inline fragment.
+/// Initialize the `ErtsMessageRef` prefix of a freshly allocated node (`next`, words 1-3 for
+/// `tag`, an empty `ERL_MESSAGE_FROM`) and, when `words` is not 0, the header of its inline
+/// fragment at `ErtsMessage.hfrag`.
 ///
-/// Contract: `node` owns the allocation described by `node_layout`.
-pub(crate) fn node_write<T>(
-    node: NonNull<SignalNode<T>>,
-    tag: usize,
-    value: T,
-    fragment_offset: usize,
-    words: usize,
-) {
-    // SAFETY: the allocation starts with AllocatedSignal<T> and reserves a fragment of
-    // `words` words at `fragment_offset` when `words` is nonzero.
+/// Contract: `node` owns an allocation of a node layout with a fragment of `words`.
+#[inline(always)]
+pub(crate) fn node_write_prefix<T>(node: NonNull<SignalNode<T>>, tag: usize, words: usize) {
+    // SAFETY: the allocation starts with the 40-byte prefix and reserves a fragment of `words`
+    // words at `ErtsMessageRef::HFRAG_OFFSET` when `words` is nonzero.
     unsafe {
-        node.cast::<AllocatedSignal<T>>()
+        node.cast::<NodeHeader<T>>()
             .as_ptr()
-            .write(AllocatedSignal {
-                header: NodeHeader::new(tag),
-                value,
-            });
+            .write(NodeHeader::new(tag));
+        node.cast::<u8>()
+            .as_ptr()
+            .add(std::mem::offset_of!(AllocatedSignal<()>, from))
+            .cast::<Term>()
+            .write(Term::NIL);
         if words != 0 {
             node.cast::<u8>()
                 .as_ptr()
-                .add(fragment_offset)
+                .add(crate::message::ErtsMessageRef::HFRAG_OFFSET)
                 .cast::<crate::message::HeapFragment>()
                 .write(crate::message::HeapFragment {
                     next: std::ptr::null_mut(),
@@ -986,6 +992,46 @@ pub(crate) fn node_write<T>(
                 });
         }
     }
+}
+
+/// The value of a signal node: right after the `ErtsMessageRef` prefix, or after the words
+/// of its inline fragment, as erts keeps a signal's data after the heap words of its
+/// combined message (erl_proc_sig_queue.c send_gen_exit_signal, `ErtsExitSignalData`).
+///
+/// Contract: `node` is a live value-carrying signal node whose prefix and fragment header are
+/// written.
+#[inline(always)]
+fn node_value_ptr<T>(node: NonNull<SignalNode<T>>) -> *mut T {
+    let tag = node_tag(node.cast());
+    debug_assert!(
+        crate::message::sigtag::has_value(tag),
+        "only a non-host signal node other than a local ALTACT signal carries a value"
+    );
+    let base = node.as_ptr().cast::<u8>();
+    if crate::message::sigtag::has_hfrag(tag) {
+        let header = base
+            .wrapping_add(crate::message::ErtsMessageRef::HFRAG_OFFSET)
+            .cast::<crate::message::HeapFragment>();
+        let alloc_size = message_fragment_alloc_size(header);
+        base.wrapping_add(
+            crate::message::ErtsMessageRef::HFRAG_OFFSET
+                + std::mem::size_of::<crate::message::HeapFragment>()
+                + alloc_size * std::mem::size_of::<u64>(),
+        )
+        .cast()
+    } else {
+        base.wrapping_add(std::mem::offset_of!(AllocatedSignal<()>, value))
+            .cast()
+    }
+}
+
+/// Write the value of a signal node whose prefix and fragment header are written.
+///
+/// Contract: as [`node_value_ptr`], the value slot not yet initialized.
+#[inline(always)]
+pub(crate) fn node_write_value<T>(node: NonNull<SignalNode<T>>, value: T) {
+    // SAFETY: the contract above; the slot lies inside the node's allocation.
+    unsafe { node_value_ptr(node).write(value) }
 }
 
 /// The tag word of a signal node (`ErtsSignalCommon.tag`).
@@ -1054,32 +1100,124 @@ pub(crate) fn node_set_mlenoffs<T>(node: NonNull<SignalNode<T>>, mlenoffs: isize
     );
 }
 
+/// `ERL_MESSAGE_FROM` (`m[2]`) of an allocated node.
+///
+/// Contract: `node` is a live, non-host node.
+#[inline(always)]
+pub(crate) fn node_from<T>(node: NonNull<SignalNode<T>>) -> Term {
+    Term(load(
+        node.as_ptr() as usize + std::mem::offset_of!(AllocatedSignal<()>, from),
+    ))
+}
+
+/// Replaces `ERL_MESSAGE_FROM` of an allocated node the caller has exclusive use of.
+#[inline(always)]
+pub(crate) fn node_set_from<T>(node: NonNull<SignalNode<T>>, from: Term) {
+    store(
+        node.as_ptr() as usize + std::mem::offset_of!(AllocatedSignal<()>, from),
+        from.word(),
+    );
+}
+
+/// [`node_from`], as a root slot the caller has exclusive use of.
+#[inline(always)]
+pub(crate) fn node_from_mut<'a, T>(node: NonNull<SignalNode<T>>) -> &'a mut Term {
+    // SAFETY: the caller has exclusive use of the live allocated node.
+    unsafe { &mut (*node.cast::<AllocatedSignal<T>>().as_ptr()).from }
+}
+
+/// `data`, `m[0]` and `m[1]` of a message node (words 1-3 of `ErtsMessageRef`).
+///
+/// Contract: `node` is a live message node (its word 2 is not a signal tag), not written
+/// while the reference is in use.
+#[inline(always)]
+pub(crate) fn node_message_words<'a, T>(
+    node: NonNull<SignalNode<T>>,
+) -> &'a crate::message::MessageWords {
+    // SAFETY: the contract above; words 1-3 of a message node are a `MessageWords`.
+    unsafe {
+        &*node
+            .cast::<u8>()
+            .as_ptr()
+            .add(crate::message::ErtsMessageRef::DATA_OFFSET)
+            .cast::<crate::message::MessageWords>()
+    }
+}
+
+/// [`node_message_words`], mutably; the caller has exclusive use of the node.
+#[inline(always)]
+pub(crate) fn node_message_words_mut<'a, T>(
+    node: NonNull<SignalNode<T>>,
+) -> &'a mut crate::message::MessageWords {
+    // SAFETY: as in `node_message_words`, with exclusive use.
+    unsafe {
+        &mut *node
+            .cast::<u8>()
+            .as_ptr()
+            .add(crate::message::ErtsMessageRef::DATA_OFFSET)
+            .cast::<crate::message::MessageWords>()
+    }
+}
+
+/// Write `data`, `m[0]` and `m[1]` over words 1-3 of a node the caller has exclusive use
+/// of, without dropping what those words held (the queue words of a signal).
+#[inline(always)]
+pub(crate) fn node_write_message_words<T>(
+    node: NonNull<SignalNode<T>>,
+    words: crate::message::MessageWords,
+) {
+    // SAFETY: words 1-3 of every allocated node are writable by its exclusive owner.
+    unsafe {
+        node.cast::<u8>()
+            .as_ptr()
+            .add(crate::message::ErtsMessageRef::DATA_OFFSET)
+            .cast::<crate::message::MessageWords>()
+            .write(words);
+    }
+}
+
+/// Move `data`, `m[0]` and `m[1]` out of a message node; the words are rewritten before
+/// the node is used again.
+#[inline(always)]
+pub(crate) fn node_read_message_words<T>(
+    node: NonNull<SignalNode<T>>,
+) -> crate::message::MessageWords {
+    // SAFETY: the caller owns the message node and gives up its words.
+    unsafe {
+        node.cast::<u8>()
+            .as_ptr()
+            .add(crate::message::ErtsMessageRef::DATA_OFFSET)
+            .cast::<crate::message::MessageWords>()
+            .read()
+    }
+}
+
 /// The value of a node that has one.
 ///
 /// Contract: `node` is a live, non-host node, not written while the reference is in use.
 #[inline(always)]
 pub(crate) fn node_value<'a, T>(node: NonNull<SignalNode<T>>) -> &'a T {
     // SAFETY: the contract above.
-    unsafe { &(*node.cast::<AllocatedSignal<T>>().as_ptr()).value }
+    unsafe { &*node_value_ptr(node) }
 }
 
 /// [`node_value`], mutably; the caller has exclusive use of the node.
 #[inline(always)]
 pub(crate) fn node_value_mut<'a, T>(node: NonNull<SignalNode<T>>) -> &'a mut T {
     // SAFETY: the contract above.
-    unsafe { &mut (*node.cast::<AllocatedSignal<T>>().as_ptr()).value }
+    unsafe { &mut *node_value_ptr(node) }
 }
 
 /// Take the value from an allocated node exactly once.
 pub(crate) fn node_take_value<T>(node: NonNull<SignalNode<T>>) -> T {
     // SAFETY: the caller holds the allocated node and gives up its initialized value.
-    unsafe { (&raw const (*node.cast::<AllocatedSignal<T>>().as_ptr()).value).read() }
+    unsafe { node_value_ptr(node).read() }
 }
 
 /// Drop the value of an exclusively owned allocated node in place.
 pub(crate) fn node_drop_value<T>(node: NonNull<SignalNode<T>>) {
     // SAFETY: the caller owns the initialized value and does not use it after this call.
-    unsafe { (&raw mut (*node.cast::<AllocatedSignal<T>>().as_ptr()).value).drop_in_place() }
+    unsafe { node_value_ptr(node).drop_in_place() }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1315,6 +1453,19 @@ impl Tuple<'_> {
     #[inline(always)]
     pub fn get(self, index: usize) -> Option<Term> {
         (index < self.arity).then(|| Term(read_tagged(self.word, 6 + 8 * index as i64)))
+    }
+
+    /// `*(tuple_val(term) + 1 + index) = value`: overwrite element `index` in place.
+    ///
+    /// Contract: the tuple lives on a heap the caller may mutate, and a boxed `value` is not
+    /// younger than the tuple (erts' `new_seq_trace_token(p, 1)` first moves a token above
+    /// `high_water` before it stores a boxed label).
+    // Port of erts/emulator/beam/erl_process.h (SEQ_TRACE_TOKEN_FLAGS .. SEQ_TRACE_TOKEN_LASTCNT
+    // as lvalues), OTP-29.1.1.
+    #[inline(always)]
+    pub fn set(self, index: usize, value: Term) {
+        assert!(index < self.arity);
+        write_tagged(self.word, 6 + 8 * index as i64, value.0);
     }
 
     /// Address of element `index` for a tuple array task.

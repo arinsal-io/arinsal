@@ -100,14 +100,19 @@ impl arinsal_term::message::SignalHost for NoHost {
     }
 }
 
-const MSG: usize = arinsal_term::message::sigtag::msg_tag(false);
-
 #[test]
 fn gc_moves_a_message_built_in_its_node_fragment() {
     arinsal_alloc::typed::configure(1, 0).unwrap();
     arinsal_term::init_global_literals();
     let payload = vec![0x5a; 100];
-    let mut node = arinsal_term::message::OwnedSignal::with_heap_fragment(MSG, NoHost, 32);
+    let mut node = arinsal_term::message::OwnedSignal::<NoHost>::new_message(
+        arinsal_term::message::MessageWords {
+            data: Some(arinsal_term::message::MessageData::combined()),
+            term: Term::NIL,
+            token: Term::NIL,
+        },
+        32,
+    );
     let message = {
         let mut fragment = node.heap_fragment().unwrap();
         let binary = TermBuilder::new(&mut fragment).binary(&payload).unwrap();

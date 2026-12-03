@@ -20,7 +20,7 @@ use crate::{Process, Vm, VmError, exceptions};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::OwnedTerm;
 use arinsal_sched::Pid;
-use arinsal_sched::{LiteralCopyHow, Signal, psflg};
+use arinsal_sched::{LiteralCopyHow, psflg};
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Atom, MagicBin, Term, TermBuilder, atoms, from_owned, global_atoms, to_owned};
 use std::sync::atomic::Ordering;
@@ -1454,28 +1454,18 @@ fn send_copy_request(process: &mut Process, args: &[Term]) -> Result<Term, VmErr
         return Err(notsup());
     };
     let requester = process.self_pid().expect("a running collector");
-    let request = crate::process::Message::literal_copy_request(args[1], how, target)?;
+    let runtime = process.runtime;
+    let request = match how {
+        LiteralCopyHow::Init => None,
+        _ => Some(crate::process::Message::literal_copy_request(
+            args[1], how, target,
+        )?),
+    };
     // Port of erts/emulator/beam/beam_bif_load.c:1750 (erts_literal_area_collector_send_copy_request_3):
     // `init` is the ERTS_SIG_Q_OP_CLA signal, `check_gc` / `need_gc` schedule a system task
     // (erts_schedule_cla_gc) at the target's user priority.
     arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
-        let failed = if how == LiteralCopyHow::Init {
-            let signal = Signal::LiteralAreaCopy(Box::new(arinsal_sched::LiteralAreaCopyRequest {
-                area_id,
-                request,
-                how,
-                requester,
-                yield_data: None,
-            }));
-            arinsal_sched::erts_proc_sig_send_signal(esdp, requester, target, signal)
-                .err()
-                .map(|error| {
-                    let (_, Signal::LiteralAreaCopy(request)) = error.into_parts() else {
-                        unreachable!("the signal was a literal-area copy request");
-                    };
-                    request.request
-                })
-        } else {
+        let failed = if let Some(request) = request {
             let mut task = Some(crate::signals::Pending {
                 from: requester,
                 op: crate::signals::RemoteOp::CopyLiteralArea {
@@ -1498,6 +1488,11 @@ fn send_copy_request(process: &mut Process, args: &[Term]) -> Result<Term, VmErr
                 };
                 request
             })
+        } else {
+            crate::natives::sys::erts_proc_sig_send_cla_request(
+                esdp, runtime, requester, target, args[1], area_id,
+            );
+            None
         };
         if let Some(request) = failed {
             let _ = arinsal_sched::erts_send_message(

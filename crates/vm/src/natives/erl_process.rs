@@ -298,7 +298,8 @@ fn parse_tuple_option(
 /// The child `create_child` has built and inserted but not yet queued.
 struct UnscheduledChild {
     spawned: arinsal_sched::SpawnedProcess<Message>,
-    seq_spawn: Option<crate::seq_trace::Token>,
+    /// The parent had a token, now copied to the child (`have_seqtrace(token)`).
+    seq_spawn: bool,
 }
 
 /// `erl_create_process(parent, mod, func, args, so)`: the child's pid, with `so.mref` set
@@ -364,14 +365,13 @@ pub(crate) fn erl_create_process(
     if crate::trace::spawn_interested(parent, parent_pid, &spawned) {
         trace_spawn(parent, reg, pid, (module, function, args), so.link)?;
     }
-    let mut seq_reply_token = None;
-    if let Some(request) = seq_spawn.as_ref() {
+    let mut seq_reply_token = Term::NIL;
+    if seq_spawn {
         seq_reply_token = seq_spawn_events(
             parent,
             reg,
             parent_pid,
-            request,
-            pid,
+            &mut spawned,
             (module, function, args, arity),
             so,
             spawn_ref,
@@ -423,26 +423,27 @@ fn trace_spawn(
     })
 }
 
-/// The seq_trace events of a spawn: the spawn_request message sent and received and, for a
-/// synchronous spawn, the simulated reply. Returns the reply's token.
-// Port of erts/emulator/beam/erl_process.c:12818-12832 and 12980-13003 (erl_create_process:
-// have_seqtrace), OTP-29.1.1.
+/// The seq_trace part of a spawn after the child got its token: the spawn_request message
+/// sent and received, `seq_trace_update_serial(p)` of the child and, for a synchronous spawn,
+/// the simulated reply. Returns the child's token, which an asynchronous spawn's reply
+/// carries.
+// Port of erts/emulator/beam/erl_process.c:12818-12832, 12961-12965 and 12980-13003
+// (erl_create_process: have_seqtrace), OTP-29.1.1.
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn seq_spawn_events(
     parent: &mut Process,
     reg: *mut u64,
     parent_pid: Pid,
-    request: &crate::seq_trace::Token,
-    child: Pid,
+    spawned: &mut arinsal_sched::SpawnedProcess<Message>,
     call: (Term, Term, Term, usize),
     so: &ErlSpawnOpts,
     spawn_ref: Term,
-) -> Result<Option<crate::seq_trace::Token>, VmError> {
+) -> Result<Term, VmError> {
     let (module, function, args, arity) = call;
+    let child = spawned.pid();
     let (Some(child_term), Some(parent_term)) = (child.to_term(), parent_pid.to_term()) else {
-        return Ok(None);
+        return Ok(Term::NIL);
     };
     let owned = |term: Term| {
         arinsal_term::to_owned(term).unwrap_or_else(|_| arinsal_etf::OwnedTerm::atom("undefined"))
@@ -465,17 +466,26 @@ fn seq_spawn_events(
         arinsal_etf::OwnedTerm::atom("ok"),
         owned(child_term),
     ]);
-    let synchronous = !so.r#async;
+    // The child is not yet scheduled: its token is read and updated under the main lock the
+    // creator holds.
+    let request = spawned
+        .with_task(|child: &mut Process| crate::seq_trace::token_of(child))
+        .unwrap_or(Term::NIL);
     with_sched(parent, reg, |_vm, parent, ctx| {
-        Some(crate::seq_trace::spawn_events(
-            parent,
-            ctx,
-            request,
-            child,
-            (request_message, reply_message),
-            synchronous,
-        ))
-    })
+        crate::seq_trace::spawn_request_events(parent, ctx, request, child, request_message);
+    })?;
+    let reply = spawned
+        .with_task(|p: &mut Process| {
+            crate::seq_trace::update_serial(p, child);
+            crate::seq_trace::token_of(p)
+        })
+        .unwrap_or(Term::NIL);
+    if !so.r#async {
+        with_sched(parent, reg, |_vm, parent, ctx| {
+            crate::seq_trace::spawn_reply_events(parent, ctx, reply, reply_message);
+        })?;
+    }
+    Ok(reply)
 }
 
 /// Queue `{Tag, Ref, ok, Pid}` from the child, or an error reply from the local node.
@@ -486,7 +496,7 @@ pub(crate) fn erts_send_local_spawn_reply(
     tag: Term,
     reference: Term,
     result: Term,
-    token: Option<crate::seq_trace::Token>,
+    token: Term,
 ) -> Result<(), VmError> {
     let parent_pid = parent.self_pid().expect("spawn request has a parent");
     let status = Term::atom(if child.is_some() {
@@ -503,8 +513,11 @@ pub(crate) fn erts_send_local_spawn_reply(
     let mut envelope = Message::copy_from(message)?;
     let scheduler = parent.runtime.scheduler()?;
     let sent = if let Some(child) = child {
-        if let Some(token) = token {
-            envelope.attach_seq_token(Box::new(token));
+        if token != Term::NIL {
+            // `token_copy = copy_struct(token, ...)`, traced as sent, then
+            // `ERL_MESSAGE_TOKEN(mp) = token_copy`.
+            envelope.copy_token(token);
+            crate::seq_trace::spawn_reply_send_event(parent, envelope.token(), message);
         }
         scheduler.send(child, parent_pid, envelope)
     } else {
@@ -697,15 +710,12 @@ fn create_child(
             return Err(CreateError::SystemLimit);
         }
     };
-    let seq_spawn = if crate::seq_trace::has_token(parent) {
-        spawned
+    let seq_spawn = crate::seq_trace::has_token(parent)
+        && spawned
             .with_task(|child: &mut Process| {
                 crate::seq_trace::spawn_prepare(parent, parent_pid, child)
             })
-            .flatten()
-    } else {
-        None
-    };
+            .is_some();
     if so.link {
         // `erts_link_tree_lookup_insert(&ERTS_P_LINKS(parent), lnk)` with `so->link_oflags`.
         parent.links.insert(crate::proc_create::process_link(

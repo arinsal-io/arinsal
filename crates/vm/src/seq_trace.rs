@@ -1,11 +1,14 @@
 //! Port of erts/emulator/beam/erl_trace.c and erl_bif_trace.c sequential tracing state.
 //!
-//! Sequential trace tokens are carried with ordinary process messages.
+//! `SEQ_TRACE_TOKEN(p)` is a term on the process heap: `NIL`, or the five-tuple
+//! `{Flags, Label, Serial, From, LastCnt}` (erl_process.h SEQ_TRACE_T_*). Messages carry their
+//! own copy in `ERL_MESSAGE_TOKEN`.
 
 use crate::process::Message;
 use crate::{Process, VmError};
 use arinsal_etf::OwnedTerm;
 use arinsal_sched::{Pid, RunCtx};
+use arinsal_term::raw::Tuple;
 use arinsal_term::{Term, TermBuilder, from_owned, to_owned};
 
 const SEND: u64 = 1;
@@ -16,85 +19,83 @@ const TIMESTAMP: u64 = 8;
 const STRICT_MONOTONIC: u64 = 16;
 const MONOTONIC: u64 = 32;
 
-#[derive(Clone)]
-/// The five-tuple `{Flags, Label, Serial, From, LastCnt}` of `SEQ_TRACE_TOKEN`
-/// (erl_trace.h SEQ_TRACE_T_*), OTP-29.1.1.
-pub struct Token {
-    label: OwnedTerm,
-    flags: u64,
-    serial: u64,
-    sender: OwnedTerm,
-    lastcnt: u64,
-    /// Where a queued message's copy of the token lives (the words copied after the message
-    /// term); `NIL` when it has none. Not part of the token's value.
-    heap_ref: Term,
-}
+// Port of erts/emulator/beam/erl_process.h (SEQ_TRACE_T_FLAGS .. SEQ_TRACE_T_LASTCNT),
+// OTP-29.1.1: zero-based element indices of the token tuple.
+const T_FLAGS: usize = 0;
+const T_LABEL: usize = 1;
+const T_SERIAL: usize = 2;
+const T_SENDER: usize = 3;
+const T_LASTCNT: usize = 4;
 
-/// What a queued message says about the sequential trace token: erts keeps `NIL` for a message
-/// sent by a process without a token, `am_undefined` for one from a port or another non-process
-/// source, and the token tuple otherwise (ERL_MESSAGE_TOKEN).
-#[derive(Default)]
-pub(crate) enum SeqState {
-    #[default]
-    Undefined,
-    Nil,
-    Token(Box<Token>),
-}
-
-/// Whether receiving a message in this state touches the process's token.
+/// The token tuple's view (`tuple_val(token)`).
 #[inline(always)]
-pub(crate) fn needs_receive(state: &SeqState, process: &Process) -> bool {
-    match state {
-        SeqState::Undefined => false,
-        SeqState::Nil => has_token(process),
-        SeqState::Token(_) => true,
-    }
+fn t_tuple(token: Term) -> Tuple<'static> {
+    Tuple::try_from(token)
+        .ok()
+        .filter(|tuple| tuple.arity() == 5)
+        .expect("a seq_trace token is a five-tuple")
+}
+
+/// `SEQ_TRACE_T_*(token)`.
+#[inline(always)]
+fn t_elem(token: Term, index: usize) -> Term {
+    t_tuple(token).get(index).expect("token element")
+}
+
+/// `unsigned_val(SEQ_TRACE_T_*(token))` of a small element.
+#[inline(always)]
+fn t_unsigned(token: Term, index: usize) -> u64 {
+    t_elem(token, index)
+        .as_small()
+        .expect("a token counter is a small") as u64
+}
+
+fn t_flags(token: Term) -> u64 {
+    t_unsigned(token, T_FLAGS)
+}
+
+fn make_small(value: u64) -> Term {
+    Term::small(value as i64).expect("a seq_trace counter is a small")
+}
+
+/// `is_tuple(token) && arityval == 5` with small flags, serial and lastcnt: the shape a `*_TT`
+/// control message must carry.
+// Port of erts/emulator/beam/dist.c (erts_net_message: the token of the *_TT operations),
+// OTP-29.1.1.
+pub(crate) fn is_token(token: Term) -> bool {
+    Tuple::try_from(token).ok().is_some_and(|tuple| {
+        tuple.arity() == 5
+            && [T_FLAGS, T_SERIAL, T_LASTCNT].into_iter().all(|index| {
+                tuple
+                    .get(index)
+                    .and_then(Term::as_small)
+                    .is_some_and(|value| value >= 0)
+            })
+    })
+}
+
+/// `have_seqtrace(SEQ_TRACE_TOKEN(p))`.
+#[inline(always)]
+pub(crate) fn has_token(process: &Process) -> bool {
+    process.heap.abi.seq_trace_token != Term::NIL
+}
+
+/// `SEQ_TRACE_TOKEN(p)`: `NIL` or the token tuple on the process heap.
+#[inline(always)]
+pub(crate) fn token_of(process: &Process) -> Term {
+    process.heap.abi.seq_trace_token
 }
 
 struct SeqEvent {
     kind: &'static str,
-    sender: OwnedTerm,
     receiver: OwnedTerm,
     info: OwnedTerm,
 }
 
-#[inline(always)]
-pub(crate) fn has_token(process: &Process) -> bool {
-    process.seq_trace_token.is_some()
-}
 fn badarg() -> VmError {
     VmError::Trap(crate::exceptions::Trap::error(Term::atom(
         arinsal_term::atoms::BADARG,
     )))
-}
-/// The process's token for `process_info(Pid, sequential_trace_token)`.
-/// Port of erts/emulator/beam/erl_bif_info.c:2140 (ERTS_PI_IX_SEQUENTIAL_TRACE_TOKEN),
-/// OTP-29.1.1.
-pub(crate) fn token_of(process: &Process) -> Option<Token> {
-    process.seq_trace_token.as_deref().cloned()
-}
-fn token(process: &mut Process) -> Option<Token> {
-    if process.seq_trace_spawn_pending {
-        process.seq_trace_spawn_pending = false;
-        if let (Some(pid), Some(mut token)) = (process.self_pid(), process.seq_trace_token.take()) {
-            // The spawn reply the child sent (erl_process.c:12960-12965) bumped its serial.
-            token.sender = pid
-                .to_term()
-                .and_then(|p| to_owned(p).ok())
-                .unwrap_or_else(|| OwnedTerm::atom("undefined"));
-            process.heap.abi.seq_trace_clock += 1;
-            token.serial = process.heap.abi.seq_trace_clock;
-            token.lastcnt = process.heap.abi.seq_trace_lastcnt;
-            process.seq_trace_token = Some(token);
-        }
-    }
-    token_of(process)
-}
-fn put(process: &mut Process, value: Option<Token>) {
-    if value.is_none() {
-        process.seq_token_root = Term::NIL;
-    }
-    process.seq_trace_token = value.map(Box::new);
 }
 
 /// The `enabled` answer of the system tracer for `tracee` (erl_tracer_nif.c:114-140): a pid or
@@ -127,21 +128,22 @@ fn to_pid_term(term: &OwnedTerm) -> Option<Pid> {
     Some(Pid::new(*id, *serial))
 }
 
+/// `seq_trace_update_serial(p)`: the token's sender, serial and lastcnt are written in place.
+/// `pid` is `p->common.id`.
 // Port of erts/emulator/beam/erl_trace.c:918-940 (seq_trace_update_serial), OTP-29.1.1.
-fn update_serial(process: &mut Process, pid: Pid) -> Option<Token> {
-    if tracer_enabled(process, pid) == Some(false) {
-        return None;
+pub(crate) fn update_serial(process: &mut Process, pid: Pid) -> bool {
+    if !has_token(process) || tracer_enabled(process, pid) == Some(false) {
+        return false;
     }
-    let mut token = token(process)?;
-    token.sender = pid
-        .to_term()
-        .and_then(|p| to_owned(p).ok())
-        .unwrap_or_else(|| OwnedTerm::atom("undefined"));
+    let token = t_tuple(token_of(process));
+    token.set(
+        T_SENDER,
+        pid.to_term().expect("a local process has an internal pid"),
+    );
     process.heap.abi.seq_trace_clock += 1;
-    token.serial = process.heap.abi.seq_trace_clock;
-    token.lastcnt = process.heap.abi.seq_trace_lastcnt;
-    put(process, Some(token.clone()));
-    Some(token)
+    token.set(T_SERIAL, make_small(process.heap.abi.seq_trace_clock));
+    token.set(T_LASTCNT, make_small(process.heap.abi.seq_trace_lastcnt));
+    true
 }
 
 // Port of erts/emulator/beam/erl_trace.c (`erts_set_system_seq_tracer`), OTP-29.1.1.
@@ -203,126 +205,26 @@ pub(crate) fn system_tracer_info(process: &mut Process) -> Result<Term, VmError>
         .map_err(|e| VmError::Unsupported(format!("seq tracer info tuple: {e:?}")))
 }
 
-// Port of erts/emulator/beam/erl_bif_trace.c:3109-3125 (erts_seq_trace, sequential_trace_token), OTP-29.1.1.
-pub(crate) fn set_token_value(
-    process: &mut Process,
-    _pid: Pid,
-    value: Term,
-) -> Result<Term, VmError> {
-    if value != Term::NIL {
-        return Err(badarg());
-    }
-    let old = token(process);
-    put(process, None);
-    token_term(process, old.as_ref())
-}
-
-// Port of erts/emulator/beam/erl_bif_trace.c:3133 (new_seq_trace_token), OTP-29.1.1.
-fn token_term(process: &mut Process, token: Option<&Token>) -> Result<Term, VmError> {
-    let Some(token) = token else {
-        return Ok(Term::NIL);
-    };
-    Ok(token.build_on(&mut arinsal_term::ProcessHeapHandle(&mut process.heap)))
-}
-
-impl Token {
-    /// The token of a `*_TT` distribution operation: `[]` is no token, a five-tuple
-    /// `{Flags, Label, Serial, From, LastCnt}` is one; anything else is not a token (the
-    /// control message is invalid).
-    // Port of erts/emulator/beam/dist.c (erts_net_message, `token = tuple[N]` of the *_TT
-    // cases) and erl_process.h (SEQ_TRACE_T_FLAGS .. SEQ_TRACE_T_LASTCNT), OTP-29.1.1.
-    pub(crate) fn from_dist(term: &OwnedTerm) -> Result<Option<Box<Token>>, ()> {
-        match term {
-            OwnedTerm::Nil => Ok(None),
-            OwnedTerm::Tuple(fields) => match fields.as_slice() {
-                [
-                    OwnedTerm::Int(flags),
-                    label,
-                    OwnedTerm::Int(serial),
-                    sender,
-                    OwnedTerm::Int(lastcnt),
-                ] if *flags >= 0 && *serial >= 0 && *lastcnt >= 0 => Ok(Some(Box::new(Token {
-                    label: label.clone(),
-                    flags: *flags as u64,
-                    serial: *serial as u64,
-                    sender: sender.clone(),
-                    lastcnt: *lastcnt as u64,
-                    heap_ref: Term::NIL,
-                }))),
-                _ => Err(()),
-            },
-            _ => Err(()),
-        }
-    }
-
-    /// The five-tuple a `*_TT` control message carries.
-    // Port of erts/emulator/beam/dist.c (erts_dsig_send_msg: `token` in the control tuple),
-    // OTP-29.1.1.
-    pub(crate) fn to_dist(&self) -> OwnedTerm {
-        OwnedTerm::tuple(vec![
-            OwnedTerm::Int(self.flags as i64),
-            self.label.clone(),
-            OwnedTerm::Int(self.serial as i64),
-            self.sender.clone(),
-            OwnedTerm::Int(self.lastcnt as i64),
-        ])
-    }
-
-    /// `can_send_seqtrace_token(ctx, token)`: a peer without `DFLAG_BIG_SEQTRACE_LABELS`
-    /// takes only labels that are small on a 32-bit emulator.
-    // Port of erts/emulator/beam/dist.c (can_send_seqtrace_token), OTP-29.1.1.
-    pub(crate) fn can_send_to(&self, big_labels: bool) -> bool {
-        const TAG_IMMED1_SIZE: u32 = 4;
-        big_labels
-            || matches!(self.label, OwnedTerm::Int(label)
-                if label <= i64::from(i32::MAX >> TAG_IMMED1_SIZE)
-                    && label >= i64::from(i32::MIN >> TAG_IMMED1_SIZE))
-    }
-
-    /// Where the copy of this token that travels with a queued message lives.
-    pub(crate) fn heap_ref(&self) -> Term {
-        self.heap_ref
-    }
-
-    pub(crate) fn heap_ref_mut(&mut self) -> &mut Term {
-        &mut self.heap_ref
-    }
-
-    /// The five-tuple built on `heap`.
-    // Port of erts/emulator/beam/erl_message.c (`erts_send_message`, copying `SEQ_TRACE_TOKEN`),
-    // OTP-29.1.1.
-    pub(crate) fn build_on<H: arinsal_term::HeapAlloc>(&self, heap: &mut H) -> Term {
-        let fields = [
-            OwnedTerm::Int(self.flags as i64),
-            self.label.clone(),
-            OwnedTerm::Int(self.serial as i64),
-            self.sender.clone(),
-            OwnedTerm::Int(self.lastcnt as i64),
-        ];
-        let mut values = Vec::with_capacity(fields.len());
-        for field in &fields {
-            values.push(from_owned(field, heap).expect("a live seq-trace token is representable"));
-        }
-        TermBuilder::new(heap)
-            .tuple(&values)
-            .expect("a five-element seq-trace token fits its HAlloc heap")
-    }
-
-    /// Words the token takes on a heap: `size_object` of the five-tuple a send copies along
-    /// with the message.
-    // Port of erts/emulator/beam/erl_message.c (erts_send_message, seq_trace_size), OTP-29.1.1.
-    pub(crate) fn heap_words(&self) -> usize {
-        let mut scratch = arinsal_term::VecHeap::new();
-        arinsal_term::size_object(self.build_on(&mut scratch))
-    }
+/// The token of a `*_TT` distribution operation, as the peer's control message carries it.
+/// `None`: the peer cannot take the label (`can_send_seqtrace_token`), the token is left out.
+// Port of erts/emulator/beam/dist.c (can_send_seqtrace_token), OTP-29.1.1.
+pub(crate) fn dist_token_for(token: Term, big_labels: bool) -> Option<Term> {
+    const TAG_IMMED1_SIZE: u32 = 4;
+    let label = t_elem(token, T_LABEL);
+    (big_labels
+        || label.as_small().is_some_and(|label| {
+            label <= i64::from(i32::MAX >> TAG_IMMED1_SIZE)
+                && label >= i64::from(i32::MIN >> TAG_IMMED1_SIZE)
+        }))
+    .then_some(token)
 }
 
 pub(crate) fn get_token_term(process: &mut Process, _pid: Pid) -> Result<Term, VmError> {
-    let token = token(process);
-    token_term(process, token.as_ref())
+    Ok(token_of(process))
 }
 
-/// Attach the sender's current token to an ordinary message and emit its send event.
+/// `seq_trace_update_serial(sender)` and the send event of `erts_send_message`: the token the
+/// message then carries (`SEQ_TRACE_TOKEN(sender)`, copied by the caller).
 // Port of erts/emulator/beam/erl_message.c:739-757 (erts_send_message, seq trace), OTP-29.1.1.
 pub(crate) fn on_send(
     process: &mut Process,
@@ -330,51 +232,50 @@ pub(crate) fn on_send(
     pid: Pid,
     receiver: Term,
     message: Term,
-) -> Option<Box<Token>> {
-    let token = update_serial(process, pid)?;
+) -> Term {
+    update_serial(process, pid);
+    let token = token_of(process);
     if let (Ok(receiver), Ok(message)) = (to_owned(receiver), to_owned(message)) {
         emit(
             process,
             ctx,
             pid,
-            &token,
+            token,
             SeqEvent {
                 kind: "send",
-                sender: token.sender.clone(),
                 receiver,
                 info: message,
             },
         );
     }
-    Some(Box::new(token))
+    token
 }
 
-/// Adopt a message token at the successful receive boundary.
+/// `ERL_MESSAGE_TOKEN(msgp)` of the matched message, at the successful receive: `NIL`
+/// clears the process token, `am_undefined` leaves it, a token tuple is adopted without a
+/// copy.
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1092-1146 (beam_jit_remove_message),
 // OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn remove_message_token(process: &mut Process, token: Term, message: Term) {
+    if token == Term::NIL {
+        process.heap.abi.seq_trace_token = Term::NIL;
+    } else if token != Term::atom(arinsal_term::atoms::UNDEFINED) {
+        on_receive(process, token, message);
+    }
+}
+
 #[cold]
 #[inline(never)]
-pub(crate) fn on_receive(process: &mut Process, state: SeqState, message: Term) {
+fn on_receive(process: &mut Process, token: Term, message: Term) {
+    process.heap.abi.seq_trace_token = token;
+    let serial = t_unsigned(token, T_SERIAL);
+    process.heap.abi.seq_trace_lastcnt = serial;
+    process.heap.abi.seq_trace_clock = process.heap.abi.seq_trace_clock.max(serial);
     let Some(pid) = process.self_pid() else {
         return;
     };
-    let token = match state {
-        // A message from a port leaves the token alone (msg_instrs.tab:177).
-        SeqState::Undefined => return,
-        SeqState::Nil => {
-            put(process, None);
-            return;
-        }
-        SeqState::Token(token) => *token,
-    };
     let message = to_owned(message).unwrap_or_else(|_| OwnedTerm::atom("undefined"));
-    process.heap.abi.seq_trace_lastcnt = token.serial;
-    process.heap.abi.seq_trace_clock = process.heap.abi.seq_trace_clock.max(token.serial);
-    // Port of erts/emulator/beam/jit/beam_jit_common.cpp (beam_jit_remove_message), OTP-29.1.1:
-    // SEQ_TRACE_TOKEN(c_p) becomes the message's own token tuple, no copy.
-    let mut token = token;
-    process.seq_token_root = std::mem::replace(&mut token.heap_ref, Term::NIL);
-    put(process, Some(token.clone()));
     let receiver = pid
         .to_term()
         .and_then(|p| to_owned(p).ok())
@@ -383,17 +284,17 @@ pub(crate) fn on_receive(process: &mut Process, state: SeqState, message: Term) 
         process,
         None,
         pid,
-        &token,
+        token,
         SeqEvent {
             kind: "receive",
-            sender: token.sender.clone(),
             receiver,
             info: message,
         },
     );
 }
 
-/// A link exit signal sent by an exiting process: a send of `{'EXIT', From, Reason}`.
+/// A link exit signal sent by an exiting process: a send of `{'EXIT', From, Reason}`. Returns
+/// the token the signal carries (`SEQ_TRACE_TOKEN(c_p)`).
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:1700-1703,1827,1844-1870
 // (send_gen_exit_signal, do_seq_trace_output), OTP-29.1.1.
 pub(crate) fn on_exit_signal(
@@ -401,9 +302,10 @@ pub(crate) fn on_exit_signal(
     ctx: &mut RunCtx<'_, crate::Process>,
     to: Pid,
     reason: Term,
-) -> Option<Box<Token>> {
+) -> Term {
     let from = ctx.pid();
-    let token = update_serial(process, from)?;
+    update_serial(process, from);
+    let token = token_of(process);
     let owned = |term: Option<Term>| {
         term.and_then(|term| to_owned(term).ok())
             .unwrap_or_else(|| OwnedTerm::atom("undefined"))
@@ -417,52 +319,45 @@ pub(crate) fn on_exit_signal(
         process,
         Some(ctx),
         to,
-        &token,
+        token,
         SeqEvent {
             kind: "send",
-            sender: token.sender.clone(),
             receiver: owned(to.to_term()),
             info: message,
         },
     );
-    Some(Box::new(token))
+    token
 }
 
-/// The parent's side of a spawn with a token: bump the parent's serial and give the child the
-/// token.
-// Port of erts/emulator/beam/erl_process.c:12786-12832 (erl_create_process, seq trace), OTP-29.1.1.
-pub(crate) fn spawn_prepare(
-    parent: &mut Process,
-    parent_pid: Pid,
-    child: &mut Process,
-) -> Option<Token> {
-    let token = update_serial(parent, parent_pid)?;
-    child.seq_trace_token = Some(Box::new(token.clone()));
+/// The parent's side of a spawn with a token: bump the parent's serial and copy its token to
+/// the child's heap (`SEQ_TRACE_TOKEN(p) = copy_struct(token, ...)`), with the child's
+/// counters at the token's serial.
+// Port of erts/emulator/beam/erl_process.c:12786-12833 (erl_create_process, seq trace),
+// OTP-29.1.1.
+pub(crate) fn spawn_prepare(parent: &mut Process, parent_pid: Pid, child: &mut Process) {
+    update_serial(parent, parent_pid);
+    let token = token_of(parent);
+    let words = arinsal_term::size_object(token);
+    child.heap.abi.seq_trace_token =
+        arinsal_term::copy_struct(token, &mut child.heap, words).expect("token fits HAlloc");
     // The counters behave the same way on spawning as they do on messages.
-    child.heap.abi.seq_trace_clock = token.serial;
-    child.heap.abi.seq_trace_lastcnt = token.serial;
-    child.seq_trace_spawn_pending = true;
-    Some(token)
+    let serial = t_unsigned(token, T_SERIAL);
+    child.heap.abi.seq_trace_clock = serial;
+    child.heap.abi.seq_trace_lastcnt = serial;
 }
 
-/// Events of a spawn: the spawn request as a message sent and received, and the reply sent.
-/// A synchronous spawn also receives the reply at once. Returns the reply's token.
-// Port of erts/emulator/beam/erl_process.c:12818-12832 and 12980-13003, OTP-29.1.1.
-pub(crate) fn spawn_events(
+/// The spawn request presented as a message sent and received, with the token `request`
+/// the child got.
+// Port of erts/emulator/beam/erl_process.c:12818-12828 (erl_create_process: simulate
+// spawn_request message), OTP-29.1.1.
+pub(crate) fn spawn_request_events(
     parent: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
-    request: &Token,
+    request: Term,
     child: Pid,
-    messages: (OwnedTerm, OwnedTerm),
-    synchronous: bool,
-) -> Token {
-    let (request_message, reply_message) = messages;
+    message: OwnedTerm,
+) {
     let parent_pid = ctx.pid();
-    let term_of = |pid: Pid| {
-        pid.to_term()
-            .and_then(|term| to_owned(term).ok())
-            .unwrap_or_else(|| OwnedTerm::atom("undefined"))
-    };
     for kind in ["send", "receive"] {
         emit(
             parent,
@@ -471,46 +366,77 @@ pub(crate) fn spawn_events(
             request,
             SeqEvent {
                 kind,
-                sender: request.sender.clone(),
                 receiver: term_of(child),
-                info: request_message.clone(),
+                info: message.clone(),
             },
         );
     }
-    let mut reply = request.clone();
-    reply.sender = term_of(child);
-    reply.lastcnt = request.serial;
-    reply.serial = request.serial + 1;
+}
+
+/// The simulated spawn reply of a synchronous spawn, sent with the child's updated token
+/// `reply` and received by the parent at once.
+// Port of erts/emulator/beam/erl_process.c:12980-13003 (erl_create_process: synchronous
+// spawn), OTP-29.1.1.
+pub(crate) fn spawn_reply_events(
+    parent: &mut Process,
+    ctx: &mut RunCtx<'_, crate::Process>,
+    reply: Term,
+    message: OwnedTerm,
+) {
+    let parent_pid = ctx.pid();
+    let serial = t_unsigned(reply, T_SERIAL);
     emit(
         parent,
         Some(&mut *ctx),
         parent_pid,
-        &reply,
+        reply,
         SeqEvent {
             kind: "send",
-            sender: reply.sender.clone(),
             receiver: term_of(parent_pid),
-            info: reply_message.clone(),
+            info: message.clone(),
         },
     );
-    if synchronous {
-        // The parent is updated as if it had received the reply.
-        parent.heap.abi.seq_trace_lastcnt = reply.serial;
-        parent.heap.abi.seq_trace_clock = reply.serial;
-        emit(
-            parent,
-            Some(ctx),
-            parent_pid,
-            &reply,
-            SeqEvent {
-                kind: "receive",
-                sender: reply.sender.clone(),
-                receiver: term_of(parent_pid),
-                info: reply_message,
-            },
-        );
-    }
-    reply
+    // Update parent as if receive...
+    parent.heap.abi.seq_trace_lastcnt = serial;
+    parent.heap.abi.seq_trace_clock = serial;
+    emit(
+        parent,
+        Some(ctx),
+        parent_pid,
+        reply,
+        SeqEvent {
+            kind: "receive",
+            receiver: term_of(parent_pid),
+            info: message,
+        },
+    );
+}
+
+/// The send event of `erts_send_local_spawn_reply` for the copy `token` of the child's token.
+// Port of erts/emulator/beam/erl_process.c:13175-13181 (erts_send_local_spawn_reply),
+// OTP-29.1.1.
+pub(crate) fn spawn_reply_send_event(parent: &mut Process, token: Term, message: Term) {
+    let Some(parent_pid) = parent.self_pid() else {
+        return;
+    };
+    let message = to_owned(message).unwrap_or_else(|_| OwnedTerm::atom("undefined"));
+    emit(
+        parent,
+        None,
+        parent_pid,
+        token,
+        SeqEvent {
+            kind: "send",
+            receiver: term_of(parent_pid),
+            info: message,
+        },
+    );
+}
+
+fn term_of(pid: Pid) -> OwnedTerm {
+    pid.to_term()
+        .and_then(|term| to_owned(term).ok())
+        .unwrap_or_else(|| OwnedTerm::atom("undefined"))
 }
 
 /// Clear the active and queued tokens in every process.
@@ -519,28 +445,20 @@ pub(crate) fn clear_all(esdp: &arinsal_sched::ErtsSchedulerData<Process>) {
     arinsal_sched::erts_reset_seq_trace(
         esdp,
         |process| {
-            put(process, None);
+            process.heap.abi.seq_trace_token = Term::NIL;
             process.heap.abi.seq_trace_clock = 0;
             process.heap.abi.seq_trace_lastcnt = 0;
-            process.seq_trace_spawn_pending = false;
         },
         Process::erts_proc_sig_clear_seq_trace_tokens,
         crate::process::sig_queue::clear_seq_trace_token,
     );
 }
 
-fn term(process: &mut Process, owned: &OwnedTerm) -> Result<Term, VmError> {
-    from_owned(
-        owned,
-        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
-    )
-    .map_err(|e| VmError::Unsupported(format!("seq_trace term: {e:?}")))
-}
 fn emit(
     process: &mut Process,
     ctx: Option<&mut RunCtx<'_, crate::Process>>,
     tracee: Pid,
-    token: &Token,
+    token: Term,
     event: SeqEvent,
 ) {
     // Port of erts/emulator/beam/erl_trace.c:964-1024 (seq_trace_output_generic), OTP-29.1.1.
@@ -551,7 +469,7 @@ fn emit(
         "receive" => RECEIVE,
         _ => PRINT,
     };
-    if token.flags & flag == 0 {
+    if token == Term::NIL || t_flags(token) & flag == 0 {
         return;
     }
     if crate::trace::is_sensitive(process, tracee) {
@@ -567,7 +485,7 @@ fn emit(
     let Some(target_term) = from_owned(&target, &mut scratch).ok() else {
         return;
     };
-    let Some(sender) = from_owned(&event.sender, &mut scratch).ok() else {
+    let Ok(sender) = arinsal_term::copy_term(t_elem(token, T_SENDER), &mut scratch) else {
         return;
     };
     let Some(receiver) = from_owned(&event.receiver, &mut scratch).ok() else {
@@ -576,10 +494,8 @@ fn emit(
     let Some(info) = from_owned(&event.info, &mut scratch).ok() else {
         return;
     };
-    let serial = TermBuilder::new(&mut scratch).tuple(&[
-        Term::small(token.lastcnt as i64).unwrap_or(Term::NIL),
-        Term::small(token.serial as i64).unwrap_or(Term::NIL),
-    ]);
+    let serial =
+        TermBuilder::new(&mut scratch).tuple(&[t_elem(token, T_LASTCNT), t_elem(token, T_SERIAL)]);
     let Ok(serial) = serial else {
         return;
     };
@@ -598,12 +514,12 @@ fn emit(
         Term::NIL,
         detail,
     ];
-    let Ok(label) = from_owned(&token.label, &mut scratch) else {
+    let Ok(label) = arinsal_term::copy_term(t_elem(token, T_LABEL), &mut scratch) else {
         return;
     };
     values[1] = label;
-    if token.flags & (TIMESTAMP | STRICT_MONOTONIC | MONOTONIC) != 0 {
-        let Some(timestamp) = trace_timestamp(&mut scratch, token.flags) else {
+    if t_flags(token) & (TIMESTAMP | STRICT_MONOTONIC | MONOTONIC) != 0 {
+        let Some(timestamp) = trace_timestamp(&mut scratch, t_flags(token)) else {
             return;
         };
         values.push(timestamp);
@@ -645,17 +561,17 @@ fn emit(
             return;
         }
         let mut opts = Vec::new();
-        if token.flags & TIMESTAMP != 0 {
+        if t_flags(token) & TIMESTAMP != 0 {
             opts.push((
                 Term::atom(arinsal_term::atoms::TIMESTAMP),
                 Term::atom(arinsal_term::atoms::TIMESTAMP),
             ));
-        } else if token.flags & STRICT_MONOTONIC != 0 {
+        } else if t_flags(token) & STRICT_MONOTONIC != 0 {
             opts.push((
                 Term::atom(arinsal_term::atoms::TIMESTAMP),
                 Term::atom(arinsal_term::atoms::STRICT_MONOTONIC),
             ));
-        } else if token.flags & MONOTONIC != 0 {
+        } else if t_flags(token) & MONOTONIC != 0 {
             opts.push((
                 Term::atom(arinsal_term::atoms::TIMESTAMP),
                 Term::atom(arinsal_term::atoms::MONOTONIC),
@@ -704,10 +620,20 @@ fn trace_timestamp(heap: &mut arinsal_term::VecHeap, flags: u64) -> Option<Term>
     Some(monotonic)
 }
 
-/// A working copy of a process's sequential trace state, for code that sets components
-/// without the process at hand (a trace match specification's `set_seq_token`).
+/// The token fields of a [`Local`] working copy.
+#[derive(Clone)]
+struct LocalToken {
+    flags: u64,
+    label: OwnedTerm,
+    serial: u64,
+    sender: OwnedTerm,
+    lastcnt: u64,
+}
+
+/// A working copy of a process's sequential trace state, for a trace match specification's
+/// `get_seq_token` / `set_seq_token`, which run without the process at hand.
 pub(crate) struct Local {
-    token: Option<Token>,
+    token: Option<LocalToken>,
     clock: u64,
     lastcnt: u64,
     pub(crate) changed: bool,
@@ -715,29 +641,48 @@ pub(crate) struct Local {
 
 impl Local {
     pub(crate) fn of(process: &mut Process) -> Self {
-        let token = token(process);
+        let token = token_of(process);
+        let owned = |term: Term| to_owned(term).unwrap_or_else(|_| OwnedTerm::atom("undefined"));
         Self {
-            token,
+            token: (token != Term::NIL).then(|| LocalToken {
+                flags: t_flags(token),
+                label: owned(t_elem(token, T_LABEL)),
+                serial: t_unsigned(token, T_SERIAL),
+                sender: owned(t_elem(token, T_SENDER)),
+                lastcnt: t_unsigned(token, T_LASTCNT),
+            }),
             clock: process.heap.abi.seq_trace_clock,
             lastcnt: process.heap.abi.seq_trace_lastcnt,
             changed: false,
         }
     }
 
+    /// Write the copy back: a changed token is a new tuple on the process heap
+    /// (`new_seq_trace_token`).
+    // Port of erts/emulator/beam/erl_bif_trace.c (new_seq_trace_token), OTP-29.1.1.
     pub(crate) fn commit(self, process: &mut Process) {
-        if self.changed {
-            put(process, self.token);
-            process.heap.abi.seq_trace_clock = self.clock;
-            process.heap.abi.seq_trace_lastcnt = self.lastcnt;
-            // Port of erts/emulator/beam/erl_bif_trace.c (new_seq_trace_token), OTP-29.1.1: a
-            // new token is a tuple built on the process heap.
-            if let Some(token) = process.seq_trace_token.as_deref()
-                && !process.seq_token_root.is_pointer()
-            {
-                process.seq_token_root =
-                    token.build_on(&mut arinsal_term::ProcessHeapHandle(&mut process.heap));
-            }
+        if !self.changed {
+            return;
         }
+        process.heap.abi.seq_trace_clock = self.clock;
+        process.heap.abi.seq_trace_lastcnt = self.lastcnt;
+        process.heap.abi.seq_trace_token = match self.token {
+            None => Term::NIL,
+            Some(token) => {
+                let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+                let label = from_owned(&token.label, &mut heap).expect("a token label fits");
+                let sender = from_owned(&token.sender, &mut heap).expect("a token sender fits");
+                TermBuilder::new(&mut heap)
+                    .tuple(&[
+                        make_small(token.flags),
+                        label,
+                        make_small(token.serial),
+                        sender,
+                        make_small(token.lastcnt),
+                    ])
+                    .expect("a token tuple fits HAlloc")
+            }
+        };
     }
 
     pub(crate) fn has_token(&self) -> bool {
@@ -795,16 +740,12 @@ impl Local {
             None
         };
         let lastcnt = self.lastcnt;
-        let current = self.token.get_or_insert_with(|| Token {
+        let current = self.token.get_or_insert_with(|| LocalToken {
             label: OwnedTerm::Int(0),
             flags: 0,
             serial: 0,
-            sender: pid
-                .to_term()
-                .and_then(|p| to_owned(p).ok())
-                .unwrap_or(OwnedTerm::atom("undefined")),
+            sender: term_of(pid),
             lastcnt,
-            heap_ref: Term::NIL,
         });
         self.changed = true;
         Some(if let Some(bit) = bit {
@@ -832,6 +773,41 @@ impl Local {
     }
 }
 
+/// `new_seq_trace_token(p, ensure_new_heap)`: a process without a token gets
+/// `{0, 0, 0, Self, LastCnt}` on its heap; with `ensure_new_heap`, a token below
+/// `high_water` is first copied to the young heap, so a boxed label stored into it never
+/// points from a mature tuple to younger data.
+// Port of erts/emulator/beam/erl_bif_trace.c (new_seq_trace_token), OTP-29.1.1.
+fn new_seq_trace_token(process: &mut Process, pid: Pid, ensure_new_heap: bool) -> Term {
+    let token = token_of(process);
+    let token = if token == Term::NIL {
+        let lastcnt = make_small(process.heap.abi.seq_trace_lastcnt);
+        let zero = make_small(0);
+        let from = pid.to_term().expect("a local process has an internal pid");
+        TermBuilder::new(&mut process.heap)
+            .tuple(&[zero, zero, zero, from, lastcnt])
+            .expect("a token tuple fits HAlloc")
+    } else if ensure_new_heap {
+        let address = (token.tagged_word() & !3) as usize;
+        let young = process.heap.abi.high_water as usize <= address
+            && address < process.heap.abi.hend as usize;
+        if young {
+            token
+        } else {
+            let elements: Vec<Term> = t_tuple(token).elements().collect();
+            TermBuilder::new(&mut process.heap)
+                .tuple(&elements)
+                .expect("a token tuple fits HAlloc")
+        }
+    } else {
+        token
+    };
+    process.heap.abi.seq_trace_token = token;
+    token
+}
+
+/// `seq_trace:set_token/2`: `erts_seq_trace(p, Item, Value, 1)`.
+// Port of erts/emulator/beam/erl_bif_trace.c:3035-3131 (erts_seq_trace), OTP-29.1.1.
 pub(crate) fn set_component(
     process: &mut Process,
     pid: Pid,
@@ -841,18 +817,75 @@ pub(crate) fn set_component(
     let name = component
         .as_atom()
         .and_then(|atom| arinsal_term::global_atoms().text(atom))
-        .ok_or_else(badarg)?
-        .to_owned();
-    let value = to_owned(value).map_err(|_| badarg())?;
-    let mut local = Local::of(process);
-    let old = local.set_component(pid, &name, &value).ok_or_else(badarg)?;
-    local.commit(process);
-    from_owned(
-        &old,
-        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
-    )
-    .map_err(|e| VmError::Unsupported(format!("seq token result: {e:?}")))
+        .ok_or_else(badarg)?;
+    let true_ = Term::atom(arinsal_term::atoms::TRUE);
+    let false_ = Term::atom(arinsal_term::atoms::FALSE);
+    if let Some(bit) = flag_bit(name)
+        && (value == true_ || value == false_)
+    {
+        let token = t_tuple(new_seq_trace_token(process, pid, false));
+        let flags = token
+            .get(T_FLAGS)
+            .and_then(Term::as_small)
+            .expect("token flags") as u64;
+        let old = if flags & bit != 0 { true_ } else { false_ };
+        let flags = if value == true_ {
+            flags | bit
+        } else {
+            flags & !bit
+        };
+        token.set(T_FLAGS, make_small(flags));
+        return Ok(old);
+    }
+    match name {
+        "label" => {
+            let token = t_tuple(new_seq_trace_token(process, pid, !value.is_immed()));
+            let old = token.get(T_LABEL).expect("token label");
+            token.set(T_LABEL, value);
+            Ok(old)
+        }
+        "serial" => {
+            let (lastcnt, serial) = Tuple::try_from(value)
+                .ok()
+                .filter(|tuple| tuple.arity() == 2)
+                .and_then(|tuple| {
+                    let lastcnt = tuple.get(0)?;
+                    let serial = tuple.get(1)?;
+                    (lastcnt.as_small().is_some() && serial.as_small().is_some())
+                        .then_some((lastcnt, serial))
+                })
+                .ok_or_else(badarg)?;
+            let token = new_seq_trace_token(process, pid, false);
+            let old = TermBuilder::new(&mut process.heap)
+                .tuple(&[t_elem(token, T_LASTCNT), t_elem(token, T_SERIAL)])
+                .map_err(|e| VmError::Unsupported(format!("seq serial: {e:?}")))?;
+            let tuple = t_tuple(token);
+            tuple.set(T_LASTCNT, lastcnt);
+            tuple.set(T_SERIAL, serial);
+            process.heap.abi.seq_trace_clock = serial.as_small().expect("small serial") as u64;
+            process.heap.abi.seq_trace_lastcnt = lastcnt.as_small().expect("small lastcnt") as u64;
+            Ok(old)
+        }
+        _ => Err(badarg()),
+    }
 }
+
+// Port of erts/emulator/beam/erl_bif_trace.c:3109-3125 (erts_seq_trace,
+// sequential_trace_token), OTP-29.1.1.
+pub(crate) fn set_token_value(
+    process: &mut Process,
+    _pid: Pid,
+    value: Term,
+) -> Result<Term, VmError> {
+    if value != Term::NIL {
+        return Err(badarg());
+    }
+    Ok(std::mem::replace(
+        &mut process.heap.abi.seq_trace_token,
+        Term::NIL,
+    ))
+}
+
 // Port of erts/emulator/beam/erl_process.h:1820-1832 (SEQ_TRACE_* flags), OTP-29.1.1.
 fn flag_bit(name: &str) -> Option<u64> {
     Some(match name {
@@ -865,39 +898,45 @@ fn flag_bit(name: &str) -> Option<u64> {
         _ => return None,
     })
 }
+
 // Port of erts/emulator/beam/erl_bif_trace.c:3157-3214 (erl_seq_trace_info), OTP-29.1.1.
 pub(crate) fn info(process: &mut Process, _pid: Pid, component: Term) -> Result<Term, VmError> {
     let name = component
         .as_atom()
         .and_then(|atom| arinsal_term::global_atoms().text(atom))
-        .ok_or_else(badarg)?
-        .to_owned();
-    let bit = flag_bit(&name);
-    let value = match token(process) {
-        None if bit.is_some() || name == "spawn" => OwnedTerm::atom("false"),
-        None if matches!(name.as_str(), "label" | "serial") => return Ok(Term::NIL),
-        Some(t) if bit.is_some() => OwnedTerm::atom(if t.flags & bit.unwrap_or(0) != 0 {
-            "true"
+        .ok_or_else(badarg)?;
+    let bit = flag_bit(name);
+    let token = token_of(process);
+    let true_ = Term::atom(arinsal_term::atoms::TRUE);
+    let false_ = Term::atom(arinsal_term::atoms::FALSE);
+    let value = if token == Term::NIL {
+        if bit.is_some() || name == "spawn" {
+            false_
+        } else if matches!(name, "label" | "serial") {
+            return Ok(Term::NIL);
         } else {
-            "false"
-        }),
-        Some(t) if name == "label" => t.label,
-        Some(t) if name == "serial" => OwnedTerm::tuple(vec![
-            OwnedTerm::Int(t.lastcnt as i64),
-            OwnedTerm::Int(t.serial as i64),
-        ]),
-        _ => return Err(badarg()),
+            return Err(badarg());
+        }
+    } else if let Some(bit) = bit {
+        if t_flags(token) & bit != 0 {
+            true_
+        } else {
+            false_
+        }
+    } else if name == "label" {
+        t_elem(token, T_LABEL)
+    } else if name == "serial" {
+        TermBuilder::new(&mut process.heap)
+            .tuple(&[t_elem(token, T_LASTCNT), t_elem(token, T_SERIAL)])
+            .map_err(|e| VmError::Unsupported(format!("seq info serial: {e:?}")))?
+    } else {
+        return Err(badarg());
     };
-    let value = from_owned(
-        &value,
-        &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
-    )
-    .map_err(|e| VmError::Unsupported(format!("seq info: {e:?}")))?;
-    let key = term(process, &OwnedTerm::Atom(name))?;
     TermBuilder::new(&mut process.heap)
-        .tuple(&[key, value])
+        .tuple(&[component, value])
         .map_err(|e| VmError::Unsupported(format!("seq info tuple: {e:?}")))
 }
+
 // Port of erts/emulator/beam/erl_bif_trace.c:3229-3258 (seq_trace_print), OTP-29.1.1.
 pub(crate) fn print(
     process: &mut Process,
@@ -905,26 +944,24 @@ pub(crate) fn print(
     label: Option<Term>,
     message: Term,
 ) -> Result<Term, VmError> {
-    let Some(current) = token(process) else {
+    let token = token_of(process);
+    if token == Term::NIL {
         return Ok(Term::atom(arinsal_term::atoms::FALSE));
-    };
+    }
     if let Some(label) = label
-        && to_owned(label).ok().as_ref() != Some(&current.label)
+        && !arinsal_term::exact_eq(label, t_elem(token, T_LABEL))
     {
         return Ok(Term::atom(arinsal_term::atoms::FALSE));
     }
     let msg = to_owned(message).map_err(|_| badarg())?;
-    let Some(t) = update_serial(process, pid) else {
-        return Ok(Term::atom(arinsal_term::atoms::FALSE));
-    };
+    update_serial(process, pid);
     emit(
         process,
         None,
         pid,
-        &t,
+        token_of(process),
         SeqEvent {
             kind: "print",
-            sender: t.sender.clone(),
             receiver: OwnedTerm::Nil,
             info: msg,
         },
@@ -956,8 +993,9 @@ mod tests {
             Term::atom(arinsal_term::atoms::TRUE),
         )
         .unwrap();
-        similar_asserts::assert_eq!(token(&mut process).unwrap().label, OwnedTerm::Int(99));
-        similar_asserts::assert_eq!(token(&mut process).unwrap().flags & SEND != 0, true);
+        let token = token_of(&process);
+        similar_asserts::assert_eq!(t_elem(token, T_LABEL), label);
+        similar_asserts::assert_eq!(t_flags(token) & SEND != 0, true);
     }
 
     #[test]

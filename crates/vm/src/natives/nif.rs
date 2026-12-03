@@ -1867,27 +1867,36 @@ pub(super) fn charge_send_copy(words: usize) {
     }
 }
 
+/// `ERL_MESSAGE_TOKEN` of a message sent from an independent `msg_env`: `am_undefined`
+/// without a calling process, otherwise `SEQ_TRACE_TOKEN(c_p)` (after its send event) copied
+/// into the message (`make_copy(msg_env, stoken)`).
 // Port of erts/emulator/beam/erl_nif.c:904-943 (enif_send: token for independent msg_env),
 // OTP-29.1.1.
 pub(super) fn message_env_seq_token(
     sender: Pid,
     target: Pid,
-    message: Term,
-) -> crate::seq_trace::SeqState {
-    use crate::seq_trace::SeqState;
+    message: &mut crate::process::Message,
+) {
+    let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
     let Some(current) = current_nif() else {
-        return SeqState::Undefined;
+        message.set_token(undefined);
+        return;
     };
-    let update = |process: &mut Process| {
-        crate::seq_trace::on_send(process, None, sender, target.into(), message)
-            .map_or(SeqState::Nil, SeqState::Token)
+    let term = message.term();
+    let mut update = |process: &mut Process| {
+        let token = if crate::seq_trace::has_token(process) {
+            crate::seq_trace::on_send(process, None, sender, target.into(), term)
+        } else {
+            Term::NIL
+        };
+        message.copy_token(token);
     };
     if let Some(dirty) = current.dirty {
         crate::raw::dirty_shadow::with_main_lock(dirty.process, update)
     } else if let Some(process) = crate::natives::raw::current_nif_proc(current.c_p) {
         update(process)
     } else {
-        SeqState::Undefined
+        message.set_token(undefined);
     }
 }
 

@@ -33,7 +33,7 @@ fn reply_heap_allocation_uses_main_lock_and_queue_mode() {
                     |mut node| {
                         storage = Some((
                             node.heap_fragment().is_some(),
-                            super::queued(&node).has_heap_frag(),
+                            node.message_words().has_heap_frag(),
                         ));
                     },
                 );
@@ -75,7 +75,7 @@ fn off_heap_message_fragment_stays_outside_gc_roots_until_removed() {
     assert!(process.inbox.gc_root_snapshot().1.is_empty());
     assert_eq!(process.heap.total_heap_size_words(), heap_words);
     process.collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, &mut [], &mut [], 0);
-    let term = super::queued_term(process.inbox.entries.peek().unwrap());
+    let term = process.inbox.entries.peek().unwrap().term;
     process.remove_message();
     assert_eq!(
         arinsal_term::to_owned(term).unwrap(),
@@ -93,21 +93,13 @@ fn on_heap_message_is_a_gc_root_in_the_process_heap() {
     // The fetched message keeps its fragment until a collection moves it onto the heap.
     assert!(process.inbox.gc_root_snapshot().1.is_empty());
     // `data.attached != NULL`: the message is not on the heap yet.
-    assert!(
-        super::queued(process.inbox.entries.peek().unwrap())
-            .data
-            .is_some()
-    );
+    assert!(process.inbox.entries.peek().unwrap().data.is_some());
     process.collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, &mut [], &mut [], 0);
     assert_eq!(process.inbox.gc_root_snapshot().1.len(), 1);
     assert_eq!(process.inbox.entries.len(), 1);
-    assert!(
-        super::queued(process.inbox.entries.peek().unwrap())
-            .data
-            .is_none()
-    );
+    assert!(process.inbox.entries.peek().unwrap().data.is_none());
     process.collect_heap_roots_objv(arinsal_term::raw::INVALID_HFRAG_PTR, &mut [], &mut [], 0);
-    let term = super::queued_term(process.inbox.entries.peek().unwrap());
+    let term = process.inbox.entries.peek().unwrap().term;
     process.remove_message();
     assert_eq!(
         arinsal_term::to_owned(term).unwrap(),
@@ -354,12 +346,50 @@ fn queued_event_stays_compact() {
     type Event = arinsal_sched::Event<Message>;
     type Header = arinsal_term::message::SignalNode<Event>;
     type Node = arinsal_term::message::OwnedSignal<Event>;
-    assert_eq!(std::mem::size_of::<Message>(), 32);
+    // `Message` is the signal data of a message-carrying signal: `data`, `m[0]`, `m[1]` and
+    // the alternative-action and exit attributes.
+    assert_eq!(std::mem::size_of::<Message>(), 40);
     assert_eq!(std::mem::size_of::<arinsal_sched::Signal<Message>>(), 32);
     assert_eq!(std::mem::size_of::<Event>(), 40);
     assert_eq!(std::mem::size_of::<Header>(), 24);
-    assert_eq!(Node::VALUE_OFFSET, 32);
-    assert_eq!(Node::NODE_BYTES, 72);
+    // erl_message.h: a message without a fragment is an `ErtsMessageRef` (`MSG_REF` block,
+    // `message_ref_alloc`), 40 bytes, with no signal value; `sizeof(ErtsMessage)` adds the
+    // `ErlHeapFragment` with its one-word `mem`.
+    assert_eq!(Node::MESSAGE_REF_BYTES, 40);
+    assert_eq!(Node::ERTS_MESSAGE_BYTES, 88);
+}
+
+/// The allocated node starts with the erl_message.h `ErtsMessageRef` prefix on x86_64 and
+/// arm64: `next` 0, `data` 8, `m[0]` (ERL_MESSAGE_TERM) 16, `m[1]` (ERL_MESSAGE_TOKEN) 24,
+/// `m[2]` (ERL_MESSAGE_FROM) 32, `sizeof(ErtsMessageRef)` 40.
+#[test]
+fn message_node_prefix_matches_erl_message_h() {
+    use arinsal_term::message::ErtsMessageRef;
+    arinsal_difftest::start_test_allocators();
+    assert_eq!(ErtsMessageRef::DATA_OFFSET, 8);
+    assert_eq!(ErtsMessageRef::TERM_OFFSET, 16);
+    assert_eq!(ErtsMessageRef::TOKEN_OFFSET, 24);
+    assert_eq!(ErtsMessageRef::FROM_OFFSET, 32);
+    assert_eq!(std::mem::size_of::<ErtsMessageRef>(), 40);
+    // `OwnedSignal::from` reads the word at `offsetof(AllocatedSignal, from)`, which the term
+    // crate asserts is 32.
+    // `ERL_MESSAGE_TERM` is `m[0]`, word 2 of the node, where generated code loads it.
+    assert_eq!(super::ERTS_MESSAGE_TERM_OFFSET, 16);
+    let from = Term::pid(77, 0).expect("local pid");
+    let term = Term::small(5).expect("small");
+    let mut message = Message::immediate(term);
+    message.token = Term::NIL;
+    let node = arinsal_sched::plain_message_node(from, message);
+    assert_eq!(node.from(), from);
+    let base = node.raw_header().as_ptr() as usize;
+    let words = node.message_words();
+    assert_eq!(std::ptr::from_ref(&words.data) as usize - base, 8);
+    assert_eq!(std::ptr::from_ref(&words.term) as usize - base, 16);
+    assert_eq!(std::ptr::from_ref(&words.token) as usize - base, 24);
+    assert_eq!(
+        (words.data.is_none(), words.term, words.token),
+        (true, term, Term::NIL)
+    );
 }
 
 /// Live `Process` fields native fragments read in the 768-byte erts prefix.
@@ -419,7 +449,7 @@ fn sig_qs_fields_are_at_their_exported_offsets() {
     assert_eq!(queue.entries.first_field(), save);
     let term_at = node.as_ptr() as usize + super::ERTS_MESSAGE_TERM_OFFSET;
     assert_eq!(
-        std::ptr::from_ref(&super::queued(queue.entries.peek().expect("peek")).term) as usize,
+        std::ptr::from_ref(&queue.entries.peek().expect("peek").term) as usize,
         term_at
     );
     similar_asserts::assert_eq!(super::PROCESS_SIGQ_FIRST_OFFSET, 312);

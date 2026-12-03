@@ -137,3 +137,65 @@ fn smoke_driver_matches_erl() {
         panic!("drv_smoke differs:\n{}", diffs.join("\n"));
     }
 }
+
+#[test]
+fn ddll_driver_list_reload_and_owner_exit_match_erl() {
+    if !common::isolate_dyld_environment("ddll_driver_list_reload_and_owner_exit_match_erl") {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("arinsal-ddll-list-{}", std::process::id()));
+    let reload = dir.join("reload");
+    std::fs::create_dir_all(&reload).expect("create driver directories");
+    compile_driver(&dir, "smoke_drv", &[]);
+    compile_driver(&dir, "latiné", &[r#"-DDRV_NAME="latin\303\251""#]);
+    std::fs::copy(dir.join("smoke_drv.so"), reload.join("smoke_drv.so"))
+        .expect("copy reload fixture");
+    let args = [
+        OwnedTerm::list(
+            dir.to_str()
+                .unwrap()
+                .bytes()
+                .map(|b| OwnedTerm::Int(b.into()))
+                .collect(),
+        ),
+        OwnedTerm::list(
+            reload
+                .to_str()
+                .unwrap()
+                .bytes()
+                .map(|b| OwnedTerm::Int(b.into()))
+                .collect(),
+        ),
+    ];
+
+    let erl = RefErl::start().expect("erl reference node");
+    let source = include_str!("../../../drv/tests/fixtures/ddll_driver_list.erl");
+    let beam = erl
+        .compile_named("ddll_driver_list", source, &[])
+        .expect("compile DDLL lifecycle");
+    erl.load("ddll_driver_list", &beam)
+        .expect("load DDLL lifecycle");
+    let options = CallOptions {
+        timeout_ms: Some(45_000),
+        ..CallOptions::default()
+    };
+    let expected = match erl
+        .call_opts("ddll_driver_list", "run", &args, &options)
+        .result
+    {
+        CallResult::Ok(term) => term,
+        other => panic!("DDLL lifecycle on erl: {other:?}"),
+    };
+    drop(erl);
+
+    std::fs::write(dir.join("ddll_driver_list.beam"), beam).expect("write fixture beam");
+    let mut vm = common::node_with_dir(&dir);
+    let mut heap = arinsal_term::ProcessHeap::with_words(512);
+    let args = args.map(|arg| arinsal_term::from_owned(&arg, &mut heap).expect("driver path term"));
+    let actual = vm
+        .eval_scheduled("ddll_driver_list", "run", &args, 1)
+        .expect("DDLL lifecycle on Arinsal")
+        .term;
+    std::fs::remove_dir_all(&dir).expect("remove driver directories");
+    similar_asserts::assert_eq!(actual, expected);
+}

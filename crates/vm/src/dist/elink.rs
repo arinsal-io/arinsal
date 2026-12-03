@@ -240,7 +240,7 @@ pub(crate) fn send_link_exit_noconnection(runtime: &crate::process::Runtime, dis
             from,
             Term::atom(arinsal_term::atoms::NOCONNECTION),
             Some(dist.connection_id),
-            None,
+            Term::NIL,
         );
         scheduler.proc_queue_signal(from, to, node);
     }

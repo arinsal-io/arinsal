@@ -32,21 +32,30 @@ pub(crate) enum FlushSignals {
 
 /// Clear the token slot of a queued message or a signal that carries one.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (clear_seq_trace_token), OTP-29.1.1.
-pub(crate) fn clear_seq_trace_token(event: &mut Event<Message>) {
+pub(crate) fn clear_seq_trace_token(node: MessageNodePtr) {
+    if let Some(message) = MessageNode::message_mut_of(node) {
+        // ERTS_CLEAR_SEQ_TOKEN of a message: `ERL_MESSAGE_TOKEN(mp)`, word 3 of its node.
+        message.token = Term::NIL;
+        return;
+    }
+    let Some(event) = MessageNode::value_mut_of(node) else {
+        MessageNode::clear_altact_seq_token_of(node);
+        return;
+    };
     let message = match &mut event.payload {
-        Payload::Message(message, _) => message,
+        Payload::Message(message) => message,
         Payload::Signal(Signal::Exit { reason, .. } | Signal::MonitorDown { reason, .. }) => {
             reason.as_mut()
         }
         Payload::Signal(Signal::DistExit(exit)) => &mut exit.reason,
         Payload::Signal(Signal::DistSpawnReply(_, token)) => {
-            *token = None;
+            *token = Term::NIL;
             return;
         }
         Payload::Signal(_) => return,
     };
-    message.take_seq_token();
-    message.seq_nil = true;
+    // ERTS_CLEAR_SEQ_TOKEN: the token words stay in the message's data.
+    message.token = Term::NIL;
 }
 
 impl Process {
@@ -57,9 +66,9 @@ impl Process {
         self.inbox
             .entries
             .iter_mut()
-            .for_each(clear_seq_trace_token);
-        for (_, event) in self.sig_cont_mut().into_iter_mut() {
-            clear_seq_trace_token(event);
+            .for_each(|message| message.token = Term::NIL);
+        for node in self.sig_cont_mut().nodes() {
+            clear_seq_trace_token(node);
         }
     }
 
@@ -239,13 +248,13 @@ impl Process {
     pub(super) fn convert_prepared_signal(
         &mut self,
         next: SaveField,
-        mut node: MessageNode,
+        node: MessageNode,
         priority: bool,
         traced: bool,
     ) -> (SaveField, i32) {
-        node.set_tag(sigtag::msg_tag(false));
+        debug_assert!(node.is_message());
         if priority {
-            let from = node.message_from();
+            let from = node.from();
             let (field, term, cnt) = self.insert_prio_message(node);
             if traced {
                 let probe = *self
@@ -291,11 +300,13 @@ impl Process {
         traced: bool,
     ) -> (SaveField, i32) {
         if priority {
-            let node = self.sig_cont_mut().remove_nm_sig(signal, None);
+            let node = prepared_into_message(self.sig_cont_mut().remove_nm_sig(signal, None));
             self.convert_prepared_signal(next, node, true, traced)
         } else {
+            let event = MessageNode::value_mut_of(signal).expect("prepared exit signal");
+            let words = prepared_mut(event).take_prepared_words();
             self.sig_cont_mut()
-                .convert_prepared_sig_to_msg(signal, traced);
+                .convert_prepared_sig_to_msg(signal, words, traced);
             if !traced {
                 crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                     &mut self.psd,
@@ -329,9 +340,8 @@ impl Process {
             }
             self.sig_cont_mut().change_mlenoffs(-1);
             let runtime = self.runtime;
-            let term = self.inbox.entries.with_signal_at(*cursor, |event, _| {
-                let from = event.message_from();
-                let message = queued_mut(event);
+            let from = self.inbox.entries.from_at(*cursor);
+            let term = self.inbox.entries.with_message_at(*cursor, |message, _| {
                 if message.is_external() {
                     cnt += 50;
                     if !super::message::erts_proc_sig_decode_dist(Some(runtime), message, false) {
@@ -483,7 +493,7 @@ impl Process {
                 }
                 'exit: {
                     let normal_kills = message.normal_kills;
-                    let seq_token = message.take_seq_token();
+                    let token = message.exit_signal_token();
                     let reason = message.into_receiver(self);
                     if reason == Term::atom(arinsal_term::atoms::KILL) {
                         // Port of erts/emulator/beam/erl_proc_sig_queue.c:4766-4782
@@ -496,10 +506,7 @@ impl Process {
                     if self.trap_exit() {
                         let tuple = self.trapped_exit_tuple(4, |_| from_term, reason);
                         let mut message = Message::immediate(tuple);
-                        message.seq_nil = seq_token.is_none();
-                        if let Some(token) = seq_token {
-                            message.attach_seq_token(token);
-                        }
+                        message.token = token;
                         self.push_converted_message(next, from_term, message, priority, traced);
                         // handle_exit_signal (erl_proc_sig_queue.c:4633-4800): converted, `cnt = 1`.
                         break 'exit 1;
@@ -670,7 +677,7 @@ impl Process {
         &mut self,
         ctx: &mut RunCtx<'_, crate::Process>,
         shared: &arinsal_sched::SharedPayload,
-        token: Option<Box<crate::seq_trace::Token>>,
+        token: Term,
         next: SaveField,
         traced: bool,
     ) -> i32 {
@@ -693,7 +700,7 @@ impl Process {
         // The tag to patch into the resulting message (`mdep->u.name`). The message is built in
         // a fragment of its own, as erts converts the signal and its fragment into it.
         let tag = crate::dist::spawn_reply_tag_of(omon.info());
-        let (tag, heap) = crate::dist::spawn_reply_fragment(tag, data, token.as_deref());
+        let (tag, heap) = crate::dist::spawn_reply_fragment(tag, data, token);
         let mut convert_to_message = true;
         let adjust_monitor;
         if !data.is_success() {
@@ -921,20 +928,18 @@ impl Process {
         if linked {
             if self.trap_exit() {
                 self.inbox.entries.with_signal_at(next, |event, _| {
-                    let message = queued_mut(event);
-                    message.term = data.message;
-                    message.seq_nil = message
-                        .fragment()
-                        .is_none_or(|fragment| fragment.seq_token.is_none());
+                    prepared_mut(event).term = data.message;
                 });
                 let (_, cost) =
                     self.convert_prepared_exit_signal(next, signal, prio_link_removed, traced);
                 cnt += cost;
                 Self::erts_proc_notify_new_message(&self.heap.abi.state);
             } else if data.reason != Term::atom(arinsal_term::atoms::NORMAL) {
+                // erl_proc_sig_queue.c:4776-4779 (handle_exit_signal): `data.attached =
+                // ERTS_MSG_COMBINED_HFRAG`, `ERL_MESSAGE_TERM(sig) = xsigd->message`.
                 let mut node = self.sig_cont_mut().remove_nm_sig(signal, None);
-                queued_mut(&mut node).term = data.message;
-                self.erts_save_message_in_proc(node);
+                prepared_mut(&mut node).term = data.message;
+                self.erts_save_message_in_proc(prepared_into_message(node));
                 self.erts_set_self_exiting(ctx, data.reason);
                 cnt += 1;
                 exited = true;
@@ -1047,7 +1052,7 @@ impl Process {
         {
             return 2;
         }
-        let seq_token = message.take_seq_token();
+        let token = message.exit_signal_token();
         let reason = message.into_receiver(self);
         if self.trap_exit() && (linked || reason != Term::atom(arinsal_term::atoms::KILL)) {
             let tuple = self.trapped_exit_tuple(
@@ -1056,10 +1061,7 @@ impl Process {
                 reason,
             );
             let mut message = Message::immediate(tuple);
-            message.seq_nil = seq_token.is_none();
-            if let Some(token) = seq_token {
-                message.attach_seq_token(token);
-            }
+            message.token = token;
             self.push_converted_message(next, sender, message, prio, traced);
             if was_linked {
                 self.trace_getting_unlinked(ctx, from);

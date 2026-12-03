@@ -31,13 +31,20 @@ impl Task for Collector {
         esdp.with_ctx(c_p, |c_p, ctx| {
             let this = c_p.task();
             while let Some(node) = ctx.receive() {
-                let entry = match node.into_value().payload {
-                    Payload::Message(n, from) => (
+                let from = node.from();
+                if node.is_message() {
+                    let (message, _) = node.split_message();
+                    let n = message.term.as_small().expect("a small message") as u32;
+                    let entry = (
                         ctx.pid(),
                         Pid::from_term(from).expect("a pid sender"),
                         n,
                         false,
-                    ),
+                    );
+                    this.output.lock().unwrap().push(entry);
+                    continue;
+                }
+                let entry = match node.into_value().payload {
                     Payload::Signal(Signal::Unlink { from, id }) => {
                         (ctx.pid(), Pid::from_term(from).unwrap(), id as u32, true)
                     }
@@ -451,10 +458,15 @@ fn worker_blocks_preserve_sender_message_signal_order() {
                 }
                 WorkKind::Sink(output) => {
                     while let Some(node) = ctx.receive() {
+                        let sender = node.from();
+                        if node.is_message() {
+                            let (message, _) = node.split_message();
+                            let value = message.term.as_small().expect("a small message") as u32;
+                            let from = Pid::from_term(sender).expect("a pid sender");
+                            output.lock().unwrap().push((from, value));
+                            continue;
+                        }
                         let (from, sequence) = match node.into_value().payload {
-                            Payload::Message(value, from) => {
-                                (Pid::from_term(from).expect("a pid sender"), value)
-                            }
                             Payload::Signal(Signal::Unlink { from, id }) => {
                                 (Pid::from_term(from).unwrap(), id as u32)
                             }

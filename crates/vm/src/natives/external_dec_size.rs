@@ -10,7 +10,7 @@ use arinsal_term::erl_term::BIG_ARITY_MAX;
 #[derive(Default)]
 pub(crate) struct B2tSizeState {
     walk: Option<B2tSizeWalk>,
-    pub(super) validation: Option<B2tValidation>,
+    pub(crate) validation: Option<B2tValidation>,
 }
 
 /// Fields saved by `decoded_size` only when the size pass yields.
@@ -26,12 +26,7 @@ struct B2tSizeWalk {
     terms: u32,
 }
 
-/// The byte range accepted by the size pass, for the unchecked reads of `dec_term`.
-#[derive(Clone, Copy)]
-pub(super) struct B2tValidation {
-    input_ptr: usize,
-    input_len: usize,
-}
+pub(super) use arinsal_term::dist_ext::B2tValidation;
 
 /// Input whose lengths and encoded term structure completed the `decoded_size` pass.
 // Port of erts/emulator/beam/external.c (`decoded_size` before `dec_term`), OTP-29.1.1.
@@ -44,16 +39,10 @@ impl<'a> ValidatedBytes<'a> {
     }
 }
 
-impl B2tSizeState {
-    pub(crate) fn validated_bytes<'a>(&self, bytes: &'a [u8]) -> Option<ValidatedBytes<'a>> {
-        self.validation?.validated_bytes(bytes)
-    }
-}
-
-impl B2tValidation {
-    pub(super) fn validated_bytes(self, bytes: &[u8]) -> Option<ValidatedBytes<'_>> {
-        (self.input_ptr == bytes.as_ptr() as usize && self.input_len == bytes.len())
-            .then_some(ValidatedBytes(bytes))
+impl<'a> ValidatedBytes<'a> {
+    /// `bytes`, when the size pass accepted exactly them.
+    pub(crate) fn of(validation: Option<B2tValidation>, bytes: &'a [u8]) -> Option<Self> {
+        validation?.covers(bytes).then_some(Self(bytes))
     }
 }
 
@@ -401,10 +390,7 @@ pub(crate) fn decoded_size(
         *reds = 0;
         return Ok(None);
     }
-    sc.validation = Some(B2tValidation {
-        input_ptr: bytes.as_ptr() as usize,
-        input_len: bytes.len(),
-    });
+    sc.validation = Some(B2tValidation::new(bytes));
     *reds = remaining_reds;
     Ok(Some(heap_size))
 }

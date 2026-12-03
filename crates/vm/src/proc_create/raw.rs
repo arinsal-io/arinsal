@@ -342,7 +342,7 @@ unsafe fn delete_process(p: *mut Process) {
         (*p).dictionary = None;
         (*p).heap.abi.exc.fvalue = Term::NIL.tagged_word();
         (*p).exit_cont = None;
-        (*p).seq_trace_token = None;
+        (*p).heap.abi.seq_trace_token = Term::NIL;
         (*p).persistent_get_all = None;
         (*p).dirty_sys_tasks = Vec::new();
         (*p).parent_external = None;
@@ -413,9 +413,6 @@ pub(crate) fn initialize_spawned<'a>(
         (*process).heap.abi.arg_reg = (&raw mut (*process).heap.abi.def_arg_reg).cast();
         std::ptr::addr_of_mut!((*process).psd).write(AtomicPtr::new(std::ptr::null_mut()));
         std::ptr::addr_of_mut!((*process).dictionary).write(None);
-        std::ptr::addr_of_mut!((*process).seq_trace_token).write(None);
-        std::ptr::addr_of_mut!((*process).seq_token_root).write(Term::NIL);
-        std::ptr::addr_of_mut!((*process).seq_trace_spawn_pending).write(false);
         std::ptr::addr_of_mut!((*process).gc_live).write(x_registers);
         std::ptr::addr_of_mut!((*process).gc_deferred).write(false);
         std::ptr::addr_of_mut!((*process).stats).write(stats);

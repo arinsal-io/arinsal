@@ -152,6 +152,10 @@ pub trait InSignal: arinsal_term::message::SignalHost {
     /// `arinsal_term::message::sigtag`): a message tag is a message (`ERTS_PSFLG_MSG_SIG_IN_Q`),
     /// a signal tag a non-message signal (`ERTS_PSFLG_NMSG_SIG_IN_Q`).
     fn tag(&self) -> usize;
+    /// Allocate the queue node of this value.
+    fn into_node(self) -> crate::sig_queue::OwnedSignal<Self> {
+        crate::sig_queue::OwnedSignal::new(self.tag(), self)
+    }
 }
 
 /// Whether a node is a non-message signal (`ERTS_SIG_IS_NON_MSG`), read from its tag word
@@ -446,16 +450,20 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     pub(crate) fn erts_proc_sig_clear_seq_trace_tokens(
         &self,
         clear_private: impl FnOnce(),
-        mut clear_token: impl FnMut(&mut T),
+        mut clear_token: impl FnMut(std::ptr::NonNull<arinsal_term::message::SignalNode<T>>),
     ) {
         let mut queue = self.erts_proc_lock_msgq();
         clear_private();
-        queue.iter_mut().for_each(&mut clear_token);
+        for node in queue.nodes() {
+            clear_token(node);
+        }
         self.buffers.with_locked(|buffers| {
             for slot in &buffers.slots {
                 let mut buffer = slot.mutex.lock();
                 if buffer.alive != 0 {
-                    buffer.queue.iter_mut().for_each(&mut clear_token);
+                    for node in buffer.queue.nodes() {
+                        clear_token(node);
+                    }
                 }
             }
         });
@@ -476,7 +484,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:712 (signal enqueue), OTP-29.1.1.
     #[cfg(test)]
     pub(crate) fn push(&self, value: T) -> Option<thr_progress_raw::LaterOpArgs> {
-        let signal = OwnedSignal::new(value.tag(), value);
+        let signal = value.into_node();
         let nmsg = usize::from(non_message_signal(&signal));
         let mut queue = self.lock_msgq();
         let later_op = self
@@ -567,7 +575,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         slot: impl FnOnce() -> usize,
         value: T,
     ) -> Result<u32, T> {
-        self.push_routed_node(progress, slot, OwnedSignal::new(value.tag(), value))
+        self.push_routed_node(progress, slot, value.into_node())
             .map_err(OwnedSignal::into_value)
     }
 
@@ -654,7 +662,7 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         slot: impl FnOnce() -> usize,
         first: OwnedSignal<T>,
         last: Option<OwnedSignal<T>>,
-        last_next: crate::sig_queue::InqField<T>,
+        last_next: crate::sig_queue::InqField,
         num_msgs: usize,
     ) -> Result<u32, (OwnedSignal<T>, Option<OwnedSignal<T>>)> {
         let nonmsg = non_message_signal(&first);
@@ -1109,15 +1117,12 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
         (count, Fetched { later_op, notify })
     }
 
-    /// Fetch the oldest signal when `accept` takes it, for a receiver whose inner queue
-    /// is empty. The receiver handles it in place, like erts' receive helper fetching
-    /// the outer queue before matching.
+    /// Fetch the oldest signal, for a receiver whose inner queue is empty. The receiver
+    /// handles it in place, like erts' receive helper fetching the outer queue before
+    /// matching.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:7730-7790 (erts_proc_sig_receive_helper),
     // OTP-29.1.1.
-    pub(crate) fn fetch_first_if(
-        &self,
-        accept: impl FnOnce(&T) -> bool,
-    ) -> (Option<OwnedSignal<T>>, Fetched) {
+    pub(crate) fn fetch_first(&self) -> (Option<OwnedSignal<T>>, Fetched) {
         let mut queue = self.lock_msgq();
         let mut fetched = Fetched {
             later_op: self
@@ -1127,12 +1132,6 @@ impl<T: InSignal + Send + 'static> Incoming<T> {
                 .flatten(),
             ..Fetched::default()
         };
-        let Some(front) = queue.front() else {
-            return (None, fetched);
-        };
-        if !accept(front) {
-            return (None, fetched);
-        }
         let Some(signal) = queue.pop_front_signal() else {
             return (None, fetched);
         };
@@ -1160,7 +1159,7 @@ mod tests {
         Progress(thr_progress::init(0, 0, 0))
     }
 
-    use crate::sig_queue::test_value::Val;
+    use crate::sig_queue::test_value::{Val, node_val, val};
 
     /// A message queue and a middle queue placed where they stay, in the words of
     /// `c_p->sig_qs` they name.
@@ -1190,7 +1189,7 @@ mod tests {
         }
 
         fn cont_len(&mut self) -> usize {
-            self.cont().iter().count()
+            self.cont().nodes().count()
         }
     }
 
@@ -1272,13 +1271,7 @@ mod tests {
         assert_eq!(bits(&input), psflg::MSG_SIG_IN_Q);
         let _ = input.push(Val(-1));
         assert_eq!(bits(&input), psflg::SIG_IN_Q);
-        assert_eq!(
-            input
-                .fetch_first_if(|_| true)
-                .0
-                .map(OwnedSignal::into_value),
-            Some(Val(1))
-        );
+        assert_eq!(input.fetch_first().0.map(val), Some(Val(1)));
         assert_eq!(bits(&input), psflg::NMSG_SIG_IN_Q);
         let _ = input.push(Val(2));
         run_later_op(fetch_all(&input, &mut inner));
@@ -1292,7 +1285,10 @@ mod tests {
             2
         );
         assert_eq!(bits(&input), 0);
-        assert_eq!(inner.iter().map(|v| v.0).collect::<Vec<_>>(), [-1, 2, 3, 4]);
+        assert_eq!(
+            inner.nodes().map(|n| node_val(n).0).collect::<Vec<_>>(),
+            [-1, 2, 3, 4]
+        );
     }
 
     #[test]
@@ -1309,7 +1305,7 @@ mod tests {
         let _ = input.push(Val(20));
         run_later_op(fetch_all(&input, &mut inner));
         assert_eq!(
-            inner.iter().map(|v| v.0).collect::<Vec<_>>(),
+            inner.nodes().map(|n| node_val(n).0).collect::<Vec<_>>(),
             (0..10).chain([20]).collect::<Vec<_>>()
         );
     }
@@ -1349,8 +1345,8 @@ mod tests {
             .into_iter()
             .map(|node| {
                 (
-                    OwnedSignal::value_of(node).unwrap().0,
-                    OwnedSignal::mlenoffs_of(node),
+                    OwnedSignal::<Val<i32>>::value_of(node.cast()).unwrap().0,
+                    arinsal_term::message::ErtsMessageRef::mlenoffs(node),
                 )
             })
             .collect();
@@ -1374,7 +1370,7 @@ mod tests {
         run_later_op(qs.take_all(&input, false).later_op);
         assert_eq!(cont_chain(&mut qs), (vec![(-2, 1), (-4, 1), (-7, 2)], 1));
         // Taken from the front: a message lowers the offset of the signal after it.
-        assert_eq!(qs.cont().pop_front_signal().unwrap().into_value(), Val(1));
+        assert_eq!(val(qs.cont().pop_front_signal().unwrap()), Val(1));
         assert_eq!(cont_chain(&mut qs), (vec![(-2, 0), (-4, 1), (-7, 2)], 1));
         let mut delayed = crate::SavedNMSignals::default();
         delayed.push(qs.cont().pop_front_signal().unwrap());
@@ -1383,7 +1379,7 @@ mod tests {
         assert_eq!(cont_chain(&mut qs), (vec![(-2, 0), (-4, 1), (-7, 2)], 1));
         let mut taken = Vec::new();
         while let Some(signal) = qs.cont().pop_front_signal() {
-            taken.push(signal.into_value().0);
+            taken.push(val(signal).0);
         }
         assert_eq!(taken, [-2, 3, -4, 5, 6, -7, 8]);
         assert_eq!(cont_chain(&mut qs), (vec![], 0));
@@ -1396,6 +1392,59 @@ mod tests {
         let _ = input.push(Val(10));
         run_later_op(qs.take_all(&input, false).later_op);
         assert_eq!(cont_chain(&mut qs), (vec![(-9, 0)], 1));
+    }
+
+    /// A handling pass over the middle queue: each message run before a non-message signal
+    /// is counted into `mq_len` from that signal's `mlenoffs` and spliced into the message
+    /// queue up to the signal; the run after the last signal comes from `sig_qs.mlenoffs`.
+    /// `last` ends at the spliced run and a save pointer at the end names the next run.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:6320-6334, 6980-7112
+    // (erts_proc_sig_handle_incoming), OTP-29.1.1.
+    #[test]
+    fn handling_pass_splices_message_runs_up_to_each_non_message_signal() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
+        let mut input = Incoming::<Val<i32>>::default();
+        input.init_queue();
+        let mut qs = TestMsgq::new();
+        for value in [1, -2, 3, 4, -5, 6] {
+            let _ = input.push(Val(value));
+        }
+        run_later_op(qs.take_all(&input, false).later_op);
+        assert_eq!(cont_chain(&mut qs), (vec![(-2, 1), (-5, 2)], 1));
+        assert_eq!(qs.msgq.len(), 0);
+        let pass = |qs: &mut TestMsgq<Val<i32>>| {
+            let (_, sig, tag) = qs.cont().account_next_nm_sig()?;
+            assert!(arinsal_term::message::sigtag::is_signal(tag));
+            qs.cont().splice_to_inner(None);
+            Some(val(qs.cont().remove_nm_sig(sig, None)).0)
+        };
+        assert_eq!(pass(&mut qs), Some(-2));
+        assert_eq!((qs.msgq.len(), values(&qs.msgq)), (1, vec![1]));
+        assert_eq!(cont_chain(&mut qs), (vec![(-5, 2)], 1));
+        qs.msgq.set_save_end();
+        assert!(qs.msgq.peek().is_none());
+        assert_eq!(pass(&mut qs), Some(-5));
+        assert_eq!((qs.msgq.len(), values(&qs.msgq)), (3, vec![1, 3, 4]));
+        assert_eq!(qs.msgq.peek().map(Val::of), Some(Val(3)));
+        // `nmsigs.last` is cleared only when the pass stops with no next signal.
+        assert_eq!(pass(&mut qs), None);
+        assert!(qs.cont().finish_non_messages());
+        assert_eq!(cont_chain(&mut qs), (vec![], 1));
+        qs.cont().account_message_run();
+        qs.cont().splice_to_inner(None);
+        assert!(qs.cont().is_empty());
+        assert_eq!((qs.msgq.len(), values(&qs.msgq)), (4, vec![1, 3, 4, 6]));
+        assert_eq!(cont_chain(&mut qs), (vec![], 0));
+        // `last` names the end of the joined run.
+        qs.msgq.push_back(Val(7).into_node());
+        assert_eq!(values(&qs.msgq), [1, 3, 4, 6, 7]);
+        qs.msgq.set_save_first();
+        while qs.msgq.unlink_at_save().is_some() {}
+        assert_eq!((qs.msgq.len(), qs.msgq.is_empty()), (0, true));
+    }
+
+    fn values(list: &MessageQueueList<Val<i32>>) -> Vec<i32> {
+        list.iter().map(|v| Val::<i32>::of(v).0).collect()
     }
 
     #[test]
@@ -1451,7 +1500,7 @@ mod tests {
         });
         run_later_op(fetch_all(&input, &mut inner));
         let mut expected = [0; 4];
-        while let Some(Val((sender, sequence))) = inner.pop_front() {
+        while let Some(Val((sender, sequence))) = inner.pop_front_signal().map(val) {
             assert_eq!(sequence, expected[sender]);
             expected[sender] += 1;
         }
@@ -1472,7 +1521,8 @@ mod tests {
         assert!(input.has_pending());
         run_later_op(fetch_all(&input, &mut inner));
         assert_eq!(
-            std::iter::from_fn(|| inner.pop_front().map(|v| v.0)).collect::<Vec<_>>(),
+            std::iter::from_fn(|| inner.pop_front_signal().map(val).map(|v| v.0))
+                .collect::<Vec<_>>(),
             (0..128).collect::<Vec<_>>()
         );
 
@@ -1481,7 +1531,8 @@ mod tests {
         input.push_routed(&progress, || 17, Val(129)).unwrap();
         run_later_op(fetch_all(&input, &mut inner));
         assert_eq!(
-            std::iter::from_fn(|| inner.pop_front().map(|v| v.0)).collect::<Vec<_>>(),
+            std::iter::from_fn(|| inner.pop_front_signal().map(val).map(|v| v.0))
+                .collect::<Vec<_>>(),
             [128, 129]
         );
     }
@@ -1559,7 +1610,10 @@ mod tests {
         let mut inner = SignalQueue::new_unbound();
         inner.init();
         run_later_op(fetch_all(&input, &mut inner));
-        assert_eq!(inner.iter().map(|v| v.0).collect::<Vec<_>>(), [1]);
+        assert_eq!(
+            inner.nodes().map(|n| node_val(n).0).collect::<Vec<_>>(),
+            [1]
+        );
         assert_eq!(bits(), 0);
         // A non-message signal on a process with system work scheduled needs none.
         input.state().fetch_or(psflg::ACTIVE_SYS, Ordering::SeqCst);
@@ -1633,7 +1687,7 @@ mod tests {
             (later_op.func)(later_op.data);
         }
         let mut expected = [0; SENDERS];
-        while let Some(Val((sender, sequence))) = inner.pop_front() {
+        while let Some(Val((sender, sequence))) = inner.pop_front_signal().map(val) {
             assert_eq!(sequence, expected[sender]);
             expected[sender] += 1;
         }

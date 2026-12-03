@@ -1132,15 +1132,12 @@ fn process_info_aux(
             }
         },
         21 => {
+            // erl_bif_info.c (ERTS_PI_IX_SEQUENTIAL_TRACE_TOKEN): `copy_struct` of
+            // `SEQ_TRACE_TOKEN(rp)`.
             let token = crate::seq_trace::token_of(src.read(process));
-            let words = token
-                .as_ref()
-                .map_or(0, crate::seq_trace::Token::heap_words);
+            let words = arinsal_term::size_object(token);
             info_produce(factory, process, *reserve, words, |block| {
-                token.as_ref().map_or(
-                    Ok(Term::NIL),
-                    |token| Ok(token.build_on(block.heap_alloc())),
-                )
+                arinsal_term::copy_struct(token, block.heap_alloc(), words)
             })
             .map_err(process_info_term_error)?
         }
@@ -2431,10 +2428,10 @@ pub(crate) fn handle_process_info(
             block.tuple2(reference, info)
         });
         let fragment = factory.trim_and_close(&mut reply);
-        let arinsal_sched::Payload::Message(message, _) = &mut node.payload else {
-            unreachable!("process_info allocated a message reference");
-        };
-        *message = Message::from_message_buffer(reply, fragment);
+        // `ERL_MESSAGE_TERM(mp) = reply`, `mp->data.heap_frag = hfrag`
+        // (erl_proc_sig_queue.c, handle_process_info).
+        let mut message = Message::from_message_buffer(reply, fragment);
+        *node.message_words_mut() = message.take_prepared_words();
         let _ = arinsal_sched::erts_queue_proc_message(esdp, recipient.proc_ref(), node);
     });
     reds.min(i32::MAX / 8) * 4 + 8

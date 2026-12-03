@@ -497,15 +497,12 @@ export! {
     /// Port of io.c:7626 (add_driver_entry): the init result is ignored for drivers
     /// added by drivers, as in erts.
     fn add_driver_entry(entry: *mut c_void) {
-        let (Some(hooks), Ok(driver)) = (hooks(), crate::Driver::linked(entry.cast())) else {
-            return;
-        };
-        hooks.add_driver(driver);
+        crate::io::add_driver_entry(entry.cast());
     }
 
     /// Port of io.c:7684 (remove_driver_entry).
     fn remove_driver_entry(entry: *mut c_void) -> c_int {
-        hooks().map_or(0, |hooks| hooks.remove_driver(entry as usize))
+        crate::io::remove_driver_entry(entry as usize)
     }
 
     /// Port of io.c:7438 (driver_system_info).
@@ -842,7 +839,7 @@ export! {
             return std::ptr::null_mut();
         };
         // erts stores this error in a thread-local nothing reads (io.c:7384).
-        dl_open(&path.to_string_lossy()).map_or(std::ptr::null_mut(), |handle| handle as *mut c_void)
+        dl_open(path.to_bytes()).map_or(std::ptr::null_mut(), |handle| handle as *mut c_void)
     }
 
     /// Port of io.c:7393 (driver_dl_sym).
