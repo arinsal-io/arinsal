@@ -6,8 +6,13 @@ use std::process::Command;
 use arinsal_difftest::{CallResult, RefErl};
 
 const NIF_SOURCE: &str = r#"
+#include <pthread.h>
 #include <unistd.h>
 #include "erl_nif.h"
+
+static pthread_mutex_t cpu_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cpu_released = PTHREAD_COND_INITIALIZER;
+static int cpu_can_return;
 
 static ERL_NIF_TERM type_of(ErlNifEnv* env) {
     return enif_make_int(env, enif_thread_type());
@@ -15,6 +20,32 @@ static ERL_NIF_TERM type_of(ErlNifEnv* env) {
 static ERL_NIF_TERM thread_type(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc; (void)argv;
     return type_of(env);
+}
+static ERL_NIF_TERM cpu_wait(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
+    ErlNifPid parent, self;
+    (void)argc;
+    if (!enif_get_local_pid(env, argv[0], &parent) || !enif_self(env, &self))
+        return enif_make_badarg(env);
+    ERL_NIF_TERM ready = enif_make_tuple2(env, enif_make_atom(env, "dirty_started"),
+                                         enif_make_pid(env, &self));
+    if (!enif_send(env, &parent, NULL, ready))
+        return enif_make_badarg(env);
+
+    /* Keep this call in flight until the observer samples its dirty state. */
+    pthread_mutex_lock(&cpu_mutex);
+    while (!cpu_can_return)
+        pthread_cond_wait(&cpu_released, &cpu_mutex);
+    cpu_can_return = 0;
+    pthread_mutex_unlock(&cpu_mutex);
+    return type_of(env);
+}
+static ERL_NIF_TERM cpu_release(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc; (void)argv;
+    pthread_mutex_lock(&cpu_mutex);
+    cpu_can_return = 1;
+    pthread_cond_signal(&cpu_released);
+    pthread_mutex_unlock(&cpu_mutex);
+    return enif_make_atom(env, "ok");
 }
 static ERL_NIF_TERM sleep_type(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
     int ms;
@@ -82,7 +113,8 @@ static ErlNifFunc funcs[] = {
     {"thread_type", 0, thread_type, 0},
     {"cpu_type", 0, thread_type, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"io_type", 0, thread_type, ERL_NIF_DIRTY_JOB_IO_BOUND},
-    {"cpu_sleep", 1, sleep_type, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"cpu_wait", 1, cpu_wait, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"cpu_release", 0, cpu_release, 0},
     {"io_sleep", 1, sleep_type, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"chain", 1, chain, 0},
     {"io_chain", 1, step_io, ERL_NIF_DIRTY_JOB_IO_BOUND},
@@ -165,9 +197,10 @@ ERL_NIF_INIT(dirty_nif_bad, funcs, NULL, NULL, NULL, NULL)
 
 const ERL_SOURCE: &str = r#"
 -module(dirty_nif).
--export([run/0, run/1, thread_type/0, cpu_type/0, io_type/0, cpu_sleep/1, io_sleep/1, chain/1,
+-export([run/0, run/1, thread_type/0, cpu_type/0, io_type/0, cpu_wait/1, cpu_release/0,
+         io_sleep/1, chain/1,
          io_chain/1, both_flags/0, bad_flags/0, to_dirty_raise/1, wide/1, wide_cpu/8]).
--nifs([thread_type/0, cpu_type/0, io_type/0, cpu_sleep/1, io_sleep/1, chain/1, io_chain/1,
+-nifs([thread_type/0, cpu_type/0, io_type/0, cpu_wait/1, cpu_release/0, io_sleep/1, chain/1, io_chain/1,
        both_flags/0, bad_flags/0, to_dirty_raise/1, wide_cpu/8]).
 
 err(F) ->
@@ -180,9 +213,10 @@ err(F) ->
 run(Path) ->
     ok = erlang:load_nif(Path, []),
     Me = self(),
-    Sleeper = spawn(fun() -> Me ! {slept, self(), cpu_sleep(300)} end),
-    receive after 100 -> ok end,
+    Sleeper = spawn(fun() -> Me ! {slept, self(), cpu_wait(Me)} end),
+    receive {dirty_started, Sleeper} -> ok end,
     Dirty = erts_internal:is_process_executing_dirty(Sleeper),
+    ok = cpu_release(),
     Slept = receive {slept, Sleeper, T} -> T after 5000 -> timeout end,
     {thread_type(), cpu_type(), io_type(), thread_type(),
      chain([]), io_chain([]), both_flags(), err(fun bad_flags/0),
@@ -193,7 +227,8 @@ run(Path) ->
 thread_type() -> erlang:nif_error(undef).
 cpu_type() -> erlang:nif_error(undef).
 io_type() -> erlang:nif_error(undef).
-cpu_sleep(_) -> erlang:nif_error(undef).
+cpu_wait(_) -> erlang:nif_error(undef).
+cpu_release() -> erlang:nif_error(undef).
 io_sleep(_) -> erlang:nif_error(undef).
 chain(_) -> erlang:nif_error(undef).
 io_chain(_) -> erlang:nif_error(undef).

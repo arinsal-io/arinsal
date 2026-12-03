@@ -702,15 +702,6 @@ pub(crate) fn bset_running_dirty_psflg(c_p: &mut Process, flag: u32) {
     crate::natives::raw::bset_proc_dirty_psflg(std::ptr::from_mut(c_p), flag);
 }
 
-/// `erts_schedule_dirty_sys_execution(c_p)` for the currently executing process.
-// Port of erts/emulator/beam/erl_process.h:2253 (`erts_schedule_dirty_sys_execution`),
-// OTP-29.1.1.
-pub(crate) fn schedule_dirty_sys_execution(c_p: &mut Process) {
-    arinsal_sched::erts_proc_sched_data(c_p, |_, esdp| {
-        arinsal_sched::erts_get_current_process(esdp, |process| process.set_dirty_active_sys())
-    });
-}
-
 /// Schedule `direct_fp` (called by `call_nif` through the wrapper's trampoline, with
 /// `indirect_fp` as the function it calls) as the process's next call.
 // Port of erts/emulator/beam/erl_nif.c:367-404 (schedule), OTP-29.1.1.

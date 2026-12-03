@@ -10,11 +10,7 @@ use arinsal_pterm::RetiredArea;
 use arinsal_sched::{
     Event, MessageQueueList, Pid, RunCtx, SavedNMSignals, SigCont, Signal, YieldAdjMsgQOwner,
 };
-use arinsal_term::{
-    FragmentIndex, HeapReservation, SharedCopyCache, Term, TermBuilder, TermKind,
-    copy_term_preserving_sharing_with_cache, global_atoms, pflags,
-};
-use std::collections::HashSet;
+use arinsal_term::{HeapReservation, Term, TermBuilder, TermKind, global_atoms, pflags};
 use std::io::Write;
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -196,11 +192,6 @@ mod alloc_atoms;
 pub(crate) mod alloc_info;
 
 // Header subtags from arinsal_term/src/lib.rs. They are crate-private there.
-const ARITY: u64 = 0x00;
-const FUN: u64 = 0x14;
-const RECORD: u64 = 0x1c;
-const SUB_BITS: u64 = 0x24;
-const MAP: u64 = 0x2c;
 
 /// Clock origins captured when the VM boots and copied into its runtime.
 #[derive(Clone, Copy)]
@@ -605,29 +596,13 @@ pub(crate) fn handle_cla_exiting(
 /// Collect the active literal area and return the system task's reduction cost.
 // Port of erts/emulator/beam/beam_bif_load.c:1119 (erts_copy_literals_gc) and
 // erl_gc.c:1136 (erts_garbage_collect_literals), OTP-29.1.1.
-pub(crate) fn copy_literal_area(process: &mut Process, fcalls: i32) -> Result<i32, VmError> {
-    let store = process.persistent_terms();
-    // `la = ERTS_COPY_LITERAL_AREA(); if (!la) return am_ok;`.
+pub(crate) fn copy_literal_area(c_p: *mut Process, fcalls: i32) -> i32 {
+    use crate::proc_create::raw;
+    let store = &raw::process_runtime(c_p).persistent_terms;
     let Some(area) = store.collector_area().and_then(|id| store.retired_area(id)) else {
-        return Ok(0);
+        return 0;
     };
-    let hibernated = process.hibernated();
-    let literal_words = area.used_words();
-    if process.prepare_literal_gc(literal_words, hibernated) {
-        return Ok(10);
-    }
-    let live_x = crate::process::switched_out_live(process);
-    let stats = process.collect_arg_reg_with_fcalls(live_x, &mut [], 0, fcalls);
-    if process.erts_c_p_state_exiting() {
-        return Ok(0);
-    }
-    let literal_reds = arinsal_term::gc_cost(process.heap.used_words() + literal_words, 0);
-    rewrite_roots(process, live_x, std::slice::from_ref(&area))?;
-    let mut reds = i64::from(stats.reductions) + i64::from(literal_reds);
-    if hibernated {
-        reds += i64::from(process.garbage_collect_hibernate(live_x).reductions);
-    }
-    Ok(reds.min(i64::from(i32::MAX)) as i32)
+    raw::garbage_collect_literals(c_p, area.literal_area(), fcalls)
 }
 
 // Return whether the scan found a literal root and the reductions charged by erts.
@@ -4179,181 +4154,6 @@ fn set_microstate(
             small(i64::try_from(threads).unwrap_or(i64::MAX)),
         ],
     )))
-}
-
-fn rewrite_roots(
-    process: &mut Process,
-    live_x: usize,
-    areas: &[RetiredArea],
-) -> Result<u32, VmError> {
-    let mut copied = 0_u32;
-    let mut shared_copy = SharedCopyCache::default();
-    let mut frag_index = FragmentIndex::default();
-    let live = live_x.min(process.arg_reg().len());
-    for index in 0..live {
-        let term = process.arg_reg()[index];
-        let (term, did) = rewrite_root(process, term, areas, &mut shared_copy, &mut frag_index)?;
-        process.arg_reg_mut()[index] = term;
-        copied += u32::from(did);
-    }
-    let depth = process.heap.stack_words();
-    for index in 0..depth {
-        let Some(term) = process.stack_get(index) else {
-            continue;
-        };
-        let (term, did) = rewrite_root(process, term, areas, &mut shared_copy, &mut frag_index)?;
-        process.heap.stack_set(index, term);
-        copied += u32::from(did);
-    }
-    // Port of erl_gc.c (offset_rootset, ProcDict range), OTP-29.1.1.
-    let bucket_count = process
-        .dictionary
-        .as_ref()
-        .map_or(0, |dict| dict.buckets().len());
-    for slot in 0..bucket_count {
-        let bucket = process.dictionary.as_ref().unwrap().buckets()[slot];
-        let (updated, did) =
-            rewrite_root(process, bucket, areas, &mut shared_copy, &mut frag_index)?;
-        process.dictionary.as_mut().unwrap().buckets_mut()[slot] = updated;
-        copied += u32::from(did);
-    }
-    // Off-heap message fragments remain owned by the queue and are not roots.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:8460 (off-heap queue GC handling), OTP-29.1.1.
-    let (indices, mut inbox) = process.inbox.gc_root_snapshot();
-    for term in &mut inbox {
-        let (updated, did) =
-            rewrite_root(process, *term, areas, &mut shared_copy, &mut frag_index)?;
-        *term = updated;
-        copied += u32::from(did);
-    }
-    process.inbox.update_gc_roots(&indices, &inbox);
-    Ok(copied)
-}
-
-fn rewrite_root(
-    process: &mut Process,
-    term: Term,
-    areas: &[RetiredArea],
-    shared_copy: &mut SharedCopyCache,
-    index: &mut FragmentIndex,
-) -> Result<(Term, bool), VmError> {
-    if !references_retired(process, term, areas, index) {
-        return Ok((term, false));
-    }
-    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    let copied = copy_term_preserving_sharing_with_cache(term, &mut heap, shared_copy)
-        .map_err(|error| VmError::Unsupported(format!("literal copy {error:?}")))?;
-    Ok((copied, true))
-}
-
-fn references_retired(
-    process: &Process,
-    term: Term,
-    areas: &[RetiredArea],
-    index: &mut FragmentIndex,
-) -> bool {
-    references_retired_from_roots(process, std::iter::once(term), areas, index)
-}
-
-fn references_retired_from_roots(
-    process: &Process,
-    roots: impl IntoIterator<Item = Term>,
-    areas: &[RetiredArea],
-    index: &mut FragmentIndex,
-) -> bool {
-    let mut stack = roots.into_iter().collect::<Vec<_>>();
-    let mut seen = HashSet::new();
-    while let Some(term) = stack.pop() {
-        if !term.is_pointer() {
-            continue;
-        }
-        // SAFETY: a pointer term addresses an aligned heap word while the process is stopped.
-        let addr = unsafe { term.raw_ptr() as usize };
-        if !seen.insert(addr) {
-            continue;
-        }
-        if areas.iter().any(|area| area.contains(term)) {
-            return true;
-        }
-        if !process.heap.owns_term_indexed(term, index)
-            && !process.heap.for_each_saved_message_fragment(|words| {
-                let start = words.as_ptr() as usize;
-                (start..start + std::mem::size_of_val(words)).contains(&addr)
-            })
-        {
-            continue;
-        }
-        push_children(term, &mut stack);
-    }
-    false
-}
-
-/// Rebuild a tagged word stored inside a live boxed object.
-fn term_word(word: u64) -> Term {
-    // SAFETY: `Term` is a single-field tuple struct over the heap word.
-    unsafe { std::mem::transmute(word) }
-}
-
-fn push_children(term: Term, out: &mut Vec<Term>) {
-    if term.classify() == TermKind::List {
-        // SAFETY: list classification means a live cons cell on a stable heap.
-        if let Some((head, tail)) = unsafe { term.cons_ref() } {
-            out.push(head);
-            out.push(tail);
-        }
-        return;
-    }
-    let Some(header) = term.header() else {
-        return;
-    };
-    let tag = header & 63;
-    // SAFETY: header() only succeeds for a live boxed term.
-    let ptr = unsafe { term.raw_ptr() };
-    match tag {
-        ARITY => {
-            // SAFETY: the arity header describes this live tuple.
-            if let Some(tuple) = unsafe { term.tuple_ref() } {
-                out.extend(tuple.iter());
-            }
-        }
-        MAP => {
-            // SAFETY: boxed_object_words requires this live map header.
-            let words = unsafe { arinsal_term::boxed_object_words(header, ptr) };
-            let start = if (header >> 6) & 3 == 1 { 1 } else { 2 };
-            for index in start..words {
-                // SAFETY: the child range is inside this initialized map.
-                let child = term_word(unsafe { *ptr.add(index) });
-                if child.is_pointer() {
-                    out.push(child);
-                }
-            }
-        }
-        SUB_BITS => {
-            // SAFETY: SUB_BITS word four is its original term.
-            out.push(term_word(unsafe { *ptr.add(4) }));
-        }
-        FUN => {
-            // SAFETY: the fun view is valid while the process heap is stable.
-            if let Some(fun) = unsafe { term.fun_ref() } {
-                let mut index = 0;
-                while let Some(value) = fun.free(index) {
-                    out.push(value);
-                    index += 1;
-                }
-            }
-        }
-        RECORD => {
-            // SAFETY: the record view is valid while the process heap is stable.
-            if let Some(record) = unsafe { term.record_ref() } {
-                for index in 0..record.len() {
-                    if let Some(value) = record.value(index) {
-                        out.push(value);
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
 }
 
 fn since(total: u64, last: &AtomicU64) -> (u64, u64) {

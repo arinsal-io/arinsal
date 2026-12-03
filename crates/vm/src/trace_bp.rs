@@ -1821,8 +1821,14 @@ pub(crate) fn erts_adjust_message_break(process: &mut Process, message: arinsal_
 
 /// Adjust the memory accounting of a process (heap words freed by GC or received).
 // Port of erts/emulator/beam/beam_bp.h:240-254 (erts_adjust_memory_break), OTP-29.1.1.
-pub(crate) fn adjust_memory_break(process: &mut Process, adjustment: i64) {
-    if let Some(entries) = pbt_list(process, true) {
+pub(crate) fn adjust_memory_break(
+    psd: &mut std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
+    adjustment: i64,
+) {
+    if let Some(entries) = crate::proc_create::raw::erts_psd_get_mut::<Vec<ProcBpTrace>>(
+        psd,
+        crate::proc_create::raw::ERTS_PSD_CALL_MEMORY_BP,
+    ) {
         for pbt in entries {
             pbt.allocated += adjustment;
         }

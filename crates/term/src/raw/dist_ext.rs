@@ -8,12 +8,41 @@
 use crate::dist_ext::{ErtsDistExternal, ErtsDistExternalData};
 use crate::message::{HeapFragment, MessageData, NodeFragment};
 use std::mem::{ManuallyDrop, align_of, size_of};
+use std::num::NonZeroUsize;
 use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
 
 const EXT_WORDS: usize = size_of::<ExternalHeader>().div_ceil(size_of::<u64>());
 const _: () = assert!(align_of::<ExternalHeader>() <= align_of::<u64>());
 const _: () = assert!(align_of::<ErtsDistExternalData>() <= align_of::<u64>());
+
+/// The counted `DistEntry *dep` owned by a copy of `ErtsDistExternal`.
+#[repr(transparent)]
+pub struct DistEntryRef(NonZeroUsize);
+
+impl DistEntryRef {
+    /// Take the `erts_ref_dist_entry` reference for the copy.
+    ///
+    /// # Safety
+    /// The caller must keep the distribution entry live while this takes the reference.
+    // Port of erts/emulator/beam/external.c (erts_make_dist_ext_copy), OTP-29.1.1.
+    pub unsafe fn retain(addr: NonZeroUsize) -> Self {
+        crate::raw::ref_dist_entry(addr.get());
+        Self(addr)
+    }
+
+    /// The address kept live by this reference.
+    pub fn addr(&self) -> NonZeroUsize {
+        self.0
+    }
+}
+
+impl Drop for DistEntryRef {
+    // Port of erts/emulator/beam/external.c (erts_free_dist_ext_copy), OTP-29.1.1.
+    fn drop(&mut self) {
+        crate::raw::deref_dist_entry(self.0.get());
+    }
+}
 
 /// The continuation entries of `ErtsDistExternal.data`, reserved after its header.
 /// Only the received entries own binaries.

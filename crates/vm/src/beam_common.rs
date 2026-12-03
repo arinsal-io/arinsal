@@ -39,25 +39,17 @@ pub(crate) fn erts_hibernate(c_p: &mut Process, regs: &mut [Term], arity: usize)
     c_p.gc_live = arity;
     c_p.copy_out_registers(regs);
 
+    let c_p = std::ptr::from_mut(c_p);
+    use crate::proc_create::raw;
     // `erts_proc_lock(MSGQ|STATUS)`; `if (!erts_proc_sig_fetch(c_p))` collect and maybe
     // clear `ERTS_PSFLG_ACTIVE`. Fetch returns `sig_qs.mq_len`.
-    if hibernate_mq_empty_after_fetch(c_p) {
-        c_p.heap.abi.exc.fvalue = Term::NIL.word();
-        c_p.garbage_collect_hibernate(arity);
-        if hibernate_mq_empty_after_fetch(c_p)
-            && let Some(probe) = c_p.signal_probe()
-        {
-            arinsal_sched::erts_wait_clear_active(probe.proc_state());
-        }
+    if raw::hibernate_mq_empty_after_fetch(c_p, false) {
+        raw::set_process_fvalue(c_p, Term::NIL);
+        raw::garbage_collect_hibernate_arg_reg(c_p, arity, true);
+        raw::hibernate_mq_empty_after_fetch(c_p, true);
     }
 
-    c_p.set_hibernate_sched(true);
-}
-
-/// `erts_proc_sig_fetch(c_p)` then `mq_len == 0`.
-fn hibernate_mq_empty_after_fetch(c_p: &mut Process) -> bool {
-    crate::proc_create::raw::fetch_signals(c_p);
-    c_p.inbox.is_empty()
+    raw::set_process_flag(c_p, arinsal_term::pflags::F_HIBERNATE_SCHED, true);
 }
 
 fn term(raw: u64) -> Term {

@@ -922,8 +922,7 @@ impl Process {
 /// for a direct call (`bpp == NULL`).
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:213 (ErtsProcSigRPC.func), OTP-29.1.1.
 pub(crate) type RpcFunc = fn(
-    &mut Process,
-    &mut RunCtx<'_, crate::Process>,
+    *mut Process,
     Option<RpcArg>,
     Option<&mut i32>,
     Option<&mut Option<arinsal_term::message::MessageHeapBlock>>,
@@ -947,14 +946,13 @@ pub(crate) enum RpcArg {
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:3368 (erts_proc_sig_send_rpc_request,
 // erts_proc_sig_send_rpc_request_prio with prio -1), OTP-29.1.1.
 pub(crate) fn erts_proc_sig_send_rpc_request(
-    c_p: &mut Process,
+    c_p: *mut Process,
     to: Pid,
     reply: bool,
     func: RpcFunc,
     arg: Option<RpcArg>,
-) -> Result<Option<Term>, VmError> {
-    let mut arg = arg;
-    erts_proc_sig_send_rpc_request_prio(c_p, to, reply, func, &mut arg, None)
+) -> Option<Term> {
+    erts_proc_sig_send_rpc_request_prio(c_p, to, reply, func, arg, None).ok()
 }
 
 /// [`erts_proc_sig_send_rpc_request`] elevating the target's signal handling to `prio` (`None`:
@@ -963,46 +961,49 @@ pub(crate) fn erts_proc_sig_send_rpc_request(
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:3378 (erts_proc_sig_send_rpc_request_prio),
 // OTP-29.1.1.
 pub(crate) fn erts_proc_sig_send_rpc_request_prio(
-    c_p: &mut Process,
+    c_p: *mut Process,
     to: Pid,
     reply: bool,
     func: RpcFunc,
-    arg: &mut Option<RpcArg>,
+    arg: Option<RpcArg>,
     prio: Option<arinsal_sched::Priority>,
-) -> Result<Option<Term>, VmError> {
-    let from = c_p.self_pid().expect("RPC sender is the current process");
-    let requester = if reply { from.into() } else { Term::NIL };
-    let mut rpc = raw::ProcSigRpc::new(requester, func, arg.take());
+) -> Result<Term, Option<RpcArg>> {
+    let sender = crate::proc_create::raw::bif_process_fields(c_p.cast());
+    let requester = if reply {
+        sender.pid().into()
+    } else {
+        Term::NIL
+    };
+    let mut rpc = raw::ProcSigRpc::new(requester, func, arg);
     let res = if reply {
-        let id = c_p.next_ref();
-        let res = crate::signals::reference(c_p, id);
-        rpc.set_reference(res);
-        crate::port::set_save_end(c_p);
-        res
+        rpc.prepare_reply(c_p)
     } else {
         Term::atom(arinsal_term::atoms::OK)
     };
-    let signal = Signal::Rpc(rpc);
-    let sent = arinsal_sched::erts_proc_sched_data_ref(c_p, |esdp| {
-        let caller = c_p.signal_probe().expect("RPC sender holds MAIN");
-        arinsal_sched::erts_proc_sig_send_signal(esdp, caller.process::<Process>(), to, signal)
-            .inspect(|_| {
-                crate::signals::maybe_elevate_sig_handling_prio(c_p, esdp, to, prio);
-            })
-    })
-    .expect("RPC sender has scheduler data");
+    let sent = crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
+        arinsal_sched::erts_proc_sig_send_signal_node(
+            esdp,
+            sender,
+            to,
+            rpc.into_signal(),
+            sigtag::OP_RPC,
+        )
+    });
     match sent {
-        Ok(()) => Ok(Some(res)),
+        Ok(()) => {
+            crate::signals::elevate_sig_handling_prio(c_p, to, prio);
+            Ok(res)
+        }
         Err(error) if error.error() == arinsal_sched::Error::NoProcess => {
             let (_, Signal::Rpc(mut rpc)) = error.into_parts() else {
-                unreachable!("rejected RPC send returns its RPC block");
+                unreachable!("the failed signal was an RPC");
             };
-            *arg = rpc.take_arg();
+            let arg = rpc.take_arg();
             drop(rpc);
             if reply {
-                c_p.msgq_set_save_first();
+                raw::restore_rpc_save(c_p);
             }
-            Ok(None)
+            Err(arg)
         }
         Err(error) => {
             panic!("erts_proc_sig_send_rpc_request has no failure except NoProcess: {error}")
@@ -1010,60 +1011,41 @@ pub(crate) fn erts_proc_sig_send_rpc_request_prio(
     }
 }
 
-impl Process {
-    /// Run an rpc request and answer `{Ref, Result}` to its requester; returns the signal's
-    /// `cnt`. `yield_` is set when `func` asks for a yield.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:3564 (handle_rpc), OTP-29.1.1.
-    pub(crate) fn handle_rpc(
-        &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
-        mut rpc: raw::ProcSigRpc,
-        cnt: i32,
-        limit: i32,
-        yield_: &mut bool,
-    ) -> i32 {
-        let mut reds = (limit - cnt) / SIG_REDS_CNT_FACTOR;
-        if reds <= 0 {
-            reds = 1;
-        }
-        let mut bp = None;
-        let res = rpc.run(self, ctx, &mut reds, &mut bp);
-        if reds < 0 {
-            // Force yield...
-            *yield_ = true;
-            reds = -reds;
-        }
-        let out_cnt = reds * SIG_REDS_CNT_FACTOR;
-        if let Some(requester) = rpc.requester() {
-            let esdp = ctx.esdp();
-            let from = ctx.pid();
-            arinsal_sched::erts_proc_lookup(esdp, requester, |rp| {
-                let mut node = Message::alloc_message_fragment(from.into(), 6, true, |heap| {
-                    rpc.reply(heap, res)
-                });
-                if let Some(bp) = bp.take() {
-                    node.heap_fragment()
-                        .expect("combined RPC reply")
-                        .attach_message_buffer(bp.into_fragment());
-                }
-                let locks = if requester == from {
-                    arinsal_sched::ERTS_PROC_LOCK_MAIN
-                } else {
-                    0
-                };
-                let _ = arinsal_sched::erts_queue_proc_message(
-                    esdp,
-                    ctx.tracee(),
-                    rp.proc_ref(),
-                    locks,
-                    node,
-                );
-            });
-        }
-        drop(bp);
-        drop(rpc);
-        out_cnt
+/// Run an unlinked RPC under MAIN. Take its reply fields only after the callback returns.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:3564 (handle_rpc), OTP-29.1.1.
+fn handle_rpc(
+    c_p: *mut Process,
+    mut rpc: raw::ProcSigRpc,
+    cnt: i32,
+    limit: i32,
+    yield_: &mut bool,
+) -> i32 {
+    let mut reds = ((limit - cnt) / SIG_REDS_CNT_FACTOR).max(1);
+    let mut bp = None;
+    let res = rpc.run(c_p, &mut reds, &mut bp);
+    if reds < 0 {
+        *yield_ = true;
+        reds = -reds;
     }
+
+    if let Some(requester) = rpc.requester() {
+        let sender = crate::proc_create::raw::bif_process_fields(c_p.cast());
+        crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
+            arinsal_sched::erts_proc_lookup(esdp, requester, |rp| {
+                let words = raw::OREF_WORDS;
+                let msg =
+                    Message::alloc_message_fragment(sender.pid().into(), 3 + words, true, |hp| {
+                        let msg = rpc.reply(hp, res);
+                        if let Some(bp) = bp {
+                            hp.attach_message_buffer(bp.into_fragment());
+                        }
+                        msg
+                    });
+                let _ = arinsal_sched::erts_queue_proc_message(esdp, sender, rp.proc_ref(), 0, msg);
+            });
+        });
+    }
+    reds * SIG_REDS_CNT_FACTOR
 }
 
 /// `erts_proc_sig_new_unlink_id` for a process sender: `c_p->uniq++`, skipping 0.

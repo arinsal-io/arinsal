@@ -2818,7 +2818,7 @@ mod tests {
             flags: 0,
             connection_id: 0,
             heap_size: -1,
-            dep: crate::Atom(0),
+            dep: None,
             attab: Box::default(),
             validation: None,
         }

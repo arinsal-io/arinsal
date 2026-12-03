@@ -44,6 +44,12 @@ impl<'h> BlockHeap<'h> {
         std::mem::take(&mut self.off_heap.first)
     }
 
+    /// Transfer the off-heap header after filling an already sized allocation.
+    pub fn into_off_heap_header(mut self) -> ErlOffHeap {
+        debug_assert_eq!(self.top, self.end);
+        std::mem::take(&mut self.off_heap)
+    }
+
     /// Write the tuple header and copy each sized field in order after the tuple.
     ///
     /// # Safety
@@ -1004,7 +1010,7 @@ fn copy_term_body<H: HeapAlloc + ?Sized>(
     preserve_sharing: bool,
     size: usize,
     cache: &mut SharedCopyCache,
-    skip: LiteralSkip<'_>,
+    skip: LiteralSkip,
     unshared_literals: Option<&LiteralAreas>,
 ) -> Result<Term, TermError> {
     if size == 0 {
@@ -1200,7 +1206,7 @@ fn copy_term_body<H: HeapAlloc + ?Sized>(
 }
 
 #[inline(always)]
-fn enqueue_shared_child(term: Term, slot: *mut u64, skip: LiteralSkip<'_>, queue: &mut CopyQueue) {
+fn enqueue_shared_child(term: Term, slot: *mut u64, skip: LiteralSkip, queue: &mut CopyQueue) {
     if term.is_pointer() && !skip.skips(term.bits() & !7) {
         queue.push(term.bits());
         crate::heap::store(slot, Term::NON_VALUE.bits());

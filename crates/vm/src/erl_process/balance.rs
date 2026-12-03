@@ -13,12 +13,32 @@ mod raw;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::Task;
 use crate::run_queue::ProcQueues;
 use crate::thr_progress::ThreadEvent;
 use raw::{BalanceArray, sort_run_queue_compare};
+
+// Port of erts/emulator/beam/erl_process.c:341-350, OTP-29.1.1.
+static NO_EMPTY_RUN_QUEUES: AtomicI32 = AtomicI32::new(0);
+static ERTS_NO_RUN_QUEUES: AtomicUsize = AtomicUsize::new(0);
+static RUNQ_SUPERVISION_INTERVAL: AtomicU64 = AtomicU64::new(0);
+static RUNQ_SUPERVISOR_SLEEPING: AtomicBool = AtomicBool::new(false);
+static RUNQ_SUPERVISION_EVENT: OnceLock<ThreadEvent> = OnceLock::new();
+
+/// Port of erts/emulator/beam/erl_process.h (ERTS_RUNQ_IX_IS_DIRTY), OTP-29.1.1.
+#[inline]
+pub(super) fn runq_ix_is_dirty(ix: usize) -> bool {
+    ix >= ERTS_NO_RUN_QUEUES.load(Ordering::Relaxed)
+}
+
+/// Initialize the supervisor's event before starting its thread.
+// Port of erts/emulator/beam/erl_process.c (erts_start_schedulers), OTP-29.1.1.
+pub(super) fn init_runq_supervision() {
+    RUNQ_SUPERVISOR_SLEEPING.store(false, Ordering::Relaxed);
+    RUNQ_SUPERVISION_EVENT.get_or_init(ThreadEvent::new);
+}
 
 // Port of erts/emulator/beam/erl_process.h:128-132, OTP-29.1.1.
 /// Process priority levels (`ERTS_NO_PROC_PRIO_LEVELS`).
@@ -110,9 +130,6 @@ pub(crate) struct RunQueueBalance {
     /// loads and stores, under the run-queue lock when a queue has multiple schedulers.
     pub(crate) wakeup_other: AtomicI32,
     pub(crate) wakeup_other_reds: AtomicI32,
-    /// The global `no_empty_run_queues` of a normal run queue; `None` for a dirty one, which
-    /// erts leaves out of that count (`ERTS_RUNQ_IX_IS_DIRTY`).
-    no_empty_run_queues: Option<Arc<NoEmptyRunQueues>>,
     /// `rq->sched_util` is written by the owning scheduler at work/idle transitions.
     pub(super) sched_util: RunQueueSchedUtil,
 }
@@ -240,54 +257,6 @@ impl<T: Task> ProcQueues<T> {
     }
 }
 
-/// The global `no_empty_run_queues` count with the run-queue supervisor's wake-up.
-// Port of erts/emulator/beam/erl_process.c:344-346 (runq_supervision_event,
-// runq_supervisor_sleeping) and :2955-3013 (empty_runq_aux, non_empty_runq), OTP-29.1.1.
-pub(crate) struct NoEmptyRunQueues {
-    count: AtomicI32,
-    /// `erts_runq_supervision_interval != 0`.
-    supervised: bool,
-    /// `runq_supervisor_sleeping`.
-    supervisor_sleeping: AtomicBool,
-    /// `runq_supervision_event`.
-    supervision_event: ThreadEvent,
-}
-
-impl NoEmptyRunQueues {
-    fn new(supervised: bool) -> Self {
-        Self {
-            count: AtomicI32::new(0),
-            supervised,
-            supervisor_sleeping: AtomicBool::new(false),
-            supervision_event: ThreadEvent::new(),
-        }
-    }
-
-    /// `empty_runq_aux`: one more empty run queue.
-    fn inc(&self) {
-        if !self.supervised {
-            self.count.fetch_add(1, Ordering::Release);
-        } else {
-            self.count.fetch_add(1, Ordering::SeqCst);
-            if self.supervisor_sleeping.load(Ordering::Relaxed) {
-                self.supervision_event.signal();
-            }
-        }
-    }
-
-    /// `non_empty_runq`: one empty run queue less.
-    fn dec(&self) {
-        if !self.supervised {
-            self.count.fetch_sub(1, Ordering::Release);
-        } else {
-            let no = self.count.fetch_sub(1, Ordering::SeqCst) - 1;
-            if no > 0 && self.supervisor_sleeping.load(Ordering::Relaxed) {
-                self.supervision_event.signal();
-            }
-        }
-    }
-}
-
 impl RunQueueBalance {
     /// `rq->wakeup_other_reds += reds` of the scheduler executing the work.
     #[inline(always)]
@@ -297,10 +266,7 @@ impl RunQueueBalance {
             .store(previous.wrapping_add(reds as i32), Ordering::Relaxed);
     }
 
-    pub(crate) fn new(
-        no_empty_run_queues: Option<Arc<NoEmptyRunQueues>>,
-        utilization_balancing: bool,
-    ) -> Self {
+    pub(crate) fn new(utilization_balancing: bool) -> Self {
         Self {
             wakeup_other: AtomicI32::new(0),
             wakeup_other_reds: AtomicI32::new(0),
@@ -314,11 +280,12 @@ impl RunQueueBalance {
             procs_reductions: AtomicU64::new(0),
             context_switches: AtomicU64::new(0),
             waiting: AtomicI32::new(0),
-            no_empty_run_queues,
             sched_util: RunQueueSchedUtil::new(utilization_balancing),
         }
     }
+}
 
+impl<T: Task> ProcQueues<T> {
     /// `erts_add_runq_len`, with `rq->mtx` held: the lengths change by plain loads and stores
     /// (the lock orders the writers); the run queue's first entry marks it non-empty
     /// (`erts_non_empty_runq`), the first entry of a priority sets its `rq->flags` bit.
@@ -346,6 +313,48 @@ impl RunQueueBalance {
         self.len[prio].store(len, Ordering::Release);
     }
 
+    /// Port of erts/emulator/beam/erl_process.c:2955-2990 (empty_runq_aux,
+    /// empty_runq_get_old_flags), OTP-29.1.1. Returns the flags before declaring no work.
+    pub(crate) fn empty_runq(&self) -> u32 {
+        let old = self.flags.fetch_and(!FLG_NONEMPTY, Ordering::Release);
+        if !runq_ix_is_dirty(self.ix) && old & FLG_NONEMPTY != 0 {
+            debug_assert!({
+                let empty = NO_EMPTY_RUN_QUEUES.load(Ordering::Relaxed);
+                0 <= empty && empty < 2 * ERTS_NO_RUN_QUEUES.load(Ordering::Relaxed) as i32
+            });
+            if RUNQ_SUPERVISION_INTERVAL.load(Ordering::Relaxed) == 0 {
+                NO_EMPTY_RUN_QUEUES.fetch_add(1, Ordering::Release);
+            } else {
+                NO_EMPTY_RUN_QUEUES.fetch_add(1, Ordering::SeqCst);
+                if RUNQ_SUPERVISOR_SLEEPING.load(Ordering::Relaxed) {
+                    RUNQ_SUPERVISION_EVENT.get().unwrap().signal();
+                }
+            }
+        }
+        old
+    }
+
+    /// Port of erts/emulator/beam/erl_process.c:2993 (non_empty_runq), OTP-29.1.1.
+    pub(crate) fn non_empty_runq(&self) {
+        let old = self.flags.fetch_or(FLG_NONEMPTY, Ordering::Release);
+        if !runq_ix_is_dirty(self.ix) && old & FLG_NONEMPTY == 0 {
+            debug_assert!({
+                let empty = NO_EMPTY_RUN_QUEUES.load(Ordering::Relaxed);
+                0 < empty && empty <= 2 * ERTS_NO_RUN_QUEUES.load(Ordering::Relaxed) as i32
+            });
+            if RUNQ_SUPERVISION_INTERVAL.load(Ordering::Relaxed) == 0 {
+                NO_EMPTY_RUN_QUEUES.fetch_sub(1, Ordering::Release);
+            } else {
+                let no = NO_EMPTY_RUN_QUEUES.fetch_sub(1, Ordering::SeqCst) - 1;
+                if no > 0 && RUNQ_SUPERVISOR_SLEEPING.load(Ordering::Relaxed) {
+                    RUNQ_SUPERVISION_EVENT.get().unwrap().signal();
+                }
+            }
+        }
+    }
+}
+
+impl RunQueueBalance {
     /// `erts_sub_runq_len`, with `rq->mtx` held: plain loads and stores; the last entry of a
     /// priority clears its `rq->flags` bit.
     // Port of erts/emulator/beam/erl_process.h:836-858 (erts_sub_runq_len), OTP-29.1.1.
@@ -390,31 +399,6 @@ impl RunQueueBalance {
             return flags & PORT_BIT != 0;
         }
         flags & (RUNQ_QMASK | FLG_MISC_OP) != 0
-    }
-
-    /// Port of erts/emulator/beam/erl_process.c:2977 (empty_runq / empty_runq_aux), OTP-29.1.1:
-    /// the scheduler of this run queue declares itself out of work. Returns the old flags.
-    pub(crate) fn empty_runq(&self) -> u32 {
-        let old = self.flags.fetch_and(!FLG_NONEMPTY, Ordering::AcqRel);
-        if old & FLG_NONEMPTY != 0
-            && let Some(count) = &self.no_empty_run_queues
-        {
-            count.inc();
-        }
-        old
-    }
-
-    /// Port of erts/emulator/beam/erl_process.c:2993 (non_empty_runq), OTP-29.1.1.
-    pub(crate) fn non_empty_runq(&self) {
-        if self.flags.load(Ordering::Relaxed) & FLG_NONEMPTY != 0 {
-            return;
-        }
-        let old = self.flags.fetch_or(FLG_NONEMPTY, Ordering::AcqRel);
-        if old & FLG_NONEMPTY == 0
-            && let Some(count) = &self.no_empty_run_queues
-        {
-            count.dec();
-        }
     }
 
     /// Processes and ports queued on this run queue (`rq->len`).
@@ -644,8 +628,6 @@ pub(crate) struct Balance<T: Task> {
     compact_load: bool,
     /// Utilization balancing requested by `+sub`.
     pub(super) utilization_balancing: bool,
-    /// Run queues whose scheduler declared itself out of work (`no_empty_run_queues`).
-    no_empty_run_queues: Arc<NoEmptyRunQueues>,
 }
 
 impl<T: Task> Balance<T> {
@@ -657,23 +639,19 @@ impl<T: Task> Balance<T> {
         online: usize,
         compact_load: bool,
         utilization_balancing: bool,
-        runq_supervised: bool,
+        runq_supervision_interval: u64,
         progress: Arc<crate::thr_progress::ThrProgress>,
     ) -> Self {
         let schedulers = scheduler_data.len();
-        let no_empty_run_queues = Arc::new(NoEmptyRunQueues::new(runq_supervised));
+        // erl_process.c (erts_init_scheduling): initialize the count before the queues.
+        NO_EMPTY_RUN_QUEUES.store(0, Ordering::Relaxed);
+        ERTS_NO_RUN_QUEUES.store(schedulers, Ordering::Relaxed);
+        RUNQ_SUPERVISION_INTERVAL.store(runq_supervision_interval, Ordering::Relaxed);
         Self {
             rqs: scheduler_data
                 .iter()
                 .enumerate()
-                .map(|(ix, scheduler)| {
-                    ProcQueues::new(
-                        Some(Arc::clone(&no_empty_run_queues)),
-                        scheduler,
-                        ix,
-                        utilization_balancing,
-                    )
-                })
+                .map(|(ix, scheduler)| ProcQueues::new(scheduler, ix, utilization_balancing))
                 .collect(),
             checking_balance: AtomicBool::new(false),
             halftime: AtomicBool::new(true),
@@ -684,24 +662,23 @@ impl<T: Task> Balance<T> {
             paths: crate::run_queue::raw::MigrationPaths::new(schedulers, Arc::clone(&progress)),
             compact_load: compact_load && !utilization_balancing,
             utilization_balancing,
-            no_empty_run_queues,
         }
     }
 
     /// Port of erts/emulator/beam/erl_process.c:2977 (empty_runq / empty_runq_aux), OTP-29.1.1:
     /// the scheduler of run queue `ix` declares itself out of work. Returns the old flags.
     pub(crate) fn empty_runq(&self, ix: usize) -> u32 {
-        self.rq(ix).empty_runq()
+        self.rqs[ix].empty_runq()
     }
 
     /// Port of erts/emulator/beam/erl_process.c:2993 (non_empty_runq), OTP-29.1.1.
     pub(crate) fn non_empty_runq(&self, ix: usize) {
-        self.rq(ix).non_empty_runq();
+        self.rqs[ix].non_empty_runq();
     }
 
     /// `erts_atomic32_read_acqb(&no_empty_run_queues)`.
     pub(crate) fn no_empty_run_queues(&self) -> i32 {
-        self.no_empty_run_queues.count.load(Ordering::Acquire)
+        NO_EMPTY_RUN_QUEUES.load(Ordering::Acquire)
     }
 
     /// `no_runqs_to_supervise`: the used run queues when some but not all are empty, else 0.
@@ -722,31 +699,29 @@ impl<T: Task> Balance<T> {
     /// `runq_supervision_event`, look again, wait. Returns the run queues to supervise.
     // Port of erts/emulator/beam/erl_process.c:5766-5779 (runq_supervisor), OTP-29.1.1.
     pub(crate) fn runq_supervisor_wait(&self, stopped: impl Fn() -> bool) -> usize {
-        let shared = &self.no_empty_run_queues;
-        shared.supervisor_sleeping.store(true, Ordering::Relaxed);
+        let event = RUNQ_SUPERVISION_EVENT.get().unwrap();
+        RUNQ_SUPERVISOR_SLEEPING.store(true, Ordering::Relaxed);
         loop {
-            shared.supervision_event.reset();
+            event.reset();
             let no_rqs = self.no_runqs_to_supervise();
             if no_rqs != 0 || stopped() {
-                shared.supervisor_sleeping.store(false, Ordering::Relaxed);
+                RUNQ_SUPERVISOR_SLEEPING.store(false, Ordering::Relaxed);
                 return no_rqs;
             }
-            shared.supervision_event.wait();
+            event.wait();
         }
     }
 
     /// Wake the run-queue supervisor out of its event wait so it sees a stopped runtime.
     pub(crate) fn wake_runq_supervisor(&self) {
-        self.no_empty_run_queues.supervision_event.signal();
+        if let Some(event) = RUNQ_SUPERVISION_EVENT.get() {
+            event.signal();
+        }
     }
 
     /// Number of completed balance checks (`erts_debug:get_internal_state(nbalance)`).
     pub(crate) fn checks(&self) -> u64 {
         self.n.load(Ordering::Relaxed)
-    }
-
-    fn rq(&self, ix: usize) -> &RunQueueBalance {
-        &self.rqs[ix.min(self.rqs.len() - 1)].info
     }
 
     /// Port of erts/emulator/beam/erl_process.c:3800 (get_no_runqs), OTP-29.1.1.
@@ -1575,7 +1550,7 @@ mod tests {
             2,
             true,
             false,
-            false,
+            0,
             test_progress(),
         );
         balance.check_balance(&balance.rqs[0]);
@@ -1603,7 +1578,7 @@ mod tests {
             2,
             true,
             false,
-            false,
+            0,
             test_progress(),
         );
         balance.check_balance(&balance.rqs[0]);
@@ -1623,7 +1598,7 @@ mod tests {
             2,
             true,
             false,
-            false,
+            0,
             test_progress(),
         );
         for (rq, len) in balance.rqs.iter().zip([100, 10]) {
@@ -1653,7 +1628,7 @@ mod tests {
             4,
             true,
             false,
-            false,
+            0,
             test_progress(),
         );
         balance.change_no_used_runqs(2);

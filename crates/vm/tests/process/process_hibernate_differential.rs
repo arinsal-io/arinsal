@@ -3,7 +3,8 @@ use arinsal_etf::OwnedTerm;
 
 const SOURCE: &str = r#"
 -module(proc_hib_diff).
--export([run/0, hibernate0/1, hibernate3/1, resume3/1, errors/0]).
+-export([run/0, hibernate0/1, hibernate3/1, resume3/1, errors/0,
+         large_hibernate/0, large_worker/1, resume_large/2]).
 
 run() ->
     Parent = self(),
@@ -37,6 +38,34 @@ hibernate3(Parent) ->
 resume3(Parent) ->
     receive wake3 -> Parent ! {woke3, self()} end.
 
+large_hibernate() ->
+    Parent = self(),
+    Pid = spawn_opt(proc_hib_diff, large_worker, [Parent], [{min_heap_size, 400000}]),
+    Before = receive {ready, Pid, Size} -> Size end,
+    ok = await_shrink(Pid, Before, erlang:monotonic_time(millisecond) + 5000),
+    Pid ! wake,
+    receive {woke, Pid, Sum} -> Sum end.
+
+large_worker(Parent) ->
+    Values = lists:seq(1, 70000),
+    {heap_size, Before} = process_info(self(), heap_size),
+    Parent ! {ready, self(), Before},
+    erlang:hibernate(proc_hib_diff, resume_large, [Parent, Values]).
+
+await_shrink(Pid, Before, Deadline) ->
+    case process_info(Pid, [heap_size, status]) of
+        [{heap_size, Size}, {status, waiting}] when Size < Before ->
+            ok;
+        Info ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> receive after 1 -> await_shrink(Pid, Before, Deadline) end;
+                false -> erlang:error({hibernate_did_not_shrink, Info})
+            end
+    end.
+
+resume_large(Parent, Values) ->
+    receive wake -> Parent ! {woke, self(), lists:sum(Values)} end.
+
 errors() ->
     Catch = fun(F) ->
                     try F()
@@ -50,6 +79,29 @@ errors() ->
      Catch(fun() -> erlang:hibernate(erlang, apply, lists:duplicate(257, x)) end)}.
 
 "#;
+
+#[test]
+fn dirty_hibernate_preserves_live_terms_and_shrinks_the_heap() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping dirty hibernate differential");
+        return;
+    };
+    let beam = reference
+        .compile_named("proc_hib_diff", SOURCE, &[])
+        .expect("compile dirty hibernate differential");
+    reference
+        .load("proc_hib_diff", &beam)
+        .expect("load reference");
+    let expected = reference.call("proc_hib_diff", "large_hibernate", &[]);
+
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam).expect("load hibernate differential");
+    let actual = vm
+        .eval_scheduled("proc_hib_diff", "large_hibernate", &[], 2)
+        .expect("run dirty hibernate differential")
+        .term;
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
+}
 
 #[test]
 fn hibernate_current_functions_match_erts() {

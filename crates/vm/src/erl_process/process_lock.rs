@@ -761,6 +761,31 @@ impl<T: Task> RunCtx<'_, T> {
 }
 
 impl<T: Task> Process<T> {
+    /// Fetch messages while holding MSGQ and STATUS together under the caller's MAIN.
+    // Port of erts/emulator/beam/beam_common.c:1588 (erts_hibernate) and
+    // erl_process.c:11182 (erts_execute_dirty_system_task), OTP-29.1.1.
+    pub fn with_msgq_status<R>(
+        &self,
+        body: impl FnOnce(&mut ProcLockGuard<'_, SignalQueue<Event<T::Message>>>) -> R,
+    ) -> R {
+        let locks = ERTS_PROC_LOCK_MSGQ | ERTS_PROC_LOCK_STATUS;
+        let mut held = ProcLocksHeld::new(self);
+        held.lock(locks);
+        let result = body(held.msgq.as_mut().expect("MSGQ held"));
+        held.unlock(locks);
+        result
+    }
+
+    /// Take all minor process locks while MAIN is held, as for a stack dump.
+    // Port of erts/emulator/beam/erl_bif_info.c:4116 (process_display), OTP-29.1.1.
+    pub fn with_minor_locks<R>(&self, body: impl FnOnce() -> R) -> R {
+        let mut held = ProcLocksHeld::new(self);
+        held.lock(ERTS_PROC_LOCKS_ALL_MINOR);
+        let result = body();
+        held.unlock(ERTS_PROC_LOCKS_ALL_MINOR);
+        result
+    }
+
     // Port of erts/emulator/beam/erl_process.c:14430 (ERTS_CONTINUE_EXIT_FREE), OTP-29.1.1.
     pub(crate) fn begin_exit(
         &self,
@@ -839,7 +864,7 @@ impl<T: Task> Process<T> {
     /// A sensitive process (`sensitive` set in the summary) keeps the summary `sensitive`.
     // Port of erts/emulator/beam/erl_trace.c:3680-3830 (new_tracer_ref, delete_tracer_ref,
     // erts_change_proc_trace_session_flags, erts_sum_all_trace_flags), OTP-29.1.1.
-    pub(crate) fn change_own_tracee<R>(
+    pub fn change_own_tracee<R>(
         &self,
         sensitive: u32,
         change: impl FnOnce(&mut crate::ErtsTracerRefs<T::Message>) -> R,

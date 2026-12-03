@@ -120,7 +120,8 @@ run(Path, Case) ->
         group_leader -> {group_leader_change(Cpu), group_leader_change(Io)};
         link_monitor -> {link_monitor(Cpu), link_monitor(Io)};
         exit_trapped -> {exit_trapped(Cpu), exit_trapped(Io)};
-        high_priority -> high_priority(Cpu);
+        high_priority -> priority(Cpu, high);
+        max_priority -> priority(Cpu, max);
         alive_check -> {alive_check(fun cpu_alive_wait/2), alive_check(fun io_alive_wait/2)};
         queued_status -> queued_status(fun cpu_sleep/1);
         converted -> {converted(Cpu), converted(Io)};
@@ -236,8 +237,8 @@ exit_trapped(Sleep) ->
     Down = receive {'DOWN', M, process, P, Why} -> Why after 60000 -> timeout end,
     {Len, Fast, R, Down}.
 
-high_priority(Sleep) ->
-    P = start(Sleep, fun() -> process_flag(priority, high) end),
+priority(Sleep, Priority) ->
+    P = start(Sleep, fun() -> process_flag(priority, Priority) end),
     T0 = now_ms(),
     Info = process_info(P, priority),
     Fast = fast(T0),
@@ -446,6 +447,7 @@ fn signals_to_long_dirty_nifs_are_handled_while_they_run() {
         "link_monitor",
         "exit_trapped",
         "high_priority",
+        "max_priority",
         "alive_check",
         "queued_status",
         "converted",

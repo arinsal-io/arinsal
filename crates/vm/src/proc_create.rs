@@ -447,11 +447,6 @@ impl Process {
     pub(crate) fn set_delay_gc(&mut self, on: bool) {
         self.heap.set_flag(arinsal_term::pflags::F_DELAY_GC, on);
     }
-    /// `c_p->flags & F_HIBERNATED`: the heap holds exactly the live data of a hibernated
-    /// process.
-    pub(crate) fn hibernated(&self) -> bool {
-        self.heap.has_flag(arinsal_term::pflags::F_HIBERNATED)
-    }
     /// Set or clear `F_HIBERNATED`.
     pub(crate) fn set_hibernated(&mut self, on: bool) {
         self.heap.set_flag(arinsal_term::pflags::F_HIBERNATED, on);
@@ -460,11 +455,6 @@ impl Process {
     /// until the process resumes.
     pub(crate) fn hibernate_sched(&self) -> bool {
         self.heap.has_flag(arinsal_term::pflags::F_HIBERNATE_SCHED)
-    }
-    /// Set or clear `F_HIBERNATE_SCHED`.
-    pub(crate) fn set_hibernate_sched(&mut self, on: bool) {
-        self.heap
-            .set_flag(arinsal_term::pflags::F_HIBERNATE_SCHED, on);
     }
     /// The `Process *` address passed to native runtime functions.
     #[inline(always)]
@@ -539,7 +529,7 @@ impl Process {
             )
             .is_some_and(|entries| !entries.is_empty())
         {
-            crate::trace_bp::adjust_memory_break(self, used);
+            crate::trace_bp::adjust_memory_break(&mut self.psd, used);
         }
     }
 

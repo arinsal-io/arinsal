@@ -5,6 +5,8 @@ use super::{
     DistInput, ErtsConMonLnkSeqCleanup, ErtsDistExternal, ErtsDistExternalData, VmError, badarg,
 };
 use crate::erl_rbtree::raw::{Links, Rbt, YieldState};
+use crate::natives::external_dist::erts_make_dist_ext_copy;
+use crate::node_tables::DistEntry;
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use arinsal_term::dist_ext::{DistExtFragment, ExternalHeader, dist_ext_words};
 use arinsal_term::message::{
@@ -75,13 +77,13 @@ impl std::fmt::Debug for DistSeqTree {
 impl DistSeqTree {
     /// Insert the first fragment and complete it immediately if it is also the last.
     // Port of erts/emulator/beam/dist.c (erts_net_message, ERTS_PREP_DIST_EXT_FRAG), OTP-29.1.1.
-    pub(crate) fn start(
+    pub(crate) fn start<'dep>(
         &mut self,
         seq_id: u64,
         frag_id: u64,
         ctl_len: usize,
-        edep: ErtsDistExternal,
-    ) -> Result<Option<DistInput>, VmError> {
+        edep: &mut ErtsDistExternal<&'dep DistEntry>,
+    ) -> Result<Option<DistInput<'dep>>, VmError> {
         let used = ctl_len.max(NODE_WORDS);
         let continuations = usize::try_from(frag_id - 1).map_err(|_| badarg())?;
         let words = dist_ext_words(continuations)
@@ -102,6 +104,7 @@ impl DistSeqTree {
             free_message_buffer(node);
             return Err(badarg());
         }
+        let edep = erts_make_dist_ext_copy(edep);
         // SAFETY: the buffer reserves the descriptor and its continuations after the control.
         unsafe { ExternalHeader::place(ext(node), continuations, edep) };
         // SAFETY: this controller is the sole writer under the entry lock and has initialized cnt.
@@ -117,12 +120,12 @@ impl DistSeqTree {
     /// Find and append a continuation by sequence id, deleting the tree node on completion.
     // Port of erts/emulator/beam/dist.c (erts_net_message, ERTS_PREP_DIST_EXT_FRAG_CONT),
     // OTP-29.1.1.
-    pub(crate) fn finish_fragment(
+    pub(crate) fn finish_fragment<'dep>(
         &mut self,
         seq_id: u64,
         frag_id: u64,
         data: Option<ErtsDistExternalData>,
-    ) -> Result<Option<DistInput>, VmError> {
+    ) -> Result<Option<DistInput<'dep>>, VmError> {
         // SAFETY: the entry lock keeps every linked, initialized node live.
         let node = unsafe { self.0.lookup(|x| seq_id.cmp(&(*x).seq_id)) };
         if node.is_null() {

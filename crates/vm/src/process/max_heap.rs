@@ -73,7 +73,7 @@ impl Process {
 /// GC tracer, and returns whether the process is killed (`MAX_HEAP_SIZE_KILL`). As in erts,
 /// every collection over the limit reports: a killed process collects no more.
 // Port of erts/emulator/beam/erl_gc.c:3741-3822 (reached_max_heap_size), OTP-29.1.1.
-pub(super) fn reached_max_heap_size(
+pub(crate) fn reached_max_heap_size(
     process: &mut Process,
     limit: MaxHeap,
     check: arinsal_term::MaxHeapCollectionCheck,

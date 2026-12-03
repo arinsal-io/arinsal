@@ -42,20 +42,7 @@ impl Process {
     /// in `c_p->state`. Returns whether tasks were moved.
     // Port of erts/emulator/beam/erl_process.c:11823-11935 (erts_set_gc_state), OTP-29.1.1.
     pub(crate) fn erts_set_gc_state_enable(&mut self) -> bool {
-        self.heap.set_gc_enabled(true);
-        // `dgc_tsk_qs = ERTS_PROC_GET_DELAYED_GC_TASK_QS(c_p); if (!dgc_tsk_qs) return 0;`
-        let Some(delayed) =
-            crate::proc_create::raw::erts_psd_set_delayed_gc_task_qs(&mut self.psd, None)
-        else {
-            return false;
-        };
-        // erl_process.c:11843-11938: under STATUS the delayed tasks go in front of
-        // `c_p->sys_task_qs`, and `erts_atomic32_read_bset_nob(&c_p->state,
-        // DELAYED_SYS | ACTIVE_SYS | SYS_TASKS, ACTIVE_SYS | SYS_TASKS)` follows.
-        arinsal_sched::erts_proc_sched_data_ref(self, |esdp| {
-            arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.move_delayed_gc_tasks(delayed))
-        });
-        true
+        crate::proc_create::raw::erts_set_gc_state_enable(self)
     }
 
     /// Emit a `garbage_collection` trace event with the GC info list and `{wordsize, Size}`.
@@ -77,18 +64,6 @@ impl Process {
         let tuple = builder.tuple2(crate::atom_cache::put("wordsize"), size);
         let info = builder.cons(tuple, msg);
         crate::trace::emit_process(self, pid, crate::trace::GC, tag, &[info]);
-    }
-
-    /// Collect saved registers after the literal collector has fetched the private queues.
-    // Port of erts/emulator/beam/erl_gc.c:1189 (garbage_collect with p->arg_reg), OTP-29.1.1.
-    pub(crate) fn collect_arg_reg_with_fcalls(
-        &mut self,
-        live_x: usize,
-        extra: &mut [Term],
-        min_free: usize,
-        fcalls: i32,
-    ) -> arinsal_term::GcStats {
-        crate::proc_create::raw::garbage_collect_arg_reg(self, live_x, extra, min_free, fcalls)
     }
 
     /// `garbage_collect` with the root array the caller holds.
@@ -147,14 +122,5 @@ impl Process {
             fcalls,
         );
         (stats.reductions as i32).min(fcalls)
-    }
-
-    /// Shrink the heap to the live data of `x[..live_x]` and the mailbox.
-    // Port of erts/emulator/beam/erl_gc.c:1004 (garbage_collect_hibernate), OTP-29.1.1.
-    pub(crate) fn garbage_collect_hibernate(&mut self, live_x: usize) -> arinsal_term::GcStats {
-        crate::proc_create::raw::fetch_outer_queue_for_gc(self);
-        let stats = crate::proc_create::raw::garbage_collect_hibernate_arg_reg(self, live_x);
-        self.set_hibernated(true);
-        stats
     }
 }

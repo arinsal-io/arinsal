@@ -3,7 +3,7 @@
 use super::{EraseContext, PutContext, PutNewConflict, Store, TableUpdate, lookup_hash};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_term::{
-    Term, TermError, copy_term_preserving_sharing, exact_eq,
+    ErtsLiteralArea, Term, TermError, copy_term_preserving_sharing, exact_eq,
     raw::{BlockHeap, cleanup_off_heap},
     size_object_preserving_sharing,
 };
@@ -100,13 +100,11 @@ impl Stored {
         self.0.pair().1
     }
 
-    pub(super) fn pointer_ranges(&self) -> Vec<(usize, usize)> {
-        vec![self.0.range()]
-    }
-
-    pub(super) fn used_words(&self) -> usize {
-        let (start, end) = self.0.range();
-        (end - start) / size_of::<u64>()
+    // Port of erl_bif_persistent.c (delete_tuple -> erts_queue_release_literals).
+    pub(super) fn into_literal_area(self) -> ErtsLiteralArea {
+        let area = self.into_bucket().area();
+        // SAFETY: Stored relinquished its unique ownership of the initialized literal block.
+        unsafe { arinsal_term::raw::take_literal_area(area.as_ptr().addr()) }
     }
 }
 

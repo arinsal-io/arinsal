@@ -9,7 +9,7 @@
 
 use crate::{Atom, RefcBinary};
 
-pub use crate::raw::dist_ext::{DistExtFragment, ExternalHeader, dist_ext_words};
+pub use crate::raw::dist_ext::{DistEntryRef, DistExtFragment, ExternalHeader, dist_ext_words};
 
 /// `ERTS_DIST_EXT_DFLAG_HDR`: the payload follows a distribution header, without a
 /// `VERSION_MAGIC` byte.
@@ -93,21 +93,21 @@ impl B2tValidation {
 
 /// `ErtsDistExternal` (external.h): what `erts_queue_dist_message` attaches to a message whose
 /// term is `THE_NON_VALUE` until the receiver decodes it.
-pub struct ErtsDistExternal {
+pub struct ErtsDistExternal<Dep = DistEntryRef> {
+    /// `dep`: borrowed during input preparation, counted in a retained copy.
+    pub dep: Option<Dep>,
     pub data: ErtsDistExternalData,
     pub flags: u32,
     pub connection_id: u32,
     /// `heap_size`: the decoded size in words, `-1` until `erts_decode_dist_ext_size` ran.
     pub heap_size: isize,
-    /// `dep->sysname`.
-    pub dep: Atom,
     /// `attab.atom[0..attab.size]`.
     pub attab: Box<[Atom]>,
     /// The bytes the `decoded_size` pass behind `heap_size` accepted.
     pub validation: Option<B2tValidation>,
 }
 
-impl ErtsDistExternal {
+impl<Dep> ErtsDistExternal<Dep> {
     /// The bytes not yet decoded (`extp`..`ext_endp`).
     pub fn ext(&self) -> &[u8] {
         &self.data.bytes()[self.data.extp..self.data.ext_endp]

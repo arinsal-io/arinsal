@@ -230,9 +230,12 @@ pub(crate) enum TraceFrame {
 /// The trace frame whose return address is at stack index `index`, and its size with the
 /// return address. Port of erts/emulator/beam/beam_common.h (erts_inspect_frame) followed by
 /// the `BeamIsReturn*` tests of its callers, OTP-29.1.1.
-pub(crate) fn trace_frame_at(process: &Process, index: usize) -> Option<(TraceFrame, usize)> {
-    let kind = TraceFrameKind::of(process.stack_get(index)?.tagged_word() as usize)?;
-    let data = |offset: usize| process.stack_get(index + 1 + offset).unwrap_or(Term::NIL);
+pub(crate) fn trace_frame_at(
+    heap: &arinsal_term::ProcessHeap,
+    index: usize,
+) -> Option<(TraceFrame, usize)> {
+    let kind = TraceFrameKind::of(heap.stack_get(index)?.tagged_word() as usize)?;
+    let data = |offset: usize| heap.stack_get(index + 1 + offset).unwrap_or(Term::NIL);
     let frame = match kind {
         TraceFrameKind::ReturnTrace | TraceFrameKind::ExceptionTrace => TraceFrame::Return {
             // erts `make_cp(&info->mfa.module)`: the MFA sits immediately before the function
@@ -744,7 +747,10 @@ pub(crate) fn saves_calls(
 
 /// Replaces the `save_calls` buffer of `process` and returns the old length.
 // Port of erts/emulator/beam/bif.c:1907-1950 (process_flag save_calls), OTP-29.1.1.
-pub(crate) fn set_save_calls(process: &mut Process, len: usize) -> usize {
+pub(crate) fn set_save_calls(
+    psd: &mut std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
+    len: usize,
+) -> usize {
     let new = (len != 0).then(|| {
         Box::new(SavedCalls {
             len,
@@ -754,18 +760,11 @@ pub(crate) fn set_save_calls(process: &mut Process, len: usize) -> usize {
         })
     });
     let old = crate::proc_create::raw::erts_psd_set(
-        &mut process.psd,
+        psd,
         crate::proc_create::raw::ERTS_PSD_SAVED_CALLS_BUF,
         new,
     );
-    let was = old.as_ref().map_or(0, |scb| scb.len);
-    if (was != 0) != (len != 0) {
-        // Port of erts/emulator/beam/bif.h:99-104 (`ERTS_VBUMP_ALL_REDS`), OTP-29.1.1.
-        // BEAMASM sets `fcalls` to 0 so the light-BIF return yields and the next entry
-        // loads `ERTS_SAVE_CALLS_CODE_IX`. Zeroing only `reductions` leaves `w22` live.
-        process.heap.abi.fcalls = 0;
-    }
-    was
+    old.as_ref().map_or(0, |scb| scb.len)
 }
 
 /// Records a call in the buffer of `process`, unless it is sensitive.
@@ -1023,27 +1022,34 @@ pub(crate) fn trace_cleaner_check(process: &Process) -> bool {
 /// Remove refs of the sessions in the active cleaner round from its current process and ack it.
 // Port of erts/emulator/beam/erl_bif_trace.c:680-729 (handle_trace_clean_rpc), OTP-29.1.1.
 pub(crate) fn handle_trace_clean_rpc(
-    process: &mut Process,
-    _ctx: &mut RunCtx<'_, crate::Process>,
+    c_p: *mut Process,
     _arg: Option<crate::process::RpcArg>,
-    _reds: Option<&mut i32>,
+    reds: Option<&mut i32>,
     _heap: Option<&mut Option<arinsal_term::message::MessageHeapBlock>>,
 ) -> Term {
-    let runtime = process.runtime;
-    let probe = process
-        .signal_probe()
-        .expect("trace cleaner runs in the tracee");
-    let pid = process.self_pid().expect("tracee has a pid");
+    let runtime = crate::proc_create::raw::process_runtime(c_p);
+    let process = crate::proc_create::raw::bif_process_fields(c_p.cast());
     runtime.trace_cleaner_lists.walk_do(|current| {
-        probe.erts_change_own_tracee::<Process, _>(F_SENSITIVE, |refs| {
+        process.change_own_tracee(F_SENSITIVE, |refs| {
             refs.retain(|reference| !same_trace_session(reference, current));
         });
     });
-    if let Some(cleaner) = runtime.reg.whereis_proc_str("erts_trace_cleaner")
-        && let Some(term) = pid.to_term()
-    {
-        crate::erl_trace::send_sys_msg_proc(pid, cleaner, (term, None));
+    if let Some(cleaner) = runtime.reg.whereis_proc_str("erts_trace_cleaner") {
+        let pid = Term::from(process.pid());
+        crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
+            arinsal_sched::erts_proc_lookup(esdp, cleaner, |rp| {
+                let message = arinsal_sched::erts_alloc_message_term(pid);
+                let _ = arinsal_sched::erts_queue_proc_message(
+                    esdp,
+                    process,
+                    rp.proc_ref(),
+                    0,
+                    message,
+                );
+            });
+        });
     }
+    *reds.expect("trace-clean RPC counts reductions") = 0;
     Term::NIL
 }
 
@@ -2461,7 +2467,7 @@ pub(crate) enum StackScan {
 fn special_frames(process: &Process, first_only: bool) -> Vec<SpecialFrame> {
     let mut frames = Vec::new();
     let mut index = 0;
-    while let Some((frame, words)) = trace_frame_at(process, index) {
+    while let Some((frame, words)) = trace_frame_at(&process.heap, index) {
         if first_only && !frames.is_empty() {
             break;
         }

@@ -276,7 +276,7 @@ pub(super) fn send_dist_exit(
     pid: Pid,
     linked: bool,
     reason: Term,
-    dist_ext: Option<super::DistInput>,
+    dist_ext: Option<super::DistInput<'_>>,
     token: Term,
     prio: bool,
 ) {
