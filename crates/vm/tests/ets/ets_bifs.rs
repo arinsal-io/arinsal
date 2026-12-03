@@ -5,12 +5,44 @@ const SOURCE: &str = r#"
 -module(ets_bifs_diff).
 -export([match_spec/0, raw_walk/0, tid_ref_roundtrip/0, setopts_delete/0, bad_super_user/0,
          super_user_access/0, binary_info/0, setopts_heir/0, request_all_schedulers/0,
-         request_all_yield/0, match_spec_run_r/0, new_options/0]).
+         request_all_yield/0, match_spec_run_r/0, new_options/0, match_spec_tcw/0, tcw_target/0]).
 
 match_spec() ->
   MS = [{{'$1','_'}, [], [{{'$1',ok}}]}],
   {erlang:match_spec_test({a,1}, MS, table),
    erlang:match_spec_test([{a,1},{b,2}], [{{'$1','_'},[],[return_trace]}], trace)}.
+
+match_spec_tcw() ->
+  Old = erlang:system_flag(trace_control_word, 37),
+  try
+    Values = [0, 42, 16#ffffffff, -1, 16#100000000, 1 bsl 80, 1.0, bad],
+    Test = [
+      begin
+        Spec = [{[],[],[{message,{{{Op,Value},{get_tcw}}}}]}],
+        {erlang:match_spec_test([], Spec, trace), erlang:system_info(trace_control_word)}
+      end || Op <- [set_tcw, set_tcw_fake], Value <- Values],
+    Fake = {1,37} = tcw_live(set_tcw_fake),
+    Real = {1,42} = tcw_live(set_tcw),
+    {Test, Fake, Real}
+  after
+    erlang:system_flag(trace_control_word, Old)
+  end.
+
+tcw_live(Op) ->
+  MFA = {ets_bifs_diff, tcw_target, 0},
+  Installed = erlang:trace_pattern(MFA, [{[],[],[{Op,42}]}], [local]),
+  Tracer = spawn(fun() -> receive stop -> ok end end),
+  try
+    1 = erlang:trace(self(), true, [call,{tracer,Tracer}]),
+    ok = ets_bifs_diff:tcw_target(),
+    {Installed, erlang:system_info(trace_control_word)}
+  after
+    erlang:trace(self(), false, [call]),
+    erlang:trace_pattern(MFA, false, [local]),
+    Tracer ! stop
+  end.
+
+tcw_target() -> ok.
 
 match_spec_run_r() ->
   Program = ets:match_spec_compile([{{'$1'}, [{'>', '$1', 0}], ['$1']}]),
@@ -162,6 +194,16 @@ fn ets_bifs_match_spec_test_matches_otp_29() {
     reference.load("ets_bifs_diff", &beam).unwrap();
     run("match_spec", &reference, &beam);
     run("match_spec_run_r", &reference, &beam);
+}
+
+#[test]
+fn ets_bifs_match_spec_trace_control_word_matches_otp_29() {
+    let reference = RefErl::start().expect("OTP 29 reference runtime");
+    let beam = reference
+        .compile_named("ets_bifs_diff", SOURCE, &[])
+        .unwrap();
+    reference.load("ets_bifs_diff", &beam).unwrap();
+    run("match_spec_tcw", &reference, &beam);
 }
 
 #[test]

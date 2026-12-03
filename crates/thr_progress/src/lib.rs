@@ -1162,10 +1162,7 @@ pub struct UnmanagedRegistration {
 #[inline]
 pub fn erts_thr_progress_unmanaged_delay() -> UnmanagedDelay<'static> {
     let progress = INTRNL.get().expect("thread progress initialized");
-    assert!(
-        is_managed_thread_of(progress) || UNMANAGED_TPD.with(|tpd| tpd.borrow().is_some()),
-        "the caller is registered with thread progress"
-    );
+    // erl_thr_progress.c (erts_thr_progress_unmanaged_delay__) also accepts foreign threads.
     UnmanagedDelay::new(progress)
 }
 

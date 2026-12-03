@@ -7,13 +7,29 @@
 //! thread progress point nobody can still add to the old one, so the old slots are summed into
 //! a result and into slot 0 of the new array. The VM suspends the caller until then.
 
-use std::sync::atomic::{AtomicIsize, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicPtr, AtomicUsize, Ordering};
 
 mod raw;
 
 /// `ERTS_FLXCTR_ATOMICS_PER_CACHE_LINE`: counters in one [`FlxCtr`] (`ERTS_CACHE_LINE_SIZE` 64).
 pub const ATOMICS_PER_CACHE_LINE: usize = 8;
 const CACHE_LINE_SIZE: usize = 64;
+/// Default `+dcg` limit (`ERTS_MAX_FLXCTR_GROUPS`).
+pub const MAX_FLXCTR_GROUPS: usize = 256;
+
+// erl_flxctr.c: reader_groups_array_size. The standalone ETS crate starts with one group.
+static READER_GROUPS_ARRAY_SIZE: AtomicUsize = AtomicUsize::new(2);
+
+/// Set the decentralized array size before ETS initialization.
+// Port of erts/emulator/beam/erl_flxctr.c (erts_flxctr_setup), OTP-29.1.1.
+pub fn erts_flxctr_setup(decentralized_counter_groups: usize) {
+    READER_GROUPS_ARRAY_SIZE.store(decentralized_counter_groups + 1, Ordering::Relaxed);
+}
+
+/// Read the configured group count, excluding slot zero.
+pub fn decentralized_counter_groups() -> usize {
+    READER_GROUPS_ARRAY_SIZE.load(Ordering::Relaxed) - 1
+}
 
 /// `ERTS_FLXCTR_SNAPSHOT_NOT_ONGOING`.
 const SNAPSHOT_NOT_ONGOING: isize = 0;
@@ -35,33 +51,15 @@ struct CtrArray {
     array: Box<[Elem]>,
 }
 
-/// The number of slots of a decentralized counter array: `reader_groups_array_size` of
-/// erl_flxctr.c (`decentralized_counter_groups + 1`). The decentralized counter groups are the
-/// reader groups of the scheduler set (one per scheduler), so the count comes from there.
-// Port of erts/emulator/beam/erl_flxctr.c (erts_flxctr_setup) and erl_cpu_topology.c
-// (erts_early_init_cpu_topology), OTP-29.1.1. erts passes the group count to `erts_flxctr_setup`
-// from `erl_init.c`; the scheduler crate cannot depend on this one, so the count is read from
-// the reader group array size that it publishes to the term crate.
-fn no_slots() -> usize {
-    arinsal_term::reader_group_slots().max(2)
-}
-
-/// `erts_flxctr_get_slot_index`: `esdp->flxctr_slot_no`, the slot of the calling scheduler.
-/// A thread without scheduler data (a dirty scheduler or any other thread) has slot 0, the slot
-/// a scheduler uses while it is suspended.
-// Port of erts/emulator/beam/erl_flxctr.h (erts_flxctr_get_slot_index) and erl_cpu_topology.c
-// (flxctr_groups_callback: `group + 1`, or 0 when suspended), OTP-29.1.1.
-fn slot_index() -> usize {
-    if arinsal_term::is_scheduler_thread() {
-        arinsal_term::current_reader_group() % (no_slots() - 1) + 1
-    } else {
-        0
-    }
+// Port of erts/emulator/beam/erl_flxctr.h (erts_flxctr_get_slot_index), OTP-29.1.1.
+#[inline]
+fn erts_flxctr_get_slot_index() -> usize {
+    arinsal_erts_process::with_head(|esdp| esdp.flxctr_slot_no.get() as usize).unwrap_or(0)
 }
 
 fn create_decentralized_ctr_array(nr_of_counters: usize) -> *mut CtrArray {
     debug_assert!(nr_of_counters <= ATOMICS_PER_CACHE_LINE);
-    let array = (0..no_slots())
+    let array = (0..READER_GROUPS_ARRAY_SIZE.load(Ordering::Relaxed))
         .map(|_| Elem {
             counters: std::array::from_fn(|_| AtomicIsize::new(0)),
         })
@@ -144,16 +142,7 @@ impl FlxCtr {
 
     /// `ERTS_FLXCTR_GET_CTR_PTR`.
     fn slot_counter(&self, counter_nr: usize) -> &AtomicIsize {
-        let array = self.array();
-        let slot = slot_index();
-        // A table made before a later runtime of the process reset the group count keeps its
-        // own slot count.
-        let slot = if slot < array.array.len() {
-            slot
-        } else {
-            slot % array.array.len()
-        };
-        &array.array[slot].counters[counter_nr]
+        &self.array().array[erts_flxctr_get_slot_index()].counters[counter_nr]
     }
 
     /// `erts_flxctr_add`.
@@ -237,7 +226,7 @@ impl FlxCtr {
             // The array header (block start pointer and status), the slots, and the padding
             // that aligns the first slot to a cache line.
             2 * std::mem::size_of::<usize>()
-                + self.array().array.len() * CACHE_LINE_SIZE
+                + READER_GROUPS_ARRAY_SIZE.load(Ordering::Relaxed) * CACHE_LINE_SIZE
                 + CACHE_LINE_SIZE
         } else {
             0

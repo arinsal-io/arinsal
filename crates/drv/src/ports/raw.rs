@@ -130,6 +130,9 @@ pub unsafe fn release_for_exit(port: &DriverPort) {
     unsafe { port.callback_lock().force_unlock() };
 }
 
+/// Raw slots of the global port table.
+pub mod ptab;
+
 /// `Port *` on a run queue. The port's table reference is retained until task cleanup.
 #[repr(transparent)]
 #[derive(Clone, Copy)]

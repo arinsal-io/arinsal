@@ -8,8 +8,7 @@ use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_pterm::RetiredArea;
 use arinsal_sched::{
-    Event, MessageQueueList, Payload, Pid, RunCtx, SavedNMSignals, SigCont, Signal,
-    YieldAdjMsgQOwner,
+    Event, MessageQueueList, Pid, RunCtx, SavedNMSignals, SigCont, Signal, YieldAdjMsgQOwner,
 };
 use arinsal_term::{
     FragmentIndex, HeapReservation, SharedCopyCache, Term, TermBuilder, TermKind, copy_term,
@@ -261,11 +260,11 @@ pub(crate) fn handle_cla(
     const COPY_FACTOR: usize = SCAN_FACTOR / 8;
     let mut cnt = 1;
     let mut nmsgs = 0;
-    let (area_id, mut progress) = process.inbox.entries.with_signal_at(signal, |event, _| {
-        let Payload::Signal(Signal::LiteralAreaCopy(request)) = &mut event.payload else {
+    let mut progress = process.inbox.entries.with_signal_at(signal, |event, _| {
+        let Signal::LiteralAreaCopy(request) = &mut event.payload else {
             unreachable!("ADJ_MSGQ/CLA carries a literal-copy request");
         };
-        (request.area_id, request.yield_data.take())
+        request.yield_data.take()
     });
     let mut field = process.inbox.entries.first_field();
     let cont = process.sig_cont_mut().first_field();
@@ -287,10 +286,24 @@ pub(crate) fn handle_cla(
         }
     }
 
+    // `la = ERTS_COPY_LITERAL_AREA()`: the collector sends `init` only while it has an
+    // area to copy, so a missing one is erts' `ASSERT(0)` case and is answered `ok`.
     let store = process.persistent_terms();
-    let area = store
-        .retired_area(area_id)
-        .expect("CLA retains its active literal area");
+    let Some(area) = store
+        .collector_area()
+        .and_then(|area_id| store.retired_area(area_id))
+    else {
+        debug_assert!(false, "CLA signal without a literal area to copy");
+        let node = process.sig_cont_mut().remove_nm_sig(node, None);
+        destroy_adj_msgq_yield_markers(&mut process.inbox.entries, &mut progress);
+        send_cla_reply(
+            process.runtime,
+            process.self_pid().expect("a running process has a pid"),
+            node,
+            Term::atom(arinsal_term::atoms::OK),
+        );
+        return cnt;
+    };
     while field != end {
         nmsgs += 1;
         if nmsgs == 25 {
@@ -356,7 +369,6 @@ pub(crate) fn handle_cla(
         if has_roots {
             arinsal_term::atoms::NEED_GC
         } else {
-            store.acknowledge_copied(area_id, 0);
             arinsal_term::atoms::OK
         }
     } else {
@@ -383,7 +395,7 @@ fn save_delayed_cla(
     mut node: MessageNode,
     progress: Option<YieldAdjMsgQOwner>,
 ) {
-    let Payload::Signal(Signal::LiteralAreaCopy(request)) = &mut node.payload else {
+    let Signal::LiteralAreaCopy(request) = &mut node.payload else {
         unreachable!("a delayed CLA keeps its request");
     };
     request.yield_data = progress;
@@ -404,7 +416,7 @@ pub(crate) fn handle_move_msgq_off_heap(
     use arinsal_term::ErtsSignalPrivQueues as SigQs;
     debug_assert_ne!(entries.flags() & SigQs::FS_OFF_HEAP_MSGQ_CHNG, 0);
     let mut progress = entries.with_signal_at(signal, |event, _| {
-        let Payload::Signal(Signal::MoveMsgqOffHeap(progress)) = &mut event.payload else {
+        let Signal::MoveMsgqOffHeap(progress) = &mut event.payload else {
             unreachable!("off-heap queue adjustment");
         };
         progress.take()
@@ -451,7 +463,7 @@ pub(crate) fn handle_move_msgq_off_heap(
                 entries.insert_yield_marker_at(field, &mut markers.next);
                 let last = (markers.last.in_msgq == 0).then_some(&mut markers.last);
                 let mut node = middle.remove_nm_sig(node, last);
-                let Payload::Signal(Signal::MoveMsgqOffHeap(saved)) = &mut node.payload else {
+                let Signal::MoveMsgqOffHeap(saved) = &mut node.payload else {
                     unreachable!("off-heap queue adjustment");
                 };
                 *saved = progress;
@@ -473,7 +485,7 @@ pub(crate) fn handle_move_msgq_off_heap_exiting(
     entries: &mut MessageQueueList<Event<Message>>,
     mut node: MessageNode,
 ) {
-    let Payload::Signal(Signal::MoveMsgqOffHeap(progress)) = &mut node.payload else {
+    let Signal::MoveMsgqOffHeap(progress) = &mut node.payload else {
         unreachable!("off-heap queue adjustment");
     };
     destroy_adj_msgq_yield_markers(entries, progress);
@@ -496,9 +508,8 @@ fn destroy_adj_msgq_yield_markers(
     }
 }
 
-/// `erts_proc_sig_send_cla_request(c_p, to, req_id)` with the request id `{Area, init, To}`:
-/// one combined block holds the request id in its heap fragment, room for the reply 3-tuple
-/// after it, and `ErtsCLAData` as the signal data. A target that is gone gets the signal back
+/// `erts_proc_sig_send_cla_request(c_p, to, req_id)`: one combined block holds the copy of
+/// the request id `{Area, init, To}` in its heap fragment, room for the reply 3-tuple after it, and `ErtsCLAData` as the signal data. A target that is gone gets the signal back
 /// at once as the reply (`send_cla_reply(c_p, sig, c_p->common.id, req_id_cpy, am_ok)`).
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_cla_request) and
 // beam_bif_load.c (erts_literal_area_collector_send_copy_request_3), OTP-29.1.1.
@@ -507,36 +518,28 @@ pub(crate) fn erts_proc_sig_send_cla_request(
     runtime: &crate::process::Runtime,
     requester: Pid,
     to: Pid,
-    area: Term,
-    area_id: u64,
+    req_id: Term,
 ) {
     use arinsal_term::message::sigtag;
-    let area_sz = arinsal_term::size_object(area);
-    // The request id 3-tuple, then the room to overwrite with the reply 3-tuple.
-    let hsz = area_sz + 4 + 4;
+    let req_id_sz = arinsal_term::size_object(req_id);
+    // The request id, then the room to overwrite with the reply 3-tuple.
+    let hsz = req_id_sz + 4;
     let mut node = arinsal_sched::signal_event_node_with_fragment(
         sigtag::make_tag(sigtag::OP_ADJ_MSGQ, sigtag::TYPE_CLA, 0),
-        Payload::Signal(Signal::LiteralAreaCopy(Box::new(
-            arinsal_sched::LiteralAreaCopyRequest {
-                area_id,
-                request_id: Term::NIL,
-                how: arinsal_sched::LiteralCopyHow::Init,
-                requester,
-                yield_data: None,
-            },
-        ))),
+        Signal::LiteralAreaCopy(Box::new(arinsal_sched::LiteralAreaCopyRequest {
+            request_id: Term::NIL,
+            requester,
+            yield_data: None,
+        })),
         hsz,
     );
-    let request_id = {
-        let mut hp = node.heap_fragment().expect("a combined CLA signal");
-        let area = arinsal_term::copy_struct(area, &mut hp, area_sz).expect("sized request id");
-        arinsal_term::TermBuilder::new(&mut hp).tuple3(
-            area,
-            Term::atom(arinsal_term::atoms::INIT),
-            Term::from(to),
-        )
-    };
-    let Payload::Signal(Signal::LiteralAreaCopy(cla)) = &mut node.payload else {
+    let request_id = arinsal_term::copy_struct(
+        req_id,
+        &mut node.heap_fragment().expect("a combined CLA signal"),
+        req_id_sz,
+    )
+    .expect("sized request id");
+    let Signal::LiteralAreaCopy(cla) = &mut node.payload else {
         unreachable!("the node was built as a CLA request");
     };
     cla.request_id = request_id;
@@ -568,7 +571,7 @@ fn send_cla_reply(
 ) {
     debug_assert!(result.is_immed());
     node.clear_next();
-    let Payload::Signal(Signal::LiteralAreaCopy(cla)) = &node.payload else {
+    let Signal::LiteralAreaCopy(cla) = &node.payload else {
         unreachable!("CLA reply reuses the request node");
     };
     let (requester, request_id) = (cla.requester, cla.request_id);
@@ -603,7 +606,7 @@ pub(crate) fn handle_cla_exiting(
     sender: Pid,
     mut node: MessageNode,
 ) {
-    let Payload::Signal(Signal::LiteralAreaCopy(copy)) = &mut node.payload else {
+    let Signal::LiteralAreaCopy(copy) = &mut node.payload else {
         unreachable!("CLA exit handling consumes the request");
     };
     destroy_adj_msgq_yield_markers(entries, &mut copy.yield_data);
@@ -613,13 +616,10 @@ pub(crate) fn handle_cla_exiting(
 /// Collect the active literal area and return the system task's reduction cost.
 // Port of erts/emulator/beam/beam_bif_load.c:1119 (erts_copy_literals_gc) and
 // erl_gc.c:1136 (erts_garbage_collect_literals), OTP-29.1.1.
-pub(crate) fn copy_literal_area(
-    process: &mut Process,
-    area_id: u64,
-    fcalls: i32,
-) -> Result<i32, VmError> {
+pub(crate) fn copy_literal_area(process: &mut Process, fcalls: i32) -> Result<i32, VmError> {
     let store = process.persistent_terms();
-    let Some(area) = store.retired_area(area_id) else {
+    // `la = ERTS_COPY_LITERAL_AREA(); if (!la) return am_ok;`.
+    let Some(area) = store.collector_area().and_then(|id| store.retired_area(id)) else {
         return Ok(0);
     };
     let hibernated = process.hibernated();
@@ -633,12 +633,11 @@ pub(crate) fn copy_literal_area(
         return Ok(0);
     }
     let literal_reds = arinsal_term::gc_cost(process.heap.used_words() + literal_words, 0);
-    let copied = rewrite_roots(process, live_x, std::slice::from_ref(&area))?;
+    rewrite_roots(process, live_x, std::slice::from_ref(&area))?;
     let mut reds = i64::from(stats.reductions) + i64::from(literal_reds);
     if hibernated {
         reds += i64::from(process.garbage_collect_hibernate(live_x).reductions);
     }
-    store.acknowledge_copied(area_id, u64::from(copied));
     Ok(reds.min(i64::from(i32::MAX)) as i32)
 }
 
@@ -735,31 +734,6 @@ fn erts_check_copy_literals_gc_need_max_reds(process: &Process) -> i32 {
     words
         .div_ceil(512)
         .min((crate::process::CONTEXT_REDS + 1) as usize) as i32
-}
-
-/// Complete a collector request for a process that has already started exiting.
-pub(crate) fn reply_exiting_literal_area(
-    _process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    request: Message,
-    requester: arinsal_sched::Pid,
-) -> Result<(), VmError> {
-    reply_literal_area_copy(ctx, request, requester, Term::atom(arinsal_term::atoms::OK));
-    Ok(())
-}
-
-pub(crate) fn reply_literal_area_copy(
-    ctx: &mut RunCtx<'_, crate::Process>,
-    request: Message,
-    requester: arinsal_sched::Pid,
-    result: Term,
-) -> i32 {
-    // A reply to an exited requester is dropped, like any message to a dead process.
-    match ctx.send(requester, request.literal_copy_reply(result)) {
-        Ok(()) => 1,
-        Err(arinsal_sched::Error::NoProcess) => 0,
-        Err(error) => panic!("literal-copy reply has no send error except NoProcess: {error}"),
-    }
 }
 
 /// `erlang:display/1`.
@@ -1441,11 +1415,10 @@ pub(crate) fn system_info_process_item(
         Some("port_tasks") => Some(Ok(Term::atom(arinsal_term::atoms::TRUE))),
         Some("io_thread" | "lock_counting") => Some(Ok(Term::atom(arinsal_term::atoms::FALSE))),
         Some("literal_test") => Some(Ok(crate::atom_cache::put("range"))),
-        Some("reader_groups_map") => Some(cpu_groups_map_info(process, CpuGroupsKind::Reader)),
-        Some("decentralized_counter_groups_map") => Some(cpu_groups_map_info(
-            process,
-            CpuGroupsKind::DecentralizedCounter,
-        )),
+        Some("reader_groups_map") => Some(cpu_groups_map_info(process)),
+        Some("decentralized_counter_groups_map") => Some(
+            super::erl_cpu_topology::decentralized_counter_groups_map(process),
+        ),
         Some("dist_ctrl") => Some(dist_ctrl_info(process)),
         Some("modified_timing_level") => Some(Ok(crate::erl_init::modified_timing_level()
             .and_then(|level| Term::small(i64::from(level)))
@@ -1633,9 +1606,7 @@ pub(crate) fn system_info_process_item(
             Some(tagged(process, "fullsweep_after", u64::from(value)))
         }
         // Port of erts/emulator/beam/erl_bif_info.c:2884-2885, OTP-29.1.1.
-        Some("trace_control_word") => {
-            Some(Term::small(trace_control_word_value(process)).ok_or_else(badarg))
-        }
+        Some("trace_control_word") => Some(Ok(arinsal_ets::match_spec::trace_control_word())),
         Some("min_heap_size") => {
             let value = gc_defaults(process.runtime()).min_heap_size();
             Some(tagged(process, "min_heap_size", value as u64))
@@ -3148,7 +3119,9 @@ fn system_flag(
         "max_heap_size" => max_heap_flag(process, args[1]),
         "debug_flags" => Ok(Term::atom(arinsal_term::atoms::TRUE)),
         "backtrace_depth" => backtrace_depth(args[1]),
-        "trace_control_word" => trace_control_word(process, args[1]),
+        "trace_control_word" => {
+            arinsal_ets::match_spec::set_trace_control_word(args[1]).map_err(|_| badarg())
+        }
         "sequential_tracer" => crate::seq_trace::set_system_tracer(process, args[1]),
         "reset_seq_trace" => {
             crate::seq_trace::clear_all(esdp);
@@ -3270,56 +3243,36 @@ pub(crate) fn fake_scheduler_bindings(process: &mut Process, how: &str) -> Term 
         .expect("the supported topology fits a tuple")
 }
 
-/// Which CPU-groups map `system_info` is building.
-// Port of erts/emulator/beam/erl_cpu_topology.c (`reader_groups` vs `decentralized_counter_groups`).
-enum CpuGroupsKind {
-    Reader,
-    DecentralizedCounter,
-}
-
-/// `erlang:system_info(reader_groups_map | decentralized_counter_groups_map)`.
+/// `erlang:system_info(reader_groups_map)`.
 // Port of erts/emulator/beam/erl_cpu_topology.c:1853-1869 and :1710-1721, OTP-29.1.1.
-fn cpu_groups_map_info(process: &mut Process, kind: CpuGroupsKind) -> Result<Term, VmError> {
-    let groups = default_cpu_groups(process, kind);
+fn cpu_groups_map_info(process: &mut Process) -> Result<Term, VmError> {
+    let groups = default_reader_groups(process);
     if groups <= 0 {
         return Ok(Term::NIL);
     }
     Ok(reader_groups_map(process, groups))
 }
 
-/// Group count from `erts_early_init_cpu_topology` with the default max (`+rg` / flxctr caps).
+/// Reader group count from `erts_early_init_cpu_topology` with the default `+rg` limit.
 // Port of erts/emulator/beam/erl_cpu_topology.c:1705-1721, OTP-29.1.1.
-fn default_cpu_groups(process: &Process, kind: CpuGroupsKind) -> i64 {
+fn default_reader_groups(process: &Process) -> i64 {
     const ERTS_MAX_READER_GROUPS: i64 = 64;
-    const ERTS_MAX_FLXCTR_GROUPS: i64 = 256;
     let no_schedulers = i64::try_from(schedulers_total(process.runtime())).unwrap_or(i64::MAX);
     let configured = i64::try_from(arinsal_alloc::cpuinfo::cpu_info().configured).unwrap_or(-1);
     let mut max_main_threads = if configured <= 0 { -1 } else { configured };
     if max_main_threads > no_schedulers || max_main_threads < 0 {
         max_main_threads = no_schedulers;
     }
-    match kind {
-        CpuGroupsKind::Reader => {
-            let mut groups = max_main_threads;
-            if groups <= 1 || ERTS_MAX_READER_GROUPS <= 1 {
-                groups = 0;
-            }
-            if groups > ERTS_MAX_READER_GROUPS {
-                groups = ERTS_MAX_READER_GROUPS;
-            }
-            groups
-        }
-        CpuGroupsKind::DecentralizedCounter => {
-            let mut groups = max_main_threads;
-            if groups <= 1 || ERTS_MAX_FLXCTR_GROUPS <= 1 {
-                groups = 1;
-            }
-            if groups > ERTS_MAX_FLXCTR_GROUPS {
-                groups = ERTS_MAX_FLXCTR_GROUPS;
-            }
-            groups
-        }
+    if max_main_threads <= 1 {
+        0
+    } else {
+        max_main_threads.min(ERTS_MAX_READER_GROUPS)
     }
+}
+
+// Port of erts/emulator/beam/erl_cpu_topology.c (erts_avail_cput), OTP-29.1.1.
+pub(super) struct AvailableCpu {
+    pub(super) level: [i32; 6],
 }
 
 /// Build OTP's test reader-group assignment for the currently defined topology.
@@ -3329,13 +3282,7 @@ pub(crate) fn reader_groups_map(process: &mut Process, groups: i64) -> Term {
 
     let topology = process.runtime().cpu_topology.user_cpudata();
 
-    // The group builder only needs the ordered hierarchy levels associated with
-    // each logical processor. The synthetic ids preserve sibling boundaries.
-    #[derive(Clone, Copy)]
-    struct Cpu {
-        level: [i32; 6],
-    }
-    fn visit(term: &O, parent: [i32; 6], parent_tag: &str, rows: &mut Vec<Cpu>) -> bool {
+    fn visit(term: &O, parent: [i32; 6], parent_tag: &str, rows: &mut Vec<AvailableCpu>) -> bool {
         let O::Tuple(fields) = term else { return false };
         let (tag, child) = match fields.as_slice() {
             [O::Atom(tag), child] => (tag.as_str(), child),
@@ -3377,7 +3324,7 @@ pub(crate) fn reader_groups_map(process: &mut Process, groups: i64) -> Term {
             if level[4] < 0 {
                 level[4] = 0;
             }
-            rows.push(Cpu { level });
+            rows.push(AvailableCpu { level });
             return true;
         }
         let mut level = parent;
@@ -3482,7 +3429,7 @@ pub(crate) fn reader_groups_map(process: &mut Process, groups: i64) -> Term {
             // erts_debug_reader_groups_map: make_cpu_groups_map uses the used (detected) topology
             // when none is defined.
             for entry in arinsal_alloc::cpuinfo::cpu_topology() {
-                rows.push(Cpu {
+                rows.push(AvailableCpu {
                     level: [
                         entry.node,
                         entry.processor,
@@ -3495,10 +3442,22 @@ pub(crate) fn reader_groups_map(process: &mut Process, groups: i64) -> Term {
             }
         }
     }
-    if rows.is_empty() {
-        return Term::NIL;
-    }
+    let Ok(mut pairs) = assign_cpu_groups(rows, groups as usize) else {
+        return super::bif::erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+    };
+    pairs.sort_unstable_by_key(|(logical, _)| *logical);
+    cpu_groups_term(process, pairs)
+}
 
+// Port of erts/emulator/beam/erl_cpu_topology.c (make_available_cpu_topology,
+// make_cpu_groups_map, write_cpu_groups), OTP-29.1.1.
+pub(super) fn assign_cpu_groups(
+    mut rows: Vec<AvailableCpu>,
+    groups: usize,
+) -> Result<Vec<(i32, i32)>, VmError> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
     // Port of make_available_cpu_topology: count changes at each level.
     let mut counts = [-1_i32; 6];
     let mut previous = [-2_i32; 6];
@@ -3524,7 +3483,6 @@ pub(crate) fn reader_groups_map(process: &mut Process, groups: i64) -> Term {
 
     // Port of erts/emulator/beam/erl_cpu_topology.c:2087-2256 (make_cpu_groups_map,
     // sub_levels, write_cpu_groups), OTP-29.1.1.
-    let groups = groups as usize;
     let spread = (0..4)
         .find(|&level| no[level] as usize > groups)
         .unwrap_or(3);
@@ -3596,7 +3554,7 @@ pub(crate) fn reader_groups_map(process: &mut Process, groups: i64) -> Term {
                 }
                 // The C loop spins forever here; no group can be placed, so it is badarg.
                 if !progressed {
-                    return super::bif::erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+                    return Err(badarg());
                 }
             }
             counts.sort_by_key(|entry| entry.0);
@@ -3611,7 +3569,7 @@ pub(crate) fn reader_groups_map(process: &mut Process, groups: i64) -> Term {
                 sub_levels.checked_div(cpu_groups),
                 sub_levels.checked_rem(cpu_groups),
             ) else {
-                return super::bif::erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+                return Err(badarg());
             };
             let xsl_cg_lim = (cpu_groups - xsl) as i32 + cg + 1;
             let mut sls = 0;
@@ -3637,12 +3595,15 @@ pub(crate) fn reader_groups_map(process: &mut Process, groups: i64) -> Term {
             ix += 1;
         }
     }
-    let mut pairs = rows
-        .iter()
+    Ok(rows
+        .into_iter()
         .zip(assigned)
         .map(|(row, group)| (row.level[5], group))
-        .collect::<Vec<_>>();
-    pairs.sort_unstable_by_key(|(logical, _)| *logical);
+        .collect())
+}
+
+// Port of erts/emulator/beam/erl_cpu_topology.c (get_cpu_groups_map), OTP-29.1.1.
+pub(super) fn cpu_groups_term(process: &mut Process, pairs: Vec<(i32, i32)>) -> Term {
     // get_cpu_groups_map: walk backwards and write each tuple and cons in the same HAlloc.
     let pairs = pairs.into_iter().rev().map(|(logical, group)| {
         (
@@ -3909,7 +3870,6 @@ pub(crate) struct SystemFlags {
     dirty_cpu_online: usize,
     dirty_cpu_total: usize,
     dirty_io_total: usize,
-    trace_word: i64,
     outstanding: u64,
 }
 
@@ -4108,7 +4068,6 @@ impl SystemFlags {
             dirty_cpu_online,
             dirty_cpu_total,
             dirty_io_total,
-            trace_word: 0,
             outstanding: (cpus as u64).saturating_mul(2),
         }
     }
@@ -4222,7 +4181,6 @@ fn multi_scheduling(process: &mut Process, value: Term) -> Result<Term, VmError>
     let scheduler = runtime
         .scheduler()
         .map_err(|_| VmError::Unsupported("system_flag(multi_scheduling): no scheduler".into()))?;
-    let pid = process.self_pid().ok_or_else(badarg)?;
     if on {
         // erts suspends the caller before taking `schdlr_sspnd.mtx` to avoid a resume/suspend race.
         crate::suspend::suspend_self(process);
@@ -4236,7 +4194,11 @@ fn multi_scheduling(process: &mut Process, value: Term) -> Result<Term, VmError>
             true,
         );
     }
-    let result = scheduler.block_multi_scheduling(pid, on, normal, false);
+    let p = process
+        .signal_probe()
+        .ok_or_else(badarg)?
+        .erts_proc_inc_refc::<Process>();
+    let result = scheduler.block_multi_scheduling(p, on, normal, false);
     match result {
         arinsal_sched::SchedulerSuspendResult::DoneMschedBlocked => {
             if on {
@@ -4299,13 +4261,6 @@ fn multi_scheduling(process: &mut Process, value: Term) -> Result<Term, VmError>
                 ],
             )))
         }
-        arinsal_sched::SchedulerSuspendResult::Invalid => {
-            if on {
-                crate::suspend::resume_self(process);
-                clear_multi_scheduling_flag(process, normal);
-            }
-            Err(badarg())
-        }
     }
 }
 
@@ -4332,19 +4287,20 @@ pub(crate) fn release_multi_scheduling_blocks(process: &mut Process) {
     if !full && !normal {
         return;
     }
-    let Some(pid) = process.self_pid() else {
-        return;
-    };
     let runtime = process.runtime;
     let Ok(scheduler) = runtime.scheduler() else {
         return;
     };
+    let p = process
+        .signal_probe()
+        .expect("an exiting process has its scheduler entry")
+        .erts_proc_inc_refc::<Process>();
     if full {
-        let _ = scheduler.block_multi_scheduling(pid, false, false, true);
+        let _ = scheduler.block_multi_scheduling(p.clone(), false, false, true);
         process.heap.set_flag(pflags::F_HAVE_BLCKD_MSCHED, false);
     }
     if normal {
-        let _ = scheduler.block_multi_scheduling(pid, false, true, true);
+        let _ = scheduler.block_multi_scheduling(p, false, true, true);
         process.heap.set_flag(pflags::F_HAVE_BLCKD_NMSCHED, false);
     }
 }
@@ -4432,36 +4388,6 @@ fn backtrace_depth(value: Term) -> Result<Term, VmError> {
     let requested = (requested as usize).min(64);
     let previous = crate::erl_init::set_erts_backtrace_depth(requested);
     Term::small(previous as i64).ok_or_else(badarg)
-}
-
-fn trace_control_word(process: &Process, value: Term) -> Result<Term, VmError> {
-    let requested = value
-        .as_small()
-        .filter(|value| (0..=i64::from(u32::MAX)).contains(value))
-        .ok_or_else(badarg)?;
-    with_flags(process, |flags| {
-        let previous = flags.trace_word;
-        flags.trace_word = requested;
-        Term::small(previous).ok_or_else(badarg)
-    })
-}
-
-pub(crate) fn trace_control_word_value(process: &Process) -> i64 {
-    trace_control_word_runtime(process.runtime)
-}
-
-pub(crate) fn set_trace_control_word_value(process: &Process, value: i64) {
-    set_trace_control_word_runtime(process.runtime, value);
-}
-
-/// Read the emulator trace control word for a match program with no current process.
-pub(crate) fn trace_control_word_runtime(runtime: &crate::process::Runtime) -> i64 {
-    with_runtime_flags(runtime, |flags| flags.trace_word)
-}
-
-/// Apply a trace match program's trace control word.
-pub(crate) fn set_trace_control_word_runtime(runtime: &crate::process::Runtime, value: i64) {
-    with_runtime_flags(runtime, |flags| flags.trace_word = value);
 }
 
 fn outstanding_limit(process: &Process, value: Term) -> Result<Term, VmError> {

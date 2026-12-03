@@ -545,7 +545,7 @@ pub(crate) fn free_table_fixations(
                 assert!(process_fixations.remove_address(fixation.address));
             });
         } else {
-            crate::signals::submit_ets_free_fixation(esdp, current, pid, fixation.address);
+            crate::signals::submit_ets_free_fixation(esdp, pid, fixation.address);
         }
     })
 }
@@ -1415,10 +1415,10 @@ pub(crate) fn lookup_pair<H: HeapAlloc>(
         .map_err(|_| EtsError::BadArg)
 }
 
-struct ProcessMatchContext(Term, Term, Term);
+struct ProcessMatchContext(Term, Term);
 impl ProcessMatchContext {
     fn table(caller: Term) -> Self {
-        Self(caller, Term::NIL, Term::NIL)
+        Self(caller, Term::NIL)
     }
 }
 
@@ -1431,18 +1431,14 @@ impl arinsal_ets::match_spec::MatchContext for ProcessMatchContext {
         Some(crate::natives::node::node_0_term())
     }
 
-    fn trace_control_word(&self) -> Option<Term> {
-        Some(self.1)
-    }
-
     fn trace_operation(
         &self,
         name: &str,
         _arguments: &[Term],
     ) -> Result<Term, arinsal_ets::EtsError> {
         match name {
-            "get_seq_token" => Ok(self.2),
-            "is_seq_trace" => Ok(if self.2 == Term::NIL {
+            "get_seq_token" => Ok(self.1),
+            "is_seq_trace" => Ok(if self.1 == Term::NIL {
                 Term::atom(arinsal_term::atoms::FALSE)
             } else {
                 Term::atom(arinsal_term::atoms::TRUE)
@@ -1478,15 +1474,13 @@ pub(crate) fn match_spec_test(
     let caller_pid = process.self_pid().ok_or_else(badarg)?;
     let caller = caller_pid.to_term().ok_or_else(badarg)?;
     let seq_token = crate::seq_trace::get_token_term(process, caller_pid)?;
-    let trace_control_word =
-        Term::small(crate::natives::sys::trace_control_word_value(process)).ok_or_else(badarg)?;
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     arinsal_ets::match_spec::match_spec_test(
         against,
         specification,
         dialect,
         &mut heap,
-        &ProcessMatchContext(caller, trace_control_word, seq_token),
+        &ProcessMatchContext(caller, seq_token),
     )
     .map_err(|error| err(&mut *heap.0, error))
 }

@@ -94,16 +94,14 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     drop(signal);
                     continue;
                 }
-                sigtag::OP_SYNC_SUSPEND
-                    if matches!(signal.payload, Payload::Signal(Signal::SyncSuspend)) =>
-                {
+                sigtag::OP_SYNC_SUSPEND if matches!(signal.payload, Signal::SyncSuspend) => {
                     sync_suspend_reply(c_p, signal, (*c_p).heap.abi.state.load(Ordering::Relaxed));
                     continue;
                 }
                 sigtag::OP_LINK if sigtag::is_host(tag) => {
                     let link =
                         crate::monitor_link::Link::from_signal_header(signal.into_raw().cast());
-                    (*c_p).erts_proc_exit_handle_link(ctx, link, noproc);
+                    (*c_p).erts_proc_exit_handle_link(ctx, link, noproc, &mut exit.dist_links);
                     continue;
                 }
                 // The in-flight unlink node becomes the acknowledgement, or is freed as-is.
@@ -133,7 +131,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
             }
 
             match signal.into_value().payload {
-                Payload::Signal(Signal::Monitor { half }) => {
+                Signal::Monitor { half } => {
                     // The exit callback runs with noproc as its reason (erl_proc_sig_queue.c:7351).
                     cnt += 4;
                     let monitor = half.view();
@@ -163,30 +161,28 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                         }
                     }
                 }
-                Payload::Signal(Signal::DistLink(shared)) => {
+                Signal::DistLink(shared) => {
                     if let Some(link) = crate::dist::DistLinkHalf::take(&shared) {
                         crate::dist::proc_exit_handle_link(runtime, ctx.pid(), link, noproc);
                     }
                 }
-                Payload::Signal(Signal::DistUnlink(op)) => {
-                    crate::dist::reply_dist_unlink_ack(runtime, &op)
-                }
-                Payload::Signal(Signal::PortLink(port)) => {
+                Signal::DistUnlink(op) => crate::dist::reply_dist_unlink_ack(runtime, &op),
+                Signal::PortLink(port) => {
                     crate::port::owner_exit(runtime, ctx.pid(), noproc, &[port])
                 }
-                Payload::Signal(Signal::ProcessInfo(request)) => {
+                Signal::ProcessInfo(request) => {
                     crate::signals::reply_request_failure(ctx.esdp(), ctx.pid(), &request);
                 }
-                Payload::Signal(Signal::GroupLeader(request)) => {
+                Signal::GroupLeader(request) => {
                     crate::signals::handle_group_leader(&mut *c_p, ctx, request);
                 }
-                Payload::Signal(Signal::Rpc(request)) => {
+                Signal::Rpc(request) => {
                     cnt += (*c_p).handle_rpc(ctx, *request, cnt, limit, &mut yield_);
                 }
-                Payload::Signal(Signal::IsAlive { requester, id }) => {
+                Signal::IsAlive { requester, id } => {
                     crate::signals::alive_response(ctx, requester, id, false);
                 }
-                Payload::Signal(Signal::DistSpawnReply(shared, _)) => {
+                Signal::DistSpawnReply(shared, _) => {
                     cnt += crate::dist::handle_dist_spawn_reply_exiting(
                         runtime,
                         ctx.pid(),
@@ -195,7 +191,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                         &mut exit.pend_spawn_monitors,
                     );
                 }
-                Payload::Signal(Signal::Flush) => {
+                Signal::Flush => {
                     let flags = (*c_p).inbox.flags_mut();
                     debug_assert!(*flags & crate::receive::FS_FLUSHING_SIGS != 0);
                     *flags |= crate::receive::FS_FLUSHED_SIGS;
@@ -557,7 +553,7 @@ pub(crate) unsafe fn handle_cont_signals(
                 sigtag::OP_SYNC_SUSPEND
                     if matches!(
                         MessageNode::value_of(signal).map(|event| &event.payload),
-                        Some(Payload::Signal(Signal::SyncSuspend))
+                        Some(Signal::SyncSuspend)
                     ) =>
                 {
                     let node = sig_cont(c_p).remove_nm_sig(signal, None);
@@ -575,7 +571,7 @@ pub(crate) unsafe fn handle_cont_signals(
                 }
                 sigtag::OP_DEMONITOR if sigtag::ty(tag) == sigtag::TYPE_DIST_PROC_DEMONITOR => {
                     let node = sig_cont(c_p).remove_nm_sig(signal, None);
-                    let Payload::Signal(Signal::DistDemonitor(reference)) = &node.payload else {
+                    let Signal::DistDemonitor(reference) = &node.payload else {
                         unreachable!("distributed demonitor signal");
                     };
                     1 + 2 * i32::from(crate::dist::handle_dist_demonitor(
@@ -612,8 +608,7 @@ pub(crate) unsafe fn handle_cont_signals(
                     // Port of erts/emulator/beam/erl_proc_sig_queue.c:5170,6516
                     // (handle_persistent_mon_msg, ERTS_SIG_Q_OP_PERSISTENT_MON_MSG).
                     let (term, count) = (*c_p).inbox.entries.with_signal_at(next, |event, _| {
-                        let Payload::Signal(Signal::PersistentMonitorMessage { key, message }) =
-                            event.payload
+                        let Signal::PersistentMonitorMessage { key, message } = event.payload
                         else {
                             unreachable!("persistent monitor message");
                         };
@@ -621,9 +616,6 @@ pub(crate) unsafe fn handle_cont_signals(
                             .monitors
                             .get(key)
                             .map_or(0, |mon| mon.nodes_monitor_count());
-                        if count != 0 {
-                            event.payload = Payload::Message(Message::combined_message(message));
-                        }
                         (message, count)
                     });
                     if count == 0 {
@@ -631,9 +623,11 @@ pub(crate) unsafe fn handle_cont_signals(
                         2
                     } else {
                         let traced = tracing.is_some();
-                        let event = MessageNode::value_mut_of(signal).expect("prepared message");
-                        let message_words = prepared_mut(event).take_prepared_words();
-                        sig_cont(c_p).convert_prepared_sig_to_msg(signal, message_words, traced);
+                        sig_cont(c_p).convert_prepared_sig_to_msg(
+                            signal,
+                            MessageWords::prepared(term),
+                            traced,
+                        );
                         let field = (*c_p)
                             .inbox
                             .entries
@@ -680,21 +674,16 @@ pub(crate) unsafe fn handle_cont_signals(
                 }
                 sigtag::OP_NIF_SELECT => {
                     // erl_proc_sig_queue.c:6949-6968 (OP_NIF_SELECT).
-                    (*c_p)
-                        .inbox
-                        .entries
-                        .with_signal_at(next, |event, fragment| {
-                            let (term, fd) = fragment
-                                .expect("prepared NIF select fragment")
-                                .nif_select_data();
-                            crate::check_io::erts_io_handle_nif_select(fd);
-                            event.payload = Payload::Message(Message::combined_message(term));
-                        });
-                    let event = MessageNode::value_mut_of(signal).expect("prepared message");
-                    let message_words = prepared_mut(event).take_prepared_words();
+                    let term = (*c_p).inbox.entries.with_signal_at(next, |_, fragment| {
+                        let (term, fd) = fragment
+                            .expect("prepared NIF select fragment")
+                            .nif_select_data();
+                        crate::check_io::erts_io_handle_nif_select(fd);
+                        term
+                    });
                     sig_cont(c_p).convert_prepared_sig_to_msg(
                         signal,
-                        message_words,
+                        MessageWords::prepared(term),
                         tracing.is_some(),
                     );
                     if tracing.is_none() {
@@ -712,7 +701,7 @@ pub(crate) unsafe fn handle_cont_signals(
                     let event = sig_cont(c_p).remove_nm_sig(signal, None).into_value();
                     let cost = arinsal_sched::erts_get_scheduler_data(|esdp| {
                         esdp.with_c_p(&probe, c_p, |c_p, ctx| match event.payload {
-                            Payload::Signal(Signal::Rpc(rpc)) => {
+                            Signal::Rpc(rpc) => {
                                 (*c_p).handle_rpc(ctx, *rpc, cnt, limit, &mut yield_)
                             }
                             payload => (*c_p).handle_signal(ctx, payload, next, tracing.is_some()),

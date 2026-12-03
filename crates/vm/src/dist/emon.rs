@@ -13,7 +13,7 @@ use super::elink::{connection_of_handle, exit_payload_flag, send_on_connection};
 use super::{CtlHeap, badarg, local_pid_term};
 use crate::monitor_link::{Monitor, MonitorReference, node_flag, node_type};
 use crate::proc_create::{DistOrigin, DistTarget, MonitorInfo, OriginMonitor, ProcessMonitor};
-use arinsal_sched::{Payload, Pid, Signal, plain_event_node};
+use arinsal_sched::{Pid, Signal, plain_event_node};
 use arinsal_term::{Term, global_atoms};
 
 /// The local process a `DOP_MONITOR_P` names, and the name it was named by: an internal
@@ -71,17 +71,17 @@ pub(super) fn incoming_monitor(
             return Ok(());
         }
         let signal = Signal::Monitor { half: target };
-        let target = match runtime.scheduler()?.signal_ordered_node(
-            remote,
-            pid,
-            plain_event_node(Payload::Signal(signal)),
-        ) {
-            Ok(()) => return Ok(()),
-            Err(error) => match error.into_parts().1 {
-                Signal::Monitor { half } => half,
-                _ => unreachable!("a rejected monitor send returns its monitor half"),
-            },
-        };
+        let target =
+            match runtime
+                .scheduler()?
+                .signal_ordered_node(remote, pid, plain_event_node(signal))
+            {
+                Ok(()) => return Ok(()),
+                Err(error) => match error.into_parts().1 {
+                    Signal::Monitor { half } => half,
+                    _ => unreachable!("a rejected monitor send returns its monitor half"),
+                },
+            };
         // Failed to send to the local process: take the origin half back out of the
         // connection (`erts_monitor_dist_delete(&mdp->origin)`) and release it.
         if let Some(origin) = mld.monitor_delete_other(&target) {
@@ -112,7 +112,7 @@ pub(super) fn incoming_demonitor(
 ) -> Result<(), crate::VmError> {
     let (_node, _connection_id, mld) = connection_of_handle(handle).ok_or_else(badarg)?;
     if let Some(pid) = watched.as_pid_data() {
-        let payload = Payload::Signal(Signal::DistDemonitor(Term::NON_VALUE));
+        let payload = Signal::DistDemonitor(Term::NON_VALUE);
         let words = arinsal_term::size_object(reference);
         let mut node = arinsal_sched::plain_event_node_with_fragment(payload, words);
         let reference = arinsal_term::copy_struct(
@@ -121,7 +121,7 @@ pub(super) fn incoming_demonitor(
             words,
         )
         .expect("distributed demonitor reference size");
-        node.payload = Payload::Signal(Signal::DistDemonitor(reference));
+        node.payload = Signal::DistDemonitor(reference);
         let _ = runtime
             .scheduler()?
             .signal_ordered_node(remote, Pid::from_data(pid), node);
@@ -131,7 +131,7 @@ pub(super) fn incoming_demonitor(
         if let Some(origin) = mld.name_monitor_remove::<_, _, _>(reference) {
             let origin: ProcessMonitor = origin;
             let to = Pid::from_internal(origin.view().other());
-            let payload = Payload::Signal(Signal::DemonitorOrigin(origin));
+            let payload = Signal::DemonitorOrigin(origin);
             let _ = runtime
                 .scheduler()?
                 .signal_ordered_node(remote, to, plain_event_node(payload));
@@ -200,6 +200,75 @@ pub(crate) fn proc_exit_handle_target(
         Some(origin) => ProcessMonitor::release_both(origin, monitor),
         None => drop(monitor),
     }
+}
+
+/// The target `ERTS_MON_TYPE_DIST_PROC` monitor of an exiting process with a non-immediate
+/// reason, sent from the `ERTS_CONTINUE_EXIT_DIST_MONITORS` phase: `erts_dsig_prepare` with the
+/// process (connect, may suspend and trap), `erts_dsig_send_m_exit` on `reds` reductions;
+/// returns the reductions it used.
+// Port of erts/emulator/beam/erl_process.c:13551-13644 (erts_proc_exit_handle_dist_monitor),
+// OTP-29.1.1.
+pub(crate) fn proc_exit_handle_dist_monitor(
+    process: &mut crate::Process,
+    ctx: &mut arinsal_sched::RunCtx<'_, crate::Process>,
+    monitor: ProcessMonitor,
+    reason: Term,
+    reds: i32,
+    pectxt: &mut super::ProcExitDistYield<'_>,
+) -> i32 {
+    // dist.h: DFLAG_DIST_MONITOR, DFLAG_DIST_MONITOR_NAME.
+    const DFLAG_DIST_MONITOR: u64 = 0x08;
+    const DFLAG_DIST_MONITOR_NAME: u64 = 0x20;
+    let view = monitor.view();
+    let info = view.info();
+    let origin = info
+        .external_origin()
+        .expect("a dist proc target monitor has its origin");
+    let watched = match info.name() {
+        Some(name) => global_atoms().intern(name).map_or(Term::NIL, Term::atom),
+        None => local_pid_term(ctx.pid()),
+    };
+    let watcher = origin.watcher();
+    let reference = origin.reference_term();
+    let dist = origin.dist().clone();
+    let mut reds_consumed = 0;
+    if let Some(dep) = super::monitor_dist_entry(watcher)
+        && let Ok(super::DsigPrepare::Connected {
+            connection_id,
+            dflags,
+            ..
+        }) = super::dsig_prepare(process, ctx, &dep, true, true)
+        && connection_id == dist.connection_id
+        // erts_dsig_send_m_exit: a receiver without DOP_MONITOR_P_EXIT gets nothing.
+        && dflags & (DFLAG_DIST_MONITOR | DFLAG_DIST_MONITOR_NAME)
+            == DFLAG_DIST_MONITOR | DFLAG_DIST_MONITOR_NAME
+    {
+        let mut ctl = CtlHeap::new();
+        let built = if dflags & crate::node_tables::DFLAG_EXIT_PAYLOAD != 0 {
+            ctl.control(28, &[watched, watcher, reference])
+                .map(|c| (c, Some(reason)))
+        } else {
+            ctl.control(21, &[watched, watcher, reference, reason])
+                .map(|c| (c, None))
+        };
+        if let Ok((control, payload)) = built {
+            reds_consumed = super::proc_exit_dist_send(
+                process,
+                ctx,
+                &dep,
+                connection_id,
+                control,
+                payload,
+                reds,
+                pectxt,
+            );
+        }
+    }
+    match dist.monitor_delete_other(&monitor) {
+        Some(origin) => ProcessMonitor::release_both(origin, monitor),
+        None => drop(monitor),
+    }
+    reds_consumed
 }
 
 /// `ERTS_SIG_Q_TYPE_DIST_PROC_DEMONITOR`: take the target half `reference` out of the

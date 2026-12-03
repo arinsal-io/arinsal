@@ -1,7 +1,7 @@
 //! Runtime helper bodies called by BeamAsm generated code.
 //!
 //! Port of erts/emulator/beam/jit/x86/instr_bif.cpp:1136 (`get_on_load_address`).
-//! Also ports erts/emulator/beam/beam_common.c (`apply`, `fixed_apply`), OTP-29.1.1.
+//! Also ports erts/emulator/beam/beam_common.c (`expand_error_value`), OTP-29.1.1.
 
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{ErtsCodeMfa, Term, atoms};
@@ -82,28 +82,6 @@ pub(crate) fn get_exc_class(freason: u64) -> arinsal_term::exc::Class {
         arinsal_beamasm::exc::EXTAG_THROWN => arinsal_term::exc::Class::Throw,
         _ => arinsal_term::exc::Class::Error,
     }
-}
-
-/// Unpacks the `Value = {Reason, Args[, ErrorInfo]}` used by `erlang:error/2,3`; an
-/// `ErrorInfo` replaces `c_p->fvalue`.
-// Port of erts/emulator/beam/beam_common.c (handle_error, `c_p->freason & EXF_ARGLIST`),
-// OTP-29.1.1.
-pub(crate) fn unpack_error_arglist(process: &mut crate::Process) -> (Term, Term) {
-    use arinsal_term::raw::Tuple;
-    let value = crate::native_hooks::from_raw(process.heap.abi.exc.fvalue);
-    // erts: `tp = tuple_val(Value)`; only error/2,3 set EXF_ARGLIST, always with a tuple.
-    let Ok(tuple) = Tuple::try_from(value) else {
-        unreachable!("EXF_ARGLIST without an argument tuple: {value:?}");
-    };
-    let (Some(reason), Some(args)) = (tuple.get(0), tuple.get(1)) else {
-        unreachable!("EXF_ARGLIST tuple arity {}", tuple.arity());
-    };
-    if tuple.arity() == 3
-        && let Some(error_info) = tuple.get(2)
-    {
-        process.heap.abi.exc.fvalue = crate::native_hooks::raw(error_info);
-    }
-    (reason, args)
 }
 
 /// The error term for `freason`'s exit code. Does not update `c_p->fvalue` or

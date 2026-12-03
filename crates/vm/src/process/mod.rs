@@ -3,7 +3,7 @@
 use crate::{Process, Vm, VmError};
 use arinsal_beamasm::SchedulerRegisters;
 use arinsal_pterm::RetiredArea;
-use arinsal_sched::{Config, Event, Payload, Pid, RunCtx, Scheduler, Signal, Task, proc_flags};
+use arinsal_sched::{Config, Event, Pid, RunCtx, Scheduler, Signal, Task, proc_flags};
 
 /// erts' `Process *c_p`: the running VM process, with whole-struct provenance.
 // Port of erts/emulator/beam/erl_process.h (`Process *c_p`), OTP-29.1.1.
@@ -12,7 +12,7 @@ pub(crate) type CP<'a> = arinsal_sched::CP<'a, Process>;
 // Port of erts/emulator/beam/erl_process.h:687 (struct ErtsSchedulerData_), OTP-29.1.1.
 pub(crate) type ErtsSchedulerData = arinsal_sched::ErtsSchedulerData<Process>;
 use arinsal_term::ptab::PtabIdRing;
-use arinsal_term::{Atom, ProcessHeap, Term, TermBuilder, copy_term, size_object};
+use arinsal_term::{Atom, ProcessHeap, Term, TermBuilder, size_object};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -42,7 +42,6 @@ mod spawn_eval;
 pub(crate) use self::spawn_eval::eval_carrier_args;
 
 pub(crate) use self::executor::*;
-use self::exit::*;
 use self::gc::*;
 pub(crate) use self::max_heap::*;
 pub(crate) use self::message::*;

@@ -346,9 +346,9 @@ fn queued_event_stays_compact() {
     type Event = arinsal_sched::Event<Message>;
     type Header = arinsal_term::message::SignalNode<Event>;
     type Node = arinsal_term::message::OwnedSignal<Event>;
-    // `Message` is the signal data of a message-carrying signal: `data`, `m[0]`, `m[1]` and
-    // the alternative-action and exit attributes.
-    assert_eq!(std::mem::size_of::<Message>(), 24);
+    // A message has no value: it is words 1-3 of its node. A signal keeps its data in its
+    // own specific structure, so the message type is an uninhabited marker.
+    assert_eq!(std::mem::size_of::<Message>(), 0);
     assert_eq!(std::mem::size_of::<arinsal_sched::Signal<Message>>(), 32);
     assert_eq!(std::mem::size_of::<Event>(), 32);
     assert_eq!(std::mem::size_of::<Header>(), 24);

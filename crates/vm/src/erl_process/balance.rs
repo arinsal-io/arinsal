@@ -8,14 +8,17 @@
 //! Ports with scheduled tasks are queued on the run queues at the port priority level
 //! (`ERTS_PORT_PRIO_LEVEL`), which has its own statistics and migration path.
 
+mod raw;
+
 use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+    AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
 };
 use std::sync::{Arc, Mutex};
 
 use crate::Task;
 use crate::run_queue::ProcQueues;
 use crate::thr_progress::ThreadEvent;
+use raw::{BalanceArray, sort_run_queue_compare};
 
 // Port of erts/emulator/beam/erl_process.h:128-132, OTP-29.1.1.
 /// Process priority levels (`ERTS_NO_PROC_PRIO_LEVELS`).
@@ -110,6 +113,131 @@ pub(crate) struct RunQueueBalance {
     /// The global `no_empty_run_queues` of a normal run queue; `None` for a dirty one, which
     /// erts leaves out of that count (`ERTS_RUNQ_IX_IS_DIRTY`).
     no_empty_run_queues: Option<Arc<NoEmptyRunQueues>>,
+    /// `rq->sched_util` is written by the owning scheduler at work/idle transitions.
+    pub(super) sched_util: RunQueueSchedUtil,
+}
+
+// Port of erts/emulator/beam/erl_process.c:881-887 (scheduler utilization), OTP-29.1.1.
+const SCHED_AVG_UTIL_WRITE_MARKER: u64 = u64::MAX;
+const SCHED_UTIL_SHORT_INTERVAL: u64 = 1_000_000_000;
+const SCHED_UTIL_LONG_INTERVAL: u64 = 10_000_000_000;
+const SCHED_UTIL_IGNORE_IMBALANCE_DIFF: i32 = 5_000;
+const GET_AVG_MAX_UNLOCKED_TRY: i32 = 50;
+
+/// Port of erts/emulator/beam/erl_process.h:435 (ErtsRunQueueSchedUtil), OTP-29.1.1.
+#[repr(C)]
+pub(super) struct RunQueueSchedUtil {
+    last: AtomicU64,
+    short_interval: AtomicU64,
+    long_interval: AtomicU64,
+    is_working: AtomicI32,
+}
+
+impl RunQueueSchedUtil {
+    // Port of erts/emulator/beam/erl_process.c:1003 (init_runq_sched_util), OTP-29.1.1.
+    fn new(enabled: bool) -> Self {
+        Self {
+            last: AtomicU64::new(if enabled {
+                0
+            } else {
+                SCHED_AVG_UTIL_WRITE_MARKER
+            }),
+            short_interval: AtomicU64::new(0),
+            long_interval: AtomicU64::new(0),
+            is_working: AtomicI32::new(0),
+        }
+    }
+
+    /// Sample both work windows before changing the owning scheduler's work state.
+    // Port of erts/emulator/beam/erl_process.c:922 (update_avg_sched_util), OTP-29.1.1.
+    pub(super) fn update_avg_sched_util(&self, now: u64, is_working: bool) {
+        let last = self.last.load(Ordering::Relaxed);
+        if now <= last {
+            return;
+        }
+        let worked = self.is_working.load(Ordering::Relaxed) != 0;
+        let short = calc_sched_worktime(
+            worked,
+            now,
+            last,
+            SCHED_UTIL_SHORT_INTERVAL,
+            self.short_interval.load(Ordering::Relaxed),
+        );
+        let long = calc_sched_worktime(
+            worked,
+            now,
+            last,
+            SCHED_UTIL_LONG_INTERVAL,
+            self.long_interval.load(Ordering::Relaxed),
+        );
+
+        self.last
+            .store(SCHED_AVG_UTIL_WRITE_MARKER, Ordering::Relaxed);
+        fence(Ordering::Release);
+        self.is_working
+            .store(i32::from(is_working), Ordering::Relaxed);
+        self.short_interval.store(short, Ordering::Relaxed);
+        self.long_interval.store(long, Ordering::Relaxed);
+        fence(Ordering::Release);
+        self.last.store(now, Ordering::Relaxed);
+    }
+}
+
+// Port of erts/emulator/beam/erl_process.c:890 (calc_sched_worktime), OTP-29.1.1.
+fn calc_sched_worktime(
+    is_working: bool,
+    now: u64,
+    last: u64,
+    interval: u64,
+    old_worktime: u64,
+) -> u64 {
+    if now <= last {
+        return old_worktime;
+    }
+    let new = now - last;
+    if new >= interval {
+        return if is_working { interval } else { 0 };
+    }
+    let mut worktime = old_worktime * ((interval - new) / 1000) / (interval / 1000);
+    if is_working {
+        worktime += new;
+    }
+    worktime
+}
+
+impl<T: Task> ProcQueues<T> {
+    // Port of erts/emulator/beam/erl_process.c:955 (erts_get_sched_util), OTP-29.1.1.
+    fn get_sched_util(&self, initially_locked: bool, short_interval: bool) -> i32 {
+        let util = &self.sched_util;
+        let (old_worktime, interval) = if short_interval {
+            (&util.short_interval, SCHED_UTIL_SHORT_INTERVAL)
+        } else {
+            (&util.long_interval, SCHED_UTIL_LONG_INTERVAL)
+        };
+
+        let mut tries = 0;
+        let mut runq_lock = None;
+        let (last, is_working, old_worktime) = loop {
+            let last = util.last.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            let is_working = util.is_working.load(Ordering::Relaxed) != 0;
+            let old_worktime = old_worktime.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            if util.last.load(Ordering::Relaxed) == last {
+                break (last, is_working, old_worktime);
+            }
+            if !initially_locked && runq_lock.is_none() {
+                tries += 1;
+                if tries >= GET_AVG_MAX_UNLOCKED_TRY {
+                    runq_lock = Some(self.lock());
+                }
+            }
+        };
+        drop(runq_lock);
+        let now = super::clock_nanos(super::monotonic_base());
+        let worktime = calc_sched_worktime(is_working, now, last, interval, old_worktime);
+        ((worktime * 1_000_000) / interval) as i32
+    }
 }
 
 /// The global `no_empty_run_queues` count with the run-queue supervisor's wake-up.
@@ -169,7 +297,10 @@ impl RunQueueBalance {
             .store(previous.wrapping_add(reds as i32), Ordering::Relaxed);
     }
 
-    pub(crate) fn new(no_empty_run_queues: Option<Arc<NoEmptyRunQueues>>) -> Self {
+    pub(crate) fn new(
+        no_empty_run_queues: Option<Arc<NoEmptyRunQueues>>,
+        utilization_balancing: bool,
+    ) -> Self {
         Self {
             wakeup_other: AtomicI32::new(0),
             wakeup_other_reds: AtomicI32::new(0),
@@ -184,6 +315,7 @@ impl RunQueueBalance {
             context_switches: AtomicU64::new(0),
             waiting: AtomicI32::new(0),
             no_empty_run_queues,
+            sched_util: RunQueueSchedUtil::new(utilization_balancing),
         }
     }
 
@@ -403,6 +535,8 @@ impl MigrationPrio {
 /// Port of erts/emulator/beam/erl_process.h:417 (`ErtsMigrationPath`), OTP-29.1.1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MigrationPath {
+    /// The limits are in ppm when this path was built from scheduler utilization.
+    pub(crate) sched_util: i32,
     pub(crate) flags: u32,
     pub(crate) misc_evac_runq: Option<usize>,
     pub(crate) prio: [MigrationPrio; PRIO_LEVELS],
@@ -410,6 +544,7 @@ pub(crate) struct MigrationPath {
 
 impl MigrationPath {
     pub(super) const NONE: Self = Self {
+        sched_util: 0,
         flags: 0,
         misc_evac_runq: None,
         prio: [MigrationPrio::NONE; PRIO_LEVELS],
@@ -431,9 +566,9 @@ struct BalanceState {
     prev_rise: PrevRise,
     full_reds_history_index: usize,
     /// Startup-sized `run_queue_info` workspace from `erl_process.c`.
-    run_queue_info: Vec<QueueBalance>,
+    run_queue_info: BalanceArray<QueueBalance>,
     /// Startup-sized `run_queue_compare` workspace from `erl_process.c`.
-    run_queue_compare: Vec<(usize, i64)>,
+    run_queue_compare: BalanceArray<RunQueueCompare>,
 }
 
 /// One run queue's balance statistics as read by check_balance.
@@ -443,35 +578,43 @@ struct BalanceState {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Sample {
     pub(crate) flags: u32,
-    pub(crate) max_len: [i64; PRIO_LEVELS],
-    pub(crate) reds: [i64; PRIO_LEVELS],
-    pub(crate) total_max_len: i64,
+    pub(crate) max_len: [i32; PRIO_LEVELS],
+    pub(crate) reds: [i32; PRIO_LEVELS],
+    pub(crate) total_max_len: i32,
 }
 
+// Port of erts/emulator/beam/erl_process.c:4722 (ErtsRunQueueBalance.prio), OTP-29.1.1.
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct PrioBalance {
-    max_len: i64,
-    avail: i64,
-    reds: i64,
-    migration_limit: i64,
-    emigrate_to: Option<usize>,
-    immigrate_from: Option<usize>,
+    max_len: i32,
+    avail: i32,
+    reds: i32,
+    migration_limit: i32,
+    emigrate_to: i32,
+    immigrate_from: i32,
 }
 
+// Port of erts/emulator/beam/erl_process.c:4720 (ErtsRunQueueBalance), OTP-29.1.1.
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct QueueBalance {
     flags: u32,
     prio: [PrioBalance; PRIO_LEVELS],
-    full_reds: i64,
-    full_reds_history_sum: i64,
-    full_reds_history_change: i64,
-    max_len: i64,
+    reds: i32,
+    full_reds: i32,
+    full_reds_history_sum: i32,
+    full_reds_history_change: i32,
+    max_len: i32,
+    sched_util: i32,
 }
 
-/// Result of one full balance check.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Plan {
-    pub(crate) active: usize,
+// Port of erts/emulator/beam/erl_process.c:4740 (ErtsRunQueueCompare), OTP-29.1.1.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RunQueueCompare {
+    qix: i32,
+    len: i32,
 }
 
 /// Port of erts/emulator/beam/erl_process.c:4760 (ERTS_PERCENT), OTP-29.1.1.
@@ -499,6 +642,8 @@ pub(crate) struct Balance<T: Task> {
     /// Published contiguous migration path block (`erts_migration_paths`).
     paths: crate::run_queue::raw::MigrationPaths,
     compact_load: bool,
+    /// Utilization balancing requested by `+sub`.
+    pub(super) utilization_balancing: bool,
     /// Run queues whose scheduler declared itself out of work (`no_empty_run_queues`).
     no_empty_run_queues: Arc<NoEmptyRunQueues>,
 }
@@ -511,6 +656,7 @@ impl<T: Task> Balance<T> {
         scheduler_data: &'static [crate::SchedulerSlot<T>],
         online: usize,
         compact_load: bool,
+        utilization_balancing: bool,
         runq_supervised: bool,
         progress: Arc<crate::thr_progress::ThrProgress>,
     ) -> Self {
@@ -521,24 +667,23 @@ impl<T: Task> Balance<T> {
                 .iter()
                 .enumerate()
                 .map(|(ix, scheduler)| {
-                    ProcQueues::new(Some(Arc::clone(&no_empty_run_queues)), scheduler, ix)
+                    ProcQueues::new(
+                        Some(Arc::clone(&no_empty_run_queues)),
+                        scheduler,
+                        ix,
+                        utilization_balancing,
+                    )
                 })
                 .collect(),
             checking_balance: AtomicBool::new(false),
             halftime: AtomicBool::new(true),
-            state: Mutex::new(BalanceState {
-                forced_check_balance: false,
-                last_active_runqs: schedulers,
-                prev_rise: PrevRise::default(),
-                full_reds_history_index: 0,
-                run_queue_info: vec![QueueBalance::default(); schedulers],
-                run_queue_compare: vec![(0, 0); schedulers],
-            }),
+            state: Mutex::new(BalanceState::new(schedulers)),
             n: AtomicU64::new(0),
             no_active_runqs: AtomicUsize::new(online),
             no_used_runqs: AtomicUsize::new(online),
             paths: crate::run_queue::raw::MigrationPaths::new(schedulers, Arc::clone(&progress)),
-            compact_load,
+            compact_load: compact_load && !utilization_balancing,
+            utilization_balancing,
             no_empty_run_queues,
         }
     }
@@ -665,7 +810,15 @@ impl<T: Task> Balance<T> {
         {
             return migration.runq;
         }
-        if self.rqs[c_rq].len(prio) > migration.limit_here
+        if path.sched_util != 0 {
+            let rq = migration.runq.expect("utilization migration peer");
+            if self.rqs[rq].flags.load(Ordering::Acquire) & FLG_NONEMPTY == 0
+                && self.rqs[rq].get_sched_util(false, true) < migration.limit_other
+                && self.rqs[c_rq].get_sched_util(false, true) > migration.limit_here
+            {
+                return Some(rq);
+            }
+        } else if self.rqs[c_rq].len(prio) > migration.limit_here
             && let Some(n_rq) = migration.runq
             && self.rqs[n_rq].len(prio) < migration.limit_other
         {
@@ -684,6 +837,9 @@ impl<T: Task> Balance<T> {
         let migration = &path.prio[prio];
         debug_assert_ne!(path.flags & flg_immigrate(prio), 0);
         let f_rq = migration.runq?;
+        if path.sched_util != 0 {
+            return None;
+        }
         let flags = self.rqs[f_rq].flags.load(Ordering::Acquire);
         if migration.flags & flg_evacuate(prio) != 0 || flags & FLG_INACTIVE != 0 {
             return Some(f_rq);
@@ -709,6 +865,7 @@ impl<T: Task> Balance<T> {
                 };
             }
             for (qix, path) in paths.iter_mut().enumerate().skip(used) {
+                *path = MigrationPath::NONE;
                 let to_rq = qix % used;
                 path.flags = EMIGRATE_QMASK | EVACUATE_QMASK;
                 path.misc_evac_runq = Some(to_rq);
@@ -769,49 +926,51 @@ impl<T: Task> Balance<T> {
         for qix in 0..blnc_no_rqs {
             let rq = &self.rqs[qix];
             let queue = rq.lock();
-            let (full_reds_history_sum, full_reds_history_change) =
-                queue.full_reds_history_sample(freds_hist_ix);
             let info = &mut state.run_queue_info[qix];
             info.flags = rq.flags.load(Ordering::Acquire);
             for pix in 0..PRIO_LEVELS {
-                info.prio[pix].max_len = i64::from(rq.max_len[pix].load(Ordering::Relaxed));
-                info.prio[pix].reds = rq.reds[pix].load(Ordering::Relaxed);
+                info.prio[pix].max_len = rq.max_len[pix].load(Ordering::Relaxed);
+                info.prio[pix].reds = rq.reds[pix].load(Ordering::Relaxed) as i32;
             }
-            info.full_reds_history_sum = full_reds_history_sum;
-            info.full_reds_history_change = full_reds_history_change;
-            info.max_len = i64::from(rq.total_max_len.load(Ordering::Relaxed));
+            let (full_reds_history_sum, full_reds_history_change) =
+                queue.full_reds_history_sample(freds_hist_ix);
+            info.full_reds_history_sum = full_reds_history_sum as i32;
+            info.full_reds_history_change = full_reds_history_change as i32;
+            info.max_len = rq.total_max_len.load(Ordering::Relaxed);
             rq.check_balance_reds.store(i64::MAX, Ordering::Relaxed);
+            if self.utilization_balancing {
+                info.sched_util = rq.get_sched_util(true, false);
+            }
         }
-        let mut active = current_active;
-        self.paths.publish_with(|paths, old| {
-            let plan = plan(
-                &mut state,
-                current_active,
-                forced,
-                self.compact_load,
-                &mut paths[..blnc_no_rqs],
-            );
-            active = plan.active;
-            paths[blnc_no_rqs..].copy_from_slice(&old[blnc_no_rqs..]);
-        });
+        let (active, sched_util_balancing) = plan(
+            &mut state,
+            current_active,
+            forced,
+            self.compact_load,
+            self.utilization_balancing,
+            blnc_no_rqs,
+        );
         state.last_active_runqs = active;
         self.set_no_active_runqs(active);
         self.halftime.store(true, Ordering::Release);
-        // Keep offline run queues as is.
+        let info = &state.run_queue_info[..blnc_no_rqs];
+        self.paths.publish_with(|paths, old| {
+            write_migration_paths(info, &mut paths[..blnc_no_rqs], sched_util_balancing);
+            // Keep offline run queues as is.
+            paths[blnc_no_rqs..].copy_from_slice(&old[blnc_no_rqs..]);
+        });
         // Reset balance statistics in all online queues.
-        for qix in 0..blnc_no_rqs {
-            let rq = &self.rqs[qix];
+        for (rq, info) in self.rqs.iter().zip(info) {
             let mut queue = rq.lock();
-            let info = &state.run_queue_info[qix];
-            queue.set_full_reds_history_sample(
-                freds_hist_ix,
-                info.full_reds_history_sum,
-                info.full_reds_history_change,
-            );
-            let mut flags = self.paths.flags(qix);
+            let mut flags = info.flags;
             if rq.waiting.load(Ordering::Acquire) != 0 {
                 flags |= FLG_OUT_OF_WORK;
             }
+            queue.set_full_reds_history_sample(
+                freds_hist_ix,
+                i64::from(info.full_reds_history_sum),
+                i64::from(info.full_reds_history_change),
+            );
             let _ = rq
                 .flags
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
@@ -843,6 +1002,19 @@ impl<T: Task> Drop for Balance<T> {
 }
 
 impl BalanceState {
+    // Port of erts/emulator/beam/erl_process.c:6201-6207, 6330-6343 (erts_init_scheduling),
+    // OTP-29.1.1.
+    fn new(schedulers: usize) -> Self {
+        Self {
+            forced_check_balance: false,
+            last_active_runqs: schedulers,
+            prev_rise: PrevRise::default(),
+            full_reds_history_index: 0,
+            run_queue_info: BalanceArray::new(schedulers),
+            run_queue_compare: BalanceArray::new(schedulers),
+        }
+    }
+
     /// Select the current history slot and advance the index for the next balance pass.
     // Port of erts/emulator/beam/erl_process.c:4966-4969 (check_balance), OTP-29.1.1.
     fn advance_full_reds_history_index(&mut self) -> usize {
@@ -855,9 +1027,7 @@ impl BalanceState {
     }
 }
 
-/// The computation part of check_balance: availability, migration limits and migration
-/// paths of the `samples.len()` balanced run queues. Returns the plan and, per run queue,
-/// its new full reductions history sum and history change.
+/// Compute availability, migration limits and peers for the balanced run queues.
 ///
 /// Port of erts/emulator/beam/erl_process.c:4962-5395 (check_balance), OTP-29.1.1.
 fn plan(
@@ -865,28 +1035,28 @@ fn plan(
     current_active: usize,
     forced: bool,
     compact_load: bool,
-    paths: &mut [MigrationPath],
-) -> Plan {
-    let info = &mut state.run_queue_info[..paths.len()];
-    let compare = &mut state.run_queue_compare[..paths.len()];
-    let blnc_no_rqs = info.len();
+    utilization_balancing: bool,
+    blnc_no_rqs: usize,
+) -> (usize, bool) {
+    let info = &mut state.run_queue_info[..blnc_no_rqs];
+    let compare = &mut state.run_queue_compare[..blnc_no_rqs];
     // Port of erts/emulator/beam/erl_process.c:4756 (ERTS_UPDATE_FULL_REDS), OTP-29.1.1.
-    let update_full_reds = |queue: &mut QueueBalance, last_reds: i64| {
+    let update_full_reds = |queue: &mut QueueBalance, last_reds: i32| {
         queue.full_reds = (queue.full_reds_history_sum + last_reds) >> FULL_REDS_HISTORY_AVG_SHFT;
         queue.full_reds_history_sum -= queue.full_reds_history_change;
         queue.full_reds_history_sum += last_reds;
         queue.full_reds_history_change = last_reds;
     };
 
-    let mut full_scheds = 0_i64;
+    let mut full_scheds = 0_i32;
     let mut half_full_scheds = 0_usize;
     let mut full_scheds_reds = 0_i64;
     let mut scheds_reds = 0_i64;
-    let mut mmax_len = 0_i64;
+    let mut mmax_len = 0;
 
     // Calculate availability for each priority in each run queue.
     for queue in info.iter_mut() {
-        let mut treds = 0_i64;
+        let mut treds = 0_i32;
         if queue.flags & FLG_OUT_OF_WORK != 0 {
             for prio in &mut queue.prio {
                 prio.avail = 100;
@@ -895,7 +1065,7 @@ fn plan(
             if queue.flags & FLG_HALFTIME_OUT_OF_WORK == 0 {
                 half_full_scheds += 1;
             }
-            update_full_reds(queue, CHECK_BALANCE_REDS_PER_SCHED);
+            update_full_reds(queue, CHECK_BALANCE_REDS_PER_SCHED as i32);
         } else {
             for prio in &queue.prio {
                 treds += prio.reds;
@@ -906,31 +1076,35 @@ fn plan(
                 }
             } else {
                 let mut xreds = 0_i64;
-                let procreds = treds - queue.prio[PORT_PRIO_LEVEL].reds;
+                let procreds = i64::from(treds) - i64::from(queue.prio[PORT_PRIO_LEVEL].reds);
                 for pix in 0..PROC_PRIO_LEVELS {
                     let av = if xreds == 0 {
                         100
                     } else if procreds == xreds {
                         0
                     } else {
-                        ((100 * (procreds - xreds)) / procreds).max(1)
+                        let av = (100 * (procreds - xreds)) / procreds;
+                        if av == 0 { 1 } else { av }
                     };
-                    queue.prio[pix].avail = av;
+                    queue.prio[pix].avail = av as i32;
                     if pix < PRIORITY_NORMAL {
-                        xreds += queue.prio[pix].reds;
+                        xreds += i64::from(queue.prio[pix].reds);
                     }
                 }
                 queue.prio[PORT_PRIO_LEVEL].avail = 100;
             }
             update_full_reds(queue, treds);
-            full_scheds_reds += queue.full_reds;
+            full_scheds_reds += i64::from(queue.full_reds);
             full_scheds += 1;
             half_full_scheds += 1;
         }
-        scheds_reds += treds;
+        queue.reds = treds;
+        scheds_reds += i64::from(queue.reds);
         mmax_len = mmax_len.max(queue.max_len);
     }
 
+    let sched_util_balancing =
+        !compact_load && utilization_balancing && full_scheds < blnc_no_rqs as i32;
     let mut active;
     let mut all_active = !compact_load;
     if !all_active && !forced && half_full_scheds != blnc_no_rqs {
@@ -943,12 +1117,12 @@ fn plan(
         if state.last_active_runqs < current_active {
             state.prev_rise = PrevRise {
                 active_runqs: current_active,
-                max_len: mmax_len,
+                max_len: i64::from(mmax_len),
                 reds: scheds_reds,
             };
             active = current_active;
         } else if active < state.prev_rise.active_runqs
-            && percent(mmax_len, state.prev_rise.max_len) >= 90
+            && percent(i64::from(mmax_len), state.prev_rise.max_len) >= 90
             && percent(scheds_reds, state.prev_rise.reds) >= 90
         {
             active = state.prev_rise.active_runqs;
@@ -964,8 +1138,8 @@ fn plan(
             for queue in &mut info[..active] {
                 queue.flags = 0;
                 for prio in &mut queue.prio {
-                    prio.emigrate_to = None;
-                    prio.immigrate_from = None;
+                    prio.emigrate_to = -1;
+                    prio.immigrate_from = -1;
                     prio.migration_limit = 0;
                 }
             }
@@ -973,17 +1147,17 @@ fn plan(
                 queue.flags = FLG_INACTIVE;
                 for (pix, prio) in queue.prio.iter_mut().enumerate() {
                     queue.flags |= flg_emigrate(pix);
-                    prio.emigrate_to = Some(qix % active);
-                    prio.immigrate_from = None;
+                    prio.emigrate_to = (qix % active) as i32;
+                    prio.immigrate_from = -1;
                     prio.migration_limit = 0;
                 }
             }
         }
     } else {
-        if state.last_active_runqs < current_active {
+        if compact_load && state.last_active_runqs < current_active {
             state.prev_rise = PrevRise {
                 active_runqs: current_active,
-                max_len: mmax_len,
+                max_len: i64::from(mmax_len),
                 reds: scheds_reds,
             };
         }
@@ -993,121 +1167,149 @@ fn plan(
 
     if all_active {
         active = blnc_no_rqs;
-        let mut avg = [(0_i64, 0_i64); PRIO_LEVELS];
-        for queue in info.iter_mut() {
-            if full_scheds_reds > 0 && queue.flags & FLG_OUT_OF_WORK == 0 {
-                // Calculate availability compared to other schedulers.
-                let tmp = queue.full_reds * full_scheds;
+        if sched_util_balancing {
+            let avg_util =
+                info.iter().map(|queue| queue.sched_util).sum::<i32>() / blnc_no_rqs as i32;
+            for queue in info.iter_mut() {
+                queue.flags = 0;
                 for prio in &mut queue.prio {
-                    prio.avail = (prio.avail * tmp) / full_scheds_reds;
+                    prio.emigrate_to = -1;
+                    prio.immigrate_from = -1;
+                    prio.avail = 100;
+                    prio.max_len = queue.sched_util;
+                    prio.migration_limit = avg_util;
                 }
             }
-            // Calculate average max length.
-            for (pix, prio) in queue.prio.iter_mut().enumerate() {
-                prio.emigrate_to = None;
-                prio.immigrate_from = None;
-                avg[pix].0 += prio.max_len;
-                avg[pix].1 += prio.avail;
+        } else {
+            let mut avg = QueueBalance::default();
+            for queue in info.iter_mut() {
+                if full_scheds_reds > 0 && queue.flags & FLG_OUT_OF_WORK == 0 {
+                    // Calculate availability compared to other schedulers.
+                    let tmp = i64::from(queue.full_reds) * i64::from(full_scheds);
+                    for prio in &mut queue.prio {
+                        prio.avail = ((i64::from(prio.avail) * tmp) / full_scheds_reds) as i32;
+                    }
+                }
+                // Calculate average max length.
+                for (pix, prio) in queue.prio.iter_mut().enumerate() {
+                    prio.emigrate_to = -1;
+                    prio.immigrate_from = -1;
+                    avg.prio[pix].max_len += prio.max_len;
+                    avg.prio[pix].avail += prio.avail;
+                }
             }
-        }
-        for (max_len, avail) in &mut avg {
-            if *max_len != 0 && *avail != 0 {
-                *max_len = (100 * *max_len - 1) / *avail + 1;
+            for prio in &mut avg.prio {
+                if prio.max_len != 0 && prio.avail != 0 {
+                    prio.max_len =
+                        ((100 * i64::from(prio.max_len) - 1) / i64::from(prio.avail)) as i32 + 1;
+                }
             }
-        }
-        // Calculate migration limits for all priority queues in all run queues.
-        for queue in info.iter_mut() {
-            queue.flags = 0;
-            for (pix, prio) in queue.prio.iter_mut().enumerate() {
-                prio.migration_limit = if avg[pix].0 == 0 || prio.avail == 0 {
-                    0
-                } else {
-                    (avg[pix].0 * prio.avail - 1) / 100 + 1
-                };
+            // Calculate migration limits for all priority queues in all run queues.
+            for queue in info.iter_mut() {
+                queue.flags = 0;
+                for (pix, prio) in queue.prio.iter_mut().enumerate() {
+                    prio.migration_limit = if avg.prio[pix].max_len == 0 || prio.avail == 0 {
+                        0
+                    } else {
+                        ((i64::from(avg.prio[pix].max_len) * i64::from(prio.avail) - 1) / 100 + 1)
+                            as i32
+                    };
+                }
             }
         }
         // Setup migration paths for all priorities.
         for pix in 0..PRIO_LEVELS {
-            setup_migration_paths(info, pix, compare);
+            setup_migration_paths(info, pix, compare, sched_util_balancing);
         }
     }
+    (active, sched_util_balancing)
+}
 
-    for (path, queue) in paths.iter_mut().zip(info.iter()) {
+// Port of erts/emulator/beam/erl_process.c:5361-5409 (check_balance), OTP-29.1.1.
+fn write_migration_paths(info: &[QueueBalance], paths: &mut [MigrationPath], sched_util: bool) {
+    for (path, queue) in paths.iter_mut().zip(info) {
         let flags = queue.flags;
         *path = MigrationPath {
+            sched_util: i32::from(sched_util),
             flags,
             misc_evac_runq: None,
             prio: [MigrationPrio::NONE; PRIO_LEVELS],
         };
         for pix in 0..PRIO_LEVELS {
-            let peer = if flags & flg_emigrate(pix) != 0 {
-                queue.prio[pix].emigrate_to
+            let mqix = if flags & flg_emigrate(pix) != 0 {
+                queue.prio[pix].emigrate_to as usize
             } else if flags & flg_immigrate(pix) != 0 {
-                queue.prio[pix].immigrate_from
+                queue.prio[pix].immigrate_from as usize
             } else {
-                None
+                continue;
             };
-            if let Some(mqix) = peer {
-                path.prio[pix] = MigrationPrio {
-                    limit_here: limit(queue.prio[pix].migration_limit),
-                    limit_other: limit(info[mqix].prio[pix].migration_limit),
-                    runq: Some(mqix),
-                    flags: info[mqix].flags,
-                };
-            }
+            path.prio[pix] = MigrationPrio {
+                limit_here: queue.prio[pix].migration_limit,
+                limit_other: info[mqix].prio[pix].migration_limit,
+                runq: Some(mqix),
+                flags: info[mqix].flags,
+            };
         }
     }
-    Plan { active }
-}
-
-fn limit(value: i64) -> i32 {
-    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 /// Port of erts/emulator/beam/erl_process.c:5222-5357 (check_balance migration path
 /// setup for one priority), OTP-29.1.1.
-fn setup_migration_paths(info: &mut [QueueBalance], pix: usize, compare: &mut [(usize, i64)]) {
+fn setup_migration_paths(
+    info: &mut [QueueBalance],
+    pix: usize,
+    compare: &mut [RunQueueCompare],
+    sched_util_balancing: bool,
+) {
     let blnc_no_rqs = info.len();
     let mut low = 0;
     let mut high = 0;
     for (qix, queue) in info.iter().enumerate() {
-        let len_diff = queue.prio[pix].max_len - queue.prio[pix].migration_limit;
+        let mut len_diff = queue.prio[pix].max_len - queue.prio[pix].migration_limit;
+        if sched_util_balancing
+            && (-SCHED_UTIL_IGNORE_IMBALANCE_DIFF..=SCHED_UTIL_IGNORE_IMBALANCE_DIFF)
+                .contains(&len_diff)
+        {
+            len_diff = 0;
+        }
+        compare[qix] = RunQueueCompare {
+            qix: qix as i32,
+            len: len_diff,
+        };
         if len_diff < 0 {
             low += 1;
         } else if len_diff > 0 {
             high += 1;
         }
-        compare[qix] = (qix, len_diff);
     }
     if low == 0 || high == 0 {
         return;
     }
-    // qsort is not stable; any order of equal lengths is a valid erts outcome.
-    compare.sort_unstable_by_key(|&(_, len)| len);
+    sort_run_queue_compare(compare);
     let mut tix = 0_usize;
     let mut fix = blnc_no_rqs as isize - 1;
     let mut eof = false;
     let mut eot = false;
     loop {
-        if compare[fix as usize].1 <= 0 {
+        if compare[fix as usize].len <= 0 {
             eof = true;
         }
-        if compare[tix].1 >= 0 {
+        if compare[tix].len >= 0 {
             eot = true;
         }
         if eof || eot {
             break;
         }
-        let from_qix = compare[fix as usize].0;
-        let to_qix = compare[tix].0;
+        let from_qix = compare[fix as usize].qix as usize;
+        let to_qix = compare[tix].qix as usize;
         if info[from_qix].prio[pix].avail == 0 {
             info[from_qix].flags |= flg_evacuate(pix);
             info[to_qix].flags |= flg_evacuate(pix);
         }
         info[from_qix].flags |= flg_emigrate(pix);
         info[to_qix].flags |= flg_immigrate(pix);
-        info[from_qix].prio[pix].emigrate_to = Some(to_qix);
-        info[to_qix].prio[pix].immigrate_from = Some(from_qix);
+        info[from_qix].prio[pix].emigrate_to = to_qix as i32;
+        info[to_qix].prio[pix].immigrate_from = from_qix as i32;
         tix += 1;
         fix -= 1;
     }
@@ -1115,44 +1317,44 @@ fn setup_migration_paths(info: &mut [QueueBalance], pix: usize, compare: &mut [(
         if fix < blnc_no_rqs as isize - 1 {
             fix += 1;
         }
-        if compare[fix as usize].1 > 0 {
+        if compare[fix as usize].len > 0 {
             let mut fix2: isize = -1;
             while (tix as isize) < fix {
-                if compare[tix].1 >= 0 {
+                if compare[tix].len >= 0 {
                     break;
                 }
                 if fix2 < fix {
                     fix2 = blnc_no_rqs as isize - 1;
                 }
-                let from_qix = compare[fix2 as usize].0;
-                let to_qix = compare[tix].0;
+                let from_qix = compare[fix2 as usize].qix as usize;
+                let to_qix = compare[tix].qix as usize;
                 if info[from_qix].prio[pix].avail == 0 {
                     info[to_qix].flags |= flg_evacuate(pix);
                 }
                 info[to_qix].flags |= flg_immigrate(pix);
-                info[to_qix].prio[pix].immigrate_from = Some(from_qix);
+                info[to_qix].prio[pix].immigrate_from = from_qix as i32;
                 tix += 1;
                 fix2 -= 1;
             }
         }
     } else if !eof && eot {
         tix = tix.saturating_sub(1);
-        if compare[tix].1 < 0 {
+        if compare[tix].len < 0 {
             let mut tix2 = 0_usize;
             while (tix as isize) < fix {
-                if compare[fix as usize].1 <= 0 {
+                if compare[fix as usize].len <= 0 {
                     break;
                 }
                 if tix2 > tix {
                     tix2 = 0;
                 }
-                let from_qix = compare[fix as usize].0;
-                let to_qix = compare[tix2].0;
+                let from_qix = compare[fix as usize].qix as usize;
+                let to_qix = compare[tix2].qix as usize;
                 if info[from_qix].prio[pix].avail == 0 {
                     info[from_qix].flags |= flg_evacuate(pix);
                 }
                 info[from_qix].flags |= flg_emigrate(pix);
-                info[from_qix].prio[pix].emigrate_to = Some(to_qix);
+                info[from_qix].prio[pix].emigrate_to = to_qix as i32;
                 fix -= 1;
                 tix2 += 1;
             }
@@ -1166,6 +1368,7 @@ mod tests {
     use similar_asserts::assert_eq;
 
     fn test_progress() -> Arc<crate::thr_progress::ThrProgress> {
+        arinsal_difftest::start_test_allocators();
         crate::thr_progress::init(0, 0, 0)
     }
 
@@ -1195,21 +1398,15 @@ mod tests {
     }
 
     fn state(schedulers: usize) -> BalanceState {
-        BalanceState {
-            forced_check_balance: false,
-            last_active_runqs: schedulers,
-            prev_rise: PrevRise::default(),
-            full_reds_history_index: 0,
-            run_queue_info: vec![QueueBalance::default(); schedulers],
-            run_queue_compare: vec![(0, 0); schedulers],
-        }
+        arinsal_difftest::start_test_allocators();
+        BalanceState::new(schedulers)
     }
 
-    fn busy(normal_max_len: i64) -> Sample {
+    fn busy(normal_max_len: i32) -> Sample {
         Sample {
             flags: 0,
             max_len: [0, 0, normal_max_len, 0, 0],
-            reds: [0, 0, CHECK_BALANCE_REDS_PER_SCHED, 0, 0],
+            reds: [0, 0, CHECK_BALANCE_REDS_PER_SCHED as i32, 0, 0],
             total_max_len: normal_max_len,
         }
     }
@@ -1220,11 +1417,12 @@ mod tests {
         current_active: usize,
         forced: bool,
         compact_load: bool,
-    ) -> (Plan, Vec<MigrationPath>) {
+    ) -> (usize, Vec<MigrationPath>) {
         let mut paths = vec![MigrationPath::NONE; samples.len()];
-        let full_reds_history_sum = CHECK_BALANCE_REDS_PER_SCHED * FULL_REDS_HISTORY_SIZE as i64;
+        let full_reds_history_sum =
+            CHECK_BALANCE_REDS_PER_SCHED as i32 * FULL_REDS_HISTORY_SIZE as i32;
         let history_index = state.advance_full_reds_history_index();
-        let full_reds_history = [CHECK_BALANCE_REDS_PER_SCHED; FULL_REDS_HISTORY_SIZE];
+        let full_reds_history = [CHECK_BALANCE_REDS_PER_SCHED as i32; FULL_REDS_HISTORY_SIZE];
         for (qix, sample) in samples.iter().enumerate() {
             let mut queue = QueueBalance {
                 flags: sample.flags,
@@ -1239,20 +1437,51 @@ mod tests {
             }
             state.run_queue_info[qix] = queue;
         }
-        let plan = plan(state, current_active, forced, compact_load, &mut paths);
-        (plan, paths)
+        let (active, sched_util) = plan(
+            state,
+            current_active,
+            forced,
+            compact_load,
+            false,
+            samples.len(),
+        );
+        write_migration_paths(
+            &state.run_queue_info[..samples.len()],
+            &mut paths,
+            sched_util,
+        );
+        (active, paths)
+    }
+
+    #[test]
+    fn run_queue_balance_records_match_erts_layout() {
+        use std::mem::offset_of;
+
+        assert_eq!(size_of::<PrioBalance>(), 24);
+        assert_eq!(size_of::<QueueBalance>(), 148);
+        assert_eq!(offset_of!(QueueBalance, prio), 4);
+        assert_eq!(offset_of!(QueueBalance, reds), 124);
+        assert_eq!(offset_of!(QueueBalance, sched_util), 144);
+        assert_eq!(size_of::<RunQueueCompare>(), 8);
+        assert_eq!(offset_of!(RunQueueCompare, len), 4);
+
+        let single = BalanceState::new(1);
+        assert!(single.run_queue_info.is_empty());
+        assert!(single.run_queue_compare.is_empty());
     }
 
     #[test]
     fn long_queue_emigrates_to_short_queue() {
         let mut st = state(2);
         let (planned, paths) = run_plan(&mut st, &[busy(100), busy(10)], 2, false, true);
-        assert_eq!(planned.active, 2);
+        assert_eq!(planned, 2);
         // Average max length 55 at full availability.
         let from = paths[0];
         let to = paths[1];
-        assert_ne!(from.flags & flg_emigrate(PRIORITY_NORMAL), 0);
-        assert_ne!(to.flags & flg_immigrate(PRIORITY_NORMAL), 0);
+        let emigrate = flg_emigrate(PRIORITY_NORMAL);
+        let immigrate = flg_immigrate(PRIORITY_NORMAL);
+        assert_eq!(from.flags & emigrate, emigrate);
+        assert_eq!(to.flags & immigrate, immigrate);
         assert_eq!(from.prio[PRIORITY_NORMAL].runq, Some(1));
         assert_eq!(to.prio[PRIORITY_NORMAL].runq, Some(0));
         assert_eq!(from.prio[PRIORITY_NORMAL].limit_here, 55);
@@ -1262,17 +1491,19 @@ mod tests {
     #[test]
     fn long_port_queue_emigrates_to_short_queue() {
         let mut st = state(2);
-        let ports = |max_len: i64| Sample {
+        let ports = |max_len: i32| Sample {
             flags: 0,
             max_len: [0, 0, 0, 0, max_len],
-            reds: [0, 0, 0, 0, CHECK_BALANCE_REDS_PER_SCHED],
+            reds: [0, 0, 0, 0, CHECK_BALANCE_REDS_PER_SCHED as i32],
             total_max_len: max_len,
         };
         let (_, paths) = run_plan(&mut st, &[ports(40), ports(0)], 2, false, true);
         let from = paths[0];
         let to = paths[1];
-        assert_ne!(from.flags & flg_emigrate(PORT_PRIO_LEVEL), 0);
-        assert_ne!(to.flags & flg_immigrate(PORT_PRIO_LEVEL), 0);
+        let emigrate = flg_emigrate(PORT_PRIO_LEVEL);
+        let immigrate = flg_immigrate(PORT_PRIO_LEVEL);
+        assert_eq!(from.flags & emigrate, emigrate);
+        assert_eq!(to.flags & immigrate, immigrate);
         assert_eq!(from.prio[PORT_PRIO_LEVEL].runq, Some(1));
         assert_eq!(to.prio[PORT_PRIO_LEVEL].runq, Some(0));
         // Ports are always fully available; process levels see no process reductions.
@@ -1288,6 +1519,33 @@ mod tests {
     }
 
     #[test]
+    fn scheduler_utilization_balance_uses_ppm_and_ignores_minor_deltas() {
+        let mut state = state(4);
+        for (qix, (queue, sched_util)) in state
+            .run_queue_info
+            .iter_mut()
+            .zip([900_000, 505_000, 495_000, 100_000])
+            .enumerate()
+        {
+            queue.sched_util = sched_util;
+            if qix == 3 {
+                queue.flags = FLG_OUT_OF_WORK;
+            }
+        }
+        let (active, sched_util) = plan(&mut state, 4, false, false, true, 4);
+        let mut paths = [MigrationPath::NONE; 4];
+        write_migration_paths(&state.run_queue_info, &mut paths, sched_util);
+        assert_eq!(active, 4);
+        assert!(paths.iter().all(|path| path.sched_util == 1));
+        assert_eq!(paths[0].prio[PRIORITY_NORMAL].runq, Some(3));
+        assert_eq!(paths[3].prio[PRIORITY_NORMAL].runq, Some(0));
+        assert_eq!(paths[0].prio[PRIORITY_NORMAL].limit_here, 500_000);
+        assert_eq!(paths[3].prio[PRIORITY_NORMAL].limit_here, 500_000);
+        assert_eq!(paths[1].flags, 0);
+        assert_eq!(paths[2].flags, 0);
+    }
+
+    #[test]
     fn compact_load_deactivates_idle_run_queues() {
         let mut st = state(4);
         let idle = Sample {
@@ -1299,15 +1557,15 @@ mod tests {
             ..Sample::default()
         };
         let (planned, paths) = run_plan(&mut st, &[little, idle, idle, idle], 4, false, true);
-        assert_eq!(planned.active, 1);
+        assert_eq!(planned, 1);
         for path in &paths[1..] {
-            assert_ne!(path.flags & FLG_INACTIVE, 0);
+            assert_eq!(path.flags & FLG_INACTIVE, FLG_INACTIVE);
             assert_eq!(path.prio[PRIORITY_NORMAL].runq, Some(0));
         }
         // Without compact load every run queue stays active.
         let mut st = state(4);
         let (planned, _) = run_plan(&mut st, &[little, idle, idle, idle], 4, false, false);
-        assert_eq!(planned.active, 4);
+        assert_eq!(planned, 4);
     }
 
     #[test]
@@ -1316,6 +1574,7 @@ mod tests {
             crate::SchedulerSlot::allocate(2),
             2,
             true,
+            false,
             false,
             test_progress(),
         );
@@ -1344,6 +1603,7 @@ mod tests {
             2,
             true,
             false,
+            false,
             test_progress(),
         );
         balance.check_balance(&balance.rqs[0]);
@@ -1363,6 +1623,7 @@ mod tests {
             2,
             true,
             false,
+            false,
             test_progress(),
         );
         for (rq, len) in balance.rqs.iter().zip([100, 10]) {
@@ -1378,8 +1639,10 @@ mod tests {
         balance.check_balance(&balance.rqs[0]);
         let published = balance.paths.snapshot();
         assert_ne!(published, before);
-        assert_ne!(published[0].flags & flg_emigrate(PRIORITY_NORMAL), 0);
-        assert_ne!(published[1].flags & flg_immigrate(PRIORITY_NORMAL), 0);
+        let emigrate = flg_emigrate(PRIORITY_NORMAL);
+        let immigrate = flg_immigrate(PRIORITY_NORMAL);
+        assert_eq!(published[0].flags & emigrate, emigrate);
+        assert_eq!(published[1].flags & immigrate, immigrate);
         assert_eq!(balance.checks(), 1);
     }
 
@@ -1389,6 +1652,7 @@ mod tests {
             crate::SchedulerSlot::allocate(4),
             4,
             true,
+            false,
             false,
             test_progress(),
         );

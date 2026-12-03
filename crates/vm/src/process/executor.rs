@@ -8,11 +8,6 @@ pub(crate) fn bump_fcalls(fcalls: &mut i32, reds: i32) {
     *fcalls = fcalls.saturating_sub(reds.max(0)).max(0);
 }
 
-#[inline]
-pub(super) fn trace_boot_enabled() -> bool {
-    crate::calls::trace_boot_enabled()
-}
-
 #[cfg(feature = "pf-mem-counters")]
 static PF_MONITOR_DOWN: AtomicU64 = AtomicU64::new(0);
 

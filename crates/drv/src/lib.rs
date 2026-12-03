@@ -7,6 +7,7 @@
 //!
 //! The final executable must link this crate, call [`ensure_exports`], and export
 //! its symbols (`-Wl,-export_dynamic` on macOS, `-rdynamic` on Linux).
+// Port of erts/emulator/beam/io.c, OTP-29.1.1.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #[cfg(test)]
 use arinsal_term_test_symbols as _;
@@ -36,6 +37,7 @@ mod linebuf;
 mod native;
 pub mod port_task;
 pub mod ports;
+mod ram_file_drv;
 pub mod sched_stat;
 mod select;
 mod task;
@@ -486,6 +488,28 @@ impl Driver {
         })
     }
 
+    /// `ram_file_driver_entry` from erts/emulator/drivers/common/ram_file_drv.c.
+    pub fn ram_file_entry() -> Arc<Self> {
+        static ENTRY: OnceLock<Arc<Driver>> = OnceLock::new();
+        Arc::clone(ENTRY.get_or_init(|| {
+            Arc::new(Self {
+                links: io::ListCell::new(io::DriverLinks::default()),
+                name: b"ram_file_drv".as_slice().into(),
+                flags: 0,
+                callbacks: Callbacks {
+                    start: Some(ram_file_drv::raw::rfile_start),
+                    stop: Some(ram_file_drv::raw::rfile_stop),
+                    output: Some(ram_file_drv::raw::rfile_command),
+                    ..Callbacks::default()
+                },
+                handle: None,
+                lock: Some(Mutex::new(())),
+                entry_addr: 0,
+                native: None,
+            })
+        }))
+    }
+
     /// The entry's dynamic handle. Linked-in entries have no handle.
     pub fn handle(&self) -> Option<&Arc<io::DeHandle>> {
         self.handle.as_ref()
@@ -659,7 +683,14 @@ pub trait PortHost: Send + Sync {
     /// bytes as one flat list; a single binary part is not wrapped in a list). A part over
     /// `ERL_ONHEAP_BINARY_LIMIT` references its [`VecPart::binary`] (`driver_binary_inc_refc`;
     /// the driver frees its own reference) or is copied into a new Binary when it has none.
-    fn deliver_vec(&self, port: &DriverPort, header: &[u8], parts: &[VecPart<'_>], binary: bool);
+    fn deliver_vec(
+        &self,
+        port: &DriverPort,
+        header: &[u8],
+        parts: &[VecPart<'_>],
+        size: usize,
+        binary: bool,
+    );
     /// Port of io.c:5658 (driver_deliver_term): build the term of the specification `spec`
     /// (words read with [`termspec`]) and queue it as a message from the port to `to` (a
     /// pid word) or the connected process. `-1` for an invalid specification, `0` when the
@@ -683,8 +714,6 @@ pub trait PortHost: Send + Sync {
     fn read_port_timer(&self, handle: u64) -> i64;
     /// Trace `timeout` immediately before the driver callback runs.
     fn trace_timeout(&self, _port: &DriverPort) {}
-    /// Process-table data of the connected process (`ERTS_PORT_GET_CONNECTED`).
-    fn connected(&self, port: &DriverPort) -> u64;
     /// Port of io.c:5203 (set_busy_port): `ERTS_PTS_FLG_BUSY_PORT` changed.
     fn set_busy(&self, port: &DriverPort, on: bool);
     /// Port of erl_process.c:9413 (erts_resume_processes): resume the processes
@@ -736,6 +765,8 @@ const SFLG_CLOSING: u32 = 128;
 /// `ERTS_PORT_SFLG_HALT`: an orderly halt waits for this port's terminate_port (erl_process.c
 /// handle_reap_ports).
 const SFLG_HALT: u32 = 256;
+/// `ERTS_PORT_SFLG_SEND_CLOSED`: termination must acknowledge a close from the connected process.
+const SFLG_SEND_CLOSED: u32 = 512;
 
 /// `ERTS_PORT_SFLGS_DEAD`, using the driver's inverse STARTED bit for INITIALIZING.
 pub const SFLGS_DEAD: u32 = SFLG_STARTED | SFLG_FREE;
@@ -751,13 +782,18 @@ pub struct DriverPort {
     drv_data: AtomicUsize,
     control_flags: AtomicI32,
     state: AtomicU32,
+    /// Process-table data of the connected process (`prt->connected`).
+    connected: AtomicU64,
     /// Caller during a callback (`prt->caller`): the pid data with [`CALLER_SET`], else zero.
     caller: AtomicU64,
+    /// Byte counters observed by `port_info` while the port is locked.
+    bytes_in: AtomicU64,
+    bytes_out: AtomicU64,
     lock: Option<Box<Mutex<()>>>,
     /// `prt->xports`: newly created ports locked by the current callback.
     xports: ports::raw::XPorts,
-    /// `open_port` name (`prt->name`), set by [`DriverPort::start`].
-    name: Mutex<Option<Box<str>>>,
+    /// `open_port` name (`prt->name`), initialized by `create_port`.
+    name: Box<str>,
     /// `prt->reds`: reductions used by the running task (`erl_drv_consume_timeslice`).
     reds: AtomicI32,
     /// `prt->common.timer`.
@@ -789,8 +825,6 @@ pub struct DriverPort {
     run_queue: ports::PortRunQueue,
     /// The port record this state is embedded in.
     me: WeakPortRef,
-    /// Registry slot plus one ([`DriverPort::handle`]).
-    slot: AtomicUsize,
 }
 
 /// `ErtsPrtSD`, allocated only when a port-specific value is first set.
@@ -869,10 +903,6 @@ impl WeakPortRef {
     pub fn strong_count(&self) -> usize {
         self.0.strong_count()
     }
-
-    fn same_port(&self, other: &Self) -> bool {
-        std::ptr::eq(self.0.as_ptr().cast::<()>(), other.0.as_ptr().cast::<()>())
-    }
 }
 
 /// The parts of a [`DriverPort`] most ports never use.
@@ -906,69 +936,15 @@ impl DriverPort {
 /// Set in `DriverPort::caller` while a callback has a caller (pid data 0 is a valid pid).
 const CALLER_SET: u64 = 1 << 63;
 
-/// The ports a driver can name by handle: `ErlDrvPort` is the table index of the port plus one
-/// (`erts_drvport2port` takes the port table index), so a lookup is one array access.
-#[derive(Default)]
-struct PortSlab {
-    entries: Vec<Option<WeakPortRef>>,
-    free: Vec<usize>,
-}
-
-impl PortSlab {
-    fn insert(&mut self, port: WeakPortRef) -> usize {
-        match self.free.pop() {
-            Some(slot) => {
-                self.entries[slot] = Some(port);
-                slot
-            }
-            None => {
-                self.entries.push(Some(port));
-                self.entries.len() - 1
-            }
-        }
-    }
-
-    fn remove(&mut self, slot: usize, port: &WeakPortRef) {
-        if let Some(entry) = self.entries.get_mut(slot)
-            && entry.as_ref().is_some_and(|e| e.same_port(port))
-        {
-            *entry = None;
-            self.free.push(slot);
-        }
-    }
-}
-
-fn registry() -> &'static Mutex<PortSlab> {
-    static PORTS: OnceLock<Mutex<PortSlab>> = OnceLock::new();
-    PORTS.get_or_init(|| Mutex::new(PortSlab::default()))
-}
-
 /// Live port for a driver-side handle (`erts_drvport2port`).
 pub(crate) fn port_of(handle: DrvPortPtr) -> Option<PortRef> {
-    let slot = (handle as usize).checked_sub(1)?;
-    let port = registry().lock().entries.get(slot)?.as_ref()?.upgrade()?;
-    // Port of erts/emulator/beam/erl_port.h (erts_thr_drvport2port), OTP-29.1.1: a terminated
-    // port is an invalid driver port, never another port that reused the table index.
-    port.is_valid().then_some(port)
-}
-
-/// Live port by its id (`erts_port_lookup_raw`).
-pub(crate) fn port_by_id(id: arinsal_term::Term) -> Option<PortRef> {
-    registry()
-        .lock()
-        .entries
-        .iter()
-        .filter_map(|entry| entry.as_ref()?.upgrade())
-        .find(|port| port.id == id && port.is_valid())
-}
-
-impl Drop for DriverPort {
-    /// Port of erts/emulator/beam/erl_port_task.c (erts_port_free via the refc reaching zero),
-    /// OTP-29.1.1: the port table slot is released only when the last reference (an async job,
-    /// the port data lock) is gone, so a stale `ErlDrvPort` never names a newer port.
-    fn drop(&mut self) {
-        registry().lock().remove(self.slot(), &self.me);
+    // erl_port.h (ERTS_ErlDrvPort2Port): the calling driver holds the port or a PDL
+    // while it uses this handle. -1 is ERTS_INVALID_ERL_DRV_PORT.
+    if handle as isize == -1 {
+        return None;
     }
+    let port = mem::deref::<DriverPort>(handle.cast())?;
+    port.is_valid().then(|| port.arc())
 }
 
 impl DriverPort {
@@ -977,11 +953,12 @@ impl DriverPort {
     pub fn new(
         driver: Arc<Driver>,
         id: arinsal_term::Term,
+        name: Box<str>,
+        connected: u64,
         host: Box<dyn PortHost>,
         me: WeakPortRef,
     ) -> Self {
         let lock = driver.lock.is_none().then(Box::<Mutex<()>>::default);
-        let slot = registry().lock().insert(me.clone());
         DriverPort {
             driver,
             id,
@@ -989,10 +966,13 @@ impl DriverPort {
             drv_data: AtomicUsize::new(0),
             control_flags: AtomicI32::new(0),
             state: AtomicU32::new(0),
+            connected: AtomicU64::new(connected),
             caller: AtomicU64::new(0),
+            bytes_in: AtomicU64::new(0),
+            bytes_out: AtomicU64::new(0),
             lock,
             xports: ports::raw::XPorts::default(),
-            name: Mutex::new(None),
+            name,
             reds: AtomicI32::new(0),
             timer: AtomicU64::new(timer::PTMR_NONE),
             timeout_task: port_task::TimeoutTaskHandle::default(),
@@ -1008,7 +988,6 @@ impl DriverPort {
             psd: OnceLock::new(),
             run_queue: ports::PortRunQueue::default(),
             me,
-            slot: AtomicUsize::new(slot + 1),
         }
     }
 
@@ -1023,14 +1002,56 @@ impl DriverPort {
         self.me.clone()
     }
 
-    /// The `open_port` name (`prt->name`), empty before `start`.
-    pub(crate) fn command_name(&self) -> String {
-        self.name.lock().as_deref().unwrap_or_default().to_owned()
+    /// The `open_port` name (`prt->name`).
+    pub fn command_name(&self) -> &str {
+        &self.name
+    }
+
+    /// Port of erl_port.h (ERTS_PORT_GET_CONNECTED), OTP-29.1.1.
+    pub fn connected(&self) -> u64 {
+        self.connected.load(Ordering::Relaxed)
+    }
+
+    /// Port of erl_port.h (ERTS_PORT_SET_CONNECTED), OTP-29.1.1.
+    pub fn set_connected(&self, connected: u64) {
+        self.connected.store(connected, Ordering::Release);
     }
 
     /// `prt->common.id`.
     pub fn id(&self) -> arinsal_term::Term {
         self.id
+    }
+
+    /// Account driver output to the connected process while holding the port lock.
+    // Port of erts/emulator/beam/io.c (driver_output2, driver_outputv), OTP-29.1.1.
+    fn add_bytes_in(&self, count: usize) {
+        let total = self.bytes_in.load(Ordering::Relaxed);
+        self.bytes_in
+            .store(total.wrapping_add(count as u64), Ordering::Relaxed);
+    }
+
+    /// Account command data sent to the driver while holding the port lock.
+    // Port of erts/emulator/beam/io.c (call_driver_output, call_driver_outputv), OTP-29.1.1.
+    fn add_bytes_out(&self, count: usize) {
+        let total = self.bytes_out.load(Ordering::Relaxed);
+        self.bytes_out
+            .store(total.wrapping_add(count as u64), Ordering::Relaxed);
+    }
+
+    /// `prt->bytes_in` as read by `port_info` under the port lock.
+    pub fn bytes_in(&self) -> u64 {
+        self.bytes_in.load(Ordering::Relaxed)
+    }
+
+    /// `prt->bytes_out` as read by `port_info` under the port lock.
+    pub fn bytes_out(&self) -> u64 {
+        self.bytes_out.load(Ordering::Relaxed)
+    }
+
+    /// Consume the pending close acknowledgement before termination removes the port.
+    // Port of erts/emulator/beam/io.c (terminate_port), OTP-29.1.1.
+    pub fn take_send_closed(&self) -> bool {
+        self.state.fetch_and(!SFLG_SEND_CLOSED, Ordering::Relaxed) & SFLG_SEND_CLOSED != 0
     }
 
     /// `internal_port_number(prt->common.id)`, as `#Port<0.N>` prints it.
@@ -1074,9 +1095,9 @@ impl DriverPort {
         self.control_flags.load(Ordering::Acquire)
     }
 
-    /// `ErlDrvPort`: the registry slot plus one, zero before the port is registered.
+    /// Port of erl_port.h (ERTS_Port2ErlDrvPort), OTP-29.1.1.
     pub(crate) fn handle(&self) -> DrvPortPtr {
-        self.slot.load(Ordering::Acquire) as DrvPortPtr
+        std::ptr::from_ref(self).cast_mut().cast()
     }
 
     /// Not yet terminated (`!ERTS_PORT_SFLGS_INVALID_DRIVER_LOOKUP`).
@@ -1084,12 +1105,7 @@ impl DriverPort {
         self.state.load(Ordering::Acquire) & SFLG_FREE == 0
     }
 
-    fn slot(&self) -> usize {
-        self.slot.load(Ordering::Acquire).wrapping_sub(1)
-    }
-
-    /// `prt->drv_data`, read by the driver's callback under the port lock.
-    pub fn data(&self) -> DrvData {
+    fn data(&self) -> DrvData {
         self.drv_data.load(Ordering::Acquire) as DrvData
     }
 
@@ -1151,10 +1167,9 @@ impl DriverPort {
         (self.state.load(Ordering::Acquire) ^ SFLG_STARTED) & invalid_state == 0
     }
 
-    /// Port of io.c:542 (erts_open_driver, the `start` call under the port lock). `command` is the
-    /// whole `open_port` name; `caller` the raw pid term of the opening process.
-    pub fn start(&self, command: &str, caller: u64) -> Result<(), StartError> {
-        *self.name.lock() = Some(command.into());
+    /// Port of io.c:542 (erts_open_driver, the `start` call under the port lock).
+    pub fn start(&self, caller: u64) -> Result<(), StartError> {
+        let command = self.command_name();
         let c_command = CString::new(command).map_err(|_| StartError::Badarg)?;
         self.state.fetch_or(SFLG_STARTED, Ordering::AcqRel);
         if let Some(native) = &self.driver.native {
@@ -1216,6 +1231,7 @@ impl DriverPort {
         if !self.accepts_signals() {
             return false;
         }
+        let size = data.len();
         self.set_caller(caller);
         if let Some(native) = &self.driver.native {
             native.output_owned(self, data);
@@ -1225,6 +1241,7 @@ impl DriverPort {
             unsafe { output(self.data(), buf.as_mut_ptr().cast(), buf.len()) };
         }
         self.clear_caller();
+        self.add_bytes_out(size);
         true
     }
 
@@ -1235,6 +1252,7 @@ impl DriverPort {
         if !self.accepts_signals() {
             return false;
         }
+        let size = pieces.iter().map(|piece| piece.bytes().len()).sum();
         self.set_caller(caller);
         if let Some(native) = &self.driver.native {
             native.outputv_owned(self, pieces);
@@ -1242,6 +1260,7 @@ impl DriverPort {
             self.call_outputv(outputv, &pieces);
         }
         self.clear_caller();
+        self.add_bytes_out(size);
         true
     }
 
@@ -1514,6 +1533,7 @@ impl DriverPort {
             // io.c:6394: a closing port delivers nothing.
             return 0;
         }
+        self.add_bytes_in(header.len() + data.map_or(0, <[u8]>::len));
         let binary = state & SFLG_BINARY_IO != 0;
         if state & SFLG_LINEBUF_IO != 0 {
             // Port of io.c:3460 (deliver_linebuf_message).

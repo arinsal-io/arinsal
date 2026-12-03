@@ -227,12 +227,6 @@ pub(crate) fn mfa_names(mfa: &arinsal_term::ErtsCodeMfa) -> (&'static str, &'sta
     (text(mfa.module), text(mfa.function), mfa.arity)
 }
 
-/// `erts_codemfa_to_code(mfa)`: the first instruction of the function.
-// Port of erts/emulator/beam/code_ix.h (erts_codemfa_to_code), OTP-29.1.1.
-pub(crate) fn erts_codemfa_to_code(mfa: &arinsal_term::ErtsCodeMfa) -> usize {
-    std::ptr::from_ref(mfa) as usize + std::mem::size_of::<arinsal_term::ErtsCodeMfa>()
-}
-
 /// erts_schedule schedule-in: the process resumes at `c_p->i` with `c_p->arity` live
 /// registers; the generated process_main does the `jmp c_p->i`.
 // Port of erts/emulator/beam/jit/x86/process_main.cpp:265-312 (schedule_next after

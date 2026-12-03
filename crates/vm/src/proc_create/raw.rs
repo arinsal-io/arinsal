@@ -150,6 +150,18 @@ pub(crate) fn erts_psd_set<T>(
     }
 }
 
+/// Replace the queue set stored in `ERTS_PSD_DELAYED_GC_TASK_QS`.
+// Port of erts/emulator/beam/erl_process.h (`ERTS_PROC_SET_DELAYED_GC_TASK_QS`), OTP-29.1.1.
+pub(crate) fn erts_psd_set_delayed_gc_task_qs(
+    process_psd: &mut AtomicPtr<ErtsPSD>,
+    value: Option<arinsal_sched::SysTaskQsRef>,
+) -> Option<arinsal_sched::SysTaskQsRef> {
+    let new = value.map_or(std::ptr::null_mut(), |qs| qs.into_raw().cast());
+    let old = erts_psd_set_ptr(process_psd, ERTS_PSD_DELAYED_GC_TASK_QS, new);
+    // SAFETY: this slot holds only queue sets installed by this function.
+    (!old.is_null()).then(|| unsafe { arinsal_sched::SysTaskQsRef::from_raw(old.cast()) })
+}
+
 /// Replace the counted `DistEntry *` stored in `ERTS_PSD_DIST_ENTRY`.
 // Port of erts/emulator/beam/erl_process.h (`ERTS_PROC_SET_DIST_ENTRY`), OTP-29.1.1.
 pub(crate) fn erts_psd_set_dist_entry(
@@ -265,6 +277,14 @@ fn destroy_psd(process_psd: &mut AtomicPtr<ErtsPSD>) {
             unsafe { drop(Box::from_raw(data.cast::<T>())) };
         }
     }
+    unsafe fn drop_sys_task_qs_slot(psd: *mut ErtsPSD, ix: usize) {
+        // SAFETY: caller owns the unique PSD pointer and each slot is cleared exactly once.
+        let data = unsafe { std::mem::replace((*psd).data[ix].get_mut(), std::ptr::null_mut()) };
+        if !data.is_null() {
+            // SAFETY: ERTS_PSD_DELAYED_GC_TASK_QS holds a queue set from its setter.
+            drop(unsafe { arinsal_sched::SysTaskQsRef::from_raw(data.cast()) });
+        }
+    }
     unsafe fn drop_dist_entry_slot(psd: *mut ErtsPSD, ix: usize) {
         // SAFETY: caller owns the unique PSD pointer and each slot is cleared exactly once.
         let data = unsafe { std::mem::replace((*psd).data[ix].get_mut(), std::ptr::null_mut()) };
@@ -281,7 +301,7 @@ fn destroy_psd(process_psd: &mut AtomicPtr<ErtsPSD>) {
         drop_slot::<Vec<crate::trace_bp::ProcBpTrace>>(psd, ERTS_PSD_CALL_TIME_BP);
         drop_slot::<Vec<crate::trace_bp::ProcBpTrace>>(psd, ERTS_PSD_CALL_MEMORY_BP);
         crate::erl_nfunc_sched::erts_destroy_nfunc(process_psd);
-        drop_slot::<crate::signals::SysTaskQueues>(psd, ERTS_PSD_DELAYED_GC_TASK_QS);
+        drop_sys_task_qs_slot(psd, ERTS_PSD_DELAYED_GC_TASK_QS);
         drop_dist_entry_slot(psd, ERTS_PSD_DIST_ENTRY);
         drop_slot::<crate::receive::PrioQInfo>(psd, ERTS_PSD_PRIO_Q_INFO);
         // `if (psd->data[ERTS_PSD_SYSMON_MSGQ_LEN_LOW]) erts_clear_all_msgq_low_sessions(p)`.
@@ -342,7 +362,7 @@ unsafe fn delete_process(p: *mut Process) {
         (*p).heap.abi.exc.fvalue = Term::NIL.tagged_word();
         (*p).heap.abi.seq_trace_token = Term::NIL;
         (*p).persistent_get_all = None;
-        (*p).dirty_sys_tasks = Vec::new();
+        (*p).dirty_sys_tasks = Default::default();
         (*p).parent_external = None;
         (*p).timer_pause = None;
         unblock_release_literal_area((*p).runtime, block_rla_ref);
@@ -424,13 +444,12 @@ pub(crate) fn initialize_spawned<'a>(
         std::ptr::addr_of_mut!((*process).lt_monitors).write(lt_monitors);
         std::ptr::addr_of_mut!((*process).next).write(None);
         std::ptr::addr_of_mut!((*process).persistent_get_all).write(None);
-        std::ptr::addr_of_mut!((*process).dirty_sys_tasks).write(Vec::new());
+        std::ptr::addr_of_mut!((*process).dirty_sys_tasks).write(Default::default());
         std::ptr::addr_of_mut!((*process).parent_external).write(None);
         std::ptr::addr_of_mut!((*process).timer_pause).write(None);
         std::ptr::addr_of_mut!((*process).parent).write(None);
         std::ptr::addr_of_mut!((*process).apply_inline).write(apply_inline);
         std::ptr::addr_of_mut!((*process).apply_inline_len).write(0);
-        std::ptr::addr_of_mut!((*process).native_continuation_resume).write(false);
         std::ptr::addr_of_mut!((*process).native_arity_set).write(false);
 
         #[cfg(feature = "pf-mem-counters")]
@@ -552,7 +571,7 @@ pub(crate) fn process_flags_mut<'a>(c_p: &'a mut crate::process::CP<'_>) -> &'a 
 // OTP-29.1.1.
 pub(crate) fn dirty_sys_tasks<'a>(
     c_p: &'a mut crate::process::CP<'_>,
-) -> &'a mut Vec<crate::signals::Pending> {
+) -> &'a mut arinsal_sched::DirtySysTasks {
     // SAFETY: MAIN covers the tasks, and the exclusive CP borrow prevents another projection.
     unsafe { &mut (*c_p.as_ptr()).dirty_sys_tasks }
 }
@@ -589,13 +608,15 @@ pub(crate) fn runtime(c_p: &crate::process::CP<'_>) -> &'static crate::process::
 
 /// Scan the active literal area for the dirty system task under MAIN.
 // Port of erts/emulator/beam/erl_process.c:11144-11170 (erts_execute_dirty_system_task), OTP-29.1.1.
-pub(crate) fn check_dirty_literal_area(c_p: &mut crate::process::CP<'_>, area_id: u64) -> bool {
-    let Some(area) = runtime(c_p).persistent_terms.retired_area(area_id) else {
-        return false;
-    };
+pub(crate) fn check_dirty_literal_area(c_p: &mut crate::process::CP<'_>) -> Option<bool> {
+    // `la = ERTS_COPY_LITERAL_AREA(); if (!la) cla_res = am_ok;`.
+    let store = &runtime(c_p).persistent_terms;
+    let area = store
+        .collector_area()
+        .and_then(|id| store.retired_area(id))?;
     let process = c_p.as_ptr();
     // SAFETY: MAIN covers the heap, dictionary and trapped literal result.
-    unsafe {
+    Some(unsafe {
         crate::natives::sys::check_copy_literal_area_gc_need(
             &mut (*process).heap,
             (*process).dictionary.as_ref(),
@@ -606,7 +627,7 @@ pub(crate) fn check_dirty_literal_area(c_p: &mut crate::process::CP<'_>, area_id
             &area,
         )
         .0
-    }
+    })
 }
 
 /// The probe of the running process, for access to its `common.tracee` list.
@@ -922,7 +943,17 @@ pub(crate) fn continue_exit_process(
             timer_yield_state: None,
             free_table: None,
             phase: ExitPhase::Timers,
+            dep: None,
+            links: LinkTree::default().drain(),
+            monitors: MonitorTree::default().drain(),
+            lt_monitors: TargetMonitorList::default().drain(),
             pend_spawn_monitors: Default::default(),
+            dist_links: Default::default(),
+            dist_monitors: Default::default(),
+            dist_links_walk: None,
+            dist_monitors_walk: None,
+            dist_state: arinsal_term::Term::NIL,
+            dist_yield: false,
         }),
     };
     state.reason = reason;
@@ -990,8 +1021,55 @@ unsafe fn continue_exit(
             if !done {
                 return false;
             }
-            state.pend_spawn_monitors =
-                (*c_p).exit_stage3(ctx, state.reason, &mut state.block_rla_ref);
+            state.phase = ExitPhase::CleanSysTasks;
+        }
+        // erl_process.c:14374 (ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS) and 14406
+        // (ERTS_CONTINUE_EXIT_FREE).
+        if state.phase == ExitPhase::CleanSysTasks {
+            let mut reds = (*c_p).heap.abi.fcalls.max(0);
+            let initial = reds;
+            let done =
+                (*c_p).exit_clean_sys_tasks(ctx, state.reason, &mut state.block_rla_ref, &mut reds);
+            bump_fcalls(&mut (*c_p).heap.abi.fcalls, initial - reds);
+            if !done {
+                return false;
+            }
+            (*c_p).exit_free(ctx, state);
+            state.phase = ExitPhase::CleanSysTasksAfter;
+        }
+        // erl_process.c:14480 (ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS_AFTER).
+        if state.phase == ExitPhase::CleanSysTasksAfter {
+            let mut reds = (*c_p).heap.abi.fcalls.max(0);
+            let initial = reds;
+            let done = (*c_p).exit_clean_sys_tasks_after(ctx, &mut reds);
+            if done {
+                (*c_p).exit_net_exits_and_fetch(
+                    ctx,
+                    state.reason,
+                    state.dep.take(),
+                    &mut state.dist_state,
+                );
+                state.phase = ExitPhase::Links;
+            }
+            bump_fcalls(&mut (*c_p).heap.abi.fcalls, initial - reds);
+            if !done || reds <= 0 {
+                return false;
+            }
+        }
+        // erl_process.c:14540-14587 (ERTS_CONTINUE_EXIT_LINKS, _MONITORS, _LT_MONITORS): each
+        // tree or list is deleted a reductions budget at a time, its drain kept as the
+        // yield state.
+        if matches!(
+            state.phase,
+            ExitPhase::Links | ExitPhase::Monitors | ExitPhase::LtMonitors
+        ) {
+            let mut reds = (*c_p).heap.abi.fcalls.max(0);
+            let initial = reds;
+            let done = (*c_p).exit_links_and_monitors(ctx, state, &mut reds);
+            bump_fcalls(&mut (*c_p).heap.abi.fcalls, initial - reds);
+            if !done {
+                return false;
+            }
             state.phase = ExitPhase::HandleProcSig;
         }
         // erl_process.c:14589 (ERTS_CONTINUE_EXIT_HANDLE_PROC_SIG).
@@ -1003,7 +1081,16 @@ unsafe fn continue_exit(
                 return false;
             }
             bump_fcalls(&mut (*c_p).heap.abi.fcalls, reds);
-            state.phase = ExitPhase::DistPendSpawnMonitors;
+            state.phase = ExitPhase::DistSend;
+        }
+        // erl_process.c:14600-14672 (ERTS_CONTINUE_EXIT_DIST_SEND, _DIST_LINKS,
+        // _DIST_MONITORS).
+        if matches!(
+            state.phase,
+            ExitPhase::DistSend | ExitPhase::DistLinks | ExitPhase::DistMonitors
+        ) && !(*c_p).exit_dist_phases(ctx, state)
+        {
+            return false;
         }
         // erl_process.c:14674-14697 (ERTS_CONTINUE_EXIT_DIST_PEND_SPAWN_MONITORS).
         if !state.pend_spawn_monitors.is_empty()

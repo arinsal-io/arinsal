@@ -4,14 +4,19 @@
 
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
-use arinsal_ets::match_spec::{MatchDialect, match_spec_test};
+use arinsal_ets::EtsError;
+use arinsal_ets::match_spec::{MatchDialect, MatchProgram, match_spec_test};
 use arinsal_term::{VecHeap, from_owned, to_owned};
 
 const SPECS: &str = r#"
 -module(ms_error_fixture).
--export([specs/0]).
+-export([specs/0, compiled/1]).
+
+compiled(Spec) ->
+  ets:is_compiled_ms(ets:match_spec_compile(Spec)).
 
 specs() ->
+  Filler = lists:duplicate(5, {[no_match], [], [true]}),
   [
    %% valid
    [{{'$1','$2'},[{'>','$1',0}],['$_']}],
@@ -87,12 +92,19 @@ specs() ->
    [{{'$1'},[],[{silent,true}]}], [{{'$1'},[],[{silent}]}],
    [{{'$1'},[],[{get_tcw}]}], [{{'$1'},[{get_tcw}],[true]}], [{{'$1'},[],[{set_tcw,1}]}],
    [{{'$1'},[{set_tcw,1}],[true]}], [{{'$1'},[],[{set_tcw}]}],
+   [{{'$1'},[],[{set_tcw_fake,1}]}], [{{'$1'},[{set_tcw_fake,1}],[true]}],
+   [{{'$1'},[],[{set_tcw_fake}]}],
    %% trace heads
    [{['$1','$2'],[],['$1']}], [{['$1'|'_'],[],['$1']}], [{['$1'|'$2'],[],['$1']}],
    [{['$1','$2'|x],[],['$1']}], [{[],[],[true]}], [{'_',[],[true]}], [{'$1',[],['$1']}],
    [{{'$1'},[],[true]}], [{[a|b],[],[true]}], [{#{a=>1},[],[true]}], [{[a,b],[{foo}],[true]}],
    [{[a,b],[],[{message,'$1'}]}], [{[a,b],[],[{message,true}]}],
-   [{[a,b],[],[]}], [{[a,b],[],bad}], [{[a,b],bad,[]}]
+   [{[a,b],[],[]}], [{[a,b],[],bad}], [{[a,b],bad,[]}],
+   %% stack and allocated clause buffers, and errors discovered by the shape walk
+   Filler, Filler ++ [{[a|'_'],[],[{message,matched}]}],
+   Filler ++ [bad], Filler ++ [{[a|b],[],[true]}],
+   [{{'$1'},[{foo}],[{bar}]},bad],
+   [{{'$1'},[{foo}],[{bar}]}|bad]
   ].
 "#;
 
@@ -122,7 +134,6 @@ fn canon(term: &OwnedTerm) -> OwnedTerm {
 }
 
 fn run_arinsal(against: &OwnedTerm, spec: &OwnedTerm, dialect: MatchDialect) -> OwnedTerm {
-    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let mut heap = VecHeap::new();
     let against = from_owned(against, &mut heap).unwrap();
     let spec = from_owned(spec, &mut heap).unwrap();
@@ -142,12 +153,33 @@ fn match_spec_test_errors_vs_erl() {
     let CallResult::Ok(specs) = erl.call("ms_error_fixture", "specs", &[]) else {
         panic!("specs/0 failed")
     };
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let specs = list_of(&specs);
     assert!(specs.len() > 120, "fixture has {} specs", specs.len());
     let table_against = OwnedTerm::Tuple(vec![OwnedTerm::atom("a"), OwnedTerm::Int(1)]);
     let trace_against = OwnedTerm::list(vec![OwnedTerm::atom("a"), OwnedTerm::Int(1)]);
     let mut errors = 0;
     for (index, spec) in specs.iter().enumerate() {
+        let expected = match erl.call("ms_error_fixture", "compiled", std::slice::from_ref(spec)) {
+            CallResult::Ok(result) => {
+                similar_asserts::assert_eq!(result, OwnedTerm::atom("true"));
+                Ok(())
+            }
+            CallResult::Exception { class, reason, .. }
+                if class == "error" && reason == OwnedTerm::atom("badarg") =>
+            {
+                Err(EtsError::BadArg)
+            }
+            other => panic!("OTP match_spec_compile failed for spec {index} {spec:?}: {other:?}"),
+        };
+        let mut heap = VecHeap::new();
+        let term = from_owned(spec, &mut heap).unwrap();
+        similar_asserts::assert_eq!(
+            MatchProgram::compile(term).map(|_| ()),
+            expected,
+            "compile spec {index}: {spec:?}"
+        );
+
         for (dialect, name, against) in [
             (MatchDialect::Table, "table", &table_against),
             (MatchDialect::Trace, "trace", &trace_against),

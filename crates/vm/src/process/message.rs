@@ -8,52 +8,37 @@ pub(super) use raw::exit_signal_data;
 pub(crate) use raw::nif_select_signal_data;
 pub(super) use raw::schedule_msgq_off_heap;
 
-/// The message type of the signal queues. A message itself has no value: it is `data`,
+/// The message type of the signal queues. A message has no value: it is `data`,
 /// `ERL_MESSAGE_TERM` and `ERL_MESSAGE_TOKEN`, the words 1-3 of its node
-/// (`OwnedSignal::message_words`), built there after `erts_alloc_message`. A value of this
-/// type is a term a signal carries as its data: the message of a prepared signal, which
-/// converts into a message in the signal's own node (`ERTS_MSG_COMBINED_HFRAG`), or a term a
-/// system task or RPC argument copied into a heap of its own (`heap`, freed with it).
-pub struct Message {
-    term: Term,
-    heap: Option<arinsal_term::message::NodeFragment>,
+/// (`OwnedSignal::message_words`), built there after `erts_alloc_message`; a signal keeps its
+/// data in its own specific structure.
+pub enum Message {}
+
+/// `copy_struct` of `terms` into one heap of their own, as a system task (`st->heap`,
+/// `st->off_heap`) or `ErtsProcessFlag3Args` (`pf3a->heap`, `pf3a->oh`) keeps the terms it
+/// carries; `None` when every term is immediate or literal-free of words.
+// Port of erts/emulator/beam/erl_process.c (request_system_task, erts_schedule_cla_gc) and
+// bif.c (erts_internal_process_flag_3), OTP-29.1.1.
+pub(crate) fn copy_struct_own_heap<const N: usize>(
+    mut terms: [Term; N],
+) -> ([Term; N], Option<arinsal_term::message::NodeFragment>) {
+    let sizes = terms.map(size_object);
+    let words = sizes.iter().sum();
+    if words == 0 {
+        return (terms, None);
+    }
+    let mut heap = arinsal_term::message::NodeFragment::new_message_buffer(words);
+    let mut hp = heap.fragment_mut();
+    for (term, sz) in terms.iter_mut().zip(sizes) {
+        *term = arinsal_term::copy_struct(*term, &mut hp, sz).expect("a heap sized for the terms");
+    }
+    (terms, Some(heap))
 }
 
 /// The one word of [`MessageWords::data`].
 pub(super) use arinsal_term::message::{MessageData, MessageWords};
 
 impl Message {
-    /// `data`, `m[0]` and `m[1]` for the node of a prepared signal being converted into a
-    /// message: `ERTS_MSG_COMBINED_HFRAG`, the term built in the signal's inline fragment.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (convert_prepared_sig_to_msg_attached),
-    // OTP-29.1.1.
-    pub(crate) fn take_prepared_words(&mut self) -> MessageWords {
-        debug_assert!(self.heap.is_none());
-        MessageWords {
-            data: Some(MessageData::combined()),
-            term: std::mem::replace(&mut self.term, Term::NON_VALUE),
-            token: Term::atom(arinsal_term::atoms::UNDEFINED),
-        }
-    }
-
-    /// A term copied into a heap fragment of its own, as a system task or an RPC argument
-    /// keeps the terms it carries (`copy_struct` into `st->heap`).
-    // Port of erts/emulator/beam/erl_process.c (erts_internal_request_system_task_3/4) and
-    // bif.c (process_flag_3), OTP-29.1.1.
-    pub(crate) fn copy_term(term: Term) -> Self {
-        let words = size_object(term);
-        if words == 0 {
-            return Self { term, heap: None };
-        }
-        let mut heap = arinsal_term::message::NodeFragment::new_message_buffer(words);
-        let term = arinsal_term::copy_struct(term, &mut heap.fragment_mut(), words)
-            .expect("a heap fragment sized for the term");
-        Self {
-            term,
-            heap: Some(heap),
-        }
-    }
-
     /// Build a scheduler-safe message from a self-contained term snapshot.
     pub(crate) fn from_owned(term: &arinsal_etf::OwnedTerm) -> Result<MessageNode, VmError> {
         let mut heap = ProcessHeap::with_words(4096);
@@ -164,10 +149,7 @@ impl Message {
         let from = Term::atom(arinsal_term::atoms::SYSTEM);
         // prepare_select_msg reserves two extra words for ErtsNifSelectSignalData.
         let mut node = match fd {
-            Some(_) => arinsal_sched::plain_event_node_with_fragment(
-                Payload::Signal(Signal::NifSelect),
-                words + 2,
-            ),
+            Some(_) => arinsal_sched::plain_event_node_with_fragment(Signal::NifSelect, words + 2),
             None => arinsal_sched::erts_alloc_message(words + 2),
         };
         node.set_from(from);
@@ -182,13 +164,6 @@ impl Message {
             node.message_words_mut().term = term;
         }
         Some(node)
-    }
-
-    /// The message of a prepared signal: `ERL_MESSAGE_TERM(mp) = msg`, built in the signal's
-    /// inline fragment.
-    // Port of erl_proc_sig_queue.c (convert_prepared_sig_to_msg), OTP-29.1.1.
-    pub(crate) fn combined_message(term: Term) -> Self {
-        Self { term, heap: None }
     }
 
     /// `send_gen_exit_signal`: one combined block with the token, `from`, the reference (a
@@ -573,70 +548,6 @@ impl Message {
             None => arinsal_sched::erts_alloc_message_term(term),
         }
     }
-
-    /// The `{Area, How, Target}` request of a literal-area copy, in a heap fragment that the
-    /// handler extends with its reply.
-    // Port of erts/emulator/beam/beam_bif_load.c:1750-1787 (`erts_proc_sig_send_cla_request`), OTP-29.1.1.
-    pub(crate) fn literal_copy_request(
-        area: Term,
-        how: arinsal_sched::LiteralCopyHow,
-        target: Pid,
-    ) -> Result<Self, VmError> {
-        let target = target
-            .to_term()
-            .ok_or_else(|| VmError::Unsupported("invalid literal-copy target pid".into()))?;
-        let mut heap = arinsal_term::message::MessageHeapBlock::with_words(
-            size_object(area).saturating_add(8),
-        );
-        let area = copy_term(area, &mut heap)
-            .map_err(|error| VmError::Unsupported(format!("literal-copy area: {error:?}")))?;
-        let request = TermBuilder::new(&mut heap)
-            .tuple(&[
-                area,
-                Term::atom(match how {
-                    arinsal_sched::LiteralCopyHow::Init => arinsal_term::atoms::INIT,
-                    arinsal_sched::LiteralCopyHow::CheckGc => arinsal_term::atoms::CHECK_GC,
-                    arinsal_sched::LiteralCopyHow::NeedGc => arinsal_term::atoms::NEED_GC,
-                }),
-                target,
-            ])
-            .map_err(|error| VmError::Unsupported(format!("literal-copy request: {error:?}")))?;
-        Ok(Self {
-            term: request,
-            heap: Some(heap.into_fragment()),
-        })
-    }
-
-    /// Append the collector reply to its original request fragment, which becomes the
-    /// reply message's `data.heap_frag`.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:8083 (`send_cla_reply`), OTP-29.1.1.
-    pub(crate) fn literal_copy_reply(self, result: Term) -> MessageNode {
-        let mut fragment = self
-            .heap
-            .expect("a literal-copy signal retains its request heap fragment");
-        let reply = TermBuilder::new(&mut fragment.fragment_mut()).tuple3(
-            Term::atom(arinsal_term::atoms::COPY_LITERALS),
-            self.term,
-            result,
-        );
-        Self::from_message_buffer(reply, fragment)
-    }
-
-    /// The term of a signal handled by `process`, its heap kept with the process
-    /// (`erts_link_mbuf_to_proc`). The words are never copied onto the young heap: signals
-    /// are also handled while a dirty scheduler builds at `HEAP_TOP`.
-    // Port of erts/emulator/beam/erl_message.c:563 (erts_link_mbuf_to_proc), OTP-29.1.1.
-    pub(crate) fn decode_into(self, process: &mut Process) -> Result<Term, VmError> {
-        if let Some(heap_frag) = self.heap {
-            process.heap.link_message_buffer(heap_frag);
-        }
-        Ok(self.term)
-    }
-
-    /// The carried term, read in place.
-    pub(crate) fn term(&self) -> Term {
-        self.term
-    }
 }
 
 impl arinsal_sched::SignalMessage for Message {
@@ -645,7 +556,6 @@ impl arinsal_sched::SignalMessage for Message {
     type TraceSession = crate::TraceSessionPointer;
     type TraceSessionOwner = crate::TraceSessionRef;
     type MonitorHalf = crate::proc_create::ProcessMonitor;
-    type SysTask = crate::signals::Pending;
     // `p->state` is `NativeAbi.state` of the process prefix (PROCESS_STATE_OFFSET).
     const STATE_WORD_DELTA: Option<isize> =
         Some(arinsal_sched::state_word_delta::<crate::Process>());
@@ -686,10 +596,7 @@ impl arinsal_sched::SignalMessage for Message {
                 op => unreachable!("signal op {op} is not host-overlaid"),
             }
         };
-        match event.payload {
-            Payload::Signal(signal) => signal,
-            _ => unreachable!("a host-overlaid node holds a signal"),
-        }
+        event.payload
     }
 
     /// The monitor and demonitor signals are the monitor halves' own nodes, in the data both
@@ -736,7 +643,7 @@ impl arinsal_sched::SignalMessage for Message {
             {
                 ProcessMonitorData::half_signal(half)
             }
-            signal => arinsal_sched::plain_event_node(Payload::Signal(signal)),
+            signal => arinsal_sched::plain_event_node(signal),
         }
     }
 
@@ -745,7 +652,7 @@ impl arinsal_sched::SignalMessage for Message {
             return crate::monitor_link::queued_monitor_origin(signal.raw_header());
         }
         match &signal.payload {
-            Payload::Signal(Signal::Monitor { half }) => half.origin_id(),
+            Signal::Monitor { half } => half.origin_id(),
             _ => unreachable!("a held process monitor"),
         }
     }

@@ -229,7 +229,8 @@ pub(crate) struct DistState {
     pub(crate) pending_bytes: u64,
     pub(crate) busy_limit: u64,
     pub(crate) busy: bool,
-    pub(crate) suspended_senders: Vec<Pid>,
+    /// `dep->suspended`: the senders suspended on the busy entry.
+    pub(crate) suspended: arinsal_sched::ErtsProcList<crate::Process>,
     pub(crate) flags: u64,
 }
 
@@ -254,7 +255,7 @@ impl DistState {
             pending_bytes: 0,
             busy_limit: 1024 * 1024,
             busy: false,
-            suspended_senders: Vec::new(),
+            suspended: Default::default(),
             flags,
         }
     }

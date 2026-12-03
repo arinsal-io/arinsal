@@ -83,6 +83,8 @@ impl ErtsAlcType {
     pub const PROC_DICT: Self = Self::named("PROC_DICT");
     /// Short-lived emulator debugging data (`ERTS_ALC_T_DEBUG`).
     pub const DEBUG: Self = Self::named("DEBUG");
+    /// Run queue balance and comparison arrays (`ERTS_ALC_T_RUNQ_BLNS`).
+    pub const RUNQ_BLNS: Self = Self::named("RUNQ_BLNS");
     /// Heap fragments (`ERTS_ALC_T_HEAP_FRAG`).
     pub const HEAP_FRAG: Self = Self::named("HEAP_FRAG");
     /// Reference counted binaries (`ERTS_ALC_T_BINARY`).
@@ -149,6 +151,10 @@ impl ErtsAlcType {
     pub const LINK: Self = Self::named("LINK");
     /// Short-lived process signal data (`ERTS_ALC_T_SIG_DATA`).
     pub const SIG_DATA: Self = Self::named("SIG_DATA");
+    /// A process system task with its heap (`ERTS_ALC_T_PROC_SYS_TSK`).
+    pub const PROC_SYS_TSK: Self = Self::named("PROC_SYS_TSK");
+    /// A process's system task queue set (`ERTS_ALC_T_PROC_SYS_TSK_QS`).
+    pub const PROC_SYS_TSK_QS: Self = Self::named("PROC_SYS_TSK_QS");
     /// Port data heap headers and copied terms (`ERTS_ALC_T_PORT_DATA_HEAP`).
     pub const PORT_DATA_HEAP: Self = Self::named("PORT_DATA_HEAP");
     /// Atom hash buckets and index segments (`ERTS_ALC_T_ATOM_TABLE`).

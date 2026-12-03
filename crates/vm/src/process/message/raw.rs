@@ -3,7 +3,7 @@
 
 use super::MessageNode;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_fnf, erts_free};
-use arinsal_sched::{ErtsThrPrgrLaterOp, Payload, Pid, Scheduler, Signal};
+use arinsal_sched::{ErtsThrPrgrLaterOp, Pid, Scheduler, Signal};
 use arinsal_term::Term;
 use std::os::fd::RawFd;
 use std::ptr::NonNull;
@@ -14,7 +14,7 @@ impl super::Message {
         node: &mut MessageNode,
         result: impl FnOnce(bool) -> Option<Term>,
     ) -> (Term, Pid) {
-        debug_assert!(matches!(node.payload, Payload::Signal(Signal::SyncSuspend)));
+        debug_assert!(matches!(node.payload, Signal::SyncSuspend));
         // SAFETY: send_sync_suspend created this signal with an inline reply tuple and request
         // metadata, and the handler owns its node.
         let (message, requester) = unsafe { node.sync_suspend_reply(result) };
@@ -68,7 +68,7 @@ fn change_off_heap_msgq(data: *mut ()) {
 
 /// The term and descriptor from a prepared NIF select signal.
 pub(crate) fn nif_select_signal_data(node: &MessageNode) -> (Term, RawFd) {
-    debug_assert!(matches!(node.payload, Payload::Signal(Signal::NifSelect)));
+    debug_assert!(matches!(node.payload, Signal::NifSelect));
     // SAFETY: Message::nif_select_node writes the fragment tail before publishing
     // the signal. The queue keeps the node and its fragment intact.
     unsafe { node.nif_select_data() }

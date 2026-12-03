@@ -92,10 +92,10 @@ pub use process_lock::{
     ERTS_PROC_LOCK_MSGQ, ERTS_PROC_LOCK_STATUS, ERTS_PROC_LOCK_TRACE, ERTS_PROC_LOCKS_ALL,
     ErtsProcLocks, Pid2ProcError, erts_pid2proc, erts_pid2proc_opt,
 };
+pub(crate) mod proc_list;
 pub mod raw;
 pub(crate) mod run_queue;
 pub(crate) mod sched_data_key;
-pub(crate) mod scheduler_proc_list;
 pub(crate) mod sig_queue;
 pub use sig_queue::group_leader::{GroupLeaderRequest, GroupLeaderSender, erts_sig_group_leader};
 mod sys_task_qs;
@@ -136,7 +136,10 @@ pub use sig_queue::{
     SavedNMSignals, SigCont, SigContRef, SigContToken, SignalQueue, YieldAdjMsgQ,
     YieldAdjMsgQOwner,
 };
-pub use sys_task_qs::{ErtsProcSysTaskQs, HIGH_BIT, LOW_BIT, MAX_BIT, NORMAL_BIT};
+pub use sys_task_qs::{
+    DirtySysTasks, ERTS_MAX_PROC_SYS_TASK_ARGS, ErtsProcSysTask, ErtsProcSysTaskQs, HIGH_BIT,
+    LOW_BIT, MAX_BIT, NORMAL_BIT, SysTask, SysTaskQsRef,
+};
 pub use thr_progress::{
     ErtsThrPrgrCallbacks, ErtsThrPrgrLaterOp, UnmanagedDelay, UnmanagedRegistration,
     erts_code_ix_finalize_wait, erts_thr_instruction_barrier, erts_thr_progress_active,
@@ -150,6 +153,7 @@ pub use timer::{BifTimerYieldState, PortTimerReceiver, TimeoutPos};
 
 use arinsal_term::message::sigtag;
 use arinsal_term::ptab::PtabIdRing;
+pub use proc_list::{ErtsProcList, ErtsProcListEntry, ErtsProcListU};
 pub use proc_ref::raw::ProcLockGuard;
 use proc_ref::raw::{HeldMainLock, ProcLock, TraceeCell};
 pub use proc_ref::{CP, ProcRef, SignalProbe};
@@ -159,7 +163,6 @@ pub use sched_data_key::{
     ProcSchedData, SchedDataAddr, erts_get_scheduler_data, erts_get_scheduler_id,
     erts_proc_sched_data, erts_proc_sched_data_addr, erts_proc_sched_data_ref,
 };
-use scheduler_proc_list::{SchedulerProcList, SchedulerProcListEntry};
 use ssi::{ERTS_SSI_FLG_SUSPENDED, ErtsSchedulerSleepInfo};
 use std::cell::{Cell, OnceCell};
 use std::collections::VecDeque;
@@ -401,18 +404,18 @@ impl StateChange {
 /// A system task `schedule_process_sys_task` could not queue: `fail_state` is the `a & fail_state`
 /// bits that refused it ([`psflg::FREE`] when the process does not exist), and the caller keeps
 /// the task, as erts' callers do (`notify_sys_task_executed`, `dispatch_system_task`).
-pub struct SysTaskRefused<S> {
+pub struct SysTaskRefused {
     /// The refusing bits of the state word.
     pub fail_state: u32,
     /// The task, not queued.
-    pub task: S,
+    pub task: SysTask,
 }
 
 /// What `active_sys_enqueue` returns: the state word it ended with (`n`) and, when the process
 /// refused the change, the failing bits and the task it did not link.
-struct SysEnqueued<S> {
+struct SysEnqueued {
     state: u32,
-    refused: Option<(u32, Option<S>)>,
+    refused: Option<(u32, Option<SysTask>)>,
 }
 
 /// The run state view of the process state word. Every change is a read-modify-write of
@@ -964,9 +967,6 @@ pub enum Signal<M: SignalMessage> {
     Monitor { half: M::MonitorHalf },
     /// Internal resume: undo one suspend the process took on itself (erl_process.c:9402 erts_resume).
     SuspendResume,
-    /// Internal suspend of the receiving process, taken from another process (erts_suspend on a
-    /// process the caller does not run as). The receiver applies it to itself.
-    SuspendInternal,
     /// The prepared reply and request data are in the signal's inline heap fragment.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_sync_suspend), OTP-29.1.1.
     SyncSuspend,
@@ -1053,41 +1053,23 @@ pub use process_info_raw::ProcessInfoRequest;
 // erts_proc_sig_send_cla_request), OTP-29.1.1.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LiteralAreaCopyRequest {
-    pub area_id: u64,
     /// `ErtsCLAData.request_id`, in the signal's heap fragment.
     pub request_id: arinsal_term::Term,
-    pub how: LiteralCopyHow,
+    /// `ErtsCLAData.requester`.
     pub requester: Pid,
     /// `ErtsCLAData.yield`, allocated only after a normal signal-handler yield.
     pub yield_data: Option<YieldAdjMsgQOwner>,
 }
 
-/// Phase of a literal-area copy request.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LiteralCopyHow {
-    /// Drain earlier signals and inspect process roots.
-    Init,
-    /// Check whether literal copying needs a collection.
-    CheckGc,
-    /// Collect and copy every remaining reference.
-    NeedGc,
-}
-
-/// Ordered contents of a process mailbox.
-pub enum Payload<M: SignalMessage> {
-    /// The message a prepared signal carries as its data until it converts into a message
-    /// in its own node. A message node itself has no value: it is built in its node after
-    /// [`erts_alloc_message`].
-    Message(M),
-    Signal(Signal<M>),
-}
-
-/// The value of one message or signal node. The sender (`Eterm from` of the erts signal or
-/// message: a pid, a port id, `am_system` or `am_undefined`, erl_message.c erts_queue_message)
-/// and the kind (`ErtsSignalCommon.tag`) are in the node header, not here.
+/// The value of one signal node: the signal its tag names, with the data erts keeps in the
+/// signal's specific structure (`ErtsSigDistProcDemonitor`, `ErtsCLAData`, ...). A message
+/// node has no value: it is built in its node after [`erts_alloc_message`]. The sender
+/// (`Eterm from` of the erts signal or message: a pid, a port id, `am_system` or
+/// `am_undefined`, erl_message.c erts_queue_message) and the kind (`ErtsSignalCommon.tag`)
+/// are in the node header, not here.
 pub struct Event<M: SignalMessage> {
-    /// Opaque message or typed control signal.
-    pub payload: Payload<M>,
+    /// The typed control signal.
+    pub payload: Signal<M>,
 }
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_incoming), OTP-29.1.1.
@@ -1106,15 +1088,13 @@ where
         } else {
             Signal::DemonitorOrigin(half)
         };
-        Self {
-            payload: Payload::Signal(signal),
-        }
+        Self { payload: signal }
     }
 
     fn from_link_signal(header: std::ptr::NonNull<u8>) -> Self {
         drop(monitor_link::Link::from_signal_header(header));
         Self {
-            payload: Payload::Signal(Signal::Link),
+            payload: Signal::Link,
         }
     }
 
@@ -1124,31 +1104,19 @@ where
         } else {
             Signal::Unlink { from, id }
         };
-        Self {
-            payload: Payload::Signal(signal),
-        }
-    }
-}
-
-impl<M: SignalMessage> Payload<M> {
-    /// The tag word of the signal node that carries this value (`ERTS_PROC_SIG_MAKE_TAG`), or
-    /// `None` for a message, whose word 2 is its term (`ERL_MESSAGE_TERM`).
-    // Port of erts/emulator/beam/erl_proc_sig_queue.h (ERTS_SIG_IS_MSG,
-    // ERTS_SIG_Q_OP_*), OTP-29.1.1.
-    #[inline]
-    pub fn signal_tag(&self) -> Option<usize> {
-        use arinsal_term::message::sigtag;
-        match self {
-            Self::Message(..) => None,
-            Self::Signal(signal) => {
-                let (op, ty) = signal.op_type();
-                Some(sigtag::make_tag(op, ty, 0))
-            }
-        }
+        Self { payload: signal }
     }
 }
 
 impl<M: SignalMessage> Signal<M> {
+    /// The tag word of the signal node that carries this signal (`ERTS_PROC_SIG_MAKE_TAG`).
+    // Port of erts/emulator/beam/erl_proc_sig_queue.h (ERTS_PROC_SIG_MAKE_TAG), OTP-29.1.1.
+    #[inline]
+    pub fn signal_tag(&self) -> usize {
+        let (op, ty) = self.op_type();
+        arinsal_term::message::sigtag::make_tag(op, ty, 0)
+    }
+
     /// `(ERTS_SIG_Q_OP_*, ERTS_SIG_Q_TYPE_*)` of this signal.
     // Port of erts/emulator/beam/erl_proc_sig_queue.h (ERTS_SIG_Q_OP_*, ERTS_SIG_Q_TYPE_*),
     // OTP-29.1.1. Signals with no erts counterpart (`Alias`, `Unalias`, `ProcSigBlock`) take the
@@ -1190,9 +1158,7 @@ impl<M: SignalMessage> Signal<M> {
             Self::DemonitorOrigin(_) => (OP_DEMONITOR, TYPE_MON_PROC),
             Self::DistDemonitor(_) => (OP_DEMONITOR, TYPE_DIST_PROC_DEMONITOR),
             Self::MonitorDownHalf { .. } => (OP_MONITOR_DOWN, TYPE_MON_PROC),
-            Self::SuspendResume | Self::SuspendInternal | Self::SyncSuspend => {
-                (OP_SYNC_SUSPEND, TYPE_UNDEFINED)
-            }
+            Self::SuspendResume | Self::SyncSuspend => (OP_SYNC_SUSPEND, TYPE_UNDEFINED),
             Self::LiteralAreaCopy(_) => (OP_ADJ_MSGQ, TYPE_CLA),
             Self::MoveMsgqOffHeap(_) => (OP_ADJ_MSGQ, TYPE_OFF_HEAP),
             Self::DistSpawnReply(..) => (OP_DIST_SPAWN_REPLY, TYPE_UNDEFINED),
@@ -1218,9 +1184,7 @@ impl<M: SignalMessage> arinsal_term::message::SignalHost for Event<M> {
                 M::take_host(tag, header)
             }
         };
-        Event {
-            payload: Payload::Signal(signal),
-        }
+        Event { payload: signal }
     }
 }
 
@@ -1230,8 +1194,6 @@ pub trait SignalMessage: Send + 'static {
     type MonitorData: Send + Sync + 'static;
     /// One specific origin or target monitor node, as carried by an erts monitor signal.
     type MonitorHalf: Send + 'static;
-    /// `ErtsProcSysTask`: a system task, queued on `p->sys_task_qs` under `ERTS_PROC_LOCK_STATUS`.
-    type SysTask: Send + 'static;
     /// `ErtsTracer`: the tracer a tracer reference (`ErtsTracerRef.tracer`) names.
     type Tracer: Clone + Send + Sync + 'static;
     /// The non-owning session pointer stored in `ErtsTracerRef.session`.
@@ -1253,7 +1215,7 @@ pub trait SignalMessage: Send + 'static {
     where
         Self: Sized,
     {
-        plain_event_node(Payload::Signal(signal))
+        plain_event_node(signal)
     }
 
     /// The signal of a node that is the header of its host structure: erts reads the host
@@ -1297,17 +1259,13 @@ fn event_node<M: SignalMessage>(
     M::signal_node(from, signal)
 }
 
-/// The ordinary node of `payload`, with an inline heap fragment of `words`
-/// (`erts_alloc_message(sz, &hp)`): a message node with `data`, `m[0]` and `m[1]` in its
-/// words 1-3, or a signal node of its tag.
+/// The ordinary node of `signal`, with an inline heap fragment of `words`
+/// (`erts_alloc_message(sz, &hp)` of a signal of its tag).
 pub fn plain_event_node_with_fragment<M: SignalMessage>(
-    payload: Payload<M>,
+    signal: Signal<M>,
     words: usize,
 ) -> OwnedSignal<Event<M>> {
-    match payload.signal_tag() {
-        Some(tag) => OwnedSignal::with_heap_fragment(tag, Event { payload }, words),
-        None => unreachable!("a message node is allocated by erts_alloc_message"),
-    }
+    OwnedSignal::with_heap_fragment(signal.signal_tag(), Event { payload: signal }, words)
 }
 
 /// A message node (`ErtsMessage *`) of message type `M`.
@@ -1339,19 +1297,19 @@ pub fn erts_alloc_message_term<M: SignalMessage>(term: arinsal_term::Term) -> Me
     mp
 }
 
-/// The signal node of tag `tag` whose value is `payload`, with an inline heap fragment of
-/// `words`: a message-carrying signal keeps the message as its signal data.
+/// The signal node of tag `tag` whose value is `signal`, with an inline heap fragment of
+/// `words`: a prepared signal builds its message there.
 pub fn signal_event_node_with_fragment<M: SignalMessage>(
     tag: usize,
-    payload: Payload<M>,
+    signal: Signal<M>,
     words: usize,
 ) -> OwnedSignal<Event<M>> {
-    OwnedSignal::with_heap_fragment(tag, Event { payload }, words)
+    OwnedSignal::with_heap_fragment(tag, Event { payload: signal }, words)
 }
 
-/// The ordinary (allocated, value-carrying) node of `payload`.
-pub fn plain_event_node<M: SignalMessage>(payload: Payload<M>) -> OwnedSignal<Event<M>> {
-    plain_event_node_with_fragment(payload, 0)
+/// The ordinary (allocated, value-carrying) node of `signal`.
+pub fn plain_event_node<M: SignalMessage>(signal: Signal<M>) -> OwnedSignal<Event<M>> {
+    plain_event_node_with_fragment(signal, 0)
 }
 
 /// Zero-content monitor data for scheduler tests and marker message types.
@@ -1372,7 +1330,6 @@ impl SignalMessage for () {
     type TraceSession = std::sync::Arc<dyn std::any::Any + Send + Sync>;
     type TraceSessionOwner = std::sync::Arc<dyn std::any::Any + Send + Sync>;
     type MonitorHalf = ();
-    type SysTask = ();
 
     fn monitor_reference(_: &Self::MonitorHalf) -> u64 {
         0
@@ -1388,7 +1345,6 @@ impl SignalMessage for u32 {
     type TraceSession = std::sync::Arc<dyn std::any::Any + Send + Sync>;
     type TraceSessionOwner = std::sync::Arc<dyn std::any::Any + Send + Sync>;
     type MonitorHalf = ();
-    type SysTask = ();
 
     fn monitor_reference(_: &Self::MonitorHalf) -> u64 {
         0
@@ -1404,7 +1360,6 @@ impl SignalMessage for u64 {
     type TraceSession = std::sync::Arc<dyn std::any::Any + Send + Sync>;
     type TraceSessionOwner = std::sync::Arc<dyn std::any::Any + Send + Sync>;
     type MonitorHalf = ();
-    type SysTask = ();
 
     fn monitor_reference(_: &Self::MonitorHalf) -> u64 {
         0
@@ -1420,7 +1375,6 @@ impl SignalMessage for usize {
     type TraceSession = std::sync::Arc<dyn std::any::Any + Send + Sync>;
     type TraceSessionOwner = std::sync::Arc<dyn std::any::Any + Send + Sync>;
     type MonitorHalf = ();
-    type SysTask = ();
 
     fn monitor_reference(_: &Self::MonitorHalf) -> u64 {
         0
@@ -1435,9 +1389,7 @@ impl SignalMessage for usize {
 // timer timeouts, versus non-message signals), OTP-29.1.1.
 impl<M: SignalMessage> InSignal for Event<M> {
     fn tag(&self) -> usize {
-        self.payload
-            .signal_tag()
-            .unwrap_or(arinsal_term::Term::NIL.word() as usize)
+        self.payload.signal_tag()
     }
 
     fn into_node(self) -> OwnedSignal<Self> {
@@ -1722,10 +1674,6 @@ pub trait Task: Send + 'static {
     where
         Self: Sized,
     {
-    }
-    /// Construct the process type's `ERTS_PSTT_FTMQ` system task.
-    fn trace_flush_task(_pid: Pid) -> Option<<Self::Message as SignalMessage>::SysTask> {
-        None
     }
     /// `erts_system_profile_flags.runnable_procs`: whether the state changes that make a process
     /// runnable or inactive report to the system profiler. The enqueue paths read it once to
@@ -2032,11 +1980,7 @@ impl<M: SignalMessage> SignalSendError<M> {
 
     /// Recover the rejected signal and its owned payload.
     pub fn into_parts(self) -> (Error, Signal<M>) {
-        let Event { payload, .. } = self.node.into_value();
-        let Payload::Signal(signal) = payload else {
-            unreachable!("a control-signal send returns a control signal");
-        };
-        (self.error, signal)
+        (self.error, self.node.into_value().payload)
     }
 
     /// Recover the rejected node, including an inline fragment that will be requeued.
@@ -2505,27 +2449,6 @@ impl<M: SignalMessage> SignalProbe<M> {
     pub fn clear_maybe_self_sigs(&self) {
         self.shared().clear_maybe_self_sigs();
     }
-
-    /// Move the whole outer queue to the message queue when it holds only messages;
-    /// otherwise leave it for the scheduler. Returns the number
-    /// of signals moved.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:1332 (erts_proc_sig_fetch__), OTP-29.1.1.
-    pub fn fetch_messages_if<S: Task<Message = M>>(
-        &self,
-        scheduler: &Scheduler<S>,
-        accept: impl Fn(&M) -> bool,
-        into: &mut MessageQueueList<Event<M>>,
-    ) -> usize {
-        let (count, fetched) = self.input().take_all_if(
-            |event| matches!(&event.payload, Payload::Message(message) if accept(message)),
-            |queue| into.append(queue),
-        );
-        if let Some(args) = fetched.later_op {
-            scheduler.schedule_later_op_args(args);
-        }
-        erts_schedule_sched_sig_notify::<S>(|| self.process::<S>().pid(), fetched.notify);
-        count
-    }
 }
 
 impl<M: SignalMessage> std::fmt::Debug for SignalProbe<M> {
@@ -2589,17 +2512,17 @@ pub mod proc_flags {
 /// next to the pointer the emulator passes around as `c_p`), OTP-29.1.1.
 /// `p->sys_task_qs`: the queue set, allocated with the first task and freed with the last.
 /// The task `fetch_sys_task` unlinked with its priority, and the mask of the queues left.
-pub type FetchedSysTask<M> = (Option<(Priority, <M as SignalMessage>::SysTask)>, u8);
+pub type FetchedSysTask = (Option<(Priority, SysTask)>, u8);
 
 /// The system task queues, present while the process has tasks queued.
-pub type ProcSysTaskQs<M> = Option<Box<ErtsProcSysTaskQs<<M as SignalMessage>::SysTask>>>;
+pub type ProcSysTaskQs = Option<SysTaskQsRef>;
 
 /// Process fields protected by `ERTS_PROC_LOCK_STATUS`.
 // Port of erts/emulator/beam/erl_process.h (Process.rcount, sys_task_qs), OTP-29.1.1.
-pub struct ProcStatus<M: SignalMessage> {
+pub struct ProcStatus {
     rcount: u32,
     /// The process's system task queues.
-    pub sys_task_qs: ProcSysTaskQs<M>,
+    pub sys_task_qs: ProcSysTaskQs,
 }
 
 /// The shared scheduler fields of a process.
@@ -2640,7 +2563,7 @@ pub struct ProcShared<M: SignalMessage> {
     /// `ERTS_PROC_LOCK_STATUS`): `active_sys_enqueue` links a task into it, `fetch_sys_task`
     /// unlinks one, `None` while no task is queued.
     // Port of erts/emulator/beam/erl_process_lock.h (ERTS_PROC_LOCK_STATUS), OTP-29.1.1.
-    status: ProcLock<ProcStatus<M>>,
+    status: ProcLock<ProcStatus>,
     /// `begin_exit` removed the pid from the process table (erts deletes the ptab element at
     /// ERTS_CONTINUE_EXIT_FREE while the process keeps running its exit).
     ptab_deleted: AtomicBool,
@@ -2687,6 +2610,10 @@ union ProcessU<T: Task> {
 }
 
 impl<T: Task> Process<T> {
+    /// `sizeof(Process)` for the process table entry and everything embedded in it.
+    // Port of erts/emulator/beam/erl_process.c (alloc_process), OTP-29.1.1.
+    pub(crate) const ALLOCATION_SIZE: usize = std::mem::size_of::<Self>();
+
     /// Offset of the state word (`p->state`) from the start of the process struct, which is
     /// the start of the task.
     // Port of erts/emulator/beam/erl_process.h (`erts_atomic32_t state` in `struct process`),
@@ -2728,7 +2655,7 @@ impl<T: Task> Process<T> {
         &self,
     ) -> (
         ProcLockGuard<'_, TaskCell<T>>,
-        ProcLockGuard<'_, ProcStatus<T::Message>>,
+        ProcLockGuard<'_, ProcStatus>,
     ) {
         let lock = self.shared.input.proc_lock();
         process_lock::flags::erts_proc_lock(lock, ERTS_PROC_LOCK_MAIN | ERTS_PROC_LOCK_STATUS);
@@ -2819,7 +2746,7 @@ impl<M: SignalMessage> ProcShared<M> {
 
     /// `erts_proc_lock(p, ERTS_PROC_LOCK_STATUS)`.
     #[inline(always)]
-    pub fn lock_status(&self) -> ProcLockGuard<'_, ProcStatus<M>> {
+    pub fn lock_status(&self) -> ProcLockGuard<'_, ProcStatus> {
         self.status
             .lock(self.input.proc_lock(), process_lock::ERTS_PROC_LOCK_STATUS)
     }
@@ -2959,7 +2886,7 @@ impl<M: SignalMessage> ProcShared<M> {
     /// `ERTS_PSD_DELAYED_GC_TASK_QS`, which only the process itself (main lock) reads. Returns
     /// the task with its priority, and the mask of the queues that still hold tasks.
     // Port of erts/emulator/beam/erl_process.c:10646-10786 (fetch_sys_task), OTP-29.1.1.
-    pub(crate) fn fetch_sys_task(&self, state: u32, delayed_qmask: u8) -> FetchedSysTask<M> {
+    pub(crate) fn fetch_sys_task(&self, state: u32, delayed_qmask: u8) -> FetchedSysTask {
         let mut slot = self.lock_status();
         let mut qmask = 0;
         let mut found = None;
@@ -2998,11 +2925,13 @@ impl<M: SignalMessage> ProcShared<M> {
         if state & psflg::DELAYED_SYS != 0 {
             qmask2 |= delayed_qmask;
         }
-        let st_prio = ErtsProcSysTaskQs::<M::SysTask>::highest_priority(qmask2).unwrap_or(3) as u32;
-        if qmask == 0 {
-            // `unused_qs`: the queue set is freed with its last task.
-            slot.sys_task_qs = None;
-        }
+        let st_prio = ErtsProcSysTaskQs::highest_priority(qmask2).unwrap_or(3) as u32;
+        // `unused_qs`: the queue set is freed with its last task, once STATUS is released.
+        let unused_qs = if qmask == 0 {
+            slot.sys_task_qs.take()
+        } else {
+            None
+        };
         let mut a = state;
         loop {
             let prio = psflg::usr_prio(a).min(st_prio);
@@ -3022,6 +2951,8 @@ impl<M: SignalMessage> ProcShared<M> {
                 Err(current) => a = current,
             }
         }
+        drop(slot);
+        drop(unused_qs);
         (
             found.map(|(prio, task)| (Priority::from_index(prio as u8), task)),
             qmask,
@@ -3079,7 +3010,7 @@ impl<M: SignalMessage> ProcShared<M> {
                 if a & psflg::DELAYED_SYS != 0 {
                     qmask |= delayed_qmask;
                 }
-                ErtsProcSysTaskQs::<M::SysTask>::highest_priority(qmask)
+                ErtsProcSysTaskQs::highest_priority(qmask)
                     .map_or(nprio, |prio| nprio.min(prio as u32))
             };
             let n = (a & !(psflg::USR_PRIO_MASK | psflg::ACT_PRIO_MASK))
@@ -3772,6 +3703,16 @@ impl<T: Task> ProcessTable<T> {
             .filter(|process| process.pid() == pid)
     }
 
+    /// Move the table interval past `ic`, so an element created later never shares it.
+    // Port of erts/emulator/beam/utils.c:3324 (ensure_later_interval_nob), OTP-29.1.1.
+    fn ensure_later_interval_nob(&self, ic: u64) -> u64 {
+        let curr = self.interval.load(Ordering::Relaxed);
+        if curr > ic {
+            return curr;
+        }
+        self.interval.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     /// Run `f` on a live process without touching its reference count.
     // Port of erts/emulator/beam/erl_process.h (erts_proc_lookup_raw), OTP-29.1.1: thread
     // progress keeps the process struct alive during the lookup.
@@ -3936,7 +3877,7 @@ pub(crate) struct Inner<T: Task> {
     scheduler_data: &'static [SchedulerSlot<T>],
     clock: RealClock,
     /// Requested and applied CPU ids for normal scheduler threads.
-    cpu_bind_targets: RwLock<Vec<Option<usize>>>,
+    cpu_bind_targets: RwLock<CpuBindData>,
     cpu_bind_actual: RwLock<Vec<Option<usize>>>,
     stopped: AtomicBool,
     /// Schedulers suspended for good after the runtime stopped, and the condition the owner
@@ -3953,7 +3894,7 @@ pub(crate) struct Inner<T: Task> {
     multi_scheduling_blocked: AtomicBool,
     /// Owns the block lists and the scheduler transition counts under one mutex.
     // Port of erts/emulator/beam/erl_process.c (`schdlr_sspnd`), OTP-29.1.1.
-    scheduler_suspend: Mutex<SchedulerSuspend>,
+    scheduler_suspend: Mutex<SchedulerSuspend<T>>,
     started_at: Instant,
     /// Port of erts/emulator/beam/erl_process.c:342 (`no_waiting_scheds`), OTP-29.1.1.
     waiting_schedulers: AtomicUsize,
@@ -4071,8 +4012,6 @@ pub enum SchedulerSuspendResult {
     YieldRestart,
     /// The caller must yield and return `enabled`.
     YieldDone,
-    /// The process is no longer live.
-    Invalid,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -4092,25 +4031,34 @@ impl SchedulerTypeCounts {
     }
 }
 
-#[derive(Default)]
-struct MultiSchedulingBlock {
+struct MultiSchedulingBlock<T: Task> {
     ongoing: bool,
-    blockers: SchedulerProcList,
-    change_queue: SchedulerProcList,
+    blockers: ErtsProcList<T>,
+    change_queue: ErtsProcList<T>,
+}
+
+impl<T: Task> Default for MultiSchedulingBlock<T> {
+    fn default() -> Self {
+        Self {
+            ongoing: false,
+            blockers: ErtsProcList::default(),
+            change_queue: ErtsProcList::default(),
+        }
+    }
 }
 
 /// Scheduler suspend counts and process lists protected by `schdlr_sspnd.mtx`.
 // Port of erts/emulator/beam/erl_process.c (`schdlr_sspnd`), OTP-29.1.1.
-struct SchedulerSuspend {
+struct SchedulerSuspend<T: Task> {
     online: SchedulerTypeCounts,
     current_online: SchedulerTypeCounts,
     active: SchedulerTypeCounts,
     changing: u32,
-    normal_block: MultiSchedulingBlock,
-    full_block: MultiSchedulingBlock,
+    normal_block: MultiSchedulingBlock<T>,
+    full_block: MultiSchedulingBlock<T>,
 }
 
-impl SchedulerSuspend {
+impl<T: Task> SchedulerSuspend<T> {
     fn new(workers: usize, dirty_cpu: usize, dirty_cpu_online: usize, dirty_io: usize) -> Self {
         let mut changing = 0;
         if dirty_cpu_online != dirty_cpu {
@@ -4222,7 +4170,7 @@ impl<T: Task> DirtyPool<T> {
         );
         let scheduler_data = SchedulerSlot::allocate(threads);
         let pool = Self {
-            procs: run_queue::ProcQueues::new(None, &scheduler_data[0], ix),
+            procs: run_queue::ProcQueues::new(None, &scheduler_data[0], ix, false),
             online: AtomicUsize::new(online),
             active: AtomicUsize::new(0),
             scheduler_data,
@@ -4240,6 +4188,8 @@ struct SchedulerAccountingSnapshot {
 /// One normal scheduler's `sched_wall_time` fields.
 #[derive(Clone, Copy, Default)]
 struct SchedWallTime {
+    /// `u.need`: wall time or run queue utilization requires a timestamp at transitions.
+    need: bool,
     enabled: bool,
     start: Option<Instant>,
     working_total_ns: u64,
@@ -4263,33 +4213,36 @@ pub struct SchedulerWallTimeSnapshot {
 }
 
 impl SchedWallTime {
-    fn set_enabled(&mut self, enabled: bool) {
+    // Port of erts/emulator/beam/erl_process.c:1227 (reply_sched_wall_time), OTP-29.1.1.
+    fn set_enabled(&mut self, enabled: bool, utilization_balancing: bool) {
         if self.enabled == enabled {
             return;
         }
         if enabled {
             let now = Instant::now();
             *self = Self {
+                need: true,
                 enabled: true,
                 start: Some(now),
                 working_total_ns: 0,
                 working_start: Some(now),
             };
         } else {
+            self.need = utilization_balancing;
             self.enabled = false;
         }
     }
 
-    fn change_working(&mut self, working: bool) {
+    fn change_working(&mut self, now: Instant, working: bool) {
         if !self.enabled || self.working_start.is_some() == working {
             return;
         }
         if working {
-            self.working_start = Some(Instant::now());
+            self.working_start = Some(now);
         } else if let Some(started) = self.working_start.take() {
-            self.working_total_ns = self
-                .working_total_ns
-                .saturating_add(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            self.working_total_ns = self.working_total_ns.saturating_add(
+                u64::try_from(now.duration_since(started).as_nanos()).unwrap_or(u64::MAX),
+            );
         }
     }
 
@@ -4583,16 +4536,16 @@ impl<T: Task> Inner<T> {
 
     /// Complete changes after the last scheduler required by them reaches its suspend boundary.
     // Port of erts/emulator/beam/erl_process.c (`suspend_scheduler`), OTP-29.1.1.
-    fn finish_scheduler_changes(&self, state: &mut SchedulerSuspend) -> SchedulerProcList {
-        let mut resume = SchedulerProcList::default();
+    fn finish_scheduler_changes(&self, state: &mut SchedulerSuspend<T>) -> ErtsProcList<T> {
+        let mut resume = ErtsProcList::default();
         if state.changing & SCHDLR_SSPND_CHNG_NMSB != 0
             && state.normal_block.ongoing
             && state.active.normal == 1
         {
             state.changing &= !SCHDLR_SSPND_CHNG_NMSB;
             let mut pending = std::mem::take(&mut state.normal_block.change_queue);
-            for entry in pending.iter() {
-                state.normal_block.blockers.push_last(entry);
+            for plp in pending.iter() {
+                state.normal_block.blockers.store_last(plp.proclist_copy());
             }
             resume.append(&mut pending);
         }
@@ -4611,8 +4564,8 @@ impl<T: Task> Inner<T> {
                 .flags
                 .fetch_or(ssi::ERTS_SSI_FLG_MSB_EXEC, Ordering::Relaxed);
             let mut pending = std::mem::take(&mut state.full_block.change_queue);
-            for entry in pending.iter() {
-                state.full_block.blockers.push_last(entry);
+            for plp in pending.iter() {
+                state.full_block.blockers.store_last(plp.proclist_copy());
             }
             resume.append(&mut pending);
         }
@@ -4647,9 +4600,10 @@ impl<T: Task> Inner<T> {
     // Port of erts/emulator/beam/erl_process.c:7498 (`schdlr_sspnd_resume_procs`) and
     // :7306 (`resume_process`: `--p->rcount`, then `change_proc_schedule_state` clearing
     // `ERTS_PSFLG_SUSPENDED` and `add2runq`), OTP-29.1.1.
-    fn resume_scheduler_processes(&self, mut processes: SchedulerProcList) {
-        while let Some(entry) = processes.pop_first() {
-            let Some(process) = self.table.lookup(entry.pid) else {
+    fn resume_scheduler_processes(&self, mut processes: ErtsProcList<T>) {
+        while let Some(plp) = processes.fetch_first() {
+            // `schdlr_sspnd_resume_proc(sched_type, plp->u.pid)`.
+            let Some(process) = self.table.lookup(plp.pid()) else {
                 continue;
             };
             self.resume_process(&process);
@@ -4668,7 +4622,7 @@ impl<T: Task> Inner<T> {
         self.resume_process_locked(process, &mut status);
     }
 
-    fn resume_process_locked(&self, process: &ProcRef<T>, status: &mut ProcStatus<T::Message>) {
+    fn resume_process_locked(&self, process: &ProcRef<T>, status: &mut ProcStatus) {
         debug_assert_ne!(status.rcount, 0);
         status.rcount -= 1;
         if status.rcount == 0 {
@@ -6598,11 +6552,11 @@ impl<T: Task> Inner<T> {
     fn active_sys_enqueue(
         &self,
         process: &ProcRef<T>,
-        sys_task: Option<(Priority, <T::Message as SignalMessage>::SysTask)>,
+        sys_task: Option<(Priority, SysTask)>,
         enable_flags: u32,
         state: Option<u32>,
         fail_state: u32,
-    ) -> SysEnqueued<<T::Message as SignalMessage>::SysTask> {
+    ) -> SysEnqueued {
         let runnable_procs = T::runnable_procs_profiled();
         // When runnable_procs is enabled, we need to take the status lock to prevent trace
         // messages from being sent in the wrong order. The lock must be held over the call to
@@ -6624,12 +6578,14 @@ impl<T: Task> Inner<T> {
             self.profile_runnable_proc(process, true);
         }
         if let Some((prio, task)) = sys_task {
-            status
+            let stqs = &mut status
                 .as_mut()
                 .expect("the status lock is held to link a task")
-                .sys_task_qs
-                .get_or_insert_with(Default::default)
-                .enqueue(prio.index(), task);
+                .sys_task_qs;
+            match stqs {
+                Some(stqs) => stqs.enqueue(prio.index(), task),
+                None => *stqs = Some(SysTaskQsRef::alloc(prio.index(), task)),
+            }
         }
         if !runnable_procs {
             status = None;
@@ -6650,9 +6606,9 @@ impl<T: Task> Inner<T> {
         &self,
         process: &ProcRef<T>,
         prio: Priority,
-        task: <T::Message as SignalMessage>::SysTask,
+        task: SysTask,
         fail_state: u32,
-    ) -> Result<(), SysTaskRefused<<T::Message as SignalMessage>::SysTask>> {
+    ) -> Result<(), SysTaskRefused> {
         let state = process.input.state().load(Ordering::Acquire);
         if state & fail_state != 0 {
             return Err(SysTaskRefused {
@@ -6684,10 +6640,10 @@ impl<T: Task> Inner<T> {
         &self,
         to: Pid,
         prio: Priority,
-        task: <T::Message as SignalMessage>::SysTask,
+        task: SysTask,
         fail_state: u32,
         local: Option<&Local<T>>,
-    ) -> Result<(), SysTaskRefused<<T::Message as SignalMessage>::SysTask>> {
+    ) -> Result<(), SysTaskRefused> {
         let managed = local.is_some() || thr_progress::is_managed_thread_of(&self.progress);
         let mut task = Some(task);
         let mut schedule = |process: &ProcRef<T>| {
@@ -7617,7 +7573,7 @@ impl<T: Task> Process<T> {
             proc_ref::raw::release_process::<T>,
             current.into_raw(),
             self.release.get(),
-            std::mem::size_of::<Process<T>>(),
+            Self::ALLOCATION_SIZE,
         );
     }
 }
@@ -7870,7 +7826,7 @@ impl<T: Task> Process<T> {
         force_flush: bool,
         slot: Option<usize>,
     ) -> Result<(), Error> {
-        let signal = plain_event_node(Payload::Signal(Signal::Flush));
+        let signal = plain_event_node(Signal::Flush);
         let state = if force_flush {
             self.input
                 .push_after_flush_node(signal)
@@ -7935,15 +7891,19 @@ impl<T: Task> Process<T> {
     /// `ERTS_PSFLG_ACTIVE_SYS | ERTS_PSFLG_SYS_TASKS`, clearing `ERTS_PSFLG_DELAYED_SYS`.
     // Port of erts/emulator/beam/erl_process.c:11843-11938 (erts_set_gc_state, "Move delayed gc
     // tasks into sys tasks queues"), OTP-29.1.1.
-    pub fn move_delayed_gc_tasks(
-        &self,
-        delayed: ErtsProcSysTaskQs<<T::Message as SignalMessage>::SysTask>,
-    ) {
+    pub fn move_delayed_gc_tasks(&self, mut delayed: SysTaskQsRef) {
         let mut slot = self.lock_status();
-        match slot.sys_task_qs.as_mut() {
-            None => slot.sys_task_qs = Some(Box::new(delayed)),
-            Some(queues) => queues.push_delayed_front(delayed),
-        }
+        // `proc_sys_task_queues_free(dgc_tsk_qs)` once STATUS is released.
+        let unused_qs = match slot.sys_task_qs.as_mut() {
+            None => {
+                slot.sys_task_qs = Some(delayed);
+                None
+            }
+            Some(queues) => {
+                queues.push_delayed_front(&mut delayed);
+                Some(delayed)
+            }
+        };
         let state = self.input.state();
         let mut a = state.load(Ordering::Relaxed);
         let mask = psflg::DELAYED_SYS | psflg::ACTIVE_SYS | psflg::SYS_TASKS;
@@ -7955,6 +7915,8 @@ impl<T: Task> Process<T> {
         ) {
             a = current;
         }
+        drop(slot);
+        drop(unused_qs);
     }
 }
 
@@ -8026,20 +7988,17 @@ impl<T: Task> RunCtx<'_, T> {
         self.proc.save_gc_task_state(prio);
     }
     /// See [`Process::move_delayed_gc_tasks`].
-    pub fn move_delayed_gc_tasks(
-        &self,
-        delayed: ErtsProcSysTaskQs<<T::Message as SignalMessage>::SysTask>,
-    ) {
+    pub fn move_delayed_gc_tasks(&self, delayed: SysTaskQsRef) {
         self.proc.move_delayed_gc_tasks(delayed);
     }
     /// `fetch_sys_task(c_p, state, &qmask, &prio)`: see [`ProcShared`]'s method of that name.
-    pub fn fetch_sys_task(&self, state: u32, delayed_qmask: u8) -> FetchedSysTask<T::Message> {
+    pub fn fetch_sys_task(&self, state: u32, delayed_qmask: u8) -> FetchedSysTask {
         self.proc.fetch_sys_task(state, delayed_qmask)
     }
     /// Take `ERTS_PROC_LOCK_STATUS` to inspect the process's system task queues.
     // Port of erts/emulator/beam/erl_process.c:7169 (erts_have_non_prio_elev_sys_tasks),
     // OTP-29.1.1.
-    pub fn lock_sys_task_qs(&self) -> ProcLockGuard<'_, ProcStatus<T::Message>> {
+    pub fn lock_sys_task_qs(&self) -> ProcLockGuard<'_, ProcStatus> {
         self.proc.lock_status()
     }
     /// `schedule_process_sys_task(rp, prio, st, &fail_state)` on process `to`, which may be the
@@ -8050,9 +8009,9 @@ impl<T: Task> RunCtx<'_, T> {
         &mut self,
         to: Pid,
         prio: Priority,
-        task: <T::Message as SignalMessage>::SysTask,
+        task: SysTask,
         fail_state: u32,
-    ) -> Result<(), SysTaskRefused<<T::Message as SignalMessage>::SysTask>> {
+    ) -> Result<(), SysTaskRefused> {
         self.esdp
             .erts_schedule_process_sys_task(to, prio, task, fail_state)
     }
@@ -8177,7 +8136,7 @@ pub fn erts_current_proc_ref<T: Task>(esdp: &ErtsSchedulerData<T>) -> ProcRef<T>
 pub fn erts_resume_process_locked<T: Task>(
     esdp: &ErtsSchedulerData<T>,
     process: &ProcRef<T>,
-    status: &mut ProcLockGuard<'_, ProcStatus<T::Message>>,
+    status: &mut ProcLockGuard<'_, ProcStatus>,
 ) {
     esdp.run_queue.resume_process_locked(process, status);
 }
@@ -8198,9 +8157,9 @@ impl<T: Task> ErtsSchedulerData<T> {
         &self,
         to: Pid,
         prio: Priority,
-        task: <T::Message as SignalMessage>::SysTask,
+        task: SysTask,
         fail_state: u32,
-    ) -> Result<(), SysTaskRefused<<T::Message as SignalMessage>::SysTask>> {
+    ) -> Result<(), SysTaskRefused> {
         self.run_queue
             .erts_schedule_process_sys_task(to, prio, task, fail_state, self.local())
     }
@@ -8247,7 +8206,7 @@ impl<T: Task> ErtsSchedulerData<T> {
     pub fn set_wall_time_enabled(&self, enabled: bool) {
         if let SchedulerWallTimeData::Normal(state) = &self.sched_wall_time {
             let mut value = state.get();
-            value.set_enabled(enabled);
+            value.set_enabled(enabled, self.run_queue.balance.utilization_balancing);
             state.set(value);
         }
     }
@@ -8290,8 +8249,15 @@ impl<T: Task> ErtsSchedulerData<T> {
         match &self.sched_wall_time {
             SchedulerWallTimeData::Normal(state) => {
                 let mut value = state.get();
-                value.change_working(working);
-                state.set(value);
+                if value.need {
+                    let now = Instant::now();
+                    self.runq().sched_util.update_avg_sched_util(
+                        now.duration_since(self.run_queue.clock.0).as_nanos() as u64,
+                        working,
+                    );
+                    value.change_working(now, working);
+                    state.set(value);
+                }
             }
             SchedulerWallTimeData::Dirty(state) => {
                 state.change_working(
@@ -8375,7 +8341,7 @@ fn bounce_rejected_monitor<T: Task>(
     };
     let Event { payload, .. } = event;
     let signal = match payload {
-        Payload::Signal(Signal::Monitor { half }) => Signal::MonitorDownHalf {
+        Signal::Monitor { half } => Signal::MonitorDownHalf {
             half,
             reason: arinsal_term::Term::atom(arinsal_term::atoms::NOPROC),
         },
@@ -8931,8 +8897,8 @@ impl<T: Task> RawProc<'_, T> {
 pub fn erts_schedule_cla_gc<T: Task>(
     esdp: &ErtsSchedulerData<T>,
     rp: &RawProc<'_, T>,
-    task: <T::Message as SignalMessage>::SysTask,
-) -> Result<(), SysTaskRefused<<T::Message as SignalMessage>::SysTask>> {
+    task: SysTask,
+) -> Result<(), SysTaskRefused> {
     esdp.run_queue.schedule_process_sys_task(
         rp.process,
         rp.process.user_priority(),
@@ -8946,7 +8912,7 @@ pub fn erts_schedule_cla_gc<T: Task>(
 pub fn erts_schedule_ets_free_fixation<T: Task>(
     esdp: &ErtsSchedulerData<T>,
     pid: Pid,
-    task: <T::Message as SignalMessage>::SysTask,
+    task: SysTask,
 ) {
     erts_proc_lookup_raw(esdp, pid, |rp| {
         let _ = esdp.run_queue.schedule_process_sys_task(
@@ -9488,7 +9454,7 @@ impl<T: Task> Scheduler<T> {
     pub fn erts_resume_process_locked(
         &self,
         process: &ProcRef<T>,
-        status: &mut ProcLockGuard<'_, ProcStatus<T::Message>>,
+        status: &mut ProcLockGuard<'_, ProcStatus>,
     ) {
         self.inner.resume_process_locked(process, status);
     }
@@ -9558,6 +9524,8 @@ impl<T: Task> Scheduler<T> {
             dirty_cpu + dirty_io + config.additional_unmanaged_threads,
         );
         thr_queue::erts_thr_q_init(workers);
+        // erl_process.c:6102 (erts_init_scheduling: init_proc_sys_task_queues_alloc).
+        sys_task_qs::init_proc_sys_task_queues_alloc(workers);
         arinsal_term::message::erts_init_message::<Event<T::Message>>(workers);
         timer::erts_hl_timer_init::<T>(workers);
         misc_aux_work::init(misc_aux_work::ErtsMiscAuxWorkQueues::new(sleep_info));
@@ -9566,6 +9534,7 @@ impl<T: Task> Scheduler<T> {
             scheduler_data,
             workers,
             config.compact_load,
+            config.utilization_balancing,
             config.forced_wakeup_interval.is_some_and(|ms| ms > 0),
             Arc::clone(&progress),
         ));
@@ -9582,7 +9551,10 @@ impl<T: Task> Scheduler<T> {
             config,
             scheduler_data,
             clock,
-            cpu_bind_targets: RwLock::new(vec![None; workers]),
+            cpu_bind_targets: RwLock::new(CpuBindData {
+                bind_ids: vec![None; workers],
+                decentralized_counter_groups_map: Default::default(),
+            }),
             cpu_bind_actual: RwLock::new(vec![None; workers]),
             stopped: AtomicBool::new(false),
             stop_suspended: (Mutex::new(0), Condvar::new()),
@@ -10524,10 +10496,7 @@ impl<T: Task> Scheduler<T> {
     /// (ensure_later_interval_nob), OTP-29.1.1.
     pub fn heir_started_interval(&self, pid: Pid) -> Option<u64> {
         let started = self.started_interval(pid)?;
-        let interval = &self.inner.table.interval;
-        if interval.load(Ordering::Relaxed) <= started {
-            interval.fetch_add(1, Ordering::Relaxed);
-        }
+        self.inner.table.ensure_later_interval_nob(started);
         Some(started)
     }
     /// Whether a scheduler is executing the task right now.
@@ -10688,8 +10657,8 @@ impl<T: Task> Scheduler<T> {
             blockers
                 .iter()
                 .take(index)
-                .all(|previous| previous.pid != entry.pid)
-                .then_some(entry.pid)
+                .all(|previous| previous.pid() != entry.pid())
+                .then_some(entry.pid())
         });
         body(blockers.len(), &mut unique)
     }
@@ -10709,15 +10678,11 @@ impl<T: Task> Scheduler<T> {
     // Port of erts/emulator/beam/erl_process.c:8484-8665 (`erts_block_multi_scheduling`), OTP-29.1.1.
     pub fn block_multi_scheduling(
         &self,
-        pid: Pid,
+        p: ProcRef<T>,
         on: bool,
         normal: bool,
         all: bool,
     ) -> SchedulerSuspendResult {
-        if on && self.inner.table.lookup(pid).is_none() {
-            return SchedulerSuspendResult::Invalid;
-        }
-        let entry = SchedulerProcListEntry { pid };
         {
             let mut state = self.inner.scheduler_suspend.lock().unwrap();
             if on {
@@ -10738,11 +10703,12 @@ impl<T: Task> Scheduler<T> {
                 } else {
                     state.full_block.ongoing = true;
                 }
+                let entry = self.erts_proclist_create(p);
                 if queued {
                     if normal {
-                        state.normal_block.change_queue.push_last(entry);
+                        state.normal_block.change_queue.store_last(entry);
                     } else {
-                        state.full_block.change_queue.push_last(entry);
+                        state.full_block.change_queue.store_last(entry);
                     }
                     if full_was_ongoing {
                         SchedulerSuspendResult::YieldDoneMschedBlocked
@@ -10751,9 +10717,9 @@ impl<T: Task> Scheduler<T> {
                     }
                 } else if blocked || (normal && self.inner.config.workers == 1) {
                     if normal {
-                        state.normal_block.blockers.push_last(entry);
+                        state.normal_block.blockers.store_last(entry);
                     } else {
-                        state.full_block.blockers.push_last(entry);
+                        state.full_block.blockers.store_last(entry);
                     }
                     self.inner.apply_multi_scheduling_state(
                         state.full_block.ongoing,
@@ -10767,9 +10733,9 @@ impl<T: Task> Scheduler<T> {
                         SCHDLR_SSPND_CHNG_MSB
                     };
                     if normal {
-                        state.normal_block.change_queue.push_last(entry);
+                        state.normal_block.change_queue.store_last(entry);
                     } else {
-                        state.full_block.change_queue.push_last(entry);
+                        state.full_block.change_queue.store_last(entry);
                     }
                     self.inner.apply_multi_scheduling_state(
                         state.full_block.ongoing,
@@ -10805,9 +10771,9 @@ impl<T: Task> Scheduler<T> {
                     } else {
                         &mut state.full_block
                     };
-                    block.blockers.remove(pid, all);
+                    block.blockers.remove_same(&p, all);
                     if all {
-                        block.change_queue.remove(pid, true);
+                        block.change_queue.remove_same(&p, true);
                     }
                     if block.blockers.is_empty() && block.change_queue.is_empty() {
                         block.ongoing = false;
@@ -10831,37 +10797,58 @@ impl<T: Task> Scheduler<T> {
     // Port of erts/emulator/beam/erl_cpu_topology.c (erts_bind_schedulers,
     // write_schedulers_bind_change), OTP-29.1.1.
     pub fn set_cpu_bindings(&self, bindings: &[Option<usize>]) -> bool {
-        if bindings.len() != self.worker_count() {
+        self.write_schedulers_bind_change(Some(bindings), None)
+    }
+
+    // Port of erts/emulator/beam/erl_cpu_topology.c (update_cpu_groups_maps,
+    // write_schedulers_bind_change), OTP-29.1.1.
+    pub(crate) fn write_schedulers_bind_change(
+        &self,
+        bindings: Option<&[Option<usize>]>,
+        groups_map: Option<crate::natives::erl_cpu_topology::CpuGroupsMap>,
+    ) -> bool {
+        if bindings.is_some_and(|bindings| bindings.len() != self.worker_count()) {
             return false;
         }
-        #[cfg(target_os = "linux")]
         {
+            #[cfg(target_os = "linux")]
             let _cpuinfo_lock = CPUINFO_BIND_LOCK
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *self
+            let mut data = self
                 .inner
                 .cpu_bind_targets
                 .write()
-                .unwrap_or_else(|error| error.into_inner()) = bindings.to_vec();
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            *self
-                .inner
-                .cpu_bind_targets
-                .write()
-                .unwrap_or_else(|error| error.into_inner()) = bindings.to_vec();
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(bindings) = bindings {
+                data.bind_ids.copy_from_slice(bindings);
+            }
+            if let Some(map) = groups_map {
+                data.decentralized_counter_groups_map = map;
+            }
         }
         // Port of erts/emulator/beam/erl_process.c:3932 (erts_sched_notify_check_cpu_bind:
         // ERTS_RUNQ_FLGS_SET(rq, ERTS_RUNQ_FLG_CHK_CPU_BIND), wake_scheduler), OTP-29.1.1.
-        for worker in 0..bindings.len() {
-            self.inner.balance.rqs[worker]
-                .flags
-                .fetch_or(balance::FLG_CHK_CPU_BIND, Ordering::AcqRel);
-            self.inner.balance.rqs[worker].wake_scheduler();
+        if let Some(bindings) = bindings {
+            for worker in 0..bindings.len() {
+                self.inner.balance.rqs[worker]
+                    .flags
+                    .fetch_or(balance::FLG_CHK_CPU_BIND, Ordering::AcqRel);
+                self.inner.balance.rqs[worker].wake_scheduler();
+            }
         }
         true
+    }
+
+    // Port of erts/emulator/beam/erl_cpu_topology.c (erts_get_decentralized_counter_groups_map),
+    // OTP-29.1.1.
+    pub(crate) fn decentralized_counter_groups_map(&self) -> Vec<(i32, i32)> {
+        self.inner
+            .cpu_bind_targets
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .decentralized_counter_groups_map
+            .pairs()
     }
 
     /// Return the CPU ids successfully applied to normal scheduler threads.
@@ -11037,7 +11024,6 @@ mod in_signal_tests {
         type TraceSession = Arc<dyn std::any::Any + Send + Sync>;
         type TraceSessionOwner = Arc<dyn std::any::Any + Send + Sync>;
         type MonitorHalf = ();
-        type SysTask = ();
 
         fn monitor_reference(_: &Self::MonitorHalf) -> u64 {
             0
@@ -11063,17 +11049,11 @@ mod in_signal_tests {
             psflg::MSG_SIG_IN_Q
         );
         input.push(Event {
-            payload: Payload::Signal(Signal::Flush),
+            payload: Signal::Flush,
         });
         assert_eq!(
             input.state().load(Ordering::SeqCst) & psflg::SIG_IN_Q,
             psflg::SIG_IN_Q
-        );
-        let mut inner = SignalQueue::new_unbound();
-        inner.init();
-        assert_eq!(
-            input.take_all_if(|_| true, |queue| inner.append(queue)).0,
-            0
         );
     }
 }
@@ -11102,9 +11082,7 @@ mod spawn_request_tests {
             esdp.with_ctx(c_p, |c_p, ctx| {
                 let this = c_p.task();
                 while let Some(event) = ctx.receive() {
-                    if !event.is_message()
-                        && matches!(event.into_value().payload, Payload::Signal(Signal::Link))
-                    {
+                    if !event.is_message() && matches!(event.into_value().payload, Signal::Link) {
                         this.0.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -11284,7 +11262,8 @@ mod dirty_state_tests {
             .unwrap();
         let pid = child.pid();
         let process = scheduler.inner.table.lookup(pid).unwrap();
-        let rq = run_queue::ProcQueues::<Idle>::new(None, &scheduler.inner.scheduler_data[0], 0);
+        let rq =
+            run_queue::ProcQueues::<Idle>::new(None, &scheduler.inner.scheduler_data[0], 0, false);
         let low = Priority::Low.index();
         let high = Priority::High.index();
         let mut state = psflg::initial(low as u32) | psflg::ACTIVE;
@@ -11935,7 +11914,12 @@ mod proxy_requeue_tests {
         // active_sys_enqueue links the task and elevates the actual priority to it.
         scheduler
             .inner
-            .schedule_process_sys_task(&process, Priority::High, (), fail_state)
+            .schedule_process_sys_task(
+                &process,
+                Priority::High,
+                crate::signals::flush_trace_messages_task(),
+                fail_state,
+            )
             .ok()
             .unwrap();
         assert_eq!(psflg::act_prio(word()), 1);
@@ -11951,7 +11935,12 @@ mod proxy_requeue_tests {
         // A lower task priority does not lower an elevated actual priority.
         scheduler
             .inner
-            .schedule_process_sys_task(&process, Priority::Low, (), fail_state)
+            .schedule_process_sys_task(
+                &process,
+                Priority::Low,
+                crate::signals::flush_trace_messages_task(),
+                fail_state,
+            )
             .ok()
             .unwrap();
         assert_eq!(psflg::act_prio(word()), 1);
@@ -11968,12 +11957,12 @@ mod proxy_requeue_tests {
         // fetch_sys_task: the high task first, the actual priority drops to the low task's;
         // with the last task fetched SYS_TASKS clears and ACT_PRIO = USR_PRIO.
         let (task, qmask) = process.fetch_sys_task(word(), 0);
-        assert_eq!(task.map(|(prio, ())| prio), Some(Priority::High));
+        assert_eq!(task.map(|(prio, _)| prio), Some(Priority::High));
         assert_eq!(qmask, LOW_BIT);
         assert_ne!(word() & psflg::SYS_TASKS, 0);
         assert_eq!(psflg::act_prio(word()), 3);
         let (task, qmask) = process.fetch_sys_task(word(), 0);
-        assert_eq!(task.map(|(prio, ())| prio), Some(Priority::Low));
+        assert_eq!(task.map(|(prio, _)| prio), Some(Priority::Low));
         assert_eq!(qmask, 0);
         assert_eq!(word() & psflg::SYS_TASKS, 0);
         assert_eq!(psflg::act_prio(word()), 3);
@@ -12122,7 +12111,12 @@ mod proxy_requeue_tests {
         // The elevated priority a system task gives: a proxy entry in the high queue.
         scheduler
             .inner
-            .schedule_process_sys_task(&process, Priority::High, (), psflg::EXITING | psflg::FREE)
+            .schedule_process_sys_task(
+                &process,
+                Priority::High,
+                crate::signals::flush_trace_messages_task(),
+                psflg::EXITING | psflg::FREE,
+            )
             .ok()
             .unwrap();
         release.store(true, Ordering::Release);
@@ -12265,7 +12259,7 @@ mod rq_double_enqueue_tests {
                         let _ = inner.schedule_process_sys_task(
                             process,
                             Priority::High,
-                            (),
+                            crate::signals::flush_trace_messages_task(),
                             psflg::EXITING | psflg::FREE,
                         );
                         let state = process.input.state().load(Ordering::Relaxed);
@@ -13197,7 +13191,6 @@ fn suspend_scheduler<T: Task>(
     }
     // Port of erts/emulator/beam/erl_process.c:7860 (suspend_scheduler:
     // erts_sched_check_cpu_bind_prep_suspend after evacuate_run_queue), OTP-29.1.1.
-    #[cfg(target_os = "linux")]
     erts_sched_check_cpu_bind(esdp, true);
     sched_cpu_bind_main_status(id + 1, false);
     // Port of erts/emulator/beam/erl_process.c:3490 (profile_scheduler am_inactive).
@@ -13497,6 +13490,7 @@ fn worker_loop<T: Task>(esdp: &ErtsSchedulerData<T>, id: usize) {
     arinsal_alloc::register_thread(arinsal_alloc::ThreadKind::Scheduler(id + 1))
         .expect("scheduler owns its allocator instance");
     arinsal_term::set_reader_group(id);
+    flxctr_groups_callback(esdp, erts_cpu_group_unbound(esdp));
     arinsal_alloc::mseg::erts_mseg_late_init();
     // Port of erts/emulator/beam/erl_process.c:8784 (sched_thread_func:
     // erts_sched_init_check_cpu_bind, which ends in erts_thr_set_main_status), OTP-29.1.1.
@@ -13529,6 +13523,7 @@ fn init_normal_scheduler_data<T: Task>(
         common: SchedulerData {
             worker: Some(id),
             sched_type: SchedulerType::Normal,
+            flxctr_slot_no: Cell::new(0),
             ref_unique: unique::SchedRefUnique::new_normal(id as u32 + 1),
             match_pseudo_process: Cell::new(None),
             worker_count: inner.config.workers,
@@ -13545,7 +13540,11 @@ fn init_normal_scheduler_data<T: Task>(
         },
         timer_service: Cell::new(None),
         gc_info: Cell::default(),
-        sched_wall_time: SchedulerWallTimeData::Normal(Cell::new(SchedWallTime::default())),
+        // Port of erts/emulator/beam/erl_process.c:826 (init_sched_wall_time), OTP-29.1.1.
+        sched_wall_time: SchedulerWallTimeData::Normal(Cell::new(SchedWallTime {
+            need: inner.balance.utilization_balancing,
+            ..SchedWallTime::default()
+        })),
         normal: Some(NormalSchedulerData {
             local: Local {
                 worker_id: id,
@@ -13619,6 +13618,13 @@ static CPUINFO_AFFINITY: OnceLock<Option<rustix::thread::CpuSet>> = OnceLock::ne
 #[cfg(target_os = "linux")]
 static CPUINFO_BIND_LOCK: RwLock<()> = RwLock::new(());
 
+// Port of erts/emulator/beam/erl_cpu_topology.c (scheduler2cpu_map,
+// decentralized_counter_groups_map), OTP-29.1.1.
+struct CpuBindData {
+    bind_ids: Vec<Option<usize>>,
+    decentralized_counter_groups_map: crate::natives::erl_cpu_topology::CpuGroupsMap,
+}
+
 /// The `ERTS_RUNQ_FLG_CHK_CPU_BIND` test of `continue_check_activities_to_run`: clears the flag
 /// and runs [`erts_sched_check_cpu_bind`] when it is set.
 // Port of erts/emulator/beam/erl_process.c:9841-9854 (continue_check_activities_to_run),
@@ -13628,9 +13634,22 @@ fn erts_sched_chk_cpu_bind_flag<T: Task>(esdp: &ErtsSchedulerData<T>) {
     let flags = &esdp.runq().flags;
     if flags.load(Ordering::Acquire) & balance::FLG_CHK_CPU_BIND != 0 {
         flags.fetch_and(!balance::FLG_CHK_CPU_BIND, Ordering::AcqRel);
-        #[cfg(target_os = "linux")]
         erts_sched_check_cpu_bind(esdp, false);
     }
+}
+
+// Port of erts/emulator/beam/erl_cpu_topology.c (cpu_groups_lookup, flxctr_groups_callback),
+// OTP-29.1.1.
+fn erts_cpu_group_unbound<T: Task>(esdp: &ErtsSchedulerData<T>) -> Option<usize> {
+    let groups = arinsal_ets::flxctr::decentralized_counter_groups();
+    (groups != 0).then(|| (esdp.no() - 1) % groups)
+}
+
+// Port of erts/emulator/beam/erl_cpu_topology.c (flxctr_groups_callback) and
+// erl_flxctr.c (erts_flxctr_set_slot), OTP-29.1.1.
+fn flxctr_groups_callback<T: Task>(esdp: &ErtsSchedulerData<T>, group: Option<usize>) {
+    esdp.flxctr_slot_no
+        .set(group.map_or(0, |group| group as u32 + 1));
 }
 
 /// `erts_sched_check_cpu_bind_post_suspend(esdp)`: a resumed scheduler looks at its binding
@@ -13650,18 +13669,38 @@ fn erts_sched_check_cpu_bind_post_suspend<T: Task>(esdp: &ErtsSchedulerData<T>) 
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_sched_check_cpu_bind), OTP-29.1.1.
 // `prep_suspend` is erl_cpu_topology.c:444 (erts_sched_check_cpu_bind_prep_suspend): a
 // scheduler that suspends unbinds from its CPU.
-#[cfg(target_os = "linux")]
 fn erts_sched_check_cpu_bind<T: Task>(esdp: &ErtsSchedulerData<T>, prep_suspend: bool) {
-    let _cpuinfo_lock = CPUINFO_BIND_LOCK
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut group = erts_cpu_group_unbound(esdp);
+    #[cfg(target_os = "linux")]
+    {
+        let _cpuinfo_lock = CPUINFO_BIND_LOCK
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let targets = esdp
+            .run_queue
+            .cpu_bind_targets
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let requested = targets.bind_ids[esdp.no() - 1];
+        apply_cpu_binding(esdp, if prep_suspend { None } else { requested });
+        if group.is_some()
+            && let Some(logical) = esdp.cpu_id.get().flatten()
+        {
+            group = Some(targets.decentralized_counter_groups_map.lookup(logical));
+        }
+    }
+    if prep_suspend {
+        group = None;
+    }
+    flxctr_groups_callback(esdp, group);
+}
+
+// Port of erts/emulator/beam/erl_cpu_topology.c (erts_sched_check_cpu_bind), OTP-29.1.1.
+#[cfg(target_os = "linux")]
+fn apply_cpu_binding<T: Task>(esdp: &ErtsSchedulerData<T>, requested: Option<usize>) {
     let inner = &*esdp.run_queue;
     let id = esdp.worker.expect("a normal scheduler has its number");
-    let requested = inner
-        .cpu_bind_targets
-        .read()
-        .unwrap_or_else(|error| error.into_inner())[id];
-    let target = if !prep_suspend && id < inner.online_schedulers.load(Ordering::Acquire) {
+    let target = if id < inner.online_schedulers.load(Ordering::Acquire) {
         requested
     } else {
         None
@@ -13976,6 +14015,7 @@ fn init_dirty_scheduler_data<T: Task>(
         common: SchedulerData {
             worker: None,
             sched_type: kind.into(),
+            flxctr_slot_no: Cell::new(0),
             ref_unique: unique::SchedRefUnique::new_dirty(thr_id),
             match_pseudo_process: Cell::new(None),
             worker_count: inner.config.workers,

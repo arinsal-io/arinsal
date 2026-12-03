@@ -43,13 +43,10 @@ impl DriverPort {
             PTMR_NONE => {}
             PTMR_TIMEDOUT => {
                 // Expiry won the timer word and is publishing the timeout task.
-                let task = loop {
-                    if let Some(task) = self.timeout_task.take() {
-                        break task;
-                    }
+                while !self.timeout_task.is_scheduled() {
                     std::thread::yield_now();
-                };
-                task.abort_non_signal();
+                }
+                self.timeout_task.abort();
                 self.timer.store(PTMR_NONE, Ordering::Relaxed);
             }
             timer => self.host.cancel_port_timer(timer),
@@ -85,7 +82,6 @@ impl DriverPort {
     /// io.c:7535 (no_timeout_callback), run by the executing scheduler with the port locked.
     /// Returns the reductions of the task.
     pub(crate) fn run_timeout_task(&self) -> i32 {
-        drop(self.timeout_task.take());
         if self.timer.load(Ordering::Relaxed) != PTMR_TIMEDOUT {
             return 0;
         }

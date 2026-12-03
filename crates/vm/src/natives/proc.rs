@@ -1,7 +1,6 @@
 //! Process configuration and introspection BIFs.
-//! Process introspection port of `erts/emulator/beam/erl_bif_info.c`, OTP-29.1.1.
+//! Port of erts/emulator/beam/erl_bif_info.c and erl_process.c, OTP-29.1.1.
 
-use crate::process::Message;
 use crate::{Process, VmError};
 use arinsal_sched::{Pid, Priority, RunCtx, Signal};
 use arinsal_term::{
@@ -644,17 +643,6 @@ fn pi_ix2locks(index: usize) -> u8 {
     PI_ARGS.get(index).map_or(0, |arg| arg.locks)
 }
 
-/// Scheduler priority named by a `priority` process flag value.
-pub(crate) fn scheduler_priority(name: &str) -> Option<Priority> {
-    match name {
-        "max" => Some(Priority::Max),
-        "high" => Some(Priority::High),
-        "normal" => Some(Priority::Normal),
-        "low" => Some(Priority::Low),
-        _ => None,
-    }
-}
-
 /// Read `ERTS_PSFLGS_GET_USR_PRIO(p->state)` for the process.
 pub(crate) fn user_priority(process: &Process) -> Priority {
     let state = process
@@ -986,7 +974,9 @@ fn process_info_aux(
         13 => Term::small(src.read(process).observed_stack_words() as i64).ok_or_else(badarg)?,
         // Port of erts/emulator/beam/erl_bif_info.c:2060 (ERTS_PI_IX_MEMORY), OTP-29.1.1.
         14 => {
-            let rp = src.read(process);
+            // ERTS_PI_FLAG_FORCE_SIG_SEND lets the target cache external message sizes under MAIN.
+            debug_assert!(!matches!(src, InfoSource::Other(_)));
+            let rp = &mut *process;
             let size = crate::erl_process_dump::erts_process_memory(rp);
             *info_reds = info_reds.saturating_add((rp.heap.abi.sig_qs.mq_len / 4) as i32);
             info_uint(factory, process, *reserve, size)
@@ -2054,14 +2044,38 @@ fn dictionary_lookup(selector: Term) -> Option<(Term, Term)> {
     (tag == Term::atom(arinsal_term::atoms::DICTIONARY)).then_some((key, selector))
 }
 
-/// `module:function/arity + offset` of a code address, as `print_function_from_pc` prints it.
-fn function_from_pc(pc: usize) -> Option<String> {
-    let mfa = crate::beam_ranges::erts_find_function_from_pc(pc)?;
-    let (module, function, arity) = crate::native_bridge::mfa_names(mfa);
-    Some(format!(
-        "{module}:{function}/{arity} + {}",
-        pc - crate::native_bridge::erts_codemfa_to_code(mfa)
-    ))
+// Port of erts/emulator/beam/erl_process.c:14938-14967 (print_function_from_pc and
+// erts_internal_fun_description_from_pc), OTP-29.1.1.
+fn print_function_from_pc(text: &mut Vec<u8>, pc: usize) {
+    use std::io::Write as _;
+
+    if let Some(mfa) = crate::beam_ranges::erts_find_function_from_pc(pc) {
+        arinsal_term::printf_term::erts_printf_t(
+            text,
+            crate::native_hooks::from_raw(mfa.module),
+            -1,
+        );
+        text.push(b':');
+        arinsal_term::printf_term::erts_printf_t(
+            text,
+            crate::native_hooks::from_raw(mfa.function),
+            -1,
+        );
+        let offset = pc as isize - std::ptr::from_ref(mfa) as isize;
+        let _ = write!(text, "/{} + {offset}", mfa.arity);
+    } else {
+        let description = match pc {
+            0 => "invalid",
+            pc if pc == crate::beam_jit_main::beam_exit() => "<terminate process>",
+            pc if pc == crate::beam_jit_main::beam_continue_exit() => {
+                "<continue terminate process>"
+            }
+            pc if pc == crate::beam_jit_main::beam_normal_exit() => "<terminate process normally>",
+            pc if pc == crate::beam_jit_main::beam_i_line_breakpoint_cleanup() => "<breakpoint>",
+            _ => "unknown function",
+        };
+        text.extend_from_slice(description.as_bytes());
+    }
 }
 
 /// The process's code address: erts `c_p->i`. A process woken in native code handles its
@@ -2072,22 +2086,9 @@ fn native_position(process: &Process) -> Option<usize> {
         .or_else(|| Some(process.heap.abi.i as usize).filter(|&pc| pc != 0))
 }
 
-/// `module:function/arity + offset` of a native code address.
-fn pc_description(word: Term, native: bool) -> String {
-    let address = word.tagged_word() as usize;
-    let is_native = native || arinsal_term::is_cp(address as u64);
-    if is_native && let Some(text) = function_from_pc(address) {
-        return text;
-    }
-    "unknown function".into()
-}
-
 /// The text of `process_info(Pid, backtrace)`: program counter and the stack, innermost first.
 // Port of erts/emulator/beam/erl_process.c:14896 (erts_stack_dump), :14911
 // (erts_program_counter_info), :14970 (stack_element_dump), OTP-29.1.1.
-// The `backtrace` item is always answered by the target while it handles the request
-// signal (`ERTS_PI_FLAG_FORCE_SIG_SEND`), so the target is in a running state when
-// `erts_program_counter_info` reads it and prints neither `arity = N` nor the registers.
 fn backtrace_text(process: &mut Process) -> Result<Vec<u8>, VmError> {
     if process
         .self_pid()
@@ -2099,50 +2100,31 @@ fn backtrace_text(process: &mut Process) -> Result<Vec<u8>, VmError> {
 }
 
 fn backtrace_with(process: &Process) -> Vec<u8> {
+    use arinsal_sched::psflg;
     use std::io::Write as _;
+    use std::sync::atomic::Ordering;
+
     let mut text: Vec<u8> = Vec::new();
-    // Port of erts/emulator/beam/erl_process.c:14916 (erts_program_counter_info prints p->i)
-    // and bif.h:322 (`p->i = beam_bif_export_trap`), OTP-29.1.1. A trapped BIF is not inside
-    // the caller's native function; the PC is the export-trap entry.
-    let export_trap = process.heap.abi.i as usize == crate::bif_traps::bif_export_trap_pc();
-    let native_pc = process
-        .native_pc()
-        .filter(|pc| {
-            arinsal_term::is_cp(*pc as u64)
-                && crate::beam_ranges::erts_find_function_from_pc(*pc).is_some()
-        })
-        .or_else(|| {
-            let pc = process.native_call_pc;
-            (pc != 0
-                && arinsal_term::is_cp(pc as u64)
-                && crate::beam_ranges::erts_find_function_from_pc(pc).is_some())
-            .then_some(pc)
-        });
-    let dirty_continuation =
-        crate::erl_nfunc_sched::trampoline_mfa(&process.psd, process.heap.abi.i as usize);
-    // Port of erts/emulator/beam/erl_process.c:14956 (print_function_from_pc), OTP-29.1.1.
-    let (address, description) = if let Some((module, function, arity)) = dirty_continuation {
-        // erts has already set p->i to the scheduled dirty continuation while it waits to run;
-        // that continuation has no code address here.
-        (0, format!("{module}:{function}/{arity} + 0"))
-    } else {
-        match native_pc {
-            Some(pc) => (pc, pc_description(Term::NIL, true)),
-            None => (0, "unknown function".to_owned()),
+
+    // erl_process.c:14911 (erts_program_counter_info). The export-trap entry set by
+    // bif.h:322 (ERTS_BIF_PREP_TRAP) and the dirty wrapper set by erl_nfunc_sched.c
+    // (erts_nfunc_schedule) both lie outside the loaded module code ranges.
+    let pc = process.heap.abi.i as usize;
+    let _ = write!(text, "Program counter: {pc:#018x} (");
+    print_function_from_pc(&mut text, pc);
+    text.extend_from_slice(b")\n");
+    let state = process
+        .signal_probe()
+        .expect("backtrace target has a process table entry")
+        .proc_state()
+        .load(Ordering::Acquire);
+    if state & (psflg::RUNNING | psflg::RUNNING_SYS | psflg::GC) == 0 {
+        let _ = writeln!(text, "arity = {}", process.heap.abi.arity);
+        for &arg in process.arg_reg() {
+            text.extend_from_slice(b"   ");
+            arinsal_term::printf_term::erts_printf_t(&mut text, arg, i32::MAX);
+            text.push(b'\n');
         }
-    };
-    let description = match native_pc {
-        Some(pc) if dirty_continuation.is_none() => function_from_pc(pc).unwrap_or(description),
-        _ => description,
-    };
-    if export_trap {
-        let _ = writeln!(
-            text,
-            "Program counter: {:#018x} (unknown function)",
-            crate::bif_traps::bif_export_trap_pc()
-        );
-    } else {
-        let _ = writeln!(text, "Program counter: {address:#018x} ({description})");
     }
     let base = process.heap.heap_cursor().1 as usize;
     let mut yreg = 0usize;
@@ -2161,15 +2143,9 @@ fn backtrace_with(process: &Process) -> Vec<u8> {
         let trace_frame = crate::trace::TraceFrameKind::of(raw).is_some();
         if native_return || normal_exit || trace_frame {
             let slot = base.wrapping_add(index * 8);
-            let description = if normal_exit {
-                "<terminate process normally>".into()
-            } else {
-                pc_description(word, native_return)
-            };
-            let _ = writeln!(
-                text,
-                "\n{slot:#018x} Return addr {raw:#018x} ({description})"
-            );
+            let _ = write!(text, "\n{slot:#018x} Return addr {raw:#018x} (");
+            print_function_from_pc(&mut text, raw);
+            text.extend_from_slice(b")\n");
             yreg = 0;
             continue;
         }
@@ -2179,8 +2155,9 @@ fn backtrace_with(process: &Process) -> Vec<u8> {
             // Port of erts/emulator/beam/erl_process.c:14992-14995 (stack_element_dump), OTP-29.1.1:
             // the catch's handler pc and its function.
             let pc = crate::stacktrace::native_catch_address(word).unwrap_or(0);
-            let description = function_from_pc(pc).unwrap_or_else(|| "unknown function".into());
-            let _ = writeln!(text, "Catch {pc:#018x} ({description})");
+            let _ = write!(text, "Catch {pc:#018x} (");
+            print_function_from_pc(&mut text, pc);
+            text.extend_from_slice(b")\n");
         } else {
             // stack_element_dump: `%T\n` with the default print budget.
             text.extend(super::sys::printf_t(word, -1));
@@ -2471,7 +2448,7 @@ fn erts_have_non_prio_elev_sys_tasks(ctx: &RunCtx<'_, Process>) -> bool {
             let prio = qmask.trailing_zeros() as usize;
             if queues
                 .queue(prio)
-                .any(|task| !matches!(task.op, crate::signals::RemoteOp::PrioSig { .. }))
+                .any(|task| !matches!(task.ty(), crate::signals::RemoteOp::PrioSig))
             {
                 return true;
             }
@@ -2496,10 +2473,9 @@ pub(crate) fn process_flag_3(
     let Some(pid) = Pid::from_term(target) else {
         return Ok(Term::atom(arinsal_term::atoms::BADTYPE));
     };
-    let args = ProcessFlag3Args {
-        flag: Message::copy_term(flag),
-        value: Message::copy_term(value),
-    };
+    // `pf3a->flag` and `pf3a->value`, copied into `pf3a->heap`.
+    let ([flag, value], heap) = crate::process::copy_struct_own_heap([flag, value]);
+    let args = ProcessFlag3Args { flag, value, heap };
     match crate::process::erts_proc_sig_send_rpc_request(
         process,
         pid,
@@ -2512,10 +2488,13 @@ pub(crate) fn process_flag_3(
     }
 }
 
-/// `ErtsProcessFlag3Args`.
+/// `ErtsProcessFlag3Args`: `flag` and `value` in the argument's own heap (`oh`, `heap`),
+/// freed with it once `exec_process_flag_3` has used them in place.
+// Port of erts/emulator/beam/bif.c:2238 (ErtsProcessFlag3Args), OTP-29.1.1.
 pub(crate) struct ProcessFlag3Args {
-    flag: Message,
-    value: Message,
+    flag: Term,
+    value: Term,
+    heap: Option<arinsal_term::message::NodeFragment>,
 }
 
 // Port of erts/emulator/beam/bif.c:1897 (process_flag_aux), OTP-29.1.1.
@@ -2603,15 +2582,10 @@ fn exec_process_flag_3(
     if proc_is_exiting(ctx) {
         return Term::atom(arinsal_term::atoms::BADARG);
     }
-    let flag = args
-        .flag
-        .decode_into(c_p)
-        .expect("a process_flag RPC argument has a valid term layout");
-    let value = args
-        .value
-        .decode_into(c_p)
-        .expect("a process_flag RPC argument has a valid term layout");
-    process_flag_aux(c_p, flag, value)
+    let res = process_flag_aux(c_p, args.flag, args.value);
+    // `erts_cleanup_offheap(&pf3a->oh)`, `erts_free(ERTS_ALC_T_PF3_ARGS, arg)`.
+    drop(args.heap);
+    res
 }
 
 /// Replaces the saved-call buffer and returns the previous size.
