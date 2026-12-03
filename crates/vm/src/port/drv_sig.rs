@@ -155,8 +155,8 @@ fn queue_port_sched_op_reply(
         from,
         REPLY_WORDS + words,
         |heap| build(heap).map(|value| wrap_port_reply(heap, reference, value)),
-        |node| {
-            let _ = scheduler.erts_queue_message(receiver, node);
+        |node, locks| {
+            let _ = scheduler.erts_queue_message(receiver, locks, node);
         },
     )
 }
@@ -715,7 +715,7 @@ fn call_driver_call(
 fn decode_port_call_result(
     heap: &mut MessageHeapBuilder<'_>,
     words: usize,
-    body: crate::natives::external_dec_size::ValidatedBytes<'_>,
+    body: arinsal_external::external_dec_size::ValidatedBytes<'_>,
 ) -> Option<Term> {
     let term = erts_decode_ext(&mut HeapReservation::new(heap, words), body)?;
     Some(TermBuilder::new(heap).tuple2(Term::atom(arinsal_term::atoms::OK), term))
@@ -794,7 +794,7 @@ pub(super) fn info(
                 })
             });
             Message::factory_trim_and_close(&mut node);
-            let _ = reply.scheduler.erts_queue_message(receiver, node);
+            let _ = reply.scheduler.erts_queue_message(receiver, 0, node);
         });
         REDS_INFO
     });

@@ -17,6 +17,7 @@ arinsal_alloc = { path = "../alloc" }
 arinsal_erts_process = { path = "../erts_process" }
 arinsal_term.workspace = true
 arinsal_etf.workspace = true
+arinsal_external = { path = "../external" }
 arinsal_arith.workspace = true
 arinsal_maps.workspace = true
 arinsal_thr_progress.workspace = true

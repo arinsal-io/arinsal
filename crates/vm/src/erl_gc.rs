@@ -69,8 +69,8 @@ fn reply_gc_info(
         from,
         words,
         |heap| build_gc_info_reply(heap, request.reference, esdp.no(), collections, reclaimed),
-        |node| {
-            let _ = arinsal_sched::erts_queue_message(esdp, receiver, node);
+        |node, locks| {
+            let _ = arinsal_sched::erts_queue_message(esdp, receiver, locks, node);
         },
     );
 }

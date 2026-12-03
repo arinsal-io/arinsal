@@ -430,7 +430,10 @@ pub(crate) fn export_get_or_make_stub(
 
 pub(crate) mod copy;
 pub(crate) mod dist_ext;
-pub use copy::{BlockHeap, cleanup_off_heap, copy_ets_element_into, for_each_off_heap_binary};
+pub use copy::{
+    BlockHeap, cleanup_off_heap, cleanup_off_heap_comp, copy_ets_element_into,
+    for_each_off_heap_binary, for_each_off_heap_binary_comp,
+};
 pub mod estack;
 pub(crate) mod heap_frag;
 /// `ERTS_INVALID_HFRAG_PTR` (erl_gc.h), the `live_hf_end` of a collection no BIF epilogue started.
@@ -2734,6 +2737,61 @@ pub(crate) fn init_refc_sub_bits(
     crate::heap::store(hp.wrapping_add(2), start as u64);
     crate::heap::store(hp.wrapping_add(3), (start + size) as u64);
     crate::heap::store(hp.wrapping_add(4), bin_ref.bits());
+    Term::from_ptr(hp, 2)
+}
+
+/// Reconstruct an ETS bitstring with an aligned SubBits and BinRef in the destination heap.
+///
+/// # Safety
+/// The byte records must come from a live compressed ETS field, whose BinRef retains the
+/// binary and, for a slice, keeps the SubBits base address valid.
+// Port of erts/emulator/beam/external.c (dec_term, [BIT_]BINARY_INTERNAL_REF), OTP-29.1.1.
+pub unsafe fn decode_ets_binary<H: crate::HeapAlloc + ?Sized>(
+    heap: &mut H,
+    sub_bits: Option<&[u8]>,
+    bin_ref: &[u8],
+) -> Result<Term, crate::TermError> {
+    let binary = u64::from_ne_bytes(bin_ref[8..16].try_into().unwrap()) as *const u64;
+    // SAFETY: the encoded BinRef owns a count. Borrow it long enough to acquire a new count.
+    let saved = std::mem::ManuallyDrop::new(unsafe {
+        arinsal_alloc::raw::OwnedBinaryRef::from_raw_held(binary)
+    });
+    let owner = saved.try_clone().ok_or(crate::TermError::SystemLimit)?;
+    let capacity = owner.capacity().expect("live Binary");
+    let hp = heap.alloc_halloc(8);
+    let br = hp.wrapping_add(5);
+    let br_term = Term::from_ptr(br, 2);
+    crate::heap::store(br, u64::from_ne_bytes(bin_ref[..8].try_into().unwrap()));
+    crate::heap::store(br.wrapping_add(1), binary as u64);
+    let result = if let Some(sub) = sub_bits {
+        // SAFETY: sub holds the stored ErlSubBits and hp starts its disjoint, aligned copy.
+        unsafe {
+            std::ptr::copy_nonoverlapping(sub.as_ptr(), hp.cast::<u8>(), 5 * size_of::<u64>())
+        };
+        crate::heap::store(hp.wrapping_add(4), br_term.bits());
+        Term::from_ptr(hp, 2)
+    } else {
+        init_refc_sub_bits(hp, br_term, owner.payload_ptr() as usize, 0, capacity * 8)
+    };
+    heap.link_bin_ref(br, false, (capacity / 8) as u64, Some(owner));
+    Ok(result)
+}
+
+/// Reconstruct an ETS magic reference on the destination off-heap chain.
+///
+/// # Safety
+/// The byte record must come from a live compressed ETS field that owns its magic binary.
+// Port of erts/emulator/beam/external.c (dec_term, MAGIC_REF_INTERNAL_REF), OTP-29.1.1.
+pub unsafe fn decode_ets_magic_ref<H: crate::HeapAlloc + ?Sized>(
+    heap: &mut H,
+    thing: &[u8],
+) -> Term {
+    let binary = u64::from_ne_bytes(thing[8..16].try_into().unwrap());
+    let owner = crate::MagicBin::thing_owner(binary, true);
+    let hp = heap.alloc_halloc(3);
+    crate::heap::store(hp, u64::from_ne_bytes(thing[..8].try_into().unwrap()));
+    crate::heap::store(hp.wrapping_add(1), binary);
+    heap.link_magic_ref(hp, owner);
     Term::from_ptr(hp, 2)
 }
 

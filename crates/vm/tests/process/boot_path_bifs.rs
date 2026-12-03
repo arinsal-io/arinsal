@@ -15,6 +15,9 @@ err(F) ->
         error:Reason -> {error, Reason}
     end.
 
+rpc_result(Ref) when is_reference(Ref) ->
+    receive {Ref, Result} -> Result end.
+
 run(term2list) ->
     Pid = self(),
     PidText = pid_to_list(Pid),
@@ -33,6 +36,19 @@ run(process_flag_3) ->
      4 = erts_internal:process_flag(self(), save_calls, 0),
      badarg = erts_internal:process_flag(self(), trap_exit, true),
      badtype = erts_internal:process_flag(not_a_pid, save_calls, 0)};
+run(rpc_process_flag_3) ->
+    {Pid, Mon} = spawn_monitor(fun() -> receive stop -> ok end end),
+    Set = erts_internal:process_flag(Pid, save_calls, 4),
+    Before = rpc_result(Set),
+    Clear = erts_internal:process_flag(Pid, save_calls, 0),
+    After = rpc_result(Clear),
+    Pid ! stop,
+    receive {'DOWN', Mon, process, Pid, normal} -> ok end,
+    Duplicates = receive
+                     {Ref, _} when Ref =:= Set; Ref =:= Clear -> duplicate
+                 after 0 -> none
+                 end,
+    {Before, After, Duplicates, erts_internal:process_flag(Pid, save_calls, 4)};
 run(group_leader_3) ->
     Ref = make_ref(),
     {erts_internal:group_leader(self(), self(), Ref),
@@ -84,6 +100,11 @@ fn term2list_bifs_match_otp() {
 #[test]
 fn process_flag_3_matches_otp() {
     with_erl("process_flag/3", "process_flag_3");
+}
+
+#[test]
+fn rpc_process_flag_3_matches_otp() {
+    with_erl("remote process_flag/3", "rpc_process_flag_3");
 }
 
 #[test]

@@ -9,8 +9,8 @@ use crate::raw::hash_table::{
 };
 use crate::raw::{FixedDeletionState, FixedDeletions};
 use crate::{
-    EtsError, HashDbTerm, HashScanEnd, MEM_COUNTER_ID, NITEMS_COUNTER_ID, StoredTerm, TableOptions,
-    TableType, WriteConcurrency, with_update_default,
+    EtsError, HASH_DBTERM_OFFSET, HashDbTerm, HashScanEnd, MEM_COUNTER_ID, NITEMS_COUNTER_ID,
+    StoredTerm, TableOptions, TableType, WriteConcurrency, with_update_default,
 };
 use arinsal_term::{HeapAlloc, Term, global_atoms, internal_hash};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -135,7 +135,6 @@ pub(super) struct SourceInsertOptions {
     pub(super) table_type: TableType,
     pub(super) keypos: usize,
     pub(super) compressed: bool,
-    pub(super) prefix_words: usize,
     pub(super) new_only: bool,
 }
 
@@ -215,7 +214,7 @@ pub(super) struct HashDbHandle<'b> {
     fixdel: &'b FixedDeletions,
     counters: &'b FlxCtr,
     locks: &'b HashLocks,
-    expanded: Option<super::DbUpdateTuple>,
+    update: super::DbUpdateHandle,
 }
 
 /// The table work `db_finalize_dbterm_hash` leaves for after the stripe unlock.
@@ -263,7 +262,7 @@ fn db_lookup_dbterm_hash<'b, H: HeapAlloc>(
         with_update_default(heap, keypos, key, default, |object| {
             if let Some(node) = link.as_mut() {
                 let delta =
-                    StoredTerm::replace_from_input(node, object, options.compressed, keypos, 2)?;
+                    StoredTerm::replace_from_input(node, object, options.compressed, keypos)?;
                 counters.add(MEM_COUNTER_ID, delta);
                 node.prefix.set_pseudo_deleted(false);
                 add_nitems(counters, locks, hash, 1);
@@ -273,7 +272,6 @@ fn db_lookup_dbterm_hash<'b, H: HeapAlloc>(
                 object,
                 options.compressed,
                 keypos,
-                2,
             )?;
             node.prefix.set_hvalue(hash);
             counters.add(MEM_COUNTER_ID, node.db_size_words() as isize);
@@ -282,6 +280,7 @@ fn db_lookup_dbterm_hash<'b, H: HeapAlloc>(
         })?
     };
     // Both the existing and new records reach Ldone in db_lookup_dbterm_hash.
+    let update = super::DbUpdateHandle::new(link.as_ref().expect("the handle holds its record"));
     Ok(Some(HashDbHandle {
         link,
         new,
@@ -290,7 +289,7 @@ fn db_lookup_dbterm_hash<'b, H: HeapAlloc>(
         fixdel,
         counters,
         locks,
-        expanded: None,
+        update,
     }))
 }
 
@@ -302,10 +301,10 @@ impl HashDbHandle<'_> {
     }
 
     #[inline(always)]
-    pub(super) fn record(&mut self) -> (&mut HashDbTerm, &mut Option<super::DbUpdateTuple>) {
+    pub(super) fn record(&mut self) -> (&mut HashDbTerm, &mut super::DbUpdateHandle) {
         (
             self.link.as_mut().expect("the handle holds its record"),
-            &mut self.expanded,
+            &mut self.update,
         )
     }
 
@@ -324,10 +323,9 @@ impl HashDbHandle<'_> {
             free: None,
         };
         let mut result = Ok(());
-        if let Some(tuple) = self.expanded.take()
-            && ok
-        {
-            match super::db_finalize_resize(self.dbterm(), options, tuple) {
+        if self.update.must_resize() && (ok || self.new == HashNewObject::No) {
+            let (row, update) = self.record();
+            match update.finalize_resize(row, options) {
                 Ok(old) => {
                     finalized.free = Some(old);
                     let words = self.dbterm().db_size_words() as isize;
@@ -2085,7 +2083,7 @@ fn put_in_bucket(
         let mut at_group_head = true;
         let mut revived = None;
         while let Some(node) = cursor.as_deref_mut().filter(|node| has_key(node)) {
-            if node.exact_eq_stored(&object) {
+            if node.exact_eq_stored(&object, keypos, HASH_DBTERM_OFFSET) {
                 if !node.prefix.pseudo_deleted() {
                     free_term(counters, object);
                     return (true, None, extra_reds);
@@ -2153,13 +2151,7 @@ fn put_term_in_bucket(
             return Ok((false, None));
         }
         // replace_dbterm: the stored term is rewritten in the existing block.
-        let result = StoredTerm::replace_from_input(
-            node,
-            term,
-            options.compressed,
-            options.keypos,
-            options.prefix_words,
-        );
+        let result = StoredTerm::replace_from_input(node, term, options.compressed, options.keypos);
         match result {
             Ok(delta) => {
                 if delta != 0 {
@@ -2191,7 +2183,7 @@ fn put_term_in_bucket(
         let mut at_group_head = true;
         let mut revived = None;
         while let Some(node) = cursor.as_deref_mut().filter(|node| has_key(node)) {
-            if node.exact_eq_input(term) {
+            if node.exact_eq_input(term, options.keypos, HASH_DBTERM_OFFSET) {
                 if !node.prefix.pseudo_deleted() {
                     return Ok((true, None));
                 }
@@ -2215,12 +2207,8 @@ fn put_term_in_bucket(
         }
     }
 
-    let mut object = StoredTerm::copy_for_table::<crate::HashPrefix>(
-        term,
-        options.compressed,
-        options.keypos,
-        options.prefix_words,
-    )?;
+    let mut object =
+        StoredTerm::copy_for_table::<crate::HashPrefix>(term, options.compressed, options.keypos)?;
     object.prefix.set_hvalue(hvalue);
     counters.add(MEM_COUNTER_ID, object.db_size_words() as isize);
     object.prefix.next = link.take();
@@ -2301,7 +2289,7 @@ fn erase_object_in_bucket(
         let same_key = node.prefix.hvalue() == hvalue && exact_key(node.key(keypos), key);
         if same_key && !node.prefix.pseudo_deleted() {
             nkeys += 1;
-            if node.exact_eq_term(object) {
+            if node.exact_eq_input(object, keypos, HASH_DBTERM_OFFSET) {
                 count += 1;
                 if nkeys == 1 && add_fixed_deletion() {
                     node.prefix.set_pseudo_deleted(true);
@@ -2355,7 +2343,7 @@ fn take_in_bucket<H: HeapAlloc>(
     let mut memory_delta = 0;
     while let Some(mut node) = link.take() {
         if !node.prefix.pseudo_deleted() {
-            values.push(node.copy_out(dst)?);
+            values.push(node.copy_out(keypos, HASH_DBTERM_OFFSET, dst)?);
         }
         count += 1;
         // Pseudo remove only the first node (no need to keep several of the same key).

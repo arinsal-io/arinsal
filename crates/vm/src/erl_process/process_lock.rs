@@ -1127,7 +1127,7 @@ mod tests {
             let receiver = inner.table.lookup(receiver_pid).unwrap();
             let monitor = crate::plain_event_node(crate::Signal::Monitor { half: () });
             let monitor_node = monitor.raw_header();
-            crate::hold_pending_signal(inner, None, receiver_pid, monitor);
+            crate::hold_pending_signal(inner, None, Some(&tracee), receiver_pid, monitor);
             assert!(sending_scheduler.enif_send_trace(
                 &tracee,
                 Some(tracee_pid),

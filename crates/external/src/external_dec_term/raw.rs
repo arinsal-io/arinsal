@@ -5,6 +5,65 @@
 
 use super::super::external_dec_size::ValidatedBytes;
 use arinsal_term::raw::HeapSlotPtr;
+use arinsal_term::{Atom, ExportEntry, HeapAlloc, HeapReservation, Term, TermError};
+
+unsafe extern "Rust" {
+    fn erts_active_export_entry(mfa: (Atom, Atom, u32)) -> Option<&'static ExportEntry>;
+}
+
+// Port of erts/emulator/beam/external.c (dec_term, EXPORT_EXT), OTP-29.1.1.
+pub(super) fn active_export_exists(mfa: (Atom, Atom, u32)) -> bool {
+    // SAFETY: export.c's runtime provider uses this Rust ABI and retains its table entries.
+    unsafe { erts_active_export_entry(mfa).is_some() }
+}
+
+/// Decode the first field from a trusted compressed ETS row into its heap factory.
+///
+/// # Safety
+/// `bytes` must begin with a complete term written by `erts_encode_ext_ets`. The row and
+/// all its off-heap references must remain live throughout this call.
+// Port of erts/emulator/beam/external.c (erts_decode_ext_ets), OTP-29.1.1.
+pub unsafe fn erts_decode_ext_ets<H: HeapAlloc + ?Sized>(
+    heap: &mut HeapReservation<'_, H>,
+    bytes: &[u8],
+) -> Result<Term, TermError> {
+    let mut result = 0;
+    let slot = HeapSlotPtr::from_ptr(&mut result).expect("result slot");
+    let mut flags = super::DecFlags {
+        safe: false,
+        internal_nc: true,
+        attab: None,
+        binp: None,
+    };
+    super::dec_term(
+        heap,
+        ValidatedBytes::ets(bytes),
+        0,
+        Some(slot),
+        None,
+        &mut flags,
+    )?;
+    Ok(arinsal_term::raw::term_from_bits(result))
+}
+
+// Port of erts/emulator/beam/external.c (dec_term, [BIT_]BINARY_INTERNAL_REF), OTP-29.1.1.
+pub(super) fn ets_binary<H: HeapAlloc + ?Sized>(
+    fac: &mut HeapReservation<'_, H>,
+    sub_bits: Option<&[u8]>,
+    bin_ref: &[u8],
+) -> Result<Term, TermError> {
+    // SAFETY: the trusted ETS reader is the only source of internal binary records.
+    unsafe { arinsal_term::raw::decode_ets_binary(fac, sub_bits, bin_ref) }
+}
+
+// Port of erts/emulator/beam/external.c (dec_term, MAGIC_REF_INTERNAL_REF), OTP-29.1.1.
+pub(super) fn ets_magic_ref<H: HeapAlloc + ?Sized>(
+    fac: &mut HeapReservation<'_, H>,
+    thing: &[u8],
+) -> Result<Term, TermError> {
+    // SAFETY: the trusted ETS reader is the only source of internal magic records.
+    Ok(unsafe { arinsal_term::raw::decode_ets_magic_ref(fac, thing) })
+}
 
 /// `dec_term`'s `ep`: a pointer into input that `decoded_size` validated, so a hot loop keeps
 /// one register for the cursor as the C code does.

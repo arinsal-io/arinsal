@@ -5,8 +5,8 @@
 //! `B2TDecodeContext`), OTP-29.1.1.
 
 mod raw;
+pub use raw::erts_decode_ext_ets;
 
-use super::external_dec::{B2T_MEMCPY_FACTOR, B2tState};
 use super::external_dec_size::ValidatedBytes;
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_term::raw::pstack::{PStack, SavedPStack};
@@ -21,12 +21,31 @@ use smallvec::SmallVec;
 /// `ATOM_CACHE_REF` (external.h).
 const ATOM_CACHE_REF: u8 = 82;
 
+// Port of erts/emulator/beam/external.c:1916, OTP-29.1.1.
+const B2T_MEMCPY_FACTOR: usize = 8;
+
+/// The ordered states of binary-to-term preparation, sizing and decoding.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum B2tState {
+    Prepare,
+    UncompressChunk,
+    SizeInit,
+    Size,
+    DecodeInit,
+    Decode,
+    DecodeList,
+    DecodeTuple,
+    DecodeString,
+    DecodeBinary,
+    Done,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Reader<'a> {
     pub(super) validated: ValidatedBytes<'a>,
     cur: raw::Cursor<'a>,
 }
-impl Reader<'_> {
+impl<'a> Reader<'a> {
     pub(super) fn at(&self) -> usize {
         self.cur.offset(self.validated)
     }
@@ -39,7 +58,7 @@ impl Reader<'_> {
     pub(super) fn cur_skip(&mut self, n: usize) {
         self.cur.skip(n);
     }
-    pub(super) fn take(&mut self, n: usize) -> Result<&[u8], TermError> {
+    pub(super) fn take(&mut self, n: usize) -> Result<&'a [u8], TermError> {
         Ok(self.cur.take(n))
     }
     pub(super) fn u8(&mut self) -> Result<u8, TermError> {
@@ -84,6 +103,19 @@ impl Reader<'_> {
             .ok_or(TermError::BadArg)
     }
 
+    // Port of erts/emulator/beam/external.c (dec_atom, ATOM_INTERNAL_REF), OTP-29.1.1.
+    fn dec_atom_internal_ref(&mut self, tag: u8) -> Result<Term, TermError> {
+        let n = if tag == crate::ATOM_INTERNAL_REF2 {
+            u32::from(self.u16()?)
+        } else {
+            let b = self.take(3)?;
+            u32::from_be_bytes([0, b[0], b[1], b[2]])
+        };
+        let atom = Atom(n);
+        global_atoms().text(atom).ok_or(TermError::BadArg)?;
+        Ok(Term::atom(atom))
+    }
+
     // Port of erts/emulator/beam/external.c (dec_term, STRING_EXT and B2TDecodeString),
     // OTP-29.1.1. The last cdr is NIL until a resumed slice extends the string.
     #[inline]
@@ -102,12 +134,18 @@ impl<'a> Reader<'a> {
     /// `edep->attab` (an error without a translation table or past its size).
     // Port of erts/emulator/beam/external.c (dec_atom), OTP-29.1.1.
     pub(super) fn dec_atom(&mut self, flags: &DecFlags<'_>) -> Result<Term, TermError> {
-        let (len, encoding) = match self.cur.u8() {
+        let tag = self.cur.u8();
+        let (len, encoding) = match tag {
             100 => (self.cur.u16() as usize, AtomEncoding::Latin1),
             115 => (self.cur.u8() as usize, AtomEncoding::Latin1),
             118 => (self.cur.u16() as usize, AtomEncoding::Utf8),
             119 => (self.cur.u8() as usize, AtomEncoding::Utf8),
             ATOM_CACHE_REF => return self.dec_atom_cache_ref(flags),
+            crate::ATOM_INTERNAL_REF2 | crate::ATOM_INTERNAL_REF3
+                if self.validated.internal_tags() =>
+            {
+                return self.dec_atom_internal_ref(tag);
+            }
             _ => return Err(TermError::BadArg),
         };
         self.dec_atom_text(len, encoding, flags.safe)
@@ -136,13 +174,16 @@ pub(crate) struct DecTermMap {
 /// `B2TDecodeContext` (`ctx->u.dc`).
 // Port of erts/emulator/beam/external.c (B2TDecodeContext), OTP-29.1.1.
 #[derive(Default)]
-pub(crate) struct B2tDecodeContext {
-    pub(crate) ep: usize,
+pub struct B2tDecodeContext {
+    /// Byte offset at the saved cursor.
+    pub ep: usize,
     /// `res`: the root word; `next` starts at its address, so the context must not move while
     /// a decode is in progress (it lives in the trap's magic binary, as in erts).
-    pub(crate) res: u64,
-    pub(crate) next: Option<HeapSlotPtr>,
-    pub(crate) factory: Option<HeapFactory>,
+    pub res: u64,
+    /// Head of the work list threaded through the output slots.
+    pub next: Option<HeapSlotPtr>,
+    /// Heap reservation suspended between slices.
+    pub factory: Option<HeapFactory>,
     pub(crate) remaining_n: usize,
     pub(crate) remaining_bytes: usize,
     /// `map_array` saved across a yield (`PSTACK_SAVE`).
@@ -152,23 +193,30 @@ pub(crate) struct B2tDecodeContext {
 /// `flags` of `dec_term`: `ERTS_DIST_EXT_BTT_SAFE` and `ERTS_DIST_EXT_INTERNAL_NC`;
 /// `attab` is `edep->attab` when `edep` has
 /// `ERTS_DIST_EXT_ATOM_TRANS_TAB` (a distribution payload), `None` for `edep == NULL`.
-pub(crate) struct DecFlags<'e> {
-    pub(crate) safe: bool,
-    pub(crate) internal_nc: bool,
-    pub(crate) attab: Option<&'e [Atom]>,
+pub struct DecFlags<'e> {
+    /// Reject new atoms and unknown exports.
+    pub safe: bool,
+    /// Interpret a NIL node name as the current node.
+    pub internal_nc: bool,
+    /// Atom translation table from the distribution header.
+    pub attab: Option<&'e [Atom]>,
     /// `edep->data->binp` and the offset in its bytes of the input's first byte; `None` for
     /// `edep == NULL` or a NULL `binp`.
-    pub(crate) binp: Option<(&'e RefcBinary, usize)>,
+    pub binp: Option<(&'e RefcBinary, usize)>,
 }
 
 /// The parts of `B2TContext` that `dec_term` uses when it is resumable.
-pub(crate) struct DecCtx<'c> {
-    pub(crate) state: &'c mut B2tState,
-    pub(crate) reds: &'c mut i64,
-    pub(crate) dc: &'c mut B2tDecodeContext,
+pub struct DecCtx<'c> {
+    /// State of the decode walk.
+    pub state: &'c mut B2tState,
+    /// Reductions remaining in this slice.
+    pub reds: &'c mut i64,
+    /// Decode state retained between slices.
+    pub dc: &'c mut B2tDecodeContext,
 }
 
-pub(super) fn map_term_build_error(error: arinsal_term::TermError) -> TermError {
+/// Map heap construction failures to binary-to-term errors.
+pub fn map_term_build_error(error: arinsal_term::TermError) -> TermError {
     match error {
         arinsal_term::TermError::SystemLimit => TermError::SystemLimit,
         _ => TermError::BadArg,
@@ -261,7 +309,7 @@ fn dec_pid<H: HeapAlloc + ?Sized>(
 /// `ctx`). `Ok(Some(ep))` when done, `Ok(None)` when `ctx` yielded (`ctx->reds = 0`); on an
 /// error the caller undoes the factory (`erts_factory_undo`).
 // Port of erts/emulator/beam/external.c (dec_term), OTP-29.1.1.
-pub(crate) fn dec_term<H: HeapAlloc + ?Sized>(
+pub fn dec_term<H: HeapAlloc + ?Sized>(
     fac: &mut HeapReservation<'_, H>,
     validated: ValidatedBytes<'_>,
     ep: usize,
@@ -350,7 +398,7 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
             }
             let arity = arity as u32;
             let mfa = (module, name, arity);
-            if flags.safe && crate::export::active_export_entry(mfa).is_none() {
+            if flags.safe && !raw::active_export_exists(mfa) {
                 return Err(TermError::BadArg);
             }
             objp.store(
@@ -402,18 +450,23 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
                 next = Some(env);
             }
         }
-        73 | 75 => {
-            let n = if tag == 73 {
-                r.u16()? as u32
+        crate::ATOM_INTERNAL_REF2 | crate::ATOM_INTERNAL_REF3 => {
+            objp.store(r.dec_atom_internal_ref(tag)?.word());
+        }
+        crate::BINARY_INTERNAL_REF | crate::BITSTRING_INTERNAL_REF
+            if r.validated.internal_tags() =>
+        {
+            let sub_bits = if tag == crate::BITSTRING_INTERNAL_REF {
+                Some(r.take(crate::SUB_BITS_BYTES)?)
             } else {
-                let b = r.take(3)?;
-                u32::from_be_bytes([0, b[0], b[1], b[2]])
+                None
             };
-            let atom = Atom(n);
-            if global_atoms().text(atom).is_none() {
-                return Err(TermError::BadArg);
-            }
-            objp.store(Term::atom(atom).word());
+            let bin_ref = r.take(crate::BIN_REF_BYTES)?;
+            objp.store(raw::ets_binary(fac, sub_bits, bin_ref)?.word());
+        }
+        crate::MAGIC_REF_INTERNAL_REF if r.validated.internal_tags() => {
+            let thing = r.take(crate::MAGIC_REF_BYTES)?;
+            objp.store(raw::ets_magic_ref(fac, thing)?.word());
         }
         67 => {
             let num_fields = r.u32()? as usize;
@@ -808,7 +861,7 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                         val: term_from_bits(make_list(leaf)),
                     });
                 }
-                let mut random = || arinsal_sched::erts_sched_local_random(0);
+                let mut random = || arinsal_erts_process::sched_random::erts_sched_local_random(0);
                 let built = hashmap_from_unsorted_array_with_random(
                     &mut hxns,
                     true,

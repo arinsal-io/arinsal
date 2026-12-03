@@ -11,7 +11,7 @@ use arinsal_sched::{
     Event, MessageQueueList, Pid, RunCtx, SavedNMSignals, SigCont, Signal, YieldAdjMsgQOwner,
 };
 use arinsal_term::{
-    FragmentIndex, HeapReservation, SharedCopyCache, Term, TermBuilder, TermKind, copy_term,
+    FragmentIndex, HeapReservation, SharedCopyCache, Term, TermBuilder, TermKind,
     copy_term_preserving_sharing_with_cache, global_atoms, pflags,
 };
 use std::collections::HashSet;
@@ -352,15 +352,7 @@ pub(crate) fn handle_cla(
         arinsal_term::atoms::CHECK_GC
     } else if stretch_yield_limit || cnt + reds * REDS_FACTOR <= limit {
         let (has_roots, scan_reds) = if process.heap.gc_enabled() {
-            check_copy_literal_area_gc_need(
-                &mut process.heap,
-                process.dictionary.as_ref(),
-                process
-                    .persistent_get_all
-                    .as_ref()
-                    .map(|state| state.result),
-                &area,
-            )
+            check_copy_literal_area_gc_need(&mut process.heap, process.dictionary.as_ref(), &area)
         } else {
             // erts_check_copy_literals_gc_need defers the scan while GC is disabled.
             (true, crate::process::CONTEXT_REDS)
@@ -516,11 +508,12 @@ fn destroy_adj_msgq_yield_markers(
 pub(crate) fn erts_proc_sig_send_cla_request(
     esdp: &arinsal_sched::ErtsSchedulerData<Process>,
     runtime: &crate::process::Runtime,
-    requester: Pid,
+    sender: &crate::erl_process::Process<Process>,
     to: Pid,
     req_id: Term,
 ) {
     use arinsal_term::message::sigtag;
+    let requester = sender.pid();
     let req_id_sz = arinsal_term::size_object(req_id);
     // The request id, then the room to overwrite with the reply 3-tuple.
     let hsz = req_id_sz + 4;
@@ -544,13 +537,9 @@ pub(crate) fn erts_proc_sig_send_cla_request(
     };
     cla.request_id = request_id;
     node.set_from(requester.into());
-    if let Err(error) = arinsal_sched::erts_proc_sig_send_signal_node(
-        esdp,
-        requester,
-        to,
-        node,
-        sigtag::OP_ADJ_MSGQ,
-    ) {
+    if let Err(error) =
+        arinsal_sched::erts_proc_sig_send_signal_node(esdp, sender, to, node, sigtag::OP_ADJ_MSGQ)
+    {
         send_cla_reply(
             runtime,
             requester,
@@ -648,7 +637,6 @@ pub(crate) fn copy_literal_area(process: &mut Process, fcalls: i32) -> Result<i3
 pub(crate) fn check_copy_literal_area_gc_need(
     heap: &mut arinsal_term::ProcessHeap,
     dictionary: Option<&super::erl_process_dict::ProcDict>,
-    persistent_result: Option<Term>,
     area: &RetiredArea,
 ) -> (bool, i32) {
     let exception_value = crate::native_hooks::from_raw(heap.abi.exc.fvalue);
@@ -702,12 +690,6 @@ pub(crate) fn check_copy_literal_area_gc_need(
     scanned = scanned.saturating_add(roots.len());
     if roots.iter().copied().any(|term| area.contains(term)) {
         return (true, literal_scan_reds(scanned));
-    }
-    if let Some(result) = persistent_result {
-        scanned = scanned.saturating_add(1);
-        if area.contains(result) {
-            return (true, literal_scan_reds(scanned));
-        }
     }
     (false, literal_scan_reds(scanned))
 }
@@ -870,314 +852,6 @@ pub(crate) fn handle_signals_from_return(
     ))
 }
 
-/// A persistent-term BIF that updates the table: `put/2`, `put_new/2`, `erase/1`,
-/// `erts_internal:erase_persistent_terms/0`.
-// Port of erts/emulator/beam/erl_bif_persistent.c:258-300 (persistent_term_put_2), :420-540
-// (persistent_term_erase_1), :545-575 (erts_internal_erase_persistent_terms_0), OTP-29.1.1.
-fn persistent_update(
-    process: &mut Process,
-    esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
-    bif_number: usize,
-    args: &[Term],
-    update: impl FnOnce(&arinsal_pterm::Store) -> Result<Term, VmError>,
-) -> Result<Term, VmError> {
-    let store = process.persistent_terms();
-    let pid = process.self_pid().expect("a running BIF process has a pid");
-    let owner = persistent_owner(pid);
-    // ERTS_BIF_YIELDn(BIF_TRAP_EXPORT(...)) while another process holds the permission.
-    if !store.try_seize_update_permission(owner) {
-        crate::bif_traps::vbump_all_reds(process);
-        return Err(VmError::TrapExport(crate::ExportTrap::new(
-            crate::bif_table::trap_export(bif_number),
-            args.to_vec(),
-        )));
-    }
-    let before = PersistentTermUpdate::snapshot(store);
-    let value = match update(store) {
-        Ok(value) => value,
-        Err(error) => {
-            store.release_update_permission(owner);
-            return Err(error);
-        }
-    };
-    if !before.published() {
-        // Nothing changed: BIF_RET without waiting for thread progress.
-        store.release_update_permission(owner);
-        return Ok(value);
-    }
-    if store.retired_generation() != before.retired {
-        // Port of erts/emulator/beam/beam_bif_load.c:2341 (erts_queue_release_literals),
-        // OTP-29.1.1: every queued area sends `copy_literals` to the collector.
-        wake_literal_collector(process, esdp);
-    }
-    // erts_schedule_thr_prgr_later_op(table_updater, ...), suspend_updater(BIF_P) and
-    // ERTS_BIF_YIELD_RETURN(BIF_P, Result): table_updater frees the old table, releases the
-    // permission and resumes the updater once every scheduler has passed a progress point;
-    // the updater then returns the result through bif_return_trap.
-    let runtime = process.runtime;
-    crate::suspend::suspend_self(process);
-    runtime
-        .persistent_term_resume_pid
-        .store(pid.data(), std::sync::atomic::Ordering::Release);
-    runtime
-        .persistent_term_resume_owner
-        .store(owner, std::sync::atomic::Ordering::Release);
-    arinsal_sched::RunCtx::with_current(esdp, |ctx| {
-        ctx.erts_schedule_thr_prgr_later_op(
-            persistent_table_updater,
-            runtime as *const crate::process::Runtime as *mut (),
-            runtime.persistent_term_later_op.as_list_node(),
-        )
-    })
-    .expect("a persistent-term BIF runs a process on this scheduler");
-    crate::bif_traps::vbump_all_reds(process);
-    Err(VmError::TrapExport(crate::ExportTrap::new(
-        bif_return_trap_export(),
-        vec![value, Term::atom(arinsal_term::atoms::UNDEFINED)],
-    )))
-}
-
-/// Port of erts/emulator/beam/erl_bif_persistent.c (`table_updater`), OTP-29.1.1.
-fn persistent_table_updater(data: *mut ()) {
-    let runtime = crate::code_ix::later_data::<crate::process::Runtime>(data);
-    let owner = runtime
-        .persistent_term_resume_owner
-        .swap(0, std::sync::atomic::Ordering::AcqRel);
-    runtime.persistent_terms.reclaim_old_tables();
-    runtime.persistent_terms.release_update_permission(owner);
-    let pid = arinsal_sched::Pid::from_data(
-        runtime
-            .persistent_term_resume_pid
-            .swap(0, std::sync::atomic::Ordering::AcqRel),
-    );
-    crate::natives::code::resume_suspended(runtime, pid);
-}
-
-fn persistent_system_limit() -> VmError {
-    VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT)
-}
-
-/// `persistent_term:put/2`.
-// Port of erts/emulator/beam/erl_bif_persistent.c (persistent_term_put_2), OTP-29.1.1.
-pub(crate) extern "C" fn persistent_term_put_2(
-    c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
-) -> u64 {
-    crate::natives::bif::bif_sched::<2>(c_p, reg, i, |_vm, process, ctx, args| {
-        persistent_term_put_2_body(process, ctx, &args)
-    })
-}
-
-fn persistent_term_put_2_body(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    args: &[Term],
-) -> Result<Term, VmError> {
-    let [key, value] = args else {
-        return Err(badarg());
-    };
-    persistent_update(
-        process,
-        ctx.esdp(),
-        crate::bif_table::BIF_PERSISTENT_TERM_PUT_2,
-        args,
-        |store| {
-            store
-                .put(*key, *value)
-                .map_err(|_| persistent_system_limit())?;
-            Ok(Term::atom(arinsal_term::atoms::OK))
-        },
-    )
-}
-
-/// `persistent_term:put_new/2`.
-// Port of erts/emulator/beam/erl_bif_persistent.c (persistent_term_put_new_2), OTP-29.1.1.
-pub(crate) extern "C" fn persistent_term_put_new_2(
-    c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
-) -> u64 {
-    crate::natives::bif::bif_sched::<2>(c_p, reg, i, |_vm, process, ctx, args| {
-        persistent_term_put_new_2_body(process, ctx, &args)
-    })
-}
-
-fn persistent_term_put_new_2_body(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    args: &[Term],
-) -> Result<Term, VmError> {
-    let [key, value] = args else {
-        return Err(badarg());
-    };
-    persistent_update(
-        process,
-        ctx.esdp(),
-        crate::bif_table::BIF_PERSISTENT_TERM_PUT_NEW_2,
-        args,
-        |store| {
-            if !store
-                .put_new(*key, *value)
-                .map_err(|_| persistent_system_limit())?
-            {
-                return Err(badarg());
-            }
-            Ok(Term::atom(arinsal_term::atoms::OK))
-        },
-    )
-}
-
-/// `persistent_term:get/0`.
-// Port of erts/emulator/beam/erl_bif_persistent.c (persistent_term_get_0), OTP-29.1.1.
-pub(crate) extern "C" fn persistent_term_get_0(
-    c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
-) -> u64 {
-    crate::natives::bif::bif_process::<0>(c_p, reg, i, |process, _args| get_all_step(process))
-}
-
-/// `persistent_term:get/1`.
-// Port of erts/emulator/beam/erl_bif_persistent.c (persistent_term_get_1), OTP-29.1.1.
-pub(crate) extern "C" fn persistent_term_get_1(
-    c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
-    let [key] = crate::bif_table::bif_args::<1>(reg);
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
-    match process.persistent_terms().get(key) {
-        Some(value) => crate::native_hooks::raw(value),
-        None => crate::natives::bif::bif_badarg(c_p),
-    }
-}
-
-/// `persistent_term:get/2`.
-// Port of erts/emulator/beam/erl_bif_persistent.c (persistent_term_get_2), OTP-29.1.1.
-pub(crate) extern "C" fn persistent_term_get_2(
-    c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
-    let [key, default] = crate::bif_table::bif_args::<2>(reg);
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
-    crate::native_hooks::raw(process.persistent_terms().get(key).unwrap_or(default))
-}
-
-/// `persistent_term:erase/1`.
-// Port of erts/emulator/beam/erl_bif_persistent.c (persistent_term_erase_1), OTP-29.1.1.
-pub(crate) extern "C" fn persistent_term_erase_1(
-    c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
-) -> u64 {
-    crate::natives::bif::bif_sched::<1>(c_p, reg, i, |_vm, process, ctx, args| {
-        persistent_term_erase_1_body(process, ctx, &args)
-    })
-}
-
-fn persistent_term_erase_1_body(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    args: &[Term],
-) -> Result<Term, VmError> {
-    let [key] = args else { return Err(badarg()) };
-    persistent_update(
-        process,
-        ctx.esdp(),
-        crate::bif_table::BIF_PERSISTENT_TERM_ERASE_1,
-        args,
-        |store| {
-            Ok(Term::atom(if store.erase(*key) {
-                arinsal_term::atoms::TRUE
-            } else {
-                arinsal_term::atoms::FALSE
-            }))
-        },
-    )
-}
-
-/// `persistent_term:info/0`.
-// Port of erts/emulator/beam/erl_bif_persistent.c (persistent_term_info_0), OTP-29.1.1.
-pub(crate) extern "C" fn persistent_term_info_0(
-    c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
-) -> u64 {
-    crate::natives::bif::bif_process::<0>(c_p, reg, i, |process, _| persistent_term_info(process))
-}
-
-fn persistent_term_info(process: &mut Process) -> Result<Term, VmError> {
-    let (count, memory) = process.persistent_terms().info();
-    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    let count = TermBuilder::new(&mut heap).int_from_i128(count as i128);
-    let memory = TermBuilder::new(&mut heap).int_from_i128(memory as i128);
-    arinsal_maps::from_list(
-        &[
-            (crate::atom_cache::put("count"), count),
-            (crate::atom_cache::put("memory"), memory),
-        ],
-        &mut heap,
-    )
-    .map_err(|_| persistent_system_limit())
-}
-
-/// `erts_internal:erase_persistent_terms/0`.
-// Port of erts/emulator/beam/erl_bif_persistent.c (erts_internal_erase_persistent_terms_0), OTP-29.1.1.
-pub(crate) extern "C" fn erase_persistent_terms_0(
-    c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
-) -> u64 {
-    crate::natives::bif::bif_sched::<0>(c_p, reg, i, |_vm, process, ctx, args| {
-        erase_persistent_terms_0_body(process, ctx, &args)
-    })
-}
-
-fn erase_persistent_terms_0_body(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    args: &[Term],
-) -> Result<Term, VmError> {
-    persistent_update(
-        process,
-        ctx.esdp(),
-        crate::bif_table::BIF_ERTS_INTERNAL_ERASE_PERSISTENT_TERMS_0,
-        args,
-        |store| {
-            store.clear();
-            Ok(Term::atom(arinsal_term::atoms::TRUE))
-        },
-    )
-}
-
-/// Persistent-term table counters taken before an updating BIF runs.
-pub(crate) struct PersistentTermUpdate {
-    store: &'static arinsal_pterm::Store,
-    updates: u64,
-    retired: u64,
-}
-
-impl PersistentTermUpdate {
-    pub(crate) fn snapshot(store: &'static arinsal_pterm::Store) -> Self {
-        Self {
-            store,
-            updates: store.table_updates(),
-            retired: store.retired_generation(),
-        }
-    }
-
-    /// Whether a table update was published since the snapshot.
-    pub(crate) fn published(&self) -> bool {
-        self.store.table_updates() != self.updates
-    }
-}
-
 // Port of erts/emulator/beam/beam_bif_load.c:1916 (wake area-switch wait), OTP-29.1.1.
 pub(crate) fn wake_literal_collector(
     process: &Process,
@@ -1186,100 +860,22 @@ pub(crate) fn wake_literal_collector(
     let Some(collector) = process.runtime.literal_collector.get() else {
         return;
     };
-    if let Some(from) = process.self_pid() {
-        let mut node =
+    if process.self_pid().is_some() {
+        let node =
             arinsal_sched::erts_alloc_message_term(Term::atom(arinsal_term::atoms::COPY_LITERALS));
-        node.set_from(from.into());
-        let _ = arinsal_sched::erts_queue_proc_message(esdp, collector, node);
-    }
-}
-
-// Port of erts/emulator/beam/erl_bif_persistent.c:324 (persistent_term_get_0)
-// and :831 (do_get_all), OTP-29.1.1.
-fn get_all_step(process: &mut Process) -> Result<Term, VmError> {
-    if process.persistent_get_all.is_none() {
-        let snapshot = process.persistent_terms().snapshot();
-        let remaining = snapshot.len();
-        process.persistent_get_all = Some(Box::new(crate::proc_create::PersistentGetAll {
-            snapshot,
-            cursor: 0,
-            remaining,
-            result: Term::NIL,
-        }));
-    }
-
-    // OTP's BIF chunk size is `ERTS_BIF_REDS_LEFT(c_p)`, which is also how
-    // `erts_debug:set_internal_state(reds_left, ...)` steers this operation.
-    let budget = process.heap.abi.fcalls.max(1) as usize;
-    let mut copied = 0_usize;
-    loop {
-        let (remaining, next_entry, tail) = process
-            .persistent_get_all
-            .as_ref()
-            .map(|state| {
-                (
-                    state.remaining,
-                    state.snapshot.entry_from(state.cursor),
-                    state.result,
-                )
-            })
-            .ok_or_else(|| VmError::Unsupported("persistent get/0 continuation".into()))?;
-        if remaining == 0 || copied >= budget {
-            break;
-        }
-        let (next_cursor, (key, value)) = next_entry
-            .ok_or_else(|| VmError::Unsupported("persistent get/0 snapshot entry".into()))?;
-        let result = (|| -> Result<Term, arinsal_term::TermError> {
-            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-            let key = copy_term(key, &mut heap)?;
-            let pair = TermBuilder::new(&mut heap).tuple(&[key, value])?;
-            Ok(TermBuilder::new(&mut heap).cons(pair, tail))
-        })();
-        match result {
-            Ok(list) => {
-                process
-                    .persistent_get_all
-                    .as_mut()
-                    .expect("persistent get/0 continuation remains live")
-                    .result = list;
-            }
-            Err(_) => {
-                process.persistent_get_all = None;
-                process.heap.abi.exc.freason = arinsal_term::exc::EXC_SYSTEM_LIMIT;
-                return Ok(Term::NON_VALUE);
-            }
-        }
-        process
-            .persistent_get_all
-            .as_mut()
-            .expect("persistent get/0 continuation remains live")
-            .cursor = next_cursor;
-        process
-            .persistent_get_all
-            .as_mut()
-            .expect("persistent get/0 continuation remains live")
-            .remaining -= 1;
-        copied += 1;
-    }
-
-    let done = process
-        .persistent_get_all
-        .as_ref()
-        .is_some_and(|state| state.remaining == 0);
-    if done {
-        let state = process
-            .persistent_get_all
-            .take()
-            .expect("persistent get/0 continuation remains live");
-        Ok(state.result)
-    } else {
-        // BUMP_REDS on FCALLS; the slice folds it (`fold_fcalls`).
-        process.heap.abi.fcalls -= i32::try_from(copied).unwrap_or(i32::MAX);
-        crate::bif_traps::vbump_all_reds(process);
-        Err(VmError::TrapExport(crate::ExportTrap::new(
-            crate::bif_table::trap_export(crate::bif_table::BIF_PERSISTENT_TERM_GET_0),
-            vec![],
-        )))
+        let c_p = process.signal_probe().expect("literal update holds MAIN");
+        let locks = if std::ptr::eq(c_p.process::<Process>(), &**collector) {
+            arinsal_sched::ERTS_PROC_LOCK_MAIN
+        } else {
+            0
+        };
+        let _ = arinsal_sched::erts_queue_proc_message(
+            esdp,
+            c_p.process::<Process>(),
+            collector,
+            locks,
+            node,
+        );
     }
 }
 
@@ -2992,11 +2588,6 @@ pub(crate) fn fix_process_bytes() -> (u64, u64) {
     })
 }
 
-/// The persistent-term update permission owner of process `pid` (erts `updater_process`).
-pub(crate) fn persistent_owner(pid: arinsal_sched::Pid) -> u64 {
-    pid.data() + 1
-}
-
 // Port of erts/emulator/beam/erl_bif_info.c (erts_memory: ERTS_ALC_A_ETS), OTP-29.1.1: the table
 // and segment structures Arinsal keeps outside the `ets_alloc` allocator; the object blocks
 // (`DbTerm`s) are real `ets_alloc` blocks and counted by the allocator itself. The
@@ -4624,20 +4215,6 @@ fn rewrite_roots(
         let (updated, did) =
             rewrite_root(process, bucket, areas, &mut shared_copy, &mut frag_index)?;
         process.dictionary.as_mut().unwrap().buckets_mut()[slot] = updated;
-        copied += u32::from(did);
-    }
-    if let Some(result) = process
-        .persistent_get_all
-        .as_ref()
-        .map(|state| state.result)
-    {
-        let (updated, did) =
-            rewrite_root(process, result, areas, &mut shared_copy, &mut frag_index)?;
-        process
-            .persistent_get_all
-            .as_mut()
-            .expect("persistent get/0 continuation remains live")
-            .result = updated;
         copied += u32::from(did);
     }
     // Off-heap message fragments remain owned by the queue and are not roots.

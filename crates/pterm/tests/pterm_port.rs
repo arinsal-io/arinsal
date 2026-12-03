@@ -96,6 +96,7 @@ fn erase_keeps_old_value_alive_for_readers() {
 
     assert!(store.erase(key));
     similar_asserts::assert_eq!(pair(reader_value), (17, 23));
+    store.reclaim_old_tables();
     similar_asserts::assert_eq!(
         store.collector_switch(),
         RlaSwitch::Publish { new_area: true }
@@ -128,6 +129,7 @@ fn a_blocker_holds_the_release_of_the_active_area() {
         .unwrap();
     store.put(key, value).unwrap();
     assert!(store.erase(key));
+    store.reclaim_old_tables();
     similar_asserts::assert_eq!(
         store.collector_switch(),
         RlaSwitch::Publish { new_area: true }
@@ -233,6 +235,7 @@ fn info_matches_erl() {
 
 #[test]
 fn get_default_vs_erl() {
+    arinsal_difftest::start_test_allocators();
     let reference = RefErl::start().expect("OTP 29.1.1 erl is required");
     let store = Store::new();
     let key = Term::small(93).unwrap();

@@ -89,8 +89,7 @@ pub(crate) const BIF_MAPS_KEYS_1: usize = 425;
 pub(crate) const BIF_MAPS_VALUES_1: usize = 430;
 pub(crate) const BIF_PERSISTENT_TERM_ERASE_1: usize = 466;
 pub(crate) const BIF_PERSISTENT_TERM_GET_0: usize = 465;
-pub(crate) const BIF_PERSISTENT_TERM_PUT_2: usize = 463;
-pub(crate) const BIF_PERSISTENT_TERM_PUT_NEW_2: usize = 541;
+pub(crate) const BIF_PERSISTENT_TERM_INFO_0: usize = 467;
 
 /// Build the `BIF_TRAP_EXPORT` entry paired with every generated BIF index.
 // Port of erts/emulator/beam/bif.c:5528-5530 (`erts_init_bif` table walk), OTP-29.1.1.
@@ -664,21 +663,21 @@ static BIF_TABLE: [Option<Bif>; BIF_SIZE] = {
     table[bif_index("erlang", "node", 0)] = Some(crate::dist::node_0);
     table[bif_index("erlang", "node", 1)] = Some(crate::dist::node_1);
     table[bif_index("persistent_term", "get", 0)] =
-        Some(crate::natives::sys::persistent_term_get_0);
+        Some(crate::natives::erl_bif_persistent::persistent_term_get_0);
     table[bif_index("persistent_term", "get", 1)] =
-        Some(crate::natives::sys::persistent_term_get_1);
+        Some(crate::natives::erl_bif_persistent::persistent_term_get_1);
     table[bif_index("persistent_term", "get", 2)] =
-        Some(crate::natives::sys::persistent_term_get_2);
+        Some(crate::natives::erl_bif_persistent::persistent_term_get_2);
     table[bif_index("persistent_term", "put", 2)] =
-        Some(crate::natives::sys::persistent_term_put_2);
+        Some(crate::natives::erl_bif_persistent::persistent_term_put_2);
     table[bif_index("persistent_term", "put_new", 2)] =
-        Some(crate::natives::sys::persistent_term_put_new_2);
+        Some(crate::natives::erl_bif_persistent::persistent_term_put_new_2);
     table[bif_index("persistent_term", "erase", 1)] =
-        Some(crate::natives::sys::persistent_term_erase_1);
+        Some(crate::natives::erl_bif_persistent::persistent_term_erase_1);
     table[bif_index("persistent_term", "info", 0)] =
-        Some(crate::natives::sys::persistent_term_info_0);
+        Some(crate::natives::erl_bif_persistent::persistent_term_info_0);
     table[bif_index("erts_internal", "erase_persistent_terms", 0)] =
-        Some(crate::natives::sys::erase_persistent_terms_0);
+        Some(crate::natives::erl_bif_persistent::erase_persistent_terms_0);
     table[bif_index("erlang", "hibernate", 3)] = Some(crate::natives::bif::hibernate_3);
     table[bif_index("erlang", "monitor", 2)] = Some(crate::natives::bif::monitor_2);
     table[bif_index("erlang", "monitor", 3)] = Some(crate::natives::bif::monitor_3);
@@ -1515,7 +1514,7 @@ mod tests {
                 "persistent_term",
                 "get",
                 0,
-                bif!(crate::natives::sys::persistent_term_get_0),
+                bif!(crate::natives::erl_bif_persistent::persistent_term_get_0),
             ),
             (
                 "erts_internal",

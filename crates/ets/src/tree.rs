@@ -254,7 +254,6 @@ impl TreeRoot {
         compressed: bool,
         key_clash_fail: bool,
     ) -> Result<(InsertResult, usize), EtsError> {
-        const PREFIX_WORDS: usize = 3;
         self.version += 1;
         let mut new_words = 0;
         let result = tree_put(
@@ -264,12 +263,12 @@ impl TreeRoot {
             key_clash_fail,
             |old| match old {
                 Some(old) => {
-                    StoredTerm::replace_from_input(old, term, compressed, keypos, PREFIX_WORDS)?;
+                    StoredTerm::replace_from_input(old, term, compressed, keypos)?;
                     new_words = old.db_size_words();
                     Ok(None)
                 }
                 None => {
-                    let new = StoredTerm::copy_for_table(term, compressed, keypos, PREFIX_WORDS)?;
+                    let new = StoredTerm::copy_for_table(term, compressed, keypos)?;
                     new_words = new.db_size_words();
                     Ok(Some(new))
                 }
@@ -622,7 +621,7 @@ mod tests {
         let tuple = TermBuilder::new(heap)
             .tuple(&[Term::small(key).unwrap(), Term::small(key * 2).unwrap()])
             .unwrap();
-        StoredTerm::copy_for_table::<crate::TreePrefix>(tuple, false, 1, 3).unwrap()
+        StoredTerm::copy_for_table::<crate::TreePrefix>(tuple, false, 1).unwrap()
     }
 
     fn keys(root: &TreeRoot) -> Vec<i64> {

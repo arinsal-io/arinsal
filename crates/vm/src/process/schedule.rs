@@ -39,9 +39,9 @@ impl Task for Process {
         Some(&self.scheduler_data)
     }
 
-    fn scheduler_data_locked<'a>(
-        c_p: &'a CP<'_>,
-    ) -> Option<&'a arinsal_sched::ProcSchedData<Self>> {
+    fn scheduler_data_locked(
+        c_p: &crate::erl_process::Process<Self>,
+    ) -> Option<&arinsal_sched::ProcSchedData<Self>> {
         Some(crate::proc_create::raw::scheduler_data(c_p))
     }
 
@@ -246,10 +246,6 @@ impl Task for Process {
         crate::proc_create::raw::discard_exit_continuation(self);
         // The probe holds a reference to this process's own struct.
         self.set_signal_probe(None);
-        if let Some(pid) = self.self_pid() {
-            self.persistent_terms()
-                .release_update_permission(crate::natives::sys::persistent_owner(pid));
-        }
     }
 
     fn scheduler_profile_event(scheduler_id: u32, active: bool, active_schedulers: u32) {

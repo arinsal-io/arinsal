@@ -379,25 +379,34 @@ impl Message {
         from: Term,
         words: usize,
         build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> Term,
-        queue: impl FnOnce(MessageNode),
+        queue: impl FnOnce(MessageNode, arinsal_sched::ErtsProcLocks),
     ) {
+        let receiver_locks = if current.is_some() {
+            arinsal_sched::ERTS_PROC_LOCK_MAIN
+        } else {
+            0
+        };
         let mut state = receiver.proc_state().load(Ordering::Relaxed);
         let mut build_and_queue = Some((build, queue));
         erts_alloc_message_heap_state(receiver, current, &mut state, words, |process| {
             let (build, queue) = build_and_queue.take().expect("one message allocation");
+            let mut mp = arinsal_sched::erts_alloc_message(0);
+            mp.set_from(from);
             let term = MessageHeapBuilder::with_process_heap(&mut process.heap, words, build);
             crate::trace_bp::adjust_memory_break(process, -(words as i64));
-            let mut mp = arinsal_sched::erts_alloc_message_term(term);
-            mp.set_from(from);
-            queue(mp);
+            mp.message_words_mut().term = term;
+            queue(mp, arinsal_sched::ERTS_PROC_LOCK_MAIN);
         });
         if let Some((build, queue)) = build_and_queue {
-            queue(Self::alloc_message_fragment(
-                from,
-                words,
-                state & arinsal_sched::psflg::OFF_HEAP_MSGQ != 0,
-                |fragment| fragment.build_message_heap(build),
-            ));
+            queue(
+                Self::alloc_message_fragment(
+                    from,
+                    words,
+                    state & arinsal_sched::psflg::OFF_HEAP_MSGQ != 0,
+                    |fragment| fragment.build_message_heap(build),
+                ),
+                receiver_locks,
+            );
         }
     }
 
@@ -409,13 +418,15 @@ impl Message {
         from: Term,
         words: usize,
         build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> Option<Term>,
-        queue: impl FnOnce(MessageNode),
+        queue: impl FnOnce(MessageNode, arinsal_sched::ErtsProcLocks),
     ) -> bool {
         let mut state = receiver.proc_state().load(Ordering::Relaxed);
         let mut build_and_queue = Some((build, queue));
         let mut built = false;
         erts_alloc_message_heap_state(receiver, None, &mut state, words, |process| {
             let (build, queue) = build_and_queue.take().expect("one message allocation");
+            let mut mp = arinsal_sched::erts_alloc_message(0);
+            mp.set_from(from);
             let mark = process.heap.factory_mark();
             crate::trace_bp::adjust_memory_break(process, -(words as i64));
             let term = MessageHeapBuilder::with_process_heap(&mut process.heap, words, build);
@@ -423,9 +434,8 @@ impl Message {
                 process.heap.factory_undo(mark);
                 return;
             };
-            let mut mp = arinsal_sched::erts_alloc_message_term(term);
-            mp.set_from(from);
-            queue(mp);
+            mp.message_words_mut().term = term;
+            queue(mp, arinsal_sched::ERTS_PROC_LOCK_MAIN);
             built = true;
         });
         if let Some((build, queue)) = build_and_queue {
@@ -443,7 +453,7 @@ impl Message {
                 return false;
             }
             Self::factory_trim_and_close(&mut node);
-            queue(node);
+            queue(node, 0);
             return true;
         }
         built
@@ -568,6 +578,9 @@ impl arinsal_sched::SignalMessage for Message {
         session.reference()
     }
 
+    fn erts_ref_trace_session(session: &Self::TraceSession) -> Self::TraceSessionOwner {
+        session.erts_ref_trace_session()
+    }
     /// `erts_proc_sig_handle_incoming` reads the host structure by `ERTS_PROC_SIG_OP(tag)`: a
     /// monitor, demonitor or monitor-down signal is a monitor half, a link a link half, an
     /// unlink or its acknowledgement an unlink operation.
@@ -609,6 +622,9 @@ impl arinsal_sched::SignalMessage for Message {
         use crate::proc_create::ProcessMonitorData;
         let signal = match signal {
             arinsal_sched::Signal::ProcessInfo(request) => return request.into_signal(),
+            // Port of erts/emulator/beam/erl_proc_sig_queue.c
+            // (erts_proc_sig_send_rpc_request_prio), OTP-29.1.1.
+            arinsal_sched::Signal::Rpc(rpc) => return rpc.into_signal(),
             arinsal_sched::Signal::MonitorDownHalf { half, reason } => {
                 return ProcessMonitorData::half_down_signal(half, reason);
             }

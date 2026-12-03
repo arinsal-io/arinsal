@@ -6,7 +6,7 @@ use arinsal_vm::VmError;
 const SOURCE: &str = r#"
 -module(persistent_term_bifs_differential).
 -export([run/0, put/0, get/0, put_new/0, get_all/0, erase/0, get_missing/0,
-         put/2, put_new/2, get/1, get/2, erase/1, info/0]).
+         put/2, put_new/2, get/1, get/2, erase/1, info/0, trapping_updates/0, contended_scans/0]).
 
 key() -> {persistent_term_bifs_differential, key}.
 
@@ -38,6 +38,98 @@ get(Key) -> persistent_term:get(Key).
 get(Key, Default) -> persistent_term:get(Key, Default).
 erase(Key) -> persistent_term:erase(Key).
 info() -> persistent_term:info().
+
+contended_scans() ->
+    erts_debug:set_internal_state(available_internal_state, true),
+    Keys = [{persistent_term_bifs_differential, I} || I <- lists:seq(1, 96)],
+    [persistent_term:put(K, stable) || K <- Keys],
+    Parent = self(),
+    Workers = [spawn_link(fun() ->
+        receive start -> Parent ! {self(), Fun()} end
+    end) || Fun <- [fun() -> scan(Keys) end, fun() -> scan(Keys) end] ++
+                   [fun() -> replace(I) end || I <- lists:seq(1, 8)]],
+    [Pid ! start || Pid <- Workers],
+    Results = [receive {Pid, Result} -> Result end || Pid <- Workers],
+    Getters = [spawn_monitor(fun get_until_killed/0) || _ <- lists:seq(1, 8)],
+    erlang:yield(),
+    [erlang:exit(Pid, kill) || {Pid, _} <- Getters],
+    Killed = [receive {'DOWN', Ref, process, Pid, killed} -> true end
+              || {Pid, Ref} <- Getters],
+    [persistent_term:erase(K) || K <- Keys],
+    erts_debug:set_internal_state(available_internal_state, false),
+    Results ++ Killed.
+
+get_until_killed() ->
+    erts_debug:set_internal_state(reds_left, 20),
+    persistent_term:get(),
+    get_until_killed().
+
+scan(Keys) ->
+    erts_debug:set_internal_state(reds_left, 20),
+    All = maps:from_list(persistent_term:get()),
+    erts_debug:set_internal_state(reds_left, 20),
+    #{count := Count} = persistent_term:info(),
+    Count >= length(Keys) andalso
+        lists:all(fun(K) -> maps:get(K, All) =:= stable end, Keys).
+
+replace(I) ->
+    Key = {persistent_term_bifs_differential, worker, I},
+    lists:all(fun(N) ->
+        ok = persistent_term:put_new(Key, {before, N, I}),
+        Old = persistent_term:get(Key),
+        ok = persistent_term:put(Key, {after_update, N, I}),
+        true = persistent_term:erase(Key),
+        erlang:garbage_collect(),
+        Old =:= {before, N, I} andalso persistent_term:get(Key, missing) =:= missing
+    end, lists:seq(1, 10)).
+
+trapping_updates() ->
+    erts_debug:set_internal_state(available_internal_state, true),
+    #{count := Base} = persistent_term:info(),
+    %% Exactly half-full at 4096 entries, so the next put grows 8192 buckets to 16384.
+    Count = 4096 - Base,
+    fill(Count),
+    Parent = self(),
+    {Pid, Monitor} = spawn_opt(fun() ->
+        {ok, BaseReds} = measured(fun() -> ok end),
+        {All, GetReds} = measured(fun persistent_term:get/0),
+        Entries = [{I, V} || {{persistent_term_bifs_differential, bulk, I}, V} <- All],
+        true = length(Entries) =:= Count,
+        true = lists:all(fun({I, V}) -> V =:= {value, I} end, Entries),
+        Next = bulk_key(Count + 1),
+        {ok, PutReds} = measured(fun() -> persistent_term:put(Next, {value, Count + 1}) end),
+        {value, _} = persistent_term:get(Next),
+        true = persistent_term:erase(Next),
+        %% One quarter full. The erase needs both the exact temporary copy and a shrink.
+        Key = bulk_key(Count),
+        {true, EraseReds} = measured(fun() -> persistent_term:erase(Key) end),
+        gone = persistent_term:get(Key, gone),
+        {value, 1} = persistent_term:get(bulk_key(1)),
+        #{count := 4095} = persistent_term:info(),
+        Parent ! {self(), GetReds - BaseReds, PutReds - BaseReds, EraseReds - BaseReds}
+    end, [monitor, {min_heap_size, 65536}]),
+    receive
+        {Pid, Get, Put, Erase} ->
+            erlang:demonitor(Monitor, [flush]),
+            {Get, Put, Erase};
+        {'DOWN', Monitor, process, Pid, Reason} ->
+            exit(Reason)
+    end.
+
+fill(0) -> ok;
+fill(I) ->
+    ok = persistent_term:put(bulk_key(I), {value, I}),
+    fill(I - 1).
+
+bulk_key(I) -> {persistent_term_bifs_differential, bulk, I}.
+
+measured(Fun) ->
+    erlang:yield(),
+    {reductions, Before} = process_info(self(), reductions),
+    erts_debug:set_internal_state(reds_left, 12),
+    Value = Fun(),
+    {reductions, After} = process_info(self(), reductions),
+    {Value, After - Before}.
 "#;
 
 fn local(vm: &mut arinsal_vm::Vm, function: &str, args: &[OwnedTerm]) -> CallResult {
@@ -103,6 +195,67 @@ fn persistent_term_bifs_match_erts() {
             .eval_scheduled("persistent_term_bifs_differential", function, &[], 1)
             .unwrap_or_else(|error| panic!("{function}: {error}"));
         similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term), "{function}");
+    }
+}
+
+#[test]
+fn persistent_term_contended_updates_and_scan_traps_match_erts() {
+    let reference = RefErl::start().expect("OTP 29.1.1");
+    let module = "persistent_term_bifs_differential";
+    let beam = reference
+        .compile_named(module, SOURCE, &[])
+        .expect("compile fixture");
+    reference.load(module, &beam).expect("load reference");
+    let expected = reference.call(module, "contended_scans", &[]);
+    assert!(
+        matches!(&expected, CallResult::Ok(OwnedTerm::List { elems, tail })
+        if **tail == OwnedTerm::Nil && elems.len() == 18
+            && elems.iter().all(|term| *term == OwnedTerm::atom("true"))),
+        "reference contention result: {expected:?}",
+    );
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam).expect("load VM fixture");
+    similar_asserts::assert_eq!(local(&mut vm, "contended_scans", &[]), expected);
+}
+
+#[test]
+fn persistent_term_large_table_traps_and_charges_reductions_like_erts() {
+    let reference = RefErl::start_with_erl_args(&["+S", "1:1"]).expect("OTP 29.1.1");
+    similar_asserts::assert_eq!(reference.otp_version(), "29.1.1");
+    let module = "persistent_term_bifs_differential";
+    let beam = reference
+        .compile_named(module, SOURCE, &[])
+        .expect("compile fixture");
+    reference.load(module, &beam).expect("load reference");
+    let expected = reference.call(module, "trapping_updates", &[]);
+    let CallResult::Ok(OwnedTerm::Tuple(expected)) = &expected else {
+        panic!("OTP persistent-term copy fixture failed: {expected:?}");
+    };
+    arinsal_vm::Vm::request_eval_plus_s(1);
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam).expect("load VM fixture");
+    let actual = vm
+        .eval_scheduled(module, "trapping_updates", &[], 1)
+        .expect("run traps")
+        .term;
+    let OwnedTerm::Tuple(actual) = &actual else {
+        panic!("unexpected persistent-term result");
+    };
+    similar_asserts::assert_eq!(actual.len(), 3);
+    for (index, ((actual, expected), minimum)) in actual
+        .iter()
+        .zip(expected)
+        .zip([4_000, 700, 1_200])
+        .enumerate()
+    {
+        let (OwnedTerm::Int(actual), OwnedTerm::Int(expected)) = (actual, expected) else {
+            panic!("expected numeric reductions");
+        };
+        assert!(
+            *expected >= minimum,
+            "OTP reductions for operation {index}: {expected}"
+        );
+        similar_asserts::assert_eq!(actual, expected, "operation {index} reductions");
     }
 }
 

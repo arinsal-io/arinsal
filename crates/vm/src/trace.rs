@@ -19,7 +19,7 @@ pub(crate) const SEND: u64 = 1 << 4;
 pub(crate) const RECEIVE: u64 = arinsal_sched::F_TRACE_RECEIVE as u64;
 pub(crate) const SET_ON_SPAWN: u64 = 1 << 6;
 pub(crate) const SET_ON_FIRST_SPAWN: u64 = 1 << 7;
-pub(crate) const SET_ON_LINK: u64 = 1 << 8;
+pub(crate) const SET_ON_LINK: u64 = arinsal_sched::F_TRACE_SOL as u64;
 pub(crate) const PROCS: u64 = 1 << 11;
 pub(crate) const RUNNING: u64 = 1 << 13;
 pub(crate) const GC: u64 = 1 << 14;
@@ -34,7 +34,7 @@ pub(crate) const RETURN_TO: u64 = 1 << 16;
 pub(crate) const RETURN_TO_MARK: u64 = 1 << 25;
 
 pub(crate) const SILENT: u64 = 1 << 17;
-pub(crate) const FIRST_LINK: u64 = 1 << 9;
+pub(crate) const FIRST_LINK: u64 = arinsal_sched::F_TRACE_SOL1 as u64;
 pub(crate) const GARBAGE_COLLECTION: u64 = 1 << 14;
 pub(crate) const RUNNING_PORTS: u64 = 1 << 20;
 pub(crate) const RUNNING_PROCS: u64 = 1 << 21;
@@ -47,16 +47,6 @@ pub(crate) const EXITING: u64 = 1 << 24;
 #[derive(Clone)]
 struct Entry {
     flags: u64,
-    tracer: Tracer,
-}
-
-/// Trace-state snapshot queued immediately before a process link signal.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:618-655 (sig_enqueue_trace), OTP-29.1.1.
-#[derive(Clone)]
-pub(crate) struct LinkedTraceChange {
-    session: u64,
-    flags_on: u64,
-    flags_off: u64,
     tracer: Tracer,
 }
 
@@ -3269,85 +3259,30 @@ pub(crate) fn spawn_interested(
             .is_some_and(|word| is_traced_word(word, PROCS))
 }
 
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:618-655 (sig_enqueue_trace), OTP-29.1.1.
-pub(crate) fn linked(
-    process: &Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    from: Pid,
-) -> Vec<LinkedTraceChange> {
-    if is_sensitive(process, from) {
-        return Vec::new();
-    }
-    let source_entries = tracee_refs(process, from)
-        .into_iter()
-        .filter(|tracer_ref| tracer_ref.flags & (SET_ON_LINK | FIRST_LINK) != 0)
-        .map(|tracer_ref| {
-            (
-                trace_ref_session_key(&tracer_ref),
-                Entry {
-                    flags: tracer_ref.flags,
-                    tracer: tracer_ref.tracer,
-                },
-            )
-        })
-        .collect::<Vec<_>>();
-    source_entries
-        .into_iter()
-        .map(|(session, entry)| {
-            let first_link = entry.flags & FIRST_LINK != 0;
-            if first_link {
-                configure_session(
-                    process,
-                    ctx,
-                    session,
-                    from,
-                    false,
-                    SET_ON_LINK | FIRST_LINK,
-                    entry.tracer.clone(),
-                );
-            }
-            LinkedTraceChange {
-                session,
-                flags_on: entry.flags,
-                flags_off: if first_link {
-                    SET_ON_LINK | FIRST_LINK
-                } else {
-                    0
-                },
-                tracer: entry.tracer,
-            }
-        })
-        .collect()
-}
-
 /// Apply one ordered `TRACE_CHANGE_STATE` operation to the receiving process.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:8524-8565 (handle_trace_change_state), OTP-29.1.1.
-pub(crate) fn apply_linked_trace_change(
-    process: &Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    pid: Pid,
-    change: &LinkedTraceChange,
+pub(crate) fn handle_trace_change_state(
+    c_p: &arinsal_sched::SignalProbe<crate::process::Message>,
+    flags_on: u64,
+    flags_off: u64,
+    tracer: &Tracer,
+    session: &raw::SessionRef,
 ) {
-    configure_session(
-        process,
-        ctx,
-        change.session,
-        pid,
-        true,
-        change.flags_on,
-        change.tracer.clone(),
-    );
-    if change.flags_off != 0 {
-        configure_session(
-            process,
-            ctx,
-            change.session,
-            pid,
-            false,
-            change.flags_off,
-            change.tracer.clone(),
-        );
-    }
+    let session = session.get();
+    c_p.erts_change_own_tracee::<Process, _>(F_SENSITIVE, |refs| {
+        if let Some(reference) = refs.find_mut(|reference| same_trace_session(reference, session)) {
+            reference.set_flags((reference.flags() | flags_on) & !flags_off);
+            if !matches!(tracer, Tracer::Default) {
+                reference.tracer = tracer.clone();
+            }
+        } else {
+            refs.insert(
+                trace_ref_session(session),
+                flags_on & !flags_off,
+                tracer.clone(),
+            );
+        }
+    });
 }
 
 /// Emit a schedule event for the process whose MAIN lock the caller holds.

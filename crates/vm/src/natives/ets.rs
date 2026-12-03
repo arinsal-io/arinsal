@@ -875,33 +875,6 @@ fn position(term: Term) -> Option<usize> {
     Some(usize::try_from(value).unwrap_or(0))
 }
 
-/// Parse `Op | [Op]` for update_element/update_counter. A malformed entry or an
-/// improper tail ends the list with `None`, as the erts verification loop stops there.
-fn update_list<T>(
-    spec: Term,
-    mut parse: impl FnMut(Term) -> Option<T>,
-) -> smallvec::SmallVec<[Option<T>; 4]> {
-    if spec.classify() == TermKind::Tuple {
-        return smallvec::smallvec![parse(spec)];
-    }
-    let mut parsed = smallvec::SmallVec::new();
-    let mut rest = spec;
-    while rest != Term::NIL {
-        let Some((head, tail)) = list_next(rest) else {
-            parsed.push(None);
-            break;
-        };
-        let entry = parse(head);
-        let malformed = entry.is_none();
-        parsed.push(entry);
-        if malformed {
-            break;
-        }
-        rest = tail;
-    }
-    parsed
-}
-
 /// Check the `Default` argument of update_element/4 and update_counter/4.
 // Port of erts/emulator/beam/erl_db.c and :1718-1726, OTP-29.1.1.
 fn default_object(
@@ -2447,17 +2420,12 @@ pub(crate) fn ets_update_element(
         db_lock_write_rec,
         |table, process| {
             let default = default_object(table, default)?;
-            let operations =
-                update_list(operations, |entry| match tuple_items(entry)?.as_slice() {
-                    [position_term, value] => Some((position(*position_term)?, *value)),
-                    _ => None,
-                });
             match table {
                 TableGuard::Read(table) => {
-                    table.update_element_shared(key, &operations, default, &mut process.heap)
+                    table.update_element_shared(key, operations, default, &mut process.heap)
                 }
                 TableGuard::Write(table) => {
-                    table.update_element(key, &operations, default, &mut process.heap)
+                    table.update_element(key, operations, default, &mut process.heap)
                 }
             }
         },

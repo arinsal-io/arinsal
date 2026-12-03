@@ -13,6 +13,12 @@ type ExportKey = (Atom, Atom, u32);
 static FUN_TABLE: OnceLock<Mutex<HashMap<FunKey, &'static FunEntry>>> = OnceLock::new();
 static EXPORT_TABLE: OnceLock<Mutex<HashMap<ExportKey, &'static ExportEntry>>> = OnceLock::new();
 
+/// Test export table lookup used by safe external term decoding.
+#[unsafe(no_mangle)]
+pub extern "Rust" fn erts_active_export_entry(mfa: ExportKey) -> Option<&'static ExportEntry> {
+    EXPORT_TABLE.get()?.lock().ok()?.get(&mfa).copied()
+}
+
 /// Test double for `erl_fun.c`'s `erts_fun_entry_get_or_make_stub`.
 #[unsafe(no_mangle)]
 pub extern "Rust" fn erts_fun_entry_get_or_make_stub(candidate: &FunEntry) -> &'static FunEntry {

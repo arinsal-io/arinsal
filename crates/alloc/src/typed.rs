@@ -205,6 +205,14 @@ impl ErtsAlcType {
     pub const MSGQ_CHNG: Self = Self::named("MSGQ_CHNG");
     /// Literal areas (`ERTS_ALC_T_LITERAL`), served by literal_alloc.
     pub const LITERAL: Self = Self::named("LITERAL");
+    /// Persistent-term hash tables (`ERTS_ALC_T_PERSISTENT_TERM`).
+    pub const PERSISTENT_TERM: Self = Self::named("PERSISTENT_TERM");
+    /// Erase's temporary hash table (`ERTS_ALC_T_PERSISTENT_TERM_TMP`).
+    pub const PERSISTENT_TERM_TMP: Self = Self::named("PERSISTENT_TERM_TMP");
+    /// A process suspended while it waits for update permission.
+    pub const PERSISTENT_LOCK_Q: Self = Self::named("PERSISTENT_LOCK_Q");
+    /// A replaced persistent literal pending its thread-progress deletion.
+    pub const RELEASE_LAREA: Self = Self::named("RELEASE_LAREA");
     /// Process signal queue buffers (`ERTS_ALC_T_SIGQ_BUFFERS`), served by fix_alloc.
     pub const SIGQ_BUFFERS: Self = Self::named("SIGQ_BUFFERS");
     /// Local monitors with a DOWN tag (`ERTS_ALC_T_MONITOR_TAG`), served by std_alloc.

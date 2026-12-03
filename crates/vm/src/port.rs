@@ -1223,8 +1223,8 @@ fn deliver_result(
                 port,
                 3,
                 |heap| TermBuilder::new(heap).tuple2(port, result),
-                |node| {
-                    let _ = scheduler.erts_queue_message(receiver, node);
+                |node, locks| {
+                    let _ = scheduler.erts_queue_message(receiver, locks, node);
                 },
             );
         }
@@ -2647,15 +2647,15 @@ pub(crate) fn driver_report_exit(handle: &PortHandle, id: Term, status: i64) {
             );
             builder.tuple2(id, event)
         };
-        let queue = |node| {
-            let _ = scheduler.erts_queue_message(receiver, node);
+        let queue = |node, locks| {
+            let _ = scheduler.erts_queue_message(receiver, locks, node);
         };
         if crate::trace::is_port_handle_traced_fl(handle, crate::trace::SEND) {
             let node = Message::alloc_message_fragment(id, 6, false, |fragment| {
                 fragment.build_message_heap(build)
             });
             trace_port_send(scheduler, handle, to, node.message_words().term, true);
-            queue(node);
+            queue(node, 0);
         } else {
             Message::alloc_message_heap(receiver, None, id, 6, build, queue);
         }

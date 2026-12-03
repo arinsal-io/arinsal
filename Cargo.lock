@@ -211,6 +211,7 @@ dependencies = [
  "arinsal_drv",
  "arinsal_erts_process",
  "arinsal_etf",
+ "arinsal_external",
  "arinsal_maps",
  "arinsal_term",
  "arinsal_thr_progress",
@@ -226,6 +227,7 @@ version = "0.0.1"
 dependencies = [
  "arinsal_alloc",
  "arinsal_difftest",
+ "arinsal_erts_process",
  "arinsal_maps",
  "arinsal_term",
  "arinsal_term_test_symbols",
@@ -396,11 +398,13 @@ dependencies = [
 name = "arinsal_pterm"
 version = "0.0.1"
 dependencies = [
+ "arinsal_alloc",
  "arinsal_difftest",
  "arinsal_etf",
  "arinsal_maps",
  "arinsal_term",
  "arinsal_term_test_symbols",
+ "arinsal_thr_progress",
  "similar-asserts",
 ]
 

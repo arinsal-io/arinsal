@@ -55,8 +55,9 @@ use catree::CATree;
 #[cfg(test)]
 use dbterm::TreePrefix;
 pub(crate) use dbterm::{
-    DbTerm, HashDbTerm, HashPrefix, PlainDbTerm, Prefix, StoredTerm, TreeDbTerm,
+    DbTerm, DbUpdateHandle, HashDbTerm, HashPrefix, PlainDbTerm, Prefix, StoredTerm, TreeDbTerm,
 };
+use dbterm::{HASH_DBTERM_OFFSET, TREE_DBTERM_OFFSET};
 use tree::{InsertResult, Node, TreeRoot};
 pub use tree_select::{
     SavedKey, ScanPosition, TREE_SELECT_ITERATIONS, TreeModifyEnd, TreeScanEnd, past_end_condition,
@@ -66,7 +67,7 @@ use arinsal_arith::{ArithError, big};
 use arinsal_erts_process::{ErtsSchedulerData, erl_time_sup};
 use arinsal_term::{
     Atom, HeapAlloc, HeapReservation, Identity, MagicBin, Term, TermBuilder, TermError, TermKind,
-    VecHeap, binary_owner, cmp, cons_at, copy_term, exact_eq, global_atoms, neg_bignum_prefix_at,
+    VecHeap, cmp, cons_at, copy_term, exact_eq, global_atoms, neg_bignum_prefix_at,
     pos_bignum_prefix_at, term_sequence, tuple2_at, tuple3_at,
 };
 use raw::update_counter_record;
@@ -286,6 +287,14 @@ pub struct TableOptions {
 }
 
 impl TableOptions {
+    fn dbterm_offset(&self) -> usize {
+        if self.table_type == TableType::OrderedSet {
+            TREE_DBTERM_OFFSET
+        } else {
+            HASH_DBTERM_OFFSET
+        }
+    }
+
     /// Whether record writers use a shared table lock and per-bucket locks.
     // Port of erts/emulator/beam/erl_db.c (db_lock, DB_FINE_LOCKED), OTP-29.1.1.
     pub fn is_fine_locked_hash(&self) -> bool {
@@ -412,435 +421,6 @@ fn db_add_counter<H: HeapAlloc>(
     }
 }
 
-/// Whether `bytes` holds only terms [`decode_ets_fast`] builds, as one complete term.
-fn ets_fast_supported(bytes: &[u8]) -> bool {
-    fn be(bytes: &[u8], pos: usize, count: usize) -> Option<usize> {
-        bytes
-            .get(pos..pos + count)?
-            .iter()
-            .try_fold(0_usize, |acc, byte| {
-                acc.checked_mul(256)?.checked_add(usize::from(*byte))
-            })
-    }
-    fn scan(bytes: &[u8], pos: &mut usize, depth: u32) -> Option<()> {
-        if depth > 256 {
-            return None;
-        }
-        let tag = *bytes.get(*pos)?;
-        *pos += 1;
-        match tag {
-            97 => *pos += 1,
-            98 => *pos += 4,
-            70 => *pos += 8,
-            b'I' => *pos += 2,
-            b'K' => *pos += 3,
-            106 => {}
-            104 => {
-                let arity = be(bytes, *pos, 1)?;
-                *pos += 1;
-                for _ in 0..arity {
-                    scan(bytes, pos, depth + 1)?;
-                }
-            }
-            105 => {
-                let arity = be(bytes, *pos, 4)?;
-                *pos += 4;
-                for _ in 0..arity {
-                    scan(bytes, pos, depth + 1)?;
-                }
-            }
-            107 => {
-                let len = be(bytes, *pos, 2)?;
-                *pos += 2 + len;
-            }
-            108 => {
-                let count = be(bytes, *pos, 4)?;
-                *pos += 4;
-                for _ in 0..count {
-                    scan(bytes, pos, depth + 1)?;
-                }
-                scan(bytes, pos, depth + 1)?;
-            }
-            109 => {
-                let len = be(bytes, *pos, 4)?;
-                *pos += 4 + len;
-            }
-            88 => {
-                // Local pid: marker, id, serial, zeroed creation.
-                if *bytes.get(*pos)? != 106 {
-                    return None;
-                }
-                *pos += 13;
-            }
-            90 => {
-                let count = be(bytes, *pos, 2)?;
-                if count != 3 || *bytes.get(*pos + 2)? != 106 {
-                    return None;
-                }
-                *pos += 2 + 1 + 4 + 4 * count;
-            }
-            _ => return None,
-        }
-        (*pos <= bytes.len()).then_some(())
-    }
-    let mut pos = 0;
-    scan(bytes, &mut pos, 0).is_some() && pos == bytes.len()
-}
-
-/// Build one ETS-external element straight on `dst`, for the common term shapes (integers,
-/// atoms, floats, binaries, strings, lists, tuples, local pids and references). `bytes`
-/// must have passed [`ets_fast_supported`].
-// Port of erts/emulator/beam/external.c (dec_term, the arms for these tags with the
-// ETS local-atom extension), OTP-29.1.1.
-fn decode_ets_fast<H: HeapAlloc>(bytes: &[u8], dst: &mut H) -> Result<Term, EtsError> {
-    fn be(bytes: &[u8], pos: &mut usize, count: usize) -> u64 {
-        let value = bytes[*pos..*pos + count]
-            .iter()
-            .fold(0_u64, |acc, byte| (acc << 8) | u64::from(*byte));
-        *pos += count;
-        value
-    }
-    fn build<H: HeapAlloc>(bytes: &[u8], pos: &mut usize, dst: &mut H) -> Result<Term, EtsError> {
-        let tag = bytes[*pos];
-        *pos += 1;
-        Ok(match tag {
-            97 => Term::small(be(bytes, pos, 1) as i64).ok_or(EtsError::BadArg)?,
-            98 => {
-                let value = be(bytes, pos, 4) as u32 as i32;
-                TermBuilder::new(dst).int_from_i64(i64::from(value))
-            }
-            70 => {
-                let bits = be(bytes, pos, 8);
-                TermBuilder::new(dst).float(f64::from_bits(bits))
-            }
-            b'I' => Term::atom(Atom(be(bytes, pos, 2) as u32)),
-            b'K' => Term::atom(Atom(be(bytes, pos, 3) as u32)),
-            106 => Term::NIL,
-            104 | 105 => {
-                let arity = be(bytes, pos, if tag == 104 { 1 } else { 4 }) as usize;
-                let mut elements: smallvec::SmallVec<[Term; 16]> = smallvec::SmallVec::new();
-                for _ in 0..arity {
-                    elements.push(build(bytes, pos, dst)?);
-                }
-                TermBuilder::new(dst).tuple(&elements)?
-            }
-            107 => {
-                let len = be(bytes, pos, 2) as usize;
-                let chars = &bytes[*pos..*pos + len];
-                *pos += len;
-                TermBuilder::new(dst).list_from_iter(
-                    chars
-                        .iter()
-                        .map(|&byte| Term::small(i64::from(byte)).unwrap()),
-                )?
-            }
-            108 => {
-                let count = be(bytes, pos, 4) as usize;
-                let mut elements: smallvec::SmallVec<[Term; 16]> = smallvec::SmallVec::new();
-                for _ in 0..count {
-                    elements.push(build(bytes, pos, dst)?);
-                }
-                let mut list = build(bytes, pos, dst)?;
-                let mut builder = TermBuilder::new(dst);
-                for element in elements.into_iter().rev() {
-                    list = builder.cons(element, list);
-                }
-                list
-            }
-            109 => {
-                let len = be(bytes, pos, 4) as usize;
-                let data = &bytes[*pos..*pos + len];
-                *pos += len;
-                TermBuilder::new(dst).binary(data)?
-            }
-            88 => {
-                *pos += 1;
-                let id = be(bytes, pos, 4) as u32;
-                let serial = be(bytes, pos, 4) as u32;
-                *pos += 4;
-                Term::pid(id, serial).ok_or(EtsError::BadArg)?
-            }
-            _ => {
-                // 90: local reference with three words.
-                *pos += 2 + 1 + 4;
-                let ids = [
-                    be(bytes, pos, 4) as u32,
-                    be(bytes, pos, 4) as u32,
-                    be(bytes, pos, 4) as u32,
-                ];
-                TermBuilder::new(dst).local_ref(ids)
-            }
-        })
-    }
-    let mut pos = 0;
-    build(bytes, &mut pos, dst)
-}
-
-// Port of erts/emulator/beam/external.c and :810, OTP-29.1.1. The ETS
-// external format replaces atom names with local atom-table references.
-fn ets_external_atoms(bytes: &[u8], compress: bool) -> Result<Vec<u8>, EtsError> {
-    fn take<'a>(bytes: &'a [u8], pos: &mut usize, count: usize) -> Result<&'a [u8], EtsError> {
-        let end = pos.checked_add(count).ok_or(EtsError::BadArg)?;
-        let value = bytes.get(*pos..end).ok_or(EtsError::BadArg)?;
-        *pos = end;
-        Ok(value)
-    }
-    fn number(bytes: &[u8], pos: &mut usize, count: usize) -> Result<usize, EtsError> {
-        let mut value = 0_usize;
-        for byte in take(bytes, pos, count)? {
-            value = value
-                .checked_mul(256)
-                .and_then(|n| n.checked_add(usize::from(*byte)))
-                .ok_or(EtsError::BadArg)?;
-        }
-        Ok(value)
-    }
-    fn atom(bytes: &[u8], pos: &mut usize, out: &mut Vec<u8>, tag: u8) -> Result<(), EtsError> {
-        let len = if tag == 115 || tag == 119 {
-            number(bytes, pos, 1)?
-        } else {
-            number(bytes, pos, 2)?
-        };
-        let name = take(bytes, pos, len)?;
-        let text = std::str::from_utf8(name).map_err(|_| EtsError::BadArg)?;
-        let id = global_atoms().intern(text).map_err(|_| EtsError::BadArg)?.0;
-        if id < (1 << 16) {
-            out.push(b'I');
-            out.extend_from_slice(&(id as u16).to_be_bytes());
-        } else if id < (1 << 24) {
-            out.push(b'K');
-            out.extend_from_slice(&id.to_be_bytes()[1..]);
-        } else {
-            return Err(EtsError::BadArg);
-        }
-        Ok(())
-    }
-    fn local_atom_end(bytes: &[u8], pos: usize) -> Option<usize> {
-        let tag = *bytes.get(pos)?;
-        let len_pos = pos + 1;
-        let (len, data_pos) = if tag == 115 || tag == 119 {
-            (usize::from(*bytes.get(len_pos)?), len_pos + 1)
-        } else if tag == 100 || tag == 118 {
-            (
-                usize::from(u16::from_be_bytes(
-                    bytes.get(len_pos..len_pos + 2)?.try_into().ok()?,
-                )),
-                len_pos + 2,
-            )
-        } else {
-            return None;
-        };
-        (bytes.get(data_pos..data_pos + len)? == b"nonode@nohost").then_some(data_pos + len)
-    }
-    fn emit_local_atom(out: &mut Vec<u8>) {
-        out.push(118);
-        out.extend_from_slice(&13_u16.to_be_bytes());
-        out.extend_from_slice(b"nonode@nohost");
-    }
-    fn walk(
-        bytes: &[u8],
-        pos: &mut usize,
-        out: &mut Vec<u8>,
-        compress: bool,
-    ) -> Result<(), EtsError> {
-        let tag = *take(bytes, pos, 1)?.first().unwrap();
-        if compress && matches!(tag, 100 | 115 | 118 | 119) {
-            return atom(bytes, pos, out, tag);
-        }
-        if !compress && matches!(tag, b'I' | b'K') {
-            let id = number(bytes, pos, if tag == b'I' { 2 } else { 3 })? as u32;
-            let name = global_atoms().text(Atom(id)).ok_or(EtsError::BadArg)?;
-            out.push(118);
-            out.extend_from_slice(&(name.len() as u16).to_be_bytes());
-            out.extend_from_slice(name.as_bytes());
-            return Ok(());
-        }
-        out.push(tag);
-        match tag {
-            97 => out.extend_from_slice(take(bytes, pos, 1)?),
-            98 => out.extend_from_slice(take(bytes, pos, 4)?),
-            70 => out.extend_from_slice(take(bytes, pos, 8)?),
-            99 => out.extend_from_slice(take(bytes, pos, 31)?),
-            100 | 115 | 118 | 119 => {
-                let count = if tag == 115 || tag == 119 { 1 } else { 2 };
-                let len_bytes = take(bytes, pos, count)?;
-                out.extend_from_slice(len_bytes);
-                let len = len_bytes
-                    .iter()
-                    .fold(0_usize, |a, b| a * 256 + usize::from(*b));
-                out.extend_from_slice(take(bytes, pos, len)?);
-            }
-            104 => {
-                let count = number(bytes, pos, 1)?;
-                out.push(count as u8);
-                for _ in 0..count {
-                    walk(bytes, pos, out, compress)?;
-                }
-            }
-            105 | 116 => {
-                let count = number(bytes, pos, 4)?;
-                let raw = &bytes[*pos - 4..*pos];
-                out.extend_from_slice(raw);
-                for _ in 0..count * (if tag == 116 { 2 } else { 1 }) {
-                    walk(bytes, pos, out, compress)?;
-                }
-            }
-            106 => {}
-            107 => {
-                let len = number(bytes, pos, 2)?;
-                out.extend_from_slice(&bytes[*pos - 2..*pos]);
-                out.extend_from_slice(take(bytes, pos, len)?);
-            }
-            108 => {
-                let count = number(bytes, pos, 4)?;
-                out.extend_from_slice(&bytes[*pos - 4..*pos]);
-                for _ in 0..count {
-                    walk(bytes, pos, out, compress)?;
-                }
-                walk(bytes, pos, out, compress)?;
-            }
-            109 => {
-                let len = number(bytes, pos, 4)?;
-                out.extend_from_slice(&bytes[*pos - 4..*pos]);
-                out.extend_from_slice(take(bytes, pos, len)?);
-            }
-            110 => {
-                let len = number(bytes, pos, 1)?;
-                out.push(len as u8);
-                out.extend_from_slice(take(bytes, pos, len + 1)?);
-            }
-            111 => {
-                let len = number(bytes, pos, 4)?;
-                out.extend_from_slice(&bytes[*pos - 4..*pos]);
-                out.extend_from_slice(take(bytes, pos, len + 1)?);
-            }
-            77 => {
-                let len = number(bytes, pos, 4)?;
-                out.extend_from_slice(&bytes[*pos - 4..*pos]);
-                out.extend_from_slice(take(bytes, pos, len + 1)?);
-            }
-            88 => {
-                if compress && let Some(end) = local_atom_end(bytes, *pos) {
-                    *pos = end;
-                    out.push(106);
-                    out.extend_from_slice(take(bytes, pos, 8)?);
-                    take(bytes, pos, 4)?;
-                    out.extend_from_slice(&[0; 4]);
-                } else if !compress && bytes.get(*pos) == Some(&106) {
-                    *pos += 1;
-                    emit_local_atom(out);
-                    out.extend_from_slice(take(bytes, pos, 12)?);
-                } else {
-                    walk(bytes, pos, out, compress)?;
-                    out.extend_from_slice(take(bytes, pos, 12)?);
-                }
-            }
-            120 => {
-                if compress && let Some(end) = local_atom_end(bytes, *pos) {
-                    *pos = end;
-                    out.push(106);
-                    out.extend_from_slice(take(bytes, pos, 8)?);
-                    take(bytes, pos, 4)?;
-                    out.extend_from_slice(&[0; 4]);
-                } else if !compress && bytes.get(*pos) == Some(&106) {
-                    *pos += 1;
-                    emit_local_atom(out);
-                    out.extend_from_slice(take(bytes, pos, 12)?);
-                } else {
-                    walk(bytes, pos, out, compress)?;
-                    out.extend_from_slice(take(bytes, pos, 12)?);
-                }
-            }
-            90 => {
-                let n = number(bytes, pos, 2)?;
-                let raw_count = &bytes[*pos - 2..*pos];
-                out.extend_from_slice(raw_count);
-                if compress && let Some(end) = local_atom_end(bytes, *pos) {
-                    *pos = end;
-                    out.push(106);
-                    take(bytes, pos, 4)?;
-                    out.extend_from_slice(&[0; 4]);
-                    out.extend_from_slice(take(bytes, pos, 4 * n)?);
-                } else if !compress && bytes.get(*pos) == Some(&106) {
-                    *pos += 1;
-                    emit_local_atom(out);
-                    out.extend_from_slice(take(bytes, pos, 4 + 4 * n)?);
-                } else {
-                    walk(bytes, pos, out, compress)?;
-                    out.extend_from_slice(take(bytes, pos, 4 + 4 * n)?);
-                }
-            }
-            113 => {
-                for _ in 0..2 {
-                    walk(bytes, pos, out, compress)?;
-                }
-                walk(bytes, pos, out, compress)?;
-            }
-            112 => {
-                let size = number(bytes, pos, 4)?;
-                let size_pos = out.len();
-                out.extend_from_slice(&[0; 4]);
-                let start = *pos;
-                out.extend_from_slice(take(bytes, pos, 1 + 16 + 4 + 4)?);
-                walk(bytes, pos, out, compress)?;
-                walk(bytes, pos, out, compress)?;
-                walk(bytes, pos, out, compress)?;
-                let free_count = u32::from_be_bytes(
-                    bytes[start + 21..start + 25]
-                        .try_into()
-                        .map_err(|_| EtsError::BadArg)?,
-                ) as usize;
-                // NEW_FUN_EXT carries the creator PID before its free variables.
-                walk(bytes, pos, out, compress)?;
-                for _ in 0..free_count {
-                    walk(bytes, pos, out, compress)?;
-                }
-                // Port of erts/emulator/beam/external.c, OTP-29.1.1.
-                // NEW_FUN_EXT's size includes its own four-byte size field.
-                if *pos - start + 4 != size {
-                    return Err(EtsError::BadArg);
-                }
-                let new = (out.len() - size_pos) as u32;
-                out[size_pos..size_pos + 4].copy_from_slice(&new.to_be_bytes());
-            }
-            67 => {
-                let n = number(bytes, pos, 4)?;
-                out.extend_from_slice(&bytes[*pos - 4..*pos]);
-                out.extend_from_slice(take(bytes, pos, 1)?);
-                for _ in 0..(n + 2) {
-                    walk(bytes, pos, out, compress)?;
-                }
-                for _ in 0..n {
-                    walk(bytes, pos, out, compress)?;
-                }
-            }
-            121 => {
-                let len = number(bytes, pos, 4)?;
-                out.extend_from_slice(&bytes[*pos - 4..*pos]);
-                out.extend_from_slice(take(bytes, pos, len)?);
-            }
-            _ => return Err(EtsError::BadArg),
-        }
-        Ok(())
-    }
-    let mut pos = 1;
-    if bytes.first() != Some(&131) {
-        return Err(EtsError::BadArg);
-    }
-    let mut out = vec![131];
-    walk(bytes, &mut pos, &mut out, compress)?;
-    if pos != bytes.len() {
-        return Err(EtsError::BadArg);
-    }
-    Ok(out)
-}
-
-pub(crate) struct Compressed {
-    pub(crate) elements: Vec<Option<Vec<u8>>>,
-    pub(crate) alloc_words: usize,
-    pub(crate) db_size_words: usize,
-}
-
 impl StoredTerm {
     fn copy(term: Term) -> Result<PlainDbTerm, EtsError> {
         let size = arinsal_term::size_object(term);
@@ -854,225 +434,62 @@ impl StoredTerm {
         term: Term,
         compressed: bool,
         keypos: usize,
-        prefix_words: usize,
-    ) -> Result<DbTerm<P>, EtsError> {
-        // Port of erts/emulator/beam/erl_db_util.c (db_store_term), OTP-29.1.1:
-        // even immediate two-element objects have a table-owned tuple in their DbTerm.
-        Self::copy_heap_for_table(term, compressed, keypos, prefix_words)
-    }
-
-    fn copy_heap_for_table<P: Prefix>(
-        term: Term,
-        compressed: bool,
-        keypos: usize,
-        prefix_words: usize,
     ) -> Result<DbTerm<P>, EtsError> {
         let mut fresh = None;
-        Self::store_term(None, &mut fresh, term, compressed, keypos, prefix_words)?;
-        Ok(fresh.expect("a new DbTerm was built"))
+        Self::store_term(None, &mut fresh, term, compressed, keypos)?;
+        Ok(fresh.expect("new DbTerm"))
     }
 
-    /// Replace a row from an independent caller term, reusing its DbTerm allocation.
-    // Port of erts/emulator/beam/erl_db_hash.c (replace_dbterm) and erl_db_util.c
-    // (db_store_term and db_store_term_comp), OTP-29.1.1.
-    pub(crate) fn replace_from_input<P: Prefix>(
+    fn replace_from_input<P: Prefix>(
         old: &mut DbTerm<P>,
         term: Term,
         compressed: bool,
         keypos: usize,
-        prefix_words: usize,
     ) -> Result<isize, EtsError> {
-        Self::store_term(Some(old), &mut None, term, compressed, keypos, prefix_words)
+        Self::store_term(Some(old), &mut None, term, compressed, keypos)
     }
 
-    /// Copy each element of a resized uncompressed tuple into a fresh DbTerm.
-    // Port of erts/emulator/beam/erl_db_util.c:db_finalize_resize, OTP-29.1.1.
-    fn copy_resized_values<P: Prefix>(
-        old: &DbTerm<P>,
-        values: &[Term],
-    ) -> Result<DbTerm<P>, EtsError> {
-        if values.len() != old.arity() {
-            return Err(EtsError::BadArg);
-        }
-        let original = (0..values.len())
-            .map(|index| old.tuple_element(index).ok_or(EtsError::BadArg))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut nwords = old.term_size_words();
-        for (previous, next) in original.iter().zip(values) {
-            if previous.tagged_word() != next.tagged_word() {
-                nwords = nwords
-                    .checked_sub(arinsal_term::size_object(*previous))
-                    .and_then(|words| words.checked_add(arinsal_term::size_object(*next)))
-                    .ok_or(EtsError::BadArg)?;
-            }
-        }
-
-        dbterm::build_block::<P>(nwords, |heap| {
-            let fields = values.iter().copied().enumerate().map(|(index, value)| {
-                let size = if value.tagged_word() == original[index].tagged_word() {
-                    db_element_size(old, value, original[index + 1..].iter().copied())
-                } else {
-                    arinsal_term::size_object(value)
-                };
-                (value, size)
-            });
-            dbterm::copy_ets_tuple(heap, values.len(), fields)
-        })
-    }
-
-    // Port of erts/emulator/beam/erl_db_util.c (db_store_term and db_store_term_comp),
-    // OTP-29.1.1: the term is sized, one block holds the DbTerm header and the words, and the
-    // term is copied into the block (the old one when given).
+    // Port of erts/emulator/beam/erl_db_util.c (db_store_term, db_store_term_comp), OTP-29.1.1.
     fn store_term<P: Prefix>(
         old: Option<&mut DbTerm<P>>,
         fresh: &mut Option<DbTerm<P>>,
         term: Term,
         compressed: bool,
         keypos: usize,
-        prefix_words: usize,
     ) -> Result<isize, EtsError> {
-        if compressed {
-            if let Some(old) = old {
-                let old_words = old.db_size_words();
-                Self::store_term_comp(Some(old), fresh, term, keypos, prefix_words)?;
-                Ok(old.db_size_words() as isize - old_words as isize)
-            } else {
-                Self::store_term_comp(None, fresh, term, keypos, prefix_words)?;
-                Ok(0)
-            }
+        if !compressed {
+            return dbterm::store_term(old, fresh, term);
+        }
+        let expanded_words = arinsal_term::size_object(term);
+        if let Some(old) = old {
+            let old_words = old.db_size_words();
+            dbterm::store_term_comp(Some(old), fresh, term, keypos, expanded_words)?;
+            Ok(old.db_size_words() as isize - old_words as isize)
         } else {
-            dbterm::store_term(old, fresh, term)
+            dbterm::store_term_comp(None, fresh, term, keypos, expanded_words)?;
+            Ok(0)
         }
     }
 
-    // Port of erts/emulator/beam/erl_db_util.c (db_store_term_comp), OTP-29.1.1.
-    fn store_term_comp<P: Prefix>(
-        old: Option<&mut DbTerm<P>>,
-        fresh: &mut Option<DbTerm<P>>,
-        term: Term,
-        keypos: usize,
-        prefix_words: usize,
-    ) -> Result<(), EtsError> {
-        fn store<'a, P: Prefix>(
-            old: Option<&'a mut DbTerm<P>>,
-            fresh: &'a mut Option<DbTerm<P>>,
-            nwords: usize,
-            fill: impl FnOnce(&mut arinsal_term::raw::BlockHeap<'_>) -> Result<(), EtsError>,
-        ) -> Result<&'a mut DbTerm<P>, EtsError> {
-            match old {
-                Some(old) => {
-                    dbterm::rebuild_block(old, nwords, fill)?;
-                    Ok(old)
-                }
-                None => Ok(fresh.insert(dbterm::build_block(nwords, fill)?)),
-            }
+    // Port of erts/emulator/beam/erl_db_util.c (db_eq_comp), OTP-29.1.1.
+    pub(crate) fn exact_eq_input(&self, other: Term, keypos: usize, offset: usize) -> bool {
+        if !self.is_compressed() {
+            return exact_eq(self.term(), other);
         }
-        // Port of erts/emulator/beam/erl_db_util.c (copy_to_comp), OTP-29.1.1. Everything that
-        // can fail is done before the old block is touched.
-        let tuple = term_sequence(term).ok_or(EtsError::BadArg)?;
-        let mut compressed_elements = Vec::with_capacity(tuple.len());
-        let mut compressed_bytes = 0;
-        // The block holds the stored tuple and the copies of the uncompressed elements; a
-        // magic reference is copied once more for the owner link.
-        let mut nwords = 1 + tuple.len();
-        for (index, &element) in tuple.iter().enumerate() {
-            if index != keypos - 1 && element.is_pointer() {
-                if element.classify() == TermKind::Bitstring
-                    && let Some(owner) = binary_owner(element)
-                {
-                    // Port of erts/emulator/beam/external.c (erts_encode_ext_ets), OTP-29.1.1:
-                    // ETS compression stores an internal BinRef for a refc binary. The byte
-                    // area holds the tag and the BinRef, plus an ErlSubBits when the term is
-                    // a view that does not cover the whole binary.
-                    let owned = arinsal_term::to_owned(element)?;
-                    let whole_binary = match &owned {
-                        arinsal_etf::OwnedTerm::Binary(bytes) => {
-                            let owner_bytes = owner.capacity().unwrap_or(0);
-                            bytes.len() == owner_bytes
-                        }
-                        _ => false,
-                    };
-                    compressed_bytes +=
-                        1 + std::mem::size_of::<usize>() * (3 + if whole_binary { 0 } else { 5 });
-                    nwords += arinsal_term::size_object(element);
-                    compressed_elements.push(None);
-                } else {
-                    // Keep the expanded size in DbTerm.size for db_alloc_tmp_uncompressed.
-                    nwords += arinsal_term::size_object(element);
-                    let owned = arinsal_term::to_owned(element)?;
-                    let ext = arinsal_etf::encode(&owned, arinsal_etf::EncodeOptions::default());
-                    let mut ext = ets_external_atoms(&ext, true)?;
-                    ext.remove(0);
-                    compressed_bytes += ext.len();
-                    compressed_elements.push(Some(ext));
-                }
-            } else {
-                nwords += arinsal_term::size_object(element);
-                compressed_elements.push(None);
-            }
-        }
-        let block = store(old, fresh, nwords + 1, |heap| {
-            // copy_to_comp leaves tpl at the start of the record and copies the key
-            // after it. The update methods can then write tpl[position] in place.
-            let mut stored = TermBuilder::new(heap).reserve_tuple_block(tuple.len())?;
-            // The compressed row's descriptor slot follows the inline tuple.
-            heap.alloc_halloc(1);
-            let key = copy_term(tuple[keypos - 1], heap)?;
-            for (index, &element) in tuple.iter().enumerate() {
-                let value = if index + 1 == keypos {
-                    key
-                } else if compressed_elements[index].is_some() && !element.is_magic_ref() {
-                    Term::NIL
-                } else {
-                    copy_term(element, heap)?
-                };
-                stored.write_term(value)?;
-            }
-            stored.finish()?;
-            Ok(())
-        })?;
-        // A compressed object stores a placeholder tuple; its copy size is that of the stored
-        // term, not of the uncompressed source.
-        let term_size_words = arinsal_term::size_object(block.term());
-        let db_size_words =
-            Self::accounted_words(term, keypos, true, prefix_words, compressed_bytes);
-        block.set_compressed_meta(
-            term_size_words,
-            Compressed {
-                elements: compressed_elements,
-                alloc_words: nwords,
-                db_size_words,
-            },
-        );
-        Ok(())
+        let temporary = dbterm::TmpDbTerm::new(self, keypos, offset).expect("live compressed row");
+        exact_eq(temporary.dbterm().term(), other)
     }
 
-    pub(crate) fn exact_eq_input(&self, other: Term) -> bool {
-        self.exact_eq_term(other)
+    fn exact_eq_stored(&self, other: &StoredTerm, keypos: usize, offset: usize) -> bool {
+        if !other.is_compressed() {
+            return self.exact_eq_input(other.term(), keypos, offset);
+        }
+        let temporary = dbterm::TmpDbTerm::new(other, keypos, offset).expect("live compressed row");
+        self.exact_eq_input(temporary.dbterm().term(), keypos, offset)
     }
 
     fn arity(&self) -> usize {
         arinsal_term::erl_term::tuple_arity(self.term()).unwrap_or(0)
-    }
-
-    pub(crate) fn compressed_elements(&self) -> &[Option<Vec<u8>>] {
-        self.compressed().map_or(&[], |c| &c.elements)
-    }
-
-    /// Overwrite the immediate element at zero-based `index` with another immediate, as
-    /// erts writes a counter into the stored tuple when its size does not change.
-    ///
-    /// Port of erts/emulator/beam/erl_db_util.c (db_do_update_element, the immediate
-    /// case), OTP-29.1.1.
-    fn set_immediate_element(&mut self, index: usize, value: Term) -> bool {
-        if self.compressed().is_some()
-            || value.is_pointer()
-            || self.tuple_element(index).is_none_or(Term::is_pointer)
-        {
-            return false;
-        }
-        self.words_mut()[index + 1] = value.tagged_word();
-        true
     }
 
     fn tuple_element(&self, index: usize) -> Option<Term> {
@@ -1080,227 +497,64 @@ impl StoredTerm {
         unsafe { self.term().tuple_ref() }.and_then(|tuple| tuple.get(index))
     }
 
+    // Port of erts/emulator/beam/erl_db_util.c (db_copy_element_from_ets), OTP-29.1.1.
     pub(crate) fn copy_element_out<H: HeapAlloc>(
         &self,
         index: usize,
+        offset: usize,
         dst: &mut H,
     ) -> Result<Term, EtsError> {
         let tuple =
             arinsal_term::raw::Tuple::try_from(self.term()).map_err(|_| EtsError::BadArg)?;
         let element = tuple.get(index).ok_or(EtsError::BadArg)?;
-        if self.compressed().is_none() {
-            if !element.is_pointer() || element.is_literal() {
-                return Ok(element);
+        if self.is_compressed() {
+            if self.is_encoded_element(index) {
+                let size = self.decoded_element_words(index, offset)?;
+                return self.decode_element(index, offset, &mut HeapReservation::new(dst, size));
             }
-            // erl_db_util.c (db_copy_element_from_ets) copies the contiguous field block.
-            let words = self.words();
-            let start = ((element.tagged_word() & !7) as usize - words.as_ptr() as usize) / 8;
-            let size = db_element_size(self, element, tuple.elements().skip(index + 1));
-            return Ok(arinsal_term::copy_shallow(
-                element,
-                &words[start..][..size],
-                dst,
-            )?);
+            return Ok(copy_term(element, dst)?);
         }
-        if let Some(bytes) = self
-            .compressed_elements()
-            .get(index)
-            .and_then(Option::as_ref)
-        {
-            if element.is_magic_ref() {
-                return Ok(copy_term(element, dst)?);
-            }
-            let mut ext = Vec::with_capacity(bytes.len() + 1);
-            ext.push(131);
-            ext.extend_from_slice(bytes);
-            let ext = ets_external_atoms(&ext, false)?;
-            let owned = arinsal_etf::decode(&ext).map_err(|_| EtsError::BadArg)?;
-            return Ok(arinsal_term::from_owned(&owned, dst)?);
+        if !element.is_pointer() || element.is_literal() {
+            return Ok(element);
         }
-        Ok(copy_term(element, dst)?)
+        let words = self.words();
+        let start = ((element.tagged_word() & !7) as usize - words.as_ptr() as usize) / 8;
+        let size = db_element_size(self, element, tuple.elements().skip(index + 1));
+        Ok(arinsal_term::copy_shallow(
+            element,
+            &words[start..][..size],
+            dst,
+        )?)
     }
 
-    fn exact_eq_term(&self, other: Term) -> bool {
-        // SAFETY: `self` owns the tuple heap for the duration of this comparison.
-        let Some(left) = term_sequence(self.term()) else {
-            return false;
-        };
-        let Some(right) = term_sequence(other) else {
-            return false;
-        };
-        left.len() == right.len()
-            && left
-                .iter()
-                .zip(right.iter())
-                .enumerate()
-                .all(|(index, (stored, value))| {
-                    if self
-                        .compressed_elements()
-                        .get(index)
-                        .and_then(Option::as_ref)
-                        .is_some()
-                    {
-                        arinsal_term::to_owned(*value)
-                            .ok()
-                            .map(|value| {
-                                let encoded = arinsal_etf::encode(
-                                    &value,
-                                    arinsal_etf::EncodeOptions::default(),
-                                );
-                                let Ok(mut bytes) = ets_external_atoms(&encoded, true) else {
-                                    return false;
-                                };
-                                bytes.remove(0);
-                                self.compressed_elements()[index].as_ref() == Some(&bytes)
-                            })
-                            .unwrap_or(false)
-                    } else {
-                        exact_eq(*stored, *value)
-                    }
-                })
-    }
-
-    fn exact_eq_stored(&self, other: &StoredTerm) -> bool {
-        if self.compressed_elements().iter().any(Option::is_some)
-            || other.compressed_elements().iter().any(Option::is_some)
-        {
-            return self.compressed_elements() == other.compressed_elements()
-                && self.copy_equal_uncompressed(other);
-        }
-        exact_eq(self.term(), other.term())
-    }
-
-    fn copy_equal_uncompressed(&self, other: &StoredTerm) -> bool {
-        // SAFETY: each StoredTerm owns the heap containing its tuple.
-        let Some(left) = term_sequence(self.term()) else {
-            return false;
-        };
-        let Some(right) = term_sequence(other.term()) else {
-            return false;
-        };
-        left.len() == right.len()
-            && left
-                .iter()
-                .zip(right.iter())
-                .enumerate()
-                .all(|(i, (a, b))| {
-                    if self
-                        .compressed_elements()
-                        .get(i)
-                        .and_then(Option::as_ref)
-                        .is_some()
-                    {
-                        self.compressed_elements()[i]
-                            == other.compressed_elements().get(i).cloned().unwrap_or(None)
-                    } else {
-                        exact_eq(*a, *b)
-                    }
-                })
-    }
-
-    fn copy_out<H: HeapAlloc>(&self, dst: &mut H) -> Result<Term, EtsError> {
-        if self.compressed().is_none() {
-            return self.copy_uncompressed(dst);
-        }
-        // SAFETY: this object owns the heap containing its tuple.
-        let tuple = term_sequence(self.term()).ok_or(EtsError::BadArg)?;
-        let mut elements = Vec::with_capacity(tuple.len());
-        for (index, element) in tuple.into_iter().enumerate() {
-            elements.push(self.copy_compressed_element(index, element, dst)?);
-        }
-        Ok(TermBuilder::new(dst).tuple(&elements)?)
-    }
-
-    fn copy_compressed_element<H: HeapAlloc>(
-        &self,
-        index: usize,
-        element: Term,
-        dst: &mut H,
-    ) -> Result<Term, EtsError> {
-        if let Some(bytes) = self
-            .compressed_elements()
-            .get(index)
-            .and_then(Option::as_ref)
-        {
-            if element.is_magic_ref() {
-                return Ok(copy_term(element, dst)?);
-            }
-            if ets_fast_supported(bytes) {
-                return decode_ets_fast(bytes, dst);
-            }
-            let mut ext = Vec::with_capacity(bytes.len() + 1);
-            ext.push(131);
-            ext.extend_from_slice(bytes);
-            let ext = ets_external_atoms(&ext, false)?;
-            let owned = arinsal_etf::decode(&ext).map_err(|_| EtsError::BadArg)?;
-            return Ok(arinsal_term::from_owned(&owned, dst)?);
-        }
-        Ok(copy_term(element, dst)?)
-    }
-
-    /// Copy a lookup row with the key-first element order used by `db_copy_from_comp`.
-    // Port of erts/emulator/beam/erl_db_util.c (`db_copy_from_comp`), OTP-29.1.1.
-    fn copy_out_for_lookup<H: HeapAlloc>(
+    // Port of erts/emulator/beam/erl_db_util.h (db_copy_object_from_ets), OTP-29.1.1.
+    fn copy_out<H: HeapAlloc>(
         &self,
         keypos: usize,
+        offset: usize,
         dst: &mut H,
     ) -> Result<Term, EtsError> {
-        if self.compressed().is_some() {
-            let tuple = term_sequence(self.term()).ok_or(EtsError::BadArg)?;
-            return TermBuilder::new(dst).tuple_from_fn_key_first(
-                tuple.len(),
-                keypos,
-                |index, dst| self.copy_compressed_element(index, tuple[index], dst),
-            );
+        if self.is_compressed() {
+            return self.copy_from_comp(keypos, offset, dst);
         }
         self.copy_uncompressed(dst)
     }
 
     // Port of erts/emulator/beam/erl_db_util.h (db_copy_object_from_ets), OTP-29.1.1.
-    #[inline]
     fn copy_uncompressed<H: HeapAlloc>(&self, dst: &mut H) -> Result<Term, EtsError> {
         Ok(arinsal_term::copy_shallow(self.term(), self.words(), dst)?)
     }
 
-    /// Copy one compressed ETS object directly into its contiguous temporary `DbTerm` words.
-    // Port of `db_copy_from_comp` in erts/emulator/beam/erl_db_util.c, OTP-29.1.1: reserve the
-    // tuple first, then copy or decode each element into the same temporary allocation.
-    fn copy_out_temporary(
+    // Port of erts/emulator/beam/erl_db_hash.c (build_term_list), OTP-29.1.1.
+    fn copy_cons<H: HeapAlloc>(
         &self,
         keypos: usize,
-        dst: &mut arinsal_term::TemporaryHeap,
+        offset: usize,
+        dst: &mut H,
     ) -> Result<Term, EtsError> {
-        let tuple = term_sequence(self.term()).ok_or(EtsError::BadArg)?;
-        dst.tuple_from_fn(tuple.len(), keypos, |index, dst| {
-            self.copy_compressed_element(index, tuple[index], dst)
-        })
-    }
-
-    /// Copy this DbTerm and its result-list cell from one `HAlloc` reservation.
-    // Port of erts/emulator/beam/erl_db_hash.c (`build_term_list`) and
-    // erl_db_util.h (`db_copy_object_from_ets`), OTP-29.1.1.
-    fn copy_cons<H: HeapAlloc>(&self, keypos: usize, dst: &mut H) -> Result<Term, EtsError> {
         let mut heap = HeapReservation::new(dst, self.alloc_words() + 2);
-        let copied = self.copy_out_for_lookup(keypos, &mut heap)?;
+        let copied = self.copy_out(keypos, offset, &mut heap)?;
         Ok(TermBuilder::new(&mut heap).cons(copied, Term::NIL))
-    }
-
-    fn accounted_words(
-        term: Term,
-        keypos: usize,
-        compressed: bool,
-        prefix_words: usize,
-        compressed_bytes: usize,
-    ) -> usize {
-        if !compressed {
-            return prefix_words + 2 + arinsal_term::size_object(term);
-        }
-        // SAFETY: callers validate the object tuple and retain its source heap.
-        let tuple = term_sequence(term).expect("ETS object is a tuple");
-        let key_words =
-            arinsal_term::size_object(*tuple.get(keypos - 1).expect("validated key position"));
-        let bytes = (prefix_words + 2 + tuple.len() + 2) * 8 + key_words * 8 + compressed_bytes;
-        bytes.div_ceil(8)
     }
 
     pub(crate) fn refc_binaries<H: HeapAlloc>(&self, dst: &mut H) -> Result<Vec<Term>, EtsError> {
@@ -1317,17 +571,6 @@ impl StoredTerm {
         Ok(terms.into_iter().collect::<Result<_, _>>()?)
     }
 
-    fn term_for_match<H: HeapAlloc>(&self, scratch: &mut H) -> Result<Term, EtsError> {
-        self.copy_out(scratch)
-    }
-
-    fn term_for_filter<H: HeapAlloc>(&self, scratch: &mut H) -> Result<Term, EtsError> {
-        if !self.compressed_elements().iter().any(Option::is_some) {
-            return Ok(self.term());
-        }
-        self.term_for_match(scratch)
-    }
-
     /// Run a match operation while a compressed row's decoded tuple is resident in `temp_alloc`.
     // Port of `db_alloc_tmp_uncompressed` / `db_free_tmp_uncompressed` in erl_db_util.c,
     // OTP-29.1.1: keep the independent temporary tuple and its off-heap chain alive through
@@ -1335,15 +578,14 @@ impl StoredTerm {
     fn with_term_for_filter<R>(
         &self,
         keypos: usize,
+        offset: usize,
         run: impl FnOnce(Term, Option<&StoredTerm>) -> Result<R, EtsError>,
     ) -> Result<R, EtsError> {
-        if self.compressed().is_none() {
+        if !self.is_compressed() {
             return run(self.term(), Some(self));
         }
-        let mut temporary = arinsal_term::TemporaryHeap::new(self.alloc_words())
-            .map_err(|_| EtsError::Term(TermError::SystemLimit))?;
-        let term = self.copy_out_temporary(keypos, &mut temporary)?;
-        run(term, None)
+        let temporary = dbterm::TmpDbTerm::new(self, keypos, offset)?;
+        run(temporary.dbterm().term(), None)
     }
 }
 
@@ -1369,73 +611,52 @@ fn with_update_default<H: HeapAlloc, R>(
     tuple.with_element_on_heap(heap, keypos - 1, key, copy_to_table)
 }
 
-/// The mutable tuple elements for `DB_MUST_RESIZE`, with decoded terms retained until finalize.
-type DbUpdateTuple = (VecHeap, Vec<Term>);
-
-// Port of erts/emulator/beam/erl_db_util.c (db_alloc_tmp_uncompressed), OTP-29.1.1.
-#[cold]
-fn db_update_tuple(object: &StoredTerm) -> Result<DbUpdateTuple, EtsError> {
-    let mut scratch = VecHeap::new();
-    let tuple = object.term_for_filter(&mut scratch)?;
-    let fields = term_sequence(tuple).expect("stored record is a tuple");
-    Ok((scratch, fields))
-}
-
-// Port of erts/emulator/beam/erl_db_util.c (db_finalize_resize), OTP-29.1.1.
-#[cold]
-fn db_finalize_resize<P: Prefix>(
-    object: &mut DbTerm<P>,
-    options: &TableOptions,
-    (mut scratch, fields): DbUpdateTuple,
-) -> Result<DbTerm<P>, EtsError> {
-    let prefix_words = std::mem::offset_of!(dbterm::Node<P>, data) / 8;
-    let replacement = if options.compressed {
-        let tuple = TermBuilder::new(&mut scratch).tuple(&fields)?;
-        StoredTerm::copy_for_table(tuple, true, options.keypos, prefix_words)?
-    } else {
-        StoredTerm::copy_resized_values(object, &fields)?
-    };
-    Ok(object.replace_row(replacement))
-}
-
 // Port of erts/emulator/beam/erl_db.c (do_update_element) and erl_db_util.c
 // (db_do_update_element), OTP-29.1.1.
 fn update_element_record<P: Prefix>(
-    (object, expanded): (&mut DbTerm<P>, &mut Option<DbUpdateTuple>),
-    updates: &[Option<(usize, Term)>],
+    (object, handle): (&mut DbTerm<P>, &mut DbUpdateHandle),
+    updates: Term,
     options: TableOptions,
 ) -> Result<(), EtsError> {
+    use arinsal_term::raw::{Cons, Tuple};
+
+    let mut cell = [0; 2];
+    let updates = if Tuple::try_from(updates).is_ok() {
+        cons_at(cell.as_mut_ptr(), updates, Term::NIL)
+    } else {
+        updates
+    };
     let arity = object.arity();
-    for &update in updates {
-        let Some((position, _)) = update else {
+    let mut iter = updates;
+    while iter != Term::NIL {
+        let cons = Cons::list_val(iter).ok_or(EtsError::BadArg)?;
+        let entry = Tuple::try_from(cons.head()).map_err(|_| EtsError::BadArg)?;
+        if entry.arity() != 2 {
             return Err(EtsError::BadArg);
-        };
-        if position == options.keypos {
+        }
+        let position = entry
+            .get(0)
+            .and_then(Term::as_small)
+            .ok_or(EtsError::BadArg)?;
+        if position as usize == options.keypos {
             return Err(EtsError::BadArgCause("keypos"));
         }
-        if position == 0 || position > arity {
+        if position < 1 || position as usize > arity {
             return Err(EtsError::BadArgCause("position"));
         }
+        iter = cons.tail();
     }
-    let in_place = object.compressed_elements().is_empty()
-        && updates.iter().flatten().all(|&(position, value)| {
-            !value.is_pointer()
-                && object
-                    .tuple_element(position - 1)
-                    .is_some_and(|value| !value.is_pointer())
-        });
-    if in_place {
-        for &(position, value) in updates.iter().flatten() {
-            let written = object.set_immediate_element(position - 1, value);
-            debug_assert!(written);
-        }
-        return Ok(());
+    let mut iter = updates;
+    while iter != Term::NIL {
+        let cons = Cons::list_val(iter).expect("validated operation list");
+        let entry = Tuple::try_from(cons.head()).expect("validated operation tuple");
+        let position = entry
+            .get(0)
+            .and_then(Term::as_small)
+            .expect("validated position");
+        handle.update_element(object, &options, position as usize, entry.get(1).unwrap())?;
+        iter = cons.tail();
     }
-    let (scratch, mut values) = db_update_tuple(object)?;
-    for &(position, value) in updates.iter().flatten() {
-        values[position - 1] = value;
-    }
-    *expanded = Some((scratch, values));
     Ok(())
 }
 
@@ -1443,7 +664,7 @@ fn update_element_record<P: Prefix>(
 fn update_element_catree<H: HeapAlloc>(
     tree: &CATree,
     key: Term,
-    updates: &[Option<(usize, Term)>],
+    updates: Term,
     default: Option<Term>,
     options: TableOptions,
     heap: &mut H,
@@ -1821,34 +1042,11 @@ pub(crate) enum StoredObject {
 impl StoredObject {
     /// Copy `term` for a table with these options (`new_dbterm`).
     fn make(options: &TableOptions, term: Term) -> Result<Self, EtsError> {
-        let prefix_words = if options.table_type == TableType::OrderedSet {
-            3
-        } else {
-            2
-        };
-        Self::make_with_prefix(options, term, prefix_words)
-    }
-
-    fn make_with_prefix(
-        options: &TableOptions,
-        term: Term,
-        prefix_words: usize,
-    ) -> Result<Self, EtsError> {
         let (compressed, keypos) = (options.compressed, options.keypos);
         Ok(if options.table_type == TableType::OrderedSet {
-            Self::Tree(StoredTerm::copy_for_table(
-                term,
-                compressed,
-                keypos,
-                prefix_words,
-            )?)
+            Self::Tree(StoredTerm::copy_for_table(term, compressed, keypos)?)
         } else {
-            Self::Hash(StoredTerm::copy_for_table(
-                term,
-                compressed,
-                keypos,
-                prefix_words,
-            )?)
+            Self::Hash(StoredTerm::copy_for_table(term, compressed, keypos)?)
         })
     }
 
@@ -2448,7 +1646,6 @@ impl Table {
             table_type: self.options.table_type,
             keypos: self.options.keypos,
             compressed: self.options.compressed,
-            prefix_words: 2,
             new_only,
         }
     }
@@ -3103,7 +2300,7 @@ impl Table {
     ) -> Result<Term, EtsError> {
         match &self.storage {
             Storage::Ordered(root) => Ok(match Node::get(root, key, self.options.keypos) {
-                Some(object) => object.copy_cons(self.options.keypos, dst)?,
+                Some(object) => object.copy_cons(self.options.keypos, TREE_DBTERM_OFFSET, dst)?,
                 None => Term::NIL,
             }),
             Storage::CATree(tree) => tree.lookup_list_at(key, group, dst),
@@ -3115,7 +2312,9 @@ impl Table {
                             object.prefix.hvalue() == hash
                                 && exact_eq(object.key(self.options.keypos), key)
                         }) {
-                        Some(object) => object.copy_cons(self.options.keypos, dst),
+                        Some(object) => {
+                            object.copy_cons(self.options.keypos, HASH_DBTERM_OFFSET, dst)
+                        }
                         None => Ok(Term::NIL),
                     });
                 }
@@ -3134,8 +2333,11 @@ impl Table {
                         if object.prefix.hvalue() == hash
                             && exact_eq(object.key(self.options.keypos), key)
                         {
-                            let copied =
-                                object.copy_out_for_lookup(self.options.keypos, &mut heap)?;
+                            let copied = object.copy_out(
+                                self.options.keypos,
+                                HASH_DBTERM_OFFSET,
+                                &mut heap,
+                            )?;
                             list = TermBuilder::new(&mut heap).cons(copied, list);
                         }
                     }
@@ -3163,7 +2365,7 @@ impl Table {
     ) -> Result<Option<Term>, EtsError> {
         match &self.storage {
             Storage::Ordered(root) => Node::get(root, key, self.options.keypos)
-                .map(|object| object.copy_out(dst))
+                .map(|object| object.copy_out(self.options.keypos, TREE_DBTERM_OFFSET, dst))
                 .transpose(),
             Storage::CATree(tree) => tree.lookup_one_at(key, group, dst),
             Storage::Hash(storage) => {
@@ -3174,7 +2376,7 @@ impl Table {
                             object.prefix.hvalue() == hash
                                 && exact_eq(object.key(self.options.keypos), key)
                         })
-                        .map(|object| object.copy_out(dst))
+                        .map(|object| object.copy_out(self.options.keypos, HASH_DBTERM_OFFSET, dst))
                         .transpose()
                 })
             }
@@ -3192,7 +2394,7 @@ impl Table {
         match &self.storage {
             Storage::Ordered(root) => {
                 if let Some(object) = Node::get(root, key, self.options.keypos) {
-                    objects.push(object.copy_out(dst)?);
+                    objects.push(object.copy_out(self.options.keypos, TREE_DBTERM_OFFSET, dst)?);
                 }
             }
             Storage::CATree(tree) => objects.extend(tree.lookup(key, group, dst)?),
@@ -3203,7 +2405,11 @@ impl Table {
                         if object.prefix.hvalue() == hash
                             && exact_eq(object.key(self.options.keypos), key)
                         {
-                            objects.push(object.copy_out(dst)?);
+                            objects.push(object.copy_out(
+                                self.options.keypos,
+                                HASH_DBTERM_OFFSET,
+                                dst,
+                            )?);
                         }
                     }
                     Ok::<_, EtsError>(())
@@ -3248,7 +2454,7 @@ impl Table {
         }
         let mut found = Vec::new();
         let count = self.try_for_matching(key, |object| {
-            found.push(object.copy_element_out(position - 1, dst)?);
+            found.push(object.copy_element_out(position - 1, self.options.dbterm_offset(), dst)?);
             Ok(())
         })?;
         if count == 0 {
@@ -3301,7 +2507,7 @@ impl Table {
                 if object.prefix.hvalue() == hash && exact_eq(object.key(self.options.keypos), key)
                 {
                     found = true;
-                    let element = object.copy_element_out(position - 1, dst)?;
+                    let element = object.copy_element_out(position - 1, HASH_DBTERM_OFFSET, dst)?;
                     list = TermBuilder::new(dst).cons(element, list);
                 }
             }
@@ -3348,12 +2554,12 @@ impl Table {
                                 && exact_eq(object.key(self.options.keypos), key)
                         })
                         .ok_or(EtsError::BadArgCause("badkey"))?
-                        .copy_element_out(position - 1, dst)
+                        .copy_element_out(position - 1, HASH_DBTERM_OFFSET, dst)
                 })
             }
             Storage::Ordered(root) => Node::get(root, key, self.options.keypos)
                 .ok_or(EtsError::BadArgCause("badkey"))?
-                .copy_element_out(position - 1, dst),
+                .copy_element_out(position - 1, TREE_DBTERM_OFFSET, dst),
             Storage::CATree(tree) => tree.lookup_element_at(key, position - 1, group, dst),
         }
     }
@@ -3396,7 +2602,7 @@ impl Table {
         match &mut self.storage {
             Storage::Ordered(root) => {
                 root.remove_matching(key, self.options.keypos, |found| {
-                    found.exact_eq_term(object)
+                    found.exact_eq_input(object, self.options.keypos, TREE_DBTERM_OFFSET)
                 });
             }
             Storage::CATree(tree) => tree.delete_object(key, object),
@@ -3618,7 +2824,8 @@ impl Table {
                 }
                 match root.slot_search(index + 1) {
                     dbterm::SlotSearch::Found(object) => {
-                        let object = object.copy_out(dst)?;
+                        let object =
+                            object.copy_out(self.options.keypos, TREE_DBTERM_OFFSET, dst)?;
                         Ok(Some(TermBuilder::new(dst).list_from_iter([object])?))
                     }
                     dbterm::SlotSearch::EndOfTable => Ok(None),
@@ -3640,7 +2847,7 @@ impl Table {
                 }
                 let mut objects = Vec::new();
                 storage.try_with_slot_ordered(index, false, |object, _| {
-                    objects.push(object.copy_out(dst)?);
+                    objects.push(object.copy_out(self.options.keypos, HASH_DBTERM_OFFSET, dst)?);
                     Ok::<_, EtsError>(())
                 })?;
                 objects.reverse();
@@ -3775,7 +2982,7 @@ impl Table {
             // reached by ets:tab2list/1 through ets:match_object/2.
             let mut objects = Vec::new();
             storage.try_for_each_value(|object| {
-                objects.push(object.copy_out(dst)?);
+                objects.push(object.copy_out(self.options.keypos, HASH_DBTERM_OFFSET, dst)?);
                 Ok::<_, EtsError>(())
             })?;
             objects.reverse();
@@ -3785,7 +2992,7 @@ impl Table {
             Storage::Ordered(root) => {
                 let mut objects = Vec::new();
                 Node::walk_each(root, &mut |object| {
-                    objects.push(object.copy_out(dst)?);
+                    objects.push(object.copy_out(self.options.keypos, TREE_DBTERM_OFFSET, dst)?);
                     Ok(())
                 })?;
                 Ok(objects)
@@ -3973,14 +3180,13 @@ impl Table {
     }
 
     /// Apply tuple element replacements to a set object, or to `default` (with the
-    /// requested key) when the key is absent. A `None` entry is a malformed
-    /// `{Pos, Value}` or list tail. Returns `false` for a missing key without default.
+    /// requested key) when the key is absent. Returns `false` for a missing key without default.
     ///
     /// Port of erts/emulator/beam/erl_db.c (do_update_element), OTP-29.1.1.
     pub fn update_element<H: HeapAlloc>(
         &mut self,
         key: Term,
-        updates: &[Option<(usize, Term)>],
+        updates: Term,
         default: Option<Term>,
         heap: &mut H,
     ) -> Result<bool, EtsError> {
@@ -4029,7 +3235,7 @@ impl TableReadGuard<'_, Table> {
     pub fn update_element_shared<H: HeapAlloc>(
         &self,
         key: Term,
-        updates: &[Option<(usize, Term)>],
+        updates: Term,
         default: Option<Term>,
         heap: &mut H,
     ) -> Result<bool, EtsError> {
@@ -4652,9 +3858,9 @@ mod stored_size_tests {
                 Term::small(1).unwrap(),
             ])
             .unwrap();
-        let stored = StoredTerm::copy_for_table::<()>(object, true, 2, 1).unwrap();
+        let stored = StoredTerm::copy_for_table::<()>(object, true, 2).unwrap();
         let mut out = VecHeap::new();
-        let copy = stored.copy_out(&mut out).unwrap();
+        let copy = stored.copy_out(2, 0, &mut out).unwrap();
         assert_eq!(out.used_words(), arinsal_term::size_object(copy));
     }
 
@@ -4672,13 +3878,13 @@ mod stored_size_tests {
         let object = TermBuilder::new(&mut source)
             .tuple(&[Term::small(1).unwrap(), list])
             .unwrap();
-        let mut stored = StoredTerm::copy_for_table::<()>(object, false, 1, 1).unwrap();
+        let mut stored = StoredTerm::copy_for_table::<()>(object, false, 1).unwrap();
         let expected = arinsal_term::size_object(object);
         let own = stored.term();
-        let replacement = StoredTerm::copy_for_table(own, false, 1, 1).unwrap();
+        let replacement = StoredTerm::copy_for_table(own, false, 1).unwrap();
         stored.replace_row(replacement);
         let mut out = VecHeap::new();
-        let copy = stored.copy_out(&mut out).unwrap();
+        let copy = stored.copy_out(1, 0, &mut out).unwrap();
         assert_eq!(arinsal_term::size_object(copy), expected);
         assert!(arinsal_term::exact_eq(copy, object));
     }
@@ -4750,14 +3956,14 @@ mod stored_size_tests {
             b.export_fun(Arc::new(ExportEntry::new(module, function, 1)))
         });
         for (name, object, shallow) in cases {
-            let stored = StoredTerm::copy_for_table::<()>(object, false, 1, 1).unwrap();
+            let stored = StoredTerm::copy_for_table::<()>(object, false, 1).unwrap();
             similar_asserts::assert_eq!(
                 arinsal_term::shallow_copyable(stored.term(), stored.words()),
                 shallow,
                 "{name}: self-contained row"
             );
             let mut out = VecHeap::new();
-            let copy = stored.copy_out(&mut out).unwrap();
+            let copy = stored.copy_out(1, 0, &mut out).unwrap();
             assert_eq!(
                 arinsal_term::to_owned(copy).unwrap(),
                 arinsal_term::to_owned(object).unwrap(),
@@ -4766,7 +3972,7 @@ mod stored_size_tests {
             assert!(exact_eq(copy, object), "{name}: exact equality");
             if shallow {
                 let mut reserved = VecHeap::new();
-                stored.copy_out(&mut reserved).unwrap();
+                stored.copy_out(1, 0, &mut reserved).unwrap();
                 assert_eq!(
                     reserved.used_words(),
                     stored.term_size_words(),
@@ -4812,9 +4018,9 @@ mod stored_size_tests {
                     .tuple(&[Term::small(1).unwrap(), Term::small(2).unwrap()])
                     .unwrap();
                 let before = arinsal_alloc::typed::ets_allocation_bytes();
-                let hash_row = StoredTerm::copy_for_table::<HashPrefix>(pair, false, 1, 2).unwrap();
+                let hash_row = StoredTerm::copy_for_table::<HashPrefix>(pair, false, 1).unwrap();
                 let after_hash = arinsal_alloc::typed::ets_allocation_bytes();
-                let tree_row = StoredTerm::copy_for_table::<TreePrefix>(pair, false, 1, 3).unwrap();
+                let tree_row = StoredTerm::copy_for_table::<TreePrefix>(pair, false, 1).unwrap();
                 let after_tree = arinsal_alloc::typed::ets_allocation_bytes();
                 drop((hash_row, tree_row));
                 let after_drop = arinsal_alloc::typed::ets_allocation_bytes();

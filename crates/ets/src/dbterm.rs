@@ -6,20 +6,196 @@
 //! allocated once and freed once. This module holds the only raw allocation of the crate's
 //! stored objects; everything else reaches the words through the safe slice field.
 
-use super::{Compressed, EtsError, MEM_COUNTER_ID, NITEMS_COUNTER_ID, TableOptions};
+use super::{EtsError, MEM_COUNTER_ID, NITEMS_COUNTER_ID, TableOptions};
 use crate::catree::CATreeDbLock;
 use crate::flxctr::FlxCtr;
 use crate::match_spec::cmp_partly_bound;
-use arinsal_alloc::typed::{ErtsAlcType, erts_free, erts_realloc, ets_alloc_words};
+use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_free, erts_realloc, ets_alloc_words};
 use arinsal_term::raw::BlockHeap;
-use arinsal_term::{HeapAlloc, Term, cmp};
+use arinsal_term::{HeapAlloc, Term, cmp, size_object};
 use std::cmp::Ordering;
 use std::marker::PhantomData;
+use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 
 mod raw;
-pub(crate) use raw::{copy_ets_tuple, store_term};
+pub(crate) use raw::{TmpDbTerm, copy_ets_tuple, store_term, store_term_comp};
 pub(crate) mod raw_select;
+
+/// Row state of `DbUpdateHandle` from `db_lookup_dbterm` to `db_finalize_dbterm`.
+// Port of erts/emulator/beam/erl_db_util.h (DbUpdateHandle), OTP-29.1.1.
+pub(crate) struct DbUpdateHandle {
+    new_size: usize,
+    temporary: Option<raw::TmpDbTerm>,
+    old_tpl: Option<AllocBlock>,
+    old_tpl_dflt: [MaybeUninit<u64>; 8],
+    must_resize: bool,
+}
+
+impl DbUpdateHandle {
+    /// Begin an update with the held row's expanded size.
+    #[inline(always)]
+    pub(crate) fn new(row: &StoredTerm) -> Self {
+        Self {
+            new_size: row.term_size_words(),
+            temporary: None,
+            old_tpl: None,
+            old_tpl_dflt: [MaybeUninit::uninit(); 8],
+            must_resize: false,
+        }
+    }
+
+    // Port of erts/emulator/beam/erl_db_util.c (db_do_read_element), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn read_element(
+        &mut self,
+        row: &StoredTerm,
+        options: &TableOptions,
+        position: usize,
+    ) -> Result<Term, EtsError> {
+        if let Some(temporary) = &self.temporary {
+            return Ok(temporary.dbterm().update_field(position));
+        }
+        let value = row.update_field(position);
+        if options.compressed && !value.is_immed() {
+            self.expand(row, options)?;
+            return Ok(self
+                .temporary
+                .as_ref()
+                .unwrap()
+                .dbterm()
+                .update_field(position));
+        }
+        Ok(value)
+    }
+
+    // Port of erts/emulator/beam/erl_db_util.c (db_alloc_tmp_uncompressed), OTP-29.1.1.
+    #[cold]
+    fn expand(&mut self, row: &StoredTerm, options: &TableOptions) -> Result<(), EtsError> {
+        self.temporary = Some(raw::TmpDbTerm::new(
+            row,
+            options.keypos,
+            options.dbterm_offset(),
+        )?);
+        self.must_resize = true;
+        Ok(())
+    }
+
+    // Port of erts/emulator/beam/erl_db_util.c (db_do_update_element), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn update_element(
+        &mut self,
+        row: &mut StoredTerm,
+        options: &TableOptions,
+        position: usize,
+        value: Term,
+    ) -> Result<(), EtsError> {
+        let current = self
+            .temporary
+            .as_mut()
+            .map_or(&mut *row, raw::TmpDbTerm::dbterm_mut);
+        let mut old = current.update_field(position);
+        if value.is_immed() && old.is_immed() {
+            current.write_field(position, value);
+            return Ok(());
+        }
+
+        let mut new_words = None;
+        let mut old_words = None;
+        if !self.must_resize {
+            if options.compressed {
+                self.expand(row, options)?;
+                old = self
+                    .temporary
+                    .as_ref()
+                    .unwrap()
+                    .dbterm()
+                    .update_field(position);
+            } else if let Some(words) = raw::self_contained_words(value) {
+                new_words = Some(words);
+                old_words = raw::self_contained_words(old);
+                if old_words == new_words {
+                    raw::overwrite_self_contained(old, value, words);
+                    return Ok(());
+                }
+            }
+        }
+
+        self.new_size = self.new_size - old_words.unwrap_or_else(|| size_object(old))
+            + new_words.unwrap_or_else(|| size_object(value));
+        if !self.must_resize {
+            let len = row.arity() + 1;
+            let original = row.tpl_words(len);
+            if len > self.old_tpl_dflt.len() {
+                let mut saved = AllocBlock::new(ErtsAlcType::TMP, len).unwrap_or_else(|_| {
+                    arinsal_alloc::typed::erts_alloc_enomem(
+                        ErtsAlcType::TMP,
+                        std::mem::size_of_val(original),
+                    )
+                });
+                saved.as_mut_slice().copy_from_slice(original);
+                self.old_tpl = Some(saved);
+            } else {
+                self.old_tpl_dflt[..len].write_copy_of_slice(original);
+            }
+            self.must_resize = true;
+        }
+        self.temporary
+            .as_mut()
+            .map_or(row, raw::TmpDbTerm::dbterm_mut)
+            .write_field(position, value);
+        Ok(())
+    }
+
+    /// `DB_MUST_RESIZE`, checked by the backend while it holds the record lock.
+    #[inline(always)]
+    pub(crate) fn must_resize(&self) -> bool {
+        self.must_resize
+    }
+
+    // Port of erts/emulator/beam/erl_db_util.c (db_finalize_resize), OTP-29.1.1.
+    #[cold]
+    pub(crate) fn finalize_resize<P: Prefix>(
+        &mut self,
+        row: &mut DbTerm<P>,
+        options: &TableOptions,
+    ) -> Result<DbTerm<P>, EtsError> {
+        let replacement = if let Some(temporary) = &self.temporary {
+            let mut fresh = None;
+            store_term_comp(
+                None,
+                &mut fresh,
+                temporary.dbterm().term(),
+                options.keypos,
+                self.new_size,
+            )?;
+            fresh.expect("the replacement row was built")
+        } else {
+            let len = row.arity() + 1;
+            let original = match &self.old_tpl {
+                Some(saved) => saved.as_slice(),
+                None => raw::saved_old_tpl(&self.old_tpl_dflt[..len]),
+            };
+            let original = raw::old_tpl_fields(original);
+            build_block::<P>(self.new_size, |heap| {
+                let fields = (1..len).zip(original.clone()).map(|(position, previous)| {
+                    let value = row.update_field(position);
+                    let words = if value.tagged_word() == previous.tagged_word() {
+                        super::db_element_size(row, value, original.clone().skip(position))
+                    } else {
+                        size_object(value)
+                    };
+                    (value, words)
+                });
+                copy_ets_tuple(heap, len - 1, fields)
+            })?
+        };
+        let old = row.replace_row(replacement);
+        drop(self.temporary.take());
+        drop(self.old_tpl.take());
+        Ok(old)
+    }
+}
 
 const PSEUDO_DELETED_BIT: u64 = 1 << 63;
 
@@ -46,30 +222,16 @@ impl StoredTerm {
 
     #[inline]
     pub(crate) fn alloc_words(&self) -> usize {
-        if self.meta & COMPRESSED_BIT == 0 {
-            return self.term_size_words();
-        }
-        self.compressed_data().alloc_words
-    }
-
-    fn physical_words(&self) -> usize {
-        self.alloc_words() + usize::from(self.meta & COMPRESSED_BIT != 0)
+        self.term_size_words()
     }
 
     #[inline]
     pub(crate) fn words(&self) -> &[u64] {
         let ptr = std::ptr::from_ref(self).wrapping_add(1).cast::<u64>();
-        let len = self.alloc_words();
+        debug_assert!(!self.is_compressed());
+        let len = self.term_size_words();
         // SAFETY: the stored allocation is followed by its initialized row words.
         unsafe { std::slice::from_raw_parts(ptr, len) }
-    }
-
-    #[inline]
-    pub(crate) fn words_mut(&mut self) -> &mut [u64] {
-        let len = self.alloc_words();
-        let ptr = self.words_mut_ptr();
-        // SAFETY: the row owns these trailing words and has exclusive access here.
-        unsafe { std::slice::from_raw_parts_mut(ptr, len) }
     }
 
     #[inline]
@@ -78,14 +240,8 @@ impl StoredTerm {
     }
 
     #[inline]
-    pub(crate) fn compressed(&self) -> Option<&Compressed> {
-        (self.meta & COMPRESSED_BIT != 0).then(|| self.compressed_data())
-    }
-
-    pub(crate) fn set_compressed_meta(&mut self, term_size_words: usize, compressed: Compressed) {
-        debug_assert!((term_size_words as u64) < COMPRESSED_BIT);
-        self.write_compressed_data(compressed);
-        self.meta = (term_size_words as u64) | COMPRESSED_BIT;
+    pub(crate) fn is_compressed(&self) -> bool {
+        self.meta & COMPRESSED_BIT != 0
     }
 }
 
@@ -101,8 +257,8 @@ impl<P> Node<P> {
     // Port of erts/emulator/beam/erl_db_util.c (db_term_size), OTP-29.1.1.
     #[inline]
     pub(crate) fn db_size_words(&self) -> usize {
-        if let Some(data) = self.data.compressed() {
-            return data.db_size_words;
+        if self.data.is_compressed() {
+            return self.data.compressed_allocation_bytes() / size_of::<u64>();
         }
         std::mem::size_of::<Self>() / 8 + self.data.term_size_words()
     }
@@ -208,6 +364,8 @@ pub(crate) struct DbTerm<P> {
 
 pub(crate) type HashDbTerm = DbTerm<HashPrefix>;
 pub(crate) type TreeDbTerm = DbTerm<TreePrefix>;
+pub(crate) const HASH_DBTERM_OFFSET: usize = std::mem::offset_of!(Node<HashPrefix>, data);
+pub(crate) const TREE_DBTERM_OFFSET: usize = std::mem::offset_of!(Node<TreePrefix>, data);
 /// A block with no table prefix (`offset` 0).
 pub(crate) struct PlainDbTerm(pub(crate) DbTerm<()>);
 
@@ -348,20 +506,6 @@ pub(crate) fn build_block<P: Prefix>(
     Ok(block)
 }
 
-/// Reuse or reallocate a compressed DbTerm and replace its payload.
-// Port of erts/emulator/beam/erl_db_util.c (db_store_term_comp), OTP-29.1.1.
-pub(crate) fn rebuild_block<P: Prefix>(
-    old: &mut DbTerm<P>,
-    nwords: usize,
-    fill: impl FnOnce(&mut BlockHeap<'_>) -> Result<(), EtsError>,
-) -> Result<(), EtsError> {
-    let old_nwords = old.data.physical_words();
-    // erts_cleanup_offheap_list(old->first_oh)
-    old.data.clear_payload();
-    old.resize(old_nwords, nwords);
-    raw::fill_block(old, fill)
-}
-
 // ---------------------------------------------------------------------------------------------
 // The AVL tree of an ordered_set: nodes are `TreeDbTerm` blocks linked through `left` and
 // `right`. The algorithms below keep erts' stacks of `TreeDbTerm **` slots, raw pointers to the
@@ -459,7 +603,7 @@ pub(crate) struct TreeDbHandle<'a, Base = ()> {
     new_object: bool,
     static_stack: Option<(&'a mut u64, &'a mut DbTreeStack)>,
     counters: &'a FlxCtr,
-    expanded: Option<super::DbUpdateTuple>,
+    update: DbUpdateHandle,
     base: Base,
     _tree: PhantomData<&'a mut Link>,
 }
@@ -548,7 +692,7 @@ impl<'a, Base> TreeDbHandle<'a, Base> {
                 let inserted = super::with_update_default(heap, keypos, key, default, |tuple| {
                     reset_update_stack(&mut static_stack);
                     tree_put(root.link(), key, keypos, true, |_| {
-                        let row = StoredTerm::copy_for_table(tuple, options.compressed, keypos, 3)?;
+                        let row = StoredTerm::copy_for_table(tuple, options.compressed, keypos)?;
                         counters.add(MEM_COUNTER_ID, row.db_size_words() as isize);
                         Ok(Some(row))
                     })?;
@@ -562,13 +706,14 @@ impl<'a, Base> TreeDbHandle<'a, Base> {
                 (bp, true)
             }
         };
+        let update = DbUpdateHandle::new(node(bp.link()));
         Ok(Self {
             root,
             bp,
             new_object,
             counters,
             static_stack,
-            expanded: None,
+            update,
             base,
             _tree: PhantomData,
         })
@@ -579,8 +724,8 @@ impl<'a, Base> TreeDbHandle<'a, Base> {
     }
 
     /// The locked record and the temporary tuple used by `DB_MUST_RESIZE`.
-    pub(crate) fn record(&mut self) -> (&mut TreeDbTerm, &mut Option<super::DbUpdateTuple>) {
-        (node(self.bp.link()), &mut self.expanded)
+    pub(crate) fn record(&mut self) -> (&mut TreeDbTerm, &mut DbUpdateHandle) {
+        (node(self.bp.link()), &mut self.update)
     }
 
     // Port of erts/emulator/beam/erl_db_tree.c (db_finalize_dbterm_tree_common), OTP-29.1.1.
@@ -592,8 +737,8 @@ impl<'a, Base> TreeDbHandle<'a, Base> {
         let result = if self.new_object && !ok {
             self.erase_default(options.keypos);
             Ok(())
-        } else if let Some(tuple) = self.expanded.take() {
-            match super::db_finalize_resize(self.dbterm(), options, tuple) {
+        } else if self.update.must_resize() {
+            match self.update.finalize_resize(node(self.bp.link()), options) {
                 Ok(old) => {
                     let words = self.dbterm().db_size_words() as isize;
                     self.counters.add(MEM_COUNTER_ID, words);

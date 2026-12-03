@@ -19,6 +19,8 @@ use std::sync::atomic::{
 };
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+/// Ethread mutexes and their erts wrappers.
+pub mod ethread;
 /// Thread-event and later-operation pointer primitives.
 pub mod raw;
 pub use raw::{
@@ -206,7 +208,7 @@ impl ErtsProcLockWaiter {
 #[derive(Debug)]
 #[cfg(target_os = "macos")]
 pub struct ThreadEvent {
-    event: raw::DarwinEvent,
+    event: std::pin::Pin<Box<raw::DarwinEvent>>,
     /// The process lock waiter fields of `erts_tse_t`.
     pub waiter: ErtsProcLockWaiter,
     /// `mtix`, the main thread number, with `iflgs & ETHR_TS_EV_MAIN_THR` as `mtix != 0`:
@@ -262,7 +264,7 @@ impl ThreadEvent {
         #[cfg(target_os = "macos")]
         {
             Self {
-                event: raw::DarwinEvent::new(),
+                event: Box::pin(raw::DarwinEvent::new()),
                 waiter: ErtsProcLockWaiter::new(),
                 mtix: AtomicU16::new(0),
             }
@@ -277,33 +279,43 @@ impl ThreadEvent {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn event(&self) -> std::pin::Pin<&raw::DarwinEvent> {
+        self.event.as_ref()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn event(&self) -> &raw::FutexEvent {
+        &self.event
+    }
+
     /// Port of `ethr_event_prepare_timed` in erts/lib_src/pthread/ethr_event.c, called from
     /// erts/emulator/beam/erl_process.c:sched_thread_func, OTP-29.1.1.
     #[cfg(target_os = "macos")]
     pub fn prepare_timed(&self) {
-        self.event.prepare_timed();
+        self.event().prepare_timed();
     }
 
     /// Port of `ethr_event_reset__` in erts/include/internal/pthread/ethr_event.h, OTP-29.1.1.
     pub fn reset(&self) {
-        self.event.reset();
+        self.event().reset();
     }
 
     /// Port of `ethr_event_set__` in erts/include/internal/pthread/ethr_event.h, OTP-29.1.1.
     pub fn signal(&self) {
-        self.event.signal();
+        self.event().signal();
     }
 
     /// Port of `ethr_event_wait` in erts/lib_src/pthread/ethr_event.c, OTP-29.1.1. As in
     /// erts the event stays set: a waiter resets it before it publishes its next wait.
     pub fn wait(&self) {
-        self.event.wait();
+        self.event().wait();
     }
 
     /// Port of `ethr_event_twait` in erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
     /// Returns true when set (0), false on `ETIMEDOUT`/`EINTR`; the event stays set.
     pub fn twait(&self, timeout: std::time::Duration) -> bool {
-        self.event.twait(timeout)
+        self.event().twait(timeout)
     }
 }
 

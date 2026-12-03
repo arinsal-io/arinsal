@@ -1,0 +1,88 @@
+//! Port of erts/include/internal/ethr_mutex.h and erts/emulator/beam/erl_threads.h, OTP-29.1.1.
+
+/// The ethread primitives and their thread registration operations.
+#[path = "ethread/raw.rs"]
+pub mod raw;
+
+pub use raw::{
+    EthrMutex, EthrMutexGuard, EthrRwMutex, EthrRwMutexLived, EthrRwMutexOptions,
+    EthrRwMutexReadGuard, EthrRwMutexType, EthrRwMutexWriteGuard, ethr_init, ethr_late_init,
+    ethr_no_used_tse, ethr_register_thread, ethr_rwmutex_set_reader_group,
+    ethr_set_main_thread_status,
+};
+
+use std::pin::Pin;
+
+/// `erts_mtx_t` without lock instrumentation.
+#[repr(transparent)]
+pub struct ErtsMtx(EthrMutex);
+
+impl Default for ErtsMtx {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ErtsMtx {
+    /// `erts_mtx_init`.
+    pub const fn new() -> Self {
+        Self(EthrMutex::new())
+    }
+
+    /// `erts_mtx_lock`. Dropping the guard calls `ethr_mutex_unlock`.
+    pub fn lock(self: Pin<&Self>) -> EthrMutexGuard<'_> {
+        raw::erts_mtx(self).lock()
+    }
+
+    /// `erts_mtx_trylock`.
+    pub fn try_lock(self: Pin<&Self>) -> Option<EthrMutexGuard<'_>> {
+        raw::erts_mtx(self).try_lock()
+    }
+}
+
+/// `erts_rwmtx_t` without lock instrumentation.
+#[repr(transparent)]
+pub struct ErtsRwMtx(EthrRwMutex);
+
+impl Default for ErtsRwMtx {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ErtsRwMtx {
+    /// `erts_rwmtx_init`.
+    pub fn new() -> Self {
+        Self::with_options(EthrRwMutexOptions::default())
+    }
+
+    /// `erts_rwmtx_init_opt`.
+    pub fn with_options(options: EthrRwMutexOptions) -> Self {
+        Self(EthrRwMutex::with_options(options))
+    }
+
+    /// `erts_rwmtx_size`, the size of the separately allocated reader array.
+    pub fn reader_array_size(&self) -> usize {
+        self.0.reader_array_size()
+    }
+
+    /// `erts_rwmtx_rlock`. Dropping the guard calls `ethr_rwmutex_runlock`.
+    pub fn read(self: Pin<&Self>) -> EthrRwMutexReadGuard<'_> {
+        raw::erts_rwmtx(self).read()
+    }
+
+    /// `erts_rwmtx_tryrlock`.
+    pub fn try_read(self: Pin<&Self>) -> Option<EthrRwMutexReadGuard<'_>> {
+        raw::erts_rwmtx(self).try_read()
+    }
+
+    /// `erts_rwmtx_rwlock`. Dropping the guard calls `ethr_rwmutex_rwunlock`.
+    pub fn write(self: Pin<&Self>) -> EthrRwMutexWriteGuard<'_> {
+        raw::erts_rwmtx(self).write()
+    }
+
+    /// `erts_rwmtx_tryrwlock`.
+    pub fn try_write(self: Pin<&Self>) -> Option<EthrRwMutexWriteGuard<'_>> {
+        raw::erts_rwmtx(self).try_write()
+    }
+}
