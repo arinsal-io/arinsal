@@ -9,10 +9,12 @@
 
 mod raw;
 
-use super::external_dec_size::{B2tSizeState, B2tValidation, ValidatedBytes, decoded_size};
-use super::external_dec_term::{
+use arinsal_external::external_dec_size::{B2tSizeState, ValidatedBytes, decoded_size};
+pub(crate) use arinsal_external::external_dec_term::B2tState;
+use arinsal_external::external_dec_term::{
     B2tDecodeContext, DecCtx, DecFlags, dec_term, map_term_build_error,
 };
+use arinsal_term::dist_ext::B2tValidation;
 use arinsal_term::{HeapFactory, ProcessHeap, Term, TermBuilder, TermError, atoms};
 use flate2::{Decompress, FlushDecompress, Status};
 use raw::ExtTermData;
@@ -48,26 +50,6 @@ pub(crate) fn erts_decode_ext<H: arinsal_term::HeapAlloc + ?Sized>(
 /// `B2T_MAX_DIRECT_UNCOMPRESSED_SIZE`.
 // Port of erts/emulator/beam/external.c:1768-1769, OTP-29.1.1.
 const B2T_MAX_DIRECT_UNCOMPRESSED_SIZE: usize = 32 * 1024 * 1024;
-/// `B2T_MEMCPY_FACTOR`.
-// Port of erts/emulator/beam/external.c:1916, OTP-29.1.1.
-pub(super) const B2T_MEMCPY_FACTOR: usize = 8;
-
-/// `B2TState` of external.c without `B2TDecodeFail` and `B2TBadArg`, which are `B2tExit::Fail`;
-/// the order matters: `state >= B2TDone` keeps the loop running.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum B2tState {
-    Prepare,
-    UncompressChunk,
-    SizeInit,
-    Size,
-    DecodeInit,
-    Decode,
-    DecodeList,
-    DecodeTuple,
-    DecodeString,
-    DecodeBinary,
-    Done,
-}
 
 #[derive(Default)]
 struct DecodeOpts {

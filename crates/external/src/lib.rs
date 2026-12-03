@@ -5,6 +5,8 @@ use arinsal_term_test_symbols as _;
 // enc_term_int, erts_term_to_binary_int), OTP-29.1.1.
 
 pub mod dist;
+pub mod external_dec_size;
+pub mod external_dec_term;
 mod raw;
 
 use std::cmp::Ordering;
@@ -17,6 +19,7 @@ use arinsal_term::raw::{
     erts_pin_bitstring, term_at_pointer, term_from_bits,
 };
 use raw::Ep;
+pub use raw::erts_encode_ext_ets;
 
 use arinsal_term::erl_term::{TagValDef, tag_val_def};
 use arinsal_term::{
@@ -323,6 +326,22 @@ const DFLAG_LOCAL_EXT: u64 = 0x10 << 32;
 const DFLAG_DETERMINISTIC: u64 = 0x02;
 /// The flags of `term_to_binary/1` (and the mandatory flags of a dist encode).
 const TERM_TO_BINARY_DFLAGS: u64 = DFLAG_NEW_FLOATS | DFLAG_UTF8_ATOMS;
+const DFLAG_ETS_COMPRESSED: u64 = 0x8000;
+const ATOM_INTERNAL_REF2: u8 = b'I';
+const ATOM_INTERNAL_REF3: u8 = b'K';
+const BINARY_INTERNAL_REF: u8 = b'J';
+const BITSTRING_INTERNAL_REF: u8 = b'L';
+const MAGIC_REF_INTERNAL_REF: u8 = b'N';
+const BIN_REF_BYTES: usize = 3 * size_of::<u64>();
+const SUB_BITS_BYTES: usize = 5 * size_of::<u64>();
+const MAGIC_REF_BYTES: usize = 3 * size_of::<u64>();
+
+/// Count the unversioned external bytes of a live compressed ETS field.
+// Port of erts/emulator/beam/external.c (erts_encode_ext_size_ets), OTP-29.1.1.
+pub fn erts_encode_ext_size_ets(term: Term) -> Result<usize, EncodeError> {
+    let flags = TERM_TO_BINARY_DFLAGS | DFLAG_ETS_COMPRESSED;
+    Ok(encode_size_struct_int(None, flags, Some(term), None, None, 0, i64::MAX)?.result)
+}
 
 /// The flags and the compression level of a `term_to_binary/2` option list.
 // Port of erts/emulator/beam/external.c:1480-1560 (parse_t2b_opts), OTP-29.1.1.
@@ -387,7 +406,7 @@ pub fn erts_encode_ext_size(args: &[Term]) -> Result<usize, EncodeError> {
         None => TERM_TO_BINARY_DFLAGS,
         Some(list) => parse_t2b_opts(*list)?.0,
     };
-    let pass = encode_size_struct_int(None, dflags, Some(args[0]), None, None, i64::MAX)?;
+    let pass = encode_size_struct_int(None, dflags, Some(args[0]), None, None, 1, i64::MAX)?;
     if pass.done {
         Ok(pass.result)
     } else {
@@ -416,6 +435,14 @@ fn big_to_bytes(digits: &[u64], negative: bool, mut ep: Ep) -> Ep {
 // Port of erts/emulator/beam/external.c:2877 (enc_atom), OTP-29.1.1.
 #[inline(always)]
 fn enc_atom(atoms: Atoms<'_>, atom: Atom, mut ep: Ep, dflags: u64) -> Result<Ep, EncodeError> {
+    if dflags & DFLAG_ETS_COMPRESSED != 0 {
+        return Ok(if atom.0 < 1 << 16 {
+            ep.put_int8(ATOM_INTERNAL_REF2).put_int16(atom.0 as u16)
+        } else {
+            ep.put_int8(ATOM_INTERNAL_REF3)
+                .put(&atom.0.to_be_bytes()[1..])
+        });
+    }
     // Port of external.c (enc_atom): an atom of the dist header's cache map is an
     // ATOM_CACHE_REF to its internal index.
     if let Some(acmp) = atoms.acmp
@@ -457,6 +484,9 @@ struct Atoms<'a> {
 // Port of erts/emulator/beam/external.c:encode_atom_size, OTP-29.1.1.
 #[inline(always)]
 fn atom_size_in(atoms: Atoms<'_>, atom: Atom, dflags: u64) -> Result<usize, EncodeError> {
+    if dflags & DFLAG_ETS_COMPRESSED != 0 {
+        return Ok(3 + usize::from(atom.0 >= 1 << 16));
+    }
     let entry = atoms.table.entry(atom).ok_or(EncodeError::BadArg)?;
     // Port of external.c (encode_atom_size): the full size is counted and the atom is
     // entered in the cache map (insert_acache_map).
@@ -643,9 +673,12 @@ fn size_rare(
         | TagValDef::ExternalPort
         | TagValDef::Ref
         | TagValDef::ExternalRef => {
+            if dflags & DFLAG_ETS_COMPRESSED != 0 && obj.is_magic_ref() {
+                return Ok((1 + MAGIC_REF_BYTES, 0, None));
+            }
             // Port of erts/emulator/beam/external.c:5613-5636 (REF_DEF sizing), OTP-29.1.1.
             let internal = is_internal_identity(obj);
-            let local = dflags & DFLAG_LOCAL_EXT != 0;
+            let local = dflags & (DFLAG_LOCAL_EXT | DFLAG_ETS_COMPRESSED) != 0;
             let identity = obj.identity().ok_or(EncodeError::BadArg)?;
             let identity = local_identity(identity, internal, local);
             let node_size = if local && internal {
@@ -1697,6 +1730,7 @@ impl TtbContext {
             None,
             acmp,
             iov.as_deref_mut(),
+            0,
             sint_reds(budget),
         )?;
         size.done = pass.done;
@@ -1770,6 +1804,7 @@ impl TtbContext {
             ep,
             self.dflags,
             sink.as_mut(),
+            None,
             &mut self.cold,
             sint_reds(budget) - sint_reds(size_work),
         )?;
@@ -1919,6 +1954,7 @@ impl TtbContext {
             enc_header(base, self.dflags),
             self.dflags,
             None,
+            None,
             &mut self.cold,
             i64::MAX,
         )?;
@@ -2041,7 +2077,7 @@ fn enc_node(
     internal: bool,
     dflags: u64,
 ) -> Result<Ep, EncodeError> {
-    if dflags & DFLAG_LOCAL_EXT != 0 && internal {
+    if dflags & (DFLAG_LOCAL_EXT | DFLAG_ETS_COMPRESSED) != 0 && internal {
         Ok(ep.put_int8(106))
     } else {
         enc_atom(atoms, node, ep, dflags)
@@ -2050,7 +2086,7 @@ fn enc_node(
 
 // Port of erts/emulator/beam/external.c:2978-3019, 3651, 3686, OTP-29.1.1.
 fn local_creation(creation: u32, internal: bool, dflags: u64) -> u32 {
-    if dflags & DFLAG_LOCAL_EXT != 0 && internal {
+    if dflags & (DFLAG_LOCAL_EXT | DFLAG_ETS_COMPRESSED) != 0 && internal {
         0
     } else {
         creation
@@ -2093,6 +2129,7 @@ fn encode_size_struct_int(
     initial_term: Option<Term>,
     acmp: Option<&dist::ErtsAtomCacheMap>,
     mut iov: Option<&mut dist::TtbIovSize>,
+    mut result: usize,
     mut r: i64,
 ) -> Result<SizePass, EncodeError> {
     let mut default = WStackDefault::new();
@@ -2101,7 +2138,6 @@ fn encode_size_struct_int(
         table: global_atoms(),
         acmp,
     };
-    let mut result;
     // The nested LOCAL_EXT headers of funs, which erts does not size.
     let mut local_headers;
     let mut obj;
@@ -2115,7 +2151,9 @@ fn encode_size_struct_int(
             obj = context.current.take().unwrap_or(Term::NON_VALUE);
         }
         None => {
-            result = if dflags & DFLAG_LOCAL_EXT != 0 { 6 } else { 1 };
+            if dflags & DFLAG_LOCAL_EXT != 0 {
+                result += 5;
+            }
             local_headers = 0;
             obj = initial_term.unwrap_or(Term::NON_VALUE);
         }
@@ -2179,31 +2217,39 @@ fn encode_size_struct_int(
             TagValDef::Bitstring => {
                 // Port of erts/emulator/beam/external.c (encode_size_struct_int,
                 // BITSTRING_DEF), OTP-29.1.1.
-                let PinnedBitstring { size, off_heap, .. } = erts_pin_bitstring(obj);
+                let pinned = erts_pin_bitstring(obj);
+                let PinnedBitstring { size, off_heap, .. } = pinned;
                 let wire_size = size.div_ceil(8);
                 if wire_size >= u32::MAX as usize {
                     return Err(EncodeError::SystemLimit);
                 }
-                let tail_bits = size % 8;
-                result += if tail_bits == 0 { 1 + 4 } else { 1 + 4 + 1 };
-                // `copy_payload == 0`: a dist encode (`vlen >= 0`) references a large aligned
-                // refc payload in the I/O vector.
-                match iov.as_deref_mut() {
-                    Some(iov)
-                        if off_heap
-                            && size > ERL_ONHEAP_BITS_LIMIT
-                            && raw::refc_payload(obj).is_some() =>
-                    {
-                        let csz = result - iov.last_result;
-                        iov.last_result = result;
-                        // Trailing bits, if any.
-                        result += usize::from(tail_bits != 0);
-                        let size = size / 8;
-                        iov.vlen +=
-                            (2 + csz / MAX_SYSIOVEC_IOVLEN + size / MAX_SYSIOVEC_IOVLEN) as isize;
-                        iov.extra_size += size;
+                if dflags & DFLAG_ETS_COMPRESSED != 0 && off_heap {
+                    result += 1 + BIN_REF_BYTES;
+                    if raw::ets_bitstring_internal_tag(obj, pinned) == BITSTRING_INTERNAL_REF {
+                        result += SUB_BITS_BYTES;
                     }
-                    _ => result += wire_size,
+                } else {
+                    let tail_bits = size % 8;
+                    result += if tail_bits == 0 { 1 + 4 } else { 1 + 4 + 1 };
+                    // `copy_payload == 0`: a dist encode (`vlen >= 0`) references a large aligned
+                    // refc payload in the I/O vector.
+                    match iov.as_deref_mut() {
+                        Some(iov)
+                            if off_heap
+                                && size > ERL_ONHEAP_BITS_LIMIT
+                                && raw::refc_payload(obj).is_some() =>
+                        {
+                            let csz = result - iov.last_result;
+                            iov.last_result = result;
+                            // Trailing bits, if any.
+                            result += usize::from(tail_bits != 0);
+                            let size = size / 8;
+                            iov.vlen += (2 + csz / MAX_SYSIOVEC_IOVLEN + size / MAX_SYSIOVEC_IOVLEN)
+                                as isize;
+                            iov.extra_size += size;
+                        }
+                        _ => result += wire_size,
+                    }
                 }
             }
             kind => {
@@ -2254,6 +2300,7 @@ fn enc_term_int(
     mut ep: Ep,
     dflags: u64,
     mut iov: Option<&mut dist::DistIovSink<'_>>,
+    mut off_heap: Option<&mut usize>,
     cold: &mut Option<Box<EncodeCold>>,
     mut r: i64,
 ) -> Result<EncodePass, EncodeError> {
@@ -2368,61 +2415,72 @@ fn enc_term_int(
                 };
             }
             TagValDef::Bitstring => {
-                let PinnedBitstring {
-                    base: src,
-                    offset,
-                    size,
-                    off_heap: _,
-                } = erts_pin_bitstring(term);
-                let tail_bits = size % 8;
-                let wire_size = size.div_ceil(8);
-                let copy_payload =
-                    size <= ERL_ONHEAP_BITS_LIMIT || !offset.is_multiple_of(8) || !use_iov;
-                // `br->val` of a payload the dist I/O vector references.
-                let referenced = match iov {
-                    Some(_) if !copy_payload => raw::refc_payload(term),
-                    _ => None,
-                };
-                let in_vec = referenced.is_some();
-                if tail_bits == 0 {
-                    ep = ep.put_int8(109).put_int32(wire_size as u32);
+                let pinned = erts_pin_bitstring(term);
+                if let Some(head) = off_heap.as_deref_mut().filter(|_| pinned.off_heap) {
+                    ep = raw::put_ets_bitstring(ep, term, pinned, head);
                 } else {
-                    ep = ep
-                        .put_int8(77)
-                        .put_int32(wire_size as u32)
-                        .put_int8(tail_bits as u8);
-                    if !in_vec {
-                        // The unused bits at the end of the binary are cleared; the used ones
-                        // are copied in later.
-                        ep.add(wire_size - 1).put_int8(0);
-                    }
-                }
-                if let Some((bin, bin_base)) = referenced {
-                    // Reference the stored data directly; the trailing bits, which the I/O
-                    // vector cannot address, are copied.
-                    let sink = iov.as_deref_mut().ok_or(EncodeError::BadArg)?;
-                    if tail_bits != 0 {
-                        ep.put_int8(0);
-                        ep.copy_binary_to_buffer(0, src, offset + size - tail_bits, tail_bits);
-                    }
-                    sink.store_in_vec(ep.offset_from(base), Some((bin, term, bin_base, size / 8)));
-                    ep = ep.add(usize::from(tail_bits != 0));
-                } else {
-                    let data_dst = ep;
-                    ep = ep.add(wire_size);
-                    if ctx.is_some()
-                        && wire_size > r.wrapping_mul(TERM_TO_BINARY_MEMCPY_FACTOR) as usize
-                    {
-                        // WSTACK_PUSH6(s, data_dst, base, 0, offset, ENC_BIN_COPY, size)
-                        stack.push(data_dst.word());
-                        stack.push(src);
-                        stack.push(0);
-                        stack.push(offset as u64);
-                        stack.push2(ENC_BIN_COPY, size as u64);
+                    let PinnedBitstring {
+                        base: src,
+                        offset,
+                        size,
+                        off_heap: _,
+                    } = pinned;
+                    let tail_bits = size % 8;
+                    let wire_size = size.div_ceil(8);
+                    let copy_payload =
+                        size <= ERL_ONHEAP_BITS_LIMIT || !offset.is_multiple_of(8) || !use_iov;
+                    // `br->val` of a payload the dist I/O vector references.
+                    let referenced = match iov {
+                        Some(_) if !copy_payload => raw::refc_payload(term),
+                        _ => None,
+                    };
+                    let in_vec = referenced.is_some();
+                    if tail_bits == 0 {
+                        ep = ep.put_int8(109).put_int32(wire_size as u32);
                     } else {
-                        data_dst.copy_binary_to_buffer(0, src, offset, size);
+                        ep = ep
+                            .put_int8(77)
+                            .put_int32(wire_size as u32)
+                            .put_int8(tail_bits as u8);
+                        if !in_vec {
+                            // The unused bits at the end of the binary are cleared; the used ones
+                            // are copied in later.
+                            ep.add(wire_size - 1).put_int8(0);
+                        }
+                    }
+                    if let Some((bin, bin_base)) = referenced {
+                        // Reference the stored data directly; the trailing bits, which the I/O
+                        // vector cannot address, are copied.
+                        let sink = iov.as_deref_mut().ok_or(EncodeError::BadArg)?;
+                        if tail_bits != 0 {
+                            ep.put_int8(0);
+                            ep.copy_binary_to_buffer(0, src, offset + size - tail_bits, tail_bits);
+                        }
+                        sink.store_in_vec(
+                            ep.offset_from(base),
+                            Some((bin, term, bin_base, size / 8)),
+                        );
+                        ep = ep.add(usize::from(tail_bits != 0));
+                    } else {
+                        let data_dst = ep;
+                        ep = ep.add(wire_size);
+                        if ctx.is_some()
+                            && wire_size > r.wrapping_mul(TERM_TO_BINARY_MEMCPY_FACTOR) as usize
+                        {
+                            // WSTACK_PUSH6(s, data_dst, base, 0, offset, ENC_BIN_COPY, size)
+                            stack.push(data_dst.word());
+                            stack.push(src);
+                            stack.push(0);
+                            stack.push(offset as u64);
+                            stack.push2(ENC_BIN_COPY, size as u64);
+                        } else {
+                            data_dst.copy_binary_to_buffer(0, src, offset, size);
+                        }
                     }
                 }
+            }
+            TagValDef::Ref if dflags & DFLAG_ETS_COMPRESSED != 0 && term.is_magic_ref() => {
+                ep = raw::put_ets_magic_ref(ep, term, off_heap.as_deref_mut().expect("ETS chain"));
             }
             // `if (is_non_value(obj)) goto outer_loop;` of a resumed walk.
             TagValDef::Invalid if term.is_non_value() => {}

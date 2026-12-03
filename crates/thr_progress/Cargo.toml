@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[dependencies]
 libc = "0.2.189"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]

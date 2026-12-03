@@ -142,7 +142,8 @@ pub(crate) fn find_function(mfa: &ErtsCodeMfa, code_ix: usize) -> Option<&'stati
 
 /// `erts_active_export_entry`: the export of `mfa` in the active export table.
 // Port of erts/emulator/beam/export.h:175-181 (erts_active_export_entry), OTP-29.1.1.
-pub(crate) fn active_export_entry(mfa: Mfa) -> Option<&'static ExportEntry> {
+#[unsafe(export_name = "erts_active_export_entry")]
+pub(crate) extern "Rust" fn active_export_entry(mfa: Mfa) -> Option<&'static ExportEntry> {
     find_export_entry(&export_template(mfa), erts_active_code_ix())
 }
 

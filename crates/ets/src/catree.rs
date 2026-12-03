@@ -18,6 +18,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed};
 
 mod raw;
+use crate::TREE_DBTERM_OFFSET;
 use raw::{Link, NodeRef};
 
 const LOCK_FAILURE_CONTRIBUTION: i64 = 250;
@@ -508,7 +509,7 @@ impl CATree {
     ) -> Result<Option<Term>, EtsError> {
         self.with_read(key, group, |root| {
             Node::get(root, key, self.keypos)
-                .map(|object| object.copy_out(dst))
+                .map(|object| object.copy_out(self.keypos, TREE_DBTERM_OFFSET, dst))
                 .transpose()
         })
     }
@@ -521,7 +522,7 @@ impl CATree {
     ) -> Result<Term, EtsError> {
         self.with_read(key, group, |root| {
             Node::get(root, key, self.keypos)
-                .map(|object| object.copy_cons(self.keypos, dst))
+                .map(|object| object.copy_cons(self.keypos, TREE_DBTERM_OFFSET, dst))
                 .transpose()
                 .map(|list| list.unwrap_or(Term::NIL))
         })
@@ -545,7 +546,7 @@ impl CATree {
         self.with_read(key, group, |root| {
             Node::get(root, key, self.keypos)
                 .ok_or(EtsError::BadArgCause("badkey"))?
-                .copy_element_out(index, dst)
+                .copy_element_out(index, TREE_DBTERM_OFFSET, dst)
         })
     }
 
@@ -567,7 +568,9 @@ impl CATree {
 
     // Port of erl_db_catree.c (db_erase_object_catree), OTP-29.1.1.
     pub(crate) fn delete_object(&self, key: Term, object: Term) {
-        self.erase(key, |found| found.exact_eq_input(object));
+        self.erase(key, |found| {
+            found.exact_eq_input(object, self.keypos, TREE_DBTERM_OFFSET)
+        });
     }
 
     fn erase(&self, key: Term, matches: impl FnMut(&StoredTerm) -> bool) {
@@ -1029,7 +1032,7 @@ impl CATree {
             }
             stack.set_slot(visited + 1);
             match stack.walk_to(index + 1, root.link()) {
-                Ok(object) => Some(object.copy_out(dst)),
+                Ok(object) => Some(object.copy_out(self.keypos, TREE_DBTERM_OFFSET, dst)),
                 Err(Some(last)) => match SavedKey::new(last.key(self.keypos)) {
                     Ok(key) => {
                         search = Some(key);
@@ -1102,7 +1105,7 @@ impl CATree {
     ) -> Result<Vec<Term>, EtsError> {
         let mut objects = Vec::new();
         self.scan(reverse, (None, None), |obj| {
-            objects.push(obj.copy_out(dst)?);
+            objects.push(obj.copy_out(self.keypos, TREE_DBTERM_OFFSET, dst)?);
             Ok(false)
         })?;
         Ok(objects)

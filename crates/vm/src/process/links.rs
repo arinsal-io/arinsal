@@ -2,6 +2,34 @@
 
 use super::*;
 
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:2629-2670 (erts_proc_sig_send_unlink),
+// OTP-29.1.1.
+pub(crate) fn erts_proc_sig_send_unlink(
+    esdp: &ErtsSchedulerData,
+    sender: &crate::erl_process::Process<Process>,
+    uniq: &mut i64,
+    to: Pid,
+) -> u64 {
+    let id = super::erts_proc_sig_new_unlink_id(uniq);
+    let op = crate::monitor_link::UnlinkOp::new(sender.pid().into(), id)
+        .into_signal::<crate::proc_create::MonitorInfo, crate::proc_create::OriginMonitor, Event<Message>>(
+            false,
+        );
+    if arinsal_sched::erts_proc_sig_send_signal_node(
+        esdp,
+        sender,
+        to,
+        op,
+        arinsal_term::message::sigtag::OP_UNLINK,
+    )
+    .is_ok()
+    {
+        id
+    } else {
+        0
+    }
+}
+
 // Uncaught errors leave `{Reason, Stack}` so links and monitors match erts.
 // boot_loop2: OTP sends that pair; other raised classes send the reason alone.
 impl Process {
@@ -10,7 +38,6 @@ impl Process {
     // ERTS_SIG_Q_OP_MONITOR_DOWN), OTP-29.1.1.
     pub(super) fn handle_monitor_down_half(
         &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
         next: SaveField,
         target: crate::proc_create::ProcessMonitor,
         traced: bool,
@@ -32,8 +59,7 @@ impl Process {
             }
             _ => origin.other(),
         };
-        let (cost, priority) =
-            self.convert_to_down_message(ctx, next, sender, origin, reason, traced);
+        let (cost, priority) = self.convert_to_down_message(next, sender, origin, reason, traced);
         let origin = self.monitors.remove_down_origin(&target);
         crate::signals::finish_origin_monitor_down(self, &origin);
         if priority {
@@ -185,14 +211,17 @@ impl Process {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (convert_to_down_message), OTP-29.1.1.
     fn convert_to_down_message(
         &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
         next: SaveField,
         sender: Term,
         origin: crate::proc_create::ProcessMonitorRef<'_>,
         reason: Term,
         traced: bool,
     ) -> (i32, bool) {
-        let state = ctx.proc_state().load(Ordering::Acquire);
+        let state = self
+            .signal_probe()
+            .expect("DOWN receiver holds MAIN")
+            .proc_state()
+            .load(Ordering::Relaxed);
         let reference = origin.reference_term();
         let priority = origin.prio_ml();
         if origin.spawn_pending() {

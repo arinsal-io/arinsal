@@ -133,7 +133,6 @@ impl Process {
             && !matches!(self.heap.abi.exc.fvalue & 3, 1 | 2)
             && !matches!(self.heap.abi.ftrace & 3, 1 | 2)
             && self.apply_inline_len == 0
-            && self.persistent_get_all.is_none()
             && crate::proc_create::raw::erts_psd_get::<crate::erl_nfunc_sched::NativeFuncBox>(
                 &self.psd,
                 crate::proc_create::raw::ERTS_PSD_NFUNC_TRAP_WRAPPER,
@@ -279,9 +278,6 @@ impl Process {
             ),
         ) {
             roots.push(argv);
-        }
-        if let Some(state) = self.persistent_get_all.as_mut() {
-            roots.push_term(&mut state.result);
         }
         // Port of erts/emulator/beam/erl_gc.c (setup_rootset: `&p->seq_trace_token`),
         // OTP-29.1.1.

@@ -250,7 +250,7 @@ pub(crate) enum OriginDemonitor {
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_demonitor), OTP-29.1.1.
 pub(crate) fn erts_proc_sig_send_demonitor(
     esdp: &arinsal_sched::ErtsSchedulerData<Process>,
-    from: Pid,
+    sender: &crate::erl_process::Process<Process>,
     origin: crate::proc_create::ProcessMonitor,
 ) {
     let other = origin.view().other();
@@ -259,7 +259,7 @@ pub(crate) fn erts_proc_sig_send_demonitor(
     if let Some(to) = Pid::from_term(other) {
         let _ = arinsal_sched::erts_proc_sig_send_signal_node(
             esdp,
-            from,
+            sender,
             to,
             signal,
             arinsal_term::message::sigtag::OP_DEMONITOR,
@@ -1062,7 +1062,11 @@ pub(crate) fn notify_sys_task_executed(
     st_result: Term,
 ) -> i32 {
     debug_assert!(st_result.is_immed());
-    let from = process.self_pid().expect("a running process has a pid");
+    let sender = *process
+        .signal_probe()
+        .expect("system task sender holds MAIN");
+    let c_p = sender.process::<Process>();
+    let from = c_p.pid();
     let tag = st.reply_tag();
     debug_assert!(tag.is_immed());
     // `erts_proc_lookup(NIL)` of a task without requester finds no process.
@@ -1090,8 +1094,8 @@ pub(crate) fn notify_sys_task_executed(
                 };
                 TermBuilder::new(hp).tuple3(tag, req_id, st_result)
             },
-            |node| {
-                let _ = arinsal_sched::erts_queue_proc_message(esdp, receiver, node);
+            |node, locks| {
+                let _ = arinsal_sched::erts_queue_proc_message(esdp, c_p, receiver, locks, node);
             },
         );
     };
@@ -1197,8 +1201,8 @@ fn group_leader_reply(
                     .expect("group leader reply reference size");
                 TermBuilder::new(heap).tuple2(reference, result)
             },
-            |node| {
-                let _ = arinsal_sched::erts_queue_message(esdp, rp.proc_ref(), node);
+            |node, locks| {
+                let _ = arinsal_sched::erts_queue_message(esdp, rp.proc_ref(), locks, node);
             },
         );
     });
@@ -1208,7 +1212,7 @@ fn group_leader_reply(
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:5376-5415 (handle_process_info), OTP-29.1.1.
 pub(crate) fn reply_request_failure(
     esdp: &crate::process::ErtsSchedulerData,
-    from: Pid,
+    c_p: &crate::erl_process::Process<Process>,
     request: &arinsal_sched::ProcessInfoRequest,
 ) {
     arinsal_sched::erts_proc_lookup(esdp, request.requester(), |rp| {
@@ -1216,25 +1220,19 @@ pub(crate) fn reply_request_failure(
         Message::alloc_message_heap(
             rp.proc_ref(),
             None,
-            from.into(),
+            c_p.pid().into(),
             6,
             |heap| {
                 let reference = arinsal_term::copy_struct(request.reference(), heap, 3)
                     .expect("ordinary reference fits in its reservation");
                 TermBuilder::new(heap).tuple2(reference, result)
             },
-            |node| {
-                let _ = arinsal_sched::erts_queue_proc_message(esdp, rp.proc_ref(), node);
+            |node, locks| {
+                let _ =
+                    arinsal_sched::erts_queue_proc_message(esdp, c_p, rp.proc_ref(), locks, node);
             },
         );
     });
-}
-
-/// The exit-time state of a process that begins to exit.
-pub(crate) fn process_exiting(process: &mut Process) {
-    // OTP destroys the trapped BIF state together with the exiting process.
-    // Persistent get/0's snapshot retains a table generation and its literals.
-    process.persistent_get_all = None;
 }
 
 /// `cleanup_sys_tasks(c_p, in_state, in_reds)`: each task the exiting process will never run is
@@ -1699,7 +1697,7 @@ live() ->
 
     #[test]
     fn process_info_reply_to_exiting_requester_does_not_allocate() {
-        use arinsal_sched::{Pid, Priority, ProcessInfoRequest, psflg};
+        use arinsal_sched::{Priority, ProcessInfoRequest, psflg};
         use arinsal_term::{ProcessHeap, Term};
         use std::{sync::atomic::Ordering, time::Duration};
 
@@ -1721,6 +1719,11 @@ live() ->
         let mut heap = ProcessHeap::with_words(8);
         let reference = Term::local_ref(&mut heap, [1, 2, 3]);
         let request = ProcessInfoRequest::new(pid, reference, &[], None, 0, 0);
+        let sender = scheduler
+            .spawn_unscheduled_handle(crate::Process::new(runtime), Priority::Normal)
+            .unwrap();
+        let sender_pid = sender.pid();
+        let scheduler_ref = scheduler.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         scheduler.erts_schedule_misc_aux_work(1, move || {
             arinsal_sched::erts_get_scheduler_data::<crate::Process, _>(|esdp| {
@@ -1731,7 +1734,11 @@ live() ->
                         .alloc
                 };
                 let before = (alloc_calls("eheap_alloc"), alloc_calls("std_alloc"));
-                super::reply_request_failure(esdp, Pid::from_data(0), &request);
+                scheduler_ref
+                    .with_proc_lookup(sender_pid, |sender| {
+                        super::reply_request_failure(esdp, sender, &request);
+                    })
+                    .unwrap();
                 let after = (alloc_calls("eheap_alloc"), alloc_calls("std_alloc"));
                 tx.send((before, after)).unwrap();
             })

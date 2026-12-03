@@ -361,7 +361,6 @@ unsafe fn delete_process(p: *mut Process) {
         (*p).dictionary = None;
         (*p).heap.abi.exc.fvalue = Term::NIL.tagged_word();
         (*p).heap.abi.seq_trace_token = Term::NIL;
-        (*p).persistent_get_all = None;
         (*p).dirty_sys_tasks = Default::default();
         (*p).parent_external = None;
         (*p).timer_pause = None;
@@ -443,7 +442,6 @@ pub(crate) fn initialize_spawned<'a>(
         std::ptr::addr_of_mut!((*process).monitors).write(monitors);
         std::ptr::addr_of_mut!((*process).lt_monitors).write(lt_monitors);
         std::ptr::addr_of_mut!((*process).next).write(None);
-        std::ptr::addr_of_mut!((*process).persistent_get_all).write(None);
         std::ptr::addr_of_mut!((*process).dirty_sys_tasks).write(Default::default());
         std::ptr::addr_of_mut!((*process).parent_external).write(None);
         std::ptr::addr_of_mut!((*process).timer_pause).write(None);
@@ -511,11 +509,23 @@ pub(crate) fn set_fcalls(c_p: &mut crate::process::CP<'_>, reds: i32) {
 /// `p->scheduler_data` installed and cleared by the normal scheduler under MAIN.
 // Port of erts/emulator/beam/erl_process.c:9756,10232 (erts_schedule), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn scheduler_data<'a>(
-    c_p: &'a crate::process::CP<'_>,
-) -> &'a arinsal_sched::ProcSchedData<Process> {
-    // SAFETY: the MAIN guard and its process reference outlive the field borrow.
-    unsafe { &(*c_p.as_ptr()).scheduler_data }
+pub(crate) fn scheduler_data(
+    c_p: &crate::erl_process::Process<Process>,
+) -> &arinsal_sched::ProcSchedData<Process> {
+    // SAFETY: the VM process starts at offset zero of the scheduler's process allocation.
+    // Every caller holds MAIN for the duration of this scheduler-data field borrow.
+    unsafe { &(*std::ptr::from_ref(c_p).cast::<Process>()).scheduler_data }
+}
+
+/// The live `Process *` passed by BeamAsm to a BIF with MAIN held.
+// Port of erts/emulator/beam/bif.h:35 (BIF_P), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn erts_process_from_header<'a>(
+    c_p: *mut arinsal_beamasm::ProcessHeader,
+) -> &'a crate::erl_process::Process<Process> {
+    // SAFETY: the native caller passes the live allocation address from CP. The running
+    // process remains locked throughout the BIF. Its native prefix starts at offset zero.
+    unsafe { &*c_p.cast::<crate::erl_process::Process<Process>>() }
 }
 
 /// Run pre_nif on the heap of the MAIN-locked process before binding its dirty shadow.
@@ -615,15 +625,11 @@ pub(crate) fn check_dirty_literal_area(c_p: &mut crate::process::CP<'_>) -> Opti
         .collector_area()
         .and_then(|id| store.retired_area(id))?;
     let process = c_p.as_ptr();
-    // SAFETY: MAIN covers the heap, dictionary and trapped literal result.
+    // SAFETY: MAIN covers the heap and dictionary.
     Some(unsafe {
         crate::natives::sys::check_copy_literal_area_gc_need(
             &mut (*process).heap,
             (*process).dictionary.as_ref(),
-            (*process)
-                .persistent_get_all
-                .as_ref()
-                .map(|state| state.result),
             &area,
         )
         .0
@@ -1107,9 +1113,6 @@ unsafe fn continue_exit(
         {
             return false;
         }
-        runtime
-            .persistent_terms
-            .release_update_permission(crate::natives::sys::persistent_owner(ctx.pid()));
         true
     }
 }

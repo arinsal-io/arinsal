@@ -584,7 +584,7 @@ fn internal_regions_use_erts_cache_line_boundaries() {
 }
 
 #[cfg(target_os = "macos")]
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::pin::Pin;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicI32;
 
@@ -599,36 +599,44 @@ const EVENT_ON: i32 = 0;
 
 /// Darwin's `ethr_event`, including the pipe/select state used by timed waits.
 #[cfg(target_os = "macos")]
-/// Port of the Darwin `ethr_event` state and pipe in erts/lib_src/pthread/ethr_event.c.
-#[derive(Debug)]
+// Port of erts/include/internal/pthread/ethr_event.h:ethr_event, OTP-29.1.1.
+#[repr(C)]
 pub(crate) struct DarwinEvent {
     state: AtomicI32,
-    mutex: std::sync::Mutex<()>,
-    condition: std::sync::Condvar,
-    pipe: UnsafeCell<Option<DarwinEventPipe>>,
+    mutex: UnsafeCell<libc::pthread_mutex_t>,
+    condition: UnsafeCell<libc::pthread_cond_t>,
+    fd: UnsafeCell<[libc::c_int; 2]>,
+    fdsets: UnsafeCell<*mut DarwinEventFdSets>,
+    pinned: std::marker::PhantomPinned,
 }
 
-// SAFETY: one waiter owns an event; it initializes the pipe before publishing the select-wait
-// state, and signalers read the pipe only after observing that state.
+// SAFETY: the pin prevents moving pthread state while live; no borrow of the pipe escapes.
+#[cfg(target_os = "macos")]
+unsafe impl Send for DarwinEvent {}
+
+// SAFETY: one waiter initializes fd/fdsets before publishing the select-wait state. Signalers
+// read only the published write descriptor and use pthread for condvar access.
 #[cfg(target_os = "macos")]
 unsafe impl Sync for DarwinEvent {}
 
-/// The Darwin event pipe and the dynamically sized fd sets used by `select`.
 #[cfg(target_os = "macos")]
-/// Port of `ethr_event_fdsets___` and `setup_nonblocking_pipe` in
-/// erts/lib_src/pthread/ethr_event.c.
-#[derive(Debug)]
-struct DarwinEventPipe {
-    read: OwnedFd,
-    write: OwnedFd,
-    fd_sets: UnsafeCell<Box<[libc::c_int]>>,
-    masks_per_set: usize,
+impl std::fmt::Debug for DarwinEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DarwinEvent")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
 }
 
-// SAFETY: the scheduler that owns an event is its sole waiter and therefore the sole writer
-// of `fd_sets`; event signalers touch only the pipe and state atomic.
+// Port of erts/lib_src/pthread/ethr_event.c:ethr_event_fdsets___, OTP-29.1.1.
 #[cfg(target_os = "macos")]
-unsafe impl Sync for DarwinEventPipe {}
+#[repr(C)]
+struct DarwinEventFdSets {
+    read: *mut libc::fd_set,
+    except: *mut libc::fd_set,
+    size: usize,
+    masks: [libc::c_int; 1],
+}
 
 #[cfg(target_os = "macos")]
 impl DarwinEvent {
@@ -636,33 +644,24 @@ impl DarwinEvent {
     pub(crate) fn new() -> Self {
         Self {
             state: AtomicI32::new(EVENT_OFF),
-            mutex: std::sync::Mutex::new(()),
-            condition: std::sync::Condvar::new(),
-            pipe: UnsafeCell::new(None),
+            mutex: UnsafeCell::new(libc::PTHREAD_MUTEX_INITIALIZER),
+            condition: UnsafeCell::new(libc::PTHREAD_COND_INITIALIZER),
+            fd: UnsafeCell::new([-1; 2]),
+            fdsets: UnsafeCell::new(ptr::null_mut()),
+            pinned: std::marker::PhantomPinned,
         }
     }
 
     /// Port of `ethr_event_prepare_timed` and `wait__`'s lazy pipe setup,
     /// erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
-    pub(super) fn prepare_timed(&self) {
+    pub(super) fn prepare_timed(self: Pin<&Self>) {
         // SAFETY: only the event's sole waiter can lazily prepare it, before publishing
         // EVENT_OFF_WAITER_SELECT; a pre-prepared event is never mutated here.
-        let prepared = unsafe { (&*self.pipe.get()).is_some() };
-        if !prepared {
-            // SAFETY: a signaler reads this slot only after the waiter publishes
-            // EVENT_OFF_WAITER_SELECT, which occurs after this initialization.
-            unsafe { *self.pipe.get() = Some(DarwinEventPipe::new()) };
-        }
-    }
-
-    /// Port of the prepared `e->fd`/`e->fdsets` access in `wait__` and `ethr_event_set__`.
-    fn pipe(&self) -> &DarwinEventPipe {
-        // SAFETY: `prepare_timed` initializes the slot before any select-wait state can be
-        // observed by a signaler; the one waiter does not mutate the slot after initialization.
         unsafe {
-            (&*self.pipe.get())
-                .as_ref()
-                .expect("timed event pipe is prepared")
+            if (*self.fd.get())[0] == -1 {
+                *self.fd.get() = open_event_pipe();
+                *self.fdsets.get() = DarwinEventFdSets::new((*self.fd.get())[0]);
+            }
         }
     }
 
@@ -672,20 +671,35 @@ impl DarwinEvent {
     }
 
     /// Port of `ethr_event_set__`, erts/include/internal/pthread/ethr_event.h, OTP-29.1.1.
-    pub(crate) fn signal(&self) {
+    pub(crate) fn signal(self: Pin<&Self>) {
         let previous = self.state.swap(EVENT_ON, Ordering::SeqCst);
         if previous == EVENT_OFF_WAITER_SELECT {
-            self.pipe().signal();
+            // SAFETY: the waiter assigned this descriptor before publishing select-wait state.
+            let write = unsafe { (*self.fd.get())[1] };
+            signal_event_pipe(write);
         } else if previous == EVENT_OFF_WAITER {
-            let _guard = self.mutex.lock().unwrap_or_else(|error| error.into_inner());
-            self.condition.notify_one();
+            // SAFETY: the pinned event owns initialized pthread objects.
+            unsafe {
+                check_event_result(
+                    "pthread_mutex_lock",
+                    libc::pthread_mutex_lock(self.mutex.get()),
+                );
+                check_event_result(
+                    "pthread_cond_signal",
+                    libc::pthread_cond_signal(self.condition.get()),
+                );
+                check_event_result(
+                    "pthread_mutex_unlock",
+                    libc::pthread_mutex_unlock(self.mutex.get()),
+                );
+            }
         }
     }
 
     /// Port of `wait__`'s indefinite pthread-condvar path,
     /// erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
-    pub(crate) fn wait(&self) {
-        let mut state = self.state.load(Ordering::SeqCst);
+    pub(crate) fn wait(self: Pin<&Self>) {
+        let state = self.state.load(Ordering::SeqCst);
         if state == EVENT_ON {
             return;
         }
@@ -702,22 +716,37 @@ impl DarwinEvent {
             }
         }
 
-        let mut guard = self.mutex.lock().unwrap_or_else(|error| error.into_inner());
-        loop {
-            state = self.state.load(Ordering::SeqCst);
-            if state == EVENT_ON {
-                return;
+        // SAFETY: the pinned event owns initialized pthread objects, and the same thread
+        // locks, waits on, and unlocks the mutex.
+        unsafe {
+            check_event_result(
+                "pthread_mutex_lock",
+                libc::pthread_mutex_lock(self.mutex.get()),
+            );
+            while self.state.load(Ordering::Relaxed) != EVENT_ON {
+                check_event_result(
+                    "pthread_cond_wait",
+                    libc::pthread_cond_wait(self.condition.get(), self.mutex.get()),
+                );
             }
-            guard = self
-                .condition
-                .wait(guard)
-                .unwrap_or_else(|error| error.into_inner());
+            std::sync::atomic::fence(Ordering::Acquire);
+            check_event_result(
+                "pthread_mutex_unlock",
+                libc::pthread_mutex_unlock(self.mutex.get()),
+            );
+        }
+    }
+
+    /// Port of `ethr_event_swait` in erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
+    pub(crate) fn swait(self: Pin<&Self>, spincount: i32) {
+        if !event_spin(spincount, || self.state.load(Ordering::Relaxed) == EVENT_ON) {
+            self.wait();
         }
     }
 
     /// Port of the Darwin `select` path in `wait__`,
     /// erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
-    pub(crate) fn twait(&self, timeout: std::time::Duration) -> bool {
+    pub(crate) fn twait(self: Pin<&Self>, timeout: std::time::Duration) -> bool {
         let mut state = self.state.load(Ordering::SeqCst);
         if state == EVENT_ON {
             return true;
@@ -727,8 +756,9 @@ impl DarwinEvent {
         }
 
         self.prepare_timed();
-        let pipe = self.pipe();
-        pipe.drain();
+        // SAFETY: the sole waiter prepared both fields and they remain live with the event.
+        let (fd, fdsets) = unsafe { ((*self.fd.get())[0], *self.fdsets.get()) };
+        drain_event_pipe(fd);
 
         if state == EVENT_OFF_WAITER_SELECT {
             state = self.state.load(Ordering::SeqCst);
@@ -748,73 +778,73 @@ impl DarwinEvent {
             }
         }
 
-        pipe.select(timeout);
+        // SAFETY: the sole waiter owns the initialized fd sets across this select call.
+        unsafe { DarwinEventFdSets::select(fdsets, fd, timeout) };
         self.state.load(Ordering::SeqCst) == EVENT_ON
     }
 }
 
 #[cfg(target_os = "macos")]
-impl DarwinEventPipe {
-    /// Port of `setup_nonblocking_pipe`, erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
-    fn new() -> Self {
-        let mut fds = [-1; 2];
-        // SAFETY: `fds` points to two writable c_int slots as required by `pipe`.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            fatal_event_error("pipe");
+impl Drop for DarwinEvent {
+    // Port of erts/lib_src/pthread/ethr_event.c:ethr_event_destroy, OTP-29.1.1.
+    fn drop(&mut self) {
+        // SAFETY: the event is uniquely owned here, including its optional fdset and descriptors.
+        unsafe {
+            let [read, write] = *self.fd.get_mut();
+            if read != -1 {
+                libc::close(read);
+                libc::close(write);
+            }
+            libc::free((*self.fdsets.get_mut()).cast());
+            check_event_result(
+                "pthread_mutex_destroy",
+                libc::pthread_mutex_destroy(self.mutex.get()),
+            );
+            check_event_result(
+                "pthread_cond_destroy",
+                libc::pthread_cond_destroy(self.condition.get()),
+            );
         }
-        // SAFETY: successful `pipe` initialized both descriptors and transfers ownership here.
-        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        // SAFETY: successful `pipe` initialized both descriptors and transfers ownership here.
-        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        set_nonblocking(read.as_raw_fd());
-        set_nonblocking(write.as_raw_fd());
+    }
+}
 
+#[cfg(target_os = "macos")]
+fn check_event_result(operation: &str, result: libc::c_int) {
+    if result != 0 {
+        fatal_event_error_with(operation, std::io::Error::from_raw_os_error(result));
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl DarwinEventFdSets {
+    // Port of the Darwin fd-set allocation in setup_nonblocking_pipe, OTP-29.1.1.
+    fn new(fd: libc::c_int) -> *mut Self {
         let bits_per_mask = std::mem::size_of::<libc::c_int>() * 8;
-        let masks_per_set = (read.as_raw_fd() as usize + bits_per_mask) / bits_per_mask;
+        let masks_per_set = (fd as usize + bits_per_mask) / bits_per_mask;
         let min_set_masks =
             std::mem::size_of::<libc::fd_set>() / std::mem::size_of::<libc::c_int>();
         let masks_per_set = masks_per_set.max(min_set_masks);
-        let fd_sets = vec![0; masks_per_set * 2].into_boxed_slice();
-
-        Self {
-            read,
-            write,
-            fd_sets: UnsafeCell::new(fd_sets),
-            masks_per_set,
+        let size = masks_per_set * 2 * size_of::<libc::c_int>();
+        let allocation_size = size_of::<Self>() + size - size_of::<libc::c_int>();
+        // SAFETY: the C-sized allocation includes storage for both trailing sets.
+        let fdsets = unsafe { libc::malloc(allocation_size).cast::<Self>() };
+        if fdsets.is_null() {
+            check_event_result("malloc", libc::ENOMEM);
         }
-    }
 
-    /// Port of the pipe cleanup in Darwin `wait__`,
-    /// erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
-    fn drain(&self) {
-        let mut buffer = [0_u8; 64];
-        loop {
-            // SAFETY: the read descriptor is owned by this event and `buffer` is writable.
-            let result = unsafe {
-                libc::read(
-                    self.read.as_raw_fd(),
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len(),
-                )
-            };
-            if result > 0 {
-                continue;
-            }
-            if result == 0 {
-                return;
-            }
-            let error = std::io::Error::last_os_error();
-            match error.raw_os_error() {
-                Some(libc::EINTR) => continue,
-                Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => return,
-                _ => fatal_event_error_with("read", error),
-            }
+        // SAFETY: the allocation is aligned and has room for the header and both sets.
+        unsafe {
+            let masks = ptr::addr_of_mut!((*fdsets).masks).cast::<libc::c_int>();
+            (*fdsets).read = masks.cast();
+            (*fdsets).except = masks.add(masks_per_set).cast();
+            (*fdsets).size = size;
         }
+        fdsets
     }
 
     /// Port of the timeout conversion and `select` call in Darwin `wait__`,
     /// erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
-    fn select(&self, timeout: std::time::Duration) {
+    unsafe fn select(fdsets: *mut Self, fd: libc::c_int, timeout: std::time::Duration) {
         const MAX_SELECT_SECONDS: u128 = 31 * 24 * 60 * 60 - 1;
         const MICROS_PER_SECOND: u128 = 1_000_000;
 
@@ -833,28 +863,18 @@ impl DarwinEventPipe {
                 .expect("microsecond remainder fits suseconds_t"),
         };
 
-        // SAFETY: the per-SSI event has one wait owner; concurrent signalers never access this
-        // storage, and `select` is the only operation that mutates it.
-        let fd_sets = unsafe { &mut *self.fd_sets.get() };
-        let (read_set, exception_set) = fd_sets.split_at_mut(self.masks_per_set);
-        read_set.fill(0);
-        exception_set.fill(0);
-        let fd = self.read.as_raw_fd();
-        let fd_index = fd as usize;
-        let bits_per_mask = std::mem::size_of::<libc::c_int>() * 8;
-        set_fd(read_set, fd_index, bits_per_mask);
-        set_fd(exception_set, fd_index, bits_per_mask);
-
-        // SAFETY: the fd-set buffers are sized for this descriptor, aligned as `fd_set`, and
-        // the timeval remains live for the duration of the call. `select` may modify both sets.
+        // SAFETY: the allocation gives the sole waiter two nonoverlapping fd sets sized for fd.
         let result = unsafe {
-            libc::select(
-                fd + 1,
-                read_set.as_mut_ptr().cast::<libc::fd_set>(),
-                ptr::null_mut(),
-                exception_set.as_mut_ptr().cast::<libc::fd_set>(),
-                &mut select_timeout,
-            )
+            let n = (*fdsets).size / (2 * size_of::<libc::c_int>());
+            let read = (*fdsets).read;
+            let except = (*fdsets).except;
+            for set in [read, except] {
+                let masks = set.cast::<libc::c_int>();
+                masks.write_bytes(0, n);
+                let masks = std::slice::from_raw_parts_mut(masks, n);
+                set_fd(masks, fd as usize, libc::c_int::BITS as usize);
+            }
+            libc::select(fd + 1, read, ptr::null_mut(), except, &mut select_timeout)
         };
         if result < 0 {
             let error = std::io::Error::last_os_error();
@@ -863,23 +883,58 @@ impl DarwinEventPipe {
             }
         }
     }
+}
 
-    /// Port of the event pipe write in `ethr_event_set__`,
-    /// erts/include/internal/pthread/ethr_event.h, OTP-29.1.1.
-    fn signal(&self) {
-        loop {
-            // SAFETY: the write descriptor is owned by this event and the one-byte buffer is
-            // readable for the duration of the call.
-            let result = unsafe { libc::write(self.write.as_raw_fd(), b"!".as_ptr().cast(), 1) };
-            if result >= 0 {
-                return;
-            }
-            let error = std::io::Error::last_os_error();
-            match error.raw_os_error() {
-                Some(libc::EINTR) => continue,
-                Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => return,
-                _ => fatal_event_error_with("write", error),
-            }
+// Port of erts/lib_src/pthread/ethr_event.c:setup_nonblocking_pipe, OTP-29.1.1.
+#[cfg(target_os = "macos")]
+fn open_event_pipe() -> [libc::c_int; 2] {
+    let mut fd = [-1; 2];
+    // SAFETY: `fd` points to two writable c_int slots as required by `pipe`.
+    if unsafe { libc::pipe(fd.as_mut_ptr()) } != 0 {
+        fatal_event_error("pipe");
+    }
+    set_nonblocking(fd[0]);
+    set_nonblocking(fd[1]);
+    fd
+}
+
+// Port of the pipe cleanup in erts/lib_src/pthread/ethr_event.c:wait__, OTP-29.1.1.
+#[cfg(target_os = "macos")]
+fn drain_event_pipe(fd: libc::c_int) {
+    let mut buffer = [0_u8; 64];
+    loop {
+        // SAFETY: the read descriptor is owned by the event and `buffer` is writable.
+        let result = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+        if result > 0 {
+            continue;
+        }
+        if result == 0 {
+            return;
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => return,
+            _ => fatal_event_error_with("read", error),
+        }
+    }
+}
+
+// Port of the event pipe write in erts/include/internal/pthread/ethr_event.h:ethr_event_set__,
+// OTP-29.1.1.
+#[cfg(target_os = "macos")]
+fn signal_event_pipe(fd: libc::c_int) {
+    loop {
+        // SAFETY: the descriptor belongs to the event and the one-byte buffer is readable.
+        let result = unsafe { libc::write(fd, b"!".as_ptr().cast(), 1) };
+        if result >= 0 {
+            return;
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => return,
+            _ => fatal_event_error_with("write", error),
         }
     }
 }
@@ -943,6 +998,7 @@ const FUTEX_EVENT_ON: u32 = 0;
 // (ethr_event_init, wait__), OTP-29.1.1.
 #[cfg(not(target_os = "macos"))]
 #[derive(Debug)]
+#[repr(transparent)]
 pub(crate) struct FutexEvent {
     futex: AtomicU32,
 }
@@ -977,6 +1033,15 @@ impl FutexEvent {
         self.wait__(None);
     }
 
+    /// Port of `ethr_event_swait` in erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
+    pub(crate) fn swait(&self, spincount: i32) {
+        if !event_spin(spincount, || {
+            self.futex.load(Ordering::Relaxed) == FUTEX_EVENT_ON
+        }) {
+            self.wait__(None);
+        }
+    }
+
     /// `ethr_event_twait`: `wait__(e, 0, timeout)`; true on 0, false on ETIMEDOUT/EINTR.
     pub(crate) fn twait(&self, timeout: std::time::Duration) -> bool {
         self.wait__(Some(timeout))
@@ -985,16 +1050,16 @@ impl FutexEvent {
     /// `wait__` with `spincount == 0`, the only count `ethr_event_wait`/`ethr_event_twait`
     /// pass: no spin, the timeout counted from the call on the monotonic clock.
     fn wait__(&self, timeout: Option<std::time::Duration>) -> bool {
-        let start = std::time::Instant::now();
+        let timed = timeout.map(|timeout| (timeout, std::time::Instant::now()));
         let mut val;
         loop {
             val = self.futex.load(Ordering::Relaxed);
             if val == FUTEX_EVENT_ON {
                 break;
             }
-            let ts = match timeout {
+            let ts = match timed {
                 None => None,
-                Some(timeout) => {
+                Some((timeout, start)) => {
                     // set_timeout: `time = timeout - (now - start)`, expired at `time <= 0`.
                     let time = timeout.saturating_sub(start.elapsed());
                     if time.is_zero() {
@@ -1039,6 +1104,21 @@ impl FutexEvent {
         std::sync::atomic::fence(Ordering::Acquire);
         true
     }
+}
+
+// Port of the ETHR_SPIN_BODY loop in erts/lib_src/pthread/ethr_event.c:wait__, OTP-29.1.1.
+fn event_spin(spincount: i32, is_on: impl Fn() -> bool) -> bool {
+    for iteration in 1..=spincount {
+        if is_on() {
+            std::sync::atomic::fence(Ordering::Acquire);
+            return true;
+        }
+        std::hint::spin_loop();
+        if iteration % 50 == 0 {
+            std::thread::yield_now();
+        }
+    }
+    false
 }
 
 thread_local! {
@@ -1460,7 +1540,8 @@ mod darwin_event_tests {
 
     #[test]
     fn timed_select_checks_a_pending_set_before_zero_timeout() {
-        let event = DarwinEvent::new();
+        let event = std::pin::pin!(DarwinEvent::new());
+        let event = event.as_ref();
         assert!(!event.twait(Duration::ZERO));
         event.signal();
         assert!(event.twait(Duration::ZERO));
@@ -1468,24 +1549,24 @@ mod darwin_event_tests {
 
     #[test]
     fn timed_select_wakes_through_the_pipe() {
-        let event = Arc::new(DarwinEvent::new());
-        event.prepare_timed();
-        let notifier_event = Arc::clone(&event);
+        let event = Arc::pin(DarwinEvent::new());
+        event.as_ref().prepare_timed();
+        let notifier_event = event.clone();
         let notifier = std::thread::spawn(move || {
             while notifier_event.state.load(Ordering::SeqCst) != EVENT_OFF_WAITER_SELECT {
                 std::thread::yield_now();
             }
-            notifier_event.signal();
+            notifier_event.as_ref().signal();
         });
 
-        assert!(event.twait(Duration::from_secs(1)));
+        assert!(event.as_ref().twait(Duration::from_secs(1)));
         notifier.join().expect("event notifier thread");
     }
 
     #[test]
     fn timed_select_returns_on_timeout() {
-        let event = DarwinEvent::new();
-        assert!(!event.twait(Duration::from_millis(2)));
+        let event = std::pin::pin!(DarwinEvent::new());
+        assert!(!event.as_ref().twait(Duration::from_millis(2)));
     }
 }
 

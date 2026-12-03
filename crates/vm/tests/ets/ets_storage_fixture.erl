@@ -6,7 +6,9 @@
          catree_boxed_keys/0, memory_options/0, fixed_memory/0, fixed_lock_count/0,
          fixed_info/0, fixed_deletion_info/0, concurrent_memory/0, lock_options/0,
          lock_options_single_online/0,
-         ordered_walks/0, deterministic_info_keys/0, counter_records/3, select_order/2,
+         ordered_walks/0, deterministic_info_keys/0, counter_records/3, compressed_updates/1,
+         compressed_nested_binaries/1,
+         select_order/2,
          match_context/0, start_host_table/0, stop_host_table/0]).
 
 caught(Fun) ->
@@ -15,6 +17,58 @@ caught(Fun) ->
 stats(T) -> ets:info(T, stats).
 size_of(T) -> ets:info(T, size).
 memory(T) -> ets:info(T, memory).
+
+compressed_updates(Type) ->
+    T = ets:new(t, [Type, compressed, {keypos, 2}]),
+    Empty = memory(T),
+    Key = {key, 13},
+    SmallMax = (1 bsl 59) - 1,
+    Big = 1 bsl 100,
+    Binary = binary:copy(<<23, 42>>, 80),
+    Slice = binary:part(Binary, 9, 90),
+    true = ets:insert(T, {0, Key, SmallMax, <<"first">>, Binary}),
+    Steps = [fun() -> ets:update_element(T, Key, [{1, 2}, {1, 3}]) end,
+             fun() -> ets:update_counter(T, Key, 1) end,
+             fun() -> ets:update_counter(T, Key, [{3, Big}, {3, -Big}]) end,
+             fun() -> ets:update_counter(T, Key, [{3, 10}, {4, 1}]) end,
+             fun() -> ets:update_element(T, Key, [{1, Big}, {4, Slice}, {5, <<7:3>>}]) end,
+             fun() -> ets:update_counter(T, Key, [{1, -Big}, {3, 1, 0, Big}]) end,
+             fun() -> ets:update_element(T, Key, [{4, <<0:360>>}, {1, 5}, {5, done}]) end,
+             fun() -> ets:update_element(T, Key, [{3, 0}, {2, bad_key}]) end,
+             fun() -> ets:update_counter(T, Key, [{3, 1, 0, 0}, {1, -10}]) end,
+             fun() -> ets:update_element(T, Key, [{4, <<>>}, {5, Binary}]) end,
+             fun() -> ets:update_counter(T, missing, [{3, 1}, {4, 1}],
+                                         {0, placeholder, Big, Binary, 3}) end,
+             fun() -> ets:update_counter(T, missing, [{3, 1}, {1, Big}],
+                                         {0, placeholder, Big, Binary, 3}) end],
+    Results = [{caught(Step), ets:lookup(T, Key), ets:lookup(T, missing), memory(T)}
+               || Step <- Steps],
+    true = ets:delete_all_objects(T),
+    {Empty, Results, memory(T)}.
+
+compressed_nested_binaries(Type) ->
+    T = ets:new(t, [Type, compressed, {keypos, 2}]),
+    Empty = memory(T),
+    Binary = binary:copy(<<43>>, 512),
+    Slice = binary:part(Binary, 9, 200),
+    <<_:3, Unaligned:801/bits, _/bits>> = Binary,
+    Nested = {nested, [Binary, Slice], #{bits => Unaligned}},
+    true = ets:insert(T, {0, key, Nested}),
+    Inserted = memory(T),
+    true = ets:update_element(T, key, {1, 1 bsl 100}),
+    Updated = memory(T),
+    [{_, key, FromLookup}] = ets:lookup(T, key),
+    FromElement = ets:lookup_element(T, key, 3),
+    true = ets:update_element(T, key, {3, {nested, [Slice], #{bits => Unaligned}}}),
+    Replaced = memory(T),
+    true = ets:delete(T, key),
+    {Inserted - Empty, Updated - Empty, Replaced - Empty, memory(T) - Empty,
+     Nested =:= FromLookup, Nested =:= FromElement,
+     nested_binary_sizes(FromLookup), nested_binary_sizes(FromElement)}.
+
+nested_binary_sizes({nested, [Binary, Slice], #{bits := Unaligned}}) ->
+    [binary:referenced_byte_size(B) || B <- [Binary, Slice, Unaligned]].
+
 insert_range(T, Low, High) ->
     [true = ets:insert(T, {I,I}) || I <- lists:seq(Low, High)],
     ok.

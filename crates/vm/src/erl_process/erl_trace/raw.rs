@@ -4,10 +4,105 @@ use super::{ErtsTracee, ErtsTracerRef, F_SENSITIVE};
 use crate::erl_process::{ErtsTracerRefs, Event, Pid, Process, SignalMessage, Task};
 use crate::sig_queue::{InqField, NodePtr, SignalQueue};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
-use arinsal_term::message::OwnedSignal;
+use arinsal_term::message::{NODE_HEADER_BYTES, OwnedSignal, sigtag};
 use std::cell::{Cell, UnsafeCell};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering};
+
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:161-167 (ErtsSigTraceInfo), OTP-29.1.1.
+#[repr(C)]
+struct ErtsSigTraceInfo<M: SignalMessage> {
+    common: [usize; NODE_HEADER_BYTES / size_of::<usize>()],
+    flags_on: u64,
+    flags_off: u64,
+    tracer: M::Tracer,
+    session: M::TraceSessionOwner,
+}
+
+/// Ownership of one `ErtsSigTraceInfo`, transferred from the signal queue.
+pub struct TraceInfo<M: SignalMessage>(NonNull<ErtsSigTraceInfo<M>>);
+
+// SAFETY: the node has one owner and its tracer and counted session can move across threads.
+unsafe impl<M: SignalMessage> Send for TraceInfo<M> {}
+
+impl<M: SignalMessage> std::fmt::Debug for TraceInfo<M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ErtsSigTraceInfo").field(&self.0).finish()
+    }
+}
+
+impl<M: SignalMessage> PartialEq for TraceInfo<M> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<M: SignalMessage> Eq for TraceInfo<M> {}
+
+impl<M: SignalMessage> TraceInfo<M> {
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (sig_enqueue_trace), OTP-29.1.1.
+    pub(super) fn into_signal(
+        flags_on: u64,
+        flags_off: u64,
+        tracer: M::Tracer,
+        session: M::TraceSessionOwner,
+    ) -> OwnedSignal<Event<M>> {
+        let bytes = size_of::<ErtsSigTraceInfo<M>>();
+        let block = erts_alloc_fnf(ErtsAlcType::SIG_DATA, bytes)
+            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::SIG_DATA, bytes));
+        // SAFETY: the fresh SIG_DATA block is aligned and sized for the signal.
+        unsafe {
+            block
+                .cast::<ErtsSigTraceInfo<M>>()
+                .as_ptr()
+                .write(ErtsSigTraceInfo {
+                    common: [0; NODE_HEADER_BYTES / size_of::<usize>()],
+                    flags_on,
+                    flags_off,
+                    tracer,
+                    session,
+                });
+        }
+        OwnedSignal::host_node(
+            block,
+            sigtag::make_tag(
+                sigtag::OP_TRACE_CHANGE_STATE,
+                sigtag::TYPE_ADJUST_TRACE_INFO,
+                0,
+            ),
+        )
+    }
+
+    /// Claim the node removed from the queue.
+    ///
+    /// # Safety
+    /// The header must be a live trace-info node whose ownership is transferred once.
+    pub unsafe fn take_host(header: NonNull<u8>) -> Self {
+        Self(header.cast())
+    }
+
+    /// Read the flags, tracer and counted session before removing the incoming signal.
+    ///
+    /// # Safety
+    /// The header must be a live trace-info node held by the receiver.
+    pub unsafe fn with_header<R>(
+        header: NonNull<u8>,
+        f: impl FnOnce(u64, u64, &M::Tracer, &M::TraceSessionOwner) -> R,
+    ) -> R {
+        // SAFETY: the receiver owns the queue node throughout this read.
+        let info = unsafe { header.cast::<ErtsSigTraceInfo<M>>().as_ref() };
+        f(info.flags_on, info.flags_off, &info.tracer, &info.session)
+    }
+}
+
+impl<M: SignalMessage> Drop for TraceInfo<M> {
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (destroy_trace_info), OTP-29.1.1.
+    fn drop(&mut self) {
+        // SAFETY: this is the only owner of the tracer, session and allocated signal.
+        unsafe { self.0.as_ptr().drop_in_place() };
+        erts_free(ErtsAlcType::SIG_DATA, self.0.cast());
+    }
+}
 
 // SAFETY: the tracee owns its whole list and transfer moves that ownership.
 unsafe impl<Tr: Send, S: Send> Send for ErtsTracee<Tr, S> {}

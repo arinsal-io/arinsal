@@ -222,8 +222,6 @@ pub struct Process {
     pub(crate) lt_monitors: TargetMonitorList,
     /// `p->next` of a dirty shadow process.
     pub(crate) next: Option<crate::raw::dirty_shadow::ProcessLink>,
-    /// Stable snapshot and cursor for a trapped `persistent_term:get/0` call.
-    pub(crate) persistent_get_all: Option<Box<PersistentGetAll>>,
     /// `p->dirty_sys_tasks`: replies pending dirty system execution.
     pub(crate) dirty_sys_tasks: arinsal_sched::DirtySysTasks,
     /// `p->parent` when the spawning process is external.
@@ -405,14 +403,6 @@ pub(crate) fn port_peer_link(pid: arinsal_sched::Pid) -> crate::monitor_link::Li
 pub(crate) fn port_link(port: arinsal_term::Term) -> crate::monitor_link::Link {
     debug_assert!(port.is_port());
     crate::monitor_link::Link::create(crate::monitor_link::node_type::LINK_PORT, port, 0)
-}
-
-pub(crate) struct PersistentGetAll {
-    pub(crate) snapshot: arinsal_pterm::Snapshot,
-    /// Next hash-table bucket to inspect, matching OTP's trapped iterator.
-    pub(crate) cursor: usize,
-    pub(crate) remaining: usize,
-    pub(crate) result: Term,
 }
 
 /// `ERTS_STC_FLG_SYSTEM_PROC` (erl_process.h): a process spawned by `erl_spawn_system_process`
@@ -698,7 +688,6 @@ impl Process {
             monitors: MonitorTree::default(),
             lt_monitors: TargetMonitorList::default(),
             next: None,
-            persistent_get_all: None,
             dirty_sys_tasks: Default::default(),
             parent_external: None,
             timer_pause: None,

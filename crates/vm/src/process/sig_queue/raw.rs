@@ -1,7 +1,128 @@
 //! Port of erts/emulator/beam/erl_proc_sig_queue.c, OTP-29.1.1.
 
 use super::*;
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_sched::{SigCont, SigContRef, psflg};
+use arinsal_term::message::NODE_HEADER_BYTES;
+use std::mem::{MaybeUninit, size_of};
+use std::ptr::NonNull;
+
+const OREF_WORDS: usize = 3;
+
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:212 (ErtsProcSigRPC), OTP-29.1.1.
+#[repr(C)]
+struct ErtsProcSigRPC {
+    common: [MaybeUninit<usize>; NODE_HEADER_BYTES / size_of::<usize>()],
+    requester: Term,
+    func: RpcFunc,
+    arg: Option<Box<RpcArg>>,
+    reference: Term,
+    oref_thing: [MaybeUninit<u64>; OREF_WORDS],
+}
+
+const _: () = assert!(size_of::<ErtsProcSigRPC>() == 88);
+
+/// Owns the `ErtsProcSigRPC` allocation, whose header is also the queue node.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProcSigRpc(NonNull<ErtsProcSigRPC>);
+
+// SAFETY: the owner moves with the signal and its argument, which is Send.
+unsafe impl Send for ProcSigRpc {}
+
+impl ProcSigRpc {
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:3378 (erts_proc_sig_send_rpc_request_prio), OTP-29.1.1.
+    pub(super) fn new(requester: Term, func: RpcFunc, arg: Option<RpcArg>) -> Self {
+        let bytes = size_of::<ErtsProcSigRPC>();
+        let block = erts_alloc_fnf(ErtsAlcType::SIG_DATA, bytes)
+            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::SIG_DATA, bytes))
+            .cast::<ErtsProcSigRPC>();
+        // SAFETY: this is a fresh, aligned SIG_DATA allocation of the specified size.
+        unsafe {
+            block.as_ptr().write(ErtsProcSigRPC {
+                common: [MaybeUninit::uninit(); NODE_HEADER_BYTES / size_of::<usize>()],
+                requester,
+                func,
+                arg: arg.map(Box::new),
+                reference: Term::atom(arinsal_term::atoms::OK),
+                oref_thing: [MaybeUninit::uninit(); OREF_WORDS],
+            });
+        }
+        Self(block)
+    }
+
+    pub(super) fn set_reference(&mut self, reference: Term) {
+        // SAFETY: the sender owns both the new ordinary reference and the unpublished block.
+        unsafe {
+            let rpc = self.0.as_mut();
+            let words = rpc.oref_thing.as_mut_ptr().cast::<u64>();
+            words.copy_from_nonoverlapping(reference.raw_ptr(), OREF_WORDS);
+            rpc.reference = Term::from_raw_bits(words as u64 | (reference.tagged_word() & 7));
+        }
+    }
+
+    pub(in crate::process) fn into_signal(self) -> MessageNode {
+        let header = self.0.cast();
+        std::mem::forget(self);
+        MessageNode::host_node(
+            header,
+            sigtag::make_tag(sigtag::OP_RPC, sigtag::TYPE_UNDEFINED, 0),
+        )
+    }
+
+    /// Recover the signal block from its queue header.
+    ///
+    /// # Safety
+    /// `header` must belong to a removed RPC host node whose ownership has not been taken.
+    pub(crate) unsafe fn take_host(header: NonNull<u8>) -> Self {
+        Self(header.cast())
+    }
+
+    fn fields(&self) -> &ErtsProcSigRPC {
+        // SAFETY: owning the signal keeps its initialized fields live.
+        unsafe { self.0.as_ref() }
+    }
+
+    pub(super) fn take_arg(&mut self) -> Option<RpcArg> {
+        // SAFETY: the receiver or the rejected sender exclusively owns this block.
+        unsafe { self.0.as_mut().arg.take() }.map(|arg| *arg)
+    }
+
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:3585 (handle_rpc), OTP-29.1.1.
+    pub(super) fn run(
+        &mut self,
+        process: &mut Process,
+        ctx: &mut RunCtx<'_, Process>,
+        reds: &mut i32,
+        bp: &mut Option<arinsal_term::message::MessageHeapBlock>,
+    ) -> Term {
+        let func = self.fields().func;
+        func(process, ctx, self.take_arg(), Some(reds), Some(bp))
+    }
+
+    pub(super) fn requester(&self) -> Option<Pid> {
+        Pid::from_term(self.fields().requester)
+    }
+
+    pub(super) fn reply(&self, heap: &mut impl arinsal_term::HeapAlloc, result: Term) -> Term {
+        let rpc = self.fields();
+        let words = heap.alloc_halloc(OREF_WORDS);
+        // SAFETY: a reply is built only when the inline ordinary reference is initialized.
+        // The new reservation is disjoint and large enough for the reference.
+        let reference = unsafe {
+            words.copy_from_nonoverlapping(rpc.oref_thing.as_ptr().cast::<u64>(), OREF_WORDS);
+            Term::from_raw_bits(words as u64 | (rpc.reference.tagged_word() & 7))
+        };
+        TermBuilder::new(heap).tuple2(reference, result)
+    }
+}
+
+impl Drop for ProcSigRpc {
+    fn drop(&mut self) {
+        // SAFETY: the owner drops the initialized argument field and releases the block once.
+        unsafe { self.0.as_ptr().drop_in_place() };
+        erts_free(ErtsAlcType::SIG_DATA, self.0.cast());
+    }
+}
 
 /// Handle incoming signals for a dirty process with the signal handler's reductions.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:8947-8953
@@ -114,7 +235,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                             runtime,
                             &(*c_p).psd,
                             &mut (*c_p).heap.abi.fcalls,
-                            ctx.pid(),
+                            ctx.tracee(),
                             from,
                             op,
                         );
@@ -171,13 +292,13 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     crate::port::owner_exit(runtime, ctx.pid(), noproc, &[port])
                 }
                 Signal::ProcessInfo(request) => {
-                    crate::signals::reply_request_failure(ctx.esdp(), ctx.pid(), &request);
+                    crate::signals::reply_request_failure(ctx.esdp(), ctx.tracee(), &request);
                 }
                 Signal::GroupLeader(request) => {
                     crate::signals::handle_group_leader(&mut *c_p, ctx, request);
                 }
                 Signal::Rpc(request) => {
-                    cnt += (*c_p).handle_rpc(ctx, *request, cnt, limit, &mut yield_);
+                    cnt += (*c_p).handle_rpc(ctx, request, cnt, limit, &mut yield_);
                 }
                 Signal::IsAlive { requester, id } => {
                     crate::signals::alive_response(ctx, requester, id, false);
@@ -472,7 +593,7 @@ pub(crate) unsafe fn handle_cont_signals(
                             (*c_p).runtime,
                             &(*c_p).psd,
                             &mut (*c_p).heap.abi.fcalls,
-                            probe.process::<Process>().pid(),
+                            probe.process::<Process>(),
                             from,
                             unlink_op,
                         );
@@ -697,28 +818,36 @@ pub(crate) unsafe fn handle_cont_signals(
                     Process::erts_proc_notify_new_message(&(*c_p).heap.abi.state);
                     4
                 }
+                sigtag::OP_TRACE_CHANGE_STATE => {
+                    // SAFETY: this tag selects the trace-info node held by the receiver.
+                    arinsal_sched::TraceInfo::<Message>::with_header(
+                        signal.cast(),
+                        |on, off, tracer, session| {
+                            crate::trace::handle_trace_change_state(
+                                &probe, on, off, tracer, session,
+                            );
+                        },
+                    );
+                    drop(sig_cont(c_p).remove_nm_sig(signal, None));
+                    if crate::trace::is_traced_word(probe.erts_trace_flags(), crate::trace::RECEIVE)
+                    {
+                        tracing.get_or_insert(next);
+                    } else {
+                        tracing = None;
+                    }
+                    0
+                }
                 _ => {
                     let event = sig_cont(c_p).remove_nm_sig(signal, None).into_value();
-                    let cost = arinsal_sched::erts_get_scheduler_data(|esdp| {
+                    arinsal_sched::erts_get_scheduler_data(|esdp| {
                         esdp.with_c_p(&probe, c_p, |c_p, ctx| match event.payload {
                             Signal::Rpc(rpc) => {
-                                (*c_p).handle_rpc(ctx, *rpc, cnt, limit, &mut yield_)
+                                (*c_p).handle_rpc(ctx, rpc, cnt, limit, &mut yield_)
                             }
                             payload => (*c_p).handle_signal(ctx, payload, next, tracing.is_some()),
                         })
                     })
-                    .expect("signal handling runs on a scheduler");
-                    if op == sigtag::OP_TRACE_CHANGE_STATE {
-                        if crate::trace::is_traced_word(
-                            probe.erts_trace_flags(),
-                            crate::trace::RECEIVE,
-                        ) {
-                            tracing.get_or_insert(next);
-                        } else {
-                            tracing = None;
-                        }
-                    }
-                    cost
+                    .expect("signal handling runs on a scheduler")
                 }
             };
             cnt += cost + 1;

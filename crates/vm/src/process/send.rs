@@ -1,6 +1,7 @@
 //! Port of erts/emulator/beam/erl_message.c and erl_proc_sig_queue.c, OTP-29.1.1.
 
 use super::*;
+use arinsal_sched::{ERTS_PROC_LOCK_MAIN, ErtsProcLocks};
 use arinsal_term::message::sigtag;
 
 /// A term already measured by `size_object_litopt` against `literals`.
@@ -13,12 +14,6 @@ struct CountedSend<'a> {
     alias_words: usize,
     literals: arinsal_term::LiteralAreas<'a>,
 }
-
-/// The sender's scheduler data and the receiver `erts_proc_lookup_raw` found.
-type Found<'a, 'b> = (
-    &'a arinsal_sched::ErtsSchedulerData<crate::Process>,
-    &'a arinsal_sched::RawProc<'b, crate::Process>,
-);
 
 /// Copy the message and token into the space reserved on the receiver's young heap.
 // Port of erts/emulator/beam/erl_message.c:621 (`erts_try_alloc_message_on_heap`), OTP-29.1.1.
@@ -110,31 +105,12 @@ impl Process {
         mp
     }
 
-    /// Send an ordinary message to the process found by `do_send`.
-    // Port of erts/emulator/beam/erl_message.c (erts_send_message), OTP-29.1.1.
-    pub(crate) fn erts_send_message(
-        &mut self,
-        esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
-        receiver: &arinsal_sched::RawProc<'_, crate::Process>,
-        sender: Pid,
-        pid: Pid,
-        value: Term,
-    ) {
-        let token = if crate::seq_trace::has_token(self) {
-            let to = pid.to_term().expect("local receiver has an internal pid");
-            crate::seq_trace::on_send(&raw mut *self, to, value)
-        } else {
-            Term::NIL
-        };
-        self.erts_send_message_to((esdp, receiver), sender, pid, value, token);
-    }
-
     /// Send an alternative-action signal for an internal reference or a priority send.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_altact_msg), OTP-29.1.1.
     #[cold]
     pub(crate) fn erts_proc_sig_send_altact_msg(
         &mut self,
-        sender: Pid,
+        c_p: &crate::erl_process::Process<Process>,
         to: Term,
         value: Term,
         priority: bool,
@@ -147,6 +123,7 @@ impl Process {
             return;
         };
         let alias_words = size_object(alias);
+        let sender = c_p.pid();
         arinsal_sched::erts_proc_sched_data(self, |process, esdp| {
             arinsal_sched::erts_proc_lookup(esdp, pid, |receiver| {
                 let token = if crate::seq_trace::has_token(process) {
@@ -190,7 +167,7 @@ impl Process {
                     );
                     let _ = arinsal_sched::erts_proc_sig_send_signal_node(
                         esdp,
-                        sender,
+                        c_p,
                         pid,
                         node,
                         sigtag::OP_ALTACT_MSG,
@@ -198,7 +175,7 @@ impl Process {
                 };
                 let mut state = receiver.state();
                 let off_heap = state & arinsal_sched::psflg::OFF_HEAP_MSGQ != 0;
-                let current = if sender == pid {
+                let current = if std::ptr::eq(c_p, &**receiver.proc_ref()) {
                     Some(&mut *process)
                 } else {
                     None
@@ -246,16 +223,21 @@ impl Process {
         });
     }
 
-    /// Size and copy the message and token into the receiver heap or a message fragment.
+    /// Send an ordinary message to the receiver found by `do_send`.
     // Port of erts/emulator/beam/erl_message.c (erts_send_message), OTP-29.1.1.
-    fn erts_send_message_to(
+    pub(crate) fn erts_send_message(
         &mut self,
-        found: Found<'_, '_>,
-        sender: Pid,
-        pid: Pid,
+        esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
+        c_p: &crate::erl_process::Process<Process>,
+        receiver: &arinsal_sched::RawProc<'_, crate::Process>,
+        receiver_locks: ErtsProcLocks,
         value: Term,
-        token: Term,
     ) {
+        let token = if crate::seq_trace::has_token(self) {
+            crate::seq_trace::on_send(&raw mut *self, receiver.proc_ref().pid().into(), value)
+        } else {
+            Term::NIL
+        };
         if arinsal_term::validate::active() {
             arinsal_term::validate::check_roots_if_active(
                 &self.heap,
@@ -269,10 +251,11 @@ impl Process {
         // that sends to itself, with no sequential trace token and an on-heap message queue,
         // queues the term itself. It is neither sized nor copied, and no reductions are bumped
         // for its size.
-        let (esdp, receiver) = found;
         let mut state = receiver.state();
-        let shares_own_term =
-            pid == sender && token == Term::NIL && state & arinsal_sched::psflg::OFF_HEAP_MSGQ == 0;
+        let sender = c_p.pid();
+        let shares_own_term = receiver_locks & ERTS_PROC_LOCK_MAIN != 0
+            && token == Term::NIL
+            && state & arinsal_sched::psflg::OFF_HEAP_MSGQ == 0;
         let (envelope, words) = if shares_own_term {
             let mut node = Self::message_node(sender, value);
             node.message_words_mut().set_token(Term::NIL);
@@ -295,7 +278,7 @@ impl Process {
                 alias_words: 0,
                 literals,
             };
-            let current = if pid == sender {
+            let current = if receiver_locks & ERTS_PROC_LOCK_MAIN != 0 {
                 Some(&mut *self)
             } else {
                 None
@@ -306,9 +289,14 @@ impl Process {
                 &mut state,
                 words + token_words,
                 |process| {
-                    let mut node = message_on_receiver_heap(process, counted, token);
-                    node.set_from(sender.into());
-                    let _ = arinsal_sched::erts_queue_proc_message(esdp, receiver.proc_ref(), node);
+                    let node = message_on_receiver_heap(process, counted, token);
+                    let _ = arinsal_sched::erts_queue_proc_message(
+                        esdp,
+                        c_p,
+                        receiver.proc_ref(),
+                        receiver_locks | ERTS_PROC_LOCK_MAIN,
+                        node,
+                    );
                 },
             ) {
                 self.bump_send_reds(words);
@@ -348,7 +336,13 @@ impl Process {
             };
             (node, words)
         };
-        let _ = arinsal_sched::erts_queue_proc_message(esdp, receiver.proc_ref(), envelope);
+        let _ = arinsal_sched::erts_queue_proc_message(
+            esdp,
+            c_p,
+            receiver.proc_ref(),
+            receiver_locks,
+            envelope,
+        );
         self.bump_send_reds(words);
     }
 

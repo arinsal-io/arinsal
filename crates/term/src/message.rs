@@ -79,6 +79,8 @@ pub mod sigtag {
     pub const TYPE_GEN_EXIT: u32 = 16;
     /// `ERTS_SIG_Q_TYPE_DIST_PROC_DEMONITOR`.
     pub const TYPE_DIST_PROC_DEMONITOR: u32 = 17;
+    /// `ERTS_SIG_Q_TYPE_ADJUST_TRACE_INFO`.
+    pub const TYPE_ADJUST_TRACE_INFO: u32 = 18;
     /// `ERTS_SIG_Q_TYPE_DIST` (`ERTS_MON_LNK_TYPE_MAX + 6`).
     pub const TYPE_DIST: u32 = 19;
     /// `ERTS_SIG_Q_TYPE_DIST_FRAG` (`ERTS_MON_LNK_TYPE_MAX + 7`).

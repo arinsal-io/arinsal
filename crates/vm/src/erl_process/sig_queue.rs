@@ -462,6 +462,24 @@ impl<T: SignalHost> SignalQueue<T> {
 }
 
 impl<T: InSignal> SignalQueue<T> {
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (sig_enqueue_trace), OTP-29.1.1.
+    // The run contains only non-message signals and ends at the original link.
+    pub(crate) fn prepend_non_message(&mut self, signal: OwnedSignal<T>) {
+        debug_assert!(non_message_signal(&signal));
+        let head = self.first_field();
+        let first = self.first_node().expect("nonempty signal run");
+        debug_assert_eq!(self.nmsigs_next, head);
+        let signal = raw::into_node(signal);
+        let next = raw::next_field(signal);
+        Sig::set_mlenoffs(signal, 0);
+        Sig::set_specific(signal, next);
+        raw::store_next(next, Some(first));
+        raw::store_next(head, Some(signal));
+        if self.nmsigs_last == head {
+            self.nmsigs_last = next;
+        }
+    }
+
     /// Link an allocated node at the end.
     pub fn push_back_node(&mut self, mut signal: OwnedSignal<T>) {
         let num_msgs = usize::from(!non_message_signal(&signal));

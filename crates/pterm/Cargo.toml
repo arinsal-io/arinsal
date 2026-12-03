@@ -10,8 +10,10 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+arinsal_alloc = { path = "../alloc" }
 arinsal_term.workspace = true
 arinsal_maps.workspace = true
+arinsal_thr_progress.workspace = true
 
 [dev-dependencies]
 arinsal_term_test_symbols = { path = "../term_test_symbols" }

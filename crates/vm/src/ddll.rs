@@ -416,8 +416,8 @@ fn notify_proc(
                     tag,
                 )
             },
-            |node| {
-                let _ = scheduler.erts_queue_message(receiver, node);
+            |node, locks| {
+                let _ = scheduler.erts_queue_message(receiver, locks, node);
             },
         );
     });

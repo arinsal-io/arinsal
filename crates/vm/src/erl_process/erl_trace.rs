@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 mod raw;
 pub(crate) use raw::TraceMessageQueues;
 
-use super::{Inner, Local, Pid, Process, RunCtx, Scheduler, Task, mailbox::psflg, misc_aux_work};
+use super::{
+    Event, Inner, Local, Pid, Process, RunCtx, Scheduler, Task, mailbox::psflg, misc_aux_work,
+};
 use crate::sig_queue::SignalQueue;
 use arinsal_term::Term;
 
@@ -16,6 +18,44 @@ pub const F_SENSITIVE: u32 = 1 << 3;
 /// `F_TRACE_RECEIVE` in the all-trace-flags word.
 // Port of erts/emulator/beam/erl_process.h (F_TRACE_FLAG), OTP-29.1.1.
 pub const F_TRACE_RECEIVE: u32 = 1 << 5;
+
+/// `F_TRACE_SOL`, set on link.
+pub const F_TRACE_SOL: u32 = 1 << 8;
+/// `F_TRACE_SOL1`, set on first link.
+pub const F_TRACE_SOL1: u32 = 1 << 9;
+const TRACEE_FLAGS: u64 = ((1 << 25) - 1) & !((1 << 3) | (1 << 12) | (1 << 18) | (1 << 19));
+
+pub use raw::TraceInfo;
+
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:603-662 (sig_enqueue_trace), OTP-29.1.1.
+pub(crate) fn sig_enqueue_trace<T: Task>(
+    sender: &Process<T>,
+    signals: &mut SignalQueue<Event<T::Message>>,
+) {
+    use crate::SignalMessage;
+
+    sender.change_own_tracee(F_SENSITIVE, |refs| {
+        for reference in refs.iter() {
+            let flags = reference.flags() & TRACEE_FLAGS;
+            if flags & u64::from(F_TRACE_SOL | F_TRACE_SOL1) == 0 {
+                continue;
+            }
+            let session = T::Message::erts_ref_trace_session(&reference.session);
+            let flags_off = if flags & u64::from(F_TRACE_SOL1) != 0 {
+                F_TRACE_SOL | F_TRACE_SOL1
+            } else {
+                0
+            };
+            signals.prepend_non_message(TraceInfo::into_signal(
+                flags,
+                u64::from(flags_off),
+                reference.tracer.clone(),
+                session,
+            ));
+            reference.set_mark(flags_off, false);
+        }
+    });
+}
 
 /// One `ErtsTracerRef` linked from a tracee.
 pub struct ErtsTracerRef<Tr, S> {

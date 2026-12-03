@@ -912,7 +912,7 @@ fn bif_timer_timeout<T: crate::Task>(
                 0,
             );
             node.set_from(Term::atom(atoms::CLOCK_SERVICE));
-            let _ = crate::erts_queue_message(esdp, process, node);
+            let _ = crate::erts_queue_message(esdp, process, 0, node);
             if index.unlink_bif_timer(process) {
                 index.get().pre_dec_refc();
             }

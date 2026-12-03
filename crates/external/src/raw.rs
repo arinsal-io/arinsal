@@ -134,6 +134,94 @@ pub(crate) fn record_value_ptr(term: Term, index: usize) -> Option<u64> {
 #[derive(Clone, Copy)]
 pub(crate) struct Ep(*mut u8);
 
+/// Write an unversioned external term and prepend its internal references to the row's chain.
+///
+/// # Safety
+/// `out` must point to a stable, exclusive allocation with space for the result of
+/// `erts_encode_ext_size_ets(term)`. The source term must be live and independent of that
+/// allocation. Embedded references must be released by the compressed off-heap cleanup.
+// Port of erts/emulator/beam/external.c (erts_encode_ext_ets), OTP-29.1.1.
+pub unsafe fn erts_encode_ext_ets(
+    term: arinsal_term::Term,
+    out: *mut u8,
+    off_heap: &mut usize,
+) -> Result<usize, super::EncodeError> {
+    let ep = Ep(out);
+    let pass = super::enc_term_int(
+        None,
+        None,
+        Some(term),
+        ep,
+        ep,
+        super::TERM_TO_BINARY_DFLAGS | super::DFLAG_ETS_COMPRESSED,
+        None,
+        Some(off_heap),
+        &mut None,
+        i64::MAX,
+    )?;
+    Ok(pass.ep.offset_from(ep))
+}
+
+// Port of erts/emulator/beam/external.c (BITSTRING_DEF in both encode passes), OTP-29.1.1.
+pub(crate) fn ets_bitstring_internal_tag(
+    term: arinsal_term::Term,
+    pinned: arinsal_term::raw::PinnedBitstring,
+) -> u8 {
+    let binary = arinsal_term::raw::bitstring_br_val(term).expect("pinned BinRef");
+    // SAFETY: the live, pinned bitstring holds the Binary header and its orig_size.
+    let size = unsafe { binary.as_ptr().add(3).read() } as usize;
+    if pinned.offset == 0
+        && pinned.base == binary.as_ptr().wrapping_add(4) as u64
+        && pinned.size.is_multiple_of(8)
+        && pinned.size / 8 == size
+    {
+        super::BINARY_INTERNAL_REF
+    } else {
+        super::BITSTRING_INTERNAL_REF
+    }
+}
+
+// Port of erts/emulator/beam/external.c (enc_term_int, BITSTRING_DEF), OTP-29.1.1.
+pub(crate) fn put_ets_bitstring(
+    ep: Ep,
+    term: arinsal_term::Term,
+    pinned: arinsal_term::raw::PinnedBitstring,
+    off_heap: &mut usize,
+) -> Ep {
+    let tag = ets_bitstring_internal_tag(term, pinned);
+    let mut ep = ep.put_int8(tag);
+    let owner = arinsal_term::binary_owner(term).expect("pinned BinRef");
+    // SAFETY: an off-heap bitstring is a live ErlSubBits whose orig word names its BinRef.
+    let sub = unsafe { std::slice::from_raw_parts(term.raw_ptr(), 5) };
+    if tag == super::BITSTRING_INTERNAL_REF {
+        // SAFETY: the ErlSubBits layout contains five initialized native words.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(sub.as_ptr().cast(), super::SUB_BITS_BYTES) };
+        ep = ep.put(bytes);
+    }
+    let bin_ref = (sub[4] & !7) as *const u64;
+    // SAFETY: the orig word of this live ErlSubBits points to its aligned BinRef.
+    let header = unsafe { bin_ref.read() };
+    let next = *off_heap;
+    *off_heap = ep.word() as usize;
+    ep.put(&header.to_ne_bytes())
+        .put(&(owner.into_raw() as u64).to_ne_bytes())
+        .put(&next.to_ne_bytes())
+}
+
+// Port of erts/emulator/beam/external.c (enc_term_int, REF_DEF), OTP-29.1.1.
+pub(crate) fn put_ets_magic_ref(ep: Ep, term: arinsal_term::Term, off_heap: &mut usize) -> Ep {
+    let ep = ep.put_int8(super::MAGIC_REF_INTERNAL_REF);
+    let owner = term.magic_owner().expect("magic reference");
+    // SAFETY: the live ErtsMRefThing's first word holds its initialized header.
+    let header = unsafe { term.raw_ptr().read() };
+    let next = *off_heap;
+    *off_heap = ep.word() as usize;
+    ep.put(&header.to_ne_bytes())
+        .put(&(arinsal_term::MagicBin::into_binary_ref(owner).into_raw() as u64).to_ne_bytes())
+        .put(&next.to_ne_bytes())
+}
+
 impl Ep {
     /// `output + at`.
     #[inline(always)]

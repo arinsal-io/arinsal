@@ -6,8 +6,8 @@
 //! `erts_decode_dist_ext`, `bad_dist_ext`, `erts_make_dist_ext_copy`, `erts_dist_ext_frag`),
 //! OTP-29.1.1.
 
-use super::external_dec_size::{B2tSizeState, ValidatedBytes, decoded_size};
-use super::external_dec_term::{DecFlags, dec_term};
+use arinsal_external::external_dec_size::{B2tSizeState, ValidatedBytes, decoded_size};
+use arinsal_external::external_dec_term::{DecFlags, dec_term};
 use arinsal_term::raw::{HeapSlotPtr, term_from_bits};
 use arinsal_term::{HeapReservation, RefcBinary, Term};
 

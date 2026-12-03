@@ -2377,11 +2377,9 @@ pub(crate) fn handle_process_info(
 ) -> i32 {
     let mut reds = 0;
     let esdp = ctx.esdp();
-    let from = ctx.pid();
     arinsal_sched::erts_proc_lookup(esdp, request.requester(), |recipient| {
         // `mp = erts_alloc_message(0, NULL)`.
         let mut node = arinsal_sched::erts_alloc_message(0);
-        node.set_from(from.into());
         let reserve_size = 6 + request.reserve_size();
         let mut factory = HeapFactory::selfcontained_message_init(reserve_size);
         let items = request.items();
@@ -2411,7 +2409,13 @@ pub(crate) fn handle_process_info(
         let message = node.message_words_mut();
         message.term = reply;
         message.data = Some(arinsal_term::message::MessageData::heap_frag(fragment));
-        let _ = arinsal_sched::erts_queue_proc_message(esdp, recipient.proc_ref(), node);
+        let _ = arinsal_sched::erts_queue_proc_message(
+            esdp,
+            ctx.tracee(),
+            recipient.proc_ref(),
+            0,
+            node,
+        );
     });
     reds.min(i32::MAX / 8) * 4 + 8
 }

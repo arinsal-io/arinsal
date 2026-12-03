@@ -293,7 +293,7 @@ pub(crate) fn release_off_heap_chain(mut head: usize) {
 }
 
 /// Release one off-heap list node that has not been forwarded.
-fn release_off_heap_node(node: usize) {
+pub(crate) fn release_off_heap_node(node: usize) {
     let word = crate::heap::load((node as *const u64).wrapping_add(1));
     match crate::heap::off_heap_node_kind(node) {
         crate::heap::OffHeapKind::Magic => drop(MagicBin::thing_owner(word, false)),
