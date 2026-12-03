@@ -1,6 +1,5 @@
 //! Normal scheduler `n` allocates from allocator instance `n`; every other thread uses
 //! instance 0 (erts_alloc_register_scheduler). One test per process: registration is global.
-use arinsal_term_test_symbols as _;
 pub mod common;
 
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, instance_count};

@@ -25,9 +25,7 @@ extern "C" fn invoke_write(async_data: *mut c_void) {
         let handle = &*std::sync::Weak::as_ptr(&data.handle);
         (data, handle)
     };
-    let port = handle
-        .drv_port_state()
-        .expect("async spawn driver data belongs to a driver port");
+    let port = handle.drv_port_state();
     let fd = data
         .dd
         .lock()

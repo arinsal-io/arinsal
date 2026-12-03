@@ -1,8 +1,8 @@
 //! Port of erts/emulator/beam/erl_nif.c (enif_send, erts_flush_trace_messages), OTP-29.1.1.
 
 use super::{ErtsTracee, ErtsTracerRef, F_SENSITIVE};
+use crate::erl_process::{ErtsTracerRefs, Event, Pid, Process, SignalMessage, Task};
 use crate::sig_queue::{InqField, NodePtr, SignalQueue};
-use crate::{ErtsTracerRefs, Event, Pid, Process, SignalMessage, Task};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_term::message::OwnedSignal;
 use std::cell::{Cell, UnsafeCell};

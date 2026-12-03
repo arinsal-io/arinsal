@@ -417,6 +417,12 @@ fn ets_storage_metadata_against_otp_29() {
 }
 
 #[test]
+fn ets_fixed_deletion_info_matches_otp_29() {
+    let erl = fixture(STORAGE, 8);
+    compare(&erl, STORAGE, "fixed_deletion_info", &[], 8);
+}
+
+#[test]
 fn ets_host_eval_returns_owned_results_from_the_scheduler() {
     let erl = fixture(STORAGE, 1);
     assert_eq!(

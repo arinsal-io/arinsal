@@ -26,7 +26,9 @@ fn message_on_receiver_heap(
     receiver: &mut Process,
     counted: CountedSend<'_>,
     token: Term,
-) -> Message {
+) -> MessageNode {
+    // `mp = erts_alloc_message(0, NULL)`, then `hp = HAlloc(receiver, sz)`.
+    let mut mp = arinsal_sched::erts_alloc_message(0);
     let CountedSend {
         value,
         words,
@@ -49,9 +51,10 @@ fn message_on_receiver_heap(
     };
     drop(heap);
     crate::trace_bp::adjust_memory_break(receiver, -((words + token_words) as i64));
-    let mut envelope = Message::immediate(term);
-    envelope.set_token(token);
-    envelope
+    let message = mp.message_words_mut();
+    message.term = term;
+    message.set_token(token);
+    mp
 }
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_altact_msg, info tuple),
@@ -101,8 +104,10 @@ impl Process {
     // Port of erts/emulator/beam/erl_message.c (erts_send_message from the size computation on),
     // OTP-29.1.1.
     /// A message envelope in a node of its own.
-    fn message_node(from: Pid, envelope: Message) -> MessageNode {
-        arinsal_sched::plain_message_node(from.into(), envelope)
+    fn message_node(from: Pid, term: Term) -> MessageNode {
+        let mut mp = arinsal_sched::erts_alloc_message_term(term);
+        mp.set_from(from.into());
+        mp
     }
 
     /// Send an ordinary message to the process found by `do_send`.
@@ -117,7 +122,7 @@ impl Process {
     ) {
         let token = if crate::seq_trace::has_token(self) {
             let to = pid.to_term().expect("local receiver has an internal pid");
-            crate::seq_trace::on_send(self, to, value)
+            crate::seq_trace::on_send(&raw mut *self, to, value)
         } else {
             Term::NIL
         };
@@ -145,7 +150,7 @@ impl Process {
         arinsal_sched::erts_proc_sched_data(self, |process, esdp| {
             arinsal_sched::erts_proc_lookup(esdp, pid, |receiver| {
                 let token = if crate::seq_trace::has_token(process) {
-                    crate::seq_trace::on_send(process, to, value)
+                    crate::seq_trace::on_send(&raw mut *process, to, value)
                 } else {
                     Term::NIL
                 };
@@ -209,10 +214,7 @@ impl Process {
                         let info = altact_info(&mut heap, from, counted, alias, token, None);
                         drop(heap);
                         crate::trace_bp::adjust_memory_break(receiver, -((hsz + 2) as i64));
-                        queue(
-                            Self::message_node(sender, Message::immediate(info)),
-                            sigtag::TYPE_HEAP,
-                        );
+                        queue(Self::message_node(sender, info), sigtag::TYPE_HEAP);
                     },
                 );
                 if allocated {
@@ -235,9 +237,9 @@ impl Process {
                         token,
                         Some(address),
                     );
-                    let mut message = Message::immediate(info);
-                    message.data = Some(MessageData::heap_frag(fragment));
-                    queue(Self::message_node(sender, message), sigtag::TYPE_HEAP_FRAG);
+                    let mut node = Self::message_node(sender, info);
+                    node.message_words_mut().data = Some(MessageData::heap_frag(fragment));
+                    queue(node, sigtag::TYPE_HEAP_FRAG);
                     process.bump_send_reds(hsz + 2);
                 }
             });
@@ -272,9 +274,9 @@ impl Process {
         let shares_own_term =
             pid == sender && token == Term::NIL && state & arinsal_sched::psflg::OFF_HEAP_MSGQ == 0;
         let (envelope, words) = if shares_own_term {
-            let mut envelope = Message::immediate(value);
-            envelope.set_token(Term::NIL);
-            (Self::message_node(sender, envelope), 0)
+            let mut node = Self::message_node(sender, value);
+            node.message_words_mut().set_token(Term::NIL);
+            (node, 0)
         } else {
             // Size once. The on-heap attempt and the fragment fallback both consume it
             // (erts_send_message: size_object_litopt, then alloc, then copy_struct_litopt).
@@ -304,8 +306,8 @@ impl Process {
                 &mut state,
                 words + token_words,
                 |process| {
-                    let message = message_on_receiver_heap(process, counted, token);
-                    let node = Self::message_node(sender, message);
+                    let mut node = message_on_receiver_heap(process, counted, token);
+                    node.set_from(sender.into());
                     let _ = arinsal_sched::erts_queue_proc_message(esdp, receiver.proc_ref(), node);
                 },
             ) {

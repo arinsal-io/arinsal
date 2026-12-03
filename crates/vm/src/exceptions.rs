@@ -1,22 +1,10 @@
-//! BEAM exception tags, handlers, and exception terms.
+//! Port of erts/emulator/beam/beam_common.c (raw_raise, build_stacktrace), OTP-29.1.1.
 
-use crate::{VmError, stacktrace};
+use crate::stacktrace;
 use arinsal_etf::OwnedTerm;
+use arinsal_term::Term;
 use arinsal_term::exc::Class;
-use arinsal_term::{Atom, Term, global_atoms};
 use std::fmt;
-
-/// A BEAM exception before handler dispatch.
-#[derive(Debug)]
-pub struct Trap {
-    pub(super) class: Class,
-    pub(super) reason: Term,
-    pub(super) trace: Option<Term>,
-    pub(super) cause: Option<Term>,
-    pub(super) untrappable: bool,
-}
-
-impl Trap {}
 
 /// An uncaught Erlang exception detached from the process heap.
 #[derive(Debug)]
@@ -102,48 +90,6 @@ impl fmt::Display for Raised {
     }
 }
 
-impl Trap {
-    /// An `error`-class exception with `reason` and a stack trace built on dispatch.
-    pub(super) fn error(reason: Term) -> Self {
-        Self {
-            class: Class::Error,
-            reason,
-            trace: None,
-            cause: None,
-            untrappable: false,
-        }
-    }
-    /// An `exit/2` self-signal that erts handles before returning to BEAM code.
-    pub(super) fn untrappable_exit(reason: Term) -> Self {
-        Self {
-            class: Class::Exit,
-            reason,
-            trace: None,
-            cause: None,
-            untrappable: true,
-        }
-    }
-}
-
-fn atom(name: &str) -> Result<Term, VmError> {
-    static COMMON: std::sync::OnceLock<[Atom; 5]> = std::sync::OnceLock::new();
-    let common = COMMON.get_or_init(|| {
-        let atoms = global_atoms();
-        ["badarg", "badarith", "system_limit", "error", "exit"]
-            .map(|name| atoms.intern(name).expect("built-in exception atom"))
-    });
-    let atom = match name {
-        "badarg" => Some(common[0]),
-        "badarith" => Some(common[1]),
-        "system_limit" => Some(common[2]),
-        "error" => Some(common[3]),
-        "exit" => Some(common[4]),
-        _ => None,
-    };
-    atom.map(Term::atom)
-        .map_or_else(|| stacktrace::atom_term(name), Ok)
-}
-
 /// The last `{error_info, Map}` map of a proper, non-empty option list, kept as a heap term.
 // Port of erts/emulator/beam/bif.c (error_3 option validation), OTP-29.1.1.
 pub(crate) fn error_info_term(options: Term) -> Option<Term> {
@@ -165,10 +111,6 @@ pub(crate) fn error_info_term(options: Term) -> Option<Term> {
         return None;
     }
     info
-}
-
-pub(super) fn from_legacy(reason: &str) -> Result<Trap, VmError> {
-    Ok(Trap::error(atom(reason)?))
 }
 
 /// Stores the class, value, and already saved trace used by OTP's raw_raise.

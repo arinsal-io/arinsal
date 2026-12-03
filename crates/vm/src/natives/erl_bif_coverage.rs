@@ -5,13 +5,13 @@
 //! code_get_coverage_2, code_reset_coverage_1), OTP-29.1.1. Each BIF is
 //! `bif_table[].f` with `(c_p, reg, I)`.
 
+use crate::Process;
 use crate::code_ix::erts_active_code_ix;
-use crate::natives::bif::{bif_badarg, bif_ret, bif_system_limit};
-use crate::{Process, VmError};
+use crate::natives::bif::bif_badarg;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_loader::CoverageMode;
 use arinsal_term::ProcessHeapHandle;
-use arinsal_term::{Term, TermBuilder, atoms, global_atoms};
+use arinsal_term::{Term, TermBuilder, atoms, exc, global_atoms};
 
 /// `MAX_SMALL` used by coverage counters.
 const COVERAGE_MAX_SMALL: u64 = arinsal_term::MAX_SMALL as u64;
@@ -25,27 +25,6 @@ const ERTS_COV_FUNCTION: u64 = 1;
 const ERTS_COV_FUNCTION_COUNTERS: u64 = 2;
 const ERTS_COV_LINE: u64 = 3;
 const ERTS_COV_LINE_COUNTERS: u64 = 4;
-
-fn badarg() -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(atoms::BADARG)))
-}
-
-fn system_limit() -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-        atoms::SYSTEM_LIMIT,
-    )))
-}
-
-fn ret(c_p: *mut ProcessHeader, i: u64, result: Result<Term, VmError>) -> u64 {
-    match result {
-        Ok(value) => crate::native_hooks::raw(value),
-        Err(VmError::Trap(trap)) if trap.reason == Term::atom(atoms::BADARG) => bif_badarg(c_p),
-        Err(VmError::Trap(trap)) if trap.reason == Term::atom(atoms::SYSTEM_LIMIT) => {
-            bif_system_limit(c_p)
-        }
-        Err(error) => bif_ret(c_p, i, Err(error)),
-    }
-}
 
 // Port of erts/emulator/beam/erl_bif_coverage.c:50-116, OTP-29.1.1.
 fn coverage_mode_atom(mode: CoverageMode) -> Term {
@@ -72,20 +51,12 @@ pub(crate) fn coverage_mode_from(term: Term) -> Option<CoverageMode> {
 
 /// `modp->curr.code_hdr` of `erts_get_module(module)`.
 // Port of erts/emulator/beam/erl_bif_coverage.c:133-141, OTP-29.1.1.
-fn coverage_version(
-    module: Term,
-) -> Result<&'static crate::beamasm_integration::CompiledVersion, VmError> {
-    let name = global_atoms()
-        .text(module.as_atom().ok_or_else(badarg)?)
-        .ok_or_else(badarg)?;
+fn coverage_version(module: Term) -> Option<&'static crate::beamasm_integration::CompiledVersion> {
+    let name = global_atoms().text(module.as_atom()?)?;
     let instance = crate::module::erts_get_module(name, erts_active_code_ix())
-        .and_then(crate::module::Module::curr)
-        .ok_or_else(badarg)?;
+        .and_then(crate::module::Module::curr)?;
     let version = instance.code().native();
-    if !version.has_code_hdr() {
-        return Err(badarg());
-    }
-    Ok(version.as_ref())
+    version.has_code_hdr().then(|| version.as_ref())
 }
 
 fn coverage_mode_from_hdr(mode: u64) -> CoverageMode {
@@ -112,45 +83,10 @@ fn coverage_count(value: u64, flags: bool) -> Term {
     }
 }
 
-fn make_list(
-    process: &mut Process,
-    values: impl IntoIterator<Item = Term>,
-) -> Result<Term, VmError> {
+fn make_list(process: &mut Process, values: &[Term]) -> Term {
     TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-        .list_from_iter(values)
-        .map_err(|_| system_limit())
-}
-
-fn make_tuple(process: &mut Process, values: &[Term]) -> Result<Term, VmError> {
-    TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap))
-        .tuple(values)
-        .map_err(|_| system_limit())
-}
-
-/// Body of `code:get_coverage/2`.
-// Port of erts/emulator/beam/erl_bif_coverage.c:164-440, OTP-29.1.1.
-pub(crate) fn get_coverage(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
-    let kind = args[0].as_atom().ok_or_else(badarg)?;
-    let hdr = coverage_version(args[1])?;
-    if kind == atoms::FUNCTION {
-        get_function_coverage(process, hdr)
-    } else if kind == atoms::LINE {
-        get_line_coverage(process, hdr)
-    } else if global_atoms().text(kind) == Some("cover_id_line") {
-        get_cover_id_line(process, hdr)
-    } else {
-        Err(badarg())
-    }
-}
-
-/// Body of `code:reset_coverage/1`.
-// Port of erts/emulator/beam/erl_bif_coverage.c:444-482, OTP-29.1.1.
-pub(crate) fn reset_coverage(module: Term) -> Result<Term, VmError> {
-    let hdr = coverage_version(module)?;
-    if !hdr.reset_coverage() {
-        return Err(badarg());
-    }
-    Ok(Term::atom(atoms::OK))
+        .list_from_slice(values)
+        .expect("coverage table length fits a cons list")
 }
 
 fn skip_module_info(function: arinsal_term::Atom, arity: u8) -> bool {
@@ -161,7 +97,7 @@ fn skip_module_info(function: arinsal_term::Atom, arity: u8) -> bool {
 fn get_function_coverage(
     process: &mut Process,
     hdr: &crate::beamasm_integration::CompiledVersion,
-) -> Result<Term, VmError> {
+) -> Term {
     let mode = hdr.coverage_mode();
     let n = hdr.coverage_num_functions();
     let mut rows = Vec::new();
@@ -169,7 +105,10 @@ fn get_function_coverage(
         ERTS_COV_FUNCTION | ERTS_COV_FUNCTION_COUNTERS => {
             let flags = mode == ERTS_COV_FUNCTION;
             for i in 0..n {
-                let (function, arity) = hdr.coverage_function_mfa(i).ok_or_else(badarg)?;
+                let Some((function, arity)) = hdr.coverage_function_mfa(i) else {
+                    process.heap.abi.exc.freason = exc::EXC_BADARG;
+                    return Term::NON_VALUE;
+                };
                 if skip_module_info(function, arity) {
                     continue;
                 }
@@ -178,12 +117,15 @@ fn get_function_coverage(
                 } else {
                     hdr.coverage_word(i)
                 };
-                rows.push(function_row(process, function, arity, count, flags)?);
+                rows.push(function_row(process, function, arity, count, flags));
             }
         }
         ERTS_COV_LINE | ERTS_COV_LINE_COUNTERS => {
             for i in 0..n {
-                let (function, arity) = hdr.coverage_function_mfa(i).ok_or_else(badarg)?;
+                let Some((function, arity)) = hdr.coverage_function_mfa(i) else {
+                    process.heap.abi.exc.freason = exc::EXC_BADARG;
+                    return Term::NON_VALUE;
+                };
                 if skip_module_info(function, arity) {
                     continue;
                 }
@@ -201,22 +143,26 @@ fn get_function_coverage(
                     arity,
                     u64::from(covered),
                     true,
-                )?);
+                ));
             }
         }
-        _ => return Err(badarg()),
+        _ => {
+            process.heap.abi.exc.freason = exc::EXC_BADARG;
+            return Term::NON_VALUE;
+        }
     }
-    make_list(process, rows)
+    make_list(process, &rows)
 }
 
 // Port of erts/emulator/beam/erl_bif_coverage.c:284-342 (get_line_coverage), OTP-29.1.1.
 fn get_line_coverage(
     process: &mut Process,
     hdr: &crate::beamasm_integration::CompiledVersion,
-) -> Result<Term, VmError> {
+) -> Term {
     let mode = hdr.coverage_mode();
     if !matches!(mode, ERTS_COV_LINE | ERTS_COV_LINE_COUNTERS) {
-        return Err(badarg());
+        process.heap.abi.exc.freason = exc::EXC_BADARG;
+        return Term::NON_VALUE;
     }
     let flags = mode == ERTS_COV_LINE;
     let mut rows = Vec::new();
@@ -233,19 +179,24 @@ fn get_line_coverage(
         } else {
             hdr.coverage_word(i)
         };
-        let key = Term::small(i64::from(location & LOC_LINE_MASK)).ok_or_else(badarg)?;
-        rows.push(make_tuple(process, &[key, coverage_count(count, flags)])?);
+        let key = Term::small(i64::from(location & LOC_LINE_MASK)).expect("line fits a small");
+        rows.push(
+            process
+                .heap
+                .halloc_tuple2(key, coverage_count(count, flags)),
+        );
     }
-    make_list(process, rows)
+    make_list(process, &rows)
 }
 
 // Port of erts/emulator/beam/erl_bif_coverage.c:347-404 (get_cover_id_line), OTP-29.1.1.
 fn get_cover_id_line(
     process: &mut Process,
     hdr: &crate::beamasm_integration::CompiledVersion,
-) -> Result<Term, VmError> {
+) -> Term {
     if hdr.coverage_mode() != ERTS_COV_LINE_COUNTERS {
-        return Err(badarg());
+        process.heap.abi.exc.freason = exc::EXC_BADARG;
+        return Term::NON_VALUE;
     }
     let mut rows = Vec::new();
     for i in 0..hdr.line_coverage_len() {
@@ -255,13 +206,15 @@ fn get_cover_id_line(
         if hdr.line_location(i) == LINE_INVALID_LOCATION {
             continue;
         }
-        let key = Term::small(i64::from(hdr.loc_index_to_cover_id(i))).ok_or_else(badarg)?;
-        rows.push(make_tuple(
-            process,
-            &[key, coverage_count(hdr.coverage_word(i), false)],
-        )?);
+        let key =
+            Term::small(i64::from(hdr.loc_index_to_cover_id(i))).expect("cover id fits a small");
+        rows.push(
+            process
+                .heap
+                .halloc_tuple2(key, coverage_count(hdr.coverage_word(i), false)),
+        );
     }
-    make_list(process, rows)
+    make_list(process, &rows)
 }
 
 fn function_row(
@@ -270,15 +223,12 @@ fn function_row(
     arity: u8,
     count: u64,
     flags: bool,
-) -> Result<Term, VmError> {
-    let mfa = make_tuple(
-        process,
-        &[
-            Term::atom(function),
-            Term::small(i64::from(arity)).ok_or_else(badarg)?,
-        ],
-    )?;
-    make_tuple(process, &[mfa, coverage_count(count, flags)])
+) -> Term {
+    let arity = Term::small(i64::from(arity)).expect("arity fits a small");
+    let mfa = process.heap.halloc_tuple2(Term::atom(function), arity);
+    process
+        .heap
+        .halloc_tuple2(mfa, coverage_count(count, flags))
 }
 
 /// `code:coverage_support/0`.
@@ -296,7 +246,7 @@ pub(crate) extern "C" fn code_coverage_support_0(
 pub(crate) extern "C" fn code_set_coverage_mode_1(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     let [mode] = crate::bif_table::bif_args::<1>(reg);
     let Some(next) = coverage_mode_from(mode) else {
@@ -304,7 +254,7 @@ pub(crate) extern "C" fn code_set_coverage_mode_1(
     };
     let previous = crate::code_ix::global().coverage_mode();
     crate::code_ix::global().set_coverage_mode(next);
-    ret(c_p, i, Ok(coverage_mode_atom(previous)))
+    coverage_mode_atom(previous).word()
 }
 
 /// `code:get_coverage_mode/0`.
@@ -322,17 +272,13 @@ pub(crate) extern "C" fn code_get_coverage_mode_0(
 pub(crate) extern "C" fn code_get_coverage_mode_1(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     let [module] = crate::bif_table::bif_args::<1>(reg);
-    ret(c_p, i, get_coverage_mode_1(module))
-}
-
-fn get_coverage_mode_1(module: Term) -> Result<Term, VmError> {
-    let hdr = coverage_version(module)?;
-    Ok(coverage_mode_atom(coverage_mode_from_hdr(
-        hdr.coverage_mode(),
-    )))
+    let Some(hdr) = coverage_version(module) else {
+        return bif_badarg(c_p);
+    };
+    coverage_mode_atom(coverage_mode_from_hdr(hdr.coverage_mode())).word()
 }
 
 /// `code:get_coverage/2`.
@@ -340,13 +286,25 @@ fn get_coverage_mode_1(module: Term) -> Result<Term, VmError> {
 pub(crate) extern "C" fn code_get_coverage_2(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let args = crate::bif_table::bif_args::<2>(reg);
-    ret(c_p, i, get_coverage(process, &args))
+    let [kind, module] = crate::bif_table::bif_args::<2>(reg);
+    let (Some(kind), Some(hdr)) = (kind.as_atom(), coverage_version(module)) else {
+        return bif_badarg(c_p);
+    };
+    let result = if kind == atoms::FUNCTION {
+        get_function_coverage(process, hdr)
+    } else if kind == atoms::LINE {
+        get_line_coverage(process, hdr)
+    } else if global_atoms().text(kind) == Some("cover_id_line") {
+        get_cover_id_line(process, hdr)
+    } else {
+        return bif_badarg(c_p);
+    };
+    result.word()
 }
 
 /// `code:reset_coverage/1`.
@@ -354,8 +312,14 @@ pub(crate) extern "C" fn code_get_coverage_2(
 pub(crate) extern "C" fn code_reset_coverage_1(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     let [module] = crate::bif_table::bif_args::<1>(reg);
-    ret(c_p, i, reset_coverage(module))
+    let Some(hdr) = coverage_version(module) else {
+        return bif_badarg(c_p);
+    };
+    if !hdr.reset_coverage() {
+        return bif_badarg(c_p);
+    }
+    Term::atom(atoms::OK).word()
 }

@@ -292,6 +292,99 @@ fn tracer_mod_nif_trace_matches_erts() {
     tracer_module_case("trace", "nifdyn_tracer_mod_trace");
 }
 
+// erl_nif.c:998-1012: trace_send may call C code on the real sender while the sending
+// NIF still has an environment and, on a dirty scheduler, a shadow heap.
+#[test]
+fn nif_tracer_reentry_keeps_sender_and_shadow_terms() {
+    let erl = RefErl::start().expect("OTP 29.1.1 reference");
+    let dir = work_dir("nif_tracer_reentry");
+    let module = "nifdyn_tracer_reentry";
+    let library = compile_so(
+        &dir,
+        module,
+        r#"
+        #include "erl_nif.h"
+        static ERL_NIF_TERM send(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
+            ErlNifPid to;
+            ERL_NIF_TERM payload = enif_make_list(env, 0);
+            (void)argc;
+            if (!enif_get_local_pid(env, argv[0], &to)) return enif_make_badarg(env);
+            for (int i = 4095; i >= 0; --i) {
+                payload = enif_make_list_cell(env, enif_make_int(env, i), payload);
+            }
+            if (!enif_send(env, &to, NULL, payload)) return enif_make_badarg(env);
+            return enif_make_tuple2(env, enif_make_atom(env, "done"), payload);
+        }
+        static ERL_NIF_TERM enabled(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
+            ErlNifPid self;
+            (void)argc;
+            (void)argv;
+            return enif_make_atom(env, enif_self(env, &self) ? "discard" : "trace");
+        }
+        static ERL_NIF_TERM trace(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
+            ErlNifPid to, self;
+            ERL_NIF_TERM message;
+            ERL_NIF_TERM result = enif_make_atom(env, "missing_match_result");
+            int is_sender = enif_self(env, &self)
+                && enif_is_identical(enif_make_pid(env, &self), argv[2]);
+            (void)argc;
+            if (!enif_get_local_pid(env, argv[1], &to)) return enif_make_badarg(env);
+            (void)enif_get_map_value(env, argv[4], enif_make_atom(env, "match_spec_result"),
+                &result);
+            message = enif_make_tuple5(env, enif_make_atom(env, "observed"), argv[2],
+                enif_make_atom(env, is_sender ? "true" : "false"), argv[3], result);
+            if (!enif_send(env, &to, NULL, message)) return enif_make_badarg(env);
+            return enif_make_atom(env, "ok");
+        }
+        static ErlNifFunc funcs[] = {
+            {"normal_send", 1, send, 0},
+            {"dirty_send", 1, send, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+            {"enabled", 3, enabled, 0},
+            {"trace", 5, trace, 0}
+        };
+        ERL_NIF_INIT(nifdyn_tracer_reentry, funcs, NULL, NULL, NULL, NULL)
+        "#,
+    );
+    let source = format!(
+        r#"
+        -module({module}).
+        -export([run/0, normal_send/1, dirty_send/1, enabled/3, trace/5]).
+        normal_send(_) -> erlang:nif_error(undef).
+        dirty_send(_) -> erlang:nif_error(undef).
+        enabled(_, _, _) -> erlang:nif_error(undef).
+        trace(_, _, _, _, _) -> erlang:nif_error(undef).
+        run() ->
+            ok = erlang:load_nif("{}", []),
+            [run_send(F) || F <- [fun erl_send/1, fun normal_send/1, fun dirty_send/1]].
+        erl_send(To) ->
+            Payload = lists:seq(0, 4095),
+            To ! Payload,
+            {{done, Payload}}.
+        run_send(Send) ->
+            Parent = self(),
+            Session = trace:session_create(nif_reentry, {{{module}, Parent}}, []),
+            1 = trace:send(Session, [{{[Parent, ['_' | '_']], [], [{{message, matched}}]}}], []),
+            Child = spawn(fun() -> receive go -> Parent ! Send(Parent) end end),
+            1 = trace:process(Session, Child, true, [send]),
+            Child ! go,
+            Payload = lists:seq(0, 4095),
+            Traced = receive {{observed, Child, IsSender, Payload, Result}} -> {{IsSender, Result}}
+                     after 3000 -> missing_trace end,
+            Sent = receive Payload -> true after 3000 -> false end,
+            Returned = receive {{done, Payload}} -> true after 3000 -> false end,
+            Barrier = trace:delivered(Session, Child),
+            receive {{trace_delivered, Child, Barrier}} -> ok after 3000 -> error(missing_barrier) end,
+            Rejected = receive {{observed, Child, _, _, _}} -> false after 0 -> true end,
+            trace:session_destroy(Session),
+            {{Traced, Sent, Returned, Rejected}}.
+        "#,
+        library.display(),
+    );
+    compile_beam(&erl, &dir, module, &source);
+    let expected = reference(&erl, module);
+    similar_asserts::assert_eq!(scheduled_cli(&dir, module), expected);
+}
+
 #[test]
 fn tracer_mod_nif_discard_matches_erts() {
     tracer_module_case("discard", "nifdyn_tracer_mod_discard");
@@ -747,7 +840,7 @@ fn dirty_nifs_of_a_wide_library_match_erts() {
         static ERL_NIF_TERM resched(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
             int flags = 0;
             enif_get_int(env, argv[0], &flags);
-            return enif_schedule_nif(env, "cont", flags, cont, argc, argv);
+            return enif_schedule_nif(env, "cont", flags, cont, argc - 1, argv + 1);
         }
     "#;
     let library = compile_so(
@@ -760,7 +853,7 @@ fn dirty_nifs_of_a_wide_library_match_erts() {
             wide_flags,
             (
                 extra_c,
-                "{\"resched\", 1, resched, ERL_NIF_DIRTY_JOB_IO_BOUND},",
+                "{\"resched\", 2, resched, ERL_NIF_DIRTY_JOB_IO_BOUND},",
             ),
         ),
     );
@@ -772,8 +865,8 @@ fn dirty_nifs_of_a_wide_library_match_erts() {
             "nifdyn_wide_dirty",
             COUNT,
             &library,
-            &["resched/1"],
-            ("", "resched(_) -> erlang:nif_error(undef).\n"),
+            &["resched/2"],
+            ("", "resched(_, _) -> erlang:nif_error(undef).\n"),
         ),
     );
     let runner = format!(
@@ -783,7 +876,7 @@ fn dirty_nifs_of_a_wide_library_match_erts() {
         run() ->
             {{Loaded, Local, Remote}} = {calls},
             Types = lists:usort([{{N rem 3, Type}} || {{_, N, Type}} <- Local ++ Remote]),
-            Resched = [nifdyn_wide_dirty:resched(Flags) || Flags <- [0, 1, 2]],
+            Resched = [nifdyn_wide_dirty:resched(Flags, {{payload, Flags}}) || Flags <- [0, 1, 2]],
             {{Loaded, Local, Types, Resched}}.
         "#,
         calls = wide_calls("nifdyn_wide_dirty", COUNT)

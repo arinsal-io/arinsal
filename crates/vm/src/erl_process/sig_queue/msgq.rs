@@ -533,7 +533,7 @@ impl<T: SignalHost> MessageQueueList<T> {
         cont: &mut SigCont<'_, T>,
         trace_flags: &AtomicU32,
     ) -> (bool, u32) {
-        use crate::erl_trace::{F_SENSITIVE, F_TRACE_RECEIVE};
+        use crate::erl_process::erl_trace::{F_SENSITIVE, F_TRACE_RECEIVE};
 
         debug_assert!(!incoming.is_empty());
         if !incoming.has_non_messages()

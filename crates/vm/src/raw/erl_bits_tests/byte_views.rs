@@ -3,7 +3,6 @@ use super::{invoke_erts_bs_start_match_3, process_with_heap};
 use arinsal_bits::{MatchOps, SegFlags};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{Term, TermBuilder, VecHeap, to_owned};
-use arinsal_term_test_symbols as _;
 use similar_asserts::assert_eq;
 
 fn bit_len(term: Term) -> usize {

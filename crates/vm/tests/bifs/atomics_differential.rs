@@ -42,6 +42,8 @@ counters_layout_wrap() ->
 
 overflow() ->
     {capture(fun() -> erts_internal:atomics_new(1 bsl 64, 0) end),
+     capture(fun() -> erts_internal:atomics_new(1, 1 bsl 64) end),
+     capture(fun() -> erts_internal:atomics_new(1, -1) end),
      capture(fun() -> erts_internal:counters_new(1 bsl 64) end)}.
 
 concurrent(Mode) ->

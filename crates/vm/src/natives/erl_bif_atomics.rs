@@ -3,20 +3,20 @@
 //! The arrays live in the payload of their magic-reference binary, and each BIF is a
 //! `bif_table[].f` body called with `(c_p, reg, I)`.
 
-use super::bif::{badarg, bif_ret};
+use super::bif::{bif_badarg, bif_error, bif_system_limit, erts_bif_prep_error};
+use crate::Process;
 use crate::natives::sys::schedulers_total;
-use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{
-    MAGIC_BIN_DATA_OFFSET, MagicBin, MagicRef, Term, TermBuilder, atoms, global_atoms,
+    MAGIC_BIN_DATA_OFFSET, MagicBin, MagicRef, Term, TermBuilder, atoms, exc, global_atoms,
 };
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 const ERTS_ATOMIC64_SIZE: usize = 8;
 const ERTS_CACHE_LINE_SIZE: usize = 64;
 const ATOMICS_PER_CACHE_LINE: usize = ERTS_CACHE_LINE_SIZE / ERTS_ATOMIC64_SIZE;
-const OPT_SIGNED: u64 = 1;
+const OPT_SIGNED: usize = 1;
 
 enum AtomicCells {
     Signed(Vec<AtomicI64>),
@@ -50,12 +50,6 @@ struct CountersArray {
     arity: usize,
 }
 
-fn system_limit() -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-        atoms::SYSTEM_LIMIT,
-    )))
-}
-
 fn integer(term: Term) -> Option<arinsal_etf::BigInt> {
     crate::natives::raw::integer(term)
 }
@@ -64,12 +58,13 @@ fn unsigned_word(term: Term) -> Option<usize> {
     usize::try_from(integer(term)?.to_u64()?).ok()
 }
 
-fn array_size(term: Term) -> Result<usize, VmError> {
-    let value = integer(term).ok_or_else(badarg)?;
+// Port of erts/emulator/beam/big.c (term_to_UWord), OTP-29.1.1.
+fn term_to_uword(term: Term) -> Result<usize, u64> {
+    let value = integer(term).ok_or(exc::EXC_BADARG)?;
     if value.is_negative() {
-        return Err(badarg());
+        return Err(exc::EXC_BADARG);
     }
-    usize::try_from(value.to_u64().ok_or_else(system_limit)?).map_err(|_| system_limit())
+    usize::try_from(value.to_u64().ok_or(exc::EXC_SYSTEM_LIMIT)?).map_err(|_| exc::EXC_SYSTEM_LIMIT)
 }
 
 fn signed_value(term: Term) -> Option<i64> {
@@ -102,29 +97,43 @@ fn new_magic_ref<T: arinsal_term::MagicPayload>(
     TermBuilder::new(&mut heap).magic_ref(owner)
 }
 
+/// `erts_internal:atomics_new/2`.
 // Port of erts/emulator/beam/erl_bif_atomics.c (erts_internal_atomics_new_2), OTP-29.1.1.
-fn atomics_new(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
-    let count = array_size(x[0])?;
+pub(crate) extern "C" fn atomics_new_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+        return 0;
+    };
+    let [count, opts] = crate::bif_table::bif_args::<2>(reg);
+    let count = match term_to_uword(count) {
+        Ok(count) => count,
+        Err(reason) => return bif_error(c_p, reason),
+    };
     if count == 0 {
-        return Err(badarg());
+        return bif_badarg(c_p);
     }
-    let opts = unsigned_value(x[1]).ok_or_else(badarg)?;
+    let opts = match term_to_uword(opts) {
+        Ok(opts) => opts,
+        Err(reason) => return bif_error(c_p, reason),
+    };
     let signed = opts & OPT_SIGNED != 0;
-    let payload_size = 16_usize
-        .checked_add(
-            count
-                .checked_mul(ERTS_ATOMIC64_SIZE)
-                .ok_or_else(system_limit)?,
-        )
-        .ok_or_else(system_limit)?;
+    let Some(payload_size) = count
+        .checked_mul(ERTS_ATOMIC64_SIZE)
+        .and_then(|bytes| bytes.checked_add(16))
+    else {
+        return bif_system_limit(c_p);
+    };
     let cells = if signed {
         let mut cells = Vec::new();
-        cells.try_reserve_exact(count).map_err(|_| system_limit())?;
+        if cells.try_reserve_exact(count).is_err() {
+            return bif_system_limit(c_p);
+        }
         cells.extend((0..count).map(|_| AtomicI64::new(0)));
         AtomicCells::Signed(cells)
     } else {
         let mut cells = Vec::new();
-        cells.try_reserve_exact(count).map_err(|_| system_limit())?;
+        if cells.try_reserve_exact(count).is_err() {
+            return bif_system_limit(c_p);
+        }
         cells.extend((0..count).map(|_| AtomicU64::new(0)));
         AtomicCells::Unsigned(cells)
     };
@@ -136,61 +145,55 @@ fn atomics_new(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
         #[cfg(test)]
         dropped: None,
     };
-    Ok(new_magic_ref(process, array, payload_size))
+    new_magic_ref(process, array, payload_size).word()
 }
 
 // Port of erts/emulator/beam/erl_bif_atomics.c (atomics_get_2), OTP-29.1.1.
-fn atomics_get(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
+fn atomics_get(process: &mut Process, x: &[Term]) -> Term {
     let (reference, index_term) = (x[0], x[1]);
     reference
         .with_magic_payload::<AtomicsArray, _>(|array| {
-            let index = unsigned_word(index_term)
-                .filter(|&index| index != 0 && index <= array.len)
-                .ok_or_else(badarg)?
-                - 1;
+            let index =
+                unsigned_word(index_term).filter(|&index| index != 0 && index <= array.len)? - 1;
             let value = match &array.cells {
                 AtomicCells::Signed(cells) => cells[index].load(Ordering::SeqCst),
                 AtomicCells::Unsigned(cells) => cells[index].load(Ordering::SeqCst) as i64,
             };
-            atomic_term(process, array.signed, value)
+            Some(atomic_term(process, array.signed, value))
         })
-        .ok_or_else(badarg)?
+        .flatten()
+        .unwrap_or_else(|| erts_bif_prep_error(process, exc::EXC_BADARG))
 }
 
 // Port of erts/emulator/beam/erl_bif_atomics.c (atomics_put_3), OTP-29.1.1.
-fn atomics_put(_process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
+fn atomics_put(process: &mut Process, x: &[Term]) -> Term {
     let (reference, index_term, value_term) = (x[0], x[1], x[2]);
     reference
         .with_magic_payload::<AtomicsArray, _>(|array| {
-            let index = unsigned_word(index_term)
-                .filter(|&index| index != 0 && index <= array.len)
-                .ok_or_else(badarg)?
-                - 1;
+            let index =
+                unsigned_word(index_term).filter(|&index| index != 0 && index <= array.len)? - 1;
             match &array.cells {
-                AtomicCells::Signed(cells) => cells[index].store(
-                    signed_value(value_term).ok_or_else(badarg)?,
-                    Ordering::SeqCst,
-                ),
-                AtomicCells::Unsigned(cells) => cells[index].store(
-                    unsigned_value(value_term).ok_or_else(badarg)?,
-                    Ordering::SeqCst,
-                ),
+                AtomicCells::Signed(cells) => {
+                    cells[index].store(signed_value(value_term)?, Ordering::SeqCst)
+                }
+                AtomicCells::Unsigned(cells) => {
+                    cells[index].store(unsigned_value(value_term)?, Ordering::SeqCst)
+                }
             }
-            Ok(Term::atom(atoms::OK))
+            Some(Term::atom(atoms::OK))
         })
-        .ok_or_else(badarg)?
+        .flatten()
+        .unwrap_or_else(|| erts_bif_prep_error(process, exc::EXC_BADARG))
 }
 
 // Port of erts/emulator/beam/erl_bif_atomics.c (atomics_add_3, atomics_add_get_3), OTP-29.1.1.
-fn atomics_add(process: &mut Process, x: &[Term], return_value: bool) -> Result<Term, VmError> {
+fn atomics_add(process: &mut Process, x: &[Term], return_value: bool) -> Term {
     let (reference, index_term, increment_term) = (x[0], x[1], x[2]);
     reference
         .with_magic_payload::<AtomicsArray, _>(|array| {
-            let index = unsigned_word(index_term)
-                .filter(|&index| index != 0 && index <= array.len)
-                .ok_or_else(badarg)?
-                - 1;
-            let increment = arithmetic_value(increment_term).ok_or_else(badarg)?;
+            let index =
+                unsigned_word(index_term).filter(|&index| index != 0 && index <= array.len)? - 1;
+            let increment = arithmetic_value(increment_term)?;
             let value = match &array.cells {
                 AtomicCells::Signed(cells) => cells[index]
                     .fetch_add(increment, Ordering::SeqCst)
@@ -200,89 +203,86 @@ fn atomics_add(process: &mut Process, x: &[Term], return_value: bool) -> Result<
                     .wrapping_add(increment as u64)
                     as i64,
             };
-            if return_value {
+            Some(if return_value {
                 atomic_term(process, array.signed, value)
             } else {
-                Ok(Term::atom(atoms::OK))
-            }
+                Term::atom(atoms::OK)
+            })
         })
-        .ok_or_else(badarg)?
+        .flatten()
+        .unwrap_or_else(|| erts_bif_prep_error(process, exc::EXC_BADARG))
 }
 
 // Port of erts/emulator/beam/erl_bif_atomics.c (atomics_exchange_3), OTP-29.1.1.
-fn atomics_exchange(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
+fn atomics_exchange(process: &mut Process, x: &[Term]) -> Term {
     let (reference, index_term, value_term) = (x[0], x[1], x[2]);
     reference
         .with_magic_payload::<AtomicsArray, _>(|array| {
-            let index = unsigned_word(index_term)
-                .filter(|&index| index != 0 && index <= array.len)
-                .ok_or_else(badarg)?
-                - 1;
+            let index =
+                unsigned_word(index_term).filter(|&index| index != 0 && index <= array.len)? - 1;
             let was = match &array.cells {
-                AtomicCells::Signed(cells) => cells[index].swap(
-                    signed_value(value_term).ok_or_else(badarg)?,
-                    Ordering::SeqCst,
-                ),
-                AtomicCells::Unsigned(cells) => cells[index].swap(
-                    unsigned_value(value_term).ok_or_else(badarg)?,
-                    Ordering::SeqCst,
-                ) as i64,
+                AtomicCells::Signed(cells) => {
+                    cells[index].swap(signed_value(value_term)?, Ordering::SeqCst)
+                }
+                AtomicCells::Unsigned(cells) => {
+                    cells[index].swap(unsigned_value(value_term)?, Ordering::SeqCst) as i64
+                }
             };
-            atomic_term(process, array.signed, was)
+            Some(atomic_term(process, array.signed, was))
         })
-        .ok_or_else(badarg)?
+        .flatten()
+        .unwrap_or_else(|| erts_bif_prep_error(process, exc::EXC_BADARG))
 }
 
 // Port of erts/emulator/beam/erl_bif_atomics.c (atomics_compare_exchange_4), OTP-29.1.1.
-fn atomics_compare_exchange(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
+fn atomics_compare_exchange(process: &mut Process, x: &[Term]) -> Term {
     let (reference, index_term, expected_term, desired_term) = (x[0], x[1], x[2], x[3]);
     reference
         .with_magic_payload::<AtomicsArray, _>(|array| {
-            let index = unsigned_word(index_term)
-                .filter(|&index| index != 0 && index <= array.len)
-                .ok_or_else(badarg)?
-                - 1;
-            match &array.cells {
+            let index =
+                unsigned_word(index_term).filter(|&index| index != 0 && index <= array.len)? - 1;
+            Some(match &array.cells {
                 AtomicCells::Signed(cells) => match cells[index].compare_exchange(
-                    signed_value(expected_term).ok_or_else(badarg)?,
-                    signed_value(desired_term).ok_or_else(badarg)?,
+                    signed_value(expected_term)?,
+                    signed_value(desired_term)?,
                     Ordering::SeqCst,
                     Ordering::SeqCst,
                 ) {
-                    Ok(_) => Ok(Term::atom(atoms::OK)),
+                    Ok(_) => Term::atom(atoms::OK),
                     Err(was) => atomic_term(process, array.signed, was),
                 },
                 AtomicCells::Unsigned(cells) => match cells[index].compare_exchange(
-                    unsigned_value(expected_term).ok_or_else(badarg)?,
-                    unsigned_value(desired_term).ok_or_else(badarg)?,
+                    unsigned_value(expected_term)?,
+                    unsigned_value(desired_term)?,
                     Ordering::SeqCst,
                     Ordering::SeqCst,
                 ) {
-                    Ok(_) => Ok(Term::atom(atoms::OK)),
+                    Ok(_) => Term::atom(atoms::OK),
                     Err(was) => atomic_term(process, array.signed, was as i64),
                 },
-            }
+            })
         })
-        .ok_or_else(badarg)?
+        .flatten()
+        .unwrap_or_else(|| erts_bif_prep_error(process, exc::EXC_BADARG))
 }
 
 // Port of erts/emulator/beam/erl_bif_atomics.c (atomics_info_1), OTP-29.1.1.
-fn atomics_info(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
+fn atomics_info(process: &mut Process, x: &[Term]) -> Term {
     let reference = x[0];
     reference
         .with_magic_payload::<AtomicsArray, _>(|array| {
             let maximum = if array.signed {
-                signed_term(process, i64::MAX)?
+                signed_term(process, i64::MAX)
             } else {
-                integer_term(process, u64::MAX)?
+                integer_term(process, u64::MAX)
             };
             let minimum = if array.signed {
-                signed_term(process, i64::MIN)?
+                signed_term(process, i64::MIN)
             } else {
-                integer_term(process, 0)?
+                integer_term(process, 0)
             };
-            let size = integer_term(process, array.len as u64)?;
-            let memory = integer_term(process, array.memory as u64)?;
+            let size = integer_term(process, array.len as u64);
+            let memory = integer_term(process, array.memory as u64);
             let mut heap = ProcessHeapHandle(&mut process.heap);
             arinsal_maps::from_list(
                 &[
@@ -305,9 +305,9 @@ fn atomics_info(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
                 ],
                 &mut heap,
             )
-            .map_err(|_| system_limit())
+            .expect("four distinct atom keys form a map")
         })
-        .ok_or_else(badarg)?
+        .unwrap_or_else(|| erts_bif_prep_error(process, exc::EXC_BADARG))
 }
 
 // Port of erts/emulator/beam/erl_bif_counters.c (erts_internal_counters_new_1), OTP-29.1.1.
@@ -321,10 +321,8 @@ fn counters_layout(arity: usize, slots: usize) -> Option<(usize, usize, usize)> 
 }
 
 // Port of erts/emulator/beam/erl_bif_counters.c (`ATOMICS_PER_COUNTER`), OTP-29.1.1.
-fn scheduler_slots(process: &Process) -> Result<usize, VmError> {
-    schedulers_total(process.runtime())
-        .checked_add(1)
-        .ok_or_else(system_limit)
+fn scheduler_slots(process: &Process) -> usize {
+    schedulers_total(process.runtime()) + 1
 }
 
 mod raw {
@@ -387,9 +385,8 @@ mod raw {
 }
 
 // Port of erts/emulator/beam/erl_bif_counters.c (erts_internal_counters_new_1), OTP-29.1.1.
-fn new_counter_array(arity: usize, slots: usize) -> Result<MagicBin, VmError> {
-    let (cell_count, trailing_bytes, memory) =
-        counters_layout(arity, slots).ok_or_else(system_limit)?;
+fn new_counter_array(arity: usize, slots: usize) -> Option<MagicBin> {
+    let (cell_count, trailing_bytes, memory) = counters_layout(arity, slots)?;
     let owner = MagicBin::with_trailing_and_refn(
         CountersArray { arity },
         trailing_bytes,
@@ -398,22 +395,25 @@ fn new_counter_array(arity: usize, slots: usize) -> Result<MagicBin, VmError> {
         arinsal_sched::unique::next_ref_words(),
     );
     raw::initialize_counter_cells(&owner, cell_count);
-    Ok(owner)
+    Some(owner)
 }
 
 // Port of erts/emulator/beam/erl_bif_counters.c (erts_internal_counters_new_1), OTP-29.1.1.
-fn counters_new(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
-    let count = array_size(x[0])?;
+fn counters_new(process: &mut Process, x: &[Term]) -> Term {
+    let count = match term_to_uword(x[0]) {
+        Ok(count) => count,
+        Err(reason) => return erts_bif_prep_error(process, reason),
+    };
     if count == 0 {
-        return Err(badarg());
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
     }
-    let slots = scheduler_slots(process)?;
+    let slots = scheduler_slots(process);
     if count > usize::MAX / (ERTS_ATOMIC64_SIZE * 2 * slots) {
-        return Err(system_limit());
+        return erts_bif_prep_error(process, exc::EXC_SYSTEM_LIMIT);
     }
-    let owner = new_counter_array(count, slots)?;
+    let owner = new_counter_array(count, slots).expect("validated counter layout");
     let mut heap = ProcessHeapHandle(&mut process.heap);
-    Ok(TermBuilder::new(&mut heap).magic_ref(owner))
+    TermBuilder::new(&mut heap).magic_ref(owner)
 }
 
 fn counter_cell(cells: &[AtomicI64], index: usize, scheduler: usize, slots: usize) -> &AtomicI64 {
@@ -423,33 +423,30 @@ fn counter_cell(cells: &[AtomicI64], index: usize, scheduler: usize, slots: usiz
 }
 
 // Port of erts/emulator/beam/erl_bif_counters.c (erts_internal_counters_get_2), OTP-29.1.1.
-fn counters_get(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
+fn counters_get(process: &mut Process, x: &[Term]) -> Term {
     let (reference, index_term) = (x[0], x[1]);
-    let slots = scheduler_slots(process)?;
+    let slots = scheduler_slots(process);
     raw::with_counter_reference(reference, slots, |array, cells| {
-        let index = unsigned_word(index_term)
-            .filter(|&index| index != 0 && index <= array.arity)
-            .ok_or_else(badarg)?
-            - 1;
+        let index =
+            unsigned_word(index_term).filter(|&index| index != 0 && index <= array.arity)? - 1;
         let mut sum = 0_i64;
         for slot in 0..slots {
             sum = sum.wrapping_add(counter_cell(cells, index, slot, slots).load(Ordering::Relaxed));
         }
-        signed_term(process, sum)
+        Some(signed_term(process, sum))
     })
-    .ok_or_else(badarg)?
+    .flatten()
+    .unwrap_or_else(|| erts_bif_prep_error(process, exc::EXC_BADARG))
 }
 
 // Port of erts/emulator/beam/erl_bif_counters.c (erts_internal_counters_add_3), OTP-29.1.1.
-fn counters_add(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
+fn counters_add(process: &mut Process, x: &[Term]) -> Term {
     let (reference, index_term, increment_term) = (x[0], x[1], x[2]);
-    let slots = scheduler_slots(process)?;
+    let slots = scheduler_slots(process);
     raw::with_counter_reference(reference, slots, |array, cells| {
-        let index = unsigned_word(index_term)
-            .filter(|&index| index != 0 && index <= array.arity)
-            .ok_or_else(badarg)?
-            - 1;
-        let increment = arithmetic_value(increment_term).ok_or_else(badarg)?;
+        let index =
+            unsigned_word(index_term).filter(|&index| index != 0 && index <= array.arity)? - 1;
+        let increment = arithmetic_value(increment_term)?;
         // Port of erts/emulator/beam/erl_bif_counters.c:149-152 (`esdp->no`).
         let slot = arinsal_erts_process::current_normal_scheduler()
             .map(|worker| worker + 1)
@@ -457,45 +454,45 @@ fn counters_add(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
         let cell = counter_cell(cells, index, slot, slots);
         let value = cell.load(Ordering::Relaxed).wrapping_add(increment);
         cell.store(value, Ordering::Relaxed);
-        Ok(Term::atom(atoms::OK))
+        Some(Term::atom(atoms::OK))
     })
-    .ok_or_else(badarg)?
+    .flatten()
+    .unwrap_or_else(|| erts_bif_prep_error(process, exc::EXC_BADARG))
 }
 
 // Port of erts/emulator/beam/erl_bif_counters.c (erts_internal_counters_put_3), OTP-29.1.1.
-fn counters_put(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
+fn counters_put(process: &mut Process, x: &[Term]) -> Term {
     let (reference, index_term, value_term) = (x[0], x[1], x[2]);
-    let slots = scheduler_slots(process)?;
+    let slots = scheduler_slots(process);
     raw::with_counter_reference(reference, slots, |array, cells| {
-        let index = unsigned_word(index_term)
-            .filter(|&index| index != 0 && index <= array.arity)
-            .ok_or_else(badarg)?
-            - 1;
-        let value = signed_value(value_term).ok_or_else(badarg)?;
+        let index =
+            unsigned_word(index_term).filter(|&index| index != 0 && index <= array.arity)? - 1;
+        let value = signed_value(value_term)?;
         let mut others = 0_i64;
         for slot in 1..slots {
             others = others
                 .wrapping_add(counter_cell(cells, index, slot, slots).load(Ordering::Relaxed));
         }
         counter_cell(cells, index, 0, slots).store(value.wrapping_sub(others), Ordering::Relaxed);
-        Ok(Term::atom(atoms::OK))
+        Some(Term::atom(atoms::OK))
     })
-    .ok_or_else(badarg)?
+    .flatten()
+    .unwrap_or_else(|| erts_bif_prep_error(process, exc::EXC_BADARG))
 }
 
 // Port of erts/emulator/beam/erl_bif_counters.c (erts_internal_counters_info_1), OTP-29.1.1.
-fn counters_info(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
+fn counters_info(process: &mut Process, x: &[Term]) -> Term {
     let reference = x[0];
-    let slots = scheduler_slots(process)?;
+    let slots = scheduler_slots(process);
     reference
         .with_magic_payload::<CountersArray, _>(|array| {
-            let size = integer_term(process, array.arity as u64)?;
+            let size = integer_term(process, array.arity as u64);
             let memory = integer_term(
                 process,
                 counters_layout(array.arity, slots)
-                    .ok_or_else(system_limit)?
+                    .expect("validated counter layout")
                     .2 as u64,
-            )?;
+            );
             let mut heap = ProcessHeapHandle(&mut process.heap);
             arinsal_maps::from_list(
                 &[
@@ -510,22 +507,22 @@ fn counters_info(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
                 ],
                 &mut heap,
             )
-            .map_err(|_| system_limit())
+            .expect("two distinct atom keys form a map")
         })
-        .ok_or_else(badarg)?
+        .unwrap_or_else(|| erts_bif_prep_error(process, exc::EXC_BADARG))
 }
 
-fn integer_term(process: &mut Process, value: u64) -> Result<Term, VmError> {
+fn integer_term(process: &mut Process, value: u64) -> Term {
     let mut heap = ProcessHeapHandle(&mut process.heap);
-    Ok(TermBuilder::new(&mut heap).int_from_u64(value))
+    TermBuilder::new(&mut heap).int_from_u64(value)
 }
 
-fn signed_term(process: &mut Process, value: i64) -> Result<Term, VmError> {
+fn signed_term(process: &mut Process, value: i64) -> Term {
     let mut heap = ProcessHeapHandle(&mut process.heap);
-    Ok(TermBuilder::new(&mut heap).int_from_i64(value))
+    TermBuilder::new(&mut heap).int_from_i64(value)
 }
 
-fn atomic_term(process: &mut Process, signed: bool, value: i64) -> Result<Term, VmError> {
+fn atomic_term(process: &mut Process, signed: bool, value: i64) -> Term {
     if signed {
         signed_term(process, value)
     } else {
@@ -537,26 +534,24 @@ macro_rules! native_bif {
     ($name:ident, $body:ident, $arity:literal) => {
         /// Native BIF body.
         // Port of erts/emulator/beam/erl_bif_atomics.c / erl_bif_counters.c, OTP-29.1.1.
-        pub(crate) extern "C" fn $name(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+        pub(crate) extern "C" fn $name(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
             let Some(process) = crate::native_hooks::process_from_header(c_p) else {
                 return 0;
             };
             let x = crate::bif_table::bif_args::<$arity>(reg);
-            let result = $body(process, &x);
-            bif_ret(c_p, i, result)
+            $body(process, &x).word()
         }
     };
 }
 
-native_bif!(atomics_new_2, atomics_new, 2);
 native_bif!(atomics_get_2, atomics_get, 2);
 native_bif!(atomics_put_3, atomics_put, 3);
-fn atomics_add_only(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
+fn atomics_add_only(process: &mut Process, x: &[Term]) -> Term {
     atomics_add(process, x, false)
 }
 native_bif!(atomics_add_3, atomics_add_only, 3);
 
-fn atomics_add_get(process: &mut Process, x: &[Term]) -> Result<Term, VmError> {
+fn atomics_add_get(process: &mut Process, x: &[Term]) -> Term {
     atomics_add(process, x, true)
 }
 native_bif!(atomics_add_get_3, atomics_add_get, 3);

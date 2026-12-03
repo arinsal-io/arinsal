@@ -137,7 +137,7 @@ pub(crate) fn profile_scheduler_event(scheduler_id: u32, active: bool, active_sc
     let Some(timestamp) = profile_timestamp(profile_timestamp_mode()) else {
         return;
     };
-    let Ok(message) = Message::from_owned(&O::Tuple(vec![
+    let Ok(message) = Message::system_message_owned(&O::Tuple(vec![
         O::Atom("profile".into()),
         O::Atom("scheduler".into()),
         O::Int(scheduler_id as i64),
@@ -185,9 +185,8 @@ pub(crate) fn profile_port_event(port_id: Term, active: bool) {
     let Ok(message) = from_owned(&message, &mut arinsal_term::ProcessHeapHandle(&mut heap)) else {
         return;
     };
-    if let Ok(message) = Message::copy_from(message)
-        && let Some(to) = target.to_term()
-    {
+    if let Some(to) = target.to_term() {
+        let message = Message::system_message(message);
         crate::erl_trace::enqueue_sys_msg(
             crate::erl_trace::SysMsgType::Sysprof,
             // erts passes the port identifier as `from`; never the profiler process.
@@ -268,7 +267,7 @@ pub(crate) fn profile_runnable_proc(
     let Some(timestamp) = profile_timestamp(profile_timestamp_mode()) else {
         return;
     };
-    let Ok(message) = Message::from_owned(&O::Tuple(vec![
+    let Ok(message) = Message::system_message_owned(&O::Tuple(vec![
         O::Atom("profile".into()),
         pid,
         O::Atom(if active { "active" } else { "inactive" }.into()),
@@ -488,7 +487,5 @@ fn tuple(process: &mut Process, items: &[Term]) -> Result<Term, VmError> {
         .map_err(|_| badarg())
 }
 fn badarg() -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-        arinsal_term::atoms::BADARG,
-    )))
+    VmError::Freason(arinsal_term::exc::EXC_BADARG)
 }

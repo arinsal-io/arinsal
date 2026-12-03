@@ -253,19 +253,20 @@ impl NifBinding {
         let mut argv = [Term::NIL; 5];
         argv[..args.len()].copy_from_slice(args);
         let current = CurrentNif {
-            c_p,
+            proc: c_p,
             reg: argv.as_mut_ptr(),
             reg_len: args.len(),
             mod_nif: Arc::as_ptr(lib) as usize,
-            dirty: None,
         };
+        let saved = crate::natives::raw::save_nif_heap(c_p);
+        let mut env = crate::natives::raw::erts_pre_nif(c_p, &lib.library, tracee);
         let value = with_current_nif(current, || {
-            crate::natives::raw::erts_nif_call_function(c_p, |heap| {
-                lib.library
-                    .call(heap, (self.fptr, current.reg, args.len()), false, tracee)
-            })
+            lib.library
+                .call(&mut env, self.fptr, (current.reg, args.len()))
         });
-        (!value.is_non_value()).then_some(value)
+        let exception = env.post_nif();
+        crate::natives::raw::restore_nif_heap(c_p, saved);
+        (!exception && !value.is_non_value()).then_some(value)
     }
 
     /// Run a tracer callback with no process: `env->proc` is the phony one, so
@@ -277,11 +278,10 @@ impl NifBinding {
             return None;
         }
         let current = CurrentNif {
-            c_p: std::ptr::null_mut(),
+            proc: std::ptr::null_mut(),
             reg: std::ptr::null_mut(),
             reg_len: 0,
             mod_nif: Arc::as_ptr(&self.lib) as usize,
-            dirty: None,
         };
         let value = with_current_nif(current, || {
             self.lib
@@ -296,25 +296,35 @@ impl NifBinding {
 /// `enif_schedule_nif` and the scheduling wrappers find through `execution_state`.
 #[derive(Clone, Copy)]
 pub(crate) struct CurrentNif {
-    /// `c_p` on a normal scheduler; null in a dirty job, whose process is scheduled out.
-    c_p: *mut Process,
+    /// `env->proc`: the executing process, the dirty shadow, or null for a phony process.
+    proc: *mut Process,
     /// `esdp->registers->x_reg_array`.
     reg: *mut Term,
     reg_len: usize,
     /// `env->mod_nif`: `Arc::as_ptr` of the library.
     mod_nif: usize,
-    /// A dirty job: `env.proc` is the shadow process linked to `c_p`.
-    dirty: Option<DirtyNifCall>,
 }
 
-#[derive(Clone, Copy)]
-struct DirtyNifCall {
-    process: crate::raw::dirty_shadow::ProcessLink,
-    shadow: *mut arinsal_term::ProcessHeap,
+impl CurrentNif {
+    /// The environment's process: real for a normal NIF, shadow for a dirty one.
+    pub(super) fn proc(self) -> *mut Process {
+        self.proc
+    }
+
+    /// The dirty shadow's `next` pointer, when the callback runs on a dirty scheduler.
+    pub(super) fn shadow_next(self) -> Option<crate::raw::dirty_shadow::ProcessLink> {
+        crate::raw::dirty_shadow::shadow_process_link(self.proc)
+    }
+
+    /// Resolve the real process through the callback environment's process.
+    // Port of erts/emulator/beam/erl_nif.c:180-203 (execution_state), OTP-29.1.1.
+    pub(super) fn execution_state(self) -> *mut Process {
+        self.shadow_next().map_or(self.proc, |next| next.as_ptr())
+    }
 }
 
 /// `erts_get_scheduler_data()->current_nif`; `None` off a scheduler thread.
-fn current_nif() -> Option<CurrentNif> {
+pub(super) fn current_nif() -> Option<CurrentNif> {
     arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
         arinsal_sched::erts_sched_registers(esdp).current_nif.get()
     })
@@ -325,10 +335,9 @@ fn current_nif() -> Option<CurrentNif> {
 /// `next` link to its real process as `enif_is_current_process_alive` does in erts.
 // Port of erts/emulator/beam/erl_nif.c (enif_is_current_process_alive), OTP-29.1.1.
 pub(crate) fn current_process_exiting() -> bool {
-    current_nif().is_some_and(|current| match current.dirty {
-        Some(dirty) => dirty.process.is_exiting(),
-        None if !current.c_p.is_null() => crate::raw::dirty_shadow::process_is_exiting(current.c_p),
-        None => false,
+    current_nif().is_some_and(|current| {
+        let c_p = current.execution_state();
+        !c_p.is_null() && crate::raw::dirty_shadow::process_is_exiting(c_p)
     })
 }
 
@@ -358,32 +367,32 @@ fn with_current_nif<R>(current: CurrentNif, call: impl FnOnce() -> R) -> R {
 // with `NifMod`, `(*fp)(&env, arity, reg)`, `exception_thrown` -> THE_NON_VALUE,
 // erts_post_nif), OTP-29.1.1.
 pub(crate) fn beam_jit_call_nif(
-    c_p: &mut Process,
+    c_p: *mut Process,
     (fp, nif_mod): (usize, usize),
-    reg: &mut [Term],
+    reg: *mut Term,
     arity: usize,
 ) -> Term {
     let Some(fptr) = crate::natives::raw::nif_fptr(fp) else {
-        c_p.heap.abi.exc.freason = arinsal_term::exc::EXC_BADARG;
+        if let Some(exc) = crate::raw::beam_common_ffi::exception_fields(c_p.cast()) {
+            exc.freason = arinsal_term::exc::EXC_BADARG;
+        }
         return Term::NON_VALUE;
     };
     let lib = crate::natives::raw::nif_mod(nif_mod);
     let current = CurrentNif {
-        c_p: std::ptr::from_mut(c_p),
-        reg: reg.as_mut_ptr(),
-        reg_len: reg.len(),
+        proc: c_p,
+        reg,
+        reg_len: arinsal_beamasm::ERTS_X_REGS_ALLOCATED,
         mod_nif: nif_mod,
-        dirty: None,
     };
-    // `(*fp)(&env, arity, reg)`: the arguments are the register array itself.
-    with_current_nif(current, || {
-        lib.library.call(
-            &mut c_p.heap,
-            (fptr, current.reg, arity),
-            false,
-            std::ptr::null(),
-        )
-    })
+    let mut env = crate::natives::raw::erts_pre_nif(c_p, &lib.library, std::ptr::null());
+    // ERTS_UNREQ_PROC_MAIN_LOCK affects only the lock checker (beam_common.h:103).
+    // MAIN stays held as the NIF calls back into runtime operations.
+    let result = with_current_nif(current, || lib.library.call(&mut env, fptr, (reg, arity)));
+    if env.post_nif() {
+        return Term::NON_VALUE;
+    }
+    result
 }
 
 /// Unload the NIF library bound to the old module instance.
@@ -459,7 +468,7 @@ fn scheduler() -> Option<&'static Arc<Scheduler<Process>>> {
 // Port of erts/emulator/beam/erl_process.h (`erts_get_scheduler_data`), OTP-29.1.1.
 fn current_scheduler_pid() -> Option<Pid> {
     arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
-        arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.pid())
+        arinsal_sched::erts_get_current_process(esdp, |process| process.pid())
     })
     .flatten()
 }
@@ -584,36 +593,24 @@ impl arinsal_nif_socket::Reactor for NifSelectReactor {
     }
 }
 
-fn badarg() -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-        arinsal_term::atoms::BADARG,
-    )))
-}
-
 fn alloc(error: impl std::fmt::Debug) -> VmError {
     VmError::Unsupported(format!("nif term: {error:?}"))
 }
 
-fn tuple(process: &mut Process, items: &[Term]) -> Result<Term, VmError> {
-    let mut heap = ProcessHeapHandle(&mut process.heap);
-    TermBuilder::new(&mut heap).tuple(items).map_err(alloc)
-}
-
-fn charlist(process: &mut Process, text: &str) -> Result<Term, VmError> {
-    let mut heap = ProcessHeapHandle(&mut process.heap);
+fn error_reason(c_p: *mut Process, reason: &str, message: &str) -> Result<Term, VmError> {
+    let mut heap = ProcessHeapHandle(crate::natives::raw::load_nif_heap(c_p));
     let mut builder = TermBuilder::new(&mut heap);
     let mut list = Term::NIL;
-    for ch in text.chars().rev() {
+    for ch in message.chars().rev() {
         let small = Term::small(ch as i64).ok_or_else(|| alloc(ch))?;
         list = builder.cons(small, list);
     }
-    Ok(list)
-}
-
-fn error_reason(process: &mut Process, reason: &str, message: &str) -> Result<Term, VmError> {
-    let message = charlist(process, message)?;
-    let inner = tuple(process, &[crate::atom_cache::put(reason), message])?;
-    tuple(process, &[Term::atom(arinsal_term::atoms::ERROR), inner])
+    let inner = builder
+        .tuple(&[crate::atom_cache::put(reason), list])
+        .map_err(alloc)?;
+    builder
+        .tuple(&[Term::atom(arinsal_term::atoms::ERROR), inner])
+        .map_err(alloc)
 }
 
 fn cons_pair(term: Term) -> Option<(Term, Term)> {
@@ -678,30 +675,31 @@ pub(crate) fn erts_nfunc_cleanup_nif_mod(ep: &mut crate::erl_nfunc_sched::ErtsNa
 }
 
 /// Port of erts/emulator/beam/erl_nif.c:3377-3383 (nfunc_restore), OTP-29.1.1.
-fn nfunc_restore(c_p: &mut Process, ep: *mut crate::erl_nfunc_sched::ErtsNativeFunc) {
+fn nfunc_restore(c_p: *mut Process, ep: *mut crate::erl_nfunc_sched::ErtsNativeFunc) {
     let ep = crate::erl_nfunc_sched::nfunc_at(ep);
-    crate::erl_nfunc_sched::erts_nfunc_restore(&mut c_p.heap.abi.current, ep);
+    crate::natives::raw::nfunc_restore_current(c_p, ep);
     erts_nfunc_cleanup_nif_mod(ep);
 }
 
 /// The wrapper `c_p->current` is the trampoline MFA of:
 /// `ErtsContainerStruct(proc->current, ErtsNativeFunc, trampoline.info.mfa)`.
-fn current_nfunc(c_p: &Process) -> *mut crate::erl_nfunc_sched::ErtsNativeFunc {
+fn current_nfunc(c_p: *mut Process) -> *mut crate::erl_nfunc_sched::ErtsNativeFunc {
     let mfa_offset =
         std::mem::offset_of!(crate::erl_nfunc_sched::ErtsNativeFunc, trampoline.info.mfa);
-    (c_p.heap.abi.current as usize - mfa_offset) as *mut _
+    (crate::natives::raw::nfunc_current(c_p) as usize - mfa_offset) as *mut _
 }
 
 /// `execution_state(env, &c_p, NULL)` on a normal scheduler: the process of the running NIF.
-fn current_proc<'a>() -> Option<&'a mut Process> {
+fn current_proc() -> Option<std::ptr::NonNull<Process>> {
     let current = current_nif()?;
-    crate::natives::raw::current_nif_proc(current.c_p)
+    debug_assert!(current.shadow_next().is_none());
+    std::ptr::NonNull::new(current.proc)
 }
 
 /// `erts_atomic32_read_bset_nob(&proc->state, DIRTY_CPU_PROC | DIRTY_IO_PROC, flag)` on the
 /// state word of the process running on this normal scheduler.
 pub(crate) fn bset_running_dirty_psflg(c_p: &mut Process, flag: u32) {
-    crate::natives::raw::bset_proc_dirty_psflg(c_p, flag);
+    crate::natives::raw::bset_proc_dirty_psflg(std::ptr::from_mut(c_p), flag);
 }
 
 /// `erts_schedule_dirty_sys_execution(c_p)` for the currently executing process.
@@ -709,7 +707,7 @@ pub(crate) fn bset_running_dirty_psflg(c_p: &mut Process, flag: u32) {
 // OTP-29.1.1.
 pub(crate) fn schedule_dirty_sys_execution(c_p: &mut Process) {
     arinsal_sched::erts_proc_sched_data(c_p, |_, esdp| {
-        arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.set_dirty_active_sys())
+        arinsal_sched::erts_get_current_process(esdp, |process| process.set_dirty_active_sys())
     });
 }
 
@@ -728,33 +726,26 @@ fn schedule(
         return Term::NON_VALUE;
     };
     let instr = arinsal_term::OP_CALL_NIF_WWW;
-    let reg = crate::natives::raw::current_nif_reg(current.reg, current.reg_len);
-    match current.dirty {
-        None => {
-            let Some(c_p) = crate::natives::raw::current_nif_proc(current.c_p) else {
-                return Term::NON_VALUE;
-            };
+    let c_p = current.proc;
+    if c_p.is_null() {
+        return Term::NON_VALUE;
+    }
+    match current.shadow_next() {
+        None => schedule_locked(
+            current,
+            c_p,
+            instr,
+            direct_fp,
+            indirect_fp,
+            module,
+            func_name,
+            argv,
+            dirty_flag,
+        ),
+        Some(next) => crate::raw::dirty_shadow::with_main_lock(next, |c_p| {
             schedule_locked(
                 current,
                 c_p,
-                None,
-                reg,
-                instr,
-                direct_fp,
-                indirect_fp,
-                module,
-                func_name,
-                argv,
-                dirty_flag,
-            )
-        }
-        Some(dirty) => crate::raw::dirty_shadow::with_main_lock(dirty.process, |c_p| {
-            let shadow = crate::natives::raw::shadow_heap(dirty.shadow);
-            schedule_locked(
-                current,
-                c_p,
-                Some(shadow),
-                reg,
                 instr,
                 direct_fp,
                 indirect_fp,
@@ -772,9 +763,7 @@ fn schedule(
 #[allow(clippy::too_many_arguments)]
 fn schedule_locked(
     current: CurrentNif,
-    c_p: &mut Process,
-    shadow: Option<&mut arinsal_term::ProcessHeap>,
-    reg: &mut [Term],
+    c_p: *mut Process,
     instr: usize,
     direct_fp: usize,
     indirect_fp: usize,
@@ -784,31 +773,20 @@ fn schedule_locked(
     dirty_flag: Option<u32>,
 ) -> Term {
     // erts_inspect_frame(c_p->stop, &caller): the continuation on top of the stack.
-    let caller = c_p
-        .stack_get(0)
-        .map_or(0, |word| word.tagged_word() as usize);
-    let mfa = c_p.heap.abi.current.cast::<arinsal_term::ErtsCodeMfa>();
+    let caller = crate::natives::raw::nfunc_caller(c_p);
+    let mfa = crate::natives::raw::nfunc_current(c_p);
     let arity = crate::natives::raw::code_mfa(mfa as usize).arity;
-    let nep = crate::erl_nfunc_sched::erts_get_proc_nfunc(c_p, arity).as_ptr();
+    let nep =
+        crate::erl_nfunc_sched::erts_get_proc_nfunc(crate::natives::raw::nfunc_psd(c_p), arity)
+            .as_ptr();
     if let Some(flag) = dirty_flag {
-        bset_running_dirty_psflg(c_p, flag);
+        crate::natives::raw::bset_proc_dirty_psflg(c_p, flag);
     }
-    if shadow.is_none() {
-        crate::bif_traps::vbump_all_reds(c_p);
+    if current.proc == c_p {
+        crate::natives::raw::erts_vbump_all_reds(c_p);
     }
     let saved = crate::erl_nfunc_sched::nfunc_argv(nep);
-    let used_proc = match shadow {
-        Some(shadow) => crate::erl_nfunc_sched::UsedProc {
-            i: &mut shadow.abi.i,
-            arity: &mut shadow.abi.arity,
-            freason: &mut shadow.abi.exc.freason,
-        },
-        None => crate::erl_nfunc_sched::UsedProc {
-            i: &mut c_p.heap.abi.i,
-            arity: &mut c_p.heap.abi.arity,
-            freason: &mut c_p.heap.abi.exc.freason,
-        },
-    };
+    let used_proc = crate::natives::raw::used_proc(current.proc);
     crate::erl_nfunc_sched::erts_nfunc_schedule(
         crate::erl_nfunc_sched::nfunc_at(nep),
         Some((
@@ -818,7 +796,7 @@ fn schedule_locked(
             mfa,
         )),
         used_proc,
-        reg,
+        (current.reg, current.reg_len),
         (instr, direct_fp, indirect_fp),
         (
             module.unwrap_or_else(|| {
@@ -850,20 +828,23 @@ extern "C" fn execute_nif(
     let Some(proc) = current_proc() else {
         return Term::NON_VALUE;
     };
+    let proc = proc.as_ptr();
     let ep = current_nfunc(proc);
     let fp = crate::erl_nfunc_sched::nfunc_at(ep).func;
     let result = crate::natives::raw::call_nif_fn(fp, env, argc, argv);
-    let Some(proc) = current_proc() else {
-        return result;
-    };
-    if !result.is_non_value() || proc.heap.abi.exc.freason != arinsal_term::exc::TRAP {
+    let freason = crate::raw::beam_common_ffi::exception_fields(proc.cast())
+        .expect("the running NIF has exception fields")
+        .freason;
+    if !result.is_non_value() || freason != arinsal_term::exc::TRAP {
         // Done (not rescheduled).
         if arinsal_nif::enif_has_pending_exception(env, std::ptr::null_mut()) == 0 {
             nfunc_restore(proc, ep);
         } else {
             erts_nfunc_cleanup_nif_mod(crate::erl_nfunc_sched::nfunc_at(ep));
             // Restore the original info for the error and clear the wrapper in handle_error().
-            proc.heap.abi.exc.freason |= arinsal_term::exc::EXF_RESTORE_NFUNC;
+            crate::raw::beam_common_ffi::exception_fields(proc.cast())
+                .expect("the running NIF has exception fields")
+                .freason |= arinsal_term::exc::EXF_RESTORE_NFUNC;
         }
     }
     result
@@ -879,8 +860,9 @@ extern "C" fn dirty_nif_finalizer(
     let Some(proc) = current_proc() else {
         return Term::NON_VALUE;
     };
+    let proc = proc.as_ptr();
     let result = crate::natives::raw::nif_argv(argv, 1)[0];
-    let ep = crate::erl_nfunc_sched::get_nfunc_trap_wrapper(proc)
+    let ep = crate::erl_nfunc_sched::get_nfunc_trap_wrapper(crate::natives::raw::nfunc_psd(proc))
         .expect("dirty_nif_finalizer with a wrapper")
         .as_ptr();
     nfunc_restore(proc, ep);
@@ -897,13 +879,16 @@ extern "C" fn dirty_nif_exception(
     let Some(proc) = current_proc() else {
         return Term::NON_VALUE;
     };
+    let proc = proc.as_ptr();
     let exception = crate::natives::raw::nif_argv(argv, 1)[0];
-    let ep = crate::erl_nfunc_sched::get_nfunc_trap_wrapper(proc)
+    let ep = crate::erl_nfunc_sched::get_nfunc_trap_wrapper(crate::natives::raw::nfunc_psd(proc))
         .expect("dirty_nif_exception with a wrapper");
     erts_nfunc_cleanup_nif_mod(ep.get_mut());
     let ret = arinsal_nif::enif_raise_exception(env, exception);
     // Restore the original info for the error and clear the wrapper in handle_error().
-    proc.heap.abi.exc.freason |= arinsal_term::exc::EXF_RESTORE_NFUNC;
+    crate::raw::beam_common_ffi::exception_fields(proc.cast())
+        .expect("the running NIF has exception fields")
+        .freason |= arinsal_term::exc::EXF_RESTORE_NFUNC;
     ret
 }
 
@@ -916,7 +901,7 @@ fn static_schedule_dirty_nif(dirty_psflg: u32, argc: std::ffi::c_int, argv: *con
     let Some(proc) = current_proc() else {
         return Term::NON_VALUE;
     };
-    let current = proc.heap.abi.current as usize;
+    let current = crate::natives::raw::nfunc_current(proc.as_ptr()) as usize;
     let mfa = crate::natives::raw::code_mfa(current);
     let fp = crate::erl_nfunc_sched::container_func(current);
     schedule(
@@ -1033,30 +1018,25 @@ impl DirtyNifJob {
         esdp: &crate::process::SchedulerData,
     ) -> arinsal_sched::DirtyJob {
         use arinsal_sched::psflg;
-        let mut env = crate::proc_create::raw::with_process_heap(c_p, |heap| {
-            self.lib.library.pre_dirty_nif(heap)
-        });
-        let mut shadow = crate::erl_nfunc_sched::erts_make_dirty_shadow_proc(esdp, c_p);
-        let shadow_heap = env.bind_dirty_shadow(&mut shadow.heap);
-        shadow.heap.abi.exc.freason = 0;
-        shadow.heap.abi.exc.fvalue = crate::native_hooks::raw(Term::NIL);
-        shadow.heap.abi.ftrace = crate::native_hooks::raw(Term::NIL);
-        shadow.heap.abi.i = crate::proc_create::raw::code_i(c_p);
-        let process = crate::erl_nfunc_sched::shadow_next(&shadow)
-            .expect("a dirty NIF shadow links to its process");
+        let mut env =
+            crate::natives::raw::erts_pre_nif(c_p.as_ptr(), &self.lib.library, std::ptr::null());
+        let shadow = Box::into_raw(crate::erl_nfunc_sched::erts_make_dirty_shadow_proc(
+            esdp, c_p,
+        ));
+        crate::raw::dirty_shadow::bind_dirty_nif(
+            shadow,
+            &mut env,
+            crate::proc_create::raw::code_i(c_p),
+        );
         c_p.state().fetch_and(
             !(psflg::DIRTY_CPU_PROC | psflg::DIRTY_IO_PROC),
             Ordering::SeqCst,
         );
         let current = crate::process::erts_dirty_sched_x_reg_array(|reg| CurrentNif {
-            c_p: std::ptr::null_mut(),
+            proc: shadow,
             reg: reg.as_mut_ptr(),
             reg_len: reg.len(),
             mod_nif: Arc::as_ptr(&self.lib) as usize,
-            dirty: Some(DirtyNifCall {
-                process,
-                shadow: shadow_heap,
-            }),
         });
         assert!(esdp.current_nif.replace(Some(current)).is_none());
         Box::new(move || {
@@ -1065,9 +1045,21 @@ impl DirtyNifJob {
                 self.dirty_nif,
                 (current.reg, self.arity),
             );
-            Box::new((crate::dirty::DirtyDone::Nif(result, env), shadow))
+            Box::new(crate::dirty::DirtyDone::Nif(result, env, shadow))
         })
     }
+}
+
+/// Clear the scheduler's NIF environment after reacquiring the real process's MAIN.
+// Port of erts/emulator/beam/erl_nif.c:499-505 (erts_call_dirty_nif), OTP-29.1.1.
+pub(crate) fn clear_dirty_nif(
+    esdp: &crate::process::SchedulerData,
+    c_p: &crate::process::CP<'_>,
+    shadow: *mut Process,
+) {
+    let current = esdp.current_nif.take().expect("a dirty NIF is running");
+    debug_assert_eq!(current.proc, shadow);
+    debug_assert_eq!(current.execution_state(), c_p.as_ptr());
 }
 
 /// The part of `erts_call_dirty_nif` after the call, with the process locked again:
@@ -1076,7 +1068,8 @@ impl DirtyNifJob {
 // Port of erts/emulator/beam/erl_nif.c:499-549 (erts_call_dirty_nif), OTP-29.1.1.
 pub(crate) fn erts_call_dirty_nif_finish(
     c_p: &mut crate::process::CP<'_>,
-    env: &arinsal_nif::ErlNifEnv,
+    shadow: *mut Process,
+    env: &mut arinsal_nif::ErlNifEnv,
     result: Term,
     reg: &mut [Term],
 ) {
@@ -1087,7 +1080,11 @@ pub(crate) fn erts_call_dirty_nif_finish(
                 .expect("dirty NIF atom"),
         )
     };
-    let shadow = &env.process_heap().abi;
+    let freason = env.process_heap().abi.exc.freason;
+    if !env.exception_thrown() && result.is_non_value() && freason != arinsal_term::exc::TRAP {
+        arinsal_nif::enif_raise_exception(env, atom("badreturn"));
+    }
+    let shadow = &mut crate::natives::raw::shadow_heap(shadow).abi;
     let (fp, name, value) = if env.exception_thrown() {
         (
             dirty_nif_exception as *const () as usize,
@@ -1100,13 +1097,6 @@ pub(crate) fn erts_call_dirty_nif_finish(
             "dirty_nif_finalizer",
             result,
         )
-    } else if shadow.exc.freason != arinsal_term::exc::TRAP {
-        // User returned garbage: enif_raise_exception(&env, badreturn).
-        (
-            dirty_nif_exception as *const () as usize,
-            "dirty_nif_exception",
-            atom("badreturn"),
-        )
     } else {
         crate::raw::dirty_shadow::dirty_continuation(c_p, shadow.i, shadow.arity);
         return;
@@ -1115,25 +1105,22 @@ pub(crate) fn erts_call_dirty_nif_finish(
     let nep = crate::erl_nfunc_sched::nfunc_trap_wrapper(psd)
         .expect("the running NIF has a native trampoline")
         .as_ptr();
-    let mut i = shadow.i;
-    let mut arity = shadow.arity;
-    let mut shadow_freason = 0;
     crate::erl_nfunc_sched::erts_nfunc_schedule(
         crate::erl_nfunc_sched::nfunc_at(nep),
         None,
         crate::erl_nfunc_sched::UsedProc {
-            i: &mut i,
-            arity: &mut arity,
+            i: &mut shadow.i,
+            arity: &mut shadow.arity,
             // `env.proc` is the shadow process: its TRAP stays there; only `i` and `arity`
             // move to `c_p`.
-            freason: &mut shadow_freason,
+            freason: &mut shadow.exc.freason,
         },
-        reg,
+        (reg.as_mut_ptr(), reg.len()),
         (arinsal_term::OP_CALL_NIF_WWW, fp, 0),
         (atom("erts_internal"), atom(name)),
         (&value as *const Term, 1),
     );
-    crate::raw::dirty_shadow::dirty_continuation(c_p, i, arity);
+    crate::raw::dirty_shadow::dirty_continuation(c_p, shadow.i, shadow.arity);
 }
 /// Invoke one patched tracer NIF synchronously: on `c_p`'s environment when the traced
 /// process itself reports the event, with no process (null) for `enabled` callbacks and
@@ -1142,7 +1129,7 @@ pub(crate) fn erts_call_dirty_nif_finish(
 // :3270-3290 (call_enabled_tracer: `erts_nif_call_function(NULL, NULL, ...)`), OTP-29.1.1.
 pub(crate) fn invoke_tracer(
     c_p: Option<std::ptr::NonNull<Process>>,
-    tracee: Option<&arinsal_sched::Process<Process>>,
+    tracee: Option<&crate::erl_process::Process<Process>>,
     module: &str,
     function: &str,
     specialized: Option<&str>,
@@ -1165,7 +1152,7 @@ pub(crate) fn has_tracer_nifs(module_name: &str) -> bool {
 }
 
 fn nif_open_error(
-    process: &mut Process,
+    process: *mut Process,
     path: &[u8],
     error: arinsal_nif::NifError,
 ) -> Result<Term, VmError> {
@@ -1594,7 +1581,7 @@ fn is_static_nif_module(module: &str) -> Option<&'static ErtsStaticNif> {
 }
 
 fn load_dynamic(
-    process: &mut Process,
+    process: *mut Process,
     instances: (&ModuleInstance, Option<&ModuleInstance>),
     caller: &str,
     path: &[u8],
@@ -1612,7 +1599,7 @@ fn load_dynamic(
 // Port of erts/emulator/beam/erl_nif.c:4800-5031 (erts_load_nif after the library entry is
 // known, the same for a static and a dynamic library), OTP-29.1.1.
 fn load_image(
-    process: &mut Process,
+    process: *mut Process,
     (instance, previous): (&ModuleInstance, Option<&ModuleInstance>),
     caller: &str,
     path: &[u8],
@@ -1629,7 +1616,7 @@ fn load_image(
     // previous code of the module has a NIF library the new one is upgraded from it, else
     // loaded. erts runs the upgrade with thread progress blocked; Arinsal does not block the
     // other schedulers.
-    let pid = process.self_pid().and_then(|pid| pid.to_term());
+    let pid = Some(crate::natives::raw::nif_process_id(process));
     let prev = previous.and_then(ModuleInstance::nif);
     let committed = match &prev {
         Some(prev) => image.upgrade(info, &prev.library, pid),
@@ -1639,8 +1626,7 @@ fn load_image(
         Ok(library) => library,
         Err(error) => return nif_open_error(process, path, error),
     };
-    let scheduler = process
-        .runtime
+    let scheduler = crate::natives::raw::load_nif_runtime(process)
         .scheduler()
         .ok()
         .map_or_else(Weak::new, Arc::downgrade);
@@ -1651,7 +1637,7 @@ fn load_image(
 /// Loads the NIF library `filename` for the module whose code `i` is in.
 // Port of erts/emulator/beam/erl_nif.c:4708-5040 (erts_load_nif), OTP-29.1.1.
 pub(crate) fn erts_load_nif(
-    process: &mut Process,
+    process: *mut Process,
     i: usize,
     path: Term,
     info: Term,
@@ -1660,7 +1646,7 @@ pub(crate) fn erts_load_nif(
     // Port of erts/emulator/beam/erl_nif.c:4736 (erts_load_nif filename), OTP-29.1.1.
     // A filename that cannot be encoded is `badarg` before the static-module shortcut.
     let Some(mut bytes) = filename_bytes(path) else {
-        return Err(badarg());
+        return Ok(Term::NON_VALUE);
     };
     bytes.extend(b".so");
     // The caller's code (and its native version) may have been loaded by another scheduler.
@@ -1810,16 +1796,18 @@ pub(super) fn is_process_alive(target: Term) -> bool {
 // process table (`erts_proc_lookup` on a normal scheduler, `erts_pid2proc_opt` elsewhere),
 // not against the caller's scheduler. Arinsal resolves it in the one runtime's process table.
 pub(super) fn send_message(
+    c_p: *mut Process,
+    proc: *mut Process,
     caller: Option<Term>,
     target: Term,
     message: Term,
+    env: *mut arinsal_nif::ErlNifEnv,
     msg_env: *mut arinsal_nif::ErlNifEnv,
 ) -> bool {
     let Some(pid) = Pid::from_term(target) else {
         return false;
     };
     let sender = caller.unwrap_or(Term::atom(arinsal_term::atoms::UNDEFINED));
-    let sender_pid = caller.and_then(Pid::from_term);
     let Some(runtime) = runtime() else {
         return false;
     };
@@ -1830,72 +1818,57 @@ pub(super) fn send_message(
     if !deliverable {
         return false;
     }
-    let trace_message = message;
-    let Ok(message) = prepare_send_message(sender_pid, pid, message, msg_env) else {
+    let Ok(message) = prepare_send_message(c_p, pid, message, msg_env) else {
         return false;
     };
-    if let Some(sender_pid) = sender_pid
-        && crate::trace::is_pid_traced_fl(runtime, sender_pid, crate::trace::SEND)
+    if crate::native_hooks::process_from_header(c_p.cast())
+        .is_some_and(|sender| crate::trace::is_c_p_traced_fl(sender, crate::trace::SEND))
     {
-        // Port of erts/emulator/beam/erl_nif.c:998-1075 (trace_send), OTP-29.1.1.
-        crate::trace::emit_dirty_send(runtime, sender_pid, target, trace_message);
+        // Port of erts/emulator/beam/erl_nif.c:998-1008 (enif_send), OTP-29.1.1.
+        arinsal_nif::flush_env(env);
+        if proc != c_p {
+            crate::raw::dirty_shadow::flush_shadow_heap(c_p, proc);
+        }
+        crate::trace::trace_send(c_p, target, message.message_words().term);
+        if proc != c_p {
+            crate::raw::dirty_shadow::cache_shadow_heap(c_p, proc);
+        }
+        arinsal_nif::cache_env(env);
     }
     scheduler.send(sender, pid, message).is_ok()
 }
 
 /// Charge the message copy against the process that entered `enif_send`.
-pub(super) fn charge_send_copy(words: usize) {
-    if words <= 64 {
-        return;
-    }
-    if let Some(current) = current_nif()
-        && let Some(process) = crate::natives::raw::current_nif_proc(current.c_p)
-    {
-        super::bif::bump_reds(
-            &mut process.heap.abi.fcalls,
-            &process.psd,
-            (words / 64).min(4000) as i32,
-        );
+pub(super) fn charge_send_copy(c_p: *mut Process, words: usize) {
+    if words > 64 {
+        crate::natives::raw::enif_send_bump_reds(c_p, words);
     }
 }
 
 /// Build the message and its token before either delivery branch of `enif_send`.
 // Port of erts/emulator/beam/erl_nif.c:904-996 (enif_send), OTP-29.1.1.
 pub(super) fn prepare_send_message(
-    caller: Option<Pid>,
+    c_p: *mut Process,
     target: Pid,
     term: Term,
     msg_env: *mut arinsal_nif::ErlNifEnv,
-) -> Result<Message, VmError> {
+) -> Result<crate::process::MessageNode, VmError> {
     let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
     let (mut message, token) = if msg_env.is_null() {
         (Message::copy_from(term)?, undefined)
     } else {
-        let token = if caller.is_some()
-            && let Some(current) = current_nif()
-        {
-            let copy = |process: &mut Process| {
-                let token = if crate::seq_trace::has_token(process) {
-                    crate::seq_trace::on_send(process, target.into(), term)
-                } else {
-                    Term::NIL
-                };
-                arinsal_nif::enif_make_copy(msg_env, token)
-            };
-            if let Some(dirty) = current.dirty {
-                crate::raw::dirty_shadow::with_main_lock(dirty.process, copy)
-            } else {
-                crate::natives::raw::current_nif_proc(current.c_p).map_or(undefined, copy)
-            }
-        } else {
+        let token = if c_p.is_null() {
             undefined
+        } else {
+            let token = crate::seq_trace::on_send(c_p, target.into(), term);
+            arinsal_nif::enif_make_copy(msg_env, token)
         };
         (
             Message::from_nif_env(term, arinsal_nif::take_message_heap(msg_env)),
             token,
         )
     };
-    message.set_token(token);
+    message.message_words_mut().set_token(token);
     Ok(message)
 }
 
@@ -1934,13 +1907,13 @@ pub(super) fn port_command(from: Option<Term>, port: Term, data: Term) -> bool {
 /// `erlang:load_nif/2` rejects calls through apply; the instruction path is `i_load_nif`.
 // Port of erts/emulator/beam/erl_nif.c (load_nif_2), OTP-29.1.1.
 pub(crate) extern "C" fn load_nif_2(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
+    if c_p.is_null() {
         return 0;
-    };
-    crate::natives::bif::bif_ret(c_p, i, load_nif_bif_error(process))
+    }
+    crate::natives::bif::bif_ret(c_p, i, load_nif_bif_error(c_p.cast()))
 }
 
-fn load_nif_bif_error(process: &mut Process) -> Result<Term, VmError> {
+fn load_nif_bif_error(process: *mut Process) -> Result<Term, VmError> {
     error_reason(
         process,
         "bad_lib",

@@ -7,9 +7,7 @@
 //! register/unregister reaches the scheduler's data, which Arinsal's trace evaluation needs.
 
 use crate::Process;
-use crate::VmError;
-use crate::natives::bif::bif_badarg;
-use crate::natives::bif::{badarg, badarg_ext, bif_ret, with_sched};
+use crate::natives::bif::{bif_badarg, bif_badarg_with_cause, with_sched};
 use crate::register::RegId;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_sched::Pid;
@@ -18,16 +16,15 @@ use arinsal_term::{Atom, HeapReservation, Term, TermBuilder, atoms};
 /// `register/2`: `erts_register_name`; a failure is `BADARG | EXF_HAS_EXT_INFO` with the
 /// cause it left in `c_p->fvalue`.
 // Port of erts/emulator/beam/bif.c (register_2), OTP-29.1.1.
-pub(crate) extern "C" fn register_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn register_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
     let [name, id] = crate::bif_table::bif_args::<2>(reg);
-    let result = match erts_register_name(process, reg, name, id) {
-        Ok(()) => Ok(Term::atom(atoms::TRUE)),
-        Err(cause) => Err(badarg_ext(Term::atom(cause))),
-    };
-    bif_ret(c_p, i, result)
+    match erts_register_name(process, reg, name, id) {
+        Ok(()) => Term::atom(atoms::TRUE).word(),
+        Err(cause) => bif_badarg_with_cause(c_p, Term::atom(cause)),
+    }
 }
 
 /// `erts_register_name(c_p, name, id)`: `Err(fvalue)` is `am_none`, `am_registered_name` or
@@ -127,16 +124,15 @@ fn trace_register(process: &Process, pid: Pid, event: &str, name: Atom) {
 
 /// `unregister/1`.
 // Port of erts/emulator/beam/bif.c (unregister_1), OTP-29.1.1.
-pub(crate) extern "C" fn unregister_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn unregister_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
     let [name] = crate::bif_table::bif_args::<1>(reg);
-    let result = match name.as_atom() {
-        Some(name) if erts_unregister_name(process, name) => Ok(Term::atom(atoms::TRUE)),
-        _ => Err(badarg()),
-    };
-    bif_ret(c_p, i, result)
+    match name.as_atom() {
+        Some(name) if erts_unregister_name(process, name) => Term::atom(atoms::TRUE).word(),
+        _ => bif_badarg(c_p),
+    }
 }
 
 /// `erts_unregister_name(c_p, ..., name)`: whether the name was registered.
@@ -197,38 +193,29 @@ pub(crate) fn erts_whereis_name_to_id(process: &Process, name: Atom) -> Term {
 
 /// `registered/0`.
 // Port of erts/emulator/beam/register.c (registered_0), OTP-29.1.1.
-pub(crate) extern "C" fn registered_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn registered_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let result = registered(process);
-    bif_ret(c_p, i, result)
+    registered(process).word()
 }
 
 /// The count under the read lock, `HAlloc(need)`, then `registered_foreach` conses every name
 /// before the lock is released.
 // Port of erts/emulator/beam/register.c (registered_0, registered_foreach), OTP-29.1.1.
-fn registered(process: &mut Process) -> Result<Term, VmError> {
+fn registered(process: &mut Process) -> Term {
     let rt = process.runtime;
     let registry = rt.reg.read();
     let need = registry.registered_count() * 2;
     if need == 0 {
-        return Ok(Term::NIL);
+        return Term::NIL;
     }
-    let system_limit = || {
-        VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-            atoms::SYSTEM_LIMIT,
-        )))
-    };
     let mut heap = crate::ProcessHeapHandle(&mut process.heap);
     let mut block = HeapReservation::new(&mut heap, need);
     let mut builder = TermBuilder::new(&mut block);
     let mut res = Term::NIL;
-    registry
-        .try_for_each_registered_atom(|name| {
-            res = builder.cons(Term::atom(name), res);
-            Ok::<_, arinsal_term::TermError>(())
-        })
-        .map_err(|_| system_limit())?;
-    Ok(res)
+    registry.for_each_registered_atom(|name| {
+        res = builder.cons(Term::atom(name), res);
+    });
+    res
 }

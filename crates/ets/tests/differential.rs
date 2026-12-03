@@ -3,7 +3,6 @@ use arinsal_drv as _;
 use arinsal_etf::OwnedTerm;
 use arinsal_ets::match_spec::{MatchContext, MatchDialect, MatchProgram, match_spec_test};
 use arinsal_term::{Term, TermBuilder, VecHeap, from_owned, global_atoms, to_owned};
-use arinsal_term_test_symbols as _;
 use similar_asserts::assert_eq;
 
 fn atom(name: &str) -> OwnedTerm {
@@ -30,7 +29,7 @@ fn reference() -> Option<&'static RefErl> {
 
 #[cfg(not(miri))]
 fn reference() -> Option<&'static RefErl> {
-    arinsal_difftest::start_nif_test_scheduler();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let erl = match RefErl::shared() {
         Ok(erl) => erl,
         Err(error) => {
@@ -47,7 +46,7 @@ fn reference() -> Option<&'static RefErl> {
 
 #[test]
 fn match_context_supplies_self() {
-    arinsal_difftest::start_nif_test_scheduler();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     struct Context;
     impl MatchContext for Context {
         fn self_pid(&self) -> Option<Term> {
@@ -422,7 +421,7 @@ fn randomized_guard_expressions_against_otp_29() {
 
 #[test]
 fn trace_operations_are_validated_and_dispatched() {
-    arinsal_difftest::start_nif_test_scheduler();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     struct Tracer(std::sync::Mutex<Vec<String>>);
     impl MatchContext for Tracer {
         fn trace_operation(

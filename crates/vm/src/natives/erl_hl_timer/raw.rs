@@ -18,7 +18,11 @@ pub(super) fn with_timeout_tuple(reference: Term, message: Term, f: impl FnOnce(
 /// `{Tag, Tref, Result}`, built off any process heap (`write_ref_thing` + the tuple), as the
 /// answering scheduler has no `c_p`.
 // Port of erts/emulator/beam/erl_hl_timer.c (send_sync_info, send_async_info), OTP-29.1.1.
-pub(super) fn ref_tuple_message(tag: Option<Term>, refn: [u32; 3], result: Term) -> Message {
+pub(super) fn ref_tuple_message(
+    tag: Option<Term>,
+    refn: [u32; 3],
+    result: Term,
+) -> crate::process::MessageNode {
     let mut heap = arinsal_term::VecHeap::new();
     let reference = Term::local_ref(&mut heap, refn);
     let tuple = match tag {

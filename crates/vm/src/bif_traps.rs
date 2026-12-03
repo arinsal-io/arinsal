@@ -2,7 +2,7 @@
 // Port of erts/emulator/beam/bif.c (erts_init_trap_export and ERTS_BIF_YIELD), OTP-29.1.1.
 
 use super::*;
-use arinsal_term::{ExportEntry, MagicBin, TermError, global_atoms};
+use arinsal_term::{ExportEntry, global_atoms};
 use std::sync::OnceLock;
 
 /// The data of a trap context's magic binary: the C context struct (`ErtsAppendContext`,
@@ -38,13 +38,6 @@ impl<T> std::ops::DerefMut for TrapContext<T> {
         &mut self.0
     }
 }
-
-// One named destructor per trap context, as each erts trap passes its own to
-// erts_create_magic_binary (bif.c, erl_bif_binary.c, external.c, erl_map.c, ...).
-arinsal_term::magic_payload!(
-    TrapContext<crate::dist::DsigSendContext> => dsig_send_context_destructor,
-
-);
 
 static DSEND_CONTINUE_EXPORT: OnceLock<ExportEntry> = OnceLock::new();
 
@@ -106,34 +99,6 @@ pub(crate) fn dsend_continue_export() -> &'static ExportEntry {
         .get()
         .expect("dsend_continue_trap_export initialized by erl_init")
 }
-// sizeof(ErtsDSigSendContext) (dist.h), measured with a C probe against the configured OTP-29.1.1
-// aarch64-apple-darwin tree: the magic binary payload of a parked send.
-const ERTS_DSIG_SEND_CONTEXT_SIZE: usize = 536;
-
-// Port of erts/emulator/beam/erl_iolist.c (ErtsL2BState, IOListSizeState,
-// ErtsIOList2VecState).
-
-fn magic_binary_state<T: arinsal_term::MagicPayload>(
-    payload: T,
-    c_payload_size: usize,
-) -> MagicBin {
-    MagicBin::with_erts_payload_size_and_refn(
-        payload,
-        c_payload_size,
-        arinsal_sched::unique::next_ref_words(),
-    )
-}
-
-/// Build the continuation argument that owns an erts magic binary.
-fn trap_state_term(process: &mut Process, state: &MagicBin) -> Option<Term> {
-    if state.orig_size() == 0 {
-        return None;
-    }
-    // Port of erts/emulator/beam/erl_bif_lists.c (append_create_trap_state): the magic reference
-    // thing is a live continuation argument, so its off-heap owner charges orig_size to vheap.
-    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    Some(arinsal_term::TermBuilder::new(&mut heap).magic_ref(MagicBin::clone(state)))
-}
 
 /// `beam_bif_export_trap`. `BIF_TRAP` points `c_p->i` here; it is not a BEAM function, so a
 /// backtrace names it "unknown function".
@@ -143,75 +108,11 @@ pub(crate) fn bif_export_trap_pc() -> usize {
     crate::beam_jit_main::beam_bif_export_trap()
 }
 
-/// The export a pending `BIF_TRAP*` calls next. ERTS_BIF_PREP_TRAP leaves exactly this state:
-/// `c_p->i = beam_bif_export_trap` and `c_p->current = &Trap->info.mfa`, the arguments in
-/// `reg[0..n]`; `beam_bif_export_trap` reads the export back from `c_p->current`.
-// Port of erts/emulator/beam/bif.h:316-326 (ERTS_BIF_PREP_TRAP under BEAMASM) and
-// jit/arm/beam_asm_global.cpp (emit_bif_export_trap: `ErtsContainerStruct(c_p->current,
-// Export, info.mfa)`), OTP-29.1.1.
-pub(crate) fn pending_export_trap(process: &Process) -> Option<&'static ExportEntry> {
-    let current = process.heap.abi.current as usize;
-    (process.heap.abi.i as usize == bif_export_trap_pc() && current != 0).then(|| {
-        crate::raw::jit_ffi::export_entry(current - arinsal_term::EXPORT_MFA_OFFSET as usize)
-    })
-}
-
-/// The pending `BIF_TRAP*` to an export as the call the scheduler makes next: the export of
-/// `c_p->current` and its arguments in the X registers, as `beam_bif_export_trap` dispatches it.
-// Port of erts/emulator/beam/bif.h:316-326 (BIF_TRAP*) and jit/arm/beam_asm_global.cpp
-// (emit_bif_export_trap), OTP-29.1.1.
-#[cfg(test)]
-pub(crate) fn take_export_trap(process: &mut Process, reg: &[Term]) -> Option<crate::ExportTrap> {
-    let export = pending_export_trap(process)?;
-    // The process leaves `beam_bif_export_trap` for the export call.
-    process.heap.abi.i = std::ptr::null();
-    let args = reg[..export.arity() as usize].to_vec();
-    Some(crate::ExportTrap::new(export, args))
-}
-
 /// `ERTS_VBUMP_ALL_REDS`: the rest of the slice is given up without being the process's own
 /// work. The scheduler leaves the process at the next reduction check, and `virtual_reds`
 /// keeps the given-up amount out of the process's reduction count.
 pub(crate) fn vbump_all_reds(process: &mut Process) {
-    if process.heap.abi.fcalls > 0 {
-        process.add_sched_virtual_reds(process.heap.abi.fcalls as u32);
-    }
-    process.heap.abi.fcalls = 0;
-}
-
-/// `erts_dsend_export_trap_context`: the magic binary of a parked distributed send, as the
-/// `BIF_TRAP1` argument of `dsend_continue_trap/1`. The context keeps the return term, so
-/// garbage collection is disabled while the send is parked (`erts_set_gc_state(c_p, 0)`).
-// Port of erts/emulator/beam/bif.c (erts_dsend_export_trap_context, ERTS_BIF_PREP_TRAP1 of
-// dsend_continue_trap_export), OTP-29.1.1.
-pub(crate) fn dsend_export_trap(
-    process: &mut Process,
-    mut ctx: crate::dist::DsigSendContext,
-    return_term: Term,
-) -> Result<crate::ExportTrap, TermError> {
-    ctx.set_return_term(return_term);
-    let state = magic_binary_state(TrapContext::new(ctx), ERTS_DSIG_SEND_CONTEXT_SIZE);
-    let state_term = trap_state_term(process, &state).ok_or(TermError::SystemLimit)?;
-    let mut trap = crate::ExportTrap::new(dsend_continue_export(), vec![state_term]);
-    trap.gc_disabled = true;
-    Ok(trap)
-}
-
-/// A process that exits while parked in `dsend_continue_trap/1` finishes its fragmented send
-/// first (`F_FRAGMENTED_SEND`: `pectxt.dist_state = p->arg_reg[0]`).
-// Port of erts/emulator/beam/erl_process.c:14525-14532 (erts_continue_exit_process), OTP-29.1.1.
-pub(crate) fn finish_parked_dsend(process: &mut Process, sender: arinsal_sched::Pid) {
-    if !pending_export_trap(process)
-        .is_some_and(|export| std::ptr::eq(export, dsend_continue_export()))
-    {
-        return;
-    }
-    // arg_reg[0] is the argument of dsend_continue_trap_export.
-    let context = process.arg_reg()[0];
-    let _ = context.with_magic_payload_mut::<TrapContext<crate::dist::DsigSendContext>, _>(|ctx| {
-        let ctx = &mut ctx.0;
-        crate::dist::dsend_exit(process, ctx, sender);
-    });
+    crate::natives::raw::erts_vbump_all_reds(std::ptr::from_mut(process));
 }
 
 #[cfg(test)]
@@ -248,19 +149,17 @@ mod export_trap_tests {
         reg.fill(Term::NIL);
         process.copy_in_registers(&mut reg);
 
-        let Some(resumed) = take_export_trap(&mut process, &reg) else {
-            panic!("the export trap resumes as an export call");
-        };
+        similar_asserts::assert_eq!(process.heap.abi.i as usize, bif_export_trap_pc());
         similar_asserts::assert_eq!(
-            global_atoms().text(resumed.entry.module()).unwrap(),
-            "erts_internal"
+            process.heap.abi.current,
+            std::ptr::from_ref(&trap.entry.info.mfa).cast()
         );
+        similar_asserts::assert_eq!(process.heap.abi.exc.freason, arinsal_term::exc::TRAP);
         similar_asserts::assert_eq!(
-            arinsal_term::to_owned(resumed.args[0]).unwrap(),
+            arinsal_term::to_owned(reg[0]).unwrap(),
             OwnedTerm::Tuple(vec![OwnedTerm::Int(7), OwnedTerm::Int(8)])
         );
-        similar_asserts::assert_eq!(resumed.args[1], false_atom);
-        similar_asserts::assert_eq!(resumed.args[2], true_atom);
-        assert!(pending_export_trap(&process).is_none());
+        similar_asserts::assert_eq!(reg[1], false_atom);
+        similar_asserts::assert_eq!(reg[2], true_atom);
     }
 }

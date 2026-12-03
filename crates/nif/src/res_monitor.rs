@@ -2,7 +2,7 @@
 
 use crate::ErlNifEnv;
 use crate::resources::{self, Resource};
-use arinsal_sched::monitor_link::{
+use arinsal_term::monitor_link::{
     InlineReference, MonLnkTree, Monitor, MonitorInfo, MonitorRef, MonitorReference, OriginMonitor,
 };
 use arinsal_term::{MagicBin, Term, atoms};

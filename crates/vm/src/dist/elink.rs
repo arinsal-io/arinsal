@@ -5,7 +5,7 @@
 //! (erts_proc_sig_send_dist_*, reply_dist_unlink_ack, erts_proc_sig_send_link_exit_noconnection),
 //! erl_process.c (erts_proc_exit_handle_link) and bif.c (link_opt, unlink_1), OTP-29.1.1.
 
-use super::{CtlHeap, badarg, local_pid_term};
+use super::{CtlHeap, DsigSend, badarg, dsig_send_ctl, local_pid_term};
 use crate::Process;
 use crate::monitor_link::{Link, node_type};
 use crate::node_tables;
@@ -484,7 +484,12 @@ pub(super) fn link_external(
             // erts_dsig_send_link: {DOP_LINK, Local, Remote}.
             let mut ctl = CtlHeap::new();
             let control = ctl.control(1, &[local_pid_term(me), target])?;
-            super::queue_outgoing_on(process, ctx, dep, connection_id, control, None)?;
+            if dsig_send_ctl(process, ctx, dep, connection_id, control)? == DsigSend::Yield {
+                return Ok(crate::natives::bif::erts_bif_prep_yield_return(
+                    process,
+                    Term::atom(arinsal_term::atoms::TRUE),
+                ));
+            }
         }
         super::DsigPrepare::WouldSuspend => unreachable!("link allows suspension"),
     }
@@ -562,7 +567,12 @@ pub(super) fn unlink_external(
             target,
         ];
         let control = ctl.control(35, &fields)?;
-        super::queue_outgoing_on(process, ctx, dep, cur_id, control, None)?;
+        if dsig_send_ctl(process, ctx, dep, cur_id, control)? == DsigSend::Yield {
+            return Ok(crate::natives::bif::erts_bif_prep_yield_return(
+                process,
+                Term::atom(arinsal_term::atoms::TRUE),
+            ));
+        }
     }
     Ok(Term::atom(arinsal_term::atoms::TRUE))
 }

@@ -1,7 +1,5 @@
 //! VM-independent ETS storage. The VM owns access checks and process lifecycle.
 // Port of erts/emulator/beam/erl_db.c, OTP-29.1.1.
-#[cfg(test)]
-use arinsal_term_test_symbols as _;
 
 /// The counters of an `ets:info` snapshot: `ERTS_DB_TABLE_NITEMS_COUNTER_ID` and the memory of
 /// the table in words (`ERTS_DB_TABLE_MEM_COUNTER_ID` includes rows and table-owned miscellaneous
@@ -20,6 +18,16 @@ pub const NITEMS_COUNTER_ID: usize = 0;
 pub const MEM_COUNTER_ID: usize = 1;
 /// Machine words in one `DbFixation` allocation on the supported 64-bit targets.
 const FIXATION_SIZE_WORDS: isize = 9;
+
+// Port of erts/emulator/beam/erl_db.c (erts_ets_misc_mem_size), OTP-29.1.1.
+static ETS_MISC_MEM_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+/// Bytes tracked for ETS allocations served by allocators other than `ets_alloc`.
+// Port of erts/emulator/beam/erl_db.c (erts_get_ets_misc_mem_size), OTP-29.1.1.
+pub fn erts_get_ets_misc_mem_size() -> usize {
+    std::sync::atomic::fence(AtomicOrdering::SeqCst);
+    ETS_MISC_MEM_SIZE.load(AtomicOrdering::Relaxed)
+}
 
 // Port of erts/emulator/beam/erl_db_util.h (DB_LOCK_FREE, META_DB_LOCK_FREE), OTP-29.1.1.
 #[inline(always)]
@@ -55,9 +63,11 @@ pub use tree_select::{
 };
 
 use arinsal_arith::{ArithError, big};
+use arinsal_erts_process::{ErtsSchedulerData, erl_time_sup};
 use arinsal_term::{
     Atom, HeapAlloc, HeapReservation, Identity, MagicBin, Term, TermBuilder, TermError, TermKind,
-    VecHeap, binary_owner, cmp, copy_term, exact_eq, global_atoms, term_sequence,
+    VecHeap, binary_owner, cmp, cons_at, copy_term, exact_eq, global_atoms, neg_bignum_prefix_at,
+    pos_bignum_prefix_at, term_sequence, tuple2_at, tuple3_at,
 };
 use raw::update_counter_record;
 use std::collections::HashMap;
@@ -1883,9 +1893,15 @@ pub struct Table {
 }
 
 struct FixationState {
-    system_time: Option<PlainDbTerm>,
-    monotonic_time: Option<PlainDbTerm>,
+    time: FixationTime,
     fixing_procs: raw::FixingProcs,
+}
+
+// Port of erts/emulator/beam/erl_db_util.h (DbTableCommon.time), OTP-29.1.1.
+#[repr(C)]
+struct FixationTime {
+    monotonic: i64,
+    offset: i64,
 }
 
 /// The remaining objects of a trapping `ets:insert/2` list insert, shared with the process
@@ -2001,8 +2017,10 @@ impl Table {
             storage,
             fixed: std::sync::atomic::AtomicUsize::new(0),
             fixlock: raw::FixationLock::new(FixationState {
-                system_time: None,
-                monotonic_time: None,
+                time: FixationTime {
+                    monotonic: 0,
+                    offset: 0,
+                },
                 fixing_procs: raw::FixingProcs::new(),
             }),
             _heir_data: heir_data,
@@ -2257,35 +2275,56 @@ impl Table {
             "decentralized_counters" => Ok(bool_term(self.options.decentralized_counters)),
             "compressed" => Ok(bool_term(self.options.compressed)),
             "fixed" => Ok(bool_term(self.is_fixed())),
-            "safe_fixed" => self.fixation_info(false, dst),
-            "safe_fixed_monotonic_time" => self.fixation_info(true, dst),
+            "safe_fixed" => Ok(self.fixation_info(false, dst)),
+            "safe_fixed_monotonic_time" => Ok(self.fixation_info(true, dst)),
             "stats" => self.stats_term(dst),
             "data" => Err(EtsError::Unsupported("ets:info data print side effect")),
             _ => Err(EtsError::BadArg),
         }
     }
 
-    fn fixation_info<H: HeapAlloc>(&self, monotonic: bool, dst: &mut H) -> Result<Term, EtsError> {
-        // Port of erts/emulator/beam/erl_db.c (safe_fixed info), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_db.c (table_info, fixing_procs_info_op), OTP-29.1.1.
+    fn fixation_info<H: HeapAlloc>(&self, monotonic: bool, dst: &mut H) -> Term {
         let state = self.fixlock.lock();
-        if state.fixing_procs.is_empty() {
-            return Ok(Term::atom(arinsal_term::atoms::FALSE));
+        if !self.is_fixed() {
+            return Term::atom(arinsal_term::atoms::FALSE);
         }
-        let time = if monotonic {
-            state.monotonic_time.as_ref()
+        let mut processes = Term::NIL;
+        state.fixing_procs.foreach(|pid, count| {
+            let hp = dst.alloc_halloc_with_extra(5, 100);
+            let entry = tuple2_at(hp, pid, Term::make_small(count as i64));
+            processes = cons_at(hp.wrapping_add(3), entry, processes);
+        });
+
+        let (hp, time) = if monotonic {
+            let time = state.time.monotonic + erl_time_sup::MONOTONIC_TIME_START_EXTERNAL;
+            if let Some(small) = Term::small(time) {
+                (dst.alloc_halloc(3), small)
+            } else {
+                let hp = dst.alloc_halloc(5);
+                let digits = [time.unsigned_abs()];
+                let big = if time < 0 {
+                    neg_bignum_prefix_at(hp, 1, digits)
+                } else {
+                    pos_bignum_prefix_at(hp, 1, digits)
+                };
+                (hp.wrapping_add(2), big)
+            }
         } else {
-            state.system_time.as_ref()
-        }
-        .ok_or(EtsError::BadArg)?
-        .copy_out(dst)?;
-        let mut processes = Vec::new();
-        for (pid, count) in state.fixing_procs.snapshot() {
-            let pid = copy_term(pid, dst)?;
-            let count = TermBuilder::new(dst).int_from_i128(count as i128);
-            processes.push(TermBuilder::new(dst).tuple(&[pid, count])?);
-        }
-        let processes = TermBuilder::new(dst).list_from_iter(processes)?;
-        Ok(TermBuilder::new(dst).tuple(&[time, processes])?)
+            // Port of erts/emulator/beam/erl_time_sup.c (make_timestamp_value), OTP-29.1.1.
+            let micros = (state.time.monotonic + state.time.offset) / 1_000;
+            let seconds = micros / 1_000_000;
+            let mega = micros / 1_000_000_000_000;
+            let hp = dst.alloc_halloc(7);
+            let timestamp = tuple3_at(
+                hp,
+                Term::make_small(mega),
+                Term::make_small(seconds - mega * 1_000_000),
+                Term::make_small(micros - seconds * 1_000_000),
+            );
+            (hp.wrapping_add(4), timestamp)
+        };
+        tuple2_at(hp, time, processes)
     }
 
     /// Return the `ets:info/1` property list in OTP key order.
@@ -3768,22 +3807,23 @@ impl Table {
 
     /// Fix one process node under the table read lock. Returns whether it added a process node.
     // Port of erts/emulator/beam/erl_db.c (`fix_table_locked`), OTP-29.1.1.
-    pub fn fix_table_for_at(
+    pub fn fix_table_locked(
         &self,
         pid: Term,
-        system_time: Term,
-        monotonic_time: Term,
+        esdp: &ErtsSchedulerData,
         process: &mut raw::ProcessFixations,
     ) -> Result<bool, EtsError> {
         if !matches!(pid.identity(), Some(Identity::Pid { .. })) {
             return Err(EtsError::BadArg);
         }
         let mut state = self.fixlock.lock();
-        if state.fixing_procs.is_empty() {
-            state.system_time = Some(StoredTerm::copy(system_time)?);
-            state.monotonic_time = Some(StoredTerm::copy(monotonic_time)?);
-        }
         self.fixed.fetch_add(1, AtomicOrdering::AcqRel);
+        if state.fixing_procs.is_empty() {
+            state.time.monotonic = erl_time_sup::erts_get_monotonic_time(esdp) as i64;
+            state.time.offset = erl_time_sup::time_offset_raw_nanos()
+                .expect("the ETS fixation clock has a time offset")
+                as i64;
+        }
         let node = state.fixing_procs.fix(pid, self.btid);
         if node.is_some() {
             self.counters().add(MEM_COUNTER_ID, FIXATION_SIZE_WORDS);
@@ -3795,22 +3835,13 @@ impl Table {
         Ok(node.is_some())
     }
 
-    /// Fix or unfix one process node while its table and PSD locks are held.
-    // Port of erts/emulator/beam/erl_db.c (`fix_table_locked`, `unfix_table_locked`),
-    // OTP-29.1.1.
-    pub fn safe_fixtable_for_at(
+    /// Unfix one process node while its table write lock and PSD lock are held.
+    // Port of erts/emulator/beam/erl_db.c (unfix_table_locked), OTP-29.1.1.
+    pub fn unfix_table_write_locked(
         &mut self,
         pid: Term,
-        fixed: bool,
-        system_time: Term,
-        monotonic_time: Term,
         process: &mut raw::ProcessFixations,
     ) -> Result<(), EtsError> {
-        if fixed {
-            return self
-                .fix_table_for_at(pid, system_time, monotonic_time, process)
-                .map(|_| ());
-        }
         if self.release_fixation(pid, process)?
             && let Storage::Hash(storage) = &mut self.storage
         {
@@ -3900,10 +3931,6 @@ impl Table {
         }
         let mut state = self.fixlock.lock();
         let node = state.fixing_procs.unfix(pid, &self.fixed);
-        if node.is_some() && state.fixing_procs.is_empty() {
-            state.system_time = None;
-            state.monotonic_time = None;
-        }
         drop(state);
         if let Some(node) = node {
             process.unfix(node);
@@ -3924,8 +3951,6 @@ impl Table {
             count += 1;
         });
         debug_assert_eq!(self.fixed.load(AtomicOrdering::Relaxed), 0);
-        state.system_time = None;
-        state.monotonic_time = None;
         count
     }
 
@@ -3941,10 +3966,6 @@ impl Table {
     fn release_exit_fixation(&mut self, address: usize) -> usize {
         let mut state = self.fixlock.lock();
         state.fixing_procs.cleanup_exit(address, &self.fixed);
-        if state.fixing_procs.is_empty() {
-            state.system_time = None;
-            state.monotonic_time = None;
-        }
         drop(state);
         if !self.is_fixed()
             && let Storage::Hash(storage) = &mut self.storage
@@ -4633,7 +4654,7 @@ mod stored_size_tests {
     /// stored tuple. A zero size under-reserves the destination heap and the copy overruns it.
     #[test]
     fn compressed_object_copy_out_reserves_stored_size() {
-        let _registration = arinsal_difftest::register_ets_test_thread();
+        let _registration = arinsal_vm::nif_test_support::register_ets_test_thread();
         let mut source = VecHeap::new();
         let object = TermBuilder::new(&mut source)
             .tuple(&[
@@ -4652,7 +4673,7 @@ mod stored_size_tests {
     /// the replacement has been fully copied, as `db_finalize_resize` does.
     #[test]
     fn overwrite_from_input_reads_its_own_block() {
-        let _registration = arinsal_difftest::register_ets_test_thread();
+        let _registration = arinsal_vm::nif_test_support::register_ets_test_thread();
         let mut source = VecHeap::new();
         let list = {
             let mut builder = TermBuilder::new(&mut source);
@@ -4677,7 +4698,7 @@ mod stored_size_tests {
     /// including those whose owners it links into the destination (reference-counted binaries).
     #[test]
     fn shallow_copy_out_matches_structural_copy() {
-        let _registration = arinsal_difftest::register_ets_test_thread();
+        let _registration = arinsal_vm::nif_test_support::register_ets_test_thread();
         use arinsal_term::{ExportEntry, FunEntry};
         let module = global_atoms().intern("erlang").unwrap();
         let function = global_atoms().intern("length").unwrap();
@@ -4770,7 +4791,7 @@ mod stored_size_tests {
     fn dbterm_layout_matches_erts_word_sizes() {
         use std::mem::size_of;
         use std::sync::mpsc::{Sender, channel};
-        let _registration = arinsal_difftest::register_ets_test_thread();
+        let _registration = arinsal_vm::nif_test_support::register_ets_test_thread();
         similar_asserts::assert_eq!(size_of::<StoredTerm>(), 16);
         similar_asserts::assert_eq!(size_of::<HashPrefix>(), 16);
         similar_asserts::assert_eq!(size_of::<TreePrefix>(), 24);

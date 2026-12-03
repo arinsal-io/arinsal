@@ -1214,7 +1214,7 @@ mod tests {
 
     #[test]
     fn split_empty_base_uses_tree_shape_not_item_count() {
-        let _registration = arinsal_difftest::register_ets_test_thread();
+        let _registration = arinsal_vm::nif_test_support::register_ets_test_thread();
         let tree = CATree::new(1, false, false);
         let key = Term::small(0).unwrap();
         tree.adjust_contention(key, 30_000);
@@ -1224,7 +1224,7 @@ mod tests {
 
     #[test]
     fn contention_splits_and_quiet_writes_join_base_trees() {
-        let _registration = arinsal_difftest::register_ets_test_thread();
+        let _registration = arinsal_vm::nif_test_support::register_ets_test_thread();
         let tree = CATree::new(1, false, false);
         let mut heap = arinsal_term::VecHeap::new();
         for value in 0..3000 {

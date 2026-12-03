@@ -4,9 +4,9 @@
 //! reference and ordinary unique-integer BIFs reach their counters through
 //! `erts_proc_sched_data(c_p)`.
 
+use crate::Process;
 use crate::bif_table::bif_args;
-use crate::natives::bif::{badarg, bif_ret};
-use crate::{Process, VmError};
+use crate::natives::bif::bif_badarg;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, atoms};
@@ -14,7 +14,7 @@ use arinsal_term::{Term, TermBuilder, atoms};
 /// `erlang:make_ref/0`.
 // Port of erts/emulator/beam/erl_bif_unique.c:822 (make_ref_0) and
 // erl_bif_unique.h (erts_sched_make_ref_in_buffer), OTP-29.1.1.
-pub(crate) extern "C" fn make_ref_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn make_ref_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
@@ -24,10 +24,10 @@ pub(crate) extern "C" fn make_ref_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: 
             .erts_proc_sched_data(|esdp| esdp.erts_sched_make_ref_in_array())
             .expect("make_ref_0 runs on a scheduler")
     });
-    bif_ret(c_p, i, Ok(result))
+    result.word()
 }
 
-fn option_flags(options: Term) -> Result<(bool, bool), VmError> {
+fn option_flags(options: Term) -> Option<(bool, bool)> {
     // Port of erts/emulator/beam/erl_bif_unique.c (unique_integer_1), OTP-29.1.1: the option
     // list is walked comparing each element with `am_monotonic` and `am_positive`.
     const MONOTONIC: Term = Term::atom(atoms::MONOTONIC);
@@ -40,14 +40,11 @@ fn option_flags(options: Term) -> Result<(bool, bool), VmError> {
         match option {
             MONOTONIC => monotonic = true,
             POSITIVE => positive = true,
-            _ => return Err(badarg()),
+            _ => return None,
         }
         modlist = next;
     }
-    if modlist != Term::NIL {
-        return Err(badarg());
-    }
-    Ok((positive, monotonic))
+    (modlist == Term::NIL).then_some((positive, monotonic))
 }
 
 // Port of erts/emulator/beam/erl_bif_unique.c (unique_integer_bif), OTP-29.1.1.
@@ -71,25 +68,25 @@ fn unique_monotonic_integer_bif(process: &mut Process, positive: bool) -> Term {
 
 /// `erlang:unique_integer/0`.
 // Port of erts/emulator/beam/erl_bif_unique.c (unique_integer_0), OTP-29.1.1.
-pub(crate) extern "C" fn unique_integer_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn unique_integer_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    bif_ret(c_p, i, Ok(unique_integer_bif(process, false)))
+    unique_integer_bif(process, false).word()
 }
 
 /// `erlang:unique_integer/1`.
 // Port of erts/emulator/beam/erl_bif_unique.c (unique_integer_1), OTP-29.1.1.
-pub(crate) extern "C" fn unique_integer_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn unique_integer_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let result = option_flags(bif_args::<1>(reg)[0]).map(|(positive, monotonic)| {
-        if monotonic {
-            unique_monotonic_integer_bif(process, positive)
-        } else {
-            unique_integer_bif(process, positive)
-        }
-    });
-    bif_ret(c_p, i, result)
+    let Some((positive, monotonic)) = option_flags(bif_args::<1>(reg)[0]) else {
+        return bif_badarg(c_p);
+    };
+    if monotonic {
+        unique_monotonic_integer_bif(process, positive).word()
+    } else {
+        unique_integer_bif(process, positive).word()
+    }
 }

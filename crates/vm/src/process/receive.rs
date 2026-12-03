@@ -31,11 +31,11 @@ impl Process {
         &mut self,
         next: SaveField,
         from: Term,
-        message: Message,
+        mut node: MessageNode,
         priority: bool,
         traced: bool,
     ) {
-        let node = arinsal_sched::plain_message_node(from, message);
+        node.set_from(from);
         self.convert_prepared_signal(next, node, priority, traced);
         Self::erts_proc_notify_new_message(&self.heap.abi.state);
     }
@@ -63,7 +63,7 @@ impl Process {
     // OTP-29.1.1.
     pub(crate) fn erts_change_message_queue_management(
         &mut self,
-        c_p: &arinsal_sched::Process<Self>,
+        c_p: &crate::erl_process::Process<Self>,
         new_state: Term,
     ) -> Result<Term, VmError> {
         let old = self.message_queue_data().to_term();
@@ -98,7 +98,7 @@ impl Process {
                         .fetch_and(!psflg::OFF_HEAP_MSGQ, Ordering::Relaxed);
                 }
             }
-            _ => return Err(crate::natives::sys::badarg()),
+            _ => return Ok(Term::NON_VALUE),
         }
         Ok(old)
     }

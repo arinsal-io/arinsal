@@ -13,6 +13,19 @@ use arinsal_term::message::{
 use std::mem::{offset_of, size_of};
 use std::ptr::{self, NonNull};
 
+// Port of erts/emulator/beam/dist.c (erts_dist_pend_spawn_exit_parent_wait), OTP-29.1.1.
+pub(super) fn swap_spawn_waiter(
+    target: crate::proc_create::ProcessMonitorRef<'_>,
+    waiter: Option<arinsal_sched::SuspendedProcess<crate::Process>>,
+) -> Option<arinsal_sched::ProcRef<crate::Process>> {
+    let waiter = waiter.map_or(ptr::null_mut(), |waiter| waiter.into_process().into_raw());
+    // SAFETY: The caller holds the connection lock or owns the detached pending-spawn
+    // half. Any non-null pointer is a reference transferred from a suspended VM process.
+    let old = unsafe { target.swap_waiter(waiter) };
+    // SAFETY: The swap takes ownership of the reference in the monitor.
+    (!old.is_null()).then(|| unsafe { arinsal_sched::ProcRef::from_raw(old) })
+}
+
 /// `ErlHeapFragment.mem[0]` precedes the intrusive links in the C struct. On completion the
 /// control tuple again uses the entire word area, including these links.
 #[repr(C)]

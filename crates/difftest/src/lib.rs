@@ -7,11 +7,7 @@ use arinsal_term_test_symbols as _;
 
 mod codec;
 pub mod gens;
-mod nif;
-pub use nif::{
-    register_ets_test_thread, start_nif_test_scheduler, start_test_allocators,
-    wait_for_nif_test_aux_work,
-};
+pub use arinsal_alloc::typed::start_test_allocators;
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod raw;

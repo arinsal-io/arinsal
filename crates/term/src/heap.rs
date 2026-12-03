@@ -2281,17 +2281,24 @@ impl ProcessHeap {
     pub fn dirty_shadow_view(&self) -> Self {
         let mut shadow = Self::empty_dirty_shadow();
         shadow.abi.self_pid = self.abi.self_pid;
-        shadow.abi.htop = self.abi.htop;
-        shadow.abi.stop = self.abi.stop;
-        shadow.abi.heap = self.abi.heap;
-        shadow.abi.hend = self.abi.hend;
-        shadow.abi.abandoned_heap = self.abi.abandoned_heap;
-        shadow.abi.heap_sz = self.abi.heap_sz;
-        shadow.abi.high_water = self.abi.high_water;
-        shadow.abi.old_heap = self.abi.old_heap;
-        shadow.abi.old_htop = self.abi.old_htop;
-        shadow.abi.old_hend = self.abi.old_hend;
+        shadow.cache_dirty_shadow(self);
         shadow
+    }
+
+    /// Refresh the shadow's heap state after its fragments have moved to the real process.
+    // Port of erts/emulator/beam/erl_nfunc_sched.h:249-273 (erts_cache_dirty_shadow_proc),
+    // OTP-29.1.1.
+    pub fn cache_dirty_shadow(&mut self, process: &Self) {
+        self.abi.htop = process.abi.htop;
+        self.abi.stop = process.abi.stop;
+        self.abi.heap = process.abi.heap;
+        self.abi.hend = process.abi.hend;
+        self.abi.abandoned_heap = process.abi.abandoned_heap;
+        self.abi.heap_sz = process.abi.heap_sz;
+        self.abi.high_water = process.abi.high_water;
+        self.abi.old_heap = process.abi.old_heap;
+        self.abi.old_htop = process.abi.old_htop;
+        self.abi.old_hend = process.abi.old_hend;
     }
 
     /// Names the allocator index of the scheduler thread that runs this process for callers
@@ -2857,7 +2864,7 @@ impl ProcessHeap {
 
     /// Flush the heap a dirty job built directly into this process's free heap window.
     // Port of erts/emulator/beam/erl_nfunc_sched.h (erts_flush_dirty_shadow_proc), OTP-29.1.1.
-    pub fn flush_dirty_shadow(&mut self, mut source: ProcessHeap) {
+    pub fn flush_dirty_shadow(&mut self, source: &mut ProcessHeap) {
         debug_assert!(source.abi.static_flags & ERTS_STC_FLG_SHADOW_PROC != 0);
         debug_assert_eq!(source.abi.stop, self.abi.stop);
         debug_assert_eq!(source.abi.heap, self.abi.heap);
@@ -2874,7 +2881,8 @@ impl ProcessHeap {
         self.abi.mbuf.prepend(source.abi.mbuf.take());
         self.abi.mbuf_sz += source.abi.mbuf_sz;
         source.abi.mbuf_sz = 0;
-        self.absorb_fragment_owners(&mut source);
+        self.absorb_fragment_owners(source);
+        source.bin_vheap = 0;
     }
 
     /// Words of message data held by a standalone message heap: the used part of its block

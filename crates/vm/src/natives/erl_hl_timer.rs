@@ -11,21 +11,13 @@
 
 pub(crate) mod raw;
 
+use crate::natives::bif::{badarg, badarg_ext};
 use crate::process::Message;
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::OwnedTerm;
 use arinsal_sched::Pid;
-use arinsal_term::{Term, atoms, to_owned};
-
-fn badarg() -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(atoms::BADARG)))
-}
-
-/// `BIF_ERROR(BIF_P, BADARG | EXF_HAS_EXT_INFO)` with `BIF_P->fvalue = cause`.
-fn badarg_cause(cause: &str) -> VmError {
-    crate::natives::bif::badarg_ext(crate::atom_cache::put(cause))
-}
+use arinsal_term::{Term, atoms, exc, to_owned};
 
 macro_rules! timer_bif {
     ($name:ident, $arity:literal, $body:expr) => {
@@ -56,7 +48,10 @@ timer_bif!(cancel_timer_1, 1, |p, a| access_bif_timer(
 ));
 // Port of erts/emulator/beam/erl_hl_timer.c (cancel_timer_2), OTP-29.1.1.
 timer_bif!(cancel_timer_2, 2, |p, a| {
-    let options = parse_bif_timer_options(a[1], true, true, false).ok_or_else(badarg)?;
+    let Some(options) = parse_bif_timer_options(a[1], true, true, false) else {
+        p.heap.abi.exc.freason = exc::EXC_BADARG;
+        return Ok(Term::NON_VALUE);
+    };
     access_bif_timer(p, a[0], true, options.asynchronous, options.info)
 });
 // Port of erts/emulator/beam/erl_hl_timer.c (read_timer_1), OTP-29.1.1.
@@ -65,7 +60,10 @@ timer_bif!(read_timer_1, 1, |p, a| access_bif_timer(
 ));
 // Port of erts/emulator/beam/erl_hl_timer.c (read_timer_2), OTP-29.1.1.
 timer_bif!(read_timer_2, 2, |p, a| {
-    let options = parse_bif_timer_options(a[1], true, false, false).ok_or_else(badarg)?;
+    let Some(options) = parse_bif_timer_options(a[1], true, false, false) else {
+        p.heap.abi.exc.freason = exc::EXC_BADARG;
+        return Ok(Term::NON_VALUE);
+    };
     access_bif_timer(p, a[0], false, options.asynchronous, true)
 });
 
@@ -121,23 +119,29 @@ fn bif_timer(process: &mut Process, args: &[Term], wrap: bool) -> Result<Term, V
     let (time, receiver, message) = (args[0], args[1], args[2]);
     let absolute = match args.get(3) {
         Some(options) => {
-            parse_bif_timer_options(*options, false, false, true)
-                .ok_or_else(|| badarg_cause("badopt"))?
-                .absolute
+            let Some(options) = parse_bif_timer_options(*options, false, false, true) else {
+                return Ok(badarg_ext(process, Term::atom(atoms::BADOPT)));
+            };
+            options.absolute
         }
         None => false,
     };
-    let time = time
+    let Some(time) = time
         .as_small()
         .or_else(|| crate::natives::raw::integer(time)?.to_i64())
-        .ok_or_else(|| badarg_cause("time"))?;
+    else {
+        return Ok(badarg_ext(process, crate::atom_cache::put("time")));
+    };
     arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
         let c_p = process.signal_probe().copied().ok_or_else(no_scheduler)?;
-        let deadline = arinsal_sched::erts_parse_bif_timer_timeout(esdp, time, absolute)
-            .ok_or_else(|| badarg_cause("time"))?;
+        let Some(deadline) = arinsal_sched::erts_parse_bif_timer_timeout(esdp, time, absolute)
+        else {
+            return Ok(badarg_ext(process, crate::atom_cache::put("time")));
+        };
         // setup_bif_timer: `is_not_internal_pid(rcvr) && is_not_atom(rcvr)`.
         if Pid::from_term(receiver).is_none() && receiver.as_atom().is_none() {
-            return Err(badarg());
+            process.heap.abi.exc.freason = exc::EXC_BADARG;
+            return Ok(Term::NON_VALUE);
         }
         // erts_sched_make_ref_in_buffer(esdp, hp): allocate, then advance esdp->ref.
         let mut ref_words = [0; 3];
@@ -181,7 +185,8 @@ fn access_bif_timer(
     let Some(refn) = tref.local_ref_numbers() else {
         // `is_not_ref(tref)` is badarg.
         if !matches!(to_owned(tref), Ok(OwnedTerm::Ref { .. })) {
-            return Err(badarg());
+            process.heap.abi.exc.freason = exc::EXC_BADARG;
+            return Ok(Term::NON_VALUE);
         }
         return no_timer_result(process, tref, cancel, asynchronous, info);
     };

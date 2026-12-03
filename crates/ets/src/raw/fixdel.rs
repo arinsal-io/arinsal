@@ -1,7 +1,10 @@
 //! Intrusive hash-table fixed-deletion records.
 //! Port of erts/emulator/beam/erl_db_hash.c, OTP-29.1.1.
 
-use std::ptr;
+use crate::flxctr::FlxCtr;
+use crate::{ETS_MISC_MEM_SIZE, MEM_COUNTER_ID};
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
+use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 /// One two-word `FixedDeletion` allocated from a hash table's fixed-deletion list.
@@ -9,6 +12,33 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 struct FixedDeletion {
     slot_flags: usize,
     next: *mut FixedDeletion,
+}
+
+const FIXDEL_SIZE_WORDS: isize = (size_of::<FixedDeletion>() / size_of::<usize>()) as isize;
+
+// Port of erts/emulator/beam/erl_db_hash.c (alloc_fixdel) and erl_db.h (erts_db_alloc), OTP-29.1.1.
+fn alloc_fixdel(counters: &FlxCtr, state: FixedDeletionState) -> NonNull<FixedDeletion> {
+    let bytes = size_of::<FixedDeletion>();
+    let record = erts_alloc_fnf(ErtsAlcType::DB_FIX_DEL, bytes)
+        .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::DB_FIX_DEL, bytes))
+        .cast::<FixedDeletion>();
+    counters.add(MEM_COUNTER_ID, FIXDEL_SIZE_WORDS);
+    ETS_MISC_MEM_SIZE.fetch_add(bytes, Ordering::Relaxed);
+    // SAFETY: this block has the alignment and size of FixedDeletion and has not been published.
+    unsafe {
+        record.as_ptr().write(FixedDeletion {
+            slot_flags: state.encode(),
+            next: ptr::null_mut(),
+        });
+    }
+    record
+}
+
+// Port of erts/emulator/beam/erl_db_hash.c (free_fixdel) and erl_db.h (erts_db_free), OTP-29.1.1.
+fn free_fixdel(counters: &FlxCtr, record: NonNull<FixedDeletion>) {
+    counters.add(MEM_COUNTER_ID, -FIXDEL_SIZE_WORDS);
+    erts_free(ErtsAlcType::DB_FIX_DEL, record.cast());
+    ETS_MISC_MEM_SIZE.fetch_sub(size_of::<FixedDeletion>(), Ordering::Relaxed);
 }
 
 /// The `slot`, `all`, and `trap` fields from erts' `FixedDeletion`.
@@ -47,8 +77,9 @@ pub(crate) struct FixedDeletions {
 }
 
 /// A detached `tb->fixdel` chain processed by `db_unfix_table_hash`.
-pub(crate) struct DetachedFixedDeletions {
+pub(crate) struct DetachedFixedDeletions<'a> {
     head: *mut FixedDeletion,
+    counters: &'a FlxCtr,
 }
 
 impl FixedDeletions {
@@ -68,28 +99,27 @@ impl FixedDeletions {
     // Port of erts/emulator/beam/erl_db_hash.c (`add_fixed_deletion`, `link_fixdel`), OTP-29.1.1.
     pub(crate) fn link(
         &self,
+        counters: &FlxCtr,
         state: FixedDeletionState,
         fixed_count: impl Fn() -> usize,
         fixated_by_me: usize,
     ) -> bool {
-        let record = Box::into_raw(Box::new(FixedDeletion {
-            slot_flags: state.encode(),
-            next: ptr::null_mut(),
-        }));
+        let record = alloc_fixdel(counters, state);
         let mut head = self.head.load(Ordering::Acquire);
         loop {
             if fixed_count() <= fixated_by_me {
-                // SAFETY: this record has not been published; the failed link owns it exclusively.
-                drop(unsafe { Box::from_raw(record) });
+                free_fixdel(counters, record);
                 return false;
             }
             // SAFETY: only this call owns `record` until its successful compare-exchange publishes
             // it, so changing its next edge cannot race with a reader.
-            unsafe { (*record).next = head };
-            match self
-                .head
-                .compare_exchange(head, record, Ordering::AcqRel, Ordering::Acquire)
-            {
+            unsafe { (*record.as_ptr()).next = head };
+            match self.head.compare_exchange(
+                head,
+                record.as_ptr(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
                 Ok(_) => return true,
                 Err(current) => head = current,
             }
@@ -117,15 +147,16 @@ impl FixedDeletions {
 
     /// Detach all records for `db_unfix_table_hash`.
     // Port of erts/emulator/beam/erl_db_hash.c (`db_unfix_table_hash`), OTP-29.1.1.
-    pub(crate) fn detach(&self) -> DetachedFixedDeletions {
+    pub(crate) fn detach<'a>(&self, counters: &'a FlxCtr) -> DetachedFixedDeletions<'a> {
         DetachedFixedDeletions {
             head: self.head.swap(ptr::null_mut(), Ordering::AcqRel),
+            counters,
         }
     }
 
     /// Reattach unprocessed records ahead of records linked since the detach.
     // Port of erts/emulator/beam/erl_db_hash.c (`restore_fixdel`), OTP-29.1.1.
-    pub(crate) fn restore(&self, mut detached: DetachedFixedDeletions) {
+    pub(crate) fn restore(&self, mut detached: DetachedFixedDeletions<'_>) {
         if detached.head.is_null() {
             return;
         }
@@ -159,15 +190,13 @@ impl Default for FixedDeletions {
     }
 }
 
-impl DetachedFixedDeletions {
+impl DetachedFixedDeletions<'_> {
     /// Read the current record during unfix traversal.
     pub(crate) fn head(&self) -> Option<FixedDeletionState> {
-        if self.head.is_null() {
-            return None;
-        }
+        let record = NonNull::new(self.head)?;
         // SAFETY: this detached list uniquely owns the current record until it is popped or restored.
         Some(FixedDeletionState::decode(unsafe {
-            (*self.head).slot_flags
+            record.as_ref().slot_flags
         }))
     }
 
@@ -180,31 +209,17 @@ impl DetachedFixedDeletions {
 
     /// Remove and free the processed record.
     pub(crate) fn pop_head(&mut self) -> Option<FixedDeletionState> {
-        if self.head.is_null() {
-            return None;
-        }
+        let record = NonNull::new(self.head)?;
         // SAFETY: this detached list uniquely owns the record and its next edge.
-        let (state, next) = unsafe {
-            (
-                FixedDeletionState::decode((*self.head).slot_flags),
-                (*self.head).next,
-            )
-        };
-        let record = std::mem::replace(&mut self.head, next);
-        // SAFETY: the former head is no longer linked from the detached list.
-        drop(unsafe { Box::from_raw(record) });
+        let entry = unsafe { record.as_ref() };
+        let state = FixedDeletionState::decode(entry.slot_flags);
+        self.head = entry.next;
+        free_fixdel(self.counters, record);
         Some(state)
     }
 }
-
-impl Drop for DetachedFixedDeletions {
+impl Drop for DetachedFixedDeletions<'_> {
     fn drop(&mut self) {
         while self.pop_head().is_some() {}
-    }
-}
-
-impl Drop for FixedDeletions {
-    fn drop(&mut self) {
-        drop(self.detach());
     }
 }

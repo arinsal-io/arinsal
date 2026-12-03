@@ -13,11 +13,11 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 // Port of erts/emulator/beam/bif.c (process_flag_2, BIF_P), OTP-29.1.1.
 pub(crate) fn bif_process_fields(
     c_p: *mut arinsal_term::NativeAbi,
-) -> &'static arinsal_sched::Process<Process> {
+) -> &'static crate::erl_process::Process<Process> {
     // SAFETY: the BIF ABI passes the live, MAIN-locked allocation at the address of its native
     // prefix. The scheduler struct places that prefix in its first field's UnsafeCell, so the
     // shared fields can be read while the BIF uses its exclusive borrow of the VM fields.
-    unsafe { &*c_p.cast::<arinsal_sched::Process<Process>>() }
+    unsafe { &*c_p.cast::<crate::erl_process::Process<Process>>() }
 }
 
 /// The owned continuation saved in `p->u.terminate` when an exit yields.
@@ -706,7 +706,10 @@ pub(crate) fn fetch_signals(c_p: *mut Process) {
 // Port of erts/emulator/beam/erl_process.c:14532 (ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS_AFTER),
 // OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn fetch_exit_signals(c_p: *mut Process, process: &arinsal_sched::Process<Process>) {
+pub(crate) fn fetch_exit_signals(
+    c_p: *mut Process,
+    process: &crate::erl_process::Process<Process>,
+) {
     // SAFETY: the exit continuation holds MAIN. The outer and private queues belong to
     // the same process, and the mutable projection is confined to the private fields.
     unsafe {
@@ -1171,9 +1174,7 @@ pub(super) fn save_arg_reg(
     unsafe { copy_out_registers(arity, max_arg_reg, arg_reg, inline, source) };
 }
 
-/// `p->arg_reg[0..p->arity]`. `arg_reg` is `def_arg_reg` while `max_arg_reg` is the inline
-/// six; it is read through the field so that a `Process` value moved before its block bind
-/// still finds its own registers.
+/// `p->arg_reg[0..p->arity]`, the live prefix of the saved register storage.
 // Port of erts/emulator/beam/erl_process.h (`Process.arg_reg`, `max_arg_reg`), OTP-29.1.1.
 pub(crate) fn arg_reg(
     arity: u8,
@@ -1181,17 +1182,23 @@ pub(crate) fn arg_reg(
     arg_reg: *const u64,
     def_arg_reg: &[Term; DEF_ARG_REG],
 ) -> &[Term] {
-    let len = usize::from(arity);
+    &arg_reg_storage(max_arg_reg, arg_reg, def_arg_reg)[..usize::from(arity)]
+}
+
+/// Backing array of `p->arg_reg`. Use the inline field directly so a `Process` moved before
+/// its block bind still finds its own registers.
+// Port of erts/emulator/beam/erl_process.h (`Process.arg_reg`, `max_arg_reg`), OTP-29.1.1.
+pub(super) fn arg_reg_storage(
+    max_arg_reg: u8,
+    arg_reg: *const u64,
+    def_arg_reg: &[Term; DEF_ARG_REG],
+) -> &[Term] {
     if usize::from(max_arg_reg) <= DEF_ARG_REG {
-        &def_arg_reg[..len]
+        def_arg_reg
     } else {
-        assert!(
-            len <= usize::from(max_arg_reg),
-            "c_p->arity exceeds max_arg_reg"
-        );
-        // SAFETY: `arg_reg_grow` allocated `max_arg_reg` initialized terms at `arg_reg`, owned
-        // by this process until `arg_reg_free`; `len` is within the block.
-        unsafe { std::slice::from_raw_parts(arg_reg.cast::<Term>(), len) }
+        // SAFETY: register growth initializes all `max_arg_reg` terms in the allocation at
+        // `arg_reg`, which remains owned by this process until `arg_reg_free`.
+        unsafe { std::slice::from_raw_parts(arg_reg.cast::<Term>(), usize::from(max_arg_reg)) }
     }
 }
 

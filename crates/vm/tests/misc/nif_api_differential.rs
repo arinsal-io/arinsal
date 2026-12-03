@@ -74,7 +74,7 @@ fn c_api_groups_match_otp() {
         String::from_utf8_lossy(&reference.stderr)
     );
     let expected = arinsal_etf::decode(&std::fs::read(expected_path).unwrap()).unwrap();
-    arinsal_difftest::start_nif_test_scheduler();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let nif = load_nif(
         &library,
         LoadInfo {
@@ -123,7 +123,7 @@ fn c_api_groups_match_otp() {
     };
     assert_eq!(actual, expected);
     drop(heap);
-    arinsal_difftest::wait_for_nif_test_aux_work();
+    arinsal_vm::nif_test_support::wait_for_nif_test_aux_work();
     let mut check_heap = ProcessHeap::with_words(1024);
     let destroyed = nif
         .lookup("dtor_count", 0)

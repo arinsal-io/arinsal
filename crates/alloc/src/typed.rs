@@ -81,6 +81,8 @@ impl ErtsAlcType {
     pub const OLD_HEAP: Self = Self::named("OLD_HEAP");
     /// Process dictionary (`ERTS_ALC_T_PROC_DICT`).
     pub const PROC_DICT: Self = Self::named("PROC_DICT");
+    /// Short-lived emulator debugging data (`ERTS_ALC_T_DEBUG`).
+    pub const DEBUG: Self = Self::named("DEBUG");
     /// Heap fragments (`ERTS_ALC_T_HEAP_FRAG`).
     pub const HEAP_FRAG: Self = Self::named("HEAP_FRAG");
     /// Reference counted binaries (`ERTS_ALC_T_BINARY`).
@@ -91,6 +93,8 @@ impl ErtsAlcType {
     pub const DB_TERM: Self = Self::named("DB_TERM");
     /// ETS segments (`ERTS_ALC_T_DB_SEG`).
     pub const DB_SEG: Self = Self::named("DB_SEG");
+    /// ETS hash fixed-deletion records (`ERTS_ALC_T_DB_FIX_DEL`).
+    pub const DB_FIX_DEL: Self = Self::named("DB_FIX_DEL");
     /// ETS stacks (`ERTS_ALC_T_DB_STK`).
     pub const DB_STK: Self = Self::named("DB_STK");
     /// Message queue references (`ERTS_ALC_T_MSG_REF`).
@@ -103,6 +107,8 @@ impl ErtsAlcType {
     pub const DRV: Self = Self::named("DRV");
     /// Driver instances (`ERTS_ALC_T_DRIVER`).
     pub const DRIVER: Self = Self::named("DRIVER");
+    /// Extra ports locked by a driver callback (`ERTS_ALC_T_XPORTS_LIST`).
+    pub const XPORTS_LIST: Self = Self::named("XPORTS_LIST");
     /// Driver binary payloads (`ERTS_ALC_T_DRV_BINARY`).
     pub const DRV_BINARY: Self = Self::named("DRV_BINARY");
     /// Loaded module entries (`ERTS_ALC_T_MODULE`).
@@ -1619,6 +1625,14 @@ pub struct AlreadyConfigured;
 /// `schedulers` is the configured `+S` total and `dirty_instances` the `+Mdai` count.
 pub fn configure(schedulers: usize, dirty_instances: usize) -> Result<(), AlreadyConfigured> {
     erts_alloc_init(schedulers, dirty_instances, dirty_instances, &[])
+}
+
+/// Run the allocator portion of `erl_init.c::early_init` for a standalone test process.
+pub fn start_test_allocators() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        configure(1, 0).expect("start emulator allocators");
+    });
 }
 
 /// Initializes alloc_util instances with startup allocator switches.

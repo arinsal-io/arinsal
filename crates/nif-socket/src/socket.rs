@@ -3195,7 +3195,7 @@ mod tests {
     pub(super) fn library() -> &'static arinsal_nif::NifLibrary {
         static LIBRARY: std::sync::OnceLock<arinsal_nif::NifLibrary> = std::sync::OnceLock::new();
         LIBRARY.get_or_init(|| {
-            arinsal_difftest::start_nif_test_scheduler();
+            arinsal_vm::nif_test_support::start_nif_test_scheduler();
             let library = arinsal_nif::static_nif_image(prim_socket_nif_init(), "prim_socket")
                 .unwrap()
                 .commit(Term::NIL)
@@ -3291,7 +3291,7 @@ mod tests {
     }
 
     fn invoke_bif(module: &str, op: &str, args: &[O]) -> O {
-        arinsal_difftest::start_nif_test_scheduler();
+        arinsal_vm::nif_test_support::start_nif_test_scheduler();
         let mut heap = ProcessHeap::with_words(2048);
         let terms = args
             .iter()

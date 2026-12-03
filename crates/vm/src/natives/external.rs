@@ -11,7 +11,7 @@
 
 use crate::Process;
 use crate::bif_traps::TrapContext;
-use crate::natives::bif::{badarg, bif_badarg, bif_badarg_with_cause, bif_ret, bif_system_limit};
+use crate::natives::bif::{bif_badarg, bif_badarg_with_cause, bif_ret, bif_system_limit};
 use crate::natives::erl_bif_lists::bif_trap;
 use crate::natives::erl_iolist::{charge, gc_enable};
 use crate::natives::external_dec::{B2tContext, B2tState};
@@ -388,14 +388,11 @@ pub(crate) extern "C" fn term_to_binary_trap_1(
 /// `erts_debug:get_internal_state({term_to_binary, Term, Opts})`: the `term_to_binary/2` engine
 /// with its failures reported as `system_limit` and its trap as a plain `BIF_TRAP1`.
 // Port of erts/emulator/beam/external.c (erts_debug_term_to_binary), OTP-29.1.1.
-pub(crate) fn erts_debug_term_to_binary(
-    process: &mut Process,
-    term: Term,
-    opts: Term,
-) -> Result<Term, crate::VmError> {
+pub(crate) fn erts_debug_term_to_binary(process: &mut Process, term: Term, opts: Term) -> Term {
     let mut uninit = std::mem::MaybeUninit::uninit();
-    let storage = TtbContextStorage::initialize(&mut uninit, term, Some(opts), false)
-        .map_err(|_| badarg())?;
+    let Ok(storage) = TtbContextStorage::initialize(&mut uninit, term, Some(opts), false) else {
+        return crate::natives::bif::erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+    };
     let reds = process.heap.abi.fcalls.max(0) as usize;
     let chunk = reds.saturating_mul(TERM_TO_BINARY_LOOP_FACTOR);
     match arinsal_external::erts_term_to_binary_int(&mut process.heap, storage.context_mut(), chunk)
@@ -403,18 +400,23 @@ pub(crate) fn erts_debug_term_to_binary(
         TtbStep::Done(value, bump) => {
             storage.cleanup();
             charge(process, bump);
-            Ok(value)
+            value
         }
         TtbStep::Failed(_, work) => {
             storage.cleanup();
             charge(process, work / TERM_TO_BINARY_LOOP_FACTOR);
-            Err(crate::VmError::Trap(crate::exceptions::Trap::error(
-                Term::atom(atoms::SYSTEM_LIMIT),
-            )))
+            crate::natives::bif::erts_bif_prep_error(process, arinsal_term::exc::EXC_SYSTEM_LIMIT)
         }
         TtbStep::Yield => {
             let state = export_ttb_context(process, storage.take(), term, opts, TTB_BIF_INDEXES[1]);
-            Err(bif_trap(term_to_binary_trap_export(), vec![state]))
+            let reg = crate::beam_common::erts_proc_sched_x_reg_array(process);
+            crate::natives::bif::erts_bif_prep_trap(
+                process,
+                reg,
+                term_to_binary_trap_export(),
+                &[state],
+            );
+            Term::NON_VALUE
         }
     }
 }

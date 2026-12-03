@@ -6,7 +6,7 @@ use crate::ErlNifEnv;
 use crate::res_monitor::ResourceMonitor;
 use crate::res_monitor::ResourceMonitors;
 use crate::resources::{MONITORS_SIZE, Resource};
-use arinsal_sched::monitor_link::MonitorReference;
+use arinsal_term::monitor_link::MonitorReference;
 use arinsal_term::raw::magic_bin::MagicMonitor;
 use arinsal_term::{
     BinaryRef, FloatRef, ListIter, MagicBin, MagicDestructor, MagicPayload, Term, TermBuilder,
@@ -213,11 +213,7 @@ pub(crate) fn create_resource_monitor(
     // SAFETY: the caller holds the binary count and will take an external monitor count
     // under the resource lock before publishing either half.
     unsafe {
-        arinsal_sched::monitor_link::raw::create_resource_monitor(
-            reference,
-            resource.cast(),
-            target,
-        )
+        arinsal_term::monitor_link::raw::create_resource_monitor(reference, resource.cast(), target)
     }
 }
 
@@ -288,6 +284,47 @@ pub(crate) fn environment_pid(env: *mut ErlNifEnv) -> Option<Term> {
 /// Whether a live environment carries the process pointer from `erts_pre_nif`.
 pub(crate) fn environment_is_process_bound(env: *mut ErlNifEnv) -> bool {
     !env.is_null() && deref(env).is_process_bound()
+}
+
+// Port of erts/emulator/beam/erl_nif.c:249-282 (erts_pre_nif), OTP-29.1.1.
+pub(crate) fn pre_nif(proc: *mut arinsal_term::ProcessHeap) -> ErlNifEnv {
+    // SAFETY: the caller holds the process heap live under MAIN and the borrow ends here.
+    let heap = unsafe { &*proc };
+    ErlNifEnv::with_process_heap(proc, heap.abi.htop, heap.heap_limit())
+}
+
+impl crate::NifLibrary {
+    /// Cache the process heap cursors and the callback's module data.
+    ///
+    /// # Safety
+    ///
+    /// The caller holds MAIN and keeps the heap live until the environment is flushed or
+    /// rebound to a scheduler-owned dirty shadow.
+    // Port of erts/emulator/beam/erl_nif.c:249-282 (erts_pre_nif), OTP-29.1.1.
+    pub unsafe fn pre_nif(
+        &self,
+        proc: *mut arinsal_term::ProcessHeap,
+        tracee: *const std::ffi::c_void,
+    ) -> ErlNifEnv {
+        let mut env = pre_nif(proc);
+        env.tracee = tracee;
+        env.priv_data = self.priv_data.load(std::sync::atomic::Ordering::Acquire);
+        env
+    }
+}
+
+impl ErlNifEnv {
+    /// Bind the dirty call to the shadow with the heap cursors cached by `erts_pre_nif`.
+    ///
+    /// # Safety
+    ///
+    /// The scheduler owns the shadow heap and keeps it live until the environment is flushed.
+    // Port of erts/emulator/beam/erl_nif.c:453 (erts_call_dirty_nif), OTP-29.1.1.
+    pub unsafe fn bind_dirty_shadow(&mut self, shadow: *mut arinsal_term::ProcessHeap) {
+        // SAFETY: the caller owns the initialized shadow and only the cursor values are read.
+        let heap = unsafe { &*shadow };
+        self.bind_dirty_shadow_heap(shadow, heap.abi.htop, heap.heap_limit());
+    }
 }
 
 /// The NUL-terminated string a NIF passed.

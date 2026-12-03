@@ -11,8 +11,8 @@ pub(crate) mod raw;
 
 use std::sync::atomic::Ordering;
 
+use super::{Task, first_process_queue, psflg};
 use crate::proc_ref::ProcPtr;
-use crate::{Task, first_process_queue, psflg};
 use arinsal_drv::ports::raw::PortPtr;
 pub(crate) use raw::{RqLink, RunPrioQueue, free_proxy_proc, make_proxy_proc};
 
@@ -183,7 +183,7 @@ impl<T: Task> LockedRunQueue<'_, T> {
             let p = self
                 .dequeue_process(prio_q, state)
                 .expect("occupied run queue");
-            debug_assert_eq!(crate::queue_index(psflg::prq_prio(*state) as usize), prio_q);
+            debug_assert_eq!(super::queue_index(psflg::prq_prio(*state) as usize), prio_q);
             return Some(p);
         }
     }

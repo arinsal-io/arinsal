@@ -1,4 +1,6 @@
 //! Single-process BEAM interpreter for OTP 29 generic bytecode.
+extern crate self as arinsal_sched;
+
 mod atom_cache;
 mod beam_catches;
 mod beam_jit_common;
@@ -33,6 +35,9 @@ mod erl_init;
 mod erl_map;
 mod erl_nfunc_sched;
 mod erl_osenv;
+#[doc(hidden)]
+pub mod erl_process;
+pub(crate) use erl_process::*;
 mod erl_rbtree;
 use arinsal_erts_process::erl_poll;
 mod erl_process_dump;
@@ -42,11 +47,12 @@ mod export;
 mod load;
 mod module;
 mod native_bridge;
+#[doc(hidden)]
+pub mod nif_test_support;
 mod proc_create;
 // ---- vm_funs ----
 mod funs;
 mod lists;
-use arinsal_sched::monitor_link;
 mod process;
 mod raw;
 mod register;
@@ -163,24 +169,8 @@ mod boot_loop1_shared_tests {
 pub enum VmError {
     /// The current BIF exhausted its scheduler slice and must resume later.
     Yield,
-    /// The current BIF or NIF must be retried on a dirty scheduler of this kind.
-    /// Port of erts/emulator/beam/erl_nif.c:5000 (schedule_dirty_nif / erts_schedule_bif), OTP-29.1.1.
-    Dirty(arinsal_sched::DirtyKind),
     /// Instruction or external service not implemented yet.
     Unsupported(String),
-    /// Erlang exception reason and current top frame.
-    Exception { reason: String, frame: String },
-    /// Erlang exception whose top stack frame carries erts error metadata.
-    ExceptionInfo {
-        /// Exception reason.
-        reason: String,
-        /// Current top frame.
-        frame: String,
-        /// `error_info` map to attach to the top stack frame.
-        info: Box<arinsal_etf::OwnedTerm>,
-    },
-    /// Exception awaiting BEAM handler dispatch.
-    Trap(exceptions::Trap),
     /// `BIF_ERROR(p, freason)` of a BIF body's helper: the erts `freason` the body stores in
     /// `p->freason` before it returns THE_NON_VALUE (erl_db.c's local `freason__`). A reason
     /// that needs `p->fvalue` (an `EXF_HAS_EXT_INFO` cause, `BADMAP`, ...) wrote it on the
@@ -225,15 +215,7 @@ impl std::fmt::Display for VmError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Yield => f.write_str("scheduler yield"),
-            Self::Dirty(kind) => write!(f, "dirty scheduler migration ({kind:?})"),
             Self::Unsupported(s) => write!(f, "unsupported: {s}"),
-            Self::Exception { reason, frame } => {
-                write!(f, "** exception error: {reason}\n  in function {frame}")
-            }
-            Self::ExceptionInfo { reason, frame, .. } => {
-                write!(f, "** exception error: {reason}\n  in function {frame}")
-            }
-            Self::Trap(_) => write!(f, "unhandled BEAM exception"),
             Self::Freason(freason) => write!(f, "BIF error (freason {freason:#x})"),
             Self::Raised(raised) => raised.fmt(f),
             Self::Load(s) => write!(f, "{s}"),

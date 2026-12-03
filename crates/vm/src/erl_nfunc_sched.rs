@@ -63,9 +63,9 @@ impl ErtsNativeFunc {
 }
 
 /// `ERTS_PROC_GET_NFUNC_TRAP_WRAPPER(p)`.
-pub(crate) fn get_nfunc_trap_wrapper(p: &mut Process) -> Option<&mut NativeFuncBox> {
+pub(crate) fn get_nfunc_trap_wrapper(psd: &mut AtomicPtr<ErtsPSD>) -> Option<&mut NativeFuncBox> {
     crate::proc_create::raw::erts_psd_get_mut(
-        &mut p.psd,
+        psd,
         crate::proc_create::raw::ERTS_PSD_NFUNC_TRAP_WRAPPER,
     )
 }
@@ -76,14 +76,14 @@ pub(crate) fn nfunc_trap_wrapper(psd: &AtomicPtr<ErtsPSD>) -> Option<&NativeFunc
 }
 
 /// Port of erts/emulator/beam/erl_nfunc_sched.c (erts_new_proc_nfunc), OTP-29.1.1.
-pub(crate) fn erts_new_proc_nfunc(c_p: &mut Process, argc: usize) -> &mut NativeFuncBox {
+pub(crate) fn erts_new_proc_nfunc(psd: &mut AtomicPtr<ErtsPSD>, argc: usize) -> &mut NativeFuncBox {
     // ERTS_PROC_SET_NFUNC_TRAP_WRAPPER frees the old wrapper.
     crate::proc_create::raw::erts_psd_set(
-        &mut c_p.psd,
+        psd,
         crate::proc_create::raw::ERTS_PSD_NFUNC_TRAP_WRAPPER,
         Some(Box::new(NativeFuncBox::new(argc))),
     );
-    get_nfunc_trap_wrapper(c_p).expect("new process NIF wrapper")
+    get_nfunc_trap_wrapper(psd).expect("new process NIF wrapper")
 }
 
 /// Port of erts/emulator/beam/erl_nfunc_sched.c (erts_destroy_nfunc), OTP-29.1.1.
@@ -101,13 +101,13 @@ pub(crate) fn erts_destroy_nfunc(psd: &mut AtomicPtr<ErtsPSD>) {
 }
 
 /// Port of erts/emulator/beam/erl_nfunc_sched.h (erts_get_proc_nfunc), OTP-29.1.1.
-pub(crate) fn erts_get_proc_nfunc(c_p: &mut Process, argc: usize) -> &mut NativeFuncBox {
-    let fits = get_nfunc_trap_wrapper(c_p)
+pub(crate) fn erts_get_proc_nfunc(psd: &mut AtomicPtr<ErtsPSD>, argc: usize) -> &mut NativeFuncBox {
+    let fits = get_nfunc_trap_wrapper(psd)
         .is_some_and(|nep| !(nep.get().argc < 0 && (nep.get().argv_size as usize) < argc));
     if !fits {
-        return erts_new_proc_nfunc(c_p, argc);
+        return erts_new_proc_nfunc(psd, argc);
     }
-    get_nfunc_trap_wrapper(c_p).expect("wrapper checked above")
+    get_nfunc_trap_wrapper(psd).expect("wrapper checked above")
 }
 
 /// The process fields `erts_nfunc_schedule` writes: `c_p` on a normal scheduler, the dirty
@@ -127,7 +127,7 @@ pub(crate) fn erts_nfunc_schedule(
     nep: &mut ErtsNativeFunc,
     first: Option<(&mut [Term], &ErtsCodeMfa, usize, *const ErtsCodeMfa)>,
     used_proc: UsedProc<'_>,
-    reg: &mut [Term],
+    (reg, reg_len): (*mut Term, usize),
     (instr, dfunc, ifunc): (usize, usize, usize),
     (module, func): (Term, Term),
     argv: (*const Term, usize),
@@ -136,13 +136,15 @@ pub(crate) fn erts_nfunc_schedule(
         // First schedule; save things that might need to be restored.
         let (saved, mfa, pc, current) = first.expect("first erts_nfunc_schedule has an mfa");
         let arity = mfa.arity;
-        saved[..arity].copy_from_slice(&reg[..arity]);
+        debug_assert!(arity <= reg_len);
+        crate::raw::nfunc_schedule::save_argv(&mut saved[..arity], reg);
         nep.pc = pc;
         nep.mfa = std::ptr::from_ref(mfa);
         nep.current = current;
         nep.argc = arity as i32;
         nep.m = 0;
     }
+    debug_assert!(argv.1 <= reg_len);
     crate::raw::nfunc_schedule::copy_argv(reg, argv.0, argv.1);
     nep.trampoline.info.mfa.module = crate::native_hooks::raw(module);
     nep.trampoline.info.mfa.function = crate::native_hooks::raw(func);
@@ -170,7 +172,7 @@ pub(crate) fn erts_setup_nfunc_rootset(wrapper: Option<&mut NativeFuncBox>) -> O
 
 /// Port of erts/emulator/beam/erl_nfunc_sched.h (erts_check_nfunc_in_area), OTP-29.1.1.
 pub(crate) fn erts_check_nfunc_in_area(p: &mut Process, in_area: impl Fn(usize) -> bool) -> bool {
-    let Some(nep) = get_nfunc_trap_wrapper(p) else {
+    let Some(nep) = get_nfunc_trap_wrapper(&mut p.psd) else {
         return false;
     };
     let nep = nep.get();
@@ -195,7 +197,7 @@ pub(crate) fn erts_nfunc_restore_error(
     nif_mfa: &mut u64,
 ) {
     let mut current = c_p.heap.abi.current;
-    let nep = get_nfunc_trap_wrapper(c_p).expect("EXF_RESTORE_NFUNC with a wrapper");
+    let nep = get_nfunc_trap_wrapper(&mut c_p.psd).expect("EXF_RESTORE_NFUNC with a wrapper");
     *pc = nep.get().pc;
     *nif_mfa = nep.get().mfa as u64;
     let argc = nep.get().argc.max(0) as usize;

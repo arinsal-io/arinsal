@@ -3,6 +3,19 @@
 
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
+/// Complete an orderly halt once the port table has been reaped.
+// Port of erts/emulator/beam/erl_init.c (system_cleanup, erts_flush_exit), OTP-29.1.1.
+pub(crate) fn erts_flush_exit() -> ! {
+    use std::io::Write;
+
+    crate::natives::nif::execute_late_on_halt();
+    arinsal_drv::flush_async_exit();
+    crate::natives::nif::wait_for_halt_calls();
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    crate::erts_exit(arinsal_drv::halt::code())
+}
+
 /// `DEFAULT_BACKTRACE_SIZE` (error.h).
 const DEFAULT_BACKTRACE_SIZE: usize = 8;
 
@@ -164,6 +177,8 @@ pub(crate) fn erl_init(
         .map_err(|_| VmError::Unsupported("erl_init: runtime set twice".into()))?;
     // erts_init_scheduling: run queues and scheduler data; the threads start in erl_start.
     runtime.erts_init_scheduling(workers.max(1))?;
+    // Port of erts/emulator/beam/io.c (erts_init_io, init_xports_list_alloc), OTP-29.1.1.
+    arinsal_drv::ports::raw::init_xports_list_alloc(no_schedulers);
     // Port of erts/emulator/beam/erl_init.c:306 (erts_init_async, after erts_init_scheduling),
     // OTP-29.1.1: async ready queues snapshot the initialized thread-progress value.
     arinsal_drv::erts_init_async(workers.max(1));

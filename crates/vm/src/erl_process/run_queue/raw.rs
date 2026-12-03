@@ -15,8 +15,11 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
+use crate::erl_process::{
+    Inner, PROC_QUEUES, Process, Task, process_state_offset, psflg, queue_index,
+    try_change_runq_proc,
+};
 use crate::proc_ref::ProcPtr;
-use crate::{PROC_QUEUES, Process, Task, process_state_offset, psflg};
 use arinsal_alloc::typed::{
     ErtsAlcType, erts_alloc_enomem, fix_alloc_payload_at, fix_free_payload_at,
 };
@@ -35,13 +38,13 @@ pub(crate) fn port_ref(port: &PortPtr) -> &DriverPort {
 // Port of erts/emulator/beam/erl_process.h (ErtsSchedulerData_.run_queue) and erl_process.c
 // (init_scheduler_data: `esdp->run_queue = runq` for every scheduler type), OTP-29.1.1.
 pub(crate) struct EsdpRunQueue<T: Task> {
-    _inner: Arc<crate::Inner<T>>,
+    _inner: Arc<Inner<T>>,
     runq: std::ptr::NonNull<crate::run_queue::ProcQueues<T>>,
 }
 
 impl<T: Task> EsdpRunQueue<T> {
     /// Normal run queue `ix` (`ERTS_RUNQ_IX(ix)`).
-    pub(crate) fn normal(inner: &Arc<crate::Inner<T>>, ix: usize) -> Self {
+    pub(crate) fn normal(inner: &Arc<Inner<T>>, ix: usize) -> Self {
         Self {
             runq: std::ptr::NonNull::from(&inner.balance.rqs[ix]),
             _inner: Arc::clone(inner),
@@ -49,7 +52,7 @@ impl<T: Task> EsdpRunQueue<T> {
     }
 
     /// The run queue of dirty pool `pool` (`ERTS_DIRTY_CPU_RUNQ`, `ERTS_DIRTY_IO_RUNQ`).
-    pub(crate) fn dirty(inner: &Arc<crate::Inner<T>>, pool: usize) -> Self {
+    pub(crate) fn dirty(inner: &Arc<Inner<T>>, pool: usize) -> Self {
         Self {
             runq: std::ptr::NonNull::from(&inner.dirty[pool].procs),
             _inner: Arc::clone(inner),
@@ -488,7 +491,7 @@ impl<T: Task> ProcPtr<T> {
     /// `erts_try_change_runq_proc` on the process or proxy reached through its intrusive link.
     #[inline]
     pub(crate) fn try_change_runq_proc(&self, rq: usize) -> bool {
-        crate::try_change_runq_proc(self.run_queue_word(), rq)
+        try_change_runq_proc(self.run_queue_word(), rq)
     }
 
     #[inline(always)]
@@ -756,7 +759,7 @@ impl<T: Task> Lists<T> {
         p.rq_link()
             .schedule_count
             .store(schedule_count, Ordering::Relaxed);
-        self.prio[crate::queue_index(prio)].push_back(p);
+        self.prio[queue_index(prio)].push_back(p);
     }
 
     /// Read the head's state and unlink it. The caller accounts for the state word's priority.
@@ -798,7 +801,7 @@ impl<T: Task> Lists<T> {
     /// Unlink the first process at the requested priority that can change run queues.
     // Port of erts/emulator/beam/erl_process.c:4180 (immigrate), OTP-29.1.1.
     pub(crate) fn immigrate(&mut self, prio: usize, to: usize) -> Option<ProcPtr<T>> {
-        let rpq = &mut self.prio[crate::queue_index(prio)];
+        let rpq = &mut self.prio[queue_index(prio)];
         let mut prev = None;
         let mut next = rpq.first;
         while let Some(p) = next {

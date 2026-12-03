@@ -88,9 +88,7 @@ impl From<VmError> for CreateError {
 }
 
 pub(crate) fn system_limit() -> VmError {
-    VmError::Trap(crate::exceptions::Trap::error(Term::atom(
-        atoms::SYSTEM_LIMIT,
-    )))
+    VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT)
 }
 
 impl ErlSpawnOpts {
@@ -471,7 +469,7 @@ fn seq_spawn_events(
     crate::seq_trace::spawn_request_events(parent, request, child, request_message);
     let reply = spawned
         .with_task(|p: &mut Process| {
-            crate::seq_trace::update_serial(p);
+            crate::seq_trace::update_serial(&raw mut *p);
             crate::seq_trace::token_of(p)
         })
         .unwrap_or(Term::NIL);
@@ -509,16 +507,14 @@ pub(crate) fn erts_send_local_spawn_reply(
         if token != Term::NIL {
             // `token_copy = copy_struct(token, ...)`, traced as sent, then
             // `ERL_MESSAGE_TOKEN(mp) = token_copy`.
-            envelope.copy_token(token);
-            crate::seq_trace::spawn_reply_send_event(parent, envelope.token(), message);
+            envelope.message_words_mut().copy_token(token);
+            let token = envelope.message_words().token();
+            crate::seq_trace::spawn_reply_send_event(parent, token, message);
         }
         scheduler.send(child, parent_pid, envelope)
     } else {
-        let node = Term::atom(arinsal_term::this_node().0);
-        scheduler.send_node(
-            parent_pid,
-            arinsal_sched::plain_message_node(node, envelope),
-        )
+        envelope.set_from(Term::atom(arinsal_term::this_node().0));
+        scheduler.send_node(parent_pid, envelope)
     };
     sent.map_err(|error| VmError::Unsupported(format!("spawn_reply: {error}")))
 }
@@ -894,7 +890,7 @@ fn request_system_task(
             };
             (
                 crate::signals::RemoteOp::Collect {
-                    request_id: Message::copy_from(req_id)?,
+                    request_id: Message::copy_term(req_id),
                     major,
                 },
                 "garbage_collect",
@@ -905,14 +901,14 @@ fn request_system_task(
             (
                 crate::signals::RemoteOp::CheckProcessCode {
                     module,
-                    request_id: Message::copy_from(req_id)?,
+                    request_id: Message::copy_term(req_id),
                 },
                 "check_process_code",
             )
         }
         "system_task_test" => (
             crate::signals::RemoteOp::SystemTaskTest {
-                request_id: Message::copy_from(req_id)?,
+                request_id: Message::copy_term(req_id),
             },
             "system_task_test",
         ),

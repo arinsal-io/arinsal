@@ -146,7 +146,7 @@ impl SysStart {
         }
     }
 
-    /// The selections of the start, made once the port is registered and its opener waits.
+    /// The selections of the start, made with the port locked after it is registered.
     pub(crate) fn begin(self, port: &DriverPort) {
         match self {
             SysStart::Spawn(start) => begin(port, start),
@@ -191,27 +191,25 @@ fn attach(handle: &Arc<PortHandle>, port: &DriverPort, start: &SpawnStart) {
 /// the input pipe for the forker's `Go`, and the output pipe when the command payload did
 /// not fit into it; then the Start request goes to the forker port.
 fn begin(port: &DriverPort, start: SpawnStart) {
-    port.serialized(|| {
-        // Port of sys_drivers.c:678-686 (spawn_start: enqueue the rest of the payload).
-        if !start.setup_rest.is_empty() {
-            port.enq(&start.setup_rest);
-            port.select(start.ofd, SELECT_WRITE | SELECT_USE, true);
-        }
-        // Port of sys_drivers.c:378 (create_driver_data: DO_READ selects ifd).
-        port.select(start.ifd, SELECT_READ | SELECT_USE, true);
-        // Port of sys_drivers.c:697-714 (spawn_start: send ofd[0] + ifd[1] + stderrfd to the
-        // forker port).
-        let proto = start
-            .child_fds
-            .into_start(start.exit_status.then(|| port.id()));
-        if !request_start(start.runtime, proto) {
-            // The forker port has been killed: closing both ends makes open_port fail with
-            // epipe.
-            let fds = crate::child_setup::start_fds(&proto);
-            sys::close(fds[0]);
-            sys::close(fds[1]);
-        }
-    });
+    // Port of sys_drivers.c:678-686 (spawn_start: enqueue the rest of the payload).
+    if !start.setup_rest.is_empty() {
+        port.enq(&start.setup_rest);
+        port.select(start.ofd, SELECT_WRITE | SELECT_USE, true);
+    }
+    // Port of sys_drivers.c:378 (create_driver_data: DO_READ selects ifd).
+    port.select(start.ifd, SELECT_READ | SELECT_USE, true);
+    // Port of sys_drivers.c:697-714 (spawn_start: send ofd[0] + ifd[1] + stderrfd to the
+    // forker port).
+    let proto = start
+        .child_fds
+        .into_start(start.exit_status.then(|| port.id()));
+    if !request_start(start.runtime, proto) {
+        // The forker port has been killed: closing both ends makes open_port fail with
+        // epipe.
+        let fds = crate::child_setup::start_fds(&proto);
+        sys::close(fds[0]);
+        sys::close(fds[1]);
+    }
 }
 
 /// `ERTS_SPAWN_DRV_CONTROL_MAGIC_NUMBER` (sys.h): the forker's SigChld for a spawn port.
@@ -662,7 +660,7 @@ fn fd_attach(handle: &Arc<PortHandle>, port: &DriverPort, start: &FdStart) {
 /// The input selection of create_driver_data, made once the port is registered.
 fn fd_begin(port: &DriverPort, start: &FdStart) {
     if start.do_read {
-        port.serialized(|| port.select(start.ifd, SELECT_READ | SELECT_USE, true));
+        port.select(start.ifd, SELECT_READ | SELECT_USE, true);
     }
 }
 

@@ -1,6 +1,6 @@
 //! Port of erts/emulator/beam/erl_db.c (scheduler ETS accounting), OTP-29.1.1.
 
-use crate::{Inner, Scheduler, Task};
+use crate::erl_process::{Inner, Scheduler, Task};
 
 impl<T: Task> Scheduler<T> {
     /// Sum the atomic `ets_tables.count` fields of all normal schedulers.

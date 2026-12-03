@@ -48,12 +48,12 @@ arinsal_loader.workspace = true
 arinsal_beamasm = { path = "../beamasm" }
 arinsal_a64 = { path = "../a64" }
 arinsal_beamjit = { path = "../beamjit" }
-arinsal_sched.workspace = true
+arinsal_thr_progress.workspace = true
 arinsal_packet.workspace = true
 smallvec = { version = "1.15.1", features = ["union"] }
 arinsal_difftest = { workspace = true, optional = true }
 libc = "0.2"
-rustix = { version = "1.1.5", features = ["event", "fs", "net", "pipe", "process", "stdio", "termios", "time"] }
+rustix = { version = "1.1.5", features = ["event", "fs", "net", "pipe", "process", "stdio", "termios", "thread", "time"] }
 signal-hook-mio = { version = "0.2.5", features = ["support-v1_0"] }
 nix = { version = "0.29.0", features = ["fs", "net", "process"] }
 parking_lot = "0.12.5"
@@ -72,7 +72,6 @@ stats_alloc = "0.1.10"
 arinsal_difftest.workspace = true
 arinsal_etf.workspace = true
 arinsal_pterm.workspace = true
-arinsal_term_test_symbols = { path = "../term_test_symbols" }
 libc = "0.2"
 similar-asserts = "2"
 proptest.workspace = true

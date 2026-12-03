@@ -260,7 +260,7 @@ pub enum ImmFail {
 /// An immediate driver call in progress (`try_imm_drv_call` .. `finalize_imm_drv_call`).
 pub struct ImmCall<'a> {
     port: &'a DriverPort,
-    _guard: crate::ReentrantGuard<'a>,
+    _guard: parking_lot::MutexGuard<'a, ()>,
     where_: &'static str,
     reds_before: i32,
     /// Scheduling flags read when the call started.

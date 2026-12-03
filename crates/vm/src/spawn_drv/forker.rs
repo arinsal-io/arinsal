@@ -70,9 +70,9 @@ pub(crate) fn request_start(
         runtime
             .ports
             .lookup_with_unmanaged_refc(id, |handle| {
-                handle.drv_port_state().is_some_and(|port| {
-                    port.port_control_async(FORKER_DRV_CONTROL_MAGIC_NUMBER, proto.to_vec())
-                })
+                handle
+                    .drv_port_state()
+                    .port_control_async(FORKER_DRV_CONTROL_MAGIC_NUMBER, proto.to_vec())
             })
             .unwrap_or(false)
     })
@@ -102,12 +102,10 @@ fn forker_sigchld(
         return;
     };
     runtime.ports.lookup_with_unmanaged_refc(port_id, |handle| {
-        if let Some(port) = handle.drv_port_state() {
-            port.port_control_async(
-                super::SPAWN_DRV_CONTROL_MAGIC_NUMBER,
-                crate::child_setup::sigchld_frame(port_id, error).to_vec(),
-            );
-        }
+        handle.drv_port_state().port_control_async(
+            super::SPAWN_DRV_CONTROL_MAGIC_NUMBER,
+            crate::child_setup::sigchld_frame(port_id, error).to_vec(),
+        );
     });
 }
 
