@@ -482,6 +482,29 @@ pub fn erts_pid2proc_opt<T: Task, R>(
     )
 }
 
+/// Look up a process with the requested locks and lend its `Process *`.
+// Port of erts/emulator/beam/erl_process_lock.c (erts_pid2proc_opt), OTP-29.1.1.
+pub fn erts_pid2proc<T: Task, R>(
+    esdp: &ErtsSchedulerData<T>,
+    c_p: &Process<T>,
+    c_p_locks: ErtsProcLocks,
+    pid: Pid,
+    target_locks: ErtsProcLocks,
+    flags: u32,
+    body: impl FnOnce(&Process<T>) -> R,
+) -> Result<R, Pid2ProcError> {
+    let c_p = crate::ProcPtr::of(c_p);
+    pid2proc_opt(
+        esdp,
+        Some(&c_p),
+        c_p_locks,
+        pid,
+        target_locks,
+        flags,
+        |proc, _, _| body(proc),
+    )
+}
+
 /// Look up a BIF timer receiver with BTM locked and retain its process reference.
 // Port of erts/emulator/beam/erl_process_lock.c (erts_pid2proc_opt:
 // ERTS_PROC_LOCK_BTM, ERTS_P2P_FLG_INC_REFC), OTP-29.1.1.

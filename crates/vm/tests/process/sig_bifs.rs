@@ -77,7 +77,8 @@ run(3) ->
     TdPidMsg = receive {trace_delivered, Pid, TdPid} when Pid =:= self() -> ok
                after 1000 -> timeout end,
     Port = open_port({spawn, "true"}, [eof]),
-    Call = erts_internal:port_call(Port, 1, []),
+    %% An I/O task can make the call return a reply reference.
+    Call = badarg = err(fun() -> erlang:port_call(Port, 1, []) end),
     port_close(Port),
     {AliveOk, AliveReply, DeadOk, DeadReply,
      is_reference(Td), TdMsg, is_reference(TdPid), TdPidMsg,

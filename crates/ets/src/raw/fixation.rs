@@ -323,22 +323,44 @@ impl FixingProcs {
         None
     }
 
-    /// Drop every table-side node while leaving zero-count nodes for their process cleanup.
-    pub(crate) fn detach_all(&mut self) -> Vec<DetachedFixation> {
-        let mut detached = Vec::new();
-        while !self.root.is_null() {
-            let node = self.root;
-            // SAFETY: the table lock protects this node; its process-list links stay allocated.
-            unsafe {
-                detached.push(DetachedFixation {
+    // Port of erts/emulator/beam/erl_rbtree.h (foreach_destroy, foreach_unordered__) and
+    // erl_db.c (free_fixations_op), OTP-29.1.1.
+    pub(crate) fn foreach_destroy(
+        &mut self,
+        fixed: &AtomicUsize,
+        mut visit: impl FnMut(DetachedFixation),
+    ) {
+        let mut node = self.root;
+        self.root = std::ptr::null_mut();
+        // SAFETY: the write-locked table owns the tree links. Read the parent and unlink the
+        // leaf before the callback can free it or give another process ownership of it.
+        unsafe {
+            while !node.is_null() {
+                while !(*node).left.is_null() || !(*node).right.is_null() {
+                    node = if !(*node).left.is_null() {
+                        (*node).left
+                    } else {
+                        (*node).right
+                    };
+                }
+                let parent = (*node).parent;
+                if !parent.is_null() {
+                    if (*parent).left == node {
+                        (*parent).left = std::ptr::null_mut();
+                    } else {
+                        debug_assert_eq!((*parent).right, node);
+                        (*parent).right = std::ptr::null_mut();
+                    }
+                }
+                fixed.fetch_sub((*node).count, Ordering::AcqRel);
+                (*node).count = 0;
+                visit(DetachedFixation {
                     pid: (*node).pid,
                     address: node as usize,
                 });
-                self.delete_node(node);
-                (*node).count = 0;
+                node = parent;
             }
         }
-        detached
     }
 
     /// Find a process node in the table's tree.
@@ -369,9 +391,9 @@ impl FixingProcs {
         }
     }
 
-    /// Free a node removed from the table tree by `detach_all`.
+    /// Free a node removed from the table tree by `foreach_destroy`.
     pub(crate) fn free_detached(address: usize) {
-        // SAFETY: `detach_all` removed this allocation from the table tree and exactly one
+        // SAFETY: `foreach_destroy` removed this allocation from the table tree and exactly one
         // process cleanup or free-fixation task owns its deallocation.
         unsafe { drop(Box::from_raw(address as *mut DbFixation)) };
     }

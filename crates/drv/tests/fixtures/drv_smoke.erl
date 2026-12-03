@@ -1,7 +1,42 @@
 %% Differential smoke test for linked-in drivers (see smoke_drv.c).
 %% `run(Dir)` returns a normalized trace of erl_ddll and port results.
 -module(drv_smoke).
--export([run/1]).
+-export([run/1, scheduled_replies/1]).
+
+scheduled_replies(Dir) ->
+    ok = erl_ddll:load_driver(Dir, smoke_drv),
+    Parent = self(),
+    [begin
+         {Pid, Mon} = spawn_monitor(fun() ->
+             process_flag(message_queue_data, Queue),
+             Parent ! {self(), scheduled_replies()}
+         end),
+         receive
+             {Pid, Result} -> demonitor(Mon, [flush]), Result;
+             {'DOWN', Mon, process, Pid, Reason} -> error(Reason)
+         end
+     end || Queue <- [on_heap, off_heap]].
+
+scheduled_replies() ->
+    P = open_port({spawn_driver, smoke_drv}, []),
+    true = register(scheduled_reply_port, P),
+    This = self(),
+    true = erlang:port_set_data(P, {stored, <<1, 2, 3>>}),
+    Info = scheduled_reply(erts_internal:port_info(P)),
+    Name = scheduled_reply(erts_internal:port_info(scheduled_reply_port, name)),
+    Control = [scheduled_reply(erts_internal:port_control(P, Op, "ab")) || Op <- [1, 3, 2, 7, 5, 4]],
+    CallArg = {lists:seq(1, 120), binary:copy(<<1, 2, 3>>, 80)},
+    Call = [scheduled_reply(erts_internal:port_call(P, Op, CallArg)) || Op <- [7, 1, 2, 3]],
+    Connect = scheduled_reply(erts_internal:port_connect(P, This)),
+    Data = erlang:port_get_data(P),
+    true = port_close(P),
+    InfoFields = [{K, V} || {K, V} <- Info, K =:= name orelse K =:= registered_name orelse K =:= os_pid],
+    {InfoFields, Name, Control ++ Call ++ [Connect], Data}.
+
+scheduled_reply(Ref) when is_reference(Ref) ->
+    receive {Ref, Result} -> Result after 3000 -> error(missing_scheduled_reply) end;
+scheduled_reply(Other) ->
+    error({expected_reply_reference, Other}).
 
 run(Dir) ->
     Self = self(),

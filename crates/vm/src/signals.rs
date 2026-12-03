@@ -210,21 +210,6 @@ pub(crate) fn unalias_origin(process: &mut Process, id: Term) -> bool {
     true
 }
 
-/// Apply the alias transition that erts performs when an origin monitor reports DOWN.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_monitor_down), OTP-29.1.1.
-pub(crate) fn take_origin_monitor_down(
-    process: &mut Process,
-    id: Term,
-) -> Option<crate::proc_create::ProcessMonitor> {
-    let view = process.monitors.get(id)?;
-    if view.kind() == crate::monitor_link::node_type::MONITOR_ALIAS {
-        return None;
-    }
-    let entry = process.monitors.remove(id)?;
-    finish_origin_monitor_down(process, &entry);
-    Some(entry)
-}
-
 /// Complete the origin-side alias transition after removing a DOWN monitor from its tree.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_MONITOR_DOWN), OTP-29.1.1.
 pub(crate) fn finish_origin_monitor_down(
@@ -744,20 +729,16 @@ fn dispatch_system_task(
 // Port of erts/emulator/beam/erl_process.c:11660-11672 (schedule_generic_sys_task with
 // prio -1, `erts_schedule_ets_free_fixation`), OTP-29.1.1.
 pub(crate) fn submit_ets_free_fixation(
-    ctx: &mut RunCtx<'_, crate::Process>,
+    esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
+    caller: Pid,
     target: Pid,
     address: usize,
-) -> Result<(), VmError> {
-    let Some(priority) = ctx.process_priority(target) else {
-        return Ok(());
-    };
+) {
     let task = Pending {
-        from: ctx.pid(),
+        from: caller,
         op: RemoteOp::FreeEtsFixation { address },
     };
-    // `fail_state = ERTS_PSFLG_EXITING`: the fixation of an exiting process goes with it.
-    let _ = ctx.schedule_process_sys_task(target, priority, task, arinsal_sched::psflg::EXITING);
-    Ok(())
+    arinsal_sched::erts_schedule_ets_free_fixation(esdp, target, task);
 }
 
 /// Raise `target`'s priority to `prio`, or to the caller's user priority, while it handles

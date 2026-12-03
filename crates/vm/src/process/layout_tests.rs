@@ -348,9 +348,9 @@ fn queued_event_stays_compact() {
     type Node = arinsal_term::message::OwnedSignal<Event>;
     // `Message` is the signal data of a message-carrying signal: `data`, `m[0]`, `m[1]` and
     // the alternative-action and exit attributes.
-    assert_eq!(std::mem::size_of::<Message>(), 40);
+    assert_eq!(std::mem::size_of::<Message>(), 24);
     assert_eq!(std::mem::size_of::<arinsal_sched::Signal<Message>>(), 32);
-    assert_eq!(std::mem::size_of::<Event>(), 40);
+    assert_eq!(std::mem::size_of::<Event>(), 32);
     assert_eq!(std::mem::size_of::<Header>(), 24);
     // erl_message.h: a message without a fragment is an `ErtsMessageRef` (`MSG_REF` block,
     // `message_ref_alloc`), 40 bytes, with no signal value; `sizeof(ErtsMessage)` adds the

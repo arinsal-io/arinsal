@@ -11,10 +11,11 @@ use crate::{
     TreeModifyEnd,
 };
 use arinsal_erts_process::sched_random::erts_sched_local_random;
+use arinsal_term::{MagicBin, TermBuilder};
 use arinsal_thr_progress::{ErtsThrPrgrLaterOp, UnmanagedDelay, erts_thr_progress_unmanaged_delay};
 use std::cmp::Ordering;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed};
 
 mod raw;
 use raw::{Link, NodeRef};
@@ -127,7 +128,15 @@ pub(crate) struct CATree {
     force_split: AtomicBool,
     debug_random_split_join: AtomicBool,
     counters: FlxCtr,
+    deletion: bool,
+    nr_of_deleted_items: usize,
+    nr_of_deleted_items_wb: Option<MagicBin>,
 }
+
+// Port of erts/emulator/beam/erl_db_catree.c (DbCATreeNrOfItemsDeletedWb), OTP-29.1.1.
+struct NrOfItemsDeletedWb(AtomicUsize);
+
+arinsal_term::magic_payload!(NrOfItemsDeletedWb => db_catree_nr_of_items_deleted_wb_dtor,);
 
 pub(super) struct FindBaseNode<'a> {
     base: &'a BaseNode,
@@ -295,6 +304,9 @@ impl CATree {
             force_split: AtomicBool::new(false),
             debug_random_split_join: AtomicBool::new(false),
             counters: FlxCtr::new(decentralized_counters, 2),
+            deletion: false,
+            nr_of_deleted_items: 0,
+            nr_of_deleted_items_wb: None,
         }
     }
 
@@ -1131,26 +1143,67 @@ impl CATree {
         }
     }
 
-    // Port of erl_db_catree.c (db_delete_all_objects_catree and db_free_table_continue_catree),
-    // OTP-29.1.1. The table write lock excludes all readers of the linked tree.
-    pub(crate) fn take_all(&mut self) -> Vec<TreeDbTerm> {
-        let empty = self.create_base(TreeRoot::base());
-        let mut old = std::mem::replace(&mut self.root, empty);
-        let mut roots = Vec::new();
-        old.take_all(&mut roots);
-        self.counters.reset(MEM_COUNTER_ID);
-        self.counters.reset(NITEMS_COUNTER_ID);
-        roots
+    // Port of erts/emulator/beam/erl_db_catree.c (db_free_table_continue_catree), OTP-29.1.1.
+    pub(crate) fn free_table_continue(&mut self, reds: &mut isize) {
+        if !self.deletion {
+            self.deletion = true;
+            self.nr_of_deleted_items = 0;
+        }
+        let base_words = self.base_memory_words();
+        self.root.free_table_continue(
+            reds,
+            base_words,
+            &self.counters,
+            &mut self.nr_of_deleted_items,
+        );
     }
 
-    pub(crate) fn clear(&mut self) {
-        drop(self.take_all());
+    // Port of erts/emulator/beam/erl_db_catree.c
+    // (create_and_install_num_of_deleted_items_wb_bin), OTP-29.1.1.
+    pub(crate) fn delete_all_objects_holder(&mut self, heap: &mut impl HeapAlloc) -> Term {
+        let binary = MagicBin::with_erts_payload_size_and_refn(
+            NrOfItemsDeletedWb(AtomicUsize::new(0)),
+            size_of::<NrOfItemsDeletedWb>(),
+            arinsal_erts_process::unique::next_ref_words(),
+        );
+        self.nr_of_deleted_items_wb = Some(binary.clone());
+        TermBuilder::new(heap).magic_ref(binary)
+    }
+
+    // Port of erts/emulator/beam/erl_db_catree.c
+    // (db_delete_all_objects_get_nitems_from_holder_catree), OTP-29.1.1.
+    pub(crate) fn delete_all_objects_count(
+        holder: Term,
+        heap: &mut impl HeapAlloc,
+    ) -> Option<Term> {
+        let count =
+            holder.with_magic_payload::<NrOfItemsDeletedWb, _>(|data| data.0.load(Relaxed))?;
+        Some(TermBuilder::new(heap).int_from_i128(count as i128))
+    }
+
+    // Port of erts/emulator/beam/erl_db_catree.c (db_delete_all_objects_catree), OTP-29.1.1.
+    pub(crate) fn delete_all_objects_continue(&mut self, reds: &mut isize) {
+        self.free_table_continue(reds);
+        if *reds >= 0 {
+            if let Some(binary) = self.nr_of_deleted_items_wb.take() {
+                binary
+                    .downcast_ref::<NrOfItemsDeletedWb>()
+                    .expect("the CA-tree holds its deleted-items writeback")
+                    .0
+                    .store(self.nr_of_deleted_items, Relaxed);
+            }
+            self.root = self.create_base(TreeRoot::base());
+            self.deletion = false;
+            self.force_split.store(false, Relaxed);
+            self.debug_random_split_join.store(false, Relaxed);
+        }
     }
 }
 
 impl Drop for CATree {
     fn drop(&mut self) {
-        self.root.take_all(&mut Vec::new());
+        let mut reds = isize::MAX;
+        self.free_table_continue(&mut reds);
     }
 }
 

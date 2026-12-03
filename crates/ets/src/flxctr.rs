@@ -3,14 +3,13 @@
 //! Port of erts/emulator/beam/erl_flxctr.c and erl_flxctr.h, OTP-29.1.1.
 //!
 //! A decentralized counter keeps its slots in an array that is replaced as a whole by
-//! [`FlxCtr::snapshot`]: the caller swaps in a fresh array, and once every thread has passed a
+//! [`FlxCtr::try_begin_snapshot`]: the caller swaps in a fresh array, and once every thread has passed a
 //! thread progress point nobody can still add to the old one, so the old slots are summed into
-//! a result and into slot 0 of the new array. The process that asked is suspended meanwhile
-//! (the [`SnapshotHost`] does that, as `erts_suspend` and `erts_schedule_thr_prgr_later_op`
-//! are called from `erts_flxctr_snapshot` in erts).
+//! a result and into slot 0 of the new array. The VM suspends the caller until then.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicPtr, Ordering};
+
+mod raw;
 
 /// `ERTS_FLXCTR_ATOMICS_PER_CACHE_LINE`: counters in one [`FlxCtr`] (`ERTS_CACHE_LINE_SIZE` 64).
 pub const ATOMICS_PER_CACHE_LINE: usize = 8;
@@ -75,9 +74,7 @@ fn create_decentralized_ctr_array(nr_of_counters: usize) -> *mut CtrArray {
 
 /// `FLXCTR_FREE` of an array.
 fn free_array(array: *mut CtrArray) {
-    // SAFETY: `array` came from `create_decentralized_ctr_array` and the caller owns it: it was
-    // unlinked from its counter (or never linked) and thread progress excluded every adder.
-    drop(unsafe { Box::from_raw(array) });
+    drop(raw::take_array(array));
 }
 
 /// `ErtsFlxCtr`.
@@ -90,45 +87,11 @@ pub struct FlxCtr {
     counters_ptr: AtomicPtr<CtrArray>,
 }
 
-/// `ErtsFlxCtrSnapshotResult` (`ErtsFlxctrSnapshotResultType` and its fields).
-pub enum SnapshotResult {
-    /// `ERTS_FLXCTR_TRY_AGAIN_AFTER_TRAP`: the caller traps and calls again after it woke up.
-    TryAgainAfterTrap,
-    /// `ERTS_FLXCTR_DONE`: the counters, indexed by counter number.
-    Done([isize; ATOMICS_PER_CACHE_LINE]),
-    /// `ERTS_FLXCTR_GET_RESULT_AFTER_TRAP`: the caller traps with this state and reads the
-    /// counters from it after it woke up.
-    GetResultAfterTrap(Arc<SnapshotState>),
-}
-
-/// `DecentralizedReadSnapshotInfo.result`: filled by the thread progress operation before the
-/// suspended caller is resumed.
-#[derive(Default)]
-pub struct SnapshotState {
-    result: [AtomicIsize; ATOMICS_PER_CACHE_LINE],
-}
-
-impl SnapshotState {
-    /// `erts_flxctr_get_snapshot_result_after_trap`.
-    pub fn result(&self, counter_nr: usize) -> isize {
-        self.result[counter_nr].load(Ordering::Acquire)
-    }
-}
-
-/// The process side of a snapshot: `erts_suspend`, `ERTS_VBUMP_ALL_REDS`, the process
-/// reference and `erts_schedule_thr_prgr_later_op` of erl_flxctr.c (`suspend_until_thr_prg`,
-/// `erts_flxctr_snapshot`), which the VM provides because this crate has no processes.
-pub trait SnapshotHost {
-    /// Suspend the calling process and run `op` once thread progress happened, then resume the
-    /// process unless it is exiting (`thr_prg_wake_up_and_count`, `thr_prg_wake_up_later`).
-    fn suspend_and_run_later(&mut self, op: Box<dyn FnOnce() + Send + 'static>);
-}
-
 /// A raw array pointer handed to a thread progress operation.
 #[derive(Clone, Copy)]
 struct ArrayPtr(*mut CtrArray);
 
-// SAFETY: the pointer is owned by the operation that carries it (see `snapshot`); the array is
+// SAFETY: the pointer is owned by the operation that carries it; the array is
 // only made of atomics.
 unsafe impl Send for ArrayPtr {}
 // SAFETY: as for `Send`: the array is only atomics, and thread progress excludes adders before
@@ -137,7 +100,6 @@ unsafe impl Sync for ArrayPtr {}
 
 /// The arrays of a decentralized snapshot after the pointer swap, before thread progress.
 // Port of erl_flxctr.c (`DecentralizedReadSnapshotInfo` array/next_array fields), OTP-29.1.1.
-#[derive(Clone, Copy)]
 pub struct BegunSnapshot {
     old: ArrayPtr,
     new: ArrayPtr,
@@ -282,46 +244,6 @@ impl FlxCtr {
         }
     }
 
-    /// `erts_flxctr_suspend_until_thr_prg_if_snapshot_ongoing`: whether the caller got suspended
-    /// and has to trap.
-    pub fn suspend_until_thr_prg_if_snapshot_ongoing(&self, host: &mut dyn SnapshotHost) -> bool {
-        if self.is_snapshot_ongoing() {
-            suspend_until_thr_prg(host);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// `erts_flxctr_snapshot`: an atomic read of every counter.
-    pub fn snapshot(&self, host: &mut dyn SnapshotHost) -> SnapshotResult {
-        if !self.is_decentralized {
-            let mut result = [0; ATOMICS_PER_CACHE_LINE];
-            for (counter_nr, value) in result.iter_mut().enumerate().take(self.nr_of_counters) {
-                *value = self.read_centralized(counter_nr);
-            }
-            return SnapshotResult::Done(result);
-        }
-        match self.try_begin_snapshot() {
-            None => {
-                suspend_until_thr_prg(host);
-                SnapshotResult::TryAgainAfterTrap
-            }
-            Some(work) => {
-                let state = Arc::new(SnapshotState::default());
-                let info_state = Arc::clone(&state);
-                host.suspend_and_run_later(Box::new(move || {
-                    let mut result = [0; ATOMICS_PER_CACHE_LINE];
-                    work.complete(&mut result);
-                    for (counter_nr, value) in result.iter().enumerate() {
-                        info_state.result[counter_nr].store(*value, Ordering::Release);
-                    }
-                }));
-                SnapshotResult::GetResultAfterTrap(state)
-            }
-        }
-    }
-
     /// Swap in a fresh array for a snapshot, or `None` when the caller must trap and retry.
     // Port of erts/emulator/beam/erl_flxctr.c:268 (`erts_flxctr_snapshot` swap), OTP-29.1.1.
     pub fn try_begin_snapshot(&self) -> Option<BegunSnapshot> {
@@ -350,16 +272,13 @@ impl FlxCtr {
 }
 
 impl BegunSnapshot {
-    /// `thr_prg_wake_up_and_count` without the process resume: fill `result` and free arrays.
+    /// Gather the counts and publish the new array. The returned old array is released
+    /// under the requester's STATUS lock after resuming it.
     // Port of erts/emulator/beam/erl_flxctr.c:75 (`thr_prg_wake_up_and_count`), OTP-29.1.1.
-    pub fn complete(self, result: &mut [isize]) {
+    pub fn complete(self, result: &mut [isize]) -> impl Sized + use<> {
         thr_prg_wake_up_and_count(self.old, self.new, self.nr_of_counters, result);
+        raw::take_array(self.old.0)
     }
-}
-
-/// `suspend_until_thr_prg`.
-fn suspend_until_thr_prg(host: &mut dyn SnapshotHost) {
-    host.suspend_and_run_later(Box::new(|| {}));
 }
 
 /// `thr_prg_wake_up_and_count`, run once thread progress made the old `array` quiescent.
@@ -369,8 +288,8 @@ fn thr_prg_wake_up_and_count(
     nr_of_counters: usize,
     result: &mut [isize],
 ) {
-    // SAFETY: both arrays are alive: `array` is freed below, and `next` is freed by whoever
-    // loses the status exchange below.
+    // SAFETY: both arrays are alive: the operation owns `array`, and `next` is freed by
+    // whoever loses the status exchange below.
     let (old, new) = unsafe { (&*array.0, &*next.0) };
     for slot in result.iter_mut() {
         *slot = 0;
@@ -395,7 +314,6 @@ fn thr_prg_wake_up_and_count(
     {
         free_array(next.0);
     }
-    free_array(array.0);
 }
 
 impl Drop for FlxCtr {
@@ -432,30 +350,9 @@ impl Drop for FlxCtr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    /// Runs the operation at once, like a thread progress point that is already reached.
-    struct Immediate(usize);
-
-    impl SnapshotHost for Immediate {
-        fn suspend_and_run_later(&mut self, op: Box<dyn FnOnce() + Send + 'static>) {
-            self.0 += 1;
-            op();
-        }
-    }
-
-    /// Keeps the operation until `run` is called.
-    #[derive(Default)]
-    struct Deferred(Mutex<Vec<Box<dyn FnOnce() + Send + 'static>>>);
-
-    impl SnapshotHost for &Deferred {
-        fn suspend_and_run_later(&mut self, op: Box<dyn FnOnce() + Send + 'static>) {
-            self.0.lock().unwrap().push(op);
-        }
-    }
 
     #[test]
-    fn centralized_counters_read_and_snapshot() {
+    fn centralized_counters_read_and_reset() {
         let counters = FlxCtr::new(false, 2);
         counters.add(0, 5);
         counters.inc(0);
@@ -464,12 +361,6 @@ mod tests {
         assert_eq!(counters.read_centralized(0), 6);
         assert_eq!(counters.read_approx(1), 0);
         assert_eq!(counters.nr_of_allocated_bytes(), 0);
-        let mut host = Immediate(0);
-        let SnapshotResult::Done(result) = counters.snapshot(&mut host) else {
-            panic!("a centralized snapshot is done at once");
-        };
-        assert_eq!(&result[..2], &[6, 0]);
-        assert_eq!(host.0, 0);
         counters.reset(0);
         assert_eq!(counters.read_centralized(0), 0);
     }
@@ -481,11 +372,10 @@ mod tests {
         counters.add(1, -3);
         assert!(counters.is_decentralized());
         assert!(counters.nr_of_allocated_bytes() > 0);
-        let mut host = Immediate(0);
-        let SnapshotResult::GetResultAfterTrap(state) = counters.snapshot(&mut host) else {
-            panic!("a decentralized snapshot traps");
-        };
-        assert_eq!((state.result(0), state.result(1)), (7, -3));
+        let snapshot = counters.try_begin_snapshot().unwrap();
+        let mut result = [0; ATOMICS_PER_CACHE_LINE];
+        drop(snapshot.complete(&mut result));
+        assert_eq!(&result[..2], &[7, -3]);
         assert!(!counters.is_snapshot_ongoing());
         assert_eq!(counters.read_approx(0), 7);
         assert_eq!(counters.read_approx(1), -3);
@@ -497,36 +387,24 @@ mod tests {
     fn a_second_snapshot_waits_while_the_first_is_ongoing() {
         let counters = FlxCtr::new(true, 2);
         counters.add(0, 2);
-        let pending = Deferred::default();
-        let first = counters.snapshot(&mut &pending);
-        assert!(matches!(first, SnapshotResult::GetResultAfterTrap(_)));
+        let first = counters.try_begin_snapshot().unwrap();
         assert!(counters.is_snapshot_ongoing());
-        assert!(matches!(
-            counters.snapshot(&mut &pending),
-            SnapshotResult::TryAgainAfterTrap
-        ));
-        assert!(counters.suspend_until_thr_prg_if_snapshot_ongoing(&mut Immediate(0)));
-        let ops: Vec<_> = pending.0.lock().unwrap().drain(..).collect();
-        assert_eq!(ops.len(), 2);
-        for op in ops {
-            op();
-        }
+        assert!(counters.try_begin_snapshot().is_none());
+        let mut result = [0; ATOMICS_PER_CACHE_LINE];
+        drop(first.complete(&mut result));
+        assert_eq!(result[0], 2);
         assert!(!counters.is_snapshot_ongoing());
         assert_eq!(counters.read_approx(0), 2);
-        assert!(!counters.suspend_until_thr_prg_if_snapshot_ongoing(&mut Immediate(0)));
     }
 
     #[test]
     fn destroy_during_a_snapshot_leaves_the_free_to_the_operation() {
         let counters = FlxCtr::new(true, 2);
-        let pending = Deferred::default();
-        let SnapshotResult::GetResultAfterTrap(_) = counters.snapshot(&mut &pending) else {
-            panic!("trap expected");
-        };
+        counters.add(0, 2);
+        let snapshot = counters.try_begin_snapshot().unwrap();
         drop(counters);
-        let ops: Vec<_> = pending.0.lock().unwrap().drain(..).collect();
-        for op in ops {
-            op();
-        }
+        let mut result = [0; ATOMICS_PER_CACHE_LINE];
+        drop(snapshot.complete(&mut result));
+        assert_eq!(result[0], 2);
     }
 }

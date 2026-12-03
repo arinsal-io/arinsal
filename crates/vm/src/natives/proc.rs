@@ -973,11 +973,15 @@ fn process_info_aux(
         }
         // Port of erts/emulator/beam/erl_message.c:1006 (message queue data info), OTP-29.1.1.
         25 => {
-            let rp = src.read(process);
+            // ERTS_PI_FLAG_FORCE_SIG_SEND: read in the context of `rp` itself, which may cache
+            // the decode size of its undecoded messages.
+            debug_assert!(!matches!(src, InfoSource::Other(_)));
+            let rp = &mut *process;
             let mut value = rp.heap.total_heap_size_words();
             // Port of erts/emulator/beam/erl_bif_info.c:2021-2044, OTP-29.1.1.
             if rp.message_queue_data() == crate::process::MessageQueueData::OnHeap {
-                value = value.saturating_add(rp.inbox.attached_message_words());
+                let runtime = rp.runtime;
+                value = value.saturating_add(rp.inbox.attached_message_words(runtime));
                 *info_reds = info_reds.saturating_add((rp.heap.abi.sig_qs.mq_len / 4) as i32);
             }
             info_uint(factory, process, *reserve, value)

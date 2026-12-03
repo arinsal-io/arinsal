@@ -265,6 +265,50 @@ impl Segtab {
         unsafe { self.remove_seg_raw(nslots) }
     }
 
+    // Port of erts/emulator/beam/erl_db_hash.c (free_seg), OTP-29.1.1.
+    pub(crate) fn free_seg(
+        &mut self,
+        nslots: usize,
+        nactive: usize,
+        counters: &crate::flxctr::FlxCtr,
+    ) -> (usize, isize) {
+        let (segment, slots) = if nslots == FIRST_SEGSZ {
+            let segment = std::mem::replace(&mut self.first_segtab[0], ptr::null_mut());
+            (
+                RemovedSegment {
+                    segment,
+                    retired: ptr::null_mut(),
+                },
+                FIRST_SEGSZ,
+            )
+        } else {
+            (self.remove_seg(nslots), EXT_SEGSZ)
+        };
+        let mask = EXT_SEGSZ - 1;
+        let (active, last) = if slots == FIRST_SEGSZ {
+            (FIRST_SEGSZ, FIRST_SEGSZ - 1)
+        } else if nactive < nslots {
+            // BUCKET indexes by the absolute slot, so a partially active segment can wrap.
+            ((nactive - FIRST_SEGSZ) & mask, (nactive - 1) & mask)
+        } else {
+            (EXT_SEGSZ, mask)
+        };
+        let mut records = 0;
+        // SAFETY: the unlinked segment and all its buckets are exclusively owned here.
+        let buckets = unsafe { std::slice::from_raw_parts_mut(segment.segment, slots) };
+        for offset in 0..active {
+            let index = last.wrapping_sub(offset) & mask;
+            let mut row = buckets[index].get_mut().head.take();
+            while let Some(mut object) = row {
+                row = object.prefix.next.take();
+                counters.add(crate::MEM_COUNTER_ID, -(object.db_size_words() as isize));
+                records += 1;
+            }
+        }
+        segment.dealloc_slots(false, slots);
+        (slots, records)
+    }
+
     /// Unlink the top segment after its last active bucket has been removed under its hash lock.
     pub(crate) fn remove_seg_resizing(
         &self,
@@ -297,7 +341,9 @@ impl Segtab {
 impl Drop for Segtab {
     fn drop(&mut self) {
         debug_assert!(self.ext_segtab.get_mut().is_null());
-        free_segment(self.first_segtab[0], FIRST_SEGSZ);
+        if !self.first_segtab[0].is_null() {
+            free_segment(self.first_segtab[0], FIRST_SEGSZ);
+        }
     }
 }
 
@@ -311,6 +357,10 @@ impl RemovedSegment {
     /// Release a segment once bucket locks are released, retiring the directory at thread progress.
     // Port of erl_db_hash.c (dealloc_seg), OTP-29.1.1.
     pub(crate) fn dealloc(self, concurrent: bool) {
+        self.dealloc_slots(concurrent, EXT_SEGSZ);
+    }
+
+    fn dealloc_slots(self, concurrent: bool, slots: usize) {
         if !self.retired.is_null() {
             if concurrent {
                 // SAFETY: the header has been unlinked and will only be used by old readers
@@ -331,7 +381,7 @@ impl RemovedSegment {
                 dealloc_ext_segtab(self.retired.cast());
             }
         }
-        free_segment(self.segment, EXT_SEGSZ);
+        free_segment(self.segment, slots);
     }
 }
 
@@ -458,6 +508,15 @@ impl HashLocks {
                 .entry
                 .nitems
         })
+    }
+
+    // Port of erts/emulator/beam/erl_db_hash.c (get_nitems_from_locks_or_counter), OTP-29.1.1.
+    pub(crate) fn count_items(&self) -> isize {
+        let slots = self.entries(self.slots.expect("decentralized hash counters"));
+        slots[..NLOCKS_WITH_ITEM_COUNTERS]
+            .iter()
+            .map(|slot| slot.entry.nitems.load(Ordering::Relaxed))
+            .fold(0, isize::wrapping_add)
     }
 
     /// Clear all lock statistics under the exclusive table lock.

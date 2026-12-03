@@ -3,16 +3,122 @@
 //! Port of erts/emulator/beam/erl_proc_sig_queue.c (send_gen_exit_signal,
 //! get_exit_signal_data and get_heap_frag_eterm), OTP-29.1.1.
 //! Port of erts/emulator/beam/erl_message.h (ErtsMessageRef, ErtsMessage), OTP-29.1.1.
+//! Port of erts/emulator/beam/erl_message.c (erts_try_alloc_message_on_heap), OTP-29.1.1.
 
 use super::{FragmentMut, HeapFragment, NodeFragment, OwnedSignal, SignalHost};
-use crate::Term;
+use crate::heap::{ErlOffHeap, link_magic_thing, link_node_thing};
 use crate::raw::{
     load, message_fragment_alloc_size, message_fragment_mem, message_fragment_used_size, store,
     term_from_bits,
 };
+use crate::{HeapAlloc, MagicBin, Node, OwnedBinaryRef, ProcessHeap, RefcBinary, Term};
+use std::mem::size_of;
 use std::os::fd::RawFd;
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// A reserved `hp` range and its `ErlOffHeap`, as returned by `erts_alloc_message_heap`.
+pub struct MessageHeapBuilder<'a> {
+    hp: *mut u64,
+    end: *mut u64,
+    ohp: &'a mut ErlOffHeap,
+}
+
+impl MessageHeapBuilder<'_> {
+    /// Reserve a block with `HAlloc` and return its unused tail after the build.
+    // Port of erts/emulator/beam/erl_message.c (erts_try_alloc_message_on_heap,
+    // erts_factory_proc_prealloc_init and erts_factory_close), OTP-29.1.1.
+    pub fn with_process_heap<R>(
+        heap: &mut ProcessHeap,
+        words: usize,
+        build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> R,
+    ) -> R {
+        let hp = heap.alloc_halloc(words);
+        let end = hp.wrapping_add(words);
+        let mut builder = MessageHeapBuilder {
+            hp,
+            end,
+            ohp: &mut heap.abi.off_heap,
+        };
+        let result = build(&mut builder);
+        let used_end = builder.hp;
+        heap.release_halloc_tail(end, used_end);
+        result
+    }
+}
+
+impl FragmentMut<'_> {
+    /// Build in the remaining words of the fragment and publish the final cursor as `used_size`.
+    // Port of erts/emulator/beam/erl_message.c (erts_try_alloc_message_on_heap,
+    // erts_factory_trim_and_close), OTP-29.1.1.
+    pub fn build_message_heap<R>(
+        &mut self,
+        build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> R,
+    ) -> R {
+        let start = self.as_ptr();
+        let fragment = self.fragment();
+        let mut builder = MessageHeapBuilder {
+            hp: start.wrapping_add(fragment.used_size),
+            end: start.wrapping_add(fragment.alloc_size),
+            ohp: &mut fragment.off_heap,
+        };
+        let result = build(&mut builder);
+        fragment.used_size = (builder.hp.addr() - start.addr()) / size_of::<u64>();
+        result
+    }
+}
+
+impl HeapAlloc for MessageHeapBuilder<'_> {
+    #[inline]
+    fn alloc(&mut self, words: usize) -> Option<*mut u64> {
+        if words > (self.end.addr() - self.hp.addr()) / size_of::<u64>() {
+            return None;
+        }
+        let hp = self.hp;
+        self.hp = hp.wrapping_add(words);
+        Some(hp)
+    }
+
+    fn release_needs_filler(&self, end: *mut u64, _start: *mut u64) -> bool {
+        end != self.hp
+    }
+
+    fn release(&mut self, end: *mut u64, start: *mut u64) {
+        if end == self.hp {
+            self.hp = start;
+        }
+    }
+
+    fn retain_binary(&mut self, _binary: Arc<RefcBinary>) {}
+
+    fn link_bin_ref(
+        &mut self,
+        bin_ref: *mut u64,
+        _writable: bool,
+        overhead_words: u64,
+        owner: Option<OwnedBinaryRef>,
+    ) {
+        store(bin_ref.wrapping_add(2).addr(), self.ohp.first as u64);
+        self.ohp.first = bin_ref.addr();
+        if let Some(owner) = owner {
+            owner.transfer_to_bin_ref(bin_ref);
+        }
+        self.ohp.overhead = self.ohp.overhead.saturating_add(overhead_words);
+    }
+
+    fn link_node(&mut self, thing: *mut u64, node: Node) {
+        link_node_thing(&mut self.ohp.first, thing, node);
+    }
+
+    fn link_magic_ref(&mut self, thing: *mut u64, owner: MagicBin) {
+        link_magic_thing(&mut self.ohp.first, &mut self.ohp.overhead, thing, owner);
+    }
+
+    fn supports_magic(&self) -> bool {
+        true
+    }
+}
 
 // SAFETY: mutable access to the factory is required to produce heap or release its fragments.
 // Shared references expose neither its unfinished words nor the off-heap cursor.
@@ -217,17 +323,28 @@ pub struct ExitSignalData {
 impl ExitSignalData {
     /// Number of words following the heap terms.
     pub const WORDS: usize = 4;
+    /// `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS`.
+    const NORMAL_KILLS: u64 = 1;
+    /// `ERTS_SIG_LNK_X_FLAG_CONNECTION_LOST`.
     const CONNECTION_LOST: u64 = 2;
 
-    /// The link union member for a connection-loss exit.
-    pub fn link(connection_id: Option<u32>) -> Term {
-        term_from_bits(connection_id.map_or(0, |id| u64::from(id) << 32 | Self::CONNECTION_LOST))
+    /// The `u.link` member: `flags` in the low half, `connection_id` in the high half.
+    pub fn link(normal_kills: bool, connection_id: Option<u32>) -> Term {
+        let lost = connection_id.map_or(0, |id| u64::from(id) << 32 | Self::CONNECTION_LOST);
+        term_from_bits(lost | if normal_kills { Self::NORMAL_KILLS } else { 0 })
     }
 
     /// Connection whose failure generated the exit, when the flag is set.
     pub fn connection_id(self) -> Option<u32> {
         let link = self.reference.word();
         (link & Self::CONNECTION_LOST != 0).then_some((link >> 32) as u32)
+    }
+
+    /// `xsigd->u.link.flags & ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS`. erts reads the union as
+    /// `u.link` also for a signal with `u.ref`: a boxed reference has tag `0b10`, so bit 0
+    /// (the flag) is clear in that case.
+    pub fn normal_kills(self) -> bool {
+        self.reference.word() & Self::NORMAL_KILLS != 0
     }
 }
 
@@ -236,10 +353,7 @@ impl FragmentMut<'_> {
     pub fn set_exit_signal_data(&mut self, data: ExitSignalData) {
         let header = self.header.as_ptr();
         let used = message_fragment_used_size(header);
-        assert_eq!(
-            message_fragment_alloc_size(header),
-            used + ExitSignalData::WORDS
-        );
+        assert!(message_fragment_alloc_size(header) >= used + ExitSignalData::WORDS);
         let tail = message_fragment_mem(header).wrapping_add(used);
         for (index, word) in [data.message, data.from, data.reason, data.reference]
             .into_iter()
@@ -267,15 +381,65 @@ impl FragmentMut<'_> {
         }
     }
 
-    /// Write the tag in the freshly built DOWN tuple.
-    pub fn set_down_tag(&mut self, tag: Term) {
+    /// `tpl[1] = tag` of the DOWN tuple `xsigd->message`, which lives in this signal's
+    /// fragment chain (the inline fragment, or the decode buffer of a reason from another node).
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_incoming,
+    // ERTS_SIG_Q_OP_MONITOR_DOWN, ERTS_ML_FLG_TAG), OTP-29.1.1.
+    pub fn set_down_tag(&mut self, message: Term, tag: Term) {
+        assert_eq!(message.word() & 3, 2, "a boxed DOWN tuple");
+        let tuple = (message.word() - 2) as usize;
+        assert_eq!(
+            load(tuple),
+            5 << 6 | crate::ARITY,
+            "a prepared DOWN 5-tuple"
+        );
+        store(tuple + size_of::<u64>(), tag.word());
+    }
+
+    /// `erts_make_dist_ext_copy(dist_ext, hp)` after `ErtsExitSignalData` of a combined exit
+    /// signal from another node whose message was not fragmented.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (send_gen_exit_signal), OTP-29.1.1.
+    pub fn place_exit_dist_ext(&mut self, edep: crate::dist_ext::ErtsDistExternal) {
+        crate::raw::dist_ext::place_dist_ext_at(self.header, ExitSignalData::WORDS, edep);
+    }
+
+    /// `hfrag->next = dist_ext_hfrag` of a combined exit signal from another node whose message
+    /// was fragmented: the buffer holds the `ErtsDistExternal` at its used size.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (send_gen_exit_signal), OTP-29.1.1.
+    pub fn set_exit_dist_ext_hfrag(&mut self, hfrag: crate::dist_ext::DistExtFragment) {
         let header = self.header.as_ptr();
-        let mem = message_fragment_mem(header);
-        let used = message_fragment_used_size(header);
-        assert!(used >= 6, "a prepared DOWN tuple ends the used area");
-        let tuple = mem.wrapping_add(used - 6);
-        debug_assert_eq!(load(tuple.addr()), 5 << 6 | crate::ARITY);
-        store(tuple.wrapping_add(1).addr(), tag.word());
+        assert!(crate::raw::message_fragment_next(header).is_null());
+        let data = hfrag.into_message_data();
+        let next = data.header().expect("the dist ext buffer");
+        std::mem::forget(data);
+        crate::raw::message_fragment_set_next(header, next.as_ptr());
+    }
+
+    /// `get_external_non_msg_signal` of an exit signal whose reason is not yet decoded.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (get_external_non_msg_signal),
+    // OTP-29.1.1.
+    pub fn exit_dist_ext(&mut self) -> &mut crate::dist_ext::ExternalHeader {
+        // The contract of get_dist_ext_at: send_gen_exit_signal placed the descriptor and only
+        // the decode or the cleanup frees it; this handle borrows the node exclusively.
+        let next = crate::raw::message_fragment_next(self.header.as_ptr());
+        match NonNull::new(next) {
+            None => crate::raw::dist_ext::get_dist_ext_at(self.header, ExitSignalData::WORDS),
+            Some(next) => crate::raw::dist_ext::get_dist_ext(next),
+        }
+    }
+
+    /// The decoded reason of an exit signal from another node, built with its `message`
+    /// tuple in `hfrag`: `xsigd->message`, `xsigd->reason`, `erts_free_dist_ext_copy(edep)`, and
+    /// `hfrag` chained after the inline fragment.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_decode_dist, non-message
+    // signal), OTP-29.1.1.
+    pub fn set_decoded_exit(&mut self, message: Term, reason: Term, hfrag: NodeFragment) {
+        free_exit_dist_ext(self.header);
+        let header = self.header.as_ptr();
+        let tail = message_fragment_mem(header).wrapping_add(message_fragment_used_size(header));
+        store(tail.addr(), message.word());
+        store(tail.wrapping_add(2).addr(), reason.word());
+        self.attach_message_buffer(hfrag);
     }
 
     /// Put a standalone fragment after this combined message's inline fragment.
@@ -532,6 +696,47 @@ pub(super) fn resize_message_buffer(fragment: &mut super::NodeFragment, root: &m
     );
 }
 
+impl<T: SignalHost> OwnedSignal<T> {
+    /// Trim a built message's inline fragment and adjust the root if its node moves.
+    // Port of erts/emulator/beam/erl_message.h (erts_shrink_message) and erl_message.c
+    // (erts_realloc_shrink_message), OTP-29.1.1.
+    pub fn shrink_message(&mut self, root: &mut Term) {
+        let header = self.header().expect("message has an inline fragment");
+        let used = message_fragment_used_size(header.as_ptr());
+        let allocated = message_fragment_alloc_size(header.as_ptr());
+        if used >= allocated - allocated / 16 {
+            return;
+        }
+        assert_ne!(used, 0);
+        let old_start = message_fragment_mem(header.as_ptr()).addr();
+        let old_layout = super::message_node_layout(allocated);
+        let layout = super::message_node_layout(used);
+        let header_offset = super::ErtsMessageRef::HFRAG_OFFSET;
+        let memory = arinsal_alloc::typed::erts_realloc(
+            super::ErtsAlcType::MSG,
+            self.node.get().cast(),
+            old_layout.size(),
+            layout.size(),
+        )
+        .expect("message resize");
+        self.node.set(memory.cast());
+        let new_header = memory
+            .as_ptr()
+            .wrapping_add(header_offset)
+            .cast::<HeapFragment>();
+        // SAFETY: this unqueued node owns the initialized header preserved by realloc.
+        let header = unsafe { &mut *new_header };
+        header.alloc_size = used;
+        crate::gc::offset_message_fragment(
+            message_fragment_mem(new_header),
+            used,
+            old_start,
+            &mut header.off_heap,
+            root,
+        );
+    }
+}
+
 impl FragmentMut<'_> {
     /// Store `ErtsSyncSuspendRequest` beyond the fragment's used heap words.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_sync_suspend), OTP-29.1.1.
@@ -658,4 +863,24 @@ pub(crate) fn altact_heap_frag(info: Term) -> NodeFragment {
     // SAFETY: the info tuple names the message buffer the sender handed over with the signal
     // (`into_message_buffer`), owned by the signal until it is converted or cleaned up.
     unsafe { from_message_buffer(header) }
+}
+
+/// `erts_free_dist_ext_copy(get_external_non_msg_signal(sig))` of an undecoded exit signal
+/// whose inline fragment is at `header`.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_cleanup_non_msg_signal,
+// get_external_non_msg_signal), OTP-29.1.1.
+pub(super) fn free_exit_dist_ext(header: NonNull<HeapFragment>) {
+    match NonNull::new(crate::raw::message_fragment_next(header.as_ptr())) {
+        None => crate::raw::dist_ext::free_dist_ext_copy_at(header, ExitSignalData::WORDS),
+        Some(next) => crate::raw::dist_ext::free_dist_ext_copy(next),
+    }
+}
+
+/// `ERTS_SIG_IS_GEN_EXIT_EXTERNAL`: `is_non_value(xsigd->reason)` of the exit signal whose
+/// inline fragment is at `header`.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_IS_GEN_EXIT_EXTERNAL), OTP-29.1.1.
+pub(super) fn gen_exit_is_external(header: NonNull<HeapFragment>) -> bool {
+    let header = header.as_ptr();
+    let tail = message_fragment_mem(header).wrapping_add(message_fragment_used_size(header));
+    term_from_bits(load(tail.wrapping_add(2).addr())).is_non_value()
 }

@@ -145,7 +145,7 @@ pub(super) struct SourceInsertOptions {
 /// Port of the bucket head in `struct segment` in erl_db_hash.c.
 #[derive(Default)]
 pub(super) struct HashBucket {
-    head: Option<HashDbTerm>,
+    pub(super) head: Option<HashDbTerm>,
 }
 
 /// Result of one object callback in `match_traverse`'s write walk.
@@ -625,6 +625,28 @@ impl HashStorage {
         decentralized_counters: bool,
         read_concurrency: bool,
     ) -> Self {
+        let (segtab, locks, initial_slots) = Self::create_hash(write_concurrency, read_concurrency);
+        let table = Self {
+            segtab,
+            locks,
+            counters: FlxCtr::new(decentralized_counters, 2),
+            nactive: AtomicUsize::new(initial_slots),
+            szm: AtomicUsize::new(initial_slots.next_power_of_two() - 1),
+            nslots: AtomicUsize::new(initial_slots),
+            initial_slots,
+            shrink_limit: AtomicUsize::new(0),
+            is_resizing: AtomicBool::new(false),
+            fixdel: FixedDeletions::new(),
+        };
+        table.calc_shrink_limit(initial_slots);
+        table
+    }
+
+    // Port of erts/emulator/beam/erl_db_hash.c (db_create_hash), OTP-29.1.1.
+    fn create_hash(
+        write_concurrency: WriteConcurrency,
+        read_concurrency: bool,
+    ) -> (Segtab, HashLocks, usize) {
         let nlocks = match write_concurrency {
             WriteConcurrency::Disabled => 1,
             WriteConcurrency::Enabled | WriteConcurrency::Auto => 64,
@@ -639,20 +661,11 @@ impl HashStorage {
             segtab.alloc_seg(initial_slots);
             initial_slots += EXT_SEGMENT;
         }
-        let table = Self {
+        (
             segtab,
-            locks: HashLocks::new(nlocks, read_concurrency),
-            counters: FlxCtr::new(decentralized_counters, 2),
-            nactive: AtomicUsize::new(initial_slots),
-            szm: AtomicUsize::new(initial_slots.next_power_of_two() - 1),
-            nslots: AtomicUsize::new(initial_slots),
+            HashLocks::new(nlocks, read_concurrency),
             initial_slots,
-            shrink_limit: AtomicUsize::new(0),
-            is_resizing: AtomicBool::new(false),
-            fixdel: FixedDeletions::new(),
-        };
-        table.calc_shrink_limit(initial_slots);
-        table
+        )
     }
 
     /// Port of erts/emulator/beam/erl_db_hash.c (hash_to_ix), OTP-29.1.1.
@@ -721,6 +734,16 @@ impl HashStorage {
         self.counters.read_approx(NITEMS_COUNTER_ID).max(0) as usize
     }
 
+    // Port of erts/emulator/beam/erl_db_hash.c (get_nitems_from_locks_or_counter), OTP-29.1.1.
+    pub(super) fn count_items_exclusive(&self) -> usize {
+        let count = if self.is_decentralized_ctrs() {
+            self.locks.count_items()
+        } else {
+            self.counters.read_centralized(NITEMS_COUNTER_ID)
+        };
+        count as usize
+    }
+
     /// `DbTable.common.counters`.
     pub(super) fn counters(&self) -> &FlxCtr {
         &self.counters
@@ -735,10 +758,6 @@ impl HashStorage {
     /// Return the table-owned object words from the memory counter.
     pub(super) fn object_memory_words(&self) -> isize {
         self.counters.read_approx(MEM_COUNTER_ID)
-    }
-
-    pub(super) fn reset_object_memory(&self) {
-        self.counters.reset(MEM_COUNTER_ID);
     }
 
     /// `RESET_NITEMS`.
@@ -1565,73 +1584,6 @@ impl HashStorage {
         }
     }
 
-    /// Pseudo-delete every object at once, for callers that hold the table exclusively.
-    // Port of erts/emulator/beam/erl_db_hash.c (db_mark_all_deleted_hash), OTP-29.1.1.
-    pub(super) fn mark_all_deleted(&mut self) {
-        self.counters.add(MEM_COUNTER_ID, FIXDEL_SIZE_WORDS);
-        assert!(self.fixdel.link(
-            FixedDeletionState {
-                slot: self.nactive() - 1,
-                all: true,
-                trap: false,
-            },
-            || 1,
-            0,
-        ));
-        for slot in 0..self.nactive() {
-            let mut node = self.segment_bucket_mut(slot).head.as_deref_mut();
-            while let Some(current) = node {
-                current.prefix.set_pseudo_deleted(true);
-                node = current.prefix.next.as_deref_mut();
-            }
-        }
-    }
-
-    /// Free every object and return to the initial single-segment layout.
-    // Port of erts/emulator/beam/erl_db_hash.c (db_delete_all_objects_hash:
-    // db_free_table_continue_hash + db_create_hash), OTP-29.1.1.
-    pub(super) fn clear_buckets(
-        &mut self,
-        read_concurrency: bool,
-        resize_state: Option<&AtomicUsize>,
-    ) {
-        let fixdel_count = self.fixdel.clear();
-        self.add_object_memory(-(fixdel_count as isize) * FIXDEL_SIZE_WORDS);
-        let mut nslots = self.nslots.load(Ordering::Relaxed);
-        while nslots > self.initial_slots {
-            self.segtab.remove_seg(nslots).dealloc(false);
-            nslots -= EXT_SEGMENT;
-        }
-        for slot in 0..self.initial_slots {
-            self.segtab.bucket_exclusive(slot).head = None;
-        }
-        if self.locks.count() != 1 {
-            for index in 0..NLOCKS_WITH_ITEM_COUNTERS {
-                self.locks
-                    .nitems(index)
-                    .expect("fine locks")
-                    .store(0, Ordering::Relaxed);
-            }
-        }
-        if let Some(state) = resize_state {
-            if self.locks.count() > NLOCKS_WITH_ITEM_COUNTERS {
-                drop(
-                    self.locks
-                        .replace(NLOCKS_WITH_ITEM_COUNTERS, read_concurrency),
-                );
-            } else {
-                self.locks.reset_stats();
-            }
-            state.store(RESIZE_NORMAL, Ordering::Relaxed);
-        }
-        self.nactive.store(self.initial_slots, Ordering::Release);
-        self.szm.store(
-            self.initial_slots.next_power_of_two() - 1,
-            Ordering::Release,
-        );
-        self.set_nslots(self.initial_slots);
-    }
-
     /// Remove pseudo-deleted nodes once the last table fixation ends.
     // Port of erts/emulator/beam/erl_db_hash.c (db_unfix_table_hash), OTP-29.1.1.
     pub(super) fn unfix(&mut self, is_fixed: impl FnMut() -> bool) {
@@ -1643,29 +1595,62 @@ impl HashStorage {
         !self.fixdel.is_empty()
     }
 
-    /// Detach all buckets (and, for a table being deleted, the pseudo-deleted list) so they can
-    /// be released a few segments at a time, leaving the initial single-segment layout.
     // Port of erts/emulator/beam/erl_db_hash.c (db_free_table_continue_hash), OTP-29.1.1.
-    pub(super) fn take_garbage(
+    pub(super) fn free_table_continue(&mut self, reds: &mut isize) {
+        let mut fixdel = self.fixdel.detach();
+        while fixdel.pop_head().is_some() {
+            self.add_object_memory(-FIXDEL_SIZE_WORDS);
+            *reds -= 1;
+            if *reds < 0 {
+                self.fixdel.restore(fixdel);
+                return;
+            }
+        }
+        while *self.nslots.get_mut() != 0 {
+            let nslots = *self.nslots.get_mut();
+            let (slots, records) =
+                self.segtab
+                    .free_seg(nslots, *self.nactive.get_mut(), &self.counters);
+            self.set_nslots(nslots - slots);
+            *reds -= (EXT_SEGMENT / 64) as isize + records;
+            if *reds < 0 {
+                return;
+            }
+        }
+        self.locks = HashLocks::new(1, false);
+    }
+
+    // Port of erts/emulator/beam/erl_db_hash.c (db_delete_all_objects_hash), OTP-29.1.1.
+    pub(super) fn delete_all_objects_continue(
         &mut self,
+        reds: &mut isize,
+        fixed: bool,
+        write_concurrency: WriteConcurrency,
         read_concurrency: bool,
         resize_state: Option<&AtomicUsize>,
-    ) -> HashGarbage {
-        let nslots = self.nslots.load(Ordering::Relaxed);
-        let mut segments = Vec::new();
-        let mut start = 0;
-        let mut end = FIRST_SEGMENT;
-        while start < nslots {
-            let mut segment = Vec::with_capacity(end - start);
-            for slot in start..end.min(nslots) {
-                segment.push(std::mem::take(self.segtab.bucket_exclusive(slot)));
-            }
-            segments.push(segment);
-            start = end;
-            end += EXT_SEGMENT;
+    ) {
+        if fixed {
+            const LOOPS_PER_REDUCTION: isize = 8;
+            let mut loops = (*reds).max(0) * LOOPS_PER_REDUCTION;
+            *reds = if self.mark_deleted_from(&mut loops) {
+                loops.max(0) / LOOPS_PER_REDUCTION
+            } else {
+                -1
+            };
+            return;
         }
-        self.clear_buckets(read_concurrency, resize_state);
-        HashGarbage { segments }
+        self.free_table_continue(reds);
+        if *reds >= 0 {
+            (self.segtab, self.locks, self.initial_slots) =
+                Self::create_hash(write_concurrency, read_concurrency);
+            *self.nactive.get_mut() = self.initial_slots;
+            *self.szm.get_mut() = self.initial_slots.next_power_of_two() - 1;
+            self.set_nslots(self.initial_slots);
+            self.reset_nitems();
+            if let Some(state) = resize_state {
+                state.store(RESIZE_NORMAL, Ordering::Relaxed);
+            }
+        }
     }
 
     pub(super) fn key_count(&self, keypos: usize) -> usize {
@@ -2403,34 +2388,6 @@ fn take_in_bucket<H: HeapAlloc>(
 #[inline]
 fn exact_key(left: Term, right: Term) -> bool {
     arinsal_term::exact_eq(left, right)
-}
-
-/// Bucket storage detached from a table, released incrementally.
-pub struct HashGarbage {
-    segments: Vec<Vec<HashBucket>>,
-}
-
-impl HashGarbage {
-    /// Release up to `reds` reductions of work. Returns whether everything is done.
-    ///
-    /// Port of erts/emulator/beam/erl_db_hash.c (db_free_table_continue_hash), OTP-29.1.1.
-    pub(super) fn step(&mut self, reds: &mut isize) -> bool {
-        while let Some(mut segment) = self.segments.pop() {
-            let mut records = 0isize;
-            for bucket in segment.iter_mut() {
-                let mut node = bucket.head.take();
-                while let Some(mut current) = node {
-                    node = current.prefix.next.take();
-                    records += 1;
-                }
-            }
-            *reds -= (EXT_SEGMENT / 64) as isize + records;
-            if *reds < 0 {
-                return false;
-            }
-        }
-        true
-    }
 }
 
 #[cfg(test)]

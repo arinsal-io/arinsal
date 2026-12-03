@@ -941,8 +941,14 @@ unsafe fn continue_exit(
                 return false;
             }
             // erl_process.c:14359 (ERTS_CONTINUE_EXIT_USING_DB).
-            let done =
-                Process::exit_ets(runtime, &(*c_p).psd, ctx, &mut reds, &mut state.free_table);
+            let done = Process::exit_ets(
+                runtime,
+                &(*c_p).psd,
+                ctx.process(),
+                ctx.esdp(),
+                &mut reds,
+                &mut state.free_table,
+            );
             bump_fcalls(
                 &mut (*c_p).heap.abi.fcalls,
                 (initial - reds).clamp(i32::MIN as isize, i32::MAX as isize) as i32,

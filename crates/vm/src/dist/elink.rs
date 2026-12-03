@@ -261,28 +261,47 @@ pub(super) fn links_connection_down(
     }
 }
 
-/// Incoming `DOP_EXIT`/`DOP_PAYLOAD_EXIT` (`linked`) or `DOP_EXIT2`/`DOP_PAYLOAD_EXIT2`.
+/// Incoming `DOP_EXIT`/`DOP_PAYLOAD_EXIT` (`linked`) or `DOP_EXIT2`/`DOP_PAYLOAD_EXIT2` (also an
+/// exit `DOP_ALTACT_SIG_SEND`): `send_gen_exit_signal(NULL, dep->sysname, from, am_process, to,
+/// op, reason, dist_ext, hfrag, NIL, token, 0, 0, 0, prio)`. `to` is a pid or an alias of the
+/// process `pid`; `reason` is `THE_NON_VALUE` when `dist_ext` holds it encoded.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_link_exit and
 // erts_proc_sig_send_dist_exit), OTP-29.1.1.
+#[allow(clippy::too_many_arguments)] // The fields are those of send_gen_exit_signal.
 pub(super) fn send_dist_exit(
     scheduler: &arinsal_sched::Scheduler<crate::Process>,
+    sysname: arinsal_term::Atom,
     from: Term,
-    to: Pid,
+    to: Term,
+    pid: Pid,
     linked: bool,
-    reason: Message,
+    reason: Term,
+    dist_ext: Option<super::DistInput>,
+    token: Term,
+    prio: bool,
 ) {
-    // A dead process takes the signal along (dist.c: "Process not alive").
-    let _ = scheduler.signal_ordered_node(
+    use arinsal_term::message::sigtag;
+    let alias = to.is_pointer();
+    let node = Message::gen_exit_signal(
+        if linked {
+            sigtag::OP_EXIT_LINKED
+        } else {
+            sigtag::OP_EXIT
+        },
+        Term::atom(sysname),
         from,
-        to,
-        plain_event_node(Payload::Signal(Signal::DistExit(Box::new(
-            arinsal_sched::DistExitSignal {
-                from: arinsal_term::raw::InlineExternalPid::copy_from(from),
-                linked,
-                reason,
-            },
-        )))),
+        Term::atom(arinsal_term::atoms::PROCESS),
+        alias,
+        if alias { to } else { Term::NIL },
+        reason,
+        dist_ext,
+        token,
+        false,
+        None,
+        prio,
     );
+    // A dead process takes the signal along (dist.c: "Process not alive").
+    scheduler.proc_queue_signal(from, pid, node);
 }
 
 /// Incoming `DOP_UNLINK_ID` (`ack == false`) or `DOP_UNLINK_ID_ACK`.

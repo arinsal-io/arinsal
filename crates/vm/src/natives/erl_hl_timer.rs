@@ -145,13 +145,14 @@ fn bif_timer(process: &mut Process, args: &[Term], wrap: bool) -> Result<Term, V
             ref_words = esdp.erts_sched_make_ref_in_array();
             ref_words
         });
-        // The timeout tuple is the timer's queued message, so expiry enqueues it as it is.
-        let message = if wrap {
-            raw::copy_timeout_tuple(reference, message)?
-        } else {
-            Message::copy_from_timer(message)?
+        let setup = |message| {
+            arinsal_sched::erts_setup_bif_timer(&c_p, esdp, receiver, deadline, message, ref_words);
         };
-        arinsal_sched::erts_setup_bif_timer(&c_p, esdp, receiver, deadline, message, ref_words);
+        if wrap {
+            raw::with_timeout_tuple(reference, message, setup);
+        } else {
+            setup(message);
+        }
         Ok(reference)
     })
     .ok_or_else(no_scheduler)?

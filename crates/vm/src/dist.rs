@@ -895,7 +895,6 @@ fn net_message_dispatch(
     const FLG_NAME: u64 = 1 << 3;
     const FLG_EXIT: u64 = 1 << 4;
     let arity = parts.len();
-    let fragmented = matches!(edep, DistInput::Fragmented { .. });
     let dep = global_atoms().intern(sysname).map_err(|_| badarg())?.0;
     // `is_external_pid(from) && dep == external_pid_dist_entry(from)`.
     let dep_pid = |term: Term| ctl_external_pid(term).filter(|sysname| sysname.0 == dep);
@@ -1004,15 +1003,7 @@ fn net_message_dispatch(
             if !ctl_is_ref(to) {
                 return Err(badarg());
             }
-            erts_proc_sig_send_dist_altact_msg(
-                sched,
-                Term::atom(edep.dep),
-                parts[1],
-                to,
-                Message::dist_external(edep, token, fragmented),
-                false,
-                fragmented,
-            )?;
+            erts_proc_sig_send_dist_altact_msg(sched, parts[1], to, edep, token, false)?;
         }
         // DOP_ALTACT_SIG_SEND {37, Flags, SenderPid, To} | {37, Flags, SenderPid, To, Token}
         37 => {
@@ -1047,15 +1038,12 @@ fn net_message_dispatch(
                 return Err(badarg());
             }
             let prio = flags & FLG_PRIO != 0;
-            let node = Term::atom(edep.dep);
-            let message = Message::dist_external(edep, token, fragmented && flags & FLG_EXIT == 0);
             if flags & FLG_EXIT != 0 {
-                // erts_proc_sig_send_dist_exit with the reason still encoded.
-                erts_proc_sig_send_dist_altact_exit(sched, from, to, message, prio)?;
+                // erts_proc_sig_send_dist_exit(dep, from, to, edep, ede_hfrag, THE_NON_VALUE,
+                // token, prio).
+                erts_proc_sig_send_dist_exit(sched, from, to, edep, token, prio);
             } else {
-                erts_proc_sig_send_dist_altact_msg(
-                    sched, node, from, to, message, prio, fragmented,
-                )?;
+                erts_proc_sig_send_dist_altact_msg(sched, from, to, edep, token, prio)?;
             }
         }
         // DOP_MONITOR_P_EXIT {21, Watched, Watcher, Ref, Reason},
@@ -1080,27 +1068,37 @@ fn net_message_dispatch(
                 }
                 return Err(badarg());
             };
-            // The watcher finds the origin half by reference; the sender orders the DOWN
-            // behind the dead process' signals.
+            // erts_proc_sig_send_dist_monitor_down(dep, ref, watched, watcher, edep, hfrag,
+            // reason): `{Name, Node}` for a name, then send_gen_exit_signal with
+            // ERTS_SIG_Q_OP_MONITOR_DOWN; the watcher finds the origin half by reference.
             let node = Term::atom(edep.dep);
-            let (reason, reference) = if op == 21 {
-                Message::copy_with_reference(parts[4], reference)
+            let mut heap = [0; 3];
+            let monitored = if watched.as_atom().is_some() {
+                arinsal_term::tuple2_at(heap.as_mut_ptr(), watched, node)
             } else {
-                let mut reason = Message::dist_external(edep, Term::NIL, false);
-                let reference = reason.store_dist_ref(reference);
-                (reason, reference)
+                watched
             };
-            // A dead watcher drops it ("Process not alive").
-            let signal = Signal::MonitorDown {
-                from: node,
+            let (reason, dist_ext) = if op == 21 {
+                (parts[4], None)
+            } else {
+                (Term::NON_VALUE, Some(edep))
+            };
+            let signal = Message::gen_exit_signal(
+                arinsal_term::message::sigtag::OP_MONITOR_DOWN,
+                node,
+                monitored,
+                Term::atom(arinsal_term::atoms::PROCESS),
+                false,
                 reference,
-                reason: Box::new(reason),
-            };
-            let _ = sched.signal_ordered_node(
-                watched,
-                watcher,
-                plain_event_node(Payload::Signal(signal)),
+                reason,
+                dist_ext,
+                Term::NIL,
+                false,
+                None,
+                false,
             );
+            // A dead watcher drops it ("Process not alive").
+            sched.proc_queue_signal(watched, watcher, signal);
         }
         // DOP_EXIT {3, From, To, Reason}, DOP_EXIT_TT {13, From, To, Token, Reason},
         // DOP_PAYLOAD_EXIT {24, From, To}, DOP_PAYLOAD_EXIT_TT {25, From, To, Token}:
@@ -1118,8 +1116,21 @@ fn net_message_dispatch(
             let token = dist_token(matches!(op, 13 | 25).then(|| parts[3]))?;
             dep_pid(parts[1]).ok_or_else(badarg)?;
             let to = ctl_internal_pid(parts[2]).ok_or_else(badarg)?;
-            let reason = dist_exit_reason(op < 24, parts, edep, token)?;
-            elink::send_dist_exit(sched, parts[1], to, true, reason);
+            // erts_proc_sig_send_dist_link_exit(dep, from, to, edep, hfrag, reason, token).
+            let sysname = edep.dep;
+            let (reason, dist_ext) = dist_exit_reason(op < 24, parts, edep);
+            elink::send_dist_exit(
+                sched,
+                sysname,
+                parts[1],
+                to.into(),
+                to,
+                true,
+                reason,
+                dist_ext,
+                token,
+                false,
+            );
         }
         // DOP_EXIT2 {8, ..}, DOP_EXIT2_TT {18, ..}, DOP_PAYLOAD_EXIT2 {26, ..},
         // DOP_PAYLOAD_EXIT2_TT {27, ..}: erts_proc_sig_send_dist_exit.
@@ -1144,8 +1155,21 @@ fn net_message_dispatch(
                 }
                 return Err(badarg());
             };
-            let reason = dist_exit_reason(op < 24, parts, edep, token)?;
-            elink::send_dist_exit(sched, from, to, false, reason);
+            // erts_proc_sig_send_dist_exit(dep, from, to, edep, hfrag, reason, token, 0).
+            let sysname = edep.dep;
+            let (reason, dist_ext) = dist_exit_reason(op < 24, parts, edep);
+            elink::send_dist_exit(
+                sched,
+                sysname,
+                from,
+                to.into(),
+                to,
+                false,
+                reason,
+                dist_ext,
+                token,
+                false,
+            );
         }
         // DOP_SPAWN_REQUEST {29, ReqId, From, GroupLeader, {M,F,Arity}, Opts},
         // DOP_SPAWN_REQUEST_TT {30, .., Token} (token dropped, DIST-TOKEN-1); the argument
@@ -1169,40 +1193,37 @@ fn net_message_dispatch(
     Ok(())
 }
 
-/// The reason of a `DOP_EXIT*` / `DOP_EXIT2*` signal: the last control element copied into
+/// The reason of a `DOP_EXIT*` / `DOP_EXIT2*` signal: the last control element, copied into
 /// the signal (`reason = tuple[N]`, `edep = NULL`), or the payload still encoded for the
-/// `DOP_PAYLOAD_*` variants; the token travels with it.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_link_exit,
-// erts_proc_sig_send_dist_exit: send_gen_exit_signal with `reason` or `edep`), OTP-29.1.1.
+/// `DOP_PAYLOAD_*` variants (`THE_NON_VALUE` and `edep`).
+// Port of erts/emulator/beam/dist.c (erts_net_message, DOP_EXIT* and DOP_EXIT2*), OTP-29.1.1.
 fn dist_exit_reason(
     in_control: bool,
     parts: &[Term],
     edep: DistInput,
-    token: Term,
-) -> Result<Message, VmError> {
-    if !in_control {
-        return Ok(Message::dist_external(edep, token, false));
+) -> (Term, Option<DistInput>) {
+    if in_control {
+        (parts[parts.len() - 1], None)
+    } else {
+        (Term::NON_VALUE, Some(edep))
     }
-    let mut reason = Message::copy_from(parts[parts.len() - 1])?;
-    reason.copy_token(token);
-    Ok(reason)
 }
 
 /// `erts_proc_sig_send_dist_altact_msg(from, to, edep, hfrag, token, prio)`: a message to a
 /// pid or an alias, its payload still encoded. A target that names no local process drops it.
-/// The signal is a combined block with the sender (with priority), the alias and the token
-/// words in its fragment; their terms live in the message's data, as erts keeps them in the
-/// fragmented message's `hfrag`, since that data is always a buffer of its own here.
+/// A fragmented message becomes an `ERTS_SIG_Q_TYPE_DIST_FRAG` signal with the sender (with
+/// priority), the alias and the token words in its fragment and the control buffer as
+/// `hfrag.next`; an unfragmented one an `ERTS_SIG_Q_TYPE_DIST` combined block that also holds
+/// the copies of those terms and the dist ext.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_altact_msg),
 // OTP-29.1.1.
 fn erts_proc_sig_send_dist_altact_msg(
     sched: &arinsal_sched::Scheduler<Process>,
-    node: Term,
     from: Term,
     to: Term,
-    mut message: Message,
+    edep: DistInput,
+    token: Term,
     prio: bool,
-    fragmented: bool,
 ) -> Result<(), VmError> {
     use arinsal_term::message::sigtag;
     let mut extra = 0;
@@ -1218,23 +1239,13 @@ fn erts_proc_sig_send_dist_altact_msg(
     let Some(pid) = pid else {
         return Ok(());
     };
-    let token = message.token();
     let has_token = token != Term::NIL;
     if has_token {
         extra |= sigtag::ALTACT_TOKEN;
     }
-    // A fragmented message has `from`, the alias and the token in its control fragment
-    // already; an unfragmented one gets copies in its data.
-    let mut copy = |term: Term| {
-        if fragmented {
-            term
-        } else {
-            message.store_dist_ref(term)
-        }
-    };
     let mut words = [Term::NIL; 3];
     let mut extra_hsz = 0;
-    for word in [prio.then(|| copy(from)), has_alias.then(|| copy(to))]
+    for word in [prio.then_some(from), has_alias.then_some(to)]
         .into_iter()
         .chain([has_token.then_some(token)])
         .flatten()
@@ -1242,60 +1253,60 @@ fn erts_proc_sig_send_dist_altact_msg(
         words[extra_hsz] = word;
         extra_hsz += 1;
     }
-    let ty = if fragmented {
-        sigtag::TYPE_DIST_FRAG
-    } else {
-        sigtag::TYPE_DIST
+    let node = Term::atom(edep.dep);
+    let signal = match edep {
+        // Fragmented message: `from`, `to` and the token live in its control fragment.
+        DistInput::Fragmented { external, .. } => {
+            crate::process::MessageNode::new_dist_altact_frag(
+                sigtag::make_tag(sigtag::OP_ALTACT_MSG, sigtag::TYPE_DIST_FRAG, extra),
+                node,
+                &words[..extra_hsz],
+                external,
+            )
+        }
+        DistInput::Stack(mut edep) => crate::process::MessageNode::new_dist_altact(
+            sigtag::make_tag(sigtag::OP_ALTACT_MSG, sigtag::TYPE_DIST, extra),
+            node,
+            &words[..extra_hsz],
+            crate::natives::external_dist::erts_make_dist_ext_copy(&mut edep),
+        ),
     };
-    let data = message
-        .take_prepared_words()
-        .data
-        .expect("an external message has its dist ext");
-    let signal = crate::process::MessageNode::new_dist_altact(
-        sigtag::make_tag(sigtag::OP_ALTACT_MSG, ty, extra),
-        node,
-        &words[..extra_hsz],
-        data,
-    );
     let _ = sched.signal_ordered_node(from, pid, signal);
     Ok(())
 }
 
 /// `erts_proc_sig_send_dist_exit(dep, from, to, edep, hfrag, THE_NON_VALUE, token, prio)` of a
-/// `DOP_ALTACT_SIG_SEND` with `ERTS_DOP_ALTACT_SIG_FLG_EXIT`.
+/// `DOP_ALTACT_SIG_SEND` with `ERTS_DOP_ALTACT_SIG_FLG_EXIT`: `to` is a pid or an alias; a
+/// target that names no local process drops it.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_exit), OTP-29.1.1.
-fn erts_proc_sig_send_dist_altact_exit(
+fn erts_proc_sig_send_dist_exit(
     sched: &arinsal_sched::Scheduler<Process>,
     from: Term,
     to: Term,
-    mut message: Message,
+    edep: DistInput,
+    token: Term,
     prio: bool,
-) -> Result<(), VmError> {
-    let target = if ctl_is_ref(to) {
-        message.set_dist_alias(to);
+) {
+    let pid = if ctl_is_ref(to) {
         ctl_alias_pid(to)
     } else {
         ctl_internal_pid(to)
     };
-    let Some(target) = target else {
-        return Ok(());
+    let Some(pid) = pid else {
+        return;
     };
-    if prio {
-        message = message.with_priority();
-    }
-    if from.is_pid() {
-        let _ = sched.signal_null_sender(
-            from,
-            target,
-            Signal::Exit {
-                from,
-                reason: Box::new(message),
-            },
-        );
-    } else {
-        elink::send_dist_exit(sched, from, target, false, message);
-    }
-    Ok(())
+    elink::send_dist_exit(
+        sched,
+        edep.dep,
+        from,
+        to,
+        pid,
+        false,
+        Term::NON_VALUE,
+        Some(edep),
+        token,
+        prio,
+    );
 }
 
 /// The key of a reference with numbers `ids` (in ETF order).
@@ -1971,16 +1982,22 @@ pub(crate) fn kill_connection(
 /// to the process controller `pid`; its exit then runs `erts_do_net_exits` for the connection.
 // Port of erts/emulator/beam/dist.c:897-903 (kill_dist_ctrl_proc), OTP-29.1.1.
 fn kill_dist_ctrl_proc(scheduler: &arinsal_sched::Scheduler<crate::Process>, init: Pid, pid: Pid) {
-    if let Ok(message) = Message::copy_from(Term::atom(arinsal_term::atoms::KILL)) {
-        let _ = scheduler.signal(
-            init,
-            pid,
-            Signal::Exit {
-                from: init.into(),
-                reason: Box::new(message),
-            },
-        );
-    }
+    // erts_proc_sig_send_exit(NULL, erts_init_process_id, pid, am_kill, NIL, 0, 0).
+    let node = Message::gen_exit_signal(
+        arinsal_term::message::sigtag::OP_EXIT,
+        init.into(),
+        init.into(),
+        Term::atom(arinsal_term::atoms::PROCESS),
+        false,
+        Term::NIL,
+        Term::atom(arinsal_term::atoms::KILL),
+        None,
+        Term::NIL,
+        false,
+        None,
+        false,
+    );
+    scheduler.proc_queue_signal(init.into(), pid, node);
 }
 
 /// `schedule_kill_dist_ctrl_proc`: [`kill_dist_ctrl_proc`] as misc aux work of the calling

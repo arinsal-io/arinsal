@@ -136,6 +136,14 @@ impl TablePointer {
         );
     }
 
+    /// Atomically unlink the table identity and report whether it was published.
+    // Port of erts/emulator/beam/erl_db.c (tid_clear), OTP-29.1.1.
+    pub(crate) fn clear(&self, table: &TableLock) -> bool {
+        let previous = self.0.swap(std::ptr::null_mut(), Ordering::Release);
+        assert!(previous.is_null() || std::ptr::eq(previous, table));
+        !previous.is_null()
+    }
+
     /// Read the table pointer without acquiring a reference.
     // Port of erts/emulator/beam/erl_db.c (`btid2tab`, `tid2tab`), OTP-29.1.1.
     pub(crate) fn read(&self) -> Option<&TableLock> {
@@ -251,15 +259,15 @@ impl TableListLinks {
 /// Retain the `DbTable *` value read from `ERTS_PSD_ETS_OWNED_TABLES` as a direct table identity.
 ///
 /// # Safety
-/// `address` must be a live `TableLock` Arc allocation held by the owner's list, and the owning
-/// process's STATUS lock must remain held while the returned handle is used.
+/// `address` must be a live `TableLock` Arc allocation held by the owner's list while this
+/// function takes a strong reference.
 // Port of erts/emulator/beam/erl_db.c (`ERTS_PSD_ETS_OWNED_TABLES`, `GET_OWNED_TABLE`), OTP-29.1.1.
 pub unsafe fn owned_table_from_address(address: usize) -> Option<OwnedTable> {
     let table = address as *const TableLock;
     if table.is_null() {
         return None;
     }
-    // SAFETY: the owner STATUS lock and the list's owning edge keep this Arc allocation live.
+    // SAFETY: the caller guarantees the list's owning edge keeps this Arc allocation live.
     unsafe { Arc::increment_strong_count(table) };
     // SAFETY: the increment above transfers one strong count to this Arc handle.
     Some(OwnedTable::from_arc(unsafe { Arc::from_raw(table) }))

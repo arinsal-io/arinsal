@@ -95,9 +95,9 @@ impl<T: Task> Copy for ProcPtr<T> {}
 impl<T: Task> ProcPtr<T> {
     /// The bare pointer of `process`; no reference is taken.
     #[inline(always)]
-    pub(crate) fn of(process: &ProcRef<T>) -> Self {
+    pub(crate) fn of(process: &Process<T>) -> Self {
         Self {
-            process: process.process,
+            process: NonNull::from(process),
         }
     }
 

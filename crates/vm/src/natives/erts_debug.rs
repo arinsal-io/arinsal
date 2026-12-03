@@ -1682,7 +1682,7 @@ fn node_and_dist_references(process: &mut Process) -> Result<Term, VmError> {
                     .foreach_table(|table| table.count_external_identities(&mut ets_counts));
             });
             for message in scheduler
-                .erts_debug_bif_timer_foreach(|message| arinsal_term::to_owned(message.term()).ok())
+                .erts_debug_bif_timer_foreach(|message| arinsal_term::to_owned(message).ok())
                 .into_iter()
                 .flatten()
             {
