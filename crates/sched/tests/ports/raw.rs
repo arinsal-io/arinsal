@@ -32,6 +32,8 @@ impl TestPort {
             driver: DriverPort::new(
                 Driver::native("scheduler_port_test", 0, Arc::new(TestDriver)),
                 id,
+                "scheduler_port_test".into(),
+                0,
                 Box::new(TestHost(Arc::clone(scheduler))),
                 WeakPortRef::new(this.clone()),
             ),
@@ -125,7 +127,7 @@ impl<T: Task> PortHost for TestHost<T> {
     fn deliver_data(&self, _: &DriverPort, _: &[u8], _: Option<&[u8]>, _: bool, _: Option<bool>) {
         unreachable!()
     }
-    fn deliver_vec(&self, _: &DriverPort, _: &[u8], _: &[VecPart<'_>], _: bool) {
+    fn deliver_vec(&self, _: &DriverPort, _: &[u8], _: &[VecPart<'_>], _: usize, _: bool) {
         unreachable!()
     }
     fn deliver_term(&self, _: &DriverPort, _: Option<usize>, _: &[usize], _: bool) -> i32 {
@@ -159,9 +161,6 @@ impl<T: Task> PortHost for TestHost<T> {
         unreachable!()
     }
     fn read_port_timer(&self, _: u64) -> i64 {
-        unreachable!()
-    }
-    fn connected(&self, _: &DriverPort) -> u64 {
         unreachable!()
     }
     fn set_busy(&self, _: &DriverPort, _: bool) {

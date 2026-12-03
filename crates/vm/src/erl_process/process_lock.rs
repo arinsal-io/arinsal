@@ -62,7 +62,7 @@ pub(crate) struct ProcLocksHeld<'p, T: Task> {
     main: Option<ProcLockGuard<'p, TaskCell<T>>>,
     msgq: Option<ProcLockGuard<'p, SignalQueue<Event<T::Message>>>>,
     btm: Option<ProcLockGuard<'p, ProcBtm<T>>>,
-    status: Option<ProcLockGuard<'p, crate::ProcStatus<T::Message>>>,
+    status: Option<ProcLockGuard<'p, crate::ProcStatus>>,
     trace: Option<ProcLockGuard<'p, super::TraceMessageQueues<T::Message>>>,
 }
 
@@ -1125,9 +1125,7 @@ mod tests {
             let inner = &sending_scheduler.inner;
             let tracee = inner.table.lookup(tracee_pid).unwrap();
             let receiver = inner.table.lookup(receiver_pid).unwrap();
-            let monitor = crate::plain_event_node(crate::Payload::Signal(crate::Signal::Monitor {
-                half: (),
-            }));
+            let monitor = crate::plain_event_node(crate::Signal::Monitor { half: () });
             let monitor_node = monitor.raw_header();
             crate::hold_pending_signal(inner, None, receiver_pid, monitor);
             assert!(sending_scheduler.enif_send_trace(

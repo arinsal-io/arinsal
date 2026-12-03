@@ -1810,7 +1810,8 @@ mod tests {
         drop(queued_port);
         similar_asserts::assert_eq!(callbacks.try_recv().unwrap(), timeout_id);
         assert!(expired_owner.upgrade().is_none());
-        similar_asserts::assert_eq!(thread_progress(), 1);
+        // The expired timer and the executed timeout task each retire a later op.
+        similar_asserts::assert_eq!(thread_progress(), 2);
 
         // The port cancels first: the owner's cleanup unlinks it and drops both.
         cancel_port.driver_port().cancel_timer();

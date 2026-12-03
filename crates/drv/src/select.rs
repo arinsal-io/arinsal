@@ -169,7 +169,7 @@ pub fn bad_fd_in_pollset(slot: &mut SelSlot, fd: i32) {
     let [inport, outport] = [&state.dirs[0].owner, &state.dirs[1].owner];
     let port_text = |port: &DriverPort| {
         let name = port.command_name();
-        let name = if name.is_empty() { "<unknown>" } else { &name };
+        let name = if name.is_empty() { "<unknown>" } else { name };
         (
             format!("#Port<0.{}>", port.number()),
             port.driver.name().into_owned(),
@@ -395,7 +395,7 @@ fn report_stale(owner: &DriverPort, mode: c_int) {
         _ => "",
     };
     let name = owner.command_name();
-    let name = if name.is_empty() { "<unknown>" } else { &name };
+    let name = if name.is_empty() { "<unknown>" } else { name };
     owner.host.log_error(&format!(
         "#Port<0.{}>: {name}: {kind} driver gone away without deselecting!\n",
         owner.number()

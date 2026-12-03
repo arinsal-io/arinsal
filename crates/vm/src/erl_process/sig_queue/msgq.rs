@@ -51,8 +51,8 @@ pub const RECV_MARKER_TAG: usize = arinsal_term::message::sigtag::make_tag(
     0,
 );
 
-const NODE_HEADER_WORDS: usize =
-    arinsal_term::message::NODE_HEADER_BYTES / std::mem::size_of::<usize>();
+// ErtsSignal's largest union member is ErtsMessageRef, wider than ErtsNonMsgSignal.
+const SIGNAL_WORDS: usize = std::mem::size_of::<Sig>() / std::mem::size_of::<usize>();
 
 /// `ErtsRecvMarker`: a marker of the process's marker block. While queued, its header is the
 /// signal node (a host-overlaid node tagged [`RECV_MARKER_TAG`]) linked in the middle queue
@@ -60,8 +60,8 @@ const NODE_HEADER_WORDS: usize =
 // Port of erts/emulator/beam/erl_message.h (ErtsRecvMarker), OTP-29.1.1.
 #[repr(C)]
 pub struct RecvMarker {
-    /// `sig`: the queue header, written when the marker is inserted.
-    header: [usize; NODE_HEADER_WORDS],
+    /// `sig`: an ErtsSignal, initialized as a non-message signal when the marker is inserted.
+    header: [usize; SIGNAL_WORDS],
     /// `prev_next`: the `next` field that points at this marker in the message queue.
     pub(super) prev_next: InqField,
     pub mark_type: i8,
@@ -81,7 +81,7 @@ unsafe impl Send for RecvMarker {}
 impl Default for RecvMarker {
     fn default() -> Self {
         Self {
-            header: [0; NODE_HEADER_WORDS],
+            header: [0; SIGNAL_WORDS],
             prev_next: std::ptr::null_mut(),
             mark_type: RECV_MARKER_TYPE_RECV,
             pass: 0,
@@ -470,6 +470,34 @@ impl<T: SignalHost> MessageQueueList<T> {
                 });
             }
         })
+    }
+
+    /// Bytes charged for the inner queue, including any receive markers.
+    // Port of erts/emulator/beam/erl_process_dump.c (erts_process_memory) and
+    // erl_proc_sig_queue.c (erts_proc_sig_signal_size, ERTS_SIG_Q_OP_RECV_MARK), OTP-29.1.1.
+    pub(crate) fn memory_bytes(&mut self, runtime: &crate::process::Runtime) -> usize {
+        let word = std::mem::size_of::<arinsal_term::Term>();
+        let mut size = 0;
+        let mut next = self.q().first;
+        while let Some(node) = next {
+            next = raw::load_next(raw::next_field(node));
+            if RecvMarker::is_marker_node(node) {
+                size += std::mem::size_of::<RecvMarker>();
+            } else {
+                size += OwnedSignal::<T>::ERTS_MESSAGE_BYTES;
+                let node = raw::typed::<T>(node);
+                let message = OwnedSignal::<T>::message_words_mut_of(node);
+                if message.data.is_some() {
+                    let words = if message.is_external() {
+                        crate::process::erts_msg_attached_data_size_aux(message, runtime)
+                    } else {
+                        OwnedSignal::<T>::attached_heap_frag_size_of(node)
+                    };
+                    size += words * word;
+                }
+            }
+        }
+        size
     }
 
     /// Link an allocated node at the end (`*last = msg; last = &msg->next`).

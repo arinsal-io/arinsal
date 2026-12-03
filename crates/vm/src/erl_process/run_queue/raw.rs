@@ -191,13 +191,6 @@ impl MigrationPaths {
         }
     }
 
-    /// Read one published path while the calling managed thread holds the block live.
-    #[inline]
-    pub(crate) fn flags(&self, ix: usize) -> u32 {
-        self.erts_get_migration_paths()
-            .map_or(0, |mps| mps[ix].flags)
-    }
-
     /// `erts_get_migration_paths()`: the published paths, one per run queue, or `None` on a
     /// thread that is not a managed thread of this runtime. The block stays valid until the
     /// calling managed thread next passes thread progress (it is retired with
@@ -407,7 +400,7 @@ pub(crate) fn make_proxy_proc<T: Task>(
             proxy
         }
         None => {
-            let size = std::mem::size_of::<Process<T>>();
+            let size = Process::<T>::ALLOCATION_SIZE;
             let payload =
                 fix_alloc_payload_at(arinsal_alloc::thread_alloc_ix(), ErtsAlcType::PROC, size)
                     .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::PROC, size));

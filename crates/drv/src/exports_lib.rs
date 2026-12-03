@@ -22,7 +22,7 @@ use crate::{
 
 /// Whether `port` names a live port, for functions that return a default.
 fn port_id_of(word: usize) -> Option<crate::PortRef> {
-    crate::port_by_id(termspec::port_id(word)?)
+    crate::ports::raw::ptab::port_by_id(termspec::port_id(word)?)
 }
 
 /// Port of io.c:6442 (driver_outputv, the skip loop): `binv`/`iov` of `ev` after `skip`
@@ -295,7 +295,7 @@ export! {
         };
         // deliver_bin_message: one element, `binv[0]` the driver's binary.
         let part = VecPart::new(bin, mem::slice(binary::bytes_ptr(bin).wrapping_add(offs), len));
-        port.output_vec(mem::slice(hbuf.cast::<u8>(), hlen), &[part])
+        port.output_vec(mem::slice(hbuf.cast::<u8>(), hlen), &[part], len)
     }
 
     /// Port of io.c:6442 (driver_outputv).
@@ -315,7 +315,11 @@ export! {
         let Some(port) = port_of(port) else {
             return -1;
         };
-        port.output_vec(mem::slice(hbuf.cast::<u8>(), hlen), &parts_after(ev, skip))
+        port.output_vec(
+            mem::slice(hbuf.cast::<u8>(), hlen),
+            &parts_after(ev, skip),
+            ev.size - skip,
+        )
     }
 
     /// Port of io.c:6504 (driver_vec_to_buf).

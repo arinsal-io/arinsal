@@ -13,6 +13,7 @@ mod demonitor_flush_trap;
 mod erl_bif_info_table;
 mod exit1_send2_light_differential;
 mod exit_demonitor_differential;
+mod exit_links_monitors_differential;
 mod exit_reductions_differential;
 mod fun_loop_preempt;
 mod group_leader_priority;

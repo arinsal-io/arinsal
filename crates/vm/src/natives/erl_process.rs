@@ -827,110 +827,60 @@ pub(crate) extern "C" fn erts_internal_request_system_task_4(
     bif_ret(c_p, i, result.and_then(|r| r))
 }
 
-fn task_tuple(process: &mut Process, values: &[Term]) -> Result<Term, VmError> {
-    let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    Ok(TermBuilder::new(&mut heap).tuple(values).expect("HAlloc"))
-}
-
-fn deliver_system_task_reply(
-    process: &mut Process,
-    ctx: &mut arinsal_sched::RunCtx<'_, crate::Process>,
-    to: Pid,
-    message: Term,
-) -> Result<(), VmError> {
-    // Port of erts/emulator/beam/erl_process.c:10574 (notify_sys_task_executed):
-    // self replies use the same signal path as replies to another process.
-    if to != ctx.pid() && !crate::natives::proc::live(process, to)? {
-        return Ok(());
-    }
-    ctx.send(to, Message::copy_from(message)?)
-        .map_err(|error| VmError::Unsupported(format!("system task reply: {error}")))
-}
-
-/// Queue one `ErtsProcSysTask` request and send its result to `requester`.
+/// Build one `ErtsProcSysTask` from the request and queue it; its result goes to `requester`.
 // Port of erts/emulator/beam/erl_process.c:11309 (request_system_task), OTP-29.1.1.
 fn request_system_task(
     process: &mut Process,
     ctx: &mut arinsal_sched::RunCtx<'_, crate::Process>,
     args: &[Term],
 ) -> Result<Term, VmError> {
-    let (requester, target, priority, operation) = if args.len() == 3 {
+    let (requester, target, priority_req, operation) = if args.len() == 3 {
         (ctx.pid(), args[0], args[1], args[2])
     } else {
         let requester = Pid::from_term(args[0]).ok_or_else(badarg)?;
         (requester, args[1], args[2], args[3])
     };
-    let priority_name = crate::signals::atom_name(priority).ok_or_else(badarg)?;
-    let priority = match priority_name.as_str() {
-        "inherit" if args.len() == 3 => crate::natives::proc::user_priority(process),
-        "max" | "high" | "normal" | "low" => {
-            crate::natives::proc::scheduler_priority(&priority_name).ok_or_else(badarg)?
-        }
-        _ => return Err(badarg()),
-    };
     let Some(target_pid) = Pid::from_term(target) else {
         return Err(badarg());
     };
-    let Some((arity, [req_type, req_id, arg0, _])) =
+    let alive = crate::natives::proc::live(process, target_pid)?;
+    let (prio, priority) = match priority_req.as_atom() {
+        Some(atoms::MAX) => (Priority::Max, priority_req),
+        Some(atoms::HIGH) => (Priority::High, priority_req),
+        Some(atoms::NORMAL) => (Priority::Normal, priority_req),
+        Some(atoms::LOW) => (Priority::Low, priority_req),
+        Some(atoms::INHERIT) if args.len() == 3 => {
+            let prio = crate::natives::proc::user_priority(process);
+            (prio, crate::signals::priority_atom(prio))
+        }
+        _ => return Err(badarg()),
+    };
+    let Some((arity, [req_type, req_id, arg0, arg1])) =
         crate::natives::raw::tuple_prefix::<4>(operation)
     else {
         return Err(badarg());
     };
-    if !(2..=4).contains(&arity) {
+    if !(2..=2 + arinsal_sched::ERTS_MAX_PROC_SYS_TASK_ARGS).contains(&arity) {
         return Err(badarg());
     }
-    let type_name = crate::signals::atom_name(req_type).ok_or_else(badarg)?;
-    let alive = crate::natives::proc::live(process, target_pid)?;
-    let (op, tag) = match type_name.as_str() {
-        "garbage_collect" => {
-            let major = match crate::signals::atom_name(arg0).as_deref() {
-                Some("major") => true,
-                Some("minor") => false,
-                _ => return Err(badarg()),
-            };
-            (
-                crate::signals::RemoteOp::Collect {
-                    request_id: Message::copy_term(req_id),
-                    major,
-                },
-                "garbage_collect",
-            )
+    let arg = [
+        if arity >= 3 { arg0 } else { Term::NON_VALUE },
+        if arity >= 4 { arg1 } else { Term::NON_VALUE },
+    ];
+    let ty = match req_type.as_atom() {
+        Some(atoms::GARBAGE_COLLECT) => match arg[0].as_atom() {
+            Some(atoms::MINOR) => crate::signals::RemoteOp::Collect { major: false },
+            Some(atoms::MAJOR) => crate::signals::RemoteOp::Collect { major: true },
+            _ => return Err(badarg()),
+        },
+        Some(atoms::CHECK_PROCESS_CODE) if arg[0].as_atom().is_some() => {
+            crate::signals::RemoteOp::CheckProcessCode
         }
-        "check_process_code" => {
-            let module = crate::signals::atom_name(arg0).ok_or_else(badarg)?;
-            (
-                crate::signals::RemoteOp::CheckProcessCode {
-                    module,
-                    request_id: Message::copy_term(req_id),
-                },
-                "check_process_code",
-            )
+        Some(_) if req_type == crate::atom_cache::put("system_task_test") => {
+            crate::signals::RemoteOp::SystemTaskTest
         }
-        "system_task_test" => (
-            crate::signals::RemoteOp::SystemTaskTest {
-                request_id: Message::copy_term(req_id),
-            },
-            "system_task_test",
-        ),
         _ => return Err(badarg()),
     };
-    if alive
-        && matches!(
-            crate::signals::submit_sys_task(process, ctx, requester, target_pid, op, priority)?,
-            crate::signals::Submit::Sent
-        )
-    {
-        return Ok(Term::atom(atoms::OK));
-    }
-    // Port of erts/emulator/beam/erl_process.c:11466 (notify_sys_task_executed on noproc).
-    let message = task_tuple(
-        process,
-        &[
-            crate::atom_cache::put(tag),
-            req_id,
-            Term::atom(atoms::FALSE),
-        ],
-    )?;
-    deliver_system_task_reply(process, ctx, requester, message)?;
-    Ok(Term::atom(atoms::OK))
+    let st = arinsal_sched::SysTask::new(ty, priority, requester.into(), req_type, req_id, arg);
+    crate::signals::request_system_task(process, ctx, st, alive, target_pid, prio, operation)
 }

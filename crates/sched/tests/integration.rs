@@ -1,6 +1,6 @@
 use arinsal_sched::unique::ordinary_ref_words;
 use arinsal_sched::{
-    Config, ErtsThrPrgrLaterOp, Payload, Pid, Scheduler, Signal, Task,
+    Config, ErtsThrPrgrLaterOp, Pid, Scheduler, Signal, Task,
     erts_schedule_thr_prgr_later_cleanup_op_current,
 };
 use similar_asserts::assert_eq;
@@ -44,7 +44,7 @@ impl Task for Collector {
                     continue;
                 }
                 let entry = match node.into_value().payload {
-                    Payload::Signal(Signal::Unlink { from, id }) => {
+                    Signal::Unlink { from, id } => {
                         (ctx.pid(), Pid::from_term(from).unwrap(), id as u32, true)
                     }
                     _ => panic!("unexpected signal"),
@@ -490,7 +490,7 @@ fn worker_blocks_preserve_sender_message_signal_order() {
                             continue;
                         }
                         let (from, sequence) = match node.into_value().payload {
-                            Payload::Signal(Signal::Unlink { from, id }) => {
+                            Signal::Unlink { from, id } => {
                                 (Pid::from_term(from).unwrap(), id as u32)
                             }
                             _ => panic!("unexpected event"),

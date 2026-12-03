@@ -499,6 +499,45 @@ fn dist_mixed_fragmented_send_sender_killed_while_parked() {
     assert!(arinsal_output.contains(expected), "{arinsal_output}");
 }
 
+/// A process with remote links and remote watchers exits with a large, non-immediate reason
+/// on a 1 KB distribution buffer. The exit signals are sent from the exit continuation's
+/// DIST_LINKS and DIST_MONITORS phases (erl_process.c erts_continue_exit_process,
+/// erts_proc_exit_handle_dist_link / erts_proc_exit_handle_dist_monitor), which suspend on the
+/// busy entry and continue fragmented sends in DIST_SEND: every link and watcher gets the
+/// reason intact, on `erl` and on Arinsal.
+#[test]
+fn dist_mixed_exit_large_reason_dist_links_and_monitors() {
+    let _serial = serial_test();
+    let (_erl, node, cookie, host) = start_erl();
+    let n = node_literal(&node);
+    let expression = format!(
+        concat!(
+            "N={n}, pong=net_adm:ping(N), Self=self(), ",
+            "Reason={{big_exit,binary:copy(<<5>>,2000000),lists:seq(1,2000)}}, ",
+            "H=erlang:md5(term_to_binary(Reason)), ",
+            "X=spawn(fun() -> receive go -> exit(Reason) end end), ",
+            "Ls=[spawn(N,fun() -> process_flag(trap_exit,true), link(X), Self ! {{ready,self()}}, ",
+            "receive {{'EXIT',X,R}} -> Self ! {{link_exit,self(),erlang:md5(term_to_binary(R))}} ",
+            "after 60000 -> Self ! {{link_exit,self(),timeout}} end end) || _ <- lists:seq(1,8)], ",
+            "Ms=[spawn(N,fun() -> Ref=monitor(process,X), Self ! {{ready,self()}}, ",
+            "receive {{'DOWN',Ref,process,X,R}} -> Self ! {{down,self(),erlang:md5(term_to_binary(R))}} ",
+            "after 60000 -> Self ! {{down,self(),timeout}} end end) || _ <- lists:seq(1,8)], ",
+            "[receive {{ready,P}} -> ok after 20000 -> exit(not_ready) end || P <- Ls ++ Ms], ",
+            "X ! go, ",
+            "LinkOk=lists:all(fun(P) -> receive {{link_exit,P,H}} -> true; {{link_exit,P,_}} -> false after 60000 -> false end end, Ls), ",
+            "DownOk=lists:all(fun(P) -> receive {{down,P,H}} -> true; {{down,P,_}} -> false after 60000 -> false end end, Ms), ",
+            "pong=net_adm:ping(N), ",
+            "io:format(\"DIST_MIXED_OK exit_dist links=~p downs=~p~n\", [LinkOk,DownOk])"
+        ),
+        n = n
+    );
+    let expected = "DIST_MIXED_OK exit_dist links=true downs=true";
+    let otp_output = otp_eval_with_dist_buffer(&cookie, &expression, Some("1"));
+    assert!(otp_output.contains(expected), "{otp_output}");
+    let arinsal_output = arinsal_eval_with_dist_buffer(&cookie, &host, &expression, Some("1"));
+    assert!(arinsal_output.contains(expected), "{arinsal_output}");
+}
+
 #[test]
 fn dist_mixed_otp_node_monitor_disconnect_reconnect() {
     let _serial = serial_test();

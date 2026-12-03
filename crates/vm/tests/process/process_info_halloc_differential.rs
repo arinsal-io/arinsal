@@ -14,7 +14,44 @@ use arinsal_etf::OwnedTerm;
 const MODULE: &str = "process_info_halloc_differential";
 const SOURCE: &str = r#"
 -module(process_info_halloc_differential).
--export([probe/0, run/3, remote/0, remote_live/3]).
+-export([probe/0, run/3, remote/0, remote_live/3, fresh_memory/0]).
+
+fresh_memory() ->
+    {fresh_memory([]), fresh_memory([{min_heap_size, 512}]), queued_memory()}.
+
+fresh_memory(Options) ->
+    Pid = spawn_opt(fun() -> receive stop -> ok end end, Options),
+    Sample = process_memory(Pid, 0),
+    Pid ! stop,
+    Sample.
+
+queued_memory() ->
+    Parent = self(),
+    Pid = spawn_opt(fun() ->
+        self() ! {pending, self()},
+        Ref = make_ref(),
+        Parent ! {ready, Ref},
+        receive {Ref, stop} -> ok end
+    end, [{message_queue_data, off_heap}]),
+    receive {ready, Ref} -> ok end,
+    Sample = process_memory(Pid, 1),
+    Pid ! {Ref, stop},
+    Sample.
+
+process_memory(Pid, QueueLen) ->
+    wait_for_receive(Pid),
+    [{heap_size, Heap}, {total_heap_size, Heap}, {message_queue_len, QueueLen},
+     {links, []}, {monitors, []}, {monitored_by, []}, {dictionary, []}] =
+        process_info(Pid, [heap_size, total_heap_size, message_queue_len,
+                           links, monitors, monitored_by, dictionary]),
+    {memory, Bytes} = process_info(Pid, memory),
+    {Heap, Bytes}.
+
+wait_for_receive(Pid) ->
+    case process_info(Pid, status) of
+        {status, waiting} -> ok;
+        _ -> erlang:yield(), wait_for_receive(Pid)
+    end.
 
 probe() ->
     [{Mode, K, one(Mode, K)}
@@ -157,6 +194,78 @@ comparable(_, V) -> V.
 
 fn render(term: &OwnedTerm) -> String {
     format!("{term:?}")
+}
+
+#[test]
+fn process_info_memory_counts_the_process_allocation_and_queue() {
+    fn snapshot(term: &OwnedTerm) -> ([i64; 3], [i64; 3]) {
+        fn sample(term: &OwnedTerm) -> (i64, i64) {
+            if let OwnedTerm::Tuple(items) = term
+                && let [OwnedTerm::Int(heap), OwnedTerm::Int(bytes)] = items.as_slice()
+            {
+                return (*heap, *bytes);
+            }
+            panic!("expected {{heap words, memory bytes}}, got {term:?}");
+        }
+
+        if let OwnedTerm::Tuple(samples) = term
+            && let [default, enlarged, queued] = samples.as_slice()
+        {
+            let [
+                (default_heap, default_bytes),
+                (enlarged_heap, enlarged_bytes),
+                (queued_heap, queued_bytes),
+            ] = [default, enlarged, queued].map(sample);
+            return (
+                [default_heap, enlarged_heap, queued_heap],
+                [default_bytes, enlarged_bytes, queued_bytes],
+            );
+        }
+        panic!("expected three process memory samples, got {term:?}");
+    }
+
+    if arinsal_difftest::reference::otp_root().is_none() {
+        eprintln!("erl unavailable; skipping process_info memory differential test");
+        return;
+    }
+    let scheduler_flags = ["+S", "1:1"];
+    let reference = RefErl::start_with_erl_args(&scheduler_flags).expect("start reference Erlang");
+    let beam = reference
+        .compile_named(MODULE, SOURCE, &[])
+        .expect("compile memory probe");
+    reference.load(MODULE, &beam).expect("load memory probe");
+    let expected = match reference.call(MODULE, "fresh_memory", &[]) {
+        CallResult::Ok(term) => term,
+        other => panic!("reference memory probe failed: {other:?}"),
+    };
+    let actual = crate::common::peer_eval(
+        &scheduler_flags,
+        &[&beam],
+        &format!("{MODULE}:fresh_memory()"),
+    );
+    let (otp_heaps, otp_memory) = snapshot(&expected);
+    let (vm_heaps, vm_memory) = snapshot(&actual);
+    similar_asserts::assert_eq!(vm_heaps, otp_heaps);
+    assert!(otp_heaps[1] > otp_heaps[0]);
+
+    let word = std::mem::size_of::<arinsal_term::Term>() as i64;
+    let heap_bytes = otp_heaps.map(|heap| heap * word);
+    // The first two samples have just a process struct and a heap.
+    let otp_process = otp_memory[0] - heap_bytes[0];
+    let vm_process =
+        std::mem::size_of::<arinsal_vm::erl_process::Process<arinsal_vm::Process>>() as i64;
+    similar_asserts::assert_eq!(otp_memory[1], otp_process + heap_bytes[1]);
+    let queue_bytes = otp_memory[2] - otp_process - heap_bytes[2];
+    // ERTS charges an ErtsRecvMarker, an ErtsMessage, and the three words of {pending, Pid}.
+    similar_asserts::assert_eq!(queue_bytes, 56 + 88 + 3 * word);
+    similar_asserts::assert_eq!(
+        vm_memory,
+        [
+            vm_process + heap_bytes[0],
+            vm_process + heap_bytes[1],
+            vm_process + heap_bytes[2] + queue_bytes,
+        ]
+    );
 }
 
 #[test]

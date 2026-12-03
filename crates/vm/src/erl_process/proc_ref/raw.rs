@@ -92,7 +92,7 @@ impl<T: Task> ProcRef<T> {
         init: impl FnOnce(&mut Process<T>, &C) -> R,
     ) -> Option<(Self, R, C)> {
         const { assert!(std::mem::align_of::<Process<T>>() <= std::mem::align_of::<u64>()) };
-        let size = std::mem::size_of::<Process<T>>();
+        let size = Process::<T>::ALLOCATION_SIZE;
         let ix = alloc_ix.unwrap_or_else(arinsal_alloc::thread_alloc_ix);
         let payload = fix_alloc_payload_at(ix, ErtsAlcType::PROC, size).ok()?;
         let process = NonNull::new(payload.cast::<Process<T>>())?;

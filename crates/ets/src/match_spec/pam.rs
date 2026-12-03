@@ -65,10 +65,6 @@ fn call_bif<C: MatchContext>(
     match (bif.name, bif.arity) {
         ("node", 0) => context.node_name().unwrap_or(Term::NON_VALUE),
         ("node", 1) => context.node_of(args[0]).unwrap_or(Term::NON_VALUE),
-        ("get_tcw", 0) => context.trace_control_word().unwrap_or(Term::NON_VALUE),
-        ("set_tcw", 1) => context
-            .trace_operation("set_tcw", args)
-            .unwrap_or(Term::NON_VALUE),
         _ => (bif.function)(args, heap),
     }
 }

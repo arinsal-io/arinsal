@@ -10,7 +10,7 @@ fn port_lifecycle_matches_otp() {
 -module(port_life).
 -export([connect/0, linked/0, monitored/0, demonitor/0, info/0, exit_port/0,
          bad_connect/0, bad_close/0, bang_connect/0, owner_exit/0, detached_child_survives/0,
-         bad_port_connect/0, bad_port_info/0, id_index/0]).
+         bad_port_connect/0, bad_port_info/0, id_index/0, line_stats/0]).
 connect() ->
     P = open_port({spawn, "cat"}, []),
     true = port_connect(P, self()),
@@ -52,6 +52,13 @@ info() ->
     true = erlang:demonitor(Ref),
     true = port_close(P),
     {Keys, Values, More}.
+line_stats() ->
+    P = open_port({spawn, "cat"}, [{line, 64}, binary]),
+    true = port_command(P, <<"line\npart">>),
+    receive {P, {data, {eol, <<"line">>}}} -> ok after 3000 -> error(line_timeout) end,
+    Stats = {erlang:port_info(P, input), erlang:port_info(P, output)},
+    true = port_close(P),
+    Stats.
 exit_port() ->
     process_flag(trap_exit, true),
     P = open_port({spawn, "cat"}, []),
@@ -150,6 +157,7 @@ id_index() ->
         "monitored",
         "demonitor",
         "info",
+        "line_stats",
         "exit_port",
         "bad_connect",
         "bad_close",

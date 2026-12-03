@@ -44,18 +44,16 @@ impl Process {
     pub(crate) fn erts_set_gc_state_enable(&mut self) -> bool {
         self.heap.set_gc_enabled(true);
         // `dgc_tsk_qs = ERTS_PROC_GET_DELAYED_GC_TASK_QS(c_p); if (!dgc_tsk_qs) return 0;`
-        let Some(delayed) = crate::proc_create::raw::erts_psd_set::<crate::signals::SysTaskQueues>(
-            &mut self.psd,
-            crate::proc_create::raw::ERTS_PSD_DELAYED_GC_TASK_QS,
-            None,
-        ) else {
+        let Some(delayed) =
+            crate::proc_create::raw::erts_psd_set_delayed_gc_task_qs(&mut self.psd, None)
+        else {
             return false;
         };
         // erl_process.c:11843-11938: under STATUS the delayed tasks go in front of
         // `c_p->sys_task_qs`, and `erts_atomic32_read_bset_nob(&c_p->state,
         // DELAYED_SYS | ACTIVE_SYS | SYS_TASKS, ACTIVE_SYS | SYS_TASKS)` follows.
         arinsal_sched::erts_proc_sched_data_ref(self, |esdp| {
-            arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.move_delayed_gc_tasks(*delayed))
+            arinsal_sched::RunCtx::with_current(esdp, |ctx| ctx.move_delayed_gc_tasks(delayed))
         });
         true
     }

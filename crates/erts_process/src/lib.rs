@@ -49,6 +49,8 @@ pub struct ErtsSchedulerData {
     pub worker: Option<usize>,
     /// Scheduler type.
     pub sched_type: SchedulerType,
+    /// `esdp->flxctr_slot_no`, assigned by the decentralized counter group callback.
+    pub flxctr_slot_no: Cell<u32>,
     /// Thread ID and reference and unique-integer counters.
     pub ref_unique: unique::SchedRefUnique,
     /// Scheduler-local match-specification process.

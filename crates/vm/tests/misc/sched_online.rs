@@ -3,7 +3,7 @@ use arinsal_difftest::{CallResult, RefErl};
 
 const SOURCE: &str = r#"
 -module(sched_online).
--export([counts/0, spawn_order/0, wake_bound_schedulers/0]).
+-export([counts/0, spawn_order/0, wake_bound_schedulers/0, balance_busy_queues/0]).
 
 %% A child spawned before a process the parent then wakes runs first (FIFO run queue), so the
 %% child has blocked in its receive before the woken process traces it.
@@ -49,6 +49,22 @@ wake_bound_schedulers() ->
     Previous = erlang:system_flag(schedulers_online, Before),
     Results = [receive {done, N, Scheduler} -> Scheduler end || N <- [2, 3, 4]],
     {Before, Offline, Previous, Results}.
+
+balance_busy_queues() ->
+    process_flag(scheduler, 1),
+    erts_debug:set_internal_state(available_internal_state, true),
+    Before = erts_debug:get_internal_state(nbalance),
+    Parent = self(),
+    Children = [spawn_link(fun() ->
+        spin(250000),
+        Parent ! {done, self()}
+    end) || _ <- lists:seq(1, 32)],
+    spin(12000000),
+    [receive {done, Pid} -> ok end || Pid <- Children],
+    erts_debug:get_internal_state(nbalance) > Before.
+
+spin(0) -> ok;
+spin(N) -> spin(N - 1).
 "#;
 
 #[test]
@@ -79,4 +95,27 @@ fn wake_bound_schedulers_after_online_change_matches_erts() {
     let expected = reference.call("sched_online", "wake_bound_schedulers", &[]);
     let actual = crate::common::peer_eval(&flags, &[&beam], "sched_online:wake_bound_schedulers()");
     similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
+}
+
+#[test]
+fn balance_busy_run_queues_matches_erts() {
+    for (flags, balances) in [
+        (&["+S", "1:1"][..], "false"),
+        (&["+S", "4:4"][..], "true"),
+        (&["+S", "4:4", "+sub", "true"][..], "true"),
+    ] {
+        let reference = RefErl::start_with_erl_args(flags).expect("OTP 29.1.1 reference");
+        let beam = reference
+            .compile_named("sched_online", SOURCE, &[])
+            .unwrap();
+        reference.load("sched_online", &beam).unwrap();
+        let expected = reference.call("sched_online", "balance_busy_queues", &[]);
+        similar_asserts::assert_eq!(
+            expected,
+            CallResult::Ok(arinsal_etf::OwnedTerm::Atom(balances.into()))
+        );
+        let actual =
+            crate::common::peer_eval(flags, &[&beam], "sched_online:balance_busy_queues()");
+        similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
+    }
 }

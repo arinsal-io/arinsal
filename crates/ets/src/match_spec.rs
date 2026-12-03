@@ -11,9 +11,34 @@ use arinsal_term::{
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 mod dmc;
 mod pam;
 mod raw;
+
+// Port of erts/emulator/beam/erl_db_util.c (trace_control_word), OTP-29.1.1.
+static TRACE_CONTROL_WORD: AtomicU32 = AtomicU32::new(0);
+
+/// Read the emulator trace control word.
+// Port of erts/emulator/beam/erl_db_util.c (db_get_trace_control_word), OTP-29.1.1.
+pub fn trace_control_word() -> Term {
+    Term::small(i64::from(TRACE_CONTROL_WORD.load(AtomicOrdering::Acquire))).unwrap()
+}
+
+/// Set the emulator trace control word and return its previous value.
+// Port of erts/emulator/beam/erl_db_util.c (db_set_trace_control_word), OTP-29.1.1.
+pub fn set_trace_control_word(new: Term) -> Result<Term, EtsError> {
+    let value =
+        u32::try_from(new.as_small().ok_or(EtsError::BadArg)?).map_err(|_| EtsError::BadArg)?;
+    let old = TRACE_CONTROL_WORD.swap(value, AtomicOrdering::Release);
+    Ok(Term::small(i64::from(old)).unwrap())
+}
+
+// Port of erts/emulator/beam/erl_db_util.c (db_set_trace_control_word_fake_1), OTP-29.1.1.
+fn set_trace_control_word_fake(new: Term) -> Result<Term, EtsError> {
+    u32::try_from(new.as_small().ok_or(EtsError::BadArg)?).map_err(|_| EtsError::BadArg)?;
+    Ok(trace_control_word())
+}
 
 /// One clause of the specification as written, kept for the key analysis.
 struct Clause {
@@ -107,11 +132,6 @@ pub trait MatchContext {
         None
     }
 
-    /// Trace control word returned by `get_tcw/0`.
-    fn trace_control_word(&self) -> Option<Term> {
-        None
-    }
-
     /// Resolve the node owning a pid, port, or reference.
     fn node_of(&self, term: Term) -> Option<Term> {
         let node = match term.identity()? {
@@ -162,7 +182,6 @@ pub fn match_spec_test<H: HeapAlloc, C: MatchContext>(
     struct TestContext<'a, C> {
         inner: &'a C,
         flags: Cell<u8>,
-        trace_control_word: Cell<Option<Term>>,
     }
     impl<C: MatchContext> MatchContext for TestContext<'_, C> {
         fn self_pid(&self) -> Option<Term> {
@@ -171,24 +190,12 @@ pub fn match_spec_test<H: HeapAlloc, C: MatchContext>(
         fn node_name(&self) -> Option<Term> {
             self.inner.node_name()
         }
-        fn trace_control_word(&self) -> Option<Term> {
-            self.trace_control_word.get()
-        }
         fn node_of(&self, term: Term) -> Option<Term> {
             self.inner.node_of(term)
         }
         fn trace_operation(&self, name: &str, arguments: &[Term]) -> Result<Term, EtsError> {
             match name {
                 "message" => Ok(arguments[0]),
-                "set_tcw" => {
-                    let previous = self
-                        .trace_control_word
-                        .get()
-                        .and_then(Term::as_small)
-                        .unwrap_or(0);
-                    self.trace_control_word.set(arguments.first().copied());
-                    Term::small(previous).ok_or(EtsError::BadArg)
-                }
                 "set_seq_token" => Ok(truth(true)),
                 "caller" | "caller_line" => {
                     Ok(Term::atom(global_atoms().intern("undefined").unwrap()))
@@ -239,7 +246,6 @@ pub fn match_spec_test<H: HeapAlloc, C: MatchContext>(
     let test_context = TestContext {
         inner: context,
         flags: Cell::new(0),
-        trace_control_word: Cell::new(context.trace_control_word()),
     };
     let result = program
         .run_with_context(against, dst, &test_context)?
@@ -271,95 +277,6 @@ fn test_cflags(trace: bool) -> u32 {
     }
 }
 
-/// The clauses of a match specification split the way `db_match_compile` takes them.
-struct SetParts {
-    matches: Vec<Term>,
-    guards: Vec<Term>,
-    bodies: Vec<Term>,
-    is_prefix: Vec<bool>,
-}
-
-/// The shape checks and the trace-head conversion shared by `db_match_set_compile` and
-/// `db_match_set_lint`; with `err_info` the shape errors are recorded as lint does.
-// Port of erts/emulator/beam/erl_db_util.c (db_match_set_compile, db_match_set_lint),
-// OTP-29.1.1.
-fn match_set_parts(
-    heap: &mut VecHeap,
-    matchexpr: Term,
-    cflags: u32,
-    mut err_info: Option<&mut dmc::DmcErrInfo>,
-) -> Option<SetParts> {
-    if matchexpr.classify() != TermKind::List {
-        if let Some(info) = err_info.as_deref_mut() {
-            info.add_error(b"Match programs are not in a list.");
-        }
-        return None;
-    }
-    let mut clauses = Vec::new();
-    let mut l = matchexpr;
-    while let Some((head, tail)) = cons(l) {
-        clauses.push(head);
-        l = tail;
-    }
-    if l != Term::NIL {
-        if let Some(info) = err_info.as_deref_mut() {
-            info.add_error(b"Match programs are not in a proper list.");
-        }
-        return None;
-    }
-    let mut parts = SetParts {
-        matches: Vec::new(),
-        guards: Vec::new(),
-        bodies: Vec::new(),
-        is_prefix: Vec::new(),
-    };
-    for clause in clauses {
-        let triple = tuple_view(clause)
-            .map(|view| view.iter().collect::<Vec<_>>())
-            .filter(|items| items.len() == 3);
-        let Some(triple) = triple else {
-            if let Some(info) = err_info.as_deref_mut() {
-                info.add_error(b"Match program part is not a tuple of arity 3.");
-            }
-            return None;
-        };
-        let mut prefix = false;
-        let head = if cflags & dmc::DCOMP_TRACE == 0
-            || !matches!(triple[0].classify(), TermKind::List | TermKind::Nil)
-        {
-            triple[0]
-        } else {
-            // This is when tracing, the parameter is a list, that I convert to a tuple and
-            // that is matched against an array (strange, but gives the semantics of
-            // matching against a parameter list).
-            let mut elements = Vec::new();
-            let mut rest = triple[0];
-            while let Some((head, tail)) = cons(rest) {
-                elements.push(head);
-                rest = tail;
-            }
-            if atom_name(rest).as_deref() == Some("_") {
-                prefix = true;
-            } else if rest != Term::NIL {
-                if let Some(info) = err_info.as_deref_mut() {
-                    info.add_term_error(
-                        "Match expression part ",
-                        triple[0],
-                        " is not a proper list.",
-                    );
-                }
-                return None;
-            }
-            TermBuilder::new(heap).tuple(&elements).ok()?
-        };
-        parts.matches.push(head);
-        parts.guards.push(triple[1]);
-        parts.bodies.push(triple[2]);
-        parts.is_prefix.push(prefix);
-    }
-    Some(parts)
-}
-
 /// Compile with error information and return the error list `match_spec_test` reports.
 // Port of erts/emulator/beam/erl_db_util.c (db_match_set_lint), OTP-29.1.1.
 fn db_match_set_lint<H: HeapAlloc>(
@@ -368,16 +285,92 @@ fn db_match_set_lint<H: HeapAlloc>(
     dst: &mut H,
 ) -> Result<Term, EtsError> {
     let mut err_info = dmc::DmcErrInfo::new();
-    let mut heap = VecHeap::new();
-    if let Some(parts) = match_set_parts(&mut heap, matchexpr, cflags, Some(&mut err_info)) {
-        // The program is not wanted, only the errors it leaves in `err_info`.
+    let mut stack_terms = [Term::NIL; 15];
+    let mut stack_prefix = [false; 5];
+    let mut heap_terms;
+    let mut heap_prefix;
+
+    'lint: {
+        if matchexpr.classify() != TermKind::List {
+            err_info.add_error(b"Match programs are not in a list.");
+            break 'lint;
+        }
+        let mut num_heads = 0;
+        let mut rest = matchexpr;
+        while let Some((_, tail)) = cons(rest) {
+            num_heads += 1;
+            rest = tail;
+        }
+        if rest != Term::NIL {
+            err_info.add_error(b"Match programs are not in a proper list.");
+            break 'lint;
+        }
+
+        let (terms, prefix_flags) = if num_heads > 5 {
+            heap_terms = vec![Term::NIL; num_heads * 3];
+            heap_prefix = vec![false; num_heads];
+            (&mut heap_terms[..], &mut heap_prefix[..])
+        } else {
+            (
+                &mut stack_terms[..num_heads * 3],
+                &mut stack_prefix[..num_heads],
+            )
+        };
+        let (matches, terms) = terms.split_at_mut(num_heads);
+        let (guards, bodies) = terms.split_at_mut(num_heads);
+
+        let mut rest = matchexpr;
+        let mut i = 0;
+        while let Some((clause, tail)) = cons(rest) {
+            let Some(triple) = tuple_view(clause).filter(|tuple| tuple.len() == 3) else {
+                err_info.add_error(b"Match program part is not a tuple of arity 3.");
+                break 'lint;
+            };
+            let head = triple.get(0).unwrap();
+            prefix_flags[i] = false;
+            let head = if cflags & dmc::DCOMP_TRACE != 0
+                && matches!(head.classify(), TermKind::List | TermKind::Nil)
+            {
+                let mut len = 0;
+                let mut rest = head;
+                while let Some((_, tail)) = cons(rest) {
+                    len += 1;
+                    rest = tail;
+                }
+                if rest == Term::atom(arinsal_term::atoms::UNDERSCORE) {
+                    prefix_flags[i] = true;
+                } else if rest != Term::NIL {
+                    err_info.add_term_error(
+                        "Match expression part ",
+                        head,
+                        " is not a proper list.",
+                    );
+                    break 'lint;
+                }
+                let mut args = head;
+                TermBuilder::new(dst).tuple_from_fn(len, |_, _| {
+                    let (arg, tail) = cons(args).unwrap();
+                    args = tail;
+                    arg
+                })?
+            } else {
+                head
+            };
+            matches[i] = head;
+            guards[i] = triple.get(1).unwrap();
+            bodies[i] = triple.get(2).unwrap();
+            rest = tail;
+            i += 1;
+        }
+
+        let mut heap = VecHeap::new();
         let _ = dmc::db_match_compile(
             &mut heap,
-            &parts.matches,
-            &parts.guards,
-            &parts.bodies,
+            matches,
+            guards,
+            bodies,
             cflags,
-            &parts.is_prefix,
+            prefix_flags,
             Some(&mut err_info),
         );
     }
@@ -759,28 +752,92 @@ impl MatchProgram {
     // Port of erts/emulator/beam/erl_db_util.c (db_match_set_compile), OTP-29.1.1.
     fn compile_in(mut heap: VecHeap, specification: Term, cflags: u32) -> Result<Self, EtsError> {
         let trace = cflags & dmc::DCOMP_TRACE != 0;
-        let parts =
-            match_set_parts(&mut heap, specification, cflags, None).ok_or(EtsError::BadArg)?;
+        if specification.classify() != TermKind::List {
+            return Err(EtsError::BadArg);
+        }
+        let mut num_heads = 0;
+        let mut rest = specification;
+        while let Some((_, tail)) = cons(rest) {
+            num_heads += 1;
+            rest = tail;
+        }
+        if rest != Term::NIL {
+            return Err(EtsError::BadArg);
+        }
+
+        let mut stack_terms = [Term::NIL; 15];
+        let mut stack_prefix = [false; 5];
+        let mut heap_terms;
+        let mut heap_prefix;
+        let (terms, prefix_flags) = if num_heads > 5 {
+            heap_terms = vec![Term::NIL; num_heads * 3];
+            heap_prefix = vec![false; num_heads];
+            (&mut heap_terms[..], &mut heap_prefix[..])
+        } else {
+            (
+                &mut stack_terms[..num_heads * 3],
+                &mut stack_prefix[..num_heads],
+            )
+        };
+        let (matches, terms) = terms.split_at_mut(num_heads);
+        let (guards, bodies) = terms.split_at_mut(num_heads);
+
+        let mut rest = specification;
+        let mut i = 0;
+        while let Some((clause, tail)) = cons(rest) {
+            let triple = tuple_view(clause)
+                .filter(|tuple| tuple.len() == 3)
+                .ok_or(EtsError::BadArg)?;
+            let head = triple.get(0).unwrap();
+            prefix_flags[i] = false;
+            let head = if trace && matches!(head.classify(), TermKind::List | TermKind::Nil) {
+                let mut len = 0;
+                let mut rest = head;
+                while let Some((_, tail)) = cons(rest) {
+                    len += 1;
+                    rest = tail;
+                }
+                if rest == Term::atom(arinsal_term::atoms::UNDERSCORE) {
+                    prefix_flags[i] = true;
+                } else if rest != Term::NIL {
+                    return Err(EtsError::BadArg);
+                }
+                let mut args = head;
+                TermBuilder::new(&mut heap).tuple_from_fn(len, |_, _| {
+                    let (arg, tail) = cons(args).unwrap();
+                    args = tail;
+                    arg
+                })?
+            } else {
+                head
+            };
+            matches[i] = head;
+            guards[i] = triple.get(1).unwrap();
+            bodies[i] = triple.get(2).unwrap();
+            rest = tail;
+            i += 1;
+        }
+
         let compiled = dmc::db_match_compile(
             &mut heap,
-            &parts.matches,
-            &parts.guards,
-            &parts.bodies,
+            matches,
+            guards,
+            bodies,
             cflags,
-            &parts.is_prefix,
+            prefix_flags,
             None,
         )?;
-        // The compiler accepted the specification: every guard and body is a proper list.
-        let mut clauses = Vec::with_capacity(parts.matches.len());
+        // Key analysis uses the specification before the compiler compacted its variables.
+        let mut clauses = Vec::with_capacity(num_heads);
         let mut rest = specification;
-        for index in 0..parts.matches.len() {
-            let (clause, tail) = cons(rest).ok_or(EtsError::BadArg)?;
-            rest = tail;
+        while let Some((clause, tail)) = cons(rest) {
+            let triple = tuple_view(clause).unwrap();
             clauses.push(Clause {
-                head: tuple(clause)?[0],
-                guards: proper_list(parts.guards[index])?,
-                body: proper_list(parts.bodies[index])?,
+                head: triple.get(0).unwrap(),
+                guards: proper_list(triple.get(1).unwrap())?,
+                body: proper_list(triple.get(2).unwrap())?,
             });
+            rest = tail;
         }
         let payload = MatchProg {
             _heap: Box::new(heap),

@@ -164,6 +164,10 @@ pub(crate) fn erl_init(
     crate::boot::erl_init_global_literals();
     let system_flags = crate::natives::sys::SystemFlags::boot();
     let no_schedulers = workers.max(system_flags.schedulers_total());
+    // Port of erts/emulator/beam/erl_init.c (erl_start, erts_flxctr_setup), OTP-29.1.1.
+    arinsal_ets::flxctr::erts_flxctr_setup(
+        crate::natives::erl_cpu_topology::decentralized_counter_groups(no_schedulers),
+    );
     // Port of erl_init.c:262 (erts_bif_unique_init), OTP-29.1.1: its init_magic_ref_tables;
     // the reference counters of init_reference are `arinsal_sched::unique`'s.
     arinsal_alloc::magic_ref::init_magic_ref_tables(no_schedulers);
@@ -187,7 +191,7 @@ pub(crate) fn erl_init(
     // Must be after erts_init_scheduling (erl_init.c:275).
     runtime
         .cpu_topology
-        .erts_init_cpu_topology(runtime.scheduler()?);
+        .erts_init_cpu_topology(runtime.scheduler()?)?;
     // Port of erts/emulator/beam/erl_init.c (erl_init), OTP-29.1.1.
     arinsal_alloc::mseg::erts_mseg_late_init();
     // Port of erts/emulator/sys/unix/sys_drivers.c:170 (erl_sys_late_init): the forker is the

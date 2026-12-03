@@ -20,7 +20,7 @@ use crate::{Process, Vm, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::OwnedTerm;
 use arinsal_sched::Pid;
-use arinsal_sched::{LiteralCopyHow, psflg};
+use arinsal_sched::psflg;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Atom, MagicBin, Term, TermBuilder, atoms, from_owned, global_atoms, to_owned};
 use std::sync::atomic::Ordering;
@@ -865,7 +865,10 @@ fn staging_epilogue(
 
 /// Port of erts/emulator/beam/beam_bif_load.c:593-613 (`erts_check_process_code`):
 /// `Module.old` of `erts_get_module(module, erts_active_code_ix())` at check time.
-pub(crate) fn check_process_code(process: &mut Process, name: &str) -> (bool, i32) {
+pub(crate) fn check_process_code(
+    process: &mut Process,
+    name: &(impl crate::module::ModuleKey + ?Sized),
+) -> (bool, i32) {
     let code_ix = erts_active_code_ix();
     let Some(module) = erts_get_module(name, code_ix) else {
         return (false, 1);
@@ -1403,70 +1406,59 @@ fn wakeup_literal_area_collector(runtime: &Runtime) {
 
 // Port of erts/emulator/beam/beam_bif_load.c:1750
 // (erts_literal_area_collector_send_copy_request_3), OTP-29.1.1.
-// The collector owns the area selection; each request names its active area.
 fn send_copy_request(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
     if !literal_collector(process) {
         return Err(notsup());
     }
     let target = Pid::from_term(args[0]).ok_or_else(badarg)?;
-    let how = module_name(args[2]).ok_or_else(badarg)?;
-    let how = match how.as_str() {
-        "init" => LiteralCopyHow::Init,
-        "check_gc" => LiteralCopyHow::CheckGc,
-        "need_gc" => LiteralCopyHow::NeedGc,
-        _ => return Err(badarg()),
-    };
-    let Some(area_id) = process.persistent_terms().collector_area() else {
-        return Err(notsup());
-    };
+    let how = args[2].as_atom();
+    if ![atoms::INIT, atoms::CHECK_GC, atoms::NEED_GC]
+        .into_iter()
+        .any(|atom| how == Some(atom))
+    {
+        return Err(badarg());
+    }
     let requester = process.self_pid().expect("a running collector");
     let runtime = process.runtime;
-    let request = match how {
-        LiteralCopyHow::Init => None,
-        _ => Some(crate::process::Message::literal_copy_request(
-            args[1], how, target,
-        )?),
-    };
+    // `req_id = TUPLE3(&tmp_heap[0], BIF_ARG_2, BIF_ARG_3, BIF_ARG_1)`.
+    let mut tmp_heap = [0_u64; 4];
+    let req_id = arinsal_term::tuple3_at(tmp_heap.as_mut_ptr(), args[1], args[2], args[0]);
     // Port of erts/emulator/beam/beam_bif_load.c:1750 (erts_literal_area_collector_send_copy_request_3):
     // `init` is the ERTS_SIG_Q_OP_CLA signal, `check_gc` / `need_gc` schedule a system task
     // (erts_schedule_cla_gc) at the target's user priority.
-    arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
-        let failed = if let Some(request) = request {
-            let mut task = Some(crate::signals::Pending {
-                from: requester,
-                op: crate::signals::RemoteOp::CopyLiteralArea {
-                    area_id,
-                    request,
-                    how,
-                },
-            });
-            let rejected = arinsal_sched::erts_proc_lookup_raw(esdp, target, |target| {
-                arinsal_sched::erts_schedule_cla_gc(esdp, target, task.take().unwrap())
-            });
-            match rejected {
-                Some(Ok(())) => None,
-                Some(Err(refused)) => Some(refused.task),
-                None => task,
-            }
-            .map(|task| {
-                let crate::signals::RemoteOp::CopyLiteralArea { request, .. } = task.op else {
-                    unreachable!("the system task was a literal-area copy request");
-                };
-                request
-            })
-        } else {
+    arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
+        if how == Some(atoms::INIT) {
             crate::natives::sys::erts_proc_sig_send_cla_request(
-                esdp, runtime, requester, target, args[1], area_id,
+                esdp, runtime, requester, target, req_id,
             );
-            None
+            return;
+        }
+        // Port of erts/emulator/beam/erl_process.c (erts_schedule_cla_gc), OTP-29.1.1.
+        // `st->arg[0] = check ? am_true : am_false`.
+        let check = Term::atom(if how == Some(atoms::CHECK_GC) {
+            atoms::TRUE
+        } else {
+            atoms::FALSE
+        });
+        let mut task = Some(arinsal_sched::SysTask::new(
+            crate::signals::RemoteOp::CopyLiteralArea,
+            Term::NIL,
+            requester.into(),
+            Term::atom(atoms::COPY_LITERALS),
+            req_id,
+            [check, Term::NON_VALUE],
+        ));
+        let rejected = arinsal_sched::erts_proc_lookup_raw(esdp, target, |target| {
+            arinsal_sched::erts_schedule_cla_gc(esdp, target, task.take().unwrap())
+        });
+        let failed = match rejected {
+            Some(Ok(())) => None,
+            Some(Err(refused)) => Some(refused.task),
+            None => task,
         };
-        if let Some(request) = failed {
-            let _ = arinsal_sched::erts_send_message(
-                esdp,
-                requester,
-                requester,
-                request.literal_copy_reply(Term::atom(atoms::OK)),
-            );
+        if let Some(st) = failed {
+            // `noproc: notify_sys_task_executed(c_p, st, am_ok, 1)`.
+            crate::signals::notify_sys_task_executed(process, esdp, st, Term::atom(atoms::OK));
         }
     })
     .expect("a running literal collector has scheduler data");

@@ -275,7 +275,6 @@ struct CallMatchContext {
     silent: Cell<Option<bool>>,
     return_trace: Cell<bool>,
     exception_trace: Cell<bool>,
-    trace_control_word: Cell<i64>,
     caller: Option<Term>,
     caller_line: Option<Term>,
     current_stacktraces: Vec<(VecHeap, Term)>,
@@ -294,14 +293,12 @@ impl CallMatchContext {
         caller_line: Option<Term>,
         current_stacktraces: Vec<(VecHeap, Term)>,
         dump: Option<Vec<u8>>,
-        trace_control_word: i64,
     ) -> Self {
         Self {
             message: RefCell::new(None),
             silent: Cell::new(None),
             return_trace: Cell::new(false),
             exception_trace: Cell::new(false),
-            trace_control_word: Cell::new(trace_control_word),
             caller,
             caller_line,
             current_stacktraces,
@@ -359,10 +356,6 @@ impl arinsal_ets::match_spec::MatchContext for CallMatchContext {
         self.self_pid
     }
 
-    fn trace_control_word(&self) -> Option<Term> {
-        Term::small(self.trace_control_word.get())
-    }
-
     fn trace_operation(
         &self,
         name: &str,
@@ -382,15 +375,6 @@ impl arinsal_ets::match_spec::MatchContext for CallMatchContext {
                 let copy = copy_term(value, &mut heap)?;
                 *self.message.borrow_mut() = Some((heap, copy));
                 Ok(value)
-            }
-            "set_tcw" => {
-                let value = arguments
-                    .first()
-                    .and_then(|value| value.as_small())
-                    .ok_or(arinsal_ets::EtsError::BadArg)?;
-                let previous = self.trace_control_word.get();
-                self.trace_control_word.set(value);
-                Term::small(previous).ok_or(arinsal_ets::EtsError::BadArg)
             }
             "silent" => {
                 match arguments.first().copied() {
@@ -2134,15 +2118,9 @@ fn run_call_match(
     } else {
         (None, None)
     };
-    let context = CallMatchContext::new(
-        caller,
-        caller_line,
-        current_stacktraces,
-        dump,
-        crate::natives::sys::trace_control_word_value(process),
-    )
-    .with_seq(crate::seq_trace::Local::of(process), ctx.pid())
-    .with_self_pid(ctx.pid().to_term());
+    let context = CallMatchContext::new(caller, caller_line, current_stacktraces, dump)
+        .with_seq(crate::seq_trace::Local::of(process), ctx.pid())
+        .with_self_pid(ctx.pid().to_term());
     let result = program
         .run_with_context(
             against,
@@ -2150,7 +2128,6 @@ fn run_call_match(
             &context,
         )
         .map_err(|error| VmError::Unsupported(format!("trace match spec execution: {error:?}")))?;
-    crate::natives::sys::set_trace_control_word_value(process, context.trace_control_word.get());
     if let Some(local) = context.take_seq() {
         local.commit(process);
     }
@@ -3491,14 +3468,9 @@ pub(crate) fn trace_receive(receiver: &Process, from: Term, msg: Term) {
             let extra = match pattern.match_spec {
                 None => None,
                 Some(spec) => {
-                    let Some(extra) = run_event_match(
-                        receiver.runtime,
-                        id,
-                        &spec.1,
-                        &[node, sender, msg],
-                        None,
-                        &mut scratch,
-                    ) else {
+                    let Some(extra) =
+                        run_event_match(id, &spec.1, &[node, sender, msg], None, &mut scratch)
+                    else {
                         continue;
                     };
                     if reference.flags() & SILENT != 0 {
@@ -3556,19 +3528,9 @@ pub(crate) fn trace_send(c_p: *mut Process, to: Term, msg: Term) {
                     crate::native_hooks::process_from_header(c_p.cast())
                         .expect("send tracing holds sender MAIN"),
                 );
-                let context = CallMatchContext::new(
-                    None,
-                    None,
-                    Vec::new(),
-                    dump,
-                    crate::natives::sys::trace_control_word_runtime(runtime),
-                )
-                .with_self_pid(Some(id));
+                let context =
+                    CallMatchContext::new(None, None, Vec::new(), dump).with_self_pid(Some(id));
                 let result = run_event_match_program(&spec.1, &[to, msg], &context, &mut scratch);
-                crate::natives::sys::set_trace_control_word_runtime(
-                    runtime,
-                    context.trace_control_word.get(),
-                );
                 if let Some(silent) = context.silent.get() {
                     tracee.erts_set_trace_silent(reference, SILENT as u32, silent);
                 }
@@ -3620,23 +3582,14 @@ pub(crate) fn trace_send(c_p: *mut Process, to: Term, msg: Term) {
 
 // Port of erts/emulator/beam/erl_db_util.c:1631 (erts_match_set_run_trace), OTP-29.1.1.
 fn run_event_match(
-    runtime: &crate::process::Runtime,
     id: Term,
     program: &arinsal_ets::match_spec::MatchProgram,
     arguments: &[Term],
     dump: Option<Vec<u8>>,
     scratch: &mut VecHeap,
 ) -> Option<Option<Term>> {
-    let context = CallMatchContext::new(
-        None,
-        None,
-        Vec::new(),
-        dump,
-        crate::natives::sys::trace_control_word_runtime(runtime),
-    )
-    .with_self_pid(Some(id));
+    let context = CallMatchContext::new(None, None, Vec::new(), dump).with_self_pid(Some(id));
     let result = run_event_match_program(program, arguments, &context, scratch);
-    crate::natives::sys::set_trace_control_word_runtime(runtime, context.trace_control_word.get());
     result.then(|| context.take_message(scratch))
 }
 

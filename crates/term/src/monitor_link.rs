@@ -856,6 +856,14 @@ pub struct TreeDrain<H: NodeHandle> {
     _handles: PhantomData<H>,
 }
 
+impl<H: NodeHandle> TreeDrain<H> {
+    /// Whether every node was handed out: the walk has no node left (`*root == NULL` of
+    /// mon_lnk_rbt_foreach_destroy_yielding).
+    pub fn is_done(&self) -> bool {
+        self.next.is_none()
+    }
+}
+
 impl<H: NodeHandle> Iterator for TreeDrain<H> {
     type Item = H;
 
@@ -1015,6 +1023,14 @@ pub struct ListDrain<I: MonitorDataPart, O: MonitorDataPart, S = ()> {
     /// The first node handed out; the walk ends when the circle comes back to it.
     first: Option<NodePtr>,
     _handles: PhantomData<Monitor<I, O, S>>,
+}
+
+impl<I: MonitorDataPart, O: MonitorDataPart, S> ListDrain<I, O, S> {
+    /// Whether every half was handed out (`ml == first` of
+    /// ml_dl_list_foreach_delete_yielding).
+    pub fn is_done(&self) -> bool {
+        self.next.is_none()
+    }
 }
 
 impl<I: MonitorDataPart, O: MonitorDataPart, S> Iterator for ListDrain<I, O, S> {

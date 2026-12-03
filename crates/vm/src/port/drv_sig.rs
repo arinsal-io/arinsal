@@ -211,17 +211,17 @@ fn call_driver_output(
     data: CommandData,
 ) {
     if bang && from != handle.owner_pid() {
-        signal_badsig(handle, handle.id);
+        signal_badsig(handle, handle.id());
         return;
     }
-    let size = data.size();
     let caller_data = caller.map_or(INVALID_CALLER, caller_data);
-    let done = match data {
-        CommandData::Flat(bytes) => drv.output_owned(bytes, caller_data),
-        CommandData::Iov(pieces) => drv.outputv_owned(pieces, caller_data),
-    };
-    if done {
-        handle.add_bytes_out(size);
+    match data {
+        CommandData::Flat(bytes) => {
+            drv.output_owned(bytes, caller_data);
+        }
+        CommandData::Iov(pieces) => {
+            drv.outputv_owned(pieces, caller_data);
+        }
     }
 }
 
@@ -303,7 +303,7 @@ pub(crate) fn output(
             CommandData::Flat(_) => None,
         };
         let tracer = if flags.bang { from } else { caller };
-        trace_command_received(process, tracer, handle.id, &views, segments);
+        trace_command_received(process, tracer, handle.id(), &views, segments);
     }
     if try_call {
         let reductions_left = u32::try_from(process.heap.abi.fcalls.max(0)).unwrap_or(0);
@@ -693,7 +693,7 @@ fn call_driver_call(
     op: u32,
     bytes: &[u8],
 ) -> Option<Vec<u8>> {
-    trace_port_receive_indexed_rt(handle.runtime, caller, handle.id, "call", op, bytes);
+    trace_port_receive_indexed_rt(handle.runtime, caller, handle.id(), "call", op, bytes);
     let reply = drv.call(op, bytes, caller_data(caller))?;
     if crate::trace::is_port_handle_traced_fl(handle, crate::trace::SEND) {
         let mut heap = VecHeap::new();
@@ -704,7 +704,7 @@ fn call_driver_call(
             &handle.scheduler,
             handle,
             caller,
-            builder.tuple2(handle.id, call),
+            builder.tuple2(handle.id(), call),
             true,
         );
     }
@@ -812,7 +812,7 @@ fn deliver_exit(
     broken_link: bool,
     trace_close: bool,
 ) -> bool {
-    let id = handle.id;
+    let id = handle.id();
     if !handle.is_alive() {
         return false;
     }
@@ -981,7 +981,12 @@ fn prepare_port_reply(
     ctx: &mut RunCtx<'_, crate::Process>,
     handle: &PortHandle,
 ) -> (Reply, u64) {
-    let reply = Reply::new(process, ctx.pid(), handle.id, Arc::clone(&handle.scheduler));
+    let reply = Reply::new(
+        process,
+        ctx.pid(),
+        handle.id(),
+        Arc::clone(&handle.scheduler),
+    );
     set_save_end(process);
     reply
 }
@@ -1008,7 +1013,7 @@ pub(super) fn bad_port_signal(
             );
         }
         if bang {
-            signal_badsig(handle, handle.id);
+            signal_badsig(handle, handle.id());
         }
     };
     match drv.try_imm_call(
@@ -1098,7 +1103,7 @@ pub(super) fn unlink(
             return Ok(None);
         }
         Err(ImmFail::InvalidPort) => {
-            send_unlink_ack(&handle.scheduler, handle.id, operation);
+            send_unlink_ack(&handle.scheduler, handle.id(), operation);
             return Ok(None);
         }
         Err(_) => {}
@@ -1107,7 +1112,7 @@ pub(super) fn unlink(
     let caller = Pid::from_internal(caller);
     let (reply, reference) = if synchronous {
         let (reply, reference) =
-            Reply::new(process, caller, handle.id, Arc::clone(&handle.scheduler));
+            Reply::new(process, caller, handle.id(), Arc::clone(&handle.scheduler));
         let reference = reference_term(process, reference);
         set_save_end(process);
         (Some(reply), Some(reference))
@@ -1116,10 +1121,10 @@ pub(super) fn unlink(
     };
     // erl_port_task.c erts_port_task_schedule: the raw port lookup may fail between
     // the initial lookup and submission. A missing port still invokes port_sig_unlink.
-    let id = handle.id;
+    let id = handle.id();
     let scheduler = handle.runtime.scheduler().expect("ports have a scheduler");
     handle.runtime.ports.with_lookup(id, |task_port| {
-        let from = task_port.map_or(Term::atom(atoms::UNDEFINED), |port| port.id);
+        let from = task_port.map_or(Term::atom(atoms::UNDEFINED), PortHandle::id);
         let callback = move |port: Option<&DriverPort>, _| {
             if let Some(port) = port {
                 port_unlink(raw::port_handle(port), operation);
