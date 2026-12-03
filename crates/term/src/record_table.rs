@@ -1,7 +1,11 @@
-//! Canonical native record definitions (`erts_record_put`, `erts_canonical_record_def`).
+//! Port of erts/emulator/beam/erl_record.c, OTP-29.1.1.
+
+use crate::code_ix::{erts_active_code_ix, erts_staging_code_ix};
+use crate::erl_code_staged::{StagedObject, StagedTable};
 use crate::{Atom, Term, TermError};
-use std::collections::HashMap;
-use std::sync::RwLock;
+use arinsal_alloc::typed::ErtsAlcType;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Definition of a record as built from its field names, before canonicalisation.
 pub(crate) struct RecordLayout {
@@ -69,45 +73,99 @@ fn bool_term(value: bool) -> Term {
     })
 }
 
-type Key = (u32, u32);
+/// Shared record object (`ErtsRecordEntry`, erl_record.h).
+#[repr(C)]
+pub struct RecordEntry {
+    module: Atom,
+    name: Atom,
+    definitions: [AtomicU64; crate::ERTS_NUM_CODE_IX],
+}
 
-// Port of erts/emulator/beam/erl_record.c: one record table for the OS process.
-static TABLE: RwLock<Option<HashMap<Key, (u64, u64)>>> = RwLock::new(None);
+impl RecordEntry {
+    fn new(module: Atom, name: Atom) -> Self {
+        Self {
+            module,
+            name,
+            definitions: Default::default(),
+        }
+    }
+}
 
-/// Register the `[Definition | Defaults]` literal `cons` of `module:name` and its
-/// `definition` tuple (`erts_record_put`).
-pub fn put_record_definition(module: Atom, name: Atom, cons: Term, definition: Term) {
-    let mut table = TABLE.write().expect("record table poisoned");
-    table
-        .get_or_insert_with(HashMap::new)
-        .insert((module.0, name.0), (cons.bits(), definition.bits()));
+/// The object-specific operations of the native record staged table.
+pub struct Record;
+
+impl StagedObject for Record {
+    type Object = RecordEntry;
+    type Template = RecordEntry;
+    const TABLE_NAME: &'static str = "record_staged_index";
+    const TABLE_SIZE: i32 = 4000;
+    const TABLE_LIMIT: i32 = 512 * 1024;
+    const OBJECT_ALLOC: ErtsAlcType = ErtsAlcType::RECORD;
+    const TABLE_ALLOC: ErtsAlcType = ErtsAlcType::RECORD_TABLE;
+
+    fn template(record: &RecordEntry) -> &RecordEntry {
+        record
+    }
+
+    // Port of erl_record.c (record_hash, record_cmp), OTP-29.1.1.
+    fn hash(record: &RecordEntry) -> u64 {
+        u64::from(record.module.0) * u64::from(record.name.0)
+    }
+
+    fn matches(template: &RecordEntry, entry: &RecordEntry) -> bool {
+        template.module == entry.module && template.name == entry.name
+    }
+
+    // Port of erl_record.c (record_init, record_stage), OTP-29.1.1.
+    fn initialize(template: &RecordEntry) -> RecordEntry {
+        RecordEntry::new(template.module, template.name)
+    }
+
+    fn stage(entry: &RecordEntry, active: usize, staging: usize) {
+        let definition = entry.definitions[active].load(Ordering::Relaxed);
+        entry.definitions[staging].store(definition, Ordering::Relaxed);
+    }
+
+    fn entry_bytes() -> Option<&'static AtomicUsize> {
+        None
+    }
+}
+
+/// `record_tables` and `record_rwmutex` selected by `erl_record.c`.
+pub fn table() -> &'static StagedTable<Record> {
+    static TABLE: OnceLock<StagedTable<Record>> = OnceLock::new();
+    TABLE.get_or_init(StagedTable::new)
+}
+
+/// Register the `[Definition | Defaults]` literal of `module:name` in staging.
+// Port of erl_record.c (erts_record_put) and jit/asm_load.c (beam_load_finalize_code).
+pub fn put_record_definition(module: Atom, name: Atom, cons: Term) {
+    let ix = erts_staging_code_ix();
+    let entry = table().upsert(&RecordEntry::new(module, name));
+    entry.definitions[ix].store(cons.bits(), Ordering::Relaxed);
 }
 
 /// Forget every definition of `module` (`erts_record_module_delete`).
 pub fn delete_module_record_definitions(module: Atom) {
-    let mut table = TABLE.write().expect("record table poisoned");
-    if let Some(table) = table.as_mut() {
-        table.retain(|(entry_module, _), _| *entry_module != module.0);
+    let ix = erts_staging_code_ix();
+    for entry in table().objects(ix).filter(|entry| entry.module == module) {
+        entry.definitions[ix].store(Term::NON_VALUE.bits(), Ordering::Relaxed);
     }
 }
 
 /// The registered `[Definition | Defaults]` literal of `module:name`.
 pub fn find_record_definition(module: Atom, name: Atom) -> Option<Term> {
-    find_entry(module, name).map(|(cons, _)| cons)
-}
-
-fn find_entry(module: Atom, name: Atom) -> Option<(Term, Term)> {
-    let table = TABLE.read().expect("record table poisoned");
-    table
-        .as_ref()?
-        .get(&(module.0, name.0))
-        .map(|(cons, definition)| (Term(*cons), Term(*definition)))
+    let ix = erts_active_code_ix();
+    let entry = table().get(&RecordEntry::new(module, name), ix)?;
+    let cons = Term(entry.definitions[ix].load(Ordering::Relaxed));
+    (!cons.is_non_value()).then_some(cons)
 }
 
 /// Port of erts/emulator/beam/erl_record.c:106-153 (erts_canonical_record_def), OTP-29.1.1:
 /// the module's registered definition when it has the same visibility, keys and order.
 pub(crate) fn canonical_definition(layout: &RecordLayout) -> Option<Term> {
-    let (_, definition) = find_entry(layout.module, layout.name)?;
+    let cons = find_record_definition(layout.module, layout.name)?;
+    let definition = crate::raw::Cons::try_from(cons).ok()?.head();
     let words = crate::term_sequence(definition)?;
     if words.len() != 5 + layout.sorted.len() || words[4] != layout.exported_term() {
         return None;

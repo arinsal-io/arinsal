@@ -309,7 +309,7 @@ impl Process {
                 let reference = half.reference_term();
                 if half.kind() == crate::monitor_link::node_type::MONITOR_PORT {
                     let runtime = self.runtime;
-                    crate::port::fire_port_monitor(runtime, half.other(), reference);
+                    crate::port::fire_port_monitor(runtime, ctx, half.other(), reference);
                     continue;
                 }
                 if half.info().external_origin().is_some() {
@@ -363,7 +363,7 @@ impl Process {
             let reference = half.reference_term();
             if half.kind() == crate::monitor_link::node_type::MONITOR_PORT {
                 let runtime = self.runtime;
-                crate::port::fire_port_monitor(runtime, half.other(), reference);
+                crate::port::fire_port_monitor(runtime, ctx, half.other(), reference);
                 continue;
             }
             Self::erts_proc_sig_send_monitor_down(ctx, target, reason);

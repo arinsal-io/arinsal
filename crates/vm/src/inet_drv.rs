@@ -464,7 +464,7 @@ fn finish_command(sock: &Arc<Sock>, outcome: SendOutcome, reply: Option<(Pid, [u
                     flags: PT_FLG_WAIT_BUSY,
                     size: 0,
                     deadline,
-                    callback: Box::new(move |op| {
+                    callback: Box::new(move |_, op| {
                         if let Some(sock) = weak.upgrade() {
                             let error = match op {
                                 SigOp::Exec => {

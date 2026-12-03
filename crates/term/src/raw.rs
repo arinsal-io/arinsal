@@ -378,20 +378,16 @@ pub(crate) fn ref_dist_entry(dep: usize) {
 // The VM owns the staged tables. Term construction crosses this link-time boundary just as
 // erts' external.c calls the fun/export table functions directly.
 unsafe extern "Rust" {
-    fn erts_fun_entry_get_or_make_stub(
-        candidate: std::sync::Arc<crate::FunEntry>,
-    ) -> std::sync::Arc<crate::FunEntry>;
+    fn erts_fun_entry_get_or_make_stub(candidate: &crate::FunEntry) -> &'static crate::FunEntry;
     fn erts_export_get_or_make_stub(
         module: crate::Atom,
         function: crate::Atom,
         arity: u32,
-    ) -> std::sync::Arc<crate::ExportEntry>;
+    ) -> &'static crate::ExportEntry;
 }
 
 /// Calls the runtime's staged local-fun table.
-pub(crate) fn fun_entry_get_or_make_stub(
-    candidate: std::sync::Arc<crate::FunEntry>,
-) -> std::sync::Arc<crate::FunEntry> {
+pub(crate) fn fun_entry_get_or_make_stub(candidate: &crate::FunEntry) -> &'static crate::FunEntry {
     // SAFETY: the VM defines this symbol with the matching Rust ABI and retains its result in
     // the runtime's staged fun table.
     unsafe { erts_fun_entry_get_or_make_stub(candidate) }
@@ -418,13 +414,13 @@ pub fn unbound_lambda_literal(heap: &mut crate::VecHeap, arity: u8) -> u64 {
 /// `literal` must come from `unbound_lambda_literal`, in a live literal heap
 /// inaccessible to running code. The fun table must retain `entry`.
 // Port of erts/emulator/beam/jit/asm_load.c:1225-1237, OTP-29.1.1.
-pub unsafe fn bind_lambda_literal(literal: u64, entry: &std::sync::Arc<crate::FunEntry>) {
+pub unsafe fn bind_lambda_literal(literal: u64, entry: &crate::FunEntry) {
     let words = (literal & !7) as *mut u64;
     // SAFETY: the caller owns this unpublished two-word heap object.
     unsafe {
         let slot = words.add(1);
         assert_eq!(slot.read(), 0);
-        slot.write(std::sync::Arc::as_ptr(entry) as u64);
+        slot.write(std::ptr::from_ref(entry) as u64);
     }
 }
 
@@ -433,7 +429,7 @@ pub(crate) fn export_get_or_make_stub(
     module: crate::Atom,
     function: crate::Atom,
     arity: u32,
-) -> std::sync::Arc<crate::ExportEntry> {
+) -> &'static crate::ExportEntry {
     // SAFETY: the VM defines this symbol with the matching Rust ABI and retains its result in
     // the runtime's code-indexed export table.
     unsafe { erts_export_get_or_make_stub(module, function, arity) }

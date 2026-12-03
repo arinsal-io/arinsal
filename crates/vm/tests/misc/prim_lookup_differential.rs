@@ -14,12 +14,21 @@ fn function_exported_matches_otp_for_exports_bifs_and_stubs() {
                        erlang:function_exported(erlang,self,0),
                        erlang:function_exported(erlang,apply,2),
                        erlang:function_exported(erlang,yield,0),
+                       erlang:function_exported(lists,reverse,4294967297),
+                       erlang:function_exported(erlang,apply,-4294967294),
+                       erlang:function_exported(lists,reverse,-1),
+                       erlang:is_builtin(erlang,self,4294967296),
+                       erlang:is_builtin(erlang,apply,2),
+                       erlang:is_builtin(lists,reverse,1),
+                       caught(fun() -> erlang:function_exported(lists,reverse,non_integer) end),
+                       caught(fun() -> erlang:is_builtin(42,reverse,1) end),
                        erlang:function_exported(prim_lookup_missing_module,f,0),
                        erlang:function_exported(prim_lookup_function_exported,missing,0)},
                  Before=erlang:function_exported(prim_lookup_function_exported,run,0),
                  true=erlang:delete_module(prim_lookup_function_exported),
                  After=erlang:function_exported(prim_lookup_function_exported,run,0),
                  {Base,Before,After}.
+        caught(F) -> try F() catch error:Reason -> Reason end.
         unresolved() -> prim_lookup_missing_module:f().
     "#;
     let beam = reference

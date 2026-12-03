@@ -5,55 +5,15 @@ use arinsal_term_test_symbols as _;
 pub mod common;
 use similar_asserts::assert_eq;
 
-use arinsal_erts_process::current_normal_scheduler;
-use arinsal_sched::{Config, PortExecution, PortRunQueue, RunPort, Scheduler, Task};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use arinsal_drv::port_task::SigOp;
+use arinsal_sched::{Config, Scheduler, Task};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-/// A port that stays active for `rounds` executions and records where it ran.
-struct TestPort {
-    runq: PortRunQueue,
-    rounds: AtomicU32,
-    executions: AtomicU32,
-    schedulers: Mutex<Vec<usize>>,
-    /// Block the executing scheduler until released.
-    hold: AtomicBool,
-}
-
-impl TestPort {
-    fn new(runq: usize, rounds: u32) -> Arc<Self> {
-        Arc::new(Self {
-            runq: PortRunQueue::new(runq),
-            rounds: AtomicU32::new(rounds),
-            executions: AtomicU32::new(0),
-            schedulers: Mutex::new(Vec::new()),
-            hold: AtomicBool::new(false),
-        })
-    }
-}
-
-impl RunPort for TestPort {
-    fn run_queue(&self) -> &PortRunQueue {
-        &self.runq
-    }
-
-    fn execute(&self, _scheduler_id: usize) -> PortExecution {
-        self.executions.fetch_add(1, Ordering::SeqCst);
-        self.schedulers
-            .lock()
-            .unwrap()
-            .push(current_normal_scheduler().unwrap_or(usize::MAX));
-        while self.hold.load(Ordering::SeqCst) {
-            std::thread::yield_now();
-        }
-        let left = self.rounds.fetch_sub(1, Ordering::SeqCst) - 1;
-        PortExecution {
-            active: left > 0,
-            reds: 1000,
-        }
-    }
-}
+#[path = "ports/raw.rs"]
+mod raw;
+use raw::TestPort;
 
 struct Idle {
     id: u64,
@@ -126,14 +86,17 @@ fn active_port_runs_until_out_of_tasks_and_counts_reductions() {
         ..Config::default()
     });
     let before = scheduler.stats().reductions;
-    let port = TestPort::new(1, 5);
-    scheduler.enqueue_port(port.clone());
+    let port = TestPort::new(&scheduler, 1);
+    port.hold.store(true, Ordering::SeqCst);
+    port.schedule(5);
+    port.hold.store(false, Ordering::SeqCst);
     wait_for("five executions", || {
         port.executions.load(Ordering::SeqCst) == 5
     });
     std::thread::sleep(Duration::from_millis(20));
     assert_eq!(port.executions.load(Ordering::SeqCst), 5);
     assert!(scheduler.stats().reductions >= before + 5000);
+    port.close(&scheduler);
 }
 
 #[test]
@@ -143,26 +106,29 @@ fn idle_scheduler_steals_a_port() {
         ..Config::default()
     });
     // Occupy one scheduler with a port so its other port can only run elsewhere.
-    let blocker = TestPort::new(0, 1);
+    let blocker = TestPort::new(&scheduler, 0);
     blocker.hold.store(true, Ordering::SeqCst);
-    scheduler.enqueue_port(blocker.clone());
+    blocker.schedule(1);
     wait_for("blocker running", || {
         blocker.executions.load(Ordering::SeqCst) == 1
     });
     // An idle scheduler may already have stolen the blocker itself.
     let busy = blocker.schedulers.lock().unwrap()[0];
     let idle = 1 - busy;
-    let stolen = TestPort::new(busy, 1);
-    scheduler.enqueue_port(stolen.clone());
+    let stolen = TestPort::new(&scheduler, busy);
+    stolen.schedule(1);
     // The idle scheduler runs out of work after this port and steals before it sleeps.
-    let trigger = TestPort::new(idle, 1);
-    scheduler.enqueue_port(trigger.clone());
+    let trigger = TestPort::new(&scheduler, idle);
+    trigger.schedule(1);
     wait_for("stolen port executed", || {
         stolen.executions.load(Ordering::SeqCst) == 1
     });
     blocker.hold.store(false, Ordering::SeqCst);
     assert_eq!(*stolen.schedulers.lock().unwrap(), vec![idle]);
-    assert_eq!(stolen.runq.get(), idle);
+    assert_eq!(stolen.driver.run_queue().get(), idle);
+    blocker.close(&scheduler);
+    stolen.close(&scheduler);
+    trigger.close(&scheduler);
 }
 
 #[test]
@@ -177,23 +143,58 @@ fn offline_run_queue_evacuates_its_ports() {
     scheduler
         .spawn(Busy(stop.clone(), seen.clone(), 0))
         .expect("spawn");
-    let port = TestPort::new(1, 3);
-    scheduler.enqueue_port(port.clone());
+    let port = TestPort::new(&scheduler, 1);
+    port.schedule(3);
     wait_for("port executed", || {
         port.executions.load(Ordering::SeqCst) == 3
     });
     stop.store(true, Ordering::Relaxed);
     assert!(port.schedulers.lock().unwrap().iter().all(|&ix| ix == 0));
+    port.close(&scheduler);
+}
+
+#[test]
+fn closing_queued_port_releases_table_reference_after_abort() {
+    let scheduler = start_scheduler::<Idle>(Config {
+        workers: 1,
+        ..Config::default()
+    });
+    let blocker = TestPort::new(&scheduler, 0);
+    blocker.hold.store(true, Ordering::SeqCst);
+    blocker.schedule(1);
+    wait_for("blocker running", || {
+        blocker.executions.load(Ordering::SeqCst) == 1
+    });
+
+    let port = TestPort::new(&scheduler, 0);
+    let weak = Arc::downgrade(&port);
+    let (send, receive) = std::sync::mpsc::channel();
+    port.signal(move |target, op| {
+        send.send((target.is_some(), op)).unwrap();
+        0
+    });
+    // The test owner and table each have one reference, including while queued.
+    assert_eq!(Arc::strong_count(&port), 2);
+    port.close(&scheduler);
+    drop(port);
+    assert_eq!(weak.strong_count(), 1);
+    blocker.hold.store(false, Ordering::SeqCst);
+    assert_eq!(
+        receive.recv_timeout(Duration::from_secs(20)).unwrap(),
+        (false, SigOp::AbortClosed)
+    );
+    wait_for("table reference released", || weak.strong_count() == 0);
+    blocker.close(&scheduler);
 }
 
 /// A scheduler started the way `erl_start` starts one: erl_process.c:6090
 /// (erts_init_scheduling), then erl_process.c:8909 (erts_start_schedulers).
 fn start_scheduler<T: arinsal_sched::Task>(
     config: arinsal_sched::Config,
-) -> arinsal_sched::Scheduler<T> {
+) -> Arc<arinsal_sched::Scheduler<T>> {
     let dirty_cpu_online = config.dirty_cpu_schedulers.max(1);
     arinsal_alloc::typed::configure(config.workers, 0).expect("start emulator allocators");
     let scheduler = Scheduler::erts_init_scheduling(config, dirty_cpu_online);
     scheduler.erts_start_schedulers();
-    scheduler
+    Arc::new(scheduler)
 }

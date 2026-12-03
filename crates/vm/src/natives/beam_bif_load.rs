@@ -3,11 +3,11 @@
 //! Port of erts/emulator/beam/beam_bif_load.c (loaded_0, pre_loaded_0 via erts_preloaded,
 //! module_loaded_1, check_old_code_1), OTP-29.1.1.
 
-use crate::code_ix::{code_tables, erts_active_code_ix};
+use crate::code_ix::erts_active_code_ix;
 use crate::natives::bif::{badarg, bif_badarg, bif_ret};
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::{Term, TermBuilder, atoms, global_atoms};
+use arinsal_term::{Term, TermBuilder, atoms};
 
 fn bool_atom(value: bool) -> Term {
     Term::atom(if value { atoms::TRUE } else { atoms::FALSE })
@@ -42,13 +42,13 @@ pub(crate) extern "C" fn loaded_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u6
     let Some(process) = crate::native_hooks::process_from_header(c_p) else {
         return 0;
     };
-    let tables = code_tables(erts_active_code_ix());
+    let code_ix = erts_active_code_ix();
     let mut modules = Vec::new();
-    for i in 0..tables.loaded.code_size() {
-        let Some(entry) = tables.loaded.module_code(i) else {
+    for i in 0..crate::module::module_code_size(code_ix) {
+        let Some(entry) = crate::module::module_code(i, code_ix) else {
             continue;
         };
-        if entry.curr.is_some() || entry.old.is_some() {
+        if entry.curr().is_some() || entry.old().is_some() {
             modules.push(Term::atom(entry.module));
         }
     }
@@ -97,11 +97,10 @@ pub(crate) extern "C" fn pre_loaded_0(c_p: *mut ProcessHeader, _reg: *mut u64, i
 pub(crate) extern "C" fn module_loaded_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     let [module] = crate::bif_table::bif_args::<1>(reg);
     let result = (|| -> Result<Term, VmError> {
-        let name = global_atoms()
-            .text(module.as_atom().ok_or_else(badarg)?)
-            .ok_or_else(badarg)?;
+        let atom = module.as_atom().ok_or_else(badarg)?;
         Ok(bool_atom(
-            code_tables(erts_active_code_ix()).loaded.contains_key(name),
+            crate::module::erts_get_module(&atom, erts_active_code_ix())
+                .is_some_and(|module| module.curr().is_some()),
         ))
     })();
     bif_ret(c_p, i, result)
@@ -112,12 +111,13 @@ pub(crate) extern "C" fn module_loaded_1(c_p: *mut ProcessHeader, reg: *mut u64,
 pub(crate) extern "C" fn check_old_code_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     let [module] = crate::bif_table::bif_args::<1>(reg);
     let result = (|| -> Result<Term, VmError> {
-        let name = global_atoms()
-            .text(module.as_atom().ok_or_else(badarg)?)
-            .ok_or_else(badarg)?;
-        Ok(bool_atom(
-            code_tables(erts_active_code_ix()).loaded.has_old(name),
-        ))
+        let atom = module.as_atom().ok_or_else(badarg)?;
+        let code_ix = erts_active_code_ix();
+        let old = crate::module::erts_get_module(&atom, code_ix).is_some_and(|module| {
+            let _old_code = crate::module::erts_rlock_old_code(code_ix);
+            module.old().is_some()
+        });
+        Ok(bool_atom(old))
     })();
     bif_ret(c_p, i, result)
 }

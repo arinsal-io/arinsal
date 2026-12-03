@@ -12,7 +12,6 @@ use crate::{
     global_atoms,
 };
 use smallvec::SmallVec;
-use std::sync::Arc;
 
 const DEF_ESTACK_SIZE: usize = 16;
 
@@ -500,7 +499,7 @@ impl<H: HeapAlloc> LiteralDecoder<'_, '_, H> {
                 if pid.classify() != TermKind::Pid {
                     return None;
                 }
-                let entry = Arc::new(FunEntry {
+                let entry = FunEntry {
                     dispatch_target: Default::default(),
                     pend_purge_address: Default::default(),
                     module,
@@ -512,11 +511,11 @@ impl<H: HeapAlloc> LiteralDecoder<'_, '_, H> {
                     pid,
                     dispatch: Default::default(),
                     dispatch_epoch: Default::default(),
-                });
+                };
                 // Port of erts/emulator/beam/external.c:5162-5168, OTP-29.1.1.
                 let fun = self
                     .builder
-                    .local_fun_stub(entry, &self.values[start + 4..start + 4 + free])
+                    .local_fun(&entry, &self.values[start + 4..start + 4 + free])
                     .ok();
                 self.values.truncate(start);
                 fun

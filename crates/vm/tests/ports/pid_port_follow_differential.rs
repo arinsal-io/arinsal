@@ -2,7 +2,7 @@ use arinsal_difftest::{CallResult, RefErl};
 
 const SOURCE: &str = r##"
 -module(pid_port_follow_diff).
--export([printing/0, errors/0, next_port/0, port_wrap/0, port_reuse/0]).
+-export([printing/0, errors/0, next_port/0, port_wrap/0, port_reuse/0, port_slot_reuse/0]).
 
 printing() ->
     P = open_port({spawn, "cat"}, []),
@@ -69,6 +69,27 @@ port_reuse() ->
     Reused = erlang:port_to_list(Q) =:= Text,
     true = port_close(Q),
     Reused.
+
+port_slot_reuse() ->
+    erts_debug:set_internal_state(available_internal_state, true),
+    P = open_port({spawn, "cat"}, [binary]),
+    Id = port_number(P),
+    true = port_close(P),
+    Next = Id + erlang:system_info(port_limit),
+    erts_debug:set_internal_state(next_port, Next - 1),
+    Q = open_port({spawn, "cat"}, [binary]),
+    Next = port_number(Q),
+    undefined = erlang:port_info(P),
+    badarg = try erlang:port_command(P, <<"old">>) catch error:Reason -> Reason end,
+    true = register(port_slot_reuse_driver, Q),
+    true = port_command(port_slot_reuse_driver, <<"current">>),
+    receive {Q, {data, <<"current">>}} -> ok after 5000 -> error(port_command_timeout) end,
+    true = port_close(Q),
+    {Q =/= P, undefined =:= whereis(port_slot_reuse_driver)}.
+
+port_number(P) ->
+    [_, Number] = string:tokens(erlang:port_to_list(P), ".>"),
+    list_to_integer(Number).
 "##;
 
 fn assert_same(function: &str) {
@@ -81,7 +102,10 @@ fn assert_same(function: &str) {
         .unwrap();
     reference.load("pid_port_follow_diff", &beam).unwrap();
     let expected = reference.call("pid_port_follow_diff", function, &[]);
-    if matches!(function, "next_port" | "port_wrap" | "port_reuse") {
+    if matches!(
+        function,
+        "next_port" | "port_wrap" | "port_reuse" | "port_slot_reuse"
+    ) {
         let actual =
             crate::common::peer_eval(&[], &[&beam], &format!("pid_port_follow_diff:{function}()"));
         similar_asserts::assert_eq!(expected, CallResult::Ok(actual), "{function}");
@@ -118,4 +142,9 @@ fn port_allocator_wrap_matches_otp_29() {
 #[test]
 fn port_allocator_reuses_deleted_ids_like_otp_29() {
     assert_same("port_reuse");
+}
+
+#[test]
+fn port_lookup_rejects_stale_id_after_slot_reuse() {
+    assert_same("port_slot_reuse");
 }

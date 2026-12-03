@@ -2,119 +2,12 @@
 //! Port of erts/emulator/beam/beam_load.c, OTP-29.1.1.
 
 use super::*;
-use crate::code_ix::{code_tables, erts_active_code_ix};
-use crate::module::ModuleIndex;
-use arinsal_term::{Atom, FunEntry, global_atoms};
-use std::hash::{BuildHasherDefault, Hash, Hasher};
+use crate::code_ix::erts_active_code_ix;
+use crate::module::{erts_get_module, erts_put_module, module_table_sz};
+use arinsal_term::global_atoms;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[derive(Clone)]
-pub(crate) struct SharedTable<T: Clone>(Arc<T>);
-
-impl<T: Clone> SharedTable<T> {
-    fn new(value: T) -> Self {
-        Self(Arc::new(value))
-    }
-
-    /// A distinct `T` with the same contents. `module_start_staging`'s `copy_module` copies
-    /// `curr` / `old` / `on_load` onto new `Module` objects of the staging index; sharing the
-    /// `IndexTable` with the active index would let a staging `curr`/`old` write land in
-    /// `erts_get_module(..., erts_active_code_ix())` before commit.
-    pub(crate) fn unique(&self) -> Self {
-        Self(Arc::new((*self.0).clone()))
-    }
-}
-
-impl<T: Clone> std::ops::Deref for SharedTable<T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl<T: Clone> std::ops::DerefMut for SharedTable<T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        Arc::make_mut(&mut self.0)
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) struct FunKey {
-    module: Atom,
-    index: u32,
-    arity: u8,
-    uniq: [u8; 16],
-}
-
-impl From<&FunEntry> for FunKey {
-    fn from(entry: &FunEntry) -> Self {
-        Self {
-            module: entry.module,
-            index: entry.index,
-            arity: entry.arity,
-            uniq: entry.uniq,
-        }
-    }
-}
-
-impl Hash for FunKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        // Port of erts/emulator/beam/erl_fun.c:60-74 (fun_hash), OTP-29.1.1.
-        let first = u64::from_ne_bytes(self.uniq[..8].try_into().expect("eight bytes"));
-        let second = u64::from_ne_bytes(self.uniq[8..].try_into().expect("eight bytes"));
-        state.write_u64(first ^ second ^ u64::from(self.index));
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct FunTableHasher(u64);
-
-impl Hasher for FunTableHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        if let Ok(bytes) = <[u8; 8]>::try_from(bytes) {
-            self.0 = u64::from_ne_bytes(bytes);
-        }
-    }
-}
-
-type FunEntries = HashMap<FunKey, Arc<FunEntry>, BuildHasherDefault<FunTableHasher>>;
-
-/// Key of `loaded_nifs`: NIF libraries are tracked per code instance, like erts' `Module.curr.nif`.
-pub(crate) fn nif_key(name: &str, id: usize) -> String {
-    format!("{name}#{id}")
-}
-
-/// The code tables of one code index: module.c `module_tables[ix]` (current, old and on_load
-/// instances by module), export.c's export table and the instances' code.
-// Port of erts/emulator/beam/module.c:47 (module_tables) and export.c (export_tables), OTP-29.1.1.
-#[derive(Clone)]
-pub(crate) struct CodeTables {
-    /// The published version of these tables; see [`crate::code_ix::next_generation`].
-    pub(crate) generation: u64,
-    pub(crate) modules: SharedTable<Vec<Arc<Module>>>,
-    /// `module_tables[ix]`: one `Module` with `curr` / `old` / `on_load`.
-    pub(crate) loaded: SharedTable<ModuleIndex>,
-    pub(crate) deleted: SharedTable<std::collections::HashSet<String>>,
-    pub(crate) code_meta: SharedTable<Vec<Option<Arc<CodeMeta>>>>,
-    pub(crate) loaded_nifs: SharedTable<std::collections::HashSet<String>>,
-    // g_code_fix
-    pub(crate) exports: SharedTable<ExportIndex>,
-    /// OTP's global local-fun table. It never removes entries on purge; the node's code
-    /// indexes live for the OS process.
-    funs: SharedTable<FunEntries>,
-    pub(crate) free_ids: SharedTable<Vec<usize>>,
-    pub(crate) module_live: SharedTable<Vec<bool>>,
-    pub(crate) module_files: SharedTable<HashMap<String, arinsal_etf::OwnedTerm>>,
-    pub(crate) condemned: SharedTable<Vec<usize>>,
-    // g_code_fix: a module entry survives purge, so later delete_module stays true.
-    pub(crate) known_modules: SharedTable<HashSet<String>>,
-}
-
-#[derive(Clone)]
+/// The metadata used while preparing a code header.
 pub(crate) struct CodeMeta {
     pub(crate) beam: BeamFile,
     pub(crate) beamasm: Option<Arc<beamasm_integration::CompiledVersion>>,
@@ -123,35 +16,6 @@ pub(crate) struct CodeMeta {
     pub(crate) debug_table: Option<Vec<arinsal_etf::OwnedTerm>>,
 }
 
-/// Native code range of the module version in slot `id`, when it was compiled by BeamAsm.
-pub(crate) fn native_code_range(
-    code_meta: &[Option<Arc<CodeMeta>>],
-    id: usize,
-) -> Option<(usize, usize)> {
-    code_meta
-        .get(id)?
-        .as_ref()?
-        .beamasm
-        .as_ref()
-        .map(|version| version.code_range())
-}
-
-/// Native function metadata of the module version in slot `id`, when it was compiled by BeamAsm.
-pub(crate) fn native_code_version(
-    code_meta: &[Option<Arc<CodeMeta>>],
-    id: usize,
-) -> Option<&Arc<beamasm_integration::CompiledVersion>> {
-    code_meta.get(id)?.as_ref()?.beamasm.as_ref()
-}
-
-/// Whether `address` belongs to the native code of one compiled module version.
-// Port of erts/emulator/beam/beam_ranges.c:307-327 (find_range: the module's `Range`), OTP-29.1.1.
-pub(crate) fn native_code_contains(
-    version: Option<&beamasm_integration::CompiledVersion>,
-    address: usize,
-) -> bool {
-    version.is_some_and(|version| version.contains_code(address))
-}
 impl CodeMeta {
     /// The metadata of a module that takes over its parsed file.
     /// The bytes themselves are not kept: erts discards the file after `beam_load`.
@@ -161,6 +25,24 @@ impl CodeMeta {
             debug_table: beam.debug_table(),
             beam,
         }
+    }
+}
+
+/// Loaded `BeamCodeHeader` and the metadata retained for the code instance.
+// Port of erts/emulator/beam/beam_code.h (BeamCodeHeader), OTP-29.1.1.
+pub(crate) struct CodeHeader {
+    pub(crate) module: Module,
+    pub(crate) attributes: Option<Vec<u8>>,
+    pub(crate) compile_info: Option<Vec<u8>>,
+    pub(crate) checksum: [u8; 16],
+    pub(crate) debug_table: Option<Vec<arinsal_etf::OwnedTerm>>,
+    native: Arc<beamasm_integration::CompiledVersion>,
+}
+
+impl CodeHeader {
+    /// The executable region reached through this header.
+    pub(crate) fn native(&self) -> &Arc<beamasm_integration::CompiledVersion> {
+        &self.native
     }
 }
 
@@ -203,176 +85,6 @@ impl PrepareLoadingError {
     }
 }
 
-// g_code_fix: insertion-order export index. module_info(exports) walks it
-// from the start and conses, so the Erlang list is reverse insertion order.
-//
-// Port of erts/emulator/beam/jit/beam_jit_main.cpp:117 (install_bifs),
-// erts/emulator/beam/erl_init.c:314 (erts_init_bif_re then erts_init_unicode),
-// erts/emulator/beam/jit/asm_load.c:1180 (beam_load_finalize_code exports then
-// imports), and erts/emulator/beam/erl_bif_info.c:5825 (exported_from_module),
-// OTP-29.1.1.
-#[derive(Clone)]
-pub(crate) struct ExportIndex {
-    /// Insertion order of export entries. Atoms, as in erts' export table
-    /// (`export.c` / `index.c`), so staging copies the index without cloning MFA strings.
-    pub(crate) order: Vec<(Atom, Atom, u32)>,
-    seen: HashSet<(Atom, Atom, u32)>,
-    /// Atom-keyed erts exports, including each JIT dispatch address vector.
-    // Port of erts/emulator/beam/export.c:38-58, OTP-29.1.1.
-    entries: HashMap<(Atom, Atom, u32), ExportIndexEntry, crate::beamasm_integration::ExportHasher>,
-}
-
-#[derive(Clone, Copy, Default)]
-struct ExportIndexEntry {
-    /// The shared `Export` object of this MFA (erts: the export blob every code index's entry
-    /// points at). Set by `erts_export_put`; an MFA only noted for `module_info` has none yet.
-    dispatch: Option<&'static Arc<arinsal_term::ExportEntry>>,
-}
-
-impl ExportIndex {
-    // Port of erts/emulator/beam/jit/beam_jit_main.cpp (install_bifs: an export with its
-    // `bif_number` for every BIF table entry), OTP-29.1.1.
-    fn new() -> Self {
-        let mut index = Self {
-            order: Vec::new(),
-            seen: HashSet::new(),
-            entries: HashMap::with_hasher(crate::beamasm_integration::ExportHasher),
-        };
-        for line in include_str!("../../../spec/otp-29.1.1/bif.tab").lines() {
-            if let Some((module, function, arity)) = parse_bif_mfa(line) {
-                index.put_builtin(&module, &function, u32::from(arity));
-            }
-        }
-        // Port of erts/emulator/beam/erl_bif_re.c:222 (erts_init_bif_re) and
-        // erts/emulator/beam/erl_unicode.c:103 (erts_init_unicode), OTP-29.1.1.
-        // These trap entries are inserted after install_bifs and before any
-        // module, so they keep that index even though they also appear in ExpT.
-        for (module, function, arity) in [
-            ("re", "grun", 3),
-            ("re", "urun", 3),
-            ("re", "ucompile", 2),
-            ("unicode", "characters_to_binary_int", 2),
-            ("unicode", "characters_to_list_int", 2),
-        ] {
-            index.put(module, function, arity);
-        }
-        index
-    }
-
-    // Port of erts/emulator/beam/export.c (erts_export_put) and
-    // erts/emulator/beam/index.c (index_put_entry), OTP-29.1.1.
-    // An MFA already in the index keeps its original position. Keys are atoms,
-    // the same layout as erts' export entries, not owned MFA strings.
-    fn put(&mut self, module: &str, function: &str, arity: u32) {
-        let (Ok(module_atom), Ok(function_atom)) = (
-            global_atoms().intern(module),
-            global_atoms().intern(function),
-        ) else {
-            return;
-        };
-        self.put_atoms(module_atom, function_atom, arity);
-    }
-
-    fn put_atoms(&mut self, module: Atom, function: Atom, arity: u32) {
-        // Port of erts/emulator/beam/export.c (erts_export_put): one entry per MFA.
-        self.entries.entry((module, function, arity)).or_default();
-        if self.seen.insert((module, function, arity)) {
-            self.order.push((module, function, arity));
-        }
-    }
-
-    fn put_builtin(&mut self, module: &str, function: &str, arity: u32) {
-        let (Ok(module), Ok(function)) = (
-            global_atoms().intern(module),
-            global_atoms().intern(function),
-        ) else {
-            return;
-        };
-        let key = (module, function, arity);
-        self.put_atoms(module, function, arity);
-        self.put_export(key, crate::beamasm_integration::new_export(key));
-    }
-
-    /// `erts_find_function(M, F, A, code_ix) != NULL || erts_is_builtin(M, F, A)`.
-    // Port of erts/emulator/beam/export.c:181-198 (erts_find_function) and
-    // beam_common.c:2359-2381 (erts_is_builtin), OTP-29.1.1.
-    #[inline]
-    pub(crate) fn function_exported(&self, key: (Atom, Atom, u32), code_ix: usize) -> bool {
-        self.find_arc(key).is_some_and(|export| {
-            !(crate::export::is_export_trampoline_active(export, code_ix)
-                && !crate::export::has_export_breakpoint(export))
-                || export.bif_number() != -1
-        })
-    }
-
-    fn note_module(&mut self, module: &Module) {
-        for export in &module.exports {
-            self.put_atoms(
-                export.module_atom,
-                export.function_atom,
-                u32::from(export.arity),
-            );
-        }
-        for import in &module.imports {
-            self.put_atoms(
-                import.module_atom,
-                import.function_atom,
-                u32::from(import.arity),
-            );
-        }
-    }
-
-    /// `erts_export_put` on this code index's export table: `export` becomes the entry of
-    /// `key`. Every code index of a node shares one `Export` per MFA, so an existing entry is
-    /// the same object.
-    // Port of erts/emulator/beam/export.c:204-226 (erts_export_put) and erl_code_staged.h
-    // (put: an entry of an object already in another index reuses that object), OTP-29.1.1.
-    pub(crate) fn put_export(
-        &mut self,
-        key: (Atom, Atom, u32),
-        export: &'static Arc<arinsal_term::ExportEntry>,
-    ) {
-        self.put_atoms(key.0, key.1, key.2);
-        self.entries.entry(key).or_default().dispatch = Some(export);
-    }
-
-    /// `erts_find_export_entry` on this code index's export table.
-    // Port of erts/emulator/beam/export.c:154-169 (erts_find_export_entry), OTP-29.1.1.
-    pub(crate) fn dispatch(
-        &self,
-        key: (Atom, Atom, u32),
-    ) -> Option<&'static arinsal_term::ExportEntry> {
-        self.find_arc(key).map(|export| &**export)
-    }
-
-    /// Every export object of this table (`export_list`).
-    pub(crate) fn exports(
-        &self,
-    ) -> impl Iterator<Item = &'static Arc<arinsal_term::ExportEntry>> + '_ {
-        self.entries.values().filter_map(|entry| entry.dispatch)
-    }
-
-    /// The export objects of `module`'s functions (`export_list` filtered on
-    /// `ep->info.mfa.module`).
-    pub(crate) fn exports_of(
-        &self,
-        module: Atom,
-    ) -> impl Iterator<Item = &'static Arc<arinsal_term::ExportEntry>> + '_ {
-        self.entries
-            .iter()
-            .filter(move |(key, _)| key.0 == module)
-            .filter_map(|(_, entry)| entry.dispatch)
-    }
-
-    /// The shared owner of the entry of `key`, for export funs (`Export.lambda`).
-    pub(crate) fn find_arc(
-        &self,
-        key: (Atom, Atom, u32),
-    ) -> Option<&'static Arc<arinsal_term::ExportEntry>> {
-        self.entries.get(&key)?.dispatch
-    }
-}
-
 pub(crate) fn parse_bif_mfa(line: &str) -> Option<(String, String, u8)> {
     let line = line.split('#').next()?.trim();
     let mut parts = line.split_whitespace();
@@ -387,50 +99,13 @@ pub(crate) fn parse_bif_mfa(line: &str) -> Option<(String, String, u8)> {
     Some((module.to_owned(), name.to_owned(), arity.parse().ok()?))
 }
 
-// g_code_fix
-struct SlotTable<'a> {
-    modules: &'a mut Vec<Arc<Module>>,
-    code_meta: &'a mut Vec<Option<Arc<CodeMeta>>>,
-    live: &'a mut Vec<bool>,
-    free_ids: &'a mut Vec<usize>,
-}
+// Port of beam_load.c (erts_total_code_size), OTP-29.1.1.
+static ERTS_TOTAL_CODE_SIZE: AtomicUsize = AtomicUsize::new(0);
 
-// g_code_fix
-fn alloc_slot(table: &mut SlotTable<'_>, stored: Arc<Module>, meta: Option<CodeMeta>) -> usize {
-    if let Some(id) = table.free_ids.pop() {
-        table.modules[id] = stored;
-        table.code_meta[id] = meta.map(Arc::new);
-        table.live[id] = true;
-        id
-    } else {
-        let id = table.modules.len();
-        table.modules.push(stored);
-        table.code_meta.push(meta.map(Arc::new));
-        table.live.push(true);
-        id
-    }
-}
-
-// Port of erts/emulator/beam/beam_bif_load.c
-// (erts_internal_purge_module_2 complete clears old.code_hdr), OTP-29.1.1.
-fn release_slot(
-    modules: &mut [Arc<Module>],
-    live: &mut [bool],
-    meta: &mut [Option<Arc<CodeMeta>>],
-    free_ids: &mut Vec<usize>,
-    id: usize,
-) {
-    if id >= live.len() || !live[id] || free_ids.contains(&id) {
-        return;
-    }
-    if let Some(module) = modules.get_mut(id) {
-        Arc::make_mut(module).release_code();
-    }
-    live[id] = false;
-    if id < meta.len() {
-        meta[id] = None;
-    }
-    free_ids.push(id);
+/// Subtracts the old instance's code length when purge frees it.
+pub(crate) fn remove_code_size(length: usize) {
+    let total = ERTS_TOTAL_CODE_SIZE.fetch_sub(length, Ordering::Relaxed);
+    debug_assert!(total >= length);
 }
 
 /// Memory of the code tables as the `allocated_areas` entries report it.
@@ -446,188 +121,27 @@ pub(crate) struct CodeTableBytes {
     pub(crate) loaded_code: u64,
 }
 
-impl CodeTables {
-    /// Sizes of the tables of this code index: hash and index slots (`*_table`), entries
-    /// (`*_list`), code ranges and the loaded code itself.
-    // Port of erts/emulator/beam/module.c (module_table_sz), export.c (export_table_sz,
-    // export_entries_sz), beam_ranges.c (erts_ranges_sz), fun.c (erts_fun_table_sz,
-    // erts_fun_entries_sz) and beam_load.c (erts_total_code_size), OTP-29.1.1, for these
-    // tables' own layout.
-    pub(crate) fn table_bytes(&self, ranges_size: usize) -> CodeTableBytes {
-        use std::mem::size_of;
-        // One `Arc` header: strong and weak counts.
-        const ARC: usize = 2 * size_of::<usize>();
-        let export_key = size_of::<(Atom, Atom, u32)>();
-        let exports = &self.exports;
-        let module_table = self.loaded.table_bytes()
-            + self.modules.capacity() * size_of::<Arc<Module>>()
-            + self.modules.len() * (ARC + size_of::<Module>());
-        let export_table = exports.order.capacity() * export_key
-            + exports.seen.capacity() * (export_key + 1)
-            + exports.entries.capacity() * (export_key + size_of::<ExportIndexEntry>() + 1);
-        let export_list = exports.order.len() * size_of::<arinsal_term::ExportEntry>();
-        let fun_table =
-            self.funs.capacity() * (size_of::<FunKey>() + size_of::<Arc<FunEntry>>() + 1);
-        let fun_list = self.funs.len() * (ARC + size_of::<FunEntry>());
-        let loaded_code: usize = self
-            .modules
-            .iter()
-            .map(|module| {
-                let names: usize = module.functions.iter().map(|(_, name, _)| name.len()).sum();
-                module.strings.len() + names + module.name.len()
-            })
-            .sum();
-        CodeTableBytes {
-            module_table: module_table as u64,
-            export_table: export_table as u64,
-            export_list: export_list as u64,
-            fun_table: fun_table as u64,
-            fun_list: fun_list as u64,
-            module_refs: ranges_size as u64,
-            loaded_code: loaded_code as u64,
-        }
-    }
-
-    pub(crate) fn new() -> Self {
-        Self {
-            generation: crate::code_ix::next_generation(),
-            modules: SharedTable::new(Vec::new()),
-            loaded: SharedTable::new(ModuleIndex::new()),
-            deleted: SharedTable::new(std::collections::HashSet::new()),
-            code_meta: SharedTable::new(Vec::new()),
-            loaded_nifs: SharedTable::new(std::collections::HashSet::new()),
-            exports: SharedTable::new(ExportIndex::new()),
-            funs: SharedTable::new(HashMap::with_hasher(BuildHasherDefault::default())),
-            free_ids: SharedTable::new(Vec::new()),
-            module_live: SharedTable::new(Vec::new()),
-            module_files: SharedTable::new(HashMap::new()),
-            condemned: SharedTable::new(Vec::new()),
-            known_modules: SharedTable::new(HashSet::new()),
-        }
-    }
-
-    /// Canonicalizes one lambda entry through the staged global fun table.
-    // Port of erts/emulator/beam/erl_fun.c:270-309 (init_fun_template/entry_put/get_or_make_stub), OTP-29.1.1.
-    pub(crate) fn intern_fun_entry(&mut self, candidate: Arc<FunEntry>) -> Arc<FunEntry> {
-        let key = FunKey::from(candidate.as_ref());
-        Arc::clone(self.funs.entry(key).or_insert(candidate))
-    }
-
-    /// Finds a canonical fun entry without making the copy-on-write table mutable.
-    // Port of erts/emulator/beam/erl_fun.c:299-309 (erts_fun_entry_get_or_make_stub), OTP-29.1.1.
-    pub(crate) fn find_fun_entry(&self, candidate: &FunEntry) -> Option<Arc<FunEntry>> {
-        self.funs.get(&FunKey::from(candidate)).cloned()
-    }
-
-    /// Puts a loader template into the staging fun table, allocating only a new entry.
-    // Port of erts/emulator/beam/erl_fun.c:286-296 (erts_fun_entry_put), OTP-29.1.1.
-    pub(crate) fn put_fun_entry(&mut self, template: FunEntry) -> Arc<FunEntry> {
-        let key = FunKey::from(&template);
-        Arc::clone(self.funs.entry(key).or_insert_with(|| Arc::new(template)))
-    }
-
-    /// Applies `fun_stage` to every active-table entry when code staging starts.
-    pub(crate) fn stage_fun_entries(&self, active: usize, staging: usize) {
-        for entry in self.funs.values() {
-            entry.stage_fun_code(active, staging);
-        }
-    }
-
-    /// Iterates the current global fun-table objects for purge preparation.
-    pub(crate) fn fun_entries(&self) -> impl Iterator<Item = &Arc<FunEntry>> {
-        self.funs.values()
-    }
-
-    /// Adds a module instance and returns its id.
-    pub(crate) fn alloc(&mut self, module: Arc<Module>, meta: Option<CodeMeta>) -> usize {
-        self.exports.note_module(&module);
-        // Port of erts/emulator/beam/beam_load.c:258 (`erts_put_module` in
-        // `erts_finish_loading`), OTP-29.1.1: the name gets its IndexTable slot before
-        // the instance is installed as curr or on_load.
-        self.loaded.put_module(&module.name);
-        alloc_slot(
-            &mut SlotTable {
-                modules: &mut self.modules,
-                code_meta: &mut self.code_meta,
-                live: &mut self.module_live,
-                free_ids: &mut self.free_ids,
-            },
-            module,
-            meta,
-        )
-    }
-
-    /// Makes instance `id` the current code of `name` and returns the instance it replaces.
-    pub(crate) fn make_current(&mut self, name: &str, id: usize) -> Option<usize> {
-        let previous = self.loaded.insert(name, id);
-        activate_module_records(&self.modules[id]);
-        self.deleted.remove(name);
-        self.known_modules.insert(name.to_owned());
-        previous
-    }
-
-    /// Frees the slot of a purged instance and returns its native code, which the caller
-    /// unpublishes (`CompiledVersion::unpublish`) once it may stage, like the explicit free of
-    /// the old code header in erts `erts_internal:purge_module/2` `complete`. Nothing unpublishes
-    /// from a destructor.
-    // Port of erts/emulator/beam/beam_bif_load.c (purge_module complete: delete_code frees the
-    // old code explicitly under the code modification permission), OTP-29.1.1.
-    #[must_use]
-    pub(crate) fn release(
-        &mut self,
-        id: usize,
-    ) -> Option<Arc<beamasm_integration::CompiledVersion>> {
-        let native = self
-            .code_meta
-            .get(id)
-            .and_then(Option::as_ref)
-            .and_then(|meta| meta.beamasm.clone());
-        // Port of erts/emulator/beam/erl_nif.c (erts_unload_nif on purge), OTP-29.1.1: a NIF
-        // library belongs to its code instance, so purging it lets a later load bind again.
-        if self.module_live.get(id).copied() == Some(true)
-            && let Some(module) = self.modules.get(id)
-        {
-            let key = nif_key(&module.name, id);
-            self.loaded_nifs.remove(&key);
-            crate::natives::nif::unload_instance(id);
-            if native.is_none()
-                && let Some(area) = module.literal_area().take()
-            {
-                arinsal_pterm::global_store().retire_module_area(area);
-            }
-        }
-        release_slot(
-            &mut self.modules,
-            &mut self.module_live,
-            &mut self.code_meta,
-            &mut self.free_ids,
-            id,
-        );
-        native
+/// Sizes reported by the runtime's code tables and loader.
+// Port of module.c (module_table_sz), export.c (export_table_sz, export_entries_sz),
+// erl_fun.c (erts_fun_table_sz, erts_fun_entries_sz) and beam_load.c (erts_total_code_size).
+pub(crate) fn code_table_bytes() -> CodeTableBytes {
+    CodeTableBytes {
+        module_table: module_table_sz() as u64,
+        export_table: crate::export::table().table_bytes() as u64,
+        export_list: crate::export::export_entries_sz() as u64,
+        fun_table: crate::erl_fun::table().table_bytes() as u64,
+        fun_list: crate::erl_fun::erts_fun_entries_sz() as u64,
+        module_refs: crate::beam_ranges::erts_ranges_sz() as u64,
+        loaded_code: ERTS_TOTAL_CODE_SIZE.load(Ordering::Relaxed) as u64,
     }
 }
 
-/// Port of erts/emulator/beam/erl_record.c:171-193 (erts_record_put,
-/// erts_record_module_delete), OTP-29.1.1: make the record definitions of the code that
-/// becomes current for its module the canonical ones, replacing those of the previous code.
-pub(crate) fn activate_module_records(module: &Module) {
-    arinsal_term::delete_module_record_definitions(module.name_atom);
+// Port of erts/emulator/beam/jit/asm_load.c (beam_load_finalize_code), OTP-29.1.1.
+fn install_record_definitions(module: &Module) {
     let atoms = global_atoms();
-    for (record, cons) in module.records.iter().zip(&module.record_defs) {
-        let (Ok(name), Some((definition, _))) =
-            (atoms.intern(&record.name), crate::lists::split(*cons))
-        else {
-            continue;
-        };
-        arinsal_term::put_record_definition(module.name_atom, name, *cons, definition);
-    }
-}
-
-/// Port of erts/emulator/beam/beam_bif_load.c:2451 (erts_record_module_delete) at the point
-/// where the current code of `module` becomes old.
-pub(crate) fn retract_module_records(module: &str) {
-    if let Ok(atom) = global_atoms().intern(module) {
-        arinsal_term::delete_module_record_definitions(atom);
+    for (record, &cons) in module.records.iter().zip(&module.record_defs) {
+        let name = atoms.get(&record.name).expect("prepared record atom");
+        arinsal_term::put_record_definition(module.name_atom, name, cons);
     }
 }
 
@@ -651,18 +165,19 @@ impl Vm {
         Self {}
     }
 
-    /// Live module versions. A purged version is omitted once its slot can be reused.
+    /// Live module instances at the active code index.
     pub fn module_storage_count(&self) -> usize {
-        code_tables(erts_active_code_ix())
-            .module_live
-            .iter()
-            .filter(|live| **live)
+        let ix = erts_active_code_ix();
+        let _old_code = crate::module::erts_rlock_old_code(ix);
+        crate::module::modules(ix)
+            .flat_map(|module| [module.curr(), module.old(), module.on_load()])
+            .flatten()
             .count()
     }
 
-    /// Module-table length, including slots retained for reuse after a purge.
+    /// Module-table length, including entries whose code has been purged.
     pub fn module_table_len(&self) -> usize {
-        code_tables(erts_active_code_ix()).modules.len()
+        crate::module::module_code_size(erts_active_code_ix())
     }
 
     /// The coverage mode modules loaded now get (`code:get_coverage_mode/0`).
@@ -746,48 +261,56 @@ impl Vm {
         staging: &crate::code_ix::Staging,
         prepared: PreparedLoading,
         on_load: bool,
-    ) -> usize {
-        let PreparedLoading { module, mut meta } = prepared;
-        let name = module.name.clone();
+    ) {
+        let PreparedLoading { module, meta } = prepared;
+        let CodeMeta {
+            beam,
+            beamasm,
+            debug_table,
+        } = meta;
         let ix = staging.ix();
-        staging.with(|tables| {
-            tables.loaded.put_module(&name);
-            if on_load {
-                for export in tables.exports.exports_of(module.name_atom) {
-                    crate::export::clear_export_break(export, ix);
-                    export.set_bif_traced(false);
-                }
-            } else if tables.loaded.contains_key(&name) {
-                crate::export::delete_code(tables, module.name_atom, ix);
-                tables.loaded.make_current_old(&name);
+        let module_entry = erts_put_module(module.name_atom);
+        if on_load {
+            for export in crate::export::exports_of(module.name_atom, ix) {
+                crate::export::clear_export_break(export, ix);
+                export.set_bif_traced(false);
             }
-        });
-        let native = Arc::get_mut(meta.beamasm.as_mut().expect("prepared native code"))
-            .expect("loader owns uncommitted code");
-        native.install(staging, &module, &meta.beam, on_load);
-        meta.beam.release_decoded();
-        staging.with(|tables| {
-            let id = tables.alloc(Arc::new(module), Some(meta));
-            if on_load {
-                tables.loaded.set_on_load(&name, id);
-                tables.known_modules.insert(name);
-            } else {
-                tables.make_current(&name, id);
-            }
-            id
-        })
+        } else if module_entry.curr().is_some() {
+            crate::export::delete_code(module.name_atom, ix);
+            arinsal_term::delete_module_record_definitions(module.name_atom);
+            module_entry.make_current_old();
+        }
+        let mut native = beamasm.expect("prepared native code");
+        let version = Arc::get_mut(&mut native).expect("loader owns uncommitted code");
+        let (start, end) = version.code_range();
+        ERTS_TOTAL_CODE_SIZE.fetch_add(end - start, Ordering::Relaxed);
+        let catches = version.install(staging, &module, &beam, on_load);
+        install_record_definitions(&module);
+        module_entry.install(
+            CodeHeader {
+                module,
+                attributes: beam.attributes,
+                compile_info: beam.compile_info,
+                checksum: beam.checksum,
+                debug_table,
+                native,
+            },
+            catches,
+            on_load,
+        );
     }
 
     /// Loads `bytes` as `erlang:load_module/2` run by a process of the node, so the code is
     /// committed after a code barrier, without running its on_load code. A module that is
-    /// already loaded, or pending on_load, is left as it is. Returns the module instance.
+    /// already loaded, or pending on_load, is left as it is. Returns the native code header address.
     pub fn load_bytes(&mut self, bytes: &[u8]) -> Result<usize, VmError> {
         let name = arinsal_beam::read(bytes)
             .map_err(|e| VmError::Load(e.to_string()))?
             .module;
         let instance = || {
-            let loaded = &code_tables(erts_active_code_ix()).loaded;
-            loaded.get(&name).copied().or_else(|| loaded.on_load(&name))
+            let module = erts_get_module(&name, erts_active_code_ix())?;
+            let instance = module.curr().or_else(|| module.on_load())?;
+            Some(instance.code().native().code_header())
         };
         if let Some(id) = instance() {
             return Ok(id);
@@ -824,37 +347,32 @@ impl Vm {
         functions: &[crate::trace_bp::BpFunction],
         staged: bool,
     ) {
-        let mut by_module: HashMap<usize, Vec<&crate::trace_bp::BpFunction>> = HashMap::new();
+        let ix = erts_active_code_ix();
+        let mut by_module: HashMap<&str, Vec<&crate::trace_bp::BpFunction>> = HashMap::new();
         for function in functions {
             if function.entry == 0 {
                 continue;
             }
-            let Some(&module_id) = code_tables(erts_active_code_ix())
-                .loaded
-                .get(&function.module)
+            by_module
+                .entry(&function.module)
+                .or_default()
+                .push(function);
+        }
+        for (module, functions) in by_module {
+            let Some(instance) = erts_get_module(module, ix).and_then(crate::module::Module::curr)
             else {
                 continue;
             };
-            by_module.entry(module_id).or_default().push(function);
-        }
-        for (module_id, functions) in by_module {
-            Self::patch_trace_functions(node, module_id, &functions, staged);
+            Self::patch_trace_functions(node, instance.code(), &functions, staged);
         }
     }
 
     fn patch_trace_functions(
         node: &crate::trace_bp::BpNode,
-        module_id: usize,
+        code: &CodeHeader,
         functions: &[&crate::trace_bp::BpFunction],
         staged: bool,
     ) {
-        if code_tables(erts_active_code_ix())
-            .modules
-            .get(module_id)
-            .is_none()
-        {
-            return;
-        }
         let mut native_patches = Vec::new();
         for function in functions {
             let (local, global) = crate::trace_bp::breakpoint_kinds(node, function, staged);
@@ -872,7 +390,7 @@ impl Vm {
                 }
             }
         }
-        crate::beamasm_integration::patch_native_breakpoints(module_id, &native_patches);
+        crate::beamasm_integration::patch_native_breakpoints(code.native(), &native_patches);
         if staged {
             for function in functions {
                 crate::trace_bp::install_additional_session_bp(function);
@@ -883,7 +401,8 @@ impl Vm {
 
 #[cfg(test)]
 mod purge_free_tests {
-    use crate::code_ix::{code_tables, erts_active_code_ix};
+    use crate::code_ix::erts_active_code_ix;
+    use crate::module::erts_get_module;
     use std::process::Command;
 
     fn beam(source: &str) -> Option<Vec<u8>> {
@@ -904,6 +423,39 @@ mod purge_free_tests {
         bytes
     }
 
+    fn delete(vm: &mut crate::Vm) -> std::sync::Arc<crate::beamasm_integration::CompiledVersion> {
+        let name = crate::atom_cache::put("purge_free_mod");
+        let result = vm
+            .eval_scheduled("erlang", "delete_module", &[name], 1)
+            .unwrap();
+        similar_asserts::assert_eq!(result.term, arinsal_etf::OwnedTerm::atom("true"));
+        let entry = erts_get_module("purge_free_mod", erts_active_code_ix()).unwrap();
+        let old = entry.old().expect("deleted code is old");
+        std::sync::Arc::clone(old.code().native())
+    }
+
+    fn purge(vm: &mut crate::Vm) {
+        let name = crate::atom_cache::put("purge_free_mod");
+        let ix = erts_active_code_ix();
+        let result = vm
+            .eval_scheduled("erts_code_purger", "purge", &[name], 1)
+            .unwrap();
+        similar_asserts::assert_eq!(
+            result.term,
+            arinsal_etf::OwnedTerm::Tuple(vec![
+                arinsal_etf::OwnedTerm::atom("true"),
+                arinsal_etf::OwnedTerm::atom("false"),
+            ]),
+        );
+        similar_asserts::assert_eq!(erts_active_code_ix(), ix);
+        assert!(
+            erts_get_module("purge_free_mod", ix)
+                .unwrap()
+                .old()
+                .is_none()
+        );
+    }
+
     // Freeing old code is explicit (purge `complete`): dropping the last reference to a
     // version never stages, so it cannot wait for the permission a prepared purge holds.
     #[test]
@@ -913,20 +465,16 @@ mod purge_free_tests {
             return;
         };
         let mut vm = crate::boot::test_node();
-        let id = vm.load_bytes(&beam).unwrap();
-        let released = crate::code_ix::global().update_active(|tables| tables.release(id));
-        let native = released.expect("native code of the old version");
-        let literals = native.unpublish();
+        vm.load_bytes(&beam).unwrap();
+        let native = delete(&mut vm);
+        purge(&mut vm);
         let staging = crate::code_ix::global().start_staging(0);
         drop(native);
         staging.abort();
-        drop(literals);
     }
 
     // erts_internal:purge_module/2 `complete` queues the old code's literals for release when
-    // it frees the code, even while a snapshot of the code tables still names the version: the
-    // purge wakes the literal collector right after, so a later retirement would never be
-    // collected by it.
+    // it frees the code, even while another user still holds its compiled version.
     #[test]
     fn explicit_free_of_native_code_queues_its_literals_while_the_version_is_shared() {
         let Some(beam) = beam("-module(purge_free_mod).\n-export([f/0]).\nf() -> ok.\n") else {
@@ -934,12 +482,11 @@ mod purge_free_tests {
             return;
         };
         let mut vm = crate::boot::test_node();
-        let id = vm.load_bytes(&beam).unwrap();
+        vm.load_bytes(&beam).unwrap();
+        let native = delete(&mut vm);
         let store = arinsal_pterm::global_store();
-        let released = crate::code_ix::global().update_active(|tables| tables.release(id));
-        let native = released.expect("native code of the old version");
         let before = store.retired_generation();
-        store.retire_module_area(native.unpublish().expect("native literal area"));
+        purge(&mut vm);
         similar_asserts::assert_eq!(store.retired_generation(), before + 1);
         drop(native);
         similar_asserts::assert_eq!(store.retired_generation(), before + 1);
@@ -954,55 +501,38 @@ mod purge_free_tests {
             return;
         };
         let mut vm = crate::boot::test_node();
-        let id = vm.load_bytes(&beam).unwrap();
-        assert!(
-            !code_tables(erts_active_code_ix()).modules[id]
-                .functions
-                .is_empty()
-        );
-        assert!(
-            !code_tables(erts_active_code_ix()).modules[id]
-                .exports
-                .is_empty()
-        );
-        let module = code_tables(erts_active_code_ix()).modules[id].name_atom;
-        let fun_entry = code_tables(erts_active_code_ix())
-            .fun_entries()
+        vm.load_bytes(&beam).unwrap();
+        let native = delete(&mut vm);
+        let ix = erts_active_code_ix();
+        let entry = erts_get_module("purge_free_mod", ix).unwrap();
+        let code = &entry.old().unwrap().code().module;
+        assert!(!code.functions.is_empty());
+        assert!(!code.exports.is_empty());
+        let module = entry.module;
+        let fun_entry = crate::erl_fun::table()
+            .objects(erts_active_code_ix())
             .find(|entry| entry.module == module)
-            .cloned()
             .expect("finalized lambda entry in the fun table");
-        let export_count = code_tables(erts_active_code_ix()).exports.order.len();
-        let fun_count = code_tables(erts_active_code_ix()).fun_entries().count();
+        let export_count = crate::export::table().len(erts_active_code_ix());
+        let fun_count = crate::erl_fun::table().len(erts_active_code_ix());
 
-        let native = crate::code_ix::global()
-            .update_active(|tables| tables.release(id))
-            .expect("native code of the purged version");
-
+        purge(&mut vm);
+        assert!(crate::export::exports_of(module, ix).next().is_some());
         assert!(
-            code_tables(erts_active_code_ix()).modules[id]
-                .functions
-                .is_empty()
+            crate::beam_ranges::erts_find_function_from_pc(native.function(0).unwrap()).is_none()
         );
         assert!(
-            !code_tables(erts_active_code_ix()).modules[id]
-                .exports
-                .is_empty()
-        );
-        assert!(
-            code_tables(erts_active_code_ix())
-                .fun_entries()
-                .any(|entry| std::sync::Arc::ptr_eq(entry, &fun_entry))
+            crate::erl_fun::table()
+                .objects(erts_active_code_ix())
+                .any(|entry| std::ptr::eq(entry, fun_entry))
         );
         similar_asserts::assert_eq!(
-            code_tables(erts_active_code_ix()).exports.order.len(),
+            crate::export::table().len(erts_active_code_ix()),
             export_count
         );
         similar_asserts::assert_eq!(
-            code_tables(erts_active_code_ix()).fun_entries().count(),
+            crate::erl_fun::table().len(erts_active_code_ix()),
             fun_count
         );
-        assert!(code_tables(erts_active_code_ix()).code_meta[id].is_none());
-        drop(native.unpublish());
-        drop(native);
     }
 }

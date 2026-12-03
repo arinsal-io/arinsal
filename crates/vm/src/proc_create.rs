@@ -458,12 +458,6 @@ impl Process {
     pub(crate) fn set_trap_exit(&mut self, on: bool) {
         self.heap.set_flag(arinsal_term::pflags::F_TRAP_EXIT, on);
     }
-    /// `c_p->scheduler_data != NULL`: this process is scheduled in on a normal scheduler, a
-    /// managed thread (its table lookups need no thread-progress delay).
-    #[inline(always)]
-    pub(crate) fn on_normal_scheduler(&self) -> bool {
-        self.scheduler_data.on_normal_scheduler()
-    }
     /// Set or clear `F_DELAY_GC`.
     #[inline(always)]
     pub(crate) fn set_delay_gc(&mut self, on: bool) {

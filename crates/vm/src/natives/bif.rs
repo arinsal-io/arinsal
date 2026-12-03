@@ -1099,8 +1099,7 @@ fn send_await_result(
         atoms::AWAIT_PORT_SEND_RESULT,
         3,
     ))
-    .expect("erts_internal:await_port_send_result/3 is preloaded")
-    .as_ref();
+    .expect("erts_internal:await_port_send_result/3 is preloaded");
     Err(VmError::TrapExport(crate::ExportTrap::new(
         entry,
         vec![reference, busy, ok],
@@ -1174,12 +1173,12 @@ fn do_send(
 
     // Both registered-name forms use erts_whereis_name_to_id. A local tuple records its
     // send before whereis and succeeds when the name is absent.
-    let port = 'port_common: {
+    let (port_id, registered) = 'port_common: {
         let (name, local_tuple) = if let Some(name) = to.as_atom() {
             (name, false)
         } else if kind == TermKind::Port {
             if to.is_port() {
-                break 'port_common crate::port::erts_port_lookup(process, to);
+                break 'port_common (to, None);
             }
             if node_tables::external_dist_entry(to).is_some_and(|dep| dep.is_this()) {
                 discard_old_incarnation(process, sender, to, msg);
@@ -1248,9 +1247,7 @@ fn do_send(
                 }
             }
             Some(RegId::Port(id)) => {
-                if let Some(port) = crate::port::erts_port_lookup(process, id) {
-                    break 'port_common Some(port);
-                }
+                break 'port_common (id, Some(local_tuple));
             }
             None => {}
         }
@@ -1266,10 +1263,11 @@ fn do_send(
         return SEND_BADARG;
     };
 
-    let mut result = 0;
-    if let Some(port) = port {
-        let port_id = port.id();
-        *refp = Term::NIL;
+    let runtime = process.runtime;
+    let sent = crate::port::erts_port_lookup(runtime, port_id, |port| {
+        let mut result = 0;
+        // bif.c (do_send, port_common) initializes the reply reference only for a port.
+        let mut reply_ref = Term::NIL;
         if trace::is_c_p_traced_fl(process, trace::SEND) {
             trace::trace_send(process, reg, sender, port_id, msg);
         }
@@ -1278,29 +1276,48 @@ fn do_send(
         }
         use crate::port::PortOp;
         let command = with_sched(process, reg, |_, process, ctx| {
-            crate::port::erts_port_command(process, ctx, &port, msg, opts.nosuspend)
+            crate::port::erts_port_command(process, ctx, port, msg, opts.nosuspend)
         });
         match command {
             Ok(PortOp::Busy) => {
                 if !opts.nosuspend {
-                    crate::port::erts_suspend_on_port(process, &port, sender);
+                    crate::port::erts_suspend_on_port(process, port, sender);
                 }
-                return SEND_YIELD;
+                return Err(SEND_YIELD);
             }
             Ok(PortOp::BusyScheduled(_)) if !opts.nosuspend => {
-                crate::port::erts_suspend_on_port(process, &port, sender);
+                crate::port::erts_suspend_on_port(process, port, sender);
                 result = SEND_YIELD_RETURN;
             }
             Ok(PortOp::BusyScheduled(reference) | PortOp::Scheduled(reference)) => {
                 if let Some(reference) = reference {
-                    *refp = crate::signals::reference(process, reference);
+                    reply_ref = crate::signals::reference(process, reference);
                     result = SEND_AWAIT_RESULT;
                 }
             }
             Ok(PortOp::Done | PortOp::Dropped | PortOp::Badarg) => {}
-            Err(error) => return send_code_from_error(error),
+            Err(error) => return Err(send_code_from_error(error)),
         }
-    }
+        Ok((result, reply_ref))
+    });
+    let result = match (sent, registered) {
+        (Some(Ok((result, reply_ref))), _) => {
+            *refp = reply_ref;
+            result
+        }
+        (Some(Err(result)), _) => return result,
+        (None, Some(true)) => return 0,
+        (None, Some(false)) => {
+            if trace::is_c_p_traced_fl(process, trace::SEND) {
+                trace::trace_send(process, reg, sender, to, msg);
+            }
+            if trace::saves_calls(&process.psd) {
+                trace::save_call(process, trace::SavedCall::Send);
+            }
+            return SEND_BADARG;
+        }
+        (None, None) => 0,
+    };
     if trace::saves_calls(&process.psd) {
         trace::save_call(process, trace::SavedCall::Send);
     }
@@ -2675,23 +2692,20 @@ pub(crate) extern "C" fn cmp_term_2(_c_p: *mut ProcessHeader, reg: *mut u64, _i:
 // Port of erts/emulator/beam/bif.c (is_builtin_3), OTP-29.1.1.
 pub(crate) extern "C" fn is_builtin_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let [module, function, arity] = bif_args::<3>(reg);
-    let (Some(module), Some(function), Some(arity)) = (
-        module.as_atom().and_then(|atom| global_atoms().text(atom)),
-        function
-            .as_atom()
-            .and_then(|atom| global_atoms().text(atom)),
-        arity.as_small(),
-    ) else {
+    let Some(arity) = arity.as_small() else {
         return bif_badarg(c_p);
     };
-    let instruction = module == "erlang"
-        && ((function == "apply" && matches!(arity, 2 | 3)) || (function == "yield" && arity == 0));
-    let builtin = instruction
-        || u8::try_from(arity)
-            .ok()
-            .and_then(|arity| arinsal_spec::bif_lookup(module, function, arity))
-            .is_some();
-    crate::native_hooks::raw(Term::atom(if builtin { atoms::TRUE } else { atoms::FALSE }))
+    if !module.is_atom() || !function.is_atom() {
+        return bif_badarg(c_p);
+    }
+    Term::atom(
+        if crate::beam_common::erts_is_builtin(module, function, arity as i32) {
+            atoms::TRUE
+        } else {
+            atoms::FALSE
+        },
+    )
+    .tagged_word()
 }
 
 // Port of erts/emulator/beam/bif.c (do_float_to_charbuf), OTP-29.1.1.
@@ -3055,36 +3069,25 @@ pub(crate) extern "C" fn insert_element_3(c_p: *mut ProcessHeader, reg: *mut u64
 pub(crate) extern "C" fn function_exported_3(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
-    let Some(process) = crate::native_hooks::process_from_header(c_p) else {
-        return 0;
-    };
     let [module, function, arity] = bif_args::<3>(reg);
-    let result = (|| -> Result<Term, VmError> {
-        let module = module.as_atom().ok_or_else(badarg)?;
-        let function = function.as_atom().ok_or_else(badarg)?;
-        let arity = arity.as_small().ok_or_else(badarg)?;
-        let Ok(arity) = u32::try_from(arity) else {
-            return Ok(Term::atom(atoms::FALSE));
-        };
-        let code = process.runtime.code_indexes();
-        let code_ix = code.active();
-        let exported = code.with_active_tables(|tables| {
-            tables
-                .exports
-                .function_exported((module, function, arity), code_ix)
-                || (module == atoms::ERLANG
-                    && ((function == atoms::APPLY && matches!(arity, 2 | 3))
-                        || (function == atoms::YIELD && arity == 0)))
-        });
-        Ok(Term::atom(if exported {
-            atoms::TRUE
-        } else {
-            atoms::FALSE
-        }))
-    })();
-    bif_ret(c_p, i, result)
+    if !module.is_atom() || !function.is_atom() {
+        return bif_badarg(c_p);
+    }
+    let Some(arity) = arity.as_small() else {
+        return bif_badarg(c_p);
+    };
+    let arity = arity as i32;
+    let mfa = arinsal_term::ErtsCodeMfa {
+        module: module.tagged_word(),
+        function: function.tagged_word(),
+        arity: arity as u32 as usize,
+    };
+    let ix = arinsal_term::code_ix::erts_active_code_ix_nob();
+    let exported = crate::export::find_function(&mfa, ix).is_some()
+        || crate::beam_common::erts_is_builtin(module, function, arity);
+    Term::atom(if exported { atoms::TRUE } else { atoms::FALSE }).tagged_word()
 }
 
 /// `erlang:pid_to_list/1`.

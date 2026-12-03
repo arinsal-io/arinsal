@@ -427,62 +427,61 @@ fn node_id(node: &BpNode) -> usize {
     std::ptr::from_ref(node) as usize
 }
 
-/// The `ErtsCodeInfo` of every function of the current code of `module_id`
-/// (`code_hdr->functions`).
-fn local_code_infos(tables: &crate::load::CodeTables, module_id: usize) -> Vec<usize> {
-    let Some(version) = crate::load::native_code_version(&tables.code_meta, module_id) else {
-        return Vec::new();
-    };
+/// The `ErtsCodeInfo` of every function in `code_hdr->functions`.
+fn local_code_infos(instance: &crate::module::ModuleInstance) -> Vec<usize> {
+    let version = instance.code().native();
     (0..).map_while(|index| version.function(index)).collect()
 }
 
 /// The `Export.info` of every export of `module`.
-fn export_code_infos(tables: &crate::load::CodeTables, module: &str) -> Vec<usize> {
+fn export_code_infos(module: &str, ix: usize) -> Vec<usize> {
     let Some(atom) = arinsal_term::global_atoms().get(module) else {
         return Vec::new();
     };
-    tables
-        .exports
-        .exports_of(atom)
+    crate::export::exports_of(atom, ix)
         .map(|export| std::ptr::from_ref(&export.info) as usize)
         .collect()
 }
 
 /// Every function and export code info of the active code.
 fn all_code_infos() -> Vec<usize> {
-    let tables = crate::code_ix::code_tables(crate::code_ix::erts_active_code_ix());
+    let ix = crate::code_ix::erts_active_code_ix();
     let mut infos = Vec::new();
-    for (module_id, module) in tables.modules.iter().enumerate() {
-        if tables.loaded.get(&module.name) == Some(&module_id) {
-            infos.extend(local_code_infos(tables, module_id));
-        }
+    for instance in crate::module::modules(ix).filter_map(crate::module::Module::curr) {
+        infos.extend(local_code_infos(instance));
     }
     infos.extend(
-        tables
-            .exports
-            .exports()
+        crate::export::table()
+            .objects(ix)
             .map(|export| std::ptr::from_ref(&export.info) as usize),
     );
     infos
 }
 
 /// The code infos of the functions and exports of `module` that this node has breakpoints on.
-fn module_breakpoint_infos(node: &BpNode, module: &str) -> (usize, Vec<usize>, Vec<usize>) {
+fn module_breakpoint_infos(
+    node: &BpNode,
+    module: &str,
+) -> (
+    Option<&'static crate::module::ModuleInstance>,
+    Vec<usize>,
+    Vec<usize>,
+) {
     let runtime = node_id(node);
-    let tables = crate::code_ix::code_tables(crate::code_ix::erts_active_code_ix());
-    let module_id = tables.loaded.get(module).copied();
+    let ix = crate::code_ix::erts_active_code_ix();
+    let instance = crate::module::erts_get_module(module, ix).and_then(crate::module::Module::curr);
     let has_bp = |ci: &usize| raw::chain(*ci).any(|g| g.runtime == runtime);
-    let locals = module_id
-        .map(|id| local_code_infos(tables, id))
+    let locals = instance
+        .map(local_code_infos)
         .unwrap_or_default()
         .into_iter()
         .filter(has_bp)
         .collect();
-    let exports = export_code_infos(tables, module)
+    let exports = export_code_infos(module, ix)
         .into_iter()
         .filter(has_bp)
         .collect();
-    (module_id.unwrap_or(usize::MAX), locals, exports)
+    (instance, locals, exports)
 }
 
 /// Breakpoints belong to a code instance: breakpoints set before a module was loaded,
@@ -493,7 +492,7 @@ fn module_breakpoint_infos(node: &BpNode, module: &str) -> (usize, Vec<usize>, V
 pub(crate) fn module_code_changed(process: &Process, module: &str) {
     let node = bp_node(process);
     let permission = node.lock();
-    let (module_id, locals, exports) = module_breakpoint_infos(node, module);
+    let (instance, locals, exports) = module_breakpoint_infos(node, module);
     if locals.is_empty() && exports.is_empty() {
         return;
     }
@@ -504,7 +503,9 @@ pub(crate) fn module_code_changed(process: &Process, module: &str) {
     commit_staged_node(node, &permission);
     // `uninstall_breakpoint`: the code of a cleared function stops calling the breakpoint.
     let flags = locals.iter().map(|&ci| (ci, false)).collect::<Vec<_>>();
-    crate::beamasm_integration::patch_native_breakpoints(module_id, &flags);
+    if let Some(instance) = instance {
+        crate::beamasm_integration::patch_native_breakpoints(instance.code().native(), &flags);
+    }
     for &ci in locals.iter().chain(&exports) {
         raw::consolidate(ci, node, runtime, &permission);
     }
@@ -1730,10 +1731,6 @@ pub(crate) fn unregister_debugger(process: &Process, pid: Pid, session: u64) -> 
         registration.pid = None;
     }
     Ok(())
-}
-
-pub(crate) fn line_breakpoint_enabled(process: &Process, module_id: usize, line: u32) -> bool {
-    crate::beamasm_integration::native_line_breakpoint_enabled(process.runtime, module_id, line)
 }
 
 /// Per-process call time or call memory state of one session.

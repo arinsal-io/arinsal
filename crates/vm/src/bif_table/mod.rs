@@ -932,7 +932,7 @@ mod tests {
                 atoms.intern(function).expect("function atom"),
                 u32::from(arity),
             );
-            let export = crate::export::export_entry_or_stub(mfa);
+            let export = crate::export::export_entry_or_stub(&crate::export::export_template(mfa));
             let number = export.bif_number();
             similar_asserts::assert_eq!(
                 super::function(number),

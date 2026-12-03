@@ -5,7 +5,7 @@
 use crate::Process;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_maps::MapError;
-use arinsal_term::{Term, TermBuilder, exc};
+use arinsal_term::{ErtsCodeMfa, Term, TermBuilder, atoms, exc};
 
 mod raw;
 #[cfg(test)]
@@ -238,20 +238,15 @@ pub(crate) fn call_error_handler_core(
     mfa_pointer: *const arinsal_term::ErtsCodeMfa,
     function: arinsal_term::Atom,
 ) -> usize {
-    let runtime = process.runtime;
     let handler = crate::proc_create::raw::erts_psd_get_term(
         &process.psd,
         crate::proc_create::raw::ERTS_PSD_ERROR_HANDLER,
     )
     .and_then(Term::as_atom)
     .unwrap_or(arinsal_term::atoms::ERROR_HANDLER);
-    let code_ix = registers.active_code_ix as usize;
-    let Some(handler_export) = runtime
-        .export_entry((handler, function, 3), code_ix)
-        .filter(|ep| {
-            !crate::export::is_export_trampoline_active(ep, code_ix)
-                || crate::export::has_export_breakpoint(ep)
-        })
+    let mfa_template = crate::export::export_template((handler, function, 3));
+    let Some(handler_export) =
+        crate::export::find_function(&mfa_template, crate::code_ix::erts_active_code_ix())
     else {
         if !mfa_pointer.is_null() {
             process.heap.abi.current = mfa_pointer.cast();
@@ -277,6 +272,26 @@ pub(crate) fn call_error_handler_core(
     registers.x_reg_array[1] = Term::atom(mfa.1);
     registers.x_reg_array[2] = args;
     std::ptr::from_ref(handler_export) as usize
+}
+
+/// Whether the MFA is a BIF or an instruction exposed as a BIF.
+// Port of erts/emulator/beam/beam_common.c:2359 (erts_is_builtin), OTP-29.1.1.
+#[inline(never)]
+pub(crate) fn erts_is_builtin(module: Term, function: Term, arity: i32) -> bool {
+    if module == Term::atom(atoms::ERLANG)
+        && ((function == Term::atom(atoms::APPLY) && matches!(arity, 2 | 3))
+            || (function == Term::atom(atoms::YIELD) && arity == 0))
+    {
+        return true;
+    }
+
+    let mfa = ErtsCodeMfa {
+        module: module.tagged_word(),
+        function: function.tagged_word(),
+        arity: arity as usize,
+    };
+    crate::export::find_export_entry(&mfa, arinsal_term::code_ix::erts_active_code_ix_nob())
+        .is_some_and(|export| export.bif_number() != -1)
 }
 
 /// Adds the symbolic stacktrace to an error value.

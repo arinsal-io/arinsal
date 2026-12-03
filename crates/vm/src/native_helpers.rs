@@ -4,7 +4,7 @@
 //! Also ports erts/emulator/beam/beam_common.c (`apply`, `fixed_apply`), OTP-29.1.1.
 
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::Term;
+use arinsal_term::{ErtsCodeMfa, Term, atoms};
 
 /// Resolves the on-load function in the process-visible active code tables.
 // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:1136 (get_on_load_address), OTP-29.1.1.
@@ -13,16 +13,12 @@ pub extern "C" fn get_on_load_address(header: *mut ProcessHeader, module_raw: u6
     let Some(process) = crate::native_hooks::process_from_header(header) else {
         return 0;
     };
-    let runtime = process.runtime;
+    let ix = crate::code_ix::erts_active_code_ix();
     let address = crate::native_hooks::from_raw(module_raw)
         .as_atom()
-        .and_then(|module| arinsal_term::global_atoms().text(module))
         .and_then(|module| {
-            runtime.code.with_active_tables(|tables| {
-                let id = tables.loaded.on_load(module)?;
-                let meta = tables.code_meta.get(id)?.as_ref()?;
-                meta.beamasm.as_ref()?.on_load_address()
-            })
+            let instance = crate::module::erts_get_module(&module, ix)?.on_load()?;
+            instance.code().native().on_load_address()
         });
     match address {
         Some(address) => address,
@@ -285,7 +281,7 @@ pub(crate) fn resolve_fixed_apply(
     }
     let module = registers.x_reg_array[arity];
     let function = registers.x_reg_array[arity + 1];
-    let (Some(module_atom), Some(function_atom)) = (module.as_atom(), function.as_atom()) else {
+    if !function.is_atom() || !module.is_atom() {
         // Port of erts/emulator/beam/beam_common.c:1540-1552 (`fixed_apply` error path).
         let list =
             crate::stacktrace::make_arglist(process, registers.x_reg_array.as_ptr().cast(), arity);
@@ -297,15 +293,16 @@ pub(crate) fn resolve_fixed_apply(
             list,
             arinsal_term::exc::EXC_BADARG,
         );
-    };
-    if arity == 3
-        && module_atom == arinsal_term::atoms::ERLANG
-        && function_atom == arinsal_term::atoms::APPLY
-    {
+    }
+    if module == Term::atom(atoms::ERLANG) && function == Term::atom(atoms::APPLY) && arity == 3 {
         return resolve_apply(process, registers, return_ip, stack_offset);
     }
-    let mfa = (module_atom, function_atom, arity as u32);
-    let export = crate::export::export_entry_or_stub(mfa);
+    let mfa = ErtsCodeMfa {
+        module: module.tagged_word(),
+        function: function.tagged_word(),
+        arity,
+    };
+    let export = crate::export::export_entry_or_stub(&mfa);
     apply_bif_error_adjustment(process, registers, export, arity, return_ip, stack_offset);
     Some(export)
 }
@@ -324,9 +321,20 @@ pub(crate) fn resolve_apply(
         registers.x_reg_array[2],
     );
     // Port of erts/emulator/beam/beam_common.c:1462-1495 (nested apply loop).
-    while module.as_atom() == Some(arinsal_term::atoms::ERLANG)
-        && function.as_atom() == Some(arinsal_term::atoms::APPLY)
-    {
+    loop {
+        if !function.is_atom() || !module.is_atom() {
+            return apply_error(
+                process,
+                registers,
+                module,
+                function,
+                args,
+                arinsal_term::exc::EXC_BADARG,
+            );
+        }
+        if module != Term::atom(atoms::ERLANG) || function != Term::atom(atoms::APPLY) {
+            break;
+        }
         let Some((nested_module, rest)) = crate::lists::split(args) else {
             break;
         };
@@ -341,16 +349,6 @@ pub(crate) fn resolve_apply(
         }
         (module, function, args) = (nested_module, nested_function, nested_args);
     }
-    let (Some(module_atom), Some(function_atom)) = (module.as_atom(), function.as_atom()) else {
-        return apply_error(
-            process,
-            registers,
-            module,
-            function,
-            args,
-            arinsal_term::exc::EXC_BADARG,
-        );
-    };
     let mut arity = 0_usize;
     let mut list = args;
     while let Some((head, tail)) = crate::lists::split(list) {
@@ -379,8 +377,12 @@ pub(crate) fn resolve_apply(
             arinsal_term::exc::EXC_BADARG,
         );
     }
-    let mfa = (module_atom, function_atom, arity as u32);
-    let export = crate::export::export_entry_or_stub(mfa);
+    let mfa = ErtsCodeMfa {
+        module: module.tagged_word(),
+        function: function.tagged_word(),
+        arity,
+    };
+    let export = crate::export::export_entry_or_stub(&mfa);
     apply_bif_error_adjustment(process, registers, export, arity, return_ip, stack_offset);
     Some(export)
 }

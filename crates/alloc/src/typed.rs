@@ -107,6 +107,16 @@ impl ErtsAlcType {
     pub const DRV_BINARY: Self = Self::named("DRV_BINARY");
     /// Loaded module entries (`ERTS_ALC_T_MODULE`).
     pub const MODULE: Self = Self::named("MODULE");
+    /// Module table indexes and hash buckets (`ERTS_ALC_T_MODULE_TABLE`).
+    pub const MODULE_TABLE: Self = Self::named("MODULE_TABLE");
+    /// Export and local-fun blobs (`ERTS_ALC_T_EXPORT`).
+    pub const EXPORT: Self = Self::named("EXPORT");
+    /// Index tables for exports and local funs (`ERTS_ALC_T_EXPORT_TABLE`).
+    pub const EXPORT_TABLE: Self = Self::named("EXPORT_TABLE");
+    /// Native record entry blobs (`ERTS_ALC_T_RECORD`).
+    pub const RECORD: Self = Self::named("RECORD");
+    /// Native record indexes (`ERTS_ALC_T_RECORD_TABLE`).
+    pub const RECORD_TABLE: Self = Self::named("RECORD_TABLE");
     /// Per-index module address ranges (`ERTS_ALC_T_MODULE_REFS`).
     pub const MODULE_REFS: Self = Self::named("MODULE_REFS");
     /// Atom entries (`ERTS_ALC_T_ATOM`).

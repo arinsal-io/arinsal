@@ -201,9 +201,6 @@ pub(crate) struct CompiledVersion {
     code_end: usize,
     /// The `catches` of the module assembler: (code-memory offset of the tag load, handler address).
     catches: Vec<(usize, usize)>,
-    /// `catches` of the module (`ErtsCodeIndex`-independent list head into `bccix`), set by
-    /// `patch_catches` at install.
-    catch_head: std::sync::atomic::AtomicU32,
     /// Assembler lambda trampolines and `ArgLambda` patch sites until finalization.
     lambda_entries: arinsal_a64::buf::IdMap<usize>,
     lambda_patches: arinsal_a64::buf::IdMap<Vec<usize>>,
@@ -215,34 +212,25 @@ pub(crate) struct CompiledVersion {
 // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:231-250, OTP-29.1.1.
 // Batched per module: a per-function call rescanned every version's breakpoint table, which made
 // a `{'_','_','_'}` trace pattern quadratic in the loaded code.
-pub(crate) fn patch_native_breakpoints(module_id: usize, wanted: &[(usize, bool)]) {
+pub(crate) fn patch_native_breakpoints(version: &CompiledVersion, wanted: &[(usize, bool)]) {
     if wanted.is_empty() {
         return;
     }
-    let tables = crate::code_ix::code_tables(crate::code_ix::erts_active_code_ix());
-    let Some(module) = tables.loaded.module_code(module_id) else {
+    let Ok(mut memory) = version.memory.lock() else {
         return;
     };
-    for id in [module.curr, module.old].into_iter().flatten() {
-        let Some(version) = crate::load::native_code_version(&tables.code_meta, id) else {
+    for &(ci, enabled) in wanted {
+        if !version.contains_code(ci) {
             continue;
-        };
-        let Ok(mut memory) = version.memory.lock() else {
-            continue;
-        };
-        for &(ci, enabled) in wanted {
-            if !version.contains_code(ci) {
-                continue;
-            }
-            // Port of erts/emulator/beam/beam_bp.c:625-640 (consolidate_bp_data /
-            // uninstall_breakpoint), OTP-29.1.1.
-            let ci = ci - version.code_start;
-            let _ = if enabled {
-                erts_asm_bp_set_flag(&mut memory, ci, ERTS_ASM_BP_FLAG_BP)
-            } else {
-                erts_asm_bp_unset_flag(&mut memory, ci, ERTS_ASM_BP_FLAG_BP)
-            };
         }
+        // Port of erts/emulator/beam/beam_bp.c:625-640 (consolidate_bp_data /
+        // uninstall_breakpoint), OTP-29.1.1.
+        let ci = ci - version.code_start;
+        let _ = if enabled {
+            erts_asm_bp_set_flag(&mut memory, ci, ERTS_ASM_BP_FLAG_BP)
+        } else {
+            erts_asm_bp_unset_flag(&mut memory, ci, ERTS_ASM_BP_FLAG_BP)
+        };
     }
 }
 
@@ -437,9 +425,9 @@ impl CompiledVersion {
         module: &arinsal_loader::Module,
         beam: &BeamFile,
         deferred: bool,
-    ) {
+    ) -> u32 {
         crate::native_bridge::register_native_module(staging, self.code_hdr, self.code_end);
-        self.patch_catches();
+        let catches = self.patch_catches();
         crate::export::finish_loading(
             staging,
             module,
@@ -454,28 +442,29 @@ impl CompiledVersion {
         let entries = std::mem::take(&mut self.lambda_entries);
         let patches = std::mem::take(&mut self.lambda_patches);
         let code_ix = staging.ix();
-        staging.with(|tables| {
+        {
             let mut memory = self
                 .memory
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (index, (lambda, literal)) in beam.lambdas.iter().zip(literals).enumerate() {
                 let index = index as u32;
-                let entry = put_lambda(tables, module.name_atom, beam.checksum, index, lambda);
+                let entry = put_lambda(module.name_atom, beam.checksum, index, lambda);
                 if let Some(literal) = literal {
-                    raw::bind_lambda_literal(literal, &entry);
+                    raw::bind_lambda_literal(literal, entry);
                 }
                 entry.set_fun_code(code_ix, entries[&index]);
                 arinsal_beamasm::module::FinalizedModule::patch_lambda(
                     &mut memory,
                     patches.get(&index).map(Vec::as_slice).unwrap_or_default(),
-                    Arc::as_ptr(&entry) as usize,
+                    std::ptr::from_ref(entry) as usize,
                 )
                 .expect("lambda patch sites are in the prepared code");
             }
-        });
+        }
+        catches
     }
-    /// Releases the version's catches and code range and returns its literal area.
+    /// Removes the version's code range and returns its literal area.
     /// Run when the version is freed explicitly (purge
     /// `complete`, a load that reclaims it), never from drop: the code is gone at that point
     /// whatever else still holds this value, like the explicit free of the old code header in
@@ -483,15 +472,6 @@ impl CompiledVersion {
     // Port of erts/emulator/beam/beam_bif_load.c (erts_internal_purge_module_2 complete:
     // erts_queue_release_literals after the code is freed), OTP-29.1.1.
     pub(crate) fn unpublish(&self) -> Option<Arc<VecHeap>> {
-        // Port of erts/emulator/beam/beam_bif_load.c:2269 (beam_catches_delmod in purge
-        // complete), OTP-29.1.1.
-        crate::beam_catches::beam_catches_delmod(
-            self.catch_head
-                .swap(crate::beam_catches::BEAM_CATCHES_NIL, Ordering::Relaxed),
-            self.code_start,
-            self.code_end - self.code_start,
-            crate::code_ix::erts_active_code_ix(),
-        );
         crate::native_bridge::unregister_native_module(self.code_hdr);
         self.literal_area.take()
     }
@@ -501,13 +481,13 @@ impl CompiledVersion {
     // the module is consed onto the staging pool and its tag written into the `mov` that loads it.
     /// `beamasm_patch_import` of every import-table entry: each of its sites holds the `Export`.
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:533-543 (patchImport), OTP-29.1.1.
-    fn patch_imports(&self, imports: &[&'static Arc<arinsal_term::ExportEntry>]) {
+    fn patch_imports(&self, imports: &[&'static arinsal_term::ExportEntry]) {
         let mut memory = self
             .memory
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (index, import) in imports.iter().enumerate() {
-            let word = (Arc::as_ptr(import) as u64).to_le_bytes();
+            let word = (std::ptr::from_ref(*import) as u64).to_le_bytes();
             for &site in self
                 .import_patches
                 .get(&(index as u32))
@@ -521,7 +501,7 @@ impl CompiledVersion {
         }
     }
 
-    fn patch_catches(&self) {
+    fn patch_catches(&self) -> u32 {
         let mut catch_no = crate::beam_catches::BEAM_CATCHES_NIL;
         let mut memory = self
             .memory
@@ -543,7 +523,7 @@ impl CompiledVersion {
                 .write_bytes(patch, &words)
                 .expect("catch tag site is inside the module's code");
         }
-        self.catch_head.store(catch_no, Ordering::Relaxed);
+        catch_no
     }
 
     /// The half-open address range of this version's native code.
@@ -1054,7 +1034,7 @@ pub(crate) fn compile(
     let bif_imports = bif_imports(module);
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:612-624 (emit_send: the `send/2`
     // export is the one `send` calls), OTP-29.1.1.
-    let send_export = Arc::as_ptr(crate::export::active_export_entry((
+    let send_export = std::ptr::from_ref(crate::export::active_export_entry((
         arinsal_term::atoms::ERLANG,
         arinsal_term::atoms::SEND,
         2,
@@ -1348,7 +1328,6 @@ pub(crate) fn compile(
             .iter()
             .map(|site| (site.patch, site.handler as usize))
             .collect(),
-        catch_head: std::sync::atomic::AtomicU32::new(crate::beam_catches::BEAM_CATCHES_NIL),
         lambda_entries: compiled
             .native
             .lambda_entries

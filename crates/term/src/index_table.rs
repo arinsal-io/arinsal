@@ -14,11 +14,14 @@
 //! `IndexTable` returns its read and write guards; the lock itself is the same frequent-read
 //! rwmtx.
 
+use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 
 use crate::rwmutex::{FrequentReadGuard, FrequentReadRwLock, FrequentWriteGuard};
+
+mod raw;
 
 /// `HashValue` of this 64-bit build.
 pub type HashValue = u64;
@@ -66,14 +69,14 @@ impl Default for HashBucket {
 
 /// `IndexSlot` (index.h): the first member of every entry of an index table.
 #[repr(C)]
-pub(crate) struct IndexSlot {
+pub struct IndexSlot {
     bucket: HashBucket,
     index: AtomicI32,
 }
 
 impl IndexSlot {
     /// A slot with `index == -1`, the state of an entry that `index_put_entry` has not published.
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             bucket: HashBucket::new(),
             index: AtomicI32::new(-1),
@@ -88,8 +91,19 @@ impl IndexSlot {
 
     /// The published index, -1 before `index_put_entry` assigned one.
     #[inline(always)]
-    pub(crate) fn index(&self) -> i32 {
+    pub fn index(&self) -> i32 {
         self.index.load(Ordering::Relaxed)
+    }
+
+    /// Return an erased slot to the pool of unused slots in its staged object.
+    pub(crate) fn reset(&self) {
+        self.index.store(-1, Ordering::Relaxed);
+    }
+}
+
+impl Default for IndexSlot {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -98,7 +112,7 @@ impl IndexSlot {
 pub trait HashEntry {}
 
 /// An object stored in an [`IndexTable`]: `#[repr(C)]` with an [`IndexSlot`] as its first field.
-pub(crate) trait IndexEntry: HashEntry {
+pub trait IndexEntry: HashEntry {
     /// The leading slot.
     fn slot(&self) -> &IndexSlot;
 }
@@ -283,7 +297,7 @@ impl Hash {
         let mut b = self.head(self.slot_of(hval));
         while b != 0 {
             let bucket = bucket_ref(b);
-            if bucket.hvalue() == hval {
+            if raw::matches_hash(bucket, hval) {
                 let obj = entry_ref::<F::Entry>(b);
                 if fun.cmp(tmpl, obj) {
                     return Some(obj);
@@ -348,11 +362,11 @@ impl Hash {
 
 /// `IndexTable` (index.h). `seg_table` is the address of `ceil(limit / INDEX_PAGE_SIZE)` words,
 /// each the address of a page of `INDEX_PAGE_SIZE` entry addresses.
-pub(crate) struct IndexTable<F: HashFunctions> {
+pub struct IndexTable<F: HashFunctions, H = UnsafeCell<Hash>> {
     fun: F,
     ty: ErtsAlcType,
     name: &'static str,
-    htable: FrequentReadRwLock<Hash>,
+    htable: H,
     size: AtomicI32,
     limit: i32,
     entries: AtomicI32,
@@ -361,30 +375,61 @@ pub(crate) struct IndexTable<F: HashFunctions> {
 }
 
 impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
-    /// Port of index.c:52 (erts_index_init). `size` is the expected number of entries.
-    pub(crate) fn new(ty: ErtsAlcType, name: &'static str, size: i32, limit: i32, fun: F) -> Self {
-        let seg_len = (limit as usize).div_ceil(INDEX_PAGE_SIZE);
-        Self {
-            fun,
+    /// Port of index.c:52 (erts_index_init) for a table whose owner provides synchronization.
+    pub fn new(ty: ErtsAlcType, name: &'static str, size: i32, limit: i32, fun: F) -> Self {
+        Self::init(
             ty,
             name,
-            htable: FrequentReadRwLock::new(Hash::init(ty, 3 * size / 4)),
-            size: AtomicI32::new(0),
             limit,
-            entries: AtomicI32::new(0),
-            seg_table: alloc_zeroed(ty, seg_len),
-            seg_len,
+            fun,
+            UnsafeCell::new(Hash::init(ty, 3 * size / 4)),
+        )
+    }
+
+    /// Port of index.c:116 (index_get).
+    pub fn get(&self, tmpl: &F::Template<'_>) -> Option<&F::Entry> {
+        self.hash().get(&self.fun, tmpl)
+    }
+
+    /// Port of index.c:78 (index_put_entry).
+    pub fn put_entry(&mut self, tmpl: &F::Template<'_>) -> &F::Entry {
+        let addr = self.htable.get_mut().put(&self.fun, tmpl);
+        self.publish_entry(addr)
+    }
+
+    /// Port of index.c:119 (index_erase_latest_from).
+    pub fn erase_latest_from(&mut self, from_ix: usize) {
+        let entries = self.num_entries() as usize;
+        debug_assert!(from_ix <= entries);
+        for ix in from_ix..entries {
+            let addr = self.lookup(ix).expect("index entry") as *const F::Entry as usize;
+            self.htable.get_mut().erase(&self.fun, addr);
         }
+        self.entries.store(from_ix as i32, Ordering::Release);
     }
 
-    /// The table's callbacks.
-    pub(crate) fn fun(&self) -> &F {
-        &self.fun
+    /// Port of index.c:44 (index_table_sz), excluding stored objects.
+    pub fn table_bytes(&self) -> usize {
+        size_of::<Self>() + self.hash().bucket_bytes() + self.seg_bytes()
     }
+}
 
-    /// The table name (`t->htable.name`).
-    pub(crate) fn name(&self) -> &'static str {
-        self.name
+impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F, FrequentReadRwLock<Hash>> {
+    /// Port of index.c:52 (erts_index_init). `size` is the expected number of entries.
+    pub(crate) fn new_locked(
+        ty: ErtsAlcType,
+        name: &'static str,
+        size: i32,
+        limit: i32,
+        fun: F,
+    ) -> Self {
+        Self::init(
+            ty,
+            name,
+            limit,
+            fun,
+            FrequentReadRwLock::new(Hash::init(ty, 3 * size / 4)),
+        )
     }
 
     /// `atom_read_lock`.
@@ -401,6 +446,33 @@ impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
             table: self,
             hash: self.htable.write(),
         }
+    }
+}
+
+impl<F: HashFunctions<Entry: IndexEntry>, H> IndexTable<F, H> {
+    fn init(ty: ErtsAlcType, name: &'static str, limit: i32, fun: F, htable: H) -> Self {
+        let seg_len = (limit as usize).div_ceil(INDEX_PAGE_SIZE);
+        Self {
+            fun,
+            ty,
+            name,
+            htable,
+            size: AtomicI32::new(0),
+            limit,
+            entries: AtomicI32::new(0),
+            seg_table: alloc_zeroed(ty, seg_len),
+            seg_len,
+        }
+    }
+
+    /// The table's callbacks.
+    pub fn fun(&self) -> &F {
+        &self.fun
+    }
+
+    /// The table name (`t->htable.name`).
+    pub(crate) fn name(&self) -> &'static str {
+        self.name
     }
 
     fn seg_word(&self, seg: usize) -> Option<&AtomicUsize> {
@@ -439,7 +511,7 @@ impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
     /// `entries` is advanced only after `index_put_entry` publishes both pointers, matching
     /// `erts_index_lookup` for an index carried by a valid atom term.
     #[inline(always)]
-    pub(crate) fn lookup_published(&self, ix: usize) -> Option<&F::Entry> {
+    pub fn lookup_published(&self, ix: usize) -> Option<&F::Entry> {
         if ix >= self.entries.load(Ordering::Acquire) as usize {
             return None;
         }
@@ -451,7 +523,7 @@ impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
     }
 
     /// Port of index.h:90 (erts_index_num_entries).
-    pub(crate) fn num_entries(&self) -> i32 {
+    pub fn num_entries(&self) -> i32 {
         self.entries.load(Ordering::Acquire)
     }
 
@@ -469,11 +541,40 @@ impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
         self.size.load(Ordering::Relaxed) as usize * std::mem::size_of::<usize>()
             + self.seg_len * std::mem::size_of::<usize>()
     }
+
+    fn publish_entry(&self, addr: usize) -> &F::Entry {
+        let p = entry_ref::<F::Entry>(addr);
+        if p.slot().index() >= 0 {
+            return p;
+        }
+        let ix = self.entries.load(Ordering::Relaxed);
+        if ix >= self.size.load(Ordering::Relaxed) {
+            if ix >= self.limit {
+                index_exhausted(self.name, self.limit);
+            }
+            let page = alloc_zeroed(self.ty, INDEX_PAGE_SIZE);
+            self.seg_word((ix as usize) >> INDEX_PAGE_SHIFT)
+                .expect("segment table covers the limit")
+                .store(page, Ordering::Release);
+            self.size
+                .fetch_add(INDEX_PAGE_SIZE as i32, Ordering::Relaxed);
+        }
+        p.slot().index.store(ix, Ordering::Relaxed);
+        let page = self
+            .seg_word((ix as usize) >> INDEX_PAGE_SHIFT)
+            .expect("segment table covers the limit")
+            .load(Ordering::Relaxed);
+        // SAFETY: the single table writer owns the slot of the live page allocated above.
+        unsafe { AtomicUsize::from_ptr((page as *mut usize).add((ix as usize) & INDEX_PAGE_MASK)) }
+            .store(addr, Ordering::Release);
+        self.entries.store(ix + 1, Ordering::Release);
+        p
+    }
 }
 
 /// Holder of the read side of the table lock.
 pub(crate) struct IndexReadGuard<'a, F: HashFunctions> {
-    table: &'a IndexTable<F>,
+    table: &'a IndexTable<F, FrequentReadRwLock<Hash>>,
     hash: FrequentReadGuard<'a, Hash>,
 }
 
@@ -495,7 +596,7 @@ impl<F: HashFunctions<Entry: IndexEntry>> IndexReadGuard<'_, F> {
 
 /// Holder of the write side of the table lock.
 pub(crate) struct IndexWriteGuard<'a, F: HashFunctions> {
-    table: &'a IndexTable<F>,
+    table: &'a IndexTable<F, FrequentReadRwLock<Hash>>,
     hash: FrequentWriteGuard<'a, Hash>,
 }
 
@@ -504,33 +605,7 @@ impl<F: HashFunctions<Entry: IndexEntry>> IndexWriteGuard<'_, F> {
     pub(crate) fn put_entry(&mut self, tmpl: &F::Template<'_>) -> &F::Entry {
         let t = self.table;
         let addr = self.hash.put(&t.fun, tmpl);
-        let p = entry_ref::<F::Entry>(addr);
-        if p.slot().index() >= 0 {
-            return p;
-        }
-        let ix = t.entries.load(Ordering::Relaxed);
-        if ix >= t.size.load(Ordering::Relaxed) {
-            if ix >= t.limit {
-                index_exhausted(t.name, t.limit);
-            }
-            let page = alloc_zeroed(t.ty, INDEX_PAGE_SIZE);
-            t.seg_word((ix as usize) >> INDEX_PAGE_SHIFT)
-                .expect("segment table covers the limit")
-                .store(page, Ordering::Release);
-            t.size.fetch_add(INDEX_PAGE_SIZE as i32, Ordering::Relaxed);
-        }
-        p.slot().index.store(ix, Ordering::Relaxed);
-        let page = t
-            .seg_word((ix as usize) >> INDEX_PAGE_SHIFT)
-            .expect("segment table covers the limit")
-            .load(Ordering::Relaxed);
-        // SAFETY: the page was allocated above or by an earlier put under this write lock, and
-        // `ix & INDEX_PAGE_MASK` is inside it.
-        unsafe { AtomicUsize::from_ptr((page as *mut usize).add((ix as usize) & INDEX_PAGE_MASK)) }
-            .store(addr, Ordering::Release);
-        // The Release store orders the slot before the count, as ERTS_THR_WRITE_MEMORY_BARRIER.
-        t.entries.store(ix + 1, Ordering::Release);
-        p
+        t.publish_entry(addr)
     }
 
     /// Port of index.c:119 (index_erase_latest_from).

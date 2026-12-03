@@ -6,7 +6,6 @@ mod beam_jit_main;
 mod beamasm_integration;
 mod bif_traps;
 mod big;
-mod fun_dispatch;
 // c_boot: Launcher entry point for the preloaded OTP boot process.
 mod beam_common;
 mod beam_load;
@@ -95,7 +94,7 @@ use arinsal_beamasm::{ProcessHeader, SchedulerRegisters};
 use arinsal_loader::Module;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{GcStats, ProcessHeap, Term};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -137,7 +136,7 @@ mod boot_loop1_shared_tests {
     }
 
     #[test]
-    fn loaded_module_is_in_the_active_code_tables() {
+    fn loaded_module_is_in_the_active_module_table() {
         let Ok(reference) = RefErl::start() else {
             eprintln!("erl unavailable; skipping shared code publication test");
             return;
@@ -151,8 +150,11 @@ mod boot_loop1_shared_tests {
             .unwrap();
         let mut vm = crate::boot::test_node();
         let id = vm.load_bytes(&beam).unwrap();
-        let code = crate::code_ix::code_tables(crate::code_ix::erts_active_code_ix());
-        assert_eq!(code.modules[id].name, "boot_loop1_shared");
+        let ix = crate::code_ix::erts_active_code_ix();
+        let entry = crate::module::erts_get_module("boot_loop1_shared", ix).unwrap();
+        let code = entry.curr().unwrap().code();
+        assert_eq!(code.module.name, "boot_loop1_shared");
+        assert_eq!(code.native().code_header(), id);
     }
 }
 
