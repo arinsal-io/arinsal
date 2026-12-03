@@ -12,8 +12,8 @@ pub(crate) mod raw;
 use std::sync::atomic::Ordering;
 
 use super::{Task, first_process_queue, psflg};
+use crate::drv::ports::raw::PortPtr;
 use crate::proc_ref::ProcPtr;
-use arinsal_drv::ports::raw::PortPtr;
 pub(crate) use raw::{RqLink, RunPrioQueue, free_proxy_proc, make_proxy_proc};
 
 /// Four callbacks are detached by one exec_misc_ops pass (ERTS_MAX_MISC_OPS - 1).

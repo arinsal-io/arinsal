@@ -11,7 +11,7 @@ use std::os::fd::{IntoRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use arinsal_drv::{DriverPort, NativeDriver, SELECT_READ, SELECT_USE, SELECT_WRITE};
+use crate::drv::{NativeDriver, Port, SELECT_READ, SELECT_USE, SELECT_WRITE};
 
 use super::sys;
 use crate::VmError;
@@ -21,10 +21,10 @@ use crate::child_setup::{FORKER_FRAME_LEN, SigChld};
 const FORKER_DRV_CONTROL_MAGIC_NUMBER: u32 = 0x050a_7800;
 
 /// `forker_driver_entry`.
-fn driver() -> Arc<arinsal_drv::Driver> {
-    static DRIVER: OnceLock<Arc<arinsal_drv::Driver>> = OnceLock::new();
+fn driver() -> Arc<crate::drv::Driver> {
+    static DRIVER: OnceLock<Arc<crate::drv::Driver>> = OnceLock::new();
     Arc::clone(
-        DRIVER.get_or_init(|| arinsal_drv::Driver::native("spawn_forker", 0, Arc::new(Forker))),
+        DRIVER.get_or_init(|| crate::drv::Driver::native("spawn_forker", 0, Arc::new(Forker))),
     )
 }
 
@@ -70,9 +70,7 @@ pub(crate) fn request_start(
         runtime
             .ports
             .lookup_with_unmanaged_refc(id, |handle| {
-                handle
-                    .drv_port_state()
-                    .port_control_async(FORKER_DRV_CONTROL_MAGIC_NUMBER, proto.to_vec())
+                handle.port_control_async(FORKER_DRV_CONTROL_MAGIC_NUMBER, proto.to_vec())
             })
             .unwrap_or(false)
     })
@@ -80,7 +78,7 @@ pub(crate) fn request_start(
 
 /// Port of sys_drivers.c:1703 (forker_deq): close the descriptors the request handed over,
 /// then drop it from the queue; the bytes left.
-fn forker_deq(port: &DriverPort, proto: &[u8; FORKER_FRAME_LEN]) -> usize {
+fn forker_deq(port: &Port, proto: &[u8; FORKER_FRAME_LEN]) -> usize {
     let fds = crate::child_setup::start_fds(proto);
     sys::close(fds[0]);
     sys::close(fds[1]);
@@ -102,7 +100,7 @@ fn forker_sigchld(
         return;
     };
     runtime.ports.lookup_with_unmanaged_refc(port_id, |handle| {
-        handle.drv_port_state().port_control_async(
+        handle.port_control_async(
             super::SPAWN_DRV_CONTROL_MAGIC_NUMBER,
             crate::child_setup::sigchld_frame(port_id, error).to_vec(),
         );
@@ -113,10 +111,10 @@ struct Forker;
 
 impl NativeDriver for Forker {
     // Port of sys_drivers.c:1697 (forker_stop): nothing; the port was closed by the user.
-    fn stop(&self, _port: &DriverPort) {}
+    fn stop(&self, _port: &Port) {}
 
     // Port of sys_drivers.c:1728 (forker_ready_input), without FORKER_PROTO_START_ACK.
-    fn ready_input(&self, port: &DriverPort, fd: i32) {
+    fn ready_input(&self, port: &Port, fd: i32) {
         let Some(data) = port.native_data::<ForkerData>() else {
             return;
         };
@@ -137,7 +135,7 @@ impl NativeDriver for Forker {
     }
 
     // Port of sys_drivers.c:1768 (forker_ready_output), without FORKER_PROTO_START_ACK.
-    fn ready_output(&self, port: &DriverPort, fd: i32) {
+    fn ready_output(&self, port: &Port, fd: i32) {
         let Some(data) = port.native_data::<ForkerData>() else {
             return;
         };
@@ -173,18 +171,13 @@ impl NativeDriver for Forker {
     }
 
     // Port of sys_drivers.c:1802 (forker_control).
-    fn control(
-        &self,
-        port: &DriverPort,
-        command: u32,
-        buf: &[u8],
-    ) -> Option<arinsal_drv::ControlReply> {
+    fn control(&self, port: &Port, command: u32, buf: &[u8]) -> Option<crate::drv::ControlReply> {
         if command != FORKER_DRV_CONTROL_MAGIC_NUMBER {
             return None;
         }
         let data = port.native_data::<ForkerData>()?;
         let proto: [u8; FORKER_FRAME_LEN] = buf.try_into().ok()?;
-        let done = Some(arinsal_drv::ControlReply::List(Vec::new().into()));
+        let done = Some(crate::drv::ControlReply::List(Vec::new().into()));
         if data.first_call.swap(false, Ordering::AcqRel) {
             // Do driver_select here when schedulers and their pollsets have started.
             port.select(data.fd, SELECT_READ | SELECT_USE, true);

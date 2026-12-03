@@ -1071,8 +1071,8 @@ pub(crate) fn system_info_process_item(
             process,
             &format!(
                 "{}.{}",
-                arinsal_drv::layout::ERL_DRV_EXTENDED_MAJOR_VERSION,
-                arinsal_drv::layout::ERL_DRV_EXTENDED_MINOR_VERSION
+                crate::drv::layout::ERL_DRV_EXTENDED_MAJOR_VERSION,
+                crate::drv::layout::ERL_DRV_EXTENDED_MINOR_VERSION
             ),
         )),
         Some("nif_version") => Some(crate::ddll::text_term(process, "2.18")),
@@ -1338,12 +1338,12 @@ pub(crate) fn system_info_dump(process: &mut Process, selector: &str) -> Result<
 }
 
 pub(crate) fn system_logger(_process: &Process) -> Term {
-    arinsal_drv::erl_trace::erts_get_system_logger()
+    crate::drv::erl_trace::erts_get_system_logger()
 }
 
 /// `erts_set_system_logger(am_logger)` of the dispatcher after a bad logger pid.
 pub(crate) fn reset_system_logger() {
-    arinsal_drv::erl_trace::erts_set_system_logger(Term::atom(arinsal_term::atoms::LOGGER));
+    crate::drv::erl_trace::erts_set_system_logger(Term::atom(arinsal_term::atoms::LOGGER));
 }
 
 // Port of erts/emulator/beam/erl_trace.c (erts_get_system_logger, erts_set_system_logger), OTP-29.1.1.
@@ -3274,7 +3274,7 @@ pub(crate) fn set_system_logger(_process: &Process, value: Term) -> Result<Term,
     {
         return Err(badarg());
     }
-    Ok(arinsal_drv::erl_trace::erts_set_system_logger(value))
+    Ok(crate::drv::erl_trace::erts_set_system_logger(value))
 }
 
 fn set_scheduler_wall_enabled(

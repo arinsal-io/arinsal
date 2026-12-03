@@ -1,5 +1,5 @@
 mod tests {
-    use arinsal_drv::check_io::*;
+    use crate::drv::check_io::*;
     use similar_asserts::assert_eq;
     use std::io::Write;
     use std::os::fd::AsRawFd;
@@ -12,7 +12,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn fallback_nif_stop_calls_back_before_releasing_the_selection() {
-        use arinsal_drv::NifSelectResource;
+        use crate::drv::NifSelectResource;
 
         struct Resource {
             count: AtomicUsize,
@@ -58,11 +58,11 @@ mod tests {
             events,
         });
         similar_asserts::assert_eq!(
-            arinsal_drv::nif_select(Arc::clone(&resource), fd, 1, [None, None]),
+            crate::drv::nif_select(Arc::clone(&resource), fd, 1, [None, None]),
             0
         );
         similar_asserts::assert_eq!(
-            arinsal_drv::nif_select(resource, fd, 1 << 2, [None, None]) & 3,
+            crate::drv::nif_select(resource, fd, 1 << 2, [None, None]) & 3,
             2
         );
         similar_asserts::assert_eq!(

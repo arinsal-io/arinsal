@@ -8,12 +8,10 @@
 
 use std::cell::UnsafeCell;
 use std::os::fd::RawFd;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 
-use arinsal_drv::{DriverPort, NativeDriver, SELECT_READ, SELECT_USE, SELECT_WRITE};
-use parking_lot::Mutex;
-
-use crate::port::PortHandle;
+use crate::drv::ports::raw::{PortLocked, PortLockedMut};
+use crate::drv::{NativeDriver, Port, SELECT_READ, SELECT_USE, SELECT_WRITE};
 
 /// `MAX_VSIZE` of sys_drivers.c: entries handed to one `writev`.
 const MAX_VSIZE: usize = 16;
@@ -23,10 +21,10 @@ const READ_BUF_SZ: usize = 64 * 1024;
 const DRIVER_FLAGS: i32 = (1 << 0) | (1 << 3);
 
 /// `spawn_driver_entry`.
-pub(crate) fn driver() -> Arc<arinsal_drv::Driver> {
-    static DRIVER: OnceLock<Arc<arinsal_drv::Driver>> = OnceLock::new();
+pub(crate) fn driver() -> Arc<crate::drv::Driver> {
+    static DRIVER: OnceLock<Arc<crate::drv::Driver>> = OnceLock::new();
     Arc::clone(
-        DRIVER.get_or_init(|| arinsal_drv::Driver::native("spawn", DRIVER_FLAGS, Arc::new(Spawn))),
+        DRIVER.get_or_init(|| crate::drv::Driver::native("spawn", DRIVER_FLAGS, Arc::new(Spawn))),
     )
 }
 
@@ -103,12 +101,17 @@ impl Dd {
 
 /// The driver data of a spawn port (`prt->drv_data`).
 pub(crate) struct SysDriverData {
-    pub(crate) dd: Mutex<Dd>,
+    /// The `ErtsSysDriverData` fields; driver callbacks run with `prt->lock` held, which is
+    /// all erts protects them with.
+    pub(crate) dd: PortLocked<Dd>,
     /// `dd->blocking`, allocated once when blocking output is enabled.
     // Port of erts/emulator/sys/unix/sys_drivers.c:313 (`set_blocking_data`), OTP-29.1.1.
     pub(crate) blocking: Option<Box<UnsafeCell<Blocking>>>,
+    /// `dd->blocking->pdl` (`driver_pdl_create` in set_blocking_data): it guards the driver
+    /// queue the async writer reads.
+    pub(crate) pdl: Option<crate::drv::PdlRef>,
     /// The port record, for `erl_drv_set_os_pid` and `driver_report_exit`.
-    pub(crate) handle: Weak<PortHandle>,
+    pub(crate) handle: crate::drv::WeakPortRef,
 }
 
 /// What `spawn_start` hands the driver once the forker request is on its way.
@@ -139,15 +142,15 @@ pub(crate) enum SysStart {
 
 impl SysStart {
     /// Install the driver data (`spawn_start` / `fd_start` up to create_driver_data).
-    pub(crate) fn attach(&self, handle: &Arc<PortHandle>, port: &DriverPort) {
+    pub(crate) fn attach(&self, port: &crate::drv::PortRef) {
         match self {
-            SysStart::Spawn(start) => attach(handle, port, start),
-            SysStart::Fd(start) => fd_attach(handle, port, start),
+            SysStart::Spawn(start) => attach(port, start),
+            SysStart::Fd(start) => fd_attach(port, start),
         }
     }
 
     /// The selections of the start, made with the port locked after it is registered.
-    pub(crate) fn begin(self, port: &DriverPort) {
+    pub(crate) fn begin(self, port: &Port) {
         match self {
             SysStart::Spawn(start) => begin(port, start),
             SysStart::Fd(start) => fd_begin(port, &start),
@@ -156,7 +159,7 @@ impl SysStart {
 }
 
 /// Install the driver data of a new spawn port; nothing is selected yet.
-fn attach(handle: &Arc<PortHandle>, port: &DriverPort, start: &SpawnStart) {
+fn attach(port: &crate::drv::PortRef, start: &SpawnStart) {
     // Port of sys_drivers.c:356 (create_driver_data); the sign of each descriptor carries
     // DO_READ / DO_WRITE (spawn_start:712-717).
     let dd = Dd {
@@ -181,16 +184,17 @@ fn attach(handle: &Arc<PortHandle>, port: &DriverPort, start: &SpawnStart) {
         low_watermark: start.low_watermark,
     };
     port.start_native(Arc::new(SysDriverData {
-        dd: Mutex::new(dd),
+        dd: PortLocked::new(dd),
         blocking: None,
-        handle: Arc::downgrade(handle),
+        pdl: None,
+        handle: port.downgrade(),
     }));
 }
 
 /// The selections `spawn_start` makes, done once the port answers its opener's init ack:
 /// the input pipe for the forker's `Go`, and the output pipe when the command payload did
 /// not fit into it; then the Start request goes to the forker port.
-fn begin(port: &DriverPort, start: SpawnStart) {
+fn begin(port: &Port, start: SpawnStart) {
     // Port of sys_drivers.c:678-686 (spawn_start: enqueue the rest of the payload).
     if !start.setup_rest.is_empty() {
         port.enq(&start.setup_rest);
@@ -216,14 +220,14 @@ fn begin(port: &DriverPort, start: SpawnStart) {
 pub(crate) const SPAWN_DRV_CONTROL_MAGIC_NUMBER: u32 = 0x04c7_6a00;
 
 /// Port of sys_drivers.c:731 (spawn_control, ERTS_SPAWN_DRV_CONTROL_MAGIC_NUMBER).
-fn spawn_control(port: &DriverPort, command: u32, buf: &[u8]) -> Option<arinsal_drv::ControlReply> {
+fn spawn_control(port: &Port, command: u32, buf: &[u8]) -> Option<crate::drv::ControlReply> {
     if command != SPAWN_DRV_CONTROL_MAGIC_NUMBER {
         return None;
     }
     let status = crate::child_setup::parse_sigchld(buf)?.status;
     let data = port.native_data::<SysDriverData>()?;
     let ifd = {
-        let mut dd = data.dd.lock();
+        let mut dd = data.dd.borrow_mut(port);
         dd.status = i64::from(status);
         dd.alive = -1;
         if let Some(ofd) = &dd.ofd {
@@ -236,19 +240,19 @@ fn spawn_control(port: &DriverPort, command: u32, buf: &[u8]) -> Option<arinsal_
     if let Some(fd) = ifd {
         ready_input(port, &data, fd);
     }
-    Some(arinsal_drv::ControlReply::List(Vec::new().into()))
+    Some(crate::drv::ControlReply::List(Vec::new().into()))
 }
 
 struct Spawn;
 
 impl NativeDriver for Spawn {
     // Port of sys_drivers.c:1039 (stop).
-    fn stop(&self, port: &DriverPort) {
+    fn stop(&self, port: &Port) {
         let Some(data) = port.native_data::<SysDriverData>() else {
             return;
         };
         let (ifd, ofd) = {
-            let mut dd = data.dd.lock();
+            let mut dd = data.dd.borrow_mut(port);
             (dd.ifd.take(), dd.ofd.take())
         };
         if let Some(mut ifd) = ifd {
@@ -261,26 +265,21 @@ impl NativeDriver for Spawn {
         }
     }
 
-    fn output_owned(&self, port: &DriverPort, data: Vec<u8>) {
+    fn output_owned(&self, port: &Port, data: Vec<u8>) {
         output(port, &data);
     }
 
-    fn ready_input(&self, port: &DriverPort, fd: i32) {
+    fn ready_input(&self, port: &Port, fd: i32) {
         if let Some(data) = port.native_data::<SysDriverData>() {
             ready_input(port, &data, fd);
         }
     }
 
-    fn ready_output(&self, port: &DriverPort, fd: i32) {
+    fn ready_output(&self, port: &Port, fd: i32) {
         ready_output(port, fd);
     }
 
-    fn control(
-        &self,
-        port: &DriverPort,
-        command: u32,
-        data: &[u8],
-    ) -> Option<arinsal_drv::ControlReply> {
+    fn control(&self, port: &Port, command: u32, data: &[u8]) -> Option<crate::drv::ControlReply> {
         spawn_control(port, command, data)
     }
 
@@ -291,11 +290,11 @@ impl NativeDriver for Spawn {
 }
 
 /// Port of sys_drivers.c:1448 (ready_output).
-fn ready_output(port: &DriverPort, fd: i32) {
+fn ready_output(port: &Port, fd: i32) {
     let Some(data) = port.native_data::<SysDriverData>() else {
         return;
     };
-    let mut dd = data.dd.lock();
+    let mut dd = data.dd.borrow_mut(port);
     if port.sizeq() == 0 {
         if dd.busy {
             dd.busy = false;
@@ -350,11 +349,11 @@ fn packet_header(len: usize, pb: usize) -> Vec<u8> {
 }
 
 /// Port of sys_drivers.c:1140 (output).
-fn output(port: &DriverPort, buf: &[u8]) {
+fn output(port: &Port, buf: &[u8]) {
     let Some(data) = port.native_data::<SysDriverData>() else {
         return;
     };
-    let mut dd = data.dd.lock();
+    let mut dd = data.dd.borrow_mut(port);
     let pb = dd.packet_bytes;
     let len = buf.len();
     if (pb == 2 && len > 0xffff) || (pb == 1 && len > 0xff) || dd.pid == 0 {
@@ -399,9 +398,9 @@ fn output(port: &DriverPort, buf: &[u8]) {
 /// error `err`. The driver data is released before a failure ends the port, because `stop`
 /// runs inside it.
 fn port_inp_failure(
-    port: &DriverPort,
+    port: &Port,
     data: &SysDriverData,
-    mut dd: parking_lot::MutexGuard<'_, Dd>,
+    mut dd: PortLockedMut<'_, Dd>,
     res: i32,
     err: i32,
 ) {
@@ -409,7 +408,11 @@ fn port_inp_failure(
         port.select(ifd.fd.abs(), SELECT_READ | SELECT_WRITE, false);
         ifd.clear();
     }
-    if data.blocking.is_some() && port.sizeq() > 0 {
+    // sys_drivers.c:1217: the queue size under dd->blocking->pdl.
+    if data.pdl.is_some_and(|pdl| {
+        let _pdl = pdl.lock();
+        port.sizeq() > 0
+    }) {
         // Output is still being written by the async thread: fd_ready_async ends the port.
         dd.terminating = if res == 0 { 2 } else { -err };
         return;
@@ -445,15 +448,15 @@ fn port_inp_failure(
 }
 
 /// `driver_report_exit(port, status)` (io.c:5181).
-fn report_exit(port: &DriverPort, data: &SysDriverData, status: i64) {
+fn report_exit(port: &Port, data: &SysDriverData, status: i64) {
     if let Some(handle) = data.handle.upgrade() {
         crate::port::driver_report_exit(&handle, port.id(), status);
     }
 }
 
 /// Port of sys_drivers.c:1267 (ready_input).
-fn ready_input(port: &DriverPort, data: &SysDriverData, ready_fd: RawFd) {
-    let mut dd = data.dd.lock();
+fn ready_input(port: &Port, data: &SysDriverData, ready_fd: RawFd) {
+    let mut dd = data.dd.borrow_mut(port);
     let packet_bytes = dd.packet_bytes;
     if dd.ifd.is_none() {
         return;
@@ -595,9 +598,9 @@ fn ready_input(port: &DriverPort, data: &SysDriverData, ready_fd: RawFd) {
 }
 
 /// `fd_driver_entry`.
-pub(crate) fn fd_driver() -> Arc<arinsal_drv::Driver> {
-    static DRIVER: OnceLock<Arc<arinsal_drv::Driver>> = OnceLock::new();
-    Arc::clone(DRIVER.get_or_init(|| arinsal_drv::Driver::native("fd", 0, Arc::new(Fd))))
+pub(crate) fn fd_driver() -> Arc<crate::drv::Driver> {
+    static DRIVER: OnceLock<Arc<crate::drv::Driver>> = OnceLock::new();
+    Arc::clone(DRIVER.get_or_init(|| crate::drv::Driver::native("fd", 0, Arc::new(Fd))))
 }
 
 /// `ERTS_TTYSL_DRV_CONTROL_MAGIC_NUMBER`.
@@ -620,7 +623,7 @@ pub(crate) struct FdStart {
 
 /// Port of sys_drivers.c:817 (fd_start): decide whether output may be non-blocking, then
 /// create the driver data (create_driver_data with `pid = -1`).
-fn fd_attach(handle: &Arc<PortHandle>, port: &DriverPort, start: &FdStart) {
+fn fd_attach(port: &crate::drv::PortRef, start: &FdStart) {
     let mut non_blocking = false;
     if start.do_write && start.do_read && sys::isatty(start.ofd) {
         // When input is not the tty, the output tty is re-opened first so that non-blocking
@@ -644,21 +647,23 @@ fn fd_attach(handle: &Arc<PortHandle>, port: &DriverPort, start: &FdStart) {
         high_watermark: start.high_watermark,
         low_watermark: start.low_watermark,
     };
+    let blocking = start.do_write && !non_blocking;
     port.start_native(Arc::new(SysDriverData {
-        dd: Mutex::new(dd),
-        blocking: (start.do_write && !non_blocking).then(|| {
+        dd: PortLocked::new(dd),
+        blocking: blocking.then(|| {
             Box::new(UnsafeCell::new(Blocking {
                 res: 0,
                 err: 0,
                 pkey: port.async_port_key(),
             }))
         }),
-        handle: Arc::downgrade(handle),
+        pdl: blocking.then(|| port.pdl_create().expect("a new fd port has no data lock")),
+        handle: port.downgrade(),
     }));
 }
 
 /// The input selection of create_driver_data, made once the port is registered.
-fn fd_begin(port: &DriverPort, start: &FdStart) {
+fn fd_begin(port: &Port, start: &FdStart) {
     if start.do_read {
         port.select(start.ifd, SELECT_READ | SELECT_USE, true);
     }
@@ -672,19 +677,19 @@ impl NativeDriver for Fd {
     }
 
     // Port of sys_drivers.c:1002 (fd_stop): the descriptors stay open.
-    fn stop(&self, port: &DriverPort) {
+    fn stop(&self, port: &Port) {
         let Some(data) = port.native_data::<SysDriverData>() else {
             return;
         };
         let (ifd, ofd) = {
-            let mut dd = data.dd.lock();
+            let mut dd = data.dd.borrow_mut(port);
             let ofd = if dd.ofd_is_ifd { None } else { dd.ofd.take() };
             (dd.ifd.take(), ofd)
         };
         if let Some(mut ifd) = ifd {
             port.select(
                 ifd.fd.abs(),
-                arinsal_drv::SELECT_USE_NO_CALLBACK | SELECT_READ | SELECT_WRITE,
+                crate::drv::SELECT_USE_NO_CALLBACK | SELECT_READ | SELECT_WRITE,
                 false,
             );
             nbio_stop_fd(&mut ifd);
@@ -692,31 +697,31 @@ impl NativeDriver for Fd {
         if let Some(mut ofd) = ofd {
             port.select(
                 ofd.fd.abs(),
-                arinsal_drv::SELECT_USE_NO_CALLBACK | SELECT_WRITE,
+                crate::drv::SELECT_USE_NO_CALLBACK | SELECT_WRITE,
                 false,
             );
             nbio_stop_fd(&mut ofd);
         }
     }
 
-    fn output_owned(&self, port: &DriverPort, data: Vec<u8>) {
+    fn output_owned(&self, port: &Port, data: Vec<u8>) {
         fd_outputv(port, &data);
     }
 
-    fn ready_input(&self, port: &DriverPort, fd: i32) {
+    fn ready_input(&self, port: &Port, fd: i32) {
         if let Some(data) = port.native_data::<SysDriverData>() {
             ready_input(port, &data, fd);
         }
     }
 
-    fn ready_output(&self, port: &DriverPort, fd: i32) {
+    fn ready_output(&self, port: &Port, fd: i32) {
         ready_output(port, fd);
     }
 
     // Port of sys_drivers.c:1029 (fd_flush).
-    fn flush(&self, port: &DriverPort) {
+    fn flush(&self, port: &Port) {
         if let Some(data) = port.native_data::<SysDriverData>() {
-            let mut dd = data.dd.lock();
+            let mut dd = data.dd.borrow_mut(port);
             if dd.terminating == 0 {
                 dd.terminating = 1;
             }
@@ -724,17 +729,12 @@ impl NativeDriver for Fd {
     }
 
     // Port of sys_drivers.c:776 (fd_control).
-    fn control(
-        &self,
-        port: &DriverPort,
-        command: u32,
-        _data: &[u8],
-    ) -> Option<arinsal_drv::ControlReply> {
+    fn control(&self, port: &Port, command: u32, _data: &[u8]) -> Option<crate::drv::ControlReply> {
         if command.wrapping_sub(TTYSL_DRV_CONTROL_MAGIC_NUMBER) != FD_CTRL_OP_GET_WINSIZE {
             return None;
         }
         let data = port.native_data::<SysDriverData>()?;
-        let dd = data.dd.lock();
+        let dd = data.dd.borrow_mut(port);
         let size = dd
             .ofd()
             .and_then(|ofd| sys::window_size(ofd.fd))
@@ -742,19 +742,22 @@ impl NativeDriver for Fd {
         let mut reply = Vec::with_capacity(8);
         reply.extend_from_slice(&size.0.to_ne_bytes());
         reply.extend_from_slice(&size.1.to_ne_bytes());
-        Some(arinsal_drv::ControlReply::List(reply.into()))
+        Some(crate::drv::ControlReply::List(reply.into()))
     }
 
     // Port of sys_drivers.c:1536 (fd_ready_async).
-    fn ready_async(&self, port: &DriverPort, async_data: *mut std::ffi::c_void) {
+    fn ready_async(&self, port: &Port, async_data: *mut std::ffi::c_void) {
         let (res, err) = crate::raw::spawn_drv_async::ready_result(async_data);
         let data = port
             .native_data::<SysDriverData>()
             .expect("live async fd port retains its driver data");
-        let mut dd = data.dd.lock();
+        let mut dd = data.dd.borrow_mut(port);
         match res {
             n if n > 0 => {
+                // sys_drivers.c:1545-1554: driver_deq under dd->blocking->pdl.
+                let pdl = data.pdl.map(crate::drv::PdlRef::lock);
                 let Some(left) = port.deq(n as usize) else {
+                    drop(pdl);
                     drop(dd);
                     port.failure_posix(libc::EINVAL);
                     return;
@@ -763,6 +766,7 @@ impl NativeDriver for Fd {
                     dd.busy = false;
                     port.set_busy(false);
                 }
+                drop(pdl);
                 if left == 0 {
                     let terminating = dd.terminating;
                     drop(dd);
@@ -794,16 +798,16 @@ impl NativeDriver for Fd {
 
 /// Queue `fd_async` (sys_drivers.c:1502): write the head of the driver queue on the async
 /// thread of the port's key.
-fn fd_async(port: &DriverPort, data: &SysDriverData) {
+fn fd_async(port: &Port, data: &SysDriverData) {
     crate::raw::spawn_drv_async::submit(port, data);
 }
 
 /// Port of sys_drivers.c:1058 (outputv) for a command already flattened.
-fn fd_outputv(port: &DriverPort, buf: &[u8]) {
+fn fd_outputv(port: &Port, buf: &[u8]) {
     let Some(data) = port.native_data::<SysDriverData>() else {
         return;
     };
-    let mut dd = data.dd.lock();
+    let mut dd = data.dd.borrow_mut(port);
     let pb = dd.packet_bytes;
     let len = buf.len();
     if (pb == 2 && len > 0xffff) || (pb == 1 && len > 0xff) {
@@ -814,6 +818,8 @@ fn fd_outputv(port: &DriverPort, buf: &[u8]) {
     let header = packet_header(len, pb);
     let size = len + pb;
     let ofd = dd.ofd().map_or(-1, |ofd| ofd.fd);
+    // sys_drivers.c:1085: the queue is inspected and filled under dd->blocking->pdl.
+    let pdl = data.pdl.map(crate::drv::PdlRef::lock);
     let qsz = port.sizeq();
     if qsz != 0 {
         port.enq(&header);
@@ -852,6 +858,7 @@ fn fd_outputv(port: &DriverPort, buf: &[u8]) {
             dd.busy = true;
             port.set_busy(true);
         }
+        drop(pdl);
         drop(dd);
         fd_async(port, &data);
     }

@@ -106,14 +106,14 @@ use arinsal_drv::thr_queue;
 pub(crate) use arinsal_thr_progress as thr_progress;
 pub use thr_queue::{CleanState, ThrQueue};
 pub(crate) mod timer;
-use arinsal_drv::check_io::{
+use crate::drv::check_io::{
     erts_check_io, erts_io_clear_nif_select_handles, erts_sched_poll_enabled,
 };
+use crate::drv::port_task::erts_port_task_outstanding_io_tasks;
 pub(crate) use arinsal_drv::misc_aux_work;
 pub use arinsal_drv::misc_aux_work::{
     ErtsMiscAuxWorkArgument, ErtsMiscAuxWorkFunction, erts_schedule_misc_aux_work,
 };
-use arinsal_drv::port_task::erts_port_task_outstanding_io_tasks;
 use arinsal_erts_process::erl_poll::erts_create_pollset_thread;
 use arinsal_erts_process::{
     CONTEXT_REDS_SYS, DebugWaitCompleted, ErtsSchedulerData as SchedulerData, aux_work_tmo,
@@ -123,9 +123,9 @@ pub(crate) use arinsal_erts_process::{ErtsAuxWorkData, msacc, ssi};
 pub use arinsal_erts_process::{MSACC_STATE_COUNT, MsaccState, sys_time, unique};
 pub use arinsal_erts_process::{erl_time_sup, twheel};
 
-use arinsal_drv::DriverPort;
-use arinsal_drv::ports::raw::PortPtr;
-pub use arinsal_drv::{AsyncReadyClean, erts_msacc_init_thread, sched_stat};
+use crate::drv::Port;
+use crate::drv::ports::raw::PortPtr;
+pub use crate::drv::{AsyncReadyClean, erts_msacc_init_thread, sched_stat};
 pub use mailbox::{InSignal, Incoming, SigNotify, psflg, pxsflg};
 pub use msacc::{
     MsAccAction, MsAccSnapshot, MsAccStateGuard, erts_msacc_enabled, erts_msacc_push_and_set_state,
@@ -156,7 +156,10 @@ pub use timer::{BifTimerYieldState, PortTimerReceiver, TimeoutPos};
 
 use arinsal_term::message::sigtag;
 use arinsal_term::ptab::PtabIdRing;
-pub use proc_list::{ErtsProcList, ErtsProcListEntry, ErtsProcListU};
+pub use proc_list::{
+    ErtsProcList, ErtsProcListEntry, ErtsProcListU, PortProcList, PortProcListEntry, ProcListP,
+    ProcPtr as ErtsProcPtr, erts_proclist_pid, erts_proclist_same, erts_proclist_to_port,
+};
 pub use proc_ref::raw::ProcLockGuard;
 use proc_ref::raw::{HeldMainLock, ProcLock, TraceeCell};
 pub use proc_ref::{CP, ProcRef, SignalProbe};
@@ -968,8 +971,6 @@ pub enum Signal<M: SignalMessage> {
     /// Monitor request carrying its target half as the signal node.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor), OTP-29.1.1.
     Monitor { half: M::MonitorHalf },
-    /// Internal resume: undo one suspend the process took on itself (erl_process.c:9402 erts_resume).
-    SuspendResume,
     /// The prepared reply and request data are in the signal's inline heap fragment.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_sync_suspend), OTP-29.1.1.
     SyncSuspend,
@@ -1149,7 +1150,7 @@ impl<M: SignalMessage> Signal<M> {
             Self::DemonitorOrigin(_) => (OP_DEMONITOR, TYPE_MON_PROC),
             Self::DistDemonitor(_) => (OP_DEMONITOR, TYPE_DIST_PROC_DEMONITOR),
             Self::MonitorDownHalf { .. } => (OP_MONITOR_DOWN, TYPE_MON_PROC),
-            Self::SuspendResume | Self::SyncSuspend => (OP_SYNC_SUSPEND, TYPE_UNDEFINED),
+            Self::SyncSuspend => (OP_SYNC_SUSPEND, TYPE_UNDEFINED),
             Self::LiteralAreaCopy(_) => (OP_ADJ_MSGQ, TYPE_CLA),
             Self::MoveMsgqOffHeap(_) => (OP_ADJ_MSGQ, TYPE_OFF_HEAP),
             Self::DistSpawnReply(..) => (OP_DIST_SPAWN_REPLY, TYPE_UNDEFINED),
@@ -2302,6 +2303,22 @@ impl<M: SignalMessage> SignalProbe<M> {
     /// The caller's `p->xstate` word.
     pub fn proc_xstate(&self) -> &AtomicU32 {
         self.shared().proc_xstate()
+    }
+
+    /// `erts_suspend(c_p, locks, busy_port)`: under the caller's STATUS lock, run
+    /// `erts_save_suspend_process_on_port` (`save_on_port`) and suspend the caller when it was
+    /// stored. A resume of the port's list takes the STATUS lock, so it cannot run between the
+    /// store and the suspend.
+    // Port of erts/emulator/beam/erl_process.c:9369 (erts_suspend), OTP-29.1.1.
+    pub fn erts_suspend_on_busy_port(&self, save_on_port: impl FnOnce() -> bool) -> bool {
+        let mut status = self.shared().lock_status();
+        let suspend = save_on_port();
+        if suspend {
+            self.proc_state()
+                .fetch_or(psflg::SUSPENDED, Ordering::Release);
+            status.rcount += 1;
+        }
+        suspend
     }
 
     /// Suspend the running caller under STATUS.
@@ -4586,7 +4603,7 @@ impl<T: Task> Inner<T> {
     fn resume_scheduler_processes(&self, mut processes: ErtsProcList<T>) {
         while let Some(plp) = processes.fetch_first() {
             // `schdlr_sspnd_resume_proc(sched_type, plp->u.pid)`.
-            let Some(process) = self.table.lookup(plp.pid()) else {
+            let Some(process) = self.table.lookup(erts_proclist_pid(&plp)) else {
                 continue;
             };
             self.resume_process(&process);
@@ -4956,7 +4973,7 @@ impl<T: Task> Inner<T> {
 
     // Port of erts/emulator/beam/erl_process.c:15240 (erts_halt), OTP-29.1.1.
     fn begin_halt(&self, code: i32, timeout: Option<(u64, TimerCallback)>) {
-        if !arinsal_drv::halt::begin(self.config.workers) {
+        if !crate::drv::halt::begin(self.config.workers) {
             return;
         }
         // erts_halt: erts_start_timer_callback(tmo, erts_halt_flush_timeout_callback, NULL).
@@ -4967,7 +4984,7 @@ impl<T: Task> Inner<T> {
         for pool in &self.dirty {
             pool.procs.info.set_rq_flag(balance::FLG_HALTING);
         }
-        arinsal_drv::halt::set_code(code);
+        crate::drv::halt::set_code(code);
         crate::natives::nif::notify_halt();
     }
 
@@ -4986,11 +5003,11 @@ impl<T: Task> Inner<T> {
         let flag = ssi_aux_work_flags::ERTS_SSI_AUX_WORK_REAP_PORTS;
         ssi::unset_aux_work_flags_mb(esdp.ssi, flag);
         esdp.runq().info.set_rq_flag(balance::FLG_HALTING);
-        if arinsal_drv::halt::scheduler_reached_halt() {
+        if crate::drv::halt::scheduler_reached_halt() {
             let runtime =
                 crate::erl_init::erts_runtime().expect("erl_init initialized the port table");
             runtime.ports.for_each(|handle| {
-                let port = handle.drv_port_state();
+                let port = handle;
                 if port.can_reap() {
                     port.serialized(|| {
                         if handle.registered_atom() != Some(arinsal_term::atoms::HEART_PORT)
@@ -5007,7 +5024,7 @@ impl<T: Task> Inner<T> {
                     });
                 }
             });
-            if arinsal_drv::halt::port_finished() {
+            if crate::drv::halt::port_finished() {
                 crate::erl_init::erts_flush_exit();
             }
         }
@@ -5711,7 +5728,7 @@ impl<T: Task> Inner<T> {
 
     /// Lock the port's run queue and verify the port still belongs to it.
     // Port of erts/emulator/beam/erl_port.h:237 (erts_port_runq), OTP-29.1.1.
-    fn erts_port_runq(&self, port: &DriverPort) -> run_queue::LockedRunQueue<'_, T> {
+    fn erts_port_runq(&self, port: &Port) -> run_queue::LockedRunQueue<'_, T> {
         let mut index = port.run_queue().get();
         loop {
             let rq = self.balance.rqs[index].lock();
@@ -5729,7 +5746,7 @@ impl<T: Task> Inner<T> {
     ///
     /// Port of erts/emulator/beam/erl_port_task.c:1580-1592 (erts_port_task_schedule) and
     /// erl_port_task.c:1886-1906 (erts_port_task_execute re-enqueue), OTP-29.1.1.
-    fn port_enqueue_run_queue(&self, port: &DriverPort) -> usize {
+    fn port_enqueue_run_queue(&self, port: &Port) -> usize {
         let runq = port.run_queue().get();
         match self
             .balance
@@ -5800,7 +5817,7 @@ impl<T: Task> Inner<T> {
         }
         local.set_msacc_state(MsaccState::Port);
         let pp = port_ref(&port);
-        let arinsal_drv::ports::PortExecution { active, reds } = pp.execute(id);
+        let crate::drv::ports::PortExecution { active, reds } = pp.execute(id);
         local.set_msacc_state(MsaccState::Other);
         rq.lock();
         if active {
@@ -10234,7 +10251,7 @@ impl<T: Task> Scheduler<T> {
         self.inner.enqueue_port(port);
     }
     /// Port of erts/emulator/beam/erl_port_task.c (erts_port_task_free_port), OTP-29.1.1.
-    pub fn free_port(&self, port: &DriverPort) {
+    pub fn free_port(&self, port: &Port) {
         let rq = self.inner.erts_port_runq(port);
         let cleanup = port.sched_free();
         drop(rq);
@@ -10562,10 +10579,10 @@ impl<T: Task> Scheduler<T> {
             blockers
                 .iter()
                 .take(index)
-                .all(|previous| previous.pid() != entry.pid())
-                .then_some(entry.pid())
+                .all(|previous| erts_proclist_pid(previous) != erts_proclist_pid(entry))
+                .then_some(erts_proclist_pid(entry))
         });
-        body(blockers.len(), &mut unique)
+        body(blockers.iter().count(), &mut unique)
     }
 
     /// Whether the selected block remains ongoing after an unblock request.
@@ -10676,9 +10693,13 @@ impl<T: Task> Scheduler<T> {
                     } else {
                         &mut state.full_block
                     };
-                    block.blockers.remove_same(&p, all);
+                    block
+                        .blockers
+                        .remove(|plp| erts_proclist_same(plp, &p), all);
                     if all {
-                        block.change_queue.remove_same(&p, true);
+                        block
+                            .change_queue
+                            .remove(|plp| erts_proclist_same(plp, &p), true);
                     }
                     if block.blockers.is_empty() && block.change_queue.is_empty() {
                         block.ongoing = false;

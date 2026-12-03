@@ -5,8 +5,8 @@
 //! pass onto the message heap. `ERL_DRV_BINARY` above `ERL_ONHEAP_BINARY_LIMIT` references
 //! the driver's own Binary.
 
+use crate::drv::{ERL_ONHEAP_BINARY_LIMIT, VecPart, layout, termspec};
 use arinsal_alloc::raw::OwnedBinaryRef;
-use arinsal_drv::{ERL_ONHEAP_BINARY_LIMIT, VecPart, layout, termspec};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{
     ProcessHeap, Term, TermBuilder, TermError, exact_eq, from_owned, global_atoms, heap_bits_size,

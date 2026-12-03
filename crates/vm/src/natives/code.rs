@@ -47,37 +47,6 @@ fn wait_release_literal_area_switch_export() -> &'static arinsal_term::ExportEnt
         .expect("wait_release_literal_area_switch export initialized by erl_init")
 }
 
-fn resume_waiters(runtime: &Runtime, pids: Vec<Pid>) {
-    if pids.is_empty() {
-        return;
-    }
-    // Port of erl_process.c:7305 (resume_process): rcount still above zero means a user
-    // suspend remains, and the process is not enqueued.
-    let wake: Vec<Pid> = pids
-        .into_iter()
-        .filter(|pid| runtime.resume_internal(*pid))
-        .collect();
-    signal_resumed(runtime, &wake);
-}
-
-fn signal_resumed(runtime: &Runtime, pids: &[Pid]) {
-    let Ok(scheduler) = runtime.scheduler() else {
-        return;
-    };
-    for pid in pids {
-        // resume_process calls add2runq immediately (erl_process.c:7305, 6868).
-        // The waiter joins its own run queue. That queue's scheduler is woken
-        // only if it sleeps. Another scheduler takes the waiter by stealing
-        // after it ran out of work, or by wakeup_other past its limit.
-        let _ = scheduler.wake(*pid);
-    }
-}
-
-/// Resumes `pid` after an internal suspend, rescheduling it when no suspend remains.
-pub(crate) fn resume_suspended(runtime: &Runtime, pid: Pid) {
-    resume_waiters(runtime, vec![pid]);
-}
-
 /// Port of erts/emulator/beam/beam_bif_load.c (`erts_schedule_code_barrier` of
 /// `committer_state.barrier`, `commit_code_ix`), OTP-29.1.1.
 fn schedule_commit_code_ix(c_p: &mut Process) {

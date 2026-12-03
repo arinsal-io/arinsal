@@ -78,6 +78,15 @@ impl EthrMutex {
             error => panic!("ethr_mutex_trylock: {error}"),
         }
     }
+
+    /// Release the mutex held by this thread whose guard was forgotten.
+    ///
+    /// # Safety
+    /// The calling thread owns the mutex, and no guard of that acquisition is dropped later.
+    pub unsafe fn unlock(self: Pin<&Self>) {
+        // SAFETY: the caller owns the lock; its guard was forgotten, so this is the release.
+        assert_eq!(unsafe { libc::pthread_mutex_unlock(self.pt_mtx.get()) }, 0);
+    }
 }
 
 impl Drop for EthrMutex {
@@ -102,6 +111,15 @@ impl Drop for EthrMutexGuard<'_> {
 pub(super) fn erts_mtx(lock: Pin<&super::ErtsMtx>) -> Pin<&EthrMutex> {
     // SAFETY: the wrapper has one field and never moves it after pinning.
     unsafe { lock.map_unchecked(|lock| &lock.0) }
+}
+
+/// `erts_mtx_unlock` of an acquisition whose guard was forgotten.
+///
+/// # Safety
+/// The calling thread owns the mutex, and no guard of that acquisition is dropped later.
+pub unsafe fn erts_mtx_unlock(lock: Pin<&super::ErtsMtx>) {
+    // SAFETY: forwarded from the caller.
+    unsafe { erts_mtx(lock).unlock() }
 }
 
 pub(super) fn erts_rwmtx(lock: Pin<&super::ErtsRwMtx>) -> Pin<&EthrRwMutex> {

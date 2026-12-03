@@ -107,6 +107,14 @@ impl ErtsAlcType {
     pub const PORT: Self = Self::named("PORT");
     /// Driver-owned allocations (`ERTS_ALC_T_DRV`).
     pub const DRV: Self = Self::named("DRV");
+    /// Port tasks (`ERTS_ALC_T_PORT_TASK`).
+    pub const PORT_TASK: Self = Self::named("PORT_TASK");
+    /// Nosuspend port task handles (`ERTS_ALC_T_PT_HNDL_LIST`).
+    pub const PT_HNDL_LIST: Self = Self::named("PT_HNDL_LIST");
+    /// Busy caller tables of port task busy queues (`ERTS_ALC_T_BUSY_CALLER_TAB`).
+    pub const BUSY_CALLER_TAB: Self = Self::named("BUSY_CALLER_TAB");
+    /// Busy caller entries of port task busy queues (`ERTS_ALC_T_BUSY_CALLER`).
+    pub const BUSY_CALLER: Self = Self::named("BUSY_CALLER");
     /// Driver instances (`ERTS_ALC_T_DRIVER`).
     pub const DRIVER: Self = Self::named("DRIVER");
     /// Extra ports locked by a driver callback (`ERTS_ALC_T_XPORTS_LIST`).

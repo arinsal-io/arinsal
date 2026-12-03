@@ -6,6 +6,7 @@ pub mod aux_work_tmo;
 pub mod erl_poll;
 pub mod erl_time_sup;
 pub mod msacc;
+pub mod proc_list;
 pub mod sched_random;
 pub mod ssi;
 pub mod sys_time;
