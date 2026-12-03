@@ -109,9 +109,7 @@ pub(crate) mod test_value {
     /// The value of a node taken out of a queue: `m[0]` of a message, the value of a signal.
     pub(crate) fn val<T: TestTerm>(node: OwnedSignal<Val<T>>) -> Val<T> {
         if node.is_message() {
-            let (words, fragment) = node.split_message();
-            debug_assert!(fragment.is_none());
-            Val::of(&words)
+            Val::of(node.message_words())
         } else {
             node.into_value()
         }

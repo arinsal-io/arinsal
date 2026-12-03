@@ -36,7 +36,7 @@ impl Process {
     #[inline]
     pub(crate) fn stack_get(&self, index: usize) -> Option<Term> {
         let term = self.heap.stack_get(index)?;
-        arinsal_term::validate::check_if_active(&self.heap, &self.inbox, term, "stack_get");
+        arinsal_term::validate::check_if_active(&self.heap, term, "stack_get");
         Some(term)
     }
 
@@ -153,9 +153,9 @@ impl Process {
             // minor_collection / major_collection and restores the saved state), OTP-29.1.1.
             let _msacc =
                 arinsal_sched::erts_msacc_push_and_set_state(arinsal_sched::MsaccState::Gc);
-            let stats =
-                self.heap
-                    .collect_live_hf_end(objv, extra, min_free, live_hf_end, &mut self.inbox);
+            let stats = self
+                .heap
+                .collect_live_hf_end(objv, extra, min_free, live_hf_end);
             self.stats.gc.collections += stats.collections;
             self.stats.gc.nanoseconds += stats.nanoseconds;
             crate::natives::erts_debug::after_collection(self, stats.nanoseconds);
@@ -165,9 +165,12 @@ impl Process {
         // Port of erts/emulator/beam/erl_gc.c:790 (`garbage_collect`:
         // `ygen_usage = young_gen_usage(p, &ext_msg_usage)`), OTP-29.1.1: the usage is taken
         // before `trace_gc`, so the words a tracer call leaves in `p->mbuf_sz` do not size the
-        // new heap. With an on-heap message queue the collection moves queued message data
-        // onto the heap (erl_gc.c:1500-1501 and 1947-1948).
-        let on_heap_msgq = !hibernate && self.message_queue_data() == MessageQueueData::OnHeap;
+        // new heap. With `FS_ON_HEAP_MSGQ` it counts the attached data of the queued messages
+        // (erl_gc.c:616), which the collection moves onto the heap (erl_gc.c:1500-1501 and
+        // 1947-1948).
+        let on_heap_msgq = !hibernate
+            && self.heap.abi.sig_qs.flags & arinsal_term::ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ
+                != 0;
         let message_words = if on_heap_msgq {
             self.inbox.gc_attached_words(self.runtime)
         } else {
@@ -293,19 +296,13 @@ impl Process {
         }
         let mut extra_rootset = arinsal_term::GcRootSet::new();
         let stats = if hibernate {
-            self.heap.collect_hibernate_root_slots(
-                &mut roots,
-                &mut extra_rootset,
-                &mut self.inbox,
-                ygen_usage,
-            )
+            self.heap
+                .collect_hibernate_root_slots(&mut roots, &mut extra_rootset, ygen_usage)
         } else {
             self.heap.collect_with_root_slots(
                 &mut roots,
                 &mut extra_rootset,
                 min_free,
-                &mut self.inbox,
-                on_heap_msgq,
                 (live_hf_end, ygen_usage),
             )
         };

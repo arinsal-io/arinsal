@@ -77,9 +77,9 @@ pub use fun::{
     beam_unloaded_fun, export_get_or_make_stub, export_lambda, set_fun_dispatch_fragments,
 };
 pub use gc::{
-    FragmentAlloc, FragmentIndex, GcMessageQueue, GcRootRange, GcRootSet, GcStats,
-    MaxHeapCollectionCheck, erts_next_heap_size, gc_cost, heap_sizes, normalize_heap_minimum,
-    set_gc_clock_for_long_gc, spawned_heap_words,
+    FragmentAlloc, FragmentIndex, GcRootRange, GcRootSet, GcStats, MaxHeapCollectionCheck,
+    erts_next_heap_size, gc_cost, heap_sizes, normalize_heap_minimum, set_gc_clock_for_long_gc,
+    spawned_heap_words,
 };
 pub use global_literals::{
     GlobalLiteralBuild, global_dflags_record, global_empty_tuple, global_erl_file_suffix,
@@ -128,8 +128,8 @@ pub const fn is_cp(word: u64) -> bool {
 }
 
 pub use node_table::{
-    ERL_NODE_SYSNAME_OFFSET, ErlNode, Node, erts_this_node_addr, node_table_entries,
-    node_table_len, set_this_node, this_node, this_node_dist_entry_addr,
+    ERL_NODE_SYSNAME_OFFSET, ErlNode, Node, erts_this_node_addr, find_node_refc,
+    node_table_entries, node_table_len, set_this_node, this_node, this_node_dist_entry_addr,
 };
 pub use node_table::{node_tab_delete_delay, set_node_tab_delete_delay};
 pub use ops::{

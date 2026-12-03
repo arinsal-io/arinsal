@@ -134,7 +134,7 @@ pub(super) fn schedule_in_running_sys(
     }
     // `if (ERTS_IS_GC_DESIRED(p)) { if (!(state & ERTS_PSFLG_EXITING) ...) scheduler_gc_proc`;
     // `reds <= 0` or a dirty collection goes to sched_out_proc.
-    raw::has_exit_cont(c_p) || *state & psflg::EXITING != 0 || !collect_on_schedule_in(c_p, reds)
+    *state & psflg::EXITING != 0 || !collect_on_schedule_in(c_p, reds)
 }
 
 /// The signal handling of a `RUNNING_SYS` schedule-in: at most

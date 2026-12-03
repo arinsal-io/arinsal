@@ -9,12 +9,13 @@
 
 use crate::bits::writable_gc_visit;
 use crate::hamt::{boxed_object_words, boxed_term_range};
+use crate::message::{erts_foreach_sig_privqs, erts_heap_altact_from_mut, erts_msg_mut};
 use crate::raw::heap_frag::{HeapFrag, MbufList};
 use crate::raw::heap_words::{heap_alloc, heap_free, heap_realloc, move_stack};
 use crate::raw::{copy_words, load, store};
 use crate::{
-    ARITY, FUN, HEAP_BITS, HeapAlloc, MAP, MagicBin, Node, ProcessHeap, RECORD, RefcBinary,
-    S_RESERVED, SUB_BITS, StackWord, Term, WritableBinary,
+    ARITY, ErtsSignalPrivQueues, FUN, HEAP_BITS, HeapAlloc, MAP, MagicBin, Node, ProcessHeap,
+    RECORD, RefcBinary, S_RESERVED, SUB_BITS, StackWord, Term, WritableBinary,
 };
 use arinsal_alloc::typed::ErtsAlcType;
 use std::sync::Arc;
@@ -97,58 +98,6 @@ impl<'a> GcRootSet<'a> {
 impl Default for GcRootSet<'_> {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// The private message queue of a process as the collector walks it (`sig_qs`).
-// Port of erts/emulator/beam/erl_gc.c (young_gen_usage, setup_rootset, offset_mqueue,
-// move_msgs_to_heap) and erl_proc_sig_queue.c (erts_proc_sig_move_msgs_to_heap), OTP-29.1.1.
-pub trait GcMessageQueue {
-    /// Walk each used heap-fragment area of the process's saved messages.
-    fn for_each_saved_fragment(
-        &self,
-        _heap: &ProcessHeap,
-        _visit: &mut dyn FnMut(&[u64]) -> bool,
-    ) -> bool {
-        false
-    }
-    /// Free `p->msg_frag` after the off-heap chain and `p->mbuf` have been handled.
-    fn cleanup_saved_messages(&mut self, msg_frag: &mut Option<std::ptr::NonNull<u8>>) {
-        debug_assert!(msg_frag.is_none());
-    }
-    /// Visit the term slots of each queued message whose data is on the process heap
-    /// (`!mp->data.attached`): roots in `setup_rootset`, offset by `offset_mqueue`.
-    fn for_each_heap_root(&mut self, visit: &mut dyn FnMut(&mut Term));
-    /// Copy the attached data of each queued message onto `heap` and free it
-    /// (`erts_proc_sig_move_msgs_to_heap`), with [`ProcessHeap::move_message_heap`] and
-    /// [`ProcessHeap::move_node_fragment`].
-    fn move_msgs_to_heap(&mut self, heap: &mut ProcessHeap);
-}
-
-/// A process without queued messages.
-impl GcMessageQueue for () {
-    fn for_each_heap_root(&mut self, _visit: &mut dyn FnMut(&mut Term)) {}
-    fn move_msgs_to_heap(&mut self, _heap: &mut ProcessHeap) {}
-}
-
-/// Messages as `(term, seq_trace token, attached data)`: the data is `None` once on the heap.
-impl GcMessageQueue for &mut [(Term, Term, Option<crate::message::MessageHeap>)] {
-    fn for_each_heap_root(&mut self, visit: &mut dyn FnMut(&mut Term)) {
-        for (term, token, heap) in self.iter_mut() {
-            if heap.is_none() {
-                visit(term);
-                visit(token);
-            }
-        }
-    }
-    fn move_msgs_to_heap(&mut self, heap: &mut ProcessHeap) {
-        for (term, token, data) in self.iter_mut() {
-            if let Some(data) = data.take() {
-                let mut refs = [*term, *token];
-                heap.move_message_heap(data, &mut refs);
-                [*term, *token] = refs;
-            }
-        }
     }
 }
 
@@ -388,7 +337,7 @@ struct FromSpace {
 impl FromSpace {
     /// Free the collected generations after their objects and owners have moved.
     // Port of erts/emulator/beam/erl_gc.c (do_minor, major_collection), OTP-29.1.1.
-    fn release(self, heap: &mut ProcessHeap, msgq: &mut dyn GcMessageQueue) {
+    fn release(self, heap: &mut ProcessHeap) {
         let Self {
             heap: young_heap,
             owners,
@@ -403,7 +352,6 @@ impl FromSpace {
             mbuf,
             &mut heap.abi.msg_frag,
             &mut heap.abi.mbuf_sz,
-            msgq,
         );
     }
 }
@@ -416,7 +364,6 @@ pub(crate) fn deallocate_young_generation(
     mut mbuf: MbufList,
     msg_frag: &mut Option<std::ptr::NonNull<u8>>,
     mbuf_sz: &mut usize,
-    msgq: &mut dyn GcMessageQueue,
 ) {
     let original_heap = if abandoned_heap.is_null() {
         young_heap
@@ -428,7 +375,7 @@ pub(crate) fn deallocate_young_generation(
     };
     drop(mbuf);
     if msg_frag.is_some() {
-        msgq.cleanup_saved_messages(msg_frag);
+        crate::message::erts_cleanup_messages(msg_frag);
     }
     *mbuf_sz = 0;
     heap_free(ErtsAlcType::HEAP, original_heap);
@@ -1358,7 +1305,6 @@ impl ProcessHeap {
             extra,
             min_free,
             crate::raw::heap_frag::INVALID_HFRAG_PTR,
-            &mut (),
         )
     }
 
@@ -1371,7 +1317,6 @@ impl ProcessHeap {
         extra: &mut [Term],
         min_free: usize,
         live_hf_end: usize,
-        messages: &mut dyn GcMessageQueue,
     ) -> GcStats {
         let mut root_slots = GcRootSet::new();
         root_slots.push_range(roots);
@@ -1382,49 +1327,14 @@ impl ProcessHeap {
             &mut root_slots,
             &mut extra_slots,
             min_free,
-            messages,
-            false,
             (live_hf_end, ygen_usage),
         )
     }
 
-    /// [`ProcessHeap::collect`] for a process with an on-heap message queue: `messages`
-    /// holds the queued messages as `(term, seq_trace token, attached data)`. The attached
-    /// data counts as young-generation usage, and after copying it moves onto the new heap;
-    /// each moved entry's data becomes `None` and its term and token point into this heap.
-    // Port of erts/emulator/beam/erl_gc.c:606-644 (young_gen_usage, FS_ON_HEAP_MSGQ) and
-    // erl_gc.c:1500-1501, 1947-1948 (move_msgs_to_heap after do_minor/do_major), OTP-29.1.1.
-    pub fn collect_with_messages(
-        &mut self,
-        roots: &mut [Term],
-        extra: &mut [Term],
-        min_free: usize,
-        messages: &mut [(Term, Term, Option<crate::message::MessageHeap>)],
-    ) -> GcStats {
-        let mut root_slots = GcRootSet::new();
-        root_slots.push(roots);
-        let mut extra_slots = GcRootSet::new();
-        extra_slots.push(extra);
-        let ygen_usage = self.young_gen_usage()
-            + messages
-                .iter()
-                .filter_map(|(_, _, heap)| heap.as_ref())
-                .map(crate::message::MessageHeap::message_data_size)
-                .sum::<usize>();
-        let mut messages = messages;
-        self.collect_with_root_slots(
-            &mut root_slots,
-            &mut extra_slots,
-            min_free,
-            &mut messages,
-            true,
-            (crate::raw::heap_frag::INVALID_HFRAG_PTR, ygen_usage),
-        )
-    }
-
     /// Collect using roots that remain in their owning structures while they are rewritten.
-    /// `msgq` is the private message queue; `on_heap_msgq` is `FS_ON_HEAP_MSGQ`: its attached
-    /// data counts as young usage and moves onto the heap after the copy. The last argument
+    /// The private signal queues (`sig_qs`) are roots as erl_gc.c setup_rootset makes them;
+    /// with `FS_ON_HEAP_MSGQ` their attached data moves onto the heap after the copy
+    /// (erl_gc.c:1500-1501, 1947-1948). The last argument
     /// is `(live_hf_end, ygen_usage)`, two arguments of `garbage_collect`: `live_hf_end` is
     /// `ERTS_INVALID_HFRAG_PTR` unless a BIF epilogue collects, and `ygen_usage` is
     /// `young_gen_usage` (with the attached data of an on-heap message queue) as
@@ -1434,11 +1344,23 @@ impl ProcessHeap {
         roots: &mut GcRootSet<'a>,
         extra: &mut GcRootSet<'a>,
         min_free: usize,
-        msgq: &mut dyn GcMessageQueue,
-        on_heap_msgq: bool,
+        gc_args: (usize, usize),
+    ) -> GcStats {
+        let move_msgs = self.abi.sig_qs.flags & ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ != 0;
+        self.collect_roots(roots, extra, min_free, move_msgs, gc_args)
+    }
+
+    /// [`ProcessHeap::collect_with_root_slots`]; `move_msgs` is false for hibernation, which
+    /// collects without `move_msgs_to_heap` (erl_gc.c garbage_collect_hibernate).
+    fn collect_roots<'a>(
+        &mut self,
+        roots: &mut GcRootSet<'a>,
+        extra: &mut GcRootSet<'a>,
+        min_free: usize,
+        move_msgs: bool,
         (live_hf_end, ygen_usage): (usize, usize),
     ) -> GcStats {
-        crate::validate::check_heap_bits_if_active(self, msgq, "before collection");
+        crate::validate::check_heap_bits_if_active(self, "before collection");
         // Port of erl_gc.c:803-804: the clock is read only for long_gc monitoring.
         // Microstate accounting uses the same sample (`ERTS_MSACC_IS_ENABLED`).
         let start = gc_clock_active().then(Instant::now);
@@ -1457,7 +1379,7 @@ impl ProcessHeap {
                 .heap_frag_areas()
                 .map(|(start, used)| (start, start + used * 8))
                 .collect::<Vec<_>>();
-            msgq.for_each_saved_fragment(self, &mut |words| {
+            crate::message::saved_message_fragments(self.abi.msg_frag, |words| {
                 let start = words.as_ptr() as usize;
                 ranges.push((start, start + std::mem::size_of_val(words)));
                 false
@@ -1643,7 +1565,9 @@ impl ProcessHeap {
         };
         roots.for_each_mut(&mut self.abi.def_arg_reg, &mut evacuate_root);
         extra.for_each_mut(&mut self.abi.def_arg_reg, &mut evacuate_root);
-        msgq.for_each_heap_root(&mut evacuate_root);
+        // Port of erts/emulator/beam/erl_gc.c:2709-2776 (setup_rootset: the signal queues),
+        // OTP-29.1.1.
+        setup_rootset_mqueue(&self.abi.sig_qs, evacuate_root);
         copier.n_htop = n_htop;
         copier.old_htop = old_htop;
         // Port of erts/emulator/beam/erl_gc.c:1728-1823 (do_minor), OTP-29.1.1: sweep the
@@ -1687,7 +1611,7 @@ impl ProcessHeap {
         drop(copier);
         self.abi.abandoned_heap = std::ptr::null_mut();
         self.set_flag(crate::pflags::F_ABANDONED_HEAP_USE, false);
-        from.release(self, msgq);
+        from.release(self);
         self.set_young_heap(to_heap, capacity);
         self.abi.htop = to_htop;
         if major {
@@ -1700,9 +1624,9 @@ impl ProcessHeap {
             self.abi.bin_vheap_sz,
             self.abi.min_vheap_size,
         );
-        if on_heap_msgq {
+        if move_msgs {
             let pre_overhead = self.abi.off_heap.overhead;
-            msgq.move_msgs_to_heap(self);
+            self.erts_proc_sig_move_msgs_to_heap();
             let post_overhead = self.abi.off_heap.overhead;
             if pre_overhead != post_overhead {
                 self.abi.bin_vheap_sz = next_vheap_size(
@@ -1713,7 +1637,7 @@ impl ProcessHeap {
             }
         }
         // erts resize_new_heap offsets the on-heap queue with the rest of the root set.
-        let adjusted = self.adjust_young_heap(major, min_free, roots, extra, msgq);
+        let adjusted = self.adjust_young_heap(major, min_free, roots, extra);
         // erl_gc.c:1506/1952: `size_after` includes the moved message data.
         let copied = (self.htop_index() + self.abi.mbuf_sz) as u64;
         #[cfg(debug_assertions)]
@@ -1750,7 +1674,7 @@ impl ProcessHeap {
                 self.abi.min_vheap_size,
             );
         }
-        crate::validate::check_heap_bits_if_active(self, msgq, "after collection");
+        crate::validate::check_heap_bits_if_active(self, "after collection");
         stats
     }
 
@@ -1832,7 +1756,7 @@ impl ProcessHeap {
         let mut extra_slots = GcRootSet::new();
         extra_slots.push(extra);
         let ygen_usage = self.young_gen_usage();
-        self.collect_hibernate_root_slots(&mut root_slots, &mut extra_slots, &mut (), ygen_usage)
+        self.collect_hibernate_root_slots(&mut root_slots, &mut extra_slots, ygen_usage)
     }
 
     /// Hibernate after collecting roots in their owning structures.
@@ -1840,15 +1764,13 @@ impl ProcessHeap {
         &mut self,
         roots: &mut GcRootSet<'a>,
         extra: &mut GcRootSet<'a>,
-        msgq: &mut dyn GcMessageQueue,
         ygen_usage: usize,
     ) -> GcStats {
         self.request_full_sweep();
-        let stats = self.collect_with_root_slots(
+        let stats = self.collect_roots(
             roots,
             extra,
             0,
-            msgq,
             false,
             (crate::raw::heap_frag::INVALID_HFRAG_PTR, ygen_usage),
         );
@@ -1857,7 +1779,7 @@ impl ProcessHeap {
             .saturating_add(S_RESERVED)
             .saturating_add(self.stack_words());
         if exact != self.capacity_words() {
-            self.relocate_young(exact, roots, extra, msgq);
+            self.relocate_young(exact, roots, extra);
         }
         self.set_flag(crate::pflags::F_HEAP_GROW, false);
         stats
@@ -1870,7 +1792,6 @@ impl ProcessHeap {
         min_free: usize,
         roots: &mut GcRootSet<'a>,
         extra: &mut GcRootSet<'a>,
-        msgq: &mut dyn GcMessageQueue,
     ) -> bool {
         let stack = self.stack_words();
         let need_after = self
@@ -1923,10 +1844,33 @@ impl ProcessHeap {
         if let Some(wanted) = wanted
             && wanted != capacity
         {
-            self.relocate_young(wanted, roots, extra, msgq);
+            self.relocate_young(wanted, roots, extra);
             return true;
         }
         false
+    }
+
+    /// `erts_proc_sig_move_msgs_to_heap`: copy the `data.heap_frag` of each internal message
+    /// in the private queues onto the heap. Undecoded distribution messages and combined
+    /// messages stay as they are.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:8851-8889 (move_msg_to_heap,
+    // erts_proc_sig_move_msgs_to_heap), OTP-29.1.1.
+    fn erts_proc_sig_move_msgs_to_heap(&mut self) {
+        let qs = self.abi.sig_qs;
+        erts_foreach_sig_privqs(&qs, |mp| {
+            let Some((from, message)) = erts_msg_mut(mp) else {
+                return;
+            };
+            if message.is_external() || message.data.is_none() || message.combined() {
+                return;
+            }
+            let bp = message
+                .take_heap_frag()
+                .expect("an attached internal message's data is data.heap_frag");
+            let mut refs = [message.term, message.token, *from];
+            self.move_message_heap(crate::message::MessageHeap::Node(bp), &mut refs);
+            [message.term, message.token, *from] = refs;
+        });
     }
 
     /// Copy the attached data of a queued message onto the heap top, rebase `refs` (the
@@ -2077,7 +2021,6 @@ impl ProcessHeap {
         new_words: usize,
         roots: &mut GcRootSet<'a>,
         extra: &mut GcRootSet<'a>,
-        msgq: &mut dyn GcMessageQueue,
     ) {
         let stack = self.stack_words();
         let htop_index = self.htop_index();
@@ -2133,10 +2076,7 @@ impl ProcessHeap {
             };
             roots.for_each_mut(def_arg_reg, offset);
             extra.for_each_mut(def_arg_reg, offset);
-            // Port of erts/emulator/beam/erl_gc.c (offset_mqueue), OTP-29.1.1.
-            msgq.for_each_heap_root(&mut |term| {
-                term.0 = offset_word(term.0, heap_move).unwrap_or(term.0)
-            });
+            offset_mqueue(&self.abi.sig_qs, heap_move);
         }
         // Port of erl_gc.c:3368 (`offset_stack`): `is_CP` words are skipped by
         // `offset_word`, while frame pointers inside the stack move with it.
@@ -2269,6 +2209,63 @@ fn offset_off_heap_head(head: &mut usize, range: MoveRange) {
     if *head >= range.old_start && *head < range.old_end {
         *head = rebase_address(*head, range);
     }
+}
+
+/// Whether the signal queues are part of the root set: the queue is not (yet) off heap.
+// Port of erts/emulator/beam/erl_gc.c:2709-2710 and 3495 (setup_rootset, offset_mqueue),
+// OTP-29.1.1.
+#[inline(always)]
+fn mqueue_in_rootset(qs: &ErtsSignalPrivQueues) -> bool {
+    qs.flags
+        & (ErtsSignalPrivQueues::FS_OFF_HEAP_MSGQ | ErtsSignalPrivQueues::FS_OFF_HEAP_MSGQ_CHNG)
+        != ErtsSignalPrivQueues::FS_OFF_HEAP_MSGQ
+}
+
+/// The signal-queue roots of `setup_rootset`: `mp->m` of each internal message whose data is
+/// not attached, and `&mp->m[2]` (`ERL_MESSAGE_FROM`, the info tuple) of a heap alternative-
+/// action signal in the middle queue.
+// Port of erts/emulator/beam/erl_gc.c:2709-2776 (setup_rootset), OTP-29.1.1.
+fn setup_rootset_mqueue(qs: &ErtsSignalPrivQueues, mut root: impl FnMut(&mut Term)) {
+    if !mqueue_in_rootset(qs) {
+        return;
+    }
+    erts_foreach_sig_privqs(qs, |mp| {
+        if let Some((from, message)) = erts_msg_mut(mp) {
+            // ERTS_SIG_IS_INTERNAL_MSG(mp) && !mp->data.attached
+            if !message.is_external() && message.data.is_none() {
+                root(&mut message.term);
+                root(&mut message.token);
+                root(from);
+            }
+        } else if let Some(from) = erts_heap_altact_from_mut(mp) {
+            root(from);
+        }
+    });
+}
+
+/// Offset the pointers into the moved young heap held by the signal queues.
+// Port of erts/emulator/beam/erl_gc.c:3454-3497 (offset_message, offset_mqueue), OTP-29.1.1.
+fn offset_mqueue(qs: &ErtsSignalPrivQueues, range: MoveRange) {
+    if !mqueue_in_rootset(qs) {
+        return;
+    }
+    let offset = |term: &mut Term| {
+        if let Some(moved) = offset_word(term.0, range) {
+            term.0 = moved;
+        }
+    };
+    erts_foreach_sig_privqs(qs, |mp| {
+        if let Some((from, message)) = erts_msg_mut(mp) {
+            if !message.is_external() {
+                offset(&mut message.term);
+                offset(&mut message.token);
+            }
+            offset(from);
+        } else if let Some(from) = erts_heap_altact_from_mut(mp) {
+            // The altact info tuple holds both the message and the token.
+            offset(from);
+        }
+    });
 }
 
 // Port of erts/emulator/beam/erl_gc.c:3297 (`offset_heap`), OTP-29.1.1.

@@ -2,60 +2,10 @@
 //! dispatch targets every backend shares. The backend's own module environment lives in
 //! `arm` (jit/arm); the code pointers of the global code in [`crate::beam_jit_main`].
 //! Port of erts/emulator/beam/jit/asm_load.c, OTP-29.1.1.
-use crate::load::CodeHeader;
-use arinsal_term::global_atoms;
 
 // Port of erts/emulator/beam/export.c:59-72 (export_hash, export_cmp), OTP-29.1.1: exports
 // are keyed by their module and function atoms.
 type Mfa = (arinsal_term::Atom, arinsal_term::Atom, u32);
-
-/// The export key of `module:function/arity`; `None` when either name is not an atom yet,
-/// so no export can have it.
-/// `ci_rw->gen_bp = value` where `ci` is the `ErtsCodeInfo` of a function of loaded code, which is
-/// written through the module's writable alias; `false` for any other `ErtsCodeInfo` (an
-/// `Export.info`, which is always writable).
-// Port of erts/emulator/beam/beam_bp.c (erts_writable_code_ptr), OTP-29.1.1.
-pub(crate) fn write_gen_bp(ci: usize, value: usize) -> bool {
-    let ix = crate::code_ix::erts_active_code_ix();
-    for module in crate::module::modules(ix) {
-        for instance in [module.curr(), module.old()].into_iter().flatten() {
-            let version = instance.code().native();
-            if version.contains_code(ci) {
-                version.write_gen_bp(ci, value);
-                return true;
-            }
-        }
-    }
-    false
-}
-
-pub(crate) fn existing_mfa(module: &str, function: &str, arity: u32) -> Option<Mfa> {
-    let atoms = global_atoms();
-    Some((atoms.get(module)?, atoms.get(function)?, arity))
-}
-
-/// `code_hdr->functions[index]` of the loaded module: the
-/// `ErtsCodeInfo` of the function entered at its interpreted entry `target`. erts reaches a
-/// function's code through the module's loaded code header, with no cache of its own. Only a
-/// function entry enters native code; any other target (an export breakpoint stub, a label
-/// inside a function) has no native function.
-// Port of erts/emulator/beam/module.h (erl_module_instance.code_hdr) and beam_code.h
-// (BeamCodeHeader.functions), OTP-29.1.1.
-pub(crate) fn erts_code_hdr_function(code: &CodeHeader, target: usize) -> Option<usize> {
-    let module = &code.module;
-    let index = module.function_by_entry(target)?;
-    let (_, function, arity) = module.functions.get(index)?;
-    let ci = code.native().function(index)?;
-    debug_assert!(
-        {
-            let (_, name, found_arity) =
-                crate::native_bridge::mfa_names(&crate::natives::raw::code_info(ci).mfa);
-            name == *function && found_arity == usize::from(*arity)
-        },
-        "BeamCodeHeader.functions is in function order"
-    );
-    Some(ci)
-}
 
 #[cfg(test)]
 mod export_entry_tests {
@@ -176,17 +126,6 @@ fn lambda_literal<'a>(
         .ok_or_else(|| format!("lambda {index} has no fun without free variables"))?;
     let arity = u8::try_from(lambda.arity).map_err(|_| format!("lambda {index} arity"))?;
     Ok((&mut literals[index], arity))
-}
-
-/// Publishes `Export.is_bif_traced` on every slot of `module:function/arity`.
-// Port of erts/emulator/beam/beam_bp.c:360-375 (consolidate_export_bp_data), OTP-29.1.1.
-pub(crate) fn set_bif_traced(module: &str, function: &str, arity: u32, traced: bool) {
-    let Some(mfa) = existing_mfa(module, function, arity) else {
-        return;
-    };
-    if let Some(target) = crate::export::active_export_entry(mfa) {
-        target.set_bif_traced(traced);
-    }
 }
 
 mod raw;

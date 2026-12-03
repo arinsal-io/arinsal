@@ -65,7 +65,7 @@ fn erts_register_name(
         scheduler.set_registered_atom_index(pid, name.0);
         drop(table);
         if crate::trace::is_traced_fl(process, pid, crate::trace::PROCS) {
-            trace_register(process, reg, pid, "register", name);
+            trace_register(process, pid, "register", name);
         }
         return Ok(());
     }
@@ -116,17 +116,12 @@ fn registered_name() -> Atom {
 // trace_proc), OTP-29.1.1.
 #[cold]
 #[inline(never)]
-fn trace_register(process: &mut Process, reg: *mut u64, pid: Pid, event: &str, name: Atom) {
-    let _ = with_sched(process, reg, |vm, process, ctx| {
-        crate::trace::emit(
-            Some(vm),
-            process,
-            ctx,
-            pid,
-            crate::trace::PROCS,
-            event,
-            &[Term::atom(name)],
-        );
+fn trace_register(process: &Process, pid: Pid, event: &str, name: Atom) {
+    let probe = *process.signal_probe().expect("register holds caller MAIN");
+    arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
+        let _ = probe.erts_pid2proc(esdp, pid, |target| {
+            crate::trace::trace_proc(target, event, &[Term::atom(name)]);
+        });
     });
 }
 
@@ -138,7 +133,7 @@ pub(crate) extern "C" fn unregister_1(c_p: *mut ProcessHeader, reg: *mut u64, i:
     };
     let [name] = crate::bif_table::bif_args::<1>(reg);
     let result = match name.as_atom() {
-        Some(name) if erts_unregister_name(process, reg, name) => Ok(Term::atom(atoms::TRUE)),
+        Some(name) if erts_unregister_name(process, name) => Ok(Term::atom(atoms::TRUE)),
         _ => Err(badarg()),
     };
     bif_ret(c_p, i, result)
@@ -146,7 +141,7 @@ pub(crate) extern "C" fn unregister_1(c_p: *mut ProcessHeader, reg: *mut u64, i:
 
 /// `erts_unregister_name(c_p, ..., name)`: whether the name was registered.
 // Port of erts/emulator/beam/register.c (erts_unregister_name), OTP-29.1.1.
-fn erts_unregister_name(process: &mut Process, reg: *mut u64, name: Atom) -> bool {
+fn erts_unregister_name(process: &mut Process, name: Atom) -> bool {
     let rt = process.runtime;
     let mut table = rt.reg.write();
     match table.erase(name) {
@@ -156,7 +151,7 @@ fn erts_unregister_name(process: &mut Process, reg: *mut u64, name: Atom) -> boo
             }
             drop(table);
             if crate::trace::is_traced_fl(process, pid, crate::trace::PROCS) {
-                trace_register(process, reg, pid, "unregister", name);
+                trace_register(process, pid, "unregister", name);
             }
             true
         }

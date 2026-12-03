@@ -33,7 +33,7 @@ impl Task for Collector {
             while let Some(node) = ctx.receive() {
                 let from = node.from();
                 if node.is_message() {
-                    let (message, _) = node.split_message();
+                    let message = node.message_words();
                     let n = message.term.as_small().expect("a small message") as u32;
                     let entry = (
                         ctx.pid(),
@@ -460,7 +460,7 @@ fn worker_blocks_preserve_sender_message_signal_order() {
                     while let Some(node) = ctx.receive() {
                         let sender = node.from();
                         if node.is_message() {
-                            let (message, _) = node.split_message();
+                            let message = node.message_words();
                             let value = message.term.as_small().expect("a small message") as u32;
                             let from = Pid::from_term(sender).expect("a pid sender");
                             output.lock().unwrap().push((from, value));

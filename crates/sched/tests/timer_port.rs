@@ -32,7 +32,7 @@ impl Task for Sink {
             while let Some(event) = ctx.receive() {
                 // A message node holds its term in `m[0]` (`ERL_MESSAGE_TERM`).
                 assert!(event.is_message());
-                let (message, _) = event.split_message();
+                let message = event.message_words();
                 let value = message.term.as_small().expect("a small message") as u64;
                 this.0.lock().unwrap().push(value);
             }

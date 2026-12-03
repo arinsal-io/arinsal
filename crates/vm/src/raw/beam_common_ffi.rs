@@ -244,13 +244,22 @@ pub(crate) fn code_mfa(info: u64) -> Option<(arinsal_term::Atom, arinsal_term::A
     if info == 0 || !info.is_multiple_of(core::mem::align_of::<arinsal_term::ErtsCodeMfa>()) {
         return None;
     }
-    // SAFETY: native code passes only live `ErtsCodeMfa`s: an export MFA kept by its code index,
-    // a static emitter MFA, or `c_p->current` pointing at the active `ErtsCodeInfo.mfa`.
-    let mfa = unsafe { (info as *const arinsal_term::ErtsCodeMfa).read() };
+    let mfa = info as *mut arinsal_term::ErtsCodeMfa;
+    // SAFETY: callers keep the MFA alive. Runnable profiling can sample `p->u.initial` without
+    // MAIN, so read its module word atomically against exit's write to `p->u.terminate`.
+    // The function and arity words are immutable after publication.
+    let (module, function, arity) = unsafe {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        (
+            AtomicU64::from_ptr(&raw mut (*mfa).module).load(Ordering::Relaxed),
+            (*mfa).function,
+            (*mfa).arity,
+        )
+    };
     Some((
-        crate::native_hooks::from_raw(mfa.module).as_atom()?,
-        crate::native_hooks::from_raw(mfa.function).as_atom()?,
-        mfa.arity as u32,
+        crate::native_hooks::from_raw(module).as_atom()?,
+        crate::native_hooks::from_raw(function).as_atom()?,
+        arity as u32,
     ))
 }
 

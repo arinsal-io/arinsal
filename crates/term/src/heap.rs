@@ -2098,13 +2098,15 @@ impl ProcessHeap {
     // Port of erts/emulator/beam/erl_gc.c:2101-2148 (erts_deallocate_young_generation) and
     // erl_process.c:13394-13482 (delete_process), OTP-29.1.1.
     pub fn clear_for_exit(&mut self) {
-        self.clear_for_exit_with_messages(&mut ());
+        crate::raw::clear_for_exit(self);
     }
 
-    /// Release process-owned storage, including the saved messages of the process.
-    // Port of erts/emulator/beam/erl_process.c (delete_process), OTP-29.1.1.
-    pub fn clear_for_exit_with_messages(&mut self, messages: &mut dyn crate::GcMessageQueue) {
-        crate::raw::clear_for_exit_with_messages(self, messages);
+    /// Visit the used heap-fragment areas of the saved messages (`p->msg_frag`) until `visit`
+    /// returns `true`; whether it did.
+    // Port of erts/emulator/beam/beam_bif_load.c (erts_check_copy_literals_gc_need: the
+    // `p->msg_frag` walk), OTP-29.1.1.
+    pub fn for_each_saved_message_fragment(&self, visit: impl FnMut(&[u64]) -> bool) -> bool {
+        crate::message::saved_message_fragments(self.abi.msg_frag, visit)
     }
 
     /// Byte offset of `c_p->mbuf` in the heap, which starts `c_p`.

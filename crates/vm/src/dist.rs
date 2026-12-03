@@ -241,7 +241,6 @@ fn create_channel(
             } else {
                 let Some(res) = crate::process::erts_proc_sig_send_rpc_request(
                     process,
-                    ctx,
                     ctrlr,
                     true,
                     setup_connection_distctrl,
@@ -3142,7 +3141,6 @@ impl CtlHeap {
 // seq_trace_output SEQ_TRACE_SEND, can_send_seqtrace_token), OTP-29.1.1.
 fn dsig_send_msg_token(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
     dflags: u64,
     full_remote: Term,
     message: Term,
@@ -3150,8 +3148,7 @@ fn dsig_send_msg_token(
     if !crate::seq_trace::has_token(process) {
         return None;
     }
-    let sender = ctx.pid();
-    let token = crate::seq_trace::on_send(process, Some(ctx), sender, full_remote, message);
+    let token = crate::seq_trace::on_send(process, full_remote, message);
     crate::seq_trace::dist_token_for(token, dflags & node_tables::DFLAG_BIG_SEQTRACE_LABELS != 0)
 }
 
@@ -3170,7 +3167,7 @@ pub(crate) fn erts_dsig_send_msg(
     suspend: bool,
     prio: bool,
 ) -> Result<DistSendResult, VmError> {
-    let token = dsig_send_msg_token(process, ctx, dflags, full_to, message);
+    let token = dsig_send_msg_token(process, dflags, full_to, message);
     let mut ctl = CtlHeap::new();
     let control = dsig_send_msg_ctl(
         &mut ctl,

@@ -1,13 +1,16 @@
 //! `net_kernel:start/stop/start` returns the node to `nonode@nohost` as erts does
 //! (dist.c setnode_2, set_node_not_alive). The same script runs on `erl` and on Arinsal and the
 //! outputs must be equal.
+use similar_asserts::assert_eq;
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn otp_root() -> std::ffi::OsString {
     std::env::var_os("ARINSAL_OTP_ROOT").unwrap_or_else(|| {
-        let output = Command::new("erl")
+        let output = Command::new("timeout")
             .args([
+                "30",
+                "erl",
                 "-noshell",
                 "-eval",
                 "io:format(\"~s\",[code:root_dir()]),halt().",
@@ -32,9 +35,16 @@ fn run(binary: &std::path::Path, expression: &str) -> String {
             expression,
         ])
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
         .output()
         .expect("run node");
+    assert!(
+        output.status.success(),
+        "{} exited {}\n{}\n{}",
+        binary.display(),
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
@@ -75,9 +85,8 @@ fn script(tag: &str) -> String {
 
 #[test]
 fn net_kernel_start_stop_start_matches_erl() {
-    let erl = Command::new("erl")
-        .arg("-noshell")
-        .args(["-eval", "halt()."])
+    let erl = Command::new("timeout")
+        .args(["30", "erl", "-noshell", "-eval", "halt()."])
         .status();
     if erl.is_err() {
         eprintln!("skipped: erl is not on PATH");
@@ -96,6 +105,31 @@ fn net_kernel_start_stop_start_matches_erl() {
         normalize(&expected),
         "arinsal: {actual}"
     );
+}
+
+#[test]
+fn setnode_creation_skips_live_incarnations() {
+    for (start, live, unused, chosen) in [(3, "[4,5]", 6, 6), (u32::MAX, "[4294967295,4]", 5, 5)] {
+        // Keep two external pids alive across setnode/2. GC releases the third one, leaving
+        // its entry pending deletion. The registered process satisfies setnode/2 without
+        // opening a listening socket.
+        let expression = format!(
+            "N=pid_creation_test@localhost, A=atom_to_binary(N,utf8), \
+             Pid=fun(C) -> binary_to_term(<<131,88,119,(byte_size(A)),A/binary,47:32,0:32,C:32>>) end, \
+             Drop=fun() -> is_pid(Pid({unused})) end, true=Drop(), true=erlang:garbage_collect(), \
+             Live=[Pid(C) || C <- {live}], \
+             K=spawn(fun() -> receive stop -> ok end end), true=register(net_kernel,K), \
+             true=erlang:setnode(N,{start}), \
+             io:format(\"creation=~p~n\",[{{erlang:system_info(creation),[node(P)=:=N || P <- Live]}}]), \
+             halt()."
+        );
+        let expected = run(std::path::Path::new("erl"), &expression);
+        assert_eq!(
+            expected.trim(),
+            format!("creation={{{chosen},[true,true]}}")
+        );
+        assert_eq!(run(&arinsal_binary(), &expression), expected);
+    }
 }
 
 fn normalize(text: &str) -> String {

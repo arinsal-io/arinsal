@@ -38,6 +38,10 @@ pub(crate) fn clear_seq_trace_token(node: MessageNodePtr) {
         message.token = Term::NIL;
         return;
     }
+    if arinsal_term::message::sigtag::is_gen_exit(MessageNode::tag_of(node)) {
+        MessageNode::gen_exit_fragment_of(node).clear_exit_signal_token(MessageNode::tag_of(node));
+        return;
+    }
     let Some(event) = MessageNode::value_mut_of(node) else {
         MessageNode::clear_altact_seq_token_of(node);
         return;
@@ -52,6 +56,23 @@ pub(crate) fn clear_seq_trace_token(node: MessageNodePtr) {
     };
     // ERTS_CLEAR_SEQ_TOKEN: the token words stay in the message's data.
     message.token = Term::NIL;
+}
+
+/// `data.attached = ERTS_MSG_COMBINED_HFRAG`, `ERL_MESSAGE_TERM(sig) = msg` and
+/// `ERL_MESSAGE_TOKEN(sig)` of a GEN_EXIT signal of `tag` converted into a message: the token
+/// of its `ErtsSeqTokenExitSignalData`, `NIL` without one.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_exit_signal,
+// convert_prepared_sig_to_msg_attached), OTP-29.1.1.
+pub(super) fn gen_exit_message_words(
+    signal: MessageNodePtr,
+    tag: usize,
+    msg: Term,
+) -> MessageWords {
+    MessageWords {
+        data: Some(MessageData::combined()),
+        term: msg,
+        token: MessageNode::gen_exit_fragment_of(signal).exit_signal_token(tag),
+    }
 }
 
 impl Process {
@@ -253,15 +274,7 @@ impl Process {
             let from = node.from();
             let (field, term, cnt) = self.insert_prio_message(node);
             if traced {
-                let probe = *self
-                    .signal_probe()
-                    .expect("a running process has a signal queue");
-                arinsal_sched::erts_get_scheduler_data(|esdp| {
-                    esdp.with_c_p(&probe, &mut *self, |c_p, ctx| {
-                        crate::trace::receive_event(None, c_p, ctx, term, from);
-                    })
-                })
-                .expect("receive tracing runs on a scheduler");
+                crate::trace::trace_receive(self, from, term);
             }
             crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                 &mut self.psd,
@@ -292,15 +305,15 @@ impl Process {
         &mut self,
         next: SaveField,
         signal: MessageNodePtr,
+        words: MessageWords,
         priority: bool,
         traced: bool,
     ) -> (SaveField, i32) {
         if priority {
-            let node = prepared_into_message(self.sig_cont_mut().remove_nm_sig(signal, None));
+            let mut node = self.sig_cont_mut().remove_nm_sig(signal, None);
+            node.convert_to_message(words);
             self.convert_prepared_signal(next, node, true, traced)
         } else {
-            let event = MessageNode::value_mut_of(signal).expect("prepared exit signal");
-            let words = prepared_mut(event).take_prepared_words();
             self.sig_cont_mut()
                 .convert_prepared_sig_to_msg(signal, words, traced);
             if !traced {
@@ -318,11 +331,7 @@ impl Process {
     /// Trace the ordinary messages up to the next non-message signal. `true` means this
     /// batch exhausted the receive tracing budget.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:8634 (handle_msg_tracing), OTP-29.1.1.
-    fn handle_msg_tracing(
-        &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
-        cursor: &mut SaveField,
-    ) -> bool {
+    fn handle_msg_tracing(&mut self, cursor: &mut SaveField) -> bool {
         if self.sig_cont_mut().handled_marker_at(*cursor) {
             *cursor = self.inbox.entries.next_of(*cursor).expect("queued marker");
         }
@@ -337,15 +346,18 @@ impl Process {
             self.sig_cont_mut().change_mlenoffs(-1);
             let runtime = self.runtime;
             let from = self.inbox.entries.from_at(*cursor);
-            let term = self.inbox.entries.with_message_at(*cursor, |message, _| {
-                if message.is_external() {
-                    cnt += 50;
-                    if !super::message::erts_proc_sig_decode_dist(Some(runtime), message, false) {
-                        return None;
-                    }
-                }
-                Some((message.term, from))
-            });
+            let msgp = self
+                .inbox
+                .entries
+                .node_at(*cursor)
+                .expect("the private-queue cursor names a message");
+            let decoded = if MessageNode::message_words_of(msgp).is_external() {
+                cnt += 50;
+                super::message::erts_proc_sig_decode_dist(Some(runtime), msgp, false)
+            } else {
+                true
+            };
+            let term = decoded.then(|| (MessageNode::message_words_of(msgp).term, from));
             if let Some((term, from)) = term {
                 self.sig_cont_mut().account_traced_message();
                 crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
@@ -354,7 +366,7 @@ impl Process {
                     self.runtime,
                     self.heap.abi.self_pid,
                 );
-                crate::trace::receive_event(None, self, ctx, term, from);
+                crate::trace::trace_receive(self, from, term);
                 *cursor = self.inbox.entries.next_of(*cursor).expect("queued message");
                 cnt += 1;
             } else {
@@ -409,15 +421,7 @@ impl Process {
                     drop(duplicate);
                 } else if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::PROCS)
                 {
-                    crate::trace::emit(
-                        None,
-                        self,
-                        ctx,
-                        ctx.pid(),
-                        crate::trace::PROCS,
-                        "getting_linked",
-                        &[id],
-                    );
+                    crate::trace::trace_proc(ctx.tracee(), "getting_linked", &[id]);
                 }
                 0
             }
@@ -654,15 +658,7 @@ impl Process {
                     }
                     if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::PROCS) {
                         // linking(c_p, result)
-                        crate::trace::emit(
-                            None,
-                            self,
-                            ctx,
-                            ctx.pid(),
-                            crate::trace::PROCS,
-                            "link",
-                            &[data.result()],
-                        );
+                        crate::trace::trace_proc(ctx.tracee(), "link", &[data.result()]);
                     }
                 }
             }
@@ -800,9 +796,7 @@ impl Process {
         use arinsal_term::message::sigtag;
         let op = sigtag::op(tag);
         let extra = sigtag::xtra(tag);
-        let data = self.inbox.entries.with_signal_at(next, |_, fragment| {
-            super::message::exit_signal_data(fragment.as_ref())
-        });
+        let data = super::message::exit_signal_data(&MessageNode::gen_exit_fragment_of(signal));
         let from = data.from;
         let mut prio = false;
         let mut prio_link_removed = false;
@@ -858,18 +852,14 @@ impl Process {
         let mut message = data.message;
         if !ignore && reason.is_non_value() {
             // This GEN_EXIT was received from another node, decode the exit reason.
-            let runtime = self.runtime;
-            let decoded = self.inbox.entries.with_signal_at(next, |_, fragment| {
-                super::message::erts_proc_sig_decode_dist_exit(
-                    Some(runtime),
-                    op,
-                    fragment.expect("GEN_EXIT has a fragment"),
-                )
-            });
+            let decoded = super::message::erts_proc_sig_decode_dist_exit(
+                Some(self.runtime),
+                tag,
+                MessageNode::gen_exit_fragment_of(signal),
+            );
             if decoded {
-                let data = self.inbox.entries.with_signal_at(next, |_, fragment| {
-                    super::message::exit_signal_data(fragment.as_ref())
-                });
+                let data =
+                    super::message::exit_signal_data(&MessageNode::gen_exit_fragment_of(signal));
                 (reason, message) = (data.reason, data.message);
             } else {
                 // Bad distribution message; remove it from queue...
@@ -883,10 +873,9 @@ impl Process {
         let mut converted = false;
         if !ignore {
             if (op != sigtag::OP_EXIT || reason != kill) && self.trap_exit() {
-                self.inbox.entries.with_signal_at(next, |event, _| {
-                    prepared_mut(event).term = message;
-                });
-                let (_, cost) = self.convert_prepared_exit_signal(next, signal, prio, traced);
+                let words = gen_exit_message_words(signal, tag, message);
+                let (_, cost) =
+                    self.convert_prepared_exit_signal(next, signal, words, prio, traced);
                 cnt += cost;
                 converted = true;
             } else if reason == Term::atom(arinsal_term::atoms::NORMAL) && !data.normal_kills() {
@@ -902,17 +891,18 @@ impl Process {
         }
 
         if ignore || exit {
-            let mut node = self.sig_cont_mut().remove_nm_sig(signal, None);
             if exit {
                 // `data.attached = ERTS_MSG_COMBINED_HFRAG`, `ERL_MESSAGE_TERM(sig) =
                 // xsigd->message`, erts_save_message_in_proc.
-                prepared_mut(&mut node).term = message;
-                self.erts_save_message_in_proc(prepared_into_message(node));
+                let words = gen_exit_message_words(signal, tag, message);
+                let mut node = self.sig_cont_mut().remove_nm_sig(signal, None);
+                node.convert_to_message(words);
+                self.erts_save_message_in_proc(node);
                 self.erts_set_self_exiting(ctx, reason);
                 cnt += 1;
             } else {
                 // destroy
-                drop(node);
+                drop(self.sig_cont_mut().remove_nm_sig(signal, None));
                 cnt += 1;
             }
         }
@@ -945,30 +935,14 @@ impl Process {
         linker: Term,
     ) {
         if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::PROCS) {
-            crate::trace::emit(
-                None,
-                self,
-                ctx,
-                ctx.pid(),
-                crate::trace::PROCS,
-                "getting_linked",
-                &[linker],
-            );
+            crate::trace::trace_proc(ctx.tracee(), "getting_linked", &[linker]);
         }
     }
 
     /// Port of erts/emulator/beam/erl_proc_sig_queue.c (getting_unlinked), OTP-29.1.1.
     fn trace_getting_unlinked(&mut self, ctx: &mut RunCtx<'_, crate::Process>, unlinker: Term) {
         if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::PROCS) {
-            crate::trace::emit(
-                None,
-                self,
-                ctx,
-                ctx.pid(),
-                crate::trace::PROCS,
-                "getting_unlinked",
-                &[unlinker],
-            );
+            crate::trace::trace_proc(ctx.tracee(), "getting_unlinked", &[unlinker]);
         }
     }
 }
@@ -995,6 +969,8 @@ pub(crate) enum RpcArg {
     ProcessFlag3(crate::natives::proc::ProcessFlag3Args),
     /// The `ErtsProcSysTask` of `sched_sig_sys_task` (erl_process.c) and its `st->prio`.
     SysTask(Box<crate::signals::Pending>, arinsal_sched::Priority),
+    /// `ErtsTraceInfoProcReq` of `trace_info_tracee` (erl_bif_trace.c).
+    TraceInfo(crate::natives::erl_bif_trace::ErtsTraceInfoProcReq),
 }
 
 /// The `func` and `arg` of an `ErtsProcSigRPC`, carried by [`arinsal_sched::RpcRequest::call`].
@@ -1010,13 +986,12 @@ pub(crate) struct ProcSigRpc {
 // erts_proc_sig_send_rpc_request_prio with prio -1), OTP-29.1.1.
 pub(crate) fn erts_proc_sig_send_rpc_request(
     c_p: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
     to: Pid,
     reply: bool,
     func: RpcFunc,
     arg: Option<RpcArg>,
 ) -> Result<Option<Term>, VmError> {
-    erts_proc_sig_send_rpc_request_prio(c_p, ctx, to, reply, func, arg, None)
+    erts_proc_sig_send_rpc_request_prio(c_p, to, reply, func, arg, None)
 }
 
 /// [`erts_proc_sig_send_rpc_request`] elevating the target's signal handling to `prio` (`None`:
@@ -1025,7 +1000,6 @@ pub(crate) fn erts_proc_sig_send_rpc_request(
 // OTP-29.1.1.
 pub(crate) fn erts_proc_sig_send_rpc_request_prio(
     c_p: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
     to: Pid,
     reply: bool,
     func: RpcFunc,
@@ -1044,17 +1018,20 @@ pub(crate) fn erts_proc_sig_send_rpc_request_prio(
         func,
         arg: Mutex::new(arg),
     }));
+    let from = c_p.self_pid().expect("RPC sender is the current process");
     let signal = arinsal_sched::Signal::Rpc(Box::new(arinsal_sched::RpcRequest {
-        requester: ctx.pid(),
+        requester: from,
         id,
         call,
     }));
-    match ctx.signal(to, signal) {
-        Ok(()) => {
-            // maybe_elevate_sig_handling_prio(c_p, -1, to)
-            crate::signals::elevate_for_signal_request(c_p, ctx, to, prio);
-            Ok(Some(res))
-        }
+    let sent = arinsal_sched::erts_proc_sched_data_ref(c_p, |esdp| {
+        arinsal_sched::erts_proc_sig_send_signal(esdp, from, to, signal).inspect(|_| {
+            crate::signals::maybe_elevate_sig_handling_prio(c_p, esdp, to, prio);
+        })
+    })
+    .expect("RPC sender has scheduler data");
+    match sent {
+        Ok(()) => Ok(Some(res)),
         Err(error) if error.error() == arinsal_sched::Error::NoProcess => {
             if reply {
                 c_p.msgq_set_save_first();

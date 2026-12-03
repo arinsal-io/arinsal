@@ -238,10 +238,6 @@ enum RlaBlockState {
     Waiting,
 }
 
-/// The scheduler and block index returned by `erts_block_release_literal_area`.
-#[derive(Debug)]
-pub struct RlaBlock(u32);
-
 const RLA_BLOCK_MAGIC: u32 = 0xfed0_0000;
 const RLA_BLOCK_MAGIC_MASK: u32 = 0xfff0_0000;
 
@@ -662,23 +658,23 @@ impl Store {
 
     /// Block the release of literal areas until [`Store::unblock_release`].
     // Port of erts/emulator/beam/beam_bif_load.c (erts_block_release_literal_area), OTP-29.1.1.
-    pub fn block_release(&self, sched_ix: usize) -> RlaBlock {
+    pub fn block_release(&self, sched_ix: usize) -> u32 {
         debug_assert!(sched_ix < self.block_counters.len());
         debug_assert!(sched_ix <= u16::MAX as usize);
         let block_ix = self.block_ix.load(Ordering::Relaxed);
         debug_assert!(block_ix < 2);
         let counter = &self.block_counters[sched_ix].counter[block_ix];
         counter.fetch_add(1, Ordering::Relaxed);
-        RlaBlock(RLA_BLOCK_MAGIC | ((block_ix as u32) << 16) | sched_ix as u32)
+        RLA_BLOCK_MAGIC | ((block_ix as u32) << 16) | sched_ix as u32
     }
 
     /// Undo [`Store::block_release`]; `true` when the counter reached zero and the collector
     /// must be woken with `copy_literals`.
     // Port of erts/emulator/beam/beam_bif_load.c (erts_unblock_release_literal_area), OTP-29.1.1.
-    pub fn unblock_release(&self, block: RlaBlock) -> bool {
-        debug_assert_eq!(block.0 & RLA_BLOCK_MAGIC_MASK, RLA_BLOCK_MAGIC);
-        let block_ix = ((block.0 >> 16) & 0xf) as usize;
-        let sched_ix = (block.0 & 0xffff) as usize;
+    pub fn unblock_release(&self, block: u32) -> bool {
+        debug_assert_eq!(block & RLA_BLOCK_MAGIC_MASK, RLA_BLOCK_MAGIC);
+        let block_ix = ((block >> 16) & 0xf) as usize;
+        let sched_ix = (block & 0xffff) as usize;
         debug_assert!(block_ix < 2);
         let counter = &self.block_counters[sched_ix].counter[block_ix];
         let previous = counter.fetch_sub(1, Ordering::Release);

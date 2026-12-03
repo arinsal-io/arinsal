@@ -1,11 +1,137 @@
 //! Port of erts/emulator/beam/erl_nif.c (enif_send, erts_flush_trace_messages), OTP-29.1.1.
 
+use super::{ErtsTracee, ErtsTracerRef, F_SENSITIVE};
 use crate::sig_queue::{InqField, NodePtr, SignalQueue};
-use crate::{Event, Pid, Process, SignalMessage, Task};
+use crate::{ErtsTracerRefs, Event, Pid, Process, SignalMessage, Task};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_term::message::OwnedSignal;
 use std::cell::{Cell, UnsafeCell};
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+// SAFETY: the tracee owns its whole list and transfer moves that ownership.
+unsafe impl<Tr: Send, S: Send> Send for ErtsTracee<Tr, S> {}
+// SAFETY: shared access can only read nodes or mark their atomic flags.
+unsafe impl<Tr: Sync, S: Sync> Sync for ErtsTracee<Tr, S> {}
+
+impl<Tr, S> ErtsTracee<Tr, S> {
+    /// Whether `first_ref` is NULL.
+    pub fn is_empty(&self) -> bool {
+        self.first_ref.is_none()
+    }
+
+    /// Walk the live tracer references with the tracee locked.
+    pub fn iter(&self) -> impl Iterator<Item = &ErtsTracerRef<Tr, S>> {
+        // SAFETY: the list owns all nodes until this borrow ends.
+        let reference = |pointer: NonNull<ErtsTracerRef<Tr, S>>| unsafe { pointer.as_ref() };
+        std::iter::successors(self.first_ref.map(reference), move |r| {
+            r.next.map(reference)
+        })
+    }
+
+    /// Find a tracer reference while holding all locks needed for a write.
+    pub fn find_mut(
+        &mut self,
+        mut matches: impl FnMut(&ErtsTracerRef<Tr, S>) -> bool,
+    ) -> Option<&mut ErtsTracerRef<Tr, S>> {
+        let mut next = self.first_ref;
+        while let Some(mut pointer) = next {
+            // SAFETY: the caller holds exclusive access to this list and all its nodes.
+            let reference = unsafe { pointer.as_mut() };
+            if matches(reference) {
+                return Some(reference);
+            }
+            next = reference.next;
+        }
+        None
+    }
+
+    /// Allocate a tracer reference and link it at the head.
+    // Port of erts/emulator/beam/erl_trace.c:3673 (new_tracer_ref), OTP-29.1.1.
+    pub fn insert(&mut self, session: S, flags: u64, tracer: Tr) {
+        let reference = Box::new(ErtsTracerRef {
+            next: self.first_ref,
+            session,
+            flags: AtomicU32::new(flags.try_into().expect("32-bit trace flags")),
+            tracer,
+        });
+        self.first_ref = Some(NonNull::from(Box::leak(reference)));
+    }
+
+    /// Unlink and free refs that no longer belong to the tracee.
+    // Port of erts/emulator/beam/erl_trace.c:3746 (delete_unalive_trace_refs), OTP-29.1.1.
+    pub fn retain(&mut self, mut keep: impl FnMut(&ErtsTracerRef<Tr, S>) -> bool) {
+        let mut link = &mut self.first_ref;
+        while let Some(mut pointer) = *link {
+            // SAFETY: exclusive list access keeps every linked node live and writable.
+            let node = unsafe { pointer.as_mut() };
+            if keep(node) {
+                link = &mut node.next;
+            } else {
+                *link = node.next;
+                // SAFETY: the node was allocated by insert and is now unlinked.
+                drop(unsafe { Box::from_raw(pointer.as_ptr()) });
+            }
+        }
+    }
+
+    /// Free all tracer refs (`delete_all_trace_refs`).
+    pub fn clear(&mut self) {
+        self.retain(|_| false);
+    }
+}
+
+impl<T: Task> Process<T> {
+    // Port of erts/emulator/beam/erl_trace.c:3792 (erts_sum_all_trace_flags), OTP-29.1.1.
+    pub(crate) fn publish_trace_flags(&self) {
+        // SAFETY: the tracee's MAIN and minor locks keep all refs stable for this read.
+        let flags = unsafe {
+            self.tracee.read(|refs| {
+                refs.iter()
+                    .fold(0, |all, reference| all | reference.flags() as u32)
+            })
+        };
+        let sensitive = self.erts_trace_flags() & F_SENSITIVE;
+        self.trace_flags.store(
+            if sensitive == 0 { flags } else { sensitive },
+            Ordering::Release,
+        );
+    }
+
+    /// Walk the refs under MAIN, saving `ref->next` before an enabled callback can remove `ref`.
+    ///
+    /// # Safety
+    /// The caller must hold MAIN throughout. The callback may mark flags but must not unlink refs.
+    // Port of erts/emulator/beam/erl_trace.c (is_tracer_ref_enabled, delete_tracer_ref),
+    // OTP-29.1.1.
+    pub unsafe fn erts_for_each_tracer_ref(
+        &self,
+        mut remove: impl FnMut(
+            &super::ErtsTracerRef<
+                <T::Message as SignalMessage>::Tracer,
+                <T::Message as SignalMessage>::TraceSession,
+            >,
+        ) -> bool,
+    ) {
+        #[cfg(debug_assertions)]
+        assert!(self.cell.is_owned());
+        // SAFETY: MAIN excludes all structural writers while the callback runs.
+        let mut next = unsafe {
+            self.tracee
+                .read(|refs: &ErtsTracerRefs<T::Message>| refs.first_ref)
+        };
+        while let Some(pointer) = next {
+            // SAFETY: MAIN keeps this node live until we unlink it below.
+            let node = unsafe { pointer.as_ref() };
+            next = node.next;
+            if remove(node) {
+                self.change_own_tracee(F_SENSITIVE, |refs| {
+                    refs.retain(|candidate| NonNull::from(candidate) != pointer);
+                });
+            }
+        }
+    }
+}
 
 // Port of erts/emulator/beam/erl_process.h (ErlTraceMessageQueue), OTP-29.1.1.
 pub(super) struct ErlTraceMessageQueue<M: SignalMessage> {

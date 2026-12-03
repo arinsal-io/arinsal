@@ -3,7 +3,7 @@
 //!
 //! Port of erts/emulator/beam/erl_node_tables.c (`erts_node_table`, `erts_node_table_rwmtx`,
 //! `node_table_hash`, `node_table_cmp`, `node_table_alloc`, `node_table_free`,
-//! `erts_find_or_insert_node`, `try_delete_node`, `erts_schedule_delete_node`,
+//! `erts_find_node`, `erts_find_or_insert_node`, `try_delete_node`, `erts_schedule_delete_node`,
 //! `erts_this_node`, `erts_set_this_node`, the node part of `erts_init_node_tables`) and
 //! erl_node_tables.h (`ErlNode`, `erts_init_node_entry`, `erts_ref_node_entry`,
 //! `erts_deref_node_entry`, `erts_node_refc`), OTP-29.1.1.
@@ -175,6 +175,16 @@ fn write_table() -> std::sync::RwLockWriteGuard<'static, Hash> {
     node_table()
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Reference count of the existing entry for `(sysname, creation)`, without taking a node
+/// reference. `setnode/2` may reuse a creation whose entry is pending deletion.
+// Port of erts/emulator/beam/erl_node_tables.c (erts_find_node) and erl_node_tables.h
+// (erts_node_refc), OTP-29.1.1.
+pub fn find_node_refc(sysname: Atom, creation: u32) -> Option<isize> {
+    read_table()
+        .get(&NodeTableFunctions, &(sysname, creation))
+        .map(ErlNode::refc)
 }
 
 /// One counted reference on a node table entry (`ErlNode *` plus one `erts_ref_node_entry`).

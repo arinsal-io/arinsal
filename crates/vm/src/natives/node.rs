@@ -51,11 +51,8 @@ fn setnode(
     creation_term: Term,
 ) -> Result<Term, VmError> {
     // Port of erts/emulator/beam/dist.c:4978 (setnode_2), OTP-29.1.1.
-    let OwnedTerm::Atom(name) = &owned(name_term)? else {
-        return Err(badarg());
-    };
     let creation_value = owned(creation_term)?;
-    let creation = match &creation_value {
+    let mut creation = match &creation_value {
         OwnedTerm::Int(value) if (0..=u32::MAX as i64).contains(value) => *value as u32,
         OwnedTerm::BigInt(value) => value
             .to_u64()
@@ -63,6 +60,8 @@ fn setnode(
             .ok_or_else(badarg)?,
         _ => return Err(badarg()),
     };
+    let sysname = name_term.as_atom().ok_or_else(badarg)?;
+    let name = global_atoms().text(sysname).ok_or_else(badarg)?;
     if name == "nonode@nohost" || node_tables::is_alive() || !node_tables::is_node_name(name) {
         return Err(badarg());
     }
@@ -98,9 +97,17 @@ fn setnode(
             {
                 return false;
             }
-            // Port of dist.c:5030-5037: a creation below 4 is raised to 4.
+            // Port of dist.c:5024-5035 (setnode_2): avoid reusing a creation while external
+            // identifiers for that incarnation still exist.
+            loop {
+                creation = creation.max(4);
+                match arinsal_term::find_node_refc(sysname, creation) {
+                    None | Some(0) => break,
+                    Some(_) => creation = creation.wrapping_add(1),
+                }
+            }
             node_tables::inc_no_nodes();
-            node_tables::set_this_node(name.clone(), creation.max(4));
+            node_tables::set_this_node(name.to_owned(), creation);
             node_tables::set_alive(true);
             events =
                 node_tables::NodeTables::nodes_monitor_events("nodeup", name, u32::MAX, true, None);

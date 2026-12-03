@@ -102,13 +102,6 @@ pub(crate) fn switched_out_live(process: &Process) -> usize {
 
 // g_proc_sched. `erlang:apply/3` is the continuation erts installs after
 // `erts_hibernate` and the body of `erts_internal:spawn_init/1`.
-/// Process-table slot of a local pid; `erlang:processes/0` lists pids in slot order.
-///
-/// Port of erts/emulator/beam/erl_node_container_utils.h:128 (internal_pid_index), OTP-29.1.1.
-pub(crate) fn pid_table_index(pid: Pid) -> u32 {
-    arinsal_term::ptab::process_table_layout().pixdata2pix(pid.pixdata())
-}
-
 impl Process {
     /// `p->i = beam_run_process; p->arity = 3`: the process starts like any switched-out one,
     /// resuming at its code address with three live registers.

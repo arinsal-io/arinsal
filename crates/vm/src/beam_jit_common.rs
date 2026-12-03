@@ -352,18 +352,12 @@ pub extern "C" fn beam_jit_timeout(header: *mut ProcessHeader) {
         if crate::trace::saves_calls(&process.psd) {
             crate::trace::save_call(process, crate::trace::SavedCall::Timeout);
         }
-        // `if (IS_TRACED_FL(c_p, F_TRACE_RECEIVE)) trace_receive(c_p, am_clock_service,
-        // am_undefined, am_timeout)`: the event is sent here, on the scheduler running the
-        // process (`erts_proc_sched_data(c_p)`), not at schedule-out.
+        // `trace_receive(c_p, am_clock_service, am_timeout)` reports the timeout here.
         if crate::trace::is_self_traced_fl(process, crate::trace::RECEIVE) {
-            arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-                arinsal_sched::RunCtx::with_current(esdp, |ctx| {
-                    crate::trace::timeout_event(Some(&mut crate::Vm {}), process, ctx);
-                })
-            })
-            .flatten()
-            .expect(
-                "native code runs inside an executor slice, which publishes its scheduler data",
+            crate::trace::trace_receive(
+                process,
+                Term::atom(arinsal_term::atoms::CLOCK_SERVICE),
+                Term::atom(arinsal_term::atoms::TIMEOUT),
             );
         }
     }
@@ -589,9 +583,10 @@ pub extern "C" fn beam_jit_decode_dist(
         "loop_rec decodes the message at the save pointer"
     );
     let runtime = process.runtime;
-    let decoded = process.inbox.entries.peek_mut().is_some_and(|message| {
-        crate::process::erts_proc_sig_decode_dist(Some(runtime), message, false)
-    });
+    let decoded =
+        process.inbox.entries.peek_node().is_some_and(|msgp| {
+            crate::process::erts_proc_sig_decode_dist(Some(runtime), msgp, false)
+        });
     if !decoded {
         // A corrupt distribution message that we weren't able to decode; remove it...
         // (erts_msgq_unlink_msg, then erts_cleanup_messages).

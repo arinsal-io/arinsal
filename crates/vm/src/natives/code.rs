@@ -860,8 +860,7 @@ fn staging_epilogue(
     if blocking {
         staging.end().commit();
         for module in modules {
-            let name = global_atoms().text(module).expect("prepared module atom");
-            apply_on_load_patterns(process, name);
+            crate::natives::erl_bif_trace::set_on_load_trace_pattern(process, module);
         }
         crate::code_ix::erts_blocking_code_barrier();
         return Ok(res);
@@ -871,28 +870,6 @@ fn staging_epilogue(
     schedule_commit_code_ix(process);
     crate::suspend::suspend_self(process);
     Err(erts_bif_yield_return(process, res))
-}
-
-/// Apply every session's `trace_pattern(on_load, ...)` to a freshly loaded module.
-// Port of erts/emulator/beam/beam_bif_load.c:944-975 (set_on_load_trace_pattern), OTP-29.1.1.
-pub(crate) fn apply_on_load_patterns(process: &Process, name: &str) {
-    let patterns = crate::trace_bp::on_load_patterns_of(process);
-    if patterns.is_empty() {
-        return;
-    }
-    let functions = crate::natives::proc::bp_functions(name, "_", None);
-    for (session, on_load) in patterns {
-        crate::trace_bp::set_trace_pattern(
-            process,
-            session,
-            &functions,
-            on_load.match_spec,
-            on_load.meta_match_spec,
-            crate::trace_bp::BreakOp::Set,
-            on_load.flags,
-            &on_load.meta_tracer,
-        );
-    }
 }
 
 /// Port of erts/emulator/beam/beam_bif_load.c:593-613 (`erts_check_process_code`):
