@@ -446,7 +446,6 @@ impl<T: Task> BifTimerNode<T> {
 #[cfg(test)]
 pub(crate) mod port_timer_receiver_tests {
     use super::PortTimerReceiver;
-    use crate::{PortExecution, PortRunQueue, RunPort};
     use arinsal_drv::{
         Driver, DriverPort, ExitReason, InitAck, NativeDriver, PortHost, PortOwner, PortRef,
         VecPart, WeakPortRef,
@@ -459,16 +458,6 @@ pub(crate) mod port_timer_receiver_tests {
     };
 
     pub(crate) struct TestPort(DriverPort);
-
-    impl RunPort for TestPort {
-        fn run_queue(&self) -> &PortRunQueue {
-            self.0.run_queue()
-        }
-
-        fn execute(&self, scheduler_id: usize) -> PortExecution {
-            self.0.execute(scheduler_id)
-        }
-    }
 
     impl PortOwner for TestPort {
         fn driver_port(&self) -> &DriverPort {
@@ -531,8 +520,12 @@ pub(crate) mod port_timer_receiver_tests {
             self.wheel_handle.store(timer, Ordering::Relaxed);
         }
 
-        fn enqueue_port(&self, port: PortRef) {
-            self.runnable.send(port).unwrap();
+        fn enqueue_port(&self, port: &DriverPort) {
+            self.runnable.send(port.arc()).unwrap();
+        }
+
+        fn release_port(&self, _: &DriverPort) {
+            unreachable!()
         }
 
         fn dist_command(&self, _: &DriverPort, _: i32) -> i32 {

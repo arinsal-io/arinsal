@@ -1707,7 +1707,8 @@ mod tests {
         let queued_port = run_queue.try_recv().unwrap();
         similar_asserts::assert_eq!(queued_port.id(), timeout_id);
         similar_asserts::assert_eq!(expired_owner.strong_count(), 1);
-        assert!(!queued_port.into_run().execute(1).active);
+        assert!(!queued_port.execute(1).active);
+        drop(queued_port);
         similar_asserts::assert_eq!(callbacks.try_recv().unwrap(), timeout_id);
         assert!(expired_owner.upgrade().is_none());
         similar_asserts::assert_eq!(thread_progress(), 1);

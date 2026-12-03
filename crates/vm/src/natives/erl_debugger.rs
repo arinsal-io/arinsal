@@ -1,6 +1,7 @@
 //! OTP debugger BIFs and debugger event delivery.
 
-use crate::code_ix::{ErtsCodeBarrier, code_tables, erts_active_code_ix};
+use crate::code_ix::{ErtsCodeBarrier, erts_active_code_ix};
+use crate::module::ModuleInstance;
 use crate::process::Runtime;
 use crate::{Process, VmError};
 use arinsal_etf::OwnedTerm as O;
@@ -375,7 +376,7 @@ fn whereis(process: &Process) -> Result<Term, VmError> {
 struct FinishLineBpInner {
     pid: Option<Pid>,
     runtime: Option<&'static Runtime>,
-    module_id: usize,
+    instance: Option<&'static ModuleInstance>,
     line: u32,
     enable: bool,
     stage: u32,
@@ -391,7 +392,7 @@ static FINISH_LINE_BP: FinishLineBp = FinishLineBp {
     inner: Mutex::new(FinishLineBpInner {
         pid: None,
         runtime: None,
-        module_id: 0,
+        instance: None,
         line: 0,
         enable: false,
         stage: 0,
@@ -455,12 +456,13 @@ fn line_breakpoint_finisher(_ignored: *mut ()) {
     let mut inner = lock_line_bp();
     if inner.stage == 0 {
         inner.stage = 1;
-        crate::beamasm_integration::patch_native_line_breakpoint(
-            inner.runtime,
-            inner.module_id,
-            inner.line,
-            inner.enable,
-        );
+        inner
+            .instance
+            .take()
+            .expect("pending line breakpoint module")
+            .code()
+            .native()
+            .set_line_breakpoint(inner.line, inner.enable);
         let runtime = inner.runtime;
         drop(inner);
         if let Some(runtime) = runtime {
@@ -574,20 +576,17 @@ fn breakpoint(
         ));
     }
     let release_on_error = || crate::code_ix::release_code_mod_permission(runtime);
-    let Some(&id) = code_tables(erts_active_code_ix()).loaded.get(&module) else {
+    let Some(instance) = crate::module::erts_get_module(&module, erts_active_code_ix())
+        .and_then(crate::module::Module::curr)
+    else {
         release_on_error();
         return result_error(
             process,
             O::Tuple(vec![O::Atom("badkey".into()), O::Atom(module)]),
         );
     };
-    let Some(code) = code_tables(erts_active_code_ix()).modules.get(id) else {
-        release_on_error();
-        return result_error(
-            process,
-            O::Tuple(vec![O::Atom("badkey".into()), O::Atom(module)]),
-        );
-    };
+    let header = instance.code();
+    let code = &header.module;
     if !code.line_breakpoints_supported {
         release_on_error();
         return result_error(
@@ -600,8 +599,7 @@ fn breakpoint(
         .iter()
         .any(|(_, candidate, _)| *candidate == line)
     {
-        let appears_in_source =
-            crate::beamasm_integration::native_code_has_line(Some(runtime), id, line);
+        let appears_in_source = header.native().has_line(line);
         release_on_error();
         return result_error(
             process,
@@ -622,7 +620,7 @@ fn breakpoint(
         let mut inner = lock_line_bp();
         inner.pid = Some(pid);
         inner.runtime = Some(runtime);
-        inner.module_id = id;
+        inner.instance = Some(instance);
         inner.line = line;
         inner.enable = enable;
         inner.stage = 0;
@@ -651,7 +649,9 @@ fn breakpoints(
             ))
         })
         .transpose()?;
-    let Some(&id) = code_tables(erts_active_code_ix()).loaded.get(&module_name) else {
+    let Some(instance) = crate::module::erts_get_module(&module_name, erts_active_code_ix())
+        .and_then(crate::module::Module::curr)
+    else {
         return if function.is_some() {
             result_error(
                 process,
@@ -661,10 +661,8 @@ fn breakpoints(
             result_error(process, O::Atom("badkey".into()))
         };
     };
-    let code = code_tables(erts_active_code_ix())
-        .modules
-        .get(id)
-        .ok_or_else(badarg)?;
+    let header = instance.code();
+    let code = &header.module;
     if let Some((function, arity)) = function {
         let Some((start, _, _)) = code
             .functions
@@ -679,7 +677,7 @@ fn breakpoints(
                 ]),
             );
         };
-        let lines = line_map(process, id, code, *start);
+        let lines = line_map(header, *start);
         return from_owned_term(process, &O::Tuple(vec![O::Atom("ok".into()), lines]));
     }
     let mut functions = Vec::new();
@@ -695,7 +693,7 @@ fn breakpoints(
             .map(|(_, line, _)| {
                 (
                     *line,
-                    bool_term(crate::trace_bp::line_breakpoint_enabled(process, id, *line)),
+                    bool_term(header.native().line_breakpoint_enabled(*line)),
                 )
             })
             .collect::<BTreeMap<_, _>>()
@@ -719,7 +717,8 @@ fn code_end(code: &arinsal_loader::Module) -> usize {
     2 * code.functions.len()
 }
 
-fn line_map(process: &Process, module_id: usize, code: &arinsal_loader::Module, start: usize) -> O {
+fn line_map(header: &crate::load::CodeHeader, start: usize) -> O {
+    let code = &header.module;
     let end = code
         .functions
         .iter()
@@ -732,9 +731,7 @@ fn line_map(process: &Process, module_id: usize, code: &arinsal_loader::Module, 
         .map(|(_, line, _)| {
             (
                 *line,
-                bool_term(crate::trace_bp::line_breakpoint_enabled(
-                    process, module_id, *line,
-                )),
+                bool_term(header.native().line_breakpoint_enabled(*line)),
             )
         })
         .collect::<BTreeMap<_, _>>()
@@ -753,7 +750,7 @@ fn stack_frames(process: &mut Process, pid_term: Term, max_size: Term) -> Result
     let pid = inspect_pid(process, pid_term)?;
     let max_size = nonnegative(max_size)?;
     let runtime = process.runtime;
-    let Some(frames) = runtime.inspect_suspended(pid, |target, _| inspect_frames(target, max_size))
+    let Some(frames) = runtime.inspect_suspended(pid, |target| inspect_frames(target, max_size))
     else {
         return Ok(Term::atom(arinsal_term::atoms::RUNNING));
     };
@@ -779,7 +776,7 @@ fn peek_stack_frame_slot(
     let slot = nonnegative(slot_term)?;
     let max_size = nonnegative(max_size_term)?;
     let runtime = process.runtime;
-    let Some(value) = runtime.inspect_suspended(pid, |target, _| {
+    let Some(value) = runtime.inspect_suspended(pid, |target| {
         inspect_frames(target, max_size)
             .iter()
             .find(|frame_info| frame_number(frame_info) == Some(frame))
@@ -797,9 +794,7 @@ fn peek_stack_frame_slot(
 fn xregs_count(process: &Process, pid_term: Term) -> Result<Term, VmError> {
     let pid = inspect_pid(process, pid_term)?;
     let runtime = process.runtime;
-    let Some(count) =
-        runtime.inspect_suspended(pid, |target, _| crate::process::switched_out_live(target))
-    else {
+    let Some(count) = runtime.inspect_suspended(pid, crate::process::switched_out_live) else {
         return Ok(Term::atom(arinsal_term::atoms::RUNNING));
     };
     Term::small(count as i64).ok_or_else(badarg)
@@ -816,7 +811,7 @@ fn peek_xreg(
     let register = nonnegative(register_term)?;
     let max_size = nonnegative(max_size_term)?;
     let runtime = process.runtime;
-    let Some(value) = runtime.inspect_suspended(pid, |target, _| {
+    let Some(value) = runtime.inspect_suspended(pid, |target| {
         (register < crate::process::switched_out_live(target))
             .then(|| target.arg_reg()[register])
             .map(|term| limit_term(term, max_size))

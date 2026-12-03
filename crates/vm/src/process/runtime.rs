@@ -74,24 +74,6 @@ pub(crate) struct Runtime {
     pub(crate) persistent_term_resume_owner: std::sync::atomic::AtomicU64,
 }
 
-impl Runtime {
-    /// Catch table of this node's `erts_active_code_ix()`.
-    // Port of erts/emulator/beam/code_ix.h:362 (`erts_active_code_ix` is one atomic, not
-    // thread-local) and beam_catches.c:146 (`bccix[erts_active_code_ix()]`), OTP-29.1.1.
-    pub(crate) fn code_indexes(&self) -> &Arc<crate::code_ix::CodeIndexes> {
-        &self.code
-    }
-
-    /// Export slot selected by the process-visible code index.
-    pub(crate) fn export_entry(
-        &self,
-        mfa: (arinsal_term::Atom, arinsal_term::Atom, u32),
-        code_ix: usize,
-    ) -> Option<&'static arinsal_term::ExportEntry> {
-        crate::export::find_export_entry(&self.code, mfa, code_ix)
-    }
-}
-
 /// Suspend-monitor pause of one process's receive timeout (erts `ErtsPausedProcTimer`): the
 /// number of active suspends holding it and the time the timer had left when it was paused.
 pub(crate) struct TimerPause {
@@ -141,13 +123,12 @@ impl Runtime {
         self.scheduler().cloned()
     }
 
-    /// Read a suspended task and its active module table under scheduler ownership.
     /// Read a suspended process while its scheduler task cell is locked.
     /// Port of erts/emulator/beam/erl_debugger.c:570-600, OTP-29.1.1.
     pub(crate) fn inspect_suspended<R>(
         &self,
         pid: Pid,
-        inspect: impl FnOnce(&Process, &[Arc<arinsal_loader::Module>]) -> R,
+        inspect: impl FnOnce(&Process) -> R,
     ) -> Option<R> {
         if self.suspend_total_of(pid) == 0 {
             return None;
@@ -157,8 +138,7 @@ impl Runtime {
             if self.suspend_total_of(pid) == 0 {
                 return None;
             }
-            let code = self.code.active_tables();
-            Some(inspect(target, &code.modules))
+            Some(inspect(target))
         })?
     }
 

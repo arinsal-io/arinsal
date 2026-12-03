@@ -4,7 +4,6 @@ use crate::{
     TermKind, global_atoms,
 };
 use arinsal_etf::{BigInt, OwnedTerm};
-use std::sync::Arc;
 
 /// Build a runtime term from an owned ETF value, using an explicit work stack.
 pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term, TermError> {
@@ -177,7 +176,7 @@ pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term,
                 let module = global_atoms()
                     .intern(module)
                     .map_err(|_| TermError::SystemLimit)?;
-                let entry = Arc::new(FunEntry {
+                let entry = FunEntry {
                     dispatch_target: Default::default(),
                     pend_purge_address: Default::default(),
                     module,
@@ -189,9 +188,9 @@ pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term,
                     pid,
                     dispatch: Default::default(),
                     dispatch_epoch: Default::default(),
-                });
+                };
                 // Port of erts/emulator/beam/external.c:5162-5168, OTP-29.1.1.
-                let fun = builder.local_fun_stub(entry, &values[start + 1..])?;
+                let fun = builder.local_fun(&entry, &values[start + 1..])?;
                 values.truncate(start);
                 values.push(fun);
             }

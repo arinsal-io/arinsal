@@ -9,11 +9,11 @@
 
 pub(crate) mod raw;
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::proc_ref::ProcPtr;
-use crate::{RunPort, Task, first_process_queue, psflg};
+use crate::{Task, first_process_queue, psflg};
+use arinsal_drv::ports::raw::PortPtr;
 pub(crate) use raw::{RqLink, RunPrioQueue, free_proxy_proc, make_proxy_proc};
 
 /// Four callbacks are detached by one exec_misc_ops pass (ERTS_MAX_MISC_OPS - 1).
@@ -99,10 +99,6 @@ impl<T: Task> ProcQueues<T> {
 
     pub(crate) fn misc_ops_pending(&self) -> bool {
         self.info.flags.load(Ordering::Acquire) & crate::balance::FLG_MISC_OP != 0
-    }
-
-    pub(crate) fn enqueue_port(&self, port: Arc<dyn RunPort>) {
-        self.lock().enqueue_port(port);
     }
 
     pub(crate) fn schedule_misc_op(&self, op: Box<raw::MiscOp>) {
@@ -237,7 +233,7 @@ impl<T: Task> LockedRunQueue<'_, T> {
 
     /// Append the port before publishing its new run-queue length.
     // Port of erts/emulator/beam/erl_port_task.c:941-961 (enqueue_port), OTP-29.1.1.
-    pub(crate) fn enqueue_port(&mut self, port: Arc<dyn RunPort>) {
+    pub(crate) fn enqueue_port(&mut self, port: PortPtr) {
         self.lists.enqueue_port(port);
         self.owner.info.add_len(crate::balance::PORT_PRIO_LEVEL, 1);
         if self.owner.info.flags.load(Ordering::Relaxed) & crate::balance::FLG_HALTING != 0 {
@@ -245,7 +241,7 @@ impl<T: Task> LockedRunQueue<'_, T> {
         }
     }
 
-    pub(crate) fn pop_port(&mut self) -> Option<Arc<dyn RunPort>> {
+    pub(crate) fn pop_port(&mut self) -> Option<PortPtr> {
         let port = self.lists.pop_port()?;
         self.owner.info.sub_len(crate::balance::PORT_PRIO_LEVEL, 1);
         Some(port)

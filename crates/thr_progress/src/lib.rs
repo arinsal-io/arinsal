@@ -1264,6 +1264,11 @@ impl<'a> UnmanagedDelay<'a> {
         }
     }
 
+    /// Whether this delay returned `ERTS_THR_PRGR_DHANDLE_MANAGED`.
+    pub fn is_managed(&self) -> bool {
+        matches!(self.handle, Some(DelayHandle::Managed))
+    }
+
     /// `erts_thr_progress_unmanaged_continue(dhndl)`.
     pub fn continue_(mut self) {
         self.end();

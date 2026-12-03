@@ -1,12 +1,15 @@
 //! Raw port operations with an exact ERTS descriptor or data-word owner.
-// Port of erts/emulator/beam/erl_bif_port.c and erts/emulator/sys/unix/sys_drivers.c, OTP-29.1.1.
+// Port of erts/emulator/beam/erl_port.h, erl_port_task.c, erl_bif_port.c and
+// erts/emulator/sys/unix/sys_drivers.c, OTP-29.1.1.
 
 use rustix::fd::AsFd;
 use std::alloc::Layout;
+use std::cell::UnsafeCell;
 use std::ffi::CStr;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use arinsal_sched::Scheduler;
@@ -14,7 +17,101 @@ use arinsal_term::{HeapAlloc, Term, TermError, copy_struct};
 
 use crate::Process;
 
-use super::PortDataBlock;
+use super::{PortDataBlock, PortHandle};
+
+/// A port table slot holds the address of the port, and owns its initial reference.
+// Port of erts/emulator/beam/erl_ptab.h (erts_ptab_pix2intptr_ddrb), OTP-29.1.1.
+#[derive(Default)]
+pub(super) struct PortSlot(AtomicPtr<PortHandle>);
+
+impl PortSlot {
+    pub(super) fn occupied(&self) -> bool {
+        !self.0.load(Ordering::Acquire).is_null()
+    }
+
+    pub(super) fn publish(&self, port: Arc<PortHandle>) {
+        let ptr = Arc::into_raw(port).cast_mut();
+        debug_assert!(!self.occupied());
+        self.0.store(ptr, Ordering::Release);
+    }
+
+    pub(super) fn with<R>(&self, f: impl FnOnce(&PortHandle) -> R) -> Option<R> {
+        self.with_ptr(|port| port.map(f))
+    }
+
+    pub(super) fn with_ptr<R>(&self, f: impl FnOnce(Option<&PortHandle>) -> R) -> R {
+        let ptr = self.0.load(Ordering::Acquire);
+        // SAFETY: Each caller either holds the table lock or delays thread progress.
+        // Port task cleanup hands the slot's reference to a later op after unpublishing it.
+        f(unsafe { ptr.as_ref() })
+    }
+
+    pub(super) fn unpublish(&self, port: &PortHandle) {
+        debug_assert_eq!(
+            self.0.load(Ordering::Relaxed).cast_const(),
+            std::ptr::from_ref(port)
+        );
+        // The reference survives unpublication; begin_port_cleanup hands it to release_port.
+        self.0.store(std::ptr::null_mut(), Ordering::Release);
+    }
+}
+
+impl Drop for PortSlot {
+    fn drop(&mut self) {
+        let ptr = *self.0.get_mut();
+        if !ptr.is_null() {
+            // SAFETY: The slot is exclusively owned and still holds its published reference.
+            unsafe { Arc::decrement_strong_count(ptr) };
+        }
+    }
+}
+
+/// `Port.common.u.release`, used after the port has been removed from the table.
+#[derive(Default)]
+pub(super) struct PortRelease(UnsafeCell<arinsal_sched::ErtsThrPrgrLaterOp>);
+
+// SAFETY: The port task's exit state gives one caller ownership of its release node.
+unsafe impl Sync for PortRelease {}
+
+// Port of erts/emulator/beam/erl_port_task.c (begin_port_cleanup), OTP-29.1.1.
+pub(super) fn schedule_release_port(port: &PortHandle) {
+    port.scheduler.erts_schedule_thr_prgr_later_op(
+        release_port,
+        std::ptr::from_ref(port).cast_mut().cast(),
+        port.release.0.get(),
+    );
+}
+
+// Port of erts/emulator/beam/erl_port_task.c (release_port), OTP-29.1.1.
+fn release_port(port: *mut ()) {
+    // SAFETY: The table's reference was transferred to this later op exactly once.
+    unsafe { Arc::decrement_strong_count(port.cast::<PortHandle>()) };
+}
+
+// Port of erts/emulator/beam/erl_port_task.c (erts_port_task_schedule), OTP-29.1.1.
+pub(super) fn enqueue_port(scheduler: &Scheduler<Process>, port: &arinsal_drv::DriverPort) {
+    // SAFETY: DriverPort::activate claimed IN_RUNQ. sched_free leaves the table's
+    // reference live while IN_RUNQ or EXEC is set, even after the slot is cleared.
+    scheduler.enqueue_port(unsafe { arinsal_drv::ports::raw::PortPtr::scheduled(port) });
+}
+
+/// The `Port` which contains `port`. Driver callbacks already borrow that allocation.
+pub(super) fn port_handle(port: &arinsal_drv::DriverPort) -> &PortHandle {
+    // SAFETY: All VM driver ports are constructed in make_driver_handle. The driver
+    // half and PortHandle remain live together; only VM callbacks use this projection.
+    unsafe { &*port.owner_ptr().cast::<PortHandle>() }
+}
+
+/// `erts_port_inc_refc` for callers which retain a port beyond the lookup or callback.
+pub(super) fn inc_refc(port: &PortHandle) -> Arc<PortHandle> {
+    let ptr = std::ptr::from_ref(port);
+    // SAFETY: All PortHandles are allocated by Arc::new_cyclic. The caller already
+    // borrows the live port, so its reference count stays live until this increment.
+    unsafe {
+        Arc::increment_strong_count(ptr);
+        Arc::from_raw(ptr)
+    }
+}
 
 /// Create an OTP-shaped port timer whose head retains the port receiver.
 // Port of erts/emulator/beam/erl_hl_timer.c (erts_set_port_timer), OTP-29.1.1.
@@ -230,7 +327,7 @@ impl PortDataCell {
             return Term::from_immed_word(word).ok_or(TermError::BadArg);
         }
         let pointer = word as *const PortDataBlock;
-        // SAFETY: `PortTable::with_from` keeps this managed-thread lookup in its thread-progress
+        // SAFETY: `PortTable::lookup` keeps this lookup in its thread-progress
         // section. Writers atomically exchange the word and defer freeing the old block until
         // every such lookup has passed a later thread-progress point, as erts does for port data.
         let block = unsafe { &*pointer };

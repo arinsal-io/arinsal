@@ -1,6 +1,5 @@
 //! OTP 29 two-word fun head and opaque code-table entries.
 use crate::{Atom, FUN, Term, TermBuilder};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 /// Number of code indexes (`ERTS_NUM_CODE_IX`): active, staging and the one being retired.
@@ -506,19 +505,19 @@ pub fn export_lambda(module: Atom, function: Atom, arity: u32) -> Term {
 }
 
 /// Read the shared lambda initialized with the canonical export entry.
-pub(crate) fn export_lambda_entry(entry: Arc<ExportEntry>) -> Term {
+pub(crate) fn export_lambda_entry(entry: &ExportEntry) -> Term {
     entry.shared_lambda()
 }
 
 /// Returns the global entry for a local fun identity, inserting its stub when absent.
 // Port of erts/emulator/beam/erl_fun.c:299-309 (erts_fun_entry_get_or_make_stub), OTP-29.1.1.
-pub(crate) fn fun_entry_get_or_make_stub(candidate: Arc<FunEntry>) -> Arc<FunEntry> {
+pub(crate) fn fun_entry_get_or_make_stub(candidate: &FunEntry) -> &'static FunEntry {
     crate::raw::fun_entry_get_or_make_stub(candidate)
 }
 
 /// The export entry of `module:function/arity`, creating a stub when it has none.
 // Port of erts/emulator/beam/export.c:228-242 (erts_export_get_or_make_stub), OTP-29.1.1.
-pub fn export_get_or_make_stub(module: Atom, function: Atom, arity: u32) -> Arc<ExportEntry> {
+pub fn export_get_or_make_stub(module: Atom, function: Atom, arity: u32) -> &'static ExportEntry {
     crate::raw::export_get_or_make_stub(module, function, arity)
 }
 

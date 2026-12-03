@@ -8,23 +8,9 @@
 /// Intrusive port-list operations under the scheduler's run-queue lock.
 pub mod raw;
 
-use raw::PortLink;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// A port as the run queues see it.
-pub trait RunPort: Send + Sync + 'static {
-    /// The run queue the port belongs to (`prt->run_queue`).
-    fn run_queue(&self) -> &PortRunQueue;
-
-    /// Execute the port's tasks on the calling scheduler until it runs out of tasks or
-    /// reductions. `scheduler_id` is that normal scheduler's zero-based id.
-    ///
-    /// Port of erts/emulator/beam/erl_port_task.c:1677 (erts_port_task_execute) from
-    /// pop_port up to the re-enqueue decision, OTP-29.1.1.
-    fn execute(&self, scheduler_id: usize) -> PortExecution;
-}
-
-/// Outcome of [`RunPort::execute`].
+/// Outcome of [`crate::DriverPort::execute`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PortExecution {
     /// The port still has tasks and goes back to a run queue (`active`).
@@ -37,7 +23,6 @@ pub struct PortExecution {
 #[derive(Default)]
 pub struct PortRunQueue {
     index: AtomicUsize,
-    next: PortLink,
 }
 
 impl PortRunQueue {
@@ -45,7 +30,6 @@ impl PortRunQueue {
     pub fn new(ix: usize) -> Self {
         Self {
             index: AtomicUsize::new(ix),
-            next: PortLink::default(),
         }
     }
 

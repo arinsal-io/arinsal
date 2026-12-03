@@ -1,7 +1,7 @@
 //! Process configuration and introspection BIFs.
 //! Process introspection port of `erts/emulator/beam/erl_bif_info.c`, OTP-29.1.1.
 
-use crate::code_ix::{code_tables, erts_active_code_ix};
+use crate::code_ix::erts_active_code_ix;
 use crate::process::Message;
 use crate::{Process, Vm, VmError};
 use arinsal_sched::{Pid, Priority, RunCtx, Signal};
@@ -3953,15 +3953,11 @@ fn trace_info_function(
 /// Count the functions of the current code of the selected modules.
 // Port of erts/emulator/beam/erl_bif_trace.c:1594-1640 (erts_set_trace_pattern), OTP-29.1.1.
 fn matched_functions(module: &str, function: &str, arity: Option<u8>) -> usize {
-    code_tables(erts_active_code_ix())
-        .modules
-        .iter()
-        .enumerate()
-        .filter(|(id, loaded)| {
-            (module == "_" || loaded.name == module)
-                && code_tables(erts_active_code_ix()).loaded.get(&loaded.name) == Some(id)
-        })
-        .flat_map(|(_, loaded)| loaded.functions.iter())
+    crate::module::modules(erts_active_code_ix())
+        .filter_map(crate::module::Module::curr)
+        .map(|instance| &instance.code().module)
+        .filter(|loaded| module == "_" || loaded.name == module)
+        .flat_map(|loaded| loaded.functions.iter())
         .filter(|(_, name, n)| {
             (function == "_" || *name == function) && arity.is_none_or(|a| a == *n)
         })
@@ -4665,14 +4661,12 @@ pub(crate) fn bp_functions(
 ) -> Vec<crate::trace_bp::BpFunction> {
     let mut functions = Vec::new();
     let mut positions = std::collections::HashMap::new();
-    for (id, loaded) in code_tables(erts_active_code_ix())
-        .modules
-        .iter()
-        .enumerate()
+    for instance in
+        crate::module::modules(erts_active_code_ix()).filter_map(crate::module::Module::curr)
     {
-        if (module != "_" && loaded.name != module)
-            || code_tables(erts_active_code_ix()).loaded.get(&loaded.name) != Some(&id)
-        {
+        let code = instance.code();
+        let loaded = &code.module;
+        if module != "_" && loaded.name != module {
             continue;
         }
         for (entry, name, function_arity) in &loaded.functions {
@@ -4694,7 +4688,7 @@ pub(crate) fn bp_functions(
                 arity: *function_arity,
                 entry: entry + 1,
                 exported,
-                local_ci: crate::beamasm_integration::erts_code_hdr_function(id, entry + 1)
+                local_ci: crate::beamasm_integration::erts_code_hdr_function(code, entry + 1)
                     .unwrap_or(0),
                 export_ci: if exported {
                     export_info(&loaded.name, name, *function_arity)

@@ -136,6 +136,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                         node_type::MONITOR_SUSPEND => crate::suspend::send_suspend_down(ctx, half),
                         node_type::MONITOR_PORT => crate::port::fire_port_monitor(
                             runtime,
+                            ctx,
                             monitor.other(),
                             monitor.reference_term(),
                         ),

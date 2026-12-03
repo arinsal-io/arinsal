@@ -5796,29 +5796,20 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     }
     /// Construct a local fun, with a two-word head and captured environment.
     /// The runtime fun table owns the entry after this builder returns.
-    pub fn local_fun(&mut self, entry: &Arc<FunEntry>, free: &[Term]) -> Result<Term, TermError> {
-        let entry = crate::fun::fun_entry_get_or_make_stub(Arc::clone(entry));
+    pub fn local_fun(&mut self, entry: &FunEntry, free: &[Term]) -> Result<Term, TermError> {
+        let entry = crate::fun::fun_entry_get_or_make_stub(entry);
         let header =
             crate::fun::local_header(entry.arity, free.len()).ok_or(TermError::SystemLimit)?;
         let p = self.words(2 + free.len());
         // SAFETY: header, entry pointer, and environment words were reserved.
         unsafe {
             *p = header;
-            *p.add(1) = Arc::as_ptr(&entry) as u64;
+            *p.add(1) = std::ptr::from_ref(entry) as u64;
             for (i, value) in free.iter().enumerate() {
                 *p.add(2 + i) = value.bits();
             }
         }
         Ok(Term::from_ptr(p, 2))
-    }
-    /// Construct a decoded local fun, resolving its identity through the node fun table.
-    // Port of erts/emulator/beam/external.c:5162-5168, OTP-29.1.1.
-    pub fn local_fun_stub(
-        &mut self,
-        entry: Arc<FunEntry>,
-        free: &[Term],
-    ) -> Result<Term, TermError> {
-        self.local_fun(&entry, free)
     }
     /// Construct an export fun with no environment.
     pub fn export_fun(&mut self, entry: Arc<ExportEntry>) -> Term {
@@ -6537,13 +6528,13 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     // Port of erts/emulator/beam/external.c (dec_term, NEW_FUN_EXT), OTP-29.1.1.
     pub fn init_decoded_fun(
         funp: crate::raw::HeapSlotPtr,
-        entry: Arc<FunEntry>,
+        entry: &FunEntry,
         free: usize,
     ) -> Result<Term, TermError> {
         let entry = crate::fun::fun_entry_get_or_make_stub(entry);
         let header = crate::fun::local_header(entry.arity, free).ok_or(TermError::SystemLimit)?;
         funp.store(header);
-        funp.offset(1).store(Arc::as_ptr(&entry) as u64);
+        funp.offset(1).store(std::ptr::from_ref(entry) as u64);
         Ok(Term::from_ptr(funp.as_ptr(), 2))
     }
 

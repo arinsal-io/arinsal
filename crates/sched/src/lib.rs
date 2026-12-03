@@ -84,12 +84,12 @@ mod mailbox;
 pub mod monitor_link;
 mod proc_ref;
 mod process_lock;
+mod ptab_slot;
 pub use process_lock::{
     ERTS_P2P_FLG_ALLOW_OTHER_X, ERTS_P2P_FLG_TRY_LOCK, ERTS_PROC_LOCK_BTM, ERTS_PROC_LOCK_MAIN,
     ERTS_PROC_LOCK_MSGQ, ERTS_PROC_LOCK_STATUS, ERTS_PROC_LOCK_TRACE, ERTS_PROC_LOCKS_ALL,
     ErtsProcLocks, Pid2ProcError, erts_pid2proc_opt,
 };
-mod ptab_slot;
 pub mod raw;
 mod run_queue;
 mod sched_data_key;
@@ -117,14 +117,16 @@ use arinsal_erts_process::{
 pub use arinsal_erts_process::{MSACC_STATE_COUNT, MsaccState, sys_time, unique};
 pub use arinsal_erts_process::{erl_time_sup, twheel};
 
-pub use arinsal_drv::ports::{PortExecution, PortRunQueue, RunPort};
+use arinsal_drv::DriverPort;
+use arinsal_drv::ports::raw::PortPtr;
 pub use arinsal_drv::{AsyncReadyClean, HaltProgress, erts_msacc_init_thread, sched_stat};
 pub use mailbox::{InSignal, Incoming, SigNotify, psflg, pxsflg};
 pub use msacc::{
     MsAccAction, MsAccSnapshot, MsAccStateGuard, erts_msacc_enabled, erts_msacc_push_and_set_state,
     erts_msacc_set_state,
 };
-pub use ptab_slot::{Progress, ProgressSlot};
+pub use ptab_slot::Progress;
+use run_queue::raw::port_ref;
 pub use sig_queue::{
     MessageQueueList, NextField, OwnedSignal, RECV_MARKER_TYPE_PRIO_Q_CONT,
     RECV_MARKER_TYPE_PRIO_Q_END, RECV_MARKER_TYPE_RECV, RECV_MARKER_TYPE_YIELD, RecvMarker,
@@ -5725,9 +5727,10 @@ impl<T: Task> Inner<T> {
                 let Some(port) = source.pop_port() else {
                     continue;
                 };
-                port.run_queue().set(id);
+                let pp = port_ref(&port);
+                pp.run_queue().set(id);
                 drop(source);
-                let destination = self.erts_port_runq(&*port);
+                let destination = self.erts_port_runq(pp);
                 rq.set_locked(destination);
                 rq.locked().enqueue_port(port);
             } else {
@@ -5749,7 +5752,7 @@ impl<T: Task> Inner<T> {
 
     /// Lock the port's run queue and verify the port still belongs to it.
     // Port of erts/emulator/beam/erl_port.h:237 (erts_port_runq), OTP-29.1.1.
-    fn erts_port_runq(&self, port: &dyn RunPort) -> run_queue::LockedRunQueue<'_, T> {
+    fn erts_port_runq(&self, port: &DriverPort) -> run_queue::LockedRunQueue<'_, T> {
         let mut index = port.run_queue().get();
         loop {
             let rq = self.balance.rqs[index].lock();
@@ -5767,7 +5770,7 @@ impl<T: Task> Inner<T> {
     ///
     /// Port of erts/emulator/beam/erl_port_task.c:1580-1592 (erts_port_task_schedule) and
     /// erl_port_task.c:1886-1906 (erts_port_task_execute re-enqueue), OTP-29.1.1.
-    fn port_enqueue_run_queue(&self, port: &dyn RunPort) -> usize {
+    fn port_enqueue_run_queue(&self, port: &DriverPort) -> usize {
         let runq = port.run_queue().get();
         match self
             .balance
@@ -5786,17 +5789,17 @@ impl<T: Task> Inner<T> {
     ///
     /// Port of erts/emulator/beam/erl_port_task.c:1576-1598 (erts_port_task_schedule:
     /// enqueue port on run-queue), OTP-29.1.1.
-    fn enqueue_port(&self, port: Arc<dyn RunPort>) {
-        let source = port.run_queue().get().min(self.balance.rqs.len() - 1);
-        let mut source_rq = self.balance.rqs[source].lock();
-        let runq = self.port_enqueue_run_queue(&*port);
-        if runq == source {
-            source_rq.enqueue_port(port);
+    fn enqueue_port(&self, port: PortPtr) {
+        let pp = port_ref(&port);
+        let mut source_rq = self.erts_port_runq(pp);
+        let source = pp.run_queue().get();
+        let runq = self.port_enqueue_run_queue(pp);
+        if runq != source {
             drop(source_rq);
-        } else {
-            drop(source_rq);
-            self.balance.rqs[runq].enqueue_port(port);
+            source_rq = self.erts_port_runq(pp);
         }
+        source_rq.enqueue_port(port);
+        drop(source_rq);
         self.balance.rqs[runq].wake_scheduler();
     }
 
@@ -5837,15 +5840,16 @@ impl<T: Task> Inner<T> {
             profile_scheduler_transition::<T>(id, true, count);
         }
         local.set_msacc_state(MsaccState::Port);
-        let PortExecution { active, reds } = port.execute(id);
+        let pp = port_ref(&port);
+        let arinsal_drv::ports::PortExecution { active, reds } = pp.execute(id);
         local.set_msacc_state(MsaccState::Other);
         rq.lock();
         if active {
-            let runq = self.port_enqueue_run_queue(&*port);
+            let runq = self.port_enqueue_run_queue(pp);
             if runq != id {
                 rq.unlock();
                 let target = &self.balance.rqs[runq];
-                target.enqueue_port(port);
+                self.erts_port_runq(pp).enqueue_port(port);
                 // Emigrate port; no need to notify ourselves about an increase in our own
                 // run queue.
                 target.wake_scheduler();
@@ -5872,9 +5876,9 @@ impl<T: Task> Inner<T> {
         let Some(port) = source.pop_port() else {
             return false;
         };
-        port.run_queue().set(to.ix);
+        port_ref(&port).run_queue().set(to.ix);
         drop(source);
-        to.enqueue_port(port);
+        to.lock().enqueue_port(port);
         true
     }
 
@@ -5997,12 +6001,11 @@ impl<T: Task> Inner<T> {
         }
         // Port of erts/emulator/beam/erl_process.c:4603-4614 (check for a runnable port to
         // steal), OTP-29.1.1.
-        if rq.len(balance::PORT_PRIO_LEVEL) > 0
-            && let Some(port) = victim.pop_port()
-        {
-            port.run_queue().set(id);
+        if let Some(port) = victim.pop_port() {
+            port_ref(&port).run_queue().set(id);
             drop(victim);
-            own.enqueue_port(port);
+            own_rq.lock();
+            own_rq.locked().enqueue_port(port);
             return Some(Stolen::Port);
         }
         drop(victim);
@@ -9775,7 +9778,7 @@ impl<T: Task> Scheduler<T> {
         );
     }
     /// The thread progress domain of this scheduler, for tables whose elements are freed after
-    /// thread progress ([`ProgressSlot`]).
+    /// thread progress.
     pub fn progress(&self) -> Progress {
         Progress(Arc::clone(&self.inner.table.progress))
     }
@@ -10299,8 +10302,17 @@ impl<T: Task> Scheduler<T> {
     }
     /// Put a port with scheduled tasks on its run queue (`prt->run_queue`), or the run
     /// queue the migration paths send it to, and notify that run queue's scheduler.
-    pub fn enqueue_port(&self, port: Arc<dyn RunPort>) {
+    pub fn enqueue_port(&self, port: PortPtr) {
         self.inner.enqueue_port(port);
+    }
+    /// Port of erts/emulator/beam/erl_port_task.c (erts_port_task_free_port), OTP-29.1.1.
+    pub fn free_port(&self, port: &DriverPort) {
+        let rq = self.inner.erts_port_runq(port);
+        let cleanup = port.sched_free();
+        drop(rq);
+        if cleanup {
+            port.begin_port_cleanup();
+        }
     }
     /// The run queue of a port created on the calling thread: the calling normal
     /// scheduler's run queue, else run queue 0.
@@ -12966,7 +12978,6 @@ fn erts_schedule<T: Task>(
                                         break 'activities;
                                     }
                                     Some(Stolen::Port) => {
-                                        rq.lock();
                                         continue 'continue_check_activities_to_run;
                                     }
                                     None => {}
@@ -13037,8 +13048,8 @@ fn erts_schedule<T: Task>(
                     // ERTS_RUNQ_FLG_HALTING) goto check_activities_to_run; }`), OTP-29.1.1. Port
                     // execution releases the run queue, so another scheduler can steal a port while
                     // this one is inside erts_port_task_execute.
-                    let flags = rqb.flags.load(Ordering::Acquire);
-                    if rqb.len(balance::PORT_PRIO_LEVEL) > 0 {
+                    let flags = rqb.flags.load(Ordering::Relaxed);
+                    if flags & balance::PORT_BIT != 0 {
                         inner.execute_port(esdp, local, &mut rq);
                         if flags & balance::FLG_HALTING != 0 {
                             continue 'check_activities_to_run;

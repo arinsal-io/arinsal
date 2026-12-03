@@ -1229,11 +1229,6 @@ mod tests {
         unreachable!("byte-test fixture")
     }
 
-    /// Fixture for the VM's `the_active_code_index`, so byte tests of
-    /// `emit_leave_runtime(Update::CODE_INDEX)` link.
-    #[unsafe(no_mangle)]
-    static the_active_code_index: u32 = 0;
-
     // Fixtures for the native record emitters' runtime-call addresses.
     #[unsafe(no_mangle)]
     extern "C" fn erl_get_record_elements(

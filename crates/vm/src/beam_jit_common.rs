@@ -107,14 +107,7 @@ pub extern "C" fn beam_jit_handle_unloaded_fun(
         .load(std::sync::atomic::Ordering::Acquire)
         != 0
     {
-        return pending_purge_lambda(
-            process,
-            registers,
-            entry.module,
-            fun,
-            arity as u32,
-            code_ix as usize,
-        );
+        return pending_purge_lambda(process, registers, entry.module, fun, arity as u32);
     }
     unloaded_fun_error_handler(
         process,
@@ -139,10 +132,13 @@ fn unloaded_fun_error_handler(
     arity: u32,
     code_ix: usize,
 ) -> usize {
-    let runtime = process.runtime;
-    if crate::code_ix::code_tables(code_ix)
-        .loaded
-        .get(&module)
+    let code_ix = if code_ix == crate::code_ix::ERTS_SAVE_CALLS_CODE_IX {
+        crate::code_ix::erts_active_code_ix()
+    } else {
+        code_ix
+    };
+    if crate::module::erts_get_module(&module, code_ix)
+        .and_then(crate::module::Module::curr)
         .is_some()
     {
         // The module is loaded without the fun: never the error handler (it would loop).
@@ -161,13 +157,8 @@ fn unloaded_fun_error_handler(
         crate::native_hooks::set_error(process, "undef");
         return 0;
     };
-    let Some(handler_export) = runtime
-        .export_entry((handler, undefined_lambda, 3), code_ix)
-        .filter(|ep| {
-            !crate::export::is_export_trampoline_active(ep, code_ix)
-                || crate::export::has_export_breakpoint(ep)
-        })
-    else {
+    let mfa = crate::export::export_template((handler, undefined_lambda, 3));
+    let Some(handler_export) = crate::export::find_function(&mfa, code_ix) else {
         process.heap.abi.current = std::ptr::null();
         crate::native_hooks::set_error(process, "undef");
         return 0;
@@ -186,9 +177,7 @@ fn pending_purge_lambda(
     module: arinsal_term::Atom,
     fun: Term,
     arity: u32,
-    code_ix: usize,
 ) -> usize {
-    let runtime = process.runtime;
     if let Some(name) = arinsal_term::global_atoms().text(module)
         && crate::natives::code::erts_purge_state().suspend_on_pending_lambda(process, name)
     {
@@ -205,7 +194,7 @@ fn pending_purge_lambda(
         crate::native_hooks::set_error(process, "undef");
         return 0;
     };
-    let Some(export) = runtime.export_entry((purger, function, 3), code_ix) else {
+    let Some(export) = crate::export::active_export_entry((purger, function, 3)) else {
         crate::native_hooks::set_error(process, "undef");
         return 0;
     };

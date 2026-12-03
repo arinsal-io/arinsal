@@ -73,26 +73,35 @@ fn erts_register_name(
         return Err(none);
     }
     // erts_id2port: a port that is gone is `am_none`.
-    let handle = {
-        let _ports = rt.ports.lock().unwrap();
-        let handle = rt.ports.get(id).ok_or(none)?;
-        if !handle.is_alive() {
-            return Err(none);
-        }
-        handle
-    };
-    let mut table = rt.reg.write();
-    if handle.registered_atom().is_some() {
-        return Err(registered_name());
-    }
-    if handle.reg_closing() || table.contains(name) {
-        return Err(none);
-    }
-    table.insert_port(name, id, handle.reg_word());
-    handle.set_registered_atom(name);
-    drop(table);
-    crate::trace::emit_port_event(rt, id, crate::trace::PORTS, "register", &[Term::atom(name)]);
-    Ok(())
+    with_sched(process, reg, |_, _, ctx| {
+        ctx.erts_proc_unlock_main();
+        let result = rt
+            .ports
+            .id2port_sflgs(id, arinsal_drv::SFLGS_INVALID_LOOKUP, |handle| {
+                let mut table = rt.reg.write();
+                if handle.registered_atom().is_some() {
+                    return Err(registered_name());
+                }
+                if handle.reg_closing() || table.contains(name) {
+                    return Err(none);
+                }
+                table.insert_port(name, id, handle.reg_word());
+                handle.set_registered_atom(name);
+                drop(table);
+                crate::trace::emit_port_event(
+                    rt,
+                    id,
+                    crate::trace::PORTS,
+                    "register",
+                    &[Term::atom(name)],
+                );
+                Ok(())
+            })
+            .unwrap_or(Err(none));
+        ctx.erts_proc_lock_main();
+        result
+    })
+    .map_err(|_| none)?
 }
 
 fn registered_name() -> Atom {

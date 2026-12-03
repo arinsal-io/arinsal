@@ -675,7 +675,7 @@ fn change_own_tracee<R>(
 fn port_tracee_refs(runtime: &crate::process::Runtime, port: Term) -> Vec<TracerRefSnapshot> {
     runtime
         .ports
-        .with(port, |handle| {
+        .lookup_raw(port, |handle| {
             handle
                 .tracee
                 .lock()
@@ -700,7 +700,7 @@ fn change_port_tracee<R>(
     port: Term,
     change: impl FnOnce(&mut TracerRefs) -> R,
 ) -> Option<R> {
-    runtime.ports.with(port, |handle| {
+    runtime.ports.lookup_raw(port, |handle| {
         let mut refs = handle.tracee.lock();
         let out = change(&mut refs);
         refs.retain(|tracer_ref| tracer_ref.flags() != 0);
@@ -1374,7 +1374,7 @@ pub(crate) fn port_trace_enabled(
 ) -> bool {
     runtime
         .ports
-        .with(port, |handle| {
+        .lookup_raw(port, |handle| {
             u64::from(handle.trace_flags.load(Ordering::Acquire)) & class != 0
         })
         .unwrap_or(false)
@@ -1396,10 +1396,9 @@ pub(crate) fn emit_port_event(
     let Ok(scheduler) = runtime.scheduler() else {
         return;
     };
-    let Some(handle) = runtime.ports.get(port) else {
-        return;
-    };
-    emit_port_event_scoped(&handle, scheduler, class, name, fields);
+    runtime.ports.lookup_raw(port, |handle| {
+        emit_port_event_scoped(handle, scheduler, class, name, fields);
+    });
 }
 
 /// `trace_port(prt, ...)`: the tracee is the port itself, which may already be out of the port

@@ -1712,13 +1712,11 @@ pub(crate) fn system_info_dump(process: &mut Process, selector: &str) -> Result<
         }
         "loaded" => {
             let mut dump = String::new();
-            let runtime = process.runtime;
-            runtime.code.with_active_tables(|tables| {
-                for module in tables.modules.iter() {
-                    use std::fmt::Write as _;
-                    let _ = writeln!(dump, "{}", module.name);
-                }
-            });
+            let ix = crate::code_ix::erts_active_code_ix();
+            for instance in crate::module::modules(ix).filter_map(crate::module::Module::curr) {
+                use std::fmt::Write as _;
+                let _ = writeln!(dump, "{}", instance.code().module.name);
+            }
             dump
         }
         "dist" => {
@@ -2854,9 +2852,7 @@ impl MemorySources {
     pub(crate) fn gather(process: &Process) -> Self {
         Self {
             atom: global_atoms().memory(),
-            code: process.runtime.code.with_active_tables(|tables| {
-                tables.table_bytes(crate::beam_ranges::erts_ranges_sz())
-            }),
+            code: crate::load::code_table_bytes(),
             ets: ets_structure_bytes(process),
             persistent_table: process.persistent_terms().table_bytes() as u64,
             process_table: process

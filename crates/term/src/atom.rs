@@ -183,7 +183,7 @@ impl HashFunctions for AtomFns {
 /// Global, append-only atom table.
 pub struct AtomTable {
     /// `erts_atom_table`, with `atom_table_lock` as its lock.
-    index: IndexTable<AtomFns>,
+    index: IndexTable<AtomFns, crate::rwmutex::FrequentReadRwLock<crate::Hash>>,
 }
 
 /// The encoding fields read directly from one stable `atom_tab` entry.
@@ -206,7 +206,7 @@ impl AtomTable {
     pub fn new(limit: usize) -> Self {
         let limit = i32::try_from(limit).unwrap_or(i32::MAX);
         let table = Self {
-            index: IndexTable::new(
+            index: IndexTable::new_locked(
                 ErtsAlcType::ATOM_TABLE,
                 ATOM_TAB,
                 ATOM_SIZE,

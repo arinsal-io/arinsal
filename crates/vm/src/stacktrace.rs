@@ -271,11 +271,7 @@ pub(crate) fn class_to_freason(class: Option<Class>) -> u64 {
 ///
 /// Port of erts/emulator/beam/beam_bif_load.c:1191-1213 (`check_process_code`), OTP-29.1.1.
 /// `ErtsInArea` on `s->pc`, `s->current` (`ErtsCodeMFA*`) and each `trace[]` continuation.
-pub(crate) fn saved_trace_names_code(
-    term: Term,
-    _module: usize,
-    in_native: impl Fn(usize) -> bool,
-) -> bool {
+pub(crate) fn saved_trace_names_code(term: Term, in_native: impl Fn(usize) -> bool) -> bool {
     let Some(fields) = arinsal_term::term_sequence_small(term) else {
         return false;
     };

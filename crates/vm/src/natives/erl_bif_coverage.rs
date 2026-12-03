@@ -5,8 +5,7 @@
 //! code_get_coverage_2, code_reset_coverage_1), OTP-29.1.1. Each BIF is
 //! `bif_table[].f` with `(c_p, reg, I)`.
 
-use crate::code_ix::{code_tables, erts_active_code_ix};
-use crate::load::native_code_version;
+use crate::code_ix::erts_active_code_ix;
 use crate::natives::bif::{bif_badarg, bif_ret, bif_system_limit};
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
@@ -79,9 +78,10 @@ fn coverage_version(
     let name = global_atoms()
         .text(module.as_atom().ok_or_else(badarg)?)
         .ok_or_else(badarg)?;
-    let tables = code_tables(erts_active_code_ix());
-    let id = tables.loaded.get(name).copied().ok_or_else(badarg)?;
-    let version = native_code_version(&tables.code_meta, id).ok_or_else(badarg)?;
+    let instance = crate::module::erts_get_module(name, erts_active_code_ix())
+        .and_then(crate::module::Module::curr)
+        .ok_or_else(badarg)?;
+    let version = instance.code().native();
     if !version.has_code_hdr() {
         return Err(badarg());
     }

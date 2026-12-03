@@ -13,7 +13,7 @@
 
 use std::cell::RefCell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 use arinsal_a64::{buf::CodeBuffer, enc::Gpr, exec::CodeMemory};
@@ -49,11 +49,6 @@ thread_local! {
 static ENTRY: AtomicUsize = AtomicUsize::new(0);
 /// The running job returned from its function (written by the trampoline's return stub).
 static RETURNED: AtomicBool = AtomicBool::new(false);
-/// `the_active_code_index` of the byte tests: the running job's `active_code_ix`. Generated
-/// code reads it by symbol (`emit_leave_runtime` with `Update::CODE_INDEX`), as erts does.
-#[allow(non_upper_case_globals)]
-#[unsafe(no_mangle)]
-static the_active_code_index: AtomicU32 = AtomicU32::new(0);
 /// `erts_system_monitor_long_schedule`: never monitored.
 #[allow(non_upper_case_globals)]
 #[unsafe(no_mangle)]
@@ -288,7 +283,7 @@ extern "C" fn erts_schedule(
         let job = runner.jobs.recv().expect("test scheduler queue");
         let (file, regs) = job_parts(runner.registers, &job);
         copy_state(file, regs);
-        the_active_code_index.store(regs.active_code_ix as u32, Ordering::Relaxed);
+        arinsal_term::code_ix::set_active_code_ix(regs.active_code_ix as usize);
         ENTRY.store(job.entry, Ordering::Relaxed);
         let header = job.header as *mut ProcessHeader;
         // SAFETY: the job's sender blocks in `enter` until `done`, so its header is alive

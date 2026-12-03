@@ -13,8 +13,7 @@ pub(crate) fn prepare_call(
     pc: usize,
     stack: &mut [u64],
 ) -> Option<&'static ExportEntry> {
-    let export =
-        crate::beamasm_integration::line_breakpoint_export(registers.active_code_ix as usize)?;
+    let export = crate::beamasm_integration::line_breakpoint_export()?;
     let mut fi = std::mem::MaybeUninit::uninit();
     let fi = crate::beam_ranges::erts_lookup_function_info(&mut fi, pc, true);
     if !fi.present() {

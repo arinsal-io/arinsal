@@ -7,11 +7,14 @@
 //! OTP-29.1.1.
 
 use crate::code_ix::{
-    code_tables, erts_active_code_ix, release_code_load_permission, release_code_mod_permission,
+    erts_active_code_ix, release_code_load_permission, release_code_mod_permission,
     release_code_stage_permission, try_seize_code_load_permission, try_seize_code_mod_permission,
     try_seize_code_stage_permission,
 };
 use crate::load::PrepareLoadingError;
+use crate::module::{
+    Module, erts_get_module, erts_put_module, erts_rlock_old_code, erts_rwlock_old_code,
+};
 use crate::process::Runtime;
 use crate::{Process, Vm, VmError, exceptions};
 use arinsal_beamasm::ProcessHeader;
@@ -21,7 +24,7 @@ use arinsal_sched::{LiteralCopyHow, Signal, psflg};
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Atom, MagicBin, Term, TermBuilder, atoms, from_owned, global_atoms, to_owned};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 static WAIT_RELEASE_LITERAL_AREA_SWITCH_EXPORT: OnceLock<&'static arinsal_term::ExportEntry> =
     OnceLock::new();
@@ -120,9 +123,9 @@ struct PurgeInner {
     /// `sprocs`: processes suspended in `erts_code_purger:pending_purge_lambda/3`.
     sprocs: Vec<Pid>,
     /// Global fun-table entries whose active code address is in the old module.
-    funs: Vec<std::sync::Arc<arinsal_term::FunEntry>>,
+    funs: Vec<&'static arinsal_term::FunEntry>,
     /// The previous old instance during a purge of failed on-load code.
-    saved_old: Option<usize>,
+    saved_old: Option<crate::module::ModuleInstance>,
 }
 
 /// `static ErtsPurgeState purge_state` of beam_bif_load.c: one per runtime system.
@@ -165,21 +168,20 @@ impl PurgeState {
 
     // Port of erts/emulator/beam/erl_fun.c:157-189 (fun_purge_foreach,
     // erts_fun_purge_prepare), OTP-29.1.1.
-    fn prepare<'a>(
+    fn prepare(
         &self,
         name: &str,
-        saved_old: Option<usize>,
+        saved_old: Option<crate::module::ModuleInstance>,
         code_ix: usize,
         code: Option<std::ops::Range<usize>>,
-        entries: impl Iterator<Item = &'a std::sync::Arc<arinsal_term::FunEntry>>,
     ) {
         let mut inner = self.inner.lock().unwrap();
         inner.module = Some(name.to_owned());
         inner.saved_old = saved_old;
         if let Some(code) = code {
-            for entry in entries {
+            for entry in crate::erl_fun::table().objects(code_ix) {
                 if entry.prepare_fun_purge(code_ix, code.clone()) {
-                    inner.funs.push(std::sync::Arc::clone(entry));
+                    inner.funs.push(entry);
                 }
             }
         }
@@ -470,47 +472,32 @@ fn info_list(
 }
 
 pub(crate) fn module_info(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
-    let name = module_name(args[0]).ok_or_else(badarg)?;
-    let id = code_tables(erts_active_code_ix())
-        .loaded
-        .get(&name)
-        .copied()
+    let ix = erts_active_code_ix();
+    let name = args[0].as_atom().ok_or_else(badarg)?;
+    let instance = erts_get_module(&name, ix)
+        .and_then(Module::curr)
         .ok_or_else(badarg)?;
-    let module = &code_tables(erts_active_code_ix()).modules[id];
-    let meta = code_tables(erts_active_code_ix()).code_meta[id]
-        .as_ref()
-        .ok_or_else(badarg)?;
+    let code = instance.code();
+    let module = &code.module;
     let value = |field: &str, process: &mut Process| -> Result<Term, VmError> {
         match field {
             "module" => Ok(args[0]),
             "exports" => {
                 // Port of erts/emulator/beam/erl_bif_info.c:5825 (exported_from_module),
                 // OTP-29.1.1. The export index is walked from 0 and consed, which is
-                // reverse insertion order. Entries that only exist because something
-                // imported them (error-handler trampoline) are not in the export table.
-                let exported: std::collections::HashSet<(arinsal_term::Atom, u32)> = module
-                    .exports
-                    .iter()
-                    .map(|export| (export.function_atom, u32::from(export.arity)))
-                    .collect();
-                let Some(name_atom) = args[0].as_atom() else {
-                    return Err(badarg());
-                };
+                // reverse insertion order. The error-handler trampoline marks unresolved imports.
                 let mut exports = Vec::new();
-                for &(module_atom, function_atom, arity) in code_tables(erts_active_code_ix())
-                    .exports
-                    .order
-                    .iter()
-                    .rev()
-                {
-                    if module_atom != name_atom || !exported.contains(&(function_atom, arity)) {
+                for export in crate::export::exports_of(name, ix).rev() {
+                    if crate::export::is_export_trampoline_active(export, ix)
+                        && export.trampoline_op() == arinsal_term::OP_CALL_ERROR_HANDLER
+                    {
                         continue;
                     }
                     exports.push(make_tuple(
                         process,
                         &[
-                            Term::atom(function_atom),
-                            Term::small(i64::from(arity)).unwrap(),
+                            Term::atom(export.function()),
+                            Term::small(i64::from(export.arity())).unwrap(),
                         ],
                     )?);
                 }
@@ -536,7 +523,7 @@ pub(crate) fn module_info(process: &mut Process, args: &[Term]) -> Result<Term, 
             "nifs" => {
                 let mut nifs = Vec::new();
                 // `erts_nif_get_funcs(mod->curr.nif)`: the functions of the library entry.
-                if let Some(functions) = crate::natives::nif::instance_nif_functions(id) {
+                if let Some(functions) = crate::natives::nif::instance_nif_functions(instance) {
                     for (function, arity) in functions {
                         nifs.push(make_tuple(
                             process,
@@ -556,9 +543,9 @@ pub(crate) fn module_info(process: &mut Process, args: &[Term]) -> Result<Term, 
             // and :5889 (compilation_info_for_module), OTP-29.1.1.
             "attributes" | "compile" => {
                 let chunk = if field == "attributes" {
-                    &meta.beam.attributes
+                    &code.attributes
                 } else {
-                    &meta.beam.compile_info
+                    &code.compile_info
                 };
                 let value = chunk
                     .as_ref()
@@ -571,7 +558,7 @@ pub(crate) fn module_info(process: &mut Process, args: &[Term]) -> Result<Term, 
             // Port of erts/emulator/beam/erl_bif_info.c:5913 (md5_of_module), OTP-29.1.1.
             "md5" => {
                 let mut heap = ProcessHeapHandle(&mut process.heap);
-                from_owned(&OwnedTerm::Binary(meta.beam.checksum.to_vec()), &mut heap)
+                from_owned(&OwnedTerm::Binary(code.checksum.to_vec()), &mut heap)
                     .map_err(|_| badarg())
             }
             _ => Err(badarg()),
@@ -760,32 +747,31 @@ fn finish_stage(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
     }
 
     let staging = crate::code_ix::global().start_staging(modules.len());
-    let conflicts = staging.with(|tables| {
+    let conflicts = {
+        let ix = staging.ix();
         for &(_, module, _) in &modules {
-            let name = global_atoms().text(module).expect("prepared module atom");
-            tables.loaded.put_module(name);
-            tables.loaded.entry_mut(&module).unwrap().seen = 0;
+            erts_put_module(module).seen.store(0, Ordering::Relaxed);
         }
         let mut duplicates = Vec::new();
         for &(_, module, _) in &modules {
-            let entry = tables.loaded.entry_mut(&module).unwrap();
-            if entry.seen != 0 {
+            let entry = erts_get_module(&module, ix).unwrap();
+            if entry.seen.swap(1, Ordering::Relaxed) != 0 {
                 duplicates.push(module);
             }
-            entry.seen = 1;
         }
         if !duplicates.is_empty() {
-            return Some(("duplicated", duplicates));
+            Some(("duplicated", duplicates))
+        } else {
+            let not_purged = modules
+                .iter()
+                .filter_map(|&(_, module, _)| {
+                    let entry = erts_get_module(&module, ix).unwrap();
+                    (entry.curr().is_some() && entry.old().is_some()).then_some(module)
+                })
+                .collect::<Vec<_>>();
+            (!not_purged.is_empty()).then_some(("not_purged", not_purged))
         }
-        let not_purged = modules
-            .iter()
-            .filter_map(|&(_, module, _)| {
-                let entry = tables.loaded.entry(&module).unwrap();
-                (entry.curr.is_some() && entry.old.is_some()).then_some(module)
-            })
-            .collect::<Vec<_>>();
-        (!not_purged.is_empty()).then_some(("not_purged", not_purged))
-    });
+    };
     if let Some((reason, conflicts)) = conflicts {
         let result = load_exception_list(process, crate::atom_cache::put(reason), conflicts)?;
         return staging_epilogue(process, staging, false, false, std::iter::empty(), result);
@@ -912,12 +898,16 @@ pub(crate) fn apply_on_load_patterns(process: &Process, name: &str) {
 /// Port of erts/emulator/beam/beam_bif_load.c:593-613 (`erts_check_process_code`):
 /// `Module.old` of `erts_get_module(module, erts_active_code_ix())` at check time.
 pub(crate) fn check_process_code(process: &mut Process, name: &str) -> (bool, i32) {
-    let Some(old) = code_tables(erts_active_code_ix()).loaded.old(name) else {
+    let code_ix = erts_active_code_ix();
+    let Some(module) = erts_get_module(name, code_ix) else {
         return (false, 1);
     };
-    let native =
-        crate::load::native_code_version(&code_tables(erts_active_code_ix()).code_meta, old);
-    let in_native = |address| crate::load::native_code_contains(native.map(Arc::as_ref), address);
+    let _old_code = erts_rlock_old_code(code_ix);
+    let Some(old) = module.old() else {
+        return (false, 1);
+    };
+    let native = old.code().native();
+    let in_native = |address| native.contains_code(address);
     // Port of erts/emulator/beam/beam_bif_load.c:1160-1166, OTP-29.1.1:
     // the current instruction pointer is checked after the two fixed reductions.
     if process.native_pc().is_some_and(in_native) {
@@ -929,7 +919,7 @@ pub(crate) fn check_process_code(process: &mut Process, name: &str) -> (bool, i3
         return (true, 2);
     }
     let stack_words = process.heap.stack_words();
-    let references = process.references_code(old, in_native);
+    let references = process.references_code(in_native);
     let stack_reds = (stack_words / 32).min((i32::MAX - 3) as usize) as i32;
     (references, 3 + stack_reds)
 }
@@ -982,27 +972,15 @@ fn beamfile_module_md5(process: &mut Process, binary: Term) -> Result<Term, VmEr
 // Port of erts/emulator/beam/beam_bif_load.c:1275-1450, OTP-29.1.1.
 fn get_debug_info(process: &mut Process, module: Term) -> Result<Term, VmError> {
     let name = module_name(module).ok_or_else(badarg)?;
-    let id = code_tables(erts_active_code_ix())
-        .loaded
-        .get(&name)
-        .copied()
-        .ok_or_else(badarg)?;
-    if code_tables(erts_active_code_ix()).modules.get(id).is_none()
-        || code_tables(erts_active_code_ix())
-            .code_meta
-            .get(id)
-            .is_none()
-    {
-        return Err(badarg());
-    }
+    let code = erts_get_module(&name, erts_active_code_ix())
+        .and_then(Module::curr)
+        .ok_or_else(badarg)?
+        .code();
     // The table was decoded at load (erts keeps it in the code header, `BeamCodeHeader::debug`).
-    let Some(table) = code_tables(erts_active_code_ix()).code_meta[id]
-        .as_ref()
-        .and_then(|meta| meta.debug_table.as_ref())
-    else {
+    let Some(table) = code.debug_table.as_ref() else {
         return Ok(Term::atom(arinsal_term::atoms::NONE));
     };
-    let module = &code_tables(erts_active_code_ix()).modules[id];
+    let module = &code.module;
     // Items without an `i_debug_line` (never instrumented) have no location and are skipped.
     let mut result = Vec::new();
     for (index, item) in table.iter().enumerate() {
@@ -1029,28 +1007,11 @@ fn get_debug_info(process: &mut Process, module: Term) -> Result<Term, VmError> 
 
 // Port of erts/emulator/beam/beam_bif_load.c:679-736 (delete_module_1), OTP-29.1.1.
 fn delete(process: &mut Process, name: &str) -> Result<Term, VmError> {
-    enum Module {
-        NotPurged,
-        Undefined,
-        Current,
-        // The module entry remains after purge, so a later delete is still true.
-        Purged,
-    }
     let staging = crate::code_ix::global().start_staging(0);
     let ix = staging.ix();
-    let module = staging.with(|tables| {
-        if tables.loaded.has_old(name) {
-            Module::NotPurged
-        } else if tables.loaded.contains_key(name) {
-            Module::Current
-        } else if tables.known_modules.contains(name) {
-            Module::Purged
-        } else {
-            Module::Undefined
-        }
-    });
+    let module = erts_get_module(name, ix);
     let (success, res) = match module {
-        Module::NotPurged => {
+        Some(module) if module.old().is_some() => {
             // The logger call may create export stubs: the staging area is aborted first, so
             // they go to the active tables.
             staging.abort();
@@ -1068,28 +1029,21 @@ fn delete(process: &mut Process, name: &str) -> Result<Term, VmError> {
             );
             return Err(badarg());
         }
-        Module::Undefined => (false, Term::atom(atoms::UNDEFINED)),
-        Module::Current | Module::Purged => (true, Term::atom(atoms::TRUE)),
+        None => (false, Term::atom(atoms::UNDEFINED)),
+        Some(_) => (true, Term::atom(atoms::TRUE)),
     };
     // Tracing needs to go single threaded.
-    let current = matches!(module, Module::Current);
-    let blocking = current && crate::trace_bp::module_has_breakpoints(process, name);
+    let blocking = module.and_then(Module::curr).is_some()
+        && crate::trace_bp::module_has_breakpoints(process, name);
     let finalize = |process: &mut Process| {
-        if current {
+        if let Some(module) = module {
             if blocking {
                 crate::trace_bp::module_code_changed(process, name);
             }
             // delete_code.
-            let module = arinsal_term::global_atoms().get(name);
-            staging.with(|tables| {
-                tables.loaded.make_current_old(name);
-                crate::load::retract_module_records(name);
-                tables.deleted.insert(name.to_owned());
-                tables.module_files.remove(name);
-                if let Some(module) = module {
-                    crate::export::delete_code(tables, module, ix);
-                }
-            });
+            crate::export::delete_code(module.module, ix);
+            arinsal_term::delete_module_record_definitions(module.module);
+            module.make_current_old();
         }
         staging_epilogue(process, staging, success, blocking, std::iter::empty(), res)
     };
@@ -1102,17 +1056,6 @@ fn delete(process: &mut Process, name: &str) -> Result<Term, VmError> {
         return result;
     }
     finalize(process)
-}
-
-fn module_id_referenced(
-    process: &mut Process,
-    code_meta: &[Option<std::sync::Arc<crate::load::CodeMeta>>],
-    id: usize,
-) -> bool {
-    let native = crate::load::native_code_version(code_meta, id);
-    process.references_code(id, |address| {
-        crate::load::native_code_contains(native.map(Arc::as_ref), address)
-    })
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:2112-2330 (erts_internal_purge_module_2), OTP-29.1.1.
@@ -1133,27 +1076,28 @@ fn purge(process: &mut Process, name: &str, phase: &str, args: &[Term]) -> Resul
             }
             let code = &runtime.code;
             let code_ix = code.active();
-            let (old, saved_old) = if phase == "prepare_on_load" {
-                code.update_active(|tables| match tables.loaded.take_on_load(name) {
-                    Some(on_load) => (Some(on_load), tables.loaded.set_old(name, on_load)),
-                    None => (None, None),
-                })
-            } else {
-                (code_tables(code_ix).loaded.old(name), None)
-            };
-            let Some(id) = old else {
+            let Some(module) = erts_get_module(name, code_ix) else {
                 release_code_stage_permission(runtime);
                 return Ok(Term::atom(atoms::FALSE));
             };
-            let tables = code.active_tables();
-            let range = tables.code_meta[id]
-                .as_ref()
-                .and_then(|meta| meta.beamasm.as_ref())
-                .map(|native| {
-                    let (start, end) = native.code_range();
-                    start..end
-                });
-            state.prepare(name, saved_old, code_ix, range, tables.fun_entries());
+            let prepare = |old: &crate::module::ModuleInstance, saved_old| {
+                let (start, end) = old.code().native().code_range();
+                state.prepare(name, saved_old, code_ix, Some(start..end));
+            };
+            let prepared = if phase == "prepare_on_load" {
+                let _old_code = erts_rwlock_old_code(code_ix);
+                module.on_load().map(|_| {
+                    let saved = module.prepare_on_load_purge();
+                    prepare(module.old().expect("temporarily old on_load code"), saved);
+                })
+            } else {
+                let _old_code = erts_rlock_old_code(code_ix);
+                module.old().map(|old| prepare(old, None))
+            };
+            if prepared.is_none() {
+                release_code_stage_permission(runtime);
+                return Ok(Term::atom(atoms::FALSE));
+            }
             if !state.has_pending_funs() {
                 release_code_stage_permission(runtime);
             }
@@ -1193,47 +1137,24 @@ fn purge(process: &mut Process, name: &str, phase: &str, args: &[Term]) -> Resul
                 ));
             }
             let code_ix = runtime.code.active();
-            state.complete_fun_purge(code_ix);
-            // g_code_fix: drop the old version's slot once nothing references it.
-            let mut freed = Vec::new();
-            let saved_old = state.inner.lock().unwrap().saved_old.take();
-            let removed = runtime.code.update_active(|tables| {
-                let pending = std::mem::take(&mut *tables.condemned);
-                let mut keep = Vec::new();
-                for id in pending {
-                    if module_id_referenced(process, &tables.code_meta, id) {
-                        keep.push(id);
-                    } else {
-                        freed.extend(tables.release(id));
-                    }
-                }
-                let removed = tables.loaded.take_old(name);
-                if let Some(id) = removed {
-                    // Port of erts/emulator/beam/beam_bif_load.c:2254-2258, OTP-29.1.1: the
-                    // purged instance's NIF library is unloaded even while its slot lingers.
-                    crate::natives::nif::unload_instance(id);
-                    if module_id_referenced(process, &tables.code_meta, id) {
-                        keep.push(id);
-                    } else {
-                        freed.extend(tables.release(id));
-                    }
-                }
-                *tables.condemned = keep;
-                if let Some(id) = saved_old {
-                    tables.loaded.set_old(name, id);
-                }
-                removed.is_some()
+            let module = erts_get_module(name, code_ix).expect("prepared module entry");
+            let old_code = erts_rwlock_old_code(code_ix);
+            let old = module.old();
+            let removed = old.is_some();
+            let literals = old.and_then(|old| {
+                old.unload_nif();
+                crate::load::remove_code_size(old.code_length());
+                state.complete_fun_purge(code_ix);
+                let saved_old = state.inner.lock().unwrap().saved_old.take();
+                module.purge_old(saved_old, code_ix)
             });
-            let literals: Vec<_> = freed
-                .into_iter()
-                .filter_map(|native| native.unpublish())
-                .collect();
+            drop(old_code);
             release_code_mod_permission(runtime);
             if state.has_pending_funs() {
                 release_code_stage_permission(runtime);
             }
             state.finish(runtime);
-            for area in literals {
+            if let Some(area) = literals {
                 process.persistent_terms().retire_module_area(area);
                 arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
                     super::sys::wake_literal_collector(process, esdp);
@@ -1277,14 +1198,16 @@ fn finalize_purge_abort(data: *mut ()) {
 // Port of erts/emulator/beam/beam_bif_load.c:837-938 (erts_internal_finish_after_on_load_2),
 // OTP-29.1.1.
 fn finish_after_on_load(process: &mut Process, module: Atom, keep: bool) -> Result<Term, VmError> {
-    let name = global_atoms().text(module).ok_or_else(badarg)?;
-    if !code_tables(erts_active_code_ix()).loaded.has_on_load(name) {
+    if erts_get_module(&module, erts_active_code_ix())
+        .and_then(Module::on_load)
+        .is_none()
+    {
         return Err(badarg());
     }
     let result = Term::atom(atoms::TRUE);
     let code = crate::code_ix::global();
     if !keep {
-        crate::export::finish_after_on_load(&code.active_tables(), module, false, code.active());
+        crate::export::finish_after_on_load(module, false, code.active());
         return Ok(result);
     }
 
@@ -1293,14 +1216,9 @@ fn finish_after_on_load(process: &mut Process, module: Atom, keep: bool) -> Resu
     let blocking = !crate::trace_bp::on_load_patterns_of(process).is_empty();
     let scheduler = process.runtime.scheduler()?;
     let finalize = || {
-        staging.with(|tables| {
-            crate::export::finish_after_on_load(tables, module, true, ix);
-            if let Some(id) = tables.loaded.take_on_load(name)
-                && let Some(previous) = tables.make_current(name, id)
-            {
-                tables.loaded.set_old(name, previous);
-            }
-        });
+        let entry = erts_get_module(&module, ix).expect("module with pending on_load code");
+        entry.finish_on_load();
+        crate::export::finish_after_on_load(module, true, ix);
         staging_epilogue(
             process,
             staging,
@@ -1920,9 +1838,8 @@ mod tests {
             OwnedTerm::Atom("v2".into())
         );
         assert_eq!(
-            code_tables(erts_active_code_ix())
-                .loaded
-                .has_old("arinsal_hot_versions"),
+            erts_get_module("arinsal_hot_versions", erts_active_code_ix())
+                .is_some_and(|module| module.old().is_some()),
             reference.call(
                 "erlang",
                 "check_old_code",
@@ -1970,9 +1887,9 @@ mod tests {
             }
         );
         assert!(
-            !code_tables(erts_active_code_ix())
-                .loaded
-                .contains_key("arinsal_hot_delete")
+            erts_get_module("arinsal_hot_delete", erts_active_code_ix())
+                .and_then(Module::curr)
+                .is_none()
         );
     }
 
@@ -2132,9 +2049,9 @@ load(A,B) ->
             ])
         );
         assert!(
-            !code_tables(erts_active_code_ix())
-                .loaded
-                .contains_key("arinsal_hot_onload")
+            erts_get_module("arinsal_hot_onload", erts_active_code_ix())
+                .and_then(Module::curr)
+                .is_none()
         );
         // Running the on_load code itself goes through erlang:call_on_load_function/1
         // (covered by tests/nif_dynamic.rs); here only the pending/commit protocol is checked.
@@ -2609,9 +2526,9 @@ run(A,B) ->
         compare(&CallResult::Ok(actual.term), &expected, CompareMode::Exact).unwrap();
         for module in ["boot_loop1_batch_a", "boot_loop1_batch_b"] {
             assert!(
-                code_tables(erts_active_code_ix())
-                    .loaded
-                    .contains_key(module)
+                erts_get_module(module, erts_active_code_ix())
+                    .and_then(Module::curr)
+                    .is_some()
             );
         }
     }

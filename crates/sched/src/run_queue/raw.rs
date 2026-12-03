@@ -20,7 +20,15 @@ use crate::{PROC_QUEUES, Process, Task, process_state_offset, psflg};
 use arinsal_alloc::typed::{
     ErtsAlcType, erts_alloc_enomem, fix_alloc_payload_at, fix_free_payload_at,
 };
-use arinsal_drv::ports::raw::PortList;
+use arinsal_drv::DriverPort;
+use arinsal_drv::ports::raw::{PortList, PortPtr};
+
+/// A port on its run queue, being migrated, or executing on this scheduler.
+pub(crate) fn port_ref(port: &PortPtr) -> &DriverPort {
+    // SAFETY: The port task's IN_RUNQ/EXEC transition defers release of the table's
+    // reference, and its later op cannot run during this scheduler's execution.
+    unsafe { port.as_ref() }
+}
 
 /// `esdp->run_queue`: the run queue of one scheduler, a normal run queue (`ERTS_RUNQ_IX(ix)`)
 /// or a dirty pool's, held with the `Inner` it lives in so that the pointer stays valid.
@@ -708,12 +716,12 @@ impl<T: Task> Lists<T> {
         }
     }
 
-    pub(crate) fn enqueue_port(&mut self, port: Arc<dyn crate::RunPort>) {
+    pub(crate) fn enqueue_port(&mut self, port: PortPtr) {
         // SAFETY: The owning run queue is locked and the port's IN_RUNQ state was claimed.
         unsafe { self.ports.push_back(port) };
     }
 
-    pub(crate) fn pop_port(&mut self) -> Option<Arc<dyn crate::RunPort>> {
+    pub(crate) fn pop_port(&mut self) -> Option<PortPtr> {
         // SAFETY: The owning run queue is locked.
         unsafe { self.ports.pop_front() }
     }

@@ -506,17 +506,6 @@ impl Runtime {
         self.scheduler
             .set(scheduler)
             .map_err(|_| VmError::Unsupported("runtime scheduler already set".into()))?;
-        // Port of code_ix.c:142-171 and beam_common.c (erts_schedule_code_barrier),
-        // OTP-29.1.1: code-table owners retire through this scheduler's progress queue.
-        let scheduler = Arc::downgrade(self.scheduler()?);
-        self.code.set_retire_hook(move |retired| {
-            if let Some(scheduler) = scheduler.upgrade() {
-                retired.schedule(&scheduler);
-            } else {
-                // The scheduler is gone only after shutdown joined its workers.
-                retired.release();
-            }
-        });
         Ok(())
     }
 

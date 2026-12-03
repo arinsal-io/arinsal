@@ -4,7 +4,7 @@
 //! (erts_is_line_breakpoint_code), OTP-29.1.1.
 
 // Port of erts/emulator/beam/jit/asm_load.c:1225-1237, OTP-29.1.1.
-pub(super) fn bind_lambda_literal(literal: u64, entry: &std::sync::Arc<arinsal_term::FunEntry>) {
+pub(super) fn bind_lambda_literal(literal: u64, entry: &arinsal_term::FunEntry) {
     // SAFETY: finalize visits the loader's lambda_literals while its module owns the literal
     // heap and its code remains unreachable from running processes. The staged table owns entry.
     unsafe { arinsal_term::raw::bind_lambda_literal(literal, entry) };
