@@ -8,10 +8,8 @@
 //! Port of `erts/emulator/drivers/common/inet_drv.c` (`tcp_inet_ctl`,
 //! `tcp_inet_command`, `tcp_message`, `tcp_closed_message`), OTP-29.1.1.
 
-use crate::port::PortHandle;
+use crate::drv::{CommandPiece, ControlBytes, ControlReply, NativeDriver, Port};
 use crate::process::{Message, MessageNode, Runtime};
-use arinsal_drv::port_task::{PT_FLG_WAIT_BUSY, ProcSig, SigOp};
-use arinsal_drv::{CommandPiece, ControlBytes, ControlReply, DriverPort, NativeDriver};
 use arinsal_packet::{
     HttpPacket, HttpUri, Packet, PacketOptions, PacketResult, PacketState, PacketType,
     parse_with_state,
@@ -25,7 +23,7 @@ use std::ops::Range;
 use std::os::fd::IntoRawFd;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 // Port of inet_drv.c ERTS_INET_DRV_CONTROL_MAGIC_NUMBER, OTP-29.1.1.
@@ -191,11 +189,11 @@ const DRIVER_FLAGS: i32 = (1 << 0) | (1 << 1);
 /// the port timer schedule port tasks that a scheduler executes with the port locked.
 ///
 /// Port of erts/emulator/drivers/common/inet_drv.c (`tcp_inet_driver_entry`), OTP-29.1.1.
-pub(crate) fn driver() -> Arc<arinsal_drv::Driver> {
-    static DRIVER: OnceLock<Arc<arinsal_drv::Driver>> = OnceLock::new();
+pub(crate) fn driver() -> Arc<crate::drv::Driver> {
+    static DRIVER: OnceLock<Arc<crate::drv::Driver>> = OnceLock::new();
     Arc::clone(
         DRIVER.get_or_init(|| {
-            arinsal_drv::Driver::native("tcp_inet", DRIVER_FLAGS, Arc::new(TcpInet))
+            crate::drv::Driver::native("tcp_inet", DRIVER_FLAGS, Arc::new(TcpInet))
         }),
     )
 }
@@ -205,7 +203,7 @@ struct TcpInet;
 
 /// The socket of a port together with its port handle, which stays alive for the whole
 /// callback: the callback may close the port (`driver_exit`) and still emits after that.
-fn sock_of(port: &DriverPort) -> Option<(Arc<Sock>, Arc<PortHandle>)> {
+fn sock_of(port: &Port) -> Option<(Arc<Sock>, crate::drv::PortRef)> {
     let sock = port.native_data::<Sock>()?;
     let handle = sock.handle.upgrade()?;
     Some((sock, handle))
@@ -217,42 +215,42 @@ impl NativeDriver for TcpInet {
     }
 
     // Port of inet_drv.c (tcp_inet_stop).
-    fn stop(&self, port: &DriverPort) {
+    fn stop(&self, port: &Port) {
         if let Some((sock, _handle)) = sock_of(port) {
             tcp_inet_stop(&sock);
         }
     }
 
     // Port of inet_drv.c (tcp_inet_commandv).
-    fn output(&self, port: &DriverPort, data: &[u8]) {
+    fn output(&self, port: &Port, data: &[u8]) {
         if let Some((sock, _handle)) = sock_of(port) {
             command(&sock, Pid::from_data(port.caller()), data.to_vec());
         }
     }
 
     // Port of inet_drv.c (tcp_inet_commandv): the flattened command is queued as it is.
-    fn output_owned(&self, port: &DriverPort, data: Vec<u8>) {
+    fn output_owned(&self, port: &Port, data: Vec<u8>) {
         if let Some((sock, _handle)) = sock_of(port) {
             command(&sock, Pid::from_data(port.caller()), data);
         }
     }
 
     // Port of inet_drv.c (tcp_inet_commandv): refc binaries of the command stay referenced.
-    fn outputv_owned(&self, port: &DriverPort, pieces: arinsal_drv::CommandVector) {
+    fn outputv_owned(&self, port: &Port, pieces: crate::drv::CommandVector) {
         if let Some((sock, _handle)) = sock_of(port) {
             command_pieces(&sock, Pid::from_data(port.caller()), pieces);
         }
     }
 
     // Port of inet_drv.c (tcp_inet_ctl).
-    fn control(&self, port: &DriverPort, op: u32, data: &[u8]) -> Option<ControlReply> {
+    fn control(&self, port: &Port, op: u32, data: &[u8]) -> Option<ControlReply> {
         let (sock, _handle) = sock_of(port)?;
         let reply = control(&sock, Pid::from_data(port.caller()), op, data);
         Some(ControlReply::List(reply))
     }
 
     // Port of inet_drv.c (tcp_inet_input).
-    fn ready_input(&self, port: &DriverPort, _fd: i32) {
+    fn ready_input(&self, port: &Port, _fd: i32) {
         if let Some((sock, _handle)) = sock_of(port) {
             try_io(&sock, false);
             settle(&sock);
@@ -260,7 +258,7 @@ impl NativeDriver for TcpInet {
     }
 
     // Port of inet_drv.c (tcp_inet_output).
-    fn ready_output(&self, port: &DriverPort, _fd: i32) {
+    fn ready_output(&self, port: &Port, _fd: i32) {
         if let Some((sock, _handle)) = sock_of(port) {
             try_io(&sock, true);
             settle(&sock);
@@ -268,7 +266,7 @@ impl NativeDriver for TcpInet {
     }
 
     // Port of inet_drv.c (tcp_inet_timeout).
-    fn timeout(&self, port: &DriverPort) {
+    fn timeout(&self, port: &Port) {
         if let Some((sock, _handle)) = sock_of(port) {
             sock.inner.lock().timer_at = None;
             expire(&sock);
@@ -280,7 +278,7 @@ impl NativeDriver for TcpInet {
     fn stop_select(&self, _fd: i32) {}
 
     // Port of inet_drv.c (tcp_inet_process_exit).
-    fn process_exit(&self, port: &DriverPort, monitor: u64) {
+    fn process_exit(&self, port: &Port, monitor: u64) {
         if let Some((sock, _handle)) = sock_of(port) {
             acceptor_exited(&sock, monitor);
         }
@@ -292,21 +290,12 @@ fn settle(sock: &Arc<Sock>) {
     let Some(port) = sock.port() else {
         return;
     };
-    // One look at the socket state for all three, as the C callback reads its descriptor once.
-    let task_deadline = port.next_task_deadline();
-    let (timer, busy) = {
+    let timer = {
         let mut inner = sock.inner.lock();
         select_locked(&port, &mut inner);
-        let port_busy = port.sched_flags() & arinsal_drv::port_task::PTS_FLG_BUSY_PORT != 0;
-        (
-            timer_change(&mut inner, task_deadline),
-            (inner.busy != port_busy).then_some(inner.busy),
-        )
+        timer_change(&mut inner)
     };
     set_port_timer(&port, timer);
-    if let Some(busy) = busy {
-        port.set_busy_port(busy);
-    }
 }
 
 /// `driver_exit(port, 0)`: the peer closed an `{exit_on_close, true}` socket.
@@ -357,8 +346,8 @@ pub(crate) fn set_nosigpipe(fd: RawFd) {
 
 /// Install the driver state of a `tcp_inet` port (`tcp_inet_start` /
 /// `tcp_inet_copy` for `driver_create_port`).
-pub(crate) fn attach(runtime: &'static Runtime, handle: &Arc<PortHandle>, port: &DriverPort) {
-    let sock = Arc::new(Sock::new(handle.id(), runtime, handle, port));
+pub(crate) fn attach(runtime: &'static Runtime, port: &crate::drv::PortRef) {
+    let sock = Arc::new(Sock::new(port.id(), runtime, port));
     port.start_native(sock);
 }
 
@@ -375,10 +364,10 @@ fn tcp_inet_stop(sock: &Arc<Sock>) {
             inner.sendq.clear();
             inner.sendfile = None;
         } else {
-            flush_send(&mut inner);
+            flush_send(sock, &mut inner);
             inner.sendq.clear();
         }
-        inner.take_fd();
+        inner.take_fd(sock.port().as_deref());
         inner.phase = Phase::Closed;
         // Port of inet_drv.c (tcp_inet_stop, tcp_clear_output): a sender blocked on the
         // queue is released by the port's exit, not by a reply.
@@ -418,14 +407,20 @@ fn command(sock: &Arc<Sock>, caller: Pid, data: Vec<u8>) {
     let start = data.len() - payload.len();
     let outcome = {
         let mut inner = sock.inner.lock();
-        accept_send(&mut inner, SendData::Owned(data, start))
+        // init_caller overwrites `desc->caller` and `desc->caller_ref`.
+        inner.caller = None;
+        accept_send(
+            sock.port().as_deref(),
+            &mut inner,
+            SendData::Owned(data, start),
+        )
     };
     finish_command(sock, outcome, Some((caller, ids)));
 }
 
 /// `command` for a vector: the caller reference prefix is in the first element, the packet is
 /// everything after it, with refc binaries referenced (`tcp_sendv` over an `ErlIOVec`).
-fn command_pieces(sock: &Arc<Sock>, caller: Pid, pieces: arinsal_drv::CommandVector) {
+fn command_pieces(sock: &Arc<Sock>, caller: Pid, pieces: crate::drv::CommandVector) {
     let Some(CommandPiece::Bytes(first)) = pieces.first() else {
         return;
     };
@@ -435,76 +430,101 @@ fn command_pieces(sock: &Arc<Sock>, caller: Pid, pieces: arinsal_drv::CommandVec
     let start = first.len() - payload.len();
     let outcome = {
         let mut inner = sock.inner.lock();
-        accept_send(&mut inner, SendData::Pieces(pieces, start))
+        // init_caller_iov overwrites `desc->caller` and `desc->caller_ref`.
+        inner.caller = None;
+        accept_send(
+            sock.port().as_deref(),
+            &mut inner,
+            SendData::Pieces(pieces, start),
+        )
     };
     finish_command(sock, outcome, Some((caller, ids)));
 }
 
-/// What a send does once `tcp_sendv` decided: reply, or fail the socket.
-fn finish_command(sock: &Arc<Sock>, outcome: SendOutcome, reply: Option<(Pid, [u32; 3])>) {
+/// What a send does once `tcp_sendv` decided: reply, keep the reply pending on the busy
+/// port, or fail the socket.
+///
+/// Port of erts/emulator/drivers/common/inet_drv.c:12657 (tcp_inet_commandv), OTP-29.1.1:
+/// `tcp_sendv` returning 0 replies `ok`; returning 1 leaves `desc->caller` set, and the reply
+/// goes out when the queue drops to the low watermark or the send timer fires. `caller` is
+/// this command's `init_caller`; `None` (`dist_port_commandv`, `prt->caller` is NIL) keeps
+/// `desc->caller`.
+fn finish_command(sock: &Arc<Sock>, outcome: SendOutcome, caller: Option<(Pid, [u32; 3])>) {
     match outcome {
-        SendOutcome::Reply(error) => {
-            if let Some((caller, ids)) = reply {
-                emit(sock, Out::InetReply { caller, ids, error });
-            }
-        }
-        SendOutcome::Deferred { deadline } => {
-            if let (Some((caller, ids)), Some(port)) = (reply, sock.port()) {
-                port.set_busy_port(true);
-                let weak = Arc::downgrade(sock);
-                let _ = port.schedule_signal(ProcSig {
-                    caller: caller.data(),
-                    flags: PT_FLG_WAIT_BUSY,
-                    size: 0,
-                    deadline,
-                    callback: Box::new(move |_, op| {
-                        if let Some(sock) = weak.upgrade() {
-                            let error = match op {
-                                SigOp::Exec => {
-                                    let inner = sock.inner.lock();
-                                    inner.peer_closed.then(|| close_atom(&inner))
-                                }
-                                SigOp::Abort => Some("timeout"),
-                                SigOp::AbortNosuspend | SigOp::AbortClosed => Some("closed"),
-                            };
-                            emit(&sock, Out::InetReply { caller, ids, error });
-                        }
-                        0
-                    }),
-                });
+        SendOutcome::Reply(error) => inet_reply(sock, &mut sock.inner.lock(), caller, error),
+        SendOutcome::Busy => {
+            if let Some(caller) = caller {
+                sock.inner.lock().caller = Some(Box::new(caller));
             }
         }
         SendOutcome::Failed { error, active } => {
-            if let Some((caller, ids)) = reply {
-                emit(
-                    sock,
-                    Out::InetReply {
-                        caller,
-                        ids,
-                        error: Some(error),
-                    },
-                );
-            }
-            if active {
-                let owner = sock.handle().owner_pid();
-                if error == "econnreset" {
-                    emit(
-                        sock,
-                        Out::TcpError {
-                            owner,
-                            reason: "econnreset",
-                        },
-                    );
-                }
-                emit(sock, Out::TcpClosed { owner });
-                if sock.inner.lock().exit_on_close {
-                    driver_exit(sock);
-                }
-            }
-            send_empty_out_q_msgs(sock);
+            send_error_reported(sock, caller, error, active);
         }
     }
     settle(sock);
+}
+
+/// Report a failed send or shutdown: the messages of the active socket, then the reply to
+/// the sender.
+///
+/// Port of erts/emulator/drivers/common/inet_drv.c:13613 (tcp_send_or_shutdown_error),
+/// OTP-29.1.1, after the descriptor state changed (`send_or_shutdown_failed`).
+fn send_error_reported(
+    sock: &Arc<Sock>,
+    caller: Option<(Pid, [u32; 3])>,
+    error: &'static str,
+    active: bool,
+) {
+    if active {
+        let owner = sock.handle().owner_pid();
+        if error == "econnreset" {
+            emit(
+                sock,
+                Out::TcpError {
+                    owner,
+                    reason: "econnreset",
+                },
+            );
+        }
+        emit(sock, Out::TcpClosed { owner });
+        let exit_on_close = {
+            let mut inner = sock.inner.lock();
+            if inner.sendfile.is_none() {
+                inet_reply(sock, &mut inner, caller, Some(error));
+            }
+            inner.exit_on_close
+        };
+        if exit_on_close {
+            driver_exit(sock);
+        }
+    } else {
+        let mut inner = sock.inner.lock();
+        if inner.sendfile.is_none() {
+            inet_reply(sock, &mut inner, caller, Some(error));
+        }
+    }
+    send_empty_out_q_msgs(sock);
+}
+
+/// `{inet_reply, S, ok | {error, Reason}, CallerTag}` to `desc->caller`, which is then
+/// forgotten. `caller` is the caller of the running command, whose reply goes out before
+/// the callback returns, so it is not stored in the descriptor.
+///
+/// Port of erts/emulator/drivers/common/inet_drv.c:2618 (inet_reply_finish), OTP-29.1.1.
+fn inet_reply(
+    sock: &Sock,
+    inner: &mut Inner,
+    caller: Option<(Pid, [u32; 3])>,
+    error: Option<&'static str>,
+) {
+    if let Some((caller, ids)) = caller.or_else(|| inner.caller.take().map(|caller| *caller)) {
+        emit(sock, Out::InetReply { caller, ids, error });
+    }
+}
+
+/// `cancel_multi_timer(desc, port, &tcp_inet_send_timeout)` and `busy_on_send = 0`.
+fn cancel_send_timer(inner: &mut Inner) {
+    inner.send_timer = None;
 }
 
 /// `dist_port_commandv`: the driver's `outputv` with a distribution output buffer's I/O
@@ -514,20 +534,26 @@ fn finish_command(sock: &Arc<Sock>, outcome: SendOutcome, reply: Option<(Pid, [u
 ///
 /// Port of dist.c (`dist_port_commandv`) calling `tcp_inet_commandv` with
 /// `prt->caller = NIL`, so `init_caller` skips the ref header, OTP-29.1.1.
-pub(crate) fn dist_outputv(sock: &Arc<Sock>, eiov: arinsal_drv::CommandVector) {
+pub(crate) fn dist_outputv(sock: &Arc<Sock>, eiov: crate::drv::CommandVector) {
     let outcome = {
         let mut inner = sock.inner.lock();
-        accept_send(&mut inner, SendData::Pieces(eiov, 0))
+        accept_send(
+            sock.port().as_deref(),
+            &mut inner,
+            SendData::Pieces(eiov, 0),
+        )
     };
     finish_command(sock, outcome, None);
-    // tcp_sendv: set_busy_port(desc->inet.port, 1) at the high watermark.
-    settle(sock);
 }
 
 enum SendOutcome {
     Reply(Option<&'static str>),
-    Deferred { deadline: Option<Instant> },
-    Failed { error: &'static str, active: bool },
+    /// `tcp_sendv` returned 1: the port is busy and the reply waits in `desc->caller`.
+    Busy,
+    Failed {
+        error: &'static str,
+        active: bool,
+    },
 }
 
 /// Bytes handed to `tcp_sendv`: the port command keeps its flattened buffer (the
@@ -537,7 +563,7 @@ enum SendOutcome {
 enum SendData {
     Owned(Vec<u8>, usize),
     /// A command vector; the payload starts at the offset in its first element.
-    Pieces(arinsal_drv::CommandVector, usize),
+    Pieces(crate::drv::CommandVector, usize),
 }
 
 impl SendData {
@@ -596,7 +622,7 @@ impl SendData {
     }
 }
 
-fn accept_send(inner: &mut Inner, payload: SendData) -> SendOutcome {
+fn accept_send(port: Option<&Port>, inner: &mut Inner, payload: SendData) -> SendOutcome {
     // Port of erts/emulator/drivers/common/inet_drv.c:13736-13847 (tcp_sendv), OTP-29.1.1.
     // With `{exit_on_close, false}` an EOF only closes the read side (desc_close_read); the
     // socket stays connected for sending until the send fails or it is closed.
@@ -608,7 +634,7 @@ fn accept_send(inner: &mut Inner, payload: SendData) -> SendOutcome {
     }
     // Port of inet_drv.c (tcp_inet_commandv): a send after a pending shutdown(write).
     if inner.pending_shut != 0 {
-        return send_or_shutdown_failed(inner, libc::EPIPE);
+        return send_or_shutdown_failed(port, inner, libc::EPIPE);
     }
     let len = payload.len();
     // inet_drv.c:13745-13761: TCP_PB_1/2/4 headers; htype 3 is TCP_PB_4.
@@ -639,13 +665,18 @@ fn accept_send(inner: &mut Inner, payload: SendData) -> SendOutcome {
             if inner.send_timeout == 0 {
                 return SendOutcome::Reply(Some("timeout"));
             }
+            // INET_F_BUSY marks the sender for the low watermark.
             inner.busy = true;
-            let deadline = if inner.send_timeout < 0 {
-                None
-            } else {
-                Some(Instant::now() + Duration::from_millis(inner.send_timeout as u64))
-            };
-            return SendOutcome::Deferred { deadline };
+            if let Some(port) = port {
+                port.set_busy_port(true);
+            }
+            if inner.send_timeout >= 0 {
+                // busy_on_send = 1; add_multi_timer(.., tcp_inet_send_timeout).
+                inner.send_timer = Some(Box::new(
+                    Instant::now() + Duration::from_millis(inner.send_timeout as u64),
+                ));
+            }
+            return SendOutcome::Busy;
         }
         return SendOutcome::Reply(None);
     }
@@ -675,7 +706,7 @@ fn accept_send(inner: &mut Inner, payload: SendData) -> SendOutcome {
     let n = if n < 0 {
         let err = last_errno();
         if err != libc::EAGAIN && err != libc::EWOULDBLOCK && err != libc::EINTR {
-            return send_failed(inner, err);
+            return send_failed(port, inner, err);
         }
         0
     } else {
@@ -693,7 +724,7 @@ fn accept_send(inner: &mut Inner, payload: SendData) -> SendOutcome {
     SendOutcome::Reply(None)
 }
 
-fn send_failed(inner: &mut Inner, err: i32) -> SendOutcome {
+fn send_failed(port: Option<&Port>, inner: &mut Inner, err: i32) -> SendOutcome {
     // Port of inet_drv.c:13690 (tcp_send_error), OTP-29.1.1: an EPIPE that is not the result
     // of our own shutdown(write) is a reset by the peer.
     let err = if err == libc::EPIPE && !inner.shutdown_wr_done {
@@ -701,17 +732,24 @@ fn send_failed(inner: &mut Inner, err: i32) -> SendOutcome {
     } else {
         err
     };
-    send_or_shutdown_failed(inner, err)
+    send_or_shutdown_failed(port, inner, err)
 }
 
 /// Port of inet_drv.c:13613 (tcp_send_or_shutdown_error), OTP-29.1.1.
-fn send_or_shutdown_failed(inner: &mut Inner, err: i32) -> SendOutcome {
+fn send_or_shutdown_failed(port: Option<&Port>, inner: &mut Inner, err: i32) -> SendOutcome {
     let show = inner.show_econnreset && err == libc::ECONNRESET;
+    // If the port is busy, the sender's busy state and its send timer go first.
+    if inner.busy {
+        cancel_send_timer(inner);
+        inner.busy = false;
+        if let Some(port) = port {
+            port.set_busy_port(false);
+        }
+    }
     inner.reset = show;
     inner.peer_closed = true;
     inner.sendq.clear();
-    inner.busy = false;
-    inner.take_fd();
+    inner.take_fd(port);
     let active = active_is(&inner.active);
     if active {
         inner.closed_sent = true;
@@ -742,10 +780,10 @@ fn dispatch(sock: &Arc<Sock>, caller: Pid, cmd: i64, data: &[u8]) -> ControlByte
                 if inner.sendfile.is_some() {
                     inner.sendq.clear();
                 } else {
-                    let _ = flush_send(&mut inner);
+                    let _ = flush_send(sock, &mut inner);
                     inner.sendq.clear();
                 }
-                inner.take_fd();
+                inner.take_fd(sock.port().as_deref());
                 inner.phase = Phase::Closed;
                 ok_small()
             }
@@ -762,7 +800,7 @@ fn dispatch(sock: &Arc<Sock>, caller: Pid, cmd: i64, data: &[u8]) -> ControlByte
             REQ_NAME => sockname(&inner).into(),
             REQ_PEER => peername(&inner).into(),
             REQ_SETOPTS => {
-                let (reply, action, passive) = setopts(&mut inner, data);
+                let (reply, action, passive) = setopts(sock.port().as_deref(), &mut inner, data);
                 setopts_action = action;
                 emit_passive |= passive;
                 reply
@@ -784,7 +822,14 @@ fn dispatch(sock: &Arc<Sock>, caller: Pid, cmd: i64, data: &[u8]) -> ControlByte
             REQ_GETSTATUS => getstatus(&inner).into(),
             TCP_REQ_RECV => recv_req(&mut inner, caller, data).into(),
             TCP_REQ_SHUTDOWN => shutdown_sock(&mut inner, data).into(),
-            TCP_REQ_SENDFILE => sendfile_req(&mut inner, data, &mut sendfile_end).into(),
+            TCP_REQ_SENDFILE => sendfile_req(
+                sock,
+                sock.port().as_deref(),
+                &mut inner,
+                data,
+                &mut sendfile_end,
+            )
+            .into(),
             _ => err_bytes("exbadport").into(),
         }
     };
@@ -1085,7 +1130,7 @@ fn connect_socket(sock: &Arc<Sock>, inner: &mut Inner, caller: Pid, data: &[u8])
         if timeout == 0 {
             // A zero timer is already due. erts closes the socket
             // (tcp_inet_timeout) and replies `{error, timeout}`.
-            inner.take_fd();
+            inner.take_fd(sock.port().as_deref());
             inner.phase = Phase::Closed;
             emit(
                 sock,
@@ -1143,11 +1188,7 @@ fn accept_socket(sock: &Arc<Sock>, inner: &mut Inner, caller: Pid, data: &[u8]) 
                 );
             } else {
                 // Port of inet_drv.c (INET_REQ_ACCEPT: driver_monitor_process on the caller).
-                let monitor = inner
-                    .port
-                    .as_ref()
-                    .and_then(|port| port.upgrade())
-                    .and_then(|port| port.monitor(caller.data()));
+                let monitor = sock.port().and_then(|port| port.monitor(caller.data()));
                 inner.accept_q.push_back(Waiter {
                     caller,
                     aref,
@@ -1206,7 +1247,8 @@ fn install_accepted(listen: &Arc<Sock>, fd: OwnedFd, caller: Pid, aref: u16) {
     let name = listen.handle().port_name();
     let mut fd = Some(fd);
     // Port of erts/emulator/drivers/common/inet_drv.c:11829-11839 (tcp_inet_copy), OTP-29.1.1.
-    let created = crate::port::alloc_inet_port(runtime, caller, name, driver(), |handle, port| {
+    let listen_port = listen.handle();
+    let created = crate::port::io::create_port(&listen_port, caller.data(), &name, |port| {
         let fd = fd.take().expect("accepted descriptor");
         // Port of inet_drv.c:11795 (tcp_inet_copy), OTP-29.1.1.
         // `active` is not copied here; prim_inet:accept_opts sets it afterwards.
@@ -1214,7 +1256,6 @@ fn install_accepted(listen: &Arc<Sock>, fd: OwnedFd, caller: Pid, aref: u16) {
             let inner = listen.inner.lock();
             Inner {
                 fd: Some(SockFd::new(fd)),
-                port: Some(port.weak()),
                 domain: inner.domain,
                 family_code: inner.family_code,
                 phase: Phase::Connected,
@@ -1237,34 +1278,22 @@ fn install_accepted(listen: &Arc<Sock>, fd: OwnedFd, caller: Pid, aref: u16) {
                 ..Inner::default()
             }
         };
-        let sock = Arc::new(Sock::with_inner(handle.id(), runtime, handle, born));
+        let sock = Arc::new(Sock::with_inner(port.id(), runtime, port, born));
         port.start_native(sock);
     });
-    let (id, handle, port) = match created {
-        Ok(created) => created,
-        Err(crate::port::InetPortAllocError::SystemLimit) => {
-            emit(
-                listen,
-                Out::AsyncError {
-                    caller,
-                    aref,
-                    reason: "system_limit",
-                },
-            );
-            return;
-        }
-        Err(crate::port::InetPortAllocError::NoMemory) => {
-            emit(
-                listen,
-                Out::AsyncError {
-                    caller,
-                    aref,
-                    reason: "enomem",
-                },
-            );
-            return;
-        }
+    let Some(port) = created else {
+        // inet_drv.c:11831-11836 (tcp_inet_copy): driver_create_port failed.
+        emit(
+            listen,
+            Out::AsyncError {
+                caller,
+                aref,
+                reason: "system_limit",
+            },
+        );
+        return;
     };
+    let id = port.id();
     // Port of inet_drv.c:2514 (send_async_ok_port), OTP-29.1.1.
     emit(
         listen,
@@ -1274,8 +1303,10 @@ fn install_accepted(listen: &Arc<Sock>, fd: OwnedFd, caller: Pid, aref: u16) {
             port: id,
         },
     );
-    if let Some(sock) = handle.tcp_driver_data() {
-        port.serialized(|| settle(&sock));
+    // The new port stays locked by this thread until the listen port's callback returns
+    // (erts_port_handle_xports).
+    if let Some(sock) = port.tcp_driver_data() {
+        settle(&sock);
     }
 }
 
@@ -1369,7 +1400,11 @@ enum SetoptsAction {
     Recv,
 }
 
-fn setopts(inner: &mut Inner, data: &[u8]) -> (ControlBytes, SetoptsAction, bool) {
+fn setopts(
+    port: Option<&Port>,
+    inner: &mut Inner,
+    data: &[u8],
+) -> (ControlBytes, SetoptsAction, bool) {
     // Port of inet_drv.c:6871, 7950-7980 (inet_set_opts), OTP-29.1.1.
     let old_active = inner.active_value;
     let old_was_active = active_is(&inner.active);
@@ -1384,7 +1419,7 @@ fn setopts(inner: &mut Inner, data: &[u8]) -> (ControlBytes, SetoptsAction, bool
         }
         let val = i32::from_be_bytes(data[i..i + 4].try_into().unwrap());
         i += 4;
-        if !apply_opt(inner, code, val, data, &mut i, &mut emit_passive) {
+        if !apply_opt(port, inner, code, val, data, &mut i, &mut emit_passive) {
             return (err_small("einval"), SetoptsAction::None, false);
         }
     }
@@ -1407,6 +1442,7 @@ fn setopts(inner: &mut Inner, data: &[u8]) -> (ControlBytes, SetoptsAction, bool
 }
 
 fn apply_opt(
+    port: Option<&Port>,
     inner: &mut Inner,
     code: u8,
     val: i32,
@@ -1564,7 +1600,7 @@ fn apply_opt(
                 }
                 inner.msgq_low = val;
             }
-            apply_msgq_limits(inner);
+            apply_msgq_limits(port, inner);
         }
         OPT_SEND_TIMEOUT => inner.send_timeout = val,
         OPT_SEND_TIMEOUT_CLOSE => inner.send_timeout_close = val != 0,
@@ -2627,7 +2663,7 @@ fn input_count(inner: &mut Inner, len: usize) {
 /// Port of erts/emulator/drivers/common/inet_drv.c:14295-14361 (`tcp_inet_output`
 /// send loop), OTP-29.1.1: `driver_peekq`, one `sock_sendv` of at most `MAX_VSIZE`
 /// entries, then `driver_deq` of the bytes written. Queued bytes are not copied.
-fn flush_send(inner: &mut Inner) -> Option<i32> {
+fn flush_send(sock: &Sock, inner: &mut Inner) -> Option<i32> {
     // Port of erts/emulator/drivers/common/inet_drv.c:14291-14295, OTP-29.1.1: with
     // TCP_ADDF_SENDFILE set, output goes through tcp_inet_sendfile, which sends only the
     // `ioq_skip` bytes queued before the file; the rest waits for the file to finish.
@@ -2651,7 +2687,7 @@ fn flush_send(inner: &mut Inner) -> Option<i32> {
             break;
         }
     }
-    release_unbusy(inner);
+    release_unbusy(sock, inner);
     None
 }
 
@@ -2810,9 +2846,19 @@ impl SendQueue {
     }
 }
 
-fn release_unbusy(inner: &mut Inner) {
+/// The queue dropped to the low watermark: a busy sender is released and gets `ok`.
+///
+/// Port of erts/emulator/drivers/common/inet_drv.c:14350-14360 (tcp_inet_output) and
+/// :14006-14021 (tcp_sendfile_completed), OTP-29.1.1.
+fn release_unbusy(sock: &Sock, inner: &mut Inner) {
     if inner.busy && inner.sendq.size() <= inner.low.max(0) as usize {
         inner.busy = false;
+        if let Some(port) = sock.port() {
+            port.set_busy_port(false);
+        }
+        // If we have a timer then cancel it, and send ok to the client.
+        cancel_send_timer(inner);
+        inet_reply(sock, inner, None, None);
     }
 }
 
@@ -2843,7 +2889,13 @@ enum SendfileEnd {
 // Port of erts/emulator/drivers/common/inet_drv.c:12380-12441 (TCP_REQ_SENDFILE with
 // HAVE_SENDFILE), OTP-29.1.1.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn sendfile_req(inner: &mut Inner, data: &[u8], end: &mut Option<SendfileEnd>) -> Vec<u8> {
+fn sendfile_req(
+    sock: &Sock,
+    port: Option<&Port>,
+    inner: &mut Inner,
+    data: &[u8],
+    end: &mut Option<SendfileEnd>,
+) -> Vec<u8> {
     const REQUIRED_LEN: usize = std::mem::size_of::<i32>() + std::mem::size_of::<u64>() * 2;
     if data.len() != REQUIRED_LEN {
         return err_bytes("einval");
@@ -2870,14 +2922,20 @@ fn sendfile_req(inner: &mut Inner, data: &[u8], end: &mut Option<SendfileEnd>) -
     }));
     // See if we can finish sending without selecting & rescheduling. An unfinished
     // file keeps the socket selected for write in `io_loop`.
-    *end = tcp_inet_sendfile(inner);
+    *end = tcp_inet_sendfile(sock, port, inner);
     ok_bytes(&[])
 }
 
 // Port of erts/emulator/drivers/common/inet_drv.c:12442-12444 (TCP_REQ_SENDFILE without
 // HAVE_SENDFILE), OTP-29.1.1: configure checks sendfile only on Linux, the BSDs and Darwin.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn sendfile_req(_inner: &mut Inner, _data: &[u8], _end: &mut Option<SendfileEnd>) -> Vec<u8> {
+fn sendfile_req(
+    _sock: &Sock,
+    _port: Option<&Port>,
+    _inner: &mut Inner,
+    _data: &[u8],
+    _end: &mut Option<SendfileEnd>,
+) -> Vec<u8> {
     err_bytes("enotsup")
 }
 
@@ -2885,7 +2943,7 @@ fn sendfile_req(_inner: &mut Inner, _data: &[u8], _end: &mut Option<SendfileEnd>
 ///
 /// Port of erts/emulator/drivers/common/inet_drv.c:14077-14227 (tcp_inet_sendfile),
 /// OTP-29.1.1.
-fn tcp_inet_sendfile(inner: &mut Inner) -> Option<SendfileEnd> {
+fn tcp_inet_sendfile(sock: &Sock, port: Option<&Port>, inner: &mut Inner) -> Option<SendfileEnd> {
     enum Step {
         Blocked,
         Completed,
@@ -2949,12 +3007,12 @@ fn tcp_inet_sendfile(inner: &mut Inner) -> Option<SendfileEnd> {
     };
     match step {
         Step::Blocked => None,
-        Step::Completed => Some(tcp_sendfile_completed(inner)),
+        Step::Completed => Some(tcp_sendfile_completed(sock, inner)),
         Step::SocketError(err) => {
             let reason = tcp_sendfile_aborted(err);
             // tcp_send_error closes the socket; the sendfile state stays until the port
             // stops, as in erts.
-            let SendOutcome::Failed { error, active } = send_failed(inner, err) else {
+            let SendOutcome::Failed { error, active } = send_failed(port, inner, err) else {
                 unreachable!("send_failed always fails");
             };
             Some(SendfileEnd::Aborted {
@@ -3009,11 +3067,11 @@ fn sendfile_chunk(s: RawFd, file: RawFd, offset: u64, bytes_to_send: u64) -> (i6
 
 /// Port of erts/emulator/drivers/common/inet_drv.c:13987-14046 (tcp_sendfile_completed),
 /// OTP-29.1.1.
-fn tcp_sendfile_completed(inner: &mut Inner) -> SendfileEnd {
+fn tcp_sendfile_completed(sock: &Sock, inner: &mut Inner) -> SendfileEnd {
     // Clears TCP_ADDF_SENDFILE and closes the dup'ed descriptor.
     let bytes_sent = inner.sendfile.take().map_or(0, |sf| sf.bytes_sent);
     // Busy status was deferred until now; more data may have been queued meanwhile.
-    release_unbusy(inner);
+    release_unbusy(sock, inner);
     // An empty queue deselects FD_WRITE in `io_loop`; `finish_sendfile` sends the
     // empty_out_q messages before the sendfile result.
     SendfileEnd::Completed { bytes_sent }
@@ -3088,7 +3146,7 @@ const _: () = assert!(std::mem::size_of::<Sock>() <= 368);
 pub(crate) struct Sock {
     id: Term,
     runtime: &'static Runtime,
-    handle: Weak<PortHandle>,
+    handle: crate::drv::WeakPortRef,
     /// `tcp_inet_stop` ran: the port no longer has socket data.
     stopped: AtomicBool,
     inner: Mutex<Inner>,
@@ -3107,33 +3165,20 @@ impl Sock {
         self.inner.lock().sendq.size()
     }
 
-    fn new(
-        id: Term,
-        runtime: &'static Runtime,
-        handle: &Arc<PortHandle>,
-        port: &DriverPort,
-    ) -> Self {
-        Self::with_inner(
-            id,
-            runtime,
-            handle,
-            Inner {
-                port: Some(port.weak()),
-                ..Inner::default()
-            },
-        )
+    fn new(id: Term, runtime: &'static Runtime, port: &crate::drv::PortRef) -> Self {
+        Self::with_inner(id, runtime, port, Inner::default())
     }
 
     fn with_inner(
         id: Term,
         runtime: &'static Runtime,
-        handle: &Arc<PortHandle>,
+        handle: &crate::drv::PortRef,
         inner: Inner,
     ) -> Self {
         Self {
             id,
             runtime,
-            handle: Arc::downgrade(handle),
+            handle: handle.downgrade(),
             stopped: AtomicBool::new(false),
             inner: Mutex::new(inner),
             io: Mutex::new(()),
@@ -3148,20 +3193,20 @@ impl Sock {
         self.stopped.load(Ordering::Acquire)
     }
 
-    fn handle(&self) -> Arc<PortHandle> {
+    fn handle(&self) -> crate::drv::PortRef {
         self.handle.upgrade().expect("live inet port handle")
     }
 
-    /// The `DriverPort` this socket is the driver data of.
-    fn port(&self) -> Option<arinsal_drv::PortRef> {
-        let handle = self.handle.upgrade()?;
-        Some(arinsal_drv::PortRef::new(handle))
+    /// The `Port` this socket is the driver data of.
+    fn port(&self) -> Option<crate::drv::PortRef> {
+        self.handle.upgrade()
     }
 }
 
 impl Drop for Sock {
     fn drop(&mut self) {
-        drop(self.inner.get_mut().take_fd());
+        let port = self.handle.upgrade();
+        drop(self.inner.get_mut().take_fd(port.as_deref()));
     }
 }
 
@@ -3225,11 +3270,8 @@ struct Waiter {
 }
 
 /// `driver_demonitor_process` once an accept no longer waits.
-fn demonitor_waiter(inner: &Inner, waiter: &Waiter) {
-    if let (Some(monitor), Some(port)) = (
-        waiter.monitor,
-        inner.port.as_ref().and_then(|port| port.upgrade()),
-    ) {
+fn demonitor_waiter(port: Option<&Port>, waiter: &Waiter) {
+    if let (Some(monitor), Some(port)) = (waiter.monitor, port) {
         port.demonitor(monitor);
     }
 }
@@ -3280,8 +3322,6 @@ impl From<VecDeque<Waiter>> for WaiterQueue {
 
 struct Inner {
     fd: Option<SockFd>,
-    /// The `DriverPort` of this socket (`desc->inet.port`).
-    port: Option<arinsal_drv::WeakPortRef>,
     /// The deadline the port timer is armed for (`driver_set_timer`).
     timer_at: Option<Instant>,
     domain: i32,
@@ -3346,7 +3386,15 @@ struct Inner {
     // Boxed on purpose: the pointer is 8 bytes where an empty `Vec` is 24.
     #[allow(clippy::box_collection)]
     pending: Option<Box<Vec<(Pid, u16)>>>,
+    /// `desc->inet.caller` and `caller_ref` (allocated, as `caller_ref.tag_buf`) of the
+    /// sender whose reply waits on the busy port (`tcp_sendv` returned 1); reset by the reply
+    /// (inet_reply_finish).
+    caller: Option<Box<(Pid, [u32; 3])>>,
+    /// `INET_F_BUSY`: a sender waits for the queue to drop to the low watermark.
     busy: bool,
+    /// `desc->busy_on_send`: the `tcp_inet_send_timeout` multi-timer (`MultiTimerData`) and
+    /// when it fires.
+    send_timer: Option<Box<Instant>>,
     peer_closed: bool,
     /// `TCP_ADDF_PENDING_SHUT_WR` (1) / `TCP_ADDF_PENDING_SHUT_RDWR` (2): shutdown once the
     /// output queue has drained. The flag stays set afterwards, as in erts.
@@ -3404,10 +3452,10 @@ impl Inner {
     }
 
     // Port of erts/emulator/drivers/common/inet_drv.c:11473 (tcp_desc_close), OTP-29.1.1.
-    fn take_fd(&mut self) -> Option<SockFd> {
+    fn take_fd(&mut self, port: Option<&Port>) -> Option<SockFd> {
         let fd = self.fd.take()?;
-        if let Some(port) = self.port.as_ref().and_then(|port| port.upgrade()) {
-            use arinsal_drv::{SELECT_READ, SELECT_USE, SELECT_WRITE};
+        if let Some(port) = port {
+            use crate::drv::{SELECT_READ, SELECT_USE, SELECT_WRITE};
             port.select(fd.select_fd, SELECT_READ | SELECT_WRITE | SELECT_USE, false);
         }
         Some(fd)
@@ -3418,7 +3466,6 @@ impl Default for Inner {
     fn default() -> Self {
         Self {
             fd: None,
-            port: None,
             timer_at: None,
             domain: libc::AF_INET,
             family_code: AF_INET_CODE,
@@ -3471,7 +3518,9 @@ impl Default for Inner {
             accept_q: WaiterQueue::default(),
             connect: None,
             pending: None,
+            caller: None,
             busy: false,
+            send_timer: None,
             peer_closed: false,
             pending_shut: 0,
             shutdown_wr_done: false,
@@ -3702,9 +3751,9 @@ fn setopt_prio_tos_trick(
     res == 0 || !propagate
 }
 
-fn apply_msgq_limits(inner: &Inner) {
+fn apply_msgq_limits(port: Option<&Port>, inner: &Inner) {
     // Port of inet_drv.c:7081 (`erl_drv_busy_msgq_limits`), OTP-29.1.1.
-    let Some(port) = inner.port.as_ref().and_then(|port| port.upgrade()) else {
+    let Some(port) = port else {
         return;
     };
     port.set_msgq_limits(inner.msgq_low as usize, inner.msgq_high as usize);
@@ -4669,7 +4718,7 @@ fn data_term_with_options(
     let rest = bytes.len() - hsz;
     let mut tail = match source {
         // Port of io.c (driver_deliver_term, ERL_DRV_BINARY): a large binary is referenced.
-        Some((bin, offset)) if rest > arinsal_drv::ERL_ONHEAP_BINARY_LIMIT => {
+        Some((bin, offset)) if rest > crate::drv::ERL_ONHEAP_BINARY_LIMIT => {
             builder.refc_slice(bin, offset + hsz, rest).ok()?
         }
         _ => builder.binary(&bytes[hsz..]).ok()?,
@@ -4747,7 +4796,7 @@ fn try_io(sock: &Arc<Sock>, writable_ready: bool) {
 /// Port of erts/emulator/drivers/common/inet_drv.c:14289-14361, OTP-29.1.1
 /// (`tcp_inet_output`, connected branch): send from the driver queue until it is
 /// empty or the socket would block, and drop the busy state at the low watermark
-/// (`release_unbusy`; deferred replies are queued as tasks on the busy port).
+/// (`release_unbusy` replies to the busy sender).
 /// The output callback runs whether or not the owner has a receive pending, so a
 /// passive socket whose owner is blocked in `gen_tcp:send/2` still drains. The
 /// write selection follows the queue: `sock_select` selects for write only while
@@ -4759,7 +4808,7 @@ fn tcp_inet_output(sock: &Arc<Sock>) {
         // Port of erts/emulator/drivers/common/inet_drv.c:14291-14295, OTP-29.1.1: with
         // TCP_ADDF_SENDFILE set, output continues the file instead of the queue.
         if inner.phase == Phase::Connected && inner.sendfile.is_some() {
-            let end = tcp_inet_sendfile(&mut inner);
+            let end = tcp_inet_sendfile(sock, sock.port().as_deref(), &mut inner);
             drop(inner);
             if let Some(end) = end {
                 finish_sendfile(sock, end);
@@ -4769,7 +4818,7 @@ fn tcp_inet_output(sock: &Arc<Sock>) {
         if inner.phase != Phase::Connected || inner.sendq.is_empty() {
             return;
         }
-        let (err, shutdown_error) = match flush_send(&mut inner) {
+        let (err, shutdown_error) = match flush_send(sock, &mut inner) {
             Some(err) => (err, false),
             None => {
                 let failed = if inner.sendq.is_empty() && inner.pending_shut != 0 {
@@ -4789,33 +4838,17 @@ fn tcp_inet_output(sock: &Arc<Sock>) {
         // (tcp_send_or_shutdown_error), OTP-29.1.1: the blocked senders get the
         // error reply; an active socket also gets `tcp_closed`.
         let outcome = if shutdown_error {
-            send_or_shutdown_failed(&mut inner, err)
+            send_or_shutdown_failed(sock.port().as_deref(), &mut inner, err)
         } else {
-            send_failed(&mut inner, err)
+            send_failed(sock.port().as_deref(), &mut inner, err)
         };
         match outcome {
             SendOutcome::Failed { error, active } => (error, active),
-            SendOutcome::Reply(_) | SendOutcome::Deferred { .. } => return,
+            SendOutcome::Reply(_) | SendOutcome::Busy => return,
         }
     };
     let (error, active) = failure;
-    if active {
-        let owner = sock.handle().owner_pid();
-        if error == "econnreset" {
-            emit(
-                sock,
-                Out::TcpError {
-                    owner,
-                    reason: "econnreset",
-                },
-            );
-        }
-        emit(sock, Out::TcpClosed { owner });
-        if sock.inner.lock().exit_on_close {
-            driver_exit(sock);
-        }
-    }
-    send_empty_out_q_msgs(sock);
+    send_error_reported(sock, None, error, active);
 }
 
 fn deliver_pending_close(sock: &Arc<Sock>) {
@@ -4870,7 +4903,7 @@ fn satisfy(sock: &Arc<Sock>) {
     }
 }
 
-fn take_packets(handle: &PortHandle, port: Term, inner: &mut Inner, outs: &mut Outs) -> bool {
+fn take_packets(handle: &Port, port: Term, inner: &mut Inner, outs: &mut Outs) -> bool {
     if inner.phase != Phase::Connected {
         return false;
     }
@@ -4964,7 +4997,7 @@ fn take_packets(handle: &PortHandle, port: Term, inner: &mut Inner, outs: &mut O
     false
 }
 
-fn packet_error(handle: &PortHandle, inner: &mut Inner, outs: &mut Outs) -> bool {
+fn packet_error(handle: &Port, inner: &mut Inner, outs: &mut Outs) -> bool {
     // Port of inet_drv.c:13170 (tcp_recv → tcp_recv_error EMSGSIZE), OTP-29.1.1.
     if let Some(recv) = inner.recv.take() {
         drop_pending(inner, recv.caller, recv.aref);
@@ -4975,7 +5008,7 @@ fn packet_error(handle: &PortHandle, inner: &mut Inner, outs: &mut Outs) -> bool
         });
     }
     rbuf_reset(inner);
-    inner.take_fd();
+    inner.take_fd(Some(handle));
     inner.phase = Phase::Closed;
     let active = active_is(&inner.active) && !inner.closed_sent;
     if active {
@@ -5430,7 +5463,7 @@ fn pull(sock: &Arc<Sock>) -> Option<&'static str> {
                 && (inner.htype != 0 || active_is(&inner.active))
                 && (inner.htype != 0
                     || rbuf_len(&inner).saturating_add(read_size)
-                        > arinsal_drv::ERL_ONHEAP_BINARY_LIMIT)
+                        > crate::drv::ERL_ONHEAP_BINARY_LIMIT)
                 && rbuf_stage(&mut inner, read_size);
             if !staged {
                 rbuf_unstage(&mut inner);
@@ -5485,7 +5518,7 @@ fn pull(sock: &Arc<Sock>) -> Option<&'static str> {
                 }
             }
         }
-        let _ = flush_send(&mut inner);
+        let _ = flush_send(sock, &mut inner);
         (eof, bytes_read, read_error)
     };
     read_error.or_else(|| eof.then_some("closed"))
@@ -5506,7 +5539,7 @@ fn pull_accept(sock: &Arc<Sock>) {
                     let mut inner = sock.inner.lock();
                     inner.accept_q.pop_front().inspect(|waiter| {
                         drop_pending(&mut inner, waiter.caller, waiter.aref);
-                        demonitor_waiter(&inner, waiter);
+                        demonitor_waiter(sock.port().as_deref(), waiter);
                     })
                 };
                 if let Some(waiter) = waiter {
@@ -5518,7 +5551,7 @@ fn pull_accept(sock: &Arc<Sock>) {
                     let mut inner = sock.inner.lock();
                     inner.accept_q.pop_front().inspect(|waiter| {
                         drop_pending(&mut inner, waiter.caller, waiter.aref);
-                        demonitor_waiter(&inner, waiter);
+                        demonitor_waiter(sock.port().as_deref(), waiter);
                     })
                 };
                 if let Some(waiter) = waiter {
@@ -5545,7 +5578,12 @@ fn on_eof(sock: &Arc<Sock>, read_error: &'static str) {
         let mut inner = sock.inner.lock();
         if !inner.peer_closed && inner.busy {
             inner.sendq.clear();
+            cancel_send_timer(&mut inner);
             inner.busy = false;
+            if let Some(port) = sock.port() {
+                port.set_busy_port(false);
+            }
+            inet_reply(sock, &mut inner, None, Some("closed"));
         }
     }
     let (active, exit_on_close, owner, reason) = {
@@ -5590,7 +5628,7 @@ fn on_eof(sock: &Arc<Sock>, read_error: &'static str) {
         }
         if !active {
             if inner.exit_on_close {
-                inner.take_fd();
+                inner.take_fd(sock.port().as_deref());
             }
             let recv = inner.recv.take();
             if let Some(recv) = recv {
@@ -5679,8 +5717,8 @@ fn sock_select(sock: &Arc<Sock>) {
     select_locked(&port, &mut sock.inner.lock());
 }
 
-fn select_locked(port: &DriverPort, inner: &mut Inner) {
-    use arinsal_drv::{SELECT_READ, SELECT_USE, SELECT_WRITE};
+fn select_locked(port: &Port, inner: &mut Inner) {
+    use crate::drv::{SELECT_READ, SELECT_USE, SELECT_WRITE};
     let readable = match inner.phase {
         Phase::Listening => !inner.accept_q.is_empty(),
         Phase::Connected => {
@@ -5717,14 +5755,17 @@ fn select_locked(port: &DriverPort, inner: &mut Inner) {
 }
 
 /// The nearest accept, connect, receive or send deadline.
-fn next_deadline(inner: &Inner, task_deadline: Option<Instant>) -> Option<Instant> {
+fn next_deadline(inner: &Inner) -> Option<Instant> {
     let waiters = inner
         .accept_q
         .iter()
         .chain(inner.connect.as_deref())
         .filter_map(|waiter| waiter.deadline);
     let recv = inner.recv.as_ref().and_then(|recv| recv.deadline);
-    waiters.chain(recv).chain(task_deadline).min()
+    waiters
+        .chain(recv)
+        .chain(inner.send_timer.as_deref().copied())
+        .min()
 }
 
 /// Keep the port timer at the nearest deadline.
@@ -5733,8 +5774,8 @@ fn next_deadline(inner: &Inner, task_deadline: Option<Instant>) -> Option<Instan
 /// erts/emulator/drivers/common/inet_drv.c, OTP-29.1.1: the timer expires as a port
 /// timeout task (`tcp_inet_timeout`) that a scheduler executes.
 /// The new port timer deadline when it differs from the armed one.
-fn timer_change(inner: &mut Inner, task_deadline: Option<Instant>) -> Option<Option<Instant>> {
-    let next = next_deadline(inner, task_deadline);
+fn timer_change(inner: &mut Inner) -> Option<Option<Instant>> {
+    let next = next_deadline(inner);
     if next == inner.timer_at {
         return None;
     }
@@ -5742,7 +5783,7 @@ fn timer_change(inner: &mut Inner, task_deadline: Option<Instant>) -> Option<Opt
     Some(next)
 }
 
-fn set_port_timer(port: &DriverPort, timer: Option<Option<Instant>>) {
+fn set_port_timer(port: &Port, timer: Option<Option<Instant>>) {
     match timer {
         None => {}
         Some(Some(at)) => {
@@ -5761,10 +5802,6 @@ fn set_port_timer(port: &DriverPort, timer: Option<Option<Instant>>) {
 fn expire(sock: &Arc<Sock>) {
     let now = Instant::now();
     let port = sock.port();
-    let expired_sends = port
-        .as_ref()
-        .map_or(0, |port| port.expire_task_deadlines(now));
-    let busy_waits_remain = port.as_ref().is_some_and(|port| port.has_busy_wait_tasks());
     let (due, close) = {
         let mut inner = sock.inner.lock();
         let mut due = Vec::new();
@@ -5772,7 +5809,7 @@ fn expire(sock: &Arc<Sock>) {
         while let Some(waiter) = inner.accept_q.pop_front() {
             if waiter.deadline.is_some_and(|at| at <= now) {
                 drop_pending(&mut inner, waiter.caller, waiter.aref);
-                demonitor_waiter(&inner, &waiter);
+                demonitor_waiter(port.as_deref(), &waiter);
                 due.push((waiter.caller, waiter.aref));
             } else {
                 keep.push_back(waiter);
@@ -5793,12 +5830,23 @@ fn expire(sock: &Arc<Sock>) {
             // timer closes the socket, then replies `{error, timeout}`.
             let waiter = inner.connect.take().unwrap();
             drop_pending(&mut inner, waiter.caller, waiter.aref);
-            inner.take_fd();
+            inner.take_fd(port.as_deref());
             inner.phase = Phase::Closed;
             due.push((waiter.caller, waiter.aref));
         }
-        let close = if expired_sends != 0 && inner.send_timeout_close {
-            inner.take_fd();
+        // Port of inet_drv.c:12458 (tcp_inet_send_timeout), OTP-29.1.1: the busy sender
+        // gets `{error, timeout}`; with send_timeout_close the socket closes.
+        let send_timeout = inner.send_timer.as_deref().is_some_and(|at| *at <= now);
+        if send_timeout {
+            inner.send_timer = None;
+            inner.busy = false;
+            if let Some(port) = port.as_deref() {
+                port.set_busy_port(false);
+            }
+            inet_reply(sock, &mut inner, None, Some("timeout"));
+        }
+        let close = if send_timeout && inner.send_timeout_close {
+            inner.take_fd(port.as_deref());
             inner.peer_closed = true;
             let owner = sock.handle().owner_pid();
             let active = active_is(&inner.active) && !inner.closed_sent;
@@ -5809,9 +5857,6 @@ fn expire(sock: &Arc<Sock>) {
         } else {
             None
         };
-        if expired_sends != 0 && (close.is_some() || !busy_waits_remain) {
-            inner.busy = false;
-        }
         (due, close)
     };
     for (caller, aref) in due {
@@ -5839,12 +5884,12 @@ mod layout_tests {
     #[test]
     fn reports_tcp_socket_layout() {
         eprintln!(
-            "Sock={} Inner={} SockFd={} PortHandle={} DriverPort={}",
+            "Sock={} Inner={} SockFd={} Port={} Port={}",
             std::mem::size_of::<super::Sock>(),
             std::mem::size_of::<super::Inner>(),
             std::mem::size_of::<super::SockFd>(),
-            std::mem::size_of::<crate::port::PortHandle>(),
-            std::mem::size_of::<arinsal_drv::DriverPort>(),
+            std::mem::size_of::<crate::port::Port>(),
+            std::mem::size_of::<crate::drv::Port>(),
         );
         eprintln!(
             "PacketState={} Option<Recv>={} IoQueue={} Option<SockFd>={} Option<RefcBinary>={} \

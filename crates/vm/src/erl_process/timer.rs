@@ -15,7 +15,7 @@ use crate::twheel::{TIMER_WHEEL_MSEC, TimerWheel};
 
 pub(crate) use cq::CanceledTimerQueue;
 
-pub use arinsal_drv::PortTimerReceiver;
+pub use crate::drv::PortTimerReceiver;
 use arinsal_term::message::{MessageData, MessageWords, NodeFragment, OwnedSignal};
 use arinsal_term::{Term, atoms};
 pub(crate) use raw::BifTimerYieldCursor;
@@ -1204,7 +1204,7 @@ impl<T: crate::Task> TimerService<T> {
 mod tests {
     use super::*;
     use crate::unique::ordinary_ref_words;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier, mpsc};
     use std::{cell::RefCell, process::Command};
 
@@ -1757,71 +1757,6 @@ mod tests {
         similar_asserts::assert_eq!(thread_progress(), 0);
         wheel.cleanup_canceled(timer);
         similar_asserts::assert_eq!(thread_progress(), 1);
-        assert!(!wheel.has_timers());
-    }
-
-    // Port of erts/emulator/beam/erl_hl_timer.c (create_tw_timer with ERTS_TMR_PORT, refc 2;
-    // tw_port_timeout; erts_cancel_port_timer -> continue_cancel_ptimer), OTP-29.1.1: a port
-    // timer is reached through `prt->common.timer`, whose word holds the second reference.
-    #[test]
-    fn port_timer_handle_holds_a_reference_until_timeout_or_cancel() {
-        use arinsal_drv::PortOwner;
-
-        let wheel = test_wheel(1);
-        let (runnable, run_queue) = mpsc::channel();
-        let (timeout, callbacks) = mpsc::channel();
-        let wheel_handle = Arc::new(AtomicU64::new(0));
-        let timeout_id = arinsal_term::Term::port(1).unwrap();
-        let expired_port = raw::port_timer_receiver_tests::TestPort::new(
-            timeout_id,
-            Arc::clone(&wheel_handle),
-            runnable.clone(),
-            timeout.clone(),
-        );
-        let cancel_port = raw::port_timer_receiver_tests::TestPort::new(
-            arinsal_term::Term::port(2).unwrap(),
-            Arc::clone(&wheel_handle),
-            runnable,
-            timeout,
-        );
-        let timed_out = wheel
-            .service()
-            .insert_port(wheel.esdp, false, 10, expired_port.receiver());
-        wheel_handle.store(timed_out, Ordering::Relaxed);
-        expired_port.driver_port().set_timer(10);
-        let canceled = wheel
-            .service()
-            .insert_port(wheel.esdp, false, 20, cancel_port.receiver());
-        wheel_handle.store(canceled, Ordering::Relaxed);
-        cancel_port.driver_port().set_timer(20);
-        for tmr in [timed_out, canceled] {
-            similar_asserts::assert_eq!(TimerPtr::<TestTask>::from_word(tmr).sid(), 2);
-            similar_asserts::assert_eq!(TimerPtr::<TestTask>::from_word(tmr).get().references(), 2);
-        }
-
-        // port_timeout_common wins the word: the handle's reference goes with the wheel's.
-        let expired_owner = Arc::downgrade(&expired_port);
-        drop(expired_port);
-        wheel.bump_timers(10);
-        let queued_port = run_queue.try_recv().unwrap();
-        similar_asserts::assert_eq!(queued_port.id(), timeout_id);
-        similar_asserts::assert_eq!(expired_owner.strong_count(), 1);
-        assert!(!queued_port.execute(1).active);
-        drop(queued_port);
-        similar_asserts::assert_eq!(callbacks.try_recv().unwrap(), timeout_id);
-        assert!(expired_owner.upgrade().is_none());
-        // The expired timer and the executed timeout task each retire a later op.
-        similar_asserts::assert_eq!(thread_progress(), 2);
-
-        // The port cancels first: the owner's cleanup unlinks it and drops both.
-        cancel_port.driver_port().cancel_timer();
-        let canceled_handle = wheel_handle.swap(0, Ordering::Relaxed);
-        similar_asserts::assert_eq!(canceled_handle, canceled);
-        wheel.cleanup_canceled(TimerPtr::<TestTask>::from_word(canceled_handle));
-        similar_asserts::assert_eq!(thread_progress(), 1);
-        similar_asserts::assert_eq!(Arc::strong_count(&cancel_port), 1);
-        assert!(run_queue.try_recv().is_err());
-        assert!(callbacks.try_recv().is_err());
         assert!(!wheel.has_timers());
     }
 

@@ -16,7 +16,7 @@ mod bif_dispatch;
 mod bif_table;
 pub mod boot;
 mod calls;
-use arinsal_drv::check_io;
+use crate::drv::check_io;
 #[cfg(test)]
 mod check_io_tests;
 mod child_setup;
@@ -27,6 +27,8 @@ mod debug_env;
 mod difftest;
 mod dirty;
 mod dist;
+#[doc(hidden)]
+pub mod drv;
 mod erl_arith;
 mod erl_bits;
 mod erl_fun;

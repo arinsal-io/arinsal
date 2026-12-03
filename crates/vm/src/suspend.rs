@@ -278,7 +278,7 @@ pub(crate) fn suspending_of(process: &Process) -> Vec<(Pid, usize, usize)> {
 }
 
 /// Runtime-internal suspend of the calling process (erl_process.c:9369, erts_suspend): one suspend
-/// it takes on itself, undone by [`resume_self`] or by [`Runtime::resume_internal`].
+/// it takes on itself, undone by [`resume_self`] or by [`erts_resume_kept`].
 pub(crate) fn suspend_self(process: &mut Process) {
     process
         .signal_probe()
@@ -294,14 +294,22 @@ pub(crate) fn resume_self(process: &mut Process) -> bool {
         .erts_resume_self()
 }
 
-impl Runtime {
-    /// Internal resume of `pid` from any thread: a signal the process applies itself, so the count
-    /// is only ever changed by its own thread (erts_resume_processes takes the process lock).
-    pub(crate) fn resume_internal(&self, pid: Pid) -> bool {
-        self.scheduler()
-            .is_ok_and(|scheduler| scheduler.signal(pid, pid, Signal::SuspendResume).is_ok())
+/// The resume of a waiter whose `Process *` the structure it waits on kept: under its STATUS
+/// lock, `erts_resume` unless it is exiting, then the kept reference is released.
+// Port of erts/emulator/beam/erl_bif_persistent.c:1344-1349 (release_update_permission),
+// erl_debugger.c:306-312 (line_breakpoint_finisher) and beam_debug.c:250-257
+// (debug_bp_finisher), OTP-29.1.1.
+pub(crate) fn erts_resume_kept(runtime: &Runtime, p: arinsal_sched::ProcRef<Process>) {
+    let mut status = p.lock_status();
+    if p.proc_state().load(Ordering::Relaxed) & psflg::EXITING == 0 {
+        runtime
+            .scheduler()
+            .expect("a waiter is resumed under a running scheduler")
+            .erts_resume_process_locked(&p, &mut status);
     }
+}
 
+impl Runtime {
     /// Whether `pid` is suspended (its state bit).
     pub(crate) fn suspend_active(&self, pid: Pid) -> bool {
         suspended_bit(self, pid)

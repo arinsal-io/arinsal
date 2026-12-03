@@ -152,12 +152,12 @@ fn signal_notify_requested(runtime: &Runtime, signal: &str) {
 pub(crate) fn erts_sys_main_thread() -> ! {
     #[cfg(target_os = "macos")]
     {
-        if let Err(error) = arinsal_drv::darwin_main_thread_init() {
+        if let Err(error) = crate::drv::darwin_main_thread_init() {
             crate::natives::node::erts_exit_dump(&format!(
                 "Failed to initialize the Darwin main thread pipes: {error}"
             ));
         }
-        arinsal_drv::darwin_main_thread_park();
+        crate::drv::darwin_main_thread_park();
     }
     #[cfg(not(target_os = "macos"))]
     loop {

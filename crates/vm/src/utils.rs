@@ -4,8 +4,8 @@
 //! `do_send_to_logger`, `do_send_term_to_logger`, `erts_send_*_to_logger*`) and of
 //! erl_trace.c (`erts_queue_error_logger_message`), OTP-29.1.1.
 
+use crate::drv::utils::{do_send_logger_message, do_send_to_logger};
 use crate::process::Runtime;
-use arinsal_drv::utils::{do_send_logger_message, do_send_to_logger};
 use arinsal_sched::Pid;
 use arinsal_term::{Term, atoms};
 
@@ -42,7 +42,7 @@ pub(crate) fn send_error_to_logger_str(
 /// Port of utils.c `erts_send_error_to_logger_nogl`: no group leader; `from` is
 /// `erts_get_current_pid()`, `None` when a port or the scheduler runs it.
 pub(crate) fn send_error_to_logger_nogl(_runtime: &'static Runtime, from: Option<Pid>, text: &str) {
-    arinsal_drv::utils::send_error_to_logger_nogl(from.and_then(Pid::to_term), text);
+    crate::drv::utils::send_error_to_logger_nogl(from.and_then(Pid::to_term), text);
 }
 
 /// Port of utils.c `erts_send_error_term_to_logger` (`do_send_term_to_logger`): `format` is

@@ -259,11 +259,11 @@ impl Task for Process {
     }
 
     fn erts_check_async_ready(sched_id: usize) -> bool {
-        arinsal_drv::erts_check_async_ready(sched_id)
+        crate::drv::erts_check_async_ready(sched_id)
     }
 
     fn erts_async_ready_clean(sched_id: usize) -> arinsal_sched::AsyncReadyClean {
-        arinsal_drv::erts_async_ready_clean(sched_id)
+        crate::drv::erts_async_ready_clean(sched_id)
     }
 
     fn erts_handle_yielded_ets_all_request(esdp: &arinsal_sched::ErtsSchedulerData<Self>) -> bool {

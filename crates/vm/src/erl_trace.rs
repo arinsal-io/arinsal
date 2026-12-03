@@ -6,9 +6,9 @@
 //! thread delivers them in order. `SYS_MSG_TYPE_PROC_MSG` is sent by `erts_send_sys_msg_proc`.
 
 use crate::Process;
+use crate::drv::erl_trace::{SYS_MESSAGE_QUEUE, SysMessageQueue, SysMsgQ};
 use crate::natives::sys::{printf_t, reset_system_logger};
 use crate::process::{Message, Runtime};
-use arinsal_drv::erl_trace::{SYS_MESSAGE_QUEUE, SysMessageQueue, SysMsgQ};
 use arinsal_etf::OwnedTerm;
 use arinsal_sched::{Pid, Scheduler};
 use arinsal_term::raw::{Cons, Tuple};
@@ -18,7 +18,7 @@ use std::sync::{Arc, RwLock};
 
 mod raw;
 
-pub(crate) use arinsal_drv::erl_trace::SysMsgType;
+pub(crate) use crate::drv::erl_trace::SysMsgType;
 
 struct NodeHandle {
     scheduler: Arc<Scheduler<Process>>,
@@ -84,7 +84,7 @@ pub(crate) type SysMsg = (Term, Option<arinsal_term::message::MessageHeap>);
 
 /// Port of erl_trace.c `enqueue_sys_msg`: append to the queue and wake the dispatcher.
 pub(crate) fn enqueue_sys_msg(ty: SysMsgType, from: Option<Pid>, to: Term, (term, heap): SysMsg) {
-    arinsal_drv::erl_trace::enqueue_sys_msg(SysMsgQ {
+    crate::drv::erl_trace::enqueue_sys_msg(SysMsgQ {
         ty,
         from: from.and_then(Pid::to_term).unwrap_or(Term::NIL),
         to,

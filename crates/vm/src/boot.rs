@@ -80,7 +80,7 @@ pub fn erl_start(
         .unwrap_or(1)
         .max(1) as usize;
     // Port of erts/emulator/beam/erl_init.c:925, 1162-1163 (+A), OTP-29.1.1.
-    arinsal_drv::set_async_threads(async_threads);
+    crate::drv::set_async_threads(async_threads);
     // Port of erts/emulator/beam/erl_init.c:303 (erl_init -> erts_init_node_tables), OTP-29.1.1.
     crate::node_tables::init_node_tab_delete_delay(
         arinsal_args::active_emulator_flags().delayed_node_table_gc,
