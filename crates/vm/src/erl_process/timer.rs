@@ -51,21 +51,24 @@ pub(crate) fn erts_hl_timer_init<T: crate::Task>(schedulers: usize) {
     raw::init_bif_timer_pre_alloc::<T>(schedulers);
 }
 
-impl<T: crate::Task> crate::RunCtx<'_, T> {
+impl<T: crate::Task> crate::erl_process::Process<T> {
     /// Arm the running process's receive timer at `timeout_pos`. A receive that is already
     /// in the sleep queue keeps its original timer.
     // Port of erts/emulator/beam/erl_hl_timer.c (erts_set_proc_timer_term,
     // set_proc_timer_common, create_tw_timer, create_hl_timer), OTP-29.1.1.
-    pub fn erts_set_proc_timer_term(&self, position: TimeoutPos) {
-        let timer = self.proc.receive_timer();
+    pub fn erts_set_proc_timer_term(
+        &self,
+        esdp: &crate::ErtsSchedulerData<T>,
+        position: TimeoutPos,
+    ) {
+        let timer = self.receive_timer();
         if timer.load(Ordering::Relaxed) != 0 {
             return;
         }
-        let service = self
-            .esdp
+        let service = esdp
             .timer_service()
             .expect("a receive timer has a normal scheduler");
-        let tmr = service.insert_proc(self.esdp, position, self.proc);
+        let tmr = service.insert_proc(esdp, position, crate::ProcPtr::of(self));
         timer.store(tmr, Ordering::Release);
     }
 }

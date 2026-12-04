@@ -351,6 +351,24 @@ pub struct BeamModuleAssembler {
     dump_recording_function: bool,
 }
 
+/// One entry of the module's dispatch table: a thunk that jumps to a process-wide fragment.
+///
+/// The loader's line-breakpoint reader (`line_breakpoint_state`) recognizes a trampoline's `bl`
+/// target by encoding this same thunk for the fragment, as erts'
+/// `BeamGlobalAssembler::is_line_breakpoint_trampoline` recomputes the `mov`/`br` words from
+/// the expected address, so both sides stay on one encoding.
+// Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:599-604 (emit_int_code_end dispatch
+// table), OTP-29.1.1.
+pub fn emit_dispatch_stub(
+    e: &mut arinsal_a64::enc::Emitter,
+    target: usize,
+) -> Result<(), arinsal_a64::enc::EncodeError> {
+    // erts `SUPER_TMP` (beam_asm.hpp:172), destroyed by every fragment as in erts.
+    let super_tmp = Gpr::x(14);
+    e.mov_const(super_tmp, target as u64)?;
+    e.br(super_tmp)
+}
+
 impl BeamModuleAssemblerCommon for BeamModuleAssembler {
     fn beam_types(&self) -> &[ArgType] {
         &self.beam_types
@@ -971,10 +989,7 @@ impl BeamModuleAssembler {
             .flush_pending_stubs(self.dispatch_fragments.len() * 32 + DISP_UNKNOWN)?;
         for (target, label) in std::mem::take(&mut self.dispatch_fragments) {
             self.code.bind(label)?;
-            self.code.emit(|e| {
-                e.mov_const(Gpr::x(17), target as u64)?;
-                e.br(Gpr::x(17))
-            })?;
+            self.code.emit(|e| emit_dispatch_stub(e, target))?;
         }
         self.code.mark_unreachable();
         Ok(())

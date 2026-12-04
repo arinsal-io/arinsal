@@ -6,7 +6,7 @@ use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::BigInt;
 use arinsal_etf::OwnedTerm;
-use arinsal_sched::{ErtsSchedulerData, RunCtx};
+use arinsal_sched::ErtsSchedulerData;
 use arinsal_term::{Term, TermBuilder, global_atoms, pflags};
 use std::io::Write;
 
@@ -15,8 +15,8 @@ use crate::node_tables;
 /// `erlang:halt/2`.
 // Port of erts/emulator/beam/bif.c:4309 (halt_2), OTP-29.1.1.
 pub(crate) extern "C" fn halt_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    crate::natives::bif::bif_sched::<2>(c_p, reg, i, |_vm, process, ctx, [code, options]| {
-        halt(process, ctx, code, options)
+    crate::natives::bif::bif_process::<2>(c_p, reg, i, |process, [code, options]| {
+        halt(process, code, options)
     })
 }
 
@@ -308,7 +308,6 @@ fn nodes(process: &mut Process, types: Term, options: Option<Term>) -> Result<Te
 
 fn monitor_node(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
     node: Term,
     enabled: Term,
     options: Term,
@@ -336,12 +335,13 @@ fn monitor_node(
         Some(TRUE) => {
             let dep = node_tables::find_or_insert_dist_entry_atom(name);
             if node != local_node_term() {
-                match crate::dist::dsig_prepare_locked(process, ctx, &dep, async_connect, true)? {
+                match crate::dist::dsig_prepare_locked(process, &dep, async_connect, true)? {
                     Ok(entry)
                         if async_connect || entry.state == node_tables::ConnState::Connected =>
                     {
                         let dist = entry.mld.as_ref().expect("prepared connection owns mld");
-                        process.monitors.monitor_node(ctx.pid().into(), node, dist);
+                        let caller = process.self_pid().expect("monitor_node has a pid");
+                        process.monitors.monitor_node(caller.into(), node, dist);
                     }
                     _ => {
                         let export = crate::export::erts_export_get_or_make_stub(
@@ -400,16 +400,16 @@ pub(crate) extern "C" fn setnode_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u6
 /// `erlang:monitor_node/2`.
 // Port of erts/emulator/beam/dist.c:6665 (monitor_node_2), OTP-29.1.1.
 pub(crate) extern "C" fn monitor_node_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    crate::natives::bif::bif_sched(c_p, reg, i, |_vm, process, ctx, [node, flag]| {
-        monitor_node(process, ctx, node, flag, Term::NIL)
+    crate::natives::bif::bif_process(c_p, reg, i, |process, [node, flag]| {
+        monitor_node(process, node, flag, Term::NIL)
     })
 }
 
 /// `erlang:monitor_node/3`.
 // Port of erts/emulator/beam/dist.c:6657 (monitor_node_3), OTP-29.1.1.
 pub(crate) extern "C" fn monitor_node_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    crate::natives::bif::bif_sched(c_p, reg, i, |_vm, process, ctx, [node, flag, options]| {
-        monitor_node(process, ctx, node, flag, options)
+    crate::natives::bif::bif_process(c_p, reg, i, |process, [node, flag, options]| {
+        monitor_node(process, node, flag, options)
     })
 }
 
@@ -418,12 +418,7 @@ fn notalive() -> VmError {
     VmError::Freason((14 << arinsal_term::exc::EXC_OFFSET) | arinsal_term::exc::EXC_ERROR)
 }
 
-fn halt(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    code: Term,
-    options: Term,
-) -> Result<Term, VmError> {
+fn halt(process: &mut Process, code: Term, options: Term) -> Result<Term, VmError> {
     // Port of erts/emulator/beam/bif.c:4309 (halt/2), OTP-29.1.1.
     let (flush, flush_timeout) = halt_options(process, options)?;
     let code = owned(code)?;
@@ -473,7 +468,10 @@ fn halt(
             halt_flush_timeout_callback as arinsal_sched::TimerCallback,
         )
     });
-    ctx.begin_halt(status, timeout);
+    arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
+        arinsal_sched::erts_halt(esdp, status, timeout);
+    })
+    .expect("halt runs on a scheduler");
     // bif.c:4355-4359: this process waits for the halt to terminate the runtime, suspended,
     // with a dummy trap to its own trap export.
     crate::suspend::suspend_self(process);

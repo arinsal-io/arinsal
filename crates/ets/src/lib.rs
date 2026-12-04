@@ -3979,7 +3979,7 @@ mod stored_size_tests {
     #[test]
     fn dbterm_layout_matches_erts_word_sizes() {
         use std::mem::size_of;
-        use std::sync::mpsc::{Sender, channel};
+        use std::sync::mpsc::channel;
         let _registration = arinsal_vm::nif_test_support::register_ets_test_thread();
         similar_asserts::assert_eq!(size_of::<StoredTerm>(), 16);
         similar_asserts::assert_eq!(size_of::<HashPrefix>(), 16);
@@ -4003,26 +4003,21 @@ mod stored_size_tests {
         // erl_alloc.c::reply_alloc_info samples active allocator instances on their owner.
         // Scheduler 1 is the only owner in the standalone test scheduler.
         let (send, receive) = channel::<[u64; 4]>();
-        arinsal_drv::misc_aux_work::erts_schedule_misc_aux_work(
-            1,
-            |arg| {
-                let send = arg.downcast::<Sender<[u64; 4]>>().unwrap();
-                let mut heap = VecHeap::new();
-                let pair = TermBuilder::new(&mut heap)
-                    .tuple(&[Term::small(1).unwrap(), Term::small(2).unwrap()])
-                    .unwrap();
-                let before = arinsal_alloc::typed::ets_allocation_bytes();
-                let hash_row = StoredTerm::copy_for_table::<HashPrefix>(pair, false, 1).unwrap();
-                let after_hash = arinsal_alloc::typed::ets_allocation_bytes();
-                let tree_row = StoredTerm::copy_for_table::<TreePrefix>(pair, false, 1).unwrap();
-                let after_tree = arinsal_alloc::typed::ets_allocation_bytes();
-                drop((hash_row, tree_row));
-                let after_drop = arinsal_alloc::typed::ets_allocation_bytes();
-                send.send([before, after_hash, after_tree, after_drop])
-                    .unwrap();
-            },
-            Box::new(send),
-        );
+        arinsal_drv::misc_aux_work::schedule_owned(1, move || {
+            let mut heap = VecHeap::new();
+            let pair = TermBuilder::new(&mut heap)
+                .tuple(&[Term::small(1).unwrap(), Term::small(2).unwrap()])
+                .unwrap();
+            let before = arinsal_alloc::typed::ets_allocation_bytes();
+            let hash_row = StoredTerm::copy_for_table::<HashPrefix>(pair, false, 1).unwrap();
+            let after_hash = arinsal_alloc::typed::ets_allocation_bytes();
+            let tree_row = StoredTerm::copy_for_table::<TreePrefix>(pair, false, 1).unwrap();
+            let after_tree = arinsal_alloc::typed::ets_allocation_bytes();
+            drop((hash_row, tree_row));
+            let after_drop = arinsal_alloc::typed::ets_allocation_bytes();
+            send.send([before, after_hash, after_tree, after_drop])
+                .unwrap();
+        });
         let [before, after_hash, after_tree, after_drop] = receive.recv().unwrap();
         similar_asserts::assert_eq!(after_hash - before, 64);
         similar_asserts::assert_eq!(after_tree - after_hash, 72);

@@ -7,6 +7,7 @@
 
 use super::{FragmentMut, HeapFragment, NodeFragment, OwnedSignal, SignalHost};
 use crate::heap::{ErlOffHeap, link_magic_thing, link_node_thing};
+use crate::monitor_link::Link;
 use crate::raw::{
     load, message_fragment_alloc_size, message_fragment_mem, message_fragment_used_size, store,
     term_from_bits,
@@ -306,6 +307,188 @@ const _: () = {
     assert!(ErtsMessageRef::FROM_OFFSET == 32);
     assert!(ErtsMessageRef::HFRAG_OFFSET == 40);
 };
+
+/// `ErtsDistSpawnReplySigData` immediately after the used words of `ErtsMessage.hfrag`.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (ErtsDistSpawnReplySigData), OTP-29.1.1.
+#[repr(C)]
+pub struct DistSpawnReplySigData {
+    /// The prepared reply tuple.
+    pub message: Term,
+    /// The request reference copied into the fragment.
+    pub reference: Term,
+    /// The copied external child pid or the error atom.
+    pub result: Term,
+    link: Option<Link>,
+    patch_point: *mut u64,
+}
+
+const _: () = assert!(size_of::<DistSpawnReplySigData>() == 5 * size_of::<u64>());
+
+impl<T: SignalHost> OwnedSignal<T> {
+    /// `erts_alloc_message(hsz, &hp)` with a prepared reply tuple and a spawn reply trailer.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_spawn_reply),
+    // OTP-29.1.1.
+    pub fn new_dist_spawn_reply(
+        from: Term,
+        reference: Term,
+        result: Term,
+        link: Option<Link>,
+        token: Term,
+    ) -> Self {
+        use super::{SignalNode, message_node_layout, sigtag};
+
+        let ref_sz = crate::size_object(reference);
+        let (status, result_sz) = if result.as_atom().is_some() {
+            (crate::atoms::ERROR, 0)
+        } else {
+            (crate::atoms::OK, crate::size_object(result))
+        };
+        let has_token = token != Term::NIL;
+        let token_sz = if has_token && !token.is_immed() {
+            crate::size_object(token)
+        } else {
+            0
+        };
+        let used = ref_sz + result_sz + 5 + token_sz;
+        let words =
+            used + size_of::<DistSpawnReplySigData>() / size_of::<u64>() + usize::from(has_token);
+        let tag = sigtag::make_tag(
+            sigtag::OP_DIST_SPAWN_REPLY,
+            sigtag::TYPE_UNDEFINED,
+            u32::from(has_token),
+        );
+        let node: NonNull<SignalNode<T>> = Self::alloc_node(message_node_layout(words), false);
+        crate::raw::node_write_prefix(node, tag, words);
+        let mut fragment = NodeFragment {
+            memory: node.cast(),
+            header: super::erts_msg_hfrag(node),
+        };
+        let mut heap = fragment.fragment_mut();
+        let reference = crate::copy_struct(reference, &mut heap, ref_sz).expect("reply reference");
+        let result = if result_sz == 0 {
+            result
+        } else {
+            crate::copy_struct(result, &mut heap, result_sz).expect("reply result")
+        };
+        let patch_point = heap.as_ptr().wrapping_add(ref_sz + result_sz + 1);
+        let message = crate::TermBuilder::new(&mut heap).tuple4(
+            Term::atom(crate::atoms::UNDEFINED),
+            reference,
+            Term::atom(status),
+            result,
+        );
+        let token = if token_sz == 0 {
+            token
+        } else {
+            crate::copy_struct(token, &mut heap, token_sz).expect("reply token")
+        };
+        debug_assert_eq!(heap.used(), used);
+        let trailer = heap
+            .as_ptr()
+            .wrapping_add(used)
+            .cast::<DistSpawnReplySigData>();
+        // SAFETY: the aligned trailer words were reserved after the copied terms and are
+        // initialized here before the node is published.
+        unsafe {
+            trailer.write(DistSpawnReplySigData {
+                message,
+                reference,
+                result,
+                link,
+                patch_point,
+            });
+        }
+        if has_token {
+            store(trailer.wrapping_add(1).addr(), token.word());
+        }
+        crate::raw::node_set_from(node, from);
+        std::mem::forget(fragment);
+        Self {
+            node: std::cell::Cell::new(node),
+            _value: std::marker::PhantomData,
+        }
+    }
+
+    fn dist_spawn_reply_trailer(
+        node: NonNull<super::SignalNode<T>>,
+    ) -> NonNull<DistSpawnReplySigData> {
+        debug_assert!(super::sigtag::is_dist_spawn_reply(Self::tag_of(node)));
+        let heap = super::erts_msg_hfrag(node).as_ptr();
+        let tail = message_fragment_mem(heap).wrapping_add(message_fragment_used_size(heap));
+        NonNull::new(tail.cast()).expect("spawn reply trailer")
+    }
+
+    /// Read the trailer of a live spawn reply signal.
+    ///
+    /// Contract: the queue or sender owns the node and does not change it during the borrow.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (get_dist_spawn_reply_data), OTP-29.1.1.
+    pub fn dist_spawn_reply_data_of<'a>(
+        node: NonNull<super::SignalNode<T>>,
+    ) -> &'a DistSpawnReplySigData {
+        // SAFETY: the caller holds an initialized spawn reply node for the borrow.
+        unsafe { Self::dist_spawn_reply_trailer(node).as_ref() }
+    }
+
+    /// Take the proc half of the link before converting or destroying the signal.
+    ///
+    /// Contract: the caller owns the live spawn reply node exclusively.
+    pub fn take_dist_spawn_reply_link_of(node: NonNull<super::SignalNode<T>>) -> Option<Link> {
+        // SAFETY: the caller holds the spawn reply exclusively, so it can move this field.
+        unsafe { Self::dist_spawn_reply_trailer(node).as_mut().link.take() }
+    }
+
+    /// Patch the first element of the prepared reply tuple.
+    ///
+    /// Contract: the caller owns the live spawn reply node exclusively.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_dist_spawn_reply), OTP-29.1.1.
+    pub fn patch_dist_spawn_reply_tag_of(node: NonNull<super::SignalNode<T>>, tag: Term) {
+        let data = Self::dist_spawn_reply_data_of(node);
+        store(data.patch_point.addr(), tag.word());
+    }
+
+    /// The optional `ErtsDistSeqTokenSpawnReplySigData.token`.
+    ///
+    /// Contract: the caller owns the live spawn reply node.
+    pub fn dist_spawn_reply_token_of(node: NonNull<super::SignalNode<T>>) -> Term {
+        if super::sigtag::xtra(Self::tag_of(node)) == 0 {
+            return Term::NIL;
+        }
+        let token = Self::dist_spawn_reply_trailer(node)
+            .as_ptr()
+            .wrapping_add(1);
+        term_from_bits(load(token.addr()))
+    }
+
+    /// `clear_seq_token_spawn_reply` while the signal queue is locked.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (clear_seq_token_spawn_reply), OTP-29.1.1.
+    pub fn clear_dist_spawn_reply_token_of(node: NonNull<super::SignalNode<T>>) {
+        if super::sigtag::xtra(Self::tag_of(node)) != 0 {
+            let token = Self::dist_spawn_reply_trailer(node)
+                .as_ptr()
+                .wrapping_add(1);
+            store(token.addr(), Term::NIL.word());
+        }
+    }
+
+    /// Chain a standalone tag buffer after the combined message fragment.
+    ///
+    /// Contract: MAIN owns the live combined message at `node`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_dist_spawn_reply), OTP-29.1.1.
+    pub fn attach_dist_spawn_reply_tag_of(
+        node: NonNull<super::SignalNode<T>>,
+        fragment: NodeFragment,
+    ) {
+        debug_assert!(Self::message_words_of(node).combined());
+        debug_assert!(fragment.is_message_buffer());
+        let header = super::erts_msg_hfrag(node).as_ptr();
+        crate::raw::message_fragment_set_next(
+            fragment.header.as_ptr(),
+            crate::raw::message_fragment_next(header),
+        );
+        crate::raw::message_fragment_set_next(header, fragment.header.as_ptr());
+        std::mem::forget(fragment);
+    }
+}
 
 /// `ErtsExitSignalData` after the used heap words of a prepared signal.
 #[derive(Clone, Copy)]
@@ -833,6 +1016,62 @@ unsafe fn nif_select_data(header: NonNull<HeapFragment>) -> (Term, RawFd) {
 }
 
 impl<T: SignalHost> OwnedSignal<T> {
+    /// Allocate the ping signal and its `{Ref, false}` response in one message block.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:3027 (erts_proc_sig_send_is_alive_request),
+    // OTP-29.1.1.
+    pub fn new_is_alive_request(reference: Term, requester: Term) -> Self {
+        use super::{message_node_layout, sigtag};
+        let ref_size = crate::size_object(reference);
+        let words = ref_size + 3 + 2;
+        let tag = sigtag::make_tag(sigtag::OP_IS_ALIVE, sigtag::TYPE_UNDEFINED, 0);
+        let node = Self::alloc_node(message_node_layout(words), false);
+        crate::raw::node_write_prefix(node, tag, words);
+        let mut node = Self {
+            node: std::cell::Cell::new(node),
+            _value: std::marker::PhantomData,
+        };
+        let mut fragment = node
+            .heap_fragment()
+            .expect("an is-alive request has a fragment");
+        let reference =
+            crate::copy_struct(reference, &mut fragment, ref_size).expect("reserved reference");
+        let message = crate::TermBuilder::new(&mut fragment)
+            .tuple2(reference, Term::atom(crate::atoms::FALSE));
+        let header = fragment.header.as_ptr();
+        let data = message_fragment_mem(header).wrapping_add(message_fragment_used_size(header));
+        store(data.addr(), message.word());
+        store(data.wrapping_add(1).addr(), requester.word());
+        node
+    }
+
+    /// Convert the request into its prepared response, retaining its fragment.
+    ///
+    /// # Safety
+    /// The node must have been initialized by `new_is_alive_request`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:3625 (is_alive_response), OTP-29.1.1.
+    pub unsafe fn is_alive_response(&mut self, alive: bool) -> Term {
+        assert_eq!(super::sigtag::op(self.tag()), super::sigtag::OP_IS_ALIVE);
+        let header = self.header().expect("is-alive request fragment").as_ptr();
+        let data = message_fragment_mem(header).wrapping_add(message_fragment_used_size(header));
+        let message = term_from_bits(load(data.addr()));
+        let requester = term_from_bits(load(data.wrapping_add(1).addr()));
+        if alive {
+            // SAFETY: this is the tuple reserved in and exclusively owned by this request.
+            store(
+                unsafe { message.raw_ptr() }.wrapping_add(2).addr(),
+                Term::atom(crate::atoms::TRUE).word(),
+            );
+        }
+        self.convert_to_message(super::MessageWords {
+            data: Some(super::MessageData::combined()),
+            term: message,
+            token: Term::atom(crate::atoms::UNDEFINED),
+        });
+        self.clear_next();
+        self.set_from(Term::atom(crate::atoms::SYSTEM));
+        requester
+    }
+
     /// Read the prepared reply and optionally patch its second tuple element.
     ///
     /// # Safety

@@ -119,7 +119,12 @@ pub fn register_thread(kind: ThreadKind) -> Result<usize, RegisterError> {
     } else {
         0
     };
-    ALC_IX.with(|current| current.set(ix | scheduler));
+    let delayed_dealloc_handler = if scheduler != 0 {
+        DELAYED_DEALLOC_HANDLER_BIT
+    } else {
+        0
+    };
+    ALC_IX.with(|current| current.set(ix | scheduler | delayed_dealloc_handler));
     Ok(ix)
 }
 
@@ -132,7 +137,15 @@ pub fn register_delayed_dealloc_handler_thread(ix: usize) {
             || crate::typed::configured()
                 .is_some_and(|(normal, dirty)| normal < ix && ix <= normal + dirty)
     );
-    ALC_IX.with(|current| current.set(ix));
+    ALC_IX.with(|current| current.set(ix | DELAYED_DEALLOC_HANDLER_BIT));
+}
+
+/// The auxiliary work thread ID, from the allocator's delayed deallocation registration.
+// Port of erts/emulator/beam/erl_process.c (get_aux_work_tid), OTP-29.1.1.
+#[inline]
+pub fn get_aux_work_tid() -> Option<usize> {
+    let word = ALC_IX.with(Cell::get);
+    (word & DELAYED_DEALLOC_HANDLER_BIT != 0).then_some(word & ALC_IX_MASK)
 }
 
 /// The allocator instance index the calling thread registered, 0 for a thread that did not.
@@ -142,7 +155,7 @@ pub fn register_delayed_dealloc_handler_thread(ix: usize) {
 /// looking the scheduler up on every allocation.
 #[inline]
 pub fn thread_alloc_ix() -> usize {
-    ALC_IX.with(Cell::get) & !NORMAL_SCHEDULER_BIT
+    ALC_IX.with(Cell::get) & ALC_IX_MASK
 }
 
 /// Whether the calling thread is a normal scheduler eligible for scheduler-preferred pools.
@@ -155,14 +168,13 @@ pub fn thread_is_scheduler() -> bool {
 #[inline]
 pub fn thread_alloc_ix_and_scheduler() -> (usize, bool) {
     let word = ALC_IX.with(Cell::get);
-    (
-        word & !NORMAL_SCHEDULER_BIT,
-        word & NORMAL_SCHEDULER_BIT != 0,
-    )
+    (word & ALC_IX_MASK, word & NORMAL_SCHEDULER_BIT != 0)
 }
 
 /// Set in a normal scheduler's thread word, above any allocator index.
 const NORMAL_SCHEDULER_BIT: usize = 1 << 32;
+const DELAYED_DEALLOC_HANDLER_BIT: usize = 1 << 33;
+const ALC_IX_MASK: usize = !(NORMAL_SCHEDULER_BIT | DELAYED_DEALLOC_HANDLER_BIT);
 
 struct Instance {
     /// `allctr->ix`: the instance number, which is also the aux work thread id of its owner.

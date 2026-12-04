@@ -346,10 +346,22 @@ fn issue_instruction_barrier(barrier: &super::ErtsCodeBarrier) {
     }
 }
 
-fn issue_instruction_barrier_addr(barrier_addr: usize) {
+fn issue_instruction_barrier_aux(arg: *mut std::ffi::c_void) {
     // SAFETY: the owner keeps the barrier alive until the later op runs, after every
     // instruction-barrier request has completed.
-    issue_instruction_barrier(unsafe { &*(barrier_addr as *const super::ErtsCodeBarrier) });
+    issue_instruction_barrier(unsafe { &*arg.cast::<super::ErtsCodeBarrier>() });
+}
+
+// Port of erts/emulator/beam/code_ix.c:352 (release_code_ix_permission), OTP-29.1.1.
+pub(crate) fn schedule_code_mod_aux(tid: usize, func: super::ErtsMiscAuxWorkFunction, arg: usize) {
+    // SAFETY: the permission waiter keeps the argument alive until its callback runs.
+    unsafe {
+        arinsal_sched::erts_schedule_misc_aux_work(
+            tid,
+            func,
+            std::ptr::with_exposed_provenance_mut(arg),
+        );
+    }
 }
 
 /// Port of erts/emulator/beam/code_ix.c:564 (`erts_schedule_code_barrier_cleanup`), OTP-29.1.1.
@@ -373,14 +385,17 @@ pub(super) fn erts_schedule_code_barrier_cleanup(
         barrier
             .pending_schedulers
             .store(no_schedulers as i32, Ordering::Release);
-        let barrier_addr = barrier as *const super::ErtsCodeBarrier as usize;
-        arinsal_sched::erts_schedule_multi_misc_aux_work_tids(
-            esdp,
-            true,
-            1,
-            no_schedulers,
-            move || issue_instruction_barrier_addr(barrier_addr),
-        );
+        // SAFETY: the same retained barrier is shared by every scheduler. Its later op starts
+        // only after the final scheduler acknowledges the barrier.
+        unsafe {
+            arinsal_sched::erts_schedule_multi_misc_aux_work(
+                true,
+                1,
+                no_schedulers,
+                issue_instruction_barrier_aux,
+                std::ptr::from_ref(barrier).cast_mut().cast(),
+            );
+        }
     })
     .expect("code barriers are scheduled on a normal scheduler");
     issue_instruction_barrier(barrier);

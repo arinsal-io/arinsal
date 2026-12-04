@@ -20,6 +20,7 @@ const SOURCE: &str = r#"
 -export([trace_control_yields/0]).
 -export([receive_trace_pending/0, local_breakpoint_chain/0]).
 -export([receive_trace_preserves_seq_token/0]).
+-export([send_match_enable_receive/0]).
 
 k(X) -> [X].
 f(X) -> g(X).
@@ -451,6 +452,34 @@ send_receive_order() ->
     receive {trace_delivered, Pid, Barrier} -> ok end,
     [{element(3, M), element(4, M)} || M <- collect([]), element(2, M) =:= Pid].
 
+send_match_enable_receive() ->
+    Parent = self(),
+    Session = trace:session_create(send_match, Parent, []),
+    1 = erlang:trace_pattern(send, [{['_', legacy], [], [{enable_trace, 'receive'}]}], []),
+    1 = trace:send(Session, [{['$1', session], [], [{enable_trace, '$1', 'receive'},
+                                                  {message, false}]}], []),
+    1 = trace:recv(Session, [{['_', '_', session], [], [{message, from_session}]}], []),
+    {Legacy, LegacyMon} = spawn_monitor(fun() ->
+        1 = erlang:trace(self(), true, [send, {tracer, Parent}]),
+        self() ! legacy,
+        receive legacy -> ok end
+    end),
+    receive {'DOWN', LegacyMon, process, Legacy, normal} -> ok end,
+    {Receiver, ReceiveMon} = spawn_monitor(fun() -> receive session -> ok end end),
+    {Sender, SendMon} = spawn_monitor(fun() ->
+        1 = trace:process(Session, self(), true, [send]),
+        Receiver ! session
+    end),
+    receive {'DOWN', SendMon, process, Sender, normal} -> ok end,
+    receive {'DOWN', ReceiveMon, process, Receiver, normal} -> ok end,
+    Barrier = erlang:trace_delivered(all),
+    receive {trace_delivered, all, Barrier} -> ok end,
+    true = trace:session_destroy(Session),
+    Events = collect([]),
+    {[{element(3, M), element(4, M)} || M <- Events, element(2, M) =:= Legacy],
+     [{Msg, Extra} || {trace, Pid, 'receive', Msg, Extra} <- Events, Pid =:= Receiver],
+     [element(3, M) || M <- Events, element(2, M) =:= Sender]}.
+
 receive_trace_pending() ->
     [receive_trace_pending(Selector) || Selector <- [pid, existing]].
 
@@ -655,6 +684,11 @@ fn schedule_in_drops_a_dead_call_only_tracer() {
 #[test]
 fn trace_send_precedes_receive_and_classifies_missing_destination() {
     check("send_receive_order");
+}
+
+#[test]
+fn trace_send_match_enables_receive_in_its_session() {
+    check("send_match_enable_receive");
 }
 
 #[test]

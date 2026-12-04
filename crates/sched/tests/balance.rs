@@ -27,16 +27,15 @@ impl Task for Busy {
         budget: u32,
         calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |c_p, ctx| {
-            let this = c_p.task();
-            if this.stop.load(Ordering::Relaxed) {
-                return {
-                    ctx.erts_proc_exit_free(&mut 0);
-                };
-            }
-            this.runs.fetch_add(1, Ordering::Relaxed);
-            *calls = budget;
-        })
+        let process = c_p.process();
+        let this = c_p.task();
+        if this.stop.load(Ordering::Relaxed) {
+            return {
+                process.erts_proc_exit_free(esdp, &mut 0);
+            };
+        }
+        this.runs.fetch_add(1, Ordering::Relaxed);
+        *calls = budget;
     }
 }
 

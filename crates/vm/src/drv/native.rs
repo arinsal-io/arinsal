@@ -243,27 +243,6 @@ impl Port {
         self.with_ioq(|queue| queue.copy_head(out))
     }
 
-    /// `erl_drv_port_control(port, cmd, buf, len)` (io.c:4254) aimed at this port: an
-    /// asynchronous control signal (`erts_schedule_port2port_signal` with
-    /// `port_sig_control`). The driver's `control` runs under this port's lock as a port
-    /// task and its reply is dropped. `false` when the port takes no more signals.
-    pub fn port_control_async(&self, command: u32, data: Vec<u8>) -> bool {
-        self.schedule_signal(
-            crate::drv::port_task::ProcSig {
-                caller: crate::drv::port_task::INVALID_CALLER,
-                flags: 0,
-                size: 0,
-                callback: Box::new(move |port, _| {
-                    if let Some(port) = port {
-                        let _ = port.control(command, &data, crate::drv::port_task::INVALID_CALLER);
-                    }
-                    0
-                }),
-            },
-            None,
-        )
-    }
-
     /// `driver_async(port, key, invoke, async_data, async_free)` (erl_async.c:541).
     ///
     /// `async_data` must remain valid until `ready_async` or `async_free` receives it. The

@@ -53,15 +53,6 @@ pub fn register_ets_test_thread() -> UnmanagedRegistration {
 /// Wait until scheduler 1 processes the aux work already queued by the test thread.
 pub fn wait_for_nif_test_aux_work() {
     let (reached, processed) = mpsc::channel::<()>();
-    arinsal_sched::erts_schedule_misc_aux_work(
-        1,
-        |arg| {
-            arg.downcast::<mpsc::Sender<()>>()
-                .unwrap()
-                .send(())
-                .unwrap()
-        },
-        Box::new(reached),
-    );
+    arinsal_drv::misc_aux_work::schedule_owned(1, move || reached.send(()).unwrap());
     processed.recv_timeout(Duration::from_secs(5)).unwrap();
 }

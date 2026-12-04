@@ -52,6 +52,13 @@ pub(in crate::process) fn erts_alloc_message_heap_state(
 }
 
 impl super::Message {
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (is_alive_response), OTP-29.1.1.
+    pub(crate) fn is_alive_reply(node: &mut MessageNode, alive: bool) -> Pid {
+        // SAFETY: the is-alive signal's constructor initialized the owned node and its tail.
+        let requester = unsafe { node.is_alive_response(alive) };
+        Pid::from_internal(requester)
+    }
+
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (sync_suspend_reply), OTP-29.1.1.
     pub(crate) fn sync_suspend_data(
         node: &mut MessageNode,

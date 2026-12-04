@@ -11,7 +11,7 @@ use crate::receive::{FS_MON_MSGQ_LEN_HIGH, FS_MON_MSGQ_LEN_LOW};
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::{BigInt, OwnedTerm};
-use arinsal_sched::{Pid, RunCtx, SchedulerType};
+use arinsal_sched::{Pid, SchedulerType};
 use arinsal_term::{
     ProcessHeap, Term, TermBuilder, copy_term,
     exc::{EXC_BADARG, EXC_SYSTEM_LIMIT, EXC_UNDEF},
@@ -1228,7 +1228,6 @@ pub(crate) extern "C" fn same_2(_c_p: *mut ProcessHeader, reg: *mut u64, _i: u64
 /// Port of erts/emulator/beam/erl_bif_info.c:5678-5728, OTP-29.1.1.
 pub(crate) fn gather_allocator_info(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
     arg: Term,
     carrier: bool,
 ) -> Result<Term, VmError> {
@@ -1285,7 +1284,9 @@ pub(crate) fn gather_allocator_info(
     // erl_alloc_util.c (gather_cinfo_reply and gather_ahist_reply): queue from am_system.
     let _ = process.runtime.scheduler()?.send(
         Term::atom(arinsal_term::atoms::SYSTEM),
-        ctx.pid(),
+        process
+            .self_pid()
+            .expect("allocator info requester has a pid"),
         Message::copy_from(message)?,
     );
     Ok(Term::small(1).unwrap())
@@ -1301,7 +1302,7 @@ fn owned_signed(value: &OwnedTerm) -> Option<i64> {
 
 fn internal_state_tuple_get(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
+    esdp: &crate::process::ErtsSchedulerData,
     selector: Term,
 ) -> Option<Term> {
     if let Some(fields) = term_sequence(selector)
@@ -1421,7 +1422,7 @@ fn internal_state_tuple_get(
             },
         ) if node == "nonode@nohost" => {
             let pid = arinsal_sched::Pid::new(*id, *serial);
-            if pid == ctx.pid() {
+            if Some(pid) == process.self_pid() {
                 return Some(Term::atom(arinsal_term::atoms::RUNNING));
             }
             // Port of erts/emulator/beam/erl_process.c:9304 (erts_process_status), OTP-29.1.1.
@@ -1442,13 +1443,13 @@ fn internal_state_tuple_get(
             },
         ) if node == "nonode@nohost" => {
             let pid = arinsal_sched::Pid::new(*id, *serial);
-            if pid != ctx.pid() {
-                return match remote_relations(ctx, pid) {
+            if Some(pid) != process.self_pid() {
+                return match remote_relations(process, esdp, pid) {
                     Some(relations) => Some(internal_link_list_from(process, &relations.links)),
                     None => Some(Term::atom(arinsal_term::atoms::UNDEFINED)),
                 };
             }
-            match current_relations(process, ctx) {
+            match current_relations(process) {
                 Some(relations) => Some(internal_link_list_from(process, &relations.links)),
                 None => Some(Process::erts_bif_exited(process)),
             }
@@ -1463,8 +1464,8 @@ fn internal_state_tuple_get(
             },
         ) if node == "nonode@nohost" => {
             let pid = arinsal_sched::Pid::new(*id, *serial);
-            if pid != ctx.pid() {
-                return match remote_relations(ctx, pid) {
+            if Some(pid) != process.self_pid() {
+                return match remote_relations(process, esdp, pid) {
                     Some(relations) => Some(internal_monitor_list_from(
                         process,
                         &relations.monitors,
@@ -1473,7 +1474,7 @@ fn internal_state_tuple_get(
                     None => Some(Term::atom(arinsal_term::atoms::UNDEFINED)),
                 };
             }
-            match current_relations(process, ctx) {
+            match current_relations(process) {
                 Some(relations) => Some(internal_monitor_list_from(
                     process,
                     &relations.monitors,
@@ -1837,22 +1838,26 @@ impl Relations {
 /// until all are handled or it is exiting, then reads the relations. A running target holds
 /// the lock for its slice; erts_pid2proc waits for it.
 fn remote_relations(
-    ctx: &mut RunCtx<'_, crate::Process>,
+    process: &mut Process,
+    esdp: &crate::process::ErtsSchedulerData,
     pid: arinsal_sched::Pid,
 ) -> Option<Relations> {
     let mut relations = None;
-    let locked = ctx.erts_pid2proc_opt(
+    let c_p = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(process).cast());
+    let locked = arinsal_sched::erts_pid2proc_opt(
+        esdp,
+        c_p,
         arinsal_sched::ERTS_PROC_LOCK_MAIN,
         pid,
         arinsal_sched::ERTS_PROC_LOCK_MAIN,
         0,
-        |task, target_ctx| {
+        |task, rp, _| {
             let Some(target) = task else {
                 return;
             };
             // A handled exit signal makes the target exiting (ERTS_PROC_IS_EXITING):
             // it has no relations to report, and its exit is not the caller's failure.
-            let mut state = target_ctx.proc_state().load(Ordering::Acquire);
+            let mut state = rp.proc_state().load(Ordering::Acquire);
             if state & arinsal_sched::psflg::EXITING == 0 {
                 crate::proc_create::raw::fetch_signals(target);
                 loop {
@@ -1885,11 +1890,8 @@ fn remote_relations(
 ///
 /// Port of erts/emulator/beam/erl_bif_info.c:4650-4668 (`link_list` and `monitor_list`),
 /// OTP-29.1.1: the debug introspection path handles pending signals even for the caller itself.
-fn current_relations(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-) -> Option<Relations> {
-    let mut state = ctx.proc_state().load(Ordering::Acquire);
+fn current_relations(process: &mut Process) -> Option<Relations> {
+    let mut state = process.heap.abi.state.load(Ordering::Acquire);
     if state & arinsal_sched::psflg::EXITING == 0 {
         crate::proc_create::raw::fetch_signals(process);
         loop {
@@ -1990,14 +1992,14 @@ fn monitor_extra_term(
 /// Port of erts/emulator/beam/erl_bif_info.c:4339-4947, OTP-29.1.1.
 pub(crate) fn internal_state_get(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
+    esdp: &crate::process::ErtsSchedulerData,
     selector: Term,
 ) -> Result<Term, VmError> {
     if !INTERNAL_STATE.load(Ordering::Relaxed) {
         return Ok(erts_bif_prep_error(process, EXC_UNDEF));
     }
     if selector.classify() == arinsal_term::TermKind::Tuple
-        && let Some(result) = internal_state_tuple_get(process, ctx, selector)
+        && let Some(result) = internal_state_tuple_get(process, esdp, selector)
     {
         return Ok(result);
     }
@@ -2209,10 +2211,11 @@ pub(crate) fn internal_state_get(
 /// Port of erts/emulator/beam/erl_bif_info.c:5036-5500, OTP-29.1.1.
 pub(crate) fn internal_state_set(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
+    esdp: &crate::process::ErtsSchedulerData,
     selector: Term,
     value: Term,
 ) -> Result<Term, VmError> {
+    let c_p = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(process).cast());
     if selector == crate::atom_cache::put("available_internal_state")
         && matches!(
             value.as_atom(),
@@ -2224,7 +2227,7 @@ pub(crate) fn internal_state_set(
             Ordering::Relaxed,
         );
         if value == Term::atom(arinsal_term::atoms::TRUE)
-            && let Some(pid) = ctx.pid().to_term()
+            && let Some(pid) = c_p.pid().to_term()
         {
             let runtime = process.runtime;
             // Port of erts/emulator/beam/erl_bif_info.c (erts_debug_set_internal_state_2,
@@ -2247,7 +2250,7 @@ pub(crate) fn internal_state_set(
         );
             let text = String::from_utf8_lossy(&text);
             let group_leader = process.heap.abi.group_leader;
-            crate::utils::send_warning_to_logger_str(runtime, ctx.pid(), group_leader, &text);
+            crate::utils::send_warning_to_logger_str(runtime, c_p.pid(), group_leader, &text);
         }
         return Ok(Term::atom(if previous {
             arinsal_term::atoms::TRUE
@@ -2299,7 +2302,7 @@ pub(crate) fn internal_state_set(
             }
             _ => return Ok(erts_bif_prep_error(process, EXC_BADARG)),
         };
-        if !ctx.erts_debug_wait_completed(flags) {
+        if !c_p.erts_debug_wait_completed(esdp, flags) {
             return Ok(erts_bif_prep_error(process, EXC_SYSTEM_LIMIT));
         }
         // erl_bif_info.c:5260-5261: ERTS_BIF_YIELD_RETURN (ERTS_VBUMP_ALL_REDS).
@@ -2326,7 +2329,7 @@ pub(crate) fn internal_state_set(
             if milliseconds > 0 {
                 let duration = std::time::Duration::from_millis(milliseconds as u64);
                 if arg_name(selector).as_deref() == Some("block") {
-                    ctx.block_thread_progress(duration);
+                    arinsal_sched::erts_thr_progress_block_for(esdp, duration);
                 } else {
                     std::thread::sleep(duration);
                 }
@@ -2350,7 +2353,7 @@ pub(crate) fn internal_state_set(
             crate::natives::erl_hl_timer::raw::erts_start_timer_callback(
                 timeout.max(0) as u64,
                 test_multizero_timeout_in_timeout,
-                ctx.pid().data() as usize,
+                c_p.pid().data() as usize,
             );
             return Ok(Term::atom(arinsal_term::atoms::OK));
         }
@@ -2543,7 +2546,7 @@ pub(crate) fn internal_state_set(
         Some("proc_sig_buffers") if value == Term::atom(arinsal_term::atoms::TRUE) => {
             return Ok(Term::atom(
                 if process.message_queue_data() == crate::process::MessageQueueData::OffHeap
-                    && ctx.force_parallel_signal_buffers()
+                    && c_p.force_parallel_signal_buffers()
                 {
                     arinsal_term::atoms::TRUE
                 } else {
@@ -2597,7 +2600,7 @@ pub(crate) fn internal_state_set(
             .any(|name| value == crate::atom_cache::put(name)) =>
         {
             if value == crate::atom_cache::put("thread_progress") {
-                ctx.block_thread_progress(std::time::Duration::ZERO);
+                arinsal_sched::erts_thr_progress_block_for(esdp, std::time::Duration::ZERO);
             }
             return Ok(Term::atom(arinsal_term::atoms::OK));
         }
@@ -2681,7 +2684,7 @@ pub(crate) fn internal_state_set(
             let Some(timeout) = to_owned(value).ok().and_then(|term| owned_signed(&term)) else {
                 return Ok(erts_bif_prep_error(process, EXC_BADARG));
             };
-            ctx.block_thread_progress(std::time::Duration::ZERO);
+            arinsal_sched::erts_thr_progress_block_for(esdp, std::time::Duration::ZERO);
             crate::node_tables::test_node_tab_delayed_delete(timeout);
             return Ok(Term::atom(arinsal_term::atoms::OK));
         }
@@ -2733,9 +2736,13 @@ pub(crate) fn internal_state_set(
                 return Ok(Term::atom(arinsal_term::atoms::FALSE));
             }
             return Ok(Term::atom(
-                if ctx
-                    .signal(pid, arinsal_sched::Signal::ProcSigBlock(milliseconds))
-                    .is_ok()
+                if arinsal_sched::erts_proc_sig_send_signal(
+                    esdp,
+                    c_p,
+                    pid,
+                    arinsal_sched::Signal::ProcSigBlock(milliseconds),
+                )
+                .is_ok()
                 {
                     arinsal_term::atoms::TRUE
                 } else {

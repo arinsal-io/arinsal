@@ -16,9 +16,9 @@ use std::sync::Arc;
 mod raw;
 
 pub use raw::{
-    ErtsMessageRef, ExitSignalData, HFRAG_MEM_OFFSET, HeapFragmentTerm, MessageHeapBuilder,
-    cleanup_inline_message_fragment, clear_altact_seq_token, from_message_buffer,
-    init_inline_message_fragment, into_message_buffer,
+    DistSpawnReplySigData, ErtsMessageRef, ExitSignalData, HFRAG_MEM_OFFSET, HeapFragmentTerm,
+    MessageHeapBuilder, cleanup_inline_message_fragment, clear_altact_seq_token,
+    from_message_buffer, init_inline_message_fragment, into_message_buffer,
 };
 
 use crate::bits::{RefcBinary, WritableBinary};
@@ -181,9 +181,19 @@ pub mod sigtag {
         is_signal(tag) && ty(tag) == TYPE_GEN_EXIT
     }
 
+    /// An `ErtsMessage` with `ErtsDistSpawnReplySigData` after its used heap words.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (get_dist_spawn_reply_data), OTP-29.1.1.
+    pub const fn is_dist_spawn_reply(tag: usize) -> bool {
+        is_signal(tag) && op(tag) == OP_DIST_SPAWN_REPLY
+    }
+
     /// Whether the node of `tag` is the header of its host structure.
     pub const fn is_host(tag: usize) -> bool {
-        is_signal(tag) && !is_altact(tag) && !is_gen_exit(tag) && xtra(tag) & XTRA_HOST != 0
+        is_signal(tag)
+            && !is_altact(tag)
+            && !is_gen_exit(tag)
+            && !is_dist_spawn_reply(tag)
+            && xtra(tag) & XTRA_HOST != 0
     }
 
     /// Whether the signal node of `tag` is followed by an inline heap fragment. A message
@@ -192,7 +202,7 @@ pub mod sigtag {
         debug_assert!(is_signal(tag));
         if is_altact(tag) {
             matches!(ty(tag), TYPE_OFF_HEAP | TYPE_DIST | TYPE_DIST_FRAG)
-        } else if is_gen_exit(tag) {
+        } else if is_gen_exit(tag) || is_dist_spawn_reply(tag) || op(tag) == OP_IS_ALIVE {
             true
         } else {
             xtra(tag) & XTRA_HFRAG != 0
@@ -207,7 +217,12 @@ pub mod sigtag {
     /// (send_gen_exit_signal). A
     /// message keeps `data`, `m[0]` and `m[1]` in its node words and has no value either.
     pub const fn has_value(tag: usize) -> bool {
-        is_signal(tag) && !is_host(tag) && !is_altact(tag) && !is_gen_exit(tag)
+        is_signal(tag)
+            && !is_host(tag)
+            && !is_altact(tag)
+            && !is_gen_exit(tag)
+            && !is_dist_spawn_reply(tag)
+            && op(tag) != OP_IS_ALIVE
     }
 
     /// `tag` of a signal with the host bit set or cleared.
@@ -219,7 +234,7 @@ pub mod sigtag {
     /// `tag` with the inline-fragment bit of its kind set.
     pub const fn with_hfrag(tag: usize) -> usize {
         debug_assert!(is_signal(tag));
-        if is_altact(tag) || is_gen_exit(tag) {
+        if is_altact(tag) || is_gen_exit(tag) || is_dist_spawn_reply(tag) {
             tag
         } else {
             tag | ((XTRA_HFRAG << XTRA_SHIFT << HEADER_ARITY_OFFS) as usize)
@@ -1685,6 +1700,11 @@ impl<T: SignalHost> Drop for OwnedSignal<T> {
             crate::raw::dist_ext::free_dist_ext_copy(
                 NonNull::new(hfrag).expect("the dist ext buffer"),
             );
+        } else if sigtag::is_dist_spawn_reply(tag) {
+            if let Some(link) = Self::take_dist_spawn_reply_link_of(node) {
+                let deleted = link.dist_delete_other();
+                link.release_external(deleted);
+            }
         } else if sigtag::ty(tag) == sigtag::TYPE_HEAP_FRAG {
             // erts_proc_sig_cleanup_non_msg_signal: the heap fragment of a local ALTACT
             // signal is named by the last two elements of its info tuple.
@@ -2771,6 +2791,42 @@ mod tests {
         );
         heap.place_exit_dist_ext(tag, dist_ext(&[131, 97, 4]));
         drop(node);
+    }
+
+    #[test]
+    fn a_dist_spawn_reply_reuses_its_tuple_and_message_node() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
+        let mut source = crate::VecHeap::new();
+        let mut builder = TermBuilder::new(&mut source);
+        let reference = builder.local_ref([3, 5, 7]);
+        let token = builder.tuple2(Term::NIL, Term::NIL);
+        let result = Term::atom(crate::atoms::BADOPT);
+        let from = Term::atom(crate::atoms::SYSTEM);
+        let mut signal =
+            OwnedSignal::<V>::new_dist_spawn_reply(from, reference, result, None, token);
+        let node = signal.raw_header().cast();
+        let used = crate::size_object(reference) + 5 + crate::size_object(token);
+        let message = OwnedSignal::<V>::dist_spawn_reply_data_of(node).message;
+        assert_eq!(signal.fragment_words().unwrap().len(), used);
+        assert_eq!(signal.from(), from);
+        assert_eq!(sigtag::xtra(signal.tag()), 1);
+        assert!(!signal.is_host() && sigtag::has_hfrag(signal.tag()));
+        assert_ne!(OwnedSignal::<V>::dist_spawn_reply_token_of(node), Term::NIL);
+        OwnedSignal::<V>::clear_dist_spawn_reply_token_of(node);
+        assert_eq!(OwnedSignal::<V>::dist_spawn_reply_token_of(node), Term::NIL);
+
+        let (tag, fragment) = HeapFragmentTerm::new(token).take();
+        OwnedSignal::<V>::patch_dist_spawn_reply_tag_of(node, tag);
+        signal.convert_to_message(MessageWords::prepared(message));
+        OwnedSignal::<V>::attach_dist_spawn_reply_tag_of(node, fragment.unwrap());
+
+        assert_eq!(signal.raw_header().cast(), node);
+        assert_eq!(signal.message_words().term, message);
+        assert_eq!(
+            crate::raw::Tuple::try_from(message).unwrap().get(0),
+            Some(tag)
+        );
+        assert_eq!(OwnedSignal::<V>::attached_heap_frag_size_of(node), used + 3);
     }
 
     #[test]

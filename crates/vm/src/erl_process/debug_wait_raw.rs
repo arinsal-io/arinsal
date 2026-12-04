@@ -10,16 +10,38 @@ use std::ptr::{self, NonNull};
 
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 
-use super::{DebugWaitLaterOp, ErtsThrPrgrLaterOp, ProcRef, Task};
+use super::{
+    DebugWaitLaterOp, ErtsThrPrgrLaterOp, ProcRef, Task, erts_schedule_multi_misc_aux_work,
+    init_thr_debug_wait_completed, setup_thr_debug_wait_completed,
+};
 
-/// The `void *vproc` argument of the debug-wait aux-work functions, as the misc aux work queue
-/// carries it: one copy per thread, all naming the same process.
-#[derive(Clone, Copy)]
-pub(crate) struct DebugWaitArg(pub(crate) *mut ());
+// Port of erts/emulator/beam/erl_process.c:2512 (erts_debug_wait_completed), OTP-29.1.1.
+pub(super) fn schedule_init<T: Task>(schedulers: usize, proc: *mut ()) {
+    // SAFETY: erts_debug_wait_completed keeps this process reference for both wait phases.
+    unsafe {
+        erts_schedule_multi_misc_aux_work(
+            false,
+            1,
+            schedulers,
+            init_thr_debug_wait_completed::<T>,
+            proc.cast(),
+        );
+    }
+}
 
-// SAFETY: the pointer names a counted process; its reference is released only after all
-// participating threads decrement the wait count. Moving the pointer does not access the process.
-unsafe impl Send for DebugWaitArg {}
+// Port of erts/emulator/beam/erl_process.c:2469 (later_thr_debug_wait_completed), OTP-29.1.1.
+pub(super) fn schedule_setup<T: Task>(threads: usize, proc: *mut ()) {
+    // SAFETY: only the last participating thread releases the retained process reference.
+    unsafe {
+        erts_schedule_multi_misc_aux_work(
+            false,
+            0,
+            threads - 1,
+            setup_thr_debug_wait_completed::<T>,
+            proc.cast(),
+        );
+    }
+}
 
 /// Take back the reference retained by `erts_debug_wait_completed`.
 pub(super) fn take_proc<T: Task>(vproc: *mut ()) -> ProcRef<T> {

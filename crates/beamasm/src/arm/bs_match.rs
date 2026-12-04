@@ -493,6 +493,12 @@ impl BeamModuleAssembler {
                 ],
             )?;
             self.code.cbz(Gpr::x(0), fail)?;
+            // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:305-308 (emit_bs_get_any_int):
+            // test for max heap size exceeded. beam_jit_bs_get_integer returns the cons-tagged
+            // sentinel make_list(0) when gc_test killed the process; emit_is_not_cons branches
+            // on a clear bit 1 (`tbz`), i.e. on a cons.
+            let do_schedule = self.fragment_label(self.yield_fragments.do_schedule);
+            self.code.tbz(Gpr::x(0), 1, do_schedule)?;
         }
         self.store_register(dst, Gpr::x(0))
     }

@@ -125,7 +125,7 @@ pub fn erl_start(
     // (init_break_handler): the signal dispatcher and dispositions exist before init runs.
     crate::sys_signals::install_boot_signals(runtime)?;
 
-    load_preloaded(&vm, &erts_ebin)?;
+    load_preloaded(&erts_ebin)?;
 
     let mut input_heap = VecHeap::new();
     let boot_list =
@@ -144,7 +144,8 @@ pub fn erl_start(
     let init = global_atoms()
         .intern("init")
         .map_err(|error| VmError::Load(format!("cannot intern init: {error:?}")))?;
-    vm.erl_first_process_otp(runtime, Term::atom(init), boot_list)?;
+    let init_pid = vm.erl_first_process_otp(runtime, Term::atom(init), boot_list)?;
+    crate::erl_init::set_erts_init_process_id(init_pid);
     vm.erl_system_processes_otp(runtime)?;
     crate::natives::nif::init_socket_reactor();
     runtime.erts_start_schedulers()?;
@@ -212,7 +213,7 @@ pub(crate) fn early_init_thread_topology(no_schedulers: usize) {
 // Port of erts/emulator/beam/erl_init.c:508 (load_preloaded) and erl_start's
 // `erts_end_staging_code_ix(); erts_commit_staging_code_ix();`, OTP-29.1.1: modules load in
 // the generated preload.c order, each name interned first.
-fn load_preloaded(vm: &Vm, erts_ebin: &Path) -> Result<(), VmError> {
+fn load_preloaded(erts_ebin: &Path) -> Result<(), VmError> {
     let staging = crate::code_ix::global().start_staging(PRELOADED.len());
     for module in PRELOADED {
         let path = erts_ebin.join(format!("{module}.beam"));
@@ -225,12 +226,9 @@ fn load_preloaded(vm: &Vm, erts_ebin: &Path) -> Result<(), VmError> {
         let bytes = std::fs::read(&path).map_err(|e| VmError::Load(e.to_string()))?;
         let bytes = preload_strip(&bytes);
         // Port of erts/emulator/beam/beam_load.c:103-122 (erts_preload_module), OTP-29.1.1.
-        let beam = arinsal_beam::read(&bytes).map_err(|error| VmError::Load(error.to_string()))?;
-        let prepared = vm
-            .prepare_loading(beam)
+        let prepared = crate::load::erts_prepare_loading(module, &bytes)
             .map_err(crate::load::PrepareLoadingError::into_vm_error)?;
-        let on_load = prepared.has_on_load();
-        Vm::finish_loading(&staging, prepared, on_load);
+        crate::load::erts_finish_loading(&staging, prepared);
     }
     staging.end().commit();
     Ok(())

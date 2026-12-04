@@ -29,7 +29,7 @@ use crate::{
 
 use super::cq::{CanceledQueueHead, CanceledTimerQueue};
 
-impl<T: Task> crate::RunCtx<'_, T> {
+impl<T: Task> crate::erl_process::Process<T> {
     /// Cancel the exiting process's BIF timers. Returns false when the tree walk yields.
     ///
     /// # Safety
@@ -40,28 +40,29 @@ impl<T: Task> crate::RunCtx<'_, T> {
     #[inline]
     pub unsafe fn continue_exit_timers(
         &self,
+        esdp: &crate::ErtsSchedulerData<T>,
         reds: &mut isize,
         yield_state: &mut Option<BifTimerYieldState>,
     ) -> bool {
         #[cfg(debug_assertions)]
-        assert!(self.proc.cell.is_owned());
+        assert!(self.cell.is_owned());
         debug_assert_ne!(
-            self.proc.proc_state().load(Ordering::Relaxed) & crate::psflg::EXITING,
+            self.proc_state().load(Ordering::Relaxed) & crate::psflg::EXITING,
             0
         );
-        let btm = self.proc.btm.data_ptr();
+        let btm = self.btm.data_ptr();
         // SAFETY: BTM was held when EXITING was set. Insertion and unlink check EXITING
         // under BTM before borrowing these fields, and pause/resume require MAIN.
         unsafe {
             let tree = &mut (*btm).tree;
             if !tree.is_empty()
-                && !crate::erl_process::erts_cancel_bif_timers(self.esdp, tree, reds, yield_state)
+                && !crate::erl_process::erts_cancel_bif_timers(esdp, tree, reds, yield_state)
             {
                 return false;
             }
             if (*btm).paused.is_some() {
                 // erl_hl_timer.c (erts_destroy_paused_bif_timers).
-                self.proc.lock_btm().paused = None;
+                self.lock_btm().paused = None;
             }
         }
         true
@@ -115,10 +116,8 @@ impl<T: Task> crate::CP<'_, T> {
             self.process().proc_state().load(Ordering::Relaxed) & crate::psflg::EXITING,
             0
         );
-        esdp.with_ctx(self, |_, ctx| {
-            // SAFETY: CP holds MAIN and EXITING was set under the minor locks.
-            unsafe { ctx.continue_exit_timers(reds, yield_state) }
-        })
+        // SAFETY: CP holds MAIN and EXITING was set under the minor locks.
+        unsafe { self.process().continue_exit_timers(esdp, reds, yield_state) }
     }
 }
 

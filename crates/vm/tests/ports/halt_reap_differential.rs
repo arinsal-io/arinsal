@@ -27,11 +27,18 @@ const EVAL: &str = r#"
     halt(17).
 "#;
 
-fn run_halt(program: &OsStr, dir: &Path) -> Vec<u8> {
+const EVAL_WITHOUT_FLUSH: &str = r#"
+    ok = erl_ddll:load_driver(".", "halt_reap_drv"),
+    open_port({spawn_driver, "halt_reap_drv N"}, []),
+    {_, Ref} = spawn_monitor(fun() -> halt(17, [{flush, false}]) end),
+    receive {'DOWN', Ref, process, _, Reason} -> error(Reason) end.
+"#;
+
+fn run_halt(program: &OsStr, dir: &Path, eval: &str) {
     let child = Command::new("timeout")
         .args(["120"])
         .arg(program)
-        .args(["+S", "4:2", "+n", "a", "-noshell", "-eval", EVAL])
+        .args(["+S", "4:2", "+n", "a", "-noshell", "-eval", eval])
         .current_dir(dir)
         .output()
         .expect("start halt probe");
@@ -42,15 +49,9 @@ fn run_halt(program: &OsStr, dir: &Path) -> Vec<u8> {
         String::from_utf8_lossy(&child.stdout),
         String::from_utf8_lossy(&child.stderr),
     );
-    let marker = dir.join("stopped");
-    let stops = std::fs::read(&marker).expect("driver stop log");
-    std::fs::remove_file(marker).unwrap();
-    stops
 }
 
-#[test]
-fn halt_reap_waits_for_closing_driver_and_preserves_heart() {
-    let dir = ScratchDir::new("arinsal-halt-reap");
+fn compile_reap_driver(dir: &Path) {
     let otp = Command::new("timeout")
         .args([
             "60",
@@ -80,10 +81,34 @@ fn halt_reap_waits_for_closing_driver_and_preserves_heart() {
         .status()
         .expect("compile halt probe driver");
     assert!(compiled.success());
+}
 
-    let expected = run_halt(OsStr::new("erl"), &dir);
+#[test]
+fn halt_reap_waits_for_closing_driver_and_preserves_heart() {
+    let dir = ScratchDir::new("arinsal-halt-reap");
+    compile_reap_driver(&dir);
+    let marker = dir.join("stopped");
+    run_halt(OsStr::new("erl"), &dir, EVAL);
+    let expected = std::fs::read(&marker).expect("OTP driver stop log");
+    std::fs::remove_file(&marker).unwrap();
     // X is the callback-created port. F fails from output, and N lets C drain.
     assert_eq!(expected, b"XPFNC");
     let arinsal = crate::common::arinsal_binary().expect("Arinsal CLI built for the gate");
-    assert_eq!(run_halt(arinsal.as_os_str(), &dir), expected);
+    run_halt(arinsal.as_os_str(), &dir, EVAL);
+    assert_eq!(
+        std::fs::read(marker).expect("Arinsal driver stop log"),
+        expected
+    );
+}
+
+#[test]
+fn halt_without_flush_leaves_open_ports_unreaped() {
+    let dir = ScratchDir::new("arinsal-halt-without-flush");
+    compile_reap_driver(&dir);
+    let marker = dir.join("stopped");
+    run_halt(OsStr::new("erl"), &dir, EVAL_WITHOUT_FLUSH);
+    assert!(!marker.exists());
+    let arinsal = crate::common::arinsal_binary().expect("Arinsal CLI built for the gate");
+    run_halt(arinsal.as_os_str(), &dir, EVAL_WITHOUT_FLUSH);
+    assert!(!marker.exists());
 }

@@ -268,6 +268,19 @@ const _: () =
 unsafe impl Send for ZeroCountMagicBin {}
 
 impl ZeroCountMagicBin {
+    /// Transfer the destructor's disposal authority as the opaque `Binary *`.
+    pub fn into_raw(self) -> NonNull<MagicRef> {
+        self.0
+    }
+
+    /// Take disposal authority previously passed through `into_raw`.
+    ///
+    /// # Safety
+    /// The pointer must be live and this caller must own the single pending destructor call.
+    pub unsafe fn from_raw(ptr: NonNull<MagicRef>) -> Self {
+        Self(ptr)
+    }
+
     /// The header remains allocated while this destructor has disposal authority.
     pub fn header(&self) -> &MagicRef {
         // SAFETY: the last release or target acknowledgment transferred disposal to us.

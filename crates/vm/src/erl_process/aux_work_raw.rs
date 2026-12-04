@@ -38,3 +38,15 @@ pub(super) fn current_aux_work_data(schedulers: usize) -> &'static ErtsAuxWorkDa
     let index = if tid == 0 { 0 } else { tid - schedulers };
     &data[index].0
 }
+
+// Port of erts/emulator/beam/erl_process.c (handle_misc_aux_work), OTP-29.1.1.
+pub(super) fn handle_misc_aux_work(data: &ErtsAuxWorkData) -> (super::CleanState, u64) {
+    // SAFETY: handle_aux_work runs on the sole owner of its ErtsAuxWorkData and queue.
+    unsafe { super::misc_aux_work::handle_misc_aux_work(data) }
+}
+
+// Port of erts/emulator/beam/erl_process.c (handle_misc_aux_work_thr_prgr), OTP-29.1.1.
+pub(super) fn misc_aux_work_clean(data: &ErtsAuxWorkData) -> (super::CleanState, u64) {
+    // SAFETY: the owner that drains the queue also handles its deferred cleanup.
+    unsafe { super::misc_aux_work::misc_aux_work_clean(data.sched_id) }
+}

@@ -5,7 +5,7 @@
 use rustix::fd::AsFd;
 use std::alloc::Layout;
 use std::cell::UnsafeCell;
-use std::ffi::CStr;
+use std::ffi::{CStr, c_void};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
@@ -50,11 +50,29 @@ unsafe impl Sync for PortRelease {}
 
 // Port of erts/emulator/beam/erl_port_task.c (begin_port_cleanup), OTP-29.1.1.
 pub(super) fn schedule_release_port(port: &Port) {
-    port.scheduler().erts_schedule_thr_prgr_later_op(
+    let ptr = std::ptr::from_ref(port).cast_mut();
+    if !arinsal_sched::erts_schedule_thr_prgr_later_op_current::<Process>(
         release_port,
-        std::ptr::from_ref(port).cast_mut().cast(),
+        ptr.cast(),
+        port.release.0.get(),
+    ) {
+        // SAFETY: begin_port_cleanup transferred the port table's reference to this release.
+        unsafe {
+            arinsal_sched::erts_schedule_misc_aux_work(1, schedule_release_port_aux, ptr.cast());
+        }
+    }
+}
+
+// Port of erts/emulator/beam/erl_port_task.c:1927 (schedule_release_port), OTP-29.1.1.
+unsafe fn schedule_release_port_aux(arg: *mut c_void) {
+    // SAFETY: the retained port is live until release_port drops the table reference.
+    let port = unsafe { &*arg.cast::<Port>() };
+    let scheduled = arinsal_sched::erts_schedule_thr_prgr_later_op_current::<Process>(
+        release_port,
+        arg.cast(),
         port.release.0.get(),
     );
+    debug_assert!(scheduled);
 }
 
 // Port of erts/emulator/beam/erl_port_task.c (release_port), OTP-29.1.1.

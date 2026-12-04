@@ -66,11 +66,7 @@ pub extern "C" fn erts_do_exit_process(c_p: *mut ProcessHeader, reason: u64) {
     let process = crate::native_hooks::process_from_header(c_p)
         .expect("erts_do_exit_process: c_p is the running process");
     let reason = crate::native_hooks::from_raw(reason);
-    arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-        arinsal_sched::RunCtx::with_current(esdp, |ctx| process.erts_do_exit_process(ctx, reason))
-    })
-    .flatten()
-    .expect("erts_do_exit_process: called from the process's native slice");
+    process.erts_do_exit_process(reason);
 }
 
 /// `void erts_continue_exit_process(Process *p)`: resume the exit yielded into
@@ -83,17 +79,9 @@ pub extern "C" fn erts_continue_exit_process(c_p: *mut ProcessHeader) {
         !process.is_null(),
         "erts_continue_exit_process: c_p is the running process"
     );
-    // SAFETY: the JIT passed the live process with MAIN held.
-    let scheduler = unsafe { (*process).scheduler_data.addr() };
-    let resume = |esdp: &crate::process::ErtsSchedulerData| {
-        arinsal_sched::RunCtx::with_current(esdp, |ctx| {
-            crate::proc_create::raw::continue_exit_process(process, ctx)
-        })
-    };
-    arinsal_sched::erts_proc_sched_data_addr(scheduler, resume)
-        .or_else(|| arinsal_sched::erts_get_scheduler_data(resume))
-        .flatten()
-        .expect("erts_continue_exit_process: called from the process's native slice");
+    crate::proc_create::raw::with_proc_sched_data(process, |esdp| {
+        crate::proc_create::raw::continue_exit_process(process, esdp);
+    });
 }
 
 /// `Uint64 erts_timestamp_millis(void)`, called by the generated `schedule_next` to take the

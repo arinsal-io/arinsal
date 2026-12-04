@@ -292,18 +292,13 @@ impl Vm {
         modname: Term,
         argv: Term,
     ) -> Result<Pid, VmError> {
-        let pid = self.erl_spawn_system_process(
+        self.erl_spawn_system_process(
             runtime,
             "erl_init",
             "start",
             &[modname, argv],
             arinsal_sched::Priority::Normal,
-        )?;
-        runtime
-            .init_process_id
-            .set(pid)
-            .map_err(|_| VmError::Unsupported("erts_init_process_id already set".into()))?;
-        Ok(pid)
+        )
     }
 
     /// The system processes that are always alive, spawned after the first process and before
@@ -419,7 +414,6 @@ impl Runtime {
             code_purger: OnceLock::new(),
             purger_later_op: arinsal_sched::ErtsThrPrgrLaterOp::new(),
             literal_area_switch_later_op: arinsal_sched::ErtsThrPrgrLaterOp::new(),
-            init_process_id: OnceLock::new(),
             scheduler: OnceLock::new(),
             reg: crate::register::RegisterTable::new(),
             next_trace_weak_id: AtomicU64::new(0),

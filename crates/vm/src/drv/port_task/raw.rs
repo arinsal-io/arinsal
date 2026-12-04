@@ -10,12 +10,15 @@
 
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_thr_progress::ErtsThrPrgrLaterOp;
-use std::cell::UnsafeCell;
+use std::alloc::Layout;
+use std::cell::{Cell, UnsafeCell};
 use std::mem::MaybeUninit;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
-use super::{STATE_SCHEDULED, SigCallback};
+use super::{STATE_SCHEDULED, SigCallback, SigOp};
+use crate::drv::{CommandVector, Port};
+use crate::port::drv_sig::{ProcSigData, ProcSigPayload};
 
 /// `ErtsPortTaskType`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,10 +49,33 @@ pub(super) enum ErtsPortTaskTypeData {
     },
     /// `td.psig`: the callback and its `ErtsProc2PortSigData`.
     Psig {
-        callback: Option<SigCallback>,
-        caller: u64,
-        size: usize,
+        callback: SigCallback,
+        data: ProcSigData,
     },
+}
+
+/// The vector placed after an outputv task by `erts_port_task_alloc_p2p_sig_data_extra`.
+#[derive(Default)]
+pub(crate) struct ScheduledOutputv(Option<NonNull<Cell<CommandVector>>>);
+
+impl ScheduledOutputv {
+    /// Move the vector into the driver call, or release it when the operation aborts.
+    pub(crate) fn take(&self) -> CommandVector {
+        let pieces = self.0.expect("outputv task has a vector");
+        // SAFETY: this points to the initialized tail of the live task. The atomic task
+        // state admits a single consumer, which owns the vector until the callback returns.
+        unsafe { pieces.as_ref() }.take()
+    }
+}
+
+impl Drop for ScheduledOutputv {
+    fn drop(&mut self) {
+        if let Some(pieces) = self.0 {
+            // SAFETY: the task still owns its initialized tail, and thread progress has
+            // excluded callback users (or the task was never submitted).
+            unsafe { pieces.as_ptr().drop_in_place() };
+        }
+    }
 }
 
 /// `ErtsPortTask`. `u.alive` and `u.release` are separate fields here; the release node is
@@ -63,8 +89,9 @@ pub(super) struct ErtsPortTask {
     handle: AtomicPtr<ErtsPortTaskHandle>,
     /// `u.alive.flags`: `ERTS_PT_FLG_*`.
     flags: u32,
-    /// `u.alive.td`: read and taken only by the thread that won the task's state.
-    td: UnsafeCell<ErtsPortTaskTypeData>,
+    /// `u.alive.td`: metadata can be read by queue owners; only the state winner runs the
+    /// callback and consumes its payload.
+    td: ErtsPortTaskTypeData,
     /// `u.release`.
     release: UnsafeCell<MaybeUninit<ErtsThrPrgrLaterOp>>,
 }
@@ -124,31 +151,25 @@ impl ErtsPortTask {
         );
     }
 
-    fn td(&self) -> &ErtsPortTaskTypeData {
-        // SAFETY: td is written only by take_callback, by the one thread that owns the task's
-        // state (enqueue failure, abort winner or executor); immutable fields are read here.
-        unsafe { &*self.td.get() }
-    }
-
     /// `task_caller`: the sender of a process to port signal, `ERTS_INVALID_PID` otherwise.
     pub(super) fn caller(&self) -> u64 {
-        match self.td() {
-            ErtsPortTaskTypeData::Psig { caller, .. } => *caller,
+        match &self.td {
+            ErtsPortTaskTypeData::Psig { data, .. } => data.caller,
             _ => super::INVALID_CALLER,
         }
     }
 
     /// `erts_proc2port_sig_command_data_size`.
     pub(super) fn size(&self) -> usize {
-        match self.td() {
-            ErtsPortTaskTypeData::Psig { size, .. } => *size,
+        match &self.td {
+            ErtsPortTaskTypeData::Psig { data, .. } => data.command_data_size(),
             _ => 0,
         }
     }
 
     /// `td.io.event` and its registration.
     pub(super) fn io(&self) -> (i32, u64) {
-        match self.td() {
+        match &self.td {
             ErtsPortTaskTypeData::Io { fd, reg, .. } => (*fd, *reg),
             _ => unreachable!("I/O data of a non-I/O port task"),
         }
@@ -156,7 +177,7 @@ impl ErtsPortTask {
 
     /// `td.io.is_scheduler_event`.
     pub(super) fn is_scheduler_event(&self) -> bool {
-        match self.td() {
+        match &self.td {
             ErtsPortTaskTypeData::Io {
                 is_scheduler_event, ..
             } => *is_scheduler_event,
@@ -164,15 +185,12 @@ impl ErtsPortTask {
         }
     }
 
-    /// `td.psig.callback`, taken by the thread that owns the task's state: the scheduling
-    /// thread whose enqueue failed, the abort winner, or the executor.
-    pub(super) fn take_callback(&self) -> Option<SigCallback> {
-        // SAFETY: only the owner of the task's state calls this, once; no other thread reads
-        // the callback field.
-        match unsafe { &mut *self.td.get() } {
-            ErtsPortTaskTypeData::Psig { callback, .. } => callback.take(),
-            _ => None,
-        }
+    /// Invoke `td.psig.callback` with its inline data, owned by the task's state winner.
+    pub(super) fn invoke_signal(&self, port: Option<&Port>, state: u32, op: SigOp) -> i32 {
+        let ErtsPortTaskTypeData::Psig { callback, data } = &self.td else {
+            unreachable!("process signal callback of a non-signal port task");
+        };
+        callback(port, state, op, data)
     }
 }
 
@@ -184,19 +202,70 @@ pub(super) fn port_task_alloc(
     flags: u32,
     td: ErtsPortTaskTypeData,
 ) -> TaskPtr {
-    let bytes = size_of::<ErtsPortTask>();
+    alloc_task(ty, flags, td, None)
+}
+
+// Port of erts/emulator/beam/erl_port_task.c (erts_port_task_alloc_p2p_sig_data,
+// erts_port_task_alloc_p2p_sig_data_extra and p2p_sig_data_init), OTP-29.1.1.
+pub(super) fn port_task_alloc_p2p_sig_data(
+    data: ProcSigData,
+    callback: SigCallback,
+    flags: u32,
+    pieces: Option<CommandVector>,
+) -> TaskPtr {
+    alloc_task(
+        ErtsPortTaskType::ProcSig,
+        flags,
+        ErtsPortTaskTypeData::Psig { callback, data },
+        pieces,
+    )
+}
+
+fn alloc_task(
+    ty: ErtsPortTaskType,
+    flags: u32,
+    mut td: ErtsPortTaskTypeData,
+    pieces: Option<CommandVector>,
+) -> TaskPtr {
+    let layout = Layout::new::<ErtsPortTask>();
+    let (layout, extra_offset) = if pieces.is_some() {
+        layout.extend(Layout::new::<Cell<CommandVector>>()).unwrap()
+    } else {
+        (layout, 0)
+    };
+    let bytes = layout.size();
     let block = erts_alloc_fnf(ErtsAlcType::PORT_TASK, bytes)
         .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::PORT_TASK, bytes))
         .cast::<ErtsPortTask>();
-    // SAFETY: the new block is aligned for and covers one ErtsPortTask, and is unpublished.
+    // SAFETY: this unpublished block holds an aligned ErtsPortTask and, when pieces are
+    // supplied, an aligned Cell<CommandVector> at extra_offset. The payload owns its drop.
     unsafe {
+        if let Some(pieces) = pieces {
+            let ErtsPortTaskTypeData::Psig {
+                data:
+                    ProcSigData {
+                        payload: ProcSigPayload::Outputv { vector, .. },
+                        ..
+                    },
+                ..
+            } = &mut td
+            else {
+                unreachable!("only an outputv task has a vector");
+            };
+            let extra = block
+                .cast::<u8>()
+                .add(extra_offset)
+                .cast::<Cell<CommandVector>>();
+            extra.write(Cell::new(pieces));
+            *vector = ScheduledOutputv(Some(extra));
+        }
         block.as_ptr().write(ErtsPortTask {
             state: AtomicU32::new(STATE_SCHEDULED),
             ty,
             next: AtomicPtr::new(ptr::null_mut()),
             handle: AtomicPtr::new(ptr::null_mut()),
             flags,
-            td: UnsafeCell::new(td),
+            td,
             release: UnsafeCell::new(MaybeUninit::uninit()),
         });
     }

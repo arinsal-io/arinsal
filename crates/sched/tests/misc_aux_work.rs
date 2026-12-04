@@ -1,9 +1,8 @@
 pub mod common;
 
 use arinsal_sched::{
-    Config, DirtyJob, DirtyKind, ErtsMiscAuxWorkArgument, Priority, Scheduler, SchedulerType, Task,
-    erts_get_scheduler_data, erts_get_scheduler_id, erts_proc_sched_data_ref,
-    erts_schedule_misc_aux_work,
+    Config, DirtyJob, DirtyKind, Priority, Scheduler, SchedulerType, Task, erts_get_scheduler_data,
+    erts_get_scheduler_id, erts_proc_sched_data_ref, schedule_owned,
 };
 use similar_asserts::assert_eq;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,13 +18,14 @@ struct Report {
     reports: mpsc::Sender<WorkReport>,
 }
 
-fn report_work(arg: ErtsMiscAuxWorkArgument) {
-    let report = arg.downcast::<Report>().expect("report work argument");
-    let count = report.count.fetch_add(1, Ordering::SeqCst) + 1;
-    report
-        .reports
-        .send((report.origin, erts_get_scheduler_id(), count))
-        .unwrap();
+fn report_work(tid: usize, report: Report) {
+    schedule_owned(tid, move || {
+        let count = report.count.fetch_add(1, Ordering::SeqCst) + 1;
+        report
+            .reports
+            .send((report.origin, erts_get_scheduler_id(), count))
+            .unwrap();
+    });
 }
 
 struct Probe {
@@ -64,14 +64,13 @@ impl Task for Probe {
             if !task.normal_started {
                 task.normal_started = true;
                 task.normal_id.send(erts_get_scheduler_id()).unwrap();
-                erts_schedule_misc_aux_work(
+                report_work(
                     2,
-                    report_work,
-                    Box::new(Report {
+                    Report {
                         origin: 'N',
                         count: Arc::clone(&task.count),
                         reports: task.reports.clone(),
-                    }),
+                    },
                 );
                 (true, false)
             } else {
@@ -111,14 +110,13 @@ impl Task for Probe {
                 Some(SchedulerType::DirtyCpu)
             );
             dirty_id.send(erts_get_scheduler_id()).unwrap();
-            erts_schedule_misc_aux_work(
+            report_work(
                 2,
-                report_work,
-                Box::new(Report {
+                Report {
                     origin: 'D',
                     count,
                     reports,
-                }),
+                },
             );
             Box::new(())
         })
@@ -153,32 +151,29 @@ fn queue_is_process_wide_and_reports_erts_scheduler_ids() {
     let unmanaged_reports = reports.clone();
     let producer = thread::spawn(move || {
         let id = erts_get_scheduler_id();
-        erts_schedule_misc_aux_work(
+        report_work(
             2,
-            report_work,
-            Box::new(Report {
+            Report {
                 origin: 'U',
                 count: Arc::clone(&unmanaged_count),
                 reports: unmanaged_reports.clone(),
-            }),
+            },
         );
-        erts_schedule_misc_aux_work(
+        report_work(
             0,
-            report_work,
-            Box::new(Report {
+            Report {
                 origin: 'A',
                 count: Arc::clone(&unmanaged_count),
                 reports: unmanaged_reports.clone(),
-            }),
+            },
         );
-        erts_schedule_misc_aux_work(
+        report_work(
             1,
-            report_work,
-            Box::new(Report {
+            Report {
                 origin: '1',
                 count: unmanaged_count,
                 reports: unmanaged_reports,
-            }),
+            },
         );
         id
     });

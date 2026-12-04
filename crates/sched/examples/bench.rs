@@ -40,81 +40,86 @@ impl Task for Dummy {
         budget: u32,
         calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |c_p, ctx| {
-            let this = c_p.task();
-            match &mut this.mode {
-                Mode::Forward(to) => {
-                    while ctx.receive().is_some() {
-                        let n = this.count.fetch_add(1, Ordering::Relaxed) + 1;
-                        if n < this.limit {
-                            ctx.send(
-                                *to,
-                                arinsal_sched::erts_alloc_message_term(arinsal_term::Term::NIL),
-                            )
-                            .unwrap();
-                        }
-                        *calls += 4;
-                        if *calls >= budget {
-                            return;
-                        }
-                    }
-                }
-                Mode::Sink => {
-                    while ctx.receive().is_some() {
-                        this.count.fetch_add(1, Ordering::Relaxed);
-                        *calls += 1;
-                        if *calls >= budget {
-                            return;
-                        }
-                    }
-                }
-                Mode::Burst(to, count) => {
-                    while *count > 0 {
-                        ctx.send(
+        let process = c_p.process();
+        let this = c_p.task();
+        match &mut this.mode {
+            Mode::Forward(to) => {
+                while process.receive(esdp).is_some() {
+                    let n = this.count.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n < this.limit {
+                        arinsal_sched::erts_send_message(
+                            esdp,
+                            process.pid(),
                             *to,
                             arinsal_sched::erts_alloc_message_term(arinsal_term::Term::NIL),
                         )
                         .unwrap();
-                        *count -= 1;
-                        *calls += 4;
-                        if *calls >= budget {
-                            return;
-                        }
                     }
-                    return {
-                        ctx.erts_proc_exit_free(&mut 0);
-                    };
-                }
-                Mode::Fanout {
-                    receivers,
-                    remaining,
-                    next,
-                } => {
-                    while *remaining > 0 {
-                        ctx.send(
-                            receivers[*next],
-                            arinsal_sched::erts_alloc_message_term(arinsal_term::Term::NIL),
-                        )
-                        .unwrap();
-                        *remaining -= 1;
-                        *next = (*next + 1) % receivers.len();
-                        *calls += 4;
-                        if *calls >= budget {
-                            return;
-                        }
+                    *calls += 4;
+                    if *calls >= budget {
+                        return;
                     }
-                    return {
-                        ctx.erts_proc_exit_free(&mut 0);
-                    };
-                }
-                Mode::Idle(started) => {
-                    started.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            {
-                let _ = ctx.clear_active_unless_queued();
+            Mode::Sink => {
+                while process.receive(esdp).is_some() {
+                    this.count.fetch_add(1, Ordering::Relaxed);
+                    *calls += 1;
+                    if *calls >= budget {
+                        return;
+                    }
+                }
             }
-        })
+            Mode::Burst(to, count) => {
+                while *count > 0 {
+                    arinsal_sched::erts_send_message(
+                        esdp,
+                        process.pid(),
+                        *to,
+                        arinsal_sched::erts_alloc_message_term(arinsal_term::Term::NIL),
+                    )
+                    .unwrap();
+                    *count -= 1;
+                    *calls += 4;
+                    if *calls >= budget {
+                        return;
+                    }
+                }
+                return {
+                    process.erts_proc_exit_free(esdp, &mut 0);
+                };
+            }
+            Mode::Fanout {
+                receivers,
+                remaining,
+                next,
+            } => {
+                while *remaining > 0 {
+                    arinsal_sched::erts_send_message(
+                        esdp,
+                        process.pid(),
+                        receivers[*next],
+                        arinsal_sched::erts_alloc_message_term(arinsal_term::Term::NIL),
+                    )
+                    .unwrap();
+                    *remaining -= 1;
+                    *next = (*next + 1) % receivers.len();
+                    *calls += 4;
+                    if *calls >= budget {
+                        return;
+                    }
+                }
+                return {
+                    process.erts_proc_exit_free(esdp, &mut 0);
+                };
+            }
+            Mode::Idle(started) => {
+                started.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        {
+            let _ = process.clear_active_unless_queued();
+        }
     }
 }
 

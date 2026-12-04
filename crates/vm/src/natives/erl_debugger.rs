@@ -5,7 +5,7 @@ use crate::module::ModuleInstance;
 use crate::process::Runtime;
 use crate::{Process, VmError};
 use arinsal_etf::OwnedTerm as O;
-use arinsal_sched::{Pid, RunCtx};
+use arinsal_sched::Pid;
 use arinsal_term::{Term, TermKind, from_owned, global_atoms, size_object, to_owned};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -133,8 +133,8 @@ pub(crate) extern "C" fn erl_debugger_breakpoint_3(
     if let Some(result) = undef_without_debugger(c_p) {
         return result;
     }
-    crate::natives::bif::bif_sched::<3>(c_p, reg, i, |_vm, process, ctx, args| {
-        breakpoint(process, ctx, args[0], args[1], args[2])
+    crate::natives::bif::bif_process::<3>(c_p, reg, i, |process, args| {
+        breakpoint(process, args[0], args[1], args[2])
     })
 }
 
@@ -256,8 +256,8 @@ pub(crate) extern "C" fn erts_internal_notify_breakpoint_hit_3(
     if let Some(result) = undef_without_debugger(c_p) {
         return result;
     }
-    crate::natives::bif::bif_sched::<3>(c_p, reg, i, |_vm, process, ctx, args| {
-        notify_breakpoint_hit(process, ctx, args[0], args[1], args[2])
+    crate::natives::bif::bif_process::<3>(c_p, reg, i, |process, args| {
+        notify_breakpoint_hit(process, args[0], args[1], args[2])
     })
 }
 
@@ -268,8 +268,8 @@ pub(crate) extern "C" fn erts_debug_breakpoint_2(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    crate::natives::bif::bif_sched::<2>(c_p, reg, i, |_vm, process, ctx, args| {
-        debug_breakpoint(process, ctx, args[0], args[1])
+    crate::natives::bif::bif_process::<2>(c_p, reg, i, |process, args| {
+        debug_breakpoint(process, args[0], args[1])
     })
 }
 
@@ -534,7 +534,6 @@ fn debug_bp_finisher(_ignored: *mut ()) {
 // Port of erts/emulator/beam/erl_debugger.c:318-403, OTP-29.1.1.
 fn breakpoint(
     process: &mut Process,
-    _ctx: &mut RunCtx<'_, crate::Process>,
     module: Term,
     line: Term,
     enable: Term,
@@ -1026,7 +1025,6 @@ fn limit_term(term: Term, max_size: usize) -> O {
 // Port of erts/emulator/beam/erl_debugger.c:418-444, OTP-29.1.1.
 fn notify_breakpoint_hit(
     process: &mut Process,
-    ctx: &RunCtx<'_, crate::Process>,
     mfa: Term,
     line: Term,
     resume: Term,
@@ -1051,7 +1049,9 @@ fn notify_breakpoint_hit(
     let Some(registration) = crate::trace_bp::debugger_registration(process) else {
         return Ok(Term::atom(arinsal_term::atoms::NOPROC));
     };
-    let caller = ctx.pid();
+    let caller = process
+        .self_pid()
+        .expect("a debugger BIF runs on a process");
     if registration.pid == caller {
         return Ok(Term::atom(arinsal_term::atoms::ABORT));
     }
@@ -1084,12 +1084,7 @@ fn notify_breakpoint_hit(
 }
 
 // Port of erts/emulator/beam/beam_debug.c:269-335, OTP-29.1.1.
-fn debug_breakpoint(
-    process: &mut Process,
-    _ctx: &mut RunCtx<'_, crate::Process>,
-    pattern: Term,
-    enable: Term,
-) -> Result<Term, VmError> {
+fn debug_breakpoint(process: &mut Process, pattern: Term, enable: Term) -> Result<Term, VmError> {
     let trap_args = [pattern, enable];
     if enable != Term::atom(arinsal_term::atoms::TRUE)
         && enable != Term::atom(arinsal_term::atoms::FALSE)

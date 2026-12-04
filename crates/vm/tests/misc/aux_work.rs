@@ -2,7 +2,7 @@ use arinsal_difftest::{CallOptions, CallResult, RefErl};
 use arinsal_etf::{EncodeOptions, OwnedTerm, decode, encode};
 use similar_asserts::assert_eq;
 
-const DEBUG_WAIT_SOURCE: &str = r#"-module(aux_work_debug_wait).
+const DEBUG_WAIT_TEMPLATE: &str = r#"-module(aux_work_debug_wait).
         -export([run/0]).
         run() ->
             erts_debug:set_internal_state(available_internal_state, true),
@@ -15,6 +15,15 @@ const DEBUG_WAIT_SOURCE: &str = r#"-module(aux_work_debug_wait).
             end),
             receive {wait_completed, Results} -> Results after 5000 -> timeout end."#;
 
+/// The fixture with its hang limit stretched by the machine's emulation factor: it bounds a
+/// wait that never completes, not a measured time.
+fn debug_wait_source() -> String {
+    DEBUG_WAIT_TEMPLATE.replace(
+        "after 5000 ->",
+        &format!("after {} ->", 5000 * arinsal_difftest::timeout_scale()),
+    )
+}
+
 #[test]
 fn aux_work_debug_wait_returns_after_scheduler_auxiliary_work() {
     let Ok(reference) = RefErl::start() else {
@@ -22,7 +31,7 @@ fn aux_work_debug_wait_returns_after_scheduler_auxiliary_work() {
         return;
     };
     let beam = reference
-        .compile_named("aux_work_debug_wait", DEBUG_WAIT_SOURCE, &[])
+        .compile_named("aux_work_debug_wait", &debug_wait_source(), &[])
         .unwrap();
     reference.load("aux_work_debug_wait", &beam).unwrap();
     let expected = reference.call("aux_work_debug_wait", "run", &[]);
@@ -40,7 +49,7 @@ fn aux_work_debug_wait_includes_dirty_allocator_threads() {
     let flags = ["+S", "2:2", "+SDcpu", "1", "+Mdai", "2"];
     let reference = RefErl::start_with_erl_args(&flags).expect("start OTP reference node");
     let beam = reference
-        .compile_named("aux_work_debug_wait", DEBUG_WAIT_SOURCE, &[])
+        .compile_named("aux_work_debug_wait", &debug_wait_source(), &[])
         .unwrap();
     reference.load("aux_work_debug_wait", &beam).unwrap();
     let expected = reference.call("aux_work_debug_wait", "run", &[]);
