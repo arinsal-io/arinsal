@@ -69,11 +69,8 @@ fn built(
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_priv_data(e: *mut ErlNifEnv) -> *mut c_void {
-    let env = env(e);
-    match &env.priv_cell {
-        Some(cell) => cell.load(std::sync::atomic::Ordering::Relaxed),
-        None => env.priv_data,
-    }
+    // Port of erts/emulator/beam/erl_nif.c (enif_priv_data), OTP-29.1.1.
+    env(e).module_nif().expect("a module NIF").priv_data()
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_alloc(n: usize) -> *mut c_void {
@@ -802,17 +799,10 @@ pub extern "C" fn enif_make_new_binary(e: *mut ErlNifEnv, size: usize, out: *mut
         return ptr::null_mut();
     }
 
-    let result = match &mut env(e).heap {
-        super::EnvHeap::Owned(heap, _) => {
-            TermBuilder::new(heap.as_mut()).bitstring_with_address(bit_len)
-        }
-        super::EnvHeap::Proc(process) => {
-            process.flush_env();
-            let result = TermBuilder::new(process.proc_mut()).bitstring_with_address(bit_len);
-            process.cache_env();
-            result
-        }
-    };
+    let heap = &mut env(e).heap;
+    heap.flush_env();
+    let result = TermBuilder::new(heap.proc_mut()).bitstring_with_address(bit_len);
+    heap.cache_env();
     let Ok((binary, address)) = result else {
         return ptr::null_mut();
     };
@@ -869,17 +859,6 @@ pub extern "C" fn enif_inspect_iolist_as_binary(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn enif_self(e: *mut ErlNifEnv, out: *mut Term) -> *mut Term {
-    let Some(pid) = env(e).process_pid() else {
-        return ptr::null_mut();
-    };
-    if out.is_null() {
-        return ptr::null_mut();
-    };
-    put(out, pid);
-    out
-}
-#[unsafe(no_mangle)]
 pub extern "C" fn enif_get_local_pid(_: *mut ErlNifEnv, t: Term, out: *mut Term) -> c_int {
     if t.as_pid().is_none() || out.is_null() {
         return 0;
@@ -926,10 +905,11 @@ pub extern "C" fn enif_consume_timeslice(e: *mut ErlNifEnv, percent: c_int) -> c
         return 0;
     }
     let percent = percent.clamp(1, 100);
-    let Some(p) = env(e).heap.proc_env() else {
+    let env = env(e);
+    if env.process_pid().is_none() {
         return 0;
-    };
-    let proc = p.proc_mut();
+    }
+    let proc = env.heap.proc_mut();
     super::bump_reds(proc, ((CONTEXT_REDS + 99) / 100) * percent);
     c_int::from(proc.abi.fcalls == 0)
 }

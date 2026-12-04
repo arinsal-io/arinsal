@@ -115,10 +115,6 @@ impl Tid {
         Self(SharedTable::from_magic(magic))
     }
 
-    fn from_table_lock(table: Arc<TableLock>) -> Self {
-        Self(SharedTable(table.btid.clone()))
-    }
-
     /// The live `DbTable *` exposed through this tid, or NULL after `tid_clear`.
     pub fn address(&self) -> usize {
         self.0.table_address()
@@ -140,7 +136,7 @@ impl Tid {
     /// The table pointer of a live tid, without retaining its magic binary or the table.
     // Port of erts/emulator/beam/erl_db.c (tid2tab, btid2tab), OTP-29.1.1.
     #[inline]
-    pub fn term_table(term: Term) -> Result<NonNull<TableLock>, EtsError> {
+    pub fn term_table(term: Term) -> Result<NonNull<DbTable>, EtsError> {
         term.with_magic_payload::<TableReference, _>(|reference| {
             reference.table.pointer().ok_or(EtsError::NoTable)
         })
@@ -155,45 +151,29 @@ impl Tid {
     }
 
     /// Resolve a retained magic binary's live table pointer (`btid2tab`).
-    pub fn table_pointer(&self) -> Option<NonNull<TableLock>> {
+    pub fn table_pointer(&self) -> Option<NonNull<DbTable>> {
         self.0.table_pointer()
     }
 }
 
-/// A direct table identity held at the head of an owner's ETS list.
-///
-/// The PSD list stores the `DbTable *` itself in erts. This handle retains that table allocation
-/// directly while Rust code works with the list under the owner's STATUS lock.
+/// A `DbTable *` that does not count a reference of its own: the owner-list head
+/// (`ERTS_PSD_ETS_OWNED_TABLES`), a deletion in progress, or a scheduled list removal. The
+/// table's `common.refc` held by that list or deletion keeps it allocated.
 // Port of erts/emulator/beam/erl_db.c (`save_owned_table`, `delete_owned_table`), OTP-29.1.1.
-#[derive(Clone)]
-pub struct OwnedTable(Arc<TableLock>);
+#[derive(Clone, Copy)]
+pub struct OwnedTable(NonNull<DbTable>);
 
 impl OwnedTable {
     /// The direct table pointer stored in `ERTS_PSD_ETS_OWNED_TABLES`.
     // Port of erts/emulator/beam/erl_db.c (`erts_db_process_exiting`), OTP-29.1.1.
     pub fn address(&self) -> usize {
-        Arc::as_ptr(&self.0) as usize
+        self.0.as_ptr() as usize
     }
 
-    /// Recover the table's magic identity while the table is live.
+    /// The table's magic identity (`tb->common.btid`).
     // Port of erts/emulator/beam/erl_db.c (`GET_OWNED_TABLE`, `tid2tab`), OTP-29.1.1.
     pub fn tid(&self) -> Tid {
-        Tid::from_table_lock(Arc::clone(&self.0))
-    }
-
-    pub(crate) fn from_arc(table: Arc<TableLock>) -> Self {
-        Self(table)
-    }
-
-    /// The table allocation retained by the owner list (erl_db.c `GET_OWNED_TABLE`).
-    pub fn table(&self) -> &TableLock {
-        &self.0
-    }
-
-    /// Transfer the retained table to its `free_dbtable` later-op.
-    // Port of erts/emulator/beam/erl_db.c (table_dec_refc, schedule_free_dbtable), OTP-29.1.1.
-    pub fn into_later_op(self) -> (*mut (), *mut arinsal_thr_progress::ErtsThrPrgrLaterOp) {
-        raw::defer_table_drop(self.0)
+        self.table().tid()
     }
 }
 
@@ -1082,8 +1062,6 @@ impl StoredObject {
 
 /// One ETS table, with table-owned object heaps.
 pub struct Table {
-    /// The magic reference of this table (`tb->common.btid`).
-    btid: raw::TableBtid,
     /// Permission and transition bits in `DbTableCommon.status`, under the table lock.
     status: u32,
     /// Creation options and owner metadata.
@@ -1132,20 +1110,6 @@ impl Table {
         self.fixed_count() != 0
     }
 
-    /// The table's reference term: the magic reference whose binary owns the table, as erts'
-    /// `make_tid` builds from `tb->common.btid`.
-    // Port of erts/emulator/beam/erl_db.c (make_tid), OTP-29.1.1.
-    pub fn tid_term<H: HeapAlloc>(&self, dst: &mut H) -> Result<Term, EtsError> {
-        let owner = self.btid.retain();
-        Ok(TermBuilder::new(dst).magic_ref(owner))
-    }
-
-    /// Retain the table's btid while dropping and reacquiring its lock.
-    // Port of erts/emulator/beam/erl_db.c (unfix_table_locked), OTP-29.1.1.
-    pub fn tid(&self) -> Tid {
-        Tid::from_magic(self.btid.retain())
-    }
-
     /// Whether `ets_delete_1` has set `DB_DELETE` for this table.
     // Port of erts/emulator/beam/erl_db.c (`db_get_table_aux`, `handle_lacking_permission`), OTP-29.1.1.
     pub fn is_detached(&self) -> bool {
@@ -1169,11 +1133,6 @@ impl Table {
             DB_PROTECTED | DB_PUBLIC
         };
         self.status & what != 0
-    }
-
-    /// `DbTable.common.the_name` during a live table operation.
-    pub fn name(&self) -> Atom {
-        SharedTable::from_magic(self.btid.retain()).name()
     }
 
     // Port of erts/emulator/beam/erl_db.c (`ets_new`, `make_btid`), OTP-29.1.1.
@@ -1217,7 +1176,6 @@ impl Table {
             refn,
         );
         let table = Self {
-            btid: raw::TableBtid::new(&magic),
             status: options.protection.status_bits(),
             options,
             storage,
@@ -1353,28 +1311,19 @@ impl Table {
     /// Return one `ets:info/2` value. `node` comes from the owning VM.
     pub fn info_item<H: HeapAlloc>(
         &self,
+        common: &DbTableCommon,
         key: &str,
         node: Term,
         dst: &mut H,
     ) -> Result<Term, EtsError> {
-        self.info_item_for_schedulers(key, node, dst, 1)
-    }
-
-    /// Return one `ets:info/2` value using the owning runtime's scheduler count.
-    pub fn info_item_for_schedulers<H: HeapAlloc>(
-        &self,
-        key: &str,
-        node: Term,
-        dst: &mut H,
-        schedulers: usize,
-    ) -> Result<Term, EtsError> {
-        self.info_item_with_counters(key, node, dst, schedulers, None)
+        self.info_item_with_counters(common, key, node, dst, 1, None)
     }
 
     /// `table_info` of `erl_db.c`, with `size` and `memory` taken from a counter snapshot
     /// (`ets_info_1/2` read them from `erts_flxctr_snapshot`, not from the table).
     pub fn info_item_with_counters<H: HeapAlloc>(
         &self,
+        common: &DbTableCommon,
         key: &str,
         node: Term,
         dst: &mut H,
@@ -1393,8 +1342,8 @@ impl Table {
             Ok(TermBuilder::new(dst).int_from_i128(value as i128))
         };
         match key {
-            "id" => Ok(self.tid_term(dst)?),
-            "name" => Ok(Term::atom(self.name())),
+            "id" => Ok(common.tid_term(dst)),
+            "name" => Ok(Term::atom(common.the_name())),
             "type" => Ok(atom(match self.options.table_type {
                 TableType::Set => "set",
                 TableType::OrderedSet => "ordered_set",
@@ -1498,24 +1447,10 @@ impl Table {
         tuple2_at(hp, time, processes)
     }
 
-    /// Return the `ets:info/1` property list in OTP key order.
-    pub fn info_list<H: HeapAlloc>(&self, node: Term, dst: &mut H) -> Result<Term, EtsError> {
-        self.info_list_for_schedulers(node, dst, 1)
-    }
-
-    /// Return the `ets:info/1` property list using the owning scheduler count.
-    pub fn info_list_for_schedulers<H: HeapAlloc>(
-        &self,
-        node: Term,
-        dst: &mut H,
-        schedulers: usize,
-    ) -> Result<Term, EtsError> {
-        self.info_list_with_counters(node, dst, schedulers, None)
-    }
-
     /// The `ets:info/1` property list with `size` and `memory` from a counter snapshot.
     pub fn info_list_with_counters<H: HeapAlloc>(
         &self,
+        common: &DbTableCommon,
         node: Term,
         dst: &mut H,
         schedulers: usize,
@@ -1541,7 +1476,8 @@ impl Table {
         let mut items = Vec::with_capacity(names.len());
         for name in names {
             let key = Term::atom(global_atoms().intern(name).unwrap());
-            let value = self.info_item_with_counters(name, node, dst, schedulers, counters)?;
+            let value =
+                self.info_item_with_counters(common, name, node, dst, schedulers, counters)?;
             items.push(TermBuilder::new(dst).tuple(&[key, value])?);
         }
         Ok(TermBuilder::new(dst).list_from_iter(items)?)
@@ -1637,7 +1573,8 @@ impl Table {
 
 impl TableReadGuard<'_, Table> {
     fn hash_resize_state(&self) -> Option<&AtomicUsize> {
-        (self.options.write_concurrency == WriteConcurrency::Auto).then(|| self.header())
+        (self.options.write_concurrency == WriteConcurrency::Auto)
+            .then(|| &self.header().lock_array_resize_state)
     }
 
     /// Insert one live source term into a hash or CA-tree table under its bucket or base-node
@@ -2605,7 +2542,8 @@ impl Table {
 
 impl<'a> TableWriteGuard<'a, Table> {
     fn hash_resize_state(&self) -> Option<&'a AtomicUsize> {
-        (self.options.write_concurrency == WriteConcurrency::Auto).then(|| self.header())
+        (self.options.write_concurrency == WriteConcurrency::Auto)
+            .then(|| &self.header().lock_array_resize_state)
     }
 
     /// Continue releasing the table's backend, without recreating it.
@@ -2989,6 +2927,7 @@ impl Table {
     // Port of erts/emulator/beam/erl_db.c (`fix_table_locked`), OTP-29.1.1.
     pub fn fix_table_locked(
         &self,
+        common: &DbTableCommon,
         pid: Term,
         esdp: &ErtsSchedulerData,
         process: &mut raw::ProcessFixations,
@@ -3004,7 +2943,9 @@ impl Table {
                 .expect("the ETS fixation clock has a time offset")
                 as i64;
         }
-        let node = state.fixing_procs.fix(pid, self.btid);
+        let node = state
+            .fixing_procs
+            .fix(pid, raw::TableBtid::new(&common.btid));
         if node.is_some() {
             self.counters().add(MEM_COUNTER_ID, FIXATION_SIZE_WORDS);
         }
@@ -3436,16 +3377,16 @@ impl SharedTable {
     fn new(
         options: TableOptions,
         refn: Option<[u32; 3]>,
-    ) -> Result<(Self, Arc<TableLock>), EtsError> {
+    ) -> Result<(Self, &'static DbTable), EtsError> {
         let (table, magic) = Table::new(options, refn)?;
         let frequent_read = table.options.read_concurrency
             || table.options.write_concurrency != WriteConcurrency::Disabled;
-        let table = Arc::new(TableLock::new(table, frequent_read, magic.clone()));
+        let table = raw::db_alloc_table(DbTable::new(table, frequent_read, magic.clone()));
         magic
             .downcast_ref::<TableReference>()
             .expect("a table tid magic binary has its indirection payload")
             .table
-            .store(Some(&table));
+            .store(Some(table));
         Ok((Self(magic), table))
     }
 
@@ -3470,13 +3411,13 @@ impl SharedTable {
             .map_or(0, |table| table.as_ptr() as usize)
     }
 
-    fn table_pointer(&self) -> Option<NonNull<TableLock>> {
+    fn table_pointer(&self) -> Option<NonNull<DbTable>> {
         self.0
             .downcast_ref::<TableReference>()
             .and_then(|reference| reference.table.pointer())
     }
 
-    fn table_ref(&self) -> Option<&TableLock> {
+    fn table_ref(&self) -> Option<&DbTable> {
         self.0
             .downcast_ref::<TableReference>()
             .and_then(|reference| reference.table.read())
@@ -3494,28 +3435,36 @@ impl SharedTable {
 }
 
 impl std::ops::Deref for SharedTable {
-    type Target = TableLock;
+    type Target = DbTable;
 
-    fn deref(&self) -> &TableLock {
+    fn deref(&self) -> &DbTable {
         self.table_ref()
             .expect("a table lock requires a live magic indirection")
     }
 }
-/// A table rwmutex. erts selects its frequent-reader implementation when either
-/// `DB_FINE_LOCKED` or `DB_FREQ_READ` is set.
-///
-/// Port of erts/emulator/beam/erl_db.c (`db_init_lock`) and :446-500 (`db_lock`),
-/// OTP-29.1.1.
+/// One ETS table allocation: `DbTableCommon.rwlock`, the rest of the common prefix, and the
+/// part of the common prefix and backend (`DbTableHash`/`DbTableTree`/`DbTableCATree`) that the
+/// rwlock protects. erts selects the frequent-reader rwmutex when either `DB_FINE_LOCKED` or
+/// `DB_FREQ_READ` is set.
+// Port of erts/emulator/beam/erl_db_util.h (DbTable, DbTableCommon) and erl_db.c
+// (db_init_lock, db_lock), OTP-29.1.1.
+pub type DbTable = rwmtx::RwMtxLock<Table, DbTableCommon, true>;
+
+/// The part of `DbTableCommon` (and of `DbTableHash`) read without the table lock or changed
+/// atomically.
 // Port of erts/emulator/beam/erl_db_util.h (DbTableCommon), OTP-29.1.1.
 #[repr(C)]
-pub struct TableLock {
+pub struct DbTableCommon {
+    /// `DbTable.common.refc`: one for being alive (dropped by `tid_clear`), one for the table's
+    /// deletion (dropped when `free_table_continue` finishes), and one for each table list.
+    refc: std::sync::atomic::AtomicIsize,
     /// `DbTable.common.all`, changed only by the creating scheduler.
     all: raw::TableListLinks,
     /// `DbTable.common.owned`, changed under the owning process STATUS lock.
     owned: raw::TableListLinks,
-    /// `DbTableHash.lock_array_resize_state` lives in the table allocation outside the exclusive
-    /// borrow protecting the table payload, so `DB_HASH_ADAPT_NUMBER_OF_LOCKS` can read it first.
-    lock: rwmtx::RwMtxLock<Table, AtomicUsize, true>,
+    /// `DbTableHash.lock_array_resize_state`, read by `DB_HASH_ADAPT_NUMBER_OF_LOCKS` before
+    /// the table lock is taken.
+    lock_array_resize_state: AtomicUsize,
     /// The options the table was created with, readable without taking the table lock. The
     /// type, key position, compression and write concurrency never change; the name and the
     /// protection do, so callers needing those read the table itself.
@@ -3524,52 +3473,105 @@ pub struct TableLock {
     name: std::sync::atomic::AtomicU32,
     /// `DbTable.common.btid`: released after table storage and locks during `free_dbtable`.
     btid: MagicBin,
-    /// Embedded node for `schedule_free_dbtable` after owner unlink.
-    retire_lop: arinsal_thr_progress::ErtsThrPrgrLaterOp,
+    /// `DbTable.release`: the later-op node of `schedule_free_dbtable`.
+    release: std::cell::UnsafeCell<arinsal_thr_progress::ErtsThrPrgrLaterOp>,
 }
 
+// Port of erts/emulator/beam/erl_db_util.h (DbTableCommon.refc, DbTable.release), OTP-29.1.1.
+const _: () = assert!(std::mem::offset_of!(DbTableCommon, refc) == 0);
+
 /// Shared access to a live table.
-pub type TableReadGuard<'a, T> = rwmtx::RwMtxReadGuard<'a, T, AtomicUsize, true>;
+pub type TableReadGuard<'a, T> = rwmtx::RwMtxReadGuard<'a, T, DbTableCommon, true>;
 
 /// Exclusive access to a live table.
-pub type TableWriteGuard<'a, T> = rwmtx::RwMtxWriteGuard<'a, T, AtomicUsize, true>;
+pub type TableWriteGuard<'a, T> = rwmtx::RwMtxWriteGuard<'a, T, DbTableCommon, true>;
 
-impl TableLock {
-    /// Retain the table allocation while its deletion continuation runs.
+impl DbTableCommon {
+    /// The table's reference term, built from `tb->common.btid`.
+    // Port of erts/emulator/beam/erl_db.c (make_tid), OTP-29.1.1.
+    pub fn tid_term<H: HeapAlloc>(&self, dst: &mut H) -> Term {
+        TermBuilder::new(dst).magic_ref(self.btid.clone())
+    }
+
+    /// Retain `tb->common.btid` while dropping and reacquiring the table lock.
+    // Port of erts/emulator/beam/erl_db.c (unfix_table_locked), OTP-29.1.1.
+    pub fn tid(&self) -> Tid {
+        Tid::from_magic(self.btid.clone())
+    }
+
+    /// `tb->common.the_name`.
+    pub fn the_name(&self) -> Atom {
+        Atom(self.name.load(AtomicOrdering::Relaxed))
+    }
+}
+
+impl<'a> TableReadGuard<'a, Table> {
+    /// `tb->common` of the locked table.
+    #[inline(always)]
+    pub fn common(&self) -> &'a DbTableCommon {
+        self.header()
+    }
+}
+
+impl<'a> TableWriteGuard<'a, Table> {
+    /// `tb->common` of the locked table.
+    #[inline(always)]
+    pub fn common(&self) -> &'a DbTableCommon {
+        self.header()
+    }
+}
+
+impl DbTable {
+    /// `tb->common`.
+    #[inline(always)]
+    pub(crate) fn common(&self) -> &DbTableCommon {
+        self.header()
+    }
+
+    /// The `DbTable *` a deletion continues on; the deletion's refc keeps it.
     // Port of erts/emulator/beam/erl_db.c (ets_delete_1), OTP-29.1.1.
-    pub fn retain_owned_table(&self) -> OwnedTable {
-        OwnedTable::from_arc(raw::retain_table(self))
+    pub fn deleting_table(&self) -> OwnedTable {
+        OwnedTable::from_ref(self)
+    }
+
+    /// Drop the deletion's reference once `free_table_continue` has finished.
+    // Port of erts/emulator/beam/erl_db.c (free_table_continue: table_dec_refc), OTP-29.1.1.
+    pub fn table_dec_refc(&self) {
+        raw::table_dec_refc(self, 0);
     }
 
     /// Retain `DbTable.common.btid` for a list insert that can yield before locking the table.
     // Port of erts/emulator/beam/erl_db.c (ets_insert_2_list_driver), OTP-29.1.1.
     pub fn tid(&self) -> Tid {
-        Tid::from_magic(self.btid.clone())
+        Tid::from_magic(self.common().btid.clone())
     }
 
-    /// Clear the indirection, returning the scheduler list entry only on the first unlink.
+    /// Clear the indirection and drop the "alive" reference, returning the scheduler whose
+    /// list still holds the table only on the first unlink.
     // Port of erts/emulator/beam/erl_db.c (tid_clear, delete_sched_table), OTP-29.1.1.
-    pub fn tid_clear(&self) -> Option<(usize, Arc<TableLock>)> {
+    pub fn tid_clear(&self) -> Option<(usize, OwnedTable)> {
         let reference = self
+            .common()
             .btid
             .downcast_ref::<TableReference>()
             .expect("ETS tid indirection");
         reference.table.clear(self).then(|| {
+            raw::table_dec_refc(self, 1);
             (
-                arinsal_erts_process::unique::ref_numbers_thr_id(self.btid.id()),
-                raw::retain_table(self),
+                arinsal_erts_process::unique::ref_numbers_thr_id(self.common().btid.id()),
+                OwnedTable::from_ref(self),
             )
         })
     }
 
     /// The creation options (see the field note for which of them may be stale).
     pub fn options(&self) -> &TableOptions {
-        &self.creation
+        &self.common().creation
     }
 
     /// Current name of the table, also available to the scheduler table listing.
     pub fn name(&self) -> Atom {
-        Atom(self.name.load(AtomicOrdering::Relaxed))
+        Atom(self.common().name.load(AtomicOrdering::Relaxed))
     }
 
     /// Publish the new name under the table write lock and both name-bucket locks.
@@ -3592,39 +3594,40 @@ impl TableLock {
             }
             assert!(raw::remove_named_tab(old_name.expect("named table")));
         }
-        self.name.store(new_name.0, AtomicOrdering::Relaxed);
+        self.common()
+            .name
+            .store(new_name.0, AtomicOrdering::Relaxed);
         Ok(Some(named))
     }
 
     fn new(table: Table, frequent_read: bool, btid: MagicBin) -> Self {
         let creation = table.options;
-        let mut lock = rwmtx::RwMtxLock::with_header(
-            table,
-            AtomicUsize::new(raw::hash_table::RESIZE_NORMAL),
-            frequent_read,
-        );
-        // Port of erts/emulator/beam/erl_db.c (db_init_lock), OTP-29.1.1.
-        let reader_words = (lock.reader_array_size() / size_of::<usize>()) as isize;
-        lock.get_mut().counters().add(MEM_COUNTER_ID, reader_words);
-        Self {
+        let common = DbTableCommon {
+            // Port of erts/emulator/beam/erl_db.c (make_btid: erts_refc_init(&refc, 2)).
+            refc: std::sync::atomic::AtomicIsize::new(2),
             all: raw::TableListLinks::new(),
             owned: raw::TableListLinks::new(),
-            btid,
-            retire_lop: arinsal_thr_progress::ErtsThrPrgrLaterOp::new(),
+            lock_array_resize_state: AtomicUsize::new(raw::hash_table::RESIZE_NORMAL),
             creation,
             name: std::sync::atomic::AtomicU32::new(creation.name.0),
-            lock,
-        }
+            btid,
+            release: std::cell::UnsafeCell::new(arinsal_thr_progress::ErtsThrPrgrLaterOp::new()),
+        };
+        let mut table = rwmtx::RwMtxLock::with_header(table, common, frequent_read);
+        // Port of erts/emulator/beam/erl_db.c (db_init_lock), OTP-29.1.1.
+        let reader_words = (table.reader_array_size() / size_of::<usize>()) as isize;
+        table.get_mut().counters().add(MEM_COUNTER_ID, reader_words);
+        table
     }
 
     /// Lock the table for reading, in the calling thread's reader group.
     pub fn read(&self) -> TableReadGuard<'_, Table> {
-        self.rwlock().read()
+        self.pinned().rlock()
     }
 
     /// Lock the table for writing.
     pub fn write(&self) -> TableWriteGuard<'_, Table> {
-        self.rwlock().write()
+        self.pinned().rwlock()
     }
 
     /// Service a pending auto hash lock-array adjustment before acquiring a BIF's table lock.
@@ -3632,9 +3635,13 @@ impl TableLock {
     // erl_db_hash.c (db_hash_adapt_number_of_locks), OTP-29.1.1.
     #[inline]
     pub fn adapt_hash_locks(&self) {
-        if self.creation.table_type != TableType::OrderedSet
-            && self.creation.write_concurrency == WriteConcurrency::Auto
-            && self.lock.header().load(AtomicOrdering::Relaxed) != raw::hash_table::RESIZE_NORMAL
+        if self.common().creation.table_type != TableType::OrderedSet
+            && self.common().creation.write_concurrency == WriteConcurrency::Auto
+            && self
+                .common()
+                .lock_array_resize_state
+                .load(AtomicOrdering::Relaxed)
+                != raw::hash_table::RESIZE_NORMAL
         {
             self.adapt_number_of_locks();
         }
@@ -3647,14 +3654,17 @@ impl TableLock {
         let Storage::Hash(hash) = &mut table.storage else {
             unreachable!("only hash tables adapt their bucket locks");
         };
-        let old =
-            hash.adapt_number_of_locks(self.lock.header(), fixed, self.creation.read_concurrency);
+        let old = hash.adapt_number_of_locks(
+            &self.common().lock_array_resize_state,
+            fixed,
+            self.common().creation.read_concurrency,
+        );
         drop(table);
         drop(old);
     }
 }
 
-impl Drop for TableLock {
+impl Drop for DbTableCommon {
     fn drop(&mut self) {
         // Port of erts/emulator/beam/erl_db.c::free_dbtable: `btid` is released only after
         // `tid_clear` nulled its non-owning table pointer and the table lock/storage are done.
@@ -3663,8 +3673,7 @@ impl Drop for TableLock {
                 .downcast_ref::<TableReference>()
                 .is_some_and(|reference| reference.table.is_null())
         );
-        self.all.clear();
-        self.owned.clear();
+        debug_assert_eq!(self.refc.load(AtomicOrdering::Relaxed), 0);
     }
 }
 
@@ -3690,7 +3699,7 @@ impl Db {
     /// Remove a named-table entry while retaining or reacquiring LCK_WRITE.
     // Port of erts/emulator/beam/erl_db.c (remove_named_tab), OTP-29.1.1.
     pub fn remove_named_tab<'a>(
-        table_lock: &'a TableLock,
+        table_lock: &'a DbTable,
         mut table: TableWriteGuard<'a, Table>,
     ) -> TableWriteGuard<'a, Table> {
         if table.options.named_table {
@@ -3722,20 +3731,21 @@ impl Db {
     // Port of erts/emulator/beam/erl_db.c:628-650 (save_owned_table), OTP-29.1.1.
     pub fn save_owned_table(
         first: &mut Option<OwnedTable>,
-        table: &TableLock,
+        table: &DbTable,
     ) -> Result<(), EtsError> {
-        let table_arc = raw::retain_table(table);
         if let Some(head) = first.as_ref() {
-            let head_table = head.0.as_ref();
-            let tail_table = head_table.owned.prev().ok_or(EtsError::NoTable)?;
-            tail_table.owned.set_next(Some(&table_arc));
-            head_table.owned.set_prev(Some(&table_arc));
-            table.owned.set_prev(Some(&tail_table));
-            table.owned.set_next(Some(&head.0));
+            let head_table = head.table();
+            let tail_table = head_table.common().owned.prev().ok_or(EtsError::NoTable)?;
+            raw::table_inc_refc(table);
+            tail_table.common().owned.set_next(Some(table));
+            head_table.common().owned.set_prev(Some(table));
+            table.common().owned.set_prev(Some(tail_table));
+            table.common().owned.set_next(Some(head_table));
         } else {
-            table.owned.set_prev(Some(&table_arc));
-            table.owned.set_next(Some(&table_arc));
-            *first = Some(OwnedTable::from_arc(table_arc));
+            raw::table_inc_refc(table);
+            table.common().owned.set_prev(Some(table));
+            table.common().owned.set_next(Some(table));
+            *first = Some(OwnedTable::from_ref(table));
         }
         Ok(())
     }
@@ -3746,36 +3756,37 @@ impl Db {
     // Port of erts/emulator/beam/erl_db.c:652-680 (delete_owned_table), OTP-29.1.1.
     pub fn delete_owned_table(
         first: &mut Option<OwnedTable>,
-        table: &TableLock,
+        table: &DbTable,
     ) -> Result<(), EtsError> {
         Self::delete_owned_table_for_table(first, table)
     }
 
     fn delete_owned_table_for_table(
         first: &mut Option<OwnedTable>,
-        table: &TableLock,
+        table: &DbTable,
     ) -> Result<(), EtsError> {
-        let prev = table.owned.prev().ok_or(EtsError::NoTable)?;
-        let next = table.owned.next().ok_or(EtsError::NoTable)?;
-        if std::ptr::eq(next.as_ref(), table) {
-            debug_assert!(std::ptr::eq(prev.as_ref(), table));
+        let prev = table.common().owned.prev().ok_or(EtsError::NoTable)?;
+        let next = table.common().owned.next().ok_or(EtsError::NoTable)?;
+        if std::ptr::eq(next, table) {
+            debug_assert!(std::ptr::eq(prev, table));
             debug_assert!(
                 first
                     .as_ref()
-                    .is_some_and(|head| std::ptr::eq(head.0.as_ref(), table))
+                    .is_some_and(|head| std::ptr::eq(head.table(), table))
             );
             *first = None;
         } else {
-            prev.owned.set_next(Some(&next));
-            next.owned.set_prev(Some(&prev));
+            prev.common().owned.set_next(Some(next));
+            next.common().owned.set_prev(Some(prev));
             if first
                 .as_ref()
-                .is_some_and(|head| std::ptr::eq(head.0.as_ref(), table))
+                .is_some_and(|head| std::ptr::eq(head.table(), table))
             {
-                *first = Some(OwnedTable::from_arc(Arc::clone(&next)));
+                *first = Some(OwnedTable::from_ref(next));
             }
         }
-        table.owned.clear();
+        table.common().owned.clear();
+        raw::table_dec_refc(table, 1);
         Ok(())
     }
 

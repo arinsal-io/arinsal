@@ -5,7 +5,19 @@ use arinsal_etf::OwnedTerm;
 
 const PROBE: &str = r#"
 -module(purge_release_probe).
--export([measure/2, measure_workers/2, yield_workers/2]).
+-export([measure/2, measure_workers/2, yield_workers/2, measure_prepared/2]).
+
+measure_prepared(Bin, Count) ->
+    settle(),
+    Before = memory_binary(),
+    discard_prepared(Bin, Count),
+    settle(),
+    {Before, memory_binary()}.
+
+discard_prepared(_, 0) -> ok;
+discard_prepared(Bin, Count) ->
+    true = is_reference(erlang:prepare_loading(purge_release_target, Bin)),
+    discard_prepared(Bin, Count - 1).
 
 measure(Bin, Count) ->
     ensure_purger(),
@@ -188,6 +200,64 @@ fn observed_pair(term: &OwnedTerm) -> ([i64; 4], [i64; 4]) {
     (metrics(&fields[0]), metrics(&fields[1]))
 }
 
+fn binary_pair(term: &OwnedTerm) -> (i64, i64) {
+    let OwnedTerm::Tuple(fields) = term else {
+        panic!("expected binary memory pair, got {term:?}");
+    };
+    let [OwnedTerm::Int(before), OwnedTerm::Int(after)] = fields.as_slice() else {
+        panic!("expected integer binary memory pair, got {fields:?}");
+    };
+    (*before, *after)
+}
+
+#[test]
+fn discarded_prepared_loading_releases_literal_binaries() {
+    let reference = RefErl::start().expect("OTP 29.1.1 erl is required");
+    let literal = "prepared-literal-".repeat(8192);
+    let target = reference
+        .compile_named(
+            "purge_release_target",
+            &format!(
+                "-module(purge_release_target).\n-export([value/0]).\nvalue() -> <<\"{literal}\">>.\n"
+            ),
+            &[],
+        )
+        .expect("compile prepared literal module");
+    let probe = reference
+        .compile_named("purge_release_probe", PROBE, &[])
+        .expect("compile prepared literal probe");
+    reference.load("purge_release_probe", &probe).unwrap();
+    let expected = reference.call(
+        "purge_release_probe",
+        "measure_prepared",
+        &[OwnedTerm::Binary(target.clone()), OwnedTerm::Int(16)],
+    );
+    let CallResult::Ok(expected) = expected else {
+        panic!("OTP prepared literal memory probe failed: {expected:?}");
+    };
+
+    let peer_dir =
+        std::env::temp_dir().join(format!("arinsal-prepared-literal-{}", std::process::id()));
+    std::fs::create_dir_all(&peer_dir).unwrap();
+    let target_path = peer_dir.join("purge_release_target.beam");
+    std::fs::write(&target_path, &target).unwrap();
+    std::fs::write(peer_dir.join("purge_release_probe.beam"), &probe).unwrap();
+    let expr = format!(
+        "begin {{ok,Bin}}=file:read_file(\"{}\"),purge_release_probe:measure_prepared(Bin,16) end",
+        target_path.display()
+    );
+    let actual = crate::common::peer_eval_dir(&["+S", "1:1"], &peer_dir, &expr);
+    std::fs::remove_dir_all(&peer_dir).unwrap();
+    let (expected_before, expected_after) = binary_pair(&expected);
+    let (actual_before, actual_after) = binary_pair(&actual);
+    let expected_growth = (expected_after - expected_before).max(0);
+    let actual_growth = actual_after - actual_before;
+    assert!(
+        actual_growth <= expected_growth + 64 * 1024,
+        "discarded prepared literal binary growth: OTP {expected_growth} bytes, Arinsal {actual_growth} bytes"
+    );
+}
+
 #[test]
 fn one_thousand_large_literal_purges_match_erts_memory_growth() {
     let Ok(reference) = RefErl::start() else {
@@ -318,16 +388,6 @@ fn literal_binaries_held_by_processes_are_released_after_purge() {
     let actual = crate::common::peer_eval_dir(&[], &peer_dir, &expr);
     let _ = std::fs::remove_dir_all(&peer_dir);
 
-    let binary_pair = |term: &OwnedTerm| {
-        let OwnedTerm::Tuple(fields) = term else {
-            panic!("expected binary memory pair, got {term:?}");
-        };
-        similar_asserts::assert_eq!(fields.len(), 2);
-        let [OwnedTerm::Int(before), OwnedTerm::Int(after)] = fields.as_slice() else {
-            panic!("expected integer binary memory pair, got {fields:?}");
-        };
-        (*before, *after)
-    };
     let (expected_before, expected_after) = binary_pair(&expected);
     let (actual_before, actual_after) = binary_pair(&actual);
     let expected_growth = expected_after.saturating_sub(expected_before).max(0);

@@ -49,15 +49,15 @@ fn zero_binary_count_waits_for_the_resource_monitor_target() {
         .commit(Term::NIL)
         .unwrap();
     library.commit_standalone_types();
-    let mut env = ErlNifEnv::independent();
+    let mut message = arinsal_nif::NifMessageEnv::new();
     let data = enif_alloc_resource(KIND.load(Ordering::Relaxed), 13);
     assert_eq!(enif_sizeof_resource(data), 13);
-    let reference = enif_make_resource(&mut env, data);
+    let reference = enif_make_resource(message.env(), data);
     let bin = reference.magic_owner().unwrap();
     let monitor = resource_monitor(&bin, Term::pid(1, 0).unwrap(), 1);
     enif_release_resource(data);
     drop(bin);
-    drop(env);
+    drop(message);
     // The last count is gone; the monitor keeps the block allocated for its destructor.
     assert!(monitored_resource_ref(monitor.view()).is_none());
     nif_test_support::wait_for_nif_test_aux_work();

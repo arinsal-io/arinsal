@@ -22,17 +22,6 @@ pub(super) fn restore_nif_heap(c_p: *mut crate::Process, saved: arinsal_term::Ni
     unsafe { (*c_p).heap.end_nif_call(saved) }
 }
 
-/// Cache heap cursors for a callback on a MAIN-locked process.
-// Port of erts/emulator/beam/erl_nif.c:249-282 (erts_pre_nif), OTP-29.1.1.
-pub(super) fn erts_pre_nif(
-    c_p: *mut crate::Process,
-    library: &arinsal_nif::NifLibrary,
-    tracee: *const std::ffi::c_void,
-) -> arinsal_nif::ErlNifEnv {
-    // SAFETY: MAIN covers construction of the env, and only its raw heap pointer survives it.
-    unsafe { library.pre_nif(&raw mut (*c_p).heap, tracee) }
-}
-
 /// Set the MFA for error handling before calling the NIF.
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:634 (beam_jit_call_nif), OTP-29.1.1.
 pub(crate) fn set_nif_current(

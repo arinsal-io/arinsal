@@ -614,9 +614,9 @@ pub(crate) extern "C" fn ets_whereis_1(c_p: *mut ProcessHeader, reg: *mut u64, i
     let result = if x[0].as_atom().is_some() {
         let group = scheduler_reader_group(process);
         ets::db_get_info_table(process, x[0], group, |table, process| {
-            table
-                .tid_term(&mut ProcessHeapHandle(&mut process.heap))
-                .map_err(|error| ets::err(&mut process.heap, error))
+            Ok(table
+                .common()
+                .tid_term(&mut ProcessHeapHandle(&mut process.heap)))
         })
     } else {
         Err(ets::badarg())
@@ -858,7 +858,7 @@ pub(crate) extern "C" fn ets_info_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
             let key = ets::info_item_name(x[1]).ok_or_else(ets::badarg)?;
             let mut heap = ProcessHeapHandle(&mut process.heap);
             table
-                .info_item(key, Term::atom(atoms::NONAME), &mut heap)
+                .info_item(table.common(), key, Term::atom(atoms::NONAME), &mut heap)
                 .map_err(|error| ets::err(&mut *heap.0, error))
         })
     })
@@ -1102,7 +1102,7 @@ pub(crate) extern "C" fn ets_safe_fixtable_2(
         let caller = ets::direct_caller(process).ok_or_else(ets::badarg)?;
         if x[1] == Term::atom(atoms::TRUE) {
             ets::db_get_read_table(process, x[0], group, |table, process| {
-                Ok(ets::fix_table(process, &table, caller))
+                Ok(ets::fix_table(process, &table, table.common(), caller))
             })
             .map_err(|error| ets::err(&mut process.heap, error))??;
         } else {
@@ -1546,12 +1546,12 @@ pub(crate) extern "C" fn ets_internal_request_all_0(
 // Port of erts/emulator/beam/erl_db.c (scheduled_remove_sched_table), OTP-29.1.1.
 fn scheduled_remove_sched_table(arg: arinsal_sched::ErtsMiscAuxWorkArgument) {
     let table = *arg
-        .downcast::<std::sync::Arc<arinsal_ets::TableLock>>()
+        .downcast::<arinsal_ets::OwnedTable>()
         .expect("ETS table removal argument");
     arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
         let data = arinsal_sched::erts_sched_registers(esdp);
         data.ets_tables
-            .remove_sched_table(&table, &mut data.ets_all.borrow_mut().tab);
+            .remove_sched_table(table.table(), &mut data.ets_all.borrow_mut().tab);
     })
     .expect("ETS list removal runs on the creating scheduler");
 }
@@ -1560,7 +1560,7 @@ fn scheduled_remove_sched_table(arg: arinsal_sched::ErtsMiscAuxWorkArgument) {
 // Port of erts/emulator/beam/erl_db.c (tid_clear, delete_sched_table), OTP-29.1.1.
 pub(crate) fn tid_clear(
     esdp: &arinsal_sched::ErtsSchedulerData<Process>,
-    table: &arinsal_ets::TableLock,
+    table: &arinsal_ets::DbTable,
 ) {
     let Some((sid, table)) = table.tid_clear() else {
         return;
@@ -1568,7 +1568,7 @@ pub(crate) fn tid_clear(
     if sid == esdp.no() {
         let data = arinsal_sched::erts_sched_registers(esdp);
         data.ets_tables
-            .remove_sched_table(&table, &mut data.ets_all.borrow_mut().tab);
+            .remove_sched_table(table.table(), &mut data.ets_all.borrow_mut().tab);
     } else {
         arinsal_sched::erts_schedule_misc_aux_work(
             sid,
@@ -1752,7 +1752,7 @@ pub(crate) extern "C" fn ets_delete_trap_1(c_p: *mut ProcessHeader, reg: *mut u6
     let deleting = crate::raw::ets::delete_trap_table(state);
     arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
         arinsal_sched::erts_get_current_process(esdp, |owner| {
-            ets::free_table_continue(owner, esdp, &deleting, &mut reds);
+            ets::free_table_continue(owner, &deleting, &mut reds);
         })
         .expect("ets_delete_trap runs for the table owner");
     })

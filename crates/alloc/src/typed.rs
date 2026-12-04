@@ -221,6 +221,8 @@ impl ErtsAlcType {
     pub const MSGQ_CHNG: Self = Self::named("MSGQ_CHNG");
     /// Literal areas (`ERTS_ALC_T_LITERAL`), served by literal_alloc.
     pub const LITERAL: Self = Self::named("LITERAL");
+    /// Literal collector queue links (`ERTS_ALC_T_LITERAL_REF`).
+    pub const LITERAL_REF: Self = Self::named("LITERAL_REF");
     /// Persistent-term hash tables (`ERTS_ALC_T_PERSISTENT_TERM`).
     pub const PERSISTENT_TERM: Self = Self::named("PERSISTENT_TERM");
     /// Erase's temporary hash table (`ERTS_ALC_T_PERSISTENT_TERM_TMP`).

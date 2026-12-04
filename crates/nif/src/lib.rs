@@ -25,7 +25,7 @@ pub use terms::{
     enif_make_int64, enif_make_list_cell, enif_make_list_from_array, enif_make_map_from_arrays,
     enif_make_new_binary, enif_make_string_len, enif_make_sub_binary, enif_make_tuple_from_array,
     enif_make_uint, enif_make_uint64, enif_make_ulong, enif_raise_exception, enif_realloc_binary,
-    enif_release_binary, enif_self, enif_set_pid_undefined,
+    enif_release_binary, enif_set_pid_undefined,
 };
 
 pub use extras::{
@@ -37,7 +37,7 @@ pub use ioq::{
     enif_ioq_enqv, enif_ioq_peek, enif_ioq_size,
 };
 pub use iovec::{ErlNifIOVec, SysIOVec, enif_inspect_iovec};
-pub use raw::{adopt_allocated_resource, with_callback_resource};
+pub use raw::{adopt_allocated_resource, enif_self, with_callback_resource};
 pub use res_monitor::{
     ResourceMonitor, enif_demonitor_process, enif_monitor_process, erts_fire_nif_monitor,
     erts_nif_demonitored, monitored_resource_ref, remove_resource_monitor, resource_monitor,
@@ -111,11 +111,13 @@ use crate::raw::{cstr, deref, deref_mut};
 use arinsal_term::exc::ExcFields;
 use arinsal_term::{HeapAlloc, MagicBin, Node, ProcessHeap, Term, WritableBinary};
 pub(crate) use libloading::os::unix::Library;
+use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_int, c_uint, c_void};
+use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 #[allow(non_upper_case_globals)]
 mod layout {
@@ -125,7 +127,8 @@ mod layout {
 /// Installed OTP 29 NIF callback signature.
 pub type NifFn = unsafe extern "C" fn(*mut ErlNifEnv, c_int, *const Term) -> Term;
 type LoadFn = unsafe extern "C" fn(*mut ErlNifEnv, *mut *mut c_void, Term) -> c_int;
-type UpgradeFn =
+/// C ABI of an upgrade callback.
+pub type UpgradeFn =
     unsafe extern "C" fn(*mut ErlNifEnv, *mut *mut c_void, *mut *mut c_void, Term) -> c_int;
 type UnloadFn = unsafe extern "C" fn(*mut ErlNifEnv, *mut c_void);
 #[repr(C)]
@@ -318,30 +321,32 @@ const _: () = assert!(size_of::<Term>() == layout::SIZE_ERL_NIF_TERM);
 /// `MIN_HEAP_FRAG_SZ` (erl_nif.c): the extra words of a heap fragment `alloc_heap_heavy` adds.
 const MIN_HEAP_FRAG_SZ: usize = 200;
 
-/// The process heap part of `struct enif_environment_t`: `proc`, `hp`, `hp_end` and
-/// `heap_frag` (`heap_frag` as the `mem` of the fragment `hp` points into, or null).
+/// The heap fields of `struct enif_environment_t`: `proc`, `hp`, `hp_end` and
+/// `heap_frag`.
 ///
 /// Port of erts/emulator/beam/global.h:57-72 (struct enif_environment_t), OTP-29.1.1.
-pub(crate) struct ProcEnv {
-    proc: *mut ProcessHeap,
+#[repr(C)]
+pub(crate) struct EnvHeap {
+    /// The address of the process allocation, whose heap fields form its prefix.
+    proc: *mut c_void,
     hp: *mut u64,
     hp_end: *mut u64,
-    heap_frag: *mut u64,
+    heap_frag: *mut arinsal_term::message::HeapFragment,
 }
-impl ProcEnv {
+impl EnvHeap {
     // Port of erts/emulator/beam/erl_nif.c (enif_self), OTP-29.1.1.
     fn process_pid(&self) -> Option<Term> {
         let id = term(self.proc_ref().abi.self_pid);
-        id.is_pid().then_some(id)
+        (id.is_pid() && id != arinsal_term::ptab::INVALID_PID).then_some(id)
     }
 
     pub(crate) fn proc_mut(&mut self) -> &mut ProcessHeap {
         // SAFETY: `erts_pre_nif` ties `proc` to the running process for the whole callback.
-        deref_mut(self.proc)
+        deref_mut(self.proc.cast())
     }
     fn proc_ref(&self) -> &ProcessHeap {
         // SAFETY: `erts_pre_nif` ties `proc` to the running process for the whole callback.
-        deref(self.proc)
+        deref(self.proc.cast())
     }
     /// Port of erts/emulator/beam/erl_nif.c:207-215 (alloc_heap), OTP-29.1.1.
     #[inline(always)]
@@ -358,19 +363,13 @@ impl ProcEnv {
     #[cold]
     fn alloc_heap_heavy(&mut self, need: usize, hp: *mut u64) -> *mut u64 {
         self.hp = hp;
-        if self.heap_frag.is_null() {
-            debug_assert_eq!(self.proc_ref().heap_limit(), self.hp_end);
-            let top = self.hp;
-            self.proc_mut().abi.htop = top;
-        } else {
-            let usz = (self.hp as usize - self.heap_frag as usize) / 8;
-            self.proc_mut().set_mbuf_head_used(usz);
-        }
+        self.flush_env();
         let hp = self
             .proc_mut()
             .heap_fragment_with_extra(need, MIN_HEAP_FRAG_SZ);
-        let (mem, _, alloc_size) = self.proc_ref().mbuf_head().expect("erts_heap_alloc MBUF");
-        self.heap_frag = mem;
+        let (fragment, mem, _, alloc_size) =
+            self.proc_ref().mbuf_head().expect("erts_heap_alloc MBUF");
+        self.heap_frag = fragment;
         self.hp = hp.wrapping_add(need);
         self.hp_end = mem.wrapping_add(alloc_size);
         hp
@@ -384,11 +383,12 @@ impl ProcEnv {
             let top = self.hp;
             self.proc_mut().abi.htop = top;
         } else {
-            debug_assert_eq!(
-                self.proc_ref().mbuf_head().map(|h| h.0),
-                Some(self.heap_frag)
-            );
-            let usz = (self.hp as usize - self.heap_frag as usize) / 8;
+            let (fragment, mem, _, _) = self
+                .proc_ref()
+                .mbuf_head()
+                .expect("the active heap fragment");
+            debug_assert_eq!(fragment, self.heap_frag);
+            let usz = (self.hp as usize - mem as usize) / 8;
             self.proc_mut().set_mbuf_head_used(usz);
         }
     }
@@ -401,121 +401,47 @@ impl ProcEnv {
                 self.hp = self.proc_ref().abi.htop;
                 self.hp_end = self.proc_ref().heap_limit();
             }
-            Some((mem, used, alloc_size)) => {
-                self.heap_frag = mem;
+            Some((fragment, mem, used, alloc_size)) => {
+                self.heap_frag = fragment;
                 self.hp = mem.wrapping_add(used);
                 self.hp_end = mem.wrapping_add(alloc_size);
             }
         }
     }
-}
 
-/// Where the terms of an environment live: a process (`env->proc`) or the heap of a
-/// process-independent environment with the `freason`/`fvalue` words of its phony process.
-pub(crate) enum EnvHeap {
-    Owned(Box<arinsal_term::message::NifEnvHeap>, ExcFields),
-    Proc(ProcEnv),
-}
-macro_rules! env_heap_forward {
-    ($self:ident, $h:ident => $e:expr) => {
-        match $self {
-            EnvHeap::Owned($h, _) => $e,
-            EnvHeap::Proc(p) => {
-                let $h = p.proc_mut();
-                $e
-            }
-        }
-    };
-}
-macro_rules! env_heap_forward_ref {
-    ($self:ident, $h:ident => $e:expr) => {
-        match $self {
-            EnvHeap::Owned($h, _) => $e,
-            EnvHeap::Proc(p) => {
-                let $h = p.proc_ref();
-                $e
-            }
-        }
-    };
-}
-impl EnvHeap {
-    /// `env->proc->freason` / `fvalue` (`phony_proc` for an independent environment).
+    /// `env->proc->freason` / `fvalue`.
     pub(crate) fn exc_mut(&mut self) -> &mut ExcFields {
-        match self {
-            EnvHeap::Owned(_, exc) => exc,
-            EnvHeap::Proc(p) => &mut p.proc_mut().abi.exc,
-        }
+        &mut self.proc_mut().abi.exc
     }
     pub(crate) fn exc(&self) -> &ExcFields {
-        match self {
-            EnvHeap::Owned(_, exc) => exc,
-            EnvHeap::Proc(p) => &p.proc_ref().abi.exc,
-        }
-    }
-    /// `env->proc` when the environment is bound to a process.
-    pub(crate) fn proc_env(&mut self) -> Option<&mut ProcEnv> {
-        match self {
-            EnvHeap::Owned(..) => None,
-            EnvHeap::Proc(p) => Some(p),
-        }
-    }
-
-    fn process_pid(&self) -> Option<Term> {
-        match self {
-            EnvHeap::Owned(..) => None,
-            EnvHeap::Proc(p) => p.process_pid(),
-        }
-    }
-
-    fn is_process_bound(&self) -> bool {
-        matches!(self, EnvHeap::Proc(_))
+        &self.proc_ref().abi.exc
     }
 }
 impl HeapAlloc for EnvHeap {
     #[inline(always)]
     fn alloc(&mut self, n: usize) -> Option<*mut u64> {
-        match self {
-            Self::Owned(h, _) => h.alloc(n),
-            Self::Proc(p) => Some(p.alloc_heap(n)),
-        }
+        Some(self.alloc_heap(n))
     }
     fn alloc_fragment_only(&mut self, n: usize) -> Option<*mut u64> {
-        match self {
-            Self::Owned(h, _) => h.alloc_fragment_only(n),
-            // Port of erts/emulator/beam/erl_nif.c (flush_env; HAlloc; cache_env), OTP-29.1.1.
-            Self::Proc(p) => {
-                p.flush_env();
-                let hp = p.proc_mut().alloc_fragment_only(n);
-                p.cache_env();
-                hp
-            }
-        }
+        // Port of erts/emulator/beam/erl_nif.c (flush_env; HAlloc; cache_env), OTP-29.1.1.
+        self.flush_env();
+        let hp = self.proc_mut().alloc_fragment_only(n);
+        self.cache_env();
+        hp
     }
     fn words_left(&self) -> Option<usize> {
-        match self {
-            Self::Owned(h, _) => h.words_left(),
-            Self::Proc(p) => Some((p.hp_end as usize).saturating_sub(p.hp as usize) / 8),
-        }
+        Some((self.hp_end as usize).saturating_sub(self.hp as usize) / 8)
     }
     fn release(&mut self, end: *mut u64, start: *mut u64) {
-        match self {
-            Self::Owned(h, _) => h.release(end, start),
-            // HRelease on the cached window: only the newest words move back.
-            Self::Proc(p) => {
-                if end == p.hp && start <= end {
-                    p.hp = start;
-                }
-            }
+        if end == self.hp && start <= end {
+            self.hp = start;
         }
     }
     fn release_needs_filler(&self, end: *mut u64, start: *mut u64) -> bool {
-        match self {
-            Self::Owned(h, _) => h.release_needs_filler(end, start),
-            Self::Proc(p) => start != end && end != p.hp,
-        }
+        start != end && end != self.hp
     }
     fn retain_binary(&mut self, x: Arc<arinsal_term::RefcBinary>) {
-        env_heap_forward!(self, h => h.retain_binary(x))
+        self.proc_mut().retain_binary(x);
     }
     fn link_bin_ref(
         &mut self,
@@ -524,20 +450,22 @@ impl HeapAlloc for EnvHeap {
         overhead_words: u64,
         owner: Option<arinsal_term::OwnedBinaryRef>,
     ) {
-        env_heap_forward!(self, h => h.link_bin_ref(bin_ref, writable, overhead_words, owner))
+        self.proc_mut()
+            .link_bin_ref(bin_ref, writable, overhead_words, owner);
     }
     fn add_bin_vheap(&mut self, words: u64) {
-        env_heap_forward!(self, h => h.add_bin_vheap(words))
+        self.proc_mut().add_bin_vheap(words);
     }
     fn retain_writable_binary(&mut self, x: Arc<WritableBinary>) {
-        env_heap_forward!(self, h => h.retain_writable_binary(x))
+        self.proc_mut().retain_writable_binary(x);
     }
     fn retain_writable_binary_with_apparent_size(
         &mut self,
         x: Arc<WritableBinary>,
         apparent_size_bits: usize,
     ) {
-        env_heap_forward!(self, h => h.retain_writable_binary_with_apparent_size(x, apparent_size_bits))
+        self.proc_mut()
+            .retain_writable_binary_with_apparent_size(x, apparent_size_bits);
     }
     fn update_writable_binary_overhead(
         &mut self,
@@ -545,24 +473,25 @@ impl HeapAlloc for EnvHeap {
         old_size_bits: usize,
         new_size_bits: usize,
     ) {
-        env_heap_forward!(self, h => h.update_writable_binary_overhead(source, old_size_bits, new_size_bits))
+        self.proc_mut()
+            .update_writable_binary_overhead(source, old_size_bits, new_size_bits);
     }
     fn supports_writable_binary(&self) -> bool {
-        env_heap_forward_ref!(self, h => h.supports_writable_binary())
+        self.proc_ref().supports_writable_binary()
     }
     fn link_node(&mut self, thing: *mut u64, x: Node) {
-        env_heap_forward!(self, h => h.link_node(thing, x))
+        self.proc_mut().link_node(thing, x);
     }
     fn link_magic_ref(&mut self, thing: *mut u64, x: MagicBin) {
-        env_heap_forward!(self, h => h.link_magic_ref(thing, x))
+        self.proc_mut().link_magic_ref(thing, x);
     }
     fn supports_magic(&self) -> bool {
-        env_heap_forward_ref!(self, h => h.supports_magic())
+        self.proc_ref().supports_magic()
     }
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct EnvOptions {
     loading: bool,
     flags: u8,
@@ -570,77 +499,62 @@ struct EnvOptions {
     on_unload_thread: Option<extern "C" fn(*mut c_void)>,
 }
 
-/// Callback environment. C callers treat this as opaque.
+/// The C callback environment. Its pointers refer to the current process and its NIF owner.
+// Port of erts/emulator/beam/global.h (struct enif_environment_t), OTP-29.1.1.
 #[repr(C)]
 pub struct ErlNifEnv {
-    options: EnvOptions,
+    mod_nif: *const ErtsModuleNif,
     heap: EnvHeap,
-    priv_data: *mut c_void,
-    /// The `priv_data` slot a load or upgrade callback writes through its `void **priv`
-    /// argument; `enif_priv_data` reads it during the callback (erts `env->mod_nif->priv_data`).
-    priv_cell: Option<Arc<AtomicPtr<c_void>>>,
-    module: Option<String>,
-    library: Option<Arc<Library>>,
-    pid: Option<Term>,
-    /// `env->tracee`, a borrowed Process pointer for the duration of a tracer callback.
-    tracee: *const c_void,
+    scratch: Vec<Vec<u8>>,
+    /// I/O vectors attached by `enif_inspect_iovec` (`alloc_tmp_obj`).
+    tmp_iovecs: Vec<Vec<u64>>,
     /// `exception_thrown`: `enif_raise_exception` left the reason in `env->proc->fvalue`.
     exception_thrown: bool,
-    independent: bool,
-    scratch: Vec<Vec<u8>>,
-    /// `opened_rt_list`: resource types this load callback created or took over.
-    opened: Vec<resources::OpenedType>,
-    /// I/O vectors attached to this environment by `enif_inspect_iovec` (`alloc_tmp_obj`).
-    tmp_iovecs: Vec<Vec<u64>>,
+    /// `env->tracee`, a borrowed Process pointer for the duration of a tracer callback.
+    tracee: *const c_void,
+    /// The process's exit state after `erts_post_nif`.
+    pub exiting: bool,
 }
 impl ErlNifEnv {
     /// Process identifier associated with this environment, if it belongs to a process call.
     pub fn process_pid(&self) -> Option<Term> {
-        if self.heap.is_process_bound() {
-            self.heap.process_pid()
-        } else {
-            self.pid
-        }
+        self.heap.process_pid()
     }
-    /// Whether this environment carries the process pointer used by an active NIF call.
-    pub fn is_process_bound(&self) -> bool {
-        self.heap.is_process_bound()
+
+    fn module_nif(&self) -> Option<&ErtsModuleNif> {
+        (!self.mod_nif.is_null()).then(|| raw::deref(self.mod_nif))
     }
-    fn with_heap(heap: EnvHeap, pid: Option<Term>, independent: bool) -> Self {
+
+    fn new(
+        mod_nif: *const ErtsModuleNif,
+        proc: *mut c_void,
+        hp: *mut u64,
+        hp_end: *mut u64,
+        tracee: *const c_void,
+    ) -> Self {
         Self {
-            heap,
-            options: EnvOptions::default(),
-            priv_data: ptr::null_mut(),
-            priv_cell: None,
-            module: None,
-            library: None,
-            pid,
-            tracee: ptr::null(),
+            mod_nif,
+            heap: EnvHeap {
+                proc,
+                hp,
+                hp_end,
+                heap_frag: ptr::null_mut(),
+            },
+            tracee,
             exception_thrown: false,
-            independent,
+            exiting: false,
             scratch: Vec::new(),
-            opened: Vec::new(),
             tmp_iovecs: Vec::new(),
         }
-    }
-    /// Create a process-independent environment with stable owned allocations.
-    pub fn independent() -> Self {
-        Self::with_heap(
-            EnvHeap::Owned(
-                arinsal_term::message::NifEnvHeap::new(),
-                ExcFields::default(),
-            ),
-            None,
-            true,
-        )
     }
 
     /// Detach the independent environment's `heap_frag` chain for `erts_create_message_from_nif_env`.
     pub fn take_message_heap(&mut self) -> Option<arinsal_term::message::NodeFragment> {
-        match &mut self.heap {
-            EnvHeap::Owned(heap, _) => heap.take_message_heap(),
-            EnvHeap::Proc(_) => None,
-        }
+        assert!(self.process_pid().is_none());
+        self.heap.flush_env();
+        let fragment = arinsal_term::message::NodeFragment::from_nif_process(self.heap.proc_mut());
+        self.heap.heap_frag = ptr::null_mut();
+        fragment
     }
     /// `erts_pre_nif`: bind an environment to the process heap `p` (`env->proc`) and cache
     /// `HEAP_TOP(p)` / `HEAP_LIMIT(p)` in `hp` / `hp_end`. [`ErlNifEnv::post_nif`] must run
@@ -648,21 +562,15 @@ impl ErlNifEnv {
     ///
     /// Port of erts/emulator/beam/erl_nif.c:249-282 (erts_pre_nif), OTP-29.1.1.
     pub fn pre_nif(p: &mut ProcessHeap) -> Self {
-        raw::pre_nif(std::ptr::from_mut(p))
-    }
-
-    fn with_process_heap(proc: *mut ProcessHeap, hp: *mut u64, hp_end: *mut u64) -> Self {
-        Self::with_heap(
-            EnvHeap::Proc(ProcEnv {
-                proc,
-                hp,
-                hp_end,
-                heap_frag: ptr::null_mut(),
-            }),
-            None,
-            false,
+        Self::new(
+            ptr::null(),
+            ptr::from_mut(p).cast(),
+            p.abi.htop,
+            p.heap_limit(),
+            ptr::null(),
         )
     }
+
     /// `erts_post_nif`: write the cached heap pointers back to the process (`full_flush_env`)
     /// and free the temporary objects of the call (`free_tmp_objs`, by drop).
     ///
@@ -674,12 +582,17 @@ impl ErlNifEnv {
         self.exception_thrown
     }
 
+    /// Release the temporary objects that are valid only during the callback.
+    // Port of erts/emulator/beam/erl_nif.c (free_tmp_objs), OTP-29.1.1.
+    pub fn free_tmp_objs(&mut self) {
+        self.scratch = Vec::new();
+        self.tmp_iovecs = Vec::new();
+    }
+
     /// Flushes the heap cursors before a dirty call merges its shadow back into the process.
     // Port of erts/emulator/beam/erl_nif.c:546-552 (full_flush_env), OTP-29.1.1.
     pub fn flush_env(&mut self) {
-        if let Some(p) = self.heap.proc_env() {
-            p.flush_env();
-        }
+        self.heap.flush_env();
     }
 
     /// Whether this call raised an exception with `enif_raise_exception`.
@@ -689,28 +602,59 @@ impl ErlNifEnv {
 
     /// The heap bound to this NIF environment.
     pub fn process_heap(&self) -> &ProcessHeap {
-        match &self.heap {
-            EnvHeap::Proc(p) => p.proc_ref(),
-            EnvHeap::Owned(..) => unreachable!("a dirty NIF uses its scheduler's shadow process"),
-        }
+        self.heap.proc_ref()
     }
 
     /// Change `env->proc` to the dirty shadow that uses the cached heap cursors.
     // Port of erts/emulator/beam/erl_nif.c:453 (erts_call_dirty_nif), OTP-29.1.1.
     fn bind_dirty_shadow_heap(&mut self, shadow: *mut ProcessHeap, hp: *mut u64, hp_end: *mut u64) {
-        let p = self
-            .heap
-            .proc_env()
-            .expect("a dirty NIF uses a process environment");
+        let p = &mut self.heap;
         debug_assert_eq!(p.hp, hp);
         debug_assert_eq!(p.hp_end, hp_end);
-        p.proc = shadow;
+        p.proc = shadow.cast();
     }
 }
 
-/// Return the process identifier associated with a live NIF environment.
-pub fn env_pid(env: *mut ErlNifEnv) -> Option<Term> {
-    raw::environment_pid(env)
+/// `enif_msg_environment_t`: a callback environment and its invalid-PID phony process.
+// Port of erts/emulator/beam/erl_nif.c (setup_nif_env, pre_nif_noproc), OTP-29.1.1.
+#[repr(C)]
+pub struct NifMessageEnv {
+    env: ErlNifEnv,
+    phony_proc: ManuallyDrop<ProcessHeap>,
+}
+
+impl NifMessageEnv {
+    /// Set up a phony process for an environment allocated by `enif_alloc_env`.
+    pub fn new() -> Self {
+        Self::with_module(ptr::null(), ptr::null())
+    }
+
+    fn with_module(mod_nif: *const ErtsModuleNif, tracee: *const c_void) -> Self {
+        let phony_proc = ProcessHeap::nif_phony_process();
+        let top = phony_proc.abi.htop;
+        let env = ErlNifEnv::new(mod_nif, ptr::null_mut(), top, top, tracee);
+        Self { env, phony_proc }
+    }
+
+    /// Set `env->proc` after the message environment has reached its callback address.
+    pub fn env(&mut self) -> &mut ErlNifEnv {
+        self.env.heap.proc = ptr::from_mut(&mut *self.phony_proc).cast();
+        &mut self.env
+    }
+}
+
+impl Default for NifMessageEnv {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for NifMessageEnv {
+    // Port of erts/emulator/beam/erl_nif.c (post_nif_noproc, enif_clear_env), OTP-29.1.1.
+    fn drop(&mut self) {
+        self.env.free_tmp_objs();
+        self.phony_proc.clear_nif_message_heap();
+    }
 }
 
 /// `ErlNifEnv.tracee`, or NULL when this is an ordinary NIF environment.
@@ -722,11 +666,6 @@ pub fn env_tracee(env: *mut ErlNifEnv) -> *const c_void {
     }
 }
 
-/// Whether a live NIF environment is bound to an active process heap.
-pub fn env_is_process_bound(env: *mut ErlNifEnv) -> bool {
-    raw::environment_is_process_bound(env)
-}
-
 /// Publish the environment's heap cursors before a process-bound runtime operation.
 // Port of erts/emulator/beam/erl_nif.c:571-590 (flush_env), OTP-29.1.1.
 pub fn flush_env(env: *mut ErlNifEnv) {
@@ -736,9 +675,7 @@ pub fn flush_env(env: *mut ErlNifEnv) {
 /// Reload the environment's heap cursors after a process-bound runtime operation.
 // Port of erts/emulator/beam/erl_nif.c:592-607 (cache_env), OTP-29.1.1.
 pub fn cache_env(env: *mut ErlNifEnv) {
-    if let Some(proc) = raw::deref_mut(env).heap.proc_env() {
-        proc.cache_env();
-    }
+    raw::deref_mut(env).heap.cache_env();
 }
 
 /// Take the message heap chain from a process-independent environment.
@@ -784,66 +721,34 @@ pub struct NifFunction {
     pub arity: u32,
     pub fptr: NifFn,
     pub flags: u32,
-    /// The library's `priv_data`, shared so an upgrade of a newer library can replace it.
-    priv_data: Arc<AtomicPtr<c_void>>,
-    halt_calls: Arc<HaltCalls>,
+    /// The owner when the function table is used by a standalone NIF caller.
+    standalone: Weak<ErtsModuleNif>,
 }
 impl NifFunction {
     /// Invoke on the process heap `p`. An exception returns `THE_NON_VALUE` with the reason in
     /// `p`'s `freason`/`fvalue`, as `beam_jit_call_nif` sees it.
     ///
-    /// Continuations scheduled with `enif_schedule_nif` run inline; use
-    /// [`NifFunction::call_on`] where they may have to move to another scheduler.
     pub fn call(&self, p: &mut ProcessHeap, args: &[Term]) -> Term {
         if args.len() != self.arity as usize {
             // BIF_ERROR(p, BADARG) (bif.h).
             p.abi.exc.freason = arinsal_term::exc::EXC_BADARG;
             return Term::NON_VALUE;
         }
-        self.step(p, self.fptr, args)
-    }
-    /// One call of `fptr` between `erts_pre_nif` and `erts_post_nif`.
-    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:623-677 (beam_jit_call_nif: pre_nif,
-    // `fp(&env, arity, reg)`, `exception_thrown` -> THE_NON_VALUE, post_nif), OTP-29.1.1.
-    fn step(&self, p: &mut ProcessHeap, fptr: NifFn, args: &[Term]) -> Term {
-        step(
-            (&self.priv_data, &self.halt_calls, self.flags != 0),
-            p,
-            ptr::null(),
-            fptr,
-            (args.as_ptr(), args.len()),
-        )
+        let lib = self.standalone.upgrade().expect("a loaded standalone NIF");
+        let mut env = raw::pre_nif_standalone(&lib, p);
+        let argv = (args.as_ptr(), args.len());
+        let result = if self.flags == 0 {
+            lib.call(&mut env, self.fptr, argv)
+        } else {
+            lib.call_dirty_nif(&mut env, self.fptr, argv)
+        };
+        if env.post_nif() {
+            return Term::NON_VALUE;
+        }
+        result
     }
 }
-
-/// One call of `fptr` between `erts_pre_nif` and `erts_post_nif`, with the library's
-/// `priv_data`; a dirty call counts for the library's on-halt wait.
-// Port of erts/emulator/beam/jit/beam_jit_common.cpp:623-677 (beam_jit_call_nif: pre_nif,
-// `fp(&env, arity, reg)`, `exception_thrown` -> THE_NON_VALUE, post_nif), OTP-29.1.1.
-fn step(
-    (priv_data, halt_calls, dirty): (&AtomicPtr<c_void>, &HaltCalls, bool),
-    p: &mut ProcessHeap,
-    tracee: *const c_void,
-    fptr: NifFn,
-    (argv, argc): (*const Term, usize),
-) -> Term {
-    let _call = dirty.then(|| halt_calls.enter()).flatten();
-    let mut env = ErlNifEnv::pre_nif(p);
-    env.tracee = tracee;
-    env.priv_data = priv_data.load(Ordering::Acquire);
-    let result = call_fptr(&mut env, fptr, (argv, argc));
-    if env.post_nif() {
-        return Term::NON_VALUE;
-    }
-    result
-}
-
-/// `(*fp)(&env, argc, argv)`.
-fn call_fptr(env: &mut ErlNifEnv, fptr: NifFn, (argv, argc): (*const Term, usize)) -> Term {
-    // SAFETY: the pointer belongs to a loaded library; `argv` holds `argc` live terms (the
-    // caller's argument registers, which a scheduling NIF may overwrite as in erts).
-    unsafe { fptr(env, argc as c_int, argv) }
-}
+use raw::call_fptr;
 
 /// `ERL_NIF_DIRTY_JOB_CPU_BOUND` from erl_nif.h.
 pub const ERL_NIF_DIRTY_JOB_CPU_BOUND: u32 = 1;
@@ -861,26 +766,19 @@ pub const ERL_NIF_RT_CREATE: c_int = 1;
 pub const ERL_NIF_RT_TAKEOVER: c_int = 2;
 
 struct HaltCalls {
-    enabled: bool,
     in_flight: Mutex<usize>,
     idle: Condvar,
 }
 impl HaltCalls {
-    fn enter(&self) -> Option<HaltCall<'_>> {
-        if !self.enabled {
-            return None;
-        }
+    fn enter(&self) -> HaltCall<'_> {
         *self
             .in_flight
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) += 1;
-        Some(HaltCall(self))
+        HaltCall(self)
     }
     /// Port of erts/emulator/beam/erl_nif.c:5626-5649, OTP-29.1.1.
     pub fn wait(&self) {
-        if !self.enabled {
-            return;
-        }
         let mut in_flight = self
             .in_flight
             .lock()
@@ -917,11 +815,10 @@ mod halt_tests {
     #[test]
     fn nif_api2_delay_halt_waits_for_dirty_calls() {
         let calls = Arc::new(HaltCalls {
-            enabled: true,
             in_flight: Mutex::new(0),
             idle: Condvar::new(),
         });
-        let call = calls.enter().expect("enabled call tracking");
+        let call = calls.enter();
         let barrier = Arc::new(Barrier::new(2));
         let (sent, received) = mpsc::channel();
         let waiter_calls = Arc::clone(&calls);
@@ -940,54 +837,67 @@ mod halt_tests {
         waiter.join().unwrap();
     }
 }
-/// Loaded library and copied function table. [`NifLibrary::close`] (or Drop) calls the unload
-/// callback.
-pub struct NifLibrary {
-    /// The `dlopen` handle, released by [`NifLibrary::close`].
+/// The fields of `erl_module_nif` used by the C NIF API.
+// Port of erts/emulator/beam/erl_nif.c (struct erl_module_nif), OTP-29.1.1.
+#[repr(C)]
+pub struct ErtsModuleNif {
+    /// Flags and halt callbacks set by `enif_set_option` during load.
+    options: UnsafeCell<EnvOptions>,
+    /// The `dlopen` handle, released by [`ErtsModuleNif::close`].
     library: Mutex<Option<Arc<Library>>>,
     closed: AtomicBool,
     module: String,
     functions: Vec<NifFunction>,
+    load: Option<LoadFn>,
+    upgrade: Option<UpgradeFn>,
     unload: Option<UnloadFn>,
-    on_halt: Option<extern "C" fn(*mut c_void)>,
-    on_unload_thread: Option<extern "C" fn(*mut c_void)>,
     /// `erl_module_nif.priv_data`, which an upgrade of a newer library may replace.
-    priv_data: Arc<AtomicPtr<c_void>>,
-    halt_calls: Arc<HaltCalls>,
+    priv_data: AtomicPtr<c_void>,
+    halt_calls: HaltCalls,
     on_halt_called: AtomicBool,
-    /// This library as the owner of resource types.
-    owner: Arc<resources::ResourceOwner>,
-    /// Types opened by the load callback, applied by [`NifLibrary::commit_resource_types`].
-    pending_types: Mutex<Vec<resources::OpenedType>>,
+    /// Resource types opened during this load (`opened_rt_list`).
+    opened_rt_list: Mutex<Vec<resources::OpenedType>>,
 }
-impl NifLibrary {
-    /// Make the resource types the load callback opened live; `refs` is this library's
-    /// `dynlib_refc`.
-    // Port of erts/emulator/beam/erl_nif.c:4997 (prepare_opened_rt, commit_opened_rt and
-    // cleanup_opened_rt in erts_load_nif), OTP-29.1.1.
-    pub fn commit_resource_types(&self, refs: &Arc<dyn resources::LibraryRefs>) {
-        let opened = std::mem::take(&mut *self.pending_types.lock().unwrap());
-        resources::commit_opened(opened, &self.owner, refs);
-    }
-    /// [`NifLibrary::commit_resource_types`] for a library loaded by [`load_nif`] or
-    /// [`upgrade_nif`], which has no module instance holding `dynlib_refc`.
-    pub fn commit_standalone_types(&self) {
-        self.commit_resource_types(&(Arc::new(StandaloneRefs) as Arc<dyn LibraryRefs>));
-    }
+impl ErtsModuleNif {
     /// Discard the resource types the load callback opened (a load that fails after the
     /// callback ran).
     pub fn rollback_resource_types(&self) {
-        let opened = std::mem::take(&mut *self.pending_types.lock().unwrap());
+        let opened = std::mem::take(&mut *self.opened_rt_list.lock().unwrap());
         resources::rollback_opened(opened);
     }
     /// Remove this library's resource types from the type list (the purge of its module).
     // Port of erts/emulator/beam/erl_nif.c:5345-5366 (erts_unload_nif), OTP-29.1.1.
     pub fn unload_resource_types(&self) {
-        resources::unload_types(&self.owner);
+        resources::unload_types(self);
     }
     /// Module name exported by this NIF library.
     pub fn module_name(&self) -> &str {
         &self.module
+    }
+
+    /// The registered load callback.
+    pub fn load_callback(&self) -> Option<NifLoadFn> {
+        self.load
+    }
+
+    /// The registered upgrade callback.
+    pub fn upgrade_callback(&self) -> Option<UpgradeFn> {
+        self.upgrade
+    }
+
+    /// The slot passed as `void **priv_data` to a load or upgrade callback.
+    pub fn priv_data_slot(&self) -> *mut *mut c_void {
+        self.priv_data.as_ptr()
+    }
+
+    /// `enif_priv_data` reads the slot the load or upgrade callback was given.
+    pub fn priv_data(&self) -> *mut c_void {
+        self.priv_data.load(Ordering::Acquire)
+    }
+
+    /// Restore the previous library's slot after a vetoed upgrade.
+    pub fn restore_priv_data(&self, data: *mut c_void) {
+        self.priv_data.store(data, Ordering::Release);
     }
 
     /// Return name, arity, address, and dirty flags for each entry.
@@ -1021,7 +931,7 @@ impl NifLibrary {
         fptr: NifFn,
         args: (*const Term, usize),
     ) -> Term {
-        let _call = self.halt_calls.enter();
+        let _call = (raw::options(self).flags & 1 != 0).then(|| self.halt_calls.enter());
         self.call(env, fptr, args)
     }
     /// One call of `fptr` without a process context: the environment is process independent
@@ -1034,10 +944,9 @@ impl NifLibrary {
         (fptr, argv, argc): (NifFn, *const Term, usize),
         tracee: *const c_void,
     ) -> Term {
-        let mut env = ErlNifEnv::independent();
-        env.tracee = tracee;
-        env.priv_data = self.priv_data.load(Ordering::Acquire);
-        let result = call_fptr(&mut env, fptr, (argv, argc));
+        let mut message = NifMessageEnv::with_module(self, tracee);
+        let env = message.env();
+        let result = call_fptr(env, fptr, (argv, argc));
         if env.exception_thrown {
             return Term::NON_VALUE;
         }
@@ -1046,14 +955,16 @@ impl NifLibrary {
     /// Run the callback registered with `ERL_NIF_OPT_ON_HALT`.
     pub fn execute_on_halt(&self) {
         if !self.on_halt_called.swap(true, Ordering::AcqRel)
-            && let Some(callback) = self.on_halt
+            && let Some(callback) = raw::options(self).on_halt
         {
             callback(self.priv_data.load(Ordering::Acquire));
         }
     }
     /// Wait for calls in a library that requested `ERL_NIF_OPT_DELAY_HALT`.
     pub fn wait_for_halt_calls(&self) {
-        self.halt_calls.wait();
+        if raw::options(self).flags & 1 != 0 {
+            self.halt_calls.wait();
+        }
     }
     /// Run the unload callbacks and release the `dlopen` handle, once. No function of the
     /// library may be called afterwards.
@@ -1063,14 +974,12 @@ impl NifLibrary {
             return;
         }
         let priv_data = self.priv_data.load(Ordering::Acquire);
-        if let Some(callback) = self.on_unload_thread {
+        if let Some(callback) = raw::options(self).on_unload_thread {
             callback(priv_data);
         }
         if let Some(unload) = self.unload {
-            let mut env = ErlNifEnv::independent();
-            env.module = Some(self.module.clone());
-            // SAFETY: the library is still open; its handle is released below.
-            unsafe { unload(&mut env, priv_data) };
+            let mut message = NifMessageEnv::with_module(self, ptr::null());
+            raw::call_unload(unload, message.env(), priv_data);
         }
         drop(
             self.library
@@ -1078,21 +987,6 @@ impl NifLibrary {
                 .unwrap_or_else(|poison| poison.into_inner())
                 .take(),
         );
-    }
-}
-// SAFETY: after `load` returns, OTP invokes NIF entry points from any scheduler.
-// `priv_data` is published before the library is callable and the host does not
-// mutate it. The dynamic library itself is `Send + Sync`.
-unsafe impl Send for NifLibrary {}
-// SAFETY: same as `Send`. Concurrent NIF calls only read `priv_data` and the
-// loaded code after `load` has published them.
-unsafe impl Sync for NifLibrary {}
-
-impl Drop for NifLibrary {
-    fn drop(&mut self) {
-        self.rollback_resource_types();
-        self.unload_resource_types();
-        self.close();
     }
 }
 /// A loaded NIF image whose `load` callback has not run yet.
@@ -1112,103 +1006,73 @@ impl NifImage {
     pub fn functions(&self) -> &[NifFunction] {
         &self.functions
     }
-    /// Run the load callback and return the callable library.
-    pub fn commit(self, term: Term) -> Result<NifLibrary, NifError> {
-        self.finish(term, None, None)
-    }
-    /// Like [`NifImage::commit`], for a load called by process `pid`, which `enif_self` reports
-    /// inside the callback (erts binds the load environment to the calling process).
-    pub fn commit_for(self, term: Term, pid: Option<Term>) -> Result<NifLibrary, NifError> {
-        self.finish(term, None, pid)
-    }
-    /// Run the upgrade callback with the private data of `old`, the library of the previous
-    /// code of the module, and return the callable library.
-    // Port of erts/emulator/beam/erl_nif.c:4956-4979 (erts_load_nif upgrade), OTP-29.1.1:
-    // the callback may replace the old library's `priv_data`; a veto restores it.
-    pub fn upgrade(
-        self,
-        term: Term,
-        old: &NifLibrary,
-        pid: Option<Term>,
-    ) -> Result<NifLibrary, NifError> {
-        if self.upgrade.is_none() {
-            return Err(NifError::UpgradeUnsupported);
-        }
-        let prev_old_data = old.priv_data.load(Ordering::Acquire);
-        let mut old_data = prev_old_data;
-        let result = self.finish(term, Some(&mut old_data), pid);
-        old.priv_data.store(
-            if result.is_ok() {
-                old_data
-            } else {
-                prev_old_data
-            },
-            Ordering::Release,
-        );
-        result
-    }
-    fn finish(
-        mut self,
-        term: Term,
-        old_priv_data: Option<&mut *mut c_void>,
-        pid: Option<Term>,
-    ) -> Result<NifLibrary, NifError> {
-        let mut env = ErlNifEnv::independent();
-        env.pid = pid;
-        env.module = Some(self.module.clone());
-        env.library = self.library.clone();
-        env.options.loading = true;
-        let cell = Arc::new(AtomicPtr::new(ptr::null_mut()));
-        env.priv_cell = Some(Arc::clone(&cell));
-        let upgrading = old_priv_data.is_some();
-        let code = if let Some(old) = old_priv_data {
-            let upgrade = self.upgrade.ok_or(NifError::UpgradeUnsupported)?;
-            // SAFETY: this loaded library declares its upgrade ABI and both data pointers are live.
-            unsafe { upgrade(&mut env, cell.as_ptr(), old, term) }
-        } else if let Some(load) = self.load {
-            // SAFETY: the library's callback follows its declared entry ABI.
-            unsafe { load(&mut env, cell.as_ptr(), term) }
-        } else {
-            0
-        };
-        env.options.loading = false;
-        env.priv_cell = None;
-        let opened = std::mem::take(&mut env.opened);
-        if code != 0 {
-            resources::rollback_opened(opened);
-            return Err(if upgrading {
-                NifError::UpgradeRejected(code)
-            } else {
-                NifError::LoadRejected(code)
-            });
-        }
-        // The slot the callback wrote stays the library's `priv_data`.
-        let priv_data = cell;
-        let halt_calls = Arc::new(HaltCalls {
-            enabled: env.options.flags & 1 != 0,
-            in_flight: Mutex::new(0),
-            idle: Condvar::new(),
-        });
-        for function in &mut self.functions {
-            function.priv_data = Arc::clone(&priv_data);
-            function.halt_calls = Arc::clone(&halt_calls);
-        }
-        let module_name = self.module.clone();
-        let owner_priv_data = Arc::clone(&priv_data);
-        Ok(NifLibrary {
+    /// Initialize the library before resolving its stubs and calling its load callback.
+    // Port of erts/emulator/beam/erl_nif.c (create_lib), OTP-29.1.1.
+    pub fn create_lib(self) -> ErtsModuleNif {
+        ErtsModuleNif {
+            options: UnsafeCell::new(EnvOptions::default()),
             library: Mutex::new(self.library),
             closed: AtomicBool::new(false),
             module: self.module,
             functions: self.functions,
+            load: self.load,
+            upgrade: self.upgrade,
             unload: self.unload,
-            on_halt: env.options.on_halt,
-            on_unload_thread: env.options.on_unload_thread,
-            priv_data,
-            halt_calls,
+            priv_data: AtomicPtr::new(ptr::null_mut()),
+            halt_calls: HaltCalls {
+                in_flight: Mutex::new(0),
+                idle: Condvar::new(),
+            },
             on_halt_called: AtomicBool::new(false),
-            owner: resources::ResourceOwner::new(module_name, owner_priv_data),
-            pending_types: Mutex::new(opened),
-        })
+            opened_rt_list: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Run a standalone load callback in a phony process.
+    pub fn commit(self, term: Term) -> Result<NifLibrary, NifError> {
+        self.finish_standalone(term, None)
+    }
+
+    fn finish_standalone(
+        self,
+        term: Term,
+        old: Option<&ErtsModuleNif>,
+    ) -> Result<NifLibrary, NifError> {
+        let lib = Arc::new_cyclic(|weak| {
+            let mut lib = self.create_lib();
+            for function in &mut lib.functions {
+                function.standalone = weak.clone();
+            }
+            lib
+        });
+        raw::load_standalone(&lib, old, term)?;
+        Ok(NifLibrary(lib))
+    }
+}
+
+/// A library loaded by a standalone caller without a VM module instance.
+pub struct NifLibrary(Arc<ErtsModuleNif>);
+
+impl std::ops::Deref for NifLibrary {
+    type Target = ErtsModuleNif;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl NifLibrary {
+    /// Make the resource types of this standalone library live.
+    pub fn commit_standalone_types(&self) {
+        raw::commit_standalone_types(&self.0);
+    }
+}
+
+impl Drop for NifLibrary {
+    fn drop(&mut self) {
+        self.rollback_resource_types();
+        self.unload_resource_types();
+        self.close();
     }
 }
 /// Open `path`, check the OTP 29 entry, and return it before the load callback.
@@ -1353,12 +1217,7 @@ fn nif_image(
             arity,
             fptr,
             flags,
-            priv_data: Arc::default(),
-            halt_calls: Arc::new(HaltCalls {
-                enabled: false,
-                in_flight: Mutex::new(0),
-                idle: Condvar::new(),
-            }),
+            standalone: Weak::new(),
         });
     }
     Ok(NifImage {
@@ -1382,12 +1241,14 @@ pub fn upgrade_nif(
     info: LoadInfo<'_>,
     old: &NifLibrary,
 ) -> Result<NifLibrary, NifError> {
-    let library = open_nif(path, info.module)?.upgrade(info.term, old, None)?;
+    let library = open_nif(path, info.module)?.finish_standalone(info.term, Some(old))?;
     library.commit_standalone_types();
     Ok(library)
 }
 /// `dynlib_refc` of a library that is not bound to a module instance: nothing to count.
-struct StandaloneRefs;
+struct StandaloneRefs {
+    _library: Arc<ErtsModuleNif>,
+}
 impl LibraryRefs for StandaloneRefs {
     fn dynlib_inc(&self) {}
     fn dynlib_dec(&self) {}

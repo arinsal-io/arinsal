@@ -1,7 +1,11 @@
 //! Regressions for VM crashes found by the erts suite run: a handler installed after a failing
 //! BIF that exhausted the slice, and a stack trace whose arguments are a deeply nested term.
 
-use arinsal_difftest::{CallResult, RefErl};
+use std::path::Path;
+use std::process::Command;
+
+use arinsal_difftest::{CallResult, RefErl, ScratchDir};
+use similar_asserts::assert_eq;
 
 const SOURCE: &str = r#"
 -module(crash_reg).
@@ -91,6 +95,41 @@ fn crashes_match_otp() {
             .eval_scheduled("crash_reg", function, &[], 1)
             .map(|result| result.term)
             .unwrap_or_else(|error| panic!("{function}: VM error {error:?}"));
-        similar_asserts::assert_eq!(expected, CallResult::Ok(actual), "{function}");
+        assert_eq!(expected, CallResult::Ok(actual), "{function}");
     }
+}
+
+#[test]
+fn system_process_exit_crash_dump_matches_otp() {
+    fn exit_slogan(program: &Path) -> Vec<u8> {
+        let scratch = ScratchDir::new("system-process-exit");
+        let dump = scratch.path().join("erl_crash.dump");
+        let output = Command::new("timeout")
+            .arg("60")
+            .arg(program)
+            .args([
+                "+S",
+                "1",
+                "-noshell",
+                "-eval",
+                "true = exit(whereis(erts_code_purger), kill), receive after 5000 -> halt(23) end.",
+            ])
+            .env("ERL_CRASH_DUMP", &dump)
+            .output()
+            .expect("run system process exit probe");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{program:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let dump = std::fs::read(dump).expect("read crash dump");
+        dump.split(|&byte| byte == b'\n')
+            .find(|line| line.starts_with(b"Slogan: "))
+            .expect("crash dump slogan")
+            .to_vec()
+    }
+
+    let arinsal = crate::common::arinsal_binary().expect("build arinsal first");
+    assert_eq!(exit_slogan(&arinsal), exit_slogan(Path::new("erl")));
 }

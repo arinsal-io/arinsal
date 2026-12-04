@@ -277,12 +277,12 @@ impl EtsAllRequests {
 ///
 /// Built only by [`tid2tab`] and [`name_tab_lookup`]; not `Send`, so it is used on the scheduler
 /// that resolved it, before that scheduler can report thread progress.
-pub(crate) struct DbTablePtr(std::ptr::NonNull<arinsal_ets::TableLock>);
+pub(crate) struct DbTablePtr(std::ptr::NonNull<arinsal_ets::DbTable>);
 
 impl DbTablePtr {
     /// Run the BIF body on the resolved table.
     #[inline(always)]
-    pub(crate) fn with<R>(self, body: impl FnOnce(&arinsal_ets::TableLock) -> R) -> R {
+    pub(crate) fn with<R>(self, body: impl FnOnce(&arinsal_ets::DbTable) -> R) -> R {
         // SAFETY: the pointer was read from a tid or name bucket on this normal scheduler during
         // the current BIF. Unlinked tables are freed only by a later-op after thread progress,
         // which this scheduler does not report before the BIF returns.
@@ -313,7 +313,7 @@ pub(crate) fn db_create_table(
     cursor: &mut arinsal_ets::EtsAllCursor,
     options: arinsal_ets::TableOptions,
     refn: [u32; 3],
-    owner_tables: impl FnMut(&arinsal_ets::TableLock, bool) -> Result<(), arinsal_ets::EtsError>,
+    owner_tables: impl FnMut(&arinsal_ets::DbTable, bool) -> Result<(), arinsal_ets::EtsError>,
 ) -> Result<arinsal_ets::Tid, arinsal_ets::EtsError> {
     // SAFETY: ets_new_2 runs on a normal scheduler. It links the table under the owner's
     // STATUS lock; only ETS work on normal schedulers can reach the table.

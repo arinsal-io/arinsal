@@ -84,7 +84,7 @@ impl<T, H, const TABLE: bool> RwMtxLock<T, H, TABLE> {
     }
 
     /// Lock for reading as the calling thread's reader group.
-    pub fn read(self: Pin<&Self>) -> RwMtxReadGuard<'_, T, H, TABLE> {
+    pub fn rlock(self: Pin<&Self>) -> RwMtxReadGuard<'_, T, H, TABLE> {
         if let Some(lock) = self.mutex() {
             // SAFETY: the guard releases the acquired lock before the borrow ends.
             unsafe { erts_rwmtx_rlock(lock) };
@@ -96,7 +96,7 @@ impl<T, H, const TABLE: bool> RwMtxLock<T, H, TABLE> {
     }
 
     /// Try to lock for reading (`ethr_rwmutex_tryrlock`).
-    pub fn try_read(self: Pin<&Self>) -> Option<RwMtxReadGuard<'_, T, H, TABLE>> {
+    pub fn try_rlock(self: Pin<&Self>) -> Option<RwMtxReadGuard<'_, T, H, TABLE>> {
         if let Some(lock) = self.mutex() {
             // SAFETY: success is returned as a read guard that owns the lock.
             if !unsafe { erts_rwmtx_tryrlock(lock) } {
@@ -111,7 +111,7 @@ impl<T, H, const TABLE: bool> RwMtxLock<T, H, TABLE> {
 
     /// Lock for writing (`ethr_rwmutex_rwlock`).
     #[inline]
-    pub fn write(self: Pin<&Self>) -> RwMtxWriteGuard<'_, T, H, TABLE> {
+    pub fn rwlock(self: Pin<&Self>) -> RwMtxWriteGuard<'_, T, H, TABLE> {
         if let Some(lock) = self.mutex() {
             // SAFETY: the guard releases the acquired lock before the borrow ends.
             unsafe { erts_rwmtx_rwlock(lock) };
@@ -123,7 +123,7 @@ impl<T, H, const TABLE: bool> RwMtxLock<T, H, TABLE> {
     }
 
     /// Try to lock for writing (`ethr_rwmutex_tryrwlock`).
-    pub fn try_write(self: Pin<&Self>) -> Option<RwMtxWriteGuard<'_, T, H, TABLE>> {
+    pub fn try_rwlock(self: Pin<&Self>) -> Option<RwMtxWriteGuard<'_, T, H, TABLE>> {
         if let Some(lock) = self.mutex() {
             // SAFETY: success is returned as a write guard that owns the lock.
             if !unsafe { erts_rwmtx_tryrwlock(lock) } {
@@ -188,7 +188,7 @@ impl<'a, T, H, const TABLE: bool> RwMtxReadGuard<'a, T, H, TABLE> {
     pub(crate) fn unlock_and_write(self) -> RwMtxWriteGuard<'a, T, H, TABLE> {
         let lock = self.lock;
         self.unlock();
-        lock.write()
+        lock.rwlock()
     }
 }
 

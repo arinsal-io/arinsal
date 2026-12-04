@@ -157,7 +157,7 @@ fn literal_collection_forwards_aliases_into_the_old_heap() {
     let first = builder.tuple(&[shared, small(3)]).unwrap();
     let second = builder.tuple(&[shared, small(4)]).unwrap();
     let mut literal_roots = [first, second];
-    let area = fragments.move_literals(literal_roots.iter_mut()).unwrap();
+    let area = fragments.move_literals(literal_roots.iter_mut());
     let mut heap = ProcessHeap::with_words(64);
     let mut roots = GcRootSet::new();
     roots.push(&mut literal_roots);

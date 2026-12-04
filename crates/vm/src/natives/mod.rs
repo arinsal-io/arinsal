@@ -56,7 +56,7 @@ pub(crate) mod sys;
 pub(crate) mod code;
 pub(crate) mod ets;
 pub(crate) mod maps;
-pub(crate) mod nif;
+pub(crate) use erl_nif as nif;
 pub(crate) mod tty;
 
 pub(crate) mod node;

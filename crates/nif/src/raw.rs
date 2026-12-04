@@ -2,18 +2,26 @@
 //!
 //! Each helper holds the one `unsafe` block for its pattern, with the contract of the NIF API
 //! as its safety argument, so call sites stay free of repeated blocks.
-use crate::ErlNifEnv;
 use crate::res_monitor::ResourceMonitor;
 use crate::res_monitor::ResourceMonitors;
 use crate::resources::{MONITORS_SIZE, Resource};
+use crate::{EnvOptions, ErlNifEnv, ErtsModuleNif, NifError, NifMessageEnv, StandaloneRefs};
 use arinsal_term::monitor_link::MonitorReference;
 use arinsal_term::raw::magic_bin::MagicMonitor;
 use arinsal_term::{
     BinaryRef, FloatRef, ListIter, MagicBin, MagicDestructor, MagicPayload, Term, TermBuilder,
     TupleRef, ZeroCountMagicBin,
 };
-use std::ffi::{CStr, c_char, c_uint, c_void};
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::ptr::NonNull;
+use std::sync::Arc;
+
+// SAFETY: the loading thread writes the options before it publishes the owner, and
+// concurrent NIF calls only read them. The other mutable fields synchronize their access.
+unsafe impl Sync for ErtsModuleNif {}
+
+// SAFETY: TypeOwner's reference count retains the library allocation wherever the type moves.
+unsafe impl Send for crate::resources::TypeOwner {}
 
 // `erl_nif.c` calls these emulator functions through declarations in its headers. The NIF
 // crate uses the same link-time contract for the two process-signal operations it owns.
@@ -24,6 +32,13 @@ unsafe extern "Rust" {
     ) -> Result<(), crate::res_monitor::ResourceMonitor>;
     #[link_name = "erts_proc_sig_send_demonitor"]
     fn c_erts_proc_sig_send_demonitor(origin: ResourceMonitor);
+}
+
+unsafe extern "C" {
+    /// Fetch the calling process's PID through its NIF environment.
+    // ErlNifEnv is opaque to C. This signature passes only its address across the ABI.
+    #[allow(improper_ctypes)]
+    pub safe fn enif_self(env: *mut ErlNifEnv, out: *mut Term) -> *mut Term;
 }
 
 // Unit tests run without a scheduler, so their process demonitor signals have no receiver.
@@ -273,47 +288,174 @@ pub(crate) fn deref_mut<'a, T>(p: *mut T) -> &'a mut T {
     unsafe { &mut *p }
 }
 
-/// Read the process identifier from a live NIF environment.
-pub(crate) fn environment_pid(env: *mut ErlNifEnv) -> Option<Term> {
-    if env.is_null() {
-        return None;
-    }
-    deref(env).process_pid()
-}
-
-/// Whether a live environment carries the process pointer from `erts_pre_nif`.
-pub(crate) fn environment_is_process_bound(env: *mut ErlNifEnv) -> bool {
-    !env.is_null() && deref(env).is_process_bound()
-}
-
-// Port of erts/emulator/beam/erl_nif.c:249-282 (erts_pre_nif), OTP-29.1.1.
-pub(crate) fn pre_nif(proc: *mut arinsal_term::ProcessHeap) -> ErlNifEnv {
-    // SAFETY: the caller holds the process heap live under MAIN and the borrow ends here.
-    let heap = unsafe { &*proc };
-    ErlNifEnv::with_process_heap(proc, heap.abi.htop, heap.heap_limit())
-}
-
-impl crate::NifLibrary {
-    /// Cache the process heap cursors and the callback's module data.
+impl ErtsModuleNif {
+    /// Make the resource types the load callback opened live; `refs` is this library's
+    /// `dynlib_refc`.
+    // Port of erts/emulator/beam/erl_nif.c:4997 (prepare_opened_rt, commit_opened_rt and
+    // cleanup_opened_rt in erts_load_nif), OTP-29.1.1.
     ///
     /// # Safety
-    ///
-    /// The caller holds MAIN and keeps the heap live until the environment is flushed or
-    /// rebound to a scheduler-owned dirty shadow.
-    // Port of erts/emulator/beam/erl_nif.c:249-282 (erts_pre_nif), OTP-29.1.1.
-    pub unsafe fn pre_nif(
-        &self,
-        proc: *mut arinsal_term::ProcessHeap,
-        tracee: *const std::ffi::c_void,
-    ) -> ErlNifEnv {
-        let mut env = pre_nif(proc);
-        env.tracee = tracee;
-        env.priv_data = self.priv_data.load(std::sync::atomic::Ordering::Acquire);
-        env
+    /// `refs` retains this library at its current address for the lifetime of those types.
+    pub unsafe fn commit_resource_types(&self, refs: &Arc<dyn crate::LibraryRefs>) {
+        let opened = std::mem::take(&mut *self.opened_rt_list.lock().unwrap());
+        crate::resources::commit_opened(opened, self, refs);
     }
+
+    /// Set or clear `ERTS_MOD_NIF_FLG_LOADING` around a load or upgrade.
+    ///
+    /// # Safety
+    /// The library has not been published and the caller owns its load operation.
+    pub unsafe fn set_loading(&self, loading: bool) {
+        // SAFETY: the loading thread owns the options until publication.
+        unsafe { (*self.options.get()).loading = loading };
+    }
+}
+
+pub(crate) fn options(lib: &ErtsModuleNif) -> EnvOptions {
+    // SAFETY: options are read by the load callback before publication and are immutable after it.
+    unsafe { *lib.options.get() }
+}
+
+pub(crate) fn pre_nif_standalone(
+    lib: &ErtsModuleNif,
+    proc: &mut arinsal_term::ProcessHeap,
+) -> ErlNifEnv {
+    // SAFETY: the standalone caller keeps this heap and library alive and exclusive for the call.
+    unsafe { ErlNifEnv::from_process(std::ptr::from_mut(proc).cast(), lib, std::ptr::null()) }
+}
+
+/// `(*fp)(&env, argc, argv)`.
+pub(crate) fn call_fptr(
+    env: &mut ErlNifEnv,
+    fptr: crate::NifFn,
+    (argv, argc): (*const Term, usize),
+) -> Term {
+    // SAFETY: the pointer belongs to a loaded library and argv holds argc live terms.
+    unsafe { fptr(env, argc as c_int, argv) }
+}
+
+pub(crate) fn call_unload(func: crate::NifUnloadFn, env: &mut ErlNifEnv, data: *mut c_void) {
+    // SAFETY: the library is still open and the phony process lives through the callback.
+    unsafe { func(env, data) }
+}
+
+pub(crate) fn load_standalone(
+    lib: &ErtsModuleNif,
+    old: Option<&ErtsModuleNif>,
+    term: Term,
+) -> Result<(), NifError> {
+    let mut message = NifMessageEnv::with_module(lib, std::ptr::null());
+    // SAFETY: the new library is exclusively owned by its standalone caller until publication.
+    unsafe { lib.set_loading(true) };
+    let result = if let Some(old) = old {
+        let callback = lib.upgrade_callback().ok_or(NifError::UpgradeUnsupported)?;
+        let saved = old.priv_data();
+        // SAFETY: the two libraries, their private-data slots and both term heaps remain live.
+        let veto = unsafe {
+            callback(
+                message.env(),
+                lib.priv_data_slot(),
+                old.priv_data_slot(),
+                term,
+            )
+        };
+        if veto == 0 {
+            Ok(())
+        } else {
+            old.restore_priv_data(saved);
+            Err(NifError::UpgradeRejected(veto))
+        }
+    } else if let Some(callback) = lib.load_callback() {
+        // SAFETY: the standalone caller owns the library, phony process and term heap.
+        let veto = unsafe { callback(message.env(), lib.priv_data_slot(), term) };
+        if veto == 0 {
+            Ok(())
+        } else {
+            Err(NifError::LoadRejected(veto))
+        }
+    } else {
+        Ok(())
+    };
+    // SAFETY: this library has not been published.
+    unsafe { lib.set_loading(false) };
+    if result.is_err() {
+        lib.rollback_resource_types();
+    }
+    result
+}
+
+pub(crate) fn commit_standalone_types(lib: &Arc<ErtsModuleNif>) {
+    // SAFETY: the resource types keep a reference to the allocation they borrow.
+    unsafe {
+        lib.commit_resource_types(
+            &(Arc::new(StandaloneRefs {
+                _library: Arc::clone(lib),
+            }) as Arc<_>),
+        )
+    };
+}
+
+pub(crate) fn alloc_message_env() -> *mut ErlNifEnv {
+    let message = Box::into_raw(Box::new(NifMessageEnv::new()));
+    // SAFETY: the message environment has reached its final address in the box.
+    unsafe { (*message).env.heap.proc = (&raw mut (*message).phony_proc).cast() };
+    message.cast()
+}
+
+pub(crate) fn free_message_env(env: *mut ErlNifEnv) {
+    if !env.is_null() {
+        // SAFETY: enif_alloc_env returned the unique message environment, with env at offset 0.
+        unsafe { drop(Box::from_raw(env.cast::<NifMessageEnv>())) };
+    }
+}
+
+pub(crate) fn clear_message_env(env: *mut ErlNifEnv) {
+    let env = deref_mut(env);
+    assert!(env.process_pid().is_none());
+    env.free_tmp_objs();
+    env.heap.proc_mut().clear_nif_message_heap();
+    env.heap.cache_env();
 }
 
 impl ErlNifEnv {
+    /// Set up a callback environment with the process's heap cursors and the library pointer.
+    ///
+    /// # Safety
+    /// The owner and process remain live through the callback, and MAIN protects the process
+    /// heap until the callback ends or the environment is bound to the dirty shadow.
+    // Port of erts/emulator/beam/erl_nif.c:249-282 (erts_pre_nif), OTP-29.1.1.
+    pub unsafe fn from_process(
+        proc: *mut c_void,
+        mod_nif: *const ErtsModuleNif,
+        tracee: *const c_void,
+    ) -> Self {
+        // SAFETY: the caller holds MAIN, and the environment retains the original process pointer.
+        let heap = unsafe { &*proc.cast::<arinsal_term::ProcessHeap>() };
+        Self::new(mod_nif, proc, heap.abi.htop, heap.heap_limit(), tracee)
+    }
+
+    /// Fetch `env->mod_nif` for operations that need the enclosing emulator owner.
+    ///
+    /// # Safety
+    /// The environment is live and was initialized by `erts_pre_nif`.
+    pub unsafe fn module(env: *const Self) -> *const ErtsModuleNif {
+        deref(env).mod_nif
+    }
+
+    /// Return the process address for VM operations, or null for a phony process or null env.
+    ///
+    /// # Safety
+    /// A non-null environment must be live. Only the emulator can use the returned address
+    /// as a full process. Standalone NIF calls can use a heap without the rest of the process.
+    pub unsafe fn process(env: *const Self) -> *mut c_void {
+        if env.is_null() {
+            return std::ptr::null_mut();
+        }
+        let env = deref(env);
+        env.process_pid()
+            .map_or(std::ptr::null_mut(), |_| env.heap.proc)
+    }
+
     /// Bind the dirty call to the shadow with the heap cursors cached by `erts_pre_nif`.
     ///
     /// # Safety

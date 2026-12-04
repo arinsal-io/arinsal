@@ -1,11 +1,10 @@
 //! Port of erts/emulator/beam/erl_db.c (scheduler table lists), OTP-29.1.1.
 
-use super::{SharedTable, TableLock, count_external_identities, raw};
+use super::{DbTable, SharedTable, count_external_identities, raw};
 use arinsal_term::{Atom, HeapAlloc, Term, TermBuilder, VecHeap};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::marker::PhantomData;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// `esdp->u.ets_tables`. Only the creating scheduler changes its list.
@@ -42,28 +41,45 @@ impl SchedulerTables {
     }
 
     // Port of erts/emulator/beam/erl_db.c (save_sched_table), OTP-29.1.1.
-    pub(crate) fn save_sched_table(&self, table: &Arc<TableLock>) {
+    pub(crate) fn save_sched_table(&self, table: &DbTable) {
         self.count.fetch_add(1, Ordering::Relaxed);
+        raw::table_inc_refc(table);
         if let Some(first) = self.first.read() {
-            let first = raw::retain_table(first);
-            let last = first.all.prev().expect("scheduler table list is circular");
-            table.all.set_prev(Some(&last));
-            table.all.set_next(Some(&first));
-            last.all.set_next(Some(table));
-            first.all.set_prev(Some(table));
+            let last = first
+                .common()
+                .all
+                .prev()
+                .expect("scheduler table list is circular");
+            table.common().all.set_prev(Some(last));
+            table.common().all.set_next(Some(first));
+            last.common().all.set_next(Some(table));
+            first.common().all.set_prev(Some(table));
         } else {
-            table.all.set_prev(Some(table));
-            table.all.set_next(Some(table));
+            table.common().all.set_prev(Some(table));
+            table.common().all.set_next(Some(table));
             self.first.store(Some(table));
         }
     }
 
     /// Drop the list's table reference, advancing a yielded listing if it points at this entry.
     // Port of erts/emulator/beam/erl_db.c (remove_sched_table), OTP-29.1.1.
-    pub fn remove_sched_table(&self, table: &TableLock, cursor: &mut EtsAllCursor) {
+    pub fn remove_sched_table(&self, table: &DbTable, cursor: &mut EtsAllCursor) {
+        self.unlink_sched_table(table, cursor);
+        raw::table_dec_refc(table, 0);
+    }
+
+    fn unlink_sched_table(&self, table: &DbTable, cursor: &mut EtsAllCursor) {
         self.count.fetch_sub(1, Ordering::Relaxed);
-        let prev = table.all.prev().expect("scheduler table list is circular");
-        let next = table.all.next().expect("scheduler table list is circular");
+        let prev = table
+            .common()
+            .all
+            .prev()
+            .expect("scheduler table list is circular");
+        let next = table
+            .common()
+            .all
+            .next()
+            .expect("scheduler table list is circular");
         let first = self
             .first
             .read()
@@ -75,27 +91,27 @@ impl SchedulerTables {
             .read()
             .is_some_and(|current| std::ptr::eq(current, table))
         {
-            cursor.0.store((!is_first).then_some(&prev));
+            cursor.0.store((!is_first).then_some(prev));
         }
 
-        if std::ptr::eq(next.as_ref(), table) {
+        if std::ptr::eq(next, table) {
             debug_assert!(is_first);
             self.first.store(None);
         } else {
-            prev.all.set_next(Some(&next));
-            next.all.set_prev(Some(&prev));
+            prev.common().all.set_next(Some(next));
+            next.common().all.set_prev(Some(prev));
             if is_first {
-                self.first.store(Some(&next));
+                self.first.store(Some(next));
             }
         }
-        table.all.clear();
+        table.common().all.clear();
     }
 
     /// Begin `ets_all_reply` at the tail so inserts during a yield do not extend the scan.
     pub fn last(&self) -> EtsAllCursor {
         let cursor = EtsAllCursor::default();
         if let Some(first) = self.first.read() {
-            cursor.0.store(first.all.prev().as_ref());
+            cursor.0.store(first.common().all.prev());
         }
         cursor
     }
@@ -114,7 +130,7 @@ impl SchedulerTables {
         };
         let first = self.first.read().expect("cursor points to a linked table");
         loop {
-            let shared = SharedTable::from_magic(table.btid.clone());
+            let shared = SharedTable::from_magic(table.common().btid.clone());
             if shared.is_live() {
                 let id = if table.options().named_table {
                     Term::atom(table.name())
@@ -126,8 +142,12 @@ impl SchedulerTables {
             if std::ptr::eq(first, table) {
                 return false;
             }
-            let prev = table.all.prev().expect("scheduler table list is circular");
-            cursor.0.store(Some(&prev));
+            let prev = table
+                .common()
+                .all
+                .prev()
+                .expect("scheduler table list is circular");
+            cursor.0.store(Some(prev));
             *yield_count -= 1;
             if *yield_count == 0 {
                 return true;
@@ -138,36 +158,41 @@ impl SchedulerTables {
 
     /// Visit live tables on the owning scheduler, or while thread progress is blocked.
     // Port of erts/emulator/beam/erl_db.c (erts_db_foreach_table), OTP-29.1.1.
-    pub fn foreach_table(&self, mut f: impl FnMut(&TableLock)) {
+    pub fn foreach_table(&self, mut f: impl FnMut(&DbTable)) {
         let Some(first) = self.first.read() else {
             return;
         };
-        let mut table = raw::retain_table(first);
+        let mut table = first;
         loop {
-            if SharedTable::from_magic(table.btid.clone()).is_live() {
-                f(&table);
+            if SharedTable::from_magic(table.common().btid.clone()).is_live() {
+                f(table);
             }
-            table = table.all.next().expect("scheduler table list is circular");
-            if std::ptr::eq(table.as_ref(), first) {
+            table = table
+                .common()
+                .all
+                .next()
+                .expect("scheduler table list is circular");
+            if std::ptr::eq(table, first) {
                 break;
             }
         }
     }
 
-    /// Clear the ring after the scheduler has stopped executing processes and auxiliary work.
+    /// Free the ring's tables after the scheduler has stopped executing processes and
+    /// auxiliary work, so no owner list or deletion can reach them any more.
     pub fn shutdown(&self) {
         let mut cursor = EtsAllCursor::default();
-        while let Some(first) = self.first.read() {
-            let table = raw::retain_table(first);
-            let shared = SharedTable::from_magic(table.btid.clone());
+        while let Some(table) = self.first.read() {
+            let shared = SharedTable::from_magic(table.common().btid.clone());
             // A live named table still owns its `meta_name_tab` entry; a deleting one has
             // already removed it. Retire removed bucket vectors through thread progress.
             if shared.is_live() && table.options().named_table {
                 assert!(raw::remove_named_tab(table.name()));
             }
             shared.clear_table_pointer();
-            self.remove_sched_table(&table, &mut cursor);
-            table.owned.clear();
+            table.common().owned.clear();
+            self.unlink_sched_table(table, &mut cursor);
+            raw::free_stopped_table(table);
         }
     }
 }
@@ -178,7 +203,7 @@ impl Drop for SchedulerTables {
     }
 }
 
-impl TableLock {
+impl DbTable {
     /// Count external pid, port, and reference terms retained by this table's objects.
     // Port of erts/emulator/beam/erl_db.c (erts_db_foreach_offheap), OTP-29.1.1.
     pub fn count_external_identities(&self, counts: &mut HashMap<(Atom, u32), usize>) {
