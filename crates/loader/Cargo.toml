@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 arinsal_spec.workspace = true
 arinsal_beam.workspace = true
+arinsal_beamops = { path = "../beamops" }
 arinsal_term.workspace = true
 thiserror.workspace = true
 

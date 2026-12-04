@@ -307,6 +307,12 @@ pub(crate) fn deref_mut<'a, T>(p: *mut T) -> &'a mut T {
     unsafe { &mut *p }
 }
 
+/// A pinned exclusive reference to a record the NIF API keeps at one address.
+pub(crate) fn pin_mut<'a, T>(p: *mut T) -> std::pin::Pin<&'a mut T> {
+    // SAFETY: NIF API calls take live objects; the record is allocated once and never moved.
+    unsafe { std::pin::Pin::new_unchecked(&mut *p) }
+}
+
 impl ErtsModuleNif {
     /// Make the resource types the load callback opened live; `refs` is this library's
     /// `dynlib_refc`.

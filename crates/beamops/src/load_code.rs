@@ -6,8 +6,7 @@
 use crate::beam_op::*;
 use crate::erts_tables::*;
 use crate::loader_state::{LoaderState, TeResult, erts_transform_engine};
-use crate::{NewLiteral, OpSink, SpecificOperand, TransformArena};
-use arinsal_beam::BeamFile;
+use crate::{OpSink, SpecificOperand, TransformArena};
 
 /// Why a module cannot be loaded: the `BeamLoadError*` messages of `load_code`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,17 +24,14 @@ fn error(message: impl Into<String>) -> LoadCodeError {
     LoadCodeError(message.into())
 }
 
-/// `ERTS_DEBUGGER_ENABLED | ERTS_DEBUGGER_LINE_BREAKPOINTS`.
-const DEBUGGER_LINE_BREAKPOINTS: u64 = 0b11;
-
 /// `load_code`: transforms the module's code and hands its specific instructions to `sink`.
 pub(crate) fn load_code<S: OpSink>(
-    beam: &BeamFile,
-    instrument_line_breakpoints: bool,
+    st: &mut LoaderState<'_>,
     typed: bool,
     arena: &mut TransformArena,
     sink: &mut S,
 ) -> Result<(), LoadCodeError> {
+    let beam = st.beam;
     // Port of erts/emulator/beam/beam_load.c:erts_prepare_loading (the `max_opcode` checks),
     // OTP-29.1.1.
     if beam.code.max_opcode as usize > MAX_GENERIC_OPCODE {
@@ -51,16 +47,8 @@ pub(crate) fn load_code<S: OpSink>(
              this, please re-compile this module with Erlang/OTP 25 or later.\n",
         ));
     }
-    let ops = std::mem::take(&mut arena.beam_ops);
-    let debugger_flags = if instrument_line_breakpoints {
-        DEBUGGER_LINE_BREAKPOINTS
-    } else {
-        0
-    };
-    let Some(mut st) = LoaderState::new(beam, ops, None, debugger_flags) else {
-        return Err(error("the module's tables cannot be loaded"));
-    };
-    let result = run(&mut st, typed, &mut arena.operands, sink);
+    st.ops = std::mem::take(&mut arena.beam_ops);
+    let result = run(st, typed, &mut arena.operands, sink);
     arena.beam_ops = std::mem::take(&mut st.ops);
     result
 }
@@ -76,17 +64,10 @@ fn run<S: OpSink>(
     // is `&stp->genop`; `tail_unknown` is C's NULL, found again by walking the chain.
     let mut tail: Option<OpId> = None;
     let mut tail_unknown = false;
-    // The literals of `st.literals.extra` the sink has been told about.
-    let mut announced = 0;
-
     'get_next_instr: loop {
-        reader.literal_base = st.literals.len();
         let last_op = reader
-            .next(&mut st.ops)
+            .next(&mut st.ops, &mut st.literals)
             .map_err(|ReadError(message)| error(message))?;
-        for text in std::mem::take(&mut reader.bignum_literals) {
-            st.literals.add(NewLiteral::Bignum(text));
-        }
 
         // Create a new generic operation and put it last in the chain.
         if tail_unknown {
@@ -138,7 +119,7 @@ fn run<S: OpSink>(
             let genop = st.genop.expect("the chain has an instruction");
             let specific = select_specific(st, genop)?;
             let is_end = st.ops.op(genop).op == GENOP_INT_CODE_END_0;
-            emit_op(st, genop, specific, typed, operands, &mut announced, sink)?;
+            emit_op(st, genop, specific, typed, operands, sink)?;
 
             if !is_end {
                 // Delete the generic instruction just loaded.
@@ -372,7 +353,6 @@ fn emit_op<S: OpSink>(
     specific: usize,
     typed: bool,
     operands: &mut Vec<SpecificOperand>,
-    announced: &mut usize,
     sink: &mut S,
 ) -> Result<(), LoadCodeError> {
     let (op, arity) = {
@@ -396,13 +376,6 @@ fn emit_op<S: OpSink>(
             st.function_number, st.beam.code.function_count
         )));
     }
-    // The literals the load added so far are the assembler's from now on.
-    while *announced < st.literals.extra.len() {
-        let index = (st.literals.len() - st.literals.extra.len() + *announced) as u32;
-        sink.new_literal(index, &st.literals.extra[*announced])
-            .map_err(error)?;
-        *announced += 1;
-    }
     // Port of erts/emulator/beam/jit/asm_load.c (beam_load_emit_op), OTP-29.1.1: every x/y
     // operand keeps its type index; the emitters decide whether they read it.
     let use_types = typed;
@@ -411,7 +384,7 @@ fn emit_op<S: OpSink>(
         let arg = st.ops.op(genop).a(index);
         operands.push(operand(arg, use_types)?);
     }
-    sink.emit(op as u16, specific as u16, operands)
+    sink.emit(st, op as u16, specific as u16, operands)
         .map_err(error)
 }
 
@@ -437,7 +410,7 @@ fn operand(arg: BeamOpArg, keep_type: bool) -> Result<SpecificOperand, LoadCodeE
         TAG_P => SpecificOperand::Label(0),
         TAG_N => SpecificOperand::Nil,
         TAG_L => SpecificOperand::FloatRegister(arg.val as u32),
-        TAG_Q => SpecificOperand::Literal(arg.val as u32),
+        TAG_Q => SpecificOperand::Literal(arg.val as i64),
         // Port of erts/emulator/beam/jit/asm_load.c:604-607 (`case TAG_v: curr->type = 'I'`),
         // OTP-29.1.1: the arity header of `select_tuple_arity`, kept as the header word.
         TAG_V => SpecificOperand::ArityVal(arg.val),

@@ -600,15 +600,16 @@ extern "C" fn write_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> 
     // OTP-29.1.1: the iovec references the argument binaries; nothing is copied but
     // on-heap and unaligned binaries.
     with_file_term(env, argc, argv, |file, a| {
-        let mut copy = Vec::new();
-        let mut input = iovec::inspect_iovec(a[1], 64, &mut copy).ok_or(Badarg)?;
-        Ok(match iovec::efile_writev(&*file, &mut input) {
-            Err(code) => make(env, &posix_code(code)),
-            Ok(_) if input.tail != Term::NIL => {
-                tuple_term(env, &[make(env, &atom("continue")), input.tail])
+        raw::with_iovec(env, a[1], |input, tail| {
+            match iovec::efile_writev(&*file, input) {
+                Err(code) => make(env, &posix_code(code)),
+                Ok(_) if tail != Term::NIL => {
+                    tuple_term(env, &[make(env, &atom("continue")), tail])
+                }
+                Ok(_) => make(env, &ok()),
             }
-            Ok(_) => make(env, &ok()),
         })
+        .ok_or(Badarg)
     })
 }
 extern "C" fn pwrite_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
@@ -617,25 +618,24 @@ extern "C" fn pwrite_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) ->
     with_file_term(env, argc, argv, |file, a| {
         let offset = to_owned(a[1]).map_err(|_| Badarg)?;
         let offset = numeric_i64(&offset)?;
-        let mut copy = Vec::new();
-        let mut input = iovec::inspect_iovec(a[2], 64, &mut copy).ok_or(Badarg)?;
-        let Some(offset) = offset.filter(|offset| *offset >= 0) else {
-            return Ok(make(env, &invalid()));
-        };
-        Ok(
-            match iovec::efile_pwritev(&*file, offset as u64, &mut input) {
+        raw::with_iovec(env, a[2], |input, tail| {
+            let Some(offset) = offset.filter(|offset| *offset >= 0) else {
+                return make(env, &invalid());
+            };
+            match iovec::efile_pwritev(&*file, offset as u64, input) {
                 Err(code) => make(env, &posix_code(code)),
-                Ok(bytes_written) if input.tail != Term::NIL => tuple_term(
+                Ok(bytes_written) if tail != Term::NIL => tuple_term(
                     env,
                     &[
                         make(env, &atom("continue")),
                         make(env, &integer(bytes_written)),
-                        input.tail,
+                        tail,
                     ],
                 ),
                 Ok(_) => make(env, &ok()),
-            },
-        )
+            }
+        })
+        .ok_or(Badarg)
     })
 }
 extern "C" fn seek_nif(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {

@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 use crate::drv::PortRef;
 use crate::drv::{Callbacks, ControlReply, Driver, ERL_DRV_FLAG_USE_PORT_LOCKING, Port};
+use crate::drv::{SysIOVec, mem};
+use arinsal_drv::erl_io_queue::ErtsIOQueue;
 
 /// The callbacks of a native driver. Every method runs with the port lock held, like
 /// the C callbacks of `erts_driver_t`.
@@ -208,13 +210,13 @@ impl Port {
 
     /// `driver_enq(port, buf, len)` (io.c:6852); `-1` on allocation failure.
     pub fn enq(&self, data: &[u8]) -> i32 {
-        self.with_ioq(|queue| queue.enq_bytes(data))
+        self.driver_enq(data, false)
     }
 
     /// `driver_deq(port, size)` (io.c:6801): the bytes left, `None` when fewer than `size`
     /// bytes are queued.
     pub fn deq(&self, size: usize) -> Option<usize> {
-        self.with_ioq(|queue| queue.deq(size).then(|| queue.size()))
+        self.with_ioq(|mut queue| (queue.as_mut().deq(size) != -1).then(|| queue.size()))
     }
 
     /// `driver_sizeq(port)` (io.c:6821).
@@ -222,10 +224,32 @@ impl Port {
         self.ioq_size()
     }
 
+    /// `driver_peekq(port, &vsize)`, the queued elements: `iov[0]` is the head.
+    fn peekq_slice(queue: &ErtsIOQueue) -> &[SysIOVec] {
+        let (iov, count) = queue.peekq();
+        mem::slice(iov.cast_const(), usize::try_from(count).unwrap_or(0))
+    }
+
     /// `writev(fd, driver_peekq(port, &vsize))` with `vsize` capped at `max_vsize`
     /// (sys_drivers.c ready_output); the queue is left as it is.
     pub fn writev_queue(&self, fd: i32, max_vsize: usize) -> std::io::Result<usize> {
-        self.with_ioq(|queue| queue.writev_head(fd, max_vsize))
+        self.with_ioq(|queue| {
+            let iov = Self::peekq_slice(&queue);
+            if iov.is_empty() {
+                return Ok(0);
+            }
+            let count = iov.len().min(max_vsize);
+            // SAFETY: `iov` holds `count` live `struct iovec`-shaped elements, each naming a
+            // Binary the queue holds a count on.
+            let n = unsafe {
+                libc::writev(fd, iov.as_ptr().cast::<libc::iovec>(), count as libc::c_int)
+            };
+            if n < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        })
     }
 
     /// Copy up to `max_vsize` queue iov entries while holding the port queue lock.
@@ -234,13 +258,28 @@ impl Port {
         &self,
         max_vsize: usize,
     ) -> Result<Vec<crate::drv::SysIOVec>, std::collections::TryReserveError> {
-        self.with_ioq(|queue| queue.copy_iov(max_vsize))
+        self.with_ioq(|queue| {
+            let iov = Self::peekq_slice(&queue);
+            let count = iov.len().min(max_vsize);
+            let mut copied = Vec::new();
+            copied.try_reserve_exact(count)?;
+            copied.extend_from_slice(&iov[..count]);
+            Ok(copied)
+        })
     }
 
     /// `driver_peekq(port)[0]`: copy the start of the queue's head element into `out`; the
     /// bytes copied.
     pub fn peek_head(&self, out: &mut [u8]) -> usize {
-        self.with_ioq(|queue| queue.copy_head(out))
+        self.with_ioq(|queue| {
+            let Some(head) = Self::peekq_slice(&queue).first() else {
+                return 0;
+            };
+            let bytes = mem::slice(head.iov_base.cast_const().cast::<u8>(), head.iov_len);
+            let n = bytes.len().min(out.len());
+            out[..n].copy_from_slice(&bytes[..n]);
+            n
+        })
     }
 
     /// `driver_async(port, key, invoke, async_data, async_free)` (erl_async.c:541).

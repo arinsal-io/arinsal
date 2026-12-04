@@ -208,7 +208,7 @@ pub(crate) fn erts_prepare_loading(
     }
     let mut meta = CodeMeta::from_beam_owned(beam);
     let beam = &meta.beam;
-    let mut module = arinsal_loader::load_native(beam)
+    let (mut module, literals) = arinsal_loader::load_native(beam)
         .map_err(|error| PrepareLoadingError::Module(VmError::Load(error.to_string())))?;
     // Port of erts/emulator/beam/jit/asm_load.c:73-135, OTP-29.1.1: on ARM the emitter
     // writes the loader coverage table; on x86 `beam_load_prepare_emit` allocates
@@ -225,7 +225,7 @@ pub(crate) fn erts_prepare_loading(
     if line_breakpoints {
         arinsal_loader::set_native_debug_lines(&mut module, beam);
     }
-    if let Some(error) = crate::beam_load::load_code(&mut module, &mut meta) {
+    if let Some(error) = crate::beam_load::load_code(&mut module, &mut meta, literals) {
         return Err(PrepareLoadingError::Compile(error));
     }
     if meta.beamasm.is_none() {

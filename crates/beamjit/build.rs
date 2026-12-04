@@ -23,7 +23,7 @@ fn main() {
             specific: u16,\n\
             assembler: &mut BeamModuleAssembler,\n\
             op: &OpView<'_>,\n\
-            beam: &BeamFile,\n\
+            state: &beamops::LoaderState<'_>,\n\
             env: &impl ModuleEnv,\n\
             function: &str,\n\
             arity: u8,\n\
@@ -42,7 +42,7 @@ fn main() {
             panic!("unknown emitter kind {emitter}");
         };
         generated.push_str(&format!(
-            "                {specific} => emit_op::<{}, {emitter_id}>(assembler, op, beam, env, function, arity),\n",
+            "                {specific} => emit_op::<{}, {emitter_id}>(assembler, op, state, env, function, arity),\n",
             generic_op
         ));
     }

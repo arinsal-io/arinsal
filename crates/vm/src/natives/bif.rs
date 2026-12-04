@@ -933,6 +933,7 @@ pub(crate) extern "C" fn ebif_bang_2(c_p: *mut ProcessHeader, reg: *mut u64, i: 
 /// `send/2`: `erl_send`. The `send` instruction calls it through the `send/2` export
 /// (`emit_send`).
 // Port of erts/emulator/beam/bif.c (send_2) and jit/arm/instr_bif.cpp (emit_send), OTP-29.1.1.
+#[unsafe(no_mangle)]
 pub(crate) extern "C" fn send_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     erl_send(c_p, reg, i)
 }

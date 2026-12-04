@@ -365,12 +365,33 @@ pub(crate) const BINV_SZ: usize = 8;
 /// `Eterm`: one `termv` slot.
 pub(crate) const TERMV_SZ: usize = 8;
 
+/// One distribution `iov` entry and the reference held in its `binv` slot.
+// Port of erts/emulator/beam/erl_driver.h (ErlIOVec iov/binv), OTP-29.1.1.
+pub struct DistIov {
+    bin: arinsal_alloc::raw::OwnedBinaryRef,
+    base: usize,
+    pub(crate) len: usize,
+}
+
+impl DistIov {
+    /// The owned Binary reference and the original address and length of the element.
+    pub fn into_parts(self) -> (arinsal_alloc::raw::OwnedBinaryRef, *const u8, usize) {
+        (self.bin, self.base as *const u8, self.len)
+    }
+}
+
+impl std::fmt::Debug for DistIov {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DistIov").field("len", &self.len).finish()
+    }
+}
+
 /// Where the `iov[vlen]` and `binv[vlen]` arrays lie among the records in front of the data
 /// of a signal's driver Binary (`erts_ttb_iov_init` on the memory of `alloc_dist_obufs`).
 /// The slots are written only through [`ObufMeta`] and [`ObufBin`], which keep the slot
-/// invariant: `iov_len == 0`, or `iov_base .. iov_base + iov_len` lies inside the payload
-/// of a live Binary — the signal's own (whose `binv` slot is null until
-/// [`ObufBlock::into_shared`]) or the one whose counted reference the `binv` slot holds.
+/// invariant: a nonempty slot names a span of the signal's Binary or a pinned bitstring.
+/// The slot's Binary or rooted bitstring keeps the span alive, including when a resource's
+/// bytes are outside its Binary allocation.
 #[derive(Clone, Copy, Debug)]
 struct IovArrays {
     iov: usize,
@@ -634,8 +655,7 @@ impl T2bVecBlock {
             let at = base - own.as_ptr() as usize;
             return &own[at..at + len];
         }
-        // SAFETY: slot invariant: a referenced slot was written by `ObufMeta::set_ref` with a
-        // range checked inside the payload of the Binary the bitstring `termv[ix]` references.
+        // SAFETY: the referenced slot names the pinned span of the bitstring `termv[ix]`.
         // The term is reachable from the encoded term (the trap state holds it) and the
         // process has GC disabled while the encode traps (erts_set_gc_state(p, 0)), so the
         // Binary stays live and unwritten for the borrow.
@@ -695,24 +715,19 @@ impl ObufMeta<'_> {
         }
     }
 
-    /// `iov[ix]` = `len` bytes at `offset` of `bin`, then `termv[ix] = term` when the block
-    /// has `termv` (`binv[ix]` = `bin` uncounted), else `binv[ix]` = `bin` with
-    /// `erts_refc_inc`.
+    /// `iov[ix]` is the pinned bitstring span at `base`. The slot keeps `term` in `termv`
+    /// or takes a count on `bin` when `termv` is absent.
     pub(crate) fn set_ref(
         &mut self,
         ix: usize,
         bin: &arinsal_alloc::raw::OwnedBinaryRef,
         term: Term,
-        offset: usize,
+        base: usize,
         len: usize,
     ) {
-        assert!(
-            bin.payload(offset, len).is_some(),
-            "a referenced element lies inside its Binary"
-        );
         let (b, l, binv) = self.arrays.slot(ix);
         assert_eq!(get_word(self.meta, binv), 0, "the slot is free");
-        put_word(self.meta, b, bin.payload_ptr() as usize + offset);
+        put_word(self.meta, b, base);
         put_word(self.meta, l, len);
         if self.arrays.termv {
             put_word(self.meta, binv, bin.header_ptr() as usize);
@@ -824,20 +839,14 @@ impl ObufBin {
             return &[];
         }
         let base = self.word(b);
-        // SAFETY: slot invariant: a non-empty slot was written by this module with a range
-        // checked inside the payload of the Binary its `binv` slot holds a counted reference
-        // to (or of this Binary, which `self` keeps). The count is released only by
-        // `take_ref` through `&mut self`, so the bytes stay allocated for the borrow; a
-        // driver or pinned refc Binary is not written in the referenced range.
+        // SAFETY: the slot names a pinned bitstring span or a span in the signal's Binary.
+        // Its count is released only by `take_ref` through `&mut self`.
         unsafe { std::slice::from_raw_parts(base as *const u8, len) }
     }
 
     /// `iov[ix]` with the reference `binv[ix]` holds, taken out of the slot (the slot is
-    /// cleared): the Binary, the payload offset and the length.
-    pub(crate) fn take_ref(
-        &mut self,
-        ix: usize,
-    ) -> Option<(arinsal_alloc::raw::OwnedBinaryRef, usize, usize)> {
+    /// cleared).
+    pub(crate) fn take_ref(&mut self, ix: usize) -> Option<DistIov> {
         let (b, l, binv) = self.arrays.slot(ix);
         let header = self.word(binv);
         let base = self.word(b);
@@ -851,8 +860,7 @@ impl ObufBin {
         // SAFETY: a non-null slot holds a count set by this module (slot invariant); it was
         // cleared above.
         let bin = unsafe { binv_reclaim(header) };
-        let offset = base - bin.payload_ptr() as usize;
-        Some((bin, offset, len))
+        Some(DistIov { bin, base, len })
     }
 
     /// `iov[ix]` = `len` bytes at payload offset `offset` of this Binary; the slot already

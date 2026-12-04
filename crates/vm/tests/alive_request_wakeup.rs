@@ -78,9 +78,12 @@ fn alive_request_reply_fetched_before_park_wakes_the_caller() {
             }
         }
     });
+    // The limit bounds a reply that is never delivered, not a measured time: a round is ~10 s
+    // natively, and stretches with the emulation factor under qemu-user.
+    let limit = Duration::from_secs(60 * arinsal_difftest::timeout_scale());
     for round in 0..6 {
         let actual = rx
-            .recv_timeout(Duration::from_secs(60))
+            .recv_timeout(limit)
             .unwrap_or_else(|_| panic!("round {round}: callers never woke (lost alive reply)"))
             .unwrap_or_else(|error| panic!("{MODULE}:run: {error}"));
         assert_eq!(actual, want, "{MODULE}:run round {round}");

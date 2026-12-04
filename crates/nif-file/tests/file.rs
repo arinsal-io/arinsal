@@ -683,6 +683,57 @@ fn iovec_continuation_and_badarg() {
         atom("ok")
     );
 }
+
+#[test]
+fn differential_write_and_pwrite_iovec() {
+    let Some(reference) = reference() else { return };
+    let root = tempfile::tempdir().unwrap();
+    let expected_file = root.path().join("otp");
+    let segments = O::list(
+        (0..65)
+            .map(|index| O::Binary(vec![index; if index % 2 == 0 { 3 } else { 128 }]))
+            .collect(),
+    );
+    assert_eq!(
+        expected_module(
+            reference,
+            "file",
+            "write_file",
+            &[name(&expected_file), segments.clone()]
+        ),
+        atom("ok")
+    );
+    let expected = fs::read(expected_file).unwrap();
+
+    for (filename, positioned) in [("write", false), ("pwrite", true)] {
+        let file = root.path().join(filename);
+        let opened = call("open_nif", &[path(&file), O::list(vec![atom("write")])]).unwrap();
+        let O::Tuple(ref parts) = opened else {
+            panic!("open failed")
+        };
+        let handle = parts[1].clone();
+        let result = if positioned {
+            call("pwrite_nif", &[handle.clone(), O::Int(0), segments.clone()])
+        } else {
+            call("write_nif", &[handle.clone(), segments.clone()])
+        };
+        let result = result.unwrap();
+        let O::Tuple(ref parts) = result else {
+            panic!("expected a continuation after 64 entries")
+        };
+        assert_eq!(parts[0], atom("continue"));
+        let completed = if positioned {
+            let offset = O::Int((expected.len() - 3) as i64);
+            assert_eq!(parts[1], offset);
+            call("pwrite_nif", &[handle.clone(), offset, parts[2].clone()])
+        } else {
+            call("write_nif", &[handle.clone(), parts[1].clone()])
+        };
+        assert_eq!(completed.unwrap(), atom("ok"));
+        assert_eq!(call("close_nif", &[handle]).unwrap(), atom("ok"));
+        assert_eq!(fs::read(file).unwrap(), expected);
+    }
+}
 #[test]
 fn cwd_descriptor_and_delayed_close() {
     let root = tempfile::tempdir().unwrap();

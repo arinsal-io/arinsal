@@ -5,12 +5,15 @@ use std::ffi::c_int;
 use std::sync::atomic::Ordering;
 
 use crate::drv::PortRef;
-use crate::drv::queue::IoQueue;
+use crate::drv::binary::{self, ErlDrvBinary};
 use crate::drv::termspec;
 use crate::drv::{
-    ExitReason, Port, SFLG_BINARY_IO, SFLG_CLOSING, SFLG_LINEBUF_IO, SFLG_STARTED, StartError,
-    layout, threads,
+    ErlIOVec, ExitReason, Port, SFLG_BINARY_IO, SFLG_CLOSING, SFLG_LINEBUF_IO, SFLG_STARTED,
+    StartError, SysIOVec, layout, threads,
 };
+use arinsal_alloc::typed::ErtsAlcType;
+use arinsal_drv::erl_io_queue::{ErtsIOQueue, ErtsIOVec};
+use std::pin::Pin;
 
 /// `ErlDrvMonitor`: here the first word is the monitor id, the rest zero, so
 /// `driver_compare_monitors` is a plain byte comparison as in erts.
@@ -72,14 +75,75 @@ impl Port {
         self.pdl.load(Ordering::Acquire) as *mut threads::PortDataLock
     }
 
-    /// `drvport2ioq`: run `f` on the port's I/O queue (`prt->ioq`), allocated by the first use
-    /// (tcp_inet keeps its own send queue). The caller holds the port data lock when the port
-    /// has one, else `prt->lock`.
-    // Port of erts/emulator/beam/io.c (drvport2ioq), OTP-29.1.1.
-    pub(crate) fn with_ioq<R>(&self, f: impl FnOnce(&mut IoQueue) -> R) -> R {
+    /// `drvport2ioq`: run `f` on the port's I/O queue (`prt->ioq`), allocated and
+    /// `erts_ioq_init`ed by the first use (tcp_inet keeps its own send queue). The caller
+    /// holds the port data lock when the port has one, else `prt->lock`.
+    // Port of erts/emulator/beam/io.c (drvport2ioq, initq), OTP-29.1.1.
+    pub(crate) fn with_ioq<R>(&self, f: impl FnOnce(Pin<&mut ErtsIOQueue>) -> R) -> R {
         self.queue.with_lc(self.ioq_locked(), |queue| {
-            f(queue.get_or_insert_with(Default::default))
+            f(queue
+                .get_or_insert_with(|| ErtsIOQueue::boxed(ErtsAlcType::IOQ, true))
+                .as_mut())
         })
+    }
+
+    /// `driver_enqv` / `driver_pushqv`: `ev` after `skip` bytes at the tail or at the head.
+    // Port of erts/emulator/beam/io.c (driver_enqv, driver_pushqv), OTP-29.1.1.
+    pub(crate) fn driver_enqv(&self, ev: &ErlIOVec, skip: usize, front: bool) -> c_int {
+        let vec = ErtsIOVec {
+            vsize: ev.vsize,
+            size: ev.size,
+            iov: ev.iov,
+            binv: ev.binv.cast(),
+        };
+        self.with_ioq(|queue| {
+            if front {
+                queue.pushqv(vec, skip)
+            } else {
+                queue.enqv(vec, skip)
+            }
+        })
+    }
+
+    /// `driver_enq_bin` / `driver_pushq_bin`: `len` bytes of `bin` at `offs`.
+    // Port of erts/emulator/beam/io.c (driver_enq_bin, driver_pushq_bin), OTP-29.1.1.
+    pub(crate) fn driver_enq_bin(
+        &self,
+        bin: *mut ErlDrvBinary,
+        offs: usize,
+        len: usize,
+        front: bool,
+    ) -> c_int {
+        if len == 0 {
+            return 0;
+        }
+        let mut iov = SysIOVec {
+            iov_base: binary::bytes_ptr(bin).wrapping_add(offs).cast(),
+            iov_len: len,
+        };
+        let mut bin = bin;
+        let ev = ErlIOVec {
+            vsize: 1,
+            size: len,
+            iov: &mut iov,
+            binv: &mut bin,
+        };
+        self.driver_enqv(&ev, 0, front)
+    }
+
+    /// `driver_enq` / `driver_pushq`: queue a copy of `data`. `-1` on allocation failure.
+    // Port of erts/emulator/beam/io.c (driver_enq, driver_pushq), OTP-29.1.1.
+    pub(crate) fn driver_enq(&self, data: &[u8], front: bool) -> c_int {
+        if data.is_empty() {
+            return 0;
+        }
+        let bin = binary::from_bytes(data);
+        if bin.is_null() {
+            return -1;
+        }
+        let code = self.driver_enq_bin(bin, 0, data.len(), front);
+        binary::free_binary(bin); // dereference
+        code
     }
 
     /// `erts_ioq_size(drvport2ioq(port))` without allocating the queue (`driver_sizeq`).
@@ -400,8 +464,9 @@ impl Port {
         if !pdl.is_null() {
             threads::pdl_lock(pdl);
         }
-        self.queue
-            .with_lc(true, |queue| queue.as_mut().map(|queue| queue.clear()));
+        self.queue.with_lc(true, |queue| {
+            queue.as_mut().map(|queue| queue.as_mut().clear())
+        });
         if !pdl.is_null() {
             threads::pdl_unlock(pdl);
         }

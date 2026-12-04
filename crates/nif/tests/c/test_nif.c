@@ -5,6 +5,7 @@ static ErlNifResourceType *counter_type;
 static ErlNifResourceType *dynamic_type;
 static unsigned destructors;
 static const char external_resource_bytes[] = "xyz";
+static const char external_resource_large[128] = "xyz";
 static void counter_dtor(ErlNifEnv *env, void *object) { (void)env; (void)object; destructors++; }
 static void dynamic_call(ErlNifEnv *env, void *object, void *call_data) {
     (void)env;
@@ -132,10 +133,12 @@ static ERL_NIF_TERM resource_probe(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
                            enif_make_ulong(env, enif_sizeof_resource(object)));
 }
 static ERL_NIF_TERM resource_binary_probe(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
-    (void)argc; (void)argv;
+    (void)argv;
     char *object = enif_alloc_resource(counter_type, 4);
     if (!object) return enif_make_badarg(env);
-    ERL_NIF_TERM binary = enif_make_resource_binary(env, object, external_resource_bytes, 3);
+    ERL_NIF_TERM binary = argc == 0
+        ? enif_make_resource_binary(env, object, external_resource_bytes, 3)
+        : enif_make_resource_binary(env, object, external_resource_large, sizeof(external_resource_large));
     enif_release_resource(object);
     return binary;
 }
@@ -249,6 +252,7 @@ static ErlNifFunc funcs[] = {
     {"map_probe",0,map_probe,0}, {"iolist_probe",0,iolist_probe,0},
     {"env_probe",0,env_probe,0}, {"binary_probe",0,binary_probe,0},
     {"resource_probe",0,resource_probe,0}, {"resource_binary_probe",0,resource_binary_probe,0},
+    {"resource_binary_probe",1,resource_binary_probe,0},
     {"dynamic_probe",0,dynamic_probe,0}, {"dtor_count",0,dtor_count,0},
     {"format_probe",0,format_probe,0}, {"etf_probe",0,etf_probe,0},
     {"time_probe",0,time_probe,0}, {"hash_probe",0,hash_probe,0},

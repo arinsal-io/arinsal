@@ -277,9 +277,8 @@ pub struct BeamModuleAssembler {
     /// `literals[index].patches` entries that are embedded data words rather than literal-pool
     /// loads: inline text data (byte offset) or read-only words (word index).
     literal_data_patches: Vec<(i64, LiteralDataSite)>,
-    /// `beam->static_literals` and `beam->dynamic_literals` term words.
-    beam_literals: Vec<u64>,
-    dynamic_literals: Vec<u64>,
+    /// `beam`: the file the assembler is currently emitting.
+    pub(crate) beam_file: crate::common::raw::BeamFileRef,
     /// `beam->types.entries`, indexed by the type index carried in typed register operands.
     beam_types: Vec<ArgType>,
     /// Inline text-data relocations to module code labels.
@@ -438,23 +437,6 @@ impl Default for BeamModuleAssembler {
 }
 
 impl BeamModuleAssembler {
-    /// Stores a term in the module's `BeamFile` literal table.
-    // Port of erts/emulator/beam/beam_file.c:1977-1990 (beamfile_get_literal table layout),
-    // OTP-29.1.1.
-    pub fn set_beam_literal(&mut self, index: i64, literal: u64) {
-        if index >= 0 {
-            let index = index as usize;
-            self.beam_literals
-                .resize(self.beam_literals.len().max(index + 1), 0);
-            self.beam_literals[index] = literal;
-        } else {
-            let index = (!index) as usize;
-            self.dynamic_literals
-                .resize(self.dynamic_literals.len().max(index + 1), 0);
-            self.dynamic_literals[index] = literal;
-        }
-    }
-
     /// Installs the module's compiler type table for range based instruction selection.
     // Port of erts/emulator/beam/jit/beam_asm_module.cpp:84-104, OTP-29.1.1.
     pub fn set_beam_types(&mut self, beam_types: Vec<ArgType>) {
@@ -464,11 +446,7 @@ impl BeamModuleAssembler {
     /// `beamfile_get_literal(beam, index)`.
     // Port of erts/emulator/beam/beam_file.c:1977-1990 (beamfile_get_literal), OTP-29.1.1.
     pub fn beamfile_get_literal(&self, index: i64) -> u64 {
-        if index >= 0 {
-            self.beam_literals[index as usize]
-        } else {
-            self.dynamic_literals[(!index) as usize]
-        }
+        self.beam_file.literal(index)
     }
 
     /// Resolves a constant operand as the erts emitter does before inspecting its term word.
@@ -607,8 +585,7 @@ impl BeamModuleAssembler {
             imports: std::collections::HashMap::new(),
             lambdas: IdMap::default(),
             literal_data_patches: Vec::new(),
-            beam_literals: Vec::new(),
-            dynamic_literals: Vec::new(),
+            beam_file: Default::default(),
             beam_types: vec![ArgType::ANY],
             code_label_patches: Vec::new(),
             reg_cache: crate::regcache::RegCache::new(SCHEDULER_REGS, E),

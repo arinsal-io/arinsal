@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 mod ga;
+pub mod raw;
 #[allow(unused_imports)]
 pub use ga::*;
 

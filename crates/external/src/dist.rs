@@ -496,13 +496,7 @@ impl TtbDistEncodeContext {
             match bin {
                 None => meta.set_own(self.vlen, *ptr, iov_len),
                 // The slot keeps the count (released by free_dist_obuf).
-                Some((bin, term)) => meta.set_ref(
-                    self.vlen,
-                    bin,
-                    term,
-                    *ptr - bin.payload_ptr() as usize,
-                    iov_len,
-                ),
+                Some((bin, term)) => meta.set_ref(self.vlen, bin, term, *ptr, iov_len),
             }
             let vsize = meta.word(feiovp + EIOV_VSIZE);
             meta.set_word(feiovp + EIOV_VSIZE, vsize + 1);
@@ -779,34 +773,7 @@ const ERTS_DOP_ALTACT_SIG_FLG_ALIAS: u8 = 1 << 2;
 const ERTS_DOP_ALTACT_SIG_FLG_NAME: u8 = 1 << 3;
 const ERTS_DOP_ALTACT_SIG_FLG_EXIT: u8 = 1 << 4;
 
-/// One element of an output buffer's I/O vector taken out of it, `iov[i]` with its
-/// `binv[i]`: `range` of the payload of a Binary this element holds one reference to (the
-/// signal's own buffer or a refc binary of the encoded term).
-// Port of erts/emulator/beam/erl_driver.h (ErlIOVec iov/binv), OTP-29.1.1.
-pub struct DistIov {
-    bin: arinsal_alloc::raw::OwnedBinaryRef,
-    range: std::ops::Range<usize>,
-}
-
-impl DistIov {
-    /// The bytes of the element.
-    pub fn bytes(&self) -> &[u8] {
-        self.bin
-            .payload(self.range.start, self.range.len())
-            .expect("an I/O vector element lies inside its Binary")
-    }
-
-    /// The Binary reference, the offset and the length of the element.
-    pub fn into_parts(self) -> (arinsal_alloc::raw::OwnedBinaryRef, usize, usize) {
-        (self.bin, self.range.start, self.range.len())
-    }
-}
-
-impl std::fmt::Debug for DistIov {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("DistIov").field(&self.range).finish()
-    }
-}
+pub use raw::DistIov;
 
 /// `ErtsDistOutputBuf`: one fragment of an encoded signal in a distribution output queue.
 /// The buffer record, its `ErlIOVec` and the `iov`/`binv` arrays are in the signal's driver
@@ -857,10 +824,7 @@ impl ErtsDistOutputBuf {
     }
 
     /// `eiov->iov[ix]` with the reference `binv[ix]` holds, taken out of the slot.
-    fn take_binv(
-        &mut self,
-        ix: usize,
-    ) -> Option<(arinsal_alloc::raw::OwnedBinaryRef, usize, usize)> {
+    fn take_binv(&mut self, ix: usize) -> Option<DistIov> {
         let slot = self.slot(ix);
         self.bin.take_ref(slot)
     }
@@ -896,13 +860,10 @@ impl ErtsDistOutputBuf {
     pub fn into_iov(mut self) -> Vec<DistIov> {
         let mut iov = Vec::with_capacity(self.vsize());
         for ix in 1..self.vsize() {
-            if let Some((bin, start, len)) = self.take_binv(ix)
-                && len != 0
+            if let Some(entry) = self.take_binv(ix)
+                && entry.len != 0
             {
-                iov.push(DistIov {
-                    bin,
-                    range: start..start + len,
-                });
+                iov.push(entry);
             }
         }
         iov

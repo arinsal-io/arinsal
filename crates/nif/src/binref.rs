@@ -71,11 +71,3 @@ pub(crate) fn realloc_block(bin: *mut c_void, len: usize) -> *mut c_void {
     }
     block.into_raw().cast_mut().cast()
 }
-
-/// A copy of `len` bytes at `bytes` in a fresh Binary, with the address of the copy.
-pub(crate) fn copy_to_block(bytes: *const u8, len: usize) -> Option<(*mut c_void, *mut u8)> {
-    let (handle, block) = alloc_block(len)?;
-    // SAFETY: the new Binary holds `len` bytes and `bytes` is readable for `len` bytes.
-    unsafe { std::ptr::copy_nonoverlapping(bytes, block, len) };
-    Some((handle, block))
-}
