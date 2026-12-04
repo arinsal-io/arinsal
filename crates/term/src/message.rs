@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 mod raw;
 
+pub(crate) use raw::MessageHeapFactory;
 pub use raw::{
     DistSpawnReplySigData, ErtsMessageRef, ExitSignalData, HFRAG_MEM_OFFSET, HeapFragmentTerm,
     MessageHeapBuilder, cleanup_inline_message_fragment, clear_altact_seq_token,
@@ -2119,7 +2120,7 @@ impl NodeFragment {
     }
 
     /// Whether the fragment is followed by another message fragment.
-    pub(crate) fn has_next(&self) -> bool {
+    pub fn has_next(&self) -> bool {
         !crate::raw::message_fragment_next(self.header.as_ptr()).is_null()
     }
 
@@ -2193,75 +2194,6 @@ impl Drop for NodeFragment {
 }
 
 /// The fragment chain and off-heap owner of an `ErtsHeapFactory` in `FACTORY_MESSAGE` mode.
-// Port of erts/emulator/beam/erl_message.c (erts_factory_selfcontained_message_init,
-// erts_reserve_heap__, erts_factory_trim_and_close), OTP-29.1.1.
-pub(crate) struct MessageHeapFactory {
-    fragments: NodeFragment,
-    off_heap: usize,
-    hp: usize,
-    hp_end: usize,
-}
-
-impl MessageHeapFactory {
-    pub(crate) fn new(reserve: usize) -> Self {
-        let fragments = NodeFragment::new_message_buffer(reserve);
-        let off_heap = fragments.header.as_ptr().expose_provenance();
-        let hp = fragments.head_bounds().0.expose_provenance();
-        let hp_end = hp + reserve * size_of::<u64>();
-        Self {
-            fragments,
-            off_heap,
-            hp,
-            hp_end,
-        }
-    }
-
-    pub(crate) fn produce(&mut self, words: usize, extra: usize) -> (*mut u64, FragmentMut<'_>) {
-        let bytes = words * size_of::<u64>();
-        if bytes > self.hp_end - self.hp {
-            let used = self.commit_head();
-            let old = self.fragments.header.as_ptr();
-            let fragment = NodeFragment::new_message_buffer(words + extra);
-            self.hp = fragment.head_bounds().0.expose_provenance();
-            self.hp_end = self.hp + (words + extra) * size_of::<u64>();
-            if used == 0 {
-                let next = crate::raw::message_fragment_next(old);
-                crate::raw::message_fragment_set_next(old, std::ptr::null_mut());
-                crate::raw::message_fragment_set_next(fragment.header.as_ptr(), next);
-                if self.off_heap == old.addr() {
-                    debug_assert_eq!(self.fragments.fragment_mut().owners_mut().first, 0);
-                    self.off_heap = fragment.header.as_ptr().expose_provenance();
-                }
-                self.fragments = fragment;
-            } else {
-                self.fragments.prepend(fragment);
-            }
-        }
-        let start = std::ptr::with_exposed_provenance_mut(self.hp);
-        self.hp += bytes;
-        let off_heap = FragmentMut {
-            header: NonNull::new(std::ptr::with_exposed_provenance_mut(self.off_heap))
-                .expect("factory off-heap owner"),
-            _node: PhantomData,
-        };
-        (start, off_heap)
-    }
-
-    fn commit_head(&mut self) -> usize {
-        let used = (self.hp - self.fragments.head_bounds().0.addr()) / size_of::<u64>();
-        self.fragments.set_head_used(used);
-        used
-    }
-
-    pub(crate) fn trim_and_close(mut self, root: &mut Term) -> NodeFragment {
-        self.commit_head();
-        if !self.fragments.has_next() {
-            raw::resize_message_buffer(&mut self.fragments, root);
-        }
-        self.fragments
-    }
-}
-
 fn visit_fragment_words(header: *mut HeapFragment, mut visit: impl FnMut(&[u64]) -> bool) -> bool {
     crate::raw::heap_frag::iter(header)
         .any(|fragment| visit(crate::raw::message_fragment_words(fragment.as_ptr())))
@@ -2577,6 +2509,36 @@ mod tests {
         assert!(!sigtag::is_signal(term));
         let marker = sigtag::make_tag(sigtag::OP_RECV_MARK, sigtag::TYPE_UNDEFINED, 0);
         assert!(sigtag::is_signal(marker));
+    }
+
+    #[test]
+    fn port_message_factory_keeps_off_heap_owners_across_fragment_growth() {
+        arinsal_alloc::typed::configure(1, 0).unwrap();
+        for combined in [true, false] {
+            for words in [1, 2] {
+                let mut node = if combined {
+                    OwnedSignal::<V>::new_message(MessageWords::prepared(Term::NIL), words)
+                } else {
+                    let mut data = MessageWords::immediate(Term::NIL);
+                    data.data = Some(MessageData::heap_frag(NodeFragment::new_message_buffer(
+                        words,
+                    )));
+                    OwnedSignal::<V>::new_message(data, 0)
+                };
+                let term = node.build_message_factory(|heap| {
+                    let mut builder = crate::TermBuilder::new(heap);
+                    let list = builder.cons(Term::make_small(42), Term::NIL);
+                    let binary = builder.new_binary_from_data(&[3; 100]);
+                    builder.tuple2(list, binary)
+                });
+                node.message_words_mut().term = term;
+                let expected = arinsal_etf::OwnedTerm::Tuple(vec![
+                    arinsal_etf::OwnedTerm::list(vec![arinsal_etf::OwnedTerm::Int(42)]),
+                    arinsal_etf::OwnedTerm::Binary(vec![3; 100]),
+                ]);
+                similar_asserts::assert_eq!(crate::to_owned(term).unwrap(), expected);
+            }
+        }
     }
 
     /// A value type with a host structure of one word, for the tests.

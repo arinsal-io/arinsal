@@ -329,9 +329,15 @@ pub(crate) fn monitor_port(
     let (port_id, name) = if target.is_port() {
         (Some(target), None)
     } else if let Some(name) = target.as_atom() {
-        (runtime.reg.whereis_port(name), Some(name))
+        (
+            crate::port::resolved_port_term(process, Term::atom(name)),
+            Some(name),
+        )
     } else if let Some(name) = named_on_this_node(target, local_node()) {
-        (runtime.reg.whereis_port(name), Some(name))
+        (
+            crate::port::resolved_port_term(process, Term::atom(name)),
+            Some(name),
+        )
     } else if let Ok(object @ arinsal_etf::OwnedTerm::Port { .. }) = to_owned(target) {
         // A port of another node is badarg; a port of another incarnation of this node
         // never matches a live port (ERTS_MON_TYPE_DIST_PORT).

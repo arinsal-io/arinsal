@@ -1,6 +1,9 @@
 // Port of erts/emulator/beam/erl_process.c (erts_schedule), OTP-29.1.1.
 use super::{CP, ErasedProcPtr, ProcPtr, ProcRef, SignalProbe, TaskCell};
-use crate::erl_process::{ProcBtm, ProcShared, ProcStatus, Process, SignalMessage, Task};
+use crate::erl_process::{
+    ErtsTracerRefOwners, ErtsTracerRefs, Event, Incoming, ProcBtm, ProcStatus, Process,
+    SignalMessage, Task, TraceMessageQueues,
+};
 use crate::process_lock::ErtsProcLocks;
 use crate::process_lock::flags::{self, ErtsProcLock};
 use arinsal_alloc::typed::{ErtsAlcType, fix_alloc_payload_at, fix_free_payload_at};
@@ -59,8 +62,26 @@ impl<T: Task> Process<T> {
     // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_new_element), OTP-29.1.1.
     #[inline(always)]
     pub fn started_interval(&self) -> u64 {
-        // SAFETY: written before publication and never again.
-        unsafe { (*self.native_abi_ptr()).started_interval }
+        // SAFETY: u.alive.started_interval and u.release.later are both atomic u64s
+        // at the first word of the union. Table readers may race with publication of the
+        // release operation after removing the slot, as in erts_db.c (set_heir).
+        unsafe {
+            (&*(*self.native_abi_ptr()).ptab_data.get().cast::<AtomicU64>()).load(Ordering::Relaxed)
+        }
+    }
+
+    /// `&p->common.u.release`, used after the EXIT_DONE phase detaches the live data.
+    pub(crate) fn release_op(&self) -> *mut arinsal_thr_progress::raw::ErtsThrPrgrLaterOp {
+        // SAFETY: the initialized prefix has live storage for both union members.
+        unsafe { (*self.native_abi_ptr()).ptab_data.get().cast() }
+    }
+
+    fn reg_slot(&self) -> *mut *mut () {
+        // SAFETY: the initialized prefix has live storage for the union. MAIN protects the
+        // caller's access to the register slot in its alive member.
+        unsafe { (*self.native_abi_ptr()).ptab_data.get() }
+            .wrapping_byte_add(std::mem::offset_of!(arinsal_term::ErtsPTabAlive, reg))
+            .cast()
     }
 
     /// `p->rcount` under the STATUS lock whose guarded data is `status`.
@@ -77,6 +98,13 @@ impl<T: Task> Process<T> {
         std::ptr::from_ref(self)
             .wrapping_byte_add(T::COMMON_ID_OFFSET)
             .cast()
+    }
+
+    /// `p->sig_inq` and the adjacent buffer and lock fields.
+    #[inline(always)]
+    pub fn sig_inq(&self) -> &Incoming<Event<T::Message>> {
+        // SAFETY: alloc_process initialized the queue and locks before publication.
+        unsafe { &*sig_inq_at::<T::Message>(self.native_abi_ptr()) }
     }
 
     /// The process state word (`c_p->state`, [`crate::psflg`]).
@@ -133,6 +161,41 @@ impl<T: Task> Process<T> {
             let u = std::cell::UnsafeCell::raw_get(&raw const (*self.native_abi_ptr()).u);
             AtomicPtr::from_ptr(&raw mut (*u).terminate).store(data, Ordering::Relaxed);
         }
+    }
+}
+
+/// Port of erts/emulator/beam/erl_ptab.c (erts_ptab_new_element), OTP-29.1.1.
+pub(crate) fn init_ptab_interval(abi: &mut NativeAbi, interval: u64) {
+    // SAFETY: the ABI initializes the alive member and no release operation exists before
+    // the process table publishes this process.
+    unsafe { *(*abi.ptab_data.get().cast::<AtomicU64>()).get_mut() = interval };
+}
+
+impl Process<crate::Process> {
+    /// `p->common.u.alive.reg->name` under MAIN.
+    // Port of erts/emulator/beam/erl_bif_info.c (process_info_aux), OTP-29.1.1.
+    pub(crate) fn registered_name(&self) -> Option<arinsal_term::Atom> {
+        #[cfg(debug_assertions)]
+        assert!(self.cell.is_owned());
+        // SAFETY: the name is immutable while registered. A writer must clear this slot
+        // under MAIN before erasing the hash object and freeing its storage.
+        unsafe {
+            let entry = self.reg_slot().read().cast::<crate::register::RegProc>();
+            NonNull::new(entry).map(|p| (*p.as_ptr()).name)
+        }
+    }
+
+    /// Publish or erase the process's `RegProc *` while MAIN and the registry lock are held.
+    // Port of erts/emulator/beam/register.c (erts_register_name, erts_unregister_name), OTP-29.1.1.
+    pub(crate) fn set_registered_name(&self, entry: Option<NonNull<crate::register::RegProc>>) {
+        #[cfg(debug_assertions)]
+        assert!(self.cell.is_owned());
+        // SAFETY: MAIN excludes process readers. The registry writer either owns the new
+        // hash object or clears the old pointer before erasing it.
+        unsafe {
+            self.reg_slot()
+                .write(entry.map_or(std::ptr::null_mut(), |p| p.as_ptr().cast()))
+        };
     }
 }
 
@@ -202,7 +265,6 @@ fn rcount_mut(native: *const NativeAbi, _status: &mut ProcStatus) -> &mut u32 {
 unsafe impl<T: Task> Sync for Process<T>
 where
     ProcLock<TaskCell<T>>: Sync,
-    ProcShared<T::Message>: Sync,
     ProcLock<ProcBtm<T>>: Sync,
 {
 }
@@ -371,14 +433,45 @@ pub(super) fn erts_free_proc<T: Task>(reference: &mut ProcRef<T>) {
     // SAFETY: ProcRef::drop decremented the last reference and acquired the preceding writes.
     // No thread holds a reference or process lock now, and this path destroys the process once.
     unsafe {
-        if (*process).cell.get_mut().initialized
-            && p_flags(ProcPtr::of(reference)) & arinsal_term::pflags::F_DELAYED_DEL_PROC != 0
-        {
-            (*process).cell.get_mut().task_mut().delete_process();
+        if (*process).cell.get_mut().initialized {
+            if p_flags(ProcPtr::of(reference)) & arinsal_term::pflags::F_DELAYED_DEL_PROC != 0 {
+                (*process).cell.get_mut().task_mut().delete_process();
+            }
+            let abi = (*process).cell.get_mut().task_mut().native_abi_mut();
+            abi.first_ref
+                .get()
+                .cast::<ErtsTracerRefs<T::Message>>()
+                .drop_in_place();
+            let input = sig_inq_at::<T::Message>(abi);
+            trace_msg_q_at(input).cast_mut().drop_in_place();
+            input.cast_mut().drop_in_place();
+            abi.sys_task_qs.get().cast::<ProcStatus>().drop_in_place();
         }
         std::ptr::drop_in_place(process);
     }
     let _ = fix_free_payload_at(ErtsAlcType::PROC, process.cast::<u64>());
+}
+
+/// Port of erts/emulator/beam/erl_process.c (alloc_process), OTP-29.1.1.
+fn init_sig_inq<M: SignalMessage>(abi: &mut NativeAbi, pid_data: u64) {
+    let input = sig_inq_at::<M>(abi).cast_mut();
+    // SAFETY: the task was constructed at its final address and is unpublished.
+    // The block is uninitialized and matches Incoming's size and alignment.
+    unsafe {
+        input.write(Incoming::new(pid_data));
+        (*input).init_queue();
+    }
+}
+
+#[inline(always)]
+fn sig_inq_at<M: SignalMessage>(native: *const NativeAbi) -> *const Incoming<Event<M>> {
+    const {
+        assert!(Incoming::<Event<M>>::NATIVE_SIZE == 112);
+        assert!(std::mem::align_of::<Incoming<Event<M>>>() == 8);
+    }
+    native
+        .wrapping_byte_add(std::mem::offset_of!(NativeAbi, sig_inq_and_lock))
+        .cast()
 }
 
 /// Read `p->flags` while MAIN is held or when the last reference owns the allocation.
@@ -476,6 +569,7 @@ pub(crate) fn early_init_process_struct<T: Task>(task: &mut T, pid: crate::Pid) 
     abi.self_pid = pid.to_term().map_or(0, arinsal_term::Term::tagged_word);
     // Port of erts/emulator/beam/erl_process.c (early_init_process_struct), OTP-29.1.1.
     *abi.xstate.get_mut() = 0;
+    init_sig_inq::<T::Message>(abi, pid.data());
 }
 
 /// `p->common.id`: the tagged pid word at `T::COMMON_ID_OFFSET` from `c_p`, which is the
@@ -577,6 +671,7 @@ pub struct ProcLockGuard<'a, C> {
 }
 
 /// `Process.common.tracee.first_ref`. Any process lock protects a read, and all protect a write.
+#[repr(transparent)]
 pub(crate) struct TraceeCell<C>(std::cell::UnsafeCell<C>);
 
 // SAFETY: readers hold a process lock; structural writers hold them all. Concurrent writes to
@@ -584,10 +679,6 @@ pub(crate) struct TraceeCell<C>(std::cell::UnsafeCell<C>);
 unsafe impl<C: Send + Sync> Sync for TraceeCell<C> {}
 
 impl<C> TraceeCell<C> {
-    pub(crate) fn new(data: C) -> Self {
-        Self(std::cell::UnsafeCell::new(data))
-    }
-
     /// The caller must hold a process lock and prevent structural writes until `read` returns.
     pub(crate) unsafe fn read<R>(&self, read: impl FnOnce(&C) -> R) -> R {
         // SAFETY: the caller holds a lock that excludes writers for the duration of the read.
@@ -601,26 +692,108 @@ impl<C> TraceeCell<C> {
     }
 }
 
-impl<M: crate::SignalMessage> crate::ProcShared<M> {
-    pub(crate) fn snapshot_tracee(&self) -> crate::ErtsTracerRefOwners<M> {
+fn tracee_at<M: SignalMessage>(native: *const NativeAbi) -> *const TraceeCell<ErtsTracerRefs<M>> {
+    // SAFETY: the live ABI slot holds a nullable tracer-list head. `ErtsTracerRefs` and
+    // `TraceeCell` are transparent over that pointer and preserve its layout.
+    unsafe { &raw const (*native).first_ref }.cast()
+}
+
+fn trace_msg_q_at<M: SignalMessage>(
+    input: *const Incoming<Event<M>>,
+) -> *const ProcLock<TraceMessageQueues<M>> {
+    input
+        .wrapping_byte_add(std::mem::offset_of!(Incoming<Event<M>>, trace_msg_q))
+        .cast()
+}
+
+fn status_at(native: *const NativeAbi) -> *const ProcLock<ProcStatus> {
+    native
+        .wrapping_byte_add(std::mem::offset_of!(NativeAbi, sys_task_qs))
+        .cast()
+}
+
+fn snapshot_tracee<M: SignalMessage>(
+    tracee: &TraceeCell<ErtsTracerRefs<M>>,
+) -> ErtsTracerRefOwners<M> {
+    // SAFETY: callers hold TRACE, which excludes structural writers. Snapshots own their data.
+    unsafe {
+        tracee.read(|refs| {
+            refs.iter()
+                .filter_map(|reference| {
+                    Some(reference.snapshot(M::trace_session_owner(&reference.session)?))
+                })
+                .collect()
+        })
+    }
+}
+
+impl<T: Task> Process<T> {
+    /// `p->sys_task_qs` is the nullable pointer protected by STATUS.
+    pub(crate) fn status(&self) -> &ProcLock<ProcStatus> {
+        // SAFETY: ProcStatus is transparent over the nullable queue-set pointer.
+        unsafe { &*status_at(self.native_abi_ptr()) }
+    }
+
+    /// `erts_proc_lock(p, ERTS_PROC_LOCK_STATUS)`.
+    pub fn lock_status(&self) -> ProcLockGuard<'_, ProcStatus> {
+        self.status().lock(
+            self.sig_inq().proc_lock(),
+            crate::process_lock::ERTS_PROC_LOCK_STATUS,
+        )
+    }
+
+    /// `p->common.tracee.first_ref` as the list owned by this process.
+    pub(crate) fn tracee(&self) -> &TraceeCell<ErtsTracerRefs<T::Message>> {
+        // SAFETY: this process owns the ABI slot and keeps it alive for the borrow.
+        unsafe { &*tracee_at::<T::Message>(self.native_abi_ptr()) }
+    }
+
+    /// `p->trace_msg_q` at its offset in the native prefix.
+    pub(crate) fn trace_msg_q(&self) -> &ProcLock<TraceMessageQueues<T::Message>> {
+        // SAFETY: this process owns the ABI slot and keeps it alive for the borrow.
+        unsafe { &*trace_msg_q_at::<T::Message>(self.sig_inq()) }
+    }
+
+    /// `erts_proc_lock(p, ERTS_PROC_LOCK_TRACE)` for `p->trace_msg_q`.
+    pub(crate) fn lock_trace(&self) -> ProcLockGuard<'_, TraceMessageQueues<T::Message>> {
+        self.trace_msg_q().lock(
+            self.sig_inq().proc_lock(),
+            crate::process_lock::ERTS_PROC_LOCK_TRACE,
+        )
+    }
+
+    pub(crate) fn snapshot_tracee(&self) -> ErtsTracerRefOwners<T::Message> {
         let _trace = self.lock_trace();
-        // SAFETY: TRACE excludes structural writers and snapshots own what they return.
-        unsafe {
-            self.tracee.read(|refs| {
-                refs.iter()
-                    .filter_map(|reference| {
-                        Some(reference.snapshot(M::trace_session_owner(&reference.session)?))
-                    })
-                    .collect()
-            })
-        }
+        snapshot_tracee::<T::Message>(self.tracee())
     }
 }
 
 impl<M: crate::SignalMessage> crate::SignalProbe<M> {
+    /// The process's outer signal queue.
+    #[inline(always)]
+    pub fn input(&self) -> &Incoming<Event<M>> {
+        // SAFETY: this probe belongs to the process containing the in-queue.
+        unsafe { &*sig_inq_at::<M>(self.native) }
+    }
+
+    pub(crate) fn lock_status(&self) -> ProcLockGuard<'_, ProcStatus> {
+        // SAFETY: the probe is owned by the live process that contains the STATUS cell.
+        unsafe { &*status_at(self.native) }.lock(
+            self.input().proc_lock(),
+            crate::process_lock::ERTS_PROC_LOCK_STATUS,
+        )
+    }
+
     /// Copy the process's refs while holding TRACE, for a reader without MAIN.
     pub fn erts_tracee(&self) -> crate::ErtsTracerRefOwners<M> {
-        self.shared().snapshot_tracee()
+        // SAFETY: the probe is owned by the live process that contains both fields.
+        unsafe {
+            let _trace = (*trace_msg_q_at::<M>(self.input())).lock(
+                self.input().proc_lock(),
+                crate::process_lock::ERTS_PROC_LOCK_TRACE,
+            );
+            snapshot_tracee::<M>(&*tracee_at::<M>(self.native))
+        }
     }
 
     /// Read the process's live tracer refs under MAIN.
@@ -633,7 +806,7 @@ impl<M: crate::SignalMessage> crate::SignalProbe<M> {
         read: impl FnOnce(&crate::ErtsTracerRefs<M>) -> R,
     ) -> R {
         // SAFETY: MAIN remains held and the callback only reads the list.
-        unsafe { self.shared().tracee.read(read) }
+        unsafe { (*tracee_at::<M>(self.native)).read(read) }
     }
 }
 
@@ -649,18 +822,18 @@ impl<T: Task> Process<T> {
     #[inline]
     pub(crate) fn schedule_out_locks(&self, esdp: &crate::ErtsSchedulerData<T>) {
         use crate::process_lock::ERTS_PROC_LOCKS_SCHEDULE_OUT;
-        let lck = self.input.proc_lock();
+        let lck = self.sig_inq().proc_lock();
         flags::erts_proc_lock(lck, ERTS_PROC_LOCKS_SCHEDULE_OUT);
         // SAFETY: TRACE protects the queue and this borrow ends before any lock release.
-        if !unsafe { &*self.trace_msg_q.data.get() }.is_empty() {
+        if !unsafe { &*self.trace_msg_q().data.get() }.is_empty() {
             flags::erts_proc_unlock(lck, ERTS_PROC_LOCKS_SCHEDULE_OUT);
             esdp.run_queue.schedule_flush_trace_messages(self, true);
             flags::erts_proc_lock(lck, ERTS_PROC_LOCKS_SCHEDULE_OUT);
         }
         #[cfg(debug_assertions)]
         {
-            self.status.record_lock();
-            self.trace_msg_q.record_lock();
+            self.status().record_lock();
+            self.trace_msg_q().record_lock();
         }
     }
 
@@ -670,11 +843,11 @@ impl<T: Task> Process<T> {
         use crate::process_lock::ERTS_PROC_LOCKS_SCHEDULE_OUT;
         #[cfg(debug_assertions)]
         {
-            self.trace_msg_q.record_unlock();
-            self.status.record_unlock();
+            self.trace_msg_q().record_unlock();
+            self.status().record_unlock();
         }
         let locks = main.into_unlocked_by_caller() | ERTS_PROC_LOCKS_SCHEDULE_OUT;
-        flags::erts_proc_unlock(self.input.proc_lock(), locks);
+        flags::erts_proc_unlock(self.sig_inq().proc_lock(), locks);
     }
 
     // Port of erts/emulator/beam/erl_trace.c:3792 (erts_sum_all_trace_flags), OTP-29.1.1.
@@ -684,11 +857,11 @@ impl<T: Task> Process<T> {
         change: impl FnOnce(&mut crate::ErtsTracerRefs<T::Message>) -> R,
     ) -> R {
         #[cfg(debug_assertions)]
-        assert!(self.cell.is_owned() && self.trace_msg_q.is_owned());
+        assert!(self.cell.is_owned() && self.trace_msg_q().is_owned());
         // SAFETY: the caller holds ALL, including TRACE. Reentering a tracee writer would
         // have to take those locks again. The callback has exclusive access to the list.
         unsafe {
-            self.tracee.write(|refs| {
+            self.tracee().write(|refs| {
                 let result = change(refs);
                 let sensitive = self.trace_flags_word().load(Ordering::Relaxed) & sensitive;
                 refs.retain(|reference| reference.flags() != u64::from(sensitive));
@@ -711,10 +884,10 @@ impl<T: Task> Process<T> {
     // Port of erts/emulator/beam/bif.c:2173 (process_flag_2, sensitive), OTP-29.1.1.
     pub(crate) fn set_tracee_sensitive_locked(&self, on: bool, sensitive: u32) {
         #[cfg(debug_assertions)]
-        assert!(self.cell.is_owned() && self.trace_msg_q.is_owned());
+        assert!(self.cell.is_owned() && self.trace_msg_q().is_owned());
         // SAFETY: the caller holds ALL and the callback does not reenter tracee access.
         unsafe {
-            self.tracee.write(|refs| {
+            self.tracee().write(|refs| {
                 let mut flags = 0;
                 for reference in refs.iter() {
                     reference.set_mark(sensitive, on);

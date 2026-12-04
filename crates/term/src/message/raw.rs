@@ -13,6 +13,7 @@ use crate::raw::{
     term_from_bits,
 };
 use crate::{HeapAlloc, MagicBin, Node, OwnedBinaryRef, ProcessHeap, RefcBinary, Term};
+use std::marker::PhantomData;
 use std::mem::size_of;
 use std::os::fd::RawFd;
 use std::ptr::NonNull;
@@ -23,7 +24,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct MessageHeapBuilder<'a> {
     hp: *mut u64,
     end: *mut u64,
-    ohp: &'a mut ErlOffHeap,
+    destination: MessageHeapDestination<'a>,
+}
+
+enum MessageHeapDestination<'a> {
+    Fixed(&'a mut ErlOffHeap),
+    Halloc(&'a mut ProcessHeap),
+    Message(&'a mut MessageHeapFactory),
+}
+
+// Port of erts/emulator/beam/erl_message.c:1221-1331 (erts_factory_message_create,
+// erts_factory_selfcontained_message_init), OTP-29.1.1.
+pub(crate) struct MessageHeapFactory {
+    inline: Option<NonNull<HeapFragment>>,
+    fragments: Option<NodeFragment>,
+    off_heap: Option<NonNull<HeapFragment>>,
+    hp: *mut u64,
+    end: *mut u64,
 }
 
 impl MessageHeapBuilder<'_> {
@@ -40,12 +57,44 @@ impl MessageHeapBuilder<'_> {
         let mut builder = MessageHeapBuilder {
             hp,
             end,
-            ohp: &mut heap.abi.off_heap,
+            destination: MessageHeapDestination::Fixed(&mut heap.abi.off_heap),
         };
         let result = build(&mut builder);
         let used_end = builder.hp;
         heap.release_halloc_tail(end, used_end);
         result
+    }
+
+    /// Build a factory message on MAIN, including HAllocX if its estimate is exhausted.
+    // Port of erts/emulator/beam/erl_message.c:1221,1376 (erts_factory_message_create,
+    // erts_reserve_heap__, FACTORY_HALLOC), OTP-29.1.1.
+    pub fn with_process_factory<R>(
+        heap: &mut ProcessHeap,
+        words: usize,
+        build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> R,
+    ) -> R {
+        let hp = heap.alloc_halloc(words);
+        let mut builder = MessageHeapBuilder {
+            hp,
+            end: hp.wrapping_add(words),
+            destination: MessageHeapDestination::Halloc(heap),
+        };
+        let result = build(&mut builder);
+        let (end, hp) = (builder.end, builder.hp);
+        heap.release_halloc_tail(end, hp);
+        result
+    }
+
+    fn off_heap(&mut self) -> &mut ErlOffHeap {
+        match &mut self.destination {
+            MessageHeapDestination::Fixed(ohp) => ohp,
+            MessageHeapDestination::Halloc(heap) => &mut heap.abi.off_heap,
+            MessageHeapDestination::Message(factory) => {
+                let mut header = factory.off_heap.expect("boxed terms have a message heap");
+                // SAFETY: the unqueued message and its factory uniquely own every fragment.
+                unsafe { &mut header.as_mut().off_heap }
+            }
+        }
     }
 }
 
@@ -62,7 +111,7 @@ impl FragmentMut<'_> {
         let mut builder = MessageHeapBuilder {
             hp: start.wrapping_add(fragment.used_size),
             end: start.wrapping_add(fragment.alloc_size),
-            ohp: &mut fragment.off_heap,
+            destination: MessageHeapDestination::Fixed(&mut fragment.off_heap),
         };
         let result = build(&mut builder);
         fragment.used_size = (builder.hp.addr() - start.addr()) / size_of::<u64>();
@@ -73,8 +122,23 @@ impl FragmentMut<'_> {
 impl HeapAlloc for MessageHeapBuilder<'_> {
     #[inline]
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
+        self.alloc_with_extra(words, 0)
+    }
+
+    #[inline]
+    fn alloc_with_extra(&mut self, words: usize, extra: usize) -> Option<*mut u64> {
         if words > (self.end.addr() - self.hp.addr()) / size_of::<u64>() {
-            return None;
+            match &mut self.destination {
+                MessageHeapDestination::Fixed(_) => return None,
+                MessageHeapDestination::Halloc(heap) => {
+                    heap.release_halloc_tail(self.end, self.hp);
+                    self.hp = heap.alloc_halloc_with_extra(words, extra);
+                    self.end = self.hp.wrapping_add(words);
+                }
+                MessageHeapDestination::Message(factory) => {
+                    (self.hp, self.end) = factory.reserve(self.hp, words, extra);
+                }
+            }
         }
         let hp = self.hp;
         self.hp = hp.wrapping_add(words);
@@ -100,20 +164,22 @@ impl HeapAlloc for MessageHeapBuilder<'_> {
         overhead_words: u64,
         owner: Option<OwnedBinaryRef>,
     ) {
-        store(bin_ref.wrapping_add(2).addr(), self.ohp.first as u64);
-        self.ohp.first = bin_ref.addr();
+        let ohp = self.off_heap();
+        store(bin_ref.wrapping_add(2).addr(), ohp.first as u64);
+        ohp.first = bin_ref.addr();
         if let Some(owner) = owner {
             owner.transfer_to_bin_ref(bin_ref);
         }
-        self.ohp.overhead = self.ohp.overhead.saturating_add(overhead_words);
+        ohp.overhead = ohp.overhead.saturating_add(overhead_words);
     }
 
     fn link_node(&mut self, thing: *mut u64, node: Node) {
-        link_node_thing(&mut self.ohp.first, thing, node);
+        link_node_thing(&mut self.off_heap().first, thing, node);
     }
 
     fn link_magic_ref(&mut self, thing: *mut u64, owner: MagicBin) {
-        link_magic_thing(&mut self.ohp.first, &mut self.ohp.overhead, thing, owner);
+        let ohp = self.off_heap();
+        link_magic_thing(&mut ohp.first, &mut ohp.overhead, thing, owner);
     }
 
     fn supports_magic(&self) -> bool {
@@ -121,9 +187,136 @@ impl HeapAlloc for MessageHeapBuilder<'_> {
     }
 }
 
+impl MessageHeapFactory {
+    pub(crate) fn new(reserve: usize) -> Self {
+        Self::from_fragments(None, Some(NodeFragment::new_message_buffer(reserve)))
+    }
+
+    fn from_fragments(
+        inline: Option<NonNull<HeapFragment>>,
+        fragments: Option<NodeFragment>,
+    ) -> Self {
+        let off_heap = inline.or_else(|| fragments.as_ref().map(|frag| frag.header));
+        let (hp, end) = off_heap.map_or((std::ptr::null_mut(), std::ptr::null_mut()), |header| {
+            let start = message_fragment_mem(header.as_ptr());
+            (
+                start,
+                start.wrapping_add(message_fragment_alloc_size(header.as_ptr())),
+            )
+        });
+        Self {
+            inline,
+            fragments,
+            off_heap,
+            hp,
+            end,
+        }
+    }
+
+    fn current(&self) -> Option<NonNull<HeapFragment>> {
+        self.fragments
+            .as_ref()
+            .map(|frag| frag.header)
+            .or(self.inline)
+    }
+
+    fn commit(&self, hp: *mut u64) -> usize {
+        let Some(header) = self.current() else {
+            return 0;
+        };
+        let start = message_fragment_mem(header.as_ptr());
+        let used = (hp.addr() - start.addr()) / size_of::<u64>();
+        crate::raw::message_fragment_set_used_size(header.as_ptr(), used);
+        used
+    }
+
+    // Port of erts/emulator/beam/erl_message.c:1376-1443 (erts_reserve_heap__,
+    // FACTORY_MESSAGE), OTP-29.1.1.
+    fn reserve(&mut self, hp: *mut u64, need: usize, extra: usize) -> (*mut u64, *mut u64) {
+        let mut replace_oh = self.current().is_none();
+        if self.commit(hp) == 0
+            && let Some(empty) = self.fragments.take()
+        {
+            let next = NonNull::new(crate::raw::message_fragment_next(empty.header.as_ptr()));
+            crate::raw::message_fragment_set_next(empty.header.as_ptr(), std::ptr::null_mut());
+            replace_oh = self.off_heap == Some(empty.header);
+            // SAFETY: unlinking the empty head transfers its live successor chain.
+            self.fragments = next.map(|header| unsafe { from_message_buffer(header) });
+        }
+        let fragment = NodeFragment::new_message_buffer(need + extra);
+        let (start, words) = fragment.head_bounds();
+        if replace_oh {
+            self.off_heap = Some(fragment.header);
+        }
+        match &mut self.fragments {
+            Some(frags) => frags.prepend(fragment),
+            None => self.fragments = Some(fragment),
+        }
+        (start, start.wrapping_add(words))
+    }
+
+    pub(crate) fn produce(&mut self, words: usize, extra: usize) -> (*mut u64, FragmentMut<'_>) {
+        if words > (self.end.addr() - self.hp.addr()) / size_of::<u64>() {
+            (self.hp, self.end) = self.reserve(self.hp, words, extra);
+        }
+        let start = self.hp;
+        self.hp = start.wrapping_add(words);
+        let owners = FragmentMut {
+            header: self.off_heap.expect("message factory has a fragment"),
+            _node: PhantomData,
+        };
+        (start, owners)
+    }
+
+    pub(crate) fn trim_and_close(mut self, root: &mut Term) -> NodeFragment {
+        self.commit(self.hp);
+        let mut fragments = self.fragments.take().expect("standalone message factory");
+        if !fragments.has_next() {
+            resize_message_buffer(&mut fragments, root);
+        }
+        fragments
+    }
+}
+
+impl<T: SignalHost> OwnedSignal<T> {
+    /// Build on `ErtsHeapFactory`'s message backing, linking any additional fragments on close.
+    // Port of erts/emulator/beam/erl_message.c:1221,1445 (erts_factory_message_create,
+    // erts_factory_close, FACTORY_MESSAGE), OTP-29.1.1.
+    pub fn build_message_factory<R>(
+        &mut self,
+        build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> R,
+    ) -> R {
+        let inline = self.header();
+        let mut factory =
+            MessageHeapFactory::from_fragments(inline, self.message_words_mut().take_heap_frag());
+        let mut builder = MessageHeapBuilder {
+            hp: factory.hp,
+            end: factory.end,
+            destination: MessageHeapDestination::Message(&mut factory),
+        };
+        let result = build(&mut builder);
+        let hp = builder.hp;
+        factory.commit(hp);
+        if let Some(fragments) = factory.fragments {
+            if let Some(header) = inline {
+                crate::raw::message_fragment_set_next(
+                    header.as_ptr(),
+                    into_message_buffer(fragments).as_ptr(),
+                );
+            } else {
+                self.message_words_mut().data = Some(super::MessageData::heap_frag(fragments));
+            }
+        }
+        result
+    }
+}
+
 // SAFETY: mutable access to the factory is required to produce heap or release its fragments.
 // Shared references expose neither its unfinished words nor the off-heap cursor.
-unsafe impl Sync for super::MessageHeapFactory {}
+unsafe impl Sync for MessageHeapFactory {}
+// SAFETY: a retained factory owns its standalone fragments. The inline variant is confined
+// to `build_message_factory` while it exclusively borrows the unqueued message.
+unsafe impl Send for MessageHeapFactory {}
 
 /// Byte offset of `ErlHeapFragment.mem`.
 pub const HFRAG_MEM_OFFSET: usize = crate::raw::heap_frag::HEAP_FRAG_MEM_OFFSET;
@@ -935,12 +1128,22 @@ impl<T: SignalHost> OwnedSignal<T> {
     // (erts_realloc_shrink_message), OTP-29.1.1.
     pub fn shrink_message(&mut self, root: &mut Term) {
         let header = self.header().expect("message has an inline fragment");
+        if !crate::raw::message_fragment_next(header.as_ptr()).is_null() {
+            return;
+        }
         let used = message_fragment_used_size(header.as_ptr());
+        if used == 0 {
+            let from = self.from();
+            let mut words = super::MessageWords::immediate(*root);
+            words.set_token(self.message_words().token());
+            *self = Self::new_message(words, 0);
+            self.set_from(from);
+            return;
+        }
         let allocated = message_fragment_alloc_size(header.as_ptr());
         if used >= allocated - allocated / 16 {
             return;
         }
-        assert_ne!(used, 0);
         let old_start = message_fragment_mem(header.as_ptr()).addr();
         let old_layout = super::message_node_layout(allocated);
         let layout = super::message_node_layout(used);

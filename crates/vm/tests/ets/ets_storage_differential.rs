@@ -31,8 +31,8 @@ fn op(name: &str, argument: OwnedTerm) -> OwnedTerm {
 
 fn fixture(module: &str, schedulers: usize) -> RefErl {
     let source = match module {
-        OPS => include_str!("../../../ets/tests/fixtures/ets_ops.erl"),
-        HASH => include_str!("../../../ets/tests/fixtures/ets_hash_port.erl"),
+        OPS => include_str!("ets_ops.erl"),
+        HASH => include_str!("ets_hash_port.erl"),
         STORAGE => include_str!("ets_storage_fixture.erl"),
         _ => unreachable!(),
     };

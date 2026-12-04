@@ -1,7 +1,7 @@
 //! Label-aware AArch64 code buffer with branch veneers and a literal pool.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -236,6 +236,22 @@ struct Fixup {
 
 const NO_FIXUP: u32 = u32::MAX;
 
+/// `label_flags`: a BEAM label whose branches go through veneer resolution.
+const LABEL_BEAM: u8 = 1;
+/// `label_flags`: the anchor of a pending veneer, bound by the flush that emits it.
+const LABEL_ANCHOR: u8 = 2;
+
+/// Whether the earliest load of a pending constant is within `range` of running out of reach at
+/// `now` (the first site is the earliest, as loads are emitted at growing offsets).
+fn literal_is_due(literal: &Literal, range: usize, now: usize) -> bool {
+    literal
+        .first
+        .0
+        .saturating_add((LITERAL_RANGE - 4) as usize)
+        .saturating_sub(range)
+        <= now
+}
+
 /// A pending literal: the loads waiting for its pool entry. Most have one, which needs no
 /// allocation.
 #[derive(Clone, Debug)]
@@ -258,21 +274,33 @@ pub struct CodeBuffer {
     emitter: Emitter,
     next_label: u32,
     labels: LabelTable,
-    beam_labels: HashSet<Label>,
-    managed_veneer_anchors: HashSet<Label>,
-    veneers: HashMap<Label, Vec<PendingVeneer>>,
+    /// `LABEL_BEAM` / `LABEL_ANCHOR` per label id: label ids are dense, so a byte per label does
+    /// what asmjit's label entry does, without hashing on every branch.
+    label_flags: Vec<u8>,
+    veneers: LabelMap<Vec<PendingVeneer>>,
     pending_veneers: BinaryHeap<Reverse<PendingVeneer>>,
-    /// Unresolved branches in emission order; a resolved one stays until the next flush as a
-    /// tombstone so the indices of `waiting` hold.
+    /// Branches in emission order; a resolved one stays as a tombstone so the indices of
+    /// `waiting` and `pending_branches` hold, until no branch is unresolved.
     fixups: Vec<Fixup>,
+    /// The number of unresolved entries of `fixups`.
+    unresolved: usize,
+    /// `(site + reach, fixup index)` of the pending control branches to a plain label, ordered by
+    /// deadline like erts' `_pending_veneers` (`latestOffset`): a flush looks at the top.
+    pending_branches: BinaryHeap<Reverse<(usize, u32)>>,
     /// The newest unresolved branch to each label; the older ones follow through `Fixup::next`.
     waiting: Vec<u32>,
-    literals: Vec<Literal>,
+    /// The pending constants in the order of their first load, which is the order of their
+    /// deadlines (loads are emitted at growing offsets): a flush pops from the front, as it
+    /// pops erts' `_pending_constants`.
+    literals: VecDeque<Literal>,
+    /// The number of constants popped from the front of `literals`: `pending_literals` holds
+    /// absolute indices.
+    literals_base: usize,
     /// Pending payloads patched after code allocation, kept separate from constants just like
     /// BeamModuleAssembler keeps embedded labels separate from constants.
     literal_relocations_pending: Vec<Literal>,
     literal_relocations: Vec<Option<usize>>,
-    /// Index into `literals` of the pending literal with a value.
+    /// Absolute index (`literals_base` + position) of the pending literal with a value.
     pending_literals: HashMap<u64, usize, BuildHasherDefault<LabelHasher>>,
     /// The offset of the last pool entry emitted for a value: the entries only move forward, so
     /// when it is out of reach of a load, so are the older ones.
@@ -280,10 +308,6 @@ pub struct CodeBuffer {
     last_unreachable_offset: usize,
     last_check: usize,
     binds: u64,
-    /// Lower bound of `site + reach` over the pending control branches without a veneer.
-    min_stub_deadline: Option<usize>,
-    /// Lower bound of the sites of the pending literal loads.
-    min_literal_site: Option<usize>,
     /// The fixups a flush turns into veneers, kept between flushes.
     due_fixups: Vec<usize>,
 }
@@ -307,6 +331,7 @@ impl CodeBuffer {
         let label = Label(self.next_label);
         self.next_label = self.next_label.checked_add(1).expect("label id exhausted");
         self.labels.offsets.push(UNBOUND);
+        self.label_flags.push(0);
         self.waiting.push(NO_FIXUP);
         label
     }
@@ -317,7 +342,7 @@ impl CodeBuffer {
 
     /// Routes branches to a BEAM or fragment dispatch label through veneer resolution.
     pub fn mark_beam_label(&mut self, label: Label) {
-        self.beam_labels.insert(label);
+        self.label_flags[label.0 as usize] |= LABEL_BEAM;
     }
 
     /// Returns a BEAM label directly when it is near, or a queued anchor within `reach`.
@@ -349,7 +374,7 @@ impl CodeBuffer {
             anchor: self.new_label(),
             target,
         };
-        self.managed_veneer_anchors.insert(veneer.anchor);
+        self.label_flags[veneer.anchor.0 as usize] |= LABEL_ANCHOR;
         self.veneers.entry(target).or_default().push(veneer);
         self.pending_veneers.push(Reverse(veneer));
         veneer.anchor
@@ -392,9 +417,15 @@ impl CodeBuffer {
         while next != NO_FIXUP {
             let fixup = &mut self.fixups[next as usize];
             fixup.resolved = true;
+            self.unresolved -= 1;
             let (site, kind, veneer) = (fixup.site, fixup.kind, fixup.veneer);
             next = fixup.next;
             self.patch(site, kind, veneer.unwrap_or(offset))?;
+        }
+        if self.unresolved == 0 {
+            // Every `waiting` list is empty: the tombstones and their deadlines are dead.
+            self.fixups.clear();
+            self.pending_branches.clear();
         }
         Ok(())
     }
@@ -402,7 +433,7 @@ impl CodeBuffer {
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:650-722
     // (resolve_beam_label / resolve_label), OTP-29.1.1.
     fn emit_branch(&mut self, label: Label, kind: BranchKind) -> Result<(), BufferError> {
-        let label = if kind.is_control() && self.beam_labels.contains(&label) {
+        let label = if kind.is_control() && self.label_flags[label.0 as usize] & LABEL_BEAM != 0 {
             let reach = match kind {
                 BranchKind::Tbz(..) | BranchKind::Tbnz(..) => BranchReach::Disp32K,
                 BranchKind::Cond(..) | BranchKind::Cbz(..) | BranchKind::Cbnz(..) => {
@@ -453,11 +484,12 @@ impl CodeBuffer {
                 &mut self.waiting[label.0 as usize],
                 self.fixups.len() as u32,
             );
-            if kind.is_control() && !self.managed_veneer_anchors.contains(&label) {
+            if kind.is_control() && self.label_flags[label.0 as usize] & LABEL_ANCHOR == 0 {
                 let deadline = site.saturating_add(kind.reach() as usize);
-                self.min_stub_deadline =
-                    Some(self.min_stub_deadline.map_or(deadline, |m| m.min(deadline)));
+                self.pending_branches
+                    .push(Reverse((deadline, self.fixups.len() as u32)));
             }
+            self.unresolved += 1;
             self.fixups.push(Fixup {
                 site,
                 label,
@@ -524,12 +556,14 @@ impl CodeBuffer {
             self.patch(site, BranchKind::Literal(reg), offset)?;
             return Ok(());
         }
-        self.min_literal_site = Some(self.min_literal_site.map_or(site, |m| m.min(site)));
         if let Some(&index) = self.pending_literals.get(&value) {
-            self.literals[index].more.push((site, reg));
+            self.literals[index - self.literals_base]
+                .more
+                .push((site, reg));
         } else {
-            self.pending_literals.insert(value, self.literals.len());
-            self.literals.push(Literal {
+            self.pending_literals
+                .insert(value, self.literals_base + self.literals.len());
+            self.literals.push_back(Literal {
                 first: (site, reg),
                 more: Vec::new(),
                 value,
@@ -546,7 +580,6 @@ impl CodeBuffer {
         self.emitter.ldr_literal(reg, 0)?;
         let id = self.literal_relocations.len();
         self.literal_relocations.push(None);
-        self.min_literal_site = Some(self.min_literal_site.map_or(site, |m| m.min(site)));
         self.literal_relocations_pending.push(Literal {
             first: (site, reg),
             more: Vec::new(),
@@ -633,16 +666,7 @@ impl CodeBuffer {
             self.emitter.embed_uint64(literal.value);
             self.literal_relocations[literal.relocation.expect("relocated literal")] = Some(offset);
         }
-        self.recompute_stub_bounds();
         Ok(())
-    }
-
-    /// Reindexes the pending-constant lookup after emitted constants leave the pool.
-    fn rebuild_pending_literals(&mut self) {
-        self.pending_literals.clear();
-        for (index, literal) in self.literals.iter().enumerate() {
-            self.pending_literals.insert(literal.value, index);
-        }
     }
 
     /// Flushes veneers and constants whose remaining reach is within `range` bytes.
@@ -652,61 +676,41 @@ impl CodeBuffer {
         // Nothing is due while even the earliest deadline is out of reach (erts keeps the stubs
         // ordered by deadline and looks at the first one).
         let stub_due = self
-            .min_stub_deadline
-            .is_some_and(|deadline| deadline.saturating_sub(range) <= now);
+            .pending_branches
+            .peek()
+            .is_some_and(|Reverse((deadline, _))| deadline.saturating_sub(range) <= now);
         let effective_offset = now.saturating_add(range);
         let veneer_due = self
             .pending_veneers
             .peek()
             .is_some_and(|veneer| veneer.0.latest_offset <= effective_offset);
-        let literal_due = self.min_literal_site.is_some_and(|site| {
-            site.saturating_add((LITERAL_RANGE - 4) as usize)
-                .saturating_sub(range)
-                <= now
-        });
+        let literal_due = self
+            .literals
+            .front()
+            .is_some_and(|l| literal_is_due(l, range, now));
         let labels_pending = !self.literal_relocations_pending.is_empty();
         if !stub_due && !veneer_due && !literal_due && !labels_pending {
             return Ok(());
         }
-        // Drop the resolved branches and renumber the waiting lists.
-        if self.fixups.iter().any(|fixup| fixup.resolved) {
-            for fixup in &self.fixups {
-                self.waiting[fixup.label.0 as usize] = NO_FIXUP;
-            }
-            self.fixups.retain(|fixup| !fixup.resolved);
-            for (index, fixup) in self.fixups.iter_mut().enumerate() {
-                fixup.next =
-                    std::mem::replace(&mut self.waiting[fixup.label.0 as usize], index as u32);
-            }
-        }
         let mut due_fixups = std::mem::take(&mut self.due_fixups);
         due_fixups.clear();
-        due_fixups.extend(self.fixups.iter().enumerate().filter_map(|(i, f)| {
-            let deadline = f
-                .site
-                .saturating_add(f.kind.reach() as usize)
-                .saturating_sub(range);
-            (f.kind.is_control()
-                && !self.managed_veneer_anchors.contains(&f.label)
-                && f.veneer.is_none()
-                && deadline <= now)
-                .then_some(i)
-        }));
-        let due_literals = self.literals.iter().any(|l| {
-            l.relocation.is_none()
-                && l.sites().any(|(site, _)| {
-                    site.saturating_add((LITERAL_RANGE - 4) as usize)
-                        .saturating_sub(range)
-                        <= now
-                })
-        });
-        if due_fixups.is_empty() && !veneer_due && !due_literals && !labels_pending {
+        while let Some(&Reverse((deadline, index))) = self.pending_branches.peek() {
+            if deadline.saturating_sub(range) > now {
+                break;
+            }
+            self.pending_branches.pop();
+            let fixup = &self.fixups[index as usize];
+            if !fixup.resolved && fixup.veneer.is_none() {
+                due_fixups.push(index as usize);
+            }
+        }
+        // The veneers follow the order of the branches.
+        due_fixups.sort_unstable();
+        if due_fixups.is_empty() && !veneer_due && !literal_due && !labels_pending {
             self.due_fixups = due_fixups;
-            self.recompute_stub_bounds();
             return Ok(());
         }
 
-        let jump_site = self.offset();
         let after = self.new_label();
         if !self.is_unreachable() {
             self.emit_branch(after, BranchKind::B)?;
@@ -742,57 +746,24 @@ impl CodeBuffer {
             self.emit_veneer(label)?;
         }
         self.due_fixups = due_fixups;
-        let due: Vec<Literal> = self
+        while self
             .literals
-            .extract_if(.., |item| {
-                item.relocation.is_none()
-                    && item.sites().any(|(site, _)| {
-                        site.saturating_add((LITERAL_RANGE - 4) as usize)
-                            .saturating_sub(range)
-                            <= now
-                    })
-            })
-            .collect();
-        self.rebuild_pending_literals();
-        for literal in due {
+            .front()
+            .is_some_and(|literal| literal_is_due(literal, range, now))
+        {
+            let literal = self.literals.pop_front().expect("peeked literal");
+            self.literals_base += 1;
+            self.pending_literals.remove(&literal.value);
             self.align8();
             let offset = self.offset();
             for (site, reg) in literal.sites() {
                 self.patch(site, BranchKind::Literal(reg), offset)?;
             }
             self.emitter.embed_uint64(literal.value);
-            if let Some(id) = literal.relocation {
-                self.literal_relocations[id] = Some(offset);
-            } else {
-                self.literal_sites.insert(literal.value, offset);
-            }
+            self.literal_sites.insert(literal.value, offset);
         }
-        self.recompute_stub_bounds();
         self.bind(after)?;
-        let _ = jump_site;
         Ok(())
-    }
-
-    /// Recomputes the lower bounds the early exit of [`flush_pending_stubs`](Self::flush_pending_stubs)
-    /// relies on from the pending branches and literals.
-    fn recompute_stub_bounds(&mut self) {
-        self.min_stub_deadline = self
-            .fixups
-            .iter()
-            .filter(|f| {
-                f.kind.is_control()
-                    && !self.managed_veneer_anchors.contains(&f.label)
-                    && f.veneer.is_none()
-                    && !f.resolved
-            })
-            .map(|f| f.site.saturating_add(f.kind.reach() as usize))
-            .min();
-        self.min_literal_site = self
-            .literals
-            .iter()
-            .chain(&self.literal_relocations_pending)
-            .flat_map(|l| l.sites().map(|(site, _)| site))
-            .min();
     }
 
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:903, OTP-29.1.1.
@@ -918,13 +889,15 @@ impl Default for CodeBuffer {
             emitter: Emitter::with_capacity(CODE_BUFFER_INITIAL_BYTES / 4),
             next_label: 0,
             labels: LabelTable::default(),
-            beam_labels: HashSet::new(),
-            managed_veneer_anchors: HashSet::new(),
+            label_flags: Vec::new(),
             veneers: HashMap::default(),
             pending_veneers: BinaryHeap::new(),
             fixups: Vec::new(),
+            unresolved: 0,
+            pending_branches: BinaryHeap::new(),
             waiting: Vec::new(),
-            literals: Vec::new(),
+            literals: VecDeque::new(),
+            literals_base: 0,
             literal_relocations_pending: Vec::new(),
             literal_relocations: Vec::new(),
             pending_literals: HashMap::default(),
@@ -932,8 +905,6 @@ impl Default for CodeBuffer {
             last_unreachable_offset: 0,
             last_check: 0,
             binds: 0,
-            min_stub_deadline: None,
-            min_literal_site: None,
             due_fixups: Vec::new(),
         }
     }

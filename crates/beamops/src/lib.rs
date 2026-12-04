@@ -118,10 +118,19 @@ pub fn opc_generics(jit: &str) -> Option<&'static [(&'static str, u16)]> {
     }
 }
 
-/// Returns details for one specific operation in OTP's generated `opc[]` table.
+/// `opc[specific]` of OTP's generated table: the operation's print name and operand signature,
+/// by direct index as `beam_load_emit_op` reads `opc[tmp_op->op].sign`.
+pub fn specific_op(specific: u16) -> Option<(&'static str, &'static str)> {
+    let op = erts_tables::OPC.get(usize::from(specific))?;
+    Some((op.name, op.sign))
+}
+
+/// Returns details for one specific operation in OTP's generated `opc[]` table, with the
+/// generic operation it belongs to (a scan of `gen_opc[]`, for tools; the loader indexes
+/// `opc[]` with `specific_op`).
 pub fn specific_op_info(specific: u16) -> Option<SpecificOpInfo> {
+    let (name, sign) = specific_op(specific)?;
     let specific = usize::from(specific);
-    let op = erts_tables::OPC.get(specific)?;
     let (generic_op, generic) = erts_tables::GEN_OPC
         .iter()
         .enumerate()
@@ -133,8 +142,8 @@ pub fn specific_op_info(specific: u16) -> Option<SpecificOpInfo> {
     Some(SpecificOpInfo {
         generic_op: u16::try_from(generic_op).ok()?,
         generic_name: generic.name,
-        name: op.name,
-        sign: op.sign,
+        name,
+        sign,
     })
 }
 

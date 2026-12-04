@@ -1690,6 +1690,28 @@ pub union ProcessU {
     pub terminate: *mut (),
 }
 
+/// `ErtsPTabElementCommon.u.alive`, used up to process-table deletion.
+// Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon), OTP-29.1.1.
+#[repr(C)]
+pub struct ErtsPTabAlive {
+    /// Creation interval. The same word becomes `u.release.later` at exit.
+    pub started_interval: AtomicU64,
+    /// `RegProc *reg`, written with MAIN and the registry lock held.
+    pub reg: *mut (),
+    /// Links and monitors are detached before the release operation is scheduled.
+    pub links_and_monitors: [std::mem::MaybeUninit<usize>; 3],
+}
+
+/// `ErtsPTabElementCommon.u`: the live fields and the thread-progress release node.
+// Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon), OTP-29.1.1.
+#[repr(C)]
+pub union ErtsPTabData {
+    /// Field storage while the process is in the table.
+    pub alive: std::mem::ManuallyDrop<ErtsPTabAlive>,
+    /// The release operation, initialized by `enqueue_later_op` at exit.
+    pub release: [std::mem::MaybeUninit<usize>; 4],
+}
+
 /// The erts `struct process` prefix native code addresses through `c_p`.
 ///
 /// Layout is erts 29.1.1 x86_64 / AArch64 `struct process` (`erl_process.h`) with
@@ -1711,18 +1733,16 @@ pub struct NativeAbi {
     /// `p->common.timer`: the receive timer, NONE or TIMEDOUT.
     // Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon.timer), OTP-29.1.1.
     pub timer: AtomicU64,
-    /// `p->common.u.alive.started_interval`: the process table interval at creation, written
-    /// before the process is published and never again.
-    // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_new_element), OTP-29.1.1.
-    pub started_interval: u64,
-    /// `p->common.u.alive.reg`, `links`, `lt_monitors` and `monitors`.
-    pub _pad_32_64: [u8; 32],
+    /// `p->common.u`: live process-table data overlaid with the release operation.
+    pub ptab_data: UnsafeCell<ErtsPTabData>,
     /// `p->common.tracee.all_trace_flags`: the summary of the trace flags over every session,
     /// written under the TRACE lock and read by any thread without a lock.
     // Port of erts/emulator/beam/erl_ptab.h (ErtsTracee.all_trace_flags), OTP-29.1.1.
     pub all_trace_flags: AtomicU32,
-    /// `p->common.tracee.first_ref`.
-    pub _pad_68_80: [u8; 12],
+    /// Alignment of `p->common.tracee.first_ref`.
+    pub _pad_68_72: [u8; 4],
+    /// `p->common.tracee.first_ref`: the head of the tracer references.
+    pub first_ref: UnsafeCell<*mut ()>,
     /// Current young heap allocation pointer.
     pub htop: *mut u64,
     /// Erlang stack pointer, growing toward lower addresses.
@@ -1801,7 +1821,7 @@ pub struct NativeAbi {
     /// Current function metadata pointer.
     pub current: *const core::ffi::c_void,
     /// `parent`.
-    pub _pad_472_480: [u8; 8],
+    pub parent: Term,
     /// `p->static_flags`, set before publication by `erl_create_process`.
     pub static_flags: u32,
     /// Generational collections since the most recent full sweep.
@@ -1835,15 +1855,23 @@ pub struct NativeAbi {
     pub _pad_576_584: [u8; 8],
     /// `p->bin_vheap_sz`: young virtual binary heap block size.
     pub bin_vheap_sz: u64,
-    /// `bin_old_vheap_sz`, `bin_old_vheap`, `sys_task_qs`, `dirty_sys_tasks`.
-    pub _pad_592_624: [u8; 32],
+    /// `bin_old_vheap_sz` and `bin_old_vheap`.
+    pub _pad_592_608: [u8; 16],
+    /// `p->sys_task_qs`: nullable queue-set pointer under STATUS.
+    pub sys_task_qs: UnsafeCell<*mut ()>,
+    /// `p->dirty_sys_tasks`: nullable task-list head under MAIN.
+    pub dirty_sys_tasks: *mut (),
     /// `p->state`: `ERTS_PSFLG_*` bits. Generated code loads this word from `c_p`.
     pub state: AtomicU32,
     /// `p->xstate`: `ERTS_PXSFLG_*` bits for dirty queues, signals, and code permissions.
     // Port of erts/emulator/beam/erl_process.h (Process.xstate), OTP-29.1.1.
     pub xstate: AtomicU32,
-    /// `sig_inq_*`, `lock`, and `scheduler_data`.
-    pub _pad_632_752: [u8; 120],
+    /// Storage for `sig_inq_contention_counter`, `sig_inq`, `sig_inq_buffers`,
+    /// `trace_msg_q` and `lock`. The VM initializes their message-specific types
+    /// in place before publishing the process.
+    pub sig_inq_and_lock: UnsafeCell<std::mem::MaybeUninit<[usize; 14]>>,
+    /// `scheduler_data`.
+    pub _pad_744_752: [u8; 8],
     /// `p->run_queue`: aligned run queue pointer with the bound flag in bit zero.
     pub run_queue: std::sync::atomic::AtomicPtr<()>,
     /// `paused_bif_timers`.
@@ -1887,10 +1915,16 @@ impl Default for NativeAbi {
             self_pid: 0,
             refc: std::sync::atomic::AtomicUsize::new(0),
             timer: AtomicU64::new(0),
-            started_interval: 0,
-            _pad_32_64: [0; 32],
+            ptab_data: UnsafeCell::new(ErtsPTabData {
+                alive: std::mem::ManuallyDrop::new(ErtsPTabAlive {
+                    started_interval: AtomicU64::new(0),
+                    reg: std::ptr::null_mut(),
+                    links_and_monitors: [std::mem::MaybeUninit::uninit(); 3],
+                }),
+            }),
             all_trace_flags: AtomicU32::new(0),
-            _pad_68_80: [0; 12],
+            _pad_68_72: [0; 4],
+            first_ref: UnsafeCell::new(std::ptr::null_mut()),
             htop: std::ptr::null_mut(),
             stop: std::ptr::null_mut(),
             frame_pointer: std::ptr::null_mut(),
@@ -1932,7 +1966,7 @@ impl Default for NativeAbi {
                 },
             }),
             current: std::ptr::null(),
-            _pad_472_480: [0; 8],
+            parent: Term::atom(crate::atoms::UNDEFINED),
             static_flags: 0,
             gen_gcs: 0,
             max_gen_gcs: u16::MAX,
@@ -1948,11 +1982,14 @@ impl Default for NativeAbi {
             mbuf_sz: 0,
             _pad_576_584: [0; 8],
             bin_vheap_sz: 46_422,
-            _pad_592_624: [0; 32],
+            _pad_592_608: [0; 16],
+            sys_task_qs: UnsafeCell::new(std::ptr::null_mut()),
+            dirty_sys_tasks: std::ptr::null_mut(),
             state: AtomicU32::new(0),
             // Port of erts/emulator/beam/erl_process.c (erts_init_empty_process), OTP-29.1.1.
             xstate: AtomicU32::new(0),
-            _pad_632_752: [0; 120],
+            sig_inq_and_lock: UnsafeCell::new(std::mem::MaybeUninit::uninit()),
+            _pad_744_752: [0; 8],
             run_queue: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             _pad_760_768: [0; 8],
             _shared: std::marker::PhantomData,
@@ -1968,8 +2005,10 @@ const _: () = assert!(std::mem::offset_of!(NativeAbi, max_gen_gcs) == 486);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, self_pid) == 0);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, refc) == 8);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, timer) == 16);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, started_interval) == 24);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, ptab_data) == 24);
+const _: () = assert!(std::mem::offset_of!(ErtsPTabAlive, reg) == 8);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, all_trace_flags) == 64);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, first_ref) == 72);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, htop) == 80);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, stop) == 88);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, frame_pointer) == 96);
@@ -2024,8 +2063,10 @@ const _: () = assert!(std::mem::offset_of!(NativeAbi, seq_trace_clock) == 416);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, seq_trace_lastcnt) == 424);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, seq_trace_token) == 432);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, next) == 296);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, sys_task_qs) == 608);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, state) == 624);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, xstate) == 628);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, sig_inq_and_lock) == 632);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, run_queue) == 752);
 const _: () = assert!(pflags::F_DISABLE_GC == 0x800 && pflags::F_FORCE_GC == 0x400);
 const _: () = assert!(pflags::F_DELAY_GC == 0x2000 && pflags::F_TRAP_EXIT == 0x40_0000);
@@ -2041,10 +2082,6 @@ pub struct ProcessHeap {
     /// run; [`NO_ALLOC_IX`] otherwise, when allocations read it from thread-local storage.
     pub(crate) alloc_ix: u16,
     pub(crate) bin_vheap: u64,
-    /// Words at the top of the stack that erts does not have while a BIF body runs: the native
-    /// continuation the executor pushed before it ran a native BIF. HAlloc and the post-BIF
-    /// collection test see `E` above them.
-    pub(crate) bif_hidden_words: usize,
 }
 
 /// `ERTS_INVALID_HFRAG_PTR` (erl_gc.h) as the address the marks hold.
@@ -2337,7 +2374,6 @@ impl ProcessHeap {
             },
             alloc_ix: NO_ALLOC_IX,
             bin_vheap: 0,
-            bif_hidden_words: 0,
             // erl_process.c:12563/12569 (`p->min_vheap_size`, the spawn option or
             // BIN_VH_MIN_SIZE, normalized when parsed) and :12607 (`p->bin_old_vheap_sz`).
             owners: LazyOwners(HeapOwners {
@@ -2357,7 +2393,6 @@ impl ProcessHeap {
             abi: NativeAbi::default(),
             alloc_ix: NO_ALLOC_IX,
             bin_vheap: 0,
-            bif_hidden_words: 0,
             owners: LazyOwners::default(),
         }
     }
@@ -2550,22 +2585,6 @@ impl ProcessHeap {
     // `(STop) - (HTop)`), OTP-29.1.1.
     pub fn bif_free_words(&self) -> usize {
         (self.abi.stop as usize).wrapping_sub(self.abi.htop as usize) >> 3
-    }
-    /// Run a native BIF body as erts runs it: the `words` the executor already pushed for the
-    /// caller's return are not part of the stack the body allocates against. Pass 0 to end it.
-    ///
-    /// Port of erts/emulator/beam/jit/arm/instr_bif.cpp (call_light_bif_shared calls the
-    /// BIF with E at the caller's frame; only `context_switch_simplified` pushes the return
-    /// address), OTP-29.1.1. erts has no side counter: `c_p->stop` is E, so hiding the extra
-    /// CP moves `stop` up by that many words for the duration of the BIF.
-    pub fn set_bif_hidden_words(&mut self, words: usize) {
-        let old = self.bif_hidden_words;
-        if words == old {
-            return;
-        }
-        let delta = (words as isize - old as isize) * 8;
-        self.abi.stop = (self.abi.stop as usize).wrapping_add_signed(delta) as *mut u64;
-        self.bif_hidden_words = words;
     }
     /// `HeapWordsLeft(p)` of a process that owns a heap.
     // Port of erts/emulator/beam/erl_vm.h (HeapWordsLeft), OTP-29.1.1.
@@ -4568,14 +4587,22 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         Ok(tail)
     }
     /// Build a list of the byte values of `bytes` with one reservation of `2 * n` words.
-    // Port of erts/emulator/beam/utils.c (buf_to_intlist), OTP-29.1.1.
     pub fn bytes_to_list(&mut self, bytes: &[u8]) -> Result<Term, TermError> {
+        self.bytes_to_list_with_tail(bytes, Term::NIL)
+    }
+
+    /// Prepend the byte values of `bytes` to `tail` in one heap reservation.
+    // Port of erts/emulator/beam/utils.c:3040 (buf_to_intlist), OTP-29.1.1.
+    pub fn bytes_to_list_with_tail(
+        &mut self,
+        bytes: &[u8],
+        mut tail: Term,
+    ) -> Result<Term, TermError> {
         if bytes.is_empty() {
-            return Ok(Term::NIL);
+            return Ok(tail);
         }
         let words = bytes.len().checked_mul(2).ok_or(TermError::SystemLimit)?;
         let mut hp = self.words(words);
-        let mut tail = Term::NIL;
         for &byte in bytes.iter().rev() {
             store(hp, Term::make_small(i64::from(byte)).bits());
             store(hp.wrapping_add(1), tail.bits());

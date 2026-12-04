@@ -2,6 +2,7 @@
 
 use arinsal_a64::enc::Gpr;
 
+use super::beam_asm::{SUPER_TMP, TMP1};
 use crate::module::{ArgVal, BeamModuleAssembler, ModuleError};
 use crate::rt::{addr, apply, fixed_apply};
 use crate::{Update, emit_enter_runtime, emit_leave_runtime};
@@ -183,8 +184,8 @@ impl BeamModuleAssembler {
     // emit_setup_dispatchable_call), OTP-29.1.1.
     fn emit_dispatch_call(&mut self) -> Result<(), ModuleError> {
         self.code.emit(|e| {
-            e.ldr_regoff(Gpr::x(14), Gpr::x(0), ACTIVE_CODE_IX, 3)?;
-            e.blr(Gpr::x(14))
+            e.ldr_regoff(TMP1, Gpr::x(0), ACTIVE_CODE_IX, 3)?;
+            e.blr(TMP1)
         })?;
         Ok(())
     }
@@ -194,10 +195,11 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_call.cpp:256-262 and beam_asm.hpp:315-318
     // (branch), OTP-29.1.1.
     fn emit_dispatch_branch(&mut self) -> Result<(), ModuleError> {
-        self.code
-            .emit(|e| e.ldr_regoff(Gpr::x(14), Gpr::x(0), ACTIVE_CODE_IX, 3))?;
         self.emit_leave_frame()?;
-        self.code.emit(|e| e.br(Gpr::x(14)))?;
+        self.code.emit(|e| {
+            e.ldr_regoff(SUPER_TMP, Gpr::x(0), ACTIVE_CODE_IX, 3)?;
+            e.br(SUPER_TMP)
+        })?;
         Ok(())
     }
 }

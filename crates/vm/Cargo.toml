@@ -22,7 +22,6 @@ arinsal_erts_process = { path = "../erts_process" }
 arinsal_spec.workspace = true
 arinsal_beam.workspace = true
 arinsal_etf.workspace = true
-arinsal_ets.workspace = true
 flate2.workspace = true
 num-traits.workspace = true
 arinsal_zlib_sys.workspace = true
@@ -50,7 +49,7 @@ arinsal_a64 = { path = "../a64" }
 arinsal_beamjit = { path = "../beamjit" }
 arinsal_thr_progress.workspace = true
 arinsal_packet.workspace = true
-smallvec = { version = "1.15.1", features = ["union"] }
+smallvec = { version = "1.15.1", features = ["union", "const_generics"] }
 arinsal_difftest = { workspace = true, optional = true }
 libc = "0.2"
 rustix = { version = "1.1.5", features = ["event", "fs", "net", "pipe", "process", "stdio", "termios", "thread", "time"] }

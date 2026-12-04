@@ -1,6 +1,7 @@
 //! Map construction, lookup, update, and boolean emitters.
+//! Port of erts/emulator/beam/jit/arm/instr_map.cpp and instr_guard_bifs.cpp, OTP-29.1.1.
 
-use super::beam_asm::NUM_REGISTER_BACKED_XREGS;
+use super::beam_asm::{NUM_REGISTER_BACKED_XREGS, SUPER_TMP};
 use crate::beam_asm_global::{BeamGlobalAssembler, GlobalLabels, fail};
 use arinsal_a64::{
     buf::{BufferError, CodeBuffer, Label},
@@ -842,8 +843,8 @@ impl BeamModuleAssembler {
                 .map_err(ModuleError::from);
         }
         self.code
-            .emit(|e| e.ldr_regoff(Gpr::x(14), values, index, 3))?;
-        self.store_map_result(dst, Gpr::x(14))
+            .emit(|e| e.ldr_regoff(SUPER_TMP, values, index, 3))?;
+        self.store_map_result(dst, SUPER_TMP)
     }
 
     pub(crate) fn store_map_result(&mut self, dst: ArgVal, src: Gpr) -> Result<(), ModuleError> {

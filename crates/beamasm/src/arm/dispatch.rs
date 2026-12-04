@@ -11,7 +11,8 @@ use arinsal_a64::{
     exec::ExecError,
 };
 
-use crate::beam_asm_global::{BeamGlobalAssembler, GlobalLabels, fail};
+use super::beam_asm::SUPER_TMP;
+use crate::beam_asm_global::{BeamGlobalAssembler, GlobalLabels, fail, runtime_call};
 use crate::common::beam_asm_h::{BREAKPOINT_FLAG_OFFSET, ERTS_ASM_BP_FLAG_BP_NIF_CALL_NIF_EARLY};
 use crate::common::process;
 use crate::rt::{self, addr};
@@ -323,10 +324,9 @@ fn emit_is_eq_exact_list_shared(code: &mut CodeBuffer) -> Result<(), BufferError
 // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:698-711 (emit_is_unequal_based_on_tags),
 // OTP-29.1.1. Z is set when the tags alone prove the terms differ.
 fn emit_is_unequal_based_on_tags(code: &mut CodeBuffer) -> Result<(), BufferError> {
-    let super_tmp = Gpr::x(14);
     code.emit(|e| {
         e.orr_reg(
-            super_tmp,
+            SUPER_TMP,
             ARG1,
             Shifted {
                 reg: ARG2,
@@ -334,8 +334,8 @@ fn emit_is_unequal_based_on_tags(code: &mut CodeBuffer) -> Result<(), BufferErro
                 amount: 0,
             },
         )?;
-        e.and_imm(super_tmp, super_tmp, TAG_PRIMARY_IMMED1)?;
-        e.cmp_imm(super_tmp, TAG_PRIMARY_IMMED1 as u16, false)
+        e.and_imm(SUPER_TMP, SUPER_TMP, TAG_PRIMARY_IMMED1)?;
+        e.cmp_imm(SUPER_TMP, TAG_PRIMARY_IMMED1 as u16, false)
     })
 }
 
@@ -669,8 +669,8 @@ fn emit_export_fragment(
     code.cbz(Gpr::x(0), raise_exception)?;
     // emit_setup_dispatchable_call(ARG1).
     code.emit(|encoder| {
-        encoder.ldr_regoff(Gpr::x(14), Gpr::x(0), Gpr::x(24), 3)?;
-        encoder.br(Gpr::x(14))
+        encoder.ldr_regoff(SUPER_TMP, Gpr::x(0), Gpr::x(24), 3)?;
+        encoder.br(SUPER_TMP)
     })?;
     code.bind(not_error_handler)?;
     // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:183-199 (emit_export_trampoline,
@@ -801,8 +801,8 @@ fn emit_dispatch_active_code_index(code: &mut CodeBuffer) -> Result<(), BufferEr
             std::ptr::from_ref(&crate::rt::the_active_code_index) as u64,
         )?;
         encoder.ldr_uoff(Gpr::w(8), Gpr::x(8), 0)?;
-        encoder.ldr_regoff(Gpr::x(14), Gpr::x(0), Gpr::x(8), 3)?;
-        encoder.br(Gpr::x(14))
+        encoder.ldr_regoff(SUPER_TMP, Gpr::x(0), Gpr::x(8), 3)?;
+        encoder.br(SUPER_TMP)
     })
 }
 
@@ -951,8 +951,8 @@ fn emit_call_light_bif_shared(
     code.bind(trace)?;
     code.emit(|encoder| {
         encoder.mov_reg(Gpr::x(0), Gpr::x(3))?;
-        encoder.ldr_regoff(Gpr::x(14), Gpr::x(0), Gpr::x(24), 3)?;
-        encoder.br(Gpr::x(14))
+        encoder.ldr_regoff(SUPER_TMP, Gpr::x(0), Gpr::x(24), 3)?;
+        encoder.br(SUPER_TMP)
     })?;
     Ok(())
 }
@@ -1297,7 +1297,6 @@ fn emit_bif_nif_epilogue(code: &mut CodeBuffer, tail: &EpilogueTargets) -> Resul
     const PROCESS_I: u32 = process::I as u32;
     const PROCESS_FREASON: u32 = process::FREASON as u32;
     const PROCESS_FLAGS: u32 = process::FLAGS as u32;
-    const SUPER_TMP: Gpr = Gpr::x(17);
     // Another process may have loaded new code and notified this one through the call, so the
     // active code index is reloaded with the rest (`Update::eCodeIndex`).
     emit_leave_runtime(code, 6, RUNTIME_UPDATE.union(Update::CODE_INDEX))?;
@@ -1349,11 +1348,10 @@ fn emit_bif_nif_epilogue(code: &mut CodeBuffer, tail: &EpilogueTargets) -> Resul
     emit_enter_runtime(code, 6, Update::NONE)?;
     code.emit(|encoder| {
         encoder.mov_reg(Gpr::x(0), Gpr::x(21))?;
-        encoder.mov_const(
-            SUPER_TMP,
-            addr(rt::erts_printable_return_address as *const ()) as u64,
-        )?;
-        encoder.blr(SUPER_TMP)
+        runtime_call(
+            encoder,
+            addr(rt::erts_printable_return_address as *const ()),
+        )
     })?;
     emit_leave_runtime(code, 6, Update::NONE)?;
     code.emit(|encoder| {
@@ -1418,28 +1416,26 @@ fn emit_line_breakpoint_shared(
         encoder.ldr_uoff(Gpr::x(2), Gpr::x(19), live_slot)?;
         crate::arm::beam_asm::load_x_reg_array(encoder, Gpr::x(3))?;
         encoder.mov_reg(Gpr::x(4), Gpr::x(20))?;
-        encoder.mov_const(
-            Gpr::x(17),
-            addr(rt::erts_line_breakpoint_hit__prepare_call as *const ()) as u64,
-        )?;
-        encoder.blr(Gpr::x(17))
+        runtime_call(
+            encoder,
+            addr(rt::erts_line_breakpoint_hit__prepare_call as *const ()),
+        )
     })?;
     emit_leave_runtime(code, 6, RUNTIME_UPDATE)?;
     code.cbz(Gpr::x(0), no_handler)?;
     code.emit(|encoder| {
-        encoder.ldr_regoff(Gpr::x(14), Gpr::x(0), Gpr::x(24), 3)?;
-        encoder.blr(Gpr::x(14))
+        encoder.ldr_regoff(TMP1, Gpr::x(0), Gpr::x(24), 3)?;
+        encoder.blr(TMP1)
     })?;
     code.bind(cleanup)?;
     emit_enter_runtime(code, 6, RUNTIME_UPDATE)?;
     code.emit(|encoder| {
         crate::arm::beam_asm::load_x_reg_array(encoder, Gpr::x(0))?;
         encoder.mov_reg(Gpr::x(1), Gpr::x(20))?;
-        encoder.mov_const(
-            Gpr::x(17),
-            addr(rt::erts_line_breakpoint_hit__cleanup as *const ()) as u64,
-        )?;
-        encoder.blr(Gpr::x(17))
+        runtime_call(
+            encoder,
+            addr(rt::erts_line_breakpoint_hit__cleanup as *const ()),
+        )
     })?;
     emit_leave_runtime(code, 6, RUNTIME_UPDATE)?;
     code.emit(|encoder| {

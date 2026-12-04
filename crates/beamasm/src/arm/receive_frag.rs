@@ -12,7 +12,7 @@ use crate::{
     Update,
     arm::beam_asm::tmp_mem_ref,
     arm::rt::{self, addr},
-    beam_asm_global::{BeamGlobalAssembler, GlobalLabels, fail},
+    beam_asm_global::{BeamGlobalAssembler, GlobalLabels, fail, runtime_call},
     emit_enter_runtime, emit_leave_runtime,
 };
 
@@ -28,7 +28,6 @@ const ARG3: Gpr = Gpr::x(2);
 const ARG4: Gpr = Gpr::x(3);
 const TMP1: Gpr = Gpr::x(8);
 const TMP2: Gpr = Gpr::x(9);
-const SUPER_TMP: Gpr = Gpr::x(17);
 const PROCESS_I: u32 = crate::common::process::I as u32;
 const PROCESS_ARITY: u16 = crate::common::process::ARITY as u16;
 const PROCESS_CURRENT: u32 = core::mem::offset_of!(crate::ProcessHeader, current) as u32;
@@ -111,8 +110,7 @@ impl BeamGlobalAssembler {
             // `lea(ARG4, TMP_MEM2q); lea(ARG5, TMP_MEM3q)`
             e.add_imm(ARG4, SCHEDULER_REGS, MESSAGE_PTR as u16, false)?;
             e.add_imm(Gpr::x(4), SCHEDULER_REGS, GET_OUT as u16, false)?;
-            e.mov_const(SUPER_TMP, receive_helper as u64)?;
-            e.blr(SUPER_TMP)
+            runtime_call(e, receive_helper)
         })
         .map_err(fail)?;
         // The helper only inspects FCALLS; the consumed reductions come back in ARG1.
@@ -157,8 +155,7 @@ impl BeamGlobalAssembler {
         code.emit(|e| {
             e.mov_reg(ARG2, ARG1)?;
             e.mov_reg(ARG1, C_P)?;
-            e.mov_const(SUPER_TMP, decode_dist as u64)?;
-            e.blr(SUPER_TMP)
+            runtime_call(e, decode_dist)
         })
         .map_err(fail)?;
         emit_leave_runtime(code, 0, Update::NONE).map_err(fail)?;
@@ -182,8 +179,7 @@ impl BeamGlobalAssembler {
                 e.mov_reg(XREG2, ARG1)?;
                 e.mov_reg(ARG2, ARG1)?;
                 e.mov_reg(ARG1, C_P)?;
-                e.mov_const(SUPER_TMP, hook as u64)?;
-                e.blr(SUPER_TMP)
+                runtime_call(e, hook)
             })
             .map_err(fail)?;
             emit_leave_runtime(code, 0, Update::NONE).map_err(fail)?;

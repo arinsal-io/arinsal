@@ -625,7 +625,6 @@ struct VmModuleEnv {
     line_breakpoint_fragment: usize,
     /// `BIF_TRAP_EXPORT(BIF_send_2)`: the `erlang:send/2` export of the module's code.
     send_export: usize,
-    string_table_base: usize,
     functions: Vec<(String, u8)>,
     coverage: Option<arinsal_loader::Coverage>,
     executable_line_indices: Vec<usize>,
@@ -645,7 +644,6 @@ impl VmModuleEnv {
             breakpoint_fragment: fragments.breakpoint(),
             line_breakpoint_fragment: fragments.line_breakpoint(),
             send_export,
-            string_table_base: module.strings.as_ptr() as usize,
             functions: if module.awaits_native_functions() {
                 // A module without the interpreter form: its functions in code order, the
                 // indices of its function coverage slots (asm_load.c:757-769).
@@ -841,9 +839,6 @@ impl ModuleEnv for VmModuleEnv {
     fn bif_export_number(&self, module: u32, function: u32, arity: u32) -> Result<i32, String> {
         super::bif_export_number(module, function, arity)
     }
-    fn string_table_base(&self, _beam: &BeamFile) -> usize {
-        self.string_table_base
-    }
     fn catch_end_shared(&self) -> usize {
         global_assembler()
             .expect("global fragments are initialized")
@@ -915,6 +910,14 @@ pub(crate) fn compile(
             )));
             return None;
         }
+    }
+    // Port of erts/emulator/beam/jit/asm_load.c:1118-1122 (beam_load_finish_emit), OTP-29.1.1.
+    if let Err(error) = compiled.native.patch_strings() {
+        *failure = Some(arinsal_beamjit::CompileError::Assemble(format!(
+            "{}: string table: {error:?}",
+            beam.module
+        )));
+        return None;
     }
     let lambda_literals = state
         .lambda_literals()

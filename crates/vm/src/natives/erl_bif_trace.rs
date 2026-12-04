@@ -1660,16 +1660,14 @@ fn get_mfa_tuple(spec: Term) -> Option<ErtsCodeMfa> {
 fn compile_trace_pattern(
     pattern: Term,
     event: Option<bool>,
-) -> Result<arinsal_ets::match_spec::MatchProgram, VmError> {
+) -> Result<crate::db::match_spec::MatchProgram, VmError> {
     let compiled = match event {
-        Some(receive) => {
-            arinsal_ets::match_spec::MatchProgram::compile_trace_event(pattern, receive)
-        }
-        None => arinsal_ets::match_spec::MatchProgram::compile_trace(pattern),
+        Some(receive) => crate::db::match_spec::MatchProgram::compile_trace_event(pattern, receive),
+        None => crate::db::match_spec::MatchProgram::compile_trace(pattern),
     };
     match compiled {
         Ok(program) => Ok(program),
-        Err(arinsal_ets::EtsError::Term(arinsal_term::TermError::SystemLimit)) => {
+        Err(crate::db::EtsError::Term(arinsal_term::TermError::SystemLimit)) => {
             Err(VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
         }
         Err(_) => Err(badarg()),

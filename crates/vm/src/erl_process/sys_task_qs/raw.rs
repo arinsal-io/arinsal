@@ -335,6 +335,7 @@ impl Drop for TaskLists {
 /// first.
 // Port of erts/emulator/beam/erl_process.c (save_dirty_task, erts_execute_dirty_system_task,
 // cleanup_sys_tasks), OTP-29.1.1.
+#[repr(transparent)]
 pub struct DirtySysTasks(*mut ErtsProcSysTask);
 
 // SAFETY: the list owns its blocks; see [`SysTask`].
@@ -423,6 +424,7 @@ pub(crate) fn init_proc_sys_task_queues_alloc(schedulers: usize) {
 
 /// An `ErtsProcSysTaskQs *` from `proc_sys_task_queues_alloc`: `p->sys_task_qs` or the
 /// `ERTS_PSD_DELAYED_GC_TASK_QS` value. Dropping it is `proc_sys_task_queues_free`.
+#[repr(transparent)]
 pub struct SysTaskQsRef(NonNull<ErtsProcSysTaskQs>);
 
 // SAFETY: the block is owned exclusively, as its task lists; see [`SysTask`].

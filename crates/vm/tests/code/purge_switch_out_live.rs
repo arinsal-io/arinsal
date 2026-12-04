@@ -47,7 +47,6 @@ run_churn() ->
     Runner = spawn(fun() -> Self ! {done, rounds(30, ?TARGET)} end),
     Result = receive
                  {done, R} -> R
-             %% Under qemu: Arinsal 74.51s, OTP 95.45s for this workload.
              after 90000 ->
                  {timeout, process_info(Runner, current_stacktrace)}
              end,
@@ -127,7 +126,10 @@ fn many_purges_keep_purger_alive() {
         .map(u8::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    let source = DRIVER.replace("?TARGET", &format!("<<{body}>>"));
+    // The fixture's `after` limits only detect a lost message; under qemu the debug build and the
+    // emulated reference run the same 30 purge rounds 10-20x slower.
+    let source =
+        arinsal_difftest::scale_hang_limits(&DRIVER.replace("?TARGET", &format!("<<{body}>>")));
     let driver = reference
         .compile_named("sol_driver", &source, &[])
         .expect("compile driver");
@@ -154,7 +156,10 @@ fn killed_workers_answer_literal_copy_requests() {
         .map(u8::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    let source = DRIVER.replace("?TARGET", &format!("<<{body}>>"));
+    // The fixture's `after` limits only detect a lost message; under qemu the debug build and the
+    // emulated reference run the same 30 purge rounds 10-20x slower.
+    let source =
+        arinsal_difftest::scale_hang_limits(&DRIVER.replace("?TARGET", &format!("<<{body}>>")));
     let driver = reference
         .compile_named("sol_driver", &source, &[])
         .expect("compile driver");

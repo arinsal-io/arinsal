@@ -32,7 +32,6 @@ members = [
     "crates/vm",
     "crates/sched",
     "crates/thr_progress",
-    "crates/ets",
     "crates/pterm",
     "crates/erl_main",
     "crates/args",
@@ -73,7 +72,6 @@ arinsal_vm = { path = "crates/vm" }
 arinsal_sched = { path = "crates/sched" }
 arinsal_thr_progress = { path = "crates/thr_progress" }
 arinsal_args = { path = "crates/args" }
-arinsal_ets = { path = "crates/ets" }
 arinsal_pterm = { path = "crates/pterm" }
 
 num-bigint = "0.4"

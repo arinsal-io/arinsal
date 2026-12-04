@@ -2,6 +2,9 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod db_differential;
+mod db_match_spec_errors;
+mod db_matchspec_port;
 mod ets;
 mod ets_bifs;
 mod ets_continuation_reuse;

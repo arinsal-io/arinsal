@@ -39,10 +39,14 @@ fn concurrent_gen_udp_open_close_loops_finish() {
                 .expect("spawn arinsal")
         })
         .collect();
+    // The limit only detects a hung close(2); an emulated (qemu) debug build runs the loop
+    // `timeout_scale()` times slower than the native limit assumes. Release spends fewer
+    // instructions per open/close round than erts (59k vs 74k), so the loop itself is not the cause.
+    let deadline = DEADLINE * arinsal_difftest::timeout_scale() as u32;
     let started = Instant::now();
     let mut finished = vec![None; CHILDREN];
     while finished.iter().any(Option::is_none) {
-        if started.elapsed() > DEADLINE {
+        if started.elapsed() > deadline {
             // A child stuck in close(2) cannot be reaped: signal it and fail without waiting.
             let stuck: Vec<u32> = children
                 .iter_mut()
@@ -53,7 +57,7 @@ fn concurrent_gen_udp_open_close_loops_finish() {
                     child.id()
                 })
                 .collect();
-            panic!("arinsal children {stuck:?} did not exit within {DEADLINE:?}");
+            panic!("arinsal children {stuck:?} did not exit within {deadline:?}");
         }
         for (child, status) in children.iter_mut().zip(finished.iter_mut()) {
             if status.is_none() {

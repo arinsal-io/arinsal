@@ -3,7 +3,29 @@
 use super::ModuleNif;
 use arinsal_nif::{ErlNifEnv, NifError};
 use arinsal_term::Term;
+use arinsal_thr_progress::ThreadEvent;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+pub(super) fn install_on_halt_callback(lib: &Arc<ModuleNif>) {
+    // SAFETY: successful publication keeps the Arc allocation and its dynamic library
+    // alive until the last dynlib reference uninstalls the callback.
+    unsafe { lib.library.install_on_halt_callback() };
+}
+
+pub(super) fn uninstall_on_halt_callback(lib: &ModuleNif) {
+    // SAFETY: this is the last dynamic library reference of a published library;
+    // close_dynlib unlinks the callback once, before unloading.
+    unsafe { lib.library.uninstall_on_halt_callback() };
+}
+
+// Port of erts/emulator/beam/erl_nif.c:409-417 (handle_halting_unblocked_halt), OTP-29.1.1.
+pub(super) fn signal_halt_tse(slot: &AtomicPtr<ThreadEvent>) {
+    let event = slot.load(Ordering::Relaxed);
+    // SAFETY: WAITING and the preceding barrier synchronize with publication of the
+    // exit thread's TSE. The exit thread keeps it alive until the OS process exits.
+    unsafe { &*event }.signal();
+}
 
 /// Cache heap cursors for a callback on a MAIN-locked process.
 // Port of erts/emulator/beam/erl_nif.c:249-282 (erts_pre_nif), OTP-29.1.1.

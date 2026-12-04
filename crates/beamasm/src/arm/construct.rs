@@ -1,7 +1,9 @@
 //! Inline list, tuple, and heap allocation emitters.
+//! Port of erts/emulator/beam/jit/arm/instr_common.cpp, OTP-29.1.1.
 
 use arinsal_a64::enc::{Cond, Gpr, VecReg};
 
+use super::beam_asm::SUPER_TMP;
 use crate::{
     ProcessHeader,
     module::{ArgVal, BeamModuleAssembler, ModuleError},
@@ -26,7 +28,6 @@ const SCRATCH: [Gpr; 6] = [
     Gpr::x(12),
     Gpr::x(13),
 ];
-const SUPER_TMP: Gpr = Gpr::x(17);
 const NIL: u64 = 0x3b;
 const TAG_BOXED: u64 = 2;
 const RESERVED_WORDS: u32 = arinsal_term::S_RESERVED as u32;

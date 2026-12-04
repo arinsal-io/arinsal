@@ -264,7 +264,7 @@ impl Task for Process {
         c_p: &mut CP<'_>,
         kind: arinsal_sched::DirtyKind,
         esdp: &SchedulerData,
-    ) -> arinsal_sched::DirtyJob {
+    ) -> arinsal_sched::DirtyJob<Self> {
         super::executor_run::take_dirty_job(c_p, kind, esdp)
     }
 

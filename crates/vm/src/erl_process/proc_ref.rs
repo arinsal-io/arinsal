@@ -6,7 +6,7 @@
 //! erts_continue_exit_process schedules the table's reference for later release) and
 //! erl_process_lock.h (erts_proc_inc_refc and erts_proc_dec_refc on `common.refc`), OTP-29.1.1.
 
-use super::{Event, Incoming, Pid, ProcShared, Process, SignalMessage, Task};
+use super::{Pid, Process, SignalMessage, Task};
 use crate::ptab_slot::Progress;
 use arinsal_term::NativeAbi;
 use raw::ProcLockGuard;
@@ -216,18 +216,15 @@ impl ErasedProcPtr {
 /// domain is the runtime's, which outlives its processes. Copying it copies those pointers,
 /// the same way erts copies a `Process *`.
 pub struct SignalProbe<M: SignalMessage> {
-    input: NonNull<Incoming<Event<M>>>,
     /// The process prefix containing `p->common.timer`, `p->state` and `p->xstate`.
     native: *const NativeAbi,
     /// The thread progress domain the process's signal buffers are read through.
     progress: NonNull<Progress>,
-    /// The process struct itself, for the scheduling fields its own BIFs change
-    /// (`process_flag(priority | scheduler | message_queue_data, _)` on `c_p`).
-    shared: NonNull<ProcShared<M>>,
     /// `c_p`: the process struct, whose task prefix holds `p->common.id`, and the type of
     /// its task, checked when the struct is named again ([`SignalProbe::process`]).
     process: NonNull<()>,
     type_id: TypeId,
+    message: PhantomData<fn() -> M>,
 }
 
 impl<M: SignalMessage> Copy for SignalProbe<M> {}
@@ -248,12 +245,11 @@ impl<M: SignalMessage> SignalProbe<M> {
     /// The probe of `process`, whose runtime's progress domain is `progress`.
     pub(crate) fn of<T: Task<Message = M>>(process: &ProcRef<T>, progress: &Progress) -> Self {
         Self {
-            input: NonNull::from(&process.input),
             native: process.native_abi_ptr(),
             progress: NonNull::from(progress),
-            shared: NonNull::from(&process.shared),
             process: process.process.cast(),
             type_id: TypeId::of::<T>(),
+            message: PhantomData,
         }
     }
 
@@ -276,16 +272,6 @@ impl<M: SignalMessage> SignalProbe<M> {
         // which is alive while the probe is reachable through it, or to the progress domain of
         // the runtime, which outlives that process (see the type's documentation).
         unsafe { field.as_ref() }
-    }
-
-    /// The process's outer signal queue.
-    pub fn input(&self) -> &Incoming<Event<M>> {
-        self.field(self.input)
-    }
-
-    /// The shared process struct this probe points into (`c_p` without the task cell).
-    pub(crate) fn shared(&self) -> &ProcShared<M> {
-        self.field(self.shared)
     }
 
     /// The thread progress domain of the runtime the process lives in.
@@ -359,6 +345,9 @@ pub(crate) struct TaskCell<T: Task> {
 impl<T: Task> TaskCell<T> {
     /// Offset of the task within the cell (zero: the task is first).
     pub(crate) const TASK_OFFSET: usize = std::mem::offset_of!(TaskCell<T>, task);
+
+    #[cfg(all(test, target_arch = "x86_64"))]
+    pub(super) const INITIALIZED_OFFSET: usize = std::mem::offset_of!(Self, initialized);
 
     /// A cell whose task [`TaskCell::init_with`] writes next.
     pub(crate) fn uninit() -> Self {

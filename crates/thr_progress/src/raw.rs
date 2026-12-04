@@ -1162,9 +1162,22 @@ pub fn erts_tse_set(event: &super::ThreadEvent) {
     event.signal();
 }
 
-/// Port of erts/emulator/beam/erl_threads.h (`erts_tse_wait`), OTP-29.1.1.
-pub fn erts_tse_wait(event: &super::ThreadEvent) {
-    event.wait();
+/// Wait for the event to be set, returning zero or `EINTR`.
+// Port of erts/emulator/beam/erl_threads.h:2484-2492 (erts_tse_wait), OTP-29.1.1.
+pub fn erts_tse_wait(event: &super::ThreadEvent) -> libc::c_int {
+    #[cfg(target_os = "macos")]
+    {
+        event.wait();
+        0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if event.event().wait__(None) {
+            0
+        } else {
+            libc::EINTR
+        }
+    }
 }
 
 /// Port of erts/emulator/beam/erl_threads.h (`erts_tse_return`), OTP-29.1.1: the thread-local

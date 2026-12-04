@@ -1,15 +1,15 @@
 //! ETS BIFs whose storage and access policy belong to the scheduled runtime.
 // Port of erts/emulator/beam/erl_db.c, OTP-29.1.1.
 
-use crate::proc_create::EtsInsert;
-use crate::process::Message;
-use crate::{Process, VmError};
-use arinsal_ets::match_spec::MatchDialect;
-use arinsal_ets::match_spec::MatchProgram;
-use arinsal_ets::{
+use crate::db::match_spec::MatchDialect;
+use crate::db::match_spec::MatchProgram;
+use crate::db::{
     EtsError, Heir, Protection, Table, TableOptions, TableReadGuard, TableType, Tid,
     WriteConcurrency,
 };
+use crate::proc_create::EtsInsert;
+use crate::process::Message;
+use crate::{Process, VmError};
 use arinsal_sched::{ERTS_PROC_LOCK_MAIN, ErtsSchedulerData, Pid};
 use arinsal_term::{HeapAlloc, ProcessHeap, Term, TermBuilder, TermKind, copy_term, global_atoms};
 use std::collections::HashMap;
@@ -255,9 +255,9 @@ pub(crate) fn ets_new_2(
             |table, save| {
                 with_owned_tables(owner, |first| {
                     if save {
-                        arinsal_ets::Db::save_owned_table(first, table)
+                        crate::db::Db::save_owned_table(first, table)
                     } else {
-                        arinsal_ets::Db::delete_owned_table(first, table)
+                        crate::db::Db::delete_owned_table(first, table)
                     }
                 })
             },
@@ -337,7 +337,7 @@ pub(crate) fn ets_give_away(
 fn send_ets_transfer_message(
     esdp: &ErtsSchedulerData<Process>,
     recipient: &crate::erl_process::Process<Process>,
-    table: &arinsal_ets::DbTable,
+    table: &crate::db::DbTable,
     caller: Term,
     gift: Term,
 ) -> Result<(), EtsError> {
@@ -451,7 +451,7 @@ pub(crate) fn err(heap: &mut ProcessHeap, error: EtsError) -> VmError {
 // erts_proc_lock(p, ERTS_PROC_LOCK_STATUS), erts_psd_get/erts_psd_set), OTP-29.1.1.
 pub(crate) fn with_owned_tables<R>(
     owner: &crate::erl_process::Process<Process>,
-    body: impl FnOnce(&mut Option<arinsal_ets::OwnedTable>) -> R,
+    body: impl FnOnce(&mut Option<crate::db::OwnedTable>) -> R,
 ) -> R {
     use crate::proc_create::raw::{
         ERTS_PSD_ETS_OWNED_TABLES, erts_psd_get_word, erts_psd_set_word,
@@ -476,7 +476,7 @@ pub(crate) fn with_owned_tables<R>(
 // `table_dec_refc`, `schedule_free_dbtable`), OTP-29.1.1.
 pub(crate) fn free_table_continue(
     owner: &crate::erl_process::Process<Process>,
-    deleting: &arinsal_ets::OwnedTable,
+    deleting: &crate::db::OwnedTable,
     reds: &mut isize,
 ) {
     deleting.table().write().free_table_continue(reds);
@@ -484,7 +484,7 @@ pub(crate) fn free_table_continue(
         return;
     }
     with_owned_tables(owner, |first| {
-        arinsal_ets::Db::delete_owned_table(first, deleting.table())
+        crate::db::Db::delete_owned_table(first, deleting.table())
     })
     .expect("a deleting ETS table stays linked until free_table_continue completes");
     deleting.table().table_dec_refc();
@@ -493,7 +493,7 @@ pub(crate) fn free_table_continue(
 /// Run on the current process's fixation PSD while it is executing its BIF or exit callback.
 pub(crate) fn with_current_fixed_tables<R>(
     psd: &std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
-    body: impl FnOnce(&mut arinsal_ets::raw::ProcessFixations) -> R,
+    body: impl FnOnce(&mut crate::db::raw::ProcessFixations) -> R,
 ) -> R {
     use crate::proc_create::raw::{
         ERTS_PSD_ETS_FIXED_TABLES, erts_psd_get_word, erts_psd_set_word,
@@ -547,9 +547,9 @@ pub(crate) fn free_table_fixations(
 pub(crate) fn give_away_to_heir<'a>(
     esdp: &ErtsSchedulerData<Process>,
     c_p: &crate::erl_process::Process<Process>,
-    shared: &'a arinsal_ets::DbTable,
-    mut table: arinsal_ets::TableWriteGuard<'a, Table>,
-) -> Option<arinsal_ets::TableWriteGuard<'a, Table>> {
+    shared: &'a crate::db::DbTable,
+    mut table: crate::db::TableWriteGuard<'a, Table>,
+) -> Option<crate::db::TableWriteGuard<'a, Table>> {
     let owner = c_p.pid().to_term().expect("ETS owner is local");
     loop {
         let Some(heir) = table.options.heir.filter(|heir| heir.pid != owner) else {
@@ -618,11 +618,11 @@ fn transfer_to_heir<'a>(
     esdp: &ErtsSchedulerData<Process>,
     c_p: &crate::erl_process::Process<Process>,
     recipient: &crate::erl_process::Process<Process>,
-    shared: &'a arinsal_ets::DbTable,
-    mut table: arinsal_ets::TableWriteGuard<'a, Table>,
+    shared: &'a crate::db::DbTable,
+    mut table: crate::db::TableWriteGuard<'a, Table>,
     owner: Term,
     heir: Heir,
-) -> Option<arinsal_ets::TableWriteGuard<'a, Table>> {
+) -> Option<crate::db::TableWriteGuard<'a, Table>> {
     if recipient.started_interval() != heir.started_interval {
         return Some(table);
     }
@@ -640,30 +640,30 @@ fn transfer_to_heir<'a>(
 fn transfer_owned_table_locked(
     from: &crate::erl_process::Process<Process>,
     to: &crate::erl_process::Process<Process>,
-    table_lock: &arinsal_ets::DbTable,
+    table_lock: &crate::db::DbTable,
     table: &mut Table,
     to_term: Term,
 ) {
     // db_lock -> source STATUS -> owner update -> target STATUS, with recipient MAIN held.
     with_owned_tables(from, |first| {
-        arinsal_ets::Db::delete_owned_table(first, table_lock)
+        crate::db::Db::delete_owned_table(first, table_lock)
     })
     .expect("the table is linked to its owner");
     to.set_using_db();
     table.options.owner = to_term;
     with_owned_tables(to, |first| {
-        arinsal_ets::Db::save_owned_table(first, table_lock)
+        crate::db::Db::save_owned_table(first, table_lock)
     })
     .expect("the recipient can link the table");
 }
 
 pub(crate) enum TableGuard<'a> {
-    Read(arinsal_ets::TableReadGuard<'a, arinsal_ets::Table>),
-    Write(arinsal_ets::TableWriteGuard<'a, arinsal_ets::Table>),
+    Read(crate::db::TableReadGuard<'a, crate::db::Table>),
+    Write(crate::db::TableWriteGuard<'a, crate::db::Table>),
 }
 
 impl std::ops::Deref for TableGuard<'_> {
-    type Target = arinsal_ets::Table;
+    type Target = crate::db::Table;
 
     fn deref(&self) -> &Self::Target {
         match self {
@@ -675,7 +675,7 @@ impl std::ops::Deref for TableGuard<'_> {
 
 impl<'a> TableGuard<'a> {
     /// `tb->common` of the locked table.
-    pub(crate) fn common(&self) -> &'a arinsal_ets::DbTableCommon {
+    pub(crate) fn common(&self) -> &'a crate::db::DbTableCommon {
         match self {
             Self::Read(table) => table.common(),
             Self::Write(table) => table.common(),
@@ -700,7 +700,7 @@ fn with_table<R>(
     target: Term,
     read_table_struct: bool,
     body: impl FnOnce(
-        &arinsal_ets::DbTable,
+        &crate::db::DbTable,
         Option<arinsal_term::Atom>,
         &mut Process,
     ) -> Result<R, EtsError>,
@@ -784,7 +784,7 @@ pub(crate) fn db_get_write_table<R>(
     process: &mut Process,
     target: Term,
     group: usize,
-    lock: impl for<'a> FnOnce(&'a arinsal_ets::DbTable) -> TableGuard<'a>,
+    lock: impl for<'a> FnOnce(&'a crate::db::DbTable) -> TableGuard<'a>,
     body: impl FnOnce(&mut TableGuard<'_>, &mut Process) -> Result<R, EtsError>,
 ) -> Result<R, EtsError> {
     db_get_table(process, target, group, true, lock, |_, table, process| {
@@ -799,8 +799,8 @@ pub(crate) fn db_get_table<R>(
     target: Term,
     group: usize,
     write_access: bool,
-    lock: impl for<'a> FnOnce(&'a arinsal_ets::DbTable) -> TableGuard<'a>,
-    body: impl FnOnce(&arinsal_ets::DbTable, &mut TableGuard<'_>, &mut Process) -> Result<R, EtsError>,
+    lock: impl for<'a> FnOnce(&'a crate::db::DbTable) -> TableGuard<'a>,
+    body: impl FnOnce(&crate::db::DbTable, &mut TableGuard<'_>, &mut Process) -> Result<R, EtsError>,
 ) -> Result<R, EtsError> {
     with_table(process, target, false, move |shared, name, process| {
         let mut table = lock(shared);
@@ -821,7 +821,7 @@ pub(crate) fn db_get_table<R>(
 // Port of erts/emulator/beam/erl_db.c (db_get_table_aux, handle_lacking_permission), OTP-29.1.1.
 #[inline(always)]
 fn db_check_access(
-    shared: &arinsal_ets::DbTable,
+    shared: &crate::db::DbTable,
     table: &Table,
     process: &Process,
     name: Option<arinsal_term::Atom>,
@@ -856,7 +856,7 @@ fn handle_lacking_permission(table: &Table, process: &Process) -> Result<(), Ets
 #[cold]
 fn handle_busy_table(
     process: &mut Process,
-    shared: &arinsal_ets::DbTable,
+    shared: &crate::db::DbTable,
     table: TableGuard<'_>,
     group: usize,
 ) -> EtsError {
@@ -882,7 +882,7 @@ fn position(term: Term) -> Option<usize> {
 /// Check the `Default` argument of update_element/4 and update_counter/4.
 // Port of erts/emulator/beam/erl_db.c and :1718-1726, OTP-29.1.1.
 fn default_object(
-    table: &arinsal_ets::Table,
+    table: &crate::db::Table,
     default: Option<Term>,
 ) -> Result<Option<Term>, EtsError> {
     let Some(default) = default else {
@@ -1000,8 +1000,8 @@ fn lookup_element_result(
 }
 
 fn check_table_id(
-    shared: &arinsal_ets::DbTable,
-    table: &arinsal_ets::Table,
+    shared: &crate::db::DbTable,
+    table: &crate::db::Table,
     name: Option<arinsal_term::Atom>,
 ) -> Result<(), EtsError> {
     if table.is_detached()
@@ -1031,7 +1031,7 @@ pub(crate) fn ets_delete_2(
 }
 
 // Port of erts/emulator/beam/erl_db.c (db_lock, LCK_WRITE_REC), OTP-29.1.1.
-pub(crate) fn db_lock_write_rec(table: &arinsal_ets::DbTable) -> TableGuard<'_> {
+pub(crate) fn db_lock_write_rec(table: &crate::db::DbTable) -> TableGuard<'_> {
     if table.options().write_concurrency == WriteConcurrency::Disabled {
         TableGuard::Write(table.write())
     } else {
@@ -1306,7 +1306,7 @@ pub(crate) fn insert_list(
         if pending.is_empty() && loops > 0 {
             return Ok(ControlFlow::Break(!destroy_copied));
         }
-        let outcome: arinsal_ets::InsertOutcome = Default::default();
+        let outcome: crate::db::InsertOutcome = Default::default();
         table.begin_busy_insert_list(
             pending,
             member_cursor,
@@ -1363,7 +1363,7 @@ pub(crate) enum ListInsert {
 }
 
 fn lookup_element_locked(
-    table: &arinsal_ets::Table,
+    table: &crate::db::Table,
     group: usize,
     key: Term,
     position: Term,
@@ -1405,7 +1405,7 @@ impl ProcessMatchContext {
     }
 }
 
-impl arinsal_ets::match_spec::MatchContext for ProcessMatchContext {
+impl crate::db::match_spec::MatchContext for ProcessMatchContext {
     fn self_pid(&self) -> Option<Term> {
         Some(self.0)
     }
@@ -1418,7 +1418,7 @@ impl arinsal_ets::match_spec::MatchContext for ProcessMatchContext {
         &self,
         name: &str,
         _arguments: &[Term],
-    ) -> Result<Term, arinsal_ets::EtsError> {
+    ) -> Result<Term, crate::db::EtsError> {
         match name {
             "get_seq_token" => Ok(self.1),
             "is_seq_trace" => Ok(if self.1 == Term::NIL {
@@ -1426,7 +1426,7 @@ impl arinsal_ets::match_spec::MatchContext for ProcessMatchContext {
             } else {
                 Term::atom(arinsal_term::atoms::TRUE)
             }),
-            _ => Err(arinsal_ets::EtsError::BadArg),
+            _ => Err(crate::db::EtsError::BadArg),
         }
     }
 }
@@ -1458,7 +1458,7 @@ pub(crate) fn match_spec_test(
     let caller = caller_pid.to_term().ok_or_else(badarg)?;
     let seq_token = crate::seq_trace::get_token_term(process, caller_pid)?;
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    arinsal_ets::match_spec::match_spec_test(
+    crate::db::match_spec::match_spec_test(
         against,
         specification,
         dialect,
@@ -1526,7 +1526,7 @@ pub(crate) fn ets_match_spec_run_r(
 #[cold]
 fn continue_busy_table(
     process: &mut Process,
-    table: &mut arinsal_ets::TableWriteGuard<'_, Table>,
+    table: &mut crate::db::TableWriteGuard<'_, Table>,
     group: usize,
 ) -> bool {
     let initial = process.heap.abi.fcalls.max(0) as isize;
@@ -1560,7 +1560,7 @@ pub(crate) fn ets_delete_1(
         if owner != caller_pid {
             arinsal_sched::erts_proc_lookup_raw(esdp, owner, |owner| {
                 with_owned_tables(owner.proc_ref(), |first| {
-                    arinsal_ets::Db::delete_owned_table(first, shared)
+                    crate::db::Db::delete_owned_table(first, shared)
                 })
             })
             .expect("the owner stays in the process table while its table is locked")
@@ -1569,12 +1569,10 @@ pub(crate) fn ets_delete_1(
                 .heap
                 .set_flag(arinsal_term::pflags::F_USING_DB, true);
             table.options.owner = caller;
-            with_owned_tables(c_p, |first| {
-                arinsal_ets::Db::save_owned_table(first, shared)
-            })
-            .expect("the deleting process can link the table");
+            with_owned_tables(c_p, |first| crate::db::Db::save_owned_table(first, shared))
+                .expect("the deleting process can link the table");
         }
-        let mut table = arinsal_ets::Db::remove_named_tab(shared, table);
+        let mut table = crate::db::Db::remove_named_tab(shared, table);
         table.free_heir_data();
         reds -= free_table_fixations(&process.psd, esdp, caller_pid, &mut table) as isize;
         crate::natives::erl_db::tid_clear(esdp, shared);
@@ -1651,7 +1649,7 @@ pub(crate) fn ets_internal_delete_all_2(
 pub(crate) fn fix_table(
     process: &mut Process,
     table: &Table,
-    common: &arinsal_ets::DbTableCommon,
+    common: &crate::db::DbTableCommon,
     caller: Term,
 ) -> Result<(), VmError> {
     let inserted = with_current_fixed_tables(&process.psd, |fixations| {
@@ -1694,7 +1692,7 @@ fn ets_select(
     count: bool,
     compile: impl FnOnce(Term) -> Result<Option<MatchProgram>, EtsError>,
 ) -> Result<Term, VmError> {
-    use arinsal_ets::IterSafety;
+    use crate::db::IterSafety;
     use select_chunk::{HashSelectContext, TreeSelectContext};
     let caller = direct_caller(process).ok_or_else(badarg)?;
     let continuation = if specification.is_none() {
@@ -1793,7 +1791,7 @@ fn db_select_hash(
     count: bool,
     caller: Term,
 ) -> Result<Term, VmError> {
-    use arinsal_ets::{HASH_SELECT_ITERATIONS, IterSafety};
+    use crate::db::{HASH_SELECT_ITERATIONS, IterSafety};
 
     let program = &context.program;
     let matcher = ProcessMatchContext::table(caller);
@@ -1812,7 +1810,7 @@ fn db_select_hash(
         table.db_select_hash(
             program,
             context.slot,
-            arinsal_ets::Chunk {
+            crate::db::Chunk {
                 size: context.chunk,
                 held: context.got,
             },
@@ -1913,7 +1911,7 @@ fn db_select_tree(
     count: bool,
     caller: Term,
 ) -> Result<Term, VmError> {
-    use arinsal_ets::TREE_SELECT_ITERATIONS;
+    use crate::db::TREE_SELECT_ITERATIONS;
 
     let program = &context.program;
     let matcher = ProcessMatchContext::table(caller);
@@ -1942,7 +1940,7 @@ fn db_select_tree(
     if let Some(key) = &end.resume_key
         && (page_full
             || context.reference.is_none()
-            || !arinsal_ets::past_end_condition(context.end_condition, backwards, key.term()))
+            || !crate::db::past_end_condition(context.end_condition, backwards, key.term()))
     {
         let bound = if context.reference.is_some() {
             context.end_condition
@@ -2015,9 +2013,9 @@ pub(crate) fn ets_select_modify(
     esdp: &ErtsSchedulerData<Process>,
     target: Term,
     specification: Option<Term>,
-    operation: arinsal_ets::SelectModify,
+    operation: crate::db::SelectModify,
 ) -> Result<Term, VmError> {
-    use arinsal_ets::{IterSafety, ScanPosition, SelectModify};
+    use crate::db::{IterSafety, ScanPosition, SelectModify};
     let continuing = specification.is_none();
     let continuation = if continuing {
         Some(select_chunk::continuation_tuple(target)?)
@@ -2160,7 +2158,7 @@ pub(crate) fn ets_select_modify(
                     )
                 };
                 total += changed;
-                let used = arinsal_ets::HASH_SELECT_ITERATIONS - iterations_left;
+                let used = crate::db::HASH_SELECT_ITERATIONS - iterations_left;
                 let charge = if key_bound {
                     0
                 } else if operation == SelectModify::Replace {
@@ -2288,7 +2286,7 @@ pub(crate) fn ets_match(
 pub(crate) fn unfix_table_locked(
     table: &mut TableGuard<'_>,
     caller: Term,
-    process: &mut arinsal_ets::raw::ProcessFixations,
+    process: &mut crate::db::raw::ProcessFixations,
 ) -> Result<(), EtsError> {
     match table {
         TableGuard::Read(table) => table.unfix_table_for_shared(caller, process),
@@ -2356,12 +2354,10 @@ pub(crate) fn info_counters(
         let counters = if let Some(snapshot) = snapshot {
             snapshot
         } else if !counters.is_decentralized() {
-            arinsal_ets::CounterValues {
-                size: counters.read_centralized(arinsal_ets::NITEMS_COUNTER_ID),
+            crate::db::CounterValues {
+                size: counters.read_centralized(crate::db::NITEMS_COUNTER_ID),
                 memory_words: table.structure_memory_words_for_schedulers(schedulers)
-                    + counters
-                        .read_centralized(arinsal_ets::MEM_COUNTER_ID)
-                        .max(0) as usize,
+                    + counters.read_centralized(crate::db::MEM_COUNTER_ID).max(0) as usize,
             }
         } else {
             let state_term = match counters.try_begin_snapshot() {

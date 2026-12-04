@@ -22,7 +22,6 @@ pub use aux_work::{
 };
 pub use raw::sched_data_key::{self, with_head};
 
-use std::any::Any;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -54,8 +53,6 @@ pub struct ErtsSchedulerData {
     pub flxctr_slot_no: Cell<u32>,
     /// Thread ID and reference and unique-integer counters.
     pub ref_unique: unique::SchedRefUnique,
-    /// Scheduler-local match-specification process.
-    pub match_pseudo_process: Cell<Option<Box<dyn Any>>>,
     /// Number of normal schedulers.
     pub worker_count: usize,
     /// Reductions charged toward the context switch budget without executing work.

@@ -94,6 +94,7 @@ impl<T: SignalHost> SignalBuffers<T> {
 }
 
 /// `p->sig_inq_buffers`, published and cleared under ERTS_PROC_LOCK_MSGQ.
+#[repr(transparent)]
 pub(super) struct BufferArraySlot<T: SignalHost>(AtomicPtr<SignalBuffers<T>>);
 
 impl<T: SignalHost + Send + 'static> BufferArraySlot<T> {

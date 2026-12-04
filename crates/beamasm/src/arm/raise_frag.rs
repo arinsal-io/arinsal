@@ -24,7 +24,6 @@ const ARG1: Gpr = Gpr::x(0);
 const ARG2: Gpr = Gpr::x(1);
 const ARG3: Gpr = Gpr::x(2);
 const TMP1: Gpr = Gpr::x(8);
-const SUPER_TMP: Gpr = Gpr::x(17);
 const TMP2: Gpr = Gpr::x(9);
 const XREG0: Gpr = Gpr::x(25);
 const XREG1: Gpr = Gpr::x(26);
@@ -290,8 +289,7 @@ impl BeamGlobalAssembler {
         emit_enter_runtime(code, 2, Update::HEAP_ALLOC).map_err(fail)?;
         code.emit(|e| {
             e.mov_reg(ARG1, C_P)?;
-            e.mov_const(SUPER_TMP, addr(rt::add_stacktrace as *const ()) as u64)?;
-            e.blr(SUPER_TMP)
+            runtime_call(e, addr(rt::add_stacktrace as *const ()))
         })
         .map_err(fail)?;
         emit_leave_runtime(code, 2, Update::HEAP_ALLOC).map_err(fail)?;
@@ -435,8 +433,7 @@ fn emit_i_bif_body_shared(
     // Find the correct MFA from the BIF's function address.
     code.emit(|e| {
         e.ldr_uoff(ARG1, SCHEDULER_REGS, TMP_MEM1)?;
-        e.mov_const(SUPER_TMP, crate::rt::ubif2mfa as *const () as u64)?;
-        e.blr(SUPER_TMP)
+        runtime_call(e, addr(rt::ubif2mfa as *const ()))
     })?;
     // The argument registers must be reloaded on error, as the machine registers may contain
     // garbage, which `raise_exception` would swap into the register array.
@@ -490,11 +487,7 @@ fn emit_i_length_common(
         e.mov_reg(ARG1, C_P)?;
         crate::arm::beam_asm::load_x_reg_array(e, TMP1)?;
         e.add_reg(ARG2, TMP1, ARG2, arinsal_a64::enc::Shift::Lsl, 3)?;
-        e.mov_const(
-            SUPER_TMP,
-            crate::rt::erts_trapping_length_1 as *const () as u64,
-        )?;
-        e.blr(SUPER_TMP)
+        runtime_call(e, addr(rt::erts_trapping_length_1 as *const ()))
     })?;
     code.cbz(ARG1, trap_or_error)?;
     emit_leave_runtime(code, 6, LENGTH_UPDATE)?;
@@ -593,7 +586,7 @@ fn emit_arith_fragments(
         ERLANG_BAND_MFA, ERLANG_BNOT_MFA, ERLANG_BOR_MFA, ERLANG_BSL_MFA, ERLANG_BSR_MFA,
         ERLANG_BXOR_MFA, ERLANG_MINUS_MFA, ERLANG_NEGATE_MFA, ERLANG_PLUS_MFA,
     };
-    let rt = |f: *const ()| f as u64;
+    let rt = addr;
     code.bind(labels[0])?;
     emit_binary_body_shared(
         code,
@@ -664,7 +657,7 @@ fn emit_arith_fragments(
 // :303-332 (emit_minus_body_shared) and :1137-1164 (emit_bitwise_fallback_body), OTP-29.1.1.
 fn emit_binary_body_shared(
     code: &mut CodeBuffer,
-    function: u64,
+    function: usize,
     mfa: &'static crate::bif::ErtsCodeMfa,
     raise_exception: arinsal_a64::buf::Label,
 ) -> Result<(), BufferError> {
@@ -674,8 +667,7 @@ fn emit_binary_body_shared(
     enter_runtime_frame(code)?;
     code.emit(|e| {
         e.mov_reg(ARG1, C_P)?;
-        e.mov_const(SUPER_TMP, function)?;
-        e.blr(SUPER_TMP)
+        runtime_call(e, function)
     })?;
     leave_runtime_frame(code)?;
     code.cbz(ARG1, error)?;
@@ -697,7 +689,7 @@ fn emit_binary_body_shared(
 // and :1423-1454 (emit_i_bnot_body_shared), OTP-29.1.1.
 fn emit_unary_body_shared(
     code: &mut CodeBuffer,
-    function: u64,
+    function: usize,
     mfa: &'static crate::bif::ErtsCodeMfa,
     undo_inversion: bool,
     raise_exception: arinsal_a64::buf::Label,
@@ -712,8 +704,7 @@ fn emit_unary_body_shared(
         // Save the original argument for the error path.
         e.str_uoff(ARG2, SCHEDULER_REGS, TMP_MEM1)?;
         e.mov_reg(ARG1, C_P)?;
-        e.mov_const(SUPER_TMP, function)?;
-        e.blr(SUPER_TMP)
+        runtime_call(e, function)
     })?;
     leave_runtime_frame(code)?;
     code.cbz(ARG1, error)?;
@@ -736,8 +727,7 @@ fn emit_i_bnot_guard_shared(code: &mut CodeBuffer) -> Result<(), BufferError> {
     code.emit(|e| {
         e.eor_imm(ARG2, ARG1, !15u64)?;
         e.mov_reg(ARG1, C_P)?;
-        e.mov_const(SUPER_TMP, crate::rt::erts_bnot as *const () as u64)?;
-        e.blr(SUPER_TMP)
+        runtime_call(e, addr(rt::erts_bnot as *const ()))
     })?;
     leave_runtime_frame(code)?;
     code.emit(|e| e.ret(Gpr::x(30)))
@@ -766,8 +756,7 @@ fn emit_mul_add_body_shared(
     code.emit(|e| {
         e.str_uoff(ARG4, SCHEDULER_REGS, TMP_MEM4)?;
         crate::arm::beam_asm::lea_sched_ref(e, ARG5, TMP_MEM3)?;
-        e.mov_const(SUPER_TMP, crate::rt::erts_mul_add as *const () as u64)?;
-        e.blr(SUPER_TMP)
+        runtime_call(e, addr(rt::erts_mul_add as *const ()))
     })?;
     emit_leave_runtime(code, 6, ARITH_UPDATE)?;
     leave_runtime_frame(code)?;
@@ -775,10 +764,7 @@ fn emit_mul_add_body_shared(
     code.emit(|e| e.ret(Gpr::x(30)))?;
 
     code.bind(mul_only)?;
-    code.emit(|e| {
-        e.mov_const(SUPER_TMP, crate::rt::erts_mixed_times as *const () as u64)?;
-        e.blr(SUPER_TMP)
-    })?;
+    code.emit(|e| runtime_call(e, addr(rt::erts_mixed_times as *const ())))?;
     emit_leave_runtime(code, 6, ARITH_UPDATE)?;
     leave_runtime_frame(code)?;
     code.cbz(ARG1, mul_error)?;
@@ -812,16 +798,14 @@ fn emit_mul_add_guard_shared(code: &mut CodeBuffer) -> Result<(), BufferError> {
     emit_enter_runtime(code, 6, ARITH_UPDATE)?;
     code.emit(|e| {
         e.mov_reg(ARG1, C_P)?;
-        e.mov_const(SUPER_TMP, crate::rt::erts_mixed_times as *const () as u64)?;
-        e.blr(SUPER_TMP)
+        runtime_call(e, addr(rt::erts_mixed_times as *const ()))
     })?;
     code.cbz(ARG1, mul_failed)?;
     code.emit(|e| {
         e.ldr_uoff(ARG3, SCHEDULER_REGS, TMP_MEM1)?;
         e.mov_reg(ARG2, ARG1)?;
         e.mov_reg(ARG1, C_P)?;
-        e.mov_const(SUPER_TMP, crate::rt::erts_mixed_plus as *const () as u64)?;
-        e.blr(SUPER_TMP)
+        runtime_call(e, addr(rt::erts_mixed_plus as *const ()))
     })?;
     code.bind(mul_failed)?;
     emit_leave_runtime(code, 6, ARITH_UPDATE)?;
@@ -850,13 +834,7 @@ fn emit_int128_to_big_shared(code: &mut CodeBuffer) -> Result<(), BufferError> {
     code.bind(positive)?;
     enter_runtime_frame(code)?;
     emit_enter_runtime(code, 6, ARITH_UPDATE)?;
-    code.emit(|e| {
-        e.mov_const(
-            SUPER_TMP,
-            crate::rt::beam_jit_int128_to_big as *const () as u64,
-        )?;
-        e.blr(SUPER_TMP)
-    })?;
+    code.emit(|e| runtime_call(e, addr(rt::beam_jit_int128_to_big as *const ())))?;
     emit_leave_runtime(code, 6, ARITH_UPDATE)?;
     leave_runtime_frame(code)?;
     code.emit(|e| e.ret(Gpr::x(30)))
@@ -938,8 +916,7 @@ fn emit_int_div_rem_generic(code: &mut CodeBuffer) -> Result<(), BufferError> {
         e.mov_reg(ARG1, C_P)?;
         crate::arm::beam_asm::lea_sched_ref(e, ARG4, TMP_MEM4)?;
         crate::arm::beam_asm::lea_sched_ref(e, ARG5, TMP_MEM3)?;
-        e.mov_const(SUPER_TMP, crate::rt::erts_int_div_rem as *const () as u64)?;
-        e.blr(SUPER_TMP)
+        runtime_call(e, addr(rt::erts_int_div_rem as *const ()))
     })?;
     emit_leave_runtime(code, 6, ARITH_UPDATE)?;
     leave_runtime_frame(code)?;

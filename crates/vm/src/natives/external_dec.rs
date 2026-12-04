@@ -47,6 +47,62 @@ pub(crate) fn erts_decode_ext<H: arinsal_term::HeapAlloc + ?Sized>(
     Some(arinsal_term::raw::term_from_bits(result))
 }
 
+/// `ErtsBinary2TermState` for one validated `ERL_DRV_EXT2TERM` operand.
+pub(crate) struct ErtsBinary2TermState<'a> {
+    body: &'a [u8],
+    plain: Option<ExtTermData>,
+    validation: B2tValidation,
+    words: usize,
+}
+
+impl<'a> ErtsBinary2TermState<'a> {
+    /// Validate and size the external term, retaining the decompressed bytes when present.
+    // Port of erts/emulator/beam/external.c:1743-1857 (erts_binary2term_prepare), OTP-29.1.1.
+    pub(crate) fn prepare(bytes: &'a [u8]) -> Option<(Self, usize)> {
+        let body = bytes.strip_prefix(&[131])?;
+        let plain = if body.len() >= 5 && body[0] == 80 {
+            let size = u32::from_be_bytes(body[1..5].try_into().ok()?) as usize;
+            let input = &body[5..];
+            let (mut output, _) = alloc_uncompressed(input, size).ok()?;
+            let mut inflater = Decompress::new(true);
+            if output.inflate_chunk(&mut inflater, input, size).ok()? != Status::StreamEnd
+                || output.bytes().len() != size
+            {
+                return None;
+            }
+            Some(output)
+        } else {
+            None
+        };
+        let mut state = B2tSizeState::default();
+        let mut reds = i64::MAX;
+        let words = decoded_size(
+            plain.as_ref().map_or(body, ExtTermData::bytes),
+            &mut state,
+            &mut reds,
+        )
+        .ok()??;
+        Some((
+            Self {
+                body,
+                plain,
+                validation: state.validation?,
+                words,
+            },
+            words,
+        ))
+    }
+
+    /// Decode directly into the term specification's message factory.
+    // Port of erts/emulator/beam/external.c:1825-1838 (binary2term_create), OTP-29.1.1.
+    pub(crate) fn create(self, heap: &mut (impl arinsal_term::HeapAlloc + ?Sized)) -> Option<Term> {
+        let body = self.plain.as_ref().map_or(self.body, ExtTermData::bytes);
+        let validated = ValidatedBytes::of(Some(self.validation), body)?;
+        let mut reserved = arinsal_term::HeapReservation::with_extra(heap, self.words, 200);
+        erts_decode_ext(&mut reserved, validated)
+    }
+}
+
 /// `B2T_MAX_DIRECT_UNCOMPRESSED_SIZE`.
 // Port of erts/emulator/beam/external.c:1768-1769, OTP-29.1.1.
 const B2T_MAX_DIRECT_UNCOMPRESSED_SIZE: usize = 32 * 1024 * 1024;
@@ -210,21 +266,11 @@ impl B2tContext {
             // Port of erts/emulator/beam/external.c:1770-1779 (binary2term_prepare),
             // OTP-29.1.1. ERTS validates oversized length claims by counting output in
             // 64 KiB chunks before allocating the uncompressed external term.
-            let allocation = if size <= B2T_MAX_DIRECT_UNCOMPRESSED_SIZE {
-                ExtTermData::try_alloc(size).ok()
-            } else {
-                None
-            };
-            self.plain = Some(match allocation {
-                Some(plain) => plain,
-                None => {
-                    if compressed_uncompressed_size(&bytes[6..])? != size {
-                        return Err(TermError::BadArg);
-                    }
-                    self.reds -= size as i64;
-                    ExtTermData::alloc(size)
-                }
-            });
+            let (plain, counted) = alloc_uncompressed(&bytes[6..], size)?;
+            if counted {
+                self.reds -= size as i64;
+            }
+            self.plain = Some(plain);
             self.extsize = size;
             self.state = B2tState::UncompressChunk;
         } else {
@@ -393,6 +439,19 @@ impl B2tContext {
             }
         }
     }
+}
+
+// Port of erts/emulator/beam/external.c:1768-1778 (binary2term_prepare), OTP-29.1.1.
+fn alloc_uncompressed(input: &[u8], size: usize) -> Result<(ExtTermData, bool), TermError> {
+    if size <= B2T_MAX_DIRECT_UNCOMPRESSED_SIZE
+        && let Ok(plain) = ExtTermData::try_alloc(size)
+    {
+        return Ok((plain, false));
+    }
+    if compressed_uncompressed_size(input)? != size {
+        return Err(TermError::BadArg);
+    }
+    Ok((ExtTermData::alloc(size), true))
 }
 
 /// `b2ts.extp`: input after the version byte, or the completed inflate destination.

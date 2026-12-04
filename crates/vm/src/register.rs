@@ -7,10 +7,15 @@
 //! `registered` and send-to-name are one lookup.
 
 use arinsal_sched::Pid;
-use arinsal_term::FrequentReadRwLock;
 use arinsal_term::{Atom, Term, global_atoms};
+use std::cell::Cell;
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+
+mod raw;
+use raw::RegProcOwner;
+pub(crate) use raw::{RegReadGuard, RegWriteGuard, RegisterTable};
 
 /// `p->common.u.alive.reg == NULL`. Atom indices stay below the table limit.
 pub(crate) const NO_REG_ATOM: u32 = u32::MAX;
@@ -29,17 +34,16 @@ pub(crate) enum RegId {
     Port(Term),
 }
 
-struct Entry {
-    next: Option<u32>,
+pub(crate) struct RegProc {
+    next: Cell<Option<u32>>,
     /// `HashBucket.hvalue`. For this table it is `atom_val(name)`.
     hvalue: u64,
-    name: Atom,
-    kind: Kind,
+    pub(crate) name: Atom,
+    pub(crate) kind: Kind,
 }
 
-enum Kind {
-    Vacant,
-    Proc(Pid),
+pub(crate) enum Kind {
+    Proc(crate::ProcPtr<crate::Process>),
     Port { id: Term, word: Arc<AtomicU32> },
 }
 
@@ -51,31 +55,11 @@ pub(crate) struct ProcessReg {
     grow_threshold: i32,
     nobjs: i32,
     buckets: Vec<Option<u32>>,
-    entries: Vec<Entry>,
+    entries: Vec<Option<RegProcOwner>>,
     free: Vec<u32>,
 }
 
-/// `regtab_rwmtx`. Readers (`whereis`, `registered`, send) share the lock.
-pub(crate) struct RegisterTable {
-    inner: FrequentReadRwLock<ProcessReg>,
-}
-
 impl RegisterTable {
-    // Port of erts/emulator/beam/register.c:141 (init_register_table), OTP-29.1.1.
-    pub(crate) fn new() -> Self {
-        Self {
-            inner: FrequentReadRwLock::new(ProcessReg::new()),
-        }
-    }
-
-    pub(crate) fn read(&self) -> arinsal_term::FrequentReadGuard<'_, ProcessReg> {
-        self.inner.read()
-    }
-
-    pub(crate) fn write(&self) -> arinsal_term::FrequentWriteGuard<'_, ProcessReg> {
-        self.inner.write()
-    }
-
     /// `erts_whereis_name_to_id`: one fetch, no liveness sweep.
     pub(crate) fn whereis(&self, name: Atom) -> Option<RegId> {
         self.read().fetch(name)
@@ -84,13 +68,6 @@ impl RegisterTable {
     pub(crate) fn whereis_proc(&self, name: Atom) -> Option<Pid> {
         match self.whereis(name) {
             Some(RegId::Proc(pid)) => Some(pid),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn whereis_port(&self, name: Atom) -> Option<Term> {
-        match self.whereis(name) {
-            Some(RegId::Port(id)) => Some(id),
             _ => None,
         }
     }
@@ -147,8 +124,18 @@ impl ProcessReg {
 
     // Port of erts/emulator/beam/hash.h:133 (hash_fetch) / hash.c:227 (hash_get).
     pub(crate) fn fetch(&self, name: Atom) -> Option<RegId> {
+        Some(self.find(name)?.kind.id())
+    }
+
+    pub(crate) fn find(&self, name: Atom) -> Option<&RegProc> {
         let index = self.fetch_index(name)?;
-        Some(self.entries[index as usize].id())
+        Some(self.entry(index))
+    }
+
+    fn entry(&self, index: u32) -> &RegProc {
+        self.entries[index as usize]
+            .as_deref()
+            .expect("linked entry")
     }
 
     pub(crate) fn contains(&self, name: Atom) -> bool {
@@ -159,89 +146,90 @@ impl ProcessReg {
         let hval = u64::from(name.0);
         let mut link = self.buckets[self.slot(hval)];
         while let Some(index) = link {
-            let entry = &self.entries[index as usize];
+            let entry = self.entry(index);
             if entry.hvalue == hval && entry.name == name {
                 return Some(index);
             }
-            link = entry.next;
+            link = entry.next.get();
         }
         None
     }
 
     /// `hash_put`. False when `name` is already in the table (the old object is kept).
     // Port of erts/emulator/beam/hash.c:235 (hash_put), OTP-29.1.1.
-    pub(crate) fn insert_proc(&mut self, name: Atom, pid: Pid) -> bool {
-        self.insert(name, Kind::Proc(pid))
+    pub(crate) fn insert_proc(
+        &mut self,
+        name: Atom,
+        process: &crate::erl_process::Process<crate::Process>,
+    ) -> Option<NonNull<RegProc>> {
+        self.insert(name, Kind::Proc(crate::ProcPtr::of(process)))
     }
 
     pub(crate) fn insert_port(&mut self, name: Atom, id: Term, word: Arc<AtomicU32>) -> bool {
-        self.insert(name, Kind::Port { id, word })
+        self.insert(name, Kind::Port { id, word }).is_some()
     }
 
-    fn insert(&mut self, name: Atom, kind: Kind) -> bool {
+    fn insert(&mut self, name: Atom, kind: Kind) -> Option<NonNull<RegProc>> {
         let hval = u64::from(name.0);
         if self.fetch_index(name).is_some() {
-            return false;
+            return None;
         }
         let index = if let Some(index) = self.free.pop() {
             index
         } else {
             let index = u32::try_from(self.entries.len()).expect("register table index");
-            self.entries.push(Entry {
-                next: None,
-                hvalue: 0,
-                name,
-                kind: Kind::Vacant,
-            });
+            self.entries.push(None);
             index
         };
         let bucket = self.slot(hval);
-        self.entries[index as usize] = Entry {
-            next: self.buckets[bucket],
+        let entry = RegProcOwner::new(RegProc {
+            next: Cell::new(self.buckets[bucket]),
             hvalue: hval,
             name,
             kind,
-        };
+        });
+        let registered = entry.pointer();
+        self.entries[index as usize] = Some(entry);
         self.buckets[bucket] = Some(index);
         self.nobjs += 1;
         if self.nobjs > self.grow_threshold {
             self.rehash(true);
         }
-        true
+        Some(registered)
     }
 
     /// `hash_erase`. Clears the port's `reg` word before the object is dropped.
     // Port of erts/emulator/beam/hash.c:262 (hash_erase), OTP-29.1.1.
-    pub(crate) fn erase(&mut self, name: Atom) -> Option<RegId> {
+    pub(crate) fn erase(&mut self, name: Atom) -> bool {
         let hval = u64::from(name.0);
         let bucket = self.slot(hval);
         let mut prev: Option<u32> = None;
         let mut link = self.buckets[bucket];
         while let Some(index) = link {
-            let entry = &self.entries[index as usize];
+            let entry = self.entry(index);
             if entry.hvalue == hval && entry.name == name {
-                let next = entry.next;
+                let next = entry.next.get();
                 if let Some(prev) = prev {
-                    self.entries[prev as usize].next = next;
+                    self.entry(prev).next.set(next);
                 } else {
                     self.buckets[bucket] = next;
                 }
-                let kind = std::mem::replace(&mut self.entries[index as usize].kind, Kind::Vacant);
-                if let Kind::Port { word, .. } = &kind {
+                let entry = self.entries[index as usize].take().expect("linked entry");
+                if let Kind::Port { word, .. } = &entry.kind {
                     word.store(NO_REG_ATOM, Ordering::Release);
                 }
-                let id = kind.id();
+                drop(entry);
                 self.free.push(index);
                 self.nobjs -= 1;
                 if self.nobjs < self.shrink_threshold {
                     self.rehash(false);
                 }
-                return Some(id);
+                return true;
             }
             prev = Some(index);
-            link = self.entries[index as usize].next;
+            link = entry.next.get();
         }
-        None
+        false
     }
 
     /// `registered/0`. Each name is consed onto the front, so the list is the
@@ -263,9 +251,9 @@ impl ProcessReg {
         for head in &self.buckets {
             let mut link = *head;
             while let Some(index) = link {
-                let entry = &self.entries[index as usize];
+                let entry = self.entry(index);
                 visit(entry.name);
-                link = entry.next;
+                link = entry.next.get();
             }
         }
     }
@@ -285,9 +273,10 @@ impl ProcessReg {
         for head in old.into_iter().flatten() {
             let mut link = Some(head);
             while let Some(index) = link {
-                let next = self.entries[index as usize].next;
-                let bucket = self.slot(self.entries[index as usize].hvalue);
-                self.entries[index as usize].next = self.buckets[bucket];
+                let entry = self.entry(index);
+                let next = entry.next.get();
+                let bucket = self.slot(entry.hvalue);
+                entry.next.set(self.buckets[bucket]);
                 self.buckets[bucket] = Some(index);
                 link = next;
             }
@@ -296,18 +285,11 @@ impl ProcessReg {
     }
 }
 
-impl Entry {
-    fn id(&self) -> RegId {
-        self.kind.id()
-    }
-}
-
 impl Kind {
     fn id(&self) -> RegId {
         match self {
-            Kind::Proc(pid) => RegId::Proc(*pid),
+            Kind::Proc(process) => RegId::Proc(process.pid()),
             Kind::Port { id, .. } => RegId::Port(*id),
-            Kind::Vacant => unreachable!("vacant register entry is not linked"),
         }
     }
 }
@@ -326,25 +308,28 @@ mod tests {
             let atom = global_atoms()
                 .intern(&format!("reg_hash_{index}"))
                 .expect("atom");
-            assert!(table.insert_proc(atom, Pid::from_data((index + 1) as u64)));
-            assert!(!table.insert_proc(atom, Pid::from_data((index + 100) as u64)));
+            let id = Term::port(index + 1).unwrap();
+            assert!(table.insert_port(atom, id, Arc::new(AtomicU32::new(atom.0))));
+            let duplicate = Term::port(index + 100).unwrap();
+            assert!(!table.insert_port(atom, duplicate, Arc::new(AtomicU32::new(atom.0))));
             names.push(atom);
         }
         for (index, atom) in names.iter().copied().enumerate() {
             assert_eq!(
                 table.fetch(atom),
-                Some(RegId::Proc(Pid::from_data(index as u64 + 1)))
+                Some(RegId::Port(Term::port(index as u64 + 1).unwrap()))
             );
         }
         assert_eq!(table.registered_atoms().len(), names.len());
         for atom in names.iter().take(30) {
-            assert!(table.erase(*atom).is_some());
+            assert!(table.erase(*atom));
             assert!(table.fetch(*atom).is_none());
         }
         assert_eq!(table.registered_atoms().len(), 10);
         for atom in names.iter().take(30) {
-            assert!(table.insert_proc(*atom, Pid::from_data(7)));
-            assert_eq!(table.fetch(*atom), Some(RegId::Proc(Pid::from_data(7))));
+            let id = Term::port(7).unwrap();
+            assert!(table.insert_port(*atom, id, Arc::new(AtomicU32::new(atom.0))));
+            assert_eq!(table.fetch(*atom), Some(RegId::Port(id)));
         }
     }
 }

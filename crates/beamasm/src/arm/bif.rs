@@ -3,6 +3,7 @@
 use arinsal_a64::enc::{Cond, Gpr};
 use std::sync::OnceLock;
 
+use super::beam_asm::{SUPER_TMP, TMP1};
 use crate::module::{ArgVal, BeamModuleAssembler, ModuleError};
 use crate::rt::addr;
 use crate::{Update, emit_enter_runtime, emit_leave_runtime};
@@ -371,15 +372,15 @@ impl BeamModuleAssembler {
         export: &'static ExportEntry,
         tail: bool,
     ) -> Result<(), ModuleError> {
-        let target = Gpr::x(14);
         self.code.emit(|e| {
             e.mov_const(Gpr::x(0), export as *const ExportEntry as u64)?;
-            e.ldr_regoff(target, Gpr::x(0), ACTIVE_CODE_IX, 3)?;
             if tail {
                 e.ldr_post(Gpr::x(30), E, 8)?;
-                e.br(target)
+                e.ldr_regoff(SUPER_TMP, Gpr::x(0), ACTIVE_CODE_IX, 3)?;
+                e.br(SUPER_TMP)
             } else {
-                e.blr(target)
+                e.ldr_regoff(TMP1, Gpr::x(0), ACTIVE_CODE_IX, 3)?;
+                e.blr(TMP1)
             }
         })?;
         Ok(())

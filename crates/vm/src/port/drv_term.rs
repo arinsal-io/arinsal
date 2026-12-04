@@ -6,11 +6,9 @@
 //! the driver's own Binary.
 
 use crate::drv::{ERL_ONHEAP_BINARY_LIMIT, VecPart, layout, termspec};
+use crate::natives::external_dec::ErtsBinary2TermState;
 use arinsal_alloc::raw::OwnedBinaryRef;
-use arinsal_etf::OwnedTerm;
-use arinsal_term::{
-    ProcessHeap, Term, TermBuilder, TermError, exact_eq, from_owned, global_atoms, heap_bits_size,
-};
+use arinsal_term::{HeapAlloc, Term, TermBuilder, TermError, heap_bits_size};
 
 use crate::dist::ERL_REFC_BITS_SIZE;
 
@@ -41,9 +39,9 @@ const MAP_HEADER_FLATMAP_SZ: usize = 3;
 
 /// A checked specification: the heap words and the decoded `ERL_DRV_EXT2TERM` terms
 /// (`erts_binary2term_prepare` runs in the check pass).
-pub(super) struct Checked {
+pub(super) struct Checked<'a> {
     pub(super) need: usize,
-    ext: Vec<OwnedTerm>,
+    ext: Vec<ErtsBinary2TermState<'a>>,
 }
 
 fn small_need(value: i64) -> usize {
@@ -54,7 +52,7 @@ fn small_need(value: i64) -> usize {
     }
 }
 
-fn binary_need(size: usize) -> usize {
+pub(super) fn binary_need(size: usize) -> usize {
     if size <= ERL_ONHEAP_BINARY_LIMIT {
         heap_bits_size(size * 8)
     } else {
@@ -63,7 +61,7 @@ fn binary_need(size: usize) -> usize {
 }
 
 /// The check pass of driver_deliver_term: `None` is `ERTS_DDT_FAIL`.
-pub(super) fn check(spec: &[usize]) -> Option<Checked> {
+pub(super) fn check(spec: &[usize]) -> Option<Checked<'_>> {
     let mut need = 0usize;
     let mut depth = 0isize;
     let mut ext = Vec::new();
@@ -76,7 +74,7 @@ pub(super) fn check(spec: &[usize]) -> Option<Checked> {
         let used = match tag {
             NIL => 0,
             ATOM => {
-                termspec::atom_name(args(1)?[0])?;
+                termspec::atom(args(1)?[0])?;
                 1
             }
             INT => {
@@ -173,8 +171,9 @@ pub(super) fn check(spec: &[usize]) -> Option<Checked> {
                 if ptr == 0 || (size as isize) <= 0 {
                     return None;
                 }
-                // erts_binary2term_prepare: invalid data fails the specification.
-                ext.push(arinsal_etf::decode(termspec::arg_bytes(ptr, size)).ok()?);
+                let (state, words) = ErtsBinary2TermState::prepare(termspec::arg_bytes(ptr, size))?;
+                ext.push(state);
+                need += words;
                 2
             }
             MAP => {
@@ -182,7 +181,13 @@ pub(super) fn check(spec: &[usize]) -> Option<Checked> {
                 if count < 0 {
                     return None;
                 }
-                need += MAP_HEADER_FLATMAP_SZ + 1 + 2 * count as usize;
+                let keys = count as usize;
+                need += if keys > 32 {
+                    // HASHMAP_ESTIMATED_HEAP_SIZE (erl_map.h).
+                    3 * keys + 8 * keys / 10
+                } else {
+                    MAP_HEADER_FLATMAP_SZ + 1 + 2 * keys
+                };
                 depth -= 2 * count as isize;
                 if depth < 0 {
                     return None;
@@ -201,45 +206,29 @@ pub(super) fn check(spec: &[usize]) -> Option<Checked> {
 /// `ERL_DRV_BINARY`): on the heap up to `ERL_ONHEAP_BINARY_LIMIT`, else a BinRef to the
 /// driver's Binary (`driver_binary_inc_refc`, "caller will free binary") or, without one,
 /// a new Binary holding a copy.
-pub(super) fn part_term(heap: &mut ProcessHeap, part: &VecPart<'_>) -> Result<Term, TermError> {
+pub(super) fn part_term(heap: &mut (impl HeapAlloc + ?Sized), part: &VecPart<'_>) -> Term {
     let bytes = part.bytes;
     if bytes.len() > ERL_ONHEAP_BINARY_LIMIT
         && let Some(view) = part.binary()
     {
-        let owner = OwnedBinaryRef::clone_from_view(view).ok_or(TermError::BadArg)?;
-        return Ok(TermBuilder::new(heap).wrap_refc_bitstring(
+        let owner = OwnedBinaryRef::clone_from_view(view).expect("live driver binary");
+        return TermBuilder::new(heap).wrap_refc_bitstring(
             owner,
             bytes.as_ptr(),
             0,
             bytes.len() * 8,
-        ));
+        );
     }
-    TermBuilder::new(heap).binary(bytes)
-}
-
-fn int_list(heap: &mut ProcessHeap, bytes: &[u8], tail: Term) -> Term {
-    let mut list = tail;
-    for byte in bytes.iter().rev() {
-        list = TermBuilder::new(heap).cons(Term::small(i64::from(*byte)).unwrap(), list);
-    }
-    list
-}
-
-fn atom(word: usize) -> Result<Term, TermError> {
-    let name = termspec::atom_name(word).ok_or(TermError::BadArg)?;
-    let index = global_atoms()
-        .intern(&name)
-        .map_err(|_| TermError::SystemLimit)?;
-    Ok(Term::atom(index))
+    TermBuilder::new(heap).new_binary_from_data(bytes)
 }
 
 /// The build pass of driver_deliver_term over a checked specification. An error is the
-/// `ERTS_DDT_FAIL` of the build pass (a map with a duplicate key); dropping `heap` then
-/// releases what was built (`erts_factory_undo`).
+/// `ERTS_DDT_FAIL` of the build pass; the caller invokes `erts_factory_undo`.
+// Port of erts/emulator/beam/io.c:5914-6153 (driver_deliver_term), OTP-29.1.1.
 pub(super) fn build(
     spec: &[usize],
-    checked: Checked,
-    heap: &mut ProcessHeap,
+    checked: Checked<'_>,
+    heap: &mut (impl HeapAlloc + ?Sized),
 ) -> Result<Term, TermError> {
     let mut stack: Vec<Term> = Vec::new();
     let mut ext = checked.ext.into_iter();
@@ -250,7 +239,7 @@ pub(super) fn build(
         let arg = |n: usize| spec[at + n];
         let (term, used) = match tag {
             NIL => (Term::NIL, 0),
-            ATOM => (atom(arg(0))?, 1),
+            ATOM => (termspec::atom(arg(0)).expect("checked ERL_DRV_ATOM"), 1),
             INT => (
                 TermBuilder::new(heap).int_from_i64(arg(0) as isize as i64),
                 1,
@@ -271,7 +260,7 @@ pub(super) fn build(
             }
             BINARY => {
                 let part = termspec::arg_binary_part(arg(0), arg(2), arg(1));
-                (part_term(heap, &part)?, 3)
+                (part_term(heap, &part), 3)
             }
             BUF2BINARY => {
                 let bytes = termspec::arg_bytes(arg(0), arg(1));
@@ -279,12 +268,15 @@ pub(super) fn build(
             }
             STRING => {
                 let bytes = termspec::arg_bytes(arg(0), arg(1));
-                (int_list(heap, bytes, Term::NIL), 2)
+                (TermBuilder::new(heap).bytes_to_list(bytes)?, 2)
             }
             STRING_CONS => {
                 let tail = stack.pop().ok_or(TermError::BadArg)?;
                 let bytes = termspec::arg_bytes(arg(0), arg(1));
-                (int_list(heap, bytes, tail), 2)
+                (
+                    TermBuilder::new(heap).bytes_to_list_with_tail(bytes, tail)?,
+                    2,
+                )
             }
             LIST => {
                 let count = arg(0);
@@ -308,24 +300,26 @@ pub(super) fn build(
                 (TermBuilder::new(heap).float(value), 1)
             }
             EXT2TERM => {
-                let decoded = ext.next().ok_or(TermError::BadArg)?;
-                (from_owned(&decoded, heap)?, 2)
+                let external = ext.next().expect("prepared ERL_DRV_EXT2TERM");
+                (external.create(heap).ok_or(TermError::BadArg)?, 2)
             }
             MAP => {
-                let start = stack.len() - 2 * arg(0);
-                let pairs: Vec<(Term, Term)> = stack[start..]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|pair| (pair[0], pair[1]))
-                    .collect();
+                let keys = arg(0);
+                let start = stack.len() - 2 * keys;
+                let pairs = stack[start..].as_chunks::<2>().0;
                 // erts_validate_and_sort_flatmap / erts_hashmap_from_array(reject_dupkeys).
-                for (i, (key, _)) in pairs.iter().enumerate() {
-                    if pairs[..i].iter().any(|(seen, _)| exact_eq(*seen, *key)) {
-                        return Err(TermError::BadArg);
-                    }
-                }
-                let map = TermBuilder::new(heap).flatmap_from_pairs(&pairs)?;
+                let map = if keys > 32 {
+                    let mut leaves = arinsal_term::hashmap_leaves(
+                        pairs.iter().map(|&[key, value]| (key, value)),
+                        heap,
+                    );
+                    arinsal_term::hashmap_from_unsorted_array(&mut leaves, true, heap)
+                        .ok_or(TermError::BadArg)?
+                } else {
+                    let mut pairs: Vec<_> =
+                        pairs.iter().map(|&[key, value]| (key, value)).collect();
+                    TermBuilder::new(heap).map_from_decoded_pairs(&mut pairs)?
+                };
                 stack.truncate(start);
                 (map, 1)
             }

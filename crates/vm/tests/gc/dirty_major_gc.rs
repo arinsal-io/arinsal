@@ -271,8 +271,9 @@ fn explicit_dirty_gc_reductions_match_otp_formula() {
     reference
         .load("dirty_gc_reds", &beam)
         .expect("load into erl");
-    let CallResult::Ok(expected) = reference.call("dirty_gc_reds", "run", &[]) else {
-        panic!("erl run failed");
+    let expected = match reference.call("dirty_gc_reds", "run", &[]) {
+        CallResult::Ok(expected) => expected,
+        other => panic!("erl run failed: {other:?}"),
     };
     let mut vm = crate::common::node();
     crate::common::load_fresh(&mut vm, &beam);

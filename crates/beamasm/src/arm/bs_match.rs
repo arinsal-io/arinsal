@@ -2,7 +2,7 @@
 //!
 //! Port of erts/emulator/beam/jit/arm/instr_bs.cpp and beam_jit_bs.cpp, OTP-29.1.1.
 
-use super::beam_asm::{NUM_REGISTER_BACKED_XREGS, is_register_backed};
+use super::beam_asm::{NUM_REGISTER_BACKED_XREGS, TMP1, is_register_backed};
 use crate::common::process;
 use crate::module::{ArgVal, BeamModuleAssembler, ModuleError};
 use crate::rt::addr;
@@ -15,14 +15,21 @@ const BUILD_SUB_BITSTRING_HEAP_NEED: u32 = 2 + 64 / 8;
 /// Words of a boxed float (erts/emulator/beam/erl_term.h, FLOAT_SIZE_OBJECT).
 const FLOAT_SIZE_OBJECT: u32 = 2;
 const CTX: Gpr = Gpr::x(11);
-const START: Gpr = Gpr::x(13);
-const END: Gpr = Gpr::x(14);
+const ARG1: Gpr = Gpr::x(0);
+const ARG2: Gpr = Gpr::x(1);
+const ARG3: Gpr = Gpr::x(2);
+const ARG4: Gpr = Gpr::x(3);
+const ARG5: Gpr = Gpr::x(4);
+const ARG6: Gpr = Gpr::x(5);
 const TMP: Gpr = Gpr::x(9);
+const TMP3: Gpr = Gpr::x(10);
+const TMP4: Gpr = Gpr::x(11);
+const TMP5: Gpr = Gpr::x(12);
 /// Field size in bits; the context cursor loads may use `TMP` as scratch.
 const FIELD_BITS: Gpr = Gpr::x(12);
 
 /// Emits a direct `runtime_call<erts function>()` with the C ABI argument registers.
-// Port of erts/emulator/beam/jit/arm/beam_asm.hpp (`runtime_call`), OTP-29.1.1.
+// Port of erts/emulator/beam/jit/arm/beam_asm.hpp:352-356 (runtime_call), OTP-29.1.1.
 pub(super) fn emit_bs_runtime_call(
     asm: &mut BeamModuleAssembler,
     target: usize,
@@ -61,8 +68,8 @@ pub(super) fn emit_bs_runtime_call(
             }
         }
         e.str_uoff(Gpr::x(30), Gpr::x(21), process::I as u32)?;
-        e.mov_const(Gpr::x(17), target as u64)?;
-        e.blr(Gpr::x(17))
+        e.mov_const(TMP1, target as u64)?;
+        e.blr(TMP1)
     })?;
     crate::emit_leave_runtime(&mut asm.code, live, update)?;
     asm.code
@@ -107,18 +114,6 @@ impl BeamModuleAssembler {
 
     fn store_x(&mut self, dst: ArgVal, src: Gpr) -> Result<(), ModuleError> {
         self.store_operand(dst, src)
-    }
-
-    fn cursor(&mut self, ctx: ArgVal) -> Result<(), ModuleError> {
-        // `ldur` from the tagged pointer matches emit_i_bs_match (instr_bs.cpp:2956-2958):
-        // the box tag is the displacement, so the two loads do not wait on the untag.
-        let source = self.source_reg(ctx)?;
-        self.code.emit(|e| {
-            e.ldur(START, source, 14)?;
-            e.ldur(END, source, 22)?;
-            e.and_imm(CTX, source, !7)
-        })?;
-        Ok(())
     }
 
     /// Tagged match-context pointer. Cached X registers are already stable; other operands
@@ -232,11 +227,12 @@ impl BeamModuleAssembler {
     /// Restores a saved match position.
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:371-384, OTP-29.1.1.
     pub fn emit_i_bs_set_position(&mut self, ctx: ArgVal, pos: ArgVal) -> Result<(), ModuleError> {
-        let pos_reg = self.source_reg_into(pos, Gpr::x(8))?;
-        self.code.emit(|e| e.mov_reg(Gpr::x(8), pos_reg))?;
-        self.cursor(ctx)?;
-        self.code.emit(|e| e.lsr_imm(Gpr::x(8), Gpr::x(8), 4))?;
-        self.code.emit(|e| e.str_uoff(Gpr::x(8), CTX, 16))?;
+        let context = self.source_reg_into(ctx, TMP1)?;
+        let position = self.source_reg_into(pos, TMP)?;
+        self.code.emit(|e| {
+            e.lsr_imm(TMP, position, 4)?;
+            e.stur(TMP, context, 14)
+        })?;
         Ok(())
     }
 
@@ -248,15 +244,17 @@ impl BeamModuleAssembler {
         bits: ArgVal,
         fail: u32,
     ) -> Result<(), ModuleError> {
-        self.cursor(ctx)?;
-        self.code.emit(|e| e.ldr_uoff(Gpr::x(10), CTX, 8))?;
-        let bits = self.source_reg(bits)?;
+        let context = self.source_reg(ctx)?;
         let label = self.label(fail);
         self.code.emit(|e| {
-            e.mov_reg(Gpr::x(10), bits)?;
-            e.lsr_imm(Gpr::x(10), Gpr::x(10), 4)?;
-            e.sub_reg(TMP, END, START, arinsal_a64::enc::Shift::Lsl, 0)?;
-            e.cmp_reg(TMP, Gpr::x(10), arinsal_a64::enc::Shift::Lsl, 0)
+            e.ldur(ARG3, context, 14)?;
+            e.ldur(TMP3, context, 22)?;
+            e.sub_reg(TMP1, TMP3, ARG3, arinsal_a64::enc::Shift::Lsl, 0)
+        })?;
+        let bits = self.source_reg_into(bits, TMP3)?;
+        self.code.emit(|e| {
+            e.lsr_imm(TMP3, bits, 4)?;
+            e.cmp_reg(TMP1, TMP3, arinsal_a64::enc::Shift::Lsl, 0)
         })?;
         self.code.b_cond(Cond::Ne, label)?;
         Ok(())
@@ -270,14 +268,16 @@ impl BeamModuleAssembler {
         unit: u32,
         fail: u32,
     ) -> Result<(), ModuleError> {
-        self.cursor(ctx)?;
+        let context = self.source_reg(ctx)?;
         let label = self.label(fail);
         self.code.emit(|e| {
-            e.sub_reg(TMP, END, START, arinsal_a64::enc::Shift::Lsl, 0)?;
-            e.mov_const(Gpr::x(10), u64::from(unit))?;
-            e.udiv(Gpr::x(8), TMP, Gpr::x(10))?;
-            e.msub(Gpr::x(8), Gpr::x(8), Gpr::x(10), TMP)?;
-            e.cmp_imm(Gpr::x(8), 0, false)
+            e.ldur(ARG3, context, 14)?;
+            e.ldur(ARG4, context, 22)?;
+            e.sub_reg(TMP5, ARG4, ARG3, arinsal_a64::enc::Shift::Lsl, 0)?;
+            e.mov_const(TMP4, u64::from(unit))?;
+            e.udiv(TMP3, TMP5, TMP4)?;
+            e.msub(TMP5, TMP3, TMP4, TMP5)?;
+            e.cmp_imm(TMP5, 0, false)
         })?;
         self.code.b_cond(Cond::Ne, label)?;
         Ok(())
@@ -299,13 +299,13 @@ impl BeamModuleAssembler {
         // Port of instr_bs.cpp:466-472: add the bit count and store through the tagged pointer.
         let tagged = self.tagged_context(ctx)?;
         self.code.emit(|e| {
-            e.ldur(START, tagged, 14)?;
-            e.ldur(END, tagged, 22)?;
-            e.add_reg(START, START, FIELD_BITS, arinsal_a64::enc::Shift::Lsl, 0)?;
-            e.cmp_reg(START, END, arinsal_a64::enc::Shift::Lsl, 0)
+            e.ldur(TMP, tagged, 14)?;
+            e.ldur(TMP3, tagged, 22)?;
+            e.add_reg(TMP, TMP, FIELD_BITS, arinsal_a64::enc::Shift::Lsl, 0)?;
+            e.cmp_reg(TMP, TMP3, arinsal_a64::enc::Shift::Lsl, 0)
         })?;
         self.code.b_cond(Cond::Hi, label)?;
-        self.code.emit(|e| e.stur(START, tagged, 14))?;
+        self.code.emit(|e| e.stur(TMP, tagged, 14))?;
         Ok(())
     }
 
@@ -546,8 +546,8 @@ impl BeamModuleAssembler {
         let context = self.source_reg(ctx)?;
         self.code.emit(|e| {
             e.and_imm(CTX, context, !7)?;
-            e.ldp(START, END, CTX, 16)?;
-            e.sub_reg(FIELD_BITS, END, START, arinsal_a64::enc::Shift::Lsl, 0)
+            e.ldp(ARG3, ARG4, CTX, 16)?;
+            e.sub_reg(FIELD_BITS, ARG4, ARG3, arinsal_a64::enc::Shift::Lsl, 0)
         })?;
         if unit != 1 {
             self.code.emit(|e| {
@@ -562,8 +562,8 @@ impl BeamModuleAssembler {
         let context = self.source_reg(ctx)?;
         self.code.emit(|e| {
             e.and_imm(CTX, context, !7)?;
-            e.ldp(START, END, CTX, 16)?;
-            e.sub_reg(FIELD_BITS, END, START, arinsal_a64::enc::Shift::Lsl, 0)
+            e.ldp(ARG3, ARG4, CTX, 16)?;
+            e.sub_reg(FIELD_BITS, ARG4, ARG3, arinsal_a64::enc::Shift::Lsl, 0)
         })?;
         emit_bs_runtime_call(
             self,
@@ -586,45 +586,36 @@ impl BeamModuleAssembler {
     ) -> Result<(), ModuleError> {
         let fail_label = self.label(fail);
         let context = self.source_reg(ctx)?;
-        let pointer = self.source_reg(string)?;
         self.code.emit(|e| {
-            // erts keeps the match-context pointer in TMP5 while TMP4 holds `start + size`.
-            // CTX is x11/TMP4 here, so using it for both would lose the context before the
-            // base-field load below.
-            e.and_imm(Gpr::x(12), context, !7)?;
-            e.ldp(START, END, Gpr::x(12), 16)?;
-            e.mov_const(Gpr::x(10), bits)?;
-            e.add_reg(CTX, START, Gpr::x(10), arinsal_a64::enc::Shift::Lsl, 0)?;
-            e.cmp_reg(CTX, END, arinsal_a64::enc::Shift::Lsl, 0)
+            e.and_imm(TMP5, context, !7)?;
+            e.ldp(TMP, TMP3, TMP5, 16)?;
+            e.mov_const(TMP4, bits)?;
+            e.add_reg(TMP4, TMP, TMP4, arinsal_a64::enc::Shift::Lsl, 0)?;
+            e.cmp_reg(TMP4, TMP3, arinsal_a64::enc::Shift::Lsl, 0)
         })?;
         self.code.b_cond(Cond::Hi, fail_label)?;
         self.code.emit(|e| {
-            e.ldr_uoff(Gpr::x(12), Gpr::x(12), 8)?;
-            e.and_imm(Gpr::x(12), Gpr::x(12), !3)?;
-            e.and_imm(Gpr::x(14), START, 7)?;
-            e.add_reg(
-                Gpr::x(13),
-                Gpr::x(12),
-                START,
-                arinsal_a64::enc::Shift::Lsr,
-                3,
-            )
+            e.ldr_uoff(TMP1, TMP5, 8)?;
+            e.and_imm(TMP1, TMP1, !3)?;
+            e.add_reg(ARG3, TMP1, TMP, arinsal_a64::enc::Shift::Lsr, 3)?;
+            e.and_imm(ARG4, TMP, 7)
         })?;
+        self.mov_arg_to_reg(ARG1, string)?;
+        self.code.emit(|e| e.mov_const(ARG5, bits))?;
         emit_bs_runtime_call(
             self,
             addr(crate::raw::erts_cmp_bits as *const ()),
             NUM_REGISTER_BACKED_XREGS as usize,
             crate::Update::NONE,
-            &[pointer, Gpr::xzr(), Gpr::x(13), Gpr::x(14), Gpr::x(10)],
+            &[ARG1, Gpr::xzr(), ARG3, ARG4, ARG5],
         )?;
         self.code.cbnz(Gpr::x(0), fail_label)?;
         let context = self.source_reg(ctx)?;
         self.code.emit(|e| {
-            e.and_imm(CTX, context, !7)?;
-            e.ldr_uoff(START, CTX, 16)?;
-            e.mov_const(Gpr::x(10), bits)?;
-            e.add_reg(START, START, Gpr::x(10), arinsal_a64::enc::Shift::Lsl, 0)?;
-            e.str_uoff(START, CTX, 16)
+            e.ldur(TMP, context, 14)?;
+            e.mov_const(TMP3, bits)?;
+            e.add_reg(TMP, TMP, TMP3, arinsal_a64::enc::Shift::Lsl, 0)?;
+            e.stur(TMP, context, 14)
         })?;
         Ok(())
     }
@@ -651,22 +642,20 @@ impl BeamModuleAssembler {
     ) -> Result<(), ModuleError> {
         let context = self.source_reg(ctx)?;
         self.code.emit(|e| {
-            e.and_imm(CTX, context, !7)?;
-            e.ldr_uoff(Gpr::x(9), CTX, 8)?;
-            e.ldr_uoff(Gpr::x(10), CTX, 32)?;
-            e.ldp(START, END, CTX, 16)?;
-            e.and_imm(Gpr::x(9), Gpr::x(9), !3)?;
+            e.and_imm(TMP1, context, !7)?;
+            e.ldr_uoff(ARG4, TMP1, 8)?;
+            e.ldr_uoff(ARG2, TMP1, 32)?;
+            e.and_imm(ARG4, ARG4, !3)?;
+            e.and_imm(ARG3, ARG2, !3)?;
+            e.and_imm(ARG2, ARG2, 3)?;
+            e.ldp(ARG5, TMP, TMP1, 16)?;
             if let Some(size) = size {
-                e.mov_const(Gpr::x(12), size)?;
-                e.add_reg(END, START, Gpr::x(12), arinsal_a64::enc::Shift::Lsl, 0)?;
-                e.str_uoff(END, CTX, 16)?;
+                e.mov_const(ARG6, size)?;
+                e.add_reg(TMP, ARG5, ARG6, arinsal_a64::enc::Shift::Lsl, 0)?;
+                e.str_uoff(TMP, TMP1, 16)?;
             } else {
-                e.sub_reg(Gpr::x(12), END, START, arinsal_a64::enc::Shift::Lsl, 0)?;
+                e.sub_reg(ARG6, TMP, ARG5, arinsal_a64::enc::Shift::Lsl, 0)?;
             }
-            // Keep CTX live through the cursor update. In the erts sequence, the
-            // match-context pointer is consumed before ARG2 is reused for its tag.
-            e.and_imm(Gpr::x(11), Gpr::x(10), 3)?;
-            e.and_imm(Gpr::x(10), Gpr::x(10), !3)?;
             Ok(())
         })?;
         // Port of instr_bs.cpp:407-436: the shared tail fragment establishes the runtime frame
@@ -676,21 +665,14 @@ impl BeamModuleAssembler {
             e.mov_reg(Gpr::x(29), Gpr::sp())?;
             // instr_bs.cpp:422/3144 `lea(ARG1, a64::Mem(c_p, offsetof(Process, htop)))`:
             // erts_build_sub_bitstring takes `Eterm **hp`, the address of `c_p->htop`.
-            e.add_imm(Gpr::x(8), Gpr::x(21), process::HTOP as u16, false)
+            e.add_imm(ARG1, Gpr::x(21), process::HTOP as u16, false)
         })?;
         emit_bs_runtime_call(
             self,
             addr(crate::raw::erts_build_sub_bitstring as *const ()),
             live as usize,
             crate::Update::HEAP,
-            &[
-                Gpr::x(8),
-                Gpr::x(11),
-                Gpr::x(10),
-                Gpr::x(9),
-                START,
-                Gpr::x(12),
-            ],
+            &[ARG1, ARG2, ARG3, ARG4, ARG5, ARG6],
         )?;
         self.code.emit(|e| {
             e.mov_reg(Gpr::sp(), Gpr::x(29))?;

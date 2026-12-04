@@ -582,6 +582,8 @@ fn dist_mixed_otp_to_arinsal_pid_name_alias_and_rich_payload() {
             "{{module,timer}}=erpc:call(N,code,ensure_loaded,[timer]), ParentRef=erlang:spawn_request(N,timer,sleep,[60000]), ",
             "ParentPid=receive {{spawn_reply,ParentRef,ok,PPid}} when is_pid(PPid) -> PPid after 10000 -> exit(no_parent_spawn_reply) end, ",
             "Me=self(), {{parent,Me}}=erpc:call(N,erlang,process_info,[ParentPid,parent]), ",
+            "true=erpc:call(N,erlang,garbage_collect,[ParentPid]), ",
+            "{{parent,Me}}=erpc:call(N,erlang,process_info,[ParentPid,parent]), ",
             "process_flag(trap_exit,true), LinkRef=erlang:spawn_request(N,erlang,exit,[linked_exit],[link]), ",
             "LinkPid=receive {{spawn_reply,LinkRef,ok,LPid}} when is_pid(LPid) -> LPid after 10000 -> exit(no_link_spawn_reply) end, ",
             "receive {{'EXIT',LinkPid,linked_exit}} -> ok after 10000 -> exit(no_link_exit) end, ",
@@ -1317,7 +1319,10 @@ fn local_eval(arinsal: bool, distributed: bool, expression: &str, marker: &str) 
     } else {
         command.arg("erl");
     }
-    command.arg("-noshell");
+    // erl logs "Net kernel got {dist_ctrlr,...}" for the fake controllers of these probes before
+    // or after the marker line, whichever the logger process gets to first; the marker is
+    // compared as the rest of stdout, so the report stays out of it.
+    command.args(["-noshell", "-kernel", "logger_level", "emergency"]);
     if distributed {
         let node = format!("dm_l{}@localhost", unique_suffix(id));
         command.args([
