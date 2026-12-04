@@ -64,7 +64,15 @@ pub fn erl_start(
     distribution_buffer_busy_limit_kb: Option<u64>,
     initial_env: &[(String, String)],
 ) -> Result<Vm, VmError> {
-    early_init(workers)?;
+    let (cpus, cpus_online) = arinsal_alloc::cpuinfo::default_schedulers();
+    let dirty_cpu_workers = arinsal_args::resolve_scheduler_count_online(
+        arinsal_args::active_emulator_flags().dirty_cpu_schedulers,
+        cpus,
+        cpus_online,
+    )
+    .map_or(cpus, |(total, _)| total)
+    .clamp(1, workers.max(1));
+    early_init(workers, dirty_cpu_workers)?;
     // erts_sys_env_init runs from erl_sys_args after erts_sys_pre_init and before erl_sys_init.
     crate::erl_osenv::erts_sys_env_init(initial_env);
     // Port of erts/emulator/sys/common/erl_sys_common_misc.c (erts_init_sys_common_misc):
@@ -101,9 +109,15 @@ pub fn erl_start(
     // `load_preloaded` is the VM's only file-based loading step; init and code_server handle
     // the boot path after the first process starts.
     let erts_ebin = root.join("lib/erts-17.1/ebin");
+    // erl_init.c (early_init): initialize check_io before publishing the ethread topology.
+    crate::port::erts_init_io();
+    let system_flags = crate::natives::sys::SystemFlags::boot();
+    let no_schedulers = workers.max(system_flags.schedulers_total());
+    early_init_thread_topology(no_schedulers);
     let (mut vm, runtime) = crate::erl_init::erl_init(
         root.to_path_buf(),
         workers,
+        system_flags,
         debugger_support,
         line_breakpoints,
     )?;
@@ -138,17 +152,13 @@ pub fn erl_start(
 }
 
 // Port of erts/emulator/beam/erl_init.c (early_init), OTP-29.1.1.
-fn early_init(workers: usize) -> Result<(), VmError> {
-    let workers = workers.max(1);
+pub(crate) fn early_init(workers: usize, dirty_cpu_workers: usize) -> Result<(), VmError> {
+    // Port of erts/emulator/sys/unix/sys.c (erts_sys_pre_init), OTP-29.1.1.
+    arinsal_alloc::ethread::erts_thr_init();
     let flags = arinsal_args::active_emulator_flags();
     if let Some(size) = flags.initial_process_dictionary_size {
         crate::natives::erl_process_dict::erts_pd_set_initial_size(size);
     }
-    let (cpus, cpus_online) = arinsal_alloc::cpuinfo::default_schedulers();
-    let dirty_cpu_workers =
-        arinsal_args::resolve_scheduler_count_online(flags.dirty_cpu_schedulers, cpus, cpus_online)
-            .map_or(cpus, |(total, _)| total)
-            .clamp(1, workers);
     let dirty_instances = flags
         .allocator_options
         .iter()
@@ -182,6 +192,20 @@ fn early_init(workers: usize) -> Result<(), VmError> {
         flags: flags.allocator_options,
     });
     Ok(())
+}
+
+// Port of erts/emulator/beam/erl_init.c (early_init: erts_early_init_cpu_topology,
+// erts_flxctr_setup, erts_thr_late_init), OTP-29.1.1.
+pub(crate) fn early_init_thread_topology(no_schedulers: usize) {
+    use crate::natives::erl_cpu_topology;
+
+    arinsal_ets::flxctr::erts_flxctr_setup(erl_cpu_topology::decentralized_counter_groups(
+        no_schedulers,
+    ));
+    arinsal_alloc::ethread::erts_thr_late_init(
+        erl_cpu_topology::reader_groups(no_schedulers),
+        erl_cpu_topology::max_main_threads(no_schedulers),
+    );
 }
 
 /// Loads the preloaded modules into one staging code index and commits it once.

@@ -102,27 +102,8 @@ fn abort_pending_connection(process: &Process, node: Term, dhandle: Term) -> Res
         return Err(badarg());
     };
     let (conn_id, entry_ref) = parse_dhandle(dhandle)?;
-    let (result, mld) = {
-        let mut tables = node_tables::lock();
-        // The pending connection's spawn-pending monitors are cleaned up with it
-        // (dist.c:5681 abort_pending_connection: schedule_con_monitor_link_seq_cleanup).
-        let dep = node_tables::find_dist_entry(name);
-        let aborts = dep.as_ref().is_some_and(|dep| {
-            let entry = dep.lock();
-            entry.entry_ref == entry_ref
-                && entry.connection_id == conn_id
-                && entry.state == node_tables::ConnState::Pending
-        });
-        let mld = if aborts { tables.take_mld(name) } else { None };
-        let result = tables
-            .abort_pending(name, conn_id, entry_ref)
-            .ok_or_else(badarg)?;
-        (result, mld)
-    };
-    let runtime = process.runtime;
-    elink::links_connection_down(runtime, mld.clone());
-    emon::monitors_connection_down(runtime, mld.as_ref());
-    Ok(boolean(result))
+    let result = abort_pending_connection_locally(process.runtime, name, conn_id, entry_ref)?;
+    Ok(boolean(result.ok_or_else(badarg)?))
 }
 
 fn parse_dhandle(term: Term) -> Result<(u32, u64), VmError> {
@@ -311,7 +292,7 @@ fn suspend_nodeup(
     args: &[Term],
 ) -> Result<Term, VmError> {
     debug_assert!(entry.suspended_nodeup.is_none());
-    entry.suspended_nodeup = Some(ctx.erts_suspend(process));
+    entry.suspended_nodeup = Some(ctx.erts_suspend());
     Err(crate::natives::bif::erts_bif_yield(
         process,
         crate::bif_table::bif_index("erts_internal", "create_dist_channel", 3),
@@ -1331,8 +1312,32 @@ pub(crate) fn dsig_prepare(
     connect: bool,
     suspend: bool,
 ) -> Result<DsigPrepare, VmError> {
+    let entry = match dsig_prepare_locked(process, ctx, dep, connect, suspend)? {
+        Ok(entry) => entry,
+        Err(result) => return Ok(result),
+    };
+    Ok(match entry.mld.clone() {
+        Some(mld) => DsigPrepare::Connected {
+            connection_id: entry.connection_id,
+            mld,
+            connected: entry.state == node_tables::ConnState::Connected,
+            dflags: entry.dflags(),
+        },
+        None => DsigPrepare::NotConnected,
+    })
+}
+
+/// `erts_dsig_prepare` with `ERTS_DSP_RLOCK`: the success result keeps the entry locked.
+// Port of erts/emulator/beam/dist.c (erts_dsig_prepare), OTP-29.1.1.
+pub(crate) fn dsig_prepare_locked<'d>(
+    process: &mut Process,
+    ctx: &mut RunCtx<'_, crate::Process>,
+    dep: &'d node_tables::DistEntryRef,
+    connect: bool,
+    suspend: bool,
+) -> Result<Result<parking_lot::MutexGuard<'d, node_tables::NodeEntry>, DsigPrepare>, VmError> {
     if !node_tables::is_alive() {
-        return Ok(DsigPrepare::NotAlive);
+        return Ok(Err(DsigPrepare::NotAlive));
     }
     loop {
         use node_tables::ConnState::{Connected, Exiting, Idle, Pending};
@@ -1340,26 +1345,18 @@ pub(crate) fn dsig_prepare(
         match entry.state {
             Connected | Pending => {
                 if !suspend && entry.dist.as_ref().is_some_and(|state| state.busy) {
-                    return Ok(DsigPrepare::WouldSuspend);
+                    return Ok(Err(DsigPrepare::WouldSuspend));
                 }
-                return Ok(match entry.mld.clone() {
-                    Some(mld) => DsigPrepare::Connected {
-                        connection_id: entry.connection_id,
-                        mld,
-                        connected: entry.state == Connected,
-                        dflags: entry.dflags(),
-                    },
-                    None => DsigPrepare::NotConnected,
-                });
+                return Ok(Ok(entry));
             }
-            Exiting => return Ok(DsigPrepare::NotConnected),
-            Idle if !connect => return Ok(DsigPrepare::NotConnected),
+            Exiting => return Ok(Err(DsigPrepare::NotConnected)),
+            Idle if !connect => return Ok(Err(DsigPrepare::NotConnected)),
             Idle => entry.set_pending(),
         };
         let (conn_id, entry_ref) = (entry.connection_id, entry.entry_ref);
         drop(entry);
         if !notify_auto_connect(process, ctx, dep, conn_id, entry_ref)? {
-            return Ok(DsigPrepare::NotAlive);
+            return Ok(Err(DsigPrepare::NotAlive));
         }
     }
 }
@@ -1623,23 +1620,12 @@ fn abort_pending_connection_locally(
     node: &str,
     conn_id: u32,
     entry_ref: u64,
-) -> Result<(), VmError> {
-    let mld = {
-        let mut tables = node_tables::lock();
-        let dep = node_tables::find_dist_entry(node);
-        let aborts = dep.as_ref().is_some_and(|dep| {
-            let entry = dep.lock();
-            entry.entry_ref == entry_ref
-                && entry.connection_id == conn_id
-                && entry.state == node_tables::ConnState::Pending
-        });
-        let mld = if aborts { tables.take_mld(node) } else { None };
-        let _ = tables.abort_pending(node, conn_id, entry_ref);
-        mld
+) -> Result<Option<bool>, VmError> {
+    let Some((result, mld)) = node_tables::abort_pending(node, conn_id, entry_ref) else {
+        return Ok(None);
     };
-    elink::links_connection_down(runtime, mld.clone());
-    emon::monitors_connection_down(runtime, mld.as_ref());
-    Ok(())
+    schedule_con_monitor_link_seq_cleanup(runtime, mld, raw::DistSeqTree::default(), None)?;
+    Ok(Some(result))
 }
 
 /// `net_kernel` exited: kill every distribution controller port, abort the pending
@@ -1876,7 +1862,6 @@ pub(crate) fn erts_do_net_exits_ctrl(
     } else {
         owned(reason)?
     };
-    let node = node_tables::dist_entry_name_text(dep.sysname);
     if let DistCid::Port(port_id) = cid {
         // A scheduled dist command task is aborted (erts_port_task_abort(&dep->dist_cmd));
         // `dist_cmd_scheduled` stays set so none is scheduled again.
@@ -1895,8 +1880,7 @@ pub(crate) fn erts_do_net_exits_ctrl(
             });
         }
     }
-    let (cleanup, suspendees) = {
-        let tables = node_tables::lock();
+    let (dist, seq, nodedown, suspendees) = {
         let mut entry = dep.lock();
         let current = entry.dist.as_ref().is_some_and(|state| match cid {
             DistCid::Port(port_id) => state.port_id == Some(port_id),
@@ -1906,56 +1890,82 @@ pub(crate) fn erts_do_net_exits_ctrl(
             return Ok(());
         }
         entry.state = node_tables::ConnState::Exiting;
-        let mld = entry.mld.take();
+        let dist = entry.mld.take();
         let seq = std::mem::take(&mut entry.sequences);
         let suspendees = get_suspended_on_de(&mut entry);
-        let cleanup = ErtsConMonLnkSeqCleanup {
+        let nodedown = DistNodeDown {
             dep: dep.clone(),
-            connection_id: entry.connection_id,
             visible: entry.visible,
-            mld,
-            seq,
-            yield_state: None,
-            node,
-            watchers: tables.node_watchers(&entry.name),
             reason: nodedown_reason,
         };
         entry.set_not_connected();
         entry.pending_nodedown = true;
-        (cleanup, suspendees)
+        (dist, seq, nodedown, suspendees)
     };
-    schedule_con_monitor_link_seq_cleanup(runtime, cleanup)?;
+    schedule_con_monitor_link_seq_cleanup(runtime, dist, seq, Some(nodedown))?;
     resume_dist_senders(runtime, suspendees);
     // Port of erts/emulator/beam/dist.c:1114 (erts_do_net_exits: dec_no_nodes).
     node_tables::dec_no_nodes(runtime);
     Ok(())
 }
 
-/// Detached distribution lists, tree, and node-down notification.
+/// Detached distribution lists and trees with the cursor of the current phase.
 // Port of erts/emulator/beam/dist.c (ErtsConMonLnkSeqCleanup), OTP-29.1.1.
 struct ErtsConMonLnkSeqCleanup {
-    dep: node_tables::DistEntryRef,
+    state: ErtsConMonLnkSeqCleanupState,
     connection_id: u32,
-    visible: bool,
-    mld: Option<Arc<crate::monitor_link::MonLnkDist>>,
+    dist: Option<crate::monitor_link::MonLnkDistCleanup>,
     seq: raw::DistSeqTree,
-    yield_state: Option<raw::SeqYieldState>,
-    node: String,
-    watchers: Vec<node_tables::NodeMonitor>,
+    nodedown: Option<DistNodeDown>,
+}
+
+type MonLnkListYieldState = crate::monitor_link::MonLnkListYieldState;
+type MonLnkTreeYieldState =
+    crate::monitor_link::MonLnkTreeYieldState<crate::proc_create::ProcessMonitor>;
+
+// Port of erts/emulator/beam/dist.c (ErtsConMonLnkSeqCleanupState), OTP-29.1.1.
+enum ErtsConMonLnkSeqCleanupState {
+    Links(MonLnkListYieldState),
+    Monitors(MonLnkListYieldState),
+    OnameMonitors(Option<MonLnkTreeYieldState>),
+    PendSpawnExitMonitors(Option<MonLnkTreeYieldState>),
+    Sequences(Option<raw::SeqYieldState>),
+    NodeMonitors,
+}
+
+// dist.c: the cost shared by link_connection_down and monitor_connection_down.
+const ERTS_MON_LNK_FIRE_REDS: isize = 40;
+
+struct DistNodeDown {
+    dep: node_tables::DistEntryRef,
+    visible: bool,
     reason: OwnedTerm,
 }
 
 // Port of erts/emulator/beam/dist.c (schedule_con_monitor_link_seq_cleanup), OTP-29.1.1.
 fn schedule_con_monitor_link_seq_cleanup(
     runtime: &'static crate::process::Runtime,
-    cleanup: ErtsConMonLnkSeqCleanup,
+    dist: Option<Arc<crate::monitor_link::MonLnkDist>>,
+    seq: raw::DistSeqTree,
+    nodedown: Option<DistNodeDown>,
 ) -> Result<(), VmError> {
+    if dist.is_none() && nodedown.is_none() && seq.is_empty() {
+        return Ok(());
+    }
     let scheduler = runtime.scheduler()?;
     let sched = arinsal_erts_process::current_normal_scheduler().map_or(1, |ix| ix + 1);
-    if let Some(mld) = &cleanup.mld {
-        mld.mark_dead();
-    }
-    let cleanup = raw::CmlCleanup::new(cleanup);
+    use ErtsConMonLnkSeqCleanupState::{Links, NodeMonitors};
+    let (state, connection_id) = match &dist {
+        Some(dist) => (Links(MonLnkListYieldState::default()), dist.connection_id),
+        None => (NodeMonitors, 0),
+    };
+    let cleanup = raw::CmlCleanup::new(ErtsConMonLnkSeqCleanup {
+        state,
+        connection_id,
+        dist: dist.map(crate::monitor_link::MonLnkDist::mark_dead),
+        seq,
+        nodedown,
+    });
     scheduler.erts_schedule_misc_aux_work(sched, move || {
         con_monitor_link_seq_cleanup(runtime, sched, cleanup);
     });
@@ -1971,38 +1981,100 @@ fn con_monitor_link_seq_cleanup(
     let Ok(scheduler) = runtime.scheduler() else {
         return;
     };
-    let state = cleanup.state_mut();
-    if let Some(mld) = state.mld.take() {
-        elink::links_connection_down(runtime, Some(Arc::clone(&mld)));
-        emon::monitors_connection_down(runtime, Some(&mld));
+    let cleanup_state = cleanup.state_mut();
+    let mut reds = arinsal_erts_process::CONTEXT_REDS_SYS as isize;
+    use ErtsConMonLnkSeqCleanupState::*;
+    loop {
+        let (remaining, next) = match &mut cleanup_state.state {
+            Links(cursor) => (
+                cleanup_state
+                    .dist
+                    .as_mut()
+                    .expect("detached mld")
+                    .links_foreach_delete_yielding(cursor, reds, |link| {
+                        elink::link_connection_down(runtime, link)
+                    }),
+                Monitors(MonLnkListYieldState::default()),
+            ),
+            Monitors(cursor) => (
+                cleanup_state
+                    .dist
+                    .as_mut()
+                    .expect("detached mld")
+                    .monitors_foreach_delete_yielding(cursor, reds, |monitor| {
+                        emon::monitor_connection_down(scheduler, monitor)
+                    }),
+                OnameMonitors(None),
+            ),
+            OnameMonitors(cursor) => (
+                cleanup_state
+                    .dist
+                    .as_mut()
+                    .expect("detached mld")
+                    .name_monitors_foreach_delete_yielding(cursor, reds, |monitor| {
+                        emon::monitor_connection_down(scheduler, monitor)
+                    }),
+                PendSpawnExitMonitors(None),
+            ),
+            PendSpawnExitMonitors(cursor) => {
+                let remaining = cleanup_state
+                    .dist
+                    .as_mut()
+                    .expect("detached mld")
+                    .pend_spawn_exit_foreach_delete_yielding(cursor, reds, |monitor| {
+                        emon::dist_pend_spawn_exit_connection_down(scheduler, monitor)
+                    });
+                if remaining > 0 {
+                    cleanup_state.dist = None;
+                }
+                (remaining, Sequences(None))
+            }
+            Sequences(cursor) => (
+                raw::erts_dist_seq_tree_foreach_delete_yielding(
+                    &mut cleanup_state.seq,
+                    cursor,
+                    reds,
+                ),
+                NodeMonitors,
+            ),
+            NodeMonitors => {
+                if let Some(DistNodeDown {
+                    dep,
+                    visible,
+                    reason,
+                }) = cleanup_state.nodedown.take()
+                {
+                    let node = node_tables::dist_entry_name_text(dep.sysname);
+                    let events = node_tables::NodeTables::nodes_monitor_events(
+                        "nodedown",
+                        &node,
+                        cleanup_state.connection_id,
+                        visible,
+                        Some(reason),
+                    );
+                    let _ = send_nodes_monitor_events(scheduler, events);
+                    let waiter = {
+                        let mut entry = dep.lock();
+                        entry.pending_nodedown = false;
+                        entry.suspended_nodeup.take()
+                    };
+                    drop(dep);
+                    if let Some(waiter) = waiter {
+                        waiter.erts_resume();
+                    }
+                }
+                return;
+            }
+        };
+        if remaining <= 0 {
+            break;
+        }
+        reds = remaining;
+        cleanup_state.state = next;
     }
-    let reds = arinsal_erts_process::CONTEXT_REDS_SYS as isize;
-    if raw::erts_dist_seq_tree_foreach_delete_yielding(&mut state.seq, &mut state.yield_state, reds)
-        <= 0
-    {
-        scheduler.erts_schedule_misc_aux_work(sched, move || {
-            con_monitor_link_seq_cleanup(runtime, sched, cleanup);
-        });
-        return;
-    }
-
-    let _ = notify_node_watchers(runtime, &state.node, std::mem::take(&mut state.watchers));
-    let events = node_tables::NodeTables::nodes_monitor_events(
-        "nodedown",
-        &state.node,
-        state.connection_id,
-        state.visible,
-        Some(std::mem::replace(&mut state.reason, OwnedTerm::Nil)),
-    );
-    let _ = send_nodes_monitor_events(scheduler, events);
-    let waiter = {
-        let mut entry = state.dep.lock();
-        entry.pending_nodedown = false;
-        entry.suspended_nodeup.take()
-    };
-    if let Some(waiter) = waiter {
-        waiter.erts_resume();
-    }
+    scheduler.erts_schedule_misc_aux_work(sched, move || {
+        con_monitor_link_seq_cleanup(runtime, sched, cleanup);
+    });
 }
 
 /// `erts_kill_dist_connection(dep, conn_id)`: a connected entry of that connection goes
@@ -2077,24 +2149,6 @@ fn schedule_kill_dist_ctrl_proc(
     let target = Arc::clone(&scheduler);
     scheduler
         .erts_schedule_misc_aux_work(sched_ix, move || kill_dist_ctrl_proc(&target, init, pid));
-    Ok(())
-}
-
-fn notify_node_watchers(
-    runtime: &crate::process::Runtime,
-    node: &str,
-    watchers: Vec<node_tables::NodeMonitor>,
-) -> Result<(), VmError> {
-    let node_atom = crate::atom_cache::put(node);
-    let sched = runtime.scheduler()?;
-    for watcher in watchers {
-        let mut heap = arinsal_term::ProcessHeap::with_words(16);
-        let term = TermBuilder::new(&mut heap)
-            .tuple(&[Term::atom(arinsal_term::atoms::NODEDOWN), node_atom])
-            .map_err(|_| badarg())?;
-        let message = Message::copy_from(term)?;
-        let _ = sched.send(watcher.pid, watcher.pid, message);
-    }
     Ok(())
 }
 

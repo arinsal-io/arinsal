@@ -368,6 +368,10 @@ pub struct EmulatorFlags {
     pub schedulers: Option<SchedulerCount>,
     /// `+dcg`: maximum number of decentralized counter groups.
     pub decentralized_counter_groups_limit: Option<usize>,
+    /// `+rg`: maximum number of reader groups.
+    pub reader_groups_limit: Option<usize>,
+    /// `+zebwt`: ETS mutex busy wait threshold.
+    pub ets_busy_wait_threshold: Option<String>,
     /// `+SDcpu`.
     pub dirty_cpu_schedulers: Option<SchedulerCount>,
     /// `+SDio`.
@@ -1389,6 +1393,16 @@ fn parse_emulator_flag(
         }
     };
     match name {
+        // Port of erts/emulator/beam/erl_init.c (erl_start, -rg), OTP-29.1.1.
+        "+rg" => {
+            let arg = value(true, &mut consumed)?.unwrap();
+            let limit = scan_i32(&arg)
+                .and_then(|(limit, _)| usize::try_from(limit).ok())
+                .ok_or_else(|| {
+                    ArgsError::ErlDiagnostic(format!("bad reader groups limit: {arg}"))
+                })?;
+            out.reader_groups_limit = Some(limit);
+        }
         // Port of erts/emulator/beam/erl_init.c (erl_start, -dcg), OTP-29.1.1.
         "+dcg" => {
             // erlexec forwards +dcg as one switch; a separate number goes to init.
@@ -1672,6 +1686,25 @@ fn parse_emulator_flag(
             }
             out.distribution_buffer_busy_limit = Some(limit as u64);
         }
+        // Port of erts/emulator/beam/erl_init.c (erl_start, -zebwt), OTP-29.1.1.
+        "+zebwt" => {
+            let threshold = value(true, &mut consumed)?.unwrap();
+            if !matches!(
+                threshold.as_str(),
+                "none"
+                    | "very_short"
+                    | "short"
+                    | "medium"
+                    | "long"
+                    | "very_long"
+                    | "extremely_long"
+            ) {
+                return Err(ArgsError::ErlDiagnostic(format!(
+                    "Invalid ets busy wait threshold: {threshold}"
+                )));
+            }
+            out.ets_busy_wait_threshold = Some(threshold);
+        }
         "+C" => {
             let v = value(true, &mut consumed)?.unwrap();
             out.time_warp = Some(match v.as_str() {
@@ -1903,9 +1936,9 @@ fn split_emulator_flag(token: &str) -> (&str, Option<&str>) {
         }
     }
     const PREFIXES: &[&str] = &[
-        "+SDPcpu", "+SDcpu", "+SDio", "+Spool", "+zhft", "+zdbbl", "+hmbs", "+hms", "+hpds",
-        "+Dibpl", "+JDdump", "+dcg", "+D", "+T", "+s", "+h", "+M", "+JP", "+fn", "+pc", "+pa",
-        "+SP", "+S", "+P", "+Q", "+t", "+C", "+c",
+        "+SDPcpu", "+SDcpu", "+SDio", "+Spool", "+zhft", "+zdbbl", "+zebwt", "+hmbs", "+hms",
+        "+hpds", "+Dibpl", "+JDdump", "+dcg", "+D", "+T", "+s", "+h", "+M", "+JP", "+fn", "+pc",
+        "+pa", "+SP", "+S", "+P", "+Q", "+t", "+C", "+c", "+rg",
     ];
     for prefix in PREFIXES {
         if let Some(rest) = token.strip_prefix(prefix) {
@@ -1943,10 +1976,8 @@ fn ignored_kind(name: &str) -> Option<bool> {
         "+IOPp",
         "+pc",
         "+pad",
-        "+rg",
         "+zdbbl",
         "+zdntgc",
-        "+zebwt",
         "+zosrl",
         "+zhft",
         "+h",

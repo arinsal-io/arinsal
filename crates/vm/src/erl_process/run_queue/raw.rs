@@ -13,18 +13,19 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::cell::UnsafeCell;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, Ordering};
 
 use crate::drv::Port;
 use crate::drv::ports::raw::{PortList, PortPtr};
 use crate::erl_process::{
-    Inner, PROC_QUEUES, Process, Task, process_state_offset, psflg, queue_index,
-    try_change_runq_proc,
+    Inner, PROC_QUEUES, Process, Task, psflg, queue_index, try_change_runq_proc,
 };
 use crate::proc_ref::ProcPtr;
+use crate::run_queue::ProcQueues;
 use arinsal_alloc::typed::{
     ErtsAlcType, erts_alloc_enomem, fix_alloc_payload_at, fix_free_payload_at,
 };
+use arinsal_term::NativeAbi;
 
 /// A port on its run queue, being migrated, or executing on this scheduler.
 pub(crate) fn port_ref(port: &PortPtr) -> &Port {
@@ -367,14 +368,15 @@ impl Drop for MigrationPaths {
     }
 }
 
-/// Tag bit of a node address that names a [`Proxy`].
-/// The `next` link (`Process.next`, erl_process.h:1104) and queue state in a process (or
-/// proxy). Relaxed atomics: all accesses are under the run queue lock, which orders them.
-#[derive(Default)]
-pub(crate) struct RqLink {
-    next: AtomicPtr<()>,
-    /// `Process.schedule_count`.
-    schedule_count: AtomicU8,
+impl<T: Task> Inner<T> {
+    /// Resolve the normal run queue pointer in `p->run_queue` for one of this runtime's processes.
+    // Port of erts/emulator/beam/erl_process.h (erts_get_runq_proc), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn process_runq(&self, rq: *mut ()) -> &ProcQueues<T> {
+        // SAFETY: binding, spawn, migration and evacuation assign only pointers into this
+        // runtime's stable run queue array. Borrowing Inner keeps that array alive.
+        unsafe { &*rq.cast::<ProcQueues<T>>() }
+    }
 }
 
 /// Allocate a Process proxy or reuse the one selected by this call to `erts_schedule`.
@@ -405,26 +407,23 @@ pub(crate) fn make_proxy_proc<T: Task>(
                 fix_alloc_payload_at(arinsal_alloc::thread_alloc_ix(), ErtsAlcType::PROC, size)
                     .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::PROC, size));
             let process = NonNull::new(payload.cast::<Process<T>>()).expect("process allocation");
-            let raw = process.as_ptr();
+            let abi = ProcPtr { process }.native_abi_ptr();
             // SAFETY: this is a fresh, aligned Process allocation. The proxy uses only
             // the fields explicitly initialized here and below.
             unsafe {
-                raw.byte_add(process_state_offset::<T>())
-                    .cast::<AtomicU32>()
-                    .write(AtomicU32::new(state));
-                (&raw mut (*raw).shared.run_queue).write(AtomicUsize::new(run_queue));
-                (&raw mut (*raw).shared.rq_link).write(RqLink::default());
+                (&raw mut (*abi).state).write(AtomicU32::new(state));
+                (&raw mut (*abi).run_queue).write(AtomicPtr::new(run_queue));
             }
             ProcPtr { process }
         }
     };
-    let raw = proxy.process.as_ptr();
     // SAFETY: the proxy is detached and exclusively owned by this call. Both fields
     // are written directly without creating a reference to the partial Process.
     unsafe {
-        raw.byte_add(T::COMMON_ID_OFFSET).cast::<u64>().write(id);
-        let u = std::cell::UnsafeCell::raw_get(&raw const (*raw).u);
-        (&raw mut (*u).real_proc).write(process);
+        let abi = proxy.native_abi_ptr();
+        (&raw mut (*abi).self_pid).write(id);
+        let u = std::cell::UnsafeCell::raw_get(&raw const (*abi).u);
+        (&raw mut (*u).real_proc).write(process.process.as_ptr().cast());
     }
     std::mem::forget(process.inc_refc());
     proxy
@@ -439,6 +438,15 @@ pub(crate) fn free_proxy_proc<T: Task>(proxy: ProcPtr<T>) {
 }
 
 impl<T: Task> ProcPtr<T> {
+    /// The fields of `struct process` at fixed offsets, also used by a partial proxy.
+    #[inline(always)]
+    fn native_abi_ptr(&self) -> *mut NativeAbi {
+        self.process
+            .as_ptr()
+            .wrapping_byte_add(T::COMMON_ID_OFFSET)
+            .cast()
+    }
+
     /// State of a linked or detached process, including a partially initialized proxy.
     #[inline(always)]
     pub(crate) fn runq_state(&self, order: Ordering) -> u32 {
@@ -449,13 +457,7 @@ impl<T: Task> ProcPtr<T> {
     fn state_word(&self) -> &AtomicU32 {
         // SAFETY: both a real process and a proxy initialize p->state at this offset
         // before publication. Linking or detaching preserves the allocation's lifetime.
-        unsafe {
-            &*self
-                .process
-                .as_ptr()
-                .byte_add(process_state_offset::<T>())
-                .cast::<AtomicU32>()
-        }
+        unsafe { &(*self.native_abi_ptr()).state }
     }
 
     /// Read `proxy->u.real_proc` after observing ERTS_PSFLG_PROXY in the state word.
@@ -464,41 +466,47 @@ impl<T: Task> ProcPtr<T> {
         // SAFETY: a proxy initializes this field before it becomes reachable and
         // retains the referenced process until its detached allocation is freed.
         unsafe {
-            let u = std::cell::UnsafeCell::raw_get(&raw const (*self.process.as_ptr()).u);
-            (&raw const (*u).real_proc).read()
+            let u = std::cell::UnsafeCell::raw_get(&raw const (*self.native_abi_ptr()).u);
+            Self {
+                process: NonNull::new_unchecked((*u).real_proc.cast()),
+            }
         }
     }
 
     #[inline(always)]
-    fn rq_link(&self) -> &RqLink {
-        // SAFETY: both kinds of Process allocation initialize the link before publication.
-        unsafe { &(*self.process.as_ptr()).shared.rq_link }
+    fn schedule_count(&self) -> &AtomicU8 {
+        // SAFETY: the queue first writes this field when it enqueues the process or proxy.
+        unsafe { &(*self.native_abi_ptr()).schedule_count }
     }
 
     #[inline(always)]
-    fn run_queue_word(&self) -> &AtomicUsize {
+    pub(super) fn run_queue_word(&self) -> &AtomicPtr<()> {
         // SAFETY: both kinds of Process allocation initialize p->run_queue before publication.
-        unsafe { &(*self.process.as_ptr()).shared.run_queue }
+        unsafe { &(*self.native_abi_ptr()).run_queue }
     }
 
     /// `erts_try_change_runq_proc` on the process or proxy reached through its intrusive link.
     #[inline]
-    pub(crate) fn try_change_runq_proc(&self, rq: usize) -> bool {
+    pub(crate) fn try_change_runq_proc(&self, rq: &ProcQueues<T>) -> bool {
         try_change_runq_proc(self.run_queue_word(), rq)
     }
 
     #[inline(always)]
     fn next(&self) -> Option<Self> {
-        NonNull::new(self.rq_link().next.load(Ordering::Relaxed).cast())
-            .map(|process| Self { process })
+        // SAFETY: linking initializes p->next before this node becomes reachable.
+        let next = unsafe { &(*self.native_abi_ptr()).next };
+        NonNull::new(next.load(Ordering::Relaxed).cast()).map(|process| Self { process })
     }
 
     #[inline(always)]
     fn set_next(&self, next: Option<Self>) {
-        self.rq_link().next.store(
-            next.map_or(std::ptr::null_mut(), Self::into_raw),
-            Ordering::Relaxed,
-        );
+        // SAFETY: the detached node or its locked run queue owns the link. AtomicPtr has
+        // no destructor, and this also initializes the field on a proxy's first enqueue.
+        unsafe {
+            (&raw mut (*self.native_abi_ptr()).next).write(AtomicPtr::new(
+                next.map_or(std::ptr::null_mut(), Self::into_raw),
+            ));
+        }
     }
 }
 
@@ -749,9 +757,10 @@ impl<T: Task> Lists<T> {
         } else {
             1
         };
-        p.rq_link()
-            .schedule_count
-            .store(schedule_count, Ordering::Relaxed);
+        // SAFETY: the caller holds the run queue lock and owns this detached entry.
+        unsafe {
+            (&raw mut (*p.native_abi_ptr()).schedule_count).write(AtomicU8::new(schedule_count));
+        }
         self.prio[queue_index(prio)].push_back(p);
     }
 
@@ -774,7 +783,7 @@ impl<T: Task> Lists<T> {
     pub(crate) fn check_requeue_process(&mut self, queue: usize) -> bool {
         let rpq = &mut self.prio[queue];
         let p = rpq.first.expect("occupied run queue");
-        let count = &p.rq_link().schedule_count;
+        let count = p.schedule_count();
         let left = count.load(Ordering::Relaxed) - 1;
         count.store(left, Ordering::Relaxed);
         if left == 0 {
@@ -793,7 +802,7 @@ impl<T: Task> Lists<T> {
 
     /// Unlink the first process at the requested priority that can change run queues.
     // Port of erts/emulator/beam/erl_process.c:4180 (immigrate), OTP-29.1.1.
-    pub(crate) fn immigrate(&mut self, prio: usize, to: usize) -> Option<ProcPtr<T>> {
+    pub(crate) fn immigrate(&mut self, prio: usize, to: &ProcQueues<T>) -> Option<ProcPtr<T>> {
         let rpq = &mut self.prio[queue_index(prio)];
         let mut prev = None;
         let mut next = rpq.first;
@@ -815,7 +824,7 @@ impl<T: Task> Lists<T> {
         &mut self,
         queue: usize,
         mut max: usize,
-        to: usize,
+        to: &ProcQueues<T>,
     ) -> ProcessChain<T> {
         let mut chain = ProcessChain {
             queue,

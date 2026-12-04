@@ -415,18 +415,37 @@ fn message_node_prefix_matches_erl_message_h() {
     );
 }
 
-/// Live `Process` fields native fragments read in the 768-byte erts prefix.
-/// erts 29.1.1 x86_64: `def_arg_reg[5]` 184, `sig_qs.save` 328, `state` 624.
+/// Live `Process` fields the scheduler and native fragments read in the 768-byte erts prefix.
 #[test]
 fn live_process_fields_in_native_prefix_match_erts() {
     let fields = [
+        (
+            "schedule_count",
+            132usize,
+            std::mem::offset_of!(crate::Process, heap.abi.schedule_count),
+        ),
         (
             "def_arg_reg[5]",
             184usize,
             super::PROCESS_DEF_ARG_REG5_OFFSET,
         ),
+        (
+            "next",
+            296,
+            std::mem::offset_of!(crate::Process, heap.abi.next),
+        ),
         ("sig_qs.save", 328, super::PROCESS_SIGQ_SAVE_OFFSET),
         ("state", 624, super::PROCESS_STATE_OFFSET),
+        (
+            "xstate",
+            628,
+            std::mem::offset_of!(crate::Process, heap.abi.xstate),
+        ),
+        (
+            "run_queue",
+            752,
+            std::mem::offset_of!(crate::Process, heap.abi.run_queue),
+        ),
     ];
     for (name, erts, ours) in fields {
         eprintln!("{name}: erts={erts} arinsal={ours}");

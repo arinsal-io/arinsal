@@ -571,10 +571,6 @@ impl arinsal_sched::SignalMessage for Message {
     type TraceSession = crate::TraceSessionPointer;
     type TraceSessionOwner = crate::TraceSessionRef;
     type MonitorHalf = crate::proc_create::ProcessMonitor;
-    // `p->state` is `NativeAbi.state` of the process prefix (PROCESS_STATE_OFFSET).
-    const STATE_WORD_DELTA: Option<isize> =
-        Some(arinsal_sched::state_word_delta::<crate::Process>());
-
     fn monitor_reference(half: &Self::MonitorHalf) -> u64 {
         half.view().reference()
     }

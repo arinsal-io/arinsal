@@ -8,6 +8,7 @@
 
 use super::{Event, Incoming, Pid, ProcShared, Process, SignalMessage, Task};
 use crate::ptab_slot::Progress;
+use arinsal_term::NativeAbi;
 use raw::ProcLockGuard;
 use std::any::TypeId;
 use std::marker::PhantomData;
@@ -207,13 +208,13 @@ impl ErasedProcPtr {
 /// the same way erts copies a `Process *`.
 pub struct SignalProbe<M: SignalMessage> {
     input: NonNull<Incoming<Event<M>>>,
-    flags: NonNull<AtomicU32>,
-    timer: NonNull<crate::ReceiveTimer>,
+    /// The process prefix containing `p->common.timer`, `p->state` and `p->xstate`.
+    native: *const NativeAbi,
     /// The thread progress domain the process's signal buffers are read through.
     progress: NonNull<Progress>,
     /// The process struct itself, for the scheduling fields its own BIFs change
     /// (`process_flag(priority | scheduler | message_queue_data, _)` on `c_p`).
-    shared: NonNull<crate::ProcShared<M>>,
+    shared: NonNull<ProcShared<M>>,
     /// `c_p`: the process struct, whose task prefix holds `p->common.id`, and the type of
     /// its task, checked when the struct is named again ([`SignalProbe::process`]).
     process: NonNull<()>,
@@ -239,8 +240,7 @@ impl<M: SignalMessage> SignalProbe<M> {
     pub(crate) fn of<T: Task<Message = M>>(process: &ProcRef<T>, progress: &Progress) -> Self {
         Self {
             input: NonNull::from(&process.input),
-            flags: NonNull::from(&process.exit_flags),
-            timer: NonNull::from(&process.rtimer),
+            native: process.native_abi_ptr(),
             progress: NonNull::from(progress),
             shared: NonNull::from(&process.shared),
             process: process.process.cast(),
@@ -275,23 +275,13 @@ impl<M: SignalMessage> SignalProbe<M> {
     }
 
     /// The shared process struct this probe points into (`c_p` without the task cell).
-    pub(crate) fn shared(&self) -> &crate::ProcShared<M> {
+    pub(crate) fn shared(&self) -> &ProcShared<M> {
         self.field(self.shared)
     }
 
     /// The thread progress domain of the runtime the process lives in.
     pub(crate) fn progress(&self) -> &Progress {
         self.field(self.progress)
-    }
-
-    /// The process's state flags.
-    pub(crate) fn flags(&self) -> &AtomicU32 {
-        self.field(self.flags)
-    }
-
-    /// The process's receive timer.
-    pub(crate) fn timer(&self) -> &crate::ReceiveTimer {
-        self.field(self.timer)
     }
 }
 
@@ -321,12 +311,6 @@ impl<'a, T: Task> CP<'a, T> {
         }
     }
 
-    /// The scheduler-side part of the process (`p->state`, signal queues, flags).
-    #[inline(always)]
-    pub(crate) fn shared(&self) -> &'a ProcShared<T::Message> {
-        &self.p.shared
-    }
-
     /// The complete process allocation (`esdp->current_process` at schedule-in).
     // Port of erts/emulator/beam/erl_process.h (ErtsSchedulerData_.current_process), OTP-29.1.1.
     #[inline(always)]
@@ -348,14 +332,14 @@ impl<'a, T: Task> CP<'a, T> {
     /// `c_p->state` ([`crate::psflg`]).
     #[inline(always)]
     pub fn state(&self) -> &'a AtomicU32 {
-        self.shared().input.state()
+        self.p.proc_state()
     }
 
     /// A wait outside a receive: clear `ERTS_PSFLG_ACTIVE` under the msgq lock unless signals
     /// are queued (erts_hibernate). Returns whether it was cleared.
     // Port of erts/emulator/beam/beam_common.c:1584-1596 (erts_hibernate), OTP-29.1.1.
     pub fn clear_active_unless_queued(&self) -> bool {
-        self.shared().input.clear_active_unless_queued()
+        self.p.clear_active_unless_queued()
     }
 }
 
@@ -389,7 +373,7 @@ impl<T: Task> TaskCell<T> {
     ) -> Result<(), E> {
         assert!(!self.initialized, "a task is written once");
         let task = self.task.write(init()?);
-        raw::set_common_id(task, pid);
+        raw::early_init_process_struct(task, pid);
         task.init_in_place(pid);
         self.initialized = true;
         Ok(())

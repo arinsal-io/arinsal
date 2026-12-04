@@ -1349,13 +1349,13 @@ mod tests {
 
     /// A task type for the run queues the balance tests create.
     struct IdleTask {
-        id: u64,
+        abi: arinsal_term::NativeAbi,
     }
 
     impl Task for IdleTask {
-        const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
-        fn common_id_mut(&mut self) -> &mut u64 {
-            &mut self.id
+        const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, abi);
+        fn native_abi_mut(&mut self) -> &mut arinsal_term::NativeAbi {
+            &mut self.abi
         }
         type Message = ();
         type SchedulerData = ();

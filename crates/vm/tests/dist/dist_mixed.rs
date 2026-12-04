@@ -1310,6 +1310,121 @@ fn local_eval(arinsal: bool, distributed: bool, expression: &str, marker: &str) 
     }
 }
 
+#[test]
+fn dist_monitor_node_registrations_belong_to_one_connection() {
+    let _serial = serial_test();
+    let expression = r#"
+        N = distclean_monitor_controller@localhost,
+        Flags = element(2, erts_internal:get_dflags()) bor 1,
+        Parent = self(),
+        Start = fun() ->
+            Controller = spawn(fun() ->
+                _ = erts_internal:new_connection(N),
+                D = erlang:setnode(N, self(), {Flags, 1}),
+                ok = erlang:dist_ctrl_input_handler(D, self()),
+                Parent ! {controller_ready, self()},
+                receive stop -> ok end
+            end),
+            receive {controller_ready, Controller} -> Controller
+            after 10000 -> exit(no_controller) end
+        end,
+        CountDown = fun CountDown(Count) ->
+            receive
+                {nodedown, N} -> CountDown(Count + 1);
+                {nodedown, N, #{connection_id := _}} -> Count
+            after 10000 -> exit(no_global_nodedown) end
+        end,
+        ok = net_kernel:monitor_nodes(true, #{connection_id => true}),
+        First = Start(),
+        true = erlang:monitor_node(N, true),
+        true = erlang:monitor_node(N, true, []),
+        First ! stop,
+        A = CountDown(0),
+        Second = Start(),
+        Second ! stop,
+        B = CountDown(0),
+        Third = Start(),
+        process_flag(message_queue_data, off_heap),
+        true = erlang:monitor_node(N, true, [allow_passive_connect]),
+        true = erlang:monitor_node(N, true),
+        true = erlang:monitor_node(N, false),
+        {Watcher, WatcherRef} = spawn_monitor(fun() -> true = erlang:monitor_node(N, true), ok end),
+        receive {'DOWN', WatcherRef, process, Watcher, normal} -> ok
+        after 10000 -> exit(no_watcher_exit) end,
+        Third ! stop,
+        C = CountDown(0),
+        Pending = erts_internal:new_connection(N),
+        true = erlang:monitor_node(N, true),
+        true = erts_internal:abort_pending_connection(N, Pending),
+        D = receive {nodedown, N} -> 1 after 10000 -> exit(no_pending_nodedown) end,
+        Fourth = Start(),
+        Fourth ! stop,
+        E = CountDown(0),
+        io:format("DIST_NODE_MONITOR ~w ~w~n", [{A,B}, {C,D,E}])
+    "#;
+    let marker = "DIST_NODE_MONITOR";
+    let expected = local_eval(false, true, expression, marker);
+    assert_eq!(expected, "DIST_NODE_MONITOR {2,0} {1,1,0}");
+    assert_eq!(local_eval(true, true, expression, marker), expected);
+}
+
+#[test]
+fn dist_cleanup_yields_with_links_and_named_monitors() {
+    let _serial = serial_test();
+    let expression = r#"
+        N = distclean_walk_controller@localhost,
+        Flags = element(2, erts_internal:get_dflags()) bor 1,
+        Parent = self(),
+        Name = distclean_watched,
+        true = register(Name, Parent),
+        process_flag(trap_exit, true),
+        Count = 121,
+        NodeBin = atom_to_binary(N),
+        NodeSize = byte_size(NodeBin),
+        RemotePid = fun(I) ->
+            binary_to_term(<<131,88,100,NodeSize:16,NodeBin/binary,I:32,0:32,1:32>>)
+        end,
+        RemoteRef = fun(I) ->
+            binary_to_term(<<131,90,3:16,100,NodeSize:16,NodeBin/binary,1:32,I:32,0:32,0:32>>)
+        end,
+        ok = net_kernel:monitor_nodes(true),
+        Controller = spawn(fun() ->
+            _ = erts_internal:new_connection(N),
+            D = erlang:setnode(N, self(), {Flags, 1}),
+            ok = erlang:dist_ctrl_input_handler(D, self()),
+            lists:foreach(fun(I) ->
+                <<131,Body/binary>> = term_to_binary({19,RemotePid(I),Name,RemoteRef(I)}),
+                ok = erlang:dist_ctrl_put_data(D, <<131,68,0,Body/binary>>)
+            end, lists:seq(1,Count)),
+            Parent ! named_monitors_ready,
+            receive stop -> ok end
+        end),
+        receive {nodeup,N} -> ok after 10000 -> exit(no_nodeup) end,
+        receive named_monitors_ready -> ok after 10000 -> exit(no_named_monitors) end,
+        {monitored_by, Before} = process_info(self(), monitored_by),
+        lists:foreach(fun(I) ->
+            P = RemotePid(I),
+            true = link(P),
+            _ = monitor(process,P)
+        end, lists:seq(1,Count)),
+        Controller ! stop,
+        CountDown = fun F(Links, Mons) ->
+            receive
+                {'EXIT',Pid,noconnection} when node(Pid) =:= N -> F(Links+1, Mons);
+                {'DOWN',_,process,Pid,noconnection} when node(Pid) =:= N -> F(Links, Mons+1);
+                {nodedown,N} -> {Links, Mons}
+            after 10000 -> exit({no_nodedown,Links,Mons}) end
+        end,
+        {L,M} = CountDown(0,0),
+        {monitored_by, After} = process_info(self(), monitored_by),
+        io:format("DIST_CLEANUP_WALK ~w~n", [{L,M,length(Before),length(After)}])
+    "#;
+    let marker = "DIST_CLEANUP_WALK";
+    let expected = local_eval(false, true, expression, marker);
+    assert_eq!(expected, "DIST_CLEANUP_WALK {121,121,121,0}");
+    assert_eq!(local_eval(true, true, expression, marker), expected);
+}
+
 /// link/1, monitor/2, send and spawn_request towards a node that cannot be reached: the
 /// node is not alive, it is alive but the node does not exist, or `net_kernel` is gone so the
 /// auto-connect fails (bif.c link_opt and monitor on ERTS_DSIG_PREP_NOT_ALIVE /

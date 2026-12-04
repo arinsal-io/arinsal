@@ -286,11 +286,37 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
         traced: bool,
     ) {
         let node = raw::into_node(message);
-        let next = raw::next_field(node);
+        self.insert_messages(field, node, raw::next_field(node), 1, traced);
+    }
+
+    /// Link the prepared nodedown messages as one batch at the former signal position.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (convert_to_msgs, insert_messages), OTP-29.1.1.
+    pub(crate) fn insert_converted_messages(
+        &mut self,
+        field: NextField,
+        messages: &mut SignalQueue<T>,
+        traced: bool,
+    ) {
+        debug_assert!(!messages.has_non_messages());
+        let first = messages
+            .first_node()
+            .expect("at least one converted message");
+        self.insert_messages(field, first, messages.last, messages.mlenoffs, traced);
+        messages.reset();
+    }
+
+    fn insert_messages(
+        &mut self,
+        field: NextField,
+        first: NodePtr,
+        next: InqField,
+        count: isize,
+        traced: bool,
+    ) {
         let q = self.q_mut();
         let following = raw::load_next(field.0);
         raw::store_next(next, following);
-        raw::store_next(field.0, Some(node));
+        raw::store_next(field.0, Some(first));
         if q.cont_last == field.0 {
             q.cont_last = next;
         }
@@ -300,7 +326,7 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
         if q.nmsigs_last == field.0 {
             q.nmsigs_last = next;
         }
-        self.inc_converted_msgs_len(traced);
+        self.inc_converted_msgs_len(count, traced);
     }
 
     /// Replace the selected non-message signal with the message `msg` and give the signal
@@ -334,15 +360,15 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
         debug_assert_eq!(raw::load_next(q.nmsigs_next), Some(node));
         q.nmsigs_next = Sig::specific(node);
         OwnedSignal::<T>::convert_to_message_of(sig, words);
-        self.inc_converted_msgs_len(traced);
+        self.inc_converted_msgs_len(1, traced);
     }
 
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (inc_converted_msgs_len), OTP-29.1.1.
-    fn inc_converted_msgs_len(&mut self, traced: bool) {
+    fn inc_converted_msgs_len(&mut self, count: isize, traced: bool) {
         if traced {
-            self.change_mlenoffs(1);
+            self.change_mlenoffs(count);
         } else {
-            raw::privq_inner_mut(self.qs.as_ptr()).len += 1;
+            raw::privq_inner_mut(self.qs.as_ptr()).len += count as usize;
         }
     }
 

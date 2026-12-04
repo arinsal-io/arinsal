@@ -487,6 +487,21 @@ impl<T: InSignal> SignalQueue<T> {
         self.enqueue_signals(signal, None, null_mut(), num_msgs);
     }
 
+    /// Prepend a prepared message to the batch built by `convert_to_nodedown_messages`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (convert_to_nodedown_messages), OTP-29.1.1.
+    pub(crate) fn prepend_message_node(&mut self, message: OwnedSignal<T>) {
+        debug_assert!(message.is_message() && !self.has_non_messages());
+        let node = raw::into_node(message);
+        let next = raw::next_field(node);
+        let first = self.first_node();
+        if first.is_none() {
+            self.last = next;
+        }
+        raw::store_next(next, first);
+        raw::store_next(self.first_field(), Some(node));
+        self.mlenoffs += 1;
+    }
+
     /// Allocate a node for `value` and link it at the end.
     pub fn push_back(&mut self, value: T) {
         self.push_back_node(value.into_node());

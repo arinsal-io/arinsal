@@ -2133,32 +2133,7 @@ pub(crate) fn internal_state_get(
                     .int_from_i128(i128::from(checks)),
             )
         }
-        Some("monitoring_nodes") => {
-            let runtime = process.runtime;
-            let pids = runtime.process_pids();
-            let mut by_pid = pids
-                .into_iter()
-                .map(|pid| (pid, Vec::<Term>::new()))
-                .collect::<std::collections::BTreeMap<_, _>>();
-            let tables = crate::node_tables::lock();
-            for monitor in &tables.monitors {
-                if let Some(nodes) = by_pid.get_mut(&monitor.pid)
-                    && let Ok(node) = global_atoms().intern(&monitor.node)
-                {
-                    let node = Term::atom(node);
-                    if !nodes.contains(&node) {
-                        nodes.push(node);
-                    }
-                }
-            }
-            let mut entries = Vec::with_capacity(by_pid.len());
-            for (pid, nodes) in by_pid {
-                let Some(pid) = pid.to_term() else { continue };
-                let nodes = list(process, &nodes);
-                entries.push(tuple(process, &[pid, nodes]));
-            }
-            Ok(list(process, &entries))
-        }
+        Some("monitoring_nodes") => crate::node_tables::erts_processes_monitoring_nodes(process),
         Some("node_and_dist_references") => Ok(node_and_dist_references(process)),
         Some("memory") => {
             // Port of erts/emulator/beam/erl_bif_info.c (get_internal_state_1), OTP-29.1.1.
@@ -2324,7 +2299,7 @@ pub(crate) fn internal_state_set(
             }
             _ => return Ok(erts_bif_prep_error(process, EXC_BADARG)),
         };
-        if !ctx.erts_debug_wait_completed(process, flags) {
+        if !ctx.erts_debug_wait_completed(flags) {
             return Ok(erts_bif_prep_error(process, EXC_SYSTEM_LIMIT));
         }
         // erl_bif_info.c:5260-5261: ERTS_BIF_YIELD_RETURN (ERTS_VBUMP_ALL_REDS).

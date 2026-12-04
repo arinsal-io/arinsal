@@ -15,21 +15,6 @@ use std::mem::{MaybeUninit, align_of, size_of};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-/// The word `delta` bytes from the in-queue's own `state` field (`SignalHost::STATE_WORD_DELTA`).
-#[inline(always)]
-pub(super) fn prefix_word(own: &AtomicU32, delta: isize) -> &AtomicU32 {
-    // SAFETY: a host type with `STATE_WORD_DELTA` set has its in-queues only inside the process
-    // struct of its task (`Process<T>.shared.input`), where `delta` is the offset from this
-    // field to the prefix `state` word of the same struct (`state_word_delta`); the word is an
-    // aligned `AtomicU32` and lives as long as the struct.
-    unsafe {
-        &*std::ptr::from_ref(own)
-            .cast::<u8>()
-            .offset(delta)
-            .cast::<AtomicU32>()
-    }
-}
-
 // The C union pads the size to a cache line without raising the allocator alignment.
 // Port of erts/emulator/beam/erl_message.h (ErtsSignalInQueueBuffer), OTP-29.1.1.
 const CACHE_LINE_SIZE: usize = 64;

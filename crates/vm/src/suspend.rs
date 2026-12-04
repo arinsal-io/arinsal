@@ -88,7 +88,6 @@ pub(crate) fn suspend_remote(
     if let Ok(scheduler) = process.runtime.scheduler() {
         match scheduler.suspend_signal_free(
             target,
-            Process::sig_cont_empty,
             |rp| rp.runtime.erts_pause_proc_timer(rp),
             |rp| {
                 let half = target_half.take().expect("new suspend target half");

@@ -247,18 +247,11 @@ pub(crate) fn send_link_exit_noconnection(runtime: &crate::process::Runtime, dis
     drop(dist_half);
 }
 
-/// The links of a connection that went down (dist.c link_connection_down for each link of
-/// `mld->links`).
-pub(super) fn links_connection_down(
-    runtime: &crate::process::Runtime,
-    mld: Option<Arc<crate::monitor_link::MonLnkDist>>,
-) {
-    let Some(mld) = mld else {
-        return;
-    };
-    for dist_half in mld.take_links() {
-        send_link_exit_noconnection(runtime, dist_half);
-    }
+/// Send the connection-down signal for one detached link.
+// Port of erts/emulator/beam/dist.c (link_connection_down), OTP-29.1.1.
+pub(super) fn link_connection_down(runtime: &crate::process::Runtime, link: Link) -> isize {
+    send_link_exit_noconnection(runtime, link);
+    super::ERTS_MON_LNK_FIRE_REDS
 }
 
 /// Incoming `DOP_EXIT`/`DOP_PAYLOAD_EXIT` (`linked`) or `DOP_EXIT2`/`DOP_PAYLOAD_EXIT2` (also an

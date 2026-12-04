@@ -1094,9 +1094,15 @@ pub struct MonitorDataTagged<I: MonitorDataPart, O: MonitorDataPart, S> {
 pub struct MonitorDataExtended<I: MonitorDataPart, O: MonitorDataPart, S> {
     md: MonitorData<I, O, S>,
     u: MonitorExtendedData,
-    off_heap: UnsafeCell<usize>,
+    uptr: UnsafeCell<MonitorExtendedPointer>,
     dist: Option<std::sync::Arc<MonLnkDist>>,
     heap: [std::mem::MaybeUninit<u64>; 0],
+}
+
+#[repr(C)]
+union MonitorExtendedPointer {
+    off_heap: usize,
+    node_monitors: Option<NodePtr>,
 }
 
 #[repr(C)]
@@ -1283,6 +1289,8 @@ pub enum OriginMonitor {
     Suspend,
     /// `ERTS_MON_TYPE_RESOURCE`: its origin belongs to the resource monitor tree.
     Resource,
+    /// `ERTS_MON_TYPE_NODE`, keyed by the node name.
+    Node,
     /// `ERTS_MON_TYPE_NODES`, keyed by the node monitor options word.
     Nodes,
     /// `ERTS_MON_TYPE_PORT` with a port as the origin (`driver_monitor_process`): the process
@@ -1304,6 +1312,7 @@ impl OriginMonitor {
             Self::Alias => node_type::MONITOR_ALIAS,
             Self::Suspend => node_type::MONITOR_SUSPEND,
             Self::Resource => node_type::MONITOR_RESOURCE,
+            Self::Node => node_type::MONITOR_NODE,
             Self::Nodes => node_type::MONITOR_NODES,
         }
     }
@@ -1796,6 +1805,15 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
         }
     }
 
+    /// Release a node monitor origin and the target if its connection still owns it.
+    // Port of erts/emulator/beam/erl_process.c (erts_proc_exit_handle_monitor), OTP-29.1.1.
+    pub fn release_node_monitor(self) {
+        assert_eq!(self.view().kind(), node_type::MONITOR_NODE);
+        if let Some(target) = self.view().dist().monitor_delete_other(&self) {
+            Self::release_both(self, target);
+        }
+    }
+
     /// Reach the origin of a DOWN from its target half while holding the origin process MAIN.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_incoming,
     // ERTS_SIG_Q_OP_MONITOR_DOWN), OTP-29.1.1.
@@ -1882,6 +1900,12 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorRef<'a, I, O, S> {
     // Port of erts/emulator/beam/dist.c (erts_monitor_nodes, mdep->u.refc).
     pub fn nodes_monitor_count(self) -> usize {
         raw::nodes_monitor_count(self).get()
+    }
+
+    /// The number of `monitor_node` registrations on this origin for its connection.
+    pub fn node_monitor_count(self) -> usize {
+        assert_eq!(self.kind(), node_type::MONITOR_NODE);
+        raw::node_monitor_count(self).get()
     }
 
     /// The option key in the origin half for this target node monitor.
@@ -2120,6 +2144,123 @@ type SuspendLookup<'a, I, O, S> = (MonitorRef<'a, I, O, S>, Option<Monitor<I, O,
 type NodesMonitorLookup<'a, I, O, S> = (MonitorMut<'a, I, O, S>, Option<Monitor<I, O, S>>);
 
 impl<I: MonitorDataPart, O: MonitorDataPart, S> MonLnkTree<Monitor<I, O, S>> {
+    /// Register the origin under the process MAIN lock and the target on the prepared connection.
+    // Port of erts/emulator/beam/dist.c (monitor_node, am_true), OTP-29.1.1.
+    pub fn monitor_node(&mut self, pid: Term, node: Term, dist: &std::sync::Arc<MonLnkDist>) {
+        let create = || {
+            Monitor::create(
+                node_type::MONITOR_NODE,
+                MonitorReference::ordinary(Term::NIL),
+                pid,
+                node,
+                0,
+                MonitorInfo::default().with_dist_target(DistTarget::new(node, dist.clone())),
+                OriginMonitor::Node,
+            )
+        };
+        let mut target = None;
+        let (mut current, _) = self.lookup_create_node(node, || {
+            let (origin, created_target) = create();
+            target = Some(created_target);
+            origin
+        });
+        if let Some(target) = target {
+            assert!(
+                dist.monitor_insert(target).is_ok(),
+                "entry lock protects the connection"
+            );
+        } else if Self::node_monitor_view(current).dist().connection_id != dist.connection_id {
+            let (replacement, target) = create();
+            assert!(
+                dist.monitor_insert(target).is_ok(),
+                "entry lock protects the connection"
+            );
+            let replacement = replacement.into_node();
+            let mut subtable = raw::node_monitor_subtable::<I, O, S>(current);
+            raw::set_node_monitor_subtable::<I, O, S>(current, None);
+            raw::init_tree_links(replacement);
+            self.replace_node(current, replacement);
+            dl_list_insert(&mut subtable, current);
+            set_node_flags(current, node_flags(current) | node_flag::IN_SUBTABLE);
+            set_node_flags(replacement, node_flags(replacement) | node_flag::IN_TABLE);
+            raw::set_node_monitor_subtable::<I, O, S>(replacement, subtable);
+            current = replacement;
+        }
+        let count = raw::node_monitor_count(Self::node_monitor_view(current));
+        count.set(count.get() + 1);
+    }
+
+    /// Drop one registration and detach the pair when the current monitor reaches zero.
+    // Port of erts/emulator/beam/dist.c (monitor_node, am_false), OTP-29.1.1.
+    pub fn demonitor_node(&mut self, node: Term) {
+        if let Some(origin) = self.lookup_node(node) {
+            let count = raw::node_monitor_count(Self::node_monitor_view(origin));
+            count.set(count.get() - 1);
+            if count.get() == 0 {
+                let (origin, _) = self.remove_node_monitor(origin);
+                origin.release_node_monitor();
+            }
+        }
+    }
+
+    /// Unlink the exact origin carried by the DOWN, even after a later connection was registered.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_nodedown), OTP-29.1.1.
+    pub fn remove_node_monitor_down(
+        &mut self,
+        target: &Monitor<I, O, S>,
+    ) -> (Monitor<I, O, S>, i32) {
+        let origin = target.down_origin().expect("active node monitor origin");
+        self.remove_node_monitor(origin.node)
+    }
+
+    fn remove_node_monitor(&mut self, origin: NodePtr) -> (Monitor<I, O, S>, i32) {
+        if node_flags(origin) & node_flag::IN_SUBTABLE != 0 {
+            let current = self
+                .lookup_node(node_other(origin))
+                .expect("top of node subtable");
+            let mut subtable = raw::node_monitor_subtable::<I, O, S>(current);
+            dl_list_delete(&mut subtable, origin);
+            raw::set_node_monitor_subtable::<I, O, S>(current, subtable);
+            set_node_flags(
+                origin,
+                node_flags(origin) & !(node_flag::IN_SUBTABLE | node_flag::IN_TABLE),
+            );
+            return (
+                Monitor {
+                    node: origin,
+                    _data: PhantomData,
+                },
+                4,
+            );
+        }
+        let mut subtable = raw::node_monitor_subtable::<I, O, S>(origin);
+        let Some(first) = subtable else {
+            return (self.remove_origin_node(origin), 1);
+        };
+        let previous = list_links(first).prev.expect("node monitor subtable tail");
+        dl_list_delete(&mut subtable, previous);
+        set_node_flags(previous, node_flags(previous) & !node_flag::IN_SUBTABLE);
+        raw::set_node_monitor_subtable::<I, O, S>(previous, subtable);
+        raw::set_node_monitor_subtable::<I, O, S>(origin, None);
+        raw::init_tree_links(previous);
+        self.replace_node(origin, previous);
+        set_node_flags(origin, node_flags(origin) & !node_flag::IN_TABLE);
+        (
+            Monitor {
+                node: origin,
+                _data: PhantomData,
+            },
+            3,
+        )
+    }
+
+    fn node_monitor_view<'a>(node: NodePtr) -> MonitorRef<'a, I, O, S> {
+        MonitorRef {
+            node,
+            _monitor: PhantomData,
+        }
+    }
+
     /// Find a node subscription by its option word, or make its two monitor halves.
     // Port of erts/emulator/beam/erl_monitor_link.c:669 (erts_monitor_tree_lookup_create).
     pub fn nodes_monitor_lookup_create(
@@ -2334,14 +2475,14 @@ pub struct MonLnkDist {
     pub nodename: u32,
     /// `connection_id`; `!0` until a connection sets it.
     pub connection_id: u32,
-    /// `mtx` and what it protects.
-    state: std::sync::Mutex<MonLnkDistState>,
+    /// `mtx` protecting the live connection and its roots.
+    alive: std::sync::Mutex<bool>,
+    roots: raw::MonLnkDistRoots,
 }
 
-/// The fields of `ErtsMonLnkDist` under `mtx`.
-struct MonLnkDistState {
-    /// `alive`.
-    alive: bool,
+/// The roots of `ErtsMonLnkDist`, accessed under `mtx` until cleanup takes ownership.
+#[derive(Default)]
+struct MonLnkDistRoots {
     /// `links`: a circular list of dist halves, each owning one reference to its `ELink`.
     links: Option<NodePtr>,
     /// `monitors`: a circular list of monitor halves held by the connection, each owning one
@@ -2354,9 +2495,10 @@ struct MonLnkDistState {
     dist_pend_spawn_exit: Option<NodePtr>,
 }
 
-// SAFETY: the list nodes are dist halves of `ELink`s whose shared fields are atomic or
-// immutable; they are reached only under the mutex.
-unsafe impl Send for MonLnkDistState {}
+pub use raw::{MonLnkListYieldState, MonLnkTreeYieldState};
+
+/// The detached `ErtsMonLnkDist` reference owned by the connection cleanup callback.
+pub struct MonLnkDistCleanup(std::sync::Arc<MonLnkDist>);
 
 impl std::fmt::Debug for MonLnkDist {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2379,13 +2521,8 @@ impl MonLnkDist {
         Self {
             nodename,
             connection_id,
-            state: std::sync::Mutex::new(MonLnkDistState {
-                alive: true,
-                links: None,
-                monitors: None,
-                orig_name_monitors: None,
-                dist_pend_spawn_exit: None,
-            }),
+            alive: std::sync::Mutex::new(true),
+            roots: raw::MonLnkDistRoots::default(),
         }
     }
 
@@ -2393,12 +2530,12 @@ impl MonLnkDist {
     // Port of erts/emulator/beam/erl_monitor_link.c (erts_monitor_set_dead_dist), OTP-29.1.1.
     pub fn dead(nodename: u32) -> Self {
         let dist = Self::new(nodename);
-        dist.lock().alive = false;
+        *dist.lock() = false;
         dist
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, MonLnkDistState> {
-        self.state
+    fn lock(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.alive
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -2406,34 +2543,14 @@ impl MonLnkDist {
     /// `mld->alive`.
     #[cfg(test)]
     pub fn is_alive(&self) -> bool {
-        self.lock().alive
+        *self.lock()
     }
 
     /// Close the detached connection to further monitor and link insertions.
     // Port of erts/emulator/beam/dist.c (schedule_con_monitor_link_seq_cleanup), OTP-29.1.1.
-    pub fn mark_dead(&self) {
-        self.lock().alive = false;
-    }
-
-    /// Port of erts/emulator/beam/dist.c (con_monitor_link_seq_cleanup, the links state),
-    /// OTP-29.1.1: mark the connection dead and take its link list, in list order.
-    pub fn take_links(&self) -> Vec<Link> {
-        let mut state = self.lock();
-        state.alive = false;
-        let mut links = Vec::new();
-        if let Some(first) = state.links.take() {
-            let mut node = first;
-            loop {
-                let next = list_links(node).next.expect("circular list");
-                set_node_flags(node, node_flags(node) & !node_flag::IN_TABLE);
-                links.push(Link { node });
-                if next == first {
-                    break;
-                }
-                node = next;
-            }
-        }
-        links
+    pub fn mark_dead(self: std::sync::Arc<Self>) -> MonLnkDistCleanup {
+        assert!(std::mem::replace(&mut *self.lock(), false));
+        MonLnkDistCleanup(self)
     }
 
     /// Port of erts/emulator/beam/erl_monitor_link.h (erts_monitor_dist_insert), OTP-29.1.1:
@@ -2443,23 +2560,25 @@ impl MonLnkDist {
         &self,
         monitor: Monitor<I, O, S>,
     ) -> Result<(), Monitor<I, O, S>> {
-        let mut state = self.lock();
-        if !state.alive {
+        let alive = self.lock();
+        if !*alive {
             return Err(monitor);
         }
-        if node_flags(monitor.node) & (node_flag::NAME | node_flag::TARGET) == node_flag::NAME {
-            let mut tree = MonLnkTree::<Monitor<I, O, S>> {
-                root: state.orig_name_monitors.take(),
-                _handles: PhantomData,
-            };
-            tree.insert(monitor);
-            state.orig_name_monitors = tree.root.take();
-        } else {
-            let node = monitor.into_node();
-            dl_list_insert(&mut state.monitors, node);
-            set_node_flags(node, node_flags(node) | node_flag::IN_TABLE);
-        }
-        Ok(())
+        self.roots.with_live(&alive, |roots| {
+            if node_flags(monitor.node) & (node_flag::NAME | node_flag::TARGET) == node_flag::NAME {
+                let mut tree = MonLnkTree::<Monitor<I, O, S>> {
+                    root: roots.orig_name_monitors.take(),
+                    _handles: PhantomData,
+                };
+                tree.insert(monitor);
+                roots.orig_name_monitors = tree.root.take();
+            } else {
+                let node = monitor.into_node();
+                dl_list_insert(&mut roots.monitors, node);
+                set_node_flags(node, node_flags(node) | node_flag::IN_TABLE);
+            }
+            Ok(())
+        })
     }
 
     /// Port of erts/emulator/beam/erl_monitor_link.h (erts_monitor_dist_delete), OTP-29.1.1,
@@ -2475,21 +2594,26 @@ impl MonLnkDist {
         } else {
             raw::target_node(data)
         };
-        let mut state = self.lock();
-        let flags = node_flags(other);
-        if !state.alive || flags & node_flag::IN_TABLE == 0 {
+        let alive = self.lock();
+        if !*alive {
             return None;
         }
-        if flags & (node_flag::NAME | node_flag::TARGET) == node_flag::NAME {
-            let mut tree = MonLnkTree::<Monitor<I, O, S>> {
-                root: state.orig_name_monitors.take(),
-                _handles: PhantomData,
-            };
-            tree.delete_node(other);
-            state.orig_name_monitors = tree.root.take();
-        } else {
-            dl_list_delete(&mut state.monitors, other);
+        let flags = node_flags(other);
+        if flags & node_flag::IN_TABLE == 0 {
+            return None;
         }
+        self.roots.with_live(&alive, |roots| {
+            if flags & (node_flag::NAME | node_flag::TARGET) == node_flag::NAME {
+                let mut tree = MonLnkTree::<Monitor<I, O, S>> {
+                    root: roots.orig_name_monitors.take(),
+                    _handles: PhantomData,
+                };
+                tree.delete_node(other);
+                roots.orig_name_monitors = tree.root.take();
+            } else {
+                dl_list_delete(&mut roots.monitors, other);
+            }
+        });
         set_node_flags(other, flags & !node_flag::IN_TABLE);
         Some(Monitor::from_node(ContainedNode {
             node: other,
@@ -2503,17 +2627,19 @@ impl MonLnkDist {
         &self,
         reference: Term,
     ) -> Option<Monitor<I, O, S>> {
-        let mut state = self.lock();
-        if !state.alive {
+        let alive = self.lock();
+        if !*alive {
             return None;
         }
-        let mut tree = MonLnkTree::<Monitor<I, O, S>> {
-            root: state.orig_name_monitors.take(),
-            _handles: PhantomData,
-        };
-        let monitor = tree.remove(reference);
-        state.orig_name_monitors = tree.root.take();
-        monitor
+        self.roots.with_live(&alive, |roots| {
+            let mut tree = MonLnkTree::<Monitor<I, O, S>> {
+                root: roots.orig_name_monitors.take(),
+                _handles: PhantomData,
+            };
+            let monitor = tree.remove(reference);
+            roots.orig_name_monitors = tree.root.take();
+            monitor
+        })
     }
 
     /// Run `f` on `dist_pend_spawn_exit` under `mtx` when the connection is alive (`None`
@@ -2524,64 +2650,188 @@ impl MonLnkDist {
         &self,
         f: impl FnOnce(&mut MonLnkTree<Monitor<I, O, S>>) -> R,
     ) -> Option<R> {
-        let mut state = self.lock();
-        if !state.alive {
+        let alive = self.lock();
+        if !*alive {
             return None;
         }
-        let mut tree = MonLnkTree::<Monitor<I, O, S>> {
-            root: state.dist_pend_spawn_exit.take(),
-            _handles: PhantomData,
-        };
-        let result = f(&mut tree);
-        state.dist_pend_spawn_exit = tree.root.take();
-        Some(result)
+        self.roots.with_live(&alive, |roots| {
+            let mut tree = MonLnkTree::<Monitor<I, O, S>> {
+                root: roots.dist_pend_spawn_exit.take(),
+                _handles: PhantomData,
+            };
+            let result = f(&mut tree);
+            roots.dist_pend_spawn_exit = tree.root.take();
+            Some(result)
+        })
+    }
+}
+
+impl MonLnkDistCleanup {
+    /// Walk `mld->links` after the connection marked `mld` dead.
+    // Port of erts/emulator/beam/erl_monitor_link.c (erts_link_list_foreach_delete_yielding).
+    pub fn links_foreach_delete_yielding(
+        &mut self,
+        cursor: &mut MonLnkListYieldState,
+        reds: isize,
+        f: impl FnMut(Link) -> isize,
+    ) -> isize {
+        raw::with_dead_roots(self, |roots| {
+            list_foreach_delete_yielding(&mut roots.links, cursor, reds, f)
+        })
     }
 
-    /// Port of erts/emulator/beam/dist.c (con_monitor_link_seq_cleanup, the
-    /// dist_pend_spawn_exit state), OTP-29.1.1: take the tree of a connection that went down
-    /// (`alive` is already false), in its foreach order.
-    pub fn take_pend_spawn_exit<I: MonitorDataPart, O: MonitorDataPart, S>(
-        &self,
-    ) -> Vec<Monitor<I, O, S>> {
-        let mut state = self.lock();
-        debug_assert!(!state.alive);
-        let mut tree = MonLnkTree::<Monitor<I, O, S>> {
-            root: state.dist_pend_spawn_exit.take(),
-            _handles: PhantomData,
-        };
-        tree.drain().collect()
+    /// Walk `mld->monitors` after the connection marked `mld` dead.
+    // Port of erts/emulator/beam/erl_monitor_link.c (erts_monitor_list_foreach_delete_yielding).
+    pub fn monitors_foreach_delete_yielding<I: MonitorDataPart, O: MonitorDataPart, S>(
+        &mut self,
+        cursor: &mut MonLnkListYieldState,
+        reds: isize,
+        f: impl FnMut(Monitor<I, O, S>) -> isize,
+    ) -> isize {
+        raw::with_dead_roots(self, |roots| {
+            list_foreach_delete_yielding(&mut roots.monitors, cursor, reds, f)
+        })
     }
 
-    /// Port of erts/emulator/beam/dist.c (con_monitor_link_seq_cleanup, the monitors and
-    /// orig_name_monitors states), OTP-29.1.1: mark the connection dead and take its monitor
-    /// halves, the list in list order, then the name tree in its foreach order.
-    pub fn take_monitors<I: MonitorDataPart, O: MonitorDataPart, S>(
-        &self,
-    ) -> Vec<Monitor<I, O, S>> {
-        let mut state = self.lock();
-        state.alive = false;
-        let mut monitors = Vec::new();
-        if let Some(first) = state.monitors.take() {
-            let mut node = first;
-            loop {
-                let next = list_links(node).next.expect("circular list");
-                set_node_flags(node, node_flags(node) & !node_flag::IN_TABLE);
-                monitors.push(Monitor::from_node(ContainedNode {
-                    node,
-                    _handle: PhantomData,
-                }));
-                if next == first {
-                    break;
-                }
-                node = next;
+    /// Walk `mld->orig_name_monitors` in the tree's delete order.
+    // Port of erts/emulator/beam/dist.c (con_monitor_link_seq_cleanup), OTP-29.1.1.
+    pub fn name_monitors_foreach_delete_yielding<I: MonitorDataPart, O: MonitorDataPart, S>(
+        &mut self,
+        cursor: &mut Option<MonLnkTreeYieldState<Monitor<I, O, S>>>,
+        reds: isize,
+        f: impl FnMut(Monitor<I, O, S>) -> isize,
+    ) -> isize {
+        raw::with_dead_roots(self, |roots| {
+            tree_foreach_delete_yielding(&mut roots.orig_name_monitors, cursor, reds, f)
+        })
+    }
+
+    /// Walk `mld->dist_pend_spawn_exit` in the tree's delete order.
+    // Port of erts/emulator/beam/dist.c (con_monitor_link_seq_cleanup), OTP-29.1.1.
+    pub fn pend_spawn_exit_foreach_delete_yielding<I: MonitorDataPart, O: MonitorDataPart, S>(
+        &mut self,
+        cursor: &mut Option<MonLnkTreeYieldState<Monitor<I, O, S>>>,
+        reds: isize,
+        f: impl FnMut(Monitor<I, O, S>) -> isize,
+    ) -> isize {
+        raw::with_dead_roots(self, |roots| {
+            tree_foreach_delete_yielding(&mut roots.dist_pend_spawn_exit, cursor, reds, f)
+        })
+    }
+}
+
+// Port of erts/emulator/beam/erl_monitor_link.c (ml_dl_list_foreach_delete_yielding), OTP-29.1.1.
+fn list_foreach_delete_yielding<H: NodeHandle>(
+    list: &mut Option<NodePtr>,
+    cursor: &mut MonLnkListYieldState,
+    mut reds: isize,
+    mut f: impl FnMut(H) -> isize,
+) -> isize {
+    if let Some(first) = *list {
+        let mut node = cursor.0.unwrap_or(first);
+        loop {
+            let next = list_links(node).next.expect("circular list");
+            set_node_flags(node, node_flags(node) & !node_flag::IN_TABLE);
+            reds -= f(H::from_node(ContainedNode {
+                node,
+                _handle: PhantomData,
+            }));
+            if next == first {
+                break;
             }
+            if reds <= 0 {
+                cursor.0 = Some(next);
+                return 0;
+            }
+            node = next;
         }
-        let mut tree = MonLnkTree::<Monitor<I, O, S>> {
-            root: state.orig_name_monitors.take(),
-            _handles: PhantomData,
+    }
+    cursor.0 = None;
+    *list = None;
+    reds.max(1)
+}
+
+// Port of erts/emulator/beam/erl_monitor_link.c (ml_rbt_foreach_delete_yielding), OTP-29.1.1.
+fn tree_foreach_delete_yielding<H: NodeHandle>(
+    root: &mut Option<NodePtr>,
+    cursor: &mut Option<MonLnkTreeYieldState<H>>,
+    reds: isize,
+    f: impl FnMut(H) -> isize,
+) -> isize {
+    let mut first = TreeDeleteYieldState {
+        root: root.take(),
+        node: None,
+        up: 0,
+        _handles: PhantomData,
+    };
+    let state = cursor
+        .as_mut()
+        .map_or(&mut first, MonLnkTreeYieldState::state_mut);
+    let remaining = state.foreach_destroy_yielding(reds, f);
+    if remaining > 0 {
+        *cursor = None;
+    } else if cursor.is_none() {
+        *cursor = Some(MonLnkTreeYieldState::new(first));
+    }
+    remaining
+}
+
+/// `ErtsMonLnkYieldState`, with the root and `rbt_ystate` restart position.
+#[repr(C)]
+struct TreeDeleteYieldState<H: NodeHandle> {
+    root: Option<NodePtr>,
+    node: Option<NodePtr>,
+    up: i32,
+    _handles: PhantomData<H>,
+}
+
+impl<H: NodeHandle> TreeDeleteYieldState<H> {
+    // Port of erts/emulator/beam/erl_rbtree.h (foreach_unordered__, destroying and yielding).
+    fn foreach_destroy_yielding(
+        &mut self,
+        mut reds: isize,
+        mut f: impl FnMut(H) -> isize,
+    ) -> isize {
+        let mut node = match self.node {
+            Some(node) => {
+                debug_assert_eq!(self.up, 1);
+                node
+            }
+            None => {
+                let Some(root) = self.root else { return reds };
+                first_postorder(root)
+            }
         };
-        monitors.extend(tree.drain());
-        monitors
+        loop {
+            let next = next_postorder(node);
+            // Record the restart before handing ownership of this node to the callback.
+            self.node = next;
+            self.up = i32::from(next.is_some());
+            if next.is_none() {
+                self.root = None;
+            }
+            set_node_flags(node, node_flags(node) & !node_flag::IN_TABLE);
+            reds -= f(H::from_node(ContainedNode {
+                node,
+                _handle: PhantomData,
+            }));
+            let Some(next) = next else {
+                return reds.max(1);
+            };
+            if reds <= 0 {
+                return 0;
+            }
+            node = next;
+        }
+    }
+}
+
+impl<H: NodeHandle> Drop for TreeDeleteYieldState<H> {
+    fn drop(&mut self) {
+        self.foreach_destroy_yielding(isize::MAX, |handle| {
+            drop(handle);
+            0
+        });
     }
 }
 
@@ -2754,8 +3004,8 @@ impl Link {
             node_flags(self.node) & node_flag::TYPE_MASK,
             node_type::LINK_DIST_PROC
         );
-        let mut state = dist.lock();
-        if !state.alive {
+        let alive = dist.lock();
+        if !*alive {
             return Err(self);
         }
         // SAFETY: the dist half is not published yet, so nothing reads `dist` meanwhile.
@@ -2764,19 +3014,10 @@ impl Link {
             (*elink.as_ptr()).dist = Some(dist.clone());
         }
         let node = self.into_node();
-        match state.links {
-            None => {
-                raw::init_list_links(node, node, node);
-                state.links = Some(node);
-            }
-            Some(first) => {
-                let last = list_links(first).prev.expect("circular list");
-                raw::init_list_links(node, first, last);
-                list_links_mut(first).prev = Some(node);
-                list_links_mut(last).next = Some(node);
-            }
-        }
-        set_node_flags(node, node_flags(node) | node_flag::IN_TABLE);
+        dist.roots.with_live(&alive, |roots| {
+            dl_list_insert(&mut roots.links, node);
+            set_node_flags(node, node_flags(node) | node_flag::IN_TABLE);
+        });
         Ok(())
     }
 
@@ -2793,22 +3034,13 @@ impl Link {
         // SAFETY: the dist half lives in the same allocation; this forms a field pointer.
         let node =
             unsafe { NonNull::new_unchecked(std::ptr::addr_of_mut!((*elink.as_ptr()).dist_half)) };
-        let mut state = dist.lock();
-        let delete = state.alive && node_flags(node) & node_flag::IN_TABLE != 0;
+        let alive = dist.lock();
+        let delete = *alive && node_flags(node) & node_flag::IN_TABLE != 0;
         if delete {
-            let links = list_links(node);
-            let next = links.next.expect("circular list");
-            if next == node {
-                state.links = None;
-            } else {
-                let prev = links.prev.expect("circular list");
-                if state.links == Some(node) {
-                    state.links = Some(next);
-                }
-                list_links_mut(prev).next = Some(next);
-                list_links_mut(next).prev = Some(prev);
-            }
-            set_node_flags(node, node_flags(node) & !node_flag::IN_TABLE);
+            dist.roots.with_live(&alive, |roots| {
+                dl_list_delete(&mut roots.links, node);
+                set_node_flags(node, node_flags(node) & !node_flag::IN_TABLE);
+            });
         }
         delete
     }
@@ -2997,7 +3229,7 @@ impl LinkMut<'_> {
             node_type::LINK_DIST_PROC
         );
         let dist = MonLnkDist::new(nodename);
-        dist.lock().alive = false;
+        *dist.lock() = false;
         // SAFETY: the view borrows this half exclusively; the other half is not yet
         // published, as erts sets dead dist before the link reaches a dist entry.
         unsafe {
@@ -3293,7 +3525,21 @@ mod tests {
         link.release_external(true);
         // Connection down: the remaining dist halves come out in insertion order, and a
         // later delete through a proc half finds the connection dead.
-        let taken = mld.take_links();
+        let mut cleanup = mld.clone().mark_dead();
+        let mut cursor = MonLnkListYieldState::default();
+        let mut taken = Vec::new();
+        let mut collect = |link| {
+            taken.push(link);
+            1
+        };
+        assert_eq!(
+            cleanup.links_foreach_delete_yielding(&mut cursor, 1, &mut collect),
+            0
+        );
+        assert_eq!(
+            cleanup.links_foreach_delete_yielding(&mut cursor, 1, collect),
+            1
+        );
         let pids = taken
             .iter()
             .map(
@@ -3339,11 +3585,27 @@ mod tests {
         replaced.release_external(deleted);
         tree.insert(proc_half);
         assert!(dist_half.dist_insert(&new).is_ok());
-        assert!(old.take_links().is_empty());
+        assert_eq!(
+            old.mark_dead().links_foreach_delete_yielding(
+                &mut MonLnkListYieldState::default(),
+                1,
+                |_| panic!("old link survived replacement"),
+            ),
+            1
+        );
         let view = tree.get_external(remote).expect("replaced");
         assert_eq!(view.unlinking(), 0);
         assert_eq!(view.external_dist().map(|d| d.connection_id), Some(2));
-        assert_eq!(new.take_links().len(), 1);
+        let mut count = 0;
+        new.mark_dead().links_foreach_delete_yielding(
+            &mut MonLnkListYieldState::default(),
+            1,
+            |_| {
+                count += 1;
+                1
+            },
+        );
+        assert_eq!(count, 1);
         // Not connected: the replacement carries a dead dist and its dist half is the one
         // the `noconnection` exit is built from.
         let other = external(&mut heap, 6);
@@ -3456,7 +3718,7 @@ mod tests {
     #[test]
     fn monitor_origin_halves_enter_and_leave_the_connection() {
         start_test_allocators();
-        let mld = MonLnkDist::with_connection(42, 7);
+        let mld = std::sync::Arc::new(MonLnkDist::with_connection(42, 7));
         let mut targets = Vec::new();
         for (reference, flags) in [
             (1_u64, 0),
@@ -3492,7 +3754,20 @@ mod tests {
         assert!(mld.monitor_delete_other(&targets[0]).is_none());
         TestMonitor::release_both(origin, targets.remove(0));
         // Connection down: the list (reference 3), then the name tree (reference 4).
-        let taken = mld.take_monitors::<u32, u32, ()>();
+        let mut cleanup = mld.clone().mark_dead();
+        let mut taken = Vec::<TestMonitor>::new();
+        cleanup.monitors_foreach_delete_yielding(
+            &mut MonLnkListYieldState::default(),
+            1,
+            |monitor| {
+                taken.push(monitor);
+                1
+            },
+        );
+        cleanup.name_monitors_foreach_delete_yielding(&mut None, 1, |monitor| {
+            taken.push(monitor);
+            1
+        });
         let references = taken
             .iter()
             .map(|half| half.view().reference())
@@ -3511,6 +3786,118 @@ mod tests {
         );
         assert!(mld.monitor_insert(origin).is_err());
         drop(taken);
+    }
+
+    #[test]
+    fn dist_monitor_cleanup_resumes_both_intrusive_trees() {
+        use similar_asserts::assert_eq;
+        start_test_allocators();
+        let dist = std::sync::Arc::new(MonLnkDist::with_connection(42, 7));
+        let mut live_halves = Vec::<TestMonitor>::new();
+        for id in 1..=3 {
+            let reference = MonitorReference::ordinary(InlineReference::ordinary(id).term());
+            let (origin, target) = TestMonitor::create(
+                node_type::MONITOR_DIST_PROC,
+                reference,
+                Term::NIL,
+                pid(11),
+                node_flag::NAME,
+                MonitorInfo::default(),
+                OriginMonitor::Distributed,
+            );
+            assert!(dist.monitor_insert(origin).is_ok());
+            live_halves.push(target);
+            let (origin, target) = TestMonitor::create(
+                node_type::MONITOR_DIST_PROC,
+                reference,
+                pid(11),
+                Term::atom(arinsal_term::atoms::PENDING),
+                0,
+                MonitorInfo::default(),
+                OriginMonitor::Distributed,
+            );
+            dist.with_pend_spawn_exit(|tree| tree.insert(target))
+                .unwrap();
+            live_halves.push(origin);
+        }
+        let mut cleanup = dist.mark_dead();
+        let mut cursor = None;
+        let mut seen = Vec::new();
+        for (visited, remaining) in [(1, 0), (2, 0), (3, 1)] {
+            assert_eq!(
+                cleanup.name_monitors_foreach_delete_yielding(
+                    &mut cursor,
+                    40,
+                    |half: TestMonitor| {
+                        seen.push(half.view().reference());
+                        40
+                    }
+                ),
+                remaining
+            );
+            assert_eq!(seen.len(), visited);
+        }
+        assert!(cursor.is_none());
+        assert_eq!(seen, [1, 3, 2]);
+        seen.clear();
+        for (visited, remaining) in [(1, 0), (2, 0), (3, 1)] {
+            assert_eq!(
+                cleanup.pend_spawn_exit_foreach_delete_yielding(
+                    &mut cursor,
+                    1,
+                    |half: TestMonitor| {
+                        seen.push(half.view().reference());
+                        1
+                    }
+                ),
+                remaining
+            );
+            assert_eq!(seen.len(), visited);
+        }
+        assert!(cursor.is_none());
+        assert_eq!(seen, [1, 3, 2]);
+    }
+
+    #[test]
+    fn monitor_node_down_removes_the_origin_for_its_connection() {
+        use similar_asserts::assert_eq;
+        start_test_allocators();
+        let node = Term::atom(arinsal_term::Atom(42));
+        let mut origins = MonLnkTree::<TestMonitor>::default();
+        let first = std::sync::Arc::new(MonLnkDist::with_connection(42, 1));
+        let second = std::sync::Arc::new(MonLnkDist::with_connection(42, 2));
+        let third = std::sync::Arc::new(MonLnkDist::with_connection(42, 3));
+        let take_target = |dist: std::sync::Arc<MonLnkDist>| {
+            let mut target = None;
+            dist.mark_dead().monitors_foreach_delete_yielding(
+                &mut MonLnkListYieldState::default(),
+                40,
+                |monitor: TestMonitor| {
+                    assert!(target.replace(monitor).is_none());
+                    40
+                },
+            );
+            target.unwrap()
+        };
+        origins.monitor_node(pid(11), node, &first);
+        origins.monitor_node(pid(11), node, &first);
+        let first_target = take_target(first);
+        origins.monitor_node(pid(11), node, &second);
+        let (first_origin, cost) = origins.remove_node_monitor_down(&first_target);
+        assert_eq!(cost, 4);
+        assert_eq!(first_origin.view().node_monitor_count(), 2);
+        TestMonitor::release_both(first_origin, first_target);
+        assert_eq!(origins.get(node).unwrap().dist().connection_id, 2);
+
+        let second_target = take_target(second);
+        origins.monitor_node(pid(11), node, &third);
+        origins.demonitor_node(node);
+        assert_eq!(origins.get(node).unwrap().dist().connection_id, 2);
+        let (second_origin, cost) = origins.remove_node_monitor_down(&second_target);
+        assert_eq!(cost, 1);
+        assert_eq!(second_origin.view().node_monitor_count(), 1);
+        TestMonitor::release_both(second_origin, second_target);
+        assert!(origins.is_empty());
     }
 
     #[test]

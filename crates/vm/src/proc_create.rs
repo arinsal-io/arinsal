@@ -220,8 +220,6 @@ pub struct Process {
     pub(crate) monitors: MonitorTree,
     /// `ERTS_P_LT_MONITORS(p)`: target monitor list embedded in the process block in erts.
     pub(crate) lt_monitors: TargetMonitorList,
-    /// `p->next` of a dirty shadow process.
-    pub(crate) next: Option<crate::raw::dirty_shadow::ProcessLink>,
     /// `p->dirty_sys_tasks`: replies pending dirty system execution.
     pub(crate) dirty_sys_tasks: arinsal_sched::DirtySysTasks,
     /// `p->parent` when the spawning process is external.
@@ -407,7 +405,7 @@ pub(crate) fn port_link(port: arinsal_term::Term) -> crate::monitor_link::Link {
 
 /// `ERTS_STC_FLG_SYSTEM_PROC` (erl_process.h): a process spawned by `erl_spawn_system_process`
 /// (`SPO_SYSTEM_PROC`); its termination brings the node down (erl_process.c:14186).
-pub(crate) const ERTS_STC_FLG_SYSTEM_PROC: u8 = 1 << 0;
+pub(crate) const ERTS_STC_FLG_SYSTEM_PROC: u32 = 1 << 0;
 
 impl Process {
     /// Bind `def_arg_reg`, `arg_reg` and `sig_qs` to the erts prefix of this process block.
@@ -677,7 +675,6 @@ impl Process {
             links: LinkTree::default(),
             monitors: MonitorTree::default(),
             lt_monitors: TargetMonitorList::default(),
-            next: None,
             dirty_sys_tasks: Default::default(),
             parent_external: None,
             timer_pause: None,

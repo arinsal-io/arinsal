@@ -13,7 +13,7 @@ use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use std::cell::UnsafeCell;
 use std::cmp::Ordering;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, AtomicU64};
 
 /// `ProcessHeap::alloc_ix` of a heap whose allocations read the thread's allocator index.
 pub(crate) const NO_ALLOC_IX: u16 = u16::MAX;
@@ -1617,7 +1617,7 @@ pub mod pflags {
 
 /// `Process.static_flags` bit for a dirty scheduler's shadow process.
 // Port of erts/emulator/beam/erl_process.h (ERTS_STC_FLG_SHADOW_PROC), OTP-29.1.1.
-pub const ERTS_STC_FLG_SHADOW_PROC: u8 = 1 << 1;
+pub const ERTS_STC_FLG_SHADOW_PROC: u32 = 1 << 1;
 
 /// `MBUF(p)`, `MSO(p)` and `HEAP_TOP(p)` as `erts_nif_call_function` found them.
 pub struct NifCallSaved {
@@ -1678,12 +1678,24 @@ impl ErtsSignalPrivQueues {
     pub const FS_OFF_HEAP_MSGQ_CHNG: u32 = 1 << 2;
 }
 
+/// Initial MFA, proxy target, or exit continuation in `Process.u`.
+// Port of erts/emulator/beam/erl_process.h (struct process.u), OTP-29.1.1.
+#[repr(C)]
+pub union ProcessU {
+    /// `u.initial`: the initial call in a live process.
+    pub initial: crate::ErtsCodeMfa,
+    /// `u.real_proc`: the process retained by a run-queue proxy.
+    pub real_proc: *mut (),
+    /// `u.terminate`: the suspended exit, then the literal-area release reference.
+    pub terminate: *mut (),
+}
+
 /// The erts `struct process` prefix native code addresses through `c_p`.
 ///
 /// Layout is erts 29.1.1 x86_64 / AArch64 `struct process` (`erl_process.h`) with
 /// `ERLANG_FRAME_POINTERS`, lock-count off and debug off: 768 bytes, same field
 /// order, sizes and padding. Arinsal-only `ProcessHeap` state follows this prefix.
-/// Live `def_arg_reg`, `sig_qs`, `off_heap`, `bin_vheap_sz` and `state` sit at the
+/// Live `def_arg_reg`, `sig_qs`, `off_heap`, `bin_vheap_sz`, `state` and `xstate` sit at the
 /// erts offsets so generated code and the runtime share one word each.
 // Port of erts/emulator/beam/erl_process.h (`struct process`), OTP-29.1.1.
 #[repr(C)]
@@ -1692,8 +1704,13 @@ pub struct NativeAbi {
     /// copy of the identifier: the process table writes it before the process is published
     /// (`erts_ptab_new_element`) and reads it here for every lookup.
     pub self_pid: u64,
-    /// Rest of `ErtsPTabElementCommon` (`refc`, `timer`, `u`, `tracee`) through offset 80.
-    pub _pad_8_80: [u8; 72],
+    /// `p->common.refc`.
+    pub _pad_8_16: [u8; 8],
+    /// `p->common.timer`: the receive timer, NONE or TIMEDOUT.
+    // Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon.timer), OTP-29.1.1.
+    pub timer: AtomicU64,
+    /// `p->common.u` and `p->common.tracee`.
+    pub _pad_24_80: [u8; 56],
     /// Current young heap allocation pointer.
     pub htop: *mut u64,
     /// Erlang stack pointer, growing toward lower addresses.
@@ -1709,8 +1726,8 @@ pub struct NativeAbi {
     pub flags: u32,
     /// Padding in the native prefix. `Process.rcount` is protected by STATUS.
     pub _pad_128_132: u32,
-    /// `schedule_count`.
-    pub _pad_132_133: u8,
+    /// `p->schedule_count`: visits left before the low-priority process runs.
+    pub schedule_count: std::sync::atomic::AtomicU8,
     /// Current function arity.
     pub arity: u8,
     /// `p->max_arg_reg`: length of `arg_reg` (6 while it is `def_arg_reg`).
@@ -1750,8 +1767,8 @@ pub struct NativeAbi {
     pub group_leader: Term,
     /// Saved stacktrace term word (`c_p->ftrace`).
     pub ftrace: u64,
-    /// `next`.
-    pub _pad_296_304: [u8; 8],
+    /// `p->next`: run queue link, or the real process for a dirty shadow.
+    pub next: std::sync::atomic::AtomicPtr<()>,
     /// Process-local counter shared by unlink IDs and priority-message markers.
     pub uniq: i64,
     /// `p->sig_qs`: inner and middle queues. `save` is at offset 328.
@@ -1765,16 +1782,14 @@ pub struct NativeAbi {
     /// `seq_trace_token`: `SEQ_TRACE_TOKEN(p)`, `NIL` or the token five-tuple on this heap
     /// (erl_process.h), a GC root.
     pub seq_trace_token: Term,
-    /// `u`.
-    pub _pad_440_464: [u8; 24],
+    /// `p->u`, reused under MAIN when the process begins to exit.
+    pub u: UnsafeCell<ProcessU>,
     /// Current function metadata pointer.
     pub current: *const core::ffi::c_void,
     /// `parent`.
     pub _pad_472_480: [u8; 8],
-    /// `p->static_flags`.
-    pub static_flags: u8,
-    /// The rest of `static_flags`.
-    pub _pad_481_484: [u8; 3],
+    /// `p->static_flags`, set before publication by `erl_create_process`.
+    pub static_flags: u32,
     /// Generational collections since the most recent full sweep.
     pub gen_gcs: u16,
     /// Generational collections allowed between full sweeps.
@@ -1810,8 +1825,15 @@ pub struct NativeAbi {
     pub _pad_592_624: [u8; 32],
     /// `p->state`: `ERTS_PSFLG_*` bits. Generated code loads this word from `c_p`.
     pub state: AtomicU32,
-    /// `xstate`, `sig_inq_*`, `lock`, `scheduler_data`, `run_queue`, …
-    pub _pad_628_768: [u8; 140],
+    /// `p->xstate`: `ERTS_PXSFLG_*` bits for dirty queues, signals, and code permissions.
+    // Port of erts/emulator/beam/erl_process.h (Process.xstate), OTP-29.1.1.
+    pub xstate: AtomicU32,
+    /// `sig_inq_*`, `lock`, and `scheduler_data`.
+    pub _pad_632_752: [u8; 120],
+    /// `p->run_queue`: aligned run queue pointer with the bound flag in bit zero.
+    pub run_queue: std::sync::atomic::AtomicPtr<()>,
+    /// `paused_bif_timers`.
+    pub _pad_760_768: [u8; 8],
 }
 
 // SAFETY: the pointers address the owning `ProcessHeap`'s own blocks and immutable code; the
@@ -1825,7 +1847,9 @@ impl Default for NativeAbi {
     fn default() -> Self {
         Self {
             self_pid: 0,
-            _pad_8_80: [0; 72],
+            _pad_8_16: [0; 8],
+            timer: AtomicU64::new(0),
+            _pad_24_80: [0; 56],
             htop: std::ptr::null_mut(),
             stop: std::ptr::null_mut(),
             frame_pointer: std::ptr::null_mut(),
@@ -1833,7 +1857,7 @@ impl Default for NativeAbi {
             fcalls: 0,
             flags: 0,
             _pad_128_132: 0,
-            _pad_132_133: 0,
+            schedule_count: std::sync::atomic::AtomicU8::new(0),
             arity: 0,
             max_arg_reg: 6,
             _pad_135: 0,
@@ -1852,18 +1876,23 @@ impl Default for NativeAbi {
             reds: 0,
             group_leader: Term::NIL,
             ftrace: 0,
-            _pad_296_304: [0; 8],
+            next: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             uniq: 0,
             sig_qs: ErtsSignalPrivQueues::default(),
             _pad_400_416: [0; 16],
             seq_trace_clock: 0,
             seq_trace_lastcnt: 0,
             seq_trace_token: Term::NIL,
-            _pad_440_464: [0; 24],
+            u: UnsafeCell::new(ProcessU {
+                initial: crate::ErtsCodeMfa {
+                    module: 0,
+                    function: 0,
+                    arity: 0,
+                },
+            }),
             current: std::ptr::null(),
             _pad_472_480: [0; 8],
             static_flags: 0,
-            _pad_481_484: [0; 3],
             gen_gcs: 0,
             max_gen_gcs: u16::MAX,
             high_water: std::ptr::null_mut(),
@@ -1880,7 +1909,11 @@ impl Default for NativeAbi {
             bin_vheap_sz: 46_422,
             _pad_592_624: [0; 32],
             state: AtomicU32::new(0),
-            _pad_628_768: [0; 140],
+            // Port of erts/emulator/beam/erl_process.c (erts_init_empty_process), OTP-29.1.1.
+            xstate: AtomicU32::new(0),
+            _pad_632_752: [0; 120],
+            run_queue: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            _pad_760_768: [0; 8],
         }
     }
 }
@@ -1891,6 +1924,7 @@ const _: () = assert!(std::mem::offset_of!(NativeAbi, min_heap_size) == 224);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, gen_gcs) == 484);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, max_gen_gcs) == 486);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, self_pid) == 0);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, timer) == 16);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, htop) == 80);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, stop) == 88);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, frame_pointer) == 96);
@@ -1898,6 +1932,7 @@ const _: () = assert!(std::mem::offset_of!(NativeAbi, exc) == 104);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, fcalls) == 120);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, flags) == 124);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, _pad_128_132) == 128);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, schedule_count) == 132);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, arity) == 133);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, heap) == 192);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, hend) == 200);
@@ -1909,6 +1944,7 @@ const _: () = assert!(std::mem::offset_of!(NativeAbi, return_trace_frames) == 26
 const _: () = assert!(std::mem::offset_of!(NativeAbi, reds) == 272);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, ftrace) == 288);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, uniq) == 304);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, u) == 440);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, current) == 464);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, static_flags) == 480);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, high_water) == 488);
@@ -1932,7 +1968,10 @@ const _: () = assert!(std::mem::offset_of!(NativeAbi, live_hf_end) == 552);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, seq_trace_clock) == 416);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, seq_trace_lastcnt) == 424);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, seq_trace_token) == 432);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, next) == 296);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, state) == 624);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, xstate) == 628);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, run_queue) == 752);
 const _: () = assert!(pflags::F_DISABLE_GC == 0x800 && pflags::F_FORCE_GC == 0x400);
 const _: () = assert!(pflags::F_DELAY_GC == 0x2000 && pflags::F_TRAP_EXIT == 0x40_0000);
 

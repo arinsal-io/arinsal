@@ -232,11 +232,6 @@ pub mod sigtag {
 /// and reads the host structure in place (`erts_proc_sig_handle_incoming`,
 /// `erts_proc_sig_destroy`); the value layer of this port needs the value for that switch.
 pub trait SignalHost: Sized {
-    /// Offset in bytes from the `state` field of an in-queue of this host type to `p->state`
-    /// when the process struct keeps that word in its task prefix (erts `offsetof(Process,
-    /// state)`); `None` when the in-queue holds the word itself. An in-queue of a host type with
-    /// an offset exists only inside the process struct the offset was computed for.
-    const STATE_WORD_DELTA: Option<isize> = None;
     /// Whether a node of this type without a heap fragment is an `ErtsMessageRef`, allocated by
     /// `message_ref_alloc` from the pool [`erts_init_message`] created for its size. Nodes of any
     /// other type come from the `ERTS_ALC_T_MSG` allocator, as erts allocates every other

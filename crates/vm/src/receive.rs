@@ -954,8 +954,7 @@ impl Process {
         let flags = self.heap.abi.flags;
         if flags & (F_INSLPQUEUE | F_TIMO) != 0 {
             if flags & F_INSLPQUEUE != 0 {
-                let probe = self.signal_probe().expect("a process with a timer");
-                arinsal_sched::erts_cancel_proc_timer::<Self>(probe.receive_timer());
+                arinsal_sched::erts_cancel_proc_timer::<Self>(&self.heap.abi.timer);
                 self.heap.abi.flags &= !(F_INSLPQUEUE | F_TIMO);
             } else {
                 self.heap.abi.flags &= !F_TIMO;

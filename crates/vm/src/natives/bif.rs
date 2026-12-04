@@ -697,12 +697,12 @@ fn group_leader_2(
         let result = if Some(pid) == process.self_pid() {
             Ok(erts_set_group_leader(process, leader))
         } else {
-            process.runtime.scheduler()?.erts_try_lock_sig_free_proc(
-                pid,
-                0,
-                |target| target.sig_cont().is_empty(),
-                |target, _| erts_set_group_leader(target, leader),
-            )
+            process
+                .runtime
+                .scheduler()?
+                .erts_try_lock_sig_free_proc(pid, 0, |target, _| {
+                    erts_set_group_leader(target, leader)
+                })
         };
         use arinsal_sched::SignalFreeError;
         return Ok(Term::atom(match result {

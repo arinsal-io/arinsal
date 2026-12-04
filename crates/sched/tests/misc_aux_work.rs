@@ -29,7 +29,7 @@ fn report_work(arg: ErtsMiscAuxWorkArgument) {
 }
 
 struct Probe {
-    id: u64,
+    abi: arinsal_term::NativeAbi,
     normal_started: bool,
     dirty_job_taken: bool,
     dirty_done: bool,
@@ -40,10 +40,10 @@ struct Probe {
 }
 
 impl Task for Probe {
-    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
+    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, abi);
 
-    fn common_id_mut(&mut self) -> &mut u64 {
-        &mut self.id
+    fn native_abi_mut(&mut self) -> &mut arinsal_term::NativeAbi {
+        &mut self.abi
     }
 
     type Message = ();
@@ -184,7 +184,7 @@ fn queue_is_process_wide_and_reports_erts_scheduler_ids() {
     });
 
     let task = Probe {
-        id: 0,
+        abi: Default::default(),
         normal_started: false,
         dirty_job_taken: false,
         dirty_done: false,
@@ -262,7 +262,6 @@ fn queue_is_process_wide_and_reports_erts_scheduler_ids() {
 
 fn start_scheduler<T: Task>(config: Config) -> Scheduler<T> {
     let dirty_cpu_online = config.dirty_cpu_schedulers.max(1);
-    arinsal_alloc::typed::configure(config.workers, 0).expect("start emulator allocators");
     let scheduler = Scheduler::erts_init_scheduling(config, dirty_cpu_online);
     scheduler.erts_start_schedulers();
     scheduler

@@ -6,6 +6,8 @@ pub mod cpuinfo;
 #[allow(unsafe_code)]
 pub(crate) mod ddq;
 pub mod ethr;
+/// Ethread mutexes and their erts wrappers.
+pub mod ethread;
 pub mod instances;
 pub mod magic_ref;
 pub mod mmap;

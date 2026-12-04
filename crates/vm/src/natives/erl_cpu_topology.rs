@@ -8,28 +8,44 @@ use std::collections::HashSet;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_early_init_cpu_topology), OTP-29.1.1.
-pub(crate) fn decentralized_counter_groups(no_schedulers: usize) -> usize {
+pub(crate) fn max_main_threads(no_schedulers: usize) -> usize {
     let configured = arinsal_alloc::cpuinfo::cpu_info().configured;
-    let max_main_threads = if configured == 0 {
+    if configured == 0 {
         no_schedulers
     } else {
         configured.min(no_schedulers)
-    };
+    }
+}
+
+// Port of erts/emulator/beam/erl_cpu_topology.c (erts_pre_early_init_cpu_topology and
+// erts_early_init_cpu_topology), OTP-29.1.1.
+pub(crate) fn reader_groups(no_schedulers: usize) -> usize {
+    const ERTS_MAX_READER_GROUPS: usize = 64;
+    let limit = arinsal_args::active_emulator_flags()
+        .reader_groups_limit
+        .unwrap_or(ERTS_MAX_READER_GROUPS);
+    let groups = max_main_threads(no_schedulers).min(limit);
+    if groups <= 1 { 0 } else { groups }
+}
+
+// Port of erts/emulator/beam/erl_cpu_topology.c (erts_early_init_cpu_topology), OTP-29.1.1.
+pub(crate) fn decentralized_counter_groups(no_schedulers: usize) -> usize {
     let limit = arinsal_args::active_emulator_flags()
         .decentralized_counter_groups_limit
         .unwrap_or(arinsal_ets::flxctr::MAX_FLXCTR_GROUPS);
-    max_main_threads.max(1).min(limit)
+    max_main_threads(no_schedulers).max(1).min(limit)
 }
 
 /// `erts_cpu_groups_map_t.array`, with empty buckets marked by logical CPU -1.
 // Port of erts/emulator/beam/erl_cpu_topology.c (cpu_group_insert, cpu_groups_lookup), OTP-29.1.1.
 #[derive(Default)]
 pub(crate) struct CpuGroupsMap {
+    groups: usize,
     array: Vec<(i32, i32)>,
 }
 
 impl CpuGroupsMap {
-    fn new(rows: Vec<(i32, i32)>) -> Self {
+    fn new(groups: usize, rows: Vec<(i32, i32)>) -> Self {
         let size = 2 * rows.len() + 1;
         let mut array = vec![(-1, -1); size];
         for (logical, group) in rows {
@@ -39,19 +55,24 @@ impl CpuGroupsMap {
             }
             array[ix] = (logical, group);
         }
-        Self { array }
+        Self { groups, array }
     }
 
-    /// Resolve a bound logical CPU in the map.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn lookup(&self, logical: usize) -> usize {
+    /// Resolve a scheduler's group from its logical CPU or its unbound scheduler number.
+    pub(crate) fn lookup(&self, no: usize, logical: Option<usize>) -> Option<usize> {
+        if self.groups == 0 {
+            return None;
+        }
+        let Some(logical) = logical else {
+            return Some((no - 1) % self.groups);
+        };
         let size = self.array.len();
         let start = logical % size;
         let mut ix = start;
         loop {
             let (cpu, group) = self.array[ix];
             if cpu == logical as i32 {
-                return group as usize;
+                return Some(group as usize);
             }
             ix = (ix + 1) % size;
             assert_ne!(
@@ -177,7 +198,13 @@ impl CpuTopologyState {
         scheduler: &arinsal_sched::Scheduler<Process>,
     ) -> Result<(), VmError> {
         let data = self.write();
-        let groups_map = make_decentralized_counter_groups_map(
+        let reader_groups_map = make_cpu_groups_map(
+            reader_groups(scheduler.worker_count()),
+            data.user_cpudata.as_ref(),
+            &data.system_cpudata,
+        )?;
+        let decentralized_counter_groups_map = make_cpu_groups_map(
+            arinsal_ets::flxctr::decentralized_counter_groups(),
             data.user_cpudata.as_ref(),
             &data.system_cpudata,
         )?;
@@ -186,7 +213,10 @@ impl CpuTopologyState {
         } else {
             scheduler_bindings_for_order(&data, data.cpu_bind_order, scheduler.worker_count())
         };
-        scheduler.write_schedulers_bind_change(bindings.as_deref(), Some(groups_map));
+        scheduler.write_schedulers_bind_change(
+            bindings.as_deref(),
+            Some((reader_groups_map, decentralized_counter_groups_map)),
+        );
         Ok(())
     }
 
@@ -395,10 +425,22 @@ pub(crate) fn set_cpu_topology(process: &mut Process, value: Term) -> Result<Ter
         }
         Some(canonical_cpu_topology(owned))
     };
-    let groups_map = make_decentralized_counter_groups_map(new.as_ref(), &data.system_cpudata)?;
+    let reader_groups_map = make_cpu_groups_map(
+        reader_groups(scheduler.worker_count()),
+        new.as_ref(),
+        &data.system_cpudata,
+    )?;
+    let decentralized_counter_groups_map = make_cpu_groups_map(
+        arinsal_ets::flxctr::decentralized_counter_groups(),
+        new.as_ref(),
+        &data.system_cpudata,
+    )?;
     data.user_cpudata = new;
     let bindings = scheduler_bindings(&data, scheduler.worker_count());
-    if !scheduler.write_schedulers_bind_change(Some(&bindings), Some(groups_map)) {
+    if !scheduler.write_schedulers_bind_change(
+        Some(&bindings),
+        Some((reader_groups_map, decentralized_counter_groups_map)),
+    ) {
         drop(data);
         return Err(super::sys::badarg());
     }
@@ -458,11 +500,11 @@ fn scheduler_bindings(data: &CpuTopologyData, workers: usize) -> Vec<Option<usiz
 }
 
 // Port of erts/emulator/beam/erl_cpu_topology.c (make_cpu_groups_map), OTP-29.1.1.
-fn make_decentralized_counter_groups_map(
+fn make_cpu_groups_map(
+    groups: usize,
     user_cpudata: Option<&arinsal_etf::OwnedTerm>,
     system_cpudata: &[arinsal_alloc::cpuinfo::CpuTopologyEntry],
 ) -> Result<CpuGroupsMap, VmError> {
-    let groups = arinsal_ets::flxctr::decentralized_counter_groups();
     if groups == 0 {
         return Ok(CpuGroupsMap::default());
     }
@@ -496,7 +538,7 @@ fn make_decentralized_counter_groups_map(
             ],
         })
         .collect();
-    super::sys::assign_cpu_groups(rows, groups).map(CpuGroupsMap::new)
+    super::sys::assign_cpu_groups(rows, groups).map(|rows| CpuGroupsMap::new(groups, rows))
 }
 
 fn scheduler_bindings_for_order(

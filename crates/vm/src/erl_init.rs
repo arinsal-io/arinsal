@@ -143,6 +143,7 @@ pub(crate) fn erts_runtime() -> Option<&'static crate::process::Runtime> {
 pub(crate) fn erl_init(
     root: std::path::PathBuf,
     workers: usize,
+    system_flags: crate::natives::sys::SystemFlags,
     debugger_support: bool,
     line_breakpoints: bool,
 ) -> Result<(crate::Vm, &'static crate::process::Runtime), crate::VmError> {
@@ -154,20 +155,12 @@ pub(crate) fn erl_init(
     }
     // Port of erts/emulator/beam/erl_init.c:828, 2232-2246 (+T global initialization), OTP-29.1.1.
     init_modified_timing(arinsal_args::active_emulator_flags().modified_timing_level);
-    // Port of erl_init.c (erl_start), OTP-29.1.1: pollset initialization precedes
-    // the thread-progress allocation and the creation of any scheduler thread.
-    crate::port::erts_init_io();
     // The atoms the C initialisers create, in erl_init call order, so that they get the
     // indices erts gives them (flatmap key order, HAMT hash of atom keys).
     crate::boot::erl_init_atoms()?;
     // os_info_init, init_dist, beamfile_init.
     crate::boot::erl_init_global_literals();
-    let system_flags = crate::natives::sys::SystemFlags::boot();
     let no_schedulers = workers.max(system_flags.schedulers_total());
-    // Port of erts/emulator/beam/erl_init.c (erl_start, erts_flxctr_setup), OTP-29.1.1.
-    arinsal_ets::flxctr::erts_flxctr_setup(
-        crate::natives::erl_cpu_topology::decentralized_counter_groups(no_schedulers),
-    );
     // Port of erl_init.c:262 (erts_bif_unique_init), OTP-29.1.1: its init_magic_ref_tables;
     // the reference counters of init_reference are `arinsal_sched::unique`'s.
     arinsal_alloc::magic_ref::init_magic_ref_tables(no_schedulers);

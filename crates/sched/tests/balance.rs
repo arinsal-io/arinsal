@@ -9,15 +9,15 @@ use std::time::{Duration, Instant};
 
 /// Burns its whole budget each turn and counts the turns.
 struct Busy {
-    id: u64,
+    abi: arinsal_term::NativeAbi,
     runs: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
 }
 
 impl Task for Busy {
-    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
-    fn common_id_mut(&mut self) -> &mut u64 {
-        &mut self.id
+    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, abi);
+    fn native_abi_mut(&mut self) -> &mut arinsal_term::NativeAbi {
+        &mut self.abi
     }
     type Message = ();
     type SchedulerData = ();
@@ -52,7 +52,7 @@ fn spawn_busy(
             scheduler
                 .spawn_priority(
                     Busy {
-                        id: 0,
+                        abi: Default::default(),
                         runs: runs.clone(),
                         stop: stop.clone(),
                     },
@@ -156,7 +156,6 @@ fn start_scheduler<T: arinsal_sched::Task>(
     config: arinsal_sched::Config,
 ) -> arinsal_sched::Scheduler<T> {
     let dirty_cpu_online = config.dirty_cpu_schedulers.max(1);
-    arinsal_alloc::typed::configure(config.workers, 0).expect("start emulator allocators");
     let scheduler = arinsal_sched::Scheduler::erts_init_scheduling(config, dirty_cpu_online);
     scheduler.erts_start_schedulers();
     scheduler

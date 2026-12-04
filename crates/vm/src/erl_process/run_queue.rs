@@ -14,7 +14,7 @@ use std::sync::atomic::Ordering;
 use super::{Task, first_process_queue, psflg};
 use crate::drv::ports::raw::PortPtr;
 use crate::proc_ref::ProcPtr;
-pub(crate) use raw::{RqLink, RunPrioQueue, free_proxy_proc, make_proxy_proc};
+pub(crate) use raw::{RunPrioQueue, free_proxy_proc, make_proxy_proc};
 
 /// Four callbacks are detached by one exec_misc_ops pass (ERTS_MAX_MISC_OPS - 1).
 // Port of erts/emulator/beam/erl_process.h:375, OTP-29.1.1.
@@ -200,7 +200,7 @@ impl<T: Task> LockedRunQueue<'_, T> {
 
     /// Move the first eligible process of the requested priority off the source run queue.
     // Port of erts/emulator/beam/erl_process.c:4180 (immigrate), OTP-29.1.1.
-    pub(crate) fn immigrate(&mut self, prio: usize, to: usize) -> Option<ProcPtr<T>> {
+    pub(crate) fn immigrate(&mut self, prio: usize, to: &ProcQueues<T>) -> Option<ProcPtr<T>> {
         let p = self.lists.immigrate(prio, to)?;
         self.owner.info.sub_len(prio, 1);
         Some(p)
@@ -210,7 +210,7 @@ impl<T: Task> LockedRunQueue<'_, T> {
         &mut self,
         queue: usize,
         max: usize,
-        to: usize,
+        to: &ProcQueues<T>,
     ) -> raw::ProcessChain<T> {
         let chain = self.lists.take_chain(queue, max, to);
         for (prio, count) in chain.counts().iter().copied().enumerate() {

@@ -601,7 +601,7 @@ const EVENT_ON: i32 = 0;
 #[cfg(target_os = "macos")]
 // Port of erts/include/internal/pthread/ethr_event.h:ethr_event, OTP-29.1.1.
 #[repr(C)]
-pub(crate) struct DarwinEvent {
+pub struct DarwinEvent {
     state: AtomicI32,
     mutex: UnsafeCell<libc::pthread_mutex_t>,
     condition: UnsafeCell<libc::pthread_cond_t>,
@@ -639,9 +639,16 @@ struct DarwinEventFdSets {
 }
 
 #[cfg(target_os = "macos")]
+impl Default for DarwinEvent {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(target_os = "macos")]
 impl DarwinEvent {
     /// Port of `ethr_event_init`, erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             state: AtomicI32::new(EVENT_OFF),
             mutex: UnsafeCell::new(libc::PTHREAD_MUTEX_INITIALIZER),
@@ -666,12 +673,12 @@ impl DarwinEvent {
     }
 
     /// Port of `ethr_event_reset__`, erts/include/internal/pthread/ethr_event.h, OTP-29.1.1.
-    pub(crate) fn reset(&self) {
+    pub fn reset(&self) {
         self.state.store(EVENT_OFF, Ordering::SeqCst);
     }
 
     /// Port of `ethr_event_set__`, erts/include/internal/pthread/ethr_event.h, OTP-29.1.1.
-    pub(crate) fn signal(self: Pin<&Self>) {
+    pub fn signal(self: Pin<&Self>) {
         let previous = self.state.swap(EVENT_ON, Ordering::SeqCst);
         if previous == EVENT_OFF_WAITER_SELECT {
             // SAFETY: the waiter assigned this descriptor before publishing select-wait state.
@@ -698,7 +705,7 @@ impl DarwinEvent {
 
     /// Port of `wait__`'s indefinite pthread-condvar path,
     /// erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
-    pub(crate) fn wait(self: Pin<&Self>) {
+    pub fn wait(self: Pin<&Self>) {
         let state = self.state.load(Ordering::SeqCst);
         if state == EVENT_ON {
             return;
@@ -738,7 +745,7 @@ impl DarwinEvent {
     }
 
     /// Port of `ethr_event_swait` in erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
-    pub(crate) fn swait(self: Pin<&Self>, spincount: i32) {
+    pub fn swait(self: Pin<&Self>, spincount: i32) {
         if !event_spin(spincount, || self.state.load(Ordering::Relaxed) == EVENT_ON) {
             self.wait();
         }
@@ -999,28 +1006,35 @@ const FUTEX_EVENT_ON: u32 = 0;
 #[cfg(not(target_os = "macos"))]
 #[derive(Debug)]
 #[repr(transparent)]
-pub(crate) struct FutexEvent {
+pub struct FutexEvent {
     futex: AtomicU32,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Default for FutexEvent {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
 impl FutexEvent {
     /// `ethr_event_init`: the event starts off.
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             futex: AtomicU32::new(FUTEX_EVENT_OFF),
         }
     }
 
     /// `ethr_event_reset__`: `ethr_atomic32_set(OFF)` then `ETHR_MEMORY_BARRIER`.
-    pub(crate) fn reset(&self) {
+    pub fn reset(&self) {
         self.futex.store(FUTEX_EVENT_OFF, Ordering::Relaxed);
         std::sync::atomic::fence(Ordering::SeqCst);
     }
 
     /// `ethr_event_set__`: `ethr_atomic32_xchg_mb(ON)`; `FUTEX_WAKE` one only when the old
     /// value says a waiter sleeps.
-    pub(crate) fn signal(&self) {
+    pub fn signal(&self) {
         if self.futex.swap(FUTEX_EVENT_ON, Ordering::SeqCst) == FUTEX_EVENT_OFF_WAITER
             && let Err(error) = futex::wake(&self.futex, futex::Flags::PRIVATE, 1)
         {
@@ -1029,12 +1043,12 @@ impl FutexEvent {
     }
 
     /// `ethr_event_wait`: `wait__(e, 0, -1)`.
-    pub(crate) fn wait(&self) {
+    pub fn wait(&self) {
         self.wait__(None);
     }
 
     /// Port of `ethr_event_swait` in erts/lib_src/pthread/ethr_event.c, OTP-29.1.1.
-    pub(crate) fn swait(&self, spincount: i32) {
+    pub fn swait(&self, spincount: i32) {
         if !event_spin(spincount, || {
             self.futex.load(Ordering::Relaxed) == FUTEX_EVENT_ON
         }) {

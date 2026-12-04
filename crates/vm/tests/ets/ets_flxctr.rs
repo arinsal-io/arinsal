@@ -7,7 +7,18 @@ use similar_asserts::assert_eq;
 const SOURCE: &str = r#"
 -module(ets_flxctr_diff).
 -export([quiet/0, concurrent/0, repeated/0, info_list/0, trap_args/0, info_deleted/0,
-         requester_exit/0, grouped_snapshots/0]).
+         requester_exit/0, grouped_snapshots/0, reader_groups/0, empty_read_concurrent_tables/0]).
+reader_groups() ->
+  erlang:system_info(reader_groups_map).
+empty_read_concurrent_tables() ->
+  [begin
+     T = ets:new(t, [{decentralized_counters, false} | Opts]),
+     Words = ets:info(T, memory),
+     true = ets:delete(T),
+     Words
+   end || Opts <- [[ordered_set, {write_concurrency, true}],
+                   [set, {read_concurrency, true}],
+                   [ordered_set, {write_concurrency, true}, {read_concurrency, true}]]].
 kinds() ->
   [{set, [set, public]},
    {set_decentralized, [set, public, {write_concurrency, true}, {decentralized_counters, true}]},
@@ -185,4 +196,36 @@ fn ets_flxctr_group_limits_and_concurrent_info_match_otp_29() {
             crate::common::peer_eval(flags, &[&beam], "ets_flxctr_diff:grouped_snapshots()");
         assert_eq!(expected, CallResult::Ok(actual), "{flags:?}");
     }
+}
+
+#[test]
+fn ets_reader_groups_map_matches_otp_29() {
+    let cases: &[&[&str]] = &[&["+S", "4:4", "+rg", "2"], &["+S", "4:4", "+rg100"]];
+    for &flags in cases {
+        let reference = RefErl::start_with_erl_args(flags).expect("OTP 29.1.1 reference runtime");
+        let beam = reference
+            .compile_named("ets_flxctr_diff", SOURCE, &[])
+            .unwrap();
+        reference.load("ets_flxctr_diff", &beam).unwrap();
+        let expected = reference.call("ets_flxctr_diff", "reader_groups", &[]);
+        let actual = crate::common::peer_eval(flags, &[&beam], "ets_flxctr_diff:reader_groups()");
+        assert_eq!(expected, CallResult::Ok(actual), "{flags:?}");
+    }
+}
+
+#[test]
+fn ets_empty_read_concurrent_table_memory_matches_otp_29() {
+    let flags = &["+S", "4:4", "+rg", "2"];
+    let reference = RefErl::start_with_erl_args(flags).expect("OTP 29.1.1 reference runtime");
+    let beam = reference
+        .compile_named("ets_flxctr_diff", SOURCE, &[])
+        .unwrap();
+    reference.load("ets_flxctr_diff", &beam).unwrap();
+    let expected = reference.call("ets_flxctr_diff", "empty_read_concurrent_tables", &[]);
+    let actual = crate::common::peer_eval(
+        flags,
+        &[&beam],
+        "ets_flxctr_diff:empty_read_concurrent_tables()",
+    );
+    assert_eq!(expected, CallResult::Ok(actual));
 }
