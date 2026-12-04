@@ -13,11 +13,14 @@
 #include <stdint.h>
 
 typedef void ErlNifOnHaltCallback(void *);
-struct enif_environment_t {
+struct erl_module_nif {
     bool loading;
     unsigned char option_flags;
     ErlNifOnHaltCallback *on_halt;
     ErlNifOnHaltCallback *on_unload_thread;
+};
+struct enif_environment_t {
+    struct erl_module_nif *mod_nif;
 };
 
 extern ERL_NIF_TERM arinsal_nif_tuple(ErlNifEnv *, const ERL_NIF_TERM *, unsigned);
@@ -242,27 +245,28 @@ int enif_printf(const char *format, ...) {
 }
 /* Port of erts/emulator/beam/erl_nif.c:5496-5560, OTP-29.1.1. */
 int enif_set_option(ErlNifEnv *env, ErlNifOption option, ...) {
-    if (!env || !env->loading) return EINVAL;
+    if (!env || !env->mod_nif || !env->mod_nif->loading) return EINVAL;
+    struct erl_module_nif *lib = env->mod_nif;
     va_list args;
     switch (option) {
     case ERL_NIF_OPT_DELAY_HALT:
-        if (env->option_flags & 1) return EINVAL;
-        env->option_flags |= 1;
+        if (lib->option_flags & 1) return EINVAL;
+        lib->option_flags |= 1;
         return 0;
     case ERL_NIF_OPT_ON_HALT: {
         va_start(args, option);
         ErlNifOnHaltCallback *callback = va_arg(args, ErlNifOnHaltCallback *);
         va_end(args);
-        if (!callback || env->on_halt) return EINVAL;
-        env->on_halt = callback;
+        if (!callback || lib->on_halt) return EINVAL;
+        lib->on_halt = callback;
         return 0;
     }
     case ERL_NIF_OPT_ON_UNLOAD_THREAD: {
         va_start(args, option);
         ErlNifOnHaltCallback *callback = va_arg(args, ErlNifOnHaltCallback *);
         va_end(args);
-        if (!callback || env->on_unload_thread) return EINVAL;
-        env->on_unload_thread = callback;
+        if (!callback || lib->on_unload_thread) return EINVAL;
+        lib->on_unload_thread = callback;
         return 0;
     }
     default:

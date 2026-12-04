@@ -101,11 +101,8 @@ fn erase_keeps_old_value_alive_for_readers() {
         store.collector_switch(),
         RlaSwitch::Publish { new_area: true }
     );
-    let id = store.collector_area().unwrap();
-    let retired = store.retired_area(id).unwrap();
+    let retired = arinsal_term::copy_literal_areas();
     assert!(retired.contains(reader_value));
-    drop(retired);
-    assert!(store.acknowledge_copied(id, 1));
     assert!(store.has_retired());
     similar_asserts::assert_eq!(
         store.collector_switch(),
@@ -134,9 +131,10 @@ fn a_blocker_holds_the_release_of_the_active_area() {
         store.collector_switch(),
         RlaSwitch::Publish { new_area: true }
     );
-    let id = store.collector_area().unwrap();
+    let address = arinsal_term::raw::copy_literal_area_ptr();
+    assert!(!address.is_null());
     let block = store.block_release(0);
-    assert!(store.acknowledge_copied(id, 0));
+    similar_asserts::assert_eq!(arinsal_term::raw::copy_literal_area_ptr(), address);
     // The block index flips before the old counters are checked.
     similar_asserts::assert_eq!(
         store.collector_switch(),
@@ -157,9 +155,7 @@ fn a_blocker_holds_the_release_of_the_active_area() {
 fn counters_are_per_scheduler_and_resume_at_the_waiting_scheduler() {
     arinsal_difftest::start_test_allocators();
     let store = Store::new_with_schedulers(2);
-    store.retire_module_area(Arc::new(
-        VecHeap::new().move_literals(std::iter::empty()).unwrap(),
-    ));
+    store.retire_module_area(VecHeap::new().move_literals(std::iter::empty()));
     similar_asserts::assert_eq!(
         store.collector_switch(),
         RlaSwitch::Publish { new_area: true }
@@ -181,9 +177,7 @@ fn counters_are_per_scheduler_and_resume_at_the_waiting_scheduler() {
 fn queued_area_is_published_while_an_old_blocker_waits() {
     arinsal_difftest::start_test_allocators();
     let store = Store::new();
-    store.retire_module_area(Arc::new(
-        VecHeap::new().move_literals(std::iter::empty()).unwrap(),
-    ));
+    store.retire_module_area(VecHeap::new().move_literals(std::iter::empty()));
     similar_asserts::assert_eq!(
         store.collector_switch(),
         RlaSwitch::Publish { new_area: true }
@@ -194,9 +188,7 @@ fn queued_area_is_published_while_an_old_blocker_waits() {
         RlaSwitch::Publish { new_area: false }
     );
     similar_asserts::assert_eq!(store.collector_switch(), RlaSwitch::Wait);
-    store.retire_module_area(Arc::new(
-        VecHeap::new().move_literals(std::iter::empty()).unwrap(),
-    ));
+    store.retire_module_area(VecHeap::new().move_literals(std::iter::empty()));
     similar_asserts::assert_eq!(
         store.collector_switch(),
         RlaSwitch::Publish { new_area: true }

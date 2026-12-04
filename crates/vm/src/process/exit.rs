@@ -75,7 +75,7 @@ impl Process {
         while *reds > 0 {
             // FREE_OWNED_TABLE
             if let Some(table) = interrupted.as_ref() {
-                crate::natives::ets::free_table_continue(c_p, esdp, table, reds);
+                crate::natives::ets::free_table_continue(c_p, table, reds);
                 if *reds < 0 {
                     return false;
                 }
@@ -83,8 +83,7 @@ impl Process {
                 continue;
             }
             // GET_OWNED_TABLE, then UNFIX_TABLES once the owner list is empty.
-            let Some(owned_table) =
-                crate::natives::ets::with_owned_tables(c_p, |first| first.clone())
+            let Some(owned_table) = crate::natives::ets::with_owned_tables(c_p, |first| *first)
             else {
                 let work = crate::natives::ets::with_current_fixed_tables(psd, |fixations| {
                     runtime.ets.release_fixation(fixations)
@@ -552,15 +551,11 @@ impl Process {
         // erl_process.c:14186: a system process (the first process and the
         // erl_system_process_otp ones) that terminates brings the node down.
         if self.heap.abi.static_flags & crate::proc_create::ERTS_STC_FLG_SYSTEM_PROC != 0 {
-            let show = |term: Option<Term>| {
-                term.and_then(|term| arinsal_term::to_owned(term).ok())
-                    .map_or_else(|| "?".to_owned(), |owned| owned.to_string())
-            };
-            crate::natives::node::erts_exit_dump(&format!(
-                "System process {} terminated: {}",
-                show(ctx.pid().to_term()),
-                show(Some(reason)),
-            ));
+            let mut slogan = b"System process ".to_vec();
+            arinsal_term::printf_term::erts_printf_t(&mut slogan, ctx.pid().into(), -1);
+            slogan.extend_from_slice(b" terminated: ");
+            arinsal_term::printf_term::erts_printf_t(&mut slogan, reason, -1);
+            crate::natives::node::erts_exit_dump(&slogan);
         }
         // erl_process.c:14173: `p->arity = 0`, no live registers.
         self.heap.abi.arity = 0;

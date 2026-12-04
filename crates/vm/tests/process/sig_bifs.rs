@@ -239,7 +239,32 @@ run(16) ->
     after 3000 -> no_trace
     end,
     Received = receive {received, ReceivedTag} -> ReceivedTag after 3000 -> no_message end,
-    {Traced, Received}.
+    {Traced, Received};
+run(17) ->
+    process_flag(trap_exit, true),
+    local_exit_reason(on_heap),
+    local_exit_reason(off_heap).
+
+local_exit_reason(Queue) ->
+    process_flag(message_queue_data, Queue),
+    Parent = self(),
+    {Child, Monitor} = spawn_monitor(fun() ->
+        Reason = {boxed, binary:copy(<<"reason">>, 64), make_ref()},
+        Parent ! before_exit,
+        true = erlang:exit(Parent, Reason)
+    end),
+    receive {'DOWN', Monitor, process, Child, normal} -> ok
+    after 3000 -> error(no_down)
+    end,
+    true = erlang:garbage_collect(),
+    receive First -> before_exit = First after 3000 -> error(no_message) end,
+    receive
+        {'EXIT', Child, {boxed, Binary, Ref}} when is_reference(Ref) ->
+            Expected = binary:copy(<<"reason">>, 64),
+            Expected = Binary,
+            ok
+    after 3000 -> error(no_local_exit)
+    end.
 
 monitor_exit_reason(Reason, Queue) ->
     process_flag(message_queue_data, Queue),
@@ -306,6 +331,12 @@ fn boxed_monitor_down_keeps_custom_tag_across_gc() {
 fn linked_exit_keeps_boxed_reason_across_gc() {
     let reference = RefErl::start().expect("OTP 29.1.1");
     assert_scenario(&reference, 15);
+}
+
+#[test]
+fn local_exit_keeps_boxed_reason_after_sender_exit_and_receiver_gc() {
+    let reference = RefErl::start().expect("OTP 29.1.1");
+    assert_scenario(&reference, 17);
 }
 
 #[test]

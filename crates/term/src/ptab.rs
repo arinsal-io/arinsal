@@ -17,6 +17,9 @@ pub const PTAB_ID_DATA_SIZE: u32 = 60;
 pub const PTAB_ID_DATA_MASK: u64 = (1 << PTAB_ID_DATA_SIZE) - 1;
 /// Data of the invalid element; never handed out.
 pub const PTAB_INVALID_DATA: u64 = PTAB_ID_DATA_MASK;
+/// The tagged invalid process identifier, used by a phony process.
+// Port of erts/emulator/beam/erl_node_container_utils.h (ERTS_INVALID_PID), OTP-29.1.1.
+pub const INVALID_PID: crate::Term = crate::Term::pid_from_pixdata(PTAB_INVALID_DATA);
 /// Largest table size.
 // Port of erts/emulator/beam/erl_ptab.h:174 (ERTS_PTAB_MAX_SIZE), OTP-29.1.1.
 pub const PTAB_MAX_SIZE: u32 = 1 << 27;

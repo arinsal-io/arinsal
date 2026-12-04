@@ -1,6 +1,6 @@
 //! Port of erts/emulator/beam/erl_db.c (meta_name_tab), OTP-29.1.1.
 
-use crate::{TableLock, db_lock_free};
+use crate::{DbTable, db_lock_free};
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_alloc_enomem};
 use arinsal_drv::misc_aux_work::erts_schedule_thr_prgr_later_cleanup_op_from_thread;
 use arinsal_term::{Atom, Term};
@@ -15,11 +15,11 @@ const META_NAME_TAB_LOCK_COUNT: usize = 256;
 #[repr(C)]
 struct Entry {
     name: AtomicU64,
-    table: AtomicPtr<TableLock>,
+    table: AtomicPtr<DbTable>,
 }
 
 impl Entry {
-    fn new(name: u64, table: *mut TableLock) -> Self {
+    fn new(name: u64, table: *mut DbTable) -> Self {
         Self {
             name: AtomicU64::new(name),
             table: AtomicPtr::new(table),
@@ -170,7 +170,7 @@ impl RenameNameLocks {
 // Port of erts/emulator/beam/erl_db.c:417,823 (meta_name_tab_bucket, db_get_table_aux),
 // OTP-29.1.1.
 #[inline(always)]
-pub unsafe fn meta_name_tab_lookup(name: Atom) -> Option<NonNull<TableLock>> {
+pub unsafe fn meta_name_tab_lookup(name: Atom) -> Option<NonNull<DbTable>> {
     let (bucket, _) = meta_name_tab_bucket(name);
     let entries = bucket.entries.load(Ordering::Acquire);
     let name = Term::atom(name).word();
@@ -190,7 +190,7 @@ pub unsafe fn meta_name_tab_lookup(name: Atom) -> Option<NonNull<TableLock>> {
 }
 
 // Port of erts/emulator/beam/erl_db.c:1000 (insert_named_tab), OTP-29.1.1.
-pub(crate) fn insert_named_tab(name: Atom, table: &TableLock, have_lock: bool) -> bool {
+pub(crate) fn insert_named_tab(name: Atom, table: &DbTable, have_lock: bool) -> bool {
     debug_assert_ne!(arinsal_erts_process::erts_get_scheduler_id(), 0);
     let (bucket, _) = meta_name_tab_bucket(name);
     let _lock = (!have_lock && !db_lock_free()).then(|| meta_name_tab_lock(name).lock());
@@ -322,7 +322,7 @@ unsafe fn copy_entry(source: *mut Entry) -> Entry {
     )
 }
 
-unsafe fn write_inline(slot: *mut Entry, name: u64, table: *mut TableLock) {
+unsafe fn write_inline(slot: *mut Entry, name: u64, table: *mut DbTable) {
     // SAFETY: this is the initialized inline slot. Readers may concurrently access both atomics.
     let slot = unsafe { &*slot };
     slot.name.store(name, Ordering::Relaxed);

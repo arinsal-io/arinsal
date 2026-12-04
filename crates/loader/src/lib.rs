@@ -4,7 +4,7 @@ use arinsal_term_test_symbols as _;
 
 use arinsal_beam::{BeamFile, Instr as BeamInstr, Operand};
 use arinsal_spec::Opcode;
-use arinsal_term::{Atom, ErtsLiteralArea, Term, TermBuilder, VecHeap, from_owned, global_atoms};
+use arinsal_term::{Atom, LiteralAreaOwner, Term, TermBuilder, VecHeap, from_owned, global_atoms};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64};
@@ -97,66 +97,10 @@ pub struct Module {
     pub debug_line_items: Vec<(u32, u32)>,
     /// Synthetic `error_handler:breakpoint/3` import used by debug breakpoints.
     pub debug_breakpoint_import: u32,
-    _literals: LiteralArea,
-    literal_fragments: Option<Arc<VecHeap>>,
+    literal_fragments: Option<VecHeap>,
     /// Module literals by BEAM literal index, in this module's literal area. Native code
     /// of the module refers to these same terms, like erts' single literal area per module.
-    literal_terms: Arc<HashMap<u32, Term>>,
-}
-impl Clone for Module {
-    fn clone(&self) -> Self {
-        Self {
-            name: self.name.clone(),
-            name_atom: self.name_atom,
-            records: self.records.clone(),
-            record_defs: self.record_defs.clone(),
-            imports: self.imports.clone(),
-            exports: self.exports.clone(),
-            export_atoms: self.export_atoms.clone(),
-            strings: self.strings.clone(),
-            line_file_terms: self.line_file_terms.clone(),
-            functions: self.functions.clone(),
-            function_atoms: self.function_atoms.clone(),
-            nif_stubs: self.nif_stubs.clone(),
-            export_entry_targets: self.export_entry_targets.clone(),
-            coverage: self.coverage.clone(),
-            coverage_load_state: self.coverage_load_state.clone(),
-            line_breakpoints_supported: self.line_breakpoints_supported,
-            debug_line_points: self.debug_line_points.clone(),
-            debug_line_items: self.debug_line_items.clone(),
-            debug_breakpoint_import: self.debug_breakpoint_import,
-            _literals: self._literals.clone(),
-            literal_fragments: self.literal_fragments.clone(),
-            literal_terms: Arc::clone(&self.literal_terms),
-        }
-    }
-}
-
-/// A module's literal heap, shared by every clone of the module and by its native code.
-/// Purge hands the heap to the literal-area release queue and empties the slot, so the module
-/// table entry and native code no longer keep literal refc binaries alive.
-// Port of erts/emulator/beam/beam_bif_load.c (erts_internal:purge_module_2 -> literal area
-// queued for release, erts_queue_release_literals), OTP-29.1.1.
-#[derive(Clone)]
-pub struct LiteralArea(Arc<std::sync::Mutex<Option<Arc<ErtsLiteralArea>>>>);
-
-impl LiteralArea {
-    fn empty() -> Self {
-        Self(Arc::new(std::sync::Mutex::new(None)))
-    }
-
-    /// Removes the literal heap from the module; `None` when it was already released.
-    pub fn take(&self) -> Option<Arc<ErtsLiteralArea>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
-    }
-
-    /// Transfers the loader's literal heap to the code header when emission finishes.
-    // Port of erts/emulator/beam/jit/asm_load.c (beam_load_finish_emit), OTP-29.1.1.
-    fn install(&self, area: Arc<ErtsLiteralArea>) {
-        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(slot.is_none(), "the loader still owns the literal heap");
-        *slot = Some(area);
-    }
+    literal_terms: HashMap<u32, Term>,
 }
 
 /// Coverage modes accepted by `code:set_coverage_mode/1`.
@@ -272,24 +216,16 @@ impl Module {
         self.debug_line_points = Vec::new();
         self.debug_line_items = Vec::new();
         self.debug_breakpoint_import = 0;
-        self.literal_terms = Arc::new(HashMap::new());
-        self._literals = LiteralArea::empty();
+        self.literal_terms = HashMap::new();
         self.literal_fragments = None;
-    }
-
-    /// Retain this code version's literal heap for process root scanning.
-    pub fn literal_area(&self) -> LiteralArea {
-        self._literals.clone()
     }
 
     /// Take the unpublished literal fragments so emission can add dynamic literals.
     // Port of erts/emulator/beam/beam_file.c (beamfile_add_literal), OTP-29.1.1.
     pub fn take_literal_fragments(&mut self) -> VecHeap {
-        let fragments = self
-            .literal_fragments
+        self.literal_fragments
             .take()
-            .expect("prepared literal fragments");
-        Arc::into_inner(fragments).expect("the loader owns its literal fragments")
+            .expect("prepared literal fragments")
     }
 
     /// Finish the literal area and relocate the table entries used by code emission.
@@ -298,16 +234,14 @@ impl Module {
         &'a mut self,
         fragments: VecHeap,
         code_literals: impl Iterator<Item = &'a mut Term>,
-    ) -> Option<usize> {
-        let roots = Arc::make_mut(&mut self.literal_terms)
+    ) -> LiteralAreaOwner {
+        let roots = self
+            .literal_terms
             .values_mut()
             .chain(self.record_defs.iter_mut())
             .chain(self.line_file_terms.values_mut())
             .chain(code_literals);
-        let area = Arc::new(fragments.move_literals(roots)?);
-        let address = area.address();
-        self._literals.install(area);
-        Some(address)
+        fragments.move_literals(roots)
     }
 
     /// The literal-area term of BEAM literal `index` (every literal of the file is decoded when
@@ -723,9 +657,8 @@ pub fn load_native(file: &BeamFile) -> Result<Module, LoadError> {
         debug_line_points: Vec::new(),
         debug_line_items: Vec::new(),
         debug_breakpoint_import,
-        _literals: LiteralArea::empty(),
-        literal_fragments: Some(Arc::new(literals)),
-        literal_terms: Arc::new(literal_terms),
+        literal_fragments: Some(literals),
+        literal_terms,
     })
 }
 

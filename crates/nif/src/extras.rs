@@ -8,25 +8,15 @@ use std::ptr;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_alloc_env() -> *mut ErlNifEnv {
-    Box::into_raw(Box::new(ErlNifEnv::independent()))
+    crate::raw::alloc_message_env()
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_free_env(e: *mut ErlNifEnv) {
-    if !e.is_null() {
-        // SAFETY: enif_alloc_env returned this unique allocation.
-        unsafe { drop(Box::from_raw(e)) }
-    }
+    crate::raw::free_message_env(e);
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_clear_env(e: *mut ErlNifEnv) {
-    if e.is_null() {
-        return;
-    };
-    // SAFETY: The NIF caller retains this storage for the callback.
-    let env = deref_mut(e);
-    if env.independent {
-        *env = ErlNifEnv::independent()
-    }
+    crate::raw::clear_message_env(e);
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_compare_monitors(a: *const [u8; 32], b: *const [u8; 32]) -> c_int {

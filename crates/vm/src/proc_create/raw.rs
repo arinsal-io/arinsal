@@ -827,13 +827,14 @@ pub(crate) fn set_proc_state_gc(c_p: *mut Process, collecting: bool) {
 
 /// Run the major collection, then move the live literal interval into the old generation.
 // Port of erts/emulator/beam/erl_gc.c (erts_garbage_collect_literals), OTP-29.1.1.
-pub(crate) fn garbage_collect_literals(
-    c_p: *mut Process,
-    area: &arinsal_term::ErtsLiteralArea,
-    fcalls: i32,
-) -> i32 {
+pub(crate) fn garbage_collect_literals(c_p: *mut Process, fcalls: i32) -> i32 {
     use arinsal_term::pflags::{F_DIRTY_MAJOR_GC, F_DIRTY_MINOR_GC, F_HIBERNATED};
 
+    // SAFETY: this task is executing for the current collector request. The collector
+    // waits for its reply before switching the area.
+    let Some(area) = (unsafe { arinsal_term::raw::current_copy_literal_area() }) else {
+        return 0;
+    };
     let hibernated = process_flags_word(c_p) & F_HIBERNATED != 0;
     let literal_words = area.used_words();
     if prepare_literal_gc(c_p, literal_words, hibernated) {
@@ -934,10 +935,10 @@ pub(crate) fn garbage_collect_literals(
 /// Scan the active literal area for the dirty system task under MAIN.
 // Port of erts/emulator/beam/erl_process.c:11144-11170 (erts_execute_dirty_system_task), OTP-29.1.1.
 pub(crate) fn check_dirty_literal_area(c_p: *mut Process) -> bool {
-    let store = &process_runtime(c_p).persistent_terms;
-    let Some(area) = store.collector_area().and_then(|id| store.retired_area(id)) else {
+    let area = arinsal_term::copy_literal_areas();
+    if !area.has_purge_area() {
         return false;
-    };
+    }
     // SAFETY: MAIN covers the heap and dictionary.
     unsafe {
         crate::natives::sys::check_copy_literal_area_gc_need(

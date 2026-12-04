@@ -2343,8 +2343,8 @@ pub(crate) fn move_literals<'a>(
     fragments: impl Iterator<Item = (usize, usize)>,
     off_heap: &mut usize,
     roots: impl Iterator<Item = &'a mut Term>,
-) -> Option<crate::ErtsLiteralArea> {
-    let mut area = crate::ErtsLiteralArea::new(words)?;
+) -> crate::LiteralAreaOwner {
+    let mut area = crate::LiteralAreaOwner::new(words);
     let (start, end) = area.range();
     let mut top = HeapTop { at: start, end };
     let mut destination_off_heap = 0;
@@ -2358,7 +2358,7 @@ pub(crate) fn move_literals<'a>(
     for root in roots {
         *root = follow_moved_term(*root);
     }
-    Some(area)
+    area
 }
 
 /// Rebase a resized message fragment and the root that points into it.

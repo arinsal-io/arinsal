@@ -213,7 +213,7 @@ impl MessageQueue {
     pub(crate) fn copy_message_literals(
         &mut self,
         field: SaveField,
-        area: &RetiredArea,
+        area: &arinsal_term::LiteralAreas,
     ) -> (usize, usize) {
         self.entries.with_message_at(field, |message, inline| {
             if message.is_external() {

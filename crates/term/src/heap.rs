@@ -2307,6 +2307,31 @@ impl ProcessHeap {
         }
     }
 
+    /// The heap fields of the invalid-PID process in a NIF message environment.
+    // Port of erts/emulator/beam/erl_nif.c (setup_nif_env), OTP-29.1.1.
+    pub fn nif_phony_process() -> std::mem::ManuallyDrop<Self> {
+        static PHONY_HEAP: [u64; 32] = [0; 32];
+        let start = PHONY_HEAP.as_ptr().cast_mut();
+        let end = start.wrapping_add(S_REDZONE);
+        let mut process = Self::empty_fields();
+        process.abi.self_pid = crate::ptab::INVALID_PID.tagged_word();
+        process.abi.heap = start;
+        process.abi.htop = start;
+        process.abi.hend = end;
+        process.abi.stop = end;
+        std::mem::ManuallyDrop::new(process)
+    }
+
+    /// Free an independent NIF environment's off-heap objects and fragments.
+    // Port of erts/emulator/beam/erl_nif.c (enif_clear_env), OTP-29.1.1.
+    pub fn clear_nif_message_heap(&mut self) {
+        crate::gc::release_off_heap_chain(self.abi.off_heap.first);
+        self.abi.off_heap = ErlOffHeap::default();
+        self.owners = LazyOwners::default();
+        drop(self.abi.mbuf.take());
+        self.abi.mbuf_sz = 0;
+    }
+
     /// Empty cached heap state of an initialized dirty shadow process.
     // Port of erts/emulator/beam/erl_process.c (erts_init_empty_process), OTP-29.1.1.
     pub fn empty_dirty_shadow() -> Self {
@@ -2712,12 +2737,12 @@ impl ProcessHeap {
     pub fn heap_limit(&self) -> *mut u64 {
         self.abi.heap.wrapping_add(self.heap_limit_words())
     }
-    /// `MBUF(p)` as `(mem, used_size, alloc_size)`, or `None` without heap fragments.
+    /// `MBUF(p)` as `(fragment, mem, used_size, alloc_size)`, or `None` without heap fragments.
     // Port of erts/emulator/beam/erl_process.h (MBUF), OTP-29.1.1.
     #[inline(always)]
-    pub fn mbuf_head(&self) -> Option<(*mut u64, usize, usize)> {
+    pub fn mbuf_head(&self) -> Option<(*mut crate::message::HeapFragment, *mut u64, usize, usize)> {
         let bp = self.abi.mbuf.head()?;
-        Some((bp.mem(), bp.used_size(), bp.alloc_size()))
+        Some((bp.as_ptr(), bp.mem(), bp.used_size(), bp.alloc_size()))
     }
     /// Set `MBUF(p)->used_size` and move `p->mbuf_sz` by the same amount.
     // Port of erts/emulator/beam/erl_nif.c:573-590 (flush_env, the heap fragment arm),
@@ -3463,7 +3488,7 @@ impl VecHeap {
     pub fn move_literals<'a>(
         mut self,
         roots: impl Iterator<Item = &'a mut Term>,
-    ) -> Option<crate::ErtsLiteralArea> {
+    ) -> crate::LiteralAreaOwner {
         assert!(!self.is_literal_area());
         assert_eq!(self.wrt_bins, 0);
         let mut fragments = self.chunks.iter().map(|chunk| match chunk {
@@ -3816,13 +3841,13 @@ impl LiteralArea {
 
     /// Finish an area built with a single, pre-sized allocation.
     // Port of erts/emulator/beam/erl_bif_persistent.c (persistent_term_put), OTP-29.1.1.
-    pub fn finish(mut self) -> crate::ErtsLiteralArea {
+    pub fn finish(mut self) -> crate::LiteralAreaOwner {
         assert_eq!(self.heap.chunks.len(), 1);
         assert_eq!(self.heap.wrt_bins, 0);
         let Some(HeapChunk::Literal(chunk)) = self.heap.chunks.pop() else {
             unreachable!("literal allocation has a literal-area header");
         };
-        crate::ErtsLiteralArea::from_chunk(
+        crate::LiteralAreaOwner::from_chunk(
             chunk,
             self.heap.total_used,
             std::mem::take(&mut self.heap.off_heap_first),
