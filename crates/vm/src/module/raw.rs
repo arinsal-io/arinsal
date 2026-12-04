@@ -109,20 +109,29 @@ pub(super) fn unload_nif(instance: &ModuleInstance) {
 pub(super) fn purge(
     instance: &ModuleInstance,
     code_ix: usize,
-) -> Option<Arc<arinsal_term::ErtsLiteralArea>> {
+) -> Option<arinsal_term::LiteralAreaOwner> {
     let header = instance.code_hdr.load(Ordering::Relaxed);
     // SAFETY: the purger holds code modification permission and the active old-code write lock.
     // Its preceding process-code checks and barrier exclude uses of this code.
     let code = unsafe { Box::from_raw(header) };
     let length = instance.code_length();
     let native = code.native();
+    // SAFETY: the live header owns the area until this purge. Under the old-code write
+    // lock, this is the only transfer out of the header, which is consumed below.
+    let literal_area = unsafe {
+        let header =
+            &*(native.code_header() as *const arinsal_beamasm::common::beam_code::BeamCodeHeader);
+        NonNull::new(header.literal_area)
+            .map(|address| arinsal_term::raw::take_literal_area(address))
+    };
     crate::beam_catches::beam_catches_delmod(
         instance.catches.load(Ordering::Relaxed),
         native.code_range().0,
         length,
         code_ix,
     );
-    native.unpublish()
+    native.unpublish();
+    literal_area
 }
 
 /// `module_tables`, `the_old_code_rwlocks` and `tot_module_bytes` of module.c.

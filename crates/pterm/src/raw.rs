@@ -3,7 +3,7 @@
 use super::{EraseContext, PutContext, PutNewConflict, Store, TableUpdate, lookup_hash};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_term::{
-    ErtsLiteralArea, Term, TermError, copy_term_preserving_sharing, exact_eq,
+    LiteralAreaOwner, Term, TermError, copy_term_preserving_sharing, exact_eq,
     raw::{BlockHeap, cleanup_off_heap},
     size_object_preserving_sharing,
 };
@@ -101,11 +101,100 @@ impl Stored {
     }
 
     // Port of erl_bif_persistent.c (delete_tuple -> erts_queue_release_literals).
-    pub(super) fn into_literal_area(self) -> ErtsLiteralArea {
+    pub(super) fn into_literal_area(self) -> LiteralAreaOwner {
         let area = self.into_bucket().area();
         // SAFETY: Stored relinquished its unique ownership of the initialized literal block.
-        unsafe { arinsal_term::raw::take_literal_area(area.as_ptr().addr()) }
+        unsafe { arinsal_term::raw::take_literal_area(area.cast()) }
     }
+}
+
+// Port of erts/emulator/beam/beam_bif_load.c (ErtsLiteralAreaRef,
+// erts_queue_release_literals, rla_switch_area), OTP-29.1.1.
+#[repr(C)]
+struct ErtsLiteralAreaRef {
+    literal_area: LiteralAreaOwner,
+    next: usize,
+}
+
+#[derive(Default)]
+pub(super) struct ReleaseLiteralAreaQueue {
+    links: Mutex<ReleaseLiteralAreaLinks>,
+}
+
+#[derive(Default)]
+struct ReleaseLiteralAreaLinks {
+    first: usize,
+    last: usize,
+}
+
+impl ReleaseLiteralAreaQueue {
+    pub(super) fn push(&self, area: LiteralAreaOwner) {
+        let bytes = size_of::<ErtsLiteralAreaRef>();
+        let node = erts_alloc_fnf(ErtsAlcType::LITERAL_REF, bytes)
+            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::LITERAL_REF, bytes))
+            .cast::<ErtsLiteralAreaRef>();
+        // SAFETY: the freshly allocated node is still private.
+        unsafe {
+            node.as_ptr().write(ErtsLiteralAreaRef {
+                literal_area: area,
+                next: 0,
+            });
+        }
+        let mut links = self.links.lock().expect("literal release queue poisoned");
+        if links.last == 0 {
+            links.first = node.as_ptr() as usize;
+        } else {
+            // SAFETY: the queue lock protects the live tail link.
+            unsafe { (*(links.last as *mut ErtsLiteralAreaRef)).next = node.as_ptr() as usize };
+        }
+        links.last = node.as_ptr() as usize;
+    }
+
+    fn pop(&self) -> Option<NonNull<ErtsLiteralAreaRef>> {
+        let mut links = self.links.lock().expect("literal release queue poisoned");
+        let node = NonNull::new(links.first as *mut ErtsLiteralAreaRef)?;
+        // SAFETY: the head is still linked and protected by the queue lock.
+        links.first = unsafe { (*node.as_ptr()).next };
+        if links.first == 0 {
+            links.last = 0;
+        }
+        Some(node)
+    }
+
+    pub(super) fn switch_area(&self) -> bool {
+        let Some(node) = self.pop() else {
+            return set_copy_literal_area(None);
+        };
+        // SAFETY: the collector has unlinked the node and owns the area it carries.
+        let area = unsafe { node.as_ptr().read() }.literal_area;
+        set_copy_literal_area(Some(area));
+        erts_free(ErtsAlcType::LITERAL_REF, node.cast());
+        true
+    }
+}
+
+impl Drop for ReleaseLiteralAreaQueue {
+    fn drop(&mut self) {
+        while let Some(node) = self.pop() {
+            // SAFETY: the detached node is exclusively owned by this queue.
+            drop(unsafe { node.as_ptr().read() });
+            erts_free(ErtsAlcType::LITERAL_REF, node.cast());
+        }
+    }
+}
+
+pub(super) fn take_copy_literal_area() -> Option<LiteralAreaOwner> {
+    let area = NonNull::new(arinsal_term::raw::copy_literal_area_ptr())?;
+    // SAFETY: the collector is the only owner of the published pointer. It replaces
+    // the pointer, then holds this allocation until the old block counters drain.
+    Some(unsafe { arinsal_term::raw::take_literal_area(area) })
+}
+
+fn set_copy_literal_area(area: Option<LiteralAreaOwner>) -> bool {
+    let area = area.map_or(ptr::null_mut(), LiteralAreaOwner::into_raw);
+    // SAFETY: the collector serializes publication, and retains the old area in block_area.
+    unsafe { arinsal_term::raw::publish_copy_literal_area(area) };
+    !area.is_null()
 }
 
 impl Drop for Stored {
@@ -219,12 +308,11 @@ impl Store {
     /// `data` is this store's scheduled delete op and its thread-progress point has passed.
     pub unsafe fn scheduled_deleter(&self, data: *mut ()) -> usize {
         let list = self.delete_queue.ready(data);
-        let mut writer = self.lock_writer();
-        let before = self.retired_generation();
+        let mut retired = 0;
         for op in list {
-            op.delete(|literal| self.retire(&mut writer, literal));
+            op.delete(|literal| retired += usize::from(self.retire(literal)));
         }
-        (self.retired_generation() - before) as usize
+        retired
     }
 }
 

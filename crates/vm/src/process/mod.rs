@@ -2,7 +2,6 @@
 
 use crate::{Process, Vm, VmError};
 use arinsal_beamasm::SchedulerRegisters;
-use arinsal_pterm::RetiredArea;
 use arinsal_sched::{Config, Event, Pid, RunCtx, Scheduler, Signal, Task, proc_flags};
 
 /// erts' `Process *c_p`: the running VM process, with whole-struct provenance.

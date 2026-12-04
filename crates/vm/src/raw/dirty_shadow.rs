@@ -65,7 +65,7 @@ pub(crate) fn bind_dirty_nif(
     // SAFETY: the dirty scheduler owns its shadow, whose address remains live until completion.
     unsafe {
         let heap = &raw mut (*shadow).heap;
-        env.bind_dirty_shadow(heap);
+        env.bind_dirty_shadow(shadow.cast());
         (*heap).abi.exc.freason = 0;
         (*heap).abi.exc.fvalue = crate::native_hooks::raw(arinsal_term::Term::NIL);
         (*heap).abi.ftrace = crate::native_hooks::raw(arinsal_term::Term::NIL);

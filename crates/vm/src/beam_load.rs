@@ -11,7 +11,7 @@ pub(crate) fn load_code(
 ) -> Option<arinsal_beamjit::CompileError> {
     // The BEAM was parsed in prepare_loading. erts does not parse it again here.
     let mut failure = None;
-    if let Some(native) = crate::beamasm_integration::compile(
+    if let Some((native, literal_area)) = crate::beamasm_integration::compile(
         &meta.beam,
         module,
         crate::trace_bp::line_breakpoints_instrumented(),
@@ -19,6 +19,7 @@ pub(crate) fn load_code(
         &mut failure,
     ) {
         meta.beamasm = Some(native);
+        meta.literal_area = Some(literal_area);
     }
     failure
 }

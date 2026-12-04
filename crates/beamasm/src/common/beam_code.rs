@@ -2,8 +2,7 @@
 //! the layout every BeamAsm module image starts with, shared by the x86 and arm loaders.
 
 /// `BeamCodeHeader` of a BeamAsm build: the module header the code begins with, followed by
-/// the `functions` table (one entry per function plus the end of the last one). Pointers are
-/// carried as addresses.
+/// the `functions` table (one entry per function plus the end of the last one).
 // Port of erts/emulator/beam/beam_code.h:58-146 (struct beam_code_header), OTP-29.1.1.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -23,7 +22,7 @@ pub struct BeamCodeHeader {
     /// `compile_size_on_heap`.
     pub compile_size_on_heap: u64,
     /// `literal_area`.
-    pub literal_area: usize,
+    pub literal_area: *mut arinsal_term::ErtsLiteralArea,
     /// `on_load`: the `ErtsCodeInfo` of the `-on_load` function, or 0.
     pub on_load: usize,
     /// `line_table`.

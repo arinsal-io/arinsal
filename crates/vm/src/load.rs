@@ -11,6 +11,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub(crate) struct CodeMeta {
     pub(crate) beam: BeamFile,
     pub(crate) beamasm: Option<Arc<beamasm_integration::CompiledVersion>>,
+    /// `load_hdr->literal_area` while the code is still owned by the loader.
+    // Port of erts/emulator/beam/jit/asm_load.c (beam_load_prepared_dtor), OTP-29.1.1.
+    pub(crate) literal_area: Option<arinsal_term::LiteralAreaOwner>,
     /// The `DbgB` chunk decoded at load, one `#{frame_size, vars, calls}` map per item.
     // erts keeps it in the code header (`BeamCodeHeader::debug`) after the file is freed.
     pub(crate) debug_table: Option<Vec<arinsal_etf::OwnedTerm>>,
@@ -22,6 +25,7 @@ impl CodeMeta {
     fn from_beam_owned(beam: BeamFile) -> Self {
         Self {
             beamasm: None,
+            literal_area: None,
             debug_table: beam.debug_table(),
             beam,
         }
@@ -266,6 +270,7 @@ impl Vm {
         let CodeMeta {
             beam,
             beamasm,
+            literal_area,
             debug_table,
         } = meta;
         let ix = staging.ix();
@@ -285,6 +290,9 @@ impl Vm {
         let (start, end) = version.code_range();
         ERTS_TOTAL_CODE_SIZE.fetch_add(end - start, Ordering::Relaxed);
         let catches = version.install(staging, &module, &beam, on_load);
+        // The published code header takes over the loader's literal allocation.
+        // Port of erts/emulator/beam/jit/asm_load.c (beam_load_finalize_code), OTP-29.1.1.
+        literal_area.expect("prepared code literal area").into_raw();
         install_record_definitions(&module);
         module_entry.install(
             CodeHeader {

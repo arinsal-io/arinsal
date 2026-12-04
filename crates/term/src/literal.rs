@@ -6,9 +6,11 @@
 // Port of erts/emulator/beam/global.h:1568 (erts_is_literal) and
 // global.h:1116 (INITIALIZE_LITERAL_PURGE_AREA), OTP-29.1.1.
 use arinsal_alloc::mmap::literal_mapper;
-use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_fnf, erts_free};
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
+use std::num::NonZeroUsize;
+use std::ptr::NonNull;
 
-const LITERAL_AREA_HEADER_WORDS: usize = 2;
+const LITERAL_AREA_HEADER_WORDS: usize = size_of::<ErtsLiteralArea>() / size_of::<u64>();
 
 /// One stable chunk allocated inside the shared literal virtual range.
 pub(crate) struct LiteralChunk {
@@ -40,45 +42,80 @@ impl LiteralChunk {
 
 /// A published `ErtsLiteralArea`: one allocator block containing the off-heap
 /// head, the end pointer and the contiguous literal words.
-// Port of erts/emulator/beam/global.h (ErtsLiteralArea) and beam_load.c
-// (erts_release_literal_area), OTP-29.1.1.
-pub struct ErtsLiteralArea(LiteralChunk);
-
-pub(crate) fn take_area(base: usize) -> ErtsLiteralArea {
-    let start = base + LITERAL_AREA_HEADER_WORDS * size_of::<u64>();
-    let end = crate::raw::load(base + size_of::<u64>()) as usize;
-    ErtsLiteralArea(LiteralChunk {
-        base,
-        words: (end - start) / size_of::<u64>(),
-    })
+// Port of erts/emulator/beam/global.h (ErtsLiteralArea), OTP-29.1.1.
+#[repr(C)]
+pub struct ErtsLiteralArea {
+    off_heap: usize,
+    end: usize,
+    start: [u64; 0],
 }
 
-impl ErtsLiteralArea {
-    pub(crate) fn new(words: usize) -> Option<Self> {
-        let chunk = allocate_chunk(words)?;
+/// Unique ownership of an `ERTS_ALC_T_LITERAL` block before publication or after unlinking.
+#[repr(transparent)]
+pub struct LiteralAreaOwner(NonZeroUsize);
+
+impl LiteralAreaOwner {
+    // Port of erts/emulator/beam/jit/asm_load.c (beam_load_finish_emit), OTP-29.1.1.
+    pub(crate) fn new(words: usize) -> Self {
+        let bytes = size_of::<ErtsLiteralArea>() + words * size_of::<u64>();
+        let base = erts_alloc_fnf(ErtsAlcType::LITERAL, bytes)
+            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::LITERAL, bytes));
+        let chunk = initialize_chunk(base, words, bytes);
         #[cfg(any(feature = "validate-terms", debug_assertions, test))]
         crate::validate::note_stable_range(chunk.as_ptr() as usize, words * size_of::<u64>());
-        Some(Self(chunk))
+        Self::from_chunk(chunk, words, 0)
     }
 
     pub(crate) fn from_chunk(chunk: LiteralChunk, words: usize, off_heap: usize) -> Self {
-        let mut area = Self(chunk);
-        let end = area.0.as_ptr().wrapping_add(words) as u64;
-        crate::raw::store(area.address() + size_of::<u64>(), end);
+        let end = chunk.as_ptr().wrapping_add(words) as u64;
+        let mut area = Self(NonZeroUsize::new(chunk.base).unwrap());
+        std::mem::forget(chunk);
+        crate::raw::store(
+            area.address() + std::mem::offset_of!(ErtsLiteralArea, end),
+            end,
+        );
         area.set_off_heap(off_heap);
         area
     }
 
     /// Address stored in `BeamCodeHeader.literal_area`.
     pub fn address(&self) -> usize {
-        self.0.base
+        self.0.get()
     }
 
+    /// Pointer to the allocator block's literal-area header.
+    pub fn as_ptr(&self) -> *mut ErtsLiteralArea {
+        self.address() as *mut ErtsLiteralArea
+    }
+
+    /// Give the block to a code header or to `erts_copy_literal_area`.
+    pub fn into_raw(self) -> *mut ErtsLiteralArea {
+        let pointer = self.as_ptr();
+        std::mem::forget(self);
+        pointer
+    }
+
+    pub(crate) fn from_raw(address: NonZeroUsize) -> Self {
+        Self(address)
+    }
+
+    pub(crate) fn set_off_heap(&mut self, head: usize) {
+        crate::raw::store(self.address(), head as u64);
+    }
+}
+
+impl std::ops::Deref for LiteralAreaOwner {
+    type Target = ErtsLiteralArea;
+
+    fn deref(&self) -> &ErtsLiteralArea {
+        crate::raw::owned_literal_area(self)
+    }
+}
+
+impl ErtsLiteralArea {
     /// The half-open interval of initialized literal words.
     pub fn range(&self) -> (usize, usize) {
-        let start = self.0.as_ptr() as usize;
-        let end = crate::raw::load(self.address() + size_of::<u64>()) as usize;
-        (start, end)
+        (self.start.as_ptr().addr(), self.end)
     }
 
     /// The size of the literal interval in heap words.
@@ -87,20 +124,21 @@ impl ErtsLiteralArea {
         (end - start) / size_of::<u64>()
     }
 
-    pub(crate) fn set_off_heap(&mut self, head: usize) {
-        crate::raw::store(self.address(), head as u64);
-    }
-
     pub(crate) fn off_heap(&self) -> usize {
-        crate::raw::load(self.address()) as usize
+        self.off_heap
     }
 }
 
-impl Drop for ErtsLiteralArea {
+// Port of erts/emulator/beam/beam_load.c (erts_release_literal_area), OTP-29.1.1.
+impl Drop for LiteralAreaOwner {
     fn drop(&mut self) {
         crate::gc::release_off_heap_chain(self.off_heap());
         #[cfg(any(feature = "validate-terms", debug_assertions, test))]
         crate::validate::forget_stable_range(self.range().0);
+        erts_free(
+            ErtsAlcType::LITERAL,
+            NonNull::new(self.address() as *mut u8).unwrap(),
+        );
     }
 }
 
@@ -119,16 +157,20 @@ pub(crate) fn allocate_chunk(words: usize) -> Option<LiteralChunk> {
     let payload_words = words.checked_add(LITERAL_AREA_HEADER_WORDS)?;
     let bytes = payload_words.checked_mul(std::mem::size_of::<u64>())?;
     let base = erts_alloc_fnf(ErtsAlcType::LITERAL, bytes).ok()?;
+    Some(initialize_chunk(base, words, bytes))
+}
+
+fn initialize_chunk(base: NonNull<u8>, words: usize, bytes: usize) -> LiteralChunk {
     let header = base.as_ptr().cast::<u64>();
     crate::heap::store(header, 0);
     crate::heap::store(
         header.wrapping_add(1),
         base.as_ptr().wrapping_add(bytes) as u64,
     );
-    Some(LiteralChunk {
+    LiteralChunk {
         base: base.as_ptr() as usize,
         words,
-    })
+    }
 }
 
 /// The reserved literal range as `(start, end)`, or `(0, 0)` before any literal exists.
@@ -189,6 +231,11 @@ impl LiteralAreas {
         self.start != 0
     }
 
+    /// Whether this boxed object or cons belongs to the area being collected.
+    pub fn contains(&self, term: crate::Term) -> bool {
+        term.is_pointer() && self.in_purge_area((term.tagged_word() & !7) as usize)
+    }
+
     /// Whether a copy keeps `term` by reference: it is a literal outside the purge area.
     // Port of erts/emulator/beam/copy.c:83-86 (`in_literal_purge_area`) and
     // copy.c:105 (`erts_is_literal(obj,ptr) && !in_literal_purge_area(ptr)`), OTP-29.1.1.
@@ -214,22 +261,11 @@ impl LiteralAreas {
     }
 }
 
-/// Publish the literal purge view selected by the collector.
-// Port of erts/emulator/beam/beam_bif_load.c (`ERTS_SET_COPY_LITERAL_AREA`), OTP-29.1.1.
-pub fn publish_copy_literal_area(area: Option<&ErtsLiteralArea>) {
-    crate::raw::publish_copy_literal_area(area.map_or(0, ErtsLiteralArea::address));
-}
-
 /// Read the current literal purge view, or an empty view when no purge is active.
 // Port of erts/emulator/beam/global.h (`INITIALIZE_LITERAL_PURGE_AREA`), OTP-29.1.1.
 pub fn copy_literal_areas() -> LiteralAreas {
     let (start, bytes) = crate::raw::copy_literal_area();
     LiteralAreas { start, bytes }
-}
-
-/// Clear the collector's view if it still points at `areas`.
-pub fn clear_copy_literal_area(area: &ErtsLiteralArea) {
-    crate::raw::clear_copy_literal_area(area.address());
 }
 
 #[cfg(test)]

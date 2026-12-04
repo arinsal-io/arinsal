@@ -139,22 +139,21 @@ fn vm_test_double_copies_then_acknowledges_each_area() {
         store.collector_switch(),
         arinsal_pterm::RlaSwitch::Publish { new_area: true }
     );
-    let id = store.collector_area().unwrap();
-    let first_area = store.retired_area(id).unwrap();
-    let second_area = store.retired_area(id).unwrap();
+    let address = arinsal_term::raw::copy_literal_area_ptr();
+    let first_area = arinsal_term::copy_literal_areas();
+    let second_area = arinsal_term::copy_literal_areas();
     assert!(first_area.contains(borrowed));
     let mut first_heap = VecHeap::new();
-    let copied = first_area.copy_root(borrowed, &mut first_heap).unwrap();
+    let copied = arinsal_term::copy_term(borrowed, &mut first_heap).unwrap();
     similar_asserts::assert_eq!(copied == borrowed, false);
     assert!(!first_area.contains(copied));
-    similar_asserts::assert_eq!(first_area.id(), id);
-    drop(first_area);
-    assert!(store.acknowledge_copied(id, 1));
+    similar_asserts::assert_eq!(arinsal_term::raw::copy_literal_area_ptr(), address);
     similar_asserts::assert_eq!(store.retired_count(), 1);
     let mut second_heap = VecHeap::new();
-    second_area.copy_root(borrowed, &mut second_heap).unwrap();
-    drop(second_area);
-    assert!(store.acknowledge_copied(id, 0));
+    assert!(second_area.contains(borrowed));
+    let second_copy = arinsal_term::copy_term(borrowed, &mut second_heap).unwrap();
+    assert!(!second_area.contains(second_copy));
+    similar_asserts::assert_eq!(arinsal_term::raw::copy_literal_area_ptr(), address);
     similar_asserts::assert_eq!(store.retired_count(), 1);
     // The collector releases one area per pass over the processes.
     finish_unblocked_areas(&store);

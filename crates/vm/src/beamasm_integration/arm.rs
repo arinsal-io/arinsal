@@ -179,15 +179,13 @@ fn lifetime_trace_enabled() -> bool {
     crate::native_bridge::lifetime_trace_enabled()
 }
 
-/// Owns a compiled module version and the heap that backs its embedded literals.
+/// Owns the executable and writable regions of a compiled module version.
 pub(crate) struct CompiledVersion {
     /// The code-memory offsets of the patch slots of each import-table entry
     /// (`imports[index].patches`), which the install fills with the import's `Export`
     /// (`beamasm_patch_import` of `beam_load_finalize_code`).
     import_patches: HashMap<u32, Vec<usize>>,
     memory: std::sync::Mutex<arinsal_a64::exec::CodeMemory>,
-    // The module's literal area, which native code refers to directly.
-    literal_area: arinsal_loader::LiteralArea,
     // Coverage pointers embedded in native code remain valid through the code version's lifetime.
     _coverage_owner: Option<arinsal_loader::Coverage>,
     _line_coverage_valid_owner: Option<Box<[u8]>>,
@@ -464,16 +462,15 @@ impl CompiledVersion {
         }
         catches
     }
-    /// Removes the version's code range and returns its literal area.
+    /// Removes the version's code range.
     /// Run when the version is freed explicitly (purge
     /// `complete`, a load that reclaims it), never from drop: the code is gone at that point
     /// whatever else still holds this value, like the explicit free of the old code header in
     /// erts.
     // Port of erts/emulator/beam/beam_bif_load.c (erts_internal_purge_module_2 complete:
     // erts_queue_release_literals after the code is freed), OTP-29.1.1.
-    pub(crate) fn unpublish(&self) -> Option<Arc<arinsal_term::ErtsLiteralArea>> {
+    pub(crate) fn unpublish(&self) {
         crate::native_bridge::unregister_native_module(self.code_hdr);
-        self.literal_area.take()
     }
 
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:507-530 (patchCatches) and
@@ -1022,7 +1019,7 @@ pub(crate) fn compile(
     line_breakpoints: bool,
     _code_ix: &crate::code_ix::CodeIndexes,
     failure: &mut Option<arinsal_beamjit::CompileError>,
-) -> Option<Arc<CompiledVersion>> {
+) -> Option<(Arc<CompiledVersion>, arinsal_term::LiteralAreaOwner)> {
     if lifetime_trace_enabled() {
         eprintln!(
             "[beamasm-lifetime] compile module={} module_ptr={:p}",
@@ -1039,7 +1036,6 @@ pub(crate) fn compile(
         arinsal_term::atoms::SEND,
         2,
     ))?) as usize;
-    let literal_area = module.literal_area();
     let mut literal_heap = module.take_literal_fragments();
     let env = VmModuleEnv::new(
         beam,
@@ -1082,13 +1078,13 @@ pub(crate) fn compile(
         .map(|literal| literal.map(crate::native_hooks::from_raw))
         .collect();
     drop(env);
-    let literal_area_address = module.finish_literals(
+    let literal_area = module.finish_literals(
         literal_heap,
         literals
             .iter_mut()
             .chain(&mut dynamic_literals)
             .chain(lambda_literals.iter_mut().flatten()),
-    )?;
+    );
     let patches = literals
         .into_iter()
         .enumerate()
@@ -1230,7 +1226,7 @@ pub(crate) fn compile(
     };
     let hdr = arinsal_beamasm::common::beam_code::BeamCodeHeader {
         num_functions: function_infos.len() as u64,
-        literal_area: literal_area_address,
+        literal_area: literal_area.as_ptr(),
         on_load: compiled
             .on_load
             .and_then(|index| compiled.functions.get(index))
@@ -1363,7 +1359,6 @@ pub(crate) fn compile(
     let version = Arc::new(CompiledVersion {
         import_patches: compiled.native.import_patches,
         memory: std::sync::Mutex::new(compiled.native.memory),
-        literal_area,
         _coverage_owner: coverage_owner,
         _line_coverage_valid_owner: line_coverage_valid_owner,
         _loc_index_to_cover_id_owner: loc_index_to_cover_id_owner,
@@ -1386,7 +1381,7 @@ pub(crate) fn compile(
         lambda_patches: compiled.native.lambda_patches,
         lambda_literals,
     });
-    Some(version)
+    Some((version, literal_area))
 }
 
 fn raw_word(term: Term) -> u64 {

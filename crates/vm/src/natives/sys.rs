@@ -6,10 +6,10 @@
 use crate::process::{Message, MessageNode, MessageNodePtr, MessageQueue, SaveField};
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_pterm::RetiredArea;
 use arinsal_sched::{
     Event, MessageQueueList, Pid, RunCtx, SavedNMSignals, SigCont, Signal, YieldAdjMsgQOwner,
 };
+use arinsal_term::LiteralAreas;
 use arinsal_term::{HeapReservation, Term, TermBuilder, TermKind, global_atoms, pflags};
 use std::io::Write;
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -279,11 +279,8 @@ pub(crate) fn handle_cla(
 
     // `la = ERTS_COPY_LITERAL_AREA()`: the collector sends `init` only while it has an
     // area to copy, so a missing one is erts' `ASSERT(0)` case and is answered `ok`.
-    let store = process.persistent_terms();
-    let Some(area) = store
-        .collector_area()
-        .and_then(|area_id| store.retired_area(area_id))
-    else {
+    let area = arinsal_term::copy_literal_areas();
+    if !area.has_purge_area() {
         debug_assert!(false, "CLA signal without a literal area to copy");
         let node = process.sig_cont_mut().remove_nm_sig(node, None);
         destroy_adj_msgq_yield_markers(&mut process.inbox.entries, &mut progress);
@@ -294,7 +291,7 @@ pub(crate) fn handle_cla(
             Term::atom(arinsal_term::atoms::OK),
         );
         return cnt;
-    };
+    }
     while field != end {
         nmsgs += 1;
         if nmsgs == 25 {
@@ -597,12 +594,7 @@ pub(crate) fn handle_cla_exiting(
 // Port of erts/emulator/beam/beam_bif_load.c:1119 (erts_copy_literals_gc) and
 // erl_gc.c:1136 (erts_garbage_collect_literals), OTP-29.1.1.
 pub(crate) fn copy_literal_area(c_p: *mut Process, fcalls: i32) -> i32 {
-    use crate::proc_create::raw;
-    let store = &raw::process_runtime(c_p).persistent_terms;
-    let Some(area) = store.collector_area().and_then(|id| store.retired_area(id)) else {
-        return 0;
-    };
-    raw::garbage_collect_literals(c_p, area.literal_area(), fcalls)
+    crate::proc_create::raw::garbage_collect_literals(c_p, fcalls)
 }
 
 // Return whether the scan found a literal root and the reductions charged by erts.
@@ -612,7 +604,7 @@ pub(crate) fn copy_literal_area(c_p: *mut Process, fcalls: i32) -> i32 {
 pub(crate) fn check_copy_literal_area_gc_need(
     heap: &mut arinsal_term::ProcessHeap,
     dictionary: Option<&super::erl_process_dict::ProcDict>,
-    area: &RetiredArea,
+    area: &LiteralAreas,
 ) -> (bool, i32) {
     let exception_value = crate::native_hooks::from_raw(heap.abi.exc.fvalue);
     if area.contains(exception_value) {

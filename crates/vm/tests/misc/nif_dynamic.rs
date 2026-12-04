@@ -679,6 +679,12 @@ fn upgrade_nif_source(name: &str, load: &str, upgrade: &str) -> String {
         r#"
         #include "erl_nif.h"
         static int one = 1, two = 2, seventy = 70, ninety = 90;
+        static int in_caller(ErlNifEnv* env, ERL_NIF_TERM info) {{
+            ErlNifPid caller;
+            return enif_self(env, &caller)
+                && enif_is_identical(enif_make_pid(env, &caller), info)
+                && enif_is_current_process_alive(env);
+        }}
         static ERL_NIF_TERM who(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {{
             (void)argc; (void)argv;
             return enif_make_atom(env, "{name}");
@@ -689,11 +695,15 @@ fn upgrade_nif_source(name: &str, load: &str, upgrade: &str) -> String {
             return enif_make_int(env, value ? *value : 0);
         }}
         static int load(ErlNifEnv* env, void** priv, ERL_NIF_TERM info) {{
-            (void)env; (void)info; (void)one; (void)two; (void)seventy; (void)ninety;
+            if (!in_caller(env, info))
+                return 71;
+            (void)one; (void)two; (void)seventy; (void)ninety;
             {load}
         }}
         static int upgrade(ErlNifEnv* env, void** priv, void** old_priv, ERL_NIF_TERM info) {{
-            (void)env; (void)info; (void)old_priv;
+            if (!in_caller(env, info))
+                return 72;
+            (void)priv; (void)old_priv;
             {upgrade}
         }}
         static ErlNifFunc funcs[] = {{ {{"who", 0, who, 0}}, {{"get", 0, get, 0}} }};
@@ -710,6 +720,70 @@ fn upgrade_nif_source(name: &str, load: &str, upgrade: &str) -> String {
             upgrade
         },
     )
+}
+
+// Port of erts/emulator/beam/erl_nif.c (erts_pre_nif in erts_load_nif), OTP-29.1.1.
+#[test]
+fn nif_load_callback_uses_caller_process() {
+    let erl = RefErl::start().expect("the reference Erlang runtime");
+    let dir = work_dir("load_env");
+    let library = compile_so(
+        &dir,
+        "nif_load_env",
+        r#"
+        #include "erl_nif.h"
+        static int marker;
+        static int load(ErlNifEnv* env, void** priv, ERL_NIF_TERM info) {
+            ErlNifPid caller;
+            int has_self = enif_self(env, &caller) != NULL;
+            int alive = enif_is_current_process_alive(env);
+            if (!has_self || !enif_is_identical(enif_make_pid(env, &caller), info))
+                return 1;
+            *priv = &marker;
+            if (enif_priv_data(env) != *priv)
+                return 2;
+            ERL_NIF_TERM result = enif_make_tuple4(
+                env, enif_make_atom(env, "has_self"), enif_make_int(env, has_self),
+                enif_make_atom(env, "is_alive"), enif_make_int(env, alive));
+            return enif_send(env, &caller, NULL, result) ? 0 : 3;
+        }
+        static ERL_NIF_TERM priv_data_matches(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
+            (void)argc; (void)argv;
+            return enif_make_int(env, enif_priv_data(env) == &marker);
+        }
+        static ErlNifFunc funcs[] = {{"priv_data_matches", 0, priv_data_matches, 0}};
+        ERL_NIF_INIT(nif_load_env, funcs, load, NULL, NULL, NULL)
+        "#,
+    );
+    compile_beam(
+        &erl,
+        &dir,
+        "nif_load_env",
+        &format!(
+            r#"
+            -module(nif_load_env).
+            -export([run/0, priv_data_matches/0]).
+            -nifs([priv_data_matches/0]).
+            run() ->
+                ok = erlang:load_nif("{}", self()),
+                1 = priv_data_matches(),
+                receive Result -> Result after 0 -> no_message end.
+            priv_data_matches() -> erlang:nif_error(undef).
+            "#,
+            library.display(),
+        ),
+    );
+    let expected = reference(&erl, "nif_load_env");
+    similar_asserts::assert_eq!(
+        expected,
+        OwnedTerm::Tuple(vec![
+            OwnedTerm::atom("has_self"),
+            OwnedTerm::Int(1),
+            OwnedTerm::atom("is_alive"),
+            OwnedTerm::Int(1),
+        ]),
+    );
+    similar_asserts::assert_eq!(scheduled(&dir, "nif_load_env"), expected);
 }
 
 // Port of erts/emulator/beam/erl_nif.c:4758-4772 (`prev_mi`) and 4956-4987 (the upgrade or
@@ -746,7 +820,7 @@ fn nif_module_upgrade_matches_erts() {
             -export([who/0, get/0, getter/0]).
             -nifs([who/0, get/0]).
             init() ->
-                persistent_term:put({{nifdyn_upg, {name}}}, erlang:load_nif("{}", 0)),
+                persistent_term:put({{nifdyn_upg, {name}}}, erlang:load_nif("{}", self())),
                 ok.
             getter() -> fun() -> {{who(), get()}} end.
             who() -> erlang:nif_error(undef).

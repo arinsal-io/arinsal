@@ -1987,22 +1987,29 @@ pub struct NodeFragment {
 unsafe impl Send for NodeFragment {}
 
 impl NodeFragment {
+    /// Transfer the phony process's message buffers and off-heap list to a message.
+    // Port of erts/emulator/beam/erl_nif.c (erts_create_message_from_nif_env), OTP-29.1.1.
+    pub fn from_nif_process(process: &mut crate::ProcessHeap) -> Option<Self> {
+        let head = NonNull::new(process.abi.mbuf.as_ptr())?;
+        let buffers = process.abi.mbuf.take();
+        process.abi.mbuf_sz = 0;
+        std::mem::forget(buffers);
+        let mut fragment = Self {
+            memory: head.cast(),
+            header: head,
+        };
+        let mut data = fragment.fragment_mut();
+        debug_assert_eq!(data.owners_mut().first, 0);
+        *data.owners_mut() = std::mem::take(&mut process.abi.off_heap);
+        Some(fragment)
+    }
+
     /// A standalone message heap fragment with room for `words` (`new_message_buffer`): the
     /// header and the words in one `ERTS_ALC_T_HEAP_FRAG` block, which is its own memory. A
     /// message refers to it as `data.heap_frag`.
     // Port of erts/emulator/beam/erl_message.c (new_message_buffer), OTP-29.1.1.
     pub fn new_message_buffer(words: usize) -> Self {
         Self::new_message_buffer_with_used(words, 0)
-    }
-
-    /// A new message fragment with `used` initialized words and `extra` free words.
-    // Port of `new_heap_frag` used by `alloc_heap_heavy` in erts/emulator/beam/erl_nif.c,
-    // OTP-29.1.1.
-    pub fn new_message_buffer_with_extra(used: usize, extra: usize) -> Self {
-        Self::new_message_buffer_with_used(
-            used.checked_add(extra).expect("heap fragment size fits"),
-            used,
-        )
     }
 
     fn new_message_buffer_with_used(words: usize, used: usize) -> Self {
@@ -2238,161 +2245,6 @@ impl MessageHeapFactory {
 fn visit_fragment_words(header: *mut HeapFragment, mut visit: impl FnMut(&[u64]) -> bool) -> bool {
     crate::raw::heap_frag::iter(header)
         .any(|fragment| visit(crate::raw::message_fragment_words(fragment.as_ptr())))
-}
-
-/// The process-independent NIF environment heap: a phony process heap cursor followed by
-/// a newest-first `ErlHeapFragment` chain.
-///
-/// Port of `setup_nif_env`, `alloc_heap_heavy`, and `enif_clear_env` in
-/// erts/emulator/beam/erl_nif.c, OTP-29.1.1.
-pub struct NifEnvHeap {
-    phony_heap: [u64; 32],
-    hp: *mut u64,
-    hp_end: *mut u64,
-    heap_frag: Option<NodeFragment>,
-    off_heap: ErlOffHeap,
-}
-
-impl NifEnvHeap {
-    /// Start at the empty phony-process heap; its first allocation creates an `ErlHeapFragment`.
-    pub fn new() -> Box<Self> {
-        let mut heap = Box::new(Self {
-            phony_heap: [0; 32],
-            hp: std::ptr::null_mut(),
-            hp_end: std::ptr::null_mut(),
-            heap_frag: None,
-            off_heap: ErlOffHeap::default(),
-        });
-        let top = heap.phony_heap.as_mut_ptr();
-        heap.hp = top;
-        heap.hp_end = top;
-        heap
-    }
-
-    /// Detach `env->heap_frag`, transfer the phony process' off-heap list to its head, and reset
-    /// the cursor as `enif_clear_env` does after freeing message buffers.
-    pub fn take_message_heap(&mut self) -> Option<NodeFragment> {
-        self.flush_env();
-        let mut heap_frag = self.heap_frag.take();
-        if let Some(fragment) = heap_frag.as_mut() {
-            let owners = fragment.fragment_mut().take_owners();
-            debug_assert_eq!(owners.first, 0);
-            debug_assert_eq!(owners.overhead, 0);
-            *fragment.fragment_mut().owners_mut() = std::mem::take(&mut self.off_heap);
-        }
-        let top = self.phony_heap.as_mut_ptr();
-        self.hp = top;
-        self.hp_end = top;
-        heap_frag
-    }
-
-    fn flush_env(&mut self) {
-        if let Some(fragment) = self.heap_frag.as_mut() {
-            let (mem, _) = fragment.head_bounds();
-            let used = (self.hp as usize - mem as usize) / std::mem::size_of::<u64>();
-            fragment.set_head_used(used);
-        }
-    }
-
-    #[inline(always)]
-    fn alloc_heap(&mut self, need: usize) -> *mut u64 {
-        let hp = self.hp;
-        let end = hp.wrapping_add(need);
-        if (end as usize) <= self.hp_end as usize {
-            self.hp = end;
-            return hp;
-        }
-        self.alloc_heap_heavy(need, hp)
-    }
-
-    /// Commit the old fragment cursor, then put a newly allocated `ErlHeapFragment` in front.
-    // Port of `alloc_heap_heavy` in erts/emulator/beam/erl_nif.c:217-237, OTP-29.1.1.
-    #[cold]
-    fn alloc_heap_heavy(&mut self, need: usize, hp: *mut u64) -> *mut u64 {
-        self.hp = hp;
-        if let Some(fragment) = self.heap_frag.as_mut() {
-            let (mem, _) = fragment.head_bounds();
-            let used = (hp as usize - mem as usize) / std::mem::size_of::<u64>();
-            fragment.set_head_used(used);
-        }
-
-        let fragment = NodeFragment::new_message_buffer_with_extra(need, 200);
-        let (mem, alloc_size) = fragment.head_bounds();
-        if let Some(head) = self.heap_frag.as_mut() {
-            head.prepend(fragment);
-        } else {
-            self.heap_frag = Some(fragment);
-        }
-        self.hp = mem.wrapping_add(need);
-        self.hp_end = mem.wrapping_add(alloc_size);
-        mem
-    }
-}
-
-impl HeapAlloc for NifEnvHeap {
-    fn alloc(&mut self, words: usize) -> Option<*mut u64> {
-        Some(self.alloc_heap(words))
-    }
-
-    fn retain_binary(&mut self, _binary: Arc<RefcBinary>) {}
-
-    fn link_bin_ref(
-        &mut self,
-        bin_ref: *mut u64,
-        _writable: bool,
-        overhead_words: u64,
-        owner: Option<arinsal_alloc::raw::OwnedBinaryRef>,
-    ) {
-        let head = &mut self.off_heap.first;
-        store(bin_ref.wrapping_add(2), *head as u64);
-        *head = bin_ref as usize;
-        if let Some(owner) = owner {
-            owner.transfer_to_bin_ref(bin_ref);
-        }
-        self.off_heap.overhead = self.off_heap.overhead.saturating_add(overhead_words);
-    }
-
-    fn add_bin_vheap(&mut self, _words: u64) {}
-
-    fn update_writable_binary_overhead(
-        &mut self,
-        _source: Term,
-        old_size_bits: usize,
-        new_size_bits: usize,
-    ) {
-        if new_size_bits > old_size_bits {
-            let increase = (new_size_bits.div_ceil(8) / 8 - old_size_bits.div_ceil(8) / 8) as u64;
-            self.off_heap.overhead = self.off_heap.overhead.wrapping_add(increase);
-        }
-    }
-
-    fn supports_writable_binary(&self) -> bool {
-        true
-    }
-
-    fn link_node(&mut self, thing: *mut u64, node: Node) {
-        link_node_thing(&mut self.off_heap.first, thing, node);
-    }
-
-    fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
-        link_magic_thing(
-            &mut self.off_heap.first,
-            &mut self.off_heap.overhead,
-            thing,
-            owner,
-        );
-    }
-
-    fn supports_magic(&self) -> bool {
-        true
-    }
-}
-
-impl Drop for NifEnvHeap {
-    // Port of erts/emulator/beam/erl_nif.c (enif_clear_env), OTP-29.1.1.
-    fn drop(&mut self) {
-        crate::gc::release_off_heap_chain(self.off_heap.first);
-    }
 }
 
 /// Iterator over the used word ranges of a message heap-fragment chain.

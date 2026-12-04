@@ -559,27 +559,32 @@ fn halt_flush_timeout_callback(_arg: usize) {
 
 /// `erts_exit(ERTS_DUMP_EXIT, ...)`: write the slogan and a crash dump, then end the node.
 // Port of erts/emulator/beam/erl_init.c (erts_exit_vv with ERTS_DUMP_EXIT), OTP-29.1.1.
-pub(crate) fn erts_exit_dump(text: &str) -> ! {
+pub(crate) fn erts_exit_dump(text: &(impl AsRef<[u8]> + ?Sized)) -> ! {
+    let text = text.as_ref();
     let dump_path =
         write_halt_crash_dump(text).unwrap_or_else(|_| std::path::PathBuf::from("erl_crash.dump"));
+    let mut stderr = std::io::stderr().lock();
+    let _ = stderr.write_all(text);
     let _ = write!(
-        std::io::stderr().lock(),
-        "{text}\r\n\r\nCrash dump is being written to: {}...done\r\n",
+        stderr,
+        "\r\n\r\nCrash dump is being written to: {}...done\r\n",
         dump_path.display()
     );
-    let _ = std::io::stderr().flush();
+    let _ = stderr.flush();
+    drop(stderr);
     crate::erts_exit(1)
 }
 
-fn write_halt_crash_dump(message: &str) -> std::io::Result<std::path::PathBuf> {
+fn write_halt_crash_dump(message: &[u8]) -> std::io::Result<std::path::PathBuf> {
     let path = std::env::var_os("ERL_CRASH_DUMP")
         .filter(|path| !path.is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("erl_crash.dump"));
     let mut dump = std::fs::File::create(&path)?;
     // Port of erts/emulator/beam/erl_crash_dump.c (dump header and slogan), OTP-29.1.1.
-    writeln!(dump, "=erl_crash_dump:0.5")?;
-    writeln!(dump, "Slogan: {message}")?;
+    dump.write_all(b"=erl_crash_dump:0.5\nSlogan: ")?;
+    dump.write_all(message)?;
+    dump.write_all(b"\n")?;
     Ok(path)
 }
 

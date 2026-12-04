@@ -1024,11 +1024,11 @@ mod tests {
                         threads.push(std::thread::spawn(move || {
                             for round in 0..20_000 {
                                 if (round + id) % 4 == 0 {
-                                    let mut guard = lock.as_ref().write();
+                                    let mut guard = lock.as_ref().rwlock();
                                     let before = *guard;
                                     *guard = before + 1;
                                 } else {
-                                    let guard = lock.as_ref().read();
+                                    let guard = lock.as_ref().rlock();
                                     let seen = *guard;
                                     assert!(seen <= 8 * 20_000);
                                     readers_ok.fetch_add(1, Ordering::Relaxed);
@@ -1039,7 +1039,7 @@ mod tests {
                     for thread in threads {
                         thread.join().unwrap();
                     }
-                    assert_eq!(*lock.as_ref().read(), 8 * 5_000);
+                    assert_eq!(*lock.as_ref().rlock(), 8 * 5_000);
                     assert!(readers_ok.load(Ordering::Relaxed) > 0);
                 }
 
@@ -1057,13 +1057,13 @@ mod tests {
                         let stop = Arc::clone(&stop);
                         threads.push(std::thread::spawn(move || {
                             while !stop.load(Ordering::Relaxed) {
-                                let guard = lock.as_ref().read();
+                                let guard = lock.as_ref().rlock();
                                 assert_eq!(guard.a, guard.b);
                             }
                         }));
                     }
                     for round in 1..=3_000 {
-                        let mut guard = lock.as_ref().write();
+                        let mut guard = lock.as_ref().rwlock();
                         guard.a = round;
                         guard.b = round;
                     }
@@ -1148,25 +1148,25 @@ mod tests {
                                 state ^= state << 17;
                                 match state % 8 {
                                     0 => {
-                                        let mut guard = lock.as_ref().write();
+                                        let mut guard = lock.as_ref().rwlock();
                                         guard.a += 1;
                                         guard.b += 1;
                                         writes.fetch_add(1, Ordering::Relaxed);
                                     }
                                     1 => {
-                                        if let Some(mut guard) = lock.as_ref().try_write() {
+                                        if let Some(mut guard) = lock.as_ref().try_rwlock() {
                                             guard.a += 1;
                                             guard.b += 1;
                                             writes.fetch_add(1, Ordering::Relaxed);
                                         }
                                     }
                                     2 => {
-                                        if let Some(guard) = lock.as_ref().try_read() {
+                                        if let Some(guard) = lock.as_ref().try_rlock() {
                                             assert_eq!(guard.a, guard.b);
                                         }
                                     }
                                     _ => {
-                                        let guard = lock.as_ref().read();
+                                        let guard = lock.as_ref().rlock();
                                         assert_eq!(guard.a, guard.b);
                                     }
                                 }
@@ -1176,7 +1176,7 @@ mod tests {
                     for thread in threads {
                         thread.join().unwrap();
                     }
-                    let guard = lock.as_ref().write();
+                    let guard = lock.as_ref().rwlock();
                     assert_eq!(guard.a as usize, writes.load(Ordering::Relaxed));
                     assert_eq!(guard.a, guard.b);
                 }
@@ -1186,14 +1186,14 @@ mod tests {
                     let this = make(0_u32);
                     let lock = this.as_ref();
                     {
-                        let _read = lock.try_read().expect("free lock");
-                        assert!(lock.try_write().is_none());
+                        let _read = lock.try_rlock().expect("free lock");
+                        assert!(lock.try_rwlock().is_none());
                     }
-                    let write = lock.try_write().expect("free lock");
-                    assert!(lock.try_read().is_none());
-                    assert!(lock.try_write().is_none());
+                    let write = lock.try_rwlock().expect("free lock");
+                    assert!(lock.try_rlock().is_none());
+                    assert!(lock.try_rwlock().is_none());
                     drop(write);
-                    assert!(lock.try_read().is_some());
+                    assert!(lock.try_rlock().is_some());
                 }
             }
         };
