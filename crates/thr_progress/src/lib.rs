@@ -14,13 +14,9 @@
 //! `erts_schedule_misc_aux_work` onto a normal scheduler.
 
 use std::cell::{Cell, RefCell, UnsafeCell};
-use std::sync::atomic::{
-    AtomicI32, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
-};
+use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-/// Ethread mutexes and their erts wrappers.
-pub mod ethread;
 /// Thread-event and later-operation pointer primitives.
 pub mod raw;
 pub use raw::{
@@ -211,9 +207,6 @@ pub struct ThreadEvent {
     event: std::pin::Pin<Box<raw::DarwinEvent>>,
     /// The process lock waiter fields of `erts_tse_t`.
     pub waiter: ErtsProcLockWaiter,
-    /// `mtix`, the main thread number, with `iflgs & ETHR_TS_EV_MAIN_THR` as `mtix != 0`:
-    /// ethr sets and clears the two together. Only the owning thread touches it.
-    mtix: AtomicU16,
 }
 
 /// The per-thread event erts exposes as `erts_tse_t`.
@@ -223,33 +216,6 @@ pub struct ThreadEvent {
     event: raw::FutexEvent,
     /// The process lock waiter fields of `erts_tse_t`.
     pub waiter: ErtsProcLockWaiter,
-    /// `mtix`, the main thread number, with `iflgs & ETHR_TS_EV_MAIN_THR` as `mtix != 0`:
-    /// ethr sets and clears the two together. Only the owning thread touches it.
-    mtix: AtomicU16,
-}
-
-/// `erts_thr_set_main_status(on, no)`: make the calling thread main thread `no` (one-based)
-/// or no main thread.
-// Port of erts/emulator/beam/erl_threads.h:2532-2537 (erts_thr_set_main_status) and
-// erts/lib_src/common/ethr_aux.c:602-618 (ethr_set_main_thr_status), OTP-29.1.1.
-pub fn erts_thr_set_main_status(on: bool, no: usize) {
-    let mtix = if on {
-        // `if (no < 1 || main_threads < no) return EINVAL`, a fatal error in erts.
-        u16::try_from(no)
-            .ok()
-            .filter(|no| *no >= 1)
-            .expect("set thread main status")
-    } else {
-        0
-    };
-    raw::erts_tse_fetch().mtix.store(mtix, Ordering::Relaxed);
-}
-
-/// `erts_thr_get_main_status()`: whether the calling thread is a main thread.
-// Port of erts/emulator/beam/erl_threads.h:2539-2546 (erts_thr_get_main_status) and
-// erts/lib_src/common/ethr_aux.c:620-628 (ethr_get_main_thr_status), OTP-29.1.1.
-pub fn erts_thr_get_main_status() -> bool {
-    raw::erts_tse_fetch().mtix.load(Ordering::Relaxed) != 0
 }
 
 impl Default for ThreadEvent {
@@ -266,7 +232,6 @@ impl ThreadEvent {
             Self {
                 event: Box::pin(raw::DarwinEvent::new()),
                 waiter: ErtsProcLockWaiter::new(),
-                mtix: AtomicU16::new(0),
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -274,7 +239,6 @@ impl ThreadEvent {
             Self {
                 event: raw::FutexEvent::new(),
                 waiter: ErtsProcLockWaiter::new(),
-                mtix: AtomicU16::new(0),
             }
         }
     }
@@ -2246,26 +2210,5 @@ mod tests {
             woke,
             "the blocked aux thread missed thr_progress_unblock's wakeup"
         );
-    }
-}
-
-#[cfg(test)]
-mod main_status_tests {
-    /// A thread is no main thread until it sets the status, which is per thread
-    /// (ethr_set_main_thr_status writes its own `ethr_ts_event`).
-    #[test]
-    fn main_status_is_per_thread() {
-        std::thread::spawn(|| {
-            assert!(!super::erts_thr_get_main_status());
-            super::erts_thr_set_main_status(true, 3);
-            assert!(super::erts_thr_get_main_status());
-            std::thread::spawn(|| assert!(!super::erts_thr_get_main_status()))
-                .join()
-                .unwrap();
-            super::erts_thr_set_main_status(false, 0);
-            assert!(!super::erts_thr_get_main_status());
-        })
-        .join()
-        .unwrap();
     }
 }

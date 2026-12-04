@@ -404,7 +404,7 @@ fn wait_for_locks(lck: &ErtsProcLock, locks: ErtsProcLocks, need_locks: ErtsProc
 #[inline(never)]
 fn erts_proc_lock_failed(lck: &ErtsProcLock, locks: ErtsProcLocks, old_lflgs: ErtsProcLocks) {
     let mut until_yield = ERTS_PROC_LOCK_SPIN_UNTIL_YIELD;
-    let thr_spin_count = if crate::thr_progress::erts_thr_get_main_status() {
+    let thr_spin_count = if arinsal_alloc::ethread::erts_thr_get_main_status() {
         PROC_LOCK_SPIN_COUNT.load(Ordering::Relaxed)
     } else {
         AUX_THR_PROC_LOCK_SPIN_COUNT.load(Ordering::Relaxed)

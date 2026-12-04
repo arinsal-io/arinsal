@@ -144,7 +144,7 @@ impl<T: Task> Scheduler<T> {
         prepare: impl FnOnce() -> Option<crate::MessageNode<T::Message>>,
     ) -> bool {
         self.with_proc_lookup_raw(receiver, |target| {
-            if target.input.state().load(Ordering::Relaxed) & psflg::EXITING != 0 {
+            if target.proc_state().load(Ordering::Relaxed) & psflg::EXITING != 0 {
                 return false;
             }
             let from = sender.map_or(Term::atom(arinsal_term::atoms::UNDEFINED), Term::from);
@@ -187,7 +187,7 @@ impl<T: Task> Inner<T> {
     // OTP-29.1.1. Dirty-running tracees are also serviced by ordinary scheduler 1's aux work.
     pub(crate) fn schedule_flush_trace_messages(&self, tracee: &Process<T>, force_on_proc: bool) {
         let pid = tracee.pid();
-        let state = tracee.input.state();
+        let state = tracee.proc_state();
         const DIRTY_RUNNING: u32 = psflg::DIRTY_RUNNING | psflg::DIRTY_RUNNING_SYS;
         if force_on_proc || state.load(Ordering::Relaxed) & DIRTY_RUNNING == 0 {
             self.schedule_generic_sys_task(pid, None, crate::signals::flush_trace_messages_task);
@@ -232,10 +232,14 @@ impl<T: Task> Inner<T> {
         };
         let from = sender.map_or(Term::atom(arinsal_term::atoms::UNDEFINED), Term::from);
         let nonmsg = messages.has_non_messages();
-        match target
-            .input
-            .queue_messages(&self.progress_domain, from, messages, num_msgs, msgq)
-        {
+        match target.input.queue_messages(
+            target.proc_state(),
+            &self.progress_domain,
+            from,
+            messages,
+            num_msgs,
+            msgq,
+        ) {
             Some(state) if nonmsg => self.erts_proc_notify_new_sig(target, state, psflg::ACTIVE),
             Some(_) => self.erts_proc_notify_new_message(target, 0),
             None if nonmsg => {
@@ -260,7 +264,7 @@ impl<T: Task> Inner<T> {
     ) -> i32 {
         raw::flush(tracee, |receiver, messages, num_msgs| {
             let queue = |target: &crate::ProcRef<T>| {
-                if target.input.state().load(Ordering::Relaxed) & psflg::EXITING != 0 {
+                if target.proc_state().load(Ordering::Relaxed) & psflg::EXITING != 0 {
                     return false;
                 }
                 self.queue_trace_messages(
@@ -291,7 +295,7 @@ fn flush_dirty_trace_messages<T: Task>(arg: crate::ErtsMiscAuxWorkArgument) {
         let inner = &esdp.run_queue;
         if let Some(proc) = inner.table.lookup(pid) {
             let _main = proc.lock_main();
-            if proc.input.state().load(Ordering::Relaxed) & psflg::EXITING == 0 {
+            if proc.proc_state().load(Ordering::Relaxed) & psflg::EXITING == 0 {
                 inner.flush_trace_messages(&proc, None);
             }
         }

@@ -297,48 +297,40 @@ pub(crate) fn handle_dist_demonitor(
     true
 }
 
-/// The monitors of a connection that went down (dist.c monitor_connection_down for each
-/// monitor of `mld->monitors` and `mld->orig_name_monitors`): an origin half is a remote
-/// watcher of a local process, which gets a demonitor signal carrying it.
-pub(super) fn monitors_connection_down(
-    runtime: &crate::process::Runtime,
-    mld: Option<&std::sync::Arc<crate::monitor_link::MonLnkDist>>,
-) {
-    let Some(mld) = mld else {
-        return;
-    };
-    let Ok(scheduler) = runtime.scheduler() else {
-        return;
-    };
-    for monitor in mld.take_monitors::<_, _, _>() {
-        let monitor: ProcessMonitor = monitor;
+/// Deliver one detached monitor half as a DOWN or a demonitor signal.
+// Port of erts/emulator/beam/dist.c (monitor_connection_down), OTP-29.1.1.
+pub(super) fn monitor_connection_down(
+    scheduler: &arinsal_sched::Scheduler<crate::Process>,
+    monitor: ProcessMonitor,
+) -> isize {
+    if monitor.view().is_target() {
+        send_monitor_down_noconnection(scheduler, monitor);
+    } else {
         let to = Pid::from_internal(monitor.view().other());
-        if monitor.view().is_target() {
-            // A local watcher of a remote process: erts_proc_sig_send_monitor_down(NULL,
-            // ..., mon, am_noconnection) with the target half.
-            send_monitor_down_noconnection(scheduler, monitor);
-            continue;
-        }
-        let _ = scheduler.signal(to, to, Signal::DemonitorOrigin(monitor));
+        let from = monitor.view().watcher();
+        scheduler.proc_queue_signal(
+            from,
+            to,
+            crate::proc_create::ProcessMonitorData::half_signal(monitor),
+        );
     }
-    for monitor in mld.take_pend_spawn_exit::<_, _, _>() {
-        dist_pend_spawn_exit_connection_down(scheduler, monitor);
-    }
+    super::ERTS_MON_LNK_FIRE_REDS
 }
 
 /// A target half in `dist_pend_spawn_exit` of a connection that went down: resume the parent
 /// waiting for a spawn result that will not come.
 // Port of erts/emulator/beam/dist.c:326 (dist_pend_spawn_exit_connection_down), OTP-29.1.1.
-fn dist_pend_spawn_exit_connection_down(
+pub(super) fn dist_pend_spawn_exit_connection_down(
     scheduler: &arinsal_sched::Scheduler<crate::Process>,
     monitor: ProcessMonitor,
-) {
+) -> isize {
     if let Some(target) = monitor.view().info().dist_target()
         && target.target() == Term::atom(arinsal_term::atoms::PENDING)
         && let Some(proc) = super::raw::swap_spawn_waiter(target, None)
     {
         scheduler.erts_resume_process(proc);
     }
+    1
 }
 
 /// The `noconnection` DOWN carried by a target half which left the connection or could
@@ -351,12 +343,8 @@ pub(crate) fn send_monitor_down_noconnection(
 ) {
     let view = half.view();
     let watcher = Pid::from_internal(view.other());
-    let remote = view
-        .info()
-        .dist_target()
-        .expect("distributed monitor target");
     let _ = scheduler.signal(
-        Term::atom(arinsal_term::Atom(remote.dist().nodename)),
+        view.target(),
         watcher,
         Signal::MonitorDownHalf {
             half,

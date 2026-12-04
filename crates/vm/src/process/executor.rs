@@ -113,7 +113,6 @@ impl Process {
     // `p->current = &p->u.initial`, `p->i = beam_run_process`, `p->arity = 3`), OTP-29.1.1.
     pub(crate) fn start_at_run_process(
         &mut self,
-        initial: &mut arinsal_term::ErtsCodeMfa,
         module: arinsal_term::Atom,
         function: arinsal_term::Atom,
         args: Term,
@@ -125,14 +124,25 @@ impl Process {
         arg_reg[1] = Term::atom(function);
         arg_reg[2] = args;
         self.gc_live = 3;
-        *initial = arinsal_term::ErtsCodeMfa {
+        self.set_initial_mfa(module, function, arity);
+        self.erl_create_process_stack()?;
+        self.set_run_process_entry()
+    }
+
+    /// Initialize `p->u.initial` in place and use it as the process's first `current`.
+    // Port of erts/emulator/beam/erl_process.c (erl_create_process), OTP-29.1.1.
+    pub(crate) fn set_initial_mfa(
+        &mut self,
+        module: arinsal_term::Atom,
+        function: arinsal_term::Atom,
+        arity: usize,
+    ) {
+        self.heap.abi.u.get_mut().initial = arinsal_term::ErtsCodeMfa {
             module: Term::atom(module).tagged_word(),
             function: Term::atom(function).tagged_word(),
             arity,
         };
-        self.heap.abi.current = std::ptr::from_mut(initial).cast();
-        self.erl_create_process_stack()?;
-        self.set_run_process_entry()
+        self.heap.abi.current = self.heap.abi.u.get().cast();
     }
 
     /// The stack of a new process: `p->stop[0] = make_cp(beam_normal_exit)`, the return

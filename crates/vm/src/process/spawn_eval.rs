@@ -74,18 +74,12 @@ impl Runtime {
         drop(decoded);
         let scheduler = self.scheduler()?;
         let mut spawned = scheduler
-            .spawn_unscheduled_try_init_mfa(
+            .spawn_unscheduled_try_init(
                 || Ok(child),
-                |_, child, initial| {
+                |_, child| {
                     // erl_create_process: every MFA starts at beam_run_process, which
                     // applies X0..X2 through the export.
-                    child.start_at_run_process(
-                        initial,
-                        module_atom,
-                        function_atom,
-                        copied_args,
-                        arity,
-                    )
+                    child.start_at_run_process(module_atom, function_atom, copied_args, arity)
                 },
                 arinsal_sched::Priority::Normal,
                 None,
@@ -176,9 +170,9 @@ impl Vm {
             .scheduler()?
             .spawn_priority_on_init(
                 process,
-                |_, process, initial| {
+                |_, process| {
                     // erl_create_process starts every MFA at beam_run_process.
-                    process.start_at_run_process(initial, module_atom, function_atom, args, arity)
+                    process.start_at_run_process(module_atom, function_atom, args, arity)
                 },
                 priority,
                 0,
@@ -406,12 +400,15 @@ impl Runtime {
         crate::natives::init_trap_exports();
         let port_layout = arinsal_term::ptab::port_table_layout();
         let port_ids = PtabIdRing::new(port_layout.max());
-        arinsal_ets::init_db();
+        let flags = arinsal_args::active_emulator_flags();
+        arinsal_ets::init_db(
+            schedulers,
+            flags.ets_busy_wait_threshold.as_deref().unwrap_or("medium"),
+        );
         let ets = arinsal_ets::Db::new();
         let erts_trace_session_0 = crate::trace::ErtsTraceSession::legacy();
         let trace_session_list = crate::trace::raw::TraceSessionList::new();
         let trace_cleaner_lists = crate::trace::raw::TraceCleanerLists::new();
-        let flags = arinsal_args::active_emulator_flags();
         Box::leak(Box::new(Runtime {
             statistics: crate::natives::sys::StatisticsState::new(
                 crate::natives::sys::erts_statistics_origins(),
@@ -502,7 +499,7 @@ impl Runtime {
                 .workers
                 .min(arinsal_alloc::cpuinfo::cpu_info().configured.max(1)),
         );
-        let scheduler = Arc::new(Scheduler::erts_init_scheduling(config, dirty_cpu_online));
+        let scheduler = Arc::new(Scheduler::init_scheduling(config, dirty_cpu_online));
         let online = crate::natives::sys::scheduler_online_default(self);
         let _ = scheduler.set_online_schedulers(online.min(workers.max(1)));
         self.ports.attach(scheduler.progress());

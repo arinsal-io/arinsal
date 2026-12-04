@@ -883,7 +883,7 @@ impl<T: Task> TimerPtr<T> {
     // from the receiver's tree under its BTM lock.
     pub(super) fn unlink_bif_timer(self, process: &ProcRef<T>) -> bool {
         let btm = process.lock_btm();
-        let exiting = process.input.state().load(Ordering::Acquire) & crate::psflg::EXITING != 0;
+        let exiting = process.proc_state().load(Ordering::Acquire) & crate::psflg::EXITING != 0;
         !exiting && btm.tree.delete_timer(self)
     }
 
@@ -2255,15 +2255,15 @@ mod tests {
 
     /// A task type for timers carrying a `u32` message.
     struct TestTask {
-        id: u64,
+        abi: arinsal_term::NativeAbi,
     }
 
     impl Task for TestTask {
         type Message = u32;
         type SchedulerData = ();
-        const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
-        fn common_id_mut(&mut self) -> &mut u64 {
-            &mut self.id
+        const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, abi);
+        fn native_abi_mut(&mut self) -> &mut arinsal_term::NativeAbi {
+            &mut self.abi
         }
         fn run(
             _: &mut crate::CP<'_, Self>,

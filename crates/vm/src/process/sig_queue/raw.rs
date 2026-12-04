@@ -376,6 +376,7 @@ unsafe fn erts_proc_sig_fetch__(
     // SAFETY: the caller holds both MAIN and MSGQ for this process. The monitor sees the
     // new private length before the in-queue state bits are published.
     unsafe {
+        let state = &(*c_p).heap.abi.state;
         if buffers && let Some(args) = input.flush_buffers_locked(queue) {
             (*c_p)
                 .runtime
@@ -384,7 +385,7 @@ unsafe fn erts_proc_sig_fetch__(
                 .schedule_later_op_args(args);
         }
         let (spliced, set) = if queue.is_empty() {
-            if input.state().load(Ordering::Relaxed) & psflg::SIG_IN_Q == 0 {
+            if state.load(Ordering::Relaxed) & psflg::SIG_IN_Q == 0 {
                 return;
             }
             (false, 0)
@@ -402,7 +403,7 @@ unsafe fn erts_proc_sig_fetch__(
                 (*c_p).heap.abi.self_pid,
             );
         }
-        let notify = input.publish_fetch(queue, buffers, set);
+        let notify = input.publish_fetch(state, queue, buffers, set);
         arinsal_sched::erts_schedule_sched_sig_notify::<Process>(
             || Pid::from_internal(crate::native_hooks::from_raw((*c_p).heap.abi.self_pid)),
             notify,

@@ -8,6 +8,51 @@ use std::mem::size_of;
 use std::num::NonZeroUsize;
 use std::sync::atomic::Ordering;
 
+/// Build the debug view of the global `monitor_nodes` subscription list.
+// Port of erts/emulator/beam/dist.c (erts_processes_monitoring_nodes, nodes_monitor_info), OTP-29.1.1.
+pub(crate) fn erts_processes_monitoring_nodes(
+    process: &mut crate::Process,
+) -> Result<Term, crate::VmError> {
+    use super::{NODES_MON_DOWN_REASON, NODES_MON_HIDDEN, NODES_MON_VISIBLE, NODES_MONITORS};
+    let scheduler = process.runtime.scheduler()?;
+    let mut result = Term::NIL;
+    scheduler.with_thread_progress_blocked(|| {
+        let monitors = NODES_MONITORS.lock().unwrap();
+        let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
+        let mut builder = arinsal_term::TermBuilder::new(&mut heap);
+        for monitor in monitors.iter() {
+            // SAFETY: thread progress is blocked and the subscription list mutex is held.
+            let count = unsafe { crate::monitor_link::raw::blocked_nodes_monitor_count(monitor) };
+            let opts = monitor
+                .nodes_monitor_key()
+                .as_small()
+                .expect("node monitor options");
+            let types = opts & (NODES_MON_VISIBLE | NODES_MON_HIDDEN);
+            for _ in 0..count {
+                let mut options = Term::NIL;
+                if types != 0 {
+                    let node_type = match types {
+                        NODES_MON_VISIBLE => "visible",
+                        NODES_MON_HIDDEN => "hidden",
+                        _ => "all",
+                    };
+                    let entry = builder.tuple2(
+                        crate::atom_cache::put("node_type"),
+                        crate::atom_cache::put(node_type),
+                    );
+                    options = builder.cons(entry, options);
+                }
+                if opts & NODES_MON_DOWN_REASON != 0 {
+                    options = builder.cons(crate::atom_cache::put("nodedown_reason"), options);
+                }
+                let entry = builder.tuple2(monitor.other(), options);
+                result = builder.cons(entry, result);
+            }
+        }
+    });
+    Ok(result)
+}
+
 /// Borrow the entry for no longer than its counted reference.
 pub(super) fn dist_entry_ref(dep: &DistEntryRef) -> &DistEntry {
     // SAFETY: a `DistEntryRef` owns one erts reference, so the table cannot remove this entry.

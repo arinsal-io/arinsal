@@ -55,11 +55,6 @@ impl Process {
         crate::natives::sys::release_multi_scheduling_blocks(self);
         // g_proc_sched: a terminating suspender releases every suspend it acquired.
         // g_port_fix: close owned ports synchronously on the termination path.
-        // Node monitors live in the process monitor tree; the global table is
-        // consulted only when this process registered one (dist.c:6732).
-        if resources & proc_flags::NODE_MON != 0 {
-            crate::node_tables::lock().forget_node_monitors(ctx.pid());
-        }
     }
 
     /// Release the tables this exiting process owns, `reds` reductions at a time. Returns
@@ -75,9 +70,6 @@ impl Process {
         interrupted: &mut Option<arinsal_ets::OwnedTable>,
     ) -> bool {
         // erl_process.c:14362: erts_db_process_exiting runs only when F_USING_DB is set.
-        if c_p.exit_flags().load(Ordering::Acquire) & proc_flags::USING_DB == 0 {
-            return true;
-        }
         let me = c_p.pid();
         let owner = me.to_term().expect("an exiting process has a local pid");
         while *reds > 0 {
@@ -314,6 +306,10 @@ impl Process {
     ) -> i32 {
         use crate::monitor_link::node_type;
         let kind = monitor.view().kind();
+        if kind == node_type::MONITOR_NODE {
+            monitor.release_node_monitor();
+            return 1;
+        }
         if kind == node_type::MONITOR_NODES {
             crate::node_tables::erts_monitor_nodes_delete(monitor);
             return 1;
@@ -555,7 +551,7 @@ impl Process {
         debug_assert!(reason.is_pointer() || (reason.is_immed() && !reason.is_non_value()));
         // erl_process.c:14186: a system process (the first process and the
         // erl_system_process_otp ones) that terminates brings the node down.
-        if ctx.static_flags() & crate::proc_create::ERTS_STC_FLG_SYSTEM_PROC != 0 {
+        if self.heap.abi.static_flags & crate::proc_create::ERTS_STC_FLG_SYSTEM_PROC != 0 {
             let show = |term: Option<Term>| {
                 term.and_then(|term| arinsal_term::to_owned(term).ok())
                     .map_or_else(|| "?".to_owned(), |owned| owned.to_string())

@@ -246,7 +246,7 @@ pub(crate) fn ets_new_2(
     let mut state = data.ets_all.borrow_mut();
     let refn = esdp.erts_sched_make_ref_in_array();
     let tid = arinsal_sched::erts_get_current_process(esdp, |owner| {
-        let tid = crate::raw::ets::db_create_table(
+        crate::raw::ets::db_create_table(
             &rt.ets,
             &data.ets_tables,
             &mut state.tab,
@@ -261,17 +261,16 @@ pub(crate) fn ets_new_2(
                     }
                 })
             },
-        )?;
-        owner
-            .exit_flags()
-            .fetch_or(arinsal_sched::proc_flags::USING_DB, AtomicOrdering::Relaxed);
-        Ok(tid)
+        )
     })
     .expect("ets:new runs in the process scheduler slice")
     .map_err(|error| match error {
         EtsError::NameTaken => badarg_cause(&mut process.heap, "already_exists"),
         error => err(&mut process.heap, error),
     })?;
+    process
+        .heap
+        .set_flag(arinsal_term::pflags::F_USING_DB, true);
     if opts.named_table {
         Ok(name)
     } else {
@@ -657,8 +656,7 @@ fn transfer_owned_table_locked(
         arinsal_ets::Db::delete_owned_table(first, table_lock)
     })
     .expect("the table is linked to its owner");
-    to.exit_flags()
-        .fetch_or(arinsal_sched::proc_flags::USING_DB, AtomicOrdering::Relaxed);
+    to.set_using_db();
     table.options.owner = to_term;
     with_owned_tables(to, |first| {
         arinsal_ets::Db::save_owned_table(first, table_lock)
@@ -731,7 +729,7 @@ pub(crate) fn db_get_info_table(
     body: impl FnOnce(TableReadGuard<'_, Table>, &mut Process) -> Result<Term, VmError>,
 ) -> Result<Term, VmError> {
     let result = with_table(process, target, false, |shared, name, process| {
-        let table = shared.read_at(group);
+        let table = shared.read();
         if name.is_some_and(|name| shared.name() != name) || table.is_detached() {
             return Err(EtsError::NoTable);
         }
@@ -761,15 +759,18 @@ pub(crate) fn db_get_read_table<R>(
     body: impl FnOnce(TableReadGuard<'_, Table>, &mut Process) -> Result<R, EtsError>,
 ) -> Result<R, EtsError> {
     with_table(process, target, false, move |shared, name, process| {
-        let table = shared.read_at(group);
+        let table = shared.read();
         match db_check_access(shared, &table, process, name, false) {
             Ok(()) => body(table, process),
             Err(EtsError::Busy) => {
-                drop(table);
+                table.unlock();
                 continue_busy_table(process, &mut shared.write(), group);
                 Err(EtsError::Busy)
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                table.unlock();
+                Err(error)
+            }
         }
     })
 }
@@ -780,7 +781,7 @@ pub(crate) fn db_get_write_table<R>(
     process: &mut Process,
     target: Term,
     group: usize,
-    lock: impl for<'a> FnOnce(&'a arinsal_ets::TableLock, usize) -> TableGuard<'a>,
+    lock: impl for<'a> FnOnce(&'a arinsal_ets::TableLock) -> TableGuard<'a>,
     body: impl FnOnce(&mut TableGuard<'_>, &mut Process) -> Result<R, EtsError>,
 ) -> Result<R, EtsError> {
     db_get_table(process, target, group, true, lock, |_, table, process| {
@@ -795,11 +796,11 @@ pub(crate) fn db_get_table<R>(
     target: Term,
     group: usize,
     write_access: bool,
-    lock: impl for<'a> FnOnce(&'a arinsal_ets::TableLock, usize) -> TableGuard<'a>,
+    lock: impl for<'a> FnOnce(&'a arinsal_ets::TableLock) -> TableGuard<'a>,
     body: impl FnOnce(&arinsal_ets::TableLock, &mut TableGuard<'_>, &mut Process) -> Result<R, EtsError>,
 ) -> Result<R, EtsError> {
     with_table(process, target, false, move |shared, name, process| {
-        let mut table = lock(shared, group);
+        let mut table = lock(shared);
         let result = match db_check_access(shared, &table, process, name, write_access) {
             Ok(()) => body(shared, &mut table, process),
             Err(EtsError::Busy) => return Err(handle_busy_table(process, shared, table, group)),
@@ -807,8 +808,8 @@ pub(crate) fn db_get_table<R>(
         };
         // db_unlock selects the rwmutex unlock from the lock kind held by this BIF.
         match table {
-            TableGuard::Read(table) => drop(table),
-            TableGuard::Write(table) => drop(table),
+            TableGuard::Read(table) => table.unlock(),
+            TableGuard::Write(table) => table.unlock(),
         }
         result
     })
@@ -928,7 +929,9 @@ pub(crate) fn ets_lookup_2(
 ) -> Result<Term, VmError> {
     let result = db_get_read_table(process, target, group, move |table, process| {
         let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-        table.lookup_list_at(key, group, &mut heap)
+        let result = table.lookup_list_at(key, group, &mut heap);
+        table.unlock();
+        result
     });
     result.map_err(|error| err(&mut process.heap, error))
 }
@@ -942,7 +945,9 @@ pub(crate) fn ets_member_2(
     group: usize,
 ) -> Result<Term, VmError> {
     let result = db_get_read_table(process, target, group, move |table, _| {
-        Ok(boolean_term(table.member_at(key, group)))
+        let found = table.member_at(key, group);
+        table.unlock();
+        Ok(boolean_term(found))
     });
     result.map_err(|error| err(&mut process.heap, error))
 }
@@ -985,7 +990,9 @@ fn lookup_element_result(
 ) -> Result<Term, EtsError> {
     db_get_read_table(process, target, group, move |table, process| {
         let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-        lookup_element_locked(&table, group, key, position, &mut heap)
+        let result = lookup_element_locked(&table, group, key, position, &mut heap);
+        table.unlock();
+        result
     })
 }
 
@@ -1021,11 +1028,11 @@ pub(crate) fn ets_delete_2(
 }
 
 // Port of erts/emulator/beam/erl_db.c (db_lock, LCK_WRITE_REC), OTP-29.1.1.
-pub(crate) fn db_lock_write_rec(table: &arinsal_ets::TableLock, group: usize) -> TableGuard<'_> {
+pub(crate) fn db_lock_write_rec(table: &arinsal_ets::TableLock) -> TableGuard<'_> {
     if table.options().write_concurrency == WriteConcurrency::Disabled {
         TableGuard::Write(table.write())
     } else {
-        TableGuard::Read(table.read_at(group))
+        TableGuard::Read(table.read())
     }
 }
 
@@ -1041,11 +1048,11 @@ pub(crate) fn ets_take_2(
         process,
         target,
         group,
-        |shared, group| {
+        |shared| {
             if shared.options().write_concurrency != WriteConcurrency::Disabled
                 && shared.options().table_type != TableType::OrderedSet
             {
-                TableGuard::Read(shared.read_at(group))
+                TableGuard::Read(shared.read())
             } else {
                 TableGuard::Write(shared.write())
             }
@@ -1075,11 +1082,11 @@ pub(crate) fn insert_object<const NEW: bool>(
         process,
         target,
         group,
-        |shared, group| {
+        |shared| {
             if shared.options().write_concurrency == WriteConcurrency::Disabled {
                 TableGuard::Write(shared.write())
             } else {
-                TableGuard::Read(shared.read_at(group))
+                TableGuard::Read(shared.read())
             }
         },
         move |table, _| {
@@ -1555,8 +1562,9 @@ pub(crate) fn ets_delete_1(
             })
             .expect("the owner stays in the process table while its table is locked")
             .expect("the table is linked to its owner");
-            c_p.exit_flags()
-                .fetch_or(arinsal_sched::proc_flags::USING_DB, AtomicOrdering::Relaxed);
+            process
+                .heap
+                .set_flag(arinsal_term::pflags::F_USING_DB, true);
             table.options.owner = caller;
             with_owned_tables(c_p, |first| {
                 arinsal_ets::Db::save_owned_table(first, shared)
@@ -1599,7 +1607,7 @@ pub(crate) fn ets_internal_delete_all_2(
         process,
         target,
         group,
-        |shared, _| TableGuard::Write(shared.write()),
+        |shared| TableGuard::Write(shared.write()),
         |table, process| {
             let TableGuard::Write(table) = table else {
                 unreachable!("deleting all objects takes LCK_WRITE");
@@ -1647,10 +1655,8 @@ pub(crate) fn fix_table(process: &mut Process, table: &Table, caller: Term) -> R
     .map_err(|error| err(&mut process.heap, error))?;
     if inserted {
         process
-            .signal_probe()
-            .expect("ETS fixation runs on the current process")
-            .proc_flags()
-            .fetch_or(arinsal_sched::proc_flags::USING_DB, AtomicOrdering::Relaxed);
+            .heap
+            .set_flag(arinsal_term::pflags::F_USING_DB, true);
     }
     Ok(())
 }

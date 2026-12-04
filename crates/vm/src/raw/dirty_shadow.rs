@@ -17,8 +17,11 @@ unsafe impl Send for ProcessLink {}
 
 impl ProcessLink {
     /// The process pointer stored in a shadow process's `next` field.
-    pub(crate) fn from_cp(c_p: &CP<'_>) -> Self {
-        Self(NonNull::new(c_p.as_ptr()).expect("the dirty scheduler holds a process"))
+    pub(crate) fn from_shadow(p: &Process) -> Option<Self> {
+        (p.heap.abi.static_flags & arinsal_term::ERTS_STC_FLG_SHADOW_PROC != 0).then(|| {
+            let next = p.heap.abi.next.load(Ordering::Relaxed).cast();
+            Self(NonNull::new(next).expect("the active shadow links to its process"))
+        })
     }
 
     /// The `Process *` value of the shadow's `next` field.
@@ -49,13 +52,7 @@ pub(crate) fn shadow_process_link(proc: *mut Process) -> Option<ProcessLink> {
     }
     // SAFETY: the live NIF context retains its real or scheduler-owned shadow process.
     // The shadow flag is fixed throughout the call and only a shadow has a process link.
-    unsafe {
-        ((*proc).heap.abi.static_flags & arinsal_term::ERTS_STC_FLG_SHADOW_PROC != 0).then(|| {
-            (*proc)
-                .next
-                .expect("the active shadow links to its process")
-        })
-    }
+    unsafe { ProcessLink::from_shadow(&*proc) }
 }
 
 /// Bind the prepared dirty environment to the scheduler's shadow heap.
@@ -98,13 +95,16 @@ pub(crate) fn cache_shadow_heap(c_p: *mut Process, shadow: *mut Process) {
     unsafe { (*shadow).heap.cache_dirty_shadow(&(*c_p).heap) };
 }
 
-/// Copy the live process's heap cursors and backing blocks to the dirty shadow under MAIN.
-// Port of erts/emulator/beam/erl_nfunc_sched.h (erts_cache_dirty_shadow_proc), OTP-29.1.1.
+/// Copy the identity and then the heap cursors to the dirty shadow under MAIN.
+// Port of erts/emulator/beam/erl_nfunc_sched.h (erts_make_dirty_shadow_proc,
+// erts_cache_dirty_shadow_proc), OTP-29.1.1.
 pub(crate) fn erts_cache_dirty_shadow_proc(sproc: &mut Process, c_p: &CP<'_>) {
     // SAFETY: the live owner holds MAIN and the scheduler owns the unpublished shadow.
     unsafe {
-        sproc.runtime = (*c_p.as_ptr()).runtime;
-        sproc.heap = (*c_p.as_ptr()).heap.dirty_shadow_view();
+        let process = &*c_p.as_ptr();
+        sproc.runtime = process.runtime;
+        sproc.heap.abi.self_pid = process.heap.abi.self_pid;
+        sproc.heap.cache_dirty_shadow(&process.heap);
     }
 }
 

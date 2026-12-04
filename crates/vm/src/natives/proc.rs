@@ -2284,7 +2284,6 @@ pub(crate) fn process_info_call(
         let read = scheduler.erts_try_lock_sig_free_proc(
             pid,
             arinsal_sched::psflg::RUNNING,
-            |target| target.sig_cont().is_empty(),
             |target, state| {
                 if state & arinsal_sched::psflg::EXITING != 0 {
                     return None;

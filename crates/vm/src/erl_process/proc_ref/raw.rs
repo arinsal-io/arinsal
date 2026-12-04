@@ -1,28 +1,72 @@
 // Port of erts/emulator/beam/erl_process.c (erts_schedule), OTP-29.1.1.
 use super::{CP, ErasedProcPtr, ProcPtr, ProcRef, SignalProbe, TaskCell};
-use crate::erl_process::{Pid, ProcBtm, ProcShared, Process, ProcessU, SignalMessage, Task};
+use crate::erl_process::{ProcBtm, ProcShared, Process, SignalMessage, Task};
 use crate::process_lock::ErtsProcLocks;
 use crate::process_lock::flags::{self, ErtsProcLock};
 use arinsal_alloc::typed::{ErtsAlcType, fix_alloc_payload_at, fix_free_payload_at};
-use arinsal_term::ErtsCodeMfa;
+use arinsal_term::{ErtsCodeMfa, NativeAbi};
 use std::any::TypeId;
 #[cfg(debug_assertions)]
 use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 impl<T: Task> Process<T> {
-    // Port of erts/emulator/beam/erl_process.c:12610-12614 (erl_create_process), OTP-29.1.1.
-    pub(crate) fn init_task<R>(
-        &mut self,
-        pid: Pid,
-        init: impl FnOnce(Pid, &mut TaskCell<T>, &mut ErtsCodeMfa) -> R,
-    ) -> R {
-        // SAFETY: the real process's constructor initialized u.initial. The allocation
-        // has not been published, so the task and its initial MFA are exclusively owned.
-        unsafe { init(pid, self.cell.get_mut(), &mut self.u.get_mut().initial) }
+    /// `c_p->common.timer`: the receive timer word.
+    // Port of erts/emulator/beam/erl_hl_timer.h (ERTS_PTMR_INIT), OTP-29.1.1.
+    #[inline(always)]
+    pub fn receive_timer(&self) -> &AtomicU64 {
+        // SAFETY: the initialized task contains its native prefix at the checked offset.
+        unsafe { &(*self.native_abi_ptr()).timer }
+    }
+
+    /// `ets:give_away/3` and `give_away_to_heir` mark the recipient under its MAIN lock.
+    // Port of erts/emulator/beam/erl_db.c (ets_give_away_3, give_away_to_heir), OTP-29.1.1.
+    pub(crate) fn set_using_db(&self) {
+        #[cfg(debug_assertions)]
+        assert!(self.cell.is_owned());
+        // SAFETY: the recipient holds MAIN and its task is initialized.
+        unsafe { (*self.native_abi_ptr().cast_mut()).flags |= arinsal_term::pflags::F_USING_DB };
+    }
+
+    #[inline(always)]
+    pub(super) fn native_abi_ptr(&self) -> *const NativeAbi {
+        const { assert!(Self::TASK_OFFSET == 0) };
+        std::ptr::from_ref(self)
+            .wrapping_byte_add(T::COMMON_ID_OFFSET)
+            .cast()
+    }
+
+    /// The process state word (`c_p->state`, [`crate::psflg`]).
+    #[inline(always)]
+    pub fn proc_state(&self) -> &AtomicU32 {
+        // SAFETY: the initialized task contains its native prefix at the checked offset.
+        unsafe { &(*self.native_abi_ptr()).state }
+    }
+
+    /// The process extra state word (`c_p->xstate`, [`crate::pxsflg`]).
+    // Port of erts/emulator/beam/erl_process.h (Process.xstate), OTP-29.1.1.
+    #[inline(always)]
+    pub fn proc_xstate(&self) -> &AtomicU32 {
+        // SAFETY: the initialized task contains its native prefix at the checked offset.
+        unsafe { &(*self.native_abi_ptr()).xstate }
+    }
+
+    /// `c_p->static_flags` (`ERTS_STC_FLG_*`), fixed at creation.
+    // Port of erts/emulator/beam/erl_process.h (Process.static_flags), OTP-29.1.1.
+    #[inline(always)]
+    pub fn static_flags(&self) -> u32 {
+        // SAFETY: the live process initialized this word before publication and never writes it again.
+        unsafe { (*self.native_abi_ptr()).static_flags }
+    }
+
+    /// The atomic `p->run_queue` at its offset from the native process prefix.
+    #[inline(always)]
+    pub(crate) fn run_queue_word(&self) -> &AtomicPtr<()> {
+        // SAFETY: the initialized task contains its native prefix at the checked offset.
+        unsafe { &(*self.native_abi_ptr()).run_queue }
     }
 
     /// Read the first word of `p->u` as `p->u.terminate`.
@@ -31,7 +75,10 @@ impl<T: Task> Process<T> {
     pub fn termination_data(&self) -> *mut () {
         // SAFETY: the initialized union starts with a pointer-sized word. Its writes after
         // publication use an atomic store, paired with the lockless runnable-profile MFA read.
-        unsafe { AtomicPtr::from_ptr(&raw mut (*self.u.get()).terminate).load(Ordering::Relaxed) }
+        unsafe {
+            let u = std::cell::UnsafeCell::raw_get(&raw const (*self.native_abi_ptr()).u);
+            AtomicPtr::from_ptr(&raw mut (*u).terminate).load(Ordering::Relaxed)
+        }
     }
 
     /// Replace the first word of `p->u` with a continuation or a literal-area block reference.
@@ -43,25 +90,46 @@ impl<T: Task> Process<T> {
     pub unsafe fn set_termination_data(&self, data: *mut ()) {
         // SAFETY: the caller owns writes to the union and only its first word is replaced.
         unsafe {
-            AtomicPtr::from_ptr(&raw mut (*self.u.get()).terminate).store(data, Ordering::Relaxed);
+            let u = std::cell::UnsafeCell::raw_get(&raw const (*self.native_abi_ptr()).u);
+            AtomicPtr::from_ptr(&raw mut (*u).terminate).store(data, Ordering::Relaxed);
         }
     }
 }
 
 impl<M: SignalMessage> SignalProbe<M> {
+    /// `c_p->common.timer`: the receive timer word.
+    // Port of erts/emulator/beam/erl_hl_timer.h (ERTS_PTMR_INIT), OTP-29.1.1.
+    #[inline(always)]
+    pub fn receive_timer(&self) -> &AtomicU64 {
+        // SAFETY: the process owns its probe and its native prefix outlives the probe.
+        unsafe { &(*self.native).timer }
+    }
+
+    /// The process state word (`c_p->state`, [`crate::psflg`]).
+    #[inline(always)]
+    pub fn proc_state(&self) -> &AtomicU32 {
+        // SAFETY: the process owns its probe and its native prefix outlives the probe.
+        unsafe { &(*self.native).state }
+    }
+
+    /// The process extra state word (`c_p->xstate`, [`crate::pxsflg`]).
+    // Port of erts/emulator/beam/erl_process.h (Process.xstate), OTP-29.1.1.
+    #[inline(always)]
+    pub fn proc_xstate(&self) -> &AtomicU32 {
+        // SAFETY: the process owns its probe and its native prefix outlives the probe.
+        unsafe { &(*self.native).xstate }
+    }
+
     /// Copy the `p->u.initial` words while MAIN protects them.
     ///
     /// # Safety
     /// Hold the real process's MAIN lock.
     // Port of erts/emulator/beam/erl_bif_info.c (process_info_aux, INITIAL_CALL), OTP-29.1.1.
-    pub unsafe fn initial_mfa<T: Task<Message = M>>(&self) -> ErtsCodeMfa {
+    pub unsafe fn initial_mfa(&self) -> ErtsCodeMfa {
         // SAFETY: MAIN excludes writes; all three initialized words have integer representation.
-        unsafe { (*self.process::<T>().u.get()).initial }
+        unsafe { (*(*self.native).u.get()).initial }
     }
 }
-
-// SAFETY: a published union's pointer is owned by the process under MAIN, like its heap pointers.
-unsafe impl<T: Task> Send for ProcessU<T> {}
 
 // SAFETY: `release` is written only by the scheduler after the process table entry is
 // removed. Only the scheduler's later-op list reads it, before dropping the table reference.
@@ -321,26 +389,27 @@ impl<T: Task> TaskCell<T> {
         let slot = self.task.as_mut_ptr();
         let task = init(&mut self.task);
         assert!(std::ptr::eq(slot, task));
-        set_common_id(task, pid);
+        early_init_process_struct(task, pid);
         task.init_in_place(pid);
         self.initialized = true;
     }
 }
 
-/// Write `p->common.id` of the task just written into its process block, before anything
-/// can reach the process.
+/// Initialize `p->common.id` and `p->xstate` before publishing the process.
 ///
 /// Port of erts/emulator/beam/erl_ptab.c (erts_ptab_new_element: `ptab_el->id = ...` before
 /// the init callback runs), OTP-29.1.1.
-pub(crate) fn set_common_id<T: Task>(task: &mut T, pid: crate::Pid) {
+pub(crate) fn early_init_process_struct<T: Task>(task: &mut T, pid: crate::Pid) {
     let base = std::ptr::from_mut(task).cast::<u8>();
-    let id = task.common_id_mut();
-    // `common_id` reads this word at `T::COMMON_ID_OFFSET`: the task's field must be there.
+    let abi = task.native_abi_mut();
+    // The scheduler reads the prefix at `T::COMMON_ID_OFFSET`.
     assert!(std::ptr::eq(
-        std::ptr::from_mut(id).cast::<u8>(),
+        std::ptr::from_mut(abi).cast::<u8>(),
         base.wrapping_add(T::COMMON_ID_OFFSET)
     ));
-    *id = pid.to_term().map_or(0, arinsal_term::Term::tagged_word);
+    abi.self_pid = pid.to_term().map_or(0, arinsal_term::Term::tagged_word);
+    // Port of erts/emulator/beam/erl_process.c (early_init_process_struct), OTP-29.1.1.
+    *abi.xstate.get_mut() = 0;
 }
 
 /// `p->common.id`: the tagged pid word at `T::COMMON_ID_OFFSET` from `c_p`, which is the
@@ -356,7 +425,7 @@ pub(crate) fn common_id<T: Task>(process: &Process<T>) -> u64 {
         .cast::<u64>();
     // SAFETY: the task is the first member of the process struct (asserted above) and was
     // written before the process became reachable (a `Process<T>` reference exists only for
-    // a published or an initializing block); `set_common_id` checked that the task's `u64`
+    // a published or an initializing block); `early_init_process_struct` checked that the task's `u64`
     // field sits at `COMMON_ID_OFFSET` and wrote it once before publication, after which no
     // one writes it, so this read races with no write.
     unsafe { id.read() }
@@ -739,6 +808,18 @@ impl<C> ProcLockGuard<'_, C> {
         let lock = std::ptr::from_ref(self.cell).cast::<()>();
         std::mem::forget(self);
         HeldMainLock { lock }
+    }
+}
+
+impl ProcLockGuard<'_, TaskCell<crate::Process>> {
+    /// Read the middle queue head while MAIN is held.
+    // Port of erts/emulator/beam/erl_process.c:14836 (erts_try_lock_sig_free_proc), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn sig_qs_cont_is_empty(&self) -> bool {
+        const { assert!(TaskCell::<crate::Process>::TASK_OFFSET == 0) };
+        let process = self.data_ptr().cast::<crate::Process>();
+        // SAFETY: this guard holds MAIN on the published process, which protects sig_qs.cont.
+        unsafe { (*process).heap.abi.sig_qs.cont == 0 }
     }
 }
 

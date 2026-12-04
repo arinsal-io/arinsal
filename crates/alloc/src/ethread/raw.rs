@@ -1,6 +1,6 @@
 //! Port of erts/lib_src/common/ethr_mutex.c and ethr_aux.c, OTP-29.1.1.
 
-use std::alloc::{Layout, handle_alloc_error};
+use crate::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::marker::{PhantomData, PhantomPinned};
@@ -13,9 +13,9 @@ use std::sync::atomic::{
 };
 
 #[cfg(target_os = "macos")]
-use crate::raw::DarwinEvent as PlatformEvent;
+use arinsal_thr_progress::raw::DarwinEvent as PlatformEvent;
 #[cfg(not(target_os = "macos"))]
-use crate::raw::FutexEvent as PlatformEvent;
+use arinsal_thr_progress::raw::FutexEvent as PlatformEvent;
 
 const CACHE_LINE: usize = 64;
 const W: u32 = 1 << 31;
@@ -125,6 +125,66 @@ pub unsafe fn erts_mtx_unlock(lock: Pin<&super::ErtsMtx>) {
 pub(super) fn erts_rwmtx(lock: Pin<&super::ErtsRwMtx>) -> Pin<&EthrRwMutex> {
     // SAFETY: the wrapper has one field and never moves it after pinning.
     unsafe { lock.map_unchecked(|lock| &lock.0) }
+}
+
+/// Acquire a raw rwmutex read lock, as `erts_rwmtx_rlock` does.
+///
+/// # Safety
+/// The caller must release the read lock on this thread before the mutex can be destroyed.
+// Port of erts/emulator/beam/erl_threads.h (erts_rwmtx_rlock), OTP-29.1.1.
+#[inline]
+pub unsafe fn erts_rwmtx_rlock(lock: Pin<&super::ErtsRwMtx>) {
+    erts_rwmtx(lock).rlock();
+}
+
+/// Try to acquire a raw rwmutex read lock, as `erts_rwmtx_tryrlock` does.
+///
+/// # Safety
+/// The caller must release a successful read lock on this thread before destroying the mutex.
+// Port of erts/emulator/beam/erl_threads.h (erts_rwmtx_tryrlock), OTP-29.1.1.
+#[inline]
+pub unsafe fn erts_rwmtx_tryrlock(lock: Pin<&super::ErtsRwMtx>) -> bool {
+    erts_rwmtx(lock).try_rlock()
+}
+
+/// Release a raw rwmutex read lock, as `erts_rwmtx_runlock` does.
+///
+/// # Safety
+/// The calling thread must own a read lock on this mutex.
+// Port of erts/emulator/beam/erl_threads.h (erts_rwmtx_runlock), OTP-29.1.1.
+#[inline]
+pub unsafe fn erts_rwmtx_runlock(lock: Pin<&super::ErtsRwMtx>) {
+    erts_rwmtx(lock).runlock();
+}
+
+/// Acquire a raw rwmutex write lock, as `erts_rwmtx_rwlock` does.
+///
+/// # Safety
+/// The caller must release the write lock on this thread before the mutex can be destroyed.
+// Port of erts/emulator/beam/erl_threads.h (erts_rwmtx_rwlock), OTP-29.1.1.
+#[inline]
+pub unsafe fn erts_rwmtx_rwlock(lock: Pin<&super::ErtsRwMtx>) {
+    erts_rwmtx(lock).rwlock();
+}
+
+/// Try to acquire a raw rwmutex write lock, as `erts_rwmtx_tryrwlock` does.
+///
+/// # Safety
+/// The caller must release a successful write lock on this thread before destroying the mutex.
+// Port of erts/emulator/beam/erl_threads.h (erts_rwmtx_tryrwlock), OTP-29.1.1.
+#[inline]
+pub unsafe fn erts_rwmtx_tryrwlock(lock: Pin<&super::ErtsRwMtx>) -> bool {
+    erts_rwmtx(lock).try_rwlock()
+}
+
+/// Release a raw rwmutex write lock, as `erts_rwmtx_rwunlock` does.
+///
+/// # Safety
+/// The calling thread must own the write lock on this mutex.
+// Port of erts/emulator/beam/erl_threads.h (erts_rwmtx_rwunlock), OTP-29.1.1.
+#[inline]
+pub unsafe fn erts_rwmtx_rwunlock(lock: Pin<&super::ErtsRwMtx>) {
+    erts_rwmtx(lock).rwunlock();
 }
 
 // Port of ethr_aux.c:ethr_late_init_common__ and ethr_mutex.c:ethr_mutex_lib_init/late_init.
@@ -272,7 +332,7 @@ static USED_EVENTS: AtomicI64 = AtomicI64::new(0);
 
 fn ts_event_pool(size: usize) -> (&'static TsEvent, &'static TsEvent) {
     let bytes = size * size_of::<AlignedTsEvent>() + CACHE_LINE - 1;
-    let block = ethr_alloc(bytes);
+    let block = ethr_alloc(ErtsAlcType::ETHR_STD, bytes).as_ptr();
     // SAFETY: the retained block has `size` whole cache-aligned slots after rounding up.
     // Initialize every object before publishing any links into it.
     unsafe {
@@ -445,6 +505,12 @@ pub unsafe fn ethr_set_main_thread_status(on: bool, no: u16) -> Result<(), i32> 
     Ok(())
 }
 
+/// Port of `erts_thr_get_main_status` in erl_threads.h, OTP-29.1.1.
+pub fn erts_thr_get_main_status() -> bool {
+    TS_EV_KEY.get().is_some()
+        && current_ts_event().is_some_and(|tse| tse.iflgs.load(Relaxed) & MAIN_THR != 0)
+}
+
 // Port of ethread.h:ethr_peek_ts_event, ethr_use_ts_event, ethr_get_ts_event and their returns.
 struct PeekTsEvent(&'static TsEvent);
 struct UseTsEvent(&'static TsEvent);
@@ -548,18 +614,23 @@ struct ReaderSlot {
     lived: EthrRwMutexLived,
 }
 
-// Port of the default ethr_mem__ setup in ethr_aux.c:ethr_late_init_common__.
-fn ethr_alloc(size: usize) -> *mut u8 {
-    // SAFETY: the caller supplies the nonzero size for its allocation.
-    let ptr = unsafe { libc::malloc(size).cast::<u8>() };
-    if ptr.is_null() {
-        handle_alloc_error(Layout::from_size_align(size, 1).unwrap());
+// Port of erts/emulator/beam/erl_init.c (ethr_std_alloc, ethr_sl_alloc, ethr_ll_alloc),
+// OTP-29.1.1. Rust calls the ERTS allocator directly from the thread library.
+fn ethr_alloc(kind: ErtsAlcType, size: usize) -> NonNull<u8> {
+    erts_alloc_fnf(kind, size).unwrap_or_else(|_| erts_alloc_enomem(kind, size))
+}
+
+// Port of erts/lib_src/common/ethr_mutex.c (alloc_readers_array), OTP-29.1.1.
+fn reader_alloc_type(lived: EthrRwMutexLived) -> ErtsAlcType {
+    match lived {
+        EthrRwMutexLived::Long => ErtsAlcType::ETHR_LL,
+        EthrRwMutexLived::Short => ErtsAlcType::ETHR_SL,
+        EthrRwMutexLived::Unknown => ErtsAlcType::ETHR_STD,
     }
-    ptr
 }
 
 fn alloc_readers_array(length: usize, lived: EthrRwMutexLived) -> NonNull<ReaderSlot> {
-    let mem = ethr_alloc(CACHE_LINE * (length + 1));
+    let mem = ethr_alloc(reader_alloc_type(lived), CACHE_LINE * (length + 1)).as_ptr();
     let byte_offset = mem.align_offset(CACHE_LINE);
     // SAFETY: the extra cache line in the allocation covers the alignment adjustment.
     let array = unsafe { mem.add(byte_offset).cast::<ReaderSlot>() };
@@ -584,7 +655,10 @@ fn free_readers_array(array: NonNull<ReaderSlot>) {
             .as_ptr()
             .cast::<u8>()
             .sub(array.as_ref().byte_offset as usize);
-        libc::free(ptr.cast());
+        erts_free(
+            reader_alloc_type(array.as_ref().lived),
+            NonNull::new_unchecked(ptr),
+        );
     }
 }
 
@@ -933,6 +1007,7 @@ impl EthrRwMutex {
     }
 
     // Port of ethr_mutex.c:write_lock_wait (the normal and frequent rwmutex paths).
+    #[inline(never)]
     fn write_lock_wait(self: Pin<&Self>, mut act: u32) {
         let mut start = self.base.initial_spincount();
         let mut scnt = start;
@@ -974,6 +1049,7 @@ impl EthrRwMutex {
     }
 
     // Port of ethr_mutex.c:rwmutex_normal_rlock_wait.
+    #[inline(never)]
     fn normal_rlock_wait(self: Pin<&Self>, mut act: u32) {
         let tse = get_ts_event();
         let mut start = self.base.initial_spincount();
@@ -1335,8 +1411,14 @@ impl EthrRwMutex {
     }
 
     /// Acquire a shared read lock. A main thread's private extreme-read slot is nonrecursive.
-    // Port of ethr_mutex.c:ethr_rwmutex_rlock.
     pub fn read(self: Pin<&Self>) -> EthrRwMutexReadGuard<'_> {
+        self.rlock();
+        EthrRwMutexReadGuard(self, PhantomData)
+    }
+
+    // Port of ethr_mutex.c:ethr_rwmutex_rlock.
+    #[inline]
+    fn rlock(self: Pin<&Self>) {
         if self.kind == EthrRwMutexType::Normal {
             let mut expected = 0;
             loop {
@@ -1354,12 +1436,16 @@ impl EthrRwMutex {
             let tse = peek_ts_event();
             self.freqread_rlock(tse.0, false);
         }
-        EthrRwMutexReadGuard(self, PhantomData)
     }
 
     /// Try to acquire a shared read lock. A main thread's private extreme-read slot is nonrecursive.
-    // Port of ethr_mutex.c:ethr_rwmutex_tryrlock.
     pub fn try_read(self: Pin<&Self>) -> Option<EthrRwMutexReadGuard<'_>> {
+        self.try_rlock()
+            .then(|| EthrRwMutexReadGuard(self, PhantomData))
+    }
+
+    // Port of ethr_mutex.c:ethr_rwmutex_tryrlock.
+    fn try_rlock(self: Pin<&Self>) -> bool {
         if self.kind == EthrRwMutexType::Normal {
             let mut expected = 0;
             let mut tries = 0;
@@ -1369,7 +1455,7 @@ impl EthrRwMutex {
                     break;
                 }
                 if tries > 5 || act & (W | W_WAIT) != 0 {
-                    return None;
+                    return false;
                 }
                 tries += 1;
                 expected = act;
@@ -1377,13 +1463,14 @@ impl EthrRwMutex {
         } else {
             let tse = peek_ts_event();
             if !self.freqread_rlock(tse.0, true) {
-                return None;
+                return false;
             }
         }
-        Some(EthrRwMutexReadGuard(self, PhantomData))
+        true
     }
 
     // Port of ethr_mutex.c:ethr_rwmutex_runlock.
+    #[inline]
     fn runlock(self: Pin<&Self>) {
         if self.kind == EthrRwMutexType::Normal {
             let act = self.base.flags.fetch_sub(1, Release) - 1;
@@ -1404,8 +1491,14 @@ impl EthrRwMutex {
     }
 
     /// Acquire the exclusive write lock.
-    // Port of ethr_mutex.c:ethr_rwmutex_rwlock.
     pub fn write(self: Pin<&Self>) -> EthrRwMutexWriteGuard<'_> {
+        self.rwlock();
+        EthrRwMutexWriteGuard(self, PhantomData)
+    }
+
+    // Port of ethr_mutex.c:ethr_rwmutex_rwlock.
+    #[inline]
+    fn rwlock(self: Pin<&Self>) {
         let act = if self.kind == EthrRwMutexType::Normal {
             self.base.cmpxchg(W, 0, Acquire)
         } else {
@@ -1419,28 +1512,32 @@ impl EthrRwMutex {
         if act != 0 {
             self.write_lock_wait(act);
         }
-        EthrRwMutexWriteGuard(self, PhantomData)
     }
 
     /// Try to acquire the exclusive write lock.
-    // Port of ethr_mutex.c:ethr_rwmutex_tryrwlock.
     pub fn try_write(self: Pin<&Self>) -> Option<EthrRwMutexWriteGuard<'_>> {
-        let acquired = if self.kind == EthrRwMutexType::Normal {
+        self.try_rwlock()
+            .then(|| EthrRwMutexWriteGuard(self, PhantomData))
+    }
+
+    // Port of ethr_mutex.c:ethr_rwmutex_tryrwlock.
+    fn try_rwlock(self: Pin<&Self>) -> bool {
+        if self.kind == EthrRwMutexType::Normal {
             self.base.cmpxchg(W, 0, Acquire) == 0
         } else {
             let mut act = self.base.flags();
             if act == 0 {
                 act = self.base.cmpxchg(W, 0, Acquire);
                 if act == 0 {
-                    return Some(EthrRwMutexWriteGuard(self, PhantomData));
+                    return true;
                 }
             }
             act == R && self.try_complete_runlock(act, None, false, true, true)
-        };
-        acquired.then(|| EthrRwMutexWriteGuard(self, PhantomData))
+        }
     }
 
     // Port of ethr_mutex.c:ethr_rwmutex_rwunlock.
+    #[inline]
     fn rwunlock(self: Pin<&Self>) {
         let act = self.base.cmpxchg(0, W, Release);
         if act != W {
@@ -1509,6 +1606,7 @@ mod tests {
         static INIT: Once = Once::new();
         INIT.call_once(|| {
             ethr_init(8);
+            crate::typed::start_test_allocators();
             ethr_late_init(3, 8);
         });
     }
@@ -1520,6 +1618,23 @@ mod tests {
             ethr_rwmutex_set_reader_group(group).unwrap();
             ethr_set_main_thread_status(main != 0, main).unwrap();
         }
+    }
+
+    #[test]
+    fn main_status_is_per_thread() {
+        init();
+        thread::spawn(|| {
+            assert!(!erts_thr_get_main_status());
+            register(0, 3);
+            assert!(erts_thr_get_main_status());
+            thread::spawn(|| assert!(!erts_thr_get_main_status()))
+                .join()
+                .unwrap();
+            register(0, 0);
+            assert!(!erts_thr_get_main_status());
+        })
+        .join()
+        .unwrap();
     }
 
     fn new_lock(kind: EthrRwMutexType) -> EthrRwMutex {
@@ -1816,6 +1931,7 @@ mod tests {
         );
 
         ethr_init(8);
+        crate::typed::start_test_allocators();
         ethr_late_init(groups, main_threads);
         let plain = std::pin::pin!(ErtsMtx::new());
         let plain = plain.as_ref();

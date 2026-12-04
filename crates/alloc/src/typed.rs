@@ -83,6 +83,12 @@ impl ErtsAlcType {
     pub const PROC_DICT: Self = Self::named("PROC_DICT");
     /// Short-lived emulator debugging data (`ERTS_ALC_T_DEBUG`).
     pub const DEBUG: Self = Self::named("DEBUG");
+    /// Standard ethread allocations (`ERTS_ALC_T_ETHR_STD`).
+    pub(crate) const ETHR_STD: Self = Self::named("ETHR_STD");
+    /// Short-lived ethread allocations (`ERTS_ALC_T_ETHR_SL`).
+    pub(crate) const ETHR_SL: Self = Self::named("ETHR_SL");
+    /// Long-lived ethread allocations (`ERTS_ALC_T_ETHR_LL`).
+    pub(crate) const ETHR_LL: Self = Self::named("ETHR_LL");
     /// Run queue balance and comparison arrays (`ERTS_ALC_T_RUNQ_BLNS`).
     pub const RUNQ_BLNS: Self = Self::named("RUNQ_BLNS");
     /// Heap fragments (`ERTS_ALC_T_HEAP_FRAG`).
@@ -181,6 +187,8 @@ impl ErtsAlcType {
     pub const DIST_ENTRY: Self = Self::named("DIST_ENTRY");
     /// Connection monitor, link and sequence cleanup (`ERTS_ALC_T_CML_CLEANUP`).
     pub const CML_CLEANUP: Self = Self::named("CML_CLEANUP");
+    /// Suspended monitor/link tree destruction (`ERTS_ALC_T_ML_YIELD_STATE`).
+    pub const ML_YIELD_STATE: Self = Self::named("ML_YIELD_STATE");
     /// Suspended distribution sequence destruction (`ERTS_ALC_T_SEQ_YIELD_STATE`).
     pub const SEQ_YIELD_STATE: Self = Self::named("SEQ_YIELD_STATE");
     /// Saved stack arrays which can outlive the scheduler slice (`ERTS_ALC_T_SAVED_ESTACK`).

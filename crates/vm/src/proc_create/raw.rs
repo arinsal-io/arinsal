@@ -543,7 +543,6 @@ pub(crate) fn initialize_spawned<'a>(
         std::ptr::addr_of_mut!((*process).links).write(links);
         std::ptr::addr_of_mut!((*process).monitors).write(monitors);
         std::ptr::addr_of_mut!((*process).lt_monitors).write(lt_monitors);
-        std::ptr::addr_of_mut!((*process).next).write(None);
         std::ptr::addr_of_mut!((*process).dirty_sys_tasks).write(Default::default());
         std::ptr::addr_of_mut!((*process).parent_external).write(None);
         std::ptr::addr_of_mut!((*process).timer_pause).write(None);
@@ -812,28 +811,16 @@ pub(crate) fn set_proc_state_gc(c_p: *mut Process, collecting: bool) {
     let (state, xstate, runtime) = unsafe {
         (
             &(*c_p).heap.abi.state,
-            (*c_p)
-                .signal_probe
-                .as_ref()
-                .map(|probe| probe.proc_xstate()),
+            &(*c_p).heap.abi.xstate,
             (*c_p).runtime,
         )
     };
     if collecting {
-        let handover = xstate.map(|state| {
-            (
-                state,
-                state.fetch_or(arinsal_sched::pxsflg::GC, Ordering::Relaxed),
-            )
-        });
+        let handover = xstate.fetch_or(arinsal_sched::pxsflg::GC, Ordering::Relaxed);
         state.fetch_or(arinsal_sched::psflg::GC, Ordering::Relaxed);
-        if let Some((xstate, flags)) = handover {
-            crate::code_ix::reject_code_permissions(runtime, xstate, flags);
-        }
+        crate::code_ix::reject_code_permissions(runtime, xstate, handover);
     } else {
-        if let Some(xstate) = xstate {
-            xstate.fetch_and(!arinsal_sched::pxsflg::GC, Ordering::Relaxed);
-        }
+        xstate.fetch_and(!arinsal_sched::pxsflg::GC, Ordering::Relaxed);
         state.fetch_and(!arinsal_sched::psflg::GC, Ordering::Relaxed);
     }
 }
@@ -1297,7 +1284,7 @@ pub(super) fn initial_mfa(
     probe: &arinsal_sched::SignalProbe<process::Message>,
 ) -> arinsal_term::ErtsCodeMfa {
     // SAFETY: the VM accesses the initial call under the real process's MAIN lock.
-    unsafe { probe.initial_mfa::<Process>() }
+    unsafe { probe.initial_mfa() }
 }
 
 /// Retire the entry MFA as exit processing takes ownership of `p->u`.
@@ -1403,13 +1390,14 @@ fn exit_free(
 
     let runtime = process_runtime(c_p);
     let pid = ctx.pid();
-    let resources = proc_flags::resources_to_clean(ctx.exit_flags());
-    if resources & proc_flags::DDLL != 0
-        && let Ok(scheduler) = runtime.scheduler_arc()
-    {
+    if process_flags_word(c_p) & arinsal_term::pflags::F_USING_DDLL != 0 {
+        let scheduler = runtime
+            .scheduler_arc()
+            .expect("process scheduler is running");
         crate::ddll::proc_dead(runtime, &scheduler, ctx);
+        set_process_flag(c_p, arinsal_term::pflags::F_USING_DDLL, false);
     }
-    if resources & proc_flags::REG != 0
+    if ctx.exit_flags().load(Ordering::Acquire) & proc_flags::REG != 0
         && let Ok(scheduler) = runtime.scheduler()
         && let Some(index) = scheduler.registered_atom_index(pid)
     {
@@ -1508,14 +1496,24 @@ unsafe fn continue_exit(
                 return false;
             }
             // erl_process.c:14359 (ERTS_CONTINUE_EXIT_USING_DB).
-            let done = Process::exit_ets(
-                runtime,
-                &(*c_p).psd,
-                ctx.process(),
-                ctx.esdp(),
-                &mut reds,
-                &mut state.free_table,
-            );
+            let done = if (*c_p).heap.has_flag(arinsal_term::pflags::F_USING_DB) {
+                let done = Process::exit_ets(
+                    runtime,
+                    &(*c_p).psd,
+                    ctx.process(),
+                    ctx.esdp(),
+                    &mut reds,
+                    &mut state.free_table,
+                );
+                if done {
+                    (*c_p)
+                        .heap
+                        .set_flag(arinsal_term::pflags::F_USING_DB, false);
+                }
+                done
+            } else {
+                true
+            };
             bump_fcalls(
                 &mut (*c_p).heap.abi.fcalls,
                 (initial - reds).clamp(i32::MIN as isize, i32::MAX as isize) as i32,
@@ -1608,7 +1606,7 @@ unsafe fn continue_exit(
                     runtime,
                     ctx.pid(),
                     state.reason,
-                    Some(&mut || ctx.erts_suspend(&mut *c_p)),
+                    Some(&mut || ctx.erts_suspend()),
                     &mut state.pend_spawn_monitors,
                 ),
                 crate::dist::PendSpawnExit::Wait
@@ -1663,13 +1661,11 @@ pub(crate) fn receive_timeout_schedule_in(c_p: &mut crate::process::CP<'_>, stat
     // probe's state and timer have their own synchronization.
     unsafe {
         if state & arinsal_sched::psflg::EXITING == 0 {
-            let probe = (*process).signal_probe.as_ref().expect("scheduled process");
-            let timer = probe.receive_timer();
-            if timer.timed_out() {
-                let abi = &mut (*process).heap.abi;
-                abi.i = abi.def_arg_reg[0].tagged_word() as *const _;
-                abi.flags = (abi.flags & !F_INSLPQUEUE) | F_TIMO;
-                timer.clear();
+            let abi = &raw mut (*process).heap.abi;
+            if (*abi).timer.load(Ordering::Acquire) == crate::erl_process::PTMR_TIMEDOUT {
+                (*abi).i = (*abi).def_arg_reg[0].tagged_word() as *const _;
+                (*abi).flags = ((*abi).flags & !F_INSLPQUEUE) | F_TIMO;
+                (*abi).timer.store(0, Ordering::Relaxed);
             }
         }
     }
@@ -1702,7 +1698,7 @@ pub extern "C" fn beam_jit_wait_locked(c_p: *mut arinsal_beamasm::ProcessHeader,
         (*process).gc_live = 0;
         (*c_p).arity = 0;
         (*process).native_arity_set = true;
-        if !probe.receive_timer().timed_out() {
+        if probe.receive_timer().load(Ordering::Acquire) != crate::erl_process::PTMR_TIMEDOUT {
             arinsal_sched::erts_wait_clear_active(probe.proc_state());
         }
         probe.release_receive_lock();

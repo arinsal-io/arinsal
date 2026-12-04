@@ -243,6 +243,7 @@ where
 // Port of erts/lib_src/pthread/ethread.c (thr_wrapper), OTP-29.1.1.
 #[inline(never)]
 fn thr_wrapper<F: FnOnce() -> T, T>(stacksize: usize, f: F) -> T {
+    super::ethread::ethr_register_thread();
     let c = 0u8;
     ethr_set_stacklimit__(
         std::hint::black_box(std::ptr::addr_of!(c)) as usize,
@@ -319,6 +320,9 @@ mod tests {
 
     #[test]
     fn created_thread_has_a_limit_inside_its_stack() {
+        super::super::ethread::erts_thr_init();
+        crate::typed::start_test_allocators();
+        super::super::ethread::erts_thr_late_init(0, 1);
         let handle = ethr_thr_create(Some("ethr_test".into()), Some(128), || {
             let limit = erts_get_stacklimit();
             let here = stack_marker();

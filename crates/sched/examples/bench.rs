@@ -21,16 +21,16 @@ enum Mode {
 }
 
 struct Dummy {
-    id: u64,
+    abi: arinsal_term::NativeAbi,
     mode: Mode,
     count: Arc<AtomicUsize>,
     limit: usize,
 }
 
 impl Task for Dummy {
-    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
-    fn common_id_mut(&mut self) -> &mut u64 {
-        &mut self.id
+    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, abi);
+    fn native_abi_mut(&mut self) -> &mut arinsal_term::NativeAbi {
+        &mut self.abi
     }
     type Message = ();
     type SchedulerData = ();
@@ -143,7 +143,7 @@ fn pingpong(workers: usize) {
     assert_eq!(
         sched
             .spawn(Dummy {
-                id: 0,
+                abi: Default::default(),
                 mode: Mode::Forward(b),
                 count: count.clone(),
                 limit
@@ -154,7 +154,7 @@ fn pingpong(workers: usize) {
     assert_eq!(
         sched
             .spawn(Dummy {
-                id: 0,
+                abi: Default::default(),
                 mode: Mode::Forward(a),
                 count: count.clone(),
                 limit
@@ -190,7 +190,7 @@ fn ring(workers: usize) {
         let next = Pid::new((i + 1) % 1_000, 0);
         sched
             .spawn(Dummy {
-                id: 0,
+                abi: Default::default(),
                 mode: Mode::Forward(next),
                 count: count.clone(),
                 limit,
@@ -222,7 +222,7 @@ fn fanin(workers: usize) {
     let sched = start_scheduler(config(workers, 1_001));
     let sink = sched
         .spawn(Dummy {
-            id: 0,
+            abi: Default::default(),
             mode: Mode::Sink,
             count: count.clone(),
             limit: 0,
@@ -233,7 +233,7 @@ fn fanin(workers: usize) {
     for _ in 0..1_000 {
         sched
             .spawn(Dummy {
-                id: 0,
+                abi: Default::default(),
                 mode: Mode::Burst(sink, 2_000),
                 count: count.clone(),
                 limit: 0,
@@ -257,7 +257,7 @@ fn fanout(workers: usize) {
         .map(|_| {
             sched
                 .spawn(Dummy {
-                    id: 0,
+                    abi: Default::default(),
                     mode: Mode::Sink,
                     count: count.clone(),
                     limit: 0,
@@ -269,7 +269,7 @@ fn fanout(workers: usize) {
     let start = Instant::now();
     sched
         .spawn(Dummy {
-            id: 0,
+            abi: Default::default(),
             mode: Mode::Fanout {
                 receivers,
                 remaining: 1_000_000,
@@ -320,7 +320,7 @@ fn idle() {
     for _ in 0..1_000_000 {
         sched
             .spawn(Dummy {
-                id: 0,
+                abi: Default::default(),
                 mode: Mode::Idle(count.clone()),
                 count: count.clone(),
                 limit: 0,
@@ -374,7 +374,6 @@ fn start_scheduler<T: arinsal_sched::Task>(
     config: arinsal_sched::Config,
 ) -> arinsal_sched::Scheduler<T> {
     let dirty_cpu_online = config.dirty_cpu_schedulers.max(1);
-    arinsal_alloc::typed::configure(config.workers, 0).expect("start emulator allocators");
     let scheduler = Scheduler::erts_init_scheduling(config, dirty_cpu_online);
     scheduler.erts_start_schedulers();
     scheduler

@@ -8,12 +8,9 @@ impl Task for Process {
     const COMMON_ID_OFFSET: usize =
         std::mem::offset_of!(Process, heap) + arinsal_term::ProcessHeap::COMMON_ID_OFFSET;
 
-    fn common_id_mut(&mut self) -> &mut u64 {
-        &mut self.heap.abi.self_pid
+    fn native_abi_mut(&mut self) -> &mut arinsal_term::NativeAbi {
+        &mut self.heap.abi
     }
-
-    const STATE_IN_PREFIX: bool = true;
-    const STATE_WORD_OFFSET: usize = arinsal_term::ProcessHeap::STATE_OFFSET;
 
     fn set_signal_probe(&mut self, probe: arinsal_sched::SignalProbe<crate::process::Message>) {
         // erl_create_process: an inherited leader is already installed in the new heap.
@@ -26,13 +23,6 @@ impl Task for Process {
     // Port of erts/emulator/beam/erl_process.h (`erts_atomic_t psd`), OTP-29.1.1.
     const PSD_OFFSET: Option<usize> = Some(std::mem::offset_of!(Process, psd));
 
-    fn suspend_internal(&mut self) {
-        crate::suspend::suspend_self(self);
-    }
-
-    fn resume_internal_suspend(&mut self) -> bool {
-        crate::suspend::resume_self(self)
-    }
     // Port of erts/emulator/beam/erl_process.c (schedule: process scheduling statistics), OTP-29.1.1.
 
     fn scheduler_data(&self) -> Option<&arinsal_sched::ProcSchedData<Self>> {

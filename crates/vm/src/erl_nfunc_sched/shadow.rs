@@ -11,11 +11,12 @@ use crate::Process;
 use crate::process::{CP, SchedulerData};
 
 use arinsal_term::ERTS_STC_FLG_SHADOW_PROC;
+use std::sync::atomic::Ordering;
 
 /// `p->next` of a dirty shadow process `p` (`p->static_flags & ERTS_STC_FLG_SHADOW_PROC`), or
 /// `None` for a real process.
 pub(crate) fn shadow_next(p: &Process) -> Option<crate::raw::dirty_shadow::ProcessLink> {
-    p.next
+    crate::raw::dirty_shadow::ProcessLink::from_shadow(p)
 }
 
 /// A dirty scheduler's `dirty_shadow_process`.
@@ -28,6 +29,9 @@ pub(crate) fn erts_init_dirty_shadow_proc(
 ) -> Box<Process> {
     let mut sproc = Box::new(Process::new(runtime));
     sproc.heap = ProcessHeap::empty_dirty_shadow();
+    *sproc.heap.abi.state.get_mut() = arinsal_sched::psflg::ACTIVE
+        | arinsal_sched::psflg::DIRTY_RUNNING
+        | arinsal_sched::psflg::PROXY;
     sproc
 }
 
@@ -45,7 +49,11 @@ pub(crate) fn erts_make_dirty_shadow_proc(esdp: &SchedulerData, c_p: &CP<'_>) ->
         .take()
         .expect("a dirty scheduler has its dirty shadow process");
     debug_assert!(is_dirty_shadow_proc(&sproc));
-    sproc.next = Some(crate::raw::dirty_shadow::ProcessLink::from_cp(c_p));
+    sproc
+        .heap
+        .abi
+        .next
+        .store(c_p.as_ptr().cast(), Ordering::Relaxed);
     crate::raw::dirty_shadow::erts_cache_dirty_shadow_proc(&mut sproc, c_p);
     sproc
 }
@@ -66,6 +74,5 @@ pub(crate) fn erts_flush_dirty_shadow_proc(
         debug_assert_eq!(sproc.heap.abi.self_pid, process_heap.abi.self_pid);
         process_heap.flush_dirty_shadow(&mut sproc.heap);
     });
-    sproc.heap = ProcessHeap::empty_dirty_shadow();
     esdp.dirty_shadow_process.set(Some(sproc));
 }

@@ -45,6 +45,9 @@ impl Process {
         let Some(origin) = target.down_origin() else {
             return 0;
         };
+        if origin.kind() == crate::monitor_link::node_type::MONITOR_NODE {
+            return self.handle_nodedown(next, target, traced);
+        }
         let reason = target.view().other();
         let sender = match origin.kind() {
             crate::monitor_link::node_type::MONITOR_DIST_PROC
@@ -72,6 +75,51 @@ impl Process {
         }
         crate::proc_create::ProcessMonitor::release_both(origin, target);
         cost
+    }
+
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_nodedown and
+    // convert_to_nodedown_messages), OTP-29.1.1.
+    fn handle_nodedown(
+        &mut self,
+        next: SaveField,
+        target: crate::proc_create::ProcessMonitor,
+        traced: bool,
+    ) -> i32 {
+        let (origin, cost) = self.monitors.remove_node_monitor_down(&target);
+        let view = origin.view();
+        let count = view.node_monitor_count();
+        let node = Term::atom(Atom(view.dist().nodename));
+        let nodedown = Term::atom(arinsal_term::atoms::NODEDOWN);
+        let from = Term::atom(arinsal_term::atoms::SYSTEM);
+        let state = self.heap.abi.state.load(Ordering::Relaxed);
+        let mut messages = arinsal_sched::SignalQueue::new_unbound();
+        messages.init();
+        for _ in 0..count {
+            let message = if super::message::erts_try_alloc_message_on_heap(self, state, 3) {
+                let mut message = arinsal_sched::erts_alloc_message(0);
+                crate::trace_bp::adjust_memory_break(&mut self.psd, -3);
+                let mut heap = arinsal_term::HeapReservation::new(&mut self.heap, 3);
+                message.message_words_mut().term =
+                    TermBuilder::new(&mut heap).tuple2(nodedown, node);
+                message.set_from(from);
+                message
+            } else {
+                Message::alloc_message_fragment(
+                    from,
+                    3,
+                    state & arinsal_sched::psflg::OFF_HEAP_MSGQ != 0,
+                    |heap| TermBuilder::new(heap).tuple2(nodedown, node),
+                )
+            };
+            messages.prepend_message_node(message);
+        }
+        if count != 0 {
+            self.sig_cont_mut()
+                .insert_converted_messages(next, &mut messages, traced);
+            Self::erts_proc_notify_new_message(&self.heap.abi.state);
+        }
+        crate::proc_create::ProcessMonitor::release_both(origin, target);
+        cost + 1 + count as i32
     }
 
     /// Insert the target half a monitor signal carries (erl_proc_sig_queue.c

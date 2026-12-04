@@ -155,7 +155,9 @@ impl Runtime {
             return;
         }
         let probe = process.signal_probe().expect("a live suspended process");
-        if let Some(time_left_ms) = probe.receive_timer().time_left_for_proc_timer::<Process>() {
+        if let Some(time_left_ms) =
+            crate::erl_process::timer::time_left_for_proc_timer::<Process>(probe.receive_timer())
+        {
             process.cancel_receive_timer();
             process.timer_pause = Some(TimerPause {
                 count: 1,

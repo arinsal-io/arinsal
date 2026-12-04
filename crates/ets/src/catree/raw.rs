@@ -1,18 +1,103 @@
 //! Atomic CA-tree node links and thread-progress reclamation.
 //! Port of erts/emulator/beam/erl_db_catree.c, OTP-29.1.1.
 
-use super::{BaseNode, RouteKey, RouteNode, TreeDbTerm};
+use super::{AvlLink, BaseNode, RouteKey, RouteNode, TreeDbTerm};
+use crate::MEM_COUNTER_ID;
+use crate::flxctr::FlxCtr;
+use arinsal_alloc::ethread::{
+    ErtsMtx, ErtsRwMtx, EthrMutexGuard, EthrRwMutexReadGuard, EthrRwMutexWriteGuard,
+};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_drv::misc_aux_work::erts_schedule_thr_prgr_later_cleanup_op_from_thread;
 use arinsal_term::Term;
 use arinsal_term::raw::BlockHeap;
 use arinsal_thr_progress::{ErtsThrPrgrLaterOp, UnmanagedDelay};
 use std::mem::MaybeUninit;
+use std::pin::Pin;
 use std::ptr::NonNull;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 const _: () = assert!(align_of::<RouteNode>() <= align_of::<u64>());
+
+impl BaseNode {
+    fn rwlock(&self) -> Pin<&ErtsRwMtx> {
+        // SAFETY: a published base node remains at its DB_TABLE allocation until reclamation.
+        unsafe { Pin::new_unchecked(&self.lock) }
+    }
+
+    pub(super) fn try_read_root(&self) -> Option<BaseReadGuard<'_>> {
+        Some(BaseReadGuard {
+            base: self,
+            _lock: self.rwlock().try_read()?,
+        })
+    }
+
+    pub(super) fn read_root(&self) -> BaseReadGuard<'_> {
+        BaseReadGuard {
+            base: self,
+            _lock: self.rwlock().read(),
+        }
+    }
+
+    pub(super) fn try_write_root(&self) -> Option<BaseWriteGuard<'_>> {
+        Some(BaseWriteGuard {
+            base: self,
+            _lock: self.rwlock().try_write()?,
+        })
+    }
+
+    pub(super) fn write_root(&self) -> BaseWriteGuard<'_> {
+        BaseWriteGuard {
+            base: self,
+            _lock: self.rwlock().write(),
+        }
+    }
+}
+
+// SAFETY: the base lock guards the root, and all other mutable fields are atomic.
+unsafe impl Sync for BaseNode {}
+
+pub(super) struct BaseReadGuard<'a> {
+    base: &'a BaseNode,
+    _lock: EthrRwMutexReadGuard<'a>,
+}
+
+impl std::ops::Deref for BaseReadGuard<'_> {
+    type Target = AvlLink;
+
+    fn deref(&self) -> &AvlLink {
+        // SAFETY: the read lock keeps the root shared until the guard drops.
+        unsafe { &*self.base.root.get() }
+    }
+}
+
+pub(crate) struct BaseWriteGuard<'a> {
+    base: &'a BaseNode,
+    _lock: EthrRwMutexWriteGuard<'a>,
+}
+
+impl std::ops::Deref for BaseWriteGuard<'_> {
+    type Target = AvlLink;
+
+    fn deref(&self) -> &AvlLink {
+        // SAFETY: the write lock excludes all other root accesses.
+        unsafe { &*self.base.root.get() }
+    }
+}
+
+impl std::ops::DerefMut for BaseWriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut AvlLink {
+        // SAFETY: the write lock and mutable guard borrow give exclusive root access.
+        unsafe { &mut *self.base.root.get() }
+    }
+}
+
+impl RouteNode {
+    pub(super) fn lock_route(&self) -> EthrMutexGuard<'_> {
+        // SAFETY: a published route node's allocation remains pinned through reclamation.
+        unsafe { Pin::new_unchecked(&self.lock) }.lock()
+    }
+}
 
 impl Drop for RouteKey {
     // Port of erl_db_catree.c (destroy_route_key), OTP-29.1.1.
@@ -31,15 +116,37 @@ pub(super) enum NodeRef<'a> {
 }
 
 impl Link {
-    pub(super) fn base(base: BaseNode) -> Self {
-        Self(AtomicPtr::new(allocate(base)))
+    // Port of erl_db_catree.c (create_base_node), OTP-29.1.1.
+    pub(super) fn base(
+        root: AvlLink,
+        frequent_read: bool,
+        force_split: bool,
+        counters: &FlxCtr,
+    ) -> Self {
+        const { assert!(align_of::<BaseNode>() <= align_of::<u64>()) };
+        let ptr = alloc_db_table(size_of::<BaseNode>())
+            .cast::<BaseNode>()
+            .as_ptr();
+        counters.add(MEM_COUNTER_ID, words(size_of::<BaseNode>()));
+        let base = BaseNode::new(root, frequent_read, force_split);
+        counters.add(MEM_COUNTER_ID, words(base.lock.reader_array_size()));
+        // SAFETY: this new allocation is writable, properly aligned, and unpublished.
+        unsafe { ptr.write(base) };
+        ptr.expose_provenance();
+        Self(AtomicPtr::new(ptr.cast()))
     }
 
     // Port of erl_db_catree.c (copy_route_key / create_route_node), OTP-29.1.1.
-    pub(super) fn route(left: Self, right: Self, key: Term, size: usize) -> Self {
-        let ptr = alloc_db_table(route_size(size))
-            .cast::<RouteNode>()
-            .as_ptr();
+    pub(super) fn route(
+        left: Self,
+        right: Self,
+        key: Term,
+        size: usize,
+        counters: &FlxCtr,
+    ) -> Self {
+        let bytes = route_size(size);
+        let ptr = alloc_db_table(bytes).cast::<RouteNode>().as_ptr();
+        counters.add(MEM_COUNTER_ID, words(bytes));
         // SAFETY: the fresh allocation includes `size` following words used only by this copy.
         let words =
             unsafe { std::slice::from_raw_parts_mut(ptr.add(1).cast::<MaybeUninit<u64>>(), size) };
@@ -49,7 +156,8 @@ impl Link {
         let route = RouteNode {
             is_base_node: false,
             free_item: ErtsThrPrgrLaterOp::new(),
-            lock: Mutex::new(true),
+            lock: ErtsMtx::new(),
+            is_valid: std::sync::atomic::AtomicBool::new(true),
             left,
             right,
             key: RouteKey {
@@ -93,14 +201,13 @@ impl Link {
     pub(super) fn free_table_continue(
         &mut self,
         reds: &mut isize,
-        base_words: isize,
-        counters: &crate::flxctr::FlxCtr,
+        counters: &FlxCtr,
         deleted: &mut usize,
     ) {
         let ptr = self.0.get_mut();
         // SAFETY: the exclusive table borrow owns the linked subtree, and previously retired
         // nodes are outside it. Each collapsed route is replaced before its allocation is freed.
-        unsafe { free_subtree(ptr, reds, base_words, counters, deleted) };
+        unsafe { free_subtree(ptr, reds, counters, deleted) };
     }
 }
 
@@ -120,22 +227,19 @@ impl NodeRef<'_> {
     }
 
     // Port of erl_db.h (erts_schedule_db_free) and erl_db_catree.c (split_catree / join_catree).
-    pub(super) fn retire(self) {
+    pub(super) fn retire(self, counters: &FlxCtr) {
         let address = self.ptr().cast();
-        match self {
-            Self::Base(base) => erts_schedule_thr_prgr_later_cleanup_op_from_thread(
-                free_base,
-                address,
-                base.free_item.as_list_node(),
-                size_of::<BaseNode>(),
-            ),
-            Self::Route(route) => erts_schedule_thr_prgr_later_cleanup_op_from_thread(
-                free_route,
-                address,
-                route.free_item.as_list_node(),
-                route_size(route.key.size),
-            ),
-        }
+        let (free, op, bytes): (fn(*mut ()), _, _) = match self {
+            Self::Base(base) => (free_base, &base.free_item, base.allocated_bytes()),
+            Self::Route(route) => (free_route, &route.free_item, route_size(route.key.size)),
+        };
+        counters.add(MEM_COUNTER_ID, -words(bytes));
+        erts_schedule_thr_prgr_later_cleanup_op_from_thread(
+            free,
+            address,
+            op.as_list_node(),
+            bytes,
+        );
     }
 }
 
@@ -143,19 +247,13 @@ fn route_size(words: usize) -> usize {
     size_of::<RouteNode>() + size_of::<u64>() * words
 }
 
+fn words(bytes: usize) -> isize {
+    (bytes / size_of::<usize>()) as isize
+}
+
 fn alloc_db_table(bytes: usize) -> NonNull<u8> {
     erts_alloc_fnf(ErtsAlcType::DB_TABLE, bytes)
         .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::DB_TABLE, bytes))
-}
-
-// Port of erl_db_catree.c (create_base_node), OTP-29.1.1.
-fn allocate<T>(value: T) -> *mut bool {
-    const { assert!(align_of::<T>() <= align_of::<u64>()) };
-    let ptr = alloc_db_table(size_of::<T>()).cast::<T>().as_ptr();
-    // SAFETY: the new DB_TABLE allocation is suitably aligned and large enough for T.
-    unsafe { ptr.write(value) };
-    ptr.expose_provenance();
-    ptr.cast()
 }
 
 fn free_base(data: *mut ()) {
@@ -180,25 +278,26 @@ unsafe fn release<T>(ptr: *mut T) {
 unsafe fn free_subtree(
     link: &mut *mut bool,
     reds: &mut isize,
-    base_words: isize,
-    counters: &crate::flxctr::FlxCtr,
+    counters: &FlxCtr,
     deleted: &mut usize,
 ) {
-    use crate::{MEM_COUNTER_ID, NITEMS_COUNTER_ID};
+    use crate::NITEMS_COUNTER_ID;
     if link.is_null() {
         return;
     }
     // SAFETY: the exclusive table owner owns each still-linked node and its descendants.
     unsafe {
         let mut free_objects = |base: *mut bool, reds: &mut isize| {
-            (*base.cast::<BaseNode>())
-                .root
-                .get_mut()
-                .free_base_continue(reds, |object: TreeDbTerm| {
+            free_base_objects(
+                (*base.cast::<BaseNode>()).root.get_mut(),
+                true,
+                reds,
+                &mut |object| {
                     counters.add(NITEMS_COUNTER_ID, -1);
                     counters.add(MEM_COUNTER_ID, -(object.db_size_words() as isize));
                     *deleted += 1;
-                });
+                },
+            );
         };
 
         if **link {
@@ -237,10 +336,11 @@ unsafe fn free_subtree(
                 }
 
                 *node = *left;
-                let words = super::CATree::route_memory_words((*route).key.size);
-                release((*right).cast::<BaseNode>());
+                let right_base = (*right).cast::<BaseNode>();
+                let released = (*right_base).allocated_bytes() + route_size((*route).key.size);
+                release(right_base);
                 release(route);
-                counters.add(MEM_COUNTER_ID, -words - base_words);
+                counters.add(MEM_COUNTER_ID, -words(released));
                 if depth == 0 {
                     break;
                 }
@@ -253,8 +353,30 @@ unsafe fn free_subtree(
                 node = routes[depth];
             }
         }
-        release(link.cast::<BaseNode>());
+        let base = (*link).cast::<BaseNode>();
+        counters.add(MEM_COUNTER_ID, -words((*base).allocated_bytes()));
+        release(base);
         *link = std::ptr::null_mut();
-        counters.add(MEM_COUNTER_ID, -base_words);
+    }
+}
+
+// Port of erl_db_catree.c (do_delete_base_node_cont), OTP-29.1.1.
+fn free_base_objects(
+    link: &mut AvlLink,
+    root: bool,
+    reds: &mut isize,
+    free: &mut impl FnMut(TreeDbTerm),
+) {
+    if let Some(node) = link.as_mut() {
+        free_base_objects(&mut node.prefix.left, false, reds, free);
+        if *reds < 0 {
+            return;
+        }
+        free_base_objects(&mut node.prefix.right, false, reds, free);
+        if *reds < 0 {
+            return;
+        }
+        free(link.take().expect("visited a linked CA-tree object"));
+        *reds -= isize::from(!root);
     }
 }

@@ -58,7 +58,7 @@ impl<T: crate::Task> crate::RunCtx<'_, T> {
     // set_proc_timer_common, create_tw_timer, create_hl_timer), OTP-29.1.1.
     pub fn erts_set_proc_timer_term(&self, position: TimeoutPos) {
         let timer = self.proc.receive_timer();
-        if timer.word.load(Ordering::Relaxed) != 0 {
+        if timer.load(Ordering::Relaxed) != 0 {
             return;
         }
         let service = self
@@ -66,27 +66,27 @@ impl<T: crate::Task> crate::RunCtx<'_, T> {
             .timer_service()
             .expect("a receive timer has a normal scheduler");
         let tmr = service.insert_proc(self.esdp, position, self.proc);
-        timer.word.store(tmr, Ordering::Release);
+        timer.store(tmr, Ordering::Release);
     }
 }
 
-impl crate::ReceiveTimer {
-    /// Read the time left on the process's started timer while holding MAIN on a scheduler.
-    // Port of erts/emulator/beam/erl_hl_timer.c:984 (time_left_for_timer_in_msec) and
-    // :1029 (create_paused_proc_timer), OTP-29.1.1.
-    pub fn time_left_for_proc_timer<T: crate::Task>(&self) -> Option<u64> {
-        crate::erts_get_scheduler_data::<T, _>(|esdp| {
-            let word = self.word.load(Ordering::Acquire);
-            if !super::is_wheel_timer(word) {
-                return None;
-            }
-            // Thread progress keeps the allocation live even if the timer fires
-            // on its owner's scheduler before CANCEL_TIMER takes the handle.
-            let deadline = TimerPtr::<T>::from_word(word).read_timeout();
-            Some(deadline.saturating_sub(esdp.run_queue.time_left_now_ms(esdp)))
-        })
-        .expect("the receiver pauses its timer on a scheduler thread")
-    }
+/// Read the time left on the process's started timer while holding MAIN on a scheduler.
+// Port of erts/emulator/beam/erl_hl_timer.c:984 (time_left_for_timer_in_msec) and
+// :1029 (create_paused_proc_timer), OTP-29.1.1.
+pub(crate) fn time_left_for_proc_timer<T: crate::Task>(
+    timer: &std::sync::atomic::AtomicU64,
+) -> Option<u64> {
+    crate::erts_get_scheduler_data::<T, _>(|esdp| {
+        let word = timer.load(Ordering::Acquire);
+        if !super::is_wheel_timer(word) {
+            return None;
+        }
+        // Thread progress keeps the allocation live even if the timer fires
+        // on its owner's scheduler before CANCEL_TIMER takes the handle.
+        let deadline = TimerPtr::<T>::from_word(word).read_timeout();
+        Some(deadline.saturating_sub(esdp.run_queue.time_left_now_ms(esdp)))
+    })
+    .expect("the receiver pauses its timer on a scheduler thread")
 }
 
 /// The `time_rbt_*` instance of `erl_rbtree.h`, with every node embedded in its timer.
@@ -945,8 +945,7 @@ fn proc_timeout_common<T: crate::Task>(
     index
         .with_receiver_proc(|process| {
             if process
-                .rtimer
-                .word
+                .receive_timer()
                 .compare_exchange(
                     index.to_word(),
                     super::PTMR_TIMEDOUT,
@@ -958,7 +957,7 @@ fn proc_timeout_common<T: crate::Task>(
                 return false;
             }
             process.shared.input.take_receive_lock();
-            let state = process.shared.input.state().load(Ordering::Acquire);
+            let state = process.proc_state().load(Ordering::Acquire);
             process.shared.input.release_receive_lock();
             if state & (crate::psflg::ACTIVE | crate::psflg::EXITING) == 0 {
                 esdp.run_queue.schedule_process(process, Some(state), 0);
@@ -1265,16 +1264,17 @@ mod tests {
         )
     }
 
+    #[derive(Default)]
     struct TestTask {
-        id: u64,
+        abi: arinsal_term::NativeAbi,
     }
 
     impl crate::Task for TestTask {
         type Message = ();
         type SchedulerData = ();
-        const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
-        fn common_id_mut(&mut self) -> &mut u64 {
-            &mut self.id
+        const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, abi);
+        fn native_abi_mut(&mut self) -> &mut arinsal_term::NativeAbi {
+            &mut self.abi
         }
         fn run(
             _: &mut crate::CP<'_, Self>,
@@ -1418,7 +1418,7 @@ mod tests {
         }
 
         fn insert_receive_timer(&self, deadline: u64, active: bool) -> u64 {
-            let pid = self.scheduler.spawn(TestTask { id: 0 }).unwrap();
+            let pid = self.scheduler.spawn(TestTask::default()).unwrap();
             let process = self.scheduler.inner.table.lookup(pid).unwrap();
             let position = TimeoutPos {
                 pos: deadline,
@@ -1429,14 +1429,13 @@ mod tests {
                 self.service()
                     .insert_proc(self.esdp, position, crate::ProcPtr::of(&process));
             if active {
-                process.rtimer.word.store(timer, Ordering::Relaxed);
+                process.receive_timer().store(timer, Ordering::Relaxed);
             }
             timer
         }
     }
 
     fn test_scheduler(workers: usize) -> crate::Scheduler<TestTask> {
-        arinsal_alloc::typed::configure(workers, 0).expect("start emulator allocators");
         crate::Scheduler::erts_init_scheduling(
             crate::Config {
                 workers,
@@ -1648,7 +1647,7 @@ mod tests {
     #[test]
     fn bif_timer_queues_its_existing_buffer_on_a_message_reference() {
         let wheel = test_wheel(0);
-        let pid = wheel.scheduler.spawn(TestTask { id: 0 }).unwrap();
+        let pid = wheel.scheduler.spawn(TestTask::default()).unwrap();
         let process = wheel.scheduler.inner.table.lookup(pid).unwrap();
         let mut heap = arinsal_term::VecHeap::new();
         let message = Term::local_ref(&mut heap, ordinary_ref_words(refn(2)));
@@ -1673,7 +1672,11 @@ mod tests {
         drop(heap);
 
         wheel.bump_timers(10);
-        let node = process.input.fetch_first().0.expect("timer message");
+        let node = process
+            .input
+            .fetch_first(process.proc_state())
+            .0
+            .expect("timer message");
         similar_asserts::assert_eq!(node.from(), Term::atom(atoms::CLOCK_SERVICE));
         assert!(node.fragment_words().is_none());
         let words = node.message_words();
@@ -1739,7 +1742,7 @@ mod tests {
         let process = timer.with_receiver_proc(Clone::clone).unwrap();
         wheel.bump_timers(10);
         similar_asserts::assert_eq!(
-            process.rtimer.word.load(Ordering::Relaxed),
+            process.receive_timer().load(Ordering::Relaxed),
             crate::erl_process::PTMR_TIMEDOUT
         );
         similar_asserts::assert_eq!(thread_progress(), 1);
