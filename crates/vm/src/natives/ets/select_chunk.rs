@@ -9,8 +9,8 @@
 
 use super::badarg;
 use crate::VmError;
-use arinsal_ets::match_spec::MatchProgram;
-use arinsal_ets::{IterSafety, SavedKey};
+use crate::db::match_spec::MatchProgram;
+use crate::db::{IterSafety, SavedKey};
 use arinsal_term::raw::{Cons, Tuple};
 use arinsal_term::{HeapAlloc, Term, TermBuilder, copy_term};
 

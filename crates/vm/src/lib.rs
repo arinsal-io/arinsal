@@ -21,6 +21,10 @@ use crate::drv::check_io;
 mod check_io_tests;
 mod child_setup;
 mod code_ix;
+/// ETS tables and match specifications.
+// Port of erts/emulator/beam/erl_db.c, erl_db_hash.c, erl_db_tree.c, erl_db_catree.c,
+// erl_db_util.c and erl_flxctr.c, OTP-29.1.1.
+pub mod db;
 mod ddll;
 mod debug_env;
 #[cfg(feature = "difftest")]

@@ -190,7 +190,7 @@ impl<T: Task> Process<T> {
     pub(crate) fn publish_trace_flags(&self) {
         // SAFETY: the tracee's MAIN and minor locks keep all refs stable for this read.
         let flags = unsafe {
-            self.tracee.read(|refs| {
+            self.tracee().read(|refs| {
                 refs.iter()
                     .fold(0, |all, reference| all | reference.flags() as u32)
             })
@@ -224,7 +224,7 @@ impl<T: Task> Process<T> {
         assert!(self.cell.is_owned());
         // SAFETY: MAIN excludes all structural writers while the callback runs.
         let mut next = unsafe {
-            self.tracee
+            self.tracee()
                 .read(|refs: &ErtsTracerRefs<T::Message>| refs.first_ref)
         };
         while let Some(pointer) = next {
@@ -286,6 +286,7 @@ impl<M: SignalMessage> Drop for ErlTraceMessageQueue<M> {
 }
 
 /// `Process.trace_msg_q`, a linked list of FIFO message chains, one per receiver.
+#[repr(transparent)]
 pub(crate) struct TraceMessageQueues<M: SignalMessage> {
     first: Option<NonNull<ErlTraceMessageQueue<M>>>,
 }

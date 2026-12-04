@@ -474,7 +474,7 @@ fn open_type(
     // SAFETY: callers checked the load environment pointer.
     let loading = deref(e)
         .module_nif()
-        .is_some_and(|lib| crate::raw::options(lib).loading);
+        .is_some_and(|lib| crate::raw::option_flags(lib) & crate::ERTS_MOD_NIF_FLG_LOADING != 0);
     // Port of erts/emulator/beam/erl_nif.c:2712-2713: `name_am = enif_make_atom(env, name_str)`
     // only while the NIF is loading.
     if loading {
@@ -496,7 +496,7 @@ fn open_type_op(
     let Some(owner) = env.module_nif() else {
         return (flags, ptr::null_mut());
     };
-    if !crate::raw::options(owner).loading {
+    if crate::raw::option_flags(owner) & crate::ERTS_MOD_NIF_FLG_LOADING == 0 {
         return (flags, ptr::null_mut());
     }
     let library = owner.library.lock().unwrap().clone();

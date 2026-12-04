@@ -2,53 +2,27 @@
 //!
 //! Drivers treat the words returned by `driver_mk_atom`, `driver_mk_port`,
 //! `driver_connected` and `driver_caller` as opaque and hand them back in a
-//! specification. Here an atom is `index << 6 | 0xb` into a table of this crate,
-//! a pid is `data << 4 | 3` and a port `id << 4 | 7`. The VM builds the term of a
-//! specification (io.c driver_deliver_term) with the argument readers here.
-
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+//! specification. These are native immediate terms. The VM builds the term of a
+//! specification with the argument readers here.
+// Port of erts/emulator/beam/io.c (driver_deliver_term, driver_mk_atom), OTP-29.1.1.
 
 use crate::drv::binary::{self, ErlDrvBinary};
 use crate::drv::mem;
+use arinsal_term::{AtomEncoding, Term, global_atoms};
 
 /// `NIL` as an `ErlDrvTermData` (`driver_term_nil`).
 pub(crate) const NIL: usize = 0x3b;
-const ATOM_TAG: usize = 0x0b;
-
-struct Atoms {
-    names: Vec<String>,
-    index: HashMap<String, usize>,
-}
-
-fn atoms() -> &'static Mutex<Atoms> {
-    static ATOMS: OnceLock<Mutex<Atoms>> = OnceLock::new();
-    ATOMS.get_or_init(|| {
-        Mutex::new(Atoms {
-            names: Vec::new(),
-            index: HashMap::new(),
-        })
-    })
-}
-
 /// `driver_mk_atom`: Latin-1 text to an atom word (io.c erts_atom_put).
 pub(crate) fn mk_atom(text: &[u8]) -> usize {
-    let name: String = text.iter().map(|&b| char::from(b)).collect();
-    let mut atoms = atoms().lock().unwrap();
-    let next = atoms.names.len();
-    let index = *atoms.index.entry(name.clone()).or_insert(next);
-    if index == next {
-        atoms.names.push(name);
-    }
-    index << 6 | ATOM_TAG
+    let atom = global_atoms()
+        .put(text, AtomEncoding::Latin1, true)
+        .expect("driver_mk_atom");
+    Term::atom(atom).tagged_word() as usize
 }
 
-/// Name of a `driver_mk_atom` word, `None` for any other word (`is_not_atom`).
-pub fn atom_name(word: usize) -> Option<String> {
-    if word & 0x3f != ATOM_TAG {
-        return None;
-    }
-    atoms().lock().unwrap().names.get(word >> 6).cloned()
+/// Atom term from its driver ABI word (`is_not_atom`).
+pub(crate) fn atom(word: usize) -> Option<Term> {
+    Term::from_immed_word(word as u64).filter(|term| term.as_atom().is_some())
 }
 
 /// Pid word of the process-table `data`.
@@ -104,15 +78,20 @@ pub fn arg_binary_part<'a>(word: usize, offset: usize, size: usize) -> crate::dr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use similar_asserts::assert_eq;
 
     #[test]
     fn identifiers_round_trip() {
+        crate::boot::test_runtime();
         let pid = mk_pid((7 << 28) | 5);
         assert_eq!(pid_data(pid), Some((7 << 28) | 5));
         assert_eq!(port_id(pid), None);
         let port = arinsal_term::Term::port(9).unwrap();
         assert_eq!(port_id(port.tagged_word() as usize), Some(port));
-        assert_eq!(atom_name(mk_atom(b"ok")).as_deref(), Some("ok"));
-        assert_eq!(atom_name(mk_pid(1)), None);
+        assert_eq!(
+            atom(mk_atom(b"ok")),
+            Some(Term::atom(arinsal_term::atoms::OK))
+        );
+        assert_eq!(atom(mk_pid(1)), None);
     }
 }

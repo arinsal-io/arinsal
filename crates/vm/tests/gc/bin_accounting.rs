@@ -135,7 +135,10 @@ value() -> {literal, <<16#5a:1600000>>}.
     };
     similar_asserts::assert_eq!(
         increased(&reference_before, &reference_after),
-        increased(&before.term, &after.term)
+        increased(&before.term, &after.term),
+        "erl {reference_before:?} -> {reference_after:?}, arinsal {:?} -> {:?}",
+        before.term,
+        after.term
     );
 }
 

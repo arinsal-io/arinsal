@@ -198,26 +198,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arinsal_ets"
-version = "0.0.1"
-dependencies = [
- "arinsal_alloc",
- "arinsal_arith",
- "arinsal_difftest",
- "arinsal_drv",
- "arinsal_erts_process",
- "arinsal_etf",
- "arinsal_external",
- "arinsal_maps",
- "arinsal_term",
- "arinsal_thr_progress",
- "arinsal_vm",
- "parking_lot",
- "similar-asserts",
- "smallvec",
-]
-
-[[package]]
 name = "arinsal_external"
 version = "0.0.1"
 dependencies = [
@@ -483,7 +463,6 @@ dependencies = [
  "arinsal_drv",
  "arinsal_erts_process",
  "arinsal_etf",
- "arinsal_ets",
  "arinsal_external",
  "arinsal_float",
  "arinsal_loader",

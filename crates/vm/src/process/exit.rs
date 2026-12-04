@@ -19,32 +19,16 @@ impl Process {
     /// process has that resource.
     fn exit_stage1(&mut self, reason: Term) {
         let c_p = raw::bif_process_fields(std::ptr::from_mut(self).cast());
-        let resources = proc_flags::resources_to_clean(c_p.exit_flags());
         let xstate = &self.heap.abi.xstate;
         crate::code_ix::reject_code_permissions(
             self.runtime,
             xstate,
             xstate.load(Ordering::Relaxed),
         );
+        // erl_process.c:14200 (erts_trace_check_exiting) matches the system-monitor receiver.
+        crate::natives::erts_debug::monitor_process_exited(self, c_p.pid());
         // erl_process.c:14221: the exit trace is emitted only when F_TRACE_PROCS is set.
         crate::trace::trace_proc(c_p, "exit", &[reason]);
-        // Port of erts/emulator/beam/erl_process.c:14421-14464, OTP-29.1.1: releasing the
-        // registered name is traced after the exit event, and only when p->reg != NULL.
-        // The name lives on the process (`p->common.u.alive.reg`), so exit does not scan
-        // the table. The table entry itself is released in `exit_free`.
-        if resources & proc_flags::REG != 0
-            && let Some(index) = self
-                .runtime
-                .scheduler()
-                .ok()
-                .and_then(|scheduler| scheduler.registered_atom_index(c_p.pid()))
-        {
-            crate::trace::trace_proc(c_p, "unregister", &[Term::atom(Atom(index))]);
-        }
-        // erl_process.c:14200 (erts_trace_check_exiting) matches the system-monitor receiver.
-        if resources & proc_flags::SYS_MON != 0 {
-            crate::natives::erts_debug::monitor_process_exited(self, c_p.pid());
-        }
         // Port of erts/emulator/beam/erl_process.c:14318-14353
         // (ERTS_CONTINUE_EXIT_BLCKD_MSHED / ERTS_CONTINUE_EXIT_BLCKD_NMSHED), OTP-29.1.1.
         crate::natives::sys::release_multi_scheduling_blocks(self);
@@ -62,7 +46,7 @@ impl Process {
         c_p: &crate::erl_process::Process<crate::Process>,
         esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
         reds: &mut isize,
-        interrupted: &mut Option<arinsal_ets::OwnedTable>,
+        interrupted: &mut Option<crate::db::OwnedTable>,
     ) -> bool {
         // erl_process.c:14362: erts_db_process_exiting runs only when F_USING_DB is set.
         let me = c_p.pid();
@@ -99,7 +83,7 @@ impl Process {
                 continue;
             };
             table.mark_deleted();
-            let mut table = arinsal_ets::Db::remove_named_tab(shared, table);
+            let mut table = crate::db::Db::remove_named_tab(shared, table);
             table.free_heir_data();
             *reds -= crate::natives::ets::free_table_fixations(psd, esdp, me, &mut table) as isize;
             crate::natives::erl_db::tid_clear(esdp, shared);

@@ -55,7 +55,7 @@ pub(crate) fn shadow_process_link(proc: *mut Process) -> Option<ProcessLink> {
     unsafe { ProcessLink::from_shadow(&*proc) }
 }
 
-/// Bind the prepared dirty environment to the scheduler's shadow heap.
+/// Bind the prepared dirty environment to the scheduler's shadow Process.
 // Port of erts/emulator/beam/erl_nif.c:453-458 (erts_call_dirty_nif), OTP-29.1.1.
 pub(crate) fn bind_dirty_nif(
     shadow: *mut Process,

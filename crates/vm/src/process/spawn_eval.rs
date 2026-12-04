@@ -53,11 +53,6 @@ impl Runtime {
         );
         let mut child =
             Process::with_spawn_registers_sized(self, args.len().max(3), heap_words, min_heap);
-        // Port of erts/emulator/beam/erl_process.c:12756-12767 (erl_create_process p->parent),
-        // OTP-29.1.1: a remote parent is kept as its external pid.
-        let parent_external = arinsal_term::to_owned(parent)
-            .map_err(|error| VmError::Unsupported(format!("spawn parent: {error:?}")))?;
-        child.parent_external = Some(Box::new(parent_external));
         child.heap.abi.group_leader = arinsal_term::copy_struct(
             group_leader,
             &mut arinsal_term::ProcessHeapHandle(&mut child.heap),
@@ -71,6 +66,14 @@ impl Runtime {
             &literals,
         )
         .map_err(|error| VmError::Unsupported(format!("spawn arguments: {error:?}")))?;
+        // Port of erts/emulator/beam/erl_process.c:12756-12767 (erl_create_process),
+        // OTP-29.1.1: copy the external parent PID onto the child heap.
+        child.heap.abi.parent = arinsal_term::copy_struct(
+            parent,
+            &mut arinsal_term::ProcessHeapHandle(&mut child.heap),
+            arinsal_term::size_object(parent),
+        )
+        .expect("copy the parent PID into the child heap");
         drop(decoded);
         let scheduler = self.scheduler()?;
         let mut spawned = scheduler
@@ -396,11 +399,11 @@ impl Runtime {
         let port_layout = arinsal_term::ptab::port_table_layout();
         let port_ids = PtabIdRing::new(port_layout.max());
         let flags = arinsal_args::active_emulator_flags();
-        arinsal_ets::init_db(
+        crate::db::init_db(
             schedulers,
             flags.ets_busy_wait_threshold.as_deref().unwrap_or("medium"),
         );
-        let ets = arinsal_ets::Db::new();
+        let ets = crate::db::Db::new();
         let erts_trace_session_0 = crate::trace::ErtsTraceSession::legacy();
         let trace_session_list = crate::trace::raw::TraceSessionList::new();
         let trace_cleaner_lists = crate::trace::raw::TraceCleanerLists::new();
@@ -488,7 +491,7 @@ impl Runtime {
         // Port of erts/emulator/beam/erl_cpu_topology.c:1705-1708 (max_main_threads) and
         // ethr_mutex.c:151-166 (ethr_mutex_lib_late_init): the table locks' spin count grows
         // with the number of main threads, the schedulers on configured CPUs.
-        arinsal_ets::rwmtx::set_main_threads(
+        crate::db::rwmtx::set_main_threads(
             config
                 .workers
                 .min(arinsal_alloc::cpuinfo::cpu_info().configured.max(1)),

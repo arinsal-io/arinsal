@@ -81,6 +81,8 @@ impl ErtsAlcType {
     pub const OLD_HEAP: Self = Self::named("OLD_HEAP");
     /// Process dictionary (`ERTS_ALC_T_PROC_DICT`).
     pub const PROC_DICT: Self = Self::named("PROC_DICT");
+    /// Process registry hash object (`ERTS_ALC_T_REG_PROC`).
+    pub const REG_PROC: Self = Self::named("REG_PROC");
     /// Short-lived emulator debugging data (`ERTS_ALC_T_DEBUG`).
     pub const DEBUG: Self = Self::named("DEBUG");
     /// Standard ethread allocations (`ERTS_ALC_T_ETHR_STD`).

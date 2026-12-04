@@ -588,7 +588,7 @@ fn create_child(
             )
             .expect("sized child group leader")
         };
-        child.parent = Some(parent_pid);
+        child.heap.abi.parent = parent_pid.into();
         // `args` is copied with copy_struct_litopt and the three arg registers take mod, func
         // and the copy.
         let copied_args = {

@@ -120,7 +120,6 @@ pub(crate) fn erts_bif_prep_trap(
     let arity = args.len();
     debug_assert!(arity <= 4, "BIF_TRAP passes at most four arguments");
     reg[..arity].copy_from_slice(args);
-    process.gc_live = arity;
     process.heap.abi.i = crate::beam_jit_main::beam_bif_export_trap() as *const _;
     process.heap.abi.arity = arity as u8;
     process.heap.abi.exc.freason = arinsal_term::exc::TRAP;
@@ -377,8 +376,7 @@ fn monitor(
             );
         }
         if let Some(name) = target.as_atom() {
-            let runtime = process.runtime;
-            let pid = runtime.reg.whereis_proc(name);
+            let pid = Pid::from_term(super::register::erts_whereis_name_to_id(process, name));
             let name = arinsal_term::global_atoms().text(name).map(str::to_owned);
             return monitor_process(
                 c_p,
@@ -395,8 +393,7 @@ fn monitor(
         }
         // `{Name, Node}` of this node is a local name.
         if let Some((name, _node)) = crate::dist::name_node_tuple(target) {
-            let runtime = process.runtime;
-            let pid = runtime.reg.whereis_proc(name);
+            let pid = Pid::from_term(super::register::erts_whereis_name_to_id(process, name));
             return monitor_process(
                 c_p,
                 process,
@@ -1237,7 +1234,7 @@ fn do_send(
             return SEND_BADARG;
         };
 
-        match process.runtime.reg.whereis(name) {
+        match super::register::whereis(process, name) {
             Some(RegId::Proc(pid)) => {
                 let found = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
                     arinsal_sched::erts_proc_lookup_raw(esdp, pid, |receiver| {
@@ -3530,7 +3527,7 @@ pub(crate) fn erts_call_dirty_bif(
     c_p: &mut crate::process::CP<'_>,
     i: usize,
     esdp: &crate::process::SchedulerData,
-) -> arinsal_sched::DirtyJob {
+) -> arinsal_sched::DirtyJob<Process> {
     let nep = crate::erl_nfunc_sched::i_beam_op_to_nfunc(i);
     let ep = crate::erl_nfunc_sched::nfunc_at(nep);
     ep.func = ERTS_SCHED_BIF_TRAP_MARKER;
@@ -3544,7 +3541,7 @@ pub(crate) fn erts_call_dirty_bif(
     let mut shadow = crate::erl_nfunc_sched::erts_make_dirty_shadow_proc(esdp, c_p);
     crate::raw::dirty_shadow::dirty_bif_call_state(&mut shadow, c_p);
     let nep = crate::erl_nfunc_sched::NfuncPtr(nep);
-    Box::new(move || {
+    Box::new(move |_| {
         let header = std::ptr::from_mut(&mut *shadow).cast::<ProcessHeader>();
         let result = crate::process::erts_dirty_sched_x_reg_array(|reg| {
             bf(header, reg.as_mut_ptr().cast::<u64>(), i as u64)

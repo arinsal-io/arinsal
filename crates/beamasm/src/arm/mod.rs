@@ -7,7 +7,6 @@ pub(crate) mod beam_asm;
 pub mod beam_asm_global;
 pub mod bif;
 pub mod bs_construct;
-pub(crate) mod bs_fast;
 pub mod bs_match;
 pub mod bs_segments;
 pub mod catch;

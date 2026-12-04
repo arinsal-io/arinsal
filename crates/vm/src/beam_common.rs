@@ -36,7 +36,6 @@ pub(crate) fn erts_hibernate(c_p: &mut Process, regs: &mut [Term], arity: usize)
     // `if (arity <= max_default_arg_reg && c_p->arg_reg != c_p->def_arg_reg)` free it.
     c_p.hibernate_shrink_arg_reg(arity);
     c_p.heap.abi.arity = arity as u8;
-    c_p.gc_live = arity;
     c_p.copy_out_registers(regs);
 
     let c_p = std::ptr::from_mut(c_p);

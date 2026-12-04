@@ -186,11 +186,11 @@ pub(crate) struct MatchSpec {
     pub(crate) uses_caller: bool,
     /// The spec calls `{current_stacktrace}`.
     pub(crate) uses_current_stacktrace: bool,
-    pub(crate) program: arinsal_ets::match_spec::MatchProgram,
+    pub(crate) program: crate::db::match_spec::MatchProgram,
 }
 
 impl MatchSpec {
-    pub(crate) fn new(source: OwnedTerm, program: arinsal_ets::match_spec::MatchProgram) -> Self {
+    pub(crate) fn new(source: OwnedTerm, program: crate::db::match_spec::MatchProgram) -> Self {
         fn uses(term: &OwnedTerm, name: &str) -> bool {
             match term {
                 OwnedTerm::Tuple(fields) => {

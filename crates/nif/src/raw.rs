@@ -5,7 +5,10 @@
 use crate::res_monitor::ResourceMonitor;
 use crate::res_monitor::ResourceMonitors;
 use crate::resources::{MONITORS_SIZE, Resource};
-use crate::{EnvOptions, ErlNifEnv, ErtsModuleNif, NifError, NifMessageEnv, StandaloneRefs};
+use crate::{
+    ERTS_MOD_NIF_FLG_LOADING, ERTS_MOD_NIF_FLG_ON_HALT, EnvOptions, ErlNifEnv, ErtsModuleNif,
+    ErtsNifOnHaltData, NifError, NifMessageEnv, StandaloneRefs,
+};
 use arinsal_term::monitor_link::MonitorReference;
 use arinsal_term::raw::magic_bin::MagicMonitor;
 use arinsal_term::{
@@ -13,8 +16,8 @@ use arinsal_term::{
     TupleRef, ZeroCountMagicBin,
 };
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
-use std::ptr::NonNull;
-use std::sync::Arc;
+use std::ptr::{self, NonNull};
+use std::sync::{Arc, Mutex};
 
 // Port of erts/emulator/beam/erl_nif.c:2970 (nif_resource_dtor_prologue), OTP-29.1.1.
 pub(crate) fn schedule_run_resource_dtor(tid: usize, bin: ZeroCountMagicBin) {
@@ -35,8 +38,12 @@ unsafe fn run_resource_dtor(arg: *mut c_void) {
     crate::resources::run_resource_dtor(bin);
 }
 
-// SAFETY: the loading thread writes the options before it publishes the owner, and
-// concurrent NIF calls only read them. The other mutable fields synchronize their access.
+// SAFETY: the owner can move before publication. Once linked, install_on_halt_callback
+// requires the allocation to stay at its original address through uninstall.
+unsafe impl Send for ErtsModuleNif {}
+
+// SAFETY: flags and the unload callback are immutable after publication. The mutable on-halt
+// node is accessed under ON_HALT_MTX, and the other mutable fields synchronize their access.
 unsafe impl Sync for ErtsModuleNif {}
 
 // SAFETY: TypeOwner's reference count retains the library allocation wherever the type moves.
@@ -332,13 +339,113 @@ impl ErtsModuleNif {
     /// The library has not been published and the caller owns its load operation.
     pub unsafe fn set_loading(&self, loading: bool) {
         // SAFETY: the loading thread owns the options until publication.
-        unsafe { (*self.options.get()).loading = loading };
+        let flags = unsafe { &mut (*self.options.get()).flags };
+        if loading {
+            *flags |= ERTS_MOD_NIF_FLG_LOADING;
+        } else {
+            *flags &= !ERTS_MOD_NIF_FLG_LOADING;
+        }
     }
 }
 
-pub(crate) fn options(lib: &ErtsModuleNif) -> EnvOptions {
-    // SAFETY: options are read by the load callback before publication and are immutable after it.
-    unsafe { *lib.options.get() }
+pub(crate) fn option_flags(lib: &ErtsModuleNif) -> c_int {
+    // SAFETY: flags are read by the loading thread or after publication, when they are immutable.
+    unsafe { (*lib.options.get()).flags }
+}
+
+pub(crate) fn on_unload_thread(lib: &ErtsModuleNif) -> Option<extern "C" fn(*mut c_void)> {
+    // SAFETY: the unload callback is immutable after publication.
+    unsafe { (*lib.options.get()).on_unload_thread }
+}
+
+struct OnHaltRequests(*mut ErtsNifOnHaltData);
+
+// SAFETY: each link belongs to a library kept live from install to uninstall, and cross-thread
+// access to the list and its links is serialized by ON_HALT_MTX.
+unsafe impl Send for OnHaltRequests {}
+
+// Port of erts/emulator/beam/erl_nif.c (on_halt_mtx, on_halt_requests), OTP-29.1.1.
+static ON_HALT_MTX: Mutex<OnHaltRequests> = Mutex::new(OnHaltRequests(ptr::null_mut()));
+
+fn on_halt_node(lib: &ErtsModuleNif) -> *mut ErtsNifOnHaltData {
+    let lib = ptr::from_ref(lib);
+    // SAFETY: the lib is live. Keep the allocation's provenance for the container lookup.
+    unsafe { &raw mut (*std::cell::UnsafeCell::raw_get(&raw const (*lib).options)).on_halt }
+}
+
+impl ErtsModuleNif {
+    /// Link the callback of a successfully loaded library, if it registered one.
+    ///
+    /// # Safety
+    /// Call once after the load callback succeeds. The library must stay live and fixed in
+    /// memory with its native code loaded until `uninstall_on_halt_callback` returns.
+    // Port of erts/emulator/beam/erl_nif.c:5647-5658 (install_on_halt_callback), OTP-29.1.1.
+    pub unsafe fn install_on_halt_callback(&self) {
+        if option_flags(self) & ERTS_MOD_NIF_FLG_ON_HALT == 0 {
+            return;
+        }
+        let mut requests = ON_HALT_MTX.lock().unwrap();
+        let node = on_halt_node(self);
+        // SAFETY: the caller keeps the new node alive, as other linked libraries do.
+        // ON_HALT_MTX exclusively protects all the links.
+        unsafe {
+            debug_assert!((*node).callback.is_some());
+            (*node).next = requests.0;
+            (*node).prev = ptr::null_mut();
+            if !requests.0.is_null() {
+                (*requests.0).prev = node;
+            }
+        }
+        requests.0 = node;
+    }
+
+    /// Unlink this library's callback before closing its dynamic library.
+    ///
+    /// # Safety
+    /// Call once, following `install_on_halt_callback`, before unloading or freeing the library.
+    // Port of erts/emulator/beam/erl_nif.c:5661-5684 (uninstall_on_halt_callback), OTP-29.1.1.
+    pub unsafe fn uninstall_on_halt_callback(&self) {
+        if option_flags(self) & ERTS_MOD_NIF_FLG_ON_HALT == 0 {
+            return;
+        }
+        let mut requests = ON_HALT_MTX.lock().unwrap();
+        let node = on_halt_node(self);
+        // SAFETY: this installed node and its neighbors are live, and ON_HALT_MTX protects
+        // their links even after the list head is cleared by erts_nif_execute_on_halt.
+        unsafe {
+            (*node).callback = None;
+            let prev = (*node).prev;
+            let next = (*node).next;
+            if !prev.is_null() {
+                debug_assert_ne!(requests.0, node);
+                (*prev).next = next;
+            } else if requests.0 == node {
+                requests.0 = next;
+            }
+            if !next.is_null() {
+                (*next).prev = prev;
+            }
+        }
+    }
+}
+
+/// Run the registered on-halt callbacks in list order under the on-halt lock.
+// Port of erts/emulator/beam/erl_nif.c:5566-5578 (erts_nif_execute_on_halt), OTP-29.1.1.
+pub fn erts_nif_execute_on_halt() {
+    let mut requests = ON_HALT_MTX.lock().unwrap();
+    let mut node = requests.0;
+    while !node.is_null() {
+        const OFFSET: usize = std::mem::offset_of!(ErtsModuleNif, options)
+            + std::mem::offset_of!(EnvOptions, on_halt);
+        // SAFETY: nodes are embedded in live libraries, which cannot unlink or unload
+        // until the locked traversal ends.
+        unsafe {
+            let lib = &*node.byte_sub(OFFSET).cast::<ErtsModuleNif>();
+            (*node).callback.expect("linked on-halt callback")(lib.priv_data());
+            node = (*node).next;
+        }
+    }
+    requests.0 = ptr::null_mut();
 }
 
 pub(crate) fn pre_nif_standalone(
@@ -485,12 +592,15 @@ impl ErlNifEnv {
     ///
     /// # Safety
     ///
-    /// The scheduler owns the shadow heap and keeps it live until the environment is flushed.
+    /// The scheduler owns the shadow Process and keeps it live until the environment is flushed.
+    /// Its heap fields start at the Process address.
     // Port of erts/emulator/beam/erl_nif.c:453 (erts_call_dirty_nif), OTP-29.1.1.
-    pub unsafe fn bind_dirty_shadow(&mut self, shadow: *mut arinsal_term::ProcessHeap) {
-        // SAFETY: the caller owns the initialized shadow and only the cursor values are read.
-        let heap = unsafe { &*shadow };
-        self.bind_dirty_shadow_heap(shadow, heap.abi.htop, heap.heap_limit());
+    pub unsafe fn bind_dirty_shadow(&mut self, shadow: *mut c_void) {
+        // SAFETY: the scheduler owns the shadow Process and its heap prefix.
+        let heap = unsafe { &*shadow.cast::<arinsal_term::ProcessHeap>() };
+        debug_assert_eq!(self.heap.hp, heap.abi.htop);
+        debug_assert_eq!(self.heap.hp_end, heap.heap_limit());
+        self.heap.proc = shadow;
     }
 }
 

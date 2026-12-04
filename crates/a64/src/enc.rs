@@ -1600,6 +1600,10 @@ impl Emitter {
     pub fn strb_uoff(&mut self, rt: Gpr, rn: Gpr, byte_off: u16) -> Result<(), EncodeError> {
         self.small_mem(rt, rn, byte_off as i16, 0, true, 0)
     }
+    /// STRB post-index.
+    pub fn strb_post(&mut self, rt: Gpr, rn: Gpr, off: i16) -> Result<(), EncodeError> {
+        self.small_mem(rt, rn, off, 0, true, 2)
+    }
     /// LDRH unsigned halfword offset.
     pub fn ldrh_uoff(&mut self, rt: Gpr, rn: Gpr, byte_off: u16) -> Result<(), EncodeError> {
         self.small_mem(rt, rn, byte_off as i16, 1, false, 0)
@@ -1607,6 +1611,10 @@ impl Emitter {
     /// STRH unsigned halfword offset.
     pub fn strh_uoff(&mut self, rt: Gpr, rn: Gpr, byte_off: u16) -> Result<(), EncodeError> {
         self.small_mem(rt, rn, byte_off as i16, 1, true, 0)
+    }
+    /// STRH post-index.
+    pub fn strh_post(&mut self, rt: Gpr, rn: Gpr, off: i16) -> Result<(), EncodeError> {
+        self.small_mem(rt, rn, off, 1, true, 2)
     }
     /// LDURB signed unscaled byte offset.
     pub fn ldurb(&mut self, rt: Gpr, rn: Gpr, off: i16) -> Result<(), EncodeError> {
@@ -1634,7 +1642,7 @@ impl Emitter {
         mode: u8,
     ) -> Result<(), EncodeError> {
         let scale = 1i16 << size;
-        let unscaled = mode == 1;
+        let unscaled = mode != 0;
         if unscaled && !(-256..=255).contains(&off) {
             return Err(EncodeError::ImmediateOutOfRange {
                 value: off as i64,
@@ -1666,7 +1674,7 @@ impl Emitter {
         } else {
             (off as u32 / scale as u32) << 10
         };
-        self.emit(base | imm | (n << 5) | t);
+        self.emit(base | imm | (u32::from(mode == 2) << 10) | (n << 5) | t);
         Ok(())
     }
     /// LDAXR acquire exclusive load.

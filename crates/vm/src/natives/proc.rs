@@ -84,26 +84,6 @@ fn process_info_term_error(error: TermError) -> VmError {
     VmError::Unsupported(format!("process info allocation: {error:?}"))
 }
 
-fn owned_term_words(term: &arinsal_etf::OwnedTerm) -> Result<usize, VmError> {
-    let mut heap = arinsal_term::VecHeap::new();
-    let value = arinsal_term::from_owned(term, &mut heap).map_err(|_| badarg())?;
-    Ok(arinsal_term::size_object(value))
-}
-
-fn info_owned_term(
-    factory: &mut HeapFactory,
-    process: &mut Process,
-    reserve: &mut usize,
-    term: &arinsal_etf::OwnedTerm,
-) -> Result<Term, VmError> {
-    let words = owned_term_words(term)?;
-    info_unreserve(reserve, words);
-    info_produce(factory, process, *reserve, words, |block| {
-        arinsal_term::from_owned(term, block.heap_alloc())
-    })
-    .map_err(process_info_term_error)
-}
-
 // Port of erts_bld_uint sizing/building used by process_info_aux, OTP-29.1.1.
 fn info_uint(
     factory: &mut HeapFactory,
@@ -1140,7 +1120,7 @@ fn process_info_aux(
         }
         26 => suspending_term(factory, process, reserve)?,
         19 => Term::small(crate::trace::flags(src.read(process), src.pid(process)) as i64).unwrap(),
-        0 => process_info_item_registered_name(src.read(process), src.pid(process))?,
+        0 => process_info_item_registered_name(src.read(process)),
         35 => {
             Term::small(i64::from(src.read(process).heap.fullsweep_after())).ok_or_else(badarg)?
         }
@@ -1155,13 +1135,15 @@ fn process_info_aux(
         }
         // Port of erts/emulator/beam/erl_bif_info.c:2256 (ERTS_PI_IX_PARENT), OTP-29.1.1.
         36 => {
-            let rp = src.read(process);
-            match (rp.parent, rp.parent_external.clone()) {
-                (Some(parent), _) => parent
-                    .to_term()
-                    .unwrap_or_else(|| Term::atom(arinsal_term::atoms::UNDEFINED)),
-                (None, Some(external)) => info_owned_term(factory, process, reserve, &external)?,
-                (None, None) => Term::atom(arinsal_term::atoms::UNDEFINED),
+            let parent = src.read(process).heap.abi.parent;
+            if parent.is_immed() {
+                parent
+            } else {
+                let words = arinsal_term::size_object(parent);
+                info_produce(factory, process, *reserve, words, |block| {
+                    block.copy_struct(parent, words)
+                })
+                .map_err(process_info_term_error)?
             }
         }
         // Port of erts/emulator/beam/erl_bif_info.c:2274-2283 (ERTS_PI_IX_MAGIC_REF), OTP-29.1.1.
@@ -1835,18 +1817,10 @@ fn gc_info_entries(
 }
 
 #[inline(never)]
-fn process_info_item_registered_name(process: &Process, pid: Pid) -> Result<Term, VmError> {
-    Ok({
-        let runtime = process.runtime;
-        match runtime
-            .scheduler()
-            .map_err(|_| badarg())?
-            .registered_atom_index(pid)
-        {
-            Some(index) => Term::atom(arinsal_term::Atom(index)),
-            None => Term::NIL,
-        }
-    })
+fn process_info_item_registered_name(process: &Process) -> Term {
+    let target =
+        crate::proc_create::raw::bif_process_fields(std::ptr::from_ref(process).cast_mut().cast());
+    target.registered_name().map_or(Term::NIL, Term::atom)
 }
 
 #[inline(never)]

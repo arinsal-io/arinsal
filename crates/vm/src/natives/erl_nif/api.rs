@@ -175,14 +175,14 @@ pub(crate) fn send_trace_message(
 // Port of erts/emulator/beam/erl_nif.c (call_whereis, enif_whereis_pid), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_whereis_pid(
-    _env: *mut arinsal_nif::ErlNifEnv,
+    env: *mut arinsal_nif::ErlNifEnv,
     name: Term,
     out: *mut Term,
 ) -> c_int {
-    let Some(pid) = super::whereis_pid(name) else {
+    let Some(crate::register::RegId::Proc(pid)) = super::call_whereis(env, name) else {
         return 0;
     };
-    crate::natives::raw::put_nif_term(out, pid);
+    crate::natives::raw::put_nif_term(out, pid.into());
     1
 }
 
@@ -190,11 +190,11 @@ pub extern "C" fn enif_whereis_pid(
 // Port of erts/emulator/beam/erl_nif.c (call_whereis, enif_whereis_port), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_whereis_port(
-    _env: *mut arinsal_nif::ErlNifEnv,
+    env: *mut arinsal_nif::ErlNifEnv,
     name: Term,
     out: *mut Term,
 ) -> c_int {
-    let Some(port) = super::whereis_port(name) else {
+    let Some(crate::register::RegId::Port(port)) = super::call_whereis(env, name) else {
         return 0;
     };
     crate::natives::raw::put_nif_term(out, port);

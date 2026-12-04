@@ -90,7 +90,7 @@ impl Task for Probe {
         c_p: &mut arinsal_sched::CP<'_, Self>,
         kind: DirtyKind,
         _esdp: &Self::SchedulerData,
-    ) -> DirtyJob {
+    ) -> DirtyJob<Self> {
         assert_eq!(kind, DirtyKind::Cpu);
         c_p.state()
             .fetch_and(!arinsal_sched::psflg::DIRTY_CPU_PROC, Ordering::SeqCst);
@@ -104,7 +104,7 @@ impl Task for Probe {
         let dirty_id = task.dirty_id.clone();
         let count = Arc::clone(&task.count);
         let reports = task.reports.clone();
-        Box::new(move || {
+        Box::new(move |_| {
             assert_eq!(
                 erts_get_scheduler_data::<Probe, _>(|esdp| esdp.scheduler_type()),
                 Some(SchedulerType::DirtyCpu)

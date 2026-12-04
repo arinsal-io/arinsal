@@ -5,9 +5,10 @@ use arinsal_a64::enc::{Cond, Gpr};
 
 use arinsal_a64::exec::ExecError;
 
+use super::beam_asm::TMP1;
 use crate::arm::raise_frag::{enter_runtime_frame, leave_runtime_frame};
 use crate::arm::rt::{self, addr};
-use crate::beam_asm_global::{BeamGlobalAssembler, GlobalLabels, fail};
+use crate::beam_asm_global::{BeamGlobalAssembler, GlobalLabels, fail, runtime_call};
 use crate::common::process;
 use crate::module::{ArgVal, BeamModuleAssembler, ModuleError};
 use crate::{Update, emit_enter_runtime, emit_leave_runtime};
@@ -240,7 +241,7 @@ impl BeamModuleAssembler {
         if !skip_header_test {
             // Load the error fragment into TMP1 so that any failed test lands there.
             let error = self.fragment_label(self.yield_fragments.handle_call_fun_error);
-            self.code.adr(Gpr::x(8), error)?;
+            self.code.adr(TMP1, error)?;
         }
         // The `handle_call_fun_error` and `unloaded_fun` fragments expect the current pc in
         // ARG5 (x4); LR points elsewhere for tail calls.
@@ -269,26 +270,17 @@ impl BeamModuleAssembler {
         }
         // emit_setup_dispatchable_call: `addresses[active_code_ix]` of the fun or export entry.
         self.code
-            .emit(|e| e.ldr_regoff(Gpr::x(8), Gpr::x(0), ACTIVE_CODE_IX, 3))?;
+            .emit(|e| e.ldr_regoff(TMP1, Gpr::x(0), ACTIVE_CODE_IX, 3))?;
         self.code.bind(next)?;
-        let target = if crate::native_cursor_validation_enabled() {
-            // The optional validator uses TMP1 (x8), so keep the live dispatch target in
-            // SUPER_TMP (x14) across the check.
-            // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_validate), OTP-29.1.1.
-            self.code.emit(|e| e.mov_reg(Gpr::x(14), Gpr::x(8)))?;
-            Gpr::x(14)
-        } else {
-            Gpr::x(8)
-        };
         crate::emit_validate_native_cursor(&mut self.code)?;
         if tail {
             self.deallocate(deallocate)?;
             self.emit_leave_frame()?;
-            self.code.emit(|e| e.br(target))?;
+            self.code.emit(|e| e.br(TMP1))?;
         } else {
             // erlang_call (beam_asm.hpp:310-332): `blr` keeps the return-address
             // predictor paired with the callee's `ret`.
-            self.code.emit(|e| e.blr(target))?;
+            self.code.emit(|e| e.blr(TMP1))?;
             crate::emit_validate_native_cursor(&mut self.code)?;
         }
         Ok(())
@@ -319,8 +311,6 @@ const ARG2: Gpr = Gpr::x(1);
 const ARG3: Gpr = Gpr::x(2);
 const ARG4: Gpr = Gpr::x(3);
 const ARG5: Gpr = Gpr::x(4);
-const TMP1: Gpr = Gpr::x(8);
-const SUPER_TMP: Gpr = Gpr::x(17);
 const XREG0: Gpr = Gpr::x(25);
 const XREG1: Gpr = Gpr::x(26);
 const TMP_MEM1: u32 = crate::arm::beam_asm::tmp_mem_ref(0);
@@ -352,11 +342,7 @@ impl BeamGlobalAssembler {
             e.lsr_imm(ARG3, ARG3, FUN_HEADER_ARITY_OFFS)?;
             // ARG4 has already been set.
             e.mov_reg(ARG5, ACTIVE_CODE_IX)?;
-            e.mov_const(
-                SUPER_TMP,
-                addr(rt::beam_jit_handle_unloaded_fun as *const ()) as u64,
-            )?;
-            e.blr(SUPER_TMP)
+            runtime_call(e, addr(rt::beam_jit_handle_unloaded_fun as *const ()))
         })
         .map_err(fail)?;
         emit_leave_runtime(code, 6, update.union(Update::CODE_INDEX)).map_err(fail)?;
@@ -417,11 +403,7 @@ impl BeamGlobalAssembler {
             e.mov_reg(ARG1, C_P)?;
             crate::arm::beam_asm::load_x_reg_array(e, ARG2)?;
             e.lsr_imm(ARG3, ARG3, FUN_HEADER_ARITY_OFFS)?;
-            e.mov_const(
-                SUPER_TMP,
-                addr(rt::beam_jit_build_argument_list as *const ()) as u64,
-            )?;
-            e.blr(SUPER_TMP)
+            runtime_call(e, addr(rt::beam_jit_build_argument_list as *const ()))
         })
         .map_err(fail)?;
         emit_leave_runtime(code, 6, Update::HEAP_ALLOC.union(Update::X_REGS)).map_err(fail)?;

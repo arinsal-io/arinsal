@@ -40,6 +40,24 @@ pub(crate) fn task_done(port: &crate::drv::Port, op: &str, elapsed_ns: u64) {
     );
 }
 
+// Port of erts/emulator/beam/io.c:3388,3522,5878 (receiver lookup in deliver_read_message,
+// deliver_vec_message and driver_deliver_term), OTP-29.1.1.
+fn with_port_receiver<R>(
+    scheduler: &Scheduler<Process>,
+    to: Pid,
+    deliver: impl FnOnce(&arinsal_sched::ProcRef<Process>) -> R,
+) -> Option<R> {
+    let live = |receiver: &arinsal_sched::ProcRef<Process>| {
+        (receiver.proc_state().load(Ordering::Acquire) & arinsal_sched::psflg::EXITING == 0)
+            .then(|| deliver(receiver))
+    };
+    if arinsal_erts_process::erts_get_scheduler_id() != 0 {
+        scheduler.with_proc_lookup_raw(to, live).flatten()
+    } else {
+        live(&scheduler.erts_proc_lookup_ref(to)?)
+    }
+}
+
 // Port of erts/emulator/beam/io.c:3357 (deliver_read_message), OTP-29.1.1.
 pub(crate) fn deliver_data(
     port: &crate::drv::Port,
@@ -48,38 +66,56 @@ pub(crate) fn deliver_data(
     binary: bool,
     line: Option<bool>,
 ) {
-    let handle = port;
     let port_term = port.id();
-    let owner = handle.owner_pid();
-    let len = data.map_or(0, <[u8]>::len) + header.len();
-    let mut heap = ProcessHeap::with_words(output_heap_words(len, false, 32));
-    let build = |heap: &mut ProcessHeap| -> Result<Term, arinsal_term::TermError> {
-        let mut list = match data {
-            Some(bytes) if binary => TermBuilder::new(heap).binary(bytes)?,
-            Some(bytes) => TermBuilder::new(heap)
-                .list_from_iter(bytes.iter().map(|b| Term::small(*b as i64).unwrap()))?,
-            None => Term::NIL,
+    let owner = port.owner_pid();
+    let scheduler = port.scheduler();
+    let trace_send = crate::trace::is_port_handle_traced_fl(port, crate::trace::SEND);
+
+    let mut need = 3 + 3 + 2 * header.len() + 3 * usize::from(line.is_some());
+    if let Some(bytes) = data {
+        need += if binary {
+            drv_term::binary_need(bytes.len())
+        } else {
+            2 * bytes.len()
         };
-        for byte in header.iter().rev() {
-            list = TermBuilder::new(heap).cons(Term::small(*byte as i64).unwrap(), list);
-        }
-        if let Some(eol) = line {
-            list = TermBuilder::new(heap).tuple(&[
-                Term::atom(if eol {
-                    arinsal_term::atoms::EOL
-                } else {
-                    arinsal_term::atoms::NOEOL
-                }),
-                list,
-            ])?;
-        }
-        let data = TermBuilder::new(heap).tuple(&[Term::atom(arinsal_term::atoms::DATA), list])?;
-        TermBuilder::new(heap).tuple(&[port_term, data])
-    };
-    if let Ok(message) = build(&mut heap) {
-        trace_port_send(handle.scheduler(), handle, owner, message, true);
-        publish(handle.scheduler(), owner, port_term, message);
     }
+
+    with_port_receiver(scheduler, owner, |receiver| {
+        let build = |heap: &mut MessageHeapBuilder<'_>| {
+            let mut builder = TermBuilder::new(heap);
+            let mut list = match data {
+                Some(bytes) if binary => builder.new_binary_from_data(bytes),
+                Some(bytes) => builder.bytes_to_list(bytes).expect("sized port data list"),
+                None => Term::NIL,
+            };
+            list = builder
+                .bytes_to_list_with_tail(header, list)
+                .expect("sized port header list");
+            if let Some(eol) = line {
+                list = builder.tuple2(
+                    Term::atom(if eol {
+                        arinsal_term::atoms::EOL
+                    } else {
+                        arinsal_term::atoms::NOEOL
+                    }),
+                    list,
+                );
+            }
+            let data = builder.tuple2(Term::atom(arinsal_term::atoms::DATA), list);
+            builder.tuple2(port_term, data)
+        };
+        if trace_send {
+            let node = Message::alloc_message_fragment(port_term, need, false, |fragment| {
+                fragment.build_message_heap(build)
+            });
+            trace_port_send(scheduler, port, owner, node.message_words().term, true);
+            let _ = scheduler.erts_queue_message(receiver, 0, node);
+        } else {
+            Message::alloc_message_heap(receiver, None, port_term, need, build, |node, locks| {
+                let _ = scheduler.erts_queue_message(receiver, locks, node);
+            });
+        }
+    });
 }
 
 pub(crate) fn deliver_eof(port: &crate::drv::Port) {
@@ -136,7 +172,6 @@ pub(crate) fn ddll_dereference(port: &crate::drv::Port) {
 }
 
 // Port of erts/emulator/beam/io.c:3496 (deliver_vec_message), OTP-29.1.1.
-// Port of erts/emulator/beam/io.c:3496 (deliver_vec_message), OTP-29.1.1.
 pub(crate) fn deliver_vec(
     port: &crate::drv::Port,
     header: &[u8],
@@ -144,52 +179,58 @@ pub(crate) fn deliver_vec(
     size: usize,
     binary: bool,
 ) {
-    let handle = port;
     let port_term = port.id();
-    // The exact number of heap words, as erts computes `need`.
-    let mut need = 3 + 3;
-    if binary {
-        for part in parts {
-            need += if part.bytes.len() <= crate::drv::ERL_ONHEAP_BINARY_LIMIT {
-                arinsal_term::heap_bits_size(part.bytes.len() * 8)
-            } else {
-                crate::dist::ERL_REFC_BITS_SIZE
-            };
-        }
-        need += parts.len().saturating_sub(1) * 2 + header.len() * 2;
-    } else {
-        need += (header.len() + size) * 2;
-    }
-    let mut heap = ProcessHeap::with_words(need);
-    let build = |heap: &mut ProcessHeap| -> Result<Term, arinsal_term::TermError> {
-        let mut list = Term::NIL;
+    let owner = port.owner_pid();
+    let scheduler = port.scheduler();
+    let trace_send = crate::trace::is_port_handle_traced_fl(port, crate::trace::SEND);
+    with_port_receiver(scheduler, owner, |receiver| {
+        let mut need = 3 + 3 + 2 * header.len();
         if binary {
-            for (at, part) in parts.iter().enumerate().rev() {
-                let bin = drv_term::part_term(heap, part)?;
-                // erts conses every binary but the last onto it, so the tail of the
-                // list is the last binary itself and a single binary is not a list.
-                list = if at + 1 == parts.len() {
-                    bin
-                } else {
-                    TermBuilder::new(heap).cons(bin, list)
-                };
+            for part in parts {
+                need += drv_term::binary_need(part.bytes.len());
             }
+            need += 2 * parts.len().saturating_sub(1);
         } else {
-            for byte in parts.iter().rev().flat_map(|part| part.bytes.iter().rev()) {
-                list = TermBuilder::new(heap).cons(Term::small(i64::from(*byte)).unwrap(), list);
+            need += 2 * size;
+        }
+        let build = |heap: &mut MessageHeapBuilder<'_>| {
+            let mut list = Term::NIL;
+            if binary {
+                for part in parts.iter().rev() {
+                    let bin = drv_term::part_term(heap, part);
+                    // The last binary is the tail; a single binary stands alone.
+                    list = if list == Term::NIL {
+                        bin
+                    } else {
+                        TermBuilder::new(heap).cons(bin, list)
+                    };
+                }
+            } else {
+                for part in parts.iter().rev() {
+                    list = TermBuilder::new(heap)
+                        .bytes_to_list_with_tail(part.bytes, list)
+                        .expect("sized port data list");
+                }
             }
+            let mut builder = TermBuilder::new(heap);
+            list = builder
+                .bytes_to_list_with_tail(header, list)
+                .expect("sized port header list");
+            let data = builder.tuple2(Term::atom(arinsal_term::atoms::DATA), list);
+            builder.tuple2(port_term, data)
+        };
+        if trace_send {
+            let node = Message::alloc_message_fragment(port_term, need, false, |fragment| {
+                fragment.build_message_heap(build)
+            });
+            trace_port_send(scheduler, port, owner, node.message_words().term, true);
+            let _ = scheduler.erts_queue_message(receiver, 0, node);
+        } else {
+            Message::alloc_message_heap(receiver, None, port_term, need, build, |node, locks| {
+                let _ = scheduler.erts_queue_message(receiver, locks, node);
+            });
         }
-        for byte in header.iter().rev() {
-            list = TermBuilder::new(heap).cons(Term::small(i64::from(*byte)).unwrap(), list);
-        }
-        let data = TermBuilder::new(heap).tuple(&[Term::atom(arinsal_term::atoms::DATA), list])?;
-        TermBuilder::new(heap).tuple(&[port_term, data])
-    };
-    if let Ok(message) = build(&mut heap) {
-        let owner = handle.owner_pid();
-        trace_port_send(handle.scheduler(), handle, owner, message, true);
-        publish(handle.scheduler(), owner, port_term, message);
-    }
+    });
 }
 
 // Port of erts/emulator/beam/io.c:5658 (driver_deliver_term), OTP-29.1.1.
@@ -197,48 +238,54 @@ pub(crate) fn deliver_term(
     port: &crate::drv::Port,
     to: Option<usize>,
     spec: &[usize],
-    trace: bool,
+    have_port: bool,
 ) -> std::ffi::c_int {
     // The term is checked before the port and the process.
     let Some(checked) = drv_term::check(spec) else {
         return -1;
     };
-    let handle = port;
     let target = match to {
-        None => handle.owner_pid(),
+        None => port.owner_pid(),
         Some(word) => match crate::drv::termspec::pid_data(word) {
             Some(data) => Pid::from_data(data),
             None => return 0,
         },
     };
-    let exists = handle.scheduler().lookup(target);
-    if !exists && !trace {
-        return 0;
-    }
-    let mut heap = ProcessHeap::with_words(checked.need);
-    let Ok(built) = drv_term::build(spec, checked, &mut heap) else {
-        return -1;
+    let scheduler = port.scheduler();
+    let trace_send = have_port && crate::trace::is_port_handle_traced_fl(port, crate::trace::SEND);
+    let from = if have_port {
+        port.id()
+    } else {
+        Term::atom(arinsal_term::atoms::UNDEFINED)
     };
-    if trace && let Some(receiver) = target.to_term() {
-        crate::trace::emit_port_event_scoped(
-            handle,
-            handle.scheduler(),
-            crate::trace::SEND,
-            if exists {
-                "send"
-            } else {
-                "send_to_non_existing_process"
+    let mut checked = Some(checked);
+    if let Some(result) = with_port_receiver(scheduler, target, |receiver| {
+        let checked = checked.take().expect("one receiver lookup");
+        let built = Message::factory_message_create(
+            (!trace_send).then_some(receiver),
+            from,
+            checked.need,
+            |heap| drv_term::build(spec, checked, heap).ok(),
+            |node, locks| {
+                if trace_send {
+                    trace_port_send(scheduler, port, target, node.message_words().term, true);
+                }
+                let _ = scheduler.erts_queue_message(receiver, locks, node);
             },
-            &[built, receiver],
         );
+        if built { 1 } else { -1 }
+    }) {
+        return result;
     }
-    if !exists {
-        return 0;
+    if trace_send && crate::trace::is_port_tracer_ref_enabled_send(port) {
+        let checked = checked.expect("missing receiver leaves the checked specification");
+        let mut factory = arinsal_term::TemporaryHeapFactory::with_driver_buffer(checked.need);
+        let Ok(term) = drv_term::build(spec, checked, &mut factory) else {
+            return -1;
+        };
+        trace_port_send(scheduler, port, target, term, false);
     }
-    let Ok(message) = Message::copy_from(built) else {
-        return 0;
-    };
-    std::ffi::c_int::from(handle.scheduler().send(target, target, message).is_ok())
+    0
 }
 
 pub(crate) fn trace_timeout(port: &crate::drv::Port) {

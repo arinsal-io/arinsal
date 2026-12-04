@@ -27,10 +27,16 @@ pub mod register {
     /// Float registers.
     pub const FREGS: [&str; 8] = ["d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15"];
     /// Runtime helper arguments and return value.
-    pub const ARG: [&str; 6] = ["x0", "x1", "x2", "x3", "x4", "x5"];
+    pub const ARG: [&str; 8] = ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"];
     /// Scratch registers.
     pub const TMP: [&str; 6] = ["x8", "x9", "x10", "x11", "x12", "x13"];
 }
+
+// Port of erts/emulator/beam/jit/arm/beam_asm.hpp:161-172, OTP-29.1.1.
+/// First caller-saved scratch register and the target register of `runtime_call`.
+pub(crate) const TMP1: Gpr = Gpr::x(8);
+/// Scratch destroyed by emitter helpers, dispatch thunks and absolute jumps.
+pub(crate) const SUPER_TMP: Gpr = Gpr::x(14);
 
 /// `getSchedulerRegRef`: x19 points at the start of `SchedulerRegisters`, so a field is
 /// addressed by its own (positive) offset.
@@ -217,8 +223,8 @@ pub fn emit_leave_runtime(
         if update.contains(Update::CODE_INDEX) {
             // Updates the local copy of the active code index, retaining save_calls if active.
             let active = &raw const crate::raw::the_active_code_index;
-            e.mov_const(Gpr::x(17), active as u64)?;
-            e.ldr_uoff(Gpr::w(17), Gpr::x(17), 0)?;
+            e.mov_const(SUPER_TMP, active as u64)?;
+            e.ldr_uoff(Gpr::w(SUPER_TMP.number), SUPER_TMP, 0)?;
             e.cmp_imm(
                 Gpr::x(24),
                 arinsal_term::ERTS_SAVE_CALLS_CODE_IX as u16,
@@ -227,7 +233,7 @@ pub fn emit_leave_runtime(
             e.csel(
                 Gpr::x(24),
                 Gpr::x(24),
-                Gpr::x(17),
+                SUPER_TMP,
                 arinsal_a64::enc::Cond::Eq,
             )?;
         }
@@ -275,11 +281,16 @@ pub fn emit_validate_native_cursor(code: &mut CodeBuffer) -> Result<(), BufferEr
     let instruction = (code.offset() / 4) as u16;
     if validate_trace_instructions().contains(&instruction) {
         code.emit(|e| {
-            e.stp_pre(Gpr::x(0), Gpr::x(1), Gpr::sp(), -80)?;
+            // The diagnostic returns to the emitter's live arguments and temporaries.
+            e.stp_pre(Gpr::x(0), Gpr::x(1), Gpr::sp(), -144)?;
             e.stp(Gpr::x(2), Gpr::x(3), Gpr::sp(), 16)?;
             e.stp(Gpr::x(4), Gpr::x(30), Gpr::sp(), 32)?;
             e.stp(Gpr::x(5), Gpr::x(6), Gpr::sp(), 48)?;
             e.stp(Gpr::x(15), Gpr::x(16), Gpr::sp(), 64)?;
+            e.stp(Gpr::x(7), TMP1, Gpr::sp(), 80)?;
+            e.stp(Gpr::x(9), Gpr::x(10), Gpr::sp(), 96)?;
+            e.stp(Gpr::x(11), Gpr::x(12), Gpr::sp(), 112)?;
+            e.stp(Gpr::x(13), Gpr::xzr(), Gpr::sp(), 128)?;
             e.mov_const(Gpr::x(0), u64::from(instruction))?;
             e.mov_reg(Gpr::x(1), Gpr::x(20))?;
             e.mov_reg(Gpr::x(2), Gpr::x(23))?;
@@ -288,24 +299,29 @@ pub fn emit_validate_native_cursor(code: &mut CodeBuffer) -> Result<(), BufferEr
             e.ldr_uoff(Gpr::x(3), Gpr::x(21), process::HEAP as u32)?;
             e.ldr_uoff(Gpr::x(4), Gpr::x(21), process::HEND as u32)?;
             e.mov_reg(Gpr::x(7), Gpr::x(30))?;
-            e.mov_const(Gpr::x(17), report_native_cursor as *const () as u64)?;
-            e.blr(Gpr::x(17))?;
+            e.mov_const(TMP1, report_native_cursor as *const () as u64)?;
+            e.blr(TMP1)?;
+            e.ldp(Gpr::x(13), Gpr::xzr(), Gpr::sp(), 128)?;
+            e.ldp(Gpr::x(11), Gpr::x(12), Gpr::sp(), 112)?;
+            e.ldp(Gpr::x(9), Gpr::x(10), Gpr::sp(), 96)?;
+            e.ldp(Gpr::x(7), TMP1, Gpr::sp(), 80)?;
             e.ldp(Gpr::x(15), Gpr::x(16), Gpr::sp(), 64)?;
             e.ldp(Gpr::x(4), Gpr::x(30), Gpr::sp(), 32)?;
             e.ldp(Gpr::x(2), Gpr::x(3), Gpr::sp(), 16)?;
             e.ldp(Gpr::x(5), Gpr::x(6), Gpr::sp(), 48)?;
-            e.ldp_post(Gpr::x(0), Gpr::x(1), Gpr::sp(), 80)
+            e.ldp_post(Gpr::x(0), Gpr::x(1), Gpr::sp(), 144)
         })?;
     }
     code.emit(|e| e.tst_imm(Gpr::x(20), 7))?;
     code.b_cond(arinsal_a64::enc::Cond::Ne, failed)?;
     code.emit(|e| e.cmp_reg(Gpr::x(20), Gpr::x(23), arinsal_a64::enc::Shift::Lsl, 0))?;
     code.b_cond(arinsal_a64::enc::Cond::Cc, failed)?;
-    code.emit(|e| e.ldr_uoff(Gpr::x(8), Gpr::x(21), process::HEAP as u32))?;
-    code.emit(|e| e.cmp_reg(Gpr::x(23), Gpr::x(8), arinsal_a64::enc::Shift::Lsl, 0))?;
+    // As with beam_asm.hpp:291-306 (emit_assert_redzone_unused), only SUPER_TMP is scratch.
+    code.emit(|e| e.ldr_uoff(SUPER_TMP, Gpr::x(21), process::HEAP as u32))?;
+    code.emit(|e| e.cmp_reg(Gpr::x(23), SUPER_TMP, arinsal_a64::enc::Shift::Lsl, 0))?;
     code.b_cond(arinsal_a64::enc::Cond::Cc, failed)?;
-    code.emit(|e| e.ldr_uoff(Gpr::x(8), Gpr::x(21), process::HEND as u32))?;
-    code.emit(|e| e.cmp_reg(Gpr::x(20), Gpr::x(8), arinsal_a64::enc::Shift::Lsl, 0))?;
+    code.emit(|e| e.ldr_uoff(SUPER_TMP, Gpr::x(21), process::HEND as u32))?;
+    code.emit(|e| e.cmp_reg(Gpr::x(20), SUPER_TMP, arinsal_a64::enc::Shift::Lsl, 0))?;
     code.b_cond(arinsal_a64::enc::Cond::Hi, failed)?;
     code.b(valid)?;
     code.bind(failed)?;
@@ -318,8 +334,8 @@ pub fn emit_validate_native_cursor(code: &mut CodeBuffer) -> Result<(), BufferEr
         e.mov_reg(Gpr::x(5), Gpr::x(25))?;
         e.mov_reg(Gpr::x(6), Gpr::x(26))?;
         e.mov_reg(Gpr::x(7), Gpr::x(30))?;
-        e.mov_const(Gpr::x(17), report_native_cursor_failure as *const () as u64)?;
-        e.blr(Gpr::x(17))?;
+        e.mov_const(TMP1, report_native_cursor_failure as *const () as u64)?;
+        e.blr(TMP1)?;
         e.udf(instruction);
         Ok(())
     })?;

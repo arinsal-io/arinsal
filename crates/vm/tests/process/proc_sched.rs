@@ -143,7 +143,9 @@ suspend_timer() ->
     true = erlang:suspend_process(P),
     Early = receive timed_out -> early after 600 -> held end,
     true = erlang:resume_process(P),
-    Soon = receive timed_out -> soon after 150 -> notyet end,
+    %% A bound on a lost message, not a latency: erl itself answers `notyet` here when the
+    %% machine is loaded, as the reference run of this differential did.
+    Soon = receive timed_out -> soon after 10000 -> notyet end,
     Late = receive timed_out -> late after 1500 -> never end,
     {Early, Soon, Late}.
 

@@ -64,6 +64,21 @@ static int command(State *st, char *buf, ErlDrvSizeT len) {
         driver_output2(st->port, "hd", 2, buf + 4, len - 4);
     else if (len == 7 && memcmp(buf, "!nodata", 7) == 0)
         driver_output2(st->port, "hd", 2, NULL, 0);
+    else if (len > 6 && memcmp(buf, "!terms", 6) == 0) {
+        ErlDrvTermData port = driver_mk_port(st->port);
+        ErlDrvTermData encoded[] = {ERL_DRV_EXT2TERM, (ErlDrvTermData)(buf + 6), len - 6};
+        ErlDrvTermData immediate[] = {ERL_DRV_INT, 17};
+        ErlDrvTermData duplicate[] = {
+            ERL_DRV_NIL, ERL_DRV_EXT2TERM, (ErlDrvTermData)(buf + 6), len - 6,
+            ERL_DRV_NIL, ERL_DRV_INT, 1, ERL_DRV_MAP, 2
+        };
+        int undo_result = erl_drv_output_term(port, duplicate, sizeof(duplicate) / sizeof(*duplicate));
+        int encoded_result = erl_drv_output_term(port, encoded, sizeof(encoded) / sizeof(*encoded));
+        int immediate_result = driver_output_term(st->port, immediate, sizeof(immediate) / sizeof(*immediate));
+        char status[32];
+        int size = snprintf(status, sizeof(status), "%d,%d,%d", undo_result, encoded_result, immediate_result);
+        driver_output(st->port, status, size);
+    }
     return 1;
 }
 
