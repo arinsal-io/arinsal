@@ -16,8 +16,9 @@ pub(crate) fn for_each_tracer_ref(
     tracee: &crate::erl_process::Process<crate::Process>,
     remove: impl FnMut(&super::TracerRef) -> bool,
 ) {
-    // SAFETY: schedule and send tracing hold tracee MAIN throughout, and the callback only
-    // marks flags or asks the traversal to unlink its current ref.
+    // SAFETY: schedule and send tracing hold tracee MAIN. The callback marks flags, asks the
+    // traversal to unlink its current ref, or runs a send match-spec trace operation, which
+    // changes refs only through the locked tracee writers (erl_db_util.c matchEnableTrace).
     unsafe { tracee.erts_for_each_tracer_ref(remove) }
 }
 

@@ -33,23 +33,20 @@ pub(crate) enum FlushSignals {
 /// Clear the token slot of a queued message or a signal that carries one.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (clear_seq_trace_token), OTP-29.1.1.
 pub(crate) fn clear_seq_trace_token(node: MessageNodePtr) {
+    use arinsal_term::message::sigtag;
+
     if let Some(message) = MessageNode::message_mut_of(node) {
         // ERTS_CLEAR_SEQ_TOKEN of a message: `ERL_MESSAGE_TOKEN(mp)`, word 3 of its node.
         message.token = Term::NIL;
         return;
     }
-    if arinsal_term::message::sigtag::is_gen_exit(MessageNode::tag_of(node)) {
-        MessageNode::gen_exit_fragment_of(node).clear_exit_signal_token(MessageNode::tag_of(node));
-        return;
-    }
-    let Some(event) = MessageNode::value_mut_of(node) else {
+    let tag = MessageNode::tag_of(node);
+    if sigtag::is_gen_exit(tag) {
+        MessageNode::gen_exit_fragment_of(node).clear_exit_signal_token(tag);
+    } else if sigtag::is_dist_spawn_reply(tag) {
+        MessageNode::clear_dist_spawn_reply_token_of(node);
+    } else {
         MessageNode::clear_altact_seq_token_of(node);
-        return;
-    };
-    // A prepared signal (persistent monitor message, NIF select, sync suspend reply) has no
-    // token to clear.
-    if let Signal::DistSpawnReply(_, token) = &mut event.payload {
-        *token = Term::NIL;
     }
 }
 
@@ -379,7 +376,7 @@ impl Process {
     // (erts_proc_sig_handle_incoming), OTP-29.1.1.
     fn handle_signal(
         &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
+        esdp: &ErtsSchedulerData,
         signal: Signal<Message>,
         next: SaveField,
         traced: bool,
@@ -391,9 +388,8 @@ impl Process {
                 if let Err(duplicate) = self.links.lookup_insert(crate::proc_create::port_link(id))
                 {
                     drop(duplicate);
-                } else if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::PROCS)
-                {
-                    crate::trace::trace_proc(ctx.tracee(), "getting_linked", &[id]);
+                } else {
+                    self.trace_link_signal("getting_linked", id);
                 }
                 0
             }
@@ -434,11 +430,11 @@ impl Process {
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c:6794
                 // (ERTS_SIG_Q_OP_PROCESS_INFO, handle_process_info at :5312, which costs at
                 // least 8), OTP-29.1.1.
-                crate::natives::proc::handle_process_info(self, ctx, request)
+                crate::natives::proc::handle_process_info(self, esdp, request)
             }
             arinsal_sched::Signal::GroupLeader(request) => {
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c:6778 (ERTS_SIG_Q_OP_GROUP_LEADER).
-                crate::signals::handle_group_leader(self, ctx, request);
+                crate::signals::handle_group_leader(self, esdp, request);
                 1
             }
             arinsal_sched::Signal::PersistentMonitorMessage { .. } => {
@@ -446,12 +442,6 @@ impl Process {
             }
             arinsal_sched::Signal::Rpc(_) => {
                 unreachable!("rpc signals are handled with the loop's cnt and limit")
-            }
-            arinsal_sched::Signal::IsAlive { requester, id } => {
-                // Port of erts/emulator/beam/erl_proc_sig_queue.c:6787 (ERTS_SIG_Q_OP_IS_ALIVE)
-                // and is_alive_response (:3625), OTP-29.1.1.
-                crate::signals::alive_response(ctx, requester, id, true);
-                1
             }
             arinsal_sched::Signal::DistLink(shared) => {
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_LINK,
@@ -462,7 +452,7 @@ impl Process {
                     match self.links.lookup_insert(link) {
                         Ok(()) => {
                             if let Some(remote) = remote {
-                                self.trace_getting_linked_external(ctx, remote);
+                                self.trace_link_signal("getting_linked", remote);
                             }
                         }
                         Err(duplicate) => {
@@ -495,7 +485,7 @@ impl Process {
                     let deleted = link.dist_delete_other();
                     link.release_external(deleted);
                     cnt += 8;
-                    self.trace_getting_unlinked(ctx, remote);
+                    self.trace_link_signal("getting_unlinked", remote);
                 }
                 let runtime = self.runtime;
                 crate::dist::reply_dist_unlink_ack(runtime, &op);
@@ -522,11 +512,6 @@ impl Process {
             | arinsal_sched::Signal::UnlinkAckSignal { .. } => {
                 unreachable!("a local unlink operation is handled from its signal node")
             }
-            // Port of erl_proc_sig_queue.c:6879 (ERTS_SIG_Q_OP_DIST_SPAWN_REPLY): the handler
-            // counts the signal itself, so the caller's `cnt++` is taken back.
-            arinsal_sched::Signal::DistSpawnReply(shared, token) => {
-                self.handle_dist_spawn_reply(ctx, &shared, token, next, traced) - 1
-            }
             arinsal_sched::Signal::Link | arinsal_sched::Signal::TraceChangeState(_) => {
                 unreachable!("local links and tracer changes are handled from their signal nodes")
             }
@@ -546,38 +531,33 @@ impl Process {
     /// Create the link and monitor of a distributed spawn and queue its reply message, as one
     /// signal. Returns the reduction count including the signal itself.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:5690 (handle_dist_spawn_reply), OTP-29.1.1.
-    fn handle_dist_spawn_reply(
-        &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
-        shared: &arinsal_sched::SharedPayload,
-        token: Term,
-        next: SaveField,
-        traced: bool,
-    ) -> i32 {
+    fn handle_dist_spawn_reply(&mut self, signal: MessageNodePtr, traced: bool) -> i32 {
         use crate::monitor_link::node_flag;
-        let data = shared
-            .0
-            .downcast_ref::<crate::dist::DistSpawnReplyData>()
-            .expect("dist spawn reply signal carries its reply data");
+        let data = MessageNode::dist_spawn_reply_data_of(signal);
+        let (id, result, message) = (data.reference, data.result, data.message);
+        let c_p = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(self).cast());
         let mut cnt = 1;
-        let id = data.reference();
-        let omon = self
+        let Some(mut omon) = self
             .monitors
-            .get(id)
-            .filter(|omon| !omon.is_target() && omon.spawn_pending());
-        let Some(omon) = omon else {
-            // Stale reply; the link that was set up is released with the reply data.
+            .get_mut(id)
+            .filter(|omon| omon.info().spawn_pending())
+        else {
+            if let Some(link) = MessageNode::take_dist_spawn_reply_link_of(signal) {
+                let deleted = link.dist_delete_other();
+                link.release_external(deleted);
+            }
+            drop(self.sig_cont_mut().remove_nm_sig(signal, None));
             return cnt + 1;
         };
-        let flags = omon.flags();
-        // The tag to patch into the resulting message (`mdep->u.name`). The message is built in
-        // a fragment of its own, as erts converts the signal and its fragment into it.
-        let tag = crate::dist::spawn_reply_tag_of(omon.info());
-        let (tag, heap) = crate::dist::spawn_reply_fragment(tag, data, token);
+        let flags = omon.info().flags();
+        let (tag, tag_hfrag) = omon.take_spawn_reply_tag();
+        MessageNode::patch_dist_spawn_reply_tag_of(signal, tag);
+        let link = MessageNode::take_dist_spawn_reply_link_of(signal);
         let mut convert_to_message = true;
         let adjust_monitor;
-        if !data.is_success() {
+        if result.as_atom().is_some() {
             // Spawn error; the distribution code created no link. Delete the monitor.
+            debug_assert!(link.is_none());
             adjust_monitor = false;
             if flags & (node_flag::SPAWN_ABANDONED | node_flag::SPAWN_NO_EMSG) != 0 {
                 convert_to_message = false;
@@ -594,68 +574,73 @@ impl Process {
             debug_assert_eq!(flags & node_flag::PRIO_ML, 0);
             // Spawn operation has been abandoned and link option was passed: send exit
             // signal with exit reason `abandoned`, delete the monitor and drop the message.
-            if let Some(link) = data.link() {
-                crate::dist::proc_exit_handle_link(
-                    self.runtime,
-                    ctx.pid(),
-                    link,
-                    Term::atom(arinsal_term::atoms::ABANDONED),
-                );
+            let dist = omon
+                .info()
+                .dist_target()
+                .expect("a pending spawn has a distribution monitor")
+                .dist()
+                .clone();
+            if let Some(link) = link {
+                let deleted = link.dist_delete_other();
+                link.release_external(deleted);
             }
+            crate::dist::spawn_reply_abandoned(self, &dist, result);
             adjust_monitor = false;
             convert_to_message = false;
         } else {
             if flags & node_flag::SPAWN_NO_SMSG != 0 {
                 convert_to_message = false;
             }
-            if let Some(link) = data.link() {
+            if let Some(mut link) = link {
                 cnt += 1;
                 let link_priority = flags & node_flag::SPAWN_LINK_PRIO != 0;
-                let mut link = link;
-                link.view_mut().set_priority(link_priority);
-                if let Err(duplicate) = self.links.lookup_insert(link) {
-                    let deleted = duplicate.dist_delete_other();
-                    duplicate.release_external(deleted);
-                } else {
-                    if link_priority {
-                        self.prio_item_added(crate::receive::PrioItemType::Link);
-                    }
-                    if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::PROCS) {
-                        // linking(c_p, result)
-                        crate::trace::trace_proc(ctx.tracee(), "link", &[data.result()]);
-                    }
+                if link_priority {
+                    link.view_mut().set_priority(true);
                 }
+                self.links.insert(link);
+                if link_priority {
+                    Self::prio_item_added_fields(
+                        &mut self.inbox,
+                        &mut self.psd,
+                        crate::receive::PrioItemType::Link,
+                    );
+                }
+                crate::trace::trace_proc(c_p, "link", &[result]);
             }
             adjust_monitor = flags & node_flag::SPAWN_MONITOR != 0;
             if adjust_monitor {
                 // Port of erl_proc_sig_queue.c:5848-5875 (handle_dist_spawn_reply),
                 // OTP-29.1.1. DOWN reads the child pid from the origin half after
                 // the pending monitor becomes an ordinary monitor.
-                if let Some(mut omon) = self.monitors.get_mut(id) {
-                    if let Some(target) = omon.info().dist_target() {
-                        target.set_item(data.result());
-                    }
-                    omon.update_flags(0, node_flag::SPAWNS);
-                }
+                omon.update_flags(0, node_flag::SPAWNS);
+                omon.info().set_item(result);
                 cnt += 2;
             }
         }
         if !adjust_monitor {
             // Delete monitor; either spawn error or no monitor requested.
-            if let Some(omon) = self.monitors.remove(id) {
-                crate::dist::release_origin(omon);
-            }
+            let mut omon = self.monitors.remove(id).expect("pending spawn monitor");
+            omon.view_mut().update_flags(0, node_flag::SPAWNS);
+            crate::dist::release_origin(omon);
             cnt += 2;
         }
         if convert_to_message {
-            let message = crate::dist::spawn_reply_message(heap, tag, data, token);
-            self.push_converted_message(
-                next,
-                Term::atom(arinsal_term::atoms::SYSTEM),
-                message,
-                false,
+            let token = MessageNode::dist_spawn_reply_token_of(signal);
+            self.sig_cont_mut().convert_prepared_sig_to_msg(
+                signal,
+                MessageWords {
+                    data: Some(MessageData::combined()),
+                    term: message,
+                    token,
+                },
                 traced,
             );
+            if let Some(fragment) = tag_hfrag {
+                MessageNode::attach_dist_spawn_reply_tag_of(signal, fragment);
+            }
+            Self::erts_proc_notify_new_message(&self.heap.abi.state);
+        } else {
+            drop(self.sig_cont_mut().remove_nm_sig(signal, None));
         }
         cnt
     }
@@ -752,7 +737,6 @@ impl Process {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_exit_signal), OTP-29.1.1.
     fn handle_exit_signal(
         &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
         next: SaveField,
         signal: MessageNodePtr,
         tag: usize,
@@ -778,9 +762,7 @@ impl Process {
                 if let Some(id) = data.connection_id()
                     && self.links.get_external(from).is_some_and(|link| {
                         link.external_dist()
-                            .expect("external link connection")
-                            .connection_id
-                            != id
+                            .is_some_and(|dist| dist.connection_id != id)
                     })
                 {
                     // The exit is due to the loss of a connection the current link was not
@@ -863,7 +845,7 @@ impl Process {
                 let mut node = self.sig_cont_mut().remove_nm_sig(signal, None);
                 node.convert_to_message(words);
                 self.erts_save_message_in_proc(node);
-                self.erts_set_self_exiting(ctx, reason);
+                self.erts_set_self_exiting(reason);
                 cnt += 1;
             } else {
                 // destroy
@@ -877,7 +859,7 @@ impl Process {
                 Self::erts_proc_notify_new_message(&self.heap.abi.state);
             }
             if linked {
-                self.trace_getting_unlinked(ctx, from);
+                self.trace_link_signal("getting_unlinked", from);
             }
         }
 
@@ -893,22 +875,11 @@ impl Process {
         (cnt, exit)
     }
 
-    /// `getting_linked` with an external linker.
-    fn trace_getting_linked_external(
-        &mut self,
-        ctx: &mut RunCtx<'_, crate::Process>,
-        linker: Term,
-    ) {
-        if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::PROCS) {
-            crate::trace::trace_proc(ctx.tracee(), "getting_linked", &[linker]);
-        }
-    }
-
-    /// Port of erts/emulator/beam/erl_proc_sig_queue.c (getting_unlinked), OTP-29.1.1.
-    fn trace_getting_unlinked(&mut self, ctx: &mut RunCtx<'_, crate::Process>, unlinker: Term) {
-        if crate::trace::is_traced_word(ctx.erts_trace_flags(), crate::trace::PROCS) {
-            crate::trace::trace_proc(ctx.tracee(), "getting_unlinked", &[unlinker]);
-        }
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (linking, getting_linked,
+    // getting_unlinked), OTP-29.1.1.
+    fn trace_link_signal(&mut self, operation: &str, peer: Term) {
+        let c_p = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(self).cast());
+        crate::trace::trace_proc(c_p, operation, &[peer]);
     }
 }
 

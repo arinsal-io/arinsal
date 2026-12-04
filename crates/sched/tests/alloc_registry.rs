@@ -25,9 +25,7 @@ impl Task for Idle {
         _: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |_c_p, ctx| {
-            ctx.erts_proc_exit_free(&mut 0);
-        })
+        c_p.process().erts_proc_exit_free(esdp, &mut 0);
     }
 }
 
@@ -47,11 +45,14 @@ fn scheduler_threads_own_their_instance() {
     assert_eq!(block_instance(), 0);
 
     let (sender, receiver) = mpsc::channel();
-    let sender = std::sync::Mutex::new(sender);
-    scheduler.erts_schedule_multi_misc_aux_work(move |worker| {
-        let instance = block_instance();
-        sender.lock().unwrap().send((worker, instance)).unwrap();
-    });
+    for tid in 1..=3 {
+        let sender = sender.clone();
+        scheduler.erts_schedule_misc_aux_work(tid, move || {
+            let instance = block_instance();
+            let worker = arinsal_sched::erts_get_scheduler_id() - 1;
+            sender.send((worker, instance)).unwrap();
+        });
+    }
     let mut seen = Vec::new();
     for _ in 0..3 {
         seen.push(receiver.recv_timeout(Duration::from_secs(30)).unwrap());

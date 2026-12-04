@@ -5,6 +5,7 @@
 
 scheduled_replies(Dir) ->
     ok = erl_ddll:load_driver(Dir, smoke_drv),
+    ok = erl_ddll:load_driver(Dir, smoke_v_drv),
     Parent = self(),
     [begin
          {Pid, Mon} = spawn_monitor(fun() ->
@@ -18,6 +19,7 @@ scheduled_replies(Dir) ->
      end || Queue <- [on_heap, off_heap]].
 
 scheduled_replies() ->
+    process_flag(trap_exit, true),
     P = open_port({spawn_driver, smoke_drv}, []),
     true = register(scheduled_reply_port, P),
     This = self(),
@@ -28,10 +30,28 @@ scheduled_replies() ->
     CallArg = {lists:seq(1, 120), binary:copy(<<1, 2, 3>>, 80)},
     Call = [scheduled_reply(erts_internal:port_call(P, Op, CallArg)) || Op <- [7, 1, 2, 3]],
     Connect = scheduled_reply(erts_internal:port_connect(P, This)),
+    Flat = cmd(P, <<"flat">>),
     Data = erlang:port_get_data(P),
     true = port_close(P),
+    VectorPort = open_port({spawn_driver, smoke_v_drv}, [binary]),
+    Vector = cmd(VectorPort, [binary:copy(<<2>>, 128), [<<"vector">>, 3]]),
+    Drop = monitor(port, VectorPort),
+    true = demonitor(Drop, [flush]),
+    Keep = monitor(port, VectorPort),
+    ExitReason = {scheduled_exit, lists:seq(1, 200)},
+    true = exit(VectorPort, ExitReason),
+    receive
+        {'DOWN', Keep, port, VectorPort, ExitReason} -> ok
+    after 5000 ->
+        error(missing_scheduled_port_down)
+    end,
+    receive
+        {'DOWN', Drop, port, VectorPort, _} -> error(demonitored_port_down)
+    after 0 ->
+        ok
+    end,
     InfoFields = [{K, V} || {K, V} <- Info, K =:= name orelse K =:= registered_name orelse K =:= os_pid],
-    {InfoFields, Name, Control ++ Call ++ [Connect], Data}.
+    {InfoFields, Name, Control ++ Call ++ [Connect], Data, Flat, Vector}.
 
 scheduled_reply(Ref) when is_reference(Ref) ->
     receive {Ref, Result} -> Result after 3000 -> error(missing_scheduled_reply) end;

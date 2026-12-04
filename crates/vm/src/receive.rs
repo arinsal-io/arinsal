@@ -558,11 +558,21 @@ impl Process {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:9543 (erts_proc_sig_prio_item_added),
     // OTP-29.1.1.
     pub(crate) fn prio_item_added(&mut self, item: PrioItemType) {
-        if *self.inbox.flags_mut() & FS_PRIO_MQ == 0 {
-            *self.inbox.flags_mut() |= FS_PRIO_MQ;
-            if *self.inbox.flags_mut() & FS_PRIO_MQ_END_MARK == 0 {
+        Self::prio_item_added_fields(&mut self.inbox, &mut self.psd, item);
+    }
+
+    /// Add a priority item while the caller owns the signal queue and PSD under MAIN.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_prio_item_added), OTP-29.1.1.
+    pub(crate) fn prio_item_added_fields(
+        inbox: &mut MessageQueue,
+        psd: &mut AtomicPtr<ErtsPSD>,
+        item: PrioItemType,
+    ) {
+        if *inbox.flags_mut() & FS_PRIO_MQ == 0 {
+            *inbox.flags_mut() |= FS_PRIO_MQ;
+            if *inbox.flags_mut() & FS_PRIO_MQ_END_MARK == 0 {
                 let previous = crate::proc_create::raw::erts_psd_set::<PrioQInfo>(
-                    &mut self.psd,
+                    psd,
                     crate::proc_create::raw::ERTS_PSD_PRIO_Q_INFO,
                     Some(PrioQInfo::new()),
                 );
@@ -570,7 +580,7 @@ impl Process {
             }
         }
         let pq = crate::proc_create::raw::erts_psd_get_mut::<PrioQInfo>(
-            &mut self.psd,
+            psd,
             crate::proc_create::raw::ERTS_PSD_PRIO_Q_INFO,
         )
         .expect("prio queue info");

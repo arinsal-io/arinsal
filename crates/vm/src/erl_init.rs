@@ -1,7 +1,23 @@
 //! Runtime-system globals set up at boot.
 // Port of erts/emulator/beam/erl_init.c, OTP-29.1.1.
 
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
+
+/// `erts_init_process_id` is assigned before system processes and schedulers start.
+// Port of erts/emulator/beam/erl_init.c (erts_init_process_id, erl_start), OTP-29.1.1.
+static ERTS_INIT_PROCESS_ID: AtomicU64 =
+    AtomicU64::new(arinsal_term::ptab::INVALID_PID.tagged_word());
+
+/// Publishes the pid assigned by `erl_first_process_otp`.
+pub(crate) fn set_erts_init_process_id(pid: crate::erl_process::Pid) {
+    ERTS_INIT_PROCESS_ID.store(pid.word(), Ordering::Relaxed);
+    debug_assert!(!pid.is_undefined());
+}
+
+/// The tagged pid word of the first process.
+pub(crate) fn erts_init_process_id() -> arinsal_term::Term {
+    crate::native_hooks::from_raw(ERTS_INIT_PROCESS_ID.load(Ordering::Relaxed))
+}
 
 /// Complete an orderly halt once the port table has been reaped.
 // Port of erts/emulator/beam/erl_init.c (system_cleanup, erts_flush_exit), OTP-29.1.1.

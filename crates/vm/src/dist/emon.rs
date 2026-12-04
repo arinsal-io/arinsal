@@ -210,7 +210,6 @@ pub(crate) fn proc_exit_handle_target(
 // OTP-29.1.1.
 pub(crate) fn proc_exit_handle_dist_monitor(
     process: &mut crate::Process,
-    ctx: &mut arinsal_sched::RunCtx<'_, crate::Process>,
     monitor: ProcessMonitor,
     reason: Term,
     reds: i32,
@@ -226,7 +225,7 @@ pub(crate) fn proc_exit_handle_dist_monitor(
         .expect("a dist proc target monitor has its origin");
     let watched = match info.name() {
         Some(name) => global_atoms().intern(name).map_or(Term::NIL, Term::atom),
-        None => local_pid_term(ctx.pid()),
+        None => local_pid_term(process.self_pid().expect("a distribution sender has a pid")),
     };
     let watcher = origin.watcher();
     let reference = origin.reference_term();
@@ -237,7 +236,7 @@ pub(crate) fn proc_exit_handle_dist_monitor(
             connection_id,
             dflags,
             ..
-        }) = super::dsig_prepare(process, ctx, &dep, true, true)
+        }) = super::dsig_prepare(process, &dep, true, true)
         && connection_id == dist.connection_id
         // erts_dsig_send_m_exit: a receiver without DOP_MONITOR_P_EXIT gets nothing.
         && dflags & (DFLAG_DIST_MONITOR | DFLAG_DIST_MONITOR_NAME)
@@ -254,7 +253,6 @@ pub(crate) fn proc_exit_handle_dist_monitor(
         if let Ok((control, payload)) = built {
             reds_consumed = super::proc_exit_dist_send(
                 process,
-                ctx,
                 &dep,
                 connection_id,
                 control,

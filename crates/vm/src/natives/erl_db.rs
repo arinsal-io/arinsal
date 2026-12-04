@@ -1461,10 +1461,7 @@ fn handle_ets_all_request(
 }
 
 // Port of erts/emulator/beam/erl_db.c (handle_ets_all_request), OTP-29.1.1.
-fn scheduled_ets_all_request(arg: arinsal_sched::ErtsMiscAuxWorkArgument) {
-    let request = *arg
-        .downcast::<std::sync::Arc<crate::raw::ets::EtsAllRequest>>()
-        .expect("ETS all request argument");
+pub(crate) fn scheduled_ets_all_request(request: std::sync::Arc<crate::raw::ets::EtsAllRequest>) {
     arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
         handle_ets_all_request(esdp, request)
     })
@@ -1495,20 +1492,6 @@ pub(crate) fn erts_handle_yielded_ets_all_request(
     }
 }
 
-/// Drop scheduler-owned ETS work after all schedulers have suspended.
-pub(crate) fn erts_db_shutdown(esdp: &arinsal_sched::ErtsSchedulerData<Process>) {
-    let data = arinsal_sched::erts_sched_registers(esdp);
-    let mut state = data.ets_all.borrow_mut();
-    if let Some(request) = state.ongoing.take() {
-        drop(request.take_recipient(esdp.no() - 1));
-    }
-    while let Some(request) = state.queue.pop(esdp.no() - 1) {
-        drop(request.take_recipient(esdp.no() - 1));
-    }
-    *state = EtsAllYieldData::default();
-    data.ets_tables.shutdown();
-}
-
 /// Send each scheduler's table list to the calling process under a common reference.
 // Port of erts/emulator/beam/erl_db.c (ets_internal_request_all_0), OTP-29.1.1.
 pub(crate) extern "C" fn ets_internal_request_all_0(
@@ -1527,14 +1510,8 @@ pub(crate) extern "C" fn ets_internal_request_all_0(
             refn,
             esdp.scheduler_count(),
         );
-        for sid in 1..=esdp.scheduler_count() {
-            if sid != esdp.no() {
-                arinsal_sched::erts_schedule_misc_aux_work(
-                    sid,
-                    scheduled_ets_all_request,
-                    Box::new(std::sync::Arc::clone(&request)),
-                );
-            }
+        if esdp.scheduler_count() > 1 {
+            crate::raw::ets::schedule_ets_all_request(esdp.scheduler_count(), &request);
         }
         handle_ets_all_request(esdp, request);
         reference
@@ -1544,10 +1521,7 @@ pub(crate) extern "C" fn ets_internal_request_all_0(
 }
 
 // Port of erts/emulator/beam/erl_db.c (scheduled_remove_sched_table), OTP-29.1.1.
-fn scheduled_remove_sched_table(arg: arinsal_sched::ErtsMiscAuxWorkArgument) {
-    let table = *arg
-        .downcast::<arinsal_ets::OwnedTable>()
-        .expect("ETS table removal argument");
+pub(crate) fn scheduled_remove_sched_table(table: arinsal_ets::OwnedTable) {
     arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
         let data = arinsal_sched::erts_sched_registers(esdp);
         data.ets_tables
@@ -1570,11 +1544,7 @@ pub(crate) fn tid_clear(
         data.ets_tables
             .remove_sched_table(table.table(), &mut data.ets_all.borrow_mut().tab);
     } else {
-        arinsal_sched::erts_schedule_misc_aux_work(
-            sid,
-            scheduled_remove_sched_table,
-            Box::new(table),
-        );
+        crate::raw::ets::schedule_remove_sched_table(sid, table);
     }
 }
 /// `ets:match_spec_run_r/3`.

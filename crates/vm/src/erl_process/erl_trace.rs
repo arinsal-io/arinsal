@@ -5,9 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 mod raw;
 pub(crate) use raw::TraceMessageQueues;
 
-use super::{
-    Event, Inner, Local, Pid, Process, RunCtx, Scheduler, Task, mailbox::psflg, misc_aux_work,
-};
+use super::{Event, Inner, Local, Pid, Process, Scheduler, Task, mailbox::psflg};
 use crate::sig_queue::SignalQueue;
 use arinsal_term::Term;
 
@@ -195,11 +193,7 @@ impl<T: Task> Inner<T> {
                 return;
             }
         }
-        crate::erts_schedule_misc_aux_work(
-            1,
-            flush_dirty_trace_messages::<T>,
-            misc_aux_work::boxed_arg(pid),
-        );
+        raw::schedule_flush_dirty_trace_messages::<T>(pid);
     }
 
     // Port of erts/emulator/beam/erl_message.c:528-560 (erts_queue_proc_message[s]), OTP-29.1.1.
@@ -289,8 +283,8 @@ impl<T: Task> Inner<T> {
 }
 
 // Port of erts/emulator/beam/erl_process.c:11684 (flush_dirty_trace_messages), OTP-29.1.1.
-fn flush_dirty_trace_messages<T: Task>(arg: crate::ErtsMiscAuxWorkArgument) {
-    let pid = *misc_aux_work::take_boxed_arg::<Pid>(arg);
+fn flush_dirty_trace_messages<T: Task>(arg: *mut std::ffi::c_void) {
+    let pid = Pid::from_pixdata(arg.addr() as u64 >> 4);
     crate::erts_get_scheduler_data::<T, _>(|esdp| {
         let inner = &esdp.run_queue;
         if let Some(proc) = inner.table.lookup(pid) {
@@ -300,18 +294,6 @@ fn flush_dirty_trace_messages<T: Task>(arg: crate::ErtsMiscAuxWorkArgument) {
             }
         }
     });
-}
-
-impl<T: Task> RunCtx<'_, T> {
-    /// The live process pointer to put in `ErlNifEnv.tracee` for this synchronous call.
-    pub fn tracee(&self) -> &Process<T> {
-        &self.proc
-    }
-
-    /// Drain trace messages as `ERTS_PSTT_FTMQ` or at process exit, holding MAIN.
-    pub fn flush_trace_messages(&self) -> i32 {
-        self.proc.flush_trace_messages(self.esdp)
-    }
 }
 
 impl<T: Task> Process<T> {

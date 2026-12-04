@@ -1093,17 +1093,14 @@ pub(crate) const HIT_COUNT_ACTIVE: u32 = BPF_COUNT_ACTIVE;
 // (do_session_breakpoint), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)] // `info`, the registers and what `info` names.
 pub(crate) fn generic_breakpoint(
-    vm: &mut crate::Vm,
     process: &mut Process,
-    ctx: &mut arinsal_sched::RunCtx<'_, crate::Process>,
     ci: usize,
     module: &str,
     function: &str,
     reg: &mut [arinsal_term::Term],
     function_pc: usize,
 ) -> Result<bool, crate::VmError> {
-    let actions =
-        crate::trace::generic_breakpoint_actions(vm, process, ctx, ci, module, function, reg)?;
+    let actions = crate::trace::generic_breakpoint_actions(process, ci, module, function, reg)?;
     crate::trace::push_native_trace_frame(process, function_pc, &actions, reg)?;
     // Port of beam_bp.c:1002: sensitive processes skip all session and debugger breakpoints.
     let sensitive = process
@@ -1141,26 +1138,18 @@ pub extern "C" fn erts_generic_breakpoint(
     };
     let (module, function) = (name(mfa.module), name(mfa.function));
     let arity = mfa.arity.min(registers.x_reg_array.len());
-    let debug = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-        arinsal_sched::RunCtx::with_current(esdp, |ctx| {
-            let debug = generic_breakpoint(
-                &mut crate::Vm {},
-                process,
-                ctx,
-                ci,
-                module,
-                function,
-                &mut registers.x_reg_array[..arity],
-                function_pc,
-            );
-            debug.unwrap_or_else(|_| {
-                crate::native_hooks::set_error(process, "system_limit");
-                false
-            })
-        })
-    })
-    .flatten()
-    .expect("native code runs inside an executor slice, which publishes its scheduler data");
+    let debug = generic_breakpoint(
+        process,
+        ci,
+        module,
+        function,
+        &mut registers.x_reg_array[..arity],
+        function_pc,
+    )
+    .unwrap_or_else(|_| {
+        crate::native_hooks::set_error(process, "system_limit");
+        false
+    });
     if debug {
         arinsal_term::OP_I_DEBUG_BREAKPOINT
     } else {

@@ -92,7 +92,7 @@ pub(super) fn schedule_in_native(
 // Port of erts/emulator/beam/erl_process.c:10318-10427 (erts_schedule), OTP-29.1.1.
 pub(super) fn schedule_in_running_sys(
     c_p: &mut CP<'_>,
-    ctx: &mut RunCtx<'_, crate::Process>,
+    esdp: &ErtsSchedulerData,
     state: &mut u32,
     reds: &mut i32,
 ) -> bool {
@@ -110,22 +110,22 @@ pub(super) fn schedule_in_running_sys(
             && raw::process_flags(c_p) & arinsal_term::pflags::F_DELAY_GC == 0
             && raw::signal_flags(c_p.as_ptr()) & crate::receive::FS_FLUSHING_SIGS == 0
         {
-            *reds -= crate::signals::execute_sys_tasks(c_p.as_ptr(), ctx.esdp(), state, *reds);
+            *reds -= crate::signals::execute_sys_tasks(c_p.as_ptr(), esdp, state, *reds);
         }
         // `if (reds <= 0 || (state & ERTS_PSFLGS_DIRTY_WORK)) goto sched_out_proc;`
-        if *reds <= 0 || ctx.proc_state().load(Ordering::Acquire) & psflg::DIRTY_WORK != 0 {
+        if *reds <= 0 || c_p.state().load(Ordering::Acquire) & psflg::DIRTY_WORK != 0 {
             return false;
         }
         // The cmpxchg loop: without Erlang work (`ACTIVE`, not suspended) and not exiting, the
         // process is collected if desired and scheduled out.
-        if ctx.running_sys_to_running().is_err() {
+        if c_p.process().running_sys_to_running().is_err() {
             collect_on_schedule_in(c_p, reds);
             return false;
         }
     }
     // An exit signal made the process exiting: it continues at `beam_exit` or its exit
     // continuation, and `ERTS_IS_GC_DESIRED` is not acted on (`!(state & ERTS_PSFLG_EXITING)`).
-    *state = ctx.proc_state().load(Ordering::Acquire);
+    *state = c_p.state().load(Ordering::Acquire);
     if *state & psflg::FREE != 0 {
         return false;
     }

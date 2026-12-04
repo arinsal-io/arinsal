@@ -37,8 +37,6 @@ pub(crate) fn line_breakpoint_state(address: usize, expected_target: usize) -> O
     const OPCODE6_MASK: u32 = 0xfc00_0000;
     const B_OPCODE: u32 = 0x1400_0000;
     const BL_OPCODE: u32 = 0x9400_0000;
-    // `SUPER_TMP` is x14 in beam_asm.hpp:172.
-    const SUPER_TMP_ID: u32 = 14;
 
     let first = read_code_u32(address as *const u8);
     let enabled = match first {
@@ -64,23 +62,17 @@ pub(crate) fn line_breakpoint_state(address: usize, expected_target: usize) -> O
         return (pc.wrapping_add_signed(b_offset * 4) == expected_target).then_some(enabled);
     }
 
-    let mut mov_opcode = 0xd280_0000 | SUPER_TMP_ID;
-    let mut target = expected_target as u64;
-    for hw in 0..4 {
-        let chunk = target & 0xffff;
-        target >>= 16;
-        if chunk == 0 {
-            continue;
-        }
-        if instruction != (mov_opcode | (hw << 21) | ((chunk as u32) << 5)) {
-            return None;
-        }
-        pc += 4;
-        instruction = read_code_u32(pc as *const u8);
-        mov_opcode = 0xf280_0000 | SUPER_TMP_ID;
-    }
-    let expected_br = 0xd61f_0000 | (SUPER_TMP_ID << 5);
-    (instruction == expected_br).then_some(enabled)
+    // The module's dispatch-table thunk for `expected_target`: erts recomputes its `mov`/`br`
+    // words from the expected address; here the words come from the one encoder that emits the
+    // table (`emit_dispatch_stub`), so the reader cannot drift from the emitted register or
+    // halfword count.
+    let mut stub = arinsal_a64::enc::Emitter::new();
+    arinsal_beamasm::module::emit_dispatch_stub(&mut stub, expected_target).ok()?;
+    stub.words
+        .iter()
+        .enumerate()
+        .all(|(index, &word)| read_code_u32((pc + 4 * index) as *const u8) == word)
+        .then_some(enabled)
 }
 
 #[cfg(all(test, target_arch = "aarch64"))]
@@ -98,5 +90,21 @@ mod tests {
         assert_eq!(line_breakpoint_state(address, target), Some(true));
         code[0] = 0x1400_0003;
         assert_eq!(line_breakpoint_state(address, target), None);
+    }
+
+    #[test]
+    fn line_breakpoint_state_follows_the_dispatch_table_thunk() {
+        // `b next; bl thunk; next: ..; thunk: mov/br`, as `emit_i_line_breakpoint_trampoline`
+        // and `flush_dispatch_fragments` lay it out for a fragment beyond the module.
+        let fragment = 0x0000_ffff_a1b2_c3d4_usize;
+        let mut stub = arinsal_a64::enc::Emitter::new();
+        arinsal_beamasm::module::emit_dispatch_stub(&mut stub, fragment).unwrap();
+        let mut code = vec![0x1400_0002_u32, 0x9400_0002, 0];
+        code.extend(&stub.words);
+        let address = code.as_ptr() as usize;
+        assert_eq!(line_breakpoint_state(address, fragment), Some(false));
+        assert_eq!(line_breakpoint_state(address, fragment + 4), None);
+        code[0] = 0x1400_0001;
+        assert_eq!(line_breakpoint_state(address, fragment), Some(true));
     }
 }

@@ -2116,6 +2116,14 @@ pub struct MonitorMut<'a, I: MonitorDataPart, O: MonitorDataPart, S = ()> {
 }
 
 impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorMut<'a, I, O, S> {
+    /// Take the pending spawn's `u.name` and restore the name slot to NIL.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_dist_spawn_reply,
+    // get_heap_frag_eterm), OTP-29.1.1.
+    pub fn take_spawn_reply_tag(&mut self) -> (Term, Option<arinsal_term::message::NodeFragment>) {
+        debug_assert!(self.info().spawn_pending() && !self.info().is_target());
+        raw::monitor_ext_name::<I, O, S>(self.node).take()
+    }
+
     /// Increase the subscription count on the origin half, returning its old value.
     // Port of erts/emulator/beam/dist.c (erts_monitor_nodes, mdep->u.refc).
     pub fn increment_nodes_monitor(&mut self) -> usize {
@@ -3022,14 +3030,14 @@ impl Link {
     }
 
     /// `erts_link_dist_delete(erts_link_to_other(lnk))` on the proc half of an external link:
-    /// whether the dist half left its connection's list now (or never had a connection), so
-    /// that its reference passes to the caller.
+    /// whether the dist half left its connection's list now and the list's reference passes
+    /// to the caller. An uninserted half has no list owner.
     pub fn dist_delete_other(&self) -> bool {
         let elink = elink_of(self.node).expect("dist delete of an external link");
         // SAFETY: `dist` is written only before the dist half is published.
         let dist = unsafe { (*elink.as_ptr()).dist.as_ref() };
         let Some(dist) = dist else {
-            return true;
+            return false;
         };
         // SAFETY: the dist half lives in the same allocation; this forms a field pointer.
         let node =

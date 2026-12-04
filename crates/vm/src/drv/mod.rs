@@ -644,6 +644,8 @@ const SFLG_BINARY_IO: u32 = 1;
 const SFLG_SOFT_EOF: u32 = 2;
 const SFLG_LINEBUF_IO: u32 = 4;
 const SFLG_EXITING: u32 = 8;
+// Port of erts/emulator/beam/erl_port.h (ERTS_PORT_SFLG_INVALID), OTP-29.1.1.
+const SFLG_INVALID: u32 = 1 << 11;
 const SFLG_STARTED: u32 = 16;
 /// `stop` is running: unlike a closing port, it may still output (io.c:3698).
 const SFLG_STOPPING: u32 = 32;
@@ -1131,7 +1133,11 @@ impl Port {
 
     /// Whether none of the caller's invalid lookup flags is set.
     pub fn valid_state(&self, invalid_state: u32) -> bool {
-        (self.state.load(Ordering::Acquire) ^ SFLG_STARTED) & invalid_state == 0
+        self.port_state() & invalid_state == 0
+    }
+
+    fn port_state(&self) -> u32 {
+        self.state.load(Ordering::Acquire) ^ SFLG_STARTED
     }
 
     /// Port of io.c:542 (erts_open_driver, the `start` call under the port lock).

@@ -74,7 +74,7 @@ fn run(shim: Option<&std::path::Path>, expression: &str) -> (Option<i32>, f64) {
     };
     let started = Instant::now();
     signal("-TERM");
-    let killed_at = started + Duration::from_secs(4);
+    let killed_at = started + Duration::from_secs(4 * arinsal_difftest::timeout_scale());
     let status = loop {
         if let Some(status) = child.0.try_wait().unwrap() {
             break status;

@@ -6,10 +6,14 @@
 use super::{MemorySources, Process, VmError, badarg};
 use arinsal_alloc::alloc_util::{AllocatorInfo, CarrierPoolStats, Strategy};
 use arinsal_etf::OwnedTerm;
-use arinsal_sched::{ErtsMiscAuxWorkArgument, ProcRef, Scheduler};
+use arinsal_sched::{ProcRef, Scheduler};
 use arinsal_term::erl_term::{TagValDef, tag_val_def, tuple_arity, tuple_element};
 use arinsal_term::{Term, global_atoms};
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+
+#[path = "alloc_info/raw.rs"]
+mod raw;
 
 static ALLOC_SIZES_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
@@ -63,6 +67,7 @@ pub(crate) fn system_info(process: &mut Process, selector: Term) -> Option<Resul
 
 // Port of erts/emulator/beam/erl_alloc.c (ErtsAllocInfoReq), OTP-29.1.1.
 struct ErtsAllocInfoReq {
+    refc: AtomicUsize,
     proc: ProcRef<Process>,
     reference: OwnedTerm,
     allocators: Vec<(&'static str, Option<super::AllocatorSystemInfo>)>,
@@ -107,7 +112,9 @@ fn erts_request_alloc_info(
         (arinsal_sched::erts_current_proc_ref(esdp), esdp.no())
     })
     .expect("allocator info BIF runs on a normal scheduler");
-    let request = Arc::new(ErtsAllocInfoReq {
+    let aux_threads = arinsal_erts_process::ssi::erts_no_aux_work_threads() as usize;
+    let request = ErtsAllocInfoReq {
+        refc: AtomicUsize::new(aux_threads - 1),
         proc,
         reference,
         allocators,
@@ -116,27 +123,9 @@ fn erts_request_alloc_info(
         only_sizes,
         internal,
         scheduler: Arc::clone(scheduler),
-    });
-    let aux_threads = arinsal_erts_process::ssi::erts_no_aux_work_threads() as usize;
-    if aux_threads > 2 {
-        scheduler.erts_schedule_multi_misc_aux_work_fn(
-            true,
-            1,
-            aux_threads - 1,
-            reply_alloc_info,
-            Arc::clone(&request),
-        );
-    }
-    send_alloc_info_reply(&request);
+    };
+    raw::request_replies(aux_threads - 1, request);
     Ok(Term::atom(arinsal_term::atoms::TRUE))
-}
-
-// Port of erts/emulator/beam/erl_alloc.c (reply_alloc_info), OTP-29.1.1.
-fn reply_alloc_info(arg: ErtsMiscAuxWorkArgument) {
-    let request = arg
-        .downcast::<Arc<ErtsAllocInfoReq>>()
-        .expect("allocator info aux work argument");
-    send_alloc_info_reply(&request);
 }
 
 // The requester and the queued workers both report the allocator index of the executing thread.

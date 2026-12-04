@@ -4,9 +4,7 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::ptr;
 
-use crate::ssi::ErtsSchedulerSleepInfo;
-
-mod raw;
+pub(crate) mod raw;
 
 /// The result of cleaning or inspecting an `ErtsThrQ_t` queue.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,15 +41,6 @@ impl<T> ThrQueue<T> {
     pub fn new() -> Self {
         Self {
             raw: raw::ErtsThrQ::new(raw::noop_callback(), ptr::null_mut()),
-            item: PhantomData,
-        }
-    }
-
-    /// Initializes a misc aux queue with `notify_aux_work` and its scheduler sleep info.
-    pub fn with_notify(ssi: &'static ErtsSchedulerSleepInfo) -> Self {
-        let arg = ptr::from_ref(ssi).cast_mut().cast::<()>();
-        Self {
-            raw: raw::ErtsThrQ::new(raw::notify_misc_aux_work, arg),
             item: PhantomData,
         }
     }

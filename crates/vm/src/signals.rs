@@ -4,7 +4,7 @@
 use crate::proc_create::raw;
 use crate::process::{ErtsSchedulerData, Message};
 use crate::{Process, VmError};
-use arinsal_sched::{Pid, Priority, RunCtx, Signal, SysTask};
+use arinsal_sched::{Pid, Priority, Signal, SysTask};
 use arinsal_term::{Atom, Term, TermBuilder, TermKind, global_atoms, to_owned};
 use std::sync::OnceLock;
 
@@ -43,10 +43,6 @@ pub(crate) static PF_SPAWN_FUN_SCHED_NS: std::sync::atomic::AtomicU64 =
 
 fn badarg(_name: &str) -> VmError {
     VmError::Freason(arinsal_term::exc::EXC_BADARG)
-}
-
-fn system_limit() -> VmError {
-    VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT)
 }
 
 pub(crate) fn each_list_item(term: Term, mut visit: impl FnMut(Term)) -> Option<()> {
@@ -142,11 +138,11 @@ pub(crate) fn ref_id(term: Term) -> Option<u64> {
 // (erts_internal_dirty_process_handle_signals_1), OTP-29.1.1.
 pub(crate) fn dirty_process_handle_signals(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
+    esdp: &ErtsSchedulerData,
     target: Term,
 ) -> Result<Term, VmError> {
     // erts compares BIF_P with the three dirty signal handler processes.
-    if !ctx.esdp().is_dirty_signal_handler() {
+    if !esdp.is_dirty_signal_handler() {
         process.heap.abi.exc.freason = arinsal_term::exc::EXC_NOTSUP;
         return Ok(Term::NON_VALUE);
     }
@@ -156,14 +152,11 @@ pub(crate) fn dirty_process_handle_signals(
     // `ERTS_BIF_REDS_LEFT(BIF_P)`: the caller's reductions bound the target's signal handling.
     let reds = process.heap.abi.fcalls.max(1);
     let mut used = 0;
-    let result = arinsal_sched::erts_internal_dirty_process_handle_signals_1(
-        ctx.esdp(),
-        pid,
-        |target, state| {
+    let result =
+        arinsal_sched::erts_internal_dirty_process_handle_signals_1(esdp, pid, |target, state| {
             used = reds;
             crate::process::sig_queue::raw::handle_dirty_signals(target, state, &mut used)
-        },
-    );
+        });
     if used != 0 {
         crate::process::bump_fcalls(&mut process.heap.abi.fcalls, used);
     }
@@ -380,7 +373,12 @@ pub(crate) fn monitor_port(
         runtime
             .ports
             .lookup(id, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
-                crate::port::monitor(handle, target_half.take().expect("unregistered monitor"))
+                crate::port::drv_sig::monitor(
+                    process,
+                    me,
+                    handle,
+                    target_half.take().expect("unregistered monitor"),
+                )
             })
     });
     // `!prt || erts_port_monitor(..) == ERTS_PORT_OP_DROPPED`: the origin half stays in the
@@ -1046,16 +1044,17 @@ pub(crate) fn notify_sys_task_executed(
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:2970 (erts_proc_sig_send_group_leader).
 pub(crate) fn erts_proc_sig_send_group_leader(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, Process>,
+    esdp: &ErtsSchedulerData,
     to: Pid,
     leader: Term,
     reference: Term,
 ) {
-    let requester = ctx.pid();
+    let c_p = raw::bif_process_fields(std::ptr::from_mut(process).cast());
+    let requester = c_p.pid();
     let (node, sender) = arinsal_sched::erts_sig_group_leader(leader, requester.into(), reference);
     let sender = sender.expect("group leader signal has a sender");
     let op = arinsal_term::message::sigtag::OP_GROUP_LEADER;
-    let failed = match ctx.signal_node(to, node, op) {
+    let failed = match arinsal_sched::erts_proc_sig_send_signal_node(esdp, c_p, to, node, op) {
         Ok(()) => sender.finish(elevate_sig_handling_prio(process, to, None)),
         Err(_) => {
             drop(sender);
@@ -1063,7 +1062,7 @@ pub(crate) fn erts_proc_sig_send_group_leader(
         }
     };
     if failed {
-        group_leader_reply(process, ctx, requester, reference, false);
+        group_leader_reply(process, esdp, requester, reference, false);
     }
 }
 
@@ -1071,13 +1070,13 @@ pub(crate) fn erts_proc_sig_send_group_leader(
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:5294 (handle_group_leader).
 pub(crate) fn handle_group_leader(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, Process>,
+    esdp: &ErtsSchedulerData,
     signal: arinsal_sched::GroupLeaderRequest,
 ) {
     signal.handle(|leader, reply_to, reference| {
         let success = crate::natives::bif::erts_set_group_leader(process, leader);
         if let Some(requester) = Pid::from_term(reply_to) {
-            group_leader_reply(process, ctx, requester, reference, success);
+            group_leader_reply(process, esdp, requester, reference, success);
         }
     });
 }
@@ -1086,14 +1085,13 @@ pub(crate) fn handle_group_leader(
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:5261-5292 (group_leader_reply), OTP-29.1.1.
 fn group_leader_reply(
     process: &mut Process,
-    ctx: &RunCtx<'_, Process>,
+    esdp: &ErtsSchedulerData,
     requester: Pid,
     reference: Term,
     success: bool,
 ) {
-    let esdp = ctx.esdp();
     arinsal_sched::erts_proc_lookup(esdp, requester, |rp| {
-        let current = if requester == ctx.pid() {
+        let current = if Some(requester) == process.self_pid() {
             Some(std::ptr::from_mut(process))
         } else {
             None
@@ -1407,47 +1405,34 @@ pub(crate) fn send_noproc_down_half(
 /// message to the requester.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:3625 (is_alive_response), OTP-29.1.1.
 pub(crate) fn alive_response(
-    ctx: &mut RunCtx<'_, crate::Process>,
-    requester: Pid,
-    id: u64,
+    esdp: &ErtsSchedulerData,
+    mut node: crate::process::MessageNode,
     alive: bool,
 ) {
-    // erts patches the reply the requester prepared in the signal's fragment; the target's
-    // heap is not used.
-    let mut heap = arinsal_term::message::MessageHeapBlock::with_words(3 + 3);
-    let reference = Term::local_ref(&mut heap, arinsal_sched::unique::ordinary_ref_words(id));
-    let tuple = TermBuilder::new(&mut heap).tuple2(
-        reference,
-        Term::atom(if alive {
-            arinsal_term::atoms::TRUE
-        } else {
-            arinsal_term::atoms::FALSE
-        }),
-    );
-    let message = Message::from_heap_block(tuple, heap);
-    match ctx.send(requester, message) {
-        Ok(()) | Err(arinsal_sched::Error::NoProcess) => {}
-        Err(error) => panic!("an is_alive reply has no send error except NoProcess: {error}"),
-    }
+    let requester = Message::is_alive_reply(&mut node, alive);
+    arinsal_sched::erts_proc_lookup(esdp, requester, |rp| {
+        let _ = arinsal_sched::erts_queue_message(esdp, rp.proc_ref(), 0, node);
+    });
 }
 
 // Port of erts/emulator/beam/erl_bif_info.c:4049 (erts_internal_is_process_alive_2), OTP-29.1.1.
 pub(crate) fn is_process_alive_2(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
+    esdp: &ErtsSchedulerData,
     pid: Term,
     reference: Term,
 ) -> Result<Term, VmError> {
     let pid = Pid::from_term(pid).ok_or_else(|| badarg("is_process_alive/2"))?;
-    let id = ref_id(reference).ok_or_else(|| badarg("is_process_alive/2"))?;
+    let c_p = raw::bif_process_fields(std::ptr::from_mut(process).cast());
+    let request = crate::process::MessageNode::new_is_alive_request(reference, c_p.pid().into());
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:3027 (erts_proc_sig_send_is_alive_request):
     // queue the signal; a target that is gone is answered here, on the requester itself.
-    match ctx.signal(
+    match arinsal_sched::erts_proc_sig_send_signal_node(
+        esdp,
+        c_p,
         pid,
-        Signal::IsAlive {
-            requester: ctx.pid(),
-            id,
-        },
+        request,
+        arinsal_term::message::sigtag::OP_IS_ALIVE,
     ) {
         Ok(()) => {
             elevate_sig_handling_prio(process, pid, None);
@@ -1459,15 +1444,13 @@ pub(crate) fn is_process_alive_2(
             // `erts_internal:is_process_alive/1` bound before this call is in that queue too, so
             // the reply lands after it; put straight into the message queue it lands before the
             // marker and `receive {Ref, Res}` never sees it.
-            let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-            let reply = TermBuilder::new(&mut heap)
-                .tuple(&[reference, Term::atom(arinsal_term::atoms::FALSE)])
-                .map_err(|_| system_limit())?;
-            ctx.send(ctx.pid(), Message::copy_from(reply)?)
+            let mut reply = error.into_node();
+            Message::is_alive_reply(&mut reply, false);
+            arinsal_sched::erts_queue_message(esdp, c_p, arinsal_sched::ERTS_PROC_LOCK_MAIN, reply)
                 .map_err(|error| VmError::Unsupported(format!("alive reply: {error}")))?;
             // Port of erl_bif_info.c:4053-4056: if we have incoming signals, handle them
             // before returning `ok`.
-            if ctx.has_incoming_signals() {
+            if c_p.has_incoming_signals() {
                 return Err(VmError::TrapExport(crate::ExportTrap::new(
                     crate::natives::sys::bif_handle_signals_return_export(),
                     vec![
@@ -1490,7 +1473,7 @@ pub(crate) fn is_process_alive_2(
 // number; the one that drops it to zero does `erts_send_sys_msg_proc`.
 pub(crate) fn trace_delivered(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
+    esdp: &ErtsSchedulerData,
     target: Term,
 ) -> Result<Term, VmError> {
     if target != Term::atom(arinsal_term::atoms::ALL) && Pid::from_term(target).is_none() {
@@ -1503,22 +1486,11 @@ pub(crate) fn trace_delivered(
         to_owned(target).map_err(|_| badarg("trace_delivered/1"))?,
         to_owned(reference).map_err(|_| badarg("trace_delivered/1"))?,
     ]);
-    let caller = ctx.pid();
-    let refc = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(
-        ctx.esdp().scheduler_count().max(1),
-    ));
-    ctx.erts_schedule_multi_misc_aux_work(move |_| {
-        if refc.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) != 1 {
-            return;
-        }
-        let Ok(message) = Message::system_message_owned(&reply) else {
-            return;
-        };
-        // erts_send_sys_msg_proc(rp->common.id, rp->common.id, msg, bp).
-        crate::erl_trace::send_sys_msg_proc(caller, caller, message);
-    });
+    trace_delivered_raw::schedule(esdp, reply);
     Ok(reference)
 }
+
+mod trace_delivered_raw;
 
 #[cfg(test)]
 mod task_latency_tests {

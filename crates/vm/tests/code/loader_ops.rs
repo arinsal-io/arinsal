@@ -52,6 +52,34 @@ fn loader_ops_on_load_crashes() {
 }
 
 #[test]
+fn prepare_loading_rejects_a_mismatched_module_name_like_erl() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping prepare_loading module-name differential test");
+        return;
+    };
+    let beam = reference
+        .compile_named(
+            "loader_ops_object_name",
+            "-module(loader_ops_object_name). -export([run/0]). run() -> ok.",
+            &[],
+        )
+        .unwrap();
+    let args = [
+        OwnedTerm::atom("loader_ops_requested_name"),
+        OwnedTerm::Binary(beam),
+    ];
+    let expected = reference.call("erts_internal", "prepare_loading", &args);
+    let mut vm = crate::common::node();
+    let mut heap = arinsal_term::VecHeap::new();
+    let terms = args.map(|arg| from_owned(&arg, &mut heap).unwrap());
+    let actual = vm
+        .eval_scheduled("erts_internal", "prepare_loading", &terms, 1)
+        .unwrap()
+        .term;
+    compare(&CallResult::Ok(actual), &expected, CompareMode::Exact).unwrap();
+}
+
+#[test]
 fn loader_ops_bif3_guard_matches_erl() {
     let Ok(reference) = RefErl::start() else {
         eprintln!("erl unavailable; skipping loader_ops bif3 differential test");

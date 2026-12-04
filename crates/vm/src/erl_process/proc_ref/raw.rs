@@ -1,6 +1,6 @@
 // Port of erts/emulator/beam/erl_process.c (erts_schedule), OTP-29.1.1.
 use super::{CP, ErasedProcPtr, ProcPtr, ProcRef, SignalProbe, TaskCell};
-use crate::erl_process::{ProcBtm, ProcShared, Process, SignalMessage, Task};
+use crate::erl_process::{ProcBtm, ProcShared, ProcStatus, Process, SignalMessage, Task};
 use crate::process_lock::ErtsProcLocks;
 use crate::process_lock::flags::{self, ErtsProcLock};
 use arinsal_alloc::typed::{ErtsAlcType, fix_alloc_payload_at, fix_free_payload_at};
@@ -11,9 +11,15 @@ use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 impl<T: Task> Process<T> {
+    // Port of erts/emulator/beam/erl_process.c:13485 (set_self_exiting), OTP-29.1.1.
+    pub(crate) fn set_exit_reason(&self, reason: arinsal_term::Term) {
+        // SAFETY: set_self_exiting holds all process locks and owns this exception field.
+        unsafe { (*self.native_abi_ptr().cast_mut()).exc.fvalue = reason.tagged_word() };
+    }
+
     /// `c_p->common.timer`: the receive timer word.
     // Port of erts/emulator/beam/erl_hl_timer.h (ERTS_PTMR_INIT), OTP-29.1.1.
     #[inline(always)]
@@ -29,6 +35,40 @@ impl<T: Task> Process<T> {
         assert!(self.cell.is_owned());
         // SAFETY: the recipient holds MAIN and its task is initialized.
         unsafe { (*self.native_abi_ptr().cast_mut()).flags |= arinsal_term::pflags::F_USING_DB };
+    }
+
+    /// `p->common.refc.atmc`, at its erts offset in the native prefix.
+    // Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon.refc), OTP-29.1.1.
+    #[inline(always)]
+    pub(super) fn refc(&self) -> &AtomicUsize {
+        // SAFETY: a `Process<T>` reference exists only after its prefix was written; the count
+        // is atomic and the prefix is `!Unpin`, so no `&mut` to the process excludes this read.
+        unsafe { &(*self.native_abi_ptr()).refc }
+    }
+
+    /// `p->common.tracee.all_trace_flags` (`ERTS_P_ALL_TRACE_FLAGS`), at its erts offset in the
+    /// native prefix.
+    // Port of erts/emulator/beam/erl_ptab.h (ErtsTracee.all_trace_flags), OTP-29.1.1.
+    #[inline(always)]
+    pub fn trace_flags_word(&self) -> &AtomicU32 {
+        // SAFETY: the initialized task contains its native prefix at the checked offset.
+        unsafe { &(*self.native_abi_ptr()).all_trace_flags }
+    }
+
+    /// `p->common.u.alive.started_interval`: the process table interval at creation.
+    // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_new_element), OTP-29.1.1.
+    #[inline(always)]
+    pub fn started_interval(&self) -> u64 {
+        // SAFETY: written before publication and never again.
+        unsafe { (*self.native_abi_ptr()).started_interval }
+    }
+
+    /// `p->rcount` under the STATUS lock whose guarded data is `status`.
+    // Port of erts/emulator/beam/erl_process.h (`Process.rcount`, ERTS_PROC_LOCK_STATUS),
+    // OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn rcount_mut<'s>(&self, status: &'s mut ProcStatus) -> &'s mut u32 {
+        rcount_mut(self.native_abi_ptr(), status)
     }
 
     #[inline(always)]
@@ -97,6 +137,22 @@ impl<T: Task> Process<T> {
 }
 
 impl<M: SignalMessage> SignalProbe<M> {
+    /// `p->rcount` of the probed process under the STATUS lock whose guarded data is `status`.
+    // Port of erts/emulator/beam/erl_process.h (`Process.rcount`, ERTS_PROC_LOCK_STATUS),
+    // OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn rcount_mut<'s>(&self, status: &'s mut ProcStatus) -> &'s mut u32 {
+        rcount_mut(self.native, status)
+    }
+
+    /// `p->common.tracee.all_trace_flags` of the probed process.
+    // Port of erts/emulator/beam/erl_ptab.h (ErtsTracee.all_trace_flags), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn native_trace_flags_word(&self) -> &AtomicU32 {
+        // SAFETY: the process owns its probe and its native prefix outlives the probe.
+        unsafe { &(*self.native).all_trace_flags }
+    }
+
     /// `c_p->common.timer`: the receive timer word.
     // Port of erts/emulator/beam/erl_hl_timer.h (ERTS_PTMR_INIT), OTP-29.1.1.
     #[inline(always)]
@@ -129,6 +185,16 @@ impl<M: SignalMessage> SignalProbe<M> {
         // SAFETY: MAIN excludes writes; all three initialized words have integer representation.
         unsafe { (*(*self.native).u.get()).initial }
     }
+}
+
+/// The `rcount` word of the native prefix at `native`, borrowed for as long as the STATUS
+/// guard data of the same process.
+#[inline(always)]
+fn rcount_mut(native: *const NativeAbi, _status: &mut ProcStatus) -> &mut u32 {
+    // SAFETY: `native` is the live prefix of the process whose STATUS lock is held, so no other
+    // thread reads or writes `rcount` while the guard is borrowed. The word is an `UnsafeCell`
+    // in a `!Unpin` prefix, so the owner's `&mut` to the process asserts no uniqueness over it.
+    unsafe { &mut *NativeAbi::rcount_ptr(native) }
 }
 
 // SAFETY: `release` is written only by the scheduler after the process table entry is
@@ -624,12 +690,12 @@ impl<T: Task> Process<T> {
         unsafe {
             self.tracee.write(|refs| {
                 let result = change(refs);
-                let sensitive = self.trace_flags.load(Ordering::Relaxed) & sensitive;
+                let sensitive = self.trace_flags_word().load(Ordering::Relaxed) & sensitive;
                 refs.retain(|reference| reference.flags() != u64::from(sensitive));
                 let flags = refs
                     .iter()
                     .fold(0, |all, reference| all | reference.flags());
-                self.trace_flags.store(
+                self.trace_flags_word().store(
                     if sensitive != 0 {
                         sensitive
                     } else {
@@ -654,7 +720,7 @@ impl<T: Task> Process<T> {
                     reference.set_mark(sensitive, on);
                     flags |= reference.flags() as u32;
                 }
-                self.trace_flags
+                self.trace_flags_word()
                     .store(if on { sensitive } else { flags }, Ordering::Release);
             });
         }

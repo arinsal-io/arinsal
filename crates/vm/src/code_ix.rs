@@ -137,7 +137,7 @@ impl CodePermission {
                                 .expect("permission release runs on a normal scheduler")
                         })
                         .expect("permission release runs on a scheduler");
-                    arinsal_sched::erts_schedule_misc_aux_work(scheduler_id, func, Box::new(arg));
+                    raw::schedule_code_mod_aux(scheduler_id, func, arg);
                 }
             }
         }

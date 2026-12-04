@@ -211,7 +211,7 @@ impl Process {
             if let Some(check) = exceeded
                 && reached_max_heap_size(self, limit, check)
             {
-                self.erts_set_self_exiting_c_p(Term::atom(arinsal_term::atoms::KILLED));
+                self.erts_set_self_exiting(Term::atom(arinsal_term::atoms::KILLED));
                 crate::proc_create::raw::set_proc_state_gc(self, false);
                 return arinsal_term::GcStats {
                     reductions: self.delay_garbage_collection(min_free, fcalls),

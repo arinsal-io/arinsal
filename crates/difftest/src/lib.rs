@@ -440,6 +440,26 @@ fn is_echild(error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::ECHILD)
 }
 
+/// Factor by which every hang limit of a differential test is stretched.
+///
+/// `DIFFTEST_TIMEOUT_SCALE` wins. An aarch64 test process on a host that registers qemu-user for
+/// aarch64 runs emulated, and so does the aarch64 reference `erl` it starts: 10-20x slower than
+/// the native limits assume (the Arinsal side is a debug build on top of that).
+pub fn timeout_scale() -> u64 {
+    if let Some(scale) = std::env::var("DIFFTEST_TIMEOUT_SCALE")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&scale| scale >= 1)
+    {
+        return scale;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if std::path::Path::new("/proc/sys/fs/binfmt_misc/qemu-aarch64").exists() {
+        return 20;
+    }
+    1
+}
+
 fn spawn(ebin: &std::path::Path, erl_args: &[String]) -> Result<Process, Error> {
     let mut command =
         crate::reference::erl().ok_or_else(|| Error::Protocol("OTP erlexec unavailable".into()))?;
@@ -460,6 +480,11 @@ fn spawn(ebin: &std::path::Path, erl_args: &[String]) -> Result<Process, Error> 
         .stderr(Stdio::null());
     #[cfg(target_os = "linux")]
     raw::set_parent_death_signal(&mut command);
+    // The server stretches its call deadlines by the same factor as the tests' own hang limits.
+    let scale = timeout_scale();
+    if scale != 1 {
+        command.env("DIFFTEST_TIMEOUT_SCALE", scale.to_string());
+    }
     let mut child = command.spawn()?;
     let stdin = child.stdin.take().unwrap();
     let mut stdout = child.stdout.take().unwrap();

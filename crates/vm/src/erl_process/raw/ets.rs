@@ -1,6 +1,6 @@
 //! Port of erts/emulator/beam/erl_db.c (scheduler ETS accounting), OTP-29.1.1.
 
-use crate::erl_process::{Inner, Scheduler, Task};
+use crate::erl_process::{Scheduler, Task};
 
 impl<T: Task> Scheduler<T> {
     /// Sum the atomic `ets_tables.count` fields of all normal schedulers.
@@ -31,17 +31,5 @@ impl<T: Task> Scheduler<T> {
                 }
             }
         });
-    }
-}
-
-impl<T: Task> Inner<T> {
-    pub(crate) fn erts_db_shutdown(&self) {
-        for slot in self.scheduler_data {
-            let esdp = slot.get();
-            // SAFETY: the shutdown path has waited for all started schedulers to suspend.
-            if let Some(esdp) = unsafe { esdp.as_ref() } {
-                T::erts_db_shutdown(esdp);
-            }
-        }
     }
 }

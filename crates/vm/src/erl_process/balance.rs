@@ -91,6 +91,17 @@ pub(crate) const FLG_HALTING: u32 = 1 << (FLG_BASE2 + 9);
 pub(crate) const RUNQ_QMASK: u32 = (1 << PRIO_LEVELS) - 1;
 pub(crate) const PROC_QMASK: u32 = (1 << PROC_PRIO_LEVELS) - 1;
 pub(crate) const PORT_BIT: u32 = 1 << PORT_PRIO_LEVEL;
+
+/// A halting run queue counts only its ports.
+// Port of erts/emulator/beam/erl_process.c:117 (runq_got_work_to_execute_flags), OTP-29.1.1.
+#[inline]
+pub(crate) fn runq_got_work_to_execute_flags(flags: u32) -> bool {
+    if flags & FLG_HALTING != 0 {
+        return flags & PORT_BIT != 0;
+    }
+    flags & (RUNQ_QMASK | FLG_MISC_OP) != 0
+}
+
 const MIGRATION_QMASKS: u32 = EMIGRATE_QMASK | IMMIGRATE_QMASK | EVACUATE_QMASK;
 const MIGRATION_INFO: u32 =
     MIGRATION_QMASKS | FLG_INACTIVE | FLG_OUT_OF_WORK | FLG_HALFTIME_OUT_OF_WORK;
@@ -390,15 +401,10 @@ impl RunQueueBalance {
         self.flags.load(Ordering::Relaxed) & PROC_QMASK
     }
 
-    /// `runq_got_work_to_execute_flags`: a halting run queue counts only its ports.
-    // Port of erts/emulator/beam/erl_process.c:117 (runq_got_work_to_execute_flags), OTP-29.1.1.
+    /// Read the run-queue flags and test for runnable work.
     #[inline]
     pub(crate) fn has_runnable_work(&self) -> bool {
-        let flags = self.flags.load(Ordering::Acquire);
-        if flags & FLG_HALTING != 0 {
-            return flags & PORT_BIT != 0;
-        }
-        flags & (RUNQ_QMASK | FLG_MISC_OP) != 0
+        runq_got_work_to_execute_flags(self.flags.load(Ordering::Acquire))
     }
 
     /// Processes and ports queued on this run queue (`rq->len`).
@@ -698,24 +704,17 @@ impl<T: Task> Balance<T> {
     /// The sleep of `runq_supervisor` while there is nothing to supervise: reset
     /// `runq_supervision_event`, look again, wait. Returns the run queues to supervise.
     // Port of erts/emulator/beam/erl_process.c:5766-5779 (runq_supervisor), OTP-29.1.1.
-    pub(crate) fn runq_supervisor_wait(&self, stopped: impl Fn() -> bool) -> usize {
+    pub(crate) fn runq_supervisor_wait(&self) -> usize {
         let event = RUNQ_SUPERVISION_EVENT.get().unwrap();
         RUNQ_SUPERVISOR_SLEEPING.store(true, Ordering::Relaxed);
         loop {
             event.reset();
             let no_rqs = self.no_runqs_to_supervise();
-            if no_rqs != 0 || stopped() {
+            if no_rqs != 0 {
                 RUNQ_SUPERVISOR_SLEEPING.store(false, Ordering::Relaxed);
                 return no_rqs;
             }
             event.wait();
-        }
-    }
-
-    /// Wake the run-queue supervisor out of its event wait so it sees a stopped runtime.
-    pub(crate) fn wake_runq_supervisor(&self) {
-        if let Some(event) = RUNQ_SUPERVISION_EVENT.get() {
-            event.signal();
         }
     }
 

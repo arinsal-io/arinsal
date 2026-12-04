@@ -6,11 +6,11 @@
 //! ERTS_SET_DEFAULT_SPAWN_OPTS), OTP-29.1.1. Creation works from the parent (`c_p`) alone: the
 //! child is allocated, its heap sized and filled, its links and monitors installed, and it is
 //! queued on the calling scheduler's run queue. Only tracing and seq_trace reach the scheduler's
-//! data, through `with_sched`, as the trace calls of `erl_create_process` take the tracer through
+//! data through `c_p`, as the trace calls of `erl_create_process` take the tracer through
 //! the scheduler. `erts_internal:suspend_process/2` is `bif_table[].f` (`BIF_RET` of
 //! `erts_internal_suspend_process_2`; `maybe_elevate_sig_handling_prio` is the send path).
 
-use crate::natives::bif::{badarg, bif_ret, with_sched};
+use crate::natives::bif::{badarg, bif_ret};
 use crate::proc_create::AliasMode;
 use crate::process::{MaxHeap, Message, Runtime};
 use crate::{Process, VmError};
@@ -308,7 +308,6 @@ struct UnscheduledChild {
 // added to the parent's run queue last.
 pub(crate) fn erl_create_process(
     parent: &mut Process,
-    reg: *mut u64,
     module: Term,
     function: Term,
     args: Term,
@@ -351,15 +350,7 @@ pub(crate) fn erl_create_process(
     )?;
     let pid = spawned.pid();
     let pid_term = pid.to_term().ok_or(CreateError::SystemLimit)?;
-    with_sched(parent, reg, |_, parent, ctx| {
-        crate::trace::erl_create_process_tracer_refs(
-            parent,
-            ctx,
-            &mut spawned,
-            parent_pid,
-            so.link,
-        );
-    })?;
+    crate::trace::erl_create_process_tracer_refs(parent, &mut spawned, parent_pid, so.link);
     if crate::trace::spawn_interested(parent, parent_pid, &spawned) {
         trace_spawn(parent, &spawned, (module, function, args), so.link)?;
     }
@@ -716,8 +707,8 @@ pub(crate) extern "C" fn erts_internal_suspend_process_2(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    crate::natives::bif::bif_sched(c_p, reg, i, |_, process, ctx, [pid, options]| {
-        crate::natives::proc::suspend_process(process, ctx, pid, options)
+    crate::natives::bif::bif_process(c_p, reg, i, |process, [pid, options]| {
+        crate::natives::proc::suspend_process(process, pid, options)
     })
 }
 
