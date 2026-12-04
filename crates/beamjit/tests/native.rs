@@ -101,31 +101,11 @@ impl ModuleEnv for TestEnv {
         Ok((u64::from(index) << 6) | 0x0b)
     }
 
-    fn add_literal(&self, _index: u32, _word: u64) -> Result<(), String> {
-        Ok(())
-    }
-
-    fn literal(&self, beam: &BeamFile, index: i64) -> Result<u64, String> {
-        let Ok(index) = usize::try_from(index) else {
-            return Ok(0);
-        };
-        if index >= beam.literals.len() {
-            return Ok(0);
-        }
-        beam.literal(index as u32)
-            .map(|_| 0)
-            .map_err(|error| error.to_string())
-    }
-
     fn import(&self, beam: &BeamFile, index: u32) -> Result<u32, String> {
         beam.imports
             .get(index as usize)
             .map(|_| index)
             .ok_or_else(|| format!("import index {index} is out of range"))
-    }
-
-    fn zero_capture_fun(&self, _beam: &BeamFile, lambda: u32) -> Result<u64, String> {
-        Ok(0x1000 + 16 * u64::from(lambda))
     }
 
     fn send_export_entry(&self) -> usize {

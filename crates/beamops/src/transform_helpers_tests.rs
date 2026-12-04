@@ -83,7 +83,15 @@ fn select_val_sorts_the_values_and_splits_the_labels() {
         eprintln!("erl unavailable; skipping");
         return;
     };
-    let mut st = LoaderState::new(&beam, BeamOpAllocator::new(), None, 0).unwrap();
+    let mut st = LoaderState::new(
+        &beam,
+        crate::BeamFileLiterals::read(&beam).unwrap(),
+        BeamOpAllocator::new(),
+        None,
+        0,
+        crate::declared_bif_imports(&beam),
+    )
+    .unwrap();
     let rest = op_with(&mut st, &pairs(&[(5, 50), (3, 30), (9, 90)]));
     let op =
         generators::select_val(&mut st, arg(TAG_X, 0), arg(TAG_F, 1), arg(TAG_U, 6), rest).unwrap();
@@ -112,7 +120,15 @@ fn jump_tab_fills_gaps_with_the_failure_label() {
         eprintln!("erl unavailable; skipping");
         return;
     };
-    let mut st = LoaderState::new(&beam, BeamOpAllocator::new(), None, 0).unwrap();
+    let mut st = LoaderState::new(
+        &beam,
+        crate::BeamFileLiterals::read(&beam).unwrap(),
+        BeamOpAllocator::new(),
+        None,
+        0,
+        crate::declared_bif_imports(&beam),
+    )
+    .unwrap();
     let rest = op_with(&mut st, &pairs(&[(10, 1), (12, 2), (13, 3)]));
     assert!(predicates::use_jump_tab(&mut st, arg(TAG_U, 6), rest, 3));
     let op =
@@ -130,7 +146,15 @@ fn map_key_sort_orders_keys_like_a_flatmap() {
         eprintln!("erl unavailable; skipping");
         return;
     };
-    let mut st = LoaderState::new(&beam, BeamOpAllocator::new(), None, 0).unwrap();
+    let mut st = LoaderState::new(
+        &beam,
+        crate::BeamFileLiterals::read(&beam).unwrap(),
+        BeamOpAllocator::new(),
+        None,
+        0,
+        crate::declared_bif_imports(&beam),
+    )
+    .unwrap();
     let rest = op_with(
         &mut st,
         &[
@@ -162,12 +186,52 @@ fn map_key_sort_orders_keys_like_a_flatmap() {
 }
 
 #[test]
+fn new_small_map_lit_reuses_the_dynamic_key_tuple() {
+    let Some(beam) = lists_beam() else {
+        eprintln!("erl unavailable; skipping");
+        return;
+    };
+    let mut st = LoaderState::new(
+        &beam,
+        crate::BeamFileLiterals::read(&beam).unwrap(),
+        BeamOpAllocator::new(),
+        None,
+        0,
+        crate::declared_bif_imports(&beam),
+    )
+    .unwrap();
+    let first = op_with(&mut st, &[arg(TAG_I, 3), arg(TAG_X, 1)]);
+    let second = op_with(&mut st, &[arg(TAG_I, 3), arg(TAG_X, 2)]);
+    let third = op_with(&mut st, &[arg(TAG_I, 7), arg(TAG_X, 3)]);
+    let emit = |st: &mut LoaderState, rest| {
+        let op =
+            generators::new_small_map_lit(st, arg(TAG_X, 0), arg(TAG_U, 4), arg(TAG_U, 2), rest)
+                .unwrap();
+        let key = st.ops.op(op).a(2);
+        assert_eq!(key.ty, TAG_Q);
+        key.val as i64
+    };
+    // `gen.new_small_map_lit` passes deduplicate=1 to `beamfile_add_literal` in both JITs.
+    assert_eq!(emit(&mut st, first), -1);
+    assert_eq!(emit(&mut st, second), -1);
+    assert_eq!(emit(&mut st, third), -2);
+}
+
+#[test]
 fn registers_compare_without_their_type_index() {
     let Some(beam) = lists_beam() else {
         eprintln!("erl unavailable; skipping");
         return;
     };
-    let mut st = LoaderState::new(&beam, BeamOpAllocator::new(), None, 0).unwrap();
+    let mut st = LoaderState::new(
+        &beam,
+        crate::BeamFileLiterals::read(&beam).unwrap(),
+        BeamOpAllocator::new(),
+        None,
+        0,
+        crate::declared_bif_imports(&beam),
+    )
+    .unwrap();
     let typed = arg(TAG_X, 3 | (5 << 10));
     assert!(predicates::equal(&mut st, typed, arg(TAG_X, 3)));
     assert!(!predicates::distinct(&mut st, typed, arg(TAG_X, 3)));
@@ -193,7 +257,15 @@ fn bs_match_with_an_unknown_command_becomes_bad_bs_match() {
         eprintln!("erl unavailable; skipping");
         return;
     };
-    let mut st = LoaderState::new(&beam, BeamOpAllocator::new(), None, 0).unwrap();
+    let mut st = LoaderState::new(
+        &beam,
+        crate::BeamFileLiterals::read(&beam).unwrap(),
+        BeamOpAllocator::new(),
+        None,
+        0,
+        crate::declared_bif_imports(&beam),
+    )
+    .unwrap();
     let unknown = arg(TAG_A, am("hibernate"));
     let rest = op_with(&mut st, &[unknown]);
     let op =

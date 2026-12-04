@@ -1,11 +1,11 @@
 //! The part of `LoaderState` (erts/emulator/beam/beam_load.h, jit/asm_load.c) that the transform
 //! engine and its predicates and generators use, and the generated engine itself.
 
-use crate::NewLiteral;
 use crate::beam_op::*;
+use crate::{BeamFileLiterals, LoadCodeError};
 use arinsal_beam::BeamFile;
-use arinsal_etf::{BigInt, OwnedTerm};
-use arinsal_term::{Atom, Term, VecHeap, from_owned, global_atoms};
+use arinsal_term::{Atom, Term};
+use std::num::NonZeroUsize;
 
 /// `TE_OK`, `TE_FAIL` and `TE_SHORT_WINDOW`: what `erts_transform_engine` returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +44,16 @@ pub(crate) struct ImportEntry {
     pub arity: u32,
 }
 
+/// A resolved `bif_table` entry in `LoaderState::bif_imports`.
+// Port of erts/emulator/beam/jit/asm_load.c (beam_load_prepare_emit), OTP-29.1.1.
+#[derive(Clone, Copy, Debug)]
+pub struct BifImport {
+    /// Number installed on the active export.
+    pub number: u16,
+    /// BIF entry point used by `beam_load_emit_op`, present when loading in a node.
+    pub function: Option<NonZeroUsize>,
+}
+
 /// `Label`: what the loader remembers per label.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Label {
@@ -54,125 +64,34 @@ pub(crate) struct Label {
     pub lambda_index: Option<usize>,
 }
 
-/// The module's literals: `beam.literals` and the terms the loader adds. The file's literals
-/// are decoded when a predicate or generator asks for them: erts decodes them all in
-/// `beamfile_read`, and the loader of this runtime does so for the module it builds.
-pub(crate) struct Literals<'a> {
-    beam: &'a BeamFile,
-    /// The literal area.
-    pub heap: VecHeap,
-    owned: Vec<Option<OwnedTerm>>,
-    terms: Vec<Option<Term>>,
-    pub extra: Vec<NewLiteral>,
-    extra_terms: Vec<Option<Term>>,
-    /// `BeamFile_Record.def_literal` of each record: the literal index.
-    pub record_defs: Vec<u64>,
-}
-
-impl<'a> Literals<'a> {
-    /// Port of erts/emulator/beam/beam_file.c (parse_record_chunk), OTP-29.1.1: the records'
-    /// definitions are literals appended after the literal chunk.
-    pub(crate) fn new(beam: &'a BeamFile) -> Option<Self> {
-        let mut literals = Self {
-            beam,
-            heap: VecHeap::new_literal(),
-            owned: vec![None; beam.literals.len()],
-            terms: vec![None; beam.literals.len()],
-            extra: Vec::new(),
-            extra_terms: Vec::new(),
-            record_defs: Vec::new(),
-        };
-        for index in 0..beam.records.len() {
-            // `def_literal` is the index `beamfile_add_literal` returned.
-            let literal = literals.add(NewLiteral::Record {
-                index: index as u32,
-            });
-            literals.record_defs.push(literal);
-        }
-        Some(literals)
-    }
-
-    /// The number of literals: `beam.literals.count`.
-    pub(crate) fn len(&self) -> usize {
-        self.terms.len() + self.extra.len()
-    }
-
-    /// `beamfile_get_literal` as a structure: the heap-independent value of a file literal.
-    /// `None` for the literals the loader added: none of them is a float, a map or a list of
-    /// flags.
-    pub(crate) fn owned(&mut self, index: u64) -> Option<&OwnedTerm> {
-        let slot = self.owned.get_mut(index as usize)?;
-        if slot.is_none() {
-            *slot = Some(self.beam.literal(index as u32).ok()?);
-        }
-        slot.as_ref()
-    }
-
-    /// `beamfile_get_literal`.
-    pub(crate) fn term(&mut self, index: u64) -> Option<Term> {
-        let index = index as usize;
-        if index < self.terms.len() {
-            if let Some(term) = self.terms[index] {
-                return Some(term);
-            }
-            // Port of erts/emulator/beam/beam_file.c (parse_decompressed_literals): the term of a
-            // file literal is the one `erts_decode_ext` builds.
-            let raw = self.beam.literals.get(index)?;
-            let term = arinsal_term::decode_literal(&raw.0, &mut self.heap)?;
-            self.terms[index] = Some(term);
-            return Some(term);
-        }
-        let at = index - self.terms.len();
-        if let Some(Some(term)) = self.extra_terms.get(at) {
-            return Some(*term);
-        }
-        let term = match self.extra.get(at)? {
-            NewLiteral::Bignum(text) => {
-                let value = OwnedTerm::BigInt(text.parse::<BigInt>().ok()?);
-                from_owned(&value, &mut self.heap).ok()?
-            }
-            _ => return None,
-        };
-        self.extra_terms[at] = Some(term);
-        Some(term)
-    }
-
-    /// `beamfile_add_literal`: the index of the new literal.
-    pub(crate) fn add(&mut self, literal: NewLiteral) -> u64 {
-        self.extra.push(literal);
-        self.extra_terms.push(None);
-        (self.terms.len() + self.extra.len() - 1) as u64
-    }
-}
-
-/// `LoaderState`.
-pub(crate) struct LoaderState<'a> {
+/// File, imports and transient state shared by the transform and module assembler.
+pub struct LoaderState<'a> {
     /// `genop`: the head of the generic instruction chain.
-    pub genop: Option<OpId>,
+    pub(crate) genop: Option<OpId>,
     /// `op_allocator`.
-    pub ops: BeamOpAllocator,
+    pub(crate) ops: BeamOpAllocator,
     /// `beam`.
-    pub beam: &'a BeamFile,
+    pub(crate) beam: &'a BeamFile,
     /// `beam.imports`.
-    pub imports: Vec<ImportEntry>,
-    /// `bif_imports`: the `bif_table` index of an imported BIF.
-    pub bif_imports: Vec<Option<u16>>,
+    pub(crate) imports: Vec<ImportEntry>,
+    /// `bif_imports`: the resolved `bif_table` entry of an imported BIF.
+    pub(crate) bif_imports: Vec<Option<BifImport>>,
     /// `labels`.
-    pub labels: Vec<Label>,
+    pub(crate) labels: Vec<Label>,
     /// `lambda_literals`.
-    pub lambda_literals: Vec<Option<u64>>,
+    pub(crate) lambda_literals: Vec<Option<u64>>,
     /// `beam.literals` and what generators add.
-    pub literals: Literals<'a>,
+    pub literals: BeamFileLiterals,
     /// `may_load_nif`.
-    pub may_load_nif: bool,
+    pub(crate) may_load_nif: bool,
     /// `load_hdr->are_nifs`.
-    pub are_nifs: Option<Vec<bool>>,
+    pub(crate) are_nifs: Option<Vec<bool>>,
     /// `function_number`.
-    pub function_number: usize,
+    pub(crate) function_number: usize,
     /// `load_hdr->debugger_flags`.
-    pub debugger_flags: u64,
+    pub(crate) debugger_flags: u64,
     /// `beam.atoms`: the global atom of each atom table entry.
-    pub atoms: Vec<Atom>,
+    pub(crate) atoms: Vec<Atom>,
 }
 
 /// `ERTS_DEBUGGER_ENABLED` and `ERTS_DEBUGGER_LINE_BREAKPOINTS` (erl_debugger.h).
@@ -180,26 +99,61 @@ const ERTS_DEBUGGER_ENABLED: u64 = 1;
 const ERTS_DEBUGGER_LINE_BREAKPOINTS: u64 = 1 << 1;
 
 impl<'a> LoaderState<'a> {
+    /// Allocates loader tables before the first generic instruction is read.
+    // Port of erts/emulator/beam/jit/asm_load.c (beam_load_prepare_emit), OTP-29.1.1.
+    pub fn prepare_emit(
+        beam: &'a BeamFile,
+        literals: BeamFileLiterals,
+        bif_imports: Vec<Option<BifImport>>,
+        line_breakpoints: bool,
+    ) -> Result<Self, LoadCodeError> {
+        let debugger_flags = if line_breakpoints {
+            ERTS_DEBUGGER_ENABLED | ERTS_DEBUGGER_LINE_BREAKPOINTS
+        } else {
+            0
+        };
+        Self::new(
+            beam,
+            literals,
+            BeamOpAllocator::default(),
+            None,
+            debugger_flags,
+            bif_imports,
+        )
+        .ok_or_else(|| LoadCodeError("the module's tables cannot be loaded".into()))
+    }
+
+    /// The module's parsed BEAM file.
+    pub fn beam(&self) -> &'a BeamFile {
+        self.beam
+    }
+
+    /// `stp->bif_imports[index]->f` for a specific instruction's BIF operand.
+    // Port of erts/emulator/beam/jit/asm_load.c:532-547 (beam_load_emit_op), OTP-29.1.1.
+    pub fn bif_function(&self, index: usize) -> Result<usize, String> {
+        self.bif_imports
+            .get(index)
+            .and_then(|bif| (*bif)?.function)
+            .map(NonZeroUsize::get)
+            .ok_or_else(|| format!("import {index} not a BIF"))
+    }
+
     /// Port of erts/emulator/beam/jit/asm_load.c (beam_load_prepare_emit, the label, lambda and
     /// `bif_imports` setup), OTP-29.1.1. `None` when a lambda label is defined twice (erts
     /// reports a load error) or a literal cannot be built.
     pub(crate) fn new(
         beam: &'a BeamFile,
+        literals: BeamFileLiterals,
         ops: BeamOpAllocator,
         are_nifs: Option<Vec<bool>>,
         debugger_flags: u64,
+        bif_imports: Vec<Option<BifImport>>,
     ) -> Option<Self> {
-        let atoms: Vec<Atom> = beam
-            .resolved_atoms(|names| {
-                global_atoms()
-                    .intern_all(names.iter())
-                    .map(|atoms| atoms.into_iter().map(|atom| atom.0).collect())
-            })
+        let atoms: Vec<Atom> = crate::file_atoms(beam)
             .ok()?
             .iter()
             .map(|&index| Atom(index))
             .collect();
-        let literals = Literals::new(beam)?;
         let mut labels = vec![
             Label {
                 defined: false,
@@ -217,33 +171,18 @@ impl<'a> LoaderState<'a> {
             label.lambda_index = Some(index);
             lambda_literals.push(None);
         }
-        let mut may_load_nif = false;
         let mut imports = Vec::with_capacity(beam.imports.len());
-        let mut bif_imports = Vec::with_capacity(beam.imports.len());
         for import in &beam.imports {
-            let module = beam
-                .atoms
-                .get(import.module_atom.checked_sub(1)? as usize)?;
-            let function = beam
-                .atoms
-                .get(import.function_atom.checked_sub(1)? as usize)?;
             imports.push(ImportEntry {
-                module: u64::from(atoms[import.module_atom as usize - 1].0),
-                function: u64::from(atoms[import.function_atom as usize - 1].0),
+                module: u64::from(atoms.get(import.module_atom.checked_sub(1)? as usize)?.0),
+                function: u64::from(atoms.get(import.function_atom.checked_sub(1)? as usize)?.0),
                 arity: import.arity,
             });
-            let bif = u8::try_from(import.arity)
-                .ok()
-                .and_then(|arity| arinsal_spec::bif_lookup(module, function, arity));
-            if let Some(bif) = bif
-                && bif.module == "erlang"
-                && bif.name == "load_nif"
-                && bif.arity == 2
-            {
-                may_load_nif = true;
-            }
-            bif_imports.push(bif.map(|bif| bif.index));
         }
+        let may_load_nif = bif_imports
+            .iter()
+            .flatten()
+            .any(|bif| bif.number == bif_id("load_nif_2"));
         Some(Self {
             genop: None,
             ops,
@@ -273,9 +212,16 @@ impl<'a> LoaderState<'a> {
             TAG_A => Some(Term::atom(Atom(key.val as u32))),
             TAG_I => Term::small(key.val as i64),
             TAG_N => Some(Term::NIL),
-            TAG_Q => self.literals.term(key.val),
+            TAG_Q => self.literals.get(key.val as i64),
             _ => None,
         }
+    }
+
+    /// The relocated zero-capture fun of each lambda allocated during the transform.
+    pub fn lambda_literals(&self) -> impl Iterator<Item = Option<Term>> + '_ {
+        self.lambda_literals.iter().map(|index| {
+            index.map(|index| self.literals.get(index as i64).expect("lambda literal"))
+        })
     }
 
     /// `new_op` with `next = NULL`, as the generators write it.

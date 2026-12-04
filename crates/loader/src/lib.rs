@@ -3,8 +3,9 @@
 use arinsal_term_test_symbols as _;
 
 use arinsal_beam::{BeamFile, Instr as BeamInstr, Operand};
+use arinsal_beamops::BeamFileLiterals;
 use arinsal_spec::Opcode;
-use arinsal_term::{Atom, LiteralAreaOwner, Term, TermBuilder, VecHeap, from_owned, global_atoms};
+use arinsal_term::{Atom, LiteralAreaOwner, Term, TermBuilder, global_atoms};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64};
@@ -97,10 +98,6 @@ pub struct Module {
     pub debug_line_items: Vec<(u32, u32)>,
     /// Synthetic `error_handler:breakpoint/3` import used by debug breakpoints.
     pub debug_breakpoint_import: u32,
-    literal_fragments: Option<VecHeap>,
-    /// Module literals by BEAM literal index, in this module's literal area. Native code
-    /// of the module refers to these same terms, like erts' single literal area per module.
-    literal_terms: HashMap<u32, Term>,
 }
 
 /// Coverage modes accepted by `code:set_coverage_mode/1`.
@@ -216,38 +213,34 @@ impl Module {
         self.debug_line_points = Vec::new();
         self.debug_line_items = Vec::new();
         self.debug_breakpoint_import = 0;
-        self.literal_terms = HashMap::new();
-        self.literal_fragments = None;
     }
 
-    /// Take the unpublished literal fragments so emission can add dynamic literals.
-    // Port of erts/emulator/beam/beam_file.c (beamfile_add_literal), OTP-29.1.1.
-    pub fn take_literal_fragments(&mut self) -> VecHeap {
-        self.literal_fragments
-            .take()
-            .expect("prepared literal fragments")
-    }
-
-    /// Finish the literal area and relocate the table entries used by code emission.
+    /// Moves the file's literal area and installs the record definitions and filenames.
     // Port of erts/emulator/beam/jit/asm_load.c (beam_load_finish_emit), OTP-29.1.1.
-    pub fn finish_literals<'a>(
-        &'a mut self,
-        fragments: VecHeap,
-        code_literals: impl Iterator<Item = &'a mut Term>,
+    pub fn finish_literals(
+        &mut self,
+        file: &BeamFile,
+        literals: &mut BeamFileLiterals,
     ) -> LiteralAreaOwner {
-        let roots = self
-            .literal_terms
-            .values_mut()
-            .chain(self.record_defs.iter_mut())
-            .chain(self.line_file_terms.values_mut())
-            .chain(code_literals);
-        fragments.move_literals(roots)
-    }
-
-    /// The literal-area term of BEAM literal `index` (every literal of the file is decoded when
-    /// the module is loaded, as `beamfile_read` does).
-    pub fn literal_term(&self, index: u32) -> Option<Term> {
-        self.literal_terms.get(&index).copied()
+        let area = literals.move_literals();
+        self.record_defs = (0..file.records.len())
+            .map(|index| {
+                literals
+                    .get(literals.record_def(index))
+                    .expect("record literal")
+            })
+            .collect();
+        if let Some(lines) = &file.lines {
+            self.line_file_terms
+                .insert(format!("{}.erl", file.module), literals.line_name(0));
+            for (index, name) in lines.names.iter().enumerate() {
+                if !name.is_empty() {
+                    self.line_file_terms
+                        .insert(name.to_owned(), literals.line_name(index + 1));
+                }
+            }
+        }
+        area
     }
 
     /// Find an exported function and arity.
@@ -605,61 +598,42 @@ pub fn beamfile_init() {
 /// from [`Module::finish_native`], once the emitter has seen the functions
 /// (`beam_load_finalize_code`). erts has no other form of a module: its code goes from
 /// `beamfile_read` through the transform engine to the emitter.
-pub fn load_native(file: &BeamFile) -> Result<Module, LoadError> {
+pub fn load_native(file: &BeamFile) -> Result<(Module, BeamFileLiterals), LoadError> {
     // Port of erts/emulator/beam/beam_file.c:242-291, OTP-29.1.1.
     let atom_ids = file_atoms(file)?;
     let name_atom = Atom(atom_ids[0]);
-    let (mut literals, literal_terms) = decode_literals(file)?;
+    let mut literals =
+        BeamFileLiterals::read(file).map_err(|index| LoadError::Index("literal", index as u32))?;
+    literals.read_lines(file).map_err(|_| LoadError::Limit)?;
+    literals
+        .read_records(file, name_atom)
+        .map_err(|_| LoadError::Limit)?;
     let mut imports = build_imports(file)?;
     let debug_breakpoint_import = push_breakpoint_import(&mut imports)?;
-    // The file names of the line table, as the terms stack traces carry.
-    let mut line_file_terms = HashMap::new();
-    if let Some(table) = &file.lines {
-        let default = format!("{}.erl", file.module);
-        // Port of beam_file.c (beamfile_read_lines): the implicit entry is the module
-        // name's characters with ERTS_GLOBAL_LIT_ERL_FILE_SUFFIX as the tail.
-        let term = TermBuilder::new(&mut literals)
-            .string_to_list_with_tail(&file.module, arinsal_term::global_erl_file_suffix())
-            .map_err(|_| LoadError::Limit)?;
-        line_file_terms.insert(default.clone(), term);
-        let names = table
-            .names
-            .iter()
-            .map(String::as_str)
-            .filter(|name| !name.is_empty());
-        for name in names {
-            if !line_file_terms.contains_key(name) {
-                let term = TermBuilder::new(&mut literals)
-                    .string_to_list(name)
-                    .map_err(|_| LoadError::Limit)?;
-                line_file_terms.insert(name.to_owned(), term);
-            }
-        }
-    }
-    let record_defs = build_record_defs(file, name_atom, &mut literals)?;
-    Ok(Module {
-        name: file.module.clone(),
-        name_atom,
-        records: file.records.clone(),
-        record_defs,
-        imports,
-        exports: Vec::new(),
-        export_atoms: HashMap::new(),
-        strings: file.strings.clone().into_boxed_slice(),
-        line_file_terms,
-        functions: Vec::new(),
-        function_atoms: Vec::new(),
-        nif_stubs: None,
-        export_entry_targets: Box::new([]),
-        coverage: None,
-        coverage_load_state: None,
-        line_breakpoints_supported: false,
-        debug_line_points: Vec::new(),
-        debug_line_items: Vec::new(),
-        debug_breakpoint_import,
-        literal_fragments: Some(literals),
-        literal_terms,
-    })
+    Ok((
+        Module {
+            name: file.module.clone(),
+            name_atom,
+            records: file.records.clone(),
+            record_defs: Vec::new(),
+            imports,
+            exports: Vec::new(),
+            export_atoms: HashMap::new(),
+            strings: file.strings.clone().into_boxed_slice(),
+            line_file_terms: HashMap::new(),
+            functions: Vec::new(),
+            function_atoms: Vec::new(),
+            nif_stubs: None,
+            export_entry_targets: Box::new([]),
+            coverage: None,
+            coverage_load_state: None,
+            line_breakpoints_supported: false,
+            debug_line_points: Vec::new(),
+            debug_line_items: Vec::new(),
+            debug_breakpoint_import,
+        },
+        literals,
+    ))
 }
 
 impl Module {
@@ -731,31 +705,11 @@ impl Module {
     }
 }
 
-/// Port of erts/emulator/beam/beam_file.c:1373 (parse_decompressed_literals), OTP-29.1.1: the
-/// literal chunk is decoded in index order right after the atom chunk, so atoms first seen in
-/// literals get erts' table indices.
-pub(crate) fn decode_literals(file: &BeamFile) -> Result<(VecHeap, HashMap<u32, Term>), LoadError> {
-    let mut literals = VecHeap::new();
-    let mut literal_terms = HashMap::with_capacity(file.literals.len());
-    for (index, raw) in file.literals.iter().enumerate() {
-        // A literal that does not decode fails the load, as `LoadAssert(!is_non_value(value))`
-        // does in erts.
-        let term = arinsal_term::decode_literal(&raw.0, &mut literals)
-            .ok_or(LoadError::Index("literal", index as u32))?;
-        literal_terms.insert(index as u32, term);
-    }
-    Ok((literals, literal_terms))
-}
-
 /// The global atom of each entry of the atom table of `file`, put once per file.
 // Port of erts/emulator/beam/beam_file.c (parse_atom_chunk), OTP-29.1.1.
 pub fn file_atoms(file: &BeamFile) -> Result<&[u32], LoadError> {
-    file.resolved_atoms(|names| {
-        global_atoms()
-            .intern_all(names.iter())
-            .map(|atoms| atoms.into_iter().map(|atom| atom.0).collect())
-            .map_err(|(index, _)| LoadError::Atom(names.get(index).unwrap_or_default().to_owned()))
-    })
+    arinsal_beamops::file_atoms(file)
+        .map_err(|(index, _)| LoadError::Atom(file.atoms.get(index).unwrap_or_default().to_owned()))
 }
 
 /// The import table of a module.
@@ -840,33 +794,4 @@ pub(crate) fn build_exports(
             }))
         })
         .collect::<Result<Vec<_>, LoadError>>()
-}
-
-/// The definition and default values of every record live in the module's literal area.
-pub(crate) fn build_record_defs(
-    file: &BeamFile,
-    name_atom: Atom,
-    literals: &mut VecHeap,
-) -> Result<Vec<Term>, LoadError> {
-    let mut record_defs = Vec::with_capacity(file.records.len());
-    for record in &file.records {
-        let name = global_atoms()
-            .intern(&record.name)
-            .map_err(|_| LoadError::Limit)?;
-        let mut fields = Vec::with_capacity(record.fields.len());
-        for (field, default) in &record.fields {
-            let field = global_atoms().intern(field).map_err(|_| LoadError::Limit)?;
-            let default = default
-                .as_ref()
-                .map(|default| from_owned(default, &mut *literals))
-                .transpose()
-                .map_err(|_| LoadError::Limit)?;
-            fields.push((field, default));
-        }
-        let cons = TermBuilder::new(&mut *literals)
-            .native_record_literal(name_atom, name, record.is_exported, &fields)
-            .map_err(|_| LoadError::Limit)?;
-        record_defs.push(cons);
-    }
-    Ok(record_defs)
 }

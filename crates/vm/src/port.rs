@@ -748,13 +748,10 @@ fn vec_binary_len(term: Term) -> Option<usize> {
 // OTP-29.1.1.
 fn refc_segment(term: Term, len: usize) -> Option<crate::drv::RefcSegment> {
     // ERTS_PIN_BITSTRING: a writable Binary is shrunk and made immutable before it is shared.
-    arinsal_term::raw::erts_pin_bitstring(term);
-    let (base, start_bit) = arinsal_term::erl_bits::with_binary_bytes(term, |view| {
-        (view.bytes().as_ptr() as usize, view.start_bit())
-    })?;
+    let span = arinsal_term::raw::erts_pin_bitstring(term);
+    let base = (span.base as *const u8).wrapping_add(span.offset / 8);
     let owner = arinsal_term::binary_owner(term)?;
-    let offset = (base + start_bit / 8).checked_sub(owner.payload_ptr() as usize)?;
-    crate::drv::RefcSegment::new(owner, offset, len)
+    Some(crate::drv::RefcSegment::new(owner, base, len))
 }
 
 /// The command iolist as a driver `ErlIOVec`: bytes copied, referenceable binaries kept by

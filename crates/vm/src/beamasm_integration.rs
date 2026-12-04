@@ -44,18 +44,21 @@ pub(crate) fn line_breakpoint_export() -> Option<&'static arinsal_term::ExportEn
 /// (`erts_export_put` of [`publish_module`]).
 // Port of erts/emulator/beam/jit/asm_load.c:168-193 (beam_load_prepare_emit: `bif_imports`
 // from `erts_active_export_entry(...)->bif_number`), OTP-29.1.1.
-fn bif_imports(module: &arinsal_loader::Module) -> Vec<usize> {
-    module
-        .imports
+fn bif_imports(beam: &arinsal_beam::BeamFile) -> Vec<Option<arinsal_beamjit::BifImport>> {
+    let atoms = arinsal_loader::file_atoms(beam).expect("parsed BEAM atom table");
+    beam.imports
         .iter()
         .map(|import| {
             let mfa = (
-                import.module_atom,
-                import.function_atom,
-                u32::from(import.arity),
+                arinsal_term::Atom(*atoms.get(import.module_atom.checked_sub(1)? as usize)?),
+                arinsal_term::Atom(*atoms.get(import.function_atom.checked_sub(1)? as usize)?),
+                import.arity,
             );
-            crate::export::active_export_entry(mfa)
-                .map_or(0, |export| crate::bif_table::function(export.bif_number()))
+            let number = crate::export::active_export_entry(mfa)?.bif_number();
+            Some(arinsal_beamjit::BifImport {
+                number: u16::try_from(number).ok()?,
+                function: std::num::NonZeroUsize::new(crate::bif_table::function(number)),
+            })
         })
         .collect()
 }
@@ -63,6 +66,7 @@ fn bif_imports(module: &arinsal_loader::Module) -> Vec<usize> {
 /// `bif_table[bif_number].f`; the index is the number installed on the export for this BIF.
 // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:820-838 and
 // erts/emulator/beam/jit/x86/instr_bif.cpp:912, OTP-29.1.1.
+#[cfg(target_arch = "aarch64")]
 pub(crate) fn bif_function(bif_number: i32) -> Result<u64, String> {
     let function = crate::bif_table::function(bif_number);
     (function != 0)
@@ -73,6 +77,7 @@ pub(crate) fn bif_function(bif_number: i32) -> Result<u64, String> {
 /// `Export.bif_number` from the active export for the MFA used by `call_bif_mfa`.
 // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:820-838 and
 // erts/emulator/beam/jit/x86/instr_bif.cpp:912-927 (`emit_call_bif_mfa`), OTP-29.1.1.
+#[cfg(target_arch = "aarch64")]
 pub(crate) fn bif_export_number(module: u32, function: u32, arity: u32) -> Result<i32, String> {
     let mfa = (
         arinsal_term::Atom(module),
@@ -110,22 +115,6 @@ fn put_lambda(
         dispatch: Default::default(),
         dispatch_epoch: Default::default(),
     })
-}
-
-// Port of erts/emulator/beam/generators.tab (MakeLiteralFun), OTP-29.1.1.
-fn lambda_literal<'a>(
-    literals: &'a mut [Option<u64>],
-    beam: &arinsal_beam::BeamFile,
-    index: u32,
-) -> Result<(&'a mut Option<u64>, u8), String> {
-    let index = index as usize;
-    let lambda = beam
-        .lambdas
-        .get(index)
-        .filter(|lambda| lambda.num_free == 0)
-        .ok_or_else(|| format!("lambda {index} has no fun without free variables"))?;
-    let arity = u8::try_from(lambda.arity).map_err(|_| format!("lambda {index} arity"))?;
-    Ok((&mut literals[index], arity))
 }
 
 mod raw;

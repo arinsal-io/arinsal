@@ -26,9 +26,8 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use arinsal_beam::BeamFile;
-use arinsal_beamops::{LiteralElement, NewLiteral, OpSink, SpecificOperand, TransformArena};
-use arinsal_term::raw::term_from_bits;
-use arinsal_term::{Atom, Term, TermBuilder, VecHeap, decode_literal, global_atoms};
+use arinsal_beamops::{OpSink, SpecificOperand, TransformArena};
+use arinsal_term::{Term, global_atoms};
 
 use super::beam_asm::AsmError;
 use super::beam_asm_global::{BeamGlobalAssembler, GLOBAL_LABELS};
@@ -107,10 +106,6 @@ fn otp_beam(module: &str) -> Option<PathBuf> {
 
 fn make_small(value: i64) -> u64 {
     ((value as u64) << 4) | 0xf
-}
-
-fn is_ssmall(value: i64) -> bool {
-    (-(1_i64 << 59)..(1_i64 << 59)).contains(&value)
 }
 
 fn word(operand: &SpecificOperand, sign: char) -> Result<u64, String> {
@@ -242,88 +237,12 @@ fn global_assembler() -> (BeamGlobalAssembler, arinsal_x64::exec::CodeMemory) {
     (ga, memory)
 }
 
-fn boxed_header(heap: &mut VecHeap, header: u64) -> Result<u64, String> {
-    let mut builder = TermBuilder::new(heap);
-    let mut block = builder
-        .reserve_boxed_words(1, 0)
-        .map_err(|error| format!("boxed header: {error:?}"))?;
-    block
-        .write_header(header)
-        .map_err(|error| format!("boxed header: {error:?}"))?;
-    Ok(block
-        .finish()
-        .map_err(|error| format!("boxed header: {error:?}"))?
-        .word())
-}
-
-fn intern_file_literals(beam: &BeamFile, heap: &mut VecHeap) -> Result<Vec<u64>, String> {
-    let mut words = Vec::with_capacity(beam.literals.len());
-    for (index, raw) in beam.literals.iter().enumerate() {
-        let term =
-            decode_literal(&raw.0, heap).ok_or_else(|| format!("decode file literal {index}"))?;
-        words.push(term.word());
-    }
-    Ok(words)
-}
-
-fn extra_literal(
-    ba: &BeamModuleAssembler,
-    heap: &mut VecHeap,
-    literal: &NewLiteral,
-) -> Result<u64, String> {
-    match literal {
-        NewLiteral::Bignum(text) => {
-            let value: i128 = text
-                .parse()
-                .map_err(|error| format!("bignum {text}: {error}"))?;
-            Ok(TermBuilder::new(heap).int_from_i128(value).word())
-        }
-        NewLiteral::Tuple(elements) => {
-            let mut terms = Vec::with_capacity(elements.len());
-            for element in elements {
-                terms.push(match *element {
-                    LiteralElement::Atom(atom) => Term::atom(Atom(atom)),
-                    LiteralElement::Small(value) => TermBuilder::new(heap).int_from_i64(value),
-                    LiteralElement::Nil => Term::NIL,
-                    LiteralElement::Literal(index) => {
-                        term_from_bits(ba.beamfile_get_literal(i64::from(index)))
-                    }
-                });
-            }
-            Ok(TermBuilder::new(heap)
-                .tuple(&terms)
-                .map_err(|error| format!("tuple literal: {error:?}"))?
-                .word())
-        }
-        // Header tag bits of `FUN` / `RECORD` (erl_term.h): enough for `getTypeUnion`.
-        NewLiteral::FunPlaceholder { .. } => boxed_header(heap, 0x14),
-        NewLiteral::Record { .. } => boxed_header(heap, 0x1c),
-    }
-}
-
 /// `beam_load_emit_op` for this module: dummy BIF/export pointers, real literal terms.
 fn massage(
     beam: &BeamFile,
     sign: &str,
     operands: &[SpecificOperand],
-    ba: &mut BeamModuleAssembler,
-    heap: &mut VecHeap,
-    next_dynamic: &mut i64,
 ) -> Result<Vec<ArgVal>, String> {
-    let tagged_integer = |value: i64,
-                          ba: &mut BeamModuleAssembler,
-                          heap: &mut VecHeap,
-                          next_dynamic: &mut i64|
-     -> Result<ArgVal, String> {
-        if is_ssmall(value) {
-            return Ok(ArgVal::Immediate(make_small(value)));
-        }
-        let index = *next_dynamic;
-        *next_dynamic -= 1;
-        let word = TermBuilder::new(heap).int_from_i64(value).word();
-        ba.set_beam_literal(index, word);
-        Ok(ArgVal::Literal(index))
-    };
     let mut args = Vec::new();
     let mut rest = operands.iter();
     for letter in sign.chars() {
@@ -337,13 +256,9 @@ fn massage(
                 register(beam, curr)?
             }
             ('a' | 'c' | 's', SpecificOperand::Atom(index)) => ArgVal::Immediate(atom_word(*index)),
-            ('c' | 's', SpecificOperand::SmallInt(value)) => {
-                tagged_integer(*value, ba, heap, next_dynamic)?
-            }
+            ('c' | 's', SpecificOperand::SmallInt(value)) => ArgVal::Immediate(make_small(*value)),
             ('c' | 's', SpecificOperand::Nil) => ArgVal::Immediate(NIL),
-            ('c' | 's' | 'q', SpecificOperand::Literal(index)) => {
-                ArgVal::Literal(i64::from(*index))
-            }
+            ('c' | 's' | 'q', SpecificOperand::Literal(index)) => ArgVal::Literal(*index),
             ('t' | 'I' | 'W', operand) => ArgVal::Word(word(operand, letter)?),
             ('A', operand) => ArgVal::Word(word(operand, letter)? << 6),
             ('f' | 'j', SpecificOperand::Label(label)) => ArgVal::Label(*label),
@@ -379,7 +294,7 @@ fn massage(
     }
     for curr in rest {
         args.push(match curr {
-            SpecificOperand::SmallInt(value) => tagged_integer(*value, ba, heap, next_dynamic)?,
+            SpecificOperand::SmallInt(value) => ArgVal::Immediate(make_small(*value)),
             SpecificOperand::Nil => ArgVal::Immediate(NIL),
             SpecificOperand::Atom(index) => ArgVal::Immediate(atom_word(*index)),
             SpecificOperand::Unsigned(value) => ArgVal::Word(*value),
@@ -389,7 +304,7 @@ fn massage(
             | SpecificOperand::TypedX { .. }
             | SpecificOperand::Y(_)
             | SpecificOperand::TypedY { .. } => register(beam, curr)?,
-            SpecificOperand::Literal(index) => ArgVal::Literal(i64::from(*index)),
+            SpecificOperand::Literal(index) => ArgVal::Literal(*index),
             other => return Err(format!("unsupported primitive type {other:?}")),
         });
     }
@@ -405,34 +320,20 @@ struct OpSpan {
 struct Loader<'a> {
     beam: &'a BeamFile,
     ba: &'a mut BeamModuleAssembler,
-    heap: &'a mut VecHeap,
     spans: Vec<OpSpan>,
     function: String,
-    next_dynamic: i64,
 }
 
 impl OpSink for Loader<'_> {
-    fn new_literal(&mut self, index: u32, literal: &NewLiteral) -> Result<(), String> {
-        let word = extra_literal(self.ba, self.heap, literal)?;
-        self.ba.set_beam_literal(i64::from(index), word);
-        Ok(())
-    }
-
     fn emit(
         &mut self,
+        state: &mut arinsal_beamops::LoaderState<'_>,
         _op: u16,
         specific: u16,
         operands: &[SpecificOperand],
     ) -> Result<(), String> {
         let info = arinsal_beamops::specific_op_info(specific).ok_or("no specific op")?;
-        let args = massage(
-            self.beam,
-            info.sign,
-            operands,
-            self.ba,
-            self.heap,
-            &mut self.next_dynamic,
-        )?;
+        let args = massage(self.beam, info.sign, operands)?;
         if info.name.starts_with("call_bif_mfa") {
             self.ba.set_call_bif_mfa_function(TEST_FUNCTION_POINTER);
         }
@@ -451,8 +352,10 @@ impl OpSink for Loader<'_> {
             self.function = format!("{module}:{function}/{arity}");
         }
         let start = self.ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
-        arinsal_beamops::beamasm_emit!(self.ba, usize::from(specific), &args)
-            .map_err(|error: AsmError| format!("{}: {error:?}", info.name))?;
+        crate::common::raw::assemble_with_literals(self.ba, &state.literals, |ba| {
+            arinsal_beamops::beamasm_emit!(ba, usize::from(specific), &args)
+        })
+        .map_err(|error: AsmError| format!("{}: {error:?}", info.name))?;
         let end = self.ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
         self.spans.push(OpSpan {
             function: self.function.clone(),
@@ -563,8 +466,6 @@ fn assemble(ga: &BeamGlobalAssembler, beam: &BeamFile) -> Result<(Vec<u8>, Vec<O
     table
         .intern_all(beam.atoms.iter())
         .map_err(|(index, error)| format!("atom chunk {index}: {error:?}"))?;
-    let mut heap = VecHeap::new();
-    let file_literals = intern_file_literals(beam, &mut heap)?;
     let mut ba = BeamModuleAssembler::new_module_with_module(
         ga,
         beam.code.label_count,
@@ -576,16 +477,11 @@ fn assemble(ga: &BeamGlobalAssembler, beam: &BeamFile) -> Result<(Vec<u8>, Vec<O
         Some(module),
     )
     .map_err(|error| format!("assembler: {error:?}"))?;
-    for (index, word) in file_literals.iter().enumerate() {
-        ba.set_beam_literal(index as i64, *word);
-    }
     let mut loader = Loader {
         beam,
         ba: &mut ba,
-        heap: &mut heap,
         spans: Vec::new(),
         function: String::new(),
-        next_dynamic: -1,
     };
     arinsal_beamops::load_code(beam, false, true, &mut TransformArena::new(), &mut loader)
         .map_err(|error| error.to_string())?;

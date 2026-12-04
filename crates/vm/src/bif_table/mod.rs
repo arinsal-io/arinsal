@@ -30,6 +30,7 @@ pub(crate) const BIF_SIZE: usize = arinsal_spec::BIFS.len();
 
 /// `bif_trap_export[bif_number]`, initialized once with `erts_init_bif`'s table walk.
 // Port of erts/emulator/beam/bif.c:5528-5530 (`BIF_TRAP_EXPORT` entries), OTP-29.1.1.
+#[unsafe(export_name = "bif_trap_exports__")]
 static BIF_TRAP_EXPORTS: [OnceLock<ExportEntry>; BIF_SIZE] = [const { OnceLock::new() }; BIF_SIZE];
 
 pub(crate) const BIF_ERLANG_ADLER32_2: usize = 2;
@@ -161,7 +162,7 @@ pub fn has_function(module: &str, function: &str, arity: u8) -> bool {
 }
 
 /// Whether erts installed a BIF body at `f`.
-#[cfg(any(target_arch = "aarch64", test))]
+#[cfg(test)]
 pub(crate) fn is_body(f: usize) -> bool {
     f != 0
 }
@@ -177,6 +178,7 @@ use crate::natives::{
 /// `bif_table[bif_number].f`, generated from OTP's `bif.tab` declarations.
 // Port of erts/emulator/beam/erl_bif_table.c (`bif_table[]`), OTP-29.1.1.
 #[allow(long_running_const_eval)]
+#[unsafe(export_name = "bif_table")]
 static BIF_TABLE: [Option<Bif>; BIF_SIZE] = {
     let mut table: [Option<Bif>; BIF_SIZE] = [None; BIF_SIZE];
     table[bif_index("erts_debug", "breakpoint", 2)] =

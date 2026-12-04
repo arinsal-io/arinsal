@@ -14,6 +14,7 @@ fn start_test_allocators() {
     });
 }
 
+pub mod erl_io_queue;
 pub mod misc_aux_work;
 pub mod thr_queue;
 

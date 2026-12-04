@@ -114,3 +114,33 @@ fn loader_ops_bif3_guard_matches_erl() {
         compare(&actual, &expected, CompareMode::Exact).unwrap();
     }
 }
+
+#[test]
+fn loader_ops_file_and_generated_literals_match_erl() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping loader literal differential test");
+        return;
+    };
+    let module = "loader_ops_literals";
+    let source = r#"
+-module(loader_ops_literals).
+-export([run/1]).
+run(Value) ->
+    Big = 123456789012345678901234567890,
+    Fun = fun stamp/0,
+    Map = #{Big => Fun, <<"file literal key">> => Value},
+    {(maps:get(Big, Map))(), maps:get(<<"file literal key">>, Map), maps:is_key(Big, Map)}.
+stamp() -> <<"file literal result">>.
+"#;
+    let beam = reference.compile_named(module, source, &[]).unwrap();
+    reference.load(module, &beam).unwrap();
+    let expected = reference.call(module, "run", &[OwnedTerm::Int(17)]);
+    let actual = crate::common::peer_eval(
+        &[],
+        &[&beam],
+        "begin {ok,B} = file:read_file(code:where_is_file(\"loader_ops_literals.beam\")),
+         P = erlang:prepare_loading(loader_ops_literals, B), ok = erlang:finish_loading([P]),
+         loader_ops_literals:run(17) end",
+    );
+    compare(&CallResult::Ok(actual), &expected, CompareMode::Exact).unwrap();
+}

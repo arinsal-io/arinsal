@@ -624,7 +624,7 @@ fn family(chunked: bool) {
     // schedule-in charge shifts which pages hit the BUMP_REDS clamp in erl_db_hash.c.
     let reference =
         RefErl::start_with_erl_args(&["+S", "1"]).expect("OTP 29.1.1 is required for this test");
-    let source = source();
+    let source = arinsal_difftest::scale_hang_limits(&source());
     let beam = reference.compile_named(MODULE, &source, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
     arinsal_vm::Vm::request_eval_plus_s(1);
@@ -645,8 +645,9 @@ fn family(chunked: bool) {
         if !function.contains(&filter) {
             continue;
         }
-        let CallResult::Ok(expected) = reference.call(MODULE, function, &[]) else {
-            panic!("OTP {function} failed");
+        let reply = reference.call(MODULE, function, &[]);
+        let CallResult::Ok(expected) = reply else {
+            panic!("OTP {function} failed: {reply:?}");
         };
         let actual = vm
             .eval_scheduled_reductions(MODULE, function, &[], 1, 4_000)
@@ -676,8 +677,9 @@ fn both(function: &str, workers: usize) -> (OwnedTerm, OwnedTerm) {
     let (reference, beam) = ref_erl_before_runtime();
     let mut vm = crate::common::node();
     crate::common::load_fresh(&mut vm, beam);
-    let CallResult::Ok(expected) = reference.call(MODULE, function, &[]) else {
-        panic!("OTP {function} failed");
+    let reply = reference.call(MODULE, function, &[]);
+    let CallResult::Ok(expected) = reply else {
+        panic!("OTP {function} failed: {reply:?}");
     };
     let actual = vm
         .eval_scheduled_reductions(MODULE, function, &[], workers, 4_000)
@@ -691,7 +693,7 @@ fn ref_erl_before_runtime() -> (&'static RefErl, &'static [u8]) {
     static STARTED: std::sync::OnceLock<(RefErl, Vec<u8>)> = std::sync::OnceLock::new();
     let (reference, beam) = STARTED.get_or_init(|| {
         let reference = RefErl::start().expect("OTP 29.1.1 is required for this test");
-        let source = source();
+        let source = arinsal_difftest::scale_hang_limits(&source());
         let beam = reference.compile_named(MODULE, &source, &[]).unwrap();
         reference.load(MODULE, &beam).unwrap();
         (reference, beam)

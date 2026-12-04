@@ -15,6 +15,7 @@ arinsal_beam.workspace = true
 arinsal_term.workspace = true
 arinsal_beamops = { path = "../beamops" }
 arinsal_etf.workspace = true
+arinsal_spec.workspace = true
 arinsal_beamasm = { path = "../beamasm" }
 arinsal_a64 = { path = "../a64" }
 arinsal_x64 = { path = "../x64" }
@@ -26,6 +27,5 @@ arinsal_beamops = { path = "../beamops" }
 
 [dev-dependencies]
 arinsal_term_test_symbols = { path = "../term_test_symbols" }
-arinsal_spec.workspace = true
 similar-asserts = "2"
 arinsal_beamasm = { path = "../beamasm", features = ["test-runtime-stubs"] }

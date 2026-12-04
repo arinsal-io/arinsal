@@ -4,8 +4,6 @@
 //! The symbols take C pointers by erts' signatures; the callers stay safe by going through
 //! these functions. Every function states what the generated code guarantees.
 
-use arinsal_term::ExportEntry;
-
 /// Writes `value` through a C out-pointer (`int *get_outp`, `ErtsMessage **msgpp`,
 /// `double *resp`).
 pub(crate) fn write_out<T>(out: *mut T, value: T) {
@@ -27,11 +25,4 @@ pub(crate) fn reg_words<'a>(regs: *const u64, len: usize) -> &'a [u64] {
     // SAFETY: the fragment passes its register array; its first `len` words are live X
     // registers that stay unchanged for the duration of the call.
     unsafe { std::slice::from_raw_parts(regs, len) }
-}
-
-/// The export entry at `address` (`Export *`).
-pub(crate) fn export_entry<'a>(address: usize) -> &'a ExportEntry {
-    // SAFETY: the address is an export entry taken from the export tables or returned by the
-    // runtime; entries are leaked when created and never freed, like erts' export entries.
-    unsafe { &*(address as *const ExportEntry) }
 }

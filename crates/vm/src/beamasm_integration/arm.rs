@@ -7,8 +7,7 @@ use super::*;
 use arinsal_beam::BeamFile;
 use arinsal_beamasm::{beam_asm_global::BeamGlobalAssembler, guard::CompareShared};
 use arinsal_beamjit::{ModuleEnv, emit_parsed_module};
-use arinsal_etf::BigInt;
-use arinsal_term::{Term, TermBuilder, VecHeap, from_owned, global_atoms};
+use arinsal_term::{Term, global_atoms};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -619,16 +618,7 @@ impl CompiledVersion {
     }
 }
 
-struct VmModuleEnv<'a> {
-    literal_heap: std::cell::RefCell<&'a mut VecHeap>,
-    dynamic_integer_literals: std::cell::RefCell<Vec<u64>>,
-    literals: Vec<u64>,
-    /// The literals the load added after those of the file, by literal index.
-    /// The words of the added literals, by literal index minus `literals.len()`.
-    added_literals: std::cell::RefCell<Vec<Option<u64>>>,
-    lambda_literals: std::cell::RefCell<Vec<Option<u64>>>,
-    /// `stp->bif_imports`: the BIF function of each import, zero for a non-BIF.
-    bif_imports: Vec<usize>,
+struct VmModuleEnv {
     export_trampoline: usize,
     light_bif_fragment: usize,
     breakpoint_fragment: usize,
@@ -640,38 +630,16 @@ struct VmModuleEnv<'a> {
     coverage: Option<arinsal_loader::Coverage>,
     executable_line_indices: Vec<usize>,
     next_executable_line_index: std::cell::Cell<usize>,
-    _lifetime: std::marker::PhantomData<&'a BeamFile>,
 }
 
-impl<'a> VmModuleEnv<'a> {
+impl VmModuleEnv {
     fn new(
-        beam: &'a BeamFile,
+        beam: &BeamFile,
         module: &arinsal_loader::Module,
-        literal_heap: &'a mut VecHeap,
-        bif_imports: Vec<usize>,
         send_export: usize,
         fragments: &BeamGlobalAssembler,
-    ) -> Result<Self, String> {
-        let mut literals = Vec::with_capacity(beam.literals.len());
-        for index in 0..beam.literals.len() {
-            // Port of erts/emulator/beam/jit/asm_load.c (beamasm_codegen: literals live in the
-            // module's literal area), OTP-29.1.1: native code refers to the same literal terms
-            // as the interpreter's code of this module.
-            let term = module
-                .literal_term(index as u32)
-                .ok_or_else(|| format!("literal {index} is not decoded"))?;
-            literals.push(raw_word(term));
-        }
-        // Port of erts/emulator/beam/generators.tab:255-295 (gen.create_local_record): the
-        // definition literal of every record follows the BEAM literals.
-        literals.extend(module.record_defs.iter().map(|cons| raw_word(*cons)));
-        Ok(Self {
-            literal_heap: std::cell::RefCell::new(literal_heap),
-            dynamic_integer_literals: std::cell::RefCell::new(Vec::new()),
-            literals,
-            added_literals: std::cell::RefCell::new(Vec::new()),
-            lambda_literals: std::cell::RefCell::new(vec![None; beam.lambdas.len()]),
-            bif_imports,
+    ) -> Self {
+        Self {
             export_trampoline: fragments.export_trampoline(),
             light_bif_fragment: fragments.call_light_bif(),
             breakpoint_fragment: fragments.breakpoint(),
@@ -710,30 +678,11 @@ impl<'a> VmModuleEnv<'a> {
                 .as_ref()
                 .map_or_else(Vec::new, |state| state.executable_line_indices.to_vec()),
             next_executable_line_index: std::cell::Cell::new(0),
-            _lifetime: std::marker::PhantomData,
-        })
+        }
     }
 }
 
-impl VmModuleEnv<'_> {
-    // Port of erts/emulator/beam/beam_file.c (beamfile_add_literal), OTP-29.1.1.
-    fn make_integer_literal(&self, value: BigInt) -> Result<u64, String> {
-        let mut heap = self.literal_heap.borrow_mut();
-        from_owned(&arinsal_etf::OwnedTerm::BigInt(value), &mut **heap)
-            .map(raw_word)
-            .map_err(|error| format!("integer literal: {error:?}"))
-    }
-
-    fn add_dynamic_integer_literal(&self, value: BigInt) -> Result<i64, String> {
-        let word = self.make_integer_literal(value)?;
-        let mut literals = self.dynamic_integer_literals.borrow_mut();
-        let index = i64::try_from(literals.len()).map_err(|_| "dynamic literal index overflow")?;
-        literals.push(word);
-        Ok(!index)
-    }
-}
-
-impl ModuleEnv for VmModuleEnv<'_> {
+impl ModuleEnv for VmModuleEnv {
     fn function_coverage_probe(
         &self,
         function: &str,
@@ -778,29 +727,6 @@ impl ModuleEnv for VmModuleEnv<'_> {
         })
     }
 
-    fn integer_literal(&self, value: i64) -> Result<i64, String> {
-        self.add_dynamic_integer_literal(BigInt::from(value))
-    }
-
-    fn bigint_literal(&self, decimal: &str) -> Result<u64, String> {
-        let value = decimal
-            .parse::<BigInt>()
-            .map_err(|error| format!("bignum literal: {error}"))?;
-        self.make_integer_literal(value)
-    }
-
-    fn tuple_literal(&self, elements: &[u64]) -> Result<u64, String> {
-        let terms = elements
-            .iter()
-            .map(|word| crate::native_hooks::from_raw(*word))
-            .collect::<Vec<_>>();
-        let mut heap = self.literal_heap.borrow_mut();
-        TermBuilder::new(&mut **heap)
-            .tuple(&terms)
-            .map(raw_word)
-            .map_err(|error| format!("tuple literal: {error:?}"))
-    }
-
     fn sort_map_keys(&self, keys: &[u64]) -> Result<Vec<usize>, String> {
         let terms = keys
             .iter()
@@ -811,19 +737,6 @@ impl ModuleEnv for VmModuleEnv<'_> {
         Ok(order)
     }
 
-    fn map_key_hash(&self, beam: &BeamFile, key: arinsal_beamasm::module::ArgVal) -> u64 {
-        match key {
-            arinsal_beamasm::module::ArgVal::Immediate(word) => {
-                arinsal_term::internal_hash(crate::native_hooks::from_raw(word))
-            }
-            arinsal_beamasm::module::ArgVal::Literal(index) => self
-                .literal(beam, index)
-                .map(|word| arinsal_term::internal_hash(crate::native_hooks::from_raw(word)))
-                .unwrap_or(0),
-            _ => 0,
-        }
-    }
-
     fn atom(&self, _beam: &BeamFile, index: u32) -> Result<u64, String> {
         // The atoms of the transformed code are global atom indexes.
         let atom = arinsal_term::Atom(index);
@@ -831,57 +744,6 @@ impl ModuleEnv for VmModuleEnv<'_> {
             .text(atom)
             .ok_or_else(|| format!("atom index {index} is out of range"))?;
         Ok(raw_word(Term::atom(atom)))
-    }
-
-    fn add_literal(&self, index: u32, word: u64) -> Result<(), String> {
-        let at = (index as usize)
-            .checked_sub(self.literals.len())
-            .ok_or_else(|| format!("added literal {index} overlaps those of the file"))?;
-        let mut added = self.added_literals.borrow_mut();
-        if added.len() <= at {
-            added.resize(at + 1, None);
-        }
-        added[at] = Some(word);
-        Ok(())
-    }
-
-    fn literal(&self, _beam: &BeamFile, index: i64) -> Result<u64, String> {
-        if index < 0 {
-            return self
-                .dynamic_integer_literals
-                .borrow()
-                .get((!index) as usize)
-                .copied()
-                .ok_or_else(|| format!("dynamic literal index {index} is out of range"));
-        }
-        let index = index as usize;
-        if let Some(word) = self.literals.get(index) {
-            return Ok(*word);
-        }
-        let at = index.wrapping_sub(self.literals.len());
-        self.added_literals
-            .borrow()
-            .get(at)
-            .copied()
-            .flatten()
-            .ok_or_else(|| format!("literal index {index} is out of range"))
-    }
-
-    fn literal_count(&self, _beam: &BeamFile) -> usize {
-        self.literals.len() + self.added_literals.borrow().len()
-    }
-
-    fn dynamic_literal_count(&self) -> usize {
-        self.dynamic_integer_literals.borrow().len()
-    }
-
-    // Port of erts/emulator/beam/generators.tab (MakeLiteralFun), OTP-29.1.1.
-    fn zero_capture_fun(&self, beam: &BeamFile, lambda: u32) -> Result<u64, String> {
-        let mut literals = self.lambda_literals.borrow_mut();
-        let (literal, arity) = lambda_literal(&mut literals, beam, lambda)?;
-        Ok(*literal.get_or_insert_with(|| {
-            arinsal_term::raw::unbound_lambda_literal(&mut self.literal_heap.borrow_mut(), arity)
-        }))
     }
 
     fn import(&self, beam: &BeamFile, index: u32) -> Result<u32, String> {
@@ -928,8 +790,7 @@ impl ModuleEnv for VmModuleEnv<'_> {
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:612-624 (emit_send: the BIF pointer
     // of `send/2` passed in ARG8), OTP-29.1.1.
     fn send_bif_func(&self) -> usize {
-        let send = crate::raw::jit_ffi::export_entry(self.send_export);
-        crate::bif_table::function(send.bif_number())
+        crate::natives::bif::send_2 as *const () as usize
     }
     fn breakpoint_fragment(&self) -> usize {
         self.breakpoint_fragment
@@ -980,26 +841,8 @@ impl ModuleEnv for VmModuleEnv<'_> {
     fn bif_export_number(&self, module: u32, function: u32, arity: u32) -> Result<i32, String> {
         super::bif_export_number(module, function, arity)
     }
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:110-151 (i_bif*: `mov ARG, bif->f`) and
-    // jit/asm_load.c:532-547 (`stp->bif_imports[i]->f`), OTP-29.1.1: the BIF function is bound
-    // when the call site is emitted, never looked up by name per call. An import is a plain BIF
-    // when `bif_table` has its body.
-    fn import_bif(&self, _beam: &BeamFile, index: u32) -> usize {
-        self.bif_imports
-            .get(index as usize)
-            .copied()
-            .filter(|&bif| crate::bif_table::is_body(bif))
-            .unwrap_or(0)
-    }
     fn string_table_base(&self, _beam: &BeamFile) -> usize {
         self.string_table_base
-    }
-    fn binary_literal(&self, bytes: &[u8]) -> Result<u64, String> {
-        let mut heap = self.literal_heap.borrow_mut();
-        TermBuilder::new(&mut **heap)
-            .bitstring(bytes, bytes.len() * 8)
-            .map(raw_word)
-            .map_err(|error| format!("binary literal: {error:?}"))
     }
     fn catch_end_shared(&self) -> usize {
         global_assembler()
@@ -1016,6 +859,7 @@ impl ModuleEnv for VmModuleEnv<'_> {
 pub(crate) fn compile(
     beam: &arinsal_beam::BeamFile,
     module: &mut arinsal_loader::Module,
+    literals: arinsal_beamjit::BeamFileLiterals,
     line_breakpoints: bool,
     _code_ix: &crate::code_ix::CodeIndexes,
     failure: &mut Option<arinsal_beamjit::CompileError>,
@@ -1028,29 +872,33 @@ pub(crate) fn compile(
     }
     let fragments = global_assembler()?;
     arinsal_loader::file_atoms(beam).ok()?;
-    let bif_imports = bif_imports(module);
+    let bif_imports = bif_imports(beam);
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:612-624 (emit_send: the `send/2`
-    // export is the one `send` calls), OTP-29.1.1.
-    let send_export = std::ptr::from_ref(crate::export::active_export_entry((
-        arinsal_term::atoms::ERLANG,
-        arinsal_term::atoms::SEND,
-        2,
-    ))?) as usize;
-    let mut literal_heap = module.take_literal_fragments();
-    let env = VmModuleEnv::new(
-        beam,
-        module,
-        &mut literal_heap,
-        bif_imports,
-        send_export,
-        fragments,
-    )
-    .ok()?;
+    // hidden trap export is the one `send` calls), OTP-29.1.1.
+    let send_export = std::ptr::from_ref(crate::bif_table::trap_export(
+        crate::bif_table::BIF_ERLANG_SEND_2,
+    )) as usize;
+    let env = VmModuleEnv::new(beam, module, send_export, fragments);
     let trace = crate::calls::trace_boot_enabled();
     if trace {
         eprintln!("arinsal boot: beamasm compiling {}", beam.module);
     }
-    let mut compiled = match emit_parsed_module(beam, &env, line_breakpoints) {
+    let mut state = match arinsal_beamjit::LoaderState::prepare_emit(
+        beam,
+        literals,
+        bif_imports,
+        line_breakpoints,
+    ) {
+        Ok(state) => state,
+        Err(error) => {
+            *failure = Some(arinsal_beamjit::CompileError::Assemble(format!(
+                "{}: {error}",
+                beam.module
+            )));
+            return None;
+        }
+    };
+    let mut compiled = match emit_parsed_module(&mut state, &env) {
         Ok(compiled) => compiled,
         Err(error) => {
             *failure = Some(error);
@@ -1058,44 +906,8 @@ pub(crate) fn compile(
         }
     };
     // Port of erts/emulator/beam/jit/asm_load.c:1030-1067 (beam_load_finish_emit), OTP-29.1.1.
-    let mut literals: Vec<_> = (0..env.literal_count(beam))
-        .map(|index| {
-            env.literal(beam, index as i64)
-                .map(crate::native_hooks::from_raw)
-        })
-        .collect::<Result<_, _>>()
-        .ok()?;
-    let mut dynamic_literals: Vec<_> = env
-        .dynamic_integer_literals
-        .take()
-        .into_iter()
-        .map(crate::native_hooks::from_raw)
-        .collect();
-    let mut lambda_literals: Vec<_> = env
-        .lambda_literals
-        .take()
-        .into_iter()
-        .map(|literal| literal.map(crate::native_hooks::from_raw))
-        .collect();
-    drop(env);
-    let literal_area = module.finish_literals(
-        literal_heap,
-        literals
-            .iter_mut()
-            .chain(&mut dynamic_literals)
-            .chain(lambda_literals.iter_mut().flatten()),
-    );
-    let patches = literals
-        .into_iter()
-        .enumerate()
-        .map(|(index, term)| (index as i64, term))
-        .chain(
-            dynamic_literals
-                .into_iter()
-                .enumerate()
-                .map(|(index, term)| (!(index as i64), term)),
-        );
-    for (index, term) in patches {
+    let literal_area = module.finish_literals(beam, &mut state.literals);
+    for (index, term) in state.literals.entries() {
         if let Err(error) = compiled.native.patch_literal(index, raw_word(term)) {
             *failure = Some(arinsal_beamjit::CompileError::Assemble(format!(
                 "{}: literal {index}: {error:?}",
@@ -1104,8 +916,8 @@ pub(crate) fn compile(
             return None;
         }
     }
-    let lambda_literals = lambda_literals
-        .into_iter()
+    let lambda_literals = state
+        .lambda_literals()
         .map(|literal| literal.map(raw_word))
         .collect();
     // Port of erts/emulator/beam/jit/asm_load.c:1177-1260 (beam_load_finalize_code): the

@@ -179,3 +179,73 @@ fn resource_binary_is_a_magic_binary_ref_as_otp() {
     assert!(expected.contains(",3,44,"), "{expected}");
     assert_eq!(run(&arinsal), expected);
 }
+
+#[test]
+fn port_outputv_keeps_resource_binary_segments() {
+    let Some((tmp, library)) = build_test_nif("port_resource_binary") else {
+        eprintln!("skipping: erl missing");
+        return;
+    };
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let arinsal = root.join("target/debug/arinsal");
+    let otp = Command::new("timeout")
+        .args([
+            "60",
+            "erl",
+            "-noshell",
+            "-eval",
+            "io:format(\"~s/usr/include\", [code:root_dir()]), halt().",
+        ])
+        .output()
+        .unwrap();
+    assert!(otp.status.success());
+    let include = String::from_utf8(otp.stdout).unwrap();
+    let status = Command::new("cc")
+        .args(["-shared", "-fPIC", "-DSMOKE_OUTPUTV"])
+        .args(if cfg!(target_os = "macos") {
+            &["-undefined", "dynamic_lookup"][..]
+        } else {
+            &[][..]
+        })
+        .arg(format!("-I{include}"))
+        .arg(root.join("crates/drv/tests/fixtures/smoke_drv.c"))
+        .arg("-o")
+        .arg(tmp.join("smoke_v_drv.so"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let eval = "ok = erl_ddll:load_driver(os:getenv(\"DRIVER_PATH\"), smoke_v_drv), \
+        P = open_port({spawn_driver, \"smoke_v_drv\"}, [binary]), \
+        B = test_nif:resource_binary_probe(), \
+        true = port_command(P, [42, B, B, binary:part(B, 1, 2)]), \
+        Take = fun() -> receive {P, {data, Data}} -> Data after 5000 -> timeout end end, \
+        R = [Take(), Take(), Take(), Take(), Take()], \
+        Large = test_nif:resource_binary_probe(large), \
+        true = binary_to_term(iolist_to_binary(erlang:term_to_iovec(Large))) =:= Large, \
+        true = port_close(P), io:format(\"~p~n\", [R]), halt().";
+    let run = |program: &std::path::Path| {
+        let out = Command::new("timeout")
+            .arg("90")
+            .arg(program)
+            .args(["-noshell", "-pa"])
+            .arg(&tmp)
+            .args(["-eval", eval])
+            .env("TEST_NIF_PATH", library.with_extension(""))
+            .env("DRIVER_PATH", &tmp)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let expected = run(std::path::Path::new("erl"));
+    assert!(
+        expected.contains("vsize=5 size=9 0- 1b 3b 3bs 2b"),
+        "{expected}"
+    );
+    assert_eq!(run(&arinsal), expected);
+}

@@ -26,6 +26,26 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 
+/// Multiplies every `after <ms>` hang limit (>= 1000 ms) of an Erlang fixture by
+/// `timeout_scale`. Those limits only detect a lost message; they assert no timing.
+pub fn scale_hang_limits(source: &str) -> String {
+    let scale = timeout_scale();
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(at) = rest.find("after ") {
+        let (head, tail) = rest.split_at(at + "after ".len());
+        out.push_str(head);
+        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        match tail[..digits].parse::<u64>() {
+            Ok(ms) if ms >= 1000 => out.push_str(&(ms * scale).to_string()),
+            _ => out.push_str(&tail[..digits]),
+        }
+        rest = &tail[digits..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Failures in the reference transport or protocol.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -914,5 +934,18 @@ mod internal_tests {
             erl.call("erlang", "abs", &[OwnedTerm::Int(-5)]),
             CallResult::Ok(OwnedTerm::Int(5))
         );
+    }
+
+    #[test]
+    fn hang_limits_scale_only_long_after_clauses() {
+        let scale = timeout_scale();
+        let got = scale_hang_limits(
+            "receive a -> ok after 20000 -> t end, receive b after 5 -> x end, after",
+        );
+        let want = format!(
+            "receive a -> ok after {} -> t end, receive b after 5 -> x end, after",
+            20000 * scale
+        );
+        assert_eq!(got, want);
     }
 }

@@ -50,10 +50,11 @@ pub fn flush_async_exit() {
     asyncq::flush_exit();
 }
 mod mem;
-mod queue;
+pub use mem::RefcSegment;
 pub mod termspec;
 mod threads;
 
+use arinsal_drv::erl_io_queue::ErtsIOQueue;
 use arinsal_drv::{errno_id, misc_aux_work, thr_queue};
 use arinsal_erts_process::ssi;
 pub use msacc::raw::erts_msacc_init_thread;
@@ -202,14 +203,7 @@ const _: () =
 const _: () =
     assert!(offset_of!(ErlDrvEntry, emergency_close) == layout::OFF_ErlDrvEntry_emergency_close);
 
-/// `SysIOVec` (`struct iovec` on Unix).
-#[repr(C)]
-pub struct SysIOVec {
-    /// Segment start.
-    pub iov_base: *mut c_char,
-    /// Segment length.
-    pub iov_len: usize,
-}
+pub use arinsal_drv::erl_io_queue::SysIOVec;
 
 /// `ErlIOVec` passed to `outputv`.
 #[repr(C)]
@@ -563,43 +557,6 @@ pub enum IoPiece<'a> {
     Refc(&'a [u8]),
 }
 
-/// A slice of a reference-counted binary that a command keeps by reference
-/// (`ErlIOVec` `iov[i]` with its `binv[i]`).
-pub struct RefcSegment {
-    owner: arinsal_alloc::raw::OwnedBinaryRef,
-    offset: usize,
-    len: usize,
-}
-
-impl RefcSegment {
-    /// Reference `len` bytes at `offset` of the binary `owner` holds.
-    pub fn new(
-        owner: arinsal_alloc::raw::OwnedBinaryRef,
-        offset: usize,
-        len: usize,
-    ) -> Option<Self> {
-        owner.payload(offset, len)?;
-        Some(Self { owner, offset, len })
-    }
-
-    /// The referenced bytes.
-    pub fn bytes(&self) -> &[u8] {
-        self.owner
-            .payload(self.offset, self.len)
-            .unwrap_or_default()
-    }
-
-    /// `Binary2ErlDrvBinary` of the owner, the `binv` entry of this segment.
-    fn driver_binary(&self) -> *mut ErlDrvBinary {
-        self.owner
-            .header_ptr()
-            .cast::<u8>()
-            .wrapping_add(arinsal_alloc::raw::DRIVER_BINARY_OFFSET)
-            .cast_mut()
-            .cast()
-    }
-}
-
 /// One element of a command vector: bytes copied out of the iolist, or a binary kept by
 /// reference.
 pub enum CommandPiece {
@@ -713,7 +670,7 @@ pub struct Port {
     bytes_in: AtomicU64,
     bytes_out: AtomicU64,
     /// `prt->ioq`.
-    queue: PortLocked<Option<Box<queue::IoQueue>>>,
+    queue: PortLocked<Option<std::pin::Pin<Box<ErtsIOQueue>>>>,
     /// `open_port` name (`prt->name`), initialized by `create_port`.
     name: Box<str>,
     /// `prt->drv_ptr`.
@@ -1302,12 +1259,8 @@ impl Port {
                     binv.push(cbin);
                 }
                 CommandPiece::Refc(segment) => {
-                    let bytes = segment.bytes();
-                    iov.push(SysIOVec {
-                        iov_base: bytes.as_ptr().cast_mut().cast(),
-                        iov_len: bytes.len(),
-                    });
-                    binv.push(segment.driver_binary());
+                    iov.push(segment.iov);
+                    binv.push(segment.bin);
                 }
             }
         }
@@ -1576,7 +1529,7 @@ mod layout_tests {
             size_of::<Port>(),
             size_of::<ports::raw::PortMtx>(),
             size_of::<AtomicU64>(),
-            size_of::<PortLocked<Option<Box<queue::IoQueue>>>>(),
+            size_of::<PortLocked<Option<std::pin::Pin<Box<ErtsIOQueue>>>>>(),
             size_of::<PortLocked<Option<Box<PortCold>>>>(),
             size_of::<port_task::PortSched>(),
             size_of::<WeakPortRef>(),

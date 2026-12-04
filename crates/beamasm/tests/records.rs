@@ -18,6 +18,7 @@ use similar_asserts::assert_eq;
 static FIXTURE: OnceLock<Mutex<(ProcessHeap, Term, Term)>> = OnceLock::new();
 
 fn fixture() -> (u64, u64) {
+    arinsal_alloc::typed::start_test_allocators();
     let fixture = FIXTURE.get_or_init(|| {
         let mut heap = ProcessHeap::with_words(128);
         let module = global_atoms().intern("record_native_test").unwrap();
@@ -44,24 +45,8 @@ fn run_native(
     [u64; arinsal_beamasm::ERTS_X_REGS_ALLOCATED],
     [u64; 128],
 ) {
-    run_native_with_literals(&[], emit, setup)
-}
-
-fn run_native_with_literals(
-    literals: &[(i64, u64)],
-    emit: impl FnOnce(&mut BeamModuleAssembler) -> Result<(), arinsal_beamasm::module::ModuleError>,
-    setup: impl FnOnce(&mut [u64; 128], &mut ProcessHeader, &mut SchedulerRegisters),
-) -> (
-    ExitReason,
-    ProcessHeader,
-    [u64; arinsal_beamasm::ERTS_X_REGS_ALLOCATED],
-    [u64; 128],
-) {
     let mut asm = BeamModuleAssembler::new();
     asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
-    for &(index, word) in literals {
-        asm.set_beam_literal(index, word);
-    }
     asm.emit_i_func_label(1).unwrap();
     asm.emit_enter_frame().unwrap();
     emit(&mut asm).unwrap();
@@ -71,10 +56,7 @@ fn run_native_with_literals(
         e.ret(Gpr::x(30))
     })
     .unwrap();
-    let mut module: FinalizedModule = asm.finalize().unwrap();
-    for &(index, word) in literals {
-        module.patch_literal(index, word).unwrap();
-    }
+    let module: FinalizedModule = asm.finalize().unwrap();
     let mut heap = [0_u64; 128];
     let base = heap.as_mut_ptr();
     let mut header = ProcessHeader {
@@ -201,6 +183,7 @@ fn native_record_accessibility() {
 
 /// A record of `module` that is not exported, kept alive in a leaked heap for the test.
 fn private_record(module: &str) -> u64 {
+    arinsal_alloc::typed::start_test_allocators();
     let heap = Box::leak(Box::new(ProcessHeap::with_words(64)));
     let record = TermBuilder::new(heap)
         .native_record(

@@ -38,6 +38,7 @@ struct Terms {
 }
 
 fn terms() -> Terms {
+    arinsal_alloc::typed::start_test_allocators();
     let mut heap = ProcessHeap::with_words(2048);
     let mut b = TermBuilder::new(&mut heap);
     let alpha_atom = global_atoms().intern("guard_alpha").unwrap();
@@ -161,11 +162,12 @@ fn module_with_literals(
 ) -> arinsal_beamasm::module::FinalizedModule {
     let mut asm = BeamModuleAssembler::new();
     asm.set_yield_fragments(arinsal_beamasm::test_sched::yield_entries());
+    let mut file = arinsal_beamops::BeamFileLiterals::default();
     for &(index, word) in literals {
-        asm.set_beam_literal(index, word);
+        similar_asserts::assert_eq!(file.push(rt::fixture_term(word)), index);
     }
     asm.emit_i_func_label(1).unwrap();
-    emit(&mut asm).unwrap();
+    common::raw::emit_with_file(&mut asm, &file, emit).unwrap();
     asm.emit_raw(|e| {
         e.mov_reg(Gpr::x(0), Gpr::xzr())?;
         e.ret(Gpr::x(30))
@@ -271,7 +273,7 @@ fn native_guard_literal(
     second: Term,
     expected: bool,
 ) {
-    native_guard_with_literals(&[(0, bits(literal))], emit, first, second, expected);
+    native_guard_with_literals(&[(-1, bits(literal))], emit, first, second, expected);
 }
 
 fn native_guard_with_literals(
@@ -996,6 +998,7 @@ struct ShapeFixture {
 }
 
 fn shape_fixture() -> ShapeFixture {
+    arinsal_alloc::typed::start_test_allocators();
     let mut heap = ProcessHeap::with_words(2048);
     let mut b = TermBuilder::new(&mut heap);
     let c = Term::atom(global_atoms().intern("guard_c").unwrap());
@@ -1040,14 +1043,14 @@ fn shape_fixture() -> ShapeFixture {
 fn check_shape(literal: Term, cases: &[(Term, bool)]) {
     for &(value, equal) in cases {
         native_guard_literal(
-            |a| a.emit_is_eq_exact(ArgVal::X(0), ArgVal::Literal(0), 2),
+            |a| a.emit_is_eq_exact(ArgVal::X(0), ArgVal::Literal(-1), 2),
             literal,
             value,
             literal,
             equal,
         );
         native_guard_literal(
-            |a| a.emit_is_ne_exact(ArgVal::X(0), ArgVal::Literal(0), 2),
+            |a| a.emit_is_ne_exact(ArgVal::X(0), ArgVal::Literal(-1), 2),
             literal,
             value,
             literal,
@@ -1134,14 +1137,14 @@ fn generic_literal_takes_the_eq_call() {
     let f = shape_fixture();
     // `1 =:= 1.0` is false: the float is boxed and only the general path can tell.
     native_guard_literal(
-        |a| a.emit_is_eq_exact(ArgVal::X(0), ArgVal::Literal(0), 2),
+        |a| a.emit_is_eq_exact(ArgVal::X(0), ArgVal::Literal(-1), 2),
         f.one_float,
         f.one,
         f.one_float,
         false,
     );
     native_guard_literal(
-        |a| a.emit_is_eq_exact(ArgVal::X(0), ArgVal::Literal(0), 2),
+        |a| a.emit_is_eq_exact(ArgVal::X(0), ArgVal::Literal(-1), 2),
         f.one_float,
         f.one_float,
         f.one_float,

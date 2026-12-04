@@ -17,15 +17,7 @@ unsafe extern "C" {
     fn free(p: *mut c_void);
 }
 
-/// `SysIOVec`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct SysIOVec {
-    /// `iov_base`.
-    pub iov_base: *mut c_void,
-    /// `iov_len`.
-    pub iov_len: usize,
-}
+pub use arinsal_drv::erl_io_queue::SysIOVec;
 
 const ERL_NIF_IOVEC_SIZE: usize = 16;
 /// erl_nif.c:4062.

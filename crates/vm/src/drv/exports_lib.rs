@@ -12,16 +12,42 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::drv::binary::{self, ErlDrvBinary};
 use crate::drv::exports::driver_output2;
-use crate::drv::queue::skip_in_place;
 use crate::drv::termspec::{self, NIL};
 use crate::drv::{
     ErlDrvMonitor, ErlIOVec, SysIOVec, VecPart, ddll_error, dl_close, dl_open, dl_sym, layout, mem,
     port_of, threads,
 };
+use arinsal_drv::erl_io_queue::ErtsIOVec;
 
 /// Whether `port` names a live port, for functions that return a default.
 fn port_id_of(word: usize) -> Option<crate::drv::PortRef> {
     crate::drv::ports::raw::ptab::port_by_id(termspec::port_id(word)?)
+}
+
+/// Port of io.c:6442 (driver_outputv, the skip loop) and erl_io_queue.c (skip): index of the
+/// first element of `vec` left after `skip` bytes. As in erts the driver's own vector is
+/// edited: the element that is cut keeps only its remainder.
+pub(crate) fn skip_in_place(vec: &ErlIOVec, mut skip: usize) -> Option<usize> {
+    if vec.size <= skip {
+        return None;
+    }
+    let iov = mem::slice_mut(vec.iov, usize::try_from(vec.vsize).ok()?);
+    let mut at = 0;
+    // The `do` loop of erts strips one leading empty element even for skip 0.
+    loop {
+        let len = iov.get(at)?.iov_len;
+        if len <= skip {
+            skip -= len;
+            at += 1;
+            if skip == 0 {
+                return Some(at);
+            }
+        } else {
+            iov[at].iov_base = iov[at].iov_base.wrapping_byte_add(skip);
+            iov[at].iov_len = len - skip;
+            return Some(at);
+        }
+    }
 }
 
 /// Port of io.c:6442 (driver_outputv, the skip loop): `binv`/`iov` of `ev` after `skip`
@@ -52,57 +78,25 @@ fn enq_one(
     len: usize,
     front: bool,
 ) -> c_int {
-    if len == 0 {
-        return 0;
-    }
     let Some(port) = port_of(port) else {
         return -1;
     };
-    let mut iov = SysIOVec {
-        iov_base: binary::bytes_ptr(bin).wrapping_add(offs).cast(),
-        iov_len: len,
-    };
-    let mut bin = bin;
-    let ev = ErlIOVec {
-        vsize: 1,
-        size: len,
-        iov: &mut iov,
-        binv: &mut bin,
-    };
-    port.with_ioq(|queue| {
-        if front {
-            queue.pushqv(&ev, 0)
-        } else {
-            queue.enqv(&ev, 0)
-        }
-    })
+    port.driver_enq_bin(bin, offs, len, front)
 }
 
 /// Copy `buf` into a fresh binary and queue it (driver_enq, driver_pushq).
 fn enq_copy(port: *mut c_void, buf: *mut c_char, len: usize, front: bool) -> c_int {
-    if len == 0 {
-        return 0;
-    }
-    let bin = binary::from_bytes(mem::slice(buf.cast::<u8>(), len));
-    if bin.is_null() {
+    let Some(port) = port_of(port) else {
         return -1;
-    }
-    let code = enq_one(port, bin, 0, len, front);
-    binary::free_binary(bin);
-    code
+    };
+    port.driver_enq(mem::slice(buf.cast::<u8>(), len), front)
 }
 
 fn enq_vec(port: *mut c_void, ev: *mut ErlIOVec, skip: usize, front: bool) -> c_int {
     let (Some(port), Some(ev)) = (port_of(port), mem::deref(ev.cast_const())) else {
         return -1;
     };
-    port.with_ioq(|queue| {
-        if front {
-            queue.pushqv(ev, skip)
-        } else {
-            queue.enqv(ev, skip)
-        }
-    })
+    port.driver_enqv(ev, skip, front)
 }
 
 /// `ErlDrvSysInfo` (erl_drv_nif.h).
@@ -432,11 +426,11 @@ export! {
         let Some(port) = port_of(port) else {
             return usize::MAX;
         };
-        port.with_ioq(|queue| {
-            if queue.deq(size) {
-                queue.size()
-            } else {
+        port.with_ioq(|mut queue| {
+            if queue.as_mut().deq(size) == -1 {
                 usize::MAX
+            } else {
+                queue.size()
             }
         })
     }
@@ -461,7 +455,17 @@ export! {
         let (Some(port), Some(ev)) = (port_of(port), mem::deref_mut(ev)) else {
             return usize::MAX;
         };
-        port.with_ioq(|queue| queue.peekqv(ev))
+        port.with_ioq(|queue| {
+            let mut vec = ErtsIOVec {
+                vsize: ev.vsize,
+                size: ev.size,
+                iov: ev.iov,
+                binv: ev.binv.cast(),
+            };
+            let size = queue.peekqv(&mut vec);
+            (ev.vsize, ev.size, ev.iov, ev.binv) = (vec.vsize, vec.size, vec.iov, vec.binv.cast());
+            size
+        })
     }
 
     /// Port of io.c:6815 (driver_peekq).

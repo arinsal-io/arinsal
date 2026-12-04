@@ -13,7 +13,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::process::Command;
 
-use arinsal_beamops::{NewLiteral, OpSink, SpecificOperand, TransformArena};
+use arinsal_beamops::{OpSink, SpecificOperand, TransformArena};
 use arinsal_term::Term;
 use similar_asserts::assert_eq;
 
@@ -317,9 +317,7 @@ fn massage(sign: &str, operands: &[SpecificOperand]) -> Result<Vec<ArgVal>, Stri
             // A defined label is verified as `TAG_u` and becomes `TAG_f`.
             ('L', SpecificOperand::Unsigned(label)) => ArgVal::Label(*label as u32),
             ('i', SpecificOperand::Unsigned(value)) => ArgVal::Immediate(*value),
-            ('c' | 'q' | 's', SpecificOperand::Literal(index)) => {
-                ArgVal::Literal(i64::from(*index))
-            }
+            ('c' | 'q' | 's', SpecificOperand::Literal(index)) => ArgVal::Literal(*index),
             ('e', SpecificOperand::Unsigned(value)) => ArgVal::Export(*value as u32),
             ('e', SpecificOperand::Export(index)) => ArgVal::Export(*index),
             // The BIF function pointer of an import: only `module_info`'s substituted
@@ -339,7 +337,7 @@ fn massage(sign: &str, operands: &[SpecificOperand]) -> Result<Vec<ArgVal>, Stri
             SpecificOperand::Export(index) => ArgVal::Export(*index),
             SpecificOperand::FloatRegister(index) => ArgVal::FReg(index * 8),
             SpecificOperand::ArityVal(value) => ArgVal::Word(*value),
-            SpecificOperand::Literal(index) => ArgVal::Literal(i64::from(*index)),
+            SpecificOperand::Literal(index) => ArgVal::Literal(*index),
             SpecificOperand::Label(label) => ArgVal::Label(*label),
             SpecificOperand::X(index) => ArgVal::X(*index),
             SpecificOperand::TypedX { index, type_index } => ArgVal::typed_x(*index, *type_index),
@@ -369,17 +367,9 @@ struct OpSpan {
 }
 
 impl OpSink for Loader<'_> {
-    fn new_literal(&mut self, _index: u32, literal: &NewLiteral) -> Result<(), String> {
-        match literal {
-            NewLiteral::Bignum(_)
-            | NewLiteral::Tuple(_)
-            | NewLiteral::Record { .. }
-            | NewLiteral::FunPlaceholder { .. } => Ok(()),
-        }
-    }
-
     fn emit(
         &mut self,
+        state: &mut arinsal_beamops::LoaderState<'_>,
         _op: u16,
         specific: u16,
         operands: &[SpecificOperand],
@@ -392,99 +382,100 @@ impl OpSink for Loader<'_> {
         // `opc[].name` is the print name: the instruction name and `_<signature>`.
         let suffix = format!("_{}", info.sign);
         let name = info.name.strip_suffix(suffix.as_str()).unwrap_or(info.name);
-        let result = match name {
-            "i_func_label" => m.emit_i_func_label(a[0]),
-            "label" => m.emit_label(a[0]),
-            "aligned_label" => m.emit_aligned_label(a[0], a[1]),
-            "i_breakpoint_trampoline" => m.emit_i_breakpoint_trampoline(),
-            "i_debug_breakpoint" => m.emit_i_debug_breakpoint(),
-            "i_generic_breakpoint" => m.emit_i_generic_breakpoint(),
-            "i_test_yield" => m.emit_i_test_yield(),
-            "line" => m.emit_line(a[0]),
-            "func_line" => m.emit_func_line(a[0]),
-            "empty_func_line" => m.emit_empty_func_line(),
-            "executable_line" => m.emit_executable_line(a[0], a[1]),
-            "on_load" => m.emit_on_load(),
-            "trace_jump" => m.emit_trace_jump(a[0]),
-            "call_error_handler" => m.emit_call_error_handler(),
-            "int_code_end" => m.emit_int_code_end(),
-            "return" => m.emit_return(),
-            "badmatch" => m.emit_badmatch(a[0]),
-            "case_end" => m.emit_case_end(a[0]),
-            "move" | "i_move" => m.emit_i_move(a[0], a[1]),
-            "swap" => m.emit_swap(a[0], a[1]),
-            "jump" => m.emit_jump(a[0]),
-            "i_call" => m.emit_i_call(a[0]),
-            "i_call_only" => m.emit_i_call_only(a[0]),
-            "is_nonempty_list_get_hd" => m.emit_is_nonempty_list_get_hd(a[0], a[1], a[2]),
-            "is_nonempty_list_get_tl" => m.emit_is_nonempty_list_get_tl(a[0], a[1], a[2]),
-            "i_select_val_lins" => m.emit_i_select_val_lins(a[0], a[1], a[2], &a[3..]),
-            "i_select_val_bins" => m.emit_i_select_val_bins(a[0], a[1], a[2], &a[3..]),
-            "i_is_tuple_of_arity" => m.emit_i_is_tuple_of_arity(a[0], a[1], a[2]),
-            "i_get_tuple_element" => m.emit_i_get_tuple_element(a[0], a[1], a[2]),
-            "is_list" => m.emit_is_list(a[0], a[1]),
-            // This loader keeps no literal area; literal operands take the `ud2` default.
-            "is_eq_exact" if !matches!(a[2], ArgVal::Literal(_)) => {
-                m.emit_is_eq_exact(a[0], a[1], a[2])
-            }
-            "is_any_native_record" => m.emit_is_any_native_record(a[0], a[1]),
-            "is_native_record" => m.emit_is_native_record(a[0], a[1], a[2], a[3]),
-            "is_record_accessible" => m.emit_is_record_accessible(a[0], a[1], a[2]),
-            "i_get_record_elements" => m.emit_i_get_record_elements(a[0], a[1], a[2], &a[3..]),
-            "i_create_local_native_record" => {
-                m.emit_i_create_local_native_record(a[0], a[1], a[2], a[3], &a[4..])
-            }
-            "i_create_native_record" => {
-                m.emit_i_create_native_record(a[0], a[1], a[2], a[3], &a[4..])
-            }
-            "i_update_native_record" => {
-                m.emit_i_update_native_record(a[0], a[1], a[2], a[3], &a[4..])
-            }
-            "get_record_field" => m.emit_get_record_field(a[0], a[1], a[2], a[3], a[4]),
-            "return_trace" => m.emit_return_trace(),
-            "i_call_trace_return" => m.emit_i_call_trace_return(),
-            "i_return_to_trace" => m.emit_i_return_to_trace(),
-            "i_hibernate" => m.emit_i_hibernate(),
-            "i_apply_fun" => m.emit_i_apply_fun(),
-            "i_apply_fun_only" => m.emit_i_apply_fun_only(),
-            "call_bif" => m.emit_call_bif(a[0]),
-            "call_bif_mfa" => {
-                m.set_call_bif_mfa_function(TEST_FUNCTION_POINTER);
-                m.emit_call_bif_mfa(a[0], a[1], a[2])
-            }
-            "call_nif" => m.emit_call_nif(a[0], a[1], a[2]),
-            "call_light_bif" => m.emit_call_light_bif(a[0], a[1]),
-            "send" => {
-                m.set_send_target(TEST_EXPORT_POINTER, TEST_FUNCTION_POINTER);
-                m.emit_send()
-            }
-            "nif_start" => m.emit_nif_start(),
-            "i_call_on_load_function" => m.emit_i_call_on_load_function(),
-            "i_load_nif" => m.emit_i_load_nif(),
-            "i_bif1" => m.emit_i_bif1(a[0], a[1], a[2], a[3]),
-            "i_bif2" => m.emit_i_bif2(a[0], a[1], a[2], a[3], a[4]),
-            "i_bif3" => m.emit_i_bif3(a[0], a[1], a[2], a[3], a[4], a[5]),
-            "i_fadd" => m.emit_i_fadd(a[0], a[1], a[2]),
-            "i_fsub" => m.emit_i_fsub(a[0], a[1], a[2]),
-            "i_fmul" => m.emit_i_fmul(a[0], a[1], a[2]),
-            "i_fdiv" => m.emit_i_fdiv(a[0], a[1], a[2]),
-            "i_m_div" => m.emit_i_m_div(a[0], a[1], a[2], a[3]),
-            "nofail_bif1" => m.emit_nofail_bif1(a[0], a[1], a[2]),
-            "nofail_bif2" => m.emit_nofail_bif2(a[0], a[1], a[2], a[3]),
-            "i_length_setup" => m.emit_i_length_setup(a[0], a[1], a[2]),
-            "i_length" => m.emit_i_length(a[0], a[1], a[2]),
-            "current_tuple" => Ok(()),
-            "i_func_info" => {
-                self.function = a[2];
-                m.emit_i_func_info(a[0], a[1], a[2], a[3])
-            }
-            // The `module_info` functions call BIFs whose instructions are not ported yet;
-            // this test never calls them, so their instructions only trap.
-            _ => {
-                self.substituted.push((self.function, info.name));
-                m.asm.emit(|e| e.ud2())
-            }
-        };
+        let result =
+            crate::common::raw::assemble_with_literals(m, &state.literals, |m| match name {
+                "i_func_label" => m.emit_i_func_label(a[0]),
+                "label" => m.emit_label(a[0]),
+                "aligned_label" => m.emit_aligned_label(a[0], a[1]),
+                "i_breakpoint_trampoline" => m.emit_i_breakpoint_trampoline(),
+                "i_debug_breakpoint" => m.emit_i_debug_breakpoint(),
+                "i_generic_breakpoint" => m.emit_i_generic_breakpoint(),
+                "i_test_yield" => m.emit_i_test_yield(),
+                "line" => m.emit_line(a[0]),
+                "func_line" => m.emit_func_line(a[0]),
+                "empty_func_line" => m.emit_empty_func_line(),
+                "executable_line" => m.emit_executable_line(a[0], a[1]),
+                "on_load" => m.emit_on_load(),
+                "trace_jump" => m.emit_trace_jump(a[0]),
+                "call_error_handler" => m.emit_call_error_handler(),
+                "int_code_end" => m.emit_int_code_end(),
+                "return" => m.emit_return(),
+                "badmatch" => m.emit_badmatch(a[0]),
+                "case_end" => m.emit_case_end(a[0]),
+                "move" | "i_move" => m.emit_i_move(a[0], a[1]),
+                "swap" => m.emit_swap(a[0], a[1]),
+                "jump" => m.emit_jump(a[0]),
+                "i_call" => m.emit_i_call(a[0]),
+                "i_call_only" => m.emit_i_call_only(a[0]),
+                "is_nonempty_list_get_hd" => m.emit_is_nonempty_list_get_hd(a[0], a[1], a[2]),
+                "is_nonempty_list_get_tl" => m.emit_is_nonempty_list_get_tl(a[0], a[1], a[2]),
+                "i_select_val_lins" => m.emit_i_select_val_lins(a[0], a[1], a[2], &a[3..]),
+                "i_select_val_bins" => m.emit_i_select_val_bins(a[0], a[1], a[2], &a[3..]),
+                "i_is_tuple_of_arity" => m.emit_i_is_tuple_of_arity(a[0], a[1], a[2]),
+                "i_get_tuple_element" => m.emit_i_get_tuple_element(a[0], a[1], a[2]),
+                "is_list" => m.emit_is_list(a[0], a[1]),
+                // This loader keeps no literal area; literal operands take the `ud2` default.
+                "is_eq_exact" if !matches!(a[2], ArgVal::Literal(_)) => {
+                    m.emit_is_eq_exact(a[0], a[1], a[2])
+                }
+                "is_any_native_record" => m.emit_is_any_native_record(a[0], a[1]),
+                "is_native_record" => m.emit_is_native_record(a[0], a[1], a[2], a[3]),
+                "is_record_accessible" => m.emit_is_record_accessible(a[0], a[1], a[2]),
+                "i_get_record_elements" => m.emit_i_get_record_elements(a[0], a[1], a[2], &a[3..]),
+                "i_create_local_native_record" => {
+                    m.emit_i_create_local_native_record(a[0], a[1], a[2], a[3], &a[4..])
+                }
+                "i_create_native_record" => {
+                    m.emit_i_create_native_record(a[0], a[1], a[2], a[3], &a[4..])
+                }
+                "i_update_native_record" => {
+                    m.emit_i_update_native_record(a[0], a[1], a[2], a[3], &a[4..])
+                }
+                "get_record_field" => m.emit_get_record_field(a[0], a[1], a[2], a[3], a[4]),
+                "return_trace" => m.emit_return_trace(),
+                "i_call_trace_return" => m.emit_i_call_trace_return(),
+                "i_return_to_trace" => m.emit_i_return_to_trace(),
+                "i_hibernate" => m.emit_i_hibernate(),
+                "i_apply_fun" => m.emit_i_apply_fun(),
+                "i_apply_fun_only" => m.emit_i_apply_fun_only(),
+                "call_bif" => m.emit_call_bif(a[0]),
+                "call_bif_mfa" => {
+                    m.set_call_bif_mfa_function(TEST_FUNCTION_POINTER);
+                    m.emit_call_bif_mfa(a[0], a[1], a[2])
+                }
+                "call_nif" => m.emit_call_nif(a[0], a[1], a[2]),
+                "call_light_bif" => m.emit_call_light_bif(a[0], a[1]),
+                "send" => {
+                    m.set_send_target(TEST_EXPORT_POINTER, TEST_FUNCTION_POINTER);
+                    m.emit_send()
+                }
+                "nif_start" => m.emit_nif_start(),
+                "i_call_on_load_function" => m.emit_i_call_on_load_function(),
+                "i_load_nif" => m.emit_i_load_nif(),
+                "i_bif1" => m.emit_i_bif1(a[0], a[1], a[2], a[3]),
+                "i_bif2" => m.emit_i_bif2(a[0], a[1], a[2], a[3], a[4]),
+                "i_bif3" => m.emit_i_bif3(a[0], a[1], a[2], a[3], a[4], a[5]),
+                "i_fadd" => m.emit_i_fadd(a[0], a[1], a[2]),
+                "i_fsub" => m.emit_i_fsub(a[0], a[1], a[2]),
+                "i_fmul" => m.emit_i_fmul(a[0], a[1], a[2]),
+                "i_fdiv" => m.emit_i_fdiv(a[0], a[1], a[2]),
+                "i_m_div" => m.emit_i_m_div(a[0], a[1], a[2], a[3]),
+                "nofail_bif1" => m.emit_nofail_bif1(a[0], a[1], a[2]),
+                "nofail_bif2" => m.emit_nofail_bif2(a[0], a[1], a[2], a[3]),
+                "i_length_setup" => m.emit_i_length_setup(a[0], a[1], a[2]),
+                "i_length" => m.emit_i_length(a[0], a[1], a[2]),
+                "current_tuple" => Ok(()),
+                "i_func_info" => {
+                    self.function = a[2];
+                    m.emit_i_func_info(a[0], a[1], a[2], a[3])
+                }
+                // The `module_info` functions call BIFs whose instructions are not ported yet;
+                // this test never calls them, so their instructions only trap.
+                _ => {
+                    self.substituted.push((self.function, info.name));
+                    m.asm.emit(|e| e.ud2())
+                }
+            });
         self.emitted.push(info.name);
         self.spans.push(OpSpan {
             name: info.name,
@@ -1394,30 +1385,33 @@ fn patches_reach_the_running_code() {
     m.emit_on_load().unwrap();
     m.emit_i_breakpoint_trampoline().unwrap();
     m.emit_i_test_yield().unwrap();
-    m.set_beam_literal(0, 0xaaa);
-    m.set_beam_literal(1, 0xaaa);
-    for (x, arg) in [
-        ArgVal::Export(3),
-        ArgVal::Literal(0),
-        ArgVal::BytePtr(5),
-        ArgVal::FunEntry(0),
-        ArgVal::Literal(1),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        m.mov_arg_to_reg(super::beam_asm::register::ARG1, arg)
-            .unwrap();
-        m.mov_arg_from_reg(ArgVal::X(x as u32), super::beam_asm::register::ARG1)
-            .unwrap();
-    }
+    let mut file = arinsal_beamops::BeamFileLiterals::default();
+    let first = file.push(arinsal_term::Term::NIL);
+    let second = file.push(arinsal_term::Term::NIL);
+    crate::common::raw::assemble_with_literals(&mut m, &file, |m| {
+        for (x, arg) in [
+            ArgVal::Export(3),
+            ArgVal::Literal(first),
+            ArgVal::BytePtr(5),
+            ArgVal::FunEntry(0),
+            ArgVal::Literal(second),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            m.mov_arg_to_reg(super::beam_asm::register::ARG1, arg)
+                .unwrap();
+            m.mov_arg_from_reg(ArgVal::X(x as u32), super::beam_asm::register::ARG1)
+                .unwrap();
+        }
+    });
     m.emit_return().unwrap();
     m.emit_int_code_end().unwrap();
 
     let (mut memory, code_hdr) = m.codegen(&BeamCodeHeader::default()).unwrap();
     m.patch_import(&mut memory, 3, 0x1000).unwrap();
-    m.patch_literal(&mut memory, 0, 0x2002).unwrap();
-    m.patch_literal(&mut memory, 1, 0x2222).unwrap();
+    m.patch_literal(&mut memory, first, 0x2002).unwrap();
+    m.patch_literal(&mut memory, second, 0x2222).unwrap();
     m.patch_strings(&mut memory, 0x3000).unwrap();
     m.patch_lambda(&mut memory, 0, 0x4000).unwrap();
 
