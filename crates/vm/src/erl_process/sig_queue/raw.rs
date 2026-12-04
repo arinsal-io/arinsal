@@ -16,7 +16,6 @@ use crate::{Event, ProcSigRpc, ProcessInfoRequest, Signal, SignalMessage, TraceI
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_incoming and
 // erts_proc_sig_destroy switch on ERTS_PROC_SIG_OP(tag) and read the host structure), OTP-29.1.1.
 impl<M: SignalMessage> SignalHost for Event<M> {
-    const STATE_WORD_DELTA: Option<isize> = M::STATE_WORD_DELTA;
     const MESSAGE_REF: bool = true;
 
     unsafe fn take_host(tag: usize, header: NonNull<u8>) -> Self {

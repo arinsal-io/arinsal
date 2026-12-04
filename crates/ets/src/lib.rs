@@ -22,6 +22,14 @@ const FIXATION_SIZE_WORDS: isize = 9;
 // Port of erts/emulator/beam/erl_db.c (erts_ets_misc_mem_size), OTP-29.1.1.
 static ETS_MISC_MEM_SIZE: AtomicUsize = AtomicUsize::new(0);
 
+// Port of erts/emulator/beam/erl_db.c (init_db), OTP-29.1.1.
+static ERTS_ETS_RWMTX_SPIN_COUNT: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+
+fn ets_rwmtx_spin_count() -> i32 {
+    ERTS_ETS_RWMTX_SPIN_COUNT.load(AtomicOrdering::Relaxed)
+}
+
 /// Bytes tracked for ETS allocations served by allocators other than `ets_alloc`.
 // Port of erts/emulator/beam/erl_db.c (erts_get_ets_misc_mem_size), OTP-29.1.1.
 pub fn erts_get_ets_misc_mem_size() -> usize {
@@ -1299,23 +1307,8 @@ impl Table {
         // Port of erl_db.c (ets_new_2): charge the counter allocation once.
         let decentralized = self.counters().nr_of_allocated_bytes() / size_of::<usize>();
         match &self.storage {
-            Storage::Ordered(_) => {
-                (146 - TABLE_HEADER_SHRINK)
-                    + usize::from(concurrent && self.options.read_concurrency) * rwlock_words
-            }
-            Storage::CATree(_) => {
-                if concurrent {
-                    // Port of erl_db_catree.c and erl_flxctr.c,
-                    // OTP-29.1.1. This includes the initial base node, its lock,
-                    // and (when enabled) the decentralized counter allocation.
-                    (93 - TABLE_HEADER_SHRINK - CATREE_BASE_SHRINK)
-                        + 8 * schedulers
-                        + decentralized
-                        + usize::from(self.options.read_concurrency) * rwlock_words
-                } else {
-                    146 - TABLE_HEADER_SHRINK
-                }
-            }
+            Storage::Ordered(_) => 146 - TABLE_HEADER_SHRINK,
+            Storage::CATree(_) => TABLE_HEADER_WORDS + decentralized,
             Storage::Hash(storage) => {
                 // The empty hash table reports 312 words on OTP 29.1.1/M1;
                 // its initial segment is included in that allocation total.
@@ -1330,25 +1323,16 @@ impl Table {
                     // OTP-29.1.1. The cache-line padded lock slots and the
                     // runtime-sized reader arrays are included in the ETS counter.
                     16 * lock_count
-                        + rwlock_words
                         + if storage.lock_array_is_frequent_read() {
                             lock_count * rwlock_words
                         } else {
                             0
                         }
                 };
-                let read_lock = if concurrent
-                    && self.options.read_concurrency
-                    && self.options.write_concurrency == WriteConcurrency::Disabled
-                {
-                    rwlock_words
-                } else {
-                    0
-                };
-                (312 - TABLE_HEADER_SHRINK)
+                TABLE_HEADER_WORDS
+                    + raw::hash_table::FIRST_SEGSZ
                     + storage.extended_segment_words()
                     + fine_locks
-                    + read_lock
                     + decentralized
             }
         }
@@ -1356,7 +1340,7 @@ impl Table {
 
     /// Return the OTP table allocation total for the runtime's scheduler count.
     // `sizeof(DbTable)` depends on the platform's pthread mutex size, see
-    // `TABLE_HEADER_SHRINK` / `CATREE_BASE_SHRINK`; the constants below are the macOS values.
+    // `TABLE_HEADER_SHRINK`; the constants below are the macOS values.
     pub fn memory_words_for_schedulers(&self, schedulers: usize) -> usize {
         let object_words = match &self.storage {
             Storage::Ordered(root) => root.object_memory_words().max(0) as usize,
@@ -2211,7 +2195,7 @@ impl Table {
         let mut count = 0;
         match &self.storage {
             Storage::Ordered(root) => {
-                if let Some(object) = Node::get(root, key, self.options.keypos) {
+                if let Some(object) = Node::get(root.link(), key, self.options.keypos) {
                     visit(object)?;
                     count = 1;
                 }
@@ -2299,11 +2283,11 @@ impl Table {
         dst: &mut H,
     ) -> Result<Term, EtsError> {
         match &self.storage {
-            Storage::Ordered(root) => Ok(match Node::get(root, key, self.options.keypos) {
+            Storage::Ordered(root) => Ok(match Node::get(root.link(), key, self.options.keypos) {
                 Some(object) => object.copy_cons(self.options.keypos, TREE_DBTERM_OFFSET, dst)?,
                 None => Term::NIL,
             }),
-            Storage::CATree(tree) => tree.lookup_list_at(key, group, dst),
+            Storage::CATree(tree) => tree.lookup_list(key, dst),
             Storage::Hash(storage) => {
                 let hash = ets_hash(key);
                 if self.options.table_type == TableType::Set {
@@ -2364,10 +2348,10 @@ impl Table {
         dst: &mut H,
     ) -> Result<Option<Term>, EtsError> {
         match &self.storage {
-            Storage::Ordered(root) => Node::get(root, key, self.options.keypos)
+            Storage::Ordered(root) => Node::get(root.link(), key, self.options.keypos)
                 .map(|object| object.copy_out(self.options.keypos, TREE_DBTERM_OFFSET, dst))
                 .transpose(),
-            Storage::CATree(tree) => tree.lookup_one_at(key, group, dst),
+            Storage::CATree(tree) => tree.lookup_one(key, dst),
             Storage::Hash(storage) => {
                 let hash = ets_hash(key);
                 storage.with_objects_hash_at(hash, group, |mut objects| {
@@ -2393,11 +2377,11 @@ impl Table {
     ) -> Result<(), EtsError> {
         match &self.storage {
             Storage::Ordered(root) => {
-                if let Some(object) = Node::get(root, key, self.options.keypos) {
+                if let Some(object) = Node::get(root.link(), key, self.options.keypos) {
                     objects.push(object.copy_out(self.options.keypos, TREE_DBTERM_OFFSET, dst)?);
                 }
             }
-            Storage::CATree(tree) => objects.extend(tree.lookup(key, group, dst)?),
+            Storage::CATree(tree) => objects.extend(tree.lookup(key, dst)?),
             Storage::Hash(storage) => {
                 let first = objects.len();
                 storage.with_objects_hash_at(hash, group, |bucket| {
@@ -2432,13 +2416,13 @@ impl Table {
 
     fn member_hashed(&self, key: Term, hash: u64, group: usize) -> bool {
         match &self.storage {
-            Storage::Ordered(root) => Node::get(root, key, self.options.keypos).is_some(),
+            Storage::Ordered(root) => Node::get(root.link(), key, self.options.keypos).is_some(),
             Storage::Hash(storage) => storage.with_objects_hash_at(hash, group, |objects| {
                 objects.into_iter().any(|object| {
                     object.prefix.hvalue() == hash && exact_eq(object.key(self.options.keypos), key)
                 })
             }),
-            Storage::CATree(tree) => tree.member_at(key, group),
+            Storage::CATree(tree) => tree.member(key),
         }
     }
 
@@ -2557,10 +2541,10 @@ impl Table {
                         .copy_element_out(position - 1, HASH_DBTERM_OFFSET, dst)
                 })
             }
-            Storage::Ordered(root) => Node::get(root, key, self.options.keypos)
+            Storage::Ordered(root) => Node::get(root.link(), key, self.options.keypos)
                 .ok_or(EtsError::BadArgCause("badkey"))?
                 .copy_element_out(position - 1, TREE_DBTERM_OFFSET, dst),
-            Storage::CATree(tree) => tree.lookup_element_at(key, position - 1, group, dst),
+            Storage::CATree(tree) => tree.lookup_element(key, position - 1, dst),
         }
     }
 
@@ -2772,7 +2756,7 @@ impl Table {
                 })?;
             }
             Storage::Ordered(root) => {
-                if let Some(object) = Node::get(root, key, self.options.keypos) {
+                if let Some(object) = Node::get(root.link(), key, self.options.keypos) {
                     binaries.extend(object.refc_binaries(dst)?);
                 }
             }
@@ -2991,7 +2975,7 @@ impl Table {
         match &self.storage {
             Storage::Ordered(root) => {
                 let mut objects = Vec::new();
-                Node::walk_each(root, &mut |object| {
+                Node::walk_each(root.link(), &mut |object| {
                     objects.push(object.copy_out(self.options.keypos, TREE_DBTERM_OFFSET, dst)?);
                     Ok(())
                 })?;
@@ -3421,8 +3405,8 @@ const PTHREAD_MUTEX_WORDS: usize = if cfg!(target_os = "macos") {
 const MUTEX_SHRINK: usize = 8 - PTHREAD_MUTEX_WORDS;
 /// `DbTableCommon` (erl_db_util.h) holds two such locks: `rwlock` and `fixlock`.
 const TABLE_HEADER_SHRINK: usize = 2 * MUTEX_SHRINK;
-/// A CA tree base node (erl_db_catree.h) adds one more: its `erts_rwmtx_t lock`.
-const CATREE_BASE_SHRINK: usize = MUTEX_SHRINK;
+/// Words in the OTP DbTable union prefix and its largest fixed backend.
+const TABLE_HEADER_WORDS: usize = 312 - raw::hash_table::FIRST_SEGSZ - TABLE_HEADER_SHRINK;
 
 /// A table identity backed by its nullable magic-binary table pointer.
 ///
@@ -3613,35 +3597,34 @@ impl TableLock {
     }
 
     fn new(table: Table, frequent_read: bool, btid: MagicBin) -> Self {
+        let creation = table.options;
+        let mut lock = rwmtx::RwMtxLock::with_header(
+            table,
+            AtomicUsize::new(raw::hash_table::RESIZE_NORMAL),
+            frequent_read,
+        );
+        // Port of erts/emulator/beam/erl_db.c (db_init_lock), OTP-29.1.1.
+        let reader_words = (lock.reader_array_size() / size_of::<usize>()) as isize;
+        lock.get_mut().counters().add(MEM_COUNTER_ID, reader_words);
         Self {
             all: raw::TableListLinks::new(),
             owned: raw::TableListLinks::new(),
             btid,
             retire_lop: arinsal_thr_progress::ErtsThrPrgrLaterOp::new(),
-            creation: table.options,
-            name: std::sync::atomic::AtomicU32::new(table.options.name.0),
-            lock: rwmtx::RwMtxLock::with_header(
-                table,
-                AtomicUsize::new(raw::hash_table::RESIZE_NORMAL),
-                frequent_read,
-            ),
+            creation,
+            name: std::sync::atomic::AtomicU32::new(creation.name.0),
+            lock,
         }
     }
 
     /// Lock the table for reading, in the calling thread's reader group.
     pub fn read(&self) -> TableReadGuard<'_, Table> {
-        self.lock.read()
-    }
-
-    /// Lock the table for reading in reader group `group`, the scheduler id of the caller.
-    #[inline]
-    pub fn read_at(&self, group: usize) -> TableReadGuard<'_, Table> {
-        self.lock.read_at(group)
+        self.rwlock().read()
     }
 
     /// Lock the table for writing.
     pub fn write(&self) -> TableWriteGuard<'_, Table> {
-        self.lock.write()
+        self.rwlock().write()
     }
 
     /// Service a pending auto hash lock-array adjustment before acquiring a BIF's table lock.

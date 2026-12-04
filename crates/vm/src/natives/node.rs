@@ -2,8 +2,7 @@
 // Port of erts/emulator/beam/bif.c (halt_2) and dist.c (nodes_0/1/2, setnode_2,
 // monitor_node_2/3), OTP-29.1.1.
 
-use crate::process::Message;
-use crate::{Process, Vm, VmError};
+use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::BigInt;
 use arinsal_etf::OwnedTerm;
@@ -308,74 +307,63 @@ fn nodes(process: &mut Process, types: Term, options: Option<Term>) -> Result<Te
 }
 
 fn monitor_node(
-    _vm: &mut Vm,
     process: &mut Process,
     ctx: &mut RunCtx<'_, crate::Process>,
     node: Term,
     enabled: Term,
-    options: Option<Term>,
+    options: Term,
 ) -> Result<Term, VmError> {
     // Port of erts/emulator/beam/dist.c:6468 (monitor_node), OTP-29.1.1.
-    let OwnedTerm::Atom(name) = &owned(node)? else {
-        return Err(badarg());
-    };
-    let enabled_term = owned(enabled)?;
-    let enabled = match &enabled_term {
-        OwnedTerm::Atom(value) if value == "true" => true,
-        OwnedTerm::Atom(value) if value == "false" => false,
-        _ => return Err(badarg()),
-    };
-    monitor_options(options)?;
-    let mut tables = node_tables::lock();
-    if name != "nonode@nohost" && !node_tables::is_alive() {
+    use arinsal_term::atoms::{BADOPT, FALSE, TRUE};
+    let mut async_connect = true;
+    let mut tail = options;
+    while let Ok(cell) = arinsal_term::raw::Cons::try_from(tail) {
+        if cell.head() != crate::atom_cache::put("allow_passive_connect") {
+            return Ok(crate::natives::bif::badarg_ext(process, Term::atom(BADOPT)));
+        }
+        async_connect = false;
+        tail = cell.tail();
+    }
+    if tail != Term::NIL {
+        return Ok(crate::natives::bif::badarg_ext(process, Term::atom(BADOPT)));
+    }
+    let name = node.as_atom().ok_or_else(badarg)?;
+    if node != crate::atom_cache::put("nonode@nohost") && !node_tables::is_alive() {
         return Err(notalive());
     }
-    let immediate = tables.monitor(ctx.pid(), name.clone(), enabled);
-    if enabled {
-        // The process monitor tree is non-NULL; exit must walk the node table
-        // (dist.c monitor_node, cleared from erts_continue_exit_process).
-        if !process
-            .runtime
-            .publish_proc_flag(ctx.pid(), arinsal_sched::proc_flags::NODE_MON)
-        {
-            tables.monitor(ctx.pid(), name.clone(), false);
+    match enabled.as_atom() {
+        Some(FALSE) => process.monitors.demonitor_node(node),
+        Some(TRUE) => {
+            let dep = node_tables::find_or_insert_dist_entry_atom(name);
+            if node != local_node_term() {
+                match crate::dist::dsig_prepare_locked(process, ctx, &dep, async_connect, true)? {
+                    Ok(entry)
+                        if async_connect || entry.state == node_tables::ConnState::Connected =>
+                    {
+                        let dist = entry.mld.as_ref().expect("prepared connection owns mld");
+                        process.monitors.monitor_node(ctx.pid().into(), node, dist);
+                    }
+                    _ => {
+                        let export = crate::export::erts_export_get_or_make_stub(
+                            crate::atom_cache::put("erlang")
+                                .as_atom()
+                                .expect("module atom"),
+                            crate::atom_cache::put("dmonitor_node")
+                                .as_atom()
+                                .expect("function atom"),
+                            3,
+                        );
+                        return Err(crate::natives::erl_bif_lists::bif_trap(
+                            export,
+                            vec![node, enabled, options],
+                        ));
+                    }
+                }
+            }
         }
+        _ => return Err(badarg()),
     }
-    drop(tables);
-    if immediate {
-        let mut heap = crate::ProcessHeapHandle(&mut process.heap);
-        let mut builder = TermBuilder::new(&mut heap);
-        let node = Term::atom(global_atoms().intern(name).unwrap());
-        let down = builder
-            .tuple(&[Term::atom(arinsal_term::atoms::NODEDOWN), node])
-            .map_err(|_| badarg())?;
-        ctx.send(ctx.pid(), Message::copy_from(down)?)
-            .map_err(|error| VmError::Unsupported(format!("nodedown delivery: {error}")))?;
-    }
-    Ok(Term::atom(arinsal_term::atoms::TRUE))
-}
-
-fn monitor_options(options: Option<Term>) -> Result<(), VmError> {
-    let Some(options) = options else {
-        return Ok(());
-    };
-    let options = owned(options)?;
-    let OwnedTerm::List { elems, tail } = &options else {
-        return Err(badarg());
-    };
-    if **tail != OwnedTerm::Nil {
-        return Err(badarg());
-    }
-    for option in elems {
-        let OwnedTerm::Atom(option) = option else {
-            return Err(badarg());
-        };
-        match option.as_str() {
-            "allow_passive_connect" => {}
-            _ => return Err(badarg()),
-        }
-    }
-    Ok(())
+    Ok(Term::atom(TRUE))
 }
 
 fn local_node_term() -> Term {
@@ -412,16 +400,16 @@ pub(crate) extern "C" fn setnode_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u6
 /// `erlang:monitor_node/2`.
 // Port of erts/emulator/beam/dist.c:6665 (monitor_node_2), OTP-29.1.1.
 pub(crate) extern "C" fn monitor_node_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    crate::natives::bif::bif_sched(c_p, reg, i, |vm, process, ctx, [node, flag]| {
-        monitor_node(vm, process, ctx, node, flag, None)
+    crate::natives::bif::bif_sched(c_p, reg, i, |_vm, process, ctx, [node, flag]| {
+        monitor_node(process, ctx, node, flag, Term::NIL)
     })
 }
 
 /// `erlang:monitor_node/3`.
 // Port of erts/emulator/beam/dist.c:6657 (monitor_node_3), OTP-29.1.1.
 pub(crate) extern "C" fn monitor_node_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    crate::natives::bif::bif_sched(c_p, reg, i, |vm, process, ctx, [node, flag, options]| {
-        monitor_node(vm, process, ctx, node, flag, Some(options))
+    crate::natives::bif::bif_sched(c_p, reg, i, |_vm, process, ctx, [node, flag, options]| {
+        monitor_node(process, ctx, node, flag, options)
     })
 }
 

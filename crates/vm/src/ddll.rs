@@ -17,7 +17,9 @@ use crate::drv::io::{
 };
 use arinsal_etf::OwnedTerm as O;
 use arinsal_sched::{Pid, RunCtx, Scheduler};
-use arinsal_term::{HeapReservation, Term, TermBuilder, from_owned, global_atoms, to_owned};
+use arinsal_term::{
+    HeapReservation, Term, TermBuilder, from_owned, global_atoms, pflags, to_owned,
+};
 
 use crate::process::Message;
 use crate::{Process, VmError};
@@ -526,7 +528,7 @@ pub(crate) fn try_load(
     ctx.erts_proc_lock_main();
     let mut list = driver_list_write();
     dereference_driver(scheduler, &handle);
-    arinsal_sched::proc_flags::publish(ctx.exit_flags(), arinsal_sched::proc_flags::DDLL);
+    process.heap.set_flag(pflags::F_USING_DDLL, true);
     let reference =
         (monitor > 0).then(|| add_proc(list.state_mut(&handle), pid, Awaiting::AwaitLoad, false));
     load_result(process, ok_term, reference)
@@ -731,7 +733,7 @@ pub(crate) fn try_unload(
     ctx.erts_proc_lock_main();
     let mut list = driver_list_write();
     dereference_driver(scheduler, &handle);
-    arinsal_sched::proc_flags::publish(ctx.exit_flags(), arinsal_sched::proc_flags::DDLL);
+    process.heap.set_flag(pflags::F_USING_DDLL, true);
     let reference =
         (monitor > 0).then(|| add_proc(list.state_mut(&handle), pid, Awaiting::AwaitUnload, false));
     let result = load_result(process, ok_term, reference);
@@ -947,10 +949,7 @@ pub(crate) fn monitor(
                     ("DOWN", "load_cancelled")
                 }
                 _ => {
-                    arinsal_sched::proc_flags::publish(
-                        ctx.exit_flags(),
-                        arinsal_sched::proc_flags::DDLL,
-                    );
+                    process.heap.set_flag(pflags::F_USING_DDLL, true);
                     let reference = add_proc(state, pid.into(), flag, false);
                     return Ok(crate::signals::reference(process, reference));
                 }
@@ -968,6 +967,7 @@ pub(crate) fn monitor(
 
 /// Port of erl_bif_ddll.c:641 (erl_ddll_demonitor_1) and :924 (erts_ddll_remove_monitor).
 pub(crate) fn demonitor(
+    process: &Process,
     ctx: &RunCtx<'_, crate::Process>,
     reference: Term,
 ) -> Result<Term, VmError> {
@@ -978,9 +978,7 @@ pub(crate) fn demonitor(
             .ok_or_else(badarg);
     };
     let id = arinsal_sched::unique::ordinary_ref_key(numbers);
-    if ctx.exit_flags().load(std::sync::atomic::Ordering::Acquire) & arinsal_sched::proc_flags::DDLL
-        != 0
-    {
+    if process.heap.has_flag(pflags::F_USING_DDLL) {
         let pid = ctx.pid().into();
         ctx.erts_proc_unlock_main();
         let mut list = driver_list_write();

@@ -7,7 +7,7 @@ use crate::{
 use arinsal_term::Term;
 use arinsal_thr_progress::ErtsThrPrgrLaterOp;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 mod counter;
 mod fixation;
@@ -106,6 +106,15 @@ pub(crate) fn retain_table(table: &TableLock) -> Arc<TableLock> {
     unsafe {
         Arc::increment_strong_count(table);
         Arc::from_raw(table)
+    }
+}
+
+impl TableLock {
+    pub(crate) fn rwlock(
+        &self,
+    ) -> std::pin::Pin<&crate::rwmtx::RwMtxLock<crate::Table, AtomicUsize, true>> {
+        // SAFETY: the table stays in its published allocation until thread-progress reclamation.
+        unsafe { std::pin::Pin::new_unchecked(&self.lock) }
     }
 }
 

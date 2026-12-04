@@ -2812,28 +2812,8 @@ pub(crate) fn fake_scheduler_bindings(process: &mut Process, how: &str) -> Term 
 /// `erlang:system_info(reader_groups_map)`.
 // Port of erts/emulator/beam/erl_cpu_topology.c:1853-1869 and :1710-1721, OTP-29.1.1.
 fn cpu_groups_map_info(process: &mut Process) -> Result<Term, VmError> {
-    let groups = default_reader_groups(process);
-    if groups <= 0 {
-        return Ok(Term::NIL);
-    }
-    Ok(reader_groups_map(process, groups))
-}
-
-/// Reader group count from `erts_early_init_cpu_topology` with the default `+rg` limit.
-// Port of erts/emulator/beam/erl_cpu_topology.c:1705-1721, OTP-29.1.1.
-fn default_reader_groups(process: &Process) -> i64 {
-    const ERTS_MAX_READER_GROUPS: i64 = 64;
-    let no_schedulers = i64::try_from(schedulers_total(process.runtime())).unwrap_or(i64::MAX);
-    let configured = i64::try_from(arinsal_alloc::cpuinfo::cpu_info().configured).unwrap_or(-1);
-    let mut max_main_threads = if configured <= 0 { -1 } else { configured };
-    if max_main_threads > no_schedulers || max_main_threads < 0 {
-        max_main_threads = no_schedulers;
-    }
-    if max_main_threads <= 1 {
-        0
-    } else {
-        max_main_threads.min(ERTS_MAX_READER_GROUPS)
-    }
+    let pairs = process.runtime().scheduler()?.reader_groups_map();
+    Ok(cpu_groups_term(process, pairs))
 }
 
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_avail_cput), OTP-29.1.1.

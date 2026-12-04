@@ -773,7 +773,7 @@ pub(crate) extern "C" fn ets_rename_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
                 x[0],
                 group,
                 true,
-                |table, group| ets::TableGuard::Read(table.read_at(group)),
+                |table| ets::TableGuard::Read(table.read()),
                 |_, _, _| Err(EtsError::BadArg),
             );
         };
@@ -790,7 +790,7 @@ pub(crate) extern "C" fn ets_rename_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
                 x[0],
                 group,
                 true,
-                |table, _| ets::TableGuard::Write(table.write()),
+                |table| ets::TableGuard::Write(table.write()),
                 |shared, table, _| shared.rename_locked(table, old_name, new_name, &names),
             )?;
             if let Some(named) = named {
@@ -884,7 +884,7 @@ pub(crate) extern "C" fn ets_setopts_2(c_p: *mut ProcessHeader, reg: *mut u64, i
         process,
         x[0],
         group,
-        |table, _| ets::TableGuard::Write(table.write()),
+        |table| ets::TableGuard::Write(table.write()),
         |table, process| {
             let mut fakelist = [0_u64; 2];
             let mut tail = if x[1].classify() == TermKind::Tuple {

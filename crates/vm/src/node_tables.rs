@@ -313,13 +313,6 @@ pub(crate) fn encode_pending(
     Ok(obufs.pop().expect("a pending signal is one buffer"))
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct NodeMonitor {
-    pub(crate) pid: Pid,
-    pub(crate) node: String,
-    pub(crate) references: usize,
-}
-
 // Port of erts/emulator/beam/dist.c:6698 (ERTS_NODES_MON_OPT_*), OTP-29.1.1.
 const NODES_MON_VISIBLE: i64 = 1 << 0;
 const NODES_MON_HIDDEN: i64 = 1 << 1;
@@ -422,6 +415,8 @@ pub(crate) fn erts_monitor_nodes_delete(origin: crate::proc_create::ProcessMonit
     crate::proc_create::ProcessMonitor::release_both(origin, target);
 }
 
+pub(crate) use raw::erts_processes_monitoring_nodes;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NodeKind {
     This,
@@ -433,7 +428,6 @@ pub(crate) enum NodeKind {
 #[derive(Debug)]
 pub(crate) struct NodeTables {
     pub(crate) distribution_buffer_busy_limit: u64,
-    pub(crate) monitors: Vec<NodeMonitor>,
 }
 
 pub(crate) struct NodeTablesGuard(MutexGuard<'static, NodeTables>);
@@ -456,7 +450,6 @@ impl Default for NodeTables {
     fn default() -> Self {
         Self {
             distribution_buffer_busy_limit: 1024 * 1024,
-            monitors: Vec::new(),
         }
     }
 }
@@ -869,38 +862,6 @@ impl NodeTables {
         Some((entry.connection_id, entry.entry_ref))
     }
 
-    /// Port of erts/emulator/beam/dist.c:5693 (erts_internal_abort_pending_connection_2), OTP-29.1.1.
-    ///
-    /// Returns `Ok(true)` when the abort applied to a non-connected entry (OTP
-    /// returns `true` when `was_connected` is false).
-    pub(crate) fn abort_pending(
-        &mut self,
-        node: &str,
-        conn_id: u32,
-        entry_ref: u64,
-    ) -> Option<bool> {
-        if node == this_node().0 {
-            return None;
-        }
-        let dep = find_dist_entry(node)?;
-        let mut entry = dep.lock();
-        if entry.entry_ref != entry_ref {
-            return None;
-        }
-        if entry.connection_id != conn_id {
-            return Some(true);
-        }
-        let was_connected = entry.state == ConnState::Connected;
-        if entry.state == ConnState::Pending {
-            entry.state = ConnState::Idle;
-            entry.connected = false;
-            entry.dist = None;
-            entry.mld = None;
-            entry.pending_out.clear();
-        }
-        Some(!was_connected)
-    }
-
     /// Port of erts/emulator/beam/erl_node_tables.c:733 (set connected dist entry), OTP-29.1.1.
     #[cfg(test)]
     pub(crate) fn connect(
@@ -925,49 +886,6 @@ impl NodeTables {
         entry.dist = None;
         entry.pending_out.clear();
         entry.mld = mld;
-    }
-
-    /// Record a monitor and return true when an immediate down event is due.
-    pub(crate) fn monitor(&mut self, pid: Pid, node: String, enabled: bool) -> bool {
-        if node == this_node().0 {
-            return false;
-        }
-        if !enabled {
-            if let Some(index) = self
-                .monitors
-                .iter()
-                .position(|monitor| monitor.pid == pid && monitor.node == node)
-            {
-                if self.monitors[index].references > 1 {
-                    self.monitors[index].references -= 1;
-                } else {
-                    self.monitors.remove(index);
-                }
-            }
-            return false;
-        }
-        if let Some(monitor) = self
-            .monitors
-            .iter_mut()
-            .find(|monitor| monitor.pid == pid && monitor.node == node)
-        {
-            monitor.references += 1;
-        } else {
-            self.monitors.push(NodeMonitor {
-                pid,
-                node: node.clone(),
-                references: 1,
-            });
-        }
-        // Port of erts/emulator/beam/dist.c (monitor_node), OTP-29.1.1.
-        // A monitor observing an idle or pending entry reports nodedown without changing it.
-        self.find_or_insert(&node)
-            .is_none_or(|dep| !dep.lock().connected)
-    }
-
-    /// Forget all node monitor registrations owned by a terminating process.
-    pub(crate) fn forget_node_monitors(&mut self, pid: Pid) {
-        self.monitors.retain(|monitor| monitor.pid != pid);
     }
 
     /// Build nodeup/nodedown notifications for subscriptions matching this connection.
@@ -1060,24 +978,39 @@ impl NodeTables {
             })
             .collect()
     }
+}
 
-    /// Remove a connection and return its subscribed monitors for nodedown delivery.
-    /// Take `dep->mld` before the connection state goes (dist.c erts_do_net_exits).
-    pub(crate) fn take_mld(
-        &mut self,
-        node: &str,
-    ) -> Option<std::sync::Arc<crate::monitor_link::MonLnkDist>> {
-        find_dist_entry(node)?.lock().mld.take()
+/// Detach the aborted pending connection's monitor/link roots under the entry lock.
+// Port of erts/emulator/beam/dist.c (abort_pending_connection), OTP-29.1.1.
+pub(crate) fn abort_pending(
+    node: &str,
+    conn_id: u32,
+    entry_ref: u64,
+) -> Option<(
+    bool,
+    Option<std::sync::Arc<crate::monitor_link::MonLnkDist>>,
+)> {
+    if node == this_node().0 {
+        return None;
     }
-
-    /// Per-node monitors detached by the connection exit.
-    pub(crate) fn node_watchers(&self, node: &str) -> Vec<NodeMonitor> {
-        self.monitors
-            .iter()
-            .filter(|monitor| monitor.node == node)
-            .cloned()
-            .collect()
+    let dep = find_dist_entry(node)?;
+    let mut entry = dep.lock();
+    if entry.entry_ref != entry_ref {
+        return None;
     }
+    if entry.connection_id != conn_id {
+        return Some((true, None));
+    }
+    let was_connected = entry.state == ConnState::Connected;
+    let mld = if entry.state == ConnState::Pending {
+        let mld = entry.mld.take();
+        entry.set_not_connected();
+        entry.pending_out.clear();
+        mld
+    } else {
+        None
+    };
+    Some((!was_connected, mld))
 }
 
 pub(crate) fn is_node_name(name: &str) -> bool {
@@ -1140,7 +1073,8 @@ pub(crate) fn test_node_tab_delayed_delete(milliseconds: i64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConnState, DistEntryRef, NodeTables, find_dist_entry, test_node_tab_delayed_delete,
+        ConnState, DistEntryRef, NodeTables, abort_pending, find_dist_entry,
+        test_node_tab_delayed_delete,
     };
     use similar_asserts::assert_eq;
 
@@ -1186,20 +1120,6 @@ mod tests {
         setup(-1);
         let mut tables = NodeTables::default();
         assert!(!tables.set_local_node("missing-host".into(), 4));
-    }
-
-    #[test]
-    fn monitor_node_creates_known_entry_and_reports_watchers() {
-        setup(-1);
-        let mut tables = NodeTables::default();
-        assert!(tables.set_local_node("test@localhost".into(), 4));
-        let pid = arinsal_sched::Pid::new(1, 0);
-        assert!(tables.monitor(pid, "unknown@host".into(), true));
-        assert_eq!(entry("unknown@host").lock().state, ConnState::Idle);
-        let watchers = tables.node_watchers("unknown@host");
-        assert_eq!(watchers.len(), 1);
-        assert_eq!(watchers[0].pid, pid);
-        assert_eq!(watchers[0].node, "unknown@host");
     }
 
     #[test]
@@ -1253,8 +1173,10 @@ mod tests {
         let mut tables = NodeTables::default();
         assert!(tables.set_local_node("a@host".into(), 4));
         let (id, eref) = tables.new_connection("b@host").unwrap();
-        assert_eq!(tables.abort_pending("b@host", id, eref), Some(true));
+        let (aborted, mld) = abort_pending("b@host", id, eref).unwrap();
+        assert!(aborted);
+        assert_eq!(mld.unwrap().connection_id, id);
         assert_eq!(entry("b@host").lock().state, ConnState::Idle);
-        assert!(tables.abort_pending("a@host", id, eref).is_none());
+        assert!(abort_pending("a@host", id, eref).is_none());
     }
 }

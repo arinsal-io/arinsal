@@ -8,14 +8,14 @@ use std::time::Duration;
 #[allow(unsafe_code)]
 mod raw;
 
-struct TestProcess(u64);
+struct TestProcess(arinsal_term::NativeAbi);
 
 impl Task for TestProcess {
     type Message = ();
     type SchedulerData = ();
     const COMMON_ID_OFFSET: usize = std::mem::offset_of!(TestProcess, 0);
 
-    fn common_id_mut(&mut self) -> &mut u64 {
+    fn native_abi_mut(&mut self) -> &mut arinsal_term::NativeAbi {
         &mut self.0
     }
 
@@ -28,7 +28,6 @@ impl Task for TestProcess {
 pub fn start_nif_test_scheduler() {
     static SCHEDULER: OnceLock<Scheduler<TestProcess>> = OnceLock::new();
     SCHEDULER.get_or_init(|| {
-        arinsal_alloc::typed::start_test_allocators();
         let scheduler = Scheduler::erts_init_scheduling(
             Config {
                 workers: 1,

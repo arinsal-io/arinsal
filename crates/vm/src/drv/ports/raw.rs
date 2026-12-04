@@ -1,9 +1,9 @@
 //! Port of erts/emulator/beam/erl_port_task.c (enqueue_port, pop_port), OTP-29.1.1.
 
 use crate::drv::{Port, PortRef};
+use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
 use arinsal_alloc::sspa::SspaPool;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
-use arinsal_thr_progress::ethread::{ErtsMtx, EthrMutexGuard};
 use std::cell::UnsafeCell;
 use std::pin::Pin;
 use std::ptr::NonNull;
@@ -121,7 +121,7 @@ impl PortMtx {
         #[cfg(debug_assertions)]
         self.lc_unlock();
         // SAFETY: forwarded from the caller.
-        unsafe { arinsal_thr_progress::ethread::raw::erts_mtx_unlock(self.mtx()) };
+        unsafe { arinsal_alloc::ethread::raw::erts_mtx_unlock(self.mtx()) };
     }
 
     /// `erts_lc_is_port_locked`: always true without the lock checker.

@@ -4,15 +4,95 @@
 
 use super::{
     InlineReference, MonitorData, MonitorDataExtended, MonitorDataHeap, MonitorDataPart,
-    MonitorDataTagged, MonitorOther, MonitorSuspend, NodeHandle, NodePtr, node_flag, node_type,
+    MonitorDataTagged, MonitorExtendedPointer, MonitorOther, MonitorSuspend, NodeHandle, NodePtr,
+    node_flag, node_type,
 };
-use arinsal_alloc::typed::ErtsAlcType;
+use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use arinsal_term::Term;
 use arinsal_term::message::{HeapFragmentTerm, InlineHeapAlloc, InlineHeapOwners};
 use std::cell::UnsafeCell;
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+/// Connection roots move from the entry mutex's protection to the sole cleanup owner.
+#[derive(Default)]
+pub(super) struct MonLnkDistRoots(UnsafeCell<super::MonLnkDistRoots>);
+
+// SAFETY: live roots are serialized by the connection mutex. Once it marks the connection
+// dead, only the unique cleanup owner can access the roots.
+unsafe impl Send for MonLnkDistRoots {}
+// SAFETY: the same lock-to-owner transition serializes every shared access to the roots.
+unsafe impl Sync for MonLnkDistRoots {}
+
+impl MonLnkDistRoots {
+    pub(super) fn with_live<R>(
+        &self,
+        alive: &std::sync::MutexGuard<'_, bool>,
+        f: impl FnOnce(&mut super::MonLnkDistRoots) -> R,
+    ) -> R {
+        assert!(**alive);
+        // SAFETY: the caller holds this connection's mutex and the roots are still live.
+        f(unsafe { &mut *self.0.get() })
+    }
+}
+
+pub(super) fn with_dead_roots<R>(
+    cleanup: &mut super::MonLnkDistCleanup,
+    f: impl FnOnce(&mut super::MonLnkDistRoots) -> R,
+) -> R {
+    // SAFETY: mark_dead issued exactly one cleanup owner after excluding live accesses.
+    f(unsafe { &mut *cleanup.0.roots.0.get() })
+}
+
+/// The next node of a circular monitor or link list after a cleanup slice.
+#[derive(Default)]
+pub struct MonLnkListYieldState(pub(super) Option<NodePtr>);
+
+// SAFETY: after a yield only the cleanup owner can use the cursor or the dead list.
+unsafe impl Send for MonLnkListYieldState {}
+
+/// The `ERTS_ALC_T_ML_YIELD_STATE` continuation of an intrusive tree delete walk.
+pub struct MonLnkTreeYieldState<H: NodeHandle>(AllocBlock, std::marker::PhantomData<H>);
+
+// SAFETY: the typed block owns the detached tree walk and moves with it.
+unsafe impl<H: NodeHandle + Send> Send for MonLnkTreeYieldState<H> {}
+
+impl<H: NodeHandle> MonLnkTreeYieldState<H> {
+    pub(super) fn new(state: super::TreeDeleteYieldState<H>) -> Self {
+        let mut block = AllocBlock::new(
+            ErtsAlcType::ML_YIELD_STATE,
+            std::mem::size_of::<super::TreeDeleteYieldState<H>>()
+                .div_ceil(std::mem::size_of::<u64>()),
+        )
+        .expect("erts_alloc ERTS_ALC_T_ML_YIELD_STATE");
+        // SAFETY: the new word-aligned block is exclusively owned and sized for the cursor.
+        unsafe {
+            block
+                .as_mut_ptr()
+                .cast::<super::TreeDeleteYieldState<H>>()
+                .write(state)
+        };
+        Self(block, std::marker::PhantomData)
+    }
+
+    pub(super) fn state_mut(&mut self) -> &mut super::TreeDeleteYieldState<H> {
+        // SAFETY: the typed cursor was initialized on allocation and is borrowed exclusively.
+        unsafe { &mut *self.0.as_mut_ptr().cast::<super::TreeDeleteYieldState<H>>() }
+    }
+}
+
+impl<H: NodeHandle> Drop for MonLnkTreeYieldState<H> {
+    fn drop(&mut self) {
+        // SAFETY: the cursor is still initialized and has this sole owner.
+        unsafe {
+            self.0
+                .as_mut_ptr()
+                .cast::<super::TreeDeleteYieldState<H>>()
+                .drop_in_place()
+        };
+    }
+}
 
 /// Create the `MONITOR_EXT` pair whose `target.other.ptr` is the resource.
 ///
@@ -306,8 +386,16 @@ pub(super) fn create_monitor<I: MonitorDataPart, O: MonitorDataPart, S>(
                 }
             };
             std::ptr::addr_of_mut!((*extended).u).write(u);
-            std::ptr::addr_of_mut!((*extended).off_heap)
-                .write(UnsafeCell::new(owners.take_monitor_off_heap_head()));
+            let off_heap = owners.take_monitor_off_heap_head();
+            let uptr = if matches!(kind, node_type::MONITOR_NODE | node_type::MONITOR_NODES) {
+                debug_assert_eq!(off_heap, 0);
+                MonitorExtendedPointer {
+                    node_monitors: None,
+                }
+            } else {
+                MonitorExtendedPointer { off_heap }
+            };
+            std::ptr::addr_of_mut!((*extended).uptr).write(UnsafeCell::new(uptr));
             std::ptr::addr_of_mut!((*extended).dist).write(dist);
             (reference, trgt, orgn)
         } else if suspend {
@@ -475,9 +563,19 @@ pub(super) fn release_monitor<I: MonitorDataPart, O: MonitorDataPart, S>(
                         .cast::<HeapFragmentTerm>()
                         .drop_in_place();
                 }
-                drop(InlineHeapOwners::from_monitor_off_heap_head(
-                    *(*ext).off_heap.get(),
-                ));
+                match flags & node_flag::TYPE_MASK {
+                    node_type::MONITOR_NODE => {
+                        let list = super::MonitorList::<I, O, S> {
+                            first: (*(*ext).uptr.get()).node_monitors,
+                            _handles: std::marker::PhantomData,
+                        };
+                        drop(list);
+                    }
+                    node_type::MONITOR_NODES => {}
+                    _ => drop(InlineHeapOwners::from_monitor_off_heap_head(
+                        (*(*ext).uptr.get()).off_heap,
+                    )),
+                }
                 std::ptr::addr_of_mut!((*ext).dist).drop_in_place();
                 if !matches!(
                     flags & node_flag::TYPE_MASK,
@@ -516,6 +614,44 @@ pub(super) fn nodes_monitor_count<'a, I: MonitorDataPart, O: MonitorDataPart, S>
     // SAFETY: MONITOR_NODES initializes the refc union arm. Its origin is only accessed with
     // MAIN held, and the target half never accesses this counter.
     unsafe { &monitor_ext::<I, O, S>(monitor.node).u.refc }
+}
+
+/// Read a target subscription's origin count for `erts_processes_monitoring_nodes`.
+///
+/// # Safety
+/// The caller must block thread progress and hold the global node subscription list mutex.
+pub unsafe fn blocked_nodes_monitor_count<I: MonitorDataPart, O: MonitorDataPart, S>(
+    monitor: super::MonitorRef<'_, I, O, S>,
+) -> usize {
+    assert!(monitor.kind() == node_type::MONITOR_NODES && monitor.is_target());
+    // SAFETY: the target keeps the extended allocation live and writers are blocked.
+    unsafe { monitor_ext::<I, O, S>(monitor.node).u.refc.get() }
+}
+
+pub(super) fn node_monitor_count<'a, I: MonitorDataPart, O: MonitorDataPart, S>(
+    monitor: super::MonitorRef<'a, I, O, S>,
+) -> &'a std::cell::Cell<usize> {
+    assert_eq!(monitor.kind(), node_type::MONITOR_NODE);
+    assert!(!monitor.is_target());
+    // SAFETY: the live node origin initializes the refc arm and MAIN owns all access to it.
+    unsafe { &monitor_ext::<I, O, S>(monitor.node).u.refc }
+}
+
+pub(super) fn node_monitor_subtable<I: MonitorDataPart, O: MonitorDataPart, S>(
+    origin: NodePtr,
+) -> Option<NodePtr> {
+    let ext = monitor_ext::<I, O, S>(origin);
+    // SAFETY: this is an extended node origin, and its process holds MAIN.
+    unsafe { (*ext.uptr.get()).node_monitors }
+}
+
+pub(super) fn set_node_monitor_subtable<I: MonitorDataPart, O: MonitorDataPart, S>(
+    origin: NodePtr,
+    subtable: Option<NodePtr>,
+) {
+    let ext = monitor_ext::<I, O, S>(origin);
+    // SAFETY: this is an extended node origin, and its process holds MAIN.
+    unsafe { (*ext.uptr.get()).node_monitors = subtable };
 }
 
 pub(super) fn monitor_tag<'a, I: MonitorDataPart, O: MonitorDataPart, S>(
@@ -608,7 +744,7 @@ pub(super) fn set_spawn_result<I: MonitorDataPart, O: MonitorDataPart, S>(
     // SAFETY: MAIN or the distribution mutex serializes the writer. The constructor
     // reserved the external PID words before the copied identity terms.
     unsafe {
-        let off_heap = (*ext).off_heap.get();
+        let off_heap = std::ptr::addr_of_mut!((*(*ext).uptr.get()).off_heap);
         let mut owners = InlineHeapOwners::from_monitor_off_heap_head(*off_heap);
         let words_start = std::ptr::addr_of_mut!((*ext).heap)
             .cast::<MaybeUninit<u64>>()

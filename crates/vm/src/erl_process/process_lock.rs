@@ -147,23 +147,22 @@ impl<'p, T: Task> ProcLocksHeld<'p, T> {
     }
 }
 
-impl<T: Task> Scheduler<T> {
+impl Scheduler<crate::Process> {
     /// Try MAIN and MSGQ together on a process with no incoming or middle signals.
     /// Retain MAIN for the caller after releasing MSGQ.
     // Port of erts/emulator/beam/erl_process.c:14836 (erts_try_lock_sig_free_proc),
     // OTP-29.1.1.
-    pub fn erts_try_lock_sig_free_proc<R>(
+    pub(crate) fn erts_try_lock_sig_free_proc<R>(
         &self,
         pid: Pid,
         fail_state: u32,
-        middle_empty: impl FnOnce(&T) -> bool,
-        body: impl FnOnce(&mut T, u32) -> R,
+        body: impl FnOnce(&mut crate::Process, u32) -> R,
     ) -> Result<R, SignalFreeError> {
         let fail_state = fail_state | psflg::SIG_Q | psflg::SIG_IN_Q;
         self.inner
             .table
             .with_live(pid, |p| {
-                let state = p.input.state();
+                let state = p.proc_state();
                 let current = state.load(Ordering::Relaxed);
                 if current & psflg::FREE != 0 {
                     return Err(SignalFreeError::NoProcess);
@@ -176,7 +175,11 @@ impl<T: Task> Scheduler<T> {
                 let current = state.load(Ordering::Relaxed);
                 if current & fail_state != 0
                     || !held.msgq.as_ref().expect("MSGQ held").is_empty()
-                    || !middle_empty(held.main.as_ref().expect("MAIN held").task())
+                    || !held
+                        .main
+                        .as_ref()
+                        .expect("MAIN held")
+                        .sig_qs_cont_is_empty()
                 {
                     held.unlock(locks);
                     return Err(if current & psflg::FREE != 0 {
@@ -197,19 +200,18 @@ impl<T: Task> Scheduler<T> {
     /// Suspend a non-running process whose outer and middle signal queues are empty.
     // Port of erts/emulator/beam/erl_process.c (erts_internal_suspend_process_2,
     // erts_try_lock_sig_free_proc, suspend_process), OTP-29.1.1.
-    pub fn suspend_signal_free(
+    pub(crate) fn suspend_signal_free(
         &self,
         pid: Pid,
-        middle_empty: impl FnOnce(&T) -> bool,
-        pause_receive_timer: impl FnOnce(&mut T),
-        activate_monitor: impl FnOnce(&mut T),
+        pause_receive_timer: impl FnOnce(&mut crate::Process),
+        activate_monitor: impl FnOnce(&mut crate::Process),
     ) -> Result<(), SignalFreeError> {
         let p = self
             .inner
             .table
             .lookup(pid)
             .ok_or(SignalFreeError::NoProcess)?;
-        let state = p.input.state();
+        let state = p.proc_state();
         let fail = psflg::SIG_Q
             | psflg::SIG_IN_Q
             | psflg::EXITING
@@ -233,7 +235,11 @@ impl<T: Task> Scheduler<T> {
         let mut current = state.load(Ordering::Acquire);
         if current & (fail | psflg::FREE) != 0
             || !held.msgq.as_ref().expect("MSGQ held").is_empty()
-            || !middle_empty(held.main.as_ref().expect("MAIN held").task())
+            || !held
+                .main
+                .as_ref()
+                .expect("MAIN held")
+                .sig_qs_cont_is_empty()
         {
             held.unlock(all);
             return Err(if current & psflg::FREE != 0 {
@@ -255,7 +261,7 @@ impl<T: Task> Scheduler<T> {
                 Ordering::Relaxed,
             ) {
                 Ok(_) => {
-                    if T::runnable_procs_profiled()
+                    if crate::Process::runnable_procs_profiled()
                         && current
                             & (psflg::ACTIVE
                                 | psflg::ACTIVE_SYS
@@ -277,7 +283,7 @@ impl<T: Task> Scheduler<T> {
         let task = held.main.as_mut().expect("MAIN held").task_mut();
         pause_receive_timer(task);
         let btm = held.btm.as_mut().expect("BTM held");
-        crate::erts_get_scheduler_data::<T, _>(|esdp| self.inner.pause_bif_timers(esdp, btm))
+        crate::erts_get_scheduler_data(|esdp| self.inner.pause_bif_timers(esdp, btm))
             .expect("suspend runs on a scheduler thread");
         activate_monitor(task);
         held.unlock(keep);
@@ -455,7 +461,7 @@ fn proc_safelock<'p, T: Task>(
 
 /// `ERTS_PROC_IS_EXITING(p)`.
 fn erts_proc_is_exiting<T: Task>(p: &Process<T>) -> bool {
-    p.input.state().load(Ordering::Acquire) & psflg::EXITING != 0
+    p.proc_state().load(Ordering::Acquire) & psflg::EXITING != 0
 }
 
 /// Look up `pid`, take its requested locks in erts lock order, and lend the process and
@@ -933,15 +939,15 @@ mod tests {
     }
 
     struct Probe {
-        id: u64,
+        abi: arinsal_term::NativeAbi,
         role: Role,
         shared: Arc<Shared>,
     }
 
     impl Task for Probe {
-        const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
-        fn common_id_mut(&mut self) -> &mut u64 {
-            &mut self.id
+        const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, abi);
+        fn native_abi_mut(&mut self) -> &mut arinsal_term::NativeAbi {
+            &mut self.abi
         }
         type Message = ();
         type SchedulerData = ();
@@ -1055,7 +1061,7 @@ mod tests {
         let (started_tx, started_rx) = channel();
         let holder = spawn_on(
             Probe {
-                id: 0,
+                abi: Default::default(),
                 role: Role::Holder(started_tx),
                 shared: shared.clone(),
             },
@@ -1065,7 +1071,7 @@ mod tests {
         let (result_tx, result_rx) = channel();
         spawn_on(
             Probe {
-                id: 0,
+                abi: Default::default(),
                 role: Role::Locker(holder, result_tx),
                 shared,
             },
@@ -1099,7 +1105,7 @@ mod tests {
             scheduler
                 .spawn_unscheduled_handle(
                     Probe {
-                        id: 0,
+                        abi: Default::default(),
                         role: Role::Idle,
                         shared: shared.clone(),
                     },
@@ -1160,8 +1166,7 @@ mod tests {
                 || {
                     // The receiver exits between the initial lookup and enqueue.
                     receiver
-                        .input
-                        .state()
+                        .proc_state()
                         .fetch_or(psflg::EXITING, Ordering::Relaxed);
                     Some(crate::erts_alloc_message_term(arinsal_term::Term::NIL))
                 },

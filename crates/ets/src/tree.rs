@@ -3,8 +3,8 @@
 use super::{EtsError, StoredTerm, Term, TreeDbTerm, cmp};
 pub(super) use crate::dbterm::InsertResult;
 use crate::dbterm::{
-    DbTreeStack, Link, SlotSearch, StackStorage, TreeDbHandle, join_trees, slot_search, split_tree,
-    tree_insert, tree_linkout, tree_put,
+    DbTreeStack, Link, SlotSearch, StackStorage, TreeDbHandle, slot_search, tree_insert,
+    tree_linkout, tree_put,
 };
 use crate::flxctr::FlxCtr;
 use crate::{MEM_COUNTER_ID, NITEMS_COUNTER_ID};
@@ -59,11 +59,6 @@ impl TreeRoot {
         let mut tree = Self::from_link(None);
         tree.counters = Some(FlxCtr::new(false, 2));
         tree
-    }
-
-    /// An empty CA-tree base node tree.
-    pub(super) fn base() -> Self {
-        Self::from_link(None)
     }
 
     pub(super) fn from_link(root: Link) -> Self {
@@ -141,20 +136,6 @@ impl TreeRoot {
         Ok(end)
     }
 
-    /// Borrow the mutable AVL root for a traversal holding the CA-tree base write lock.
-    pub(super) fn write_link(&mut self) -> &mut Link {
-        self.version += 1;
-        &mut self.root
-    }
-
-    /// Whether the AVL root has fewer than two nodes, as checked before a CA-tree split.
-    // Port of erts/emulator/beam/erl_db_catree.c (less_than_two_elements), OTP-29.1.1.
-    pub(super) fn has_fewer_than_two_nodes(&self) -> bool {
-        self.root
-            .as_deref()
-            .is_none_or(|root| root.prefix.left.is_none() && root.prefix.right.is_none())
-    }
-
     /// `ERTS_DB_TABLE_MEM_COUNTER_ID` of a plain tree table (`erl_db.h:167`).
     pub(super) fn object_memory_words(&self) -> isize {
         self.counters
@@ -180,34 +161,6 @@ impl TreeRoot {
             self.deletion = false;
             self.counters().reset(NITEMS_COUNTER_ID);
         }
-    }
-
-    // Port of erts/emulator/beam/erl_db_catree.c (do_delete_base_node_cont), OTP-29.1.1.
-    pub(super) fn free_base_continue(
-        &mut self,
-        reds: &mut isize,
-        mut free: impl FnMut(TreeDbTerm),
-    ) {
-        fn release(
-            link: &mut Link,
-            root: bool,
-            reds: &mut isize,
-            free: &mut impl FnMut(TreeDbTerm),
-        ) {
-            if let Some(node) = link.as_mut() {
-                release(&mut node.prefix.left, false, reds, free);
-                if *reds < 0 {
-                    return;
-                }
-                release(&mut node.prefix.right, false, reds, free);
-                if *reds < 0 {
-                    return;
-                }
-                free(link.take().expect("visited a linked CA-tree object"));
-                *reds -= isize::from(!root);
-            }
-        }
-        release(&mut self.root, true, reds, &mut free);
     }
 
     /// Port of erts/emulator/beam/erl_db_tree.c (db_put_dbterm_tree_common), OTP-29.1.1.
@@ -255,24 +208,13 @@ impl TreeRoot {
         key_clash_fail: bool,
     ) -> Result<(InsertResult, usize), EtsError> {
         self.version += 1;
-        let mut new_words = 0;
-        let result = tree_put(
+        let (result, new_words) = put_tree_term(
             &mut self.root,
+            term,
             key,
             keypos,
+            compressed,
             key_clash_fail,
-            |old| match old {
-                Some(old) => {
-                    StoredTerm::replace_from_input(old, term, compressed, keypos)?;
-                    new_words = old.db_size_words();
-                    Ok(None)
-                }
-                None => {
-                    let new = StoredTerm::copy_for_table(term, compressed, keypos)?;
-                    new_words = new.db_size_words();
-                    Ok(Some(new))
-                }
-            },
         )?;
         match result {
             InsertResult::Inserted => {
@@ -404,34 +346,31 @@ impl TreeRoot {
         }?;
         Some(&node.data)
     }
+}
 
-    /// Search one CA-tree base after `init_tree_stack` resets the shared call-local slots.
-    // Port of erts/emulator/beam/erl_db_catree.c:1205 (init_tree_stack), :1615
-    // (db_next_catree_common), and :1679 (db_prev_catree_common), OTP-29.1.1.
-    pub(super) fn find_next_prev_in_base_with_stack<'a, S: StackStorage>(
-        &'a self,
-        key: Term,
-        reverse: bool,
-        keypos: usize,
-        stack: &mut DbTreeStack<S>,
-    ) -> Option<&'a StoredTerm> {
-        stack.reset(self.version);
-        self.find_next_prev_with_stack(key, reverse, keypos, stack)
-    }
-
-    /// Split into the objects below the split key, the rest and the split key.
-    // Port of erts/emulator/beam/erl_db_catree.c (split_tree), OTP-29.1.1.
-    pub(super) fn split_for_catree(mut self, keypos: usize) -> (Self, Self, Term) {
-        let root = self.root.take().expect("non-empty CA-tree base");
-        let (left, right, split_key) = split_tree(root, keypos);
-        // CA-tree base nodes keep no item count: the table counts (`DbTableCATree` counters).
-        (Self::from_link(left), Self::from_link(right), split_key)
-    }
-
-    /// Port of erts/emulator/beam/erl_db_catree.c (join_trees), OTP-29.1.1.
-    pub(super) fn join_ordered(mut left: Self, mut right: Self) -> Self {
-        Self::from_link(join_trees(left.root.take(), right.root.take()))
-    }
+// Port of erts/emulator/beam/erl_db_tree.c (db_put_tree_common), OTP-29.1.1.
+pub(super) fn put_tree_term(
+    root: &mut Link,
+    term: Term,
+    key: Term,
+    keypos: usize,
+    compressed: bool,
+    key_clash_fail: bool,
+) -> Result<(InsertResult, usize), EtsError> {
+    let mut new_words = 0;
+    let result = tree_put(root, key, keypos, key_clash_fail, |old| match old {
+        Some(old) => {
+            StoredTerm::replace_from_input(old, term, compressed, keypos)?;
+            new_words = old.db_size_words();
+            Ok(None)
+        }
+        None => {
+            let new = StoredTerm::copy_for_table(term, compressed, keypos)?;
+            new_words = new.db_size_words();
+            Ok(Some(new))
+        }
+    })?;
+    Ok((result, new_words))
 }
 
 impl Drop for TreeRoot {
@@ -448,8 +387,8 @@ pub(super) struct Node;
 
 impl Node {
     /// Port of erts/emulator/beam/erl_db_tree.c (find_node), OTP-29.1.1.
-    pub(super) fn get(root: &TreeRoot, key: Term, keypos: usize) -> Option<&StoredTerm> {
-        let mut node = root.link().as_deref();
+    pub(super) fn get(root: &Link, key: Term, keypos: usize) -> Option<&StoredTerm> {
+        let mut node = root.as_deref();
         while let Some(current) = node {
             match cmp(key, current.key(keypos)) {
                 Ordering::Equal => return Some(current),
@@ -463,8 +402,8 @@ impl Node {
     /// The first or last object in key order.
     // Port of erts/emulator/beam/erl_db_tree.c (db_first_tree_common / db_last_tree_common),
     // OTP-29.1.1.
-    pub(super) fn edge(root: &TreeRoot, last: bool) -> Option<&StoredTerm> {
-        let mut node = root.link().as_deref()?;
+    pub(super) fn edge(root: &Link, last: bool) -> Option<&StoredTerm> {
+        let mut node = root.as_deref()?;
         loop {
             let child = if last {
                 &node.prefix.right
@@ -480,12 +419,12 @@ impl Node {
 
     /// Visit each object in key order without materializing an object-reference vector.
     // Port of erts/emulator/beam/erl_db_tree.c (traverse_forward), OTP-29.1.1.
-    pub(super) fn walk_each<F>(root: &TreeRoot, visit: &mut F) -> Result<(), EtsError>
+    pub(super) fn walk_each<F>(root: &Link, visit: &mut F) -> Result<(), EtsError>
     where
         F: FnMut(&StoredTerm) -> Result<(), EtsError>,
     {
         let mut pending = TreeStack::new();
-        let mut current = root.link().as_deref();
+        let mut current = root.as_deref();
         loop {
             while let Some(node) = current {
                 pending.push(node);
@@ -515,7 +454,7 @@ impl Node {
         if let Some(mut stack) = root.stack.try_lock() {
             stack.reset(root.version);
             Self::scan_with_stack_using(
-                root,
+                root.link(),
                 &mut stack,
                 reverse,
                 (&mut last_key, partial),
@@ -526,7 +465,7 @@ impl Node {
             let mut stack = DbTreeStack::new();
             stack.reset(root.version);
             Self::scan_with_stack_using(
-                root,
+                root.link(),
                 &mut stack,
                 reverse,
                 (&mut last_key, partial),
@@ -537,7 +476,7 @@ impl Node {
     }
 
     pub(super) fn scan_with_stack_using<S: StackStorage, F>(
-        root: &TreeRoot,
+        root: &Link,
         stack: &mut DbTreeStack<S>,
         reverse: bool,
         (last_key, partial): (&mut Option<Term>, Option<Term>),
@@ -547,7 +486,6 @@ impl Node {
     where
         F: FnMut(&StoredTerm) -> Result<bool, EtsError>,
     {
-        let root = root.link();
         let step = if reverse {
             DbTreeStack::find_prev
         } else {
@@ -579,13 +517,13 @@ impl Node {
 
     /// Check the balance factors against the subtree heights, and the number of objects.
     #[cfg(test)]
-    pub(super) fn validate(root: &TreeRoot) -> bool {
+    pub(super) fn validate(root: &Link) -> bool {
         Self::validate_links(root).is_some()
     }
 
     /// The number of objects when the balance factors are right.
     #[cfg(test)]
-    fn validate_links(root: &TreeRoot) -> Option<usize> {
+    fn validate_links(root: &Link) -> Option<usize> {
         fn check(node: &Link) -> Option<(i32, usize)> {
             let Some(node) = node else {
                 return Some((0, 0));
@@ -595,14 +533,16 @@ impl Node {
             (i32::from(node.prefix.balance) == rh - lh && (lh - rh).abs() <= 1)
                 .then_some((1 + lh.max(rh), 1 + ls + rs))
         }
-        check(root.link()).map(|(_, count)| count)
+        check(root).map(|(_, count)| count)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dbterm::{join_trees, split_tree};
     use arinsal_term::{TermBuilder, VecHeap};
+    use similar_asserts::assert_eq;
     use std::collections::BTreeSet;
 
     struct Lcg(u64);
@@ -624,7 +564,7 @@ mod tests {
         StoredTerm::copy_for_table::<crate::TreePrefix>(tuple, false, 1).unwrap()
     }
 
-    fn keys(root: &TreeRoot) -> Vec<i64> {
+    fn keys(root: &Link) -> Vec<i64> {
         let mut keys = Vec::new();
         Node::walk_each(root, &mut |object| {
             keys.push(object.key(1).as_small().unwrap());
@@ -657,10 +597,10 @@ mod tests {
                 let removed = tree.linkout(Term::small(key).unwrap(), 1);
                 assert_eq!(model.remove(&key), removed.is_some());
             }
-            assert!(Node::validate(&tree), "round {round}");
+            assert!(Node::validate(&tree.root), "round {round}");
             if round % 50 == 0 {
                 let expected: Vec<_> = model.iter().copied().collect();
-                assert_eq!(keys(&tree), expected);
+                assert_eq!(keys(&tree.root), expected);
                 assert_eq!(tree.count(), model.len());
                 // Callers range-check the slot against the item count first (db_slot_tree_common).
                 for _ in 0..20 {
@@ -689,13 +629,13 @@ mod tests {
             for key in 0..size {
                 tree.insert(object(&mut heap, key), 1);
             }
-            let (left, right, split_key) = tree.split_for_catree(1);
+            let (left, right, split_key) = split_tree(tree.root.take().unwrap(), 1);
             assert!(Node::validate(&left) && Node::validate(&right));
             let split = split_key.as_small().unwrap();
             assert!(keys(&left).iter().all(|&key| key < split));
             assert_eq!(keys(&right).first().copied(), Some(split));
             assert_eq!(keys(&left).len() + keys(&right).len(), size as usize);
-            let joined = TreeRoot::join_ordered(left, right);
+            let joined = join_trees(left, right);
             assert!(Node::validate(&joined));
             assert_eq!(keys(&joined), (0..size).collect::<Vec<_>>());
         }
@@ -708,7 +648,7 @@ mod tests {
         for key in 3..500 {
             big.insert(object(&mut heap, key), 1);
         }
-        let joined = TreeRoot::join_ordered(small, big);
+        let joined = join_trees(small.root.take(), big.root.take());
         assert!(Node::validate(&joined));
         assert_eq!(keys(&joined), (0..500).collect::<Vec<_>>());
         let mut left = TreeRoot::new();
@@ -719,7 +659,7 @@ mod tests {
         for key in 500..503 {
             right.insert(object(&mut heap, key), 1);
         }
-        let joined = TreeRoot::join_ordered(left, right);
+        let joined = join_trees(left.root.take(), right.root.take());
         assert!(Node::validate(&joined));
         assert_eq!(keys(&joined), (0..503).collect::<Vec<_>>());
     }

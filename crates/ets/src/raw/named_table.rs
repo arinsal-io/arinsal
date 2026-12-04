@@ -61,7 +61,20 @@ static META_NAME_TAB_LOCKS: [BucketLock; META_NAME_TAB_LOCK_COUNT] =
 /// Allocate and publish `meta_name_tab`. The emulator calls this once from `erl_init` before
 /// the schedulers start.
 // Port of erts/emulator/beam/erl_db.c:4801 (init_db: meta_name_tab), OTP-29.1.1.
-pub fn init_db() {
+pub fn init_db(schedulers: usize, busy_wait_threshold: &str) {
+    // Port of erts/emulator/beam/erl_db.c (init_db, ErtsDbSpinCount), OTP-29.1.1.
+    const MAX_SPIN_COUNT: usize = (1 << 15) - 1;
+    let spin_count = match busy_wait_threshold {
+        "none" => 0,
+        "very_short" => 100,
+        "short" => (200 + schedulers * 50).min(1000) as i32,
+        "medium" => -1,
+        "long" => (2000 + schedulers * 100).min(15_000) as i32,
+        "very_long" => (15_000 + schedulers * 500).min(MAX_SPIN_COUNT) as i32,
+        "extremely_long" => MAX_SPIN_COUNT as i32,
+        _ => unreachable!("erl_start validated the ETS busy wait threshold"),
+    };
+    crate::ERTS_ETS_RWMTX_SPIN_COUNT.store(spin_count, Ordering::Relaxed);
     if !META_NAME_TAB.load(Ordering::Acquire).is_null() {
         return;
     }

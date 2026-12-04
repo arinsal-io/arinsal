@@ -3,10 +3,11 @@
 
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
+use std::pin::Pin;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
 
+use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
 use arinsal_term::{MagicBin, Term, cmp};
 
 use crate::{FixationState, Tid, db_lock_free};
@@ -15,7 +16,7 @@ use crate::{FixationState, Tid, db_lock_free};
 // Port of erts/emulator/beam/erl_db.c (db_init_lock, free_dbtable, fix_table_locked),
 // OTP-29.1.1.
 pub(crate) struct FixationLock {
-    mutex: MaybeUninit<Mutex<()>>,
+    mutex: MaybeUninit<ErtsMtx>,
     state: UnsafeCell<FixationState>,
 }
 
@@ -25,7 +26,7 @@ unsafe impl Sync for FixationLock {}
 
 pub(crate) struct FixationGuard<'a> {
     state: &'a mut FixationState,
-    _lock: Option<MutexGuard<'a, ()>>,
+    _lock: Option<EthrMutexGuard<'a>>,
 }
 
 impl FixationLock {
@@ -33,7 +34,7 @@ impl FixationLock {
         let mutex = if db_lock_free() {
             MaybeUninit::uninit()
         } else {
-            MaybeUninit::new(Mutex::new(()))
+            MaybeUninit::new(ErtsMtx::new())
         };
         Self {
             mutex,
@@ -45,8 +46,9 @@ impl FixationLock {
         let lock = if db_lock_free() {
             None
         } else {
-            // SAFETY: the configured scheduler count is fixed before creating a table.
-            Some(unsafe { self.mutex.assume_init_ref() }.lock().unwrap())
+            // SAFETY: a table's fixation mutex remains in its published allocation until
+            // reclamation, and was initialized by db_init_lock for this scheduler count.
+            Some(unsafe { Pin::new_unchecked(self.mutex.assume_init_ref()) }.lock())
         };
         // SAFETY: the mutex or the single normal scheduler serializes accesses until guard drop.
         let state = unsafe { &mut *self.state.get() };

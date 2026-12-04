@@ -2,16 +2,30 @@
 
 /// The ethread primitives and their thread registration operations.
 #[path = "ethread/raw.rs"]
+#[allow(unsafe_code)]
 pub mod raw;
 
 pub use raw::{
     EthrMutex, EthrMutexGuard, EthrRwMutex, EthrRwMutexLived, EthrRwMutexOptions,
-    EthrRwMutexReadGuard, EthrRwMutexType, EthrRwMutexWriteGuard, ethr_init, ethr_late_init,
-    ethr_no_used_tse, ethr_register_thread, ethr_rwmutex_set_reader_group,
-    ethr_set_main_thread_status,
+    EthrRwMutexReadGuard, EthrRwMutexType, EthrRwMutexWriteGuard, erts_thr_get_main_status,
+    ethr_init, ethr_late_init, ethr_no_used_tse, ethr_register_thread,
+    ethr_rwmutex_set_reader_group, ethr_set_main_thread_status,
 };
 
 use std::pin::Pin;
+
+/// Port of `erts_thr_init` in erl_threads.h, OTP-29.1.1.
+pub fn erts_thr_init() {
+    ethr_init(crate::cpuinfo::cpu_info().configured);
+}
+
+/// Port of `erts_thr_late_init` in erl_threads.h, OTP-29.1.1.
+pub fn erts_thr_late_init(reader_groups: usize, main_threads: usize) {
+    ethr_late_init(
+        u16::try_from(reader_groups).expect("reader groups fit the ethread index"),
+        u16::try_from(main_threads).expect("main threads fit the ethread index"),
+    );
+}
 
 /// `erts_mtx_t` without lock instrumentation.
 #[repr(transparent)]

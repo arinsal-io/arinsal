@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 struct Probe {
-    id: u64,
+    abi: arinsal_term::NativeAbi,
     kind: ProbeKind,
 }
 enum ProbeKind {
@@ -22,9 +22,9 @@ enum ProbeKind {
     Quick(Arc<AtomicUsize>),
 }
 impl Task for Probe {
-    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, id);
-    fn common_id_mut(&mut self) -> &mut u64 {
-        &mut self.id
+    const COMMON_ID_OFFSET: usize = std::mem::offset_of!(Self, abi);
+    fn native_abi_mut(&mut self) -> &mut arinsal_term::NativeAbi {
+        &mut self.abi
     }
     type Message = ();
     type SchedulerData = ();
@@ -72,7 +72,7 @@ fn run_case(workers: usize, queued: usize, supervision_ms: Option<u64>) -> usize
     sched
         .spawn_priority_on(
             Probe {
-                id: 0,
+                abi: Default::default(),
                 kind: ProbeKind::Block {
                     running: running.clone(),
                     release: release.clone(),
@@ -94,7 +94,7 @@ fn run_case(workers: usize, queued: usize, supervision_ms: Option<u64>) -> usize
         sched
             .spawn_priority_on(
                 Probe {
-                    id: 0,
+                    abi: Default::default(),
                     kind: ProbeKind::Quick(done.clone()),
                 },
                 Priority::Normal,
@@ -135,7 +135,6 @@ fn start_scheduler<T: arinsal_sched::Task>(
     config: arinsal_sched::Config,
 ) -> arinsal_sched::Scheduler<T> {
     let dirty_cpu_online = config.dirty_cpu_schedulers.max(1);
-    arinsal_alloc::typed::configure(config.workers, 0).expect("start emulator allocators");
     let scheduler = Scheduler::erts_init_scheduling(config, dirty_cpu_online);
     scheduler.erts_start_schedulers();
     scheduler

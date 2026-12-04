@@ -667,7 +667,7 @@ impl<'a> TreeDbHandle<'a, CATreeDbLock<'a>> {
     ) -> Result<Self, (CATreeDbLock<'a>, Option<EtsError>)> {
         // The root link is in the base node's lock-protected allocation. Moving the guard
         // into the handle leaves the root link in place and keeps both slots exclusive.
-        let root = Slot::of(&mut base.1.root);
+        let root = Slot::of(&mut base.1);
         Self::lookup_common((root, base), (key, default), options, counters, None, heap)
     }
 }

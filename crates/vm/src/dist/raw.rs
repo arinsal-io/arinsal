@@ -75,6 +75,11 @@ impl std::fmt::Debug for DistSeqTree {
 }
 
 impl DistSeqTree {
+    /// Whether `dep->sequences` has a root to clean up.
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.root.is_null()
+    }
+
     /// Insert the first fragment and complete it immediately if it is also the last.
     // Port of erts/emulator/beam/dist.c (erts_net_message, ERTS_PREP_DIST_EXT_FRAG), OTP-29.1.1.
     pub(crate) fn start<'dep>(

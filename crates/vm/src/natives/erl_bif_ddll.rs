@@ -47,8 +47,8 @@ pub(crate) extern "C" fn monitor_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u6
 /// `erl_ddll:demonitor/1`.
 // Port of erts/emulator/beam/erl_bif_ddll.c:641 (erl_ddll_demonitor_1), OTP-29.1.1.
 pub(crate) extern "C" fn demonitor_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    crate::natives::bif::bif_sched(c_p, reg, i, |_, _, ctx, [reference]| {
-        crate::ddll::demonitor(ctx, reference)
+    crate::natives::bif::bif_sched(c_p, reg, i, |_, process, ctx, [reference]| {
+        crate::ddll::demonitor(process, ctx, reference)
     })
 }
 
