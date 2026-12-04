@@ -42,19 +42,6 @@ pub(crate) fn enter_runtime_after_bif<'a>(
     scheduler_registers_at(process, SchedulerRegisters::from_reg(reg))
 }
 
-/// Records the call site of the running BIF (`I`) as `process.native_call_pc`. The call fragment
-/// keeps it in the TMP_MEM of the register array `reg`, as erts' `call_light_bif_shared` keeps
-/// `I` in TMP_MEM1q.
-// Port of erts/emulator/beam/jit/arm/instr_bif.cpp:378-470 (call_light_bif_shared: `I` in
-// TMP_MEM1q, passed as ARG3), OTP-29.1.1.
-pub(crate) fn note_call_site(process: &mut Process, reg: *mut u64) {
-    if let Some((process, registers)) =
-        scheduler_registers_at(process, SchedulerRegisters::from_reg(reg))
-    {
-        process.native_call_pc = registers.extra_tmp[1] as usize;
-    }
-}
-
 /// The process and the register file `reg` a native fragment passed (`esdp->registers`, which
 /// erts hands to `handle_error` and the BIFs as `reg`).
 pub(crate) fn scheduler_registers_at(

@@ -34,23 +34,22 @@ impl Task for Probe {
         _: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |c_p, ctx| {
-            let this = c_p.task();
-            match &mut this.kind {
-                ProbeKind::Block { running, release } => {
-                    running.store(true, Ordering::Release);
-                    while !release.load(Ordering::Acquire) {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                }
-                ProbeKind::Quick(done) => {
-                    done.fetch_add(1, Ordering::AcqRel);
+        let process = c_p.process();
+        let this = c_p.task();
+        match &mut this.kind {
+            ProbeKind::Block { running, release } => {
+                running.store(true, Ordering::Release);
+                while !release.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
                 }
             }
-            {
-                ctx.erts_proc_exit_free(&mut 0);
+            ProbeKind::Quick(done) => {
+                done.fetch_add(1, Ordering::AcqRel);
             }
-        })
+        }
+        {
+            process.erts_proc_exit_free(esdp, &mut 0);
+        }
     }
 }
 

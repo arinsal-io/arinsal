@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use arinsal_difftest::{CallResult, RefErl};
+use arinsal_difftest::{CallOptions, CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 
 fn otp_include() -> PathBuf {
@@ -101,8 +101,15 @@ fn scheduled_cli(dir: &Path, module: &str) -> OwnedTerm {
     arinsal_etf::decode(&std::fs::read(&output).expect("Arinsal ETF output")).unwrap()
 }
 
+/// The reference `erl` is the cross-built aarch64 OTP under qemu-user on the arm gate, where the
+/// 100 load/purge cycles of `nifdyn_tracer_reload` exceed the 5 s default call timeout (hang
+/// detector of the difftest server, not a speed limit; natively under 1 s).
 fn reference(erl: &RefErl, module: &str) -> OwnedTerm {
-    match erl.call(module, "run", &[]) {
+    let options = CallOptions {
+        timeout_ms: Some(120_000),
+        ..CallOptions::default()
+    };
+    match erl.call_opts(module, "run", &[], &options).result {
         CallResult::Ok(term) => term,
         other => panic!("{module}:run/0 on erl: {other:?}"),
     }

@@ -1,6 +1,15 @@
 //! Port of erts/emulator/beam/erl_nif.c (enif_send, erts_flush_trace_messages), OTP-29.1.1.
 
 use super::{ErtsTracee, ErtsTracerRef, F_SENSITIVE};
+
+// Port of erts/emulator/beam/erl_process.c:11752 (erts_schedule_flush_trace_messages), OTP-29.1.1.
+pub(super) fn schedule_flush_dirty_trace_messages<T: super::Task>(pid: super::Pid) {
+    let arg = std::ptr::without_provenance_mut(arinsal_term::Term::from(pid).word() as usize);
+    // SAFETY: flush_dirty_trace_messages interprets the opaque argument as an immediate PID.
+    unsafe {
+        arinsal_sched::erts_schedule_misc_aux_work(1, super::flush_dirty_trace_messages::<T>, arg);
+    }
+}
 use crate::erl_process::{ErtsTracerRefs, Event, Pid, Process, SignalMessage, Task};
 use crate::sig_queue::{InqField, NodePtr, SignalQueue};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
@@ -187,7 +196,7 @@ impl<T: Task> Process<T> {
             })
         };
         let sensitive = self.erts_trace_flags() & F_SENSITIVE;
-        self.trace_flags.store(
+        self.trace_flags_word().store(
             if sensitive == 0 { flags } else { sensitive },
             Ordering::Release,
         );
@@ -196,7 +205,10 @@ impl<T: Task> Process<T> {
     /// Walk the refs under MAIN, saving `ref->next` before an enabled callback can remove `ref`.
     ///
     /// # Safety
-    /// The caller must hold MAIN throughout. The callback may mark flags but must not unlink refs.
+    /// The caller holds MAIN. The callback may mark flags, and may change the tracee's refs
+    /// through the locked tracee writers as a match-spec trace operation does; it never unlinks
+    /// the current or the saved next ref. As in erts `trace_send`, a trace operation on another
+    /// process can hand MAIN off in `get_proc` for lock order.
     // Port of erts/emulator/beam/erl_trace.c (is_tracer_ref_enabled, delete_tracer_ref),
     // OTP-29.1.1.
     pub unsafe fn erts_for_each_tracer_ref(

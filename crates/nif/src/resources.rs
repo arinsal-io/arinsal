@@ -185,19 +185,12 @@ pub(crate) struct Resource {
 #[inline(never)]
 pub(crate) fn nif_resource_dtor_prologue(bin: ZeroCountMagicBin) -> bool {
     let scheduler_id = arinsal_erts_process::erts_get_scheduler_id().max(1);
-    arinsal_drv::misc_aux_work::erts_schedule_misc_aux_work(
-        scheduler_id,
-        run_resource_dtor,
-        Box::new(bin),
-    );
+    crate::raw::schedule_run_resource_dtor(scheduler_id, bin);
     false
 }
 
 // Port of erts/emulator/beam/erl_nif.c (run_resource_dtor), OTP-29.1.1.
-fn run_resource_dtor(arg: arinsal_drv::misc_aux_work::ErtsMiscAuxWorkArgument) {
-    let bin = *arg
-        .downcast::<ZeroCountMagicBin>()
-        .expect("a resource binary aux argument");
+pub(crate) fn run_resource_dtor(bin: ZeroCountMagicBin) {
     let detached = bin
         .header()
         .downcast_ref::<Resource>()

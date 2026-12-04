@@ -7,7 +7,7 @@
 //! register/unregister reaches the scheduler's data, which Arinsal's trace evaluation needs.
 
 use crate::Process;
-use crate::natives::bif::{bif_badarg, bif_badarg_with_cause, with_sched};
+use crate::natives::bif::{bif_badarg, bif_badarg_with_cause};
 use crate::register::RegId;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_sched::Pid;
@@ -21,7 +21,7 @@ pub(crate) extern "C" fn register_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
         return 0;
     };
     let [name, id] = crate::bif_table::bif_args::<2>(reg);
-    match erts_register_name(process, reg, name, id) {
+    match erts_register_name(process, name, id) {
         Ok(()) => Term::atom(atoms::TRUE).word(),
         Err(cause) => bif_badarg_with_cause(c_p, Term::atom(cause)),
     }
@@ -30,12 +30,7 @@ pub(crate) extern "C" fn register_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
 /// `erts_register_name(c_p, name, id)`: `Err(fvalue)` is `am_none`, `am_registered_name` or
 /// `am_notalive`.
 // Port of erts/emulator/beam/register.c (erts_register_name), OTP-29.1.1.
-fn erts_register_name(
-    process: &mut Process,
-    reg: *mut u64,
-    name: Term,
-    id: Term,
-) -> Result<(), Atom> {
+fn erts_register_name(process: &mut Process, name: Term, id: Term) -> Result<(), Atom> {
     let none = atoms::NONE;
     let name = name
         .as_atom()
@@ -70,35 +65,33 @@ fn erts_register_name(
         return Err(none);
     }
     // erts_id2port: a port that is gone is `am_none`.
-    with_sched(process, reg, |_, _, ctx| {
-        ctx.erts_proc_unlock_main();
-        let result = rt
-            .ports
-            .id2port_sflgs(id, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
-                let mut table = rt.reg.write();
-                if handle.registered_atom().is_some() {
-                    return Err(registered_name());
-                }
-                if handle.reg_closing() || table.contains(name) {
-                    return Err(none);
-                }
-                table.insert_port(name, id, handle.reg_word());
-                handle.set_registered_atom(name);
-                drop(table);
-                crate::trace::emit_port_event(
-                    rt,
-                    id,
-                    crate::trace::PORTS,
-                    "register",
-                    &[Term::atom(name)],
-                );
-                Ok(())
-            })
-            .unwrap_or(Err(none));
-        ctx.erts_proc_lock_main();
-        result
-    })
-    .map_err(|_| none)?
+    let c_p = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(process).cast());
+    c_p.erts_proc_unlock_main();
+    let result = rt
+        .ports
+        .id2port_sflgs(id, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
+            let mut table = rt.reg.write();
+            if handle.registered_atom().is_some() {
+                return Err(registered_name());
+            }
+            if handle.reg_closing() || table.contains(name) {
+                return Err(none);
+            }
+            table.insert_port(name, id, handle.reg_word());
+            handle.set_registered_atom(name);
+            drop(table);
+            crate::trace::emit_port_event(
+                rt,
+                id,
+                crate::trace::PORTS,
+                "register",
+                &[Term::atom(name)],
+            );
+            Ok(())
+        })
+        .unwrap_or(Err(none));
+    c_p.erts_proc_lock_main();
+    result
 }
 
 fn registered_name() -> Atom {

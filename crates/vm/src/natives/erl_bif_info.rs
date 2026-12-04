@@ -80,21 +80,24 @@ fn os_version_number(rest: &mut &str) -> i64 {
 /// `erlang:statistics/1` uses the calling scheduler's data for scheduler statistics.
 // Port of erts/emulator/beam/erl_bif_info.c:4160 (statistics_1), OTP-29.1.1.
 pub(crate) extern "C" fn statistics_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    crate::natives::bif::bif_sched(c_p, reg, i, |_vm, process, ctx, [selector]| {
-        if selector == Term::atom(atoms::GARBAGE_COLLECTION) {
-            // Port of erl_bif_info.c:4235-4239 (statistics_1), OTP-29.1.1.
-            let reference = crate::erl_gc::erts_gc_info_request(process, ctx.esdp());
-            let export = GATHER_GC_INFO_RESULT_TRAP
-                .get()
-                .copied()
-                .expect("gather_gc_info_result export initialized by erl_init");
-            Err(VmError::TrapExport(crate::ExportTrap::new(
-                export,
-                vec![reference],
-            )))
-        } else {
-            crate::natives::sys::statistics(process, Some(ctx.esdp()), selector)
-        }
+    crate::natives::bif::bif_process(c_p, reg, i, |process, [selector]| {
+        arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+            if selector == Term::atom(atoms::GARBAGE_COLLECTION) {
+                // Port of erl_bif_info.c:4235-4239 (statistics_1), OTP-29.1.1.
+                let reference = crate::erl_gc::erts_gc_info_request(process, esdp);
+                let export = GATHER_GC_INFO_RESULT_TRAP
+                    .get()
+                    .copied()
+                    .expect("gather_gc_info_result export initialized by erl_init");
+                Err(VmError::TrapExport(crate::ExportTrap::new(
+                    export,
+                    vec![reference],
+                )))
+            } else {
+                crate::natives::sys::statistics(process, Some(esdp), selector)
+            }
+        })
+        .expect("statistics runs on a scheduler")
     })
 }
 
@@ -105,8 +108,8 @@ pub(crate) extern "C" fn erts_internal_gather_alloc_histograms_1(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    crate::natives::bif::bif_sched(c_p, reg, i, |_vm, process, ctx, [request]| {
-        crate::natives::erts_debug::gather_allocator_info(process, ctx, request, false)
+    crate::natives::bif::bif_process(c_p, reg, i, |process, [request]| {
+        crate::natives::erts_debug::gather_allocator_info(process, request, false)
     })
 }
 
@@ -117,8 +120,8 @@ pub(crate) extern "C" fn erts_internal_gather_carrier_info_1(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    crate::natives::bif::bif_sched(c_p, reg, i, |_vm, process, ctx, [request]| {
-        crate::natives::erts_debug::gather_allocator_info(process, ctx, request, true)
+    crate::natives::bif::bif_process(c_p, reg, i, |process, [request]| {
+        crate::natives::erts_debug::gather_allocator_info(process, request, true)
     })
 }
 
@@ -764,14 +767,7 @@ pub(crate) extern "C" fn fun_info_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
     let undefined = Term::atom(atoms::UNDEFINED);
     let value = match what {
         KEY_TYPE => Term::atom(if local { atoms::LOCAL } else { atoms::EXTERNAL }),
-        // erts_init_process_id is set by erl_first_process_otp before any process runs.
-        KEY_PID if local => process
-            .runtime
-            .init_process_id
-            .get()
-            .copied()
-            .and_then(|pid| pid.to_term())
-            .expect("erts_init_process_id is set before any process runs"),
+        KEY_PID if local => crate::erl_init::erts_init_process_id(),
         KEY_PID => undefined,
         // An unloaded local fun still retains its module in its fun entry.
         KEY_MODULE => match mfa {
@@ -879,10 +875,10 @@ pub(crate) extern "C" fn erts_internal_is_process_alive_2(
     if Pid::from_term(pid).is_none() || reference.local_ref_numbers().is_none() {
         return crate::natives::bif::bif_badarg(c_p);
     }
-    let result = crate::natives::bif::with_sched(process, reg, |_vm, process, ctx| {
-        crate::signals::is_process_alive_2(process, ctx, pid, reference)
+    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+        crate::signals::is_process_alive_2(process, esdp, pid, reference)
     })
-    .flatten();
+    .expect("is_process_alive runs on a scheduler");
     bif_ret(c_p, i, result)
 }
 
@@ -971,36 +967,21 @@ pub(crate) extern "C" fn erts_internal_system_check_1(
     if selector != crate::atom_cache::put("schedulers") {
         return crate::natives::bif::bif_badarg(c_p);
     }
-    let result = crate::natives::bif::with_sched(process, reg, |_vm, process, ctx| {
-        erts_system_check_request(process, ctx)
-    })
-    .flatten();
-    bif_ret(c_p, i, result)
+    bif_ret(c_p, i, erts_system_check_request(process))
 }
 
 /// `erts_system_check_request`: one reply from each scheduler, then trap to
 /// `erts_internal:gather_system_check_result/1`.
 // Port of erts/emulator/beam/erl_process.c:1459 (erts_system_check_request) and
 // erl_bif_info.c:4952-4956 (`BIF_TRAP1(gather_system_check_res_trap, …)`), OTP-29.1.1.
-fn erts_system_check_request(
-    process: &mut Process,
-    ctx: &mut arinsal_sched::RunCtx<'_, crate::Process>,
-) -> Result<Term, VmError> {
-    let runtime = process.runtime;
-    let caller = ctx.pid();
+fn erts_system_check_request(process: &mut Process) -> Result<Term, VmError> {
     let id = process.next_ref();
     let reference = crate::signals::reference(process, id);
     let owned = arinsal_term::to_owned(reference).map_err(|_| system_limit())?;
-    runtime
-        .scheduler()?
-        .erts_schedule_multi_misc_aux_work(move |_| {
-            let Ok(message) = crate::process::Message::from_owned(&owned) else {
-                return;
-            };
-            if let Ok(scheduler) = runtime.scheduler() {
-                let _ = scheduler.send(caller, caller, message);
-            }
-        });
+    arinsal_sched::erts_proc_sched_data(process, |_, esdp| {
+        system_check_raw::request_replies(esdp, owned);
+    })
+    .expect("system check runs on a scheduler");
     Err(VmError::TrapExport(crate::ExportTrap::new(
         GATHER_SYSTEM_CHECK_RESULT_TRAP
             .get()
@@ -1009,6 +990,9 @@ fn erts_system_check_request(
         vec![reference],
     )))
 }
+
+#[path = "erl_bif_info/system_check_raw.rs"]
+mod system_check_raw;
 
 /// `erts_debug:lcnt_clear/0` without `ERTS_ENABLE_LOCK_COUNT`.
 // Port of erts/emulator/beam/erl_bif_info.c:6302 (erts_debug_lcnt_clear_0), OTP-29.1.1.
@@ -1071,10 +1055,10 @@ pub(crate) extern "C" fn erts_debug_get_internal_state_1(
         return 0;
     };
     let [selector] = crate::bif_table::bif_args::<1>(reg);
-    let result = crate::natives::bif::with_sched(process, reg, |_vm, process, ctx| {
-        crate::natives::erts_debug::internal_state_get(process, ctx, selector)
+    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+        crate::natives::erts_debug::internal_state_get(process, esdp, selector)
     })
-    .flatten();
+    .expect("get_internal_state runs on a scheduler");
     bif_ret(c_p, i, result)
 }
 
@@ -1089,10 +1073,10 @@ pub(crate) extern "C" fn erts_debug_set_internal_state_2(
         return 0;
     };
     let [selector, value] = crate::bif_table::bif_args::<2>(reg);
-    let result = crate::natives::bif::with_sched(process, reg, |_vm, process, ctx| {
-        crate::natives::erts_debug::internal_state_set(process, ctx, selector, value)
+    let result = arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+        crate::natives::erts_debug::internal_state_set(process, esdp, selector, value)
     })
-    .flatten();
+    .expect("set_internal_state runs on a scheduler");
     bif_ret(c_p, i, result)
 }
 

@@ -8,7 +8,6 @@ use crate::natives::bif::{bif_error, erts_bif_prep_trap};
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::OwnedTerm;
-use arinsal_sched::RunCtx;
 use arinsal_term::{ExportEntry, Term, atoms, exc, global_atoms, to_owned};
 use std::sync::OnceLock;
 
@@ -39,8 +38,8 @@ pub(crate) extern "C" fn dist_ctrl_get_data_1(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    crate::natives::bif::bif_sched(c_p, reg, i, |_vm, process, ctx, [handle]| {
-        crate::dist::get_data(process, ctx, handle)
+    crate::natives::bif::bif_process(c_p, reg, i, |process, [handle]| {
+        crate::dist::get_data(process, handle)
     })
 }
 
@@ -51,8 +50,8 @@ pub(crate) extern "C" fn dist_ctrl_put_data_2(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    crate::natives::bif::bif_sched(c_p, reg, i, |_vm, process, ctx, [handle, data]| {
-        crate::dist::put_data(process, ctx, handle, data)
+    crate::natives::bif::bif_process(c_p, reg, i, |process, [handle, data]| {
+        crate::dist::put_data(process, handle, data)
     })
 }
 
@@ -63,16 +62,12 @@ pub(crate) extern "C" fn erts_internal_dist_spawn_request_4(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    crate::natives::bif::bif_sched::<4>(c_p, reg, i, |_vm, process, ctx, args| {
-        dist_spawn_request(process, ctx, &args)
+    crate::natives::bif::bif_process::<4>(c_p, reg, i, |process, args| {
+        dist_spawn_request(process, &args)
     })
 }
 
-fn dist_spawn_request(
-    process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
-    args: &[Term],
-) -> Result<Term, VmError> {
+fn dist_spawn_request(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
     // Port of erts/emulator/beam/dist.c:5827 (erts_internal_dist_spawn_request_4), OTP-29.1.1.
     let Some(node) = atom_name(args[0]) else {
         return Err(badarg());
@@ -210,7 +205,7 @@ fn dist_spawn_request(
             .map_err(|_| badarg())?,
     );
     let (connection_id, mld, connected, dflags) =
-        match crate::dist::dsig_prepare(process, ctx, &dep, true, true)? {
+        match crate::dist::dsig_prepare(process, &dep, true, true)? {
             crate::dist::DsigPrepare::Connected {
                 connection_id,
                 mld,
@@ -254,7 +249,9 @@ fn dist_spawn_request(
         values[1].clone(),
         OwnedTerm::Int(list_owned_len(&values[2]).ok_or_else(badarg)? as i64),
     ]);
-    let me = ctx.pid();
+    let me = process
+        .self_pid()
+        .expect("a distributed spawn has a caller");
     let group_leader = process.heap.abi.group_leader;
     let mut ctl = crate::dist::CtlHeap::new();
     let fields = [
@@ -307,7 +304,6 @@ fn dist_spawn_request(
     }
     let sent = crate::dist::queue_outgoing_with_options(
         process,
-        ctx,
         &dep,
         connection_id,
         control,

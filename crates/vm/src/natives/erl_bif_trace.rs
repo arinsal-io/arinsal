@@ -447,18 +447,16 @@ fn resume_trace_process(runtime: &Runtime, process: ProcRef<Process>) {
 // Port of erts/emulator/beam/erl_bif_trace.c:1189 (tracer_session_destructor), OTP-29.1.1.
 pub(crate) fn schedule_trace_session_destroy_aux(session: &crate::trace::ErtsTraceSession) {
     let scheduler_id = arinsal_erts_process::current_normal_scheduler().map_or(1, |id| id + 1);
-    arinsal_sched::erts_schedule_misc_aux_work(
+    crate::code_ix::raw::schedule_code_mod_aux(
         scheduler_id,
         trace_session_destroy_aux,
-        Box::new(std::ptr::from_ref(session) as usize),
+        std::ptr::from_ref(session).expose_provenance(),
     );
 }
 
 // Port of erts/emulator/beam/erl_bif_trace.c:1324 (trace_session_destroy_aux), OTP-29.1.1.
-fn trace_session_destroy_aux(arg: arinsal_sched::ErtsMiscAuxWorkArgument) {
-    let address = *arg
-        .downcast::<usize>()
-        .expect("session destructor argument");
+fn trace_session_destroy_aux(arg: *mut std::ffi::c_void) {
+    let address = arg.addr();
     let session = crate::trace::raw::PendingSessionRef::from_address(address)
         .expect("the destructor retains its session through aux work");
     let runtime = session.runtime();
@@ -746,8 +744,11 @@ pub(crate) extern "C" fn system_profile_2(c_p: *mut ProcessHeader, reg: *mut u64
 /// `erlang:trace_delivered/1`.
 // Port of erts/emulator/beam/erl_bif_trace.c:3900 (trace_delivered_1), OTP-29.1.1.
 pub(crate) extern "C" fn trace_delivered_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    crate::natives::bif::bif_sched(c_p, reg, i, |_vm, process, ctx, [target]| {
-        crate::signals::trace_delivered(process, ctx, target)
+    crate::natives::bif::bif_process(c_p, reg, i, |process, [target]| {
+        arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
+            crate::signals::trace_delivered(process, esdp, target)
+        })
+        .expect("trace_delivered runs on a scheduler")
     })
 }
 

@@ -11,9 +11,7 @@
 
 pub(crate) mod flags;
 
-use super::{
-    ErtsSchedulerData, Event, Pid, ProcBtm, Process, RunCtx, Scheduler, SignalFreeError, Task,
-};
+use super::{ErtsSchedulerData, Event, Pid, ProcBtm, Process, Scheduler, SignalFreeError, Task};
 use crate::mailbox::psflg;
 use crate::proc_ref::raw::ProcLockGuard;
 use crate::proc_ref::{ProcRef, SignalProbe, TaskCell};
@@ -279,7 +277,7 @@ impl Scheduler<crate::Process> {
                 Err(updated) => current = updated,
             }
         }
-        held.status.as_mut().expect("STATUS held").rcount += 1;
+        *p.rcount_mut(held.status.as_mut().expect("STATUS held")) += 1;
         let task = held.main.as_mut().expect("MAIN held").task_mut();
         pause_receive_timer(task);
         let btm = held.btm.as_mut().expect("BTM held");
@@ -471,7 +469,7 @@ fn erts_proc_is_exiting<T: Task>(p: &Process<T>) -> bool {
 // Port of erts/emulator/beam/erl_process_lock.c:824-971 (erts_pid2proc_opt), OTP-29.1.1.
 pub fn erts_pid2proc_opt<T: Task, R>(
     esdp: &ErtsSchedulerData<T>,
-    c_p: &ProcRef<T>,
+    c_p: &Process<T>,
     c_p_have_locks: ErtsProcLocks,
     pid: Pid,
     pid_need_locks: ErtsProcLocks,
@@ -480,7 +478,7 @@ pub fn erts_pid2proc_opt<T: Task, R>(
 ) -> Result<R, Pid2ProcError> {
     pid2proc_opt(
         esdp,
-        Some(c_p),
+        Some(&crate::ProcPtr::of(c_p)),
         c_p_have_locks,
         pid,
         pid_need_locks,
@@ -675,97 +673,6 @@ impl<M: crate::SignalMessage> SignalProbe<M> {
     }
 }
 
-impl<T: Task> RunCtx<'_, T> {
-    /// Look up a process with the caller's `c_p` lock mask and lend its context.
-    pub fn erts_pid2proc_opt<R>(
-        &mut self,
-        c_p_have_locks: ErtsProcLocks,
-        pid: Pid,
-        pid_need_locks: ErtsProcLocks,
-        flags: u32,
-        body: impl FnOnce(Option<&mut T>, &mut RunCtx<'_, T>) -> R,
-    ) -> Result<R, Pid2ProcError> {
-        erts_pid2proc_opt(
-            self.esdp,
-            &self.proc,
-            c_p_have_locks,
-            pid,
-            pid_need_locks,
-            flags,
-            |task, proc, _| {
-                body(
-                    task,
-                    &mut RunCtx {
-                        proc: crate::ProcPtr::of(proc),
-                        esdp: self.esdp,
-                    },
-                )
-            },
-        )
-    }
-
-    /// See [`Process::erts_psd`].
-    pub fn erts_psd(
-        &self,
-        ix: usize,
-    ) -> Option<&std::sync::atomic::AtomicPtr<crate::erl_process_psd::ErtsPSD>> {
-        self.proc.erts_psd(ix)
-    }
-
-    /// See [`Process::erts_trace_flags`].
-    pub fn erts_trace_flags(&self) -> u32 {
-        self.proc.erts_trace_flags()
-    }
-
-    /// Publish FREE after deleting the running process's table element, with MAIN held.
-    // Port of erts/emulator/beam/erl_process.c:14430 (ERTS_CONTINUE_EXIT_FREE), OTP-29.1.1.
-    pub fn begin_exit(
-        &self,
-        sensitive: u32,
-        delete_unalive_refs: impl FnOnce(&mut crate::ErtsTracerRefs<T::Message>),
-    ) {
-        self.proc.begin_exit(self.esdp, || {
-            if self.erts_trace_flags() != 0 {
-                self.proc
-                    .change_tracee_locked(sensitive, delete_unalive_refs);
-            }
-        });
-    }
-
-    /// See [`Process::erts_set_sensitive`].
-    pub fn erts_set_sensitive(&self, on: bool, sensitive: u32) -> bool {
-        self.proc.erts_set_sensitive(on, sensitive)
-    }
-
-    /// Adjust this process's tracee refs with MAIN already held by the running process.
-    pub fn erts_change_tracee<R>(
-        &self,
-        sensitive: u32,
-        change: impl FnOnce(&mut crate::ErtsTracerRefs<T::Message>) -> R,
-    ) -> R {
-        self.proc.change_own_tracee(sensitive, change)
-    }
-
-    /// Adjust the tracee refs under ALL, using `erts_pid2proc_opt` to order the locks.
-    // Port of erts/emulator/beam/erl_bif_trace.c:1004 (erts_internal_trace_3), OTP-29.1.1.
-    pub fn erts_change_proc_tracee<R>(
-        &mut self,
-        pid: Pid,
-        sensitive: u32,
-        change: impl FnOnce(&mut crate::ErtsTracerRefs<T::Message>) -> R,
-    ) -> Result<R, Pid2ProcError> {
-        erts_pid2proc_opt(
-            self.esdp,
-            &self.proc,
-            ERTS_PROC_LOCK_MAIN,
-            pid,
-            ERTS_PROC_LOCKS_ALL,
-            0,
-            |_, target, _| target.change_tracee_locked(sensitive, change),
-        )
-    }
-}
-
 impl<T: Task> Process<T> {
     /// Fetch messages while holding MSGQ and STATUS together under the caller's MAIN.
     // Port of erts/emulator/beam/beam_common.c:1588 (erts_hibernate) and
@@ -801,8 +708,7 @@ impl<T: Task> Process<T> {
         let mut held = ProcLocksHeld::new(self);
         held.lock(ERTS_PROC_LOCKS_ALL_MINOR);
         delete_unalive_refs();
-        if !self.ptab_deleted.load(Ordering::Relaxed) {
-            self.ptab_deleted.store(true, Ordering::Relaxed);
+        {
             let _rq = esdp.runq().lock();
             crate::erts_ptab_delete_element(esdp, self.pid());
         }
@@ -846,7 +752,7 @@ impl<T: Task> Process<T> {
     // Port of erts/emulator/beam/erl_process.h (ERTS_TRACE_FLAGS, `p->common.trace_flags`),
     // OTP-29.1.1.
     pub fn erts_trace_flags(&self) -> u32 {
-        self.trace_flags.load(Ordering::Acquire)
+        self.trace_flags_word().load(Ordering::Acquire)
     }
 
     /// `process_flag(sensitive, On)` on the process this context acts as: `F_SENSITIVE` alone
@@ -953,7 +859,7 @@ mod tests {
         type SchedulerData = ();
 
         fn run(c_p: &mut CP<'_, Self>, esdp: &ErtsSchedulerData<Self>, _: u32, _: &mut u32) {
-            let process = c_p.process_ref();
+            let process = c_p.process();
             {
                 let this = c_p.task();
                 match &this.role {
@@ -1018,7 +924,7 @@ mod tests {
                             0,
                             |task, me, locks| {
                                 assert!(task.is_none());
-                                assert!(std::ptr::eq(me, process));
+                                assert!(std::ptr::eq(&**me, process));
                                 assert_eq!(locks, ERTS_PROC_LOCK_MAIN);
                                 me.erts_trace_flags()
                             },

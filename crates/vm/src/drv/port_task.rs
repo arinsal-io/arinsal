@@ -15,14 +15,17 @@ use crate::drv::ports::raw::PortLocked;
 use crate::drv::ports::{PortExecution, PortRunQueue};
 
 use crate::drv::{CALLBACK_VREDS, CONTEXT_REDS, Port, REDS_EXECUTE};
+use crate::port::drv_sig::ProcSigData;
 
 mod intrusive;
 mod raw;
 use intrusive::{BusyCallerTablePtr, TaskQueue};
 pub use raw::ErtsPortTaskHandle;
+pub(crate) use raw::ScheduledOutputv;
 use raw::{
     ErtsPortTaskType, ErtsPortTaskTypeData, HandleListPtr, TaskPtr, port_task_alloc,
-    port_task_free, reset_handle, schedule_port_task_free, set_handle, set_tmp_handle,
+    port_task_alloc_p2p_sig_data, port_task_free, reset_handle, schedule_port_task_free,
+    set_handle, set_tmp_handle,
 };
 
 // Port of erts/emulator/beam/erl_port_task.h:77-82 (ERTS_PT_FLG_*), OTP-29.1.1.
@@ -95,20 +98,7 @@ pub enum SigOp {
 }
 
 /// `ErtsProc2PortSigCallback`: runs the operation or its abort; returns reductions.
-pub type SigCallback = Box<dyn FnOnce(Option<&Port>, SigOp) -> i32 + Send>;
-
-/// A process to port signal to schedule (`ErtsProc2PortSigData`).
-pub struct ProcSig {
-    /// Process data of the sending process, or [`INVALID_CALLER`].
-    pub caller: u64,
-    /// `PT_FLG_*` task flags; `PT_FLG_SIG_DEP` is always added.
-    pub flags: u32,
-    /// Command data bytes for the busy port message queue
-    /// (`erts_proc2port_sig_command_data_size`).
-    pub size: usize,
-    /// The operation.
-    pub callback: SigCallback,
-}
+pub(crate) type SigCallback = fn(Option<&Port>, u32, SigOp, &ProcSigData) -> i32;
 
 /// I/O tasks scheduled and not yet executed or aborted (`erts_port_task_outstanding_io_tasks`).
 static OUTSTANDING_IO_TASKS: AtomicUsize = AtomicUsize::new(0);
@@ -433,10 +423,8 @@ impl Port {
     // Port of erts/emulator/beam/erl_port_task.c:865 (abort_signal_task), OTP-29.1.1.
     fn abort_signal_task(&self, task: TaskPtr, op: SigOp, bpq_data: bool) {
         debug_assert_eq!(task.ty(), ErtsPortTaskType::ProcSig);
-        let size = task.size();
-        if let Some(callback) = task.take_callback() {
-            callback(None, op);
-        }
+        let size = if bpq_data { task.size() } else { 0 };
+        task.invoke_signal(None, super::SFLG_INVALID, op);
         if bpq_data {
             self.aborted_proc2port_data(size);
         }
@@ -467,16 +455,48 @@ impl Port {
     /// has run in abort mode. A nosuspend task gets its own handle; any other task publishes
     /// itself in `pthp` as a temporary handle that the caller aborts or detaches before
     /// thread progress (`set_tmp_handle`).
-    pub fn schedule_signal(&self, sig: ProcSig, pthp: Option<&ErtsPortTaskHandle>) -> bool {
-        let ptp = port_task_alloc(
-            ErtsPortTaskType::ProcSig,
-            PT_FLG_SIG_DEP | sig.flags,
-            ErtsPortTaskTypeData::Psig {
-                callback: Some(sig.callback),
-                caller: sig.caller,
-                size: sig.size,
-            },
-        );
+    pub(crate) fn schedule_signal(
+        &self,
+        data: ProcSigData,
+        callback: SigCallback,
+        flags: u32,
+        pthp: Option<&ErtsPortTaskHandle>,
+    ) -> bool {
+        let ptp = port_task_alloc_p2p_sig_data(data, callback, PT_FLG_SIG_DEP | flags, None);
+        self.schedule_signal_task(ptp, pthp)
+    }
+
+    /// Schedule an outputv signal with its temporary vector in the task allocation.
+    // Port of erts/emulator/beam/erl_port_task.c (erts_port_task_alloc_p2p_sig_data_extra),
+    // OTP-29.1.1.
+    pub(crate) fn schedule_outputv(
+        &self,
+        data: ProcSigData,
+        callback: SigCallback,
+        flags: u32,
+        pthp: Option<&ErtsPortTaskHandle>,
+        pieces: super::CommandVector,
+    ) -> bool {
+        let ptp =
+            port_task_alloc_p2p_sig_data(data, callback, PT_FLG_SIG_DEP | flags, Some(pieces));
+        self.schedule_signal_task(ptp, pthp)
+    }
+
+    // Port of erts/emulator/beam/erl_port_task.c (erts_port_task_schedule), OTP-29.1.1.
+    fn schedule_signal_task(&self, task: TaskPtr, handle: Option<&ErtsPortTaskHandle>) -> bool {
+        self.runtime().ports.with_lookup(self.id(), |port| {
+            if let Some(port) = port {
+                port.enqueue_signal(task, handle)
+            } else {
+                task.invoke_signal(None, super::SFLG_INVALID, SigOp::Abort);
+                port_task_free(task);
+                false
+            }
+        })
+    }
+
+    // Port of erts/emulator/beam/erl_port_task.c (erts_port_task_schedule), OTP-29.1.1.
+    fn enqueue_signal(&self, ptp: TaskPtr, pthp: Option<&ErtsPortTaskHandle>) -> bool {
         let ns_pthlp = if ptp.flags() & PT_FLG_NOSUSPEND == 0 {
             set_tmp_handle(ptp, pthp);
             None
@@ -506,7 +526,7 @@ impl Port {
                     raw::handle_list_free(ns_pthlp);
                 }
                 port_task_free(ptp);
-                false
+                op == SigOp::AbortNosuspend
             }
         }
     }
@@ -1149,11 +1169,13 @@ fn execute(port: &Port, scheduler_id: usize) -> PortExecution {
             }
             ErtsPortTaskType::ProcSig => {
                 reset_handle(task);
-                let size = task.size();
-                let reds = task
-                    .take_callback()
-                    .map_or(0, |callback| callback(Some(port), SigOp::Exec));
-                port.dequeued_proc2port_data(size);
+                let state = port.port_state();
+                let bpq = port.bpq_enabled();
+                let size = if bpq { task.size() } else { 0 };
+                let reds = task.invoke_signal(Some(port), state, SigOp::Exec);
+                if bpq {
+                    port.dequeued_proc2port_data(size);
+                }
                 (reds, Some("proc_sig"))
             }
         };

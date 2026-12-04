@@ -8,7 +8,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use arinsal_sched::{Pid, RunCtx, Signal, psflg};
+use arinsal_sched::{Pid, Signal, psflg};
 
 use arinsal_term::{Term, TermBuilder, size_object};
 
@@ -199,19 +199,17 @@ pub(crate) fn sync_reply_node(node: MessageNode, from: Term, state: u32) -> (Pid
     })
 }
 
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:5480 (sync_suspend_reply), OTP-29.1.1.
 fn prepare_sync_reply(
     mut node: MessageNode,
     from: Term,
     result: impl FnOnce(bool) -> Option<Term>,
 ) -> (Pid, MessageNode) {
     let (message, requester) = Message::sync_suspend_data(&mut node, result);
-    // erl_proc_sig_queue.c (handle_sync_suspend): `ERL_MESSAGE_TERM(mp) = ssusp->message`,
-    // the signal node becomes the reply message.
     node.set_from(from);
-    (
-        requester,
-        crate::process::prepared_into_message(node, message),
-    )
+    let mut reply = crate::process::prepared_into_message(node, message);
+    reply.clear_next();
+    (requester, reply)
 }
 
 /// `resume_process_1` (erl_process.c:9181): drops one suspend of `target` this process holds.
@@ -248,12 +246,22 @@ pub(crate) fn suspendee_down(
 
 /// Send the target half to the suspender when its suspendee exits.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down), OTP-29.1.1.
-pub(crate) fn send_suspend_down(ctx: &mut RunCtx<'_, Process>, target: ProcessMonitor) {
+pub(crate) fn send_suspend_down(
+    c_p: &crate::erl_process::Process<Process>,
+    esdp: &crate::process::ErtsSchedulerData,
+    target: ProcessMonitor,
+) {
     use arinsal_term::message::sigtag;
     let origin = Pid::from_internal(target.view().other());
     let signal =
         ProcessMonitorData::half_down_signal(target, Term::atom(arinsal_term::atoms::UNDEFINED));
-    let _ = ctx.signal_node(origin, signal, sigtag::OP_MONITOR_DOWN);
+    let _ = arinsal_sched::erts_proc_sig_send_signal_node(
+        esdp,
+        c_p,
+        origin,
+        signal,
+        sigtag::OP_MONITOR_DOWN,
+    );
 }
 
 /// `process_info(P, suspending)` rows `{Suspendee, Active, Outstanding}` for this process

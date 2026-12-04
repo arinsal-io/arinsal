@@ -7,10 +7,13 @@ use arinsal_sched::{ErtsSchedulerData, ProcRef};
 use arinsal_term::{
     HeapAlloc, MAX_SMALL, ProcessHeapHandle, THE_NON_VALUE, Term, TermBuilder, atoms, exc,
 };
-use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+
+mod raw;
 
 // Port of erts/emulator/beam/erl_gc.c (ErtsGCInfoReq), OTP-29.1.1.
 struct ErtsGcInfoReq {
+    refc: AtomicUsize,
     proc: ProcRef<Process>,
     reference: [u32; 3],
     req_sched: usize,
@@ -24,28 +27,14 @@ pub(crate) fn erts_gc_info_request(
 ) -> Term {
     let reference = esdp.erts_sched_make_ref_in_array();
     let term = Term::local_ref(&mut ProcessHeapHandle(&mut process.heap), reference);
-    let request = Arc::new(ErtsGcInfoReq {
+    let schedulers = esdp.scheduler_count();
+    let request = ErtsGcInfoReq {
+        refc: AtomicUsize::new(schedulers),
         proc: arinsal_sched::erts_current_proc_ref(esdp),
         reference,
         req_sched: esdp.no(),
-    });
-    let schedulers = esdp.scheduler_count();
-    if schedulers > 1 {
-        let other_schedulers = Arc::clone(&request);
-        arinsal_sched::erts_schedule_multi_misc_aux_work_tids(
-            esdp,
-            true,
-            1,
-            schedulers,
-            move || {
-                arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
-                    reply_gc_info(esdp, &other_schedulers, None);
-                })
-                .expect("GC info aux work runs on a normal scheduler");
-            },
-        );
-    }
-    reply_gc_info(esdp, &request, Some(process));
+    };
+    raw::request_replies(esdp, request, process);
     term
 }
 

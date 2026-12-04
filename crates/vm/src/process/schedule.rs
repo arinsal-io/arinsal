@@ -101,70 +101,68 @@ impl Task for Process {
     ) -> bool {
         use arinsal_sched::psflg;
 
-        esdp.with_ctx(c_p, |c_p, ctx| {
-            // `c_p` (the native prefix at the start of this task) and the process state word are in
-            // one process struct, the state word at `offsetof(Process, state)` from `c_p`.
-            debug_assert_eq!(
-                std::ptr::from_ref(ctx.proc_state()).addr() - c_p.as_ptr().addr(),
-                crate::process::PROCESS_STATE_OFFSET
+        // `c_p` (the native prefix at the start of this task) and the process state word are in
+        // one process struct, the state word at `offsetof(Process, state)` from `c_p`.
+        debug_assert_eq!(
+            std::ptr::from_ref(c_p.state()).addr() - c_p.as_ptr().addr(),
+            crate::process::PROCESS_STATE_OFFSET
+        );
+        let exiting = state & (psflg::EXITING | psflg::FREE) != 0;
+        let dirty = esdp.scheduler_type().is_dirty();
+        // Port of erts/emulator/beam/erl_process.c:10183 and 10435, OTP-29.1.1:
+        // schedule-in charges local reds until a slice is ready to enter process_main.
+        let context_reds = reds as i32;
+        let mut reds = context_reds;
+        // Port of erts/emulator/beam/erl_process.c:10232-10318 (erts_schedule: the
+        // RUNNING_SYS work is the normal-scheduler branch; erts_dirty_process_main runs
+        // a dirty scheduler's job), OTP-29.1.1. A process that is exiting resumes its
+        // exit (`p->i = beam_continue_exit`) without it.
+        if dirty || exiting {
+            // An exiting process claimed for system work (ERTS_PSFLG_RUNNING_SYS) goes to
+            // ERTS_PSFLG_RUNNING: the cmpxchg of erl_process.c:10377-10404 never refuses an
+            // exiting process.
+            if !dirty && state & psflg::RUNNING_SYS != 0 {
+                let _ = c_p.process().running_sys_to_running();
+            }
+        } else {
+            let execute =
+                super::executor_run::schedule_in_running_sys(c_p, esdp, &mut state, &mut reds);
+            if !execute {
+                *calls = (context_reds - reds) as u32;
+                return false;
+            }
+        }
+        use crate::proc_create::raw;
+        raw::set_fcalls(c_p, reds);
+        // Charge schedule-in work before installing the expired receive continuation,
+        // while MAIN is still held (erl_process.c:10435-10459).
+        if reds != context_reds {
+            let actual = (context_reds - reds) as u32 - esdp.take_virtual_reds();
+            raw::add_reds(c_p, u64::from(actual));
+            esdp.erts_proc_reductions_executed(
+                psflg::usr_prio(state) as usize,
+                reds as u32,
+                actual,
             );
-            let exiting = state & (psflg::EXITING | psflg::FREE) != 0;
-            let dirty = esdp.scheduler_type().is_dirty();
-            // Port of erts/emulator/beam/erl_process.c:10183 and 10435, OTP-29.1.1:
-            // schedule-in charges local reds until a slice is ready to enter process_main.
-            let context_reds = reds as i32;
-            let mut reds = context_reds;
-            // Port of erts/emulator/beam/erl_process.c:10232-10318 (erts_schedule: the
-            // RUNNING_SYS work is the normal-scheduler branch; erts_dirty_process_main runs
-            // a dirty scheduler's job), OTP-29.1.1. A process that is exiting resumes its
-            // exit (`p->i = beam_continue_exit`) without it.
-            if dirty || exiting {
-                // An exiting process claimed for system work (ERTS_PSFLG_RUNNING_SYS) goes to
-                // ERTS_PSFLG_RUNNING: the cmpxchg of erl_process.c:10377-10404 never refuses an
-                // exiting process.
-                if !dirty && state & psflg::RUNNING_SYS != 0 {
-                    let _ = ctx.running_sys_to_running();
-                }
-            } else {
-                let execute =
-                    super::executor_run::schedule_in_running_sys(c_p, ctx, &mut state, &mut reds);
-                if !execute {
-                    *calls = (context_reds - reds) as u32;
-                    return false;
-                }
-            }
-            use crate::proc_create::raw;
-            raw::set_fcalls(c_p, reds);
-            // Charge schedule-in work before installing the expired receive continuation,
-            // while MAIN is still held (erl_process.c:10435-10459).
-            if reds != context_reds {
-                let actual = (context_reds - reds) as u32 - esdp.take_virtual_reds();
-                raw::add_reds(c_p, u64::from(actual));
-                esdp.erts_proc_reductions_executed(
-                    psflg::usr_prio(state) as usize,
-                    reds as u32,
-                    actual,
-                );
-            }
-            raw::receive_timeout_schedule_in(c_p, state);
-            // Port of erts/emulator/beam/erl_process.c:10440-10470 (erts_schedule: `return p` to
-            // process_main) and jit/x86/process_main.cpp:265-312 (`jmp c_p->i`), OTP-29.1.1:
-            // the generated process_main jumps to `c_p->i` next, so the resume is set up here;
-            // on a dirty scheduler `Task::run` runs the job.
-            if !dirty {
-                arinsal_sched::erts_sched_registers(esdp)
-                    .registers
-                    .with(|reg| {
-                        super::executor_run::schedule_in_native(
-                            esdp,
-                            reg,
-                            crate::proc_create::raw::saved_arity(c_p),
-                            crate::proc_create::raw::psd(c_p),
-                        )
-                    });
-            }
-            true
-        })
+        }
+        raw::receive_timeout_schedule_in(c_p, state);
+        // Port of erts/emulator/beam/erl_process.c:10440-10470 (erts_schedule: `return p` to
+        // process_main) and jit/x86/process_main.cpp:265-312 (`jmp c_p->i`), OTP-29.1.1:
+        // the generated process_main jumps to `c_p->i` next, so the resume is set up here;
+        // on a dirty scheduler `Task::run` runs the job.
+        if !dirty {
+            arinsal_sched::erts_sched_registers(esdp)
+                .registers
+                .with(|reg| {
+                    super::executor_run::schedule_in_native(
+                        esdp,
+                        reg,
+                        crate::proc_create::raw::saved_arity(c_p),
+                        crate::proc_create::raw::psd(c_p),
+                    )
+                });
+        }
+        true
     }
 
     // Port of erts/emulator/beam/beam_common.c:206-208 (erts_dirty_process_main),
@@ -232,12 +230,6 @@ impl Task for Process {
         crate::natives::misc::profile_runnable_proc(id, exiting, current, i, active, delay);
     }
 
-    fn scheduler_shutdown(&mut self) {
-        crate::proc_create::raw::discard_exit_continuation(self);
-        // The probe holds a reference to this process's own struct.
-        self.set_signal_probe(None);
-    }
-
     fn scheduler_profile_event(scheduler_id: u32, active: bool, active_schedulers: u32) {
         crate::natives::misc::profile_scheduler_event(scheduler_id, active, active_schedulers)
     }
@@ -262,10 +254,6 @@ impl Task for Process {
 
     fn erts_ets_table_count(data: &SchedulerData) -> usize {
         data.ets_tables.table_count()
-    }
-
-    fn erts_db_shutdown(esdp: &arinsal_sched::ErtsSchedulerData<Self>) {
-        crate::natives::erl_db::erts_db_shutdown(esdp);
     }
 
     fn erts_do_break_handling() {

@@ -16,6 +16,25 @@ use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::ptr::NonNull;
 use std::sync::Arc;
 
+// Port of erts/emulator/beam/erl_nif.c:2970 (nif_resource_dtor_prologue), OTP-29.1.1.
+pub(crate) fn schedule_run_resource_dtor(tid: usize, bin: ZeroCountMagicBin) {
+    // SAFETY: the single queued invocation takes over the binary's disposal authority.
+    unsafe {
+        arinsal_drv::misc_aux_work::erts_schedule_misc_aux_work(
+            tid,
+            run_resource_dtor,
+            bin.into_raw().as_ptr().cast(),
+        );
+    }
+}
+
+// Port of erts/emulator/beam/erl_nif.c (run_resource_dtor), OTP-29.1.1.
+unsafe fn run_resource_dtor(arg: *mut c_void) {
+    // SAFETY: the queued invocation owns the pending destructor's binary.
+    let bin = unsafe { ZeroCountMagicBin::from_raw(NonNull::new(arg.cast()).unwrap()) };
+    crate::resources::run_resource_dtor(bin);
+}
+
 // SAFETY: the loading thread writes the options before it publishes the owner, and
 // concurrent NIF calls only read them. The other mutable fields synchronize their access.
 unsafe impl Sync for ErtsModuleNif {}

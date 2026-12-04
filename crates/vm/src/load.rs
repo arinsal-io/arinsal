@@ -183,131 +183,118 @@ impl Vm {
     pub fn module_table_len(&self) -> usize {
         crate::module::module_code_size(erts_active_code_ix())
     }
+}
 
-    /// The coverage mode modules loaded now get (`code:get_coverage_mode/0`).
-    pub(crate) fn coverage_mode(&self) -> arinsal_loader::CoverageMode {
-        crate::code_ix::global().coverage_mode()
+/// Parses and emits a BEAM module before a code index is staged.
+// Port of erts/emulator/beam/beam_load.c:125-239 (erts_prepare_loading/load_code) and
+// jit/asm_load.c:47-215 (beam_load_prepare_emit/beam_load_finish_emit), OTP-29.1.1.
+pub(crate) fn erts_prepare_loading(
+    name: &str,
+    bytes: &[u8],
+) -> Result<PreparedLoading, PrepareLoadingError> {
+    let mut beam = arinsal_beam::read(bytes).map_err(PrepareLoadingError::Decode)?;
+    if beam.module != name {
+        return Err(PrepareLoadingError::Module(VmError::Load(format!(
+            "module name in object code is {}",
+            beam.module
+        ))));
     }
-
-    /// Whether the coverage table or the debugger line metadata need the instructions
-    /// decoded: erts sizes them in beam_load_prepare_emit and fills them while emitting.
-    pub(crate) fn native_tables_need_instructions(&self, beam: &BeamFile) -> bool {
-        arinsal_loader::coverage_enabled_for(beam, self.coverage_mode())
-            || crate::trace_bp::line_breakpoints_instrumented()
+    let coverage_mode = crate::code_ix::global().coverage_mode();
+    let line_breakpoints = crate::trace_bp::line_breakpoints_instrumented();
+    // The coverage and debugger tables need decoded instructions. The emitter reads
+    // the code chunk directly.
+    if arinsal_loader::coverage_enabled_for(&beam, coverage_mode) || line_breakpoints {
+        beam.decode_code().map_err(PrepareLoadingError::Decode)?;
     }
-
-    /// Decodes the instructions of `beam` when the coverage table or the debugger lines are
-    /// laid out from them. Nothing else needs them: the emitter reads the code chunk itself.
-    pub(crate) fn decode_for_native_tables(
-        &self,
-        beam: &mut BeamFile,
-    ) -> Result<(), arinsal_beam::BeamError> {
-        if self.native_tables_need_instructions(beam) {
-            beam.decode_code()?;
-        }
-        Ok(())
-    }
-
-    /// Parses and emits a BEAM module before a code index is staged.
-    // Port of erts/emulator/beam/beam_load.c:125-239 (erts_prepare_loading/load_code) and
-    // jit/asm_load.c:47-215 (beam_load_prepare_emit/beam_load_finish_emit), OTP-29.1.1.
-    pub(crate) fn prepare_loading(
-        &self,
-        beam: BeamFile,
-    ) -> Result<PreparedLoading, PrepareLoadingError> {
-        let mut meta = CodeMeta::from_beam_owned(beam);
-        self.decode_for_native_tables(&mut meta.beam)
-            .map_err(PrepareLoadingError::Decode)?;
-        let beam = &meta.beam;
-        let mut module = arinsal_loader::load_native(beam)
+    let mut meta = CodeMeta::from_beam_owned(beam);
+    let beam = &meta.beam;
+    let mut module = arinsal_loader::load_native(beam)
+        .map_err(|error| PrepareLoadingError::Module(VmError::Load(error.to_string())))?;
+    // Port of erts/emulator/beam/jit/asm_load.c:73-135, OTP-29.1.1: on ARM the emitter
+    // writes the loader coverage table; on x86 `beam_load_prepare_emit` allocates
+    // `hdr->coverage` and `code:get_coverage/2` reads that.
+    #[cfg(target_arch = "aarch64")]
+    {
+        let coverage = arinsal_loader::native_coverage(beam, coverage_mode)
             .map_err(|error| PrepareLoadingError::Module(VmError::Load(error.to_string())))?;
-        // Port of erts/emulator/beam/jit/asm_load.c:73-135, OTP-29.1.1: on ARM the emitter
-        // writes the loader coverage table; on x86 `beam_load_prepare_emit` allocates
-        // `hdr->coverage` and `code:get_coverage/2` reads that.
-        #[cfg(target_arch = "aarch64")]
+        if let Some((coverage, load_state)) = coverage {
+            module.coverage = Some(coverage);
+            module.coverage_load_state = Some(load_state);
+        }
+    }
+    if line_breakpoints {
+        arinsal_loader::set_native_debug_lines(&mut module, beam);
+    }
+    if let Some(error) = crate::beam_load::load_code(&mut module, &mut meta) {
+        return Err(PrepareLoadingError::Compile(error));
+    }
+    if meta.beamasm.is_none() {
+        return Err(PrepareLoadingError::MissingNative);
+    }
+    // Port of erts/emulator/beam/jit/asm_load.c:1084-1105, OTP-29.1.1.
+    for (chunk, name) in [
+        (&meta.beam.attributes, "attributes"),
+        (&meta.beam.compile_info, "compilation information"),
+    ] {
+        if let Some(chunk) = chunk.as_ref().filter(|chunk| !chunk.is_empty())
+            && arinsal_etf::decode_ext_size(chunk).is_err()
         {
-            let coverage = arinsal_loader::native_coverage(beam, self.coverage_mode())
-                .map_err(|error| PrepareLoadingError::Module(VmError::Load(error.to_string())))?;
-            if let Some((coverage, load_state)) = coverage {
-                module.coverage = Some(coverage);
-                module.coverage_load_state = Some(load_state);
-            }
+            return Err(PrepareLoadingError::Module(VmError::Load(format!(
+                "bad external term representation of {name}"
+            ))));
         }
-        if crate::trace_bp::line_breakpoints_instrumented() {
-            arinsal_loader::set_native_debug_lines(&mut module, beam);
-        }
-        if let Some(error) = crate::beam_load::load_code(&mut module, &mut meta) {
-            return Err(PrepareLoadingError::Compile(error));
-        }
-        if meta.beamasm.is_none() {
-            return Err(PrepareLoadingError::MissingNative);
-        }
-        // Port of erts/emulator/beam/jit/asm_load.c:1084-1105, OTP-29.1.1.
-        for (chunk, name) in [
-            (&meta.beam.attributes, "attributes"),
-            (&meta.beam.compile_info, "compilation information"),
-        ] {
-            if let Some(chunk) = chunk.as_ref().filter(|chunk| !chunk.is_empty())
-                && arinsal_etf::decode_ext_size(chunk).is_err()
-            {
-                return Err(PrepareLoadingError::Module(VmError::Load(format!(
-                    "bad external term representation of {name}"
-                ))));
-            }
-        }
-        Ok(PreparedLoading { module, meta })
     }
+    Ok(PreparedLoading { module, meta })
+}
 
-    /// Installs prepared code into the open staging code index.
-    // Port of erts/emulator/beam/beam_load.c:243-332 (erts_finish_loading) and
-    // jit/asm_load.c:1141-1242 (beam_load_finalize_code), OTP-29.1.1.
-    pub(crate) fn finish_loading(
-        staging: &crate::code_ix::Staging,
-        prepared: PreparedLoading,
-        on_load: bool,
-    ) {
-        let PreparedLoading { module, meta } = prepared;
-        let CodeMeta {
-            beam,
-            beamasm,
-            literal_area,
+/// Installs prepared code into the open staging code index.
+// Port of erts/emulator/beam/beam_load.c:243-332 (erts_finish_loading) and
+// jit/asm_load.c:1141-1242 (beam_load_finalize_code), OTP-29.1.1.
+pub(crate) fn erts_finish_loading(staging: &crate::code_ix::Staging, prepared: PreparedLoading) {
+    let on_load = prepared.has_on_load();
+    let PreparedLoading { module, meta } = prepared;
+    let CodeMeta {
+        beam,
+        beamasm,
+        literal_area,
+        debug_table,
+    } = meta;
+    let ix = staging.ix();
+    let module_entry = erts_put_module(module.name_atom);
+    if on_load {
+        for export in crate::export::exports_of(module.name_atom, ix) {
+            crate::export::clear_export_break(export, ix);
+            export.set_bif_traced(false);
+        }
+    } else if module_entry.curr().is_some() {
+        crate::export::delete_code(module.name_atom, ix);
+        arinsal_term::delete_module_record_definitions(module.name_atom);
+        module_entry.make_current_old();
+    }
+    let mut native = beamasm.expect("prepared native code");
+    let version = Arc::get_mut(&mut native).expect("loader owns uncommitted code");
+    let (start, end) = version.code_range();
+    ERTS_TOTAL_CODE_SIZE.fetch_add(end - start, Ordering::Relaxed);
+    let catches = version.install(staging, &module, &beam, on_load);
+    // The published code header takes over the loader's literal allocation.
+    // Port of erts/emulator/beam/jit/asm_load.c (beam_load_finalize_code), OTP-29.1.1.
+    literal_area.expect("prepared code literal area").into_raw();
+    install_record_definitions(&module);
+    module_entry.install(
+        CodeHeader {
+            module,
+            attributes: beam.attributes,
+            compile_info: beam.compile_info,
+            checksum: beam.checksum,
             debug_table,
-        } = meta;
-        let ix = staging.ix();
-        let module_entry = erts_put_module(module.name_atom);
-        if on_load {
-            for export in crate::export::exports_of(module.name_atom, ix) {
-                crate::export::clear_export_break(export, ix);
-                export.set_bif_traced(false);
-            }
-        } else if module_entry.curr().is_some() {
-            crate::export::delete_code(module.name_atom, ix);
-            arinsal_term::delete_module_record_definitions(module.name_atom);
-            module_entry.make_current_old();
-        }
-        let mut native = beamasm.expect("prepared native code");
-        let version = Arc::get_mut(&mut native).expect("loader owns uncommitted code");
-        let (start, end) = version.code_range();
-        ERTS_TOTAL_CODE_SIZE.fetch_add(end - start, Ordering::Relaxed);
-        let catches = version.install(staging, &module, &beam, on_load);
-        // The published code header takes over the loader's literal allocation.
-        // Port of erts/emulator/beam/jit/asm_load.c (beam_load_finalize_code), OTP-29.1.1.
-        literal_area.expect("prepared code literal area").into_raw();
-        install_record_definitions(&module);
-        module_entry.install(
-            CodeHeader {
-                module,
-                attributes: beam.attributes,
-                compile_info: beam.compile_info,
-                checksum: beam.checksum,
-                debug_table,
-                native,
-            },
-            catches,
-            on_load,
-        );
-    }
+            native,
+        },
+        catches,
+        on_load,
+    );
+}
 
+impl Vm {
     /// Loads `bytes` as `erlang:load_module/2` run by a process of the node, so the code is
     /// committed after a code barrier, without running its on_load code. A module that is
     /// already loaded, or pending on_load, is left as it is. Returns the native code header address.

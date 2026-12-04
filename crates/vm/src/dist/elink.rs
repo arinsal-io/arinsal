@@ -25,14 +25,6 @@ impl DistLinkHalf {
         Self(std::sync::Mutex::new(Some(link)))
     }
 
-    /// Take the link half.
-    pub(crate) fn take_half(&self) -> Option<Link> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-    }
-
     /// Take the link half out of a [`Signal::DistLink`] payload.
     pub(crate) fn take(shared: &arinsal_sched::SharedPayload) -> Option<Link> {
         shared
@@ -57,24 +49,6 @@ impl Drop for DistLinkHalf {
             link.release_external(deleted);
         }
     }
-}
-
-/// The external link of a successful `spawn_request` with link, from `parent` to the child
-/// `result`, its dist half put into the connection.
-// Port of erts/emulator/beam/dist.c (erts_net_message, DOP_SPAWN_REPLY), OTP-29.1.1.
-pub(super) fn spawn_reply_link(
-    runtime: &crate::process::Runtime,
-    handle: u64,
-    parent: Pid,
-    remote: Term,
-) -> Result<DistLinkHalf, crate::VmError> {
-    let (_node, _connection_id, mld) = connection_of_handle(handle).ok_or_else(badarg)?;
-    let (proc_half, dist_half) =
-        Link::create_external(node_type::LINK_DIST_PROC, parent.into(), remote);
-    if let Err(dist_half) = dist_half.dist_insert(&mld) {
-        send_link_exit_noconnection(runtime, dist_half);
-    }
-    Ok(DistLinkHalf::new(proc_half))
 }
 
 /// The node name, connection id and `mld` of the connection with handle `handle`.
@@ -155,25 +129,32 @@ pub(super) fn send_exit(
         local_pid_term(local),
         remote,
         reason,
+        None,
     );
 }
 
 /// [`send_exit`] from any `from` term: the `noproc` reply to a `DOP_LINK` names the link
 /// target as the remote sent it (an old incarnation of this node included).
 // Port of erts/emulator/beam/dist.c (erts_dsig_send_exit_tt), OTP-29.1.1.
-fn send_exit_from(
+pub(super) fn send_exit_from(
     runtime: &crate::process::Runtime,
     nodename: u32,
     connection_id: u32,
     from: Term,
     remote: Term,
     reason: Term,
+    token: Option<Term>,
 ) {
     let mut ctl = CtlHeap::new();
-    let built = if exit_payload_flag(nodename) {
-        ctl.control(24, &[from, remote]).map(|c| (c, Some(reason)))
-    } else {
-        ctl.control(3, &[from, remote, reason]).map(|c| (c, None))
+    let built = match (exit_payload_flag(nodename), token) {
+        (true, Some(token)) => ctl
+            .control(25, &[from, remote, token])
+            .map(|c| (c, Some(reason))),
+        (true, None) => ctl.control(24, &[from, remote]).map(|c| (c, Some(reason))),
+        (false, Some(token)) => ctl
+            .control(13, &[from, remote, token, reason])
+            .map(|c| (c, None)),
+        (false, None) => ctl.control(3, &[from, remote, reason]).map(|c| (c, None)),
     };
     if let Ok((control, payload)) = built {
         send_on_connection(runtime, nodename, connection_id, control, payload);
@@ -220,6 +201,7 @@ pub(super) fn incoming_link(
         to,
         remote,
         Term::atom(arinsal_term::atoms::NOPROC),
+        None,
     );
     Ok(())
 }
@@ -228,10 +210,24 @@ pub(super) fn incoming_link(
 /// OTP-29.1.1: the `noconnection` exit of the local end of `dist_half`, marked with the link's
 /// connection so that it leaves a link made over a newer connection alone.
 pub(crate) fn send_link_exit_noconnection(runtime: &crate::process::Runtime, dist_half: Link) {
+    let dist = dist_half
+        .view()
+        .external_dist()
+        .expect("distributed link connection");
+    queue_link_exit_noconnection(runtime, &dist_half, dist);
+}
+
+/// Queue the connection-loss exit on the connection that supplied the link.
+// Port of erts/emulator/beam/dist.c (erts_net_message, DOP_SPAWN_REPLY) and
+// erl_proc_sig_queue.c (erts_proc_sig_send_link_exit_noconnection), OTP-29.1.1.
+pub(super) fn queue_link_exit_noconnection(
+    runtime: &crate::process::Runtime,
+    dist_half: &Link,
+    dist: &crate::monitor_link::MonLnkDist,
+) {
     let view = dist_half.view();
     let from = view.external_pid().expect("distributed link pid");
     let local = view.external_local().expect("distributed link local pid");
-    let dist = view.external_dist().expect("distributed link connection");
     let from_tag = Term::atom(arinsal_term::Atom(dist.nodename));
     let to = Pid::from_internal(local);
     if let Ok(scheduler) = runtime.scheduler() {
@@ -244,7 +240,6 @@ pub(crate) fn send_link_exit_noconnection(runtime: &crate::process::Runtime, dis
         );
         scheduler.proc_queue_signal(from, to, node);
     }
-    drop(dist_half);
 }
 
 /// Send the connection-down signal for one detached link.
@@ -383,7 +378,6 @@ pub(crate) fn proc_exit_handle_link(
 // OTP-29.1.1.
 pub(crate) fn proc_exit_handle_dist_link(
     process: &mut crate::Process,
-    ctx: &mut arinsal_sched::RunCtx<'_, crate::Process>,
     link: Link,
     reason: Term,
     reds: i32,
@@ -393,10 +387,7 @@ pub(crate) fn proc_exit_handle_dist_link(
     let remote = view
         .external_pid()
         .expect("a dist proc link names an external pid");
-    let connection_id = view
-        .external_dist()
-        .expect("a dist proc link has its connection")
-        .connection_id;
+    let connection_id = view.external_dist().map(|dist| dist.connection_id);
     let deleted = link.dist_delete_other();
     let mut reds_consumed = 0;
     if let Some(dep) = super::monitor_dist_entry(remote)
@@ -404,12 +395,12 @@ pub(crate) fn proc_exit_handle_dist_link(
             connection_id: cid,
             dflags,
             ..
-        }) = super::dsig_prepare(process, ctx, &dep, false, true)
-        && cid == connection_id
+        }) = super::dsig_prepare(process, &dep, false, true)
+        && Some(cid) == connection_id
     {
         // erts_dsig_send_exit_tt: DOP_PAYLOAD_EXIT with the reason as payload, or DOP_EXIT.
         let mut ctl = CtlHeap::new();
-        let local = local_pid_term(ctx.pid());
+        let local = local_pid_term(process.self_pid().expect("a distribution sender has a pid"));
         let built = if dflags & node_tables::DFLAG_EXIT_PAYLOAD != 0 {
             ctl.control(24, &[local, remote]).map(|c| (c, Some(reason)))
         } else {
@@ -417,7 +408,7 @@ pub(crate) fn proc_exit_handle_dist_link(
         };
         if let Ok((control, payload)) = built {
             reds_consumed =
-                super::proc_exit_dist_send(process, ctx, &dep, cid, control, payload, reds, pectxt);
+                super::proc_exit_dist_send(process, &dep, cid, control, payload, reds, pectxt);
         }
     }
     link.release_external(deleted);
@@ -428,13 +419,14 @@ pub(crate) fn proc_exit_handle_dist_link(
 // Port of erts/emulator/beam/bif.c:136-365 (link_opt: is_external_pid), OTP-29.1.1.
 pub(super) fn link_external(
     process: &mut crate::Process,
-    ctx: &mut arinsal_sched::RunCtx<'_, crate::Process>,
     dep: &node_tables::DistEntryRef,
     target: Term,
     priority: bool,
 ) -> Result<Term, crate::VmError> {
     let remote = target;
-    let me = ctx.pid();
+    let me = process
+        .self_pid()
+        .expect("a distribution link has a local owner");
     // `created` comes with the new link's dist half; an existing link being unlinked comes
     // with the connection it was made on and a prepared replacement (`pelnk`).
     let (dist_half, old_connection, prepared, was_priority, unlinking) = {
@@ -480,7 +472,7 @@ pub(super) fn link_external(
         return Ok(Term::atom(arinsal_term::atoms::TRUE));
     }
     let runtime = process.runtime;
-    match super::dsig_prepare(process, ctx, dep, true, true)? {
+    match super::dsig_prepare(process, dep, true, true)? {
         super::DsigPrepare::NotAlive | super::DsigPrepare::NotConnected => {
             let mut dist_half = match (dist_half, prepared) {
                 (Some(dist_half), _) => dist_half,
@@ -526,7 +518,7 @@ pub(super) fn link_external(
             // erts_dsig_send_link: {DOP_LINK, Local, Remote}.
             let mut ctl = CtlHeap::new();
             let control = ctl.control(1, &[local_pid_term(me), target])?;
-            if dsig_send_ctl(process, ctx, dep, connection_id, control)? == DsigSend::Yield {
+            if dsig_send_ctl(process, dep, connection_id, control)? == DsigSend::Yield {
                 return Ok(crate::natives::bif::erts_bif_prep_yield_return(
                     process,
                     Term::atom(arinsal_term::atoms::TRUE),
@@ -558,7 +550,6 @@ fn replace_proc_half(
 // Port of erts/emulator/beam/bif.c (unlink_1, ERTS_LNK_TYPE_DIST_PROC), OTP-29.1.1.
 pub(super) fn unlink_external(
     process: &mut crate::Process,
-    ctx: &mut arinsal_sched::RunCtx<'_, crate::Process>,
     dep: &node_tables::DistEntryRef,
     target: Term,
 ) -> Result<Term, crate::VmError> {
@@ -605,11 +596,15 @@ pub(super) fn unlink_external(
         let mut ctl = CtlHeap::new();
         let fields = [
             ctl.owned(&OwnedTerm::Int(id as i64))?,
-            local_pid_term(ctx.pid()),
+            local_pid_term(
+                process
+                    .self_pid()
+                    .expect("a distribution link has a local owner"),
+            ),
             target,
         ];
         let control = ctl.control(35, &fields)?;
-        if dsig_send_ctl(process, ctx, dep, cur_id, control)? == DsigSend::Yield {
+        if dsig_send_ctl(process, dep, cur_id, control)? == DsigSend::Yield {
             return Ok(crate::natives::bif::erts_bif_prep_yield_return(
                 process,
                 Term::atom(arinsal_term::atoms::TRUE),

@@ -207,8 +207,6 @@ pub struct Process {
     pub(crate) scheduler_data: arinsal_sched::ProcSchedData<Process>,
     /// The process's outer signal queue: native `loop_rec` probes it and fetches messages.
     signal_probe: Option<arinsal_sched::SignalProbe<crate::process::Message>>,
-    /// Native call site of the BIF being executed (erts `c_p->i`), 0 outside such a call.
-    pub(crate) native_call_pc: usize,
     /// The interpreter returned only to hand control to `native_pc`; the slice continues.
     pub(crate) native_transfer: bool,
     /// Native continuation to install after an interpreted external call returns.
@@ -240,41 +238,6 @@ pub struct Process {
 // The scheduler transfers exclusive ownership of each Process between workers.
 unsafe impl Send for Process {}
 const _: () = assert!(std::mem::offset_of!(Process, heap) == 0);
-
-/// The words stored terms are copied to with `size_object` + `copy_struct`: the `heap` of
-/// `ErtsMonitorDataExtended` (reference, name, `other.item`), of `ErtsMonitorDataTagHeap`
-/// (the DOWN tag), or the heap fragment of a signal that carries terms
-/// (`erts_proc_sig_send_dist_spawn_reply`). The terms point into it and live as long as it.
-// Port of erts/emulator/beam/erl_monitor_link.c (erts_monitor_create: size_object +
-// copy_struct into `mdep->heap` / `tdp->heap`), OTP-29.1.1.
-#[derive(Default)]
-pub(crate) struct HeapFrag(Option<arinsal_term::VecHeap>);
-
-impl HeapFrag {
-    /// Copy `terms` into one new heap; immediates stay as they are.
-    pub(crate) fn copy<const N: usize>(terms: [Term; N]) -> (Self, [Term; N]) {
-        let sizes = terms.map(arinsal_term::size_object);
-        let total: usize = sizes.iter().sum();
-        if total == 0 {
-            return (Self(None), terms);
-        }
-        // One chunk of exactly the summed size: the words never move.
-        let mut heap = arinsal_term::VecHeap::with_initial_chunk_words(total);
-        let mut copied = terms;
-        for (term, size) in copied.iter_mut().zip(sizes) {
-            // erts HAlloc into a heap sized by size_object never fails.
-            *term = arinsal_term::copy_struct(*term, &mut heap, size)
-                .expect("monitor heap sized by size_object");
-        }
-        (Self(Some(heap)), copied)
-    }
-}
-
-impl std::fmt::Debug for HeapFrag {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("HeapFrag").field(&self.0.is_some()).finish()
-    }
-}
 
 pub use crate::monitor_link::{
     AliasMode, DistOrigin, DistTarget, MonitorInfo, OriginHalf, OriginMonitor,
@@ -669,7 +632,6 @@ impl Process {
             scheduler_data: arinsal_sched::ProcSchedData::default(),
             signal_probe: None,
             native_transfer: false,
-            native_call_pc: 0,
             native_resume_after_call: None,
             inbox: process::MessageQueue::default(),
             links: LinkTree::default(),
@@ -926,10 +888,6 @@ mod layout_report {
         eprintln!(
             "  Process.signal_probe {}",
             size_of_val(&process.signal_probe)
-        );
-        eprintln!(
-            "  Process.native_call_pc {}",
-            size_of_val(&process.native_call_pc)
         );
         eprintln!(
             "  Process.native_transfer {}",

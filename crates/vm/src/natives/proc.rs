@@ -1,8 +1,9 @@
 //! Process configuration and introspection BIFs.
 //! Port of erts/emulator/beam/erl_bif_info.c and erl_process.c, OTP-29.1.1.
 
+use crate::process::ErtsSchedulerData;
 use crate::{Process, VmError};
-use arinsal_sched::{Pid, Priority, RunCtx, Signal};
+use arinsal_sched::{Pid, Priority, Signal};
 use arinsal_term::{
     HeapAlloc, HeapFactory, HeapFactoryBuilder, TemporaryTermBuffer, Term, TermBuilder, TermError,
     TermKind, global_atoms,
@@ -840,7 +841,7 @@ fn process_info_extra(
 #[derive(Clone, Copy)]
 enum InfoSource<'a> {
     Caller,
-    CallerForOther(&'a RunCtx<'a, Process>),
+    CallerForOther(&'a crate::erl_process::Process<Process>),
     Other(&'a Process),
 }
 
@@ -1024,7 +1025,7 @@ fn process_info_aux(
                 {
                     crate::atom_cache::put(runtime.remote_status(pid))
                 }
-                InfoSource::CallerForOther(ctx) => request_status(ctx),
+                InfoSource::CallerForOther(c_p) => request_status(c_p),
                 InfoSource::Caller => Term::atom(arinsal_term::atoms::RUNNING),
             }
         }
@@ -2344,8 +2345,13 @@ pub(crate) fn process_info_call(
             .signal_probe()
             .copied()
             .expect("a running process has its signal probe");
-        esdp.with_c_p(&probe, process, |process, ctx| {
-            match ctx.signal(pid, signal) {
+        {
+            match arinsal_sched::erts_proc_sig_send_signal(
+                esdp,
+                probe.process::<Process>(),
+                pid,
+                signal,
+            ) {
                 Ok(()) => {
                     crate::signals::elevate_sig_handling_prio(process, pid, None);
                     Err(VmError::TrapExport(crate::ExportTrap::new(
@@ -2365,7 +2371,7 @@ pub(crate) fn process_info_call(
                     }
                 }
             }
-        })
+        }
     })
     .unwrap_or_else(|| Err(VmError::Unsupported("process_info scheduler data".into())))
 }
@@ -2374,11 +2380,11 @@ pub(crate) fn process_info_call(
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:5312 (handle_process_info), OTP-29.1.1.
 pub(crate) fn handle_process_info(
     process: &mut Process,
-    ctx: &RunCtx<'_, Process>,
+    esdp: &ErtsSchedulerData,
     request: arinsal_sched::ProcessInfoRequest,
 ) -> i32 {
     let mut reds = 0;
-    let esdp = ctx.esdp();
+    let c_p = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(process).cast());
     arinsal_sched::erts_proc_lookup(esdp, request.requester(), |recipient| {
         // `mp = erts_alloc_message(0, NULL)`.
         let mut node = arinsal_sched::erts_alloc_message(0);
@@ -2388,7 +2394,7 @@ pub(crate) fn handle_process_info(
         let item_extra = request.extras().map_or(std::ptr::null(), <[Term]>::as_ptr);
         let info = process_info_with_factory(
             &mut factory,
-            InfoSource::CallerForOther(ctx),
+            InfoSource::CallerForOther(c_p),
             process,
             items.as_ptr(),
             item_extra,
@@ -2411,30 +2417,24 @@ pub(crate) fn handle_process_info(
         let message = node.message_words_mut();
         message.term = reply;
         message.data = Some(arinsal_term::message::MessageData::heap_frag(fragment));
-        let _ = arinsal_sched::erts_queue_proc_message(
-            esdp,
-            ctx.tracee(),
-            recipient.proc_ref(),
-            0,
-            node,
-        );
+        let _ = arinsal_sched::erts_queue_proc_message(esdp, c_p, recipient.proc_ref(), 0, node);
     });
     reds.min(i32::MAX / 8) * 4 + 8
 }
 
 // Port of erts/emulator/beam/erl_bif_info.c:1658-1686 (ERTS_PI_IX_STATUS), OTP-29.1.1.
-fn request_status(ctx: &RunCtx<'_, Process>) -> Term {
+fn request_status(c_p: &crate::erl_process::Process<Process>) -> Term {
     use arinsal_sched::psflg;
     use arinsal_term::atoms;
 
-    let state = ctx.proc_state().load(std::sync::atomic::Ordering::Relaxed);
-    let status = if ctx.dirty_running() {
+    let state = c_p.proc_state().load(std::sync::atomic::Ordering::Relaxed);
+    let status = if c_p.dirty_running() {
         atoms::RUNNING
-    } else if ctx.dirty_queued() {
+    } else if c_p.dirty_queued() {
         atoms::RUNNABLE
     } else if state & psflg::RUNNING_SYS != 0
         && state & (psflg::ACTIVE | psflg::SIG_Q | psflg::NMSG_SIG_IN_Q) == 0
-        && (state & psflg::SYS_TASKS == 0 || !erts_have_non_prio_elev_sys_tasks(ctx.process()))
+        && (state & psflg::SYS_TASKS == 0 || !erts_have_non_prio_elev_sys_tasks(c_p))
     {
         // The final process-info request clears SIG_Q before this read. Plain
         // messages still in the middle queue do not make this process runnable.
@@ -2593,11 +2593,11 @@ fn exec_process_flag_3(
 // (`erts_internal_suspend_process_2`), OTP-29.1.1.
 pub(crate) fn suspend_process(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
     target: Term,
     options: Term,
 ) -> Result<Term, VmError> {
-    let (result, requested) = suspend_core(process, ctx.pid(), target, options)?;
+    let caller = process.self_pid().expect("suspend_process has a pid");
+    let (result, requested) = suspend_core(process, caller, target, options)?;
     if let Some(target_pid) = requested {
         // Port of erts/emulator/beam/erl_proc_sig_queue.c:3192-3233
         // (`erts_proc_sig_send_sync_suspend`), OTP-29.1.1: prioritize the target after queuing

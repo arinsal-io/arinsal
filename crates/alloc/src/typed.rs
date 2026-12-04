@@ -201,6 +201,10 @@ impl ErtsAlcType {
     pub const MINDIRECTION: Self = Self::named("MINDIRECTION");
     /// Scheduler-preferred short-lived thread-queue elements (`ERTS_ALC_T_THR_Q_EL_SL`).
     pub const THR_Q_EL_SL: Self = Self::named("THR_Q_EL_SL");
+    /// The two-pointer work record published to a misc auxiliary queue.
+    pub const MISC_AUX_WORK: Self = Self::named("MISC_AUX_WORK");
+    /// The permanent array of misc auxiliary thread queues.
+    pub const MISC_AUX_WORK_Q: Self = Self::named("MISC_AUX_WORK_Q");
     /// Receive, port and callback wheel timers (`ERTS_ALC_T_LL_PTIMER`), served by fix_alloc.
     pub const LL_PTIMER: Self = Self::named("LL_PTIMER");
     /// The same too far ahead for the wheel (`ERTS_ALC_T_HL_PTIMER`), served by fix_alloc.

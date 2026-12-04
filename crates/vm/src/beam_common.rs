@@ -185,40 +185,32 @@ fn terminate_proc(process: &mut Process, mut value: Term) {
     }
     process.heap.abi.ftrace = Term::NIL.word();
 
-    arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-        arinsal_sched::RunCtx::with_current(esdp, |ctx| {
-            if freason & exc::EXF_LOG != 0 {
-                let mut args =
-                    arinsal_term::raw::cons_at(process.heap.alloc_halloc(2), value, Term::NIL);
-                let format = if crate::node_tables::is_alive() {
-                    let node = Term::atom(arinsal_term::this_node().0);
-                    args = arinsal_term::raw::cons_at(process.heap.alloc_halloc(2), node, args);
-                    "Error in process ~p on node ~p with exit value:~n~p~n"
-                } else {
-                    "Error in process ~p with exit value:~n~p~n"
-                };
-                args = arinsal_term::raw::cons_at(
-                    process.heap.alloc_halloc(2),
-                    Term::from(ctx.pid()),
-                    args,
-                );
-                crate::utils::send_error_term_to_logger(
-                    process.runtime,
-                    ctx.pid(),
-                    process.heap.abi.group_leader,
-                    format,
-                    args,
-                );
-            }
-            if crate::calls::trace_boot_enabled() {
-                eprintln!("arinsal boot: process {:?} exited: {value:?}", ctx.pid());
-            }
-            process.heap.abi.arity = 0;
-            process.erts_do_exit_process(ctx, value);
-        })
-    })
-    .flatten()
-    .expect("terminate_proc runs in the process's slice");
+    if freason & exc::EXF_LOG != 0 {
+        let pid = process.self_pid().expect("terminate_proc has a pid");
+        let mut args = arinsal_term::raw::cons_at(process.heap.alloc_halloc(2), value, Term::NIL);
+        let format = if crate::node_tables::is_alive() {
+            let node = Term::atom(arinsal_term::this_node().0);
+            args = arinsal_term::raw::cons_at(process.heap.alloc_halloc(2), node, args);
+            "Error in process ~p on node ~p with exit value:~n~p~n"
+        } else {
+            "Error in process ~p with exit value:~n~p~n"
+        };
+        args = arinsal_term::raw::cons_at(process.heap.alloc_halloc(2), Term::from(pid), args);
+        crate::utils::send_error_term_to_logger(
+            process.runtime,
+            pid,
+            process.heap.abi.group_leader,
+            format,
+            args,
+        );
+    }
+    if crate::calls::trace_boot_enabled() {
+        eprintln!(
+            "arinsal boot: process {:?} exited: {value:?}",
+            process.self_pid()
+        );
+    }
+    process.erts_do_exit_process(value);
 }
 
 /// Finds the error-handler export and builds its three arguments in the X registers.

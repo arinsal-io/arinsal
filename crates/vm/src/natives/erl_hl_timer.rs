@@ -220,14 +220,14 @@ fn access_bif_timer(
         }
         return Ok(return_info(time_left));
     }
-    let mut request = Box::new(BifTimerRequest {
+    let mut request = BifTimerRequest {
         pid: process.self_pid().ok_or_else(badarg)?,
         trefn: refn,
         rrefn: [0; 3],
         flags: (u32::from(asynchronous) * BTM_REQ_FLG_ASYNC)
             | (u32::from(cancel) * BTM_REQ_FLG_CANCEL)
             | (u32::from(info) * BTM_REQ_FLG_INFO),
-    });
+    };
     let result = if asynchronous {
         Ok(Term::atom(atoms::OK))
     } else {
@@ -246,7 +246,7 @@ fn access_bif_timer(
             vec![rref],
         )))
     };
-    arinsal_sched::erts_schedule_misc_aux_work(sid, bif_timer_access_request, request);
+    crate::misc_aux_work::schedule_owned(sid, move || bif_timer_access_request(request));
     result
 }
 
@@ -271,10 +271,7 @@ struct BifTimerRequest {
 /// `{cancel_timer | read_timer, Tref, Result}` (`send_async_info`).
 // Port of erts/emulator/beam/erl_hl_timer.c (bif_timer_access_request,
 // access_sched_local_btm, send_sync_info, send_async_info), OTP-29.1.1.
-fn bif_timer_access_request(arg: arinsal_sched::ErtsMiscAuxWorkArgument) {
-    let Ok(request) = arg.downcast::<BifTimerRequest>() else {
-        unreachable!("bif_timer_access_request takes an ErtsBifTimerRequest");
-    };
+fn bif_timer_access_request(request: BifTimerRequest) {
     arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
         let asynchronous = request.flags & BTM_REQ_FLG_ASYNC != 0;
         let cancel = request.flags & BTM_REQ_FLG_CANCEL != 0;

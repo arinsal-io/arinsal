@@ -162,6 +162,51 @@ pub(crate) struct EtsAllRequest {
     links: Box<[EtsAllRequestLink]>,
 }
 
+// Port of erts/emulator/beam/erl_db.c:3726 (ets_internal_request_all_0), OTP-29.1.1.
+pub(crate) fn schedule_ets_all_request(schedulers: usize, request: &Arc<EtsAllRequest>) {
+    let ptr = Arc::into_raw(Arc::clone(request));
+    // SAFETY: each queued scheduler gets one reference to the common request. The requester
+    // keeps its original reference and starts its own request after publication.
+    unsafe {
+        for _ in 2..schedulers {
+            Arc::increment_strong_count(ptr);
+        }
+        arinsal_sched::erts_schedule_multi_misc_aux_work(
+            true,
+            1,
+            schedulers,
+            scheduled_ets_all_request,
+            ptr.cast_mut().cast(),
+        );
+    }
+}
+
+// Port of erts/emulator/beam/erl_db.c (handle_ets_all_request), OTP-29.1.1.
+unsafe fn scheduled_ets_all_request(arg: *mut std::ffi::c_void) {
+    // SAFETY: schedule_ets_all_request assigned one reference to this scheduler.
+    let request = unsafe { Arc::from_raw(arg.cast::<EtsAllRequest>()) };
+    crate::natives::erl_db::scheduled_ets_all_request(request);
+}
+
+// Port of erts/emulator/beam/erl_db.c:625 (delete_sched_table), OTP-29.1.1.
+pub(crate) fn schedule_remove_sched_table(tid: usize, table: arinsal_ets::OwnedTable) {
+    // SAFETY: the scheduler's list keeps the table alive until its scheduled removal.
+    unsafe {
+        arinsal_sched::erts_schedule_misc_aux_work(
+            tid,
+            scheduled_remove_sched_table,
+            std::ptr::with_exposed_provenance_mut(table.address()),
+        );
+    }
+}
+
+// Port of erts/emulator/beam/erl_db.c (scheduled_remove_sched_table), OTP-29.1.1.
+unsafe fn scheduled_remove_sched_table(arg: *mut std::ffi::c_void) {
+    // SAFETY: the scheduler's list still owns its reference to this table.
+    let table = unsafe { arinsal_ets::raw::owned_table_from_address(arg.addr()) }.unwrap();
+    crate::natives::erl_db::scheduled_remove_sched_table(table);
+}
+
 struct EtsAllRequestLink {
     next: Cell<*const EtsAllRequest>,
     prev: Cell<*const EtsAllRequest>,

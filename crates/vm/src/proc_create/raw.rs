@@ -536,7 +536,6 @@ pub(crate) fn initialize_spawned<'a>(
         std::ptr::addr_of_mut!((*process).scheduler_data)
             .write(arinsal_sched::ProcSchedData::default());
         std::ptr::addr_of_mut!((*process).signal_probe).write(None);
-        std::ptr::addr_of_mut!((*process).native_call_pc).write(0);
         std::ptr::addr_of_mut!((*process).native_transfer).write(false);
         std::ptr::addr_of_mut!((*process).native_resume_after_call).write(None);
         std::ptr::addr_of_mut!((*process).inbox).write(inbox);
@@ -879,7 +878,7 @@ pub(crate) fn garbage_collect_literals(c_p: *mut Process, fcalls: i32) -> i32 {
                     },
                 )
             {
-                (*c_p).erts_set_self_exiting_c_p(Term::atom(arinsal_term::atoms::KILLED));
+                (*c_p).erts_set_self_exiting(Term::atom(arinsal_term::atoms::KILLED));
                 return 0;
             }
         }
@@ -1329,13 +1328,8 @@ pub(crate) fn discard_exit_continuation(p: &Process) {
 
 /// Start process exit on the stack, or resume a yielded exit under MAIN.
 // Port of erts/emulator/beam/erl_process.c:14270-14285 (erts_continue_exit_process), OTP-29.1.1.
-pub(crate) fn continue_exit_process(
-    c_p: *mut Process,
-    ctx: &mut arinsal_sched::RunCtx<'_, Process>,
-) {
-    // SAFETY: MAIN covers the live allocation and its probe.
-    let probe = unsafe { signal_probe(c_p) };
-    let process = probe.process::<Process>();
+pub(crate) fn continue_exit_process(c_p: *mut Process, esdp: &crate::process::ErtsSchedulerData) {
+    let process = bif_process_fields(c_p.cast());
     let saved = NonNull::<ExitCont>::new(process.termination_data().cast());
     // SAFETY: MAIN covers fvalue even on a resumed exit where GC may have moved the reason.
     let reason = unsafe { crate::native_hooks::from_raw((*c_p).heap.abi.exc.fvalue) };
@@ -1364,13 +1358,13 @@ pub(crate) fn continue_exit_process(
     };
     state.reason = reason;
     // SAFETY: MAIN covers teardown and the exit state is exclusively owned by this invocation.
-    if unsafe { continue_exit(c_p, ctx, state) } {
+    if unsafe { continue_exit(c_p, esdp, state) } {
         let block = std::ptr::without_provenance_mut(state.block_rla_ref as usize);
         // SAFETY: the continuation no longer runs; delete_process consumes the block reference.
         unsafe { process.set_termination_data(block) };
         drop(saved.map(ContinueExitTrap));
         // SAFETY: exit is complete and MAIN remains held.
-        unsafe { exit_done(c_p, ctx) };
+        unsafe { exit_done(c_p, esdp) };
     } else {
         if let Some(initial) = initial {
             let saved = std::mem::ManuallyDrop::new(ContinueExitTrap::new(initial));
@@ -1382,23 +1376,20 @@ pub(crate) fn continue_exit_process(
 }
 
 // Port of erts/emulator/beam/erl_process.c:14405-14486 (ERTS_CONTINUE_EXIT_FREE), OTP-29.1.1.
-fn exit_free(
-    c_p: *mut Process,
-    ctx: &mut arinsal_sched::RunCtx<'_, Process>,
-    state: &mut ExitCont,
-) {
+fn exit_free(c_p: *mut Process, esdp: &crate::process::ErtsSchedulerData, state: &mut ExitCont) {
     use arinsal_sched::proc_flags;
 
     let runtime = process_runtime(c_p);
-    let pid = ctx.pid();
+    let process = bif_process_fields(c_p.cast());
+    let pid = process.pid();
     if process_flags_word(c_p) & arinsal_term::pflags::F_USING_DDLL != 0 {
         let scheduler = runtime
             .scheduler_arc()
             .expect("process scheduler is running");
-        crate::ddll::proc_dead(runtime, &scheduler, ctx);
+        crate::ddll::proc_dead(runtime, &scheduler, process);
         set_process_flag(c_p, arinsal_term::pflags::F_USING_DDLL, false);
     }
-    if ctx.exit_flags().load(Ordering::Acquire) & proc_flags::REG != 0
+    if process.exit_flags().load(Ordering::Acquire) & proc_flags::REG != 0
         && let Ok(scheduler) = runtime.scheduler()
         && let Some(index) = scheduler.registered_atom_index(pid)
     {
@@ -1415,7 +1406,12 @@ fn exit_free(
         state.monitors = (*c_p).monitors.drain();
         state.lt_monitors = (*c_p).lt_monitors.drain();
     }
-    ctx.begin_exit(crate::trace::F_SENSITIVE, crate::trace::delete_unalive_refs);
+    process.begin_exit(esdp, || {
+        if process.erts_trace_flags() != 0 {
+            process
+                .change_tracee_locked(crate::trace::F_SENSITIVE, crate::trace::delete_unalive_refs);
+        }
+    });
     if process_flags_word(c_p) & arinsal_term::pflags::F_DISTRIBUTION != 0 {
         // SAFETY: MAIN covers the distribution slot, now detached from the exiting process.
         state.dep = unsafe { erts_psd_set_dist_entry(&mut (*c_p).psd, ERTS_PSD_DIST_ENTRY, None) };
@@ -1469,7 +1465,7 @@ fn exit_cleanup_sys_tasks(c_p: *mut Process, esdp: &crate::process::ErtsSchedule
 // Port of erts/emulator/beam/erl_process.c:14270-14830 (erts_continue_exit_process), OTP-29.1.1.
 unsafe fn continue_exit(
     c_p: *mut Process,
-    ctx: &mut arinsal_sched::RunCtx<'_, Process>,
+    esdp: &crate::process::ErtsSchedulerData,
     state: &mut ExitCont,
 ) -> bool {
     use crate::process::bump_fcalls;
@@ -1479,12 +1475,13 @@ unsafe fn continue_exit(
     // Each phase's process-field references end before calling the next phase.
     unsafe {
         let runtime = (*c_p).runtime;
+        let process = bif_process_fields(c_p.cast());
         if matches!(state.phase, ExitPhase::Timers | ExitPhase::UsingDb) {
             let initial = (*c_p).heap.abi.fcalls.max(0) as isize;
             let mut reds = initial;
             // erl_process.c:14300 (ERTS_CONTINUE_EXIT_TIMERS).
             if state.phase == ExitPhase::Timers {
-                if !ctx.continue_exit_timers(&mut reds, &mut state.timer_yield_state) {
+                if !process.continue_exit_timers(esdp, &mut reds, &mut state.timer_yield_state) {
                     bump_fcalls(
                         &mut (*c_p).heap.abi.fcalls,
                         (initial - reds).clamp(i32::MIN as isize, i32::MAX as isize) as i32,
@@ -1501,8 +1498,8 @@ unsafe fn continue_exit(
                 let done = Process::exit_ets(
                     runtime,
                     &(*c_p).psd,
-                    ctx.process(),
-                    ctx.esdp(),
+                    process,
+                    esdp,
                     &mut reds,
                     &mut state.free_table,
                 );
@@ -1526,20 +1523,20 @@ unsafe fn continue_exit(
         }
         if state.phase == ExitPhase::CleanSysTasks {
             // ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS may reply to the literal collector.
-            if state.block_rla_ref == 0 && (!state.reason.is_immed() || ctx.dirty_running()) {
+            if state.block_rla_ref == 0 && (!state.reason.is_immed() || process.dirty_running()) {
                 let sched_ix = arinsal_sched::erts_get_scheduler_id() - 1;
                 state.block_rla_ref = runtime.persistent_terms.block_release(sched_ix);
             }
             erts_set_gc_state_enable(c_p);
-            if !exit_cleanup_sys_tasks(c_p, ctx.esdp()) {
+            if !exit_cleanup_sys_tasks(c_p, esdp) {
                 return false;
             }
-            exit_free(c_p, ctx, state);
+            exit_free(c_p, esdp, state);
             state.phase = ExitPhase::CleanSysTasksAfter;
         }
         // erl_process.c:14480 (ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS_AFTER).
         if state.phase == ExitPhase::CleanSysTasksAfter {
-            if !exit_cleanup_sys_tasks(c_p, ctx.esdp()) {
+            if !exit_cleanup_sys_tasks(c_p, esdp) {
                 return false;
             }
             if let Some(dep) = state.dep.take() {
@@ -1549,7 +1546,8 @@ unsafe fn continue_exit(
                 } else {
                     state.reason
                 };
-                let _ = crate::dist::erts_do_net_exits(&mut *c_p, runtime, &dep, ctx.pid(), reason);
+                let _ =
+                    crate::dist::erts_do_net_exits(&mut *c_p, runtime, &dep, process.pid(), reason);
             }
             (*c_p).heap.set_gc_enabled(false);
             if (*c_p)
@@ -1558,7 +1556,7 @@ unsafe fn continue_exit(
             {
                 state.dist_state = (*c_p).saved_arg_reg(0);
             }
-            fetch_exit_signals(c_p, ctx.process());
+            fetch_exit_signals(c_p, process);
             state.phase = ExitPhase::Links;
             if (*c_p).heap.abi.fcalls <= 0 {
                 return false;
@@ -1573,7 +1571,7 @@ unsafe fn continue_exit(
         ) {
             let mut reds = (*c_p).heap.abi.fcalls.max(0);
             let initial = reds;
-            let done = Process::exit_links_and_monitors(c_p, runtime, ctx, state, &mut reds);
+            let done = Process::exit_links_and_monitors(c_p, runtime, esdp, state, &mut reds);
             bump_fcalls(&mut (*c_p).heap.abi.fcalls, initial - reds);
             if !done {
                 return false;
@@ -1584,7 +1582,7 @@ unsafe fn continue_exit(
         if state.phase == ExitPhase::HandleProcSig {
             let mut reds = (*c_p).heap.abi.fcalls.max(0);
             if !crate::process::sig_queue::raw::erts_proc_sig_handle_exit(
-                c_p, ctx, &mut reds, state,
+                c_p, esdp, &mut reds, state,
             ) {
                 return false;
             }
@@ -1596,7 +1594,7 @@ unsafe fn continue_exit(
         if matches!(
             state.phase,
             ExitPhase::DistSend | ExitPhase::DistLinks | ExitPhase::DistMonitors
-        ) && !(*c_p).exit_dist_phases(ctx, state)
+        ) && !(*c_p).exit_dist_phases(state)
         {
             return false;
         }
@@ -1605,9 +1603,12 @@ unsafe fn continue_exit(
             && matches!(
                 crate::dist::pend_spawn_exit(
                     runtime,
-                    ctx.pid(),
+                    process.pid(),
                     state.reason,
-                    Some(&mut || ctx.erts_suspend()),
+                    Some(&mut || {
+                        process.erts_suspend();
+                        arinsal_sched::SuspendedProcess::retain(process, esdp)
+                    }),
                     &mut state.pend_spawn_monitors,
                 ),
                 crate::dist::PendSpawnExit::Wait
@@ -1620,20 +1621,19 @@ unsafe fn continue_exit(
 }
 
 // Port of erts/emulator/beam/erl_process.c:14747-14793 (ERTS_CONTINUE_EXIT_DONE), OTP-29.1.1.
-unsafe fn exit_done(c_p: *mut Process, ctx: &mut arinsal_sched::RunCtx<'_, Process>) {
+unsafe fn exit_done(c_p: *mut Process, esdp: &crate::process::ErtsSchedulerData) {
     use arinsal_term::pflags::F_DELAYED_DEL_PROC;
 
     // SAFETY: MAIN covers flags, the tracee and deletion of process-owned resources.
     unsafe {
-        ctx.erts_proc_exit_free(&mut (*c_p).heap.abi.flags);
-        let probe = signal_probe(c_p);
-        let tracee = probe.process::<Process>();
+        let tracee = bif_process_fields(c_p.cast());
+        tracee.erts_proc_exit_free(esdp, &mut (*c_p).heap.abi.flags);
         if crate::trace::is_traced_word(tracee.erts_trace_flags(), crate::trace::EXITING) {
             crate::trace::trace_sched(tracee, crate::trace::EXITING, "out_exited");
         }
-        tracee.flush_trace_messages(ctx.esdp());
-        if ctx.erts_trace_flags() != 0 {
-            crate::trace::clear(ctx);
+        tracee.flush_trace_messages(esdp);
+        if tracee.erts_trace_flags() != 0 {
+            crate::trace::clear(tracee);
         }
         if (*c_p).heap.abi.flags & F_DELAYED_DEL_PROC == 0 {
             delete_process(c_p);

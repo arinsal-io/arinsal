@@ -177,7 +177,7 @@ unsafe fn sig_cont<'a>(c_p: *mut Process) -> SigCont<'a, Event<Message>> {
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:7259-7473 (erts_proc_sig_handle_exit), OTP-29.1.1.
 pub(crate) unsafe fn erts_proc_sig_handle_exit(
     c_p: *mut Process,
-    ctx: &mut RunCtx<'_, Process>,
+    esdp: &ErtsSchedulerData,
     reds: &mut i32,
     exit: &mut crate::proc_create::ExitCont,
 ) -> bool {
@@ -192,6 +192,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
             &mut (*c_p).heap.abi.sig_qs.recv_mrk_blk,
         );
         let runtime = (*c_p).runtime;
+        let process = crate::proc_create::raw::bif_process_fields(c_p.cast());
         let noproc = Term::atom(NOPROC);
         let limit = *reds * SIG_REDS_CNT_FACTOR;
         let mut cnt = 0;
@@ -210,7 +211,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                         sigtag::TYPE_CLA => crate::natives::sys::handle_cla_exiting(
                             &mut (*c_p).inbox.entries,
                             runtime,
-                            ctx.pid(),
+                            process.pid(),
                             signal,
                         ),
                         sigtag::TYPE_OFF_HEAP => {
@@ -225,6 +226,15 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                 }
                 sigtag::OP_RECV_MARK => {
                     Process::recv_marker_exit(&mut (*c_p).heap.abi.sig_qs.recv_mrk_blk, signal);
+                    continue;
+                }
+                sigtag::OP_IS_ALIVE => {
+                    crate::signals::alive_response(esdp, signal, false);
+                    continue;
+                }
+                sigtag::OP_DIST_SPAWN_REPLY => {
+                    cnt +=
+                        crate::dist::handle_dist_spawn_reply_exiting(&mut *c_p, esdp, signal, exit);
                     continue;
                 }
                 // erl_proc_sig_queue.c (erts_proc_sig_handle_exit): a GEN_EXIT signal is
@@ -246,7 +256,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     Process::erts_proc_exit_handle_link(
                         c_p,
                         runtime,
-                        ctx,
+                        esdp,
                         link,
                         noproc,
                         &mut Default::default(),
@@ -263,7 +273,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                             runtime,
                             &(*c_p).psd,
                             &mut (*c_p).heap.abi.fcalls,
-                            ctx.tracee(),
+                            process,
                             from,
                             op,
                         );
@@ -284,7 +294,8 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     // The exit callback runs with noproc as its reason (erl_proc_sig_queue.c:7351).
                     Process::erts_proc_exit_handle_monitor(
                         runtime,
-                        ctx,
+                        process,
+                        esdp,
                         half,
                         noproc,
                         &mut Default::default(),
@@ -297,7 +308,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                         Process::erts_proc_exit_handle_link(
                             c_p,
                             runtime,
-                            ctx,
+                            esdp,
                             link,
                             noproc,
                             &mut Default::default(),
@@ -306,28 +317,16 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                 }
                 Signal::DistUnlink(op) => crate::dist::reply_dist_unlink_ack(runtime, &op),
                 Signal::PortLink(port) => {
-                    crate::port::owner_exit(runtime, ctx.pid(), noproc, &[port])
+                    crate::port::owner_exit(runtime, process.pid(), noproc, &[port])
                 }
                 Signal::ProcessInfo(request) => {
-                    crate::signals::reply_request_failure(ctx.esdp(), ctx.tracee(), &request);
+                    crate::signals::reply_request_failure(esdp, process, &request);
                 }
                 Signal::GroupLeader(request) => {
-                    crate::signals::handle_group_leader(&mut *c_p, ctx, request);
+                    crate::signals::handle_group_leader(&mut *c_p, esdp, request);
                 }
                 Signal::Rpc(request) => {
                     cnt += handle_rpc(c_p, request, cnt, limit, &mut yield_);
-                }
-                Signal::IsAlive { requester, id } => {
-                    crate::signals::alive_response(ctx, requester, id, false);
-                }
-                Signal::DistSpawnReply(shared, _) => {
-                    cnt += crate::dist::handle_dist_spawn_reply_exiting(
-                        runtime,
-                        ctx.pid(),
-                        exit.reason,
-                        &shared,
-                        &mut exit.pend_spawn_monitors,
-                    );
                 }
                 Signal::Flush => {
                     let flags = (*c_p).inbox.flags_mut();
@@ -340,7 +339,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
         *reds = 1 + cnt / SIG_REDS_CNT_FACTOR;
         let done = sig_cont(c_p).finish_non_messages();
         if done {
-            ctx.set_sig_q(false);
+            process.set_sig_q(false);
         }
         done
     }
@@ -559,12 +558,9 @@ pub(crate) unsafe fn handle_cont_signals(
                     }
                     let event = sig_cont(c_p).remove_nm_sig(signal, None).into_value();
                     // The dispatch at erl_proc_sig_queue.c:6796 charges the base iteration.
-                    arinsal_sched::erts_get_scheduler_data(|esdp| {
-                        esdp.with_c_p(&probe, c_p, |c_p, ctx| {
-                            (*c_p).handle_signal(ctx, event.payload, next, tracing.is_some());
-                        })
-                    })
-                    .expect("process info signal handling runs on a scheduler");
+                    crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
+                        (*c_p).handle_signal(esdp, event.payload, next, tracing.is_some());
+                    });
                     0
                 }
                 sigtag::OP_UNLINK | sigtag::OP_UNLINK_ACK if sigtag::is_host(tag) => {
@@ -726,17 +722,23 @@ pub(crate) unsafe fn handle_cont_signals(
                     *inbox.flags_mut() |= crate::receive::FS_FLUSHED_SIGS;
                     break;
                 }
+                sigtag::OP_IS_ALIVE => {
+                    let node = sig_cont(c_p).remove_nm_sig(signal, None);
+                    crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
+                        crate::signals::alive_response(esdp, node, true);
+                    });
+                    0
+                }
                 sigtag::OP_ALTACT_MSG => (*c_p).handle_altact_msg(signal, next, tracing.is_some()),
+                sigtag::OP_DIST_SPAWN_REPLY => {
+                    (*c_p).handle_dist_spawn_reply(signal, tracing.is_some()) - 1
+                }
                 sigtag::OP_MONITOR_DOWN if sigtag::ty(tag) == sigtag::TYPE_GEN_EXIT => {
                     (*c_p).convert_prepared_down_message(next, signal, tracing.is_some())
                 }
                 sigtag::OP_EXIT | sigtag::OP_EXIT_LINKED if sigtag::is_gen_exit(tag) => {
-                    let (cost, exited) = arinsal_sched::erts_get_scheduler_data(|esdp| {
-                        esdp.with_c_p(&probe, c_p, |c_p, ctx| {
-                            (*c_p).handle_exit_signal(ctx, next, signal, tag, tracing.is_some())
-                        })
-                    })
-                    .expect("exit signal handling runs on a scheduler");
+                    let (cost, exited) =
+                        (*c_p).handle_exit_signal(next, signal, tag, tracing.is_some());
                     if exited {
                         cnt += cost + 1;
                         break;
@@ -859,12 +861,9 @@ pub(crate) unsafe fn handle_cont_signals(
                     let event = sig_cont(c_p).remove_nm_sig(signal, None).into_value();
                     match event.payload {
                         Signal::Rpc(rpc) => handle_rpc(c_p, rpc, cnt, limit, &mut yield_),
-                        payload => arinsal_sched::erts_get_scheduler_data(|esdp| {
-                            esdp.with_c_p(&probe, c_p, |c_p, ctx| {
-                                (*c_p).handle_signal(ctx, payload, next, tracing.is_some())
-                            })
-                        })
-                        .expect("signal handling runs on a scheduler"),
+                        payload => crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
+                            (*c_p).handle_signal(esdp, payload, next, tracing.is_some())
+                        }),
                     }
                 }
             };

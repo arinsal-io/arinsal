@@ -25,7 +25,7 @@ unsafe extern "C" fn noop_notify(_: *mut ()) {}
 
 /// `notify_aux_work`: set MISC and poke its SSI only on the flag transition.
 // Port of erts/emulator/beam/erl_process.c:1817-1821 and erts_thr_queue.c:enqueue, OTP-29.1.1.
-pub(super) unsafe extern "C" fn notify_misc_aux_work(arg: *mut ()) {
+pub(crate) unsafe extern "C" fn notify_misc_aux_work(arg: *mut ()) {
     // SAFETY: the queue was initialized with the scheduler's permanent SSI.
     let ssi = unsafe { &*arg.cast::<crate::ssi::ErtsSchedulerSleepInfo>() };
     let flag = crate::ssi::ERTS_SSI_AUX_WORK_MISC;
@@ -142,7 +142,15 @@ impl ErtsThrQ {
     /// Builds the pinned queue header and initializes the embedded marker.
     // Port of erts/emulator/beam/erl_thr_queue.c:erts_thr_q_initialize, OTP-29.1.1.
     pub(crate) fn new(notify: Notify, arg: *mut ()) -> Pin<Box<Self>> {
-        let mut queue = Box::pin(Self {
+        let mut queue = Box::pin(Self::unlinked(notify, arg));
+        queue.as_mut().initialize_marker();
+        queue
+    }
+
+    /// Build the queue header before placing it at its permanent address.
+    // Port of erts/emulator/beam/erl_thr_queue.c:erts_thr_q_initialize, OTP-29.1.1.
+    pub(crate) fn unlinked(notify: Notify, arg: *mut ()) -> Self {
+        Self {
             tail: TailLine(TailData {
                 marker: Element::empty(),
                 last: AtomicPtr::new(ptr::null_mut()),
@@ -180,9 +188,14 @@ impl ErtsThrQ {
                 blk: ptr::null_mut(),
             },
             _pin: PhantomPinned,
-        });
+        }
+    }
+
+    /// Link the embedded marker once the queue header can no longer move.
+    // Port of erts/emulator/beam/erl_thr_queue.c:erts_thr_q_initialize, OTP-29.1.1.
+    pub(crate) fn initialize_marker(self: Pin<&mut Self>) {
         // SAFETY: `queue` is pinned, so its embedded marker address remains stable for its life.
-        let queue_mut = unsafe { queue.as_mut().get_unchecked_mut() };
+        let queue_mut = unsafe { self.get_unchecked_mut() };
         let marker = ptr::from_mut(&mut queue_mut.tail.0.marker);
         queue_mut.tail.0.last.store(marker, Ordering::Relaxed);
         queue_mut.head.head.store(marker, Ordering::Relaxed);
@@ -191,15 +204,19 @@ impl ErtsThrQ {
         let mut next = queue_mut.head.next.get();
         next.unref_end = marker;
         queue_mut.head.next.set(next);
-        queue
     }
 
     /// Allocates one element and publishes its owned payload.
     // Port of erts/emulator/beam/erl_thr_queue.c:erts_thr_q_enqueue, OTP-29.1.1.
     pub(crate) fn enqueue<T>(&self, item: Box<T>) {
+        self.enqueue_data(Box::into_raw(item).cast());
+    }
+
+    /// Publish an opaque data pointer in a queue element.
+    // Port of erts/emulator/beam/erl_thr_queue.c:erts_thr_q_enqueue, OTP-29.1.1.
+    pub(crate) fn enqueue_data(&self, data: *mut ()) {
         debug_assert_eq!(self.q.finalizing.get(), 0);
         let element = allocate_element(self.tail.0.live);
-        let data = Box::into_raw(item).cast::<()>();
         // SAFETY: this producer owns a fresh, unpublished node until the link CAS publishes it.
         unsafe { (*element).data.get().write(data) };
         if enqueue(self, element) {
@@ -210,9 +227,15 @@ impl ErtsThrQ {
     /// Removes one payload and performs the bounded automatic cleanup pass.
     // Port of erts/emulator/beam/erl_thr_queue.c:erts_thr_q_dequeue, OTP-29.1.1.
     pub(crate) fn dequeue<T>(&self) -> Option<T> {
-        let data = dequeue(self)?;
+        let data = self.dequeue_data()?;
         // SAFETY: each non-marker element contains one published `Box<T>` and has one consumer.
         Some(*unsafe { Box::from_raw(data.cast::<T>()) })
+    }
+
+    /// Remove one opaque data pointer, leaving ownership to the queue's caller.
+    // Port of erts/emulator/beam/erl_thr_queue.c:erts_thr_q_dequeue, OTP-29.1.1.
+    pub(crate) fn dequeue_data(&self) -> Option<*mut ()> {
+        dequeue(self)
     }
 
     /// Runs the scheduler's bounded element cleanup pass.

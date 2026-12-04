@@ -372,8 +372,10 @@ fn queued_event_stays_compact() {
     // A message has no value: it is words 1-3 of its node. A signal keeps its data in its
     // own specific structure, so the message type is an uninhabited marker.
     assert_eq!(std::mem::size_of::<Message>(), 0);
-    assert_eq!(std::mem::size_of::<arinsal_sched::Signal<Message>>(), 32);
-    assert_eq!(std::mem::size_of::<Event>(), 32);
+    // erl_proc_sig_queue.c (erts_proc_sig_send_dist_spawn_reply) stores the distributed
+    // spawn reply in the ErtsMessage trailer. The remaining typed events fit in three words.
+    assert_eq!(std::mem::size_of::<arinsal_sched::Signal<Message>>(), 24);
+    assert_eq!(std::mem::size_of::<Event>(), 24);
     assert_eq!(std::mem::size_of::<Header>(), 24);
     // erl_message.h: a message without a fragment is an `ErtsMessageRef` (`MSG_REF` block,
     // `message_ref_alloc`), 40 bytes, with no signal value; `sizeof(ErtsMessage)` adds the

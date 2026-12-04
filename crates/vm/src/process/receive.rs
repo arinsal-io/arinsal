@@ -200,13 +200,10 @@ impl Process {
         let pid = self.self_pid().expect("a running process has a pid");
         match flags & node_flag::TYPE_MASK {
             node_type::MONITOR_PROC => {
-                let c_p = self.signal_probe().expect("alias receiver holds MAIN");
-                arinsal_sched::erts_get_scheduler_data(|esdp| {
-                    crate::signals::erts_proc_sig_send_demonitor(
-                        esdp,
-                        c_p.process::<Process>(),
-                        origin,
-                    );
+                let c_p =
+                    crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(self).cast());
+                arinsal_sched::erts_proc_sched_data_ref(self, |esdp| {
+                    crate::signals::erts_proc_sig_send_demonitor(esdp, c_p, origin);
                 })
                 .expect("demonitor signal handling runs on a scheduler");
             }

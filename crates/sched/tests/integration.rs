@@ -27,34 +27,36 @@ impl Task for Collector {
         _: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |c_p, ctx| {
-            let this = c_p.task();
-            while let Some(node) = ctx.receive() {
-                let from = node.from();
-                if node.is_message() {
-                    let message = node.message_words();
-                    let n = message.term.as_small().expect("a small message") as u32;
-                    let entry = (
-                        ctx.pid(),
-                        Pid::from_term(from).expect("a pid sender"),
-                        n,
-                        false,
-                    );
-                    this.output.lock().unwrap().push(entry);
-                    continue;
-                }
-                let entry = match node.into_value().payload {
-                    Signal::Unlink { from, id } => {
-                        (ctx.pid(), Pid::from_term(from).unwrap(), id as u32, true)
-                    }
-                    _ => panic!("unexpected signal"),
-                };
+        let process = c_p.process();
+        let this = c_p.task();
+        while let Some(node) = process.receive(esdp) {
+            let from = node.from();
+            if node.is_message() {
+                let message = node.message_words();
+                let n = message.term.as_small().expect("a small message") as u32;
+                let entry = (
+                    process.pid(),
+                    Pid::from_term(from).expect("a pid sender"),
+                    n,
+                    false,
+                );
                 this.output.lock().unwrap().push(entry);
+                continue;
             }
-            {
-                let _ = ctx.clear_active_unless_queued();
-            }
-        })
+            let entry = match node.into_value().payload {
+                Signal::Unlink { from, id } => (
+                    process.pid(),
+                    Pid::from_term(from).unwrap(),
+                    id as u32,
+                    true,
+                ),
+                _ => panic!("unexpected signal"),
+            };
+            this.output.lock().unwrap().push(entry);
+        }
+        {
+            let _ = process.clear_active_unless_queued();
+        }
     }
 }
 
@@ -157,15 +159,14 @@ impl Task for CountTask {
         _: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |c_p, ctx| {
-            let this = c_p.task();
-            while ctx.receive().is_some() {
-                this.0.fetch_add(1, Ordering::Relaxed);
-            }
-            {
-                let _ = ctx.clear_active_unless_queued();
-            }
-        })
+        let process = c_p.process();
+        let this = c_p.task();
+        while process.receive(esdp).is_some() {
+            this.0.fetch_add(1, Ordering::Relaxed);
+        }
+        {
+            let _ = process.clear_active_unless_queued();
+        }
     }
 }
 
@@ -233,19 +234,18 @@ impl Task for SchedulingProbe {
         _budget: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |c_p, ctx| {
-            let this = c_p.task();
-            let active = this.active.fetch_add(1, Ordering::AcqRel) + 1;
-            this.peak.fetch_max(active, Ordering::AcqRel);
-            while !this.release.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
-            this.active.fetch_sub(1, Ordering::AcqRel);
-            this.complete.fetch_add(1, Ordering::Release);
-            {
-                ctx.erts_proc_exit_free(&mut 0);
-            }
-        })
+        let process = c_p.process();
+        let this = c_p.task();
+        let active = this.active.fetch_add(1, Ordering::AcqRel) + 1;
+        this.peak.fetch_max(active, Ordering::AcqRel);
+        while !this.release.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        this.active.fetch_sub(1, Ordering::AcqRel);
+        this.complete.fetch_add(1, Ordering::Release);
+        {
+            process.erts_proc_exit_free(esdp, &mut 0);
+        }
     }
 }
 
@@ -267,15 +267,14 @@ impl Task for PriorityCounter {
         _budget: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |c_p, ctx| {
-            let this = c_p.task();
-            if this.stop.load(Ordering::Acquire) {
-                return {
-                    ctx.erts_proc_exit_free(&mut 0);
-                };
-            }
-            this.count.fetch_add(1, Ordering::Relaxed);
-        })
+        let process = c_p.process();
+        let this = c_p.task();
+        if this.stop.load(Ordering::Acquire) {
+            return {
+                process.erts_proc_exit_free(esdp, &mut 0);
+            };
+        }
+        this.count.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -393,15 +392,14 @@ fn hot_mailbox_repeated_waits_do_not_lose_wakes() {
             _: u32,
             _calls: &mut u32,
         ) {
-            esdp.with_ctx(c_p, |c_p, ctx| {
-                let this = c_p.task();
-                if ctx.receive().is_some() {
-                    this.0.fetch_add(1, Ordering::Relaxed);
-                }
-                {
-                    let _ = ctx.clear_active_unless_queued();
-                }
-            })
+            let process = c_p.process();
+            let this = c_p.task();
+            if process.receive(esdp).is_some() {
+                this.0.fetch_add(1, Ordering::Relaxed);
+            }
+            {
+                let _ = process.clear_active_unless_queued();
+            }
         }
     }
     let count = Arc::new(AtomicUsize::new(0));
@@ -457,11 +455,14 @@ fn worker_blocks_preserve_sender_message_signal_order() {
             _: u32,
             _calls: &mut u32,
         ) {
-            esdp.with_ctx(c_p, |c_p, ctx| match &mut c_p.task().kind {
+            let process = c_p.process();
+            match &mut c_p.task().kind {
                 WorkKind::Producer(to) => {
                     for sequence in 0..1_000 {
                         if sequence % 2 == 0 {
-                            ctx.send(
+                            arinsal_sched::erts_send_message(
+                                esdp,
+                                process.pid(),
                                 *to,
                                 arinsal_sched::erts_alloc_message_term(
                                     arinsal_term::Term::make_small(sequence as i64),
@@ -469,10 +470,12 @@ fn worker_blocks_preserve_sender_message_signal_order() {
                             )
                             .unwrap();
                         } else {
-                            ctx.signal(
+                            arinsal_sched::erts_proc_sig_send_signal(
+                                esdp,
+                                process,
                                 *to,
                                 Signal::Unlink {
-                                    from: ctx.pid().into(),
+                                    from: process.pid().into(),
                                     id: sequence as u64,
                                 },
                             )
@@ -480,11 +483,11 @@ fn worker_blocks_preserve_sender_message_signal_order() {
                         }
                     }
                     {
-                        ctx.erts_proc_exit_free(&mut 0);
+                        process.erts_proc_exit_free(esdp, &mut 0);
                     }
                 }
                 WorkKind::Sink(output) => {
-                    while let Some(node) = ctx.receive() {
+                    while let Some(node) = process.receive(esdp) {
                         let sender = node.from();
                         if node.is_message() {
                             let message = node.message_words();
@@ -502,10 +505,10 @@ fn worker_blocks_preserve_sender_message_signal_order() {
                         output.lock().unwrap().push((from, sequence));
                     }
                     {
-                        let _ = ctx.clear_active_unless_queued();
+                        let _ = process.clear_active_unless_queued();
                     }
                 }
-            })
+            }
         }
     }
     let output = Arc::new(Mutex::new(Vec::new()));
@@ -570,12 +573,15 @@ fn ping_pong_gives_external_work_a_turn() {
             _: u32,
             _calls: &mut u32,
         ) {
-            esdp.with_ctx(c_p, |c_p, ctx| match &mut c_p.task().kind {
+            let process = c_p.process();
+            match &mut c_p.task().kind {
                 WorkKind::Ping(to, count) => {
-                    if ctx.receive().is_some() {
+                    if process.receive(esdp).is_some() {
                         let value = count.fetch_add(1, Ordering::Relaxed) + 1;
                         if value < LIMIT {
-                            ctx.send(
+                            arinsal_sched::erts_send_message(
+                                esdp,
+                                process.pid(),
                                 *to,
                                 arinsal_sched::erts_alloc_message_term(arinsal_term::Term::NIL),
                             )
@@ -583,16 +589,16 @@ fn ping_pong_gives_external_work_a_turn() {
                         }
                     }
                     {
-                        let _ = ctx.clear_active_unless_queued();
+                        let _ = process.clear_active_unless_queued();
                     }
                 }
                 WorkKind::Observe(count, observed) => {
                     observed.store(count.load(Ordering::Relaxed), Ordering::Release);
                     {
-                        ctx.erts_proc_exit_free(&mut 0);
+                        process.erts_proc_exit_free(esdp, &mut 0);
                     }
                 }
-            })
+            }
         }
     }
     let count = Arc::new(AtomicUsize::new(0));
@@ -665,9 +671,7 @@ fn pid_generation() {
             _: u32,
             _calls: &mut u32,
         ) {
-            esdp.with_ctx(c_p, |_c_p, ctx| {
-                ctx.erts_proc_exit_free(&mut 0);
-            })
+            c_p.process().erts_proc_exit_free(esdp, &mut 0);
         }
     }
     let sched = start_scheduler(Config {
@@ -772,24 +776,23 @@ impl Task for ProgressRacer {
         _: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |c_p, ctx| {
-            let this = c_p.task();
-            if !this.bound {
-                this.bound = true;
-                ctx.bind_scheduler(if this.blocker { 1 } else { 2 });
-                return;
+        let process = c_p.process();
+        let this = c_p.task();
+        if !this.bound {
+            this.bound = true;
+            process.bind_scheduler(esdp, if this.blocker { 1 } else { 2 });
+            return;
+        }
+        for _ in 0..50 {
+            if this.blocker {
+                arinsal_sched::erts_thr_progress_block_for(esdp, Duration::ZERO);
+            } else {
+                let _ = esdp.scheduler_stats(0);
             }
-            for _ in 0..50 {
-                if this.blocker {
-                    ctx.block_thread_progress(Duration::ZERO);
-                } else {
-                    let _ = ctx.esdp().scheduler_stats(0);
-                }
-            }
-            if this.rounds.fetch_add(1, Ordering::AcqRel) + 1 >= 400 {
-                ctx.erts_proc_exit_free(&mut 0);
-            }
-        })
+        }
+        if this.rounds.fetch_add(1, Ordering::AcqRel) + 1 >= 400 {
+            process.erts_proc_exit_free(esdp, &mut 0);
+        }
     }
 }
 
@@ -860,36 +863,36 @@ impl Task for LaterWaiter {
         _: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |c_p, ctx| {
-            let this = c_p.task();
-            if !this.bound {
-                this.bound = true;
-                ctx.bind_scheduler(if this.spinner { 1 } else { 2 });
-                return;
+        let process = c_p.process();
+        let this = c_p.task();
+        if !this.bound {
+            this.bound = true;
+            process.bind_scheduler(esdp, if this.spinner { 1 } else { 2 });
+            return;
+        }
+        if this.spinner {
+            this.spinning.store(true, Ordering::Release);
+            while !this.release.load(Ordering::Acquire) {
+                std::thread::yield_now();
             }
-            if this.spinner {
-                this.spinning.store(true, Ordering::Release);
-                while !this.release.load(Ordering::Acquire) {
-                    std::thread::yield_now();
-                }
-                return {
-                    ctx.erts_proc_exit_free(&mut 0);
-                };
-            }
-            if !this.spinning.load(Ordering::Acquire) {
-                return;
-            }
-            let fired = Arc::into_raw(Arc::clone(&this.fired)) as *mut ();
-            ctx.erts_schedule_thr_prgr_later_op(
-                later_waiter_fired,
-                fired,
-                this.later_op.as_list_node(),
-            );
-            this.scheduled.store(true, Ordering::Release);
-            {
-                ctx.erts_proc_exit_free(&mut 0);
-            }
-        })
+            return {
+                process.erts_proc_exit_free(esdp, &mut 0);
+            };
+        }
+        if !this.spinning.load(Ordering::Acquire) {
+            return;
+        }
+        let fired = Arc::into_raw(Arc::clone(&this.fired)) as *mut ();
+        arinsal_sched::erts_schedule_thr_prgr_later_op(
+            esdp,
+            later_waiter_fired,
+            fired,
+            this.later_op.as_list_node(),
+        );
+        this.scheduled.store(true, Ordering::Release);
+        {
+            process.erts_proc_exit_free(esdp, &mut 0);
+        }
     }
 }
 
@@ -991,22 +994,22 @@ impl Task for NestedCleanup {
         _: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |c_p, ctx| {
-            let this = c_p.task();
-            if !this.scheduled {
-                this.scheduled = true;
-                ctx.erts_schedule_thr_prgr_later_op(
-                    if this.trigger {
-                        nested_cleanup_trigger
-                    } else {
-                        nested_cleanup_parent
-                    },
-                    std::ptr::from_mut(this).cast(),
-                    this.parent.as_list_node(),
-                );
-            }
-            let _ = ctx.clear_active_unless_queued();
-        })
+        let process = c_p.process();
+        let this = c_p.task();
+        if !this.scheduled {
+            this.scheduled = true;
+            arinsal_sched::erts_schedule_thr_prgr_later_op(
+                esdp,
+                if this.trigger {
+                    nested_cleanup_trigger
+                } else {
+                    nested_cleanup_parent
+                },
+                std::ptr::from_mut(this).cast(),
+                this.parent.as_list_node(),
+            );
+        }
+        let _ = process.clear_active_unless_queued();
     }
 }
 
@@ -1121,23 +1124,22 @@ fn wait_timer_keeps_its_position_across_reentry() {
             _: u32,
             _calls: &mut u32,
         ) {
-            esdp.with_ctx(c_p, |c_p, ctx| {
-                let this = c_p.task();
-                while ctx.receive().is_some() {}
-                let pos = *this
-                    .pos
-                    .get_or_insert_with(|| arinsal_sched::receive_timeout_pos(200));
-                if arinsal_sched::monotonic_now_ms() >= pos.pos {
-                    *this.fired.lock().unwrap() = Some(Instant::now());
-                    return {
-                        ctx.erts_proc_exit_free(&mut 0);
-                    };
-                }
-                {
-                    ctx.erts_set_proc_timer_term(pos);
-                    let _ = ctx.clear_active_unless_queued();
-                }
-            })
+            let process = c_p.process();
+            let this = c_p.task();
+            while process.receive(esdp).is_some() {}
+            let pos = *this
+                .pos
+                .get_or_insert_with(|| arinsal_sched::receive_timeout_pos(200));
+            if arinsal_sched::monotonic_now_ms() >= pos.pos {
+                *this.fired.lock().unwrap() = Some(Instant::now());
+                return {
+                    process.erts_proc_exit_free(esdp, &mut 0);
+                };
+            }
+            {
+                process.erts_set_proc_timer_term(esdp, pos);
+                let _ = process.clear_active_unless_queued();
+            }
         }
     }
     let sched = start_scheduler(Config {

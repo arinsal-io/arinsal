@@ -3,7 +3,7 @@
 use arinsal_difftest::{CallOptions, CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 
-const PROBE: &str = r#"
+const PROBE_TEMPLATE: &str = r#"
 -module(purge_release_probe).
 -export([measure/2, measure_workers/2, yield_workers/2, measure_prepared/2]).
 
@@ -177,6 +177,15 @@ find_literal_collector([Pid | Pids]) ->
     end.
 "#;
 
+/// The probe with its hang limits stretched by the machine's emulation factor: they bound a
+/// stuck worker, not a measured time.
+fn probe() -> String {
+    let scale = arinsal_difftest::timeout_scale();
+    PROBE_TEMPLATE
+        .replace("after 5000 ->", &format!("after {} ->", 5000 * scale))
+        .replace("after 30000 ->", &format!("after {} ->", 30000 * scale))
+}
+
 fn integer(term: &OwnedTerm) -> i64 {
     match term {
         OwnedTerm::Int(value) => *value,
@@ -224,7 +233,7 @@ fn discarded_prepared_loading_releases_literal_binaries() {
         )
         .expect("compile prepared literal module");
     let probe = reference
-        .compile_named("purge_release_probe", PROBE, &[])
+        .compile_named("purge_release_probe", &probe(), &[])
         .expect("compile prepared literal probe");
     reference.load("purge_release_probe", &probe).unwrap();
     let expected = reference.call(
@@ -275,7 +284,7 @@ fn one_thousand_large_literal_purges_match_erts_memory_growth() {
         )
         .expect("compile large literal module");
     let probe = reference
-        .compile_named("purge_release_probe", PROBE, &[])
+        .compile_named("purge_release_probe", &probe(), &[])
         .expect("compile purge probe");
     reference.load("purge_release_probe", &probe).unwrap();
 
@@ -355,7 +364,7 @@ fn literal_binaries_held_by_processes_are_released_after_purge() {
         OwnedTerm::Binary(ref binary) => binary.clone(),
         other => panic!("expected compiled BEAM binary, got {other:?}"),
     };
-    let probe_source = PROBE.replace("purge_release_target", "literals");
+    let probe_source = probe().replace("purge_release_target", "literals");
     let probe = reference
         .compile_named("purge_release_probe", &probe_source, &[])
         .expect("compile purge probe");
@@ -418,7 +427,7 @@ fn literal_yield_branch_matches_erts_purge_results_and_messages() {
         OwnedTerm::Binary(ref binary) => binary.clone(),
         other => panic!("expected compiled BEAM binary, got {other:?}"),
     };
-    let probe_source = PROBE.replace("purge_release_target", "literals");
+    let probe_source = probe().replace("purge_release_target", "literals");
     let probe = reference
         .compile_named("purge_release_probe", &probe_source, &[])
         .expect("compile purge probe");

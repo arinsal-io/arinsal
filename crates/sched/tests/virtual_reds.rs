@@ -28,15 +28,14 @@ impl Task for Slice {
         _: u32,
         calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |c_p, ctx| {
-            let this = c_p.task();
-            *calls = this.consumed;
-            esdp.add_virtual_reds(this.virtual_reds);
-            let _ = this.done.send(());
-            {
-                ctx.erts_proc_exit_free(&mut 0);
-            }
-        })
+        let process = c_p.process();
+        let this = c_p.task();
+        *calls = this.consumed;
+        esdp.add_virtual_reds(this.virtual_reds);
+        let _ = this.done.send(());
+        {
+            process.erts_proc_exit_free(esdp, &mut 0);
+        }
     }
 }
 

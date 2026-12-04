@@ -979,6 +979,42 @@ fn dist_mixed_spawn_request_message_and_down_order_match_otp() {
     );
 }
 
+/// A boxed reply tag survives GC while the prepared reply waits in the message queue.
+#[test]
+fn dist_mixed_boxed_spawn_reply_tag_survives_gc_match_otp() {
+    let _serial = serial_test();
+    let expression = r#"
+        Parent = self(),
+        [begin
+            process_flag(message_queue_data, Mode),
+            Tag = {reply_tag, [Mode, make_ref()], binary:copy(<<42>>, 256)},
+            Ref = spawn_request(N, erlang, apply, [fun() ->
+                Parent ! {child_ready, self()},
+                receive stop -> exit(finished) end
+            end, []], [monitor, {reply_tag, Tag}]),
+            Child = receive {child_ready, Pid} -> Pid
+                    after 10000 -> exit(no_child) end,
+            true = erlang:garbage_collect(),
+            receive {Tag, Ref, ok, Child} -> ok
+            after 10000 -> exit(no_tagged_spawn_reply) end,
+            Child ! stop,
+            receive {'DOWN', Ref, process, Child, finished} -> ok
+            after 10000 -> exit(no_child_down) end,
+            ErrorTag = {error_tag, Tag},
+            ErrorRef = spawn_request(N, erlang, node, [],
+                [{reply_tag, ErrorTag}, invalid_spawn_option]),
+            receive {ErrorTag, ErrorRef, error, badopt} -> ok
+            after 10000 -> exit(no_tagged_spawn_error) end
+        end || Mode <- [on_heap, off_heap]],
+        io:format("BOXED_SPAWN_REPLY ok~nDIST_MIXED_OK~n")
+    "#;
+    let expected = emon_run(false, false, expression, "BOXED_SPAWN_REPLY");
+    assert_eq!(
+        emon_run(true, false, expression, "BOXED_SPAWN_REPLY"),
+        expected
+    );
+}
+
 /// A valid distribution message to an exited PID does not end its connection.
 #[test]
 fn dist_mixed_send_to_dead_external_pid_keeps_connection_match_otp() {

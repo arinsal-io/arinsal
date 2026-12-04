@@ -37,8 +37,17 @@ impl<T: Task> ProcRef<T> {
         }
     }
 
+    /// Free a process whose table entry was never published: it has no `refc` yet, its only
+    /// holder is the creator.
+    // Port of erts/emulator/beam/erl_process.c (alloc_process: `erts_free(ERTS_ALC_T_PROC, p)`
+    // when erts_ptab_new_element fails), OTP-29.1.1.
+    pub(crate) fn free_unpublished(self) {
+        let mut this = ManuallyDrop::new(self);
+        raw::erts_free_proc(&mut this);
+    }
+
     fn dec_refc(&self) -> bool {
-        if self.refc.fetch_sub(1, Ordering::Release) != 1 {
+        if self.refc().fetch_sub(1, Ordering::Release) != 1 {
             return false;
         }
         fence(Ordering::Acquire);
@@ -146,7 +155,7 @@ impl<T: Task> ProcPtr<T> {
 impl<T: Task> Clone for ProcRef<T> {
     /// Port of erts/emulator/beam/erl_process_lock.h (erts_proc_inc_refc), OTP-29.1.1.
     fn clone(&self) -> Self {
-        self.refc.fetch_add(1, Ordering::Relaxed);
+        self.refc().fetch_add(1, Ordering::Relaxed);
         Self {
             process: self.process,
         }
@@ -315,11 +324,6 @@ impl<'a, T: Task> CP<'a, T> {
     // Port of erts/emulator/beam/erl_process.h (ErtsSchedulerData_.current_process), OTP-29.1.1.
     #[inline(always)]
     pub fn process(&self) -> &'a Process<T> {
-        self.p
-    }
-
-    #[inline(always)]
-    pub(crate) fn process_ref(&self) -> &'a ProcRef<T> {
         self.p
     }
 

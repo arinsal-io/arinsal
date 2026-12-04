@@ -1704,13 +1704,25 @@ pub struct NativeAbi {
     /// copy of the identifier: the process table writes it before the process is published
     /// (`erts_ptab_new_element`) and reads it here for every lookup.
     pub self_pid: u64,
-    /// `p->common.refc`.
-    pub _pad_8_16: [u8; 8],
+    /// `p->common.refc.atmc`: references to the process struct, changed by any thread. Set to
+    /// 1 when the process is entered into the process table.
+    // Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon.refc), OTP-29.1.1.
+    pub refc: std::sync::atomic::AtomicUsize,
     /// `p->common.timer`: the receive timer, NONE or TIMEDOUT.
     // Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon.timer), OTP-29.1.1.
     pub timer: AtomicU64,
-    /// `p->common.u` and `p->common.tracee`.
-    pub _pad_24_80: [u8; 56],
+    /// `p->common.u.alive.started_interval`: the process table interval at creation, written
+    /// before the process is published and never again.
+    // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_new_element), OTP-29.1.1.
+    pub started_interval: u64,
+    /// `p->common.u.alive.reg`, `links`, `lt_monitors` and `monitors`.
+    pub _pad_32_64: [u8; 32],
+    /// `p->common.tracee.all_trace_flags`: the summary of the trace flags over every session,
+    /// written under the TRACE lock and read by any thread without a lock.
+    // Port of erts/emulator/beam/erl_ptab.h (ErtsTracee.all_trace_flags), OTP-29.1.1.
+    pub all_trace_flags: AtomicU32,
+    /// `p->common.tracee.first_ref`.
+    pub _pad_68_80: [u8; 12],
     /// Current young heap allocation pointer.
     pub htop: *mut u64,
     /// Erlang stack pointer, growing toward lower addresses.
@@ -1724,8 +1736,10 @@ pub struct NativeAbi {
     /// `c_p->flags`: the [`pflags`] `F_*` bits. Written only by the thread that holds the
     /// process (erts changes `p->flags` with the main lock held).
     pub flags: u32,
-    /// Padding in the native prefix. `Process.rcount` is protected by STATUS.
-    pub _pad_128_132: u32,
+    /// `p->rcount`: active suspends of the process, read and written only under
+    /// `ERTS_PROC_LOCK_STATUS`, also by other processes while this one runs.
+    // Port of erts/emulator/beam/erl_process.h (`Process.rcount`), OTP-29.1.1.
+    pub rcount: Rcount,
     /// `p->schedule_count`: visits left before the low-priority process runs.
     pub schedule_count: std::sync::atomic::AtomicU8,
     /// Current function arity.
@@ -1834,6 +1848,12 @@ pub struct NativeAbi {
     pub run_queue: std::sync::atomic::AtomicPtr<()>,
     /// `paused_bif_timers`.
     pub _pad_760_768: [u8; 8],
+    /// The prefix is shared memory, as erts' `Process *`: other threads write `refc`, `all_trace_flags`,
+    /// `state`, `xstate`, `timer`, `next`, `run_queue`, `schedule_count` and `rcount` while the
+    /// process's own thread holds MAIN and a `&mut` to the process. `!Unpin` takes the
+    /// uniqueness (`noalias`) assumption off every `&mut` that covers the prefix, which C's
+    /// `Process *` never has; it is the stable form of `UnsafePinned` (RFC 3467) on those words.
+    pub _shared: std::marker::PhantomData<std::marker::PhantomPinned>,
 }
 
 // SAFETY: the pointers address the owning `ProcessHeap`'s own blocks and immutable code; the
@@ -1843,20 +1863,41 @@ unsafe impl Send for NativeAbi {}
 // SAFETY: shared references expose only copies of the words.
 unsafe impl Sync for NativeAbi {}
 
+/// The `p->rcount` word. Its cell is private: a `&mut` to the process must not reach the
+/// count (`UnsafeCell::get_mut`) without STATUS; [`NativeAbi::rcount_ptr`] is the only access.
+#[repr(transparent)]
+#[derive(Default)]
+pub struct Rcount(UnsafeCell<u32>);
+
+impl NativeAbi {
+    /// `&p->rcount` of the prefix at `abi`; the caller reads and writes it only under the
+    /// process's STATUS lock.
+    // Port of erts/emulator/beam/erl_process.h (`Process.rcount`), OTP-29.1.1.
+    #[inline(always)]
+    pub fn rcount_ptr(abi: *const Self) -> *mut u32 {
+        abi.wrapping_byte_add(std::mem::offset_of!(Self, rcount))
+            .cast::<u32>()
+            .cast_mut()
+    }
+}
+
 impl Default for NativeAbi {
     fn default() -> Self {
         Self {
             self_pid: 0,
-            _pad_8_16: [0; 8],
+            refc: std::sync::atomic::AtomicUsize::new(0),
             timer: AtomicU64::new(0),
-            _pad_24_80: [0; 56],
+            started_interval: 0,
+            _pad_32_64: [0; 32],
+            all_trace_flags: AtomicU32::new(0),
+            _pad_68_80: [0; 12],
             htop: std::ptr::null_mut(),
             stop: std::ptr::null_mut(),
             frame_pointer: std::ptr::null_mut(),
             exc: crate::exc::ExcFields::default(),
             fcalls: 0,
             flags: 0,
-            _pad_128_132: 0,
+            rcount: Rcount::default(),
             schedule_count: std::sync::atomic::AtomicU8::new(0),
             arity: 0,
             max_arg_reg: 6,
@@ -1914,6 +1955,7 @@ impl Default for NativeAbi {
             _pad_632_752: [0; 120],
             run_queue: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             _pad_760_768: [0; 8],
+            _shared: std::marker::PhantomData,
         }
     }
 }
@@ -1924,14 +1966,27 @@ const _: () = assert!(std::mem::offset_of!(NativeAbi, min_heap_size) == 224);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, gen_gcs) == 484);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, max_gen_gcs) == 486);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, self_pid) == 0);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, refc) == 8);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, timer) == 16);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, started_interval) == 24);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, all_trace_flags) == 64);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, htop) == 80);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, stop) == 88);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, frame_pointer) == 96);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, exc) == 104);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, fcalls) == 120);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, flags) == 124);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, _pad_128_132) == 128);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, rcount) == 128);
+// `NativeAbi` stays `!Unpin`: a blanket impl and an `Unpin` impl of the same trait make the
+// method path ambiguous, so this fails to compile if the prefix ever becomes `Unpin`.
+const _: fn() = || {
+    trait AmbiguousIfUnpin<A> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfUnpin<()> for T {}
+    impl<T: ?Sized + Unpin> AmbiguousIfUnpin<u8> for T {}
+    <NativeAbi as AmbiguousIfUnpin<_>>::check();
+};
 const _: () = assert!(std::mem::offset_of!(NativeAbi, schedule_count) == 132);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, arity) == 133);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, heap) == 192);

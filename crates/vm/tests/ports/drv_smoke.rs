@@ -57,6 +57,7 @@ fn scheduled_port_replies_match_erts() {
     let dir = std::env::temp_dir().join(format!("arinsal-port-reply-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     compile_driver(&dir, "smoke_drv", &[]);
+    compile_driver(&dir, "smoke_v_drv", &["-DSMOKE_OUTPUTV"]);
     let erl = RefErl::start_with_erl_args(&["+n", "a"]).expect("erl reference node");
     let source = std::fs::read_to_string(fixtures().join("drv_smoke.erl")).unwrap();
     let beam = erl.compile_named("drv_smoke", &source, &[]).unwrap();

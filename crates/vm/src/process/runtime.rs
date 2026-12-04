@@ -14,9 +14,6 @@ pub(crate) struct Runtime {
     pub(crate) purger_later_op: arinsal_sched::ErtsThrPrgrLaterOp,
     /// `later_literal_area_switch` (`beam_bif_load.c`), the `rla_resume` thread-progress op.
     pub(crate) literal_area_switch_later_op: arinsal_sched::ErtsThrPrgrLaterOp,
-    /// `erts_init_process_id` (erl_init.c): the first process, sender of the `kill` that
-    /// takes down a process distribution controller (dist.c kill_dist_ctrl_proc).
-    pub(crate) init_process_id: OnceLock<Pid>,
     // Set once when the scheduler starts; read without a lock like erts' scheduler data.
     /// Held for the VM lifetime (erts reads its scheduler data through globals / `esdp`, with no
     /// per-process runtime refcount).
@@ -187,9 +184,10 @@ impl Runtime {
         } else {
             let pos = arinsal_sched::receive_timeout_pos(left);
             process.heap.abi.flags |= F_INSLPQUEUE;
-            arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-                let probe = *process.signal_probe().expect("a live suspended process");
-                esdp.with_c_p(&probe, process, |_, ctx| ctx.erts_set_proc_timer_term(pos))
+            let c_p =
+                crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(process).cast());
+            arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
+                c_p.erts_set_proc_timer_term(esdp, pos)
             })
             .expect("a suspended process resumes on a scheduler thread");
         }

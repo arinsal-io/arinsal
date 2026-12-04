@@ -16,7 +16,7 @@ use crate::drv::io::{
     driver_list_write, driver_name_atom,
 };
 use arinsal_etf::OwnedTerm as O;
-use arinsal_sched::{Pid, RunCtx, Scheduler};
+use arinsal_sched::{Pid, Scheduler};
 use arinsal_term::{
     HeapReservation, Term, TermBuilder, from_owned, global_atoms, pflags, to_owned,
 };
@@ -441,7 +441,6 @@ fn kill_ports(runtime: &crate::process::Runtime, handle: &Arc<DeHandle>) {
 /// Port of erl_bif_ddll.c:178 (erl_ddll_try_load_3).
 pub(crate) fn try_load(
     process: &mut Process,
-    ctx: &RunCtx<'_, crate::Process>,
     [path, name, options]: [Term; 3],
 ) -> Result<Term, VmError> {
     let options = to_owned(options).map_err(|_| badarg())?;
@@ -494,8 +493,9 @@ pub(crate) fn try_load(
     path.extend_from_slice(&name);
     let runtime = process.runtime;
     let scheduler = runtime.scheduler()?;
-    let pid = ctx.pid().into();
-    ctx.erts_proc_unlock_main();
+    let c_p = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(process).cast());
+    let pid = c_p.pid().into();
+    c_p.erts_proc_unlock_main();
     let mut list = driver_list_write();
     let (handle, ok_term, kill) = match try_load_locked(
         scheduler,
@@ -510,7 +510,7 @@ pub(crate) fn try_load(
         Ok(outcome) => outcome,
         Err(error) => {
             drop(list);
-            ctx.erts_proc_lock_main();
+            c_p.erts_proc_lock_main();
             return build(process, &ok_or_error("error", error));
         }
     };
@@ -525,7 +525,7 @@ pub(crate) fn try_load(
 
     handle.reference();
     drop(list);
-    ctx.erts_proc_lock_main();
+    c_p.erts_proc_lock_main();
     let mut list = driver_list_write();
     dereference_driver(scheduler, &handle);
     process.heap.set_flag(pflags::F_USING_DDLL, true);
@@ -649,22 +649,19 @@ fn try_load_locked(
 }
 
 /// Port of erl_bif_ddll.c:489 (erl_ddll_try_unload_2).
-pub(crate) fn try_unload(
-    process: &mut Process,
-    ctx: &RunCtx<'_, crate::Process>,
-    args: [Term; 2],
-) -> Result<Term, VmError> {
+pub(crate) fn try_unload(process: &mut Process, args: [Term; 2]) -> Result<Term, VmError> {
     let runtime = process.runtime;
     let scheduler = runtime.scheduler()?;
-    ctx.erts_proc_unlock_main();
+    let c_p = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(process).cast());
+    c_p.erts_proc_unlock_main();
     let (name, mut kill, mut monitor) = match unload_options(args) {
         Ok(options) => options,
         Err(error) => {
-            ctx.erts_proc_lock_main();
+            c_p.erts_proc_lock_main();
             return Err(error);
         }
     };
-    let pid = ctx.pid().into();
+    let pid = c_p.pid().into();
     let mut list = driver_list_write();
     let result = (|| {
         let soft = |tag: &str| O::Atom(tag.into());
@@ -715,7 +712,7 @@ pub(crate) fn try_unload(
         Ok(outcome) => outcome,
         Err(error) => {
             drop(list);
-            ctx.erts_proc_lock_main();
+            c_p.erts_proc_lock_main();
             return build(process, &ok_or_error("error", error));
         }
     };
@@ -730,14 +727,14 @@ pub(crate) fn try_unload(
 
     handle.reference();
     drop(list);
-    ctx.erts_proc_lock_main();
+    c_p.erts_proc_lock_main();
     let mut list = driver_list_write();
     dereference_driver(scheduler, &handle);
     process.heap.set_flag(pflags::F_USING_DDLL, true);
     let reference =
         (monitor > 0).then(|| add_proc(list.state_mut(&handle), pid, Awaiting::AwaitUnload, false));
     let result = load_result(process, ok_term, reference);
-    if kill > 1 && Process::erts_proc_is_exiting(ctx) {
+    if kill > 1 && Process::erts_proc_is_exiting(c_p) {
         process.heap.abi.catches = 0;
         return Err(VmError::Freason(
             arinsal_term::exc::EXTAG_EXIT | arinsal_term::exc::EXF_PANIC,
@@ -912,7 +909,6 @@ fn pid_counts(process: &mut Process, items: &[(Term, i64)]) -> Result<Term, VmEr
 /// and notify_when_unloaded (erl_bif_ddll.c:1219-1300).
 pub(crate) fn monitor(
     process: &mut Process,
-    ctx: &RunCtx<'_, crate::Process>,
     [kind, description]: [Term; 2],
 ) -> Result<Term, VmError> {
     if kind != Term::atom(arinsal_term::atoms::DRIVER) {
@@ -933,7 +929,8 @@ pub(crate) fn monitor(
         O::Atom(a) if a == "unloaded_only" => Awaiting::AwaitUnloadOnly,
         _ => return Err(badarg()),
     };
-    let pid = ctx.pid();
+    let c_p = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(process).cast());
+    let pid = c_p.pid();
     let scheduler = process.runtime.scheduler()?;
     let mut list = driver_list_write();
     let driver = list.find(|driver| driver.name_bytes() == name);
@@ -958,19 +955,15 @@ pub(crate) fn monitor(
     };
     let id = arinsal_sched::unique::next_ref_id();
     let reference = crate::signals::reference(process, id);
-    ctx.erts_proc_unlock_main();
+    c_p.erts_proc_unlock_main();
     notify_proc(scheduler, pid, id, name_term, kind, tag, None);
     drop(list);
-    ctx.erts_proc_lock_main();
+    c_p.erts_proc_lock_main();
     Ok(reference)
 }
 
 /// Port of erl_bif_ddll.c:641 (erl_ddll_demonitor_1) and :924 (erts_ddll_remove_monitor).
-pub(crate) fn demonitor(
-    process: &Process,
-    ctx: &RunCtx<'_, crate::Process>,
-    reference: Term,
-) -> Result<Term, VmError> {
+pub(crate) fn demonitor(process: &mut Process, reference: Term) -> Result<Term, VmError> {
     let Some(numbers) = reference.local_ref_numbers() else {
         return reference
             .is_magic_ref()
@@ -979,8 +972,9 @@ pub(crate) fn demonitor(
     };
     let id = arinsal_sched::unique::ordinary_ref_key(numbers);
     if process.heap.has_flag(pflags::F_USING_DDLL) {
-        let pid = ctx.pid().into();
-        ctx.erts_proc_unlock_main();
+        let c_p = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(process).cast());
+        let pid = c_p.pid().into();
+        c_p.erts_proc_unlock_main();
         let mut list = driver_list_write();
         let mut cursor = list.first();
         while let Some(driver) = cursor {
@@ -1000,7 +994,7 @@ pub(crate) fn demonitor(
             cursor = list.next(&driver);
         }
         drop(list);
-        ctx.erts_proc_lock_main();
+        c_p.erts_proc_lock_main();
     }
     Ok(Term::atom(arinsal_term::atoms::TRUE))
 }
@@ -1051,10 +1045,10 @@ pub(crate) fn format_error(process: &mut Process, code: Term) -> Result<Term, Vm
 pub(crate) fn proc_dead(
     runtime: &crate::process::Runtime,
     scheduler: &Scheduler<Process>,
-    ctx: &RunCtx<'_, Process>,
+    c_p: &crate::erl_process::Process<Process>,
 ) {
-    let pid = ctx.pid().into();
-    ctx.erts_proc_unlock_main();
+    let pid = c_p.pid().into();
+    c_p.erts_proc_unlock_main();
     let mut list = driver_list_write();
     let mut cursor = list.first();
     while let Some(driver) = cursor {
@@ -1102,7 +1096,7 @@ pub(crate) fn proc_dead(
         cursor = list.next(&driver);
     }
     drop(list);
-    ctx.erts_proc_lock_main();
+    c_p.erts_proc_lock_main();
 }
 
 /// Port of erl_bif_ddll.c:1096 (erts_ddll_reference_referenced_driver): an async job

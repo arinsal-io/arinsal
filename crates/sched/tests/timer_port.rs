@@ -26,19 +26,18 @@ impl Task for Sink {
         _: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |c_p, ctx| {
-            let this = c_p.task();
-            while let Some(event) = ctx.receive() {
-                // A message node holds its term in `m[0]` (`ERL_MESSAGE_TERM`).
-                assert!(event.is_message());
-                let message = event.message_words();
-                let value = message.term.as_small().expect("a small message") as u64;
-                this.0.lock().unwrap().push(value);
-            }
-            {
-                let _ = ctx.clear_active_unless_queued();
-            }
-        })
+        let process = c_p.process();
+        let this = c_p.task();
+        while let Some(event) = process.receive(esdp) {
+            // A message node holds its term in `m[0]` (`ERL_MESSAGE_TERM`).
+            assert!(event.is_message());
+            let message = event.message_words();
+            let value = message.term.as_small().expect("a small message") as u64;
+            this.0.lock().unwrap().push(value);
+        }
+        {
+            let _ = process.clear_active_unless_queued();
+        }
     }
 }
 
@@ -177,29 +176,28 @@ impl Task for ReentrantTimerTask {
         _: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |c_p, ctx| {
-            let this = c_p.task();
-            let Some(scheduler) = this.scheduler.get().and_then(Weak::upgrade) else {
-                return {
-                    ctx.erts_proc_exit_free(&mut 0);
-                };
+        let process = c_p.process();
+        let this = c_p.task();
+        let Some(scheduler) = this.scheduler.get().and_then(Weak::upgrade) else {
+            return {
+                process.erts_proc_exit_free(esdp, &mut 0);
             };
-            let Ok(timer) = scheduler.start_timer(ctx.pid(), 60_000, Term::make_small(1)) else {
-                return {
-                    ctx.erts_proc_exit_free(&mut 0);
-                };
+        };
+        let Ok(timer) = scheduler.start_timer(process.pid(), 60_000, Term::make_small(1)) else {
+            return {
+                process.erts_proc_exit_free(esdp, &mut 0);
             };
-            // The owner accesses its own wheel at once (access_sched_local_btm).
-            let _ = &scheduler;
-            let refn = ordinary_ref_words(timer);
-            let remaining = arinsal_sched::erts_access_sched_local_btm(esdp, refn, false);
-            let canceled = arinsal_sched::erts_access_sched_local_btm(esdp, refn, true);
-            let after_cancel = arinsal_sched::erts_access_sched_local_btm(esdp, refn, false);
-            let _ = this.result.send((remaining, canceled, after_cancel));
-            {
-                ctx.erts_proc_exit_free(&mut 0);
-            }
-        })
+        };
+        // The owner accesses its own wheel at once (access_sched_local_btm).
+        let _ = &scheduler;
+        let refn = ordinary_ref_words(timer);
+        let remaining = arinsal_sched::erts_access_sched_local_btm(esdp, refn, false);
+        let canceled = arinsal_sched::erts_access_sched_local_btm(esdp, refn, true);
+        let after_cancel = arinsal_sched::erts_access_sched_local_btm(esdp, refn, false);
+        let _ = this.result.send((remaining, canceled, after_cancel));
+        {
+            process.erts_proc_exit_free(esdp, &mut 0);
+        }
     }
 }
 
@@ -262,46 +260,45 @@ impl Task for CrossCancelTask {
         _: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |c_p, ctx| {
-            let this = c_p.task();
-            let Some(scheduler) = this.scheduler.get().and_then(Weak::upgrade) else {
-                return {
-                    ctx.erts_proc_exit_free(&mut 0);
-                };
+        let process = c_p.process();
+        let this = c_p.task();
+        let Some(scheduler) = this.scheduler.get().and_then(Weak::upgrade) else {
+            return {
+                process.erts_proc_exit_free(esdp, &mut 0);
             };
-            let Ok(timer) = scheduler.start_timer(ctx.pid(), 60_000, Term::make_small(1)) else {
-                return {
-                    ctx.erts_proc_exit_free(&mut 0);
-                };
+        };
+        let Ok(timer) = scheduler.start_timer(process.pid(), 60_000, Term::make_small(1)) else {
+            return {
+                process.erts_proc_exit_free(esdp, &mut 0);
             };
-            this.slots.lock().unwrap()[this.me] = Some(timer);
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let other = loop {
-                if let Some(other) = this.slots.lock().unwrap()[1 - this.me] {
-                    break other;
-                }
-                if Instant::now() > deadline {
-                    return {
-                        ctx.erts_proc_exit_free(&mut 0);
-                    };
-                }
-                thread::yield_now();
-            };
-            // Both workers now ask each other at the same time; erts serves such requests as
-            // misc aux work (bif_timer_access_request) and the requester never waits on them.
-            let me = this.me;
-            let read = this.result.clone();
-            let (read_reply, read_answer) = mpsc::channel();
-            request_timer_access::<CrossCancelTask>(other, false, read_reply);
-            let _ = read.send((me, false, read_answer));
-            let canceled = this.result.clone();
-            let (cancel_reply, cancel_answer) = mpsc::channel();
-            request_timer_access::<CrossCancelTask>(other, true, cancel_reply);
-            let _ = canceled.send((me, true, cancel_answer));
-            {
-                ctx.erts_proc_exit_free(&mut 0);
+        };
+        this.slots.lock().unwrap()[this.me] = Some(timer);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let other = loop {
+            if let Some(other) = this.slots.lock().unwrap()[1 - this.me] {
+                break other;
             }
-        })
+            if Instant::now() > deadline {
+                return {
+                    process.erts_proc_exit_free(esdp, &mut 0);
+                };
+            }
+            thread::yield_now();
+        };
+        // Both workers now ask each other at the same time; erts serves such requests as
+        // misc aux work (bif_timer_access_request) and the requester never waits on them.
+        let me = this.me;
+        let read = this.result.clone();
+        let (read_reply, read_answer) = mpsc::channel();
+        request_timer_access::<CrossCancelTask>(other, false, read_reply);
+        let _ = read.send((me, false, read_answer));
+        let canceled = this.result.clone();
+        let (cancel_reply, cancel_answer) = mpsc::channel();
+        request_timer_access::<CrossCancelTask>(other, true, cancel_reply);
+        let _ = canceled.send((me, true, cancel_answer));
+        {
+            process.erts_proc_exit_free(esdp, &mut 0);
+        }
     }
 }
 
@@ -366,29 +363,28 @@ impl Task for Victim {
         _: u32,
         _calls: &mut u32,
     ) {
-        esdp.with_ctx(c_p, |c_p, ctx| {
-            let this = c_p.task();
-            if !this.started {
-                this.started = true;
-                let timer =
-                    arinsal_sched::erts_start_timer(esdp, ctx.pid(), 60_000, Term::make_small(1))
-                        .unwrap();
-                this.own.send(timer).unwrap();
-            }
-            if ctx.receive().is_some() {
-                ctx.erts_set_self_exiting(|| {});
-                let mut reds = isize::MAX;
-                let mut yield_state = None;
-                assert!(c_p.continue_exit_timers(esdp, &mut reds, &mut yield_state));
-                c_p.task().done.send(()).unwrap();
-                return {
-                    ctx.erts_proc_exit_free(&mut 0);
-                };
-            }
-            {
-                let _ = ctx.clear_active_unless_queued();
-            }
-        })
+        let process = c_p.process();
+        let this = c_p.task();
+        if !this.started {
+            this.started = true;
+            let timer =
+                arinsal_sched::erts_start_timer(esdp, process.pid(), 60_000, Term::make_small(1))
+                    .unwrap();
+            this.own.send(timer).unwrap();
+        }
+        if process.receive(esdp).is_some() {
+            process.set_self_exiting(esdp, Term::atom(arinsal_term::atoms::NORMAL), || {});
+            let mut reds = isize::MAX;
+            let mut yield_state = None;
+            assert!(c_p.continue_exit_timers(esdp, &mut reds, &mut yield_state));
+            c_p.task().done.send(()).unwrap();
+            return {
+                process.erts_proc_exit_free(esdp, &mut 0);
+            };
+        }
+        {
+            let _ = process.clear_active_unless_queued();
+        }
     }
 }
 
@@ -459,10 +455,7 @@ fn access_timer<T: Task>(timer: u64, cancel: bool) -> Option<u64> {
 /// `ErtsBifTimerRequest` of a test: the owning scheduler (the reference's thread id)
 /// accesses its timer from misc aux work.
 fn request_timer_access<T: Task>(timer: u64, cancel: bool, reply: mpsc::Sender<Option<u64>>) {
-    fn access<T: Task>(arg: arinsal_sched::ErtsMiscAuxWorkArgument) {
-        let (timer, cancel, reply) = *arg
-            .downcast::<(u64, bool, mpsc::Sender<Option<u64>>)>()
-            .unwrap();
+    arinsal_sched::schedule_owned((timer >> 48) as usize, move || {
         arinsal_sched::erts_get_scheduler_data::<T, _>(|esdp| {
             let _ = reply.send(arinsal_sched::erts_access_sched_local_btm(
                 esdp,
@@ -471,12 +464,7 @@ fn request_timer_access<T: Task>(timer: u64, cancel: bool, reply: mpsc::Sender<O
             ));
         })
         .unwrap();
-    }
-    arinsal_sched::erts_schedule_misc_aux_work(
-        (timer >> 48) as usize,
-        access::<T>,
-        Box::new((timer, cancel, reply)),
-    );
+    });
 }
 
 /// A scheduler started the way `erl_start` starts one: erl_process.c:6090

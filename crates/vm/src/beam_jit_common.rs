@@ -328,9 +328,9 @@ pub extern "C" fn beam_jit_wait_timeout(
             };
             let pos = arinsal_sched::receive_timeout_pos(u64::from(ms));
             process.heap.abi.flags |= F_INSLPQUEUE;
-            arinsal_sched::erts_proc_sched_data(process, |process, esdp| {
-                let probe = *receive_probe(process);
-                esdp.with_c_p(&probe, process, |_, ctx| ctx.erts_set_proc_timer_term(pos));
+            let c_p = crate::proc_create::raw::bif_process_fields(header.cast());
+            arinsal_sched::erts_proc_sched_data_ref(process, |esdp| {
+                c_p.erts_set_proc_timer_term(esdp, pos);
             })
             .expect("native code runs on its scheduler");
             // No X register is live while the process waits in receive.

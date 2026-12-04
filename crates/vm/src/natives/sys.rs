@@ -7,13 +7,13 @@ use crate::process::{Message, MessageNode, MessageNodePtr, MessageQueue, SaveFie
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_sched::{
-    Event, MessageQueueList, Pid, RunCtx, SavedNMSignals, SigCont, Signal, YieldAdjMsgQOwner,
+    Event, MessageQueueList, Pid, SavedNMSignals, SigCont, Signal, YieldAdjMsgQOwner,
 };
 use arinsal_term::LiteralAreas;
 use arinsal_term::{HeapReservation, Term, TermBuilder, TermKind, global_atoms, pflags};
 use std::io::Write;
-use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 static BIF_RETURN_TRAP_EXPORT: OnceLock<arinsal_term::ExportEntry> = OnceLock::new();
@@ -2649,11 +2649,7 @@ pub(crate) fn statistics(
         "run_queues" => int_tuple(process, &queue_counts(process, esdp, false, true)),
         "scheduler_wall_time" => scheduler_wall(process, esdp, false),
         "scheduler_wall_time_all" => scheduler_wall(process, esdp, true),
-        "microstate_accounting" => match esdp {
-            Some(esdp) => RunCtx::with_current(esdp, |ctx| microstate(process, Some(ctx)))
-                .unwrap_or_else(|| microstate(process, None)),
-            None => microstate(process, None),
-        },
+        "microstate_accounting" => microstate(process, esdp),
         _ => Err(badarg()),
     }
 }
@@ -2699,10 +2695,7 @@ fn system_flag(
                 vec![args[1]],
             )))
         }
-        "microstate_accounting" => {
-            arinsal_sched::RunCtx::with_current(esdp, |ctx| set_microstate(process, ctx, args[1]))
-                .unwrap_or_else(|| Err(badarg()))
-        }
+        "microstate_accounting" => set_microstate(process, esdp, args[1]),
         "outstanding_system_requests_limit" => outstanding_limit(process, args[1]),
         "scheduling_statistics" => scheduling_statistics(esdp, args[1]),
         "time_offset" if atom_name(args[1]) == Some("finalize") => {
@@ -3254,15 +3247,13 @@ fn set_scheduler_wall_enabled(
     esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
     enable: bool,
 ) -> Result<Term, VmError> {
-    arinsal_sched::RunCtx::with_current(esdp, |ctx| {
-        erts_sched_wall_time_request(process, esdp, ctx, Some(enable), false, false)
-    })
-    .expect("scheduler wall-time BIF runs with a current process")
+    erts_sched_wall_time_request(process, esdp, Some(enable), false, false)
 }
 
 /// The request shared by `reply_sched_wall_time` on every regular scheduler.
 // Port of erts/emulator/beam/erl_process.c (ErtsSchedWallTimeReq), OTP-29.1.1.
 struct ErtsSchedWallTimeReq {
+    refc: AtomicUsize,
     set: bool,
     enable: bool,
     proc: arinsal_sched::Pid,
@@ -3317,7 +3308,6 @@ fn reply_sched_wall_time(
 fn erts_sched_wall_time_request(
     process: &mut Process,
     esdp: &arinsal_sched::ErtsSchedulerData<crate::Process>,
-    ctx: &mut RunCtx<'_, crate::Process>,
     set: Option<bool>,
     want_dirty_cpu: bool,
     want_dirty_io: bool,
@@ -3331,26 +3321,22 @@ fn erts_sched_wall_time_request(
     let reference = crate::signals::reference(process, reference_id);
     let owned_reference = arinsal_term::to_owned(reference)
         .map_err(|_| crate::natives::erl_process::system_limit())?;
-    let request = Arc::new(ErtsSchedWallTimeReq {
+    let scheduler_count = esdp.scheduler_count();
+    let request = ErtsSchedWallTimeReq {
+        refc: AtomicUsize::new(scheduler_count),
         set: set.is_some(),
         enable: set.unwrap_or(false),
-        proc: ctx.pid(),
+        proc: process
+            .self_pid()
+            .expect("scheduler wall-time requester has a pid"),
         reference: owned_reference,
         req_sched: esdp
             .scheduler_id()
             .expect("scheduler wall-time request runs on a normal scheduler"),
         want_dirty_cpu,
         want_dirty_io,
-    });
-    let scheduler_count = esdp.scheduler_count();
-    let other_schedulers = Arc::clone(&request);
-    ctx.erts_schedule_multi_misc_aux_work_tids(true, 1, scheduler_count, move || {
-        arinsal_sched::erts_get_scheduler_data::<crate::Process, _>(|esdp| {
-            reply_sched_wall_time(esdp, &other_schedulers);
-        })
-        .expect("scheduler wall-time aux work runs on a scheduler thread");
-    });
-    reply_sched_wall_time(esdp, &request);
+    };
+    wall_time_raw::request_replies(esdp, request);
 
     if set.is_some() {
         Err(VmError::TrapExport(crate::ExportTrap::new(
@@ -3371,6 +3357,9 @@ fn erts_sched_wall_time_request(
         )))
     }
 }
+
+#[path = "sys/wall_time_raw.rs"]
+mod wall_time_raw;
 
 fn scheduler_wall_time_row(
     snapshot: arinsal_sched::SchedulerWallTimeSnapshot,
@@ -4081,7 +4070,7 @@ static MSACC: AtomicI32 = AtomicI32::new(0);
 // erl_msacc.c:341 (erts_msacc_request), OTP-29.1.1.
 fn set_microstate(
     process: &mut Process,
-    ctx: &mut RunCtx<'_, crate::Process>,
+    esdp: &crate::process::ErtsSchedulerData,
     value: Term,
 ) -> Result<Term, VmError> {
     let action = match atom_name(value) {
@@ -4112,7 +4101,8 @@ fn set_microstate(
     let owned_reference = arinsal_term::to_owned(reference)
         .map_err(|error| VmError::Unsupported(format!("msacc reference: {error:?}")))?;
     let reply_reference = owned_reference.clone();
-    let Some(threads) = ctx.erts_msacc_request(action, move || {
+    let requester = process.self_pid().expect("microstate requester has a pid");
+    let Some(threads) = arinsal_sched::erts_msacc_request(esdp, requester, action, move || {
         crate::process::Message::from_owned(&reply_reference)
             .expect("microstate request reference fits in a message")
     }) else {
@@ -4268,23 +4258,21 @@ fn scheduler_wall(
     let Some(esdp) = esdp else {
         return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
     };
-    arinsal_sched::RunCtx::with_current(esdp, |ctx| {
-        erts_sched_wall_time_request(process, esdp, ctx, None, true, include_dirty_io)
-    })
-    .expect("statistics scheduler-wall-time BIF runs with a current process")
+    erts_sched_wall_time_request(process, esdp, None, true, include_dirty_io)
 }
 
 fn microstate(
     process: &mut Process,
-    ctx: Option<&mut RunCtx<'_, crate::Process>>,
+    esdp: Option<&crate::process::ErtsSchedulerData>,
 ) -> Result<Term, VmError> {
     // Port of erts/emulator/beam/erl_msacc.c result layout, OTP-29.1.1.
-    if let Some(ctx) = ctx {
+    if let Some(esdp) = esdp {
         let reference = msacc_reference(process);
         let owned_reference = arinsal_term::to_owned(reference)
             .map_err(|error| VmError::Unsupported(format!("msacc reference: {error:?}")))?;
         let reply_reference = owned_reference.clone();
-        let threads = ctx.erts_msacc_gather(move |snapshot| {
+        let requester = process.self_pid().expect("microstate requester has a pid");
+        let threads = arinsal_sched::erts_msacc_gather(esdp, requester, move |snapshot| {
             let reply = arinsal_etf::OwnedTerm::tuple(vec![
                 reply_reference.clone(),
                 msacc_snapshot_owned(snapshot),

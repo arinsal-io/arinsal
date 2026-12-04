@@ -16,7 +16,7 @@ use crate::module::{
     Module, erts_get_module, erts_put_module, erts_rlock_old_code, erts_rwlock_old_code,
 };
 use crate::process::Runtime;
-use crate::{Process, Vm, VmError};
+use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::OwnedTerm;
 use arinsal_sched::Pid;
@@ -249,9 +249,7 @@ pub(crate) extern "C" fn erts_internal_prepare_loading_2(
     reg: *mut u64,
     i: u64,
 ) -> u64 {
-    crate::natives::bif::bif_process::<2>(c_p, reg, i, |process, args| {
-        prepare(&crate::Vm {}, process, &args)
-    })
+    crate::natives::bif::bif_process::<2>(c_p, reg, i, |process, args| prepare(process, &args))
 }
 
 /// `erlang:finish_loading/1`.
@@ -547,7 +545,7 @@ fn module_name(term: Term) -> Option<String> {
 
 // Port of erts/emulator/beam/beam_bif_load.c:232-264 (erts_internal_prepare_loading_2),
 // OTP-29.1.1.
-fn prepare(vm: &Vm, process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
+fn prepare(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
     let Some(name) = args.first().and_then(|arg| module_name(*arg)) else {
         return Err(badarg());
     };
@@ -556,11 +554,7 @@ fn prepare(vm: &Vm, process: &mut Process, args: &[Term]) -> Result<Term, VmErro
         let refn = arinsal_sched::unique::ordinary_ref_words(process.next_ref());
         let magic =
             MagicBin::with_orig_size_and_refn(Prepared::new(), LOADER_STATE_MAGIC_ORIG_SIZE, refn);
-        let beam = arinsal_beam::read(bytes).map_err(PrepareLoadingError::Decode)?;
-        if beam.module != name {
-            return Err(PrepareLoadingError::Module(VmError::Load(beam.module)));
-        }
-        let code = vm.prepare_loading(beam)?;
+        let code = crate::load::erts_prepare_loading(&name, bytes)?;
         magic
             .downcast_ref::<Prepared>()
             .expect("allocated loader state")
@@ -759,7 +753,7 @@ fn finish_stage(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
                 .downcast_ref::<Prepared>()
                 .expect("validated loader state");
             let state = prepared.take_code();
-            Vm::finish_loading(&staging, state, on_load);
+            crate::load::erts_finish_loading(&staging, state);
             if on_load {
                 on_load_modules.push(module);
             }
@@ -1434,6 +1428,7 @@ fn send_copy_request(c_p: *mut Process, [to, area, how]: [Term; 3]) -> Result<Te
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Vm;
     use crate::natives::erl_bif_coverage::coverage_mode_from;
     use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
     use arinsal_loader::CoverageMode;
@@ -2397,7 +2392,7 @@ mod boot_loop1_tests {
             let name = crate::atom_cache::put(module);
             let binary = from_owned(&OwnedTerm::Binary(beam), &mut input_heap).unwrap();
             let mut process = Process::new(crate::boot::test_runtime());
-            let prepared = prepare(&node, &mut process, &[name, binary]).unwrap();
+            let prepared = prepare(&mut process, &[name, binary]).unwrap();
             drop(node);
             let actual = has_prepared_code_on_load(prepared).unwrap();
             assert_eq!(to_owned(actual).unwrap(), expected, "{module}");
