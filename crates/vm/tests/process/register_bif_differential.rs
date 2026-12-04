@@ -83,7 +83,30 @@ run1() ->
             is_process_alive(W2) end}
     ],
     port_close(Port),
-    Cases.
+    Cases ++ [{table_and_process_lock_order, register_while_looking_up()}].
+
+%% A registry writer may wait for W's MAIN while W looks up the name on another scheduler.
+register_while_looking_up() ->
+    Parent = self(),
+    {W, R} = spawn_monitor(fun() ->
+        Parent ! {lookup_started, self()},
+        lookup_until_stopped()
+    end),
+    receive {lookup_started, W} -> ok end,
+    lists:foreach(fun(_) ->
+        true = register(reg_bif_contended, W),
+        {registered_name, reg_bif_contended} = process_info(W, registered_name),
+        true = unregister(reg_bif_contended)
+    end, lists:seq(1, 200)),
+    W ! stop,
+    receive {'DOWN', R, process, W, Reason} -> {Reason, whereis(reg_bif_contended)} end.
+
+lookup_until_stopped() ->
+    receive stop -> ok
+    after 0 ->
+        _ = whereis(reg_bif_contended),
+        lookup_until_stopped()
+    end.
 "#;
 
 #[test]

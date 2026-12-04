@@ -200,7 +200,7 @@ pub(crate) fn early_init(workers: usize, dirty_cpu_workers: usize) -> Result<(),
 pub(crate) fn early_init_thread_topology(no_schedulers: usize) {
     use crate::natives::erl_cpu_topology;
 
-    arinsal_ets::flxctr::erts_flxctr_setup(erl_cpu_topology::decentralized_counter_groups(
+    crate::db::flxctr::erts_flxctr_setup(erl_cpu_topology::decentralized_counter_groups(
         no_schedulers,
     ));
     arinsal_alloc::ethread::erts_thr_late_init(

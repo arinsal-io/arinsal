@@ -15,11 +15,12 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 use arinsal_beamasm::ProcessHeader;
-use arinsal_sched::{Pid, Scheduler, SchedulerType};
+use arinsal_sched::{MsaccState, Pid, Scheduler, SchedulerType, erts_msacc_push_and_set_state};
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, TermKind, VecHeap, from_owned};
 
@@ -180,6 +181,7 @@ impl arinsal_nif::LibraryRefs for ModuleRefs {
 // (close_dynlib_aux, really_close_dynlib), OTP-29.1.1. Arinsal does not seize the code
 // modification permission for it.
 fn close_dynlib(lib: Arc<ModuleNif>) {
+    raw::uninstall_on_halt_callback(&lib);
     let Some(scheduler) = lib.scheduler.upgrade() else {
         lib.library.close();
         return;
@@ -404,10 +406,6 @@ fn erts_post_nif(env: &mut arinsal_nif::ErlNifEnv) {
 // instance drops its `dynlib_refc` reference; the library closes once no dirty call or
 // scheduled continuation of it is left.
 pub(crate) fn unload_nif(lib: Arc<ModuleNif>) {
-    HALT_LIBRARIES
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .retain(|registered| !Arc::ptr_eq(registered, &lib));
     invalidate_tracer_callbacks();
     release_beam_stubs(&lib);
     lib.library.unload_resource_types();
@@ -427,35 +425,57 @@ pub(crate) fn instance_nif_functions(instance: &ModuleInstance) -> Option<Vec<(S
     )
 }
 
-/// Libraries to notify and wait for during the NIF halt protocol.
-// Port of erl_nif.c (on_halt_requests, erts_nif_wait_calls), OTP-29.1.1.
-static HALT_LIBRARIES: Mutex<Vec<Arc<ModuleNif>>> = Mutex::new(Vec::new());
 static SOCKET_REACTOR: OnceLock<Arc<NifSelectReactor>> = OnceLock::new();
 
-fn halt_libraries() -> Vec<Arc<ModuleNif>> {
-    HALT_LIBRARIES
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone()
-}
+// Port of erts/emulator/beam/erl_nif.c:77-79,130 (halt_tse and halt flags), OTP-29.1.1.
+const ERTS_NIF_HALT_INFO_FLAG_BLOCK: u32 = 1 << 0;
+const ERTS_NIF_HALT_INFO_FLAG_HALTING: u32 = 1 << 1;
+const ERTS_NIF_HALT_INFO_FLAG_WAITING: u32 = 1 << 2;
+static HALT_TSE: AtomicPtr<arinsal_thr_progress::ThreadEvent> =
+    AtomicPtr::new(std::ptr::null_mut());
 
 /// Port of erts/emulator/beam/erl_nif.c:5566-5595 (`erts_nif_notify_halt`), OTP-29.1.1.
-pub(crate) fn notify_halt() {
-    for lib in halt_libraries() {
-        lib.library.execute_on_halt();
+pub(crate) fn erts_nif_notify_halt<'a>(dirty_schedulers: impl Iterator<Item = &'a AtomicU32>) {
+    arinsal_nif::erts_nif_execute_on_halt();
+    for info in dirty_schedulers {
+        info.fetch_or(ERTS_NIF_HALT_INFO_FLAG_HALTING, Ordering::Relaxed);
     }
 }
 
-/// Execute callbacks registered after the initial halt notification.
-/// Port of erts/emulator/beam/erl_init.c:2683-2687, OTP-29.1.1.
-pub(crate) fn execute_late_on_halt() {
-    notify_halt();
+// Port of erts/emulator/beam/erl_nif.c:5602-5623 (wait_dirty_call_blocking_halt), OTP-29.1.1.
+fn wait_dirty_call_blocking_halt(info: &AtomicU32, event: &arinsal_thr_progress::ThreadEvent) {
+    let flags = info.load(Ordering::Acquire);
+    debug_assert_ne!(flags & ERTS_NIF_HALT_INFO_FLAG_HALTING, 0);
+    if flags & ERTS_NIF_HALT_INFO_FLAG_BLOCK == 0 {
+        return;
+    }
+    let flags = info.fetch_or(ERTS_NIF_HALT_INFO_FLAG_WAITING, Ordering::SeqCst);
+    if flags & ERTS_NIF_HALT_INFO_FLAG_BLOCK == 0 {
+        return;
+    }
+    loop {
+        event.reset();
+        if info.load(Ordering::Acquire) & ERTS_NIF_HALT_INFO_FLAG_BLOCK == 0 {
+            return;
+        }
+        loop {
+            let result = {
+                let _msacc = erts_msacc_push_and_set_state(MsaccState::Sleep);
+                arinsal_thr_progress::raw::erts_tse_wait(event)
+            };
+            if result != libc::EINTR {
+                break;
+            }
+        }
+    }
 }
 
-/// Port of erts/emulator/beam/erl_nif.c:5626-5649 (`erts_nif_wait_calls`), OTP-29.1.1.
-pub(crate) fn wait_for_halt_calls() {
-    for lib in halt_libraries() {
-        lib.library.wait_for_halt_calls();
+/// Port of erts/emulator/beam/erl_nif.c:5626-5644 (`erts_nif_wait_calls`), OTP-29.1.1.
+pub(crate) fn erts_nif_wait_calls<'a>(dirty_schedulers: impl Iterator<Item = &'a AtomicU32>) {
+    let event = arinsal_thr_progress::raw::erts_tse_fetch();
+    HALT_TSE.store(std::ptr::from_ref(event).cast_mut(), Ordering::Relaxed);
+    for info in dirty_schedulers {
+        wait_dirty_call_blocking_halt(info, event);
     }
 }
 
@@ -1008,7 +1028,7 @@ impl DirtyNifJob {
         self,
         c_p: &mut crate::process::CP<'_>,
         esdp: &crate::process::SchedulerData,
-    ) -> arinsal_sched::DirtyJob {
+    ) -> arinsal_sched::DirtyJob<Process> {
         use arinsal_sched::psflg;
         let mut env = raw::erts_pre_nif(c_p.as_ptr(), &self.lib, std::ptr::null());
         let shadow = Box::into_raw(crate::erl_nfunc_sched::erts_make_dirty_shadow_proc(
@@ -1029,8 +1049,10 @@ impl DirtyNifJob {
             reg_len: reg.len(),
         });
         assert!(esdp.current_nif.replace(Some(current)).is_none());
-        Box::new(move || {
-            let result = self.lib.library.call_dirty_nif(
+        Box::new(move |esdp| {
+            let result = erts_call_dirty_nif(
+                esdp,
+                &self.lib.library,
                 &mut env,
                 self.dirty_nif,
                 (current.reg, self.arity),
@@ -1038,6 +1060,62 @@ impl DirtyNifJob {
             Box::new(crate::dirty::DirtyDone::Nif(result, env, shadow))
         })
     }
+}
+
+// Port of erts/emulator/beam/erl_nif.c:400-406 (eternal_sleep), OTP-29.1.1.
+#[inline(never)]
+fn eternal_sleep() -> ! {
+    loop {
+        std::thread::sleep(Duration::from_secs(1000));
+    }
+}
+
+// Port of erts/emulator/beam/erl_nif.c:409-419 (handle_halting_unblocked_halt), OTP-29.1.1.
+#[inline(never)]
+fn handle_halting_unblocked_halt(flags: u32) -> ! {
+    if flags & ERTS_NIF_HALT_INFO_FLAG_WAITING != 0 {
+        fence(Ordering::SeqCst);
+        raw::signal_halt_tse(&HALT_TSE);
+    }
+    eternal_sleep()
+}
+
+// Port of erts/emulator/beam/erl_nif.c:468-497 (erts_call_dirty_nif, with MAIN unlocked),
+// OTP-29.1.1.
+fn erts_call_dirty_nif(
+    esdp: &crate::process::ErtsSchedulerData,
+    library: &arinsal_nif::ErtsModuleNif,
+    env: &mut arinsal_nif::ErlNifEnv,
+    fptr: arinsal_nif::NifFn,
+    args: (*const Term, usize),
+) -> Term {
+    if !library.delays_halt() {
+        return library.call(env, fptr, args);
+    }
+    let info = &esdp.dirty_nif_halt_info;
+    if let Err(flags) = info.compare_exchange(
+        0,
+        ERTS_NIF_HALT_INFO_FLAG_BLOCK,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        debug_assert_eq!(
+            flags & !ERTS_NIF_HALT_INFO_FLAG_WAITING,
+            ERTS_NIF_HALT_INFO_FLAG_HALTING
+        );
+        eternal_sleep();
+    }
+    let result = library.call(env, fptr, args);
+    let flags = info.fetch_and(!ERTS_NIF_HALT_INFO_FLAG_BLOCK, Ordering::Release);
+    if flags & ERTS_NIF_HALT_INFO_FLAG_HALTING != 0 {
+        debug_assert_eq!(
+            flags & !ERTS_NIF_HALT_INFO_FLAG_WAITING,
+            ERTS_NIF_HALT_INFO_FLAG_BLOCK | ERTS_NIF_HALT_INFO_FLAG_HALTING
+        );
+        handle_halting_unblocked_halt(flags);
+    }
+    debug_assert_eq!(flags, ERTS_NIF_HALT_INFO_FLAG_BLOCK);
+    result
 }
 
 /// Clear the scheduler's NIF environment after reacquiring the real process's MAIN.
@@ -1282,10 +1360,7 @@ fn prepare_stubs(
 // Port of erts/emulator/beam/erl_nif.c:4993-5011 (erts_load_nif, patch_call_nif_early
 // and the code barrier to load_nif_1st_finisher), OTP-29.1.1.
 fn publish_nif(instance: &ModuleInstance, lib: &Arc<ModuleNif>) {
-    HALT_LIBRARIES
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .push(Arc::clone(lib));
+    raw::install_on_halt_callback(lib);
     let publication = ERTS_NIF_CALL_TAB
         .write()
         .unwrap_or_else(|poison| poison.into_inner());
@@ -1831,15 +1906,23 @@ pub(super) fn prepare_send_message(
 
 // Port of erts/emulator/beam/erl_nif.c:1149 (call_whereis): the process or port a name
 // is registered for; `enif_get_local_pid`/`enif_get_local_port` check the type.
-pub(super) fn whereis_pid(name: Term) -> Option<Term> {
+fn call_whereis(env: *mut arinsal_nif::ErlNifEnv, name: Term) -> Option<crate::register::RegId> {
+    let name = name.as_atom()?;
     let runtime = runtime()?;
-    let pid = runtime.reg.whereis_proc(name.as_atom()?)?;
-    pid.to_term()
-}
-
-pub(super) fn whereis_port(name: Term) -> Option<Term> {
-    let runtime = runtime()?;
-    runtime.reg.whereis_port(name.as_atom()?)
+    let proc = raw::env_process(env);
+    if let Some(real) = crate::raw::dirty_shadow::shadow_process_link(proc) {
+        return (!real.is_exiting())
+            .then(|| runtime.reg.whereis(name))
+            .flatten();
+    }
+    if proc.is_null() {
+        return runtime.reg.whereis(name);
+    }
+    arinsal_nif::flush_env(env);
+    let c_p = crate::proc_create::raw::bif_process_fields(proc.cast());
+    let result = super::register::whereis_from_process(runtime, c_p, name);
+    arinsal_nif::cache_env(env);
+    result
 }
 
 // Port of erts/emulator/beam/erl_nif.c:2340 (enif_is_port_alive).

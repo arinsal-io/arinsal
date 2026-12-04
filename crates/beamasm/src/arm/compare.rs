@@ -1,12 +1,14 @@
 //! Relational and loose-equality guard tests: the fast path stays inline, everything else is a
 //! call to the process-wide `arith_compare_shared` fragment, which leaves the relation in the
 //! flags.
+//! Port of erts/emulator/beam/jit/arm/instr_common.cpp, OTP-29.1.1.
 
 use arinsal_a64::{
     buf::Label,
     enc::{Cond, Gpr, Shift, Shifted},
 };
 
+use super::beam_asm::SUPER_TMP;
 use crate::common::process;
 use crate::module::{ArgVal, BeamModuleAssembler, ModuleError};
 use crate::types::{TypedArg, type_id};
@@ -16,7 +18,6 @@ const ARG1: Gpr = Gpr::x(0);
 const ARG2: Gpr = Gpr::x(1);
 const TMP1: Gpr = Gpr::x(8);
 const TMP2: Gpr = Gpr::x(9);
-const SUPER_TMP: Gpr = Gpr::x(17);
 const TAG_IMMED1_MASK: u64 = 0xf;
 const TAG_IMMED1_SMALL: u16 = 0xf;
 const TAG_PRIMARY_MASK: u64 = 0x3;
@@ -27,13 +28,13 @@ const NEG_BIG_BIT: u8 = 2;
 impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp (emit_is_boxed), OTP-29.1.1:
     // branches when the value is not boxed.
-    fn emit_is_boxed(&mut self, label: Label, reg: Gpr) -> Result<(), ModuleError> {
+    pub(super) fn emit_is_boxed(&mut self, label: Label, reg: Gpr) -> Result<(), ModuleError> {
         self.preserve_cache(&[], |this| Ok(this.code.tbnz(reg, 0, label)?))
     }
 
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp (emit_is_not_boxed), OTP-29.1.1:
     // branches when the value is boxed.
-    fn emit_is_not_boxed(&mut self, label: Label, reg: Gpr) -> Result<(), ModuleError> {
+    pub(super) fn emit_is_not_boxed(&mut self, label: Label, reg: Gpr) -> Result<(), ModuleError> {
         self.preserve_cache(&[], |this| Ok(this.code.tbz(reg, 0, label)?))
     }
 

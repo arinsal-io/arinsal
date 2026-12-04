@@ -752,12 +752,12 @@ impl OpSink for PreparedCode<'_> {
         specific: u16,
         operands: &[SpecificOperand],
     ) -> Result<(), String> {
-        let info = beamops::specific_op_info(specific)
+        let (name, sign) = beamops::specific_op(specific)
             .ok_or_else(|| format!("no specific instruction {specific}"))?;
-        beam_load_emit_op(state, info.sign, operands, &mut self.args)
-            .map_err(|error| format!("{}: {error}", info.name))?;
+        beam_load_emit_op(state, sign, operands, &mut self.args)
+            .map_err(|error| format!("{name}: {error}"))?;
         self.emit_specific(specific, operands, &state.literals)
-            .map_err(|error| format!("{} ({}): {error}", info.name, beamops::generic_op_name(op)))
+            .map_err(|error| format!("{name} ({}): {error}", beamops::generic_op_name(op)))
     }
 }
 

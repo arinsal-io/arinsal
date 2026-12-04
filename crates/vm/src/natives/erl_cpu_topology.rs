@@ -32,7 +32,7 @@ pub(crate) fn reader_groups(no_schedulers: usize) -> usize {
 pub(crate) fn decentralized_counter_groups(no_schedulers: usize) -> usize {
     let limit = arinsal_args::active_emulator_flags()
         .decentralized_counter_groups_limit
-        .unwrap_or(arinsal_ets::flxctr::MAX_FLXCTR_GROUPS);
+        .unwrap_or(crate::db::flxctr::MAX_FLXCTR_GROUPS);
     max_main_threads(no_schedulers).max(1).min(limit)
 }
 
@@ -204,7 +204,7 @@ impl CpuTopologyState {
             &data.system_cpudata,
         )?;
         let decentralized_counter_groups_map = make_cpu_groups_map(
-            arinsal_ets::flxctr::decentralized_counter_groups(),
+            crate::db::flxctr::decentralized_counter_groups(),
             data.user_cpudata.as_ref(),
             &data.system_cpudata,
         )?;
@@ -431,7 +431,7 @@ pub(crate) fn set_cpu_topology(process: &mut Process, value: Term) -> Result<Ter
         &data.system_cpudata,
     )?;
     let decentralized_counter_groups_map = make_cpu_groups_map(
-        arinsal_ets::flxctr::decentralized_counter_groups(),
+        crate::db::flxctr::decentralized_counter_groups(),
         new.as_ref(),
         &data.system_cpudata,
     )?;

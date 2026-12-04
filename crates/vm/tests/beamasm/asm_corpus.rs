@@ -3,8 +3,11 @@ use arinsal_beamasm::{
     ProcessHeader,
     beam_asm_global::{BeamGlobalAssembler, ProcessOffsets},
 };
-use arinsal_beamjit::{ModuleEnv, compile_module_with_env};
+use arinsal_beamjit::{
+    BifImport, ModuleEnv, compile_parsed_module_with_options, declared_bif_imports,
+};
 use arinsal_term::{Term, global_atoms};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -19,9 +22,7 @@ use std::alloc::System;
 #[global_allocator]
 static GLOBAL_ALLOCATOR: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 
-struct CorpusEnv {
-    plain_bifs: std::collections::HashSet<u32>,
-}
+struct CorpusEnv;
 
 extern "C" fn build_stacktrace_for_compile(
     _header: *mut arinsal_beamasm::ProcessHeader,
@@ -30,20 +31,17 @@ extern "C" fn build_stacktrace_for_compile(
     0
 }
 
-impl CorpusEnv {
-    fn new(module: &arinsal_loader::Module) -> Self {
-        Self {
-            plain_bifs: module
-                .imports
-                .iter()
-                .enumerate()
-                .filter(|(_, import)| {
-                    arinsal_vm::bif_table_has_function(import.module, import.function, import.arity)
-                })
-                .map(|(index, _)| index as u32)
-                .collect(),
+fn bif_imports(beam: &BeamFile, module: &arinsal_loader::Module) -> Vec<Option<BifImport>> {
+    let mut imports = declared_bif_imports(beam);
+    for (index, (bif, import)) in imports.iter_mut().zip(&module.imports).enumerate() {
+        if let Some(bif) = bif
+            && arinsal_vm::bif_table_has_function(import.module, import.function, import.arity)
+        {
+            // The corpus compiles the calls without entering them.
+            bif.function = NonZeroUsize::new(index + 1);
         }
     }
+    imports
 }
 
 extern "C" fn raw_raise_for_compile(
@@ -94,14 +92,6 @@ impl ModuleEnv for CorpusEnv {
             .get(index as usize)
             .map(|_| index)
             .ok_or_else(|| format!("import index {index} is out of range"))
-    }
-
-    fn import_bif(&self, _beam: &BeamFile, index: u32) -> usize {
-        if self.plain_bifs.contains(&index) {
-            index as usize + 1
-        } else {
-            0
-        }
     }
 
     fn send_export_entry(&self) -> usize {
@@ -220,8 +210,8 @@ fn otp_and_elixir_corpus_compiles_with_beamasm() {
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         let (module, _) = arinsal_loader::load_native(&beam)
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        let env = CorpusEnv::new(&module);
-        match compile_module_with_env(&bytes, &env) {
+        let imports = bif_imports(&beam, &module);
+        match compile_parsed_module_with_options(&beam, &CorpusEnv, imports, false) {
             Ok(compiled) => {
                 native_count += compiled.functions.len();
             }
@@ -288,8 +278,9 @@ fn extended_x_fixtures_compile_with_beamasm() {
         let bytes = std::fs::read(root.join(format!("{module}.beam"))).unwrap();
         let beam = arinsal_beam::parse(&bytes).unwrap();
         let (loaded, _) = arinsal_loader::load_native(&beam).unwrap();
-        let env = CorpusEnv::new(&loaded);
-        let compiled = compile_module_with_env(&bytes, &env).unwrap();
+        let imports = bif_imports(&beam, &loaded);
+        let compiled =
+            compile_parsed_module_with_options(&beam, &CorpusEnv, imports, false).unwrap();
         assert!(
             !compiled.functions.is_empty(),
             "{file}: no native functions"
@@ -340,11 +331,11 @@ fn beamasm_compile_time_per_module() {
             total_raw_ops += beam.code.instructions.len();
         }
         let (loaded, _) = arinsal_loader::load_native(&beam).unwrap();
-        let env = CorpusEnv::new(&loaded);
+        let imports = bif_imports(&beam, &loaded);
         #[cfg(feature = "bench-alloc-count")]
         let allocation_region = Region::new(GLOBAL_ALLOCATOR);
         let start = std::time::Instant::now();
-        let compiled = compile_module_with_env(&bytes, &env);
+        let compiled = compile_parsed_module_with_options(&beam, &CorpusEnv, imports, false);
         samples.push(start.elapsed().as_secs_f64() * 1000.0);
         #[cfg(feature = "bench-alloc-count")]
         {

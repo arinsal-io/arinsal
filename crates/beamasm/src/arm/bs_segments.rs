@@ -4,6 +4,7 @@
 //! (`emit_read_bits`, `emit_extract_integer`, `emit_extract_bitstring`,
 //! `emit_i_bs_match_test_heap`), OTP-29.1.1.
 
+use super::beam_asm::SUPER_TMP;
 use crate::bs_match::emit_bs_runtime_call;
 pub use crate::common::bs::BsmCommand;
 use crate::common::bs::{Action, SMALL_BITS, bsm_init, heap_bits_size, opt_bsm_segments};
@@ -42,7 +43,6 @@ const TMP2: Gpr = Gpr::x(9);
 const TMP3: Gpr = Gpr::x(10);
 const TMP4: Gpr = Gpr::x(11);
 const TMP5: Gpr = Gpr::x(12);
-const SUPER_TMP: Gpr = Gpr::x(14);
 const HTOP: Gpr = Gpr::x(23);
 
 impl BeamModuleAssembler {
@@ -62,7 +62,7 @@ impl BeamModuleAssembler {
             let tmp = if reg.width == arinsal_a64::enc::Width::X64 {
                 SUPER_TMP
             } else {
-                Gpr::w(14)
+                Gpr::w(SUPER_TMP.number)
             };
             self.code.emit(|e| {
                 e.mov_const(tmp, value)?;

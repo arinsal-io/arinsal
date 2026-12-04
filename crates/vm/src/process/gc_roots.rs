@@ -102,12 +102,12 @@ impl Process {
             && self.heap.abi.sig_qs.recv_mrk_blk.is_null()
             && self.dictionary.is_none()
             && self.heap.abi.group_leader.is_immed()
+            && self.heap.abi.parent.is_immed()
             && !self.heap.abi.seq_trace_token.is_pointer()
             // `fvalue` and `ftrace` are roots (erl_gc.c:2678-2690); a BIF that failed before
             // `erts_gc_after_bif_call_lhf` collects keeps its exception there.
             && !matches!(self.heap.abi.exc.fvalue & 3, 1 | 2)
             && !matches!(self.heap.abi.ftrace & 3, 1 | 2)
-            && self.apply_inline_len == 0
             && crate::proc_create::raw::erts_psd_get::<crate::erl_nfunc_sched::NativeFuncBox>(
                 &self.psd,
                 crate::proc_create::raw::ERTS_PSD_NFUNC_TRAP_WRAPPER,
@@ -244,8 +244,6 @@ impl Process {
         if let Some(dictionary) = self.dictionary.as_mut() {
             roots.push(dictionary.buckets_mut());
         }
-        let inline_len = usize::from(self.apply_inline_len);
-        roots.push(&mut self.apply_inline[..inline_len]);
         if let Some(argv) = crate::erl_nfunc_sched::erts_setup_nfunc_rootset(
             crate::proc_create::raw::erts_psd_get_mut(
                 &mut self.psd,
@@ -265,6 +263,11 @@ impl Process {
             // Port of erts/emulator/beam/erl_gc.c:2661 (setup_rootset), OTP-29.1.1.
             roots.push_term(&mut group_leader);
         }
+        // Port of erts/emulator/beam/erl_gc.c (setup_rootset: `&p->parent`), OTP-29.1.1.
+        let mut parent = self.heap.abi.parent;
+        if !parent.is_immed() {
+            roots.push_term(&mut parent);
+        }
         let mut extra_rootset = arinsal_term::GcRootSet::new();
         let stats = if hibernate {
             self.heap
@@ -279,6 +282,7 @@ impl Process {
         };
         drop((roots, extra_rootset));
         self.heap.abi.group_leader = group_leader;
+        self.heap.abi.parent = parent;
         self.heap.abi.seq_trace_token = seq_trace_token;
         if exc_rooted[0] {
             self.heap.abi.exc.fvalue = exc_roots[0].tagged_word();

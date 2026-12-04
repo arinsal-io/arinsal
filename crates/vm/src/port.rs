@@ -10,7 +10,7 @@ use arinsal_etf::OwnedTerm;
 use arinsal_sched::{Pid, Scheduler};
 use arinsal_term::message::MessageHeapBuilder;
 use arinsal_term::{
-    HeapAlloc, ProcessHeap, Term, TermBuilder, TermKind, VecHeap, copy_term, global_atoms, to_owned,
+    HeapAlloc, Term, TermBuilder, TermKind, VecHeap, copy_term, global_atoms, to_owned,
 };
 use parking_lot::Mutex;
 pub(crate) use raw::{PortDataCell, PortRelease};
@@ -1125,21 +1125,6 @@ fn options(t: Term) -> Option<PortOptions> {
     }
     Some(opts)
 }
-// Port of erts/emulator/beam/io.c (deliver_port_data), OTP-29.1.1.
-fn publish(scheduler: &Scheduler<Process>, owner: Pid, port: Term, msg: Term) {
-    let Ok(envelope) = Message::copy_from(msg) else {
-        return;
-    };
-    let _ = scheduler.send(port, owner, envelope);
-}
-fn output_heap_words(byte_len: usize, binary: bool, overhead: usize) -> usize {
-    if binary {
-        byte_len / 4 + overhead
-    } else {
-        // A list byte per output byte needs two young-heap words per cons cell.
-        byte_len.saturating_mul(2).saturating_add(overhead)
-    }
-}
 // Port of erts/emulator/beam/io.c:3304 (deliver_result), OTP-29.1.1.
 fn deliver_result(
     scheduler: &Scheduler<Process>,
@@ -1972,7 +1957,8 @@ fn port_id(process: &Process, term: Term) -> Option<Term> {
         return Some(term);
     }
     let name = term.as_atom()?;
-    process.runtime.reg.whereis_port(name)
+    let id = crate::natives::register::erts_whereis_name_to_id(process, name);
+    id.is_port().then_some(id)
 }
 
 /// `prt->common.id` when `sig_lookup_port` found the port; `None` when it did not.
@@ -2871,7 +2857,7 @@ pub(crate) fn port_info(
     let id = match (port.is_port(), port.as_atom()) {
         (true, _) => port,
         (false, Some(name)) => {
-            let Some(id) = process.runtime.reg.whereis_port(name) else {
+            let Some(id) = port_id(process, Term::atom(name)) else {
                 return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
             };
             id

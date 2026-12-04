@@ -134,8 +134,8 @@ mod export_trap_tests {
 
         // A collection while the process is scheduled out (copy_out_registers, then
         // copy_in_registers at the next schedule-in): the saved X registers are the roots.
-        let live = process.gc_live;
-        process.heap.abi.arity = live as u8;
+        let live = usize::from(process.heap.abi.arity);
+        similar_asserts::assert_eq!(live, trap.args.len());
         process.copy_out_registers(&reg);
         crate::proc_create::raw::collect_arg_reg(&mut process, live);
         reg.fill(Term::NIL);

@@ -1847,14 +1847,20 @@ fn nif_api2_halt_callback_and_delay_match_erts() {
         &format!(
             r#"
             #include "erl_nif.h"
+            #include <stdatomic.h>
             #include <stdio.h>
             #include <time.h>
             static const char *path = "{marker_literal}";
+            static atomic_bool halting;
             static void record(const char *event) {{
                 FILE *file = fopen(path, "a");
                 if (file) {{ fprintf(file, "%s\n", event); fclose(file); }}
             }}
-            static void on_halt(void *data) {{ (void)data; record("on_halt"); }}
+            static void on_halt(void *data) {{
+                (void)data;
+                record("on_halt");
+                atomic_store(&halting, 1);
+            }}
             static ERL_NIF_TERM slow(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {{
                 (void)argc; (void)argv;
                 struct timespec delay = {{0, 150000000}};
@@ -1863,40 +1869,58 @@ fn nif_api2_halt_callback_and_delay_match_erts() {
                 record("call_done");
                 return enif_make_atom(env, "ok");
             }}
+            static ERL_NIF_TERM sync_call(ErlNifEnv *env, const ERL_NIF_TERM argv[],
+                                          const char *started, const char *done) {{
+                ErlNifPid parent;
+                if (!enif_get_local_pid(env, argv[0], &parent)
+                    || !enif_send(env, &parent, NULL, enif_make_atom(env, started))) {{
+                    return enif_make_badarg(env);
+                }}
+                struct timespec tick = {{0, 1000000}};
+                while (!atomic_load(&halting)) nanosleep(&tick, NULL);
+                struct timespec delay = {{0, 150000000}};
+                nanosleep(&delay, NULL);
+                record(done);
+                return enif_make_atom(env, "ok");
+            }}
+            static ERL_NIF_TERM sync_cpu(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {{
+                (void)argc;
+                return sync_call(env, argv, "cpu_started", "cpu_done");
+            }}
+            static ERL_NIF_TERM sync_io(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {{
+                (void)argc;
+                return sync_call(env, argv, "io_started", "io_done");
+            }}
             static int load(ErlNifEnv *env, void **priv, ERL_NIF_TERM info) {{
                 (void)priv; (void)info;
                 if (enif_set_option(env, ERL_NIF_OPT_DELAY_HALT) != 0) return 1;
                 return enif_set_option(env, ERL_NIF_OPT_ON_HALT, on_halt) != 0;
             }}
             static ErlNifFunc funcs[] = {{
-                {{"slow", 0, slow, ERL_NIF_DIRTY_JOB_CPU_BOUND}}
+                {{"slow", 0, slow, ERL_NIF_DIRTY_JOB_CPU_BOUND}},
+                {{"sync_cpu", 1, sync_cpu, ERL_NIF_DIRTY_JOB_CPU_BOUND}},
+                {{"sync_io", 1, sync_io, ERL_NIF_DIRTY_JOB_IO_BOUND}}
             }};
             ERL_NIF_INIT({module}, funcs, load, NULL, NULL, NULL)
             "#
         ),
     );
     let source = format!(
-        "-module({module}).\n-export([run/0, slow/0]).\n-nifs([slow/0]).\nrun() -> ok = erlang:load_nif(\"{}\", []), spawn(fun() -> slow() end), receive after 20 -> erlang:halt(0, []) end.\nslow() -> erlang:nif_error(undef).\n",
-        library.display()
+        "-module({module}).\n\
+         -export([run/0, run_synced/0, slow/0, sync_cpu/1, sync_io/1]).\n\
+         -nifs([slow/0, sync_cpu/1, sync_io/1]).\n\
+         run() -> ok = erlang:load_nif(\"{library}\", []), spawn(fun() -> slow() end), receive after 20 -> erlang:halt(0, []) end.\n\
+         run_synced() -> ok = erlang:load_nif(\"{library}\", []), Parent = self(),\n\
+             spawn(fun() -> sync_cpu(Parent) end), spawn(fun() -> sync_io(Parent) end),\n\
+             receive cpu_started -> ok end, receive io_started -> ok end, erlang:halt(0, []).\n\
+         slow() -> erlang:nif_error(undef).\n\
+         sync_cpu(_) -> erlang:nif_error(undef).\n\
+         sync_io(_) -> erlang:nif_error(undef).\n",
+        library = library.display()
     );
     compile_beam(&erl, &dir, module, &source);
 
-    let run_child = |program: &str, args: &[&str], label: &str| {
-        let output = Command::new("timeout")
-            .arg(CHILD_HANG_LIMIT_SECS)
-            .arg(program)
-            .args(args)
-            .output()
-            .unwrap_or_else(|error| panic!("start {label}: {error}"));
-        assert!(
-            output.status.success(),
-            "{label} exited with {}: {}{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        std::fs::read_to_string(&marker).unwrap_or_default()
-    };
+    let run_child = |program, args: &[&str], label| halt_child(program, args, label, &marker);
     let expected = run_child(
         "erl",
         &[
@@ -1946,7 +1970,121 @@ fn nif_api2_halt_callback_and_delay_match_erts() {
         expected.contains("on_halt\n"),
         "missing on-halt callback: {expected:?}"
     );
+    for (program, label) in [
+        ("erl", "erl synchronized halt child"),
+        (arinsal.to_str().unwrap(), "Arinsal synchronized halt child"),
+    ] {
+        std::fs::remove_file(&marker).unwrap();
+        let events = run_child(
+            program,
+            &[
+                "+S",
+                "2:2",
+                "-noshell",
+                "-pa",
+                dir.to_str().unwrap(),
+                "-eval",
+                &format!("{module}:run_synced()."),
+            ],
+            label,
+        );
+        let mut lines = events.lines();
+        similar_asserts::assert_eq!(lines.next(), Some("on_halt"), "{label}");
+        let mut completed: Vec<_> = lines.collect();
+        completed.sort_unstable();
+        similar_asserts::assert_eq!(completed, ["cpu_done", "io_done"], "{label}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn halt_child(program: &str, args: &[&str], label: &str, marker: &Path) -> String {
+    let output = Command::new("timeout")
+        .arg(CHILD_HANG_LIMIT_SECS)
+        .arg(program)
+        .args(args)
+        .output()
+        .unwrap_or_else(|error| panic!("start {label}: {error}"));
+    assert!(
+        output.status.success(),
+        "{label} exited with {}: {}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::read_to_string(marker).unwrap_or_default()
+}
+
+#[test]
+fn nif_api2_on_halt_callbacks_follow_load_and_close_order() {
+    let Ok(erl) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping on-halt callback order test");
+        return;
+    };
+    let dir = work_dir("nif_api2_halt_order");
+    let marker = dir.join("callbacks.log");
+    let marker_literal = marker
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    for module in ["halt_first", "halt_purged", "halt_last"] {
+        let library = compile_so(
+            &dir,
+            module,
+            &format!(
+                r#"
+                #include "erl_nif.h"
+                #include <stdio.h>
+                static void on_halt(void *data) {{
+                    (void)data;
+                    FILE *file = fopen("{marker_literal}", "a");
+                    if (file) {{ fputs("{module}\n", file); fclose(file); }}
+                }}
+                static int load(ErlNifEnv *env, void **priv, ERL_NIF_TERM info) {{
+                    (void)priv; (void)info;
+                    return enif_set_option(env, ERL_NIF_OPT_ON_HALT, on_halt) != 0;
+                }}
+                static ERL_NIF_TERM ping(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {{
+                    (void)argc; (void)argv;
+                    return enif_make_atom(env, "ok");
+                }}
+                static ErlNifFunc funcs[] = {{{{"ping", 0, ping, 0}}}};
+                ERL_NIF_INIT({module}, funcs, load, NULL, NULL, NULL)
+                "#
+            ),
+        );
+        compile_beam(
+            &erl,
+            &dir,
+            module,
+            &format!(
+                "-module({module}).\n-export([load/0, ping/0]).\n-nifs([ping/0]).\n\
+                 load() -> ok = erlang:load_nif(\"{}\", []), ping().\n\
+                 ping() -> erlang:nif_error(undef).\n",
+                library.display()
+            ),
+        );
+    }
+    let args = [
+        "+S",
+        "2:2",
+        "-noshell",
+        "-pa",
+        dir.to_str().unwrap(),
+        "-eval",
+        "ok = halt_first:load(), ok = halt_purged:load(), ok = halt_last:load(), \
+         true = code:delete(halt_purged), code:purge(halt_purged), erlang:halt(0, []).",
+    ];
+    let expected = halt_child("erl", &args, "erl halt order child", &marker);
+    std::fs::remove_file(&marker).unwrap();
+    let arinsal = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/arinsal");
+    let actual = halt_child(
+        arinsal.to_str().unwrap(),
+        &args,
+        "Arinsal halt order child",
+        &marker,
+    );
+    similar_asserts::assert_eq!(expected, "halt_last\nhalt_first\n");
+    similar_asserts::assert_eq!(actual, expected);
 }
 
 /// `enif_self`, `enif_send` and `enif_whereis_pid` from a scheduler and from a NIF-created

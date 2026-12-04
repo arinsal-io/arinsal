@@ -11,7 +11,6 @@ const C_P: Gpr = Gpr::x(21);
 const ARG1: Gpr = Gpr::x(0);
 const ARG2: Gpr = Gpr::x(1);
 const TMP1: Gpr = Gpr::x(8);
-const SUPER_TMP: Gpr = Gpr::x(17);
 
 impl BeamModuleAssembler {
     /// `normal_exit`: the CP at the bottom of every process's stack (`beam_normal_exit`).
@@ -25,7 +24,6 @@ impl BeamModuleAssembler {
         emit_enter_runtime(&mut self.code, 6, update)?;
         // emit_proc_lc_unrequire / emit_proc_lc_require compile to nothing without
         // ERTS_ENABLE_LOCK_CHECK.
-        let do_exit_process = crate::rt::addr(crate::raw::erts_do_exit_process as *const ()) as u64;
         self.code.emit(|e| {
             // `EXC_NORMAL` (error.h): EXC_EXIT with the `normal` index.
             e.mov_const(
@@ -38,10 +36,11 @@ impl BeamModuleAssembler {
             e.mov_const(
                 ARG2,
                 arinsal_term::Term::atom(arinsal_term::atoms::NORMAL).tagged_word(),
-            )?;
-            e.mov_const(SUPER_TMP, do_exit_process)?;
-            e.blr(SUPER_TMP)
+            )
         })?;
+        self.fragment_call(crate::rt::addr(
+            crate::raw::erts_do_exit_process as *const (),
+        ))?;
         emit_leave_runtime(&mut self.code, 6, update)?;
         self.fragment_branch(self.yield_fragments.do_schedule)
     }
@@ -53,13 +52,10 @@ impl BeamModuleAssembler {
     pub fn emit_continue_exit(&mut self) -> Result<(), ModuleError> {
         let update = Update::REDUCTIONS.union(Update::HEAP_ALLOC);
         emit_enter_runtime(&mut self.code, 0, update)?;
-        let continue_exit_process =
-            crate::rt::addr(crate::raw::erts_continue_exit_process as *const ()) as u64;
-        self.code.emit(|e| {
-            e.mov_reg(ARG1, C_P)?;
-            e.mov_const(SUPER_TMP, continue_exit_process)?;
-            e.blr(SUPER_TMP)
-        })?;
+        self.code.emit(|e| e.mov_reg(ARG1, C_P))?;
+        self.fragment_call(crate::rt::addr(
+            crate::raw::erts_continue_exit_process as *const (),
+        ))?;
         emit_leave_runtime(&mut self.code, 0, update)?;
         self.fragment_branch(self.yield_fragments.do_schedule)
     }

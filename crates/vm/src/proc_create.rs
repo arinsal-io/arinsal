@@ -187,15 +187,6 @@ pub struct Process {
     pub(crate) psd: std::sync::atomic::AtomicPtr<raw::ErtsPSD>,
     /// The erts process dictionary pointer is part of the hot process structure.
     pub(crate) dictionary: Option<ProcDict>,
-    /// The arm Rust process_main's next native entry: its `c_p->i` until arm's process_main is
-    /// generated. On x86 the one word is `c_p->i` itself (`heap.abi.i`), written by the yield
-    /// sites and context_switch* as in erts.
-    ///
-    /// One word, zero for none, which another thread reads without the main lock
-    /// (`profile_runnable_proc` reads `p->i`).
-    // Last BEAM live operand or call arity for allocation instructions without one.
-    pub(crate) gc_live: usize,
-    pub(crate) gc_deferred: bool,
     pub(crate) stats: ProcessStats,
     // ---- processes and messages ----
     /// The runtime system the process belongs to; erts has one per node and no process
@@ -207,10 +198,6 @@ pub struct Process {
     pub(crate) scheduler_data: arinsal_sched::ProcSchedData<Process>,
     /// The process's outer signal queue: native `loop_rec` probes it and fetches messages.
     signal_probe: Option<arinsal_sched::SignalProbe<crate::process::Message>>,
-    /// The interpreter returned only to hand control to `native_pc`; the slice continues.
-    pub(crate) native_transfer: bool,
-    /// Native continuation to install after an interpreted external call returns.
-    pub(crate) native_resume_after_call: Option<usize>,
     pub(crate) inbox: process::MessageQueue,
     /// `ERTS_P_LINKS(p)`: links are embedded in the process block in erts.
     pub(crate) links: LinkTree,
@@ -218,21 +205,8 @@ pub struct Process {
     pub(crate) monitors: MonitorTree,
     /// `ERTS_P_LT_MONITORS(p)`: target monitor list embedded in the process block in erts.
     pub(crate) lt_monitors: TargetMonitorList,
-    /// `p->dirty_sys_tasks`: replies pending dirty system execution.
-    pub(crate) dirty_sys_tasks: arinsal_sched::DirtySysTasks,
-    /// `p->parent` when the spawning process is external.
-    pub(crate) parent_external: Option<Box<arinsal_etf::OwnedTerm>>,
     /// Receive-timeout pause for the active suspends (`ErtsPausedProcTimer`).
     pub(crate) timer_pause: Option<crate::process::TimerPause>,
-    /// `p->parent` (erl_process.c:12756): the spawning process, `None` (`undefined`) for the
-    /// first process; a remote parent's external pid is `parent_external`.
-    pub(crate) parent: Option<arinsal_sched::Pid>,
-    /// Outermost `apply` operands that must stay GC roots.
-    pub(crate) apply_inline: [Term; 3],
-    pub(crate) apply_inline_len: u8,
-    /// `header.arity` already holds the live X register count of the resumed native
-    /// continuation. Unset, the next native entry is a call and takes the function's arity.
-    pub(crate) native_arity_set: bool,
 }
 // SAFETY: ProcessHeader pointers refer only to this process's stable heap/code allocations.
 // The scheduler transfers exclusive ownership of each Process between workers.
@@ -586,7 +560,6 @@ impl Process {
         let mut process = Self::write_heap(runtime, heap);
         // Port of erts/emulator/beam/erl_process.c (erl_create_process: c_p->arity = arg
         // count): a collection before the first run must keep the initial arguments alive.
-        process.gc_live = x_registers;
         process.set_arity_arg_reg(x_registers);
         process
     }
@@ -625,25 +598,15 @@ impl Process {
             heap,
             psd: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             dictionary: None,
-            gc_live: 0,
-            gc_deferred: false,
             stats: ProcessStats::default(),
             runtime,
             scheduler_data: arinsal_sched::ProcSchedData::default(),
             signal_probe: None,
-            native_transfer: false,
-            native_resume_after_call: None,
             inbox: process::MessageQueue::default(),
             links: LinkTree::default(),
             monitors: MonitorTree::default(),
             lt_monitors: TargetMonitorList::default(),
-            dirty_sys_tasks: Default::default(),
-            parent_external: None,
             timer_pause: None,
-            parent: None,
-            apply_inline: [Term::NIL, Term::NIL, Term::NIL],
-            apply_inline_len: 0,
-            native_arity_set: false,
         };
         process.clear_native_resume();
         #[cfg(feature = "pf-mem-counters")]
@@ -695,8 +658,6 @@ impl Process {
     }
 
     fn ensure_objv_cost(&mut self, words: usize, objv: &mut [Term]) -> u32 {
-        let live = objv.len();
-        self.gc_live = live;
         let allocation_words = words + arinsal_term::S_RESERVED;
         // Port of erts/emulator/beam/erl_gc.h:132-139 (ERTS_IS_GC_DESIRED), OTP-29.1.1.
         if self.heap.free_words() >= allocation_words
@@ -736,10 +697,10 @@ pub(crate) enum EtsInsert {
     /// Objects copied into table form so far, before the table is locked.
     Copy {
         cursor: Term,
-        prepared: Vec<arinsal_ets::PreparedObject>,
+        prepared: Vec<crate::db::PreparedObject>,
     },
     /// The remaining objects were handed to the busy table; the result lands in the slot.
-    Global(arinsal_ets::InsertOutcome),
+    Global(crate::db::InsertOutcome),
 }
 
 /// Port of erts/emulator/beam/erl_process.c:14160 (erts_continue_exit_process trap state),
@@ -751,7 +712,7 @@ pub(crate) struct ExitCont {
     /// `proc_btm_rbt_yield_state_t` for a suspended timer-tree destruction.
     pub(crate) timer_yield_state: Option<arinsal_sched::BifTimerYieldState>,
     /// The deleting `DbTable` and its storage while `FREE_OWNED_TABLE` yields.
-    pub(crate) free_table: Option<arinsal_ets::OwnedTable>,
+    pub(crate) free_table: Option<crate::db::OwnedTable>,
     /// The exit phase to resume after a reduction or distribution yield.
     pub(crate) phase: ExitPhase,
     /// `trap_state->dep`: the `DistEntry` a distribution process held, taken at FREE and
@@ -849,90 +810,5 @@ mod saved_register_tests {
     }
 }
 
-#[cfg(test)]
-mod layout_report {
-    use super::*;
-    use std::mem::size_of;
-
-    /// Prints the size of `struct process` and of its largest members (`--nocapture`).
-    #[test]
-    #[ignore = "layout report"]
-    fn print_process_layout() {
-        let process = Process::new(crate::boot::test_runtime());
-        eprintln!("Process {}", size_of::<Process>());
-        eprintln!("  Process.heap.abi {}", size_of_val(&process.heap.abi));
-        eprintln!("  Process.psd {}", size_of_val(&process.psd));
-        eprintln!("  Process.heap {}", size_of_val(&process.heap));
-        eprintln!("  Process.dictionary {}", size_of_val(&process.dictionary));
-        eprintln!(
-            "  Process.heap.abi.seq_trace_clock {}",
-            size_of_val(&process.heap.abi.seq_trace_clock)
-        );
-        eprintln!(
-            "  Process.heap.abi.seq_trace_lastcnt {}",
-            size_of_val(&process.heap.abi.seq_trace_lastcnt)
-        );
-        eprintln!("  Process.gc_live {}", size_of_val(&process.gc_live));
-        eprintln!(
-            "  Process.reductions {}",
-            size_of_val(&process.heap.abi.fcalls)
-        );
-        eprintln!("  Process.reds {}", size_of_val(&process.heap.abi.reds));
-        eprintln!(
-            "  Process.gc_deferred {}",
-            size_of_val(&process.gc_deferred)
-        );
-        eprintln!("  Process.uniq {}", size_of_val(&process.heap.abi.uniq));
-        eprintln!("  Process.stats {}", size_of_val(&process.stats));
-        eprintln!("  Process.runtime {}", size_of_val(process.runtime));
-        eprintln!(
-            "  Process.signal_probe {}",
-            size_of_val(&process.signal_probe)
-        );
-        eprintln!(
-            "  Process.native_transfer {}",
-            size_of_val(&process.native_transfer)
-        );
-        eprintln!(
-            "  Process.native_resume_after_call {}",
-            size_of_val(&process.native_resume_after_call)
-        );
-        eprintln!("  Process.inbox {}", size_of_val(&process.inbox));
-        eprintln!("  Process.parent {}", size_of_val(&process.parent));
-        eprintln!(
-            "  Process.apply_inline {}",
-            size_of_val(&process.apply_inline)
-        );
-        eprintln!(
-            "  Process.apply_inline_len {}",
-            size_of_val(&process.apply_inline_len)
-        );
-        eprintln!(
-            "  Process.native_arity_set {}",
-            size_of_val(&process.native_arity_set)
-        );
-        eprintln!("ProcessHeader {}", size_of::<ProcessHeader>());
-        eprintln!("ProcessHeap {}", size_of::<ProcessHeap>());
-        eprintln!("Option<ProcDict> {}", size_of::<Option<ProcDict>>());
-        eprintln!("ProcessStats {}", size_of::<ProcessStats>());
-        eprintln!("MessageQueue {}", size_of::<crate::process::MessageQueue>());
-        eprintln!(
-            "Signal<Message> {}",
-            size_of::<arinsal_sched::Signal<crate::process::Message>>()
-        );
-        eprintln!(
-            "Event<Message> {}",
-            size_of::<arinsal_sched::Event<crate::process::Message>>()
-        );
-        eprintln!(
-            "SignalNode<Event<Message>> {}",
-            size_of::<
-                arinsal_term::message::SignalNode<arinsal_sched::Event<crate::process::Message>>,
-            >()
-        );
-        eprintln!(
-            "  Process.timer_pause {}",
-            size_of_val(&process.timer_pause)
-        );
-    }
-}
+#[cfg(all(test, target_arch = "x86_64"))]
+mod proc_layout_test;

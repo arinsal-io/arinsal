@@ -463,8 +463,7 @@ unsafe fn delete_process(p: *mut Process) {
         (*p).dictionary = None;
         (*p).heap.abi.exc.fvalue = Term::NIL.tagged_word();
         (*p).heap.abi.seq_trace_token = Term::NIL;
-        (*p).dirty_sys_tasks = Default::default();
-        (*p).parent_external = None;
+        drop(take_dirty_tasks(p));
         (*p).timer_pause = None;
         unblock_release_literal_area((*p).runtime, block_rla_ref);
     }
@@ -481,6 +480,7 @@ impl Drop for Process {
             &mut self.heap.abi.def_arg_reg,
         );
         destroy_psd(&mut self.psd);
+        drop(take_dirty_tasks(self));
         if self.heap.abi.msg_frag.is_some() {
             self.heap.clear_for_exit();
         }
@@ -507,7 +507,6 @@ pub(crate) fn initialize_spawned<'a>(
     let links = LinkTree::default();
     let monitors = MonitorTree::default();
     let lt_monitors = TargetMonitorList::default();
-    let apply_inline = [Term::NIL, Term::NIL, Term::NIL];
 
     let process = slot.as_mut_ptr();
     // SAFETY: the scheduler allocated this slot for exactly one Process and has not made it
@@ -529,26 +528,16 @@ pub(crate) fn initialize_spawned<'a>(
         (*process).heap.abi.arg_reg = (&raw mut (*process).heap.abi.def_arg_reg).cast();
         std::ptr::addr_of_mut!((*process).psd).write(AtomicPtr::new(std::ptr::null_mut()));
         std::ptr::addr_of_mut!((*process).dictionary).write(None);
-        std::ptr::addr_of_mut!((*process).gc_live).write(x_registers);
-        std::ptr::addr_of_mut!((*process).gc_deferred).write(false);
         std::ptr::addr_of_mut!((*process).stats).write(stats);
         std::ptr::addr_of_mut!((*process).runtime).write(runtime);
         std::ptr::addr_of_mut!((*process).scheduler_data)
             .write(arinsal_sched::ProcSchedData::default());
         std::ptr::addr_of_mut!((*process).signal_probe).write(None);
-        std::ptr::addr_of_mut!((*process).native_transfer).write(false);
-        std::ptr::addr_of_mut!((*process).native_resume_after_call).write(None);
         std::ptr::addr_of_mut!((*process).inbox).write(inbox);
         std::ptr::addr_of_mut!((*process).links).write(links);
         std::ptr::addr_of_mut!((*process).monitors).write(monitors);
         std::ptr::addr_of_mut!((*process).lt_monitors).write(lt_monitors);
-        std::ptr::addr_of_mut!((*process).dirty_sys_tasks).write(Default::default());
-        std::ptr::addr_of_mut!((*process).parent_external).write(None);
         std::ptr::addr_of_mut!((*process).timer_pause).write(None);
-        std::ptr::addr_of_mut!((*process).parent).write(None);
-        std::ptr::addr_of_mut!((*process).apply_inline).write(apply_inline);
-        std::ptr::addr_of_mut!((*process).apply_inline_len).write(0);
-        std::ptr::addr_of_mut!((*process).native_arity_set).write(false);
 
         #[cfg(feature = "pf-mem-counters")]
         if min_heap == 233 {
@@ -682,24 +671,32 @@ pub(crate) fn set_process_flag(c_p: *mut Process, flag: u32, on: bool) {
     unsafe { (*c_p).heap.set_flag(flag, on) };
 }
 
+/// The owned list at `p->dirty_sys_tasks`, reached with MAIN held.
+// Port of erts/emulator/beam/erl_process.h (struct process), OTP-29.1.1.
+unsafe fn dirty_sys_tasks<'a>(c_p: *mut Process) -> &'a mut arinsal_sched::DirtySysTasks {
+    // SAFETY: the live slot holds the nullable pointer represented by DirtySysTasks.
+    // The caller holds MAIN or owns the process and keeps the borrow exclusive.
+    unsafe { &mut *(&raw mut (*c_p).heap.abi.dirty_sys_tasks).cast() }
+}
+
 /// Push a task onto the MAIN-owned dirty system tasks.
 // Port of erts/emulator/beam/erl_process.c (save_dirty_task, erts_execute_dirty_system_task),
 // OTP-29.1.1.
 pub(crate) fn save_dirty_task(c_p: *mut Process, task: arinsal_sched::SysTask) {
     // SAFETY: MAIN covers the live process's dirty system tasks.
-    unsafe { (*c_p).dirty_sys_tasks.push(task) };
+    unsafe { dirty_sys_tasks(c_p).push(task) };
 }
 
 /// Detach the dirty system tasks under MAIN before replying.
 pub(crate) fn take_dirty_tasks(c_p: *mut Process) -> arinsal_sched::DirtySysTasks {
     // SAFETY: MAIN covers the live process's dirty system tasks.
-    unsafe { std::mem::take(&mut (*c_p).dirty_sys_tasks) }
+    unsafe { std::mem::take(dirty_sys_tasks(c_p)) }
 }
 
 /// Pop a dirty task for exit cleanup, before inspecting the STATUS queues.
 pub(crate) fn pop_dirty_task(c_p: *mut Process) -> Option<arinsal_sched::SysTask> {
     // SAFETY: MAIN covers the live process's dirty system tasks.
-    unsafe { (*c_p).dirty_sys_tasks.pop() }
+    unsafe { dirty_sys_tasks(c_p).pop() }
 }
 
 /// Read the reductions for dirty system work under MAIN.
@@ -893,6 +890,7 @@ pub(crate) fn garbage_collect_literals(c_p: *mut Process, fcalls: i32) -> i32 {
         let mut fvalue = crate::native_hooks::from_raw(heap.abi.exc.fvalue);
         let mut ftrace = crate::native_hooks::from_raw(heap.abi.ftrace);
         let mut group_leader = heap.abi.group_leader;
+        let mut parent = heap.abi.parent;
         let mut seq_trace_token = heap.abi.seq_trace_token;
         let mut roots = arinsal_term::GcRootSet::new();
         if let Some(dictionary) = &mut (*c_p).dictionary {
@@ -903,6 +901,9 @@ pub(crate) fn garbage_collect_literals(c_p: *mut Process, fcalls: i32) -> i32 {
             roots.push_term(&mut seq_trace_token);
         }
         roots.push_term(&mut group_leader);
+        if !parent.is_immed() {
+            roots.push_term(&mut parent);
+        }
         roots.push_term(&mut fvalue);
         roots.push_term(&mut ftrace);
         crate::receive::raw::put_recv_marker_refs(heap.abi.sig_qs.recv_mrk_blk, &mut roots);
@@ -912,12 +913,12 @@ pub(crate) fn garbage_collect_literals(c_p: *mut Process, fcalls: i32) -> i32 {
         )) {
             roots.push(argv);
         }
-        roots.push(&mut (&mut (*c_p).apply_inline)[..usize::from((*c_p).apply_inline_len)]);
         heap.garbage_collect_literals(area, old_words, &mut roots);
         drop(roots);
         heap.abi.exc.fvalue = fvalue.word();
         heap.abi.ftrace = ftrace.word();
         heap.abi.group_leader = group_leader;
+        heap.abi.parent = parent;
         heap.abi.seq_trace_token = seq_trace_token;
         heap.used_words()
     };
@@ -1377,11 +1378,8 @@ pub(crate) fn continue_exit_process(c_p: *mut Process, esdp: &crate::process::Er
 
 // Port of erts/emulator/beam/erl_process.c:14405-14486 (ERTS_CONTINUE_EXIT_FREE), OTP-29.1.1.
 fn exit_free(c_p: *mut Process, esdp: &crate::process::ErtsSchedulerData, state: &mut ExitCont) {
-    use arinsal_sched::proc_flags;
-
     let runtime = process_runtime(c_p);
     let process = bif_process_fields(c_p.cast());
-    let pid = process.pid();
     if process_flags_word(c_p) & arinsal_term::pflags::F_USING_DDLL != 0 {
         let scheduler = runtime
             .scheduler_arc()
@@ -1389,16 +1387,8 @@ fn exit_free(c_p: *mut Process, esdp: &crate::process::ErtsSchedulerData, state:
         crate::ddll::proc_dead(runtime, &scheduler, process);
         set_process_flag(c_p, arinsal_term::pflags::F_USING_DDLL, false);
     }
-    if process.exit_flags().load(Ordering::Acquire) & proc_flags::REG != 0
-        && let Ok(scheduler) = runtime.scheduler()
-        && let Some(index) = scheduler.registered_atom_index(pid)
-    {
-        let name = Atom(index);
-        let mut table = runtime.reg.write();
-        if matches!(table.fetch(name), Some(crate::register::RegId::Proc(owner)) if owner == pid) {
-            table.erase(name);
-            scheduler.clear_registered_atom_index(pid, index);
-        }
+    if process.registered_name().is_some() {
+        crate::natives::register::erts_unregister_name(runtime, process, None);
     }
     // SAFETY: MAIN covers detaching these collections before process table deletion.
     unsafe {
@@ -1452,7 +1442,8 @@ fn exit_cleanup_sys_tasks(c_p: *mut Process, esdp: &crate::process::ErtsSchedule
         .load(Ordering::Acquire);
     // SAFETY: MAIN covers the dirty tasks and fcalls; no reference spans task execution.
     unsafe {
-        if state & arinsal_sched::psflg::SYS_TASKS == 0 && (*c_p).dirty_sys_tasks.is_empty() {
+        if state & arinsal_sched::psflg::SYS_TASKS == 0 && (*c_p).heap.abi.dirty_sys_tasks.is_null()
+        {
             return true;
         }
         let in_reds = (*c_p).heap.abi.fcalls.max(0);
@@ -1691,14 +1682,11 @@ pub(crate) fn receive_probe_from_header<'a>(
 #[unsafe(no_mangle)]
 pub extern "C" fn beam_jit_wait_locked(c_p: *mut arinsal_beamasm::ProcessHeader, cp: usize) {
     let probe = receive_probe_from_header(c_p);
-    let process = c_p.cast::<Process>();
     // SAFETY: generated wait runs with MAIN held. The fields written here are separate
     // from the signal probe, and the receive lock is held until the ACTIVE check is done.
     unsafe {
         (*c_p).flags &= !arinsal_term::pflags::F_DELAY_GC;
-        (*process).gc_live = 0;
         (*c_p).arity = 0;
-        (*process).native_arity_set = true;
         if probe.receive_timer().load(Ordering::Acquire) != crate::erl_process::PTMR_TIMEDOUT {
             arinsal_sched::erts_wait_clear_active(probe.proc_state());
         }

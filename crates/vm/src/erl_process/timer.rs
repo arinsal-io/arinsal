@@ -959,9 +959,9 @@ fn proc_timeout_common<T: crate::Task>(
             {
                 return false;
             }
-            process.shared.input.take_receive_lock();
+            process.sig_inq().take_receive_lock();
             let state = process.proc_state().load(Ordering::Acquire);
-            process.shared.input.release_receive_lock();
+            process.sig_inq().release_receive_lock();
             if state & (crate::psflg::ACTIVE | crate::psflg::EXITING) == 0 {
                 esdp.run_queue.schedule_process(process, Some(state), 0);
             }
@@ -1676,7 +1676,7 @@ mod tests {
 
         wheel.bump_timers(10);
         let node = process
-            .input
+            .sig_inq()
             .fetch_first(process.proc_state())
             .0
             .expect("timer message");

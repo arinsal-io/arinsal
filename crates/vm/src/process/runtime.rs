@@ -46,7 +46,7 @@ pub(crate) struct Runtime {
     /// Port identifier table's free id ring, like `erts_port.ptab`.
     pub(crate) port_ids: PtabIdRing,
     /// `erl_db.c` table operations use the table and name-bucket locks directly.
-    pub(crate) ets: arinsal_ets::Db,
+    pub(crate) ets: crate::db::Db,
     // g_proc_sched: suspend counts and the status other processes can observe.
     /// Asynchronous suspends of a running process that it has not yet acted on.
     // Port of erts/emulator/beam/erl_process.c:9013 (`erts_internal_suspend_process_2` pending suspend), OTP-29.1.1.
@@ -219,20 +219,6 @@ impl Runtime {
     pub(crate) fn process_alive(&self, pid: Pid) -> bool {
         self.scheduler()
             .is_ok_and(|scheduler| scheduler.lookup(pid))
-    }
-
-    /// Publish that `pid` now owns `bit`. False when that process has already finished
-    /// exit cleanup of `bit` (erl_process.c tests the word under the process lock; the
-    /// caller rolls the table update back).
-    pub(crate) fn publish_proc_flag(&self, pid: Pid, bit: u32) -> bool {
-        let Ok(scheduler) = self.scheduler() else {
-            return false;
-        };
-        scheduler
-            .with_proc_flags(pid, |flags| {
-                !proc_flags::finished(flags, bit) && proc_flags::publish(flags, bit)
-            })
-            .unwrap_or(false)
     }
 
     /// Status of another process, derived from its scheduling state when asked.

@@ -132,6 +132,7 @@ pub(crate) struct SetupConnDistCtrl {
     dflags: u64,
     creation: u32,
     setup_pid: Pid,
+    net_kernel: crate::ProcRef<Process>,
 }
 
 // Port of erts/emulator/beam/dist.c:5127 (erts_internal_create_dist_channel_3), OTP-29.1.1:
@@ -143,7 +144,13 @@ fn create_channel(process: &mut Process, args: &[Term]) -> Result<Term, VmError>
     let badarg_res = Ok(Term::atom(arinsal_term::atoms::BADARG));
     // `net_kernel` must be the true net_kernel (ERTS_PROC_GET_DIST_ENTRY == this entry).
     let runtime = process.runtime;
-    if runtime.reg.whereis_proc_str("net_kernel").is_none() || !node_tables::is_alive() {
+    let Some(net_kernel) = global_atoms()
+        .get("net_kernel")
+        .and_then(|name| crate::natives::register::whereis_process(process, name))
+    else {
+        return badarg_res;
+    };
+    if !node_tables::is_alive() {
         return badarg_res;
     }
     // Node name...
@@ -205,6 +212,7 @@ fn create_channel(process: &mut Process, args: &[Term]) -> Result<Term, VmError>
                 dflags: flags,
                 creation,
                 setup_pid: caller,
+                net_kernel,
             };
             if ctrlr == caller {
                 let res = setup_connection_distctrl(
@@ -266,6 +274,7 @@ fn create_channel(process: &mut Process, args: &[Term]) -> Result<Term, VmError>
                 flags,
                 creation,
                 caller,
+                &net_kernel,
                 busy_limit,
             )? {
                 runtime.ports.lookup_raw(port_id, |port| {
@@ -333,13 +342,11 @@ fn setup_connection_epiloge_rwunlock(
     flags: u64,
     creation: u32,
     setup_pid: Pid,
+    net_kernel: &crate::ProcRef<Process>,
     busy_limit: u64,
 ) -> Result<bool, VmError> {
     let runtime = crate::proc_create::raw::process_runtime(c_p);
     // Notify net_kernel about the new dist controller...
-    let Some(net_kernel) = runtime.reg.whereis_proc_str("net_kernel") else {
-        return Ok(false);
-    };
     notify_dist_ctrlr(c_p, net_kernel, ctrlr, node, setup_pid)?;
     entry.creation = creation;
     let visible = flags & 0x01 != 0; // DFLAG_PUBLISHED
@@ -455,6 +462,7 @@ fn setup_connection_distctrl(
         scdcp.dflags,
         scdcp.creation,
         scdcp.setup_pid,
+        &scdcp.net_kernel,
         busy_limit,
     );
     if !matches!(connected, Ok(true)) {
@@ -478,7 +486,7 @@ fn setup_connection_distctrl(
 
 fn notify_dist_ctrlr(
     c_p: *mut Process,
-    net_kernel: Pid,
+    net_kernel: &crate::ProcRef<Process>,
     ctrlr: Term,
     node: Term,
     setup_pid: Pid,
@@ -499,9 +507,8 @@ fn notify_dist_ctrlr(
         ])
         .map_err(|_| badarg())?;
     crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
-        arinsal_sched::erts_send_message(
+        arinsal_sched::erts_queue_system_message(
             esdp,
-            Term::atom(arinsal_term::atoms::SYSTEM),
             net_kernel,
             Message::from_heap_block(msg, heap),
         )
@@ -1580,7 +1587,11 @@ fn notify_auto_connect(
     entry_ref: u64,
 ) -> Result<bool, VmError> {
     let runtime = process.runtime;
-    let Some(net_kernel) = runtime.reg.whereis_proc_str("net_kernel") else {
+    let Some(net_kernel) = global_atoms().get("net_kernel").and_then(|name| {
+        Pid::from_term(crate::natives::register::erts_whereis_name_to_id(
+            process, name,
+        ))
+    }) else {
         let node = global_atoms().text(dep.sysname).ok_or_else(badarg)?;
         abort_pending_connection_locally(runtime, node, conn_id, entry_ref)?;
         return Ok(false);

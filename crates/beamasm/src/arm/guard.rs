@@ -1,4 +1,5 @@
 //! AArch64 emitters for Erlang guard tests, comparisons, and guard BIFs.
+//! Port of erts/emulator/beam/jit/arm/instr_common.cpp and instr_guard_bifs.cpp, OTP-29.1.1.
 
 use arinsal_a64::{
     buf::Label,
@@ -9,6 +10,7 @@ use arinsal_term::{
     raw::{Cons, Tuple, bitstring_extent, term_from_bits},
 };
 
+use super::beam_asm::SUPER_TMP;
 use crate::common::process;
 use crate::module::{ArgVal, BeamModuleAssembler, ModuleError};
 use crate::rt::{self, addr};
@@ -100,8 +102,9 @@ fn classify_eq_literal(term: Term) -> EqLiteral {
 
 /// Heap bitstring header tags (crates/term/src/lib.rs:120-121, erts `_TAG_HEADER_HEAP_BITS` and
 /// `HEADER_SUB_BITS`).
-const HEAP_BITS_HEADER: u64 = 0x20;
-const SUB_BITS_HEADER: u64 = 0x24;
+const HEAP_BITS_TAG: u16 = 0x20;
+const SUB_BITS_HEADER: u16 = 0x124;
+const BITSTRING_HEADER_MASK: u64 = 0x38;
 /// `MAP_HEADER_FLATMAP` (crates/term/src/lib.rs:126, erts `erl_map.h:185`).
 const MAP_HEADER_FLATMAP: u64 = 0x12c;
 /// The empty list / `[]` immediate word.
@@ -216,10 +219,11 @@ impl BeamModuleAssembler {
                 self.code.b_cond(Cond::Ne, fail)?;
             }
             InlineType::List => {
+                // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1180-1188, OTP-29.1.1.
                 self.code.emit(|e| e.tst_imm(src, 2))?;
-                self.code.emit(|e| e.mov_const(Gpr::x(14), 0x3b))?;
+                self.code.emit(|e| e.mov_const(SUPER_TMP, 0x3b))?;
                 self.code
-                    .emit(|e| e.ccmp_reg(src, Gpr::x(14), 4, Cond::Ne))?;
+                    .emit(|e| e.ccmp_reg(src, SUPER_TMP, 4, Cond::Ne))?;
                 self.code.b_cond(Cond::Ne, fail)?;
             }
             // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1121-1129 and beam_asm.hpp:1163-1167
@@ -255,7 +259,7 @@ impl BeamModuleAssembler {
                 )?;
                 self.code.emit(|e| e.and_imm(Gpr::x(0), src, !7))?;
                 self.code.emit(|e| e.ldr_uoff(tmp1, Gpr::x(0), 0))?;
-                self.emit_cmp_constant(tmp1, header, Gpr::x(14))?;
+                self.cmp_signed(tmp1, header as i64)?;
                 self.code.b_cond(Cond::Ne, fail)?;
             }
             InlineType::TaggedTuple => {
@@ -266,9 +270,7 @@ impl BeamModuleAssembler {
                 self.emit_boxed_check(source, src, fail)?;
                 self.code.emit(|e| e.and_imm(Gpr::x(0), src, !7))?;
                 self.code.emit(|e| e.ldp(tmp1, tmp2, Gpr::x(0), 0))?;
-                let tag_reg = self.source_reg_into(tag, Gpr::x(14))?;
-                self.code
-                    .emit(|e| e.cmp_reg(tmp2, tag_reg, arinsal_a64::enc::Shift::Lsl, 0))?;
+                self.cmp_arg(tmp2, tag)?;
                 self.code.emit(|e| e.mov_const(tmp3, header))?;
                 self.code.emit(|e| e.ccmp_reg(tmp1, tmp3, 0, Cond::Eq))?;
                 self.code.b_cond(Cond::Ne, fail)?;
@@ -418,7 +420,7 @@ impl BeamModuleAssembler {
                 }
                 self.emit_boxed_check(source, src, fail)?;
                 self.code.emit(|e| e.ldurh(Gpr::w(9), src, -2))?;
-                self.emit_cmp_constant(Gpr::x(9), ((arity as u64) << 8) | 0x14, Gpr::x(14))?;
+                self.cmp_signed(Gpr::x(9), (arity << 8) | 0x14)?;
                 self.code.b_cond(Cond::Ne, fail)?;
             }
         }
@@ -433,17 +435,6 @@ impl BeamModuleAssembler {
     ) -> Result<(), ModuleError> {
         if !source.always_boxed() {
             self.code.tbnz(reg, 0, fail)?;
-        }
-        Ok(())
-    }
-
-    fn emit_cmp_constant(&mut self, reg: Gpr, value: u64, scratch: Gpr) -> Result<(), ModuleError> {
-        if value <= 4095 {
-            self.code.emit(|e| e.cmp_imm(reg, value as u16, false))?;
-        } else {
-            self.code.emit(|e| e.mov_const(scratch, value))?;
-            self.code
-                .emit(|e| e.cmp_reg(reg, scratch, arinsal_a64::enc::Shift::Lsl, 0))?;
         }
         Ok(())
     }
@@ -606,7 +597,7 @@ impl BeamModuleAssembler {
             self.code.emit(|e| e.tst_imm(Gpr::x(8), 63))?;
             self.code.b_cond(Cond::Ne, not_tuple)?;
         }
-        self.emit_cmp_constant(Gpr::x(8), header, Gpr::x(14))?;
+        self.cmp_signed(Gpr::x(8), header as i64)?;
         self.code.b_cond(Cond::Ne, bad_arity)?;
         Ok(())
     }
@@ -649,15 +640,13 @@ impl BeamModuleAssembler {
         self.code
             .emit(|e| e.ldp(Gpr::x(8), Gpr::x(9), Gpr::x(0), 0))?;
         let correct_arity = self.code.new_label();
-        self.emit_cmp_constant(Gpr::x(8), header, Gpr::x(14))?;
+        self.cmp_signed(Gpr::x(8), header as i64)?;
         self.code.b_cond(Cond::Eq, correct_arity)?;
         self.code.emit(|e| e.tst_imm(Gpr::x(8), 63))?;
         self.code.b_cond(Cond::Eq, not_record)?;
         self.code.b(not_tuple)?;
         self.code.bind(correct_arity)?;
-        let tag_reg = self.source_reg_into(tag, Gpr::x(14))?;
-        self.code
-            .emit(|e| e.cmp_reg(Gpr::x(9), tag_reg, arinsal_a64::enc::Shift::Lsl, 0))?;
+        self.cmp_arg(Gpr::x(9), tag)?;
         self.code.b_cond(Cond::Ne, not_record)?;
         Ok(())
     }
@@ -970,29 +959,30 @@ impl BeamModuleAssembler {
             }
             EqLiteral::EmptyBinary => {
                 // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1792-1827 (empty binary
-                // test), OTP-29.1.1: a heap bitstring has size 0 in word 1, a sub-bitstring
-                // has start == end in words 2 and 3.
-                self.emit_tag_check_and_untag(2, mismatch)?;
-                let sub_bits = self.code.new_label();
-                let done = self.code.new_label();
-                self.code.emit(|e| e.ldr_uoff(Gpr::x(13), Gpr::x(12), 0))?;
-                self.code.emit(|e| e.and_imm(Gpr::x(13), Gpr::x(13), 63))?;
-                self.code
-                    .emit(|e| e.cmp_imm(Gpr::x(13), SUB_BITS_HEADER as u16, false))?;
-                self.code.b_cond(Cond::Eq, sub_bits)?;
-                self.code
-                    .emit(|e| e.cmp_imm(Gpr::x(13), HEAP_BITS_HEADER as u16, false))?;
+                // test), OTP-29.1.1.
+                let pointer = Gpr::x(0);
+                let header = Gpr::x(8);
+                let size = Gpr::x(9);
+                let end = Gpr::x(10);
+                let not_sub_bits = self.code.new_label();
+                self.emit_is_boxed(mismatch, value)?;
+                self.code.emit(|e| {
+                    e.and_imm(pointer, value, !7)?;
+                    e.ldp(header, size, pointer, 0)?;
+                    e.cmp_imm(header, SUB_BITS_HEADER, false)
+                })?;
+                self.code.b_cond(Cond::Ne, not_sub_bits)?;
+                self.code.emit(|e| {
+                    e.ldp(size, end, pointer, 16)?;
+                    e.sub_reg(size, end, size, arinsal_a64::enc::Shift::Lsl, 0)
+                })?;
+                self.code.bind(not_sub_bits)?;
+                self.code.emit(|e| {
+                    e.and_imm(header, header, BITSTRING_HEADER_MASK)?;
+                    e.cmp_imm(header, HEAP_BITS_TAG, false)?;
+                    e.ccmp_imm(size, 0, 0, Cond::Eq)
+                })?;
                 self.code.b_cond(Cond::Ne, mismatch)?;
-                self.code.emit(|e| e.ldr_uoff(Gpr::x(13), Gpr::x(12), 8))?;
-                self.code.cbnz(Gpr::x(13), mismatch)?;
-                self.code.b(done)?;
-                self.code.bind(sub_bits)?;
-                self.code.emit(|e| e.ldr_uoff(Gpr::x(13), Gpr::x(12), 16))?;
-                self.code.emit(|e| e.ldr_uoff(Gpr::x(14), Gpr::x(12), 24))?;
-                self.code
-                    .emit(|e| e.cmp_reg(Gpr::x(13), Gpr::x(14), arinsal_a64::enc::Shift::Lsl, 0))?;
-                self.code.b_cond(Cond::Ne, mismatch)?;
-                self.code.bind(done)?;
             }
             EqLiteral::EmptyMap => {
                 // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1828-1846 (empty map
@@ -1037,10 +1027,7 @@ impl BeamModuleAssembler {
 
     /// Branches to `mismatch` unless x13 holds `word`.
     fn emit_word_match(&mut self, word: u64, mismatch: Label) -> Result<(), ModuleError> {
-        self.code.emit(|e| {
-            e.mov_const(Gpr::x(14), word)?;
-            e.cmp_reg(Gpr::x(13), Gpr::x(14), arinsal_a64::enc::Shift::Lsl, 0)
-        })?;
+        self.cmp_signed(Gpr::x(13), word as i64)?;
         self.code.b_cond(Cond::Ne, mismatch)?;
         Ok(())
     }
@@ -1073,20 +1060,20 @@ impl BeamModuleAssembler {
         } else if (-4095..0).contains(&value) {
             self.code.emit(|e| e.cmn_imm(reg, (-value) as u16, false))?;
         } else {
-            self.mov_value(Gpr::x(17), value as u64)?;
+            self.mov_value(SUPER_TMP, value as u64)?;
             self.code
-                .emit(|e| e.cmp_reg(reg, Gpr::x(17), arinsal_a64::enc::Shift::Lsl, 0))?;
+                .emit(|e| e.cmp_reg(reg, SUPER_TMP, arinsal_a64::enc::Shift::Lsl, 0))?;
         }
         Ok(())
     }
 
     /// Compares a register with an immediate or with any other source operand.
-    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1777-1790 (cmp_arg), OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1772-1782 (cmp_arg), OTP-29.1.1.
     pub(super) fn cmp_arg(&mut self, reg: Gpr, arg: ArgVal) -> Result<(), ModuleError> {
-        if let ArgVal::Immediate(word) = arg {
+        if let ArgVal::Immediate(word) | ArgVal::Word(word) = arg {
             return self.cmp_signed(reg, word as i64);
         }
-        let other = self.source_reg_into(arg, Gpr::x(17))?;
+        let other = self.source_reg_into(arg, SUPER_TMP)?;
         self.code
             .emit(|e| e.cmp_reg(reg, other, arinsal_a64::enc::Shift::Lsl, 0))?;
         Ok(())
@@ -1361,10 +1348,8 @@ impl BeamModuleAssembler {
             e.cmp_imm(Gpr::x(12), 0, false)
         })?;
         self.code.b_cond(Cond::Le, bad)?;
-        self.code.emit(|e| {
-            e.lsr_imm(Gpr::x(14), Gpr::x(13), 6)?;
-            e.cmp_reg(Gpr::x(12), Gpr::x(14), arinsal_a64::enc::Shift::Lsl, 0)
-        })?;
+        self.code
+            .emit(|e| e.cmp_reg(Gpr::x(12), Gpr::x(13), arinsal_a64::enc::Shift::Lsr, 6))?;
         self.code.b_cond(Cond::Hi, bad)?;
         self.code
             .emit(|e| e.ldr_regoff(output, Gpr::x(10), Gpr::x(12), 3))?;
@@ -1765,6 +1750,7 @@ impl BeamModuleAssembler {
         self.emit_bitstring_size(fail, term, destination, false)
     }
 
+    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:339-516, OTP-29.1.1.
     fn emit_bitstring_size(
         &mut self,
         fail: u32,
@@ -1773,48 +1759,38 @@ impl BeamModuleAssembler {
         bytes: bool,
     ) -> Result<(), ModuleError> {
         let output = self.guard_destination(destination)?;
-        let term = self.source_reg(term)?;
+        let term = self.source_reg_into(term, Gpr::x(0))?;
         let bad = self.code.new_label();
-        let sub = self.code.new_label();
-        let size = self.code.new_label();
+        let not_sub_bits = self.code.new_label();
         let ok = self.code.new_label();
+        let header = Gpr::x(8);
+        let size = Gpr::x(9);
+        let pointer = Gpr::x(10);
+        self.emit_is_boxed(bad, term)?;
         self.code.emit(|e| {
-            e.and_imm(Gpr::x(12), term, 3)?;
-            e.cmp_imm(Gpr::x(12), 2, false)
+            e.and_imm(pointer, term, !7)?;
+            e.ldp(header, size, pointer, 0)?;
+            e.cmp_imm(header, SUB_BITS_HEADER, false)
+        })?;
+        self.code.b_cond(Cond::Ne, not_sub_bits)?;
+        self.code.emit(|e| {
+            e.ldp(size, pointer, pointer, 16)?;
+            e.sub_reg(size, pointer, size, arinsal_a64::enc::Shift::Lsl, 0)
+        })?;
+        self.code.bind(not_sub_bits)?;
+        self.code.emit(|e| {
+            e.and_imm(header, header, BITSTRING_HEADER_MASK)?;
+            e.cmp_imm(header, HEAP_BITS_TAG, false)
         })?;
         self.code.b_cond(Cond::Ne, bad)?;
-        // Heap bits keep their bit size after the header; sub bits keep start and end offsets.
-        self.code.emit(|e| {
-            e.and_imm(Gpr::x(10), term, !7)?;
-            e.ldur(Gpr::x(12), Gpr::x(10), 0)?;
-            e.and_imm(Gpr::x(13), Gpr::x(12), 63)?;
-            e.cmp_imm(Gpr::x(13), 0x24, false)
-        })?;
-        self.code.b_cond(Cond::Eq, sub)?;
-        self.code.emit(|e| e.cmp_imm(Gpr::x(13), 0x20, false))?;
-        self.code.b_cond(Cond::Ne, bad)?;
-        self.code.emit(|e| e.ldur(Gpr::x(14), Gpr::x(10), 8))?;
-        self.code.b(size)?;
-        self.code.bind(sub)?;
-        self.code.emit(|e| {
-            e.ldur(Gpr::x(12), Gpr::x(10), 16)?;
-            e.ldur(Gpr::x(13), Gpr::x(10), 24)?;
-            e.sub_reg(
-                Gpr::x(14),
-                Gpr::x(13),
-                Gpr::x(12),
-                arinsal_a64::enc::Shift::Lsl,
-                0,
-            )
-        })?;
-        self.code.bind(size)?;
         self.code.emit(|e| {
             if bytes {
-                e.add_imm(Gpr::x(14), Gpr::x(14), 7, false)?;
-                e.lsr_imm(Gpr::x(14), Gpr::x(14), 3)?;
+                e.add_imm(size, size, 7, false)?;
+                e.lsl_imm(size, size, 1)?;
+            } else {
+                e.lsl_imm(size, size, 4)?;
             }
-            e.lsl_imm(Gpr::x(14), Gpr::x(14), 4)?;
-            e.orr_imm(output, Gpr::x(14), 15)
+            e.orr_imm(output, size, 15)
         })?;
         self.code.b(ok)?;
         self.code.bind(bad)?;

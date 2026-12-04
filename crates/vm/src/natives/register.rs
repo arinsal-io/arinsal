@@ -8,9 +8,10 @@
 
 use crate::Process;
 use crate::natives::bif::{bif_badarg, bif_badarg_with_cause};
-use crate::register::RegId;
+use crate::register::{Kind, ProcessReg, RegId, RegReadGuard, RegWriteGuard, RegisterTable};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_sched::Pid;
+use arinsal_sched::process_lock::{ERTS_PROC_LOCK_MAIN, ErtsProcLocks, erts_proc_safelock_main};
+use arinsal_sched::{Pid, erts_get_scheduler_data, erts_pid2proc};
 use arinsal_term::{Atom, HeapReservation, Term, TermBuilder, atoms};
 
 /// `register/2`: `erts_register_name`; a failure is `BADARG | EXF_HAS_EXT_INFO` with the
@@ -37,35 +38,50 @@ fn erts_register_name(process: &mut Process, name: Term, id: Term) -> Result<(),
         .filter(|&name| name != atoms::UNDEFINED)
         .ok_or(none)?;
     let rt = process.runtime;
+    let c_p = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(process).cast());
     if let Some(pid) = Pid::from_term(id) {
-        let scheduler = rt.scheduler().map_err(|_| none)?;
-        let mut table = rt.reg.write();
-        if !scheduler.lookup(pid) {
-            return Err(crate::atom_cache::put("notalive").as_atom().ok_or(none)?);
-        }
-        if scheduler.registered_atom_index(pid).is_some() {
-            return Err(registered_name());
-        }
-        // hash_put found the name taken by another process or port.
-        if table.contains(name) {
-            return Err(none);
-        }
-        if !rt.publish_proc_flag(pid, arinsal_sched::proc_flags::REG) {
-            return Err(crate::atom_cache::put("notalive").as_atom().ok_or(none)?);
-        }
-        table.insert_proc(name, pid);
-        scheduler.set_registered_atom_index(pid, name.0);
+        let own = pid == c_p.pid();
+        let mut caller_locks = if own {
+            ERTS_PROC_LOCK_MAIN
+        } else {
+            c_p.erts_proc_unlock_main();
+            0
+        };
+        let mut table = reg_safe_write_lock(&rt.reg, c_p, &mut caller_locks);
+        let register = |table: &mut ProcessReg, target: &crate::erl_process::Process<Process>| {
+            if target.registered_name().is_some() {
+                return Err(registered_name());
+            }
+            let entry = table.insert_proc(name, target).ok_or(none)?;
+            crate::trace::trace_proc(target, "register", &[Term::atom(name)]);
+            target.set_registered_name(Some(entry));
+            Ok(())
+        };
+        let result = if own {
+            if caller_locks == 0 {
+                c_p.erts_proc_lock_main();
+            }
+            register(&mut table, c_p)
+        } else {
+            let result = erts_get_scheduler_data::<Process, _>(|esdp| {
+                erts_pid2proc(esdp, c_p, 0, pid, ERTS_PROC_LOCK_MAIN, 0, |target| {
+                    let result = register(&mut table, target);
+                    drop(table);
+                    result
+                })
+            })
+            .expect("register/2 runs on a scheduler")
+            .unwrap_or_else(|_| Err(crate::atom_cache::put("notalive").as_atom().unwrap()));
+            c_p.erts_proc_lock_main();
+            return result;
+        };
         drop(table);
-        if crate::trace::is_traced_fl(process, pid, crate::trace::PROCS) {
-            trace_register(process, pid, "register", name);
-        }
-        return Ok(());
+        return result;
     }
     if !id.is_port() {
         return Err(none);
     }
     // erts_id2port: a port that is gone is `am_none`.
-    let c_p = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(process).cast());
     c_p.erts_proc_unlock_main();
     let result = rt
         .ports
@@ -100,19 +116,65 @@ fn registered_name() -> Atom {
         .expect("atom")
 }
 
-/// `trace_proc(proc, ..., am_register | am_unregister, name)` of the process that gets or loses
-/// the name.
-// Port of erts/emulator/beam/register.c (erts_register_name, erts_unregister_name:
-// trace_proc), OTP-29.1.1.
-#[cold]
-#[inline(never)]
-fn trace_register(process: &Process, pid: Pid, event: &str, name: Atom) {
-    let probe = *process.signal_probe().expect("register holds caller MAIN");
-    arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
-        let _ = probe.erts_pid2proc(esdp, pid, |target| {
-            crate::trace::trace_proc(target, event, &[Term::atom(name)]);
-        });
-    });
+// Port of erts/emulator/beam/register.c (reg_safe_write_lock), OTP-29.1.1.
+fn reg_safe_write_lock<'a>(
+    registry: &'a RegisterTable,
+    c_p: &crate::erl_process::Process<Process>,
+    caller_locks: &mut ErtsProcLocks,
+) -> RegWriteGuard<'a> {
+    if *caller_locks != 0 {
+        if let Some(table) = registry.try_write() {
+            return table;
+        }
+        c_p.erts_proc_unlock_main();
+        *caller_locks = 0;
+    }
+    registry.write()
+}
+
+// Port of erts/emulator/beam/register.c (reg_safe_read_lock, erts_whereis_name_to_id), OTP-29.1.1.
+fn reg_read_lock<'a>(
+    registry: &'a RegisterTable,
+    c_p: &crate::erl_process::Process<Process>,
+) -> RegReadGuard<'a> {
+    if let Some(table) = registry.try_read() {
+        return table;
+    }
+    c_p.erts_proc_unlock_main();
+    let table = registry.read();
+    c_p.erts_proc_lock_main();
+    table
+}
+
+pub(crate) fn whereis(process: &Process, name: Atom) -> Option<RegId> {
+    let c_p =
+        crate::proc_create::raw::bif_process_fields(std::ptr::from_ref(process).cast_mut().cast());
+    whereis_from_process(process.runtime, c_p, name)
+}
+
+pub(crate) fn whereis_from_process(
+    runtime: &crate::process::Runtime,
+    c_p: &crate::erl_process::Process<Process>,
+    name: Atom,
+) -> Option<RegId> {
+    reg_read_lock(&runtime.reg, c_p).fetch(name)
+}
+
+/// Retain a live `rp->p` before releasing the registry lock.
+// Port of erts/emulator/beam/register.c (erts_whereis_process, ERTS_P2P_FLG_INC_REFC), OTP-29.1.1.
+pub(crate) fn whereis_process(process: &Process, name: Atom) -> Option<crate::ProcRef<Process>> {
+    let c_p =
+        crate::proc_create::raw::bif_process_fields(std::ptr::from_ref(process).cast_mut().cast());
+    let table = reg_read_lock(&process.runtime.reg, c_p);
+    let Kind::Proc(target) = table.find(name)?.kind else {
+        return None;
+    };
+    (target
+        .proc_state()
+        .load(std::sync::atomic::Ordering::Acquire)
+        & arinsal_sched::psflg::EXITING
+        == 0)
+        .then(|| target.inc_refc())
 }
 
 /// `unregister/1`.
@@ -122,41 +184,63 @@ pub(crate) extern "C" fn unregister_1(c_p: *mut ProcessHeader, reg: *mut u64, _i
         return 0;
     };
     let [name] = crate::bif_table::bif_args::<1>(reg);
+    let runtime = process.runtime;
+    let caller = crate::proc_create::raw::bif_process_fields(c_p);
     match name.as_atom() {
-        Some(name) if erts_unregister_name(process, name) => Term::atom(atoms::TRUE).word(),
+        Some(name) if erts_unregister_name(runtime, caller, Some(name)) => {
+            Term::atom(atoms::TRUE).word()
+        }
         _ => bif_badarg(c_p),
     }
 }
 
-/// `erts_unregister_name(c_p, ..., name)`: whether the name was registered.
+/// `erts_unregister_name(c_p, ..., name)`. `None` unregisters the caller's current name.
 // Port of erts/emulator/beam/register.c (erts_unregister_name), OTP-29.1.1.
-fn erts_unregister_name(process: &mut Process, name: Atom) -> bool {
-    let rt = process.runtime;
-    let mut table = rt.reg.write();
-    match table.erase(name) {
-        Some(RegId::Proc(pid)) => {
-            if let Ok(scheduler) = rt.scheduler() {
-                scheduler.clear_registered_atom_index(pid, name.0);
-            }
-            drop(table);
-            if crate::trace::is_traced_fl(process, pid, crate::trace::PROCS) {
-                trace_register(process, pid, "unregister", name);
-            }
-            true
+pub(crate) fn erts_unregister_name(
+    rt: &crate::process::Runtime,
+    c_p: &crate::erl_process::Process<Process>,
+    name: Option<Atom>,
+) -> bool {
+    let mut caller_locks = ERTS_PROC_LOCK_MAIN;
+    let mut table = reg_safe_write_lock(&rt.reg, c_p, &mut caller_locks);
+    let name = name.or_else(|| {
+        if caller_locks == 0 {
+            c_p.erts_proc_lock_main();
+            caller_locks = ERTS_PROC_LOCK_MAIN;
         }
-        Some(RegId::Port(port_id)) => {
-            drop(table);
-            crate::trace::emit_port_event(
-                rt,
-                port_id,
-                crate::trace::PORTS,
-                "unregister",
-                &[Term::atom(name)],
-            );
-            true
+        c_p.registered_name()
+    });
+    let mut port = None;
+    let removed = name.is_some_and(|name| {
+        let Some(entry) = table.find(name) else {
+            return false;
+        };
+        match entry.kind {
+            Kind::Proc(target) => {
+                erts_proc_safelock_main(c_p, caller_locks, &target, || {
+                    target.set_registered_name(None);
+                    crate::trace::trace_proc(&target, "unregister", &[Term::atom(name)]);
+                });
+                caller_locks = ERTS_PROC_LOCK_MAIN;
+            }
+            Kind::Port { id, .. } => port = Some((id, name)),
         }
-        None => false,
+        table.erase(name)
+    });
+    drop(table);
+    if caller_locks == 0 {
+        c_p.erts_proc_lock_main();
     }
+    if let Some((port_id, name)) = port {
+        crate::trace::emit_port_event(
+            rt,
+            port_id,
+            crate::trace::PORTS,
+            "unregister",
+            &[Term::atom(name)],
+        );
+    }
+    removed
 }
 
 /// `whereis/1`: `erts_whereis_name_to_id`.
@@ -176,8 +260,7 @@ pub(crate) extern "C" fn whereis_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u
 // Port of erts/emulator/beam/register.c (erts_whereis_name_to_id), OTP-29.1.1.
 pub(crate) fn erts_whereis_name_to_id(process: &Process, name: Atom) -> Term {
     let undefined = Term::atom(atoms::UNDEFINED);
-    let rt = process.runtime;
-    match rt.reg.whereis(name) {
+    match whereis(process, name) {
         Some(RegId::Proc(pid)) => pid.to_term().unwrap_or(undefined),
         Some(RegId::Port(id)) => id,
         None => undefined,
@@ -198,7 +281,8 @@ pub(crate) extern "C" fn registered_0(c_p: *mut ProcessHeader, _reg: *mut u64, _
 // Port of erts/emulator/beam/register.c (registered_0, registered_foreach), OTP-29.1.1.
 fn registered(process: &mut Process) -> Term {
     let rt = process.runtime;
-    let registry = rt.reg.read();
+    let c_p = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(process).cast());
+    let registry = reg_read_lock(&rt.reg, c_p);
     let need = registry.registered_count() * 2;
     if need == 0 {
         return Term::NIL;

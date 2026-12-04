@@ -4,9 +4,9 @@
 
 use arinsal_a64::enc::Gpr;
 
+use super::beam_asm::SUPER_TMP;
 use crate::module::{BeamModuleAssembler, ModuleError};
 
-const SUPER_TMP: Gpr = Gpr::x(17);
 const CACHE_SIZE: usize = 16;
 
 /// `RegisterCache<16, a64::Mem, a64::Gp>` of erts/emulator/beam/jit/arm/beam_asm.hpp, keyed

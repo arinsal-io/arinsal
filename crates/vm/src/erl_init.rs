@@ -24,9 +24,12 @@ pub(crate) fn erts_init_process_id() -> arinsal_term::Term {
 pub(crate) fn erts_flush_exit() -> ! {
     use std::io::Write;
 
-    crate::natives::nif::execute_late_on_halt();
+    arinsal_nif::erts_nif_execute_on_halt();
     crate::drv::flush_async_exit();
-    crate::natives::nif::wait_for_halt_calls();
+    let scheduler = erts_runtime()
+        .and_then(|runtime| runtime.scheduler().ok())
+        .expect("an orderly halt has a scheduler");
+    crate::natives::nif::erts_nif_wait_calls(scheduler.dirty_nif_halt_info());
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     crate::erts_exit(crate::drv::halt::code())

@@ -31,6 +31,27 @@ scheduled_replies() ->
     Call = [scheduled_reply(erts_internal:port_call(P, Op, CallArg)) || Op <- [7, 1, 2, 3]],
     Connect = scheduled_reply(erts_internal:port_connect(P, This)),
     Flat = cmd(P, <<"flat">>),
+    Tracer = spawn(fun() -> forward_port_trace(This, P) end),
+    1 = erlang:trace(P, true, [send, {tracer, Tracer}]),
+    Traced = cmd(P, <<"traced">>),
+    receive
+        {Tracer, Traced} -> ok
+    after 3000 ->
+        error(missing_port_send_trace)
+    end,
+    1 = erlang:trace(P, false, [send]),
+    ExpectedTerm = {external_driver_term, binary:copy(<<"abc">>, 96), lists:seq(1, 200)},
+    <<131, 80, _/binary>> = Encoded = term_to_binary(ExpectedTerm, [compressed]),
+    true = port_command(P, [<<"!terms">>, Encoded]),
+    garbage_collect(),
+    receive ExpectedTerm -> ok after 3000 -> error(missing_driver_external_term) end,
+    receive 17 -> ok after 3000 -> error(missing_driver_immediate_term) end,
+    receive
+        {P, {data, "-1,1,1"}} -> ok;
+        {P, {data, Status}} -> error({unexpected_driver_term_status, Status})
+    after 3000 ->
+        error(missing_driver_term_status)
+    end,
     Data = erlang:port_get_data(P),
     true = port_close(P),
     VectorPort = open_port({spawn_driver, smoke_v_drv}, [binary]),
@@ -51,7 +72,14 @@ scheduled_replies() ->
         ok
     end,
     InfoFields = [{K, V} || {K, V} <- Info, K =:= name orelse K =:= registered_name orelse K =:= os_pid],
-    {InfoFields, Name, Control ++ Call ++ [Connect], Data, Flat, Vector}.
+    {InfoFields, Name, Control ++ Call ++ [Connect], Data, Flat, Traced, Vector}.
+
+forward_port_trace(Parent, Port) ->
+    receive
+        {trace, Port, send, {Port, Message}, Parent} -> Parent ! {self(), Message}
+    after 3000 ->
+        exit(missing_port_send_trace)
+    end.
 
 scheduled_reply(Ref) when is_reference(Ref) ->
     receive {Ref, Result} -> Result after 3000 -> error(missing_scheduled_reply) end;

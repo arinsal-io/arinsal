@@ -334,9 +334,9 @@ impl CallMatchContext {
     }
 
     /// An owned term as a term of this match.
-    fn seq_term(&self, owned: &OwnedTerm) -> Result<Term, arinsal_ets::EtsError> {
+    fn seq_term(&self, owned: &OwnedTerm) -> Result<Term, crate::db::EtsError> {
         let mut heap = VecHeap::new();
-        let term = from_owned(owned, &mut heap).map_err(|_| arinsal_ets::EtsError::BadArg)?;
+        let term = from_owned(owned, &mut heap).map_err(|_| crate::db::EtsError::BadArg)?;
         self.seq_heaps.borrow_mut().push(heap);
         Ok(term)
     }
@@ -347,19 +347,15 @@ impl CallMatchContext {
     }
 }
 
-impl arinsal_ets::match_spec::MatchContext for CallMatchContext {
+impl crate::db::match_spec::MatchContext for CallMatchContext {
     fn self_pid(&self) -> Option<Term> {
         self.self_pid
     }
 
-    fn trace_operation(
-        &self,
-        name: &str,
-        arguments: &[Term],
-    ) -> Result<Term, arinsal_ets::EtsError> {
+    fn trace_operation(&self, name: &str, arguments: &[Term]) -> Result<Term, crate::db::EtsError> {
         match name {
             "message" => {
-                let value = *arguments.first().ok_or(arinsal_ets::EtsError::BadArg)?;
+                let value = *arguments.first().ok_or(crate::db::EtsError::BadArg)?;
                 // Port of erts/emulator/beam/erl_db_util.c:1622-1626 and :4857-4893,
                 // OTP-29.1.1: `message` returns its value to the match runner, while `true`
                 // means no extra trace payload. Later message actions replace earlier ones.
@@ -387,17 +383,17 @@ impl arinsal_ets::match_spec::MatchContext for CallMatchContext {
             "display" => {
                 // Port of erts/emulator/beam/erl_db_util.c:5091-5115 (dmc_display and
                 // matchDisplay), OTP-29.1.1.
-                let value = *arguments.first().ok_or(arinsal_ets::EtsError::BadArg)?;
+                let value = *arguments.first().ok_or(crate::db::EtsError::BadArg)?;
                 crate::natives::sys::display_match_spec(value)
-                    .map_err(|_| arinsal_ets::EtsError::Unsupported("match-spec display"))?;
+                    .map_err(|_| crate::db::EtsError::Unsupported("match-spec display"))?;
                 Ok(Term::atom(arinsal_term::atoms::TRUE))
             }
             // Port of erts/emulator/beam/erl_db_util.c:2825-2880,3023-3095, OTP-29.1.1: the
             // operation runs inside the program; a failure yields `FAIL_TERM` (`am_EXIT`).
             "enable_trace" | "disable_trace" | "trace" => {
-                let (c_p, session) = self.tracee.ok_or(arinsal_ets::EtsError::BadArg)?;
+                let (c_p, session) = self.tracee.ok_or(crate::db::EtsError::BadArg)?;
                 let c_p = crate::native_hooks::process_from_header(c_p.cast())
-                    .ok_or(arinsal_ets::EtsError::BadArg)?;
+                    .ok_or(crate::db::EtsError::BadArg)?;
                 Ok(Term::atom(
                     if match_trace_operation(c_p, session, name, arguments) {
                         arinsal_term::atoms::TRUE
@@ -432,20 +428,20 @@ impl arinsal_ets::match_spec::MatchContext for CallMatchContext {
             // Item, Value}` returns the previous value of the component.
             "set_seq_token" => {
                 let [item, value] = arguments else {
-                    return Err(arinsal_ets::EtsError::BadArg);
+                    return Err(crate::db::EtsError::BadArg);
                 };
                 let name = item
                     .as_atom()
                     .and_then(|atom| global_atoms().text(atom))
-                    .ok_or(arinsal_ets::EtsError::BadArg)?
+                    .ok_or(crate::db::EtsError::BadArg)?
                     .to_owned();
-                let value = to_owned(*value).map_err(|_| arinsal_ets::EtsError::BadArg)?;
+                let value = to_owned(*value).map_err(|_| crate::db::EtsError::BadArg)?;
                 let old = {
                     let mut seq = self.seq.borrow_mut();
-                    let (local, pid) = seq.as_mut().ok_or(arinsal_ets::EtsError::BadArg)?;
+                    let (local, pid) = seq.as_mut().ok_or(crate::db::EtsError::BadArg)?;
                     local
                         .set_component(*pid, &name, &value)
-                        .ok_or(arinsal_ets::EtsError::BadArg)?
+                        .ok_or(crate::db::EtsError::BadArg)?
                 };
                 self.seq_term(&old)
             }
@@ -464,7 +460,7 @@ impl arinsal_ets::match_spec::MatchContext for CallMatchContext {
                 self.current_stacktraces
                     .get(depth.min(self.current_stacktraces.len().saturating_sub(1)))
                     .map(|(_, term)| *term)
-                    .ok_or(arinsal_ets::EtsError::Unsupported(
+                    .ok_or(crate::db::EtsError::Unsupported(
                         "current stacktrace context",
                     ))
             }
@@ -480,7 +476,7 @@ impl arinsal_ets::match_spec::MatchContext for CallMatchContext {
                 let dump = self
                     .dump
                     .as_deref()
-                    .ok_or(arinsal_ets::EtsError::Unsupported(
+                    .ok_or(crate::db::EtsError::Unsupported(
                         "process_dump outside a process",
                     ))?;
                 let mut heap = VecHeap::new();
@@ -488,7 +484,7 @@ impl arinsal_ets::match_spec::MatchContext for CallMatchContext {
                 self.dump_heaps.borrow_mut().push(heap);
                 Ok(binary)
             }
-            _ => Err(arinsal_ets::EtsError::Unsupported(
+            _ => Err(crate::db::EtsError::Unsupported(
                 "trace match specification operation",
             )),
         }
@@ -830,6 +826,17 @@ pub(crate) fn is_port_handle_traced_fl(handle: &crate::port::Port, class: u64) -
     u64::from(handle.trace_flags.load(Ordering::Acquire)) & class != 0
 }
 
+/// Whether one port tracer accepts sends before a message to a dead pid is built.
+// Port of erts/emulator/beam/io.c:5880-5895 (driver_deliver_term) and
+// erl_trace.c:3400 (erts_is_tracer_ref_proc_enabled_send), OTP-29.1.1.
+pub(crate) fn is_port_tracer_ref_enabled_send(port: &crate::port::Port) -> bool {
+    delete_unalive_port_refs(port);
+    port_handle_tracee_refs(port).into_iter().any(|reference| {
+        call_enabled_tracer(&reference.tracer, port.id(), SEND, "send")
+            == Term::atom(arinsal_term::atoms::TRACE)
+    })
+}
+
 /// `new_procs_trace_flags` / `new_procs_tracer` (or the ports pair) of an `ErtsTraceSession`.
 #[derive(Clone, Default)]
 struct NewTracing {
@@ -1110,7 +1117,7 @@ struct TraceSessionHandle {
 #[derive(Clone)]
 struct EventPattern {
     enabled: bool,
-    match_spec: Option<Arc<(OwnedTerm, arinsal_ets::match_spec::MatchProgram)>>,
+    match_spec: Option<Arc<(OwnedTerm, crate::db::match_spec::MatchProgram)>>,
 }
 
 impl EventPattern {
@@ -1652,7 +1659,7 @@ pub(crate) fn stage_event_pattern(
     session: &raw::SessionRef,
     event: &str,
     enabled: bool,
-    match_spec: Option<(OwnedTerm, arinsal_ets::match_spec::MatchProgram)>,
+    match_spec: Option<(OwnedTerm, crate::db::match_spec::MatchProgram)>,
 ) {
     let staging = process.runtime.breakpoints.staging_bp_ix();
     let pattern = EventPattern {
@@ -3511,7 +3518,7 @@ pub(crate) fn trace_send(c_p: *mut Process, to: Term, msg: Term) {
 // Port of erts/emulator/beam/erl_db_util.c:1631 (erts_match_set_run_trace), OTP-29.1.1.
 fn run_event_match(
     id: Term,
-    program: &arinsal_ets::match_spec::MatchProgram,
+    program: &crate::db::match_spec::MatchProgram,
     arguments: &[Term],
     dump: Option<Vec<u8>>,
     scratch: &mut VecHeap,
@@ -3522,7 +3529,7 @@ fn run_event_match(
 }
 
 fn run_event_match_program(
-    program: &arinsal_ets::match_spec::MatchProgram,
+    program: &crate::db::match_spec::MatchProgram,
     arguments: &[Term],
     context: &CallMatchContext,
     scratch: &mut VecHeap,

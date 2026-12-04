@@ -35,7 +35,7 @@ pub struct SchedulerData {
     /// dirty job runs on it).
     pub(crate) dirty_shadow_process: std::cell::Cell<Option<Box<crate::Process>>>,
     /// `esdp->u.ets_tables`: tables linked by the scheduler that created them.
-    pub(crate) ets_tables: arinsal_ets::SchedulerTables,
+    pub(crate) ets_tables: crate::db::SchedulerTables,
     /// `esdp->aux_work_data.yield.ets_all`: yielded ETS listing work.
     pub(crate) ets_all: std::cell::RefCell<crate::natives::erl_db::EtsAllYieldData>,
 }
@@ -64,7 +64,7 @@ impl SchedulerData {
             registers_addr: std::cell::Cell::new(0),
             current_nif: std::cell::Cell::new(None),
             dirty_shadow_process: std::cell::Cell::new(None),
-            ets_tables: arinsal_ets::SchedulerTables::default(),
+            ets_tables: crate::db::SchedulerTables::default(),
             ets_all: std::cell::RefCell::default(),
         }
     }
@@ -123,7 +123,6 @@ impl Process {
         arg_reg[0] = Term::atom(module);
         arg_reg[1] = Term::atom(function);
         arg_reg[2] = args;
-        self.gc_live = 3;
         self.set_initial_mfa(module, function, arity);
         self.erl_create_process_stack()?;
         self.set_run_process_entry()

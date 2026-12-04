@@ -43,7 +43,7 @@ pub(super) fn take_dirty_job(
     c_p: &mut CP<'_>,
     _kind: arinsal_sched::DirtyKind,
     esdp: &SchedulerData,
-) -> arinsal_sched::DirtyJob {
+) -> arinsal_sched::DirtyJob<Process> {
     use crate::{erl_nfunc_sched as nfunc, proc_create::raw};
     raw::verify_dirty_gc_roots(
         c_p.as_ptr(),

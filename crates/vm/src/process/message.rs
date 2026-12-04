@@ -414,49 +414,56 @@ impl Message {
     }
 
     /// Build and close a message factory, undoing the heap allocation if the build fails.
+    /// Passing no receiver selects the combined fragment for send tracing.
     // Port of erts/emulator/beam/erl_message.c (erts_factory_message_create,
     // erts_factory_undo, erts_factory_trim_and_close), OTP-29.1.1.
     pub(crate) fn factory_message_create(
-        receiver: &arinsal_sched::ProcRef<Process>,
+        receiver: Option<&arinsal_sched::ProcRef<Process>>,
         from: Term,
         words: usize,
         build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> Option<Term>,
         queue: impl FnOnce(MessageNode, arinsal_sched::ErtsProcLocks),
     ) -> bool {
-        let mut state = receiver.proc_state().load(Ordering::Relaxed);
+        let mut state = receiver.map_or(arinsal_sched::psflg::OFF_HEAP_MSGQ, |receiver| {
+            receiver.proc_state().load(Ordering::Relaxed)
+        });
         let mut build_and_queue = Some((build, queue));
         let mut built = false;
-        erts_alloc_message_heap_state(receiver, None, &mut state, words, |heap, psd| {
-            let (build, queue) = build_and_queue.take().expect("one message allocation");
-            let mark = heap.factory_mark();
-            let mp = MessageHeapBuilder::with_process_heap(heap, words, |hp| {
-                let mut mp = arinsal_sched::erts_alloc_message(0);
-                crate::trace_bp::adjust_memory_break(psd, -(words as i64));
-                mp.message_words_mut().term = build(hp)?;
-                mp.set_from(from);
-                Some(mp)
+        if let Some(receiver) = receiver {
+            erts_alloc_message_heap_state(receiver, None, &mut state, words, |heap, psd| {
+                let (build, queue) = build_and_queue.take().expect("one message allocation");
+                let mark = heap.factory_mark();
+                let mp = MessageHeapBuilder::with_process_factory(heap, words, |hp| {
+                    let mut mp = arinsal_sched::erts_alloc_message(0);
+                    crate::trace_bp::adjust_memory_break(psd, -(words as i64));
+                    mp.message_words_mut().term = build(hp)?;
+                    mp.set_from(from);
+                    Some(mp)
+                });
+                let Some(mp) = mp else {
+                    heap.factory_undo(mark);
+                    return;
+                };
+                queue(mp, arinsal_sched::ERTS_PROC_LOCK_MAIN);
+                built = true;
             });
-            let Some(mp) = mp else {
-                heap.factory_undo(mark);
-                return;
-            };
-            queue(mp, arinsal_sched::ERTS_PROC_LOCK_MAIN);
-            built = true;
-        });
+        }
         if let Some((build, queue)) = build_and_queue {
-            let mut node = Self::alloc_message_fragment(
-                from,
-                words,
-                state & arinsal_sched::psflg::OFF_HEAP_MSGQ != 0,
-                |fragment| {
-                    fragment
-                        .build_message_heap(build)
-                        .unwrap_or(Term::NON_VALUE)
-                },
-            );
-            if node.message_words().term.is_non_value() {
+            let mut node = if state & arinsal_sched::psflg::OFF_HEAP_MSGQ != 0 {
+                arinsal_sched::erts_alloc_message(words)
+            } else {
+                let mut node = arinsal_sched::erts_alloc_message(0);
+                if words != 0 {
+                    let fragment = arinsal_term::message::NodeFragment::new_message_buffer(words);
+                    node.message_words_mut().data = Some(MessageData::heap_frag(fragment));
+                }
+                node
+            };
+            let Some(term) = node.build_message_factory(build) else {
                 return false;
-            }
+            };
+            node.set_from(from);
+            node.message_words_mut().term = term;
             Self::factory_trim_and_close(&mut node);
             queue(node, 0);
             return true;
@@ -496,11 +503,14 @@ impl Message {
     pub(crate) fn factory_trim_and_close(node: &mut MessageNode) {
         let message = node.message_words_mut();
         if !message.combined() {
-            let mut fragment = message
-                .take_heap_frag()
-                .expect("standalone message fragment");
-            fragment.resize_to_used(&mut message.term);
-            message.data = Some(MessageData::heap_frag(fragment));
+            if let Some(mut fragment) = message.take_heap_frag()
+                && (fragment.has_next() || !fragment.is_empty())
+            {
+                if !fragment.has_next() {
+                    fragment.resize_to_used(&mut message.term);
+                }
+                message.data = Some(MessageData::heap_frag(fragment));
+            }
             return;
         }
         let mut term = message.term;

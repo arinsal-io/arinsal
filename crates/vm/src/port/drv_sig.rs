@@ -217,7 +217,7 @@ fn queue_port_sched_op_reply(
     build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> Option<Term>,
 ) -> bool {
     Message::factory_message_create(
-        receiver,
+        Some(receiver),
         from,
         REPLY_WORDS + words,
         |heap| build(heap).map(|value| wrap_port_reply(heap, reference, value)),

@@ -369,6 +369,24 @@ impl PtabIdRing {
         (pix < self.process_slot_count()).then(|| self.word(pix))
     }
 
+    /// The `tab` words from index `first` on, one slice per cache line (the first one starts at
+    /// `first`), for a scan of consecutive slots: erts reads `tab[pix]` of a flat array per
+    /// slot (`ptab_pix2el` in `erts_ptab_processes_next`), so the scan pays no per-slot index
+    /// arithmetic or bounds check. Words at or past `process_slot_count` are not table slots.
+    pub fn process_slot_chunks(&self, first: u32) -> impl Iterator<Item = &[AtomicPtr<()>]> {
+        let line = (first / IX_PER_CACHE_LINE) as usize;
+        let skip = (first % IX_PER_CACHE_LINE) as usize;
+        let words = if self.has_process_slots {
+            &self.words[line.min(self.words.len())..]
+        } else {
+            &self.words[..0]
+        };
+        words
+            .iter()
+            .enumerate()
+            .map(move |(n, words)| &words.0[if n == 0 { skip } else { 0 }..])
+    }
+
     /// Write a process pointer word to the `tab` array.
     pub fn process_slot_store(&self, pix: u32, value: *mut (), ordering: Ordering) {
         assert!(pix < self.process_slot_count());
@@ -496,6 +514,32 @@ mod tests {
         assert_eq!(port.process_slot_count(), 0);
         assert_eq!((process.words.as_ptr() as usize) % 64, 0);
         assert_eq!((port.words.as_ptr() as usize) % 64, 0);
+    }
+
+    #[test]
+    fn slot_chunks_walk_the_table_words_in_index_order() {
+        let table = PtabIdRing::new_process_table(64);
+        for (marker, pix) in (1_usize..).zip([0, 5, 8, 13, 63]) {
+            table.process_slot_store(pix, marker as *mut (), Ordering::Relaxed);
+        }
+        for first in [0_u32, 5, 8, 13, 60] {
+            let seen: Vec<(u32, usize)> = table
+                .process_slot_chunks(first)
+                .flatten()
+                .zip(first..table.process_slot_count())
+                .filter_map(|(slot, pix)| {
+                    let word = slot.load(Ordering::Relaxed) as usize;
+                    (word != 0).then_some((pix, word))
+                })
+                .collect();
+            let want: Vec<(u32, usize)> = [(0, 1), (5, 2), (8, 3), (13, 4), (63, 5)]
+                .into_iter()
+                .filter(|&(pix, _)| pix >= first)
+                .collect();
+            assert_eq!(seen, want, "scan from {first}");
+        }
+        let ports = PtabIdRing::new(64);
+        assert_eq!(ports.process_slot_chunks(0).count(), 0);
     }
 
     #[test]

@@ -411,6 +411,31 @@ fn native_tail_fun_returns_preserve_recursive_y_frames() {
 }
 
 #[test]
+fn binary_string_table_construction_and_matching_matches_otp() {
+    const MODULE: &str = "native_binary_string_table";
+    let source = r#"-module(native_binary_string_table).
+        -export([run/0, build/2, take/1]).
+        build(Prefix, N) -> <<Prefix/bitstring, "a long string from StrT", N:3>>.
+        take(<<"a long string from StrT", Rest/bitstring>>) -> {ok, Rest};
+        take(_) -> nomatch.
+        run() ->
+            {build(<<5:3>>, 6), take(build(<<>>, 2)),
+             take(build(<<0:8>>, 2)), take(<<"a long string from StrT", 7:3>>)}.
+    "#;
+    let reference = RefErl::start().expect("OTP 29.1.1 is required for this test");
+    let beam = reference.compile_named(MODULE, source, &[]).unwrap();
+    reference.load(MODULE, &beam).unwrap();
+    let expected = reference.call(MODULE, "run", &[]);
+    assert!(matches!(expected, CallResult::Ok(_)), "{expected:?}");
+
+    let mut vm = crate::common::node();
+    vm.load_bytes(&beam).unwrap();
+    let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
+    let canonical = decode(&encode(&actual.term, EncodeOptions::default())).unwrap();
+    assert_eq!(CallResult::Ok(canonical), expected);
+}
+
+#[test]
 fn forced_jit_gc_large_append_keeps_native_stack() {
     const CHILD: &str = "ARINSAL_FORCED_JIT_GC_APPEND_CHILD";
     if std::env::var_os(CHILD).is_none() {

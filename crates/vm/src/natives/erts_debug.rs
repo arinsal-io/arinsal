@@ -67,13 +67,14 @@ pub(crate) fn system_monitor_clear_receiver(
     runtime: &crate::process::Runtime,
     pid: arinsal_sched::Pid,
 ) {
-    let Some(owned) = pid.to_term().and_then(|term| to_owned(term).ok()) else {
-        return;
+    let matches_receiver = |state: &SystemMonitorState| {
+        matches!(&state.receiver, OwnedTerm::Pid { id, serial, .. }
+            if *id == pid.number() && *serial == pid.serial())
     };
     let mut changed = false;
     {
         let mut state = runtime.system_monitor.lock().unwrap();
-        if state.as_ref().is_some_and(|state| state.receiver == owned) {
+        if state.as_ref().is_some_and(matches_receiver) {
             *state = None;
             changed = true;
         }
@@ -81,7 +82,7 @@ pub(crate) fn system_monitor_clear_receiver(
     {
         let mut sessions = runtime.session_monitors.lock().unwrap();
         let before = sessions.len();
-        sessions.retain(|(_, state)| state.receiver != owned);
+        sessions.retain(|(_, state)| !matches_receiver(state));
         changed |= sessions.len() != before;
     }
     if changed {
@@ -3004,19 +3005,11 @@ pub(crate) fn system_monitor_set(process: &mut Process, args: &[Term]) -> Result
     if !matches_live_pid {
         return Err(badarg());
     }
-    let monitor_pid = match &receiver {
-        OwnedTerm::Pid { id, serial, .. } => Some(Pid::new(*id, *serial)),
-        _ => None,
-    };
     store(Some(SystemMonitorState {
         receiver,
         options,
         key,
     }));
-    // erl_process.c:14200 (erts_trace_check_exiting) only matters for the receiver.
-    if let Some(pid) = monitor_pid {
-        let _ = runtime.publish_proc_flag(pid, arinsal_sched::proc_flags::SYS_MON);
-    }
     Ok(return_term)
 }
 

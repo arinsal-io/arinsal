@@ -109,6 +109,7 @@ pub struct TracerRefSnapshot<Tr, S> {
 }
 
 /// `ErtsTracee.first_ref`, a singly linked list in newest-first order.
+#[repr(transparent)]
 pub struct ErtsTracee<Tr, S> {
     first_ref: Option<NonNull<ErtsTracerRef<Tr, S>>>,
 }
@@ -154,7 +155,7 @@ impl<T: Task> Scheduler<T> {
             let mut queue = tracee.lock_trace();
             let pending = queue.for_receiver(receiver);
             if pending.is_none()
-                && let Some(msgq) = target.input.try_lock_msgq()
+                && let Some(msgq) = target.sig_inq().try_lock_msgq()
             {
                 drop(queue);
                 let mut messages = SignalQueue::new_unbound();
@@ -226,7 +227,7 @@ impl<T: Task> Inner<T> {
         };
         let from = sender.map_or(Term::atom(arinsal_term::atoms::UNDEFINED), Term::from);
         let nonmsg = messages.has_non_messages();
-        match target.input.queue_messages(
+        match target.sig_inq().queue_messages(
             target.proc_state(),
             &self.progress_domain,
             from,

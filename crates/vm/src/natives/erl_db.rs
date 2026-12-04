@@ -6,10 +6,10 @@
 
 use crate::bif_table::bif_args;
 use crate::bif_traps::TrapContext;
+use crate::db::{EtsError, Heir, Protection};
 use crate::natives::ets;
 use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_ets::{EtsError, Heir, Protection};
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{MagicBin, Term, TermBuilder, TermKind, atoms};
 
@@ -1393,7 +1393,7 @@ pub(crate) extern "C" fn ets_is_compiled_ms_1(
 pub(crate) struct EtsAllYieldData {
     ongoing: Option<std::sync::Arc<crate::raw::ets::EtsAllRequest>>,
     hfrag: Option<arinsal_term::message::MessageHeapBlock>,
-    pub(crate) tab: arinsal_ets::EtsAllCursor,
+    pub(crate) tab: crate::db::EtsAllCursor,
     queue: crate::raw::ets::EtsAllRequests,
 }
 
@@ -1437,7 +1437,7 @@ fn ets_all_reply(
         &recipient,
         crate::process::Message::from_heap_block(reply, heap),
     );
-    state.tab = arinsal_ets::EtsAllCursor::default();
+    state.tab = crate::db::EtsAllCursor::default();
     false
 }
 
@@ -1521,7 +1521,7 @@ pub(crate) extern "C" fn ets_internal_request_all_0(
 }
 
 // Port of erts/emulator/beam/erl_db.c (scheduled_remove_sched_table), OTP-29.1.1.
-pub(crate) fn scheduled_remove_sched_table(table: arinsal_ets::OwnedTable) {
+pub(crate) fn scheduled_remove_sched_table(table: crate::db::OwnedTable) {
     arinsal_sched::erts_get_scheduler_data::<Process, _>(|esdp| {
         let data = arinsal_sched::erts_sched_registers(esdp);
         data.ets_tables
@@ -1534,7 +1534,7 @@ pub(crate) fn scheduled_remove_sched_table(table: arinsal_ets::OwnedTable) {
 // Port of erts/emulator/beam/erl_db.c (tid_clear, delete_sched_table), OTP-29.1.1.
 pub(crate) fn tid_clear(
     esdp: &arinsal_sched::ErtsSchedulerData<Process>,
-    table: &arinsal_ets::DbTable,
+    table: &crate::db::DbTable,
 ) {
     let Some((sid, table)) = table.tid_clear() else {
         return;
@@ -1592,7 +1592,7 @@ pub(crate) extern "C" fn ets_internal_select_delete_2(
             esdp,
             table,
             Some(spec),
-            arinsal_ets::SelectModify::Delete,
+            crate::db::SelectModify::Delete,
         )
     })
     .expect("ETS select runs on a normal scheduler");
@@ -1617,7 +1617,7 @@ pub(crate) extern "C" fn ets_select_replace_2(
             esdp,
             table,
             Some(spec),
-            arinsal_ets::SelectModify::Replace,
+            crate::db::SelectModify::Replace,
         )
     })
     .expect("ETS select runs on a normal scheduler");
@@ -1642,7 +1642,7 @@ pub(crate) extern "C" fn ets_select_delete_trap_1(
             esdp,
             continuation,
             None,
-            arinsal_ets::SelectModify::Delete,
+            crate::db::SelectModify::Delete,
         )
     })
     .expect("ETS select runs on a normal scheduler");
@@ -1662,7 +1662,7 @@ pub(crate) extern "C" fn ets_replace_trap_1(c_p: *mut ProcessHeader, reg: *mut u
             esdp,
             continuation,
             None,
-            arinsal_ets::SelectModify::Replace,
+            crate::db::SelectModify::Replace,
         )
     })
     .expect("ETS select runs on a normal scheduler");

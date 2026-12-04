@@ -37,7 +37,9 @@ pub use ioq::{
     enif_ioq_enqv, enif_ioq_peek, enif_ioq_size,
 };
 pub use iovec::{ErlNifIOVec, SysIOVec, enif_inspect_iovec};
-pub use raw::{adopt_allocated_resource, enif_self, with_callback_resource};
+pub use raw::{
+    adopt_allocated_resource, enif_self, erts_nif_execute_on_halt, with_callback_resource,
+};
 pub use res_monitor::{
     ResourceMonitor, enif_demonitor_process, enif_monitor_process, erts_fire_nif_monitor,
     erts_nif_demonitored, monitored_resource_ref, remove_resource_monitor, resource_monitor,
@@ -117,7 +119,7 @@ use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 #[allow(non_upper_case_globals)]
 mod layout {
@@ -491,13 +493,25 @@ impl HeapAlloc for EnvHeap {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
+// Port of erts/emulator/beam/erl_nif.c (ErtsNifOnHaltData), OTP-29.1.1.
+struct ErtsNifOnHaltData {
+    next: *mut ErtsNifOnHaltData,
+    prev: *mut ErtsNifOnHaltData,
+    callback: Option<extern "C" fn(*mut c_void)>,
+}
+
+#[repr(C)]
+#[derive(Default)]
 struct EnvOptions {
-    loading: bool,
-    flags: u8,
-    on_halt: Option<extern "C" fn(*mut c_void)>,
+    flags: c_int,
+    on_halt: ErtsNifOnHaltData,
     on_unload_thread: Option<extern "C" fn(*mut c_void)>,
 }
+
+const ERTS_MOD_NIF_FLG_LOADING: c_int = 1 << 0;
+const ERTS_MOD_NIF_FLG_DELAY_HALT: c_int = 1 << 1;
+const ERTS_MOD_NIF_FLG_ON_HALT: c_int = 1 << 2;
 
 /// The C callback environment. Its pointers refer to the current process and its NIF owner.
 // Port of erts/emulator/beam/global.h (struct enif_environment_t), OTP-29.1.1.
@@ -603,15 +617,6 @@ impl ErlNifEnv {
     /// The heap bound to this NIF environment.
     pub fn process_heap(&self) -> &ProcessHeap {
         self.heap.proc_ref()
-    }
-
-    /// Change `env->proc` to the dirty shadow that uses the cached heap cursors.
-    // Port of erts/emulator/beam/erl_nif.c:453 (erts_call_dirty_nif), OTP-29.1.1.
-    fn bind_dirty_shadow_heap(&mut self, shadow: *mut ProcessHeap, hp: *mut u64, hp_end: *mut u64) {
-        let p = &mut self.heap;
-        debug_assert_eq!(p.hp, hp);
-        debug_assert_eq!(p.hp_end, hp_end);
-        p.proc = shadow.cast();
     }
 }
 
@@ -736,12 +741,7 @@ impl NifFunction {
         }
         let lib = self.standalone.upgrade().expect("a loaded standalone NIF");
         let mut env = raw::pre_nif_standalone(&lib, p);
-        let argv = (args.as_ptr(), args.len());
-        let result = if self.flags == 0 {
-            lib.call(&mut env, self.fptr, argv)
-        } else {
-            lib.call_dirty_nif(&mut env, self.fptr, argv)
-        };
+        let result = lib.call(&mut env, self.fptr, (args.as_ptr(), args.len()));
         if env.post_nif() {
             return Term::NON_VALUE;
         }
@@ -765,78 +765,6 @@ pub const ERL_NIF_RT_CREATE: c_int = 1;
 /// `ERL_NIF_RT_TAKEOVER` from erl_nif.h.
 pub const ERL_NIF_RT_TAKEOVER: c_int = 2;
 
-struct HaltCalls {
-    in_flight: Mutex<usize>,
-    idle: Condvar,
-}
-impl HaltCalls {
-    fn enter(&self) -> HaltCall<'_> {
-        *self
-            .in_flight
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) += 1;
-        HaltCall(self)
-    }
-    /// Port of erts/emulator/beam/erl_nif.c:5626-5649, OTP-29.1.1.
-    pub fn wait(&self) {
-        let mut in_flight = self
-            .in_flight
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        while *in_flight != 0 {
-            in_flight = self
-                .idle
-                .wait(in_flight)
-                .unwrap_or_else(|poison| poison.into_inner());
-        }
-    }
-}
-struct HaltCall<'a>(&'a HaltCalls);
-impl Drop for HaltCall<'_> {
-    fn drop(&mut self) {
-        let mut in_flight = self
-            .0
-            .in_flight
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        *in_flight -= 1;
-        if *in_flight == 0 {
-            self.0.idle.notify_all();
-        }
-    }
-}
-
-#[cfg(test)]
-mod halt_tests {
-    use super::HaltCalls;
-    use std::sync::{Arc, Barrier, Condvar, Mutex, mpsc};
-    use std::time::Duration;
-
-    #[test]
-    fn nif_api2_delay_halt_waits_for_dirty_calls() {
-        let calls = Arc::new(HaltCalls {
-            in_flight: Mutex::new(0),
-            idle: Condvar::new(),
-        });
-        let call = calls.enter();
-        let barrier = Arc::new(Barrier::new(2));
-        let (sent, received) = mpsc::channel();
-        let waiter_calls = Arc::clone(&calls);
-        let waiter_barrier = Arc::clone(&barrier);
-        let waiter = std::thread::spawn(move || {
-            waiter_barrier.wait();
-            waiter_calls.wait();
-            sent.send(()).unwrap();
-        });
-        barrier.wait();
-        assert!(received.recv_timeout(Duration::from_millis(25)).is_err());
-        drop(call);
-        received
-            .recv_timeout(Duration::from_secs(1))
-            .expect("halt continues when the dirty call returns");
-        waiter.join().unwrap();
-    }
-}
 /// The fields of `erl_module_nif` used by the C NIF API.
 // Port of erts/emulator/beam/erl_nif.c (struct erl_module_nif), OTP-29.1.1.
 #[repr(C)]
@@ -853,8 +781,6 @@ pub struct ErtsModuleNif {
     unload: Option<UnloadFn>,
     /// `erl_module_nif.priv_data`, which an upgrade of a newer library may replace.
     priv_data: AtomicPtr<c_void>,
-    halt_calls: HaltCalls,
-    on_halt_called: AtomicBool,
     /// Resource types opened during this load (`opened_rt_list`).
     opened_rt_list: Mutex<Vec<resources::OpenedType>>,
 }
@@ -923,16 +849,10 @@ impl ErtsModuleNif {
         call_fptr(env, fptr, args)
     }
 
-    /// Invoke a dirty callback between release and reacquisition of the real process's MAIN.
+    /// Whether a dirty call of this module blocks halt until its native function returns.
     // Port of erts/emulator/beam/erl_nif.c:468-500 (erts_call_dirty_nif), OTP-29.1.1.
-    pub fn call_dirty_nif(
-        &self,
-        env: &mut ErlNifEnv,
-        fptr: NifFn,
-        args: (*const Term, usize),
-    ) -> Term {
-        let _call = (raw::options(self).flags & 1 != 0).then(|| self.halt_calls.enter());
-        self.call(env, fptr, args)
+    pub fn delays_halt(&self) -> bool {
+        raw::option_flags(self) & ERTS_MOD_NIF_FLG_DELAY_HALT != 0
     }
     /// One call of `fptr` without a process context: the environment is process independent
     /// (the "phony" one), so nothing the call allocates is on a process heap and only an
@@ -952,20 +872,6 @@ impl ErtsModuleNif {
         }
         result
     }
-    /// Run the callback registered with `ERL_NIF_OPT_ON_HALT`.
-    pub fn execute_on_halt(&self) {
-        if !self.on_halt_called.swap(true, Ordering::AcqRel)
-            && let Some(callback) = raw::options(self).on_halt
-        {
-            callback(self.priv_data.load(Ordering::Acquire));
-        }
-    }
-    /// Wait for calls in a library that requested `ERL_NIF_OPT_DELAY_HALT`.
-    pub fn wait_for_halt_calls(&self) {
-        if raw::options(self).flags & 1 != 0 {
-            self.halt_calls.wait();
-        }
-    }
     /// Run the unload callbacks and release the `dlopen` handle, once. No function of the
     /// library may be called afterwards.
     // Port of erts/emulator/beam/erl_nif.c:2602-2618 (really_close_dynlib), OTP-29.1.1.
@@ -974,7 +880,7 @@ impl ErtsModuleNif {
             return;
         }
         let priv_data = self.priv_data.load(Ordering::Acquire);
-        if let Some(callback) = raw::options(self).on_unload_thread {
+        if let Some(callback) = raw::on_unload_thread(self) {
             callback(priv_data);
         }
         if let Some(unload) = self.unload {
@@ -1019,11 +925,6 @@ impl NifImage {
             upgrade: self.upgrade,
             unload: self.unload,
             priv_data: AtomicPtr::new(ptr::null_mut()),
-            halt_calls: HaltCalls {
-                in_flight: Mutex::new(0),
-                idle: Condvar::new(),
-            },
-            on_halt_called: AtomicBool::new(false),
             opened_rt_list: Mutex::new(Vec::new()),
         }
     }

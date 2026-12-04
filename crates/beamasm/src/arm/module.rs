@@ -1,9 +1,9 @@
 //! Module-local BeamAsm code generation for calls, frames, and register moves.
 //! Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp, OTP-29.1.1.
 
-use super::beam_asm::{NUM_REGISTER_BACKED_XREGS, is_register_backed};
-use crate::common::process;
+use super::beam_asm::{NUM_REGISTER_BACKED_XREGS, SUPER_TMP, TMP1, is_register_backed};
 use crate::common::types::{ArgType, BeamModuleAssemblerCommon};
+use crate::common::{args::REG_MASK, process};
 use arinsal_a64::buf::IdMap;
 use std::path::Path;
 
@@ -123,6 +123,10 @@ pub struct FinalizedModule {
     pub code_header: usize,
     /// Literal patch sites in `literals[index].patches` order.
     literal_patches: std::collections::HashMap<i64, Vec<usize>>,
+    /// String-table offsets and their corresponding literal-pool words.
+    string_patches: Vec<(u64, usize)>,
+    /// Byte offset of the BEAM string table in the code mapping.
+    string_table: Option<usize>,
     /// `imports[index].patches`: the code-memory offsets of the literal-pool words holding the
     /// `Export` of each import-table entry, which the loader patches at the finalize
     /// (`patchImport`).
@@ -248,6 +252,23 @@ impl FinalizedModule {
         Ok(())
     }
 
+    /// Fills each string pointer from the loaded module's string table.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:569-579 (patchStrings), OTP-29.1.1.
+    pub fn patch_strings(&mut self) -> Result<(), ModuleError> {
+        // `beam_load_finish_emit` patches only modules with a nonempty string table.
+        let Some(string_table) = self.string_table else {
+            return Ok(());
+        };
+        let string_table = self.memory.ptr_at(string_table) as u64;
+        for &(index, offset) in &self.string_patches {
+            let pointer = string_table + index;
+            self.memory.write(offset, 8, |bytes| {
+                bytes.copy_from_slice(&pointer.to_le_bytes());
+            })?;
+        }
+        Ok(())
+    }
+
     /// Returns a native entry handle that keeps this module's executable mapping alive.
     pub fn entry(&self, label: u32) -> Option<crate::NativeEntry<'_>> {
         self.entry_offsets
@@ -271,6 +292,8 @@ pub struct BeamModuleAssembler {
     pub(super) rodata_pointer_patches: Vec<(usize, usize)>,
     /// `literals[index].patches`: literal table index to literal-pool relocation IDs.
     pub(super) literals: std::collections::HashMap<i64, Vec<usize>>,
+    /// `strings` patch offsets and their literal-pool relocation IDs.
+    strings: Vec<(u64, usize)>,
     /// `imports[index].patches`: import table index to literal-pool relocation IDs.
     pub(super) imports: std::collections::HashMap<u32, Vec<usize>>,
     pub(super) lambdas: IdMap<Vec<usize>>,
@@ -326,9 +349,6 @@ pub struct BeamModuleAssembler {
     /// Offset right after the current function's entry label (its `i_breakpoint_trampoline`).
     entry_offset: Option<usize>,
     entry_label: Option<Label>,
-    /// Failure and GC stubs for `bs_create_bin`, emitted with the yield stubs so the
-    /// fall-through path is straight-line (erts `b.ls` / `b.ne` over a fragment).
-    bs_cold: Vec<BsColdEmit>,
     line_table: Vec<ModuleLine>,
     /// `func_line[function_number]`: `line_table.len()` when the function's `func_line` ran.
     func_lines: Vec<usize>,
@@ -362,10 +382,9 @@ pub fn emit_dispatch_stub(
     e: &mut arinsal_a64::enc::Emitter,
     target: usize,
 ) -> Result<(), arinsal_a64::enc::EncodeError> {
-    // erts `SUPER_TMP` (beam_asm.hpp:172), destroyed by every fragment as in erts.
-    let super_tmp = Gpr::x(14);
-    e.mov_const(super_tmp, target as u64)?;
-    e.br(super_tmp)
+    // The branch thunk may destroy SUPER_TMP, as may the fragment it enters.
+    e.mov_const(SUPER_TMP, target as u64)?;
+    e.br(SUPER_TMP)
 }
 
 impl BeamModuleAssemblerCommon for BeamModuleAssembler {
@@ -424,8 +443,6 @@ pub fn beamasm_emit_call_nif(
     buf[..size].copy_from_slice(&bytes);
     Ok(())
 }
-
-type BsColdEmit = Box<dyn FnOnce(&mut BeamModuleAssembler) -> Result<(), ModuleError>>;
 
 /// erts `EXC_FUNCTION_CLAUSE` (error.h: `(6 << EXC_OFFSET) | EXC_ERROR`), OTP-29.1.1.
 pub use crate::exc::EXC_FUNCTION_CLAUSE;
@@ -582,6 +599,7 @@ impl BeamModuleAssembler {
             rodata_label_patches: Vec::new(),
             rodata_pointer_patches: Vec::new(),
             literals: std::collections::HashMap::new(),
+            strings: Vec::new(),
             imports: std::collections::HashMap::new(),
             lambdas: IdMap::default(),
             literal_data_patches: Vec::new(),
@@ -610,7 +628,6 @@ impl BeamModuleAssembler {
             bif_fragments: crate::raise_frag::BifFragments::default(),
             entry_offset: None,
             entry_label: None,
-            bs_cold: Vec::new(),
             line_table: Vec::new(),
             func_lines: Vec::new(),
             function_count: 0,
@@ -921,26 +938,6 @@ impl BeamModuleAssembler {
         Ok(())
     }
 
-    /// Branches to `do_schedule` when a runtime helper has marked this process as exiting.
-    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1844-1853 (append result handling),
-    // OTP-29.1.1.
-    pub(super) fn branch_if_exiting(&mut self) -> Result<(), ModuleError> {
-        let do_schedule = self.yield_fragments.do_schedule;
-        if do_schedule == 0 {
-            return Err(ModuleError::InvalidOperand(
-                "exiting-process handoff needs the process-wide do_schedule fragment",
-            ));
-        }
-        self.code.emit(|e| {
-            e.ldr_uoff(Gpr::x(9), C_P, crate::common::process::STATE as u32)?;
-            e.tst_imm(
-                Gpr::x(9),
-                u64::from(crate::common::process_offsets::ERTS_PSFLG_EXITING),
-            )
-        })?;
-        self.fragment_branch_cond(Cond::Ne, do_schedule)
-    }
-
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:724, OTP-29.1.1.
     pub(super) fn fragment_label(&mut self, target: usize) -> Label {
         match self
@@ -1139,8 +1136,8 @@ impl BeamModuleAssembler {
         // pic_jmp (beam_asm.hpp): an absolute jump, the copy runs from another address.
         let helper = self.call_nif_yield_helper as u64;
         self.code.emit(|e| {
-            e.mov_const(Gpr::x(17), helper)?;
-            e.br(Gpr::x(17))
+            e.mov_const(SUPER_TMP, helper)?;
+            e.br(SUPER_TMP)
         })?;
         Ok(())
     }
@@ -1283,18 +1280,19 @@ impl BeamModuleAssembler {
     /// from `x30`, which for a non-tail call is the return address (erts keeps it in the stack
     /// frame pushed by the trampoline) and for a tail call the caller's continuation.
     pub fn dispatch_import(&mut self, import: u32, tail: bool) -> Result<(), ModuleError> {
+        self.load_import(Gpr::x(0), import)?;
         if tail {
             self.emit_leave_frame()?;
         }
-        self.load_import(Gpr::x(0), import)?;
         self.code.emit(|e| {
             // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:388-403
             // (emit_setup_dispatchable_call), OTP-29.1.1.
-            e.ldr_regoff(Gpr::x(14), Gpr::x(0), Gpr::x(24), 3)?;
             if tail {
-                e.br(Gpr::x(14))
+                e.ldr_regoff(SUPER_TMP, Gpr::x(0), Gpr::x(24), 3)?;
+                e.br(SUPER_TMP)
             } else {
-                e.blr(Gpr::x(14))
+                e.ldr_regoff(TMP1, Gpr::x(0), Gpr::x(24), 3)?;
+                e.blr(TMP1)
             }
         })?;
         Ok(())
@@ -1392,19 +1390,11 @@ impl BeamModuleAssembler {
             self.emit_yield_live(live)?;
             self.code.b(self.yield_label)?;
         }
-        for emit in std::mem::take(&mut self.bs_cold) {
-            emit(self)?;
-        }
         // erts flushes the stubs due within two check intervals here: the next function's
         // `ErtsCodeInfo` must sit right before its entry, where `i_test_yield_shared` reads the
         // MFA arity as the live X register count.
         self.code.flush_stubs_before_function()?;
         Ok(())
-    }
-
-    /// Queues code that must not sit on a `bs_create_bin` fall-through path.
-    pub(crate) fn push_bs_cold(&mut self, emit: BsColdEmit) {
-        self.bs_cold.push(emit);
     }
 
     /// Checks reductions and saves the native continuation before yielding.
@@ -1652,8 +1642,8 @@ impl BeamModuleAssembler {
                 }
             } else {
                 self.code.emit(|e| {
-                    e.mov_const(Gpr::x(17), u64::from(bytes))?;
-                    e.sub_reg(E, E, Gpr::x(17), Shift::Lsl, 0)
+                    e.mov_const(SUPER_TMP, u64::from(bytes))?;
+                    e.sub_reg(E, E, SUPER_TMP, Shift::Lsl, 0)
                 })?;
             }
         }
@@ -1700,8 +1690,8 @@ impl BeamModuleAssembler {
                 }
             } else {
                 self.code.emit(|e| {
-                    e.mov_const(Gpr::x(17), u64::from(bytes))?;
-                    e.add_reg(E, E, Gpr::x(17), Shift::Lsl, 0)
+                    e.mov_const(SUPER_TMP, u64::from(bytes))?;
+                    e.add_reg(E, E, SUPER_TMP, Shift::Lsl, 0)
                 })?;
             }
         }
@@ -1891,7 +1881,7 @@ impl BeamModuleAssembler {
                 Ok(())
             }
             ArgVal::Y(_) | ArgVal::X(_) => {
-                let from = self.source_reg_into(src, Gpr::x(17))?;
+                let from = self.source_reg_into(src, SUPER_TMP)?;
                 self.store_operand(dst, from)
             }
             _ => Err(ModuleError::InvalidOperand("destination must be X or Y")),
@@ -2000,14 +1990,38 @@ impl BeamModuleAssembler {
         self.flush_var(second)
     }
 
-    /// Adds a byte offset that no load or store immediate reaches into x17.
+    /// Materializes a byte address beyond the load/store displacement range.
+    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1809-1826,1872-1896, OTP-29.1.1.
     fn far_address(&mut self, base: Gpr, offset: u32) -> Result<Gpr, ModuleError> {
-        let scratch = Gpr::x(17);
-        self.code.emit(|e| {
-            e.mov_const(scratch, u64::from(offset))?;
-            e.add_reg(scratch, base, scratch, Shift::Lsl, 0)
-        })?;
-        Ok(scratch)
+        self.add(SUPER_TMP, base, u64::from(offset))?;
+        Ok(SUPER_TMP)
+    }
+
+    /// Adds a nonnegative immediate with the ARM assembler's split displacement encoding.
+    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:760-780, OTP-29.1.1.
+    pub(super) fn add(&mut self, to: Gpr, src: Gpr, value: u64) -> Result<(), ModuleError> {
+        let mut src = src;
+        if value == 0 {
+            if to != src {
+                self.code.emit(|e| e.mov_reg(to, src))?;
+            }
+        } else if value < (1 << 24) {
+            let low = (value & 0xfff) as u16;
+            let high = (value >> 12) as u16;
+            if low != 0 {
+                self.code.emit(|e| e.add_imm(to, src, low, false))?;
+                src = to;
+            }
+            if high != 0 {
+                self.code.emit(|e| e.add_imm(to, src, high, true))?;
+            }
+        } else {
+            self.code.emit(|e| {
+                e.mov_const(SUPER_TMP, value)?;
+                e.add_reg(to, src, SUPER_TMP, Shift::Lsl, 0)
+            })?;
+        }
+        Ok(())
     }
 
     /// Loads two consecutive words, as one `ldp` when the offset is in its range.
@@ -2192,11 +2206,11 @@ impl BeamModuleAssembler {
         scratch: Gpr,
     ) -> Result<Gpr, ModuleError> {
         match src {
-            ArgVal::X(i) if i < 6 => Ok(XREGS[i as usize]),
+            ArgVal::X(i) if i & REG_MASK < 6 => Ok(XREGS[(i & REG_MASK) as usize]),
             // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:252-259
             // (getXRef), OTP-29.1.1.
-            ArgVal::X(i) if i < 1024 => {
-                let offset = crate::arm::beam_asm::x_ref(i);
+            ArgVal::X(i) => {
+                let offset = crate::arm::beam_asm::x_ref(i & REG_MASK);
                 self.ldr_cached(
                     scratch,
                     crate::regcache::Slot {
@@ -2207,9 +2221,7 @@ impl BeamModuleAssembler {
                 Ok(scratch)
             }
             ArgVal::Y(i) => {
-                let offset = i
-                    .checked_mul(8)
-                    .ok_or(ModuleError::InvalidOperand("Y register offset overflow"))?;
+                let offset = (i & REG_MASK) * 8;
                 self.ldr_cached(scratch, crate::regcache::Slot { base: E, offset })?;
                 Ok(scratch)
             }
@@ -2219,6 +2231,15 @@ impl BeamModuleAssembler {
             }
             ArgVal::Literal(index) => {
                 self.load_literal(scratch, index)?;
+                Ok(scratch)
+            }
+            // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:955-958, OTP-29.1.1.
+            ArgVal::BytePtr(index) => {
+                self.preserve_cache(&[scratch], |this| {
+                    let relocation = this.code.ldr_literal_reloc(scratch)?;
+                    this.strings.push((index, relocation));
+                    Ok(())
+                })?;
                 Ok(scratch)
             }
             ArgVal::Export(v) => {
@@ -2442,28 +2463,26 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:252-276 (getXRef, getYRef), OTP-29.1.1.
     pub(super) fn store_operand(&mut self, dst: ArgVal, src: Gpr) -> Result<(), ModuleError> {
         match dst {
-            ArgVal::X(i) if i < 6 => {
-                if src != XREGS[i as usize] {
-                    let target = XREGS[i as usize];
+            ArgVal::X(i) if i & REG_MASK < 6 => {
+                let target = XREGS[(i & REG_MASK) as usize];
+                if src != target {
                     self.preserve_cache(&[target], |this| {
                         this.code.emit(|e| e.mov_reg(target, src))?;
                         Ok(())
                     })?;
                 }
             }
-            ArgVal::X(i) if i < 1024 => {
+            ArgVal::X(i) => {
                 self.str_cache(
                     src,
                     crate::regcache::Slot {
                         base: SCHEDULER_REGS,
-                        offset: crate::arm::beam_asm::x_ref(i),
+                        offset: crate::arm::beam_asm::x_ref(i & REG_MASK),
                     },
                 )?;
             }
             ArgVal::Y(i) => {
-                let offset = i
-                    .checked_mul(8)
-                    .ok_or(ModuleError::InvalidOperand("Y register offset overflow"))?;
+                let offset = (i & REG_MASK) * 8;
                 self.str_cache(src, crate::regcache::Slot { base: E, offset })?;
             }
             _ => {
@@ -2493,7 +2512,13 @@ impl BeamModuleAssembler {
 
     /// Finalizes veneers and copies the module into executable memory.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:556-610, 796-814, OTP-29.1.1
-    pub fn finalize(mut self) -> Result<FinalizedModule, ModuleError> {
+    pub fn finalize(self) -> Result<FinalizedModule, ModuleError> {
+        self.finalize_with_strings(&[])
+    }
+
+    /// Finalizes the executable mapping and embeds the module's BEAM string table.
+    // Port of erts/emulator/beam/jit/asm_load.c:988-991 (beam_load_finish_emit), OTP-29.1.1.
+    pub fn finalize_with_strings(mut self, strings: &[u8]) -> Result<FinalizedModule, ModuleError> {
         self.flush_yield_stubs()?;
         if let Some((from_guard, direct)) = self.element_error.take() {
             self.emit_element_error_stubs(from_guard, direct)?;
@@ -2510,7 +2535,8 @@ impl BeamModuleAssembler {
             self.code.finish_with_labels_and_relocations()?;
         let code_bytes_len = words.len() * 4;
         let rodata_offset = (code_bytes_len + 7) & !7;
-        let total_bytes = rodata_offset + self.rodata_words.len() * 8;
+        let string_offset = rodata_offset + self.rodata_words.len() * 8;
+        let total_bytes = string_offset + strings.len();
         // The image starts with the module's BeamCodeHeader and line table.
         let head = crate::common::beam_code::CodeHeaderLayout {
             num_functions: self.function_count,
@@ -2550,7 +2576,8 @@ impl BeamModuleAssembler {
             arinsal_a64::buf::LabelTable::write_address(&mut words, site, address);
         }
         memory.write(offset, total_bytes, |dst| {
-            let (text, data) = dst.split_at_mut(rodata_offset);
+            let (text, rodata) = dst.split_at_mut(rodata_offset);
+            let (data, string_table) = rodata.split_at_mut(string_offset - rodata_offset);
             for (chunk, word) in text[..code_bytes_len]
                 .as_chunks_mut::<4>()
                 .0
@@ -2559,6 +2586,7 @@ impl BeamModuleAssembler {
             {
                 *chunk = word.to_le_bytes();
             }
+            string_table.copy_from_slice(strings);
             text[code_bytes_len..].fill(0);
             for (chunk, word) in data
                 .as_chunks_mut::<8>()
@@ -2635,6 +2663,11 @@ impl BeamModuleAssembler {
                 )
             })
             .collect();
+        let string_patches = self
+            .strings
+            .into_iter()
+            .map(|(index, relocation)| (index, offset + literal_relocations[relocation]))
+            .collect();
         let lambda_patches = self
             .lambdas
             .into_iter()
@@ -2674,6 +2707,8 @@ impl BeamModuleAssembler {
                 })
                 .collect(),
             literal_patches,
+            string_patches,
+            string_table: (!strings.is_empty()).then_some(offset + string_offset),
             import_patches,
             lambda_patches,
         })

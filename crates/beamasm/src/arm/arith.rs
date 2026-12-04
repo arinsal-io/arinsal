@@ -1,4 +1,4 @@
-//! Integer arithmetic emission for BeamAsm modules.
+//! Port of erts/emulator/beam/jit/arm/instr_arith.cpp, OTP-29.1.1.
 
 use super::beam_asm::NUM_REGISTER_BACKED_XREGS;
 use arinsal_a64::buf::Label;
@@ -16,15 +16,12 @@ use crate::types::{
 const ARITH_UPDATE: crate::Update = crate::Update::HEAP_ALLOC.union(crate::Update::REDUCTIONS);
 
 const ARG1: Gpr = Gpr::x(0);
-const ARG2: Gpr = Gpr::x(14);
-const ARG3: Gpr = Gpr::x(17);
+const ARG2: Gpr = Gpr::x(1);
+const ARG3: Gpr = Gpr::x(2);
+const ARG4: Gpr = Gpr::x(3);
 const TMP1: Gpr = Gpr::x(8);
 const TMP: Gpr = Gpr::x(9);
 
-/// erts register names (ARG2..ARG4 = x1..x3); this file's ARG2/ARG3 are x14/x17.
-const M_ARG2: Gpr = Gpr::x(1);
-const M_ARG3: Gpr = Gpr::x(2);
-const M_ARG4: Gpr = Gpr::x(3);
 const M_TMP2: Gpr = Gpr::x(9);
 const M_TMP3: Gpr = Gpr::x(10);
 const M_TMP4: Gpr = Gpr::x(11);
@@ -681,10 +678,8 @@ impl BeamModuleAssembler {
         } else {
             let body = Self::arith_fragment_address(body)?;
             crate::emit_enter_runtime(&mut self.code, 6, ARITH_UPDATE)?;
-            self.code.emit(|e| {
-                e.mov_reg(M_ARG2, lhs)?;
-                e.mov_reg(M_ARG3, rhs)
-            })?;
+            self.mov_if_needed(ARG2, lhs)?;
+            self.mov_if_needed(ARG3, rhs)?;
             self.fragment_call(body)?;
             crate::emit_leave_runtime(&mut self.code, 6, ARITH_UPDATE)?;
         }
@@ -1275,10 +1270,8 @@ impl BeamModuleAssembler {
         fail: u32,
         bif_mfa: &'static crate::bif::ErtsCodeMfa,
     ) -> Result<(), ModuleError> {
-        self.code.emit(|e| {
-            e.mov_reg(M_ARG2, lhs)?;
-            e.mov_reg(M_ARG3, rhs)
-        })?;
+        self.mov_if_needed(ARG2, lhs)?;
+        self.mov_if_needed(ARG3, rhs)?;
         if let Some(fail) = self.arith_fail_label(fail) {
             let guard = Self::arith_fragment_address(self.bif_fragments.arith.int_div_rem_guard)?;
             self.fragment_call(guard)?;
@@ -1287,11 +1280,10 @@ impl BeamModuleAssembler {
         } else {
             let body = Self::arith_fragment_address(self.bif_fragments.arith.int_div_rem_body)?;
             self.code
-                .emit(|e| e.mov_const(M_ARG4, std::ptr::from_ref(bif_mfa) as u64))?;
+                .emit(|e| e.mov_const(ARG4, std::ptr::from_ref(bif_mfa) as u64))?;
             self.fragment_call(body)?;
         }
-        // The fragments return the remainder in erts ARG2 (x1).
-        self.mov_if_needed(ARG2, M_ARG2)
+        Ok(())
     }
 
     /// Division or remainder by a constant; the dividend is checked unless `generic` is `None`.
@@ -1480,7 +1472,7 @@ impl BeamModuleAssembler {
             && is_sum_small
         {
             let destination = self.init_destination(dst, ARG1);
-            let (left, increment) = self.load_pair(src1.val, M_ARG2, src4.val, M_ARG3)?;
+            let (left, increment) = self.load_pair(src1.val, ARG2, src4.val, ARG3)?;
             self.code.emit(|e| e.and_imm(TMP1, left, !15u64))?;
             if left_shift > 0 {
                 self.code.emit(|e| {
@@ -1497,11 +1489,11 @@ impl BeamModuleAssembler {
 
         let small = self.code.new_label();
         let store_result = self.code.new_label();
-        let (left, right) = self.load_pair(src1.val, M_ARG2, src2.val, M_ARG3)?;
+        let (left, right) = self.load_pair(src1.val, ARG2, src2.val, ARG3)?;
         let increment = if is_increment_zero {
             Gpr::xzr()
         } else {
-            self.source_reg_into(src4.val, M_ARG4)?
+            self.source_reg_into(src4.val, ARG4)?
         };
         let all_small = src1.always_small() && src2.always_small() && src4.always_small();
         if !all_small {
@@ -1544,10 +1536,10 @@ impl BeamModuleAssembler {
                     self.code.b_cond(Cond::Eq, small)?;
                 }
             }
-            self.mov_if_needed(M_ARG2, left)?;
-            self.mov_if_needed(M_ARG3, right)?;
+            self.mov_if_needed(ARG2, left)?;
+            self.mov_if_needed(ARG3, right)?;
             if !is_increment_zero {
-                self.mov_if_needed(M_ARG4, increment)?;
+                self.mov_if_needed(ARG4, increment)?;
             }
             let arith = self.bif_fragments.arith;
             let fail = self.arith_fail_label(fail);
@@ -1669,6 +1661,7 @@ impl BeamModuleAssembler {
         Ok(())
     }
 
+    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:246-290,1456-1493, OTP-29.1.1.
     fn emit_unary_small(
         &mut self,
         src: ArgVal,
@@ -1676,19 +1669,15 @@ impl BeamModuleAssembler {
         negate: bool,
         fail: u32,
     ) -> Result<(), ModuleError> {
-        let value = self.source_reg(src)?;
-        self.code.emit(|e| {
-            e.mov_reg(Gpr::x(10), value)?;
-            e.mov_reg(Gpr::x(14), value)
-        })?;
+        let value = self.source_reg_into(src, if negate { ARG2 } else { TMP })?;
         let slow = self.code.new_label();
         let done = self.code.new_label();
         self.code.emit(|e| {
-            e.ands_imm(Gpr::x(8), Gpr::x(10), 15)?;
+            e.ands_imm(Gpr::x(8), value, 15)?;
             e.cmp_imm(Gpr::x(8), 15, false)
         })?;
         self.code.b_cond(Cond::Ne, slow)?;
-        self.code.emit(|e| e.asr_imm(Gpr::x(10), Gpr::x(10), 4))?;
+        self.code.emit(|e| e.asr_imm(Gpr::x(10), value, 4))?;
         if negate {
             self.code
                 .emit(|e| e.sub_reg(Gpr::x(12), Gpr::xzr(), Gpr::x(10), Shift::Lsl, 0))?;
@@ -1706,23 +1695,28 @@ impl BeamModuleAssembler {
         self.store_result(dst, Gpr::x(12))?;
         self.code.b(done)?;
         self.code.bind(slow)?;
-        self.emit_unary_fallback(negate, fail)?;
+        self.emit_unary_fallback(value, negate, fail)?;
         self.store_result(dst, ARG1)?;
         self.code.bind(done)?;
         Ok(())
     }
 
-    /// The slow path of `i_unary_minus` / `i_bnot`, the operand in x14; the result is in ARG1.
+    /// The slow path of `i_unary_minus` / `i_bnot`, returning in ARG1.
     // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:271-284 (emit_i_unary_minus) and
     // :1477-1486 (emit_i_bnot), OTP-29.1.1.
-    fn emit_unary_fallback(&mut self, negate: bool, fail: u32) -> Result<(), ModuleError> {
+    fn emit_unary_fallback(
+        &mut self,
+        value: Gpr,
+        negate: bool,
+        fail: u32,
+    ) -> Result<(), ModuleError> {
         let fail = self.arith_fail_label(fail);
         let arith = self.bif_fragments.arith;
         if negate {
             if let Some(fail) = fail {
                 self.emit_runtime_hook(
                     addr(crate::rt::erts_unary_minus as *const ()),
-                    &[Gpr::x(14)],
+                    &[value],
                     6,
                     ARITH_UPDATE,
                 )?;
@@ -1731,7 +1725,7 @@ impl BeamModuleAssembler {
             }
             let body = Self::arith_fragment_address(arith.unary_minus_body)?;
             crate::emit_enter_runtime(&mut self.code, 6, ARITH_UPDATE)?;
-            self.code.emit(|e| e.mov_reg(M_ARG2, Gpr::x(14)))?;
+            self.mov_if_needed(ARG2, value)?;
             self.fragment_call(body)?;
             crate::emit_leave_runtime(&mut self.code, 6, ARITH_UPDATE)?;
             return Ok(());
@@ -1742,7 +1736,7 @@ impl BeamModuleAssembler {
         } else {
             arith.bnot_body
         })?;
-        self.code.emit(|e| e.eor_imm(ARG1, Gpr::x(14), !15u64))?;
+        self.code.emit(|e| e.eor_imm(ARG1, value, !15u64))?;
         crate::emit_enter_runtime(&mut self.code, 6, ARITH_UPDATE)?;
         self.fragment_call(fragment)?;
         crate::emit_leave_runtime(&mut self.code, 6, ARITH_UPDATE)?;

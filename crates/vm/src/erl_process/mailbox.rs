@@ -213,18 +213,20 @@ struct SignalBuffer<T: SignalHost> {
 ///
 /// Producers for one logical sender must serialize their calls to preserve
 /// sender order, just as execution of one Erlang process serializes sends.
+#[repr(C)]
 pub struct Incoming<T: SignalHost + Send + 'static> {
+    /// `p->sig_inq_contention_counter`, updated by contending MSGQ users.
+    contention_count: AtomicUsize,
     /// The queue `ERTS_PROC_LOCK_MSGQ` protects.
     msgq: ProcLock<SignalQueue<T>>,
-    /// `p->lock`: the process lock word (every lock bit, waiter bit and waiter queue of the
-    /// process). It lives with the in-queue and `p->state` because every enqueuer, the
-    /// receiver and the lock sites of the other locks reach the process through this part.
+    /// `p->sig_inq_buffers`: null while the buffers are not installed.
+    buffers: BufferArraySlot<T>,
+    /// `p->trace_msg_q`: the tracee's nullable message-chain pointer under TRACE.
+    pub(super) trace_msg_q: ProcLock<std::mem::MaybeUninit<usize>>,
+    /// `p->lock`: every lock bit, waiter bit and waiter queue of the process.
     // Port of erts/emulator/beam/erl_process.h (`erts_proc_lock_t lock` in `struct process`),
     // OTP-29.1.1.
     lock: ErtsProcLock,
-    /// `p->sig_inq_buffers`: null while the buffers are not installed.
-    buffers: BufferArraySlot<T>,
-    contention_count: AtomicUsize,
 }
 
 impl<T: SignalHost + Send + 'static> Default for Incoming<T> {
@@ -234,13 +236,23 @@ impl<T: SignalHost + Send + 'static> Default for Incoming<T> {
 }
 
 impl<T: SignalHost + Send + 'static> Incoming<T> {
+    pub(super) const NATIVE_SIZE: usize = {
+        assert!(std::mem::offset_of!(Self, contention_count) == 0);
+        assert!(std::mem::offset_of!(Self, msgq) == 8);
+        assert!(std::mem::offset_of!(Self, buffers) == 48);
+        assert!(std::mem::offset_of!(Self, trace_msg_q) == 56);
+        assert!(std::mem::offset_of!(Self, lock) == 64);
+        std::mem::size_of::<Self>()
+    };
+
     /// An empty in-queue of the process with pid data `pid_data`.
     pub fn new(pid_data: u64) -> Self {
         Self {
-            msgq: ProcLock::new(SignalQueue::new_unbound()),
-            lock: ErtsProcLock::new(pid_data),
-            buffers: BufferArraySlot::new(),
             contention_count: AtomicUsize::new(0),
+            msgq: ProcLock::new(SignalQueue::new_unbound()),
+            buffers: BufferArraySlot::new(),
+            trace_msg_q: ProcLock::new(std::mem::MaybeUninit::zeroed()),
+            lock: ErtsProcLock::new(pid_data),
         }
     }
 }

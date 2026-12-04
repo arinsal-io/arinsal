@@ -7,7 +7,9 @@
 //! `ModuleEnv` hooks of the arm emitters (see docs/design/jit_runtime_symbols.md); the arm
 //! migration replaces both with the generated `beamasm_emit!` as x86 does.
 
-use crate::beam_asm::{BeamFileLiterals, CompileError, CoverageProbe, with_transform_arena};
+use crate::beam_asm::{
+    BeamFileLiterals, BifImport, CompileError, CoverageProbe, with_transform_arena,
+};
 use arinsal_beam::{self as beam, BeamFile};
 use arinsal_beamasm::{
     NativeEntry,
@@ -19,6 +21,7 @@ use arinsal_beamasm::{
 use arinsal_beamops::{
     self as beamops, OpSink, SpecificOp, SpecificOperand, TransformArena, erts_tables,
 };
+pub use beamops::declared_bif_imports;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -123,16 +126,6 @@ pub trait ModuleEnv {
         Err(format!(
             "module environment has no BIF function at index {bif_number}"
         ))
-    }
-    /// `stp->bif_imports[index]->f`: `bif_table[ep->bif_number].f` of the BIF the import names,
-    /// which `i_bif*` and `call_light_bif` call as `(c_p, reg, I)`; zero when the import is
-    /// no BIF with a body.
-    fn import_bif(&self, _beam: &BeamFile, _index: u32) -> usize {
-        0
-    }
-    /// Base address of the loaded module's BEAM string table.
-    fn string_table_base(&self, beam: &BeamFile) -> usize {
-        beam.strings.as_ptr() as usize
     }
     /// Runtime hook converting a bignum to IEEE-754 bits for `fconv`.
     fn big_to_float_helper(&self) -> arinsal_beamasm::float::BigToFloat {
@@ -1283,21 +1276,17 @@ pub fn compile_parsed_module_with_env(
     beam: &BeamFile,
     env: &impl ModuleEnv,
 ) -> Result<CompiledModule, CompileError> {
-    compile_parsed_module_with_options(beam, env, false)
+    compile_parsed_module_with_options(beam, env, declared_bif_imports(beam), false)
 }
 
-/// Compile a parsed module with the OTP line-breakpoint rewrite enabled when requested.
+/// Compile a parsed module with prepared BIF imports and optional OTP line breakpoints.
+// Port of erts/emulator/beam/jit/asm_load.c:168-193 (beam_load_prepare_emit), OTP-29.1.1.
 pub fn compile_parsed_module_with_options(
     beam: &BeamFile,
     env: &impl ModuleEnv,
+    imports: Vec<Option<BifImport>>,
     line_breakpoints: bool,
 ) -> Result<CompiledModule, CompileError> {
-    let mut imports = beamops::declared_bif_imports(beam);
-    for (index, import) in imports.iter_mut().enumerate() {
-        if let Some(bif) = import {
-            bif.function = std::num::NonZeroUsize::new(env.import_bif(beam, index as u32));
-        }
-    }
     let fail = |error: String| CompileError::Assemble(format!("{}: {error}", beam.module));
     let atoms = beamops::file_atoms(beam)
         .map_err(|(index, error)| fail(format!("atom {index}: {error:?}")))?;
@@ -1317,6 +1306,10 @@ pub fn compile_parsed_module_with_options(
             .patch_literal(index, literal.tagged_word())
             .map_err(|error| fail(format!("literal {index}: {error:?}")))?;
     }
+    compiled
+        .native
+        .patch_strings()
+        .map_err(|error| fail(format!("string table: {error:?}")))?;
     compiled.literal_area = Some(area);
     Ok(compiled)
 }
@@ -1540,7 +1533,7 @@ fn emit_parsed_module_in_arena(
         .emit_missing_lambda_trampolines()
         .map_err(|error| fail(format!("{error:?}")))?;
     let native = assembler
-        .finalize()
+        .finalize_with_strings(&beam.strings)
         .map_err(|error| fail(format!("{error:?}")))?;
     for function in &compiled {
         if !native.entries.contains_key(&function.label) {
@@ -2768,88 +2761,36 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             assembler.emit_bs_init_writable(ArgVal::X(0))
         }
         EmitterKind::BsConstruct => {
-            use arinsal_beamasm::bs_construct::{BsSegment, BsSegmentKind};
-            // Port of erts/emulator/beam/jit/arm/generators.tab:441-530 and instr_bs.cpp:1442,
-            // OTP-29.1.1: `Fail Alloc Live Dst` followed by six-operand segments.
+            // Port of erts/emulator/beam/jit/arm/ops.tab:1107 and instr_bs.cpp:1442,
+            // OTP-29.1.1: `Fail Alloc Live Dst` followed by six typed operands per segment.
             count_at_least(args, 4, op.name())?;
             let tail = &args[4..];
-            if !tail.len().is_multiple_of(6) {
+            if tail.is_empty() || !tail.len().is_multiple_of(6) {
                 return Err(EmitError::Operand(
                     "binary segments must have six operands".to_owned(),
                 ));
             }
-            let mut segments = Vec::with_capacity(tail.len() / 6);
-            for fields in tail.as_chunks::<6>().0 {
-                let name = match fields.first() {
-                    Some(SpecificOperand::Atom(index)) => beamops::atom_name(*index),
-                    _ => None,
-                }
-                .ok_or_else(|| {
-                    EmitError::Operand("binary segment kind must be an atom".to_owned())
-                })?;
-                let unit = number(fields.get(2)).map_err(EmitError::Operand)?;
-                let flags = number(fields.get(3)).map_err(EmitError::Operand)?;
-                let size_is_units = matches!(fields.get(5), Some(SpecificOperand::Unsigned(_)));
-                let size_is_all = matches!(
-                    fields.get(5),
-                    Some(SpecificOperand::Atom(index)) if beamops::atom_name(*index) == Some("all")
-                );
-                let size = arg(fields.get(5), beam, env).map_err(EmitError::Operand)?;
-                if name == "string" {
-                    // Port of instr_bs.cpp am_string handling: retain the module string bytes
-                    // as a string segment so construction copies them directly.
-                    let start = number(fields.get(4)).map_err(EmitError::Operand)? as usize;
-                    let length = match fields.get(5) {
-                        Some(SpecificOperand::Unsigned(n)) => *n as usize,
-                        Some(SpecificOperand::SmallInt(n)) => *n as usize,
-                        _ => {
-                            return Err(EmitError::Operand("string segment length".to_owned()));
-                        }
-                    };
+            let mut operands = Vec::with_capacity(args.len());
+            crate::beam_load_emit_op(state, "jItd", args, &mut operands)
+                .map_err(EmitError::Operand)?;
+            let string =
+                ArgVal::Immediate(arinsal_term::Term::atom(arinsal_term::atoms::STRING).word());
+            for segment in operands[4..].as_chunks::<6>().0 {
+                if segment[0] == string {
+                    let start = segment[4]
+                        .word()
+                        .and_then(|offset| usize::try_from(offset).ok())
+                        .ok_or_else(|| EmitError::Operand("string table offset".to_owned()))?;
+                    let length = segment[5]
+                        .small_signed()
+                        .and_then(|size| usize::try_from(size).ok())
+                        .ok_or_else(|| EmitError::Operand("string segment length".to_owned()))?;
                     beam.strings
                         .get(start..start.saturating_add(length))
                         .ok_or_else(|| EmitError::Operand("string table range".to_owned()))?;
-                    let pointer =
-                        env.string_table_base(beam)
-                            .checked_add(start)
-                            .ok_or_else(|| {
-                                EmitError::Operand("string table address overflow".to_owned())
-                            })?;
-                    segments.push(BsSegment {
-                        kind: BsSegmentKind::String,
-                        index: number(fields.get(1)).map_err(EmitError::Operand)?,
-                        src: ArgVal::Immediate(pointer as u64),
-                        size: ArgVal::Immediate(length as u64),
-                        size_is_all: false,
-                        size_is_units: true,
-                        unit: 8,
-                        flags: 0,
-                    });
-                    continue;
                 }
-                let kind = match name {
-                    "integer" => BsSegmentKind::Integer,
-                    "float" => BsSegmentKind::Float,
-                    "binary" => BsSegmentKind::Binary,
-                    "append" => BsSegmentKind::Append,
-                    "private_append" => BsSegmentKind::PrivateAppend,
-                    "utf8" => BsSegmentKind::Utf8,
-                    "utf16" => BsSegmentKind::Utf16,
-                    "utf32" => BsSegmentKind::Utf32,
-                    _ => return Err(EmitError::Operand(format!("unknown binary segment {name}"))),
-                };
-                segments.push(BsSegment {
-                    kind,
-                    index: number(fields.get(1)).map_err(EmitError::Operand)?,
-                    src: arg(fields.get(4), beam, env).map_err(EmitError::Operand)?,
-                    size,
-                    size_is_all,
-                    size_is_units,
-                    unit,
-                    flags,
-                });
             }
-            assembler.emit_i_bs_create_bin(n(0)?, n(1)?, n(2)?, value(3)?, &segments)
+            assembler.emit_i_bs_create_bin(n(0)?, n(1)?, n(2)?, operands[3], &operands[4..])
         }
         EmitterKind::Bif => {
             // Port of erts/emulator/beam/jit/arm/ops.tab:812-836 and instr_bif.cpp:110-200.
@@ -3969,17 +3910,11 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                     beam.strings.get(start..end).ok_or_else(|| {
                         EmitError::Operand("match string is outside the string table".to_owned())
                     })?;
-                    let pointer =
-                        env.string_table_base(beam)
-                            .checked_add(start)
-                            .ok_or_else(|| {
-                                EmitError::Operand("string table address overflow".to_owned())
-                            })?;
                     assembler.emit_i_bs_match_string(
                         value(0)?,
                         n(1)?,
                         bits,
-                        ArgVal::Immediate(pointer as u64),
+                        ArgVal::BytePtr(start as u64),
                     )
                 }
                 erts_tables::GENOP_I_BS_SKIP_BITS2_4 => {

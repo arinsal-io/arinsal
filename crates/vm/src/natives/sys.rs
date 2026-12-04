@@ -1169,7 +1169,7 @@ pub(crate) fn system_info_process_item(
             Some(tagged(process, "fullsweep_after", u64::from(value)))
         }
         // Port of erts/emulator/beam/erl_bif_info.c:2884-2885, OTP-29.1.1.
-        Some("trace_control_word") => Some(Ok(arinsal_ets::match_spec::trace_control_word())),
+        Some("trace_control_word") => Some(Ok(crate::db::match_spec::trace_control_word())),
         Some("min_heap_size") => {
             let value = gc_defaults(process.runtime()).min_heap_size();
             Some(tagged(process, "min_heap_size", value as u64))
@@ -2412,7 +2412,7 @@ pub(crate) fn memory_areas(process: &mut Process) -> Result<Term, VmError> {
         ("port_table", &[sources.port_table]),
         (
             "ets_misc",
-            &[arinsal_ets::erts_get_ets_misc_mem_size() as u64],
+            &[crate::db::erts_get_ets_misc_mem_size() as u64],
         ),
         ("external_alloc", &[code.loaded_code]),
     ];
@@ -2572,7 +2572,7 @@ fn ets_structure_bytes(process: &Process) -> u64 {
         });
     });
     words as u64 * std::mem::size_of::<usize>() as u64
-        + arinsal_ets::erts_get_ets_misc_mem_size() as u64
+        + crate::db::erts_get_ets_misc_mem_size() as u64
 }
 
 pub(crate) fn statistics(
@@ -2674,7 +2674,7 @@ fn system_flag(
         "debug_flags" => Ok(Term::atom(arinsal_term::atoms::TRUE)),
         "backtrace_depth" => backtrace_depth(args[1]),
         "trace_control_word" => {
-            arinsal_ets::match_spec::set_trace_control_word(args[1]).map_err(|_| badarg())
+            crate::db::match_spec::set_trace_control_word(args[1]).map_err(|_| badarg())
         }
         "sequential_tracer" => crate::seq_trace::set_system_tracer(process, args[1]),
         "reset_seq_trace" => {
