@@ -588,11 +588,8 @@ pub(crate) fn get_data(process: &mut Process, handle: Term) -> Result<Term, VmEr
     let mut builder = arinsal_term::TermBuilder::new(&mut hp);
     let mut parts = Vec::with_capacity(elems.len());
     for elem in elems {
-        parts.push({
-            let base = elem.bytes().as_ptr();
-            let (bin, _, len) = elem.into_parts();
-            builder.wrap_refc_bitstring(bin, base, 0, len * 8)
-        });
+        let (bin, base, len) = elem.into_parts();
+        parts.push(builder.wrap_refc_bitstring(bin, base, 0, len * 8));
     }
     let list = builder.list_from_slice(&parts).map_err(|_| badarg())?;
     if sized {
@@ -3737,11 +3734,8 @@ fn dist_port_commandv(port: &crate::port::Port, obuf: ErtsDistOutputBuf) -> (usi
     let size = obuf.size();
     let mut eiov = crate::drv::CommandVector::new();
     eiov.extend(obuf.into_iov().into_iter().map(|iov| {
-        let (bin, offset, len) = iov.into_parts();
-        crate::drv::CommandPiece::Refc(
-            crate::drv::RefcSegment::new(bin, offset, len)
-                .expect("an I/O vector element lies inside its Binary"),
-        )
+        let (bin, base, len) = iov.into_parts();
+        crate::drv::CommandPiece::Refc(crate::drv::RefcSegment::new(bin, base, len))
     }));
     let Some(sock) = port.tcp_driver_data() else {
         return (size, false, true);

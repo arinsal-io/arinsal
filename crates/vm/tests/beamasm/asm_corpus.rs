@@ -4,8 +4,7 @@ use arinsal_beamasm::{
     beam_asm_global::{BeamGlobalAssembler, ProcessOffsets},
 };
 use arinsal_beamjit::{ModuleEnv, compile_module_with_env};
-use arinsal_term::{Term, TermBuilder, VecHeap, from_owned, global_atoms};
-use std::cell::RefCell;
+use arinsal_term::{Term, global_atoms};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -21,7 +20,6 @@ use std::alloc::System;
 static GLOBAL_ALLOCATOR: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 
 struct CorpusEnv {
-    literal_heap: RefCell<VecHeap>,
     plain_bifs: std::collections::HashSet<u32>,
 }
 
@@ -44,7 +42,6 @@ impl CorpusEnv {
                 })
                 .map(|(index, _)| index as u32)
                 .collect(),
-            literal_heap: RefCell::new(VecHeap::new()),
         }
     }
 }
@@ -80,25 +77,6 @@ impl ModuleEnv for CorpusEnv {
         global_assembler().bif_fragments()
     }
 
-    fn integer_literal(&self, _value: i64) -> Result<i64, String> {
-        // Dynamic literals are complemented indices; the corpus only compiles, so every one maps to NIL below.
-        Ok(!0)
-    }
-
-    fn bigint_literal(&self, _decimal: &str) -> Result<u64, String> {
-        Ok(Term::NIL.tagged_word())
-    }
-
-    fn tuple_literal(&self, elements: &[u64]) -> Result<u64, String> {
-        // Compilation only needs a tuple of the right arity; the words are opaque here.
-        let terms = vec![Term::NIL; elements.len()];
-        let mut heap = self.literal_heap.borrow_mut();
-        TermBuilder::new(&mut *heap)
-            .tuple(&terms)
-            .map(Term::tagged_word)
-            .map_err(|error| format!("tuple literal: {error:?}"))
-    }
-
     fn sort_map_keys(&self, keys: &[u64]) -> Result<Vec<usize>, String> {
         Ok((0..keys.len()).collect())
     }
@@ -109,36 +87,6 @@ impl ModuleEnv for CorpusEnv {
             .text(atom)
             .ok_or_else(|| format!("atom index {index} is out of range"))?;
         Ok(Term::atom(atom).tagged_word())
-    }
-
-    fn add_literal(&self, _index: u32, _word: u64) -> Result<(), String> {
-        Ok(())
-    }
-
-    fn zero_capture_fun(&self, beam: &BeamFile, lambda: u32) -> Result<u64, String> {
-        let entry = beam
-            .lambdas
-            .get(lambda as usize)
-            .ok_or_else(|| format!("lambda {lambda} is missing"))?;
-        let arity = u8::try_from(entry.arity).map_err(|error| error.to_string())?;
-        Ok(arinsal_term::raw::unbound_lambda_literal(
-            &mut self.literal_heap.borrow_mut(),
-            arity,
-        ))
-    }
-
-    fn literal(&self, beam: &BeamFile, index: i64) -> Result<u64, String> {
-        let mut heap = self.literal_heap.borrow_mut();
-        if index < 0 || index as usize >= beam.literals.len() {
-            // A literal the load added (a record definition, a key tuple, a bignum).
-            return Ok(Term::NIL.tagged_word());
-        }
-        let value = beam
-            .literal(index as u32)
-            .map_err(|error| error.to_string())?;
-        from_owned(&value, &mut *heap)
-            .map(Term::tagged_word)
-            .map_err(|error| format!("literal {index}: {error:?}"))
     }
 
     fn import(&self, beam: &BeamFile, index: u32) -> Result<u32, String> {
@@ -194,14 +142,6 @@ impl ModuleEnv for CorpusEnv {
     fn bif_export_number(&self, _module: u32, _function: u32, _arity: u32) -> Result<i32, String> {
         Ok(0)
     }
-
-    fn binary_literal(&self, bytes: &[u8]) -> Result<u64, String> {
-        let mut heap = self.literal_heap.borrow_mut();
-        TermBuilder::new(&mut *heap)
-            .bitstring(bytes, bytes.len() * 8)
-            .map(Term::tagged_word)
-            .map_err(|error| format!("binary literal: {error:?}"))
-    }
 }
 
 fn collect_beams(root: &Path, output: &mut Vec<PathBuf>) {
@@ -235,6 +175,8 @@ fn command_path(program: &str, args: &[&str]) -> Option<PathBuf> {
 #[test]
 fn otp_and_elixir_corpus_compiles_with_beamasm() {
     arinsal_difftest::start_test_allocators();
+    arinsal_term::init_global_literals();
+    arinsal_loader::beamfile_init();
     let roots = [
         std::env::var_os("ARINSAL_OTP_ROOT")
             .map(PathBuf::from)
@@ -276,7 +218,7 @@ fn otp_and_elixir_corpus_compiles_with_beamasm() {
             std::fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         let beam = arinsal_beam::parse(&bytes)
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        let module = arinsal_loader::load_native(&beam)
+        let (module, _) = arinsal_loader::load_native(&beam)
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         let env = CorpusEnv::new(&module);
         match compile_module_with_env(&bytes, &env) {
@@ -322,6 +264,8 @@ fn otp_and_elixir_corpus_compiles_with_beamasm() {
 #[test]
 fn extended_x_fixtures_compile_with_beamasm() {
     arinsal_difftest::start_test_allocators();
+    arinsal_term::init_global_literals();
+    arinsal_loader::beamfile_init();
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("asm_corpus_xmem");
     std::fs::create_dir_all(&root).unwrap();
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../beamjit/tests/fixtures");
@@ -343,7 +287,7 @@ fn extended_x_fixtures_compile_with_beamasm() {
         );
         let bytes = std::fs::read(root.join(format!("{module}.beam"))).unwrap();
         let beam = arinsal_beam::parse(&bytes).unwrap();
-        let loaded = arinsal_loader::load_native(&beam).unwrap();
+        let (loaded, _) = arinsal_loader::load_native(&beam).unwrap();
         let env = CorpusEnv::new(&loaded);
         let compiled = compile_module_with_env(&bytes, &env).unwrap();
         assert!(
@@ -357,6 +301,9 @@ fn extended_x_fixtures_compile_with_beamasm() {
 #[test]
 #[ignore = "benchmark"]
 fn beamasm_compile_time_per_module() {
+    arinsal_difftest::start_test_allocators();
+    arinsal_term::init_global_literals();
+    arinsal_loader::beamfile_init();
     let dir = std::env::var_os("ARINSAL_BENCH_BEAMS")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -392,7 +339,7 @@ fn beamasm_compile_time_per_module() {
         {
             total_raw_ops += beam.code.instructions.len();
         }
-        let loaded = arinsal_loader::load_native(&beam).unwrap();
+        let (loaded, _) = arinsal_loader::load_native(&beam).unwrap();
         let env = CorpusEnv::new(&loaded);
         #[cfg(feature = "bench-alloc-count")]
         let allocation_region = Region::new(GLOBAL_ALLOCATOR);

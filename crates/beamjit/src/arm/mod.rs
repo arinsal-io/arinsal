@@ -7,7 +7,7 @@
 //! `ModuleEnv` hooks of the arm emitters (see docs/design/jit_runtime_symbols.md); the arm
 //! migration replaces both with the generated `beamasm_emit!` as x86 does.
 
-use crate::beam_asm::{CompileError, CoverageProbe, resolve_new_literal, with_transform_arena};
+use crate::beam_asm::{BeamFileLiterals, CompileError, CoverageProbe, with_transform_arena};
 use arinsal_beam::{self as beam, BeamFile};
 use arinsal_beamasm::{
     NativeEntry,
@@ -17,7 +17,7 @@ use arinsal_beamasm::{
     types::{ArgType, TypedArg},
 };
 use arinsal_beamops::{
-    self as beamops, NewLiteral, OpSink, SpecificOp, SpecificOperand, TransformArena, erts_tables,
+    self as beamops, OpSink, SpecificOp, SpecificOperand, TransformArena, erts_tables,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -29,36 +29,8 @@ use std::{
 pub trait ModuleEnv {
     /// Resolve a global atom index to an OTP tagged atom word.
     fn atom(&self, beam: &BeamFile, index: u32) -> Result<u64, String>;
-    /// `beamfile_get_literal(beam, index)` for a static, load-added or dynamic index.
-    fn literal(&self, beam: &BeamFile, index: i64) -> Result<u64, String>;
-    /// The number of entries in `beam->static_literals` known to the loader.
-    fn literal_count(&self, beam: &BeamFile) -> usize {
-        beam.literals.len()
-    }
-    /// The number of entries in `beam->dynamic_literals` known to the loader.
-    fn dynamic_literal_count(&self) -> usize {
-        0
-    }
-    /// Register the word of the literal at `index`, one that the load added after the literals
-    /// of the file (`beamfile_add_literal`); `literal` then resolves it.
-    fn add_literal(&self, _index: u32, _word: u64) -> Result<(), String> {
-        Err("module environment cannot hold literals added by the load".into())
-    }
     /// Resolve an import table index to a code/export value.
     fn import(&self, beam: &BeamFile, index: u32) -> Result<u32, String>;
-    /// Build a bignum literal for an integer outside the small range.
-    fn integer_literal(&self, _value: i64) -> Result<i64, String> {
-        Err("module environment cannot build integer literals".into())
-    }
-    /// The fun of the lambda at `lambda` in the lambda table when it has no free variables
-    /// (`erts_fun_entry_put` of the module's fun entry); created with the module.
-    fn zero_capture_fun(&self, _beam: &BeamFile, _lambda: u32) -> Result<u64, String> {
-        Err("module environment has no fun entries".into())
-    }
-    /// Build a bignum literal from decimal text (integers outside `i64`).
-    fn bigint_literal(&self, _decimal: &str) -> Result<u64, String> {
-        Err("module environment cannot build bignum literals".into())
-    }
     /// Return the retained storage address for a function coverage probe.
     fn function_coverage_probe(&self, _function: &str, _arity: u8) -> Option<CoverageProbe> {
         None
@@ -67,26 +39,9 @@ pub trait ModuleEnv {
     fn line_coverage_probe(&self, _location: u32, _cover_id: u32) -> Option<CoverageProbe> {
         None
     }
-    /// Build a tuple literal (for example the key tuple of a small map literal) from tagged
-    /// element words and return its tagged word.
-    fn tuple_literal(&self, _elements: &[u64]) -> Result<u64, String> {
-        Err("module environment cannot build tuple literals".into())
-    }
     /// Order literal map keys (tagged words) as flatmap keys, returning the permutation.
     fn sort_map_keys(&self, _keys: &[u64]) -> Result<Vec<usize>, String> {
         Err("module environment cannot order map keys".into())
-    }
-    /// Hash a literal map key while compiling its lookup triplet.
-    // Port of erts/emulator/beam/beam_transform_helpers.c:54-110, OTP-29.1.1.
-    fn map_key_hash(&self, beam: &BeamFile, key: ArgVal) -> u64 {
-        match key {
-            ArgVal::Immediate(word) => arinsal_beamasm::map::literal_key_hash(word),
-            ArgVal::Literal(index) => self
-                .literal(beam, index)
-                .map(arinsal_beamasm::map::literal_key_hash)
-                .unwrap_or(0),
-            _ => 0,
-        }
     }
     /// Return the runtime hook implementing `raw_raise/4`'s failure-word updates.
     fn raw_raise_helper(&self) -> usize {
@@ -179,69 +134,12 @@ pub trait ModuleEnv {
     fn string_table_base(&self, beam: &BeamFile) -> usize {
         beam.strings.as_ptr() as usize
     }
-    /// Build a binary literal from bytes and return its tagged word.
-    fn binary_literal(&self, _bytes: &[u8]) -> Result<u64, String> {
-        Err("module environment cannot build binary literals".into())
-    }
     /// Runtime hook converting a bignum to IEEE-754 bits for `fconv`.
     fn big_to_float_helper(&self) -> arinsal_beamasm::float::BigToFloat {
         unused_big_to_float
     }
     /// Process-wide `catch_end_shared` fragment.
     fn catch_end_shared(&self) -> usize;
-}
-
-/// The loader queries of an arm [`ModuleEnv`]: what erts' `BeamFile` and loader state hold
-/// (atoms, literals, the literals the load adds, BIF imports).
-impl<E: ModuleEnv + ?Sized> crate::beam_asm::LoaderEnv for E {
-    fn atom(&self, beam: &BeamFile, index: u32) -> Result<u64, String> {
-        ModuleEnv::atom(self, beam, index)
-    }
-    fn literal(&self, beam: &BeamFile, index: i64) -> Result<u64, String> {
-        ModuleEnv::literal(self, beam, index)
-    }
-    fn literal_count(&self, beam: &BeamFile) -> usize {
-        ModuleEnv::literal_count(self, beam)
-    }
-    fn dynamic_literal_count(&self) -> usize {
-        ModuleEnv::dynamic_literal_count(self)
-    }
-    fn add_literal(&self, index: u32, word: u64) -> Result<(), String> {
-        ModuleEnv::add_literal(self, index, word)
-    }
-    fn integer_literal(&self, value: i64) -> Result<i64, String> {
-        ModuleEnv::integer_literal(self, value)
-    }
-    fn bigint_literal(&self, decimal: &str) -> Result<u64, String> {
-        ModuleEnv::bigint_literal(self, decimal)
-    }
-    fn zero_capture_fun(&self, beam: &BeamFile, lambda: u32) -> Result<u64, String> {
-        ModuleEnv::zero_capture_fun(self, beam, lambda)
-    }
-    fn tuple_literal(&self, elements: &[u64]) -> Result<u64, String> {
-        ModuleEnv::tuple_literal(self, elements)
-    }
-    fn bif_import(&self, beam: &BeamFile, index: u32) -> Result<u64, String> {
-        // Port of erts/emulator/beam/jit/asm_load.c:532-547 (`import %d not a BIF`), OTP-29.1.1.
-        match ModuleEnv::import_bif(self, beam, index) {
-            0 => Err(format!("import {index} not a BIF")),
-            bif => Ok(bif as u64),
-        }
-    }
-    fn bif_function(&self, bif_number: i32) -> Result<u64, String> {
-        // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:820-838 (emit_call_bif_mfa),
-        // OTP-29.1.1: the BIF's spec index is the `bif_number` installed on its export.
-        ModuleEnv::bif_function(self, bif_number)
-    }
-    fn send_target(&self) -> Result<(u64, u64), String> {
-        // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:691 (emit_send), OTP-29.1.1:
-        // pass the send trap export and its `bif_table` function to `call_light_bif_shared`.
-        let export = ModuleEnv::send_export_entry(self);
-        let bif = ModuleEnv::send_bif_func(self);
-        (export != 0 && bif != 0)
-            .then_some((export as u64, bif as u64))
-            .ok_or_else(|| "no erlang:send/2 BIF entry".into())
-    }
 }
 
 extern "C" fn unused_big_to_float(_term: u64, _resp: *mut f64) -> i32 {
@@ -1361,6 +1259,7 @@ pub struct CompiledModule {
     pub on_load: Option<usize>,
     /// Owns the executable mapping containing `functions` entries.
     pub native: FinalizedModule,
+    literal_area: Option<arinsal_term::LiteralAreaOwner>,
 }
 
 impl CompiledModule {
@@ -1393,18 +1292,32 @@ pub fn compile_parsed_module_with_options(
     env: &impl ModuleEnv,
     line_breakpoints: bool,
 ) -> Result<CompiledModule, CompileError> {
-    let mut compiled = emit_parsed_module(beam, env, line_breakpoints)?;
+    let mut imports = beamops::declared_bif_imports(beam);
+    for (index, import) in imports.iter_mut().enumerate() {
+        if let Some(bif) = import {
+            bif.function = std::num::NonZeroUsize::new(env.import_bif(beam, index as u32));
+        }
+    }
     let fail = |error: String| CompileError::Assemble(format!("{}: {error}", beam.module));
-    let indices = (0..env.literal_count(beam))
-        .map(|index| index as i64)
-        .chain((0..env.dynamic_literal_count()).map(|index| !(index as i64)));
-    for index in indices {
-        let word = env.literal(beam, index).map_err(&fail)?;
+    let atoms = beamops::file_atoms(beam)
+        .map_err(|(index, error)| fail(format!("atom {index}: {error:?}")))?;
+    let mut literals =
+        BeamFileLiterals::read(beam).map_err(|index| fail(format!("bad literal {index}")))?;
+    let module = arinsal_term::Atom(atoms[0]);
+    literals
+        .read_records(beam, module)
+        .map_err(|error| fail(format!("{error:?}")))?;
+    let mut state = beamops::LoaderState::prepare_emit(beam, literals, imports, line_breakpoints)
+        .map_err(|error| fail(error.to_string()))?;
+    let mut compiled = emit_parsed_module(&mut state, env)?;
+    let area = state.literals.move_literals();
+    for (index, literal) in state.literals.entries() {
         compiled
             .native
-            .patch_literal(index, word)
+            .patch_literal(index, literal.tagged_word())
             .map_err(|error| fail(format!("literal {index}: {error:?}")))?;
     }
+    compiled.literal_area = Some(area);
     Ok(compiled)
 }
 
@@ -1412,11 +1325,10 @@ pub fn compile_parsed_module_with_options(
 // Port of erts/emulator/beam/jit/asm_load.c (beam_load_emit_op and beamasm_codegen in
 // beam_load_finish_emit), OTP-29.1.1.
 pub fn emit_parsed_module(
-    beam: &BeamFile,
+    state: &mut beamops::LoaderState<'_>,
     env: &impl ModuleEnv,
-    line_breakpoints: bool,
 ) -> Result<CompiledModule, CompileError> {
-    with_transform_arena(|arena| emit_parsed_module_in_arena(beam, env, line_breakpoints, arena))
+    with_transform_arena(|arena| emit_parsed_module_in_arena(state, env, arena))
 }
 
 /// The operation of `beamasm_emit`: a generic operation number with its operands.
@@ -1444,7 +1356,6 @@ struct CurrentFunction {
 /// The module assembler as the receiver of `load_code`: the functions are emitted one after
 /// the other as the operations arrive (`beamasm_emit` of erts), with no pass over them first.
 struct ModuleCompiler<'a, E: ModuleEnv> {
-    beam: &'a BeamFile,
     env: &'a E,
     assembler: BeamModuleAssembler,
     current: Option<CurrentFunction>,
@@ -1494,14 +1405,13 @@ impl<E: ModuleEnv> ModuleCompiler<'_, E> {
 }
 
 impl<E: ModuleEnv> OpSink for ModuleCompiler<'_, E> {
-    fn new_literal(&mut self, index: u32, literal: &NewLiteral) -> Result<(), String> {
-        resolve_new_literal(self.beam, self.env, index, literal)?;
-        let word = self.env.literal(self.beam, i64::from(index))?;
-        self.assembler.set_beam_literal(i64::from(index), word);
-        Ok(())
-    }
-
-    fn emit(&mut self, op: u16, specific: u16, operands: &[SpecificOperand]) -> Result<(), String> {
+    fn emit(
+        &mut self,
+        state: &mut beamops::LoaderState<'_>,
+        op: u16,
+        specific: u16,
+        operands: &[SpecificOperand],
+    ) -> Result<(), String> {
         let id = i32::from(op);
         let view = OpView { id: op, operands };
         if id == erts_tables::GENOP_I_FUNC_LABEL_1 {
@@ -1529,7 +1439,6 @@ impl<E: ModuleEnv> OpSink for ModuleCompiler<'_, E> {
         let Self {
             assembler,
             current,
-            beam,
             env,
             ..
         } = self;
@@ -1537,20 +1446,16 @@ impl<E: ModuleEnv> OpSink for ModuleCompiler<'_, E> {
             Some(function) => (function.name, function.arity),
             None => ("<module>", 0),
         };
-        let dynamic_literals_before = env.dynamic_literal_count();
         let dump_enabled = assembler.dump_enabled();
         let start = if dump_enabled {
             assembler.code_offset()
         } else {
             0
         };
-        dispatch_specific_op(specific, assembler, &view, beam, *env, name, arity)
-            .map_err(|error| describe(&view, &error))?;
-        for dynamic_index in dynamic_literals_before..env.dynamic_literal_count() {
-            let index = !(dynamic_index as i64);
-            let word = env.literal(beam, index)?;
-            assembler.set_beam_literal(index, word);
-        }
+        crate::raw::emit_with_file(assembler, &state.literals, |assembler| {
+            dispatch_specific_op(specific, assembler, &view, state, *env, name, arity)
+        })
+        .map_err(|error| describe(&view, &error))?;
         if dump_enabled {
             let end = assembler.code_offset();
             assembler.record_dump_instruction(
@@ -1568,20 +1473,15 @@ fn describe(op: &OpView<'_>, error: &EmitError) -> String {
 }
 
 fn emit_parsed_module_in_arena(
-    beam: &BeamFile,
+    state: &mut beamops::LoaderState<'_>,
     env: &impl ModuleEnv,
-    line_breakpoints: bool,
     transform_arena: &mut TransformArena,
 ) -> Result<CompiledModule, CompileError> {
+    let beam = state.beam();
     let fail = |error: String| CompileError::Assemble(format!("{}: {error}", beam.module));
     let mut assembler = BeamModuleAssembler::new();
     assembler.set_function_count(beam.code.function_count as usize);
     assembler.set_beam_types(beam_types(beam));
-    for index in 0..env.literal_count(beam) {
-        let index = index as i64;
-        let word = env.literal(beam, index).map_err(&fail)?;
-        assembler.set_beam_literal(index, word);
-    }
     assembler.set_yield_fragments(env.yield_fragments());
     let shared = env.compare_shared();
     if shared.arith != 0 {
@@ -1600,7 +1500,6 @@ fn emit_parsed_module_in_arena(
     assembler.enable_dump(&beam.module);
     assembler.set_default_line_file(format!("{}.erl", beam.module));
     let mut compiler = ModuleCompiler {
-        beam,
         env,
         assembler,
         current: None,
@@ -1628,7 +1527,7 @@ fn emit_parsed_module_in_arena(
             .register_lambda(index as u32, lambda.label, total_arity, num_free)
             .map_err(|error| fail(format!("lambda {index}: {error:?}")))?;
     }
-    beamops::load_code(beam, line_breakpoints, true, transform_arena, &mut compiler)
+    beamops::load_prepared_code(state, true, transform_arena, &mut compiler)
         .map_err(|error| fail(error.to_string()))?;
 
     let ModuleCompiler {
@@ -1657,6 +1556,7 @@ fn emit_parsed_module_in_arena(
         functions,
         on_load,
         native,
+        literal_area: None,
     })
 }
 
@@ -1840,8 +1740,7 @@ fn as_u32(value: Option<&SpecificOperand>) -> Option<u32> {
     match value? {
         SpecificOperand::Label(value)
         | SpecificOperand::Atom(value)
-        | SpecificOperand::Export(value)
-        | SpecificOperand::Literal(value) => Some(*value),
+        | SpecificOperand::Export(value) => Some(*value),
         SpecificOperand::Unsigned(value) => u32::try_from(*value).ok(),
         SpecificOperand::SmallInt(value) => u32::try_from(*value).ok(),
         _ => None,
@@ -1911,13 +1810,10 @@ fn arg(
         SpecificOperand::Label(index) => Ok(ArgVal::Label(*index)),
         SpecificOperand::Atom(index) => env.atom(beam, *index).map(ArgVal::Immediate),
         SpecificOperand::Export(index) => env.import(beam, *index).map(ArgVal::Export),
-        SpecificOperand::Literal(index) => Ok(ArgVal::Literal(i64::from(*index))),
-        // Integers outside the 60-bit small range are bignum literals (OTP's loader moves them
-        // into the literal table).
-        SpecificOperand::SmallInt(value) if (-(1_i64 << 59)..(1_i64 << 59)).contains(value) => {
+        SpecificOperand::Literal(index) => Ok(ArgVal::Literal(*index)),
+        SpecificOperand::SmallInt(value) => {
             Ok(ArgVal::Immediate((*value as u64).wrapping_shl(4) | 0xf))
         }
-        SpecificOperand::SmallInt(value) => env.integer_literal(*value).map(ArgVal::Literal),
         SpecificOperand::Unsigned(value) => Ok(ArgVal::Immediate(*value)),
         // Port of erts/emulator/beam/jit/asm_load.c:604-607 (case TAG_v), OTP-29.1.1:
         // preserve the tuple's make_arityval header immediate.
@@ -2057,7 +1953,7 @@ fn bs_flags_arg(
     env: &impl ModuleEnv,
 ) -> Result<ArgVal, EmitError> {
     match value {
-        Some(SpecificOperand::Literal(index)) => Ok(ArgVal::Literal(i64::from(*index))),
+        Some(SpecificOperand::Literal(index)) => Ok(ArgVal::Literal(*index)),
         Some(SpecificOperand::Unsigned(flags)) => Ok(ArgVal::Word(*flags)),
         Some(SpecificOperand::SmallInt(flags)) => Ok(ArgVal::Word(*flags as u64)),
         other => arg(other, beam, env).map_err(EmitError::Operand),
@@ -2099,11 +1995,12 @@ include!(concat!(env!("OUT_DIR"), "/arm_specific_dispatch.rs"));
 fn emit_op<const GENERIC: i32, const EMITTER: u8>(
     assembler: &mut BeamModuleAssembler,
     op: &OpView<'_>,
-    beam: &BeamFile,
+    state: &beamops::LoaderState<'_>,
     env: &impl ModuleEnv,
     function: &str,
     arity: u8,
 ) -> Result<(), EmitError> {
+    let beam = state.beam();
     let emitter = emitter_from_id(EMITTER);
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:452 (BeamModuleAssembler::emit),
     // OTP-29.1.1: `tbz`/`tbnz` reach only ±32KB, so each instruction flushes a veneer before a
@@ -2989,12 +2886,9 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                     )
                     .map_err(EmitError::from);
             }
-            let bif = env.import_bif(beam, import);
-            if bif == 0 {
-                return Err(EmitError::Operand(
-                    "BIF import is not a plain BIF".to_owned(),
-                ));
-            }
+            let bif = state
+                .bif_function(import as usize)
+                .map_err(EmitError::Operand)?;
             assembler.emit_i_bif(bif, &sources, fail, value(bif_at + 1)?)
         }
         EmitterKind::Records => {
@@ -3344,8 +3238,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             let bif_number = env
                 .bif_export_number(*module, *function, u32::from(arity))
                 .map_err(EmitError::Operand)?;
-            let func = crate::beam_asm::LoaderEnv::bif_function(env, bif_number)
-                .map_err(EmitError::Operand)?;
+            let func = env.bif_function(bif_number).map_err(EmitError::Operand)?;
             assembler.emit_call_bif_mfa(func as usize, env.call_bif_shared_fragment())
         }
         EmitterKind::Construct => match GENERIC {
@@ -3552,7 +3445,9 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 if beam.imports.get(import as usize).is_none() {
                     return Err(EmitError::Operand("light BIF import is missing".to_owned()));
                 }
-                let bif = env.import_bif(beam, import);
+                let bif = state
+                    .bif_function(import as usize)
+                    .map_err(EmitError::Operand)?;
                 assembler.dispatch_light_bif(env.light_bif_fragment(), import, bif)
             }
             erts_tables::GENOP_I_CALL_EXT_LAST_2 => {
@@ -3654,12 +3549,9 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                                 "BIF operand must be an import".to_owned(),
                             ));
                         };
-                        let bif = env.import_bif(beam, import);
-                        if bif == 0 {
-                            return Err(EmitError::Operand(
-                                "BIF import is not a plain BIF".to_owned(),
-                            ));
-                        }
+                        let bif = state
+                            .bif_function(import as usize)
+                            .map_err(EmitError::Operand)?;
                         assembler.emit_i_bif(
                             bif,
                             &[value(key_at)?, value(map_at)?],

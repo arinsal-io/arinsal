@@ -10,10 +10,8 @@
 use crate::beam_op::*;
 use crate::erts_tables::*;
 use crate::loader_state::{LoaderState, RestArgs, am};
-use crate::{LiteralElement, NewLiteral};
-use arinsal_etf::OwnedTerm;
 use arinsal_spec::BifKind;
-use arinsal_term::{Atom, Term, flat_key_cmp, global_atoms, internal_hash};
+use arinsal_term::{Atom, Term, TermBuilder, flat_key_cmp, global_atoms, internal_hash};
 
 /// `MAP_SMALL_MAP_LIMIT` (erl_map.h).
 const MAP_SMALL_MAP_LIMIT: u64 = 32;
@@ -21,6 +19,8 @@ const MAP_SMALL_MAP_LIMIT: u64 = 32;
 const REG_MASK: u64 = 1023;
 /// `SCRATCH_X_REG`.
 const SCRATCH_X_REG: u64 = 1023;
+const AM_LITTLE: u64 = am("little");
+const AM_NATIVE: u64 = am("native");
 /// `BSF_LITTLE` and `BSF_NATIVE` (erl_bits.h).
 const BSF_LITTLE: u64 = 2;
 const BSF_NATIVE: u64 = 16;
@@ -203,7 +203,11 @@ pub(crate) mod predicates {
                 TAG_A | TAG_I | TAG_V => {}
                 TAG_Q => {
                     let literal = rest.get(st, i).val;
-                    return matches!(st.literals.owned(literal), Some(OwnedTerm::Float(_)));
+                    return st
+                        .literals
+                        .get(literal as i64)
+                        .and_then(Term::float_value)
+                        .is_some();
                 }
                 _ => return false,
             }
@@ -237,7 +241,10 @@ pub(crate) mod predicates {
         if lit.ty != TAG_Q {
             return false;
         }
-        matches!(st.literals.owned(lit.val), Some(OwnedTerm::Map(pairs)) if pairs.is_empty())
+        st.literals
+            .get(lit.val as i64)
+            .and_then(|term| arinsal_term::raw::MapRef::try_from(term).ok())
+            .is_some_and(|map| map.is_empty())
     }
 
     pub(crate) fn is_eq_exact_bif(st: &mut LoaderState, bif: BeamOpArg) -> bool {
@@ -270,7 +277,7 @@ pub(crate) mod predicates {
             return false;
         }
         match st.bif_imports[bif.val as usize] {
-            Some(number) => arinsal_spec::BIFS[usize::from(number)].kind == BifKind::Hbif,
+            Some(bif) => arinsal_spec::BIFS[usize::from(bif.number)].kind == BifKind::Hbif,
             None => false,
         }
     }
@@ -552,16 +559,17 @@ pub(crate) mod generators {
             // Translate flags.
             let flags = segments.get(st, i + 3);
             if flags.ty == TAG_Q
-                && let Some(OwnedTerm::List { elems, tail }) = st.literals.owned(flags.val)
+                && let Some(mut tail) = st.literals.get(flags.val as i64)
             {
-                for elem in elems {
-                    match elem {
-                        OwnedTerm::Atom(name) if name == "little" => flags_value |= BSF_LITTLE,
-                        OwnedTerm::Atom(name) if name == "native" => flags_value |= BSF_NATIVE,
+                while let Ok(cons) = arinsal_term::raw::Cons::try_from(tail) {
+                    match cons.head().as_atom().map(|atom| u64::from(atom.0)) {
+                        Some(AM_LITTLE) => flags_value |= BSF_LITTLE,
+                        Some(AM_NATIVE) => flags_value |= BSF_NATIVE,
                         _ => {}
                     }
+                    tail = cons.tail();
                 }
-                debug_assert!(matches!(**tail, OwnedTerm::Nil));
+                debug_assert_eq!(tail, Term::NIL);
             }
             let flags = arg(TAG_U, fix_native_endian(flags_value));
             st.ops.op_mut(op).set_a(i + fixed_args + 3, flags);
@@ -624,7 +632,7 @@ pub(crate) mod generators {
         let wanted = global_atoms().text(Atom(name.val as u32));
         for (i, record) in st.beam.records.iter().enumerate() {
             if wanted == Some(record.name.as_str()) {
-                def = Some(st.literals.record_defs[i]);
+                def = Some(st.literals.record_def(i) as u64);
                 break;
             }
         }
@@ -972,9 +980,13 @@ pub(crate) mod generators {
                     let literal = match st.lambda_literals[idx.val as usize] {
                         Some(literal) => literal,
                         None => {
-                            let literal = st.literals.add(NewLiteral::FunPlaceholder {
-                                lambda: idx.val as u32,
-                            });
+                            let arity = u8::try_from(entry_arity).ok()?;
+                            let word = arinsal_term::raw::unbound_lambda_literal(
+                                st.literals.fragments(),
+                                arity,
+                            );
+                            let literal =
+                                st.literals.push(arinsal_term::raw::term_from_bits(word)) as u64;
                             st.lambda_literals[idx.val as usize] = Some(literal);
                             literal
                         }
@@ -1027,25 +1039,21 @@ pub(crate) mod generators {
         debug_assert!(st.ops.op(op).uses_def_args());
         st.ops.op_mut(op).spill(4 + size / 2, 0);
 
-        // The key tuple: erts builds it in a temporary heap and adds it as a literal; here the
-        // literal is the recipe of the tuple (`NewLiteral::Tuple`), which the consumer builds in
-        // the module's literal area.
-        let mut elements: Vec<LiteralElement> = Vec::with_capacity(size / 2);
+        // The key tuple is inserted in the same file table the emitter reads.
+        let mut elements = Vec::with_capacity(size / 2);
         let mut i = 0;
         while i < size {
             let key = rest.get(st, i);
-            match key.ty {
-                TAG_A => elements.push(LiteralElement::Atom(key.val as u32)),
-                TAG_I => elements.push(LiteralElement::Small(key.val as i64)),
-                TAG_N => elements.push(LiteralElement::Nil),
-                TAG_Q => elements.push(LiteralElement::Literal(key.val as u32)),
-                _ => {}
-            }
+            elements.push(st.get_term(key)?);
             let value = rest.get(st, i + 1);
             st.ops.op_mut(op).set_a(4 + i / 2, value);
             i += 2;
         }
-        let lit = st.literals.add(NewLiteral::Tuple(elements));
+        // Port of erts/emulator/beam/jit/arm/generators.tab:250-294
+        // (gen.new_small_map_lit), OTP-29.1.1.
+        let mut temporary = arinsal_term::TemporaryHeap::new(elements.len() + 1).ok()?;
+        let tuple = TermBuilder::new(&mut temporary).tuple(&elements).ok()?;
+        let lit = st.literals.add_deduplicated(tuple).ok()? as u64;
 
         let o = st.ops.op_mut(op);
         o.set_a(0, dst);

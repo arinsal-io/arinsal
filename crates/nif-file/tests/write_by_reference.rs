@@ -1,7 +1,6 @@
 //! `write_nif`/`pwrite_nif` write large refc and resource-backed binaries from the iovec
 //! erts' `enif_inspect_iovec` builds, and partial writes continue from the unwritten
-//! remainder. The unit tests in `src/iovec.rs` check that the iovec points at the binaries'
-//! own bytes.
+//! remainder.
 use arinsal_term_test_symbols as _;
 
 use std::io::Read;

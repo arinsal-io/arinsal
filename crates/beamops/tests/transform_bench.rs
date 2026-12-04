@@ -3,19 +3,16 @@
 //! --ignored --nocapture`.
 use arinsal_term_test_symbols as _;
 
-use arinsal_beamops::{NewLiteral, OpSink, SpecificOperand, TransformArena, load_code};
+use arinsal_beamops::{LoaderState, OpSink, SpecificOperand, TransformArena, load_code};
 use std::time::Instant;
 
 /// Takes the operations and drops them: what the transform costs without an assembler.
 struct Null;
 
 impl OpSink for Null {
-    fn new_literal(&mut self, _index: u32, _literal: &NewLiteral) -> Result<(), String> {
-        Ok(())
-    }
-
     fn emit(
         &mut self,
+        _state: &mut LoaderState<'_>,
         _op: u16,
         _specific: u16,
         _operands: &[SpecificOperand],

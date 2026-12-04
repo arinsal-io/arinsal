@@ -780,24 +780,30 @@ mod tests {
     #[test]
     fn binary_select_orders_atoms_by_raw_term_word() {
         let atoms = global_atoms();
-        let zzz = Term::atom(atoms.intern("zzx2a_select_crash").unwrap()).tagged_word();
-        let aaa = Term::atom(atoms.intern("aax2a_select_crash").unwrap()).tagged_word();
-        assert!(zzz < aaa, "fixture must reverse atom literal order");
+        let zzz = Term::atom(atoms.intern("zzx2a_select_crash").unwrap());
+        let aaa = Term::atom(atoms.intern("aax2a_select_crash").unwrap());
+        assert!(
+            zzz.tagged_word() < aaa.tagged_word(),
+            "fixture must reverse atom literal order"
+        );
 
         let mut assembler = BeamModuleAssembler::new();
-        assembler.set_beam_literal(1, aaa);
-        assembler.set_beam_literal(2, zzz);
+        let mut file = arinsal_beamops::BeamFileLiterals::default();
+        let first = file.push(aaa);
+        let second = file.push(zzz);
         let args = [
-            ArgVal::Literal(1),
-            ArgVal::Literal(2),
+            ArgVal::Literal(first),
+            ArgVal::Literal(second),
             ArgVal::Label(10),
             ArgVal::Label(20),
         ];
         assert_eq!(
-            sorted_select_pairs(&assembler, 2, &args).unwrap(),
+            crate::common::raw::assemble_with_literals(&mut assembler, &file, |assembler| {
+                sorted_select_pairs(assembler, 2, &args).unwrap()
+            }),
             [
-                ArgVal::Literal(2),
-                ArgVal::Literal(1),
+                ArgVal::Literal(second),
+                ArgVal::Literal(first),
                 ArgVal::Label(20),
                 ArgVal::Label(10),
             ]

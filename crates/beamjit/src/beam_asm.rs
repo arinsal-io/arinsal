@@ -7,7 +7,9 @@
 
 use arinsal_beam::BeamFile;
 use arinsal_beamasm::common::args::{ArgVal, REG_MASK};
-use arinsal_beamops::{LiteralElement, NewLiteral, SpecificOperand, TransformArena};
+pub use arinsal_beamops::{BeamFileLiterals, BifImport, LoaderState};
+use arinsal_beamops::{SpecificOperand, TransformArena};
+use arinsal_term::{Atom, Term};
 use std::cell::RefCell;
 
 thread_local! {
@@ -42,83 +44,6 @@ pub enum CompileError {
     Io(String, String),
 }
 
-/// What the loader reads from the module's `BeamFile` and the node while it emits: the term
-/// words of atoms and literals, the literals the load adds, and the BIF behind an import
-/// (`stp->bif_imports`).
-pub trait LoaderEnv {
-    /// The tagged atom word of the global atom `index`.
-    fn atom(&self, beam: &BeamFile, index: u32) -> Result<u64, String>;
-    /// `beamfile_get_literal(beam, index)` for a static, load-added or dynamic index.
-    fn literal(&self, beam: &BeamFile, index: i64) -> Result<u64, String>;
-    /// The number of entries in `beam->static_literals` known to the loader.
-    fn literal_count(&self, beam: &BeamFile) -> usize {
-        beam.literals.len()
-    }
-    /// The number of entries in `beam->dynamic_literals` known to the loader.
-    fn dynamic_literal_count(&self) -> usize {
-        0
-    }
-    /// Registers `word` as the literal at `index`, one the load added after the literals of
-    /// the file (`beamfile_add_literal`).
-    fn add_literal(&self, index: u32, word: u64) -> Result<(), String>;
-    /// Adds a bignum to `beam->dynamic_literals` and returns its negative literal index.
-    fn integer_literal(&self, value: i64) -> Result<i64, String>;
-    /// A bignum literal from decimal text (integers outside `i64`).
-    fn bigint_literal(&self, decimal: &str) -> Result<u64, String>;
-    /// The fun of the lambda at `lambda` when it has no free variables (`erts_fun_entry_put`
-    /// of the module's fun entry).
-    fn zero_capture_fun(&self, beam: &BeamFile, lambda: u32) -> Result<u64, String>;
-    /// A tuple literal of tagged element words.
-    fn tuple_literal(&self, elements: &[u64]) -> Result<u64, String>;
-    /// `stp->bif_imports[index]->f`: the C function of the BIF the import `index` names.
-    fn bif_import(&self, beam: &BeamFile, index: u32) -> Result<u64, String>;
-    /// `erts_active_export_entry(M, F, A)->bif_number` for `call_bif_mfa`.
-    fn bif_export_number(&self, module: u32, function: u32, arity: u32) -> Result<i32, String> {
-        Err(format!(
-            "module environment has no active BIF export for {module}:{function}/{arity}"
-        ))
-    }
-    /// `bif_table[bif_number].f` for `call_bif_mfa`.
-    fn bif_function(&self, bif_number: i32) -> Result<u64, String> {
-        Err(format!(
-            "module environment has no BIF function at index {bif_number}"
-        ))
-    }
-    /// `BIF_TRAP_EXPORT(BIF_send_2)` and `send_2` for the generated `send` instruction.
-    fn send_target(&self) -> Result<(u64, u64), String> {
-        Err("module environment has no send/2 export".into())
-    }
-}
-
-/// The word of a literal the load added after the file's own (`beamfile_add_literal`): key
-/// tuples, bignums and the funs of lambdas without free variables. The environment holds them
-/// under their literal index, like the literals of the file.
-pub(crate) fn resolve_new_literal(
-    beam: &BeamFile,
-    env: &(impl LoaderEnv + ?Sized),
-    index: u32,
-    literal: &NewLiteral,
-) -> Result<(), String> {
-    let word = match literal {
-        // The environment has the record definitions after the literals of the file.
-        NewLiteral::Record { .. } => return Ok(()),
-        NewLiteral::Bignum(text) => env.bigint_literal(text),
-        // The fun entry of a lambda without free variables is created with the module.
-        NewLiteral::FunPlaceholder { lambda } => env.zero_capture_fun(beam, *lambda),
-        NewLiteral::Tuple(elements) => elements
-            .iter()
-            .map(|element| match element {
-                LiteralElement::Atom(atom) => env.atom(beam, *atom),
-                LiteralElement::Small(value) => Ok(make_small(*value)),
-                LiteralElement::Nil => Ok(NIL),
-                LiteralElement::Literal(literal) => env.literal(beam, i64::from(*literal)),
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .and_then(|words| env.tuple_literal(&words)),
-    }?;
-    env.add_literal(index, word)
-}
-
 /// `NIL`.
 const NIL: u64 = 0x3b;
 
@@ -130,21 +55,6 @@ fn make_small(value: i64) -> u64 {
 /// `make_arityval(arity)` (`make_arityval_zero()` for zero).
 fn make_arityval(arity: u64) -> u64 {
     arity << 6
-}
-
-/// `IS_SSMALL(value)`: fits the 60-bit small integer payload.
-fn is_ssmall(value: i64) -> bool {
-    (-(1_i64 << 59)..(1_i64 << 59)).contains(&value)
-}
-
-/// A tagged integer `TAG_i` operand: an immediate small, or the bignum literal the loader
-/// made of an integer outside the small range.
-fn tagged_integer(env: &(impl LoaderEnv + ?Sized), value: i64) -> Result<ArgVal, String> {
-    if is_ssmall(value) {
-        Ok(ArgVal::Immediate(make_small(value)))
-    } else {
-        env.integer_literal(value).map(ArgVal::Literal)
-    }
 }
 
 /// A word operand (`TAG_u`, `BeamLoadVerifyTag(stp, tag, TAG_u)`).
@@ -197,12 +107,12 @@ fn register(beam: &BeamFile, operand: &SpecificOperand) -> Result<ArgVal, String
 /// tags. `args` is cleared first.
 // Port of erts/emulator/beam/jit/asm_load.c:357-640 (beam_load_emit_op), OTP-29.1.1.
 pub fn beam_load_emit_op(
-    beam: &BeamFile,
-    env: &(impl LoaderEnv + ?Sized),
+    state: &LoaderState<'_>,
     sign: &str,
     operands: &[SpecificOperand],
     args: &mut Vec<ArgVal>,
 ) -> Result<(), String> {
+    let beam = state.beam();
     args.clear();
     let mut rest = operands.iter();
     for letter in sign.chars() {
@@ -216,13 +126,11 @@ pub fn beam_load_emit_op(
                 register(beam, curr)?
             }
             ('a' | 'c' | 's', SpecificOperand::Atom(index)) => {
-                ArgVal::Immediate(env.atom(beam, *index)?)
+                ArgVal::Immediate(Term::atom(Atom(*index)).tagged_word())
             }
-            ('c' | 's', SpecificOperand::SmallInt(value)) => tagged_integer(env, *value)?,
+            ('c' | 's', SpecificOperand::SmallInt(value)) => ArgVal::Immediate(make_small(*value)),
             ('c' | 's', SpecificOperand::Nil) => ArgVal::Immediate(NIL),
-            ('c' | 's' | 'q', SpecificOperand::Literal(index)) => {
-                ArgVal::Literal(i64::from(*index))
-            }
+            ('c' | 's' | 'q', SpecificOperand::Literal(index)) => ArgVal::Literal(*index),
             ('t' | 'I' | 'W', operand) => ArgVal::Word(word(operand, letter)?),
             ('A', operand) => ArgVal::Word(make_arityval(word(operand, letter)?)),
             ('f' | 'j', SpecificOperand::Label(label)) => ArgVal::Label(*label),
@@ -242,7 +150,7 @@ pub fn beam_load_emit_op(
                 if index >= beam.imports.len() as u64 {
                     return Err(format!("invalid import table index {index}"));
                 }
-                ArgVal::Word(env.bif_import(beam, index as u32)?)
+                ArgVal::Word(state.bif_function(index as usize)? as u64)
             }
             ('P', operand) => ArgVal::Word((word(operand, letter)? + 1) * 8),
             ('l', SpecificOperand::FloatRegister(index)) => ArgVal::FReg(index * 8),
@@ -254,7 +162,9 @@ pub fn beam_load_emit_op(
             // `curr->type = 'I'` with the value as it is.
             ('i', SpecificOperand::SmallInt(value)) => ArgVal::Immediate(*value as u64),
             ('i', SpecificOperand::Unsigned(value)) => ArgVal::Immediate(*value),
-            ('i', SpecificOperand::Atom(index)) => ArgVal::Immediate(env.atom(beam, *index)?),
+            ('i', SpecificOperand::Atom(index)) => {
+                ArgVal::Immediate(Term::atom(Atom(*index)).tagged_word())
+            }
             (letter, other) => return Err(format!("bad tag {other:?} for '{letter}'")),
         };
         args.push(arg);
@@ -262,9 +172,11 @@ pub fn beam_load_emit_op(
     // The variable argument list, by its primitive tags.
     for curr in rest {
         let arg = match curr {
-            SpecificOperand::SmallInt(value) => tagged_integer(env, *value)?,
+            SpecificOperand::SmallInt(value) => ArgVal::Immediate(make_small(*value)),
             SpecificOperand::Nil => ArgVal::Immediate(NIL),
-            SpecificOperand::Atom(index) => ArgVal::Immediate(env.atom(beam, *index)?),
+            SpecificOperand::Atom(index) => {
+                ArgVal::Immediate(Term::atom(Atom(*index)).tagged_word())
+            }
             SpecificOperand::Unsigned(value) => ArgVal::Word(*value),
             // asm_load.c:604-607: `TAG_v` is `'I'` with the arity header as is.
             SpecificOperand::ArityVal(header) => ArgVal::Immediate(*header),
@@ -273,7 +185,7 @@ pub fn beam_load_emit_op(
             | SpecificOperand::TypedX { .. }
             | SpecificOperand::Y(_)
             | SpecificOperand::TypedY { .. } => register(beam, curr)?,
-            SpecificOperand::Literal(index) => ArgVal::Literal(i64::from(*index)),
+            SpecificOperand::Literal(index) => ArgVal::Literal(*index),
             other => return Err(format!("unsupported primitive type {other:?}")),
         };
         args.push(arg);

@@ -461,7 +461,7 @@ fn functions() -> Vec<String> {
 #[test]
 fn trapped_calls_return_what_otp_returns() {
     let reference = RefErl::start().expect("OTP 29.1.1 is required for this test");
-    let source = source();
+    let source = arinsal_difftest::scale_hang_limits(&source());
     let beam = reference.compile_named(MODULE, &source, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
@@ -481,7 +481,7 @@ fn size_proportional_bifs_charge_and_yield_like_otp() {
     arinsal_vm::Vm::request_eval_plus_s(1);
     let reference =
         RefErl::start_with_erl_args(&["+S", "1"]).expect("OTP 29.1.1 is required for this test");
-    let source = source();
+    let source = arinsal_difftest::scale_hang_limits(&source());
     let beam = reference.compile_named(MODULE, &source, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
@@ -493,8 +493,9 @@ fn size_proportional_bifs_charge_and_yield_like_otp() {
         if !function.contains(&filter) {
             continue;
         }
-        let CallResult::Ok(expected) = reference.call(MODULE, function, &[]) else {
-            panic!("OTP {function} failed");
+        let reply = reference.call(MODULE, function, &[]);
+        let CallResult::Ok(expected) = reply else {
+            panic!("OTP {function} failed: {reply:?}");
         };
         let actual = vm
             .eval_scheduled_reductions(MODULE, function, &[], 1, 4_000)

@@ -901,7 +901,7 @@ fn check(cases: &[Case]) {
 fn check_with(cases: &[Case], erl_args: &[&str]) {
     let reference =
         RefErl::start_with_erl_args(erl_args).expect("OTP 29.1.1 is required for this test");
-    let source = source(cases);
+    let source = arinsal_difftest::scale_hang_limits(&source(cases));
     let beam = reference.compile_named(MODULE, &source, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
@@ -957,8 +957,9 @@ fn check_with(cases: &[Case], erl_args: &[&str]) {
             let mut expected_samples = Vec::with_capacity(sample_count);
             let mut actual_samples = Vec::with_capacity(sample_count);
             for _ in 0..sample_count {
-                let CallResult::Ok(expected) = reference.call(MODULE, &function, &[]) else {
-                    panic!("OTP {function} failed");
+                let reply = reference.call(MODULE, &function, &[]);
+                let CallResult::Ok(expected) = reply else {
+                    panic!("OTP {function} failed: {reply:?}");
                 };
                 expected_samples.push(measured(&expected));
                 let actual = vm

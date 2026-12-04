@@ -3,8 +3,12 @@
 //! Every pointer argument of an `erl_driver.h` function is a promise by the
 //! driver that it is valid for the call; these helpers are the only places that
 //! turn such pointers into references, so the rest of the crate stays safe code.
+// Port of erts/emulator/beam/io.c and erl_io_queue.c, OTP-29.1.1.
 
 use std::ffi::{CStr, c_char};
+
+mod raw;
+pub use raw::RefcSegment;
 
 /// `len` elements at `ptr`; NULL or zero length is empty.
 pub(crate) fn slice<'a, T>(ptr: *const T, len: usize) -> &'a [T] {

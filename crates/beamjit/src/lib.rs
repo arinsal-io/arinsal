@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 //! The loader side of BeamAsm. As erts builds erts/emulator/beam/jit/ with exactly one of
 //! jit/arm or jit/x86, the target-independent part (asm_load.c's operand massaging, the
 //! literals the load adds, beam_jit_main.cpp's shared types) is `beam_asm`, and the module
@@ -8,6 +8,9 @@ use arinsal_term_test_symbols as _;
 
 mod beam_asm;
 pub use beam_asm::*;
+
+#[allow(unsafe_code)]
+mod raw;
 
 #[cfg(target_arch = "aarch64")]
 mod arm;

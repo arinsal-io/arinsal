@@ -8,6 +8,7 @@ fn otp29_jit_specific_op_names_and_argument_types() {
     if std::env::var_os("BEAMOPS_DIFF").is_none() {
         return;
     }
+    arinsal_difftest::start_test_allocators();
     let all_modules = [
         "lists",
         "maps",
@@ -53,6 +54,7 @@ fn otp29_jit_specific_op_names_and_argument_types() {
                 .then(|| String::from_utf8(output.stdout).ok())
                 .flatten()
                 .map(std::path::PathBuf::from)
+                .map(|root| root.join("ebin"))
         });
     let Some(elixir) = elixir.filter(|path| path.exists()) else {
         eprintln!("Elixir unavailable; skipping beamops differential test");

@@ -8,5 +8,7 @@ pub mod beam_code;
 pub mod bs;
 pub mod process;
 pub mod process_offsets;
+#[allow(unsafe_code)]
+pub(crate) mod raw;
 pub mod register_cache;
 pub mod types;

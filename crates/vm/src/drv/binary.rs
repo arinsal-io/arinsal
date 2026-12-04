@@ -36,7 +36,7 @@ const DATA_OFFSET: usize = layout::OFF_ErlDrvBinary_orig_bytes;
 const HEADER_WORDS: usize = 4;
 
 /// `Binary2ErlDrvBinary`.
-fn driver_binary(header: *const u64) -> *mut ErlDrvBinary {
+pub(crate) fn driver_binary(header: *const u64) -> *mut ErlDrvBinary {
     header
         .cast::<u8>()
         .wrapping_add(DRIVER_BINARY_OFFSET)

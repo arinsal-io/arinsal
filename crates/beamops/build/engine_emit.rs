@@ -142,7 +142,7 @@ impl Makeops {
                 } else {
                     bifs.insert(number.clone());
                     format!(
-                        "if entry != Some({}) {{ {fail}; }}\n",
+                        "if entry.map(|bif| bif.number) != Some({}) {{ {fail}; }}\n",
                         number.to_uppercase()
                     )
                 };

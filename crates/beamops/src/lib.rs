@@ -8,13 +8,16 @@
 #[cfg(test)]
 use arinsal_term_test_symbols as _;
 
+mod beam_file;
 mod beam_op;
+pub use beam_file::{BeamFileLiterals, file_atoms};
 #[doc(hidden)]
 pub mod erts_tables;
 pub use erts_tables::beam_opcodes;
 mod load_code;
 mod loader_state;
 pub use load_code::LoadCodeError;
+pub use loader_state::{BifImport, LoaderState};
 mod transform_helpers;
 
 #[cfg(test)]
@@ -25,40 +28,6 @@ use arinsal_beam::BeamFile;
 #[doc(hidden)]
 pub fn erts_tables_dump() -> String {
     erts_tables::dump()
-}
-
-/// A literal that the load adds to the module's table (`beamfile_add_literal` of erts), in the
-/// order of the table after the file's own literals.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NewLiteral {
-    /// An integer too large for a word, as decimal text (`marshal_integer`).
-    Bignum(String),
-    /// The key tuple of a small map literal (generator `new_small_map_lit`).
-    Tuple(Vec<LiteralElement>),
-    /// The fun of lambda `lambda` without free variables: a fun thing whose entry the loader
-    /// sets when the module is finalized (`lambda_literals` of asm_load.c).
-    FunPlaceholder {
-        /// Index in the lambda table.
-        lambda: u32,
-    },
-    /// The definition of the record with this index in the record table (`def_literal`).
-    Record {
-        /// Index in the record table.
-        index: u32,
-    },
-}
-
-/// An element of a [`NewLiteral::Tuple`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LiteralElement {
-    /// A global atom.
-    Atom(u32),
-    /// A small integer.
-    Small(i64),
-    /// The empty list.
-    Nil,
-    /// A literal of the module's table, by index.
-    Literal(u32),
 }
 
 /// An operand of a specific operation: what `beam_load_emit_op` leaves in the operand array
@@ -77,8 +46,8 @@ pub enum SpecificOperand {
     Atom(u32),
     /// Export-table entry index.
     Export(u32),
-    /// Literal table index: a literal of the file, or one the load added ([`NewLiteral`]).
-    Literal(u32),
+    /// Literal table index, complemented for an entry in the dynamic table.
+    Literal(i64),
     /// Small signed immediate.
     SmallInt(i64),
     /// Unsigned immediate.
@@ -107,12 +76,14 @@ pub enum SpecificOperand {
 
 /// What the loader hands the module assembler: the receiver of `beamasm_emit`.
 pub trait OpSink {
-    /// A literal the load added is used from now on (`beamfile_add_literal`); `index` is its
-    /// literal index, which operands name. Called once per literal, before the first operation
-    /// that could use it.
-    fn new_literal(&mut self, index: u32, literal: &NewLiteral) -> Result<(), String>;
     /// `beamasm_emit`: one selected specific operation and its generic operation number.
-    fn emit(&mut self, op: u16, specific: u16, operands: &[SpecificOperand]) -> Result<(), String>;
+    fn emit(
+        &mut self,
+        state: &mut LoaderState<'_>,
+        op: u16,
+        specific: u16,
+        operands: &[SpecificOperand],
+    ) -> Result<(), String>;
 }
 
 /// The generated opcode-table entry selected by the loader for one generic operation.
@@ -237,7 +208,50 @@ pub fn load_code<S: OpSink>(
     arena: &mut TransformArena,
     sink: &mut S,
 ) -> Result<(), LoadCodeError> {
-    load_code::load_code(beam, instrument_line_breakpoints, typed, arena, sink)
+    file_atoms(beam).map_err(|(index, error)| LoadCodeError(format!("atom {index}: {error:?}")))?;
+    let literals = BeamFileLiterals::read(beam)
+        .map_err(|index| LoadCodeError(format!("bad literal {index}")))?;
+    let mut state = LoaderState::prepare_emit(
+        beam,
+        literals,
+        declared_bif_imports(beam),
+        instrument_line_breakpoints,
+    )?;
+    let module = state.atoms[0];
+    state
+        .literals
+        .read_records(beam, module)
+        .map_err(|error| LoadCodeError(format!("record definition: {error:?}")))?;
+    load_prepared_code(&mut state, typed, arena, sink)
+}
+
+/// `load_code` after `beam_load_prepare_emit` has bound imports through the active code index.
+pub fn load_prepared_code<S: OpSink>(
+    state: &mut LoaderState<'_>,
+    typed: bool,
+    arena: &mut TransformArena,
+    sink: &mut S,
+) -> Result<(), LoadCodeError> {
+    load_code::load_code(state, typed, arena, sink)
+}
+
+// The standalone opcode dump only needs BIF identities. Native loading passes the entries
+// resolved in the node's active code index instead.
+/// BIF identities for inspecting a module outside a running node.
+pub fn declared_bif_imports(beam: &BeamFile) -> Vec<Option<BifImport>> {
+    beam.imports
+        .iter()
+        .map(|import| {
+            let module = beam.atom(import.module_atom)?;
+            let function = beam.atom(import.function_atom)?;
+            let arity = u8::try_from(import.arity).ok()?;
+            let bif = arinsal_spec::bif_lookup(module, function, arity)?;
+            Some(BifImport {
+                number: bif.index,
+                function: None,
+            })
+        })
+        .collect()
 }
 
 /// Collects the operations of a module per function; a function starts at its
@@ -247,11 +261,13 @@ struct Collect {
 }
 
 impl OpSink for Collect {
-    fn new_literal(&mut self, _index: u32, _literal: &NewLiteral) -> Result<(), String> {
-        Ok(())
-    }
-
-    fn emit(&mut self, op: u16, specific: u16, operands: &[SpecificOperand]) -> Result<(), String> {
+    fn emit(
+        &mut self,
+        _state: &mut LoaderState<'_>,
+        op: u16,
+        specific: u16,
+        operands: &[SpecificOperand],
+    ) -> Result<(), String> {
         if i32::from(op) == erts_tables::GENOP_I_FUNC_LABEL_1
             && self.functions.last().is_some_and(|range| !range.is_empty())
         {
@@ -302,7 +318,7 @@ fn collect_module(
     let mut sink = Collect {
         functions: vec![Vec::new()],
     };
-    load_code::load_code(
+    load_code(
         beam,
         instrument_line_breakpoints,
         typed,

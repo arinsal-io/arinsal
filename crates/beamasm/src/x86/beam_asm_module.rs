@@ -277,10 +277,8 @@ pub struct BeamModuleAssembler {
     pub lambdas: HashMap<u32, LambdaPatch>,
     /// `literals[index].patches`.
     pub literals: HashMap<i64, Vec<Patch>>,
-    /// The module's static literal table, including literals added by the loader.
-    beam_literals: Vec<u64>,
-    /// The module's dynamic literal table, indexed by the complement of a negative index.
-    dynamic_literals: Vec<u64>,
+    /// `beam`: the file the assembler is currently emitting.
+    pub(crate) beam_file: crate::common::raw::BeamFileRef,
     /// `strings`: every string patch.
     pub strings: Vec<Patch>,
     /// `CodeHolder::label_by_name`: addresses of named read-only data embedded in this module.
@@ -446,8 +444,7 @@ impl BeamModuleAssembler {
             imports: HashMap::new(),
             lambdas: HashMap::new(),
             literals: HashMap::new(),
-            beam_literals: Vec::new(),
-            dynamic_literals: Vec::new(),
+            beam_file: Default::default(),
             strings: Vec::new(),
             rodata_labels: HashMap::new(),
             reg_cache: RegisterCache::with_temporaries(
@@ -569,31 +566,10 @@ impl BeamModuleAssembler {
         Ok(m)
     }
 
-    /// Stores a term in the module's `BeamFile` literal table.
-    // Port of erts/emulator/beam/beam_file.c:1977-1990 (beamfile_get_literal table layout),
-    // OTP-29.1.1.
-    pub fn set_beam_literal(&mut self, index: i64, literal: u64) {
-        if index >= 0 {
-            let index = index as usize;
-            self.beam_literals
-                .resize(self.beam_literals.len().max(index + 1), 0);
-            self.beam_literals[index] = literal;
-        } else {
-            let index = (!index) as usize;
-            self.dynamic_literals
-                .resize(self.dynamic_literals.len().max(index + 1), 0);
-            self.dynamic_literals[index] = literal;
-        }
-    }
-
     /// `beamfile_get_literal(beam, index)`.
     // Port of erts/emulator/beam/beam_file.c:1977-1990 (beamfile_get_literal), OTP-29.1.1.
     pub fn beamfile_get_literal(&self, index: i64) -> u64 {
-        if index >= 0 {
-            self.beam_literals[index as usize]
-        } else {
-            self.dynamic_literals[(!index) as usize]
-        }
+        self.beam_file.literal(index)
     }
 
     /// `lambdas[index].trampoline` used by `emit_i_lambda_trampoline` and `emit_i_call_fun2`.

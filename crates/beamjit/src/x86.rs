@@ -13,9 +13,7 @@
 // The `op_*` constants keep the names beam_makeops generates.
 #![allow(non_upper_case_globals)]
 
-use crate::beam_asm::{
-    CompileError, LoaderEnv, beam_load_emit_op, resolve_new_literal, with_transform_arena,
-};
+use crate::beam_asm::{CompileError, beam_load_emit_op, with_transform_arena};
 use arinsal_beam::BeamFile;
 use arinsal_beamasm::beam_asm::AsmError;
 use arinsal_beamasm::beam_asm_global::{BeamGlobalAssembler, ProcessOffsets};
@@ -27,7 +25,7 @@ use arinsal_beamops::beam_opcodes::{
     op_func_line_I, op_i_debug_line_IIt, op_i_func_info_IaaI, op_i_test_yield, op_int_code_end,
     op_line_I, op_nif_start, op_send,
 };
-use arinsal_beamops::{self as beamops, NewLiteral, OpSink, SpecificOperand};
+use arinsal_beamops::{self as beamops, OpSink, SpecificOperand};
 pub use arinsal_x64::exec::CodeMemory;
 
 /// erts' process-wide JIT state after `beamasm_init`: the global assembler `bga`, whose
@@ -374,12 +372,9 @@ pub struct LineInstr {
 
 /// The emit half of erts' `LoaderState` (jit/load.h): the module assembler, the function
 /// and line bookkeeping of `beam_load_emit_op`, and the prepared code header with the
-/// coverage tables the emitted code counts into. The labels, lambda literals and BIF imports
-/// of erts' `LoaderState` are the transform engine's (`arinsal_beamops`) and the
-/// [`LoaderEnv`]'s.
-pub struct LoaderState<'a, E: LoaderEnv + ?Sized> {
+/// coverage tables the emitted code counts into.
+pub struct PreparedCode<'a> {
     beam: &'a BeamFile,
-    env: &'a E,
     /// `ba`.
     pub ba: BeamModuleAssembler,
     /// The `ArgVal`s of the instruction being emitted, reused across instructions.
@@ -444,21 +439,14 @@ fn line_item_count(beam: &BeamFile) -> u32 {
 /// `beam_load_prepare_emit(stp)`: the module assembler, the code header with the coverage
 /// mode and tables, and the line tables of a module with line items.
 // Port of erts/emulator/beam/jit/asm_load.c:47-208 (beam_load_prepare_emit), OTP-29.1.1.
-pub fn beam_load_prepare_emit<'a, E: LoaderEnv + ?Sized>(
+pub fn beam_load_prepare_emit<'a>(
     jit: &BeamAsm,
     beam: &'a BeamFile,
-    env: &'a E,
     erts_coverage_mode: CoverageMode,
     erts_debugger_flags: u64,
     logger_file: Option<&str>,
-) -> Result<LoaderState<'a, E>, AsmError> {
-    let mut ba = beamasm_new_assembler(jit, beam, logger_file)?;
-    for index in 0..env.literal_count(beam) {
-        let literal = env
-            .literal(beam, index as i64)
-            .map_err(|_| AsmError::Operand("module literal index"))?;
-        ba.set_beam_literal(index as i64, literal);
-    }
+) -> Result<PreparedCode<'a>, AsmError> {
+    let ba = beamasm_new_assembler(jit, beam, logger_file)?;
     let num_functions = u64::from(beam.code.function_count);
     let flags = beam.lines.as_ref().map_or(0, |lines| lines.flags);
     let instruction_count = beam
@@ -508,9 +496,8 @@ pub fn beam_load_prepare_emit<'a, E: LoaderEnv + ?Sized>(
         ..BeamCodeHeader::default()
     };
     let has_lines = line_item_count(beam) > 0;
-    Ok(LoaderState {
+    Ok(PreparedCode {
         beam,
-        env,
         ba,
         args: Vec::new(),
         function_number: 0,
@@ -537,7 +524,7 @@ fn arg_value(arg: ArgVal) -> u64 {
     }
 }
 
-impl<E: LoaderEnv + ?Sized> LoaderState<'_, E> {
+impl PreparedCode<'_> {
     /// `add_line_entry(stp, item, insert_duplicates)`: records the code offset of a line
     /// instruction, skipping a repeat of the previous location unless asked not to.
     // Port of erts/emulator/beam/jit/asm_load.c:318-355 (add_line_entry), OTP-29.1.1.
@@ -596,7 +583,12 @@ impl<E: LoaderEnv + ?Sized> LoaderState<'_, E> {
     /// coverage counters after it, and the function count check at the end of the code.
     // Port of erts/emulator/beam/jit/asm_load.c:609-772 (beam_load_emit_op, after the
     // operand massaging), OTP-29.1.1.
-    fn emit_specific(&mut self, specific: u16, operands: &[SpecificOperand]) -> Result<(), String> {
+    fn emit_specific(
+        &mut self,
+        specific: u16,
+        operands: &[SpecificOperand],
+        file: &beamops::BeamFileLiterals,
+    ) -> Result<(), String> {
         let function_count = self.beam.code.function_count;
         match specific {
             op_i_func_info_IaaI => {
@@ -666,25 +658,20 @@ impl<E: LoaderEnv + ?Sized> LoaderState<'_, E> {
                     return Err("call_bif_mfa operands".into());
                 };
                 let arity = u8::try_from(*arity).map_err(|_| "call_bif_mfa arity")?;
-                let bif_number =
-                    self.env
-                        .bif_export_number(*module, *function, u32::from(arity))?;
-                let function = self
-                    .env
-                    .bif_function(bif_number)?
-                    .try_into()
-                    .map_err(|_| "call_bif_mfa function pointer")?;
+                let function = crate::raw::bif_mfa(*module, *function, u32::from(arity))?;
                 self.ba.set_call_bif_mfa_function(function);
             }
             op_send => {
-                let (export, function) = self.env.send_target()?;
-                self.ba.set_send_target(export as usize, function as usize);
+                let (export, function) = crate::raw::send_target();
+                self.ba.set_send_target(export, function);
             }
             _ => {}
         }
 
-        beamasm_emit(&mut self.ba, usize::from(specific), &self.args)
-            .map_err(|error| format!("failed to emit asm for {specific}: {error:?}"))?;
+        crate::raw::emit_with_file(&mut self.ba, file, |ba| {
+            beamasm_emit(ba, usize::from(specific), &self.args)
+        })
+        .map_err(|error| format!("failed to emit asm for {specific}: {error:?}"))?;
 
         let coverage_mode = self.load_hdr.coverage_mode;
         let line = coverage_mode == CoverageMode::Line as u64;
@@ -756,27 +743,20 @@ impl<E: LoaderEnv + ?Sized> LoaderState<'_, E> {
     }
 }
 
-impl<E: LoaderEnv + ?Sized> OpSink for LoaderState<'_, E> {
-    fn new_literal(&mut self, index: u32, literal: &NewLiteral) -> Result<(), String> {
-        resolve_new_literal(self.beam, self.env, index, literal)?;
-        let word = self.env.literal(self.beam, i64::from(index))?;
-        self.ba.set_beam_literal(i64::from(index), word);
-        Ok(())
-    }
-
+impl OpSink for PreparedCode<'_> {
     // Port of erts/emulator/beam/jit/asm_load.c:357-772 (beam_load_emit_op), OTP-29.1.1.
-    fn emit(&mut self, op: u16, specific: u16, operands: &[SpecificOperand]) -> Result<(), String> {
+    fn emit(
+        &mut self,
+        state: &mut beamops::LoaderState<'_>,
+        op: u16,
+        specific: u16,
+        operands: &[SpecificOperand],
+    ) -> Result<(), String> {
         let info = beamops::specific_op_info(specific)
             .ok_or_else(|| format!("no specific instruction {specific}"))?;
-        beam_load_emit_op(self.beam, self.env, info.sign, operands, &mut self.args)
+        beam_load_emit_op(state, info.sign, operands, &mut self.args)
             .map_err(|error| format!("{}: {error}", info.name))?;
-        for arg in &self.args {
-            if let ArgVal::Literal(index @ ..=-1) = arg {
-                let word = self.env.literal(self.beam, *index)?;
-                self.ba.set_beam_literal(*index, word);
-            }
-        }
-        self.emit_specific(specific, operands)
+        self.emit_specific(specific, operands, &state.literals)
             .map_err(|error| format!("{} ({}): {error}", info.name, beamops::generic_op_name(op)))
     }
 }
@@ -786,11 +766,11 @@ impl<E: LoaderEnv + ?Sized> OpSink for LoaderState<'_, E> {
 /// does with `stp->ba`.
 // Port of erts/emulator/beam/beam_load.c (load_code) with the BeamAsm emit of
 // erts/emulator/beam/jit/asm_load.c, OTP-29.1.1.
-pub fn load_code<E: LoaderEnv + ?Sized>(
-    stp: &mut LoaderState<'_, E>,
-    line_breakpoints: bool,
+pub fn load_code(
+    stp: &mut PreparedCode<'_>,
+    state: &mut beamops::LoaderState<'_>,
 ) -> Result<(), CompileError> {
     let beam = stp.beam;
-    with_transform_arena(|arena| beamops::load_code(beam, line_breakpoints, true, arena, stp))
+    with_transform_arena(|arena| beamops::load_prepared_code(state, true, arena, stp))
         .map_err(|error| CompileError::Assemble(format!("{}: {error}", beam.module)))
 }

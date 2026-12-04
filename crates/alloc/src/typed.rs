@@ -113,6 +113,10 @@ impl ErtsAlcType {
     pub const PORT: Self = Self::named("PORT");
     /// Driver-owned allocations (`ERTS_ALC_T_DRV`).
     pub const DRV: Self = Self::named("DRV");
+    /// Port I/O queue arrays (`ERTS_ALC_T_IOQ`).
+    pub const IOQ: Self = Self::named("IOQ");
+    /// NIF-owned allocations, `enif_alloc` and NIF I/O queues (`ERTS_ALC_T_NIF`).
+    pub const NIF: Self = Self::named("NIF");
     /// Port tasks (`ERTS_ALC_T_PORT_TASK`).
     pub const PORT_TASK: Self = Self::named("PORT_TASK");
     /// Nosuspend port task handles (`ERTS_ALC_T_PT_HNDL_LIST`).

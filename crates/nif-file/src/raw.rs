@@ -4,9 +4,10 @@
 
 use std::ffi::{c_int, c_void};
 use std::fs::File;
+use std::io::IoSlice;
 use std::sync::Mutex;
 
-use arinsal_nif::ErlNifEnv;
+use arinsal_nif::{ErlNifEnv, ErlNifIOVec, SysIOVec, enif_inspect_iovec};
 use arinsal_term::Term;
 
 /// `efile_data_t`: the payload of an `efile` resource.
@@ -26,6 +27,33 @@ pub(crate) fn args<'a>(argc: c_int, argv: *const Term) -> &'a [Term] {
     }
     // SAFETY: the emulator passes `argc` live argument registers at `argv` for the call.
     unsafe { std::slice::from_raw_parts(argv, len) }
+}
+
+/// Keep the inline vector and the inspected argument live through a vectored write.
+// Port of erts/emulator/nifs/common/prim_file_nif.c (write_nif_impl, pwrite_nif_impl),
+// OTP-29.1.1.
+pub(crate) fn with_iovec<R>(
+    env: *mut ErlNifEnv,
+    list: Term,
+    write: impl FnOnce(&mut [IoSlice<'_>], Term) -> R,
+) -> Option<R> {
+    const {
+        assert!(size_of::<SysIOVec>() == size_of::<IoSlice<'_>>());
+        assert!(align_of::<SysIOVec>() == align_of::<IoSlice<'_>>());
+    }
+    let mut storage = ErlNifIOVec::prealloc();
+    let mut input = &raw mut storage;
+    let mut tail = Term::NIL;
+    if enif_inspect_iovec(env, 64, list, &mut tail, &mut input) == 0 {
+        return None;
+    }
+    // SAFETY: inspection succeeded, so `input` points to the exclusive writable inline or
+    // environment table. IoSlice and SysIOVec both have the Unix iovec ABI. All entries
+    // point to readable argument or environment-owned bytes until the callback returns.
+    let iov = unsafe {
+        std::slice::from_raw_parts_mut((*input).iov.cast::<IoSlice<'_>>(), (*input).iovcnt as usize)
+    };
+    Some(write(iov, tail))
 }
 
 /// A new `efile` resource owning `file`, as a term of `env`.
@@ -93,4 +121,44 @@ pub(crate) fn get_priv(priv_data: *mut *mut c_void) -> *mut c_void {
     }
     // SAFETY: the emulator passes a readable `void **priv_data` to the callback.
     unsafe { priv_data.read() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arinsal_nif::NifMessageEnv;
+    use arinsal_term::{ProcessHeap, TermBuilder};
+    use similar_asserts::assert_eq;
+
+    #[test]
+    fn write_iovec_references_aligned_refc_and_copies_other_bytes() {
+        arinsal_vm::ensure_nif_exports();
+        arinsal_difftest::start_test_allocators();
+        let mut heap = ProcessHeap::with_words(1024);
+        let mut builder = TermBuilder::new(&mut heap);
+        let refc = builder.binary(&[0x5a; 128]).unwrap();
+        let small = builder.binary(b"small").unwrap();
+        let empty = builder.binary(b"").unwrap();
+        let mut bytes = [0; 128];
+        bytes[..3].copy_from_slice(&[0xaa, 0xcc, 0xf0]);
+        let source = builder.binary(&bytes).unwrap();
+        let unaligned = builder.sub_binary(source, 3, 16).unwrap();
+        let mut list = Term::NIL;
+        for item in [refc, unaligned, small, empty, refc] {
+            list = builder.cons(item, list);
+        }
+        let base =
+            arinsal_term::erl_bits::with_binary_bytes(refc, |view| view.bytes().as_ptr()).unwrap();
+        let mut env = NifMessageEnv::new();
+        with_iovec(env.env(), list, |iov, tail| {
+            assert_eq!(tail, Term::NIL);
+            assert_eq!(iov.len(), 4);
+            assert_eq!(iov[0].as_ptr(), base);
+            assert_eq!(iov[0].len(), 128);
+            assert_eq!(&*iov[1], b"small");
+            assert_eq!(&*iov[2], &[0x56, 0x67]);
+            assert_eq!(iov[3].as_ptr(), base);
+        })
+        .unwrap();
+    }
 }

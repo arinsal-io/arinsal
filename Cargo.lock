@@ -247,6 +247,7 @@ name = "arinsal_loader"
 version = "0.0.1"
 dependencies = [
  "arinsal_beam",
+ "arinsal_beamops",
  "arinsal_difftest",
  "arinsal_spec",
  "arinsal_term",
