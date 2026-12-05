@@ -1,5 +1,6 @@
 //! Differential TCP `inet_drv` coverage against OTP 29.1.1.
 
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_difftest::{CallOptions, CallResult, CompareMode, RefErl, compare};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{Term, VecHeap, from_owned};
@@ -403,7 +404,7 @@ fn debug_on_oneshot_expected(beam: &[u8]) -> String {
     );
     let status = std::process::Command::new("erl")
         .args(["-noshell", "-eval", &eval])
-        .status()
+        .status_polled()
         .unwrap_or_else(|error| panic!("erl debug_on: {error}"));
     assert!(status.success(), "erl debug_on {status}");
     let expected = std::fs::read_to_string(&term_path)

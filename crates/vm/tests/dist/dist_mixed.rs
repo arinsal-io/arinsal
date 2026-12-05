@@ -1,3 +1,4 @@
+use arinsal_difftest::child::{ChildExt as _, CommandExt as _};
 use similar_asserts::assert_eq;
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
@@ -26,7 +27,7 @@ fn otp_root() -> std::ffi::OsString {
                 "-eval",
                 "io:format(\"~s\",[code:root_dir()]),halt().",
             ])
-            .output()
+            .output_polled()
             .expect("OTP 29.1.1 root: set ARINSAL_OTP_ROOT or put erl on PATH");
         String::from_utf8_lossy(&output.stdout).trim().into()
     })
@@ -84,9 +85,9 @@ fn stop_process_group(child: &mut Child) {
     let pid = child.id();
     let _ = Command::new("/bin/kill")
         .args(["-KILL", &format!("-{pid}")])
-        .status();
+        .status_polled();
     let _ = child.kill();
-    let _ = child.wait();
+    let _ = child.wait_polled();
 }
 
 /// Waits until the node prints `DM_READY`, which its -eval expression does once the
@@ -124,7 +125,7 @@ fn start_erl_with(extra: &[&str]) -> (ErlNode, String, String, String) {
     let host = short_hostname();
     let local_node = format!("{node}@{host}");
     let expression = "Port=open_port({fd,0,1},[eof]), register(echo,self()), io:put_chars(\"DM_READY\\n\"), Loop=fun Again() -> receive {Port,eof} -> halt(0); {get_alias,From} -> From ! {remote_alias,erlang:alias()}, Again(); {alias_roundtrip,From,Msg} -> From ! {alias_ack,Msg}, Again(); {From,Msg,Alias} -> Reply={self(),Msg,Port,make_ref()}, From ! {pid,Reply}, {mixed_receiver,node(From)} ! {name,Reply}, Alias ! {alias,Reply}, Again() end end, Loop().";
-    let mut child = Command::new("timeout")
+    let mut child = arinsal_difftest::child::timeout()
         .args([
             "--kill-after=3",
             "300",
@@ -187,7 +188,7 @@ fn arinsal_eval_with(
         .and_then(std::path::Path::parent)
         .expect("target directory")
         .join("release/arinsal");
-    let mut command = Command::new("timeout");
+    let mut command = arinsal_difftest::child::timeout();
     command.env("ARINSAL_OTP_ROOT", otp_root());
     command.args([
         "--kill-after=3",
@@ -213,7 +214,7 @@ fn arinsal_eval_with(
             &format!("{expression}, halt()."),
         ])
         .process_group(0)
-        .output()
+        .output_polled()
         .expect("run timeout-supervised Arinsal node");
     assert!(
         output.status.success(),
@@ -240,7 +241,7 @@ fn start_arinsal_server(cookie: &str, host: &str) -> (ArinsalNode, String) {
         .expect("target directory")
         .join("release/arinsal");
     let server = "Run=fun() -> Port=open_port({fd,0,1},[eof]), true=register(mixed_receiver,self()), Alias=erlang:alias(), io:put_chars(\"DM_READY\\n\"), Loop=fun Again() -> receive {Port,eof} -> halt(0); {get_handles,Caller} -> Caller ! {handles,self(),Alias}, Again(); {pid,Caller,Msg} -> Caller ! {pid_reply,self(),Msg}, Again(); {name,Caller,Msg} -> Caller ! {name_reply,self(),Msg}, Again(); {alias,Caller,Msg} -> Caller ! {alias_reply,self(),Msg}, Again() end end, Loop() end, try Run() catch Class:Reason:Stack -> io:format(standard_error,\"DIST_SERVER_ERROR ~p:~p~n~p~n\",[Class,Reason,Stack]), erlang:raise(Class,Reason,Stack) end.";
-    let mut command = Command::new("timeout");
+    let mut command = arinsal_difftest::child::timeout();
     command.env("ARINSAL_OTP_ROOT", otp_root());
     let mut child = command
         .args([
@@ -288,7 +289,7 @@ fn otp_eval_with_dist_buffer(
     let id = NEXT_CASE.fetch_add(1, Ordering::Relaxed);
     let node = format!("dm_o{}", unique_suffix(id));
     let local_node = format!("{node}@localhost");
-    let mut command = Command::new("timeout");
+    let mut command = arinsal_difftest::child::timeout();
     command.args([
         "--kill-after=3",
         // Reference call budget: a distributed comparison can exceed 30 seconds under load.
@@ -310,7 +311,7 @@ fn otp_eval_with_dist_buffer(
         .args(["-eval", &format!("{expression}, halt().")])
         .process_group(0)
         .stdin(Stdio::null())
-        .output()
+        .output_polled()
         .expect("run timeout-supervised OTP client");
     assert!(
         output.status.success(),
@@ -818,7 +819,7 @@ fn gen_tcp_dist_dir() -> arinsal_difftest::ScratchDir {
         .arg("-o")
         .arg(&dir)
         .arg(&source)
-        .status()
+        .status_polled()
         .expect("run erlc");
     assert!(status.success(), "erlc gen_tcp_dist.erl failed");
     dir
@@ -1311,7 +1312,7 @@ fn arinsal_binary() -> std::path::PathBuf {
 /// short-named loopback node, and return the line starting with `marker`.
 fn local_eval(arinsal: bool, distributed: bool, expression: &str, marker: &str) -> String {
     let id = NEXT_CASE.fetch_add(1, Ordering::Relaxed);
-    let mut command = Command::new("timeout");
+    let mut command = arinsal_difftest::child::timeout();
     command.args(["--kill-after=3", "60"]);
     if arinsal {
         command.env("ARINSAL_OTP_ROOT", otp_root());
@@ -1337,7 +1338,7 @@ fn local_eval(arinsal: bool, distributed: bool, expression: &str, marker: &str) 
         .args(["-eval", &format!("{expression}, halt().")])
         .process_group(0)
         .stdin(Stdio::null())
-        .output()
+        .output_polled()
         .expect("run timeout-supervised node");
     let stdout = String::from_utf8_lossy(&output.stdout).replace('\n', " ");
     let stdout = stdout.split_whitespace().collect::<Vec<_>>().join(" ");

@@ -1,6 +1,6 @@
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_difftest::{CallOptions, CallResult, RefErl};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MODULE: &str = "port_exit_demonitor_race_diff";
@@ -88,7 +88,7 @@ impl Drop for ScratchDir {
 }
 
 fn otp_root() -> PathBuf {
-    let output = Command::new("timeout")
+    let output = arinsal_difftest::child::timeout()
         .args([
             "30",
             "erl",
@@ -96,7 +96,7 @@ fn otp_root() -> PathBuf {
             "-eval",
             "io:format(\"~s\",[code:root_dir()]),halt().",
         ])
-        .output()
+        .output_polled()
         .expect("run OTP to locate erl_driver.h");
     assert!(
         output.status.success(),
@@ -109,7 +109,7 @@ fn otp_root() -> PathBuf {
 fn compile_driver(directory: &Path, root: &Path) -> PathBuf {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/port_exit_race_drv.c");
     let library = directory.join(format!("{DRIVER}.so"));
-    let mut command = Command::new("timeout");
+    let mut command = arinsal_difftest::child::timeout();
     command.args(["60", "cc"]);
     #[cfg(target_os = "macos")]
     command.args(["-bundle", "-undefined", "dynamic_lookup", "-fPIC"]);
@@ -121,7 +121,7 @@ fn compile_driver(directory: &Path, root: &Path) -> PathBuf {
         .arg("-o")
         .arg(&library)
         .arg(source)
-        .output()
+        .output_polled()
         .expect("compile the test driver");
     assert!(
         output.status.success(),

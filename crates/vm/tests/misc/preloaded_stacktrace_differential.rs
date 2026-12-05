@@ -4,6 +4,7 @@
 //! stack holds the real `init` and `erl_eval` frames.
 
 use arinsal_difftest::RefErl;
+use arinsal_difftest::child::ChildExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -55,7 +56,7 @@ fn run(program: &Path, dir: &Path, module: &str, function: &str) -> (bool, Strin
     loop {
         match child.try_wait() {
             Ok(Some(_)) => {
-                let output = child.wait_with_output().expect("output");
+                let output = child.wait_with_output_polled().expect("output");
                 let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                 return (
@@ -69,7 +70,7 @@ fn run(program: &Path, dir: &Path, module: &str, function: &str) -> (bool, Strin
             }
             Ok(None) if started.elapsed() > Duration::from_secs(60) => {
                 let _ = child.kill();
-                let _ = child.wait();
+                let _ = child.wait_polled();
                 panic!("{} timed out in {function}", program.display());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),

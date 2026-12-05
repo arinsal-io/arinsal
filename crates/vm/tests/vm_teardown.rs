@@ -3,6 +3,7 @@
 //! reuse that node.
 
 use arinsal_difftest::RefErl;
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{Term, global_atoms};
 
@@ -58,7 +59,7 @@ fn node_process_exit_stops_forker_and_scheduler_threads() {
         arinsal_vm::erts_exit(0);
     }
 
-    let output = std::process::Command::new("timeout")
+    let output = arinsal_difftest::child::timeout()
         .args(["120", std::env::current_exe().unwrap().to_str().unwrap()])
         .args([
             "--exact",
@@ -66,7 +67,7 @@ fn node_process_exit_stops_forker_and_scheduler_threads() {
             "--nocapture",
         ])
         .env(CHILD, "1")
-        .output()
+        .output_polled()
         .expect("start isolated node process");
     assert!(
         output.status.success(),

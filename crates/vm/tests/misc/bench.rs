@@ -1,3 +1,4 @@
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_term::Term;
 use similar_asserts::assert_eq;
 use std::process::Command;
@@ -17,7 +18,7 @@ fn benchmark_kernels_match_otp_small_cases() {
         .arg("-o")
         .arg(&dir)
         .arg(root.join("crates/vm/tests/fixtures/bench/bench.erl"))
-        .output();
+        .output_polled();
     let Ok(compiled) = compiled else {
         eprintln!("erlc unavailable; skipping differential benchmark test");
         return;
@@ -35,7 +36,7 @@ fn benchmark_kernels_match_otp_small_cases() {
             .args(["-noshell", "-pa"])
             .arg(&dir)
             .args(["-eval", &expression])
-            .output()
+            .output_polled()
             .unwrap();
         assert!(
             otp.status.success(),
@@ -76,7 +77,7 @@ fn select_tables_match_otp() {
         .arg("-o")
         .arg(&dir)
         .arg(&source)
-        .output()
+        .output_polled()
     {
         Ok(output) => output,
         Err(_) => {
@@ -101,7 +102,7 @@ fn select_tables_match_otp() {
                 .args(["-noshell", "-pa"])
                 .arg(&dir)
                 .args(["-eval", &expression])
-                .output()
+                .output_polled()
                 .unwrap();
             assert!(otp.status.success());
             cases.push((function, n, String::from_utf8(otp.stdout).unwrap()));
@@ -139,7 +140,7 @@ fn continuations_survive_stack_collection() {
         .arg("-o")
         .arg(&dir)
         .arg(&source)
-        .output()
+        .output_polled()
     {
         Ok(output) => output,
         Err(_) => {
@@ -156,7 +157,7 @@ fn continuations_survive_stack_collection() {
         .args(["-noshell", "-pa"])
         .arg(&dir)
         .args(["-eval", "io:format(\"~p\", [stack_gc:run(1000)]), halt()."])
-        .output()
+        .output_polled()
         .unwrap();
     assert!(otp.status.success());
     let mut vm = crate::common::node_with_dir(&dir);

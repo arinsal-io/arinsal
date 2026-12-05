@@ -6,6 +6,7 @@
 //! bit syntax, floats, BIFs, funs, records, errors, try/catch, receive) and compare the result
 //! with the reference `erl`.
 
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::{EncodeOptions, OwnedTerm, decode, encode};
 use std::path::PathBuf;
@@ -66,7 +67,7 @@ fn extended_x_registers_in_assembly_match_erl() {
         .arg("-o")
         .arg(&root)
         .arg(&source)
-        .output()
+        .output_polled()
         .expect("erlc must be on PATH");
     assert!(
         output.status.success(),

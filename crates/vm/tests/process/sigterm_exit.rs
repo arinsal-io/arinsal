@@ -3,6 +3,7 @@
 //! Port of erts/emulator/sys/unix/sys.c (signal_notify_requested) and
 //! lib/kernel/src/erl_signal_handler.erl, OTP-29.1.1.
 
+use arinsal_difftest::child::{ChildExt as _, CommandExt as _};
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
@@ -27,7 +28,7 @@ struct KillOnDrop(Child);
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
         let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.0.wait_polled();
     }
 }
 
@@ -69,7 +70,7 @@ fn run(shim: Option<&std::path::Path>, expression: &str) -> (Option<i32>, f64) {
     let signal = |name: &str| {
         Command::new("/bin/kill")
             .args([name, &pid])
-            .status()
+            .status_polled()
             .expect("run kill");
     };
     let started = Instant::now();
@@ -81,7 +82,7 @@ fn run(shim: Option<&std::path::Path>, expression: &str) -> (Option<i32>, f64) {
         }
         if Instant::now() >= killed_at {
             signal("-KILL");
-            break child.0.wait().unwrap();
+            break child.0.wait_polled().unwrap();
         }
         std::thread::sleep(Duration::from_millis(10));
     };

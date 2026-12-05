@@ -1,3 +1,4 @@
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{VecHeap, from_owned};
@@ -112,7 +113,7 @@ fn code_path_autoload_matches_otp() {
         .arg("-o")
         .arg(&dir)
         .arg(&source)
-        .status()
+        .status_polled()
         .expect("erlc");
     assert!(compiled.success());
     let expr = format!(
@@ -128,7 +129,7 @@ fn code_path_autoload_matches_otp() {
     );
     let erl = std::process::Command::new("erl")
         .args(["-noshell", "-eval", &expected_expr])
-        .status()
+        .status_polled()
         .expect("erl");
     assert!(erl.success(), "erl autoload");
     let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/arinsal");

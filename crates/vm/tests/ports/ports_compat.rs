@@ -1,4 +1,5 @@
 use arinsal_difftest::RefErl;
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_etf::OwnedTerm;
 use std::path::Path;
 use std::process::Command;
@@ -31,11 +32,11 @@ fn compare_boot_ports(eval: &str, label: &str) {
     let arinsal = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/arinsal");
     assert!(arinsal.is_file(), "build arinsal_erl_main before this test");
     let run = |program: &Path| {
-        let output = Command::new("timeout")
+        let output = arinsal_difftest::child::timeout()
             .args(["--kill-after=3", "90"])
             .arg(program)
             .args(["-noshell", "-noinput", "-eval", eval])
-            .output()
+            .output_polled()
             .unwrap_or_else(|error| panic!("run {}: {error}", program.display()));
         assert!(
             output.status.success(),
@@ -58,7 +59,7 @@ fn compare_boot_ports(eval: &str, label: &str) {
 
 #[test]
 fn ports_at_boot_match_erts() {
-    if Command::new("erl").arg("-version").output().is_err() {
+    if Command::new("erl").arg("-version").output_polled().is_err() {
         eprintln!("erl unavailable; skipping boot ports differential test");
         return;
     }
@@ -70,7 +71,7 @@ fn ports_at_boot_match_erts() {
 
 #[test]
 fn ports_with_open_port_match_erts() {
-    if Command::new("erl").arg("-version").output().is_err() {
+    if Command::new("erl").arg("-version").output_polled().is_err() {
         eprintln!("erl unavailable; skipping open ports differential test");
         return;
     }
@@ -82,7 +83,7 @@ fn ports_with_open_port_match_erts() {
 
 #[test]
 fn forker_port_info_matches_erts() {
-    if Command::new("erl").arg("-version").output().is_err() {
+    if Command::new("erl").arg("-version").output_polled().is_err() {
         eprintln!("erl unavailable; skipping forker port differential test");
         return;
     }
@@ -94,7 +95,7 @@ fn forker_port_info_matches_erts() {
 
 #[test]
 fn exit_status_through_forker_sigchld_matches_erts() {
-    if Command::new("erl").arg("-version").output().is_err() {
+    if Command::new("erl").arg("-version").output_polled().is_err() {
         eprintln!("erl unavailable; skipping exit_status differential test");
         return;
     }
@@ -110,7 +111,7 @@ fn exit_status_through_forker_sigchld_matches_erts() {
 
 #[test]
 fn port_info_memory_and_locking_match_erts() {
-    if Command::new("erl").arg("-version").output().is_err() {
+    if Command::new("erl").arg("-version").output_polled().is_err() {
         eprintln!("erl unavailable; skipping port_info memory differential test");
         return;
     }

@@ -4,6 +4,7 @@
 //! while the system boots. A module that failed to load there left `edlin_key:get_key_map/0`
 //! undefined and the node without a `user` process, also for a plain `halt().`.
 
+use arinsal_difftest::child::ChildExt as _;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
@@ -32,11 +33,11 @@ fn finish(mut child: Child, input: &str) -> Output {
     let start = Instant::now();
     loop {
         if child.try_wait().expect("try_wait").is_some() {
-            return child.wait_with_output().expect("output");
+            return child.wait_with_output_polled().expect("output");
         }
         if start.elapsed() > DEADLINE {
             child.kill().expect("kill");
-            let output = child.wait_with_output().expect("output");
+            let output = child.wait_with_output_polled().expect("output");
             panic!(
                 "no exit within {DEADLINE:?}: {} {}",
                 String::from_utf8_lossy(&output.stdout),

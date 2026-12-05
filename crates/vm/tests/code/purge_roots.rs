@@ -1,10 +1,11 @@
 //! Fun and export terms survive code purge in each erts storage class.
 
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use similar_asserts::assert_eq;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
 const TARGET_V1: &str = r#"
 -module(purge_roots_target).
@@ -232,11 +233,11 @@ fn fun_roots_and_export_literals_match_erts_through_purge_and_reload() {
 }
 
 fn run_vm(executable: &str, beam_dir: &Path, expression: &str) -> Output {
-    let output = Command::new("timeout")
+    let output = arinsal_difftest::child::timeout()
         .args(["60", executable, "-noshell", "-pa"])
         .arg(beam_dir)
         .args(["-eval", expression])
-        .output()
+        .output_polled()
         .unwrap_or_else(|error| panic!("start {executable}: {error}"));
     assert!(
         output.status.success(),

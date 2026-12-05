@@ -1,5 +1,6 @@
 //! Dynamic `load_nif`, OTP `crypto.so`, and `erl_tracer` against erl 29.1.1.
 
+use arinsal_difftest::child::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -16,7 +17,7 @@ fn otp_include() -> PathBuf {
                     "-eval",
                     "io:format(\"~s\",[code:root_dir()]),halt().",
                 ])
-                .output()
+                .output_polled()
                 .ok()?;
             output
                 .status
@@ -51,7 +52,7 @@ fn compile_so(dir: &Path, name: &str, source: &str) -> PathBuf {
         .arg(&source_path)
         .arg("-o")
         .arg(object.with_extension("so"))
-        .status()
+        .status_polled()
         .expect("cc");
     assert!(status.success(), "compile {name}.so");
     object
@@ -84,13 +85,13 @@ fn scheduled_cli(dir: &Path, module: &str) -> OwnedTerm {
         "ok=file:write_file(\"{}\",term_to_binary({module}:run())), halt().",
         output.display()
     );
-    let result = Command::new("timeout")
+    let result = arinsal_difftest::child::timeout()
         .arg(CHILD_HANG_LIMIT_SECS)
         .arg(arinsal)
         .args(["-noshell", "-pa"])
         .arg(dir)
         .args(["-eval", &eval])
-        .output()
+        .output_polled()
         .expect("timeout arinsal");
     assert!(
         result.status.success(),
@@ -1451,7 +1452,7 @@ fn otp_tracer_test(erl: &RefErl, dir: &Path) {
         .arg("-o")
         .arg(dir)
         .arg(suite.join("tracer_test.erl"))
-        .status()
+        .status_polled()
         .expect("erlc");
     assert!(status.success(), "erlc tracer_test.erl");
     let bytes = std::fs::read(dir.join("tracer_test.beam")).expect("tracer_test.beam");
@@ -1998,11 +1999,11 @@ fn nif_api2_halt_callback_and_delay_match_erts() {
 }
 
 fn halt_child(program: &str, args: &[&str], label: &str, marker: &Path) -> String {
-    let output = Command::new("timeout")
+    let output = arinsal_difftest::child::timeout()
         .arg(CHILD_HANG_LIMIT_SECS)
         .arg(program)
         .args(args)
-        .output()
+        .output_polled()
         .unwrap_or_else(|error| panic!("start {label}: {error}"));
     assert!(
         output.status.success(),
@@ -2257,7 +2258,7 @@ fn raise_stacktrace_block_tail_is_walkable_by_purge_scan() {
             .arg("-o")
             .arg(&dir)
             .arg(&path)
-            .status()
+            .status_polled()
             .expect("erlc");
         assert!(status.success(), "erlc {module}");
     }

@@ -3,7 +3,8 @@
 //! Each frame holds exactly one CP, so every continuation counts once against `max_depth`
 //! (beam_common.c:883, OTP-29.1.1).
 
-use std::process::{Command, Stdio};
+use arinsal_difftest::child::CommandExt as _;
+use std::process::Stdio;
 
 use arinsal_difftest::RefErl;
 use similar_asserts::assert_eq;
@@ -65,14 +66,14 @@ const EVAL: &str = "bt_depth_cli:run(), halt().";
 
 fn run(program: &std::path::Path, dir: &std::path::Path) -> String {
     // Drain both pipes while the runtime is running: its trace can exceed the pipe capacity.
-    let output = Command::new("timeout")
+    let output = arinsal_difftest::child::timeout()
         .arg("120")
         .arg(program)
         .args(["-noshell", "-pa"])
         .arg(dir)
         .args(["-eval", EVAL])
         .stdin(Stdio::null())
-        .output()
+        .output_polled()
         .unwrap_or_else(|e| panic!("run {}: {e}", program.display()));
     assert!(
         output.status.success(),

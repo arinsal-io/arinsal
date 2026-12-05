@@ -1,3 +1,4 @@
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::{EncodeOptions, OwnedTerm, decode, encode};
 use arinsal_term::Term;
@@ -37,7 +38,7 @@ fn no_line_info_module_compiles_fully_native_and_matches_otp() {
         .args(["+no_line_info", "-o"])
         .arg(&dir)
         .arg(&source)
-        .output()
+        .output_polled()
         .expect("erlc must be installed for the BEAM integration test");
     assert!(
         output.status.success(),
@@ -61,7 +62,7 @@ fn no_line_info_module_compiles_fully_native_and_matches_otp() {
         .env(CHILD, &beam_path)
         .env("ARINSAL_BEAMASM_VALIDATE", "1")
         .env("ARINSAL_BEAMASM_STATS", "1")
-        .output()
+        .output_polled()
         .unwrap();
     assert!(
         output.status.success(),
@@ -133,7 +134,7 @@ fn native_try_end_keeps_success_value_for_fun_call() {
         .env(CHILD, &path)
         .env("ARINSAL_BEAMASM_VALIDATE", "1")
         .env("ARINSAL_BEAMASM_STATS", "1")
-        .output()
+        .output_polled()
         .unwrap();
     assert!(
         output.status.success(),
@@ -161,7 +162,7 @@ fn native_external_return_preserves_tuple_for_native_guards() {
                 "--nocapture",
             ])
             .env(CHILD, "1")
-            .status()
+            .status_polled()
             .unwrap();
         assert!(
             status.success(),
@@ -295,7 +296,7 @@ fn native_tail_export_transitions_preserve_cp_only_frames() {
         ])
         .env(CHILD, &dir)
         .env("ARINSAL_BEAMASM_STATS", "1")
-        .output()
+        .output_polled()
         .unwrap();
     assert!(
         output.status.success(),
@@ -391,7 +392,7 @@ fn native_tail_fun_returns_preserve_recursive_y_frames() {
         ])
         .env(CHILD, &dir)
         .env("ARINSAL_BEAMASM_STATS", "1")
-        .output()
+        .output_polled()
         .unwrap();
     assert!(
         output.status.success(),
@@ -451,7 +452,7 @@ fn forced_jit_gc_large_append_keeps_native_stack() {
             .env(CHILD, "1")
             .env("ARINSAL_BEAMASM_STATS", "1")
             .env("ARINSAL_BEAMASM_LIFETIME", "1")
-            .status()
+            .status_polled()
             .unwrap();
         assert!(status.success(), "forced JIT GC child exited with {status}");
         return;
@@ -527,7 +528,7 @@ fn native_vm_bif_trap_returns_into_continuation() {
                 "--nocapture",
             ])
             .env(CHILD, "1")
-            .status()
+            .status_polled()
             .unwrap();
         assert!(
             status.success(),
@@ -608,7 +609,7 @@ fn native_boolean_bifs_keep_tagged_comparison_results() {
         ])
         .env(CHILD, &beam_path)
         .env("ARINSAL_BEAMASM_STATS", "1")
-        .output()
+        .output_polled()
         .unwrap();
     assert!(
         output.status.success(),
@@ -694,7 +695,7 @@ fn inet_udp_open_trace_matches_otp_with_native_open() {
         ])
         .env(CHILD, &dir)
         .env("ARINSAL_BEAMASM_STATS", "1")
-        .output()
+        .output_polled()
         .unwrap();
     assert!(
         output.status.success(),
@@ -773,7 +774,7 @@ fn unaligned_binary_order_matches_otp() {
             .args(["unaligned_binary_order_matches_otp", "--nocapture"])
             .env(CHILD, &beam_path)
             .env("ARINSAL_BEAMASM_STATS", "1")
-            .output()
+            .output_polled()
             .unwrap();
         assert!(
             output.status.success(),
@@ -1383,7 +1384,7 @@ fn native_send_matches_otp_for_names_ports_and_tracing() {
             ])
             .env(CHILD, &beam_path)
             .env("ARINSAL_BEAMASM_STATS", "1")
-            .output()
+            .output_polled()
             .unwrap();
         assert!(
             output.status.success(),
@@ -1449,7 +1450,7 @@ fn native_node_instruction_matches_otp() {
             .args(["native_node_instruction_matches_otp", "--nocapture"])
             .env(CHILD, &beam_path)
             .env("ARINSAL_BEAMASM_STATS", "1")
-            .output()
+            .output_polled()
             .unwrap();
         assert!(
             output.status.success(),
@@ -1514,7 +1515,7 @@ fn native_build_stacktrace_matches_otp() {
             .args(["native_build_stacktrace_matches_otp", "--nocapture"])
             .env(CHILD, &beam_path)
             .env("ARINSAL_BEAMASM_STATS", "1")
-            .output()
+            .output_polled()
             .unwrap();
         assert!(
             output.status.success(),
@@ -1588,7 +1589,7 @@ fn native_spawn_entry_catch_preserves_arguments_after_throw() {
         ])
         .env(CHILD, &beam_path)
         .env("ARINSAL_BEAMASM_STATS", "1")
-        .output()
+        .output_polled()
         .unwrap();
     assert!(
         output.status.success(),
@@ -1659,7 +1660,7 @@ fn native_body_recursion_grows_a_minimum_heap_before_stack_collision() {
         .env(CHILD, &beam_path)
         .env("ARINSAL_BEAMASM_VALIDATE", "1")
         .env("ARINSAL_BEAMASM_STATS", "1")
-        .output()
+        .output_polled()
         .unwrap();
     assert!(
         output.status.success(),
@@ -1733,7 +1734,7 @@ fn native_large_bif_result_keeps_the_heap_redzone_before_a_fun_call() {
         .env(CHILD, &beam_path)
         .env("ARINSAL_BEAMASM_VALIDATE", "1")
         .env("ARINSAL_BEAMASM_STATS", "1")
-        .output()
+        .output_polled()
         .unwrap();
     assert!(
         output.status.success(),

@@ -1,3 +1,4 @@
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_nif::{LoadInfo, load_nif};
 use arinsal_term::{ProcessHeap, Term, to_owned};
 use similar_asserts::assert_eq;
@@ -14,7 +15,7 @@ fn build_test_nif(dir: &str) -> Option<(PathBuf, PathBuf)> {
             "-eval",
             "io:format(\"~s/usr/include\",[code:root_dir()]), halt().",
         ])
-        .output()
+        .output_polled()
     else {
         return None;
     };
@@ -35,7 +36,7 @@ fn build_test_nif(dir: &str) -> Option<(PathBuf, PathBuf)> {
         .arg(source.join("test_nif.c"))
         .arg("-o")
         .arg(&library)
-        .status()
+        .status_polled()
         .unwrap();
     assert!(status.success());
     assert!(
@@ -43,7 +44,7 @@ fn build_test_nif(dir: &str) -> Option<(PathBuf, PathBuf)> {
             .arg("-o")
             .arg(&tmp)
             .arg(source.join("test_nif.erl"))
-            .status()
+            .status_polled()
             .unwrap()
             .success()
     );
@@ -66,7 +67,7 @@ fn c_api_groups_match_otp() {
         .arg(eval)
         .env("TEST_NIF_PATH", library.with_extension(""))
         .env("OUT", &expected_path)
-        .output()
+        .output_polled()
         .unwrap();
     assert!(
         reference.status.success(),
@@ -166,7 +167,7 @@ fn resource_binary_is_a_magic_binary_ref_as_otp() {
             .arg("-eval")
             .arg(eval)
             .env("TEST_NIF_PATH", library.with_extension(""))
-            .output()
+            .output_polled()
             .unwrap();
         assert!(
             out.status.success(),
@@ -188,7 +189,7 @@ fn port_outputv_keeps_resource_binary_segments() {
     };
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let arinsal = root.join("target/debug/arinsal");
-    let otp = Command::new("timeout")
+    let otp = arinsal_difftest::child::timeout()
         .args([
             "60",
             "erl",
@@ -196,7 +197,7 @@ fn port_outputv_keeps_resource_binary_segments() {
             "-eval",
             "io:format(\"~s/usr/include\", [code:root_dir()]), halt().",
         ])
-        .output()
+        .output_polled()
         .unwrap();
     assert!(otp.status.success());
     let include = String::from_utf8(otp.stdout).unwrap();
@@ -211,7 +212,7 @@ fn port_outputv_keeps_resource_binary_segments() {
         .arg(root.join("crates/drv/tests/fixtures/smoke_drv.c"))
         .arg("-o")
         .arg(tmp.join("smoke_v_drv.so"))
-        .status()
+        .status_polled()
         .unwrap();
     assert!(status.success());
 
@@ -225,7 +226,7 @@ fn port_outputv_keeps_resource_binary_segments() {
         true = binary_to_term(iolist_to_binary(erlang:term_to_iovec(Large))) =:= Large, \
         true = port_close(P), io:format(\"~p~n\", [R]), halt().";
     let run = |program: &std::path::Path| {
-        let out = Command::new("timeout")
+        let out = arinsal_difftest::child::timeout()
             .arg("90")
             .arg(program)
             .args(["-noshell", "-pa"])
@@ -233,7 +234,7 @@ fn port_outputv_keeps_resource_binary_segments() {
             .args(["-eval", eval])
             .env("TEST_NIF_PATH", library.with_extension(""))
             .env("DRIVER_PATH", &tmp)
-            .output()
+            .output_polled()
             .unwrap();
         assert!(
             out.status.success(),
