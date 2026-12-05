@@ -27,11 +27,8 @@ impl EpmdProcess {
         from_environment: bool,
         extra_options: &[&str],
     ) -> Self {
-        let mut command = Command::new("timeout");
+        let mut command = Command::new(executable);
         command
-            .arg("--foreground")
-            .arg("120")
-            .arg(executable)
             .env_remove("ERL_EPMD_ADDRESS")
             .env_remove("ERL_EPMD_PORT")
             .env_remove("ERL_EPMD_RELAXED_COMMAND_CHECK")
@@ -53,10 +50,7 @@ impl EpmdProcess {
             }
         }
         command.args(extra_options);
-        let child = command
-            .process_group(0)
-            .spawn()
-            .expect("start epmd under timeout");
+        let child = command.process_group(0).spawn().expect("start epmd");
         let mut process = Self {
             child,
             executable: executable.to_owned(),
@@ -137,54 +131,80 @@ fn arinsal_epmd() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_arinsal_epmd"))
 }
 
-fn run_cli(executable: &Path, port: u16, arguments: &[&str]) -> Output {
-    let mut command = Command::new("timeout");
-    command
-        .arg("10")
-        .arg(executable)
-        .arg("-port")
-        .arg(port.to_string())
-        .args(arguments)
-        .env_remove("ERL_EPMD_ADDRESS")
-        .env_remove("ERL_EPMD_PORT")
-        .env_remove("ERL_EPMD_RELAXED_COMMAND_CHECK");
-    let output = command.output().expect("run epmd client under timeout");
+/// `command.output()`, with the command killed after `limit` like `timeout <limit> command`.
+/// The tests do not use coreutils `timeout`, which macOS does not have.
+fn output_within(command: &mut Command, limit: Duration) -> Output {
+    let child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn command");
+    wait_with_output_within(child, limit)
+}
+
+/// `child.wait_with_output()`, killing the child if it is still running after `limit`.
+fn wait_with_output_within(mut child: Child, limit: Duration) -> Output {
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let read_all = |stream: Option<Box<dyn Read + Send>>| {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut stream) = stream {
+                let _ = stream.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = read_all(stdout.map(|stream| Box::new(stream) as Box<dyn Read + Send>));
+    let stderr = read_all(stderr.map(|stream| Box::new(stream) as Box<dyn Read + Send>));
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll child") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            break child.wait().expect("wait for killed child");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
     Output {
-        status: output.status,
-        stdout: output.stdout,
-        stderr: output.stderr,
+        status,
+        stdout: stdout.join().expect("read stdout"),
+        stderr: stderr.join().expect("read stderr"),
     }
+}
+
+fn run_cli(executable: &Path, port: u16, arguments: &[&str]) -> Output {
+    output_within(
+        Command::new(executable)
+            .arg("-port")
+            .arg(port.to_string())
+            .args(arguments)
+            .env_remove("ERL_EPMD_ADDRESS")
+            .env_remove("ERL_EPMD_PORT")
+            .env_remove("ERL_EPMD_RELAXED_COMMAND_CHECK"),
+        Duration::from_secs(10),
+    )
 }
 
 fn run_cli_with_environment(executable: &Path, port: u16, arguments: &[&str]) -> Output {
-    let output = Command::new("timeout")
-        .arg("10")
-        .arg(executable)
-        .args(arguments)
-        .env("ERL_EPMD_PORT", port.to_string())
-        .env_remove("ERL_EPMD_ADDRESS")
-        .env_remove("ERL_EPMD_RELAXED_COMMAND_CHECK")
-        .output()
-        .expect("run epmd client with environment port under timeout");
-    Output {
-        status: output.status,
-        stdout: output.stdout,
-        stderr: output.stderr,
-    }
+    output_within(
+        Command::new(executable)
+            .args(arguments)
+            .env("ERL_EPMD_PORT", port.to_string())
+            .env_remove("ERL_EPMD_ADDRESS")
+            .env_remove("ERL_EPMD_RELAXED_COMMAND_CHECK"),
+        Duration::from_secs(10),
+    )
 }
 
 fn run_invalid_port(executable: &Path) -> Output {
-    let output = Command::new("timeout")
-        .args(["10"])
-        .arg(executable)
-        .args(["-port", "0"])
-        .output()
-        .expect("run epmd usage path under timeout");
-    Output {
-        status: output.status,
-        stdout: output.stdout,
-        stderr: output.stderr,
-    }
+    output_within(
+        Command::new(executable).args(["-port", "0"]),
+        Duration::from_secs(10),
+    )
 }
 
 struct Output {
@@ -356,9 +376,7 @@ fn exercise_environment(executable: &Path, port: u16) -> Vec<Vec<u8>> {
 fn exercise_non_utf8_port_environment(executable: &Path, port: u16) -> Vec<Vec<u8>> {
     let mut port_value = port.to_string().into_bytes();
     port_value.push(0xff);
-    let child = Command::new("timeout")
-        .args(["--foreground", "120"])
-        .arg(executable)
+    let child = Command::new(executable)
         .env_remove("ERL_EPMD_ADDRESS")
         .env_remove("ERL_EPMD_PORT")
         .env_remove("ERL_EPMD_RELAXED_COMMAND_CHECK")
@@ -419,13 +437,12 @@ impl Drop for DaemonGuard {
 }
 
 fn exercise_daemon(executable: &Path, port: u16) -> Vec<Vec<u8>> {
-    let start = Command::new("timeout")
-        .arg("10")
-        .arg(executable)
-        .args(["-daemon", "-address", "127.0.0.1", "-port"])
-        .arg(port.to_string())
-        .output()
-        .expect("start epmd daemon under timeout");
+    let start = output_within(
+        Command::new(executable)
+            .args(["-daemon", "-address", "127.0.0.1", "-port"])
+            .arg(port.to_string()),
+        Duration::from_secs(10),
+    );
     assert!(start.status.success());
     let _daemon = DaemonGuard {
         executable: executable.to_owned(),
@@ -448,13 +465,12 @@ fn exercise_daemon(executable: &Path, port: u16) -> Vec<Vec<u8>> {
 }
 
 fn exercise_systemd_without_socket(executable: &Path, port: u16) -> i32 {
-    let output = Command::new("timeout")
-        .args(["10"])
-        .arg(executable)
-        .args(["-systemd", "-port"])
-        .arg(port.to_string())
-        .output()
-        .expect("check systemd option under timeout");
+    let output = output_within(
+        Command::new(executable)
+            .args(["-systemd", "-port"])
+            .arg(port.to_string()),
+        Duration::from_secs(10),
+    );
     output.status.code().unwrap_or(-1)
 }
 
@@ -527,15 +543,9 @@ fn erl_registers_with_arinsal_epmd(arinsal: &Path, port: u16) {
     assert!(erl.is_file(), "OTP erl is missing at {}", erl.display());
     let mut server = EpmdProcess::start(arinsal, port, false, false, &[]);
     let node = format!("epmd_probe_{}", std::process::id());
-    let mut child = Command::new("timeout")
-        .args([
-            "30",
-            erl.to_str().unwrap(),
-            "-sname",
-            &node,
-            "-noshell",
-            "-noinput",
-        ])
+    let started = Instant::now();
+    let mut child = Command::new(&erl)
+        .args(["-sname", &node, "-noshell", "-noinput"])
         .args(["-kernel", "inet_dist_use_interface", "{127,0,0,1}"])
         .args(["-eval", "timer:sleep(3000), halt()."])
         .env("ERL_EPMD_PORT", port.to_string())
@@ -545,7 +555,7 @@ fn erl_registers_with_arinsal_epmd(arinsal: &Path, port: u16) {
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn()
-        .expect("start OTP node under timeout");
+        .expect("start OTP node");
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut registered = false;
     let mut last_names = None;
@@ -569,7 +579,10 @@ fn erl_registers_with_arinsal_epmd(arinsal: &Path, port: u16) {
             .status();
         let _ = child.kill();
     }
-    let output = child.wait_with_output().expect("wait for OTP node");
+    let output = wait_with_output_within(
+        child,
+        Duration::from_secs(30).saturating_sub(started.elapsed()),
+    );
     let status = output.status;
     assert!(
         registered,

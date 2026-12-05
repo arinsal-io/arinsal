@@ -504,6 +504,12 @@ fn erl_call_rpc_arguments_stdout_and_connection_failures_match_otp() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the gethostname shim does not reach erl started by erl_call -s: SIP drops \
+              DYLD_INSERT_LIBRARIES for /bin/sh, and OTP erl_call crashes when the real host \
+              name does not resolve"
+)]
 fn erl_call_start_and_halt_match_otp() {
     let temp = TempDir::new();
     let epmd = LoopbackEpmd::new(&temp.0);
