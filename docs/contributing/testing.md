@@ -6,8 +6,8 @@
 |---|---|---|
 | Rust | from `rust-toolchain.toml` (installed by `rustup` on first use) | building |
 | C compiler | Xcode Command Line Tools on macOS, GCC or Clang on Linux | bundled C libraries (zlib, PCRE, erl_interface) |
-| Erlang/OTP | 29.1.1 | build scripts and reference results in tests |
-| Elixir | 1.20.4-otp-29 | Elixir tests |
+| Erlang/OTP | the `erlang` version in `.tool-versions` | build scripts and reference results in tests |
+| Elixir | the `elixir` version in `.tool-versions` | Elixir tests |
 | cargo-nextest | latest | running tests |
 
 With [asdf](https://asdf-vm.com), `asdf install` in the repository root installs
@@ -45,8 +45,9 @@ cargo nextest run -p arinsal_vm -E 'test(/ets|maps/)'    # tests whose names mat
 cargo nextest run --workspace                            # everything
 ```
 
-Many tests run the same code on Arinsal and on Erlang/OTP 29.1.1 and compare
-the results, so `erl` 29.1.1 must be on `PATH`.
+Many tests run the same code on Arinsal and on the Erlang/OTP release Arinsal
+targets, and compare the results, so that release's `erl` (the `erlang`
+version in `.tool-versions`) must be on `PATH`.
 
 Tests that open sockets use only the loopback interface (`127.0.0.1`, `::1`).
 
