@@ -5,6 +5,7 @@
 #[cfg(test)]
 use arinsal_term_test_symbols as _;
 
+pub mod child;
 mod codec;
 pub mod gens;
 pub use arinsal_alloc::typed::start_test_allocators;
@@ -17,6 +18,7 @@ pub mod suites;
 pub use scratch::{ScratchDir, test_bindir};
 
 use arinsal_etf::OwnedTerm;
+use child::ChildExt as _;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
@@ -107,7 +109,7 @@ struct Process {
 impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.child.wait_polled();
     }
 }
 
@@ -392,7 +394,7 @@ fn ensure_server_beam(source: &Path, ebin: &Path) -> Result<(), Error> {
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
-    match compile.wait() {
+    match compile.wait_polled() {
         Ok(status) if status.success() => {}
         Ok(status) => {
             let mut stderr = Vec::new();

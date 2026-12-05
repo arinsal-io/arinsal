@@ -12,6 +12,7 @@
 //! the environment the stock `erl` script would have produced, including
 //! `PROGNAME=erl`.
 
+use crate::child::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -41,7 +42,7 @@ fn resolve_otp_root() -> Option<PathBuf> {
         .env("ERL_AFLAGS", "")
         .env("ERL_FLAGS", "")
         .env("ERL_ZFLAGS", "")
-        .output()
+        .output_polled()
         .ok()?;
     let root = PathBuf::from(String::from_utf8(output.stdout).ok()?);
     (output.status.success() && root.is_dir()).then_some(root)
