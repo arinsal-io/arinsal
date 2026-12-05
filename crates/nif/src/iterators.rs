@@ -14,6 +14,22 @@ pub struct ErlNifMapIterator {
     unused_union: usize,
     spare: [usize; 2],
 }
+/// The uninitialized iterator a C caller declares on its stack before
+/// `enif_map_iterator_create`.
+impl Default for ErlNifMapIterator {
+    fn default() -> Self {
+        Self {
+            map: Term::NIL,
+            size: 0,
+            idx: 0,
+            entries: std::ptr::null_mut(),
+            unused_union: 0,
+            spare: [0; 2],
+        }
+    }
+}
+/// `ERL_NIF_MAP_ITERATOR_FIRST` (`ERL_NIF_MAP_ITERATOR_HEAD`).
+pub const ERL_NIF_MAP_ITERATOR_FIRST: i32 = 1;
 #[unsafe(no_mangle)]
 pub extern "C" fn enif_map_iterator_create(
     _: *mut ErlNifEnv,
