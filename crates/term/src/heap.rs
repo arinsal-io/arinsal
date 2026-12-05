@@ -420,6 +420,25 @@ pub fn map1_at(hp: *mut u64, key: Term, value: Term) -> Term {
     Term::from_ptr(hp, 2)
 }
 
+/// `MAP3(hp, k1, v1, k2, v2, k3, v3)` with its four-word key tuple after the flatmap; the keys
+/// must already be in map key order.
+// Port of erts/emulator/beam/erl_term.h (MAP3), OTP-29.1.1.
+#[inline(always)]
+pub fn map3_at(hp: *mut u64, keys: [Term; 3], values: [Term; 3]) -> Term {
+    let key_tuple = hp.wrapping_add(6);
+    store(key_tuple, (3 << 6) | ARITY);
+    for (index, key) in keys.into_iter().enumerate() {
+        store(key_tuple.wrapping_add(1 + index), key.bits());
+    }
+    store(hp, MAP_HEADER_FLATMAP);
+    store(hp.wrapping_add(1), 3);
+    store(hp.wrapping_add(2), Term::from_ptr(key_tuple, 2).bits());
+    for (index, value) in values.into_iter().enumerate() {
+        store(hp.wrapping_add(3 + index), value.bits());
+    }
+    Term::from_ptr(hp, 2)
+}
+
 /// Allocate and fill a positive bignum at an `HAlloc` destination.
 // Port of erts/emulator/beam/erl_term.h (`make_pos_bignum_header`) and
 // beam_common.c (`save_stacktrace`), OTP-29.1.1.

@@ -589,8 +589,7 @@ fn dirty_test_error(c_p: *mut ProcessHeader, reason: &'static str) -> u64 {
         "notsup" => exc::EXC_NOTSUP,
         "undef" => exc::EXC_UNDEF,
         "badarith" => exc::EXC_BADARITH,
-        // error.h: EXC_NOPROC = (13 << EXC_OFFSET) | EXC_ERROR.
-        "noproc" => (13 << exc::EXC_OFFSET) | exc::EXC_ERROR,
+        "noproc" => exc::EXC_NOPROC,
         "system_limit" => exc::EXC_SYSTEM_LIMIT,
         _ => exc::EXC_BADARG,
     };

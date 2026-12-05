@@ -547,7 +547,7 @@ impl CATree {
     ) -> Result<Term, EtsError> {
         self.with_read(counters, key, |root| {
             Node::get(root, key, self.keypos)
-                .ok_or(EtsError::BadArgCause("badkey"))?
+                .ok_or(EtsError::BadArgCause(arinsal_term::atoms::BADKEY))?
                 .copy_element_out(index, TREE_DBTERM_OFFSET, dst)
         })
     }

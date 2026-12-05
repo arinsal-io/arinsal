@@ -47,10 +47,10 @@ impl CounterOps {
             let position = op.get(0).and_then(Term::as_small).ok_or(EtsError::BadArg)?;
             heap_words += 2 + counter_integer_words(op.get(1).expect("increment"))?;
             if position as usize == keypos {
-                return Err(EtsError::BadArgCause("keypos"));
+                return Err(EtsError::BadArgCause(arinsal_term::atoms::KEYPOS));
             }
             if position < 1 || position as usize > arity {
-                return Err(EtsError::BadArgCause("position"));
+                return Err(EtsError::BadArgCause(arinsal_term::atoms::POSITION));
             }
             heap_words += counter_integer_words(read(position as usize)?)?;
             count += 1;

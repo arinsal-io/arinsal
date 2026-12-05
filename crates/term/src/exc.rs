@@ -99,9 +99,15 @@ pub const EXC_UNDEF: u64 = coded(9);
 pub const EXC_BADFUN: u64 = coded(10);
 /// Fun called with the wrong arity.
 pub const EXC_BADARITY: u64 = coded(11);
+/// Bad time out value.
+// Port of erts/emulator/beam/error.h (EXC_TIMEOUT_VALUE), OTP-29.1.1.
+pub const EXC_TIMEOUT_VALUE: u64 = coded(12);
 /// No such process.
 // Port of erts/emulator/beam/error.h (EXC_NOPROC), OTP-29.1.1.
 pub const EXC_NOPROC: u64 = coded(13);
+/// Not distributed.
+// Port of erts/emulator/beam/error.h (EXC_NOTALIVE), OTP-29.1.1.
+pub const EXC_NOTALIVE: u64 = coded(14);
 /// Ran out of something.
 pub const EXC_SYSTEM_LIMIT: u64 = coded(15);
 /// No matching try clause.
