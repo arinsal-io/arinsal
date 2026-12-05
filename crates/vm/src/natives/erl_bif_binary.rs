@@ -7,8 +7,7 @@
 //! collection and `BIF_TRAP3`s to the hidden `erlang:binary_find_trap/3` export.
 
 use crate::bif_traps::TrapContext;
-use crate::natives::bif::{bif_badarg, bif_ret, bif_system_limit, bump_reds};
-use crate::natives::erl_bif_lists::bif_trap;
+use crate::natives::bif::{bif_badarg, bif_system_limit, bif_trap_export, bump_reds};
 use crate::natives::erl_iolist::charge;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
@@ -1172,7 +1171,7 @@ fn find_error(c_p: *mut ProcessHeader, error: TermError) -> u64 {
 fn binary_find(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
     kind: BinarySearchKind,
     arity: usize,
 ) -> u64 {
@@ -1292,8 +1291,11 @@ fn binary_find(
     }
     process.set_gc_enabled(false);
     process.heap.abi.fcalls = 0;
-    let trap = bif_trap(binary_find_trap_export(), vec![subject, mref, pat_term]);
-    bif_ret(c_p, i, Err(trap))
+    bif_trap_export(
+        process,
+        binary_find_trap_export(),
+        &[subject, mref, pat_term],
+    )
 }
 
 /// `binary:match/2`.
@@ -1328,7 +1330,7 @@ pub(crate) extern "C" fn binary_split_3(c_p: *mut ProcessHeader, reg: *mut u64, 
 
 /// `erlang:binary_find_trap/3`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_find_trap), OTP-29.1.1.
-pub(crate) extern "C" fn binary_find_trap(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn binary_find_trap(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let process = crate::proc_create::raw::process_from_header(c_p);
     let [subject, mref, pat_term] = crate::bif_table::bif_args::<3>(reg);
     let initial = get_reds(process);
@@ -1356,10 +1358,11 @@ pub(crate) extern "C" fn binary_find_trap(c_p: *mut ProcessHeader, reg: *mut u64
             process.set_gc_enabled(true);
             find_error(c_p, error)
         }
-        Some(Ok((None, _))) => {
-            let trap = bif_trap(binary_find_trap_export(), vec![subject, mref, pat_term]);
-            bif_ret(c_p, i, Err(trap))
-        }
+        Some(Ok((None, _))) => bif_trap_export(
+            process,
+            binary_find_trap_export(),
+            &[subject, mref, pat_term],
+        ),
         None => bif_badarg(c_p),
     }
 }
@@ -1508,7 +1511,7 @@ fn longest_common_bits(
 #[allow(clippy::too_many_arguments)]
 fn continue_longest_common(
     c_p: *mut ProcessHeader,
-    i: u64,
+    _i: u64,
     process: &mut crate::Process,
     suffix: bool,
     binaries: Term,
@@ -1538,8 +1541,7 @@ fn continue_longest_common(
             } else {
                 binary_longest_prefix_trap_export()
             };
-            let trap = bif_trap(export, vec![binaries, index, size, pos]);
-            return bif_ret(c_p, i, Err(trap));
+            return bif_trap_export(process, export, &[binaries, index, size, pos]);
         }
         let mut stride = (smallest_size - position).min(COMMON_STRIDE_BITS);
         let mut reference = [0u8; 64];
@@ -1833,7 +1835,7 @@ fn copy_reds(process: &crate::Process) -> usize {
 
 /// `do_binary_copy`.
 // Port of erts/emulator/beam/erl_bif_binary.c (do_binary_copy), OTP-29.1.1.
-fn do_binary_copy(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, arity: usize) -> u64 {
+fn do_binary_copy(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64, arity: usize) -> u64 {
     let process = crate::proc_create::raw::process_from_header(c_p);
     let (bin, count) = if arity == 1 {
         let [bin] = crate::bif_table::bif_args::<1>(reg);
@@ -1878,8 +1880,11 @@ fn do_binary_copy(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, arity: usize) 
         crate::bif_traps::vbump_all_reds(process);
         let copied_term =
             TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).int_from_u64(copied as u64);
-        let trap = bif_trap(binary_copy_trap_export(), vec![bin, result, copied_term]);
-        return bif_ret(c_p, i, Err(trap));
+        return bif_trap_export(
+            process,
+            binary_copy_trap_export(),
+            &[bin, result, copied_term],
+        );
     }
     bump_reds(
         &mut process.heap.abi.fcalls,
@@ -1901,7 +1906,7 @@ pub(crate) extern "C" fn binary_copy_2(c_p: *mut ProcessHeader, reg: *mut u64, i
 
 /// `erlang:binary_copy_trap/3`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_copy_trap), OTP-29.1.1.
-pub(crate) extern "C" fn binary_copy_trap(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn binary_copy_trap(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let process = crate::proc_create::raw::process_from_header(c_p);
     let [bin, result, copied_term] = crate::bif_table::bif_args::<3>(reg);
     let (Some(copied_bits), Ok(target)) = (
@@ -1934,8 +1939,11 @@ pub(crate) extern "C" fn binary_copy_trap(c_p: *mut ProcessHeader, reg: *mut u64
     crate::bif_traps::vbump_all_reds(process);
     let copied_term =
         TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).int_from_u64(copied as u64);
-    let trap = bif_trap(binary_copy_trap_export(), vec![bin, result, copied_term]);
-    bif_ret(c_p, i, Err(trap))
+    bif_trap_export(
+        process,
+        binary_copy_trap_export(),
+        &[bin, result, copied_term],
+    )
 }
 
 /// `binary_part/2,3` and `binary:part/2,3`.

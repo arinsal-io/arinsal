@@ -2,9 +2,11 @@
 //!
 //! Port of erts/emulator/beam/erl_time_sup.c, bif.c, and erl_bif_os.c, OTP-29.1.1.
 
+use crate::Process;
 use crate::bif_table::bif_args;
-use crate::natives::bif::{badarg, bif_ret, erts_bif_prep_error, erts_bif_prep_trap};
-use crate::{Process, VmError};
+use crate::natives::bif::{
+    bif_badarg, bif_system_limit, erts_bif_prep_error, erts_bif_prep_trap_ret,
+};
 
 static CONVERT_TIME_UNIT_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
@@ -60,10 +62,6 @@ pub(super) fn erts_wall_clock_elapsed_both(
 
 const NATIVE: i128 = 1_000_000_000;
 
-fn system_limit() -> VmError {
-    VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT)
-}
-
 fn integer(process: &mut Process, value: i128) -> Term {
     TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).int_from_i128(value)
 }
@@ -72,29 +70,31 @@ fn tuple3(process: &mut Process, a: Term, b: Term, c: Term) -> Term {
     TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).tuple3(a, b, c)
 }
 
-fn small(value: i64) -> Result<Term, VmError> {
-    Term::small(value).ok_or_else(system_limit)
-}
-
-fn tuple3_i64(process: &mut Process, a: i64, b: i64, c: i64) -> Result<Term, VmError> {
-    let (a, b, c) = (small(a)?, small(b)?, small(c)?);
-    Ok(tuple3(process, a, b, c))
+fn tuple3_i64(process: &mut Process, a: i64, b: i64, c: i64) -> Term {
+    let (Some(a), Some(b), Some(c)) = (Term::small(a), Term::small(b), Term::small(c)) else {
+        return erts_bif_prep_error(process, arinsal_term::exc::EXC_SYSTEM_LIMIT);
+    };
+    tuple3(process, a, b, c)
 }
 
 // Port of erts/emulator/beam/bif.c (localtime_0, universaltime_0, localtime_to_universaltime_2,
 // universaltime_to_localtime_1, posixtime_to_universaltime_1), OTP-29.1.1.
-fn datetime(process: &mut Process, value: Calendar) -> Result<Term, VmError> {
-    let (year, month, day) = (small(value.year)?, small(value.month)?, small(value.day)?);
-    let (hour, minute, second) = (
-        small(value.hour)?,
-        small(value.minute)?,
-        small(value.second)?,
-    );
+fn datetime(process: &mut Process, value: Calendar) -> Term {
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+        Term::small(value.year),
+        Term::small(value.month),
+        Term::small(value.day),
+        Term::small(value.hour),
+        Term::small(value.minute),
+        Term::small(value.second),
+    ) else {
+        return erts_bif_prep_error(process, arinsal_term::exc::EXC_SYSTEM_LIMIT);
+    };
     // Keep the whole result in one HAlloc so it moves to a fragment together.
     let hp = process.heap.alloc_halloc(4 + 4 + 3);
     let date = tuple3_at(hp, year, month, day);
     let time = tuple3_at(hp.wrapping_add(4), hour, minute, second);
-    Ok(tuple2_at(hp.wrapping_add(8), date, time))
+    tuple2_at(hp.wrapping_add(8), date, time)
 }
 
 fn atom_name(term: Term) -> Option<&'static str> {
@@ -144,18 +144,11 @@ fn convert_native(process: &mut Process, value: i128, unit: Term, offset_multipl
     // trap_to_erlang_code: `val + muloff*ERTS_MONOTONIC_OFFSET_NATIVE`.
     let native = Term::make_small(NATIVE as i64);
     let value = integer(process, external_value);
-    let reg = crate::beam_common::erts_proc_sched_x_reg_array(process);
-    erts_bif_prep_trap(
-        process,
-        reg,
-        convert_time_unit_export(),
-        &[value, native, unit],
-    );
-    Term::NON_VALUE
+    erts_bif_prep_trap_ret(process, convert_time_unit_export(), &[value, native, unit])
 }
 
-fn raw_time_offset_nanos() -> Result<i128, VmError> {
-    erl_time_sup::time_offset_raw_nanos().ok_or_else(system_limit)
+fn raw_time_offset_nanos() -> Option<i128> {
+    erl_time_sup::time_offset_raw_nanos()
 }
 
 // Port of erts/emulator/beam/erl_time_sup.c (get_sys_now), OTP-29.1.1.
@@ -164,15 +157,6 @@ fn system_nanos() -> i128 {
         Ok(duration) => duration.as_nanos() as i128,
         Err(error) => -(error.duration().as_nanos() as i128),
     }
-}
-
-fn call(
-    c_p: *mut ProcessHeader,
-    i: u64,
-    f: impl FnOnce(&mut Process) -> Result<Term, VmError>,
-) -> u64 {
-    let process = crate::proc_create::raw::process_from_header(c_p);
-    bif_ret(c_p, i, f(process))
 }
 
 /// `erlang:monotonic_time/0`.
@@ -194,78 +178,83 @@ pub(crate) extern "C" fn monotonic_time_0(c_p: *mut ProcessHeader, _reg: *mut u6
 
 /// `erlang:monotonic_time/1`.
 // Port of erts/emulator/beam/erl_time_sup.c (monotonic_time_1), OTP-29.1.1.
-pub(crate) extern "C" fn monotonic_time_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn monotonic_time_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [unit] = bif_args::<1>(reg);
-    call(c_p, i, |process| {
-        let raw = crate::erts_proc_sched_data_ref(process, |esdp| {
-            erl_time_sup::erts_get_monotonic_time(esdp)
-        })
-        .expect("monotonic_time runs on a scheduler");
-        Ok(convert_native(process, i128::from(raw), unit, 1))
+    let raw = crate::erts_proc_sched_data_ref(process, |esdp| {
+        erl_time_sup::erts_get_monotonic_time(esdp)
     })
+    .expect("monotonic_time runs on a scheduler");
+    convert_native(process, i128::from(raw), unit, 1).word()
 }
 
 /// `erlang:system_time/0`.
 // Port of erts/emulator/beam/erl_time_sup.c (system_time_0), OTP-29.1.1.
-pub(crate) extern "C" fn system_time_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
-    call(c_p, i, |process| {
-        let value = get_system_time(process)?;
-        Ok(integer(process, value))
-    })
+pub(crate) extern "C" fn system_time_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    let Some(value) = get_system_time(process) else {
+        return bif_system_limit(c_p);
+    };
+    integer(process, value).word()
 }
 
 /// `erlang:system_time/1`.
 // Port of erts/emulator/beam/erl_time_sup.c (system_time_1), OTP-29.1.1.
-pub(crate) extern "C" fn system_time_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn system_time_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [unit] = bif_args::<1>(reg);
-    call(c_p, i, |process| {
-        let value = get_system_time(process)?;
-        Ok(convert_native(process, value, unit, 0))
-    })
+    let Some(value) = get_system_time(process) else {
+        return bif_system_limit(c_p);
+    };
+    convert_native(process, value, unit, 0).word()
 }
 
 // Port of erts/emulator/beam/erl_time_sup.c (system_time_0, system_time_1, timestamp_0),
 // OTP-29.1.1: get_time, get_time_offset, then update_last_mtime.
-fn get_system_time(c_p: &Process) -> Result<i128, VmError> {
+fn get_system_time(c_p: &Process) -> Option<i128> {
     crate::erts_proc_sched_data_ref(c_p, |esdp| {
         let mtime = erl_time_sup::monotonic_time_raw_nanos();
         let offset = raw_time_offset_nanos()?;
         erl_time_sup::update_last_mtime(esdp, mtime as u64);
-        Ok(i128::from(mtime) + offset)
+        Some(i128::from(mtime) + offset)
     })
     .expect("system time runs on a scheduler")
 }
 
 /// `os:system_time/0`.
 // Port of erts/emulator/beam/erl_time_sup.c (os_system_time_0), OTP-29.1.1.
-pub(crate) extern "C" fn os_system_time_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
-    call(c_p, i, |process| Ok(integer(process, system_nanos())))
+pub(crate) extern "C" fn os_system_time_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    integer(process, system_nanos()).word()
 }
 
 /// `os:system_time/1`.
 // Port of erts/emulator/beam/erl_time_sup.c (os_system_time_1), OTP-29.1.1.
-pub(crate) extern "C" fn os_system_time_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn os_system_time_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [unit] = bif_args::<1>(reg);
-    call(c_p, i, |process| {
-        Ok(convert_native(process, system_nanos(), unit, 0))
-    })
+    convert_native(process, system_nanos(), unit, 0).word()
 }
 
 /// `os:perf_counter/0`.
 // Port of erts/emulator/beam/erl_time_sup.c (os_perf_counter_0), OTP-29.1.1.
-pub(crate) extern "C" fn os_perf_counter_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
-    call(c_p, i, |process| {
-        Ok(integer(
-            process,
-            i128::from(crate::sys_time::erts_sys_perf_counter()),
-        ))
-    })
+pub(crate) extern "C" fn os_perf_counter_0(
+    c_p: *mut ProcessHeader,
+    _reg: *mut u64,
+    _i: u64,
+) -> u64 {
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    integer(
+        process,
+        i128::from(crate::sys_time::erts_sys_perf_counter()),
+    )
+    .word()
 }
 
 /// `erts_internal:time_unit/0`.
 // Port of erts/emulator/beam/erl_time_sup.c (erts_internal_time_unit_0), OTP-29.1.1.
-pub(crate) extern "C" fn time_unit_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
-    call(c_p, i, |_| small(NATIVE as i64))
+pub(crate) extern "C" fn time_unit_0(_c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
+    Term::make_small(NATIVE as i64).word()
 }
 
 /// `erts_internal:perf_counter_unit/0`.
@@ -273,74 +262,82 @@ pub(crate) extern "C" fn time_unit_0(c_p: *mut ProcessHeader, _reg: *mut u64, i:
 pub(crate) extern "C" fn perf_counter_unit_0(
     c_p: *mut ProcessHeader,
     _reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
-    call(c_p, i, |process| {
-        Ok(integer(
-            process,
-            i128::from(crate::sys_time::erts_sys_perf_counter_unit()),
-        ))
-    })
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    integer(
+        process,
+        i128::from(crate::sys_time::erts_sys_perf_counter_unit()),
+    )
+    .word()
 }
 
 /// `erlang:time_offset/0`.
 // Port of erts/emulator/beam/erl_time_sup.c (time_offset_0), OTP-29.1.1.
-pub(crate) extern "C" fn time_offset_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
-    call(c_p, i, |process| {
-        let offset =
-            raw_time_offset_nanos()? - i128::from(erl_time_sup::MONOTONIC_TIME_START_EXTERNAL);
-        Ok(integer(process, offset))
-    })
+pub(crate) extern "C" fn time_offset_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    let Some(offset) = raw_time_offset_nanos() else {
+        return bif_system_limit(c_p);
+    };
+    let offset = offset - i128::from(erl_time_sup::MONOTONIC_TIME_START_EXTERNAL);
+    integer(process, offset).word()
 }
 
 /// `erlang:time_offset/1`.
 // Port of erts/emulator/beam/erl_time_sup.c (time_offset_1), OTP-29.1.1.
-pub(crate) extern "C" fn time_offset_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn time_offset_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [unit] = bif_args::<1>(reg);
-    call(c_p, i, |process| {
-        Ok(convert_native(process, raw_time_offset_nanos()?, unit, -1))
-    })
+    let Some(offset) = raw_time_offset_nanos() else {
+        return bif_system_limit(c_p);
+    };
+    convert_native(process, offset, unit, -1).word()
 }
 
 // Port of erts/emulator/beam/erl_time_sup.c (make_timestamp_value), OTP-29.1.1.
-fn timestamp_tuple(process: &mut Process, micros: i128) -> Result<Term, VmError> {
+fn timestamp_tuple(process: &mut Process, micros: i128) -> Term {
     let mega = micros / 1_000_000_000_000;
     let seconds = micros / 1_000_000 % 1_000_000;
     let micro = micros % 1_000_000;
-    tuple3_i64(
-        process,
-        i64::try_from(mega).map_err(|_| system_limit())?,
-        i64::try_from(seconds).map_err(|_| system_limit())?,
-        i64::try_from(micro).map_err(|_| system_limit())?,
-    )
+    let (Ok(mega), Ok(seconds), Ok(micro)) = (
+        i64::try_from(mega),
+        i64::try_from(seconds),
+        i64::try_from(micro),
+    ) else {
+        return erts_bif_prep_error(process, arinsal_term::exc::EXC_SYSTEM_LIMIT);
+    };
+    tuple3_i64(process, mega, seconds, micro)
 }
 
 /// `erlang:timestamp/0`.
 // Port of erts/emulator/beam/erl_time_sup.c (timestamp_0, make_timestamp_value), OTP-29.1.1.
-pub(crate) extern "C" fn timestamp_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
-    call(c_p, i, |process| {
-        let value = get_system_time(process)?;
-        timestamp_tuple(process, value / 1_000)
-    })
+pub(crate) extern "C" fn timestamp_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    let Some(value) = get_system_time(process) else {
+        return bif_system_limit(c_p);
+    };
+    timestamp_tuple(process, value / 1_000).word()
 }
 
 /// `os:timestamp/0`.
 // Port of erts/emulator/beam/erl_bif_os.c (os_timestamp_0) and erl_time_sup.c (get_sys_now), OTP-29.1.1.
-pub(crate) extern "C" fn os_timestamp_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
-    call(c_p, i, |process| {
-        timestamp_tuple(process, system_nanos() / 1_000)
-    })
+pub(crate) extern "C" fn os_timestamp_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    timestamp_tuple(process, system_nanos() / 1_000).word()
 }
 
-pub(crate) fn now_tuple(process: &mut Process) -> Result<Term, VmError> {
-    let micros = erl_time_sup::next_now_micros().ok_or_else(system_limit)?;
+pub(crate) fn now_tuple(process: &mut Process) -> Term {
+    let Some(micros) = erl_time_sup::next_now_micros() else {
+        return erts_bif_prep_error(process, arinsal_term::exc::EXC_SYSTEM_LIMIT);
+    };
     timestamp_tuple(process, i128::from(micros))
 }
 
 /// `erlang:now/0`.
 // Port of erts/emulator/beam/bif.c (now_0) and erl_time_sup.c (get_now), OTP-29.1.1.
-pub(crate) extern "C" fn now_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
-    call(c_p, i, now_tuple)
+pub(crate) extern "C" fn now_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    now_tuple(process).word()
 }
 
 // Port of erts/emulator/beam/erl_time_sup.c (get_time), OTP-29.1.1.
@@ -393,78 +390,75 @@ fn calendar_from_unix(seconds: i64) -> Calendar {
 }
 
 // Port of erts/emulator/beam/erl_time_sup.c (get_localtime), OTP-29.1.1.
-fn local_calendar(seconds: i64) -> Result<Calendar, VmError> {
+fn local_calendar(seconds: i64) -> Option<Calendar> {
     let seconds: time_t = seconds as time_t;
-    raw::localtime(seconds)
-        .map(calendar_from_tm)
-        .ok_or_else(badarg)
+    raw::localtime(seconds).map(calendar_from_tm)
 }
 
 // Port of erts/emulator/beam/erl_time_sup.c (get_universaltime), OTP-29.1.1.
-fn universal_calendar(seconds: i64) -> Result<Calendar, VmError> {
+fn universal_calendar(seconds: i64) -> Option<Calendar> {
     let seconds: time_t = seconds as time_t;
-    raw::gmtime(seconds)
-        .map(calendar_from_tm)
-        .ok_or_else(badarg)
+    raw::gmtime(seconds).map(calendar_from_tm)
 }
 
 /// `erlang:time/0`.
 // Port of erts/emulator/beam/bif.c (time_0) and erl_time_sup.c (get_time), OTP-29.1.1.
-pub(crate) extern "C" fn time_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
-    call(c_p, i, |process| {
-        let value = local_calendar(now_seconds())?;
-        tuple3_i64(process, value.hour, value.minute, value.second)
-    })
+pub(crate) extern "C" fn time_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    let Some(value) = local_calendar(now_seconds()) else {
+        return bif_badarg(c_p);
+    };
+    tuple3_i64(process, value.hour, value.minute, value.second).word()
 }
 
 /// `erlang:date/0`.
 // Port of erts/emulator/beam/bif.c (date_0) and erl_time_sup.c (get_date), OTP-29.1.1.
-pub(crate) extern "C" fn date_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
-    call(c_p, i, |process| {
-        let value = local_calendar(now_seconds())?;
-        tuple3_i64(process, value.year, value.month, value.day)
-    })
+pub(crate) extern "C" fn date_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    let Some(value) = local_calendar(now_seconds()) else {
+        return bif_badarg(c_p);
+    };
+    tuple3_i64(process, value.year, value.month, value.day).word()
 }
 
 /// `erlang:localtime/0`.
 // Port of erts/emulator/beam/bif.c (localtime_0) and erl_time_sup.c (get_localtime), OTP-29.1.1.
-pub(crate) extern "C" fn localtime_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
-    call(c_p, i, |process| {
-        datetime(process, local_calendar(now_seconds())?)
-    })
+pub(crate) extern "C" fn localtime_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    let Some(value) = local_calendar(now_seconds()) else {
+        return bif_badarg(c_p);
+    };
+    datetime(process, value).word()
 }
 
 /// `erlang:universaltime/0`.
 // Port of erts/emulator/beam/bif.c (universaltime_0) and erl_time_sup.c (get_universaltime), OTP-29.1.1.
-pub(crate) extern "C" fn universaltime_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
-    call(c_p, i, |process| {
-        datetime(process, universal_calendar(now_seconds())?)
-    })
+pub(crate) extern "C" fn universaltime_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    let Some(value) = universal_calendar(now_seconds()) else {
+        return bif_badarg(c_p);
+    };
+    datetime(process, value).word()
 }
 
 // Port of erts/emulator/beam/bif.c (calendar BIF argument decoding), OTP-29.1.1.
-fn component(value: Term) -> Result<i64, VmError> {
-    value.as_small().ok_or_else(badarg)
-}
-
-// Port of erts/emulator/beam/bif.c (calendar BIF argument decoding), OTP-29.1.1.
-fn tuple3_terms(value: Term) -> Result<[i64; 3], VmError> {
+fn tuple3_terms(value: Term) -> Option<[i64; 3]> {
     if arinsal_term::erl_term::tuple_arity(value) != Some(3) {
-        return Err(badarg());
+        return None;
     }
-    Ok([
-        component(arinsal_term::erl_term::tuple_element(value, 0).ok_or_else(badarg)?)?,
-        component(arinsal_term::erl_term::tuple_element(value, 1).ok_or_else(badarg)?)?,
-        component(arinsal_term::erl_term::tuple_element(value, 2).ok_or_else(badarg)?)?,
+    Some([
+        arinsal_term::erl_term::tuple_element(value, 0)?.as_small()?,
+        arinsal_term::erl_term::tuple_element(value, 1)?.as_small()?,
+        arinsal_term::erl_term::tuple_element(value, 2)?.as_small()?,
     ])
 }
 
 // Port of erts/emulator/beam/bif.c (calendar BIF argument decoding), OTP-29.1.1.
-fn parse_datetime(value: Term) -> Result<Calendar, VmError> {
-    let (date, time) = arinsal_term::erl_term::tuple_pair(value).ok_or_else(badarg)?;
+fn parse_datetime(value: Term) -> Option<Calendar> {
+    let (date, time) = arinsal_term::erl_term::tuple_pair(value)?;
     let [year, month, day] = tuple3_terms(date)?;
     let [hour, minute, second] = tuple3_terms(time)?;
-    Ok(Calendar {
+    Some(Calendar {
         year,
         month,
         day,
@@ -501,9 +495,9 @@ fn days_in_month(year: i64, month: i64) -> i64 {
 }
 
 // Port of erts/emulator/beam/erl_time_sup.c (univ_to_seconds), OTP-29.1.1.
-fn univ_to_seconds(value: Calendar) -> Result<i64, VmError> {
+fn univ_to_seconds(value: Calendar) -> Option<i64> {
     if !valid_datetime(value, 1600, i64::from(i32::MAX) - 1) {
-        return Err(badarg());
+        return None;
     }
     let years = value.year - 1600;
     let prior = years - 1;
@@ -521,7 +515,6 @@ fn univ_to_seconds(value: Calendar) -> Result<i64, VmError> {
     days += value.day - 1 - 135_140;
     days.checked_mul(86_400)
         .and_then(|v| v.checked_add(value.hour * 3_600 + value.minute * 60 + value.second))
-        .ok_or_else(badarg)
 }
 
 // Port of erts/emulator/beam/erl_time_sup.c (seconds_to_univ), OTP-29.1.1.
@@ -530,19 +523,19 @@ fn seconds_to_univ(seconds: i64) -> Calendar {
 }
 
 // Port of erts/emulator/beam/erl_time_sup.c (local_to_univ), OTP-29.1.1.
-fn to_tm(value: Calendar, is_dst: i32) -> Result<tm, VmError> {
+fn to_tm(value: Calendar, is_dst: i32) -> Option<tm> {
     if !valid_datetime(value, 1902, i64::from(i32::MAX) - 1) {
-        return Err(badarg());
+        return None;
     }
     let mut out = raw::zero_tm();
-    out.tm_year = i32::try_from(value.year - 1900).map_err(|_| badarg())?;
-    out.tm_mon = i32::try_from(value.month - 1).map_err(|_| badarg())?;
-    out.tm_mday = i32::try_from(value.day).map_err(|_| badarg())?;
-    out.tm_hour = i32::try_from(value.hour).map_err(|_| badarg())?;
-    out.tm_min = i32::try_from(value.minute).map_err(|_| badarg())?;
-    out.tm_sec = i32::try_from(value.second).map_err(|_| badarg())?;
+    out.tm_year = i32::try_from(value.year - 1900).ok()?;
+    out.tm_mon = i32::try_from(value.month - 1).ok()?;
+    out.tm_mday = i32::try_from(value.day).ok()?;
+    out.tm_hour = i32::try_from(value.hour).ok()?;
+    out.tm_min = i32::try_from(value.minute).ok()?;
+    out.tm_sec = i32::try_from(value.second).ok()?;
     out.tm_isdst = is_dst;
-    Ok(out)
+    Some(out)
 }
 
 // Port of erts/emulator/sys/unix/sys_time.c (sys_init_time), OTP-29.1.1.
@@ -552,7 +545,7 @@ fn sys_daylight() -> bool {
 }
 
 // Port of erts/emulator/beam/erl_time_sup.c (local_to_univ), OTP-29.1.1.
-fn local_to_universal(value: Calendar, is_dst: i32) -> Result<Calendar, VmError> {
+fn local_to_universal(value: Calendar, is_dst: i32) -> Option<Calendar> {
     let mut local = to_tm(value, if sys_daylight() { is_dst } else { 0 })?;
     let seconds = match raw::mktime(&mut local) {
         -1 => {
@@ -560,7 +553,7 @@ fn local_to_universal(value: Calendar, is_dst: i32) -> Result<Calendar, VmError>
             retry.tm_sec -= 1;
             let adjusted = raw::mktime(&mut retry);
             if adjusted != -2 {
-                return Err(badarg());
+                return None;
             }
             -1
         }
@@ -570,9 +563,9 @@ fn local_to_universal(value: Calendar, is_dst: i32) -> Result<Calendar, VmError>
 }
 
 // Port of erts/emulator/beam/erl_time_sup.c (univ_to_local), OTP-29.1.1.
-fn universal_to_local(value: Calendar) -> Result<Calendar, VmError> {
+fn universal_to_local(value: Calendar) -> Option<Calendar> {
     if !valid_datetime(value, 1902, i64::from(i32::MAX) - 1) {
-        return Err(badarg());
+        return None;
     }
     let seconds = univ_to_seconds(value)?;
     local_calendar(seconds)
@@ -583,19 +576,23 @@ fn universal_to_local(value: Calendar) -> Result<Calendar, VmError> {
 pub(crate) extern "C" fn localtime_to_universaltime_2(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [localtime, dst] = bif_args::<2>(reg);
-    call(c_p, i, |process| {
-        let value = parse_datetime(localtime)?;
-        let is_dst = match atom_name(dst) {
-            Some("true") => 1,
-            Some("false") => 0,
-            Some("undefined") => -1,
-            _ => return Err(badarg()),
-        };
-        datetime(process, local_to_universal(value, is_dst)?)
-    })
+    let Some(value) = parse_datetime(localtime) else {
+        return bif_badarg(c_p);
+    };
+    let is_dst = match atom_name(dst) {
+        Some("true") => 1,
+        Some("false") => 0,
+        Some("undefined") => -1,
+        _ => return bif_badarg(c_p),
+    };
+    let Some(universal) = local_to_universal(value, is_dst) else {
+        return bif_badarg(c_p);
+    };
+    datetime(process, universal).word()
 }
 
 /// `erlang:universaltime_to_localtime/1`.
@@ -603,13 +600,14 @@ pub(crate) extern "C" fn localtime_to_universaltime_2(
 pub(crate) extern "C" fn universaltime_to_localtime_1(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [calendar] = bif_args::<1>(reg);
-    call(c_p, i, |process| {
-        let value = parse_datetime(calendar)?;
-        datetime(process, universal_to_local(value)?)
-    })
+    let Some(local) = parse_datetime(calendar).and_then(universal_to_local) else {
+        return bif_badarg(c_p);
+    };
+    datetime(process, local).word()
 }
 
 /// `erlang:universaltime_to_posixtime/1`.
@@ -617,15 +615,14 @@ pub(crate) extern "C" fn universaltime_to_localtime_1(
 pub(crate) extern "C" fn universaltime_to_posixtime_1(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [calendar] = bif_args::<1>(reg);
-    call(c_p, i, |process| {
-        Ok(integer(
-            process,
-            i128::from(univ_to_seconds(parse_datetime(calendar)?)?),
-        ))
-    })
+    let Some(seconds) = parse_datetime(calendar).and_then(univ_to_seconds) else {
+        return bif_badarg(c_p);
+    };
+    integer(process, i128::from(seconds)).word()
 }
 
 /// `erlang:posixtime_to_universaltime/1`.
@@ -633,16 +630,17 @@ pub(crate) extern "C" fn universaltime_to_posixtime_1(
 pub(crate) extern "C" fn posixtime_to_universaltime_1(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let [seconds] = bif_args::<1>(reg);
-    call(c_p, i, |process| {
-        let value = seconds
-            .as_small()
-            .map(i128::from)
-            .or_else(|| arinsal_arith::big::to_i128(seconds))
-            .and_then(|v| i64::try_from(v).ok())
-            .ok_or_else(badarg)?;
-        datetime(process, seconds_to_univ(value))
-    })
+    let Some(value) = seconds
+        .as_small()
+        .map(i128::from)
+        .or_else(|| arinsal_arith::big::to_i128(seconds))
+        .and_then(|v| i64::try_from(v).ok())
+    else {
+        return bif_badarg(c_p);
+    };
+    datetime(process, seconds_to_univ(value)).word()
 }

@@ -47,26 +47,17 @@ pub(crate) fn vbump_reds(process: &mut crate::Process, reds: i32) {
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:911-1010 (`beam_jit_bs_construct_fail_info`), OTP-29.1.1.
 pub(crate) fn set_native_error_info(
     process: &mut crate::Process,
-    reason: &str,
-    info: Option<Box<arinsal_etf::OwnedTerm>>,
+    freason: u64,
+    info: arinsal_etf::OwnedTerm,
 ) {
-    process.heap.abi.exc.freason = match reason {
-        "badarg" => arinsal_beamasm::exc::EXC_BADARG,
-        "system_limit" => arinsal_beamasm::exc::EXC_SYSTEM_LIMIT,
-        _ => arinsal_beamasm::exc::EXC_ERROR,
-    };
-    let Some(info) = info else {
-        process.heap.abi.exc.fvalue = crate::native_hooks::raw(crate::atom_cache::put(reason));
-        return;
-    };
     let Ok(info) = arinsal_term::from_owned(
         &info,
         &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
     ) else {
-        crate::native_hooks::set_error(process, "system_limit");
+        process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_SYSTEM_LIMIT;
         return;
     };
-    process.heap.abi.exc.freason |= arinsal_beamasm::exc::EXF_HAS_EXT_INFO;
+    process.heap.abi.exc.freason = freason | arinsal_beamasm::exc::EXF_HAS_EXT_INFO;
     process.heap.abi.exc.fvalue = crate::native_hooks::raw(info);
 }
 

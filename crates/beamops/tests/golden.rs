@@ -8,7 +8,10 @@
 use arinsal_term_test_symbols as _;
 
 use arinsal_beam::parse;
-use arinsal_beamops::{transform_module_typed, transform_module_with_line_breakpoints};
+use arinsal_beamops::{
+    BeamOpArg, TAG_A, TAG_F, TAG_I, TAG_L, TAG_N, TAG_O, TAG_P, TAG_Q, TAG_U, TAG_V, TAG_X, TAG_Y,
+    transform_module,
+};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -18,10 +21,43 @@ fn fnv(hash: &mut u64, text: &str) {
     }
 }
 
+fn format_operand(arg: BeamOpArg, keep_type: bool) -> String {
+    match arg.ty {
+        TAG_U => format!("Unsigned({})", arg.val),
+        TAG_I => format!("SmallInt({})", arg.val as i64),
+        TAG_A => format!("Atom({:?})", arinsal_beamops::atom_name(arg.val as u32)),
+        TAG_X => {
+            let index = arg.reg_index();
+            let type_index = arg.reg_type();
+            if keep_type && type_index != 0 {
+                format!("TypedX {{ index: {index}, type_index: {type_index} }}")
+            } else {
+                format!("X({index})")
+            }
+        }
+        TAG_Y => {
+            let index = arg.reg_index();
+            let type_index = arg.reg_type();
+            if keep_type && type_index != 0 {
+                format!("TypedY {{ index: {index}, type_index: {type_index} }}")
+            } else {
+                format!("Y({index})")
+            }
+        }
+        TAG_F => format!("Label({})", arg.val as u32),
+        TAG_P => "Label(0)".to_owned(),
+        TAG_N => "Nil".to_owned(),
+        TAG_L => format!("FloatRegister({})", arg.val as u32),
+        TAG_Q => format!("Literal({})", arg.val as i64),
+        TAG_V => format!("ArityVal({})", arg.val),
+        TAG_O => "SmallInt(0)".to_owned(),
+        other => format!("Tag({other}, {})", arg.val),
+    }
+}
+
 /// The text of an operation that does not depend on the order in which this process created its
 /// atoms: atoms by name, and the key hashes (functions of the atom indexes) left out.
-fn stable_text(op: &arinsal_beamops::SpecificOp) -> String {
-    use arinsal_beamops::SpecificOperand;
+fn stable_text(op: &arinsal_beamops::SpecificOp, keep_type: bool) -> String {
     let hash_at = |index: usize| match op.name() {
         "i_get_hash" => index == 1,
         "i_get_map_element_hash" => index == 3,
@@ -29,13 +65,12 @@ fn stable_text(op: &arinsal_beamops::SpecificOp) -> String {
         _ => false,
     };
     let mut text = format!("{}(", op.name());
-    for (index, operand) in op.operands().iter().enumerate() {
-        match operand {
-            SpecificOperand::Atom(atom) => {
-                text.push_str(&format!("Atom({:?}), ", arinsal_beamops::atom_name(*atom)));
-            }
-            _ if hash_at(index) => text.push_str("Hash, "),
-            other => text.push_str(&format!("{other:?}, ")),
+    for (index, &operand) in op.operands().iter().enumerate() {
+        if operand.ty != TAG_A && hash_at(index) {
+            text.push_str("Hash, ");
+        } else {
+            text.push_str(&format_operand(operand, keep_type));
+            text.push_str(", ");
         }
     }
     text.push(')');
@@ -44,20 +79,18 @@ fn stable_text(op: &arinsal_beamops::SpecificOp) -> String {
 
 fn hash_module(bytes: &[u8]) -> Option<(u64, u64)> {
     let beam = parse(bytes).ok()?;
-    let digest = |functions: Vec<Vec<arinsal_beamops::SpecificOp>>| {
+    let functions = transform_module(&beam).ok()?;
+    let digest = |keep_type: bool| {
         let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-        for function in functions {
+        for function in &functions {
             fnv(&mut hash, "|function|");
             for op in function {
-                fnv(&mut hash, &stable_text(&op));
+                fnv(&mut hash, &stable_text(op, keep_type));
             }
         }
         hash
     };
-    Some((
-        digest(transform_module_typed(&beam, false).ok()?),
-        digest(transform_module_with_line_breakpoints(&beam, false).ok()?),
-    ))
+    Some((digest(true), digest(false)))
 }
 
 fn erl_output(expression: &str) -> Option<String> {

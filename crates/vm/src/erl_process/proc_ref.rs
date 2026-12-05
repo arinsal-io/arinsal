@@ -41,7 +41,7 @@ impl ProcRef {
     // when erts_ptab_new_element fails), OTP-29.1.1.
     pub(crate) fn free_unpublished(self) {
         let mut this = ManuallyDrop::new(self);
-        raw::erts_free_proc(&mut this);
+        raw::free_unpublished(&mut this);
     }
 
     fn dec_refc(&self) -> bool {

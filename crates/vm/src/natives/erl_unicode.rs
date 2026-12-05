@@ -10,9 +10,8 @@ mod raw;
 
 use crate::Process;
 use crate::natives::bif::bif_badarg;
-use crate::natives::bif::bif_ret;
+use crate::natives::bif::bif_trap_export;
 use crate::natives::bif::erts_bif_prep_trap;
-use crate::natives::erl_bif_lists::bif_trap;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::erl_bits::with_aligned_bytes;
@@ -1077,8 +1076,8 @@ fn make_integer(process: &mut Process, value: usize) -> Term {
 // Port of erts/emulator/beam/erl_unicode.c (finalize_list_to_list), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)]
 fn finalize_list_to_list(
-    c_p: *mut ProcessHeader,
-    i: u64,
+    _c_p: *mut ProcessHeader,
+    _i: u64,
     process: &mut Process,
     bytes: Vec<u8>,
     rest: Term,
@@ -1111,11 +1110,11 @@ fn finalize_list_to_list(
             };
             process.heap.abi.fcalls = 0;
             let mref = make_magic_bin_for_restart(process, rc);
-            let trap = bif_trap(
+            return bif_trap_export(
+                process,
                 characters_to_list_trap_2_export(),
-                vec![mref, rest, converted],
+                &[mref, rest, converted],
             );
-            return bif_ret(c_p, i, Err(trap));
         }
         converted
     };
@@ -1205,11 +1204,11 @@ fn build_list_return(
             state: ERTS_UTF8_OK,
         };
         let mref = make_magic_bin_for_restart(process, rc);
-        let trap = bif_trap(
+        return bif_trap_export(
+            process,
             characters_to_list_trap_1_export(),
-            vec![mref, rest_term, latin1],
+            &[mref, rest_term, latin1],
         );
-        return bif_ret(c_p, i, Err(trap));
     }
     finalize_list_to_list(
         c_p,
@@ -1240,8 +1239,7 @@ pub(crate) extern "C" fn unicode_characters_to_list_2(
     } else if arg2 == Term::atom(atoms::UNICODE) || arg2 == Term::atom(atoms::UTF8) {
         false
     } else {
-        let trap = bif_trap(characters_to_list_int_export(), vec![arg1, arg2]);
-        return bif_ret(c_p, i, Err(trap));
+        return bif_trap_export(process, characters_to_list_int_export(), &[arg1, arg2]);
     };
     if is_bitstring(arg1) && !latin1 {
         // Optimized behaviour for this case: `utf8_to_list`.
@@ -1290,8 +1288,8 @@ pub(crate) extern "C" fn unicode_characters_to_list_2(
 // Port of erts/emulator/beam/erl_unicode.c (do_bif_utf8_to_list), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)]
 fn do_bif_utf8_to_list(
-    c_p: *mut ProcessHeader,
-    i: u64,
+    _c_p: *mut ProcessHeader,
+    _i: u64,
     process: &mut Process,
     orig_bin: Term,
     num_processed_bytes: usize,
@@ -1317,11 +1315,11 @@ fn do_bif_utf8_to_list(
             let epos = make_integer(process, num_bytes_to_process);
             let enumchar = make_integer(process, num_resulting_chars);
             process.heap.abi.fcalls = 0;
-            let trap = bif_trap(
+            return bif_trap_export(
+                process,
                 characters_to_list_trap_3_export(),
-                vec![orig_bin, epos, enumchar],
+                &[orig_bin, epos, enumchar],
             );
-            return bif_ret(c_p, i, Err(trap));
         }
     }
     // Everything is analyzed: build.
@@ -1352,8 +1350,7 @@ fn do_bif_utf8_to_list(
                 ])
                 .expect("HAlloc");
             process.heap.abi.fcalls = 0;
-            let trap = bif_trap(characters_to_list_trap_4_export(), vec![trap_tuple]);
-            return bif_ret(c_p, i, Err(trap));
+            return bif_trap_export(process, characters_to_list_trap_4_export(), &[trap_tuple]);
         }
         list
     };

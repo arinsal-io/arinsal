@@ -148,6 +148,17 @@ impl RwMtx {
         self.readers.is_some()
     }
 
+    /// Bytes of the separately allocated reader array: one cache line for each reader group and
+    /// one more, as `ethr_rwmutex_size` of a frequent-read lock; a normal lock has none.
+    // Port of erts/lib_src/common/ethr_mutex.c (ethr_rwmutex_size), OTP-29.1.1.
+    pub(in crate::db) fn erts_rwmtx_size(&self) -> usize {
+        if self.readers.is_some() {
+            size_of::<ReaderSlot>() * (arinsal_term::reader_group_slots() + 1)
+        } else {
+            0
+        }
+    }
+
     /// `ethr_rwmutex_init` with the default spin counts (`mtxb_init`).
     pub fn new() -> Self {
         Self::with_readers(None)

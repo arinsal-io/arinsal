@@ -1,12 +1,15 @@
 //! Port of erts/emulator/beam/erl_debugger.c, OTP-29.1.1.
 
 use crate::Pid;
+use crate::Process;
 use crate::code_ix::{ErtsCodeBarrier, erts_active_code_ix};
 use crate::module::ModuleInstance;
+use crate::natives::bif::{
+    bif_error, erts_bif_prep_error, erts_bif_prep_yield_return, erts_bif_yield_ret,
+};
 use crate::process::Runtime;
-use crate::{Process, VmError};
 use arinsal_etf::OwnedTerm as O;
-use arinsal_term::{Term, TermKind, from_owned, global_atoms, size_object, to_owned};
+use arinsal_term::{Term, TermKind, exc, from_owned, global_atoms, size_object, to_owned};
 use std::collections::BTreeMap;
 
 use arinsal_beamasm::ProcessHeader;
@@ -17,24 +20,22 @@ mod raw;
 pub(crate) use raw::erts_init_debugger;
 
 fn undef_without_debugger(c_p: *mut ProcessHeader) -> Option<u64> {
-    (!crate::trace_bp::debugger_supported())
-        .then(|| crate::natives::bif::bif_error(c_p, arinsal_term::exc::EXC_UNDEF))
+    (!crate::trace_bp::debugger_supported()).then(|| bif_error(c_p, exc::EXC_UNDEF))
 }
 
 /// `erl_debugger:supported/0` reads the debugger build capability.
 // Port of erts/emulator/beam/erl_debugger.c:63-67, OTP-29.1.1.
 pub(crate) extern "C" fn erl_debugger_supported_0(
-    c_p: *mut ProcessHeader,
+    _c_p: *mut ProcessHeader,
     _reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
-    let _process = crate::proc_create::raw::process_from_header(c_p);
-    let result = Ok(Term::atom(if crate::trace_bp::debugger_supported() {
+    Term::atom(if crate::trace_bp::debugger_supported() {
         arinsal_term::atoms::TRUE
     } else {
         arinsal_term::atoms::FALSE
-    }));
-    crate::natives::bif::bif_ret(c_p, i, result)
+    })
+    .word()
 }
 
 /// `erl_debugger:instrumentations/0` returns the supported instrumentation flags.
@@ -42,14 +43,13 @@ pub(crate) extern "C" fn erl_debugger_supported_0(
 pub(crate) extern "C" fn erl_debugger_instrumentations_0(
     c_p: *mut ProcessHeader,
     _reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     if let Some(result) = undef_without_debugger(c_p) {
         return result;
     }
     let process = crate::proc_create::raw::process_from_header(c_p);
-    let result = instrumentation_map(process);
-    crate::natives::bif::bif_ret(c_p, i, result)
+    instrumentation_map(process).word()
 }
 
 /// `erl_debugger:toggle_instrumentations/1` validates and publishes debugger flags.
@@ -57,15 +57,14 @@ pub(crate) extern "C" fn erl_debugger_instrumentations_0(
 pub(crate) extern "C" fn erl_debugger_toggle_instrumentations_1(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     if let Some(result) = undef_without_debugger(c_p) {
         return result;
     }
     let [toggles] = crate::bif_table::bif_args::<1>(reg);
     let process = crate::proc_create::raw::process_from_header(c_p);
-    let result = toggle_instrumentations(process, toggles);
-    crate::natives::bif::bif_ret(c_p, i, result)
+    toggle_instrumentations(process, toggles).word()
 }
 
 /// `erl_debugger:register/1` records the debugger process for this node.
@@ -73,15 +72,14 @@ pub(crate) extern "C" fn erl_debugger_toggle_instrumentations_1(
 pub(crate) extern "C" fn erl_debugger_register_1(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     if let Some(result) = undef_without_debugger(c_p) {
         return result;
     }
     let [pid] = crate::bif_table::bif_args::<1>(reg);
     let process = crate::proc_create::raw::process_from_header(c_p);
-    let result = register(process, pid);
-    crate::natives::bif::bif_ret(c_p, i, result)
+    register(process, pid).word()
 }
 
 /// `erl_debugger:unregister/2` clears a matching debugger registration.
@@ -89,15 +87,14 @@ pub(crate) extern "C" fn erl_debugger_register_1(
 pub(crate) extern "C" fn erl_debugger_unregister_2(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     if let Some(result) = undef_without_debugger(c_p) {
         return result;
     }
     let [pid, session] = crate::bif_table::bif_args::<2>(reg);
-    let _process = crate::proc_create::raw::process_from_header(c_p);
-    let result = unregister(pid, session);
-    crate::natives::bif::bif_ret(c_p, i, result)
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    unregister(process, pid, session).word()
 }
 
 /// `erl_debugger:whereis/0` returns the registered debugger process.
@@ -105,14 +102,13 @@ pub(crate) extern "C" fn erl_debugger_unregister_2(
 pub(crate) extern "C" fn erl_debugger_whereis_0(
     c_p: *mut ProcessHeader,
     _reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     if let Some(result) = undef_without_debugger(c_p) {
         return result;
     }
     let process = crate::proc_create::raw::process_from_header(c_p);
-    let result = whereis(process);
-    crate::natives::bif::bif_ret(c_p, i, result)
+    whereis(process).word()
 }
 
 /// `erl_debugger:breakpoint/3` changes one source line's breakpoint state.
@@ -120,14 +116,14 @@ pub(crate) extern "C" fn erl_debugger_whereis_0(
 pub(crate) extern "C" fn erl_debugger_breakpoint_3(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     if let Some(result) = undef_without_debugger(c_p) {
         return result;
     }
-    crate::natives::bif::bif_process::<3>(c_p, reg, i, |process, args| {
-        breakpoint(process, args[0], args[1], args[2])
-    })
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    let [module, line, enable] = crate::bif_table::bif_args::<3>(reg);
+    breakpoint(process, module, line, enable).word()
 }
 
 /// `erl_debugger:breakpoints/1` reports all source breakpoints in a module.
@@ -135,15 +131,14 @@ pub(crate) extern "C" fn erl_debugger_breakpoint_3(
 pub(crate) extern "C" fn erl_debugger_breakpoints_1(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     if let Some(result) = undef_without_debugger(c_p) {
         return result;
     }
     let [module] = crate::bif_table::bif_args::<1>(reg);
     let process = crate::proc_create::raw::process_from_header(c_p);
-    let result = breakpoints(process, module, None);
-    crate::natives::bif::bif_ret(c_p, i, result)
+    breakpoints(process, module, None).word()
 }
 
 /// `erl_debugger:breakpoints/3` reports source breakpoints in one function.
@@ -151,15 +146,14 @@ pub(crate) extern "C" fn erl_debugger_breakpoints_1(
 pub(crate) extern "C" fn erl_debugger_breakpoints_3(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     if let Some(result) = undef_without_debugger(c_p) {
         return result;
     }
     let [module, function, arity] = crate::bif_table::bif_args::<3>(reg);
     let process = crate::proc_create::raw::process_from_header(c_p);
-    let result = breakpoints(process, module, Some((function, arity)));
-    crate::natives::bif::bif_ret(c_p, i, result)
+    breakpoints(process, module, Some((function, arity))).word()
 }
 
 /// `erl_debugger:stack_frames/2` inspects a suspended process stack.
@@ -167,15 +161,14 @@ pub(crate) extern "C" fn erl_debugger_breakpoints_3(
 pub(crate) extern "C" fn erl_debugger_stack_frames_2(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     if let Some(result) = undef_without_debugger(c_p) {
         return result;
     }
     let [pid, max_size] = crate::bif_table::bif_args::<2>(reg);
     let process = crate::proc_create::raw::process_from_header(c_p);
-    let result = stack_frames(process, pid, max_size);
-    crate::natives::bif::bif_ret(c_p, i, result)
+    stack_frames(process, pid, max_size).word()
 }
 
 /// `erl_debugger:peek_stack_frame_slot/4` reads one slot from a suspended frame.
@@ -183,15 +176,14 @@ pub(crate) extern "C" fn erl_debugger_stack_frames_2(
 pub(crate) extern "C" fn erl_debugger_peek_stack_frame_slot_4(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     if let Some(result) = undef_without_debugger(c_p) {
         return result;
     }
-    let args = crate::bif_table::bif_args::<4>(reg);
+    let [pid, frame, slot, max_size] = crate::bif_table::bif_args::<4>(reg);
     let process = crate::proc_create::raw::process_from_header(c_p);
-    let result = peek_stack_frame_slot(process, args[0], args[1], args[2], args[3]);
-    crate::natives::bif::bif_ret(c_p, i, result)
+    peek_stack_frame_slot(process, pid, frame, slot, max_size).word()
 }
 
 /// `erl_debugger:xregs_count/1` reports the live X register count of a suspended process.
@@ -199,15 +191,14 @@ pub(crate) extern "C" fn erl_debugger_peek_stack_frame_slot_4(
 pub(crate) extern "C" fn erl_debugger_xregs_count_1(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     if let Some(result) = undef_without_debugger(c_p) {
         return result;
     }
     let [pid] = crate::bif_table::bif_args::<1>(reg);
     let process = crate::proc_create::raw::process_from_header(c_p);
-    let result = xregs_count(process, pid);
-    crate::natives::bif::bif_ret(c_p, i, result)
+    xregs_count(process, pid).word()
 }
 
 /// `erl_debugger:peek_xreg/3` reads one X register from a suspended process.
@@ -215,15 +206,14 @@ pub(crate) extern "C" fn erl_debugger_xregs_count_1(
 pub(crate) extern "C" fn erl_debugger_peek_xreg_3(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     if let Some(result) = undef_without_debugger(c_p) {
         return result;
     }
     let [pid, register, max_size] = crate::bif_table::bif_args::<3>(reg);
     let process = crate::proc_create::raw::process_from_header(c_p);
-    let result = peek_xreg(process, pid, register, max_size);
-    crate::natives::bif::bif_ret(c_p, i, result)
+    peek_xreg(process, pid, register, max_size).word()
 }
 
 /// `erts_internal:notify_breakpoint_hit/3` sends an event to the registered debugger.
@@ -231,14 +221,14 @@ pub(crate) extern "C" fn erl_debugger_peek_xreg_3(
 pub(crate) extern "C" fn erts_internal_notify_breakpoint_hit_3(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
     if let Some(result) = undef_without_debugger(c_p) {
         return result;
     }
-    crate::natives::bif::bif_process::<3>(c_p, reg, i, |process, args| {
-        notify_breakpoint_hit(process, args[0], args[1], args[2])
-    })
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    let [mfa, line, resume] = crate::bif_table::bif_args::<3>(reg);
+    notify_breakpoint_hit(process, mfa, line, resume).word()
 }
 
 /// `erts_debug:breakpoint/2` updates debug breakpoints over all loaded functions.
@@ -246,19 +236,11 @@ pub(crate) extern "C" fn erts_internal_notify_breakpoint_hit_3(
 pub(crate) extern "C" fn erts_debug_breakpoint_2(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
 ) -> u64 {
-    crate::natives::bif::bif_process::<2>(c_p, reg, i, |process, args| {
-        debug_breakpoint(process, args[0], args[1])
-    })
-}
-
-fn badarg() -> VmError {
-    VmError::Freason(arinsal_term::exc::EXC_BADARG)
-}
-
-fn undef() -> VmError {
-    VmError::Freason(arinsal_term::exc::EXC_UNDEF)
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    let [pattern, enable] = crate::bif_table::bif_args::<2>(reg);
+    debug_breakpoint(process, pattern, enable).word()
 }
 
 fn integer(value: usize) -> O {
@@ -269,12 +251,12 @@ fn integer(value: usize) -> O {
     }
 }
 
-fn from_owned_term(process: &mut Process, value: &O) -> Result<Term, VmError> {
+fn from_owned_term(process: &mut Process, value: &O) -> Term {
     from_owned(
         value,
         &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
     )
-    .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
+    .unwrap_or_else(|_| erts_bif_prep_error(process, exc::EXC_SYSTEM_LIMIT))
 }
 
 fn bool_term(value: bool) -> O {
@@ -282,7 +264,7 @@ fn bool_term(value: bool) -> O {
 }
 
 // Port of erts/emulator/beam/erl_debugger.c:87-99, OTP-29.1.1.
-fn instrumentation_map(process: &mut Process) -> Result<Term, VmError> {
+fn instrumentation_map(process: &mut Process) -> Term {
     let value = O::Map(vec![(
         O::Atom("line_breakpoint".into()),
         bool_term(crate::trace_bp::line_breakpoints_instrumented()),
@@ -291,29 +273,33 @@ fn instrumentation_map(process: &mut Process) -> Result<Term, VmError> {
 }
 
 // Port of erts/emulator/beam/erl_debugger.c:70-112, OTP-29.1.1.
-fn toggle_instrumentations(_process: &mut Process, toggles: Term) -> Result<Term, VmError> {
+fn toggle_instrumentations(process: &mut Process, toggles: Term) -> Term {
     let _held = raw::debugger_rwlock();
     let mut line_breakpoints = crate::trace_bp::line_breakpoints_instrumented();
-    let owned = to_owned(toggles).map_err(|_| badarg())?;
+    let Ok(owned) = to_owned(toggles) else {
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
+    };
     let O::Map(entries) = &owned else {
-        return Err(badarg());
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
     };
     for (key, value) in entries {
         let (O::Atom(key), O::Atom(value)) = (key, value) else {
-            return Err(badarg());
+            return erts_bif_prep_error(process, exc::EXC_BADARG);
         };
         if key != "line_breakpoint" || (value != "true" && value != "false") {
-            return Err(badarg());
+            return erts_bif_prep_error(process, exc::EXC_BADARG);
         }
         line_breakpoints = value == "true";
     }
     crate::trace_bp::set_line_breakpoint_instrumentation(line_breakpoints);
-    Ok(Term::atom(arinsal_term::atoms::OK))
+    Term::atom(arinsal_term::atoms::OK)
 }
 
 // Port of erts/emulator/beam/erl_debugger.c:126-160, OTP-29.1.1.
-fn register(process: &mut Process, term: Term) -> Result<Term, VmError> {
-    let pid = Pid::from_term(term).ok_or_else(badarg)?;
+fn register(process: &mut Process, term: Term) -> Term {
+    let Some(pid) = Pid::from_term(term) else {
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
+    };
     let held = raw::debugger_rwlock();
     let result = if raw::debugger_pid().is_some_and(|old_pid| {
         process
@@ -334,30 +320,32 @@ fn register(process: &mut Process, term: Term) -> Result<Term, VmError> {
 }
 
 // Port of erts/emulator/beam/erl_debugger.c:163-188, OTP-29.1.1.
-fn unregister(term: Term, session: Term) -> Result<Term, VmError> {
-    let pid = Pid::from_term(term).ok_or_else(badarg)?;
-    let session = session.as_small().ok_or_else(badarg)? as u64;
+fn unregister(process: &mut Process, term: Term, session: Term) -> Term {
+    let (Some(pid), Some(session)) = (Pid::from_term(term), session.as_small()) else {
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
+    };
+    let session = session as u64;
     let held = raw::debugger_rwlock();
     if raw::debugger_pid() == Some(pid) {
         if u64::from(raw::debugger_ref()) != session {
-            return Err(badarg());
+            return erts_bif_prep_error(process, exc::EXC_BADARG);
         }
         raw::set_debugger_pid(&held, None);
     }
-    Ok(Term::atom(arinsal_term::atoms::OK))
+    Term::atom(arinsal_term::atoms::OK)
 }
 
 // Port of erts/emulator/beam/erl_debugger.c:191-204, OTP-29.1.1.
-fn whereis(process: &Process) -> Result<Term, VmError> {
+fn whereis(process: &Process) -> Term {
     if let Some(pid) = raw::debugger_pid()
         && process
             .runtime()
             .scheduler()
             .is_ok_and(|scheduler| scheduler.erts_proc_lookup(pid))
     {
-        return Ok(Term::from(pid));
+        return Term::from(pid);
     }
-    Ok(Term::atom(arinsal_term::atoms::UNDEFINED))
+    Term::atom(arinsal_term::atoms::UNDEFINED)
 }
 
 /// Port of erts/emulator/beam/erl_debugger.c:256-274 (`finish_line_bp`).
@@ -409,8 +397,8 @@ fn schedule_barrier(runtime: &'static Runtime, barrier: &ErtsCodeBarrier, finish
     }
 }
 
-fn yield_return(process: &mut Process, result: Term) -> Result<Term, VmError> {
-    Err(crate::natives::code::erts_bif_yield_return(process, result))
+fn yield_return(process: &mut Process, result: Term) -> Term {
+    erts_bif_prep_yield_return(process, result)
 }
 
 /// Port of erts/emulator/beam/erl_debugger.c:276-315 (`line_breakpoint_finisher`).
@@ -483,33 +471,32 @@ fn debug_bp_finisher(_ignored: *mut ()) {
 }
 
 // Port of erts/emulator/beam/erl_debugger.c:318-403, OTP-29.1.1.
-fn breakpoint(
-    process: &mut Process,
-    module: Term,
-    line: Term,
-    enable: Term,
-) -> Result<Term, VmError> {
+fn breakpoint(process: &mut Process, module: Term, line: Term, enable: Term) -> Term {
     let trap_args = [module, line, enable];
-    let module = atom_text(module).ok_or_else(badarg)?;
-    let line_term = line.as_small().ok_or_else(badarg)?;
+    let Some(module) = atom_text(module) else {
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
+    };
+    let Some(line_term) = line.as_small() else {
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
+    };
     let line = line_term as i32;
     if line <= 0 {
-        return Err(badarg());
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
     }
     let line = line as u32;
     if enable != Term::atom(arinsal_term::atoms::TRUE)
         && enable != Term::atom(arinsal_term::atoms::FALSE)
     {
-        return Err(badarg());
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
     }
     let enable = enable == Term::atom(arinsal_term::atoms::TRUE);
     let runtime = process.runtime;
     if !crate::code_ix::try_seize_code_mod_permission(process) {
-        return Err(crate::natives::bif::erts_bif_yield(
+        return erts_bif_yield_ret(
             process,
             crate::bif_table::BIF_ERL_DEBUGGER_BREAKPOINT_3,
             &trap_args,
-        ));
+        );
     }
     let release_on_error = crate::code_ix::release_code_mod_permission;
     let Some(instance) = crate::module::erts_get_module(&module, erts_active_code_ix())
@@ -575,20 +562,17 @@ fn breakpoint(
 }
 
 // Port of erts/emulator/beam/erl_debugger.c:447-555, OTP-29.1.1.
-fn breakpoints(
-    process: &mut Process,
-    module_term: Term,
-    function: Option<(Term, Term)>,
-) -> Result<Term, VmError> {
-    let module_name = atom_text(module_term).ok_or_else(badarg)?;
-    let function = function
-        .map(|(function, arity)| {
-            Ok((
-                atom_text(function).ok_or_else(badarg)?,
-                arity.as_small().ok_or_else(badarg)?,
-            ))
-        })
-        .transpose()?;
+fn breakpoints(process: &mut Process, module_term: Term, function: Option<(Term, Term)>) -> Term {
+    let Some(module_name) = atom_text(module_term) else {
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
+    };
+    let function = match function {
+        Some((function, arity)) => match (atom_text(function), arity.as_small()) {
+            (Some(function), Some(arity)) => Some((function, arity)),
+            _ => return erts_bif_prep_error(process, exc::EXC_BADARG),
+        },
+        None => None,
+    };
     let Some(instance) = crate::module::erts_get_module(&module_name, erts_active_code_ix())
         .and_then(crate::module::Module::curr)
     else {
@@ -681,18 +665,20 @@ fn line_map(header: &crate::load::CodeHeader, start: usize) -> O {
     O::Map(lines)
 }
 
-fn result_error(process: &mut Process, reason: O) -> Result<Term, VmError> {
+fn result_error(process: &mut Process, reason: O) -> Term {
     from_owned_term(process, &O::Tuple(vec![O::Atom("error".into()), reason]))
 }
 
 // Port of erts/emulator/beam/erl_debugger.c:625-714, OTP-29.1.1.
-fn stack_frames(process: &mut Process, pid_term: Term, max_size: Term) -> Result<Term, VmError> {
-    let pid = inspect_pid(process, pid_term)?;
-    let max_size = nonnegative(max_size)?;
+fn stack_frames(process: &mut Process, pid_term: Term, max_size: Term) -> Term {
+    let (Some(pid), Some(max_size)) = (inspect_pid(process, pid_term), nonnegative(max_size))
+    else {
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
+    };
     let runtime = process.runtime;
     let Some(frames) = runtime.inspect_suspended(pid, |target| inspect_frames(target, max_size))
     else {
-        return Ok(Term::atom(arinsal_term::atoms::RUNNING));
+        return Term::atom(arinsal_term::atoms::RUNNING);
     };
     from_owned_term(
         process,
@@ -710,11 +696,15 @@ fn peek_stack_frame_slot(
     frame_term: Term,
     slot_term: Term,
     max_size_term: Term,
-) -> Result<Term, VmError> {
-    let pid = inspect_pid(process, pid_term)?;
-    let frame = nonnegative(frame_term)?;
-    let slot = nonnegative(slot_term)?;
-    let max_size = nonnegative(max_size_term)?;
+) -> Term {
+    let (Some(pid), Some(frame), Some(slot), Some(max_size)) = (
+        inspect_pid(process, pid_term),
+        nonnegative(frame_term),
+        nonnegative(slot_term),
+        nonnegative(max_size_term),
+    ) else {
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
+    };
     let runtime = process.runtime;
     let Some(value) = runtime.inspect_suspended(pid, |target| {
         inspect_frames(target, max_size)
@@ -722,22 +712,24 @@ fn peek_stack_frame_slot(
             .find(|frame_info| frame_number(frame_info) == Some(frame))
             .and_then(|frame| frame_slots(frame).get(slot).cloned())
     }) else {
-        return Ok(Term::atom(arinsal_term::atoms::RUNNING));
+        return Term::atom(arinsal_term::atoms::RUNNING);
     };
     match value {
         Some(value) => from_owned_term(process, &value),
-        None => Ok(Term::atom(arinsal_term::atoms::UNDEFINED)),
+        None => Term::atom(arinsal_term::atoms::UNDEFINED),
     }
 }
 
 // Port of erts/emulator/beam/erl_debugger.c:807-831, OTP-29.1.1.
-fn xregs_count(process: &Process, pid_term: Term) -> Result<Term, VmError> {
-    let pid = inspect_pid(process, pid_term)?;
+fn xregs_count(process: &mut Process, pid_term: Term) -> Term {
+    let Some(pid) = inspect_pid(process, pid_term) else {
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
+    };
     let runtime = process.runtime;
     let Some(count) = runtime.inspect_suspended(pid, crate::process::switched_out_live) else {
-        return Ok(Term::atom(arinsal_term::atoms::RUNNING));
+        return Term::atom(arinsal_term::atoms::RUNNING);
     };
-    Term::small(count as i64).ok_or_else(badarg)
+    Term::small(count as i64).unwrap_or_else(|| erts_bif_prep_error(process, exc::EXC_BADARG))
 }
 
 // Port of erts/emulator/beam/erl_debugger.c:833-900, OTP-29.1.1.
@@ -746,36 +738,40 @@ fn peek_xreg(
     pid_term: Term,
     register_term: Term,
     max_size_term: Term,
-) -> Result<Term, VmError> {
-    let pid = inspect_pid(process, pid_term)?;
-    let register = nonnegative(register_term)?;
-    let max_size = nonnegative(max_size_term)?;
+) -> Term {
+    let (Some(pid), Some(register), Some(max_size)) = (
+        inspect_pid(process, pid_term),
+        nonnegative(register_term),
+        nonnegative(max_size_term),
+    ) else {
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
+    };
     let runtime = process.runtime;
     let Some(value) = runtime.inspect_suspended(pid, |target| {
         (register < crate::process::switched_out_live(target))
             .then(|| target.arg_reg()[register])
             .map(|term| limit_term(term, max_size))
     }) else {
-        return Ok(Term::atom(arinsal_term::atoms::RUNNING));
+        return Term::atom(arinsal_term::atoms::RUNNING);
     };
     match value {
         Some(value) => from_owned_term(process, &value),
-        None => Ok(Term::atom(arinsal_term::atoms::UNDEFINED)),
+        None => Term::atom(arinsal_term::atoms::UNDEFINED),
     }
 }
 
-fn inspect_pid(process: &Process, term: Term) -> Result<Pid, VmError> {
-    let pid = Pid::from_term(term).ok_or_else(badarg)?;
+fn inspect_pid(process: &Process, term: Term) -> Option<Pid> {
+    let pid = Pid::from_term(term)?;
     let self_pid = process.heap.abi.self_pid;
     if term.tagged_word() == self_pid {
-        return Err(badarg());
+        return None;
     }
-    Ok(pid)
+    Some(pid)
 }
 
-fn nonnegative(term: Term) -> Result<usize, VmError> {
-    let value = term.as_small().ok_or_else(badarg)? as i32;
-    usize::try_from(value).map_err(|_| badarg())
+fn nonnegative(term: Term) -> Option<usize> {
+    let value = term.as_small()? as i32;
+    usize::try_from(value).ok()
 }
 
 // Port of erts/emulator/beam/erl_debugger.c:754-855 (erl_debugger_stack_frames_2), OTP-29.1.1.
@@ -973,92 +969,103 @@ fn limit_term(term: Term, max_size: usize) -> O {
 }
 
 // Port of erts/emulator/beam/erl_debugger.c:418-444, OTP-29.1.1.
-fn notify_breakpoint_hit(
-    process: &mut Process,
-    mfa: Term,
-    line: Term,
-    resume: Term,
-) -> Result<Term, VmError> {
+fn notify_breakpoint_hit(process: &mut Process, mfa: Term, line: Term, resume: Term) -> Term {
     if !crate::trace_bp::debugger_supported() {
-        return Err(undef());
+        return erts_bif_prep_error(process, exc::EXC_UNDEF);
     }
-    let owned_mfa = to_owned(mfa).map_err(|_| badarg())?;
+    let Ok(owned_mfa) = to_owned(mfa) else {
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
+    };
     let O::Tuple(fields) = &owned_mfa else {
-        return Err(badarg());
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
     };
     let [O::Atom(module), O::Atom(function), O::Int(arity)] = fields.as_slice() else {
-        return Err(badarg());
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
     };
     if !matches!(resume.classify(), TermKind::Fun)
         || crate::raw::beam_common_ffi::fun_ref(resume)
             .is_none_or(|_| resume.fun_arity() != Some(0))
         || line.as_small().is_none()
     {
-        return Err(badarg());
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
     }
     let caller = process
         .self_pid()
         .expect("a debugger BIF runs on a process");
     if raw::debugger_pid() == Some(caller) {
-        return Ok(Term::atom(arinsal_term::atoms::ABORT));
+        return Term::atom(arinsal_term::atoms::ABORT);
     }
-    let pid = caller.to_term().ok_or_else(badarg)?;
+    let Some(pid) = caller.to_term() else {
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
+    };
+    let (Ok(owned_pid), Ok(owned_resume)) = (to_owned(pid), to_owned(resume)) else {
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
+    };
     let event = O::Tuple(vec![
         O::Atom("breakpoint".into()),
-        to_owned(pid).map_err(|_| badarg())?,
+        owned_pid,
         O::Tuple(vec![
             O::Atom(module.clone()),
             O::Atom(function.clone()),
             O::Int(*arity),
         ]),
         O::Int(line.as_small().unwrap()),
-        to_owned(resume).map_err(|_| badarg())?,
+        owned_resume,
     ]);
     // Port of erts/emulator/beam/erl_debugger.c (erts_send_debugger_event), OTP-29.1.1.
     let _held = raw::debugger_rlock();
     let Some(debugger) = raw::debugger_pid() else {
-        return Ok(Term::atom(arinsal_term::atoms::NOPROC));
+        return Term::atom(arinsal_term::atoms::NOPROC);
     };
-    let scheduler = process.runtime().scheduler()?;
+    let scheduler = process
+        .runtime()
+        .scheduler()
+        .expect("debugger runs on a scheduler");
     if !scheduler.erts_proc_lookup(debugger) {
-        return Ok(Term::atom(arinsal_term::atoms::NOPROC));
+        return Term::atom(arinsal_term::atoms::NOPROC);
     }
     let envelope = O::Tuple(vec![
         O::Atom("debugger_event".into()),
         O::Int(i64::from(raw::debugger_ref())),
         event,
     ]);
-    let message = from_owned_term(process, &envelope)?;
+    let message = from_owned_term(process, &envelope);
+    if message.is_non_value() {
+        return message;
+    }
     // erts_send_debugger_event queues from the debugger with an undefined token.
-    let message = crate::process::Message::copy_from(message)?;
-    scheduler
-        .send(debugger, debugger, message)
-        .map_err(|error| VmError::Unsupported(format!("debugger event: {error}")))?;
-    Ok(Term::atom(arinsal_term::atoms::OK))
+    let message = crate::process::Message::copy_from(message).expect("debugger event copies");
+    let _ = scheduler.send(debugger, debugger, message);
+    Term::atom(arinsal_term::atoms::OK)
 }
 
 // Port of erts/emulator/beam/beam_debug.c:269-335, OTP-29.1.1.
-fn debug_breakpoint(process: &mut Process, pattern: Term, enable: Term) -> Result<Term, VmError> {
+fn debug_breakpoint(process: &mut Process, pattern: Term, enable: Term) -> Term {
     let trap_args = [pattern, enable];
     if enable != Term::atom(arinsal_term::atoms::TRUE)
         && enable != Term::atom(arinsal_term::atoms::FALSE)
     {
-        return Err(badarg());
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
     }
-    let (mfa, specified) = crate::trace_bp::get_bp_mfa(pattern).ok_or_else(badarg)?;
+    let Some((mfa, specified)) = crate::trace_bp::get_bp_mfa(pattern) else {
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
+    };
     let runtime = process.runtime;
     if !crate::code_ix::try_seize_code_mod_permission(process) {
-        return Err(crate::natives::bif::erts_bif_yield(
+        return erts_bif_yield_ret(
             process,
             crate::bif_table::BIF_ERTS_DEBUG_BREAKPOINT_2,
             &trap_args,
-        ));
+        );
     }
     let functions = crate::trace_bp::erts_bp_match_functions(&mfa, specified, true);
     let matches = functions.len();
     let enabled = enable == Term::atom(arinsal_term::atoms::TRUE);
     crate::trace_bp::stage_debug_breakpoints(&functions, enabled);
-    let result = Term::small(matches as i64).ok_or_else(badarg)?;
+    let Some(result) = Term::small(matches as i64) else {
+        crate::code_ix::release_code_mod_permission();
+        return erts_bif_prep_error(process, exc::EXC_BADARG);
+    };
     FINISH_DEBUG_BP.with_pending(|inner| {
         inner.process = Some(
             process

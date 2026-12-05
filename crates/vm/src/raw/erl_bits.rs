@@ -907,7 +907,7 @@ pub extern "C" fn beam_jit_bs_init_bits(
     let process = crate::proc_create::raw::process_from_header(c_p);
     let registers = crate::proc_create::raw::registers_at(reg);
     let (Ok(bits), Ok(alloc)) = (usize::try_from(num_bits), usize::try_from(alloc)) else {
-        crate::native_hooks::set_error(process, "system_limit");
+        process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_SYSTEM_LIMIT;
         return 0;
     };
     let heap_words = if bits <= 64 * 8 {
@@ -916,7 +916,7 @@ pub extern "C" fn beam_jit_bs_init_bits(
         8
     };
     let Some(roots) = registers.x_reg_array.get_mut(..live as usize) else {
-        crate::native_hooks::set_error(process, "system_limit");
+        process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_SYSTEM_LIMIT;
         return 0;
     };
     process.ensure_native_roots(heap_words.saturating_add(alloc), roots);
@@ -924,12 +924,12 @@ pub extern "C" fn beam_jit_bs_init_bits(
     let (term, address) = match TermBuilder::new(&mut heap).bitstring_with_address(bits) {
         Ok(result) => result,
         Err(_) => {
-            crate::native_hooks::set_error(process, "system_limit");
+            process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_SYSTEM_LIMIT;
             return 0;
         }
     };
     let Some(()) = with_state(ebs, |state| *state = [address as u64, 0]) else {
-        crate::native_hooks::set_error(process, "system_limit");
+        process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_SYSTEM_LIMIT;
         return 0;
     };
     crate::native_hooks::raw(term)
@@ -984,11 +984,11 @@ pub extern "C" fn beam_jit_bs_construct_fail_info(
         _ => Err(arinsal_term::TermError::BadArg),
     };
     let (Ok(value), Ok(info)) = (arinsal_term::to_owned(value), info) else {
-        crate::native_hooks::set_error(process, "badarg");
+        process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_BADARG;
         return;
     };
-    let reason = match packed & 3 {
-        1 => "system_limit",
+    let freason = match packed & 3 {
+        1 => arinsal_beamasm::exc::EXC_SYSTEM_LIMIT,
         2 => {
             let nonnegative = match &value {
                 arinsal_etf::OwnedTerm::Int(number) => *number >= 0,
@@ -996,12 +996,12 @@ pub extern "C" fn beam_jit_bs_construct_fail_info(
                 _ => false,
             };
             if nonnegative {
-                "system_limit"
+                arinsal_beamasm::exc::EXC_SYSTEM_LIMIT
             } else {
-                "badarg"
+                arinsal_beamasm::exc::EXC_BADARG
             }
         }
-        _ => "badarg",
+        _ => arinsal_beamasm::exc::EXC_BADARG,
     };
     let error_info = arinsal_etf::OwnedTerm::Map(vec![
         (
@@ -1022,5 +1022,5 @@ pub extern "C" fn beam_jit_bs_construct_fail_info(
             arinsal_etf::OwnedTerm::atom("erl_erts_errors"),
         ),
     ]);
-    crate::native_helpers::set_native_error_info(process, reason, Some(Box::new(error_info)));
+    crate::native_helpers::set_native_error_info(process, freason, error_info);
 }

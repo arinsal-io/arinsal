@@ -4,6 +4,7 @@
 // (erts_debug_get_internal_state_1, erts_debug_set_internal_state_2), and erl_trace.c
 // (system monitor event producers), OTP-29.1.1.
 
+use crate::Process;
 use crate::erl_trace::enqueue_sysmon;
 use crate::erl_trace::system_monitor::{
     ERTS_SYSTEM_MONITOR_BUSY_DIST_PORT_CNT, ERTS_SYSTEM_MONITOR_BUSY_PORT_CNT,
@@ -15,7 +16,6 @@ use crate::process::{Message, MessageQueue};
 use crate::receive::{FS_MON_MSGQ_LEN_HIGH, FS_MON_MSGQ_LEN_LOW};
 use crate::trace::{ErtsTraceSession, walk_sessions};
 use crate::{Pid, SchedulerType};
-use crate::{Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_etf::{BigInt, OwnedTerm};
 use arinsal_term::{
@@ -404,10 +404,10 @@ pub(crate) fn monitor_busy_dist_port(sender: Pid, spec: DistCid) {
     }
 }
 
-fn badarg() -> VmError {
+fn badarg() -> u64 {
     // Port of erts/emulator/beam/erl_bif_info.c (erts_debug_get_internal_state_1,
     // erts_debug_set_internal_state_2), OTP-29.1.1: BIF_ERROR(p, BADARG).
-    VmError::Freason(arinsal_term::exc::EXC_BADARG)
+    arinsal_term::exc::EXC_BADARG
 }
 
 fn arg_name(term: Term) -> Option<String> {
@@ -753,11 +753,18 @@ pub(crate) extern "C" fn same_2(_c_p: *mut ProcessHeader, reg: *mut u64, _i: u64
 }
 
 /// Port of erts/emulator/beam/erl_bif_info.c:5678-5728, OTP-29.1.1.
-pub(crate) fn gather_allocator_info(
+pub(crate) fn gather_allocator_info(process: &mut Process, arg: Term, carrier: bool) -> Term {
+    match gather_allocator_info_body(process, arg, carrier) {
+        Ok(value) => value,
+        Err(freason) => erts_bif_prep_error(process, freason),
+    }
+}
+
+fn gather_allocator_info_body(
     process: &mut Process,
     arg: Term,
     carrier: bool,
-) -> Result<Term, VmError> {
+) -> Result<Term, u64> {
     const ALLOCATORS: [&str; 10] = [
         "temp_alloc",
         "sl_alloc",
@@ -801,7 +808,7 @@ pub(crate) fn gather_allocator_info(
         &fields[5],
         &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
     )
-    .map_err(|_| VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))?;
+    .map_err(|_| arinsal_term::exc::EXC_SYSTEM_LIMIT)?;
     let message = if carrier {
         // OTP's default ETS allocator has no carrier records on this host.
         tuple(process, &[reference, Term::NIL])
@@ -809,12 +816,12 @@ pub(crate) fn gather_allocator_info(
         tuple(process, &[reference, Term::small(0).unwrap(), Term::NIL])
     };
     // erl_alloc_util.c (gather_cinfo_reply and gather_ahist_reply): queue from am_system.
-    let _ = process.runtime.scheduler()?.send(
+    let _ = process.runtime.scheduler().map_err(|_| EXC_UNDEF)?.send(
         Term::atom(arinsal_term::atoms::SYSTEM),
         process
             .self_pid()
             .expect("allocator info requester has a pid"),
-        Message::copy_from(message)?,
+        Message::copy_from(message).map_err(|_| EXC_UNDEF)?,
     );
     Ok(Term::small(1).unwrap())
 }
@@ -1520,7 +1527,18 @@ pub(crate) fn internal_state_get(
     process: &mut Process,
     esdp: &crate::process::ErtsSchedulerData,
     selector: Term,
-) -> Result<Term, VmError> {
+) -> Term {
+    match internal_state_get_body(process, esdp, selector) {
+        Ok(value) => value,
+        Err(freason) => erts_bif_prep_error(process, freason),
+    }
+}
+
+fn internal_state_get_body(
+    process: &mut Process,
+    esdp: &crate::process::ErtsSchedulerData,
+    selector: Term,
+) -> Result<Term, u64> {
     if !INTERNAL_STATE.load(Ordering::Relaxed) {
         return Ok(erts_bif_prep_error(process, EXC_UNDEF));
     }
@@ -1664,14 +1682,17 @@ pub(crate) fn internal_state_get(
                     .int_from_i128(i128::from(checks)),
             )
         }
-        Some("monitoring_nodes") => crate::node_tables::erts_processes_monitoring_nodes(process),
+        Some("monitoring_nodes") => {
+            Ok(crate::node_tables::erts_processes_monitoring_nodes(process))
+        }
         Some("node_and_dist_references") => Ok(node_and_dist_references(process)),
         Some("memory") => {
             // Port of erts/emulator/beam/erl_bif_info.c (get_internal_state_1), OTP-29.1.1.
             let mut result = None;
             process
                 .runtime
-                .scheduler()?
+                .scheduler()
+                .map_err(|_| EXC_UNDEF)?
                 .with_thread_progress_blocked(|| {
                     let values = crate::natives::sys::memory_values(process);
                     let mut entries = Vec::with_capacity(values.len());
@@ -1740,7 +1761,19 @@ pub(crate) fn internal_state_set(
     esdp: &crate::process::ErtsSchedulerData,
     selector: Term,
     value: Term,
-) -> Result<Term, VmError> {
+) -> Term {
+    match internal_state_set_body(process, esdp, selector, value) {
+        Ok(value) => value,
+        Err(freason) => erts_bif_prep_error(process, freason),
+    }
+}
+
+fn internal_state_set_body(
+    process: &mut Process,
+    esdp: &crate::process::ErtsSchedulerData,
+    selector: Term,
+    value: Term,
+) -> Result<Term, u64> {
     let c_p = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(process).cast());
     if selector == crate::atom_cache::put("available_internal_state")
         && matches!(

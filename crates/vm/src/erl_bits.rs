@@ -21,7 +21,7 @@ pub extern "C" fn erts_bs_init_writable(header: *mut ProcessHeader, size: u64) -
     match result {
         Ok(value) => crate::native_hooks::raw(value),
         Err(_) => {
-            crate::native_hooks::set_error(process, "system_limit");
+            process.heap.abi.exc.freason = arinsal_beamasm::exc::EXC_SYSTEM_LIMIT;
             0
         }
     }

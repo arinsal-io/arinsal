@@ -66,7 +66,7 @@ fn report(process: &mut Process, failure: Failure) {
             (exc::EXC_NOVALUE, value)
         }
         Failure::SystemLimit => {
-            native_hooks::set_error(process, "system_limit");
+            process.heap.abi.exc.freason = exc::EXC_SYSTEM_LIMIT;
             return;
         }
     };

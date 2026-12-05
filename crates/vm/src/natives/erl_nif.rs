@@ -1690,17 +1690,15 @@ pub(super) fn port_command(from: Option<Term>, port: Term, data: Term) -> bool {
 
 /// `erlang:load_nif/2` rejects calls through apply; the instruction path is `i_load_nif`.
 // Port of erts/emulator/beam/erl_nif.c (load_nif_2), OTP-29.1.1.
-pub(crate) extern "C" fn load_nif_2(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn load_nif_2(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
     if c_p.is_null() {
         return 0;
     }
-    crate::natives::bif::bif_ret(c_p, i, load_nif_bif_error(c_p.cast()))
-}
-
-fn load_nif_bif_error(process: *mut Process) -> Result<Term, VmError> {
     error_reason(
-        process,
+        c_p.cast(),
         "bad_lib",
         "load_nif/2 must be explicitly called from the NIF module. It cannot be called through apply/3.",
     )
+    .expect("load_nif/2 error term fits process heap")
+    .word()
 }

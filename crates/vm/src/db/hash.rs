@@ -1,6 +1,8 @@
 //! ETS hash storage with OTP's segmented linear-hash directory.
 //! Port of erts/emulator/beam/erl_db_hash.c, OTP-29.1.1.
 
+use crate::db::db_alloc::erts_db_alc_mem_update;
+use crate::db::dbterm::db_free_term;
 use crate::db::flxctr::FlxCtr;
 use crate::db::raw::hash_table::{
     EXT_SEGSZ as EXT_SEGMENT, FIRST_SEGSZ as FIRST_SEGMENT, HashLocks, HashReadLock, HashWriteLock,
@@ -9,8 +11,8 @@ use crate::db::raw::hash_table::{
 };
 use crate::db::raw::{FixedDeletionState, FixedDeletions};
 use crate::db::{
-    DbTable, EtsError, HASH_DBTERM_OFFSET, HashDbTerm, HashScanEnd, MEM_COUNTER_ID,
-    NITEMS_COUNTER_ID, StoredTerm, TableType, WriteConcurrency, with_update_default,
+    DbTable, EtsError, HASH_DBTERM_OFFSET, HashDbTerm, HashScanEnd, NITEMS_COUNTER_ID, StoredTerm,
+    TableType, WriteConcurrency, with_update_default,
 };
 use arinsal_term::{HeapAlloc, Term, global_atoms, internal_hash};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -261,20 +263,18 @@ fn db_lookup_dbterm_hash<'b, H: HeapAlloc>(
         };
         with_update_default(heap, keypos, key, default, |object| {
             if let Some(node) = link.as_mut() {
-                let delta =
-                    StoredTerm::replace_from_input(node, object, tb.is_compressed(), keypos)?;
-                counters.add(MEM_COUNTER_ID, delta);
+                StoredTerm::replace_from_input(counters, node, object, tb.is_compressed(), keypos)?;
                 node.prefix.set_pseudo_deleted(false);
                 add_nitems(counters, locks, hash, 1);
                 return Ok(HashNewObject::Revived);
             }
             let mut node = StoredTerm::copy_for_table::<crate::db::HashPrefix>(
+                Some(counters),
                 object,
                 tb.is_compressed(),
                 keypos,
             )?;
             node.prefix.set_hvalue(hash);
-            counters.add(MEM_COUNTER_ID, node.db_size_words() as isize);
             *link = Some(node);
             Ok(HashNewObject::Appended)
         })?
@@ -324,13 +324,10 @@ impl HashDbHandle<'_> {
         };
         let mut result = Ok(());
         if self.update.must_resize() && (ok || self.new == HashNewObject::No) {
+            let counters = self.counters;
             let (row, update) = self.record();
-            match update.finalize_resize(row, tb) {
-                Ok(old) => {
-                    finalized.free = Some(old);
-                    let words = self.dbterm().db_size_words() as isize;
-                    self.counters.add(MEM_COUNTER_ID, words);
-                }
+            match update.finalize_resize(row, tb, counters) {
+                Ok(old) => finalized.free = Some(old),
                 Err(error) => result = Err(error),
             }
         }
@@ -617,7 +614,7 @@ impl HashStorage {
     pub(super) fn new() -> Self {
         Self {
             segtab: Segtab::new(),
-            locks: HashLocks::new(1, false),
+            locks: HashLocks::none(),
             nactive: AtomicUsize::new(0),
             szm: AtomicUsize::new(0),
             nslots: AtomicUsize::new(0),
@@ -643,13 +640,13 @@ impl HashStorage {
                 1 << (usize::BITS - count.leading_zeros() - 1)
             }
         };
-        self.segtab.init_in_place();
+        self.segtab.init_in_place(counters);
         let mut nslots = FIRST_SEGMENT;
         while nlocks > nslots {
-            self.segtab.alloc_seg(nslots);
+            self.segtab.alloc_seg(counters, nslots);
             nslots += EXT_SEGMENT;
         }
-        self.locks = HashLocks::new(nlocks, read_concurrency);
+        self.locks = HashLocks::new(counters, nlocks, read_concurrency);
         *self.nactive.get_mut() = nslots;
         *self.szm.get_mut() = nslots.next_power_of_two() - 1;
         self.set_nslots(counters, nslots);
@@ -678,14 +675,6 @@ impl HashStorage {
         self.locks.count()
     }
 
-    pub(super) fn lock_array_is_frequent_read(&self) -> bool {
-        self.locks.is_frequent_read()
-    }
-
-    pub(super) fn extended_segment_words(&self) -> usize {
-        self.nslots.load(Ordering::Relaxed) - FIRST_SEGMENT + self.segtab.ext_segtab_words()
-    }
-
     // Port of erts/emulator/beam/erl_db_hash.c (db_hash_adapt_number_of_locks), OTP-29.1.1.
     pub(super) fn adapt_number_of_locks(
         &mut self,
@@ -708,7 +697,7 @@ impl HashStorage {
         };
         let old = count.map(|count| {
             debug_assert!((NLOCKS_WITH_ITEM_COUNTERS..=LCK_AUTO_MAX_LOCKS).contains(&count));
-            self.locks.replace(count, read_concurrency)
+            self.locks.replace(counters, count, read_concurrency)
         });
         if old.is_some() {
             self.calc_shrink_limit(counters, self.nslots.load(Ordering::Relaxed));
@@ -738,22 +727,9 @@ impl HashStorage {
         counters.is_decentralized()
     }
 
-    /// Return the table-owned object words from the memory counter.
-    pub(super) fn object_memory_words(&self, counters: &FlxCtr) -> isize {
-        counters.read_approx(MEM_COUNTER_ID)
-    }
-
     /// `RESET_NITEMS`.
     pub(super) fn reset_nitems(&self, counters: &FlxCtr) {
         counters.reset(NITEMS_COUNTER_ID);
-    }
-
-    /// `ERTS_DB_ALC_MEM_UPDATE_` of the table.
-    #[inline]
-    fn add_object_memory(&self, counters: &FlxCtr, delta: isize) {
-        if delta != 0 {
-            counters.add(MEM_COUNTER_ID, delta);
-        }
     }
 
     /// `ADD_NITEMS`.
@@ -919,7 +895,7 @@ impl HashStorage {
         (fixed, resize_state): (&AtomicUsize, Option<&AtomicUsize>),
         new_only: bool,
     ) -> bool {
-        self.add_object_memory(counters, object.db_size_words() as isize);
+        erts_db_alc_mem_update(counters, 0, object.db_size_bytes());
         object.prefix.set_hvalue(hash);
         let (accepted, nitems) =
             self.with_hash_bucket_mut(hash, fixed, resize_state, |_slot, bucket| {
@@ -1014,7 +990,7 @@ impl HashStorage {
         fixed: bool,
         new_only: bool,
     ) -> (bool, usize) {
-        self.add_object_memory(counters, object.db_size_words() as isize);
+        erts_db_alc_mem_update(counters, 0, object.db_size_bytes());
         object.prefix.set_hvalue(hash);
         let slot = self.slot_index(hash);
         let (accepted, nitems, extra_reds) = put_in_bucket(
@@ -1109,9 +1085,9 @@ impl HashStorage {
         table_type: TableType,
         (fixed, resize_state): (&AtomicUsize, Option<&AtomicUsize>),
     ) {
-        let (nitems, memory_delta) =
+        let (nitems, free_us) =
             self.with_hash_bucket_mut(hash, fixed, resize_state, |slot, bucket| {
-                let (count, memory_delta) =
+                let (count, free_us) =
                     erase_object_in_bucket(bucket, hash, keypos, key, object, table_type, || {
                         fixed.load(Ordering::Acquire) != 0
                             && add_fixed_deletion(
@@ -1126,9 +1102,9 @@ impl HashStorage {
                     self.add_items(counters, hash, -count);
                     self.estimated_items(counters, hash)
                 });
-                (nitems, memory_delta)
+                (nitems, free_us)
             });
-        self.add_object_memory(counters, memory_delta);
+        free_term_list(counters, free_us);
         if let Some(nitems) = nitems {
             self.shrink_after_delete_shared(counters, nitems, fixed, resize_state);
         }
@@ -1149,11 +1125,11 @@ impl HashStorage {
         let slot = self.slot_index(hash);
         let fixdel = &self.fixdel;
         let bucket = self.segtab.bucket_exclusive(slot);
-        let (count, memory_delta) =
+        let (count, free_us) =
             erase_object_in_bucket(bucket, hash, keypos, key, object, table_type, || {
                 fixed && add_fixed_deletion(fixdel, counters, slot, || usize::from(fixed), 0)
             });
-        self.add_object_memory(counters, memory_delta);
+        free_term_list(counters, free_us);
         if count != 0 {
             self.add_items(counters, hash, -count);
             self.shrink_after_delete(counters, keypos, fixed);
@@ -1171,10 +1147,10 @@ impl HashStorage {
         (fixed, resize_state): (&AtomicUsize, Option<&AtomicUsize>),
         dst: &mut H,
     ) -> Result<Vec<Term>, EtsError> {
-        let (values, nitems, memory_delta) =
+        let (values, nitems, free_us) =
             self.with_hash_bucket_mut(hash, fixed, resize_state, |slot, bucket| {
-                let (values, count, memory_delta) =
-                    take_in_bucket(bucket, hash, keypos, key, table_type, dst, || {
+                let (values, count, free_us) =
+                    take_in_bucket(counters, bucket, hash, keypos, key, table_type, dst, || {
                         fixed.load(Ordering::Acquire) != 0
                             && add_fixed_deletion(
                                 &self.fixdel,
@@ -1188,9 +1164,9 @@ impl HashStorage {
                     self.add_items(counters, hash, -count);
                     self.estimated_items(counters, hash)
                 });
-                Ok::<_, EtsError>((values, nitems, memory_delta))
+                Ok::<_, EtsError>((values, nitems, free_us))
             })?;
-        self.add_object_memory(counters, memory_delta);
+        free_term_list(counters, free_us);
         if let Some(nitems) = nitems {
             self.shrink_after_delete_shared(counters, nitems, fixed, resize_state);
         }
@@ -1212,11 +1188,11 @@ impl HashStorage {
         let slot = self.slot_index(hash);
         let fixdel = &self.fixdel;
         let bucket = self.segtab.bucket_exclusive(slot);
-        let (values, count, memory_delta) =
-            take_in_bucket(bucket, hash, keypos, key, table_type, dst, || {
+        let (values, count, free_us) =
+            take_in_bucket(counters, bucket, hash, keypos, key, table_type, dst, || {
                 fixed && add_fixed_deletion(fixdel, counters, slot, || usize::from(fixed), 0)
             })?;
-        self.add_object_memory(counters, memory_delta);
+        free_term_list(counters, free_us);
         if count != 0 {
             self.add_items(counters, hash, -count);
             self.shrink_after_delete(counters, keypos, fixed);
@@ -1271,7 +1247,7 @@ impl HashStorage {
             );
             drop(lock);
             if let Some(removed) = removed {
-                removed.dealloc(true);
+                removed.dealloc(counters, true);
             }
         }
     }
@@ -1316,7 +1292,7 @@ impl HashStorage {
         }
         let old_slots = self.nslots.load(Ordering::Relaxed);
         if old_active == old_slots {
-            self.segtab.alloc_seg_resizing(old_slots, &resize);
+            self.segtab.alloc_seg_resizing(counters, old_slots, &resize);
             self.set_nslots(counters, old_slots + EXT_SEGMENT);
         }
         let old_mask = self.szm.load(Ordering::Relaxed);
@@ -1610,7 +1586,7 @@ impl HashStorage {
                 return;
             }
         }
-        self.locks = HashLocks::new(1, false);
+        std::mem::replace(&mut self.locks, HashLocks::none()).free(counters);
     }
 
     // Port of erts/emulator/beam/erl_db_hash.c (db_delete_all_objects_hash), OTP-29.1.1.
@@ -1735,7 +1711,6 @@ impl HashTableWrite<'_> {
                                 let hash_value = node.prefix.hvalue();
                                 replacement.prefix.set_hvalue(hash_value);
                                 replacement.prefix.next = node.prefix.next.take();
-                                counters.add(MEM_COUNTER_ID, replacement.db_size_words() as isize);
                                 free_term(counters, node);
                                 *link = Some(replacement);
                                 link = &mut link.as_mut().unwrap().prefix.next;
@@ -1915,7 +1890,7 @@ impl HashStorage {
         let nactive = self.nactive();
         let nslots = self.nslots.load(Ordering::Relaxed);
         if nactive == nslots {
-            self.segtab.alloc_seg(nslots);
+            self.segtab.alloc_seg(counters, nslots);
             self.set_nslots(counters, nslots + EXT_SEGMENT);
         }
     }
@@ -2005,7 +1980,7 @@ impl HashStorage {
             self.segtab.bucket_exclusive(destination),
         );
         if let Some(removed) = removed {
-            removed.dealloc(false);
+            removed.dealloc(counters, false);
         }
     }
 
@@ -2031,7 +2006,7 @@ impl HashStorage {
         drop(self.fixdel.detach(counters));
         let mut nslots = *self.nslots.get_mut();
         while nslots > FIRST_SEGMENT {
-            self.segtab.remove_seg(nslots).dealloc(false);
+            self.segtab.remove_seg(nslots).dealloc(counters, false);
             nslots -= EXT_SEGMENT;
         }
     }
@@ -2156,14 +2131,15 @@ fn put_term_in_bucket(
             return Ok((false, None));
         }
         // replace_dbterm: the stored term is rewritten in the existing block.
-        let result = StoredTerm::replace_from_input(node, term, options.compressed, options.keypos);
+        let result = StoredTerm::replace_from_input(
+            counters,
+            node,
+            term,
+            options.compressed,
+            options.keypos,
+        );
         match result {
-            Ok(delta) => {
-                if delta != 0 {
-                    counters.add(MEM_COUNTER_ID, delta);
-                }
-                return Ok((true, None));
-            }
+            Ok(()) => return Ok((true, None)),
             Err(error) => {
                 if revived {
                     node.prefix.set_pseudo_deleted(true);
@@ -2213,12 +2189,12 @@ fn put_term_in_bucket(
     }
 
     let mut object = StoredTerm::copy_for_table::<crate::db::HashPrefix>(
+        Some(counters),
         term,
         options.compressed,
         options.keypos,
     )?;
     object.prefix.set_hvalue(hvalue);
-    counters.add(MEM_COUNTER_ID, object.db_size_words() as isize);
     object.prefix.next = link.take();
     *link = Some(object);
     add_nitems(counters, locks, hvalue, 1);
@@ -2266,8 +2242,7 @@ fn erase_in_bucket(
 
 // Port of erts/emulator/beam/erl_db_hash.c (free_term) and erl_db.c (erts_db_free).
 fn free_term(counters: &FlxCtr, term: HashDbTerm) {
-    counters.add(MEM_COUNTER_ID, -(term.db_size_words() as isize));
-    drop(term);
+    db_free_term(counters, term);
 }
 
 /// Release the unlinked terms after the bucket lock is released.
@@ -2289,10 +2264,10 @@ fn erase_object_in_bucket(
     object: Term,
     table_type: TableType,
     mut add_fixed_deletion: impl FnMut() -> bool,
-) -> (isize, isize) {
+) -> (isize, Option<HashDbTerm>) {
     let mut link = &mut bucket.head;
     let (mut count, mut nkeys) = (0, 0);
-    let mut memory_delta = 0;
+    let mut free_us = None;
     while let Some(mut node) = link.take() {
         let same_key = node.prefix.hvalue() == hvalue && exact_key(node.key(keypos), key);
         if same_key && !node.prefix.pseudo_deleted() {
@@ -2304,8 +2279,9 @@ fn erase_object_in_bucket(
                     *link = Some(node);
                     link = &mut link.as_mut().unwrap().prefix.next;
                 } else {
-                    memory_delta -= node.db_size_words() as isize;
                     *link = node.prefix.next.take();
+                    node.prefix.next = free_us.take();
+                    free_us = Some(node);
                 }
                 if table_type == TableType::DuplicateBag {
                     continue;
@@ -2319,13 +2295,15 @@ fn erase_object_in_bucket(
         *link = Some(node);
         link = &mut link.as_mut().unwrap().prefix.next;
     }
-    (count, memory_delta)
+    (count, free_us)
 }
 
 /// The bucket walk of `db_take_hash`: the objects of the first live key and the number of
 /// nodes removed from the count.
 // Port of erts/emulator/beam/erl_db_hash.c (db_take_hash), OTP-29.1.1.
+#[allow(clippy::too_many_arguments)]
 fn take_in_bucket<H: HeapAlloc>(
+    counters: &FlxCtr,
     bucket: &mut HashBucket,
     hvalue: u64,
     keypos: usize,
@@ -2333,7 +2311,7 @@ fn take_in_bucket<H: HeapAlloc>(
     table_type: TableType,
     dst: &mut H,
     mut add_fixed_deletion: impl FnMut() -> bool,
-) -> Result<(Vec<Term>, isize, isize), EtsError> {
+) -> Result<(Vec<Term>, isize, Option<HashDbTerm>), EtsError> {
     let multi = matches!(table_type, TableType::Bag | TableType::DuplicateBag);
     let has_key =
         |node: &HashNode| node.prefix.hvalue() == hvalue && exact_key(node.key(keypos), key);
@@ -2348,10 +2326,17 @@ fn take_in_bucket<H: HeapAlloc>(
         link = &mut link.as_mut().unwrap().prefix.next;
     }
     let mut count = 0;
-    let mut memory_delta = 0;
+    let mut free_us = None;
     while let Some(mut node) = link.take() {
         if !node.prefix.pseudo_deleted() {
-            values.push(node.copy_out(keypos, HASH_DBTERM_OFFSET, dst)?);
+            match node.copy_out(keypos, HASH_DBTERM_OFFSET, dst) {
+                Ok(value) => values.push(value),
+                Err(error) => {
+                    *link = Some(node);
+                    free_term_list(counters, free_us);
+                    return Err(error);
+                }
+            }
         }
         count += 1;
         // Pseudo remove only the first node (no need to keep several of the same key).
@@ -2360,8 +2345,9 @@ fn take_in_bucket<H: HeapAlloc>(
             *link = Some(node);
             link = &mut link.as_mut().unwrap().prefix.next;
         } else {
-            memory_delta -= node.db_size_words() as isize;
             *link = node.prefix.next.take();
+            node.prefix.next = free_us.take();
+            free_us = Some(node);
         }
         if !multi || !link.as_ref().is_some_and(|next| has_key(next)) {
             break;
@@ -2370,7 +2356,7 @@ fn take_in_bucket<H: HeapAlloc>(
     if multi {
         values.reverse();
     }
-    Ok((values, count, memory_delta))
+    Ok((values, count, free_us))
 }
 
 #[inline]
@@ -2435,18 +2421,20 @@ mod concurrent_tests {
         let counters = FlxCtr::new(false);
         let mut storage = HashStorage::new();
         storage.db_create_hash(&counters, WriteConcurrency::Disabled, false);
+        let mem_before = counters.read_approx(crate::db::MEM_COUNTER_ID);
+        let table_memory = || counters.read_approx(crate::db::MEM_COUNTER_ID) - mem_before;
         let misc_before = crate::db::erts_get_ets_misc_mem_size();
         let short_lived_bytes =
             || arinsal_alloc::typed::allocator_blocks_bytes("sl_alloc").unwrap();
         let short_lived_before = short_lived_bytes();
         assert!(!add_fixed_deletion(&storage.fixdel, &counters, 0, || 1, 1,));
-        similar_asserts::assert_eq!(storage.object_memory_words(&counters), 0);
+        similar_asserts::assert_eq!(table_memory(), 0);
         similar_asserts::assert_eq!(crate::db::erts_get_ets_misc_mem_size(), misc_before);
         similar_asserts::assert_eq!(short_lived_bytes(), short_lived_before);
 
         assert!(add_fixed_deletion(&storage.fixdel, &counters, 0, || 1, 0,));
         storage.unfix(&counters, || true);
-        similar_asserts::assert_eq!(storage.object_memory_words(&counters), 2);
+        similar_asserts::assert_eq!(table_memory(), 16);
         similar_asserts::assert_eq!(crate::db::erts_get_ets_misc_mem_size() - misc_before, 16);
         assert!(short_lived_bytes() >= short_lived_before + 16);
 
@@ -2455,7 +2443,7 @@ mod concurrent_tests {
             checks += 1;
             checks == 1
         });
-        similar_asserts::assert_eq!(storage.object_memory_words(&counters), 0);
+        similar_asserts::assert_eq!(table_memory(), 0);
         similar_asserts::assert_eq!(crate::db::erts_get_ets_misc_mem_size(), misc_before);
         similar_asserts::assert_eq!(short_lived_bytes(), short_lived_before);
         assert!(storage.fixdel.head_mut().is_none());

@@ -12,10 +12,10 @@ use crate::{Pid, Signal, psflg};
 
 use arinsal_term::{Term, TermBuilder, size_object};
 
+use crate::Process;
 use crate::monitor_link::node_type;
 use crate::proc_create::{ProcessMonitor, ProcessMonitorData};
 use crate::process::{Message, MessageNode, Runtime};
-use crate::{Process, VmError};
 
 mod raw;
 pub(crate) use raw::{activate, release};
@@ -150,7 +150,7 @@ pub(crate) fn send_sync_suspend(
     tag: Term,
     reply: Term,
     asynchronous: bool,
-) -> Result<bool, VmError> {
+) -> bool {
     let tag_words = size_object(tag);
     let mut node = crate::plain_event_node_with_fragment(Signal::SyncSuspend, 3 + tag_words + 3);
     let mut heap = node.heap_fragment().expect("sync suspend fragment");
@@ -158,7 +158,7 @@ pub(crate) fn send_sync_suspend(
     let message = TermBuilder::new(&mut heap).tuple2(tag, reply);
     heap.set_sync_suspend_data(message, me.into(), asynchronous);
     match crate::proc_queue_signal(None, me.into(), target, node) {
-        Ok(()) => Ok(true),
+        Ok(()) => true,
         Err(error) => {
             let (_, reply) = prepare_sync_reply(
                 error.into_parts().1,
@@ -171,12 +171,11 @@ pub(crate) fn send_sync_suspend(
                     }))
                 },
             );
-            process
+            let _ = process
                 .signal_probe()
                 .expect("a running process has a signal queue")
-                .send_self_node(me, reply)
-                .map_err(|error| VmError::Unsupported(format!("sync suspend reply: {error}")))?;
-            Ok(false)
+                .send_self_node(me, reply);
+            false
         }
     }
 }

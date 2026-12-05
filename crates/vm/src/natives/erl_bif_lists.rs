@@ -3,9 +3,8 @@
 //! Each BIF is registered directly as `bif_table[].f` with `(c_p, reg, I)`. Trapping
 //! continuations use magic binaries and the same export and argument sequence as ERTS.
 
-use crate::VmError;
 use crate::bif_traps::TrapContext;
-use crate::natives::bif::{bif_badarg, bif_ret};
+use crate::natives::bif::{bif_badarg, bif_trap_export};
 use crate::natives::raw::{cons, link_cell, set_result_cdr};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
@@ -59,13 +58,6 @@ pub(super) fn bump_reds(process: &mut crate::Process, reds: usize) {
 #[inline(always)]
 fn bump_all_reds(process: &mut crate::Process) {
     process.heap.abi.fcalls = 0;
-}
-
-/// `BIF_TRAPn(BIF_TRAP_EXPORT(bif), c_p, args...)`.
-#[cold]
-#[inline(never)]
-pub(crate) fn bif_trap(export: &'static arinsal_term::ExportEntry, args: Vec<Term>) -> VmError {
-    VmError::TrapExport(crate::ExportTrap::new(export, args))
 }
 
 /// `erts_create_magic_binary` and `erts_mk_magic_ref` for a trap context.
@@ -146,7 +138,7 @@ fn append(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, bif_number: usize) -> 
 fn append_resume(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
     process: &mut crate::Process,
     lhs: Term,
     bif_number: usize,
@@ -165,13 +157,11 @@ fn append_resume(
             process.set_gc_enabled(true);
             crate::native_hooks::raw(value)
         }
-        0 => {
-            let trap = bif_trap(
-                crate::bif_table::trap_export(bif_number),
-                vec![lhs, Term::NIL],
-            );
-            bif_ret(c_p, i, Err(trap))
-        }
+        0 => bif_trap_export(
+            process,
+            crate::bif_table::trap_export(bif_number),
+            &[lhs, Term::NIL],
+        ),
         _ => {
             process.set_gc_enabled(true);
             crate::bif_table::set_bif_arg(reg, 0, lhs_original);
@@ -186,19 +176,19 @@ fn append_resume(
 #[cold]
 #[inline(never)]
 fn append_trap(
-    c_p: *mut ProcessHeader,
-    i: u64,
+    _c_p: *mut ProcessHeader,
+    _i: u64,
     process: &mut crate::Process,
     context: &AppendContext,
     bif_number: usize,
 ) -> u64 {
     let state_mref = create_append_trap_state(process, context);
     process.set_gc_enabled(false);
-    let trap = bif_trap(
+    bif_trap_export(
+        process,
         crate::bif_table::trap_export(bif_number),
-        vec![state_mref, Term::NIL],
-    );
-    bif_ret(c_p, i, Err(trap))
+        &[state_mref, Term::NIL],
+    )
 }
 
 /// Copy `ErtsAppendContext` into the magic binary and rebase its self-referential result slot.
@@ -731,7 +721,7 @@ fn subtract(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, bif_number: usize) -
 fn subtract_resume(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
     process: &mut crate::Process,
     lhs: Term,
     bif_number: usize,
@@ -746,11 +736,11 @@ fn subtract_resume(
         return bif_badarg(c_p);
     };
     if res == 0 {
-        let trap = bif_trap(
+        return bif_trap_export(
+            process,
             crate::bif_table::trap_export(bif_number),
-            vec![lhs, Term::NIL],
+            &[lhs, Term::NIL],
         );
-        return bif_ret(c_p, i, Err(trap));
     }
     process.set_gc_enabled(true);
     if res < 0 {
@@ -766,24 +756,24 @@ fn subtract_resume(
 #[cold]
 #[inline(never)]
 fn subtract_trap(
-    c_p: *mut ProcessHeader,
-    i: u64,
+    _c_p: *mut ProcessHeader,
+    _i: u64,
     process: &mut crate::Process,
     context: &SubtractContext,
     bif_number: usize,
 ) -> u64 {
     let state_mref = subtract_create_trap_state(process, context);
     process.set_gc_enabled(false);
-    let trap = bif_trap(
+    bif_trap_export(
+        process,
         crate::bif_table::trap_export(bif_number),
-        vec![state_mref, Term::NIL],
-    );
-    bif_ret(c_p, i, Err(trap))
+        &[state_mref, Term::NIL],
+    )
 }
 
 /// `lists:member/2`.
 // Port of erts/emulator/beam/erl_bif_lists.c (lists_member_2), OTP-29.1.1.
-pub(crate) extern "C" fn lists_member_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn lists_member_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let process = crate::proc_create::raw::process_from_header(c_p);
     let [term, list] = crate::bif_table::bif_args::<2>(reg);
     if list == Term::NIL {
@@ -800,11 +790,11 @@ pub(crate) extern "C" fn lists_member_2(c_p: *mut ProcessHeader, reg: *mut u64, 
         max_iter -= 1;
         if max_iter < 0 {
             bump_all_reds(process);
-            let trap = bif_trap(
+            return bif_trap_export(
+                process,
                 crate::bif_table::trap_export(crate::bif_table::BIF_LISTS_MEMBER_2),
-                vec![term, list],
+                &[term, list],
             );
-            return bif_ret(c_p, i, Err(trap));
         }
         let item = cell.head();
         if item == term || (non_immed_key && exact_eq_after_word_mismatch(item, term)) {
@@ -938,12 +928,13 @@ fn lists_reverse_alloc(
 /// `BIF_TRAP2(&bif_trap_export[BIF_lists_reverse_2], c_p, list, tail)`.
 #[cold]
 #[inline(never)]
-fn lists_reverse_trap(c_p: *mut ProcessHeader, i: u64, list: Term, tail: Term) -> u64 {
-    let trap = bif_trap(
+fn lists_reverse_trap(c_p: *mut ProcessHeader, _i: u64, list: Term, tail: Term) -> u64 {
+    let process = crate::proc_create::raw::process_from_header(c_p);
+    bif_trap_export(
+        process,
         crate::bif_table::trap_export(crate::bif_table::BIF_LISTS_REVERSE_2),
-        vec![list, tail],
-    );
-    bif_ret(c_p, i, Err(trap))
+        &[list, tail],
+    )
 }
 
 /// `lists:keymember/3`.

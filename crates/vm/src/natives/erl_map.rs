@@ -10,9 +10,8 @@
 //! own export with the magic reference in X0 and the other arguments unchanged; the export
 //! calls the same body, which recognises its state.
 
-use crate::VmError;
 use crate::bif_traps::TrapContext;
-use crate::natives::bif::{bif_badarg, bif_ret};
+use crate::natives::bif::{bif_badarg, bif_trap_export};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_maps::{HashmapMergeContext, MAP_MERGE_LOOP_FACTOR, MapError};
 use arinsal_term::ProcessHeapHandle;
@@ -237,18 +236,15 @@ fn map_error(c_p: *mut ProcessHeader, error: MapError) -> u64 {
 fn ycf_trap(
     c_p: *mut ProcessHeader,
     reg: *mut u64,
-    i: u64,
+    _i: u64,
     bif_number: usize,
     arity: usize,
     state_mref: Term,
 ) -> u64 {
+    let process = crate::proc_create::raw::process_from_header(c_p);
     let mut args = crate::bif_table::bif_arg_vec(reg, arity);
     args[0] = state_mref;
-    let trap = VmError::TrapExport(crate::ExportTrap::new(
-        crate::bif_table::trap_export(bif_number),
-        args,
-    ));
-    bif_ret(c_p, i, Err(trap))
+    bif_trap_export(process, crate::bif_table::trap_export(bif_number), &args)
 }
 
 /// `erts_create_magic_binary(sizeof(erts_ycf_trap_driver_state_holder), …)` and

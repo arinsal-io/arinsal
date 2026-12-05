@@ -130,8 +130,48 @@ impl<'a> LoaderState<'a> {
 
     /// Number of functions accepted by the loader so far.
     // Port of erts/emulator/beam/jit/asm_load.c (beam_load_emit_op), OTP-29.1.1.
+    #[inline(always)]
     pub fn function_number(&self) -> usize {
         self.function_number
+    }
+
+    /// Marks a label as defined (`stp->labels[label].value = 1`) in `beam_load_emit_op`.
+    // Port of erts/emulator/beam/jit/asm_load.c:511-531 (beam_load_emit_op, case 'L'), OTP-29.1.1.
+    #[inline(always)]
+    pub fn define_label(&mut self, label: u64) -> Result<u32, Box<str>> {
+        let count = u64::from(self.beam.code.label_count);
+        if label >= count {
+            return Err(err_invalid_label(label, count));
+        }
+        if std::mem::replace(&mut self.labels[label as usize].defined, true) {
+            return Err(err_duplicate_label(label));
+        }
+        Ok(label as u32)
+    }
+
+    /// Records the next `i_func_info` (`stp->function_number++`) in `beam_load_emit_op`.
+    // Port of erts/emulator/beam/jit/asm_load.c:624-631 (beam_load_emit_op, op_i_func_info_IaaI),
+    // OTP-29.1.1.
+    #[inline(always)]
+    pub fn enter_function(&mut self) -> Result<usize, Box<str>> {
+        let count = self.beam.code.function_count as usize;
+        if self.function_number >= count {
+            return Err(err_too_many_functions(count));
+        }
+        self.function_number += 1;
+        Ok(self.function_number)
+    }
+
+    /// Verifies that all header-declared functions were emitted (`op_int_code_end`).
+    // Port of erts/emulator/beam/jit/asm_load.c:739-746 (beam_load_emit_op, op_int_code_end),
+    // OTP-29.1.1.
+    #[inline(always)]
+    pub fn check_function_count(&self) -> Result<(), Box<str>> {
+        let count = self.beam.code.function_count as usize;
+        if self.function_number != count {
+            return Err(err_too_few_functions(self.function_number, count));
+        }
+        Ok(())
     }
 
     /// Module atom resolved from the file's atom table.
@@ -140,13 +180,14 @@ impl<'a> LoaderState<'a> {
     }
 
     /// `stp->bif_imports[index]->f` for a specific instruction's BIF operand.
-    // Port of erts/emulator/beam/jit/asm_load.c:532-547 (beam_load_emit_op), OTP-29.1.1.
-    pub fn bif_function(&self, index: usize) -> Result<usize, String> {
+    // Port of erts/emulator/beam/jit/asm_load.c:539-549 (beam_load_emit_op, case 'b'), OTP-29.1.1.
+    #[inline(always)]
+    pub fn bif_function(&self, index: usize) -> Result<usize, Box<str>> {
         self.bif_imports
             .get(index)
             .and_then(|bif| (*bif)?.function)
             .map(NonZeroUsize::get)
-            .ok_or_else(|| format!("import {index} not a BIF"))
+            .ok_or_else(|| err_not_a_bif(index))
     }
 
     /// Port of erts/emulator/beam/jit/asm_load.c (beam_load_prepare_emit, the label, lambda and
@@ -244,6 +285,36 @@ impl<'a> LoaderState<'a> {
         o.arity = arity;
         id
     }
+}
+
+#[cold]
+#[inline(never)]
+fn err_invalid_label(label: u64, count: u64) -> Box<str> {
+    format!("invalid label num {label} (0 < label < {count})").into_boxed_str()
+}
+
+#[cold]
+#[inline(never)]
+fn err_duplicate_label(label: u64) -> Box<str> {
+    format!("label {label} defined more than once").into_boxed_str()
+}
+
+#[cold]
+#[inline(never)]
+fn err_too_many_functions(count: usize) -> Box<str> {
+    format!("too many functions in module (header said {count})").into_boxed_str()
+}
+
+#[cold]
+#[inline(never)]
+fn err_too_few_functions(seen: usize, count: usize) -> Box<str> {
+    format!("too few functions ({seen}) in module (header said {count})").into_boxed_str()
+}
+
+#[cold]
+#[inline(never)]
+fn err_not_a_bif(index: usize) -> Box<str> {
+    format!("import {index} not a BIF").into_boxed_str()
 }
 
 /// The index of an atom of `atom.names` or the `bif.tab` atoms, as the `am_*` constants of erts.

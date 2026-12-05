@@ -3,8 +3,7 @@
 
 use crate::proc_create::raw;
 use crate::process::{ErtsSchedulerData, Message};
-use crate::{Pid, Priority, Signal, SysTask};
-use crate::{Process, VmError};
+use crate::{Pid, Priority, Process, Signal, SysTask};
 use arinsal_term::{Atom, Term, TermBuilder, TermKind, global_atoms, to_owned};
 use std::sync::OnceLock;
 
@@ -40,10 +39,6 @@ pub(crate) static PF_SPAWN_FUN_SETUP_NS: std::sync::atomic::AtomicU64 =
 #[cfg(feature = "pf-mem-counters")]
 pub(crate) static PF_SPAWN_FUN_SCHED_NS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
-
-fn badarg(_name: &str) -> VmError {
-    VmError::Freason(arinsal_term::exc::EXC_BADARG)
-}
 
 pub(crate) fn each_list_item(term: Term, mut visit: impl FnMut(Term)) -> Option<()> {
     let mut current = term;
@@ -93,11 +88,12 @@ pub(crate) fn demonitor_flags(term: Term) -> Option<(bool, bool)> {
 /// `erts_internal:flush_monitor_messages(Ref, Multi, Res)`, with `Multi` false for a plain monitor.
 // Port of erts/emulator/beam/bif.c:640-654 (demonitor_2 flush_messages: BIF_TRAP3
 // flush_monitor_messages_trap), OTP-29.1.1.
-pub(crate) fn flush_monitor_trap(reference: Term, result: Term) -> VmError {
-    VmError::TrapExport(crate::ExportTrap::new(
+pub(crate) fn flush_monitor_trap(process: &mut Process, reference: Term, result: Term) -> Term {
+    crate::natives::bif::erts_bif_prep_trap_ret(
+        process,
         flush_monitor_messages_export(),
-        vec![reference, Term::atom(arinsal_term::atoms::FALSE), result],
-    ))
+        &[reference, Term::atom(arinsal_term::atoms::FALSE), result],
+    )
 }
 
 pub(crate) fn reference(process: &mut Process, id: u64) -> Term {
@@ -107,13 +103,14 @@ pub(crate) fn reference(process: &mut Process, id: u64) -> Term {
 
 /// Create a local PID reference whose creator is `owner`.
 // Port of erts_make_pid_ref (erl_bif_unique.c), OTP-29.1.1.
-pub(crate) fn pid_reference(process: &mut Process, id: u64, owner: Pid) -> Result<Term, VmError> {
+pub(crate) fn pid_reference(process: &mut Process, id: u64, owner: Pid) -> Term {
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    let owner = owner
-        .to_term()
-        .ok_or_else(|| VmError::Unsupported("PID reference owner is not representable".into()))?;
-    Term::local_pid_ref(&mut heap, crate::unique::ordinary_ref_words(id), owner)
-        .map_err(|error| VmError::Unsupported(format!("PID reference allocation: {error:?}")))
+    Term::local_pid_ref(
+        &mut heap,
+        crate::unique::ordinary_ref_words(id),
+        Term::from(owner),
+    )
+    .expect("local pid ref from Pid")
 }
 
 pub(crate) fn ref_id(term: Term) -> Option<u64> {
@@ -134,14 +131,13 @@ pub(crate) fn dirty_process_handle_signals(
     process: &mut Process,
     esdp: &ErtsSchedulerData,
     target: Term,
-) -> Result<Term, VmError> {
+) -> Term {
     // erts compares BIF_P with the three dirty signal handler processes.
     if !esdp.is_dirty_signal_handler() {
-        process.heap.abi.exc.freason = arinsal_term::exc::EXC_NOTSUP;
-        return Ok(Term::NON_VALUE);
+        return crate::natives::bif::erts_bif_prep_error(process, arinsal_term::exc::EXC_NOTSUP);
     }
     let Some(pid) = Pid::from_term(target) else {
-        return Ok(Term::atom(arinsal_term::atoms::FALSE));
+        return Term::atom(arinsal_term::atoms::FALSE);
     };
     // `ERTS_BIF_REDS_LEFT(BIF_P)`: the caller's reductions bound the target's signal handling.
     let reds = process.heap.abi.fcalls.max(1);
@@ -153,12 +149,12 @@ pub(crate) fn dirty_process_handle_signals(
     if used != 0 {
         crate::process::bump_fcalls(&mut process.heap.abi.fcalls, used);
     }
-    Ok(Term::atom(match result {
+    Term::atom(match result {
         crate::DirtySignals::NoProc => arinsal_term::atoms::NOPROC,
         crate::DirtySignals::Normal => arinsal_term::atoms::NORMAL,
         crate::DirtySignals::More => arinsal_term::atoms::MORE,
         crate::DirtySignals::Idle | crate::DirtySignals::Handled => arinsal_term::atoms::OK,
-    }))
+    })
 }
 
 /// Clear alias state from this process's monitor tree, retaining an active monitor when present.
@@ -237,10 +233,10 @@ pub(crate) fn monitor_port(
     target: Term,
     tag: Term,
     alias_mode: Option<crate::proc_create::AliasMode>,
-) -> Result<Term, VmError> {
+) -> Term {
     let reference_id = process.next_ref();
     let reference_term = if alias_mode.is_some() {
-        pid_reference(process, reference_id, me)?
+        pid_reference(process, reference_id, me)
     } else {
         reference(process, reference_id)
     };
@@ -259,7 +255,10 @@ pub(crate) fn monitor_port(
         if let arinsal_etf::OwnedTerm::Port { node, .. } = &object
             && *node != crate::node_tables::this_node().0
         {
-            return Err(badarg("monitor/2"));
+            return crate::natives::bif::erts_bif_prep_error(
+                process,
+                arinsal_term::exc::EXC_BADARG,
+            );
         }
         let (origin, target_half) = crate::proc_create::ProcessMonitor::create_at(
             process.heap.alloc_ix(),
@@ -271,10 +270,10 @@ pub(crate) fn monitor_port(
             monitor_tag(tag),
         );
         process.monitors.insert(origin);
-        send_port_noproc_down(me, target, target_half)?;
-        return Ok(reference_term);
+        send_port_noproc_down(me, target, target_half);
+        return reference_term;
     } else {
-        return Err(badarg("monitor/2"));
+        return crate::natives::bif::erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
     };
     // The port monitor stays in the origin tree until its DOWN signal is processed,
     // just like the monitor object in `erts_proc_sig_send_monitor_down`.
@@ -303,9 +302,9 @@ pub(crate) fn monitor_port(
     // tree and the DOWN goes to this process as a signal.
     if let Some(target_half) = registered.and_then(Result::err).or(target_half) {
         let from = port_id.unwrap_or(Term::atom(arinsal_term::atoms::UNDEFINED));
-        send_port_noproc_down(me, from, target_half)?;
+        send_port_noproc_down(me, from, target_half);
     }
-    Ok(reference_term)
+    reference_term
 }
 
 /// The `noproc` DOWN of a port monitor whose port is gone, sent to the monitoring process
@@ -314,20 +313,15 @@ pub(crate) fn monitor_port(
 /// before the `monitor/2` call; the origin half converts it (convert_to_down_message).
 // Port of erts/emulator/beam/bif.c:912,932 (monitor/3, type `port`:
 // erts_proc_sig_send_monitor_down(.., am_noproc)), OTP-29.1.1.
-fn send_port_noproc_down(
-    me: Pid,
-    from: Term,
-    half: crate::proc_create::ProcessMonitor,
-) -> Result<(), VmError> {
-    crate::erts_proc_sig_send_from(
+fn send_port_noproc_down(me: Pid, from: Term, half: crate::proc_create::ProcessMonitor) {
+    let _ = crate::erts_proc_sig_send_from(
         from,
         me,
         Signal::MonitorDownHalf {
             half,
             reason: Term::atom(arinsal_term::atoms::NOPROC),
         },
-    )
-    .map_err(|error| VmError::Unsupported(format!("port monitor DOWN: {error}")))
+    );
 }
 
 /// `{Name, Node}` with both atoms and `Node` the local node: the by-name port target.
@@ -1098,9 +1092,9 @@ pub(crate) fn cleanup_sys_tasks(c_p: *mut Process, esdp: &ErtsSchedulerData, mut
 // Port of erts/emulator/beam/bif.c (erts_monitor_opts), OTP-29.1.1.
 pub(crate) fn monitor_options(
     args: &[Term],
-) -> Result<(Term, Option<crate::proc_create::AliasMode>, bool), VmError> {
+) -> Option<(Term, Option<crate::proc_create::AliasMode>, bool)> {
     if args.len() != 3 {
-        return parse_monitor_option_items(&[], "monitor/3");
+        return parse_monitor_option_items(&[]);
     }
     // Option lists are one or two items: keep them off the heap.
     let mut small = [Term::NIL; 4];
@@ -1116,12 +1110,11 @@ pub(crate) fn monitor_options(
             }
             overflow.push(item);
         }
-    })
-    .ok_or_else(|| badarg("monitor/3"))?;
+    })?;
     if overflow.is_empty() {
-        parse_monitor_option_items(&small[..count], "monitor/3")
+        parse_monitor_option_items(&small[..count])
     } else {
-        parse_monitor_option_items(&overflow, "monitor/3")
+        parse_monitor_option_items(&overflow)
     }
 }
 
@@ -1131,15 +1124,14 @@ pub(crate) fn spawn_monitor_options(
     options: Term,
 ) -> Option<(Option<Term>, Option<crate::proc_create::AliasMode>, bool)> {
     let items = list(options)?;
-    let (tag, alias_mode, priority) = parse_monitor_option_items(&items, "spawn_request").ok()?;
+    let (tag, alias_mode, priority) = parse_monitor_option_items(&items)?;
     let tag = (tag != Term::atom(arinsal_term::atoms::DOWN)).then_some(tag);
     Some((tag, alias_mode, priority))
 }
 
 fn parse_monitor_option_items(
     options: &[Term],
-    caller: &str,
-) -> Result<(Term, Option<crate::proc_create::AliasMode>, bool), VmError> {
+) -> Option<(Term, Option<crate::proc_create::AliasMode>, bool)> {
     let mut tag = Term::atom(arinsal_term::atoms::DOWN);
     let mut alias_mode = None;
     let mut priority = false;
@@ -1149,19 +1141,19 @@ fn parse_monitor_option_items(
             continue;
         }
         // SAFETY: Each option is rooted in the caller's heap.
-        let tuple = unsafe { option.tuple_ref() }.ok_or_else(|| badarg(caller))?;
+        let tuple = unsafe { option.tuple_ref() }?;
         if tuple.len() != 2 {
-            return Err(badarg(caller));
+            return None;
         }
         match (tuple.get(0), tuple.get(1)) {
             (Some(key), Some(value)) if key == Term::atom(arinsal_term::atoms::TAG) => tag = value,
             (Some(key), Some(value)) if key == Term::atom(arinsal_term::atoms::ALIAS) => {
-                alias_mode = Some(parse_alias_mode(value).ok_or_else(|| badarg(caller))?);
+                alias_mode = Some(parse_alias_mode(value)?);
             }
-            _ => return Err(badarg(caller)),
+            _ => return None,
         }
     }
-    Ok((tag, alias_mode, priority))
+    Some((tag, alias_mode, priority))
 }
 
 fn parse_alias_mode(term: Term) -> Option<crate::proc_create::AliasMode> {
@@ -1202,7 +1194,7 @@ pub(crate) fn send_noproc_down(
     tag: Term,
     alias_mode: Option<crate::proc_create::AliasMode>,
     priority: bool,
-) -> Result<(), VmError> {
+) {
     // A named target is reported by name; the signal sender is then irrelevant.
     let from = target_pid
         .map(Term::from)
@@ -1225,15 +1217,15 @@ pub(crate) fn send_noproc_down(
         if priority {
             process.prio_item_added(crate::receive::PrioItemType::Monitor);
         }
-        return crate::erts_proc_sig_send_from(
+        let _ = crate::erts_proc_sig_send_from(
             from,
             me,
             Signal::MonitorDownHalf {
                 half: target_half,
                 reason: Term::atom(arinsal_term::atoms::NOPROC),
             },
-        )
-        .map_err(|error| VmError::Unsupported(format!("monitor: {error}")));
+        );
+        return;
     }
     // Port of erts/emulator/beam/bif.c:816-823 (monitor/3, an external pid of this node:
     // ERTS_MON_TYPE_DIST_PROC origin, then erts_proc_sig_send_monitor_down(.., am_noproc)),
@@ -1255,15 +1247,14 @@ pub(crate) fn send_noproc_down(
     if priority {
         process.prio_item_added(crate::receive::PrioItemType::Monitor);
     }
-    crate::erts_proc_sig_send_from(
+    let _ = crate::erts_proc_sig_send_from(
         target,
         me,
         Signal::MonitorDownHalf {
             half: target_half,
             reason: Term::atom(arinsal_term::atoms::NOPROC),
         },
-    )
-    .map_err(|error| VmError::Unsupported(format!("monitor: {error}")))
+    );
 }
 
 /// Send `am_noproc` using the target half returned by a rejected monitor signal.
@@ -1273,21 +1264,20 @@ pub(crate) fn send_noproc_down_half(
     me: Pid,
     target: Pid,
     half: crate::proc_create::ProcessMonitor,
-) -> Result<(), VmError> {
+) {
     let view = half.view();
     let priority = view.prio_ml();
     if priority {
         process.prio_item_added(crate::receive::PrioItemType::Monitor);
     }
-    crate::erts_proc_sig_send_from(
+    let _ = crate::erts_proc_sig_send_from(
         target.into(),
         me,
         Signal::MonitorDownHalf {
             half,
             reason: Term::atom(arinsal_term::atoms::NOPROC),
         },
-    )
-    .map_err(|error| VmError::Unsupported(format!("monitor: {error}")))
+    );
 }
 
 /// The target's answer to an `ERTS_SIG_Q_OP_IS_ALIVE` signal: `{Ref, Alive}` as an ordinary
@@ -1310,8 +1300,10 @@ pub(crate) fn is_process_alive_2(
     esdp: &ErtsSchedulerData,
     pid: Term,
     reference: Term,
-) -> Result<Term, VmError> {
-    let pid = Pid::from_term(pid).ok_or_else(|| badarg("is_process_alive/2"))?;
+) -> Term {
+    let Some(pid) = Pid::from_term(pid) else {
+        return crate::natives::bif::erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+    };
     let c_p = raw::bif_process_fields(std::ptr::from_mut(process).cast());
     let request = crate::process::MessageNode::new_is_alive_request(reference, c_p.pid().into());
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:3027 (erts_proc_sig_send_is_alive_request):
@@ -1324,7 +1316,7 @@ pub(crate) fn is_process_alive_2(
     ) {
         Ok(()) => {
             elevate_sig_handling_prio(process, pid, None);
-            Ok(Term::atom(arinsal_term::atoms::OK))
+            Term::atom(arinsal_term::atoms::OK)
         }
         Err(error) if error.error() == crate::Error::NoProcess => {
             // Port of erl_proc_sig_queue.c:3065-3070: reply `{Ref, false}` to self with
@@ -1334,22 +1326,21 @@ pub(crate) fn is_process_alive_2(
             // marker and `receive {Ref, Res}` never sees it.
             let mut reply = error.into_node();
             Message::is_alive_reply(&mut reply, false);
-            crate::erts_queue_message(esdp, c_p, crate::ERTS_PROC_LOCK_MAIN, reply)
-                .map_err(|error| VmError::Unsupported(format!("alive reply: {error}")))?;
+            let _ = crate::erts_queue_message(esdp, c_p, crate::ERTS_PROC_LOCK_MAIN, reply);
             // Port of erl_bif_info.c:4053-4056: if we have incoming signals, handle them
             // before returning `ok`.
             if c_p.has_incoming_signals() {
-                return Err(VmError::TrapExport(crate::ExportTrap::new(
-                    crate::natives::sys::bif_handle_signals_return_export(),
-                    vec![
-                        pid.to_term().unwrap_or(Term::NIL),
-                        Term::atom(arinsal_term::atoms::OK),
-                    ],
-                )));
+                return crate::natives::sys::handle_signals_from_return(
+                    process,
+                    Term::from(pid),
+                    Term::atom(arinsal_term::atoms::OK),
+                );
             }
-            Ok(Term::atom(arinsal_term::atoms::OK))
+            Term::atom(arinsal_term::atoms::OK)
         }
-        Err(error) => Err(VmError::Unsupported(format!("alive request: {error}"))),
+        Err(_) => {
+            crate::natives::bif::erts_bif_prep_error(process, arinsal_term::exc::EXC_SYSTEM_LIMIT)
+        }
     }
 }
 
@@ -1363,19 +1354,22 @@ pub(crate) fn trace_delivered(
     process: &mut Process,
     esdp: &ErtsSchedulerData,
     target: Term,
-) -> Result<Term, VmError> {
+) -> Term {
     if target != Term::atom(arinsal_term::atoms::ALL) && Pid::from_term(target).is_none() {
-        return Err(badarg("trace_delivered/1"));
+        return crate::natives::bif::erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
     }
     let id = process.next_ref();
     let reference = reference(process, id);
+    let (Ok(owned_target), Ok(owned_ref)) = (to_owned(target), to_owned(reference)) else {
+        return crate::natives::bif::erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+    };
     let reply = arinsal_etf::OwnedTerm::Tuple(vec![
         arinsal_etf::OwnedTerm::Atom("trace_delivered".into()),
-        to_owned(target).map_err(|_| badarg("trace_delivered/1"))?,
-        to_owned(reference).map_err(|_| badarg("trace_delivered/1"))?,
+        owned_target,
+        owned_ref,
     ]);
     trace_delivered_raw::schedule(esdp, reply);
-    Ok(reference)
+    reference
 }
 
 mod trace_delivered_raw;

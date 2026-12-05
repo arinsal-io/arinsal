@@ -20,23 +20,19 @@ struct CountedSend {
 fn message_on_receiver_heap(
     heap: &mut ProcessHeap,
     psd: &mut std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
-    counted: CountedSend,
+    value: Term,
+    words: usize,
     token: Term,
+    token_words: usize,
+    literals: &arinsal_term::LiteralAreas,
 ) -> MessageNode {
-    let CountedSend {
-        value,
-        words,
-        token_words,
-        literals,
-        ..
-    } = counted;
     let mut heap = arinsal_term::HeapReservation::new(heap, words + token_words);
     let mut mp = crate::erts_alloc_message(0);
     crate::trace_bp::adjust_memory_break(psd, -((words + token_words) as i64));
     let term = if words == 0 {
         value
     } else {
-        arinsal_term::copy_struct_litopt_infallible(value, &mut heap, words, &literals)
+        arinsal_term::copy_struct_litopt_infallible(value, &mut heap, words, literals)
     };
     // erl_message.c (erts_send_message): `ERL_MESSAGE_TOKEN(mp) = token`, the token tuple
     // copied by `copy_struct(stoken, seq_trace_size, &hp, ohp)`.
@@ -76,26 +72,19 @@ pub(crate) fn erts_enif_send_copy(
     let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
     let mut state = rp.proc_state().load(std::sync::atomic::Ordering::Relaxed);
     let mut queue = Some(queue);
-    if try_heap {
-        let counted = CountedSend {
-            value: msg,
-            words,
-            token_words: 0,
-            alias_words: 0,
-            literals,
-        };
-        if super::message::erts_alloc_message_heap_state(
+    if try_heap
+        && super::message::erts_alloc_message_heap_state(
             rp,
             current,
             &mut state,
             words,
             |heap, psd| {
-                let node = message_on_receiver_heap(heap, psd, counted, undefined);
+                let node = message_on_receiver_heap(heap, psd, msg, words, undefined, 0, &literals);
                 queue.take().expect("queued once")(node, true);
             },
-        ) {
-            return words;
-        }
+        )
+    {
+        return words;
     }
     let mut node = if state & crate::psflg::OFF_HEAP_MSGQ != 0 {
         Message::node_counted(undefined, msg, words, &literals)
@@ -289,10 +278,18 @@ impl Process {
         receiver_locks: ErtsProcLocks,
         value: Term,
     ) {
-        let token = if crate::seq_trace::has_token(self) {
-            crate::seq_trace::on_send(&raw mut *self, receiver.proc_ref().pid().into(), value)
+        let (token, token_words) = if crate::seq_trace::has_token(self) {
+            std::hint::cold_path();
+            let stoken =
+                crate::seq_trace::on_send(&raw mut *self, receiver.proc_ref().pid().into(), value);
+            let stoken_words = if stoken.is_pointer() {
+                size_object(stoken)
+            } else {
+                0
+            };
+            (stoken, stoken_words)
         } else {
-            Term::NIL
+            (Term::NIL, 0)
         };
         if arinsal_term::validate::active() {
             arinsal_term::validate::check_roots_if_active(
@@ -325,15 +322,6 @@ impl Process {
             } else {
                 0
             };
-            // erts_send_message tests `SEQ_TRACE_TOKEN(sender) == NIL` once.
-            let token_words = size_object(token);
-            let counted = CountedSend {
-                value,
-                words,
-                token_words,
-                alias_words: 0,
-                literals,
-            };
             let current = if receiver_locks & ERTS_PROC_LOCK_MAIN != 0 {
                 Some(std::ptr::from_mut(&mut *self))
             } else {
@@ -345,7 +333,15 @@ impl Process {
                 &mut state,
                 words + token_words,
                 |heap, psd| {
-                    let node = message_on_receiver_heap(heap, psd, counted, token);
+                    let node = message_on_receiver_heap(
+                        heap,
+                        psd,
+                        value,
+                        words,
+                        token,
+                        token_words,
+                        &literals,
+                    );
                     let _ = crate::erts_queue_proc_message(
                         esdp,
                         c_p,
@@ -387,7 +383,7 @@ impl Process {
                 } else {
                     Message::node_heap_frag(sender.into(), value, words, &literals)
                 };
-                node.message_words_mut().set_token(Term::NIL);
+                node.message_words_mut().set_token(token);
                 node
             };
             (node, words)

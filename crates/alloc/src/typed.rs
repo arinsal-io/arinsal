@@ -115,6 +115,8 @@ impl ErtsAlcType {
     pub const DB_HEIR_DATA: Self = Self::named("DB_HEIR_DATA");
     /// ETS segments (`ERTS_ALC_T_DB_SEG`).
     pub const DB_SEG: Self = Self::named("DB_SEG");
+    /// ETS table fixations (`ERTS_ALC_T_DB_FIXATION`).
+    pub const DB_FIXATION: Self = Self::named("DB_FIXATION");
     /// ETS hash fixed-deletion records (`ERTS_ALC_T_DB_FIX_DEL`).
     pub const DB_FIX_DEL: Self = Self::named("DB_FIX_DEL");
     /// ETS stacks (`ERTS_ALC_T_DB_STK`).

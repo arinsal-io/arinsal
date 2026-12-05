@@ -19,7 +19,7 @@ mod named_table;
 pub(in crate::db) use counter::update_counter_record;
 pub use fixation::DetachedFixation;
 pub use fixation::ProcessFixations;
-pub(in crate::db) use fixation::{FixingProcs, db_init_fixlock};
+pub(in crate::db) use fixation::{FixingProcs, SIZEOF_DB_FIXATION, db_init_fixlock};
 pub(in crate::db) use fixdel::{FixedDeletionState, FixedDeletions};
 pub(crate) use hash_table::erts_ets_hash_sizeof_ext_segtab;
 mod suffix;

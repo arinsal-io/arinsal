@@ -448,11 +448,8 @@ fn erlc_fixture(file: &str) -> Vec<u8> {
 }
 
 fn extended_x_ops(bytes: &[u8]) -> std::collections::BTreeSet<String> {
-    fn extended(operand: &arinsal_beamops::SpecificOperand) -> bool {
-        match operand {
-            arinsal_beamops::SpecificOperand::X(index) => *index >= 6,
-            _ => false,
-        }
+    fn extended(operand: &arinsal_beamops::BeamOpArg) -> bool {
+        operand.ty == arinsal_beamops::TAG_X && operand.reg_index() >= 6
     }
     let beam = arinsal_beam::parse(bytes).unwrap();
     arinsal_beamops::transform_module(&beam)

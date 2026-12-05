@@ -252,32 +252,35 @@ impl PtabIdRing {
         // ERTS_PTAB_MAX_SIZE-1 identifiers are ever handed out (erl_ptab.c:470).
         let invalid_pix =
             (layout.max() == PTAB_MAX_SIZE).then(|| layout.data2pix(PTAB_INVALID_DATA));
-        let ring = Self {
+        // Port of erts/emulator/beam/erl_ptab.c:393-463 (erts_ptab_init_table), OTP-29.1.1:
+        // allocate cache-line-aligned `tab` and `free_id_data` in one zeroed block, then fill
+        // `free_id_data` cache line by cache line with non-atomic stores (`erts_atomic_init_nob`).
+        let total_lines = word_count / IX_PER_CACHE_LINE as usize;
+        let words = Box::<[PtabCacheLine]>::new_zeroed_slice(total_lines);
+        // SAFETY: `PtabCacheLine` is `[AtomicPtr<()>; 8]`, whose all-zero representation is
+        // eight null pointers.
+        let mut words = unsafe { words.assume_init() };
+        if !legacy {
+            let slot_lines = (slot_count / IX_PER_CACHE_LINE) as usize;
+            let tab_cache_lines = (layout.max() / IX_PER_CACHE_LINE) as usize;
+            for (cl, line) in words[slot_lines..].iter_mut().enumerate() {
+                for (cli, slot) in line.0.iter_mut().enumerate() {
+                    *slot.get_mut() = (cli * tab_cache_lines + cl) as *mut ();
+                }
+            }
+        }
+        Self {
             layout,
             limit: capacity.clamp(1, layout.max()),
             count: AtomicU32::new(u32::from(invalid_pix.is_some())),
             aid_ix: AtomicU32::new(u32::MAX),
             fid_ix: AtomicU32::new(u32::MAX),
             last_data: AtomicU64::new(u64::MAX),
-            // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_init_table: free_id_data),
-            // OTP-29.1.1.
-            words: (0..word_count / IX_PER_CACHE_LINE as usize)
-                .map(|_| {
-                    PtabCacheLine(std::array::from_fn(
-                        |_| AtomicPtr::new(std::ptr::null_mut()),
-                    ))
-                })
-                .collect(),
+            words,
             slot_count,
             legacy,
             invalid_pix,
-        };
-        if !legacy {
-            for dix in 0..layout.max() {
-                ring.store_ring_word(dix, layout.initial_free_id_data(dix), Ordering::Relaxed);
-            }
         }
-        ring
     }
 
     /// Number of live elements.
@@ -693,5 +696,22 @@ mod tests {
         assert_eq!(PtabLayout::new(1000).max(), 1024);
         assert_eq!(PtabLayout::new(1025).max(), 2048);
         assert_eq!(PtabLayout::new(u32::MAX).max(), PTAB_MAX_SIZE);
+    }
+
+    #[test]
+    fn init_table_populates_free_ring_and_zeroes_slots() {
+        for size in [16, 64, 1024, 1 << 16] {
+            let table = PtabIdRing::new_table(size);
+            let layout = table.layout();
+            for pix in 0..layout.max() {
+                assert!(table.word(pix).load(Ordering::Relaxed).is_null());
+            }
+            for dix in 0..layout.max() {
+                assert_eq!(
+                    table.load_ring_word(dix, Ordering::Relaxed),
+                    layout.initial_free_id_data(dix)
+                );
+            }
+        }
     }
 }

@@ -1,9 +1,9 @@
 //! Intrusive hash-table fixed-deletion records.
 //! Port of erts/emulator/beam/erl_db_hash.c, OTP-29.1.1.
 
+use crate::db::db_alloc::{erts_db_alloc, erts_db_free, ets_misc_mem_add};
 use crate::db::flxctr::FlxCtr;
-use crate::db::{ETS_MISC_MEM_SIZE, MEM_COUNTER_ID};
-use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
+use arinsal_alloc::typed::ErtsAlcType;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicPtr, Ordering};
 
@@ -14,16 +14,15 @@ struct FixedDeletion {
     next: *mut FixedDeletion,
 }
 
-const FIXDEL_SIZE_WORDS: isize = (size_of::<FixedDeletion>() / size_of::<usize>()) as isize;
-
 // Port of erts/emulator/beam/erl_db_hash.c (alloc_fixdel) and erl_db.h (erts_db_alloc), OTP-29.1.1.
 fn alloc_fixdel(counters: &FlxCtr, state: FixedDeletionState) -> NonNull<FixedDeletion> {
-    let bytes = size_of::<FixedDeletion>();
-    let record = erts_alloc_fnf(ErtsAlcType::DB_FIX_DEL, bytes)
-        .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::DB_FIX_DEL, bytes))
-        .cast::<FixedDeletion>();
-    counters.add(MEM_COUNTER_ID, FIXDEL_SIZE_WORDS);
-    ETS_MISC_MEM_SIZE.fetch_add(bytes, Ordering::Relaxed);
+    let record = erts_db_alloc(
+        ErtsAlcType::DB_FIX_DEL,
+        counters,
+        size_of::<FixedDeletion>(),
+    )
+    .cast::<FixedDeletion>();
+    ets_misc_mem_add(size_of::<FixedDeletion>() as isize);
     // SAFETY: this block has the alignment and size of FixedDeletion and has not been published.
     unsafe {
         record.as_ptr().write(FixedDeletion {
@@ -36,9 +35,13 @@ fn alloc_fixdel(counters: &FlxCtr, state: FixedDeletionState) -> NonNull<FixedDe
 
 // Port of erts/emulator/beam/erl_db_hash.c (free_fixdel) and erl_db.h (erts_db_free), OTP-29.1.1.
 fn free_fixdel(counters: &FlxCtr, record: NonNull<FixedDeletion>) {
-    counters.add(MEM_COUNTER_ID, -FIXDEL_SIZE_WORDS);
-    erts_free(ErtsAlcType::DB_FIX_DEL, record.cast());
-    ETS_MISC_MEM_SIZE.fetch_sub(size_of::<FixedDeletion>(), Ordering::Relaxed);
+    erts_db_free(
+        ErtsAlcType::DB_FIX_DEL,
+        counters,
+        record.cast(),
+        size_of::<FixedDeletion>(),
+    );
+    ets_misc_mem_add(-(size_of::<FixedDeletion>() as isize));
 }
 
 /// The `slot`, `all`, and `trap` fields from erts' `FixedDeletion`.

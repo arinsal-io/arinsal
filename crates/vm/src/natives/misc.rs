@@ -2,8 +2,9 @@
 //!
 //! Miscellaneous OTP 29.1.1 BIFs whose state belongs to the VM process layer.
 
+use crate::Process;
+use crate::natives::bif::erts_bif_prep_error;
 use crate::process::Message;
-use crate::{Process, VmError};
 use arinsal_etf::OwnedTerm as O;
 use arinsal_term::{Term, TermBuilder, from_owned, to_owned};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -38,10 +39,10 @@ pub(crate) fn system_profile_clear() {
 
 /// `system_profile_get`.
 // Port of erts/emulator/beam/erl_bif_trace.c:3725 (system_profile_get), OTP-29.1.1.
-pub(crate) fn profile_get(process: &mut Process) -> Result<Term, VmError> {
+pub(crate) fn profile_get(process: &mut Process) -> Term {
     // Port of erts/emulator/beam/erl_bif_trace.c:3725 (system_profile_get), OTP-29.1.1.
     let Some(target) = crate::erl_trace::get_system_profile() else {
-        return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
+        return Term::atom(arinsal_term::atoms::UNDEFINED);
     };
     let enabled = PROFILE_FLAGS.load(Ordering::Relaxed);
     let flags = ["exclusive", "scheduler", "runnable_procs", "runnable_ports"]
@@ -63,25 +64,26 @@ pub(crate) fn profile_get(process: &mut Process) -> Result<Term, VmError> {
         },
     ]);
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-    from_owned(&result, &mut heap).map_err(|_| badarg())
+    from_owned(&result, &mut heap).expect("profile_get builds valid terms")
 }
 
 /// `system_profile_2` body: store the profiler and flags, return the previous setting.
 // Port of erts/emulator/beam/erl_bif_trace.c:3762 (system_profile_2), OTP-29.1.1.
-pub(crate) fn profile_set(process: &mut Process, args: &[Term]) -> Result<Term, VmError> {
+pub(crate) fn profile_set(process: &mut Process, args: &[Term]) -> Term {
     // Port of erts/emulator/beam/erl_bif_trace.c:3762 (system_profile_2), OTP-29.1.1.
-    let target = to_owned(args[0]).map_err(|_| badarg())?;
-    let options = to_owned(args[1]).map_err(|_| badarg())?;
+    let (Ok(target), Ok(options)) = (to_owned(args[0]), to_owned(args[1])) else {
+        return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+    };
     if target == O::Atom("undefined".into()) || options == O::Nil {
-        let previous = profile_get(process)?;
+        let previous = profile_get(process);
         system_profile_clear();
-        return Ok(previous);
+        return previous;
     }
     let O::List { elems, tail } = &options else {
-        return Err(badarg());
+        return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
     };
     if **tail != O::Nil || !matches!(target, O::Pid { .. } | O::Port { .. }) {
-        return Err(badarg());
+        return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
     }
     let allowed = [
         "scheduler",
@@ -96,10 +98,10 @@ pub(crate) fn profile_set(process: &mut Process, args: &[Term]) -> Result<Term, 
     let mut timestamp = Timestamp::Now;
     for option in elems {
         let O::Atom(name) = option else {
-            return Err(badarg());
+            return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
         };
         if !allowed.contains(&name.as_str()) {
-            return Err(badarg());
+            return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
         }
         match name.as_str() {
             "scheduler" => enabled |= PROFILE_SCHEDULER,
@@ -112,11 +114,11 @@ pub(crate) fn profile_set(process: &mut Process, args: &[Term]) -> Result<Term, 
             _ => {}
         }
     }
-    let previous = profile_get(process)?;
+    let previous = profile_get(process);
     crate::erl_trace::set_system_profile(Some(target));
     PROFILE_FLAGS.store(enabled, Ordering::Relaxed);
     PROFILE_TIMESTAMP.store(timestamp_flag(timestamp), Ordering::Relaxed);
-    Ok(previous)
+    previous
 }
 
 /// Build and queue a scheduler transition message without a process lock.
@@ -328,9 +330,11 @@ fn owned_integer(value: i128) -> O {
     i64::try_from(value).map_or_else(|_| O::BigInt(arinsal_etf::BigInt::from(value)), O::Int)
 }
 
-pub(crate) fn string_list_to_float(process: &mut Process, term: Term) -> Result<Term, VmError> {
+pub(crate) fn string_list_to_float(process: &mut Process, term: Term) -> Term {
     // Port of erts/emulator/beam/bif.c:3517 (string_list_to_float_1), OTP-29.1.1.
-    let owned = to_owned(term).map_err(|_| badarg())?;
+    let Ok(owned) = to_owned(term) else {
+        return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+    };
     if owned == O::Nil
         || matches!(&owned, O::List { elems, tail } if elems.is_empty() && **tail == O::Nil)
     {
@@ -352,14 +356,16 @@ pub(crate) fn string_list_to_float(process: &mut Process, term: Term) -> Result<
         );
     };
     if **tail != O::Nil {
-        return Err(badarg());
+        return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
     }
     let mut bytes = Vec::with_capacity(elems.len());
     for item in elems {
         let O::Int(n) = item else {
-            return Err(badarg());
+            return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
         };
-        let byte = u8::try_from(*n).map_err(|_| badarg())?;
+        let Ok(byte) = u8::try_from(*n) else {
+            return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+        };
         bytes.push(byte);
     }
     let Some((token, end)) = scan_string_float(&bytes) else {
@@ -383,7 +389,9 @@ pub(crate) fn string_list_to_float(process: &mut Process, term: Term) -> Result<
     let rest = O::list(bytes[end..].iter().map(|b| O::Int(i64::from(*b))).collect());
     let (rest, float) = {
         let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
-        let rest = from_owned(&rest, &mut heap).map_err(|_| badarg())?;
+        let Ok(rest) = from_owned(&rest, &mut heap) else {
+            return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+        };
         let float = TermBuilder::new(&mut heap).float(number);
         (rest, float)
     };
@@ -480,12 +488,9 @@ fn scan_string_float(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
     }
 }
 
-fn tuple(process: &mut Process, items: &[Term]) -> Result<Term, VmError> {
+fn tuple(process: &mut Process, items: &[Term]) -> Term {
     let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
     TermBuilder::new(&mut heap)
         .tuple(items)
-        .map_err(|_| badarg())
-}
-fn badarg() -> VmError {
-    VmError::Freason(arinsal_term::exc::EXC_BADARG)
+        .expect("tuple allocation")
 }

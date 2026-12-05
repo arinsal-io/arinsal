@@ -1,12 +1,12 @@
-//! Port of `load_code` of erts/emulator/beam/beam_load.c and of `beam_load_emit_op` of
-//! erts/emulator/beam/jit/asm_load.c (OTP-29.1.1): the loop that reads the generic instructions,
-//! runs the transformation engine on the window at the head of the chain, selects the specific
-//! instruction, verifies its operands and hands it to the assembler.
+//! Port of `load_code` of erts/emulator/beam/beam_load.c (OTP-29.1.1): the loop that reads the
+//! generic instructions, runs the transformation engine on the window at the head of the chain,
+//! selects the specific instruction, and hands the `BeamOp` operands directly to
+//! `beam_load_emit_op` (`OpSink::emit`).
 
 use crate::beam_op::*;
 use crate::erts_tables::*;
 use crate::loader_state::{LoaderState, TeResult, erts_transform_engine};
-use crate::{OpSink, SpecificOperand, TransformArena};
+use crate::{OpSink, TransformArena};
 
 /// Why a module cannot be loaded: the `BeamLoadError*` messages of `load_code`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,14 +20,16 @@ impl std::fmt::Display for LoadCodeError {
 
 impl std::error::Error for LoadCodeError {}
 
+#[cold]
+#[inline(never)]
 fn error(message: impl Into<String>) -> LoadCodeError {
     LoadCodeError(message.into())
 }
 
 /// `load_code`: transforms the module's code and hands its specific instructions to `sink`.
+// Port of erts/emulator/beam/beam_load.c:417-680 (load_code), OTP-29.1.1.
 pub(crate) fn load_code<S: OpSink>(
     st: &mut LoaderState<'_>,
-    typed: bool,
     arena: &mut TransformArena,
     sink: &mut S,
 ) -> Result<(), LoadCodeError> {
@@ -48,25 +50,20 @@ pub(crate) fn load_code<S: OpSink>(
         ));
     }
     st.ops = std::mem::take(&mut arena.beam_ops);
-    let result = run(st, typed, &mut arena.operands, sink);
+    let result = run(st, sink);
     arena.beam_ops = std::mem::take(&mut st.ops);
     result
 }
 
-fn run<S: OpSink>(
-    st: &mut LoaderState,
-    typed: bool,
-    operands: &mut Vec<SpecificOperand>,
-    sink: &mut S,
-) -> Result<(), LoadCodeError> {
-    let mut reader = BeamCodeReader::with_atoms(st.beam, st.atoms.clone());
+fn run<S: OpSink>(st: &mut LoaderState, sink: &mut S) -> Result<(), LoadCodeError> {
+    let mut reader = BeamCodeReader::new(st.beam);
     // `last_op_next`: `Some(tail)` is the last operation of the chain, `None` with an empty chain
     // is `&stp->genop`; `tail_unknown` is C's NULL, found again by walking the chain.
     let mut tail: Option<OpId> = None;
     let mut tail_unknown = false;
     'get_next_instr: loop {
         let last_op = reader
-            .next(&mut st.ops, &mut st.literals)
+            .next(&st.atoms, &mut st.ops, &mut st.literals)
             .map_err(|ReadError(message)| error(message))?;
 
         // Create a new generic operation and put it last in the chain.
@@ -115,11 +112,26 @@ fn run<S: OpSink>(
                 }
             }
 
-            // From the collected generic instruction, find the specific instruction.
+            // From the collected generic instruction, find the specific instruction and pass its
+            // `BeamOp` arguments straight to `beam_load_emit_op` (`OpSink::emit`).
             let genop = st.genop.expect("the chain has an instruction");
-            let specific = select_specific(st, genop)?;
-            let is_end = st.ops.op(genop).op == GENOP_INT_CODE_END_0;
-            emit_op(st, genop, specific, typed, operands, sink)?;
+            let ops = std::mem::take(&mut st.ops);
+            let o = ops.op(genop);
+            let op = o.op;
+            let args = o.args();
+            let specific = match select_specific(op, args) {
+                Ok(specific) => specific,
+                Err(err) => {
+                    st.ops = ops;
+                    return Err(err);
+                }
+            };
+            let is_end = op == GENOP_INT_CODE_END_0;
+            let emit_result = sink.emit(st, op as u16, specific as u16, args);
+            st.ops = ops;
+            if let Err(err) = emit_result {
+                return Err(error(err));
+            }
 
             if !is_end {
                 // Delete the generic instruction just loaded.
@@ -142,48 +154,68 @@ fn run<S: OpSink>(
 
 /// The selection of the specific instruction in `load_code` (the BeamAsm variant: the first
 /// specific instruction whose operand masks accept the operands). Returns its index in `OPC`.
-fn select_specific(st: &mut LoaderState, genop: OpId) -> Result<usize, LoadCodeError> {
-    let op = st.ops.op(genop).op as usize;
-    let entry = &GEN_OPC[op];
+// Port of erts/emulator/beam/beam_load.c:498-648 (load_code, specific selection), OTP-29.1.1.
+#[inline(always)]
+fn select_specific(op: i32, args: &[BeamOpArg]) -> Result<usize, LoadCodeError> {
+    let entry = &GEN_OPC[op as usize];
     let num_specific = entry.num_specific;
     if num_specific == 1 {
         // There is only one possible specific instruction. Note that the operands for the
-        // instruction will be verified later.
+        // instruction will be verified in `beam_load_emit_op`.
         return Ok(entry.specific as usize);
     }
-    // Use bit masks to quickly find the most specific of the possible specific instructions
-    // associated with this generic instruction.
-    let mut mask = [0u32; 3];
+    select_specific_multi(op, entry, args)
+}
+
+fn select_specific_multi(
+    op: i32,
+    entry: &GenOpEntry,
+    args: &[BeamOpArg],
+) -> Result<usize, LoadCodeError> {
+    let num_specific = entry.num_specific;
     if num_specific != 0 {
+        // Use bit masks to quickly find the most specific of the possible specific instructions
+        // associated with this generic instruction.
+        let mut mask = [0u32; 3];
         let arity = entry.arity;
         debug_assert!(2 * mask.len() >= arity);
-        for arg in 0..arity {
-            let ty = st.ops.op(genop).a(arg).ty;
-            mask[arg / 2] |= (1u32 << ty) << ((arg % 2) << 4);
+        for (arg, a) in args[..arity].iter().enumerate() {
+            mask[arg / 2] |= (1u32 << a.ty) << ((arg % 2) << 4);
+        }
+        let start = entry.specific as usize;
+        for (offset, opc_entry) in OPC[start..start + num_specific].iter().enumerate() {
+            let m = &opc_entry.mask;
+            if (m[0] & mask[0]) == mask[0]
+                && (m[1] & mask[1]) == mask[1]
+                && (m[2] & mask[2]) == mask[2]
+            {
+                return Ok(start + offset);
+            }
         }
     }
-    for specific in (entry.specific as usize..).take(num_specific) {
-        let m = &OPC[specific].mask;
-        if (m[0] & mask[0]) == mask[0] && (m[1] & mask[1]) == mask[1] && (m[2] & mask[2]) == mask[2]
-        {
-            return Ok(specific);
-        }
-    }
+    select_specific_error(op, entry, args)
+}
 
+#[cold]
+#[inline(never)]
+fn select_specific_error(
+    op: i32,
+    entry: &GenOpEntry,
+    args: &[BeamOpArg],
+) -> Result<usize, LoadCodeError> {
     // No specific instruction found. No specific instructions and no transformations means that
     // the instruction is obsolete.
-    if num_specific == 0 && !entry.transform {
+    if entry.num_specific == 0 && !entry.transform {
         return Err(error(
             "please recompile this module with an OTP 29 compiler",
         ));
     }
     // Some generic instructions have a special error message.
-    match op as i32 {
+    match op {
         GENOP_UNSUPPORTED_GUARD_BIF_3 => {
-            let o = st.ops.op(genop);
             let text = |index: usize| {
                 arinsal_term::global_atoms()
-                    .text(arinsal_term::Atom(o.a(index).val as u32))
+                    .text(arinsal_term::Atom(args[index].val as u32))
                     .unwrap_or("?")
                     .to_owned()
             };
@@ -191,11 +223,11 @@ fn select_specific(st: &mut LoaderState, genop: OpId) -> Result<usize, LoadCodeE
                 "unsupported guard BIF: {}:{}/{}\n",
                 text(0),
                 text(1),
-                o.a(2).val
+                args[2].val
             )))
         }
         GENOP_BAD_BS_MATCH_1 => {
-            let sub_command = st.ops.op(genop).a(0);
+            let sub_command = args[0];
             if sub_command.ty == TAG_A {
                 Err(error(format!(
                     "bs_match: invalid sub instruction '{}' (is this BEAM file generated by a future version of Erlang/OTP?)\n",
@@ -211,215 +243,14 @@ fn select_specific(st: &mut LoaderState, genop: OpId) -> Result<usize, LoadCodeE
     }
 }
 
-/// `BeamLoadVerifyTag`: the tag of an operand must be the one its slot declares.
-fn verify_tag(tag: u8, wanted: u8, slot: char) -> Result<(), LoadCodeError> {
-    if tag == wanted {
-        Ok(())
-    } else {
-        Err(error(format!(
-            "bad tag {} for operand '{slot}'; expected {}",
-            TAG_TO_LETTER[usize::from(tag)],
-            TAG_TO_LETTER[usize::from(wanted)]
-        )))
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// The verification half of `beam_load_emit_op`: each operand of the specific instruction has the
-/// tag its slot in the instruction's signature allows, and what the slot refers to exists. The
-/// operands themselves go on as the loader has them (this runtime's assembler takes untagged
-/// register indexes, byte offsets computed by itself, and import indexes).
-fn verify_operands(
-    st: &mut LoaderState,
-    genop: OpId,
-    specific: usize,
-) -> Result<(), LoadCodeError> {
-    let sign = OPC[specific].sign.as_bytes();
-    let arity = st.ops.op(genop).arity;
-    let mut arg = 0;
-    for &letter in sign {
-        if arg >= arity {
-            return Err(error("too few operands"));
-        }
-        let a = st.ops.op(genop).a(arg);
-        let tag = a.ty;
-        let slot = char::from(letter);
-        match letter {
-            b'n' => verify_tag(tag, TAG_N, slot)?,
-            b'x' => verify_tag(tag, TAG_X, slot)?,
-            b'y' => verify_tag(tag, TAG_Y, slot)?,
-            b'a' => verify_tag(tag, TAG_A, slot)?,
-            // Tagged constant.
-            b'c' => {
-                if !matches!(tag, TAG_I | TAG_A | TAG_N | TAG_Q) {
-                    return Err(error(format!(
-                        "bad tag {} for tagged constant",
-                        TAG_TO_LETTER[usize::from(tag)]
-                    )));
-                }
-            }
-            // Any source (tagged constant or register).
-            b's' => {
-                if !matches!(tag, TAG_X | TAG_Y | TAG_I | TAG_A | TAG_N | TAG_Q) {
-                    return Err(error(format!(
-                        "bad tag {} for general source",
-                        TAG_TO_LETTER[usize::from(tag)]
-                    )));
-                }
-            }
-            // Destination or source register.
-            b'd' | b'S' => {
-                if !matches!(tag, TAG_X | TAG_Y) {
-                    return Err(error(format!(
-                        "bad tag {} for destination",
-                        TAG_TO_LETTER[usize::from(tag)]
-                    )));
-                }
-            }
-            // Untagged integers, the arity and the tuple position, the fun entry.
-            b't' | b'I' | b'W' | b'A' | b'P' | b'F' => verify_tag(tag, TAG_U, slot)?,
-            // Destination label.
-            b'f' => verify_tag(tag, TAG_F, slot)?,
-            // `f` or `p`.
-            b'j' => {
-                if !matches!(tag, TAG_F | TAG_P) {
-                    return Err(error(format!(
-                        "bad tag {}; expected {} or {}",
-                        TAG_TO_LETTER[usize::from(tag)],
-                        TAG_TO_LETTER[usize::from(TAG_F)],
-                        TAG_TO_LETTER[usize::from(TAG_P)]
-                    )));
-                }
-            }
-            // Define label.
-            b'L' => {
-                verify_tag(tag, TAG_U, slot)?;
-                let label = a.val;
-                let count = u64::from(st.beam.code.label_count);
-                if label >= count {
-                    return Err(error(format!(
-                        "invalid label num {label} (0 < label < {count})"
-                    )));
-                }
-                if std::mem::replace(&mut st.labels[label as usize].defined, true) {
-                    return Err(error(format!("label {label} defined more than once")));
-                }
-            }
-            // Export entry, and BIF import.
-            b'e' | b'b' => {
-                verify_tag(tag, TAG_U, slot)?;
-                let index = a.val as usize;
-                if index >= st.imports.len() {
-                    return Err(error(format!("invalid import table index {index}")));
-                }
-                if letter == b'b' && st.bif_imports[index].is_none() {
-                    return Err(error(format!("import {index} not a BIF")));
-                }
-            }
-            // Floating point register.
-            b'l' => verify_tag(tag, TAG_L, slot)?,
-            // Literal.
-            b'q' => verify_tag(tag, TAG_Q, slot)?,
-            // Exception handler.
-            b'H' => verify_tag(tag, TAG_F, slot)?,
-            b'M' | b'i' => {}
-            other => {
-                return Err(error(format!("bad argument tag: {}", char::from(other))));
-            }
-        }
-        arg += 1;
+    #[test]
+    fn select_specific_handles_zero_specific_ops_without_panicking() {
+        let err = select_specific(GENOP_BAD_BS_MATCH_1, &[BeamOpArg::new(TAG_U, 0)])
+            .expect_err("bad_bs_match has no specific op");
+        assert!(err.0.contains("bs_match: invalid operands"), "{err}");
     }
-    // Verify and massage any list arguments according to the primitive tags.
-    while arg < arity {
-        let tag = st.ops.op(genop).a(arg).ty;
-        if !matches!(
-            tag,
-            TAG_I | TAG_N | TAG_A | TAG_V | TAG_U | TAG_F | TAG_X | TAG_Y | TAG_Q
-        ) {
-            return Err(error(format!(
-                "unsupported primitive type '{}'",
-                TAG_TO_LETTER[usize::from(tag)]
-            )));
-        }
-        arg += 1;
-    }
-    Ok(())
-}
-
-/// `beam_load_emit_op`: verifies the operands of the instruction and hands the instruction to
-/// the assembler.
-fn emit_op<S: OpSink>(
-    st: &mut LoaderState,
-    genop: OpId,
-    specific: usize,
-    typed: bool,
-    operands: &mut Vec<SpecificOperand>,
-    sink: &mut S,
-) -> Result<(), LoadCodeError> {
-    let (op, arity) = {
-        let o = st.ops.op(genop);
-        (o.op, o.arity)
-    };
-    verify_operands(st, genop, specific)?;
-    if op == GENOP_I_FUNC_INFO_4 {
-        if st.function_number >= st.beam.code.function_count as usize {
-            return Err(error(format!(
-                "too many functions in module (header said {})",
-                st.beam.code.function_count
-            )));
-        }
-        st.function_number += 1;
-    }
-    // Port of erts/emulator/beam/jit/asm_load.c:741 (beam_load_emit_op, op_int_code_end).
-    if op == GENOP_INT_CODE_END_0 && st.function_number != st.beam.code.function_count as usize {
-        return Err(error(format!(
-            "too few functions ({}) in module (header said {})",
-            st.function_number, st.beam.code.function_count
-        )));
-    }
-    // Port of erts/emulator/beam/jit/asm_load.c (beam_load_emit_op), OTP-29.1.1: every x/y
-    // operand keeps its type index; the emitters decide whether they read it.
-    let use_types = typed;
-    operands.clear();
-    for index in 0..arity {
-        let arg = st.ops.op(genop).a(index);
-        operands.push(operand(arg, use_types)?);
-    }
-    sink.emit(st, op as u16, specific as u16, operands)
-        .map_err(error)
-}
-
-/// The operand of the output for one `BeamOpArg`.
-fn operand(arg: BeamOpArg, keep_type: bool) -> Result<SpecificOperand, LoadCodeError> {
-    Ok(match arg.ty {
-        // Port of erts/emulator/beam/jit/asm_load.c (beam_load_emit_op), OTP-29.1.1:
-        // TAG_u is an ArgWord and stays untyped; only TAG_i denotes a tagged small integer.
-        TAG_U => SpecificOperand::Unsigned(arg.val),
-        TAG_I => SpecificOperand::SmallInt(arg.val as i64),
-        TAG_A => SpecificOperand::Atom(arg.val as u32),
-        TAG_X | TAG_Y => {
-            let index = (arg.val & (MAX_REG - 1)) as u32;
-            let type_index = (arg.val >> REG_TYPE_SHIFT) as u32;
-            match (arg.ty == TAG_X, keep_type && type_index != 0) {
-                (true, false) => SpecificOperand::X(index),
-                (false, false) => SpecificOperand::Y(index),
-                (true, true) => SpecificOperand::TypedX { index, type_index },
-                (false, true) => SpecificOperand::TypedY { index, type_index },
-            }
-        }
-        TAG_F => SpecificOperand::Label(arg.val as u32),
-        TAG_P => SpecificOperand::Label(0),
-        TAG_N => SpecificOperand::Nil,
-        TAG_L => SpecificOperand::FloatRegister(arg.val as u32),
-        TAG_Q => SpecificOperand::Literal(arg.val as i64),
-        // Port of erts/emulator/beam/jit/asm_load.c:604-607 (`case TAG_v: curr->type = 'I'`),
-        // OTP-29.1.1: the arity header of `select_tuple_arity`, kept as the header word.
-        TAG_V => SpecificOperand::ArityVal(arg.val),
-        TAG_O => SpecificOperand::SmallInt(0),
-        other => {
-            return Err(error(format!(
-                "unsupported operand type {}",
-                TAG_TO_LETTER[usize::from(other)]
-            )));
-        }
-    })
 }

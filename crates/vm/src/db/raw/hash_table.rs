@@ -1,9 +1,12 @@
 //! Port of erts/emulator/beam/erl_db_hash.c and erl_db_hash.h, OTP-29.1.1.
 
+use crate::db::db_alloc::{
+    erts_db_alc_mem_update, erts_db_alloc, erts_db_free, erts_schedule_db_free,
+};
+use crate::db::flxctr::FlxCtr;
 use crate::db::hash::{HashBucket, HashNode};
 use crate::db::rwmtx::RwMtx;
-use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_alloc_enomem};
-use arinsal_drv::misc_aux_work::erts_schedule_thr_prgr_later_cleanup_op_from_thread;
+use arinsal_alloc::typed::{ErtsAlcType, erts_free};
 use arinsal_term::Term;
 use arinsal_thr_progress::ErtsThrPrgrLaterOp;
 use std::cell::UnsafeCell;
@@ -47,8 +50,16 @@ fn ext_segtab_of(segtab: *mut *mut Segment) -> *mut ExtSegtab {
         .cast()
 }
 
-fn ext_segtab_words(nsegs: usize) -> usize {
-    erts_ets_hash_sizeof_ext_segtab() + nsegs
+/// `SIZEOF_EXT_SEGTAB(nsegs)`.
+// Port of erts/emulator/beam/erl_db_hash.c (SIZEOF_EXT_SEGTAB), OTP-29.1.1.
+fn sizeof_ext_segtab(nsegs: usize) -> usize {
+    std::mem::offset_of!(ExtSegtab, segtab) + nsegs * size_of::<*mut Segment>()
+}
+
+/// `SIZEOF_SEGMENT(nslots)`: one bucket pointer per slot.
+// Port of erts/emulator/beam/erl_db_hash.c (SIZEOF_SEGMENT), OTP-29.1.1.
+const fn sizeof_segment(nslots: usize) -> usize {
+    nslots * size_of::<Segment>()
 }
 
 /// Words in the extended hash segment directory header before its pointer array.
@@ -61,14 +72,13 @@ fn segment_index(slot: usize) -> usize {
     (slot + EXT_SEGSZ - FIRST_SEGSZ) / EXT_SEGSZ
 }
 
-fn allocate(words: usize) -> AllocBlock {
-    AllocBlock::new(ErtsAlcType::DB_SEG, words)
-        .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::DB_SEG, words * size_of::<u64>()))
-}
-
-fn allocate_segment(slots: usize) -> *mut Segment {
+// Port of erts/emulator/beam/erl_db_hash.c (db_create_hash, alloc_seg: the segment allocation
+// and `sys_memset`), OTP-29.1.1.
+fn allocate_segment(counters: &FlxCtr, slots: usize) -> *mut Segment {
     const { assert!(size_of::<Segment>() == size_of::<u64>()) };
-    let allocation = allocate(slots).into_raw().cast::<Segment>().as_ptr();
+    let allocation = erts_db_alloc(ErtsAlcType::DB_SEG, counters, sizeof_segment(slots))
+        .cast::<Segment>()
+        .as_ptr();
     for index in 0..slots {
         // SAFETY: each index is an uninitialized bucket in this allocation.
         unsafe {
@@ -80,31 +90,29 @@ fn allocate_segment(slots: usize) -> *mut Segment {
     allocation
 }
 
-fn free_segment(segment: *mut Segment, slots: usize) {
+/// `erts_db_free(ERTS_ALC_T_DB_SEG, tb, segp, SIZEOF_SEGMENT(seg_sz))` of an unlinked segment.
+// Port of erts/emulator/beam/erl_db_hash.c (dealloc_seg), OTP-29.1.1.
+fn free_segment(counters: &FlxCtr, segment: *mut Segment, slots: usize) {
+    erts_db_alc_mem_update(counters, sizeof_segment(slots), 0);
+    free_segment_nt(segment, slots);
+}
+
+/// `erts_free(ERTS_ALC_T_DB_SEG, segp)` of a segment whose table counter is going away.
+fn free_segment_nt(segment: *mut Segment, slots: usize) {
     // SAFETY: this unlinked segment owns exactly `slots` initialized buckets and is unreachable
-    // to readers. The original allocation used one heap word per bucket.
+    // to readers.
     unsafe {
         ptr::slice_from_raw_parts_mut(segment, slots).drop_in_place();
-        drop(AllocBlock::from_raw(
-            NonNull::new_unchecked(segment.cast()),
-            ErtsAlcType::DB_SEG,
-            slots,
-        ));
+        erts_free(ErtsAlcType::DB_SEG, NonNull::new_unchecked(segment.cast()));
     }
 }
 
 // Port of erl_db_hash.c (dealloc_ext_segtab), OTP-29.1.1.
 fn dealloc_ext_segtab(data: *mut ()) {
-    let directory = data.cast::<ExtSegtab>();
     // SAFETY: the only owners to call this callback unlink the extended table and exclude readers
-    // by holding the table write lock or waiting for a thread-progress interval.
-    unsafe {
-        drop(AllocBlock::from_raw(
-            NonNull::new_unchecked(data.cast()),
-            ErtsAlcType::DB_SEG,
-            ext_segtab_words((*directory).nsegs),
-        ));
-    }
+    // by holding the table write lock or waiting for a thread-progress interval. The table counter
+    // was updated by `erts_schedule_db_free`.
+    unsafe { erts_free(ErtsAlcType::DB_SEG, NonNull::new_unchecked(data.cast())) };
 }
 
 /// `DbTableHash.segtab`, `first_segtab` and `nsegs`: `segtab` points at `first_segtab` or at the
@@ -125,39 +133,22 @@ unsafe impl Send for Segtab {}
 unsafe impl Sync for Segtab {}
 
 impl Segtab {
-    /// The directory initially contains the one mandatory segment. `segtab` is set by
-    /// `init_in_place` once the table is at its final address.
+    /// The `DbTableHash` segment members as allocated: no segment until `db_create_hash`.
     pub(in crate::db) fn new() -> Self {
         Self {
             segtab: AtomicPtr::new(ptr::null_mut()),
-            first_segtab: [allocate_segment(FIRST_SEGSZ)],
+            first_segtab: [ptr::null_mut()],
             nsegs: AtomicUsize::new(NSEG_1),
         }
     }
 
-    /// `SET_SEGTAB(tb, tb->first_segtab)` in the allocated table; the table never moves again.
+    /// `SET_SEGTAB(tb, tb->first_segtab)` and the first segment's `erts_db_alloc`, in the
+    /// allocated table; the table never moves again.
     // Port of erts/emulator/beam/erl_db_hash.c (db_create_hash), OTP-29.1.1.
-    pub(in crate::db) fn init_in_place(&mut self) {
+    pub(in crate::db) fn init_in_place(&mut self, counters: &FlxCtr) {
         let first = self.first_segtab.as_mut_ptr();
         *self.segtab.get_mut() = first;
-    }
-
-    /// The words of every extended segment table kept on the `prev_segtab` chain.
-    pub(in crate::db) fn ext_segtab_words(&self) -> usize {
-        let mut segtab = self.segtab.load(Ordering::Acquire);
-        let mut nsegs = self.nsegs.load(Ordering::Relaxed);
-        let mut words = 0;
-        while nsegs > NSEG_1 {
-            let est = ext_segtab_of(segtab);
-            // SAFETY: the published directory and its predecessors remain live until thread
-            // progress, or for the duration of the caller's exclusive table borrow.
-            let (count, previous, previous_count) =
-                unsafe { ((*est).nsegs, (*est).prev_segtab, (*est).prev_nsegs) };
-            words += ext_segtab_words(count);
-            segtab = previous;
-            nsegs = previous_count;
-        }
-        words
+        self.first_segtab[0] = allocate_segment(counters, FIRST_SEGSZ);
     }
 
     // Port of erl_db_hash.c (SEGTAB, SLOT_IX_TO_SEG_IX, BUCKET), OTP-29.1.1.
@@ -230,24 +221,25 @@ impl Segtab {
     }
 
     /// Add the segment at `nslots` with the table write lock held.
-    pub(in crate::db) fn alloc_seg(&mut self, nslots: usize) {
+    pub(in crate::db) fn alloc_seg(&mut self, counters: &FlxCtr, nslots: usize) {
         // SAFETY: the exclusive reference excludes every competing resize and bucket access.
-        unsafe { self.alloc_seg_raw(nslots) };
+        unsafe { self.alloc_seg_raw(counters, nslots) };
     }
 
     /// Add the segment at `nslots` while the sole resizer holds `is_resizing`.
     pub(in crate::db) fn alloc_seg_resizing(
         &self,
+        counters: &FlxCtr,
         nslots: usize,
         _resize: &crate::db::hash::ResizeGuard<'_>,
     ) {
         // SAFETY: only the resizer can publish a directory and the new slot indexes cannot be
         // observed by bucket readers until the owner publishes nactive.
-        unsafe { self.alloc_seg_raw(nslots) };
+        unsafe { self.alloc_seg_raw(counters, nslots) };
     }
 
     // Port of erl_db_hash.c (alloc_ext_segtab, alloc_seg), OTP-29.1.1.
-    unsafe fn alloc_seg_raw(&self, nslots: usize) {
+    unsafe fn alloc_seg_raw(&self, counters: &FlxCtr, nslots: usize) {
         let index = segment_index(nslots);
         let mut segtab = self.segtab.load(Ordering::Relaxed);
         let nsegs = self.nsegs.load(Ordering::Relaxed);
@@ -257,8 +249,7 @@ impl Segtab {
             } else {
                 nsegs + NSEG_INC
             };
-            let est = allocate(ext_segtab_words(count))
-                .into_raw()
+            let est = erts_db_alloc(ErtsAlcType::DB_SEG, counters, sizeof_ext_segtab(count))
                 .cast::<ExtSegtab>()
                 .as_ptr();
             // SAFETY: the allocation holds a header plus count pointer words. The old directory
@@ -281,7 +272,11 @@ impl Segtab {
         }
         // SAFETY: index is now within the live directory. The new bucket range is invisible to
         // readers until nactive includes it.
-        unsafe { segtab.add(index).write(allocate_segment(EXT_SEGSZ)) };
+        unsafe {
+            segtab
+                .add(index)
+                .write(allocate_segment(counters, EXT_SEGSZ))
+        };
     }
 
     /// Unlink the top segment with the table write lock held.
@@ -295,7 +290,7 @@ impl Segtab {
         &mut self,
         nslots: usize,
         nactive: usize,
-        counters: &crate::db::flxctr::FlxCtr,
+        counters: &FlxCtr,
     ) -> (usize, isize) {
         let (segment, slots) = if nslots == FIRST_SEGSZ {
             let segment = std::mem::replace(&mut self.first_segtab[0], ptr::null_mut());
@@ -326,14 +321,11 @@ impl Segtab {
             let mut row = buckets[index].get_mut().head.take();
             while let Some(mut object) = row {
                 row = object.prefix.next.take();
-                counters.add(
-                    crate::db::MEM_COUNTER_ID,
-                    -(object.db_size_words() as isize),
-                );
+                crate::db::dbterm::db_free_term(counters, object);
                 records += 1;
             }
         }
-        segment.dealloc_slots(false, slots);
+        segment.dealloc_slots(counters, false, slots);
         (slots, records)
     }
 
@@ -371,8 +363,9 @@ impl Segtab {
 impl Drop for Segtab {
     fn drop(&mut self) {
         debug_assert_eq!(*self.nsegs.get_mut(), NSEG_1);
+        // `free_seg` released the first segment unless the table is freed at emulator exit.
         if !self.first_segtab[0].is_null() {
-            free_segment(self.first_segtab[0], FIRST_SEGSZ);
+            free_segment_nt(self.first_segtab[0], FIRST_SEGSZ);
         }
     }
 }
@@ -386,32 +379,27 @@ pub(in crate::db) struct RemovedSegment {
 impl RemovedSegment {
     /// Release a segment once bucket locks are released, retiring the directory at thread progress.
     // Port of erl_db_hash.c (dealloc_seg), OTP-29.1.1.
-    pub(in crate::db) fn dealloc(self, concurrent: bool) {
-        self.dealloc_slots(concurrent, EXT_SEGSZ);
+    pub(in crate::db) fn dealloc(self, counters: &FlxCtr, concurrent: bool) {
+        self.dealloc_slots(counters, concurrent, EXT_SEGSZ);
     }
 
-    fn dealloc_slots(self, concurrent: bool, slots: usize) {
-        if !self.retired.is_null() {
+    fn dealloc_slots(self, counters: &FlxCtr, concurrent: bool, slots: usize) {
+        if let Some(est) = NonNull::new(self.retired) {
+            // SAFETY: the header has been unlinked; only old readers use it until the later op
+            // frees it, and the embedded later-op node is not queued elsewhere.
+            let (op, bytes) = unsafe {
+                (
+                    &raw mut (*est.as_ptr()).later_op,
+                    sizeof_ext_segtab((*est.as_ptr()).nsegs),
+                )
+            };
             if concurrent {
-                // SAFETY: the header has been unlinked and will only be used by old readers
-                // until the later op frees it. The embedded later-op node is not queued elsewhere.
-                let (op, bytes) = unsafe {
-                    (
-                        &raw mut (*self.retired).later_op,
-                        ext_segtab_words((*self.retired).nsegs) * size_of::<u64>(),
-                    )
-                };
-                erts_schedule_thr_prgr_later_cleanup_op_from_thread(
-                    dealloc_ext_segtab,
-                    self.retired.cast(),
-                    op,
-                    bytes,
-                );
+                erts_schedule_db_free(counters, dealloc_ext_segtab, est.cast(), op, bytes);
             } else {
-                dealloc_ext_segtab(self.retired.cast());
+                erts_db_free(ErtsAlcType::DB_SEG, counters, est.cast(), bytes);
             }
         }
-        free_segment(self.segment, slots);
+        free_segment(counters, self.segment, slots);
     }
 }
 
@@ -476,9 +464,15 @@ unsafe impl Send for HashLocks {}
 unsafe impl Sync for HashLocks {}
 
 impl HashLocks {
-    fn allocate(count: usize, frequent_read: bool, nitems: impl Fn(usize) -> isize) -> Self {
-        let slots = allocate(count * LOCK_SLOT_SIZE / size_of::<u64>())
-            .into_raw()
+    // Port of erts/emulator/beam/erl_db_hash.c (db_create_hash, db_hash_adapt_number_of_locks:
+    // the lock array's `erts_db_alloc` and the `erts_rwmtx_size` of every lock), OTP-29.1.1.
+    fn allocate(
+        counters: &FlxCtr,
+        count: usize,
+        frequent_read: bool,
+        nitems: impl Fn(usize) -> isize,
+    ) -> Self {
+        let slots = erts_db_alloc(ErtsAlcType::DB_SEG, counters, count * LOCK_SLOT_SIZE)
             .cast::<FineLockSlot>();
         for index in 0..count {
             // SAFETY: this allocation has count uninitialized slots with machine-word alignment.
@@ -495,6 +489,11 @@ impl HashLocks {
                     },
                     padding: [0; LOCK_SLOT_SIZE - size_of::<HashLockAndCounter>()],
                 });
+                erts_db_alc_mem_update(
+                    counters,
+                    0,
+                    (*slots.as_ptr().add(index)).entry.lock.erts_rwmtx_size(),
+                );
             };
         }
         Self {
@@ -510,11 +509,41 @@ impl HashLocks {
     }
 
     /// Allocate the initial hash lock array.
-    pub(in crate::db) fn new(count: usize, frequent_read: bool) -> Self {
+    pub(in crate::db) fn new(counters: &FlxCtr, count: usize, frequent_read: bool) -> Self {
         if count == 1 {
             Self { count, slots: None }
         } else {
-            Self::allocate(count, frequent_read, |_| 0)
+            Self::allocate(counters, count, frequent_read, |_| 0)
+        }
+    }
+
+    /// The locks of a coarse table (`tb->nlocks = 1; tb->locks = NULL`).
+    pub(in crate::db) const fn none() -> Self {
+        Self {
+            count: 1,
+            slots: None,
+        }
+    }
+
+    /// The `erts_rwmtx_size` of every lock and the `erts_db_free` of the array.
+    // Port of erts/emulator/beam/erl_db_hash.c (db_free_table_continue_hash,
+    // db_hash_adapt_number_of_locks), OTP-29.1.1.
+    pub(in crate::db) fn free(mut self, counters: &FlxCtr) {
+        if let Some(slots) = self.slots.take() {
+            let entries = self.entries(slots);
+            for entry in entries {
+                erts_db_alc_mem_update(counters, entry.entry.lock.erts_rwmtx_size(), 0);
+            }
+            erts_db_alc_mem_update(counters, self.count * LOCK_SLOT_SIZE, 0);
+            Self::free_array(slots, self.count);
+        }
+    }
+
+    fn free_array(slots: NonNull<FineLockSlot>, count: usize) {
+        // SAFETY: the array owns its count initialized slots; the caller excludes every lock user.
+        unsafe {
+            ptr::slice_from_raw_parts_mut(slots.as_ptr(), count).drop_in_place();
+            erts_free(ErtsAlcType::DB_SEG, slots.cast());
         }
     }
 
@@ -522,12 +551,6 @@ impl HashLocks {
     #[inline(always)]
     pub(in crate::db) fn count(&self) -> usize {
         self.count
-    }
-
-    /// The current array may have switched from frequent-read to normal rwmutexes.
-    pub(in crate::db) fn is_frequent_read(&self) -> bool {
-        self.slots
-            .is_some_and(|slots| self.entries(slots)[0].entry.lock.is_frequent_read())
     }
 
     /// The estimate counter for a hash. OTP keeps all estimates in the first 64 locks.
@@ -560,9 +583,15 @@ impl HashLocks {
 
     /// Replace locks without changing the directory. The first 64 item counters remain in place.
     // Port of erl_db_hash.c (db_hash_adapt_number_of_locks), OTP-29.1.1.
-    pub(in crate::db) fn replace(&mut self, count: usize, frequent_read: bool) -> Self {
+    pub(in crate::db) fn replace(
+        &mut self,
+        counters: &FlxCtr,
+        count: usize,
+        frequent_read: bool,
+    ) -> Self {
         let old = self.entries(self.slots.expect("an adaptive table has fine locks"));
         let new = Self::allocate(
+            counters,
             count,
             frequent_read && count <= LCK_AUTO_MAX_LOCKS_FREQ_READ_RW_LOCKS,
             |index| {
@@ -643,17 +672,10 @@ impl HashLocks {
 
 impl Drop for HashLocks {
     fn drop(&mut self) {
+        // The counters were updated by `free`; an array still here belongs to a table that is
+        // freed at emulator exit.
         if let Some(slots) = self.slots {
-            // SAFETY: the array owns its count initialized slots. Exclusive access during
-            // replacement ensures nobody retains an old lock.
-            unsafe {
-                ptr::slice_from_raw_parts_mut(slots.as_ptr(), self.count).drop_in_place();
-                drop(AllocBlock::from_raw(
-                    slots.cast(),
-                    ErtsAlcType::DB_SEG,
-                    self.count * LOCK_SLOT_SIZE / size_of::<u64>(),
-                ));
-            }
+            Self::free_array(slots, self.count);
         }
     }
 }
@@ -712,7 +734,8 @@ mod tests {
     #[test]
     fn write_statistics_request_growth_and_shrink_when_unfixed() {
         arinsal_difftest::start_test_allocators();
-        let mut locks = HashLocks::new(64, false);
+        let counters = FlxCtr::new(false);
+        let mut locks = HashLocks::new(&counters, 64, false);
         let state = AtomicUsize::new(RESIZE_NORMAL);
         let entry = &locks.entries(locks.slots.unwrap())[0].entry;
         entry.lck_stat.store(LCK_AUTO_GROW_LIMIT, Ordering::Relaxed);
@@ -724,7 +747,7 @@ mod tests {
         entry.lock.write_unlock();
         assert_eq!(state.load(Ordering::Relaxed), RESIZE_GROW);
 
-        drop(locks.replace(128, false));
+        locks.replace(&counters, 128, false).free(&counters);
         state.store(RESIZE_NORMAL, Ordering::Relaxed);
         let entry = &locks.entries(locks.slots.unwrap())[0].entry;
         entry

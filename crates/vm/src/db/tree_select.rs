@@ -130,8 +130,7 @@ impl TreeModifyEnd {
     // Port of erts/emulator/beam/erl_db_tree.c (doit_select_delete), OTP-29.1.1.
     pub(in crate::db) fn free_last_erased(&mut self, counters: &flxctr::FlxCtr) {
         if let Some(row) = self.last_erased.take() {
-            counters.add(MEM_COUNTER_ID, -(row.db_size_words() as isize));
-            drop(row);
+            dbterm::db_free_term(counters, row);
         }
     }
 }
@@ -239,7 +238,10 @@ impl TableReadGuard<'_> {
                         }
                         (SelectModify::Replace, Some(result)) => {
                             catree::SelectModifyAction::Replace(StoredTerm::copy_for_table(
-                                result, compressed, keypos,
+                                Some(counters),
+                                result,
+                                compressed,
+                                keypos,
                             )?)
                         }
                         _ => catree::SelectModifyAction::Keep,

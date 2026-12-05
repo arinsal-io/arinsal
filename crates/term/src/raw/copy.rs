@@ -334,15 +334,15 @@ pub fn store_nc<H: HeapAlloc + ?Sized>(nc: Term, dst: &mut H) -> Term {
     };
     let words = (hdr >> 6) as usize + 1;
     let thing = dst.alloc_halloc(words);
-    let mut htop = thing;
+    let htop = thing;
     let mut res = 0u64;
     match hdr & 63 {
         EXTERNAL_PID | EXTERNAL_PORT | EXTERNAL_REF => {
-            copy_off_heap_thing(objp, hdr, &mut res, &mut htop, dst, false);
+            let _ = copy_off_heap_thing(objp, hdr, &mut res, htop, dst, false);
         }
         REF if crate::is_magic_ref_thing_with_hdr(hdr, word1) => {
             let owner = crate::MagicBin::thing_owner(word1, true);
-            copy_off_heap_thing(objp, hdr, &mut res, &mut htop, dst, true);
+            let _ = copy_off_heap_thing(objp, hdr, &mut res, htop, dst, true);
             dst.link_magic_ref(thing, owner);
         }
         _ => {
@@ -679,12 +679,6 @@ fn copy_struct_into_partial<H: HeapAlloc + ?Sized>(
     copy_struct_into_layout::<H, false>(root, base, available, dst, litopt)
 }
 
-#[cold]
-#[inline(never)]
-fn in_purge_area_cold(areas: &LiteralAreas, address: usize) -> bool {
-    areas.in_purge_area(address)
-}
-
 #[inline(always)]
 fn is_kept_literal(
     address: usize,
@@ -698,7 +692,8 @@ fn is_kept_literal(
     if address.wrapping_sub(literal_start) >= literal_size {
         return false;
     }
-    !in_purge_area_cold(areas, address)
+    std::hint::cold_path();
+    !areas.in_purge_area(address)
 }
 
 fn copy_struct_into_layout<H: HeapAlloc + ?Sized, const REQUIRE_FULL: bool>(
@@ -829,7 +824,7 @@ fn copy_struct_into_layout<H: HeapAlloc + ?Sized, const REQUIRE_FULL: bool>(
                             htop = htop.add(words);
                         }
                         SUB_BITS => {
-                            copy_sub_bits(obj, objp, argp, &mut hbot, dst)?;
+                            hbot = copy_sub_bits(obj, objp, argp, hbot, dst)?;
                         }
                         FUN => {
                             let nfree = ((hdr >> 16) & 255) as usize;
@@ -840,15 +835,15 @@ fn copy_struct_into_layout<H: HeapAlloc + ?Sized, const REQUIRE_FULL: bool>(
                             *argp = Term::from_ptr(dst_fun, 2).0;
                         }
                         EXTERNAL_PID | EXTERNAL_PORT | EXTERNAL_REF => {
-                            copy_off_heap_thing(objp, hdr, argp, &mut htop, dst, false);
+                            htop = copy_off_heap_thing(objp, hdr, argp, htop, dst, false);
                         }
                         MAP => {
-                            copy_map(objp, hdr, argp, &mut htop);
+                            htop = copy_map(objp, hdr, argp, htop);
                         }
                         REF if crate::is_magic_ref_thing_with_hdr(hdr, *objp.add(1)) => {
                             let owner = crate::MagicBin::thing_owner(*objp.add(1), true);
                             let thing = htop;
-                            copy_off_heap_thing(objp, hdr, argp, &mut htop, dst, true);
+                            htop = copy_off_heap_thing(objp, hdr, argp, htop, dst, true);
                             dst.link_magic_ref(thing, owner);
                         }
                         _ => {
@@ -902,10 +897,10 @@ fn copy_struct_into_layout<H: HeapAlloc + ?Sized, const REQUIRE_FULL: bool>(
     }
 }
 
-fn copy_map(objp: *const u64, hdr: u64, argp: *mut u64, htop: &mut *mut u64) {
+fn copy_map(objp: *const u64, hdr: u64, argp: *mut u64, htop: *mut u64) -> *mut u64 {
     // Port of copy.c:910-932. Flatmap words are header, size, keys, values.
     // HAMT heads copy the header then fall through to the node payload.
-    let tp = *htop;
+    let tp = htop;
     let map_type = (hdr >> 6) & 3;
     // SAFETY: the source map is live and `size_object_x` reserved these words.
     unsafe {
@@ -914,22 +909,25 @@ fn copy_map(objp: *const u64, hdr: u64, argp: *mut u64, htop: &mut *mut u64) {
                 let words = (*objp.add(1) as usize) + 3;
                 *argp = Term::from_ptr(tp, 2).0;
                 std::ptr::copy_nonoverlapping(objp, tp, words);
-                *htop = tp.add(words);
+                tp.add(words)
             }
             2 | 3 => {
                 *tp = *objp;
                 let n = 1 + ((hdr >> 16) as u16).count_ones() as usize;
                 std::ptr::copy_nonoverlapping(objp.add(1), tp.add(1), n);
-                *htop = tp.add(1 + n);
                 *argp = Term::from_ptr(tp, 2).0;
+                tp.add(1 + n)
             }
             1 => {
                 let n = 1 + ((hdr >> 16) as u16).count_ones() as usize;
                 std::ptr::copy_nonoverlapping(objp, tp, n);
-                *htop = tp.add(n);
                 *argp = Term::from_ptr(tp, 2).0;
+                tp.add(n)
             }
-            _ => debug_assert!(false, "copy_struct bad hashmap type {map_type}"),
+            _ => {
+                debug_assert!(false, "copy_struct bad hashmap type {map_type}");
+                htop
+            }
         }
     }
 }
@@ -940,24 +938,24 @@ fn copy_off_heap_thing<H: HeapAlloc + ?Sized>(
     objp: *const u64,
     hdr: u64,
     argp: *mut u64,
-    htop: &mut *mut u64,
+    htop: *mut u64,
     dst: &mut H,
     magic_already_retained: bool,
-) {
+) -> *mut u64 {
     // Port of copy.c:882-908 (`L_off_heap_node_container_common`).
     let words = ((hdr >> 6) as usize) + 1;
-    let tp = *htop;
+    let tp = htop;
     // SAFETY: the external or magic thing is live and the destination has `words` free.
     unsafe {
         std::ptr::copy_nonoverlapping(objp, tp, words);
         *argp = Term::from_ptr(tp, 2).0;
-        *htop = tp.add(words);
         if !magic_already_retained {
             let node = Node::ref_raw(*tp.add(1));
             // The copied `next` belongs to the source list; the link below rewrites it.
             *tp.add(2) = 0;
             dst.link_node(tp, node);
         }
+        tp.add(words)
     }
 }
 
@@ -967,9 +965,9 @@ fn copy_sub_bits<H: HeapAlloc + ?Sized>(
     obj: Term,
     objp: *const u64,
     argp: *mut u64,
-    hbot: &mut *mut u64,
+    mut hbot: *mut u64,
     dst: &mut H,
-) -> Result<(), TermError> {
+) -> Result<*mut u64, TermError> {
     // Port of copy.c:812-864. A BinRef is copied with its sub-bits; a match
     // context over a heap bitstring becomes a heap bitstring of that window.
     // SAFETY: `obj` is a live sub-bits. Word 4 is its original boxed term. The
@@ -981,10 +979,9 @@ fn copy_sub_bits<H: HeapAlloc + ?Sized>(
         let uhdr = *underlying;
         if uhdr & 63 == BIN_REF {
             crate::bits::writable_finalize(obj);
-            let to_br = (*hbot).sub(3);
-            *hbot = to_br;
-            let to_sb = (*hbot).sub(5);
-            *hbot = to_sb;
+            let to_br = hbot.sub(3);
+            let to_sb = to_br.sub(5);
+            hbot = to_sb;
             std::ptr::copy_nonoverlapping(underlying, to_br, 3);
             std::ptr::copy_nonoverlapping(objp, to_sb, 5);
             *to_sb.add(4) = Term::from_ptr(to_br, 2).0;
@@ -992,14 +989,14 @@ fn copy_sub_bits<H: HeapAlloc + ?Sized>(
             let (ptr, flags, overhead, owner) =
                 crate::bits::clone_binary_owner(Term::from_ptr(underlying.cast_mut(), 2))?;
             crate::bits::retain_cloned_binary_owner(dst, to_br, ptr, flags, overhead, owner);
-            return Ok(());
+            return Ok(hbot);
         }
         let start = *objp.add(2) as usize;
         let end = *objp.add(3) as usize;
         let bits = end.wrapping_sub(start);
         let words = heap_bits_words(bits);
-        let to = (*hbot).sub(words);
-        *hbot = to;
+        let to = hbot.sub(words);
+        hbot = to;
         *to = (((words - 1) as u64) << 6) | HEAP_BITS;
         *to.add(1) = bits as u64;
         if words > 2 {
@@ -1015,7 +1012,7 @@ fn copy_sub_bits<H: HeapAlloc + ?Sized>(
         }
         *argp = Term::from_ptr(to, 2).0;
     }
-    Ok(())
+    Ok(hbot)
 }
 
 #[inline(always)]
@@ -1155,7 +1152,7 @@ fn copy_term_body<H: HeapAlloc + ?Sized>(
                         }
                     }
                     MAP => {
-                        copy_map(from, header, resp, &mut hp);
+                        hp = copy_map(from, header, resp, hp);
                         if preserve_sharing {
                             cache
                                 .copied
@@ -1181,7 +1178,7 @@ fn copy_term_body<H: HeapAlloc + ?Sized>(
                             }
                             queue.push(original.bits());
                         } else {
-                            copy_sub_bits(source, from, resp, &mut hbot, dst)?;
+                            hbot = copy_sub_bits(source, from, resp, hbot, dst)?;
                             if preserve_sharing {
                                 cache
                                     .copied
@@ -1210,7 +1207,7 @@ fn copy_term_body<H: HeapAlloc + ?Sized>(
                         }
                     }
                     EXTERNAL_PID | EXTERNAL_PORT | EXTERNAL_REF => {
-                        copy_off_heap_thing(from, header, resp, &mut hp, dst, false);
+                        hp = copy_off_heap_thing(from, header, resp, hp, dst, false);
                         if preserve_sharing {
                             cache
                                 .copied
@@ -1242,7 +1239,7 @@ fn copy_term_body<H: HeapAlloc + ?Sized>(
                             crate::heap::load(from.wrapping_add(1)),
                             true,
                         );
-                        copy_off_heap_thing(from, header, resp, &mut hp, dst, true);
+                        hp = copy_off_heap_thing(from, header, resp, hp, dst, true);
                         dst.link_magic_ref(to, owner);
                         if preserve_sharing {
                             cache

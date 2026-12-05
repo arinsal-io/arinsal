@@ -4,74 +4,69 @@
 //! os_unsetenv_1, os_getpid_0, os_set_signal_2), OTP-29.1.1. The environment storage is
 //! `erts_osenv_t` in `crate::erl_osenv`, protected by its process-wide rwlock.
 
-use crate::VmError;
+use super::bif::{bif_badarg, bif_badarg_with_cause, bif_error};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{Term, TermBuilder, TermKind, atoms};
 
-fn native_bytes(term: Term, key: bool) -> Result<Vec<u8>, VmError> {
+fn native_bytes(term: Term, key: bool) -> Option<Vec<u8>> {
     if term.as_atom().is_some() {
-        return Err(super::bif::badarg());
+        return None;
     }
     let mut out = Vec::new();
     if term.classify() == TermKind::Bitstring {
-        let bits =
-            arinsal_term::erl_bits::bitstring_bit_len(term).ok_or_else(super::bif::badarg)?;
+        let bits = arinsal_term::erl_bits::bitstring_bit_len(term)?;
         if !bits.is_multiple_of(8) {
-            return Err(super::bif::badarg());
+            return None;
         }
         out.resize(bits / 8, 0);
-        arinsal_term::erl_bits::copy_binary_range(term, 0, &mut out)
-            .map_err(|_| super::bif::badarg())?;
+        arinsal_term::erl_bits::copy_binary_range(term, 0, &mut out).ok()?;
     } else {
         let mut cursor = term;
         while cursor != Term::NIL {
             if cursor.classify() != TermKind::List {
-                return Err(super::bif::badarg());
+                return None;
             }
             // SAFETY: BIF arguments remain rooted in the active process heap during conversion.
-            let (head, tail) = unsafe { cursor.cons_ref() }.ok_or_else(super::bif::badarg)?;
+            let (head, tail) = unsafe { cursor.cons_ref() }?;
             let code = head
                 .as_small()
                 .and_then(|n| u32::try_from(n).ok())
-                .and_then(char::from_u32)
-                .ok_or_else(super::bif::badarg)?;
+                .and_then(char::from_u32)?;
             let mut encoded = [0; 4];
             out.extend_from_slice(code.encode_utf8(&mut encoded).as_bytes());
             cursor = tail;
         }
     }
     if out.contains(&0) || (key && out.contains(&b'=')) {
-        return Err(super::bif::badarg());
+        return None;
     }
-    std::str::from_utf8(&out).map_err(|_| super::bif::badarg())?;
-    Ok(out)
+    std::str::from_utf8(&out).ok()?;
+    Some(out)
 }
 
-fn filename_term(process: &mut crate::Process, bytes: &[u8]) -> Result<Term, VmError> {
-    let text = std::str::from_utf8(bytes).map_err(|_| super::bif::badarg())?;
+fn filename_term(process: &mut crate::Process, bytes: &[u8]) -> Option<Term> {
+    let text = std::str::from_utf8(bytes).ok()?;
     let mut tail = Term::NIL;
     for ch in text.chars().rev() {
-        let code = Term::small(i64::from(ch as u32)).ok_or_else(super::bif::badarg)?;
+        let code = Term::small(i64::from(ch as u32))?;
         let mut heap = crate::ProcessHeapHandle(&mut process.heap);
         tail = TermBuilder::new(&mut heap).cons(code, tail);
     }
-    Ok(tail)
+    Some(tail)
 }
 
 /// `os:env/0`.
 // Port of erts/emulator/beam/erl_bif_os.c:81-91 (os_getenv_foreach, os_env_0), OTP-29.1.1.
-pub(crate) extern "C" fn env_0(c_p: *mut ProcessHeader, _reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn env_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
     let process = crate::proc_create::raw::process_from_header(c_p);
     let env = crate::erl_osenv::read();
     let mut result = Term::NIL;
     for (key, value) in env.iter() {
-        let key = match filename_term(process, key) {
-            Ok(term) => term,
-            Err(error) => return super::bif::bif_ret(c_p, i, Err(error)),
+        let Some(key) = filename_term(process, key) else {
+            return bif_badarg(c_p);
         };
-        let value = match filename_term(process, value) {
-            Ok(term) => term,
-            Err(error) => return super::bif::bif_ret(c_p, i, Err(error)),
+        let Some(value) = filename_term(process, value) else {
+            return bif_badarg(c_p);
         };
         let mut heap = crate::ProcessHeapHandle(&mut process.heap);
         let pair = TermBuilder::new(&mut heap).tuple2(key, value);
@@ -112,17 +107,16 @@ fn sys_get_pid(buf: &mut [u8; 21]) -> usize {
 
 /// `os:getenv/1`.
 // Port of erts/emulator/beam/erl_bif_os.c:94-111 (os_getenv_1), OTP-29.1.1.
-pub(crate) extern "C" fn getenv_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn getenv_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let process = crate::proc_create::raw::process_from_header(c_p);
     let env = crate::erl_osenv::read();
-    let key = match native_bytes(crate::bif_table::bif_args::<1>(reg)[0], true) {
-        Ok(key) => key,
-        Err(error) => return super::bif::bif_ret(c_p, i, Err(error)),
+    let Some(key) = native_bytes(crate::bif_table::bif_args::<1>(reg)[0], true) else {
+        return bif_badarg(c_p);
     };
     match env.get(&key) {
         Some(value) => match filename_term(process, value) {
-            Ok(value) => crate::native_hooks::raw(value),
-            Err(error) => super::bif::bif_ret(c_p, i, Err(error)),
+            Some(value) => crate::native_hooks::raw(value),
+            None => bif_badarg(c_p),
         },
         None => crate::native_hooks::raw(Term::atom(atoms::FALSE)),
     }
@@ -130,15 +124,11 @@ pub(crate) extern "C" fn getenv_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64
 
 /// `os:putenv/2`.
 // Port of erts/emulator/beam/erl_bif_os.c:113-127 (os_putenv_2), OTP-29.1.1.
-pub(crate) extern "C" fn putenv_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn putenv_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let mut env = crate::erl_osenv::write();
-    let key = match native_bytes(crate::bif_table::bif_args::<1>(reg)[0], true) {
-        Ok(key) => key,
-        Err(error) => return super::bif::bif_ret(c_p, i, Err(error)),
-    };
-    let value = match native_bytes(crate::bif_table::bif_args::<2>(reg)[1], false) {
-        Ok(value) => value,
-        Err(error) => return super::bif::bif_ret(c_p, i, Err(error)),
+    let [key, value] = crate::bif_table::bif_args::<2>(reg);
+    let (Some(key), Some(value)) = (native_bytes(key, true), native_bytes(value, false)) else {
+        return bif_badarg(c_p);
     };
     env.put(&key, &value);
     crate::native_hooks::raw(Term::atom(atoms::TRUE))
@@ -146,11 +136,10 @@ pub(crate) extern "C" fn putenv_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64
 
 /// `os:unsetenv/1`.
 // Port of erts/emulator/beam/erl_bif_os.c:129-143 (os_unsetenv_1), OTP-29.1.1.
-pub(crate) extern "C" fn unsetenv_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn unsetenv_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let mut env = crate::erl_osenv::write();
-    let key = match native_bytes(crate::bif_table::bif_args::<1>(reg)[0], true) {
-        Ok(key) => key,
-        Err(error) => return super::bif::bif_ret(c_p, i, Err(error)),
+    let Some(key) = native_bytes(crate::bif_table::bif_args::<1>(reg)[0], true) else {
+        return bif_badarg(c_p);
     };
     env.unset(&key);
     crate::native_hooks::raw(Term::atom(atoms::TRUE))
@@ -158,19 +147,19 @@ pub(crate) extern "C" fn unsetenv_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u
 
 /// `os:set_signal/2`.
 // Port of erts/emulator/beam/erl_bif_os.c:145-164 (os_set_signal_2), OTP-29.1.1.
-pub(crate) extern "C" fn set_signal_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn set_signal_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let process = crate::proc_create::raw::process_from_header(c_p);
     let [signal, action] = crate::bif_table::bif_args::<2>(reg);
     if action != Term::atom(atoms::IGNORE)
         && action != Term::atom(atoms::DEFAULT)
         && action != Term::atom(atoms::HANDLE)
     {
-        return super::bif::bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT));
+        return bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT));
     }
     match crate::sys_signals::erts_set_signal(process, signal, action) {
         Ok(true) => Term::atom(atoms::OK).word(),
-        Ok(false) => super::bif::bif_badarg(c_p),
-        Err(error) => super::bif::bif_ret(c_p, i, Err(error)),
+        Ok(false) => bif_badarg(c_p),
+        Err(_) => bif_error(c_p, arinsal_term::exc::EXC_UNDEF),
     }
 }
 

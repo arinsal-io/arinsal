@@ -26,7 +26,10 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use arinsal_beam::BeamFile;
-use arinsal_beamops::{OpSink, SpecificOperand, TransformArena};
+use arinsal_beamops::{
+    BeamOpArg, OpSink, TAG_A, TAG_F, TAG_I, TAG_L, TAG_N, TAG_P, TAG_Q, TAG_U, TAG_V, TAG_X, TAG_Y,
+    TransformArena,
+};
 use arinsal_term::{Term, global_atoms};
 
 use super::beam_asm::AsmError;
@@ -108,40 +111,36 @@ fn make_small(value: i64) -> u64 {
     ((value as u64) << 4) | 0xf
 }
 
-fn word(operand: &SpecificOperand, sign: char) -> Result<u64, String> {
-    match operand {
-        SpecificOperand::Unsigned(value) => Ok(*value),
-        other => Err(format!("bad tag {other:?} for '{sign}'; expected u")),
+fn word(operand: BeamOpArg, sign: char) -> Result<u64, String> {
+    if operand.ty == TAG_U {
+        Ok(operand.val)
+    } else {
+        Err(format!("bad tag {} for '{sign}'; expected u", operand.ty))
     }
 }
 
-fn register(beam: &BeamFile, operand: &SpecificOperand) -> Result<ArgVal, String> {
-    let (index, type_index) = match *operand {
-        SpecificOperand::X(index) | SpecificOperand::Y(index) => (index, 0),
-        SpecificOperand::TypedX { index, type_index }
-        | SpecificOperand::TypedY { index, type_index } => {
-            let type_index = match beam.types.as_ref() {
-                Some(types) if (type_index as usize) < types.entries.len() => type_index,
-                Some(types) => {
-                    return Err(format!(
-                        "type index {type_index} out of range ({} entries)",
-                        types.entries.len()
-                    ));
-                }
-                None => 0,
-            };
-            (index, type_index)
-        }
-        _ => return Err(format!("{operand:?} is not a register")),
-    };
+fn register(beam: &BeamFile, operand: BeamOpArg) -> Result<ArgVal, String> {
+    if operand.ty != TAG_X && operand.ty != TAG_Y {
+        return Err(format!("{operand:?} is not a register"));
+    }
+    let index = operand.reg_index();
+    let type_index = operand.reg_type();
+    if type_index != 0
+        && let Some(types) = beam.types.as_ref()
+        && (type_index as usize) >= types.entries.len()
+    {
+        return Err(format!(
+            "type index {type_index} out of range ({} entries)",
+            types.entries.len()
+        ));
+    }
     if index > REG_MASK {
         return Err(format!("register {index} out of range"));
     }
-    Ok(match operand {
-        SpecificOperand::X(_) | SpecificOperand::TypedX { .. } => {
-            ArgVal::typed_x(index, type_index)
-        }
-        _ => ArgVal::typed_y(index, type_index),
+    Ok(if operand.ty == TAG_X {
+        ArgVal::X(operand.val as u32)
+    } else {
+        ArgVal::Y(operand.val as u32)
     })
 }
 
@@ -238,74 +237,66 @@ fn global_assembler() -> (BeamGlobalAssembler, arinsal_x64::exec::CodeMemory) {
 }
 
 /// `beam_load_emit_op` for this module: dummy BIF/export pointers, real literal terms.
-fn massage(
-    beam: &BeamFile,
-    sign: &str,
-    operands: &[SpecificOperand],
-) -> Result<Vec<ArgVal>, String> {
+fn massage(beam: &BeamFile, sign: &str, operands: &[BeamOpArg]) -> Result<Vec<ArgVal>, String> {
     let mut args = Vec::new();
     let mut rest = operands.iter();
     for letter in sign.chars() {
-        let curr = rest
+        let curr = *rest
             .next()
             .ok_or_else(|| format!("operand '{letter}' missing"))?;
-        args.push(match (letter, curr) {
-            ('n', SpecificOperand::Nil) => ArgVal::Immediate(NIL),
-            ('x' | 'd' | 'S' | 's', SpecificOperand::X(_) | SpecificOperand::TypedX { .. })
-            | ('y' | 'd' | 'S' | 's', SpecificOperand::Y(_) | SpecificOperand::TypedY { .. }) => {
+        args.push(match (letter, curr.ty) {
+            ('n', TAG_N) => ArgVal::Immediate(NIL),
+            ('x' | 'd' | 'S' | 's', TAG_X) | ('y' | 'd' | 'S' | 's', TAG_Y) => {
                 register(beam, curr)?
             }
-            ('a' | 'c' | 's', SpecificOperand::Atom(index)) => ArgVal::Immediate(atom_word(*index)),
-            ('c' | 's', SpecificOperand::SmallInt(value)) => ArgVal::Immediate(make_small(*value)),
-            ('c' | 's', SpecificOperand::Nil) => ArgVal::Immediate(NIL),
-            ('c' | 's' | 'q', SpecificOperand::Literal(index)) => ArgVal::Literal(*index),
-            ('t' | 'I' | 'W', operand) => ArgVal::Word(word(operand, letter)?),
-            ('A', operand) => ArgVal::Word(word(operand, letter)? << 6),
-            ('f' | 'j', SpecificOperand::Label(label)) => ArgVal::Label(*label),
-            ('L', operand) => ArgVal::Label(
-                u32::try_from(word(operand, letter)?).map_err(|_| "label number overflow")?,
+            ('a' | 'c' | 's', TAG_A) => ArgVal::Immediate(atom_word(curr.val as u32)),
+            ('c' | 's', TAG_I) => ArgVal::Immediate(make_small(curr.val as i64)),
+            ('c' | 's', TAG_N) => ArgVal::Immediate(NIL),
+            ('c' | 's' | 'q', TAG_Q) => ArgVal::Literal(curr.val as i64),
+            ('t' | 'I' | 'W', _) => ArgVal::Word(word(curr, letter)?),
+            ('A', _) => ArgVal::Word(word(curr, letter)? << 6),
+            ('f' | 'j', TAG_F) => ArgVal::Label(curr.val as u32),
+            ('j', TAG_P) => ArgVal::Label(0),
+            ('L', _) => ArgVal::Label(
+                u32::try_from(word(curr, letter)?).map_err(|_| "label number overflow")?,
             ),
-            ('e', operand) => {
-                let index = word(operand, letter)?;
+            ('e', _) => {
+                let index = word(curr, letter)?;
                 if index >= beam.imports.len() as u64 {
                     return Err(format!("invalid import table index {index}"));
                 }
                 ArgVal::Export(index as u32)
             }
-            ('b', operand) => {
-                let index = word(operand, letter)?;
+            ('b', _) => {
+                let index = word(curr, letter)?;
                 if index >= beam.imports.len() as u64 {
                     return Err(format!("invalid import table index {index}"));
                 }
                 ArgVal::Word(TEST_FUNCTION_POINTER as u64)
             }
-            ('P', operand) => ArgVal::Word((word(operand, letter)? + 1) * 8),
-            ('l', SpecificOperand::FloatRegister(index)) => ArgVal::FReg(index * 8),
-            ('F', operand) => ArgVal::FunEntry(
-                u32::try_from(word(operand, letter)?).map_err(|_| "lambda index overflow")?,
+            ('P', _) => ArgVal::Word((word(curr, letter)? + 1) * 8),
+            ('l', TAG_L) => ArgVal::FReg((curr.val as u32) * 8),
+            ('F', _) => ArgVal::FunEntry(
+                u32::try_from(word(curr, letter)?).map_err(|_| "lambda index overflow")?,
             ),
-            ('H', SpecificOperand::Label(label)) => ArgVal::Catch(*label),
-            ('M', operand) => ArgVal::BytePtr(word(operand, letter)?),
-            ('i', SpecificOperand::SmallInt(value)) => ArgVal::Immediate(*value as u64),
-            ('i', SpecificOperand::Unsigned(value)) => ArgVal::Immediate(*value),
-            ('i', SpecificOperand::Atom(index)) => ArgVal::Immediate(atom_word(*index)),
-            (letter, other) => return Err(format!("bad tag {other:?} for '{letter}'")),
+            ('H', TAG_F) => ArgVal::Catch(curr.val as u32),
+            ('M', _) => ArgVal::BytePtr(word(curr, letter)?),
+            ('i', TAG_I | TAG_U) => ArgVal::Immediate(curr.val),
+            ('i', TAG_A) => ArgVal::Immediate(atom_word(curr.val as u32)),
+            (letter, other) => return Err(format!("bad tag {other} for '{letter}'")),
         });
     }
-    for curr in rest {
-        args.push(match curr {
-            SpecificOperand::SmallInt(value) => ArgVal::Immediate(make_small(*value)),
-            SpecificOperand::Nil => ArgVal::Immediate(NIL),
-            SpecificOperand::Atom(index) => ArgVal::Immediate(atom_word(*index)),
-            SpecificOperand::Unsigned(value) => ArgVal::Word(*value),
-            SpecificOperand::ArityVal(header) => ArgVal::Immediate(*header),
-            SpecificOperand::Label(label) => ArgVal::Label(*label),
-            SpecificOperand::X(_)
-            | SpecificOperand::TypedX { .. }
-            | SpecificOperand::Y(_)
-            | SpecificOperand::TypedY { .. } => register(beam, curr)?,
-            SpecificOperand::Literal(index) => ArgVal::Literal(*index),
-            other => return Err(format!("unsupported primitive type {other:?}")),
+    for &curr in rest {
+        args.push(match curr.ty {
+            TAG_I => ArgVal::Immediate(make_small(curr.val as i64)),
+            TAG_N => ArgVal::Immediate(NIL),
+            TAG_A => ArgVal::Immediate(atom_word(curr.val as u32)),
+            TAG_U => ArgVal::Word(curr.val),
+            TAG_V => ArgVal::Immediate(curr.val),
+            TAG_F => ArgVal::Label(curr.val as u32),
+            TAG_X | TAG_Y => register(beam, curr)?,
+            TAG_Q => ArgVal::Literal(curr.val as i64),
+            other => return Err(format!("unsupported primitive type {other}")),
         });
     }
     Ok(args)
@@ -330,7 +321,7 @@ impl OpSink for Loader<'_> {
         state: &mut arinsal_beamops::LoaderState<'_>,
         _op: u16,
         specific: u16,
-        operands: &[SpecificOperand],
+        operands: &[BeamOpArg],
     ) -> Result<(), String> {
         let info = arinsal_beamops::specific_op_info(specific).ok_or("no specific op")?;
         let args = massage(self.beam, info.sign, operands)?;
@@ -342,13 +333,14 @@ impl OpSink for Loader<'_> {
                 .set_send_target(TEST_EXPORT_POINTER, TEST_FUNCTION_POINTER);
         }
         if info.name.starts_with("i_func_info")
-            && let Some(SpecificOperand::Atom(name)) = operands.get(2)
-            && let Some(SpecificOperand::Unsigned(arity)) = operands.get(3)
+            && let Some(name_op) = operands.get(2).filter(|op| op.ty == TAG_A)
+            && let Some(arity_op) = operands.get(3).filter(|op| op.ty == TAG_U)
         {
             let function = arinsal_term::global_atoms()
-                .text(arinsal_term::Atom(*name))
+                .text(arinsal_term::Atom(name_op.val as u32))
                 .unwrap_or("?");
             let module = self.beam.module.as_str();
+            let arity = arity_op.val;
             self.function = format!("{module}:{function}/{arity}");
         }
         let start = self.ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
@@ -483,7 +475,7 @@ fn assemble(ga: &BeamGlobalAssembler, beam: &BeamFile) -> Result<(Vec<u8>, Vec<O
         spans: Vec::new(),
         function: String::new(),
     };
-    arinsal_beamops::load_code(beam, false, true, &mut TransformArena::new(), &mut loader)
+    arinsal_beamops::load_code(beam, false, &mut TransformArena::new(), &mut loader)
         .map_err(|error| error.to_string())?;
     let spans = std::mem::take(&mut loader.spans);
     drop(loader);

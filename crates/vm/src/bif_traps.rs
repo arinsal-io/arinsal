@@ -135,18 +135,16 @@ mod export_trap_tests {
             .unwrap();
         let false_atom = Term::atom(global_atoms().intern("false").unwrap());
         let true_atom = Term::atom(global_atoms().intern("true").unwrap());
-        let trap = crate::ExportTrap::new(
-            crate::signals::flush_monitor_messages_export(),
-            vec![tuple, false_atom, true_atom],
-        );
+        let entry = crate::signals::flush_monitor_messages_export();
+        let args = [tuple, false_atom, true_atom];
         let mut reg = vec![Term::NIL; 8];
-        crate::natives::bif::erts_bif_prep_trap(&mut process, &mut reg, trap.entry, &trap.args);
+        crate::natives::bif::erts_bif_prep_trap(&mut process, &mut reg, entry, &args);
         assert!(process.heap.gc_enabled(), "export traps keep GC enabled");
 
         // A collection while the process is scheduled out (copy_out_registers, then
         // copy_in_registers at the next schedule-in): the saved X registers are the roots.
         let live = usize::from(process.heap.abi.arity);
-        similar_asserts::assert_eq!(live, trap.args.len());
+        similar_asserts::assert_eq!(live, args.len());
         process.copy_out_registers(&reg);
         crate::proc_create::raw::collect_arg_reg(&mut process, live);
         reg.fill(Term::NIL);
@@ -158,7 +156,7 @@ mod export_trap_tests {
         );
         similar_asserts::assert_eq!(
             process.heap.abi.current,
-            std::ptr::from_ref(&trap.entry.info.mfa).cast()
+            std::ptr::from_ref(&entry.info.mfa).cast()
         );
         similar_asserts::assert_eq!(process.heap.abi.exc.freason, arinsal_term::exc::TRAP);
         similar_asserts::assert_eq!(

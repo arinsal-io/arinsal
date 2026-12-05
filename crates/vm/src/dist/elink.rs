@@ -170,7 +170,7 @@ pub(super) fn incoming_link(
     handle: u64,
     remote: Term,
     to: Term,
-) -> Result<(), crate::VmError> {
+) -> Result<(), u64> {
     let (_node, connection_id, mld) = connection_of_handle(handle).ok_or_else(badarg)?;
     if let Some(to) = Pid::from_term(to) {
         let (proc_half, dist_half) =
@@ -292,7 +292,7 @@ pub(super) fn incoming_unlink(
     remote: Term,
     to: Pid,
     ack: bool,
-) -> Result<(), crate::VmError> {
+) -> Result<(), u64> {
     let (_node, connection_id, mld) = connection_of_handle(handle).ok_or_else(badarg)?;
     let op = Box::new(crate::DistUnlinkOp {
         nodename: mld.nodename,
@@ -406,7 +406,7 @@ pub(super) fn link_external(
     dep: &node_tables::DistEntryRef,
     target: Term,
     priority: bool,
-) -> Result<Term, crate::VmError> {
+) -> Result<Term, u64> {
     let remote = target;
     let me = process
         .self_pid()
@@ -535,7 +535,7 @@ pub(super) fn unlink_external(
     process: &mut crate::Process,
     dep: &node_tables::DistEntryRef,
     target: Term,
-) -> Result<Term, crate::VmError> {
+) -> Result<Term, u64> {
     let id = process.next_ref();
     let (connection_id, was_priority) = {
         let Some(mut link) = process.links.get_external_mut(target) else {

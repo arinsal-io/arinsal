@@ -2,6 +2,7 @@
 //!
 // Port of erts/emulator/beam/erl_cpu_topology.c.
 
+use crate::natives::bif::erts_bif_prep_error;
 use crate::{Process, VmError};
 use arinsal_term::{Term, global_atoms};
 use std::collections::HashSet;
@@ -97,16 +98,16 @@ impl CpuGroupsMap {
 
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_get_decentralized_counter_groups_map,
 // get_cpu_groups_map), OTP-29.1.1.
-pub(super) fn decentralized_counter_groups_map(process: &mut Process) -> Result<Term, VmError> {
+pub(super) fn decentralized_counter_groups_map(process: &mut Process) -> Term {
     let pairs = read_topology().decentralized_counter_groups_map.pairs();
-    Ok(super::sys::cpu_groups_term(process, pairs))
+    super::sys::cpu_groups_term(process, pairs)
 }
 
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_get_reader_groups_map,
 // get_cpu_groups_map), OTP-29.1.1.
-pub(super) fn reader_groups_map(process: &mut Process) -> Result<Term, VmError> {
+pub(super) fn reader_groups_map(process: &mut Process) -> Term {
     let pairs = read_topology().reader_groups_map.pairs();
-    Ok(super::sys::cpu_groups_term(process, pairs))
+    super::sys::cpu_groups_term(process, pairs)
 }
 
 /// `ErtsCpuRelation` of `scheduler2cpu_map`: the CPU a scheduler should bind to and the one
@@ -218,12 +219,14 @@ pub(crate) fn erts_init_cpu_topology(scheduler: &crate::Scheduler) -> Result<(),
         reader_groups(scheduler.worker_count()),
         data.user_cpudata.as_ref(),
         &data.system_cpudata,
-    )?;
+    )
+    .map_err(|_| VmError::Unsupported("invalid cpu topology".into()))?;
     data.decentralized_counter_groups_map = make_cpu_groups_map(
         crate::db::flxctr::decentralized_counter_groups(),
         data.user_cpudata.as_ref(),
         &data.system_cpudata,
-    )?;
+    )
+    .map_err(|_| VmError::Unsupported("invalid cpu topology".into()))?;
     if data.cpu_bind_order.is_unbound() {
         return Ok(());
     }
@@ -272,10 +275,7 @@ pub(super) fn used_cpudata() -> Vec<arinsal_alloc::cpuinfo::CpuTopologyEntry> {
 /// `erts_get_cpu_topology_term` for the `used`, `defined`, and `detected` selectors.
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_get_cpu_topology_term,
 // get_cpu_topology_term), OTP-29.1.1.
-pub(crate) fn system_info_topology_item(
-    process: &mut Process,
-    selector: Term,
-) -> Option<Result<Term, VmError>> {
+pub(crate) fn system_info_topology_item(process: &mut Process, selector: Term) -> Option<Term> {
     if selector
         .as_atom()
         .and_then(|atom| global_atoms().text(atom))
@@ -298,43 +298,40 @@ pub(crate) fn system_info_topology_item(
         ("cpu_topology", "detected") => Some(get_detected_cpu_topology_term(process)),
         ("cpu_topology", "defined") => Some(get_defined_cpu_topology_term(process)),
         ("cpu_topology", "used") => Some(get_used_cpu_topology_term(process)),
-        ("cpu_topology", _) => Some(Err(super::sys::badarg())),
+        ("cpu_topology", _) => Some(erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG)),
         _ => None,
     }
 }
 
-fn get_used_cpu_topology_term(process: &mut Process) -> Result<Term, VmError> {
+fn get_used_cpu_topology_term(process: &mut Process) -> Term {
     let data = read_topology();
     get_used_cpu_topology_term_locked(process, &data)
 }
 
-fn get_used_cpu_topology_term_locked(
-    process: &mut Process,
-    data: &CpuTopologyData,
-) -> Result<Term, VmError> {
+fn get_used_cpu_topology_term_locked(process: &mut Process, data: &CpuTopologyData) -> Term {
     match &data.user_cpudata {
         Some(topology) => arinsal_term::from_owned(
             topology,
             &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
         )
-        .map_err(|_| super::sys::badarg()),
+        .unwrap_or_else(|_| erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG)),
         None => topology_term(process, &data.system_cpudata),
     }
 }
 
-fn get_defined_cpu_topology_term(process: &mut Process) -> Result<Term, VmError> {
+fn get_defined_cpu_topology_term(process: &mut Process) -> Term {
     let data = read_topology();
     match &data.user_cpudata {
         Some(topology) => arinsal_term::from_owned(
             topology,
             &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
         )
-        .map_err(|_| super::sys::badarg()),
-        None => Ok(Term::atom(arinsal_term::atoms::UNDEFINED)),
+        .unwrap_or_else(|_| erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG)),
+        None => Term::atom(arinsal_term::atoms::UNDEFINED),
     }
 }
 
-fn get_detected_cpu_topology_term(process: &mut Process) -> Result<Term, VmError> {
+fn get_detected_cpu_topology_term(process: &mut Process) -> Term {
     let data = read_topology();
     topology_term(process, &data.system_cpudata)
 }
@@ -343,10 +340,10 @@ fn get_detected_cpu_topology_term(process: &mut Process) -> Result<Term, VmError
 fn topology_term(
     process: &mut Process,
     entries: &[arinsal_alloc::cpuinfo::CpuTopologyEntry],
-) -> Result<Term, VmError> {
+) -> Term {
     use arinsal_etf::OwnedTerm as O;
     if entries.is_empty() {
-        return Ok(Term::atom(arinsal_term::atoms::UNDEFINED));
+        return Term::atom(arinsal_term::atoms::UNDEFINED);
     }
     fn level(entry: &arinsal_alloc::cpuinfo::CpuTopologyEntry, depth: usize) -> i32 {
         match depth {
@@ -418,37 +415,45 @@ fn topology_term(
         &owned,
         &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
     )
-    .map_err(|_| super::sys::badarg())
+    .unwrap_or_else(|_| erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG))
 }
 
 /// `erts_set_cpu_topology`: replaces `user_cpudata` under `cpuinfo_rwmtx`.
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_set_cpu_topology), OTP-29.1.1.
-pub(crate) fn set_cpu_topology(process: &mut Process, value: Term) -> Result<Term, VmError> {
-    let scheduler = process
-        .runtime()
-        .scheduler()
-        .map_err(|_| super::sys::badarg())?;
+pub(crate) fn set_cpu_topology(process: &mut Process, value: Term) -> Term {
+    let Ok(scheduler) = process.runtime().scheduler() else {
+        return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+    };
     let mut data = write_topology();
-    let previous = get_used_cpu_topology_term_locked(process, &data)?;
+    let previous = get_used_cpu_topology_term_locked(process, &data);
+    if previous.is_non_value() {
+        return previous;
+    }
     let new = if value == Term::atom(arinsal_term::atoms::UNDEFINED) {
         None
     } else {
-        let owned = arinsal_term::to_owned(value).map_err(|_| super::sys::badarg())?;
+        let Ok(owned) = arinsal_term::to_owned(value) else {
+            return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+        };
         if !valid_cpu_topology(&owned) {
-            return Err(super::sys::badarg());
+            return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
         }
         Some(canonical_cpu_topology(owned))
     };
-    let reader_groups_map = make_cpu_groups_map(
+    let Ok(reader_groups_map) = make_cpu_groups_map(
         reader_groups(scheduler.worker_count()),
         new.as_ref(),
         &data.system_cpudata,
-    )?;
-    let decentralized_counter_groups_map = make_cpu_groups_map(
+    ) else {
+        return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+    };
+    let Ok(decentralized_counter_groups_map) = make_cpu_groups_map(
         crate::db::flxctr::decentralized_counter_groups(),
         new.as_ref(),
         &data.system_cpudata,
-    )?;
+    ) else {
+        return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+    };
     data.user_cpudata = new;
     data.reader_groups_map = reader_groups_map;
     data.decentralized_counter_groups_map = decentralized_counter_groups_map;
@@ -456,12 +461,12 @@ pub(crate) fn set_cpu_topology(process: &mut Process, value: Term) -> Result<Ter
     write_schedulers_bind_change(&mut data, &bindings);
     drop(data);
     scheduler.erts_sched_notify_check_cpu_bind();
-    Ok(previous)
+    previous
 }
 
 /// `erts_bind_schedulers`: updates the protected bind order and scheduler CPU map.
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_bind_schedulers), OTP-29.1.1.
-pub(crate) fn bind_schedulers(process: &mut Process, value: Term) -> Result<Term, VmError> {
+pub(crate) fn bind_schedulers(process: &mut Process, value: Term) -> Term {
     #[cfg(target_os = "linux")]
     {
         const NAMES: &[&str] = &[
@@ -476,28 +481,31 @@ pub(crate) fn bind_schedulers(process: &mut Process, value: Term) -> Result<Term
             "unbound",
         ];
         let Some(name) = super::sys::atom_name(value).filter(|name| NAMES.contains(name)) else {
-            return Err(super::sys::badarg());
+            return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
         };
         let order = CpuBindOrder::from_system_flag(name).expect("validated scheduler bind type");
         let runtime = process.runtime();
-        let scheduler = runtime.scheduler().map_err(|_| super::sys::badarg())?;
+        let Ok(scheduler) = runtime.scheduler() else {
+            return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+        };
         let mut data = write_topology();
         let old = data.cpu_bind_order;
-        let bindings = scheduler_bindings_for_order(&data, order, scheduler.worker_count())
-            .ok_or_else(super::sys::badarg)?;
+        let Some(bindings) = scheduler_bindings_for_order(&data, order, scheduler.worker_count())
+        else {
+            return erts_bif_prep_error(process, arinsal_term::exc::EXC_BADARG);
+        };
         write_schedulers_bind_change(&mut data, &bindings);
         data.cpu_bind_order = order;
         drop(data);
         scheduler.erts_sched_notify_check_cpu_bind();
-        Ok(crate::atom_cache::put(old.sort_name()))
+        crate::atom_cache::put(old.sort_name())
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = process;
         if value == crate::atom_cache::put("unbound") {
-            Ok(crate::atom_cache::put("unbound"))
+            crate::atom_cache::put("unbound")
         } else {
-            Err(VmError::Freason(arinsal_term::exc::EXC_NOTSUP))
+            erts_bif_prep_error(process, arinsal_term::exc::EXC_NOTSUP)
         }
     }
 }
@@ -512,7 +520,7 @@ fn make_cpu_groups_map(
     groups: usize,
     user_cpudata: Option<&arinsal_etf::OwnedTerm>,
     system_cpudata: &[arinsal_alloc::cpuinfo::CpuTopologyEntry],
-) -> Result<CpuGroupsMap, VmError> {
+) -> Result<CpuGroupsMap, u64> {
     if groups == 0 {
         return Ok(CpuGroupsMap::default());
     }

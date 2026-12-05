@@ -6,9 +6,9 @@
 //! The PCRE2 restart state lives in a magic binary; `re:run` traps through the
 //! ordinary `erlang:re_run_trap/3` bif_table export.
 
+use crate::Process;
 use crate::bif_table::bif_args;
-use crate::natives::bif::{bif_badarg, bif_badarg_with_cause, bif_ret, bif_system_limit};
-use crate::{ExportTrap, Process, VmError};
+use crate::natives::bif::{bif_badarg, bif_badarg_with_cause, bif_system_limit, bif_trap_export};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermError, atoms};
@@ -102,7 +102,7 @@ pub(crate) extern "C" fn re_run_trap_3(c_p: *mut ProcessHeader, reg: *mut u64, i
 
 /// Runs the PCRE2 slice and reports its BIF result through the ordinary native ABI.
 // Port of erts/emulator/beam/erl_bif_re.c (re_run), OTP-29.1.1.
-fn run(c_p: *mut ProcessHeader, i: u64, name: &str, args: &[Term], restart: Option<Term>) -> u64 {
+fn run(c_p: *mut ProcessHeader, _i: u64, name: &str, args: &[Term], restart: Option<Term>) -> u64 {
     let process = crate::proc_create::raw::process_from_header(c_p);
     let reds_initial = process.heap.abi.fcalls.clamp(1, CONTEXT_REDS);
     let loop_limit = arinsal_re::loop_limit_for_reductions(reds_initial);
@@ -135,25 +135,20 @@ fn run(c_p: *mut ProcessHeader, i: u64, name: &str, args: &[Term], restart: Opti
                 arinsal_re::Progress::Done(value) => crate::native_hooks::raw(value),
                 arinsal_re::Progress::Yield(restart) => {
                     crate::bif_traps::vbump_all_reds(process);
-                    let trap =
-                        ExportTrap::new(re_run_trap_export(), vec![args[0], args[1], restart]);
-                    bif_ret(c_p, i, Err(VmError::TrapExport(trap)))
+                    bif_trap_export(process, re_run_trap_export(), &[args[0], args[1], restart])
                 }
             }
         }
         arinsal_re::RunDispatch::Global(arinsal_re::GlobalRun::Return(value)) => {
             crate::native_hooks::raw(value)
         }
-        arinsal_re::RunDispatch::Global(arinsal_re::GlobalRun::UnicodeTrap) => {
-            let trap = ExportTrap::new(
-                re_urun_export(),
-                vec![args[0], args[1], args.get(2).copied().unwrap_or(Term::NIL)],
-            );
-            bif_ret(c_p, i, Err(VmError::TrapExport(trap)))
-        }
+        arinsal_re::RunDispatch::Global(arinsal_re::GlobalRun::UnicodeTrap) => bif_trap_export(
+            process,
+            re_urun_export(),
+            &[args[0], args[1], args.get(2).copied().unwrap_or(Term::NIL)],
+        ),
         arinsal_re::RunDispatch::Global(arinsal_re::GlobalRun::Trap { pattern, options }) => {
-            let trap = ExportTrap::new(re_grun_export(), vec![args[0], pattern, options]);
-            bif_ret(c_p, i, Err(VmError::TrapExport(trap)))
+            bif_trap_export(process, re_grun_export(), &[args[0], pattern, options])
         }
     }
 }
@@ -225,7 +220,7 @@ pub(crate) extern "C" fn re_import_1(c_p: *mut ProcessHeader, reg: *mut u64, _i:
     }
 }
 
-fn compile(c_p: *mut ProcessHeader, i: u64, pattern: Term, options: Term) -> u64 {
+fn compile(c_p: *mut ProcessHeader, _i: u64, pattern: Term, options: Term) -> u64 {
     let process = crate::proc_create::raw::process_from_header(c_p);
     let parsed_options = match arinsal_re::parse_options_term(options) {
         Ok(parsed_options) => parsed_options,
@@ -233,10 +228,7 @@ fn compile(c_p: *mut ProcessHeader, i: u64, pattern: Term, options: Term) -> u64
         Err(_) => return bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT)),
     };
     match arinsal_re::compile_traps_to_ucompile(pattern, &parsed_options) {
-        Ok(true) => {
-            let trap = ExportTrap::new(re_ucompile_export(), vec![pattern, options]);
-            bif_ret(c_p, i, Err(VmError::TrapExport(trap)))
-        }
+        Ok(true) => bif_trap_export(process, re_ucompile_export(), &[pattern, options]),
         Ok(false) => {
             let mut heap = ProcessHeapHandle(&mut process.heap);
             match arinsal_re::compile(&mut heap, &[pattern, options], parsed_options) {

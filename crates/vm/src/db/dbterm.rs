@@ -6,11 +6,14 @@
 //! allocated once and freed once. This module holds the only raw allocation of the crate's
 //! stored objects; everything else reaches the words through the safe slice field.
 
-use super::{DbTable, EtsError, MEM_COUNTER_ID, NITEMS_COUNTER_ID};
+use super::db_alloc::{
+    erts_db_alc_mem_update, erts_db_alloc, erts_db_alloc_nt, erts_db_realloc, erts_db_realloc_nt,
+};
+use super::{DbTable, EtsError, NITEMS_COUNTER_ID};
 use crate::db::catree::CATreeDbLock;
 use crate::db::flxctr::FlxCtr;
 use crate::db::match_spec::cmp_partly_bound;
-use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_free, erts_realloc, ets_alloc_words};
+use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_free};
 use arinsal_term::raw::BlockHeap;
 use arinsal_term::{HeapAlloc, Term, cmp, size_object};
 use std::cmp::Ordering;
@@ -155,7 +158,10 @@ impl DbUpdateHandle {
         &mut self,
         row: &mut DbTerm<P>,
         tb: &DbTable,
+        counters: &FlxCtr,
     ) -> Result<DbTerm<P>, EtsError> {
+        // `erts_db_alloc(ERTS_ALC_T_DB_TERM, tbl, alloc_sz)` charges the replacement; the caller
+        // frees the returned old row with `db_free_term`.
         let replacement = if let Some(temporary) = &self.temporary {
             let mut fresh = None;
             store_term_comp(
@@ -164,6 +170,7 @@ impl DbUpdateHandle {
                 temporary.dbterm().term(),
                 tb.keypos(),
                 self.new_size,
+                Some(counters),
             )?;
             fresh.expect("the replacement row was built")
         } else {
@@ -173,7 +180,7 @@ impl DbUpdateHandle {
                 None => raw::saved_old_tpl(&self.old_tpl_dflt[..len]),
             };
             let original = raw::old_tpl_fields(original);
-            build_block::<P>(self.new_size, |heap| {
+            build_block::<P>(Some(counters), self.new_size, |heap| {
                 let fields = (1..len).zip(original.clone()).map(|(position, previous)| {
                     let value = row.update_field(position);
                     let words = if value.tagged_word() == previous.tagged_word() {
@@ -250,13 +257,14 @@ pub(in crate::db) struct Node<P> {
 }
 
 impl<P> Node<P> {
+    /// Bytes of the block, the size `erts_db_alloc` charged for it.
     // Port of erts/emulator/beam/erl_db_util.c (db_term_size), OTP-29.1.1.
     #[inline]
-    pub(in crate::db) fn db_size_words(&self) -> usize {
+    pub(in crate::db) fn db_size_bytes(&self) -> usize {
         if self.data.is_compressed() {
-            return self.data.compressed_allocation_bytes() / size_of::<u64>();
+            return self.data.compressed_allocation_bytes();
         }
-        std::mem::size_of::<Self>() / 8 + self.data.term_size_words()
+        std::mem::size_of::<Self>() + self.data.term_size_words() * size_of::<u64>()
     }
 }
 
@@ -402,7 +410,8 @@ impl<P> std::ops::DerefMut for DbTerm<P> {
 }
 
 impl<P> Drop for DbTerm<P> {
-    // Port of erts/emulator/beam/erl_db_util.c (db_free_term), OTP-29.1.1.
+    /// Frees the block without a table counter update.
+    // Port of erts/emulator/beam/erl_db_util.c (db_free_term_no_tab), OTP-29.1.1.
     fn drop(&mut self) {
         let base = self.ptr;
         self.data.clear_payload();
@@ -446,30 +455,42 @@ impl<P: Prefix> DbTerm<P> {
 
     /// Make the block hold `nwords` words of term data, keeping the header.
     // Port of erts/emulator/beam/erl_db_util.c (db_realloc_term), OTP-29.1.1.
-    fn resize(&mut self, old_nwords: usize, nwords: usize) {
+    #[inline(always)]
+    fn resize(&mut self, counters: Option<&FlxCtr>, old_nwords: usize, nwords: usize) {
         if old_nwords != nwords {
-            self.ptr = erts_realloc(
-                ErtsAlcType::DB_TERM,
-                self.ptr.cast(),
-                (Self::HEAD_WORDS + old_nwords) * size_of::<u64>(),
-                (Self::HEAD_WORDS + nwords) * size_of::<u64>(),
-            )
-            .expect("ets_alloc out of memory")
-            .cast();
+            self.realloc(counters, old_nwords, nwords);
         }
         // `db_store_term` writes each live tuple word after reuse or realloc, so it never clears
         // the old payload before copying.
         self.data.meta = nwords as u64;
     }
+
+    // Port of erts/emulator/beam/erl_db_util.c (db_realloc_term: erts_db_realloc), OTP-29.1.1.
+    #[inline(never)]
+    fn realloc(&mut self, counters: Option<&FlxCtr>, old_nwords: usize, nwords: usize) {
+        let old_size = (Self::HEAD_WORDS + old_nwords) * size_of::<u64>();
+        let size = (Self::HEAD_WORDS + nwords) * size_of::<u64>();
+        let ptr = self.ptr.cast();
+        self.ptr = match counters {
+            Some(counters) => erts_db_realloc(ErtsAlcType::DB_TERM, counters, ptr, old_size, size),
+            None => erts_db_realloc_nt(ErtsAlcType::DB_TERM, ptr, old_size, size),
+        }
+        .cast();
+    }
 }
 
-/// Allocate a block for `nwords` words of term data.
-// Port of erts/emulator/beam/erl_db_util.c (db_store_term allocation:
-// erts_db_alloc(ERTS_ALC_T_DB_TERM)), OTP-29.1.1.
-pub(in crate::db) fn new_block<P: Prefix>(nwords: usize) -> DbTerm<P> {
+/// Allocate a block for `nwords` words of term data: `erts_db_alloc(ERTS_ALC_T_DB_TERM, tb, ...)`,
+/// or `erts_db_alloc_nt` for a term not yet owned by a table.
+// Port of erts/emulator/beam/erl_db_util.c (db_store_term allocation), OTP-29.1.1.
+#[inline]
+pub(in crate::db) fn new_block<P: Prefix>(counters: Option<&FlxCtr>, nwords: usize) -> DbTerm<P> {
     debug_assert!((nwords as u64) < COMPRESSED_BIT);
     let head_words = DbTerm::<P>::HEAD_WORDS;
-    let user = ets_alloc_words(head_words + nwords).expect("ets_alloc out of memory");
+    let size = (head_words + nwords) * size_of::<u64>();
+    let user = match counters {
+        Some(counters) => erts_db_alloc(ErtsAlcType::DB_TERM, counters, size),
+        None => erts_db_alloc_nt(ErtsAlcType::DB_TERM, size),
+    };
     // SAFETY: `user` addresses `head_words + nwords` fresh words, 8-aligned, with room for the
     // initialized header. `fill_block` writes every term word before the block becomes visible.
     unsafe {
@@ -481,17 +502,31 @@ pub(in crate::db) fn new_block<P: Prefix>(nwords: usize) -> DbTerm<P> {
             },
         });
     }
-    DbTerm::from_user(user)
+    DbTerm::from_user(user.as_ptr().cast())
+}
+
+/// `db_free_term`: release a row that the table counter owns, `erts_db_free` of its size.
+// Port of erts/emulator/beam/erl_db_util.c (db_free_term), OTP-29.1.1.
+pub(in crate::db) fn db_free_term<P>(counters: &FlxCtr, term: DbTerm<P>) {
+    erts_db_alc_mem_update(counters, term.db_size_bytes(), 0);
+    drop(term);
 }
 
 /// Allocate a block of `nwords` words and fill its inline tuple and off-heap list.
 // Port of erts/emulator/beam/erl_db_util.c (db_store_term), OTP-29.1.1.
 pub(in crate::db) fn build_block<P: Prefix>(
+    counters: Option<&FlxCtr>,
     nwords: usize,
     fill: impl FnOnce(&mut BlockHeap<'_>) -> Result<(), EtsError>,
 ) -> Result<DbTerm<P>, EtsError> {
-    let mut block = new_block(nwords);
-    raw::fill_block(&mut block, fill)?;
+    let mut block = new_block(counters, nwords);
+    if let Err(error) = raw::fill_block(&mut block, fill) {
+        match counters {
+            Some(counters) => db_free_term(counters, block),
+            None => drop(block),
+        }
+        return Err(error);
+    }
     Ok(block)
 }
 
@@ -511,11 +546,11 @@ const DIR_RIGHT: u8 = 1;
 const DIR_END: u8 = 2;
 
 /// Result of one `db_put_dbterm_tree_common` descent.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::db) enum InsertResult {
     Inserted,
-    /// An object with the key was replaced; its accounted size in words.
-    Replaced(usize),
+    /// An object with the key was replaced.
+    Replaced,
     Exists,
 }
 
@@ -677,9 +712,13 @@ impl<'a, Base> TreeDbHandle<'a, Base> {
                 let inserted = super::with_update_default(heap, keypos, key, default, |tuple| {
                     reset_update_stack(&mut static_stack);
                     tree_put(root.link(), key, keypos, true, |_| {
-                        let row = StoredTerm::copy_for_table(tuple, tb.is_compressed(), keypos)?;
-                        counters.add(MEM_COUNTER_ID, row.db_size_words() as isize);
-                        Ok(Some(row))
+                        StoredTerm::copy_for_table(
+                            Some(counters),
+                            tuple,
+                            tb.is_compressed(),
+                            keypos,
+                        )
+                        .map(Some)
                     })?;
                     counters.add(NITEMS_COUNTER_ID, 1);
                     Ok(find_node2(root, key, keypos).expect("the default was just inserted"))
@@ -723,14 +762,13 @@ impl<'a, Base> TreeDbHandle<'a, Base> {
             self.erase_default(tb.keypos());
             Ok(())
         } else if self.update.must_resize() {
-            match self.update.finalize_resize(node(self.bp.link()), tb) {
+            match self
+                .update
+                .finalize_resize(node(self.bp.link()), tb, self.counters)
+            {
                 Ok(old) => {
-                    let words = self.dbterm().db_size_words() as isize;
-                    self.counters.add(MEM_COUNTER_ID, words);
                     reset_update_stack(&mut self.static_stack);
-                    self.counters
-                        .add(MEM_COUNTER_ID, -(old.db_size_words() as isize));
-                    drop(old);
+                    db_free_term(self.counters, old);
                     Ok(())
                 }
                 Err(error) => {
@@ -753,8 +791,7 @@ impl<'a, Base> TreeDbHandle<'a, Base> {
         let removed = tree_linkout(self.root.link(), key, keypos, &mut |_| true)
             .expect("the handle still holds the inserted record's lock");
         self.counters.add(NITEMS_COUNTER_ID, -1);
-        self.counters
-            .add(MEM_COUNTER_ID, -(removed.db_size_words() as isize));
+        db_free_term(self.counters, removed);
     }
 }
 
@@ -979,35 +1016,57 @@ fn rebalance_after_delete(path: &mut Path, mut state: bool) {
     }
 }
 
-/// Insert `value` (a block with no links yet), replacing an object with an equal key unless
-/// `key_clash_fail`.
-// Port of erts/emulator/beam/erl_db_tree.c (db_put_dbterm_tree_common), OTP-29.1.1.
+/// Link `value` (a block with no links yet), replacing an object with an equal key unless
+/// `key_clash_fail`. Returns the block that is not in the tree after the call: the replaced one
+/// or, when the insert fails, `value` itself.
+// Port of erts/emulator/beam/erl_db_tree.c (insert_TreeDbTerm), OTP-29.1.1.
 pub(in crate::db) fn tree_insert(
     root: &mut Link,
     value: TreeDbTerm,
     key: Term,
     keypos: usize,
     key_clash_fail: bool,
-) -> InsertResult {
+) -> (InsertResult, Option<TreeDbTerm>) {
     let mut value = Some(value);
-    tree_put(root, key, keypos, key_clash_fail, |old| match old {
+    let mut displaced = None;
+    let result = tree_put(root, key, keypos, key_clash_fail, |old| match old {
         Some(old) => {
             // Equal key: the new block takes the old one's place and links.
             let mut value = value.take().expect("value is consumed once");
             value.prefix.balance = old.prefix.balance;
             value.prefix.left = old.prefix.left.take();
             value.prefix.right = old.prefix.right.take();
-            *old = value;
+            displaced = Some(std::mem::replace(old, value));
             Ok(None)
         }
         None => Ok(value.take()),
     })
-    .expect("storing an existing block cannot fail")
+    .expect("storing an existing block cannot fail");
+    (result, displaced.or(value))
+}
+
+/// `tree_insert` of a prepared object with the table counter: charged for `value` first and
+/// credited for the block the insert frees.
+// Port of erts/emulator/beam/erl_db_tree.c (db_put_dbterm_tree_common), OTP-29.1.1.
+pub(in crate::db) fn put_dbterm_tree(
+    counters: &FlxCtr,
+    root: &mut Link,
+    value: TreeDbTerm,
+    key: Term,
+    keypos: usize,
+    key_clash_fail: bool,
+) -> InsertResult {
+    erts_db_alc_mem_update(counters, 0, value.db_size_bytes());
+    let (result, freed) = tree_insert(root, value, key, keypos, key_clash_fail);
+    if let Some(freed) = freed {
+        db_free_term(counters, freed);
+    }
+    result
 }
 
 /// Find the place of `key` and let `make` store the object there: with the old block of an
 /// equal key (rewritten in place, `None` returned) or without one (the new block is returned and
-/// linked in). Returns what happened, with the replaced block's accounting size.
+/// linked in). Returns what happened.
 // Port of erts/emulator/beam/erl_db_tree.c (db_put_tree_common: new_dbterm / replace_dbterm),
 // OTP-29.1.1.
 pub(in crate::db) fn tree_put(
@@ -1043,10 +1102,8 @@ pub(in crate::db) fn tree_put(
                 this = Slot::of(&mut node(slot).prefix.right);
             }
             Ordering::Equal if !key_clash_fail => {
-                let old = node(slot);
-                let words = old.db_size_words();
-                make(Some(old))?;
-                return Ok(InsertResult::Replaced(words));
+                make(Some(node(slot)))?;
+                return Ok(InsertResult::Replaced);
             }
             Ordering::Equal => return Ok(InsertResult::Exists),
         }
@@ -1267,7 +1324,8 @@ pub(in crate::db) fn split_tree(mut root: TreeDbTerm, keypos: usize) -> (Link, L
     let left = root.prefix.left.take();
     let mut right = root.prefix.right.take();
     // insert_TreeDbTerm: the old root goes into the right tree.
-    tree_insert(&mut right, root, split_key, keypos, false);
+    let (_, freed) = tree_insert(&mut right, root, split_key, keypos, false);
+    debug_assert!(freed.is_none(), "the split key is not in the right tree");
     (left, right, split_key)
 }
 

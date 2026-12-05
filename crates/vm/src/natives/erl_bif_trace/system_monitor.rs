@@ -2,15 +2,15 @@
 //! system_monitor), OTP-29.1.1.
 
 use super::{SessionRef, badarg, erts_trace_session_0};
+use crate::Process;
 use crate::erl_trace::system_monitor::{LARGE_HEAP, LONG_GC, LONG_MSGQ, LONG_SCHEDULE, Settings};
 use crate::process::ErtsSchedulerData;
 use crate::trace::{ErtsTraceSession, Tracer, raw::reference, term_to_session};
 use crate::{ERTS_PROC_LOCK_MAIN, Pid, erts_pid2proc};
-use crate::{Process, VmError};
 use arinsal_term::raw::Cons;
 use arinsal_term::{HeapReservation, Term, TermBuilder, TermKind, atoms};
 
-pub(super) fn resolve(term: Term) -> Result<SessionRef, VmError> {
+pub(super) fn resolve(term: Term) -> Result<SessionRef, u64> {
     if term == Term::atom(atoms::LEGACY) {
         Ok(reference(erts_trace_session_0()))
     } else {
@@ -18,12 +18,12 @@ pub(super) fn resolve(term: Term) -> Result<SessionRef, VmError> {
     }
 }
 
-pub(super) fn get(process: &mut Process, session: &ErtsTraceSession) -> Result<Term, VmError> {
+pub(super) fn get(process: &mut Process, session: &ErtsTraceSession) -> Term {
     let receiver = session.system_monitor.receiver();
     if receiver == Term::NIL {
-        return Ok(Term::atom(atoms::UNDEFINED));
+        return Term::atom(atoms::UNDEFINED);
     }
-    Ok(make_result(process, session, receiver))
+    make_result(process, session, receiver)
 }
 
 // Port of erl_bif_trace.c (system_monitor_make_list), OTP-29.1.1.
@@ -134,7 +134,7 @@ pub(super) fn set(
     session: &ErtsTraceSession,
     receiver: Term,
     mut list: Term,
-) -> Result<Term, VmError> {
+) -> Result<Term, u64> {
     if !matches!(list.classify(), TermKind::List | TermKind::Nil) {
         return Err(badarg());
     }
@@ -174,7 +174,7 @@ pub(super) fn set(
                         receiver,
                         ..Settings::EMPTY
                     },
-                    get(process, session)?,
+                    get(process, session),
                 )
             };
             while let Ok(cell) = Cons::try_from(list) {
