@@ -1,5 +1,11 @@
-//! `nif_setopt`, `nif_getopt`, `nif_info` and `nif_command`.
+//! `nif_setopt`, `nif_getopt`, `nif_info` and `nif_command`, on `ERL_NIF_TERM`.
+// Port of erts/emulator/nifs/common/prim_socket_nif.c (nif_setopt, esock_setopt,
+// esock_setopt_otp*, esock_setopt_native, nif_getopt, esock_getopt, esock_getopt_otp*,
+// esock_getopt_native, esock_getopt_size_opt, esock_getopt_int, nif_info, esock_global_info,
+// esock_socket_info, esock_socket_info_state, nif_command, esock_command), OTP-29.1.1.
 
+use super::socket_util::{get_bin, get_tuple, mk_map};
+use super::syncio::{badarg, esock_make_error_invalid, is};
 use super::*;
 
 const OTP_OPT_DEBUG: i32 = 1001;
@@ -117,178 +123,214 @@ const PRECEDENCE_NAMES: [(&str, i32); 8] = [
     ("routine", 0),
 ];
 
-fn named(table: &[(&str, i32)], value: &O) -> Option<i32> {
-    let text = name(value)?;
+fn named(env: Env, table: &[(&str, i32)], value: Term) -> Option<i32> {
     table
         .iter()
-        .find(|(name, _)| *name == text)
+        .find(|(name, _)| is(env, value, name))
         .map(|(_, v)| *v)
 }
 
-fn unsigned_char(value: &O) -> Option<i32> {
-    number(value)
-        .and_then(|n| u32::try_from(n).ok())
-        .map(|n| i32::from(n as u8))
+fn is_atom(env: Env, t: Term) -> bool {
+    arinsal_nif::enif_is_atom(env, t) != 0
+}
+
+fn is_map(env: Env, t: Term) -> bool {
+    arinsal_nif::enif_is_map(env, t) != 0
+}
+
+/// `GET_UINT` cut to `unsigned char`.
+fn unsigned_char(env: Env, value: Term) -> Option<i32> {
+    super::socket_util::get_uint(env, value).map(|n| i32::from(n as u8))
 }
 
 /// `decode_ip_tos`.
-fn decode_ip_tos(value: &O) -> Option<i32> {
-    match value {
-        O::Int(n) => i32::try_from(*n).ok(),
-        O::Atom(_) => named(&TOS_NAMES[..4], value)
-            .map(|tos| tos << TOS_SHIFT)
-            .or_else(|| named(&DSCP_NAMES, value).map(|dscp| dscp << DSCP_SHIFT)),
-        O::Map(_) => {
-            let precedence = field(value, "precedence")?;
-            let tos = field(value, "tos")?;
-            let precedence = if is_integer(precedence) {
-                unsigned_char(precedence)?
-            } else {
-                named(&PRECEDENCE_NAMES, precedence)?
-            };
-            let tos = if is_integer(tos) {
-                unsigned_char(tos)?
-            } else {
-                named(&TOS_NAMES, tos)?
-            };
-            Some(((precedence << TOS_PREC_SHIFT) & TOS_PREC_MASK) | ((tos << TOS_SHIFT) & TOS_MASK))
-        }
-        _ => None,
+fn decode_ip_tos(env: Env, value: Term) -> Option<i32> {
+    if is_integer_term(value) {
+        return get_int_term(env, value);
     }
+    if is_atom(env, value) {
+        return named(env, &TOS_NAMES[..4], value)
+            .map(|tos| tos << TOS_SHIFT)
+            .or_else(|| named(env, &DSCP_NAMES, value).map(|dscp| dscp << DSCP_SHIFT));
+    }
+    if !is_map(env, value) {
+        return None;
+    }
+    let precedence = map_value(env, value, "precedence")?;
+    let tos = map_value(env, value, "tos")?;
+    let precedence = if is_integer_term(precedence) {
+        unsigned_char(env, precedence)?
+    } else {
+        named(env, &PRECEDENCE_NAMES, precedence)?
+    };
+    let tos = if is_integer_term(tos) {
+        unsigned_char(env, tos)?
+    } else {
+        named(env, &TOS_NAMES, tos)?
+    };
+    Some(((precedence << TOS_PREC_SHIFT) & TOS_PREC_MASK) | ((tos << TOS_SHIFT) & TOS_MASK))
 }
 
 /// `encode_ip_tos`: `#{native, tos, dscp}`.
-pub(super) fn encode_ip_tos(value: i32) -> O {
+pub(super) fn encode_ip_tos(env: Env, value: i32) -> Term {
     let by_value = |table: &[(&str, i32)], number: i32| {
-        table
-            .iter()
-            .find(|(_, v)| *v == number)
-            .map_or_else(|| O::Int(number.into()), |(name, _)| atom(name))
+        table.iter().find(|(_, v)| *v == number).map_or_else(
+            || arinsal_nif::enif_make_int(env, number),
+            |(name, _)| mk_atom(env, name),
+        )
     };
     let precedence = by_value(&PRECEDENCE_NAMES, (value & TOS_PREC_MASK) >> TOS_PREC_SHIFT);
     let tos = by_value(&TOS_NAMES, (value & TOS_MASK) >> TOS_SHIFT);
     let dscp = by_value(&DSCP_NAMES, (value & DSCP_MASK) >> DSCP_SHIFT);
-    map(&[
-        ("native", O::Int(value.into())),
-        ("tos", map(&[("precedence", precedence), ("tos", tos)])),
-        ("dscp", dscp),
-    ])
-}
-
-/// `esock_make_error_integer_range`: `{invalid, {integer_range, Value}}`.
-fn integer_range(value: &O) -> O {
-    pair(atom("invalid"), pair(atom("integer_range"), value.clone()))
-}
-
-fn is_integer(value: &O) -> bool {
-    matches!(value, O::Int(_) | O::BigInt(_))
+    let tos = mk_map(env, &["precedence", "tos"], &[precedence, tos]);
+    mk_map(
+        env,
+        &["native", "tos", "dscp"],
+        &[arinsal_nif::enif_make_int(env, value), tos, dscp],
+    )
 }
 
 /// `esock_decode_bool`.
-fn decode_bool(value: &O) -> Option<bool> {
-    match name(value) {
-        Some("true") => Some(true),
-        Some("false") => Some(false),
-        _ => None,
+fn decode_bool(env: Env, value: Term) -> Option<bool> {
+    if is(env, value, "true") {
+        Some(true)
+    } else if is(env, value, "false") {
+        Some(false)
+    } else {
+        None
     }
+}
+
+/// `esock_encode_bool`.
+pub(super) fn bool_atom(env: Env, value: bool) -> Term {
+    mk_atom(env, if value { "true" } else { "false" })
 }
 
 /// `esock_decode_bufsz`: a positive size or `default`.
-pub(super) fn decode_bufsz(value: &O, default: i64) -> Option<i64> {
-    match value {
-        O::Int(size) if *size > 0 => Some(*size),
-        O::Atom(text) if text == "default" => Some(default),
-        _ => None,
+fn decode_bufsz(env: Env, value: Term, default: i64) -> Option<i64> {
+    let mut size = 0i64;
+    if arinsal_nif::enif_get_int64(env, value, &mut size) != 0 {
+        return (size > 0).then_some(size);
     }
+    is(env, value, "default").then_some(default)
 }
 
 /// `esock_make_invalid(env, value)`.
-fn invalid_value() -> O {
-    invalid("value")
+fn invalid_value(env: Env) -> Term {
+    esock_make_invalid(env, "value")
 }
 
 /// `esock_raise_invalid(env, {otp_socket_option, Opt})`.
-fn raise_otp_option(opt: i32) -> Fail {
-    crate::raise(pair(
-        atom("invalid"),
-        pair(atom("otp_socket_option"), O::Int(opt.into())),
-    ))
+fn raise_otp_option(env: Env, opt: i32) -> Term {
+    let what = mk_tuple(
+        env,
+        &[
+            mk_atom(env, "otp_socket_option"),
+            arinsal_nif::enif_make_int(env, opt),
+        ],
+    );
+    let reason = mk_tuple(env, &[mk_atom(env, "invalid"), what]);
+    arinsal_nif::enif_raise_exception(env, reason)
 }
 
-pub(super) fn option(env: Env, args: &[O], set: bool) -> Result<O, Fail> {
-    let h = handle(&args[0])?;
-    let native = if set {
-        i32::try_from(number(&args[4]).ok_or(Fail::BADARG)?).map_err(|_| Fail::BADARG)?
-    } else {
-        0
+/// `GET_INT` of a level or option number: `Ok(n)`, `{invalid, {integer_range, I}}` for
+/// an integer out of range, `badarg` otherwise.
+fn get_level_or_opt(env: Env, t: Term) -> Result<i32, Term> {
+    match get_int_term(env, t) {
+        Some(n) => Ok(n),
+        None if is_integer_term(t) => Err(esock_make_error_integer_range(env, t)),
+        None => Err(badarg(env)),
+    }
+}
+
+/// `nif_setopt(Sock, Level, Opt, Value, NativeValue)`.
+pub(super) fn nif_setopt(env: Env, argv: &[Term]) -> Term {
+    let Some(h) = raw::get_resource(env, argv[0]) else {
+        return badarg(env);
     };
-    let opt = match &args[2] {
-        O::Int(n) => match i32::try_from(*n) {
-            Ok(opt) => opt,
-            Err(_) => return Ok(integer_range(&args[2])),
-        },
-        other if is_integer(other) => return Ok(integer_range(other)),
-        _ => return Err(Fail::BADARG),
+    let Some(native) = get_int_term(env, argv[4]) else {
+        return badarg(env);
     };
-    if name(&args[1]) == Some("otp") && (set || args.len() == 3) {
+    let opt = match get_level_or_opt(env, argv[2]) {
+        Ok(opt) => opt,
+        Err(result) => return result,
+    };
+    if is(env, argv[1], "otp") {
         if native != 0 {
-            return Err(Fail::BADARG);
+            return badarg(env);
         }
-        return if set {
-            setopt_otp(env, &h, opt, &args[3])
-        } else {
-            getopt_otp(&h, opt)
-        };
+        return esock_setopt_otp(env, h, opt, argv[3]);
     }
-    let level = match &args[1] {
-        O::Atom(text) if text == "socket" => libc::SOL_SOCKET,
-        O::Int(n) => match i32::try_from(*n) {
-            Ok(level) => level,
-            Err(_) => return Ok(integer_range(&args[1])),
-        },
-        other if is_integer(other) => return Ok(integer_range(other)),
-        _ => return Err(Fail::BADARG),
-    };
-    if set {
-        setopt(&h, level, opt, &args[3], native != 0)
+    let level = if is(env, argv[1], "socket") {
+        libc::SOL_SOCKET
     } else {
-        getopt(&h, level, opt, &args[3..])
-    }
+        match get_level_or_opt(env, argv[1]) {
+            Ok(level) => level,
+            Err(result) => return result,
+        }
+    };
+    let st = h.lock_write();
+    esock_setopt(env, &st, level, opt, argv[3], native != 0)
 }
 
-fn setopt_otp(env: Env, h: &Sock, opt: i32, value: &O) -> Result<O, Fail> {
+/// `nif_getopt(Sock, Level, Opt)` and `nif_getopt(Sock, Level, Opt, ValueKind, Spec)`.
+pub(super) fn nif_getopt(env: Env, argv: &[Term]) -> Term {
+    let Some(h) = raw::get_resource(env, argv[0]) else {
+        return badarg(env);
+    };
+    let opt = match get_level_or_opt(env, argv[2]) {
+        Ok(opt) => opt,
+        Err(result) => return result,
+    };
+    if is(env, argv[1], "otp") && argv.len() == 3 {
+        return esock_getopt_otp(env, h, opt);
+    }
+    let level = if is(env, argv[1], "socket") {
+        libc::SOL_SOCKET
+    } else {
+        match get_level_or_opt(env, argv[1]) {
+            Ok(level) => level,
+            Err(result) => return result,
+        }
+    };
+    let st = h.lock_read();
+    esock_getopt(env, &st, level, opt, &argv[3..])
+}
+
+/// `esock_setopt_otp`.
+fn esock_setopt_otp(env: Env, h: &Handle, opt: i32, value: Term) -> Term {
     let mut st = h.lock_both();
     match opt {
         OTP_OPT_DEBUG | OTP_OPT_IOW => {
             if !state_bits::is_open(st.write_state()) {
-                return Ok(error("closed"));
+                return esock_make_error_closed(env);
             }
-            Ok(match decode_bool(value) {
+            match decode_bool(env, value) {
                 Some(flag) => {
                     if opt == OTP_OPT_DEBUG {
                         st.set_dbg(flag);
                     } else {
                         st.set_iow(flag);
                     }
-                    atom("ok")
+                    mk_atom(env, "ok")
                 }
-                None => invalid_value(),
-            })
+                None => invalid_value(env),
+            }
         }
         OTP_OPT_SELECT_READ => {
             if !state_bits::is_open(st.read_state()) {
-                return Ok(error("closed"));
+                return esock_make_error_closed(env);
             }
-            Ok(match decode_bool(value) {
+            match decode_bool(env, value) {
                 Some(flag) => {
                     st.set_select_read(flag);
-                    atom("ok")
+                    mk_atom(env, "ok")
                 }
-                None => invalid_value(),
-            })
+                None => invalid_value(env),
+            }
         }
-        OTP_OPT_CTRL_PROC => Ok(setopt_otp_ctrl_proc(env, h, &mut st, value)),
-        OTP_OPT_RCVBUF => Ok(setopt_otp_rcvbuf(&mut st, value)),
+        OTP_OPT_CTRL_PROC => esock_setopt_otp_ctrl_proc(env, h, &mut st, value),
+        OTP_OPT_RCVBUF => esock_setopt_otp_rcvbuf(env, &mut st, value),
         OTP_OPT_RCVCTRLBUF | OTP_OPT_SNDCTRLBUF => {
             let (state, default) = if opt == OTP_OPT_RCVCTRLBUF {
                 (st.read_state(), RECV_CTRL_BUFFER_SIZE_DEFAULT as i64)
@@ -296,72 +338,71 @@ fn setopt_otp(env: Env, h: &Sock, opt: i32, value: &O) -> Result<O, Fail> {
                 (st.write_state(), SEND_CTRL_BUFFER_SIZE_DEFAULT as i64)
             };
             if !state_bits::is_open(state) {
-                return Ok(error("closed"));
+                return esock_make_error_closed(env);
             }
-            Ok(match decode_bufsz(value, default) {
+            match decode_bufsz(env, value, default) {
                 Some(size) => {
                     if opt == OTP_OPT_RCVCTRLBUF {
                         st.set_r_ctrl_sz(size as usize);
                     } else {
                         st.set_w_ctrl_sz(size as usize);
                     }
-                    atom("ok")
+                    mk_atom(env, "ok")
                 }
-                None => invalid_value(),
-            })
+                None => invalid_value(env),
+            }
         }
         OTP_OPT_META => {
             if !state_bits::is_open(st.write_state()) {
-                return Ok(error("closed"));
+                return esock_make_error_closed(env);
             }
             let Some(me) = self_pid(env) else {
-                return Err(Fail::BADARG);
+                return badarg(env);
             };
             if st.ctrl_pid().as_ref() != Some(&me) {
-                return Ok(error_invalid("not_owner"));
+                return esock_make_error_invalid(env, "not_owner");
             }
-            st.set_meta(Some(value));
-            Ok(atom("ok"))
+            st.set_meta(value);
+            mk_atom(env, "ok")
         }
         OTP_OPT_USE_REGISTRY => {
             if !state_bits::is_open(st.write_state()) {
-                return Ok(error("closed"));
+                return esock_make_error_closed(env);
             }
-            if decode_bool(value) != Some(true) {
-                return Ok(invalid_value());
+            if decode_bool(env, value) != Some(true) {
+                return invalid_value(env);
             }
             if !st.use_reg() {
                 st.set_use_reg(true);
                 drop(st);
-                send_reg_msg(env, "add", h);
+                send_reg_add_msg(env, h.make_resource(env));
             }
-            Ok(atom("ok"))
+            mk_atom(env, "ok")
         }
-        _ => Err(raise_otp_option(opt)),
+        _ => raise_otp_option(env, opt),
     }
 }
 
 /// `esock_setopt_otp_ctrl_proc`: the owner hands the socket to a new controlling
 /// process and the controlling process monitor moves with it.
-fn setopt_otp_ctrl_proc(env: Env, h: &Sock, st: &mut State, value: &O) -> O {
+fn esock_setopt_otp_ctrl_proc(env: Env, h: &Handle, st: &mut State, value: Term) -> Term {
     if !state_bits::is_open(st.write_state()) {
-        return error("closed");
+        return esock_make_error_closed(env);
     }
     let Some(me) = self_pid(env) else {
-        return error("closed");
+        return esock_make_error_closed(env);
     };
     if st.ctrl_pid().as_ref() != Some(&me) {
-        return error_invalid("not_owner");
+        return esock_make_error_invalid(env, "not_owner");
     }
-    let O::Pid { node, .. } = value else {
-        return invalid_value();
-    };
-    if node != "nonode@nohost" {
-        return invalid_value();
+    let mut new_pid = Term::NIL;
+    if arinsal_nif::enif_get_local_pid(env, value, &mut new_pid) == 0 {
+        return invalid_value(env);
     }
-    demonitor_process(env, h, &me, st.take_ctrl_mon());
-    st.set_ctrl_pid(Some(value));
-    match monitor_process(env, h, value) {
+    let new_pid = ErlNifPid { pid: new_pid };
+    demonitor_process(env, h, st.take_ctrl_mon());
+    st.set_ctrl_pid(Some(&new_pid));
+    match monitor_process(env, h, &new_pid) {
         Some(monitor) => st.set_ctrl_mon(Some(monitor)),
         None => {
             st.set_ctrl_pid(None);
@@ -370,158 +411,99 @@ fn setopt_otp_ctrl_proc(env: Env, h: &Sock, st: &mut State, value: &O) -> O {
             st.or_write_state(state_bits::CLOSING);
         }
     }
-    atom("ok")
+    mk_atom(env, "ok")
 }
 
 /// `esock_setopt_otp_rcvbuf`: `default | pos_integer() | {N, default | pos_integer()}`.
-fn setopt_otp_rcvbuf(st: &mut State, value: &O) -> O {
+fn esock_setopt_otp_rcvbuf(env: Env, st: &mut State, value: Term) -> Term {
     if !state_bits::is_open(st.read_state()) {
-        return error("closed");
+        return esock_make_error_closed(env);
     }
-    let (num, size) = match decode_bufsz(value, RECV_BUFFER_SIZE_DEFAULT as i64) {
+    let default = RECV_BUFFER_SIZE_DEFAULT as i64;
+    let (num, size) = match decode_bufsz(env, value, default) {
         Some(size) => (0, size),
         None => {
-            let O::Tuple(parts) = value else {
-                return invalid_value();
-            };
-            let [O::Int(num), size] = parts.as_slice() else {
-                return invalid_value();
+            let Some([num, size]) =
+                get_tuple(env, value).and_then(|t| <&[Term; 2]>::try_from(t).ok())
+            else {
+                return invalid_value(env);
             };
             let (Some(num), Some(size)) = (
-                u32::try_from(*num).ok().filter(|num| *num > 0),
-                decode_bufsz(size, RECV_BUFFER_SIZE_DEFAULT as i64),
+                get_int_term(env, *num)
+                    .and_then(|num| u32::try_from(num).ok())
+                    .filter(|num| *num > 0),
+                decode_bufsz(env, *size, default),
             ) else {
-                return invalid_value();
+                return invalid_value(env);
             };
             (num, size)
         }
     };
     st.set_r_num(num);
     st.set_r_buf_sz(size as usize);
-    atom("ok")
+    mk_atom(env, "ok")
 }
 
-fn getopt_otp(h: &Handle, opt: i32) -> Result<O, Fail> {
+/// `esock_getopt_otp`.
+fn esock_getopt_otp(env: Env, h: &Handle, opt: i32) -> Term {
     let st = h.lock_both();
     let open_read = state_bits::is_open(st.read_state());
     let open_write = state_bits::is_open(st.write_state());
-    let rcvbuf = if st.r_num() == 0 {
-        O::Int(st.r_buf_sz() as i64)
-    } else {
-        pair(O::Int(st.r_num().into()), O::Int(st.r_buf_sz() as i64))
-    };
+    let mki = |n: i64| arinsal_nif::enif_make_int64(env, n);
     let value = match opt {
-        OTP_OPT_DEBUG if open_read => bool_atom(st.dbg()),
-        OTP_OPT_IOW if open_read => bool_atom(st.iow()),
-        OTP_OPT_SELECT_READ if open_read => bool_atom(st.select_read()),
-        OTP_OPT_CTRL_PROC if open_read => st.ctrl_pid().unwrap_or_else(|| atom("undefined")),
-        OTP_OPT_RCVBUF if open_read => rcvbuf,
-        OTP_OPT_RCVCTRLBUF if open_read => O::Int(st.r_ctrl_sz() as i64),
-        OTP_OPT_SNDCTRLBUF if open_write => O::Int(st.w_ctrl_sz() as i64),
-        OTP_OPT_FD if open_read => return Ok(ok(O::Int(st.sock().unwrap_or(-1).into()))),
-        OTP_OPT_META if open_write => st.meta().unwrap_or_else(|| atom("undefined")),
-        OTP_OPT_USE_REGISTRY => bool_atom(st.use_reg()),
-        OTP_OPT_DOMAIN if open_read => atom(h.domain_name()),
+        OTP_OPT_DEBUG if open_read => bool_atom(env, st.dbg()),
+        OTP_OPT_IOW if open_read => bool_atom(env, st.iow()),
+        OTP_OPT_SELECT_READ if open_read => bool_atom(env, st.select_read()),
+        OTP_OPT_CTRL_PROC if open_read => st
+            .ctrl_pid()
+            .map_or_else(|| mk_atom(env, "undefined"), |pid| pid.pid),
+        OTP_OPT_RCVBUF if open_read => {
+            if st.r_num() == 0 {
+                mki(st.r_buf_sz() as i64)
+            } else {
+                mk_tuple(env, &[mki(st.r_num().into()), mki(st.r_buf_sz() as i64)])
+            }
+        }
+        OTP_OPT_RCVCTRLBUF if open_read => mki(st.r_ctrl_sz() as i64),
+        OTP_OPT_SNDCTRLBUF if open_write => mki(st.w_ctrl_sz() as i64),
+        OTP_OPT_FD if open_read => mki(st.sock().unwrap_or(-1).into()),
+        OTP_OPT_META if open_write => st.meta(env),
+        OTP_OPT_USE_REGISTRY => bool_atom(env, st.use_reg()),
+        OTP_OPT_DOMAIN if open_read => mk_atom(env, h.domain_name()),
         OTP_OPT_DEBUG | OTP_OPT_IOW | OTP_OPT_SELECT_READ | OTP_OPT_CTRL_PROC | OTP_OPT_RCVBUF
         | OTP_OPT_RCVCTRLBUF | OTP_OPT_SNDCTRLBUF | OTP_OPT_FD | OTP_OPT_META | OTP_OPT_DOMAIN => {
-            return Ok(error("closed"));
+            return esock_make_error_closed(env);
         }
-        _ => return Err(raise_otp_option(opt)),
+        _ => return raise_otp_option(env, opt),
     };
-    Ok(ok(value))
+    esock_make_ok2(env, value)
 }
 
 /// `esock_setopt_level_opt`: `ok | {error, Errno}`.
-fn setsockopt_bytes(fd: i32, level: i32, opt: i32, bytes: &[u8]) -> O {
-    // SAFETY: bytes is live for the call and its length is the option length.
-    let status = unsafe {
-        libc::setsockopt(
-            fd,
-            level,
-            opt,
-            bytes.as_ptr().cast(),
-            bytes.len() as libc::socklen_t,
-        )
-    };
-    if status < 0 { last_error() } else { atom("ok") }
+fn setsockopt_bytes(env: Env, fd: i32, level: i32, opt: i32, bytes: &[u8]) -> Term {
+    if raw::sock_setopt(fd, level, opt, bytes) < 0 {
+        esock_make_error_errno(env, sock_errno())
+    } else {
+        mk_atom(env, "ok")
+    }
 }
 
-/// `getsockopt(2)` into a buffer of `size` bytes: the bytes the system wrote.
-fn getsockopt_bytes(fd: i32, level: i32, opt: i32, size: usize) -> Result<Vec<u8>, O> {
-    getsockopt_buffer(fd, level, opt, vec![0u8; size])
+/// `sock_errno()`.
+fn sock_errno() -> i32 {
+    io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::EINVAL)
 }
 
 /// `sock_getopt(sock, level, opt, val.data, &vsz)` on a buffer with its input contents;
 /// the result is cut to the length the kernel returned.
-fn getsockopt_buffer(fd: i32, level: i32, opt: i32, mut bytes: Vec<u8>) -> Result<Vec<u8>, O> {
-    let mut len = bytes.len() as libc::socklen_t;
-    // SAFETY: bytes is writable for len bytes and len starts at its capacity.
-    let status = unsafe { libc::getsockopt(fd, level, opt, bytes.as_mut_ptr().cast(), &mut len) };
-    if status < 0 {
-        return Err(last_error());
+fn getsockopt_buffer(fd: i32, level: i32, opt: i32, mut bytes: Vec<u8>) -> Result<Vec<u8>, i32> {
+    let len = raw::sock_getopt(fd, level, opt, &mut bytes);
+    if len < 0 {
+        return Err(sock_errno());
     }
     bytes.truncate(len as usize);
     Ok(bytes)
-}
-
-fn setopt(h: &Sock, level: i32, opt: i32, value: &O, native: bool) -> Result<O, Fail> {
-    let st = h.lock_write();
-    let Some(fd) = st.open_sock(st.write_state()) else {
-        return Ok(error("closed"));
-    };
-    if native {
-        let bytes = match value {
-            O::Binary(bytes) => bytes.clone(),
-            O::Int(n) => match i32::try_from(*n) {
-                Ok(n) => n.to_ne_bytes().to_vec(),
-                Err(_) => return Ok(error_invalid("value")),
-            },
-            other => match decode_bool(other) {
-                Some(flag) => i32::from(flag).to_ne_bytes().to_vec(),
-                None => return Ok(error_invalid("value")),
-            },
-        };
-        return Ok(setsockopt_bytes(fd, level, opt, &bytes));
-    }
-    let bytes = match (option_kind(level, opt), value) {
-        (OptKind::SocketType, _) => return Ok(invalid("socket_option")),
-        (OptKind::SocketDomain, _) => return Ok(invalid("socket_option")),
-        (OptKind::IpTos, other) => match decode_ip_tos(other) {
-            Some(tos) => tos.to_ne_bytes().to_vec(),
-            None => return Ok(invalid_value()),
-        },
-        (OptKind::Linger, O::Atom(text)) if text == "abort" => encode_linger(1, 0),
-        (OptKind::Linger, O::Map(_)) => {
-            let onoff = field(value, "onoff").and_then(decode_bool);
-            let linger = field(value, "linger")
-                .and_then(number)
-                .and_then(|n| i32::try_from(n).ok())
-                .filter(|n| *n >= 0);
-            match (onoff, linger) {
-                (Some(onoff), Some(linger)) => encode_linger(i32::from(onoff), linger),
-                _ => return Ok(invalid_value()),
-            }
-        }
-        (OptKind::Linger, _) => return Ok(invalid_value()),
-        (OptKind::Bool, other) => match decode_bool(other) {
-            Some(flag) => i32::from(flag).to_ne_bytes().to_vec(),
-            None => return Ok(invalid_value()),
-        },
-        (OptKind::Int, O::Int(n)) => match i32::try_from(*n) {
-            Ok(n) => n.to_ne_bytes().to_vec(),
-            Err(_) => return Ok(invalid_value()),
-        },
-        (OptKind::Int, _) => return Ok(invalid_value()),
-        (OptKind::Other, O::Atom(text)) if text == "true" || text == "false" => {
-            i32::from(text == "true").to_ne_bytes().to_vec()
-        }
-        (OptKind::Other, O::Int(n)) => match i32::try_from(*n) {
-            Ok(n) => n.to_ne_bytes().to_vec(),
-            Err(_) => return Err(Fail::BADARG),
-        },
-        (OptKind::Other, _) => return Ok(invalid_value()),
-    };
-    Ok(setsockopt_bytes(fd, level, opt, &bytes))
 }
 
 fn encode_linger(onoff: i32, linger: i32) -> Vec<u8> {
@@ -530,73 +512,141 @@ fn encode_linger(onoff: i32, linger: i32) -> Vec<u8> {
     bytes
 }
 
+/// `esock_setopt` / `esock_setopt_native`.
+fn esock_setopt(env: Env, st: &State, level: i32, opt: i32, value: Term, native: bool) -> Term {
+    let Some(fd) = st.open_sock(st.write_state()) else {
+        return esock_make_error_closed(env);
+    };
+    if native {
+        let bytes = if let Some(bin) = get_bin(env, value) {
+            raw::binary_bytes(&bin).to_vec()
+        } else if is_integer_term(value) {
+            match get_int_term(env, value) {
+                Some(n) => n.to_ne_bytes().to_vec(),
+                None => return esock_make_error_invalid(env, "value"),
+            }
+        } else {
+            match decode_bool(env, value) {
+                Some(flag) => i32::from(flag).to_ne_bytes().to_vec(),
+                None => return esock_make_error_invalid(env, "value"),
+            }
+        };
+        return setsockopt_bytes(env, fd, level, opt, &bytes);
+    }
+    let bytes = match option_kind(level, opt) {
+        OptKind::SocketType | OptKind::SocketDomain => {
+            return esock_make_invalid(env, "socket_option");
+        }
+        OptKind::IpTos => match decode_ip_tos(env, value) {
+            Some(tos) => tos.to_ne_bytes().to_vec(),
+            None => return invalid_value(env),
+        },
+        OptKind::Linger if is(env, value, "abort") => encode_linger(1, 0),
+        OptKind::Linger if is_map(env, value) => {
+            let onoff = map_value(env, value, "onoff").and_then(|v| decode_bool(env, v));
+            let linger = map_value(env, value, "linger")
+                .and_then(|v| get_int_term(env, v))
+                .filter(|n| *n >= 0);
+            match (onoff, linger) {
+                (Some(onoff), Some(linger)) => encode_linger(i32::from(onoff), linger),
+                _ => return invalid_value(env),
+            }
+        }
+        OptKind::Linger => return invalid_value(env),
+        OptKind::Bool => match decode_bool(env, value) {
+            Some(flag) => i32::from(flag).to_ne_bytes().to_vec(),
+            None => return invalid_value(env),
+        },
+        OptKind::Int => match get_int_term(env, value) {
+            Some(n) => n.to_ne_bytes().to_vec(),
+            None => return invalid_value(env),
+        },
+        OptKind::Other => {
+            if let Some(flag) = decode_bool(env, value) {
+                i32::from(flag).to_ne_bytes().to_vec()
+            } else if is_integer_term(value) {
+                match get_int_term(env, value) {
+                    Some(n) => n.to_ne_bytes().to_vec(),
+                    None => return badarg(env),
+                }
+            } else {
+                return invalid_value(env);
+            }
+        }
+    };
+    setsockopt_bytes(env, fd, level, opt, &bytes)
+}
+
 /// `esock_getopt_native`: `ValueSpec` says how to decode the value. An integer is the
 /// buffer size (`esock_getopt_size_opt`), `integer` and `boolean` read an int
 /// (`esock_getopt_int_opt`, `esock_getopt_bool_opt`), a binary is the input buffer
 /// (`esock_getopt_bin_opt`).
-// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_getopt_native), OTP-29.1.1.
-fn getopt_native(fd: i32, level: i32, opt: i32, value_spec: &O) -> O {
-    match value_spec {
-        // GET_INT, then `(SOCKOPTLEN_T) sz`: the cast round-trips for every int.
-        O::Int(sz) if i32::try_from(*sz).is_ok() => getopt_size_opt(fd, level, opt, *sz as u32),
-        O::Atom(spec) if spec == "integer" => match getsockopt_int(fd, level, opt) {
-            Ok(value) => ok(O::Int(value.into())),
-            Err(error) => error,
-        },
-        O::Atom(spec) if spec == "boolean" => match getsockopt_int(fd, level, opt) {
-            Ok(value) => ok(bool_atom(value != 0)),
-            Err(error) => error,
-        },
-        O::Binary(bin) => match getsockopt_buffer(fd, level, opt, bin.clone()) {
-            Ok(bytes) => ok(O::Binary(bytes)),
-            Err(error) => error,
-        },
-        _ => invalid_value(),
+fn esock_getopt_native(env: Env, fd: i32, level: i32, opt: i32, value_spec: Term) -> Term {
+    // GET_INT, then `(SOCKOPTLEN_T) sz`: the cast round-trips for every int.
+    if let Some(sz) = get_int_term(env, value_spec) {
+        return esock_getopt_size_opt(env, fd, level, opt, sz as u32);
     }
+    if is(env, value_spec, "integer") {
+        return match esock_getopt_int(fd, level, opt) {
+            Ok(value) => esock_make_ok2(env, arinsal_nif::enif_make_int(env, value)),
+            Err(err) => esock_make_error_errno(env, err),
+        };
+    }
+    if is(env, value_spec, "boolean") {
+        return match esock_getopt_int(fd, level, opt) {
+            Ok(value) => esock_make_ok2(env, bool_atom(env, value != 0)),
+            Err(err) => esock_make_error_errno(env, err),
+        };
+    }
+    if let Some(bin) = get_bin(env, value_spec) {
+        return match getsockopt_buffer(fd, level, opt, raw::binary_bytes(&bin).to_vec()) {
+            Ok(bytes) => esock_make_ok2(env, socket_util::esock_make_new_binary(env, &bytes)),
+            Err(err) => esock_make_error_errno(env, err),
+        };
+    }
+    invalid_value(env)
 }
 
 /// `esock_getopt_size_opt`: size 0 calls getsockopt without a buffer.
-// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_getopt_size_opt), OTP-29.1.1.
-fn getopt_size_opt(fd: i32, level: i32, opt: i32, size: u32) -> O {
+fn esock_getopt_size_opt(env: Env, fd: i32, level: i32, opt: i32, size: u32) -> Term {
     if size == 0 {
         return if raw::getsockopt_no_buffer(fd, level, opt) != 0 {
-            last_error()
+            esock_make_error_errno(env, sock_errno())
         } else {
-            atom("ok")
+            mk_atom(env, "ok")
         };
     }
     match getsockopt_buffer(fd, level, opt, vec![0u8; size as usize]) {
-        Ok(bytes) => ok(O::Binary(bytes)),
-        Err(error) => error,
+        Ok(bytes) => esock_make_ok2(env, socket_util::esock_make_new_binary(env, &bytes)),
+        Err(err) => esock_make_error_errno(env, err),
     }
 }
 
 /// `esock_getopt_int`.
-// Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_getopt_int), OTP-29.1.1.
-fn getsockopt_int(fd: i32, level: i32, opt: i32) -> Result<i32, O> {
+pub(super) fn esock_getopt_int(fd: i32, level: i32, opt: i32) -> Result<i32, i32> {
     let bytes = getsockopt_buffer(fd, level, opt, vec![0u8; 4])?;
     let mut value = [0u8; 4];
     value[..bytes.len().min(4)].copy_from_slice(&bytes[..bytes.len().min(4)]);
     Ok(i32::from_ne_bytes(value))
 }
 
-/// `args` is the rest of the getopt arguments: nothing, or the kind and its value.
-fn getopt(h: &Handle, level: i32, opt: i32, args: &[O]) -> Result<O, Fail> {
-    let st = h.lock_read();
+/// `esock_getopt`. `args` is the rest of the getopt arguments: nothing, or the kind and
+/// its value.
+fn esock_getopt(env: Env, st: &State, level: i32, opt: i32, args: &[Term]) -> Term {
     let Some(fd) = st.open_sock(st.read_state()) else {
-        return Ok(error("closed"));
+        return esock_make_error_closed(env);
     };
-    if args.len() == 2 && name(&args[0]) == Some("native") {
-        return Ok(getopt_native(fd, level, opt, &args[1]));
+    if args.len() == 2 && is(env, args[0], "native") {
+        return esock_getopt_native(env, fd, level, opt, args[1]);
     }
-    if args.len() == 2 && name(&args[0]) != Some("value") {
-        return Ok(invalid_value());
+    if args.len() == 2 && !is(env, args[0], "value") {
+        return invalid_value(env);
     }
     let kind = option_kind(level, opt);
     let size = if kind == OptKind::Linger { 8 } else { 4 };
-    let bytes = match getsockopt_bytes(fd, level, opt, size) {
+    let bytes = match getsockopt_buffer(fd, level, opt, vec![0u8; size]) {
         Ok(bytes) => bytes,
-        Err(error) => return Ok(error),
+        Err(err) => return esock_make_error_errno(env, err),
     };
     let int = |at: usize| {
         bytes
@@ -605,32 +655,35 @@ fn getopt(h: &Handle, level: i32, opt: i32, args: &[O]) -> Result<O, Fail> {
             .map(i32::from_ne_bytes)
             .unwrap_or_default()
     };
-    Ok(match kind {
-        OptKind::Linger => ok(map(&[
-            ("onoff", bool_atom(int(0) != 0)),
-            ("linger", O::Int(int(4).into())),
-        ])),
-        OptKind::Bool => ok(bool_atom(int(0) != 0)),
-        OptKind::IpTos => ok(encode_ip_tos(int(0))),
-        OptKind::SocketType => ok(match int(0) {
-            libc::SOCK_STREAM => atom("stream"),
-            libc::SOCK_DGRAM => atom("dgram"),
-            libc::SOCK_RAW => atom("raw"),
-            libc::SOCK_SEQPACKET => atom("seqpacket"),
-            other => O::Int(other.into()),
-        }),
-        OptKind::SocketDomain => ok(match int(0) {
-            libc::AF_INET => atom("inet"),
-            libc::AF_INET6 => atom("inet6"),
-            libc::AF_UNIX => atom("local"),
-            other => O::Int(other.into()),
-        }),
-        _ => ok(O::Int(int(0).into())),
-    })
+    let mki = |n: i32| arinsal_nif::enif_make_int(env, n);
+    let value = match kind {
+        OptKind::Linger => mk_map(
+            env,
+            &["onoff", "linger"],
+            &[bool_atom(env, int(0) != 0), mki(int(4))],
+        ),
+        OptKind::Bool => bool_atom(env, int(0) != 0),
+        OptKind::IpTos => encode_ip_tos(env, int(0)),
+        OptKind::SocketType => match int(0) {
+            libc::SOCK_STREAM => mk_atom(env, "stream"),
+            libc::SOCK_DGRAM => mk_atom(env, "dgram"),
+            libc::SOCK_RAW => mk_atom(env, "raw"),
+            libc::SOCK_SEQPACKET => mk_atom(env, "seqpacket"),
+            other => mki(other),
+        },
+        OptKind::SocketDomain => match int(0) {
+            libc::AF_INET => mk_atom(env, "inet"),
+            libc::AF_INET6 => mk_atom(env, "inet6"),
+            libc::AF_UNIX => mk_atom(env, "local"),
+            other => mki(other),
+        },
+        _ => mki(int(0)),
+    };
+    esock_make_ok2(env, value)
 }
 
 /// `esock_socket_info_state`: the state atoms in the order erts lists them.
-fn state_atoms(state: u32) -> O {
+fn esock_socket_info_state(env: Env, state: u32) -> Term {
     let names = [
         (state_bits::BOUND, "bound"),
         (state_bits::LISTENING, "listening"),
@@ -642,98 +695,161 @@ fn state_atoms(state: u32) -> O {
         (state_bits::CLOSED, "closed"),
         (state_bits::DTOR, "dtor"),
     ];
-    O::list(
-        names
-            .into_iter()
-            .filter(|(bit, _)| state & bit != 0)
-            .map(|(_, text)| atom(text))
-            .collect(),
+    let atoms: Vec<Term> = names
+        .into_iter()
+        .filter(|(bit, _)| state & bit != 0)
+        .map(|(_, text)| mk_atom(env, text))
+        .collect();
+    arinsal_nif::enif_make_list_from_array(env, atoms.as_ptr(), atoms.len() as u32)
+}
+
+/// `nif_info()` and `nif_info(Sock)`.
+pub(super) fn nif_info(env: Env, argv: &[Term]) -> Term {
+    if argv.is_empty() {
+        return esock_global_info(env);
+    }
+    let Some(h) = raw::get_resource(env, argv[0]) else {
+        return badarg(env);
+    };
+    let st = h.lock_both();
+    esock_socket_info(env, h, &st)
+}
+
+/// `esock_socket_info`.
+fn esock_socket_info(env: Env, h: &Handle, st: &State) -> Term {
+    let owner = st
+        .ctrl_pid()
+        .map_or_else(|| mk_atom(env, "undefined"), |pid| pid.pid);
+    let requests = |kind: Kind| {
+        let n = st.queue_len(kind) + usize::from(st.current(kind).is_some());
+        arinsal_nif::enif_make_int64(env, n as i64)
+    };
+    mk_map(
+        env,
+        &[
+            "domain",
+            "type",
+            "protocol",
+            "owner",
+            "rstates",
+            "wstates",
+            "ctype",
+            "counters",
+            "num_readers",
+            "num_writers",
+            "num_acceptors",
+        ],
+        &[
+            mk_atom(env, h.domain_name()),
+            mk_atom(env, h.type_name()),
+            arinsal_nif::enif_make_int(env, h.protocol),
+            owner,
+            esock_socket_info_state(env, st.read_state()),
+            esock_socket_info_state(env, st.write_state()),
+            h.ctype(env),
+            st.counters_term(env),
+            requests(Kind::Reader),
+            requests(Kind::Writer),
+            requests(Kind::Acceptor),
+        ],
     )
 }
 
-pub(super) fn info(value: &O) -> Result<O, Fail> {
-    let h = handle(value)?;
-    let st = h.lock_both();
-    let owner = st.ctrl_pid().unwrap_or_else(|| atom("undefined"));
-    let requests =
-        |kind: Kind| O::Int((st.queue_len(kind) + usize::from(st.current(kind).is_some())) as i64);
-    Ok(map(&[
-        ("domain", atom(h.domain_name())),
-        ("type", atom(h.type_name())),
-        ("protocol", O::Int(h.protocol.into())),
-        ("owner", owner),
-        ("counters", st.counters_term()),
-        ("ctype", h.ctype()),
-        ("rstates", state_atoms(st.read_state())),
-        ("wstates", state_atoms(st.write_state())),
-        ("num_readers", requests(Kind::Reader)),
-        ("num_writers", requests(Kind::Writer)),
-        ("num_acceptors", requests(Kind::Acceptor)),
-    ]))
-}
-
-pub(super) fn global_info() -> O {
+/// `esock_global_info`.
+fn esock_global_info(env: Env) -> Term {
     let totals = totals();
-    let counters = map(&[
-        ("num_cnt_bits", O::Int(64)),
-        ("num_sockets", O::Int(totals.sockets as i64)),
-        ("num_dinet", O::Int(totals.dom_inet as i64)),
-        ("num_dinet6", O::Int(totals.dom_inet6 as i64)),
-        ("num_dlocal", O::Int(totals.dom_local as i64)),
-        ("num_tstreams", O::Int(totals.streams as i64)),
-        ("num_tdgrams", O::Int(totals.dgrams as i64)),
-        ("num_tseqpkgs", O::Int(totals.seqpkgs as i64)),
-        ("num_ptcp", O::Int(totals.proto_tcp as i64)),
-        ("num_pudp", O::Int(totals.proto_udp as i64)),
-        ("num_pip", O::Int(totals.proto_ip as i64)),
-        ("num_psctp", O::Int(totals.proto_sctp as i64)),
-    ]);
-    map(&[
-        ("counters", counters),
-        ("debug", bool_atom(DEBUG.load(Ordering::Relaxed))),
-        (
+    let mku = |n: u64| arinsal_nif::enif_make_uint64(env, n);
+    let counters = mk_map(
+        env,
+        &[
+            "num_cnt_bits",
+            "num_sockets",
+            "num_dinet",
+            "num_dinet6",
+            "num_dlocal",
+            "num_tstreams",
+            "num_tdgrams",
+            "num_tseqpkgs",
+            "num_ptcp",
+            "num_pudp",
+            "num_pip",
+            "num_psctp",
+        ],
+        &[
+            mku(64),
+            mku(totals.sockets),
+            mku(totals.dom_inet),
+            mku(totals.dom_inet6),
+            mku(totals.dom_local),
+            mku(totals.streams),
+            mku(totals.dgrams),
+            mku(totals.seqpkgs),
+            mku(totals.proto_tcp),
+            mku(totals.proto_udp),
+            mku(totals.proto_ip),
+            mku(totals.proto_sctp),
+        ],
+    );
+    drop(totals);
+    let io_backend = mk_map(
+        env,
+        &["name", "sctp"],
+        &[mk_atom(env, "unix_essio"), mk_atom(env, "undefined")],
+    );
+    mk_map(
+        env,
+        &[
+            "counters",
+            "debug",
             "socket_debug",
-            bool_atom(SOCKET_DEBUG.load(Ordering::Relaxed)),
-        ),
-        (
             "use_registry",
-            bool_atom(USE_REGISTRY.load(Ordering::Relaxed)),
-        ),
-        ("iow", atom("false")),
-        ("eei", atom("true")),
-        ("iov_max", O::Int(1024)),
-        (
+            "iow",
+            "eei",
+            "iov_max",
             "io_backend",
-            map(&[("name", atom("unix_essio")), ("sctp", atom("undefined"))]),
-        ),
-    ])
+        ],
+        &[
+            counters,
+            bool_atom(env, DATA.dbg.load(Ordering::Relaxed)),
+            bool_atom(env, DATA.sock_dbg.load(Ordering::Relaxed)),
+            bool_atom(env, DATA.use_reg.load(Ordering::Relaxed)),
+            mk_atom(env, "false"),
+            mk_atom(env, "true"),
+            arinsal_nif::enif_make_int(env, 1024),
+            io_backend,
+        ],
+    )
 }
 
-pub(super) fn bool_atom(value: bool) -> O {
-    atom(if value { "true" } else { "false" })
-}
-
-/// `esock_command`: `debug`, `socket_debug` and `use_registry` take a boolean.
-pub(super) fn command(value: &O) -> Result<O, Fail> {
-    let command = field(value, "command").ok_or(Fail::BADARG)?;
-    let data = field(value, "data").ok_or(Fail::BADARG)?;
-    let target = match name(command) {
-        Some("debug") => &DEBUG,
-        Some("socket_debug") => &SOCKET_DEBUG,
-        Some("use_registry") => &USE_REGISTRY,
-        _ => {
-            return Err(crate::raise(pair(
-                atom("invalid"),
-                pair(atom("command"), command.clone()),
-            )));
-        }
+/// `nif_command(#{command := Cmd, data := Data})` / `esock_command`: `debug`,
+/// `socket_debug` and `use_registry` take a boolean.
+pub(super) fn nif_command(env: Env, argv: &[Term]) -> Term {
+    let ecmd = argv[0];
+    if !is_map(env, ecmd) {
+        return badarg(env);
+    }
+    let (Some(command), Some(data)) = (
+        map_value(env, ecmd, "command"),
+        map_value(env, ecmd, "data"),
+    ) else {
+        return badarg(env);
     };
-    let Some(flag) = decode_bool(data) else {
-        return Err(crate::raise(pair(
-            atom("invalid"),
-            pair(atom("data"), data.clone()),
-        )));
+    let target = if is(env, command, "debug") {
+        &DATA.dbg
+    } else if is(env, command, "socket_debug") {
+        &DATA.sock_dbg
+    } else if is(env, command, "use_registry") {
+        &DATA.use_reg
+    } else {
+        let what = mk_tuple(env, &[mk_atom(env, "command"), command]);
+        let reason = mk_tuple(env, &[mk_atom(env, "invalid"), what]);
+        return arinsal_nif::enif_raise_exception(env, reason);
+    };
+    let Some(flag) = decode_bool(env, data) else {
+        let what = mk_tuple(env, &[mk_atom(env, "data"), data]);
+        let reason = mk_tuple(env, &[mk_atom(env, "invalid"), what]);
+        return arinsal_nif::enif_raise_exception(env, reason);
     };
     target.store(flag, Ordering::Relaxed);
-    Ok(atom("ok"))
+    mk_atom(env, "ok")
 }

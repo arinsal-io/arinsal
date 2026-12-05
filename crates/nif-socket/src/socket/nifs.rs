@@ -5,15 +5,13 @@
 use std::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-use arinsal_etf::OwnedTerm as O;
 use arinsal_nif::{
     ERL_NIF_DIRTY_JOB_IO_BOUND, ERL_NIF_RT_CREATE, ErlNifEntry, ErlNifEnv, ErlNifFunc,
     ErlNifResourceTypeInit,
 };
-use arinsal_term::{ProcessHeap, Term, from_owned, to_owned};
+use arinsal_term::Term;
 
 use super::raw;
-use super::{Fail, dispatch};
 
 const IO: u32 = ERL_NIF_DIRTY_JOB_IO_BOUND;
 
@@ -833,186 +831,107 @@ extern "C" fn on_load(env: *mut ErlNifEnv, priv_data: *mut *mut c_void, info: Te
     );
     SOCKET_RESOURCE_TYPE.store(kind, Ordering::Release);
     raw::put_priv(priv_data, std::ptr::null_mut());
-    if let Ok(info) = to_owned(info) {
-        super::load_info(&info);
+    if !super::esock_load_info(env, info) {
+        return 1; // Failure - no registry pid
     }
     i32::from(kind.is_null())
 }
 
 extern "C" fn nif_info(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_info")
+    super::options::nif_info(env, raw::args(argc, argv))
 }
 extern "C" fn nif_supports(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_supports")
+    super::supports::nif_supports(env, raw::args(argc, argv))
 }
 extern "C" fn nif_command(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_command")
+    super::options::nif_command(env, raw::args(argc, argv))
 }
 extern "C" fn nif_open(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_open")
+    super::nif_open(env, raw::args(argc, argv))
 }
 extern "C" fn nif_bind(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_bind")
+    super::connection::nif_bind(env, raw::args(argc, argv))
 }
 extern "C" fn nif_connect(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_connect")
+    super::connection::nif_connect(env, raw::args(argc, argv))
 }
 extern "C" fn nif_listen(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_listen")
+    super::connection::nif_listen(env, raw::args(argc, argv))
 }
 extern "C" fn nif_accept(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_accept")
+    super::connection::nif_accept(env, raw::args(argc, argv))
 }
 extern "C" fn nif_peeloff(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_peeloff")
+    raise_notsup(env, raw::args(argc, argv))
 }
 extern "C" fn nif_send(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_send")
+    super::syncio::nif_send(env, raw::args(argc, argv))
 }
 extern "C" fn nif_sendto(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_sendto")
+    super::syncio::nif_sendto(env, raw::args(argc, argv))
 }
 extern "C" fn nif_sendmsg(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_sendmsg")
+    super::syncio::nif_sendmsg(env, raw::args(argc, argv))
 }
 extern "C" fn nif_sendmmsg(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_sendmmsg")
+    raise_notsup(env, raw::args(argc, argv))
 }
 extern "C" fn nif_sendv(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_sendv")
+    super::syncio::nif_sendv(env, raw::args(argc, argv))
 }
 extern "C" fn nif_sendfile(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    let mark = super::created_mark();
-    let args = raw::args(argc, argv);
-    let result = match decode(args) {
-        Ok(mut owned) => {
-            if owned.len() == 5
-                && let Some(fd) = arinsal_nif_file::handle_fd(args[4])
-            {
-                owned[4] = O::Int(fd.into());
-            }
-            finish(env, dispatch(env, "nif_sendfile", &owned))
-        }
-        Err(_) => arinsal_nif::enif_make_badarg(env),
-    };
-    super::release_created(mark);
-    result
+    super::sendfile::nif_sendfile(env, raw::args(argc, argv))
 }
 extern "C" fn nif_recv(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_recv")
+    super::syncio::nif_recv(env, raw::args(argc, argv))
 }
 extern "C" fn nif_recvfrom(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_recvfrom")
+    super::syncio::nif_recvfrom(env, raw::args(argc, argv))
 }
 extern "C" fn nif_recvmsg(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_recvmsg")
+    super::syncio::nif_recvmsg(env, raw::args(argc, argv))
 }
 extern "C" fn nif_recvmmsg(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_recvmmsg")
+    raise_notsup(env, raw::args(argc, argv))
 }
 extern "C" fn nif_close(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_close")
+    super::lifecycle::nif_close(env, raw::args(argc, argv))
 }
 extern "C" fn nif_shutdown(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_shutdown")
+    super::connection::nif_shutdown(env, raw::args(argc, argv))
 }
 extern "C" fn nif_setopt(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_setopt")
+    super::options::nif_setopt(env, raw::args(argc, argv))
 }
 extern "C" fn nif_getopt(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_getopt")
+    super::options::nif_getopt(env, raw::args(argc, argv))
 }
 extern "C" fn nif_sockname(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_sockname")
+    super::connection::nif_sockname(env, raw::args(argc, argv))
 }
 extern "C" fn nif_socknames(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_socknames")
+    raise_notsup(env, raw::args(argc, argv))
 }
 extern "C" fn nif_peername(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_peername")
+    super::connection::nif_peername(env, raw::args(argc, argv))
 }
 extern "C" fn nif_peernames(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_peernames")
+    raise_notsup(env, raw::args(argc, argv))
 }
 extern "C" fn nif_ioctl(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_ioctl")
+    super::ioctl::nif_ioctl(env, raw::args(argc, argv))
 }
 extern "C" fn nif_cancel(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_cancel")
+    super::lifecycle::nif_cancel(env, raw::args(argc, argv))
 }
 extern "C" fn nif_finalize_close(env: *mut ErlNifEnv, argc: c_int, argv: *const Term) -> Term {
-    call(env, argc, argv, "nif_finalize_close")
+    super::lifecycle::nif_finalize_close(env, raw::args(argc, argv))
 }
 
-fn call(env: *mut ErlNifEnv, argc: c_int, argv: *const Term, name: &str) -> Term {
-    let mark = super::created_mark();
-    let result = match decode(raw::args(argc, argv)) {
-        Ok(owned) => finish(env, dispatch(env, name, &owned)),
-        Err(_) => arinsal_nif::enif_make_badarg(env),
-    };
-    super::release_created(mark);
-    result
-}
-
-fn decode(args: &[Term]) -> Result<Vec<O>, Fail> {
-    args.iter()
-        .map(|arg| to_owned(*arg).map_err(|_| Fail::Badarg))
-        .collect()
-}
-
-fn finish(env: *mut ErlNifEnv, outcome: Result<O, Fail>) -> Term {
-    match outcome {
-        Ok(value) => make(env, &value),
-        Err(Fail::Badarg) => arinsal_nif::enif_make_badarg(env),
-        Err(Fail::Raise(reason)) => {
-            let reason = make(env, &reason);
-            arinsal_nif::enif_raise_exception(env, reason)
-        }
-    }
-}
-
-pub(super) fn make(env: *mut ErlNifEnv, value: &O) -> Term {
-    match value {
-        O::Atom(name) => arinsal_nif::enif_make_atom_len(env, name.as_ptr().cast(), name.len()),
-        O::Int(n) => arinsal_nif::enif_make_int64(env, *n),
-        O::BigInt(_) => copy_owned(env, value),
-        O::Float(f) => arinsal_nif::enif_make_double(env, *f),
-        O::Binary(bytes) => {
-            raw::make_binary(env, bytes).unwrap_or_else(|| arinsal_nif::enif_make_badarg(env))
-        }
-        O::Tuple(items) => {
-            let items: Vec<Term> = items.iter().map(|item| make(env, item)).collect();
-            arinsal_nif::enif_make_tuple_from_array(env, items.as_ptr(), items.len() as u32)
-        }
-        O::Nil => Term::NIL,
-        O::List { elems, tail } if **tail == O::Nil => {
-            let items: Vec<Term> = elems.iter().map(|item| make(env, item)).collect();
-            arinsal_nif::enif_make_list_from_array(env, items.as_ptr(), items.len() as u32)
-        }
-        O::Map(entries) => {
-            let keys: Vec<Term> = entries.iter().map(|(key, _)| make(env, key)).collect();
-            let vals: Vec<Term> = entries.iter().map(|(_, value)| make(env, value)).collect();
-            let mut out = Term::NIL;
-            if arinsal_nif::enif_make_map_from_arrays(
-                env,
-                keys.as_ptr(),
-                vals.as_ptr(),
-                keys.len(),
-                &mut out,
-            ) == 0
-            {
-                return arinsal_nif::enif_make_badarg(env);
-            }
-            out
-        }
-        _ => copy_owned(env, value),
-    }
-}
-
-fn copy_owned(env: *mut ErlNifEnv, value: &O) -> Term {
-    let mut heap = ProcessHeap::with_words(1024);
-    match from_owned(value, &mut heap) {
-        Ok(term) => arinsal_nif::enif_make_copy(env, term),
-        Err(_) => arinsal_nif::enif_make_badarg(env),
-    }
+/// `enif_raise_exception(env, MKA(env, "notsup"))`: the `#else` branch of the SCTP-only
+/// NIFs (`HAVE_SCTP` undefined) and of `nif_sendmmsg`/`nif_recvmmsg`, which this port does
+/// not provide yet.
+fn raise_notsup(env: *mut ErlNifEnv, _argv: &[Term]) -> Term {
+    let reason = arinsal_nif::enif_make_atom_len(env, c"notsup".as_ptr(), 6);
+    arinsal_nif::enif_raise_exception(env, reason)
 }

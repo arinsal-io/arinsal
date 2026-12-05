@@ -6,19 +6,19 @@
 //! prefix) plus the resource head and monitors block.
 
 use super::raw;
-use super::{Env, Kind, Requestor, Sock, state_bits};
-use crate::{atom, pair};
-use arinsal_etf::OwnedTerm as O;
+use super::{Env, Kind, ReqView, Requestor, state_bits};
+use arinsal_nif::ErlNifEnv;
+use arinsal_term::Term;
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::Mutex;
 
-/// `ErlNifPid`.
+/// `ErlNifPid`: `{ERL_NIF_TERM pid}`, `am_undefined` when unset (`enif_set_pid_undefined`).
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ErlNifPid {
-    pub pid: usize,
+    pub pid: Term,
 }
 
 /// `ErlDrvMonitor` / `ErlNifMonitor`: `sizeof(void *)*4`.
@@ -28,13 +28,7 @@ pub(crate) struct ErlNifMonitor {
 }
 
 /// Public `ErlNifBinary`.
-#[repr(C)]
-pub(crate) struct ErlNifBinary {
-    pub size: usize,
-    pub data: *mut u8,
-    pub ref_bin: *mut c_void,
-    pub spare: [*mut c_void; 2],
-}
+pub(crate) use arinsal_nif::ErlNifBinary;
 
 /// `BOOLEAN_T` in socket_int.h.
 pub(crate) type BooleanT = i32;
@@ -68,8 +62,8 @@ pub(crate) struct ESockMonitor {
 pub(crate) struct ESockRequestor {
     pub pid: ErlNifPid,
     pub mon: ESockMonitor,
-    pub env: *mut c_void,
-    pub r#ref: usize,
+    pub env: *mut ErlNifEnv,
+    pub r#ref: Term,
     pub sock: Socket,
     pub data_p: *mut c_void,
 }
@@ -91,12 +85,13 @@ pub(crate) struct ESockRequestQueue {
 /// `ESockMeta`.
 #[repr(C)]
 pub(crate) struct ESockMeta {
-    pub env: *mut c_void,
-    pub r#ref: usize,
+    pub env: *mut ErlNifEnv,
+    pub r#ref: Term,
 }
 
 /// `ESockSendfileCounters`.
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct ESockSendfileCounters {
     pub cnt: ESockCounter,
     pub byte_cnt: ESockCounter,
@@ -129,7 +124,7 @@ pub struct ESockDescriptor {
     pub(crate) write_waits: UnsafeCell<ESockCounter>,
     pub(crate) write_fails: UnsafeCell<ESockCounter>,
     pub(crate) sendfile_handle: UnsafeCell<Socket>,
-    pub(crate) sendfile_counters_p: *mut ESockSendfileCounters,
+    pub(crate) sendfile_counters_p: UnsafeCell<*mut ESockSendfileCounters>,
     pub(crate) connector: UnsafeCell<ESockRequestor>,
     pub(crate) connector_p: UnsafeCell<*mut ESockRequestor>,
     pub(crate) w_ctrl_sz: UnsafeCell<usize>,
@@ -160,8 +155,8 @@ pub struct ESockDescriptor {
     pub(crate) r_ctrl_sz: UnsafeCell<usize>,
     pub(crate) closer_pid: UnsafeCell<ErlNifPid>,
     pub(crate) closer_mon: UnsafeCell<ESockMonitor>,
-    pub(crate) close_env: UnsafeCell<*mut c_void>,
-    pub(crate) close_ref: usize,
+    pub(crate) close_env: UnsafeCell<*mut ErlNifEnv>,
+    pub(crate) close_ref: UnsafeCell<Term>,
     pub(crate) iow: UnsafeCell<BooleanT>,
     pub(crate) ctrl_pid: UnsafeCell<ErlNifPid>,
     pub(crate) ctrl_mon: UnsafeCell<ESockMonitor>,
@@ -224,6 +219,15 @@ impl ESockDescriptor {
     }
 
     /// `descP->domain` as the OTP atom name.
+    /// `descP`: the descriptor is the resource data.
+    pub(crate) fn data(&self) -> *mut c_void {
+        std::ptr::from_ref(self).cast_mut().cast()
+    }
+    /// `enif_make_resource(env, descP)`.
+    pub(crate) fn make_resource(&self, env: Env) -> Term {
+        arinsal_nif::enif_make_resource(env, self.data())
+    }
+
     pub(crate) fn domain_name(&self) -> &'static str {
         match self.domain {
             libc::AF_INET => "inet",
@@ -245,15 +249,20 @@ impl ESockDescriptor {
     }
 
     /// `esock_socket_info_ctype`.
-    pub(crate) fn ctype(&self) -> O {
+    // Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_socket_info_ctype), OTP-29.1.1.
+    pub(crate) fn ctype(&self, env: Env) -> Term {
         if self.orig_fd != INVALID_SOCKET {
             if self.close_on_close != 0 {
-                pair(atom("fromfd"), O::Int(self.orig_fd.into()))
+                let items = [
+                    super::mk_atom(env, "fromfd"),
+                    arinsal_nif::enif_make_int(env, self.orig_fd),
+                ];
+                super::mk_tuple(env, &items)
             } else {
-                atom("fromfd")
+                super::mk_atom(env, "fromfd")
             }
         } else {
-            atom("normal")
+            super::mk_atom(env, "normal")
         }
     }
 }
@@ -332,10 +341,10 @@ impl DescLock<'_> {
         self.sock().filter(|_| state_bits::is_open(state))
     }
 
-    pub(crate) fn ctrl_pid(&self) -> Option<O> {
+    pub(crate) fn ctrl_pid(&self) -> Option<ErlNifPid> {
         raw::load_pid(&self.desc.ctrl_pid)
     }
-    pub(crate) fn set_ctrl_pid(&mut self, pid: Option<&O>) {
+    pub(crate) fn set_ctrl_pid(&mut self, pid: Option<&ErlNifPid>) {
         debug_assert!(self.has_both());
         raw::store_pid(&self.desc.ctrl_pid, pid);
     }
@@ -352,10 +361,10 @@ impl DescLock<'_> {
         mon
     }
 
-    pub(crate) fn closer(&self) -> Option<O> {
+    pub(crate) fn closer(&self) -> Option<ErlNifPid> {
         raw::load_pid(&self.desc.closer_pid)
     }
-    pub(crate) fn set_closer(&mut self, pid: Option<&O>) {
+    pub(crate) fn set_closer(&mut self, pid: Option<&ErlNifPid>) {
         debug_assert!(self.has_both());
         raw::store_pid(&self.desc.closer_pid, pid);
     }
@@ -371,83 +380,92 @@ impl DescLock<'_> {
         self.set_closer_mon(None);
         mon
     }
-    pub(crate) fn close_ref(&self) -> Option<O> {
-        raw::load_env_term(&self.desc.close_env)
+    /// `descP->closeEnv`.
+    pub(crate) fn close_env(&self) -> Env {
+        raw::read_env(&self.desc.close_env)
     }
-    pub(crate) fn set_close_ref(&mut self, value: Option<&O>) {
+    /// `descP->closeRef`, a term of `closeEnv`.
+    pub(crate) fn close_ref(&self) -> Term {
+        raw::read_term(&self.desc.close_ref)
+    }
+    /// `descP->closeEnv = esock_alloc_env(..); descP->closeRef = MKREF(descP->closeEnv)`.
+    pub(crate) fn alloc_close_ref(&mut self) -> Term {
         debug_assert!(self.has_both());
-        raw::store_env_term(&self.desc.close_env, value);
+        let env = arinsal_nif::enif_alloc_env();
+        let close_ref = arinsal_nif::enif_make_ref(env);
+        raw::write_env(&self.desc.close_env, env);
+        raw::write_term(&self.desc.close_ref, close_ref);
+        close_ref
     }
-    pub(crate) fn take_close_ref(&mut self) -> Option<O> {
-        let value = self.close_ref();
-        self.set_close_ref(None);
-        value
+    /// `descP->closeEnv = NULL; descP->closeRef = esock_atom_undefined`, after the env was
+    /// handed to `esock_send_msg` or freed.
+    pub(crate) fn forget_close_env(&mut self) {
+        debug_assert!(self.has_both());
+        raw::write_env(&self.desc.close_env, std::ptr::null_mut());
+        raw::write_term(&self.desc.close_ref, raw::atom_undefined());
     }
 
-    pub(crate) fn current(&self, kind: Kind) -> Option<Requestor> {
+    fn requestor(
+        &self,
+        kind: Kind,
+    ) -> (
+        &UnsafeCell<ESockRequestor>,
+        &UnsafeCell<*mut ESockRequestor>,
+    ) {
         match kind {
             Kind::Writer => {
                 debug_assert!(self.has_write());
-                raw::load_current(&self.desc.current_writer, &self.desc.current_writer_p)
+                (&self.desc.current_writer, &self.desc.current_writer_p)
             }
             Kind::Reader => {
                 debug_assert!(self.has_read());
-                raw::load_current(&self.desc.current_reader, &self.desc.current_reader_p)
+                (&self.desc.current_reader, &self.desc.current_reader_p)
             }
             Kind::Acceptor => {
                 debug_assert!(self.has_read());
-                raw::load_current(&self.desc.current_acceptor, &self.desc.current_acceptor_p)
+                (&self.desc.current_acceptor, &self.desc.current_acceptor_p)
             }
         }
     }
+    /// `descP->current{Writer,Reader,Acceptor}P`, read in place.
+    pub(crate) fn current(&self, kind: Kind) -> Option<ReqView> {
+        let (requestor, pointer) = self.requestor(kind);
+        raw::view_current(requestor, pointer)
+    }
+    /// Install `requestor` as the current one (`currentXP = &currentX`), or, with `None`,
+    /// `esock_requestor_release` it and clear the pointer.
     pub(crate) fn set_current(&mut self, kind: Kind, requestor: Option<Requestor>) {
-        match kind {
-            Kind::Writer => {
-                debug_assert!(self.has_write());
-                raw::store_current(
-                    &self.desc.current_writer,
-                    &self.desc.current_writer_p,
-                    requestor,
-                    raw::read_i32(&self.desc.sock),
-                );
-            }
-            Kind::Reader => {
-                debug_assert!(self.has_read());
-                raw::store_current(
-                    &self.desc.current_reader,
-                    &self.desc.current_reader_p,
-                    requestor,
-                    raw::read_i32(&self.desc.sock),
-                );
-            }
-            Kind::Acceptor => {
-                debug_assert!(self.has_read());
-                raw::store_current(
-                    &self.desc.current_acceptor,
-                    &self.desc.current_acceptor_p,
-                    requestor,
-                    raw::read_i32(&self.desc.sock),
-                );
-            }
-        }
+        let sock = raw::read_i32(&self.desc.sock);
+        let (slot, pointer) = self.requestor(kind);
+        raw::store_current(slot, pointer, requestor, sock);
     }
+    /// Move the current requestor out (`currentXP = NULL`); the caller owns its env.
     pub(crate) fn take_current(&mut self, kind: Kind) -> Option<Requestor> {
-        let current = self.current(kind);
-        self.set_current(kind, None);
-        current
+        let (slot, pointer) = self.requestor(kind);
+        raw::take_current(slot, pointer)
     }
-    pub(crate) fn current_writer(&self) -> Option<Requestor> {
+    /// `enif_clear_env(currentX.env); currentX.ref = CP_TERM(currentX.env, ref)`.
+    pub(crate) fn set_current_ref(&mut self, kind: Kind, reference: Term) {
+        let (slot, _) = self.requestor(kind);
+        raw::set_requestor_ref(slot, reference);
+    }
+    /// `currentX.mon`.
+    pub(crate) fn set_current_mon(&mut self, kind: Kind, mon: Option<u64>) {
+        let (slot, _) = self.requestor(kind);
+        raw::set_requestor_mon(slot, mon);
+    }
+    pub(crate) fn current_writer(&self) -> Option<ReqView> {
         self.current(Kind::Writer)
     }
-    pub(crate) fn current_reader(&self) -> Option<Requestor> {
+    pub(crate) fn current_reader(&self) -> Option<ReqView> {
         self.current(Kind::Reader)
     }
-    pub(crate) fn current_acceptor(&self) -> Option<Requestor> {
+    pub(crate) fn current_acceptor(&self) -> Option<ReqView> {
         self.current(Kind::Acceptor)
     }
-    pub(crate) fn connector(&self) -> Option<Requestor> {
+    pub(crate) fn connector(&self) -> Option<ReqView> {
         debug_assert!(self.has_write());
-        raw::load_current(&self.desc.connector, &self.desc.connector_p)
+        raw::view_current(&self.desc.connector, &self.desc.connector_p)
     }
     pub(crate) fn set_connector(&mut self, requestor: Option<Requestor>) {
         debug_assert!(self.has_write());
@@ -459,9 +477,8 @@ impl DescLock<'_> {
         );
     }
     pub(crate) fn take_connector(&mut self) -> Option<Requestor> {
-        let connector = self.connector();
-        self.set_connector(None);
-        connector
+        debug_assert!(self.has_write());
+        raw::take_current(&self.desc.connector, &self.desc.connector_p)
     }
 
     fn queue(&self, kind: Kind) -> *mut ESockRequestQueue {
@@ -483,54 +500,55 @@ impl DescLock<'_> {
     pub(crate) fn queue_len(&self, kind: Kind) -> usize {
         raw::queue_len(self.queue(kind))
     }
-    #[allow(dead_code)]
-    pub(crate) fn queue_is_empty(&self, kind: Kind) -> bool {
-        self.queue_len(kind) == 0
-    }
 
     /// `esock_{acceptor,writer,reader}_search4pid`.
-    pub(crate) fn search4pid(&self, kind: Kind, pid: &O) -> bool {
+    pub(crate) fn search4pid(&self, kind: Kind, pid: &ErlNifPid) -> bool {
         raw::queue_search(self.queue(kind), pid)
     }
-    /// `esock_{acceptor,writer,reader}_push`.
-    pub(crate) fn push(&mut self, env: Env, h: &Sock, kind: Kind, pid: &O, reference: &O) {
+    /// `esock_{acceptor,writer,reader}_push`: monitor `pid` and queue it with a copy of
+    /// `reference` in a new env.
+    pub(crate) fn push(
+        &mut self,
+        env: Env,
+        h: &Handle,
+        kind: Kind,
+        pid: &ErlNifPid,
+        reference: Term,
+    ) {
         let mon = super::monitor_process(env, h, pid);
         raw::queue_push(
             self.queue(kind),
-            Requestor {
-                pid: pid.clone(),
-                reference: reference.clone(),
-                mon,
-            },
+            Requestor::new(*pid, mon, reference),
             raw::read_i32(&self.desc.sock),
         );
     }
-    /// `esock_requestor_pop`.
+    /// `esock_{acceptor,writer,reader}_pop` into the current slot.
     pub(crate) fn pop(&mut self, kind: Kind) -> bool {
         let next = raw::queue_pop(self.queue(kind));
         let popped = next.is_some();
         self.set_current(kind, next);
         popped
     }
+    /// `qpop`: the first queued requestor, owned by the caller.
+    pub(crate) fn qpop(&mut self, kind: Kind) -> Option<Requestor> {
+        raw::queue_pop(self.queue(kind))
+    }
     /// `esock_{acceptor,writer,reader}_unqueue`.
     pub(crate) fn unqueue(
         &mut self,
         env: Env,
-        h: &Sock,
+        h: &Handle,
         kind: Kind,
-        reference: Option<&O>,
-        pid: &O,
+        reference: Option<Term>,
+        pid: &ErlNifPid,
     ) -> bool {
         match raw::queue_unqueue(self.queue(kind), pid, reference) {
             Some(req) => {
-                super::demonitor_process(env, h, &req.pid, req.mon);
+                super::demonitor_process(env, h, req.mon);
                 true
             }
             None => false,
         }
-    }
-    pub(crate) fn drain_queue(&mut self, kind: Kind) -> Vec<Requestor> {
-        raw::queue_drain(self.queue(kind))
     }
 
     pub(crate) fn r_num_cnt(&self) -> u32 {
@@ -601,31 +619,28 @@ impl DescLock<'_> {
         debug_assert!(self.has_write());
         raw::write_i32(&self.desc.use_reg, i32::from(value));
     }
-    pub(crate) fn meta(&self) -> Option<O> {
+    pub(crate) fn meta(&self, env: Env) -> Term {
         debug_assert!(self.has_write());
-        raw::load_meta_env(&self.desc.meta)
+        raw::load_meta(&self.desc.meta, env)
     }
-    pub(crate) fn set_meta(&mut self, value: Option<&O>) {
+    pub(crate) fn set_meta(&mut self, value: Term) {
         debug_assert!(self.has_write());
-        raw::store_meta_env(&self.desc.meta, value);
+        raw::store_meta(&self.desc.meta, value);
     }
     pub(crate) fn clear_meta(&mut self) {
-        self.set_meta(None);
+        debug_assert!(self.has_write());
+        raw::clear_meta(&self.desc.meta);
     }
 
-    pub(crate) fn recv_alloc_buf(&mut self, size: usize) {
+    pub(crate) fn recv_alloc_buf(&mut self, size: usize) -> bool {
         debug_assert!(self.has_read());
-        raw::recv_alloc_buf(&self.desc.buf, size);
+        raw::recv_alloc_buf(&self.desc.buf, size)
     }
     pub(crate) fn recv_buf_ptr(&self) -> (*mut u8, usize) {
         debug_assert!(self.has_read());
         raw::recv_buf_ptr(&self.desc.buf)
     }
-    pub(crate) fn recv_buf_len(&self) -> usize {
-        debug_assert!(self.has_read());
-        raw::recv_buf_ptr(&self.desc.buf).1
-    }
-    pub(crate) fn recv_create_bin(&mut self, size: usize) -> Vec<u8> {
+    pub(crate) fn recv_create_bin(&mut self, size: usize) -> Option<ErlNifBinary> {
         debug_assert!(self.has_read());
         raw::recv_create_bin(&self.desc.buf, size)
     }
@@ -646,6 +661,22 @@ impl DescLock<'_> {
         let fd = self.sendfile_handle();
         raw::write_i32(&self.desc.sendfile_handle, INVALID_SOCKET);
         fd
+    }
+
+    /// `descP->sendfileCountersP`, allocated on first use (`MALLOC` +
+    /// `initESockSendfileCounters`); covered by `writeMtx`.
+    pub(crate) fn sendfile_counters(&mut self) -> &mut ESockSendfileCounters {
+        debug_assert!(self.has_write());
+        raw::sendfile_counters(&self.desc.sendfile_counters_p)
+    }
+    /// The sendfile counters, `None` until the first sendfile.
+    pub(crate) fn sendfile_counters_view(&self) -> Option<ESockSendfileCounters> {
+        debug_assert!(self.has_write());
+        raw::sendfile_counters_view(&self.desc.sendfile_counters_p)
+    }
+    pub(crate) fn reset_write_pkg_max_cnt(&mut self) {
+        debug_assert!(self.has_write());
+        raw::write_u64(&self.desc.write_pkg_max_cnt, 0);
     }
 
     pub(crate) fn add_write_tries(&mut self, n: u64) {
@@ -756,74 +787,80 @@ impl DescLock<'_> {
         debug_assert!(self.has_read());
         raw::add_u64(&self.desc.acc_success, n);
     }
-    pub(crate) fn counters_term(&self) -> O {
+    /// `esock_socket_info_counters`.
+    // Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_socket_info_counters),
+    // OTP-29.1.1.
+    pub(crate) fn counters_term(&self, env: Env) -> Term {
         debug_assert!(self.has_both());
-        super::map(&[
-            (
-                "read_tries",
-                O::Int(raw::read_u64(&self.desc.read_tries) as i64),
-            ),
-            (
-                "read_pkg",
-                O::Int(raw::read_u64(&self.desc.read_pkg_cnt) as i64),
-            ),
-            (
-                "read_byte",
-                O::Int(raw::read_u64(&self.desc.read_byte_cnt) as i64),
-            ),
-            (
-                "read_fails",
-                O::Int(raw::read_u64(&self.desc.read_fails) as i64),
-            ),
-            (
-                "read_waits",
-                O::Int(raw::read_u64(&self.desc.read_waits) as i64),
-            ),
-            (
-                "read_pkg_max",
-                O::Int(raw::read_u64(&self.desc.read_pkg_max) as i64),
-            ),
-            (
-                "write_tries",
-                O::Int(raw::read_u64(&self.desc.write_tries) as i64),
-            ),
-            (
-                "write_pkg",
-                O::Int(raw::read_u64(&self.desc.write_pkg_cnt) as i64),
-            ),
-            (
-                "write_byte",
-                O::Int(raw::read_u64(&self.desc.write_byte_cnt) as i64),
-            ),
-            (
-                "write_fails",
-                O::Int(raw::read_u64(&self.desc.write_fails) as i64),
-            ),
-            (
-                "write_waits",
-                O::Int(raw::read_u64(&self.desc.write_waits) as i64),
-            ),
-            (
-                "write_pkg_max",
-                O::Int(raw::read_u64(&self.desc.write_pkg_max) as i64),
-            ),
-            (
-                "acc_tries",
-                O::Int(raw::read_u64(&self.desc.acc_tries) as i64),
-            ),
-            (
-                "acc_success",
-                O::Int(raw::read_u64(&self.desc.acc_success) as i64),
-            ),
-            (
-                "acc_fails",
-                O::Int(raw::read_u64(&self.desc.acc_fails) as i64),
-            ),
-            (
-                "acc_waits",
-                O::Int(raw::read_u64(&self.desc.acc_waits) as i64),
-            ),
-        ])
+        let d = &self.desc;
+        let keys = [
+            "read_byte",
+            "read_fails",
+            "read_pkg",
+            "read_pkg_max",
+            "read_tries",
+            "read_waits",
+            "write_byte",
+            "write_fails",
+            "write_pkg",
+            "write_pkg_max",
+            "write_tries",
+            "write_waits",
+            "acc_success",
+            "acc_fails",
+            "acc_tries",
+            "acc_waits",
+        ];
+        let vals = [
+            &d.read_byte_cnt,
+            &d.read_fails,
+            &d.read_pkg_cnt,
+            &d.read_pkg_max,
+            &d.read_tries,
+            &d.read_waits,
+            &d.write_byte_cnt,
+            &d.write_fails,
+            &d.write_pkg_cnt,
+            &d.write_pkg_max,
+            &d.write_tries,
+            &d.write_waits,
+            &d.acc_success,
+            &d.acc_fails,
+            &d.acc_tries,
+            &d.acc_waits,
+        ]
+        .map(|field| arinsal_nif::enif_make_uint64(env, raw::read_u64(field)));
+        let cnts = super::socket_util::mk_map(env, &keys, &vals);
+        let Some(c) = self.sendfile_counters_view() else {
+            return cnts;
+        };
+        let sf_keys = [
+            "sendfile",
+            "sendfile_byte",
+            "sendfile_fails",
+            "sendfile_max",
+            "sendfile_pkg",
+            "sendfile_pkg_max",
+            "sendfile_tries",
+            "sendfile_waits",
+        ];
+        let sf_vals = [
+            c.cnt, c.byte_cnt, c.fails, c.max, c.pkg, c.pkg_max, c.tries, c.waits,
+        ];
+        let mut cnts = cnts;
+        for (key, val) in sf_keys.iter().zip(sf_vals) {
+            let mut m = Term::NIL;
+            let put = arinsal_nif::enif_make_map_put(
+                env,
+                cnts,
+                super::mk_atom(env, key),
+                arinsal_nif::enif_make_uint64(env, val),
+                &mut m,
+            );
+            debug_assert!(put != 0);
+            cnts = m;
+        }
+        cnts
     }
 }
 
@@ -860,24 +897,19 @@ pub(crate) fn alloc(
         write_waits: UnsafeCell::new(0),
         write_fails: UnsafeCell::new(0),
         sendfile_handle: UnsafeCell::new(INVALID_SOCKET),
-        sendfile_counters_p: std::ptr::null_mut(),
+        sendfile_counters_p: UnsafeCell::new(std::ptr::null_mut()),
         connector: UnsafeCell::new(raw::requestor_init()),
         connector_p: UnsafeCell::new(std::ptr::null_mut()),
         w_ctrl_sz: UnsafeCell::new(SEND_CTRL_BUFFER_SIZE_DEFAULT),
         meta: UnsafeCell::new(ESockMeta {
-            env: std::ptr::null_mut(),
-            r#ref: 0,
+            env: arinsal_nif::enif_alloc_env(),
+            r#ref: raw::atom_undefined(),
         }),
         read_mtx: raw::create_mutex(),
         read_state: UnsafeCell::new(0),
         current_reader: UnsafeCell::new(raw::requestor_init()),
         current_reader_p: UnsafeCell::new(std::ptr::null_mut()),
-        buf: UnsafeCell::new(ErlNifBinary {
-            size: 0,
-            data: std::ptr::null_mut(),
-            ref_bin: std::ptr::null_mut(),
-            spare: [std::ptr::null_mut(); 2],
-        }),
+        buf: UnsafeCell::new(ErlNifBinary::default()),
         readers_q: UnsafeCell::new(ESockRequestQueue {
             first: std::ptr::null_mut(),
             last: std::ptr::null_mut(),
@@ -903,12 +935,12 @@ pub(crate) fn alloc(
         r_num: UnsafeCell::new(0),
         r_num_cnt: UnsafeCell::new(0),
         r_ctrl_sz: UnsafeCell::new(RECV_CTRL_BUFFER_SIZE_DEFAULT),
-        closer_pid: UnsafeCell::new(ErlNifPid { pid: 0 }),
+        closer_pid: UnsafeCell::new(raw::pid_undefined()),
         closer_mon: UnsafeCell::new(raw::monitor_init()),
         close_env: UnsafeCell::new(std::ptr::null_mut()),
-        close_ref: 0,
+        close_ref: UnsafeCell::new(raw::atom_undefined()),
         iow: UnsafeCell::new(0),
-        ctrl_pid: UnsafeCell::new(ErlNifPid { pid: 0 }),
+        ctrl_pid: UnsafeCell::new(raw::pid_undefined()),
         ctrl_mon: UnsafeCell::new(raw::monitor_init()),
         sock: UnsafeCell::new(sock),
         orig_fd,
