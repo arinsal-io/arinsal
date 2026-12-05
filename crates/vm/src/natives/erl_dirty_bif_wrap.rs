@@ -7,7 +7,11 @@
 use arinsal_beamasm::ProcessHeader;
 use arinsal_sched::SchedulerType;
 
-use crate::bif_table::{Bif, bif_index, trap_export};
+use crate::bif_table::{
+    BIF_DISPLAY_STRING_2, BIF_ERTS_DEBUG_DIRTY_CPU_2, BIF_ERTS_DEBUG_DIRTY_IO_2,
+    BIF_ERTS_DEBUG_LCNT_CLEAR_0, BIF_ERTS_DEBUG_LCNT_COLLECT_0, BIF_ERTS_DEBUG_LCNT_CONTROL_2, Bif,
+    trap_export,
+};
 use crate::natives::bif::erts_reschedule_bif;
 use crate::natives::erl_bif_info::{
     erts_debug_lcnt_clear_0, erts_debug_lcnt_collect_0, erts_debug_lcnt_control_2,
@@ -15,25 +19,15 @@ use crate::natives::erl_bif_info::{
 use crate::natives::erts_debug::{erts_debug_dirty_cpu_2, erts_debug_dirty_io_2};
 use crate::natives::sys::display_string_2;
 
-#[allow(clippy::too_many_arguments)]
 fn wrap(
     c_p: *mut ProcessHeader,
     regs: *mut u64,
     i: u64,
-    module: &str,
-    name: &str,
-    arity: u8,
+    bif_number: usize,
     dbf: Bif,
     sched_type: SchedulerType,
 ) -> u64 {
-    erts_reschedule_bif(
-        c_p,
-        regs,
-        i,
-        trap_export(bif_index(module, name, arity)).mfa(),
-        dbf,
-        sched_type,
-    )
+    erts_reschedule_bif(c_p, regs, i, trap_export(bif_number).mfa(), dbf, sched_type)
 }
 
 /// Port of erts/emulator/beam/erl_dirty_bif_wrap.c (`schedule_dirty_cpu_erts_debug_dirty_cpu_2`),
@@ -47,9 +41,7 @@ pub(crate) extern "C" fn schedule_dirty_cpu_erts_debug_dirty_cpu_2(
         c_p,
         regs,
         i,
-        "erts_debug",
-        "dirty_cpu",
-        2,
+        BIF_ERTS_DEBUG_DIRTY_CPU_2,
         erts_debug_dirty_cpu_2,
         SchedulerType::DirtyCpu,
     )
@@ -66,9 +58,7 @@ pub(crate) extern "C" fn schedule_dirty_io_erts_debug_dirty_io_2(
         c_p,
         regs,
         i,
-        "erts_debug",
-        "dirty_io",
-        2,
+        BIF_ERTS_DEBUG_DIRTY_IO_2,
         erts_debug_dirty_io_2,
         SchedulerType::DirtyIo,
     )
@@ -85,9 +75,7 @@ pub(crate) extern "C" fn schedule_dirty_cpu_erts_debug_lcnt_control_2(
         c_p,
         regs,
         i,
-        "erts_debug",
-        "lcnt_control",
-        2,
+        BIF_ERTS_DEBUG_LCNT_CONTROL_2,
         erts_debug_lcnt_control_2,
         SchedulerType::DirtyCpu,
     )
@@ -104,9 +92,7 @@ pub(crate) extern "C" fn schedule_dirty_cpu_erts_debug_lcnt_collect_0(
         c_p,
         regs,
         i,
-        "erts_debug",
-        "lcnt_collect",
-        0,
+        BIF_ERTS_DEBUG_LCNT_COLLECT_0,
         erts_debug_lcnt_collect_0,
         SchedulerType::DirtyCpu,
     )
@@ -123,9 +109,7 @@ pub(crate) extern "C" fn schedule_dirty_cpu_erts_debug_lcnt_clear_0(
         c_p,
         regs,
         i,
-        "erts_debug",
-        "lcnt_clear",
-        0,
+        BIF_ERTS_DEBUG_LCNT_CLEAR_0,
         erts_debug_lcnt_clear_0,
         SchedulerType::DirtyCpu,
     )
@@ -142,9 +126,7 @@ pub(crate) extern "C" fn schedule_dirty_cpu_display_string_2(
         c_p,
         regs,
         i,
-        "erlang",
-        "display_string",
-        2,
+        BIF_DISPLAY_STRING_2,
         display_string_2,
         SchedulerType::DirtyCpu,
     )

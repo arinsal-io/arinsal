@@ -8,7 +8,7 @@ use similar_asserts::assert_eq;
 const MODULE: &str = "etf_vm_differential";
 const SOURCE: &str = r#"
 -module(etf_vm_differential).
--export([run/3, run_raw/3, run_encoded/3, fun_encode/1, local_fun/0,
+-export([run/3, run_raw/3, run_encoded/3, run_encoded_all/1, decode_all/1, fun_encode/1, local_fun/0,
          stress/1, fun_identity/1, iovec_shape/0, parity_binary/0]).
 
 parity_binary() ->
@@ -46,6 +46,10 @@ run(decode, Binary, Options) ->
     catch Class:Reason:Stacktrace -> {exception, Class, Reason, lists:sublist(Stacktrace, 1)} end.
 
 run_encoded(encode, Binary, Options) -> run(encode, erlang:binary_to_term(Binary), Options).
+
+%% A chunk of the property corpus evaluated in one process, as the reference answers a chunk.
+run_encoded_all(Calls) -> [run_encoded(Op, Binary, Options) || [Op, Binary, Options] <- Calls].
+decode_all(Calls) -> [run(decode, Binary, Options) || [Binary, Options] <- Calls].
 
 run_raw(encode, Term, Options) -> erlang:term_to_binary(Term, Options);
 run_raw(iovec, Term, Options) -> erlang:term_to_iovec(Term, Options);
@@ -236,16 +240,49 @@ fn run_vm(vm: &mut arinsal_vm::Vm, function: &str, values: &[O]) -> CallResult {
     }
 }
 
-fn compare_case(reference: &RefErl, vm: &mut arinsal_vm::Vm, operation: &str, value: O, opts: O) {
-    let args = [value, opts];
-    let bif = match operation {
+/// Evaluate a chunk fixture (`*_all/1`) on the VM: one process runs every call and returns the
+/// list of per-call results, like `RefErl::call_chunk`.
+fn run_vm_chunk(vm: &mut arinsal_vm::Vm, function: &str, calls: &[Vec<O>]) -> Vec<CallResult> {
+    let lists = O::list(calls.iter().cloned().map(O::list).collect());
+    let mut result = run_vm(vm, function, &[lists]);
+    match &mut result {
+        // OwnedTerm has a Drop impl: take the elements out instead of moving them.
+        CallResult::Ok(O::List { elems, .. }) => {
+            assert_eq!(elems.len(), calls.len(), "{function} result count");
+            std::mem::take(elems)
+                .into_iter()
+                .map(CallResult::Ok)
+                .collect()
+        }
+        CallResult::Ok(O::Nil) => Vec::new(),
+        other => panic!("{function} chunk failed: {other:?}"),
+    }
+}
+
+fn reference_bif(operation: &str) -> &'static str {
+    match operation {
         "encode" => "term_to_binary",
         "iovec" => "term_to_iovec",
         "size" => "external_size",
         "decode" => "binary_to_term",
         _ => unreachable!(),
-    };
-    let expected_raw = reference.call("erlang", bif, &args);
+    }
+}
+
+fn compare_case(reference: &RefErl, vm: &mut arinsal_vm::Vm, operation: &str, value: O, opts: O) {
+    let args = [value, opts];
+    let expected_raw = reference.call("erlang", reference_bif(operation), &args);
+    compare_case_expected(reference, vm, operation, args, expected_raw);
+}
+
+/// `compare_case` against a reference result the caller already has (from a chunked call).
+fn compare_case_expected(
+    reference: &RefErl,
+    vm: &mut arinsal_vm::Vm,
+    operation: &str,
+    args: [O; 2],
+    expected_raw: CallResult,
+) {
     if matches!(expected_raw, CallResult::Exception { .. }) {
         compare_error(reference, vm, operation, args[0].clone(), args[1].clone());
         return;
@@ -304,14 +341,7 @@ fn wrap_success(result: CallResult) -> CallResult {
 
 fn compare_error(reference: &RefErl, vm: &mut arinsal_vm::Vm, operation: &str, value: O, opts: O) {
     let args = [O::atom(operation), value, opts];
-    let bif = match operation {
-        "encode" => "term_to_binary",
-        "iovec" => "term_to_iovec",
-        "size" => "external_size",
-        "decode" => "binary_to_term",
-        _ => unreachable!(),
-    };
-    let expected = reference.call("erlang", bif, &args[1..]);
+    let expected = reference.call("erlang", reference_bif(operation), &args[1..]);
     let actual = run_vm(vm, "run_raw", &args);
     let (
         CallResult::Exception {
@@ -590,6 +620,76 @@ fn vm_etf_encode_decode_iovec_and_size_match_otp() {
     );
 }
 
+/// Terms per reference round trip of the property corpus.
+const CORPUS_CHUNK: usize = 250;
+
+/// The 20 000 property terms, generated once: the `any_term` strategy with a deterministic runner,
+/// with the fixed shapes (maps over the flatmap limit, bit strings, a local fun, ids, deep tuples)
+/// substituted at the same cases as before.
+fn property_corpus(local_fun: &O) -> Vec<O> {
+    let mut runner = TestRunner::deterministic();
+    let strategy = arinsal_difftest::gens::any_term();
+    (0..20_000usize)
+        .map(|case| {
+            let term = strategy
+                .new_tree(&mut runner)
+                .expect("generated ETF property term")
+                .current();
+            match case % 97 {
+                0 => O::Map(
+                    (0..33 + case % 70)
+                        .map(|i| (O::Int(i as i64), O::Int((i * i) as i64)))
+                        .collect(),
+                ),
+                1 => {
+                    let bits = (case % 8 + 1) as u8;
+                    if bits == 8 {
+                        O::Binary(vec![0xa5])
+                    } else {
+                        O::BitString {
+                            bytes: vec![0xa5 & (0xff << (8 - bits))],
+                            bits,
+                        }
+                    }
+                }
+                2 => local_fun.clone(),
+                3 => O::Pid {
+                    node: "nonode@nohost".into(),
+                    id: 7,
+                    serial: 0,
+                    creation: 0,
+                },
+                4 => O::Ref {
+                    node: "nonode@nohost".into(),
+                    creation: 0,
+                    ids: vec![1, 2, 3],
+                },
+                5 => (0..128).fold(O::Int(1), |inner, _| O::Tuple(vec![inner])),
+                _ => term,
+            }
+        })
+        .collect()
+}
+
+fn encode_mismatch_detail(actual: &CallResult, expected: &CallResult) -> String {
+    match (actual, expected) {
+        (CallResult::Ok(O::Binary(actual)), CallResult::Ok(O::Binary(expected))) => {
+            let offset = actual
+                .iter()
+                .zip(expected)
+                .position(|(actual, expected)| actual != expected);
+            format!(
+                "lengths {} and {}, first differing byte {offset:?}, Arinsal {:02x?}, OTP {:02x?}",
+                actual.len(),
+                expected.len(),
+                &actual[..actual.len().min(60)],
+                &expected[..expected.len().min(60)]
+            )
+        }
+        _ => format!("Arinsal {actual:?}, OTP {expected:?}"),
+    }
+}
+
 #[test]
 fn vm_etf_20_000_term_property_corpus_matches_otp() {
     let reference = RefErl::start().expect("OTP 29.1.1 reference");
@@ -599,81 +699,86 @@ fn vm_etf_20_000_term_property_corpus_matches_otp() {
     reference.load(MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
     vm.load_bytes(&beam).unwrap();
-    let mut runner = TestRunner::deterministic();
-    let strategy = arinsal_difftest::gens::any_term();
     let CallResult::Ok(local_fun) = reference.call(MODULE, "local_fun", &[]) else {
         panic!("reference local_fun/0 failed");
     };
-    for case in 0..20_000 {
-        let mut term = strategy
-            .new_tree(&mut runner)
-            .expect("generated ETF property term")
-            .current();
-        term = match case % 97 {
-            0 => O::Map(
-                (0..33 + case % 70)
-                    .map(|i| (O::Int(i as i64), O::Int((i * i) as i64)))
-                    .collect(),
-            ),
-            1 => {
-                let bits = (case % 8 + 1) as u8;
-                if bits == 8 {
-                    O::Binary(vec![0xa5])
-                } else {
-                    O::BitString {
-                        bytes: vec![0xa5 & (0xff << (8 - bits))],
-                        bits,
-                    }
-                }
+    let corpus = property_corpus(&local_fun);
+    let options = options();
+    for (chunk_index, terms) in corpus.chunks(CORPUS_CHUNK).enumerate() {
+        let first_case = chunk_index * CORPUS_CHUNK;
+        // One reference round trip and one VM evaluation per stage and chunk: the source
+        // encodings, the re-encodings under every option, and the decodes of the Ok re-encodings.
+        let source_calls: Vec<_> = terms
+            .iter()
+            .map(|term| vec![term.clone(), O::Nil])
+            .collect();
+        let sources = reference.call_chunk("erlang", "term_to_binary", &source_calls);
+        let mut encode_calls = Vec::with_capacity(terms.len() * options.len());
+        for (offset, source) in sources.iter().enumerate() {
+            let CallResult::Ok(O::Binary(source_binary)) = source else {
+                panic!(
+                    "OTP could not serialize property input at case {}: {:?}",
+                    first_case + offset,
+                    terms[offset]
+                );
+            };
+            for option in &options {
+                encode_calls.push(vec![
+                    O::atom("encode"),
+                    O::Binary(source_binary.clone()),
+                    option.clone(),
+                ]);
             }
-            2 => local_fun.clone(),
-            3 => O::Pid {
-                node: "nonode@nohost".into(),
-                id: 7,
-                serial: 0,
-                creation: 0,
-            },
-            4 => O::Ref {
-                node: "nonode@nohost".into(),
-                creation: 0,
-                ids: vec![1, 2, 3],
-            },
-            5 => (0..128).fold(O::Int(1), |inner, _| O::Tuple(vec![inner])),
-            _ => term,
-        };
-        let source_encoded = reference.call("erlang", "term_to_binary", &[term.clone(), O::Nil]);
-        let CallResult::Ok(O::Binary(source_binary)) = &source_encoded else {
-            panic!("OTP could not serialize property input at case {case}: {term:?}");
-        };
-        for option in options() {
-            let args = [
-                O::atom("encode"),
-                O::Binary(source_binary.clone()),
-                option.clone(),
-            ];
-            let expected = reference.call(MODULE, "run_encoded", &args);
-            let actual = run_vm(&mut vm, "run_encoded", &args);
+        }
+        let expected_encodes = reference.call_chunk(MODULE, "run_encoded", &encode_calls);
+        let actual_encodes = run_vm_chunk(&mut vm, "run_encoded_all", &encode_calls);
+        let mut decode_calls = Vec::new();
+        for (index, ((args, expected), actual)) in encode_calls
+            .iter()
+            .zip(&expected_encodes)
+            .zip(&actual_encodes)
+            .enumerate()
+        {
             if actual != expected {
-                let detail = match (&actual, &expected) {
-                    (CallResult::Ok(O::Binary(actual)), CallResult::Ok(O::Binary(expected))) => {
-                        let offset = actual
-                            .iter()
-                            .zip(expected)
-                            .position(|(actual, expected)| actual != expected);
-                        format!(
-                            "lengths {} and {}, first differing byte {offset:?}, Arinsal {:02x?}, OTP {:02x?}",
-                            actual.len(),
-                            expected.len(),
-                            &actual[..actual.len().min(60)],
-                            &expected[..expected.len().min(60)]
-                        )
-                    }
-                    _ => format!("Arinsal {actual:?}, OTP {expected:?}"),
-                };
-                panic!("case {case}, option {option:?}: {detail}; term {term:?}");
+                let case = first_case + index / options.len();
+                panic!(
+                    "case {case}, option {:?}: {}; term {:?}",
+                    args[2],
+                    encode_mismatch_detail(actual, expected),
+                    terms[index / options.len()]
+                );
             }
-            if let CallResult::Ok(O::Tuple(values)) = &expected {
-                compare_case(&reference, &mut vm, "decode", values[1].clone(), O::Nil);
+            if let CallResult::Ok(O::Tuple(values)) = expected {
+                decode_calls.push(vec![values[1].clone(), O::Nil]);
+            }
+        }
+        let expected_decodes = reference.call_chunk("erlang", "binary_to_term", &decode_calls);
+        let actual_decodes = run_vm_chunk(&mut vm, "decode_all", &decode_calls);
+        for ((args, expected), actual) in decode_calls
+            .into_iter()
+            .zip(expected_decodes)
+            .zip(actual_decodes)
+        {
+            let args: [O; 2] = args.try_into().expect("decode arguments");
+            if matches!(expected, CallResult::Exception { .. }) {
+                // The error path compares the raised exception and its error_info, which only a
+                // direct BIF call (not the in-fixture catch) carries.
+                compare_error(
+                    &reference,
+                    &mut vm,
+                    "decode",
+                    args[0].clone(),
+                    args[1].clone(),
+                );
+                continue;
+            }
+            let expected = wrap_success(expected);
+            if actual != expected {
+                assert_eq!(
+                    canonical_result(actual),
+                    canonical_result(expected),
+                    "decode {args:?}"
+                );
             }
         }
     }

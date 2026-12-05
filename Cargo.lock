@@ -416,6 +416,9 @@ dependencies = [
 [[package]]
 name = "arinsal_spec"
 version = "0.0.1"
+dependencies = [
+ "arinsal_term",
+]
 
 [[package]]
 name = "arinsal_term"

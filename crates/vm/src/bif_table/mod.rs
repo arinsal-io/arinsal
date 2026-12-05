@@ -5,16 +5,10 @@
 //! branches to it with `(c_p, reg, I)`. `invoke_dispatch_bif` is not that pointer.
 
 mod raw;
-pub(crate) use raw::{bif_arg_vec, bif_args, bif_at, set_bif_arg};
+pub(crate) use raw::{BIF_TABLE, bif_arg_vec, bif_args, bif_at, set_bif_arg};
 
-use arinsal_beamasm::ProcessHeader;
-use arinsal_term::ExportEntry;
-use std::sync::OnceLock;
-
-/// `BIF_RETTYPE (*)(BIF_ALIST)`: `(c_p, reg, I)`, the term or THE_NON_VALUE (0).
-// Port of erts/emulator/beam/bif.h (BIF_ALIST, BIF_RETTYPE) and erl_bif_table.h (`ErtsBifFunc`),
-// OTP-29.1.1.
-pub(crate) type Bif = extern "C" fn(*mut ProcessHeader, *mut u64, u64) -> u64;
+pub(crate) use arinsal_spec::erl_bif_table::*;
+use arinsal_term::{Atom, ExportEntry, Term};
 
 /// A BIF function's address, checked against [`Bif`] where it is taken.
 macro_rules! bif {
@@ -25,108 +19,53 @@ macro_rules! bif {
 }
 pub(crate) use bif;
 
-/// Number of `bif_table` entries (erl_bif_table.h `BIF_SIZE`): one per bif.tab line.
-pub(crate) const BIF_SIZE: usize = arinsal_spec::BIFS.len();
+pub(crate) use {
+    BIF_ADLER32_2 as BIF_ERLANG_ADLER32_2, BIF_APPEND_2 as BIF_ERLANG_APPEND_2,
+    BIF_BINARY_TO_LIST_1 as BIF_ERLANG_BINARY_TO_LIST_1,
+    BIF_BINARY_TO_LIST_3 as BIF_ERLANG_BINARY_TO_LIST_3,
+    BIF_BITSTRING_TO_LIST_1 as BIF_ERLANG_BITSTRING_TO_LIST_1, BIF_CRC32_2 as BIF_ERLANG_CRC32_2,
+    BIF_DELETE_MODULE_1 as BIF_ERLANG_DELETE_MODULE_1,
+    BIF_DIST_CTRL_GET_DATA_1 as BIF_ERLANG_DIST_CTRL_GET_DATA_1,
+    BIF_EBIF_MINUSMINUS_2 as BIF_ERLANG_MINUSMINUS_2, BIF_EBIF_PLUSPLUS_2 as BIF_ERLANG_PLUSPLUS_2,
+    BIF_FINISH_AFTER_ON_LOAD_2 as BIF_ERLANG_FINISH_AFTER_ON_LOAD_2,
+    BIF_FINISH_LOADING_1 as BIF_ERLANG_FINISH_LOADING_1, BIF_HALT_2 as BIF_ERLANG_HALT_2,
+    BIF_IOLIST_TO_BINARY_1 as BIF_ERLANG_IOLIST_TO_BINARY_1,
+    BIF_LIST_TO_BINARY_1 as BIF_ERLANG_LIST_TO_BINARY_1,
+    BIF_LIST_TO_BITSTRING_1 as BIF_ERLANG_LIST_TO_BITSTRING_1,
+    BIF_MD5_UPDATE_2 as BIF_ERLANG_MD5_UPDATE_2, BIF_PHASH2_1 as BIF_ERLANG_PHASH2_1,
+    BIF_PHASH2_2 as BIF_ERLANG_PHASH2_2, BIF_PROCESS_INFO_1 as BIF_ERLANG_PROCESS_INFO_1,
+    BIF_PROCESS_INFO_2 as BIF_ERLANG_PROCESS_INFO_2, BIF_SEND_2 as BIF_ERLANG_SEND_2,
+    BIF_SEND_3 as BIF_ERLANG_SEND_3, BIF_SUBTRACT_2 as BIF_ERLANG_SUBTRACT_2,
+    BIF_SYSTEM_FLAG_2 as BIF_ERLANG_SYSTEM_FLAG_2, BIF_TRACE_INFO_2 as BIF_ERLANG_TRACE_INFO_2,
+};
 
-/// `bif_trap_export[bif_number]`, initialized once with `erts_init_bif`'s table walk.
-// Port of erts/emulator/beam/bif.c:5528-5530 (`BIF_TRAP_EXPORT` entries), OTP-29.1.1.
-#[unsafe(export_name = "bif_trap_exports__")]
-static BIF_TRAP_EXPORTS: [OnceLock<ExportEntry>; BIF_SIZE] = [const { OnceLock::new() }; BIF_SIZE];
-
-pub(crate) const BIF_ERLANG_ADLER32_2: usize = 2;
-pub(crate) const BIF_ERLANG_APPEND_2: usize = 238;
-pub(crate) const BIF_ERLANG_MINUSMINUS_2: usize = 239;
-pub(crate) const BIF_ERLANG_PLUSPLUS_2: usize = 237;
-pub(crate) const BIF_ERLANG_SUBTRACT_2: usize = 240;
-pub(crate) const BIF_ERLANG_BINARY_TO_LIST_1: usize = 5;
-pub(crate) const BIF_ERLANG_BINARY_TO_LIST_3: usize = 6;
-pub(crate) const BIF_ERLANG_BITSTRING_TO_LIST_1: usize = 355;
-pub(crate) const BIF_ERLANG_CRC32_2: usize = 9;
-pub(crate) const BIF_ERLANG_DELETE_MODULE_1: usize = 12;
-pub(crate) const BIF_ERLANG_DIST_CTRL_GET_DATA_1: usize = 115;
-pub(crate) const BIF_ERLANG_FINISH_AFTER_ON_LOAD_2: usize = 369;
-pub(crate) const BIF_ERLANG_FINISH_LOADING_1: usize = 410;
-pub(crate) const BIF_ERLANG_HALT_2: usize = 34;
-pub(crate) const BIF_ERLANG_IOLIST_TO_BINARY_1: usize = 348;
-pub(crate) const BIF_BINARY_LIST_TO_BIN_1: usize = 385;
-pub(crate) const BIF_ERLANG_LIST_TO_BINARY_1: usize = 43;
-pub(crate) const BIF_ERLANG_LIST_TO_BITSTRING_1: usize = 354;
-pub(crate) const BIF_ERLANG_MD5_UPDATE_2: usize = 57;
-pub(crate) const BIF_ERLANG_PHASH2_1: usize = 36;
-pub(crate) const BIF_ERLANG_PHASH2_2: usize = 37;
-pub(crate) const BIF_ERLANG_PROCESS_INFO_1: usize = 82;
-pub(crate) const BIF_ERLANG_PROCESS_INFO_2: usize = 83;
-pub(crate) const BIF_ERLANG_SEND_2: usize = 235;
-pub(crate) const BIF_ERLANG_SEND_3: usize = 236;
-pub(crate) const BIF_ERLANG_SYSTEM_FLAG_2: usize = 192;
-pub(crate) const BIF_ERLANG_TRACE_INFO_2: usize = 150;
-pub(crate) const BIF_ERTS_DEBUG_SET_INTERNAL_STATE_2: usize = 329;
-pub(crate) const BIF_ERTS_INTERNAL_ERASE_PERSISTENT_TERMS_0: usize = 468;
-pub(crate) const BIF_ERTS_INTERNAL_PORT_COMMAND_3: usize = 122;
-pub(crate) const BIF_ERTS_INTERNAL_PURGE_MODULE_2: usize = 439;
-pub(crate) const BIF_ERTS_INTERNAL_TRACE_3: usize = 149;
-pub(crate) const BIF_ERTS_INTERNAL_TRACE_4: usize = 514;
-pub(crate) const BIF_ERTS_INTERNAL_TRACE_INFO_3: usize = 516;
-pub(crate) const BIF_ERTS_INTERNAL_TRACE_PATTERN_3: usize = 148;
-pub(crate) const BIF_ERTS_INTERNAL_TRACE_PATTERN_4: usize = 515;
-pub(crate) const BIF_ERTS_INTERNAL_TRACE_SESSION_DESTROY_1: usize = 513;
-pub(crate) const BIF_ERTS_LITERAL_AREA_COLLECTOR_RELEASE_AREA_SWITCH_0: usize = 144;
-pub(crate) const BIF_ETS_INFO_1: usize = 267;
-pub(crate) const BIF_ETS_INFO_2: usize = 268;
-pub(crate) const BIF_ETS_INSERT_2: usize = 282;
-pub(crate) const BIF_ETS_INSERT_NEW_2: usize = 283;
-pub(crate) const BIF_ETS_INTERNAL_DELETE_ALL_2: usize = 461;
-pub(crate) const BIF_ETS_LOOKUP_2: usize = 264;
-pub(crate) const BIF_ETS_MEMBER_2: usize = 277;
-pub(crate) const BIF_ETS_SELECT_1: usize = 288;
-pub(crate) const BIF_LISTS_KEYFIND_3: usize = 323;
-pub(crate) const BIF_LISTS_KEYMEMBER_3: usize = 321;
-pub(crate) const BIF_LISTS_KEYSEARCH_3: usize = 322;
-pub(crate) const BIF_LISTS_MEMBER_2: usize = 319;
-pub(crate) const BIF_LISTS_REVERSE_2: usize = 320;
-pub(crate) const BIF_MAPS_FROM_KEYS_2: usize = 499;
-pub(crate) const BIF_MAPS_FROM_LIST_1: usize = 423;
-pub(crate) const BIF_MAPS_KEYS_1: usize = 425;
-pub(crate) const BIF_MAPS_VALUES_1: usize = 430;
-pub(crate) const BIF_PERSISTENT_TERM_ERASE_1: usize = 466;
-pub(crate) const BIF_PERSISTENT_TERM_GET_0: usize = 465;
-pub(crate) const BIF_PERSISTENT_TERM_INFO_0: usize = 467;
-
-/// Build the `BIF_TRAP_EXPORT` entry paired with every generated BIF index.
-// Port of erts/emulator/beam/bif.c:5528-5530 (`erts_init_bif` table walk), OTP-29.1.1.
-pub(crate) fn init_trap_exports() {
-    for bif in arinsal_spec::BIFS {
-        let index = usize::from(bif.index);
-        let function = function(i32::from(bif.index));
-        crate::bif_traps::init_hidden_export(
-            &BIF_TRAP_EXPORTS[index],
-            bif.module,
-            bif.name,
-            u32::from(bif.arity),
-            function,
-        );
-    }
+/// Initialize the hidden export paired with a generated BIF.
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp (install_bifs), OTP-29.1.1.
+pub(crate) fn init_trap_export(number: usize, bif: &BifEntry) {
+    raw::BIF_TRAP_EXPORTS[number].get_or_init(|| {
+        let (module, function, arity) = bif.mfa();
+        crate::bif_traps::init_trap_export(module, function, arity, bif.f as usize)
+    });
 }
 
 /// `BIF_TRAP_EXPORT(bif_number)`.
 // Port of erts/emulator/beam/bif.h (`BIF_TRAP_EXPORT`), OTP-29.1.1.
 pub(crate) fn trap_export(bif_number: usize) -> &'static ExportEntry {
-    BIF_TRAP_EXPORTS[bif_number]
+    raw::BIF_TRAP_EXPORTS[bif_number]
         .get()
         .expect("BIF trap exports initialized by erl_init")
 }
 
-/// BIF index generated from the OTP `bif.tab` order for a literal native declaration.
-pub(crate) const fn bif_index(module: &str, name: &str, arity: u8) -> usize {
+const fn predefined_atom(name: &str) -> Term {
+    let atoms = arinsal_term::atoms::PREDEFINED;
     let mut index = 0;
-    while index < arinsal_spec::BIFS.len() {
-        let bif = &arinsal_spec::BIFS[index];
-        if const_str_eq(bif.module, module) && const_str_eq(bif.name, name) && bif.arity == arity {
-            return bif.index as usize;
+    while index < atoms.len() {
+        if const_str_eq(atoms[index], name) {
+            return Term::atom(Atom(index as u32));
         }
         index += 1;
     }
-    panic!("BIF is absent from OTP bif.tab")
+    panic!("BIF atom is absent from the predefined atom table")
 }
 
 const fn const_str_eq(left: &str, right: &str) -> bool {
@@ -150,15 +89,14 @@ pub(crate) fn function(bif_number: i32) -> usize {
     usize::try_from(bif_number)
         .ok()
         .and_then(|number| BIF_TABLE.get(number))
-        .and_then(|function| *function)
-        .map_or(0, |function| function as usize)
+        .map_or(0, |entry| entry.f as usize)
 }
 
 /// Whether `bif_table[]` has a body of its own for this BIF.
 // Port of erts/emulator/beam/erl_bif_table.c (`bif_table[].f`), OTP-29.1.1.
 pub fn has_function(module: &str, function: &str, arity: u8) -> bool {
-    arinsal_spec::bif_lookup(module, function, arity)
-        .is_some_and(|bif| BIF_TABLE[usize::from(bif.index)].is_some())
+    // Every bif.tab entry has its `bif_table[]` slot, so the name lookup needs no runtime.
+    arinsal_spec::bif_lookup(module, function, arity).is_some()
 }
 
 /// Whether erts installed a BIF body at `f`.
@@ -175,11 +113,9 @@ use crate::natives::{
     external, register,
 };
 
-/// `bif_table[bif_number].f`, generated from OTP's `bif.tab` declarations.
-// Port of erts/emulator/beam/erl_bif_table.c (`bif_table[]`), OTP-29.1.1.
-#[allow(long_running_const_eval)]
-#[unsafe(export_name = "bif_table")]
-static BIF_TABLE: [Option<Bif>; BIF_SIZE] = {
+// Rust symbols for the implementations declared in bif.tab. The generator resolves these
+// bindings while constructing bif_table, including the scheduled entry points.
+const fn bif_implementations() -> [Option<Bif>; BIF_SIZE] {
     let mut table: [Option<Bif>; BIF_SIZE] = [None; BIF_SIZE];
     table[bif_index("erts_debug", "breakpoint", 2)] =
         Some(crate::natives::erl_debugger::erts_debug_breakpoint_2);
@@ -263,14 +199,13 @@ static BIF_TABLE: [Option<Bif>; BIF_SIZE] = {
         Some(erl_bif_info::erts_internal_process_display_2);
     table[bif_index("erts_internal", "system_check", 1)] =
         Some(erl_bif_info::erts_internal_system_check_1);
-    table[bif_index("erts_debug", "lcnt_clear", 0)] =
-        Some(crate::natives::erl_dirty_bif_wrap::schedule_dirty_cpu_erts_debug_lcnt_clear_0);
+    table[bif_index("erts_debug", "lcnt_clear", 0)] = Some(erl_bif_info::erts_debug_lcnt_clear_0);
     table[bif_index("erts_debug", "lcnt_collect", 0)] =
-        Some(crate::natives::erl_dirty_bif_wrap::schedule_dirty_cpu_erts_debug_lcnt_collect_0);
+        Some(erl_bif_info::erts_debug_lcnt_collect_0);
     table[bif_index("erts_debug", "lcnt_control", 1)] =
         Some(erl_bif_info::erts_debug_lcnt_control_1);
     table[bif_index("erts_debug", "lcnt_control", 2)] =
-        Some(crate::natives::erl_dirty_bif_wrap::schedule_dirty_cpu_erts_debug_lcnt_control_2);
+        Some(erl_bif_info::erts_debug_lcnt_control_2);
     table[bif_index("error_logger", "warning_map", 0)] =
         Some(erl_bif_info::error_logger_warning_map_0);
     table[bif_index("erts_debug", "get_internal_state", 1)] =
@@ -462,9 +397,9 @@ static BIF_TABLE: [Option<Bif>; BIF_SIZE] = {
     table[bif_index("erts_debug", "dirty", 3)] =
         Some(crate::natives::erts_debug::erts_debug_dirty_3);
     table[bif_index("erts_debug", "dirty_cpu", 2)] =
-        Some(crate::natives::erl_dirty_bif_wrap::schedule_dirty_cpu_erts_debug_dirty_cpu_2);
+        Some(crate::natives::erts_debug::erts_debug_dirty_cpu_2);
     table[bif_index("erts_debug", "dirty_io", 2)] =
-        Some(crate::natives::erl_dirty_bif_wrap::schedule_dirty_io_erts_debug_dirty_io_2);
+        Some(crate::natives::erts_debug::erts_debug_dirty_io_2);
     table[bif_index("erts_debug", "size_shared", 1)] = Some(beam_debug::erts_debug_size_shared_1);
     table[bif_index("erts_debug", "unaligned_bitstring", 2)] =
         Some(beam_debug::erts_debug_unaligned_bitstring_2);
@@ -781,8 +716,7 @@ static BIF_TABLE: [Option<Bif>; BIF_SIZE] = {
     table[bif_index("erlang", "halt", 2)] = Some(crate::natives::node::halt_2);
     table[bif_index("erlang", "system_flag", 2)] = Some(crate::natives::sys::system_flag_2);
     table[bif_index("erlang", "display", 1)] = Some(crate::natives::sys::display_1);
-    table[bif_index("erlang", "display_string", 2)] =
-        Some(crate::natives::erl_dirty_bif_wrap::schedule_dirty_cpu_display_string_2);
+    table[bif_index("erlang", "display_string", 2)] = Some(crate::natives::sys::display_string_2);
     table[bif_index("erts_internal", "term_to_string", 2)] =
         Some(crate::natives::sys::term_to_string_2);
     table[bif_index("erts_internal", "scheduler_wall_time", 1)] =
@@ -889,11 +823,49 @@ static BIF_TABLE: [Option<Bif>; BIF_SIZE] = {
     table[bif_index("erts_trace_cleaner", "send_trace_clean_signal", 1)] =
         Some(crate::natives::erl_bif_trace::erts_trace_cleaner_send_trace_clean_signal_1);
     table
-};
+}
+
+// Port of erts/emulator/utils/make_tables (dirty scheduler entry points), OTP-29.1.1.
+const fn bif_functions(mut functions: [Option<Bif>; BIF_SIZE]) -> [Option<Bif>; BIF_SIZE] {
+    use crate::natives::erl_dirty_bif_wrap::*;
+
+    functions[BIF_ERTS_DEBUG_DIRTY_CPU_2] = Some(schedule_dirty_cpu_erts_debug_dirty_cpu_2);
+    functions[BIF_ERTS_DEBUG_DIRTY_IO_2] = Some(schedule_dirty_io_erts_debug_dirty_io_2);
+    functions[BIF_ERTS_DEBUG_LCNT_CLEAR_0] = Some(schedule_dirty_cpu_erts_debug_lcnt_clear_0);
+    functions[BIF_ERTS_DEBUG_LCNT_COLLECT_0] = Some(schedule_dirty_cpu_erts_debug_lcnt_collect_0);
+    functions[BIF_ERTS_DEBUG_LCNT_CONTROL_2] = Some(schedule_dirty_cpu_erts_debug_lcnt_control_2);
+    functions[BIF_DISPLAY_STRING_2] = Some(schedule_dirty_cpu_display_string_2);
+    functions
+}
 
 #[cfg(test)]
 mod tests {
     use crate::natives::external;
+
+    #[test]
+    fn bif_table_installs_every_public_and_hidden_export_at_its_number() {
+        let _node = crate::boot::test_node();
+        let atoms = arinsal_term::global_atoms();
+        similar_asserts::assert_eq!(super::BIF_SIZE, arinsal_spec::BIFS.len());
+        for (number, (row, spec)) in super::BIF_TABLE.iter().zip(&arinsal_spec::BIFS).enumerate() {
+            let (module, name, arity) = row.mfa();
+            let public = crate::export::active_export_entry((module, name, arity))
+                .expect("installed BIF export");
+            let hidden = super::trap_export(number);
+            similar_asserts::assert_eq!(
+                (atoms.text(module), atoms.text(name), arity),
+                (Some(spec.module), Some(spec.name), u32::from(spec.arity))
+            );
+            similar_asserts::assert_eq!(public.bif_number(), i32::from(spec.index));
+            let hidden_mfa = hidden.mfa();
+            let public_mfa = public.mfa();
+            similar_asserts::assert_eq!(
+                (hidden_mfa.module, hidden_mfa.function, hidden_mfa.arity),
+                (public_mfa.module, public_mfa.function, public_mfa.arity)
+            );
+            similar_asserts::assert_eq!(hidden.trampoline_address(), row.f as usize);
+        }
+    }
 
     // install_bifs fills `bif_table[ep->bif_number]`; the export itself carries no function.
     #[test]
@@ -974,6 +946,7 @@ mod tests {
 
     #[test]
     fn record_re_and_coverage_bifs_have_direct_entries() {
+        let _node = crate::boot::test_node();
         let records = [
             (
                 "create",
@@ -1082,6 +1055,7 @@ mod tests {
 
     #[test]
     fn debug_map_and_dist_ext_bifs_have_direct_entries() {
+        let _node = crate::boot::test_node();
         let debug = [
             (
                 "copy_shared",
@@ -1178,6 +1152,7 @@ mod tests {
 
     #[test]
     fn os_environment_bifs_have_direct_entries() {
+        let _node = crate::boot::test_node();
         let entries = [
             ("env", 0, bif!(crate::natives::erl_bif_os::env_0)),
             ("getpid", 0, bif!(crate::natives::erl_bif_os::getpid_0)),
@@ -1203,6 +1178,7 @@ mod tests {
 
     #[test]
     fn process_info_1_module_info_and_lcnt_are_table_bodies() {
+        let _node = crate::boot::test_node();
         use crate::natives::erl_bif_info;
         let entries = [
             (
@@ -1289,6 +1265,7 @@ mod tests {
 
     #[test]
     fn former_process_bif_light_mfas_are_table_bodies() {
+        let _node = crate::boot::test_node();
         use crate::natives::bif;
         let entries = [
             ("erlang", "dt_put_tag", 1, bif!(bif::dt_put_tag_1)),
@@ -1384,6 +1361,7 @@ mod tests {
 
     #[test]
     fn boot_path_bifs_have_direct_table_bodies() {
+        let _node = crate::boot::test_node();
         let entries = [
             (
                 "erlang",

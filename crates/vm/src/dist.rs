@@ -309,7 +309,7 @@ fn suspend_nodeup(
     );
     Err(crate::natives::bif::erts_bif_yield(
         process,
-        crate::bif_table::bif_index("erts_internal", "create_dist_channel", 3),
+        crate::bif_table::BIF_ERTS_INTERNAL_CREATE_DIST_CHANNEL_3,
         args,
     ))
 }

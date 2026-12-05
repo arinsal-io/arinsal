@@ -2,16 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-/// Loader handling class of a BIF.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BifKind {
-    /// Ordinary BIF.
-    Bif,
-    /// Operator or guard BIF.
-    Ubif,
-    /// BIF requiring garbage collection or the caller's location; invoked through an export entry.
-    Hbif,
-}
+pub mod erl_bif_table;
+pub use erl_bif_table::BifKind;
 
 /// One declaration from OTP's `bif.tab`.
 #[derive(Clone, Copy, Debug)]

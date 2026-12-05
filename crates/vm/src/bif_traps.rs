@@ -54,17 +54,28 @@ pub(crate) fn init_hidden_export(
         let atoms = global_atoms();
         let module = atoms.intern(module).expect("trap export module atom");
         let function = atoms.intern(function).expect("trap export function atom");
-        let export = ExportEntry::with_addresses(
-            module,
-            function,
-            arity,
-            crate::beam_jit_main::beam_export_trampoline(),
-            crate::beam_jit_main::beam_save_calls_export(),
-        );
-        export.set_trampoline_op(arinsal_term::OP_CALL_BIF_W);
-        export.set_trampoline_address(bif);
-        export
+        init_trap_export(module, function, arity, bif)
     })
+}
+
+/// Initialize a hidden BIF export from its MFA atoms.
+// Port of erts/emulator/beam/bif.c (erts_init_trap_export), OTP-29.1.1.
+pub(crate) fn init_trap_export(
+    module: arinsal_term::Atom,
+    function: arinsal_term::Atom,
+    arity: u32,
+    bif: usize,
+) -> ExportEntry {
+    let export = ExportEntry::with_addresses(
+        module,
+        function,
+        arity,
+        crate::beam_jit_main::beam_export_trampoline(),
+        crate::beam_jit_main::beam_save_calls_export(),
+    );
+    export.set_trampoline_op(arinsal_term::OP_CALL_BIF_W);
+    export.set_trampoline_address(bif);
+    export
 }
 
 /// The `Export *` installed by `erts_export_put` for a regular trap target.

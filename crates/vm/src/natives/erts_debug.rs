@@ -1039,14 +1039,6 @@ fn dirty_test_body(
     }
 }
 
-/// `BIF_TRAP_EXPORT(bif)->info.mfa`.
-fn trap_export_mfa(function: &str, arity: u32) -> &'static arinsal_term::ErtsCodeMfa {
-    let arity = u8::try_from(arity).expect("erts_debug trap BIF arity fits bif.tab");
-    let bif = arinsal_spec::bif_lookup("erts_debug", function, arity)
-        .expect("erts_debug dirty BIF in bif.tab");
-    crate::bif_table::trap_export(usize::from(bif.index)).mfa()
-}
-
 /// `BIF_ERROR(c_p, freason)` for the reason a `dirty_test` body failed with.
 fn dirty_test_error(c_p: *mut ProcessHeader, reason: &'static str) -> u64 {
     use arinsal_term::exc;
@@ -1066,7 +1058,7 @@ fn dirty_test_error(c_p: *mut ProcessHeader, reason: &'static str) -> u64 {
 // Port of erts/emulator/beam/beam_debug.c:1190 (erts_debug_dirty_3), OTP-29.1.1.
 pub(crate) extern "C" fn erts_debug_dirty_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     let [kind, arg1, arg2] = crate::bif_table::bif_args::<3>(reg);
-    let mfa = trap_export_mfa("dirty", 3);
+    let mfa = crate::bif_table::trap_export(crate::bif_table::BIF_ERTS_DEBUG_DIRTY_3).mfa();
     let (sched_type, bif, function): (_, crate::bif_table::Bif, _) = match arg_name(kind).as_deref()
     {
         Some("normal") => return dirty_test(c_p, reg, "normal", arg1, arg2, i),
@@ -1147,44 +1139,39 @@ fn dirty_test(
                 _ => "dirty_cpu",
             }
         };
-        let (argv, function, arity, bif, sched_type): (Vec<Term>, _, _, crate::bif_table::Bif, _) =
-            match next_type {
-                "dirty_io" => (
-                    vec![arg1, eint],
-                    "dirty_io",
-                    2,
-                    erts_debug_dirty_io_2,
-                    SchedulerType::DirtyIo,
-                ),
-                "dirty_cpu" => (
-                    vec![arg1, eint],
-                    "dirty_cpu",
-                    2,
-                    erts_debug_dirty_cpu_2,
-                    SchedulerType::DirtyCpu,
-                ),
-                _ => (
-                    vec![Term::atom(arinsal_term::atoms::NORMAL), arg1, eint],
-                    "dirty",
-                    3,
-                    erts_debug_dirty_3,
-                    SchedulerType::Normal,
-                ),
-            };
+        use crate::bif_table::{
+            BIF_ERTS_DEBUG_DIRTY_3, BIF_ERTS_DEBUG_DIRTY_CPU_2, BIF_ERTS_DEBUG_DIRTY_IO_2,
+            BIF_TABLE, trap_export,
+        };
+        let (argv, bif_number, sched_type) = match next_type {
+            "dirty_io" => (
+                vec![arg1, eint],
+                BIF_ERTS_DEBUG_DIRTY_IO_2,
+                SchedulerType::DirtyIo,
+            ),
+            "dirty_cpu" => (
+                vec![arg1, eint],
+                BIF_ERTS_DEBUG_DIRTY_CPU_2,
+                SchedulerType::DirtyCpu,
+            ),
+            _ => (
+                vec![Term::atom(arinsal_term::atoms::NORMAL), arg1, eint],
+                BIF_ERTS_DEBUG_DIRTY_3,
+                SchedulerType::Normal,
+            ),
+        };
+        let bif = &BIF_TABLE[bif_number];
         return crate::natives::bif::erts_schedule_bif(
             c_p,
             reg,
             argv.as_ptr(),
             argv.len(),
             i,
-            trap_export_mfa(function, arity),
-            bif,
+            trap_export(bif_number).mfa(),
+            bif.implementation,
             sched_type,
-            (
-                crate::atom_cache::put("erts_debug"),
-                crate::atom_cache::put(function),
-            ),
-            arity as i32,
+            (bif.module, bif.name),
+            bif.arity,
         );
     }
     let scheduler = process.runtime.scheduler_arc().ok();

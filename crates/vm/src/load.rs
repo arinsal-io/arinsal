@@ -89,20 +89,6 @@ impl PrepareLoadingError {
     }
 }
 
-pub(crate) fn parse_bif_mfa(line: &str) -> Option<(String, String, u8)> {
-    let line = line.split('#').next()?.trim();
-    let mut parts = line.split_whitespace();
-    let kind = parts.next()?;
-    if !matches!(kind, "bif" | "ubif" | "hbif") {
-        return None;
-    }
-    let mfa = parts.next()?;
-    let (module, rest) = mfa.split_once(':')?;
-    let (name, arity) = rest.rsplit_once('/')?;
-    let name = name.trim_matches('\'');
-    Some((module.to_owned(), name.to_owned(), arity.parse().ok()?))
-}
-
 // Port of beam_load.c (erts_total_code_size), OTP-29.1.1.
 static ERTS_TOTAL_CODE_SIZE: AtomicUsize = AtomicUsize::new(0);
 

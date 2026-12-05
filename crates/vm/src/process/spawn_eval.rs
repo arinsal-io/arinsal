@@ -393,7 +393,6 @@ impl Runtime {
         system_flags: crate::natives::sys::SystemFlags,
     ) -> &'static Runtime {
         let code = Arc::clone(crate::code_ix::global());
-        crate::bif_table::init_trap_exports();
         crate::bif_traps::init_bif_c_trap_exports();
         crate::natives::init_trap_exports();
         let port_layout = arinsal_term::ptab::port_table_layout();

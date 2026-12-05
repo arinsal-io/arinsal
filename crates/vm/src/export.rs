@@ -89,18 +89,11 @@ pub(crate) fn table() -> &'static StagedTable<Export> {
 // erl_unicode.c (erts_init_unicode), and erl_init.c (erl_init), OTP-29.1.1.
 pub(crate) fn init_export_table() {
     raw::init();
-    let atoms = arinsal_term::global_atoms();
-    for line in include_str!("../../../spec/otp-29.1.1/bif.tab").lines() {
-        if let Some((module, function, arity)) = crate::load::parse_bif_mfa(line) {
-            let mfa = (
-                atoms.intern(&module).unwrap(),
-                atoms.intern(&function).unwrap(),
-                u32::from(arity),
-            );
-            let bif = arinsal_spec::bif_lookup(&module, &function, arity).expect("BIF table entry");
-            export_put(mfa).set_bif_number(i32::from(bif.index));
-        }
+    for (number, bif) in crate::bif_table::BIF_TABLE.iter().enumerate() {
+        export_put(bif.mfa()).set_bif_number(number as i32);
+        crate::bif_table::init_trap_export(number, bif);
     }
+    let atoms = arinsal_term::global_atoms();
     for (module, function, arity) in [
         ("re", "grun", 3),
         ("re", "urun", 3),
