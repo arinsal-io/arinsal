@@ -52,7 +52,7 @@ reds(A, E) ->
         .unwrap();
     let expected = reference.call("unicode_to_list_differential", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("unicode_to_list_differential", "run", &[], 1)
         .unwrap();

@@ -28,7 +28,7 @@ fn exit_reductions_match_otp() {
     let beam = reference.compile_named(MODULE, SOURCE, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let CallResult::Ok(expected) = reference.call(MODULE, "per_exit", &[]) else {
         panic!("OTP per_exit failed");
     };

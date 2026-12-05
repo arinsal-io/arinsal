@@ -69,7 +69,7 @@ fn otp_and_elixir_corpus_loads_through_x86_beamasm() {
             std::fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         let beam = arinsal_beam::parse(&bytes)
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        match vm.load_bytes(&bytes) {
+        match crate::common::load_fixture(&mut vm, &bytes) {
             Ok(_) => accepted += 1,
             Err(error) => issues.push(format!(
                 "{}: x86 BeamAsm load failed: {error:?}",
@@ -121,7 +121,7 @@ fn extended_x_fixtures_load_through_x86_beamasm() {
     let mut vm = crate::common::node();
     for (file, module) in fixtures_and_modules {
         let bytes = std::fs::read(root.join(format!("{module}.beam"))).unwrap();
-        vm.load_bytes(&bytes)
+        crate::common::load_fixture(&mut vm, &bytes)
             .unwrap_or_else(|error| panic!("{file}: x86 BeamAsm load failed: {error:?}"));
     }
 }

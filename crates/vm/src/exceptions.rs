@@ -247,7 +247,7 @@ fixed_badargs() ->
             .unwrap();
         reference.load("vm_exc_apply", &beam).unwrap();
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
 
         for type_name in ["apply_last", "double_apply_last", "multi_apply_last"] {
             let args = [OwnedTerm::atom(type_name)];

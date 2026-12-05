@@ -84,7 +84,7 @@ fn compare(step: &str) {
     let expected = reference.call(MODULE, "run", &owned_args);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load into arinsal");
+    crate::common::load_fixture(&mut vm, &beam).expect("load into arinsal");
     let mut heap = VecHeap::new();
     let args: Vec<_> = owned_args
         .iter()
@@ -103,9 +103,9 @@ fn compare(step: &str) {
             panic!("{step}\nexpected {expected:?}\nactual {actual:?}");
         };
         for (want, got) in want.iter().zip(got) {
-            assert_eq!(want, got, "{step}");
+            similar_asserts::assert_eq!(want, got, "{step}");
         }
-        assert_eq!(want.len(), got.len(), "{step}");
+        similar_asserts::assert_eq!(want.len(), got.len(), "{step}");
     }
 }
 

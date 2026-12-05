@@ -4481,7 +4481,7 @@ mod tests {
             .unwrap();
         let expected = reference.call("scheduler_startup_info_probe", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled("scheduler_startup_info_probe", "run", &[], 1)
             .unwrap_or_else(|error| panic!("scheduler startup system_info VM error: {error:?}"));
@@ -4504,7 +4504,7 @@ mod tests {
         reference.load("beam_jump_table_probe", &beam).unwrap();
         let expected = reference.call("beam_jump_table_probe", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled("beam_jump_table_probe", "run", &[], 1)
             .unwrap_or_else(|error| panic!("BEAM jump-table VM error: {error:?}"));
@@ -4528,7 +4528,7 @@ mod tests {
         reference.load("all_scheduler_state_probe", &beam).unwrap();
         let expected = reference.call("all_scheduler_state_probe", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled("all_scheduler_state_probe", "run", &[], 10)
             .unwrap_or_else(|error| panic!("all scheduler state VM error: {error:?}"));
@@ -4554,7 +4554,7 @@ mod tests {
         reference.load("scheduler_count_probe", &beam).unwrap();
         let expected = reference.call("scheduler_count_probe", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled("scheduler_count_probe", "run", &[], 10)
             .unwrap_or_else(|error| panic!("scheduler-count VM error: {error:?}"));

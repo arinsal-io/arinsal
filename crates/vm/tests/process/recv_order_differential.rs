@@ -108,7 +108,7 @@ fn compare(function: &str) {
     reference.load("recv_order_diff", &beam).unwrap();
     let expected = reference.call("recv_order_diff", function, &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("recv_order_diff", function, &[], 2)
         .unwrap_or_else(|error| panic!("{function}: {error}"));

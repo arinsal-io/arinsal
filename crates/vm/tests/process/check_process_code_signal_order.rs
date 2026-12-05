@@ -29,8 +29,8 @@ fn async_check_process_code_observes_prior_exit_signal() {
     let expected = reference.call(SIGNAL_CONTROL, "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&worker).unwrap();
-    vm.load_bytes(&control).unwrap();
+    crate::common::load_fixture(&mut vm, &worker).unwrap();
+    crate::common::load_fixture(&mut vm, &control).unwrap();
     let actual = vm
         .eval_scheduled(SIGNAL_CONTROL, "run", &[], 1)
         .unwrap()

@@ -16,7 +16,7 @@ fn compare(source: &str, module: &str, function: &str) {
     reference.load(module, &beam).unwrap();
     let expected = reference.call(module, function, &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(module, function, &[], 1).unwrap();
     let canonical = decode(&encode(&actual.term, EncodeOptions::default())).unwrap();
     assert_eq!(expected, CallResult::Ok(canonical));

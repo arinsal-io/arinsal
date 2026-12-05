@@ -88,7 +88,7 @@ fn traced_bif_table_results_and_trace_info_match_otp() {
     reference.load(MODULE, &beam).unwrap();
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for &id in IDS {
         for &mode in MODES {
             for &route in ROUTES {

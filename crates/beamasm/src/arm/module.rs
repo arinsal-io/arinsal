@@ -687,6 +687,11 @@ impl BeamModuleAssembler {
         });
     }
 
+    /// Number of emitted line-table entries (`current_li`).
+    pub fn line_count(&self) -> usize {
+        self.line_table.len()
+    }
+
     /// The number of functions of the module, which sizes its `BeamCodeHeader`.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp (BeamModuleAssembler::
     // BeamModuleAssembler(ga, mod, num_labels, num_functions, file)), OTP-29.1.1.

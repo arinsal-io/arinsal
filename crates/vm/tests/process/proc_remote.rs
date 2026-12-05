@@ -210,10 +210,10 @@ fn remote_process_requests_match_otp_29() {
     };
     let beam = reference.compile_named("proc_remote", SOURCE, &[]).unwrap();
     reference.load("proc_remote", &beam).unwrap();
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for scenario in 0..12 {
         let expected = reference.call("proc_remote", "run", &[OwnedTerm::Int(scenario)]);
-        let mut vm = crate::common::node();
-        vm.load_bytes(&beam).unwrap();
         let actual = vm.eval_scheduled("proc_remote", "run", &[Term::small(scenario).unwrap()], 1);
         let actual = actual.unwrap_or_else(|error| panic!("scenario {scenario}: {error}"));
         similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term), "scenario {scenario}");

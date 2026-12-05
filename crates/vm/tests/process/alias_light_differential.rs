@@ -215,7 +215,7 @@ fn alias_and_iolist_size_light_bifs_match_erl() {
         .expect("compile alias_light_differential");
     reference.load(MODULE, &beam).expect("load into erl");
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load into arinsal");
+    crate::common::load_fixture(&mut vm, &beam).expect("load into arinsal");
     for case in CASES {
         let want: OwnedTerm =
             match reference.call(MODULE, "run", &[OwnedTerm::Atom((*case).into())]) {

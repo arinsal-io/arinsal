@@ -3911,7 +3911,7 @@ mod tests {
         reference.load(name, &beam).unwrap();
         let expected = reference.call(name, "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm.eval_scheduled(name, "run", &[], 1).unwrap();
         similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
     }
@@ -3933,7 +3933,7 @@ mod tests {
             .compile_named("trace_refresh_bench", source, &[])
             .unwrap();
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let start = std::time::Instant::now();
         vm.eval_scheduled("trace_refresh_bench", "run", &[], 1)
             .unwrap();
@@ -4178,7 +4178,7 @@ mod tests {
         let beam = reference.compile_named(module, source, &[]).unwrap();
         reference.load(module, &beam).unwrap();
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let expected = reference.call(module, "run", &[]);
         let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap();
         similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
@@ -4226,7 +4226,7 @@ mod tests {
         reference.load("trace_t1_shape", &beam).unwrap();
         let expected = reference.call("trace_t1_shape", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm.eval_scheduled("trace_t1_shape", "run", &[], 2).unwrap();
         similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
     }
@@ -4244,7 +4244,7 @@ mod tests {
         reference.load("trace_t1_send", &beam).unwrap();
         let expected = reference.call("trace_t1_send", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm.eval_scheduled("trace_t1_send", "run", &[], 2).unwrap();
         similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
     }
@@ -4262,7 +4262,7 @@ mod tests {
         reference.load("trace_t1_timestamp", &beam).unwrap();
         let expected = reference.call("trace_t1_timestamp", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled("trace_t1_timestamp", "run", &[], 2)
             .unwrap();
@@ -4282,7 +4282,7 @@ mod tests {
         reference.load("trace_t1_info", &beam).unwrap();
         let expected = reference.call("trace_t1_info", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm.eval_scheduled("trace_t1_info", "run", &[], 2).unwrap();
         similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
     }
@@ -4300,7 +4300,7 @@ mod tests {
         reference.load("trace_t4_sessions", &beam).unwrap();
         let expected = reference.call("trace_t4_sessions", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled("trace_t4_sessions", "run", &[], 2)
             .unwrap_or_else(|error| panic!("session VM error: {error:?}"));
@@ -4384,7 +4384,7 @@ mod tests {
         reference.load("trace_t4_session_info", &beam).unwrap();
         let expected = reference.call("trace_t4_session_info", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled("trace_t4_session_info", "run", &[], 2)
             .unwrap_or_else(|error| panic!("session info VM error: {error:?}"));
@@ -4404,7 +4404,7 @@ mod tests {
         reference.load("trace_t4_tracee_info", &beam).unwrap();
         let expected = reference.call("trace_t4_tracee_info", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled("trace_t4_tracee_info", "run", &[], 2)
             .unwrap_or_else(|error| panic!("per-tracee session info VM error: {error:?}"));
@@ -4432,7 +4432,7 @@ mod tests {
         reference.load("trace_t4_destroy_info", &beam).unwrap();
         let expected = reference.call("trace_t4_destroy_info", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled("trace_t4_destroy_info", "run", &[], 2)
             .unwrap_or_else(|error| panic!("trace session destroy VM error: {error:?}"));
@@ -4452,7 +4452,7 @@ mod tests {
         reference.load("trace_t4_session_gc", &beam).unwrap();
         let expected = reference.call("trace_t4_session_gc", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled("trace_t4_session_gc", "run", &[], 2)
             .unwrap_or_else(|error| panic!("trace session GC VM error: {error:?}"));
@@ -4474,7 +4474,7 @@ mod tests {
         reference.load("trace_t8_dict_gc", &beam).unwrap();
         let expected = reference.call("trace_t8_dict_gc", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled("trace_t8_dict_gc", "run", &[], 2)
             .unwrap_or_else(|error| panic!("dictionary session GC VM error: {error:?}"));
@@ -4494,7 +4494,7 @@ mod tests {
         reference.load("trace_t4_weak_handle", &beam).unwrap();
         let expected = reference.call("trace_t4_weak_handle", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled("trace_t4_weak_handle", "run", &[], 2)
             .unwrap_or_else(|error| panic!("weak session handle VM error: {error:?}"));

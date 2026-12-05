@@ -4,7 +4,6 @@
 use arinsal_a64::enc::Gpr;
 
 use crate::{
-    ProcessHeader,
     common::process,
     module::{ArgVal, BeamModuleAssembler, ModuleError},
 };
@@ -29,8 +28,7 @@ pub const RAW_RAISE: u64 = crate::exc::EXF_HAS_EXT_INFO;
 const NIL: u64 = 0x3b;
 const TAG_IMMED2_CATCH: u64 = 0x1b;
 
-/// Runtime callback that materializes a raw stacktrace term.
-pub type BuildStacktraceHook = extern "C" fn(*mut ProcessHeader, u64) -> u64;
+pub use crate::raw::BuildStacktraceHook;
 
 /// Builds the OTP immediate stored in a Y slot for catch number `number`.
 // Port of erts/emulator/beam/erl_term.h:1385-1386, OTP-29.1.1

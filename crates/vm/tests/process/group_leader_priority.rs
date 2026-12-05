@@ -45,7 +45,7 @@ fn group_leader_remote_update_and_badarg_match_otp() {
         .unwrap();
     reference.load("group_leader_priority_diff", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
 
     for function in ["run", "saturated", "badarg"] {
         let expected = reference.call("group_leader_priority_diff", function, &[]);

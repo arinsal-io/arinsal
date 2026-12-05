@@ -214,6 +214,8 @@ fn run_scenarios(scenarios: &[i64]) -> Vec<String> {
         .compile_named("process_info_self_light", SOURCE, &[])
         .unwrap();
     reference.load("process_info_self_light", &beam).unwrap();
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let mut mismatches = Vec::new();
     for &scenario in scenarios {
         let expected = reference.call(
@@ -221,8 +223,6 @@ fn run_scenarios(scenarios: &[i64]) -> Vec<String> {
             "scenario",
             &[OwnedTerm::Int(scenario)],
         );
-        let mut vm = crate::common::node();
-        vm.load_bytes(&beam).unwrap();
         let actual = vm.eval_scheduled(
             "process_info_self_light",
             "scenario",

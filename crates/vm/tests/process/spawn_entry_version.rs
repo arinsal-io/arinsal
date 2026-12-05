@@ -57,7 +57,7 @@ fn spawned_process_enters_current_module_version() {
     reference.load("sev_driver", &driver).expect("load driver");
     let expected = reference.call("sev_driver", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&driver).expect("load VM driver");
+    crate::common::load_fixture(&mut vm, &driver).expect("load VM driver");
     let actual = vm
         .eval_scheduled("sev_driver", "run", &[], 2)
         .map(|value| value.term)

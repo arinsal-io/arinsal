@@ -84,14 +84,6 @@ const fn const_str_eq(left: &str, right: &str) -> bool {
     true
 }
 
-/// `bif_table[bif_number].f`, or 0.
-pub(crate) fn function(bif_number: i32) -> usize {
-    usize::try_from(bif_number)
-        .ok()
-        .and_then(|number| BIF_TABLE.get(number))
-        .map_or(0, |entry| entry.f as usize)
-}
-
 /// Whether `bif_table[]` has a body of its own for this BIF.
 // Port of erts/emulator/beam/erl_bif_table.c (`bif_table[].f`), OTP-29.1.1.
 pub fn has_function(module: &str, function: &str, arity: u8) -> bool {
@@ -840,6 +832,14 @@ const fn bif_functions(mut functions: [Option<Bif>; BIF_SIZE]) -> [Option<Bif>; 
 
 #[cfg(test)]
 mod tests {
+    /// `bif_table[bif_number].f`, or 0 outside the table.
+    fn bif_function(bif_number: i32) -> usize {
+        usize::try_from(bif_number)
+            .ok()
+            .and_then(|number| super::BIF_TABLE.get(number))
+            .map_or(0, |entry| entry.f as usize)
+    }
+
     use crate::natives::external;
 
     #[test]
@@ -882,10 +882,10 @@ mod tests {
         let spec = arinsal_spec::bif_lookup("erlang", "self", 0).expect("bif.tab entry");
         similar_asserts::assert_eq!(number, i32::from(spec.index));
         similar_asserts::assert_eq!(
-            super::function(number),
+            bif_function(number),
             super::bif!(crate::natives::bif::self_0)
         );
-        similar_asserts::assert_eq!(super::function(-1), 0);
+        similar_asserts::assert_eq!(bif_function(-1), 0);
     }
 
     #[test]
@@ -908,7 +908,7 @@ mod tests {
             let export = crate::export::export_entry_or_stub(&crate::export::export_template(mfa));
             let number = export.bif_number();
             similar_asserts::assert_eq!(
-                super::function(number),
+                bif_function(number),
                 expected,
                 "erlang:{function}/{arity}"
             );
@@ -925,20 +925,20 @@ mod tests {
         for (function, expected) in direct {
             similar_asserts::assert_eq!(
                 arinsal_spec::bif_lookup("erlang", function, 1)
-                    .map(|bif| super::function(i32::from(bif.index)))
+                    .map(|bif| bif_function(i32::from(bif.index)))
                     .filter(|&address| address != 0),
                 Some(expected)
             );
         }
         similar_asserts::assert_eq!(
             arinsal_spec::bif_lookup("erlang", "term_to_binary", 2)
-                .map(|bif| super::function(i32::from(bif.index)))
+                .map(|bif| bif_function(i32::from(bif.index)))
                 .filter(|&address| address != 0),
             Some(bif!(external::term_to_binary_2))
         );
         similar_asserts::assert_eq!(
             arinsal_spec::bif_lookup("erlang", "binary_to_term", 2)
-                .map(|bif| super::function(i32::from(bif.index)))
+                .map(|bif| bif_function(i32::from(bif.index)))
                 .filter(|&address| address != 0),
             Some(bif!(external::binary_to_term_2))
         );
@@ -988,7 +988,7 @@ mod tests {
         for (function, arity, expected) in records {
             similar_asserts::assert_eq!(
                 arinsal_spec::bif_lookup("records", function, arity)
-                    .map(|bif| super::function(i32::from(bif.index)))
+                    .map(|bif| bif_function(i32::from(bif.index)))
                     .filter(|&address| address != 0),
                 Some(expected)
             );
@@ -1004,7 +1004,7 @@ mod tests {
         for (function, arity, expected) in re {
             similar_asserts::assert_eq!(
                 arinsal_spec::bif_lookup("re", function, arity)
-                    .map(|bif| super::function(i32::from(bif.index)))
+                    .map(|bif| bif_function(i32::from(bif.index)))
                     .filter(|&address| address != 0),
                 Some(expected)
             );
@@ -1045,7 +1045,7 @@ mod tests {
         for (function, arity, expected) in coverage {
             similar_asserts::assert_eq!(
                 arinsal_spec::bif_lookup("code", function, arity)
-                    .map(|bif| super::function(i32::from(bif.index)))
+                    .map(|bif| bif_function(i32::from(bif.index)))
                     .filter(|&address| address != 0),
                 Some(expected)
             );
@@ -1101,7 +1101,7 @@ mod tests {
         for (function, arity, expected) in debug {
             similar_asserts::assert_eq!(
                 arinsal_spec::bif_lookup("erts_debug", function, arity)
-                    .map(|bif| super::function(i32::from(bif.index)))
+                    .map(|bif| bif_function(i32::from(bif.index)))
                     .filter(|&address| address != 0),
                 Some(expected)
             );
@@ -1132,7 +1132,7 @@ mod tests {
         for (function, arity, expected) in internal {
             similar_asserts::assert_eq!(
                 arinsal_spec::bif_lookup("erts_internal", function, arity)
-                    .map(|bif| super::function(i32::from(bif.index)))
+                    .map(|bif| bif_function(i32::from(bif.index)))
                     .filter(|&address| address != 0),
                 Some(expected)
             );
@@ -1140,7 +1140,7 @@ mod tests {
         }
         similar_asserts::assert_eq!(
             arinsal_spec::bif_lookup("erlang", "process_info", 2)
-                .map(|bif| super::function(i32::from(bif.index)))
+                .map(|bif| bif_function(i32::from(bif.index)))
                 .filter(|&address| address != 0),
             Some(bif!(crate::natives::erl_bif_info::process_info_2))
         );
@@ -1168,7 +1168,7 @@ mod tests {
         for (function, arity, expected) in entries {
             similar_asserts::assert_eq!(
                 arinsal_spec::bif_lookup("os", function, arity)
-                    .map(|bif| super::function(i32::from(bif.index)))
+                    .map(|bif| bif_function(i32::from(bif.index)))
                     .filter(|&address| address != 0),
                 Some(expected)
             );
@@ -1254,7 +1254,7 @@ mod tests {
         for (module, function, arity, expected) in entries {
             similar_asserts::assert_eq!(
                 arinsal_spec::bif_lookup(module, function, arity)
-                    .map(|bif| super::function(i32::from(bif.index)))
+                    .map(|bif| bif_function(i32::from(bif.index)))
                     .filter(|&address| address != 0),
                 Some(expected)
             );
@@ -1309,7 +1309,7 @@ mod tests {
         for (module, function, arity, expected) in entries {
             similar_asserts::assert_eq!(
                 arinsal_spec::bif_lookup(module, function, arity)
-                    .map(|bif| super::function(i32::from(bif.index)))
+                    .map(|bif| bif_function(i32::from(bif.index)))
                     .filter(|&address| address != 0),
                 Some(expected)
             );
@@ -1351,7 +1351,7 @@ mod tests {
         ] {
             similar_asserts::assert_eq!(
                 arinsal_spec::bif_lookup("erl_ddll", function, arity)
-                    .map(|bif| super::function(i32::from(bif.index)))
+                    .map(|bif| bif_function(i32::from(bif.index)))
                     .filter(|&address| address != 0),
                 Some(expected)
             );
@@ -1506,7 +1506,7 @@ mod tests {
         for (module, function, arity, expected) in entries {
             similar_asserts::assert_eq!(
                 arinsal_spec::bif_lookup(module, function, arity)
-                    .map(|bif| super::function(i32::from(bif.index)))
+                    .map(|bif| bif_function(i32::from(bif.index)))
                     .filter(|&address| address != 0),
                 Some(expected)
             );
@@ -1515,7 +1515,7 @@ mod tests {
         }
         assert!(
             arinsal_spec::bif_lookup("erlang", "call_on_load_function", 1)
-                .map(|bif| super::function(i32::from(bif.index)))
+                .map(|bif| bif_function(i32::from(bif.index)))
                 .filter(|&address| address != 0)
                 .is_some()
         );
@@ -1526,7 +1526,7 @@ mod tests {
         let expected = bif!(crate::natives::bif::string_list_to_float_1);
         similar_asserts::assert_eq!(
             arinsal_spec::bif_lookup("string", "list_to_float", 1)
-                .map(|bif| super::function(i32::from(bif.index)))
+                .map(|bif| bif_function(i32::from(bif.index)))
                 .filter(|&address| address != 0),
             Some(expected)
         );
@@ -1537,13 +1537,13 @@ mod tests {
     fn nif_error_exports_have_direct_bif_table_bodies() {
         similar_asserts::assert_eq!(
             arinsal_spec::bif_lookup("erlang", "nif_error", 1)
-                .map(|bif| super::function(i32::from(bif.index)))
+                .map(|bif| bif_function(i32::from(bif.index)))
                 .filter(|&address| address != 0),
             Some(bif!(crate::natives::bif::nif_error_1))
         );
         similar_asserts::assert_eq!(
             arinsal_spec::bif_lookup("erlang", "nif_error", 2)
-                .map(|bif| super::function(i32::from(bif.index)))
+                .map(|bif| bif_function(i32::from(bif.index)))
                 .filter(|&address| address != 0),
             Some(bif!(crate::natives::bif::nif_error_2))
         );
@@ -1554,7 +1554,7 @@ mod tests {
         let expected = bif!(crate::natives::erl_proc_sig_queue::dirty_process_handle_signals_1);
         similar_asserts::assert_eq!(
             arinsal_spec::bif_lookup("erts_internal", "dirty_process_handle_signals", 1)
-                .map(|bif| super::function(i32::from(bif.index)))
+                .map(|bif| bif_function(i32::from(bif.index)))
                 .filter(|&address| address != 0),
             Some(expected)
         );
@@ -1587,7 +1587,7 @@ mod tests {
         ] {
             similar_asserts::assert_eq!(
                 arinsal_spec::bif_lookup("erts_internal", function, arity)
-                    .map(|bif| super::function(i32::from(bif.index)))
+                    .map(|bif| bif_function(i32::from(bif.index)))
                     .filter(|&address| address != 0),
                 Some(expected)
             );
@@ -1619,7 +1619,7 @@ mod tests {
         ] {
             similar_asserts::assert_eq!(
                 arinsal_spec::bif_lookup(module, function, arity)
-                    .map(|bif| super::function(i32::from(bif.index)))
+                    .map(|bif| bif_function(i32::from(bif.index)))
                     .filter(|&address| address != 0),
                 Some(expected)
             );
@@ -1631,13 +1631,13 @@ mod tests {
     fn dist_control_data_exports_have_direct_bif_table_bodies() {
         similar_asserts::assert_eq!(
             arinsal_spec::bif_lookup("erlang", "dist_ctrl_get_data", 1)
-                .map(|bif| super::function(i32::from(bif.index)))
+                .map(|bif| bif_function(i32::from(bif.index)))
                 .filter(|&address| address != 0),
             Some(bif!(crate::natives::erl_bif_dist::dist_ctrl_get_data_1))
         );
         similar_asserts::assert_eq!(
             arinsal_spec::bif_lookup("erlang", "dist_ctrl_put_data", 2)
-                .map(|bif| super::function(i32::from(bif.index)))
+                .map(|bif| bif_function(i32::from(bif.index)))
                 .filter(|&address| address != 0),
             Some(bif!(crate::natives::erl_bif_dist::dist_ctrl_put_data_2))
         );

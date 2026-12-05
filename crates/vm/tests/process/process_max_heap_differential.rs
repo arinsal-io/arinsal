@@ -206,7 +206,7 @@ fn max_heap_kill_is_immediate_across_exit_paths() {
         .result;
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load max heap differential");
+    crate::common::load_fixture(&mut vm, &beam).expect("load max heap differential");
     let actual = vm
         .eval_scheduled("proc_max_heap_diff", "run", &[], 2)
         .expect("run max heap differential")
@@ -269,8 +269,7 @@ fn max_heap_flags_follow_system_defaults_and_accept_large_maps() {
     let expected = reference.call("proc_max_heap_diff", "flags", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam)
-        .expect("load max heap flag differential");
+    crate::common::load_fixture(&mut vm, &beam).expect("load max heap flag differential");
     let actual = vm
         .eval_scheduled("proc_max_heap_diff", "flags", &[], 2)
         .expect("run max heap flag differential")

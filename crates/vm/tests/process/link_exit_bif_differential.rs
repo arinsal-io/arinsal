@@ -174,7 +174,7 @@ fn compare_call(function: &str) {
         .expect("load reference module");
     let expected = reference.call("link_exit_bif", function, &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load VM module");
+    crate::common::load_fixture(&mut vm, &beam).expect("load VM module");
     let actual = match vm.eval_scheduled("link_exit_bif", function, &[], 2) {
         Ok(outcome) => CallResult::Ok(outcome.term),
         Err(VmError::Raised(raised)) => CallResult::Exception {

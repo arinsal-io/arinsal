@@ -37,7 +37,7 @@ fn atom_key_single_exact_updates_match_otp() {
     reference.load(MODULE, &beam).unwrap();
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let input = OwnedTerm::Int(100_000);
     let expected = reference.call(MODULE, "run", std::slice::from_ref(&input));
     let actual = vm

@@ -22,10 +22,15 @@ arinsal_x64 = { path = "../x64" }
 thiserror.workspace = true
 smallvec = "1.15.1"
 
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+arinsal_erts_process = { path = "../erts_process" }
+arinsal_loader.workspace = true
+
 [build-dependencies]
 arinsal_beamops = { path = "../beamops" }
 
 [dev-dependencies]
+arinsal_difftest.workspace = true
 arinsal_term_test_symbols = { path = "../term_test_symbols" }
 similar-asserts = "2"
 arinsal_beamasm = { path = "../beamasm", features = ["test-runtime-stubs"] }

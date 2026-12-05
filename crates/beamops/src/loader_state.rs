@@ -128,6 +128,17 @@ impl<'a> LoaderState<'a> {
         self.beam
     }
 
+    /// Number of functions accepted by the loader so far.
+    // Port of erts/emulator/beam/jit/asm_load.c (beam_load_emit_op), OTP-29.1.1.
+    pub fn function_number(&self) -> usize {
+        self.function_number
+    }
+
+    /// Module atom resolved from the file's atom table.
+    pub fn module_atom(&self) -> Atom {
+        self.atoms[0]
+    }
+
     /// `stp->bif_imports[index]->f` for a specific instruction's BIF operand.
     // Port of erts/emulator/beam/jit/asm_load.c:532-547 (beam_load_emit_op), OTP-29.1.1.
     pub fn bif_function(&self, index: usize) -> Result<usize, String> {

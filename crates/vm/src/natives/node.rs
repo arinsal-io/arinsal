@@ -660,7 +660,7 @@ caught(F) -> try F() of V -> {ok, V} catch error:R -> {error, R} end.
         reference.load("node_native_diff", &beam).unwrap();
         let expected = reference.call("node_native_diff", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled("node_native_diff", "run", &[], 2)
             .unwrap();

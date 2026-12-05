@@ -63,7 +63,7 @@ fn both(function: &str) -> (CallResult, CallResult) {
     reference.load(MODULE, &beam).unwrap();
     let expected = reference.call(MODULE, function, &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled(MODULE, function, &[], 2)
         .map(|outcome| CallResult::Ok(outcome.term))

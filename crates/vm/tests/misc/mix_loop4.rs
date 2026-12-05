@@ -41,11 +41,11 @@ run() ->
     reference.load("mix_loop4_down", &beam).unwrap();
     let expected = reference.call("mix_loop4_down", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("mix_loop4_down", "run", &[], 4)
         .unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }
 
 /// `sys_core_fold` reaches `erlang:make_fun/3` through `apply/3`, which has
@@ -70,11 +70,11 @@ run() ->
     reference.load("mix_loop4_fun", &beam).unwrap();
     let expected = reference.call("mix_loop4_fun", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("mix_loop4_fun", "run", &[], 2)
         .unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }
 
 /// `erlang:monitor/2` of a process that is still running, then exits, must
@@ -110,9 +110,9 @@ run() ->
     reference.load("mix_loop4_mon", &beam).unwrap();
     let expected = reference.call("mix_loop4_mon", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("mix_loop4_mon", "run", &[], 4)
         .unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }

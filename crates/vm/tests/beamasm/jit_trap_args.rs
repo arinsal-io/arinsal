@@ -49,8 +49,8 @@ fn trapping_bif_error_after_yield_reports_original_arguments() {
     reference.load("jit_trap_args", &beam).unwrap();
     let expected = reference.call("jit_trap_args", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled("jit_trap_args", "run", &[], 2).unwrap();
     let canonical = decode(&encode(&actual.term, EncodeOptions::default())).unwrap();
-    assert_eq!(expected, CallResult::Ok(canonical));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(canonical));
 }

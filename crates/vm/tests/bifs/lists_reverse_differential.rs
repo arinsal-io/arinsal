@@ -109,7 +109,7 @@ fn otp_runs(reference: &RefErl, function: &str) -> Vec<Probe> {
 
 fn arinsal_runs(beam: &[u8], function: &str) -> Vec<Probe> {
     let mut vm = crate::common::node();
-    vm.load_bytes(beam).expect("load probe into Arinsal");
+    crate::common::load_fixture(&mut vm, beam).expect("load probe into Arinsal");
     (0..RUNS)
         .map(|_| {
             let outcome = vm

@@ -174,7 +174,7 @@ fn map_get_is_map_key_and_map_size_failures_match_erts() {
     let expected = reference.call("map_get_err_probe", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("map_get_err_probe", "run", &[], 1)
         .unwrap();
@@ -192,7 +192,7 @@ fn map_get_is_map_key_and_map_size_failures_match_erts() {
     else {
         panic!("Arinsal did not return a list");
     };
-    assert_eq!(expected.len(), actual.len());
+    similar_asserts::assert_eq!(expected.len(), actual.len());
     let mut mismatches = 0;
     for (want, got) in expected.iter().zip(actual.iter()) {
         let (want, got) = (text(want), text(got));
@@ -215,7 +215,7 @@ fn map_get_is_map_key_and_map_size_failures_match_erts() {
             }
         }
     }
-    assert_eq!(
+    similar_asserts::assert_eq!(
         mismatches,
         0,
         "{mismatches} of {} cases differ",

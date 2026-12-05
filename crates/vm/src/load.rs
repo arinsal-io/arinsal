@@ -185,29 +185,15 @@ pub(crate) fn erts_prepare_loading(
             beam.module
         ))));
     }
-    let coverage_mode = crate::code_ix::global().coverage_mode();
     let line_breakpoints = crate::trace_bp::line_breakpoints_instrumented();
-    // The coverage and debugger tables need decoded instructions. The emitter reads
-    // the code chunk directly.
-    if arinsal_loader::coverage_enabled_for(&beam, coverage_mode) || line_breakpoints {
+    // The debugger table consumes decoded instructions. The emitter reads the code chunk.
+    if line_breakpoints {
         beam.decode_code().map_err(PrepareLoadingError::Decode)?;
     }
     let mut meta = CodeMeta::from_beam_owned(beam);
     let beam = &meta.beam;
     let (mut module, literals) = arinsal_loader::load_native(beam)
         .map_err(|error| PrepareLoadingError::Module(VmError::Load(error.to_string())))?;
-    // Port of erts/emulator/beam/jit/asm_load.c:73-135, OTP-29.1.1: on ARM the emitter
-    // writes the loader coverage table; on x86 `beam_load_prepare_emit` allocates
-    // `hdr->coverage` and `code:get_coverage/2` reads that.
-    #[cfg(target_arch = "aarch64")]
-    {
-        let coverage = arinsal_loader::native_coverage(beam, coverage_mode)
-            .map_err(|error| PrepareLoadingError::Module(VmError::Load(error.to_string())))?;
-        if let Some((coverage, load_state)) = coverage {
-            module.coverage = Some(coverage);
-            module.coverage_load_state = Some(load_state);
-        }
-    }
     if line_breakpoints {
         arinsal_loader::set_native_debug_lines(&mut module, beam);
     }
@@ -281,11 +267,12 @@ pub(crate) fn erts_finish_loading(staging: &crate::code_ix::Staging, prepared: P
 }
 
 impl Vm {
-    /// Loads `bytes` as `erlang:load_module/2` run by a process of the node, so the code is
+    /// Loads a BEAM file as `erlang:load_module/2` run by a process of the node, so the code is
     /// committed after a code barrier, without running its on_load code. A module that is
     /// already loaded, or pending on_load, is left as it is. Returns the native code header address.
-    pub fn load_bytes(&mut self, bytes: &[u8]) -> Result<usize, VmError> {
-        let name = arinsal_beam::read(bytes)
+    pub fn load_file(&mut self, path: &std::path::Path) -> Result<usize, VmError> {
+        let bytes = std::fs::read(path).map_err(|error| VmError::Load(error.to_string()))?;
+        let name = arinsal_beam::read(&bytes)
             .map_err(|e| VmError::Load(e.to_string()))?
             .module;
         let instance = || {
@@ -300,7 +287,7 @@ impl Vm {
             crate::erl_init::erts_runtime().expect("erl_init built the runtime before eval"),
         );
         let binary = arinsal_term::from_owned(
-            &arinsal_etf::OwnedTerm::Binary(bytes.to_vec()),
+            &arinsal_etf::OwnedTerm::Binary(bytes),
             &mut arinsal_term::ProcessHeapHandle(&mut process.heap),
         )
         .map_err(|error| VmError::Load(format!("{name}: {error:?}")))?;
@@ -380,7 +367,7 @@ mod purge_free_tests {
             return;
         };
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let native = delete(&mut vm);
         purge(&mut vm);
         let staging = crate::code_ix::global().start_staging(0);
@@ -397,7 +384,7 @@ mod purge_free_tests {
             return;
         };
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let native = delete(&mut vm);
         let store = arinsal_pterm::global_store();
         let before = store.retired_generation();
@@ -416,7 +403,7 @@ mod purge_free_tests {
             return;
         };
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let native = delete(&mut vm);
         let ix = erts_active_code_ix();
         let entry = erts_get_module("purge_free_mod", ix).unwrap();

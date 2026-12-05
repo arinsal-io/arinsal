@@ -84,7 +84,7 @@ fn assert_case(reference: &RefErl, name: &str) {
         .expect("load into erl");
     let expected = reference.call("erl_bif_info_table", "run", &[OwnedTerm::Atom(name.into())]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load into arinsal");
+    crate::common::load_fixture(&mut vm, &beam).expect("load into arinsal");
     let actual = vm
         .eval_scheduled(
             "erl_bif_info_table",

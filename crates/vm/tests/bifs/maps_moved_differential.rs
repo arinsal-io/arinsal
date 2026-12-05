@@ -159,7 +159,7 @@ fn moved_maps_bifs_match_otp_through_vm() {
     let expected = reference.call(MODULE, "run", std::slice::from_ref(&input));
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let mut heap = ProcessHeap::with_words(300_000);
     let input = from_owned(&input, &mut heap).expect("allocate case input");
     let actual = vm
@@ -197,7 +197,7 @@ fn moved_maps_projection_collision_nodes_match_otp_through_vm() {
     let map = arinsal_term::hashmap_from_unsorted_array(&mut leaves, false, &mut heap).unwrap();
     assert!(map.is_hashmap());
 
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for (name, selector) in [("keys", "keys"), ("values", "values")] {
         let expected = reference.call(
             MODULE,

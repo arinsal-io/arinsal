@@ -896,7 +896,7 @@ run() ->
             panic!("reference reset failed");
         };
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm.eval_scheduled("seq_trace_reset", "run", &[], 2).unwrap();
         similar_asserts::assert_eq!(actual.term, expected);
     }
@@ -929,7 +929,7 @@ msg_tag(Tag) -> Tag."#;
         reference.load("seq_trace_chain", &beam).unwrap();
         let expected = reference.call("seq_trace_chain", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm.eval_scheduled("seq_trace_chain", "run", &[], 2).unwrap();
         similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
     }
@@ -985,7 +985,7 @@ check(strict_monotonic_timestamp) ->
         reference.load("seq_trace_timestamps", &beam).unwrap();
         let expected = reference.call("seq_trace_timestamps", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled("seq_trace_timestamps", "run", &[], 2)
             .unwrap();
@@ -1022,7 +1022,7 @@ msg_tag(Tag) -> Tag."#;
         reference.load("seq_trace_sensitive_exit", &beam).unwrap();
         let expected = reference.call("seq_trace_sensitive_exit", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled("seq_trace_sensitive_exit", "run", &[], 2)
             .unwrap();

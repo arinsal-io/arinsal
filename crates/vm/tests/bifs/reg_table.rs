@@ -95,7 +95,7 @@ fn register_whereis_unregister_matches_otp_29() {
         .expect("load reg_table_diff into erl");
     let expected = reference.call("reg_table_diff", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load reg_table_diff");
+    crate::common::load_fixture(&mut vm, &beam).expect("load reg_table_diff");
     let actual = vm
         .eval_scheduled("reg_table_diff", "run", &[], 1)
         .expect("run reg_table_diff");

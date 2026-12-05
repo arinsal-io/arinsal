@@ -32,7 +32,7 @@ fn binary_to_term_badopt_error_info_matches_erts() {
         .unwrap();
     let expected = reference.call("etf_external_error_info_diff", "badopt", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("etf_external_error_info_diff", "badopt", &[], 1)
         .unwrap()
@@ -79,7 +79,7 @@ run() ->
         panic!("OTP option precedence call failed");
     };
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap();
     assert_eq!(actual.term, expected);
 }
@@ -106,7 +106,7 @@ run() ->
         panic!("OTP direct output call failed");
     };
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap();
     assert_eq!(actual.term, expected);
 }
@@ -139,7 +139,7 @@ run() ->
         panic!("OTP term_to_iovec call failed");
     };
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap();
     assert_eq!(actual.term, expected);
 }
@@ -242,7 +242,7 @@ fn binary_to_term_borrowed_and_copied_inputs_match_erts() {
         panic!("reference call failed");
     };
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap().term;
     assert_eq!(actual, expected);
 }
@@ -310,7 +310,7 @@ fn term_to_binary_pins_writable_sub_binary_like_erts() {
         panic!("reference call failed");
     };
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap().term;
     assert_eq!(actual, expected);
 }
@@ -352,7 +352,7 @@ fn binary_to_term_large_big_limit_matches_erts() {
         panic!("reference call failed");
     };
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap().term;
     assert_eq!(actual, expected);
 }

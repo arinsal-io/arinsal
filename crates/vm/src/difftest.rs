@@ -28,9 +28,19 @@ impl arinsal_difftest::Vm for Vm {
         }
     }
 
-    fn load(&mut self, _module: &str, beam: &[u8]) -> Result<(), Error> {
-        self.load_bytes(beam)
-            .map(|_| ())
-            .map_err(|e| Error::Protocol(e.to_string()))
+    fn load(&mut self, module: &str, beam: &[u8]) -> Result<(), Error> {
+        match self.call(
+            "erlang",
+            "load_module",
+            &[OwnedTerm::atom(module), OwnedTerm::Binary(beam.to_vec())],
+        ) {
+            CallResult::Ok(OwnedTerm::Tuple(ref values))
+                if values.as_slice() == [OwnedTerm::atom("module"), OwnedTerm::atom(module)] =>
+            {
+                Ok(())
+            }
+            CallResult::Ok(term) => Err(Error::Reference(term)),
+            other => Err(Error::Protocol(format!("load reply: {other:?}"))),
+        }
     }
 }

@@ -89,10 +89,10 @@ fn yielding_map_bifs_match_otp_29() {
         .compile_named("maps_yield_diff", SOURCE, &[])
         .unwrap();
     reference.load("maps_yield_diff", &beam).unwrap();
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for function in ["build", "merge", "merge_internal_node"] {
         let expected = reference.call("maps_yield_diff", function, &[]);
-        let mut vm = crate::common::node();
-        vm.load_bytes(&beam).unwrap();
         let actual = vm
             .eval_scheduled("maps_yield_diff", function, &[], 2)
             .unwrap_or_else(|error| panic!("{function}: {error}"));
@@ -121,8 +121,6 @@ fn yielding_map_bifs_match_otp_29() {
         );
     }
 
-    let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
     let actual = vm
         .eval_scheduled("maps_yield_diff", "trap_count", &[], 2)
         .unwrap_or_else(|error| panic!("trap_count: {error}"));

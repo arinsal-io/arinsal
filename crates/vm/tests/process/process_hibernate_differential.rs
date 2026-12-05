@@ -95,7 +95,7 @@ fn dirty_hibernate_preserves_live_terms_and_shrinks_the_heap() {
     let expected = reference.call("proc_hib_diff", "large_hibernate", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load hibernate differential");
+    crate::common::load_fixture(&mut vm, &beam).expect("load hibernate differential");
     let actual = vm
         .eval_scheduled("proc_hib_diff", "large_hibernate", &[], 2)
         .expect("run dirty hibernate differential")
@@ -118,7 +118,7 @@ fn hibernate_current_functions_match_erts() {
     let expected = reference.call("proc_hib_diff", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load hibernate differential");
+    crate::common::load_fixture(&mut vm, &beam).expect("load hibernate differential");
     let actual = vm
         .eval_scheduled("proc_hib_diff", "run", &[], 2)
         .expect("run hibernate differential")
@@ -164,7 +164,7 @@ fn hibernate_3_errors_match_erts() {
     let expected = reference.call("proc_hib_diff", "errors", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load hibernate differential");
+    crate::common::load_fixture(&mut vm, &beam).expect("load hibernate differential");
     let actual = vm
         .eval_scheduled("proc_hib_diff", "errors", &[], 2)
         .expect("run hibernate errors")

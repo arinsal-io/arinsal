@@ -3126,7 +3126,7 @@ process_info_looper(Parent) ->
         reference.load("process_info_location_diff", &beam).unwrap();
         let expected = reference.call("process_info_location_diff", "run", &[]);
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled("process_info_location_diff", "run", &[], 4)
             .unwrap();

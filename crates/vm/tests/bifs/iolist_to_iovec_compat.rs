@@ -149,7 +149,7 @@ fn iolist_to_iovec_segmentation_matches_otp() {
     let expected = reference.call("iolist_to_iovec_compat", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("iolist_to_iovec_compat", "run", &[], 1)
         .unwrap_or_else(|error| panic!("iolist_to_iovec cases: {error}"));
@@ -229,7 +229,7 @@ fn iolist_to_iovec_reductions_and_yields_match_otp() {
     let expected = reference.call("iolist_to_iovec_reds", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("iolist_to_iovec_reds", "run", &[], 1)
         .unwrap_or_else(|error| panic!("iolist_to_iovec reductions: {error}"));

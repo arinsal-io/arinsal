@@ -42,9 +42,9 @@ fn bif_trap_keeps_frame_y_registers() {
         other => panic!("{MODULE}:run on erl: {other:?}"),
     };
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let arg = arinsal_term::Term::small(20_000).unwrap();
     let actual = vm.eval_scheduled(MODULE, "run", &[arg], 2).unwrap();
     let _ = global_atoms();
-    assert_eq!(format!("{:?}", actual.term), format!("{want:?}"));
+    similar_asserts::assert_eq!(format!("{:?}", actual.term), format!("{want:?}"));
 }

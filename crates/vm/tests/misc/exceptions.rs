@@ -83,7 +83,7 @@ fn four_hundred_exception_snippets_match_otp() {
         .unwrap();
     reference.load("vm_exc_400", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for function in ["run", "captured", "nested", "after_run", "rethrow"] {
         for n in 1..=400 {
             let args = [OwnedTerm::Int(n)];
@@ -127,7 +127,7 @@ trigger(11, A) -> binary:part(A, 9, 1).
         .unwrap();
     reference.load("vm_exc_guard_body", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let map = OwnedTerm::Map(vec![(OwnedTerm::Atom("a".into()), OwnedTerm::Int(1))]);
     let binary = OwnedTerm::Binary(vec![1, 2]);
     let cases = [
@@ -234,7 +234,7 @@ trigger(55, _) ->
         .unwrap();
     reference.load("vm_exc_bif_families", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for n in 1..=55 {
         let arg = match n {
             1 | 3 | 12 | 13 | 19 | 29 | 30 | 34 | 35 | 39 | 40 => OwnedTerm::Int(-1),
@@ -301,7 +301,7 @@ trigger(24) -> ets:match_spec_compile(bad).
         .unwrap();
     reference.load("vm_exc_freason", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for n in 1..=24 {
         let args = [OwnedTerm::Int(n)];
         let expected = trim_result(reference.call("vm_exc_freason", "run", &args));
@@ -382,7 +382,7 @@ bs_invalid_size(Size) ->
         .unwrap();
     reference.load("vm_exc_smoke", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for function in ["run", "captured"] {
         for n in 1..=9 {
             let args = [OwnedTerm::Int(n)];
@@ -471,7 +471,7 @@ fixed_badargs() ->
         .unwrap();
     reference.load("vm_exc_apply", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
 
     for type_name in ["apply_last", "double_apply_last", "multi_apply_last"] {
         let args = [OwnedTerm::atom(type_name)];
@@ -517,7 +517,7 @@ fn ets4_return_to_trace_preserves_heap_terms_like_otp() {
     reference.load("ets4", &beam).unwrap();
     let expected = reference.call("ets4", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let outcome = vm.eval_scheduled("ets4", "run", &[], 1).unwrap();
     let actual = CallResult::Ok(outcome.term);
     assert_eq!(expected, actual);
@@ -539,7 +539,7 @@ fn traced_error_stack_growth_matches_otp() {
     reference.load("trace_error_stack_reserve", &beam).unwrap();
     let expected = reference.call("trace_error_stack_reserve", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("trace_error_stack_reserve", "run", &[], 1)
         .map(|outcome| CallResult::Ok(outcome.term))
@@ -640,7 +640,7 @@ trigger(exit) -> erlang:exit(mark).
     let beam = reference.compile_named("vm_exc_lazy", source, &[]).unwrap();
     reference.load("vm_exc_lazy", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for class in ["throw", "error", "exit"] {
         for depth in [0, 1, 2, 4, 10] {
             let args = [OwnedTerm::Atom(class.into()), OwnedTerm::Int(depth)];

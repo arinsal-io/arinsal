@@ -44,9 +44,9 @@ fn monotonic_time_units_match_erts() {
         .expect("load reference");
     let expected = reference.call("mono_units_diff", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load VM fixture");
+    crate::common::load_fixture(&mut vm, &beam).expect("load VM fixture");
     let actual = vm
         .eval_scheduled("mono_units_diff", "run", &[], 1)
         .unwrap_or_else(|error| panic!("run: {error}"));
-    assert_eq!(expected, CallResult::Ok(actual.term));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
 }

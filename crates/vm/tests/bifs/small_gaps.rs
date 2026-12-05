@@ -146,12 +146,12 @@ fn compare(function: &str) {
     reference.load("sg_probe", &probe).expect("load reference");
     let expected = reference.call("sg_probe", function, &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&records).expect("load VM records");
-    vm.load_bytes(&probe).expect("load VM fixture");
+    crate::common::load_fixture(&mut vm, &records).expect("load VM records");
+    crate::common::load_fixture(&mut vm, &probe).expect("load VM fixture");
     let actual = vm
         .eval_scheduled("sg_probe", function, &[], 2)
         .unwrap_or_else(|error| panic!("{function}: {error}"));
-    assert_eq!(expected, CallResult::Ok(actual.term), "{function}");
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term), "{function}");
 }
 
 #[test]

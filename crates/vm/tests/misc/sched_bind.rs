@@ -56,12 +56,12 @@ run() ->
     let expected = reference.call("sched_bind_probe", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("sched_bind_probe", "run", &[], 2)
         .unwrap_or_else(|error| panic!("scheduler binding VM error: {error:?}"));
     let canonical = decode(&encode(&actual.term, EncodeOptions::default())).unwrap();
-    assert_eq!(expected, CallResult::Ok(canonical));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(canonical));
 }
 
 /// A process bound to a scheduler that goes offline stays on that scheduler's run queue
@@ -98,10 +98,10 @@ run() ->
     let expected = reference.call("sched_bind_stuck_probe", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("sched_bind_stuck_probe", "run", &[], 2)
         .unwrap_or_else(|error| panic!("stuck bound process VM error: {error:?}"));
     let canonical = decode(&encode(&actual.term, EncodeOptions::default())).unwrap();
-    assert_eq!(expected, CallResult::Ok(canonical));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(canonical));
 }

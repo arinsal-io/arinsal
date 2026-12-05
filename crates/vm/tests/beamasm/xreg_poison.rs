@@ -44,13 +44,13 @@ fn patch_to_dead_register(beam: &mut [u8]) {
         .filter(|(_, window)| *window == LIVE_TEST)
         .map(|(index, _)| index)
         .collect();
-    assert_eq!(at.len(), 1, "is_nil operand pattern must be unique");
+    similar_asserts::assert_eq!(at.len(), 1, "is_nil operand pattern must be unique");
     beam[at[0] + 2] = 0x73;
 }
 
 fn probe(beam: &[u8]) -> OwnedTerm {
     let mut vm = crate::common::node();
-    vm.load_bytes(beam).unwrap();
+    crate::common::load_fixture(&mut vm, beam).unwrap();
     let args = [Term::NIL; 4];
     let result = vm
         .eval_scheduled("xreg_poison_asm", "probe", &args, 1)
@@ -89,8 +89,8 @@ fn dead_x_register_holds_poison_with_the_knob() {
     let live = probe(&beam);
     patch_to_dead_register(&mut beam);
     let dead = probe(&beam);
-    assert_eq!(live, OwnedTerm::Atom("stale".into()), "X3 is live and []");
-    assert_eq!(
+    similar_asserts::assert_eq!(live, OwnedTerm::Atom("stale".into()), "X3 is live and []");
+    similar_asserts::assert_eq!(
         dead,
         OwnedTerm::Atom("dead".into()),
         "X7 is dead and must hold the poison word, not []"

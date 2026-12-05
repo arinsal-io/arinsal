@@ -48,8 +48,8 @@ fn beam_asm_kernels_match_erts() {
         (String::from_utf8(expected.stdout).unwrap(), erts_ns)
     });
     let mut vm = crate::common::node();
-    assert_eq!(arinsal_beam::parse(&beam).unwrap().module, "kernels");
-    vm.load_bytes(&beam).unwrap();
+    similar_asserts::assert_eq!(arinsal_beam::parse(&beam).unwrap().module, "kernels");
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
 
     for ((function, n), (expected, erts_ns)) in cases.into_iter().zip(references) {
         let started = Instant::now();
@@ -63,11 +63,12 @@ fn beam_asm_kernels_match_erts() {
             .eval_scheduled("kernels", function, &[Term::small(n).unwrap()], 1)
             .unwrap();
         let native_ns = started.elapsed().as_nanos();
-        assert_eq!(
-            actual.term, interpreted_term,
+        similar_asserts::assert_eq!(
+            actual.term,
+            interpreted_term,
             "{function}/{n} interpreter differential"
         );
-        assert_eq!(actual.text(), expected, "{function}/{n}");
+        similar_asserts::assert_eq!(actual.text(), expected, "{function}/{n}");
         eprintln!(
             "kernel {function}/{n}: Arinsal (interpreter) {interpreter_ns} ns/op; Arinsal (BeamAsm) {native_ns} ns/op; erts {erts_ns} ns/op"
         );

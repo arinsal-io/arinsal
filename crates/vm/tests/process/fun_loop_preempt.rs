@@ -31,7 +31,7 @@ fn fun_tail_loop_is_preempted() {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut vm = crate::common::node();
-        vm.load_bytes(&spin).expect("load VM spin");
+        crate::common::load_fixture(&mut vm, &spin).expect("load VM spin");
         let actual = vm
             .eval_scheduled("sol_spin", "run", &[], 1)
             .map(|value| value.term)

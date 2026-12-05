@@ -18,7 +18,7 @@ fn run_both(reference: &RefErl, module: &str, beam: &[u8]) {
     reference.load(module, beam).unwrap();
     let expected = reference.call(module, "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(beam).unwrap();
+    crate::common::load_fixture(&mut vm, beam).unwrap();
     let actual = vm.eval_scheduled(module, "run", &[], 2).unwrap();
     let canonical = decode(&encode(&actual.term, EncodeOptions::default())).unwrap();
     // Report the first differing case rather than the whole result list.
@@ -28,10 +28,10 @@ fn run_both(reference: &RefErl, module: &str, beam: &[u8]) {
     ) = (&expected, &canonical)
     {
         for (want, got) in want.iter().zip(got) {
-            assert_eq!(want, got, "{module}:run/0 case differs from erl");
+            similar_asserts::assert_eq!(want, got, "{module}:run/0 case differs from erl");
         }
     }
-    assert_eq!(
+    similar_asserts::assert_eq!(
         expected,
         CallResult::Ok(canonical),
         "{module}:run/0 differs from erl"

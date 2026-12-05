@@ -39,7 +39,7 @@ fn spawned_process_heap_is_sized_like_erts() {
         .expect("load into erl");
     let expected = reference.call("spawn_heap_size", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load into arinsal");
+    crate::common::load_fixture(&mut vm, &beam).expect("load into arinsal");
     let actual = vm
         .eval_scheduled("spawn_heap_size", "run", &[], 2)
         .expect("scheduled run");

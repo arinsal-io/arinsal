@@ -91,7 +91,7 @@ fn differential(function: &str, args: &[arinsal_etf::OwnedTerm], vm_args: &[arin
     reference.load("system_info_light", &beam).unwrap();
     let expected = reference.call("system_info_light", function, args);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("system_info_light", function, vm_args, 2)
         .unwrap_or_else(|error| panic!("{function}: {error}"));
@@ -176,7 +176,7 @@ fn stable_system_info_differential() {
         .unwrap();
     reference.load("system_info_light", &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for key in [
         "system_version",
         "otp_release",

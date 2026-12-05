@@ -58,7 +58,7 @@ fn literal_exit_reason_survives_purge() {
     reference.load("ler_driver", &driver).expect("load driver");
     let expected = reference.call("ler_driver", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&driver).expect("load VM driver");
+    crate::common::load_fixture(&mut vm, &driver).expect("load VM driver");
     let actual = vm
         .eval_scheduled("ler_driver", "run", &[], 4)
         .map(|value| value.term)

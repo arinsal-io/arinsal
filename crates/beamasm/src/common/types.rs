@@ -225,7 +225,7 @@ impl TypedArg {
 /// the `BeamTypeId` of the term's `tag_val_def`.
 // Port of erts/emulator/beam/jit/beam_jit_common.hpp:208-249 (getTypeUnion, constants),
 // OTP-29.1.1.
-fn constant_type_union(constant: Term) -> u16 {
+pub fn constant_type_union(constant: Term) -> u16 {
     match constant.classify() {
         TermKind::Atom => type_id::ATOM,
         TermKind::Bitstring => type_id::BITSTRING,
@@ -239,6 +239,7 @@ fn constant_type_union(constant: Term) -> u16 {
         TermKind::Port => type_id::PORT,
         TermKind::Ref => type_id::REFERENCE,
         TermKind::Tuple => type_id::TUPLE,
+        TermKind::Record => type_id::RECORD,
         // `ERTS_ASSERT(!"tag_val_def error")`.
         other => panic!("getTypeUnion: no type for a {other:?} constant"),
     }

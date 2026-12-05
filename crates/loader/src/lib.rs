@@ -71,8 +71,6 @@ pub struct Module {
     pub exports: Vec<Arc<ExportSlot>>,
     /// Export slots indexed by stable atom identities and arity.
     pub export_atoms: HashMap<(Atom, u32), usize>,
-    /// Module string table used by bit syntax string segments.
-    pub strings: Box<[u8]>,
     /// Literal file-name lists indexed by source filename.
     pub line_file_terms: HashMap<String, Term>,
     /// Function names and arities at their `func_info` instruction offsets.
@@ -85,11 +83,6 @@ pub struct Module {
     pub nif_stubs: Option<Vec<(&'static str, u8)>>,
     /// Original function entry indices parallel to `exports`.
     pub export_entry_targets: Box<[usize]>,
-    /// Coverage state allocated only when coverage was enabled at load time.
-    pub coverage: Option<Coverage>,
-    /// Transient line coverage tables consumed by native code finalization.
-    // Port of erts/emulator/beam/jit/asm_load.c (LoaderState coverage fields), OTP-29.1.1.
-    pub coverage_load_state: Option<CoverageLoadState>,
     /// Whether this module was loaded with OTP's line breakpoint instrumentation.
     pub line_breakpoints_supported: bool,
     /// Retained compiler debug points as `(instruction, line, live-register-count)`.
@@ -117,7 +110,6 @@ pub enum CoverageMode {
 }
 
 /// Atomic coverage storage updated by BeamAsm code.
-#[derive(Clone)]
 pub struct Coverage {
     /// Mode selected when the module was loaded.
     pub mode: CoverageMode,
@@ -128,7 +120,7 @@ pub struct Coverage {
 /// Line coverage state that belongs to the loader until `beam_load_finalize_code`.
 // Port of erts/emulator/beam/jit/asm_load.c (LoaderState line_instr, line_coverage_valid,
 // loc_index_to_cover_id), OTP-29.1.1.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct CoverageLoadState {
     /// `line_coverage_len`, the number of line items actually emitted by the loader.
     pub line_coverage_len: usize,
@@ -136,14 +128,11 @@ pub struct CoverageLoadState {
     pub line_coverage_valid: Option<Box<[u8]>>,
     /// `loc_index_to_cover_id`, allocated for line-counter coverage.
     pub loc_index_to_cover_id: Option<Box<[u32]>>,
-    /// The `current_li - 1` slot for each executable-line op, in loader order.
-    pub executable_line_indices: Box<[usize]>,
 }
 
-#[derive(Clone)]
 enum CoverageStorage {
-    Flags(Arc<[AtomicU8]>),
-    Counters(Arc<[AtomicU64]>),
+    Flags(Box<[AtomicU8]>),
+    Counters(Box<[AtomicU64]>),
 }
 
 impl Coverage {
@@ -153,17 +142,17 @@ impl Coverage {
                 (0..count)
                     .map(|_| AtomicU8::new(0))
                     .collect::<Vec<_>>()
-                    .into(),
+                    .into_boxed_slice(),
             ),
             CoverageMode::FunctionCounters | CoverageMode::LineCounters => {
                 CoverageStorage::Counters(
                     (0..count)
                         .map(|_| AtomicU64::new(0))
                         .collect::<Vec<_>>()
-                        .into(),
+                        .into_boxed_slice(),
                 )
             }
-            CoverageMode::None => CoverageStorage::Counters(Arc::from([])),
+            CoverageMode::None => CoverageStorage::Counters(Box::new([])),
         };
         Self { mode, storage }
     }
@@ -201,14 +190,11 @@ impl Module {
         self.record_defs = Vec::new();
         self.imports = Vec::new();
         self.export_atoms = HashMap::new();
-        self.strings = Box::new([]);
         self.line_file_terms = HashMap::new();
         self.functions = Vec::new();
         self.function_atoms = Vec::new();
         self.nif_stubs = None;
         self.export_entry_targets = Box::new([]);
-        self.coverage = None;
-        self.coverage_load_state = None;
         self.line_breakpoints_supported = false;
         self.debug_line_points = Vec::new();
         self.debug_line_items = Vec::new();
@@ -301,33 +287,34 @@ pub enum LoadError {
 
 /// The coverage table of a module whose code goes to BeamAsm only: the counters the emitted
 /// `emit_coverage` sequences update and the metadata `code:get_coverage/2` reports. `None`
-/// when the module gets no coverage. `file` must have its instructions decoded.
+/// when the module gets no coverage. The emitter fills the line tables.
 // Port of erts/emulator/beam/jit/asm_load.c:73-135 (beam_load_prepare_emit: coverage mode and
 // table allocation) and :681-711, :752-769 (the table slots of executable_line / functions),
 // OTP-29.1.1.
 pub fn native_coverage(
     file: &BeamFile,
     requested_mode: CoverageMode,
-) -> Result<Option<(Coverage, CoverageLoadState)>, LoadError> {
-    let scan = scan_coverage(file, requested_mode)?;
-    if !scan.coverage_enabled {
-        return Ok(None);
-    }
-    let coverage_count = match scan.coverage_mode {
+) -> Option<(Coverage, CoverageLoadState)> {
+    let mode = effective_coverage_mode(file, requested_mode);
+    let coverage_count = match mode {
         CoverageMode::Function | CoverageMode::FunctionCounters => {
             file.code.function_count as usize
         }
-        CoverageMode::Line | CoverageMode::LineCounters => scan.line_coverage_allocation_len,
-        CoverageMode::None => 0,
+        CoverageMode::Line | CoverageMode::LineCounters => file
+            .lines
+            .as_ref()
+            .map_or(0, |lines| lines.instruction_count as usize),
+        CoverageMode::None => return None,
     };
-    let coverage = Coverage::new(scan.coverage_mode, coverage_count);
+    let coverage = Coverage::new(mode, coverage_count);
     let load_state = CoverageLoadState {
-        line_coverage_len: scan.line_coverage_len,
-        line_coverage_valid: scan.line_coverage_valid,
-        loc_index_to_cover_id: scan.loc_index_to_cover_id,
-        executable_line_indices: scan.executable_line_indices.into_boxed_slice(),
+        line_coverage_len: 0,
+        line_coverage_valid: matches!(mode, CoverageMode::Line | CoverageMode::LineCounters)
+            .then(|| vec![0; coverage_count].into_boxed_slice()),
+        loc_index_to_cover_id: (mode == CoverageMode::LineCounters)
+            .then(|| vec![0; coverage_count].into_boxed_slice()),
     };
-    Ok(Some((coverage, load_state)))
+    Some((coverage, load_state))
 }
 
 /// Installs the debugger line metadata of a module whose code goes to BeamAsm only and was
@@ -392,15 +379,6 @@ pub fn set_native_debug_lines(module: &mut Module, file: &BeamFile) {
     module.debug_line_items = items;
 }
 
-/// Whether a module loaded now gets coverage tables (asm_load.c:79-95 resolves its mode to
-/// something other than none).
-pub fn coverage_enabled_for(file: &BeamFile, requested_mode: CoverageMode) -> bool {
-    !matches!(
-        effective_coverage_mode(file, requested_mode),
-        CoverageMode::None
-    )
-}
-
 // Port of erts/emulator/beam/jit/asm_load.c:79-95, OTP-29.1.1.
 fn effective_coverage_mode(file: &BeamFile, requested_mode: CoverageMode) -> CoverageMode {
     match (file.lines.as_ref(), requested_mode) {
@@ -412,156 +390,6 @@ fn effective_coverage_mode(file: &BeamFile, requested_mode: CoverageMode) -> Cov
         }
         (_, mode) => mode,
     }
-}
-
-/// What the first pass over the instructions finds: the module's coverage mode and table
-/// layout.
-struct CoverageScan {
-    coverage_mode: CoverageMode,
-    coverage_enabled: bool,
-    line_coverage_len: usize,
-    line_coverage_allocation_len: usize,
-    line_coverage_valid: Option<Box<[u8]>>,
-    loc_index_to_cover_id: Option<Box<[u32]>>,
-    executable_line_indices: Vec<usize>,
-}
-
-/// Adds one loader line item, preserving `add_line_entry`'s duplicate rule.
-// Port of erts/emulator/beam/jit/asm_load.c (add_line_entry), OTP-29.1.1.
-fn add_coverage_line_entry(
-    current_li: &mut usize,
-    previous_location: &mut Option<u32>,
-    location: u32,
-    insert_duplicates: bool,
-    has_line_items: bool,
-    instruction_count: usize,
-) -> Result<Option<usize>, LoadError> {
-    if !has_line_items {
-        return Ok(None);
-    }
-    if !insert_duplicates && *current_li != 0 && *previous_location == Some(location) {
-        return Ok(current_li.checked_sub(1));
-    }
-    if *current_li >= instruction_count {
-        return Err(LoadError::Limit);
-    }
-    let index = *current_li;
-    *current_li += 1;
-    *previous_location = Some(location);
-    Ok(Some(index))
-}
-
-fn scan_coverage(file: &BeamFile, requested_mode: CoverageMode) -> Result<CoverageScan, LoadError> {
-    let coverage_mode = effective_coverage_mode(file, requested_mode);
-    let coverage_enabled = matches!(
-        coverage_mode,
-        CoverageMode::Function
-            | CoverageMode::FunctionCounters
-            | CoverageMode::Line
-            | CoverageMode::LineCounters
-    );
-    let line_mode = matches!(
-        coverage_mode,
-        CoverageMode::Line | CoverageMode::LineCounters
-    );
-    let line_coverage_allocation_len = if line_mode {
-        file.lines
-            .as_ref()
-            .map_or(0, |lines| lines.instruction_count as usize)
-    } else {
-        0
-    };
-    let has_line_items = file
-        .lines
-        .as_ref()
-        .is_some_and(|lines| !lines.items.is_empty());
-    let mut line_coverage_valid =
-        line_mode.then(|| vec![0; line_coverage_allocation_len].into_boxed_slice());
-    let mut loc_index_to_cover_id = (coverage_mode == CoverageMode::LineCounters)
-        .then(|| vec![0; line_coverage_allocation_len].into_boxed_slice());
-    let mut executable_line_indices = Vec::new();
-    let mut current_li = 0;
-    let mut previous_location = None;
-    for (instruction_index, instruction) in file.code.instructions.iter().enumerate() {
-        if !line_mode {
-            continue;
-        }
-        if instruction.op == Opcode::Line
-            && let Some(Operand::U(location)) = instruction.args.first()
-            && *location != 0
-            && let Ok(location) = u32::try_from(*location)
-            && file.lines.as_ref().is_some_and(|lines| {
-                location
-                    .checked_sub(1)
-                    .and_then(|index| lines.items.get(index as usize))
-                    .is_some_and(|item| u32::try_from(item.line).is_ok())
-            })
-        {
-            let _ = add_coverage_line_entry(
-                &mut current_li,
-                &mut previous_location,
-                location,
-                file.code
-                    .instructions
-                    .get(instruction_index + 1)
-                    .is_some_and(|next| next.op == Opcode::FuncInfo),
-                has_line_items,
-                line_coverage_allocation_len,
-            )?;
-        } else if instruction.op == Opcode::DebugLine
-            && let Some(Operand::U(location)) = instruction.args.get(1)
-            && let Ok(location) = u32::try_from(*location)
-            && file.lines.as_ref().is_some_and(|lines| {
-                location
-                    .checked_sub(1)
-                    .and_then(|index| lines.items.get(index as usize))
-                    .is_some_and(|item| u32::try_from(item.line).is_ok_and(|line| line != 0))
-            })
-        {
-            let _ = add_coverage_line_entry(
-                &mut current_li,
-                &mut previous_location,
-                location,
-                true,
-                has_line_items,
-                line_coverage_allocation_len,
-            )?;
-        } else if instruction.op == Opcode::ExecutableLine {
-            let location = instruction.args.first().and_then(|arg| match arg {
-                Operand::U(value) => u32::try_from(*value).ok(),
-                _ => None,
-            });
-            let cover_id = instruction.args.get(1).and_then(|arg| match arg {
-                Operand::U(value) => u32::try_from(*value).ok(),
-                _ => None,
-            });
-            if let (Some(location), Some(cover_id)) = (location, cover_id) {
-                let index = add_coverage_line_entry(
-                    &mut current_li,
-                    &mut previous_location,
-                    location,
-                    false,
-                    has_line_items,
-                    line_coverage_allocation_len,
-                )?
-                .ok_or(LoadError::Limit)?;
-                line_coverage_valid.as_mut().ok_or(LoadError::Limit)?[index] = 1;
-                if let Some(cover_ids) = loc_index_to_cover_id.as_mut() {
-                    cover_ids[index] = cover_id;
-                }
-                executable_line_indices.push(index);
-            }
-        }
-    }
-    Ok(CoverageScan {
-        coverage_mode,
-        coverage_enabled,
-        line_coverage_len: current_li,
-        line_coverage_allocation_len,
-        line_coverage_valid,
-        loc_index_to_cover_id,
-        executable_line_indices,
-    })
 }
 
 /// What the emitter found out about one function: the facts [`Module::finish_native`] builds the
@@ -619,14 +447,11 @@ pub fn load_native(file: &BeamFile) -> Result<(Module, BeamFileLiterals), LoadEr
             imports,
             exports: Vec::new(),
             export_atoms: HashMap::new(),
-            strings: file.strings.clone().into_boxed_slice(),
             line_file_terms: HashMap::new(),
             functions: Vec::new(),
             function_atoms: Vec::new(),
             nif_stubs: None,
             export_entry_targets: Box::new([]),
-            coverage: None,
-            coverage_load_state: None,
             line_breakpoints_supported: false,
             debug_line_points: Vec::new(),
             debug_line_items: Vec::new(),

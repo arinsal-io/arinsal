@@ -161,7 +161,7 @@ fn update_record_matches_erts() {
         .expect("load reference fixture");
     let expected = reference.call("jit_update_record_fx", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load VM fixture");
+    crate::common::load_fixture(&mut vm, &beam).expect("load VM fixture");
     let actual = vm
         .eval_scheduled("jit_update_record_fx", "run", &[], 2)
         .unwrap_or_else(|error| panic!("run: {error}"));
@@ -178,8 +178,8 @@ fn update_record_matches_erts() {
             actual.term
         );
     };
-    assert_eq!(want.len(), got.len(), "case count");
+    similar_asserts::assert_eq!(want.len(), got.len(), "case count");
     for (index, (want, got)) in want.iter().zip(got).enumerate() {
-        assert_eq!(want, got, "case {index}");
+        similar_asserts::assert_eq!(want, got, "case {index}");
     }
 }

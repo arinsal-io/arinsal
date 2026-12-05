@@ -77,7 +77,7 @@ fn assert_case(function: &str) {
     reference.load("ets_sweep_probe", &beam).unwrap();
     let expected = reference.call("ets_sweep_probe", function, &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("ets_sweep_probe", function, &[], 2)
         .unwrap_or_else(|error| panic!("{function}: {error}"));

@@ -465,7 +465,7 @@ fn trapped_calls_return_what_otp_returns() {
     let beam = reference.compile_named(MODULE, &source, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let CallResult::Ok(expected) = reference.call(MODULE, "semantics", &[]) else {
         panic!("OTP semantics failed");
     };
@@ -485,7 +485,7 @@ fn size_proportional_bifs_charge_and_yield_like_otp() {
     let beam = reference.compile_named(MODULE, &source, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
 
     let mut failures = Vec::new();
     let filter = std::env::var("REDS_FILTER").unwrap_or_default();

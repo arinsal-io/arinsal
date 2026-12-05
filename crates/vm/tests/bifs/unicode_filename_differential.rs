@@ -42,7 +42,7 @@ run() ->
         .unwrap();
     let expected = reference.call("unicode_filename_differential", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("unicode_filename_differential", "run", &[], 1)
         .unwrap();

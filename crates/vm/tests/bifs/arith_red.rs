@@ -36,8 +36,8 @@ fn arith_red_late_export_calls_reuse_the_resolved_target() {
     let expected = reference.call("arith_red_export_caller", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&target_beam).unwrap();
-    vm.load_bytes(&caller_beam).unwrap();
+    crate::common::load_fixture(&mut vm, &target_beam).unwrap();
+    crate::common::load_fixture(&mut vm, &caller_beam).unwrap();
     let actual = vm
         .eval_scheduled("arith_red_export_caller", "run", &[], 1)
         .unwrap();
@@ -82,8 +82,8 @@ fn arith_red_cached_export_targets_follow_code_epoch() {
     );
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&target_v1).unwrap();
-    vm.load_bytes(&caller).unwrap();
+    crate::common::load_fixture(&mut vm, &target_v1).unwrap();
+    crate::common::load_fixture(&mut vm, &caller).unwrap();
     let mut heap = arinsal_term::VecHeap::new();
     let argument = arinsal_term::from_owned(&OwnedTerm::Binary(target_v2), &mut heap).unwrap();
     let actual = vm
@@ -115,7 +115,7 @@ fn arith_red_flatmap_merge_matches_otp_across_size_boundary() {
     let expected = reference.call("arith_red_flatmap_merge", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("arith_red_flatmap_merge", "run", &[], 1)
         .unwrap();
@@ -227,7 +227,7 @@ fn arith_red_bignum_instruction_and_bif_reductions_meet_otp_minimums() {
     reference.load("arith_red_reductions", &beam).unwrap();
     let expected = reference.call("arith_red_reductions", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("arith_red_reductions", "run", &[], 1)
         .unwrap();
@@ -292,7 +292,7 @@ fn arith_red_bignum_select_literals_match_otp() {
     let expected = reference.call("arith_red_bignum_select_literals", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("arith_red_bignum_select_literals", "run", &[], 1)
         .unwrap();

@@ -112,7 +112,7 @@ fn binary_to_term_matches_otp_on_big_inputs() {
     let beam = reference.compile_named(MODULE, SOURCE, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for index in 1..=21i64 {
         let CallResult::Ok(expected) = reference.call(MODULE, "run", &[OwnedTerm::Int(index)])
         else {
@@ -180,7 +180,7 @@ fn collections_requested_between_binary_to_term_slices_are_delayed() {
     let beam = reference.compile_named(GC_MODULE, GC_SOURCE, &[]).unwrap();
     reference.load(GC_MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for kind in ["plain", "compressed"] {
         let arg = OwnedTerm::Atom(kind.into());
         let expected = match reference.call(GC_MODULE, "run", &[arg]) {
@@ -278,7 +278,7 @@ fn malformed_and_record_inputs_match_otp() {
         panic!("OTP failed");
     };
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled(BAD_MODULE, "cases", &[], 1)
         .expect("Arinsal cases")
@@ -294,7 +294,7 @@ fn binary_to_term_failure_restores_heap_like_otp() {
         .unwrap();
     reference.load(BAD_MODULE, &beam).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let badarg = OwnedTerm::Tuple(vec![
         OwnedTerm::Tuple(vec![OwnedTerm::atom("error"), OwnedTerm::atom("badarg")]),
         OwnedTerm::atom("true"),

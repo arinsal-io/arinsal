@@ -25,7 +25,7 @@ fn trapping_gc_bifs_preserve_destinations() {
         other => panic!("reference call failed: {other:?}"),
     };
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(MODULE, "run", &[], 2).unwrap();
     let _ = global_atoms();
     assert_eq!(format!("{:?}", actual.term), format!("{want:?}"));

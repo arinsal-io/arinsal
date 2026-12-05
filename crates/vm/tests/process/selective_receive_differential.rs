@@ -125,17 +125,16 @@ fn selective_receive_scenarios_match_otp_29() {
     // both runtimes before comparing selective receive behavior.
     let warm_up = [OwnedTerm::Int(7), OwnedTerm::Int(3)];
     let warm_result = reference.call("selective_receive_diff", "scenario", &warm_up);
-    let warm_actual = {
-        let mut vm = crate::common::node();
-        vm.load_bytes(&beam).unwrap();
-        vm.eval_scheduled(
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let warm_actual = vm
+        .eval_scheduled(
             "selective_receive_diff",
             "scenario",
             &[Term::small(7).unwrap(), Term::small(3).unwrap()],
             4,
         )
-        .expect("seq_trace warm-up")
-    };
+        .expect("seq_trace warm-up");
     similar_asserts::assert_eq!(
         warm_result,
         CallResult::Ok(warm_actual.term),
@@ -148,8 +147,6 @@ fn selective_receive_scenarios_match_otp_29() {
                 "scenario",
                 &[OwnedTerm::Int(scenario), OwnedTerm::Int(size)],
             );
-            let mut vm = crate::common::node();
-            vm.load_bytes(&beam).unwrap();
             let actual = vm
                 .eval_scheduled(
                     "selective_receive_diff",

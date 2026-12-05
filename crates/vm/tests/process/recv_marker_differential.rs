@@ -156,6 +156,8 @@ fn receive_marker_scenarios_match_otp_29() {
         .compile_named("recv_marker_diff", SOURCE, &[])
         .unwrap();
     reference.load("recv_marker_diff", &beam).unwrap();
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for (scenario, n) in [
         (0, 13),
         (1, 256),
@@ -175,8 +177,6 @@ fn receive_marker_scenarios_match_otp_29() {
             "scenario",
             &[OwnedTerm::Int(scenario), OwnedTerm::Int(n)],
         );
-        let mut vm = crate::common::node();
-        vm.load_bytes(&beam).unwrap();
         let actual = vm
             .eval_scheduled(
                 "recv_marker_diff",

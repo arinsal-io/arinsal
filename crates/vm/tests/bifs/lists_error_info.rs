@@ -34,7 +34,7 @@ fn list_bif_badarg_error_info_matches_otp_29() {
     let expected = reference.call(MODULE, "badargs", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled(MODULE, "badargs", &[], 1)
         .unwrap_or_else(|error| panic!("badargs: {error}"));

@@ -152,13 +152,13 @@ fn reductions_and_preemption_survive_bif_and_instruction_helpers() {
     };
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("reds_after_bif", "run", &[], 1)
         .unwrap_or_else(|error| panic!("reductions run: {error}"));
 
     let (expected, actual) = (rows(&expected), rows(&actual.term));
-    assert_eq!(expected.len(), actual.len());
+    similar_asserts::assert_eq!(expected.len(), actual.len());
     let mut mismatches = Vec::new();
     for ((name, want_reds, want_ins), (_, got_reds, got_ins)) in expected.iter().zip(&actual) {
         assert!(

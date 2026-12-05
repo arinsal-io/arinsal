@@ -33,7 +33,7 @@ mod tests {
             )
             .unwrap();
         let mut vm = crate::boot::test_node();
-        vm.load_bytes(&beam).unwrap();
+        crate::fixture_code::load(&mut vm, &beam).unwrap();
         let args = [Term::small(17).unwrap(), Term::small(29).unwrap()];
         let result = vm
             .eval_scheduled("vm_make_fun_gc_stress", "run", &args, 1)

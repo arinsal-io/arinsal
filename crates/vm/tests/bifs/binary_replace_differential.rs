@@ -24,7 +24,7 @@ fn binary_replace_large_subjects_resume_after_search_traps() {
     let expected = reference.call(MODULE, "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled_reductions(MODULE, "run", &[], 1, 4_000)
         .unwrap();

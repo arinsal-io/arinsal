@@ -435,7 +435,7 @@ fn assert_reference(expected: CallResult, actual: OwnedTerm) {
 fn run_vm(beam: &[u8], function: &str) -> OwnedTerm {
     // Used by the cases that re-exec this test binary as the node to abort or halt.
     let mut vm = crate::common::node();
-    vm.load_bytes(beam).expect("load VM fixture");
+    crate::common::load_fixture(&mut vm, beam).expect("load VM fixture");
     vm.eval_scheduled("debug_bifs_diff", function, &[], 1)
         .unwrap_or_else(|error| panic!("{function}: {error}"))
         .term

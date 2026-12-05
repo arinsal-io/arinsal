@@ -84,7 +84,7 @@ fn apply_node_and_perf_counter_instructions_match_erts() {
         panic!("reference run failed");
     };
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled("jit_apply", "run", &[], 1).unwrap();
-    assert_eq!(actual.term, expected);
+    similar_asserts::assert_eq!(actual.term, expected);
 }

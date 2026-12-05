@@ -336,7 +336,7 @@ fn process_scenarios_match_otp_29() {
     // One node runs every scenario, as the reference node does: the scenarios run in normal
     // scheduler processes, where BIF timers live on the caller's scheduler wheel.
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let mut count = 0;
     for category in categories {
         let started = std::time::Instant::now();
@@ -429,7 +429,7 @@ await_waiting(Pid) ->
     reference.load("pinfo_qlen_diff", &beam).unwrap();
     let expected = reference.call("pinfo_qlen_diff", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("pinfo_qlen_diff", "run", &[], 1)
         .unwrap_or_else(|error| panic!("process_info direct-path scenario: {error}"));
@@ -489,7 +489,7 @@ done(From) -> From ! {done, self()}.
     reference.load("pinfo_memory_diff", &beam).unwrap();
     let expected = reference.call("pinfo_memory_diff", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("pinfo_memory_diff", "run", &[], 1)
         .unwrap_or_else(|error| panic!("process_info memory scenario: {error}"));
@@ -522,7 +522,7 @@ fn otp_6237_owner_exit_100_cycles_match_otp_29() {
         started.elapsed().as_secs_f64()
     );
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let _ = vm
         .eval_scheduled("proc_diff", "scenario33_start", &[], 6)
         .unwrap_or_else(|error| panic!("otp_6237 selector startup: {error}"));
@@ -656,6 +656,8 @@ block_normal() ->
 "#;
     let beam = reference.compile_named("port_diff", source, &[]).unwrap();
     reference.load("port_diff", &beam).unwrap();
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for function in [
         "packet",
         "line",
@@ -677,8 +679,6 @@ block_normal() ->
         let actual = if function == "block_normal" {
             crate::common::peer_eval(&[], &[&beam], "port_diff:block_normal()")
         } else {
-            let mut vm = crate::common::node();
-            vm.load_bytes(&beam).unwrap();
             vm.eval_scheduled("port_diff", function, &[], 1)
                 .unwrap_or_else(|error| panic!("{function}: {error}"))
                 .term
@@ -752,7 +752,7 @@ count() ->
     let _listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let _pipe = std::os::unix::net::UnixStream::pair().unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("port_fd_diff", "count", &[], 1)
         .unwrap_or_else(|error| panic!("port fd scenario: {error}"));
@@ -852,7 +852,7 @@ run() ->
     reference.load("port_monitor_lifecycle", &beam).unwrap();
     let expected = reference.call("port_monitor_lifecycle", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("port_monitor_lifecycle", "run", &[], 2)
         .unwrap_or_else(|error| panic!("port monitor lifecycle: {error}"));
@@ -883,7 +883,7 @@ run() ->
     reference.load("port_invalid_cwd", &beam).unwrap();
     let expected = reference.call("port_invalid_cwd", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("port_invalid_cwd", "run", &[], 1)
         .unwrap_or_else(|error| panic!("invalid port cwd: {error}"));
@@ -915,7 +915,7 @@ collect(Port, Acc) ->
     reference.load("port_line_default", &beam).unwrap();
     let expected = reference.call("port_line_default", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("port_line_default", "run", &[], 1)
         .unwrap_or_else(|error| panic!("bare line port option: {error}"));
@@ -955,7 +955,7 @@ run() ->
     reference.load("port_link_exit", &beam).unwrap();
     let expected = reference.call("port_link_exit", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("port_link_exit", "run", &[], 2)
         .unwrap_or_else(|error| panic!("linked port exit: {error}"));
@@ -997,7 +997,7 @@ run() ->
     reference.load("port_exec_errors", &beam).unwrap();
     let expected = reference.call("port_exec_errors", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("port_exec_errors", "run", &[], 1)
         .unwrap_or_else(|error| panic!("spawn executable errors: {error}"));
@@ -1028,10 +1028,10 @@ scenario(2) -> try exit({stopped,42}) catch exit:{stopped,42} -> caught_exit end
 "#;
     let beam = reference.compile_named("proc_errors", source, &[]).unwrap();
     reference.load("proc_errors", &beam).unwrap();
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     for category in 0..3 {
         let expected = reference.call("proc_errors", "scenario", &[OwnedTerm::Int(category)]);
-        let mut vm = crate::common::node();
-        vm.load_bytes(&beam).unwrap();
         let actual = vm
             .eval_scheduled(
                 "proc_errors",
@@ -1073,7 +1073,7 @@ try_loop(N, Acc) ->
     let count = 200_000;
     let expected = reference.call("caught_loop", "run", &[OwnedTerm::Int(count)]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let started = std::time::Instant::now();
     let actual = vm
         .eval_scheduled("caught_loop", "run", &[Term::small(count).unwrap()], 1)
@@ -1104,7 +1104,7 @@ gather(N) -> receive ok -> gather(N-1) after 5000 -> timeout end.
 "#;
     let beam = reference.compile_named("load_race", source, &[]).unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let result = vm
         .eval_scheduled("load_race", "run", &[Term::small(200).unwrap()], 4)
         .unwrap();
@@ -1192,7 +1192,7 @@ run() ->
     reference.load("mon_trees", &beam).unwrap();
     let expected = reference.call("mon_trees", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("mon_trees", "run", &[], 2)
         .unwrap_or_else(|error| panic!("monitor trees: {error}"));

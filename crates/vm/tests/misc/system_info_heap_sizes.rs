@@ -17,7 +17,7 @@ fn heap_size_schedule_matches_otp() {
         .unwrap();
     let expected = reference.eval("erlang:system_info(heap_sizes)").unwrap();
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap().term;
 
     assert_eq!(actual, expected);

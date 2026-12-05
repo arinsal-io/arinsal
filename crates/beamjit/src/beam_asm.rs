@@ -21,13 +21,20 @@ pub(crate) fn with_transform_arena<T>(load: impl FnOnce(&mut TransformArena) -> 
     TRANSFORM_ARENA.with(|arena| load(&mut arena.borrow_mut()))
 }
 
-/// Native coverage storage selected by the loaded module's OTP coverage mode.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CoverageProbe {
-    /// Stable address of the byte flag or machine-word counter.
-    pub address: usize,
-    /// Byte flags are set to a nonzero value; counters are atomically incremented.
-    pub flags: bool,
+/// Resolves each import's BIF entry from the active export table before emission.
+// Port of erts/emulator/beam/jit/asm_load.c:168-193 (beam_load_prepare_emit), OTP-29.1.1.
+pub fn bif_imports(beam: &BeamFile) -> Vec<Option<BifImport>> {
+    let atoms = arinsal_beamops::file_atoms(beam).expect("parsed BEAM atom table");
+    beam.imports
+        .iter()
+        .map(|import| {
+            crate::raw::active_bif_import((
+                Atom(*atoms.get(import.module_atom.checked_sub(1)? as usize)?),
+                Atom(*atoms.get(import.function_atom.checked_sub(1)? as usize)?),
+                import.arity,
+            ))
+        })
+        .collect()
 }
 
 /// Error returned for invalid input files or module-wide emission failures.

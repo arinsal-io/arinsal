@@ -273,7 +273,7 @@ fn assert_same(function: &str) -> CallResult {
     reference.load("ets_gaps_diff", &beam).unwrap();
     let expected = reference.call("ets_gaps_diff", function, &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("ets_gaps_diff", function, &[], 2)
         .unwrap_or_else(|error| panic!("{function}: {error}"));

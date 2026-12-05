@@ -170,7 +170,7 @@ fn compare(function: &str) {
     let expected = reference.call(MODULE, function, &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load VM fixture");
+    crate::common::load_fixture(&mut vm, &beam).expect("load VM fixture");
     let actual = vm
         .eval_scheduled(MODULE, function, &[], 1)
         .expect("run VM arithmetic fixture");

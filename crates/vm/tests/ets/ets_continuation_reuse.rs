@@ -42,7 +42,7 @@ fn ets_match_continuations_remain_reusable() {
     let expected = reference.call(MODULE, "whitebox", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled(MODULE, "whitebox", &[], 2)
         .unwrap_or_else(|error| panic!("whitebox: {error}"));

@@ -37,8 +37,7 @@ fn request_monitor_after_queued_exit_reports_noproc() {
     let expected = reference.call("proc_send_request_diff", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam)
-        .expect("load send request differential");
+    crate::common::load_fixture(&mut vm, &beam).expect("load send request differential");
     let actual = vm
         .eval_scheduled("proc_send_request_diff", "run", &[], 2)
         .expect("run send request differential")

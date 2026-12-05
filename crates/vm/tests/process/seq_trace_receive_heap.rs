@@ -105,7 +105,7 @@ fn compare(function: &str) {
         panic!("reference run failed");
     };
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("seq_trace_receive_heap_diff", function, &[], 1)
         .unwrap()

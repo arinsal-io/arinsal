@@ -27,7 +27,7 @@ fn records_doctest_error_stack_matches_otp() {
     let expected = reference.call("records_doctest_stack", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load VM module");
+    crate::common::load_fixture(&mut vm, &beam).expect("load VM module");
     let actual = match vm.eval_scheduled("records_doctest_stack", "run", &[], 1) {
         Ok(outcome) => CallResult::Ok(outcome.term),
         Err(VmError::Raised(raised)) => CallResult::Exception {

@@ -36,7 +36,7 @@ fn spawn_entry_arguments_match_otp() {
     reference.load("spawn_args_entry", &beam).unwrap();
     let expected = reference.call("spawn_args_entry", "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = vm
         .eval_scheduled("spawn_args_entry", "run", &[], 2)
         .unwrap();

@@ -32,8 +32,7 @@ fn invalid_receive_timeouts_match_erts() {
     let expected = reference.call("proc_receive_timeout_diff", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam)
-        .expect("load receive timeout differential");
+    crate::common::load_fixture(&mut vm, &beam).expect("load receive timeout differential");
     let actual = vm
         .eval_scheduled("proc_receive_timeout_diff", "run", &[], 2)
         .expect("run receive timeout differential")
@@ -92,8 +91,7 @@ fn receive_flooded_by_non_matching_messages_times_out_on_time() {
     let expected = reference.call("proc_receive_flood_diff", "run", &[]);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam)
-        .expect("load receive flood differential");
+    crate::common::load_fixture(&mut vm, &beam).expect("load receive flood differential");
     let actual = vm
         .eval_scheduled("proc_receive_flood_diff", "run", &[], 4)
         .expect("run receive flood differential")

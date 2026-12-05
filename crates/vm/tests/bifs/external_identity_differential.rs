@@ -52,7 +52,7 @@ fn external_identities_match_otp() {
     reference.load(MODULE, &beam).unwrap();
     let expected = reference.call(MODULE, "run", &[]);
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let actual = match vm.eval_scheduled(MODULE, "run", &[], 1) {
         Ok(result) => CallResult::Ok(result.term),
         Err(error) => CallResult::TransportError(error.to_string()),

@@ -46,7 +46,7 @@ fn large_subtract_continuation_matches_otp() {
     let expected = reference.call("vm_subtract_trap_diff", "result", &args);
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).unwrap();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
     let mut heap = VecHeap::new();
     let term = from_owned(&args[0], &mut heap).unwrap();
     let actual = match vm.eval_scheduled("vm_subtract_trap_diff", "result", &[term], 1) {

@@ -64,7 +64,7 @@ peer() ->
 
 fn run_on(vm_workers: usize, beam: &[u8]) -> CallResult {
     let mut vm = crate::common::node();
-    vm.load_bytes(beam).expect("load VM module");
+    crate::common::load_fixture(&mut vm, beam).expect("load VM module");
     match vm.eval_scheduled("monitor_link_race", "run", &[], vm_workers) {
         Ok(outcome) => CallResult::Ok(outcome.term),
         Err(VmError::Raised(raised)) => CallResult::Exception {

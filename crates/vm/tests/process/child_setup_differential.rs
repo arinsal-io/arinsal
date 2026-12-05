@@ -65,7 +65,7 @@ fn port_child_sigchld_notifications_match_otp() {
         .result;
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load child-setup differential");
+    crate::common::load_fixture(&mut vm, &beam).expect("load child-setup differential");
     let actual = vm
         .eval_scheduled("child_setup_diff", "sigchld", &[], 2)
         .expect("run child-setup differential");
@@ -118,8 +118,7 @@ fn concurrent_port_spawns_all_complete_like_otp() {
         .result;
 
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam)
-        .expect("load concurrent child-setup differential");
+    crate::common::load_fixture(&mut vm, &beam).expect("load concurrent child-setup differential");
     let mut heap = arinsal_term::VecHeap::new();
     let terms: Vec<_> = args
         .iter()
@@ -174,7 +173,7 @@ fn port_start_results_match_otp() {
         .call_opts("child_setup_start_diff", "run", &[], &options)
         .result;
     let mut vm = crate::common::node();
-    vm.load_bytes(&beam).expect("load port start differential");
+    crate::common::load_fixture(&mut vm, &beam).expect("load port start differential");
     let actual = vm
         .eval_scheduled("child_setup_start_diff", "run", &[], 2)
         .expect("run port start differential");
