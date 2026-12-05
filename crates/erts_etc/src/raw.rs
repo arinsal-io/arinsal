@@ -285,10 +285,11 @@ pub fn resolve_host(hostname: &CStr) -> Option<ResolvedHost> {
     if host.is_null() {
         return None;
     }
-    // SAFETY: A successful hostent has a name and a NULL-terminated address list.
+    // SAFETY: A successful hostent has a name and a NULL-terminated address list. Darwin's
+    // libinfo packs the list without pointer alignment, so its entries are read unaligned.
     unsafe {
         let name = CStr::from_ptr((*host).name).to_bytes().to_vec();
-        let first_address = *(*host).address_list;
+        let first_address = (*host).address_list.read_unaligned();
         if first_address.is_null() || (*host).address_length < 4 {
             return None;
         }

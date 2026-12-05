@@ -417,8 +417,9 @@ unsafe fn copy_hostent(host: *mut HostEnt) -> Result<HostEntry, i32> {
     if !host.address_list.is_null() {
         let mut index = 0;
         loop {
-            // SAFETY: hostent address_list is a null-terminated pointer array from libc.
-            let address = unsafe { *host.address_list.add(index) };
+            // SAFETY: hostent address_list is a null-terminated pointer array from libc. Darwin's
+            // libinfo packs it without pointer alignment, so entries are read unaligned.
+            let address = unsafe { host.address_list.add(index).read_unaligned() };
             if address.is_null() {
                 break;
             }
@@ -431,8 +432,9 @@ unsafe fn copy_hostent(host: *mut HostEnt) -> Result<HostEntry, i32> {
     if !host.aliases.is_null() {
         let mut index = 0;
         loop {
-            // SAFETY: hostent aliases is a null-terminated pointer array from libc.
-            let alias = unsafe { *host.aliases.add(index) };
+            // SAFETY: hostent aliases is a null-terminated pointer array from libc, read
+            // unaligned as address_list above.
+            let alias = unsafe { host.aliases.add(index).read_unaligned() };
             if alias.is_null() {
                 break;
             }
