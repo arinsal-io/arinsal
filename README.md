@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.svg" alt="Arinsal" width="160"></p>
+
 # Arinsal
 
 Arinsal is an experimental research project and a drop-in replacement for the
