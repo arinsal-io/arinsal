@@ -9,11 +9,12 @@ tarball_url=https://github.com/erlang/otp/releases/download/OTP-29.1.1/otp_src_2
 
 case "$(uname -s)" in
     Darwin)
-        if ! brew list wxwidgets >/dev/null 2>&1; then
-            echo "build_otp_wx.sh: wxWidgets is missing; install it with: brew install wxwidgets" >&2
+        # OTP 29 wx needs wxWidgets 3.2 (3.3 from brew lacks --enable-compat30).
+        if ! brew list wxwidgets@3.2 >/dev/null 2>&1; then
+            echo "build_otp_wx.sh: wxWidgets 3.2 is missing; install it with: brew install wxwidgets@3.2" >&2
             exit 1
         fi
-        wx_config="$(brew --prefix wxwidgets)/bin/wx-config"
+        wx_config=$(ls "$(brew --prefix wxwidgets@3.2)"/bin/wx-config* | head -1)
         configure_args=(--with-odbc="$(brew --prefix unixodbc)" --with-ssl="$(brew --prefix openssl@3)" --enable-darwin-64bit)
         jobs=$(sysctl -n hw.ncpu)
         ;;

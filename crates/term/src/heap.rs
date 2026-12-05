@@ -3833,6 +3833,10 @@ pub struct TemporaryTermBuffer {
 impl TemporaryTermBuffer {
     /// Allocate exactly `words` term words from `ERTS_ALC_T_TMP`.
     pub fn new(words: usize) -> Result<Self, arinsal_alloc::alloc_util::AllocError> {
+        #[cfg_attr(
+            not(any(feature = "validate-terms", debug_assertions, test)),
+            allow(unused_mut)
+        )]
         let mut block = AllocBlock::new(ErtsAlcType::TMP, words)?;
         #[cfg(any(feature = "validate-terms", debug_assertions, test))]
         crate::validate::note_stable_range(block.as_mut_ptr() as usize, words * 8);
