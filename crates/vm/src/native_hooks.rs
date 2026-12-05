@@ -125,14 +125,10 @@ pub extern "C" fn erts_cmp_compound(a: u64, b: u64, exact: i32, eq_only: i32) ->
 #[unsafe(no_mangle)]
 pub extern "C" fn ubif2mfa(function: *const core::ffi::c_void) -> *const arinsal_term::ErtsCodeMfa {
     let address = function as usize;
-    for spec in arinsal_spec::BIFS
-        .iter()
-        .filter(|spec| spec.kind == arinsal_spec::BifKind::Ubif)
-    {
-        if crate::bif_table::function(i32::from(spec.index)) != address {
-            continue;
+    for (number, bif) in crate::bif_table::BIF_TABLE.iter().enumerate() {
+        if bif.kind == crate::bif_table::BifKind::Ubif && bif.implementation as usize == address {
+            return std::ptr::from_ref(crate::bif_table::trap_export(number).mfa());
         }
-        return std::ptr::from_ref(crate::bif_table::trap_export(usize::from(spec.index)).mfa());
     }
     std::process::abort()
 }

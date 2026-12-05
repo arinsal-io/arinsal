@@ -593,13 +593,14 @@ fn system_info_with_heap<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str) -> Resu
         "compat_rel" => Ok(Term::small(29).expect("small")),
         "snifs" => {
             let mut list = Term::NIL;
-            for bif in arinsal_spec::BIFS.iter() {
-                if !bif.module.contains('.') {
+            for bif in &crate::bif_table::BIF_TABLE {
+                let module = bif.module.as_atom().expect("BIF module atom");
+                if !arinsal_term::atoms::PREDEFINED[module.0 as usize].contains('.') {
                     let entry = tuple(
                         heap,
                         &[
-                            atom(bif.module),
-                            atom(bif.name),
+                            bif.module,
+                            bif.name,
                             Term::small(i64::from(bif.arity)).expect("small arity"),
                         ],
                     )?;

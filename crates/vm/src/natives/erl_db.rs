@@ -381,7 +381,7 @@ pub(crate) extern "C" fn ets_lookup_element_3(
         c_p,
         reg,
         i,
-        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "lookup_element", 3)),
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_LOOKUP_ELEMENT_3),
         result,
     )
 }
@@ -403,7 +403,7 @@ pub(crate) extern "C" fn ets_lookup_element_4(
         c_p,
         reg,
         i,
-        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "lookup_element", 4)),
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_LOOKUP_ELEMENT_4),
         result,
     )
 }
@@ -469,7 +469,7 @@ pub(crate) extern "C" fn ets_delete_1(c_p: *mut ProcessHeader, reg: *mut u64, i:
         c_p,
         reg,
         i,
-        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "delete", 1)),
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_DELETE_1),
         result,
     )
 }
@@ -486,7 +486,7 @@ pub(crate) extern "C" fn ets_delete_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
         c_p,
         reg,
         i,
-        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "delete", 2)),
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_DELETE_2),
         result,
     )
 }
@@ -534,11 +534,9 @@ pub(crate) extern "C" fn ets_lookup_binary_info_2(
         reg,
         i,
         || {
-            crate::bif_table::trap_export(crate::bif_table::bif_index(
-                "erts_internal",
-                "ets_lookup_binary_info",
-                2,
-            ))
+            crate::bif_table::trap_export(
+                crate::bif_table::BIF_ERTS_INTERNAL_ETS_LOOKUP_BINARY_INFO_2,
+            )
         },
         result,
     )
@@ -563,13 +561,7 @@ pub(crate) extern "C" fn ets_raw_first_1(c_p: *mut ProcessHeader, reg: *mut u64,
         c_p,
         reg,
         i,
-        || {
-            crate::bif_table::trap_export(crate::bif_table::bif_index(
-                "erts_internal",
-                "ets_raw_first",
-                1,
-            ))
-        },
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ERTS_INTERNAL_ETS_RAW_FIRST_1),
         result,
     )
 }
@@ -593,13 +585,7 @@ pub(crate) extern "C" fn ets_raw_next_2(c_p: *mut ProcessHeader, reg: *mut u64, 
         c_p,
         reg,
         i,
-        || {
-            crate::bif_table::trap_export(crate::bif_table::bif_index(
-                "erts_internal",
-                "ets_raw_next",
-                2,
-            ))
-        },
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ERTS_INTERNAL_ETS_RAW_NEXT_2),
         result,
     )
 }
@@ -625,7 +611,7 @@ pub(crate) extern "C" fn ets_whereis_1(c_p: *mut ProcessHeader, reg: *mut u64, i
         c_p,
         reg,
         i,
-        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "whereis", 1)),
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_WHEREIS_1),
         result,
     )
 }
@@ -651,7 +637,7 @@ pub(crate) extern "C" fn ets_slot_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
         c_p,
         reg,
         i,
-        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "slot", 2)),
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_SLOT_2),
         result,
     )
 }
@@ -675,7 +661,7 @@ pub(crate) extern "C" fn ets_first_1(c_p: *mut ProcessHeader, reg: *mut u64, i: 
         c_p,
         reg,
         i,
-        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "first", 1)),
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_FIRST_1),
         result,
     )
 }
@@ -699,7 +685,7 @@ pub(crate) extern "C" fn ets_last_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u
         c_p,
         reg,
         i,
-        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "last", 1)),
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_LAST_1),
         result,
     )
 }
@@ -726,7 +712,7 @@ pub(crate) extern "C" fn ets_next_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
         c_p,
         reg,
         i,
-        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "next", 2)),
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_NEXT_2),
         result,
     )
 }
@@ -753,7 +739,7 @@ pub(crate) extern "C" fn ets_prev_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
         c_p,
         reg,
         i,
-        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "prev", 2)),
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_PREV_2),
         result,
     )
 }
@@ -806,7 +792,7 @@ pub(crate) extern "C" fn ets_rename_2(c_p: *mut ProcessHeader, reg: *mut u64, i:
         c_p,
         reg,
         i,
-        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "rename", 2)),
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_RENAME_2),
         result,
     )
 }
@@ -957,7 +943,7 @@ pub(crate) extern "C" fn ets_setopts_2(c_p: *mut ProcessHeader, reg: *mut u64, i
         c_p,
         reg,
         i,
-        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "setopts", 2)),
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_SETOPTS_2),
         result,
     )
 }
@@ -975,7 +961,7 @@ pub(crate) extern "C" fn ets_take_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u
         c_p,
         reg,
         i,
-        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "take", 2)),
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_TAKE_2),
         result,
     )
 }
@@ -1000,7 +986,7 @@ pub(crate) extern "C" fn ets_first_lookup_1(c_p: *mut ProcessHeader, reg: *mut u
         c_p,
         reg,
         i,
-        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "first_lookup", 1)),
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_FIRST_LOOKUP_1),
         result,
     )
 }
@@ -1025,7 +1011,7 @@ pub(crate) extern "C" fn ets_last_lookup_1(c_p: *mut ProcessHeader, reg: *mut u6
         c_p,
         reg,
         i,
-        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "last_lookup", 1)),
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_LAST_LOOKUP_1),
         result,
     )
 }
@@ -1053,7 +1039,7 @@ pub(crate) extern "C" fn ets_next_lookup_2(c_p: *mut ProcessHeader, reg: *mut u6
         c_p,
         reg,
         i,
-        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "next_lookup", 2)),
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_NEXT_LOOKUP_2),
         result,
     )
 }
@@ -1081,7 +1067,7 @@ pub(crate) extern "C" fn ets_prev_lookup_2(c_p: *mut ProcessHeader, reg: *mut u6
         c_p,
         reg,
         i,
-        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "prev_lookup", 2)),
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_PREV_LOOKUP_2),
         result,
     )
 }
@@ -1129,7 +1115,7 @@ pub(crate) extern "C" fn ets_safe_fixtable_2(
         c_p,
         reg,
         i,
-        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "safe_fixtable", 2)),
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_SAFE_FIXTABLE_2),
         result,
     )
 }
@@ -1159,7 +1145,7 @@ pub(crate) extern "C" fn ets_delete_object_2(
         c_p,
         reg,
         i,
-        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "delete_object", 2)),
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_DELETE_OBJECT_2),
         result,
     )
 }
@@ -1183,7 +1169,7 @@ pub(crate) extern "C" fn ets_give_away_3(c_p: *mut ProcessHeader, reg: *mut u64,
         c_p,
         reg,
         i,
-        || crate::bif_table::trap_export(crate::bif_table::bif_index("ets", "give_away", 3)),
+        || crate::bif_table::trap_export(crate::bif_table::BIF_ETS_GIVE_AWAY_3),
         result,
     )
 }
