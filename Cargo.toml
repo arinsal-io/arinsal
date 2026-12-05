@@ -36,7 +36,6 @@ members = [
     "crates/args",
     "crates/erts_etc",
     "crates/erts_process",
-    "tools/gap_report",
 ]
 
 [workspace.package]
