@@ -73,6 +73,19 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings -A clippy::multiple_unsafe_ops_per_block
       - run: python3 tools/unsafe_census/census.py --check
 
+  macos:
+    name: macOS check
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Erlang (headers for build scripts)
+        run: brew install erlang
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: cargo clippy --keep-going --workspace --all-targets -- -D warnings -A clippy::multiple_unsafe_ops_per_block
+
   crates:
     name: Non-VM crate tests
     runs-on: ubuntu-24.04-arm
