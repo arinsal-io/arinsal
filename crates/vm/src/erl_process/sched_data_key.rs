@@ -38,7 +38,15 @@ impl Drop for SchedDataKey {
 /// `None` on a thread that is not a scheduler of a `T` runtime (erts: NULL).
 #[inline]
 pub fn erts_get_scheduler_data<R>(f: impl for<'a> FnOnce(&'a ErtsSchedulerData) -> R) -> Option<R> {
-    raw::with::<R>(f)
+    raw::with(|esdp| esdp.map(f))
+}
+
+/// Bind the optional scheduler data returned by `erts_get_scheduler_data()` to a call.
+#[inline]
+pub(super) fn with_scheduler_data<R>(
+    f: impl for<'a> FnOnce(Option<&'a ErtsSchedulerData>) -> R,
+) -> R {
+    raw::with(f)
 }
 
 impl Default for ProcSchedData {

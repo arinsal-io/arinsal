@@ -149,8 +149,14 @@ impl Vm {
 
     fn for_node(otp_root: PathBuf) -> Self {
         // erts_code_ix_init runs before the first module is loaded.
-        crate::code_ix::global();
-        crate::natives::sys::initialize_statistics_origins();
+        crate::code_ix::erts_code_ix_init();
+        arinsal_erts_process::erl_time_sup::initialize_time_origin();
+        // Port of erts/emulator/beam/external.c (erts_late_init_external), OTP-29.1.1.
+        arinsal_external::erts_late_init_external(
+            arinsal_erts_process::erl_time_sup::time_offset_nanos_value()
+                .expect("the system time offset is available") as i64,
+            arinsal_erts_process::erl_time_sup::monotonic_time_raw_nanos() as u32,
+        );
         crate::erl_init::erts_set_root_dir(otp_root);
         Self {}
     }
@@ -370,7 +376,7 @@ mod purge_free_tests {
         crate::fixture_code::load(&mut vm, &beam).unwrap();
         let native = delete(&mut vm);
         purge(&mut vm);
-        let staging = crate::code_ix::global().start_staging(0);
+        let staging = crate::code_ix::erts_start_staging_code_ix(0);
         drop(native);
         staging.abort();
     }

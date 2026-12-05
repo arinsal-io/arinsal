@@ -425,8 +425,8 @@ fn notify_proc(
 }
 
 /// Port of erl_bif_ddll.c:123 (kill_ports_driver_unloaded).
-fn kill_ports(runtime: &crate::process::Runtime, handle: &Arc<DeHandle>) {
-    runtime.ports.for_each(|port| {
+fn kill_ports(handle: &Arc<DeHandle>) {
+    crate::port::erts_port().for_each(|port| {
         if port
             .driver()
             .handle()
@@ -517,7 +517,7 @@ pub(crate) fn try_load(
         handle.reference();
         list.state_mut(&handle).status = Status::ForceReload;
         drop(list);
-        kill_ports(runtime, &handle);
+        kill_ports(&handle);
         list = driver_list_write();
         dereference_driver(scheduler, &handle);
     }
@@ -719,7 +719,7 @@ pub(crate) fn try_unload(process: &mut Process, args: [Term; 2]) -> Result<Term,
         handle.reference();
         list.state_mut(&handle).status = Status::ForceUnload;
         drop(list);
-        kill_ports(runtime, &handle);
+        kill_ports(&handle);
         list = driver_list_write();
         dereference_driver(scheduler, &handle);
     }
@@ -1041,11 +1041,7 @@ pub(crate) fn format_error(process: &mut Process, code: Term) -> Result<Term, Vm
 }
 
 /// Port of erl_bif_ddll.c:958 (erts_ddll_proc_dead).
-pub(crate) fn proc_dead(
-    runtime: &crate::process::Runtime,
-    scheduler: &Scheduler,
-    c_p: &crate::erl_process::Process,
-) {
+pub(crate) fn proc_dead(scheduler: &Scheduler, c_p: &crate::erl_process::Process) {
     let pid = c_p.pid().into();
     c_p.erts_proc_unlock_main();
     let mut list = driver_list_write();
@@ -1084,7 +1080,7 @@ pub(crate) fn proc_dead(
                     handle.reference();
                     state.status = Status::ForceUnload;
                     drop(list);
-                    kill_ports(runtime, handle);
+                    kill_ports(handle);
                     list = driver_list_write();
                     cursor = list.next(&driver);
                     dereference_driver(scheduler, handle);

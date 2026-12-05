@@ -4,11 +4,10 @@
 //! erl_message.h (ErtsSignalInQueueBufferArray), and erl_proc_sig_queue.c/.h, OTP-29.1.1.
 
 use super::{BUFFER_ENQUEUES_TO_KEEP, BUFFER_FLUSH_ROUNDS, SIGNAL_BUFFER_COUNT, SignalBuffer};
-use crate::ptab_slot::Progress;
 use crate::run_queue::raw::RqMutex;
 use crate::sig_queue::{SignalHost, SignalQueue};
+use crate::thr_progress::erts_thr_progress_unmanaged_delay;
 use crate::thr_progress::raw::{ErtsThrPrgrLaterOp, LaterOpArgs};
-use crate::thr_progress::{self, DelayHandle};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use std::cell::UnsafeCell;
 use std::mem::{MaybeUninit, align_of, size_of};
@@ -157,14 +156,10 @@ impl<T: SignalHost + Send + 'static> BufferArraySlot<T> {
 
     // Port of erts/emulator/beam/erl_proc_sig_queue.h (erts_proc_sig_queue_get_buffers,
     // erts_proc_sig_queue_unget_buffers), OTP-29.1.1.
-    pub(super) fn with_reader<R>(
-        &self,
-        progress: &Progress,
-        f: impl FnOnce(&SignalBuffers<T>) -> R,
-    ) -> Option<R> {
-        let delay = thr_progress::unmanaged_delay(&progress.0);
+    pub(super) fn with_reader<R>(&self, f: impl FnOnce(&SignalBuffers<T>) -> R) -> Option<R> {
+        let delay = erts_thr_progress_unmanaged_delay();
         let pointer = self.0.load(Ordering::Acquire);
-        let counted = !matches!(delay, DelayHandle::Managed);
+        let counted = !delay.is_managed();
         // SAFETY: a managed reader passes no progress point here, and an unmanaged reader
         // holds the delay until it has taken a count from the installed array.
         let buffers = unsafe { pointer.as_ref() };
@@ -172,7 +167,7 @@ impl<T: SignalHost + Send + 'static> BufferArraySlot<T> {
             buffers.tail.dirty_refc.fetch_add(1, Ordering::Relaxed);
             DirtyBufferReader(pointer)
         });
-        thr_progress::unmanaged_continue(&progress.0, delay);
+        delay.continue_();
         let result = buffers.map(f);
         drop(reader);
         result

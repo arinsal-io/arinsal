@@ -1,74 +1,13 @@
+//! Runtime initialization and process operations ported from erl_init.c and erl_process.c.
+
 use super::*;
 
 /// Shared interpreter and scheduler handles for a set of local processes.
 pub(crate) struct Runtime {
-    pub(crate) statistics: crate::natives::sys::StatisticsState,
-    pub(crate) cpu_topology: crate::natives::erl_cpu_topology::CpuTopologyState,
-    /// The node's code indexes and their code tables.
-    pub(crate) code: Arc<crate::code_ix::CodeIndexes>,
-    /// The system process `erts_literal_area_collector`.
-    pub(crate) literal_collector: OnceLock<crate::ProcRef>,
-    /// The system process `erts_code_purger`.
-    pub(crate) code_purger: OnceLock<crate::ProcRef>,
-    /// `purger_lop_data` of beam_bif_load.c, shared by prepare and abort.
-    pub(crate) purger_later_op: crate::ErtsThrPrgrLaterOp,
-    /// `later_literal_area_switch` (`beam_bif_load.c`), the `rla_resume` thread-progress op.
-    pub(crate) literal_area_switch_later_op: crate::ErtsThrPrgrLaterOp,
     // Set once when the scheduler starts; read without a lock like erts' scheduler data.
     /// Held for the VM lifetime (erts reads its scheduler data through globals / `esdp`, with no
     /// per-process runtime refcount).
     pub(super) scheduler: OnceLock<Arc<Scheduler>>,
-    /// `process_reg` (`regtab_rwmtx`). Names are atom indexes, not strings.
-    pub(crate) reg: crate::register::RegisterTable,
-    pub(crate) next_trace_weak_id: AtomicU64,
-    /// `erts_trace_session_0`, the legacy trace session and head of the session list.
-    pub(crate) erts_trace_session_0: crate::trace::ErtsTraceSession,
-    /// Intrusive `ErtsTraceSession.next/prev` list and `erts_trace_session_list_lock`.
-    pub(crate) trace_session_list: crate::trace::raw::TraceSessionList,
-    /// `erts_new_procs_trace_cnt` and `erts_new_ports_trace_cnt`: the number of sessions that
-    /// have a tracer for new processes / new ports. `erl_create_process` and port creation
-    /// walk the session list only when the count is not zero.
-    pub(crate) erts_new_procs_trace_cnt: AtomicU64,
-    pub(crate) erts_new_ports_trace_cnt: AtomicU64,
-    /// Intrusive cleaner wait/do chains and their session references.
-    pub(crate) trace_cleaner_lists: crate::trace::raw::TraceCleanerLists,
-    pub(crate) ports: crate::port::PortTable,
-    /// `erts_port_synchronous_ops` and `erts_port_schedule_all_ops` from erl_init.c.
-    pub(crate) port_synchronous_ops: bool,
-    pub(crate) port_schedule_all_ops: bool,
-    /// `forker_port` of sys_drivers.c: the port of the `spawn_forker` driver, through which
-    /// every OS port child is forked by `erl_child_setup`.
-    pub(crate) forker_port: OnceLock<arinsal_term::Term>,
-    pub(crate) system_monitor: Mutex<Option<crate::natives::erts_debug::SystemMonitorState>>,
-    /// `system_monitor` state of dynamic trace sessions, keyed by session id.
-    pub(crate) session_monitors: Mutex<Vec<(u64, crate::natives::erts_debug::SystemMonitorState)>>,
-    pub(crate) system_monitor_flags: AtomicU8,
-    /// Port identifier table's free id ring, like `erts_port.ptab`.
-    pub(crate) port_ids: PtabIdRing,
-    /// `erl_db.c` table operations use the table and name-bucket locks directly.
-    pub(crate) ets: crate::db::Db,
-    // g_proc_sched: suspend counts and the status other processes can observe.
-    /// Asynchronous suspends of a running process that it has not yet acted on.
-    // Port of erts/emulator/beam/erl_process.c:9013 (`erts_internal_suspend_process_2` pending suspend), OTP-29.1.1.
-    /// Replies owed to suspenders once their suspend is active (erts sync-suspend signal).
-    /// The node's `finish_bp` of erl_bif_trace.c, under code modification permission.
-    pub(crate) finish_bp: Mutex<Option<crate::natives::erl_bif_trace::FinishBp>>,
-    pub(crate) finish_bp_barrier: crate::code_ix::ErtsCodeBarrier,
-    /// The node's `trace_info_state` of erl_bif_trace.c.
-    pub(crate) trace_info_state: Mutex<Option<crate::natives::erl_bif_trace::TraceInfoState>>,
-    pub(crate) trace_info_barrier: crate::code_ix::ErtsCodeBarrier,
-    /// This node's breakpoint tables and active breakpoint index.
-    pub(crate) breakpoints: Arc<crate::trace_bp::BpNode>,
-    /// `erlang:system_flag/2` settings of this runtime.
-    pub(crate) system_flags: Mutex<crate::natives::sys::SystemFlags>,
-    /// Spawn GC defaults, read without a lock (erts' `H_MIN_SIZE` and friends).
-    pub(crate) gc_defaults: crate::natives::sys::GcDefaults,
-    /// The persistent term store of the node, looked up once.
-    pub(crate) persistent_terms: &'static arinsal_pterm::Store,
-    /// `thr_prog_op` of erl_bif_persistent.c: the later-op node of a table update.
-    pub(crate) persistent_term_later_op: crate::ErtsThrPrgrLaterOp,
-    /// Persistent-term update permission and its wait queue.
-    pub(crate) persistent_term_permission: crate::natives::erl_bif_persistent::UpdatePermission,
 }
 
 /// Suspend-monitor pause of one process's receive timeout (erts `ErtsPausedProcTimer`): the

@@ -3,7 +3,6 @@
 
 use crate::ErtsSchedulerData;
 use arinsal_erts_process::sched_data_key;
-use std::any::TypeId;
 use std::cell::{Cell, UnsafeCell};
 use std::mem::MaybeUninit;
 use std::sync::OnceLock;
@@ -126,12 +125,7 @@ pub(super) fn set(esdp: &ErtsSchedulerData) -> Previous {
     debug_assert_eq!(std::mem::offset_of!(ErtsSchedulerData, common), 0);
     // SAFETY: common is the first field of the repr(C) scheduler data, which stays
     // at this address until its thread drops the binding.
-    unsafe {
-        sched_data_key::set(
-            std::ptr::from_ref(esdp).cast(),
-            TypeId::of::<crate::Process>(),
-        )
-    }
+    unsafe { sched_data_key::set(std::ptr::from_ref(esdp).cast()) }
 }
 
 pub(super) fn restore(previous: &Previous) {
@@ -140,13 +134,13 @@ pub(super) fn restore(previous: &Previous) {
 }
 
 #[inline]
-pub(super) fn with<R>(f: impl for<'a> FnOnce(&'a ErtsSchedulerData) -> R) -> Option<R> {
-    let data = sched_data_key::typed_data(TypeId::of::<crate::Process>());
-    // SAFETY: `SchedDataKey::set` stored the address of an `ErtsSchedulerData` (the type
-    // id matches) that its scheduler thread keeps in place, reached only by shared reference,
+pub(super) fn with<R>(f: impl for<'a> FnOnce(Option<&'a ErtsSchedulerData>) -> R) -> R {
+    let data = sched_data_key::data();
+    // SAFETY: only `SchedDataKey::set` binds the slot, with the address of an
+    // `ErtsSchedulerData` that its scheduler thread keeps in place, reached only by shared reference,
     // until the guard's drop clears this slot; the slot is thread-local, so the data belongs
     // to the calling thread. The reference cannot outlive `f`.
-    unsafe { data.cast::<ErtsSchedulerData>().as_ref() }.map(f)
+    f(unsafe { data.cast::<ErtsSchedulerData>().as_ref() })
 }
 
 /// `p->scheduler_data`: the address of the scheduler data of the normal scheduler running
@@ -206,7 +200,7 @@ pub(super) fn with_addr<R>(
 pub(super) fn proc_sched_data(field: &ProcSchedData) -> SchedDataAddr {
     let data = field.addr();
     if data.0.is_null() {
-        SchedDataAddr(sched_data_key::typed_data(TypeId::of::<crate::Process>()).cast())
+        SchedDataAddr(sched_data_key::data().cast())
     } else {
         data
     }

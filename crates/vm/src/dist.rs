@@ -143,10 +143,9 @@ fn create_channel(process: &mut Process, args: &[Term]) -> Result<Term, VmError>
         .expect("a distribution controller has a pid");
     let badarg_res = Ok(Term::atom(arinsal_term::atoms::BADARG));
     // `net_kernel` must be the true net_kernel (ERTS_PROC_GET_DIST_ENTRY == this entry).
-    let runtime = process.runtime;
     let Some(net_kernel) = global_atoms()
         .get("net_kernel")
-        .and_then(|name| crate::natives::register::whereis_process(process, name))
+        .and_then(|name| crate::register::erts_whereis_process(name, crate::ProcRef::clone))
     else {
         return badarg_res;
     };
@@ -249,8 +248,7 @@ fn create_channel(process: &mut Process, args: &[Term]) -> Result<Term, VmError>
                 return badarg_res;
             }
             // Port DistCtrlr: a live inet port with ERL_DRV_FLAG_SOFT_BUSY.
-            let owns_tcp_port = runtime
-                .ports
+            let owns_tcp_port = crate::port::erts_port()
                 .lookup_raw(port_id, |handle| handle.tcp_driver_data().is_some())
                 .unwrap_or(false);
             if !owns_tcp_port || entry.dist.is_some() {
@@ -260,7 +258,7 @@ fn create_channel(process: &mut Process, args: &[Term]) -> Result<Term, VmError>
                 return suspend_nodeup(process, &mut entry, args);
             }
             // erts_prtsd_set(pp, ERTS_PRTSD_DIST_ENTRY, dep)
-            runtime.ports.lookup_raw(port_id, |port| {
+            crate::port::erts_port().lookup_raw(port_id, |port| {
                 port.set_dist_entry(Some(dep.clone()));
             });
             let conn_id = entry.connection_id;
@@ -277,7 +275,7 @@ fn create_channel(process: &mut Process, args: &[Term]) -> Result<Term, VmError>
                 &net_kernel,
                 busy_limit,
             )? {
-                runtime.ports.lookup_raw(port_id, |port| {
+                crate::port::erts_port().lookup_raw(port_id, |port| {
                     port.set_dist_entry(None);
                 });
                 return badarg_res;
@@ -343,7 +341,6 @@ fn setup_connection_epiloge_rwunlock(
     net_kernel: &crate::ProcRef,
     busy_limit: u64,
 ) -> Result<bool, VmError> {
-    let runtime = crate::proc_create::raw::process_runtime(c_p);
     // Notify net_kernel about the new dist controller...
     notify_dist_ctrlr(c_p, net_kernel, ctrlr, node, setup_pid)?;
     entry.creation = creation;
@@ -386,7 +383,7 @@ fn setup_connection_epiloge_rwunlock(
     drop(entry);
     // `erts_schedule_dist_command(NULL, dep)` for a port with queued data.
     if let Some(port_id) = port_id {
-        flush_port_output(runtime, port_id);
+        flush_port_output(port_id);
     }
     if let Some(handler) = notify_proc {
         // Port of erts/emulator/beam/dist.c:3191 (notify_dist_data), OTP-29.1.1.
@@ -401,7 +398,7 @@ fn setup_connection_epiloge_rwunlock(
     node_tables::inc_no_nodes();
     let nodeup_events =
         node_tables::NodeTables::nodes_monitor_events("nodeup", &sysname, conn_id, visible, None);
-    send_nodes_monitor_events(runtime.scheduler()?, nodeup_events)?;
+    send_nodes_monitor_events(nodeup_events)?;
     Ok(true)
 }
 
@@ -563,7 +560,7 @@ pub(crate) fn get_data(process: &mut Process, handle: Term) -> Result<Term, VmEr
     };
     let runtime = process.runtime;
     if let DistHeaderFinalize::SpawnNotSupported(ctl) = finalize {
-        transcode_spawn_notsup(runtime, conn_handle, &ctl);
+        transcode_spawn_notsup(conn_handle, &ctl);
     }
     let resumed = resume_dist_senders(runtime, resume);
     reds -= resumed as i64 * ERTS_PORT_REDS_DIST_CMD_RESUMED;
@@ -888,7 +885,7 @@ fn net_message_dispatch(
             }
             if let Some(to) = ctl_internal_pid(parts[2]) {
                 let (node, _) = crate::erts_sig_group_leader(parts[1], Term::NIL, Term::NIL);
-                sched.proc_queue_signal(Term::NIL, to, node);
+                let _ = crate::proc_queue_signal(None, Term::NIL, to, node);
             }
         }
         // DOP_UNLINK_ID {35, Id, From, To}, DOP_UNLINK_ID_ACK {36, Id, From, To}
@@ -923,7 +920,7 @@ fn net_message_dispatch(
                     return Err(badarg());
                 }
                 dep_pid(watcher).ok_or_else(badarg)?;
-                emon::incoming_demonitor(runtime, handle, watcher, watched, reference)?;
+                emon::incoming_demonitor(handle, watcher, watched, reference)?;
             }
         }
         // DOP_REG_SEND {6, From, '', ToName}, DOP_REG_SEND_TT {16, From, '', ToName, Token}
@@ -936,10 +933,12 @@ fn net_message_dispatch(
                 return Err(badarg());
             }
             let name = to.as_atom().ok_or_else(badarg)?;
-            if let Some(rp) = runtime.reg.whereis_proc(name) {
+            crate::register::erts_whereis_process(name, |rp| {
                 let token = dist_token((op == 16).then(|| parts[4]))?;
                 crate::process::erts_queue_dist_message(sched, rp, edep, token, from);
-            }
+                Ok::<_, VmError>(())
+            })
+            .transpose()?;
         }
         // DOP_SEND {2, '', To}, DOP_SEND_SENDER {22, From, To}, DOP_SEND_TT {12, '', To, Token},
         // DOP_SEND_SENDER_TT {23, From, To, Token}
@@ -954,8 +953,12 @@ fn net_message_dispatch(
                 return Err(badarg());
             }
             // `erts_proc_lookup(to)`: an external pid names no local process.
-            if let Some(rp) = ctl_internal_pid(to) {
-                crate::process::erts_queue_dist_message(sched, rp, edep, token, parts[1]);
+            if let Some(pid) = ctl_internal_pid(to) {
+                sched.with_proc_lookup_raw(pid, |rp| {
+                    if rp.proc_state().load(Ordering::Acquire) & crate::psflg::EXITING == 0 {
+                        crate::process::erts_queue_dist_message(sched, rp, edep, token, parts[1]);
+                    }
+                });
             }
         }
         // DOP_ALIAS_SEND {33, From, Alias}, DOP_ALIAS_SEND_TT {34, From, Alias, Token}
@@ -968,7 +971,7 @@ fn net_message_dispatch(
             if !ctl_is_ref(to) {
                 return Err(badarg());
             }
-            erts_proc_sig_send_dist_altact_msg(sched, parts[1], to, edep, token, false)?;
+            erts_proc_sig_send_dist_altact_msg(parts[1], to, edep, token, false)?;
         }
         // DOP_ALTACT_SIG_SEND {37, Flags, SenderPid, To} | {37, Flags, SenderPid, To, Token}
         37 => {
@@ -994,7 +997,7 @@ fn net_message_dispatch(
                 }
             } else if flags & FLG_NAME != 0 {
                 let name = to.as_atom().ok_or_else(badarg)?;
-                match runtime.reg.whereis_proc(name) {
+                match crate::register::whereis_proc(None, name) {
                     Some(pid) => to = Term::from(pid),
                     // No such process registered; drop message.
                     None => return Ok(()),
@@ -1006,9 +1009,9 @@ fn net_message_dispatch(
             if flags & FLG_EXIT != 0 {
                 // erts_proc_sig_send_dist_exit(dep, from, to, edep, ede_hfrag, THE_NON_VALUE,
                 // token, prio).
-                erts_proc_sig_send_dist_exit(sched, from, to, edep, token, prio);
+                erts_proc_sig_send_dist_exit(from, to, edep, token, prio);
             } else {
-                erts_proc_sig_send_dist_altact_msg(sched, from, to, edep, token, prio)?;
+                erts_proc_sig_send_dist_altact_msg(from, to, edep, token, prio)?;
             }
         }
         // DOP_MONITOR_P_EXIT {21, Watched, Watcher, Ref, Reason},
@@ -1063,7 +1066,7 @@ fn net_message_dispatch(
                 false,
             );
             // A dead watcher drops it ("Process not alive").
-            sched.proc_queue_signal(watched, watcher, signal);
+            let _ = crate::proc_queue_signal(None, watched, watcher, signal);
         }
         // DOP_EXIT {3, From, To, Reason}, DOP_EXIT_TT {13, From, To, Token, Reason},
         // DOP_PAYLOAD_EXIT {24, From, To}, DOP_PAYLOAD_EXIT_TT {25, From, To, Token}:
@@ -1085,7 +1088,6 @@ fn net_message_dispatch(
             let sysname = dep.sysname;
             let (reason, dist_ext) = dist_exit_reason(op < 24, parts, edep);
             elink::send_dist_exit(
-                sched,
                 sysname,
                 parts[1],
                 to.into(),
@@ -1124,7 +1126,6 @@ fn net_message_dispatch(
             let sysname = dep.sysname;
             let (reason, dist_ext) = dist_exit_reason(op < 24, parts, edep);
             elink::send_dist_exit(
-                sched,
                 sysname,
                 from,
                 to.into(),
@@ -1183,7 +1184,6 @@ fn dist_exit_reason<'dep>(
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_altact_msg),
 // OTP-29.1.1.
 fn erts_proc_sig_send_dist_altact_msg(
-    sched: &crate::Scheduler,
     from: Term,
     to: Term,
     edep: DistInput<'_>,
@@ -1236,7 +1236,7 @@ fn erts_proc_sig_send_dist_altact_msg(
             crate::natives::external_dist::erts_make_dist_ext_copy(&mut edep),
         ),
     };
-    let _ = sched.signal_ordered_node(from, pid, signal);
+    let _ = crate::proc_queue_signal(None, from, pid, signal);
     Ok(())
 }
 
@@ -1245,7 +1245,6 @@ fn erts_proc_sig_send_dist_altact_msg(
 /// target that names no local process drops it.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_exit), OTP-29.1.1.
 fn erts_proc_sig_send_dist_exit(
-    sched: &crate::Scheduler,
     from: Term,
     to: Term,
     edep: DistInput<'_>,
@@ -1261,7 +1260,6 @@ fn erts_proc_sig_send_dist_exit(
         return;
     };
     elink::send_dist_exit(
-        sched,
         edep.dist_entry().sysname,
         from,
         to,
@@ -1576,11 +1574,7 @@ fn notify_auto_connect(
     entry_ref: u64,
 ) -> Result<bool, VmError> {
     let runtime = process.runtime;
-    let Some(net_kernel) = global_atoms().get("net_kernel").and_then(|name| {
-        Pid::from_term(crate::natives::register::erts_whereis_name_to_id(
-            process, name,
-        ))
-    }) else {
+    let Some(net_kernel) = crate::register::whereis_proc_str("net_kernel") else {
         let node = global_atoms().text(dep.sysname).ok_or_else(badarg)?;
         abort_pending_connection_locally(runtime, node, conn_id, entry_ref)?;
         return Ok(false);
@@ -1866,7 +1860,7 @@ pub(crate) fn erts_do_net_exits_ctrl(
                 .is_some()
         };
         if current && dep.dist_cmd.is_scheduled() {
-            runtime.ports.lookup_raw(port_id, |port| {
+            crate::port::erts_port().lookup_raw(port_id, |port| {
                 port.abort_task(&dep.dist_cmd);
             });
         }
@@ -1982,9 +1976,7 @@ fn con_monitor_link_seq_cleanup(
                     .dist
                     .as_mut()
                     .expect("detached mld")
-                    .links_foreach_delete_yielding(cursor, reds, |link| {
-                        elink::link_connection_down(runtime, link)
-                    }),
+                    .links_foreach_delete_yielding(cursor, reds, elink::link_connection_down),
                 Monitors(MonLnkListYieldState::default()),
             ),
             Monitors(cursor) => (
@@ -1992,9 +1984,7 @@ fn con_monitor_link_seq_cleanup(
                     .dist
                     .as_mut()
                     .expect("detached mld")
-                    .monitors_foreach_delete_yielding(cursor, reds, |monitor| {
-                        emon::monitor_connection_down(scheduler, monitor)
-                    }),
+                    .monitors_foreach_delete_yielding(cursor, reds, emon::monitor_connection_down),
                 OnameMonitors(None),
             ),
             OnameMonitors(cursor) => (
@@ -2002,9 +1992,11 @@ fn con_monitor_link_seq_cleanup(
                     .dist
                     .as_mut()
                     .expect("detached mld")
-                    .name_monitors_foreach_delete_yielding(cursor, reds, |monitor| {
-                        emon::monitor_connection_down(scheduler, monitor)
-                    }),
+                    .name_monitors_foreach_delete_yielding(
+                        cursor,
+                        reds,
+                        emon::monitor_connection_down,
+                    ),
                 PendSpawnExitMonitors(None),
             ),
             PendSpawnExitMonitors(cursor) => {
@@ -2043,7 +2035,7 @@ fn con_monitor_link_seq_cleanup(
                         visible,
                         Some(reason),
                     );
-                    let _ = send_nodes_monitor_events(scheduler, events);
+                    let _ = send_nodes_monitor_events(events);
                     let waiter = {
                         let mut entry = dep.lock();
                         entry.pending_nodedown = false;
@@ -2092,7 +2084,7 @@ pub(crate) fn kill_connection(
         .map(|state| (state.port_id, state.owner));
     drop(entry);
     match cid {
-        Some((Some(port_id), _)) => flush_port_output(runtime, port_id),
+        Some((Some(port_id), _)) => flush_port_output(port_id),
         Some((None, pid)) => schedule_kill_dist_ctrl_proc(runtime, pid)?,
         None => {}
     }
@@ -2102,7 +2094,7 @@ pub(crate) fn kill_connection(
 /// `kill_dist_ctrl_proc`: a `kill` exit signal from the init process (`erts_init_process_id`)
 /// to the process controller `pid`; its exit then runs `erts_do_net_exits` for the connection.
 // Port of erts/emulator/beam/dist.c:897-903 (kill_dist_ctrl_proc), OTP-29.1.1.
-fn kill_dist_ctrl_proc(scheduler: &crate::Scheduler, pid: Pid) {
+fn kill_dist_ctrl_proc(pid: Pid) {
     let init = crate::erl_init::erts_init_process_id();
     // erts_proc_sig_send_exit(NULL, erts_init_process_id, pid, am_kill, NIL, 0, 0).
     let node = Message::gen_exit_signal(
@@ -2119,7 +2111,7 @@ fn kill_dist_ctrl_proc(scheduler: &crate::Scheduler, pid: Pid) {
         None,
         false,
     );
-    scheduler.proc_queue_signal(init, pid, node);
+    let _ = crate::proc_queue_signal(None, init, pid, node);
 }
 
 /// `schedule_kill_dist_ctrl_proc`: [`kill_dist_ctrl_proc`] as misc aux work of the calling
@@ -2134,14 +2126,13 @@ fn schedule_kill_dist_ctrl_proc(
         _ => None,
     }
     .map_or(0, |ix| ix + 1);
-    let scheduler = Arc::clone(runtime.scheduler()?);
-    let target = Arc::clone(&scheduler);
-    scheduler.erts_schedule_misc_aux_work(sched_ix, move || kill_dist_ctrl_proc(&target, pid));
+    runtime
+        .scheduler()?
+        .erts_schedule_misc_aux_work(sched_ix, move || kill_dist_ctrl_proc(pid));
     Ok(())
 }
 
 pub(crate) fn send_nodes_monitor_events(
-    scheduler: &crate::Scheduler,
     events: Vec<node_tables::NodesMonitorEvent>,
 ) -> Result<(), VmError> {
     for event in events {
@@ -2167,7 +2158,12 @@ pub(crate) fn send_nodes_monitor_events(
             key: event.key,
             message,
         };
-        scheduler.proc_queue_signal(Term::atom(arinsal_term::atoms::SYSTEM), event.pid, node);
+        let _ = crate::proc_queue_signal(
+            None,
+            Term::atom(arinsal_term::atoms::SYSTEM),
+            event.pid,
+            node,
+        );
     }
     Ok(())
 }
@@ -2215,7 +2211,6 @@ fn dist_spawn_reply(
     if remote_child.is_none() && result.as_atom().is_none() {
         return Err(badarg());
     }
-    let scheduler = runtime.scheduler()?;
     let mld = if flags & DIST_SPAWN_FLAG_LINK != 0 {
         let entry = dep.lock();
         if entry
@@ -2242,7 +2237,6 @@ fn dist_spawn_reply(
     };
 
     match erts_proc_sig_send_dist_spawn_reply(
-        scheduler,
         Term::atom(dep.sysname),
         parent,
         reference,
@@ -2255,7 +2249,7 @@ fn dist_spawn_reply(
                 let dist = mld
                     .as_ref()
                     .expect("a spawn link has a distribution connection");
-                elink::queue_link_exit_noconnection(runtime, &dist_half, dist);
+                elink::queue_link_exit_noconnection(&dist_half, dist);
             }
         }
         Err(signal) => {
@@ -2285,7 +2279,6 @@ fn dist_spawn_reply(
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_spawn_reply),
 // OTP-29.1.1.
 fn erts_proc_sig_send_dist_spawn_reply(
-    scheduler: &crate::Scheduler,
     from: Term,
     parent: Pid,
     reference: Term,
@@ -2301,9 +2294,7 @@ fn erts_proc_sig_send_dist_spawn_reply(
     } else {
         result
     };
-    scheduler
-        .signal_ordered_node(ordered_from, parent, node)
-        .map_err(crate::SignalSendError::into_node)
+    crate::proc_queue_signal(None, ordered_from, parent, node).map_err(|error| error.into_parts().1)
 }
 
 /// Send the exit for an abandoned spawn-link over the pending monitor's connection.
@@ -2359,7 +2350,7 @@ pub(crate) fn spawn_reply_abandoned(
 // Port of erts/emulator/beam/external.c (transcode_dist_obuf: transcode_decode_ctl_msg,
 // erts_proc_sig_send_dist_spawn_reply(dep->sysname, ref, pid, NULL, am_notsup, token)),
 // OTP-29.1.1.
-fn transcode_spawn_notsup(runtime: &crate::process::Runtime, handle: u64, ctl: &[u8]) {
+fn transcode_spawn_notsup(handle: u64, ctl: &[u8]) {
     use crate::natives::external_dist::{
         ERTS_DIST_EXT_DFLAG_HDR, ErtsDistExternal, ErtsDistExternalData, erts_decode_dist_ext,
         erts_decode_dist_ext_size,
@@ -2389,11 +2380,10 @@ fn transcode_spawn_notsup(runtime: &crate::process::Runtime, handle: u64, ctl: &
     let Some(tuple) = ctl_msg.and_then(|ctl| arinsal_term::raw::Tuple::try_from(ctl).ok()) else {
         return;
     };
-    let (Some(reference), Some(parent), Ok(notsup), Ok(scheduler)) = (
+    let (Some(reference), Some(parent), Ok(notsup)) = (
         tuple.get(1),
         tuple.get(2).and_then(ctl_internal_pid),
         atom_term("notsup"),
-        runtime.scheduler(),
     ) else {
         return;
     };
@@ -2401,7 +2391,6 @@ fn transcode_spawn_notsup(runtime: &crate::process::Runtime, handle: u64, ctl: &
         return;
     };
     let _ = erts_proc_sig_send_dist_spawn_reply(
-        scheduler,
         Term::atom(dep.sysname),
         parent,
         reference,
@@ -2595,7 +2584,6 @@ fn dist_pend_spawn_exit_delete(
 /// OTP-29.1.1, on the `pend_spawn_monitors` of the exit context.
 pub(crate) fn handle_dist_spawn_reply_exiting(
     process: &mut Process,
-    esdp: &crate::process::ErtsSchedulerData,
     signal: MessageNode,
     exit: &mut crate::proc_create::ExitCont,
 ) -> i32 {
@@ -2639,7 +2627,6 @@ pub(crate) fn handle_dist_spawn_reply_exiting(
             Process::erts_proc_exit_handle_link(
                 std::ptr::from_mut(process),
                 runtime,
-                esdp,
                 link,
                 reason,
                 &mut exit.dist_links,
@@ -3151,11 +3138,9 @@ pub(crate) fn monitor_remote(
         }
         DsigPrepare::WouldSuspend => unreachable!("monitor allows suspension"),
     };
-    let runtime = process.runtime;
     // origin `other.item`: the external pid, or the node of a monitor by name.
     let remote = named.map_or(target, |(_, node)| Term::atom(node));
     let origin = emon::create_origin_or_down(
-        runtime,
         process.heap.alloc_ix(),
         crate::natives::bif::prio_ml(
             crate::proc_create::monitor_reference(reference, alias_mode, false),
@@ -3164,7 +3149,7 @@ pub(crate) fn monitor_remote(
         caller,
         info,
         crate::proc_create::DistTarget::new(remote, dist),
-    )?;
+    );
     process.monitors.insert(origin);
     // bif.c monitor `done:` (add_oflags & ERTS_ML_FLG_PRIO_ML).
     if priority {
@@ -3477,11 +3462,7 @@ fn dsig_send(
         let probe = process
             .signal_probe()
             .expect("erts_dsig_send runs in ctx->c_p");
-        let scheduler = process
-            .runtime
-            .scheduler()
-            .expect("a running sender has a scheduler");
-        let plp = scheduler.erts_proclist_create(probe.erts_proc_inc_refc());
+        let plp = crate::erts_proclist_create(&probe.erts_proc_inc_refc());
         // erts_suspend only: the BIF that gets ERTS_DSIG_SEND_YIELD gives up its slice
         // (ERTS_BIF_YIELD_RETURN), the exit continuation yields with BUMP_ALL_REDS.
         crate::suspend::suspend_self(process);
@@ -3507,7 +3488,7 @@ fn dsig_send(
     // monitor_busy_dist_port(ctx->c_p, cid), with fragments left (ERTS_DSIG_SEND_CONTINUE) or
     // after suspending (ERTS_DSIG_SEND_YIELD), unless the entry was no longer busy.
     if !resume && (suspended || !ctx.fragments.is_empty()) {
-        crate::natives::erts_debug::monitor_busy_dist_port(process, sender, cid);
+        crate::natives::erts_debug::monitor_busy_dist_port(sender, cid);
     }
     if !ctx.fragments.is_empty() {
         process.heap.abi.flags |= F_FRAGMENTED_SEND;
@@ -3574,7 +3555,7 @@ fn dsig_send_enqueue_locked(
 /// Run the [`DistCmdKick`] of a send.
 fn dist_cmd_kick(runtime: &crate::process::Runtime, kick: DistCmdKick) {
     match kick {
-        DistCmdKick::Port(port_id) => flush_port_output(runtime, port_id),
+        DistCmdKick::Port(port_id) => flush_port_output(port_id),
         DistCmdKick::Notify(pid) => notify_dist_data(runtime, pid),
         DistCmdKick::None => (),
     }
@@ -3689,8 +3670,8 @@ fn dsend_continue_phases(
 /// a `ERTS_PORT_TASK_DIST_CMD` task of the connection's port, at most one scheduled at a time
 /// (`dep->dist_cmd_scheduled`, handle in `dep->dist_cmd`). An exiting entry gets the task to
 /// terminate the port.
-fn flush_port_output(runtime: &crate::process::Runtime, port_id: Term) {
-    let Some(dep) = node_tables::port_dist_entry(runtime, port_id) else {
+fn flush_port_output(port_id: Term) {
+    let Some(dep) = node_tables::port_dist_entry(port_id) else {
         return;
     };
     let mut entry = dep.lock();
@@ -3703,7 +3684,7 @@ fn flush_port_output(runtime: &crate::process::Runtime, port_id: Term) {
     };
     // Port of erts/emulator/beam/dist.c (erts_schedule_dist_command), OTP-29.1.1.
     if !std::mem::replace(&mut state.flushing_output, true) {
-        runtime.ports.lookup_raw(port_id, |port| {
+        crate::port::erts_port().lookup_raw(port_id, |port| {
             port.schedule_dist_cmd(&dep.dist_cmd);
         });
     }
@@ -3822,7 +3803,7 @@ pub(crate) fn dist_cmd(
             erts_encode_ext_dist_header_finalize(ob, &mut state.outgoing_cache, flags, reds)
         };
         if let DistHeaderFinalize::SpawnNotSupported(ctl) = result {
-            transcode_spawn_notsup(runtime, conn_handle, &ctl);
+            transcode_spawn_notsup(conn_handle, &ctl);
         }
         *reds >= 0
     };
@@ -3935,7 +3916,7 @@ pub(crate) fn dist_cmd(
     let resumed = resume_dist_senders(runtime, resumed);
     reds -= resumed as i64 * ERTS_PORT_REDS_DIST_CMD_RESUMED;
     if again {
-        flush_port_output(runtime, port_id);
+        flush_port_output(port_id);
     }
     ret(reds)
 }
@@ -3970,8 +3951,8 @@ fn resume_dist_senders(runtime: &crate::process::Runtime, senders: crate::ErtsPr
 /// the dist command task writes the finalized queue and resumes the senders suspended on the
 /// entry once everything is written.
 // Port of erts/emulator/beam/dist.c (erts_dist_port_not_busy), OTP-29.1.1.
-pub(crate) fn erts_dist_port_not_busy(runtime: &crate::process::Runtime, port_id: Term) {
-    flush_port_output(runtime, port_id);
+pub(crate) fn erts_dist_port_not_busy(port_id: Term) {
+    flush_port_output(port_id);
 }
 
 /// The two atoms of a named process destination.

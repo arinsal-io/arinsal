@@ -24,7 +24,6 @@ pub mod api;
 mod asyncq;
 mod binary;
 pub mod check_io;
-pub mod erl_trace;
 mod exports;
 mod exports_lib;
 mod ext;
@@ -632,11 +631,13 @@ pub const SFLGS_INVALID_LOOKUP: u32 = SFLGS_DEAD | SFLG_EXITING | SFLG_CLOSING;
 pub struct Port {
     // --- common (ErtsPTabElementCommon) ---
     /// `prt->common.id`.
-    id: arinsal_term::Term,
+    id: AtomicU64,
     /// `prt->common.timer`.
     timer: AtomicU64,
     /// `prt->common.u.alive.started_interval`.
     pub(crate) started_interval: AtomicU64,
+    /// `prt->common.u.alive.reg`, protected by `prt->lock`.
+    pub(crate) reg: std::sync::atomic::AtomicPtr<crate::register::RegProc>,
     /// `prt->common.u.release`, used after the port has left the table.
     pub(crate) release: crate::port::PortRelease,
     /// `ERTS_P_LINKS`: an intrusive link tree, including the pending-unlink id on each node.
@@ -688,7 +689,7 @@ pub struct Port {
     /// `prt->reds`: reductions used by the running task (`erl_drv_consume_timeslice`).
     reds: AtomicI32,
     /// Rarely used state, allocated on first use: `prt->async_open_port`, `prt->linebuf`,
-    /// `common.u.alive.reg`, the driver-monitor tree and the dist entry, which erts keeps as
+    /// the driver-monitor tree and the dist entry, which erts keeps as
     /// null pointers until set.
     cold: PortLocked<Option<Box<PortCold>>>,
     /// `bpq->low` and `bpq->high`: erts allocates the busy queue with the port itself.
@@ -696,8 +697,6 @@ pub struct Port {
     msgq_high: AtomicUsize,
     /// The busy message queue is disabled (`prt->bpq` is NULL).
     bpq_off: std::sync::atomic::AtomicBool,
-    /// Set at exit delivery, before the name is erased.
-    pub(crate) reg_closing: std::sync::atomic::AtomicBool,
 }
 
 /// `ErtsPrtSD`, allocated only when a port-specific value is first set.
@@ -793,8 +792,6 @@ pub(crate) struct PortCold {
     /// `prt->async_open_port`: the `open_port` reference id and opener waiting for
     /// `erl_drv_init_ack`.
     pub(crate) async_open: Option<(u64, crate::Pid)>,
-    /// `port->common.u.alive.reg->name`, shared with the register table entry.
-    pub(crate) reg_word: Option<Arc<std::sync::atomic::AtomicU32>>,
 }
 
 impl Port {
@@ -854,14 +851,13 @@ pub(crate) fn port_of(handle: DrvPortPtr) -> Option<PortRef> {
 }
 
 impl Port {
-    /// A port of `driver` with id `id`, connected to `owner` and linked with it when
+    /// A port of `driver`, connected to `owner` and linked with it when
     /// `linked` (`open_port` and `driver_create_port`; `erts_open_driver` links nobody);
     /// [`Port::start`] runs the driver.
     // Port of erts/emulator/beam/io.c:352 (create_port, the allocation and field init),
     // OTP-29.1.1.
     pub(crate) fn new(
         driver: Arc<Driver>,
-        id: arinsal_term::Term,
         name: Box<str>,
         owner: crate::Pid,
         linked: bool,
@@ -872,9 +868,10 @@ impl Port {
             .is_none()
             .then(|| Box::pin(ports::raw::PortMtx::new()));
         Port {
-            id,
+            id: AtomicU64::new(arinsal_term::Term::NON_VALUE.tagged_word()),
             timer: AtomicU64::new(timer::PTMR_NONE),
             started_interval: AtomicU64::new(0),
+            reg: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             release: crate::port::PortRelease::default(),
             links: PortLocked::new({
                 // erl_bif_port.c:100 and io.c:838: the port's half of the owner link.
@@ -912,14 +909,7 @@ impl Port {
             msgq_low: AtomicUsize::new(ext::MSGQ_LIMITS_DEFAULT.low),
             msgq_high: AtomicUsize::new(ext::MSGQ_LIMITS_DEFAULT.high),
             bpq_off: std::sync::atomic::AtomicBool::new(false),
-            reg_closing: std::sync::atomic::AtomicBool::new(false),
         }
-    }
-
-    /// Port of erts/emulator/beam/erl_port.h:210 (erts_init_runq_port), OTP-29.1.1: the
-    /// run queue of the scheduler that creates the port (io.c:352 create_port).
-    pub fn init_run_queue(&self, ix: usize) {
-        self.run_queue.set(ix);
     }
 
     /// A reference to this port that does not keep it alive.
@@ -944,7 +934,13 @@ impl Port {
 
     /// `prt->common.id`.
     pub fn id(&self) -> arinsal_term::Term {
-        self.id
+        ports::raw::port_id(self)
+    }
+
+    /// Assign `prt->common.id` before publication in `erts_port`.
+    // Port of erts/emulator/beam/io.c (insert_port_struct), OTP-29.1.1.
+    pub(crate) fn init_id(&self, id: arinsal_term::Term) {
+        self.id.store(id.tagged_word(), Ordering::Relaxed);
     }
 
     /// Account driver output to the connected process while holding the port lock.
@@ -983,7 +979,7 @@ impl Port {
     // Port of erts/emulator/beam/erl_node_container_utils.h:205 (internal_port_number),
     // OTP-29.1.1.
     pub fn number(&self) -> u64 {
-        arinsal_term::ptab::port_table_layout().pixdata2data(self.id.tagged_word() >> 4)
+        crate::port::internal_port_data(self.id())
     }
 
     /// The port's driver.
@@ -1026,7 +1022,7 @@ impl Port {
     }
 
     /// Not yet terminated (`!ERTS_PORT_SFLGS_INVALID_DRIVER_LOOKUP`).
-    fn is_valid(&self) -> bool {
+    pub(crate) fn is_valid(&self) -> bool {
         self.state.load(Ordering::Acquire) & SFLG_FREE == 0
     }
 
@@ -1042,12 +1038,12 @@ impl Port {
     }
 
     // Port of erts/emulator/beam/erl_port.h (erts_port_lock), OTP-29.1.1.
-    fn guard(&self) -> ports::raw::PortLockGuard<'_> {
+    pub(crate) fn guard(&self) -> ports::raw::PortLockGuard<'_> {
         self.lock().lock()
     }
 
     /// `prt->lock`: the driver lock, or the port's own lock (io.c create_port).
-    fn lock(&self) -> std::pin::Pin<&ports::raw::PortMtx> {
+    pub(crate) fn lock(&self) -> std::pin::Pin<&ports::raw::PortMtx> {
         self.lock
             .as_ref()
             .or(self.driver.lock.as_ref())

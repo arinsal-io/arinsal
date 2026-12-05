@@ -54,6 +54,33 @@ impl ErtsMtx {
     }
 }
 
+/// `erts_cnd_t` on pthread builds.
+#[repr(transparent)]
+pub struct ErtsCnd(raw::EthrCond);
+
+impl Default for ErtsCnd {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ErtsCnd {
+    /// `erts_cnd_init`.
+    pub const fn new() -> Self {
+        Self(raw::EthrCond::new())
+    }
+
+    /// `erts_cnd_wait`. Release the guard's mutex while waiting and reacquire it on return.
+    pub fn wait(self: Pin<&Self>, mutex: &mut EthrMutexGuard<'_>) {
+        raw::erts_cnd(self).wait(mutex);
+    }
+
+    /// `erts_cnd_signal`.
+    pub fn signal(self: Pin<&Self>) {
+        raw::erts_cnd(self).signal();
+    }
+}
+
 /// `erts_rwmtx_t` without lock instrumentation.
 #[repr(transparent)]
 pub struct ErtsRwMtx(EthrRwMutex);

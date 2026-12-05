@@ -232,8 +232,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     continue;
                 }
                 sigtag::OP_DIST_SPAWN_REPLY => {
-                    cnt +=
-                        crate::dist::handle_dist_spawn_reply_exiting(&mut *c_p, esdp, signal, exit);
+                    cnt += crate::dist::handle_dist_spawn_reply_exiting(&mut *c_p, signal, exit);
                     continue;
                 }
                 // erl_proc_sig_queue.c (erts_proc_sig_handle_exit): a GEN_EXIT signal is
@@ -255,7 +254,6 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     Process::erts_proc_exit_handle_link(
                         c_p,
                         runtime,
-                        esdp,
                         link,
                         noproc,
                         &mut Default::default(),
@@ -269,7 +267,6 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                             .expect("host unlink node has an unlink operation");
                     if !ack {
                         Process::reply_unlink(
-                            runtime,
                             &(*c_p).psd,
                             &mut (*c_p).heap.abi.fcalls,
                             process,
@@ -294,7 +291,6 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     Process::erts_proc_exit_handle_monitor(
                         runtime,
                         process,
-                        esdp,
                         half,
                         noproc,
                         &mut Default::default(),
@@ -307,7 +303,6 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                         Process::erts_proc_exit_handle_link(
                             c_p,
                             runtime,
-                            esdp,
                             link,
                             noproc,
                             &mut Default::default(),
@@ -315,9 +310,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     }
                 }
                 Signal::DistUnlink(op) => crate::dist::reply_dist_unlink_ack(runtime, &op),
-                Signal::PortLink(port) => {
-                    crate::port::owner_exit(runtime, process.pid(), noproc, &[port])
-                }
+                Signal::PortLink(port) => crate::port::owner_exit(process.pid(), noproc, &[port]),
                 Signal::ProcessInfo(request) => {
                     crate::signals::reply_request_failure(esdp, process, &request);
                 }
@@ -397,7 +390,6 @@ unsafe fn erts_proc_sig_fetch__(
             crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                 &mut (*c_p).psd,
                 &mut (*c_p).inbox,
-                (*c_p).runtime,
                 (*c_p).heap.abi.self_pid,
             );
         }
@@ -493,7 +485,6 @@ pub(crate) unsafe fn handle_cont_signals(
             crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                 &mut (*c_p).psd,
                 &mut (*c_p).inbox,
-                (*c_p).runtime,
                 (*c_p).heap.abi.self_pid,
             );
             let op = sigtag::op(tag);
@@ -603,7 +594,6 @@ pub(crate) unsafe fn handle_cont_signals(
                         let cost = if removed.is_some() { 4 } else { 0 };
                         drop(removed);
                         Process::reply_unlink(
-                            (*c_p).runtime,
                             &(*c_p).psd,
                             &mut (*c_p).heap.abi.fcalls,
                             probe.process(),
@@ -800,7 +790,6 @@ pub(crate) unsafe fn handle_cont_signals(
                             crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                                 &mut (*c_p).psd,
                                 &mut (*c_p).inbox,
-                                (*c_p).runtime,
                                 (*c_p).heap.abi.self_pid,
                             );
                         }
@@ -826,7 +815,6 @@ pub(crate) unsafe fn handle_cont_signals(
                         crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                             &mut (*c_p).psd,
                             &mut (*c_p).inbox,
-                            (*c_p).runtime,
                             (*c_p).heap.abi.self_pid,
                         );
                     }
@@ -884,7 +872,6 @@ pub(crate) unsafe fn handle_cont_signals(
             crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                 &mut (*c_p).psd,
                 &mut (*c_p).inbox,
-                (*c_p).runtime,
                 (*c_p).heap.abi.self_pid,
             );
         }

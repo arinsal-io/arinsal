@@ -7,7 +7,6 @@
 //! erl_process_lock.h (erts_proc_inc_refc and erts_proc_dec_refc on `common.refc`), OTP-29.1.1.
 
 use super::{Pid, Process};
-use crate::ptab_slot::Progress;
 use arinsal_term::NativeAbi;
 use raw::ProcLockGuard;
 use std::marker::PhantomData;
@@ -172,19 +171,15 @@ impl Drop for ProcRef {
 }
 
 /// What a process's own code reaches without a table lookup: its outer signal queue (erts
-/// `sig_inq`), its state flags and receive timer, which live in its own process struct, and
-/// the runtime's thread progress domain.
+/// `sig_inq`) and its state flags and receive timer in its own process struct.
 ///
 /// The probe is held only by the process it points into (set when the process is scheduled,
 /// cleared in `delete_process` and at scheduler shutdown), so the struct outlives every access,
-/// as erts code reaches `c_p->sig_inq` through `c_p` without a reference count. The progress
-/// domain is the runtime's, which outlives its processes. Copying it copies those pointers,
-/// the same way erts copies a `Process *`.
+/// as erts code reaches `c_p->sig_inq` through `c_p` without a reference count. Copying it
+/// copies those pointers, the same way erts copies a `Process *`.
 pub struct SignalProbe {
     /// The process prefix containing `p->common.timer`, `p->state` and `p->xstate`.
     native: *const NativeAbi,
-    /// The thread progress domain the process's signal buffers are read through.
-    progress: NonNull<Progress>,
     /// `c_p`: the process struct, whose prefix holds `p->common.id`.
     process: NonNull<Process>,
 }
@@ -196,19 +191,17 @@ impl Clone for SignalProbe {
     }
 }
 
-// SAFETY: the probe only gives shared access to the queue, flags and timer of its own process
-// and to the runtime's progress domain; all are shared between threads already (`Incoming` is
-// the cross-thread signal queue).
+// SAFETY: the probe only gives shared access to the queue, flags and timer of its own process.
+// These fields are shared between threads already (`Incoming` is the cross-thread signal queue).
 unsafe impl Send for SignalProbe {}
 // SAFETY: as for `Send`: every access is through `&`.
 unsafe impl Sync for SignalProbe {}
 
 impl SignalProbe {
-    /// The probe of `process`, whose runtime's progress domain is `progress`.
-    pub(crate) fn of(process: &ProcRef, progress: &Progress) -> Self {
+    /// The probe of `process`.
+    pub(crate) fn of(process: &ProcRef) -> Self {
         Self {
             native: process.native_abi_ptr(),
-            progress: NonNull::from(progress),
             process: process.process,
         }
     }
@@ -228,14 +221,8 @@ impl SignalProbe {
 
     fn field<U>(&self, field: NonNull<U>) -> &U {
         // SAFETY: every pointer of the probe is to a field of the process that holds the probe,
-        // which is alive while the probe is reachable through it, or to the progress domain of
-        // the runtime, which outlives that process (see the type's documentation).
+        // which is alive while the probe is reachable through it.
         unsafe { field.as_ref() }
-    }
-
-    /// The thread progress domain of the runtime the process lives in.
-    pub(crate) fn progress(&self) -> &Progress {
-        self.field(self.progress)
     }
 }
 

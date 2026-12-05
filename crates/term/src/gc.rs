@@ -19,7 +19,7 @@ use crate::{
 };
 use arinsal_alloc::typed::ErtsAlcType;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 mod raw;
@@ -103,16 +103,13 @@ impl Default for GcRootSet<'_> {
 
 /// `erts_system_monitor_long_gc`: the collector reads the clock only while this is set.
 // Port of erts/emulator/beam/erl_gc.c:803, OTP-29.1.1.
-static GC_CLOCK_LONG: AtomicBool = AtomicBool::new(false);
-
-/// Enable the monotonic clock around collections while `long_gc` monitoring is on.
-pub fn set_gc_clock_for_long_gc(enabled: bool) {
-    GC_CLOCK_LONG.store(enabled, Ordering::Relaxed);
-}
+#[allow(non_upper_case_globals)]
+pub static erts_system_monitor_long_gc: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
 fn gc_clock_active() -> bool {
-    GC_CLOCK_LONG.load(Ordering::Relaxed)
+    erts_system_monitor_long_gc.load(Ordering::Relaxed) != 0
 }
 
 /// Location and sizes of an abandoned young heap.

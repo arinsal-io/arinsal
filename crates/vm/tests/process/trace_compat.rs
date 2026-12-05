@@ -9,7 +9,8 @@ const SOURCE: &str = r#"
 -compile(nowarn_unused_function).
 -export([global_return/0, global_tail_call/0, global_session_local_return/0,
          trapped_bif_return/0, trapped_bif_exception/0, system_monitor_session/0,
-         system_monitor_old_api/0, port_tracer_gone/0, seq_token_counters/0,
+         system_monitor_old_api/0, system_monitor_dispatch_owner/0,
+         port_tracer_gone/0, seq_token_counters/0,
          call_match_self/0, seq_receive_states/0, call_match_set_seq_token/0,
          alias_reply_once/0, alias_reply_once_two_senders/0, big_call_message_tracer/0, new_tracing_dies_with_tracer/0,
          nocatch_stack_with_trace_frames/0, bif_session_global_destroyed/0,
@@ -196,6 +197,25 @@ system_monitor_old_api() ->
         {OldPid, OldOpts} -> erlang:system_monitor(OldPid, OldOpts)
     end,
     rep(Me, {Old, A, B, element(1, C), element(1, D), E, F}).
+
+system_monitor_dispatch_owner() ->
+    {Receiver, Monitor} = spawn_monitor(fun() -> receive stop -> ok end end),
+    Low = trace:session_create(sysmon_low, Receiver, []),
+    High = trace:session_create(sysmon_high, Receiver, []),
+    ok = trace:system(Low, large_heap, 16384),
+    ok = trace:system(High, large_heap, 1000000000),
+    Receiver ! stop,
+    receive {'DOWN', Monitor, process, Receiver, normal} -> ok end,
+    Before = {trace:info(Low, system, all), trace:info(High, system, all)},
+    Values = lists:seq(1, 50000),
+    true = erlang:garbage_collect(),
+    50000 = length(Values),
+    Ref = erlang:trace_delivered(all),
+    receive {trace_delivered, all, Ref} -> ok end,
+    After = {trace:info(Low, system, all), trace:info(High, system, all)},
+    trace:session_destroy(Low),
+    trace:session_destroy(High),
+    {Before, After}.
 
 %% The tracer of a port is gone once its process exits, whatever the exit order.
 port_tracer_gone() ->
@@ -609,6 +629,11 @@ fn trapped_bif_reports_exception_from() {
 #[test]
 fn session_system_monitor_returns_the_old_state() {
     check("system_monitor_session");
+}
+
+#[test]
+fn system_monitor_dispatch_clears_only_the_emitting_session() {
+    check("system_monitor_dispatch_owner");
 }
 
 #[test]

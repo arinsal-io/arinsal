@@ -17,7 +17,6 @@ pub(crate) fn load_code(
         module,
         literals,
         crate::trace_bp::line_breakpoints_instrumented(),
-        crate::code_ix::global(),
         &mut failure,
     ) {
         meta.beamasm = Some(native);

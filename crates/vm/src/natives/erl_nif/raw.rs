@@ -1,11 +1,19 @@
 // Port of erts/emulator/beam/erl_nif.c, OTP-29.1.1.
 
 use super::ModuleNif;
+use arinsal_alloc::ethread::{
+    ErtsMtx, ErtsRwMtx, EthrMutexGuard, EthrRwMutexLived, EthrRwMutexOptions, EthrRwMutexReadGuard,
+    EthrRwMutexType, EthrRwMutexWriteGuard,
+};
 use arinsal_nif::{ErlNifEnv, NifError};
 use arinsal_term::Term;
 use arinsal_thr_progress::ThreadEvent;
-use std::sync::Arc;
+use std::cell::UnsafeCell;
+use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Arc, OnceLock};
 
 pub(super) fn install_on_halt_callback(lib: &Arc<ModuleNif>) {
     // SAFETY: successful publication keeps the Arc allocation and its dynamic library
@@ -117,4 +125,215 @@ pub(super) fn commit_resource_types(lib: &Arc<ModuleNif>) {
         lib.library
             .commit_resource_types(&(Arc::new(super::ModuleRefs(Arc::clone(lib))) as Arc<_>))
     };
+}
+
+/// `erts_nif_call_tab`: the stub of every function of a library being loaded, keyed by its
+/// `code_info_ptr`. `erts_call_nif_early` reads it until the `call_nif` code is in place.
+// Port of erts/emulator/beam/erl_nif.c:4654-4700 (erts_nif_call_tab, erts_nif_call_tab_lock,
+// nif_call_hash, nif_call_cmp), OTP-29.1.1.
+struct NifCallTab(UnsafeCell<HashMap<usize, usize>>);
+
+// SAFETY: every access to the table holds ERTS_NIF_CALL_TAB_LOCK.
+unsafe impl Sync for NifCallTab {}
+
+static ERTS_NIF_CALL_TAB_LOCK: OnceLock<ErtsRwMtx> = OnceLock::new();
+static ERTS_NIF_CALL_TAB: OnceLock<NifCallTab> = OnceLock::new();
+
+/// Initializes the call table and its long-lived lock.
+// Port of erts/emulator/beam/erl_nif.c (nif_call_table_init), OTP-29.1.1.
+pub(super) fn nif_call_table_init() {
+    let lock = ErtsRwMtx::with_options(EthrRwMutexOptions {
+        lived: EthrRwMutexLived::Long,
+        ..Default::default()
+    });
+    assert!(ERTS_NIF_CALL_TAB_LOCK.set(lock).is_ok());
+    let table = NifCallTab(UnsafeCell::new(HashMap::with_capacity(100)));
+    assert!(ERTS_NIF_CALL_TAB.set(table).is_ok());
+}
+
+fn erts_nif_call_tab_lock() -> Pin<&'static ErtsRwMtx> {
+    Pin::static_ref(ERTS_NIF_CALL_TAB_LOCK.get().expect("erl_nif_init has run"))
+}
+
+fn erts_nif_call_tab() -> *mut HashMap<usize, usize> {
+    ERTS_NIF_CALL_TAB
+        .get()
+        .expect("erl_nif_init has run")
+        .0
+        .get()
+}
+
+/// `erts_nif_call_tab` under the read lock of `erts_nif_call_tab_lock`.
+pub(super) struct NifCallTabRead {
+    _held: EthrRwMutexReadGuard<'static>,
+}
+
+/// `erts_nif_call_tab` under the write lock of `erts_nif_call_tab_lock`.
+pub(super) struct NifCallTabWrite {
+    _held: EthrRwMutexWriteGuard<'static>,
+}
+
+pub(super) fn nif_call_tab_rlock() -> NifCallTabRead {
+    NifCallTabRead {
+        _held: erts_nif_call_tab_lock().read(),
+    }
+}
+
+pub(super) fn nif_call_tab_rwlock() -> NifCallTabWrite {
+    NifCallTabWrite {
+        _held: erts_nif_call_tab_lock().write(),
+    }
+}
+
+impl Deref for NifCallTabRead {
+    type Target = HashMap<usize, usize>;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: the read lock excludes writers for the guard's lifetime.
+        unsafe { &*erts_nif_call_tab() }
+    }
+}
+
+impl Deref for NifCallTabWrite {
+    type Target = HashMap<usize, usize>;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: the write lock excludes every other reader and writer.
+        unsafe { &*erts_nif_call_tab() }
+    }
+}
+
+impl DerefMut for NifCallTabWrite {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: the write lock and the exclusive guard borrow make this the only reference.
+        unsafe { &mut *erts_nif_call_tab() }
+    }
+}
+
+// Port of erts/emulator/beam/erl_trace.c (tracer_hash, tracer_mtx), OTP-29.1.1.
+struct TracerHash(UnsafeCell<super::TracerNifCache>);
+
+// SAFETY: every access to the cache holds TRACER_MTX.
+unsafe impl Sync for TracerHash {}
+
+static TRACER_MTX: OnceLock<ErtsRwMtx> = OnceLock::new();
+static TRACER_HASH: OnceLock<TracerHash> = OnceLock::new();
+
+/// Initializes `tracer_mtx` and the empty tracer NIF cache.
+// Port of erts/emulator/beam/erl_trace.c (init_tracer_nif), OTP-29.1.1.
+pub(super) fn init_tracer_nif() {
+    let lock = ErtsRwMtx::with_options(EthrRwMutexOptions {
+        kind: EthrRwMutexType::ExtremelyFrequentRead,
+        lived: EthrRwMutexLived::Long,
+        ..Default::default()
+    });
+    assert!(TRACER_MTX.set(lock).is_ok());
+    let hash = TracerHash(UnsafeCell::new(HashMap::new()));
+    assert!(TRACER_HASH.set(hash).is_ok());
+}
+
+fn tracer_mtx() -> Pin<&'static ErtsRwMtx> {
+    Pin::static_ref(TRACER_MTX.get().expect("erts_init_trace has run"))
+}
+
+fn tracer_hash() -> *mut super::TracerNifCache {
+    TRACER_HASH.get().expect("erts_init_trace has run").0.get()
+}
+
+/// The tracer NIF cache under the read lock of `tracer_mtx`.
+pub(super) struct TracerHashRead {
+    _held: EthrRwMutexReadGuard<'static>,
+}
+
+/// The tracer NIF cache under the write lock of `tracer_mtx`.
+pub(super) struct TracerHashWrite {
+    _held: EthrRwMutexWriteGuard<'static>,
+}
+
+pub(super) fn tracer_rlock() -> TracerHashRead {
+    TracerHashRead {
+        _held: tracer_mtx().read(),
+    }
+}
+
+pub(super) fn tracer_rwlock() -> TracerHashWrite {
+    TracerHashWrite {
+        _held: tracer_mtx().write(),
+    }
+}
+
+impl Deref for TracerHashRead {
+    type Target = super::TracerNifCache;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: the read lock excludes writers for the guard's lifetime.
+        unsafe { &*tracer_hash() }
+    }
+}
+
+impl Deref for TracerHashWrite {
+    type Target = super::TracerNifCache;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: the write lock excludes every other reader and writer.
+        unsafe { &*tracer_hash() }
+    }
+}
+
+impl DerefMut for TracerHashWrite {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: the write lock and the exclusive guard borrow make this the only reference.
+        unsafe { &mut *tracer_hash() }
+    }
+}
+
+/// `load_mtx` and the `finish` field it protects (`struct erl_module_nif`).
+// Port of erts/emulator/beam/erl_nif.c:93-124 (erl_module_nif: load_mtx, finish), OTP-29.1.1.
+pub(super) struct NifLoadFinish {
+    load_mtx: ErtsMtx,
+    finish: UnsafeCell<Option<super::ErtsNifFinish>>,
+}
+
+// SAFETY: every access to `finish` holds `load_mtx`.
+unsafe impl Sync for NifLoadFinish {}
+
+/// `lib->finish` under `lib->load_mtx`.
+pub(super) struct NifLoadFinishLocked<'a> {
+    _held: EthrMutexGuard<'a>,
+    finish: *mut Option<super::ErtsNifFinish>,
+}
+
+impl NifLoadFinish {
+    pub(super) const fn new() -> Self {
+        Self {
+            load_mtx: ErtsMtx::new(),
+            finish: UnsafeCell::new(None),
+        }
+    }
+}
+
+/// `erts_mtx_lock(&lib->load_mtx)`.
+pub(super) fn lock_load_finish(lib: &ModuleNif) -> NifLoadFinishLocked<'_> {
+    // SAFETY: load_nif creates every library in an Arc allocation, which never moves it.
+    let load_mtx = unsafe { Pin::new_unchecked(&lib.finish.load_mtx) };
+    NifLoadFinishLocked {
+        _held: load_mtx.lock(),
+        finish: lib.finish.finish.get(),
+    }
+}
+
+impl Deref for NifLoadFinishLocked<'_> {
+    type Target = Option<super::ErtsNifFinish>;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: `_held` excludes every other access to `finish`.
+        unsafe { &*self.finish }
+    }
+}
+
+impl DerefMut for NifLoadFinishLocked<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: `_held` and the exclusive guard borrow make this the only reference.
+        unsafe { &mut *self.finish }
+    }
 }

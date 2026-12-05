@@ -4,7 +4,6 @@
 //! ptab_list_continue), OTP-29.1.1. Each invocation keeps its table walk in a magic binary and
 //! resumes through the ordinary `erlang:ptab_list_continue/2` bif_table export.
 
-use crate::Scheduler;
 use crate::bif_table::{bif_args, set_bif_arg};
 use crate::bif_traps::TrapContext;
 use crate::natives::bif::{bif_badarg, bif_ret, bif_system_limit};
@@ -12,7 +11,6 @@ use crate::{ExportTrap, Process, VmError};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{MagicBin, Term, TermBuilder, TermError};
-use std::sync::Arc;
 
 static PTAB_LIST_CONTINUE_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
@@ -51,11 +49,8 @@ enum PtabListBifState {
 }
 
 enum PtabListTable {
-    Processes(Arc<Scheduler>),
-    Ports {
-        runtime: &'static crate::process::Runtime,
-        port_zero: Term,
-    },
+    Processes,
+    Ports,
 }
 
 enum PtabListSnapshot {
@@ -91,8 +86,8 @@ impl PtabListBifData {
 
     fn table_max(&self) -> u32 {
         match self.ptab.as_ref().expect("active ptab list owns its table") {
-            PtabListTable::Processes(_) => arinsal_term::ptab::process_table_layout().max(),
-            PtabListTable::Ports { .. } => arinsal_term::ptab::port_table_layout().max(),
+            PtabListTable::Processes => arinsal_term::ptab::process_table_layout().max(),
+            PtabListTable::Ports => crate::port::erts_port().table_size(),
         }
     }
 
@@ -108,40 +103,37 @@ impl PtabListBifData {
 
         let (snapshot, invocation_interval, count) =
             match self.ptab.as_ref().expect("active ptab list owns its table") {
-                PtabListTable::Processes(scheduler) => {
-                    let (snapshot, interval, count) = scheduler.begin_ptab_list_chunk(
-                        end,
-                        track_deletions,
-                        |count| {
-                            let mut pid = pid.borrow_mut();
-                            let additional = count.saturating_sub(pid.len());
-                            pid.reserve_exact(additional);
-                        },
-                        |process_id| {
-                            if let Some(term) = process_id.to_term() {
-                                pid.borrow_mut().push(term);
-                            }
-                        },
-                    );
+                PtabListTable::Processes => {
+                    let (snapshot, interval, count) = crate::erl_process::erts_proc()
+                        .begin_ptab_list_chunk(
+                            end,
+                            track_deletions,
+                            |count| {
+                                let mut pid = pid.borrow_mut();
+                                let additional = count.saturating_sub(pid.len());
+                                pid.reserve_exact(additional);
+                            },
+                            |process_id| {
+                                if let Some(term) = process_id.to_term() {
+                                    pid.borrow_mut().push(term);
+                                }
+                            },
+                        );
                     (PtabListSnapshot::Processes(snapshot), interval, count)
                 }
-                PtabListTable::Ports { runtime, port_zero } => {
-                    let (snapshot, interval, count) = runtime.ports.begin_ptab_list_chunk(
-                        end,
-                        track_deletions,
-                        |count| {
-                            let mut pid = pid.borrow_mut();
-                            let additional = count.saturating_add(1).saturating_sub(pid.len());
-                            pid.reserve_exact(additional);
-                            pid.push(*port_zero);
-                        },
-                        |id| {
-                            if id != *port_zero {
-                                pid.borrow_mut().push(id);
-                            }
-                        },
-                    );
-                    (PtabListSnapshot::Ports(snapshot), interval, count + 1)
+                PtabListTable::Ports => {
+                    let (snapshot, interval, count) = crate::port::erts_port()
+                        .begin_ptab_list_chunk(
+                            end,
+                            track_deletions,
+                            |count| {
+                                let mut pid = pid.borrow_mut();
+                                let additional = count.saturating_sub(pid.len());
+                                pid.reserve_exact(additional);
+                            },
+                            |id| pid.borrow_mut().push(id),
+                        );
+                    (PtabListSnapshot::Ports(snapshot), interval, count)
                 }
             };
 
@@ -168,18 +160,15 @@ impl PtabListBifData {
             self.ptab.as_ref().expect("active ptab list owns its table"),
             self.snapshot.as_ref().unwrap(),
         ) {
-            (PtabListTable::Processes(_), PtabListSnapshot::Processes(snapshot)) => snapshot
+            (PtabListTable::Processes, PtabListSnapshot::Processes(snapshot)) => snapshot
                 .scan_chunk_with(first, end, |process_id| {
                     if let Some(term) = process_id.to_term() {
                         self.pid.push(term);
                     }
                 }),
-            (PtabListTable::Ports { port_zero, .. }, PtabListSnapshot::Ports(snapshot)) => snapshot
-                .scan_chunk_with(first, end, |id| {
-                    if id != *port_zero {
-                        self.pid.push(id);
-                    }
-                }),
+            (PtabListTable::Ports, PtabListSnapshot::Ports(snapshot)) => {
+                snapshot.scan_chunk_with(first, end, |id| self.pid.push(id))
+            }
             _ => unreachable!("ptab list table and snapshot kinds match"),
         };
         self.chunk[chunk_index] = interval;
@@ -197,10 +186,6 @@ impl PtabListBifData {
     fn inspect_deleted(&mut self, max_reds: u32) -> (u32, bool) {
         let chunks = &self.chunk;
         let pid = &mut self.pid;
-        let port_zero = match self.ptab.as_ref() {
-            Some(PtabListTable::Ports { port_zero, .. }) => Some(*port_zero),
-            _ => None,
-        };
         let (spent, done) = match self.snapshot.as_mut().unwrap() {
             PtabListSnapshot::Processes(snapshot) => {
                 snapshot.inspect_deleted_with(chunks, max_reds, |process_id| {
@@ -210,11 +195,7 @@ impl PtabListBifData {
                 })
             }
             PtabListSnapshot::Ports(snapshot) => {
-                snapshot.inspect_deleted_with(chunks, max_reds, |id| {
-                    if Some(id) != port_zero {
-                        pid.push(id);
-                    }
-                })
+                snapshot.inspect_deleted_with(chunks, max_reds, |id| pid.push(id))
             }
         };
         self.pid_ix = self.pid.len();
@@ -287,19 +268,10 @@ fn ptab_list(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, processes: bool) ->
     };
     let reds_left = process.heap.abi.fcalls.max(0) as u32;
 
-    let runtime = process.runtime;
-
     let ptab = if processes {
-        let scheduler = match runtime.scheduler_arc() {
-            Ok(scheduler) => scheduler,
-            Err(_) => return fail(c_p, TermError::SystemLimit),
-        };
-        PtabListTable::Processes(scheduler)
+        PtabListTable::Processes
     } else {
-        let Some(port_zero) = Term::port(0) else {
-            return fail(c_p, TermError::SystemLimit);
-        };
-        PtabListTable::Ports { runtime, port_zero }
+        PtabListTable::Ports
     };
     let state = MagicBin::with_erts_payload_size_and_refn(
         TrapContext::new(PtabListBifData::new(ptab)),

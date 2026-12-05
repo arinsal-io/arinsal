@@ -51,6 +51,20 @@ pub(crate) fn erl_init_runtime(workers: usize) -> &'static crate::process::Runti
     RUNTIME.get_or_init(|| {
         let root = otp_root();
         crate::boot::early_init(workers, 1).expect("early_init");
+        let (cpus, cpus_online) = arinsal_alloc::cpuinfo::default_schedulers();
+        let counts = crate::boot::scheduler_counts_from(
+            workers,
+            cpus,
+            cpus_online,
+            &arinsal_args::active_emulator_flags(),
+        );
+        // erl_init.c:1220 (erl_start): check_io before the thread topology and erl_init.
+        crate::drv::check_io::erts_init_check_io(
+            arinsal_args::active_emulator_flags()
+                .scheduler_polling
+                .unwrap_or(true),
+        );
+        crate::boot::early_init_thread_topology(workers);
         crate::erl_osenv::erts_sys_env_init(&[
             ("ROOTDIR".into(), root.display().to_string()),
             ("BINDIR".into(), bindir().display().to_string()),
@@ -58,11 +72,8 @@ pub(crate) fn erl_init_runtime(workers: usize) -> &'static crate::process::Runti
             ("PROGNAME".into(), "erl".into()),
             ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
         ]);
-        crate::port::erts_init_io();
-        let system_flags = crate::natives::sys::SystemFlags::boot();
-        crate::boot::early_init_thread_topology(workers.max(system_flags.schedulers_total()));
         let (vm, runtime) =
-            crate::erl_init::erl_init(root, workers, system_flags, false, false).expect("erl_init");
+            crate::erl_init::erl_init(root, workers, counts, false, false).expect("erl_init");
         // The node's tables live as long as the OS process, as erts never frees them.
         Box::leak(Box::new(vm));
         runtime

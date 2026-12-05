@@ -2,7 +2,53 @@
 //!
 //! Port of erts/emulator/beam/erl_time_sup.c and erts/emulator/sys/unix/sys_time.c, OTP-29.1.1.
 
+use arinsal_alloc::ethread::ErtsMtx;
 use libc::{time_t, tm};
+use std::cell::UnsafeCell;
+use std::pin::Pin;
+
+// Port of erts/emulator/beam/erl_time_sup.c (runtime_prev, init_time), OTP-29.1.1.
+#[repr(C, align(64))]
+struct RuntimePrev {
+    mtx: ErtsMtx,
+    times: UnsafeCell<(i64, i64)>,
+}
+
+// SAFETY: all access to the samples holds the embedded mutex.
+unsafe impl Sync for RuntimePrev {}
+
+static RUNTIME_PREV: RuntimePrev = RuntimePrev {
+    mtx: ErtsMtx::new(),
+    times: UnsafeCell::new((0, 0)),
+};
+
+// Port of erts/emulator/beam/erl_time_sup.c (erts_runtime_elapsed_both), OTP-29.1.1.
+pub(super) fn replace_runtime_sample(sample: (i64, i64)) -> (i64, i64) {
+    // SAFETY: the initialized mutex has a static address.
+    let _held = unsafe { Pin::new_unchecked(&RUNTIME_PREV.mtx) }.lock();
+    // SAFETY: the mutex gives this thread exclusive access to both samples.
+    unsafe { RUNTIME_PREV.times.get().replace(sample) }
+}
+
+// Port of erts/emulator/beam/erl_time_sup.c (erts_runtime_elapsed_both), OTP-29.1.1.
+pub(super) fn process_runtime_ms() -> (i64, i64) {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: usage points to writable storage for the rusage returned by getrusage.
+    let usage = unsafe {
+        if libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) != 0 {
+            eprintln!(
+                "getrusage(RUSAGE_SELF) failed: {}",
+                std::io::Error::last_os_error()
+            );
+            std::process::abort();
+        }
+        usage.assume_init()
+    };
+    let millis = |time: libc::timeval| {
+        (i128::from(time.tv_sec) * 1_000 + i128::from(time.tv_usec) / 1_000) as i64
+    };
+    (millis(usage.ru_utime), millis(usage.ru_stime))
+}
 
 // Port of erts/emulator/beam/erl_time_sup.c (get_time, get_sys_now), OTP-29.1.1.
 pub(super) fn time() -> time_t {

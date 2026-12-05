@@ -32,22 +32,34 @@ impl Default for MaxHeap {
 }
 
 impl MaxHeap {
+    /// `H_MAX_FLAGS` at emulator startup.
+    pub(crate) const DEFAULT_FLAGS: u64 = MAX_HEAP_KILL | MAX_HEAP_LOG;
+
     /// Unpack `MAX_HEAP_SIZE_GET` and `MAX_HEAP_SIZE_FLAGS_GET`.
     pub(crate) fn from_word(word: u64) -> Self {
+        Self::from_size_and_flags(word >> MAX_HEAP_FLAG_BITS, word)
+    }
+
+    /// Decode flags stored separately from the size in the global defaults.
+    pub(crate) fn from_size_and_flags(size: u64, flags: u64) -> Self {
         Self {
-            size: word >> MAX_HEAP_FLAG_BITS,
-            kill: word & MAX_HEAP_KILL != 0,
-            log: word & MAX_HEAP_LOG != 0,
-            include_shared_binaries: word & MAX_HEAP_INCLUDE_SHARED_BINARIES != 0,
+            size,
+            kill: flags & MAX_HEAP_KILL != 0,
+            log: flags & MAX_HEAP_LOG != 0,
+            include_shared_binaries: flags & MAX_HEAP_INCLUDE_SHARED_BINARIES != 0,
         }
     }
 
-    /// Pack the size and flags into the word owned by the process or system defaults.
-    pub(crate) fn word(self) -> u64 {
-        (self.size << MAX_HEAP_FLAG_BITS)
-            | (u64::from(self.kill) * MAX_HEAP_KILL)
+    /// Encode the three `MAX_HEAP_SIZE_*` bits.
+    pub(crate) fn flags(self) -> u64 {
+        (u64::from(self.kill) * MAX_HEAP_KILL)
             | (u64::from(self.log) * MAX_HEAP_LOG)
             | (u64::from(self.include_shared_binaries) * MAX_HEAP_INCLUDE_SHARED_BINARIES)
+    }
+
+    /// Pack the size and flags into the word owned by the process.
+    pub(crate) fn word(self) -> u64 {
+        (self.size << MAX_HEAP_FLAG_BITS) | self.flags()
     }
 }
 

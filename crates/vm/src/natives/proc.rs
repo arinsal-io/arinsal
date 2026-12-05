@@ -1817,10 +1817,11 @@ fn gc_info_entries(
 }
 
 #[inline(never)]
+// Port of erts/emulator/beam/erl_bif_info.c (process_info_aux, ERTS_PI_IX_REGISTERED_NAME).
 fn process_info_item_registered_name(process: &Process) -> Term {
-    let target =
+    let c_p =
         crate::proc_create::raw::bif_process_fields(std::ptr::from_ref(process).cast_mut().cast());
-    target.registered_name().map_or(Term::NIL, Term::atom)
+    c_p.registered_atom().map_or(Term::NIL, Term::atom)
 }
 
 #[inline(never)]
@@ -2311,33 +2312,28 @@ pub(crate) fn process_info_call(
             reserve_size,
         ))
     });
-    crate::erts_proc_sched_data(process, |process, esdp| {
-        let probe = process
-            .signal_probe()
-            .copied()
-            .expect("a running process has its signal probe");
-        {
-            match crate::erts_proc_sig_send_signal(esdp, probe.process(), pid, signal) {
-                Ok(()) => {
-                    crate::signals::elevate_sig_handling_prio(process, pid, None);
-                    Err(VmError::TrapExport(crate::ExportTrap::new(
-                        crate::natives::sys::await_result_export(),
-                        vec![reference],
-                    )))
-                }
-                Err(error) => {
-                    process.msgq_set_save_first();
-                    match error.error() {
-                        crate::Error::NoProcess => Ok(Term::atom(arinsal_term::atoms::UNDEFINED)),
-                        crate::Error::Capacity => {
-                            Err(VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
-                        }
-                    }
+    let probe = process
+        .signal_probe()
+        .copied()
+        .expect("a running process has its signal probe");
+    match crate::erts_proc_sig_send_signal(probe.process(), pid, signal) {
+        Ok(()) => {
+            crate::signals::elevate_sig_handling_prio(process, pid, None);
+            Err(VmError::TrapExport(crate::ExportTrap::new(
+                crate::natives::sys::await_result_export(),
+                vec![reference],
+            )))
+        }
+        Err(error) => {
+            process.msgq_set_save_first();
+            match error.error() {
+                crate::Error::NoProcess => Ok(Term::atom(arinsal_term::atoms::UNDEFINED)),
+                crate::Error::Capacity => {
+                    Err(VmError::Freason(arinsal_term::exc::EXC_SYSTEM_LIMIT))
                 }
             }
         }
-    })
-    .unwrap_or_else(|| Err(VmError::Unsupported("process_info scheduler data".into())))
+    }
 }
 
 /// Answer a `process_info` request signal on the target.
@@ -2695,7 +2691,7 @@ pub(crate) fn tuple2(term: Term) -> Option<(Term, Term)> {
 // Port of erts/emulator/beam/erl_gc.c:3824 (`erts_max_heap_size`) and
 // erl_gc.c:3807 (`erts_max_heap_size_map`), OTP-29.1.1.
 pub(crate) fn max_heap_flag(process: &mut Process, value: Term) -> Result<Term, VmError> {
-    let defaults = crate::natives::sys::system_max_heap(process.runtime());
+    let defaults = crate::erl_gc::max_heap_size();
     let Ok(limit) = parse_max_heap_from(value, defaults) else {
         return Ok(crate::natives::bif::erts_bif_prep_error(
             process,

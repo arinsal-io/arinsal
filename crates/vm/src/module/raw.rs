@@ -3,9 +3,9 @@
 use std::cell::UnsafeCell;
 use std::mem::size_of;
 use std::ptr::NonNull;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use arinsal_alloc::ethread::ErtsRwMtx;
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_free};
 use arinsal_term::{Atom, HashEntry, HashFunctions, HashValue, IndexEntry, IndexSlot, IndexTable};
 
@@ -137,7 +137,7 @@ pub(super) fn purge(
 /// `module_tables`, `the_old_code_rwlocks` and `tot_module_bytes` of module.c.
 pub(crate) struct ModuleTables {
     tables: [UnsafeCell<IndexTable<ModuleFunctions>>; ERTS_NUM_CODE_IX],
-    pub(crate) old_code: [RwLock<()>; ERTS_NUM_CODE_IX],
+    pub(crate) old_code: [ErtsRwMtx; ERTS_NUM_CODE_IX],
     bytes: AtomicUsize,
 }
 
@@ -158,7 +158,7 @@ impl ModuleTables {
                     ModuleFunctions,
                 ))
             }),
-            old_code: std::array::from_fn(|_| RwLock::new(())),
+            old_code: std::array::from_fn(|_| ErtsRwMtx::new()),
             bytes: AtomicUsize::new(0),
         }
     }

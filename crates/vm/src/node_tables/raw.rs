@@ -1,11 +1,19 @@
 //! Raw `DistEntry *` operations from erl_node_tables.c.
 
 use super::{DistEntry, DistEntryRef, find_or_insert_dist_entry_atom};
+use arinsal_alloc::ethread::{
+    ErtsMtx, ErtsRwMtx, EthrMutexGuard, EthrRwMutexLived, EthrRwMutexOptions, EthrRwMutexReadGuard,
+    EthrRwMutexType, EthrRwMutexWriteGuard,
+};
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use arinsal_term::Term;
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::num::NonZeroUsize;
+use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
 /// Build the debug view of the global `monitor_nodes` subscription list.
@@ -13,11 +21,11 @@ use std::sync::atomic::Ordering;
 pub(crate) fn erts_processes_monitoring_nodes(
     process: &mut crate::Process,
 ) -> Result<Term, crate::VmError> {
-    use super::{NODES_MON_DOWN_REASON, NODES_MON_HIDDEN, NODES_MON_VISIBLE, NODES_MONITORS};
+    use super::{NODES_MON_DOWN_REASON, NODES_MON_HIDDEN, NODES_MON_VISIBLE};
     let scheduler = process.runtime.scheduler()?;
     let mut result = Term::NIL;
     scheduler.with_thread_progress_blocked(|| {
-        let monitors = NODES_MONITORS.lock().unwrap();
+        let monitors = lock_nodes_monitors();
         let mut heap = arinsal_term::ProcessHeapHandle(&mut process.heap);
         let mut builder = arinsal_term::TermBuilder::new(&mut heap);
         for monitor in monitors.iter() {
@@ -158,4 +166,145 @@ pub extern "Rust" fn erts_ref_dist_entry(dep: *mut c_void) {
         let refc = entry.refc.fetch_add(1, Ordering::AcqRel) + 1;
         debug_assert!(refc >= 2);
     });
+}
+
+// Port of erts/emulator/beam/erl_node_tables.c (erts_dist_table, erts_dist_table_rwmtx),
+// OTP-29.1.1.
+struct DistTable(UnsafeCell<arinsal_term::Hash>);
+
+// SAFETY: every access to the table holds ERTS_DIST_TABLE_RWMTX.
+unsafe impl Sync for DistTable {}
+
+static ERTS_DIST_TABLE_RWMTX: OnceLock<ErtsRwMtx> = OnceLock::new();
+static ERTS_DIST_TABLE: OnceLock<DistTable> = OnceLock::new();
+
+/// Initializes `erts_dist_table` and its frequent-read lock.
+// Port of erts/emulator/beam/erl_node_tables.c (erts_init_node_tables), OTP-29.1.1.
+pub(super) fn init_dist_table() {
+    let lock = ErtsRwMtx::with_options(EthrRwMutexOptions {
+        kind: EthrRwMutexType::FrequentRead,
+        lived: EthrRwMutexLived::Long,
+        ..Default::default()
+    });
+    assert!(ERTS_DIST_TABLE_RWMTX.set(lock).is_ok());
+    let table = arinsal_term::Hash::init(ErtsAlcType::DIST_TABLE, 11);
+    assert!(
+        ERTS_DIST_TABLE
+            .set(DistTable(UnsafeCell::new(table)))
+            .is_ok()
+    );
+}
+
+fn erts_dist_table_rwmtx() -> Pin<&'static ErtsRwMtx> {
+    Pin::static_ref(
+        ERTS_DIST_TABLE_RWMTX
+            .get()
+            .expect("erts_init_node_tables has run"),
+    )
+}
+
+fn erts_dist_table() -> *mut arinsal_term::Hash {
+    ERTS_DIST_TABLE
+        .get()
+        .expect("erts_init_node_tables has run")
+        .0
+        .get()
+}
+
+/// `erts_dist_table` under the read lock of `erts_dist_table_rwmtx`.
+pub(super) struct DistTableRead {
+    _held: EthrRwMutexReadGuard<'static>,
+}
+
+/// `erts_dist_table` under the write lock of `erts_dist_table_rwmtx`.
+pub(super) struct DistTableWrite {
+    _held: EthrRwMutexWriteGuard<'static>,
+}
+
+pub(super) fn dist_table_rlock() -> DistTableRead {
+    DistTableRead {
+        _held: erts_dist_table_rwmtx().read(),
+    }
+}
+
+pub(super) fn dist_table_rwlock() -> DistTableWrite {
+    DistTableWrite {
+        _held: erts_dist_table_rwmtx().write(),
+    }
+}
+
+impl Deref for DistTableRead {
+    type Target = arinsal_term::Hash;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: the read lock excludes writers for the guard's lifetime.
+        unsafe { &*erts_dist_table() }
+    }
+}
+
+impl Deref for DistTableWrite {
+    type Target = arinsal_term::Hash;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: the write lock excludes every other reader and writer.
+        unsafe { &*erts_dist_table() }
+    }
+}
+
+impl DerefMut for DistTableWrite {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: the write lock and the exclusive guard borrow make this the only reference.
+        unsafe { &mut *erts_dist_table() }
+    }
+}
+
+// Port of erts/emulator/beam/dist.c (nodes_monitors, nodes_monitors_mtx), OTP-29.1.1.
+struct NodesMonitors(UnsafeCell<crate::proc_create::TargetMonitorList>);
+
+// SAFETY: every access to the list holds NODES_MONITORS_MTX.
+unsafe impl Sync for NodesMonitors {}
+
+static NODES_MONITORS_MTX: ErtsMtx = ErtsMtx::new();
+static NODES_MONITORS: OnceLock<NodesMonitors> = OnceLock::new();
+
+/// Initializes the empty `nodes_monitors` list.
+// Port of erts/emulator/beam/dist.c (init_nodes_monitors), OTP-29.1.1.
+pub(super) fn init_nodes_monitors() {
+    let list = crate::proc_create::TargetMonitorList::default();
+    assert!(
+        NODES_MONITORS
+            .set(NodesMonitors(UnsafeCell::new(list)))
+            .is_ok()
+    );
+}
+
+/// `nodes_monitors` under `nodes_monitors_mtx`.
+pub(super) struct NodesMonitorsLocked {
+    _held: EthrMutexGuard<'static>,
+}
+
+pub(super) fn lock_nodes_monitors() -> NodesMonitorsLocked {
+    NodesMonitorsLocked {
+        _held: Pin::static_ref(&NODES_MONITORS_MTX).lock(),
+    }
+}
+
+fn nodes_monitors() -> *mut crate::proc_create::TargetMonitorList {
+    NODES_MONITORS.get().expect("init_dist has run").0.get()
+}
+
+impl Deref for NodesMonitorsLocked {
+    type Target = crate::proc_create::TargetMonitorList;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: `_held` excludes every other access to the list.
+        unsafe { &*nodes_monitors() }
+    }
+}
+
+impl DerefMut for NodesMonitorsLocked {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: `_held` and the exclusive guard borrow make this the only reference.
+        unsafe { &mut *nodes_monitors() }
+    }
 }

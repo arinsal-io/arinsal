@@ -131,7 +131,6 @@ pub(crate) struct SpawnStart {
     pub(crate) setup_rest: Vec<u8>,
     /// The child's ends of the pipes, for the forker's Start request.
     pub(crate) child_fds: crate::child_setup::ChildFds,
-    pub(crate) runtime: &'static crate::process::Runtime,
 }
 
 /// The `start` of the spawn or the fd driver, split at the point the port is registered.
@@ -207,7 +206,7 @@ fn begin(port: &Port, start: SpawnStart) {
     let proto = start
         .child_fds
         .into_start(start.exit_status.then(|| port.id()));
-    if !request_start(start.runtime, proto) {
+    if !request_start(proto) {
         // The forker port has been killed: closing both ends makes open_port fail with
         // epipe.
         let fds = crate::child_setup::start_fds(&proto);

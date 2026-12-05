@@ -252,8 +252,8 @@ pub(crate) extern "C" fn code_set_coverage_mode_1(
     let Some(next) = coverage_mode_from(mode) else {
         return bif_badarg(c_p);
     };
-    let previous = crate::code_ix::global().coverage_mode();
-    crate::code_ix::global().set_coverage_mode(next);
+    let previous = crate::erl_init::erts_coverage_mode();
+    crate::erl_init::set_erts_coverage_mode(next);
     coverage_mode_atom(previous).word()
 }
 
@@ -264,7 +264,7 @@ pub(crate) extern "C" fn code_get_coverage_mode_0(
     _reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    crate::native_hooks::raw(coverage_mode_atom(crate::code_ix::global().coverage_mode()))
+    crate::native_hooks::raw(coverage_mode_atom(crate::erl_init::erts_coverage_mode()))
 }
 
 /// `code:get_coverage_mode/1`.

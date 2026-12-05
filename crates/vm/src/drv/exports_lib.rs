@@ -21,7 +21,7 @@ use arinsal_drv::erl_io_queue::ErtsIOVec;
 
 /// Whether `port` names a live port, for functions that return a default.
 fn port_id_of(word: usize) -> Option<crate::drv::PortRef> {
-    crate::drv::ports::raw::ptab::port_by_id(termspec::port_id(word)?)
+    crate::port::port_by_id(termspec::port_id(word)?)
 }
 
 /// Port of io.c:6442 (driver_outputv, the skip loop) and erl_io_queue.c (skip): index of the
@@ -155,13 +155,8 @@ fn system_info(sip: *mut ErlDrvSysInfo, si_size: usize) {
     {
         // Port of erts/emulator/beam/io.c (driver_system_info): erts_async_max_threads and
         // erts_no_schedulers.
-        info.async_threads = arinsal_args::active_emulator_flags()
-            .async_threads
-            .unwrap_or(1)
-            .max(1) as c_int;
-        let runtime = crate::erl_init::erts_runtime()
-            .expect("driver system information follows runtime initialization");
-        info.scheduler_threads = crate::natives::sys::schedulers_total(runtime) as c_int;
+        info.async_threads = crate::drv::erts_async_max_threads() as c_int;
+        info.scheduler_threads = crate::erts_no_schedulers() as c_int;
     }
     if si_size
         >= info_size(

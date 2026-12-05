@@ -278,12 +278,6 @@ impl PortSched {
     }
 }
 
-// Port of erts/emulator/beam/erl_port_task.c:1576-1598 (enqueue port on run-queue),
-// OTP-29.1.1.
-fn enqueue_port(port: &Port) {
-    crate::port::io::enqueue_port(port);
-}
-
 impl Port {
     /// `pp->sched.flags`.
     pub fn sched_flags(&self) -> u32 {
@@ -484,7 +478,7 @@ impl Port {
 
     // Port of erts/emulator/beam/erl_port_task.c (erts_port_task_schedule), OTP-29.1.1.
     fn schedule_signal_task(&self, task: TaskPtr, handle: Option<&ErtsPortTaskHandle>) -> bool {
-        self.runtime().ports.with_lookup(self.id(), |port| {
+        crate::port::erts_port().with_lookup(self.id(), |port| {
             if let Some(port) = port {
                 port.enqueue_signal(task, handle)
             } else {
@@ -640,7 +634,7 @@ impl Port {
         if act & PTS_FLG_EXEC_IMM == 0 {
             crate::port::io::profile_runnable_port(self, true);
         }
-        enqueue_port(self);
+        crate::port::erts_port_task_schedule(self);
     }
 
     /// `erts_port_task_abort(pp, pthp) == 0`.

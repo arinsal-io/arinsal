@@ -65,12 +65,7 @@ fn setnode(
         return Err(badarg());
     }
     let runtime = process.runtime;
-    let net_kernel = global_atoms()
-        .get("net_kernel")
-        .and_then(|name| {
-            crate::Pid::from_term(super::register::erts_whereis_name_to_id(process, name))
-        })
-        .ok_or_else(badarg)?;
+    let net_kernel = crate::register::whereis_proc_str("net_kernel").ok_or_else(badarg)?;
     let scheduler = runtime.scheduler()?;
     // erts_thr_progress_block() .. erts_thr_progress_unblock() (dist.c:5018,5058): no managed
     // thread reads the node identity while it changes.
@@ -129,7 +124,7 @@ fn setnode(
                 .unwrap_or(false)
         };
         if success {
-            let _ = crate::dist::send_nodes_monitor_events(scheduler, std::mem::take(&mut events));
+            let _ = crate::dist::send_nodes_monitor_events(std::mem::take(&mut events));
         }
     });
     if !success {

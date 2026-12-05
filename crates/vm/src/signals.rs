@@ -146,7 +146,7 @@ pub(crate) fn dirty_process_handle_signals(
     // `ERTS_BIF_REDS_LEFT(BIF_P)`: the caller's reductions bound the target's signal handling.
     let reds = process.heap.abi.fcalls.max(1);
     let mut used = 0;
-    let result = crate::erts_internal_dirty_process_handle_signals_1(esdp, pid, |target, state| {
+    let result = crate::erts_internal_dirty_process_handle_signals_1(pid, |target, state| {
         used = reds;
         crate::process::sig_queue::raw::handle_dirty_signals(target, state, &mut used)
     });
@@ -228,7 +228,6 @@ pub(crate) enum OriginDemonitor {
 /// Send a local demonitor using its origin half, releasing it if there is no receiver.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_demonitor), OTP-29.1.1.
 pub(crate) fn erts_proc_sig_send_demonitor(
-    esdp: &crate::ErtsSchedulerData,
     sender: &crate::erl_process::Process,
     origin: crate::proc_create::ProcessMonitor,
 ) {
@@ -237,7 +236,6 @@ pub(crate) fn erts_proc_sig_send_demonitor(
     let signal = crate::proc_create::ProcessMonitorData::half_signal(origin);
     if let Some(to) = Pid::from_term(other) {
         let _ = crate::erts_proc_sig_send_signal_node(
-            esdp,
             sender,
             to,
             signal,
@@ -308,7 +306,6 @@ pub(crate) fn monitor_port(
     tag: Term,
     alias_mode: Option<crate::proc_create::AliasMode>,
 ) -> Result<Term, VmError> {
-    let runtime = process.runtime;
     let reference_id = process.next_ref();
     let reference_term = if alias_mode.is_some() {
         pid_reference(process, reference_id, me)?
@@ -317,18 +314,13 @@ pub(crate) fn monitor_port(
     };
     // Port of erts/emulator/beam/bif.c:895-945 (monitor/3, type `port`), OTP-29.1.1.
     let local_node = || global_atoms().get(crate::node_tables::this_node().0);
+    let c_p = crate::proc_create::raw::bif_process_fields(std::ptr::from_mut(process).cast());
     let (port_id, name) = if target.is_port() {
         (Some(target), None)
     } else if let Some(name) = target.as_atom() {
-        (
-            crate::port::resolved_port_term(process, Term::atom(name)),
-            Some(name),
-        )
+        (crate::register::whereis_port(Some(c_p), name), Some(name))
     } else if let Some(name) = named_on_this_node(target, local_node()) {
-        (
-            crate::port::resolved_port_term(process, Term::atom(name)),
-            Some(name),
-        )
+        (crate::register::whereis_port(Some(c_p), name), Some(name))
     } else if let Ok(object @ arinsal_etf::OwnedTerm::Port { .. }) = to_owned(target) {
         // A port of another node is badarg; a port of another incarnation of this node
         // never matches a live port (ERTS_MON_TYPE_DIST_PORT).
@@ -346,7 +338,7 @@ pub(crate) fn monitor_port(
             crate::proc_create::OriginMonitor::DistPort { object: target },
         );
         process.monitors.insert(origin);
-        send_port_noproc_down(runtime, me, target, target_half)?;
+        send_port_noproc_down(me, target, target_half)?;
         return Ok(reference_term);
     } else {
         return Err(badarg("monitor/2"));
@@ -367,22 +359,20 @@ pub(crate) fn monitor_port(
     process.monitors.insert(origin);
     let mut target_half = Some(target_half);
     let registered = port_id.and_then(|id| {
-        runtime
-            .ports
-            .lookup(id, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
-                crate::port::drv_sig::monitor(
-                    process,
-                    me,
-                    handle,
-                    target_half.take().expect("unregistered monitor"),
-                )
-            })
+        crate::port::erts_port().lookup(id, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
+            crate::port::drv_sig::monitor(
+                process,
+                me,
+                handle,
+                target_half.take().expect("unregistered monitor"),
+            )
+        })
     });
     // `!prt || erts_port_monitor(..) == ERTS_PORT_OP_DROPPED`: the origin half stays in the
     // tree and the DOWN goes to this process as a signal.
     if let Some(target_half) = registered.and_then(Result::err).or(target_half) {
         let from = port_id.unwrap_or(Term::atom(arinsal_term::atoms::UNDEFINED));
-        send_port_noproc_down(runtime, me, from, target_half)?;
+        send_port_noproc_down(me, from, target_half)?;
     }
     Ok(reference_term)
 }
@@ -394,22 +384,19 @@ pub(crate) fn monitor_port(
 // Port of erts/emulator/beam/bif.c:912,932 (monitor/3, type `port`:
 // erts_proc_sig_send_monitor_down(.., am_noproc)), OTP-29.1.1.
 fn send_port_noproc_down(
-    runtime: &crate::process::Runtime,
     me: Pid,
     from: Term,
     half: crate::proc_create::ProcessMonitor,
 ) -> Result<(), VmError> {
-    runtime
-        .scheduler()?
-        .signal(
-            from,
-            me,
-            Signal::MonitorDownHalf {
-                half,
-                reason: Term::atom(arinsal_term::atoms::NOPROC),
-            },
-        )
-        .map_err(|error| VmError::Unsupported(format!("port monitor DOWN: {error}")))
+    crate::erts_proc_sig_send_from(
+        from,
+        me,
+        Signal::MonitorDownHalf {
+            half,
+            reason: Term::atom(arinsal_term::atoms::NOPROC),
+        },
+    )
+    .map_err(|error| VmError::Unsupported(format!("port monitor DOWN: {error}")))
 }
 
 /// `{Name, Node}` with both atoms and `Node` the local node: the by-name port target.
@@ -546,7 +533,6 @@ pub(crate) fn submit_sys_task(
                     }
                 }
                 match rp.proc_ref().schedule_process_sys_task(
-                    esdp,
                     priority,
                     task.take().unwrap(),
                     fail_state,
@@ -603,7 +589,7 @@ fn sched_sig_sys_task(
     }
     let process = raw::bif_process_fields(c_p.cast());
     raw::with_proc_sched_data(c_p, |esdp| {
-        match process.schedule_process_sys_task(esdp, priority, task, fail_state) {
+        match process.schedule_process_sys_task(priority, task, fail_state) {
             Ok(()) => {}
             Err(refused) if refused.fail_state & (psflg::EXITING | psflg::FREE) != 0 => {
                 notify_sys_task_executed(
@@ -772,7 +758,7 @@ fn run_request(
         if state & crate::psflg::EXITING != 0
             || (!done
                 && process
-                    .schedule_process_sys_task(esdp, priority, pending, crate::psflg::EXITING)
+                    .schedule_process_sys_task(priority, pending, crate::psflg::EXITING)
                     .is_err())
         {
             process.exit_permanent_sys_task_priority(priority);
@@ -1042,7 +1028,7 @@ pub(crate) fn erts_proc_sig_send_group_leader(
     let (node, sender) = crate::erts_sig_group_leader(leader, requester.into(), reference);
     let sender = sender.expect("group leader signal has a sender");
     let op = arinsal_term::message::sigtag::OP_GROUP_LEADER;
-    let failed = match crate::erts_proc_sig_send_signal_node(esdp, c_p, to, node, op) {
+    let failed = match crate::erts_proc_sig_send_signal_node(c_p, to, node, op) {
         Ok(()) => sender.finish(elevate_sig_handling_prio(process, to, None)),
         Err(_) => {
             drop(sender);
@@ -1297,7 +1283,6 @@ pub(crate) fn send_noproc_down(
         .map(Term::from)
         .or_else(|| name.map(|_| Term::atom(arinsal_term::atoms::UNDEFINED)));
     if let Some(from) = from {
-        let runtime = process.runtime;
         let info = monitor_info_for(tag, name)?;
         let (origin, target_half) = crate::proc_create::create_monitor_with_reference_at(
             process.heap.alloc_ix(),
@@ -1315,17 +1300,15 @@ pub(crate) fn send_noproc_down(
         if priority {
             process.prio_item_added(crate::receive::PrioItemType::Monitor);
         }
-        return runtime
-            .scheduler()?
-            .signal(
-                from,
-                me,
-                Signal::MonitorDownHalf {
-                    half: target_half,
-                    reason: Term::atom(arinsal_term::atoms::NOPROC),
-                },
-            )
-            .map_err(|error| VmError::Unsupported(format!("monitor: {error}")));
+        return crate::erts_proc_sig_send_from(
+            from,
+            me,
+            Signal::MonitorDownHalf {
+                half: target_half,
+                reason: Term::atom(arinsal_term::atoms::NOPROC),
+            },
+        )
+        .map_err(|error| VmError::Unsupported(format!("monitor: {error}")));
     }
     // Port of erts/emulator/beam/bif.c:816-823 (monitor/3, an external pid of this node:
     // ERTS_MON_TYPE_DIST_PROC origin, then erts_proc_sig_send_monitor_down(.., am_noproc)),
@@ -1347,18 +1330,15 @@ pub(crate) fn send_noproc_down(
     if priority {
         process.prio_item_added(crate::receive::PrioItemType::Monitor);
     }
-    process
-        .runtime
-        .scheduler()?
-        .signal(
-            target,
-            me,
-            Signal::MonitorDownHalf {
-                half: target_half,
-                reason: Term::atom(arinsal_term::atoms::NOPROC),
-            },
-        )
-        .map_err(|error| VmError::Unsupported(format!("monitor: {error}")))
+    crate::erts_proc_sig_send_from(
+        target,
+        me,
+        Signal::MonitorDownHalf {
+            half: target_half,
+            reason: Term::atom(arinsal_term::atoms::NOPROC),
+        },
+    )
+    .map_err(|error| VmError::Unsupported(format!("monitor: {error}")))
 }
 
 /// Send `am_noproc` using the target half returned by a rejected monitor signal.
@@ -1374,18 +1354,15 @@ pub(crate) fn send_noproc_down_half(
     if priority {
         process.prio_item_added(crate::receive::PrioItemType::Monitor);
     }
-    process
-        .runtime
-        .scheduler()?
-        .signal(
-            target,
-            me,
-            Signal::MonitorDownHalf {
-                half,
-                reason: Term::atom(arinsal_term::atoms::NOPROC),
-            },
-        )
-        .map_err(|error| VmError::Unsupported(format!("monitor: {error}")))
+    crate::erts_proc_sig_send_from(
+        target.into(),
+        me,
+        Signal::MonitorDownHalf {
+            half,
+            reason: Term::atom(arinsal_term::atoms::NOPROC),
+        },
+    )
+    .map_err(|error| VmError::Unsupported(format!("monitor: {error}")))
 }
 
 /// The target's answer to an `ERTS_SIG_Q_OP_IS_ALIVE` signal: `{Ref, Alive}` as an ordinary
@@ -1415,7 +1392,6 @@ pub(crate) fn is_process_alive_2(
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:3027 (erts_proc_sig_send_is_alive_request):
     // queue the signal; a target that is gone is answered here, on the requester itself.
     match crate::erts_proc_sig_send_signal_node(
-        esdp,
         c_p,
         pid,
         request,

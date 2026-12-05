@@ -9,9 +9,9 @@
 
 pub(crate) mod raw;
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
-use super::{first_process_queue, psflg};
+use super::{DirtyKind, first_process_queue, psflg};
 use crate::drv::ports::raw::PortPtr;
 use crate::proc_ref::ProcPtr;
 pub(crate) use raw::{RunPrioQueue, free_proxy_proc, make_proxy_proc};
@@ -20,10 +20,47 @@ pub(crate) use raw::{RunPrioQueue, free_proxy_proc, make_proxy_proc};
 // Port of erts/emulator/beam/erl_process.h:375, OTP-29.1.1.
 pub(crate) const MISC_OPS_PER_PASS: usize = 4;
 
+// Port of erts/emulator/beam/erl_process.h (ERTS_NUM_DIRTY_RUNQS, ERTS_DIRTY_CPU_RUNQ,
+// ERTS_DIRTY_IO_RUNQ), OTP-29.1.1.
+const ERTS_NUM_DIRTY_RUNQS: usize = 2;
+
+/// `ERTS_RUNQ_IX(ix)`.
+#[inline]
+pub(crate) fn runq(ix: usize) -> &'static ProcQueues {
+    &raw::aligned_run_queues()[ix]
+}
+
+/// Lock the run queue still named by `prt->run_queue` after acquiring its mutex.
+// Port of erts/emulator/beam/erl_port.h:237 (erts_port_runq), OTP-29.1.1.
+pub(crate) fn erts_port_runq(port: &crate::drv::Port) -> LockedRunQueue<'static> {
+    let mut address = port.run_queue().get();
+    loop {
+        let guard = raw::runq_from_ptr(address).lock();
+        let current = port.run_queue().get();
+        if address == current {
+            return guard;
+        }
+        drop(guard);
+        address = current;
+    }
+}
+
+/// Normal queues occupy the first `erts_no_run_queues` entries.
+#[inline]
+pub(super) fn normal_run_queues() -> &'static [ProcQueues] {
+    &raw::aligned_run_queues()[..crate::balance::no_run_queues()]
+}
+
+/// Dirty CPU and dirty I/O each use one queue, in that order.
+#[inline]
+pub(super) fn dirty_run_queue(kind: DirtyKind) -> &'static ProcQueues {
+    runq(crate::balance::no_run_queues() + kind.index())
+}
+
 /// A normal scheduler's run queue or a shared dirty run queue.
 // `repr(C)`: the lock leads the cache-line aligned run queue, as `mtx` leads `ErtsRunQueue` in
 // `ErtsAlignedRunQueue` (erl_process.h), with `len`/`flags` behind it.
-#[repr(C)]
+#[repr(C, align(64))]
 pub(crate) struct ProcQueues {
     /// `rq->mtx` as far as the process lists are concerned.
     lists: raw::RqMutex<raw::Lists>,
@@ -31,7 +68,7 @@ pub(crate) struct ProcQueues {
     /// `rq->waiting`: the rest of `ErtsRunQueue`, reached through `Deref`.
     pub(crate) info: crate::balance::RunQueueBalance,
     /// `rq->scheduler`: its normal scheduler, or scheduler 1 of a dirty run queue.
-    pub(crate) scheduler: &'static crate::SchedulerSlot,
+    scheduler: AtomicPtr<crate::SchedulerSlot>,
     /// `rq->ix`: the two dirty queues follow the normal queues.
     pub(crate) ix: usize,
     /// `rq->sleepers`: only dirty schedulers join this list.
@@ -49,24 +86,27 @@ impl std::ops::Deref for ProcQueues {
 
 impl ProcQueues {
     /// Initialize the lists and balance state of `ErtsRunQueue`.
-    pub(crate) fn new(
-        scheduler: &'static crate::SchedulerSlot,
-        ix: usize,
-        utilization_balancing: bool,
-    ) -> Self {
+    fn new(ix: usize, utilization_balancing: bool) -> Self {
         Self {
             lists: raw::RqMutex::new(raw::Lists::new(crate::balance::runq_ix_is_dirty(ix))),
             info: crate::balance::RunQueueBalance::new(utilization_balancing),
-            scheduler,
+            scheduler: AtomicPtr::new(std::ptr::null_mut()),
             ix,
             sleepers: Default::default(),
         }
     }
 
+    /// Set `rq->scheduler` while initializing the scheduler data.
+    // Port of erts/emulator/beam/erl_process.c (init_scheduler_data), OTP-29.1.1.
+    pub(super) fn set_scheduler(&self, scheduler: &'static crate::SchedulerSlot) {
+        self.scheduler
+            .store(std::ptr::from_ref(scheduler).cast_mut(), Ordering::Relaxed);
+    }
+
     /// `wake_scheduler`: poke the scheduler through the run queue's `scheduler->ssi`.
     // Port of erts/emulator/beam/erl_process.c:3729 (wake_scheduler), OTP-29.1.1.
     pub(crate) fn wake_scheduler(&self) {
-        arinsal_erts_process::ssi::ssi_wake(self.scheduler.ssi());
+        arinsal_erts_process::ssi::ssi_wake(self.scheduler().ssi());
     }
 
     /// Wake the most recent dirty sleeper, or this run queue's scheduler 1.
@@ -75,6 +115,16 @@ impl ProcQueues {
         if let Some(ssi) = self.sleepers.pop() {
             std::sync::atomic::fence(Ordering::SeqCst);
             arinsal_erts_process::ssi::ssi_wake(ssi);
+        } else {
+            self.wake_scheduler();
+        }
+    }
+
+    /// Deliver the queue's wakeup after publishing new work and unlocking its mutex.
+    // Port of erts/emulator/beam/erl_process.c:3914 (smp_notify_inc_runq), OTP-29.1.1.
+    pub(crate) fn erts_notify_inc_runq(&self) {
+        if crate::balance::runq_ix_is_dirty(self.ix) {
+            self.wake_dirty_scheduler();
         } else {
             self.wake_scheduler();
         }
@@ -133,7 +183,11 @@ pub(crate) struct LockedRunQueue<'a> {
     lists: raw::RqGuard<'a, raw::Lists>,
 }
 
-impl LockedRunQueue<'_> {
+impl<'a> LockedRunQueue<'a> {
+    pub(crate) fn run_queue(&self) -> &'a ProcQueues {
+        self.owner
+    }
+
     /// `erts_schedule`: clear the wakeup counters before the queue goes idle.
     pub(crate) fn reset_wakeup_other(&mut self) {
         self.owner.wakeup_other.store(0, Ordering::Relaxed);
